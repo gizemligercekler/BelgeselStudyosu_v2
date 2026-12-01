@@ -1159,16 +1159,41 @@ def is_original_file(item: Dict[str, Any]) -> bool:
         return curr_str.lower() == orig_str.lower()
 
 
+def retry_win_file_op(
+    op_fn: Callable[[], Any],
+    max_retries: int = 6,
+    delay_sec: float = 0.15,
+) -> Any:
+    """
+    Windows dosya kilidi (WinError 32 / PermissionError) gecici hatalarina karsi
+    0.15 sn aralikla en fazla 6 kez tekrar dener.
+    """
+    attempts = max(1, int(max_retries))
+    last_exc: Optional[BaseException] = None
+    for attempt in range(attempts):
+        try:
+            return op_fn()
+        except (PermissionError, OSError) as exc:
+            winerr = getattr(exc, "winerror", None)
+            is_lock = isinstance(exc, PermissionError) or winerr == 32
+            if not is_lock or attempt >= attempts - 1:
+                raise
+            last_exc = exc
+            time.sleep(delay_sec)
+    if last_exc is not None:
+        raise last_exc
+
+
 def _cleanup_empty_archive_dirs(file_path: Path) -> None:
     try:
         parent = file_path.parent
         if parent.is_dir() and parent.name in CATEGORY_SET and not any(parent.iterdir()):
-            parent.rmdir()
+            retry_win_file_op(parent.rmdir, max_retries=3, delay_sec=0.1)
             grand = parent.parent
             if grand.is_dir() and grand.name == QUARANTINE_DIR_NAME and not any(grand.iterdir()):
-                grand.rmdir()
+                retry_win_file_op(grand.rmdir, max_retries=3, delay_sec=0.1)
         elif parent.is_dir() and parent.name == QUARANTINE_DIR_NAME and not any(parent.iterdir()):
-            parent.rmdir()
+            retry_win_file_op(parent.rmdir, max_retries=3, delay_sec=0.1)
     except OSError:
         pass
 
@@ -1176,7 +1201,7 @@ def _cleanup_empty_archive_dirs(file_path: Path) -> None:
 def safe_delete_item(library_path: Path, item_id: str) -> Dict[str, Any]:
     """
     Yalnizca tasnif edilmis (path != originalPath) tek bir dosyayi diskten ve local_library.json'dan siler.
-    Orijinal yedek klasordeki dosyaya ASLA dokunmaz.
+    Orijinal yedek klasordeki dosyaya ASLA dokunmaz. WinError 32 kilitlerine karsi 6 kez tekrar dener.
     """
     library = load_library(library_path)
     items: List[Dict[str, Any]] = library["items"]
@@ -1200,7 +1225,14 @@ def safe_delete_item(library_path: Path, item_id: str) -> Dict[str, Any]:
             freed_bytes = curr_path.stat().st_size
         except OSError:
             freed_bytes = int(item.get("sizeBytes") or item.get("fileSizeBytes") or 0)
-        curr_path.unlink()
+        try:
+            retry_win_file_op(curr_path.unlink, max_retries=6, delay_sec=0.15)
+        except (PermissionError, OSError) as exc:
+            return {
+                "ok": False,
+                "error": f"Dosya baska bir islem tarafindan kilitli, silinemedi ({exc}). Bir saniye sonra tekrar deneyin.",
+                "status": 423,
+            }
         file_deleted = True
         _cleanup_empty_archive_dirs(curr_path)
 
@@ -1271,6 +1303,7 @@ def run_delete_rejected(library_path: Path = DEFAULT_LIBRARY_PATH) -> Dict[str, 
     deleted_count = 0
     freed_bytes = 0
     skipped_original = 0
+    locked_errors = 0
     folders_touched: set[str] = set()
 
     for it in items:
@@ -1289,10 +1322,16 @@ def run_delete_rejected(library_path: Path = DEFAULT_LIBRARY_PATH) -> Dict[str, 
             p = Path(p_str)
             if p.is_file():
                 try:
-                    freed_bytes += p.stat().st_size
+                    sz = p.stat().st_size
                 except OSError:
-                    pass
-                p.unlink()
+                    sz = 0
+                try:
+                    retry_win_file_op(p.unlink, max_retries=6, delay_sec=0.15)
+                except (PermissionError, OSError):
+                    locked_errors += 1
+                    kept_items.append(it)
+                    continue
+                freed_bytes += sz
                 _cleanup_empty_archive_dirs(p)
             root_dir = _extract_archive_root(p_str)
             if root_dir:
@@ -1307,6 +1346,7 @@ def run_delete_rejected(library_path: Path = DEFAULT_LIBRARY_PATH) -> Dict[str, 
         "deletedCount": deleted_count,
         "freedBytes": freed_bytes,
         "skippedOriginal": skipped_original,
+        "lockedErrors": locked_errors,
         "folders": sorted(folders_touched),
     }
 
@@ -2578,7 +2618,7 @@ def run_move_rejected(
 
         old_resolved = curr_path.resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(old_resolved), str(target))
+        retry_win_file_op(lambda s=str(old_resolved), t=str(target): shutil.move(s, t), max_retries=6, delay_sec=0.15)
         new_resolved = target.resolve()
 
         # Bosalan eski kategori klasorunu temizle

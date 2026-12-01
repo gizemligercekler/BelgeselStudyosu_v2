@@ -63,6 +63,7 @@ from index_library import (  # noqa: E402
     load_undo_log,
     preview_delete_rejected,
     resolve_unique_dest_path,
+    retry_win_file_op,
     run_delete_rejected,
     run_move_rejected,
     run_undo,
@@ -93,6 +94,33 @@ MIME_BY_EXT = {
 
 LIBRARY_LOCK = threading.Lock()
 TK_DIALOG_LOCK = threading.Lock()
+
+
+def _is_benign_socket_error(exc: Optional[BaseException]) -> bool:
+    if exc is None:
+        return False
+    if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
+        return True
+    return False
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """
+    Tarayicinin video/resim istegini erken iptal etmesiyle olusan WinError 10053/10054,
+    ConnectionAbortedError, ConnectionResetError ve BrokenPipeError istisnalarini sessizce yoksayar;
+    gercek sunucu hatalarini loglamaya devam eder.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if _is_benign_socket_error(exc):
+            return
+        super().handle_error(request, client_address)
 
 RE_BATCH_PROGRESS = re.compile(
     r"\[(?:Kalite|Tarama)\s+\d+-(\d+)/(\d+)\s*\|\s*%([0-9.]+)\s*\|\s*Kalan\s+([^\]]+)\]"
@@ -457,7 +485,7 @@ def _rename_item_on_disk(
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
     old_resolved = current_path.resolve()
-    shutil.move(str(old_resolved), str(target_path))
+    retry_win_file_op(lambda: shutil.move(str(old_resolved), str(target_path)), max_retries=6, delay_sec=0.15)
     new_resolved = target_path.resolve()
 
     undo_entries = load_undo_log(undo_log_path)
@@ -755,6 +783,51 @@ def build_html() -> str:
     width: 100%;
     height: 100%;
     object-fit: contain;
+  }}
+  .video-hint {{
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(180deg, rgba(5,7,11,0.18), rgba(5,7,11,0.52));
+    cursor: pointer;
+    z-index: 2;
+    transition: opacity 0.2s ease;
+  }}
+  .video-hint.hidden {{ display: none; }}
+  .video-hint-pill {{
+    background: rgba(11,15,23,0.88);
+    border: 1px solid rgba(217,155,38,0.65);
+    color: #FDE68A;
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.45);
+  }}
+  .pager-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin: 12px 0;
+    font-size: 12px;
+    color: var(--muted);
+  }}
+  .pager-controls {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }}
+  .pager-info {{
+    font-weight: 600;
+    color: var(--text);
   }}
   .badges, .badges-bottom {{
     position: absolute;
@@ -1054,6 +1127,11 @@ def build_html() -> str:
           <option value="review">&#x26A0;&#xFE0F; Review (Incele)</option>
           <option value="reject">&#x274C; Reject (Elenen)</option>
         </select>
+        <select id="fPageSize" title="Sayfa basina kart sayisi">
+          <option value="24">24 / sayfa</option>
+          <option value="48" selected>48 / sayfa</option>
+          <option value="96">96 / sayfa</option>
+        </select>
         <label class="check-pill"><input id="fUnreviewed" type="checkbox" /> Sadece Incelenmemisler</label>
         <label class="check-pill"><input id="fExcluded" type="checkbox" /> Gizlenenleri Goster</label>
       </div>
@@ -1069,7 +1147,9 @@ def build_html() -> str:
         </button>
       </div>
     </div>
+    <div id="pagerTop" class="pager-bar" style="display:none;"></div>
     <div id="grid" class="grid"></div>
+    <div id="pagerBottom" class="pager-bar" style="display:none;"></div>
   </section>
 
   <!-- SEKME 2: TARAMA & BAKIM ARACLARI -->
@@ -1196,14 +1276,79 @@ for (const c of CATEGORIES) {{
 
 let searchTimer = null;
 let wasJobRunning = false;
+let currentPage = 1;
+let totalPages = 1;
 
-for (const id of ['fCategory', 'fKind', 'fOrient', 'fOrigin', 'fQuality', 'fUnreviewed', 'fExcluded']) {{
-  document.getElementById(id).addEventListener('change', loadItems);
+for (const id of ['fCategory', 'fKind', 'fOrient', 'fOrigin', 'fQuality', 'fPageSize', 'fUnreviewed', 'fExcluded']) {{
+  document.getElementById(id).addEventListener('change', () => {{
+    currentPage = 1;
+    loadItems();
+  }});
 }}
 document.getElementById('fSearch').addEventListener('input', () => {{
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(loadItems, 220);
+  searchTimer = setTimeout(() => {{
+    currentPage = 1;
+    loadItems();
+  }}, 220);
 }});
+
+function sleepMs(ms) {{
+  return new Promise(resolve => setTimeout(resolve, ms));
+}}
+
+function releaseVideoLocks(rootEl) {{
+  const scope = rootEl || document;
+  const videos = scope.querySelectorAll('video');
+  for (const v of videos) {{
+    try {{
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    }} catch (_) {{}}
+  }}
+}}
+
+function playCardVideo(overlayEl) {{
+  const box = overlayEl.closest('.media-box');
+  if (!box) return;
+  const v = box.querySelector('video');
+  overlayEl.classList.add('hidden');
+  if (v) {{
+    v.play().catch(() => {{}});
+  }}
+}}
+
+function renderPager(page, pages, filteredCount, pageSize) {{
+  const html = `
+    <div class="pager-controls">
+      <button type="button" onclick="goToPage(${{page - 1}})" ${{page <= 1 ? 'disabled' : ''}}>&#x25C0; Onceki</button>
+      <span class="pager-info">Sayfa ${{page}} / ${{pages}}</span>
+      <button type="button" onclick="goToPage(${{page + 1}})" ${{page >= pages ? 'disabled' : ''}}>Sonraki &#x25B6;</button>
+    </div>
+    <div>Toplam <b>${{filteredCount}}</b> kayit (${{pageSize}} / sayfa)</div>
+  `;
+  for (const id of ['pagerTop', 'pagerBottom']) {{
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (filteredCount <= 0) {{
+      el.style.display = 'none';
+      el.innerHTML = '';
+    }} else {{
+      el.style.display = 'flex';
+      el.innerHTML = html;
+    }}
+  }}
+}}
+
+function goToPage(nextPage) {{
+  const clamped = Math.max(1, Math.min(totalPages, nextPage));
+  if (clamped === currentPage) return;
+  releaseVideoLocks(document);
+  currentPage = clamped;
+  loadItems();
+  window.scrollTo({{ top: 0, behavior: 'smooth' }});
+}}
 
 function esc(s) {{
   return String(s ?? '').replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m]));
@@ -1247,6 +1392,7 @@ function qualityMeta(item) {{
 }}
 
 async function loadItems() {{
+  releaseVideoLocks(document);
   const params = new URLSearchParams();
   const q = document.getElementById('fSearch').value.trim();
   const cat = document.getElementById('fCategory').value;
@@ -1254,6 +1400,9 @@ async function loadItems() {{
   const orient = document.getElementById('fOrient').value;
   const origin = document.getElementById('fOrigin').value;
   const quality = document.getElementById('fQuality').value;
+  const pageSize = parseInt(document.getElementById('fPageSize').value || '48', 10) || 48;
+  params.set('page', String(currentPage));
+  params.set('pageSize', String(pageSize));
   if (q) params.set('q', q);
   if (cat) params.set('category', cat);
   if (kind) params.set('mediaKind', kind);
@@ -1267,6 +1416,8 @@ async function loadItems() {{
   const data = await res.json();
   const s = data.stats || {{}};
   const f = data.folders || {{}};
+  currentPage = Number(data.page || 1);
+  totalPages = Math.max(1, Number(data.totalPages || 1));
 
   document.getElementById('statsBar').innerHTML = `
     <span class="stat-pill">Toplam: <b>${{s.total || 0}}</b> (${{formatBytes(f.totalBytes)}})</span>
@@ -1274,7 +1425,7 @@ async function loadItems() {{
     <span class="stat-pill s-keep">&#x2705; Keep: <b>${{s.keep || 0}}</b></span>
     <span class="stat-pill s-review">&#x26A0;&#xFE0F; Review: <b>${{s.review || 0}}</b></span>
     <span class="stat-pill s-reject">&#x274C; Reject: <b>${{s.reject || 0}}</b></span>
-    <span class="stat-pill">Gosterilen: <b>${{data.filteredCount || 0}}</b></span>
+    <span class="stat-pill">Gosterilen: <b>${{(data.items || []).length}} / ${{data.filteredCount || 0}}</b></span>
   `;
 
   const activeFolders = f.activeFolders || [];
@@ -1289,6 +1440,8 @@ async function loadItems() {{
     folderStrip.innerHTML = `<span>Arsiv Klasorleri:</span> ${{chips}} ${{more}}`;
   }}
 
+  renderPager(currentPage, totalPages, data.filteredCount || 0, data.pageSize || pageSize);
+
   const grid = document.getElementById('grid');
   if (!data.items || data.items.length === 0) {{
     grid.innerHTML = '<div class="empty">Bu filtrelere uygun medya kaydi bulunamadi.</div>';
@@ -1296,9 +1449,12 @@ async function loadItems() {{
   }}
 
   grid.innerHTML = data.items.map(item => {{
+    const mediaVer = encodeURIComponent(item.filename || item.id);
+    const mediaUrl = `/media/${{encodeURIComponent(item.id)}}?v=${{mediaVer}}`;
     const mediaEl = item.mediaKind === 'video'
-      ? `<video controls preload="metadata" src="/media/${{encodeURIComponent(item.id)}}?t=${{Date.now()}}"></video>`
-      : `<img loading="lazy" src="/media/${{encodeURIComponent(item.id)}}?t=${{Date.now()}}" alt="${{esc(item.titleTr)}}" />`;
+      ? `<video controls preload="none" src="${{mediaUrl}}" onplay="const h=this.parentElement.querySelector('.video-hint');if(h)h.classList.add('hidden');"></video>
+         <div class="video-hint" onclick="playCardVideo(this)"><span class="video-hint-pill">&#x1F3AC; Video — Oynatmak icin tiklayin</span></div>`
+      : `<img loading="lazy" decoding="async" src="${{mediaUrl}}" alt="${{esc(item.titleTr)}}" />`;
     const durTag = item.durationSec ? ` · ${{item.durationSec}}s` : '';
     const catOptions = CATEGORIES.map(c => `<option value="${{esc(c)}}" ${{c === item.category ? 'selected' : ''}}>${{esc(c)}}</option>`).join('');
     const cardCls = `card ${{item.reviewed ? 'reviewed' : ''}} ${{item.excluded ? 'excluded' : ''}}`;
@@ -1311,7 +1467,7 @@ async function loadItems() {{
     const isOrig = Boolean(item.isOriginal);
     const deleteBtnHtml = isOrig
       ? `<span class="badge orig-lock" title="Orijinal kaynak klasorundeki dosya guvenlik icin silinemez">Orijinal Korunuyor</span>`
-      : `<button type="button" class="delete-btn" onclick="deleteSingleCopy('${{esc(item.id)}}', '${{esc(item.filename || item.cleanName)}}')">&#x1F5D1;&#xFE0F; Kopyayi Sil</button>`;
+      : `<button type="button" class="delete-btn" onclick="deleteSingleCopy('${{esc(item.id)}}', '${{esc(item.filename || item.cleanName)}}', this)">&#x1F5D1;&#xFE0F; Kopyayi Sil</button>`;
 
     return `
       <article class="${{cardCls}}" data-id="${{esc(item.id)}}">
@@ -1422,11 +1578,20 @@ async function setQuality(id, verdict, currentScore) {{
   }}
 }}
 
-async function deleteSingleCopy(id, filename) {{
+async function deleteSingleCopy(id, filename, btnEl) {{
+  if (btnEl && btnEl.disabled) return;
   if (!confirm(`"${{filename}}" dosyasinin tasnif edilmis KOPYASI diskten ve kutuphaneden kalici olarak silinecek.\\n(Orijinal yedek klasorunuze dokunulmaz.)\\nDevam edilsin mi?`)) {{
     return;
   }}
+  const origLabel = btnEl ? btnEl.textContent : '';
+  if (btnEl) {{
+    btnEl.disabled = true;
+    btnEl.textContent = 'Siliniyor...';
+  }}
   try {{
+    const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
+    releaseVideoLocks(card || document);
+    await sleepMs(80);
     const res = await fetch('/api/items/' + encodeURIComponent(id) + '/delete', {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
@@ -1438,6 +1603,10 @@ async function deleteSingleCopy(id, filename) {{
     loadItems();
   }} catch (err) {{
     showBanner('Silme hatasi: ' + err.message, true);
+    if (btnEl) {{
+      btnEl.disabled = false;
+      btnEl.textContent = origLabel || 'Kopyayi Sil';
+    }}
   }}
 }}
 
@@ -1448,6 +1617,8 @@ async function quarantineRejected() {{
   const btn = document.getElementById('btnQuarantine');
   btn.disabled = true;
   try {{
+    releaseVideoLocks(document);
+    await sleepMs(80);
     const res = await fetch('/api/quarantine-rejected', {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
@@ -1514,8 +1685,13 @@ function closeDeleteModal() {{
 
 async function confirmDeleteRejected() {{
   const confirmBtn = document.getElementById('btnConfirmDeleteRejected');
+  if (confirmBtn.disabled) return;
   confirmBtn.disabled = true;
+  const prevTxt = confirmBtn.textContent;
+  confirmBtn.textContent = 'Siliniyor...';
   try {{
+    releaseVideoLocks(document);
+    await sleepMs(80);
     const res = await fetch('/api/delete-rejected', {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
@@ -1524,14 +1700,17 @@ async function confirmDeleteRejected() {{
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || 'Toplu silme hatasi');
     closeDeleteModal();
+    const lockNote = data.lockedErrors ? `, Kilitli atlanan: ${{data.lockedErrors}}` : '';
     showBanner(
-      `Kalici temizlik tamamlandi — Silinen: ${{data.deletedCount || 0}} dosya (${{formatBytes(data.freedBytes)}}), Orijinal korunan: ${{data.skippedOriginal || 0}}.`,
+      `Kalici temizlik tamamlandi — Silinen: ${{data.deletedCount || 0}} dosya (${{formatBytes(data.freedBytes)}}), Orijinal korunan: ${{data.skippedOriginal || 0}}${{lockNote}}.`,
       false
     );
     loadItems();
   }} catch (err) {{
     showBanner('Toplu silme hatasi: ' + err.message, true);
     confirmBtn.disabled = false;
+  }} finally {{
+    confirmBtn.textContent = prevTxt;
   }}
 }}
 
@@ -1542,6 +1721,8 @@ async function runUndoAction() {{
   const btn = document.getElementById('btnUndo');
   btn.disabled = true;
   try {{
+    releaseVideoLocks(document);
+    await sleepMs(80);
     const res = await fetch('/api/undo', {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
@@ -1775,6 +1956,15 @@ def create_review_server(
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
+        def _safe_write(self, data: bytes) -> bool:
+            try:
+                self.wfile.write(data)
+                return True
+            except OSError as exc:
+                if _is_benign_socket_error(exc):
+                    return False
+                raise
+
         def _send_json(self, payload: Dict[str, Any], status: int = 200) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -1782,7 +1972,7 @@ def create_review_server(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            self._safe_write(body)
 
         def _read_optional_json_body(self, max_bytes: int = 2 * 1024 * 1024) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             try:
@@ -1848,6 +2038,7 @@ def create_review_server(
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
                     self.send_header("Content-Type", mime)
                     self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "private, max-age=3600")
                     self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                     self.send_header("Content-Length", str(chunk_len))
                     self.end_headers()
@@ -1859,9 +2050,7 @@ def create_review_server(
                                 buf = fh.read(min(65536, remaining))
                                 if not buf:
                                     break
-                                try:
-                                    self.wfile.write(buf)
-                                except (BrokenPipeError, ConnectionResetError):
+                                if not self._safe_write(buf):
                                     break
                                 remaining -= len(buf)
                     return
@@ -1869,6 +2058,7 @@ def create_review_server(
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime)
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "private, max-age=3600")
             self.send_header("Content-Length", str(file_size))
             self.end_headers()
             if not head_only:
@@ -1877,9 +2067,7 @@ def create_review_server(
                         buf = fh.read(65536)
                         if not buf:
                             break
-                        try:
-                            self.wfile.write(buf)
-                        except (BrokenPipeError, ConnectionResetError):
+                        if not self._safe_write(buf):
                             break
 
         def do_HEAD(self) -> None:
@@ -1900,7 +2088,7 @@ def create_review_server(
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(html_bytes)))
                 self.end_headers()
-                self.wfile.write(html_bytes)
+                self._safe_write(html_bytes)
                 return
 
             if route == "/api/job-status":
@@ -1919,6 +2107,15 @@ def create_review_server(
                 if f_quality == "reject":
                     f_inc_excl = True
                 f_q = (qs.get("q", [""])[0] or "").strip().lower()
+                try:
+                    req_page = max(1, int((qs.get("page", ["1"])[0] or "1").strip()))
+                except ValueError:
+                    req_page = 1
+                try:
+                    req_page_size = int((qs.get("pageSize", ["48"])[0] or "48").strip())
+                except ValueError:
+                    req_page_size = 48
+                page_size = max(1, min(200, req_page_size))
 
                 with LIBRARY_LOCK:
                     lib = load_library(lib_path)
@@ -1975,14 +2172,24 @@ def create_review_server(
                     view_item["isOriginal"] = is_original_file(it)
                     filtered.append(view_item)
 
+                filtered_count = len(filtered)
+                total_pages = max(1, (filtered_count + page_size - 1) // page_size)
+                curr_page = min(req_page, total_pages)
+                start_i = (curr_page - 1) * page_size
+                end_i = start_i + page_size
+                paged_items = filtered[start_i:end_i]
+
                 self._send_json({
                     "ok": True,
                     "categories": CATEGORIES,
                     "totalCount": len(all_items),
-                    "filteredCount": len(filtered),
+                    "filteredCount": filtered_count,
+                    "page": curr_page,
+                    "pageSize": page_size,
+                    "totalPages": total_pages,
                     "stats": stats,
                     "folders": folders_info,
-                    "items": filtered,
+                    "items": paged_items,
                 })
                 return
 
@@ -2172,7 +2379,7 @@ def create_review_server(
                 "newPath": new_disk_path,
             })
 
-    return ThreadingHTTPServer((host, port), ReviewRequestHandler)
+    return QuietThreadingHTTPServer((host, port), ReviewRequestHandler)
 
 
 def main(argv: Optional[List[str]] = None) -> None:
