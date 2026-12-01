@@ -1,0 +1,329 @@
+import {
+  CameraMotionType,
+  FIXED_DISSOLVE_SEC,
+  GeneratedScenePlanItem,
+  SceneMediaType,
+  TimelineScene,
+  TranscriptSegment,
+} from '../types/editor';
+import {
+  cameraMotionToZoomDirection,
+  defaultZoomDirectionForIndex,
+  getExcerptAtTimestamp,
+  isStaticSceneMediaType,
+  recalculateAllScenes,
+  resolveSceneCameraMotion,
+  resolveSceneMediaType,
+  round2,
+  zoomDirectionToCameraMotion,
+} from './timelineMath';
+
+export interface SceneMediaTypeMeta {
+  type: SceneMediaType;
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  dotClass: string;
+  isStatic: boolean;
+  isVideo: boolean;
+}
+
+export const SCENE_MEDIA_TYPE_META: Record<SceneMediaType, SceneMediaTypeMeta> = {
+  motion_graphic: {
+    type: 'motion_graphic',
+    label: 'Animasyon',
+    shortLabel: 'Animasyon',
+    badgeClass: 'border-violet-400/40 bg-violet-500/15 text-violet-200',
+    dotClass: 'bg-violet-400',
+    isStatic: false,
+    isVideo: true,
+  },
+  ai_video: {
+    type: 'ai_video',
+    label: 'YZ Video',
+    shortLabel: 'YZ Video',
+    badgeClass: 'border-sky-400/40 bg-sky-500/15 text-sky-200',
+    dotClass: 'bg-sky-400',
+    isStatic: false,
+    isVideo: true,
+  },
+  stock_video: {
+    type: 'stock_video',
+    label: 'Doğal Video',
+    shortLabel: 'Doğal Video',
+    badgeClass: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200',
+    dotClass: 'bg-emerald-400',
+    isStatic: false,
+    isVideo: true,
+  },
+  ai_image: {
+    type: 'ai_image',
+    label: 'YZ Resim',
+    shortLabel: 'YZ Resim',
+    badgeClass: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
+    dotClass: 'bg-amber-400',
+    isStatic: true,
+    isVideo: false,
+  },
+  stock_image: {
+    type: 'stock_image',
+    label: 'Doğal Resim',
+    shortLabel: 'Doğal Resim',
+    badgeClass: 'border-indigo-400/40 bg-indigo-500/15 text-indigo-200',
+    dotClass: 'bg-indigo-400',
+    isStatic: true,
+    isVideo: false,
+  },
+};
+
+export const ALL_CAMERA_MOTIONS: ReadonlyArray<{
+  value: CameraMotionType;
+  label: string;
+  shortLabel: string;
+}> = [
+  { value: 'zoom_in', label: 'Yakınlaş (Zoom In)', shortLabel: 'Yakınlaş' },
+  { value: 'zoom_out', label: 'Uzaklaş (Zoom Out)', shortLabel: 'Uzaklaş' },
+  { value: 'pan_left', label: 'Sola Kaydır (Pan Left)', shortLabel: 'Sola Kaydır' },
+  { value: 'pan_right', label: 'Sağa Kaydır (Pan Right)', shortLabel: 'Sağa Kaydır' },
+  { value: 'tilt_up', label: 'Yukarı Kaydır (Tilt Up)', shortLabel: 'Yukarı Kaydır' },
+  { value: 'tilt_down', label: 'Aşağı Kaydır (Tilt Down)', shortLabel: 'Aşağı Kaydır' },
+  { value: 'pan_zoom_diag', label: 'Çapraz Zoom (Pan+Zoom)', shortLabel: 'Çapraz Zoom' },
+];
+
+export const CAMERA_MOTION_LABEL_MAP: Record<CameraMotionType, string> = {
+  zoom_in: 'Yakınlaş (Zoom In)',
+  zoom_out: 'Uzaklaş (Zoom Out)',
+  pan_left: 'Sola Kaydır (Pan Left)',
+  pan_right: 'Sağa Kaydır (Pan Right)',
+  tilt_up: 'Yukarı Kaydır (Tilt Up)',
+  tilt_down: 'Aşağı Kaydır (Tilt Down)',
+  pan_zoom_diag: 'Çapraz Zoom',
+};
+
+export const MOTION_TEMPLATE_LABELS: Record<string, string> = {
+  highlighter_doc: 'Belge / El Yazması Vurgulama',
+  data_chart: 'Veri & İstatistik Grafiği',
+  timeline_bar: 'Tarihsel Zaman Çizelgesi',
+  route_map: 'Rota & Harita Animasyonu',
+};
+
+export function sanitizeSlugClient(raw: string): string {
+  const trMap: Record<string, string> = {
+    ç: 'c',
+    ğ: 'g',
+    ı: 'i',
+    İ: 'i',
+    ö: 'o',
+    ş: 's',
+    ü: 'u',
+    Ç: 'c',
+    Ğ: 'g',
+    I: 'i',
+    Ö: 'o',
+    Ş: 's',
+    Ü: 'u',
+  };
+  const base = raw
+    .replace(/\.[^.]+$/, '')
+    .split('')
+    .map((ch) => trMap[ch] ?? ch)
+    .join('')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 64);
+
+  return base || 'belgesel_projesi';
+}
+
+export function buildProjectMediaUrl(projectSlug: string, relativePath?: string): string | null {
+  if (!projectSlug || !relativePath) return null;
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized.startsWith('media/')) return null;
+  const subPath = normalized.slice('media/'.length);
+  if (!subPath || subPath.includes('..')) return null;
+  const encodedSub = subPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `/api/projects/${encodeURIComponent(projectSlug)}/media/${encodedSub}`;
+}
+
+export function isVideoPath(rawPath?: string): boolean {
+  if (!rawPath) return false;
+  return /\.(mp4|mov|webm|mkv|m4v)(\?.*)?$/i.test(rawPath);
+}
+
+/**
+ * Mirrors render_v2.py's compute_camera_endpoints() for all 7 camera motions so
+ * the browser 16:9 live preview matches the rendered 1080p output smoothly without black edges.
+ */
+export function evalCameraMotionCssTransform(
+  motion: CameraMotionType,
+  progress01: number,
+  renderDurationSec: number,
+  zoomSpeedPerSec: number
+): { transform: string; scale: number } {
+  const t = Math.max(0, Math.min(1, progress01));
+  const lSec = Math.max(0.5, renderDurationSec);
+  const zSpeed = Math.max(0.001, zoomSpeedPerSec);
+
+  const maxScale = Math.min(1.0 + lSec * zSpeed, 2.0);
+  const panScale = Math.max(Math.min(1.35, maxScale), Math.min(1.18, 1.08 + lSec * zSpeed * 0.5));
+  const panMargin = (0.5 - 0.5 / panScale) * 0.85;
+
+  let z0 = maxScale;
+  let cx0 = 0.5;
+  let cy0 = 0.5;
+  let z1 = 1.0;
+  let cx1 = 0.5;
+  let cy1 = 0.5;
+
+  switch (motion) {
+    case 'zoom_in':
+      z0 = 1.0;
+      z1 = maxScale;
+      break;
+    case 'zoom_out':
+      z0 = maxScale;
+      z1 = 1.0;
+      break;
+    case 'pan_left':
+      z0 = panScale;
+      z1 = panScale;
+      cx0 = 0.5 + panMargin;
+      cx1 = 0.5 - panMargin;
+      break;
+    case 'pan_right':
+      z0 = panScale;
+      z1 = panScale;
+      cx0 = 0.5 - panMargin;
+      cx1 = 0.5 + panMargin;
+      break;
+    case 'tilt_up':
+      z0 = panScale;
+      z1 = panScale;
+      cy0 = 0.5 + panMargin;
+      cy1 = 0.5 - panMargin;
+      break;
+    case 'tilt_down':
+      z0 = panScale;
+      z1 = panScale;
+      cy0 = 0.5 - panMargin;
+      cy1 = 0.5 + panMargin;
+      break;
+    case 'pan_zoom_diag': {
+      z0 = 1.06;
+      z1 = Math.max(1.16, Math.min(maxScale + 0.08, 2.0));
+      const m0 = (0.5 - 0.5 / z0) * 0.75;
+      const m1 = (0.5 - 0.5 / z1) * 0.75;
+      cx0 = 0.5 - m0;
+      cy0 = 0.5 + m0;
+      cx1 = 0.5 + m1;
+      cy1 = 0.5 - m1;
+      break;
+    }
+  }
+
+  const z = z0 + (z1 - z0) * t;
+  const cx = cx0 + (cx1 - cx0) * t;
+  const cy = cy0 + (cy1 - cy0) * t;
+
+  const txPct = (0.5 - cx) * 100;
+  const tyPct = (0.5 - cy) * 100;
+
+  return {
+    scale: z,
+    transform: `scale(${z.toFixed(5)}) translate3d(${txPct.toFixed(3)}%, ${tyPct.toFixed(3)}%, 0)`,
+  };
+}
+
+/**
+ * Converts a v2 GeneratedScenePlanItem[] into TimelineScene[] for direct handoff to Step 2
+ * preserving all hybrid fields (mediaType, cameraMotion, stockQueries, motionSpec, imagePrompt, era).
+ */
+export function buildHybridTimelineFromScenePlan(
+  plan: GeneratedScenePlanItem[],
+  totalAudioDuration: number,
+  zoomSpeedPerSec: number,
+  transcriptSegments: TranscriptSegment[],
+  dissolveDurationSec: number = FIXED_DISSOLVE_SEC
+): TimelineScene[] {
+  if (plan.length === 0) return [];
+  const planEnd = plan.reduce((m, sc) => Math.max(m, sc.endSec), 0);
+  const safeTotal = round2(Math.max(2, totalAudioDuration || planEnd));
+
+  const rawScenes: TimelineScene[] = plan.map((item, idx) => {
+    const startSec = idx === 0 ? 0 : round2(Math.max(0, item.startSec));
+    const endSec =
+      idx === plan.length - 1
+        ? safeTotal
+        : round2(Math.max(startSec + 1, item.endSec));
+    const durationSec = round2(Math.max(0.5, endSec - startSec));
+    const mediaType = resolveSceneMediaType({ mediaType: item.mediaType });
+    const defaultDir = defaultZoomDirectionForIndex(idx);
+    const cameraMotion = item.cameraMotion
+      ? resolveSceneCameraMotion({ cameraMotion: item.cameraMotion, zoomDirection: defaultDir })
+      : zoomDirectionToCameraMotion(defaultDir);
+    const zoomDirection = cameraMotionToZoomDirection(cameraMotion, defaultDir);
+    const pad = String(item.orderNumber).padStart(2, '0');
+    const safeTitleSlug = sanitizeSlugClient(item.title || `sahne_${item.orderNumber}`).slice(0, 36);
+    const ext = isStaticSceneMediaType(mediaType) ? 'jpg' : 'mp4';
+    const placeholderFilename = `${pad}_${safeTitleSlug}.${ext}`;
+    const excerpt =
+      item.transcriptSnippet ||
+      getExcerptAtTimestamp(transcriptSegments, startSec, endSec) ||
+      item.title;
+    const snippet =
+      item.transcriptSnippet ||
+      (typeof item.startSegIdx === 'number' && transcriptSegments[item.startSegIdx]?.text
+        ? transcriptSegments[item.startSegIdx].text.trim().slice(0, 110)
+        : excerpt.slice(0, 110));
+
+    return {
+      id: `hybrid_scene_${idx + 1}_${item.orderNumber}`,
+      orderNumber: item.orderNumber,
+      filename: placeholderFilename,
+      cleanTitle: item.title,
+      startSec,
+      endSec,
+      durationSec,
+      renderDurationSec: durationSec,
+      zoomDirection,
+      startScale: 1.0,
+      endScale: 1.0,
+      matchedExcerpt: excerpt,
+      mediaType,
+      cameraMotion,
+      ...(item.stockQueries && item.stockQueries.length > 0
+        ? { stockQueries: item.stockQueries }
+        : {}),
+      ...(item.motionSpec ? { motionSpec: item.motionSpec } : {}),
+      ...(item.era ? { era: item.era } : {}),
+      ...(item.imagePrompt ? { imagePrompt: item.imagePrompt } : {}),
+      ...(typeof item.startSegIdx === 'number' ? { startSegIdx: item.startSegIdx } : {}),
+      ...(typeof item.endSegIdx === 'number' ? { endSegIdx: item.endSegIdx } : {}),
+      ...(snippet ? { transcriptSnippet: snippet } : {}),
+      status: 'pending',
+    };
+  });
+
+  // Ensure strictly contiguous boundaries
+  for (let i = 1; i < rawScenes.length; i++) {
+    rawScenes[i].startSec = rawScenes[i - 1].endSec;
+    if (rawScenes[i].endSec <= rawScenes[i].startSec + 0.5) {
+      rawScenes[i].endSec = round2(rawScenes[i].startSec + 1);
+    }
+    rawScenes[i].durationSec = round2(rawScenes[i].endSec - rawScenes[i].startSec);
+  }
+  rawScenes[rawScenes.length - 1].endSec = Math.max(
+    safeTotal,
+    round2(rawScenes[rawScenes.length - 1].startSec + 1)
+  );
+  rawScenes[rawScenes.length - 1].durationSec = round2(
+    rawScenes[rawScenes.length - 1].endSec - rawScenes[rawScenes.length - 1].startSec
+  );
+
+  return recalculateAllScenes(rawScenes, zoomSpeedPerSec, dissolveDurationSec);
+}

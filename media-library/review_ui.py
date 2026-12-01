@@ -1,0 +1,2215 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Belgesel Studyosu v2 — Gorsel Kisisel Medya Arsiv Yoneticisi (review_ui.py)
+---------------------------------------------------------------------------
+Harici ek Python paketi gerektirmez (standart http.server tabanli).
+Varsayilan adres: http://127.0.0.1:8765
+
+Ozellikler:
+- Sekme 1 (Arsivim & Kalite Kontrol):
+  * Galeri, Range destekli (206 Partial Content) video oynatma, arama ve filtreler.
+  * Kalite rozetleri (keep / review / reject), Kurtar & Onayla, Kalitesiz Isaretle.
+  * Guvenli tekil kopya silme (POST /api/items/<id>/delete), _ELENENLER karantina
+    (POST /api/quarantine-rejected), onayli toplu kalici silme (POST /api/delete-rejected)
+    ve tek tikla geri alma (POST /api/undo). Orijinal yedek klasore ASLA dokunmaz.
+- Sekme 2 (Tarama & Bakim Araclari):
+  * Gercek Windows klasor secici (POST /api/pick-folder — tkinter.filedialog).
+  * 3 hazir islem karti (Tara & Tasnif Et, --fix-names, --audit-quality) + Durdur.
+  * Canli islem izleyici (GET /api/job-status — 1.5 sn polling, model, klasor,
+    ilerleme cubugu, ETA ve son 40 satir canli log).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.parse
+import webbrowser
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        except Exception:
+            pass
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from index_library import (  # noqa: E402
+    CATEGORIES,
+    CATEGORY_SET,
+    DEFAULT_LIBRARY_PATH,
+    DEFAULT_UNDO_LOG_PATH,
+    FALLBACK_VISION_MODEL,
+    PRIMARY_VISION_MODEL,
+    QUARANTINE_DIR_NAME,
+    is_original_file,
+    load_library,
+    load_undo_log,
+    preview_delete_rejected,
+    resolve_unique_dest_path,
+    run_delete_rejected,
+    run_move_rejected,
+    run_undo,
+    safe_delete_item,
+    sanitize_clean_name,
+    save_library,
+    save_undo_log,
+    summarize_library_folders,
+    utc_now_iso,
+    verdict_from_quality_score,
+)
+
+MIME_BY_EXT = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".m4v": "video/x-m4v",
+}
+
+LIBRARY_LOCK = threading.Lock()
+TK_DIALOG_LOCK = threading.Lock()
+
+RE_BATCH_PROGRESS = re.compile(
+    r"\[(?:Kalite|Tarama)\s+\d+-(\d+)/(\d+)\s*\|\s*%([0-9.]+)\s*\|\s*Kalan\s+([^\]]+)\]"
+)
+RE_FILE_PROGRESS = re.compile(r"^\[(\d+)/(\d+)\s*\|\s*%([0-9.]+)\]")
+RE_AUTOSAVE_PROGRESS = re.compile(
+    r"\[Otomatik Kayit\]\s+(\d+)/(\d+)\s+tamamlandi.*?Kalan\s+([^)]+)\)"
+)
+RE_TOTAL_HINT = re.compile(r"(?:Toplam Kayit|Bulunan medya dosyasi)\s*:\s*(\d+)")
+RE_MODEL_HEADER = re.compile(r"Aktif model / Yedek model\s*:\s*([^\s/|]+)")
+RE_MODEL_INLINE = re.compile(r"Model:\s*([^\s|)]+)")
+RE_MODEL_SWITCH = re.compile(r"\[Model Yedekleme\].*?->\s*([^\s]+)\s+modeline")
+RE_FOLDER_HEADER = re.compile(r"Incelenen(?: kaynak)? klasor(?:\(ler\))?\s*:\s*(.+)")
+
+
+def _parse_tag_input(val: Any) -> List[str]:
+    if isinstance(val, list):
+        raw = [str(x).strip() for x in val]
+    elif isinstance(val, str):
+        raw = [x.strip() for x in val.split(",")]
+    else:
+        raw = []
+    out: List[str] = []
+    seen = set()
+    for t in raw:
+        if not t:
+            continue
+        low = t.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(t[:60])
+    return out
+
+
+def _pick_folder_native(title: str = "Klasor Secin") -> Tuple[bool, str, str]:
+    """
+    Windows'ta gercek klasor secme penceresini (tkinter.filedialog.askdirectory) acar.
+    Donus: (ok, secilen_yol, hata_mesaji)
+    """
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception as exc:
+        return False, "", f"Klasor secici (tkinter) kullanilamiyor: {exc}. Yolu kutuya yapistirabilirsiniz."
+
+    with TK_DIALOG_LOCK:
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            selected = filedialog.askdirectory(title=title, mustexist=False)
+            return True, str(selected or "").strip(), ""
+        except Exception as exc:
+            return False, "", f"Klasor secme penceresi acilamadi: {exc}"
+        finally:
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+
+
+class JobManager:
+    """Arka planda index_library.py alt surecini tek-is kilidiyle yonetir ve canli ilerleme cikartir."""
+
+    def __init__(self, library_path: Path, undo_log_path: Path) -> None:
+        self.library_path = library_path
+        self.undo_log_path = undo_log_path
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._stop_requested = False
+
+        self.running = False
+        self.status = "idle"  # idle | running | completed | stopped | failed
+        self.job_type = ""
+        self.job_title = ""
+        self.model = ""
+        self.folder = ""
+        self.started_at: Optional[str] = None
+        self.finished_at: Optional[str] = None
+        self.exit_code: Optional[int] = None
+        self.progress_done = 0
+        self.progress_total = 0
+        self.progress_percent = 0.0
+        self.eta = ""
+        self.logs: Deque[str] = deque(maxlen=80)
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "running": self.running,
+                "status": self.status,
+                "jobType": self.job_type,
+                "jobTitle": self.job_title,
+                "model": self.model,
+                "folder": self.folder,
+                "startedAt": self.started_at,
+                "finishedAt": self.finished_at,
+                "exitCode": self.exit_code,
+                "progressDone": self.progress_done,
+                "progressTotal": self.progress_total,
+                "progressPercent": round(self.progress_percent, 1),
+                "eta": self.eta,
+                "logs": list(self.logs)[-40:],
+            }
+
+    def start_job(self, job_type: str, params: Dict[str, Any]) -> Tuple[bool, str, int]:
+        jtype = str(job_type or "").strip().lower()
+        script_path = SCRIPT_DIR / "index_library.py"
+        if not script_path.is_file():
+            return False, f"index_library.py bulunamadi: {script_path}", 500
+
+        cmd: List[str] = [
+            sys.executable,
+            "-u",
+            str(script_path),
+            "--library",
+            str(self.library_path),
+            "--undo-log",
+            str(self.undo_log_path),
+        ]
+
+        title = ""
+        init_model = ""
+        init_folder = ""
+
+        if jtype == "scan":
+            source = str(params.get("source") or "").strip().strip('"').strip("'")
+            mode = str(params.get("mode") or "copy").strip().lower()
+            dest = str(params.get("dest") or "").strip().strip('"').strip("'")
+            model = str(params.get("model") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+            raw_limit = params.get("limit")
+            if not source or not Path(source).exists():
+                return False, f"Gecerli bir kaynak klasor secin (bulunamadi: {source or '-'}).", 400
+            if mode not in ("index", "copy", "move"):
+                return False, f"Gecersiz tarama modu: {mode}", 400
+            if mode in ("copy", "move") and not dest:
+                return False, f"'{mode}' modu icin hedef klasor belirtmelisiniz.", 400
+            cmd.extend(["--source", source, "--mode", mode, "--model", model])
+            if mode in ("copy", "move") and dest:
+                cmd.extend(["--dest", dest])
+            if raw_limit not in (None, "", 0, "0"):
+                try:
+                    lim_val = int(raw_limit)
+                    if lim_val > 0:
+                        cmd.extend(["--limit", str(lim_val)])
+                except ValueError:
+                    return False, "Limit degeri pozitif tam sayi olmalidir.", 400
+            mode_tr = {"index": "Sadece Indeksle", "copy": "Kopyala", "move": "Tasi"}[mode]
+            title = f"Yeni Klasor Tarama & Tasnif ({mode_tr})"
+            init_model = model
+            init_folder = f"{source} -> {dest}" if dest else source
+
+        elif jtype == "fix-names":
+            cmd.append("--fix-names")
+            title = "Eski/Anlamsiz Isimleri Basliktan Duzelt (--fix-names)"
+            init_model = "Sifir API (Yerel)"
+            init_folder = str(self.library_path.parent)
+
+        elif jtype == "audit-quality":
+            model = str(params.get("model") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+            cmd.extend(["--audit-quality", "--model", model])
+            title = "2 Katmanli Kalite Denetimi (--audit-quality)"
+            init_model = model
+            init_folder = str(self.library_path.parent)
+
+        else:
+            return False, f"Bilinmeyen islem turu: {jtype}", 400
+
+        with self._lock:
+            if self.running:
+                return False, f"Zaten aktif bir islem calisiyor: {self.job_title}", 409
+
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONUNBUFFERED"] = "1"
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(SCRIPT_DIR),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                )
+            except Exception as exc:
+                return False, f"Alt surec baslatilamadi: {exc}", 500
+
+            self._proc = proc
+            self._stop_requested = False
+            self.running = True
+            self.status = "running"
+            self.job_type = jtype
+            self.job_title = title
+            self.model = init_model
+            self.folder = init_folder
+            self.started_at = utc_now_iso()
+            self.finished_at = None
+            self.exit_code = None
+            self.progress_done = 0
+            self.progress_total = 0
+            self.progress_percent = 0.0
+            self.eta = "hesaplaniyor..."
+            self.logs.clear()
+            self.logs.append(f"[Baslatildi] {title}")
+
+        t = threading.Thread(target=self._reader_loop, args=(proc,), daemon=True)
+        t.start()
+        return True, "Islem baslatildi.", 200
+
+    def stop_job(self) -> Dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            if not self.running or proc is None:
+                return {"ok": True, "stopped": False, "message": "Aktif calisan islem yok."}
+            self._stop_requested = True
+            self.logs.append("[Durdurma Istegi] Kullanici tarafindan durduruluyor...")
+
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        except Exception:
+            pass
+        return {"ok": True, "stopped": True, "message": "Islem durduruldu."}
+
+    def _parse_line_locked(self, line: str) -> None:
+        m_sw = RE_MODEL_SWITCH.search(line)
+        if m_sw:
+            self.model = m_sw.group(1).strip()
+        else:
+            m_mh = RE_MODEL_HEADER.search(line)
+            if m_mh:
+                self.model = m_mh.group(1).strip()
+            else:
+                m_mi = RE_MODEL_INLINE.search(line)
+                if m_mi:
+                    self.model = m_mi.group(1).strip()
+
+        m_fh = RE_FOLDER_HEADER.search(line)
+        if m_fh:
+            self.folder = m_fh.group(1).strip()
+
+        m_tot = RE_TOTAL_HINT.search(line)
+        if m_tot and self.progress_total == 0:
+            try:
+                self.progress_total = int(m_tot.group(1))
+            except ValueError:
+                pass
+
+        m_auto = RE_AUTOSAVE_PROGRESS.search(line)
+        if m_auto:
+            done_v = int(m_auto.group(1))
+            tot_v = max(1, int(m_auto.group(2)))
+            self.progress_done = done_v
+            self.progress_total = tot_v
+            self.progress_percent = min(100.0, (done_v / tot_v) * 100.0)
+            self.eta = m_auto.group(3).strip()
+            return
+
+        m_file = RE_FILE_PROGRESS.search(line)
+        if m_file:
+            self.progress_done = int(m_file.group(1))
+            self.progress_total = max(1, int(m_file.group(2)))
+            self.progress_percent = min(100.0, float(m_file.group(3)))
+            return
+
+        m_batch = RE_BATCH_PROGRESS.search(line)
+        if m_batch:
+            tot_v = max(1, int(m_batch.group(2)))
+            self.progress_total = tot_v
+            self.progress_percent = min(100.0, float(m_batch.group(3)))
+            self.eta = m_batch.group(4).strip()
+
+    def _reader_loop(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    with self._lock:
+                        self.logs.append(line)
+                        self._parse_line_locked(line)
+        except Exception as exc:
+            with self._lock:
+                self.logs.append(f"[Log Okuma Hatasi] {exc}")
+        finally:
+            code = proc.wait()
+            with self._lock:
+                self.exit_code = code
+                self.finished_at = utc_now_iso()
+                self.running = False
+                if self._stop_requested:
+                    self.status = "stopped"
+                    self.eta = "Durduruldu"
+                    self.logs.append("[Durduruldu] Islem kullanici tarafindan sonlandirildi.")
+                elif code == 0:
+                    self.status = "completed"
+                    if self.progress_total > 0:
+                        self.progress_done = self.progress_total
+                    self.progress_percent = 100.0
+                    self.eta = "Tamamlandi"
+                    self.logs.append("[Tamamlandi] Islem basariyla sona erdi.")
+                else:
+                    self.status = "failed"
+                    self.eta = f"Hata (kod {code})"
+                    self.logs.append(f"[Hata] Islem kod {code} ile sonlandi.")
+                if self._proc is proc:
+                    self._proc = None
+
+
+def _rename_item_on_disk(
+    item: Dict[str, Any],
+    new_clean_name: str,
+    new_category: str,
+    undo_log_path: Path,
+) -> Tuple[bool, str]:
+    """
+    Mevcut dosyayi diskte yeni kategori / temiz isimle gunceller ve undo_log.json'a kaydeder.
+    Not: Dosya mevcut konumda degilse hata dondurur.
+    """
+    current_path = Path(str(item.get("path") or ""))
+    if not current_path.is_file():
+        raise FileNotFoundError(f"Dosya diskte bulunamadi: {current_path}")
+
+    safe_clean = sanitize_clean_name(new_clean_name, fallback=current_path.stem)
+    safe_cat = new_category if new_category in CATEGORY_SET else "Diger"
+    ext = current_path.suffix or str(item.get("extension") or "")
+
+    parent = current_path.parent
+    if parent.name in CATEGORY_SET:
+        base_root = parent.parent
+        target_dir = base_root / safe_cat
+        target_path = resolve_unique_dest_path(base_root, safe_cat, safe_clean, ext)
+    else:
+        target_dir = parent
+        target_path = target_dir / f"{safe_clean}{ext.lower()}"
+        if target_path.resolve() != current_path.resolve() and target_path.exists():
+            idx = 2
+            while True:
+                cand = target_dir / f"{safe_clean}_{idx:02d}{ext.lower()}"
+                if not cand.exists():
+                    target_path = cand
+                    break
+                idx += 1
+
+    if target_path.resolve() == current_path.resolve():
+        return False, "Dosya adi ve klasoru zaten ayni."
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    old_resolved = current_path.resolve()
+    shutil.move(str(old_resolved), str(target_path))
+    new_resolved = target_path.resolve()
+
+    undo_entries = load_undo_log(undo_log_path)
+    undo_entries.append({
+        "id": str(item.get("id") or ""),
+        "action": "move",
+        "from": str(old_resolved),
+        "to": str(new_resolved),
+        "timestamp": utc_now_iso(),
+    })
+    save_undo_log(undo_log_path, undo_entries)
+
+    item["path"] = str(new_resolved)
+    item["filename"] = new_resolved.name
+    return True, str(new_resolved)
+
+
+def build_html() -> str:
+    categories_json = json.dumps(CATEGORIES, ensure_ascii=False)
+    primary_model_json = json.dumps(PRIMARY_VISION_MODEL)
+    fallback_model_json = json.dumps(FALLBACK_VISION_MODEL)
+    return f"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Belgesel Studyosu v2 — Kisisel Medya Arsiv Yoneticisi</title>
+<style>
+  :root {{
+    --bg: #0B0F17;
+    --panel: #121826;
+    --panel-2: #1A2234;
+    --border: #26324A;
+    --text: #E2E8F0;
+    --muted: #94A3B8;
+    --dim: #64748B;
+    --accent: #D99B26;
+    --ok: #34D399;
+    --warn: #FBBF24;
+    --danger: #F87171;
+    --info: #38BDF8;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+  }}
+  header {{
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(11, 15, 23, 0.96);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px 10px;
+  }}
+  .top-row {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .brand {{
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }}
+  h1 {{
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+  }}
+  h1 span {{ color: var(--accent); }}
+  .stats {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--muted);
+  }}
+  .stat-pill {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 9px;
+  }}
+  .stat-pill b {{ color: var(--text); }}
+  .stat-pill.s-keep {{ border-color: rgba(52,211,153,0.45); color: #A7F3D0; }}
+  .stat-pill.s-review {{ border-color: rgba(251,191,36,0.45); color: #FDE68A; }}
+  .stat-pill.s-reject {{ border-color: rgba(248,113,113,0.45); color: #FCA5A5; }}
+  .folder-strip {{
+    margin-top: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }}
+  .folder-chip {{
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #CBD5E1;
+    max-width: 480px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }}
+  .tabs-bar {{
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    border-top: 1px solid rgba(38,50,74,0.65);
+    padding-top: 10px;
+  }}
+  .tabs {{
+    display: flex;
+    gap: 8px;
+  }}
+  .tab-btn {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    padding: 8px 16px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }}
+  .tab-btn.active {{
+    background: rgba(217,155,38,0.16);
+    border-color: var(--accent);
+    color: #FDE68A;
+  }}
+  .live-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--ok);
+    display: none;
+    box-shadow: 0 0 8px var(--ok);
+    animation: pulse 1.2s infinite;
+  }}
+  .live-dot.on {{ display: inline-block; }}
+  @keyframes pulse {{
+    0%, 100% {{ opacity: 1; transform: scale(1); }}
+    50% {{ opacity: 0.45; transform: scale(0.85); }}
+  }}
+  .mini-job-pill {{
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: rgba(52,211,153,0.14);
+    border: 1px solid rgba(52,211,153,0.45);
+    color: #A7F3D0;
+    font-size: 11px;
+    cursor: pointer;
+  }}
+  .mini-job-pill.show {{ display: inline-flex; }}
+
+  main {{
+    max-width: 1480px;
+    margin: 16px auto 52px;
+    padding: 0 20px;
+  }}
+  .tab-panel {{ display: none; }}
+  .tab-panel.active {{ display: block; }}
+
+  .toolbar-box {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    margin-bottom: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }}
+  .filters, .bulk-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }}
+  .bulk-bar {{
+    padding-top: 8px;
+    border-top: 1px solid rgba(38,50,74,0.75);
+  }}
+  input[type="text"], input[type="number"], select, textarea {{
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-family: inherit;
+    outline: none;
+  }}
+  input:focus, select:focus, textarea:focus {{ border-color: var(--accent); }}
+  .search-input {{ min-width: 240px; flex: 1; }}
+  label.check-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    cursor: pointer;
+    user-select: none;
+    color: var(--muted);
+  }}
+
+  button {{
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    background: var(--panel-2);
+    color: var(--text);
+  }}
+  button:hover:not(:disabled) {{ filter: brightness(1.12); }}
+  button:disabled {{ opacity: 0.45; cursor: not-allowed; }}
+  button.primary {{ background: var(--accent); color: #0B0F17; border-color: var(--accent); }}
+  button.disk {{ background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.45); color: #BAE6FD; }}
+  button.keep-btn {{ background: rgba(16,185,129,0.16); border-color: rgba(52,211,153,0.5); color: #6EE7B7; }}
+  button.reject-btn {{ background: rgba(239,68,68,0.16); border-color: rgba(248,113,113,0.5); color: #FCA5A5; }}
+  button.quarantine-btn {{ background: rgba(245,158,11,0.16); border-color: rgba(251,191,36,0.55); color: #FDE68A; }}
+  button.delete-btn {{ background: rgba(220,38,38,0.22); border-color: rgba(248,113,113,0.65); color: #FECACA; }}
+  button.undo-btn {{ background: rgba(99,102,241,0.18); border-color: rgba(129,140,248,0.5); color: #C7D2FE; }}
+  button.danger {{ background: rgba(248,113,113,0.12); border-color: rgba(248,113,113,0.4); color: #FCA5A5; margin-left: auto; }}
+
+  .banner {{
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    background: rgba(52,211,153,0.12);
+    border: 1px solid rgba(52,211,153,0.45);
+    color: #A7F3D0;
+    display: none;
+  }}
+  .banner.show {{ display: block; }}
+  .banner.err {{
+    background: rgba(248,113,113,0.12);
+    border-color: rgba(248,113,113,0.45);
+    color: #FCA5A5;
+  }}
+
+  .grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(365px, 1fr));
+    gap: 16px;
+  }}
+  .card {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }}
+  .card.reviewed {{ border-color: rgba(52,211,153,0.35); }}
+  .card.excluded {{ opacity: 0.64; border-color: rgba(248,113,113,0.4); }}
+  .media-box {{
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #05070B;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }}
+  .media-box img, .media-box video {{
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }}
+  .badges, .badges-bottom {{
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    display: flex;
+    justify-content: space-between;
+    pointer-events: none;
+    gap: 6px;
+  }}
+  .badges {{ top: 8px; }}
+  .badges-bottom {{ bottom: 8px; align-items: center; }}
+  .badge {{
+    background: rgba(11,15,23,0.84);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 4px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #E2E8F0;
+  }}
+  .badge.ai {{ border-color: rgba(217,155,38,0.5); color: #FDE68A; }}
+  .badge.real {{ border-color: rgba(56,189,248,0.5); color: #BAE6FD; }}
+  .badge.q-keep {{ background: rgba(16,185,129,0.24); border-color: rgba(52,211,153,0.65); color: #6EE7B7; }}
+  .badge.q-review {{ background: rgba(245,158,11,0.24); border-color: rgba(251,191,36,0.65); color: #FDE68A; }}
+  .badge.q-reject {{ background: rgba(239,68,68,0.26); border-color: rgba(248,113,113,0.7); color: #FCA5A5; }}
+  .badge.q-none {{ background: rgba(100,116,139,0.24); border-color: rgba(148,163,184,0.4); color: #CBD5E1; }}
+  .badge.orig-lock {{ background: rgba(56,189,248,0.18); border-color: rgba(56,189,248,0.5); color: #BAE6FD; }}
+
+  .card-body {{
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }}
+  .path-line {{
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .reasons-row {{ display: flex; flex-wrap: wrap; gap: 5px; }}
+  .reason-chip {{
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(248,113,113,0.12);
+    border: 1px solid rgba(248,113,113,0.35);
+    color: #FCA5A5;
+  }}
+  .reason-chip.warn {{
+    background: rgba(251,191,36,0.12);
+    border-color: rgba(251,191,36,0.35);
+    color: #FDE68A;
+  }}
+  .quality-actions {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }}
+  .field-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }}
+  .field {{ display: flex; flex-direction: column; gap: 3px; }}
+  .field label {{
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--dim);
+  }}
+  .actions {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }}
+  .status-msg {{ font-size: 11px; min-height: 15px; color: var(--ok); }}
+  .status-msg.err {{ color: var(--danger); }}
+  .empty {{
+    text-align: center;
+    padding: 48px 20px;
+    color: var(--muted);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }}
+
+  /* Sekme 2: Tarama & Bakim Araclari */
+  .tools-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }}
+  .tool-card {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }}
+  .tool-card h2 {{
+    margin: 0;
+    font-size: 15px;
+    color: var(--text);
+  }}
+  .tool-desc {{
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.45;
+  }}
+  .picker-row {{
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }}
+  .picker-row input {{ flex: 1; min-width: 0; }}
+  .tool-footer {{
+    margin-top: auto;
+    padding-top: 6px;
+    display: flex;
+    justify-content: flex-end;
+  }}
+
+  .monitor-card {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }}
+  .monitor-head {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }}
+  .monitor-meta {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+  }}
+  .meta-pill {{
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    color: var(--muted);
+  }}
+  .meta-pill b {{ color: var(--text); }}
+  .progress-wrap {{
+    width: 100%;
+    height: 22px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    overflow: hidden;
+    position: relative;
+  }}
+  .progress-fill {{
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #D99B26, #34D399);
+    transition: width 0.35s ease;
+  }}
+  .progress-label {{
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: #F8FAFC;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.85);
+  }}
+  .log-box {{
+    background: #060910;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    height: 280px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: #CBD5E1;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }}
+
+  /* Onay Modali */
+  .modal-backdrop {{
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 15, 0.78);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    padding: 16px;
+  }}
+  .modal-backdrop.show {{ display: flex; }}
+  .modal {{
+    background: var(--panel);
+    border: 1px solid rgba(248,113,113,0.55);
+    border-radius: 12px;
+    max-width: 560px;
+    width: 100%;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }}
+  .modal h3 {{ margin: 0; font-size: 16px; color: #FECACA; }}
+  .modal-list {{
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    color: #CBD5E1;
+    line-height: 1.55;
+  }}
+  .modal-actions {{
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }}
+</style>
+</head>
+<body>
+<header>
+  <div class="top-row">
+    <div class="brand">
+      <h1>Belgesel Studyosu · <span>Kisisel Medya Arsiv Yoneticisi</span></h1>
+      <div id="miniJobPill" class="mini-job-pill" onclick="switchTab('tools')">
+        <span class="live-dot on"></span>
+        <span id="miniJobText">Islem suruyor...</span>
+      </div>
+    </div>
+    <div class="stats" id="statsBar">Yukleniyor...</div>
+  </div>
+  <div class="folder-strip" id="folderStrip">Arsiv klasorleri okunuyor...</div>
+  <div class="tabs-bar">
+    <div class="tabs">
+      <button type="button" id="tabBtnGallery" class="tab-btn active" onclick="switchTab('gallery')">
+        &#x1F5BC;&#xFE0F; Arsivim &amp; Kalite Kontrol
+      </button>
+      <button type="button" id="tabBtnTools" class="tab-btn" onclick="switchTab('tools')">
+        &#x2699;&#xFE0F; Tarama &amp; Bakim Araclari
+        <span id="toolsLiveDot" class="live-dot"></span>
+      </button>
+    </div>
+    <button type="button" onclick="loadItems()">Listeyi Yenile</button>
+  </div>
+</header>
+
+<main>
+  <div id="topBanner" class="banner"></div>
+
+  <!-- SEKME 1: ARSIVIM & KALITE KONTROL -->
+  <section id="tabGallery" class="tab-panel active">
+    <div class="toolbar-box">
+      <div class="filters">
+        <input id="fSearch" class="search-input" type="text" placeholder="Baslik, etiket, donem, sebep veya dosya adi ara..." />
+        <select id="fCategory"><option value="">Tum Kategoriler</option></select>
+        <select id="fKind">
+          <option value="">Tum Turler</option>
+          <option value="image">Resim</option>
+          <option value="video">Video</option>
+        </select>
+        <select id="fOrient">
+          <option value="">Tum Yonler</option>
+          <option value="landscape">Yatay (16:9)</option>
+          <option value="portrait">Dikey</option>
+          <option value="square">Kare</option>
+        </select>
+        <select id="fOrigin">
+          <option value="">Koken (Tumu)</option>
+          <option value="real">Gercek (real)</option>
+          <option value="ai">Yapay Zeka (ai)</option>
+        </select>
+        <select id="fQuality">
+          <option value="">Kalite (Tumu)</option>
+          <option value="keep">&#x2705; Keep (Onayli)</option>
+          <option value="review">&#x26A0;&#xFE0F; Review (Incele)</option>
+          <option value="reject">&#x274C; Reject (Elenen)</option>
+        </select>
+        <label class="check-pill"><input id="fUnreviewed" type="checkbox" /> Sadece Incelenmemisler</label>
+        <label class="check-pill"><input id="fExcluded" type="checkbox" /> Gizlenenleri Goster</label>
+      </div>
+      <div class="bulk-bar">
+        <button type="button" class="quarantine-btn" id="btnQuarantine" onclick="quarantineRejected()">
+          &#x1F4E6; Elenenleri _ELENENLER Karantinasina Tasi (Geri Alinabilir)
+        </button>
+        <button type="button" class="delete-btn" id="btnDeleteRejected" onclick="openDeleteRejectedModal()">
+          &#x1F5D1;&#xFE0F; Elenenleri Kalici Sil (Diskten Temizle)
+        </button>
+        <button type="button" class="undo-btn" id="btnUndo" onclick="runUndoAction()">
+          &#x21A9;&#xFE0F; Son Tasima / Karantinayi Geri Al
+        </button>
+      </div>
+    </div>
+    <div id="grid" class="grid"></div>
+  </section>
+
+  <!-- SEKME 2: TARAMA & BAKIM ARACLARI -->
+  <section id="tabTools" class="tab-panel">
+    <div class="tools-grid">
+      <!-- Kart 1: Yeni Klasor Tara & Tasnif Et -->
+      <div class="tool-card">
+        <h2>1. Yeni Klasor Tara &amp; Tasnif Et</h2>
+        <p class="tool-desc">Kaynak klasordeki resim ve videolari 8'li toplu Gemini Vision analiziyle etiketler, isimlendirir ve istege bagli kopyalar/tasir.</p>
+        <div class="field">
+          <label>Kaynak Klasor</label>
+          <div class="picker-row">
+            <input type="text" id="tScanSource" placeholder="Orn: D:\\HamMedya" />
+            <button type="button" class="disk" onclick="pickFolderInto('tScanSource', 'Kaynak Medya Klasorunu Secin')">&#x1F4C1; Gozat</button>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>Islem Modu</label>
+            <select id="tScanMode" onchange="toggleDestField()">
+              <option value="copy" selected>Kopyala (Onerilen - Yedek Korunur)</option>
+              <option value="index">Sadece Indeksle (Yerinde)</option>
+              <option value="move">Tasi (Geri Alinabilir)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Yapay Zeka Modeli</label>
+            <select id="tScanModel">
+              <option value={primary_model_json}>Gemini 3.1 Flash Lite (Hizli)</option>
+              <option value={fallback_model_json}>Gemini 4 Hydrogen (En Akilli)</option>
+            </select>
+          </div>
+        </div>
+        <div class="field" id="tScanDestWrap">
+          <label>Hedef Duzenli Klasor</label>
+          <div class="picker-row">
+            <input type="text" id="tScanDest" placeholder="Orn: D:\\DuzenliArsiv" />
+            <button type="button" class="disk" onclick="pickFolderInto('tScanDest', 'Hedef Duzenli Arsiv Klasorunu Secin')">&#x1F4C1; Gozat</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Dosya Limiti (Opsiyonel — Hepsi icin bos birakin)</label>
+          <input type="number" id="tScanLimit" min="0" placeholder="Bos = tum yeni dosyalar" />
+        </div>
+        <div class="tool-footer">
+          <button type="button" class="primary job-start-btn" onclick="startScanJob()">&#x25B6;&#xFE0F; Taramayi Baslat</button>
+        </div>
+      </div>
+
+      <!-- Kart 2: Eski Isimleri Duzelt -->
+      <div class="tool-card">
+        <h2>2. Eski / Anlamsiz Isimleri Basliktan Duzelt</h2>
+        <p class="tool-desc">Sifir API maliyetiyle <code>--fix-names</code> calistirir: kisa veya anlamsiz dosya adlarini mevcut Turkce basliklardan (titleTr) betimleyici ASCII isimlere donusturur ve <code>undo_log.json</code>'a kaydeder.</p>
+        <div class="meta-pill">Maliyet: <b>0 API istegi (Aninda)</b></div>
+        <div class="meta-pill">Guvenlik: <b>Yalnizca tasnif edilmis kopyalari yeniden adlandirir</b></div>
+        <div class="tool-footer">
+          <button type="button" class="primary job-start-btn" onclick="startFixNamesJob()">&#x25B6;&#xFE0F; Isimleri Duzelt</button>
+        </div>
+      </div>
+
+      <!-- Kart 3: 2 Katmanli Kalite Denetimi -->
+      <div class="tool-card">
+        <h2>3. 2 Katmanli Kalite Denetimi</h2>
+        <p class="tool-desc"><code>--audit-quality</code> calistirir: Katman 1 (0 API) dusuk cozunurluk/dikey/kisa videolari eler; Katman 2 (8'li Vision) filigran, cizgi film, bulaniklik ve YZ bozulmalarini puanlar.</p>
+        <div class="field">
+          <label>Kalite Hakemi Modeli</label>
+          <select id="tAuditModel">
+            <option value={primary_model_json}>Gemini 3.1 Flash Lite (Hizli &amp; Kanitlanmis)</option>
+            <option value={fallback_model_json}>Gemini 4 Hydrogen (En Akilli)</option>
+          </select>
+        </div>
+        <div class="meta-pill">Yedekleme: <b>404 veya tum anahtar kotasinda otomatik diger modele gecer</b></div>
+        <div class="tool-footer">
+          <button type="button" class="primary job-start-btn" onclick="startAuditJob()">&#x25B6;&#xFE0F; Kalite Denetimini Baslat</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Canli Islem Izleyici -->
+    <div class="monitor-card">
+      <div class="monitor-head">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:15px;">Canli Islem Izleyici</h2>
+          <span id="jobStatusBadge" class="badge q-none">HAZIR</span>
+        </div>
+        <button type="button" id="btnStopJob" class="delete-btn" onclick="stopActiveJob()" disabled>&#x23F9;&#xFE0F; Durdur</button>
+      </div>
+      <div class="monitor-meta">
+        <span class="meta-pill">Gorev: <b id="jmTitle">-</b></span>
+        <span class="meta-pill">Aktif Model: <b id="jmModel">-</b></span>
+        <span class="meta-pill">Incelenen Klasor: <b id="jmFolder">-</b></span>
+        <span class="meta-pill">Tahmini Kalan (ETA): <b id="jmEta">-</b></span>
+      </div>
+      <div class="progress-wrap">
+        <div id="jmProgressFill" class="progress-fill"></div>
+        <div id="jmProgressText" class="progress-label">0 / 0 | %0.0</div>
+      </div>
+      <div id="jmLogs" class="log-box">Henuz bir islem baslatilmadi. Yukaridaki kartlardan bir islem secip Baslat'a basin.</div>
+    </div>
+  </section>
+</main>
+
+<!-- Kalici Silme Onay Modali -->
+<div id="deleteModal" class="modal-backdrop">
+  <div class="modal">
+    <h3>&#x26A0;&#xFE0F; Elenen Dosyalari Kalici Silme Onayi</h3>
+    <div id="deleteModalBody" class="modal-list">Hesaplaniyor...</div>
+    <div class="modal-actions">
+      <button type="button" onclick="closeDeleteModal()">Vazgec</button>
+      <button type="button" id="btnConfirmDeleteRejected" class="delete-btn" onclick="confirmDeleteRejected()">Evet, Diskten Kalici Sil</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const CATEGORIES = {categories_json};
+const catSelect = document.getElementById('fCategory');
+for (const c of CATEGORIES) {{
+  const opt = document.createElement('option');
+  opt.value = c;
+  opt.textContent = c;
+  catSelect.appendChild(opt);
+}}
+
+let searchTimer = null;
+let wasJobRunning = false;
+
+for (const id of ['fCategory', 'fKind', 'fOrient', 'fOrigin', 'fQuality', 'fUnreviewed', 'fExcluded']) {{
+  document.getElementById(id).addEventListener('change', loadItems);
+}}
+document.getElementById('fSearch').addEventListener('input', () => {{
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadItems, 220);
+}});
+
+function esc(s) {{
+  return String(s ?? '').replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m]));
+}}
+
+function formatBytes(bytes) {{
+  const b = Number(bytes || 0);
+  if (b <= 0) return '0 MB';
+  if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  return (b / (1024 * 1024)).toFixed(1) + ' MB';
+}}
+
+function switchTab(name) {{
+  const isGallery = name === 'gallery';
+  document.getElementById('tabGallery').classList.toggle('active', isGallery);
+  document.getElementById('tabTools').classList.toggle('active', !isGallery);
+  document.getElementById('tabBtnGallery').classList.toggle('active', isGallery);
+  document.getElementById('tabBtnTools').classList.toggle('active', !isGallery);
+}}
+
+function toggleDestField() {{
+  const mode = document.getElementById('tScanMode').value;
+  document.getElementById('tScanDestWrap').style.display = mode === 'index' ? 'none' : 'flex';
+}}
+toggleDestField();
+
+function showBanner(msg, isErr) {{
+  const el = document.getElementById('topBanner');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'banner show' + (isErr ? ' err' : '');
+}}
+
+function qualityMeta(item) {{
+  const v = String(item.qualityVerdict || '').toLowerCase();
+  const sc = Number.isFinite(Number(item.qualityScore)) ? Number(item.qualityScore) : null;
+  if (v === 'keep') return {{ cls: 'q-keep', label: `${{sc !== null ? sc + '/10 · ' : ''}}KEEP` }};
+  if (v === 'review') return {{ cls: 'q-review', label: `${{sc !== null ? sc + '/10 · ' : ''}}REVIEW` }};
+  if (v === 'reject') return {{ cls: 'q-reject', label: `${{sc !== null ? sc + '/10 · ' : ''}}REJECT` }};
+  return {{ cls: 'q-none', label: 'PUANSIZ' }};
+}}
+
+async function loadItems() {{
+  const params = new URLSearchParams();
+  const q = document.getElementById('fSearch').value.trim();
+  const cat = document.getElementById('fCategory').value;
+  const kind = document.getElementById('fKind').value;
+  const orient = document.getElementById('fOrient').value;
+  const origin = document.getElementById('fOrigin').value;
+  const quality = document.getElementById('fQuality').value;
+  if (q) params.set('q', q);
+  if (cat) params.set('category', cat);
+  if (kind) params.set('mediaKind', kind);
+  if (orient) params.set('orientation', orient);
+  if (origin) params.set('originGuess', origin);
+  if (quality) params.set('quality', quality);
+  if (document.getElementById('fUnreviewed').checked) params.set('unreviewed', '1');
+  if (document.getElementById('fExcluded').checked) params.set('includeExcluded', '1');
+
+  const res = await fetch('/api/items?' + params.toString());
+  const data = await res.json();
+  const s = data.stats || {{}};
+  const f = data.folders || {{}};
+
+  document.getElementById('statsBar').innerHTML = `
+    <span class="stat-pill">Toplam: <b>${{s.total || 0}}</b> (${{formatBytes(f.totalBytes)}})</span>
+    <span class="stat-pill">Resim: <b>${{s.images || 0}}</b> · Video: <b>${{s.videos || 0}}</b></span>
+    <span class="stat-pill s-keep">&#x2705; Keep: <b>${{s.keep || 0}}</b></span>
+    <span class="stat-pill s-review">&#x26A0;&#xFE0F; Review: <b>${{s.review || 0}}</b></span>
+    <span class="stat-pill s-reject">&#x274C; Reject: <b>${{s.reject || 0}}</b></span>
+    <span class="stat-pill">Gosterilen: <b>${{data.filteredCount || 0}}</b></span>
+  `;
+
+  const activeFolders = f.activeFolders || [];
+  const folderStrip = document.getElementById('folderStrip');
+  if (activeFolders.length === 0) {{
+    folderStrip.innerHTML = '<span>Kutuphane henuz bos. "Tarama &amp; Bakim Araclari" sekmesinden bir klasor tarayin.</span>';
+  }} else {{
+    const chips = activeFolders.slice(0, 4).map(
+      x => `<span class="folder-chip" title="${{esc(x.path)}}">&#x1F4C2; ${{esc(x.path)}} (${{x.count}})</span>`
+    ).join('');
+    const more = activeFolders.length > 4 ? `<span class="folder-chip">+${{activeFolders.length - 4}} klasor daha</span>` : '';
+    folderStrip.innerHTML = `<span>Arsiv Klasorleri:</span> ${{chips}} ${{more}}`;
+  }}
+
+  const grid = document.getElementById('grid');
+  if (!data.items || data.items.length === 0) {{
+    grid.innerHTML = '<div class="empty">Bu filtrelere uygun medya kaydi bulunamadi.</div>';
+    return;
+  }}
+
+  grid.innerHTML = data.items.map(item => {{
+    const mediaEl = item.mediaKind === 'video'
+      ? `<video controls preload="metadata" src="/media/${{encodeURIComponent(item.id)}}?t=${{Date.now()}}"></video>`
+      : `<img loading="lazy" src="/media/${{encodeURIComponent(item.id)}}?t=${{Date.now()}}" alt="${{esc(item.titleTr)}}" />`;
+    const durTag = item.durationSec ? ` · ${{item.durationSec}}s` : '';
+    const catOptions = CATEGORIES.map(c => `<option value="${{esc(c)}}" ${{c === item.category ? 'selected' : ''}}>${{esc(c)}}</option>`).join('');
+    const cardCls = `card ${{item.reviewed ? 'reviewed' : ''}} ${{item.excluded ? 'excluded' : ''}}`;
+    const qm = qualityMeta(item);
+    const reasons = Array.isArray(item.qualityReasons) ? item.qualityReasons : [];
+    const reasonChipCls = item.qualityVerdict === 'review' ? 'reason-chip warn' : 'reason-chip';
+    const reasonsHtml = reasons.length
+      ? `<div class="reasons-row">${{reasons.map(r => `<span class="${{reasonChipCls}}">${{esc(r)}}</span>`).join('')}}</div>`
+      : '';
+    const isOrig = Boolean(item.isOriginal);
+    const deleteBtnHtml = isOrig
+      ? `<span class="badge orig-lock" title="Orijinal kaynak klasorundeki dosya guvenlik icin silinemez">Orijinal Korunuyor</span>`
+      : `<button type="button" class="delete-btn" onclick="deleteSingleCopy('${{esc(item.id)}}', '${{esc(item.filename || item.cleanName)}}')">&#x1F5D1;&#xFE0F; Kopyayi Sil</button>`;
+
+    return `
+      <article class="${{cardCls}}" data-id="${{esc(item.id)}}">
+        <div class="media-box">
+          ${{mediaEl}}
+          <div class="badges">
+            <span class="badge">${{item.mediaKind === 'video' ? 'VIDEO' : 'RESIM'}} · ${{item.width || 0}}x${{item.height || 0}}${{durTag}}</span>
+            <span class="badge ${{item.originGuess === 'ai' ? 'ai' : 'real'}}">${{item.originGuess === 'ai' ? 'YZ' : 'GERCEK'}}${{item.reviewed ? ' · OK' : ''}}</span>
+          </div>
+          <div class="badges-bottom">
+            <span class="badge ${{qm.cls}}">${{esc(qm.label)}}</span>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="path-line" title="${{esc(item.path)}}">${{esc(item.path)}}</div>
+          ${{reasonsHtml}}
+          <div class="quality-actions">
+            <button type="button" class="keep-btn" onclick="setQuality('${{esc(item.id)}}', 'keep', ${{Number(item.qualityScore) || 0}})">Kurtar &amp; Onayla</button>
+            <button type="button" class="reject-btn" onclick="setQuality('${{esc(item.id)}}', 'reject', ${{Number(item.qualityScore) || 0}})">Kalitesiz Isaretle (Ele)</button>
+            ${{deleteBtnHtml}}
+          </div>
+          <div class="field">
+            <label>Baslik (TR)</label>
+            <input type="text" class="in-titleTr" value="${{esc(item.titleTr)}}" />
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label>Temiz Dosya Adi</label>
+              <input type="text" class="in-cleanName" value="${{esc(item.cleanName)}}" />
+            </div>
+            <div class="field">
+              <label>Kategori</label>
+              <select class="in-category">${{catOptions}}</select>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label>Donem (Era)</label>
+              <input type="text" class="in-era" value="${{esc(item.era)}}" />
+            </div>
+            <div class="field">
+              <label>Koken</label>
+              <select class="in-originGuess">
+                <option value="real" ${{item.originGuess !== 'ai' ? 'selected' : ''}}>Gercek (real)</option>
+                <option value="ai" ${{item.originGuess === 'ai' ? 'selected' : ''}}>Yapay Zeka (ai)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Etiketler (TR - virgulle)</label>
+            <input type="text" class="in-tagsTr" value="${{esc((item.tagsTr || []).join(', '))}}" />
+          </div>
+          <div class="field">
+            <label>Etiketler (EN - virgulle)</label>
+            <input type="text" class="in-tagsEn" value="${{esc((item.tagsEn || []).join(', '))}}" />
+          </div>
+          <div class="field">
+            <label>Aciklama (TR)</label>
+            <textarea rows="2" class="in-descriptionTr">${{esc(item.descriptionTr || '')}}</textarea>
+          </div>
+          <div class="actions">
+            <button type="button" class="primary" onclick="saveCard('${{esc(item.id)}}', false)">Kaydet</button>
+            <button type="button" class="disk" onclick="saveCard('${{esc(item.id)}}', true)">Diskte Adi/Kategoriyi Guncelle</button>
+            <button type="button" class="danger" onclick="toggleExclude('${{esc(item.id)}}', ${{item.excluded ? 'false' : 'true'}})">
+              ${{item.excluded ? 'Geri Al' : 'Gizle / Cikar'}}
+            </button>
+          </div>
+          <div class="status-msg"></div>
+        </div>
+      </article>
+    `;
+  }}).join('');
+}}
+
+async function setQuality(id, verdict, currentScore) {{
+  const payload = verdict === 'keep'
+    ? {{
+        qualityVerdict: 'keep',
+        qualityScore: Math.max(8, Number.isFinite(currentScore) ? currentScore : 8),
+        qualityReasons: [],
+        excluded: false,
+        reviewed: true,
+      }}
+    : {{
+        qualityVerdict: 'reject',
+        qualityScore: 2,
+        qualityReasons: ['manuel_kalitesiz'],
+        excluded: true,
+        reviewed: true,
+      }};
+  try {{
+    const res = await fetch('/api/items/' + encodeURIComponent(id), {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(payload),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Kalite guncelleme hatasi');
+    showBanner(
+      verdict === 'keep'
+        ? 'Kayit kurtarildi ve onaylandi (keep, aktif).'
+        : 'Kayit kalitesiz (reject) olarak isaretlendi ve gizlendi.',
+      false
+    );
+    loadItems();
+  }} catch (err) {{
+    showBanner('Hata: ' + err.message, true);
+  }}
+}}
+
+async function deleteSingleCopy(id, filename) {{
+  if (!confirm(`"${{filename}}" dosyasinin tasnif edilmis KOPYASI diskten ve kutuphaneden kalici olarak silinecek.\\n(Orijinal yedek klasorunuze dokunulmaz.)\\nDevam edilsin mi?`)) {{
+    return;
+  }}
+  try {{
+    const res = await fetch('/api/items/' + encodeURIComponent(id) + '/delete', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: '{{}}',
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Silme hatasi');
+    showBanner(`Silindi: ${{filename}} (${{formatBytes(data.freedBytes)}} bosaltildi).`, false);
+    loadItems();
+  }} catch (err) {{
+    showBanner('Silme hatasi: ' + err.message, true);
+  }}
+}}
+
+async function quarantineRejected() {{
+  if (!confirm('Tasnif edilmis klasordeki tum "reject" (elenen) dosyalar _ELENENLER altina tasinacak. Hicbir dosya silinmez ve tek tikla geri alinabilir. Devam edilsin mi?')) {{
+    return;
+  }}
+  const btn = document.getElementById('btnQuarantine');
+  btn.disabled = true;
+  try {{
+    const res = await fetch('/api/quarantine-rejected', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: '{{}}',
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Karantina hatasi');
+    showBanner(
+      `_ELENENLER karantina tamamlandi — Tasinan: ${{data.movedCount ?? data.moved ?? 0}}, Zaten karantinada: ${{data.skippedAlreadyQuarantined ?? data.alreadyQuarantined ?? 0}}, Orijinal (korundu): ${{data.skippedOriginal || 0}}`,
+      false
+    );
+    loadItems();
+  }} catch (err) {{
+    showBanner('Karantina hatasi: ' + err.message, true);
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+
+async function openDeleteRejectedModal() {{
+  const modal = document.getElementById('deleteModal');
+  const body = document.getElementById('deleteModalBody');
+  const confirmBtn = document.getElementById('btnConfirmDeleteRejected');
+  body.textContent = 'Silinecek dosyalar hesaplaniyor...';
+  confirmBtn.disabled = true;
+  modal.classList.add('show');
+
+  try {{
+    const res = await fetch('/api/delete-rejected', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ dryRun: true }}),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Onizleme hatasi');
+
+    const cnt = data.deletableCount || 0;
+    const sz = formatBytes(data.deletableBytes || 0);
+    const skipped = data.skippedOriginal || 0;
+    const folders = (data.folders || []).map(x => `<li><code>${{esc(x.path)}}</code> (${{x.count}} dosya)</li>`).join('');
+
+    if (cnt === 0) {{
+      body.innerHTML = `
+        <p style="margin:0;">Silinebilecek (tasnif edilmis kopya) <b>reject</b> dosya bulunamadi.</p>
+        ${{skipped > 0 ? `<p style="margin:8px 0 0;color:#BAE6FD;">Not: ${{skipped}} adet elenen kayit orijinal klasorde oldugu icin guvenlik nedeniyle korunuyor.</p>` : ''}}
+      `;
+      confirmBtn.disabled = true;
+    }} else {{
+      body.innerHTML = `
+        <p style="margin:0 0 8px;"><b>${{cnt}} adet</b> elenmis kopya dosya (<b>${{sz}}</b>) diskten ve kutuphaneden <b>KALICI</b> olarak silinecek:</p>
+        <ul style="margin:0 0 8px 18px;padding:0;">${{folders}}</ul>
+        <p style="margin:0;color:#BAE6FD;">Guvenlik garantisi: Yalnizca tasnif edilmis kopyalar silinir. Orijinal yedek klasorunuzdeki <b>${{skipped}}</b> dosya kesinlikle korunur.</p>
+      `;
+      confirmBtn.disabled = false;
+    }}
+  }} catch (err) {{
+    body.textContent = 'Hata: ' + err.message;
+  }}
+}}
+
+function closeDeleteModal() {{
+  document.getElementById('deleteModal').classList.remove('show');
+}}
+
+async function confirmDeleteRejected() {{
+  const confirmBtn = document.getElementById('btnConfirmDeleteRejected');
+  confirmBtn.disabled = true;
+  try {{
+    const res = await fetch('/api/delete-rejected', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ dryRun: false }}),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Toplu silme hatasi');
+    closeDeleteModal();
+    showBanner(
+      `Kalici temizlik tamamlandi — Silinen: ${{data.deletedCount || 0}} dosya (${{formatBytes(data.freedBytes)}}), Orijinal korunan: ${{data.skippedOriginal || 0}}.`,
+      false
+    );
+    loadItems();
+  }} catch (err) {{
+    showBanner('Toplu silme hatasi: ' + err.message, true);
+    confirmBtn.disabled = false;
+  }}
+}}
+
+async function runUndoAction() {{
+  if (!confirm('undo_log.json kayitlarina gore son tasima / karantina islemleri eski klasor ve isimlerine geri alinacak. Devam edilsin mi?')) {{
+    return;
+  }}
+  const btn = document.getElementById('btnUndo');
+  btn.disabled = true;
+  try {{
+    const res = await fetch('/api/undo', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: '{{}}',
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Geri alma hatasi');
+    showBanner(`Geri alma tamamlandi — Eski yerine donen: ${{data.restored || 0}} dosya, Atlanan: ${{data.skipped || 0}}.`, false);
+    loadItems();
+  }} catch (err) {{
+    showBanner('Geri alma hatasi: ' + err.message, true);
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+
+async function saveCard(id, renameOnDisk) {{
+  const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
+  if (!card) return;
+  const statusEl = card.querySelector('.status-msg');
+  statusEl.className = 'status-msg';
+  statusEl.textContent = 'Kaydediliyor...';
+
+  const payload = {{
+    titleTr: card.querySelector('.in-titleTr').value.trim(),
+    cleanName: card.querySelector('.in-cleanName').value.trim(),
+    category: card.querySelector('.in-category').value,
+    era: card.querySelector('.in-era').value.trim(),
+    originGuess: card.querySelector('.in-originGuess').value,
+    tagsTr: card.querySelector('.in-tagsTr').value,
+    tagsEn: card.querySelector('.in-tagsEn').value,
+    descriptionTr: card.querySelector('.in-descriptionTr').value.trim(),
+    reviewed: true,
+    renameOnDisk: Boolean(renameOnDisk),
+  }};
+
+  try {{
+    const res = await fetch('/api/items/' + encodeURIComponent(id), {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(payload),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Kayit hatasi');
+    card.classList.add('reviewed');
+    if (data.item) {{
+      card.querySelector('.in-cleanName').value = data.item.cleanName || '';
+      const pathEl = card.querySelector('.path-line');
+      if (pathEl && data.item.path) {{
+        pathEl.textContent = data.item.path;
+        pathEl.title = data.item.path;
+      }}
+    }}
+    statusEl.textContent = data.renamedOnDisk
+      ? 'Kaydedildi ve diskte guncellendi (undo_log.json kaydedildi).'
+      : 'Kaydedildi ve incelendi olarak isaretlendi.';
+  }} catch (err) {{
+    statusEl.className = 'status-msg err';
+    statusEl.textContent = 'Hata: ' + err.message;
+  }}
+}}
+
+async function toggleExclude(id, nextExcluded) {{
+  const res = await fetch('/api/items/' + encodeURIComponent(id), {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{ excluded: nextExcluded }}),
+  }});
+  if (res.ok) loadItems();
+}}
+
+// === SEKME 2: KLASOR SECICI & CANLI ISLEM YONETICISI ===
+async function pickFolderInto(inputId, title) {{
+  try {{
+    const res = await fetch('/api/pick-folder', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ title }}),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) {{
+      showBanner(data.error || 'Klasor secici acilamadi. Yolu elle yapistirabilirsiniz.', true);
+      return;
+    }}
+    if (!data.cancelled && data.path) {{
+      document.getElementById(inputId).value = data.path;
+    }}
+  }} catch (err) {{
+    showBanner('Klasor secici hatasi: ' + err.message, true);
+  }}
+}}
+
+async function startJob(payload) {{
+  try {{
+    const res = await fetch('/api/jobs/start', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(payload),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Islem baslatilamadi');
+    showBanner('Islem arka planda baslatildi. Canli ilerleme asagida guncelleniyor.', false);
+    pollJobStatus();
+  }} catch (err) {{
+    showBanner('Islem baslatma hatasi: ' + err.message, true);
+  }}
+}}
+
+function startScanJob() {{
+  startJob({{
+    type: 'scan',
+    source: document.getElementById('tScanSource').value.trim(),
+    mode: document.getElementById('tScanMode').value,
+    dest: document.getElementById('tScanDest').value.trim(),
+    model: document.getElementById('tScanModel').value,
+    limit: document.getElementById('tScanLimit').value.trim(),
+  }});
+}}
+
+function startFixNamesJob() {{
+  startJob({{ type: 'fix-names' }});
+}}
+
+function startAuditJob() {{
+  startJob({{
+    type: 'audit-quality',
+    model: document.getElementById('tAuditModel').value,
+  }});
+}}
+
+async function stopActiveJob() {{
+  const btn = document.getElementById('btnStopJob');
+  btn.disabled = true;
+  try {{
+    await fetch('/api/jobs/stop', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: '{{}}',
+    }});
+    pollJobStatus();
+  }} catch (err) {{
+    showBanner('Durdurma hatasi: ' + err.message, true);
+  }}
+}}
+
+async function pollJobStatus() {{
+  try {{
+    const res = await fetch('/api/job-status');
+    const st = await res.json();
+    if (!st || !st.ok) return;
+
+    const running = Boolean(st.running);
+    document.getElementById('toolsLiveDot').classList.toggle('on', running);
+    document.getElementById('miniJobPill').classList.toggle('show', running);
+    if (running) {{
+      document.getElementById('miniJobText').textContent =
+        `${{st.jobTitle || 'Islem'}} · ${{st.progressDone || 0}}/${{st.progressTotal || 0}} (%${{(st.progressPercent || 0).toFixed(1)}})`;
+    }}
+
+    for (const b of document.querySelectorAll('.job-start-btn')) {{
+      b.disabled = running;
+    }}
+    document.getElementById('btnStopJob').disabled = !running;
+
+    const badge = document.getElementById('jobStatusBadge');
+    const statusMap = {{
+      idle: ['HAZIR', 'q-none'],
+      running: ['CALISIYOR', 'q-review'],
+      completed: ['TAMAMLANDI', 'q-keep'],
+      stopped: ['DURDURULDU', 'q-none'],
+      failed: ['HATA', 'q-reject'],
+    }};
+    const [stLabel, stCls] = statusMap[st.status] || ['HAZIR', 'q-none'];
+    badge.textContent = stLabel;
+    badge.className = 'badge ' + stCls;
+
+    document.getElementById('jmTitle').textContent = st.jobTitle || '-';
+    document.getElementById('jmModel').textContent = st.model || '-';
+    document.getElementById('jmFolder').textContent = st.folder || '-';
+    document.getElementById('jmEta').textContent = st.eta || '-';
+
+    const pct = Math.max(0, Math.min(100, Number(st.progressPercent || 0)));
+    document.getElementById('jmProgressFill').style.width = pct + '%';
+    document.getElementById('jmProgressText').textContent =
+      `${{st.progressDone || 0}} / ${{st.progressTotal || 0}} | %${{pct.toFixed(1)}}`;
+
+    const logBox = document.getElementById('jmLogs');
+    if (Array.isArray(st.logs) && st.logs.length > 0) {{
+      const nearBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 48;
+      logBox.textContent = st.logs.join('\\n');
+      if (nearBottom || running) {{
+        logBox.scrollTop = logBox.scrollHeight;
+      }}
+    }}
+
+    if (wasJobRunning && !running) {{
+      loadItems();
+      if (st.status === 'completed') {{
+        showBanner(`Islem tamamlandi: ${{st.jobTitle}}. Galeri otomatik yenilendi.`, false);
+      }}
+    }}
+    wasJobRunning = running;
+  }} catch (_) {{
+    // Sunucu gecici mesgul olabilir
+  }}
+}}
+
+loadItems();
+pollJobStatus();
+setInterval(pollJobStatus, 1500);
+</script>
+</body>
+</html>
+"""
+
+
+def create_review_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    library_path: Path = DEFAULT_LIBRARY_PATH,
+    undo_log_path: Path = DEFAULT_UNDO_LOG_PATH,
+) -> ThreadingHTTPServer:
+    lib_path = Path(library_path)
+    undo_path = Path(undo_log_path)
+    html_bytes = build_html().encode("utf-8")
+    job_manager = JobManager(lib_path, undo_path)
+
+    class ReviewRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, payload: Dict[str, Any], status: int = 200) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_optional_json_body(self, max_bytes: int = 2 * 1024 * 1024) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+            try:
+                content_len = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                content_len = 0
+            if content_len <= 0:
+                return {}, None
+            if content_len > max_bytes:
+                return None, "Gecersiz istek boyutu."
+            try:
+                raw = self.rfile.read(content_len).decode("utf-8")
+                if not raw.strip():
+                    return {}, None
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    return None, "JSON nesnesi bekleniyordu."
+                return parsed, None
+            except Exception as exc:
+                return None, f"Gecersiz JSON: {exc}"
+
+        def _serve_media_by_id(self, item_id: str, head_only: bool = False) -> None:
+            with LIBRARY_LOCK:
+                lib = load_library(lib_path)
+            target_item = next(
+                (it for it in lib["items"] if isinstance(it, dict) and str(it.get("id") or "") == item_id),
+                None,
+            )
+            if not target_item:
+                self._send_json({"ok": False, "error": "Kayit bulunamadi."}, status=404)
+                return
+
+            file_path = Path(str(target_item.get("path") or ""))
+            if not file_path.is_file():
+                self._send_json({"ok": False, "error": f"Dosya diskte yok: {file_path}"}, status=404)
+                return
+
+            file_size = file_path.stat().st_size
+            ext = file_path.suffix.lower()
+            mime = MIME_BY_EXT.get(ext) or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+
+            range_header = self.headers.get("Range")
+            if range_header and range_header.startswith("bytes="):
+                m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+                if m:
+                    s_raw, e_raw = m.group(1), m.group(2)
+                    if s_raw == "" and e_raw:
+                        suffix_len = int(e_raw)
+                        start = max(0, file_size - suffix_len)
+                        end = file_size - 1
+                    else:
+                        start = int(s_raw) if s_raw else 0
+                        end = int(e_raw) if e_raw else file_size - 1
+                    end = min(end, file_size - 1)
+                    if start > end or start >= file_size:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+
+                    chunk_len = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.send_header("Content-Length", str(chunk_len))
+                    self.end_headers()
+                    if not head_only:
+                        with file_path.open("rb") as fh:
+                            fh.seek(start)
+                            remaining = chunk_len
+                            while remaining > 0:
+                                buf = fh.read(min(65536, remaining))
+                                if not buf:
+                                    break
+                                try:
+                                    self.wfile.write(buf)
+                                except (BrokenPipeError, ConnectionResetError):
+                                    break
+                                remaining -= len(buf)
+                    return
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(file_size))
+            self.end_headers()
+            if not head_only:
+                with file_path.open("rb") as fh:
+                    while True:
+                        buf = fh.read(65536)
+                        if not buf:
+                            break
+                        try:
+                            self.wfile.write(buf)
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+
+        def do_HEAD(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/media/"):
+                item_id = urllib.parse.unquote(parsed.path[len("/media/") :]).strip("/")
+                self._serve_media_by_id(item_id, head_only=True)
+                return
+            self.send_response(HTTPStatus.OK)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            route = parsed.path
+
+            if route in ("/", "/index.html"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+
+            if route == "/api/job-status":
+                self._send_json(job_manager.get_status())
+                return
+
+            if route == "/api/items":
+                qs = urllib.parse.parse_qs(parsed.query)
+                f_cat = (qs.get("category", [""])[0] or "").strip()
+                f_kind = (qs.get("mediaKind", [""])[0] or "").strip().lower()
+                f_orient = (qs.get("orientation", [""])[0] or "").strip().lower()
+                f_origin = (qs.get("originGuess", [""])[0] or "").strip().lower()
+                f_quality = (qs.get("quality", [""])[0] or "").strip().lower()
+                f_unrev = (qs.get("unreviewed", [""])[0] or "").strip() in ("1", "true", "yes")
+                f_inc_excl = (qs.get("includeExcluded", [""])[0] or "").strip() in ("1", "true", "yes")
+                if f_quality == "reject":
+                    f_inc_excl = True
+                f_q = (qs.get("q", [""])[0] or "").strip().lower()
+
+                with LIBRARY_LOCK:
+                    lib = load_library(lib_path)
+                all_items: List[Dict[str, Any]] = lib["items"]
+
+                stats = {
+                    "total": len(all_items),
+                    "images": sum(1 for x in all_items if x.get("mediaKind") == "image"),
+                    "videos": sum(1 for x in all_items if x.get("mediaKind") == "video"),
+                    "reviewed": sum(1 for x in all_items if x.get("reviewed")),
+                    "excluded": sum(1 for x in all_items if x.get("excluded")),
+                    "keep": sum(1 for x in all_items if str(x.get("qualityVerdict") or "").lower() == "keep"),
+                    "review": sum(1 for x in all_items if str(x.get("qualityVerdict") or "").lower() == "review"),
+                    "reject": sum(1 for x in all_items if str(x.get("qualityVerdict") or "").lower() == "reject"),
+                }
+                folders_info = summarize_library_folders(all_items)
+
+                filtered: List[Dict[str, Any]] = []
+                for it in all_items:
+                    if not isinstance(it, dict):
+                        continue
+                    if not f_inc_excl and it.get("excluded"):
+                        continue
+                    if f_cat and it.get("category") != f_cat:
+                        continue
+                    if f_kind and it.get("mediaKind") != f_kind:
+                        continue
+                    if f_orient and it.get("orientation") != f_orient:
+                        continue
+                    if f_origin and it.get("originGuess") != f_origin:
+                        continue
+                    if f_quality:
+                        item_verdict = str(it.get("qualityVerdict") or "").strip().lower()
+                        if item_verdict != f_quality:
+                            continue
+                    if f_unrev and it.get("reviewed"):
+                        continue
+                    if f_q:
+                        haystack = " ".join([
+                            str(it.get("titleTr") or ""),
+                            str(it.get("cleanName") or ""),
+                            str(it.get("filename") or ""),
+                            str(it.get("category") or ""),
+                            str(it.get("era") or ""),
+                            str(it.get("descriptionTr") or ""),
+                            str(it.get("qualityVerdict") or ""),
+                            " ".join(it.get("qualityReasons") or []),
+                            " ".join(it.get("tagsTr") or []),
+                            " ".join(it.get("tagsEn") or []),
+                        ]).lower()
+                        if f_q not in haystack:
+                            continue
+                    view_item = dict(it)
+                    view_item["isOriginal"] = is_original_file(it)
+                    filtered.append(view_item)
+
+                self._send_json({
+                    "ok": True,
+                    "categories": CATEGORIES,
+                    "totalCount": len(all_items),
+                    "filteredCount": len(filtered),
+                    "stats": stats,
+                    "folders": folders_info,
+                    "items": filtered,
+                })
+                return
+
+            if route.startswith("/media/"):
+                item_id = urllib.parse.unquote(route[len("/media/") :]).strip("/")
+                self._serve_media_by_id(item_id, head_only=False)
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, status=404)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            route = parsed.path
+
+            if route == "/api/pick-folder":
+                body, err = self._read_optional_json_body()
+                if err:
+                    self._send_json({"ok": False, "error": err}, status=400)
+                    return
+                title = str((body or {}).get("title") or "Klasor Secin")
+                ok, selected_path, pick_err = _pick_folder_native(title=title)
+                if not ok:
+                    self._send_json({"ok": False, "error": pick_err}, status=500)
+                    return
+                self._send_json({
+                    "ok": True,
+                    "path": selected_path,
+                    "cancelled": not bool(selected_path),
+                })
+                return
+
+            if route == "/api/jobs/start":
+                body, err = self._read_optional_json_body()
+                if err or body is None:
+                    self._send_json({"ok": False, "error": err or "Gecersiz istek."}, status=400)
+                    return
+                ok, msg, code = job_manager.start_job(str(body.get("type") or ""), body)
+                self._send_json({"ok": ok, "message": msg, "error": None if ok else msg, "job": job_manager.get_status()}, status=code)
+                return
+
+            if route == "/api/jobs/stop":
+                _body, _err = self._read_optional_json_body()
+                res = job_manager.stop_job()
+                res["job"] = job_manager.get_status()
+                self._send_json(res)
+                return
+
+            if route == "/api/quarantine-rejected":
+                _body, _err = self._read_optional_json_body()
+                try:
+                    with LIBRARY_LOCK:
+                        summary = run_move_rejected(lib_path, undo_path)
+                    self._send_json({
+                        "ok": True,
+                        "quarantineDir": QUARANTINE_DIR_NAME,
+                        "moved": summary.get("movedCount", 0),
+                        "alreadyQuarantined": summary.get("skippedAlreadyQuarantined", 0),
+                        **summary,
+                    })
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Karantina hatasi: {exc}"}, status=500)
+                return
+
+            if route == "/api/delete-rejected":
+                body, err = self._read_optional_json_body()
+                if err:
+                    self._send_json({"ok": False, "error": err}, status=400)
+                    return
+                try:
+                    with LIBRARY_LOCK:
+                        if bool((body or {}).get("dryRun")):
+                            prev = preview_delete_rejected(lib_path)
+                            self._send_json({"ok": True, "dryRun": True, **prev})
+                            return
+                        summary = run_delete_rejected(lib_path)
+                    self._send_json({"ok": True, "dryRun": False, **summary})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Toplu silme hatasi: {exc}"}, status=500)
+                return
+
+            if route == "/api/undo":
+                _body, _err = self._read_optional_json_body()
+                try:
+                    with LIBRARY_LOCK:
+                        restored, skipped = run_undo(undo_path, lib_path)
+                    self._send_json({"ok": True, "restored": restored, "skipped": skipped})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Geri alma hatasi: {exc}"}, status=500)
+                return
+
+            if route.startswith("/api/items/") and route.endswith("/delete"):
+                _body, _err = self._read_optional_json_body()
+                raw_id = route[len("/api/items/") : -len("/delete")].strip("/")
+                item_id = urllib.parse.unquote(raw_id)
+                try:
+                    with LIBRARY_LOCK:
+                        res = safe_delete_item(lib_path, item_id)
+                    status = int(res.pop("status", 200))
+                    self._send_json(res, status=status)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Silme hatasi: {exc}"}, status=500)
+                return
+
+            if not route.startswith("/api/items/"):
+                self._send_json({"ok": False, "error": "Not found"}, status=404)
+                return
+
+            item_id = urllib.parse.unquote(route[len("/api/items/") :]).strip("/")
+            body, err = self._read_optional_json_body()
+            if err or body is None or not body:
+                self._send_json({"ok": False, "error": err or "Gecersiz istek boyutu."}, status=400)
+                return
+
+            with LIBRARY_LOCK:
+                lib = load_library(lib_path)
+                target_item = next(
+                    (it for it in lib["items"] if isinstance(it, dict) and str(it.get("id") or "") == item_id),
+                    None,
+                )
+                if target_item is None:
+                    self._send_json({"ok": False, "error": f"Kayit bulunamadi: {item_id}"}, status=404)
+                    return
+
+                if "titleTr" in body:
+                    target_item["titleTr"] = str(body["titleTr"] or "").strip()[:120]
+                if "cleanName" in body:
+                    target_item["cleanName"] = sanitize_clean_name(
+                        str(body["cleanName"] or ""), fallback=str(target_item.get("cleanName") or "medya")
+                    )
+                if "category" in body:
+                    cat = str(body["category"] or "Diger").strip()
+                    target_item["category"] = cat if cat in CATEGORY_SET else "Diger"
+                if "era" in body:
+                    target_item["era"] = str(body["era"] or "Belirsiz").strip()[:80]
+                if "originGuess" in body:
+                    og = str(body["originGuess"] or "real").strip().lower()
+                    target_item["originGuess"] = "ai" if og == "ai" else "real"
+                if "tagsTr" in body:
+                    target_item["tagsTr"] = _parse_tag_input(body["tagsTr"])
+                if "tagsEn" in body:
+                    target_item["tagsEn"] = _parse_tag_input(body["tagsEn"])
+                if "descriptionTr" in body:
+                    target_item["descriptionTr"] = str(body["descriptionTr"] or "").strip()[:500]
+                if "reviewed" in body:
+                    target_item["reviewed"] = bool(body["reviewed"])
+                if "excluded" in body:
+                    target_item["excluded"] = bool(body["excluded"])
+                if "qualityScore" in body:
+                    try:
+                        q_score = max(1, min(10, int(round(float(body["qualityScore"])))))
+                    except (TypeError, ValueError):
+                        q_score = 5
+                    target_item["qualityScore"] = q_score
+                    if "qualityVerdict" not in body:
+                        target_item["qualityVerdict"] = verdict_from_quality_score(q_score)
+                if "qualityVerdict" in body:
+                    qv = str(body["qualityVerdict"] or "").strip().lower()
+                    if qv in ("keep", "review", "reject"):
+                        target_item["qualityVerdict"] = qv
+                        if "qualityScore" not in body:
+                            target_item["qualityScore"] = 8 if qv == "keep" else (5 if qv == "review" else 2)
+                if "qualityReasons" in body:
+                    target_item["qualityReasons"] = _parse_tag_input(body["qualityReasons"])[:8]
+
+                renamed_on_disk = False
+                new_disk_path: Optional[str] = None
+                if body.get("renameOnDisk") is True:
+                    try:
+                        renamed_on_disk, info = _rename_item_on_disk(
+                            target_item,
+                            str(target_item.get("cleanName") or "medya"),
+                            str(target_item.get("category") or "Diger"),
+                            undo_path,
+                        )
+                        if renamed_on_disk:
+                            new_disk_path = info
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": f"Disk guncelleme hatasi: {exc}"}, status=500)
+                        return
+
+                save_library(lib_path, lib)
+
+            self._send_json({
+                "ok": True,
+                "item": target_item,
+                "renamedOnDisk": renamed_on_disk,
+                "newPath": new_disk_path,
+            })
+
+    return ThreadingHTTPServer((host, port), ReviewRequestHandler)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    ap = argparse.ArgumentParser(
+        prog="review_ui.py",
+        description="Belgesel Studyosu v2 — Gorsel Kisisel Medya Arsiv Yoneticisi (http.server)",
+    )
+    ap.add_argument("--host", type=str, default="127.0.0.1", help="Dinleme adresi (varsayilan: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8765, help="Port numarasi (varsayilan: 8765)")
+    ap.add_argument("--library", type=str, default=str(DEFAULT_LIBRARY_PATH), help="local_library.json yolu")
+    ap.add_argument("--undo-log", type=str, default=str(DEFAULT_UNDO_LOG_PATH), help="undo_log.json yolu")
+    ap.add_argument("--open", action="store_true", help="Baslatinca tarayicida otomatik ac")
+    args = ap.parse_args(argv)
+
+    server = create_review_server(
+        host=args.host,
+        port=args.port,
+        library_path=Path(args.library),
+        undo_log_path=Path(args.undo_log),
+    )
+    url = f"http://{args.host}:{args.port}"
+    print("=" * 72, flush=True)
+    print(f"Kisisel Medya Arsiv Yoneticisi calisiyor: {url}", flush=True)
+    print(f"Kutuphane: {Path(args.library).resolve()}", flush=True)
+    print("Durdurmak icin Ctrl+C tuslarina basin.", flush=True)
+    print("=" * 72, flush=True)
+
+    if args.open:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nArsiv Yoneticisi kapatildi.", flush=True)
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

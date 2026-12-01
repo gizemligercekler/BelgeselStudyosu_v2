@@ -1,0 +1,6575 @@
+import 'dotenv/config';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import express, { type Request, type Response } from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, Type } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT) || 3000;
+const WORKSPACE_ROOT = path.resolve(__dirname, '..');
+const PROJECTS_ROOT = path.resolve(WORKSPACE_ROOT, 'projects');
+const MOTION_ENGINE_SCRIPT = path.resolve(WORKSPACE_ROOT, 'motion-engine', 'render_motion.py');
+const SFX_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets', 'sfx');
+const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
+const LOCAL_LIBRARY_JSON = path.resolve(WORKSPACE_ROOT, 'media-library', 'local_library.json');
+
+const DEEPGRAM_LISTEN_BASE_URL = 'https://api.deepgram.com/v1/listen';
+const ALLOWED_DEEPGRAM_MODELS = new Set(['nova-3', 'nova-2']);
+const WIKIMEDIA_USER_AGENT =
+  'BelgeselStudyosu/2.0 (https://github.com/belgesel-studyosu; local documentary editor)';
+
+const PROJECT_MEDIA_SUBDIRS = [
+  'media/stock',
+  'media/images',
+  'media/ai_video',
+  'media/motion',
+  'output',
+] as const;
+
+const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.m4v': 'video/x-m4v',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+};
+
+const AUDIO_MIME_BY_EXT: Record<string, string> = {
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+};
+
+function runPythonScript(
+  scriptPath: string,
+  args: string[],
+  timeoutMs = 10 * 60 * 1000
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const candidates: Array<{ cmd: string; fullArgs: string[] }> =
+    process.platform === 'win32'
+      ? [
+          { cmd: 'python', fullArgs: [scriptPath, ...args] },
+          { cmd: 'py', fullArgs: ['-3', scriptPath, ...args] },
+        ]
+      : [
+          { cmd: 'python3', fullArgs: [scriptPath, ...args] },
+          { cmd: 'python', fullArgs: [scriptPath, ...args] },
+        ];
+
+  const attempt = (idx: number): Promise<{ code: number; stdout: string; stderr: string }> =>
+    new Promise((resolve, reject) => {
+      const { cmd, fullArgs } = candidates[idx];
+      let child;
+      try {
+        child = spawn(cmd, fullArgs, {
+          cwd: path.dirname(scriptPath),
+          env: {
+            ...process.env,
+            PYTHONIOENCODING: 'utf-8',
+            PYTHONUTF8: '1',
+          },
+          windowsHide: true,
+        });
+      } catch (err) {
+        if (idx + 1 < candidates.length) {
+          void attempt(idx + 1).then(resolve, reject);
+          return;
+        }
+        reject(err);
+        return;
+      }
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        reject(new Error(`Python betiği zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn).`));
+      }, timeoutMs);
+
+      child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        if (settled) return;
+        clearTimeout(timer);
+        if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
+          settled = true;
+          void attempt(idx + 1).then(resolve, reject);
+          return;
+        }
+        settled = true;
+        reject(err);
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          code: typeof code === 'number' ? code : 1,
+          stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf-8'),
+        });
+      });
+    });
+
+  return attempt(0);
+}
+
+const TR_CHAR_MAP: Record<string, string> = {
+  ç: 'c',
+  ğ: 'g',
+  ı: 'i',
+  İ: 'i',
+  ö: 'o',
+  ş: 's',
+  ü: 'u',
+  Ç: 'c',
+  Ğ: 'g',
+  I: 'i',
+  Ö: 'o',
+  Ş: 's',
+  Ü: 'u',
+};
+
+function sanitizeProjectSlug(raw: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/\.[a-z0-9]{1,5}$/i, '')
+    .split('')
+    .map((ch) => TR_CHAR_MAP[ch] ?? ch)
+    .join('')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 64);
+
+  if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.includes('..')) {
+    return `belgesel_${Date.now()}`;
+  }
+  return cleaned;
+}
+
+function isValidProjectSlug(slug: string): boolean {
+  return /^[a-z0-9_][a-z0-9_-]{0,63}$/.test(slug) && !slug.includes('..');
+}
+
+function resolveSafePathWithin(rootDir: string, ...segments: string[]): string | null {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(resolvedRoot, ...segments);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (rel === '') return resolvedTarget;
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return resolvedTarget;
+}
+
+async function ensureProjectStructure(projectSlug: string): Promise<{
+  projectDir: string;
+  created: boolean;
+}> {
+  if (!isValidProjectSlug(projectSlug)) {
+    throw new Error('Geçersiz proje adı (slug).');
+  }
+  const projectDir = resolveSafePathWithin(PROJECTS_ROOT, projectSlug);
+  if (!projectDir) {
+    throw new Error('Güvenli olmayan proje klasör yolu.');
+  }
+
+  let created = false;
+  try {
+    await fsp.access(projectDir);
+  } catch {
+    created = true;
+  }
+
+  await fsp.mkdir(projectDir, { recursive: true });
+  for (const sub of PROJECT_MEDIA_SUBDIRS) {
+    const subPath = resolveSafePathWithin(projectDir, sub);
+    if (subPath) {
+      await fsp.mkdir(subPath, { recursive: true });
+    }
+  }
+
+  return { projectDir, created };
+}
+
+function resolvePexelsKey(req: Request): string {
+  const headerKey = req.header('x-pexels-key')?.trim();
+  if (headerKey) return headerKey;
+  const envKey = process.env.PEXELS_API_KEY?.trim();
+  if (envKey && envKey !== 'MY_PEXELS_API_KEY') return envKey;
+  return '';
+}
+
+function resolvePixabayKey(req: Request): string {
+  const headerKey = req.header('x-pixabay-key')?.trim();
+  if (headerKey) return headerKey;
+  const envKey = process.env.PIXABAY_API_KEY?.trim();
+  if (envKey && envKey !== 'MY_PIXABAY_API_KEY') return envKey;
+  return '';
+}
+
+type StockSource = 'local' | 'pexels' | 'pixabay' | 'wikimedia';
+type StockMediaKind = 'video' | 'image';
+
+interface LocalLibraryRecord {
+  id: string;
+  filePath: string;
+  filename: string;
+  mediaKind: StockMediaKind;
+  width: number;
+  height: number;
+  orientation: 'landscape' | 'portrait' | 'square';
+  durationSec?: number;
+  cleanName: string;
+  titleTr: string;
+  category: string;
+  era: string;
+  originGuess: string;
+  tagsEn: string[];
+  tagsTr: string[];
+  descriptionTr: string;
+}
+
+const SEARCH_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'into',
+  'over',
+  'under',
+  'near',
+  'this',
+  'that',
+  'bir',
+  'ile',
+  'icin',
+  'veya',
+  'gibi',
+  'olan',
+]);
+
+function normalizeSearchText(raw: string): string {
+  return String(raw || '')
+    .split('')
+    .map((ch) => TR_CHAR_MAP[ch] ?? ch)
+    .join('')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenizeSearchQuery(raw: string): string[] {
+  const norm = normalizeSearchText(raw);
+  if (!norm) return [];
+  const rawTokens = norm.split(' ').filter((t) => t.length >= 2 && !SEARCH_STOPWORDS.has(t));
+  return Array.from(new Set(rawTokens));
+}
+
+function readActiveLocalLibrary(): { exists: boolean; items: LocalLibraryRecord[] } {
+  if (!fs.existsSync(LOCAL_LIBRARY_JSON)) {
+    return { exists: false, items: [] };
+  }
+  try {
+    const raw = fs.readFileSync(LOCAL_LIBRARY_JSON, 'utf-8').replace(/^\uFEFF/, '');
+    if (!raw.trim()) return { exists: true, items: [] };
+    const parsed = JSON.parse(raw) as { items?: unknown };
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray(parsed.items)
+        ? parsed.items
+        : [];
+
+    const active: LocalLibraryRecord[] = [];
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as Record<string, unknown>;
+      if (obj.excluded === true) continue;
+      const id = String(obj.id || '').trim();
+      const filePath = String(obj.path || obj.filePath || '').trim();
+      if (!id || !filePath) continue;
+      try {
+        const st = fs.statSync(filePath);
+        if (!st.isFile() || st.size <= 0) continue;
+      } catch {
+        continue;
+      }
+
+      const rawKind = String(obj.mediaKind || obj.media_kind || '').trim().toLowerCase();
+      const ext = path.extname(filePath).toLowerCase();
+      const isVidExt = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v']).has(ext);
+      const mediaKind: StockMediaKind =
+        rawKind === 'video' ? 'video' : rawKind === 'image' ? 'image' : isVidExt ? 'video' : 'image';
+
+      const width = Math.max(0, Math.round(Number(obj.width) || 0));
+      const height = Math.max(0, Math.round(Number(obj.height) || 0));
+      const rawOrient = String(obj.orientation || '').trim().toLowerCase();
+      const orientation: 'landscape' | 'portrait' | 'square' =
+        rawOrient === 'landscape' || rawOrient === 'portrait' || rawOrient === 'square'
+          ? rawOrient
+          : width > 0 && height > 0
+            ? width / height > 1.05
+              ? 'landscape'
+              : width / height < 0.95
+                ? 'portrait'
+                : 'square'
+            : 'landscape';
+
+      const durVal = Number(obj.durationSec);
+      const durationSec = Number.isFinite(durVal) && durVal > 0 ? durVal : undefined;
+
+      const toStrList = (v: unknown): string[] =>
+        Array.isArray(v)
+          ? v.map((x) => String(x || '').trim()).filter(Boolean)
+          : typeof v === 'string'
+            ? v
+                .split(',')
+                .map((x) => x.trim())
+                .filter(Boolean)
+            : [];
+
+      active.push({
+        id,
+        filePath,
+        filename: String(obj.filename || path.basename(filePath)),
+        mediaKind,
+        width,
+        height,
+        orientation,
+        durationSec,
+        cleanName: String(obj.cleanName || obj.clean_name || path.basename(filePath, ext)),
+        titleTr: String(obj.titleTr || obj.title_tr || obj.cleanName || path.basename(filePath, ext)),
+        category: String(obj.category || 'Diger'),
+        era: String(obj.era || ''),
+        originGuess: String(obj.originGuess || obj.origin_guess || 'real'),
+        tagsEn: toStrList(obj.tagsEn ?? obj.tags_en),
+        tagsTr: toStrList(obj.tagsTr ?? obj.tags_tr),
+        descriptionTr: String(obj.descriptionTr || obj.description_tr || ''),
+      });
+    }
+    return { exists: true, items: active };
+  } catch (err) {
+    console.warn(
+      '[local-library] local_library.json okunamadı (boş liste dönülüyor):',
+      err instanceof Error ? err.message : err
+    );
+    return { exists: true, items: [] };
+  }
+}
+
+function scoreLocalLibraryRecord(
+  item: LocalLibraryRecord,
+  normalizedQuery: string,
+  tokens: string[]
+): { score: number; matchedTokenCount: number } {
+  if (tokens.length === 0 && !normalizedQuery) return { score: 0, matchedTokenCount: 0 };
+
+  const tagsEnNorm = item.tagsEn.map(normalizeSearchText);
+  const tagsTrNorm = item.tagsTr.map(normalizeSearchText);
+  const titleNorm = normalizeSearchText(item.titleTr);
+  const cleanNorm = normalizeSearchText(item.cleanName.replace(/_/g, ' '));
+  const catNorm = normalizeSearchText(item.category.replace(/_/g, ' '));
+  const eraNorm = normalizeSearchText(item.era);
+  const descNorm = normalizeSearchText(item.descriptionTr);
+  const combined = `${tagsEnNorm.join(' ')} ${tagsTrNorm.join(' ')} ${titleNorm} ${cleanNorm} ${catNorm} ${eraNorm} ${descNorm}`;
+
+  let score = 0;
+  let matchedTokenCount = 0;
+
+  if (normalizedQuery.length >= 3 && combined.includes(normalizedQuery)) {
+    score += 18;
+  }
+
+  for (const tok of tokens) {
+    let tokHit = false;
+    if (tagsEnNorm.some((t) => t === tok)) {
+      score += 14;
+      tokHit = true;
+    } else if (tagsEnNorm.some((t) => t.includes(tok))) {
+      score += 8;
+      tokHit = true;
+    }
+
+    if (tagsTrNorm.some((t) => t === tok)) {
+      score += 14;
+      tokHit = true;
+    } else if (tagsTrNorm.some((t) => t.includes(tok))) {
+      score += 8;
+      tokHit = true;
+    }
+
+    if (titleNorm.includes(tok)) {
+      score += 10;
+      tokHit = true;
+    }
+    if (cleanNorm.includes(tok)) {
+      score += 10;
+      tokHit = true;
+    }
+    if (catNorm.includes(tok) || eraNorm.includes(tok)) {
+      score += 7;
+      tokHit = true;
+    }
+    if (descNorm.includes(tok)) {
+      score += 5;
+      tokHit = true;
+    }
+
+    if (tokHit) matchedTokenCount += 1;
+  }
+
+  if (score > 0) {
+    if (item.width >= 1920) score += 3;
+    else if (item.width >= 1280) score += 1;
+  }
+
+  return { score, matchedTokenCount };
+}
+
+function searchLocalLibraryCandidates(params: {
+  mediaKind: StockMediaKind;
+  query: string;
+  limit: number;
+  strictAutoMatch?: boolean;
+}): StockMediaCandidate[] {
+  const { mediaKind, query, limit, strictAutoMatch = false } = params;
+  const { items } = readActiveLocalLibrary();
+  if (items.length === 0) return [];
+
+  const normalizedQuery = normalizeSearchText(query);
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0 && !normalizedQuery) return [];
+
+  const scored: Array<{ item: LocalLibraryRecord; score: number }> = [];
+  for (const item of items) {
+    if (item.mediaKind !== mediaKind) continue;
+    const isLandscape =
+      item.orientation === 'landscape' || (item.width > 0 && item.height > 0 && item.width >= item.height);
+    if (!isLandscape) continue;
+
+    const { score, matchedTokenCount } = scoreLocalLibraryRecord(item, normalizedQuery, tokens);
+    if (score <= 0) continue;
+
+    if (strictAutoMatch) {
+      const requiredTokens = tokens.length <= 1 ? 1 : Math.min(2, Math.ceil(tokens.length * 0.45));
+      if (score < 12 || matchedTokenCount < requiredTokens) continue;
+    }
+
+    scored.push({ item, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+
+  return scored.slice(0, Math.max(1, limit)).map(({ item }) => {
+    const fileUrl = `/api/local-library/file/${encodeURIComponent(item.id)}`;
+    const authorParts = [item.category.replace(/_/g, ' '), item.era].filter(
+      (p) => p && p.toLowerCase() !== 'belirsiz'
+    );
+    return {
+      id: item.id,
+      source: 'local',
+      mediaKind: item.mediaKind,
+      title: item.titleTr || item.cleanName || item.filename,
+      thumbnailUrl: fileUrl,
+      previewUrl: fileUrl,
+      downloadUrl: `local://${item.id}`,
+      width: item.width || 1920,
+      height: item.height || 1080,
+      ...(typeof item.durationSec === 'number' ? { durationSec: item.durationSec } : {}),
+      author: authorParts.join(' · ') || 'Kişisel Arşiv',
+      license: 'Kişisel Arşiv',
+    };
+  });
+}
+
+interface StockMediaCandidate {
+  id: string;
+  source: StockSource;
+  mediaKind: StockMediaKind;
+  title: string;
+  thumbnailUrl: string;
+  previewUrl: string;
+  downloadUrl: string;
+  width: number;
+  height: number;
+  durationSec?: number;
+  author: string;
+  license: string;
+}
+
+function stripHtmlTags(raw: string): string {
+  return String(raw || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isSafeExternalMediaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^\[?(?:fc|fd|fe80:)/i.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function searchPexelsVideos(
+  query: string,
+  perPage: number,
+  apiKey: string
+): Promise<StockMediaCandidate[]> {
+  const url = `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&orientation=landscape&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const res = await fetch(url, {
+    headers: { Authorization: apiKey, 'User-Agent': WIKIMEDIA_USER_AGENT },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Pexels Video API hatası (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    videos?: Array<{
+      id: number;
+      url?: string;
+      image?: string;
+      width?: number;
+      height?: number;
+      duration?: number;
+      user?: { name?: string };
+      video_pictures?: Array<{ picture?: string }>;
+      video_files?: Array<{
+        link?: string;
+        file_type?: string;
+        width?: number;
+        height?: number;
+        quality?: string;
+      }>;
+    }>;
+  };
+
+  const out: StockMediaCandidate[] = [];
+  for (const v of data.videos || []) {
+    const mp4Files = (v.video_files || []).filter(
+      (f) =>
+        f.link &&
+        (!f.file_type || f.file_type.includes('mp4')) &&
+        Number(f.width) > 0 &&
+        Number(f.height) > 0 &&
+        Number(f.width) >= Number(f.height)
+    );
+    if (mp4Files.length === 0) continue;
+
+    // Prefer 1080p HD (1280..2048px wide) for fast download and 1080p render quality
+    const hdSorted = [...mp4Files].sort((a, b) => {
+      const aw = Number(a.width) || 0;
+      const bw = Number(b.width) || 0;
+      const aScore = aw >= 1280 && aw <= 2048 ? 10_000 - Math.abs(1920 - aw) : aw;
+      const bScore = bw >= 1280 && bw <= 2048 ? 10_000 - Math.abs(1920 - bw) : bw;
+      return bScore - aScore;
+    });
+    const bestDownload = hdSorted[0];
+    const previewFile =
+      [...mp4Files]
+        .filter((f) => Number(f.width) >= 480 && Number(f.width) <= 1280)
+        .sort((a, b) => Number(a.width) - Number(b.width))[0] || bestDownload;
+
+    const width = Number(bestDownload.width) || Number(v.width) || 1920;
+    const height = Number(bestDownload.height) || Number(v.height) || 1080;
+    if (width < height) continue;
+
+    const slugTitle = (v.url || '')
+      .replace(/^https?:\/\/[^/]+\/video\//i, '')
+      .replace(/-\d+\/?$/, '')
+      .replace(/-/g, ' ')
+      .trim();
+
+    out.push({
+      id: `pexels_v_${v.id}`,
+      source: 'pexels',
+      mediaKind: 'video',
+      title: slugTitle || `${query} (Pexels #${v.id})`,
+      thumbnailUrl: v.image || v.video_pictures?.[0]?.picture || '',
+      previewUrl: previewFile.link || bestDownload.link || '',
+      downloadUrl: bestDownload.link || '',
+      width,
+      height,
+      durationSec: Number(v.duration) > 0 ? Number(v.duration) : undefined,
+      author: v.user?.name || 'Pexels',
+      license: 'Pexels License',
+    });
+  }
+  return out;
+}
+
+async function searchPixabayVideos(
+  query: string,
+  perPage: number,
+  apiKey: string
+): Promise<StockMediaCandidate[]> {
+  const url = `https://pixabay.com/api/videos/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Pixabay Video API hatası (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    hits?: Array<{
+      id: number;
+      tags?: string;
+      duration?: number;
+      user?: string;
+      picture_id?: string;
+      videos?: Record<
+        string,
+        { url?: string; width?: number; height?: number; thumbnail?: string }
+      >;
+    }>;
+  };
+
+  const out: StockMediaCandidate[] = [];
+  for (const hit of data.hits || []) {
+    const variants = [hit.videos?.large, hit.videos?.medium, hit.videos?.small, hit.videos?.tiny].filter(
+      (v): v is { url?: string; width?: number; height?: number; thumbnail?: string } =>
+        Boolean(v && v.url && Number(v.width) > 0 && Number(v.height) > 0 && Number(v.width) >= Number(v.height))
+    );
+    if (variants.length === 0) continue;
+
+    const best =
+      variants.find((v) => Number(v.width) >= 1280 && Number(v.width) <= 2048) || variants[0];
+    const preview =
+      variants.find((v) => Number(v.width) >= 480 && Number(v.width) <= 1280) || best;
+
+    const thumb =
+      preview.thumbnail ||
+      best.thumbnail ||
+      (hit.picture_id ? `https://i.vimeocdn.com/video/${hit.picture_id}_640x360.jpg` : '');
+
+    out.push({
+      id: `pixabay_v_${hit.id}`,
+      source: 'pixabay',
+      mediaKind: 'video',
+      title: hit.tags ? hit.tags.split(',').slice(0, 4).join(', ').trim() : `${query} (Pixabay #${hit.id})`,
+      thumbnailUrl: thumb,
+      previewUrl: preview.url || best.url || '',
+      downloadUrl: best.url || '',
+      width: Number(best.width) || 1920,
+      height: Number(best.height) || 1080,
+      durationSec: Number(hit.duration) > 0 ? Number(hit.duration) : undefined,
+      author: hit.user || 'Pixabay',
+      license: 'Pixabay Content License',
+    });
+  }
+  return out;
+}
+
+async function searchWikimediaImages(
+  query: string,
+  limit: number
+): Promise<StockMediaCandidate[]> {
+  const gsrLimit = Math.min(35, Math.max(15, limit * 3));
+  const params = new URLSearchParams({
+    action: 'query',
+    generator: 'search',
+    gsrnamespace: '6',
+    gsrsearch: `${query} filetype:bitmap`,
+    gsrlimit: String(gsrLimit),
+    prop: 'imageinfo',
+    iiprop: 'url|size|mime|extmetadata',
+    iiurlwidth: '960',
+    format: 'json',
+    origin: '*',
+  });
+  const url = `https://commons.wikimedia.org/w/api.php?${params.toString()}`;
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': WIKIMEDIA_USER_AGENT,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Wikimedia Commons API hatası (${res.status})`);
+  }
+
+  const data = (await res.json()) as {
+    query?: {
+      pages?: Record<
+        string,
+        {
+          pageid?: number;
+          title?: string;
+          imageinfo?: Array<{
+            url?: string;
+            thumburl?: string;
+            width?: number;
+            height?: number;
+            size?: number;
+            mime?: string;
+            extmetadata?: {
+              Artist?: { value?: string };
+              LicenseShortName?: { value?: string };
+              ImageDescription?: { value?: string };
+            };
+          }>;
+        }
+      >;
+    };
+  };
+
+  const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+  const pages = Object.values(data.query?.pages || {});
+  const out: StockMediaCandidate[] = [];
+
+  for (const page of pages) {
+    const info = page.imageinfo?.[0];
+    if (!info || !info.url) continue;
+    const mime = String(info.mime || '').toLowerCase();
+    if (!allowedMimes.has(mime)) continue;
+
+    const width = Number(info.width) || 0;
+    const height = Number(info.height) || 0;
+    if (width < 1000 || height <= 0 || width < height) continue;
+    if (width / height > 3.2) continue;
+
+    const rawTitle = String(page.title || '')
+      .replace(/^File:/i, '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/_/g, ' ')
+      .trim();
+
+    const thumbUrl = info.thumburl || info.url;
+    // Use 1920px Wikimedia thumbnail for very large (>10MB) raw files wider than 1920px so download & render stay snappy
+    let downloadUrl = info.url;
+    if (width > 1920 && (Number(info.size) || 0) > 10_000_000 && /\/\d+px-/.test(thumbUrl)) {
+      downloadUrl = thumbUrl.replace(/\/\d+px-/, '/1920px-');
+    }
+
+    const author =
+      stripHtmlTags(info.extmetadata?.Artist?.value || '').slice(0, 80) || 'Wikimedia Commons';
+    const license =
+      stripHtmlTags(info.extmetadata?.LicenseShortName?.value || '').slice(0, 60) ||
+      'Wikimedia Commons';
+
+    out.push({
+      id: `wikimedia_${page.pageid || rawTitle.slice(0, 24)}`,
+      source: 'wikimedia',
+      mediaKind: 'image',
+      title: rawTitle || query,
+      thumbnailUrl: thumbUrl,
+      previewUrl: thumbUrl,
+      downloadUrl,
+      width,
+      height,
+      author,
+      license,
+    });
+  }
+
+  return out;
+}
+
+async function searchPexelsImages(
+  query: string,
+  perPage: number,
+  apiKey: string
+): Promise<StockMediaCandidate[]> {
+  const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&orientation=landscape&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const res = await fetch(url, {
+    headers: { Authorization: apiKey, 'User-Agent': WIKIMEDIA_USER_AGENT },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Pexels Photo API hatası (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    photos?: Array<{
+      id: number;
+      width?: number;
+      height?: number;
+      alt?: string;
+      photographer?: string;
+      src?: {
+        original?: string;
+        large2x?: string;
+        large?: string;
+        medium?: string;
+      };
+    }>;
+  };
+
+  const out: StockMediaCandidate[] = [];
+  for (const p of data.photos || []) {
+    const width = Number(p.width) || 0;
+    const height = Number(p.height) || 0;
+    if (width < 1000 || height <= 0 || width < height) continue;
+    const dl = p.src?.large2x || p.src?.original || p.src?.large || '';
+    if (!dl) continue;
+    out.push({
+      id: `pexels_i_${p.id}`,
+      source: 'pexels',
+      mediaKind: 'image',
+      title: (p.alt || '').trim() || `${query} (Pexels #${p.id})`,
+      thumbnailUrl: p.src?.medium || p.src?.large || dl,
+      previewUrl: p.src?.large || dl,
+      downloadUrl: dl,
+      width,
+      height,
+      author: p.photographer || 'Pexels',
+      license: 'Pexels License',
+    });
+  }
+  return out;
+}
+
+async function searchPixabayImages(
+  query: string,
+  perPage: number,
+  apiKey: string
+): Promise<StockMediaCandidate[]> {
+  const url = `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=horizontal&min_width=1000&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Pixabay Photo API hatası (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    hits?: Array<{
+      id: number;
+      tags?: string;
+      imageWidth?: number;
+      imageHeight?: number;
+      previewURL?: string;
+      webformatURL?: string;
+      largeImageURL?: string;
+      user?: string;
+    }>;
+  };
+
+  const out: StockMediaCandidate[] = [];
+  for (const hit of data.hits || []) {
+    const width = Number(hit.imageWidth) || 0;
+    const height = Number(hit.imageHeight) || 0;
+    if (width < 1000 || height <= 0 || width < height) continue;
+    const dl = hit.largeImageURL || hit.webformatURL || '';
+    if (!dl) continue;
+    out.push({
+      id: `pixabay_i_${hit.id}`,
+      source: 'pixabay',
+      mediaKind: 'image',
+      title: hit.tags ? hit.tags.split(',').slice(0, 4).join(', ').trim() : `${query} (Pixabay #${hit.id})`,
+      thumbnailUrl: hit.previewURL || hit.webformatURL || dl,
+      previewUrl: hit.webformatURL || dl,
+      downloadUrl: dl,
+      width,
+      height,
+      author: hit.user || 'Pixabay',
+      license: 'Pixabay Content License',
+    });
+  }
+  return out;
+}
+
+function scoreStockCandidate(c: StockMediaCandidate): number {
+  const aspect = c.width / Math.max(1, c.height);
+  const aspectPenalty = Math.abs(aspect - 16 / 9) * 20;
+  const hdBonus = c.width >= 1920 ? 35 : c.width >= 1280 ? 22 : c.width >= 1000 ? 10 : 0;
+  const durationBonus =
+    c.mediaKind === 'video' && typeof c.durationSec === 'number'
+      ? c.durationSec >= 8 && c.durationSec <= 35
+        ? 15
+        : c.durationSec >= 5
+          ? 8
+          : 0
+      : 0;
+  return hdBonus + durationBonus - aspectPenalty;
+}
+
+async function searchAllStockSources(params: {
+  mediaKind: StockMediaKind;
+  query: string;
+  count: number;
+  pexelsKey: string;
+  pixabayKey: string;
+}): Promise<{
+  candidates: StockMediaCandidate[];
+  sourcesQueried: StockSource[];
+  warnings: string[];
+}> {
+  const { mediaKind, query, count, pexelsKey, pixabayKey } = params;
+  const perProvider = Math.min(20, Math.max(6, count));
+  const tasks: Array<{ source: StockSource; promise: Promise<StockMediaCandidate[]> }> = [];
+  const warnings: string[] = [];
+
+  if (mediaKind === 'video') {
+    if (pexelsKey) {
+      tasks.push({ source: 'pexels', promise: searchPexelsVideos(query, perProvider, pexelsKey) });
+    }
+    if (pixabayKey) {
+      tasks.push({ source: 'pixabay', promise: searchPixabayVideos(query, perProvider, pixabayKey) });
+    }
+    if (tasks.length === 0) {
+      warnings.push(
+        "Doğal video aramak için Ayarlar > Akış & Medya (v2) bölümünden Pexels veya Pixabay API anahtarı girin."
+      );
+      return { candidates: [], sourcesQueried: [], warnings };
+    }
+  } else {
+    tasks.push({ source: 'wikimedia', promise: searchWikimediaImages(query, perProvider) });
+    if (pexelsKey) {
+      tasks.push({ source: 'pexels', promise: searchPexelsImages(query, perProvider, pexelsKey) });
+    }
+    if (pixabayKey) {
+      tasks.push({ source: 'pixabay', promise: searchPixabayImages(query, perProvider, pixabayKey) });
+    }
+  }
+
+  const settled = await Promise.allSettled(tasks.map((t) => t.promise));
+  const perSourceBuckets: StockMediaCandidate[][] = [];
+  const sourcesQueried: StockSource[] = [];
+
+  for (let i = 0; i < tasks.length; i++) {
+    const src = tasks[i].source;
+    sourcesQueried.push(src);
+    const result = settled[i];
+    if (result.status === 'fulfilled') {
+      const sorted = [...result.value].sort((a, b) => scoreStockCandidate(b) - scoreStockCandidate(a));
+      perSourceBuckets.push(sorted);
+    } else {
+      warnings.push(
+        `${src} arama hatası: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`
+      );
+    }
+  }
+
+  // Interleave across sources so results show diversity while respecting quality score
+  const merged: StockMediaCandidate[] = [];
+  const seenUrls = new Set<string>();
+  let cursor = 0;
+  while (merged.length < count) {
+    let anyBucketHasMore = false;
+    for (const bucket of perSourceBuckets) {
+      if (cursor < bucket.length) {
+        anyBucketHasMore = true;
+        const cand = bucket[cursor];
+        if (!seenUrls.has(cand.downloadUrl)) {
+          seenUrls.add(cand.downloadUrl);
+          merged.push(cand);
+          if (merged.length >= count) break;
+        }
+      }
+    }
+    if (!anyBucketHasMore) break;
+    cursor += 1;
+  }
+
+  return { candidates: merged, sourcesQueried, warnings };
+}
+
+function inferExtensionForDownload(
+  mediaKind: StockMediaKind,
+  contentType: string,
+  downloadUrl: string
+): string {
+  const ct = contentType.toLowerCase();
+  if (mediaKind === 'video') {
+    if (ct.includes('webm')) return '.webm';
+    if (ct.includes('quicktime')) return '.mov';
+    return '.mp4';
+  }
+  if (ct.includes('png')) return '.png';
+  if (ct.includes('webp')) return '.webp';
+  if (ct.includes('jpeg') || ct.includes('jpg')) return '.jpg';
+
+  const urlClean = downloadUrl.split('?')[0].toLowerCase();
+  if (urlClean.endsWith('.png')) return '.png';
+  if (urlClean.endsWith('.webp')) return '.webp';
+  return '.jpg';
+}
+
+async function downloadStockMediaToProject(params: {
+  projectSlug: string;
+  downloadUrl: string;
+  mediaKind: StockMediaKind;
+  sceneOrderNumber?: number;
+  source?: StockSource;
+  suffix?: string;
+}): Promise<{
+  projectSlug: string;
+  relativePath: string;
+  filename: string;
+  previewUrl: string;
+  sizeBytes: number;
+  contentType: string;
+}> {
+  const { projectSlug, downloadUrl, mediaKind, sceneOrderNumber, source, suffix } = params;
+  if (!isValidProjectSlug(projectSlug)) {
+    throw new Error('Geçersiz proje adı (slug).');
+  }
+
+  const { projectDir } = await ensureProjectStructure(projectSlug);
+  const pad = String(Math.max(1, Math.floor(Number(sceneOrderNumber) || 1))).padStart(2, '0');
+  const cleanSuffix = suffix
+    ? '_' + String(suffix).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12)
+    : '';
+  const subDir = mediaKind === 'video' ? 'media/stock' : 'media/images';
+
+  // Faz 5B: Yerel kişisel arşivden doğrudan dosya kopyalama (sıfır internet indirmesi)
+  if (source === 'local' || /^local:\/\//i.test(downloadUrl)) {
+    const localId = downloadUrl.replace(/^local:\/\//i, '').trim();
+    if (!localId) {
+      throw new Error('Yerel arşiv kimliği (id) geçersiz.');
+    }
+    const { items } = readActiveLocalLibrary();
+    const match = items.find((it) => it.id === localId);
+    if (!match) {
+      throw new Error(`Kişisel arşivde dosya bulunamadı veya silinmiş (${localId}).`);
+    }
+    const srcExt = path.extname(match.filePath).toLowerCase() || (mediaKind === 'video' ? '.mp4' : '.jpg');
+    const filename = `${pad}_local${cleanSuffix}${srcExt}`;
+    const targetPath = resolveSafePathWithin(projectDir, subDir, filename);
+    if (!targetPath) {
+      throw new Error('Güvenli olmayan hedef dosya yolu.');
+    }
+    fs.copyFileSync(match.filePath, targetPath);
+    const stat = fs.statSync(targetPath);
+    const relativePath = `${subDir}/${filename}`;
+    const mediaRelFromMedia = `${mediaKind === 'video' ? 'stock' : 'images'}/${filename}`;
+    const previewUrl = `/api/projects/${encodeURIComponent(projectSlug)}/media/${mediaRelFromMedia}`;
+
+    return {
+      projectSlug,
+      relativePath,
+      filename,
+      previewUrl,
+      sizeBytes: stat.size,
+      contentType: MEDIA_MIME_BY_EXT[srcExt] || 'application/octet-stream',
+    };
+  }
+
+  if (!isSafeExternalMediaUrl(downloadUrl)) {
+    throw new Error('Geçersiz veya izin verilmeyen indirme URL adresi.');
+  }
+
+  let response: globalThis.Response | null = null;
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetch(downloadUrl, {
+        headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(60_000),
+      });
+      if ((r.status === 429 || r.status >= 500) && attempt === 0) {
+        await sleepMs(1500);
+        continue;
+      }
+      response = r;
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (attempt === 0) {
+        await sleepMs(1200);
+        continue;
+      }
+    }
+  }
+
+  if (!response) {
+    throw lastErr instanceof Error ? lastErr : new Error('Medya dosyası indirilemedi.');
+  }
+  if (!response.ok) {
+    throw new Error(`Medya indirme başarısız (HTTP ${response.status}).`);
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (/^\s*text\/(?:html|plain)\b/i.test(contentType)) {
+    throw new Error(`Medya yerine geçersiz içerik türü döndü (${contentType}).`);
+  }
+  const arrayBuf = await response.arrayBuffer();
+  const buffer = Buffer.from(arrayBuf);
+  if (buffer.byteLength === 0) {
+    throw new Error('İndirilen medya dosyası boş.');
+  }
+
+  const ext = inferExtensionForDownload(mediaKind, contentType, downloadUrl);
+  const sourceTag =
+    source === 'wikimedia'
+      ? 'wiki'
+      : source === 'pexels'
+        ? 'pexels'
+        : source === 'pixabay'
+          ? 'pixabay'
+          : 'stock';
+  const filename = `${pad}_${sourceTag}${cleanSuffix}${ext}`;
+  const targetPath = resolveSafePathWithin(projectDir, subDir, filename);
+  if (!targetPath) {
+    throw new Error('Güvenli olmayan hedef dosya yolu.');
+  }
+
+  await fsp.writeFile(targetPath, buffer);
+  const relativePath = `${subDir}/${filename}`;
+  const mediaRelFromMedia = `${mediaKind === 'video' ? 'stock' : 'images'}/${filename}`;
+  const previewUrl = `/api/projects/${encodeURIComponent(projectSlug)}/media/${mediaRelFromMedia}`;
+
+  return {
+    projectSlug,
+    relativePath,
+    filename,
+    previewUrl,
+    sizeBytes: buffer.byteLength,
+    contentType: contentType || MEDIA_MIME_BY_EXT[ext] || 'application/octet-stream',
+  };
+}
+
+function resolveGeminiKey(req: Request): string {
+  const headerKey = req.header('x-gemini-api-key')?.trim();
+  if (headerKey) return headerKey;
+  const envKey = process.env.GEMINI_API_KEY?.trim();
+  if (envKey && envKey !== 'MY_GEMINI_API_KEY') return envKey;
+  return '';
+}
+
+function resolveDeepgramKey(req: Request, bodyKey?: string): string {
+  const headerKey = req.header('x-deepgram-api-key')?.trim();
+  if (headerKey) return headerKey;
+  const directKey = typeof bodyKey === 'string' ? bodyKey.trim() : '';
+  if (directKey) return directKey;
+  const envKey = process.env.DEEPGRAM_API_KEY?.trim();
+  if (envKey && envKey !== 'MY_DEEPGRAM_API_KEY') return envKey;
+  return '';
+}
+
+function parseRetryAfterSec(rawHeader: string | null): number {
+  if (!rawHeader) return 10;
+  const trimmed = rawHeader.trim();
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.min(120, Math.max(1, Math.ceil(numeric)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const diffSec = Math.ceil((dateMs - Date.now()) / 1000);
+    if (diffSec > 0) return Math.min(120, diffSec);
+  }
+  return 10;
+}
+
+const RETRYABLE_DEEPGRAM_STATUSES = new Set([408, 499, 500, 502, 503, 504]);
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Compresses a mono 16kHz WAV chunk into compact OGG Opus (~6x-10x smaller) in memory via FFmpeg
+ * so uploads to Deepgram complete in <1s and never hit 408 Request Upload Timeout.
+ * Falls back transparently to the original WAV buffer if FFmpeg is unavailable or fails.
+ */
+function compressWavToOggOpus(
+  wavBuffer: Buffer
+): Promise<{ buffer: Buffer; contentType: string }> {
+  return new Promise((resolve) => {
+    const fallback = () => resolve({ buffer: wavBuffer, contentType: 'audio/wav' });
+    let settled = false;
+    const finish = (result: { buffer: Buffer; contentType: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    let ff;
+    try {
+      ff = spawn('ffmpeg', [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'wav',
+        '-i',
+        'pipe:0',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        '32k',
+        '-vbr',
+        'on',
+        '-compression_level',
+        '5',
+        '-f',
+        'ogg',
+        'pipe:1',
+      ]);
+    } catch {
+      fallback();
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      try {
+        ff.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish({ buffer: wavBuffer, contentType: 'audio/wav' });
+    }, 12_000);
+
+    ff.stdout.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    ff.stdin.on('error', () => {
+      // ignore EPIPE if ffmpeg exits early
+    });
+    ff.on('error', () => {
+      finish({ buffer: wavBuffer, contentType: 'audio/wav' });
+    });
+    ff.on('close', (code) => {
+      if (code === 0) {
+        const ogg = Buffer.concat(chunks);
+        if (ogg.length > 0 && ogg.length < wavBuffer.length) {
+          finish({ buffer: ogg, contentType: 'audio/ogg' });
+          return;
+        }
+      }
+      finish({ buffer: wavBuffer, contentType: 'audio/wav' });
+    });
+
+    ff.stdin.end(wavBuffer);
+  });
+}
+
+interface DeepgramWord {
+  word?: string;
+  punctuated_word?: string;
+  start?: number;
+  end?: number;
+}
+
+interface DeepgramUtterance {
+  start?: number;
+  end?: number;
+  transcript?: string;
+  words?: DeepgramWord[];
+}
+
+interface DeepgramSentence {
+  start?: number;
+  end?: number;
+  text?: string;
+}
+
+interface DeepgramParagraph {
+  sentences?: DeepgramSentence[];
+}
+
+interface DeepgramListenResponse {
+  results?: {
+    utterances?: DeepgramUtterance[];
+    channels?: Array<{
+      alternatives?: Array<{
+        transcript?: string;
+        words?: DeepgramWord[];
+        paragraphs?: {
+          paragraphs?: DeepgramParagraph[];
+        };
+      }>;
+    }>;
+  };
+}
+
+interface RawRelativeSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+
+const SENTENCE_END_RE = /[.!?…]["'”’)\]]*$/;
+const CLAUSE_BREAK_RE = /[,;:]["'”’)\]]*$/;
+
+/**
+ * Splits a Deepgram utterance cleanly at sentence boundaries (. ? !) using word-level
+ * timestamps so long continuous documentary narration stays crisp and readable for subtitles.
+ */
+function splitUtteranceBySentences(utt: DeepgramUtterance): RawRelativeSegment[] {
+  const words = Array.isArray(utt.words) ? utt.words : [];
+  if (words.length === 0) {
+    const text = typeof utt.transcript === 'string' ? utt.transcript.trim() : '';
+    const start = Number(utt.start);
+    const end = Number(utt.end);
+    if (text && Number.isFinite(start) && Number.isFinite(end) && end > start) {
+      return [{ start, end, text }];
+    }
+    return [];
+  }
+
+  const out: RawRelativeSegment[] = [];
+  let tokens: string[] = [];
+  let segStart = -1;
+  let segEnd = -1;
+
+  const flush = () => {
+    const text = tokens.join(' ').replace(/\s+/g, ' ').trim();
+    if (text && Number.isFinite(segStart) && Number.isFinite(segEnd) && segEnd > segStart) {
+      out.push({ start: segStart, end: segEnd, text });
+    }
+    tokens = [];
+    segStart = -1;
+    segEnd = -1;
+  };
+
+  for (const w of words) {
+    const token = String(w.punctuated_word || w.word || '').trim();
+    if (!token) continue;
+    const wStart = Number(w.start);
+    const wEnd = Number(w.end);
+    if (!Number.isFinite(wStart) || !Number.isFinite(wEnd)) continue;
+
+    if (segStart < 0) segStart = wStart;
+    segEnd = Math.max(segEnd, wEnd);
+    tokens.push(token);
+
+    if (SENTENCE_END_RE.test(token)) {
+      flush();
+    } else if (tokens.length >= 22 && CLAUSE_BREAK_RE.test(token)) {
+      flush();
+    }
+  }
+  flush();
+
+  return out;
+}
+
+/**
+ * 3-tier Deepgram segment extraction:
+ * 1. results.utterances (split cleanly at sentence boundaries for subtitles)
+ * 2. Fallback: results.channels[0].alternatives[0].paragraphs.paragraphs[].sentences[]
+ * 3. Fallback: group words[] into ~12-word timestamped segments
+ */
+function extractDeepgramRelativeSegments(data: DeepgramListenResponse): RawRelativeSegment[] {
+  const rawSegments: RawRelativeSegment[] = [];
+
+  // Tier 1: Utterances (with sentence-boundary splitting)
+  const utterances = data.results?.utterances;
+  if (Array.isArray(utterances) && utterances.length > 0) {
+    for (const utt of utterances) {
+      rawSegments.push(...splitUtteranceBySentences(utt));
+    }
+  }
+  if (rawSegments.length > 0) return rawSegments;
+
+  const firstAlt = data.results?.channels?.[0]?.alternatives?.[0];
+
+  // Tier 2: Paragraphs -> Sentences
+  const paragraphs = firstAlt?.paragraphs?.paragraphs;
+  if (Array.isArray(paragraphs) && paragraphs.length > 0) {
+    for (const para of paragraphs) {
+      const sentences = Array.isArray(para.sentences) ? para.sentences : [];
+      for (const s of sentences) {
+        const text = typeof s.text === 'string' ? s.text.trim() : '';
+        const start = Number(s.start);
+        const end = Number(s.end);
+        if (text && Number.isFinite(start) && Number.isFinite(end) && end > start) {
+          rawSegments.push({ start, end, text });
+        }
+      }
+    }
+  }
+  if (rawSegments.length > 0) return rawSegments;
+
+  // Tier 3: Group words[] into ~12-word segments
+  const words = firstAlt?.words;
+  if (Array.isArray(words) && words.length > 0) {
+    let tokens: string[] = [];
+    let segStart = -1;
+    let segEnd = -1;
+
+    const flush = () => {
+      const text = tokens.join(' ').replace(/\s+/g, ' ').trim();
+      if (text && Number.isFinite(segStart) && Number.isFinite(segEnd) && segEnd > segStart) {
+        rawSegments.push({ start: segStart, end: segEnd, text });
+      }
+      tokens = [];
+      segStart = -1;
+      segEnd = -1;
+    };
+
+    for (const w of words) {
+      const token = String(w.punctuated_word || w.word || '').trim();
+      if (!token) continue;
+      const wStart = Number(w.start);
+      const wEnd = Number(w.end);
+      if (!Number.isFinite(wStart) || !Number.isFinite(wEnd)) continue;
+
+      if (segStart < 0) segStart = wStart;
+      segEnd = Math.max(segEnd, wEnd);
+      tokens.push(token);
+
+      if ((tokens.length >= 8 && SENTENCE_END_RE.test(token)) || tokens.length >= 12) {
+        flush();
+      }
+    }
+    flush();
+  }
+
+  return rawSegments;
+}
+
+function createGenAIClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function extractInnerMessage(raw: string): { message: string; code?: number; status?: string } {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { code?: number; status?: string; message?: string };
+        message?: string;
+      };
+      if (parsed?.error?.message) {
+        return {
+          message: parsed.error.message,
+          code: parsed.error.code,
+          status: parsed.error.status,
+        };
+      }
+      if (parsed?.message) {
+        return { message: parsed.message };
+      }
+    } catch {
+      // not JSON
+    }
+  }
+  return { message: raw };
+}
+
+function parseErrorStatus(err: unknown): {
+  httpStatus: number;
+  upstreamStatus: number;
+  message: string;
+  code?: string;
+  retryable: boolean;
+} {
+  const anyErr = err as {
+    status?: number;
+    statusCode?: number;
+    message?: string;
+    error?: { code?: number; status?: string; message?: string };
+  };
+
+  const rawTop =
+    anyErr?.error?.message ||
+    anyErr?.message ||
+    'Gemini API isteği sırasında beklenmeyen bir hata oluştu.';
+  const inner = extractInnerMessage(rawTop);
+  const cleanMsg = inner.message;
+
+  let upstreamStatus =
+    typeof anyErr?.status === 'number'
+      ? anyErr.status
+      : typeof anyErr?.statusCode === 'number'
+        ? anyErr.statusCode
+        : typeof anyErr?.error?.code === 'number'
+          ? anyErr.error.code
+          : typeof inner.code === 'number'
+            ? inner.code
+            : 500;
+
+  if (upstreamStatus === 500) {
+    if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(cleanMsg)) upstreamStatus = 429;
+    else if (/503|UNAVAILABLE|high demand|overloaded/i.test(cleanMsg)) upstreamStatus = 503;
+    else if (/504|DEADLINE_EXCEEDED|timeout/i.test(cleanMsg)) upstreamStatus = 504;
+    else if (/404|NOT_FOUND|not found|not supported/i.test(cleanMsg)) upstreamStatus = 404;
+    else if (/403|PERMISSION_DENIED/i.test(cleanMsg)) upstreamStatus = 403;
+    else if (/400|INVALID_ARGUMENT|API_KEY_INVALID/i.test(cleanMsg)) upstreamStatus = 400;
+  }
+
+  const code =
+    anyErr?.error?.status ||
+    inner.status ||
+    (upstreamStatus === 429
+      ? 'RESOURCE_EXHAUSTED'
+      : upstreamStatus === 503
+        ? 'UNAVAILABLE'
+        : undefined);
+
+  const retryable =
+    upstreamStatus === 429 ||
+    upstreamStatus === 502 ||
+    upstreamStatus === 503 ||
+    upstreamStatus === 504;
+
+  // CRITICAL: Cloud preview nginx intercepts HTTP 403, 502, 503, 504 and replaces
+  // the JSON body with HTML (/forbidden.html or /warmup.html with HTTP 200!).
+  // Map those upstream statuses to safe JSON HTTP statuses (401 or 429 / 500).
+  let httpStatus = upstreamStatus;
+  if (upstreamStatus === 403) {
+    httpStatus = 401;
+  } else if (upstreamStatus === 502 || upstreamStatus === 503 || upstreamStatus === 504) {
+    httpStatus = 429;
+  }
+
+  let friendlyTr = cleanMsg;
+  if (upstreamStatus === 429) {
+    friendlyTr =
+      'Gemini Free Tier hız sınırına ulaşıldı (429). Kısa beklemenin ardından otomatik yeniden denenecek.';
+  } else if (upstreamStatus === 503 || upstreamStatus === 502 || upstreamStatus === 504) {
+    friendlyTr =
+      `Seçili Gemini modeli şu an geçici olarak yoğun (${upstreamStatus} ${code || 'UNAVAILABLE'}). Kısa beklemenin ardından otomatik yeniden denenecek; sorun sürerse Ayarlar'dan farklı bir model deneyebilirsiniz.`;
+  } else if (upstreamStatus === 404) {
+    friendlyTr = `Seçili model bu uç noktada bulunamadı (404). Ayarlar'dan model adını kontrol edin (örn. gemini-3.8-flash veya gemini-4-hydrogen). Detay: ${cleanMsg}`;
+  } else if (upstreamStatus === 403 || upstreamStatus === 401 || /API_KEY_INVALID/i.test(cleanMsg)) {
+    friendlyTr =
+      'Gemini API anahtarı geçersiz veya yetkisiz. Ayarlar penceresindeki anahtarı veya sunucu yapılandırmasını kontrol edin.';
+  }
+
+  return {
+    httpStatus,
+    upstreamStatus,
+    message: friendlyTr,
+    code,
+    retryable,
+  };
+}
+
+
+function formatMMSS(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+export function formatMMSSTenth(sec: number): string {
+  const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const totalTenths = Math.round(clamped * 10);
+  const tenths = totalTenths % 10;
+  const totalSec = Math.floor(totalTenths / 10);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${tenths}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${tenths}`;
+}
+
+export function extractTranscriptSnippet(text: string, maxLen = 110): string {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  const slice = cleaned.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(maxLen * 0.65) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\s-]+$/, '')}…`;
+}
+
+export interface IndexedSegmentAnchor {
+  segIdx: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface SegmentBlockWindow {
+  blockStartSegIdx: number;
+  blockEndSegIdx: number;
+  windowStartSec: number;
+  windowEndSec: number;
+  segments: IndexedSegmentAnchor[];
+}
+
+export function formatIndexedSegmentsForPrompt(
+  segments: IndexedSegmentAnchor[],
+  compact = false
+): string {
+  if (compact) {
+    return segments
+      .map(
+        (s) =>
+          `[SEG #${s.segIdx}|${formatMMSS(s.startSec)}] ${String(s.text || '').replace(/\s+/g, ' ').trim()}`
+      )
+      .join('\n');
+  }
+  return segments
+    .map(
+      (s) =>
+        `[SEG #${s.segIdx} | ${formatMMSSTenth(s.startSec)}-${formatMMSSTenth(s.endSec)}] ${String(s.text || '').replace(/\s+/g, ' ').trim()}`
+    )
+    .join('\n');
+}
+
+export function findNearestSegIdxBySec(
+  orderedSegs: IndexedSegmentAnchor[],
+  targetSec: number
+): number {
+  if (orderedSegs.length === 0) return 0;
+  if (!Number.isFinite(targetSec)) return orderedSegs[0].segIdx;
+  let best = orderedSegs[0].segIdx;
+  let bestDist = Infinity;
+  for (const seg of orderedSegs) {
+    if (targetSec >= seg.startSec && targetSec <= seg.endSec) {
+      return seg.segIdx;
+    }
+    const dist = Math.min(Math.abs(targetSec - seg.startSec), Math.abs(targetSec - seg.endSec));
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = seg.segIdx;
+    }
+  }
+  return best;
+}
+
+/**
+ * Splits a full transcript segment array into contiguous, zero-overlap, zero-gap
+ * segment-index blocks so block[b].blockStartSegIdx === block[b-1].blockEndSegIdx + 1
+ * and block[b].windowStartSec === block[b-1].windowEndSec.
+ */
+export function partitionSegmentsIntoBlocks(
+  segments: Array<{ startSec: number; endSec: number; text: string }>,
+  totalDurationSec: number,
+  blockSec = 600,
+  singleCallMaxSec = 720
+): SegmentBlockWindow[] {
+  const m = segments.length;
+  if (m === 0) return [];
+
+  const indexed: IndexedSegmentAnchor[] = segments.map((s, idx) => ({
+    segIdx: idx,
+    startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+    endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+    text: String(s.text || '').trim(),
+  }));
+
+  const maxSegEnd = indexed.reduce((acc, s) => Math.max(acc, s.endSec), 0);
+  const safeTotal = Number(Math.max(2, totalDurationSec || maxSegEnd).toFixed(2));
+
+  if (safeTotal <= singleCallMaxSec || m <= 2) {
+    return [
+      {
+        blockStartSegIdx: 0,
+        blockEndSegIdx: m - 1,
+        windowStartSec: 0,
+        windowEndSec: safeTotal,
+        segments: indexed,
+      },
+    ];
+  }
+
+  const mergeTailSec = Math.round(blockSec * 0.3);
+  const blocks: SegmentBlockWindow[] = [];
+  let segCursor = 0;
+  let timeCursor = 0;
+
+  while (segCursor < m) {
+    const remainingSec = safeTotal - timeCursor;
+    if (remainingSec <= blockSec + mergeTailSec || segCursor >= m - 1) {
+      blocks.push({
+        blockStartSegIdx: segCursor,
+        blockEndSegIdx: m - 1,
+        windowStartSec: Number(timeCursor.toFixed(2)),
+        windowEndSec: safeTotal,
+        segments: indexed.slice(segCursor, m),
+      });
+      break;
+    }
+
+    const targetEndSec = timeCursor + blockSec;
+    let endIdx = segCursor;
+    while (endIdx + 1 < m && indexed[endIdx + 1].startSec < targetEndSec) {
+      endIdx += 1;
+    }
+    // Guarantee at least 1 segment left for next block unless we're at the very end
+    if (endIdx >= m - 1) {
+      blocks.push({
+        blockStartSegIdx: segCursor,
+        blockEndSegIdx: m - 1,
+        windowStartSec: Number(timeCursor.toFixed(2)),
+        windowEndSec: safeTotal,
+        segments: indexed.slice(segCursor, m),
+      });
+      break;
+    }
+
+    const nextSegStart = indexed[endIdx + 1].startSec;
+    const rawBoundarySec =
+      Number.isFinite(nextSegStart) && nextSegStart > timeCursor + 1
+        ? Math.min(safeTotal - 1, nextSegStart)
+        : Math.min(safeTotal - 1, Math.max(timeCursor + 1, indexed[endIdx].endSec));
+    const boundarySec = Number(rawBoundarySec.toFixed(2));
+
+    blocks.push({
+      blockStartSegIdx: segCursor,
+      blockEndSegIdx: endIdx,
+      windowStartSec: Number(timeCursor.toFixed(2)),
+      windowEndSec: boundarySec,
+      segments: indexed.slice(segCursor, endIdx + 1),
+    });
+
+    segCursor = endIdx + 1;
+    timeCursor = boundarySec;
+  }
+
+  return blocks;
+}
+
+export interface RawAnchoredSceneInput {
+  startSegIdx?: number;
+  endSegIdx?: number;
+  startSec?: number;
+  endSec?: number;
+}
+
+export interface AnchoredSceneTiming<T extends RawAnchoredSceneInput> {
+  item: T;
+  startSegIdx: number;
+  endSegIdx: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  transcriptSnippet: string;
+}
+
+/**
+ * Deterministic Zero-Drift Segment-Index Normalizer for a single documentary block.
+ * - Ignores drifted LLM startSec/endSec whenever valid startSegIdx/endSegIdx are provided.
+ * - Locks first scene startSegIdx = blockStartSegIdx and last scene endSegIdx = blockEndSegIdx.
+ * - Enforces startSegIdx <= endSegIdx and scene[i+1].startSegIdx = scene[i].endSegIdx + 1.
+ * - Computes exact contiguous zero-gap startSec/endSec directly from Deepgram segments.
+ * - Extracts transcriptSnippet (~110 chars) from segments[startSegIdx].
+ */
+export function normalizeBlockScenesBySegmentIndex<T extends RawAnchoredSceneInput>(
+  rawItems: T[],
+  orderedSegs: IndexedSegmentAnchor[],
+  blockStartSegIdx: number,
+  blockEndSegIdx: number,
+  windowStartSec: number,
+  windowEndSec: number
+): Array<AnchoredSceneTiming<T>> {
+  const safeWinStart = Number(Math.max(0, windowStartSec).toFixed(2));
+  const safeWinEnd = Number(Math.max(safeWinStart + 0.5, windowEndSec).toFixed(2));
+
+  if (rawItems.length === 0) return [];
+
+  const segByIdx = new Map<number, IndexedSegmentAnchor>();
+  for (const s of orderedSegs) {
+    segByIdx.set(s.segIdx, s);
+  }
+  const segCount = Math.max(1, blockEndSegIdx - blockStartSegIdx + 1);
+
+  // Special case: only 1 segment in block -> allow proportional sub-segment time split while anchoring to that segment
+  if (segCount === 1) {
+    const n = rawItems.length;
+    const totalDur = Math.max(0.5, safeWinEnd - safeWinStart);
+    const step = totalDur / n;
+    const snippet = extractTranscriptSnippet(segByIdx.get(blockStartSegIdx)?.text || '');
+    return rawItems.map((item, idx) => {
+      const sSec = idx === 0 ? safeWinStart : Number((safeWinStart + idx * step).toFixed(2));
+      const eSec = idx === n - 1 ? safeWinEnd : Number((safeWinStart + (idx + 1) * step).toFixed(2));
+      return {
+        item,
+        startSegIdx: blockStartSegIdx,
+        endSegIdx: blockEndSegIdx,
+        startSec: sSec,
+        endSec: eSec,
+        durationSec: Number(Math.max(0.5, eSec - sSec).toFixed(2)),
+        transcriptSnippet: snippet,
+      };
+    });
+  }
+
+  // If Gemini returned more scenes than segments in this block, trim evenly to segCount so every scene owns >=1 segment
+  const effectiveItems: T[] =
+    rawItems.length > segCount
+      ? Array.from({ length: segCount }, (_, i) => {
+          const srcIdx = Math.min(
+            rawItems.length - 1,
+            Math.floor((i * rawItems.length) / segCount)
+          );
+          return rawItems[srcIdx];
+        })
+      : rawItems;
+
+  const n = effectiveItems.length;
+
+  // Resolve candidate startSegIdx per scene (index-first; sec fallback only if index missing)
+  const rawStarts: number[] = new Array(n).fill(blockStartSegIdx);
+  rawStarts[0] = blockStartSegIdx;
+
+  for (let i = 1; i < n; i++) {
+    const item = effectiveItems[i];
+    const prevItem = effectiveItems[i - 1];
+    let cand: number;
+
+    const rawS = Number(item.startSegIdx);
+    const prevE = Number(prevItem.endSegIdx);
+    if (Number.isFinite(rawS)) {
+      cand = Math.round(rawS);
+    } else if (Number.isFinite(prevE)) {
+      cand = Math.round(prevE) + 1;
+    } else if (Number.isFinite(Number(item.startSec))) {
+      cand = findNearestSegIdxBySec(orderedSegs, Number(item.startSec));
+    } else {
+      cand = blockStartSegIdx + Math.round((i / n) * segCount);
+    }
+
+    const minAllowed = rawStarts[i - 1] + 1;
+    const maxAllowed = blockEndSegIdx - (n - 1 - i);
+    if (cand < minAllowed) cand = minAllowed;
+    if (cand > maxAllowed) cand = maxAllowed;
+    rawStarts[i] = cand;
+  }
+
+  const segRanges = effectiveItems.map((item, idx) => {
+    const startSegIdx = rawStarts[idx];
+    const endSegIdx = idx < n - 1 ? rawStarts[idx + 1] - 1 : blockEndSegIdx;
+    return { item, startSegIdx, endSegIdx };
+  });
+
+  // Derive exact contiguous zero-gap timestamps directly from Deepgram segments
+  const totalDur = Math.max(0.5, safeWinEnd - safeWinStart);
+  const minStep = totalDur >= n * 1.0 ? 0.5 : Number((totalDur / n).toFixed(2));
+  const out: Array<AnchoredSceneTiming<T>> = [];
+
+  for (let i = 0; i < n; i++) {
+    const { item, startSegIdx, endSegIdx } = segRanges[i];
+    const sSec = i === 0 ? safeWinStart : out[i - 1].endSec;
+
+    let eSec: number;
+    if (i === n - 1) {
+      eSec = safeWinEnd;
+    } else {
+      const nextStartSeg = segByIdx.get(segRanges[i + 1].startSegIdx);
+      const currEndSeg = segByIdx.get(endSegIdx);
+      const rawAnchor =
+        nextStartSeg && Number.isFinite(nextStartSeg.startSec)
+          ? nextStartSeg.startSec
+          : currEndSeg && Number.isFinite(currEndSeg.endSec)
+            ? currEndSeg.endSec
+            : sSec + totalDur / n;
+
+      const minEnd = Number((sSec + minStep).toFixed(2));
+      const maxEnd = Number((safeWinEnd - (n - 1 - i) * minStep).toFixed(2));
+      eSec = Number(Math.max(minEnd, Math.min(maxEnd, rawAnchor)).toFixed(2));
+    }
+
+    const durSec = Number(Math.max(0.5, eSec - sSec).toFixed(2));
+    const segText = segByIdx.get(startSegIdx)?.text || '';
+
+    out.push({
+      item,
+      startSegIdx,
+      endSegIdx,
+      startSec: sSec,
+      endSec: eSec,
+      durationSec: durSec,
+      transcriptSnippet: extractTranscriptSnippet(segText, 110),
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Splits an oversized anchored scene into `parts` sub-ranges strictly within
+ * [sc.startSegIdx .. sc.endSegIdx] and [sc.startSec .. sc.endSec], preserving
+ * exact Deepgram timestamps and transcriptSnippet for each sub-scene.
+ */
+export function splitAnchoredSceneSegmentRange(
+  sc: { startSegIdx: number; endSegIdx: number; startSec: number; endSec: number; transcriptSnippet: string },
+  parts: number,
+  segByIdx: Map<number, IndexedSegmentAnchor>
+): Array<{
+  startSegIdx: number;
+  endSegIdx: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  transcriptSnippet: string;
+}> {
+  const safeParts = Math.max(2, Math.floor(parts));
+  const segCount = Math.max(1, sc.endSegIdx - sc.startSegIdx + 1);
+  const out: Array<{
+    startSegIdx: number;
+    endSegIdx: number;
+    startSec: number;
+    endSec: number;
+    durationSec: number;
+    transcriptSnippet: string;
+  }> = [];
+
+  if (segCount >= safeParts) {
+    // Partition segment indices proportionally by target duration within [sc.startSec .. sc.endSec]
+    const totalDur = Math.max(0.5, sc.endSec - sc.startSec);
+    const targetPartDur = totalDur / safeParts;
+    const subStarts: number[] = new Array(safeParts).fill(sc.startSegIdx);
+    subStarts[0] = sc.startSegIdx;
+
+    for (let p = 1; p < safeParts; p++) {
+      const targetSec = sc.startSec + p * targetPartDur;
+      const minAllowed = subStarts[p - 1] + 1;
+      const maxAllowed = sc.endSegIdx - (safeParts - 1 - p);
+      let bestIdx = minAllowed;
+      let bestDist = Infinity;
+      for (let idx = minAllowed; idx <= maxAllowed; idx++) {
+        const seg = segByIdx.get(idx);
+        const d = seg ? Math.abs(seg.startSec - targetSec) : Math.abs(idx - (sc.startSegIdx + (p / safeParts) * segCount));
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      }
+      subStarts[p] = bestIdx;
+    }
+
+    const minStep = totalDur >= safeParts * 1.0 ? 0.5 : Number((totalDur / safeParts).toFixed(2));
+    for (let p = 0; p < safeParts; p++) {
+      const sIdx = subStarts[p];
+      const eIdx = p < safeParts - 1 ? subStarts[p + 1] - 1 : sc.endSegIdx;
+      const sSec = p === 0 ? sc.startSec : out[p - 1].endSec;
+      let eSec: number;
+      if (p === safeParts - 1) {
+        eSec = sc.endSec;
+      } else {
+        const nextSeg = segByIdx.get(subStarts[p + 1]);
+        const rawEnd = nextSeg ? nextSeg.startSec : sc.startSec + (p + 1) * targetPartDur;
+        const minEnd = Number((sSec + minStep).toFixed(2));
+        const maxEnd = Number((sc.endSec - (safeParts - 1 - p) * minStep).toFixed(2));
+        eSec = Number(Math.max(minEnd, Math.min(maxEnd, rawEnd)).toFixed(2));
+      }
+      const segText = segByIdx.get(sIdx)?.text || '';
+      out.push({
+        startSegIdx: sIdx,
+        endSegIdx: eIdx,
+        startSec: sSec,
+        endSec: eSec,
+        durationSec: Number(Math.max(0.5, eSec - sSec).toFixed(2)),
+        transcriptSnippet: extractTranscriptSnippet(segText, 110) || sc.transcriptSnippet,
+      });
+    }
+    return out;
+  }
+
+  // Fewer segments than parts: distribute sub-scenes evenly across [sc.startSec .. sc.endSec]
+  const totalDur = Math.max(0.5, sc.endSec - sc.startSec);
+  const partDur = totalDur / safeParts;
+  for (let p = 0; p < safeParts; p++) {
+    const sSec = p === 0 ? sc.startSec : Number((sc.startSec + p * partDur).toFixed(2));
+    const eSec = p === safeParts - 1 ? sc.endSec : Number((sc.startSec + (p + 1) * partDur).toFixed(2));
+    const mappedSegIdx = Math.min(
+      sc.endSegIdx,
+      sc.startSegIdx + Math.floor((p * segCount) / safeParts)
+    );
+    const mappedEndIdx =
+      p === safeParts - 1
+        ? sc.endSegIdx
+        : Math.max(mappedSegIdx, Math.min(sc.endSegIdx, sc.startSegIdx + Math.floor(((p + 1) * segCount) / safeParts) - 1));
+    const segText = segByIdx.get(mappedSegIdx)?.text || '';
+    out.push({
+      startSegIdx: mappedSegIdx,
+      endSegIdx: mappedEndIdx,
+      startSec: sSec,
+      endSec: eSec,
+      durationSec: Number(Math.max(0.5, eSec - sSec).toFixed(2)),
+      transcriptSnippet: extractTranscriptSnippet(segText, 110) || sc.transcriptSnippet,
+    });
+  }
+  return out;
+}
+
+/**
+ * Deterministic segment-index anchor for `/api/align-images`:
+ * - Locks image 0 to startSegIdx=0, startSec=0.0.
+ * - Preserves exact `timingPlan` number-first locks when provided.
+ * - Enforces strictly increasing startSegIdx & startSec, prevents bunching at the start
+ *   or overflowing totalDurationSec, and attaches transcriptSnippet from segments[startSegIdx].
+ */
+export function anchorAlignmentsBySegmentIndex(
+  images: Array<{ orderNumber: number; filename: string; cleanTitle: string }>,
+  transcriptSegments: Array<{ startSec: number; endSec: number; text: string }>,
+  aiAlignments: Array<{
+    index?: number;
+    filename?: string;
+    startSegIdx?: number;
+    startSec?: number;
+    matchedExcerpt?: string;
+  }>,
+  planByOrder: Map<
+    number,
+    { orderNumber: number; title: string; startSec: number; endSec: number; durationSec: number }
+  >,
+  totalDur: number
+): Array<{
+  index: number;
+  filename: string;
+  startSec: number;
+  startSegIdx?: number;
+  endSegIdx?: number;
+  matchedExcerpt: string;
+  transcriptSnippet?: string;
+}> {
+  const n = images.length;
+  if (n === 0) return [];
+
+  const safeTotal = Number(Math.max(2, totalDur).toFixed(2));
+  const minStep = safeTotal >= n * 2.0 ? 2.0 : Number((safeTotal / n).toFixed(2));
+  const orderedSegs: IndexedSegmentAnchor[] = transcriptSegments.map((s, idx) => ({
+    segIdx: idx,
+    startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+    endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+    text: String(s.text || '').trim(),
+  }));
+  const segCount = orderedSegs.length;
+
+  // Map AI output by 0-based index
+  const aiByIdx = new Map<
+    number,
+    { startSegIdx?: number; startSec?: number; matchedExcerpt?: string }
+  >();
+  for (let i = 0; i < aiAlignments.length; i++) {
+    const a = aiAlignments[i];
+    if (!a) continue;
+    const idx =
+      typeof a.index === 'number' && Number.isInteger(a.index) && a.index >= 0 && a.index < n
+        ? a.index
+        : i;
+    if (!aiByIdx.has(idx)) aiByIdx.set(idx, a);
+  }
+
+  // First pass: resolve raw segIdx & startSec per image
+  const resolvedSegIdx: Array<number | undefined> = new Array(n).fill(undefined);
+  const resolvedSec: number[] = new Array(n).fill(0);
+  const isLocked: boolean[] = new Array(n).fill(false);
+
+  for (let i = 0; i < n; i++) {
+    const img = images[i];
+    const ai = aiByIdx.get(i);
+    const matchedPlan = planByOrder.get(Number(img.orderNumber));
+
+    if (i === 0) {
+      resolvedSec[0] = 0;
+      resolvedSegIdx[0] = segCount > 0 ? 0 : undefined;
+      isLocked[0] = true;
+      continue;
+    }
+
+    if (matchedPlan) {
+      resolvedSec[i] = Number(Math.max(0, Math.min(safeTotal - 0.5, matchedPlan.startSec)).toFixed(2));
+      resolvedSegIdx[i] =
+        segCount > 0 ? findNearestSegIdxBySec(orderedSegs, resolvedSec[i]) : undefined;
+      isLocked[i] = true;
+      continue;
+    }
+
+    if (segCount > 0) {
+      let sIdx: number;
+      if (ai && Number.isFinite(Number(ai.startSegIdx))) {
+        sIdx = Math.max(0, Math.min(segCount - 1, Math.round(Number(ai.startSegIdx))));
+      } else if (ai && Number.isFinite(Number(ai.startSec))) {
+        sIdx = findNearestSegIdxBySec(orderedSegs, Number(ai.startSec));
+      } else {
+        sIdx = Math.min(segCount - 1, Math.round((i / n) * segCount));
+      }
+      resolvedSegIdx[i] = sIdx;
+      resolvedSec[i] = orderedSegs[sIdx].startSec;
+    } else {
+      const raw = ai && Number.isFinite(Number(ai.startSec)) ? Number(ai.startSec) : (i / n) * safeTotal;
+      resolvedSec[i] = Number(Math.max(0, Math.min(safeTotal - 0.5, raw)).toFixed(2));
+    }
+  }
+
+  // Anti-bunching check (only when there are no timingPlan locks and transcript is substantial):
+  // If Gemini bunched the final image before 25% of a >= 60s documentary with >= 6 images, spread proportionally
+  if (
+    planByOrder.size === 0 &&
+    segCount >= n &&
+    n >= 6 &&
+    safeTotal >= 60 &&
+    resolvedSec[n - 1] < safeTotal * 0.25
+  ) {
+    for (let i = 1; i < n; i++) {
+      const targetSec = (i / n) * safeTotal;
+      const sIdx = findNearestSegIdxBySec(orderedSegs, targetSec);
+      resolvedSegIdx[i] = sIdx;
+      resolvedSec[i] = orderedSegs[sIdx].startSec;
+    }
+  }
+
+  // Enforce strictly increasing startSegIdx (when segCount >= n) and strictly increasing startSec in [0 .. safeTotal - minStep]
+  for (let i = 1; i < n; i++) {
+    if (segCount >= n && !isLocked[i]) {
+      const prevIdx = resolvedSegIdx[i - 1] ?? 0;
+      const minIdx = prevIdx + 1;
+      const maxIdx = segCount - (n - i);
+      const currIdx = resolvedSegIdx[i] ?? minIdx;
+      const clampedIdx = Math.max(minIdx, Math.min(maxIdx, currIdx));
+      resolvedSegIdx[i] = clampedIdx;
+      resolvedSec[i] = orderedSegs[clampedIdx].startSec;
+    }
+
+    const minAllowedSec = Number((resolvedSec[i - 1] + minStep).toFixed(2));
+    const maxAllowedSec = Number((safeTotal - (n - i) * minStep).toFixed(2));
+    let clampedSec = resolvedSec[i];
+    if (clampedSec < minAllowedSec) clampedSec = minAllowedSec;
+    if (clampedSec > maxAllowedSec) clampedSec = maxAllowedSec;
+    resolvedSec[i] = Number(clampedSec.toFixed(2));
+    if (segCount > 0 && Math.abs(clampedSec - (orderedSegs[resolvedSegIdx[i] ?? 0]?.startSec ?? -1)) > 2.0) {
+      resolvedSegIdx[i] = findNearestSegIdxBySec(orderedSegs, clampedSec);
+    }
+  }
+
+  return images.map((img, i) => {
+    const ai = aiByIdx.get(i);
+    const matchedPlan = planByOrder.get(Number(img.orderNumber));
+    const sIdx = resolvedSegIdx[i];
+    const nextSIdx = i < n - 1 ? resolvedSegIdx[i + 1] : undefined;
+    const eIdx =
+      segCount > 0 && sIdx !== undefined
+        ? i === n - 1
+          ? segCount - 1
+          : Math.max(sIdx, (nextSIdx ?? sIdx + 1) - 1)
+        : undefined;
+    const segText = sIdx !== undefined && orderedSegs[sIdx] ? orderedSegs[sIdx].text : '';
+    const snippet = extractTranscriptSnippet(segText, 110);
+
+    return {
+      index: i,
+      filename: img.filename,
+      startSec: resolvedSec[i],
+      ...(sIdx !== undefined ? { startSegIdx: sIdx } : {}),
+      ...(eIdx !== undefined ? { endSegIdx: eIdx } : {}),
+      matchedExcerpt:
+        (typeof ai?.matchedExcerpt === 'string' && ai.matchedExcerpt.trim()) ||
+        snippet ||
+        matchedPlan?.title ||
+        img.cleanTitle,
+      ...(snippet ? { transcriptSnippet: snippet } : {}),
+    };
+  });
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '32mb' }));
+  app.use(
+    '/api/transcribe-chunk',
+    express.raw({
+      type: ['audio/wav', 'application/octet-stream'],
+      limit: '25mb',
+    })
+  );
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const hasGemini =
+      Boolean(process.env.GEMINI_API_KEY?.trim()) &&
+      process.env.GEMINI_API_KEY?.trim() !== 'MY_GEMINI_API_KEY';
+    const hasDeepgramKey =
+      Boolean(process.env.DEEPGRAM_API_KEY?.trim()) &&
+      process.env.DEEPGRAM_API_KEY?.trim() !== 'MY_DEEPGRAM_API_KEY';
+    res.json({ ok: true, hasServerGeminiKey: hasGemini, hasDeepgramKey });
+  });
+
+  // 1. Transcribe a 5-minute 16kHz mono WAV audio chunk via Deepgram Pre-Recorded Audio API
+  app.post('/api/transcribe-chunk', async (req: Request, res: Response) => {
+    try {
+      let wavBuffer: Buffer | null = null;
+      let chunkOffsetSec = 0;
+      let chunkDurationSec = 300;
+      let requestedModel = 'nova-3';
+      let bodyDeepgramKey: string | undefined;
+
+      if (Buffer.isBuffer(req.body)) {
+        wavBuffer = req.body;
+        const parsedOffset = Number(req.header('x-chunk-offset') ?? req.query.chunkOffsetSec ?? 0);
+        chunkOffsetSec = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+
+        const parsedDur = Number(req.header('x-chunk-duration') ?? req.query.chunkDurationSec ?? 300);
+        chunkDurationSec = Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : 300;
+
+        requestedModel = (
+          req.header('x-deepgram-model') ||
+          String(req.query.deepgramModel || '')
+        ).trim();
+      } else {
+        const body = (req.body || {}) as {
+          audioBase64?: string;
+          chunkOffsetSec?: number;
+          chunkDurationSec?: number;
+          deepgramModel?: string;
+          deepgramApiKey?: string;
+        };
+        if (typeof body.audioBase64 === 'string' && body.audioBase64.trim()) {
+          wavBuffer = Buffer.from(body.audioBase64, 'base64');
+        }
+        const parsedOffset = Number(body.chunkOffsetSec ?? 0);
+        chunkOffsetSec = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+
+        const parsedDur = Number(body.chunkDurationSec ?? 300);
+        chunkDurationSec = Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : 300;
+
+        requestedModel = typeof body.deepgramModel === 'string' ? body.deepgramModel.trim() : '';
+        bodyDeepgramKey = body.deepgramApiKey;
+      }
+
+      const deepgramApiKey = resolveDeepgramKey(req, bodyDeepgramKey);
+      if (!deepgramApiKey) {
+        res.status(400).json({
+          error:
+            "Otomatik transkript için Ayarlar'dan Deepgram API anahtarınızı (console.deepgram.com) girin veya Adım 1'de hazır .srt dosyanızı yükleyin.",
+        });
+        return;
+      }
+
+      if (!wavBuffer || wavBuffer.length === 0) {
+        res.status(400).json({ error: 'Ses parçası verisi boş veya eksik.' });
+        return;
+      }
+
+      const deepgramModel = ALLOWED_DEEPGRAM_MODELS.has(requestedModel)
+        ? requestedModel
+        : 'nova-3';
+
+      const listenUrl =
+        `${DEEPGRAM_LISTEN_BASE_URL}?model=${encodeURIComponent(deepgramModel)}` +
+        '&language=tr&smart_format=true&punctuate=true&utterances=true&paragraphs=true';
+
+      // Shrink ~5.7MB WAV chunk down to ~600KB OGG Opus before uploading to Deepgram
+      // to eliminate 408 Request Upload Timeouts on slower or congested links.
+      const { buffer: uploadBuffer, contentType: uploadContentType } =
+        await compressWavToOggOpus(wavBuffer);
+
+      let dgRes: globalThis.Response | null = null;
+      let lastFetchErr: unknown = null;
+      const serverRetryDelaysMs = [2000, 4000];
+
+      for (let attempt = 0; attempt <= serverRetryDelaysMs.length; attempt++) {
+        try {
+          const candidateRes = await fetch(listenUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Token ${deepgramApiKey}`,
+              'Content-Type': uploadContentType,
+              'Content-Length': String(uploadBuffer.byteLength),
+            },
+            body: new Uint8Array(uploadBuffer),
+            signal: AbortSignal.timeout(90_000),
+          });
+
+          if (
+            RETRYABLE_DEEPGRAM_STATUSES.has(candidateRes.status) &&
+            attempt < serverRetryDelaysMs.length
+          ) {
+            await candidateRes.text().catch(() => '');
+            console.warn(
+              `[/api/transcribe-chunk] Deepgram transient status ${candidateRes.status}, retrying in ${serverRetryDelaysMs[attempt]}ms...`
+            );
+            await sleepMs(serverRetryDelaysMs[attempt]);
+            continue;
+          }
+
+          dgRes = candidateRes;
+          break;
+        } catch (fetchErr) {
+          lastFetchErr = fetchErr;
+          if (attempt < serverRetryDelaysMs.length) {
+            console.warn(
+              `[/api/transcribe-chunk] Deepgram network/timeout error, retrying in ${serverRetryDelaysMs[attempt]}ms...`
+            );
+            await sleepMs(serverRetryDelaysMs[attempt]);
+            continue;
+          }
+          throw fetchErr;
+        }
+      }
+
+      if (!dgRes) {
+        throw lastFetchErr || new Error('Deepgram bağlantısı kurulamadı.');
+      }
+
+      if (dgRes.status === 429) {
+        const retryAfterSec = parseRetryAfterSec(dgRes.headers.get('retry-after'));
+        res.status(429).json({
+          error: `Deepgram hız sınırına ulaşıldı (429). ${retryAfterSec} saniye sonra otomatik yeniden denenecek.`,
+          retryAfterSec,
+          retryable: true,
+          upstreamStatus: 429,
+        });
+        return;
+      }
+
+      if (!dgRes.ok) {
+        const rawErrText = await dgRes.text().catch(() => '');
+        let upstreamMsg = rawErrText.trim();
+        try {
+          const parsedErr = JSON.parse(rawErrText) as {
+            err_msg?: string;
+            message?: string;
+            error?: string | { message?: string };
+          };
+          upstreamMsg =
+            parsedErr?.err_msg ||
+            parsedErr?.message ||
+            (typeof parsedErr?.error === 'string' ? parsedErr.error : parsedErr?.error?.message) ||
+            upstreamMsg;
+        } catch {
+          // keep plain text
+        }
+
+        const upstreamStatus = dgRes.status;
+        // CRITICAL: Map nginx-intercepted 403/502/503/504 and transient 408/499/500 to safe JSON statuses
+        if (upstreamStatus === 401 || upstreamStatus === 403) {
+          res.status(401).json({
+            error: 'Deepgram API anahtarı geçersiz veya yetkisiz.',
+            upstreamStatus,
+            retryable: false,
+          });
+          return;
+        }
+        if (RETRYABLE_DEEPGRAM_STATUSES.has(upstreamStatus)) {
+          const retryAfterSec =
+            upstreamStatus === 408 || upstreamStatus === 499
+              ? 6
+              : parseRetryAfterSec(dgRes.headers.get('retry-after'));
+          const statusMsg =
+            upstreamStatus === 408 || upstreamStatus === 499
+              ? `Deepgram yükleme zaman aşımına uğradı (${upstreamStatus}). Kısa beklemenin ardından otomatik yeniden denenecek.`
+              : `Deepgram sunucusu geçici olarak yoğun (${upstreamStatus}). Kısa beklemenin ardından otomatik yeniden denenecek.`;
+          res.status(429).json({
+            error: statusMsg,
+            retryAfterSec,
+            retryable: true,
+            upstreamStatus,
+          });
+          return;
+        }
+
+        const safeStatus = upstreamStatus >= 400 && upstreamStatus < 500 ? upstreamStatus : 500;
+        res.status(safeStatus).json({
+          error: upstreamMsg
+            ? `Deepgram hatası (${upstreamStatus}): ${upstreamMsg}`
+            : `Deepgram isteği başarısız oldu (${upstreamStatus}).`,
+          upstreamStatus,
+          retryable: false,
+        });
+        return;
+      }
+
+      const dgData = (await dgRes.json()) as DeepgramListenResponse;
+      const relativeSegments = extractDeepgramRelativeSegments(dgData);
+      const maxChunkEndSec = chunkOffsetSec + chunkDurationSec + 0.5;
+      const segments: Array<{ startSec: number; endSec: number; text: string }> = [];
+
+      for (const seg of relativeSegments) {
+        const text = seg.text.trim();
+        if (!text) continue;
+
+        const clampedStart = Math.max(
+          chunkOffsetSec,
+          Math.min(maxChunkEndSec, seg.start + chunkOffsetSec)
+        );
+        const clampedEnd = Math.min(maxChunkEndSec, seg.end + chunkOffsetSec);
+
+        const startSec = Number(clampedStart.toFixed(2));
+        const endSec = Number(clampedEnd.toFixed(2));
+
+        if (endSec <= startSec) continue;
+        segments.push({ startSec, endSec, text });
+      }
+
+      segments.sort((a, b) => a.startSec - b.startSec);
+      res.json({ segments });
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Deepgram isteği sırasında beklenmeyen bir ağ hatası oluştu.';
+      console.error('[/api/transcribe-chunk] unexpected error:', errMsg);
+      res.status(429).json({
+        error: `Deepgram bağlantısı geçici olarak kesildi. Otomatik yeniden denenecek. (${errMsg})`,
+        retryAfterSec: 10,
+        retryable: true,
+      });
+    }
+  });
+
+  // 2. Strict Sequential Image-to-Transcript Alignment
+  app.post('/api/align-images', async (req: Request, res: Response) => {
+    try {
+      const apiKey = resolveGeminiKey(req);
+      if (!apiKey) {
+        res.status(401).json({
+          error:
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+        });
+        return;
+      }
+
+      const {
+        transcriptSegments = [],
+        images = [],
+        timingPlan = [],
+        totalAudioDuration = 0,
+        model = 'gemini-4-hydrogen',
+      } = req.body as {
+        transcriptSegments?: Array<{ startSec: number; endSec: number; text: string }>;
+        images?: Array<{ orderNumber: number; filename: string; cleanTitle: string }>;
+        timingPlan?: Array<{
+          orderNumber: number;
+          title: string;
+          startSec: number;
+          endSec: number;
+          durationSec: number;
+        }>;
+        totalAudioDuration?: number;
+        model?: string;
+      };
+
+      if (!Array.isArray(images) || images.length === 0) {
+        res.status(400).json({ error: 'Eşleştirilecek görsel listesi boş.' });
+        return;
+      }
+
+      const totalDur = Math.max(2, Number(totalAudioDuration) || 60);
+      const ai = createGenAIClient(apiKey);
+
+      const indexedTranscript: IndexedSegmentAnchor[] = transcriptSegments.map((s, idx) => ({
+        segIdx: idx,
+        startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+        endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+        text: String(s.text || '').trim(),
+      }));
+      const useCompactTranscript = indexedTranscript.length > 200 || images.length > 40;
+      const transcriptText = formatIndexedSegmentsForPrompt(
+        indexedTranscript,
+        useCompactTranscript
+      );
+      const maxSegIdx = Math.max(0, indexedTranscript.length - 1);
+
+      const validTimingPlan = Array.isArray(timingPlan)
+        ? timingPlan.filter(
+            (t) =>
+              t &&
+              Number.isFinite(Number(t.orderNumber)) &&
+              Number.isFinite(Number(t.startSec)) &&
+              Number.isFinite(Number(t.endSec))
+          )
+        : [];
+
+      // Number-first lookup map: image orderNumber is the primary key regardless of title typos/missing words
+      const planByOrder = new Map<
+        number,
+        { orderNumber: number; title: string; startSec: number; endSec: number; durationSec: number }
+      >();
+      for (const t of validTimingPlan) {
+        const num = Number(t.orderNumber);
+        if (!planByOrder.has(num)) {
+          planByOrder.set(num, {
+            orderNumber: num,
+            title: String(t.title || ''),
+            startSec: Number(t.startSec),
+            endSec: Number(t.endSec),
+            durationSec: Number(t.durationSec),
+          });
+        }
+      }
+
+      const imageListText = images
+        .map((img, idx) => {
+          const matchedPlan = planByOrder.get(Number(img.orderNumber));
+          const lockTag = matchedPlan
+            ? ` | [NUMARA EŞLEŞMESİ KESİN #${matchedPlan.orderNumber} => startSec=${matchedPlan.startSec.toFixed(2)}s]`
+            : '';
+          return `${idx + 1}. Görsel #${img.orderNumber} | ${img.filename} | Konu: ${img.cleanTitle}${lockTag}`;
+        })
+        .join('\n');
+
+      const timingPlanBlock =
+        validTimingPlan.length > 0
+          ? `\nKULLANICI SÜRE PLANI (.TXT — ÖNCELİKLİ VE KESİN REFERANS):\n` +
+            `KRİTİK KURAL (NUMARA ÖNCELİĞİ): Görselleri eşleştirirken İLK ÖNCE GÖRSEL NUMARASINA (#1, #2, #3...) bak!\n` +
+            validTimingPlan
+              .map(
+                (t) =>
+                  `- Plan #${t.orderNumber} | ${t.title} | ${formatMMSS(Number(t.startSec))}-${formatMMSS(Number(t.endSec))} (${Number(t.startSec).toFixed(1)}s)`
+              )
+              .join('\n') +
+            '\n'
+          : '';
+
+      const prompt = `Sen ödüllü bir Türkçe belgesel kurgu yönetmenisin.
+Aşağıda bir belgeselin baştan sona 0-tabanlı numaralı transkripti ([SEG #0] .. [SEG #${maxSegIdx}], toplam süre: ${totalDur.toFixed(1)} sn) ve sayısal sıraya dizilmiş ${images.length} adet görselin listesi var.
+
+Görevin: Her görseli, ${validTimingPlan.length > 0 ? 'İLK ÖNCE GÖRSEL NUMARASINA (#1, #2, #3...) bakarak SÜRE PLANI (.TXT) zamanlarına sabitlemek; numarası planda olmayan görselleri ise ' : ''}anlatıcının o görselin konusundan bahsetmeye BAŞLADIĞI tam transkript segment numarasına (startSegIdx: 0..${maxSegIdx}) sıfır-kayma ile çapalamak.
+
+KESİN KURALLAR (SIFIR-KAYMA KİLİDİ):
+- Görsellerin sırası ASLA değişmez (index 0'dan ${images.length - 1}'e kadar birebir aynı sıra).
+- İlk görsel (index 0) KESİNLİKLE startSegIdx = 0 (0.0 sn) olarak başlamalıdır.
+- Her görsel i'nin startSegIdx değeri bir önceki görsel i-1'den KESİNLİKLE büyük olmalıdır (startSegIdx[i] > startSegIdx[i-1]).
+- Tüm startSegIdx değerleri 0 ile ${maxSegIdx} arasında geçerli bir [SEG #N] tam sayısı olmalıdır.
+- Görselleri asla transkriptin başına veya sonuna yığma; tüm belgesele konu akışına göre dengeli yay.
+- Her görsel için seçtiğin startSegIdx satırından kısa bir Türkçe alıntı (matchedExcerpt, maks. 120 karakter) yaz.
+${timingPlanBlock}
+GÖRSEL LİSTESİ (${images.length} adet):
+${imageListText}
+
+NUMARALI TRANSKRİPT ([SEG #0] .. [SEG #${maxSegIdx}]):
+${transcriptText || '(Transkript metni boş; süre planına göre veya toplam süreye eşit dağıt.)'}
+
+Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
+
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                index: {
+                  type: Type.INTEGER,
+                  description: '0-based index matching the input image list order.',
+                },
+                filename: {
+                  type: Type.STRING,
+                  description: 'Exact filename from input list.',
+                },
+                startSegIdx: {
+                  type: Type.INTEGER,
+                  description: `Exact 0-based [SEG #N] index (0..${maxSegIdx}) where this image begins.`,
+                },
+                startSec: {
+                  type: Type.NUMBER,
+                  description: 'Optional fallback start timestamp in seconds.',
+                },
+                matchedExcerpt: {
+                  type: Type.STRING,
+                  description: 'Short matched Turkish transcript excerpt at startSegIdx.',
+                },
+              },
+              required: ['index', 'startSegIdx', 'matchedExcerpt'],
+            },
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '[]')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      const parsed = JSON.parse(rawText) as Array<{
+        index?: number;
+        filename?: string;
+        startSegIdx?: number;
+        startSec?: number;
+        matchedExcerpt?: string;
+      }>;
+
+      const aiAlignments = Array.isArray(parsed) ? parsed : [];
+      const finalAlignments = anchorAlignmentsBySegmentIndex(
+        images,
+        transcriptSegments,
+        aiAlignments,
+        planByOrder,
+        totalDur
+      );
+
+      res.json({ alignments: finalAlignments, modelUsed: model });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/align-images] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        upstreamStatus: parsedErr.upstreamStatus,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
+  // 3. Generate Scene Timing Plan + Historically Accurate 16:9 2K Image Prompts via Gemini 4 Hydrogen
+  app.post('/api/generate-scene-plan', async (req: Request, res: Response) => {
+    try {
+      const apiKey = resolveGeminiKey(req);
+      if (!apiKey) {
+        res.status(401).json({
+          error:
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+        });
+        return;
+      }
+
+      type SceneMediaTypeServer =
+        | 'motion_graphic'
+        | 'ai_video'
+        | 'stock_video'
+        | 'ai_image'
+        | 'stock_image';
+      type CameraMotionServer =
+        | 'zoom_in'
+        | 'zoom_out'
+        | 'pan_left'
+        | 'pan_right'
+        | 'tilt_up'
+        | 'tilt_down'
+        | 'pan_zoom_diag';
+      type MotionTemplateServer = 'highlighter_doc' | 'data_chart' | 'timeline_bar' | 'route_map';
+
+      interface StudioFlowRequestInput {
+        sceneRatios?: Partial<Record<SceneMediaTypeServer, number>>;
+        enforceHookDynamicWindow?: boolean;
+        hookDynamicWindowSec?: number;
+        maxStaticImageSec?: number;
+        maxConsecutiveStatic?: number;
+      }
+
+      const {
+        windowSegments = [],
+        blockStartSegIdx,
+        blockEndSegIdx,
+        windowStartSec = 0,
+        windowEndSec = 0,
+        totalDurationSec = 0,
+        startOrderNumber = 1,
+        documentaryContext = '',
+        previousSceneSummary = '',
+        previousSceneWasStatic = false,
+        previousConsecutiveStaticCount,
+        styleDirection = '',
+        targetSceneCount = 0,
+        maxSceneDurationSec = 60,
+        model = 'gemini-4-hydrogen',
+        studioFlow,
+      } = req.body as {
+        windowSegments?: Array<{ segIdx?: number; startSec: number; endSec: number; text: string }>;
+        blockStartSegIdx?: number;
+        blockEndSegIdx?: number;
+        windowStartSec?: number;
+        windowEndSec?: number;
+        totalDurationSec?: number;
+        startOrderNumber?: number;
+        documentaryContext?: string;
+        previousSceneSummary?: string;
+        previousSceneWasStatic?: boolean;
+        previousConsecutiveStaticCount?: number;
+        styleDirection?: string;
+        targetSceneCount?: number;
+        maxSceneDurationSec?: number;
+        model?: string;
+        studioFlow?: StudioFlowRequestInput;
+      };
+
+      if (!Array.isArray(windowSegments) || windowSegments.length === 0) {
+        res.status(400).json({ error: 'Sahne planı üretilecek transkript bölümü boş.' });
+        return;
+      }
+
+      const explicitStartIdx =
+        typeof blockStartSegIdx === 'number' && Number.isFinite(blockStartSegIdx)
+          ? Math.max(0, Math.floor(blockStartSegIdx))
+          : typeof windowSegments[0]?.segIdx === 'number' && Number.isFinite(windowSegments[0].segIdx)
+            ? Math.max(0, Math.floor(windowSegments[0].segIdx))
+            : 0;
+      const orderedBlockSegs: IndexedSegmentAnchor[] = windowSegments.map((s, idx) => ({
+        segIdx:
+          typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
+            ? Math.max(0, Math.floor(s.segIdx))
+            : explicitStartIdx + idx,
+        startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+        endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+        text: String(s.text || '').trim(),
+      }));
+      const resolvedBlockStartIdx = orderedBlockSegs[0].segIdx;
+      const resolvedBlockEndIdx =
+        typeof blockEndSegIdx === 'number' && Number.isFinite(blockEndSegIdx)
+          ? Math.max(resolvedBlockStartIdx, Math.floor(blockEndSegIdx))
+          : orderedBlockSegs[orderedBlockSegs.length - 1].segIdx;
+      const blockSegByIdx = new Map<number, IndexedSegmentAnchor>();
+      for (const s of orderedBlockSegs) {
+        blockSegByIdx.set(s.segIdx, s);
+      }
+
+      const isHybridMode = Boolean(studioFlow && typeof studioFlow === 'object');
+      const VALID_MEDIA_TYPES = new Set<SceneMediaTypeServer>([
+        'motion_graphic',
+        'ai_video',
+        'stock_video',
+        'ai_image',
+        'stock_image',
+      ]);
+      const VALID_CAMERA_MOTIONS: CameraMotionServer[] = [
+        'zoom_in',
+        'zoom_out',
+        'pan_left',
+        'pan_right',
+        'tilt_up',
+        'tilt_down',
+        'pan_zoom_diag',
+      ];
+      const VALID_CAMERA_MOTION_SET = new Set<string>(VALID_CAMERA_MOTIONS);
+      const VALID_MOTION_TEMPLATES = new Set<MotionTemplateServer>([
+        'highlighter_doc',
+        'data_chart',
+        'timeline_bar',
+        'route_map',
+      ]);
+      const isStaticMediaType = (mt?: string): boolean => mt === 'ai_image' || mt === 'stock_image';
+
+      const safeStart = Math.max(0, Number(windowStartSec) || 0);
+      const maxSegEnd = windowSegments.reduce((m, s) => Math.max(m, Number(s.endSec) || 0), 0);
+      const safeEnd = Math.max(safeStart + 2, Number(windowEndSec) || maxSegEnd);
+      const windowDur = safeEnd - safeStart;
+      const safeTotal = Math.max(safeEnd, Number(totalDurationSec) || safeEnd);
+      const firstNum = Math.max(1, Math.floor(Number(startOrderNumber) || 1));
+      const maxSec = Math.max(15, Math.min(180, Math.round(Number(maxSceneDurationSec) || 60)));
+
+      const flowCfg = {
+        sceneRatios: {
+          motion_graphic: Math.max(0, Number(studioFlow?.sceneRatios?.motion_graphic ?? 25)),
+          ai_video: Math.max(0, Number(studioFlow?.sceneRatios?.ai_video ?? 20)),
+          stock_video: Math.max(0, Number(studioFlow?.sceneRatios?.stock_video ?? 25)),
+          ai_image: Math.max(0, Number(studioFlow?.sceneRatios?.ai_image ?? 15)),
+          stock_image: Math.max(0, Number(studioFlow?.sceneRatios?.stock_image ?? 15)),
+        } as Record<SceneMediaTypeServer, number>,
+        enforceHookDynamicWindow: studioFlow?.enforceHookDynamicWindow !== false,
+        hookDynamicWindowSec: Math.max(0, Number(studioFlow?.hookDynamicWindowSec ?? 120)),
+        maxStaticImageSec: Math.max(
+          5,
+          Math.min(maxSec, Math.round(Number(studioFlow?.maxStaticImageSec ?? 18)))
+        ),
+        maxConsecutiveStatic: Math.max(0, Math.round(Number(studioFlow?.maxConsecutiveStatic ?? 1))),
+      };
+
+      // Strictly guarantee enough scenes so NO scene needs to exceed maxSec
+      const minScenesForCap = Math.max(1, Math.ceil(windowDur / maxSec));
+      const idealMinSec = isHybridMode
+        ? Math.min(12, Math.max(6, Math.round(flowCfg.maxStaticImageSec * 0.55)))
+        : Math.min(18, Math.max(6, Math.round(maxSec * 0.45)));
+      const idealMaxSec = isHybridMode
+        ? Math.max(idealMinSec + 4, Math.min(28, Math.round(Math.min(maxSec, flowCfg.maxStaticImageSec * 1.4))))
+        : Math.max(idealMinSec + 4, Math.min(42, Math.round(maxSec * 0.85)));
+      const autoMinScenes = Math.max(minScenesForCap, Math.ceil(windowDur / idealMaxSec));
+      const autoMaxScenes = Math.max(autoMinScenes + 2, Math.round(windowDur / Math.max(8, idealMinSec)));
+      const explicitTarget =
+        Number.isFinite(Number(targetSceneCount)) && Number(targetSceneCount) > 0
+          ? Math.max(minScenesForCap, Math.min(80, Math.round(Number(targetSceneCount))))
+          : 0;
+
+      const countInstruction =
+        explicitTarget > 0
+          ? `Bu bölüm (${Math.round(windowDur)} sn) için en az ${minScenesForCap}, yaklaşık ${explicitTarget} sahne oluştur. HİÇBİR sahne ${maxSec} saniyeyi geçmemelidir.`
+          : `Bu bölümün (${Math.round(windowDur)} sn) anlatım akışına ve konu değişimlerine göre ideal sahne sayısına karar ver (ideal sahne süresi ${idealMinSec}–${idealMaxSec} saniye arasıdır; bu bölüm için en az ${autoMinScenes}, ideal olarak ${autoMinScenes}–${autoMaxScenes} sahne üret ve HİÇBİR sahne ${maxSec} saniyeyi geçmesin).`;
+
+      const transcriptBlock = formatIndexedSegmentsForPrompt(orderedBlockSegs, false);
+
+      const styleNote = styleDirection.trim()
+        ? `KULLANICININ ÖZEL GÖRSEL STİL TERCİHİ (Not: ai_image sahnelerinde sinema/film/çözünürlük yasaklı kelimelerini kullanmadan belgesel fotoğraf diliyle uygula): ${styleDirection.trim()}`
+        : 'GÖRSEL STİL: Gerçekçi tarihsel belgesel fotoğrafçılığı (realistic historical documentary photograph, authentic editorial documentary photography, natural lighting, authentic weathered textures, muted earthy palette, full-frame edge-to-edge photograph).';
+
+      const sceneResponseSchema = isHybridMode
+        ? {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: {
+                  type: Type.STRING,
+                  description: 'Short descriptive Turkish scene title suitable as a filename.',
+                },
+                era: {
+                  type: Type.STRING,
+                  description:
+                    'Historical century/year and region in Turkish (e.g. "7. Yüzyıl / 610, Mekke" or "4. Yüzyıl, İskenderiye").',
+                },
+                startSegIdx: {
+                  type: Type.INTEGER,
+                  description: `Exact 0-based [SEG #N] index (${resolvedBlockStartIdx}..${resolvedBlockEndIdx}) where this scene starts.`,
+                },
+                endSegIdx: {
+                  type: Type.INTEGER,
+                  description: `Exact 0-based [SEG #N] index (${resolvedBlockStartIdx}..${resolvedBlockEndIdx}) where this scene ends (inclusive, >= startSegIdx).`,
+                },
+                mediaType: {
+                  type: Type.STRING,
+                  enum: ['motion_graphic', 'ai_video', 'stock_video', 'ai_image', 'stock_image'],
+                  description: 'Best documentary visual media type for this scene.',
+                },
+                cameraMotion: {
+                  type: Type.STRING,
+                  enum: [
+                    'zoom_in',
+                    'zoom_out',
+                    'pan_left',
+                    'pan_right',
+                    'tilt_up',
+                    'tilt_down',
+                    'pan_zoom_diag',
+                  ],
+                  description:
+                    'Best of the 7 camera motions for static scenes (ai_image, stock_image).',
+                },
+                stockQueries: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    '2 to 3 clean English landscape search queries for stock_video or stock_image (e.g. "ancient stone ruins aerial", "dead sea scrolls parchment").',
+                },
+                imagePrompt: {
+                  type: Type.STRING,
+                  description:
+                    'For ai_image: 55-85 word English positive-only historical documentary photograph prompt including explicit century/year and ending with "full-frame edge-to-edge photograph", zero cinema/film/resolution terms. For ai_video: period-accurate English video prompt WITH explicit camera movement (e.g. "Slow cinematic dolly shot of 4th-century CE scribes..."). For other types: concise period-accurate fallback prompt.',
+                },
+                motionSpec: {
+                  type: Type.OBJECT,
+                  description:
+                    'Required when mediaType is motion_graphic. Choose one of 4 templates and fill its corresponding fields inside data.',
+                  properties: {
+                    template: {
+                      type: Type.STRING,
+                      enum: ['highlighter_doc', 'data_chart', 'timeline_bar', 'route_map'],
+                    },
+                    data: {
+                      type: Type.OBJECT,
+                      properties: {
+                        sourceLabel: { type: Type.STRING },
+                        excerpt: { type: Type.STRING },
+                        highlights: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        paperStyle: { type: Type.STRING },
+                        title: { type: Type.STRING },
+                        subtitle: { type: Type.STRING },
+                        chartType: { type: Type.STRING },
+                        unit: { type: Type.STRING },
+                        items: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              label: { type: Type.STRING },
+                              value: { type: Type.NUMBER },
+                            },
+                          },
+                        },
+                        events: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              year: { type: Type.STRING },
+                              label: { type: Type.STRING },
+                              highlight: { type: Type.BOOLEAN },
+                            },
+                          },
+                        },
+                        region: { type: Type.STRING },
+                        stops: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              name: { type: Type.STRING },
+                              year: { type: Type.STRING },
+                              x: { type: Type.NUMBER },
+                              y: { type: Type.NUMBER },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              required: ['title', 'era', 'startSegIdx', 'endSegIdx', 'mediaType', 'imagePrompt'],
+            },
+          }
+        : {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: {
+                  type: Type.STRING,
+                  description: 'Short descriptive Turkish scene title suitable as an image filename.',
+                },
+                era: {
+                  type: Type.STRING,
+                  description:
+                    'Historical century/year and region in Turkish (e.g. "7. Yüzyıl / 610, Mekke" or "1959, Michigan ABD").',
+                },
+                startSegIdx: {
+                  type: Type.INTEGER,
+                  description: `Exact 0-based [SEG #N] index (${resolvedBlockStartIdx}..${resolvedBlockEndIdx}) where this scene starts.`,
+                },
+                endSegIdx: {
+                  type: Type.INTEGER,
+                  description: `Exact 0-based [SEG #N] index (${resolvedBlockStartIdx}..${resolvedBlockEndIdx}) where this scene ends (inclusive, >= startSegIdx).`,
+                },
+                imagePrompt: {
+                  type: Type.STRING,
+                  description:
+                    'Single-paragraph 55-85 word English positive-only historical documentary photograph prompt that MUST explicitly include the historical century or year inside the prompt text itself (e.g. "7th-century CE", "in 610 CE", "6th-century BCE", "in 1959") so clothing and architecture match the exact era, ending with "full-frame edge-to-edge photograph", zero cinema/film/resolution terms, zero negative "no ..." phrases.',
+                },
+              },
+              required: ['title', 'era', 'startSegIdx', 'endSegIdx', 'imagePrompt'],
+            },
+          };
+
+      const hybridPromptBlock = isHybridMode
+        ? `
+
+HİBRİT BELGESEL SAHNE PLANLAYICI v2 (5 GÖRSEL TİPİ VE EDİTORYAL KURALLAR):
+Bu belgesel 5 farklı görsel tipini sinematik akışla harmanlar. Hedef dağılım oranları:
+- motion_graphic (Animasyon / Veri / Harita / Belge Vurgulama): %${flowCfg.sceneRatios.motion_graphic}
+- ai_video (Yapay Zeka Sinematik Video): %${flowCfg.sceneRatios.ai_video}
+- stock_video (Doğal Gerçek Video — Pexels/Pixabay): %${flowCfg.sceneRatios.stock_video}
+- ai_image (Yapay Zeka Tarihsel Fotoğraf): %${flowCfg.sceneRatios.ai_image}
+- stock_image (Doğal Tarihsel/Müze/Arşiv Fotoğrafı — Wikimedia/Pexels/Pixabay): %${flowCfg.sceneRatios.stock_image}
+
+HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
+1. "mediaType": Yukarıdaki 5 tipten sahne içeriğine en uygun olanı seç:
+   - Tarihsel alıntı/belge, rakamsal kıyaslama, tarih şeridi veya coğrafi rota/göç anlatılıyorsa -> "motion_graphic"
+   - Atmosferik canlı hareket, tarihi olay canlandırması veya etkileyici açılış sahnesiyse -> "ai_video"
+   - Gerçek doğa, antik harabe, gökyüzü, çöl, deniz, kütüphane, mum ışığı, şehir manzarası gibi stok video bulunabilecek sahnelerse -> "stock_video"
+   - Müze eseri, gerçek antik yapı, arkeolojik kazı, el yazması fotoğrafı, tarihsel portre/tablo varsa -> "stock_image"
+   - Stokta bulunamayacak özel tarihsel canlandırma fotoğrafı gerekiyorsa -> "ai_image"
+2. "cameraMotion" (Statik sahneler: ai_image ve stock_image için ZORUNLU):
+   7 hareketten sahne kompozisyonuna en uygun olanı seç ve art arda aynı hareketi tekrarlama:
+   "zoom_in" | "zoom_out" | "pan_left" | "pan_right" | "tilt_up" | "tilt_down" | "pan_zoom_diag"
+3. "stockQueries" (stock_video ve stock_image için ZORUNLU):
+   Yatay (landscape) sinematik/tarihsel sahnelere uygun 2–3 temiz İNGİLİZCE arama sorgusu yaz (ör. ["ancient stone ruins aerial", "roman aqueduct sunset", "dead sea scrolls parchment"]).
+4. "imagePrompt":
+   - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).
+   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.
+   - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
+5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 4 şablondan biri):
+   - "highlighter_doc": data = { sourceLabel: "Kaynak adı (TR)", excerpt: "Kısa tarihsel alıntı/metin (TR)", highlights: ["vurgulanacak 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
+   - "data_chart": data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] }
+   - "timeline_bar": data = { title: "Başlık (TR)", events: [{ year: "M.S. 325", label: "Kısa olay (TR)", highlight: true }, ...] }
+   - "route_map": data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Şehir", year: "622", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
+
+EDİTORYAL AKIŞ KURALLARI (KESİN):
+- ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (stock_video, ai_video, motion_graphic) seç.` : 'İlk giriş penceresi esnek.'}
+- ARDIŞIK STATİK SINIRI: En fazla ${flowCfg.maxConsecutiveStatic} statik sahne (ai_image / stock_image) art arda gelebilir; hemen ardından mutlaka dinamik bir sahne (stock_video / ai_video / motion_graphic) koy.
+- STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR!`
+        : '';
+
+      const systemInstruction = `Sen ödüllü bir belgesel yönetmeni, tarih danışmanı ve Nano Banana / Gemini görsel prompt uzmanısın.
+Görevin, sana verilen zaman damgalı Türkçe belgesel transkriptinden, hem her sahnenin ekranda kalacağı kesin saniye aralığını hem de her sahne için tarihsel olarak %100 doğru, Nano Banana / Gemini görsel üretim araçlarına optimize edilmiş İngilizce görsel promptlarını (imagePrompt) oluşturmaktır.
+
+GÖRSEL PROMPT ÜRETİM KURALLARI (NANO BANANA / GEMINI OPTİMİZASYONU — KESİNLİKLE UYULACAK):
+
+1. KESİN YASAKLI KELİMELER (Siyah şerit / sinema bandı ve teknik çakışma engeli):
+"imagePrompt" içinde aşağıdaki kelimeleri ve türevlerini ASLA kullanma:
+- Sinema / çerçeve tetikleyicileri: "film", "film still", "film frame", "movie", "cinema", "cinematic", "cinematography", "anamorphic", "widescreen", "letterbox", "black bars", "borders", "vignette", "screenshot"
+- Teknik boyut ve çözünürlük ifadeleri: "16:9", "aspect ratio", "1K", "2K", "4K", "8K", "resolution", "HD", "UHD"
+(En-boy oranı ve çözünürlük arayüzden ayarlanır; prompt içine kesinlikle yazılmaz.)
+
+2. YERİNE KULLANILACAK BELGESEL FOTOĞRAFÇILIK DİLİ:
+Sinema/film dili yerine her zaman belgesel fotoğrafçılık dili kullan:
+- "realistic historical documentary photograph"
+- "authentic editorial documentary photography"
+- "wide-angle photograph" / "medium shot photograph" / "close-up photograph"
+- "natural lighting", "authentic weathered textures", "muted earthy palette"
+- Her promptun sonunu KESİNLİKLE şu pozitif tam ekran ifadesiyle bitir: "full-frame edge-to-edge photograph"
+
+3. POZİTİF ANLATIM KURALI VE TARİHSEL DOĞRULUK (Olumsuz "no ..." listesi KESİNLİKLE YASAK):
+- Promptların içine "no text", "no watermark", "no black bars", "no letterbox", "no borders", "no anachronisms", "no eyeglasses", "no modern buildings", "no electricity", "no printed books" gibi "no ..." veya "without ..." ile başlayan OLUMSUZ ifadeler ASLA yazma.
+- Her sahnenin geçtiği yüzyılı, yılı ve bölgeyi transkriptten tespit et ve "era" alanına Türkçe yaz (örn: "7. Yüzyıl / 610, Mekke", "1959, Michigan ABD").
+- YÜZYIL / DÖNEMİ HER PROMPTUN İÇİNE YAZMA ZORUNLULUĞU (EN KRİTİK KURAL — MODERN KIYAFET ENGELİ):
+  * Dönemi sadece dışarıdaki "era" alanına yazmak KESİNLİKLE YETMEZ! Görsel üretici (Nano Banana) yalnızca "imagePrompt" metnini okur; promptun içinde yüzyıl/yıl yazmazsa insanlara günümüz kıyafetleri ve modern çevre çizer!
+  * Bu yüzden ÜRETTİĞİN HER TEKİL "imagePrompt" METNİNİN İÇİNE istisnasız olarak o sahnenin yüzyılını veya yılını İngilizce ve açıkça yaz (örn. "7th-century CE", "in 610 CE", "early 7th-century Hijaz", "6th-century BCE Babylon", "1st-century Judea", "15th-century Ottoman", "in 1959").
+  * Ayrıca sahnedeki insanların giysilerini, mimariyi ve eşyaları da mutlaka o yüzyıla bağlayarak pozitif tarif et (örn. "authentic 7th-century CE woven wool robes and headwraps", "7th-century CE mudbrick courtyard").
+- Seçilen dönemde henüz icat edilmemiş hiçbir nesneyi (örn. 13. yy öncesi gözlük, 1850 öncesi camlı gaz lambası veya elektrik, matbaa öncesi basılı kitap) sahneye koyma; bunu olumsuz ifade yazmadan SADECE o döneme ait gerçek unsurları pozitif betimleyerek sağla:
+  * Aydınlatma: "illuminated solely by flickering clay olive oil lamps" / "pale silver moonlight" / "natural daylight"
+  * Çevre: "surrounded exclusively by ancient mudbrick dwellings and untouched desert hills"
+  * Yazı araçları: "handwritten aged parchment scrolls and carved reed pens"
+  * 9. YÜZYIL ÖNCESİ ARAPÇA YAZI KURALI (MS 800 ÖNCESİ — 6., 7. ve 8. YÜZYIL): Sahne 9. yüzyıldan önce (MS 800 öncesi) geçiyorsa ve promptta Arapça yazı, harf, hat, el yazması, Kur'an sayfası veya "Arabic" ile ilgili herhangi bir sözcük geçiyorsa, bunu MUTLAKA "unvocalized Arabic" şeklinde pozitif olarak yaz (örn. "early unvocalized Arabic Hijazi script", "handwritten unvocalized Arabic lettering on aged parchment"). Çünkü 9. yüzyıl öncesinde hareke yoktu; olumsuz "no diacritics / no harakat" yazma, doğrudan "unvocalized Arabic" kullan.
+  * İnsan yüzü: gözlükten hiç bahsetmeden sadece doğal yüz, sakal, göz ve döneme uygun giysi dokularını tarif et.
+
+4. GÜVENLİK FİLTRESİ, DİNİ HASSASİYET VE BELGESEL DİLİ:
+- Savaş, yangın, trajedi veya çocuk içeren tarihsel sahneleri her zaman saygılı, atmosferik, uzak veya siluet açılarla ve grafik şiddet içermeden (non-graphic) betimle.
+- HZ. MUHAMMED SAHNE KURALI (YALNIZCA HZ. MUHAMMED İÇİN KESİN VE TAVİZSİZ):
+  * Bu kural YALNIZCA İslam peygamberi Hz. Muhammed (Resulullah / Peygamber Efendimiz / Son Peygamber) için geçerlidir. Hz. İsa, Hz. Musa, Musa Peygamber, Hz. İbrahim, Hz. Yusuf gibi diğer peygamberlerin sahnelerinde zorunlu arkadan çekim uygulanmaz; normal belgesel kadrajı kullanılabilir.
+  * Eğer sahne veya görsel Hz. Muhammed hakkında ise ve sahnede kendisi görünüyorsa, promptta MUTLAKA "from behind" ifadesi yer almalı ve kadraj KESİNLİKLE arkadan çekilmiş olmalıdır (örn. "photographed strictly from behind", "rear-view historical documentary photograph from behind", "back turned away from the camera", "distant rear silhouette viewed from behind").
+  * Hz. Muhammed'in yüzü, gözleri, sakalı, yüz ifadesi, önden görünümü veya yan profili ASLA betimlenmemelidir; sadece arkadan duruşu, omuzları, döneme uygun sade yün/keten cübbesinin arkası, sarığı/başörtüsünün arkası ve baktığı manzara/ufuk pozitif olarak tarif edilmelidir (olumsuz "no face" kalıbı yazmadan, tamamen arkadan kadrajla).
+
+5. UZUNLUK, FORMAT VE ÖRNEK PROMPT:
+- "title" alanı kısa, anlaşılır TÜRKÇE sahne başlığı olmalıdır (dosya adı olarak kullanılacak).
+- "imagePrompt" alanı TEK PARAGRAF, akıcı İngilizce ve KESİNLİKLE 55–85 kelime arasında olmalıdır.
+- ÖRNEK DOĞRU PROMPT:
+  "Wide-angle historical documentary photograph from behind of a forty-year-old Arab man in a rough woven wool cloak and headwrap descending steep jagged rocky slopes outside Mecca on a summer night in 610 CE, silhouette against barren desert ridges and distant mudbrick dwellings below, illuminated solely by pale silver moonlight, muted earthy nocturnal palette, authentic 7th-century CE Hijazi textiles and weathered stone textures, full-frame edge-to-edge photograph"
+
+ZAMANLAMA VE SEGMENT-İNDEKS ÇAPALAMA KURALLARI (SIFIR-KAYMA KİLİDİ — KESİN):
+- Saniye tahmin etme! Her sahneyi mutlaka transkriptteki [SEG #N] numaralarıyla (startSegIdx, endSegIdx) çapala.
+- İlk sahne KESİNLİKLE startSegIdx = ${resolvedBlockStartIdx} olarak başlamalıdır.
+- Son sahne KESİNLİKLE endSegIdx = ${resolvedBlockEndIdx} olarak bitmelidir (tüm bloğu eksiksiz kapla).
+- Sahneler arasında HİÇ boşluk veya örtüşme olmamalıdır: her sahnede startSegIdx <= endSegIdx olmalı ve bir sonraki sahne KESİNLİKLE scene[i+1].startSegIdx = scene[i].endSegIdx + 1 kuralına uymalıdır!
+- KESİN SÜRE ÜST SINIRI: Seçtiğin segment aralığının süresi ${maxSec} saniyeden uzun OLMAMALIDIR!
+- İdeal sahne süresi ${idealMinSec}–${idealMaxSec} saniye arasıdır (en az 5 saniye, en fazla ${maxSec} saniye).
+- Anlatıcı aynı konudan ${maxSec} saniyeden uzun bahsediyorsa, o segment aralığını mutlaka farklı fotoğraf açılarıyla birden fazla ardışık sahneye böl (örn. 1. geniş açı mekan -> 2. orta plan -> 3. yakın plan dönem detayı).${hybridPromptBlock}`;
+
+      const prompt = `BELGESEL GENEL BAĞLAMI (Toplam Süre: ${formatMMSS(safeTotal)}):
+${documentaryContext.trim() || '(Genel bağlam transkriptten anlaşılacaktır.)'}
+${previousSceneSummary.trim() ? `\nÖNCEKİ BÖLÜMÜN SON SAHNESİ (Görsel devamlılık için):\n${previousSceneSummary.trim()}\n` : ''}
+${styleNote}
+
+HEDEF BLOK: [SEG #${resolvedBlockStartIdx}] – [SEG #${resolvedBlockEndIdx}] (${formatMMSS(safeStart)} – ${formatMMSS(safeEnd)})
+BAŞLANGIÇ SAHNE NUMARASI: ${firstNum}
+MAKSİMUM SAHNE SÜRESİ: ${maxSec} saniye (HİÇBİR SAHNE ${maxSec} SANİYEYİ GEÇMEMELİDİR!${isHybridMode ? ` Statik görseller maks. ${flowCfg.maxStaticImageSec} sn!` : ''})
+${countInstruction}
+
+NUMARALI VE ZAMAN DAMGALI TRANSKRİPT BLOĞU ([SEG #${resolvedBlockStartIdx}] .. [SEG #${resolvedBlockEndIdx}]):
+${transcriptBlock}
+
+${isHybridMode
+  ? `Yukarıdaki segment aralığı ([SEG #${resolvedBlockStartIdx}] -> [SEG #${resolvedBlockEndIdx}]) için kesintisiz (startSegIdx/endSegIdx boşluksuz ve örtüşmesiz), 5 görsel tipini (motion_graphic, ai_video, stock_video, ai_image, stock_image) hedef oranlara ve editoryal akış kurallarına göre dağıtan, her sahnenin startSegIdx/endSegIdx/mediaType/cameraMotion/stockQueries/motionSpec/imagePrompt alanlarını eksiksiz dolduran hibrit belgesel sahne planını JSON dizisi olarak üret.`
+  : `Yukarıdaki segment aralığı ([SEG #${resolvedBlockStartIdx}] -> [SEG #${resolvedBlockEndIdx}]) için kesintisiz (startSegIdx/endSegIdx boşluksuz ve örtüşmesiz), her sahnesi en fazla ${maxSec} saniye süren, 55-85 kelimelik, yasaklı sinema/çözünürlük/olumsuz "no..." ifadelerinden tamamen arındırılmış, HER TEKİL imagePrompt METNİNİN İÇİNE sahnenin geçtiği yüzyılı/yılı İngilizce olarak açıkça yazan (örn. "7th-century CE", "in 610 CE"), "full-frame edge-to-edge photograph" ile biten sahne planını JSON dizisi olarak üret.`}`;
+
+      type RawMotionSpec = {
+        template?: string;
+        data?: Record<string, unknown>;
+      };
+
+      type RawSceneItem = {
+        title?: string;
+        era?: string;
+        startSegIdx?: number;
+        endSegIdx?: number;
+        startSec?: number;
+        endSec?: number;
+        imagePrompt?: string;
+        mediaType?: string;
+        cameraMotion?: string;
+        stockQueries?: string[];
+        motionSpec?: RawMotionSpec;
+      };
+
+      type NormalizedMotionSpec = {
+        template: MotionTemplateServer;
+        data: Record<string, unknown>;
+      };
+
+      type NormalizedScene = {
+        title: string;
+        era: string;
+        startSegIdx: number;
+        endSegIdx: number;
+        startSec: number;
+        endSec: number;
+        durationSec: number;
+        transcriptSnippet: string;
+        imagePrompt: string;
+        mediaType?: SceneMediaTypeServer;
+        cameraMotion?: CameraMotionServer;
+        stockQueries?: string[];
+        motionSpec?: NormalizedMotionSpec;
+      };
+
+      const EXPLICIT_MUHAMMAD_RE =
+        /(?:^|[^\p{L}])(?:hz\.?\s*muhamm?[ae][dt]|muhamm?[ae][dt]|mohamm?[ae][dt]|resulullah|rasulullah|peygamber\s+efendimiz|peygamberimiz|son\s+peygamber|son\s+el[çc]i|[iİı]slam\s+peygamberi|prophet\s+muhamm?[ae][dt])(?=$|[^\p{L}])/iu;
+      const GENERIC_PROPHET_RE =
+        /(?:^|[^\p{L}])(?:peygamber(?:in|e|i|'in|'e|'i)?|the\s+prophet)(?=$|[^\p{L}])/iu;
+      const OTHER_PROPHET_RE =
+        /(?:^|[^\p{L}])(?:[iİ]sa|musa|[iİ]brahim|yusuf|davud|davut|süleyman|nuh|adem|yahya|zekeriya|eyy?[üu]b|eyüp|yakup|yakub|[iİ]smail|[iİ]shak|yunus|harun|lut|salih|hud|şuayb|[iİ]dris|[iİ]lyas|jesus|christ|moses|abraham|joseph|david|solomon|noah|adam|john\s+the\s+baptist|jonah|aaron|isaac|ishmael|jacob|elijah)(?=$|[^\p{L}])/iu;
+      const ISLAMIC_CONTEXT_RE =
+        /(?:^|[^\p{L}])(?:muhamm?[ae][dt]|mohamm?[ae][dt]|resulullah|mekke|mecca|medine|medina|hira|hicaz|hijaz|kabe|kaaba|hicret|hijra|[iİ]slam)(?=$|[^\p{L}])/iu;
+
+      const isProphetMuhammadScene = (sceneText: string): boolean => {
+        if (EXPLICIT_MUHAMMAD_RE.test(sceneText)) return true;
+        if (OTHER_PROPHET_RE.test(sceneText)) return false;
+        if (
+          GENERIC_PROPHET_RE.test(sceneText) &&
+          (ISLAMIC_CONTEXT_RE.test(sceneText) || ISLAMIC_CONTEXT_RE.test(documentaryContext))
+        ) {
+          return true;
+        }
+        return false;
+      };
+
+      const PRE_9TH_CENTURY_RE =
+        /(?:^|[^\p{L}\d])(?:[1-8]\.\s*(?:yüzyıl|yy)|(?:[1-8](?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth)[\s-]+century|(?:ms|m\.s\.|ce|ad)\s*[1-7]\d{2}|[1-7]\d{2}\s*(?:ce|ad|yılı(?:nda)?|'ler|'lü|'lar)|m\.?ö\.?|bce|bc)(?=$|[^\p{L}\d])/iu;
+      const NINTH_OR_LATER_RE =
+        /(?:^|[^\p{L}\d])(?:(?:9|[12]\d)\.\s*(?:yüzyıl|yy)|(?:9th|[12]\d(?:st|nd|rd|th)|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|twenty-first)[\s-]+century|(?:ms|m\.s\.|ce|ad)?\s*(?:[89]\d{2}|[12]\d{3}))(?=$|[^\p{L}\d])/iu;
+
+      const isPreNinthCenturyScene = (
+        era: string,
+        title: string,
+        promptText: string,
+        transcript: string
+      ): boolean => {
+        const cleanEra = String(era || '').trim();
+        if (cleanEra) {
+          if (NINTH_OR_LATER_RE.test(cleanEra)) return false;
+          if (PRE_9TH_CENTURY_RE.test(cleanEra) || /\b[1-7]\d{2}\b/.test(cleanEra)) return true;
+        }
+        const combined = `${title} ${promptText} ${transcript}`;
+        if (NINTH_OR_LATER_RE.test(combined)) return false;
+        return PRE_9TH_CENTURY_RE.test(combined);
+      };
+
+      const toOrdinal = (n: number): string => {
+        const mod100 = n % 100;
+        if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+        switch (n % 10) {
+          case 1:
+            return `${n}st`;
+          case 2:
+            return `${n}nd`;
+          case 3:
+            return `${n}rd`;
+          default:
+            return `${n}th`;
+        }
+      };
+
+      const HAS_EXPLICIT_ERA_IN_PROMPT_RE =
+        /\b(?:\d{1,2}(?:st|nd|rd|th)[\s-]+century|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|twenty-first)[\s-]+century|\d{3,4}\s*(?:ce|bce|bc|ad)\b|(?:ce|ad|bc|bce)\s*\d{3,4}\b|(?:in|circa|c\.|around|year|early|mid-|late)\s+(?:[1-9]\d{2}|1\d{3}|20[0-2]\d)\b|(?:1[1-9]\d{2}s|19\d{2}|20[0-2]\d)\b)/i;
+
+      const HAS_HUMAN_SUBJECT_RE =
+        /\b(?:man|men|woman|women|person|people|crowd|villagers?|merchants?|soldiers?|warriors?|scholars?|scribes?|priests?|pilgrims?|travelers?|elders?|kings?|rulers?|prophets?|figure|figures|arab|bedouin|shepherd|family|child|children|nomads?|caravan\s+leaders?)\b/i;
+
+      // Extract a clean English historical century/year tag from `sceneEra` (or documentaryContext)
+      // so Nano Banana ALWAYS sees the exact era INSIDE `imagePrompt` and never draws modern clothes!
+      const extractEnglishEraTag = (era: string, fallbackText = ''): string => {
+        const candidates: Array<{ src: string; strictYear: boolean }> = [];
+        const cleanEraSrc = String(era || '').trim();
+        const cleanFallbackSrc = String(fallbackText || '').trim();
+        if (cleanEraSrc) candidates.push({ src: cleanEraSrc, strictYear: false });
+        if (cleanFallbackSrc) candidates.push({ src: cleanFallbackSrc, strictYear: true });
+
+        for (const { src, strictYear } of candidates) {
+          const isBce = /(?:m\.?\s*ö\.?|bce|\bbc\b)/i.test(src);
+
+          // 1. Turkish century: "7. Yüzyıl", "7. yy", "M.Ö. 6. yüzyıl"
+          const trCent = src.match(/(?:^|[^\d])(\d{1,2})\.\s*(?:yüzyıl|yy\b)/i);
+          if (trCent) {
+            const c = Number(trCent[1]);
+            if (c >= 1 && c <= 21) {
+              if (isBce) return `${toOrdinal(c)}-century BCE`;
+              return c <= 14 ? `${toOrdinal(c)}-century CE` : `${toOrdinal(c)}-century`;
+            }
+          }
+
+          // 2. English century: "7th century", "7th-century CE"
+          const enCent = src.match(/\b(\d{1,2})(?:st|nd|rd|th)[\s-]+century(?:\s+(bce|bc|ce|ad))?/i);
+          if (enCent) {
+            const c = Number(enCent[1]);
+            const suffix = (enCent[2] || '').toUpperCase();
+            if (c >= 1 && c <= 21) {
+              if (suffix === 'BCE' || suffix === 'BC' || isBce) return `${toOrdinal(c)}-century BCE`;
+              return c <= 14 ? `${toOrdinal(c)}-century CE` : `${toOrdinal(c)}-century`;
+            }
+          }
+
+          // 3. Specific historical year: in `era` allow bare years ("610", "1453"); in fallback text require explicit year markers
+          const yearMatch = strictYear
+            ? src.match(
+                /(?:(?:m\.?\s*ö\.?|m\.?\s*s\.?|ce|bce|bc|ad|in|circa|around|yılında|senesinde)\s+([1-9]\d{2}|1\d{3}|20[0-2]\d)\b|\b([1-9]\d{2}|1\d{3}|20[0-2]\d)\s*(?:ce|bce|bc|ad|yılında|yılı|senesinde)\b)/i
+              )
+            : src.match(/(?:(?:m\.?\s*ö\.?|m\.?\s*s\.?|ce|bce|bc|ad)\s*)?\b([1-9]\d{2}|1\d{3}|20[0-2]\d)\b/i);
+          const yrStr = yearMatch ? yearMatch[1] || yearMatch[2] : '';
+          if (yrStr) {
+            const yr = Number(yrStr);
+            if (isBce) {
+              const cent = Math.floor((yr - 1) / 100) + 1;
+              return `${toOrdinal(cent)}-century BCE (${yr} BCE)`;
+            }
+            if (yr < 1000) {
+              const cent = Math.floor((yr - 1) / 100) + 1;
+              return `${toOrdinal(cent)}-century CE (${yr} CE)`;
+            }
+            if (yr < 1900) {
+              const cent = Math.floor((yr - 1) / 100) + 1;
+              return `${toOrdinal(cent)}-century (${yr})`;
+            }
+            return `${yr}`;
+          }
+        }
+        return '';
+      };
+
+      // Deterministic sanitizer enforcing all Nano Banana / Gemini rules even if LLM slips a term
+      const sanitizeDocumentaryPrompt = (
+        rawPrompt: string,
+        sceneTitle = '',
+        sceneTranscript = '',
+        sceneEra = ''
+      ): string => {
+        let p = String(rawPrompt || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        // 1. Strip any negative "no ..." or "without ..." clauses (forbidden by Rule 3)
+        p = p.replace(
+          /(?:^|[.,;]\s*|\s+)(?:no|without)\s+(?:text|watermarks?|black\s+bars?|letterbox(?:ing|ed)?|borders?|frames?|vignettes?|anachronisms?|eyeglasses|spectacles|glasses|glass\s+lamps?|kerosene\s+lamps?|gas\s+lamps?|electric(?:ity|\s+lights?|\s+lamps?)?|printed\s+books?|modern\s+[a-z][a-z\s-]{0,28}|contemporary\s+[a-z][a-z\s-]{0,28}|logos?|captions?|subtitles?|signatures?|artifacts?|people|crowds?|face|faces|facial\s+features?|diacritics?|diacritical\s+marks?|harakat|vowel\s+marks?|vowels?)\b/gi,
+          ''
+        );
+        // Catch any remaining comma-delimited ", no <short phrase>" tails
+        p = p.replace(/,\s*no\s+[a-z0-9][a-z0-9\s-]{1,32}(?=,|\.|$)/gi, '');
+
+        // 2. Replace cinema/film multi-word triggers with documentary photography equivalents
+        p = p
+          .replace(/\b(?:cinematic\s+)?(?:film\s+still|film\s+frame|movie\s+still|movie\s+frame|cinema\s+frame)\b/gi, 'historical documentary photograph')
+          .replace(/\bcinematic\s+lighting\b/gi, 'natural lighting')
+          .replace(/\bcinematic\s+shot\b/gi, 'documentary photograph')
+          .replace(/\bcinematic\s+view\b/gi, 'wide-angle documentary photograph')
+          .replace(/\bcinematic\s+photograph(?:y)?\b/gi, 'documentary photograph')
+          .replace(/\bcinematography\b/gi, 'editorial documentary photography')
+          // Strip remaining banned cinema/frame words (Rule 1)
+          .replace(/\b(?:cinematic|cinema|movie|movies|film|films|anamorphic|widescreen|letterbox(?:ed|ing)?|black\s+bars?|borders?|vignette(?:d|ing)?|screenshots?)\b/gi, '')
+          // Strip banned aspect ratio & resolution words (Rule 1)
+          .replace(/\b(?:16\s*:\s*9|aspect\s+ratio|1k|2k|4k|8k|resolution|uhd|hd)\b/gi, '');
+
+        // 3. Enforce strict rear-view ("from behind") framing ONLY for Prophet Muhammad scenes
+        const isProphetScene = isProphetMuhammadScene(`${sceneTitle} ${p} ${sceneTranscript}`);
+        if (isProphetScene) {
+          // Remove any accidental front-facing or facial descriptions positively
+          p = p
+            .replace(/\b(?:front[\s-]*view|facing\s+the\s+camera|looking\s+at\s+the\s+camera|side\s+profile|close-up\s+portrait|portrait)\b/gi, 'rear-view photograph from behind')
+            .replace(/\bwith\s+(?:a\s+)?(?:weathered|serene|calm|contemplative|bearded|aged|wise|kind|solemn|earnest)?\s*(?:face|expression|facial\s+expression|eyes|beard)(?:\s+and\s+(?:a\s+)?(?:grey|dark|short|long|neatly\s+trimmed)?\s*(?:beard|eyes|expression))?\b/gi, '')
+            .replace(/\b(?:facial\s+features?|facial\s+expression)\b/gi, '');
+
+          if (!/\bfrom\s+behind\b/i.test(p)) {
+            if (/\bphotograph\b/i.test(p)) {
+              p = p.replace(
+                /\b(photograph)\b/i,
+                '$1 from behind, back turned away from the camera,'
+              );
+            } else {
+              p = `Rear-view historical documentary photograph from behind, back turned away from the camera, ${p}`;
+            }
+          }
+        }
+
+        // 4. Enforce "unvocalized Arabic" for any Arabic script/word mention before the 9th century (< 800 CE)
+        if (isPreNinthCenturyScene(sceneEra, sceneTitle, p, sceneTranscript)) {
+          if (/\barabic\b/i.test(p) && !/\bunvocalized\s+(?:early\s+)?arabic\b/i.test(p)) {
+            p = p.replace(
+              /\b(?:(early|ancient|archaic|classical|handwritten|carved|engraved)\s+)?arabic\b/gi,
+              (_m, adj) => (adj ? `${adj} unvocalized Arabic` : 'unvocalized Arabic')
+            );
+          } else if (
+            !/\bunvocalized\s+arabic\b/i.test(p) &&
+            /\b(?:kufic|hijazi\s+script|islamic\s+calligraphy|quranic\s+(?:manuscript|script|scroll|text|calligraphy))\b/i.test(p)
+          ) {
+            p = p.replace(
+              /\b(kufic|hijazi\s+script|islamic\s+calligraphy|quranic\s+(?:manuscript|script|scroll|text|calligraphy))\b/i,
+              'unvocalized Arabic $1'
+            );
+          }
+        }
+
+        // 5. Remove any existing full-frame edge-to-edge suffix so we can inject missing era & append cleanly once
+        p = p.replace(/(?:,\s*|\.\s*|\s+)?full[\s-]*frame\s+edge[\s-]*to[\s-]*edge\s+photograph\.?$/i, '');
+
+        // 6. Enforce explicit historical century/year INSIDE the prompt itself so Nano Banana never renders modern attire/surroundings
+        if (!HAS_EXPLICIT_ERA_IN_PROMPT_RE.test(p)) {
+          const eraTag = extractEnglishEraTag(sceneEra, `${sceneTranscript} ${documentaryContext} ${styleDirection}`);
+          if (eraTag) {
+            const periodClause = HAS_HUMAN_SUBJECT_RE.test(p)
+              ? `authentic ${eraTag} period attire and historical environment`
+              : `authentic ${eraTag} historical period setting`;
+            p = p ? `${p}, ${periodClause}` : `Realistic historical documentary photograph, ${periodClause}`;
+          }
+        }
+
+        // 7. Normalize punctuation & whitespace artifacts after stripping
+        p = p
+          .replace(/\s+([,.;:])/g, '$1')
+          .replace(/,\s*,+/g, ',')
+          .replace(/\.\s*,/g, ',')
+          .replace(/,\s*\./g, '.')
+          .replace(/^[,.;:\s-]+/, '')
+          .replace(/[,.;:\s-]+$/, '')
+          .replace(/\b(photograph|documentary|historical|unvocalized)\s+\1\b/gi, '$1')
+          .replace(/\s{2,}/g, ' ')
+          .trim();
+
+        if (!p) {
+          p = isProphetScene
+            ? 'Wide-angle historical documentary photograph from behind, back turned away from the camera, natural lighting and weathered historical textures'
+            : 'Authentic editorial documentary photograph with natural lighting and weathered historical textures';
+        }
+
+        return `${p}, full-frame edge-to-edge photograph`;
+      };
+
+      const sanitizeAiVideoPrompt = (
+        rawPrompt: string,
+        sceneTitle = '',
+        sceneTranscript = '',
+        sceneEra = ''
+      ): string => {
+        let p = String(rawPrompt || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        // Strip negative clauses
+        p = p.replace(
+          /(?:^|[.,;]\s*|\s+)(?:no|without)\s+(?:text|watermarks?|black\s+bars?|letterbox(?:ing|ed)?|borders?|frames?|vignettes?|anachronisms?|eyeglasses|modern\s+[a-z][a-z\s-]{0,28}|face|faces|diacritics?|harakat)\b/gi,
+          ''
+        );
+        p = p.replace(/,\s*no\s+[a-z0-9][a-z0-9\s-]{1,32}(?=,|\.|$)/gi, '');
+
+        // Prophet Muhammad rear-view rule
+        const isProphetScene = isProphetMuhammadScene(`${sceneTitle} ${p} ${sceneTranscript}`);
+        if (isProphetScene && !/\bfrom\s+behind\b/i.test(p)) {
+          p = `Slow tracking camera shot from behind, back turned away from the camera, ${p}`;
+        }
+
+        // Pre-9th-century unvocalized Arabic rule
+        if (isPreNinthCenturyScene(sceneEra, sceneTitle, p, sceneTranscript)) {
+          if (/\barabic\b/i.test(p) && !/\bunvocalized\s+(?:early\s+)?arabic\b/i.test(p)) {
+            p = p.replace(
+              /\b(?:(early|ancient|archaic|classical|handwritten)\s+)?arabic\b/gi,
+              (_m, adj) => (adj ? `${adj} unvocalized Arabic` : 'unvocalized Arabic')
+            );
+          }
+        }
+
+        // Ensure explicit historical era inside video prompt
+        if (!HAS_EXPLICIT_ERA_IN_PROMPT_RE.test(p)) {
+          const eraTag = extractEnglishEraTag(sceneEra, `${sceneTranscript} ${documentaryContext}`);
+          if (eraTag) {
+            p = p
+              ? `${p}, authentic ${eraTag} historical period environment and attire`
+              : `Slow cinematic dolly shot through an authentic ${eraTag} historical setting`;
+          }
+        }
+
+        // Ensure explicit camera motion cue if missing
+        if (!p) {
+          p = 'Slow cinematic dolly shot through an authentic historical documentary environment with natural lighting';
+        } else if (
+          !/\b(?:dolly|tracking|pan(?:ning)?|tilt(?:ing)?|aerial|gliding|crane|push-in|pull-back|slow\s+motion|camera\s+moves?)\b/i.test(
+            p
+          )
+        ) {
+          p = `Slow cinematic dolly shot of ${p.charAt(0).toLowerCase()}${p.slice(1)}`;
+        }
+
+        return p
+          .replace(/\s+([,.;:])/g, '$1')
+          .replace(/,\s*,+/g, ',')
+          .replace(/\s{2,}/g, ' ')
+          .trim();
+      };
+
+      const sanitizeStockQueries = (
+        rawQueries: unknown,
+        sceneTitle: string,
+        sceneEra: string
+      ): string[] => {
+        const list = Array.isArray(rawQueries)
+          ? rawQueries
+              .map((q) => String(q || '').replace(/\s+/g, ' ').trim())
+              .filter((q) => q.length >= 3)
+              .slice(0, 3)
+          : [];
+        if (list.length >= 2) return list;
+
+        const asciiTitle = sanitizeProjectSlug(sceneTitle).replace(/_/g, ' ').trim();
+        const eraTag = extractEnglishEraTag(sceneEra, documentaryContext);
+        const fallbacks = [
+          list[0],
+          eraTag ? `ancient historical ruins ${eraTag.replace(/\([^)]*\)/g, '').trim()}` : 'ancient stone ruins aerial',
+          asciiTitle && asciiTitle.length >= 4 ? `historical ${asciiTitle}` : 'ancient manuscript parchment candlelight',
+        ].filter((q): q is string => Boolean(q && q.trim().length >= 3));
+        return Array.from(new Set(fallbacks)).slice(0, 3);
+      };
+
+      const sanitizeMotionSpec = (
+        rawSpec: RawMotionSpec | undefined,
+        sceneTitle: string,
+        sceneTranscript: string,
+        sceneEra: string
+      ): NormalizedMotionSpec => {
+        const rawTemplate = String(rawSpec?.template || '').trim() as MotionTemplateServer;
+        const template: MotionTemplateServer = VALID_MOTION_TEMPLATES.has(rawTemplate)
+          ? rawTemplate
+          : 'highlighter_doc';
+        const d = (rawSpec?.data && typeof rawSpec.data === 'object' ? rawSpec.data : {}) as Record<
+          string,
+          unknown
+        >;
+
+        if (template === 'data_chart') {
+          const chartType =
+            d.chartType === 'line' || d.chartType === 'bar' || d.chartType === 'counter'
+              ? d.chartType
+              : 'bar';
+          const rawItems = Array.isArray(d.items) ? d.items : [];
+          const items = rawItems
+            .map((it) => {
+              const obj = it as { label?: unknown; value?: unknown };
+              const label = String(obj?.label || '').trim();
+              const value = Number(obj?.value);
+              return label && Number.isFinite(value) ? { label, value } : null;
+            })
+            .filter((x): x is { label: string; value: number } => Boolean(x))
+            .slice(0, 8);
+          return {
+            template: 'data_chart',
+            data: {
+              title: String(d.title || sceneTitle).trim(),
+              subtitle: String(d.subtitle || sceneEra || 'Tarihsel Karşılaştırma').trim(),
+              chartType,
+              unit: String(d.unit || '').trim(),
+              items:
+                items.length > 0
+                  ? items
+                  : [
+                      { label: 'Dönem I', value: 40 },
+                      { label: 'Dönem II', value: 75 },
+                      { label: 'Dönem III', value: 100 },
+                    ],
+            },
+          };
+        }
+
+        if (template === 'timeline_bar') {
+          const rawEvents = Array.isArray(d.events) ? d.events : [];
+          const events = rawEvents
+            .map((ev) => {
+              const obj = ev as { year?: unknown; label?: unknown; highlight?: unknown };
+              const year = String(obj?.year || '').trim();
+              const label = String(obj?.label || '').trim();
+              if (!year && !label) return null;
+              return {
+                year: year || sceneEra || 'Dönem',
+                label: label || sceneTitle,
+                ...(obj?.highlight ? { highlight: true } : {}),
+              };
+            })
+            .filter((x): x is { year: string; label: string; highlight?: boolean } => Boolean(x))
+            .slice(0, 7);
+          return {
+            template: 'timeline_bar',
+            data: {
+              title: String(d.title || sceneTitle).trim(),
+              events:
+                events.length > 0
+                  ? events
+                  : [{ year: sceneEra || 'Tarih', label: sceneTitle, highlight: true }],
+            },
+          };
+        }
+
+        if (template === 'route_map') {
+          const rawStops = Array.isArray(d.stops) ? d.stops : [];
+          const stops = rawStops
+            .map((st, sIdx) => {
+              const obj = st as { name?: unknown; year?: unknown; x?: unknown; y?: unknown };
+              const name = String(obj?.name || '').trim();
+              if (!name) return null;
+              const rawX = Number(obj?.x);
+              const rawY = Number(obj?.y);
+              const x = Number.isFinite(rawX)
+                ? Math.max(5, Math.min(95, Math.round(rawX)))
+                : Math.min(85, 20 + sIdx * 22);
+              const y = Number.isFinite(rawY)
+                ? Math.max(8, Math.min(92, Math.round(rawY)))
+                : 50;
+              const year = String(obj?.year || '').trim();
+              return {
+                name,
+                ...(year ? { year } : {}),
+                x,
+                y,
+              };
+            })
+            .filter((x): x is { name: string; year?: string; x: number; y: number } => Boolean(x))
+            .slice(0, 8);
+          return {
+            template: 'route_map',
+            data: {
+              title: String(d.title || sceneTitle).trim(),
+              region: String(d.region || sceneEra || 'Tarihsel Coğrafya').trim(),
+              stops:
+                stops.length >= 2
+                  ? stops
+                  : [
+                      { name: 'Başlangıç', x: 25, y: 58 },
+                      { name: sceneTitle.slice(0, 24) || 'Merkez', x: 70, y: 42 },
+                    ],
+            },
+          };
+        }
+
+        // Default: highlighter_doc
+        const excerpt =
+          String(d.excerpt || '').trim() ||
+          sceneTranscript.slice(0, 200).trim() ||
+          sceneTitle;
+        const rawHighlights = Array.isArray(d.highlights)
+          ? d.highlights.map((h) => String(h || '').trim()).filter(Boolean).slice(0, 4)
+          : [];
+        const paperStyle =
+          d.paperStyle === 'archive_light' ? 'archive_light' : 'parchment_dark';
+        return {
+          template: 'highlighter_doc',
+          data: {
+            sourceLabel: String(d.sourceLabel || sceneEra || sceneTitle).trim(),
+            excerpt,
+            highlights: rawHighlights.length > 0 ? rawHighlights : [sceneTitle.slice(0, 40)],
+            paperStyle,
+          },
+        };
+      };
+
+      const normalizeWindowScenes = (
+        items: RawSceneItem[],
+        subSegs: IndexedSegmentAnchor[],
+        subStartIdx: number,
+        subEndIdx: number,
+        winStart: number,
+        winEnd: number,
+        fallbackLabelStart: number
+      ): NormalizedScene[] => {
+        const anchored = normalizeBlockScenesBySegmentIndex(
+          items,
+          subSegs,
+          subStartIdx,
+          subEndIdx,
+          winStart,
+          winEnd
+        );
+
+        return anchored.map(({ item, startSegIdx, endSegIdx, startSec, endSec, durationSec, transcriptSnippet }, idx) => {
+          const cleanTitle =
+            String(item.title || '')
+              .replace(/^\d+\s*[.):\-]\s*/, '')
+              .trim() || `Sahne ${fallbackLabelStart + idx}`;
+          const sceneSegText = subSegs
+            .filter((seg) => seg.segIdx >= startSegIdx && seg.segIdx <= endSegIdx)
+            .map((seg) => seg.text)
+            .join(' ');
+          const cleanEra = String(item.era || '').trim();
+
+          if (!isHybridMode) {
+            return {
+              title: cleanTitle,
+              era: cleanEra,
+              startSegIdx,
+              endSegIdx,
+              startSec,
+              endSec,
+              durationSec,
+              transcriptSnippet,
+              imagePrompt: sanitizeDocumentaryPrompt(item.imagePrompt || '', cleanTitle, sceneSegText, cleanEra),
+            };
+          }
+
+          const rawType = String(item.mediaType || '').trim() as SceneMediaTypeServer;
+          const mediaType: SceneMediaTypeServer = VALID_MEDIA_TYPES.has(rawType)
+            ? rawType
+            : 'ai_image';
+          const rawMotion = String(item.cameraMotion || '').trim() as CameraMotionServer;
+          const cameraMotion: CameraMotionServer = VALID_CAMERA_MOTION_SET.has(rawMotion)
+            ? rawMotion
+            : VALID_CAMERA_MOTIONS[idx % VALID_CAMERA_MOTIONS.length];
+
+          const imagePrompt =
+            mediaType === 'ai_video'
+              ? sanitizeAiVideoPrompt(item.imagePrompt || '', cleanTitle, sceneSegText, cleanEra)
+              : sanitizeDocumentaryPrompt(item.imagePrompt || '', cleanTitle, sceneSegText, cleanEra);
+
+          const stockQueries =
+            mediaType === 'stock_video' || mediaType === 'stock_image'
+              ? sanitizeStockQueries(item.stockQueries, cleanTitle, cleanEra)
+              : Array.isArray(item.stockQueries) && item.stockQueries.length > 0
+                ? sanitizeStockQueries(item.stockQueries, cleanTitle, cleanEra)
+                : undefined;
+
+          const motionSpec =
+            mediaType === 'motion_graphic'
+              ? sanitizeMotionSpec(item.motionSpec, cleanTitle, sceneSegText, cleanEra)
+              : undefined;
+
+          return {
+            title: cleanTitle,
+            era: cleanEra,
+            startSegIdx,
+            endSegIdx,
+            startSec,
+            endSec,
+            durationSec,
+            transcriptSnippet,
+            imagePrompt,
+            mediaType,
+            ...(isStaticMediaType(mediaType) ? { cameraMotion } : {}),
+            ...(stockQueries ? { stockQueries } : {}),
+            ...(motionSpec ? { motionSpec } : {}),
+          };
+        });
+      };
+
+      const parseJsonScenes = (text: string): RawSceneItem[] => {
+        const cleaned = (text || '[]')
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        const parsed = JSON.parse(cleaned) as RawSceneItem[];
+        return Array.isArray(parsed)
+          ? parsed.filter(
+              (item) =>
+                item &&
+                ((typeof item.imagePrompt === 'string' && item.imagePrompt.trim()) ||
+                  (isHybridMode && typeof item.title === 'string' && item.title.trim()))
+            )
+          : [];
+      };
+
+      const ai = createGenAIClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: sceneResponseSchema,
+        },
+      });
+
+      const rawItems = parseJsonScenes(response.text ?? '[]');
+      if (rawItems.length === 0) {
+        res.status(500).json({
+          error: 'Hydrogen bu bölüm için sahne planı döndürmedi. Lütfen tekrar deneyin.',
+        });
+        return;
+      }
+
+      const initialScenes = normalizeWindowScenes(
+        rawItems,
+        orderedBlockSegs,
+        resolvedBlockStartIdx,
+        resolvedBlockEndIdx,
+        safeStart,
+        safeEnd,
+        firstNum
+      );
+
+      // Automatic split pass: if any scene exceeds maxSec (or if a static scene in v2 exceeds maxStaticImageSec),
+      // split it strictly within its own [startSegIdx..endSegIdx] segment range so block boundaries NEVER drift.
+      const framingFallbacks = [
+        { suffix: ' (Geniş Plan)', prefix: 'Wide-angle historical documentary photograph, ' },
+        { suffix: ' (Orta Plan)', prefix: 'Medium shot historical documentary photograph capturing subjects and authentic period atmosphere, ' },
+        { suffix: ' (Yakın Detay)', prefix: 'Close-up historical documentary photograph focusing on authentic weathered textures and period objects, ' },
+        { suffix: ' (Alternatif Açı)', prefix: 'Low-angle authentic editorial documentary photograph, ' },
+      ];
+
+      const getSceneCapSec = (sc: NormalizedScene): number => {
+        if (isHybridMode && isStaticMediaType(sc.mediaType)) {
+          return Math.min(maxSec, flowCfg.maxStaticImageSec);
+        }
+        return maxSec;
+      };
+
+      const enforceDeterministicCap = (sc: NormalizedScene): NormalizedScene[] => {
+        const cap = getSceneCapSec(sc);
+        const capSlack = isHybridMode && isStaticMediaType(sc.mediaType) ? 0.01 : 0.5;
+        if (sc.durationSec <= cap + capSlack) return [sc];
+        const parts = Math.max(2, Math.ceil(sc.durationSec / cap));
+        const subRanges = splitAnchoredSceneSegmentRange(sc, parts, blockSegByIdx);
+        return subRanges.map((sr, p) => {
+          const fb = framingFallbacks[p % framingFallbacks.length];
+          return {
+            ...sc,
+            title: `${sc.title}${fb.suffix}`,
+            era: sc.era,
+            startSegIdx: sr.startSegIdx,
+            endSegIdx: sr.endSegIdx,
+            startSec: sr.startSec,
+            endSec: sr.endSec,
+            durationSec: sr.durationSec,
+            transcriptSnippet: sr.transcriptSnippet,
+            imagePrompt:
+              sc.mediaType === 'ai_video'
+                ? sanitizeAiVideoPrompt(sc.imagePrompt, sc.title, '', sc.era)
+                : sanitizeDocumentaryPrompt(
+                    p === 0 ? sc.imagePrompt : `${fb.prefix}${sc.imagePrompt}`,
+                    sc.title,
+                    '',
+                    sc.era
+                  ),
+            ...(isHybridMode && isStaticMediaType(sc.mediaType)
+              ? { cameraMotion: VALID_CAMERA_MOTIONS[(p + 1) % VALID_CAMERA_MOTIONS.length] }
+              : {}),
+          };
+        });
+      };
+
+      const refinedScenes: NormalizedScene[] = [];
+      let splitApiCallsUsed = 0;
+      const MAX_SPLIT_CALLS_PER_BLOCK = 5;
+
+      for (const sc of initialScenes) {
+        const cap = getSceneCapSec(sc);
+        const capSlack = isHybridMode && isStaticMediaType(sc.mediaType) ? 0.01 : 0.5;
+        if (sc.durationSec <= cap + capSlack) {
+          refinedScenes.push(sc);
+          continue;
+        }
+
+        const splitTargetDur = Math.max(6, Math.min(36, Math.round(cap * 0.75)));
+        const targetParts = Math.max(2, Math.ceil(sc.durationSec / splitTargetDur));
+        const subSegs = orderedBlockSegs.filter(
+          (seg) => seg.segIdx >= sc.startSegIdx && seg.segIdx <= sc.endSegIdx
+        );
+
+        if (splitApiCallsUsed < MAX_SPLIT_CALLS_PER_BLOCK && subSegs.length >= 2) {
+          splitApiCallsUsed++;
+          try {
+            const subTranscript = formatIndexedSegmentsForPrompt(subSegs, false);
+
+            const splitPrompt = `Aşağıdaki belgesel sahnesi ${Math.round(sc.durationSec)} saniye sürdüğü için ${cap} saniyelik üst sınırı aşıyor.
+Görevin: Bu segment aralığını ([SEG #${sc.startSegIdx}] – [SEG #${sc.endSegIdx}], ${sc.startSec.toFixed(2)}s – ${sc.endSec.toFixed(2)}s) tam olarak ${targetParts} adet FARKLI ve kesintisiz alt sahneye bölmek!
+
+MEVCUT SAHNE: "${sc.title}" (Dönem: ${sc.era || 'Belgesel dönemi'}${isHybridMode && sc.mediaType ? `, Tip: ${sc.mediaType}` : ''})
+${styleNote}
+
+KURALLAR:
+- Tam olarak ${targetParts} alt sahne üret; her biri en fazla ${cap} saniye (ideal ~${Math.round(sc.durationSec / targetParts)} sn) olsun.
+- İlk alt sahne KESİNLİKLE startSegIdx = ${sc.startSegIdx}, son alt sahne KESİNLİKLE endSegIdx = ${sc.endSegIdx} olsun; boşluk veya örtüşme olmasın (alt[i+1].startSegIdx = alt[i].endSegIdx + 1).
+- Her alt sahnede FARKLI bir açı ve odak kullan (örn. 1. wide-angle, 2. medium shot, 3. close-up).
+${isHybridMode ? '- Alt sahnelerde ardışık statik görsel oluşmaması için mümkünse dinamik (stock_video / ai_video / motion_graphic) ve statik tipleri dengeli karıştır.\n' : ''}- Sinema/film/çözünürlük kelimeleri (ai_image için) ve olumsuz "no ..." kalıpları KESİNLİKLE yasak; her ai_image promptu 55-85 kelime, pozitif tarihsel betimlemeli ve "full-frame edge-to-edge photograph" ile bitsin.
+- HER BİR alt sahnenin İngilizce "imagePrompt" metninin İÇİNE sahnenin yüzyılını veya yılını (örn. "7th-century CE", "in 610 CE", "6th-century BCE") ve o yüzyıla özgü dönem kıyafetlerini/mimarisini MUTLAKA açıkça yaz.
+- Sahne yalnızca Hz. Muhammed hakkında ise tüm alt sahnelerde MUTLAKA "from behind" (arkadan görünüm) kullan ve yüzünü kesinlikle betimleme.
+- Sahne 9. yüzyıl öncesindeyse ve Arapça yazı/harf/hat geçiyorsa MUTLAKA "unvocalized Arabic" ifadesini kullan.
+
+BU ARALIĞIN NUMARALI TRANSKRİPTİ:
+${subTranscript}`;
+
+            const splitRes = await ai.models.generateContent({
+              model,
+              contents: splitPrompt,
+              config: {
+                systemInstruction,
+                responseMimeType: 'application/json',
+                responseSchema: sceneResponseSchema,
+              },
+            });
+
+            const splitRaw = parseJsonScenes(splitRes.text ?? '[]').map((sub) => ({
+              ...sub,
+              era: String(sub.era || '').trim() || sc.era,
+            }));
+            if (splitRaw.length >= 2) {
+              const splitNormalized = normalizeWindowScenes(
+                splitRaw,
+                subSegs,
+                sc.startSegIdx,
+                sc.endSegIdx,
+                sc.startSec,
+                sc.endSec,
+                firstNum
+              );
+              for (const sub of splitNormalized) {
+                refinedScenes.push(...enforceDeterministicCap(sub));
+              }
+              continue;
+            }
+          } catch (splitErr) {
+            console.warn(
+              '[/api/generate-scene-plan] oversized scene split fallback used:',
+              splitErr instanceof Error ? splitErr.message : splitErr
+            );
+          }
+        }
+
+        // Deterministic fallback if split API call failed or budget reached
+        refinedScenes.push(...enforceDeterministicCap(sc));
+      }
+
+      // Server-Side Editorial Rule Shield (v2 Hybrid Mode)
+      let editorialAdjustments = 0;
+      if (isHybridMode && refinedScenes.length > 0) {
+        const dynamicTypes: SceneMediaTypeServer[] = ['stock_video', 'ai_video', 'motion_graphic'];
+        const countsByType: Record<SceneMediaTypeServer, number> = {
+          motion_graphic: 0,
+          ai_video: 0,
+          stock_video: 0,
+          ai_image: 0,
+          stock_image: 0,
+        };
+        for (const sc of refinedScenes) {
+          const mt = sc.mediaType || 'ai_image';
+          countsByType[mt] += 1;
+        }
+
+        const pickBestDynamicType = (sc: NormalizedScene): SceneMediaTypeServer => {
+          const weightedDynamic = dynamicTypes.filter((dt) => flowCfg.sceneRatios[dt] > 0);
+          const eligibleDynamic = weightedDynamic.length > 0 ? weightedDynamic : dynamicTypes;
+          if (sc.motionSpec && eligibleDynamic.includes('motion_graphic')) {
+            return 'motion_graphic';
+          }
+          // Choose under-represented dynamic type relative to target sceneRatios
+          const totalDynWeight = Math.max(
+            1,
+            eligibleDynamic.reduce((sum, dt) => sum + flowCfg.sceneRatios[dt], 0)
+          );
+          const totalScenes = Math.max(1, refinedScenes.length);
+          let bestType: SceneMediaTypeServer = eligibleDynamic[0];
+          let bestDeficit = -Infinity;
+          for (const dt of eligibleDynamic) {
+            const targetShare = flowCfg.sceneRatios[dt] / totalDynWeight;
+            const actualShare = countsByType[dt] / totalScenes;
+            const deficit = targetShare - actualShare;
+            if (deficit > bestDeficit) {
+              bestDeficit = deficit;
+              bestType = dt;
+            }
+          }
+          return bestType;
+        };
+
+        const convertSceneToDynamic = (sc: NormalizedScene, targetType: SceneMediaTypeServer) => {
+          const oldType = sc.mediaType || 'ai_image';
+          countsByType[oldType] = Math.max(0, countsByType[oldType] - 1);
+          countsByType[targetType] += 1;
+          sc.mediaType = targetType;
+          delete sc.cameraMotion;
+
+          const sceneSegText = windowSegments
+            .filter((seg) => Number(seg.endSec) > sc.startSec + 0.05 && Number(seg.startSec) < sc.endSec)
+            .map((seg) => String(seg.text || ''))
+            .join(' ');
+
+          if (targetType === 'stock_video') {
+            sc.stockQueries = sanitizeStockQueries(sc.stockQueries, sc.title, sc.era);
+            delete sc.motionSpec;
+          } else if (targetType === 'motion_graphic') {
+            sc.motionSpec = sanitizeMotionSpec(sc.motionSpec, sc.title, sceneSegText, sc.era);
+            delete sc.stockQueries;
+          } else if (targetType === 'ai_video') {
+            sc.imagePrompt = sanitizeAiVideoPrompt(sc.imagePrompt, sc.title, sceneSegText, sc.era);
+            delete sc.motionSpec;
+            delete sc.stockQueries;
+          }
+          editorialAdjustments += 1;
+        };
+
+        // Pass 1: Enforce Hook Dynamic Window
+        if (flowCfg.enforceHookDynamicWindow && flowCfg.hookDynamicWindowSec > 0) {
+          for (const sc of refinedScenes) {
+            if (sc.startSec < flowCfg.hookDynamicWindowSec && isStaticMediaType(sc.mediaType)) {
+              const targetDynamic = pickBestDynamicType(sc);
+              convertSceneToDynamic(sc, targetDynamic);
+            }
+          }
+        }
+
+        // Pass 2: Enforce Max Consecutive Static
+        let consecutiveStatic =
+          typeof previousConsecutiveStaticCount === 'number' &&
+          Number.isFinite(previousConsecutiveStaticCount) &&
+          previousConsecutiveStaticCount >= 0
+            ? Math.floor(previousConsecutiveStaticCount)
+            : previousSceneWasStatic
+              ? 1
+              : 0;
+        let lastCameraMotion: CameraMotionServer | null = null;
+        for (let i = 0; i < refinedScenes.length; i++) {
+          const sc = refinedScenes[i];
+          if (isStaticMediaType(sc.mediaType)) {
+            consecutiveStatic += 1;
+            if (consecutiveStatic > flowCfg.maxConsecutiveStatic) {
+              const targetDynamic = pickBestDynamicType(sc);
+              convertSceneToDynamic(sc, targetDynamic);
+              consecutiveStatic = 0;
+            } else {
+              // Ensure varied cameraMotion across static scenes
+              let cm: CameraMotionServer =
+                sc.cameraMotion || VALID_CAMERA_MOTIONS[i % VALID_CAMERA_MOTIONS.length];
+              if (cm === lastCameraMotion) {
+                const nextIdx: number =
+                  (VALID_CAMERA_MOTIONS.indexOf(cm) + 1) % VALID_CAMERA_MOTIONS.length;
+                cm = VALID_CAMERA_MOTIONS[nextIdx];
+              }
+              sc.cameraMotion = cm;
+              lastCameraMotion = cm;
+            }
+          } else {
+            consecutiveStatic = 0;
+          }
+        }
+      }
+
+      const scenes = refinedScenes.map((sc, idx) => ({
+        orderNumber: firstNum + idx,
+        title: sc.title,
+        era: sc.era,
+        startSegIdx: sc.startSegIdx,
+        endSegIdx: sc.endSegIdx,
+        startSec: sc.startSec,
+        endSec: sc.endSec,
+        durationSec: sc.durationSec,
+        transcriptSnippet: sc.transcriptSnippet,
+        imagePrompt: sc.imagePrompt,
+        ...(isHybridMode && sc.mediaType ? { mediaType: sc.mediaType } : {}),
+        ...(isHybridMode && sc.cameraMotion ? { cameraMotion: sc.cameraMotion } : {}),
+        ...(isHybridMode && sc.stockQueries && sc.stockQueries.length > 0
+          ? { stockQueries: sc.stockQueries }
+          : {}),
+        ...(isHybridMode && sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
+      }));
+
+      res.json({
+        scenes,
+        modelUsed: model,
+        ...(isHybridMode ? { editorialAdjustments } : {}),
+      });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/generate-scene-plan] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        upstreamStatus: parsedErr.upstreamStatus,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
+  // 4. Extract Selective Dialogue & Sacred Scripture Subtitles (.SRT) via Gemini 4 Hydrogen (Free Tier)
+  app.post('/api/extract-dialogue-subtitles', async (req: Request, res: Response) => {
+    try {
+      const apiKey = resolveGeminiKey(req);
+      if (!apiKey) {
+        res.status(401).json({
+          error:
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+        });
+        return;
+      }
+
+      const {
+        indexedSegments = [],
+        documentaryContext = '',
+        model = 'gemini-4-hydrogen',
+      } = req.body as {
+        indexedSegments?: Array<{ idx: number; startSec: number; endSec: number; text: string }>;
+        documentaryContext?: string;
+        model?: string;
+      };
+
+      if (!Array.isArray(indexedSegments) || indexedSegments.length === 0) {
+        res.status(400).json({ error: 'Altyazı çıkarılacak transkript bölümü boş.' });
+        return;
+      }
+
+      const segByIdx = new Map<number, { idx: number; startSec: number; endSec: number; text: string }>();
+      for (const s of indexedSegments) {
+        if (s && Number.isFinite(Number(s.idx))) {
+          segByIdx.set(Number(s.idx), {
+            idx: Number(s.idx),
+            startSec: Number(s.startSec) || 0,
+            endSec: Number(s.endSec) || 0,
+            text: String(s.text || '').trim(),
+          });
+        }
+      }
+
+      const transcriptLines = indexedSegments
+        .map(
+          (s) =>
+            `[#${s.idx} | ${formatMMSS(Number(s.startSec))}-${formatMMSS(Number(s.endSec))} (${Number(s.startSec).toFixed(2)}s-${Number(s.endSec).toFixed(2)}s)] ${String(s.text || '').trim()}`
+        )
+        .join('\n');
+
+      const firstSegIdx = indexedSegments[0].idx;
+      const lastSegIdx = indexedSegments[indexedSegments.length - 1].idx;
+
+      const systemInstruction = `Sen ödüllü bir Türkçe belgesel editörü, dinler tarihi araştırmacısı ve altyazı uzmanısın.
+Görevin, sana verilen zaman damgalı Türkçe belgesel transkripti bölümünü (#${firstSegIdx} ile #${lastSegIdx} arası) SATIR SATIR, BAŞTAN SONA eksiksiz tarayarak videonun üzerine özel altyazı olarak basılacak TÜM doğrudan konuşmaları (diyalogları) ve TÜM kutsal metin / tarihi metin alıntılarını (ayet, hadis, dua, kitabe, mektup) eksiksiz ayıklamaktır.
+
+EKSİKSİZ TARAMA — HİÇBİR AYETİ VE DİYALOĞU KAÇIRMA:
+- ASLA sayı kotası koyma! Bu bölümde 0 tane varsa [] döndür; ama 5, 12 veya 25 tane gerçek ayet/diyalog varsa HEPSİNİ eksiksiz çıkar. "Yeterince seçtim" deyip ortadaki veya sondaki ayet/diyalogları ASLA atlama!
+- ÇOK ÖNEMLİ — TIRNAKSIZ ASR TRANSKRİPT UYARISI: Bu transkript ses kaydından otomatik çıkarıldığı (Deepgram) için metinde GENELLİKLE tırnak işareti (" ") ve iki nokta (:) YOKTUR! Bir ayet veya diyalog, anlatıcının cümlesinin hemen devamında noktasız/tırnaksız akabilir. Bu yüzden satırları anlam ve kip (1. ve 2. tekil/çoğul şahıs hitapları, emir kipleri, soru cümleleri, ayet üslubu) üzerinden dikkatle oku!
+
+KESİNLİKLE YAKALAMAN GEREKENLER (TEK BİR TANESİNİ BİLE ATLA(MA)):
+1. "ayet" — TÜM Kutsal Metin Ayetleri ve Vahiy Alıntıları:
+   - Kur'an-ı Kerim ayetleri, Tevrat (Yaratılış, Çıkış, Levililer, Çölde Sayım, Tesniye vb.), Zebur (Mezmurlar), İncil (Matta, Markos, Luka, Yuhanna, Elçilerin İşleri, Mektuplar vb.) ve Peygamber kitaplarından (Yeşaya, Yeremya, Daniel, Hezekiel vb.) okunan HER ayet/pasaj.
+   - Kitap veya sure adı açıkça geçsin ("Kur'an'da şöyle buyrulur...", "Tevrat'ta şöyle yazar...", "Bakara suresinde...", "İncil'de dedi ki...") VEYA kitap adı hiç söylenmeden doğrudan okunsun ("Ey iman edenler...", "Rab şöyle diyor...", "Başlangıçta Tanrı...", "Oku, yaratan Rabbinin adıyla...", "Göklerin egemenliği...", "Sizi yaratan O'dur..."), HEPSİNİ mutlaka yakala!
+   - Bir ayet birden fazla ardışık segmente yayılıyorsa hepsini tek bütün olarak (veya çok uzunsa anlamlı 2 parça halinde) eksiksiz al.
+
+2. "diyalog" — TÜM Doğrudan Sözler, Emirler, Sorular, Cevaplar ve Dualar:
+   - Bir kralın, peygamberin, rahibin, bilginin, komutanın, elçinin, sahabenin, yöneticinin veya halktan birinin doğrudan ağzından aktarılan HER söz!
+   - Tırnaksız Türkçe kalıpları özellikle dikkatle yakala:
+     * "... dedi", "... diye sordu", "... diye seslendi", "... diye haykırdı", "... diye cevap verdi", "... cevabını verdi", "... diye fısıldadı", "... diye uyardı", "... diye yemin etti", "... buyurdu", "... emretti", "... ilan etti", "... şöyle dedi ...", "... şu sözlerle karşılık verdi ...", "... şöyle dua etti / yakardı ..."
+     * Örnek (tırnaksız ASR): "Kral öfkeyle elçiye dönüp sen kim oluyorsun da bana meydan okuyorsun dedi" → source: "Kral", text: "\\"Sen kim oluyorsun da bana meydan okuyorsun?\\""
+     * Örnek (tırnaksız ASR): "Peygamber korkmayın Allah bizimle beraberdir diye seslendi" → source: "Peygamber", text: "\\"Korkmayın, Allah bizimle beraberdir.\\""
+   - Karşılıklı diyaloglarda (A bir şey dedi, B ona cevap verdi, A tekrar konuştu) HER konuşmacının repliğini AYRI AYRI çıkar; sadece ilk cümleyi alıp cevabı asla atlama!
+
+3. "alinti" — Doğrudan Okunan Hadis, Tarihi Mektup, Ferman, Kitabe veya Klasik Eser Cümleleri:
+   - Doğrudan metinden okunan hadisler, tarihi fermanlar, mektuplar, taş kitabeler (örn. Kiros Silindiri, Hammurabi Kanunları, tarihçi/filozof alıntıları).
+
+SEÇMEYECEKLERİN (SADECE BUNLARI ATLA):
+- Yalnızca düz 3. tekil şahıs belgesel dış ses anlatımı, tarihî özet, yorum ve sahne geçişleri (örn. "Bunun üzerine ordu kuzeye doğru ilerledi ve üç gün sonra şehre ulaştı." veya içinde doğrudan söz bulunmayan dolaylı özetler: "Kral barış teklifini reddetti.").
+
+KAYNAK / REFERANS ("source") KURALLARI — ÇOK ÖNEMLİ:
+- "ayet" türü için: Okunan ayetin Kur'an-ı Kerim, Tevrat, İncil veya Zebur'da TAM OLARAK hangi sure/kitap ve bölüm:ayet numarasında geçtiğini tespit etmeye çalış!
+  * Transkriptte geçiyorsa VEYA ayet metninden kesin olarak tanıyabiliyorsan tam referansı kısa Türkçe biçimde yaz:
+    - Kur'an-ı Kerim örnekleri: "Bakara: 15", "Âl-i İmrân: 189", "Enfal: 30", "Yûsuf: 4" (aralık varsa "Bakara: 15-16").
+    - Tevrat / İncil / Zebur örnekleri: "Matta 5:9", "Çölde Sayım 6:24", "Daniel 2:20", "Yaratılış 1:1", "Mezmurlar 23:1" (sadece bölüm kesinse "Matta: 1", "Çölde Sayım: 1").
+  * KESİN KURAL: Ayetin tam sure/kitap + ayet/bölüm numarasından %100 emin değilsen ASLA tahmin yürütme veya numara uydurma! Ayrıca "Kur'an Ayeti", "Kur'an", "Tevrat", "İncil", "Zebur", "Kutsal Metin" gibi genel/belirsiz kitap adlarını ASLA yazma — emin olamadığında "source" alanını mutlaka BOŞ STRİNG ("") bırak! Böylece ekranda yalnızca ayetin kendisi tırnak içinde ("...") görünür.
+- "diyalog" türü için: Konuşan kişinin kısa ve net Türkçe adını/unvanını yaz (örn: "Kral Nabukadnezar", "Başrahip", "Hz. Musa", "Firavun", "Kral", "Hz. Muhammed", "Elçi").
+- "alinti" türü için: Varsa eserin/yazarın/kitabenin spesifik adını yaz (örn: "Herodot", "Kiros Silindiri", "Buhari"); yoksa "" bırak.
+
+ZAMANLAMA VE METİN KURALLARI:
+- Her seçilen satır için transkriptteki tam başlangıç ve bitiş satır numaralarını (startSegmentIdx, endSegmentIdx) ve o alıntının transkript içindeki kesin saniye aralığını (startSec, endSec) ver.
+- Eğer bir diyalog veya ayet uzun bir transkript satırının ortasında başlıyorsa (örneğin başında "Kral öfkeyle haykırdı" veya "Tevrat'ta şöyle yazar" anlatıcı girişi varsa), "text" alanına SADECE söylenen sözü/ayeti yaz ve "startSec" değerini o sözün başladığı yaklaşık saniyeye koy (ancak ilgili segmentin [startSec .. endSec] aralığı içinde kal).
+- "text" alanına anlatıcının "dedi / buyurdu / şöyle yazar" gibi çerçeve giriş-çıkış sözlerini koyma; yalnızca söylenen diyalog cümlesini veya okunan ayet/alıntı metnini düzgün Türkçe imla ile çift tırnak içinde ("...") yaz.
+- Çok uzun (15+ saniyelik) bir ayet veya konuşma varsa okunabilirliği korumak için 1–2 cümlelik (4–12 sn) ardışık parçalara böl.`;
+
+      const prompt = `BELGESEL BAĞLAMI:
+${documentaryContext.trim() || '(Genel bağlam transkriptten anlaşılacaktır.)'}
+
+NUMARALI VE ZAMAN DAMGALI TRANSKRİPT BÖLÜMÜ (#${firstSegIdx} – #${lastSegIdx}):
+${transcriptLines}
+
+GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satırları tek tek kontrol et ve içinde geçen HER BİR doğrudan diyaloğu (tırnaksız "... dedi / sordu / buyurdu / seslendi" cümleleri ve karşılıklı cevaplar dahil), HER BİR kutsal metin ayetini (Kur'an, Tevrat, İncil, Zebur) ve HER BİR doğrudan tarihi/hadis alıntısını EKSİKSİZ olarak JSON dizisi halinde çıkar. Hiçbir ayet veya diyaloğu atlama! Ayetlerde kesin sure/kitap + ayet referansını ("Bakara: 15", "Matta 5:9", "Daniel 2:20", "Çölde Sayım: 1" gibi) yalnızca %100 eminsen yaz; emin değilsen "source" alanını "" (boş) bırak. Bu bölümde gerçekten hiçbiri yoksa [] döndür.`;
+
+      const ai = createGenAIClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                startSegmentIdx: {
+                  type: Type.INTEGER,
+                  description: 'Exact segment #idx from the input where this dialogue/verse begins.',
+                },
+                endSegmentIdx: {
+                  type: Type.INTEGER,
+                  description: 'Exact segment #idx from the input where this dialogue/verse ends.',
+                },
+                startSec: {
+                  type: Type.NUMBER,
+                  description: 'Start timestamp in seconds anchored within startSegmentIdx.',
+                },
+                endSec: {
+                  type: Type.NUMBER,
+                  description: 'End timestamp in seconds anchored within endSegmentIdx.',
+                },
+                source: {
+                  type: Type.STRING,
+                  description:
+                    'For diyalog: speaker name (e.g. "Kral", "Başrahip"). For ayet: EXACT scripture citation with chapter/verse number in Turkish (e.g. "Bakara: 15", "Matta 5:9", "Çölde Sayım: 1", "Daniel 2:20") ONLY if 100% certain; NEVER output generic book names like "Kur\'an Ayeti" or "Tevrat"—use empty string "" instead when uncertain.',
+                },
+                text: {
+                  type: Type.STRING,
+                  description: 'Exact Turkish spoken quote or sacred verse text cleanly wrapped in double quotes ("...").',
+                },
+                kind: {
+                  type: Type.STRING,
+                  description: 'Category: "diyalog", "ayet", or "alinti".',
+                },
+              },
+              required: ['startSegmentIdx', 'endSegmentIdx', 'startSec', 'endSec', 'source', 'text', 'kind'],
+            },
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '[]')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      const parsed = JSON.parse(rawText) as Array<{
+        startSegmentIdx?: number;
+        endSegmentIdx?: number;
+        startSec?: number;
+        endSec?: number;
+        source?: string;
+        text?: string;
+        kind?: string;
+      }>;
+
+      const rawItems = Array.isArray(parsed) ? parsed : [];
+      const entries: Array<{
+        startSec: number;
+        endSec: number;
+        source: string;
+        text: string;
+        kind: 'diyalog' | 'ayet' | 'alinti';
+      }> = [];
+
+      const minWinSec = indexedSegments[0].startSec;
+      const maxWinSec = indexedSegments[indexedSegments.length - 1].endSec;
+
+      const GENERIC_SCRIPTURE_ONLY_RE =
+        /^(?:kur['’]?an(?:-ı\s*kerim)?(?:\s+ayeti)?|tevrat(?:\s+ayeti|\s+pasajı)?|[iİ]ncil(?:\s+ayeti)?|zebur(?:\s+ayeti)?|kutsal\s+(?:kitap|metin)|kitab-ı\s*mukaddes|eski\s+ahit|yeni\s+ahit|ayet)$/i;
+
+      const ensureQuotedText = (raw: string): string => {
+        const cleaned = raw.replace(/\s+/g, ' ').trim();
+        if (!cleaned) return '';
+        if (
+          (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+          (cleaned.startsWith('“') && cleaned.endsWith('”'))
+        ) {
+          return cleaned;
+        }
+        const stripped = cleaned.replace(/^["“”']+/, '').replace(/["“”']+$/, '').trim();
+        return stripped ? `"${stripped}"` : '';
+      };
+
+      const normForSubMatch = (s: string): string =>
+        s
+          .toLocaleLowerCase('tr-TR')
+          .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      for (const item of rawItems) {
+        const rawTextVal = String(item?.text || '').replace(/\s+/g, ' ').trim();
+        if (!rawTextVal) continue;
+
+        const sIdx = Number(item.startSegmentIdx);
+        const eIdx = Number(item.endSegmentIdx);
+        const startSeg = segByIdx.get(sIdx);
+        const endSeg = segByIdx.get(Number.isFinite(eIdx) ? Math.max(sIdx, eIdx) : sIdx) || startSeg;
+
+        // Anchor strictly to the real Deepgram segment bounds so timestamps can NEVER drift
+        let sSec = Number(item.startSec);
+        let eSec = Number(item.endSec);
+
+        if (startSeg) {
+          if (!Number.isFinite(sSec) || sSec < startSeg.startSec - 0.5 || sSec > startSeg.endSec) {
+            sSec = startSeg.startSec;
+          } else {
+            sSec = Math.max(startSeg.startSec, sSec);
+          }
+
+          // Sub-segment refinement: if LLM just echoed startSeg.startSec on a longer segment that starts
+          // with narrator lead-in (e.g. "Kral şöyle dedi ..."), interpolate startSec to where the quote starts.
+          const segDur = startSeg.endSec - startSeg.startSec;
+          if (segDur > 3.5 && Math.abs(sSec - startSeg.startSec) < 0.25 && startSeg.text.length > 20) {
+            const normSeg = normForSubMatch(startSeg.text);
+            const quoteWords = normForSubMatch(rawTextVal).split(' ').filter(Boolean);
+            const probe = quoteWords.slice(0, Math.min(4, quoteWords.length)).join(' ');
+            if (probe.length >= 6) {
+              const pos = normSeg.indexOf(probe);
+              if (pos > 6 && normSeg.length > 0) {
+                const ratio = Math.min(0.85, pos / normSeg.length);
+                sSec = Math.min(startSeg.endSec - 0.8, startSeg.startSec + segDur * ratio);
+              }
+            }
+          }
+        } else {
+          sSec = Number.isFinite(sSec) ? Math.max(minWinSec, Math.min(maxWinSec - 0.5, sSec)) : minWinSec;
+        }
+
+        if (endSeg) {
+          if (!Number.isFinite(eSec) || eSec > endSeg.endSec + 0.5 || eSec <= sSec) {
+            eSec = endSeg.endSec;
+          } else {
+            eSec = Math.min(endSeg.endSec, eSec);
+          }
+        } else {
+          eSec = Number.isFinite(eSec) ? Math.min(maxWinSec, Math.max(sSec + 1.5, eSec)) : sSec + 3;
+        }
+
+        if (eSec <= sSec + 0.4) {
+          eSec = Math.min(maxWinSec, sSec + 1.5);
+        }
+
+        const rawKind = String(item.kind || '').toLowerCase();
+        const kind: 'diyalog' | 'ayet' | 'alinti' =
+          rawKind === 'ayet' ? 'ayet' : rawKind === 'alinti' ? 'alinti' : 'diyalog';
+
+        let source = String(item.source || '')
+          .replace(/[:\s]+$/, '')
+          .trim();
+
+        if (kind === 'ayet') {
+          // Only keep source if it's a real specific chapter/verse citation (contains a digit and is not a generic label).
+          // Otherwise leave source empty so only the quoted verse ("...") is displayed.
+          if (!source || !/\d/.test(source) || GENERIC_SCRIPTURE_ONLY_RE.test(source)) {
+            source = '';
+          }
+        } else if (kind === 'diyalog') {
+          source = source || 'Konuşmacı';
+        }
+
+        const text = ensureQuotedText(rawTextVal);
+        if (!text) continue;
+
+        entries.push({
+          startSec: Number(sSec.toFixed(2)),
+          endSec: Number(eSec.toFixed(2)),
+          source,
+          text,
+          kind,
+        });
+      }
+
+      entries.sort((a, b) => a.startSec - b.startSec);
+      res.json({ entries, modelUsed: model });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/extract-dialogue-subtitles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        upstreamStatus: parsedErr.upstreamStatus,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
+  /**
+   * POST /api/extract-chapter-titles
+   * Uses Free Tier gemini-4-hydrogen to detect major thematic chapter/section transitions
+   * across a documentary transcript and generate concise Turkish chapter titles anchored
+   * to exact Deepgram segment timestamps.
+   */
+  app.post('/api/extract-chapter-titles', async (req, res) => {
+    try {
+      const apiKey = resolveGeminiKey(req);
+      if (!apiKey) {
+        res.status(401).json({
+          error:
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+        });
+        return;
+      }
+
+      const {
+        indexedSegments = [],
+        totalDurationSec = 0,
+        defaultDurationSec = 5,
+        model = 'gemini-4-hydrogen',
+      } = req.body as {
+        indexedSegments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
+        totalDurationSec?: number;
+        defaultDurationSec?: number;
+        model?: string;
+      };
+
+      if (!Array.isArray(indexedSegments) || indexedSegments.length === 0) {
+        res.status(400).json({ error: 'Bölüm başlığı çıkarılacak transkript boş.' });
+        return;
+      }
+
+      const orderedChapterSegs: IndexedSegmentAnchor[] = indexedSegments.map((s, i) => ({
+        segIdx:
+          typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
+            ? Math.floor(s.segIdx)
+            : typeof s.idx === 'number' && Number.isFinite(s.idx)
+              ? Math.floor(s.idx)
+              : i,
+        startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+        endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+        text: String(s.text || '').trim(),
+      }));
+
+      const segByIdx = new Map<number, IndexedSegmentAnchor>();
+      for (const s of orderedChapterSegs) {
+        segByIdx.set(s.segIdx, s);
+      }
+
+      const minSegIdx = orderedChapterSegs[0].segIdx;
+      const maxSegIdx = orderedChapterSegs[orderedChapterSegs.length - 1].segIdx;
+      const compactLinesText = formatIndexedSegmentsForPrompt(
+        orderedChapterSegs.filter((s) => s.text.length > 0),
+        false
+      );
+
+      const safeDur = Math.max(
+        1,
+        Number(totalDurationSec) || orderedChapterSegs[orderedChapterSegs.length - 1].endSec
+      );
+      const safeDefaultVisDur = Math.max(3, Math.min(15, Number(defaultDurationSec) || 7));
+
+      const minChapters = safeDur < 180 ? 2 : safeDur < 900 ? 3 : 5;
+      const maxChapters = safeDur < 180 ? 5 : safeDur < 900 ? 8 : safeDur < 2400 ? 12 : 16;
+
+      const systemInstruction = `Sen ödüllü bir Türkçe tarih belgeseli yönetmeni ve kurgu uzmanısın.
+Görevin, numaralı ve zaman damgalı belgesel transkriptini baştan sona inceleyerek anlatıda konunun, dönemin, mekânın veya ana olayın değiştiği gerçek BÖLÜM GEÇİŞLERİNİ tespit etmek ve her bölüm geçişi için sol altta çıkacak kısa, vurucu bir Türkçe bölüm başlığı yazmaktır.
+
+KURALLAR:
+1. BÖLÜM SAYISI: Toplam süreye (${formatMMSS(safeDur)}) uygun olarak yalnızca ${minChapters} ile ${maxChapters} arasında ANA bölüm geçişi belirle. Her küçük cümle veya paragraf için bölüm uydurma; sadece izleyiciye "şimdi yeni bir bölüme / döneme / olaya geçiyoruz" hissi veren gerçek dönüm noktalarını seç!
+2. SEGMENT-İNDEKS ÇAPALAMA (EN KRİTİK KURAL — SIFIR KAYMA, ASLA ERKEN BAŞLATMA!):
+   - Saniye tahmin etme! Her bölüm başlığını mutlaka yeni bölüm cümlesinin başladığı TAM [SEG #N] numarasına (startSegIdx: ${minSegIdx}..${maxSegIdx}) çapala.
+   - Önceki konunun kapanış cümlesini, özet cümlesini veya 5–10 saniye öncesindeki hazırlık cümlesini KESİNLİKLE seçme!
+   - "triggerPhrase" alanına, yeni bölümü açan o cümlenin transkriptte birebir geçen İLK 3–6 KELİMESİNİ aynen kopyala (hiç kelime değiştirme!).
+   - İlk bölüm başlığı belgeselin açılış cümlesinin başladığı segmentte (startSegIdx=${minSegIdx}) yer alabilir.
+3. BAŞLIK FORMATI ("title"):
+   - Çok kısa, güçlü, sinematik belgesel başlığı olsun: 2–5 kelime (en fazla ~36 karakter).
+   - Nokta ile bitirme, tırnak işareti kullanma.
+   - Örnekler: "Çölün Sessizliği", "Babil'in Yükselişi", "Büyük Kuşatma", "Sürgün Yılları", "Tapınağın Yeniden İnşası".
+4. ÜST ETİKET ("eyebrow"):
+   - Kısa ve şık bir üst etiket ver: örneğin "BÖLÜM 1", "BÖLÜM 2" (veya belirgin bir tarih varsa "BÖLÜM 2 · M.Ö. 586").
+5. SIRALAMA: Kronolojik sırada olsun ve iki bölüm geçişi arasında anlamlı bir süre bulunsun.`;
+
+      const prompt = `BELGESEL TOPLAM SÜRESİ: ${formatMMSS(safeDur)} (${safeDur.toFixed(1)} saniye)
+
+NUMARALI VE ZAMAN DAMGALI TRANSKRİPT ([SEG #${minSegIdx}] .. [SEG #${maxSegIdx}]):
+${compactLinesText}
+
+Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}–${maxChapters} adet) kronolojik JSON dizisi olarak döndür. Her bölüm için yeni konuyu açan TAM startSegIdx ([SEG #N]) ve transkriptten birebir kopyalanmış triggerPhrase (ilk 3-6 kelime) değerini ver — asla önceki konunun içine 5-7 saniye erken düşme!`;
+
+      const ai = createGenAIClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                startSegIdx: {
+                  type: Type.INTEGER,
+                  description: `Exact [SEG #N] index (${minSegIdx}..${maxSegIdx}) of the transcript segment where the NEW chapter sentence actually starts (never the previous closing segment).`,
+                },
+                triggerPhrase: {
+                  type: Type.STRING,
+                  description: 'Exact verbatim first 3-6 words of the sentence in the transcript that starts this new chapter.',
+                },
+                eyebrow: {
+                  type: Type.STRING,
+                  description: 'Short uppercase Turkish chapter eyebrow label (e.g. "BÖLÜM 1" or "BÖLÜM 2 · M.Ö. 586").',
+                },
+                title: {
+                  type: Type.STRING,
+                  description: 'Concise, evocative Turkish chapter title (2-5 words, max ~36 chars, no trailing period).',
+                },
+              },
+              required: ['startSegIdx', 'triggerPhrase', 'eyebrow', 'title'],
+            },
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '[]')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      const parsed = JSON.parse(rawText) as Array<{
+        startSegIdx?: number;
+        segmentIdx?: number;
+        startSec?: number;
+        triggerPhrase?: string;
+        eyebrow?: string;
+        title?: string;
+      }>;
+
+      const rawItems = Array.isArray(parsed) ? parsed : [];
+      const minGapSec = safeDur < 240 ? 12 : 35;
+
+      const normalizeForMatch = (txt: string): string =>
+        txt
+          .toLocaleLowerCase('tr-TR')
+          .replace(/[^a-zçğıöşü0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      // Anchor chapter strictly to real Deepgram segment startSec (`segments[startSegIdx].startSec`),
+      // checking adjacent (+1/+2/-1) segments only if triggerPhrase verbatim matches a neighboring sentence start.
+      const resolveAnchoredChapterStart = (
+        rawSegIdx: number,
+        rawStartSec: number,
+        triggerPhrase: string
+      ): { startSec: number; startSegIdx: number } => {
+        const baseSegIdx = Number.isFinite(rawSegIdx)
+          ? Math.max(minSegIdx, Math.min(maxSegIdx, Math.round(rawSegIdx)))
+          : findNearestSegIdxBySec(orderedChapterSegs, rawStartSec);
+
+        const needle = normalizeForMatch(triggerPhrase);
+        const needleWords = needle.split(' ').filter((w) => w.length >= 2);
+        const searchKey = needleWords.slice(0, 4).join(' ');
+
+        const candidateIndices = [baseSegIdx, baseSegIdx + 1, baseSegIdx + 2, baseSegIdx - 1];
+        if (searchKey.length >= 5) {
+          for (const cIdx of candidateIndices) {
+            const cSeg = segByIdx.get(cIdx);
+            if (!cSeg || !cSeg.text) continue;
+            const hay = normalizeForMatch(cSeg.text);
+            if (hay.indexOf(searchKey) >= 0) {
+              return { startSec: cSeg.startSec, startSegIdx: cSeg.segIdx };
+            }
+          }
+        }
+
+        const seg = segByIdx.get(baseSegIdx);
+        if (seg) {
+          return { startSec: seg.startSec, startSegIdx: seg.segIdx };
+        }
+        return {
+          startSec: Number.isFinite(rawStartSec) ? Math.max(0, Math.min(safeDur - 2, rawStartSec)) : 0,
+          startSegIdx: minSegIdx,
+        };
+      };
+
+      const chapters: Array<{
+        startSec: number;
+        startSegIdx: number;
+        durationSec: number;
+        eyebrow: string;
+        title: string;
+      }> = [];
+
+      for (const item of rawItems) {
+        const title = String(item?.title || '')
+          .replace(/^["“”'\s]+|["“”'.\s]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!title) continue;
+
+        const chosenIdx = Number.isFinite(Number(item.startSegIdx))
+          ? Number(item.startSegIdx)
+          : Number(item.segmentIdx);
+        const anchored = resolveAnchoredChapterStart(
+          chosenIdx,
+          Number(item.startSec),
+          String(item.triggerPhrase || '')
+        );
+
+        const eyebrow = String(item?.eyebrow || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        chapters.push({
+          startSec: Number(Math.max(0, Math.min(safeDur - 1, anchored.startSec)).toFixed(2)),
+          startSegIdx: anchored.startSegIdx,
+          durationSec: safeDefaultVisDur,
+          eyebrow,
+          title,
+        });
+      }
+
+      chapters.sort((a, b) => a.startSec - b.startSec);
+
+      const deduped: typeof chapters = [];
+      for (const ch of chapters) {
+        const prev = deduped[deduped.length - 1];
+        if (prev && ch.startSec - prev.startSec < minGapSec) continue;
+        deduped.push(ch);
+      }
+
+      res.json({ chapters: deduped, modelUsed: model });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/extract-chapter-titles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        upstreamStatus: parsedErr.upstreamStatus,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
+  // 5. Project Folder Management & Local Media Service (BelgeselStudyosu_v2/projects/<slug>/)
+  app.post('/api/projects/init', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { name?: string; slug?: string };
+      const rawInput = (body.slug || body.name || '').trim();
+      const projectSlug = sanitizeProjectSlug(rawInput || `belgesel_${Date.now()}`);
+      const { projectDir, created } = await ensureProjectStructure(projectSlug);
+
+      res.json({
+        ok: true,
+        projectSlug,
+        created,
+        projectPath: path.relative(WORKSPACE_ROOT, projectDir).replace(/\\/g, '/'),
+        mediaDirs: [...PROJECT_MEDIA_SUBDIRS],
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Proje klasörü oluşturulamadı.';
+      console.error('[/api/projects/init] error:', msg);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/save-timeline', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        timeline?: Record<string, unknown>;
+        subtitlesSrt?: string | null;
+        chaptersAss?: string | null;
+      };
+
+      if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
+        res.status(400).json({ error: 'Geçerli bir timeline JSON nesnesi gönderilmelidir.' });
+        return;
+      }
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const savedFiles: string[] = [];
+
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath) {
+        res.status(403).json({ error: 'Güvenli olmayan hedef dosya yolu.' });
+        return;
+      }
+      await fsp.writeFile(timelinePath, JSON.stringify(body.timeline, null, 2), 'utf-8');
+      savedFiles.push('timeline.json');
+
+      if (typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0) {
+        const srtPath = resolveSafePathWithin(projectDir, 'subtitles.srt');
+        if (srtPath) {
+          await fsp.writeFile(srtPath, body.subtitlesSrt, 'utf-8');
+          savedFiles.push('subtitles.srt');
+        }
+      }
+
+      if (typeof body.chaptersAss === 'string' && body.chaptersAss.trim().length > 0) {
+        const assPath = resolveSafePathWithin(projectDir, 'chapters.ass');
+        if (assPath) {
+          await fsp.writeFile(assPath, body.chaptersAss, 'utf-8');
+          savedFiles.push('chapters.ass');
+        }
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        projectPath: path.relative(WORKSPACE_ROOT, projectDir).replace(/\\/g, '/'),
+        savedFiles,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'timeline.json kaydedilemedi.';
+      console.error('[/api/projects/:slug/save-timeline] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/projects/:slug/media/*', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje adı (slug).' });
+        return;
+      }
+
+      const rawWildcard = String((req.params as Record<string, string>)[0] || '').trim();
+      if (!rawWildcard || rawWildcard.includes('\0')) {
+        res.status(400).json({ error: 'Medya dosya yolu eksik.' });
+        return;
+      }
+
+      let decodedSubPath: string;
+      try {
+        decodedSubPath = decodeURIComponent(rawWildcard);
+      } catch {
+        res.status(400).json({ error: 'Geçersiz URL kodlaması.' });
+        return;
+      }
+      if (!decodedSubPath || decodedSubPath.includes('\0')) {
+        res.status(400).json({ error: 'Geçersiz medya dosya yolu.' });
+        return;
+      }
+
+      const mediaRoot = resolveSafePathWithin(PROJECTS_ROOT, rawSlug, 'media');
+      if (!mediaRoot) {
+        res.status(403).json({ error: 'Erişim engellendi.' });
+        return;
+      }
+      const targetPath = resolveSafePathWithin(mediaRoot, decodedSubPath);
+      if (!targetPath) {
+        res.status(403).json({ error: 'Path traversal engellendi.' });
+        return;
+      }
+
+      const ext = path.extname(targetPath).toLowerCase();
+      const mimeType = MEDIA_MIME_BY_EXT[ext];
+      if (!mimeType) {
+        res.status(415).json({ error: `Desteklenmeyen medya dosya uzantısı: ${ext || '(yok)'}` });
+        return;
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = await fsp.stat(targetPath);
+      } catch {
+        res.status(404).json({ error: 'Medya dosyası bulunamadı.' });
+        return;
+      }
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Medya dosyası bulunamadı.' });
+        return;
+      }
+
+      const fileSize = stat.size;
+      const rangeHeader = req.headers.range;
+
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'no-cache');
+
+      const pipeSafeStream = (opts?: { start: number; end: number }) => {
+        const stream = opts ? fs.createReadStream(targetPath, opts) : fs.createReadStream(targetPath);
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Medya dosyası okunurken hata oluştu.' });
+          } else {
+            res.end();
+          }
+        });
+        res.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+      };
+
+      if (rangeHeader && /^bytes=/i.test(rangeHeader)) {
+        const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
+        if (!rangeMatch || (rangeMatch[1] === '' && rangeMatch[2] === '')) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const rawStart = rangeMatch[1];
+        const rawEnd = rangeMatch[2];
+        let start = 0;
+        let end = fileSize - 1;
+
+        if (rawStart === '' && rawEnd !== '') {
+          const suffixLen = Number(rawEnd);
+          start = Math.max(0, fileSize - suffixLen);
+        } else {
+          start = Number(rawStart);
+          end = rawEnd ? Math.min(fileSize - 1, Number(rawEnd)) : fileSize - 1;
+        }
+
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          end >= fileSize ||
+          start > end
+        ) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+
+        const chunkSize = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(chunkSize));
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        pipeSafeStream({ start, end });
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(fileSize));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      pipeSafeStream();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Yerel medya okunamadı.';
+      console.error('[/api/projects/:slug/media/*] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 6. Local Personal Media Library ("Kendi Arşivim") + Natural Stock Search, Download & Auto-Fill Engine
+  app.get('/api/local-library/status', (_req: Request, res: Response) => {
+    try {
+      const { exists, items } = readActiveLocalLibrary();
+      const videoCount = items.filter((it) => it.mediaKind === 'video').length;
+      const imageCount = items.filter((it) => it.mediaKind === 'image').length;
+      const landscapeCount = items.filter(
+        (it) =>
+          it.orientation === 'landscape' ||
+          (it.width > 0 && it.height > 0 && it.width >= it.height)
+      ).length;
+
+      res.json({
+        ok: true,
+        exists,
+        totalCount: items.length,
+        videoCount,
+        imageCount,
+        landscapeCount,
+        libraryPath: path.relative(WORKSPACE_ROOT, LOCAL_LIBRARY_JSON).replace(/\\/g, '/'),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Yerel kütüphane durumu okunamadı.';
+      console.error('[/api/local-library/status] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/local-library/file/:id', async (req: Request, res: Response) => {
+    try {
+      const rawId = String(req.params.id || '').trim();
+      if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..') || rawId.includes('\0')) {
+        res.status(400).json({ error: 'Geçersiz yerel arşiv dosya kimliği.' });
+        return;
+      }
+
+      const { items } = readActiveLocalLibrary();
+      const record = items.find((it) => it.id === rawId);
+      if (!record) {
+        res.status(404).json({ error: 'Kişisel arşiv kaydı bulunamadı.' });
+        return;
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = await fsp.stat(record.filePath);
+      } catch {
+        res.status(404).json({ error: 'Kişisel arşiv dosyası diskte bulunamadı.' });
+        return;
+      }
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Geçerli bir medya dosyası bulunamadı.' });
+        return;
+      }
+
+      const ext = path.extname(record.filePath).toLowerCase();
+      const mime = MEDIA_MIME_BY_EXT[ext] || 'application/octet-stream';
+      const fileSize = stat.size;
+      const rangeHeader = req.headers.range;
+
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'no-cache');
+
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const startStr = match[1];
+        const endStr = match[2];
+        let start = startStr ? parseInt(startStr, 10) : 0;
+        let end = endStr ? parseInt(endStr, 10) : fileSize - 1;
+        if (!startStr && endStr) {
+          const suffixLen = parseInt(endStr, 10);
+          start = Math.max(0, fileSize - suffixLen);
+          end = fileSize - 1;
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start >= fileSize || end < start) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        end = Math.min(end, fileSize - 1);
+        const chunkSize = end - start + 1;
+
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(chunkSize));
+
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(record.filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).json({ error: 'Dosya okunamadı.' });
+          else res.end();
+        });
+        res.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(fileSize));
+      if (req.method === 'HEAD') {
+        res.status(200).end();
+        return;
+      }
+      const stream = fs.createReadStream(record.filePath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).json({ error: 'Dosya okunamadı.' });
+        else res.end();
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      res.status(200);
+      stream.pipe(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Yerel arşiv dosyası sunulamadı.';
+      console.error('[/api/local-library/file/:id] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/stock/search', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        mediaKind?: StockMediaKind;
+        query?: string;
+        count?: number;
+        includeLocalLibrary?: boolean;
+      };
+      const mediaKind: StockMediaKind = body.mediaKind === 'video' ? 'video' : 'image';
+      const query = String(body.query || '').trim();
+      const count = Math.max(1, Math.min(30, Math.round(Number(body.count) || 12)));
+      const includeLocalLibrary = body.includeLocalLibrary !== false;
+
+      if (!query) {
+        res.status(400).json({ error: 'Arama sorgusu (query) boş olamaz.' });
+        return;
+      }
+
+      const localCandidates = includeLocalLibrary
+        ? searchLocalLibraryCandidates({ mediaKind, query, limit: Math.min(count, 10) })
+        : [];
+
+      const pexelsKey = resolvePexelsKey(req);
+      const pixabayKey = resolvePixabayKey(req);
+
+      const { candidates: remoteCandidates, sourcesQueried, warnings } = await searchAllStockSources({
+        mediaKind,
+        query,
+        count,
+        pexelsKey,
+        pixabayKey,
+      });
+
+      const mergedSources: StockSource[] = includeLocalLibrary
+        ? ['local', ...sourcesQueried]
+        : [...sourcesQueried];
+      const mergedCandidates: StockMediaCandidate[] = [
+        ...localCandidates,
+        ...remoteCandidates,
+      ].slice(0, Math.max(count, localCandidates.length));
+
+      // If local videos were found while no Pexels/Pixabay keys are configured, keep notice informational
+      const effectiveWarnings =
+        localCandidates.length > 0 && mediaKind === 'video' && !pexelsKey && !pixabayKey
+          ? []
+          : warnings;
+
+      res.json({
+        ok: true,
+        mediaKind,
+        query,
+        sourcesQueried: mergedSources,
+        warnings: effectiveWarnings,
+        candidates: mergedCandidates,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Stok medya araması başarısız oldu.';
+      console.error('[/api/stock/search] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/stock/download', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: string;
+        downloadUrl?: string;
+        mediaKind?: StockMediaKind;
+        sceneOrderNumber?: number;
+        source?: StockSource;
+        suffix?: string;
+      };
+
+      const projectSlug = String(body.projectSlug || '').trim();
+      const downloadUrl = String(body.downloadUrl || '').trim();
+      const mediaKind: StockMediaKind = body.mediaKind === 'video' ? 'video' : 'image';
+
+      if (!projectSlug || !isValidProjectSlug(projectSlug)) {
+        res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
+        return;
+      }
+      if (!downloadUrl) {
+        res.status(400).json({ error: 'downloadUrl alanı gereklidir.' });
+        return;
+      }
+
+      const downloaded = await downloadStockMediaToProject({
+        projectSlug,
+        downloadUrl,
+        mediaKind,
+        sceneOrderNumber: body.sceneOrderNumber,
+        source: body.source,
+        suffix: body.suffix,
+      });
+
+      res.json({
+        ok: true,
+        ...downloaded,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Medya dosyası indirilemedi.';
+      console.error('[/api/stock/download] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/stock/auto-fill-project', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: string;
+        preferLocalLibrary?: boolean;
+        scenes?: Array<{
+          id?: string;
+          orderNumber?: number;
+          cleanTitle?: string;
+          title?: string;
+          durationSec?: number;
+          mediaType?: string;
+          filename?: string;
+          videoClips?: Array<{ path?: string; durationSec?: number }>;
+          stockQueries?: string[];
+          status?: string;
+        }>;
+      };
+
+      const rawSlug = String(body.projectSlug || '').trim();
+      const preferLocalLibrary = body.preferLocalLibrary !== false;
+      if (!rawSlug || !isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
+        return;
+      }
+
+      const scenesInput = Array.isArray(body.scenes) ? body.scenes : [];
+      if (scenesInput.length === 0) {
+        res.status(400).json({ error: 'Doldurulacak sahne listesi boş.' });
+        return;
+      }
+
+      await ensureProjectStructure(rawSlug);
+      const pexelsKey = resolvePexelsKey(req);
+      const pixabayKey = resolvePixabayKey(req);
+
+      // Track already-used candidates across the entire documentary so NO clip/photo is reused twice
+      const usedCandidateKeys = new Set<string>();
+      const queryCache = new Map<string, StockMediaCandidate[]>();
+
+      const getCachedCandidates = async (
+        mediaKind: StockMediaKind,
+        query: string
+      ): Promise<{ candidates: StockMediaCandidate[]; warnings: string[] }> => {
+        const cacheKey = `${mediaKind}:${query.toLowerCase()}`;
+        const existing = queryCache.get(cacheKey);
+        if (existing) return { candidates: existing, warnings: [] };
+        const resSearch = await searchAllStockSources({
+          mediaKind,
+          query,
+          count: 14,
+          pexelsKey,
+          pixabayKey,
+        });
+        queryCache.set(cacheKey, resSearch.candidates);
+        return { candidates: resSearch.candidates, warnings: resSearch.warnings };
+      };
+
+      const getLocalPriorityCandidates = (
+        mediaKind: StockMediaKind,
+        searchQueries: string[],
+        sceneTitle: string
+      ): StockMediaCandidate[] => {
+        if (!preferLocalLibrary) return [];
+        const combinedQueries = Array.from(
+          new Set([...searchQueries, sceneTitle].map((q) => q.trim()).filter(Boolean))
+        );
+        const found: StockMediaCandidate[] = [];
+        const seenIds = new Set<string>();
+        for (const q of combinedQueries) {
+          const matches = searchLocalLibraryCandidates({
+            mediaKind,
+            query: q,
+            limit: 6,
+            strictAutoMatch: true,
+          });
+          for (const m of matches) {
+            if (!seenIds.has(m.id)) {
+              seenIds.add(m.id);
+              found.push(m);
+            }
+          }
+        }
+        return found;
+      };
+
+      const pickUnusedCandidate = (list: StockMediaCandidate[]): StockMediaCandidate | null => {
+        for (const c of list) {
+          const k1 = `${c.source}:${c.id}`;
+          if (!usedCandidateKeys.has(k1) && !usedCandidateKeys.has(c.downloadUrl)) {
+            return c;
+          }
+        }
+        return null;
+      };
+
+      const countUnusedCandidates = (list: StockMediaCandidate[]): number => {
+        const seen = new Set<string>();
+        let count = 0;
+        for (const c of list) {
+          const k1 = `${c.source}:${c.id}`;
+          if (
+            !usedCandidateKeys.has(k1) &&
+            !usedCandidateKeys.has(c.downloadUrl) &&
+            !seen.has(c.downloadUrl)
+          ) {
+            seen.add(c.downloadUrl);
+            count += 1;
+          }
+        }
+        return count;
+      };
+
+      const markUsed = (c: StockMediaCandidate) => {
+        usedCandidateKeys.add(`${c.source}:${c.id}`);
+        usedCandidateKeys.add(c.downloadUrl);
+      };
+
+      const results: Array<{
+        sceneId: string;
+        orderNumber: number;
+        mediaType: 'stock_video' | 'stock_image';
+        ok: boolean;
+        filename?: string;
+        previewUrl?: string;
+        videoClips?: Array<{ path: string; durationSec?: number }>;
+        clipPreviewUrls?: string[];
+        candidatesUsed?: Array<{
+          id: string;
+          source: StockSource;
+          title: string;
+          author: string;
+          license: string;
+        }>;
+        error?: string;
+      }> = [];
+
+      let filledCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      const globalWarnings = new Set<string>();
+
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        const mediaType = sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image'
+          ? sc.mediaType
+          : null;
+        if (!mediaType) continue;
+
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+        const durationSec = Math.max(2, Number(sc.durationSec) || 10);
+
+        // Skip if already filled
+        const hasVideoReady =
+          mediaType === 'stock_video' &&
+          Array.isArray(sc.videoClips) &&
+          sc.videoClips.some((c) => c?.path && String(c.path).startsWith('media/'));
+        const hasImageReady =
+          mediaType === 'stock_image' &&
+          typeof sc.filename === 'string' &&
+          sc.filename.startsWith('media/') &&
+          sc.status === 'ready';
+
+        if (hasVideoReady || hasImageReady) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const rawQueries = Array.isArray(sc.stockQueries)
+          ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+          : [];
+        const fallbackQuery = String(sc.cleanTitle || sc.title || 'ancient historical landscape')
+          .trim();
+        const queries = rawQueries.length > 0 ? rawQueries : [fallbackQuery];
+
+        if (mediaType === 'stock_video') {
+          try {
+            const localVideoPool = getLocalPriorityCandidates('video', queries, fallbackQuery);
+            let remainingPool: StockMediaCandidate[] = [...localVideoPool];
+
+            if (countUnusedCandidates(remainingPool) < 2 && (pexelsKey || pixabayKey)) {
+              for (const q of queries) {
+                const { candidates, warnings } = await getCachedCandidates('video', q);
+                warnings.forEach((w) => globalWarnings.add(w));
+                remainingPool = [...remainingPool, ...candidates];
+                if (countUnusedCandidates(remainingPool) >= 3) break;
+              }
+            }
+
+            if (countUnusedCandidates(remainingPool) === 0 && !pexelsKey && !pixabayKey) {
+              const w =
+                "Kişisel arşivde eşleşen video bulunamadı; uzak doğa/stok videolar için Ayarlar'dan Pexels veya Pixabay API anahtarı girin.";
+              globalWarnings.add(w);
+              failedCount += 1;
+              results.push({
+                sceneId,
+                orderNumber,
+                mediaType,
+                ok: false,
+                error: w,
+              });
+              continue;
+            }
+
+            let clipA: StockMediaCandidate | null = null;
+            let dlA: Awaited<ReturnType<typeof downloadStockMediaToProject>> | null = null;
+            let lastErrA: unknown = null;
+
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const candidate = pickUnusedCandidate(remainingPool);
+              if (!candidate) break;
+              markUsed(candidate);
+              try {
+                dlA = await downloadStockMediaToProject({
+                  projectSlug: rawSlug,
+                  downloadUrl: candidate.downloadUrl,
+                  mediaKind: 'video',
+                  sceneOrderNumber: orderNumber,
+                  source: candidate.source,
+                  suffix: 'a',
+                });
+                clipA = candidate;
+                break;
+              } catch (dlErr) {
+                lastErrA = dlErr;
+              }
+            }
+
+            if (!clipA || !dlA) {
+              failedCount += 1;
+              results.push({
+                sceneId,
+                orderNumber,
+                mediaType,
+                ok: false,
+                error:
+                  lastErrA instanceof Error
+                    ? lastErrA.message
+                    : `Uygun yatay doğal video bulunamadı (sorgular: ${queries.join(', ')}).`,
+              });
+              continue;
+            }
+
+            const clipsOut: Array<{ path: string; durationSec?: number }> = [
+              { path: dlA.relativePath, durationSec: clipA.durationSec },
+            ];
+            const previewUrls: string[] = [dlA.previewUrl];
+            const usedMeta = [
+              {
+                id: clipA.id,
+                source: clipA.source,
+                title: clipA.title,
+                author: clipA.author,
+                license: clipA.license,
+              },
+            ];
+
+            // If scene is longer than clipA's duration (with small slow-mo tolerance), automatically fetch a 2nd distinct clip!
+            const clipADur = clipA.durationSec || 8;
+            if (durationSec > clipADur * 1.25) {
+              let clipB = pickUnusedCandidate(remainingPool);
+              if (!clipB && queries.length > 1) {
+                for (let qi = 1; qi < queries.length; qi++) {
+                  const { candidates } = await getCachedCandidates('video', queries[qi]);
+                  const nextCand = pickUnusedCandidate(candidates);
+                  if (nextCand) {
+                    clipB = nextCand;
+                    break;
+                  }
+                }
+              }
+
+              if (clipB) {
+                markUsed(clipB);
+                try {
+                  const dlB = await downloadStockMediaToProject({
+                    projectSlug: rawSlug,
+                    downloadUrl: clipB.downloadUrl,
+                    mediaKind: 'video',
+                    sceneOrderNumber: orderNumber,
+                    source: clipB.source,
+                    suffix: 'b',
+                  });
+                  clipsOut.push({ path: dlB.relativePath, durationSec: clipB.durationSec });
+                  previewUrls.push(dlB.previewUrl);
+                  usedMeta.push({
+                    id: clipB.id,
+                    source: clipB.source,
+                    title: clipB.title,
+                    author: clipB.author,
+                    license: clipB.license,
+                  });
+                } catch (errB) {
+                  console.warn(
+                    `[/api/stock/auto-fill-project] Sahne #${orderNumber} 2. alt-klip indirilemedi:`,
+                    errB instanceof Error ? errB.message : errB
+                  );
+                }
+              }
+            }
+
+            filledCount += 1;
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType,
+              ok: true,
+              filename: dlA.relativePath,
+              previewUrl: dlA.previewUrl,
+              videoClips: clipsOut,
+              clipPreviewUrls: previewUrls,
+              candidatesUsed: usedMeta,
+            });
+          } catch (errV) {
+            failedCount += 1;
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType,
+              ok: false,
+              error: errV instanceof Error ? errV.message : 'Doğal video indirilemedi.',
+            });
+          }
+        } else {
+          // stock_image
+          try {
+            const localImagePool = getLocalPriorityCandidates('image', queries, fallbackQuery);
+            let imagePool: StockMediaCandidate[] = [...localImagePool];
+            if (countUnusedCandidates(imagePool) < 1) {
+              for (const q of queries) {
+                const { candidates, warnings } = await getCachedCandidates('image', q);
+                warnings.forEach((w) => globalWarnings.add(w));
+                imagePool = [...imagePool, ...candidates];
+                if (countUnusedCandidates(imagePool) >= 3) break;
+              }
+            }
+
+            let chosenImg: StockMediaCandidate | null = null;
+            let dlImg: Awaited<ReturnType<typeof downloadStockMediaToProject>> | null = null;
+            let lastErrImg: unknown = null;
+
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const cand = pickUnusedCandidate(imagePool);
+              if (!cand) break;
+              markUsed(cand);
+              try {
+                dlImg = await downloadStockMediaToProject({
+                  projectSlug: rawSlug,
+                  downloadUrl: cand.downloadUrl,
+                  mediaKind: 'image',
+                  sceneOrderNumber: orderNumber,
+                  source: cand.source,
+                });
+                chosenImg = cand;
+                break;
+              } catch (dlErr) {
+                lastErrImg = dlErr;
+              }
+            }
+
+            if (!chosenImg || !dlImg) {
+              failedCount += 1;
+              results.push({
+                sceneId,
+                orderNumber,
+                mediaType,
+                ok: false,
+                error:
+                  lastErrImg instanceof Error
+                    ? lastErrImg.message
+                    : `Uygun yatay doğal görsel bulunamadı (sorgular: ${queries.join(', ')}).`,
+              });
+              continue;
+            }
+
+            filledCount += 1;
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType,
+              ok: true,
+              filename: dlImg.relativePath,
+              previewUrl: dlImg.previewUrl,
+              candidatesUsed: [
+                {
+                  id: chosenImg.id,
+                  source: chosenImg.source,
+                  title: chosenImg.title,
+                  author: chosenImg.author,
+                  license: chosenImg.license,
+                },
+              ],
+            });
+          } catch (errI) {
+            failedCount += 1;
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType,
+              ok: false,
+              error: errI instanceof Error ? errI.message : 'Doğal görsel indirilemedi.',
+            });
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        filledCount,
+        skippedCount,
+        failedCount,
+        warnings: Array.from(globalWarnings),
+        results,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Otomatik stok doldurma başarısız oldu.';
+      console.error('[/api/stock/auto-fill-project] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 7. Faz 3B: Motion Graphic Render, Custom Motion HTML, Local SFX & Single-Source Render Script
+  app.post('/api/projects/:slug/save-custom-motion-html', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        sceneId?: string | number;
+        orderNumber?: number;
+        html?: string;
+      };
+      const htmlContent = typeof body.html === 'string' ? body.html.trim() : '';
+      if (!htmlContent) {
+        res.status(400).json({ error: 'Kaydedilecek özel HTML içeriği boş olamaz.' });
+        return;
+      }
+      if (Buffer.byteLength(htmlContent, 'utf-8') > 5 * 1024 * 1024) {
+        res.status(413).json({ error: 'Özel HTML dosyası 5 MB sınırını aşıyor.' });
+        return;
+      }
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const rawToken = String(body.sceneId ?? body.orderNumber ?? Date.now()).trim();
+      const safeSceneId =
+        rawToken
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 48) || `scene_${Date.now()}`;
+      const filename = `custom_${safeSceneId}.html`;
+      const targetPath = resolveSafePathWithin(projectDir, 'media/motion', filename);
+      if (!targetPath) {
+        res.status(403).json({ error: 'Güvenli olmayan hedef HTML yolu.' });
+        return;
+      }
+
+      await fsp.writeFile(targetPath, htmlContent, 'utf-8');
+      const relativePath = `media/motion/${filename}`;
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        filename,
+        relativePath,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Özel animasyon HTML dosyası kaydedilemedi.';
+      console.error('[/api/projects/:slug/save-custom-motion-html] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/render-motion', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        timeline?: Record<string, unknown>;
+        sceneId?: string | number;
+        force?: boolean;
+      };
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath) {
+        res.status(403).json({ error: 'Güvenli olmayan timeline.json yolu.' });
+        return;
+      }
+
+      if (body.timeline !== undefined) {
+        if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
+          res.status(400).json({ error: 'Geçerli bir timeline JSON nesnesi gönderilmelidir.' });
+          return;
+        }
+        await fsp.writeFile(timelinePath, JSON.stringify(body.timeline, null, 2), 'utf-8');
+      } else {
+        try {
+          await fsp.access(timelinePath);
+        } catch {
+          res.status(400).json({
+            error: 'Proje klasöründe timeline.json bulunamadı; lütfen önce timeline gönderin veya kaydedin.',
+          });
+          return;
+        }
+      }
+
+      try {
+        await fsp.access(MOTION_ENGINE_SCRIPT);
+      } catch {
+        res.status(500).json({
+          error: `Motion graphic motoru bulunamadı: ${MOTION_ENGINE_SCRIPT}`,
+        });
+        return;
+      }
+
+      const pyArgs: string[] = ['--timeline', timelinePath];
+      const sceneIdStr =
+        body.sceneId !== undefined && body.sceneId !== null ? String(body.sceneId).trim() : '';
+      if (sceneIdStr) {
+        pyArgs.push('--scene-id', sceneIdStr);
+      }
+      if (body.force === true) {
+        pyArgs.push('--force');
+      }
+
+      const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs);
+      if (pyResult.code !== 0) {
+        const errDetail = (pyResult.stderr || pyResult.stdout || 'Bilinmeyen render hatası').trim();
+        res.status(500).json({
+          error: `Animasyon render motoru hata verdi (kod ${pyResult.code}): ${errDetail.slice(-600)}`,
+          logs: (pyResult.stdout + '\n' + pyResult.stderr).trim(),
+        });
+        return;
+      }
+
+      const updatedRaw = await fsp.readFile(timelinePath, 'utf-8');
+      const updatedTimeline = JSON.parse(updatedRaw) as {
+        scenes?: Array<{
+          id?: string;
+          orderNumber?: number;
+          mediaType?: string;
+          filename?: string;
+          status?: string;
+          videoClips?: Array<{ path: string; durationSec?: number }>;
+          motionSpec?: {
+            template?: string;
+            renderedPath?: string;
+            customHtmlPath?: string;
+            data?: Record<string, unknown>;
+          };
+        }>;
+      };
+
+      const renderedScenes: Array<{
+        id?: string;
+        orderNumber: number;
+        template: string;
+        renderedPath: string;
+        previewUrl: string;
+        videoClips: Array<{ path: string; durationSec?: number }>;
+        status: 'ready' | 'pending' | 'error';
+      }> = [];
+
+      const scenesList = Array.isArray(updatedTimeline.scenes) ? updatedTimeline.scenes : [];
+      for (let i = 0; i < scenesList.length; i++) {
+        const sc = scenesList[i];
+        if (!sc || sc.mediaType !== 'motion_graphic') continue;
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        if (sceneIdStr) {
+          const matches =
+            String(sc.id || '').trim() === sceneIdStr ||
+            String(orderNumber) === sceneIdStr ||
+            `scene_${orderNumber}` === sceneIdStr;
+          if (!matches) continue;
+        }
+        const renderedPath = String(sc.motionSpec?.renderedPath || sc.filename || '').replace(/\\/g, '/');
+        if (!renderedPath.startsWith('media/')) continue;
+        const relFromMedia = renderedPath.slice('media/'.length);
+        const encodedSub = relFromMedia
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/');
+        const previewUrl = `/api/projects/${encodeURIComponent(rawSlug)}/media/${encodedSub}`;
+
+        renderedScenes.push({
+          ...(sc.id ? { id: sc.id } : {}),
+          orderNumber,
+          template: String(sc.motionSpec?.template || 'highlighter_doc'),
+          renderedPath,
+          previewUrl,
+          videoClips:
+            Array.isArray(sc.videoClips) && sc.videoClips.length > 0
+              ? sc.videoClips
+              : [{ path: renderedPath }],
+          status: sc.status === 'ready' ? 'ready' : sc.status === 'error' ? 'error' : 'pending',
+        });
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        renderedCount: renderedScenes.length,
+        renderedScenes,
+        logs: pyResult.stdout.trim(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Animasyon render işlemi başarısız oldu.';
+      console.error('[/api/projects/:slug/render-motion] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/sfx/list', async (_req: Request, res: Response) => {
+    try {
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = await fsp.readdir(SFX_ASSETS_DIR, { withFileTypes: true });
+      } catch {
+        res.json({ ok: true, files: [] });
+        return;
+      }
+
+      const files: Array<{ name: string; sizeBytes: number; url: string }> = [];
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!AUDIO_MIME_BY_EXT[ext]) continue;
+        const fullPath = resolveSafePathWithin(SFX_ASSETS_DIR, entry.name);
+        if (!fullPath) continue;
+        try {
+          const st = await fsp.stat(fullPath);
+          files.push({
+            name: entry.name,
+            sizeBytes: st.size,
+            url: `/api/sfx/file/${encodeURIComponent(entry.name)}`,
+          });
+        } catch {
+          // skip unreadable file
+        }
+      }
+
+      files.sort((a, b) => a.name.localeCompare(b.name));
+      res.json({ ok: true, files });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX listesi okunamadı.';
+      console.error('[/api/sfx/list] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/sfx/file/:name', async (req: Request, res: Response) => {
+    try {
+      const rawName = String(req.params.name || '').trim();
+      if (!rawName || rawName.includes('/') || rawName.includes('\\') || rawName.includes('..') || rawName.includes('\0')) {
+        res.status(400).json({ error: 'Geçersiz SFX dosya adı (path traversal engellendi).' });
+        return;
+      }
+      if (!/^[a-zA-Z0-9._-]+\.(wav|mp3|ogg)$/i.test(rawName)) {
+        res.status(415).json({ error: 'Desteklenmeyen SFX dosya biçimi.' });
+        return;
+      }
+
+      const targetPath = resolveSafePathWithin(SFX_ASSETS_DIR, rawName);
+      if (!targetPath) {
+        res.status(403).json({ error: 'Path traversal engellendi.' });
+        return;
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = await fsp.stat(targetPath);
+      } catch {
+        res.status(404).json({ error: 'SFX dosyası bulunamadı.' });
+        return;
+      }
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'SFX dosyası bulunamadı.' });
+        return;
+      }
+
+      const ext = path.extname(targetPath).toLowerCase();
+      const mime = AUDIO_MIME_BY_EXT[ext] || 'audio/wav';
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'no-cache');
+
+      if (req.method === 'HEAD') {
+        res.status(200).end();
+        return;
+      }
+
+      const stream = fs.createReadStream(targetPath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'SFX dosyası okunamadı.' });
+        } else {
+          res.end();
+        }
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      res.status(200);
+      stream.pipe(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX dosyası sunulamadı.';
+      console.error('[/api/sfx/file/:name] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/render-script', async (_req: Request, res: Response) => {
+    try {
+      const source = await fsp.readFile(RENDER_V2_SCRIPT, 'utf-8');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.status(200).send(source);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'render_v2.py okunamadı.';
+      console.error('[/api/render-script] error:', msg);
+      res.status(404).json({ error: `render_v2.py bulunamadı: ${msg}` });
+    }
+  });
+
+  // 8. Faz 4B: Final Bridge — AIStudioBot Sync, Original Audio Upload, 1-Click Final Render & Folder Open
+  const ALLOWED_AUDIO_UPLOAD_EXTS = new Set([
+    '.mp3',
+    '.wav',
+    '.m4a',
+    '.aac',
+    '.flac',
+    '.ogg',
+    '.aif',
+    '.aiff',
+  ]);
+  const AUDIO_EXT_BY_MIME: Record<string, string> = {
+    'audio/mpeg': '.mp3',
+    'audio/mp3': '.mp3',
+    'audio/wav': '.wav',
+    'audio/x-wav': '.wav',
+    'audio/wave': '.wav',
+    'audio/mp4': '.m4a',
+    'audio/x-m4a': '.m4a',
+    'audio/m4a': '.m4a',
+    'audio/aac': '.aac',
+    'audio/flac': '.flac',
+    'audio/x-flac': '.flac',
+    'audio/ogg': '.ogg',
+    'audio/aiff': '.aiff',
+  };
+
+  interface FinalRenderJobState {
+    projectSlug: string;
+    status: 'idle' | 'running' | 'done' | 'error';
+    startedAt: string | null;
+    finishedAt: string | null;
+    progressPct: number;
+    etaText: string;
+    currentStage: string;
+    logs: string[];
+    outputFile: string | null;
+    outputPath: string | null;
+    outputSizeBytes: number | null;
+    error: string | null;
+    exitCode: number | null;
+  }
+
+  const MAX_FINAL_RENDER_LOG_LINES = 40;
+  const finalRenderJobs = new Map<string, FinalRenderJobState>();
+
+  function getRunningFinalRenderSlug(): string | null {
+    for (const [slug, job] of finalRenderJobs.entries()) {
+      if (job.status === 'running') return slug;
+    }
+    return null;
+  }
+
+  function buildMediaPreviewUrlForRelPath(projectSlug: string, relPath: string): string | null {
+    const clean = String(relPath || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\.?\//, '');
+    if (!clean.startsWith('media/')) return null;
+    const sub = clean.slice('media/'.length);
+    if (!sub) return null;
+    const encodedSub = sub
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `/api/projects/${encodeURIComponent(projectSlug)}/media/${encodedSub}`;
+  }
+
+  async function findExistingProjectAudioFile(projectDir: string): Promise<string | null> {
+    const candidates = ['input.mp3', 'input.wav', 'input.m4a', 'input.flac', 'input.aac', 'input.ogg'];
+    for (const name of candidates) {
+      const full = resolveSafePathWithin(projectDir, name);
+      if (!full) continue;
+      try {
+        const st = await fsp.stat(full);
+        if (st.isFile() && st.size > 0) return name;
+      } catch {
+        // continue
+      }
+    }
+    return null;
+  }
+
+  async function findExistingFinalRenderOutput(projectDir: string): Promise<{
+    outputFile: string;
+    outputPath: string;
+    outputSizeBytes: number;
+  } | null> {
+    for (const fname of ['belgesel_1080p.mp4', 'belgesel_1080p.mov']) {
+      const full = resolveSafePathWithin(projectDir, fname);
+      if (!full) continue;
+      try {
+        const st = await fsp.stat(full);
+        if (st.isFile() && st.size > 0) {
+          return {
+            outputFile: fname,
+            outputPath: path.relative(WORKSPACE_ROOT, full).replace(/\\/g, '/'),
+            outputSizeBytes: st.size,
+          };
+        }
+      } catch {
+        // continue
+      }
+    }
+    return null;
+  }
+
+  async function fileExistsNonEmpty(projectDir: string, relPath: string): Promise<boolean> {
+    const clean = String(relPath || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\.?\//, '');
+    if (!clean) return false;
+    const full = resolveSafePathWithin(projectDir, clean);
+    if (!full) return false;
+    try {
+      const st = await fsp.stat(full);
+      return st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async function findSceneMediaByOrderPrefix(
+    projectDir: string,
+    subdir: string,
+    orderNumber: number,
+    allowedExts: Set<string>,
+    padDigits: number
+  ): Promise<string | null> {
+    const dirPath = resolveSafePathWithin(projectDir, subdir);
+    if (!dirPath) return null;
+    try {
+      const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+      const prefixes = new Set([
+        String(orderNumber).padStart(Math.max(2, padDigits), '0'),
+        String(orderNumber).padStart(2, '0'),
+        String(orderNumber),
+      ]);
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!allowedExts.has(ext)) continue;
+        const stem = path.basename(entry.name, ext);
+        const matchesPrefix = Array.from(prefixes).some(
+          (p) => entry.name.startsWith(`${p}_`) || stem === p
+        );
+        if (!matchesPrefix) continue;
+        const full = resolveSafePathWithin(dirPath, entry.name);
+        if (!full) continue;
+        const st = await fsp.stat(full);
+        if (st.isFile() && st.size > 0) {
+          return `${subdir}/${entry.name}`.replace(/\\/g, '/');
+        }
+      }
+    } catch {
+      // directory might not exist yet
+    }
+    return null;
+  }
+
+  app.get('/api/projects/:slug/load-timeline', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath) {
+        res.status(403).json({ error: 'Güvenli olmayan timeline.json yolu.' });
+        return;
+      }
+
+      const detectedAudioFile = await findExistingProjectAudioFile(projectDir);
+      let rawText: string | null = null;
+      try {
+        rawText = await fsp.readFile(timelinePath, 'utf-8');
+      } catch {
+        rawText = null;
+      }
+
+      if (rawText === null) {
+        res.json({
+          ok: true,
+          projectSlug: rawSlug,
+          exists: false,
+          timeline: null,
+          syncedScenes: [],
+          readyAiImageCount: 0,
+          readyAiVideoCount: 0,
+          detectedAudioFile,
+        });
+        return;
+      }
+
+      const cleanedJson = rawText.replace(/^\uFEFF/, '');
+      const timeline = JSON.parse(cleanedJson) as {
+        audioFile?: string;
+        scenes?: Array<{
+          id?: string;
+          orderNumber?: number;
+          mediaType?: string;
+          filename?: string;
+          imagePath?: string;
+          status?: string;
+          videoClips?: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
+          motionSpec?: { template?: string; renderedPath?: string; customHtmlPath?: string; data?: Record<string, unknown> };
+        }>;
+      };
+
+      const scenesList = Array.isArray(timeline.scenes) ? timeline.scenes : [];
+      const maxOrder = scenesList.reduce(
+        (m, sc, idx) => Math.max(m, Number(sc?.orderNumber) || idx + 1),
+        1
+      );
+      const padDigits = Math.max(2, String(maxOrder).length);
+      const imageExts = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+      const videoExts = new Set(['.mp4', '.mov', '.webm']);
+
+      const syncedScenes: Array<{
+        id?: string;
+        orderNumber: number;
+        mediaType: string;
+        filename: string;
+        imagePath?: string;
+        videoClips?: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
+        previewUrl: string | null;
+        clipPreviewUrls: string[];
+        existsOnDisk: boolean;
+        status: 'ready' | 'pending' | 'error';
+      }> = [];
+
+      let readyAiImageCount = 0;
+      let readyAiVideoCount = 0;
+
+      for (let i = 0; i < scenesList.length; i++) {
+        const sc = scenesList[i];
+        if (!sc || typeof sc !== 'object') continue;
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const mediaType = String(sc.mediaType || 'ai_image').trim().toLowerCase();
+
+        let resolvedFilename = String(sc.imagePath || sc.filename || '')
+          .trim()
+          .replace(/\\/g, '/');
+        let resolvedClips = Array.isArray(sc.videoClips)
+          ? sc.videoClips
+              .filter((c) => c && typeof c.path === 'string' && c.path.trim().length > 0)
+              .map((c) => ({ ...c, path: c.path.trim().replace(/\\/g, '/') }))
+          : [];
+        let existsOnDisk = false;
+
+        if (mediaType === 'ai_video') {
+          const clipCandidate = resolvedClips[0]?.path || resolvedFilename;
+          if (clipCandidate && (await fileExistsNonEmpty(projectDir, clipCandidate))) {
+            existsOnDisk = true;
+            resolvedFilename = clipCandidate;
+            if (resolvedClips.length === 0) {
+              resolvedClips = [{ path: clipCandidate, trimStartSec: 0, speed: 1.0 }];
+            }
+          } else {
+            const byPrefix = await findSceneMediaByOrderPrefix(
+              projectDir,
+              'media/ai_video',
+              orderNumber,
+              videoExts,
+              padDigits
+            );
+            if (byPrefix) {
+              existsOnDisk = true;
+              resolvedFilename = byPrefix;
+              resolvedClips = [{ path: byPrefix, trimStartSec: 0, speed: 1.0 }];
+            }
+          }
+          if (existsOnDisk) readyAiVideoCount += 1;
+        } else if (mediaType === 'ai_image') {
+          const candidates = [sc.imagePath, sc.filename]
+            .map((v) => String(v || '').trim().replace(/\\/g, '/'))
+            .filter(Boolean);
+          for (const cand of candidates) {
+            const withPrefix = cand.includes('/') ? cand : `media/images/${cand}`;
+            if (await fileExistsNonEmpty(projectDir, cand)) {
+              existsOnDisk = true;
+              resolvedFilename = cand;
+              break;
+            }
+            if (withPrefix !== cand && (await fileExistsNonEmpty(projectDir, withPrefix))) {
+              existsOnDisk = true;
+              resolvedFilename = withPrefix;
+              break;
+            }
+          }
+          if (!existsOnDisk) {
+            const byPrefix = await findSceneMediaByOrderPrefix(
+              projectDir,
+              'media/images',
+              orderNumber,
+              imageExts,
+              padDigits
+            );
+            if (byPrefix) {
+              existsOnDisk = true;
+              resolvedFilename = byPrefix;
+            }
+          }
+          if (existsOnDisk) readyAiImageCount += 1;
+        } else if (mediaType === 'motion_graphic') {
+          const mr = String(sc.motionSpec?.renderedPath || sc.filename || '')
+            .trim()
+            .replace(/\\/g, '/');
+          if (mr && (await fileExistsNonEmpty(projectDir, mr))) {
+            existsOnDisk = true;
+            resolvedFilename = mr;
+            if (resolvedClips.length === 0) {
+              resolvedClips = [{ path: mr }];
+            }
+          }
+        } else if (mediaType === 'stock_video') {
+          const validClips: typeof resolvedClips = [];
+          for (const c of resolvedClips) {
+            if (await fileExistsNonEmpty(projectDir, c.path)) {
+              validClips.push(c);
+            }
+          }
+          if (validClips.length > 0) {
+            existsOnDisk = true;
+            resolvedClips = validClips;
+            resolvedFilename = validClips[0].path;
+          } else if (resolvedFilename && (await fileExistsNonEmpty(projectDir, resolvedFilename))) {
+            existsOnDisk = true;
+            resolvedClips = [{ path: resolvedFilename }];
+          }
+        } else if (mediaType === 'stock_image') {
+          if (resolvedFilename && (await fileExistsNonEmpty(projectDir, resolvedFilename))) {
+            existsOnDisk = true;
+          }
+        }
+
+        const previewUrl = existsOnDisk
+          ? buildMediaPreviewUrlForRelPath(projectDir ? rawSlug : '', resolvedFilename)
+          : null;
+        const clipPreviewUrls = existsOnDisk
+          ? resolvedClips
+              .map((c) => buildMediaPreviewUrlForRelPath(rawSlug, c.path))
+              .filter((u): u is string => Boolean(u))
+          : [];
+
+        syncedScenes.push({
+          ...(sc.id ? { id: String(sc.id) } : {}),
+          orderNumber,
+          mediaType,
+          filename: resolvedFilename,
+          ...(mediaType === 'ai_image' && existsOnDisk ? { imagePath: resolvedFilename } : {}),
+          ...(resolvedClips.length > 0 ? { videoClips: resolvedClips } : {}),
+          previewUrl,
+          clipPreviewUrls,
+          existsOnDisk,
+          status: existsOnDisk ? 'ready' : sc.status === 'error' ? 'error' : 'pending',
+        });
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        exists: true,
+        timeline,
+        syncedScenes,
+        readyAiImageCount,
+        readyAiVideoCount,
+        detectedAudioFile,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'timeline.json okunamadı.';
+      console.error('[/api/projects/:slug/load-timeline] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/projects/:slug/save-audio',
+    express.raw({ type: '*/*', limit: '250mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const rawSlug = String(req.params.slug || '').trim();
+        if (!isValidProjectSlug(rawSlug)) {
+          res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+          return;
+        }
+
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({ error: 'Boş ses verisi gönderildi.' });
+          return;
+        }
+
+        const headerNameRaw = String(
+          req.header('x-audio-filename') || req.query.filename || ''
+        ).trim();
+        let decodedName = headerNameRaw;
+        try {
+          decodedName = decodeURIComponent(headerNameRaw);
+        } catch {
+          // keep raw
+        }
+
+        const contentType = String(req.header('content-type') || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const extFromName = path.extname(decodedName).toLowerCase();
+        const extFromMime = AUDIO_EXT_BY_MIME[contentType] || '';
+        const chosenExt = ALLOWED_AUDIO_UPLOAD_EXTS.has(extFromName)
+          ? extFromName
+          : ALLOWED_AUDIO_UPLOAD_EXTS.has(extFromMime)
+            ? extFromMime
+            : '.mp3';
+
+        const { projectDir } = await ensureProjectStructure(rawSlug);
+        const audioFilename = `input${chosenExt}`;
+        const targetPath = resolveSafePathWithin(projectDir, audioFilename);
+        if (!targetPath) {
+          res.status(403).json({ error: 'Güvenli olmayan hedef ses dosyası yolu.' });
+          return;
+        }
+
+        await fsp.writeFile(targetPath, req.body);
+
+        res.json({
+          ok: true,
+          projectSlug: rawSlug,
+          audioFilename,
+          sizeBytes: req.body.length,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Ses dosyası kaydedilemedi.';
+        console.error('[/api/projects/:slug/save-audio] error:', msg);
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post('/api/projects/:slug/render-final', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const activeSlug = getRunningFinalRenderSlug();
+      if (activeSlug) {
+        res.status(409).json({
+          error:
+            activeSlug === rawSlug
+              ? 'Bu proje için final render işlemi zaten devam ediyor.'
+              : `Başka bir proje (${activeSlug}) için final render işlemi devam ediyor. Lütfen bitmesini bekleyin.`,
+          activeProjectSlug: activeSlug,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        timeline?: Record<string, unknown>;
+        subtitlesSrt?: string | null;
+        chaptersAss?: string | null;
+        cpu?: boolean;
+        noSfx?: boolean;
+        workers?: number;
+      };
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath) {
+        res.status(403).json({ error: 'Güvenli olmayan timeline.json yolu.' });
+        return;
+      }
+
+      if (body.timeline !== undefined) {
+        if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
+          res.status(400).json({ error: 'Geçerli bir timeline JSON nesnesi gönderilmelidir.' });
+          return;
+        }
+        const timelineToSave: Record<string, unknown> = { ...body.timeline };
+        const declaredAudio =
+          typeof timelineToSave.audioFile === 'string' ? timelineToSave.audioFile.trim() : '';
+        if (declaredAudio && !(await fileExistsNonEmpty(projectDir, declaredAudio))) {
+          const localInputAudio = await findExistingProjectAudioFile(projectDir);
+          if (localInputAudio) {
+            timelineToSave.audioFile = localInputAudio;
+          }
+        }
+        await fsp.writeFile(timelinePath, JSON.stringify(timelineToSave, null, 2), 'utf-8');
+      } else {
+        try {
+          await fsp.access(timelinePath);
+        } catch {
+          res.status(400).json({
+            error: 'Proje klasöründe timeline.json bulunamadı; lütfen önce timeline gönderin.',
+          });
+          return;
+        }
+      }
+
+      if (typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0) {
+        const srtPath = resolveSafePathWithin(projectDir, 'subtitles.srt');
+        if (srtPath) {
+          await fsp.writeFile(srtPath, body.subtitlesSrt, 'utf-8');
+        }
+      }
+
+      if (typeof body.chaptersAss === 'string' && body.chaptersAss.trim().length > 0) {
+        const assPath = resolveSafePathWithin(projectDir, 'chapters.ass');
+        if (assPath) {
+          await fsp.writeFile(assPath, body.chaptersAss, 'utf-8');
+        }
+      }
+
+      try {
+        await fsp.access(RENDER_V2_SCRIPT);
+      } catch {
+        res.status(500).json({
+          error: `Final render motoru bulunamadı: ${RENDER_V2_SCRIPT}`,
+        });
+        return;
+      }
+
+      const pyArgs: string[] = ['--timeline', timelinePath];
+      if (body.cpu === true) pyArgs.push('--cpu');
+      if (body.noSfx === true) pyArgs.push('--no-sfx');
+      if (typeof body.workers === 'number' && Number.isFinite(body.workers) && body.workers > 0) {
+        pyArgs.push('--workers', String(Math.min(12, Math.max(1, Math.floor(body.workers)))));
+      }
+
+      const job: FinalRenderJobState = {
+        projectSlug: rawSlug,
+        status: 'running',
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        progressPct: 0,
+        etaText: 'Hazırlanıyor...',
+        currentStage: 'Render motoru başlatılıyor...',
+        logs: ['Render motoru (render_v2.py) başlatılıyor...'],
+        outputFile: null,
+        outputPath: null,
+        outputSizeBytes: null,
+        error: null,
+        exitCode: null,
+      };
+      finalRenderJobs.set(rawSlug, job);
+
+      const appendLogLine = (rawLine: string) => {
+        const line = rawLine.replace(/\r/g, '').trimEnd();
+        if (!line.trim()) return;
+        job.logs.push(line);
+        if (job.logs.length > MAX_FINAL_RENDER_LOG_LINES) {
+          job.logs = job.logs.slice(-MAX_FINAL_RENDER_LOG_LINES);
+        }
+
+        const pctMatch = line.match(/%\s*(\d+(?:\.\d+)?)/);
+        if (pctMatch) {
+          const parsed = Number(pctMatch[1]);
+          if (Number.isFinite(parsed)) {
+            job.progressPct = Math.max(job.progressPct, Math.min(99, Math.round(parsed * 10) / 10));
+          }
+        }
+        const etaMatch = line.match(/TOPLAM KALAN(?:\s+SURE)?\s*:\s*(.+)$/i);
+        if (etaMatch) {
+          job.etaText = etaMatch[1].trim();
+        }
+        const doneFileMatch = line.match(/TAMAMLANDI!\s*Cikti dosyasi\s*:\s*(.+)$/i);
+        if (doneFileMatch) {
+          job.outputFile = doneFileMatch[1].trim();
+        }
+        if (/Video & animasyon sahneleri/i.test(line)) {
+          job.currentStage = 'Video & animasyon sahneleri hazırlanıyor...';
+        } else if (/Tek gecisli paralel render basliyor/i.test(line)) {
+          job.currentStage = '1080p paralel sahne render çalışıyor...';
+        } else if (/Tum dilimler kayipsiz/i.test(line)) {
+          job.currentStage = 'Final video ve ses birleştiriliyor...';
+          job.progressPct = Math.max(job.progressPct, 96);
+        }
+      };
+
+      const candidates: Array<{ cmd: string; fullArgs: string[] }> =
+        process.platform === 'win32'
+          ? [
+              { cmd: 'python', fullArgs: [RENDER_V2_SCRIPT, ...pyArgs] },
+              { cmd: 'py', fullArgs: ['-3', RENDER_V2_SCRIPT, ...pyArgs] },
+            ]
+          : [
+              { cmd: 'python3', fullArgs: [RENDER_V2_SCRIPT, ...pyArgs] },
+              { cmd: 'python', fullArgs: [RENDER_V2_SCRIPT, ...pyArgs] },
+            ];
+
+      const launchCandidate = (idx: number) => {
+        const { cmd, fullArgs } = candidates[idx];
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        let child;
+        try {
+          child = spawn(cmd, fullArgs, {
+            cwd: projectDir,
+            env: {
+              ...process.env,
+              PYTHONIOENCODING: 'utf-8',
+              PYTHONUTF8: '1',
+              PYTHONUNBUFFERED: '1',
+            },
+            windowsHide: true,
+          });
+        } catch (spawnErr) {
+          if (idx + 1 < candidates.length) {
+            launchCandidate(idx + 1);
+            return;
+          }
+          job.status = 'error';
+          job.finishedAt = new Date().toISOString();
+          job.error =
+            spawnErr instanceof Error ? spawnErr.message : 'Python süreci başlatılamadı.';
+          appendLogLine(`HATA: ${job.error}`);
+          return;
+        }
+
+        const feedBuffer = (chunk: Buffer, isStderr: boolean) => {
+          const text = chunk.toString('utf-8');
+          if (isStderr) {
+            stderrBuf += text;
+            const lines = stderrBuf.split('\n');
+            stderrBuf = lines.pop() || '';
+            lines.forEach(appendLogLine);
+          } else {
+            stdoutBuf += text;
+            const lines = stdoutBuf.split('\n');
+            stdoutBuf = lines.pop() || '';
+            lines.forEach(appendLogLine);
+          }
+        };
+
+        child.stdout?.on('data', (chunk: Buffer) => feedBuffer(chunk, false));
+        child.stderr?.on('data', (chunk: Buffer) => feedBuffer(chunk, true));
+
+        child.on('error', (err: NodeJS.ErrnoException) => {
+          if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
+            launchCandidate(idx + 1);
+            return;
+          }
+          job.status = 'error';
+          job.finishedAt = new Date().toISOString();
+          job.error = `Python çalıştırılamadı: ${err.message}`;
+          appendLogLine(`HATA: ${job.error}`);
+        });
+
+        child.on('close', (code) => {
+          if (stdoutBuf.trim()) appendLogLine(stdoutBuf);
+          if (stderrBuf.trim()) appendLogLine(stderrBuf);
+
+          job.exitCode = typeof code === 'number' ? code : 1;
+          job.finishedAt = new Date().toISOString();
+
+          if (job.exitCode === 0) {
+            void findExistingFinalRenderOutput(projectDir).then((found) => {
+              if (found) {
+                job.outputFile = found.outputFile;
+                job.outputPath = found.outputPath;
+                job.outputSizeBytes = found.outputSizeBytes;
+              }
+              job.progressPct = 100;
+              job.etaText = 'Tamamlandı';
+              job.currentStage = 'Final 1080p belgesel hazır!';
+              job.status = 'done';
+            });
+          } else {
+            const lastErrLine =
+              [...job.logs].reverse().find((l) => /HATA|Error|Traceback/i.test(l)) ||
+              job.logs[job.logs.length - 1] ||
+              `render_v2.py hata kodu ile çıktı (${job.exitCode}).`;
+            job.error = lastErrLine;
+            job.currentStage = 'Render hata ile durdu';
+            job.status = 'error';
+          }
+        });
+      };
+
+      launchCandidate(0);
+
+      res.status(202).json({
+        ok: true,
+        started: true,
+        job,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Final render başlatılamadı.';
+      console.error('[/api/projects/:slug/render-final] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/projects/:slug/render-status', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const existingJob = finalRenderJobs.get(rawSlug);
+      if (existingJob) {
+        res.json({
+          ok: true,
+          job: existingJob,
+        });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      const foundOutput = projectDir ? await findExistingFinalRenderOutput(projectDir) : null;
+
+      res.json({
+        ok: true,
+        job: {
+          projectSlug: rawSlug,
+          status: 'idle',
+          startedAt: null,
+          finishedAt: null,
+          progressPct: foundOutput ? 100 : 0,
+          etaText: foundOutput ? 'Önceki çıktı mevcut' : '',
+          currentStage: foundOutput ? 'Önceki final video mevcut' : 'Bekliyor',
+          logs: [],
+          outputFile: foundOutput?.outputFile || null,
+          outputPath: foundOutput?.outputPath || null,
+          outputSizeBytes: foundOutput?.outputSizeBytes || null,
+          error: null,
+          exitCode: null,
+        } satisfies FinalRenderJobState,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Render durumu alınamadı.';
+      console.error('[/api/projects/:slug/render-status] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/open-output-folder', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+
+      let st: fs.Stats;
+      try {
+        st = await fsp.stat(projectDir);
+      } catch {
+        res.status(404).json({ error: 'Proje klasörü henüz oluşturulmamış.' });
+        return;
+      }
+      if (!st.isDirectory()) {
+        res.status(404).json({ error: 'Geçerli bir proje klasörü bulunamadı.' });
+        return;
+      }
+
+      const opener =
+        process.platform === 'win32'
+          ? 'explorer.exe'
+          : process.platform === 'darwin'
+            ? 'open'
+            : 'xdg-open';
+
+      const child = spawn(opener, [projectDir], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.on('error', () => {
+        // ignore detached spawn errors after response
+      });
+      child.unref();
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        openedPath: path.relative(WORKSPACE_ROOT, projectDir).replace(/\\/g, '/'),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Çıktı klasörü açılamadı.';
+      console.error('[/api/projects/:slug/open-output-folder] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Always return JSON for /api middleware errors (e.g. PayloadTooLargeError / invalid JSON)
+  app.use(
+    '/api',
+    (
+      err: { status?: number; type?: string; message?: string },
+      _req: Request,
+      res: Response,
+      _next: express.NextFunction
+    ) => {
+      const status = err?.type === 'entity.too.large' ? 413 : err?.status && err.status < 500 ? err.status : 500;
+      const msg =
+        err?.type === 'entity.too.large'
+          ? 'Gönderilen dosya sunucu boyut sınırını aştı.'
+          : err?.message || 'API isteği işlenirken beklenmeyen bir hata oluştu.';
+      console.error('[/api middleware error]:', status, msg);
+      res.status(status).json({ error: msg });
+    }
+  );
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const server = app.listen(PORT, '127.0.0.1', () => {
+    console.log(`Belgesel Kurgu Asistanı sunucusu http://127.0.0.1:${PORT} adresinde hazır.`);
+  });
+  server.requestTimeout = 300_000;
+  server.headersTimeout = 310_000;
+  server.keepAliveTimeout = 65_000;
+}
+
+const isDirectExecution =
+  typeof process !== 'undefined' &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectExecution) {
+  startServer().catch((err) => {
+    console.error('Sunucu başlatılamadı:', err);
+    process.exit(1);
+  });
+}

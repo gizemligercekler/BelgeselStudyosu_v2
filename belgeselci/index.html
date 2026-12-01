@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="tr" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      window.addEventListener(
+        'error',
+        function (event) {
+          var src = (event && event.filename) || '';
+          var msg = (event && event.message) || '';
+          if (
+            (src.indexOf('chrome-extension://') === 0 ||
+              src.indexOf('moz-extension://') === 0) &&
+            msg.indexOf('Cannot set property fetch') !== -1
+          ) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+    </script>
+    <title>Belgesel Kurgu Asistanı — Otomatik Transkript &amp; 1080p Kurgu</title>
+    <meta
+      name="description"
+      content="Belgesel sesinizi ve sıralı görsellerinizi otomatik transkriptle eşleştirin, sabit hızlı Ken Burns ve 1 saniyelik dissolve ile önizleyin, Filmora'ya hazır 1080p paketini indirin."
+    />
+    <meta
+      property="og:title"
+      content="Belgesel Kurgu Asistanı — Otomatik Transkript & 1080p Kurgu"
+    />
+    <meta
+      property="og:description"
+      content="Belgesel sesinizi ve sıralı görsellerinizi otomatik transkriptle eşleştirin, sabit hızlı Ken Burns ve 1 saniyelik dissolve ile önizleyin, Filmora'ya hazır 1080p paketini indirin."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#0B0F17] text-[#E6EAF2] antialiased selection:bg-[#D99B26]/30 selection:text-[#F8E2B0]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,35 @@
+# Secrets & API Keys
+**/.env
+**/.env.*
+!**/.env.example
+**/api_keys.txt
+api_keys.txt
+
+# Dependencies & Build Artifacts
+**/node_modules/
+**/.venv/
+**/venv/
+**/__pycache__/
+**/dist/
+*.pyc
+*.pyo
+*.pyd
+
+# Project Outputs, Runtime State & Caches
+projects/*
+!projects/.gitkeep
+AIStudioBot/ciktilar/
+AIStudioBot/ceviriler_cache.json
+AIStudioBot/chrome_profile/
+media-library/local_library.json
+media-library/undo_log.json
+
+# Large Media & Logs
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.mp3
+*.wav
+!assets/sfx/*.wav
+*.log

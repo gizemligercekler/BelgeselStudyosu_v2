@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Highlighter Document — BelgeselStudyosu v2</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #070A10;
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background:
+      radial-gradient(ellipse 75% 65% at 50% 48%, rgba(217, 155, 38, 0.11) 0%, rgba(16, 22, 34, 0.45) 55%, #06090F 100%),
+      linear-gradient(145deg, #0D121D 0%, #070A11 100%);
+  }
+
+  .stage.theme-archive_light {
+    background:
+      radial-gradient(ellipse 80% 72% at 50% 48%, rgba(214, 173, 98, 0.18) 0%, rgba(26, 21, 16, 0.85) 62%, #0C0907 100%),
+      linear-gradient(145deg, #1A140F 0%, #0B0806 100%);
+  }
+
+  /* Subtle background editorial grid */
+  .bg-grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(to right, rgba(217, 155, 38, 0.035) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(217, 155, 38, 0.035) 1px, transparent 1px);
+    background-size: 96px 96px;
+    pointer-events: none;
+  }
+
+  /* Ambient film grain via inline SVG filter */
+  .grain-overlay {
+    position: absolute;
+    inset: 0;
+    opacity: 0.075;
+    pointer-events: none;
+    mix-blend-mode: overlay;
+  }
+
+  /* Cinematic vignette */
+  .vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 78% 72% at 50% 50%, transparent 45%, rgba(2, 4, 8, 0.78) 100%);
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  /* Subtle corner frame marks */
+  .frame-corners {
+    position: absolute;
+    inset: 44px;
+    pointer-events: none;
+    z-index: 15;
+  }
+  .corner {
+    position: absolute;
+    width: 34px;
+    height: 34px;
+    border-color: rgba(217, 155, 38, 0.32);
+    border-style: solid;
+    border-width: 0;
+  }
+  .corner.tl { top: 0; left: 0; border-top-width: 2px; border-left-width: 2px; }
+  .corner.tr { top: 0; right: 0; border-top-width: 2px; border-right-width: 2px; }
+  .corner.bl { bottom: 0; left: 0; border-bottom-width: 2px; border-left-width: 2px; }
+  .corner.br { bottom: 0; right: 0; border-bottom-width: 2px; border-right-width: 2px; }
+
+  /* Document card */
+  .doc-camera {
+    position: relative;
+    z-index: 10;
+    will-change: transform, opacity;
+  }
+
+  .doc-card {
+    position: relative;
+    width: 1420px;
+    min-height: 670px;
+    max-height: 820px;
+    padding: 74px 96px 68px 96px;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+  }
+
+  /* Theme: parchment_dark */
+  .theme-parchment_dark .doc-card {
+    background:
+      radial-gradient(ellipse 100% 90% at 25% 15%, rgba(217, 155, 38, 0.07) 0%, transparent 65%),
+      linear-gradient(160deg, #1A1612 0%, #13110E 55%, #0F0D0B 100%);
+    border: 1px solid rgba(217, 155, 38, 0.28);
+    box-shadow:
+      0 42px 110px rgba(0, 0, 0, 0.78),
+      0 0 0 1px rgba(255, 232, 185, 0.04) inset,
+      0 0 90px rgba(217, 155, 38, 0.05) inset;
+    color: #EFE6D5;
+  }
+
+  /* Theme: archive_light */
+  .theme-archive_light .doc-card {
+    background:
+      radial-gradient(ellipse 95% 85% at 30% 20%, rgba(255, 251, 240, 0.65) 0%, transparent 65%),
+      linear-gradient(155deg, #F3E9D3 0%, #EADAB9 52%, #DFCCA4 100%);
+    border: 1px solid rgba(133, 96, 40, 0.42);
+    box-shadow:
+      0 44px 110px rgba(0, 0, 0, 0.72),
+      0 0 0 1px rgba(255, 255, 255, 0.45) inset,
+      0 0 110px rgba(138, 97, 37, 0.16) inset;
+    color: #221B13;
+  }
+
+  /* Subtle horizontal ruled paper lines inside card */
+  .paper-lines {
+    position: absolute;
+    inset: 0;
+    background-image: repeating-linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent 55px,
+      rgba(217, 155, 38, 0.045) 55px,
+      rgba(217, 155, 38, 0.045) 56px
+    );
+    pointer-events: none;
+  }
+  .theme-archive_light .paper-lines {
+    background-image: repeating-linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent 55px,
+      rgba(120, 86, 38, 0.08) 55px,
+      rgba(120, 86, 38, 0.08) 56px
+    );
+  }
+
+  /* Inner decorative double frame */
+  .doc-inner-border {
+    position: absolute;
+    inset: 16px;
+    border: 1px solid rgba(217, 155, 38, 0.14);
+    border-radius: 3px;
+    pointer-events: none;
+  }
+  .theme-archive_light .doc-inner-border {
+    border-color: rgba(133, 96, 40, 0.22);
+  }
+
+  /* Header / Source Label */
+  .doc-header {
+    position: relative;
+    z-index: 2;
+    margin-bottom: 34px;
+  }
+
+  .doc-eyebrow-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    margin-bottom: 14px;
+  }
+
+  .source-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-family: "Segoe UI", -apple-system, Arial, sans-serif;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: #E3AA3B;
+  }
+  .theme-archive_light .source-badge {
+    color: #8B5B13;
+  }
+
+  .source-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    transform: rotate(45deg);
+    background: #D99B26;
+    box-shadow: 0 0 12px rgba(217, 155, 38, 0.6);
+  }
+  .theme-archive_light .source-dot {
+    background: #9B6412;
+    box-shadow: none;
+  }
+
+  .archive-stamp {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 16px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    padding: 5px 14px;
+    border-radius: 3px;
+    border: 1px solid rgba(217, 155, 38, 0.3);
+    color: rgba(235, 211, 167, 0.65);
+  }
+  .theme-archive_light .archive-stamp {
+    border-color: rgba(122, 83, 28, 0.38);
+    color: rgba(94, 64, 24, 0.72);
+  }
+
+  .header-rule {
+    height: 2px;
+    width: 100%;
+    background: linear-gradient(90deg, #D99B26 0%, rgba(217, 155, 38, 0.38) 55%, transparent 100%);
+    transform-origin: left center;
+  }
+  .theme-archive_light .header-rule {
+    background: linear-gradient(90deg, #9A6314 0%, rgba(154, 99, 20, 0.35) 55%, transparent 100%);
+  }
+
+  /* Excerpt Body */
+  .doc-body {
+    position: relative;
+    z-index: 2;
+    flex: 1;
+    display: flex;
+    align-items: center;
+  }
+
+  .quote-mark {
+    position: absolute;
+    top: -36px;
+    left: -26px;
+    font-size: 160px;
+    line-height: 1;
+    color: rgba(217, 155, 38, 0.1);
+    pointer-events: none;
+    user-select: none;
+  }
+  .theme-archive_light .quote-mark {
+    color: rgba(139, 91, 19, 0.11);
+  }
+
+  .excerpt-text {
+    position: relative;
+    font-size: 46px;
+    line-height: 1.54;
+    letter-spacing: 0.005em;
+    font-weight: 400;
+    word-spacing: 0.02em;
+  }
+
+  /* Highlighter brush mark */
+  .hl-wrap {
+    position: relative;
+    display: inline;
+    padding: 3px 8px 4px 8px;
+    margin: 0 -4px;
+    border-radius: 4px;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+    --hl-p: 0;
+  }
+
+  .theme-parchment_dark .hl-wrap {
+    background-image: linear-gradient(
+      102deg,
+      rgba(217, 155, 38, 0.14) 0%,
+      rgba(244, 195, 74, 0.44) 8%,
+      rgba(232, 174, 46, 0.42) 92%,
+      rgba(217, 155, 38, 0.18) 100%
+    );
+    background-repeat: no-repeat;
+    background-position: 0 58%;
+    background-size: calc(var(--hl-p) * 100%) 86%;
+    color: #FFF7DF;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.45);
+  }
+
+  .theme-archive_light .hl-wrap {
+    background-image: linear-gradient(
+      102deg,
+      rgba(245, 198, 52, 0.25) 0%,
+      rgba(248, 206, 62, 0.72) 8%,
+      rgba(242, 189, 44, 0.68) 92%,
+      rgba(245, 198, 52, 0.3) 100%
+    );
+    background-repeat: no-repeat;
+    background-position: 0 60%;
+    background-size: calc(var(--hl-p) * 100%) 84%;
+    color: #161009;
+  }
+
+  /* Footer metadata strip */
+  .doc-footer {
+    position: relative;
+    z-index: 2;
+    margin-top: 40px;
+    padding-top: 20px;
+    border-top: 1px solid rgba(217, 155, 38, 0.16);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: "Segoe UI", -apple-system, Arial, sans-serif;
+    font-size: 16px;
+    letter-spacing: 0.08em;
+    color: rgba(235, 220, 192, 0.52);
+  }
+  .theme-archive_light .doc-footer {
+    border-top-color: rgba(128, 90, 34, 0.22);
+    color: rgba(74, 53, 24, 0.68);
+  }
+
+  .footer-highlights-indicator {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 15px;
+  }
+  .hl-pip {
+    width: 24px;
+    height: 5px;
+    border-radius: 3px;
+    background: rgba(217, 155, 38, 0.22);
+    overflow: hidden;
+  }
+  .hl-pip-fill {
+    height: 100%;
+    width: 0%;
+    background: #E8B13C;
+  }
+</style>
+</head>
+<body>
+  <div id="stage" class="stage theme-parchment_dark">
+    <div class="bg-grid"></div>
+
+    <svg class="grain-overlay" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="paperGrain">
+        <feTurbulence type="fractalNoise" baseFrequency="0.72" numOctaves="3" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+      <rect width="1920" height="1080" filter="url(#paperGrain)" />
+    </svg>
+
+    <div class="frame-corners">
+      <div class="corner tl"></div>
+      <div class="corner tr"></div>
+      <div class="corner bl"></div>
+      <div class="corner br"></div>
+    </div>
+
+    <div id="docCamera" class="doc-camera">
+      <article class="doc-card">
+        <div class="paper-lines"></div>
+        <div class="doc-inner-border"></div>
+
+        <header id="docHeader" class="doc-header">
+          <div class="doc-eyebrow-row">
+            <div class="source-badge">
+              <span class="source-dot"></span>
+              <span id="sourceLabel">TARİHSEL ARŞİV BELGESİ</span>
+            </div>
+            <div id="archiveStamp" class="archive-stamp">ARŞİV KAYDI</div>
+          </div>
+          <div id="headerRule" class="header-rule"></div>
+        </header>
+
+        <div id="docBody" class="doc-body">
+          <div class="quote-mark">“</div>
+          <p id="excerptText" class="excerpt-text"></p>
+        </div>
+
+        <footer id="docFooter" class="doc-footer">
+          <span id="footerLeft">BELGESEL KAYNAK İNCELEMESİ</span>
+          <div id="footerPips" class="footer-highlights-indicator"></div>
+        </footer>
+      </article>
+    </div>
+
+    <div class="vignette"></div>
+  </div>
+
+<script>
+(function () {
+  const DEFAULT_DATA = {
+    sourceLabel: "İskenderiye Arşivi · M.S. 4. Yüzyıl",
+    excerpt: "Antik çağın en büyük bilgi merkezinde binlerce parşömen rulosu, farklı medeniyetlerin astronomi, tıp ve tarih kayıtlarını tek çatı altında topluyordu.",
+    highlights: ["en büyük bilgi merkezinde", "binlerce parşömen rulosu"],
+    paperStyle: "parchment_dark"
+  };
+
+  let hlEls = [];
+  let pipEls = [];
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function buildHighlightedHtml(excerpt, highlights) {
+    const text = String(excerpt || "").trim();
+    const phrases = Array.isArray(highlights)
+      ? highlights.map(h => String(h || "").trim()).filter(h => h.length >= 2)
+      : [];
+
+    if (!text) return { html: "", count: 0 };
+
+    const lowerText = text.toLocaleLowerCase("tr-TR");
+    const ranges = [];
+
+    for (const phrase of phrases) {
+      const lowerPhrase = phrase.toLocaleLowerCase("tr-TR");
+      let startIdx = 0;
+      const pos = lowerText.indexOf(lowerPhrase, startIdx);
+      if (pos >= 0) {
+        const end = pos + phrase.length;
+        const overlaps = ranges.some(r => !(end <= r.start || pos >= r.end));
+        if (!overlaps) {
+          ranges.push({ start: pos, end });
+        }
+      }
+    }
+
+    // Fallback: if none of the highlight phrases matched verbatim, highlight first meaningful clause
+    if (ranges.length === 0 && text.length > 18) {
+      const words = text.split(/\s+/);
+      const takeCount = Math.min(Math.max(3, Math.floor(words.length * 0.32)), 7);
+      const snippet = words.slice(0, takeCount).join(" ");
+      ranges.push({ start: 0, end: snippet.length });
+    }
+
+    ranges.sort((a, b) => a.start - b.start);
+
+    let html = "";
+    let cursor = 0;
+    ranges.forEach((r, idx) => {
+      if (r.start > cursor) {
+        html += escapeHtml(text.slice(cursor, r.start));
+      }
+      html += `<span class="hl-wrap" data-hl-idx="${idx}">${escapeHtml(text.slice(r.start, r.end))}</span>`;
+      cursor = r.end;
+    });
+    if (cursor < text.length) {
+      html += escapeHtml(text.slice(cursor));
+    }
+    return { html, count: ranges.length };
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const stage = document.getElementById("stage");
+    const style = data.paperStyle === "archive_light" ? "archive_light" : "parchment_dark";
+    stage.className = "stage theme-" + style;
+
+    const srcEl = document.getElementById("sourceLabel");
+    srcEl.textContent = String(data.sourceLabel || DEFAULT_DATA.sourceLabel);
+
+    const stampEl = document.getElementById("archiveStamp");
+    stampEl.textContent = style === "archive_light" ? "ARŞİV BELGESİ" : "PARŞÖMEN KAYDI";
+
+    const excerptStr = String(data.excerpt || DEFAULT_DATA.excerpt).trim();
+    const excerptEl = document.getElementById("excerptText");
+
+    // Adaptive font size so short and long excerpts both fill the frame gracefully
+    const len = excerptStr.length;
+    if (len > 300) {
+      excerptEl.style.fontSize = "31px";
+      excerptEl.style.lineHeight = "1.52";
+    } else if (len > 210) {
+      excerptEl.style.fontSize = "36px";
+      excerptEl.style.lineHeight = "1.54";
+    } else if (len > 130) {
+      excerptEl.style.fontSize = "42px";
+      excerptEl.style.lineHeight = "1.54";
+    } else {
+      excerptEl.style.fontSize = "48px";
+      excerptEl.style.lineHeight = "1.50";
+    }
+
+    const built = buildHighlightedHtml(excerptStr, data.highlights);
+    excerptEl.innerHTML = built.html;
+    hlEls = Array.from(excerptEl.querySelectorAll(".hl-wrap"));
+
+    const pipsEl = document.getElementById("footerPips");
+    pipsEl.innerHTML = "";
+    pipEls = [];
+    for (let i = 0; i < hlEls.length; i++) {
+      const pip = document.createElement("div");
+      pip.className = "hl-pip";
+      const fill = document.createElement("div");
+      fill.className = "hl-pip-fill";
+      pip.appendChild(fill);
+      pipsEl.appendChild(pip);
+      pipEls.push(fill);
+    }
+
+    setTime(0, 5);
+  }
+
+  function setTime(t, duration) {
+    const dur = Math.max(0.5, Number(duration) || 5.0);
+    const p = clamp01(t / dur);
+
+    // Smooth documentary camera zoom & gentle micro-drift
+    const entryP = easeOutCubic(clamp01(t / Math.min(0.75, dur * 0.22)));
+    const camScale = 0.955 + 0.068 * p;
+    const camY = (1 - entryP) * 28 - 8 * p;
+    const camRot = -0.35 + 0.45 * p;
+
+    const camEl = document.getElementById("docCamera");
+    camEl.style.opacity = entryP.toFixed(4);
+    camEl.style.transform = `translate3d(0, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(5)}) rotate(${camRot.toFixed(3)}deg)`;
+
+    // Header & amber rule reveal
+    const headerP = easeOutCubic(clamp01((t - 0.08) / Math.min(0.65, dur * 0.2)));
+    const headerEl = document.getElementById("docHeader");
+    headerEl.style.opacity = headerP.toFixed(4);
+    headerEl.style.transform = `translate3d(0, ${((1 - headerP) * 14).toFixed(2)}px, 0)`;
+
+    const ruleP = easeInOutCubic(clamp01((t - 0.14) / Math.min(0.75, dur * 0.24)));
+    document.getElementById("headerRule").style.transform = `scaleX(${ruleP.toFixed(4)})`;
+
+    // Body text reveal
+    const bodyP = easeOutCubic(clamp01((t - 0.18) / Math.min(0.65, dur * 0.22)));
+    const bodyEl = document.getElementById("docBody");
+    bodyEl.style.opacity = bodyP.toFixed(4);
+    bodyEl.style.transform = `translate3d(0, ${((1 - bodyP) * 16).toFixed(2)}px, 0)`;
+
+    // Footer reveal
+    const footP = easeOutCubic(clamp01((t - 0.30) / Math.min(0.6, dur * 0.2)));
+    document.getElementById("docFooter").style.opacity = footP.toFixed(4);
+
+    // Sequential highlighter brush strokes across [18% .. 80%] of duration
+    const n = hlEls.length;
+    if (n > 0) {
+      const startWin = Math.min(dur * 0.22, 0.75);
+      const endWin = Math.max(startWin + 0.4, dur * 0.80);
+      const span = endWin - startWin;
+      const slot = span / n;
+      const drawDur = Math.max(0.32, Math.min(1.15, slot * 0.82));
+
+      for (let i = 0; i < n; i++) {
+        const hlStart = startWin + i * slot;
+        const raw = clamp01((t - hlStart) / drawDur);
+        const eased = easeInOutCubic(raw);
+        hlEls[i].style.setProperty("--hl-p", eased.toFixed(4));
+        if (pipEls[i]) {
+          pipEls[i].style.width = `${(eased * 100).toFixed(2)}%`;
+        }
+      }
+    }
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>

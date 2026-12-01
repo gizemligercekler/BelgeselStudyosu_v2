@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Timeline Bar — BelgeselStudyosu v2</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #070B13;
+    color: #F1F5F9;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background:
+      radial-gradient(ellipse 80% 52% at 50% 54%, rgba(217, 155, 38, 0.10) 0%, rgba(13, 20, 34, 0.55) 58%, #06090F 100%),
+      linear-gradient(160deg, #0D1422 0%, #060A12 100%);
+  }
+
+  .bg-grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(to right, rgba(217, 155, 38, 0.03) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(217, 155, 38, 0.03) 1px, transparent 1px);
+    background-size: 96px 96px;
+    pointer-events: none;
+  }
+
+  .grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.055;
+    pointer-events: none;
+    mix-blend-mode: overlay;
+  }
+
+  .vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 82% 76% at 50% 50%, transparent 48%, rgba(2, 4, 9, 0.8) 100%);
+    pointer-events: none;
+    z-index: 25;
+  }
+
+  .header {
+    position: absolute;
+    top: 70px;
+    left: 110px;
+    right: 110px;
+    z-index: 10;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    padding-bottom: 22px;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: #E3AA3B;
+    margin-bottom: 10px;
+  }
+  .eyebrow-bar { width: 32px; height: 3px; background: #D99B26; border-radius: 2px; }
+
+  .title {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 50px;
+    font-weight: 600;
+    color: #F8FAFC;
+    line-height: 1.12;
+  }
+
+  .span-badge {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 18px;
+    letter-spacing: 0.1em;
+    color: #F5CE75;
+    padding: 9px 18px;
+    border-radius: 5px;
+    border: 1px solid rgba(217, 155, 38, 0.36);
+    background: rgba(217, 155, 38, 0.09);
+  }
+
+  /* Timeline Axis Area */
+  .timeline-canvas {
+    position: absolute;
+    top: 230px;
+    left: 0;
+    width: 1920px;
+    height: 760px;
+    z-index: 10;
+  }
+
+  .axis-track {
+    position: absolute;
+    top: 375px;
+    left: 130px;
+    width: 1660px;
+    height: 4px;
+    background: rgba(148, 163, 184, 0.22);
+    border-radius: 4px;
+  }
+
+  .axis-ticks {
+    position: absolute;
+    top: 370px;
+    left: 130px;
+    width: 1660px;
+    height: 14px;
+    background-image: repeating-linear-gradient(
+      to right,
+      rgba(217, 155, 38, 0.24) 0px,
+      rgba(217, 155, 38, 0.24) 1px,
+      transparent 1px,
+      transparent 33.2px
+    );
+    pointer-events: none;
+  }
+
+  .axis-beam {
+    position: absolute;
+    top: 374px;
+    left: 130px;
+    height: 6px;
+    width: 0px;
+    border-radius: 4px;
+    background: linear-gradient(90deg, #9A6314 0%, #D99B26 60%, #FFE69B 100%);
+    box-shadow: 0 0 24px rgba(217, 155, 38, 0.72), 0 0 8px rgba(255, 232, 160, 0.8);
+  }
+
+  .axis-head {
+    position: absolute;
+    top: 367px;
+    left: 130px;
+    width: 20px;
+    height: 20px;
+    margin-left: -10px;
+    border-radius: 50%;
+    background: #FFF7D6;
+    box-shadow: 0 0 22px 6px rgba(217, 155, 38, 0.85);
+    z-index: 16;
+  }
+
+  .event-node {
+    position: absolute;
+    top: 377px;
+    transform: translate(-50%, -50%);
+    z-index: 14;
+  }
+
+  .node-ring {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 3px solid #D99B26;
+    background: #0B101B;
+    box-shadow: 0 0 18px rgba(217, 155, 38, 0.45);
+  }
+  .event-node.is-highlight .node-ring {
+    width: 30px;
+    height: 30px;
+    border-width: 4px;
+    border-color: #FCE08B;
+    background: #D99B26;
+    box-shadow: 0 0 28px rgba(244, 198, 92, 0.85);
+  }
+
+  .node-stem {
+    position: absolute;
+    left: 50%;
+    width: 2px;
+    margin-left: -1px;
+    background: linear-gradient(to bottom, rgba(217, 155, 38, 0.85), rgba(217, 155, 38, 0.25));
+    transform-origin: center bottom;
+  }
+  .event-node.pos-below .node-stem {
+    background: linear-gradient(to top, rgba(217, 155, 38, 0.85), rgba(217, 155, 38, 0.25));
+    transform-origin: center top;
+  }
+
+  .event-card {
+    position: absolute;
+    left: 50%;
+    width: 320px;
+    padding: 20px 22px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: linear-gradient(165deg, rgba(20, 27, 41, 0.94) 0%, rgba(11, 15, 24, 0.96) 100%);
+    box-shadow: 0 20px 46px rgba(0, 0, 0, 0.6);
+    text-align: center;
+    transform-origin: center center;
+  }
+
+  .event-node.is-highlight .event-card {
+    border-color: rgba(245, 198, 86, 0.72);
+    background:
+      radial-gradient(ellipse 90% 80% at 50% 0%, rgba(217, 155, 38, 0.2) 0%, transparent 72%),
+      linear-gradient(165deg, rgba(28, 25, 18, 0.96) 0%, rgba(13, 16, 25, 0.98) 100%);
+    box-shadow:
+      0 24px 58px rgba(0, 0, 0, 0.72),
+      0 0 36px rgba(217, 155, 38, 0.25);
+  }
+
+  .card-year {
+    display: inline-block;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: #E8B13C;
+    margin-bottom: 10px;
+    padding: 3px 12px;
+    border-radius: 4px;
+    background: rgba(217, 155, 38, 0.12);
+    border: 1px solid rgba(217, 155, 38, 0.28);
+  }
+  .event-node.is-highlight .card-year {
+    background: #D99B26;
+    color: #0B0F17;
+    border-color: #FCE08B;
+  }
+
+  .card-label {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 24px;
+    line-height: 1.32;
+    color: #F1F5F9;
+    font-weight: 500;
+  }
+  .event-node.is-highlight .card-label {
+    color: #FFF7DF;
+    font-weight: 600;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="bg-grid"></div>
+    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="g"><feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" /><feColorMatrix type="saturate" values="0" /></filter>
+      <rect width="1920" height="1080" filter="url(#g)" />
+    </svg>
+
+    <header id="header" class="header">
+      <div>
+        <div class="eyebrow">
+          <span class="eyebrow-bar"></span>
+          <span>TARİHSEL KRONOLOJİ</span>
+        </div>
+        <h1 id="titleEl" class="title">Dönüm Noktaları</h1>
+      </div>
+      <div id="spanBadge" class="span-badge">KRONOLOJİ</div>
+    </header>
+
+    <div id="timelineCanvas" class="timeline-canvas">
+      <div class="axis-ticks"></div>
+      <div class="axis-track"></div>
+      <div id="axisBeam" class="axis-beam"></div>
+      <div id="axisHead" class="axis-head"></div>
+      <div id="eventsLayer"></div>
+    </div>
+
+    <div class="vignette"></div>
+  </div>
+
+<script>
+(function () {
+  const DEFAULT_DATA = {
+    title: "Roma'dan Bizans'a Tarihsel Dönüm Noktaları",
+    events: [
+      { year: "M.Ö. 27", label: "Roma İmparatorluğu'nun Kuruluşu" },
+      { year: "M.S. 313", label: "Milano Fermanı İlan Edildi" },
+      { year: "M.S. 325", label: "Birinci İznik Konsili", highlight: true },
+      { year: "M.S. 330", label: "Konstantinopolis Başkent Oldu" },
+      { year: "M.S. 395", label: "İmparatorluğun İkiye Bölünmesi", highlight: true }
+    ]
+  };
+
+  const AXIS_LEFT = 130;
+  const AXIS_WIDTH = 1660;
+  let renderedNodes = [];
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const rawEvents = Array.isArray(data.events) ? data.events : [];
+    const events = rawEvents
+      .map(ev => ({
+        year: String(ev?.year || "").trim() || "Dönem",
+        label: String(ev?.label || "").trim() || "Tarihsel Olay",
+        highlight: Boolean(ev?.highlight)
+      }))
+      .slice(0, 7);
+    const list = events.length > 0 ? events : DEFAULT_DATA.events;
+
+    document.getElementById("titleEl").textContent = String(data.title || DEFAULT_DATA.title);
+    const badge = document.getElementById("spanBadge");
+    badge.textContent = list.length >= 2
+      ? `${list[0].year}  →  ${list[list.length - 1].year}`
+      : list[0].year;
+
+    const layer = document.getElementById("eventsLayer");
+    layer.innerHTML = "";
+    renderedNodes = [];
+
+    const n = list.length;
+    const padFrac = n <= 2 ? 0.22 : n === 3 ? 0.14 : 0.08;
+    const cardW = n >= 6 ? 275 : n === 5 ? 305 : 340;
+    const stemH = 74;
+
+    list.forEach((ev, idx) => {
+      const frac = n === 1 ? 0.5 : padFrac + (idx / (n - 1)) * (1 - 2 * padFrac);
+      const xPx = AXIS_LEFT + frac * AXIS_WIDTH;
+      const isAbove = idx % 2 === 0;
+
+      const node = document.createElement("div");
+      node.className = `event-node ${isAbove ? "pos-above" : "pos-below"}${ev.highlight ? " is-highlight" : ""}`;
+      node.style.left = `${xPx.toFixed(1)}px`;
+
+      const ring = document.createElement("div");
+      ring.className = "node-ring";
+
+      const stem = document.createElement("div");
+      stem.className = "node-stem";
+      stem.style.height = `${stemH}px`;
+      if (isAbove) {
+        stem.style.bottom = "14px";
+      } else {
+        stem.style.top = "14px";
+      }
+
+      const card = document.createElement("div");
+      card.className = "event-card";
+      card.style.width = `${cardW}px`;
+      card.style.marginLeft = `${(-cardW / 2).toFixed(1)}px`;
+      if (isAbove) {
+        card.style.bottom = `${stemH + 22}px`;
+      } else {
+        card.style.top = `${stemH + 22}px`;
+      }
+
+      const yearEl = document.createElement("div");
+      yearEl.className = "card-year";
+      yearEl.textContent = ev.year;
+
+      const labelEl = document.createElement("div");
+      labelEl.className = "card-label";
+      labelEl.textContent = ev.label;
+
+      card.appendChild(yearEl);
+      card.appendChild(labelEl);
+      node.appendChild(stem);
+      node.appendChild(card);
+      node.appendChild(ring);
+      layer.appendChild(node);
+
+      renderedNodes.push({
+        frac,
+        isAbove,
+        highlight: ev.highlight,
+        ring,
+        stem,
+        card
+      });
+    });
+
+    setTime(0, 5);
+  }
+
+  function setTime(t, duration) {
+    const dur = Math.max(0.5, Number(duration) || 5.0);
+
+    // Header entrance
+    const hdrP = easeOutCubic(clamp01(t / Math.min(0.6, dur * 0.2)));
+    const hdr = document.getElementById("header");
+    hdr.style.opacity = hdrP.toFixed(4);
+    hdr.style.transform = `translate3d(0, ${((1 - hdrP) * 18).toFixed(2)}px, 0)`;
+
+    // Axis progress beam from 8% -> 82% of duration
+    const beamStart = Math.min(0.25, dur * 0.08);
+    const beamEnd = Math.max(beamStart + 0.5, dur * 0.82);
+    const beamP = easeInOutCubic(clamp01((t - beamStart) / (beamEnd - beamStart)));
+
+    const beamW = AXIS_WIDTH * beamP;
+    document.getElementById("axisBeam").style.width = `${beamW.toFixed(2)}px`;
+    const head = document.getElementById("axisHead");
+    head.style.left = `${(AXIS_LEFT + beamW).toFixed(2)}px`;
+    head.style.opacity = clamp01(beamP * 8).toFixed(4);
+
+    // Reveal each event node right as the beam arrives at its X fraction
+    const revealSpan = 0.14;
+    renderedNodes.forEach((rn) => {
+      const localP = clamp01((beamP - rn.frac + 0.03) / revealSpan);
+      const eased = easeOutCubic(localP);
+
+      rn.ring.style.opacity = clamp01(eased * 1.8).toFixed(4);
+      const ringScale = 0.35 + 0.65 * eased;
+      rn.ring.style.transform = `scale(${ringScale.toFixed(4)})`;
+
+      rn.stem.style.opacity = eased.toFixed(4);
+      rn.stem.style.transform = `scaleY(${eased.toFixed(4)})`;
+
+      const dir = rn.isAbove ? 1 : -1;
+      const offsetY = (1 - eased) * 26 * dir;
+      const baseScale = rn.highlight ? 1.07 : 1.0;
+      const cardScale = (0.90 + 0.10 * eased) * (rn.highlight ? (1.0 + 0.07 * eased) : 1.0);
+      rn.card.style.opacity = eased.toFixed(4);
+      rn.card.style.transform = `translate3d(0, ${offsetY.toFixed(2)}px, 0) scale(${Math.min(baseScale, cardScale).toFixed(4)})`;
+    });
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>
