@@ -1,0 +1,463 @@
+import base64
+import re
+import time
+from pathlib import Path
+from typing import Optional, Set, Tuple
+
+from playwright.sync_api import Browser, Page, Playwright, sync_playwright
+
+
+class AIStudioDriver:
+    TAM_EKRAN_EKI = "full-frame edge-to-edge photograph"
+
+    KOTA_IFADELERI = [
+        "quota",
+        "rate limit",
+        "resource exhausted",
+        "resource_exhausted",
+        "too many requests",
+        "429",
+        "daily limit",
+        "usage limit",
+        "limit reached",
+        "reached your limit",
+        "reached the limit",
+        "exceeded your current quota",
+        "generation limit",
+        "try again tomorrow",
+        "try again later",
+        "out of credits",
+    ]
+
+    def __init__(self, debug_url: str = "http://127.0.0.1:9222"):
+        self.debug_url = debug_url
+        self.pw: Optional[Playwright] = None
+        self.browser: Optional[Browser] = None
+        self.page: Optional[Page] = None
+
+    def baglan(self) -> None:
+        self.pw = sync_playwright().start()
+        try:
+            self.browser = self.pw.chromium.connect_over_cdp(self.debug_url)
+        except Exception as e:
+            raise RuntimeError(
+                "Acik Chrome'a baglanilamadi! Once 'chrome_baslat.bat' dosyasini calistirdigindan emin ol."
+            ) from e
+
+        for context in self.browser.contexts:
+            for p in context.pages:
+                if "aistudio.google.com" in p.url:
+                    self.page = p
+                    break
+            if self.page:
+                break
+
+        if not self.page:
+            raise RuntimeError(
+                "Acik Chrome'da AI Studio sekmesi bulunamadi! "
+                "Lutfen aistudio.google.com sayfasini acip Nano Banana 2.1 modelini sec."
+            )
+
+        self.page.bring_to_front()
+
+    def kapat(self) -> None:
+        if self.pw:
+            self.pw.stop()
+
+    def _promptu_hazirla(self, prompt: str) -> str:
+        """
+        Uygulama kazara 'film still', '16:9', 'widescreen' veya '2K resolution' kacirirsa
+        temizler; prompt zaten temizse hic bozmadan gonderir.
+        """
+        temiz = prompt
+
+        temiz = re.sub(r"\b(?:film|movie)\s+(?:still|frame)\b", "photograph", temiz, flags=re.IGNORECASE)
+        temiz = re.sub(r"\bcinematography\b", "photography", temiz, flags=re.IGNORECASE)
+
+        kaldirilacaklar = [
+            r"\b\d+\s*:\s*\d+\s*(?:widescreen\s*)?(?:aspect\s*ratio)?\b",
+            r"\bwidescreen(?:\s*aspect\s*ratio)?\b",
+            r"\baspect\s*ratio\b",
+            r"\b(?:512|1k|2k|4k|8k)\s*resolution\b",
+            r"\b(?:1k|2k|4k)\b",
+        ]
+        for desen in kaldirilacaklar:
+            temiz = re.sub(desen, "", temiz, flags=re.IGNORECASE)
+
+        temiz = re.sub(r"\s*,\s*(?:,\s*)+", ", ", temiz)
+        temiz = re.sub(r"\s{2,}", " ", temiz)
+        temiz = temiz.strip(" ,.;")
+
+        if "edge-to-edge" not in temiz.lower() and "full-frame" not in temiz.lower():
+            temiz = f"{temiz}, {self.TAM_EKRAN_EKI}"
+
+        return temiz
+
+    def _prompt_kutusunu_bul(self):
+        assert self.page is not None
+        adaylar = [
+            self.page.get_by_placeholder("Start typing a prompt", exact=False),
+            self.page.locator("textarea").last,
+            self.page.locator('[contenteditable="true"]').last,
+        ]
+        for loc in adaylar:
+            try:
+                if loc.count() > 0 and loc.first.is_visible():
+                    return loc.first
+            except Exception:
+                continue
+        raise RuntimeError("AI Studio prompt giris kutusu bulunamadi.")
+
+    def _playground_temizle(self) -> None:
+        assert self.page is not None
+
+        playground_adaylari = [
+            self.page.get_by_role("link", name=re.compile(r"^\s*Playground\s*$", re.I)),
+            self.page.locator("nav a, nav button, aside a, aside button").filter(
+                has_text=re.compile(r"^\s*Playground\s*$", re.I)
+            ),
+            self.page.locator("a, button").filter(
+                has_text=re.compile(r"^\s*Playground\s*$", re.I)
+            ),
+        ]
+
+        tiklandi = False
+        for loc in playground_adaylari:
+            try:
+                if loc.count() > 0 and loc.first.is_visible():
+                    loc.first.click()
+                    tiklandi = True
+                    break
+            except Exception:
+                continue
+
+        if tiklandi:
+            for _ in range(12):
+                time.sleep(0.4)
+                if self.page.locator(".chat-turn-container").count() == 0:
+                    return
+
+        if self.page.locator(".chat-turn-container").count() > 0:
+            yeni_butonlar = [
+                self.page.locator('button[aria-label*="New" i], button[mattooltip*="New" i]'),
+                self.page.locator('a[href*="/prompts/new_chat"]'),
+            ]
+            for loc in yeni_butonlar:
+                try:
+                    if loc.count() > 0 and loc.first.is_visible():
+                        loc.first.click()
+                        time.sleep(1.0)
+                        if self.page.locator(".chat-turn-container").count() == 0:
+                            return
+                except Exception:
+                    continue
+
+        if self.page.locator(".chat-turn-container").count() > 0:
+            self.page.goto(
+                "https://aistudio.google.com/prompts/new_chat",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+
+    def sayfayi_yenile_ve_hazirla(self, cozunurluk: str = "1K", en_boy_orani: str = "16:9") -> None:
+        assert self.page is not None
+        self.page.bring_to_front()
+
+        self._playground_temizle()
+
+        self.page.get_by_placeholder("Start typing a prompt", exact=False).wait_for(
+            state="visible", timeout=25000
+        )
+        time.sleep(0.8)
+
+        self._en_boy_orani_sec(en_boy_orani)
+        self._cozunurluk_sec(cozunurluk.upper())
+
+    def _en_boy_orani_sec(self, hedef: str = "16:9") -> None:
+        assert self.page is not None
+
+        secici = self.page.locator(
+            "xpath=//*[normalize-space()='Aspect ratio']/following::*[@role='combobox' or self::mat-select][1]"
+        )
+
+        if secici.count() == 0:
+            secici = self.page.locator("mat-select, [role='combobox']").filter(
+                has_text=re.compile(r"^\s*(Auto|16:9|9:16|1:1|4:3|3:4|3:2|2:3)\b", re.I)
+            )
+
+        if secici.count() == 0:
+            raise RuntimeError(
+                f"Aspect ratio menusu bulunamadi! Lutfen tarayicida manuel olarak {hedef} sec."
+            )
+
+        mevcut_metin = secici.first.inner_text().strip()
+        if re.search(rf"(?<!\d){re.escape(hedef)}(?!\d)", mevcut_metin):
+            return
+
+        secici.first.click()
+        time.sleep(0.4)
+
+        secenek = self.page.get_by_role(
+            "option", name=re.compile(rf"(?<!\d){re.escape(hedef)}(?!\d)", re.I)
+        )
+        if secenek.count() == 0:
+            secenek = self.page.locator("mat-option").filter(
+                has_text=re.compile(rf"(?<!\d){re.escape(hedef)}(?!\d)", re.I)
+            )
+
+        secenek.first.wait_for(state="visible", timeout=5000)
+        secenek.first.click()
+        time.sleep(0.4)
+
+    def _cozunurluk_sec(self, hedef: str) -> None:
+        assert self.page is not None
+
+        secici = self.page.locator("mat-select, [role='combobox']").filter(
+            has_text=re.compile(r"^\s*(512|1K|2K|4K)\s*$", re.I)
+        )
+
+        if secici.count() == 0:
+            secici = self.page.locator(
+                "xpath=//*[normalize-space()='Resolution']/following::*[@role='combobox' or self::mat-select][1]"
+            )
+
+        if secici.count() == 0:
+            if hedef == "1K":
+                return
+            raise RuntimeError(
+                f"Cozunurluk menusu bulunamadi! Lutfen tarayicida manuel olarak {hedef} sec."
+            )
+
+        mevcut_metin = secici.first.inner_text().strip().upper()
+        if mevcut_metin == hedef:
+            return
+
+        secici.first.click()
+        time.sleep(0.4)
+
+        secenek = self.page.get_by_role("option", name=re.compile(rf"^\s*{re.escape(hedef)}\s*$", re.I))
+        if secenek.count() == 0:
+            secenek = self.page.locator("mat-option").filter(
+                has_text=re.compile(rf"^\s*{re.escape(hedef)}\s*$", re.I)
+            )
+
+        secenek.first.wait_for(state="visible", timeout=5000)
+        secenek.first.click()
+        time.sleep(0.4)
+
+    def _mevcut_resim_srclerini_al(self) -> Set[str]:
+        assert self.page is not None
+        return set(
+            self.page.evaluate(
+                """() => Array.from(document.querySelectorAll('img'))
+                    .map(img => img.src || '')
+                    .filter(Boolean)"""
+            )
+        )
+
+    def _uretim_devam_ediyor_mu(self) -> bool:
+        assert self.page is not None
+        try:
+            stop_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Stop\b", re.I))
+            if stop_btn.count() > 0 and stop_btn.first.is_visible():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def kota_hatasi_kontrol(self) -> Optional[str]:
+        """
+        Sayfadaki uyari kutularinda (toast/snackbar/alert) veya model cevabinda
+        kota/limit hatasi olup olmadigini kontrol eder.
+        """
+        assert self.page is not None
+        try:
+            metinler = self.page.evaluate(
+                """() => {
+                    const seciciler = [
+                        '[role="alert"]',
+                        'mat-snack-bar-container',
+                        '.mat-mdc-snack-bar-container',
+                        '.cdk-overlay-container',
+                        '[class*="error" i]',
+                        '[data-turn-role="Model"]'
+                    ];
+                    const sonuc = [];
+                    for (const s of seciciler) {
+                        document.querySelectorAll(s).forEach(el => {
+                            const t = (el.innerText || '').trim();
+                            if (t && t.length < 600) sonuc.push(t);
+                        });
+                    }
+                    return sonuc;
+                }"""
+            )
+        except Exception:
+            return None
+
+        for metin in metinler:
+            kucuk = metin.lower()
+            for ifade in self.KOTA_IFADELERI:
+                if ifade in kucuk:
+                    temiz_ozet = " ".join(metin.split())[:180]
+                    return temiz_ozet
+        return None
+
+    def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 150) -> Tuple[str, str]:
+        """
+        Donus: (durum, mesaj)
+        durum -> "BASARILI" | "KOTA_DOLDU" | "HATA"
+        """
+        assert self.page is not None
+
+        hazir_prompt = self._promptu_hazirla(prompt)
+
+        onceki_srcler = self._mevcut_resim_srclerini_al()
+        kutu = self._prompt_kutusunu_bul()
+        kutu.click()
+        kutu.fill(hazir_prompt)
+        time.sleep(0.3)
+
+        run_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Run\b", re.I))
+        if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
+            run_btn.last.click()
+        else:
+            self.page.keyboard.press("Control+Enter")
+
+        baslangic = time.time()
+        uretim_basladi_goruldu = False
+        bitti_sayaci = 0
+
+        while time.time() - baslangic < zaman_asimi_sn:
+            time.sleep(1.5)
+
+            # Aninda kota/limit uyarisi cikti mi kontrol et
+            kota_mesaji = self.kota_hatasi_kontrol()
+            if kota_mesaji:
+                return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
+
+            if self._uretim_devam_ediyor_mu():
+                uretim_basladi_goruldu = True
+                bitti_sayaci = 0
+                continue
+
+            yeni_gorsel = self.page.evaluate(
+                """(oncekiler) => {
+                    const oncekiSet = new Set(oncekiler);
+                    const imgs = Array.from(document.querySelectorAll('img'));
+                    for (let i = imgs.length - 1; i >= 0; i--) {
+                        const img = imgs[i];
+                        const src = img.src || '';
+                        if (!src || oncekiSet.has(src)) continue;
+                        if (img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256) {
+                            return { width: img.naturalWidth, height: img.naturalHeight };
+                        }
+                    }
+                    return null;
+                }""",
+                list(onceki_srcler),
+            )
+
+            if yeni_gorsel:
+                time.sleep(0.8)
+                return "BASARILI", f"Gorsel olustu ({yeni_gorsel['width']}x{yeni_gorsel['height']})"
+
+            if uretim_basladi_goruldu:
+                bitti_sayaci += 1
+                if bitti_sayaci >= 3:
+                    kota_mesaji = self.kota_hatasi_kontrol()
+                    if kota_mesaji:
+                        return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
+                    return "HATA", "Model yaniti bitirdi ama gorsel olusmadi (guvenlik filtresi veya gecici hata olabilir)."
+
+        return "HATA", f"{zaman_asimi_sn} saniye icinde gorsel olusmadi."
+
+    def son_gorseli_kaydet(self, hedef_taban_yolu: Path) -> Tuple[Path, Optional[str]]:
+        assert self.page is not None
+        hedef_taban_yolu.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. YONTEM: Olusturulan gorselin uzerine gelip Download butonuna tiklamak
+        try:
+            son_img = self._son_buyuk_img_locator()
+            if son_img is not None:
+                son_img.scroll_into_view_if_needed()
+                son_img.hover()
+                time.sleep(0.5)
+
+            dl_btn = self.page.locator(
+                'button[aria-label*="Download" i], '
+                'button[mattooltip*="Download" i], '
+                'a[download]'
+            ).last
+
+            if dl_btn.count() > 0 and dl_btn.is_visible():
+                with self.page.expect_download(timeout=15000) as dl_info:
+                    dl_btn.click()
+                download = dl_info.value
+                uzanti = Path(download.suggested_filename).suffix.lower() or ".jpg"
+                if uzanti == ".jpeg":
+                    uzanti = ".jpg"
+                kayit_yolu = hedef_taban_yolu.with_suffix(uzanti)
+                download.save_as(str(kayit_yolu))
+                return kayit_yolu, "Download butonu"
+        except Exception:
+            pass
+
+        # 2. YONTEM (Yedek): Tarayici icinden dogrudan gorsel verisini cekmek
+        veri = self.page.evaluate(
+            """async () => {
+                const imgs = Array.from(document.querySelectorAll('img'))
+                    .filter(img => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256);
+                if (imgs.length === 0) return null;
+                const img = imgs[imgs.length - 1];
+                const res = await fetch(img.src);
+                const blob = await res.blob();
+                const reader = new FileReader();
+                const dataUrl = await new Promise((resolve, reject) => {
+                    reader.onloadend = () => resolve(reader.result);
+                    reader.onerror = reject;
+                    reader.readAsDataURL(blob);
+                });
+                return {
+                    dataUrl,
+                    width: img.naturalWidth,
+                    height: img.naturalHeight,
+                    mime: blob.type || ''
+                };
+            }"""
+        )
+
+        if not veri or not veri.get("dataUrl"):
+            raise RuntimeError("Kaydedilecek gorsel sayfada bulunamadi!")
+
+        header, b64_data = veri["dataUrl"].split(",", 1)
+        ham_bayt = base64.b64decode(b64_data)
+
+        if ham_bayt.startswith(b"\x89PNG"):
+            uzanti = ".png"
+        elif ham_bayt.startswith(b"\xff\xd8\xff"):
+            uzanti = ".jpg"
+        elif ham_bayt[:4] == b"RIFF" and ham_bayt[8:12] == b"WEBP":
+            uzanti = ".webp"
+        else:
+            uzanti = ".jpg"
+
+        kayit_yolu = hedef_taban_yolu.with_suffix(uzanti)
+        kayit_yolu.write_bytes(ham_bayt)
+        return kayit_yolu, f"Dogrudan kayit ({veri['width']}x{veri['height']})"
+
+    def _son_buyuk_img_locator(self):
+        assert self.page is not None
+        imgs = self.page.locator("img")
+        sayi = imgs.count()
+        for i in range(sayi - 1, -1, -1):
+            loc = imgs.nth(i)
+            try:
+                if not loc.is_visible():
+                    continue
+                boyut = loc.evaluate("el => ({w: el.naturalWidth, h: el.naturalHeight})")
+                if boyut["w"] >= 256 and boyut["h"] >= 256:
+                    return loc
+            except Exception:
+                continue
+        return None

@@ -1,0 +1,1471 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Belgesel Studyosu v2.0 — Hibrit Tek-Gecisli 16:9 1080p Render Motoru (render_v2.py)
+-----------------------------------------------------------------------------------
+Ozellikler:
+- Tam geriye donuk uyumluluk: Hem v1 hem v2 timeline.json dosyalarini sorunsuz isler.
+- Kare-hassas (frame-accurate) [Body i, Dissolve i->i+1] dilimleme + paralel GPU/CPU isci havuzu
+  (NVIDIA NVENC / Apple VideoToolbox / Intel QSV / AMD AMF; yoksa yuksek kaliteli CPU libx264).
+- Resimler (ai_image, stock_image): Alt-piksel (sub-pixel) perspective filtresi ile 7 kamera
+  hareketi (zoom_in, zoom_out, pan_left, pan_right, tilt_up, tilt_down, pan_zoom_diag) ve
+  eski yakinlas/uzaklas degerleriyle tam geriye donuk uyumluluk.
+- Videolar (stock_video, ai_video, motion_graphic — .mp4/.mov/.webm):
+  * Ortak 1920x1080 @ 30fps CFR yuv420p standardizasyonu
+  * Coklu alt-klip (videoClips[]) sirali birlestirme
+  * Akilli sure uyarlama: uzun ise trim, hafif kisa ise (oran <= 1.35) sinematik slow-motion,
+    daha kisa ise videoFitMode'a gore loop veya son karede yavas zoom (hold_zoom)
+  * Resim <-> Video <-> Motion her kombinasyonda sifir kare sapmali dissolve (xfade)
+- 1920x1080 piksel-hassas ASS altyazi ve bolum basliklari yalnizca metin iceren dilimlere islenir.
+- Canli TOPLAM KALAN SURE ve tahmini bitis saati (ETA) takibi.
+- Filmora uyumlu sabit kare hizi (-r 30 -vsync cfr), yuv420p, +faststart cikti:
+  * sfxTrack bos veya --no-sfx verilmisse orijinal sese tek bit dokunmaz (-c:a copy)
+  * sfxTrack doluysa anlatici sesinin -16 LUFS seviyesini koruyarak adelay + amix=normalize=0
+    + alimiter=limit=-1.0dB ile SFX miksi (48kHz Stereo 320k AAC)
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+LOSSLESS_AUDIO_EXTS = {".wav", ".aif", ".aiff", ".flac"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+IMAGE_MEDIA_TYPES = {"ai_image", "stock_image"}
+VIDEO_MEDIA_TYPES = {"stock_video", "ai_video", "motion_graphic"}
+VALID_CAMERA_MOTIONS = {
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "tilt_down",
+    "pan_zoom_diag",
+}
+CAMERA_MOTION_LABELS = {
+    "zoom_in": "Zoom In",
+    "zoom_out": "Zoom Out",
+    "pan_left": "Pan Sol",
+    "pan_right": "Pan Sag",
+    "tilt_up": "Tilt Yukari",
+    "tilt_down": "Tilt Asagi",
+    "pan_zoom_diag": "Capraz Pan+Zoom",
+}
+
+
+def fmt_time(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    m, sec = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+    return f"{m:02d}:{sec:02d}"
+
+
+def check_ffmpeg() -> tuple[str, str]:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffmpeg_bin:
+        print("HATA: Sisteminizde FFmpeg bulunamadi.", flush=True)
+        print("Kurulum: Windows icin 'winget install Gyan.FFmpeg', macOS icin 'brew install ffmpeg'.", flush=True)
+        sys.exit(1)
+    if not ffprobe_bin:
+        print("HATA: Sisteminizde FFprobe bulunamadi (FFmpeg ile birlikte gelir).", flush=True)
+        sys.exit(1)
+    return ffmpeg_bin, ffprobe_bin
+
+
+def run_cmd(cmd: list[str], label: str, cwd: Path | None = None) -> None:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(cwd) if cwd else None,
+    )
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stderr.strip().splitlines()[-25:])
+        raise RuntimeError(f"HATA ({label}): FFmpeg cikis kodu {proc.returncode}\n{tail}")
+
+
+def probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
+    """Reads exact media duration in seconds using ffprobe."""
+    cmd = [
+        ffprobe_bin,
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode == 0:
+        raw = proc.stdout.strip()
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except ValueError:
+            pass
+
+    # Fallback: read video stream duration directly
+    cmd_stream = [
+        ffprobe_bin,
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    proc2 = subprocess.run(
+        cmd_stream,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc2.returncode == 0:
+        raw2 = proc2.stdout.strip()
+        try:
+            val2 = float(raw2)
+            if math.isfinite(val2) and val2 > 0.0:
+                return val2
+        except ValueError:
+            pass
+
+    raise RuntimeError(f"HATA: Video suresi okunamadi: {media_path}")
+
+
+def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str, list[str], bool]:
+    """
+    Tests hardware H.264 encoders at real 1920x1080 resolution with a 0.1s probe.
+    Returns (display_name, ffmpeg_encoder_args, is_gpu).
+    All returned presets produce high-fidelity 1080p yuv420p H.264 compatible with Filmora.
+    """
+    cpu_args = [
+        "-c:v", "libx264",
+        "-crf", "18",
+        "-preset", "veryfast",
+        "-profile:v", "high",
+        "-level", "4.1",
+        "-pix_fmt", "yuv420p",
+    ]
+    if force_cpu:
+        return ("CPU (libx264 CRF 18 veryfast)", cpu_args, False)
+
+    gpu_candidates: list[tuple[str, list[str]]] = [
+        (
+            "NVIDIA GPU (h264_nvenc CQ 19)",
+            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-profile:v", "high", "-pix_fmt", "yuv420p"],
+        ),
+        (
+            "NVIDIA GPU (h264_nvenc CQ 19 uyumlu)",
+            ["-c:v", "h264_nvenc", "-preset", "fast", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"],
+        ),
+        (
+            "Apple GPU (h264_videotoolbox Q65)",
+            ["-c:v", "h264_videotoolbox", "-q:v", "65", "-profile:v", "high", "-pix_fmt", "yuv420p"],
+        ),
+        (
+            "Intel GPU (h264_qsv Q20)",
+            ["-c:v", "h264_qsv", "-global_quality", "20", "-preset", "faster", "-profile:v", "high", "-pix_fmt", "yuv420p"],
+        ),
+        (
+            "AMD GPU (h264_amf CQP 19)",
+            ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19", "-quality", "balanced", "-profile:v", "high", "-pix_fmt", "yuv420p"],
+        ),
+    ]
+
+    for label, enc_args in gpu_candidates:
+        probe_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-f", "lavfi",
+            "-i", "color=c=black:s=1920x1080:d=0.1:r=30",
+            "-frames:v", "3",
+            *enc_args,
+            "-f", "null",
+            "-",
+        ]
+        try:
+            res = subprocess.run(probe_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+            if res.returncode == 0:
+                return (label, enc_args, True)
+        except Exception:
+            continue
+
+    return ("CPU (libx264 CRF 18 veryfast)", cpu_args, False)
+
+
+def hex_to_ass_color(hex_color: str, opacity_pct: float = 100.0) -> str:
+    """Converts #RRGGBB + opacity (0..100%) into ASS &HAABBGGRR format."""
+    cleaned = str(hex_color or "#FFFFFF").strip().lstrip("#")
+    if len(cleaned) == 3:
+        cleaned = "".join(c * 2 for c in cleaned)
+    if len(cleaned) != 6:
+        cleaned = "FFFFFF"
+    try:
+        r = int(cleaned[0:2], 16)
+        g = int(cleaned[2:4], 16)
+        b = int(cleaned[4:6], 16)
+    except ValueError:
+        r, g, b = 255, 255, 255
+    op = max(0.0, min(100.0, float(opacity_pct)))
+    alpha = int(round((1.0 - op / 100.0) * 255))
+    return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}"
+
+
+def _srt_ts_to_ass(h: str, m: str, s: str, ms: str) -> str:
+    total_cs = (int(h) * 3600 + int(m) * 60 + int(s)) * 100 + int(round(int(ms) / 10.0))
+    ah = total_cs // 360000
+    rem = total_cs % 360000
+    am = rem // 6000
+    rem = rem % 6000
+    asec = rem // 100
+    acs = rem % 100
+    return f"{ah}:{am:02d}:{asec:02d}.{acs:02d}"
+
+
+def _srt_ts_to_sec(h: str, m: str, s: str, ms: str) -> float:
+    return int(h) * 3600.0 + int(m) * 60.0 + int(s) + int(ms) / 1000.0
+
+
+def _escape_srt_line_to_ass(raw_line: str) -> str:
+    s = raw_line.replace("{", "(").replace("}", ")")
+    s = re.sub(r"<\s*i\s*>", lambda _: "{\\i1}", s, flags=re.IGNORECASE)
+    s = re.sub(r"<\s*/\s*i\s*>", lambda _: "{\\i0}", s, flags=re.IGNORECASE)
+    s = re.sub(r"<\s*b\s*>", lambda _: "{\\b1}", s, flags=re.IGNORECASE)
+    s = re.sub(r"<\s*/\s*b\s*>", lambda _: "{\\b0}", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]+>", "", s)
+    return s.strip()
+
+
+def convert_srt_to_1080p_ass(
+    srt_path: Path,
+    ass_out_path: Path,
+    style_cfg: dict | None,
+) -> list[tuple[float, float]]:
+    """
+    Converts a UTF-8 .SRT file into a true 1920x1080 ASS file (PlayResX=1920, PlayResY=1080)
+    so libass renders exact documentary font sizes.
+    Returns active (start_sec, end_sec) intervals for per-segment overlay skipping.
+    """
+    cfg = style_cfg if isinstance(style_cfg, dict) else {}
+    font_name = str(cfg.get("fontName") or "Georgia").replace("'", "").replace(",", "")
+    raw_pt = max(12.0, min(48.0, float(cfg.get("fontSize", 22))))
+    font_px = max(24, min(80, int(round(raw_pt * 2.0))))
+    bold = -1 if cfg.get("bold", False) else 0
+    italic = -1 if cfg.get("italic", False) else 0
+    primary = hex_to_ass_color(str(cfg.get("textColor") or "#FEF3C7"), 100.0)
+    bg_mode = str(cfg.get("backgroundMode") or "box")
+    bg_hex = str(cfg.get("backgroundColor") or "#000000")
+    bg_opacity = float(cfg.get("backgroundOpacity", 72))
+    outline_w = max(0, min(6, int(round(float(cfg.get("outlineWidth", 2))))))
+    position = str(cfg.get("position") or "bottom")
+
+    if position == "center":
+        alignment = 5
+        margin_v = 20
+    elif position == "lower_mid":
+        alignment = 2
+        margin_v = 180
+    else:
+        alignment = 2
+        margin_v = 56
+
+    if bg_mode == "box":
+        box_color = hex_to_ass_color(bg_hex, bg_opacity)
+        border_style = 3
+        outline_col = box_color
+        back_col = box_color
+        outline_val = 8
+        shadow_val = 0
+    elif bg_mode == "outline":
+        border_style = 1
+        outline_col = "&H00000000"
+        back_col = "&H80000000"
+        outline_val = max(2, int(round(outline_w * 1.5)))
+        shadow_val = 2
+    else:
+        border_style = 1
+        outline_col = "&H00000000"
+        back_col = "&H90000000"
+        outline_val = 0
+        shadow_val = 2
+
+    header = (
+        "[Script Info]\n"
+        "Title: Belgesel Studyosu v2 - Altyazilar (1080p)\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1920\n"
+        "PlayResY: 1080\n"
+        "WrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},{font_px},{primary},{primary},{outline_col},{back_col},"
+        f"{bold},{italic},0,0,100,100,0,0,{border_style},{outline_val},{shadow_val},"
+        f"{alignment},140,140,{margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    content = srt_path.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    ts_re = re.compile(
+        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+    )
+
+    events: list[str] = []
+    intervals: list[tuple[float, float]] = []
+    for block in re.split(r"\n\s*\n", content.strip()):
+        lines = [ln for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        ts_idx = -1
+        match = None
+        for idx_ln, ln in enumerate(lines[:3]):
+            m = ts_re.search(ln)
+            if m:
+                ts_idx = idx_ln
+                match = m
+                break
+        if match is None:
+            continue
+        start_ass = _srt_ts_to_ass(match.group(1), match.group(2), match.group(3), match.group(4))
+        end_ass = _srt_ts_to_ass(match.group(5), match.group(6), match.group(7), match.group(8))
+        s_sec = _srt_ts_to_sec(match.group(1), match.group(2), match.group(3), match.group(4))
+        e_sec = _srt_ts_to_sec(match.group(5), match.group(6), match.group(7), match.group(8))
+        text_lines = [_escape_srt_line_to_ass(ln) for ln in lines[ts_idx + 1 :]]
+        text_lines = [ln for ln in text_lines if ln]
+        if not text_lines:
+            continue
+        ass_text = "\\N".join(text_lines)
+        events.append(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{ass_text}")
+        intervals.append((s_sec, e_sec))
+
+    ass_out_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return intervals
+
+
+def extract_ass_intervals(ass_path: Path) -> list[tuple[float, float]]:
+    """Extracts active (start_sec, end_sec) intervals from an ASS file's Dialogue lines."""
+    content = ass_path.read_text(encoding="utf-8-sig", errors="replace")
+    dlg_re = re.compile(
+        r"^Dialogue:\s*[^,]+,\s*(\d+):(\d{2}):(\d{2})\.(\d{2}),\s*(\d+):(\d{2}):(\d{2})\.(\d{2}),",
+        flags=re.MULTILINE,
+    )
+    intervals: list[tuple[float, float]] = []
+    for m in dlg_re.finditer(content):
+        s_sec = int(m.group(1)) * 3600.0 + int(m.group(2)) * 60.0 + int(m.group(3)) + int(m.group(4)) / 100.0
+        e_sec = int(m.group(5)) * 3600.0 + int(m.group(6)) * 60.0 + int(m.group(7)) + int(m.group(8)) / 100.0
+        intervals.append((s_sec, e_sec))
+    if not intervals and "Dialogue:" in content:
+        return [(0.0, 1e9)]
+    return intervals
+
+
+def has_overlap(intervals: list[tuple[float, float]], t0: float, t1: float, pad: float = 0.15) -> bool:
+    for s, e in intervals:
+        if e >= (t0 - pad) and s <= (t1 + pad):
+            return True
+    return False
+
+
+def resolve_asset_path(raw_path: str, base_dir: Path, extra_search_dirs: list[Path] | None = None) -> Path:
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    candidate = base_dir / p
+    if candidate.exists():
+        return candidate
+    for d in (extra_search_dirs or []):
+        alt = d / p
+        if alt.exists():
+            return alt
+    return candidate
+
+
+def resolve_camera_motion(sc: dict) -> str:
+    raw = str(sc.get("cameraMotion") or "").strip().lower()
+    if raw in VALID_CAMERA_MOTIONS:
+        return raw
+    direction = str(sc.get("zoomDirection") or "uzaklas").strip().lower()
+    return "zoom_in" if direction == "yakinlas" else "zoom_out"
+
+
+def compute_camera_endpoints(
+    motion: str,
+    l_sec: float,
+    zoom_speed: float,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """
+    Returns ((z_start, cx_start, cy_start), (z_end, cx_end, cy_end)) for a full scene clip
+    of duration l_sec. All 7 camera motions stay strictly inside [0, W] x [0, H] at every frame.
+    """
+    max_scale = min(1.0 + l_sec * zoom_speed, 2.0)
+    pan_scale = max(min(1.35, max_scale), min(1.18, 1.08 + l_sec * zoom_speed * 0.5))
+    pan_margin = (0.5 - 0.5 / pan_scale) * 0.85
+
+    if motion == "zoom_in":
+        return ((1.0, 0.5, 0.5), (max_scale, 0.5, 0.5))
+    if motion == "zoom_out":
+        return ((max_scale, 0.5, 0.5), (1.0, 0.5, 0.5))
+    if motion == "pan_left":
+        return ((pan_scale, 0.5 + pan_margin, 0.5), (pan_scale, 0.5 - pan_margin, 0.5))
+    if motion == "pan_right":
+        return ((pan_scale, 0.5 - pan_margin, 0.5), (pan_scale, 0.5 + pan_margin, 0.5))
+    if motion == "tilt_up":
+        return ((pan_scale, 0.5, 0.5 + pan_margin), (pan_scale, 0.5, 0.5 - pan_margin))
+    if motion == "tilt_down":
+        return ((pan_scale, 0.5, 0.5 - pan_margin), (pan_scale, 0.5, 0.5 + pan_margin))
+    if motion == "pan_zoom_diag":
+        z0 = 1.06
+        z1 = max(1.16, min(max_scale + 0.08, 2.0))
+        m0 = (0.5 - 0.5 / z0) * 0.75
+        m1 = (0.5 - 0.5 / z1) * 0.75
+        return ((z0, 0.5 - m0, 0.5 + m0), (z1, 0.5 + m1, 0.5 - m1))
+
+    return ((max_scale, 0.5, 0.5), (1.0, 0.5, 0.5))
+
+
+def lerp_camera_pose(
+    pose_start: tuple[float, float, float],
+    pose_end: tuple[float, float, float],
+    total_frames: int,
+    frame_idx: int,
+) -> tuple[float, float, float]:
+    if total_frames <= 1:
+        return pose_start
+    t = max(0.0, min(1.0, frame_idx / float(total_frames - 1)))
+    z = pose_start[0] + (pose_end[0] - pose_start[0]) * t
+    cx = pose_start[1] + (pose_end[1] - pose_start[1]) * t
+    cy = pose_start[2] + (pose_end[2] - pose_start[2]) * t
+    return (z, cx, cy)
+
+
+def build_perspective_chain(
+    seg_frames: int,
+    pose0: tuple[float, float, float],
+    pose1: tuple[float, float, float],
+    fps: int,
+) -> str:
+    """
+    Sub-pixel smooth 1920x1080 perspective transform supporting all 7 camera motions
+    (zoom_in, zoom_out, pan_left, pan_right, tilt_up, tilt_down, pan_zoom_diag)
+    with zero integer-rounding jitter and mathematically continuous velocity across dissolves.
+    """
+    z0, cx0, cy0 = pose0
+    z1, cx1, cy1 = pose1
+    if seg_frames <= 1:
+        z_expr = f"{z0:.6f}"
+        cx_expr = f"{cx0:.6f}"
+        cy_expr = f"{cy0:.6f}"
+    else:
+        denom = seg_frames - 1
+        t_expr = f"min(in/{denom},1)"
+        z_expr = f"({z0:.6f}+({z1 - z0:.6f})*{t_expr})" if abs(z1 - z0) > 1e-7 else f"{z0:.6f}"
+        cx_expr = f"({cx0:.6f}+({cx1 - cx0:.6f})*{t_expr})" if abs(cx1 - cx0) > 1e-7 else f"{cx0:.6f}"
+        cy_expr = f"({cy0:.6f}+({cy1 - cy0:.6f})*{t_expr})" if abs(cy1 - cy0) > 1e-7 else f"{cy0:.6f}"
+
+    x0 = f"W*({cx_expr}-0.5/{z_expr})"
+    x1 = f"W*({cx_expr}+0.5/{z_expr})"
+    y0 = f"H*({cy_expr}-0.5/{z_expr})"
+    y2 = f"H*({cy_expr}+0.5/{z_expr})"
+    return (
+        "scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,"
+        "crop=1920:1080,setsar=1,format=yuv420p,"
+        f"loop=loop={max(0, seg_frames - 1)}:size=1:start=0,"
+        f"setpts=N/({fps}*TB),"
+        f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
+        f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
+        "interpolation=linear:sense=source:eval=frame"
+    )
+
+
+def build_video_slice_chain(start_frame: int, seg_frames: int, fps: int) -> str:
+    """Extracts an exact [start_frame, start_frame + seg_frames) slice from a prepared CFR 1080p clip."""
+    end_frame = start_frame + seg_frames
+    return (
+        f"trim=start_frame={start_frame}:end_frame={end_frame},"
+        f"setpts=PTS-STARTPTS,settb=1/30000,fps={fps},setsar=1,format=yuv420p"
+    )
+
+
+def build_overlay_suffix(
+    t0_sec: float,
+    rel_sub_ass: str | None,
+    rel_chap_ass: str | None,
+) -> str:
+    if not rel_sub_ass and not rel_chap_ass:
+        return ""
+    parts = [f"setpts=PTS+{t0_sec:.6f}/TB"]
+    if rel_sub_ass:
+        parts.append(f"ass='{rel_sub_ass}'")
+    if rel_chap_ass:
+        parts.append(f"ass='{rel_chap_ass}'")
+    parts.append("setpts=PTS-STARTPTS")
+    return "," + ",".join(parts)
+
+
+def prepare_video_scene(
+    scene_meta: dict,
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+    fps: int,
+    zoom_speed: float,
+    threads_per_worker: int,
+) -> dict:
+    """
+    Standardizes and fits a video/motion scene (1 or more clips) into an exact frame-count
+    1920x1080 @ 30fps CFR yuv420p mezzanine clip so downstream Body & Dissolve segments
+    combine video <-> image <-> motion with zero frame drift.
+    """
+    clips: list[dict] = scene_meta["video_clips"]
+    target_frames: int = scene_meta["l_frames"]
+    target_sec: float = target_frames / float(fps)
+    fit_mode: str = scene_meta["video_fit_mode"]
+    prep_out: Path = scene_meta["prepared_video_path"]
+
+    # Measure effective duration of each sub-clip
+    clip_infos: list[dict] = []
+    source_dur = 0.0
+    for cl in clips:
+        cl_path: Path = cl["path"]
+        raw_dur = probe_media_duration(ffprobe_bin, cl_path)
+        trim_start = max(0.0, float(cl.get("trimStartSec") or 0.0))
+        if trim_start >= raw_dur - 0.05:
+            trim_start = 0.0
+        avail = max(0.05, raw_dur - trim_start)
+        req_dur = cl.get("durationSec")
+        eff_in_dur = min(avail, float(req_dur)) if (req_dur is not None and float(req_dur) > 0.05) else avail
+        speed = float(cl.get("speed") or 1.0)
+        speed = max(0.25, min(4.0, speed))
+        eff_out_dur = eff_in_dur / speed
+        clip_infos.append({
+            "path": cl_path,
+            "trim_start": trim_start,
+            "eff_in_dur": eff_in_dur,
+            "speed": speed,
+            "eff_out_dur": eff_out_dur,
+        })
+        source_dur += eff_out_dur
+
+    source_dur = max(0.05, source_dur)
+    ratio = target_sec / source_dur
+
+    # Decide effective duration adaptation strategy
+    if source_dur >= target_sec - 0.02:
+        strategy = "trim"
+    elif fit_mode == "loop":
+        strategy = "loop"
+    elif fit_mode == "hold_zoom":
+        strategy = "hold_zoom"
+    elif ratio <= 1.35:
+        strategy = "slow_mo"
+    elif fit_mode == "slow_mo" and ratio <= 2.0:
+        strategy = "slow_mo"
+    else:
+        strategy = "loop"
+
+    # Common 1080p CFR standardization filter mandated by v2 spec
+    std_norm = (
+        f"scale=1920:1080:force_original_aspect_ratio=increase,"
+        f"crop=1920:1080,fps={fps},settb=AVTB,setpts=PTS-STARTPTS,setsar=1,format=yuv420p"
+    )
+
+    input_args: list[str] = []
+    filter_parts: list[str] = []
+
+    if strategy == "loop" and len(clip_infos) == 1 and clip_infos[0]["trim_start"] <= 0.001 and abs(clip_infos[0]["speed"] - 1.0) < 1e-4:
+        # Memory-efficient infinite stream loop for single untrimmed clip
+        input_args.extend(["-stream_loop", "-1", "-i", str(clip_infos[0]["path"])])
+        filter_parts.append(f"[0:v]{std_norm}[vcat]")
+    else:
+        repeats = (int(math.ceil(ratio)) + 1) if strategy == "loop" else 1
+        stream_labels: list[str] = []
+        in_idx = 0
+        for _rep in range(repeats):
+            for ci in clip_infos:
+                if ci["trim_start"] > 0.001:
+                    input_args.extend(["-ss", f"{ci['trim_start']:.4f}"])
+                input_args.extend(["-t", f"{ci['eff_in_dur']:.4f}", "-i", str(ci["path"])])
+                lbl = f"vc{in_idx}"
+                speed_f = f"setpts=(PTS-STARTPTS)/{ci['speed']:.6f}," if abs(ci["speed"] - 1.0) > 1e-4 else ""
+                filter_parts.append(f"[{in_idx}:v]{speed_f}{std_norm}[{lbl}]")
+                stream_labels.append(f"[{lbl}]")
+                in_idx += 1
+
+        if len(stream_labels) == 1:
+            filter_parts.append(f"{stream_labels[0]}null[vcat]")
+        else:
+            filter_parts.append(f"{''.join(stream_labels)}concat=n={len(stream_labels)}:v=1:a=0[vcat]")
+
+    # Apply duration fit to [vcat] -> [vfinal]
+    if strategy == "slow_mo":
+        slow_factor = max(1.0, ratio)
+        filter_parts.append(
+            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+            f"tpad=stop_mode=clone:stop_duration=1.0,setsar=1,format=yuv420p[vfinal]"
+        )
+    elif strategy == "hold_zoom":
+        src_frames = max(1, min(target_frames - 1, int(round(source_dur * fps))))
+        tail_pad = max(1.0, target_sec - source_dur + 1.0)
+        z_rate = max(0.0015, zoom_speed) / float(fps)
+        z_expr = f"min(1.0+max(0,in-{src_frames})*{z_rate:.7f},1.6)"
+        x0 = f"(W-W/{z_expr})/2"
+        x1 = f"(W+W/{z_expr})/2"
+        y0 = f"(H-H/{z_expr})/2"
+        y2 = f"(H+H/{z_expr})/2"
+        filter_parts.append(
+            f"[vcat]tpad=stop_mode=clone:stop_duration={tail_pad:.4f},"
+            f"fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+            f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
+            f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
+            f"interpolation=linear:sense=source:eval=frame,"
+            f"setsar=1,format=yuv420p[vfinal]"
+        )
+    else:
+        # trim or loop: add 1s clone safety pad in case source rounding is 1 frame shy
+        filter_parts.append(
+            f"[vcat]tpad=stop_mode=clone:stop_duration=1.0,"
+            f"fps={fps},settb=AVTB,setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vfinal]"
+        )
+
+    fc = ";".join(filter_parts)
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-threads", str(threads_per_worker),
+        *input_args,
+        "-filter_complex", fc,
+        "-map", "[vfinal]",
+        "-frames:v", str(target_frames),
+        "-r", str(fps),
+        "-vsync", "cfr",
+        "-c:v", "libx264",
+        "-crf", "12",
+        "-preset", "ultrafast",
+        "-tune", "fastdecode",
+        "-pix_fmt", "yuv420p",
+        "-video_track_timescale", "30000",
+        "-an",
+        str(prep_out),
+    ]
+    run_cmd(cmd, f"Video hazirlama (Sahne {scene_meta['scene_num']}: {strategy})")
+    scene_meta["fit_strategy_used"] = strategy
+    return scene_meta
+
+
+def render_segment_job(
+    job: dict,
+    ffmpeg_bin: str,
+    base_dir: Path,
+    fps: int,
+    enc_args: list[str],
+    threads_per_worker: int,
+) -> dict:
+    kind = job["kind"]
+    seg_frames = job["frames"]
+    out_path: Path = job["out_path"]
+    t0_sec: float = job["t0_sec"]
+    overlay_suffix = build_overlay_suffix(t0_sec, job["rel_sub_ass"], job["rel_chap_ass"])
+
+    if kind == "body":
+        if job["a_is_video"]:
+            chain_a = build_video_slice_chain(job["a_start_f"], seg_frames, fps)
+            src_a = job["a_video_path"]
+        else:
+            chain_a = build_perspective_chain(seg_frames, job["a_pose0"], job["a_pose1"], fps)
+            src_a = job["a_img_path"]
+
+        vf = f"{chain_a}{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(threads_per_worker),
+            "-i", str(src_a),
+            "-vf", vf,
+            "-frames:v", str(seg_frames),
+            "-r", str(fps),
+            "-vsync", "cfr",
+            *enc_args,
+            "-video_track_timescale", "30000",
+            "-an",
+            str(out_path),
+        ]
+        run_cmd(cmd, f"Sahne {job['scene_num']}: {job['label']}", cwd=base_dir)
+    else:
+        if job["a_is_video"]:
+            chain_a = build_video_slice_chain(job["a_start_f"], seg_frames, fps)
+            src_a = job["a_video_path"]
+        else:
+            chain_a = build_perspective_chain(seg_frames, job["a_pose0"], job["a_pose1"], fps)
+            src_a = job["a_img_path"]
+
+        if job["b_is_video"]:
+            chain_b = build_video_slice_chain(job["b_start_f"], seg_frames, fps)
+            src_b = job["b_video_path"]
+        else:
+            chain_b = build_perspective_chain(seg_frames, job["b_pose0"], job["b_pose1"], fps)
+            src_b = job["b_img_path"]
+
+        trans_dur = seg_frames / float(fps)
+        fc = (
+            f"[0:v]{chain_a},settb=1/30000,fps={fps},format=yuv420p[va];"
+            f"[1:v]{chain_b},settb=1/30000,fps={fps},format=yuv420p[vb];"
+            f"[va][vb]xfade=transition=fade:duration={trans_dur:.6f}:offset=0"
+            f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
+        )
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(threads_per_worker),
+            "-i", str(src_a),
+            "-i", str(src_b),
+            "-filter_complex", fc,
+            "-map", "[vout]",
+            "-frames:v", str(seg_frames),
+            "-r", str(fps),
+            "-vsync", "cfr",
+            *enc_args,
+            "-video_track_timescale", "30000",
+            "-an",
+            str(out_path),
+        ]
+        run_cmd(cmd, f"Gecis {job['label']}", cwd=base_dir)
+
+    return job
+
+
+def build_sfx_mux_command(
+    ffmpeg_bin: str,
+    concat_list_path: Path,
+    audio_path: Path | None,
+    sfx_events: list[dict],
+    total_video_sec: float,
+    final_output: Path,
+) -> list[str]:
+    """
+    Mixes narrator audio (preserving original -16 LUFS without re-normalizing) with delayed SFX
+    events using adelay + amix=normalize=0 + alimiter=limit=-1.0dB, encoded at 48kHz Stereo 320k AAC.
+    """
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", str(concat_list_path),
+    ]
+
+    filter_parts: list[str] = []
+    mix_inputs: list[str] = []
+    next_in_idx = 1
+
+    if audio_path is not None:
+        cmd.extend(["-i", str(audio_path)])
+        filter_parts.append(
+            f"[{next_in_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[narr]"
+        )
+        mix_inputs.append("[narr]")
+        next_in_idx += 1
+    else:
+        filter_parts.append(
+            f"anullsrc=r=48000:cl=stereo:d={max(0.5, total_video_sec):.4f}[narr]"
+        )
+        mix_inputs.append("[narr]")
+
+    for idx, ev in enumerate(sfx_events):
+        cmd.extend(["-i", str(ev["path"])])
+        delay_ms = max(0, int(round(float(ev["atSec"]) * 1000.0)))
+        vol_db = float(ev["volumeDb"])
+        lbl = f"sfx{idx}"
+        filter_parts.append(
+            f"[{next_in_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"volume={vol_db:.2f}dB,adelay={delay_ms}|{delay_ms},asetpts=PTS-STARTPTS[{lbl}]"
+        )
+        mix_inputs.append(f"[{lbl}]")
+        next_in_idx += 1
+
+    mix_count = len(mix_inputs)
+    filter_parts.append(
+        f"{''.join(mix_inputs)}amix=inputs={mix_count}:duration=first:dropout_transition=0:normalize=0,"
+        f"alimiter=limit=-1.0dB[aout]"
+    )
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "0:v:0",
+        "-map", "[aout]",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-ar", "48000",
+        "-ac", "2",
+        "-b:a", "320k",
+        "-movflags", "+faststart",
+        str(final_output),
+    ])
+    return cmd
+
+
+def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            except Exception:
+                pass
+
+    parser = argparse.ArgumentParser(
+        description="Belgesel Studyosu v2.0 - Hibrit Tek-Gecisli 1080p Render Motoru"
+    )
+    parser.add_argument(
+        "--timeline",
+        type=str,
+        default="",
+        help="timeline.json dosya yolu (varsayilan: mevcut klasorde timeline.json).",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default="",
+        help="Cikti video yolu (varsayilan: timeline klasorunde belgesel_1080p.mp4 / .mov).",
+    )
+    parser.add_argument("--no-audio", action="store_true", help="Ses dosyasi olmadan yalnizca goruntu uret.")
+    parser.add_argument("--no-sfx", action="store_true", help="SFX katmanini devre disi birak (-c:a copy korur).")
+    parser.add_argument("--cpu", action="store_true", help="GPU yerine her zaman CPU (libx264) kullan.")
+    parser.add_argument("--workers", type=int, default=0, help="Ayni anda calisacak paralel FFmpeg isci sayisi.")
+    parser.add_argument(
+        "--eta-interval",
+        type=float,
+        default=5.0,
+        help="Toplam kalan sure ozetinin kac dakikada bir tekrar hatirlatilacagi (varsayilan: 5 dk, 0=kapali).",
+    )
+    args = parser.parse_args()
+
+    script_dir = Path(__file__).resolve().parent
+    repo_sfx_dir = script_dir.parent / "assets" / "sfx"
+
+    if args.timeline:
+        timeline_path = Path(args.timeline).resolve()
+    else:
+        cwd_candidate = Path.cwd() / "timeline.json"
+        script_candidate = script_dir / "timeline.json"
+        timeline_path = cwd_candidate if cwd_candidate.exists() else script_candidate
+
+    if not timeline_path.exists():
+        print(f"HATA: timeline.json bulunamadi: {timeline_path}", flush=True)
+        sys.exit(1)
+
+    base_dir = timeline_path.parent
+    ffmpeg_bin, ffprobe_bin = check_ffmpeg()
+
+    with timeline_path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    studio_flow = data.get("studioFlow") if isinstance(data.get("studioFlow"), dict) else {}
+    audio_name = "" if args.no_audio else str(data.get("audioFile") or "").strip()
+    audio_path = resolve_asset_path(audio_name, base_dir) if audio_name else None
+    scenes = data.get("scenes") or []
+    fps = int(data.get("fps", 30))
+    dissolve_sec = float(
+        data.get("dissolveDurationSec", studio_flow.get("transitionDurationSec", 1.0))
+    )
+    zoom_speed = float(data.get("zoomSpeedPerSec", 0.0025))
+    burn_subtitles = bool(data.get("burnSubtitles", False))
+    subtitle_name = str(data.get("subtitleFile") or "subtitles.srt")
+    subtitle_path = resolve_asset_path(subtitle_name, base_dir)
+    burn_chapters = bool(data.get("burnChapterTitles", False))
+    chapters_name = str(data.get("chapterTitlesFile") or "chapters.ass")
+    chapters_path = resolve_asset_path(chapters_name, base_dir)
+
+    if not scenes:
+        print("HATA: timeline.json icinde hic sahne yok.", flush=True)
+        sys.exit(1)
+
+    audio_missing_notice = None
+    if audio_path is not None and not audio_path.exists():
+        audio_missing_notice = audio_name
+        audio_path = None
+        audio_name = ""
+
+    # Resolve SFX events
+    enable_sfx_cfg = studio_flow.get("enableSfx", True)
+    default_sfx_db = float(studio_flow.get("sfxVolumeDb", -20.0))
+    raw_sfx_track = [] if (args.no_sfx or enable_sfx_cfg is False) else (data.get("sfxTrack") or [])
+    valid_sfx_events: list[dict] = []
+    missing: list[str] = []
+
+    for idx_sfx, ev in enumerate(raw_sfx_track):
+        if not isinstance(ev, dict):
+            continue
+        sfx_file = str(ev.get("file") or "").strip()
+        if not sfx_file:
+            continue
+        sfx_path = resolve_asset_path(sfx_file, base_dir, [repo_sfx_dir])
+        if not sfx_path.exists():
+            missing.append(f"SFX dosyasi (#{idx_sfx + 1}): {sfx_file}")
+            continue
+        valid_sfx_events.append({
+            "id": str(ev.get("id") or f"sfx_{idx_sfx + 1}"),
+            "atSec": max(0.0, float(ev.get("atSec", 0.0))),
+            "volumeDb": float(ev.get("volumeDb", default_sfx_db)),
+            "path": sfx_path,
+            "label": str(ev.get("label") or sfx_path.name),
+        })
+
+    if burn_subtitles and not subtitle_path.exists():
+        missing.append(f"Altyazi dosyasi: {subtitle_name}")
+    if burn_chapters and not chapters_path.exists():
+        missing.append(f"Bolum basliklari dosyasi: {chapters_name}")
+
+    # Inspect and validate every scene's media sources (v1 + v2)
+    parsed_scenes: list[dict] = []
+    video_scene_count = 0
+    image_scene_count = 0
+
+    for idx_sc, sc in enumerate(scenes):
+        raw_media_type = str(sc.get("mediaType") or "").strip().lower()
+        filename = str(sc.get("filename") or "").strip()
+        motion_spec = sc.get("motionSpec") if isinstance(sc.get("motionSpec"), dict) else None
+        raw_clips = sc.get("videoClips") if isinstance(sc.get("videoClips"), list) else []
+
+        resolved_clips: list[dict] = []
+        if raw_clips:
+            for cl in raw_clips:
+                if not isinstance(cl, dict):
+                    continue
+                cl_raw = str(cl.get("path") or "").strip()
+                if not cl_raw:
+                    continue
+                cl_p = resolve_asset_path(cl_raw, base_dir)
+                if not cl_p.exists():
+                    missing.append(f"Video klibi (Sahne {idx_sc + 1}): {cl_raw}")
+                resolved_clips.append({
+                    "path": cl_p,
+                    "trimStartSec": cl.get("trimStartSec"),
+                    "durationSec": cl.get("durationSec"),
+                    "speed": cl.get("speed"),
+                })
+
+        # Motion graphic renderedPath priority
+        motion_rendered_path: Path | None = None
+        if raw_media_type == "motion_graphic" and motion_spec and motion_spec.get("renderedPath"):
+            mr_raw = str(motion_spec["renderedPath"]).strip()
+            motion_rendered_path = resolve_asset_path(mr_raw, base_dir)
+            if not motion_rendered_path.exists():
+                missing.append(f"Motion render (Sahne {idx_sc + 1}): {mr_raw}")
+            elif not resolved_clips and motion_rendered_path.suffix.lower() in VIDEO_EXTS:
+                resolved_clips.append({"path": motion_rendered_path})
+
+        primary_path: Path | None = None
+        if motion_rendered_path is not None and not resolved_clips:
+            primary_path = motion_rendered_path
+        elif filename:
+            primary_path = resolve_asset_path(filename, base_dir)
+            if not resolved_clips and not primary_path.exists():
+                missing.append(f"Medya (Sahne {idx_sc + 1}): {filename}")
+            elif not resolved_clips and primary_path.suffix.lower() in VIDEO_EXTS:
+                resolved_clips.append({"path": primary_path})
+        elif not resolved_clips:
+            missing.append(f"Sahne {idx_sc + 1}: filename veya videoClips belirtilmemis")
+
+        is_video = len(resolved_clips) > 0
+        if raw_media_type in (IMAGE_MEDIA_TYPES | VIDEO_MEDIA_TYPES):
+            media_type = raw_media_type
+        else:
+            media_type = "stock_video" if is_video else "ai_image"
+
+        if is_video:
+            video_scene_count += 1
+        else:
+            image_scene_count += 1
+
+        parsed_scenes.append({
+            "raw": sc,
+            "media_type": media_type,
+            "is_video": is_video,
+            "img_path": primary_path,
+            "video_clips": resolved_clips,
+            "video_fit_mode": str(sc.get("videoFitMode") or "").strip().lower(),
+            "camera_motion": resolve_camera_motion(sc),
+            "label": filename or (resolved_clips[0]["path"].name if resolved_clips else f"sahne_{idx_sc + 1}"),
+        })
+
+    if missing:
+        print("HATA: Asagidaki dosyalar bulunamadi:", flush=True)
+        for item in missing[:15]:
+            print(f"  - {item}", flush=True)
+        if len(missing) > 15:
+            print(f"  ... ve {len(missing) - 15} dosya daha.", flush=True)
+        sys.exit(1)
+
+    enc_label, enc_args, is_gpu = detect_video_encoder(ffmpeg_bin, force_cpu=args.cpu)
+    cpu_cores = os.cpu_count() or 4
+    if args.workers > 0:
+        workers = max(1, min(12, args.workers))
+    elif is_gpu:
+        workers = min(3, max(2, cpu_cores // 2))
+    else:
+        workers = 1 if cpu_cores <= 2 else max(2, min(4, cpu_cores // 2))
+    threads_per_worker = max(2, cpu_cores // workers)
+
+    total_scenes = len(parsed_scenes)
+    total_dur = float(data.get("totalAudioDuration", sum(float(s["durationSec"]) for s in scenes)))
+    eta_interval_min = max(0.0, float(args.eta_interval))
+
+    print("=" * 72, flush=True)
+    print("Belgesel Studyosu v2.0 - Hibrit Tek-Gecisli 16:9 1080p Render Motoru", flush=True)
+    if audio_missing_notice:
+        print(
+            f"Bilgi        : '{audio_missing_notice}' bulunamadi -> Sessiz 1080p video uretilecek.",
+            flush=True,
+        )
+    if audio_name:
+        audio_mode = (
+            f"SFX Miks ({len(valid_sfx_events)} efekt | 48kHz 320k AAC, -16 LUFS koruma)"
+            if valid_sfx_events
+            else "Dokunulmadan -c:a copy"
+        )
+        print(f"Ses Dosyasi  : {audio_name} ({fmt_time(total_dur)}) [{audio_mode}]", flush=True)
+    elif valid_sfx_events:
+        print(f"Ses Dosyasi  : Yok (Yalnizca {len(valid_sfx_events)} SFX efekti mikslenecek)", flush=True)
+    else:
+        print(f"Ses Dosyasi  : Yok (Sessiz 16:9 1080p goruntu | {fmt_time(total_dur)})", flush=True)
+    print(
+        f"Sahneler     : {total_scenes} adet ({image_scene_count} resim, {video_scene_count} video/motion) | 1920x1080 @ {fps}fps CFR",
+        flush=True,
+    )
+    print(f"Kodlayici    : {enc_label} | Paralel Isci: {workers} ({threads_per_worker} thread/isci)", flush=True)
+    print(f"Hareket/Gecis: %{zoom_speed * 100:.2f}/sn (7 Kamera Hareketi) + {dissolve_sec:.2f}s Dissolve", flush=True)
+    print(f"Altyazi      : {'ACIK (' + subtitle_name + ')' if burn_subtitles else 'KAPALI'}", flush=True)
+    print(f"Bolum Title  : {'ACIK (' + chapters_name + ')' if burn_chapters else 'KAPALI'}", flush=True)
+    print("=" * 72, flush=True)
+
+    tmp_dir = base_dir / "_belgesel_render_tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    started_at = time.time()
+
+    try:
+        # 1) Altyazi ve bolum basliklarini 1080p ASS olarak bir kez hazirla
+        sub_intervals: list[tuple[float, float]] = []
+        rel_sub_ass: str | None = None
+        if burn_subtitles:
+            sub_ass_path = tmp_dir / "subtitles_1080p.ass"
+            sub_intervals = convert_srt_to_1080p_ass(subtitle_path, sub_ass_path, data.get("subtitleStyle"))
+            if sub_intervals:
+                rel_sub_ass = sub_ass_path.relative_to(base_dir).as_posix()
+
+        chap_intervals: list[tuple[float, float]] = []
+        rel_chap_ass: str | None = None
+        if burn_chapters:
+            chap_copy_path = tmp_dir / "chapters_burn.ass"
+            shutil.copy2(chapters_path, chap_copy_path)
+            chap_intervals = extract_ass_intervals(chap_copy_path)
+            if chap_intervals:
+                rel_chap_ass = chap_copy_path.relative_to(base_dir).as_posix()
+
+        # 2) Kare-hassas (frame-accurate) dilim plani:
+        #    [Body 0, Dissolve 0->1, Body 1, Dissolve 1->2, ..., Body N-1]
+        boundary_frames = [0]
+        cum_sec = 0.0
+        for sc in scenes:
+            cum_sec += float(sc["durationSec"])
+            b = max(boundary_frames[-1] + 2, int(round(cum_sec * fps)))
+            boundary_frames.append(b)
+
+        timeline_frames = [boundary_frames[i + 1] - boundary_frames[i] for i in range(total_scenes)]
+        base_dissolve_frames = max(0, int(round(dissolve_sec * fps)))
+        trans_frames: list[int] = []
+        for i in range(total_scenes - 1):
+            tf = min(base_dissolve_frames, max(0, timeline_frames[i] - 1), max(0, timeline_frames[i + 1] - 1))
+            if tf < 2:
+                tf = 0
+            trans_frames.append(tf)
+
+        scene_meta: list[dict] = []
+        video_prep_list: list[dict] = []
+
+        for i, ps in enumerate(parsed_scenes):
+            head_f = trans_frames[i - 1] if i > 0 else 0
+            tail_f = trans_frames[i] if i < total_scenes - 1 else 0
+            l_frames = timeline_frames[i] + tail_f
+            l_sec = l_frames / float(fps)
+            pose_start, pose_end = compute_camera_endpoints(ps["camera_motion"], l_sec, zoom_speed)
+
+            prep_path = tmp_dir / f"prep_scene_{i:04d}.mp4" if ps["is_video"] else None
+            meta = {
+                "scene_num": i + 1,
+                "media_type": ps["media_type"],
+                "is_video": ps["is_video"],
+                "img_path": ps["img_path"],
+                "video_clips": ps["video_clips"],
+                "video_fit_mode": ps["video_fit_mode"],
+                "prepared_video_path": prep_path,
+                "fit_strategy_used": "",
+                "label": ps["label"],
+                "camera_motion": ps["camera_motion"],
+                "head_f": head_f,
+                "tail_f": tail_f,
+                "timeline_f": timeline_frames[i],
+                "l_frames": l_frames,
+                "pose_start": pose_start,
+                "pose_end": pose_end,
+            }
+            scene_meta.append(meta)
+            if ps["is_video"]:
+                video_prep_list.append(meta)
+
+        # 2.5) Video / Motion sahnelerini paralel olarak 1080p 30fps CFR standardina hazirla
+        if video_prep_list:
+            print(f"\nVideo & animasyon sahneleri 1080p/30fps standardina hazirlaniyor ({len(video_prep_list)} sahne)...", flush=True)
+            with ThreadPoolExecutor(max_workers=workers) as prep_pool:
+                prep_futs = [
+                    prep_pool.submit(
+                        prepare_video_scene,
+                        sm,
+                        ffmpeg_bin,
+                        ffprobe_bin,
+                        fps,
+                        zoom_speed,
+                        threads_per_worker,
+                    )
+                    for sm in video_prep_list
+                ]
+                for fut in as_completed(prep_futs):
+                    done_sm = fut.result()
+                    print(
+                        f"  [Hazir] Sahne {done_sm['scene_num']:03d}: {done_sm['label']} "
+                        f"({done_sm['media_type']} | {done_sm['fit_strategy_used']} | {done_sm['l_frames']} kare)",
+                        flush=True,
+                    )
+
+        # 3) Body & Dissolve dilim islerini olustur
+        jobs: list[dict] = []
+        ordered_segment_files: list[Path] = []
+        seg_counter = 0
+
+        for i in range(total_scenes):
+            sm = scene_meta[i]
+            body_f = sm["timeline_f"] - sm["head_f"]
+            if body_f > 0:
+                t0_f = boundary_frames[i] + sm["head_f"]
+                t0_sec = t0_f / float(fps)
+                t1_sec = (t0_f + body_f) / float(fps)
+                out_p = tmp_dir / f"seg_{seg_counter:05d}_body.mp4"
+                seg_counter += 1
+                ordered_segment_files.append(out_p)
+                jobs.append({
+                    "kind": "body",
+                    "scene_num": i + 1,
+                    "label": sm["label"],
+                    "media_type": sm["media_type"],
+                    "camera_motion": sm["camera_motion"],
+                    "fit_strategy": sm["fit_strategy_used"],
+                    "a_is_video": sm["is_video"],
+                    "a_img_path": sm["img_path"],
+                    "a_video_path": sm["prepared_video_path"],
+                    "a_start_f": sm["head_f"],
+                    "a_pose0": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["head_f"]),
+                    "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"] - 1),
+                    "frames": body_f,
+                    "work_weight": float(body_f),
+                    "t0_sec": t0_sec,
+                    "rel_sub_ass": rel_sub_ass if (rel_sub_ass and has_overlap(sub_intervals, t0_sec, t1_sec)) else None,
+                    "rel_chap_ass": rel_chap_ass if (rel_chap_ass and has_overlap(chap_intervals, t0_sec, t1_sec)) else None,
+                    "out_path": out_p,
+                })
+
+            if i < total_scenes - 1 and trans_frames[i] > 0:
+                tf = trans_frames[i]
+                sm_next = scene_meta[i + 1]
+                t0_f = boundary_frames[i + 1]
+                t0_sec = t0_f / float(fps)
+                t1_sec = (t0_f + tf) / float(fps)
+                out_p = tmp_dir / f"seg_{seg_counter:05d}_xfade.mp4"
+                seg_counter += 1
+                ordered_segment_files.append(out_p)
+                jobs.append({
+                    "kind": "dissolve",
+                    "scene_num": i + 1,
+                    "label": f"{i + 1}->{i + 2}",
+                    "a_is_video": sm["is_video"],
+                    "a_img_path": sm["img_path"],
+                    "a_video_path": sm["prepared_video_path"],
+                    "a_start_f": sm["timeline_f"],
+                    "a_pose0": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"]),
+                    "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
+                    "b_is_video": sm_next["is_video"],
+                    "b_img_path": sm_next["img_path"],
+                    "b_video_path": sm_next["prepared_video_path"],
+                    "b_start_f": 0,
+                    "b_pose0": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], 0),
+                    "b_pose1": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], tf - 1),
+                    "frames": tf,
+                    "work_weight": float(tf) * 1.85,
+                    "t0_sec": t0_sec,
+                    "rel_sub_ass": rel_sub_ass if (rel_sub_ass and has_overlap(sub_intervals, t0_sec, t1_sec)) else None,
+                    "rel_chap_ass": rel_chap_ass if (rel_chap_ass and has_overlap(chap_intervals, t0_sec, t1_sec)) else None,
+                    "out_path": out_p,
+                })
+
+        total_video_frames = boundary_frames[-1]
+        total_video_sec = total_video_frames / float(fps)
+        total_work_weight = sum(j["work_weight"] for j in jobs)
+        total_bodies = sum(1 for j in jobs if j["kind"] == "body")
+
+        progress_lock = threading.Lock()
+        done_weight = 0.0
+        done_frames = 0
+        done_bodies = 0
+        last_done_elapsed = 0.0
+        stop_heartbeat = threading.Event()
+
+        def format_eta_snapshot() -> tuple[float, float, float | None, str]:
+            elapsed = max(0.001, time.time() - started_at)
+            pct = (done_weight / total_work_weight * 100.0) if total_work_weight > 0 else 0.0
+            if done_weight <= 0.0 or last_done_elapsed <= 0.0:
+                return (pct, elapsed, None, "--:--")
+            remaining_weight = max(0.0, total_work_weight - done_weight)
+            if remaining_weight <= 0.0:
+                eta_sec = 4.0
+            else:
+                base_eta = (last_done_elapsed / done_weight) * remaining_weight
+                since_last = max(0.0, elapsed - last_done_elapsed)
+                eta_sec = base_eta - since_last
+                if eta_sec < 5.0:
+                    eta_sec = max(5.0, (elapsed / done_weight) * remaining_weight)
+                eta_sec += 4.0
+            finish_clock = (datetime.now() + timedelta(seconds=eta_sec)).strftime("%H:%M")
+            return (pct, elapsed, eta_sec, finish_clock)
+
+        def heartbeat_loop() -> None:
+            interval_sec = eta_interval_min * 60.0
+            first_wait = min(60.0, interval_sec)
+            if stop_heartbeat.wait(first_wait):
+                return
+            while not stop_heartbeat.is_set():
+                with progress_lock:
+                    pct, elapsed, eta_sec, finish_clock = format_eta_snapshot()
+                    cur_bodies = done_bodies
+                    cur_vid_sec = done_frames / float(fps)
+                    now_clock = datetime.now().strftime("%H:%M")
+                    eta_line = (
+                        f"~{fmt_time(eta_sec)} (Tahmini bitis: {finish_clock})"
+                        if eta_sec is not None
+                        else "Hesaplaniyor (ilk sahneler isleniyor)..."
+                    )
+                    print(
+                        f"\n{'=' * 72}\n"
+                        f"[DURUM OZETI - {now_clock}]\n"
+                        f"  Ilerleme          : %{pct:5.1f} ({cur_bodies}/{total_bodies} sahne | "
+                        f"{fmt_time(cur_vid_sec)} / {fmt_time(total_video_sec)} video)\n"
+                        f"  Gecen Sure        : {fmt_time(elapsed)}\n"
+                        f"  TOPLAM KALAN SURE : {eta_line}\n"
+                        f"{'=' * 72}",
+                        flush=True,
+                    )
+                if stop_heartbeat.wait(interval_sec):
+                    break
+
+        heartbeat_thread: threading.Thread | None = None
+        if eta_interval_min > 0:
+            heartbeat_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+            heartbeat_thread.start()
+
+        print(f"\nTek gecisli paralel render basliyor ({len(jobs)} dilim, {workers} isci)...", flush=True)
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_to_job = {
+                    pool.submit(
+                        render_segment_job,
+                        job,
+                        ffmpeg_bin,
+                        base_dir,
+                        fps,
+                        enc_args,
+                        threads_per_worker,
+                    ): job
+                    for job in jobs
+                }
+                for fut in as_completed(future_to_job):
+                    finished = fut.result()
+                    with progress_lock:
+                        done_weight += finished["work_weight"]
+                        done_frames += finished["frames"]
+                        last_done_elapsed = max(0.001, time.time() - started_at)
+                        if finished["kind"] == "body":
+                            done_bodies += 1
+                            pct, elapsed, eta_sec, finish_clock = format_eta_snapshot()
+                            eta_txt = (
+                                f"TOPLAM KALAN: ~{fmt_time(eta_sec)} (Bitis ~{finish_clock})"
+                                if eta_sec is not None
+                                else "TOPLAM KALAN: Hesaplaniyor..."
+                            )
+                            if finished["a_is_video"]:
+                                tag_txt = f"{finished['media_type']}/{finished['fit_strategy'] or 'video'}"
+                            else:
+                                tag_txt = CAMERA_MOTION_LABELS.get(
+                                    finished["camera_motion"], finished["camera_motion"]
+                                )
+                            ov_tags = []
+                            if finished["rel_sub_ass"]:
+                                ov_tags.append("Altyazi")
+                            if finished["rel_chap_ass"]:
+                                ov_tags.append("Baslik")
+                            ov_str = f" [{'+'.join(ov_tags)}]" if ov_tags else ""
+                            print(
+                                f"[Sahne {done_bodies:03d}/{total_bodies:03d} | %{pct:5.1f}] "
+                                f"{finished['label']} ({tag_txt}{ov_str}) | "
+                                f"Gecen: {fmt_time(elapsed)} | {eta_txt}",
+                                flush=True,
+                            )
+        finally:
+            stop_heartbeat.set()
+            if heartbeat_thread is not None:
+                heartbeat_thread.join(timeout=2.0)
+
+        # 4) Final birlestirme + orijinal ses (-c:a copy) veya SFX miks (48kHz Stereo 320k AAC)
+        concat_list_path = tmp_dir / "concat_list.txt"
+        concat_lines = [f"file '{p.name}'" for p in ordered_segment_files]
+        concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+        if args.output:
+            final_output = Path(args.output).resolve()
+            final_output.parent.mkdir(parents=True, exist_ok=True)
+        elif valid_sfx_events:
+            final_output = base_dir / "belgesel_1080p.mp4"
+        elif audio_path is not None and audio_path.suffix.lower() in LOSSLESS_AUDIO_EXTS:
+            final_output = base_dir / "belgesel_1080p.mov"
+        else:
+            final_output = base_dir / "belgesel_1080p.mp4"
+
+        if valid_sfx_events:
+            print(
+                f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {len(valid_sfx_events)} SFX "
+                f"anlatici sesine karistiriliyor (48kHz Stereo 320k AAC)...",
+                flush=True,
+            )
+            mux_cmd = build_sfx_mux_command(
+                ffmpeg_bin=ffmpeg_bin,
+                concat_list_path=concat_list_path,
+                audio_path=audio_path,
+                sfx_events=valid_sfx_events,
+                total_video_sec=total_video_sec,
+                final_output=final_output,
+            )
+        elif audio_path is None:
+            print("\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor...", flush=True)
+            mux_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(concat_list_path),
+                "-c:v", "copy",
+                "-an",
+                "-movflags", "+faststart",
+                str(final_output),
+            ]
+        elif final_output.suffix.lower() == ".mov" and audio_path.suffix.lower() in LOSSLESS_AUDIO_EXTS:
+            print(
+                "\nTum dilimler kayipsiz (-c:v copy) ve orijinal PCM ses dokunulmadan (-c:a copy) "
+                "Filmora uyumlu MOV olarak kaydediliyor...",
+                flush=True,
+            )
+            mux_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(concat_list_path),
+                "-i", str(audio_path),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "copy",
+                str(final_output),
+            ]
+        else:
+            print(
+                "\nTum dilimler kayipsiz (-c:v copy) ve orijinal ses dokunulmadan (-c:a copy) "
+                "MP4 videoya birlestiriliyor...",
+                flush=True,
+            )
+            mux_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(concat_list_path),
+                "-i", str(audio_path),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "copy",
+                "-movflags", "+faststart",
+                str(final_output),
+            ]
+
+        run_cmd(mux_cmd, "Final video ve ses birlestirme")
+
+        total_elapsed = time.time() - started_at
+        speed_x = total_video_sec / max(0.1, total_elapsed)
+        print("\n" + "=" * 72, flush=True)
+        print(f"TAMAMLANDI! Cikti dosyasi : {final_output.name}", flush=True)
+        print(f"Toplam video suresi       : {fmt_time(total_video_sec)} ({total_video_frames} kare @ {fps}fps CFR)", flush=True)
+        print(f"Toplam render suresi      : {fmt_time(total_elapsed)} ({speed_x:.2f}x gercek zamanli)", flush=True)
+        print(f"Kullanilan kodlayici      : {enc_label}", flush=True)
+        print("=" * 72, flush=True)
+
+    except Exception as exc:
+        print(f"\n{exc}", flush=True)
+        sys.exit(1)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

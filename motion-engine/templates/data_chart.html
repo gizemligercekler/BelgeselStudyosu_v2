@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Data Chart — BelgeselStudyosu v2</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #070B13;
+    color: #F1F5F9;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    padding: 78px 110px 72px 110px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    background:
+      radial-gradient(ellipse 72% 58% at 50% 42%, rgba(217, 155, 38, 0.09) 0%, rgba(12, 18, 30, 0.55) 55%, #06090F 100%),
+      linear-gradient(160deg, #0D1422 0%, #070B13 100%);
+    overflow: hidden;
+  }
+
+  .bg-grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(to right, rgba(217, 155, 38, 0.035) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(217, 155, 38, 0.035) 1px, transparent 1px);
+    background-size: 80px 80px;
+    pointer-events: none;
+  }
+
+  .grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.055;
+    pointer-events: none;
+    mix-blend-mode: overlay;
+  }
+
+  .vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 80% 76% at 50% 50%, transparent 48%, rgba(2, 4, 9, 0.78) 100%);
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  .header {
+    position: relative;
+    z-index: 5;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 40px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    padding-bottom: 26px;
+  }
+
+  .header-left {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: #E3AA3B;
+  }
+  .eyebrow-bar {
+    width: 34px;
+    height: 3px;
+    background: #D99B26;
+    border-radius: 2px;
+  }
+
+  .title {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 52px;
+    font-weight: 600;
+    line-height: 1.12;
+    color: #F8FAFC;
+    letter-spacing: -0.01em;
+  }
+
+  .subtitle {
+    font-size: 22px;
+    color: #94A3B8;
+    font-weight: 400;
+  }
+
+  .unit-pill {
+    flex-shrink: 0;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 18px;
+    letter-spacing: 0.08em;
+    color: #F5CE75;
+    padding: 10px 20px;
+    border-radius: 6px;
+    border: 1px solid rgba(217, 155, 38, 0.38);
+    background: rgba(217, 155, 38, 0.1);
+  }
+
+  /* Main visualization container */
+  .viz-wrap {
+    position: relative;
+    z-index: 5;
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 26px;
+  }
+
+  .chart-panel {
+    width: 1700px;
+    height: 700px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(11, 16, 27, 0.72);
+    box-shadow: 0 32px 80px rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+  }
+
+  #chartSvg {
+    width: 1700px;
+    height: 700px;
+    display: block;
+  }
+
+  /* Counter mode layout */
+  .counter-grid {
+    width: 100%;
+    height: 100%;
+    padding: 54px 64px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 40px;
+  }
+
+  .counter-card {
+    flex: 1;
+    max-width: 780px;
+    height: 100%;
+    max-height: 520px;
+    border-radius: 10px;
+    border: 1px solid rgba(217, 155, 38, 0.25);
+    background:
+      radial-gradient(ellipse 90% 70% at 50% 25%, rgba(217, 155, 38, 0.12) 0%, transparent 70%),
+      linear-gradient(170deg, rgba(22, 30, 46, 0.92) 0%, rgba(11, 16, 26, 0.96) 100%);
+    padding: 46px 42px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: center;
+    text-align: center;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  }
+
+  .counter-card.single {
+    max-width: 1080px;
+    padding: 64px 72px;
+  }
+
+  .counter-label {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 32px;
+    color: #CBD5E1;
+    letter-spacing: 0.02em;
+  }
+  .counter-card.single .counter-label { font-size: 40px; }
+
+  .counter-value-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 16px;
+    margin: 18px 0;
+  }
+
+  .counter-number {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 98px;
+    font-weight: 700;
+    color: #F7D37A;
+    text-shadow: 0 0 38px rgba(217, 155, 38, 0.38);
+    letter-spacing: -0.02em;
+  }
+  .counter-card.single .counter-number { font-size: 148px; }
+  .counter-card.dense .counter-number { font-size: 72px; }
+
+  .counter-unit {
+    font-size: 30px;
+    color: #D99B26;
+    font-weight: 600;
+  }
+  .counter-card.single .counter-unit { font-size: 42px; }
+
+  .counter-bar-track {
+    width: 100%;
+    height: 10px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .counter-bar-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 6px;
+    background: linear-gradient(90deg, #A97014 0%, #D99B26 60%, #F9DC86 100%);
+    box-shadow: 0 0 18px rgba(217, 155, 38, 0.55);
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="bg-grid"></div>
+    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="g"><feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" /><feColorMatrix type="saturate" values="0" /></filter>
+      <rect width="1920" height="1080" filter="url(#g)" />
+    </svg>
+
+    <header id="header" class="header">
+      <div class="header-left">
+        <div class="eyebrow">
+          <span class="eyebrow-bar"></span>
+          <span id="eyebrowText">VERİ ANALİZİ</span>
+        </div>
+        <h1 id="titleEl" class="title">Tarihsel Karşılaştırma</h1>
+        <p id="subtitleEl" class="subtitle"></p>
+      </div>
+      <div id="unitPill" class="unit-pill" style="display:none;"></div>
+    </header>
+
+    <div class="viz-wrap">
+      <div id="chartPanel" class="chart-panel">
+        <svg id="chartSvg" viewBox="0 0 1700 700" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div id="counterGrid" class="counter-grid" style="display:none;"></div>
+      </div>
+    </div>
+
+    <div class="vignette"></div>
+  </div>
+
+<script>
+(function () {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const DEFAULT_DATA = {
+    title: "Roma İmparatorluğu Nüfus Tahmini",
+    subtitle: "Dönemlere göre tahmini milyon kişi dağılımı",
+    chartType: "bar",
+    unit: "Milyon",
+    items: [
+      { label: "M.Ö. 27", value: 45 },
+      { label: "M.S. 50", value: 54 },
+      { label: "M.S. 117", value: 68 },
+      { label: "M.S. 165", value: 72 },
+      { label: "M.S. 300", value: 58 }
+    ]
+  };
+
+  let state = {
+    chartType: "bar",
+    unit: "",
+    items: [],
+    maxVal: 100,
+    barNodes: [],
+    linePath: null,
+    lineTotalLen: 0,
+    areaPath: null,
+    lineDots: [],
+    counterNodes: []
+  };
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function svgEl(tag, attrs, textContent) {
+    const el = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, String(v));
+      }
+    }
+    if (textContent !== undefined) el.textContent = String(textContent);
+    return el;
+  }
+
+  function formatNumber(val, decimals) {
+    if (!Number.isFinite(val)) return "0";
+    if (decimals > 0) {
+      return val.toLocaleString("tr-TR", {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals
+      });
+    }
+    return Math.round(val).toLocaleString("tr-TR");
+  }
+
+  function detectDecimals(items) {
+    for (const it of items) {
+      if (Math.abs(it.value - Math.round(it.value)) > 0.001) return 1;
+    }
+    return 0;
+  }
+
+  function niceMax(maxVal) {
+    if (maxVal <= 0) return 10;
+    const exp = Math.floor(Math.log10(maxVal));
+    const base = Math.pow(10, exp);
+    const frac = maxVal / base;
+    let niceFrac = 10;
+    if (frac <= 1.1) niceFrac = 1.2;
+    else if (frac <= 1.5) niceFrac = 1.6;
+    else if (frac <= 2.0) niceFrac = 2.2;
+    else if (frac <= 2.5) niceFrac = 3.0;
+    else if (frac <= 4.0) niceFrac = 4.5;
+    else if (frac <= 5.0) niceFrac = 6.0;
+    else if (frac <= 8.0) niceFrac = 9.0;
+    return niceFrac * base;
+  }
+
+  function buildDefs(svg) {
+    const defs = svgEl("defs");
+
+    const barGrad = svgEl("linearGradient", { id: "barGrad", x1: "0%", y1: "100%", x2: "0%", y2: "0%" });
+    barGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#7D4E0D", "stop-opacity": "0.85" }));
+    barGrad.appendChild(svgEl("stop", { offset: "55%", "stop-color": "#D99B26", "stop-opacity": "0.95" }));
+    barGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#FBE08C", "stop-opacity": "1" }));
+    defs.appendChild(barGrad);
+
+    const areaGrad = svgEl("linearGradient", { id: "areaGrad", x1: "0%", y1: "0%", x2: "0%", y2: "100%" });
+    areaGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#D99B26", "stop-opacity": "0.38" }));
+    areaGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#D99B26", "stop-opacity": "0.01" }));
+    defs.appendChild(areaGrad);
+
+    const glow = svgEl("filter", { id: "amberGlow", x: "-20%", y: "-20%", width: "140%", height: "140%" });
+    glow.appendChild(svgEl("feGaussianBlur", { stdDeviation: "5", result: "blur" }));
+    const merge = svgEl("feMerge");
+    merge.appendChild(svgEl("feMergeNode", { in: "blur" }));
+    merge.appendChild(svgEl("feMergeNode", { in: "SourceGraphic" }));
+    glow.appendChild(merge);
+    defs.appendChild(glow);
+
+    svg.appendChild(defs);
+  }
+
+  function drawAxesAndGrid(svg, plot, maxAxisVal, decimals) {
+    const ticks = 4;
+    for (let i = 0; i <= ticks; i++) {
+      const frac = i / ticks;
+      const y = plot.bottom - frac * plot.height;
+      const val = frac * maxAxisVal;
+      svg.appendChild(svgEl("line", {
+        x1: plot.left,
+        y1: y,
+        x2: plot.right,
+        y2: y,
+        stroke: i === 0 ? "rgba(217, 155, 38, 0.42)" : "rgba(148, 163, 184, 0.14)",
+        "stroke-width": i === 0 ? "2" : "1",
+        "stroke-dasharray": i === 0 ? "" : "6 8"
+      }));
+      svg.appendChild(svgEl("text", {
+        x: plot.left - 22,
+        y: y + 6,
+        fill: "#7E8FA6",
+        "font-family": "Consolas, monospace",
+        "font-size": "18",
+        "text-anchor": "end"
+      }, formatNumber(val, decimals)));
+    }
+  }
+
+  function buildBarChart(svg, items, unit, decimals) {
+    const plot = { left: 150, right: 1620, top: 88, bottom: 585, width: 1470, height: 497 };
+    const maxItemVal = Math.max(1, ...items.map(i => Math.max(0, i.value)));
+    const maxAxisVal = niceMax(maxItemVal);
+    state.maxVal = maxAxisVal;
+
+    drawAxesAndGrid(svg, plot, maxAxisVal, decimals);
+
+    const n = items.length;
+    const slotW = plot.width / n;
+    const barW = Math.min(160, Math.max(52, slotW * 0.52));
+
+    state.barNodes = [];
+
+    items.forEach((item, idx) => {
+      const cx = plot.left + slotW * (idx + 0.5);
+      const x = cx - barW / 2;
+      const targetH = Math.max(4, (Math.max(0, item.value) / maxAxisVal) * plot.height);
+
+      // Subtle background track
+      svg.appendChild(svgEl("rect", {
+        x,
+        y: plot.top,
+        width: barW,
+        height: plot.height,
+        rx: 5,
+        fill: "rgba(255, 255, 255, 0.025)"
+      }));
+
+      const rect = svgEl("rect", {
+        x,
+        y: plot.bottom,
+        width: barW,
+        height: 0,
+        rx: 5,
+        fill: "url(#barGrad)"
+      });
+      svg.appendChild(rect);
+
+      const cap = svgEl("rect", {
+        x,
+        y: plot.bottom,
+        width: barW,
+        height: 4,
+        rx: 2,
+        fill: "#FFF4CC",
+        opacity: 0
+      });
+      svg.appendChild(cap);
+
+      const valText = svgEl("text", {
+        x: cx,
+        y: plot.bottom - 16,
+        fill: "#FCE4A6",
+        "font-family": "Consolas, monospace",
+        "font-size": n > 6 ? "20" : "24",
+        "font-weight": "700",
+        "text-anchor": "middle",
+        opacity: 0
+      }, "");
+      svg.appendChild(valText);
+
+      const labelText = svgEl("text", {
+        x: cx,
+        y: plot.bottom + 46,
+        fill: "#CBD5E1",
+        "font-family": "'Segoe UI', Arial, sans-serif",
+        "font-size": n > 6 ? "19" : "22",
+        "font-weight": "600",
+        "text-anchor": "middle"
+      }, item.label.length > 18 ? item.label.slice(0, 17) + "…" : item.label);
+      svg.appendChild(labelText);
+
+      state.barNodes.push({
+        rect,
+        cap,
+        valText,
+        targetH,
+        bottomY: plot.bottom,
+        value: item.value,
+        unit,
+        decimals
+      });
+    });
+  }
+
+  function buildLineChart(svg, items, unit, decimals) {
+    const plot = { left: 150, right: 1610, top: 96, bottom: 580, width: 1460, height: 484 };
+    const maxItemVal = Math.max(1, ...items.map(i => Math.max(0, i.value)));
+    const maxAxisVal = niceMax(maxItemVal);
+    state.maxVal = maxAxisVal;
+
+    drawAxesAndGrid(svg, plot, maxAxisVal, decimals);
+
+    const n = items.length;
+    const pts = items.map((item, idx) => {
+      const fracX = n === 1 ? 0.5 : idx / (n - 1);
+      const x = plot.left + 40 + fracX * (plot.width - 80);
+      const y = plot.bottom - (Math.max(0, item.value) / maxAxisVal) * plot.height;
+      return { x, y, item, fracX };
+    });
+
+    // Smooth cubic Bezier path through points
+    let dLine = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i];
+      const p1 = pts[i + 1];
+      const dx = (p1.x - p0.x) * 0.42;
+      dLine += ` C ${(p0.x + dx).toFixed(2)} ${p0.y.toFixed(2)}, ${(p1.x - dx).toFixed(2)} ${p1.y.toFixed(2)}, ${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`;
+    }
+
+    const dArea = `${dLine} L ${pts[pts.length - 1].x.toFixed(2)} ${plot.bottom} L ${pts[0].x.toFixed(2)} ${plot.bottom} Z`;
+
+    const areaPath = svgEl("path", { d: dArea, fill: "url(#areaGrad)", opacity: 0 });
+    svg.appendChild(areaPath);
+
+    const linePath = svgEl("path", {
+      d: dLine,
+      fill: "none",
+      stroke: "#E8B038",
+      "stroke-width": "5",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      filter: "url(#amberGlow)"
+    });
+    svg.appendChild(linePath);
+
+    const totalLen = linePath.getTotalLength ? linePath.getTotalLength() : 1600;
+    linePath.setAttribute("stroke-dasharray", String(totalLen));
+    linePath.setAttribute("stroke-dashoffset", String(totalLen));
+
+    state.linePath = linePath;
+    state.lineTotalLen = totalLen;
+    state.areaPath = areaPath;
+    state.lineDots = [];
+
+    pts.forEach((pt) => {
+      // Vertical guide tick
+      svg.appendChild(svgEl("line", {
+        x1: pt.x, y1: plot.bottom, x2: pt.x, y2: plot.bottom + 10,
+        stroke: "rgba(217, 155, 38, 0.45)", "stroke-width": "2"
+      }));
+
+      // X-axis label
+      svg.appendChild(svgEl("text", {
+        x: pt.x,
+        y: plot.bottom + 46,
+        fill: "#CBD5E1",
+        "font-family": "'Segoe UI', Arial, sans-serif",
+        "font-size": n > 6 ? "18" : "22",
+        "font-weight": "600",
+        "text-anchor": "middle"
+      }, pt.item.label.length > 16 ? pt.item.label.slice(0, 15) + "…" : pt.item.label));
+
+      const g = svgEl("g", { opacity: 0 });
+      g.appendChild(svgEl("circle", {
+        cx: pt.x, cy: pt.y, r: 16,
+        fill: "rgba(217, 155, 38, 0.22)"
+      }));
+      g.appendChild(svgEl("circle", {
+        cx: pt.x, cy: pt.y, r: 8,
+        fill: "#FFF4CC", stroke: "#D99B26", "stroke-width": "3.5"
+      }));
+
+      const valLabel = unit
+        ? `${formatNumber(pt.item.value, decimals)} ${unit}`
+        : formatNumber(pt.item.value, decimals);
+      const pillW = Math.max(88, valLabel.length * 13 + 26);
+      const pillY = Math.max(22, pt.y - 54);
+      g.appendChild(svgEl("rect", {
+        x: pt.x - pillW / 2,
+        y: pillY,
+        width: pillW,
+        height: 34,
+        rx: 5,
+        fill: "rgba(11, 16, 27, 0.92)",
+        stroke: "rgba(217, 155, 38, 0.55)",
+        "stroke-width": "1.5"
+      }));
+      g.appendChild(svgEl("text", {
+        x: pt.x,
+        y: pillY + 23,
+        fill: "#FCE4A6",
+        "font-family": "Consolas, monospace",
+        "font-size": "19",
+        "font-weight": "700",
+        "text-anchor": "middle"
+      }, valLabel));
+
+      svg.appendChild(g);
+      state.lineDots.push({ g, fracX: pt.fracX });
+    });
+  }
+
+  function buildCounterView(gridEl, items, unit, decimals) {
+    gridEl.innerHTML = "";
+    state.counterNodes = [];
+    const shown = items.slice(0, 4);
+    const maxVal = Math.max(1, ...shown.map(i => Math.abs(i.value)));
+
+    shown.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "counter-card" + (shown.length === 1 ? " single" : shown.length >= 4 ? " dense" : "");
+
+      const lbl = document.createElement("div");
+      lbl.className = "counter-label";
+      lbl.textContent = item.label;
+
+      const row = document.createElement("div");
+      row.className = "counter-value-row";
+      const numEl = document.createElement("span");
+      numEl.className = "counter-number";
+      numEl.textContent = "0";
+      row.appendChild(numEl);
+
+      if (unit) {
+        const unitEl = document.createElement("span");
+        unitEl.className = "counter-unit";
+        unitEl.textContent = unit;
+        row.appendChild(unitEl);
+      }
+
+      const track = document.createElement("div");
+      track.className = "counter-bar-track";
+      const fill = document.createElement("div");
+      fill.className = "counter-bar-fill";
+      track.appendChild(fill);
+
+      card.appendChild(lbl);
+      card.appendChild(row);
+      card.appendChild(track);
+      gridEl.appendChild(card);
+
+      state.counterNodes.push({
+        card,
+        numEl,
+        fill,
+        value: item.value,
+        fillTargetPct: Math.max(18, Math.min(100, (Math.abs(item.value) / maxVal) * 100)),
+        decimals
+      });
+    });
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const chartType = (data.chartType === "line" || data.chartType === "counter") ? data.chartType : "bar";
+    const unit = String(data.unit || "").trim();
+    const rawItems = Array.isArray(data.items) ? data.items : [];
+    const items = rawItems
+      .map(it => ({ label: String(it?.label || "").trim(), value: Number(it?.value) }))
+      .filter(it => it.label && Number.isFinite(it.value))
+      .slice(0, 8);
+    const finalItems = items.length > 0 ? items : DEFAULT_DATA.items;
+    const decimals = detectDecimals(finalItems);
+
+    document.getElementById("titleEl").textContent = String(data.title || DEFAULT_DATA.title);
+    document.getElementById("subtitleEl").textContent = String(data.subtitle || "");
+    document.getElementById("eyebrowText").textContent =
+      chartType === "counter" ? "ÖNE ÇIKAN VERİ" : chartType === "line" ? "TREND ANALİZİ" : "VERİ KARŞILAŞTIRMASI";
+
+    const unitPill = document.getElementById("unitPill");
+    if (unit) {
+      unitPill.style.display = "block";
+      unitPill.textContent = "BİRİM: " + unit.toLocaleUpperCase("tr-TR");
+    } else {
+      unitPill.style.display = "none";
+    }
+
+    const svg = document.getElementById("chartSvg");
+    const counterGrid = document.getElementById("counterGrid");
+    svg.innerHTML = "";
+    state = {
+      chartType,
+      unit,
+      items: finalItems,
+      maxVal: 100,
+      barNodes: [],
+      linePath: null,
+      lineTotalLen: 0,
+      areaPath: null,
+      lineDots: [],
+      counterNodes: []
+    };
+
+    if (chartType === "counter") {
+      svg.style.display = "none";
+      counterGrid.style.display = "flex";
+      buildCounterView(counterGrid, finalItems, unit, decimals);
+    } else {
+      counterGrid.style.display = "none";
+      svg.style.display = "block";
+      buildDefs(svg);
+      if (chartType === "line") {
+        buildLineChart(svg, finalItems, unit, decimals);
+      } else {
+        buildBarChart(svg, finalItems, unit, decimals);
+      }
+    }
+
+    setTime(0, 5);
+  }
+
+  function setTime(t, duration) {
+    const dur = Math.max(0.5, Number(duration) || 5.0);
+
+    // Header fade & slide
+    const hdrP = easeOutCubic(clamp01(t / Math.min(0.6, dur * 0.2)));
+    const hdr = document.getElementById("header");
+    hdr.style.opacity = hdrP.toFixed(4);
+    hdr.style.transform = `translate3d(0, ${((1 - hdrP) * 18).toFixed(2)}px, 0)`;
+
+    const panelP = easeOutCubic(clamp01((t - 0.08) / Math.min(0.6, dur * 0.22)));
+    const panel = document.getElementById("chartPanel");
+    panel.style.opacity = panelP.toFixed(4);
+    panel.style.transform = `translate3d(0, ${((1 - panelP) * 20).toFixed(2)}px, 0)`;
+
+    const animStart = Math.min(0.28, dur * 0.10);
+    const animEnd = Math.max(animStart + 0.5, dur * 0.78);
+    const animSpan = animEnd - animStart;
+
+    if (state.chartType === "bar") {
+      const n = state.barNodes.length;
+      const stagger = n > 1 ? Math.min(0.22, (animSpan * 0.36) / (n - 1)) : 0;
+      const barDur = Math.max(0.35, animSpan - stagger * Math.max(0, n - 1));
+
+      state.barNodes.forEach((b, idx) => {
+        const bp = easeOutCubic(clamp01((t - (animStart + idx * stagger)) / barDur));
+        const h = b.targetH * bp;
+        const y = b.bottomY - h;
+        b.rect.setAttribute("y", y.toFixed(2));
+        b.rect.setAttribute("height", h.toFixed(2));
+        b.cap.setAttribute("y", Math.max(0, y).toFixed(2));
+        b.cap.setAttribute("opacity", bp > 0.05 ? "0.95" : "0");
+
+        const curVal = b.value * bp;
+        const label = b.unit
+          ? `${formatNumber(curVal, b.decimals)} ${b.unit}`
+          : formatNumber(curVal, b.decimals);
+        b.valText.textContent = label;
+        b.valText.setAttribute("y", (y - 16).toFixed(2));
+        b.valText.setAttribute("opacity", clamp01(bp * 2.2).toFixed(4));
+      });
+    } else if (state.chartType === "line") {
+      const lp = easeInOutCubic(clamp01((t - animStart) / animSpan));
+      if (state.linePath) {
+        state.linePath.setAttribute("stroke-dashoffset", (state.lineTotalLen * (1 - lp)).toFixed(2));
+      }
+      if (state.areaPath) {
+        state.areaPath.setAttribute("opacity", (easeOutCubic(lp) * 0.92).toFixed(4));
+      }
+      state.lineDots.forEach((dot) => {
+        const revealP = easeOutCubic(clamp01((lp - dot.fracX * 0.94 + 0.04) / 0.14));
+        dot.g.setAttribute("opacity", revealP.toFixed(4));
+      });
+    } else if (state.chartType === "counter") {
+      const n = state.counterNodes.length;
+      const stagger = n > 1 ? Math.min(0.18, (animSpan * 0.25) / (n - 1)) : 0;
+      const cDur = Math.max(0.45, animSpan - stagger * Math.max(0, n - 1));
+
+      state.counterNodes.forEach((cn, idx) => {
+        const cp = easeOutCubic(clamp01((t - (animStart + idx * stagger)) / cDur));
+        const curVal = cn.value * cp;
+        cn.numEl.textContent = formatNumber(curVal, cn.decimals);
+        cn.fill.style.width = `${(cn.fillTargetPct * cp).toFixed(2)}%`;
+        cn.card.style.opacity = clamp01(cp * 3.0 + 0.15).toFixed(4);
+        cn.card.style.transform = `translate3d(0, ${((1 - Math.min(1, cp * 2.5)) * 18).toFixed(2)}px, 0)`;
+      });
+    }
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>
