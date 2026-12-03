@@ -28,6 +28,9 @@ import {
   Loader2,
   AlertCircle,
   CheckCircle2,
+  GripVertical,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import {
   ChapterTitleEntry,
@@ -49,7 +52,13 @@ import {
   generateRenderPy,
 } from '../utils/exportBundle';
 import { chaptersToTxt, segmentsToSrt } from '../utils/mediaUtils';
-import { formatMMSS, formatZoomSpeedPct } from '../utils/timelineMath';
+import {
+  formatMMSS,
+  formatZoomSpeedPct,
+  moveChapterInList,
+  renumberChapterEyebrows,
+  sortChaptersByStartSec,
+} from '../utils/timelineMath';
 import { DEFAULT_SFX_CATALOG } from '../utils/sfxPlanner';
 import {
   fetchAvailableSfxList,
@@ -148,6 +157,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [showStyleEditor, setShowStyleEditor] = useState(true);
   const [showChapterListEditor, setShowChapterListEditor] = useState(false);
   const [chapterTimeDrafts, setChapterTimeDrafts] = useState<Record<string, string>>({});
+  const [draggedChapterId, setDraggedChapterId] = useState<string | null>(null);
+  const [dragOverChapterId, setDragOverChapterId] = useState<string | null>(null);
   const [showChapterStyleEditor, setShowChapterStyleEditor] = useState(true);
   const [showSfxList, setShowSfxList] = useState(true);
   const [availableSfxFiles, setAvailableSfxFiles] = useState<SfxAssetInfo[]>([]);
@@ -437,9 +448,44 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       eyebrow: `BÖLÜM ${nextIdx}`,
       title: `Bölüm ${nextIdx}`,
     };
-    onChangeChapterTitles([...chapterTitles, added].sort((a, b) => a.startSec - b.startSec));
+    onChangeChapterTitles(sortChaptersByStartSec([...chapterTitles, added]));
     onToggleChapterTitles(true);
     setShowChapterListEditor(true);
+  };
+
+  const handleAddIntroChapter = () => {
+    const added: ChapterTitleEntry = {
+      id: `chapter_step3_intro_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      startSec: 0,
+      durationSec: chapterTitleStyle.defaultDurationSec,
+      eyebrow: 'BÖLÜM 1',
+      title: 'Giriş',
+    };
+    onChangeChapterTitles(renumberChapterEyebrows([added, ...chapterTitles]));
+    onToggleChapterTitles(true);
+    setShowChapterListEditor(true);
+  };
+
+  const handleSortChaptersByTime = () => {
+    onChangeChapterTitles(sortChaptersByStartSec(chapterTitles));
+    setChapterTimeDrafts({});
+  };
+
+  const handleMoveChapter = (fromIndex: number, toIndex: number) => {
+    onChangeChapterTitles(moveChapterInList(chapterTitles, fromIndex, toIndex));
+  };
+
+  const handleDropChapterOnId = (targetId: string) => {
+    if (!draggedChapterId || draggedChapterId === targetId) {
+      setDraggedChapterId(null);
+      setDragOverChapterId(null);
+      return;
+    }
+    const fromIdx = chapterTitles.findIndex((c) => c.id === draggedChapterId);
+    const toIdx = chapterTitles.findIndex((c) => c.id === targetId);
+    onChangeChapterTitles(moveChapterInList(chapterTitles, fromIdx, toIdx));
+    setDraggedChapterId(null);
+    setDragOverChapterId(null);
   };
 
   const parseChapterTimeInput = (raw: string): number | null => {
@@ -470,14 +516,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     if (parsed === null) return;
     const clamped =
       totalAudioDuration > 0 ? Math.min(Math.max(0, totalAudioDuration - 1), parsed) : parsed;
-    const updated = chapterTitles
-      .map((ch) => (ch.id === id ? { ...ch, startSec: Math.round(clamped * 10) / 10 } : ch))
-      .sort((a, b) => a.startSec - b.startSec);
+    const updated = sortChaptersByStartSec(
+      chapterTitles.map((ch) =>
+        ch.id === id ? { ...ch, startSec: Math.round(clamped * 10) / 10 } : ch
+      )
+    );
     onChangeChapterTitles(updated);
   };
 
   const handleDeleteChapterRow = (id: string) => {
-    onChangeChapterTitles(chapterTitles.filter((ch) => ch.id !== id));
+    onChangeChapterTitles(renumberChapterEyebrows(chapterTitles.filter((ch) => ch.id !== id)));
   };
 
   const handleCopyActive = async () => {
@@ -1116,12 +1164,33 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={handleAddIntroChapter}
+                title="00:00 başlangıçlı giriş bölümünü en başa ekle ve bölüm numaralarını güncelle"
+                className="flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-400/55 hover:bg-emerald-500/18"
+              >
+                <Plus className="h-3.5 w-3.5 text-emerald-300" />
+                <span>Giriş Ekle (00:00)</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleQuickAddChapter}
                 className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
               >
                 <Plus className="h-3.5 w-3.5 text-[#D99B26]" />
                 <span>Bölüm Ekle</span>
               </button>
+
+              {chapterTitles.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleSortChaptersByTime}
+                  title="Tüm bölüm başlıklarını başlangıç zamanına göre artan sıraya diz ve BÖLÜM N numaralarını güncelle"
+                  className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                >
+                  <span>↕️ Zamana Göre Sırala</span>
+                </button>
+              )}
 
               {hasChaptersAvailable && (
                 <button
@@ -1226,19 +1295,86 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                       chapterTimeDrafts[entry.id] !== undefined
                         ? chapterTimeDrafts[entry.id]
                         : formatMMSS(entry.startSec);
+                    const isDragging = draggedChapterId === entry.id;
+                    const isDragOver =
+                      dragOverChapterId === entry.id && draggedChapterId !== entry.id;
 
                     return (
                       <div
                         key={entry.id}
-                        className="space-y-2 rounded-md border border-white/[0.08] bg-[#0B0F17] p-2.5"
+                        data-chapter-card
+                        draggable
+                        onDragStart={(e) => {
+                          const tag = (e.target as HTMLElement | null)?.tagName;
+                          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+                            e.preventDefault();
+                            return;
+                          }
+                          setDraggedChapterId(entry.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', entry.id);
+                        }}
+                        onDragOver={(e) => {
+                          if (!draggedChapterId || draggedChapterId === entry.id) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverChapterId !== entry.id) {
+                            setDragOverChapterId(entry.id);
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setDragOverChapterId((prev) => (prev === entry.id ? null : prev));
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          handleDropChapterOnId(entry.id);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedChapterId(null);
+                          setDragOverChapterId(null);
+                        }}
+                        className={`space-y-2 rounded-md border p-2.5 transition-colors ${
+                          isDragOver
+                            ? 'border-[#D99B26] bg-[#D99B26]/[0.08] ring-1 ring-[#D99B26]/40'
+                            : 'border-white/[0.08] bg-[#0B0F17]'
+                        } ${isDragging ? 'opacity-50' : ''}`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              title="Sürükleyerek sırayı değiştir"
+                              onMouseDown={(e) => {
+                                const card = e.currentTarget.closest(
+                                  '[data-chapter-card]'
+                                ) as HTMLElement | null;
+                                if (card) card.draggable = true;
+                              }}
+                              className="flex cursor-grab items-center rounded p-0.5 text-[#64748B] transition-colors hover:bg-white/[0.06] hover:text-[#CBD5E1] active:cursor-grabbing"
+                            >
+                              <GripVertical className="h-3.5 w-3.5" />
+                            </span>
+
                             <span className="font-mono text-[11px] font-semibold tabular-nums text-[#D99B26]">
                               #{idx + 1}
                             </span>
 
-                            <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                            <div
+                              className="flex items-center gap-1.5 font-mono text-[11px]"
+                              onMouseDown={(e) => {
+                                const card = e.currentTarget.closest(
+                                  '[data-chapter-card]'
+                                ) as HTMLElement | null;
+                                if (card) card.draggable = false;
+                              }}
+                              onMouseUp={(e) => {
+                                const card = e.currentTarget.closest(
+                                  '[data-chapter-card]'
+                                ) as HTMLElement | null;
+                                if (card) card.draggable = true;
+                              }}
+                            >
                               <span className="text-[#64748B]">Başlangıç:</span>
                               <input
                                 type="text"
@@ -1250,7 +1386,13 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                                     [entry.id]: e.target.value,
                                   }))
                                 }
-                                onBlur={() => handleCommitChapterTime(entry.id)}
+                                onBlur={(e) => {
+                                  const card = e.currentTarget.closest(
+                                    '[data-chapter-card]'
+                                  ) as HTMLElement | null;
+                                  if (card) card.draggable = true;
+                                  handleCommitChapterTime(entry.id);
+                                }}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') e.currentTarget.blur();
                                 }}
@@ -1258,7 +1400,21 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                               />
                             </div>
 
-                            <div className="flex items-center gap-1 font-mono text-[11px]">
+                            <div
+                              className="flex items-center gap-1 font-mono text-[11px]"
+                              onMouseDown={(e) => {
+                                const card = e.currentTarget.closest(
+                                  '[data-chapter-card]'
+                                ) as HTMLElement | null;
+                                if (card) card.draggable = false;
+                              }}
+                              onMouseUp={(e) => {
+                                const card = e.currentTarget.closest(
+                                  '[data-chapter-card]'
+                                ) as HTMLElement | null;
+                                if (card) card.draggable = true;
+                              }}
+                            >
                               <span className="text-[#64748B]">Süre:</span>
                               <input
                                 type="number"
@@ -1275,23 +1431,65 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                                     });
                                   }
                                 }}
+                                onBlur={(e) => {
+                                  const card = e.currentTarget.closest(
+                                    '[data-chapter-card]'
+                                  ) as HTMLElement | null;
+                                  if (card) card.draggable = true;
+                                }}
                                 className="w-14 rounded border border-white/[0.1] bg-[#131924] px-1.5 py-0.5 text-center tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
                               />
                               <span className="text-[#64748B]">sn</span>
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteChapterRow(entry.id)}
-                            title="Bu bölüm başlığını sil"
-                            className="rounded p-1 text-[#64748B] transition-colors hover:bg-rose-500/10 hover:text-rose-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => handleMoveChapter(idx, idx - 1)}
+                              title="Yukarı taşı"
+                              aria-label="Bölümü yukarı taşı"
+                              className="rounded p-1 text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-30"
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === chapterTitles.length - 1}
+                              onClick={() => handleMoveChapter(idx, idx + 1)}
+                              title="Aşağı taşı"
+                              aria-label="Bölümü aşağı taşı"
+                              className="rounded p-1 text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-30"
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteChapterRow(entry.id)}
+                              title="Bu bölüm başlığını sil"
+                              className="rounded p-1 text-[#64748B] transition-colors hover:bg-rose-500/10 hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                        <div
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-12"
+                          onMouseDown={(e) => {
+                            const card = e.currentTarget.closest(
+                              '[data-chapter-card]'
+                            ) as HTMLElement | null;
+                            if (card) card.draggable = false;
+                          }}
+                          onMouseUp={(e) => {
+                            const card = e.currentTarget.closest(
+                              '[data-chapter-card]'
+                            ) as HTMLElement | null;
+                            if (card) card.draggable = true;
+                          }}
+                        >
                           <div className="sm:col-span-4">
                             <input
                               type="text"
@@ -1299,6 +1497,12 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                               onChange={(e) =>
                                 handleUpdateChapterRow(entry.id, { eyebrow: e.target.value })
                               }
+                              onBlur={(e) => {
+                                const card = e.currentTarget.closest(
+                                  '[data-chapter-card]'
+                                ) as HTMLElement | null;
+                                if (card) card.draggable = true;
+                              }}
                               placeholder="Üst etiket (örn. BÖLÜM 1 — boş bırakılabilir)"
                               className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
                             />
@@ -1310,6 +1514,12 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                               onChange={(e) =>
                                 handleUpdateChapterRow(entry.id, { title: e.target.value })
                               }
+                              onBlur={(e) => {
+                                const card = e.currentTarget.closest(
+                                  '[data-chapter-card]'
+                                ) as HTMLElement | null;
+                                if (card) card.draggable = true;
+                              }}
                               placeholder="Bölüm başlığı adı"
                               className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
                             />

@@ -845,3 +845,59 @@ export function shiftTimelineFromSec(
     affectedCounts,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Chapter Title Ordering & Automatic `BÖLÜM N` Renumbering Helpers
+// ---------------------------------------------------------------------------
+
+const AUTO_CHAPTER_EYEBROW_RE = /^b[öo]l[üu]m\s+\d+$/iu;
+
+/**
+ * Automatically updates each chapter's `eyebrow` to `BÖLÜM ${index + 1}` when
+ * it is empty or matches the default `BÖLÜM N` pattern (case-insensitive).
+ * Custom user labels (e.g. `GİRİŞ`, `M.Ö. 9600`, `EPİLOG`) are preserved untouched.
+ */
+export function renumberChapterEyebrows(chapters: ChapterTitleEntry[]): ChapterTitleEntry[] {
+  return chapters.map((ch, index) => {
+    const trimmed = (ch.eyebrow || '').trim();
+    if (!trimmed || AUTO_CHAPTER_EYEBROW_RE.test(trimmed)) {
+      const nextEyebrow = `BÖLÜM ${index + 1}`;
+      if (ch.eyebrow === nextEyebrow) return ch;
+      return { ...ch, eyebrow: nextEyebrow };
+    }
+    return ch;
+  });
+}
+
+/**
+ * Sorts chapter titles in ascending `startSec` order and automatically
+ * renumbers default `BÖLÜM N` eyebrows.
+ */
+export function sortChaptersByStartSec(chapters: ChapterTitleEntry[]): ChapterTitleEntry[] {
+  const sorted = [...chapters].sort((a, b) => a.startSec - b.startSec);
+  return renumberChapterEyebrows(sorted);
+}
+
+/**
+ * Moves a chapter from `fromIndex` to `toIndex` and automatically renumbers
+ * default `BÖLÜM N` eyebrows.
+ */
+export function moveChapterInList(
+  chapters: ChapterTitleEntry[],
+  fromIndex: number,
+  toIndex: number
+): ChapterTitleEntry[] {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= chapters.length ||
+    toIndex >= chapters.length
+  ) {
+    return chapters;
+  }
+  const next = [...chapters];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return renumberChapterEyebrows(next);
+}
