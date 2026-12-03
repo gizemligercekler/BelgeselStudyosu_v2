@@ -536,7 +536,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     }
   };
 
-  const handleExtractSelectiveSubtitles = async () => {
+  const handleExtractSelectiveSubtitles = async (mode: 'offline' | 'ai' = 'offline') => {
     if (segments.length === 0 || isExtractingSelective) return;
 
     const controller = new AbortController();
@@ -561,6 +561,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         effectiveDur,
         settings,
         {
+          mode,
           signal: controller.signal,
           onProgress: (p) => setSelectiveProgress(p),
           onRetryWait: (notice) => setSelectiveRetryNotice(notice),
@@ -579,7 +580,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         setSelectiveError(
           err instanceof Error
             ? err.message
-            : 'Hydrogen ile diyalog & ayet altyazısı çıkarılırken bir hata oluştu.'
+            : 'Diyalog & ayet altyazısı çıkarılırken bir hata oluştu.'
         );
       }
     } finally {
@@ -654,7 +655,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setSelectiveViewMode('edit');
   };
 
-  const handleExtractChapterTitles = async () => {
+  const handleExtractChapterTitles = async (mode: 'offline' | 'ai' = 'offline') => {
     if (segments.length === 0) {
       setChapterError('Önce ses dosyasından transkript çıkarın veya hazır bir .SRT dosyası yükleyin.');
       return;
@@ -680,6 +681,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         effectiveDur,
         settings,
         {
+          mode,
           defaultDurationSec: chapterTitleStyle.defaultDurationSec,
           signal: controller.signal,
           onProgress: (p) => setChapterProgress(p),
@@ -698,7 +700,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         setChapterError(
           err instanceof Error
             ? err.message
-            : 'Hydrogen ile bölüm başlıkları çıkarılırken bir hata oluştu.'
+            : 'Bölüm başlıkları çıkarılırken bir hata oluştu.'
         );
       }
     } finally {
@@ -768,7 +770,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     void el.play().catch(() => undefined);
   };
 
-  const handleRunSyncAudit = async () => {
+  const handleRunSyncAudit = async (mode: 'offline' | 'ai' = 'offline') => {
     if (segments.length === 0 || (scenePlan.length === 0 && chapterEntries.length === 0) || isAuditingSync) {
       return;
     }
@@ -793,6 +795,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           scenes: scenePlan,
           chapterTitles: chapterEntries,
           totalDurationSec: effectiveDur,
+          mode,
         },
         settings,
         { signal: controller.signal }
@@ -1187,11 +1190,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 </span>
               </>
             )}
-            {modelUsed && (
-              <span className="rounded border border-white/[0.08] bg-[#0B0F17]/70 px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
-                {modelUsed}
-              </span>
-            )}
+            <span className="rounded border border-white/[0.08] bg-[#0B0F17]/70 px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+              {modelUsed || (syncAuditReport.modeUsed === 'ai' ? 'AI Hakem' : '0-AI Hızlı Denetim')}
+            </span>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1707,21 +1708,21 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             )}
           </div>
 
-          {/* Stage 3: Hydrogen Selective Dialogue & Scripture Subtitle Extractor */}
+          {/* Stage 3: Selective Dialogue & Scripture Subtitle Extractor (0-AI Default + Optional AI) */}
           <div className="space-y-3.5 border-t border-white/[0.08] pt-5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-medium text-[#F1F5F9]">
                 <MessageSquareQuote className="h-4 w-4 text-[#D99B26]" />
                 <span>3. Seçme Altyazı (Diyalog &amp; Ayet)</span>
               </div>
-              <span className="font-mono text-[11px] text-[#64748B]">.SRT · Free</span>
+              <span className="font-mono text-[11px] text-[#64748B]">.SRT · 0-AI</span>
             </div>
 
             <p className="text-xs leading-relaxed text-[#94A3B8]">
-              Anlatıcıyı atlayıp yalnızca karşılıklı diyalogları (kral, peygamber, rahip konuşmaları) ve
-              kutsal metin ayetlerini (Kur&apos;an, Tevrat, İncil) kaynak etiketiyle özel{' '}
-              <span className="font-mono text-[#CBD5E1]">.SRT</span> olarak ayıklar. Çıkan satırları elle
-              düzenleyip yazı stilini belirleyebilirsiniz.
+              Anlatıcıyı atlayıp tırnak içi alıntıları, doğrudan diyalogları ve kutsal metin ayetlerini
+              kotasız <span className="text-[#CBD5E1]">0-AI Regex Motoru</span> ile anında{' '}
+              <span className="font-mono text-[#CBD5E1]">.SRT</span> olarak ayıklar; isterseniz AI ile derin tarama
+              yapabilirsiniz.
             </p>
 
             {selectiveError && (
@@ -1737,7 +1738,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   <div className="flex min-w-0 items-center gap-2">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#D99B26]" />
                     <span className="truncate text-xs font-medium text-[#F1F5F9]">
-                      {selectiveProgress?.message || 'Hydrogen diyalog ve ayetleri ayıklıyor...'}
+                      {selectiveProgress?.message || 'Diyalog ve ayetler ayıklanıyor...'}
                     </span>
                   </div>
                   <button
@@ -1769,40 +1770,46 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 )}
               </div>
             ) : (
-              <button
-                type="button"
-                disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingChapters}
-                onClick={handleExtractSelectiveSubtitles}
-                className={`flex w-full items-center justify-center gap-2 rounded-md border px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                  segments.length > 0
-                    ? 'cursor-pointer border-[#D99B26]/50 bg-[#D99B26]/12 text-[#F1F5F9] hover:bg-[#D99B26]/22'
-                    : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
-                }`}
-              >
-                <MessageSquareQuote className="h-3.5 w-3.5 text-[#D99B26]" />
-                <span>
-                  {selectiveEntries.length > 0
-                    ? 'Hydrogen ile Diyalog & Ayetleri Yeniden Ayıkla'
-                    : 'Hydrogen ile Diyalog & Ayet Ayıkla'}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingChapters}
+                  onClick={() => void handleExtractSelectiveSubtitles('offline')}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    segments.length > 0
+                      ? 'cursor-pointer border-[#D99B26]/50 bg-[#D99B26]/14 text-[#F1F5F9] hover:bg-[#D99B26]/24'
+                      : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
+                  }`}
+                >
+                  <span>⚡ Hızlı Ayıkla (0-AI · Kotasız)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingChapters}
+                  onClick={() => void handleExtractSelectiveSubtitles('ai')}
+                  title="Gemini API kotası kullanarak tırnaksız tüm diyalog ve ayetleri derinlemesine tara"
+                  className="shrink-0 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-2 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#D99B26]/40 hover:text-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  AI ile Derin Ayıkla
+                </button>
+              </div>
             )}
           </div>
 
-          {/* Stage 4: Hydrogen Documentary Chapter Titles (Lower-Left Box + <1s Fade) */}
+          {/* Stage 4: Documentary Chapter Titles (0-AI 1.75s Silence Default + Optional AI) */}
           <div className="space-y-3.5 border-t border-white/[0.08] pt-5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-medium text-[#F1F5F9]">
                 <Bookmark className="h-4 w-4 text-[#D99B26]" />
                 <span>4. Bölüm Başlıkları (Sol Alt Title)</span>
               </div>
-              <span className="font-mono text-[11px] text-[#64748B]">.ASS · Free</span>
+              <span className="font-mono text-[11px] text-[#64748B]">.ASS · 0-AI</span>
             </div>
 
             <p className="text-xs leading-relaxed text-[#94A3B8]">
-              Belgeseldeki ana konu ve dönem geçişlerini otomatik tespit eder. Sol alt köşede kutu içinde{' '}
-              <span className="text-[#CBD5E1]">1 saniyeden kısa</span> sürede yumuşakça belirip kaybolan
-              bölüm başlıkları üretir; tüm başlıkları ve renkleri dilediğiniz gibi düzenleyebilirsiniz.
+              TTS&apos;nin bıraktığı <span className="text-[#CBD5E1]">1.75 sn bölüm sessizliklerinden</span> kapanışı
+              (outro) otomatik eleyerek 0-AI ile anında başlık çıkarır; sol alt köşede{' '}
+              <span className="text-[#CBD5E1]">1 saniyeden kısa</span> sürede belirip kaybolur.
             </p>
 
             {chapterError && (
@@ -1818,7 +1825,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   <div className="flex min-w-0 items-center gap-2">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#D99B26]" />
                     <span className="truncate text-xs font-medium text-[#F1F5F9]">
-                      {chapterProgress?.message || 'Hydrogen bölüm geçişlerini analiz ediyor...'}
+                      {chapterProgress?.message || 'Bölüm geçişleri analiz ediliyor...'}
                     </span>
                   </div>
                   <button
@@ -1841,23 +1848,29 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 </div>
               </div>
             ) : (
-              <button
-                type="button"
-                disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
-                onClick={handleExtractChapterTitles}
-                className={`flex w-full items-center justify-center gap-2 rounded-md border px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                  segments.length > 0
-                    ? 'cursor-pointer border-[#D99B26]/50 bg-[#D99B26]/12 text-[#F1F5F9] hover:bg-[#D99B26]/22'
-                    : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
-                }`}
-              >
-                <Bookmark className="h-3.5 w-3.5 text-[#D99B26]" />
-                <span>
-                  {chapterEntries.length > 0
-                    ? 'Hydrogen ile Bölüm Geçişlerini Yeniden Bul'
-                    : 'Hydrogen ile Bölüm Geçişlerini Bul'}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
+                  onClick={() => void handleExtractChapterTitles('offline')}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    segments.length > 0
+                      ? 'cursor-pointer border-[#D99B26]/50 bg-[#D99B26]/14 text-[#F1F5F9] hover:bg-[#D99B26]/24'
+                      : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
+                  }`}
+                >
+                  <span>⚡ 1.75sn Sessizlikten Anında Bul (0-AI)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
+                  onClick={() => void handleExtractChapterTitles('ai')}
+                  title="Gemini API kotası kullanarak sinematik bölüm başlıkları türet (hata verirse otomatik 0-AI yedeğe düşer)"
+                  className="shrink-0 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-2 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#D99B26]/40 hover:text-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  AI ile Başlıklandır
+                </button>
+              </div>
             )}
           </div>
         </section>
@@ -2168,8 +2181,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                       <button
                         type="button"
                         disabled={isAuditingSync || busy || segments.length === 0}
-                        onClick={handleRunSyncAudit}
-                        title="Sahne planını ve bölüm başlıklarını transkriptle matematiksel ve yapay zekâ hakemiyle denetle"
+                        onClick={() => void handleRunSyncAudit('offline')}
+                        title="Sahne planını ve bölüm başlıklarını transkriptle anında 0-AI motoruyla denetle"
                         className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-3 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {isAuditingSync ? (
@@ -2787,8 +2800,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     <button
                       type="button"
                       disabled={isAuditingSync || busy}
-                      onClick={handleRunSyncAudit}
-                      title="Bölüm başlıklarının 1.75 sn sessizlik çapasına kilitli olup olmadığını ve sahne senkronunu denetle"
+                      onClick={() => void handleRunSyncAudit('offline')}
+                      title="Bölüm başlıklarının 1.75 sn sessizlik çapasına kilitli olup olmadığını 0-AI ile anında denetle"
                       className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {isAuditingSync ? (
