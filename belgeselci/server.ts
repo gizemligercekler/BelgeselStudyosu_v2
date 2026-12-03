@@ -16,6 +16,12 @@ const MOTION_ENGINE_SCRIPT = path.resolve(WORKSPACE_ROOT, 'motion-engine', 'rend
 const SFX_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets', 'sfx');
 const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
 const LOCAL_LIBRARY_JSON = path.resolve(WORKSPACE_ROOT, 'media-library', 'local_library.json');
+const API_KEYS_FILE = path.resolve(WORKSPACE_ROOT, 'media-library', 'api_keys.txt');
+export const GEMINI_MODEL_FAILOVER_CHAIN = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+] as const;
 
 const DEEPGRAM_LISTEN_BASE_URL = 'https://api.deepgram.com/v1/listen';
 const ALLOWED_DEEPGRAM_MODELS = new Set(['nova-3', 'nova-2']);
@@ -1168,12 +1174,105 @@ async function downloadStockMediaToProject(params: {
   };
 }
 
-function resolveGeminiKey(req: Request): string {
-  const headerKey = req.header('x-gemini-api-key')?.trim();
-  if (headerKey) return headerKey;
-  const envKey = process.env.GEMINI_API_KEY?.trim();
-  if (envKey && envKey !== 'MY_GEMINI_API_KEY') return envKey;
-  return '';
+let cachedApiKeysPath = '';
+let cachedApiKeysMtimeMs = -1;
+let cachedApiKeysList: string[] = [];
+
+/**
+ * Parses an api_keys.txt file, skipping blank lines and comment lines starting with `#` or `//`,
+ * stripping trailing inline comments, and returning deduplicated active Gemini API keys.
+ */
+export function parseApiKeysText(rawText: string): string[] {
+  const cleaned = String(rawText || '').replace(/^\uFEFF/, '');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+    const withoutInlineComment = trimmed.replace(/\s+(?:#|\/\/).*$/, '').trim();
+    if (!withoutInlineComment || withoutInlineComment === 'MY_GEMINI_API_KEY') continue;
+    if (!seen.has(withoutInlineComment)) {
+      seen.add(withoutInlineComment);
+      out.push(withoutInlineComment);
+    }
+  }
+  return out;
+}
+
+export function loadApiKeysFromFile(filePath = API_KEYS_FILE): string[] {
+  try {
+    if (!fs.existsSync(filePath)) {
+      if (filePath === cachedApiKeysPath) {
+        cachedApiKeysMtimeMs = -1;
+        cachedApiKeysList = [];
+      }
+      return [];
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return [];
+    if (filePath === cachedApiKeysPath && stat.mtimeMs === cachedApiKeysMtimeMs) {
+      return [...cachedApiKeysList];
+    }
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsed = parseApiKeysText(raw);
+    cachedApiKeysPath = filePath;
+    cachedApiKeysMtimeMs = stat.mtimeMs;
+    cachedApiKeysList = parsed;
+    return [...parsed];
+  } catch (err) {
+    console.warn(
+      '[gemini-keys] api_keys.txt okunamadı:',
+      err instanceof Error ? err.message : err
+    );
+    return [];
+  }
+}
+
+/**
+ * Builds the deduplicated Gemini API key pool in strict priority order:
+ * 1. Request-level custom header (`x-gemini-api-key`)
+ * 2. Environment variable (`GEMINI_API_KEY`)
+ * 3. Active keys from `../media-library/api_keys.txt`
+ */
+export function resolveGeminiKeyPool(
+  req?: Request,
+  options?: { apiKeysFilePath?: string; envKey?: string }
+): string[] {
+  const seen = new Set<string>();
+  const pool: string[] = [];
+  const pushKey = (k?: string) => {
+    const trimmed = typeof k === 'string' ? k.trim() : '';
+    if (!trimmed || trimmed === 'MY_GEMINI_API_KEY') return;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      pool.push(trimmed);
+    }
+  };
+
+  pushKey(req?.header('x-gemini-api-key'));
+  pushKey(options?.envKey !== undefined ? options.envKey : process.env.GEMINI_API_KEY);
+  for (const fileKey of loadApiKeysFromFile(options?.apiKeysFilePath ?? API_KEYS_FILE)) {
+    pushKey(fileKey);
+  }
+  return pool;
+}
+
+function resolveGeminiKey(req?: Request): string {
+  return resolveGeminiKeyPool(req)[0] || '';
+}
+
+export function buildGeminiModelFailoverChain(requestedModel?: string): string[] {
+  const primary = typeof requestedModel === 'string' ? requestedModel.trim() : '';
+  const chain: string[] = [];
+  const pushModel = (m: string) => {
+    if (m && !chain.includes(m)) chain.push(m);
+  };
+  if (primary) pushModel(primary);
+  for (const m of GEMINI_MODEL_FAILOVER_CHAIN) {
+    pushModel(m);
+  }
+  return chain;
 }
 
 function resolveDeepgramKey(req: Request, bodyKey?: string): string {
@@ -1585,6 +1684,146 @@ function parseErrorStatus(err: unknown): {
     code,
     retryable,
   };
+}
+
+interface GeminiFailoverCallParams {
+  keyPool: string[];
+  requestedModel?: string;
+  contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+  config?: Parameters<GoogleGenAI['models']['generateContent']>[0]['config'];
+  label?: string;
+  retryWaitRangeMs?: [number, number];
+}
+
+/**
+ * Executes a Gemini `generateContent` request with automatic multi-key rotation and model failover:
+ * - On `503 UNAVAILABLE` / `429 RESOURCE_EXHAUSTED` (or transient 502/504), rotates to the next
+ *   active API key in `keyPool` with a 3-6 second paced delay before retrying.
+ * - If all keys remain overloaded/rate-limited on the current model, automatically falls back
+ *   through the model chain: `gemini-4-hydrogen` -> `gemini-3.1-flash-lite` -> `gemini-3.8-flash`.
+ */
+async function generateContentWithKeyAndModelFailover(
+  params: GeminiFailoverCallParams
+): Promise<{
+  response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+  modelUsed: string;
+  keyIndexUsed: number;
+  attempts: number;
+}> {
+  const {
+    keyPool,
+    requestedModel,
+    contents,
+    config,
+    label = 'gemini',
+    retryWaitRangeMs = [3000, 6000],
+  } = params;
+
+  if (!Array.isArray(keyPool) || keyPool.length === 0) {
+    throw new Error(
+      'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, GEMINI_API_KEY tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.'
+    );
+  }
+
+  const modelChain = buildGeminiModelFailoverChain(requestedModel);
+  const invalidKeyIndices = new Set<number>();
+  const minWaitMs = Math.max(200, retryWaitRangeMs[0]);
+  const maxWaitMs = Math.max(minWaitMs, retryWaitRangeMs[1]);
+  let attempts = 0;
+  let lastErr: unknown = new Error('Gemini API isteği başarısız oldu.');
+
+  for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+    const currentModel = modelChain[mIdx];
+    const maxKeyTries = keyPool.length === 1 ? 2 : keyPool.length;
+
+    for (let kStep = 0; kStep < maxKeyTries; kStep++) {
+      const keyIdx = kStep % keyPool.length;
+      if (invalidKeyIndices.has(keyIdx)) continue;
+
+      const apiKey = keyPool[keyIdx];
+      attempts += 1;
+
+      try {
+        const ai = createGenAIClient(apiKey);
+        const response = await ai.models.generateContent({
+          model: currentModel,
+          contents,
+          ...(config ? { config } : {}),
+        });
+        return {
+          response,
+          modelUsed: currentModel,
+          keyIndexUsed: keyIdx,
+          attempts,
+        };
+      } catch (err) {
+        lastErr = err;
+        const parsed = parseErrorStatus(err);
+        const rawErrMsg = err instanceof Error ? err.message : String(err || '');
+        const isInvalidKey =
+          parsed.upstreamStatus === 401 ||
+          parsed.upstreamStatus === 403 ||
+          /API_KEY_INVALID|API key not valid/i.test(rawErrMsg);
+
+        if (isInvalidKey) {
+          invalidKeyIndices.add(keyIdx);
+          console.warn(
+            `[${label}] Anahtar #${keyIdx + 1}/${keyPool.length} yetkisiz/geçersiz (${parsed.upstreamStatus}); sıradaki anahtara geçiliyor.`
+          );
+          continue;
+        }
+
+        if (parsed.upstreamStatus === 404) {
+          console.warn(
+            `[${label}] Model '${currentModel}' bulunamadı (404); yedek modele geçiliyor.`
+          );
+          break;
+        }
+
+        const isBusyOrQuota =
+          parsed.upstreamStatus === 503 ||
+          parsed.upstreamStatus === 429 ||
+          parsed.upstreamStatus === 502 ||
+          parsed.upstreamStatus === 504 ||
+          parsed.code === 'UNAVAILABLE' ||
+          parsed.code === 'RESOURCE_EXHAUSTED';
+
+        if (!isBusyOrQuota) {
+          throw err;
+        }
+
+        const hasAnotherKeyTry = kStep + 1 < maxKeyTries;
+        const hasAnotherModel = mIdx + 1 < modelChain.length;
+
+        if (hasAnotherKeyTry) {
+          const waitSpan = maxWaitMs - minWaitMs;
+          const pacedWaitMs = Math.min(
+            maxWaitMs,
+            minWaitMs + Math.round((waitSpan * Math.min(kStep + 1, 4)) / 4)
+          );
+          console.warn(
+            `[${label}] ${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} yoğun (${parsed.upstreamStatus} ${parsed.code || ''}). ${(pacedWaitMs / 1000).toFixed(1)} sn bekleyip sıradaki anahtar deneniyor...`
+          );
+          await sleepMs(pacedWaitMs);
+          continue;
+        }
+
+        if (hasAnotherModel) {
+          const nextModel = modelChain[mIdx + 1];
+          console.warn(
+            `[${label}] ${currentModel} tüm aktif anahtarlarda yoğun (${parsed.upstreamStatus} ${parsed.code || ''}); yedek model '${nextModel}' ile devam ediliyor.`
+          );
+          await sleepMs(minWaitMs);
+        }
+      }
+    }
+
+    if (invalidKeyIndices.size >= keyPool.length) {
+      break;
+    }
+  }
+
+  throw lastErr;
 }
 
 
@@ -2207,7 +2446,1007 @@ export function anchorAlignmentsBySegmentIndex(
   });
 }
 
+export type SceneMediaTypeServer =
+  | 'motion_graphic'
+  | 'ai_video'
+  | 'stock_video'
+  | 'ai_image'
+  | 'stock_image';
+
+export type CameraMotionServer =
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'pan_left'
+  | 'pan_right'
+  | 'tilt_up'
+  | 'tilt_down'
+  | 'pan_zoom_diag';
+
+export type MotionTemplateServer = 'highlighter_doc' | 'data_chart' | 'timeline_bar' | 'route_map';
+
+export interface NormalizedMotionSpecServer {
+  template: MotionTemplateServer;
+  data: Record<string, unknown>;
+}
+
+export interface RebalanceableScene {
+  orderNumber?: number;
+  title: string;
+  era?: string;
+  startSegIdx?: number;
+  endSegIdx?: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  transcriptSnippet?: string;
+  imagePrompt: string;
+  mediaType?: SceneMediaTypeServer;
+  cameraMotion?: CameraMotionServer;
+  stockQueries?: string[];
+  motionSpec?: NormalizedMotionSpecServer;
+}
+
+export interface StudioFlowRebalanceConfig {
+  sceneRatios?: Partial<Record<SceneMediaTypeServer, number>>;
+  enforceHookDynamicWindow?: boolean;
+  hookDynamicWindowSec?: number;
+  maxStaticImageSec?: number;
+  maxConsecutiveStatic?: number;
+}
+
+export interface RebalanceSceneMediaOptions<T extends RebalanceableScene = RebalanceableScene> {
+  previousConsecutiveStaticCount?: number;
+  getSceneTranscript?: (sc: T) => string;
+  sanitizeStockQueries?: (rawQueries: unknown, title: string, era: string) => string[];
+  sanitizeMotionSpec?: (
+    rawSpec: { template?: string; data?: Record<string, unknown> } | undefined,
+    title: string,
+    transcript: string,
+    era: string
+  ) => NormalizedMotionSpecServer;
+  sanitizeAiVideoPrompt?: (rawPrompt: string, title: string, transcript: string, era: string) => string;
+  sanitizeDocumentaryPrompt?: (rawPrompt: string, title: string, transcript: string, era: string) => string;
+  onAdjustment?: () => void;
+}
+
+const ALL_SCENE_MEDIA_TYPES_SERVER: readonly SceneMediaTypeServer[] = [
+  'motion_graphic',
+  'ai_video',
+  'stock_video',
+  'ai_image',
+  'stock_image',
+] as const;
+
+const DYNAMIC_SCENE_MEDIA_TYPES_SERVER: readonly SceneMediaTypeServer[] = [
+  'stock_video',
+  'ai_video',
+  'motion_graphic',
+] as const;
+
+const STATIC_SCENE_MEDIA_TYPES_SERVER: readonly SceneMediaTypeServer[] = [
+  'ai_image',
+  'stock_image',
+] as const;
+
+const VALID_CAMERA_MOTIONS_SERVER: readonly CameraMotionServer[] = [
+  'zoom_in',
+  'zoom_out',
+  'pan_left',
+  'pan_right',
+  'tilt_up',
+  'tilt_down',
+  'pan_zoom_diag',
+] as const;
+
+function isStaticMediaTypeServer(mt?: string): boolean {
+  return mt === 'ai_image' || mt === 'stock_image';
+}
+
+function defaultFallbackStockQueries(rawQueries: unknown, sceneTitle: string, sceneEra: string): string[] {
+  const existing = Array.isArray(rawQueries)
+    ? rawQueries
+        .map((q) => String(q || '').replace(/\s+/g, ' ').trim())
+        .filter((q) => q.length >= 3)
+        .slice(0, 3)
+    : [];
+  if (existing.length >= 2) return existing;
+  const asciiTitle = sanitizeProjectSlug(sceneTitle).replace(/_/g, ' ').trim();
+  const asciiEra = sanitizeProjectSlug(sceneEra).replace(/_/g, ' ').trim();
+  const candidates = [
+    existing[0],
+    asciiTitle && asciiTitle.length >= 4 ? `historical ${asciiTitle}` : 'ancient stone ruins aerial',
+    asciiEra && asciiEra.length >= 3
+      ? `ancient historical ${asciiEra}`
+      : 'ancient manuscript parchment candlelight',
+  ].filter((q): q is string => Boolean(q && q.trim().length >= 3));
+  return Array.from(new Set(candidates)).slice(0, 3);
+}
+
+function defaultFallbackMotionSpec(
+  rawSpec: { template?: string; data?: Record<string, unknown> } | undefined,
+  sceneTitle: string,
+  sceneTranscript: string,
+  sceneEra: string
+): NormalizedMotionSpecServer {
+  const validTemplates = new Set<MotionTemplateServer>([
+    'highlighter_doc',
+    'data_chart',
+    'timeline_bar',
+    'route_map',
+  ]);
+  const rawTemplate = String(rawSpec?.template || '').trim() as MotionTemplateServer;
+  if (validTemplates.has(rawTemplate) && rawSpec?.data && typeof rawSpec.data === 'object') {
+    return {
+      template: rawTemplate,
+      data: rawSpec.data,
+    };
+  }
+  const cleanTitle = String(sceneTitle || 'Tarihsel Belge').trim();
+  return {
+    template: 'highlighter_doc',
+    data: {
+      sourceLabel: String(sceneEra || cleanTitle).trim(),
+      excerpt: String(sceneTranscript || cleanTitle).slice(0, 200).trim() || cleanTitle,
+      highlights: [cleanTitle.slice(0, 40)],
+      paperStyle: 'parchment_dark',
+    },
+  };
+}
+
+function defaultFallbackAiVideoPrompt(rawPrompt: string, sceneTitle: string): string {
+  const p = String(rawPrompt || '').replace(/\s+/g, ' ').trim();
+  if (!p) {
+    return `Slow cinematic dolly shot of ${sceneTitle || 'authentic historical documentary environment'} with natural lighting`;
+  }
+  if (/\b(?:dolly|tracking|pan(?:ning)?|tilt(?:ing)?|aerial|gliding|crane|push-in|pull-back|slow\s+motion|camera\s+moves?)\b/i.test(p)) {
+    return p;
+  }
+  return `Slow cinematic dolly shot of ${p.charAt(0).toLowerCase()}${p.slice(1)}`;
+}
+
+function defaultFallbackDocPrompt(rawPrompt: string, sceneTitle: string): string {
+  const p = String(rawPrompt || '').replace(/\s+/g, ' ').trim();
+  if (!p) {
+    return `Authentic historical documentary photograph of ${sceneTitle || 'historical scene'}, natural lighting, full-frame edge-to-edge photograph`;
+  }
+  if (/full[\s-]*frame\s+edge[\s-]*to[\s-]*edge\s+photograph\.?$/i.test(p)) {
+    return p;
+  }
+  return `${p.replace(/[.,;\s]+$/, '')}, full-frame edge-to-edge photograph`;
+}
+
+/**
+ * Computes exact integer target counts summing to `totalScenes` using Largest Remainder Method.
+ */
+export function computeTargetMediaCounts(
+  totalScenes: number,
+  rawRatios?: Partial<Record<SceneMediaTypeServer, number>>,
+  allowStatic = true
+): Record<SceneMediaTypeServer, number> {
+  const result: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: 0,
+    ai_video: 0,
+    stock_video: 0,
+    ai_image: 0,
+    stock_image: 0,
+  };
+  if (totalScenes <= 0) return result;
+
+  const weights: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: Math.max(0, Number(rawRatios?.motion_graphic ?? 25)),
+    ai_video: Math.max(0, Number(rawRatios?.ai_video ?? 20)),
+    stock_video: Math.max(0, Number(rawRatios?.stock_video ?? 25)),
+    ai_image: allowStatic ? Math.max(0, Number(rawRatios?.ai_image ?? 15)) : 0,
+    stock_image: allowStatic ? Math.max(0, Number(rawRatios?.stock_image ?? 15)) : 0,
+  };
+
+  let sum = ALL_SCENE_MEDIA_TYPES_SERVER.reduce((acc, t) => acc + weights[t], 0);
+  if (sum <= 0) {
+    weights.motion_graphic = 25;
+    weights.ai_video = 20;
+    weights.stock_video = 25;
+    weights.ai_image = allowStatic ? 15 : 0;
+    weights.stock_image = allowStatic ? 15 : 0;
+    sum = ALL_SCENE_MEDIA_TYPES_SERVER.reduce((acc, t) => acc + weights[t], 0);
+  }
+
+  const remainders: Array<{ type: SceneMediaTypeServer; rem: number; weight: number }> = [];
+  let assigned = 0;
+  for (const t of ALL_SCENE_MEDIA_TYPES_SERVER) {
+    const exact = (weights[t] / sum) * totalScenes;
+    const base = Math.floor(exact);
+    result[t] = base;
+    assigned += base;
+    remainders.push({ type: t, rem: exact - base, weight: weights[t] });
+  }
+
+  remainders.sort((a, b) => {
+    if (Math.abs(b.rem - a.rem) > 1e-9) return b.rem - a.rem;
+    return b.weight - a.weight;
+  });
+
+  let leftover = totalScenes - assigned;
+  let rIdx = 0;
+  while (leftover > 0 && remainders.length > 0) {
+    const pick = remainders[rIdx % remainders.length];
+    if (pick.weight > 0 || !allowStatic) {
+      result[pick.type] += 1;
+      leftover -= 1;
+    }
+    rIdx += 1;
+    if (rIdx > remainders.length * 3) break;
+  }
+
+  return result;
+}
+
+/**
+ * Picks the dynamic media type (`stock_video`, `ai_video`, `motion_graphic`) with the largest
+ * deficit relative to `targetCounts`, breaking ties in round-robin rotation so scenes never
+ * pile up on `motion_graphic`.
+ */
+export function pickBestDynamicTypeByDeficit(
+  countsByType: Record<SceneMediaTypeServer, number>,
+  targetCounts: Record<SceneMediaTypeServer, number>,
+  ratios: Record<SceneMediaTypeServer, number>,
+  rotationCounter: { value: number }
+): SceneMediaTypeServer {
+  const weighted = DYNAMIC_SCENE_MEDIA_TYPES_SERVER.filter((dt) => (ratios[dt] ?? 0) > 0);
+  const eligible = weighted.length > 0 ? weighted : [...DYNAMIC_SCENE_MEDIA_TYPES_SERVER];
+
+  let bestType: SceneMediaTypeServer = eligible[rotationCounter.value % eligible.length];
+  let bestScore = -Infinity;
+
+  for (let offset = 0; offset < eligible.length; offset++) {
+    const idx = (rotationCounter.value + offset) % eligible.length;
+    const dt = eligible[idx];
+    const deficit = (targetCounts[dt] ?? 0) - (countsByType[dt] ?? 0);
+    // Tiny deterministic rotation tie-breaker so equal deficits alternate across all dynamic types
+    const score = deficit - offset * 0.0001;
+    if (score > bestScore) {
+      bestScore = score;
+      bestType = dt;
+    }
+  }
+
+  rotationCounter.value += 1;
+  return bestType;
+}
+
+/**
+ * Pass 3 — Deterministic 5-Type Media Ratio Rebalancer.
+ * Reassigns surplus media types (e.g. 80-90% `motion_graphic` drift) to under-represented types
+ * (`stock_video`, `ai_video`, `ai_image`, `stock_image`) while strictly preserving:
+ * - Hook dynamic window (`startSec < hookDynamicWindowSec` is NEVER static)
+ * - `maxConsecutiveStatic` streak rule
+ * - Required per-type metadata (`stockQueries`, `cameraMotion`, `motionSpec`, `imagePrompt`)
+ */
+export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
+  scenes: T[],
+  studioFlow?: StudioFlowRebalanceConfig,
+  options?: RebalanceSceneMediaOptions<T>
+): T[] {
+  if (!Array.isArray(scenes) || scenes.length === 0) return [];
+
+  const n = scenes.length;
+  const ratios: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: Math.max(0, Number(studioFlow?.sceneRatios?.motion_graphic ?? 25)),
+    ai_video: Math.max(0, Number(studioFlow?.sceneRatios?.ai_video ?? 20)),
+    stock_video: Math.max(0, Number(studioFlow?.sceneRatios?.stock_video ?? 25)),
+    ai_image: Math.max(0, Number(studioFlow?.sceneRatios?.ai_image ?? 15)),
+    stock_image: Math.max(0, Number(studioFlow?.sceneRatios?.stock_image ?? 15)),
+  };
+  const enforceHookDynamicWindow = studioFlow?.enforceHookDynamicWindow !== false;
+  const hookDynamicWindowSec = Math.max(0, Number(studioFlow?.hookDynamicWindowSec ?? 120));
+  const maxStaticImageSec = Math.max(0, Number(studioFlow?.maxStaticImageSec ?? 18));
+  const maxConsecutiveStatic = Math.max(0, Math.round(Number(studioFlow?.maxConsecutiveStatic ?? 1)));
+  const prevStaticCount = Math.max(0, Math.floor(Number(options?.previousConsecutiveStaticCount ?? 0)));
+
+  const sanitizeStockQueriesFn = options?.sanitizeStockQueries ?? defaultFallbackStockQueries;
+  const sanitizeMotionSpecFn = options?.sanitizeMotionSpec ?? defaultFallbackMotionSpec;
+  const sanitizeAiVideoPromptFn = options?.sanitizeAiVideoPrompt ?? defaultFallbackAiVideoPrompt;
+  const sanitizeDocPromptFn = options?.sanitizeDocumentaryPrompt ?? defaultFallbackDocPrompt;
+  const getTranscript = options?.getSceneTranscript ?? ((sc: T) => sc.transcriptSnippet || sc.title || '');
+
+  const out: T[] = scenes.map((sc) => ({ ...sc }));
+  const countsByType: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: 0,
+    ai_video: 0,
+    stock_video: 0,
+    ai_image: 0,
+    stock_image: 0,
+  };
+  for (const sc of out) {
+    const mt: SceneMediaTypeServer =
+      sc.mediaType && ALL_SCENE_MEDIA_TYPES_SERVER.includes(sc.mediaType)
+        ? sc.mediaType
+        : 'ai_image';
+    sc.mediaType = mt;
+    countsByType[mt] += 1;
+  }
+
+  const targetCounts = computeTargetMediaCounts(n, ratios, maxConsecutiveStatic > 0);
+  const rotCounter = { value: 0 };
+
+  const assignMediaType = (idx: number, targetType: SceneMediaTypeServer) => {
+    const sc = out[idx];
+    const oldType = (sc.mediaType || 'ai_image') as SceneMediaTypeServer;
+    if (oldType !== targetType) {
+      countsByType[oldType] = Math.max(0, countsByType[oldType] - 1);
+      countsByType[targetType] += 1;
+      sc.mediaType = targetType;
+      options?.onAdjustment?.();
+    }
+
+    const era = String(sc.era || '').trim();
+    const transcript = getTranscript(sc);
+
+    if (targetType === 'stock_video') {
+      delete sc.cameraMotion;
+      delete sc.motionSpec;
+      sc.stockQueries = sanitizeStockQueriesFn(sc.stockQueries, sc.title, era);
+    } else if (targetType === 'ai_video') {
+      delete sc.cameraMotion;
+      delete sc.motionSpec;
+      delete sc.stockQueries;
+      sc.imagePrompt = sanitizeAiVideoPromptFn(sc.imagePrompt, sc.title, transcript, era);
+    } else if (targetType === 'motion_graphic') {
+      delete sc.cameraMotion;
+      delete sc.stockQueries;
+      sc.motionSpec = sanitizeMotionSpecFn(sc.motionSpec, sc.title, transcript, era);
+    } else if (targetType === 'stock_image') {
+      delete sc.motionSpec;
+      sc.stockQueries = sanitizeStockQueriesFn(sc.stockQueries, sc.title, era);
+      if (!sc.cameraMotion || !VALID_CAMERA_MOTIONS_SERVER.includes(sc.cameraMotion)) {
+        sc.cameraMotion = VALID_CAMERA_MOTIONS_SERVER[idx % VALID_CAMERA_MOTIONS_SERVER.length];
+      }
+      sc.imagePrompt = sanitizeDocPromptFn(sc.imagePrompt, sc.title, transcript, era);
+    } else if (targetType === 'ai_image') {
+      delete sc.motionSpec;
+      delete sc.stockQueries;
+      if (!sc.cameraMotion || !VALID_CAMERA_MOTIONS_SERVER.includes(sc.cameraMotion)) {
+        sc.cameraMotion = VALID_CAMERA_MOTIONS_SERVER[idx % VALID_CAMERA_MOTIONS_SERVER.length];
+      }
+      sc.imagePrompt = sanitizeDocPromptFn(sc.imagePrompt, sc.title, transcript, era);
+    }
+  };
+
+  // Safety guard: ensure hook window & consecutive static rules hold even when called standalone
+  if (enforceHookDynamicWindow && hookDynamicWindowSec > 0) {
+    for (let i = 0; i < n; i++) {
+      if (out[i].startSec < hookDynamicWindowSec && isStaticMediaTypeServer(out[i].mediaType)) {
+        const dt = pickBestDynamicTypeByDeficit(countsByType, targetCounts, ratios, rotCounter);
+        assignMediaType(i, dt);
+      }
+    }
+  }
+
+  let runningStatic = prevStaticCount;
+  for (let i = 0; i < n; i++) {
+    if (isStaticMediaTypeServer(out[i].mediaType)) {
+      runningStatic += 1;
+      if (runningStatic > maxConsecutiveStatic) {
+        const dt = pickBestDynamicTypeByDeficit(countsByType, targetCounts, ratios, rotCounter);
+        assignMediaType(i, dt);
+        runningStatic = 0;
+      }
+    } else {
+      runningStatic = 0;
+    }
+  }
+
+  const canBeStaticAt = (idx: number, enforceMaxDur: boolean): boolean => {
+    if (maxConsecutiveStatic <= 0) return false;
+    const sc = out[idx];
+    if (enforceHookDynamicWindow && hookDynamicWindowSec > 0 && sc.startSec < hookDynamicWindowSec) {
+      return false;
+    }
+    if (enforceMaxDur && maxStaticImageSec > 0 && sc.durationSec > maxStaticImageSec + 0.05) {
+      return false;
+    }
+
+    let leftRun = 0;
+    for (let k = idx - 1; k >= 0; k--) {
+      if (isStaticMediaTypeServer(out[k].mediaType)) {
+        leftRun += 1;
+      } else {
+        break;
+      }
+    }
+    if (idx === leftRun) {
+      leftRun += prevStaticCount;
+    }
+
+    let rightRun = 0;
+    for (let k = idx + 1; k < n; k++) {
+      if (isStaticMediaTypeServer(out[k].mediaType)) {
+        rightRun += 1;
+      } else {
+        break;
+      }
+    }
+
+    return leftRun + 1 + rightRun <= maxConsecutiveStatic;
+  };
+
+  const isRichMotionGraphic = (sc: T): boolean =>
+    sc.mediaType === 'motion_graphic' &&
+    Boolean(
+      sc.motionSpec &&
+        (sc.motionSpec.template === 'data_chart' ||
+          sc.motionSpec.template === 'route_map' ||
+          sc.motionSpec.template === 'timeline_bar')
+    );
+
+  // Phase A: Fill static deficits (`ai_image`, `stock_image`) first from surplus types
+  // because static scenes have stricter positional rules (hook window + maxConsecutiveStatic).
+  for (let guard = 0; guard < n * 2; guard++) {
+    // Pick static type with largest deficit
+    let bestStaticDeficitType: SceneMediaTypeServer | null = null;
+    let maxDef = 0;
+    for (const st of STATIC_SCENE_MEDIA_TYPES_SERVER) {
+      const def = targetCounts[st] - countsByType[st];
+      if (def > maxDef) {
+        maxDef = def;
+        bestStaticDeficitType = st;
+      }
+    }
+    if (!bestStaticDeficitType) break;
+
+    const remainingStaticDeficit =
+      Math.max(0, targetCounts.ai_image - countsByType.ai_image) +
+      Math.max(0, targetCounts.stock_image - countsByType.stock_image);
+
+    const surplusSet = new Set<SceneMediaTypeServer>(
+      ALL_SCENE_MEDIA_TYPES_SERVER.filter((t) => countsByType[t] > targetCounts[t])
+    );
+    if (surplusSet.size === 0) break;
+
+    const pickCandidate = (enforceMaxDur: boolean, allowDynamicSwap: boolean): number => {
+      const eligible: number[] = [];
+      for (let i = 0; i < n; i++) {
+        const curr = out[i].mediaType as SceneMediaTypeServer;
+        if (allowDynamicSwap) {
+          if (isStaticMediaTypeServer(curr)) continue;
+        } else {
+          if (!surplusSet.has(curr)) continue;
+        }
+        if (!canBeStaticAt(i, enforceMaxDur)) continue;
+        eligible.push(i);
+      }
+      if (eligible.length === 0) return -1;
+
+      // When remaining eligible slots are tight relative to remaining static deficit,
+      // prefer compact packing (distance-2 from existing static or boundary slots) so every slot fits.
+      const tightPacking = eligible.length <= remainingStaticDeficit * 2 + 2;
+      const targetPos = eligible[Math.min(eligible.length - 1, Math.floor(eligible.length / (remainingStaticDeficit + 1)))];
+
+      let bestIdx = -1;
+      let bestScore = -Infinity;
+
+      for (const i of eligible) {
+        const curr = out[i].mediaType as SceneMediaTypeServer;
+        const surplusAmt = countsByType[curr] - targetCounts[curr];
+        let score = surplusAmt > 0 ? surplusAmt * 10 : -5;
+
+        if (tightPacking) {
+          // Prefer slots that minimize newly blocked eligible neighbors (optimal 1D packing)
+          let blockedNeighbors = 0;
+          if (i > 0 && eligible.includes(i - 1)) blockedNeighbors += 1;
+          if (i + 1 < n && eligible.includes(i + 1)) blockedNeighbors += 1;
+          score -= blockedNeighbors * 8;
+          // Prefer distance-2 packing next to an already-placed static scene
+          const prev2Static = i >= 2 && isStaticMediaTypeServer(out[i - 2].mediaType);
+          const next2Static = i + 2 < n && isStaticMediaTypeServer(out[i + 2].mediaType);
+          if (prev2Static || next2Static) score += 6;
+        } else {
+          score -= Math.abs(i - targetPos) * 0.35;
+        }
+
+        // Prefer keeping bespoke charts/maps/timelines intact when donating from motion_graphic
+        if (isRichMotionGraphic(out[i])) score -= 2.5;
+        // Prefer shorter scenes for static images
+        if (maxStaticImageSec > 0 && out[i].durationSec <= maxStaticImageSec + 0.05) {
+          score += 5 - out[i].durationSec * 0.05;
+        } else {
+          score -= out[i].durationSec * 0.1;
+        }
+        // Slight semantic bonus if stock_image candidate already has stockQueries
+        if (
+          bestStaticDeficitType === 'stock_image' &&
+          Array.isArray(out[i].stockQueries) &&
+          out[i].stockQueries!.length > 0
+        ) {
+          score += 2;
+        }
+        // Avoid repeating same static type near previously placed static scenes
+        const prev2 = i >= 2 ? out[i - 2].mediaType : undefined;
+        const next2 = i + 2 < n ? out[i + 2].mediaType : undefined;
+        if (prev2 === bestStaticDeficitType || next2 === bestStaticDeficitType) {
+          score -= 1.2;
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    };
+
+    let chosenIdx = pickCandidate(true, false);
+    if (chosenIdx < 0) {
+      // Allow swapping a non-hook dynamic scene to static; Phase B will immediately replenish it from surplus dynamic scenes (e.g. in the hook window)
+      chosenIdx = pickCandidate(true, true);
+    }
+    if (chosenIdx < 0) {
+      chosenIdx = pickCandidate(false, false);
+    }
+    if (chosenIdx < 0) {
+      chosenIdx = pickCandidate(false, true);
+    }
+    if (chosenIdx < 0) break;
+
+    assignMediaType(chosenIdx, bestStaticDeficitType);
+  }
+
+  // Phase B: Fill dynamic deficits (`stock_video`, `ai_video`, `motion_graphic`) from any surplus types.
+  // Converting any scene to a dynamic type NEVER violates hook or maxConsecutiveStatic rules.
+  for (let guard = 0; guard < n * 2; guard++) {
+    let bestDynDeficitType: SceneMediaTypeServer | null = null;
+    let maxDef = 0;
+    for (const dt of DYNAMIC_SCENE_MEDIA_TYPES_SERVER) {
+      const def = targetCounts[dt] - countsByType[dt];
+      if (def > maxDef) {
+        maxDef = def;
+        bestDynDeficitType = dt;
+      }
+    }
+    if (!bestDynDeficitType) break;
+
+    const surplusSet = new Set<SceneMediaTypeServer>(
+      ALL_SCENE_MEDIA_TYPES_SERVER.filter((t) => countsByType[t] > targetCounts[t])
+    );
+    if (surplusSet.size === 0) break;
+
+    let bestIdx = -1;
+    let bestScore = -Infinity;
+
+    for (let i = 0; i < n; i++) {
+      const curr = out[i].mediaType as SceneMediaTypeServer;
+      if (!surplusSet.has(curr)) continue;
+
+      let score = (countsByType[curr] - targetCounts[curr]) * 10;
+      // Avoid creating adjacent duplicates of the target dynamic type
+      if (i > 0 && out[i - 1].mediaType === bestDynDeficitType) score -= 6;
+      if (i + 1 < n && out[i + 1].mediaType === bestDynDeficitType) score -= 6;
+      // Prefer breaking up adjacent duplicates of the surplus type
+      if (i > 0 && out[i - 1].mediaType === curr) score += 3;
+      if (i + 1 < n && out[i + 1].mediaType === curr) score += 3;
+      // Keep bespoke charts/maps/timelines when donating from motion_graphic
+      if (isRichMotionGraphic(out[i])) score -= 4;
+      // Semantic bonuses
+      if (
+        bestDynDeficitType === 'stock_video' &&
+        Array.isArray(out[i].stockQueries) &&
+        out[i].stockQueries!.length > 0
+      ) {
+        score += 2.5;
+      }
+      if (bestDynDeficitType === 'motion_graphic' && out[i].motionSpec) {
+        score += 2.5;
+      }
+      // Hook window scenes look great as ai_video / stock_video
+      if (
+        enforceHookDynamicWindow &&
+        hookDynamicWindowSec > 0 &&
+        out[i].startSec < hookDynamicWindowSec &&
+        (bestDynDeficitType === 'ai_video' || bestDynDeficitType === 'stock_video')
+      ) {
+        score += 1.5;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx < 0) break;
+    assignMediaType(bestIdx, bestDynDeficitType);
+  }
+
+  // Final polish: guarantee varied cameraMotion across all static scenes and complete required metadata
+  let lastCameraMotion: CameraMotionServer | null = null;
+  for (let i = 0; i < n; i++) {
+    const sc = out[i];
+    const mt = sc.mediaType as SceneMediaTypeServer;
+    if (isStaticMediaTypeServer(mt)) {
+      let cm: CameraMotionServer =
+        sc.cameraMotion && VALID_CAMERA_MOTIONS_SERVER.includes(sc.cameraMotion)
+          ? sc.cameraMotion
+          : VALID_CAMERA_MOTIONS_SERVER[i % VALID_CAMERA_MOTIONS_SERVER.length];
+      if (cm === lastCameraMotion) {
+        const nextIdx: number =
+          (VALID_CAMERA_MOTIONS_SERVER.indexOf(cm) + 1) % VALID_CAMERA_MOTIONS_SERVER.length;
+        cm = VALID_CAMERA_MOTIONS_SERVER[nextIdx];
+      }
+      sc.cameraMotion = cm;
+      lastCameraMotion = cm;
+      if (mt === 'stock_image' && (!sc.stockQueries || sc.stockQueries.length === 0)) {
+        sc.stockQueries = sanitizeStockQueriesFn(sc.stockQueries, sc.title, String(sc.era || ''));
+      }
+    } else {
+      delete sc.cameraMotion;
+      if (mt === 'stock_video' && (!sc.stockQueries || sc.stockQueries.length === 0)) {
+        sc.stockQueries = sanitizeStockQueriesFn(sc.stockQueries, sc.title, String(sc.era || ''));
+      } else if (mt === 'motion_graphic' && !sc.motionSpec) {
+        sc.motionSpec = sanitizeMotionSpecFn(
+          sc.motionSpec,
+          sc.title,
+          getTranscript(sc),
+          String(sc.era || '')
+        );
+      }
+    }
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 1.75s TTS Chapter Silence Anchor Detection & Magnetic Snap
+// ---------------------------------------------------------------------------
+
+export interface ChapterSilenceAnchor {
+  segIdx: number;
+  startSec: number;
+  gapSec: number;
+  text: string;
+}
+
+export interface ChapterSilenceSnapResult {
+  startSec: number;
+  startSegIdx: number;
+  snapped: boolean;
+  snappedToSilenceGapSec?: number;
+  deltaSec: number;
+}
+
+/**
+ * Detects definitive chapter silence anchors where consecutive transcript segments have a silence
+ * gap `segments[i].startSec - segments[i-1].endSec >= minGapSec` (default 1.35s, capturing ~1.75s
+ * TTS chapter pauses while skipping ~0.40s normal sentence pauses). Always includes segment i=0.
+ */
+export function detectChapterSilenceAnchors(
+  segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
+  minGapSec = 1.35
+): ChapterSilenceAnchor[] {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  const threshold = Number.isFinite(minGapSec) && minGapSec > 0 ? minGapSec : 1.35;
+
+  const resolveIdx = (s: { segIdx?: number; idx?: number }, fallback: number): number =>
+    typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
+      ? Math.floor(s.segIdx)
+      : typeof s.idx === 'number' && Number.isFinite(s.idx)
+        ? Math.floor(s.idx)
+        : fallback;
+
+  const anchors: ChapterSilenceAnchor[] = [];
+  const first = segments[0];
+  const firstStart = Number(Math.max(0, Number(first.startSec) || 0).toFixed(2));
+  anchors.push({
+    segIdx: resolveIdx(first, 0),
+    startSec: firstStart,
+    gapSec: firstStart,
+    text: String(first.text || '').replace(/\s+/g, ' ').trim(),
+  });
+
+  for (let i = 1; i < segments.length; i++) {
+    const prev = segments[i - 1];
+    const curr = segments[i];
+    const prevEnd = Number(prev.endSec) || 0;
+    const currStart = Number(curr.startSec) || 0;
+    const gap = currStart - prevEnd;
+    if (gap >= threshold - 1e-6) {
+      anchors.push({
+        segIdx: resolveIdx(curr, i),
+        startSec: Number(Math.max(0, currStart).toFixed(2)),
+        gapSec: Number(gap.toFixed(2)),
+        text: String(curr.text || '').replace(/\s+/g, ' ').trim(),
+      });
+    }
+  }
+
+  return anchors;
+}
+
+/**
+ * Server-side Silence Magnet (Snap): if a chapter timestamp lies within `±toleranceSec` (default 4.5s)
+ * of a `>= minGapSec` (default 1.35s) silence anchor, locks `startSegIdx` and `startSec` directly to
+ * the exact start of the new chapter sentence right after the silence.
+ */
+export function snapChapterToSilenceAnchor(
+  chapterStartSec: number,
+  chapterSegIdx: number,
+  anchors: ChapterSilenceAnchor[],
+  toleranceSec = 4.5,
+  minGapSec = 1.35
+): ChapterSilenceSnapResult {
+  const safeStart = Number(Math.max(0, Number(chapterStartSec) || 0).toFixed(2));
+  const eligible = anchors.filter(
+    (a) => a.gapSec >= minGapSec - 1e-6 && Math.abs(a.startSec - safeStart) <= toleranceSec + 1e-6
+  );
+
+  if (eligible.length === 0) {
+    return {
+      startSec: safeStart,
+      startSegIdx: chapterSegIdx,
+      snapped: false,
+      deltaSec: 0,
+    };
+  }
+
+  eligible.sort((a, b) => {
+    const distDiff = Math.abs(a.startSec - safeStart) - Math.abs(b.startSec - safeStart);
+    if (Math.abs(distDiff) > 0.05) return distDiff;
+    return b.gapSec - a.gapSec;
+  });
+
+  const best = eligible[0];
+  return {
+    startSec: best.startSec,
+    startSegIdx: best.segIdx,
+    snapped: true,
+    snappedToSilenceGapSec: best.gapSec,
+    deltaSec: Number((best.startSec - safeStart).toFixed(2)),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1 Mathematical Sync & Drift Audit (0 API)
+// ---------------------------------------------------------------------------
+
+export interface SyncMathIssue {
+  type: 'gap' | 'overlap' | 'coverage_start' | 'coverage_end' | 'invalid_duration';
+  sceneOrderNumber?: number;
+  atSec: number;
+  deltaSec: number;
+  message: string;
+}
+
+export interface SyncChapterAuditItem {
+  id?: string;
+  index: number;
+  title: string;
+  startSec: number;
+  status: 'locked' | 'drifted' | 'no_anchor';
+  lockedToSilence: boolean;
+  silenceGapSec?: number;
+  suggestedStartSec?: number;
+  suggestedSegIdx?: number;
+  deltaSec?: number;
+  reason: string;
+}
+
+export interface MathematicalSyncAuditResult {
+  totalDurationSec: number;
+  coveredStartSec: number;
+  coveredEndSec: number;
+  mathIssues: SyncMathIssue[];
+  chapterAudits: SyncChapterAuditItem[];
+  detectedSilenceAnchors: ChapterSilenceAnchor[];
+  lockedChapters: number;
+  driftedChapters: number;
+}
+
+export function runMathematicalSyncAudit(params: {
+  segments: Array<{ startSec: number; endSec: number; text: string }>;
+  scenes: Array<{ orderNumber?: number; title?: string; startSec: number; endSec: number }>;
+  chapterTitles?: Array<{ id?: string; startSec: number; title?: string }>;
+  totalDurationSec?: number;
+  minSilenceGapSec?: number;
+  lockToleranceSec?: number;
+  suggestToleranceSec?: number;
+}): MathematicalSyncAuditResult {
+  const {
+    segments = [],
+    scenes = [],
+    chapterTitles = [],
+    totalDurationSec = 0,
+    minSilenceGapSec = 1.35,
+    lockToleranceSec = 0.35,
+    suggestToleranceSec = 10.0,
+  } = params;
+
+  const lastSegEnd = segments.reduce((m, s) => Math.max(m, Number(s.endSec) || 0), 0);
+  const lastSceneEnd = scenes.reduce((m, sc) => Math.max(m, Number(sc.endSec) || 0), 0);
+  const effectiveTotal = Number(
+    Math.max(Number(totalDurationSec) || 0, lastSegEnd, lastSceneEnd).toFixed(2)
+  );
+
+  const mathIssues: SyncMathIssue[] = [];
+  let coveredStartSec = 0;
+  let coveredEndSec = 0;
+
+  if (scenes.length > 0) {
+    const first = scenes[0];
+    const last = scenes[scenes.length - 1];
+    coveredStartSec = Number((Number(first.startSec) || 0).toFixed(2));
+    coveredEndSec = Number((Number(last.endSec) || 0).toFixed(2));
+
+    if (coveredStartSec > 0.25) {
+      mathIssues.push({
+        type: 'coverage_start',
+        sceneOrderNumber: first.orderNumber ?? 1,
+        atSec: 0,
+        deltaSec: coveredStartSec,
+        message: `İlk sahne 00:00 yerine ${formatMMSSTenth(coveredStartSec)} anında başlıyor (+${coveredStartSec.toFixed(2)} sn boşluk).`,
+      });
+    }
+
+    if (effectiveTotal > 0 && Math.abs(effectiveTotal - coveredEndSec) > 1.0) {
+      const diff = Number((effectiveTotal - coveredEndSec).toFixed(2));
+      mathIssues.push({
+        type: 'coverage_end',
+        sceneOrderNumber: last.orderNumber ?? scenes.length,
+        atSec: coveredEndSec,
+        deltaSec: diff,
+        message:
+          diff > 0
+            ? `Son sahne ${formatMMSSTenth(coveredEndSec)} anında bitiyor; toplam süre (${formatMMSSTenth(effectiveTotal)}) sonuna ${diff.toFixed(2)} sn eksik.`
+            : `Son sahne toplam süreyi (${formatMMSSTenth(effectiveTotal)}) ${Math.abs(diff).toFixed(2)} sn aşıyor.`,
+      });
+    }
+
+    for (let i = 0; i < scenes.length; i++) {
+      const sc = scenes[i];
+      const ord = sc.orderNumber ?? i + 1;
+      const sSec = Number(sc.startSec) || 0;
+      const eSec = Number(sc.endSec) || 0;
+      if (eSec <= sSec + 0.05) {
+        mathIssues.push({
+          type: 'invalid_duration',
+          sceneOrderNumber: ord,
+          atSec: sSec,
+          deltaSec: Number((eSec - sSec).toFixed(2)),
+          message: `Sahne #${ord} geçersiz süreye sahip (${formatMMSSTenth(sSec)} – ${formatMMSSTenth(eSec)}).`,
+        });
+      }
+      if (i > 0) {
+        const prev = scenes[i - 1];
+        const prevEnd = Number(prev.endSec) || 0;
+        const diff = Number((sSec - prevEnd).toFixed(2));
+        if (diff > 0.15) {
+          mathIssues.push({
+            type: 'gap',
+            sceneOrderNumber: ord,
+            atSec: prevEnd,
+            deltaSec: diff,
+            message: `Sahne #${prev.orderNumber ?? i} ile #${ord} arasında ${diff.toFixed(2)} sn zaman boşluğu var.`,
+          });
+        } else if (diff < -0.15) {
+          mathIssues.push({
+            type: 'overlap',
+            sceneOrderNumber: ord,
+            atSec: sSec,
+            deltaSec: diff,
+            message: `Sahne #${prev.orderNumber ?? i} ile #${ord} arasında ${Math.abs(diff).toFixed(2)} sn örtüşme var.`,
+          });
+        }
+      }
+    }
+  }
+
+  const allAnchors = detectChapterSilenceAnchors(segments, minSilenceGapSec);
+  const gapAnchors = allAnchors.filter((a) => a.gapSec >= minSilenceGapSec - 1e-6);
+  const openingAnchor = allAnchors[0];
+
+  const chapterAudits: SyncChapterAuditItem[] = [];
+  let lockedChapters = 0;
+  let driftedChapters = 0;
+
+  for (let i = 0; i < chapterTitles.length; i++) {
+    const ch = chapterTitles[i];
+    const chStart = Number(Math.max(0, Number(ch.startSec) || 0).toFixed(2));
+    const chTitle = String(ch.title || `Bölüm ${i + 1}`).trim();
+
+    // Check if opening chapter is locked to segment 0
+    if (
+      i === 0 &&
+      openingAnchor &&
+      chStart <= 2.5 &&
+      Math.abs(chStart - openingAnchor.startSec) <= Math.max(lockToleranceSec, 0.5)
+    ) {
+      lockedChapters += 1;
+      chapterAudits.push({
+        ...(ch.id ? { id: ch.id } : {}),
+        index: i,
+        title: chTitle,
+        startSec: chStart,
+        status: 'locked',
+        lockedToSilence: true,
+        silenceGapSec: openingAnchor.gapSec,
+        deltaSec: Number((openingAnchor.startSec - chStart).toFixed(2)),
+        reason: 'Açılış segmentine kilitli.',
+      });
+      continue;
+    }
+
+    // Find closest genuine >= 1.35s silence anchor
+    let nearest: ChapterSilenceAnchor | null = null;
+    let nearestDist = Infinity;
+    for (const a of gapAnchors) {
+      const dist = Math.abs(a.startSec - chStart);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearest = a;
+      }
+    }
+
+    if (nearest && nearestDist <= lockToleranceSec) {
+      lockedChapters += 1;
+      chapterAudits.push({
+        ...(ch.id ? { id: ch.id } : {}),
+        index: i,
+        title: chTitle,
+        startSec: chStart,
+        status: 'locked',
+        lockedToSilence: true,
+        silenceGapSec: nearest.gapSec,
+        suggestedSegIdx: nearest.segIdx,
+        deltaSec: Number((nearest.startSec - chStart).toFixed(2)),
+        reason: `${nearest.gapSec.toFixed(2)} sn bölüm sessizliğine tam kilitli.`,
+      });
+    } else if (nearest && nearestDist <= suggestToleranceSec) {
+      driftedChapters += 1;
+      const delta = Number((nearest.startSec - chStart).toFixed(2));
+      chapterAudits.push({
+        ...(ch.id ? { id: ch.id } : {}),
+        index: i,
+        title: chTitle,
+        startSec: chStart,
+        status: 'drifted',
+        lockedToSilence: false,
+        silenceGapSec: nearest.gapSec,
+        suggestedStartSec: nearest.startSec,
+        suggestedSegIdx: nearest.segIdx,
+        deltaSec: delta,
+        reason: `${nearest.gapSec.toFixed(2)} sn sessizlik çapası ${Math.abs(delta).toFixed(2)} sn ${delta > 0 ? 'ileride' : 'geride'} (${formatMMSSTenth(nearest.startSec)}).`,
+      });
+    } else {
+      chapterAudits.push({
+        ...(ch.id ? { id: ch.id } : {}),
+        index: i,
+        title: chTitle,
+        startSec: chStart,
+        status: 'no_anchor',
+        lockedToSilence: false,
+        reason: `±${suggestToleranceSec} sn içinde >= ${minSilenceGapSec} sn bölüm sessizliği bulunamadı.`,
+      });
+    }
+  }
+
+  return {
+    totalDurationSec: effectiveTotal,
+    coveredStartSec,
+    coveredEndSec,
+    mathIssues,
+    chapterAudits,
+    detectedSilenceAnchors: gapAnchors,
+    lockedChapters,
+    driftedChapters,
+  };
+}
+
 async function startServer() {
+  const startupKeyPool = resolveGeminiKeyPool();
+  if (startupKeyPool.length > 0) {
+    console.log(
+      `[gemini-keys] ${startupKeyPool.length} aktif Gemini API anahtarı havuza yüklendi (env + media-library/api_keys.txt).`
+    );
+  }
+
   const app = express();
   app.use(express.json({ limit: '32mb' }));
   app.use(
@@ -2219,13 +3458,19 @@ async function startServer() {
   );
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    const hasGemini =
-      Boolean(process.env.GEMINI_API_KEY?.trim()) &&
-      process.env.GEMINI_API_KEY?.trim() !== 'MY_GEMINI_API_KEY';
+    const keyPool = resolveGeminiKeyPool();
+    const geminiKeyCount = keyPool.length;
+    const geminiConfigured = geminiKeyCount > 0;
     const hasDeepgramKey =
       Boolean(process.env.DEEPGRAM_API_KEY?.trim()) &&
       process.env.DEEPGRAM_API_KEY?.trim() !== 'MY_DEEPGRAM_API_KEY';
-    res.json({ ok: true, hasServerGeminiKey: hasGemini, hasDeepgramKey });
+    res.json({
+      ok: true,
+      hasServerGeminiKey: geminiConfigured,
+      geminiConfigured,
+      geminiKeyCount,
+      hasDeepgramKey,
+    });
   });
 
   // 1. Transcribe a 5-minute 16kHz mono WAV audio chunk via Deepgram Pre-Recorded Audio API
@@ -2452,11 +3697,11 @@ async function startServer() {
   // 2. Strict Sequential Image-to-Transcript Alignment
   app.post('/api/align-images', async (req: Request, res: Response) => {
     try {
-      const apiKey = resolveGeminiKey(req);
-      if (!apiKey) {
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
         res.status(401).json({
           error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
         });
         return;
       }
@@ -2487,7 +3732,6 @@ async function startServer() {
       }
 
       const totalDur = Math.max(2, Number(totalAudioDuration) || 60);
-      const ai = createGenAIClient(apiKey);
 
       const indexedTranscript: IndexedSegmentAnchor[] = transcriptSegments.map((s, idx) => ({
         segIdx: idx,
@@ -2574,9 +3818,11 @@ ${transcriptText || '(Transkript metni boş; süre planına göre veya toplam s�
 
 Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
 
-      const response = await ai.models.generateContent({
-        model,
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: model,
         contents: prompt,
+        label: 'align-images',
         config: {
           responseMimeType: 'application/json',
           responseSchema: {
@@ -2634,7 +3880,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         totalDur
       );
 
-      res.json({ alignments: finalAlignments, modelUsed: model });
+      res.json({ alignments: finalAlignments, modelUsed });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
       console.error('[/api/align-images] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
@@ -2650,11 +3896,11 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
   // 3. Generate Scene Timing Plan + Historically Accurate 16:9 2K Image Prompts via Gemini 4 Hydrogen
   app.post('/api/generate-scene-plan', async (req: Request, res: Response) => {
     try {
-      const apiKey = resolveGeminiKey(req);
-      if (!apiKey) {
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
         res.status(401).json({
           error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
         });
         return;
       }
@@ -3680,10 +4926,11 @@ ${isHybridMode
           : [];
       };
 
-      const ai = createGenAIClient(apiKey);
-      const response = await ai.models.generateContent({
-        model,
+      const { response, modelUsed: mainModelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: model,
         contents: prompt,
+        label: 'generate-scene-plan',
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -3800,9 +5047,11 @@ ${isHybridMode ? '- Alt sahnelerde ardışık statik görsel oluşmaması için 
 BU ARALIĞIN NUMARALI TRANSKRİPTİ:
 ${subTranscript}`;
 
-            const splitRes = await ai.models.generateContent({
-              model,
+            const { response: splitRes } = await generateContentWithKeyAndModelFailover({
+              keyPool,
+              requestedModel: mainModelUsed,
               contents: splitPrompt,
+              label: 'generate-scene-plan:split',
               config: {
                 systemInstruction,
                 responseMimeType: 'application/json',
@@ -3841,10 +5090,10 @@ ${subTranscript}`;
         refinedScenes.push(...enforceDeterministicCap(sc));
       }
 
-      // Server-Side Editorial Rule Shield (v2 Hybrid Mode)
+      // Server-Side Editorial Rule Shield & 5-Type Ratio Rebalancer (v2 Hybrid Mode)
       let editorialAdjustments = 0;
+      let finalScenes: NormalizedScene[] = refinedScenes;
       if (isHybridMode && refinedScenes.length > 0) {
-        const dynamicTypes: SceneMediaTypeServer[] = ['stock_video', 'ai_video', 'motion_graphic'];
         const countsByType: Record<SceneMediaTypeServer, number> = {
           motion_graphic: 0,
           ai_video: 0,
@@ -3857,31 +5106,18 @@ ${subTranscript}`;
           countsByType[mt] += 1;
         }
 
-        const pickBestDynamicType = (sc: NormalizedScene): SceneMediaTypeServer => {
-          const weightedDynamic = dynamicTypes.filter((dt) => flowCfg.sceneRatios[dt] > 0);
-          const eligibleDynamic = weightedDynamic.length > 0 ? weightedDynamic : dynamicTypes;
-          if (sc.motionSpec && eligibleDynamic.includes('motion_graphic')) {
-            return 'motion_graphic';
-          }
-          // Choose under-represented dynamic type relative to target sceneRatios
-          const totalDynWeight = Math.max(
-            1,
-            eligibleDynamic.reduce((sum, dt) => sum + flowCfg.sceneRatios[dt], 0)
-          );
-          const totalScenes = Math.max(1, refinedScenes.length);
-          let bestType: SceneMediaTypeServer = eligibleDynamic[0];
-          let bestDeficit = -Infinity;
-          for (const dt of eligibleDynamic) {
-            const targetShare = flowCfg.sceneRatios[dt] / totalDynWeight;
-            const actualShare = countsByType[dt] / totalScenes;
-            const deficit = targetShare - actualShare;
-            if (deficit > bestDeficit) {
-              bestDeficit = deficit;
-              bestType = dt;
-            }
-          }
-          return bestType;
-        };
+        const targetCounts = computeTargetMediaCounts(
+          refinedScenes.length,
+          flowCfg.sceneRatios,
+          flowCfg.maxConsecutiveStatic > 0
+        );
+        const dynamicRotCounter = { value: 0 };
+
+        const getSceneSegText = (sc: NormalizedScene): string =>
+          windowSegments
+            .filter((seg) => Number(seg.endSec) > sc.startSec + 0.05 && Number(seg.startSec) < sc.endSec)
+            .map((seg) => String(seg.text || ''))
+            .join(' ');
 
         const convertSceneToDynamic = (sc: NormalizedScene, targetType: SceneMediaTypeServer) => {
           const oldType = sc.mediaType || 'ai_image';
@@ -3890,10 +5126,7 @@ ${subTranscript}`;
           sc.mediaType = targetType;
           delete sc.cameraMotion;
 
-          const sceneSegText = windowSegments
-            .filter((seg) => Number(seg.endSec) > sc.startSec + 0.05 && Number(seg.startSec) < sc.endSec)
-            .map((seg) => String(seg.text || ''))
-            .join(' ');
+          const sceneSegText = getSceneSegText(sc);
 
           if (targetType === 'stock_video') {
             sc.stockQueries = sanitizeStockQueries(sc.stockQueries, sc.title, sc.era);
@@ -3909,18 +5142,23 @@ ${subTranscript}`;
           editorialAdjustments += 1;
         };
 
-        // Pass 1: Enforce Hook Dynamic Window
+        // Pass 1: Enforce Hook Dynamic Window — distribute across stock_video / ai_video / motion_graphic by largest target deficit
         if (flowCfg.enforceHookDynamicWindow && flowCfg.hookDynamicWindowSec > 0) {
           for (const sc of refinedScenes) {
             if (sc.startSec < flowCfg.hookDynamicWindowSec && isStaticMediaType(sc.mediaType)) {
-              const targetDynamic = pickBestDynamicType(sc);
+              const targetDynamic = pickBestDynamicTypeByDeficit(
+                countsByType,
+                targetCounts,
+                flowCfg.sceneRatios,
+                dynamicRotCounter
+              );
               convertSceneToDynamic(sc, targetDynamic);
             }
           }
         }
 
-        // Pass 2: Enforce Max Consecutive Static
-        let consecutiveStatic =
+        // Pass 2: Enforce Max Consecutive Static — distribute converted scenes by largest dynamic target deficit
+        const initialConsecutiveStatic =
           typeof previousConsecutiveStaticCount === 'number' &&
           Number.isFinite(previousConsecutiveStaticCount) &&
           previousConsecutiveStaticCount >= 0
@@ -3928,13 +5166,19 @@ ${subTranscript}`;
             : previousSceneWasStatic
               ? 1
               : 0;
+        let consecutiveStatic = initialConsecutiveStatic;
         let lastCameraMotion: CameraMotionServer | null = null;
         for (let i = 0; i < refinedScenes.length; i++) {
           const sc = refinedScenes[i];
           if (isStaticMediaType(sc.mediaType)) {
             consecutiveStatic += 1;
             if (consecutiveStatic > flowCfg.maxConsecutiveStatic) {
-              const targetDynamic = pickBestDynamicType(sc);
+              const targetDynamic = pickBestDynamicTypeByDeficit(
+                countsByType,
+                targetCounts,
+                flowCfg.sceneRatios,
+                dynamicRotCounter
+              );
               convertSceneToDynamic(sc, targetDynamic);
               consecutiveStatic = 0;
             } else {
@@ -3953,9 +5197,22 @@ ${subTranscript}`;
             consecutiveStatic = 0;
           }
         }
+
+        // Pass 3: Rebalance all 5 media types to match studioFlow.sceneRatios targets
+        finalScenes = rebalanceSceneMediaTypes(refinedScenes, flowCfg, {
+          previousConsecutiveStaticCount: initialConsecutiveStatic,
+          getSceneTranscript: getSceneSegText,
+          sanitizeStockQueries,
+          sanitizeMotionSpec,
+          sanitizeAiVideoPrompt,
+          sanitizeDocumentaryPrompt,
+          onAdjustment: () => {
+            editorialAdjustments += 1;
+          },
+        });
       }
 
-      const scenes = refinedScenes.map((sc, idx) => ({
+      const scenes = finalScenes.map((sc, idx) => ({
         orderNumber: firstNum + idx,
         title: sc.title,
         era: sc.era,
@@ -3976,7 +5233,7 @@ ${subTranscript}`;
 
       res.json({
         scenes,
-        modelUsed: model,
+        modelUsed: mainModelUsed,
         ...(isHybridMode ? { editorialAdjustments } : {}),
       });
     } catch (err) {
@@ -3994,11 +5251,11 @@ ${subTranscript}`;
   // 4. Extract Selective Dialogue & Sacred Scripture Subtitles (.SRT) via Gemini 4 Hydrogen (Free Tier)
   app.post('/api/extract-dialogue-subtitles', async (req: Request, res: Response) => {
     try {
-      const apiKey = resolveGeminiKey(req);
-      if (!apiKey) {
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
         res.status(401).json({
           error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
         });
         return;
       }
@@ -4090,10 +5347,11 @@ ${transcriptLines}
 
 GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satırları tek tek kontrol et ve içinde geçen HER BİR doğrudan diyaloğu (tırnaksız "... dedi / sordu / buyurdu / seslendi" cümleleri ve karşılıklı cevaplar dahil), HER BİR kutsal metin ayetini (Kur'an, Tevrat, İncil, Zebur) ve HER BİR doğrudan tarihi/hadis alıntısını EKSİKSİZ olarak JSON dizisi halinde çıkar. Hiçbir ayet veya diyaloğu atlama! Ayetlerde kesin sure/kitap + ayet referansını ("Bakara: 15", "Matta 5:9", "Daniel 2:20", "Çölde Sayım: 1" gibi) yalnızca %100 eminsen yaz; emin değilsen "source" alanını "" (boş) bırak. Bu bölümde gerçekten hiçbiri yoksa [] döndür.`;
 
-      const ai = createGenAIClient(apiKey);
-      const response = await ai.models.generateContent({
-        model,
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: model,
         contents: prompt,
+        label: 'extract-dialogue-subtitles',
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -4273,7 +5531,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
       }
 
       entries.sort((a, b) => a.startSec - b.startSec);
-      res.json({ entries, modelUsed: model });
+      res.json({ entries, modelUsed });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
       console.error('[/api/extract-dialogue-subtitles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
@@ -4288,17 +5546,17 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
 
   /**
    * POST /api/extract-chapter-titles
-   * Uses Free Tier gemini-4-hydrogen to detect major thematic chapter/section transitions
-   * across a documentary transcript and generate concise Turkish chapter titles anchored
-   * to exact Deepgram segment timestamps.
+   * Uses Free Tier gemini-4-hydrogen (with key rotation & model failover) to detect major thematic
+   * chapter/section transitions across a documentary transcript, anchored to 1.75s TTS silence gaps
+   * and exact Deepgram segment timestamps.
    */
   app.post('/api/extract-chapter-titles', async (req, res) => {
     try {
-      const apiKey = resolveGeminiKey(req);
-      if (!apiKey) {
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
         res.status(401).json({
           error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
         });
         return;
       }
@@ -4339,10 +5597,39 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
 
       const minSegIdx = orderedChapterSegs[0].segIdx;
       const maxSegIdx = orderedChapterSegs[orderedChapterSegs.length - 1].segIdx;
-      const compactLinesText = formatIndexedSegmentsForPrompt(
-        orderedChapterSegs.filter((s) => s.text.length > 0),
-        false
-      );
+
+      // Detect definitive TTS ~1.75s chapter silence anchors (>= 1.35s gaps + opening segment i=0)
+      const silenceAnchors = detectChapterSilenceAnchors(orderedChapterSegs, 1.35);
+      const silenceGapAnchors = silenceAnchors.filter((a) => a.gapSec >= 1.35);
+      const silenceBySegIdx = new Map<number, ChapterSilenceAnchor>();
+      for (const anchor of silenceGapAnchors) {
+        silenceBySegIdx.set(anchor.segIdx, anchor);
+      }
+
+      const compactLinesText = orderedChapterSegs
+        .filter((s) => s.text.length > 0)
+        .map((s) => {
+          const line = `[SEG #${s.segIdx} | ${formatMMSSTenth(s.startSec)}-${formatMMSSTenth(s.endSec)}] ${s.text.replace(/\s+/g, ' ').trim()}`;
+          const silenceAnchor = silenceBySegIdx.get(s.segIdx);
+          if (silenceAnchor) {
+            return `[BÖLÜM SESSİZLİĞİ: ${silenceAnchor.gapSec.toFixed(2)} sn boşluk sonrası -> SEG #${silenceAnchor.segIdx} | ${formatMMSSTenth(silenceAnchor.startSec)}]\n${line}`;
+          }
+          return line;
+        })
+        .join('\n');
+
+      const silenceSummaryBlock =
+        silenceGapAnchors.length > 0
+          ? `\nTESPİT EDİLEN KESİN BÖLÜM SESSİZLİĞİ ÇAPALARI (>= 1.35 sn TTS bölüm geçiş boşlukları — ÖNCELİKLİ KİLİT NOKTALARI):\n` +
+            `- [AÇILIŞ -> SEG #${minSegIdx} | ${formatMMSSTenth(orderedChapterSegs[0].startSec)}] ${extractTranscriptSnippet(orderedChapterSegs[0].text, 70)}\n` +
+            silenceGapAnchors
+              .map(
+                (a) =>
+                  `- [BÖLÜM SESSİZLİĞİ: ${a.gapSec.toFixed(2)} sn boşluk sonrası -> SEG #${a.segIdx} | ${formatMMSSTenth(a.startSec)}] ${extractTranscriptSnippet(a.text, 70)}`
+              )
+              .join('\n') +
+            `\n`
+          : '';
 
       const safeDur = Math.max(
         1,
@@ -4358,7 +5645,9 @@ Görevin, numaralı ve zaman damgalı belgesel transkriptini baştan sona incele
 
 KURALLAR:
 1. BÖLÜM SAYISI: Toplam süreye (${formatMMSS(safeDur)}) uygun olarak yalnızca ${minChapters} ile ${maxChapters} arasında ANA bölüm geçişi belirle. Her küçük cümle veya paragraf için bölüm uydurma; sadece izleyiciye "şimdi yeni bir bölüme / döneme / olaya geçiyoruz" hissi veren gerçek dönüm noktalarını seç!
-2. SEGMENT-İNDEKS ÇAPALAMA (EN KRİTİK KURAL — SIFIR KAYMA, ASLA ERKEN BAŞLATMA!):
+2. BÖLÜM SESSİZLİĞİ ÇAPALARI & SEGMENT-İNDEKS KİLİDİ (EN KRİTİK KURAL — SIFIR KAYMA, ASLA ERKEN BAŞLATMA!):
+   - TTS seslendirmede her yeni bölüm başından önce ~1.75 sn sessizlik bırakılmıştır; bu noktalar transkriptte "[BÖLÜM SESSİZLİĞİ: X.XX sn boşluk sonrası -> SEG #k | MM:SS.t]" olarak işaretlenmiştir.
+   - Bölüm başlıklarını ÖNCELİKLE bu kesin "[BÖLÜM SESSİZLİĞİ -> SEG #k]" noktalarına ve açılış segmentine (SEG #${minSegIdx}) kilitle!
    - Saniye tahmin etme! Her bölüm başlığını mutlaka yeni bölüm cümlesinin başladığı TAM [SEG #N] numarasına (startSegIdx: ${minSegIdx}..${maxSegIdx}) çapala.
    - Önceki konunun kapanış cümlesini, özet cümlesini veya 5–10 saniye öncesindeki hazırlık cümlesini KESİNLİKLE seçme!
    - "triggerPhrase" alanına, yeni bölümü açan o cümlenin transkriptte birebir geçen İLK 3–6 KELİMESİNİ aynen kopyala (hiç kelime değiştirme!).
@@ -4372,16 +5661,17 @@ KURALLAR:
 5. SIRALAMA: Kronolojik sırada olsun ve iki bölüm geçişi arasında anlamlı bir süre bulunsun.`;
 
       const prompt = `BELGESEL TOPLAM SÜRESİ: ${formatMMSS(safeDur)} (${safeDur.toFixed(1)} saniye)
-
+${silenceSummaryBlock}
 NUMARALI VE ZAMAN DAMGALI TRANSKRİPT ([SEG #${minSegIdx}] .. [SEG #${maxSegIdx}]):
 ${compactLinesText}
 
-Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}–${maxChapters} adet) kronolojik JSON dizisi olarak döndür. Her bölüm için yeni konuyu açan TAM startSegIdx ([SEG #N]) ve transkriptten birebir kopyalanmış triggerPhrase (ilk 3-6 kelime) değerini ver — asla önceki konunun içine 5-7 saniye erken düşme!`;
+Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}–${maxChapters} adet) kronolojik JSON dizisi olarak döndür. Öncelikle "[BÖLÜM SESSİZLİĞİ]" işaretli kesin SEG #k noktalarına kilitle; her bölüm için yeni konuyu açan TAM startSegIdx ([SEG #N]) ve transkriptten birebir kopyalanmış triggerPhrase (ilk 3-6 kelime) değerini ver — asla önceki konunun içine 5-7 saniye erken düşme!`;
 
-      const ai = createGenAIClient(apiKey);
-      const response = await ai.models.generateContent({
-        model,
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: model,
         contents: prompt,
+        label: 'extract-chapter-titles',
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -4481,6 +5771,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         durationSec: number;
         eyebrow: string;
         title: string;
+        snappedToSilenceGapSec?: number;
       }> = [];
 
       for (const item of rawItems) {
@@ -4499,16 +5790,28 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           String(item.triggerPhrase || '')
         );
 
+        // Server-side Silence Magnet (Snap): lock chapter within ±4.5s of a >= 1.35s silence gap
+        const snapped = snapChapterToSilenceAnchor(
+          anchored.startSec,
+          anchored.startSegIdx,
+          silenceAnchors,
+          4.5,
+          1.35
+        );
+
         const eyebrow = String(item?.eyebrow || '')
           .replace(/\s+/g, ' ')
           .trim();
 
         chapters.push({
-          startSec: Number(Math.max(0, Math.min(safeDur - 1, anchored.startSec)).toFixed(2)),
-          startSegIdx: anchored.startSegIdx,
+          startSec: Number(Math.max(0, Math.min(safeDur - 1, snapped.startSec)).toFixed(2)),
+          startSegIdx: snapped.startSegIdx,
           durationSec: safeDefaultVisDur,
           eyebrow,
           title,
+          ...(typeof snapped.snappedToSilenceGapSec === 'number'
+            ? { snappedToSilenceGapSec: snapped.snappedToSilenceGapSec }
+            : {}),
         });
       }
 
@@ -4521,10 +5824,257 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         deduped.push(ch);
       }
 
-      res.json({ chapters: deduped, modelUsed: model });
+      res.json({
+        chapters: deduped,
+        modelUsed,
+        detectedSilenceAnchors: silenceGapAnchors.length,
+      });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
       console.error('[/api/extract-chapter-titles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        upstreamStatus: parsedErr.upstreamStatus,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
+  /**
+   * POST /api/audit-sync
+   * 2-Layer Scene Plan & Chapter Title Sync / Drift Auditor:
+   * - Layer 1 (0 API): Mathematical gap/overlap/coverage checks + >=1.35s silence anchor audit for chapters (with suggestedStartSec).
+   * - Layer 2 (Gemini Semantic Referee): Compares each scene's title + short prompt summary against actual transcript text
+   *   in that scene's time range, reporting `ok` | `warning` | `drifted` + short Turkish reason.
+   */
+  app.post('/api/audit-sync', async (req: Request, res: Response) => {
+    try {
+      const {
+        segments = [],
+        scenes = [],
+        chapterTitles = [],
+        totalDurationSec = 0,
+        model = 'gemini-4-hydrogen',
+        skipAi = false,
+      } = req.body as {
+        segments?: Array<{ startSec: number; endSec: number; text: string }>;
+        scenes?: Array<{
+          orderNumber?: number;
+          title?: string;
+          startSec: number;
+          endSec: number;
+          durationSec?: number;
+          imagePrompt?: string;
+          mediaType?: string;
+          startSegIdx?: number;
+          endSegIdx?: number;
+        }>;
+        chapterTitles?: Array<{
+          id?: string;
+          startSec: number;
+          durationSec?: number;
+          eyebrow?: string;
+          title?: string;
+        }>;
+        totalDurationSec?: number;
+        model?: string;
+        skipAi?: boolean;
+      };
+
+      if (!Array.isArray(segments) || segments.length === 0) {
+        res.status(400).json({ error: 'Senkron denetimi için transkript segmentleri gereklidir.' });
+        return;
+      }
+
+      const normalizedSegments = segments.map((s) => ({
+        startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+        endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+        text: String(s.text || '').trim(),
+      }));
+
+      const normalizedScenes = Array.isArray(scenes)
+        ? scenes.map((sc, idx) => ({
+            orderNumber: Number.isFinite(Number(sc.orderNumber)) ? Number(sc.orderNumber) : idx + 1,
+            title: String(sc.title || `Sahne ${idx + 1}`).trim(),
+            startSec: Number(Math.max(0, Number(sc.startSec) || 0).toFixed(2)),
+            endSec: Number(Math.max(0, Number(sc.endSec) || 0).toFixed(2)),
+            imagePrompt: String(sc.imagePrompt || '').trim(),
+            mediaType: String(sc.mediaType || '').trim(),
+          }))
+        : [];
+
+      const normalizedChapters = Array.isArray(chapterTitles)
+        ? chapterTitles.map((ch, idx) => ({
+            ...(ch.id ? { id: String(ch.id) } : {}),
+            startSec: Number(Math.max(0, Number(ch.startSec) || 0).toFixed(2)),
+            title: String(ch.title || `Bölüm ${idx + 1}`).trim(),
+          }))
+        : [];
+
+      // Layer 1: Mathematical Audit (0 API)
+      const mathResult = runMathematicalSyncAudit({
+        segments: normalizedSegments,
+        scenes: normalizedScenes,
+        chapterTitles: normalizedChapters,
+        totalDurationSec: Number(totalDurationSec) || 0,
+      });
+
+      const sceneAuditMap = new Map<
+        number,
+        { status: 'ok' | 'warning' | 'drifted'; reason: string }
+      >();
+
+      let aiAuditPerformed = false;
+      let aiAuditNote: string | undefined;
+      let modelUsed: string | null = null;
+
+      // Layer 2: AI Semantic Sync Referee
+      const keyPool = resolveGeminiKeyPool(req);
+      if (!skipAi && normalizedScenes.length > 0 && keyPool.length > 0) {
+        const BATCH_SIZE = 45;
+        const refereeSystemInstruction = `Sen titiz bir Türkçe belgesel kurgu ve senkron denetçisisin.
+Görevin: Sana verilen her sahnenin başlığını (title) ve kısa görsel prompt özetini, tam o sahnenin saniye aralığında anlatıcının söylediği GERÇEK transkript metniyle karşılaştırmak ve anlamsal kayma olup olmadığını denetlemektir.
+
+DEĞERLENDİRME KRİTERLERİ:
+- "ok": Sahne başlığı ve görseli, o saniye aralığındaki transkript anlatımıyla uyumlu veya doğrudan atmosferini destekliyor.
+- "warning": Kısmi konu/dönem kayması var veya sahne anlatımın hafifçe gerisinde/önünde kalmış görünüyor.
+- "drifted": Sahne başlığı/görseli o saniyelerde anlatılan konudan tamamen kopuk, başka bir olaya veya farklı bir bölüme kaymış!
+
+KURALLAR:
+- Her sahne için kısa, net Türkçe "reason" yaz ("ok" olanlarda boş "" bırakabilirsin; "warning" ve "drifted" olanlarda 1 kısa cümleyle somut nedeni yaz).
+- Gereksiz yere panik yapma; belgesellerde atmosferik stok/harita/grafik sahneler transkriptin temasını destekliyorsa "ok" ver. Sadece gerçek uyumsuzlukları "warning" veya "drifted" işaretle.`;
+
+        try {
+          for (let bStart = 0; bStart < normalizedScenes.length; bStart += BATCH_SIZE) {
+            const batch = normalizedScenes.slice(bStart, bStart + BATCH_SIZE);
+            const batchLines = batch
+              .map((sc) => {
+                const overlappingText = normalizedSegments
+                  .filter((seg) => seg.endSec > sc.startSec + 0.05 && seg.startSec < sc.endSec)
+                  .map((seg) => seg.text)
+                  .join(' ')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 260);
+                const shortPrompt = sc.imagePrompt.replace(/\s+/g, ' ').trim().slice(0, 140);
+                return `Sahne #${sc.orderNumber} [${formatMMSSTenth(sc.startSec)}-${formatMMSSTenth(sc.endSec)}] | Başlık: "${sc.title}"${sc.mediaType ? ` (${sc.mediaType})` : ''} | Prompt: "${shortPrompt || '-'}" | Transkript: "${overlappingText || '(bu aralıkta konuşma yok)'}"`;
+              })
+              .join('\n');
+
+            const refereePrompt = `Aşağıdaki ${batch.length} belgesel sahnesini gerçek transkript metinleriyle karşılaştır ve her biri için senkron durumunu JSON dizisi olarak döndür:\n\n${batchLines}`;
+
+            const { response, modelUsed: used } = await generateContentWithKeyAndModelFailover({
+              keyPool,
+              requestedModel: model || 'gemini-4-hydrogen',
+              contents: refereePrompt,
+              label: `audit-sync:batch-${Math.floor(bStart / BATCH_SIZE) + 1}`,
+              config: {
+                systemInstruction: refereeSystemInstruction,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      orderNumber: { type: Type.INTEGER },
+                      status: {
+                        type: Type.STRING,
+                        enum: ['ok', 'warning', 'drifted'],
+                      },
+                      reason: { type: Type.STRING },
+                    },
+                    required: ['orderNumber', 'status', 'reason'],
+                  },
+                },
+              },
+            });
+
+            modelUsed = used;
+            aiAuditPerformed = true;
+
+            const rawText = (response.text ?? '[]')
+              .trim()
+              .replace(/^```(?:json)?\s*/i, '')
+              .replace(/```\s*$/i, '')
+              .trim();
+            const parsed = JSON.parse(rawText) as Array<{
+              orderNumber?: number;
+              status?: string;
+              reason?: string;
+            }>;
+            if (Array.isArray(parsed)) {
+              for (const row of parsed) {
+                const ord = Number(row?.orderNumber);
+                if (!Number.isFinite(ord)) continue;
+                const status: 'ok' | 'warning' | 'drifted' =
+                  row.status === 'drifted'
+                    ? 'drifted'
+                    : row.status === 'warning'
+                      ? 'warning'
+                      : 'ok';
+                const reason = String(row.reason || '').replace(/\s+/g, ' ').trim();
+                sceneAuditMap.set(ord, { status, reason });
+              }
+            }
+          }
+        } catch (aiErr) {
+          const parsedErr = parseErrorStatus(aiErr);
+          console.warn(
+            '[/api/audit-sync] AI anlamsal hakem atlandı (Matematiksel denetim yine de döndürülüyor):',
+            parsedErr.message
+          );
+          aiAuditNote = `Anlamsal AI denetimi tamamlanamadı (${parsedErr.message}); matematiksel zaman ve sessizlik denetimi uygulandı.`;
+        }
+      } else if (!skipAi && normalizedScenes.length > 0 && keyPool.length === 0) {
+        aiAuditNote =
+          'Gemini API anahtarı bulunamadığı için yalnızca matematiksel zaman & sessizlik denetimi yapıldı.';
+      }
+
+      const sceneAudits = normalizedScenes.map((sc) => {
+        const evalRes = sceneAuditMap.get(sc.orderNumber);
+        const status = evalRes?.status ?? 'ok';
+        const reason = evalRes?.reason ?? '';
+        return {
+          orderNumber: sc.orderNumber,
+          title: sc.title,
+          startSec: sc.startSec,
+          endSec: sc.endSec,
+          status,
+          reason,
+        };
+      });
+
+      const okScenes = sceneAudits.filter((s) => s.status === 'ok').length;
+      const warningScenes = sceneAudits.filter((s) => s.status === 'warning').length;
+      const driftedScenes = sceneAudits.filter((s) => s.status === 'drifted').length;
+
+      res.json({
+        ok: true,
+        modelUsed,
+        aiAuditPerformed,
+        ...(aiAuditNote ? { aiAuditNote } : {}),
+        summary: {
+          totalScenes: sceneAudits.length,
+          okScenes,
+          warningScenes,
+          driftedScenes,
+          mathIssueCount: mathResult.mathIssues.length,
+          totalDurationSec: mathResult.totalDurationSec,
+          coveredStartSec: mathResult.coveredStartSec,
+          coveredEndSec: mathResult.coveredEndSec,
+          totalChapters: mathResult.chapterAudits.length,
+          lockedChapters: mathResult.lockedChapters,
+          driftedChapters: mathResult.driftedChapters,
+          detectedSilenceAnchors: mathResult.detectedSilenceAnchors.length,
+        },
+        mathIssues: mathResult.mathIssues,
+        sceneAudits,
+        chapterAudits: mathResult.chapterAudits,
+      });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/audit-sync] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,

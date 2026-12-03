@@ -24,6 +24,8 @@ import type { ExportTimelinePayload } from '../utils/exportBundle';
 export interface ServerHealth {
   ok: boolean;
   hasServerGeminiKey: boolean;
+  geminiConfigured?: boolean;
+  geminiKeyCount?: number;
   hasDeepgramKey: boolean;
 }
 
@@ -59,16 +61,39 @@ export function clearTranscriptionCache(): void {
 export async function fetchServerHealth(): Promise<ServerHealth> {
   try {
     const res = await fetch('/api/health', { credentials: 'same-origin' });
-    if (!res.ok) return { ok: false, hasServerGeminiKey: false, hasDeepgramKey: false };
+    if (!res.ok) {
+      return {
+        ok: false,
+        hasServerGeminiKey: false,
+        geminiConfigured: false,
+        geminiKeyCount: 0,
+        hasDeepgramKey: false,
+      };
+    }
     const text = await res.text();
     const parsed = JSON.parse(text) as Partial<ServerHealth>;
+    const geminiConfigured = Boolean(parsed.geminiConfigured ?? parsed.hasServerGeminiKey);
+    const geminiKeyCount =
+      typeof parsed.geminiKeyCount === 'number' && Number.isFinite(parsed.geminiKeyCount)
+        ? parsed.geminiKeyCount
+        : geminiConfigured
+          ? 1
+          : 0;
     return {
       ok: Boolean(parsed.ok),
-      hasServerGeminiKey: Boolean(parsed.hasServerGeminiKey),
+      hasServerGeminiKey: geminiConfigured,
+      geminiConfigured,
+      geminiKeyCount,
       hasDeepgramKey: Boolean(parsed.hasDeepgramKey),
     };
   } catch {
-    return { ok: false, hasServerGeminiKey: false, hasDeepgramKey: false };
+    return {
+      ok: false,
+      hasServerGeminiKey: false,
+      geminiConfigured: false,
+      geminiKeyCount: 0,
+      hasDeepgramKey: false,
+    };
   }
 }
 
@@ -207,7 +232,7 @@ async function runSingleFetch<T>(
 
 /**
  * Sends a Gemini alignment request with automatic Free Tier model failover
- * (gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite) and countdown retries.
+ * (gemini-4-hydrogen -> gemini-3.1-flash-lite -> gemini-3.8-flash) and countdown retries.
  */
 async function sendWithModelFailover<T>(
   url: string,
@@ -426,7 +451,7 @@ export async function transcribeAudioInChunks(
 
 function buildAlignmentModelChain(preferredModel?: string): string[] {
   const primary = preferredModel?.trim() || 'gemini-4-hydrogen';
-  const order = [primary, 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+  const order = [primary, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
   return Array.from(new Set(order));
 }
 
@@ -1092,6 +1117,130 @@ export async function extractChapterTitlesWithHydrogen(
     chapters,
     modelUsed: data.modelUsed || modelChain[usedModelIndex] || 'gemini-4-hydrogen',
   };
+}
+
+export interface SyncMathIssue {
+  type: 'gap' | 'overlap' | 'coverage_start' | 'coverage_end' | 'invalid_duration';
+  sceneOrderNumber?: number;
+  atSec: number;
+  deltaSec: number;
+  message: string;
+}
+
+export interface SyncSceneAuditItem {
+  orderNumber: number;
+  title: string;
+  startSec: number;
+  endSec: number;
+  status: 'ok' | 'warning' | 'drifted';
+  reason: string;
+}
+
+export interface SyncChapterAuditItem {
+  id?: string;
+  index: number;
+  title: string;
+  startSec: number;
+  status: 'locked' | 'drifted' | 'no_anchor';
+  lockedToSilence: boolean;
+  silenceGapSec?: number;
+  suggestedStartSec?: number;
+  suggestedSegIdx?: number;
+  deltaSec?: number;
+  reason: string;
+}
+
+export interface SyncAuditSummary {
+  totalScenes: number;
+  okScenes: number;
+  warningScenes: number;
+  driftedScenes: number;
+  mathIssueCount: number;
+  totalDurationSec: number;
+  coveredStartSec: number;
+  coveredEndSec: number;
+  totalChapters: number;
+  lockedChapters: number;
+  driftedChapters: number;
+  detectedSilenceAnchors: number;
+}
+
+export interface SyncAuditResponse {
+  ok: boolean;
+  modelUsed: string | null;
+  aiAuditPerformed: boolean;
+  aiAuditNote?: string;
+  summary: SyncAuditSummary;
+  mathIssues: SyncMathIssue[];
+  sceneAudits: SyncSceneAuditItem[];
+  chapterAudits: SyncChapterAuditItem[];
+}
+
+/**
+ * Runs 2-layer Sync & Drift Audit on the server:
+ * 1. Mathematical timeline coverage/gap/overlap + >=1.35s silence anchor check for chapters (0 API)
+ * 2. AI semantic sync referee comparing each scene's title & prompt against the actual transcript
+ */
+export async function auditSyncWithServer(
+  params: {
+    segments: TranscriptSegment[];
+    scenes: GeneratedScenePlanItem[];
+    chapterTitles?: ChapterTitleEntry[];
+    totalDurationSec?: number;
+    skipAi?: boolean;
+  },
+  settings: EditorSettings,
+  options?: { signal?: AbortSignal }
+): Promise<SyncAuditResponse> {
+  if (!params.segments || params.segments.length === 0) {
+    throw new Error('Senkron kontrolü için önce transkript çıkarılmalı veya .SRT yüklenmelidir.');
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (settings.customApiKey.trim()) {
+    headers['x-gemini-api-key'] = settings.customApiKey.trim();
+  }
+
+  const result = await runSingleFetch<SyncAuditResponse>(
+    '/api/audit-sync',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        segments: params.segments,
+        scenes: params.scenes.map((sc) => ({
+          orderNumber: sc.orderNumber,
+          title: sc.title,
+          startSec: sc.startSec,
+          endSec: sc.endSec,
+          durationSec: sc.durationSec,
+          imagePrompt: sc.imagePrompt,
+          mediaType: sc.mediaType,
+          startSegIdx: sc.startSegIdx,
+          endSegIdx: sc.endSegIdx,
+        })),
+        chapterTitles: (params.chapterTitles || []).map((ch) => ({
+          id: ch.id,
+          startSec: ch.startSec,
+          durationSec: ch.durationSec,
+          eyebrow: ch.eyebrow,
+          title: ch.title,
+        })),
+        totalDurationSec: params.totalDurationSec ?? 0,
+        model: settings.alignmentModel || 'gemini-4-hydrogen',
+        skipAi: Boolean(params.skipAi),
+      }),
+    },
+    'Kayma & Senkron Kontrolü',
+    options?.signal
+  );
+
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
 }
 
 // ---------------------------------------------------------------------------
