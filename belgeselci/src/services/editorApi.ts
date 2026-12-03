@@ -1341,6 +1341,353 @@ export async function auditSyncWithServer(
   return result.data;
 }
 
+export interface ProblematicSceneRange {
+  startSceneIdx: number;
+  endSceneIdx: number;
+  firstOrderNumber: number;
+  lastOrderNumber: number;
+  startSegIdx: number;
+  endSegIdx: number;
+  rangeStartSec: number;
+  rangeEndSec: number;
+  reasons: string[];
+}
+
+const CLONE_TITLE_SUFFIX_RE =
+  /\s*\((?:Geniş Plan|Orta Plan|Yakın Detay|Alternatif Açı)\)\s*$/iu;
+
+function normalizeSceneBaseTitle(title: string): string {
+  return String(title || '')
+    .replace(CLONE_TITLE_SUFFIX_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLocaleLowerCase('tr-TR');
+}
+
+function resolveSegmentRangeForWindow(
+  scenes: GeneratedScenePlanItem[],
+  startSceneIdx: number,
+  endSceneIdx: number,
+  segments: TranscriptSegment[]
+): { startSegIdx: number; endSegIdx: number } {
+  const maxSegIdx = Math.max(0, segments.length - 1);
+  if (segments.length === 0) return { startSegIdx: 0, endSegIdx: 0 };
+
+  const firstScene = scenes[startSceneIdx];
+  const lastScene = scenes[endSceneIdx];
+
+  let startSegIdx =
+    typeof firstScene.startSegIdx === 'number' &&
+    Number.isFinite(firstScene.startSegIdx) &&
+    firstScene.startSegIdx >= 0 &&
+    firstScene.startSegIdx <= maxSegIdx
+      ? Math.floor(firstScene.startSegIdx)
+      : -1;
+
+  if (startSegIdx < 0) {
+    const overlapIdx = segments.findIndex((seg) => seg.endSec > firstScene.startSec + 0.05);
+    if (overlapIdx >= 0) {
+      startSegIdx = overlapIdx;
+    } else {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < segments.length; i++) {
+        const d = Math.abs(segments[i].startSec - firstScene.startSec);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      startSegIdx = bestIdx;
+    }
+  }
+
+  let endSegIdx =
+    typeof lastScene.endSegIdx === 'number' &&
+    Number.isFinite(lastScene.endSegIdx) &&
+    lastScene.endSegIdx >= startSegIdx &&
+    lastScene.endSegIdx <= maxSegIdx
+      ? Math.floor(lastScene.endSegIdx)
+      : -1;
+
+  if (endSegIdx < 0) {
+    let lastOverlapIdx = -1;
+    for (let i = startSegIdx; i < segments.length; i++) {
+      if (segments[i].startSec < lastScene.endSec - 0.05) {
+        lastOverlapIdx = i;
+      }
+    }
+    endSegIdx = lastOverlapIdx >= startSegIdx ? lastOverlapIdx : startSegIdx;
+  }
+
+  return {
+    startSegIdx: Math.max(0, Math.min(maxSegIdx, startSegIdx)),
+    endSegIdx: Math.max(startSegIdx, Math.min(maxSegIdx, endSegIdx)),
+  };
+}
+
+/**
+ * Finds contiguous ranges of scenes that are either flagged as `drifted` by the Sync Auditor
+ * OR part of a consecutive >=3-scene cloned-title run (e.g. #56–#65 cloned with framing suffixes).
+ */
+export function findProblematicSceneRanges(
+  scenes: GeneratedScenePlanItem[],
+  sceneAudits: SyncSceneAuditItem[] = [],
+  segments: TranscriptSegment[] = []
+): ProblematicSceneRange[] {
+  if (!Array.isArray(scenes) || scenes.length === 0) return [];
+
+  const driftedOrderSet = new Set<number>(
+    sceneAudits.filter((a) => a.status === 'drifted').map((a) => a.orderNumber)
+  );
+  const flaggedReasonByIdx = new Map<number, Set<string>>();
+
+  const addFlag = (idx: number, reason: string) => {
+    let set = flaggedReasonByIdx.get(idx);
+    if (!set) {
+      set = new Set<string>();
+      flaggedReasonByIdx.set(idx, set);
+    }
+    set.add(reason);
+  };
+
+  // 1) Scenes flagged as `drifted` by Sync Audit
+  for (let i = 0; i < scenes.length; i++) {
+    if (driftedOrderSet.has(scenes[i].orderNumber)) {
+      addFlag(i, 'Senkron kayması');
+    }
+  }
+
+  // 2) Consecutive >= 3 scenes sharing the exact same normalized base title (cloned mega-scene)
+  let runStart = 0;
+  while (runStart < scenes.length) {
+    const base = normalizeSceneBaseTitle(scenes[runStart].title);
+    let runEnd = runStart;
+    if (base.length > 0) {
+      while (
+        runEnd + 1 < scenes.length &&
+        normalizeSceneBaseTitle(scenes[runEnd + 1].title) === base
+      ) {
+        runEnd += 1;
+      }
+    }
+    const runLen = runEnd - runStart + 1;
+    if (runLen >= 3) {
+      for (let k = runStart; k <= runEnd; k++) {
+        addFlag(k, `${runLen}× tekrarlı klon başlık`);
+      }
+    }
+    runStart = runEnd + 1;
+  }
+
+  // Group contiguous flagged indices into clean ranges
+  const sortedFlagged = Array.from(flaggedReasonByIdx.keys()).sort((a, b) => a - b);
+  if (sortedFlagged.length === 0) return [];
+
+  const ranges: ProblematicSceneRange[] = [];
+  let rStart = sortedFlagged[0];
+  let rEnd = sortedFlagged[0];
+  let reasonAcc = new Set<string>(flaggedReasonByIdx.get(rStart) || []);
+
+  const pushRange = (sIdx: number, eIdx: number, reasons: Set<string>) => {
+    const { startSegIdx, endSegIdx } = resolveSegmentRangeForWindow(scenes, sIdx, eIdx, segments);
+    const rangeStartSec = sIdx === 0 ? 0 : round2(scenes[sIdx - 1].endSec);
+    const rangeEndSec = round2(scenes[eIdx].endSec);
+    ranges.push({
+      startSceneIdx: sIdx,
+      endSceneIdx: eIdx,
+      firstOrderNumber: scenes[sIdx].orderNumber,
+      lastOrderNumber: scenes[eIdx].orderNumber,
+      startSegIdx,
+      endSegIdx,
+      rangeStartSec,
+      rangeEndSec,
+      reasons: Array.from(reasons),
+    });
+  };
+
+  for (let i = 1; i < sortedFlagged.length; i++) {
+    const idx = sortedFlagged[i];
+    if (idx === rEnd + 1) {
+      rEnd = idx;
+      for (const r of flaggedReasonByIdx.get(idx) || []) reasonAcc.add(r);
+    } else {
+      pushRange(rStart, rEnd, reasonAcc);
+      rStart = idx;
+      rEnd = idx;
+      reasonAcc = new Set<string>(flaggedReasonByIdx.get(idx) || []);
+    }
+  }
+  pushRange(rStart, rEnd, reasonAcc);
+
+  return ranges;
+}
+
+/**
+ * Splices regenerated scenes strictly into `[startSceneIdx..endSceneIdx]` of `existingScenes`
+ * without touching any healthy surrounding scenes, guaranteeing seamless 0-gap, 0-overlap timing
+ * from 0.00s to total duration and sequential `orderNumber` (1..N).
+ */
+export function spliceRegeneratedSceneRange(
+  existingScenes: GeneratedScenePlanItem[],
+  startSceneIdx: number,
+  endSceneIdx: number,
+  replacementScenes: GeneratedScenePlanItem[]
+): GeneratedScenePlanItem[] {
+  if (
+    existingScenes.length === 0 ||
+    replacementScenes.length === 0 ||
+    startSceneIdx < 0 ||
+    endSceneIdx < startSceneIdx ||
+    endSceneIdx >= existingScenes.length
+  ) {
+    return existingScenes;
+  }
+
+  const prefix = existingScenes.slice(0, startSceneIdx);
+  const suffix = existingScenes.slice(endSceneIdx + 1);
+
+  const rangeStartSec =
+    prefix.length > 0 ? round2(prefix[prefix.length - 1].endSec) : round2(existingScenes[0].startSec);
+  const rangeEndSec =
+    suffix.length > 0
+      ? round2(suffix[0].startSec)
+      : round2(existingScenes[endSceneIdx].endSec);
+  const totalRangeDur = Math.max(0.5, round2(rangeEndSec - rangeStartSec));
+
+  const n = replacementScenes.length;
+  const minStep = totalRangeDur >= n * 0.5 ? 0.5 : round2(totalRangeDur / n);
+
+  const rawDurs = replacementScenes.map((sc) =>
+    Math.max(0.5, Number(sc.durationSec) || Math.max(0.5, (Number(sc.endSec) || 0) - (Number(sc.startSec) || 0)))
+  );
+  const rawTotalDur = rawDurs.reduce((acc, d) => acc + d, 0) || totalRangeDur;
+
+  const stitchedReplacement: GeneratedScenePlanItem[] = [];
+  let cursorSec = rangeStartSec;
+
+  for (let i = 0; i < n; i++) {
+    const sc = replacementScenes[i];
+    const startSec = i === 0 ? rangeStartSec : cursorSec;
+    let endSec: number;
+    if (i === n - 1) {
+      endSec = rangeEndSec;
+    } else {
+      const scaledDur = (rawDurs[i] / rawTotalDur) * totalRangeDur;
+      const maxAllowedEnd = round2(rangeEndSec - (n - 1 - i) * minStep);
+      const minAllowedEnd = round2(startSec + minStep);
+      endSec = round2(Math.max(minAllowedEnd, Math.min(maxAllowedEnd, startSec + scaledDur)));
+    }
+    const durationSec = round2(Math.max(0.1, endSec - startSec));
+    stitchedReplacement.push({
+      ...sc,
+      startSec,
+      endSec,
+      durationSec,
+    });
+    cursorSec = endSec;
+  }
+
+  return [...prefix, ...stitchedReplacement, ...suffix].map((sc, idx) => ({
+    ...sc,
+    orderNumber: idx + 1,
+  }));
+}
+
+/**
+ * Calls `POST /api/regenerate-scene-range` to re-plan ONLY a drifted/cloned `[startSegIdx..endSegIdx]`
+ * transcript range in a single API call with zero-drift anchoring and 5-type ratio balancing.
+ */
+export async function regenerateSceneRangeWithServer(
+  params: {
+    segments: TranscriptSegment[];
+    startSegIdx: number;
+    endSegIdx: number;
+    rangeStartSec?: number;
+    rangeEndSec?: number;
+    startOrderNumber?: number;
+    maxSceneSec?: number;
+    visualStyle?: string;
+    studioFlow?: StudioFlowSettings;
+    previousConsecutiveStaticCount?: number;
+    previousSceneSummary?: string;
+    documentaryContext?: string;
+  },
+  settings: EditorSettings,
+  options?: ApiCallOptions
+): Promise<{ scenes: GeneratedScenePlanItem[]; modelUsed: string }> {
+  if (!params.segments || params.segments.length === 0) {
+    throw new Error('Yeniden planlama için transkript segmentleri bulunamadı.');
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (settings.customApiKey.trim()) {
+    headers['x-gemini-api-key'] = settings.customApiKey.trim();
+  }
+
+  const data = await sendSingleServerManagedPost<{
+    scenes: GeneratedScenePlanItem[];
+    modelUsed?: string;
+  }>(
+    '/api/regenerate-scene-range',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        segments: params.segments.map((seg, idx) => ({
+          segIdx: idx,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          text: seg.text,
+        })),
+        startSegIdx: params.startSegIdx,
+        endSegIdx: params.endSegIdx,
+        rangeStartSec: params.rangeStartSec,
+        rangeEndSec: params.rangeEndSec,
+        startOrderNumber: params.startOrderNumber ?? 1,
+        maxSceneSec: params.maxSceneSec ?? 25,
+        visualStyle: params.visualStyle ?? '',
+        studioFlow: params.studioFlow,
+        previousConsecutiveStaticCount: params.previousConsecutiveStaticCount ?? 0,
+        previousSceneSummary: params.previousSceneSummary ?? '',
+        documentaryContext: params.documentaryContext ?? '',
+        model: settings.alignmentModel || 'gemini-4-hydrogen',
+      }),
+    },
+    'Kaymış sahne aralığını yeniden planlama',
+    options
+  );
+
+  const rawScenes = Array.isArray(data.scenes) ? data.scenes : [];
+  if (rawScenes.length === 0) {
+    throw new Error('Sunucu bu aralık için yeni sahne üretmedi.');
+  }
+
+  return {
+    scenes: rawScenes.map((sc, idx) => ({
+      orderNumber: (params.startOrderNumber ?? 1) + idx,
+      title: String(sc.title || `Sahne ${(params.startOrderNumber ?? 1) + idx}`).trim(),
+      era: String(sc.era || '').trim(),
+      startSegIdx: sc.startSegIdx,
+      endSegIdx: sc.endSegIdx,
+      startSec: round2(Number(sc.startSec) || 0),
+      endSec: round2(Number(sc.endSec) || 0),
+      durationSec: round2(Math.max(0.5, Number(sc.durationSec) || 0)),
+      transcriptSnippet: String(sc.transcriptSnippet || '').trim(),
+      imagePrompt: String(sc.imagePrompt || '').trim(),
+      ...(sc.mediaType ? { mediaType: sc.mediaType } : {}),
+      ...(sc.cameraMotion ? { cameraMotion: sc.cameraMotion } : {}),
+      ...(Array.isArray(sc.stockQueries) && sc.stockQueries.length > 0
+        ? { stockQueries: sc.stockQueries }
+        : {}),
+      ...(sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
+    })),
+    modelUsed: data.modelUsed || settings.alignmentModel || 'gemini-4-hydrogen',
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Faz 2: Project Folder Management & Natural Stock Video/Image APIs
 // ---------------------------------------------------------------------------

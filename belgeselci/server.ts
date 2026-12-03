@@ -2384,6 +2384,119 @@ export function splitAnchoredSceneSegmentRange(
 }
 
 /**
+ * Maximum number of consecutive deterministic sub-scenes allowed when splitting a single
+ * oversized scene without a fresh Gemini plan, preventing 8–10x identical scene cloning.
+ */
+export const MAX_DETERMINISTIC_CLONE_PARTS = 3;
+
+const CLONE_FRAMING_SUFFIX_RE =
+  /\s*\((?:Geniş Plan|Orta Plan|Yakın Detay|Alternatif Açı)\)\s*$/iu;
+
+const SUBSCENE_STOPWORDS_TR = new Set([
+  've', 'veya', 'ile', 'ama', 'fakat', 'ancak', 'lakin', 'çünkü', 'oysa', 'ise',
+  'bir', 'bu', 'şu', 'o', 'bunlar', 'şunlar', 'onlar', 'bunu', 'bunun', 'bunda',
+  'de', 'da', 'ki', 'mi', 'mı', 'mu', 'mü', 'ne', 'nasıl', 'neden', 'niçin',
+  'için', 'gibi', 'kadar', 'göre', 'üzere', 'karşı', 'doğru', 'sonra', 'önce',
+  'daha', 'çok', 'en', 'pek', 'her', 'tüm', 'bütün', 'bazı', 'hiç', 'hep',
+  'olan', 'olarak', 'oldu', 'olduğu', 'olmuş', 'eden', 'etti', 'etmiş', 'olanlar',
+  'var', 'yok', 'idi', 'miş', 'artık', 'şimdi', 'burada', 'orada', 'şöyle', 'böyle',
+  'işte', 'sadece', 'yalnızca', 'hatta', 'ayrıca', 'hem', 'ya', 'bile', 'zaten',
+]);
+
+/**
+ * Threshold above which a single scene is treated as a "mega-scene" that Gemini
+ * skipped/collapsed and MUST be automatically re-planned into distinct sub-scenes.
+ */
+export function getMegaSceneThresholdSec(maxSceneSec: number): number {
+  const safeMax = Math.max(8, Number(maxSceneSec) || 25);
+  return Number(Math.max(45, safeMax * 2.5).toFixed(2));
+}
+
+/**
+ * Identifies mega-scenes exceeding `Math.max(45, maxSceneSec * 2.5)` seconds.
+ */
+export function detectMegaScenes<
+  T extends { startSegIdx: number; endSegIdx: number; durationSec: number }
+>(
+  scenes: T[],
+  maxSceneSec: number
+): Array<{ index: number; scene: T; thresholdSec: number }> {
+  const thresholdSec = getMegaSceneThresholdSec(maxSceneSec);
+  const hits: Array<{ index: number; scene: T; thresholdSec: number }> = [];
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    if (Number(sc.durationSec) > thresholdSec + 1e-6) {
+      hits.push({ index: i, scene: sc, thresholdSec });
+    }
+  }
+  return hits;
+}
+
+/**
+ * Derives a distinctive Turkish title for deterministic sub-scenes (`partIndex >= 1`)
+ * from that sub-scene's own `transcriptSnippet` instead of cloning the parent title verbatim.
+ */
+export function deriveDistinctSubSceneTitle(
+  baseTitle: string,
+  subSnippet: string,
+  partIndex: number,
+  fallbackSuffix: string
+): string {
+  const cleanBase = String(baseTitle || '')
+    .replace(CLONE_FRAMING_SUFFIX_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (partIndex === 0) {
+    return cleanBase || 'Belgesel Sahnesi';
+  }
+
+  const baseNormTokens = new Set(
+    cleanBase
+      .toLocaleLowerCase('tr-TR')
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3)
+      .map((w) => w.slice(0, 5))
+  );
+
+  const snippetWords = String(subSnippet || '')
+    .replace(/[…"“”'«»()[\]{}:;!?.,/\\-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 3);
+
+  const distinctive: string[] = [];
+  const seen = new Set<string>();
+  for (const word of snippetWords) {
+    const lower = word.toLocaleLowerCase('tr-TR');
+    if (SUBSCENE_STOPWORDS_TR.has(lower)) continue;
+    const stem = lower.slice(0, 5);
+    if (baseNormTokens.has(stem) || seen.has(stem)) continue;
+    seen.add(stem);
+    const formatted =
+      /^[A-ZÇĞİÖŞÜ]{2,}$/.test(word)
+        ? word
+        : lower.charAt(0).toLocaleUpperCase('tr-TR') + lower.slice(1);
+    distinctive.push(formatted);
+    if (distinctive.length >= 4) break;
+  }
+
+  if (distinctive.length >= 2) {
+    const subTopic = distinctive.join(' ');
+    if (!cleanBase) return subTopic;
+    const combined = `${cleanBase} — ${subTopic}`;
+    if (combined.length <= 58) return combined;
+    const shortBase = cleanBase.split(/\s+/).slice(0, 3).join(' ');
+    const shorter = `${shortBase} — ${subTopic}`;
+    return shorter.length <= 58 ? shorter : subTopic;
+  }
+
+  return `${cleanBase || 'Belgesel Sahnesi'}${fallbackSuffix}`;
+}
+
+/**
  * Deterministic segment-index anchor for `/api/align-images`:
  * - Locks image 0 to startSegIdx=0, startSec=0.0.
  * - Preserves exact `timingPlan` number-first locks when provided.
@@ -5527,41 +5640,63 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     }
   });
 
-  // 3. Generate Scene Timing Plan + Historically Accurate 16:9 2K Image Prompts via Gemini 4 Hydrogen
-  app.post('/api/generate-scene-plan', async (req: Request, res: Response) => {
-    try {
-      const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
-        res.status(401).json({
-          error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
-        });
-        return;
-      }
+  // 3. Shared Scene Plan Window Engine (used by both /api/generate-scene-plan and /api/regenerate-scene-range)
+  type SceneMediaTypeServer =
+    | 'motion_graphic'
+    | 'ai_video'
+    | 'stock_video'
+    | 'ai_image'
+    | 'stock_image';
+  type CameraMotionServer =
+    | 'zoom_in'
+    | 'zoom_out'
+    | 'pan_left'
+    | 'pan_right'
+    | 'tilt_up'
+    | 'tilt_down'
+    | 'pan_zoom_diag';
+  type MotionTemplateServer = 'highlighter_doc' | 'data_chart' | 'timeline_bar' | 'route_map';
 
-      type SceneMediaTypeServer =
-        | 'motion_graphic'
-        | 'ai_video'
-        | 'stock_video'
-        | 'ai_image'
-        | 'stock_image';
-      type CameraMotionServer =
-        | 'zoom_in'
-        | 'zoom_out'
-        | 'pan_left'
-        | 'pan_right'
-        | 'tilt_up'
-        | 'tilt_down'
-        | 'pan_zoom_diag';
-      type MotionTemplateServer = 'highlighter_doc' | 'data_chart' | 'timeline_bar' | 'route_map';
+  interface StudioFlowRequestInput {
+    sceneRatios?: Partial<Record<SceneMediaTypeServer, number>>;
+    enforceHookDynamicWindow?: boolean;
+    hookDynamicWindowSec?: number;
+    maxStaticImageSec?: number;
+    maxConsecutiveStatic?: number;
+  }
 
-      interface StudioFlowRequestInput {
-        sceneRatios?: Partial<Record<SceneMediaTypeServer, number>>;
-        enforceHookDynamicWindow?: boolean;
-        hookDynamicWindowSec?: number;
-        maxStaticImageSec?: number;
-        maxConsecutiveStatic?: number;
-      }
+  interface ScenePlanWindowRequestPayload {
+    windowSegments?: Array<{ segIdx?: number; startSec: number; endSec: number; text: string }>;
+    blockStartSegIdx?: number;
+    blockEndSegIdx?: number;
+    windowStartSec?: number;
+    windowEndSec?: number;
+    totalDurationSec?: number;
+    startOrderNumber?: number;
+    documentaryContext?: string;
+    previousSceneSummary?: string;
+    previousSceneWasStatic?: boolean;
+    previousConsecutiveStaticCount?: number;
+    styleDirection?: string;
+    targetSceneCount?: number;
+    maxSceneDurationSec?: number;
+    model?: string;
+    studioFlow?: StudioFlowRequestInput;
+  }
+
+  const runAnchoredScenePlanWindow = async (
+    req: Request,
+    keyPool: string[],
+    payload: ScenePlanWindowRequestPayload,
+    engineOpts?: {
+      allowMegaSceneReplan?: boolean;
+      allowMinorSplitCalls?: boolean;
+      logLabel?: string;
+    }
+  ) => {
+      const allowMegaSceneReplan = engineOpts?.allowMegaSceneReplan !== false;
+      const allowMinorSplitCalls = engineOpts?.allowMinorSplitCalls !== false;
+      const logLabel = engineOpts?.logLabel || 'generate-scene-plan';
 
       const {
         windowSegments = [],
@@ -5580,28 +5715,14 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         maxSceneDurationSec = 60,
         model = 'gemini-4-hydrogen',
         studioFlow,
-      } = req.body as {
-        windowSegments?: Array<{ segIdx?: number; startSec: number; endSec: number; text: string }>;
-        blockStartSegIdx?: number;
-        blockEndSegIdx?: number;
-        windowStartSec?: number;
-        windowEndSec?: number;
-        totalDurationSec?: number;
-        startOrderNumber?: number;
-        documentaryContext?: string;
-        previousSceneSummary?: string;
-        previousSceneWasStatic?: boolean;
-        previousConsecutiveStaticCount?: number;
-        styleDirection?: string;
-        targetSceneCount?: number;
-        maxSceneDurationSec?: number;
-        model?: string;
-        studioFlow?: StudioFlowRequestInput;
-      };
+      } = payload;
 
       if (!Array.isArray(windowSegments) || windowSegments.length === 0) {
-        res.status(400).json({ error: 'Sahne planı üretilecek transkript bölümü boş.' });
-        return;
+        const emptyErr = new Error('Sahne planı üretilecek transkript bölümü boş.') as Error & {
+          status?: number;
+        };
+        emptyErr.status = 400;
+        throw emptyErr;
       }
 
       const explicitStartIdx =
@@ -6564,7 +6685,7 @@ ${isHybridMode
         keyPool,
         requestedModel: model,
         contents: prompt,
-        label: 'generate-scene-plan',
+        label: logLabel,
         prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
         config: {
           systemInstruction,
@@ -6575,10 +6696,11 @@ ${isHybridMode
 
       const rawItems = parseJsonScenes(response.text ?? '[]');
       if (rawItems.length === 0) {
-        res.status(500).json({
-          error: 'Hydrogen bu bölüm için sahne planı döndürmedi. Lütfen tekrar deneyin.',
-        });
-        return;
+        const emptyResErr = new Error(
+          'Hydrogen bu bölüm için sahne planı döndürmedi. Lütfen tekrar deneyin.'
+        ) as Error & { status?: number };
+        emptyResErr.status = 500;
+        throw emptyResErr;
       }
 
       const initialScenes = normalizeWindowScenes(
@@ -6591,8 +6713,13 @@ ${isHybridMode
         firstNum
       );
 
-      // Automatic split pass: if any scene exceeds maxSec (or if a static scene in v2 exceeds maxStaticImageSec),
-      // split it strictly within its own [startSegIdx..endSegIdx] segment range so block boundaries NEVER drift.
+      // Automatic split & anti-clone protection:
+      // 1) Priority Mega-Scene Re-Plan: any scene exceeding Math.max(45, maxSec * 2.5) seconds is
+      //    automatically re-sent to Gemini AT MOST ONCE for its [startSegIdx..endSegIdx] slice to
+      //    generate genuine, distinct topic sub-scenes BEFORE any deterministic split runs.
+      // 2) Smart Deterministic Split Guard: if a minor over-cap scene still requires splitting,
+      //    cap consecutive fallback parts at MAX_DETERMINISTIC_CLONE_PARTS (3) with a warning and
+      //    enrich part 2+ titles/prompts from each sub-scene's own transcriptSnippet.
       const framingFallbacks = [
         { suffix: ' (Geniş Plan)', prefix: 'Wide-angle historical documentary photograph, ' },
         { suffix: ' (Orta Plan)', prefix: 'Medium shot historical documentary photograph capturing subjects and authentic period atmosphere, ' },
@@ -6611,13 +6738,33 @@ ${isHybridMode
         const cap = getSceneCapSec(sc);
         const capSlack = isHybridMode && isStaticMediaType(sc.mediaType) ? 0.01 : 0.5;
         if (sc.durationSec <= cap + capSlack) return [sc];
-        const parts = Math.max(2, Math.ceil(sc.durationSec / cap));
-        const subRanges = splitAnchoredSceneSegmentRange(sc, parts, blockSegByIdx);
+        const rawParts = Math.max(2, Math.ceil(sc.durationSec / cap));
+        const safeParts = Math.min(rawParts, MAX_DETERMINISTIC_CLONE_PARTS);
+        if (rawParts > MAX_DETERMINISTIC_CLONE_PARTS) {
+          console.warn(
+            `[/${logLabel}] WARN: deterministic split capped at ${MAX_DETERMINISTIC_CLONE_PARTS} parts (requested ${rawParts} for "${sc.title}", ${sc.durationSec.toFixed(1)}s) to prevent mass scene cloning.`
+          );
+        }
+        const subRanges = splitAnchoredSceneSegmentRange(sc, safeParts, blockSegByIdx);
         return subRanges.map((sr, p) => {
           const fb = framingFallbacks[p % framingFallbacks.length];
+          const distinctTitle = deriveDistinctSubSceneTitle(
+            sc.title,
+            sr.transcriptSnippet,
+            p,
+            fb.suffix
+          );
+          const subContextText = orderedBlockSegs
+            .filter((seg) => seg.segIdx >= sr.startSegIdx && seg.segIdx <= sr.endSegIdx)
+            .map((seg) => seg.text)
+            .join(' ');
+          const enrichedRawPrompt =
+            p === 0
+              ? sc.imagePrompt
+              : `${fb.prefix}focusing on a distinct documentary moment (${distinctTitle}): ${sc.imagePrompt}`;
           return {
             ...sc,
-            title: `${sc.title}${fb.suffix}`,
+            title: distinctTitle,
             era: sc.era,
             startSegIdx: sr.startSegIdx,
             endSegIdx: sr.endSegIdx,
@@ -6627,25 +6774,121 @@ ${isHybridMode
             transcriptSnippet: sr.transcriptSnippet,
             imagePrompt:
               sc.mediaType === 'ai_video'
-                ? sanitizeAiVideoPrompt(sc.imagePrompt, sc.title, '', sc.era)
+                ? sanitizeAiVideoPrompt(enrichedRawPrompt, distinctTitle, subContextText, sc.era)
                 : sanitizeDocumentaryPrompt(
-                    p === 0 ? sc.imagePrompt : `${fb.prefix}${sc.imagePrompt}`,
-                    sc.title,
-                    '',
+                    enrichedRawPrompt,
+                    distinctTitle,
+                    subContextText,
                     sc.era
                   ),
             ...(isHybridMode && isStaticMediaType(sc.mediaType)
               ? { cameraMotion: VALID_CAMERA_MOTIONS[(p + 1) % VALID_CAMERA_MOTIONS.length] }
               : {}),
+            ...(isHybridMode && (sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image')
+              ? { stockQueries: sanitizeStockQueries(p === 0 ? sc.stockQueries : undefined, distinctTitle, sc.era) }
+              : {}),
+            ...(isHybridMode && sc.mediaType === 'motion_graphic' && p > 0
+              ? { motionSpec: sanitizeMotionSpec(undefined, distinctTitle, subContextText, sc.era) }
+              : {}),
           };
         });
       };
+
+      // Priority Pass 0: Detect & auto-replan mega-scenes (> Math.max(45, maxSec * 2.5)) AT MOST ONCE
+      const megaThresholdSec = getMegaSceneThresholdSec(maxSec);
+      const megaHits = detectMegaScenes(initialScenes, maxSec);
+      const megaHitIndexSet = new Set<number>(megaHits.map((h) => h.index));
+      const postMegaScenes: Array<{ scene: NormalizedScene; alreadyReplanned: boolean }> = [];
+      let megaScenesReplannedCount = 0;
+
+      for (let i = 0; i < initialScenes.length; i++) {
+        const sc = initialScenes[i];
+        if (!allowMegaSceneReplan || !megaHitIndexSet.has(i)) {
+          postMegaScenes.push({ scene: sc, alreadyReplanned: false });
+          continue;
+        }
+
+        const subSegs = orderedBlockSegs.filter(
+          (seg) => seg.segIdx >= sc.startSegIdx && seg.segIdx <= sc.endSegIdx
+        );
+        if (subSegs.length < 2) {
+          postMegaScenes.push({ scene: sc, alreadyReplanned: true });
+          continue;
+        }
+
+        const megaIdealDur = Math.max(10, Math.min(24, Math.round(maxSec * 0.72)));
+        const megaTargetParts = Math.max(
+          3,
+          Math.min(Math.min(24, subSegs.length), Math.ceil(sc.durationSec / megaIdealDur))
+        );
+        try {
+          console.warn(
+            `[/${logLabel}] Mega-scene detected ("${sc.title}", ${sc.durationSec.toFixed(1)}s > ${megaThresholdSec}s, SEG #${sc.startSegIdx}..#${sc.endSegIdx}). Re-planning into ~${megaTargetParts} distinct topic scenes via Gemini (1 retry max)...`
+          );
+          const subTranscript = formatIndexedSegmentsForPrompt(subSegs, false);
+          const megaReplanPrompt = `KRİTİK DÜZELTME — DEV SAHNE YENİDEN PLANLAMA:
+Önceki yanıtta ${Math.round(sc.durationSec)} saniyelik geniş bir bölüm ([SEG #${sc.startSegIdx}] – [SEG #${sc.endSegIdx}], ${sc.startSec.toFixed(2)}s – ${sc.endSec.toFixed(2)}s) tek bir dev sahne ("${sc.title}") olarak geçiştirildi.
+
+GÖREVİN: Bu aralığı aynı başlığı veya kamera açılarını klonlamadan, anlatıcının her satırda bahsettiği GERÇEK konuya, olaya, mekâna veya kavrama göre yaklaşık ${megaTargetParts} adet FARKLI ve kesintisiz belgesel sahnesine böl!
+${styleNote}
+
+ZORUNLU KURALLAR:
+- Yaklaşık ${megaTargetParts} adet FARKLI başlıklı ve FARKLI konulu sahne üret; HİÇBİR sahne ${maxSec} saniyeyi aşmasın (ideal ${Math.max(8, Math.round(maxSec * 0.5))}–${Math.round(maxSec * 0.85)} sn).
+- İlk sahne KESİNLİKLE startSegIdx = ${sc.startSegIdx}, son sahne KESİNLİKLE endSegIdx = ${sc.endSegIdx} olsun; boşluk veya örtüşme olmasın (sahne[i+1].startSegIdx = sahne[i].endSegIdx + 1).
+- ASLA aynı başlığı "(Orta Plan)", "(Yakın Detay)" gibi kopyalayarak tekrarlama! Her sahnenin başlığı ve görsel betimlemesi kendi segment metnine birebir uysun.
+${isHybridMode ? `- 5 medya tipini (motion_graphic %${flowCfg.sceneRatios.motion_graphic}, ai_video %${flowCfg.sceneRatios.ai_video}, stock_video %${flowCfg.sceneRatios.stock_video}, ai_image %${flowCfg.sceneRatios.ai_image}, stock_image %${flowCfg.sceneRatios.stock_image}) dengeli dağıt; ardışık en fazla ${flowCfg.maxConsecutiveStatic} statik görsel kullan ve statik görselleri ${flowCfg.maxStaticImageSec} sn ile sınırla.\n` : ''}- HER BİR sahnenin İngilizce "imagePrompt" metninde dönemin yüzyıl/yıl bilgisini açıkça belirt (Dönem bağlamı: ${sc.era || 'Belgesel dönemi'}).
+
+BU ARALIĞIN NUMARALI TRANSKRİPTİ:
+${subTranscript}`;
+
+          const { response: megaRes } = await generateContentWithKeyAndModelFailover({
+            keyPool,
+            requestedModel: mainModelUsed,
+            contents: megaReplanPrompt,
+            label: `${logLabel}:mega-replan`,
+            prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: sceneResponseSchema,
+            },
+          });
+
+          const megaRaw = parseJsonScenes(megaRes.text ?? '[]').map((sub) => ({
+            ...sub,
+            era: String(sub.era || '').trim() || sc.era,
+          }));
+          if (megaRaw.length >= 2) {
+            const megaNormalized = normalizeWindowScenes(
+              megaRaw,
+              subSegs,
+              sc.startSegIdx,
+              sc.endSegIdx,
+              sc.startSec,
+              sc.endSec,
+              firstNum
+            );
+            megaScenesReplannedCount += 1;
+            for (const sub of megaNormalized) {
+              postMegaScenes.push({ scene: sub, alreadyReplanned: true });
+            }
+            continue;
+          }
+        } catch (megaErr) {
+          console.warn(
+            `[/${logLabel}] mega-scene auto-replan failed, falling back to capped split:`,
+            megaErr instanceof Error ? megaErr.message : megaErr
+          );
+        }
+
+        postMegaScenes.push({ scene: sc, alreadyReplanned: true });
+      }
 
       const refinedScenes: NormalizedScene[] = [];
       let splitApiCallsUsed = 0;
       const MAX_SPLIT_CALLS_PER_BLOCK = 5;
 
-      for (const sc of initialScenes) {
+      for (const { scene: sc, alreadyReplanned } of postMegaScenes) {
         const cap = getSceneCapSec(sc);
         const capSlack = isHybridMode && isStaticMediaType(sc.mediaType) ? 0.01 : 0.5;
         if (sc.durationSec <= cap + capSlack) {
@@ -6659,13 +6902,18 @@ ${isHybridMode
           (seg) => seg.segIdx >= sc.startSegIdx && seg.segIdx <= sc.endSegIdx
         );
 
-        if (splitApiCallsUsed < MAX_SPLIT_CALLS_PER_BLOCK && subSegs.length >= 2) {
+        if (
+          allowMinorSplitCalls &&
+          !alreadyReplanned &&
+          splitApiCallsUsed < MAX_SPLIT_CALLS_PER_BLOCK &&
+          subSegs.length >= 2
+        ) {
           splitApiCallsUsed++;
           try {
             const subTranscript = formatIndexedSegmentsForPrompt(subSegs, false);
 
             const splitPrompt = `Aşağıdaki belgesel sahnesi ${Math.round(sc.durationSec)} saniye sürdüğü için ${cap} saniyelik üst sınırı aşıyor.
-Görevin: Bu segment aralığını ([SEG #${sc.startSegIdx}] – [SEG #${sc.endSegIdx}], ${sc.startSec.toFixed(2)}s – ${sc.endSec.toFixed(2)}s) tam olarak ${targetParts} adet FARKLI ve kesintisiz alt sahneye bölmek!
+Görevin: Bu segment aralığını ([SEG #${sc.startSegIdx}] – [SEG #${sc.endSegIdx}], ${sc.startSec.toFixed(2)}s – ${sc.endSec.toFixed(2)}s) tam olarak ${targetParts} adet FARKLI konulu ve kesintisiz alt sahneye bölmek!
 
 MEVCUT SAHNE: "${sc.title}" (Dönem: ${sc.era || 'Belgesel dönemi'}${isHybridMode && sc.mediaType ? `, Tip: ${sc.mediaType}` : ''})
 ${styleNote}
@@ -6673,7 +6921,7 @@ ${styleNote}
 KURALLAR:
 - Tam olarak ${targetParts} alt sahne üret; her biri en fazla ${cap} saniye (ideal ~${Math.round(sc.durationSec / targetParts)} sn) olsun.
 - İlk alt sahne KESİNLİKLE startSegIdx = ${sc.startSegIdx}, son alt sahne KESİNLİKLE endSegIdx = ${sc.endSegIdx} olsun; boşluk veya örtüşme olmasın (alt[i+1].startSegIdx = alt[i].endSegIdx + 1).
-- Her alt sahnede FARKLI bir açı ve odak kullan (örn. 1. wide-angle, 2. medium shot, 3. close-up).
+- Her alt sahneye kendi transkript satırına uygun FARKLI bir başlık, açı ve odak yaz (aynı başlığı tekrarlama).
 ${isHybridMode ? '- Alt sahnelerde ardışık statik görsel oluşmaması için mümkünse dinamik (stock_video / ai_video / motion_graphic) ve statik tipleri dengeli karıştır.\n' : ''}- Sinema/film/çözünürlük kelimeleri (ai_image için) ve olumsuz "no ..." kalıpları KESİNLİKLE yasak; her ai_image promptu 55-85 kelime, pozitif tarihsel betimlemeli ve "full-frame edge-to-edge photograph" ile bitsin.
 - HER BİR alt sahnenin İngilizce "imagePrompt" metninin İÇİNE sahnenin yüzyılını veya yılını (örn. "7th-century CE", "in 610 CE", "6th-century BCE") ve o yüzyıla özgü dönem kıyafetlerini/mimarisini MUTLAKA açıkça yaz.
 - Sahne yalnızca Hz. Muhammed hakkında ise tüm alt sahnelerde MUTLAKA "from behind" (arkadan görünüm) kullan ve yüzünü kesinlikle betimleme.
@@ -6686,7 +6934,7 @@ ${subTranscript}`;
               keyPool,
               requestedModel: mainModelUsed,
               contents: splitPrompt,
-              label: 'generate-scene-plan:split',
+              label: `${logLabel}:split`,
               prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
               config: {
                 systemInstruction,
@@ -6716,13 +6964,13 @@ ${subTranscript}`;
             }
           } catch (splitErr) {
             console.warn(
-              '[/api/generate-scene-plan] oversized scene split fallback used:',
+              `[/${logLabel}] oversized scene split fallback used:`,
               splitErr instanceof Error ? splitErr.message : splitErr
             );
           }
         }
 
-        // Deterministic fallback if split API call failed or budget reached
+        // Capped, snippet-enriched deterministic fallback if split API call failed or budget reached
         refinedScenes.push(...enforceDeterministicCap(sc));
       }
 
@@ -6867,14 +7115,208 @@ ${subTranscript}`;
         ...(isHybridMode && sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
       }));
 
-      res.json({
+      return {
         scenes,
         modelUsed: mainModelUsed,
-        ...(isHybridMode ? { editorialAdjustments } : {}),
+        isHybridMode,
+        editorialAdjustments,
+        megaScenesReplannedCount,
+      };
+  };
+
+  // 3a. Generate Scene Timing Plan + Historically Accurate 16:9 2K Image Prompts via Gemini 4 Hydrogen
+  app.post('/api/generate-scene-plan', async (req: Request, res: Response) => {
+    try {
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
+        res.status(401).json({
+          error:
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
+        });
+        return;
+      }
+
+      const result = await runAnchoredScenePlanWindow(
+        req,
+        keyPool,
+        req.body as ScenePlanWindowRequestPayload,
+        {
+          allowMegaSceneReplan: true,
+          allowMinorSplitCalls: true,
+          logLabel: 'generate-scene-plan',
+        }
+      );
+
+      res.json({
+        scenes: result.scenes,
+        modelUsed: result.modelUsed,
+        ...(result.isHybridMode ? { editorialAdjustments: result.editorialAdjustments } : {}),
+        ...(result.megaScenesReplannedCount > 0
+          ? { megaScenesReplannedCount: result.megaScenesReplannedCount }
+          : {}),
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
       console.error('[/api/generate-scene-plan] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        upstreamStatus: parsedErr.upstreamStatus,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
+  // 3b. Regenerate ONLY a specific drifted/cloned [startSegIdx..endSegIdx] scene range in a single API call
+  app.post('/api/regenerate-scene-range', async (req: Request, res: Response) => {
+    try {
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
+        res.status(401).json({
+          error:
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
+        });
+        return;
+      }
+
+      const {
+        segments = [],
+        startSegIdx,
+        endSegIdx,
+        rangeStartSec,
+        rangeEndSec,
+        startOrderNumber = 1,
+        maxSceneSec = 25,
+        visualStyle = '',
+        styleDirection = '',
+        studioFlow,
+        previousConsecutiveStaticCount = 0,
+        previousSceneSummary = '',
+        documentaryContext = '',
+        model = 'gemini-4-hydrogen',
+      } = req.body as {
+        segments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
+        startSegIdx?: number;
+        endSegIdx?: number;
+        rangeStartSec?: number;
+        rangeEndSec?: number;
+        startOrderNumber?: number;
+        maxSceneSec?: number;
+        visualStyle?: string;
+        styleDirection?: string;
+        studioFlow?: StudioFlowRequestInput;
+        previousConsecutiveStaticCount?: number;
+        previousSceneSummary?: string;
+        documentaryContext?: string;
+        model?: string;
+      };
+
+      if (!Array.isArray(segments) || segments.length === 0) {
+        res.status(400).json({ error: 'Yeniden planlanacak transkript segmentleri boş.' });
+        return;
+      }
+
+      const orderedAll: IndexedSegmentAnchor[] = segments.map((s, idx) => ({
+        segIdx:
+          typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
+            ? Math.max(0, Math.floor(s.segIdx))
+            : typeof s.idx === 'number' && Number.isFinite(s.idx)
+              ? Math.max(0, Math.floor(s.idx))
+              : idx,
+        startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+        endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+        text: String(s.text || '').trim(),
+      }));
+
+      const minAvailIdx = orderedAll[0].segIdx;
+      const maxAvailIdx = orderedAll[orderedAll.length - 1].segIdx;
+      const safeStartIdx =
+        typeof startSegIdx === 'number' && Number.isFinite(startSegIdx)
+          ? Math.max(minAvailIdx, Math.min(maxAvailIdx, Math.floor(startSegIdx)))
+          : minAvailIdx;
+      const safeEndIdx =
+        typeof endSegIdx === 'number' && Number.isFinite(endSegIdx)
+          ? Math.max(safeStartIdx, Math.min(maxAvailIdx, Math.floor(endSegIdx)))
+          : maxAvailIdx;
+
+      let rangeSegs = orderedAll.filter((s) => s.segIdx >= safeStartIdx && s.segIdx <= safeEndIdx);
+      if (rangeSegs.length === 0 && typeof rangeStartSec === 'number' && typeof rangeEndSec === 'number') {
+        rangeSegs = orderedAll.filter(
+          (s) => s.endSec > rangeStartSec + 0.05 && s.startSec < rangeEndSec - 0.05
+        );
+      }
+      if (rangeSegs.length === 0) {
+        res.status(400).json({ error: 'Verilen [startSegIdx..endSegIdx] aralığında geçerli transkript segmenti bulunamadı.' });
+        return;
+      }
+
+      const resolvedStartSec =
+        typeof rangeStartSec === 'number' && Number.isFinite(rangeStartSec) && rangeStartSec >= 0
+          ? Number(rangeStartSec.toFixed(2))
+          : rangeSegs[0].startSec;
+      const resolvedEndSec =
+        typeof rangeEndSec === 'number' && Number.isFinite(rangeEndSec) && rangeEndSec > resolvedStartSec + 0.5
+          ? Number(rangeEndSec.toFixed(2))
+          : Math.max(resolvedStartSec + 2, rangeSegs[rangeSegs.length - 1].endSec);
+      const totalDur = Math.max(
+        resolvedEndSec,
+        orderedAll[orderedAll.length - 1].endSec
+      );
+      const effectiveMaxSec = Math.max(15, Math.min(180, Math.round(Number(maxSceneSec) || 25)));
+      const rangeDur = Math.max(2, resolvedEndSec - resolvedStartSec);
+      const idealSceneDur = Math.max(10, Math.min(24, Math.round(effectiveMaxSec * 0.72)));
+      const computedTargetCount = Math.max(
+        Math.ceil(rangeDur / effectiveMaxSec),
+        Math.min(40, Math.round(rangeDur / idealSceneDur))
+      );
+
+      const resolvedDocContext =
+        documentaryContext.trim() ||
+        orderedAll
+          .slice(0, 6)
+          .map((s) => s.text)
+          .join(' ')
+          .slice(0, 420);
+
+      const result = await runAnchoredScenePlanWindow(
+        req,
+        keyPool,
+        {
+          windowSegments: rangeSegs,
+          blockStartSegIdx: rangeSegs[0].segIdx,
+          blockEndSegIdx: rangeSegs[rangeSegs.length - 1].segIdx,
+          windowStartSec: resolvedStartSec,
+          windowEndSec: resolvedEndSec,
+          totalDurationSec: totalDur,
+          startOrderNumber,
+          documentaryContext: resolvedDocContext,
+          previousSceneSummary,
+          previousConsecutiveStaticCount,
+          styleDirection: (visualStyle || styleDirection || '').trim(),
+          targetSceneCount: computedTargetCount,
+          maxSceneDurationSec: effectiveMaxSec,
+          model,
+          studioFlow,
+        },
+        {
+          allowMegaSceneReplan: false,
+          allowMinorSplitCalls: false,
+          logLabel: 'regenerate-scene-range',
+        }
+      );
+
+      res.json({
+        scenes: result.scenes,
+        modelUsed: result.modelUsed,
+        rangeStartSegIdx: rangeSegs[0].segIdx,
+        rangeEndSegIdx: rangeSegs[rangeSegs.length - 1].segIdx,
+        rangeStartSec: resolvedStartSec,
+        rangeEndSec: resolvedEndSec,
+        ...(result.isHybridMode ? { editorialAdjustments: result.editorialAdjustments } : {}),
+      });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/regenerate-scene-range] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,

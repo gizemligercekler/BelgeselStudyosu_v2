@@ -73,9 +73,12 @@ import {
   DialogueSubtitleProgress,
   extractChapterTitlesWithHydrogen,
   extractDialogueSubtitlesWithHydrogen,
+  findProblematicSceneRanges,
   generateScenePlanWithHydrogen,
+  regenerateSceneRangeWithServer,
   RetryNotice,
   ScenePlanProgress,
+  spliceRegeneratedSceneRange,
   SyncAuditResponse,
   TranscribeProgress,
   transcribeAudioInChunks,
@@ -269,6 +272,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const [syncAuditReport, setSyncAuditReport] = useState<SyncAuditResponse | null>(null);
   const [syncAuditError, setSyncAuditError] = useState<string | null>(null);
   const [syncAuditSnapNotice, setSyncAuditSnapNotice] = useState<string | null>(null);
+  const [isRegeneratingRanges, setIsRegeneratingRanges] = useState(false);
+  const [regenRangesProgress, setRegenRangesProgress] = useState<string | null>(null);
+  const regenRangesAbortRef = useRef<AbortController | null>(null);
 
   const audioUrlRef = useRef<string | null>(null);
   audioUrlRef.current = audioObjectUrl;
@@ -280,6 +286,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       selectiveAbortRef.current?.abort();
       chapterAbortRef.current?.abort();
       syncAuditAbortRef.current?.abort();
+      regenRangesAbortRef.current?.abort();
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     };
   }, []);
@@ -837,8 +844,13 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     void el.play().catch(() => undefined);
   };
 
-  const handleRunSyncAudit = async (mode: 'offline' | 'ai' = 'offline') => {
-    if (segments.length === 0 || (scenePlan.length === 0 && chapterEntries.length === 0) || isAuditingSync) {
+  const handleRunSyncAudit = async (
+    mode: 'offline' | 'ai' = 'offline',
+    overrideScenes?: GeneratedScenePlanItem[],
+    preserveSnapNotice = false
+  ) => {
+    const activeScenes = overrideScenes ?? scenePlan;
+    if (segments.length === 0 || (activeScenes.length === 0 && chapterEntries.length === 0) || isAuditingSync) {
       return;
     }
 
@@ -848,7 +860,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
     setIsAuditingSync(true);
     setSyncAuditError(null);
-    setSyncAuditSnapNotice(null);
+    if (!preserveSnapNotice) {
+      setSyncAuditSnapNotice(null);
+    }
 
     try {
       const effectiveDur =
@@ -859,7 +873,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       const report = await auditSyncWithServer(
         {
           segments,
-          scenes: scenePlan,
+          scenes: activeScenes,
           chapterTitles: chapterEntries,
           totalDurationSec: effectiveDur,
           mode,
@@ -880,6 +894,127 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     } finally {
       setIsAuditingSync(false);
       syncAuditAbortRef.current = null;
+    }
+  };
+
+  const problematicSceneRanges = useMemo(
+    () =>
+      findProblematicSceneRanges(
+        scenePlan,
+        syncAuditReport?.sceneAudits || [],
+        segments
+      ),
+    [scenePlan, syncAuditReport, segments]
+  );
+
+  const handleRegenerateProblematicSceneRanges = async () => {
+    if (
+      isRegeneratingRanges ||
+      isAuditingSync ||
+      segments.length === 0 ||
+      scenePlan.length === 0 ||
+      problematicSceneRanges.length === 0
+    ) {
+      return;
+    }
+
+    regenRangesAbortRef.current?.abort();
+    const controller = new AbortController();
+    regenRangesAbortRef.current = controller;
+
+    setIsRegeneratingRanges(true);
+    setSyncAuditError(null);
+    setSyncAuditSnapNotice(null);
+
+    try {
+      let workingPlan = [...scenePlan];
+      const rangesToFix = [...problematicSceneRanges];
+      const fixedLabels: string[] = [];
+      const docContext = segments
+        .slice(0, 6)
+        .map((s) => s.text)
+        .join(' ')
+        .slice(0, 420);
+
+      // Process ranges from last to first so splicing never shifts earlier range indices
+      for (let step = 0; step < rangesToFix.length; step++) {
+        const range = rangesToFix[rangesToFix.length - 1 - step];
+        const label =
+          range.firstOrderNumber === range.lastOrderNumber
+            ? `#${range.firstOrderNumber}`
+            : `#${range.firstOrderNumber}–#${range.lastOrderNumber}`;
+        setRegenRangesProgress(
+          `Yeniden planlanıyor (${step + 1}/${rangesToFix.length}): ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
+        );
+
+        let prevStaticStreak = 0;
+        for (let k = range.startSceneIdx - 1; k >= 0; k--) {
+          if (isStaticSceneMediaType(resolveSceneMediaType(workingPlan[k]))) {
+            prevStaticStreak += 1;
+          } else {
+            break;
+          }
+        }
+        const prevScene = range.startSceneIdx > 0 ? workingPlan[range.startSceneIdx - 1] : null;
+        const previousSceneSummary = prevScene
+          ? `Önceki sahne #${prevScene.orderNumber}: "${prevScene.title}" (${prevScene.era || 'belirtilmemiş'}, ${formatMMSS(prevScene.startSec)}–${formatMMSS(prevScene.endSec)})`
+          : '';
+
+        const { scenes: regenerated, modelUsed } = await regenerateSceneRangeWithServer(
+          {
+            segments,
+            startSegIdx: range.startSegIdx,
+            endSegIdx: range.endSegIdx,
+            rangeStartSec: range.rangeStartSec,
+            rangeEndSec: range.rangeEndSec,
+            startOrderNumber: range.firstOrderNumber,
+            maxSceneSec,
+            visualStyle: styleDirection,
+            studioFlow,
+            previousConsecutiveStaticCount: prevStaticStreak,
+            previousSceneSummary,
+            documentaryContext: docContext,
+          },
+          settings,
+          { signal: controller.signal }
+        );
+
+        if (controller.signal.aborted) return;
+
+        workingPlan = spliceRegeneratedSceneRange(
+          workingPlan,
+          range.startSceneIdx,
+          range.endSceneIdx,
+          regenerated
+        );
+        fixedLabels.unshift(`${label} → ${regenerated.length} yeni sahne`);
+        if (modelUsed) {
+          setPlanModelUsed(modelUsed);
+        }
+      }
+
+      if (controller.signal.aborted) return;
+
+      setScenePlan(workingPlan);
+      setSyncAuditSnapNotice(
+        `${fixedLabels.join(', ')} sıfır-kayma ile güncellendi (toplam ${workingPlan.length} sahne). 0-AI senkron kontrolü yenilendi.`
+      );
+      setIsRegeneratingRanges(false);
+      setRegenRangesProgress(null);
+      regenRangesAbortRef.current = null;
+
+      await handleRunSyncAudit('offline', workingPlan, true);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      setSyncAuditError(
+        err instanceof Error
+          ? err.message
+          : 'Kaymış/tekrarlı sahne aralığı yeniden planlanırken hata oluştu.'
+      );
+    } finally {
+      setIsRegeneratingRanges(false);
+      setRegenRangesProgress(null);
+      regenRangesAbortRef.current = null;
     }
   };
 
@@ -1172,10 +1307,14 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   }, [syncAuditReport]);
 
   const busy =
-    isTranscribing || isGeneratingPlan || isExtractingSelective || isExtractingChapters;
+    isTranscribing ||
+    isGeneratingPlan ||
+    isExtractingSelective ||
+    isExtractingChapters ||
+    isRegeneratingRanges;
 
   const renderSyncAuditCard = () => {
-    if (!syncAuditReport && !syncAuditError && !syncAuditSnapNotice) return null;
+    if (!syncAuditReport && !syncAuditError && !syncAuditSnapNotice && !isRegeneratingRanges) return null;
 
     if (syncAuditError) {
       return (
@@ -1208,7 +1347,16 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       summary.warningScenes > 0 ||
       summary.driftedScenes > 0 ||
       summary.mathIssueCount > 0 ||
-      summary.driftedChapters > 0;
+      summary.driftedChapters > 0 ||
+      problematicSceneRanges.length > 0;
+
+    const rangeSummaryLabel = problematicSceneRanges
+      .map((r) =>
+        r.firstOrderNumber === r.lastOrderNumber
+          ? `#${r.firstOrderNumber}`
+          : `#${r.firstOrderNumber}–#${r.lastOrderNumber}`
+      )
+      .join(', ');
 
     return (
       <div
@@ -1262,7 +1410,25 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {problematicSceneRanges.length > 0 && (
+              <button
+                type="button"
+                disabled={isRegeneratingRanges || isAuditingSync || isGeneratingPlan}
+                onClick={() => void handleRegenerateProblematicSceneRanges()}
+                title={`Sağlam sahnelere dokunmadan yalnızca sorunlu aralıkları (${rangeSummaryLabel}) tek API çağrısıyla yeniden planla`}
+                className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isRegeneratingRanges ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-rose-200" />
+                    <span>{regenRangesProgress || 'Yeniden planlanıyor...'}</span>
+                  </>
+                ) : (
+                  <span>🔧 Kaymış / Tekrarlı Sahneleri Yeniden Planla ({rangeSummaryLabel})</span>
+                )}
+              </button>
+            )}
             {driftedChapterItems.length > 0 && (
               <button
                 type="button"
