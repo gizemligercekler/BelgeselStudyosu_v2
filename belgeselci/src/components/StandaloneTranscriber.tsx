@@ -62,6 +62,7 @@ import {
 import { EditorialSummaryBar } from './EditorialSummaryBar';
 import { downloadTextFile, generateChaptersAss } from '../utils/exportBundle';
 import {
+  auditSyncWithServer,
   ChapterTitleProgress,
   DialogueSubtitleProgress,
   extractChapterTitlesWithHydrogen,
@@ -69,6 +70,7 @@ import {
   generateScenePlanWithHydrogen,
   RetryNotice,
   ScenePlanProgress,
+  SyncAuditResponse,
   TranscribeProgress,
   transcribeAudioInChunks,
 } from '../services/editorApi';
@@ -172,6 +174,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const planAbortRef = useRef<AbortController | null>(null);
   const selectiveAbortRef = useRef<AbortController | null>(null);
   const chapterAbortRef = useRef<AbortController | null>(null);
+  const syncAuditAbortRef = useRef<AbortController | null>(null);
 
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
@@ -252,6 +255,12 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const [chapterViewMode, setChapterViewMode] = useState<'edit' | 'style'>('edit');
   const [chapterTimeDrafts, setChapterTimeDrafts] = useState<Record<string, string>>({});
 
+  // 2-Layer Sync & Drift Audit state
+  const [isAuditingSync, setIsAuditingSync] = useState(false);
+  const [syncAuditReport, setSyncAuditReport] = useState<SyncAuditResponse | null>(null);
+  const [syncAuditError, setSyncAuditError] = useState<string | null>(null);
+  const [syncAuditSnapNotice, setSyncAuditSnapNotice] = useState<string | null>(null);
+
   const audioUrlRef = useRef<string | null>(null);
   audioUrlRef.current = audioObjectUrl;
 
@@ -261,6 +270,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       planAbortRef.current?.abort();
       selectiveAbortRef.current?.abort();
       chapterAbortRef.current?.abort();
+      syncAuditAbortRef.current?.abort();
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     };
   }, []);
@@ -343,6 +353,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       setSelectiveModelUsed('');
       setChapterEntries([]);
       setChapterModelUsed('');
+      setSyncAuditReport(null);
+      setSyncAuditError(null);
+      setSyncAuditSnapNotice(null);
       setActiveRightTab('transcript');
     } catch {
       setErrorMessage('SRT dosyası okunamadı.');
@@ -373,6 +386,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       setSelectiveModelUsed('');
       setChapterEntries([]);
       setChapterModelUsed('');
+      setSyncAuditReport(null);
+      setSyncAuditError(null);
+      setSyncAuditSnapNotice(null);
       setSearchQuery('');
       setPlanSearchQuery('');
       setCurrentPlaySec(-1);
@@ -387,6 +403,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     planAbortRef.current?.abort();
     selectiveAbortRef.current?.abort();
     chapterAbortRef.current?.abort();
+    syncAuditAbortRef.current?.abort();
     if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
     setAudioFile(null);
     setAudioObjectUrl(null);
@@ -399,6 +416,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setSelectiveModelUsed('');
     setChapterEntries([]);
     setChapterModelUsed('');
+    setSyncAuditReport(null);
+    setSyncAuditError(null);
+    setSyncAuditSnapNotice(null);
     setSearchQuery('');
     setPlanSearchQuery('');
     setErrorMessage(null);
@@ -748,6 +768,118 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     void el.play().catch(() => undefined);
   };
 
+  const handleRunSyncAudit = async () => {
+    if (segments.length === 0 || (scenePlan.length === 0 && chapterEntries.length === 0) || isAuditingSync) {
+      return;
+    }
+
+    syncAuditAbortRef.current?.abort();
+    const controller = new AbortController();
+    syncAuditAbortRef.current = controller;
+
+    setIsAuditingSync(true);
+    setSyncAuditError(null);
+    setSyncAuditSnapNotice(null);
+
+    try {
+      const effectiveDur =
+        audioDuration > 0
+          ? audioDuration
+          : segments.reduce((m, s) => Math.max(m, s.endSec), 0);
+
+      const report = await auditSyncWithServer(
+        {
+          segments,
+          scenes: scenePlan,
+          chapterTitles: chapterEntries,
+          totalDurationSec: effectiveDur,
+        },
+        settings,
+        { signal: controller.signal }
+      );
+
+      if (controller.signal.aborted) return;
+      setSyncAuditReport(report);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      setSyncAuditError(
+        err instanceof Error
+          ? err.message
+          : 'Kayma ve senkron kontrolü sırasında beklenmeyen bir hata oluştu.'
+      );
+    } finally {
+      setIsAuditingSync(false);
+      syncAuditAbortRef.current = null;
+    }
+  };
+
+  const handleSnapDriftedChaptersToSilence = () => {
+    if (!syncAuditReport) return;
+    const driftedItems = syncAuditReport.chapterAudits.filter(
+      (c) => c.status === 'drifted' && typeof c.suggestedStartSec === 'number'
+    );
+    if (driftedItems.length === 0) return;
+
+    const byId = new Map<string, number>();
+    const byIdx = new Map<number, number>();
+    for (const item of driftedItems) {
+      const targetSec = Number(item.suggestedStartSec!.toFixed(2));
+      if (item.id) byId.set(item.id, targetSec);
+      byIdx.set(item.index, targetSec);
+    }
+
+    let alignedCount = 0;
+    setChapterEntries((prev) =>
+      prev
+        .map((entry, idx) => {
+          const snappedSec = byId.has(entry.id)
+            ? byId.get(entry.id)
+            : byIdx.has(idx)
+              ? byIdx.get(idx)
+              : undefined;
+          if (typeof snappedSec === 'number') {
+            alignedCount += 1;
+            return { ...entry, startSec: snappedSec };
+          }
+          return entry;
+        })
+        .sort((a, b) => a.startSec - b.startSec)
+    );
+    setChapterTimeDrafts({});
+
+    setSyncAuditReport((prev) => {
+      if (!prev) return prev;
+      const updatedChapterAudits = prev.chapterAudits.map((c) => {
+        if (c.status === 'drifted' && typeof c.suggestedStartSec === 'number') {
+          return {
+            ...c,
+            startSec: Number(c.suggestedStartSec.toFixed(2)),
+            status: 'locked' as const,
+            lockedToSilence: true,
+            deltaSec: 0,
+            reason: `${(c.silenceGapSec ?? 1.75).toFixed(2)} sn bölüm sessizliğine hizalandı.`,
+          };
+        }
+        return c;
+      });
+      const lockedChapters = updatedChapterAudits.filter((c) => c.lockedToSilence).length;
+      const driftedChapters = updatedChapterAudits.filter((c) => c.status === 'drifted').length;
+      return {
+        ...prev,
+        summary: {
+          ...prev.summary,
+          lockedChapters,
+          driftedChapters,
+        },
+        chapterAudits: updatedChapterAudits,
+      };
+    });
+
+    setSyncAuditSnapNotice(
+      `${alignedCount || driftedItems.length} bölüm başlığı 1.75 sn sessizlik çapasına milisaniye hassasiyetiyle hizalandı.`
+    );
+  };
+
   const plainText = useMemo(() => {
     if (segments.length === 0) return '';
     const paragraphs: string[] = [];
@@ -959,8 +1091,212 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       selectiveEntries.length > 0 ||
       chapterEntries.length > 0
   );
+  const sceneAuditByOrder = useMemo(() => {
+    const map = new Map<number, { status: 'ok' | 'warning' | 'drifted'; reason: string }>();
+    if (syncAuditReport?.sceneAudits) {
+      for (const item of syncAuditReport.sceneAudits) {
+        map.set(item.orderNumber, { status: item.status, reason: item.reason });
+      }
+    }
+    return map;
+  }, [syncAuditReport]);
+
   const busy =
     isTranscribing || isGeneratingPlan || isExtractingSelective || isExtractingChapters;
+
+  const renderSyncAuditCard = () => {
+    if (!syncAuditReport && !syncAuditError && !syncAuditSnapNotice) return null;
+
+    if (syncAuditError) {
+      return (
+        <div className="flex items-start justify-between gap-2.5 rounded-md border border-rose-500/30 bg-rose-950/30 px-3 py-2.5 text-xs text-rose-200">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <p className="leading-relaxed">{syncAuditError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSyncAuditError(null)}
+            aria-label="Hata uyarısını kapat"
+            className="shrink-0 text-rose-300/70 hover:text-rose-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      );
+    }
+
+    if (!syncAuditReport) return null;
+
+    const { summary, mathIssues, sceneAudits, chapterAudits, modelUsed, aiAuditNote } =
+      syncAuditReport;
+    const flaggedScenes = sceneAudits.filter((s) => s.status !== 'ok');
+    const driftedChapterItems = chapterAudits.filter(
+      (c) => c.status === 'drifted' && typeof c.suggestedStartSec === 'number'
+    );
+    const hasAnyWarning =
+      summary.warningScenes > 0 ||
+      summary.driftedScenes > 0 ||
+      summary.mathIssueCount > 0 ||
+      summary.driftedChapters > 0;
+
+    return (
+      <div
+        className={`space-y-2.5 rounded-md border px-3.5 py-3 text-xs ${
+          hasAnyWarning
+            ? 'border-amber-400/30 bg-amber-950/20 text-[#E2E8F0]'
+            : 'border-emerald-400/30 bg-emerald-950/20 text-[#E2E8F0]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium">
+            {summary.totalScenes > 0 && (
+              <span>
+                ✅ {summary.okScenes}/{summary.totalScenes} sahne tam senkron
+              </span>
+            )}
+            {summary.warningScenes > 0 && (
+              <>
+                <span aria-hidden="true" className="text-white/25">·</span>
+                <span className="text-amber-300">⚠️ {summary.warningScenes} uyarı</span>
+              </>
+            )}
+            {summary.driftedScenes > 0 && (
+              <>
+                <span aria-hidden="true" className="text-white/25">·</span>
+                <span className="text-rose-300">❌ {summary.driftedScenes} kayma</span>
+              </>
+            )}
+            {summary.mathIssueCount > 0 && (
+              <>
+                <span aria-hidden="true" className="text-white/25">·</span>
+                <span className="text-rose-300">⏱️ {summary.mathIssueCount} zaman sorunu</span>
+              </>
+            )}
+            {summary.totalChapters > 0 && (
+              <>
+                {summary.totalScenes > 0 && (
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                )}
+                <span
+                  className={
+                    summary.driftedChapters > 0 ? 'text-amber-300' : 'text-emerald-300'
+                  }
+                >
+                  Başlıklar: {summary.lockedChapters}/{summary.totalChapters} 1.75sn sessizliğe kilitli
+                </span>
+              </>
+            )}
+            {modelUsed && (
+              <span className="rounded border border-white/[0.08] bg-[#0B0F17]/70 px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                {modelUsed}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {driftedChapterItems.length > 0 && (
+              <button
+                type="button"
+                onClick={handleSnapDriftedChaptersToSilence}
+                className="flex items-center gap-1 whitespace-nowrap rounded-md bg-[#D99B26] px-2.5 py-1 text-[11px] font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38]"
+              >
+                <span>🧲 Başlıkları 1.75sn Sessizliğe Hizala</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSyncAuditReport(null);
+                setSyncAuditSnapNotice(null);
+              }}
+              aria-label="Senkron raporunu kapat"
+              className="rounded p-0.5 text-[#94A3B8] hover:text-[#F1F5F9]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {syncAuditSnapNotice && (
+          <p className="text-[11px] font-medium text-emerald-300">✅ {syncAuditSnapNotice}</p>
+        )}
+
+        {aiAuditNote && (
+          <p className="text-[11px] text-[#94A3B8]">{aiAuditNote}</p>
+        )}
+
+        {mathIssues.length > 0 && (
+          <div className="space-y-1 border-t border-white/[0.07] pt-2">
+            <p className="text-[11px] font-semibold text-rose-300">Matematiksel Zaman Uyarıları:</p>
+            {mathIssues.slice(0, 6).map((mi, idx) => (
+              <p key={`mi-${idx}`} className="text-[11px] text-rose-200/90">
+                • {mi.message}
+              </p>
+            ))}
+          </div>
+        )}
+
+        {driftedChapterItems.length > 0 && (
+          <div className="space-y-1 border-t border-white/[0.07] pt-2">
+            <p className="text-[11px] font-semibold text-amber-300">
+              Kaymış Bölüm Başlıkları ({driftedChapterItems.length}):
+            </p>
+            {driftedChapterItems.map((ch) => (
+              <div
+                key={`dca-${ch.index}`}
+                className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#CBD5E1]"
+              >
+                <span>
+                  <strong className="text-[#F1F5F9]">{ch.title}</strong>:{' '}
+                  <span className="font-mono text-amber-300">{formatHHMMSS(ch.startSec)}</span> →{' '}
+                  <span className="font-mono text-emerald-300">
+                    {formatHHMMSS(ch.suggestedStartSec!)}
+                  </span>{' '}
+                  <span className="text-[#94A3B8]">({ch.reason})</span>
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {flaggedScenes.length > 0 && (
+          <div className="space-y-1 border-t border-white/[0.07] pt-2">
+            <p className="text-[11px] font-semibold text-amber-300">
+              Dikkat Gerektiren Sahneler ({flaggedScenes.length}):
+            </p>
+            <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
+              {flaggedScenes.map((sc) => (
+                <div
+                  key={`fs-${sc.orderNumber}`}
+                  className="flex flex-wrap items-start gap-2 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSeekTo(sc.startSec)}
+                    className="shrink-0 font-mono text-[#D99B26] hover:underline"
+                    title="Bu saniyeden dinle"
+                  >
+                    #{sc.orderNumber} ({formatMMSS(sc.startSec)})
+                  </button>
+                  <span
+                    className={
+                      sc.status === 'drifted' ? 'font-semibold text-rose-300' : 'font-semibold text-amber-300'
+                    }
+                  >
+                    {sc.status === 'drifted' ? 'Kayma' : 'Uyarı'}:
+                  </span>
+                  <span className="text-[#CBD5E1]">
+                    {sc.title} — {sc.reason || 'Transkriptle konu uyuşmazlığı tespit edildi.'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="mx-auto max-w-[1220px] space-y-6 px-4 py-8 sm:px-6">
@@ -1831,6 +2167,23 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        disabled={isAuditingSync || busy || segments.length === 0}
+                        onClick={handleRunSyncAudit}
+                        title="Sahne planını ve bölüm başlıklarını transkriptle matematiksel ve yapay zekâ hakemiyle denetle"
+                        className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-3 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isAuditingSync ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                            <span>Kontrol Ediliyor...</span>
+                          </>
+                        ) : (
+                          <span>🔍 Kayma &amp; Senkron Kontrolü Yap</span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => copyToClipboard(unifiedPlanTxt, 'all-plan')}
                         className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:text-[#F1F5F9]"
                       >
@@ -1870,6 +2223,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   {/* Editorial Validation Summary Bar */}
                   <EditorialSummaryBar report={planEditorialReport} compact />
 
+                  {/* 2-Layer Sync & Drift Audit Summary Card */}
+                  {renderSyncAuditCard()}
+
                   {planViewMode === 'cards' ? (
                     <>
                       <div className="relative">
@@ -1906,6 +2262,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                               mediaType: item.mediaType,
                             });
                             const typeMeta = SCENE_MEDIA_TYPE_META[effectiveMediaType];
+                            const auditInfo = sceneAuditByOrder.get(item.orderNumber);
 
                             return (
                               <div
@@ -1927,6 +2284,18 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                                         <span className={`h-1.5 w-1.5 rounded-full ${typeMeta.dotClass}`} />
                                         {typeMeta.label}
                                       </span>
+                                      {auditInfo && auditInfo.status !== 'ok' && (
+                                        <span
+                                          title={auditInfo.reason || 'Senkron uyarısı'}
+                                          className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                            auditInfo.status === 'drifted'
+                                              ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+                                              : 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                                          }`}
+                                        >
+                                          {auditInfo.status === 'drifted' ? '❌ Kayma' : '⚠️ Uyarı'}
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-[#64748B]">
                                       <button
@@ -2414,6 +2783,24 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {chapterEntries.length > 0 && segments.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isAuditingSync || busy}
+                      onClick={handleRunSyncAudit}
+                      title="Bölüm başlıklarının 1.75 sn sessizlik çapasına kilitli olup olmadığını ve sahne senkronunu denetle"
+                      className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isAuditingSync ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                          <span>Kontrol Ediliyor...</span>
+                        </>
+                      ) : (
+                        <span>🔍 Kayma &amp; Senkron Kontrolü Yap</span>
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleAddManualChapterEntry}
@@ -2479,6 +2866,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 </div>
               ) : (
                 <div className="space-y-3">
+                  {renderSyncAuditCard()}
                   <p className="text-[11px] text-[#64748B]">
                     Başlangıç zamanını, ekranda kalma süresini (varsayılan {chapterTitleStyle.defaultDurationSec} sn), üst
                     etiketi ve ana başlığı elle düzenleyebilirsiniz. Giriş {(chFadeInMs / 1000).toFixed(2)} sn · Çıkış{' '}
