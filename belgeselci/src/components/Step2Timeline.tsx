@@ -38,6 +38,7 @@ import {
   CameraMotionType,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  DialogueSubtitleEntry,
   FIXED_DISSOLVE_SEC,
   SceneMediaType,
   SceneMotionSpec,
@@ -55,8 +56,11 @@ import {
   formatPct,
   formatZoomSpeedPct,
   isStaticSceneMediaType,
+  parseTimeInputToSeconds,
   resolveSceneCameraMotion,
   resolveSceneMediaType,
+  shiftTimelineFromSec,
+  ShiftTimelineFromSecResult,
   validateTimelineEditorialRules,
 } from '../utils/timelineMath';
 import { segmentsToSrt } from '../utils/mediaUtils';
@@ -109,11 +113,14 @@ interface Step2TimelineProps {
   realignRetryNotice: RetryNotice | null;
   realignError: string | null;
   transcriptSegments: TranscriptSegment[];
+  selectiveSubtitles: DialogueSubtitleEntry[];
   activeSubtitleSegments: TranscriptSegment[];
   scenes: TimelineScene[];
   sfxTrack: SfxEvent[];
   studioFlow: StudioFlowSettings;
   images: UploadedImage[];
+  canUndoTimeShift: boolean;
+  lastTimeShiftLabel: string;
   onChangeZoomSpeed: (nextSpeed: number) => void;
   onToggleSubtitles: (enabled: boolean) => void;
   onToggleChapterTitles: (enabled: boolean) => void;
@@ -127,6 +134,11 @@ interface Step2TimelineProps {
   onAutoGenerateSfx: () => SfxEvent[];
   onEnsureProjectSlug: (preferredName?: string) => Promise<string>;
   onReattachAudio: (file: File) => void;
+  onReplaceAudio: (
+    file: File
+  ) => Promise<{ fileName: string; durationSec: number; prevDurationSec: number }>;
+  onShiftTimelineFrom: (fromSec: number, deltaSec: number) => ShiftTimelineFromSecResult;
+  onUndoLastTimelineShift: () => void;
   onReattachImages: (files: File[]) => void;
   onProceedToExport: () => void;
 }
@@ -276,11 +288,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   realignRetryNotice,
   realignError,
   transcriptSegments,
+  selectiveSubtitles,
   activeSubtitleSegments,
   scenes,
   sfxTrack,
   studioFlow,
   images,
+  canUndoTimeShift,
+  lastTimeShiftLabel,
   onChangeZoomSpeed,
   onToggleSubtitles,
   onToggleChapterTitles,
@@ -293,6 +308,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   onAutoGenerateSfx,
   onEnsureProjectSlug,
   onReattachAudio,
+  onReplaceAudio,
+  onShiftTimelineFrom,
+  onUndoLastTimelineShift,
   onReattachImages,
   onProceedToExport,
 }) => {
@@ -302,6 +320,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const rafRef = useRef<number | null>(null);
   const lastFrameTsRef = useRef<number | null>(null);
   const reattachAudioInputRef = useRef<HTMLInputElement>(null);
+  const replaceAudioInputRef = useRef<HTMLInputElement>(null);
   const reattachImagesInputRef = useRef<HTMLInputElement>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -345,6 +364,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     message: string;
   } | null>(null);
   const [copiedBotCmd, setCopiedBotCmd] = useState(false);
+
+  // Ripple Time Shift (±sn) panel & Replace Audio feedback state
+  const [showTimeShiftPanel, setShowTimeShiftPanel] = useState(false);
+  const [timeShiftFromInput, setTimeShiftFromInput] = useState('00:00');
+  const [timeShiftDeltaInput, setTimeShiftDeltaInput] = useState('+1.75');
+  const [timeShiftBanner, setTimeShiftBanner] = useState<{
+    kind: 'success' | 'warning' | 'error';
+    message: string;
+  } | null>(null);
+  const [replaceAudioBanner, setReplaceAudioBanner] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Map filename & orderNumber -> objectUrl for instant preview lookup (supports both exact filename and numbered hybrid AI images)
   const { imageUrlByFilename, imageUrlByOrderNumber } = useMemo(() => {
@@ -1174,8 +1206,143 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     });
   };
 
+  const parsedTimeShiftFromSec = useMemo(
+    () => parseTimeInputToSeconds(timeShiftFromInput),
+    [timeShiftFromInput]
+  );
+
+  const parsedTimeShiftDeltaSec = useMemo(() => {
+    const cleaned = timeShiftDeltaInput.trim().replace(',', '.');
+    if (!cleaned || cleaned === '+' || cleaned === '-') return null;
+    const val = Number(cleaned);
+    if (!Number.isFinite(val)) return null;
+    return Math.round(val * 100) / 100;
+  }, [timeShiftDeltaInput]);
+
+  const timeShiftPreview = useMemo(() => {
+    if (
+      !showTimeShiftPanel ||
+      parsedTimeShiftFromSec === null ||
+      parsedTimeShiftDeltaSec === null ||
+      Math.abs(parsedTimeShiftDeltaSec) < 0.005 ||
+      scenes.length === 0
+    ) {
+      return null;
+    }
+    return shiftTimelineFromSec({
+      scenes,
+      transcript: transcriptSegments,
+      dialogueSubtitles: selectiveSubtitles,
+      chapterTitles,
+      sfxTrack,
+      fromSec: parsedTimeShiftFromSec,
+      deltaSec: parsedTimeShiftDeltaSec,
+      zoomSpeedPerSec,
+      transitionDurationSec: dissolveSec,
+    });
+  }, [
+    showTimeShiftPanel,
+    parsedTimeShiftFromSec,
+    parsedTimeShiftDeltaSec,
+    scenes,
+    transcriptSegments,
+    selectiveSubtitles,
+    chapterTitles,
+    sfxTrack,
+    zoomSpeedPerSec,
+    dissolveSec,
+  ]);
+
+  const handleCapturePlayheadForShift = () => {
+    const s = Math.max(0, Math.round(playheadSec * 100) / 100);
+    const whole = Math.floor(s);
+    const frac = Math.round((s - whole) * 100);
+    const base = formatMMSS(whole);
+    setTimeShiftFromInput(frac > 0 ? `${base}.${String(frac).padStart(2, '0')}` : base);
+  };
+
+  const handleApplyTimeShift = () => {
+    if (parsedTimeShiftFromSec === null) {
+      setTimeShiftBanner({
+        kind: 'error',
+        message: 'Geçerli bir başlangıç zamanı girin (örn. 08:41, 00:08:41 veya 521.5).',
+      });
+      return;
+    }
+    if (parsedTimeShiftDeltaSec === null || Math.abs(parsedTimeShiftDeltaSec) < 0.01) {
+      setTimeShiftBanner({
+        kind: 'warning',
+        message: 'Kaydırma miktarı 0 olamaz (örn. +1.75, +2.0 veya -2.0).',
+      });
+      return;
+    }
+
+    const res = onShiftTimelineFrom(parsedTimeShiftFromSec, parsedTimeShiftDeltaSec);
+    const sign = parsedTimeShiftDeltaSec >= 0 ? '+' : '';
+    const parts: string[] = [`${res.affectedCounts.scenes} sahne`];
+    if (res.affectedCounts.chapterTitles > 0) parts.push(`${res.affectedCounts.chapterTitles} başlık`);
+    if (res.affectedCounts.dialogueSubtitles > 0)
+      parts.push(`${res.affectedCounts.dialogueSubtitles} seçme altyazı`);
+    if (res.affectedCounts.transcript > 0) parts.push(`${res.affectedCounts.transcript} transkript`);
+    if (res.affectedCounts.sfxTrack > 0) parts.push(`${res.affectedCounts.sfxTrack} SFX`);
+
+    setTimeShiftBanner({
+      kind: 'success',
+      message: `${formatMMSS(parsedTimeShiftFromSec)} sonrası ${sign}${parsedTimeShiftDeltaSec.toFixed(2)} sn kaydırıldı (${parts.join(' · ')} · Yeni toplam: ${formatMMSS(res.newTotalDurationSec)}).`,
+    });
+  };
+
+  const handleUndoTimeShiftClick = () => {
+    onUndoLastTimelineShift();
+    setTimeShiftBanner({
+      kind: 'success',
+      message: 'Son zaman kaydırması geri alındı; tüm sahneler, başlıklar, altyazılar ve SFX önceki konumuna döndürüldü.',
+    });
+  };
+
+  const handleReplaceAudioFileSelected = async (file: File) => {
+    setReplaceAudioBanner(null);
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+      setIsPlaying(false);
+    }
+    try {
+      const info = await onReplaceAudio(file);
+      const diff =
+        info.prevDurationSec > 0 && info.durationSec > 0
+          ? Number((info.durationSec - info.prevDurationSec).toFixed(2))
+          : 0;
+      const diffLabel =
+        Math.abs(diff) >= 0.05
+          ? ` · süre farkı: ${diff > 0 ? '+' : ''}${diff.toFixed(2)} sn`
+          : '';
+      setReplaceAudioBanner({
+        kind: 'success',
+        message: `Yeni ses bağlandı: ${info.fileName} (${formatMMSS(info.durationSec)}${diffLabel}) — tüm sahneler, altyazılar, başlıklar ve medyalar korundu.`,
+      });
+    } catch (err) {
+      setReplaceAudioBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Ses dosyası okunamadı.',
+      });
+    }
+  };
+
   return (
     <div className="mx-auto max-w-[1280px] space-y-6 px-4 py-6 sm:px-6">
+      {/* Always-mounted hidden audio replacement input (works even when audio is already attached) */}
+      <input
+        ref={replaceAudioInputRef}
+        type="file"
+        accept=".mp3,.wav,.m4a,.aac,.flac,.ogg,audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleReplaceAudioFileSelected(file);
+          e.target.value = '';
+        }}
+      />
+
       {/* Hidden native audio element — never modifies or re-encodes the user's audio */}
       {audioObjectUrl && (
         <audio
@@ -1314,6 +1481,34 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
             <button
               type="button"
+              disabled={scenes.length === 0}
+              onClick={() => setShowTimeShiftPanel((v) => !v)}
+              title="Belirli bir saniyeden sonraki tüm sahne, bölüm başlığı, altyazı, transkript ve SFX zamanlarını ±sn kaydır"
+              className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 ${
+                showTimeShiftPanel
+                  ? 'border-[#D99B26]/70 bg-[#D99B26]/22 text-[#FDE68A]'
+                  : 'border-amber-400/40 bg-amber-500/12 text-amber-100 hover:bg-amber-500/22'
+              }`}
+            >
+              <span>⏱️ Zaman Kaydır (±sn)</span>
+              {showTimeShiftPanel ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => replaceAudioInputRef.current?.click()}
+              title="Güncellenmiş .mp3 / .wav ses dosyasını mevcut sahnelere, altyazılara, başlıklara ve seçili medyalarına hiç dokunmadan bağla"
+              className="flex items-center gap-1.5 rounded-md border border-indigo-400/45 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition-colors hover:bg-indigo-500/25"
+            >
+              <span>🎵 Sesi Değiştir</span>
+            </button>
+
+            <button
+              type="button"
               disabled={isSavingTimeline || scenes.length === 0}
               onClick={() => void handleSaveTimelineToProject()}
               className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/50 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-45"
@@ -1332,6 +1527,221 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Collapsible Ripple Time Shift (±sn) Panel */}
+        {showTimeShiftPanel && (
+          <div className="space-y-3 rounded-md border border-[#D99B26]/35 bg-[#0B0F17]/90 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <p className="font-semibold text-[#FDE68A]">
+                  ⏱️ Zincirleme Zaman Kaydır (Ripple Time Shift)
+                </p>
+                <p className="text-[11px] text-[#94A3B8]">
+                  Seçilen andan önceki sahnelere dokunmadan, sonraki tüm sahne, bölüm başlığı, seçme altyazı,
+                  transkript ve SFX kayıtlarını boşluksuz/örtüşmesiz kaydırır.
+                </p>
+              </div>
+              {canUndoTimeShift && (
+                <button
+                  type="button"
+                  onClick={handleUndoTimeShiftClick}
+                  title={lastTimeShiftLabel ? `Geri alınacak: ${lastTimeShiftLabel}` : 'Son kaydırmayı geri al'}
+                  className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/25"
+                >
+                  <span>↩️ Son Kaydırmayı Geri Al</span>
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-12 md:items-end">
+              {/* Start Time Input + Playhead Capture */}
+              <div className="space-y-1 md:col-span-5">
+                <label htmlFor="ripple-from-sec" className="block text-[11px] font-medium text-[#CBD5E1]">
+                  Başlangıç Zamanı (mm:ss, hh:mm:ss veya saniye)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="ripple-from-sec"
+                    type="text"
+                    value={timeShiftFromInput}
+                    onChange={(e) => setTimeShiftFromInput(e.target.value)}
+                    placeholder="08:41 veya 521.5"
+                    className="w-32 rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCapturePlayheadForShift}
+                    className="flex items-center gap-1 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                  >
+                    <span>📍 Oynatıcı Zamanını Al ({formatMMSS(playheadSec)})</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Delta Input + Quick Chips */}
+              <div className="space-y-1 md:col-span-4">
+                <label htmlFor="ripple-delta-sec" className="block text-[11px] font-medium text-[#CBD5E1]">
+                  Kaydırma Miktarı (± saniye)
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    id="ripple-delta-sec"
+                    type="text"
+                    value={timeShiftDeltaInput}
+                    onChange={(e) => setTimeShiftDeltaInput(e.target.value)}
+                    placeholder="+1.75 veya -2.0"
+                    className="w-24 rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                  />
+                  {(['+1.75', '+2.0', '-2.0'] as const).map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => setTimeShiftDeltaInput(chip)}
+                      className={`rounded border px-2 py-1 font-mono text-[11px] tabular-nums transition-colors ${
+                        timeShiftDeltaInput.trim() === chip
+                          ? 'border-[#D99B26]/60 bg-[#D99B26]/20 font-semibold text-[#FDE68A]'
+                          : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      {chip} sn
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Apply CTA */}
+              <div className="flex items-center justify-end gap-2 md:col-span-3">
+                <button
+                  type="button"
+                  disabled={
+                    parsedTimeShiftFromSec === null ||
+                    parsedTimeShiftDeltaSec === null ||
+                    Math.abs(parsedTimeShiftDeltaSec) < 0.01 ||
+                    scenes.length === 0
+                  }
+                  onClick={handleApplyTimeShift}
+                  className="w-full rounded-md bg-[#D99B26] px-3.5 py-2 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Kaydırmayı Uygula
+                </button>
+              </div>
+            </div>
+
+            {/* Live Impact Preview */}
+            <div className="rounded border border-white/[0.07] bg-[#131924]/80 px-3 py-2 text-[11px]">
+              {parsedTimeShiftFromSec === null ? (
+                <span className="text-rose-300">
+                  Geçersiz başlangıç zamanı formatı. Örnek: 08:41, 00:08:41 veya 521.5
+                </span>
+              ) : parsedTimeShiftDeltaSec === null || Math.abs(parsedTimeShiftDeltaSec) < 0.01 ? (
+                <span className="text-[#94A3B8]">
+                  Canlı önizleme için sıfırdan farklı bir ± saniye kaydırma değeri girin.
+                </span>
+              ) : timeShiftPreview ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[#CBD5E1]">
+                  <span>
+                    <strong className="font-mono text-[#FDE68A]">
+                      {formatMMSS(parsedTimeShiftFromSec)}
+                    </strong>{' '}
+                    sonrası{' '}
+                    <strong className="font-mono text-[#FDE68A]">
+                      {parsedTimeShiftDeltaSec >= 0 ? '+' : ''}
+                      {parsedTimeShiftDeltaSec.toFixed(2)} sn
+                    </strong>{' '}
+                    → Etkilenecek:{' '}
+                    <span className="font-mono text-[#F1F5F9]">
+                      {timeShiftPreview.affectedCounts.scenes} sahne
+                    </span>
+                    {' · '}
+                    <span className="font-mono text-[#F1F5F9]">
+                      {timeShiftPreview.affectedCounts.chapterTitles} başlık
+                    </span>
+                    {' · '}
+                    <span className="font-mono text-[#F1F5F9]">
+                      {timeShiftPreview.affectedCounts.dialogueSubtitles} seçme altyazı
+                    </span>
+                    {' · '}
+                    <span className="font-mono text-[#F1F5F9]">
+                      {timeShiftPreview.affectedCounts.transcript} transkript
+                    </span>
+                    {' · '}
+                    <span className="font-mono text-[#F1F5F9]">
+                      {timeShiftPreview.affectedCounts.sfxTrack} SFX
+                    </span>
+                  </span>
+                  <span className="font-mono text-[#94A3B8]">
+                    Yeni toplam: {formatMMSS(timeShiftPreview.newTotalDurationSec)}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        )}
+
+        {replaceAudioBanner && (
+          <div
+            className={`flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
+              replaceAudioBanner.kind === 'success'
+                ? 'border-indigo-400/35 bg-indigo-950/25 text-indigo-100'
+                : 'border-rose-500/30 bg-rose-950/25 text-rose-200'
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {replaceAudioBanner.kind === 'success' ? (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-300" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              )}
+              <span>{replaceAudioBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplaceAudioBanner(null)}
+              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {timeShiftBanner && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
+              timeShiftBanner.kind === 'success'
+                ? 'border-emerald-500/35 bg-emerald-950/25 text-emerald-100'
+                : timeShiftBanner.kind === 'warning'
+                  ? 'border-amber-500/30 bg-amber-950/25 text-amber-200'
+                  : 'border-rose-500/30 bg-rose-950/25 text-rose-200'
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {timeShiftBanner.kind === 'success' ? (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{timeShiftBanner.message}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {canUndoTimeShift && (
+                <button
+                  type="button"
+                  onClick={handleUndoTimeShiftClick}
+                  className="rounded border border-amber-400/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25"
+                >
+                  ↩️ Geri Al
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setTimeShiftBanner(null)}
+                className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Auto-Fill / Save Feedback Strips */}
         {aiSyncBanner && (

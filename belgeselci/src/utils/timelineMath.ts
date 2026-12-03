@@ -1,12 +1,15 @@
 import {
   ALL_SCENE_MEDIA_TYPES,
   CameraMotionType,
+  ChapterTitleEntry,
   DEFAULT_STUDIO_FLOW_SETTINGS,
+  DialogueSubtitleEntry,
   EditorialRuleWarning,
   EditorialValidationReport,
   FIXED_DISSOLVE_SEC,
   MIN_SCENE_DURATION_SEC,
   SceneMediaType,
+  SfxEvent,
   StudioFlowSettings,
   TimelineScene,
   TimingPlanEntry,
@@ -593,5 +596,252 @@ export function validateTimelineEditorialRules(
     durationByMediaTypeSec,
     actualRatiosByCount,
     actualRatiosByDuration,
+  };
+}
+
+/**
+ * Parses a human time string into non-negative seconds.
+ * Supports `hh:mm:ss(.ms)`, `mm:ss(.ms)`, and plain numeric seconds (e.g. "08:41", "01:08:41.5", "521.5").
+ */
+export function parseTimeInputToSeconds(input: string): number | null {
+  const raw = String(input ?? '').trim().replace(',', '.');
+  if (!raw) return null;
+
+  const hms = raw.match(/^(\d{1,3}):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$/);
+  if (hms) {
+    const hh = Number(hms[1]);
+    const mm = Number(hms[2]);
+    const ss = Number(hms[3]);
+    if (!Number.isFinite(hh) || !Number.isFinite(mm) || !Number.isFinite(ss) || mm >= 60 || ss >= 60) {
+      return null;
+    }
+    return round2(hh * 3600 + mm * 60 + ss);
+  }
+
+  const ms = raw.match(/^(\d{1,4}):(\d{1,2}(?:\.\d+)?)$/);
+  if (ms) {
+    const mm = Number(ms[1]);
+    const ss = Number(ms[2]);
+    if (!Number.isFinite(mm) || !Number.isFinite(ss) || ss >= 60) {
+      return null;
+    }
+    return round2(mm * 60 + ss);
+  }
+
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const val = Number(raw);
+    if (Number.isFinite(val) && val >= 0) {
+      return round2(val);
+    }
+  }
+
+  return null;
+}
+
+export interface ShiftTimelineFromSecParams {
+  scenes: TimelineScene[];
+  transcript?: TranscriptSegment[];
+  dialogueSubtitles?: DialogueSubtitleEntry[];
+  chapterTitles?: ChapterTitleEntry[];
+  sfxTrack?: SfxEvent[];
+  fromSec: number;
+  deltaSec: number;
+  zoomSpeedPerSec: number;
+  transitionDurationSec?: number;
+}
+
+export interface ShiftTimelineAffectedCounts {
+  scenes: number;
+  transcript: number;
+  dialogueSubtitles: number;
+  chapterTitles: number;
+  sfxTrack: number;
+}
+
+export interface ShiftTimelineFromSecResult {
+  scenes: TimelineScene[];
+  transcript: TranscriptSegment[];
+  dialogueSubtitles: DialogueSubtitleEntry[];
+  chapterTitles: ChapterTitleEntry[];
+  sfxTrack: SfxEvent[];
+  newTotalDurationSec: number;
+  affectedCounts: ShiftTimelineAffectedCounts;
+}
+
+/**
+ * Pure Ripple Time Shift from `fromSec` by `deltaSec` (± seconds):
+ * - Scenes with `endSec <= fromSec` are completely untouched.
+ * - A scene straddling `fromSec` (`startSec < fromSec < endSec`) gets `endSec = Math.max(startSec + 2.0, endSec + deltaSec)`.
+ * - Scenes with `startSec >= fromSec` ripple contiguously by `deltaSec` with zero gaps, zero overlaps,
+ *   minimum 2.0s duration, no negative timestamps, and full `recalculateAllScenes` zoom scale recalculation.
+ * - `chapterTitles`, `dialogueSubtitles`, `transcript`, and `sfxTrack` entries at/after `fromSec` shift by `deltaSec`.
+ */
+export function shiftTimelineFromSec(
+  params: ShiftTimelineFromSecParams
+): ShiftTimelineFromSecResult {
+  const {
+    scenes = [],
+    transcript = [],
+    dialogueSubtitles = [],
+    chapterTitles = [],
+    sfxTrack = [],
+    fromSec,
+    deltaSec,
+    zoomSpeedPerSec,
+    transitionDurationSec = FIXED_DISSOLVE_SEC,
+  } = params;
+
+  const safeFrom = round2(Math.max(0, Number.isFinite(fromSec) ? fromSec : 0));
+  const safeDelta = round2(Number.isFinite(deltaSec) ? deltaSec : 0);
+
+  const affectedCounts: ShiftTimelineAffectedCounts = {
+    scenes: 0,
+    transcript: 0,
+    dialogueSubtitles: 0,
+    chapterTitles: 0,
+    sfxTrack: 0,
+  };
+
+  if (Math.abs(safeDelta) < 0.005) {
+    const unchangedScenes = recalculateAllScenes(
+      scenes.map((sc) => ({ ...sc })),
+      zoomSpeedPerSec,
+      transitionDurationSec
+    );
+    return {
+      scenes: unchangedScenes,
+      transcript: transcript.map((t) => ({ ...t })),
+      dialogueSubtitles: dialogueSubtitles.map((d) => ({ ...d })),
+      chapterTitles: chapterTitles.map((c) => ({ ...c })),
+      sfxTrack: sfxTrack.map((s) => ({ ...s })),
+      newTotalDurationSec:
+        unchangedScenes.length > 0 ? unchangedScenes[unchangedScenes.length - 1].endSec : 0,
+      affectedCounts,
+    };
+  }
+
+  // 1. Ripple-shift scenes with strict zero-gap, zero-overlap, min 2.0s duration & non-negative invariants
+  const shiftedScenesRaw: TimelineScene[] = [];
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const origStart = round2(Math.max(0, sc.startSec));
+    const origEnd = round2(Math.max(origStart + 0.5, sc.endSec));
+
+    if (origEnd <= safeFrom + 1e-6) {
+      // Strictly before cut point -> untouched
+      shiftedScenesRaw.push({
+        ...sc,
+        startSec: i === 0 ? 0 : shiftedScenesRaw[i - 1].endSec,
+        endSec: origEnd,
+      });
+      continue;
+    }
+
+    affectedCounts.scenes += 1;
+    const prevEnd = i === 0 ? 0 : shiftedScenesRaw[i - 1].endSec;
+
+    if (origStart < safeFrom - 1e-6 && origEnd > safeFrom + 1e-6) {
+      // Straddling boundary scene: start stays locked, end shifts with min 2.0s duration
+      const startSec = i === 0 ? 0 : prevEnd;
+      const endSec = round2(Math.max(startSec + MIN_SCENE_DURATION_SEC, origEnd + safeDelta));
+      shiftedScenesRaw.push({
+        ...sc,
+        startSec,
+        endSec,
+      });
+    } else {
+      // Scene starting at or after `fromSec`: anchored contiguously to previous scene's endSec
+      const startSec = i === 0 ? 0 : prevEnd;
+      const targetEnd = round2(Math.max(0, origEnd + safeDelta));
+      const endSec = round2(Math.max(startSec + MIN_SCENE_DURATION_SEC, targetEnd));
+      shiftedScenesRaw.push({
+        ...sc,
+        startSec,
+        endSec,
+      });
+    }
+  }
+
+  const recalculatedScenes = recalculateAllScenes(
+    shiftedScenesRaw,
+    zoomSpeedPerSec,
+    transitionDurationSec
+  );
+
+  // 2. Shift transcript segments >= fromSec
+  const shiftedTranscript: TranscriptSegment[] = transcript.map((seg) => {
+    if (seg.startSec >= safeFrom - 1e-6) {
+      affectedCounts.transcript += 1;
+      const startSec = round2(Math.max(0, seg.startSec + safeDelta));
+      const endSec = round2(Math.max(startSec + 0.05, seg.endSec + safeDelta));
+      return { ...seg, startSec, endSec };
+    }
+    if (seg.endSec > safeFrom + 1e-6) {
+      affectedCounts.transcript += 1;
+      const endSec = round2(Math.max(seg.startSec + 0.05, seg.endSec + safeDelta));
+      return { ...seg, endSec };
+    }
+    return { ...seg };
+  });
+
+  // 3. Shift selective dialogue/scripture subtitles >= fromSec
+  const shiftedDialogues: DialogueSubtitleEntry[] = dialogueSubtitles
+    .map((entry) => {
+      if (entry.startSec >= safeFrom - 1e-6) {
+        affectedCounts.dialogueSubtitles += 1;
+        const startSec = round2(Math.max(0, entry.startSec + safeDelta));
+        const endSec = round2(Math.max(startSec + 0.5, entry.endSec + safeDelta));
+        return { ...entry, startSec, endSec };
+      }
+      if (entry.endSec > safeFrom + 1e-6) {
+        affectedCounts.dialogueSubtitles += 1;
+        const endSec = round2(Math.max(entry.startSec + 0.5, entry.endSec + safeDelta));
+        return { ...entry, endSec };
+      }
+      return { ...entry };
+    })
+    .sort((a, b) => a.startSec - b.startSec);
+
+  // 4. Shift chapter titles >= fromSec
+  const shiftedChapters: ChapterTitleEntry[] = chapterTitles
+    .map((ch) => {
+      if (ch.startSec >= safeFrom - 1e-6) {
+        affectedCounts.chapterTitles += 1;
+        return {
+          ...ch,
+          startSec: round2(Math.max(0, ch.startSec + safeDelta)),
+        };
+      }
+      return { ...ch };
+    })
+    .sort((a, b) => a.startSec - b.startSec);
+
+  // 5. Shift SFX track >= fromSec
+  const shiftedSfx: SfxEvent[] = sfxTrack
+    .map((ev) => {
+      if (ev.atSec >= safeFrom - 1e-6) {
+        affectedCounts.sfxTrack += 1;
+        return {
+          ...ev,
+          atSec: round2(Math.max(0, ev.atSec + safeDelta)),
+        };
+      }
+      return { ...ev };
+    })
+    .sort((a, b) => a.atSec - b.atSec);
+
+  const newTotalDurationSec =
+    recalculatedScenes.length > 0
+      ? recalculatedScenes[recalculatedScenes.length - 1].endSec
+      : 0;
+
+  return {
+    scenes: recalculatedScenes,
+    transcript: shiftedTranscript,
+    dialogueSubtitles: shiftedDialogues,
+    chapterTitles: shiftedChapters,
+    sfxTrack: shiftedSfx,
+    newTotalDurationSec,
+    affectedCounts,
   };
 }
