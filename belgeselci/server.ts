@@ -9309,6 +9309,9 @@ KURALLAR:
   });
 
   app.post('/api/projects/:slug/render-motion', async (req: Request, res: Response) => {
+    // Allow up to 30+ minutes for large batch motion graphic renders
+    req.setTimeout(1_850_000);
+    res.setTimeout(1_850_000);
     try {
       const rawSlug = String(req.params.slug || '').trim();
       if (!isValidProjectSlug(rawSlug)) {
@@ -9365,7 +9368,7 @@ KURALLAR:
         pyArgs.push('--force');
       }
 
-      const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs);
+      const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs, 1_800_000);
       if (pyResult.code !== 0) {
         const errDetail = (pyResult.stderr || pyResult.stdout || 'Bilinmeyen render hatası').trim();
         res.status(500).json({

@@ -341,6 +341,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   } | null>(null);
 
   const [isRenderingAllMotion, setIsRenderingAllMotion] = useState(false);
+  const [motionRenderProgress, setMotionRenderProgress] = useState<{
+    current: number;
+    total: number;
+    sceneTitle: string;
+    completed: number;
+    failed: number;
+  } | null>(null);
   const [renderingMotionSceneId, setRenderingMotionSceneId] = useState<string | null>(null);
   const [motionBanner, setMotionBanner] = useState<{
     kind: 'success' | 'warning' | 'error';
@@ -891,54 +898,185 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     );
   };
 
-  // Faz 3B: Render all missing motion_graphic scenes in one click
+  // Faz 3B: Render missing motion_graphic scenes one-by-one with instant persistence, resume, and live preview updates
   const handleRenderAllMotionGraphics = async () => {
     if (isRenderingAllMotion || renderingMotionSceneId || motionScenesStats.totalMotion === 0) return;
     setIsRenderingAllMotion(true);
+    setMotionRenderProgress(null);
     setMotionBanner(null);
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
       const timelinePayload = buildCurrentTimelinePayload();
-      const res = await renderProjectMotionGraphics(slug, {
-        timeline: timelinePayload,
-        force: false,
+
+      // 1) Persist latest timeline.json once before per-scene render loop
+      await saveProjectTimeline(slug, { timeline: timelinePayload });
+
+      // 2) Quickly sync any already-rendered MP4s on disk via load-timeline so completed scenes are skipped immediately
+      const syncedReadyById = new Map<
+        string,
+        { filename: string; videoClips: Array<{ path: string; durationSec?: number }> }
+      >();
+      const syncedReadyByOrder = new Map<
+        number,
+        { filename: string; videoClips: Array<{ path: string; durationSec?: number }> }
+      >();
+      try {
+        const loaded = await loadProjectTimeline(slug);
+        if (loaded.exists && Array.isArray(loaded.syncedScenes)) {
+          for (const synced of loaded.syncedScenes) {
+            if (
+              synced.mediaType === 'motion_graphic' &&
+              synced.existsOnDisk &&
+              synced.status === 'ready' &&
+              synced.filename &&
+              synced.filename.startsWith('media/')
+            ) {
+              const info = {
+                filename: synced.filename,
+                videoClips:
+                  Array.isArray(synced.videoClips) && synced.videoClips.length > 0
+                    ? synced.videoClips
+                    : [{ path: synced.filename }],
+              };
+              if (synced.id) syncedReadyById.set(String(synced.id), info);
+              syncedReadyByOrder.set(synced.orderNumber, info);
+            }
+          }
+          if (syncedReadyByOrder.size > 0) {
+            onBatchUpdateScenes((prev) =>
+              prev.map((sc) => {
+                if (resolveSceneMediaType(sc) !== 'motion_graphic') return sc;
+                const match = syncedReadyById.get(sc.id) || syncedReadyByOrder.get(sc.orderNumber);
+                if (!match) return sc;
+                if (sc.status === 'ready' && sc.motionSpec?.renderedPath === match.filename) return sc;
+                return {
+                  ...sc,
+                  filename: match.filename,
+                  videoClips: match.videoClips,
+                  motionSpec: {
+                    template: sc.motionSpec?.template || 'highlighter_doc',
+                    ...(sc.motionSpec?.customHtmlPath
+                      ? { customHtmlPath: sc.motionSpec.customHtmlPath }
+                      : {}),
+                    ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
+                    renderedPath: match.filename,
+                  },
+                  status: 'ready',
+                };
+              })
+            );
+            setMediaCacheBust(Date.now());
+          }
+        }
+      } catch {
+        // Non-fatal: render_motion.py also checks >10KB MP4s on disk per scene
+      }
+
+      const allMotionScenes = scenes.filter((sc) => resolveSceneMediaType(sc) === 'motion_graphic');
+      const pendingMotionScenes = allMotionScenes.filter((sc) => {
+        const syncedMatch = syncedReadyById.get(sc.id) || syncedReadyByOrder.get(sc.orderNumber);
+        if (syncedMatch) return false;
+        const alreadyReady = Boolean(
+          sc.status === 'ready' &&
+            sc.motionSpec?.renderedPath &&
+            sc.motionSpec.renderedPath.startsWith('media/')
+        );
+        return !alreadyReady;
       });
 
-      if (res.renderedScenes.length > 0) {
-        const byOrder = new Map(res.renderedScenes.map((r) => [r.orderNumber, r]));
-        const byId = new Map(
-          res.renderedScenes.filter((r) => r.id).map((r) => [String(r.id), r])
-        );
-        onBatchUpdateScenes((prev) =>
-          prev.map((sc) => {
-            const match = byId.get(sc.id) || byOrder.get(sc.orderNumber);
-            if (!match) return sc;
-            return {
-              ...sc,
-              filename: match.renderedPath,
-              videoClips: match.videoClips,
-              motionSpec: {
-                template: sc.motionSpec?.template || match.template,
-                ...(sc.motionSpec?.customHtmlPath
-                  ? { customHtmlPath: sc.motionSpec.customHtmlPath }
-                  : {}),
-                ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
-                renderedPath: match.renderedPath,
-              },
-              status: match.status,
-            };
-          })
-        );
-        setMediaCacheBust(Date.now());
+      const totalMotion = allMotionScenes.length;
+      const alreadyReadyCount = totalMotion - pendingMotionScenes.length;
+
+      if (pendingMotionScenes.length === 0) {
         setMotionBanner({
           kind: 'success',
-          message: `${res.renderedScenes.length} animasyon sahnesi 1080p 30fps olarak hazırlandı ve oynatıcıya bağlandı.`,
+          message: `Tüm animasyon sahneleri (${totalMotion} / ${totalMotion}) zaten hazır ve 16:9 oynatıcıya bağlı.`,
+        });
+        return;
+      }
+
+      let completedCount = alreadyReadyCount;
+      let renderedInRun = 0;
+      const failedItems: Array<{ label: string; error: string }> = [];
+
+      // 3) Render each pending motion_graphic scene sequentially (short HTTP calls, zero 600s timeout risk)
+      for (let i = 0; i < pendingMotionScenes.length; i++) {
+        const scene = pendingMotionScenes[i];
+        const sceneTitle = scene.cleanTitle || `Sahne #${scene.orderNumber}`;
+        setMotionRenderProgress({
+          current: alreadyReadyCount + i + 1,
+          total: totalMotion,
+          sceneTitle,
+          completed: completedCount,
+          failed: failedItems.length,
+        });
+
+        try {
+          const res = await renderProjectMotionGraphics(slug, {
+            sceneId: scene.id,
+            force: false,
+          });
+
+          const match =
+            res.renderedScenes.find(
+              (r) => r.id === scene.id || r.orderNumber === scene.orderNumber
+            ) || res.renderedScenes[0];
+
+          if (!match) {
+            throw new Error('Render çıktı dosyası eşleştirilemedi.');
+          }
+
+          onBatchUpdateScenes((prev) =>
+            prev.map((sc) => {
+              if (sc.id !== scene.id && sc.orderNumber !== scene.orderNumber) return sc;
+              return {
+                ...sc,
+                filename: match.renderedPath,
+                videoClips: match.videoClips,
+                motionSpec: {
+                  template: sc.motionSpec?.template || match.template,
+                  ...(sc.motionSpec?.customHtmlPath
+                    ? { customHtmlPath: sc.motionSpec.customHtmlPath }
+                    : {}),
+                  ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
+                  renderedPath: match.renderedPath,
+                },
+                status: match.status,
+              };
+            })
+          );
+          setMediaCacheBust(Date.now());
+          completedCount += 1;
+          renderedInRun += 1;
+        } catch (sceneErr) {
+          const errMsg =
+            sceneErr instanceof Error ? sceneErr.message : 'Bilinmeyen render hatası';
+          failedItems.push({
+            label: `#${scene.orderNumber} ${sceneTitle}`,
+            error: errMsg,
+          });
+        }
+      }
+
+      if (failedItems.length === 0) {
+        setMotionBanner({
+          kind: 'success',
+          message: `${completedCount} / ${totalMotion} animasyon sahnesi 1080p 30fps olarak hazırlandı ve canlı önizlemeye bağlandı${alreadyReadyCount > 0 ? ` (${alreadyReadyCount} hazır atlandı, ${renderedInRun} işlendi)` : ''}.`,
+        });
+      } else if (renderedInRun > 0 || alreadyReadyCount > 0) {
+        const failedPreview = failedItems
+          .slice(0, 3)
+          .map((f) => f.label)
+          .join(', ');
+        setMotionBanner({
+          kind: 'warning',
+          message: `${completedCount} / ${totalMotion} animasyon hazırlandı, ${failedItems.length} sahne hata verdi (${failedPreview}${failedItems.length > 3 ? '...' : ''}). Tekrar "Tüm Animasyonları Render Et" butonuna basarak yalnızca eksikleri yeniden deneyebilirsiniz.`,
         });
       } else {
         setMotionBanner({
-          kind: 'warning',
-          message: 'Render edilecek animasyon sahnesi bulunamadı.',
+          kind: 'error',
+          message: `Animasyon render başarısız oldu (${failedItems[0]?.label}: ${failedItems[0]?.error || 'Bilinmeyen hata'}).`,
         });
       }
     } catch (err) {
@@ -951,6 +1089,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       });
     } finally {
       setIsRenderingAllMotion(false);
+      setMotionRenderProgress(null);
     }
   };
 
@@ -1424,8 +1563,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             >
               {isRenderingAllMotion ? (
                 <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-300" />
-                  <span>Animasyonlar Render Ediliyor...</span>
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-300" />
+                  <span className="max-w-[320px] truncate">
+                    {motionRenderProgress
+                      ? `🎬 Animasyonlar Render Ediliyor: ${motionRenderProgress.current} / ${motionRenderProgress.total} (${motionRenderProgress.sceneTitle})...`
+                      : '🎬 Animasyonlar Hazırlanıyor...'}
+                  </span>
                 </>
               ) : (
                 <>
@@ -1833,14 +1976,45 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
         {isRenderingAllMotion && (
           <div className="space-y-1.5 rounded-md border border-violet-500/25 bg-violet-950/20 px-3 py-2 text-xs text-violet-200">
-            <div className="flex items-center gap-2">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
-              <span>
-                Deterministik 1080p 30fps Motion Graphic motoru tüm animasyon sahnelerini render ediyor...
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-400" />
+                <span className="truncate font-medium">
+                  {motionRenderProgress
+                    ? `🎬 Animasyonlar Render Ediliyor: ${motionRenderProgress.current} / ${motionRenderProgress.total} (${motionRenderProgress.sceneTitle})...`
+                    : '🎬 Timeline kaydediliyor ve hazır animasyonlar kontrol ediliyor...'}
+                </span>
+              </div>
+              {motionRenderProgress && (
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-violet-300">
+                  {Math.round(
+                    (motionRenderProgress.completed / Math.max(1, motionRenderProgress.total)) * 100
+                  )}
+                  % hazır
+                  {motionRenderProgress.failed > 0 ? ` · ${motionRenderProgress.failed} hata` : ''}
+                </span>
+              )}
             </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-[#0B0F17]">
-              <div className="h-full w-2/3 animate-pulse bg-violet-400" />
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F17]">
+              {motionRenderProgress ? (
+                <div
+                  className="h-full bg-violet-400 transition-all duration-300"
+                  style={{
+                    width: `${Math.max(
+                      4,
+                      Math.min(
+                        100,
+                        Math.round(
+                          (motionRenderProgress.current / Math.max(1, motionRenderProgress.total)) *
+                            100
+                        )
+                      )
+                    )}%`,
+                  }}
+                />
+              ) : (
+                <div className="h-full w-1/3 animate-pulse bg-violet-400" />
+              )}
             </div>
           </div>
         )}
