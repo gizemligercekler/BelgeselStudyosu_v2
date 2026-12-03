@@ -39,9 +39,12 @@ import {
   adjustSceneDurationAdjacentOnly,
   buildTimelineFromTimingPlan,
   cameraMotionToZoomDirection,
+  formatMMSS,
   isStaticSceneMediaType,
   matchImagesToTimingPlan,
   recalculateAllScenes,
+  shiftTimelineFromSec,
+  ShiftTimelineFromSecResult,
   zoomDirectionToCameraMotion,
 } from './utils/timelineMath';
 import {
@@ -342,6 +345,17 @@ export default function App() {
   const [realignRetryNotice, setRealignRetryNotice] = useState<RetryNotice | null>(null);
   const [realignError, setRealignError] = useState<string | null>(null);
   const autoInitSlugAttemptedRef = useRef(false);
+
+  // Single-step Undo snapshot for Ripple Time Shift (±sn)
+  const [lastTimeShiftUndo, setLastTimeShiftUndo] = useState<{
+    scenes: TimelineScene[];
+    transcriptSegments: TranscriptSegment[];
+    selectiveSubtitles: DialogueSubtitleEntry[];
+    chapterTitles: ChapterTitleEntry[];
+    sfxTrack: SfxEvent[];
+    totalAudioDuration: number;
+    summaryLabel: string;
+  } | null>(null);
 
   // Check server health once on mount
   useEffect(() => {
@@ -897,6 +911,80 @@ export default function App() {
     }
   };
 
+  /**
+   * Replaces the audio file directly from Step 2 WITHOUT altering existing scenes,
+   * subtitles, chapter titles, SFX events, or assigned media files.
+   */
+  const handleReplaceAudioPreservingTimeline = async (
+    file: File
+  ): Promise<{ fileName: string; durationSec: number; prevDurationSec: number }> => {
+    const prevDurationSec = totalAudioDuration;
+    const { durationSec, objectUrl } = await readAudioDuration(file);
+    if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+    const cleanDuration = Number(durationSec.toFixed(2));
+    setAudioFile(file);
+    setAudioObjectUrl(objectUrl);
+    setAudioFileName(file.name);
+    if (cleanDuration > 0) {
+      setTotalAudioDuration(cleanDuration);
+    }
+    return {
+      fileName: file.name,
+      durationSec: cleanDuration,
+      prevDurationSec,
+    };
+  };
+
+  const handleShiftTimelineFrom = (
+    fromSec: number,
+    deltaSec: number
+  ): ShiftTimelineFromSecResult => {
+    const sign = deltaSec >= 0 ? '+' : '';
+    const summaryLabel = `${formatMMSS(fromSec)} sonrası ${sign}${deltaSec.toFixed(2)} sn`;
+    setLastTimeShiftUndo({
+      scenes: scenes.map((sc) => ({ ...sc })),
+      transcriptSegments: transcriptSegments.map((t) => ({ ...t })),
+      selectiveSubtitles: selectiveSubtitles.map((d) => ({ ...d })),
+      chapterTitles: chapterTitles.map((c) => ({ ...c })),
+      sfxTrack: sfxTrack.map((s) => ({ ...s })),
+      totalAudioDuration,
+      summaryLabel,
+    });
+
+    const result = shiftTimelineFromSec({
+      scenes,
+      transcript: transcriptSegments,
+      dialogueSubtitles: selectiveSubtitles,
+      chapterTitles,
+      sfxTrack,
+      fromSec,
+      deltaSec,
+      zoomSpeedPerSec,
+      transitionDurationSec: studioFlow.transitionDurationSec,
+    });
+
+    setScenes(result.scenes);
+    setTranscriptSegments(result.transcript);
+    setSelectiveSubtitles(result.dialogueSubtitles);
+    setChapterTitles(result.chapterTitles);
+    setSfxTrack(result.sfxTrack);
+    if (result.newTotalDurationSec > 0) {
+      setTotalAudioDuration(result.newTotalDurationSec);
+    }
+    return result;
+  };
+
+  const handleUndoLastTimelineShift = () => {
+    if (!lastTimeShiftUndo) return;
+    setScenes(lastTimeShiftUndo.scenes);
+    setTranscriptSegments(lastTimeShiftUndo.transcriptSegments);
+    setSelectiveSubtitles(lastTimeShiftUndo.selectiveSubtitles);
+    setChapterTitles(lastTimeShiftUndo.chapterTitles);
+    setSfxTrack(lastTimeShiftUndo.sfxTrack);
+    setTotalAudioDuration(lastTimeShiftUndo.totalAudioDuration);
+    setLastTimeShiftUndo(null);
+  };
+
   const handlePerformReset = () => {
     abortControllerRef.current?.abort();
     clearTranscriptionCache();
@@ -912,6 +1000,7 @@ export default function App() {
     setChapterTitlesFileName('');
     setScenes([]);
     setSfxTrack([]);
+    setLastTimeShiftUndo(null);
     setProjectSlug('');
     autoInitSlugAttemptedRef.current = false;
     setAlignmentModelUsed('');
@@ -1212,11 +1301,14 @@ export default function App() {
             realignRetryNotice={realignRetryNotice}
             realignError={realignError}
             transcriptSegments={transcriptSegments}
+            selectiveSubtitles={selectiveSubtitles}
             activeSubtitleSegments={activeSubtitleSegments}
             scenes={scenes}
             sfxTrack={sfxTrack}
             studioFlow={studioFlow}
             images={images}
+            canUndoTimeShift={Boolean(lastTimeShiftUndo)}
+            lastTimeShiftLabel={lastTimeShiftUndo?.summaryLabel || ''}
             onChangeZoomSpeed={handleChangeZoomSpeed}
             onToggleSubtitles={setBurnSubtitles}
             onToggleChapterTitles={setBurnChapterTitles}
@@ -1230,6 +1322,9 @@ export default function App() {
             onAutoGenerateSfx={handleAutoGenerateSfx}
             onEnsureProjectSlug={handleEnsureProjectSlug}
             onReattachAudio={handleReattachAudio}
+            onReplaceAudio={handleReplaceAudioPreservingTimeline}
+            onShiftTimelineFrom={handleShiftTimelineFrom}
+            onUndoLastTimelineShift={handleUndoLastTimelineShift}
             onReattachImages={handleAddImages}
             onProceedToExport={() => setActiveStep(3)}
           />

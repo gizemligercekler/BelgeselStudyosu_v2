@@ -3208,8 +3208,11 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
 
 export interface ChapterSilenceAnchor {
   segIdx: number;
+  endSegIdx?: number;
   startSec: number;
   gapSec: number;
+  gapAfterSec?: number;
+  detectionRule?: 'opening' | 'gap_before' | 'sandwich';
   text: string;
   isOutro?: boolean;
   outroReason?: string;
@@ -3221,6 +3224,102 @@ export interface ChapterSilenceSnapResult {
   snapped: boolean;
   snappedToSilenceGapSec?: number;
   deltaSec: number;
+}
+
+const CHAPTER_SENTENCE_END_RE = /[.!?…]["'”’)\]]*$/;
+
+/**
+ * Inspects up to `maxSegs` (default 5) / `maxSpanSec` (default 7s) starting at `startArrIdx`
+ * to detect a Double-Silence Sandwich (sentence end `.!?…` immediately followed by `gapAfter >= 0.70s`)
+ * and to merge fragmented short title segments (e.g. "Şölenden" / "ibadete" / "bugünkü dinlerin DNA'sı.").
+ */
+function inspectChapterTitleSpan(
+  segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
+  startArrIdx: number,
+  options?: { maxSegs?: number; maxSpanSec?: number; minGapAfterSec?: number }
+): {
+  endArrIdx: number;
+  mergedText: string;
+  gapAfterSec: number;
+  isSandwich: boolean;
+} {
+  const maxSegs = options?.maxSegs ?? 5;
+  const maxSpanSec = options?.maxSpanSec ?? 7.0;
+  const minGapAfterSec = options?.minGapAfterSec ?? 0.7;
+
+  const first = segments[startArrIdx];
+  const firstStart = Number(first.startSec) || 0;
+  const lastLimit = Math.min(segments.length - 1, startArrIdx + maxSegs - 1);
+
+  const joinSpan = (endIdx: number): string =>
+    segments
+      .slice(startArrIdx, endIdx + 1)
+      .map((s) => String(s.text || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  let firstSentenceEndIdx = -1;
+  let firstShortPauseEndIdx = -1;
+
+  for (let j = startArrIdx; j <= lastLimit; j++) {
+    const seg = segments[j];
+    const segEnd = Number(seg.endSec) || 0;
+    if (j > startArrIdx && segEnd - firstStart > maxSpanSec + 1e-6) {
+      break;
+    }
+
+    const txt = String(seg.text || '').replace(/\s+/g, ' ').trim();
+    const hasSentenceEnd = CHAPTER_SENTENCE_END_RE.test(txt);
+    const gapAfter =
+      j + 1 < segments.length
+        ? Math.max(0, (Number(segments[j + 1].startSec) || 0) - segEnd)
+        : 0;
+
+    if (hasSentenceEnd && firstSentenceEndIdx < 0) {
+      firstSentenceEndIdx = j;
+    }
+    if (gapAfter >= minGapAfterSec - 1e-6 && firstShortPauseEndIdx < 0) {
+      firstShortPauseEndIdx = j;
+    }
+
+    // Rule 2 (Double-Silence Sandwich): sentence end (.!?…) immediately followed by gapAfter >= 0.70s
+    if (hasSentenceEnd && gapAfter >= minGapAfterSec - 1e-6) {
+      return {
+        endArrIdx: j,
+        mergedText: joinSpan(j),
+        gapAfterSec: Number(gapAfter.toFixed(2)),
+        isSandwich: true,
+      };
+    }
+
+    // If a mid-title gap >= 0.70s occurs BEFORE any sentence end, don't cross into the body narration
+    if (j > startArrIdx && gapAfter >= minGapAfterSec - 1e-6) {
+      break;
+    }
+  }
+
+  // Not a sandwich — still merge fragmented short title pieces up to the first sentence end or short pause
+  const mergeEndIdx =
+    firstSentenceEndIdx >= 0
+      ? firstSentenceEndIdx
+      : firstShortPauseEndIdx >= 0
+        ? firstShortPauseEndIdx
+        : startArrIdx;
+
+  const endSegEnd = Number(segments[mergeEndIdx].endSec) || 0;
+  const trailingGap =
+    mergeEndIdx + 1 < segments.length
+      ? Math.max(0, (Number(segments[mergeEndIdx + 1].startSec) || 0) - endSegEnd)
+      : 0;
+
+  return {
+    endArrIdx: mergeEndIdx,
+    mergedText: joinSpan(mergeEndIdx),
+    gapAfterSec: Number(trailingGap.toFixed(2)),
+    isSandwich: false,
+  };
 }
 
 const OUTRO_CTA_RE =
@@ -3279,18 +3378,23 @@ export function detectOutroSilencePoint(
 }
 
 /**
- * Detects definitive chapter silence anchors where consecutive transcript segments have a silence
- * gap `segments[i].startSec - segments[i-1].endSec >= minGapSec` (default 1.35s, capturing ~1.75s
- * TTS chapter pauses while skipping ~0.40s normal sentence pauses). Always includes segment i=0.
- * Marks closing outro pauses (`>= 2.3s` or YouTube CTA phrases in the final 60s / 10%) with `isOutro: true`.
+ * Detects definitive chapter silence anchors using 2 rules + Outro Guard + 20s anti-duplication guard:
+ * - Rule 1: `gapBefore >= minGapSec` (default 1.30s) outside outro.
+ * - Rule 2 (Double-Silence Sandwich): `gapBefore >= 0.85s` outside outro followed within
+ *   <= 5 segments / <= 7s by a sentence terminator (`.!?…`) AND a second silence `gapAfter >= 0.70s`.
+ * - Merges fragmented short title segments up to the second silence / first sentence end.
+ * - Enforces >= 20s minimum spacing between consecutive non-outro chapter anchors.
  */
 export function detectChapterSilenceAnchors(
   segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
-  minGapSec = 1.35,
+  minGapSec = 1.3,
   totalDurationSec?: number
 ): ChapterSilenceAnchor[] {
   if (!Array.isArray(segments) || segments.length === 0) return [];
-  const threshold = Number.isFinite(minGapSec) && minGapSec > 0 ? minGapSec : 1.35;
+  const rule1Threshold = Number.isFinite(minGapSec) && minGapSec > 0 ? minGapSec : 1.3;
+  const SANDWICH_MIN_BEFORE_SEC = 0.85;
+  const SANDWICH_MIN_AFTER_SEC = 0.7;
+  const MIN_CONSECUTIVE_ANCHOR_GAP_SEC = 20.0;
 
   const resolveIdx = (s: { segIdx?: number; idx?: number }, fallback: number): number =>
     typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
@@ -3302,29 +3406,80 @@ export function detectChapterSilenceAnchors(
   const anchors: ChapterSilenceAnchor[] = [];
   const first = segments[0];
   const firstStart = Number(Math.max(0, Number(first.startSec) || 0).toFixed(2));
+  const firstSpan = inspectChapterTitleSpan(segments, 0, {
+    maxSegs: 5,
+    maxSpanSec: 7.0,
+    minGapAfterSec: SANDWICH_MIN_AFTER_SEC,
+  });
+
   anchors.push({
     segIdx: resolveIdx(first, 0),
+    endSegIdx: resolveIdx(segments[firstSpan.endArrIdx], firstSpan.endArrIdx),
     startSec: firstStart,
     gapSec: firstStart,
-    text: String(first.text || '').replace(/\s+/g, ' ').trim(),
+    ...(firstSpan.gapAfterSec > 0 ? { gapAfterSec: firstSpan.gapAfterSec } : {}),
+    detectionRule: 'opening',
+    text: firstSpan.mergedText || String(first.text || '').replace(/\s+/g, ' ').trim(),
     isOutro: false,
   });
+
+  let lastNonOutroStartSec = firstStart;
 
   for (let i = 1; i < segments.length; i++) {
     const prev = segments[i - 1];
     const curr = segments[i];
     const prevEnd = Number(prev.endSec) || 0;
     const currStart = Number(curr.startSec) || 0;
-    const gap = currStart - prevEnd;
-    if (gap >= threshold - 1e-6) {
-      const outroCheck = detectOutroSilencePoint(segments, i, gap, totalDurationSec);
+    const gapBefore = currStart - prevEnd;
+
+    if (gapBefore < SANDWICH_MIN_BEFORE_SEC - 1e-6) continue;
+
+    const outroCheck = detectOutroSilencePoint(segments, i, gapBefore, totalDurationSec);
+    if (outroCheck.isOutro) {
       anchors.push({
         segIdx: resolveIdx(curr, i),
         startSec: Number(Math.max(0, currStart).toFixed(2)),
-        gapSec: Number(gap.toFixed(2)),
+        gapSec: Number(gapBefore.toFixed(2)),
+        detectionRule: gapBefore >= rule1Threshold - 1e-6 ? 'gap_before' : 'sandwich',
         text: String(curr.text || '').replace(/\s+/g, ' ').trim(),
-        ...(outroCheck.isOutro ? { isOutro: true, outroReason: outroCheck.reason } : { isOutro: false }),
+        isOutro: true,
+        outroReason: outroCheck.reason,
       });
+      continue;
+    }
+
+    const span = inspectChapterTitleSpan(segments, i, {
+      maxSegs: 5,
+      maxSpanSec: 7.0,
+      minGapAfterSec: SANDWICH_MIN_AFTER_SEC,
+    });
+
+    const matchesRule1 = gapBefore >= rule1Threshold - 1e-6;
+    const matchesRule2 = span.isSandwich && gapBefore >= SANDWICH_MIN_BEFORE_SEC - 1e-6;
+
+    if (!matchesRule1 && !matchesRule2) continue;
+
+    const safeStart = Number(Math.max(0, currStart).toFixed(2));
+    // Enforce >= 20s minimum guard between consecutive chapter anchors so the same chapter is never added twice
+    if (safeStart - lastNonOutroStartSec < MIN_CONSECUTIVE_ANCHOR_GAP_SEC - 1e-6) {
+      continue;
+    }
+
+    anchors.push({
+      segIdx: resolveIdx(curr, i),
+      endSegIdx: resolveIdx(segments[span.endArrIdx], span.endArrIdx),
+      startSec: safeStart,
+      gapSec: Number(gapBefore.toFixed(2)),
+      ...(span.gapAfterSec > 0 ? { gapAfterSec: span.gapAfterSec } : {}),
+      detectionRule: matchesRule2 && !matchesRule1 ? 'sandwich' : 'gap_before',
+      text: span.mergedText || String(curr.text || '').replace(/\s+/g, ' ').trim(),
+      isOutro: false,
+    });
+
+    lastNonOutroStartSec = safeStart;
+    // Skip past the merged short title segments so inner pauses aren't re-evaluated
+    if (span.endArrIdx > i) {
+      i = span.endArrIdx;
     }
   }
 
@@ -3333,21 +3488,21 @@ export function detectChapterSilenceAnchors(
 
 /**
  * Server-side Silence Magnet (Snap): if a chapter timestamp lies within `±toleranceSec` (default 4.5s)
- * of a non-outro `>= minGapSec` (default 1.35s) silence anchor, locks `startSegIdx` and `startSec`
- * directly to the exact start of the new chapter sentence right after the silence.
+ * of a non-outro chapter silence anchor (Rule 1 >= minGapSec OR Rule 2 Double-Silence Sandwich),
+ * locks `startSegIdx` and `startSec` directly to the exact start of the new chapter heading/sentence.
  */
 export function snapChapterToSilenceAnchor(
   chapterStartSec: number,
   chapterSegIdx: number,
   anchors: ChapterSilenceAnchor[],
   toleranceSec = 4.5,
-  minGapSec = 1.35
+  minGapSec = 1.3
 ): ChapterSilenceSnapResult {
   const safeStart = Number(Math.max(0, Number(chapterStartSec) || 0).toFixed(2));
   const eligible = anchors.filter(
     (a) =>
       !a.isOutro &&
-      a.gapSec >= minGapSec - 1e-6 &&
+      (a.gapSec >= minGapSec - 1e-6 || a.detectionRule === 'sandwich') &&
       Math.abs(a.startSec - safeStart) <= toleranceSec + 1e-6
   );
 
@@ -3428,6 +3583,12 @@ function toTurkishTitleWord(word: string, isFirst: boolean): string {
   // Preserve explicit era abbreviations like M.Ö. / M.S.
   if (/^m\.?\s*[öo]\.?$/i.test(clean)) return 'M.Ö.';
   if (/^m\.?\s*s\.?$/i.test(clean)) return 'M.S.';
+  // Preserve uppercase acronyms with optional Turkish apostrophe suffix (e.g. DNA'sı, ABD'nin, TBMM)
+  const acronymMatch = clean.match(/^([A-ZÇĞİÖŞÜ]{2,})(?:(['’])(.+))?$/);
+  if (acronymMatch) {
+    const [, acr, apos, suffix] = acronymMatch;
+    return suffix ? `${acr}${apos}${suffix.toLocaleLowerCase('tr-TR')}` : acr;
+  }
   const lower = clean.toLocaleLowerCase('tr-TR');
   if (!isFirst && CHAPTER_SMALL_WORDS_TR.has(lower)) {
     return lower;
@@ -3580,12 +3741,14 @@ export function extractChapterTitlesOffline(
   const lastEnd = ordered[ordered.length - 1].endSec;
   const safeTotal = Math.max(Number(options?.totalDurationSec) || 0, lastEnd);
   const safeVisDur = Math.max(3, Math.min(15, Number(options?.defaultDurationSec) || 7));
-  const minSilenceGapSec = options?.minSilenceGapSec ?? 1.35;
+  const minSilenceGapSec = options?.minSilenceGapSec ?? 1.3;
 
   const allAnchors = detectChapterSilenceAnchors(ordered, minSilenceGapSec, safeTotal);
   const skippedOutroAnchors = allAnchors.filter((a) => a.isOutro).length;
   const validAnchors = allAnchors.filter((a) => !a.isOutro);
-  const validSilenceGapCount = validAnchors.filter((a) => a.gapSec >= minSilenceGapSec - 1e-6).length;
+  const validSilenceGapCount = validAnchors.filter(
+    (a) => a.detectionRule === 'gap_before' || a.detectionRule === 'sandwich' || a.gapSec >= minSilenceGapSec - 1e-6
+  ).length;
 
   interface CandidateChapterPoint {
     segArrayIdx: number;
@@ -3601,17 +3764,25 @@ export function extractChapterTitlesOffline(
 
   const points: CandidateChapterPoint[] = validAnchors.map((a) => {
     const arrIdx = segArrayIdxBySegIdx.get(a.segIdx) ?? 0;
+    const endArrIdx =
+      typeof a.endSegIdx === 'number' && segArrayIdxBySegIdx.has(a.endSegIdx)
+        ? Math.max(arrIdx, segArrayIdxBySegIdx.get(a.endSegIdx)!)
+        : arrIdx;
     const lookahead = ordered
-      .slice(arrIdx, Math.min(ordered.length, arrIdx + 2))
+      .slice(arrIdx, Math.min(ordered.length, Math.max(endArrIdx + 1, arrIdx + 2)))
       .map((s) => s.text)
       .join(' ');
+    const isSilenceLocked =
+      a.detectionRule === 'gap_before' ||
+      a.detectionRule === 'sandwich' ||
+      a.gapSec >= minSilenceGapSec - 1e-6;
     return {
       segArrayIdx: arrIdx,
       segIdx: a.segIdx,
       startSec: a.startSec,
       text: a.text,
       lookaheadText: lookahead,
-      ...(a.gapSec >= minSilenceGapSec - 1e-6 ? { snappedToSilenceGapSec: a.gapSec } : {}),
+      ...(isSilenceLocked ? { snappedToSilenceGapSec: a.gapSec } : {}),
     };
   });
 
@@ -3663,10 +3834,9 @@ export function extractChapterTitlesOffline(
     }
     const prev = dedupedPoints[dedupedPoints.length - 1];
     if (prev) {
-      // Explicit opening (segArrayIdx === 0) and genuine >=1.35s silence anchors are deliberate TTS chapter markers;
-      // only deduplicate if closer than 5s. Heuristic (non-silence) transitions require >=25s spacing.
+      // Minimum 20s spacing between consecutive chapter anchors prevents duplicate headings
       const isStrongAnchor = pt.segArrayIdx === 0 || typeof pt.snappedToSilenceGapSec === 'number';
-      const requiredGapSec = isStrongAnchor ? 5 : 25;
+      const requiredGapSec = isStrongAnchor ? 20 : 25;
       if (pt.startSec - prev.startSec < requiredGapSec) {
         if (pt.snappedToSilenceGapSec && !prev.snappedToSilenceGapSec && prev.segArrayIdx > 0) {
           dedupedPoints[dedupedPoints.length - 1] = pt;
@@ -3760,7 +3930,7 @@ export function runMathematicalSyncAudit(params: {
     scenes = [],
     chapterTitles = [],
     totalDurationSec = 0,
-    minSilenceGapSec = 1.35,
+    minSilenceGapSec = 1.3,
     lockToleranceSec = 0.35,
     suggestToleranceSec = 10.0,
   } = params;
@@ -3845,9 +4015,11 @@ export function runMathematicalSyncAudit(params: {
   }
 
   const allAnchors = detectChapterSilenceAnchors(segments, minSilenceGapSec, effectiveTotal);
-  // Exclude closing outro anchors from chapter silence suggestions
+  // Exclude closing outro anchors; include both Rule 1 (>=1.30s) and Rule 2 (Double-Silence Sandwich) anchors
   const gapAnchors = allAnchors.filter(
-    (a) => !a.isOutro && a.gapSec >= minSilenceGapSec - 1e-6
+    (a) =>
+      !a.isOutro &&
+      (a.detectionRule === 'sandwich' || a.gapSec >= minSilenceGapSec - 1e-6)
   );
   const openingAnchor = allAnchors[0];
 
@@ -6557,7 +6729,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
           totalDurationSec: safeDur,
           defaultDurationSec: safeDefaultVisDur,
-          minSilenceGapSec: 1.35,
+          minSilenceGapSec: 1.3,
         });
         res.json({
           chapters: offlineRes.chapters,
@@ -6574,7 +6746,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
           totalDurationSec: safeDur,
           defaultDurationSec: safeDefaultVisDur,
-          minSilenceGapSec: 1.35,
+          minSilenceGapSec: 1.3,
         });
         res.json({
           chapters: offlineRes.chapters,
@@ -6595,12 +6767,14 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
       const minSegIdx = orderedChapterSegs[0].segIdx;
       const maxSegIdx = orderedChapterSegs[orderedChapterSegs.length - 1].segIdx;
 
-      // Detect definitive TTS ~1.75s chapter silence anchors (>= 1.35s gaps + opening segment i=0), with Outro Guard
-      const silenceAnchors = detectChapterSilenceAnchors(orderedChapterSegs, 1.35, safeDur);
+      // Detect definitive chapter silence anchors (Rule 1 >=1.30s + Rule 2 Double-Silence Sandwich + Outro Guard)
+      const silenceAnchors = detectChapterSilenceAnchors(orderedChapterSegs, 1.3, safeDur);
       const outroAnchors = silenceAnchors.filter((a) => a.isOutro);
       const earliestOutroSec =
         outroAnchors.length > 0 ? Math.min(...outroAnchors.map((a) => a.startSec)) : Infinity;
-      const silenceGapAnchors = silenceAnchors.filter((a) => !a.isOutro && a.gapSec >= 1.35);
+      const silenceGapAnchors = silenceAnchors.filter(
+        (a) => !a.isOutro && (a.detectionRule === 'sandwich' || a.gapSec >= 1.3)
+      );
       const silenceBySegIdx = new Map<number, ChapterSilenceAnchor>();
       for (const anchor of silenceGapAnchors) {
         silenceBySegIdx.set(anchor.segIdx, anchor);
@@ -6826,13 +7000,13 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           continue;
         }
 
-        // Server-side Silence Magnet (Snap): lock chapter within ±4.5s of a non-outro >= 1.35s silence gap
+        // Server-side Silence Magnet (Snap): lock chapter within ±4.5s of a non-outro chapter silence anchor
         const snapped = snapChapterToSilenceAnchor(
           anchored.startSec,
           anchored.startSegIdx,
           silenceAnchors,
           4.5,
-          1.35
+          1.3
         );
 
         const eyebrow = String(item?.eyebrow || '')
