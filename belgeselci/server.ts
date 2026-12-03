@@ -1693,12 +1693,90 @@ interface GeminiFailoverCallParams {
   config?: Parameters<GoogleGenAI['models']['generateContent']>[0]['config'];
   label?: string;
   retryWaitRangeMs?: [number, number];
+  prioritizeFirstKey?: boolean;
+}
+
+const GEMINI_KEY_COOLDOWN_MS = 60_000; // 60s temporary cooldown when a key hits 429
+const geminiKeyCooldownUntil = new Map<string, number>();
+let geminiKeyRoundRobinCursor = 0;
+
+export function markGeminiKeyCooldown(apiKey: string, durationMs = GEMINI_KEY_COOLDOWN_MS): void {
+  if (!apiKey) return;
+  geminiKeyCooldownUntil.set(apiKey, Date.now() + Math.max(1000, durationMs));
+}
+
+export function isGeminiKeyOnCooldown(apiKey: string, now = Date.now()): boolean {
+  const until = geminiKeyCooldownUntil.get(apiKey);
+  if (!until) return false;
+  if (now >= until) {
+    geminiKeyCooldownUntil.delete(apiKey);
+    return false;
+  }
+  return true;
+}
+
+export function resetGeminiKeyPoolStateForTests(): void {
+  geminiKeyCooldownUntil.clear();
+  geminiKeyRoundRobinCursor = 0;
 }
 
 /**
- * Executes a Gemini `generateContent` request with automatic multi-key rotation and model failover:
- * - On `503 UNAVAILABLE` / `429 RESOURCE_EXHAUSTED` (or transient 502/504), rotates to the next
- *   active API key in `keyPool` with a 3-6 second paced delay before retrying.
+ * Orders the key pool using round-robin cursor while deprioritizing keys currently on 60s cooldown.
+ * Ready (non-cooling) keys are always tried first so a 429 key rests for 60s without blocking calls.
+ */
+export function buildRoundRobinKeyOrder(
+  keyPool: string[],
+  prioritizeFirstKey = false,
+  now = Date.now()
+): Array<{ apiKey: string; origIdx: number; onCooldown: boolean; cooldownRemainingMs: number }> {
+  const len = keyPool.length;
+  if (len === 0) return [];
+
+  const startOffset = len > 0 ? geminiKeyRoundRobinCursor % len : 0;
+  const rawOrder: number[] = [];
+
+  if (prioritizeFirstKey) {
+    rawOrder.push(0);
+    const restCount = len - 1;
+    if (restCount > 0) {
+      const restStart = geminiKeyRoundRobinCursor % restCount;
+      for (let i = 0; i < restCount; i++) {
+        rawOrder.push(1 + ((restStart + i) % restCount));
+      }
+    }
+  } else {
+    for (let i = 0; i < len; i++) {
+      rawOrder.push((startOffset + i) % len);
+    }
+  }
+
+  const ready: Array<{ apiKey: string; origIdx: number; onCooldown: boolean; cooldownRemainingMs: number }> = [];
+  const cooling: Array<{ apiKey: string; origIdx: number; onCooldown: boolean; cooldownRemainingMs: number }> = [];
+
+  for (const origIdx of rawOrder) {
+    const apiKey = keyPool[origIdx];
+    const until = geminiKeyCooldownUntil.get(apiKey) || 0;
+    const rem = Math.max(0, until - now);
+    if (rem > 0) {
+      cooling.push({ apiKey, origIdx, onCooldown: true, cooldownRemainingMs: rem });
+    } else {
+      if (until > 0) geminiKeyCooldownUntil.delete(apiKey);
+      ready.push({ apiKey, origIdx, onCooldown: false, cooldownRemainingMs: 0 });
+    }
+  }
+
+  // Sort cooling keys by soonest expiry in case every key is currently cooling down
+  cooling.sort((a, b) => a.cooldownRemainingMs - b.cooldownRemainingMs);
+  return [...ready, ...cooling];
+}
+
+/**
+ * Executes a Gemini `generateContent` request with smart round-robin multi-key rotation,
+ * 60-second per-key 429 cooldown, and automatic model failover:
+ * - On `429 RESOURCE_EXHAUSTED`, places the key on 60s cooldown and IMMEDIATELY switches
+ *   to the next available (non-cooling) key without sleeping.
+ * - On `503 UNAVAILABLE` (or transient 502/504), rotates to the next available key with
+ *   brief pacing.
  * - If all keys remain overloaded/rate-limited on the current model, automatically falls back
  *   through the model chain: `gemini-4-hydrogen` -> `gemini-3.1-flash-lite` -> `gemini-3.8-flash`.
  */
@@ -1716,7 +1794,8 @@ async function generateContentWithKeyAndModelFailover(
     contents,
     config,
     label = 'gemini',
-    retryWaitRangeMs = [3000, 6000],
+    retryWaitRangeMs = [2500, 5000],
+    prioritizeFirstKey = false,
   } = params;
 
   if (!Array.isArray(keyPool) || keyPool.length === 0) {
@@ -1734,13 +1813,20 @@ async function generateContentWithKeyAndModelFailover(
 
   for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
     const currentModel = modelChain[mIdx];
-    const maxKeyTries = keyPool.length === 1 ? 2 : keyPool.length;
+    const orderedKeys = buildRoundRobinKeyOrder(keyPool, prioritizeFirstKey);
+    // Prefer only ready keys when at least one ready key exists; otherwise try up to 2 cooling keys
+    const readyKeys = orderedKeys.filter((k) => !k.onCooldown && !invalidKeyIndices.has(k.origIdx));
+    const keysToTry =
+      readyKeys.length > 0
+        ? readyKeys
+        : orderedKeys.filter((k) => !invalidKeyIndices.has(k.origIdx)).slice(0, Math.min(2, orderedKeys.length));
 
-    for (let kStep = 0; kStep < maxKeyTries; kStep++) {
-      const keyIdx = kStep % keyPool.length;
+    for (let kStep = 0; kStep < keysToTry.length; kStep++) {
+      const entry = keysToTry[kStep];
+      const keyIdx = entry.origIdx;
+      const apiKey = entry.apiKey;
       if (invalidKeyIndices.has(keyIdx)) continue;
 
-      const apiKey = keyPool[keyIdx];
       attempts += 1;
 
       try {
@@ -1750,6 +1836,8 @@ async function generateContentWithKeyAndModelFailover(
           contents,
           ...(config ? { config } : {}),
         });
+        // Advance round-robin cursor so subsequent calls spread load across all active keys
+        geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
         return {
           response,
           modelUsed: currentModel,
@@ -1780,26 +1868,46 @@ async function generateContentWithKeyAndModelFailover(
           break;
         }
 
-        const isBusyOrQuota =
+        const isRateLimit429 =
+          parsed.upstreamStatus === 429 || parsed.code === 'RESOURCE_EXHAUSTED';
+        const isTransientBusy =
           parsed.upstreamStatus === 503 ||
-          parsed.upstreamStatus === 429 ||
           parsed.upstreamStatus === 502 ||
           parsed.upstreamStatus === 504 ||
-          parsed.code === 'UNAVAILABLE' ||
-          parsed.code === 'RESOURCE_EXHAUSTED';
+          parsed.code === 'UNAVAILABLE';
 
-        if (!isBusyOrQuota) {
+        if (!isRateLimit429 && !isTransientBusy) {
           throw err;
         }
 
-        const hasAnotherKeyTry = kStep + 1 < maxKeyTries;
+        const hasAnotherKeyTry = kStep + 1 < keysToTry.length;
         const hasAnotherModel = mIdx + 1 < modelChain.length;
 
+        if (isRateLimit429) {
+          markGeminiKeyCooldown(apiKey, GEMINI_KEY_COOLDOWN_MS);
+          geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
+          if (hasAnotherKeyTry) {
+            console.warn(
+              `[${label}] ${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} 429 (60 sn soğumaya alındı) — beklemeden sıradaki uygun anahtara geçiliyor.`
+            );
+            continue;
+          }
+          if (hasAnotherModel) {
+            const nextModel = modelChain[mIdx + 1];
+            console.warn(
+              `[${label}] ${currentModel} tüm uygun anahtarlarda 429; yedek model '${nextModel}' ile devam ediliyor.`
+            );
+            await sleepMs(1000);
+          }
+          continue;
+        }
+
+        // 503 UNAVAILABLE / 502 / 504
         if (hasAnotherKeyTry) {
           const waitSpan = maxWaitMs - minWaitMs;
           const pacedWaitMs = Math.min(
             maxWaitMs,
-            minWaitMs + Math.round((waitSpan * Math.min(kStep + 1, 4)) / 4)
+            minWaitMs + Math.round((waitSpan * Math.min(kStep + 1, 3)) / 3)
           );
           console.warn(
             `[${label}] ${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} yoğun (${parsed.upstreamStatus} ${parsed.code || ''}). ${(pacedWaitMs / 1000).toFixed(1)} sn bekleyip sıradaki anahtar deneniyor...`
@@ -3095,7 +3203,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
 }
 
 // ---------------------------------------------------------------------------
-// 1.75s TTS Chapter Silence Anchor Detection & Magnetic Snap
+// 1.75s TTS Chapter Silence Anchor Detection, Outro Guard & Magnetic Snap
 // ---------------------------------------------------------------------------
 
 export interface ChapterSilenceAnchor {
@@ -3103,6 +3211,8 @@ export interface ChapterSilenceAnchor {
   startSec: number;
   gapSec: number;
   text: string;
+  isOutro?: boolean;
+  outroReason?: string;
 }
 
 export interface ChapterSilenceSnapResult {
@@ -3113,14 +3223,71 @@ export interface ChapterSilenceSnapResult {
   deltaSec: number;
 }
 
+const OUTRO_CTA_RE =
+  /(?:abone\s+ol|kanala\s+üye|kanalımıza\s+(?:abone|üye|katıl)|beğen(?:meyi|diyseniz|in|irseniz|ip)?|bildirim(?:leri)?|zili(?:\s+aç|\s+tıkla)?|yorum(?:larda|lara|larınızı|da|\s+yap|\s+bırak|\s+yaz)?|katıl(?:\s+buton|\s+düğme|arak)?|süper\s+teşekkür|sonraki\s+video|sonraki\s+bölüm|görüşmek\s+üzere|izlediğiniz\s+için|dinlediğiniz\s+için)/iu;
+
+/**
+ * Checks whether a post-silence segment near the end of the documentary is a YouTube outro/CTA:
+ * Within the final 60 seconds (or final 10% for long documentaries):
+ * - silence gap >= 2.3s AND/OR
+ * - any YouTube closing/CTA phrase in the next 2–3 segments.
+ */
+export function detectOutroSilencePoint(
+  segments: Array<{ startSec: number; endSec: number; text: string }>,
+  segIndex: number,
+  gapSec: number,
+  totalDurationSec?: number
+): { isOutro: boolean; reason?: string } {
+  if (segIndex <= 0 || segIndex >= segments.length) return { isOutro: false };
+  const lastEnd = segments.reduce((m, s) => Math.max(m, Number(s.endSec) || 0), 0);
+  const safeTotal = Math.max(Number(totalDurationSec) || 0, lastEnd);
+  if (safeTotal <= 0) return { isOutro: false };
+
+  const currStart = Math.max(0, Number(segments[segIndex].startSec) || 0);
+  const remainingSec = Math.max(0, safeTotal - currStart);
+  const tailWindowSec =
+    safeTotal >= 120
+      ? Math.max(60, safeTotal * 0.1)
+      : Math.min(60, Math.max(15, safeTotal * 0.35));
+
+  const lookaheadText = segments
+    .slice(segIndex, Math.min(segments.length, segIndex + 3))
+    .map((s) => String(s.text || ''))
+    .join(' ');
+  const hasOutroCta = OUTRO_CTA_RE.test(lookaheadText);
+
+  const inTailZone = remainingSec <= tailWindowSec + 0.01;
+  const inBroadCtaTail = remainingSec <= Math.max(60, safeTotal * 0.12) + 0.01;
+
+  if (inTailZone && gapSec >= 2.3) {
+    return {
+      isOutro: true,
+      reason: hasOutroCta
+        ? `Son bölümde ${gapSec.toFixed(2)} sn sessizlik + YouTube kapanış/CTA ifadesi`
+        : `Videonun son ${Math.round(remainingSec)} saniyesinde >= 2.3 sn kapanış sessizliği (${gapSec.toFixed(2)} sn)`,
+    };
+  }
+
+  if (inBroadCtaTail && hasOutroCta) {
+    return {
+      isOutro: true,
+      reason: 'Videonun son kısmında YouTube kapanış/CTA ifadesi tespit edildi',
+    };
+  }
+
+  return { isOutro: false };
+}
+
 /**
  * Detects definitive chapter silence anchors where consecutive transcript segments have a silence
  * gap `segments[i].startSec - segments[i-1].endSec >= minGapSec` (default 1.35s, capturing ~1.75s
  * TTS chapter pauses while skipping ~0.40s normal sentence pauses). Always includes segment i=0.
+ * Marks closing outro pauses (`>= 2.3s` or YouTube CTA phrases in the final 60s / 10%) with `isOutro: true`.
  */
 export function detectChapterSilenceAnchors(
   segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
-  minGapSec = 1.35
+  minGapSec = 1.35,
+  totalDurationSec?: number
 ): ChapterSilenceAnchor[] {
   if (!Array.isArray(segments) || segments.length === 0) return [];
   const threshold = Number.isFinite(minGapSec) && minGapSec > 0 ? minGapSec : 1.35;
@@ -3140,6 +3307,7 @@ export function detectChapterSilenceAnchors(
     startSec: firstStart,
     gapSec: firstStart,
     text: String(first.text || '').replace(/\s+/g, ' ').trim(),
+    isOutro: false,
   });
 
   for (let i = 1; i < segments.length; i++) {
@@ -3149,11 +3317,13 @@ export function detectChapterSilenceAnchors(
     const currStart = Number(curr.startSec) || 0;
     const gap = currStart - prevEnd;
     if (gap >= threshold - 1e-6) {
+      const outroCheck = detectOutroSilencePoint(segments, i, gap, totalDurationSec);
       anchors.push({
         segIdx: resolveIdx(curr, i),
         startSec: Number(Math.max(0, currStart).toFixed(2)),
         gapSec: Number(gap.toFixed(2)),
         text: String(curr.text || '').replace(/\s+/g, ' ').trim(),
+        ...(outroCheck.isOutro ? { isOutro: true, outroReason: outroCheck.reason } : { isOutro: false }),
       });
     }
   }
@@ -3163,8 +3333,8 @@ export function detectChapterSilenceAnchors(
 
 /**
  * Server-side Silence Magnet (Snap): if a chapter timestamp lies within `±toleranceSec` (default 4.5s)
- * of a `>= minGapSec` (default 1.35s) silence anchor, locks `startSegIdx` and `startSec` directly to
- * the exact start of the new chapter sentence right after the silence.
+ * of a non-outro `>= minGapSec` (default 1.35s) silence anchor, locks `startSegIdx` and `startSec`
+ * directly to the exact start of the new chapter sentence right after the silence.
  */
 export function snapChapterToSilenceAnchor(
   chapterStartSec: number,
@@ -3175,7 +3345,10 @@ export function snapChapterToSilenceAnchor(
 ): ChapterSilenceSnapResult {
   const safeStart = Number(Math.max(0, Number(chapterStartSec) || 0).toFixed(2));
   const eligible = anchors.filter(
-    (a) => a.gapSec >= minGapSec - 1e-6 && Math.abs(a.startSec - safeStart) <= toleranceSec + 1e-6
+    (a) =>
+      !a.isOutro &&
+      a.gapSec >= minGapSec - 1e-6 &&
+      Math.abs(a.startSec - safeStart) <= toleranceSec + 1e-6
   );
 
   if (eligible.length === 0) {
@@ -3204,7 +3377,331 @@ export function snapChapterToSilenceAnchor(
 }
 
 // ---------------------------------------------------------------------------
-// Layer 1 Mathematical Sync & Drift Audit (0 API)
+// 0-AI Traditional Chapter Title Engine (Silence Anchors + Outro Guard)
+// ---------------------------------------------------------------------------
+
+export interface OfflineChapterTitleEntry {
+  startSec: number;
+  startSegIdx: number;
+  durationSec: number;
+  eyebrow: string;
+  title: string;
+  snappedToSilenceGapSec?: number;
+}
+
+const CHAPTER_LEADING_FILLER_RE =
+  /^(?:(?:birinci|ikinci|üçüncü|dördüncü|beşinci|altıncı|yedinci|sekizinci|dokuzuncu|onuncu|\d+\.?)\s+(?:bölüm|kısım|olarak)\s*[:\-–—,]?\s*|(?:bölüm|kısım)\s+\d+\s*[:\-–—,]?\s*|(?:şimdi\s+ise|şimdi\s+gelin|şimdi\s+gelelim|tam\s+bu\s+noktada|işte\s+tam\s+bu|işte\s+bu\s+yüzden|işte\s+bu\s+noktada|öte\s+yandan|bunun\s+yanında|diğer\s+yandan|daha\s+sonra|bunun\s+üzerine|bu\s+bölümde|bu\s+kısımda|peki\s+ama|peki\s+ya|gelin\s+şimdi|gelelim|şimdi|peki|işte|aslında|ancak|fakat|ama|lakin|ve|veya|ayrıca|böylece|dolayısıyla|nitekim|çünkü|zira|tabii|elbette|bakın|bakalım|burada|artık|derken|sonra|hadi|evet|hayır)\s*[,:\-–—]?\s*)+/iu;
+
+const CHAPTER_SMALL_WORDS_TR = new Set(['ve', 'ile', 'veya', 'ya', 'da', 'de', 'ki', 'için', 'gibi']);
+const CHAPTER_TRAILING_DANGLING_TR = new Set([
+  've',
+  'ile',
+  'veya',
+  'ya',
+  'da',
+  'de',
+  'ki',
+  'için',
+  'gibi',
+  'ama',
+  'fakat',
+  'ancak',
+  'bir',
+  'bu',
+  'şu',
+  'o',
+  'ise',
+  'diye',
+  'kadar',
+  'göre',
+  'üzere',
+  'olan',
+  'olarak',
+]);
+
+const LONG_BLOCK_TRANSITION_RE =
+  /^(?:şimdi|peki(?:\s+ama|\s+ya)?|ikinci\s+olarak|üçüncü\s+olarak|dördüncü\s+olarak|bölüm\s+\d+|gelelim|yıllar\s+sonra|yüzyıllar\s+sonra|aradan\s+(?:yıllar|zaman|asırlar)\s+geç|ancak\s+(?:asıl|gerçek|burada)|fakat\s+(?:asıl|işte)|işte\s+(?:tam\s+bu|o\s+an|burada)|öte\s+yandan|bir\s+diğer\s+(?:önemli|büyük)|bu\s+noktada|artık\s+yeni)\b/iu;
+
+function toTurkishTitleWord(word: string, isFirst: boolean): string {
+  const clean = word.trim();
+  if (!clean) return '';
+  // Preserve explicit era abbreviations like M.Ö. / M.S.
+  if (/^m\.?\s*[öo]\.?$/i.test(clean)) return 'M.Ö.';
+  if (/^m\.?\s*s\.?$/i.test(clean)) return 'M.S.';
+  const lower = clean.toLocaleLowerCase('tr-TR');
+  if (!isFirst && CHAPTER_SMALL_WORDS_TR.has(lower)) {
+    return lower;
+  }
+  return lower.charAt(0).toLocaleUpperCase('tr-TR') + lower.slice(1);
+}
+
+function deriveTurkishChapterTitle(rawText: string, fallbackNum: number): string {
+  const normalized = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return `Bölüm ${fallbackNum}`;
+
+  // Protect Turkish abbreviations (M.Ö., M.S., Hz., Dr., Prof., yy., vb.) from sentence/punctuation splitting
+  const protectAbbr = (s: string) =>
+    s
+      .replace(/\bM\.\s*Ö\./gi, 'M__O__')
+      .replace(/\bM\.\s*S\./gi, 'M__S__')
+      .replace(/\bHz\./gi, 'Hz__')
+      .replace(/\bDr\./gi, 'Dr__')
+      .replace(/\bProf\./gi, 'Prof__')
+      .replace(/\byy\./gi, 'yy__');
+  const restoreAbbr = (s: string) =>
+    s
+      .replace(/M__O__/g, 'M.Ö.')
+      .replace(/M__S__/g, 'M.S.')
+      .replace(/Hz__/g, 'Hz.')
+      .replace(/Dr__/g, 'Dr.')
+      .replace(/Prof__/g, 'Prof.')
+      .replace(/yy__/g, 'yy.');
+
+  const protectedText = protectAbbr(normalized);
+
+  // Prefer the first sentence; if a short label precedes a colon (e.g. "İkinci bölüm: Babil kuşatması başlıyor."), use the part after the colon.
+  const firstSentence = protectedText.split(/(?<=[.!?…])\s+/)[0] || protectedText;
+  let candidate = firstSentence;
+  const colonIdx = candidate.indexOf(':');
+  if (colonIdx > 0 && colonIdx <= 28 && candidate.length - colonIdx > 8) {
+    candidate = candidate.slice(colonIdx + 1).trim();
+  }
+
+  candidate = candidate
+    .replace(/^["“”'«»\-–—•\s]+/, '')
+    .replace(CHAPTER_LEADING_FILLER_RE, '')
+    .replace(/^["“”'«»\-–—•,;:.\s]+/, '')
+    .replace(/[.!?…,"“”'«»;:]+$/g, '')
+    .trim();
+
+  let words = candidate
+    .split(/\s+/)
+    .map((w) => restoreAbbr(w).replace(/^[,;:"“”'«»()]+|[,;:"“”'«»()!?…]+$/g, '').replace(/\.$/, (m, _off, full) => (/^(?:M\.Ö|M\.S|Hz|Dr|Prof|yy)$/i.test(String(full).slice(0, -1)) ? m : '')))
+    .filter((w) => w.length > 0);
+
+  // If stripping fillers left fewer than 3 words, borrow from the full normalized text
+  if (words.length < 3) {
+    const fallbackClean = protectedText
+      .replace(CHAPTER_LEADING_FILLER_RE, '')
+      .replace(/[.!?…,"“”'«»;:]+/g, ' ')
+      .trim();
+    const extraWords = fallbackClean
+      .split(/\s+/)
+      .map((w) => restoreAbbr(w).replace(/^[,;:"“”'«»()]+|[,;:"“”'«»()!?…]+$/g, ''))
+      .filter((w) => w.length > 0);
+    if (extraWords.length > words.length) {
+      words = extraWords;
+    }
+  }
+
+  // Keep 3-6 concise words (and cap character length ~44 chars)
+  const chosen: string[] = [];
+  let charCount = 0;
+  for (const w of words) {
+    if (chosen.length >= 6) break;
+    if (chosen.length >= 3 && charCount + w.length + 1 > 42) break;
+    chosen.push(w);
+    charCount += w.length + (chosen.length > 1 ? 1 : 0);
+  }
+
+  while (
+    chosen.length > 3 &&
+    CHAPTER_TRAILING_DANGLING_TR.has(chosen[chosen.length - 1].toLocaleLowerCase('tr-TR'))
+  ) {
+    chosen.pop();
+  }
+
+  if (chosen.length === 0) return `Bölüm ${fallbackNum}`;
+  return chosen.map((w, idx) => toTurkishTitleWord(w, idx === 0)).join(' ');
+}
+
+function deriveTurkishChapterEyebrow(text: string, chapterNum: number): string {
+  const src = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!src) return `BÖLÜM ${chapterNum}`;
+
+  // M.Ö. / M.S. + year (e.g. "M.Ö. 9600", "MÖ 586", "M.S. 610")
+  const eraYearMatch = src.match(/\b(m\.?\s*[öo]\.?|m\.?\s*s\.?)\s*(\d{1,4})\b/i);
+  if (eraYearMatch) {
+    const tag = /[öo]/i.test(eraYearMatch[1]) ? 'M.Ö.' : 'M.S.';
+    return `${tag} ${eraYearMatch[2]}`;
+  }
+
+  // Century (e.g. "M.Ö. 6. yüzyıl", "7. yüzyıl", "15. yy")
+  const centMatch = src.match(/\b(?:(m\.?\s*[öo]\.?|m\.?\s*s\.?)\s*)?(\d{1,2})\.\s*(?:yüzyıl|yy)\b/i);
+  if (centMatch) {
+    const prefix = centMatch[1] ? (/[öo]/i.test(centMatch[1]) ? 'M.Ö. ' : 'M.S. ') : '';
+    return `${prefix}${centMatch[2]}. YÜZYIL`;
+  }
+
+  // Explicit historical 4-digit year (1000..2099)
+  const yearMatch = src.match(/\b(1\d{3}|20\d{2})\b/);
+  if (yearMatch) {
+    return yearMatch[1];
+  }
+
+  return `BÖLÜM ${chapterNum}`;
+}
+
+/**
+ * 0-AI Traditional Documentary Chapter Title Extractor (~0.01s, zero quota):
+ * - Uses all non-outro >= 1.35s TTS silence anchors (plus opening i=0).
+ * - Never includes closing YouTube outro pauses (>= 2.3s or CTA phrases near video end).
+ * - Splits overly long (> 6 min) gapless blocks using strong Turkish transition openers.
+ * - Derives clean 3–6 word Turkish Title-Case headings + date/era eyebrows.
+ */
+export function extractChapterTitlesOffline(
+  segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
+  options?: {
+    totalDurationSec?: number;
+    defaultDurationSec?: number;
+    minSilenceGapSec?: number;
+  }
+): {
+  chapters: OfflineChapterTitleEntry[];
+  detectedSilenceAnchors: number;
+  skippedOutroAnchors: number;
+} {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return { chapters: [], detectedSilenceAnchors: 0, skippedOutroAnchors: 0 };
+  }
+
+  const ordered: IndexedSegmentAnchor[] = segments.map((s, i) => ({
+    segIdx:
+      typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
+        ? Math.floor(s.segIdx)
+        : typeof s.idx === 'number' && Number.isFinite(s.idx)
+          ? Math.floor(s.idx)
+          : i,
+    startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+    endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+    text: String(s.text || '').replace(/\s+/g, ' ').trim(),
+  }));
+
+  const lastEnd = ordered[ordered.length - 1].endSec;
+  const safeTotal = Math.max(Number(options?.totalDurationSec) || 0, lastEnd);
+  const safeVisDur = Math.max(3, Math.min(15, Number(options?.defaultDurationSec) || 7));
+  const minSilenceGapSec = options?.minSilenceGapSec ?? 1.35;
+
+  const allAnchors = detectChapterSilenceAnchors(ordered, minSilenceGapSec, safeTotal);
+  const skippedOutroAnchors = allAnchors.filter((a) => a.isOutro).length;
+  const validAnchors = allAnchors.filter((a) => !a.isOutro);
+  const validSilenceGapCount = validAnchors.filter((a) => a.gapSec >= minSilenceGapSec - 1e-6).length;
+
+  interface CandidateChapterPoint {
+    segArrayIdx: number;
+    segIdx: number;
+    startSec: number;
+    text: string;
+    lookaheadText: string;
+    snappedToSilenceGapSec?: number;
+  }
+
+  const segArrayIdxBySegIdx = new Map<number, number>();
+  ordered.forEach((s, idx) => segArrayIdxBySegIdx.set(s.segIdx, idx));
+
+  const points: CandidateChapterPoint[] = validAnchors.map((a) => {
+    const arrIdx = segArrayIdxBySegIdx.get(a.segIdx) ?? 0;
+    const lookahead = ordered
+      .slice(arrIdx, Math.min(ordered.length, arrIdx + 2))
+      .map((s) => s.text)
+      .join(' ');
+    return {
+      segArrayIdx: arrIdx,
+      segIdx: a.segIdx,
+      startSec: a.startSec,
+      text: a.text,
+      lookaheadText: lookahead,
+      ...(a.gapSec >= minSilenceGapSec - 1e-6 ? { snappedToSilenceGapSec: a.gapSec } : {}),
+    };
+  });
+
+  // Fallback for very long (> 6 min = 360s) gapless blocks: insert strong Turkish transition openers
+  const LONG_BLOCK_THRESHOLD_SEC = 360;
+  const extraPoints: CandidateChapterPoint[] = [];
+  const boundaries = [...points.map((p) => p.startSec), safeTotal];
+  const outroTailSec = safeTotal >= 120 ? Math.max(60, safeTotal * 0.1) : Math.min(60, safeTotal * 0.35);
+
+  for (let b = 0; b < boundaries.length - 1; b++) {
+    const blockStart = boundaries[b];
+    const blockEnd = boundaries[b + 1];
+    if (blockEnd - blockStart <= LONG_BLOCK_THRESHOLD_SEC) continue;
+
+    let lastPickedSec = blockStart;
+    for (let i = 1; i < ordered.length; i++) {
+      const seg = ordered[i];
+      if (seg.startSec < lastPickedSec + 150) continue;
+      if (seg.startSec > blockEnd - 90) break;
+      if (safeTotal - seg.startSec <= outroTailSec) break;
+      if (!seg.text) continue;
+      if (OUTRO_CTA_RE.test(seg.text)) continue;
+
+      if (LONG_BLOCK_TRANSITION_RE.test(seg.text)) {
+        const lookahead = ordered
+          .slice(i, Math.min(ordered.length, i + 2))
+          .map((s) => s.text)
+          .join(' ');
+        if (OUTRO_CTA_RE.test(lookahead)) continue;
+        extraPoints.push({
+          segArrayIdx: i,
+          segIdx: seg.segIdx,
+          startSec: seg.startSec,
+          text: seg.text,
+          lookaheadText: lookahead,
+        });
+        lastPickedSec = seg.startSec;
+      }
+    }
+  }
+
+  const combined = [...points, ...extraPoints].sort((a, b) => a.startSec - b.startSec);
+
+  const dedupedPoints: CandidateChapterPoint[] = [];
+  for (const pt of combined) {
+    // Double-check outro CTA protection on every non-opening candidate
+    if (pt.segArrayIdx > 0 && safeTotal - pt.startSec <= Math.max(60, safeTotal * 0.12)) {
+      if (OUTRO_CTA_RE.test(pt.lookaheadText)) continue;
+    }
+    const prev = dedupedPoints[dedupedPoints.length - 1];
+    if (prev) {
+      // Explicit opening (segArrayIdx === 0) and genuine >=1.35s silence anchors are deliberate TTS chapter markers;
+      // only deduplicate if closer than 5s. Heuristic (non-silence) transitions require >=25s spacing.
+      const isStrongAnchor = pt.segArrayIdx === 0 || typeof pt.snappedToSilenceGapSec === 'number';
+      const requiredGapSec = isStrongAnchor ? 5 : 25;
+      if (pt.startSec - prev.startSec < requiredGapSec) {
+        if (pt.snappedToSilenceGapSec && !prev.snappedToSilenceGapSec && prev.segArrayIdx > 0) {
+          dedupedPoints[dedupedPoints.length - 1] = pt;
+        }
+        continue;
+      }
+    }
+    dedupedPoints.push(pt);
+  }
+
+  const chapters: OfflineChapterTitleEntry[] = dedupedPoints.map((pt, idx) => {
+    const chapterNum = idx + 1;
+    const title = deriveTurkishChapterTitle(pt.text || pt.lookaheadText, chapterNum);
+    const eyebrow = deriveTurkishChapterEyebrow(pt.lookaheadText, chapterNum);
+    return {
+      startSec: pt.startSec,
+      startSegIdx: pt.segIdx,
+      durationSec: safeVisDur,
+      eyebrow,
+      title,
+      ...(typeof pt.snappedToSilenceGapSec === 'number'
+        ? { snappedToSilenceGapSec: pt.snappedToSilenceGapSec }
+        : {}),
+    };
+  });
+
+  return {
+    chapters,
+    detectedSilenceAnchors: validSilenceGapCount,
+    skippedOutroAnchors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1 Mathematical Sync & Drift Audit + 0-AI Offline Semantic Sync Auditor
 // ---------------------------------------------------------------------------
 
 export interface SyncMathIssue {
@@ -3226,6 +3723,15 @@ export interface SyncChapterAuditItem {
   suggestedStartSec?: number;
   suggestedSegIdx?: number;
   deltaSec?: number;
+  reason: string;
+}
+
+export interface SyncSceneAuditItemServer {
+  orderNumber: number;
+  title: string;
+  startSec: number;
+  endSec: number;
+  status: 'ok' | 'warning' | 'drifted';
   reason: string;
 }
 
@@ -3338,8 +3844,11 @@ export function runMathematicalSyncAudit(params: {
     }
   }
 
-  const allAnchors = detectChapterSilenceAnchors(segments, minSilenceGapSec);
-  const gapAnchors = allAnchors.filter((a) => a.gapSec >= minSilenceGapSec - 1e-6);
+  const allAnchors = detectChapterSilenceAnchors(segments, minSilenceGapSec, effectiveTotal);
+  // Exclude closing outro anchors from chapter silence suggestions
+  const gapAnchors = allAnchors.filter(
+    (a) => !a.isOutro && a.gapSec >= minSilenceGapSec - 1e-6
+  );
   const openingAnchor = allAnchors[0];
 
   const chapterAudits: SyncChapterAuditItem[] = [];
@@ -3373,7 +3882,7 @@ export function runMathematicalSyncAudit(params: {
       continue;
     }
 
-    // Find closest genuine >= 1.35s silence anchor
+    // Find closest genuine non-outro >= 1.35s silence anchor
     let nearest: ChapterSilenceAnchor | null = null;
     let nearestDist = Infinity;
     for (const a of gapAnchors) {
@@ -3437,6 +3946,395 @@ export function runMathematicalSyncAudit(params: {
     lockedChapters,
     driftedChapters,
   };
+}
+
+const OFFLINE_SYNC_STOPWORDS = new Set([
+  'bir', 'bu', 'su', 've', 'ile', 'de', 'da', 'ki', 'mi', 'mu', 'icin', 'gibi', 'kadar',
+  'olarak', 'gore', 'daha', 'cok', 'her', 'tum', 'butun', 'diger', 'baska', 'kendi', 'boyle',
+  'soyle', 'sonra', 'once', 'simdi', 'artik', 'ancak', 'fakat', 'ama', 'cunku', 'veya', 'hem',
+  'nasil', 'neden', 'niye', 'kim', 'nerede', 'zaman', 'gun', 'yil', 'yillar', 'yuzyil', 'donem',
+  'donemi', 'sahne', 'sahnesi', 'plan', 'goruntu', 'detay', 'genel', 'yakin', 'orta', 'genis',
+  'aci', 'acilis', 'kapanis', 'bolum', 'kisim', 'tarihi', 'tarihsel', 'antik', 'eski', 'buyuk',
+  'kucuk', 'yeni', 'ilk', 'son', 'uzerinde', 'icinde', 'disinda', 'arasinda', 'yaninda',
+  'karsisinda', 'boyunca', 'dogru', 'birlikte', 'hala', 'iste', 'olan', 'eden', 'yapan',
+  'gelen', 'giden', 'veren', 'alan', 'oldu', 'olur', 'var', 'yok', 'degil', 'biz', 'siz',
+  'onlar', 'ben', 'sen', 'onun', 'bunun', 'bunlar', 'sunlar', 'alternatif', 'atmosfer', 'gecis',
+  'harita', 'grafik', 'belge', 'anlatim', 'giris', 'cikis', 'ozet', 'kisa', 'uzun',
+]);
+
+function extractSyncTokens(raw: string): { words: string[]; numbers: string[] } {
+  const norm = normalizeSearchText(raw);
+  if (!norm) return { words: [], numbers: [] };
+  const words: string[] = [];
+  const numbers: string[] = [];
+  for (const tok of norm.split(' ')) {
+    if (!tok) continue;
+    if (/^\d{2,4}$/.test(tok)) {
+      numbers.push(tok);
+      continue;
+    }
+    if (tok.length >= 3 && !OFFLINE_SYNC_STOPWORDS.has(tok) && !/^\d+$/.test(tok)) {
+      words.push(tok);
+    }
+  }
+  return {
+    words: Array.from(new Set(words)),
+    numbers: Array.from(new Set(numbers)),
+  };
+}
+
+function turkishStemWordsMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length < 4 || b.length < 4) return false;
+  const minLen = Math.min(a.length, b.length);
+  const prefixLen = minLen >= 5 ? 5 : 4;
+  return a.slice(0, prefixLen) === b.slice(0, prefixLen);
+}
+
+/**
+ * 0-AI Offline Semantic Sync Auditor (<100ms, 0 API):
+ * Compares each scene's `title` + `era` tokens (Turkish-normalized, stopword-filtered,
+ * 4-5 char Turkish stem + number/year matching) against the actual transcript segments
+ * inside that scene's time range `[startSec, endSec]` and reports `ok | warning | drifted`.
+ */
+export function runOfflineSemanticSyncAudit(
+  segments: Array<{ startSec: number; endSec: number; text: string }>,
+  scenes: Array<{
+    orderNumber?: number;
+    title?: string;
+    era?: string;
+    startSec: number;
+    endSec: number;
+  }>
+): SyncSceneAuditItemServer[] {
+  if (!Array.isArray(scenes) || scenes.length === 0) return [];
+
+  const preparedSegments = segments.map((s) => ({
+    startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+    endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+    text: String(s.text || '').trim(),
+    tokens: extractSyncTokens(String(s.text || '')),
+  }));
+
+  return scenes.map((sc, idx) => {
+    const orderNumber = Number.isFinite(Number(sc.orderNumber)) ? Number(sc.orderNumber) : idx + 1;
+    const title = String(sc.title || `Sahne ${idx + 1}`).trim();
+    const era = String(sc.era || '').trim();
+    const startSec = Number(Math.max(0, Number(sc.startSec) || 0).toFixed(2));
+    const endSec = Number(Math.max(startSec, Number(sc.endSec) || 0).toFixed(2));
+
+    const titleTok = extractSyncTokens(title);
+    const eraTok = extractSyncTokens(era);
+    const allQueryWords = Array.from(new Set([...titleTok.words, ...eraTok.words]));
+    const allQueryNumbers = Array.from(new Set([...titleTok.numbers, ...eraTok.numbers]));
+
+    const overlapping = preparedSegments.filter(
+      (seg) => seg.endSec > startSec + 0.05 && seg.startSec < endSec
+    );
+
+    if (overlapping.length === 0) {
+      return {
+        orderNumber,
+        title,
+        startSec,
+        endSec,
+        status: endSec - startSec >= 3.0 ? 'warning' : 'ok',
+        reason:
+          endSec - startSec >= 3.0
+            ? 'Bu sahne aralığında konuşma metni bulunmuyor.'
+            : '',
+      };
+    }
+
+    // Generic scene titles without specific content words cannot be flagged as drifted
+    if (allQueryWords.length === 0 && allQueryNumbers.length === 0) {
+      return { orderNumber, title, startSec, endSec, status: 'ok', reason: '' };
+    }
+
+    const localWords: string[] = [];
+    const localNumbers = new Set<string>();
+    for (const seg of overlapping) {
+      localWords.push(...seg.tokens.words);
+      for (const n of seg.tokens.numbers) localNumbers.add(n);
+    }
+
+    let matchedTitleWords = 0;
+    for (const qw of titleTok.words) {
+      if (localWords.some((lw) => turkishStemWordsMatch(qw, lw))) {
+        matchedTitleWords += 1;
+      }
+    }
+
+    let matchedEraWords = 0;
+    for (const ew of eraTok.words) {
+      if (localWords.some((lw) => turkishStemWordsMatch(ew, lw))) {
+        matchedEraWords += 1;
+      }
+    }
+
+    const matchedNumbers = allQueryNumbers.filter((n) => localNumbers.has(n)).length;
+
+    // Strong positive match: at least one title word OR (era word + year) matched locally
+    if (matchedTitleWords >= 1 || matchedNumbers >= 1 || matchedEraWords >= 1) {
+      return {
+        orderNumber,
+        title,
+        startSec,
+        endSec,
+        status: 'ok',
+        reason: '',
+      };
+    }
+
+    // Zero local match: check immediate ±10s neighbor window for slight boundary lag
+    const neighborSegs = preparedSegments.filter(
+      (seg) =>
+        (seg.endSec > startSec - 10 && seg.startSec <= startSec + 0.05) ||
+        (seg.startSec < endSec + 10 && seg.endSec >= endSec - 0.05)
+    );
+    const neighborWords = neighborSegs.flatMap((s) => s.tokens.words);
+    const neighborNumbers = new Set(neighborSegs.flatMap((s) => s.tokens.numbers));
+    const matchedInNeighbor =
+      titleTok.words.some((qw) => neighborWords.some((nw) => turkishStemWordsMatch(qw, nw))) ||
+      allQueryNumbers.some((n) => neighborNumbers.has(n));
+
+    if (matchedInNeighbor) {
+      return {
+        orderNumber,
+        title,
+        startSec,
+        endSec,
+        status: 'warning',
+        reason:
+          'Sahne başlığındaki anahtar kelimeler komşu ±10 sn segmentinde geçiyor (hafif sınır kayması olabilir).',
+      };
+    }
+
+    // Check if the scene's title keywords appear far away (> 18s away) in the transcript
+    let distantMatchSec: number | null = null;
+    if (titleTok.words.length > 0) {
+      for (const seg of preparedSegments) {
+        if (seg.endSec > startSec - 15 && seg.startSec < endSec + 15) continue;
+        const hits = titleTok.words.filter((qw) =>
+          seg.tokens.words.some((sw) => turkishStemWordsMatch(qw, sw))
+        ).length;
+        if (hits >= Math.min(2, titleTok.words.length)) {
+          distantMatchSec = seg.startSec;
+          break;
+        }
+      }
+    }
+
+    if (distantMatchSec !== null) {
+      return {
+        orderNumber,
+        title,
+        startSec,
+        endSec,
+        status: 'drifted',
+        reason: `Sahne başlığı bu saniyelerdeki anlatımla uyuşmuyor; ilgili kavramlar ${formatMMSS(distantMatchSec)} civarında geçiyor.`,
+      };
+    }
+
+    if (titleTok.words.length >= 2 && localWords.length >= 4) {
+      return {
+        orderNumber,
+        title,
+        startSec,
+        endSec,
+        status: 'drifted',
+        reason: `Sahne başlığı ("${title}") ile bu saniyelerdeki transkript arasında ortak anahtar kelime/kök bulunamadı.`,
+      };
+    }
+
+    return {
+      orderNumber,
+      title,
+      startSec,
+      endSec,
+      status: 'warning',
+      reason: `Sahne başlığı ("${title}") ile bu aralıktaki anlatım arasında doğrudan kelime eşleşmesi bulunamadı.`,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 0-AI Regex Selective Dialogue, Scripture & Quote Extractor
+// ---------------------------------------------------------------------------
+
+export interface OfflineDialogueSubtitleItem {
+  startSec: number;
+  endSec: number;
+  source: string;
+  text: string;
+  kind: 'diyalog' | 'ayet' | 'alinti';
+}
+
+const DIRECT_QUOTE_EXTRACT_RE = /"([^"]{6,})"|“([^”]{6,})”|«([^»]{6,})»/;
+
+const SCRIPTURE_MARKER_RE =
+  /(?:\bayet(?:i|in|inde|te|ler|lerde)?\b|\bsure(?:si|sinde|sine|sinin)?\b|\bkur['’]?an(?:-ı\s*kerim)?(?:'da|da|'ında)?\b|\btevrat(?:'ta|ta)?\b|\bincil(?:'de|de)?\b|\bzebur(?:'da|da)?\b|\bmezmur(?:lar)?\b|\bşöyle\s+buyur(?:ur|du|uyor|ulur|muştur)\b|\bbuyurur\b|\bbuyurulur\b|\bbuyurdu\b)/iu;
+
+const INSCRIPTION_QUOTE_MARKER_RE =
+  /(?:\bhadis(?:te|inde|i)?\b|\bkitabe(?:de|sinde|si)?\b|\byazıt(?:ta|ında|ı)?\b|\btablet(?:te|inde|lerde)?\b|\bşöyle\s+yazar\b|\bşöyle\s+yazıyor\b|\bşöyle\s+yazılmıştır\b|\bferman(?:da|ında)\b|\bmektub(?:unda|da)\b|\bsözleriyle\b|\bifadesiyle\b)/iu;
+
+const DIALOGUE_MARKER_RE =
+  /(?:\bdedi\s+ki\b|\bşöyle\s+dedi\b|\bşöyle\s+seslendi\b|\bşöyle\s+haykırdı\b|\bşöyle\s+sordu\b|\bşöyle\s+cevap\s+verdi\b|\bşöyle\s+dua\s+etti\b|\bşöyle\s+karşılık\s+verdi\b|\bdiye\s+(?:sordu|seslendi|haykırdı|bağırdı|fısıldadı|cevap\s+verdi|uyardı|yemin\s+etti|buyurdu|emretti|ekledi)\b|\b(?:kral|peygamber|rahip|başrahip|firavun|elçi|komutan|vezir|sultan|padişah|imparator|bilgin|hükümdar|şeyh|imam|hz\.?\s*\p{L}+)[^.!?]{2,95}\bdedi\b)/iu;
+
+const LEAD_IN_SPLIT_RE =
+  /(?:dedi\s+ki|şöyle\s+dedi|şöyle\s+buyurdu|şöyle\s+buyurur|şöyle\s+buyurulur|şöyle\s+yazar|şöyle\s+yazıyor|şöyle\s+seslendi|şöyle\s+haykırdı|şöyle\s+sordu|şöyle\s+cevap\s+verdi|buyurur|buyurulur|sözleriyle|ifadesiyle)\s*[:,-–—]?\s*/iu;
+
+const SPECIFIC_CITATION_RE =
+  /\b(bakara|âl-i\s*imrân|ali\s*imran|nisa|maide|en['’]?am|araf|enfal|tevbe|yunus|hud|yusuf|ra['’]?d|ibrahim|hicr|nahl|isra|kehf|meryem|taha|enbiya|hac|müminun|nur|furkan|şuara|neml|kasas|ankebut|rum|lokman|secde|ahzab|sebe|fatır|yasin|saffat|sad|zümer|mümin|fussilet|şura|zuhruf|duhan|casiye|ahkaf|muhammed|fetih|hucurat|kaf|zariyat|tur|necm|kamer|rahman|vakıa|hadid|mücadele|haşr|mümtehine|saf|cuma|münafikun|teğabün|talak|tahrim|mülk|kalem|hakka|mearic|nuh|cin|müzzemmil|müddessir|kıyamet|insan|mürselat|nebe|naziat|abese|tekvir|infitar|mutaffifin|inşikak|buruc|tarık|ala|ğaşiye|fecr|beled|şems|leyl|duha|inşirah|tin|alak|kadir|beyyine|zilzal|adiyat|karia|tekasür|asr|hümeze|fil|kureyş|maun|kevser|kafirun|nasr|tebbet|ihlas|felak|nas|yaratılış|çıkış|levililer|çölde\s+sayım|tesniye|mezmurlar|yeşaya|yeremya|daniel|hezekiel|matta|markos|luka|yuhanna)\s*(?:suresi(?:nde|nin)?|bölümü?)?\s*(?:[:.,]?\s*(\d{1,3}(?:\s*[:\-]\s*\d{1,3})?))?/iu;
+
+const SPEAKER_MATCH_RE =
+  /\b(hz\.?\s*(?:muhammed|musa|isa|ibrahim|yusuf|süleyman|davud|davut|nuh|adem|yahya|harun|ismail|yakup|ömer|ebubekir|ali|osman)|kral(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)?|firavun|başrahip|rahip|peygamber|sultan(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)?|padişah|imparator(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)?|komutan|vezir|elçi|hükümdar|bilgin|kâhin|kahin)\b/iu;
+
+const INSCRIPTION_SOURCE_RE =
+  /\b(kiros\s+silindiri|hammurabi\s+kanunları|orhun\s+kitabeleri|rosetta\s+taşı|behis[tu]+n|herodot|buhari|müslim|tirmizi|ibn\s+haldun|ibn\s+işak|taberi)\b/iu;
+
+function wrapCleanDoubleQuotes(raw: string): string {
+  const stripped = String(raw || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^["“”'«»\s:,-]+/, '')
+    .replace(/["“”'«»\s]+$/, '')
+    .trim();
+  if (!stripped) return '';
+  return `"${stripped}"`;
+}
+
+/**
+ * 0-AI Traditional Regex Selective Dialogue, Scripture & Quote Extractor:
+ * Detects quoted speech ("...", “...”, «...») and Turkish dialogue/scripture/inscription markers
+ * while skipping normal third-person documentary narration and YouTube closing CTAs.
+ */
+export function extractDialogueSubtitlesOffline(
+  segments: Array<{ startSec: number; endSec: number; text: string }>
+): OfflineDialogueSubtitleItem[] {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+
+  const ordered = segments.map((s) => ({
+    startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+    endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+    text: String(s.text || '').replace(/\s+/g, ' ').trim(),
+  }));
+
+  const entries: OfflineDialogueSubtitleItem[] = [];
+  const consumed = new Set<number>();
+
+  for (let i = 0; i < ordered.length; i++) {
+    if (consumed.has(i)) continue;
+    const seg = ordered[i];
+    if (!seg.text || seg.text.length < 6) continue;
+    if (OUTRO_CTA_RE.test(seg.text)) continue;
+
+    const quoteMatch = seg.text.match(DIRECT_QUOTE_EXTRACT_RE);
+    const hasScripture = SCRIPTURE_MARKER_RE.test(seg.text);
+    const hasInscription = INSCRIPTION_QUOTE_MARKER_RE.test(seg.text);
+    const hasDialogue = DIALOGUE_MARKER_RE.test(seg.text);
+
+    if (!quoteMatch && !hasScripture && !hasInscription && !hasDialogue) {
+      continue;
+    }
+
+    const kind: 'diyalog' | 'ayet' | 'alinti' = hasScripture
+      ? 'ayet'
+      : hasInscription
+        ? 'alinti'
+        : 'diyalog';
+
+    let startSec = seg.startSec;
+    let endSec = seg.endSec;
+    let extractedText = '';
+
+    if (quoteMatch) {
+      extractedText = (quoteMatch[1] || quoteMatch[2] || quoteMatch[3] || '').trim();
+    } else {
+      const leadMatch = seg.text.match(LEAD_IN_SPLIT_RE);
+      if (leadMatch && typeof leadMatch.index === 'number') {
+        const afterLead = seg.text.slice(leadMatch.index + leadMatch[0].length).trim();
+        if (afterLead.length >= 12) {
+          extractedText = afterLead;
+          // Interpolate startSec proportionally when narrator lead-in occupies the first part of segment
+          const segDur = endSec - startSec;
+          if (segDur > 3.0 && leadMatch.index + leadMatch[0].length > 8 && seg.text.length > 0) {
+            const ratio = Math.min(0.75, (leadMatch.index + leadMatch[0].length) / seg.text.length);
+            startSec = Number(Math.min(endSec - 0.8, startSec + segDur * ratio).toFixed(2));
+          }
+        } else if (i + 1 < ordered.length) {
+          // Lead-in sits at the end of segment i -> actual quote begins in segment i+1!
+          const nextSeg = ordered[i + 1];
+          const gap = nextSeg.startSec - seg.endSec;
+          if (nextSeg.text && gap < 1.35 && !OUTRO_CTA_RE.test(nextSeg.text)) {
+            consumed.add(i + 1);
+            startSec = nextSeg.startSec;
+            endSec = nextSeg.endSec;
+            extractedText = nextSeg.text;
+          }
+        }
+      }
+
+      if (!extractedText) {
+        // Handle trailing Turkish speech framing ("... dedi." / "... diye sordu.")
+        const cleaned = seg.text
+          .replace(/\s+(?:diye\s+(?:sordu|seslendi|haykırdı|bağırdı|fısıldadı|cevap\s+verdi|uyardı|yemin\s+etti|buyurdu|emretti|ekledi)|dedi)\s*[.!?…]*$/iu, '')
+          .trim();
+        extractedText = cleaned.length >= 8 ? cleaned : seg.text;
+      }
+    }
+
+    const quoted = wrapCleanDoubleQuotes(extractedText);
+    if (!quoted || quoted.length < 6) continue;
+
+    // Resolve source label cleanly
+    let source = '';
+    if (kind === 'ayet') {
+      const cit = seg.text.match(SPECIFIC_CITATION_RE);
+      if (cit && cit[1] && cit[2]) {
+        const book = toTurkishTitleWord(cit[1].trim(), true);
+        const num = cit[2].replace(/\s+/g, '');
+        source = `${book}: ${num}`;
+      }
+    } else if (kind === 'alinti') {
+      const ins = seg.text.match(INSCRIPTION_SOURCE_RE);
+      if (ins && ins[1]) {
+        source = ins[1]
+          .split(/\s+/)
+          .map((w, idx) => toTurkishTitleWord(w, idx === 0))
+          .join(' ');
+      } else if (/\bhadis(?:te|inde|i)?\b/iu.test(seg.text)) {
+        source = 'Hadis';
+      } else if (/\bkitabe(?:de|sinde|si)?\b|\byazıt(?:ta|ında|ı)?\b/iu.test(seg.text)) {
+        source = 'Tarihi Kitabe';
+      } else if (/\btablet(?:te|inde|lerde)?\b/iu.test(seg.text)) {
+        source = 'Antik Tablet';
+      }
+    } else {
+      const spk = seg.text.match(SPEAKER_MATCH_RE);
+      if (spk && spk[1]) {
+        source = spk[1]
+          .split(/\s+/)
+          .map((w, idx) => (/^hz\.?$/i.test(w) ? 'Hz.' : toTurkishTitleWord(w, idx === 0)))
+          .join(' ');
+      } else {
+        source = 'Konuşmacı';
+      }
+    }
+
+    if (endSec <= startSec + 0.4) {
+      endSec = Number((startSec + 1.5).toFixed(2));
+    }
+
+    entries.push({
+      startSec,
+      endSec,
+      source,
+      text: quoted,
+      kind,
+    });
+  }
+
+  return entries.sort((a, b) => a.startSec - b.startSec);
 }
 
 async function startServer() {
@@ -3823,6 +4721,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         requestedModel: model,
         contents: prompt,
         label: 'align-images',
+        prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
         config: {
           responseMimeType: 'application/json',
           responseSchema: {
@@ -4931,6 +5830,7 @@ ${isHybridMode
         requestedModel: model,
         contents: prompt,
         label: 'generate-scene-plan',
+        prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -5052,6 +5952,7 @@ ${subTranscript}`;
               requestedModel: mainModelUsed,
               contents: splitPrompt,
               label: 'generate-scene-plan:split',
+              prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
               config: {
                 systemInstruction,
                 responseMimeType: 'application/json',
@@ -5248,54 +6149,85 @@ ${subTranscript}`;
     }
   });
 
-  // 4. Extract Selective Dialogue & Sacred Scripture Subtitles (.SRT) via Gemini 4 Hydrogen (Free Tier)
+  // 4. Extract Selective Dialogue & Sacred Scripture Subtitles (.SRT)
+  // Supports mode: 'offline' (default, 0-AI regex engine) | 'ai' (Gemini with automatic offline fallback)
   app.post('/api/extract-dialogue-subtitles', async (req: Request, res: Response) => {
     try {
-      const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
-        res.status(401).json({
-          error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
-        });
-        return;
-      }
-
       const {
         indexedSegments = [],
+        segments: rawSegments = [],
         documentaryContext = '',
         model = 'gemini-4-hydrogen',
+        mode = 'offline',
       } = req.body as {
-        indexedSegments?: Array<{ idx: number; startSec: number; endSec: number; text: string }>;
+        indexedSegments?: Array<{ idx?: number; startSec: number; endSec: number; text: string }>;
+        segments?: Array<{ startSec: number; endSec: number; text: string }>;
         documentaryContext?: string;
         model?: string;
+        mode?: 'offline' | 'ai';
       };
 
-      if (!Array.isArray(indexedSegments) || indexedSegments.length === 0) {
+      const sourceSegments =
+        Array.isArray(indexedSegments) && indexedSegments.length > 0
+          ? indexedSegments.map((s, i) => ({
+              idx: Number.isFinite(Number(s.idx)) ? Number(s.idx) : i,
+              startSec: Number(s.startSec) || 0,
+              endSec: Number(s.endSec) || 0,
+              text: String(s.text || '').trim(),
+            }))
+          : Array.isArray(rawSegments) && rawSegments.length > 0
+            ? rawSegments.map((s, i) => ({
+                idx: i,
+                startSec: Number(s.startSec) || 0,
+                endSec: Number(s.endSec) || 0,
+                text: String(s.text || '').trim(),
+              }))
+            : [];
+
+      if (sourceSegments.length === 0) {
         res.status(400).json({ error: 'Altyazı çıkarılacak transkript bölümü boş.' });
         return;
       }
 
-      const segByIdx = new Map<number, { idx: number; startSec: number; endSec: number; text: string }>();
-      for (const s of indexedSegments) {
-        if (s && Number.isFinite(Number(s.idx))) {
-          segByIdx.set(Number(s.idx), {
-            idx: Number(s.idx),
-            startSec: Number(s.startSec) || 0,
-            endSec: Number(s.endSec) || 0,
-            text: String(s.text || '').trim(),
-          });
-        }
+      const requestedMode: 'offline' | 'ai' = mode === 'ai' ? 'ai' : 'offline';
+
+      // Default 0-AI Regex Engine (0 quota, instant)
+      if (requestedMode === 'offline') {
+        const offlineEntries = extractDialogueSubtitlesOffline(sourceSegments);
+        res.json({
+          entries: offlineEntries,
+          modelUsed: '0-AI Regex Motoru',
+          modeUsed: 'offline',
+        });
+        return;
       }
 
-      const transcriptLines = indexedSegments
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
+        const offlineEntries = extractDialogueSubtitlesOffline(sourceSegments);
+        res.json({
+          entries: offlineEntries,
+          modelUsed: '0-AI Regex Motoru (AI Yedek)',
+          modeUsed: 'offline',
+          fallbackFromAi: true,
+        });
+        return;
+      }
+
+      const segByIdx = new Map<number, { idx: number; startSec: number; endSec: number; text: string }>();
+      for (const s of sourceSegments) {
+        segByIdx.set(s.idx, s);
+      }
+
+      const transcriptLines = sourceSegments
         .map(
           (s) =>
             `[#${s.idx} | ${formatMMSS(Number(s.startSec))}-${formatMMSS(Number(s.endSec))} (${Number(s.startSec).toFixed(2)}s-${Number(s.endSec).toFixed(2)}s)] ${String(s.text || '').trim()}`
         )
         .join('\n');
 
-      const firstSegIdx = indexedSegments[0].idx;
-      const lastSegIdx = indexedSegments[indexedSegments.length - 1].idx;
+      const firstSegIdx = sourceSegments[0].idx;
+      const lastSegIdx = sourceSegments[sourceSegments.length - 1].idx;
 
       const systemInstruction = `Sen ödüllü bir Türkçe belgesel editörü, dinler tarihi araştırmacısı ve altyazı uzmanısın.
 Görevin, sana verilen zaman damgalı Türkçe belgesel transkripti bölümünü (#${firstSegIdx} ile #${lastSegIdx} arası) SATIR SATIR, BAŞTAN SONA eksiksiz tarayarak videonun üzerine özel altyazı olarak basılacak TÜM doğrudan konuşmaları (diyalogları) ve TÜM kutsal metin / tarihi metin alıntılarını (ayet, hadis, dua, kitabe, mektup) eksiksiz ayıklamaktır.
@@ -5347,54 +6279,76 @@ ${transcriptLines}
 
 GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satırları tek tek kontrol et ve içinde geçen HER BİR doğrudan diyaloğu (tırnaksız "... dedi / sordu / buyurdu / seslendi" cümleleri ve karşılıklı cevaplar dahil), HER BİR kutsal metin ayetini (Kur'an, Tevrat, İncil, Zebur) ve HER BİR doğrudan tarihi/hadis alıntısını EKSİKSİZ olarak JSON dizisi halinde çıkar. Hiçbir ayet veya diyaloğu atlama! Ayetlerde kesin sure/kitap + ayet referansını ("Bakara: 15", "Matta 5:9", "Daniel 2:20", "Çölde Sayım: 1" gibi) yalnızca %100 eminsen yaz; emin değilsen "source" alanını "" (boş) bırak. Bu bölümde gerçekten hiçbiri yoksa [] döndür.`;
 
-      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
-        keyPool,
-        requestedModel: model,
-        contents: prompt,
-        label: 'extract-dialogue-subtitles',
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                startSegmentIdx: {
-                  type: Type.INTEGER,
-                  description: 'Exact segment #idx from the input where this dialogue/verse begins.',
+      let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+      let modelUsed = model;
+      try {
+        const resObj = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: model,
+          contents: prompt,
+          label: 'extract-dialogue-subtitles',
+          prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  startSegmentIdx: {
+                    type: Type.INTEGER,
+                    description: 'Exact segment #idx from the input where this dialogue/verse begins.',
+                  },
+                  endSegmentIdx: {
+                    type: Type.INTEGER,
+                    description: 'Exact segment #idx from the input where this dialogue/verse ends.',
+                  },
+                  startSec: {
+                    type: Type.NUMBER,
+                    description: 'Start timestamp in seconds anchored within startSegmentIdx.',
+                  },
+                  endSec: {
+                    type: Type.NUMBER,
+                    description: 'End timestamp in seconds anchored within endSegmentIdx.',
+                  },
+                  source: {
+                    type: Type.STRING,
+                    description:
+                      'For diyalog: speaker name (e.g. "Kral", "Başrahip"). For ayet: EXACT scripture citation with chapter/verse number in Turkish (e.g. "Bakara: 15", "Matta 5:9", "Çölde Sayım: 1", "Daniel 2:20") ONLY if 100% certain; NEVER output generic book names like "Kur\'an Ayeti" or "Tevrat"—use empty string "" instead when uncertain.',
+                  },
+                  text: {
+                    type: Type.STRING,
+                    description: 'Exact Turkish spoken quote or sacred verse text cleanly wrapped in double quotes ("...").',
+                  },
+                  kind: {
+                    type: Type.STRING,
+                    description: 'Category: "diyalog", "ayet", or "alinti".',
+                  },
                 },
-                endSegmentIdx: {
-                  type: Type.INTEGER,
-                  description: 'Exact segment #idx from the input where this dialogue/verse ends.',
-                },
-                startSec: {
-                  type: Type.NUMBER,
-                  description: 'Start timestamp in seconds anchored within startSegmentIdx.',
-                },
-                endSec: {
-                  type: Type.NUMBER,
-                  description: 'End timestamp in seconds anchored within endSegmentIdx.',
-                },
-                source: {
-                  type: Type.STRING,
-                  description:
-                    'For diyalog: speaker name (e.g. "Kral", "Başrahip"). For ayet: EXACT scripture citation with chapter/verse number in Turkish (e.g. "Bakara: 15", "Matta 5:9", "Çölde Sayım: 1", "Daniel 2:20") ONLY if 100% certain; NEVER output generic book names like "Kur\'an Ayeti" or "Tevrat"—use empty string "" instead when uncertain.',
-                },
-                text: {
-                  type: Type.STRING,
-                  description: 'Exact Turkish spoken quote or sacred verse text cleanly wrapped in double quotes ("...").',
-                },
-                kind: {
-                  type: Type.STRING,
-                  description: 'Category: "diyalog", "ayet", or "alinti".',
-                },
+                required: ['startSegmentIdx', 'endSegmentIdx', 'startSec', 'endSec', 'source', 'text', 'kind'],
               },
-              required: ['startSegmentIdx', 'endSegmentIdx', 'startSec', 'endSec', 'source', 'text', 'kind'],
             },
           },
-        },
-      });
+        });
+        response = resObj.response;
+        modelUsed = resObj.modelUsed;
+      } catch (aiErr) {
+        const parsedErr = parseErrorStatus(aiErr);
+        console.warn(
+          '[/api/extract-dialogue-subtitles] AI başarısız, otomatik 0-AI Regex Motoru yedeğine geçiliyor:',
+          parsedErr.upstreamStatus,
+          parsedErr.message
+        );
+        const fallbackEntries = extractDialogueSubtitlesOffline(sourceSegments);
+        res.json({
+          entries: fallbackEntries,
+          modelUsed: '0-AI Regex Motoru (AI Yedek)',
+          modeUsed: 'offline',
+          fallbackFromAi: true,
+        });
+        return;
+      }
 
       const rawText = (response.text ?? '[]')
         .trim()
@@ -5421,8 +6375,8 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         kind: 'diyalog' | 'ayet' | 'alinti';
       }> = [];
 
-      const minWinSec = indexedSegments[0].startSec;
-      const maxWinSec = indexedSegments[indexedSegments.length - 1].endSec;
+      const minWinSec = sourceSegments[0].startSec;
+      const maxWinSec = sourceSegments[sourceSegments.length - 1].endSec;
 
       const GENERIC_SCRIPTURE_ONLY_RE =
         /^(?:kur['’]?an(?:-ı\s*kerim)?(?:\s+ayeti)?|tevrat(?:\s+ayeti|\s+pasajı)?|[iİ]ncil(?:\s+ayeti)?|zebur(?:\s+ayeti)?|kutsal\s+(?:kitap|metin)|kitab-ı\s*mukaddes|eski\s+ahit|yeni\s+ahit|ayet)$/i;
@@ -5531,7 +6485,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
       }
 
       entries.sort((a, b) => a.startSec - b.startSec);
-      res.json({ entries, modelUsed });
+      res.json({ entries, modelUsed, modeUsed: 'ai' });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
       console.error('[/api/extract-dialogue-subtitles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
@@ -5546,39 +6500,40 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
 
   /**
    * POST /api/extract-chapter-titles
-   * Uses Free Tier gemini-4-hydrogen (with key rotation & model failover) to detect major thematic
-   * chapter/section transitions across a documentary transcript, anchored to 1.75s TTS silence gaps
-   * and exact Deepgram segment timestamps.
+   * Supports mode: 'offline' (default, 0-AI 1.75s silence anchor engine + outro guard)
+   * | 'ai' (Gemini with silence anchors, outro guard, and automatic offline fallback on 429/503).
    */
   app.post('/api/extract-chapter-titles', async (req, res) => {
     try {
-      const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
-        res.status(401).json({
-          error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
-        });
-        return;
-      }
-
       const {
         indexedSegments = [],
+        segments: rawSegments = [],
         totalDurationSec = 0,
-        defaultDurationSec = 5,
+        defaultDurationSec = 7,
         model = 'gemini-4-hydrogen',
+        mode = 'offline',
       } = req.body as {
         indexedSegments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
+        segments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
         totalDurationSec?: number;
         defaultDurationSec?: number;
         model?: string;
+        mode?: 'offline' | 'ai';
       };
 
-      if (!Array.isArray(indexedSegments) || indexedSegments.length === 0) {
+      const inputSegs =
+        Array.isArray(indexedSegments) && indexedSegments.length > 0
+          ? indexedSegments
+          : Array.isArray(rawSegments) && rawSegments.length > 0
+            ? rawSegments
+            : [];
+
+      if (inputSegs.length === 0) {
         res.status(400).json({ error: 'Bölüm başlığı çıkarılacak transkript boş.' });
         return;
       }
 
-      const orderedChapterSegs: IndexedSegmentAnchor[] = indexedSegments.map((s, i) => ({
+      const orderedChapterSegs: IndexedSegmentAnchor[] = inputSegs.map((s, i) => ({
         segIdx:
           typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
             ? Math.floor(s.segIdx)
@@ -5590,6 +6545,48 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         text: String(s.text || '').trim(),
       }));
 
+      const safeDur = Math.max(
+        1,
+        Number(totalDurationSec) || orderedChapterSegs[orderedChapterSegs.length - 1].endSec
+      );
+      const safeDefaultVisDur = Math.max(3, Math.min(15, Number(defaultDurationSec) || 7));
+      const requestedMode: 'offline' | 'ai' = mode === 'ai' ? 'ai' : 'offline';
+
+      // Default 0-AI Traditional Chapter Title Engine (0 quota, instant, outro-protected)
+      if (requestedMode === 'offline') {
+        const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
+          totalDurationSec: safeDur,
+          defaultDurationSec: safeDefaultVisDur,
+          minSilenceGapSec: 1.35,
+        });
+        res.json({
+          chapters: offlineRes.chapters,
+          modelUsed: '0-AI Sessizlik Motoru',
+          modeUsed: 'offline',
+          detectedSilenceAnchors: offlineRes.detectedSilenceAnchors,
+          skippedOutroAnchors: offlineRes.skippedOutroAnchors,
+        });
+        return;
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      if (keyPool.length === 0) {
+        const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
+          totalDurationSec: safeDur,
+          defaultDurationSec: safeDefaultVisDur,
+          minSilenceGapSec: 1.35,
+        });
+        res.json({
+          chapters: offlineRes.chapters,
+          modelUsed: '0-AI Sessizlik Motoru (AI Yedek)',
+          modeUsed: 'offline',
+          fallbackFromAi: true,
+          detectedSilenceAnchors: offlineRes.detectedSilenceAnchors,
+          skippedOutroAnchors: offlineRes.skippedOutroAnchors,
+        });
+        return;
+      }
+
       const segByIdx = new Map<number, IndexedSegmentAnchor>();
       for (const s of orderedChapterSegs) {
         segByIdx.set(s.segIdx, s);
@@ -5598,18 +6595,25 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
       const minSegIdx = orderedChapterSegs[0].segIdx;
       const maxSegIdx = orderedChapterSegs[orderedChapterSegs.length - 1].segIdx;
 
-      // Detect definitive TTS ~1.75s chapter silence anchors (>= 1.35s gaps + opening segment i=0)
-      const silenceAnchors = detectChapterSilenceAnchors(orderedChapterSegs, 1.35);
-      const silenceGapAnchors = silenceAnchors.filter((a) => a.gapSec >= 1.35);
+      // Detect definitive TTS ~1.75s chapter silence anchors (>= 1.35s gaps + opening segment i=0), with Outro Guard
+      const silenceAnchors = detectChapterSilenceAnchors(orderedChapterSegs, 1.35, safeDur);
+      const outroAnchors = silenceAnchors.filter((a) => a.isOutro);
+      const earliestOutroSec =
+        outroAnchors.length > 0 ? Math.min(...outroAnchors.map((a) => a.startSec)) : Infinity;
+      const silenceGapAnchors = silenceAnchors.filter((a) => !a.isOutro && a.gapSec >= 1.35);
       const silenceBySegIdx = new Map<number, ChapterSilenceAnchor>();
       for (const anchor of silenceGapAnchors) {
         silenceBySegIdx.set(anchor.segIdx, anchor);
       }
+      const outroBySegIdx = new Set<number>(outroAnchors.map((a) => a.segIdx));
 
       const compactLinesText = orderedChapterSegs
         .filter((s) => s.text.length > 0)
         .map((s) => {
           const line = `[SEG #${s.segIdx} | ${formatMMSSTenth(s.startSec)}-${formatMMSSTenth(s.endSec)}] ${s.text.replace(/\s+/g, ' ').trim()}`;
+          if (outroBySegIdx.has(s.segIdx)) {
+            return `[KAPANIŞ/OUTRO — BÖLÜM BAŞLIĞI EKLEME]\n${line}`;
+          }
           const silenceAnchor = silenceBySegIdx.get(s.segIdx);
           if (silenceAnchor) {
             return `[BÖLÜM SESSİZLİĞİ: ${silenceAnchor.gapSec.toFixed(2)} sn boşluk sonrası -> SEG #${silenceAnchor.segIdx} | ${formatMMSSTenth(silenceAnchor.startSec)}]\n${line}`;
@@ -5631,12 +6635,6 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
             `\n`
           : '';
 
-      const safeDur = Math.max(
-        1,
-        Number(totalDurationSec) || orderedChapterSegs[orderedChapterSegs.length - 1].endSec
-      );
-      const safeDefaultVisDur = Math.max(3, Math.min(15, Number(defaultDurationSec) || 7));
-
       const minChapters = safeDur < 180 ? 2 : safeDur < 900 ? 3 : 5;
       const maxChapters = safeDur < 180 ? 5 : safeDur < 900 ? 8 : safeDur < 2400 ? 12 : 16;
 
@@ -5645,9 +6643,10 @@ Görevin, numaralı ve zaman damgalı belgesel transkriptini baştan sona incele
 
 KURALLAR:
 1. BÖLÜM SAYISI: Toplam süreye (${formatMMSS(safeDur)}) uygun olarak yalnızca ${minChapters} ile ${maxChapters} arasında ANA bölüm geçişi belirle. Her küçük cümle veya paragraf için bölüm uydurma; sadece izleyiciye "şimdi yeni bir bölüme / döneme / olaya geçiyoruz" hissi veren gerçek dönüm noktalarını seç!
-2. BÖLÜM SESSİZLİĞİ ÇAPALARI & SEGMENT-İNDEKS KİLİDİ (EN KRİTİK KURAL — SIFIR KAYMA, ASLA ERKEN BAŞLATMA!):
+2. BÖLÜM SESSİZLİĞİ ÇAPALARI & KAPANIŞ (OUTRO) KORUMASI (EN KRİTİK KURAL — SIFIR KAYMA):
    - TTS seslendirmede her yeni bölüm başından önce ~1.75 sn sessizlik bırakılmıştır; bu noktalar transkriptte "[BÖLÜM SESSİZLİĞİ: X.XX sn boşluk sonrası -> SEG #k | MM:SS.t]" olarak işaretlenmiştir.
    - Bölüm başlıklarını ÖNCELİKLE bu kesin "[BÖLÜM SESSİZLİĞİ -> SEG #k]" noktalarına ve açılış segmentine (SEG #${minSegIdx}) kilitle!
+   - "[KAPANIŞ/OUTRO — BÖLÜM BAŞLIĞI EKLEME]" olarak işaretli veya abone ol / beğen / yorum / sonraki video içeren kapanış kısmına ASLA bölüm başlığı ekleme!
    - Saniye tahmin etme! Her bölüm başlığını mutlaka yeni bölüm cümlesinin başladığı TAM [SEG #N] numarasına (startSegIdx: ${minSegIdx}..${maxSegIdx}) çapala.
    - Önceki konunun kapanış cümlesini, özet cümlesini veya 5–10 saniye öncesindeki hazırlık cümlesini KESİNLİKLE seçme!
    - "triggerPhrase" alanına, yeni bölümü açan o cümlenin transkriptte birebir geçen İLK 3–6 KELİMESİNİ aynen kopyala (hiç kelime değiştirme!).
@@ -5665,43 +6664,71 @@ ${silenceSummaryBlock}
 NUMARALI VE ZAMAN DAMGALI TRANSKRİPT ([SEG #${minSegIdx}] .. [SEG #${maxSegIdx}]):
 ${compactLinesText}
 
-Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}–${maxChapters} adet) kronolojik JSON dizisi olarak döndür. Öncelikle "[BÖLÜM SESSİZLİĞİ]" işaretli kesin SEG #k noktalarına kilitle; her bölüm için yeni konuyu açan TAM startSegIdx ([SEG #N]) ve transkriptten birebir kopyalanmış triggerPhrase (ilk 3-6 kelime) değerini ver — asla önceki konunun içine 5-7 saniye erken düşme!`;
+Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}–${maxChapters} adet) kronolojik JSON dizisi olarak döndür. Öncelikle "[BÖLÜM SESSİZLİĞİ]" işaretli kesin SEG #k noktalarına kilitle; "[KAPANIŞ/OUTRO]" kısmına ASLA başlık ekleme; her bölüm için yeni konuyu açan TAM startSegIdx ([SEG #N]) ve transkriptten birebir kopyalanmış triggerPhrase (ilk 3-6 kelime) değerini ver!`;
 
-      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
-        keyPool,
-        requestedModel: model,
-        contents: prompt,
-        label: 'extract-chapter-titles',
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                startSegIdx: {
-                  type: Type.INTEGER,
-                  description: `Exact [SEG #N] index (${minSegIdx}..${maxSegIdx}) of the transcript segment where the NEW chapter sentence actually starts (never the previous closing segment).`,
+      let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+      let modelUsed = model;
+      try {
+        const resObj = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: model,
+          contents: prompt,
+          label: 'extract-chapter-titles',
+          prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  startSegIdx: {
+                    type: Type.INTEGER,
+                    description: `Exact [SEG #N] index (${minSegIdx}..${maxSegIdx}) of the transcript segment where the NEW chapter sentence actually starts (never the previous closing segment or outro).`,
+                  },
+                  triggerPhrase: {
+                    type: Type.STRING,
+                    description: 'Exact verbatim first 3-6 words of the sentence in the transcript that starts this new chapter.',
+                  },
+                  eyebrow: {
+                    type: Type.STRING,
+                    description: 'Short uppercase Turkish chapter eyebrow label (e.g. "BÖLÜM 1" or "BÖLÜM 2 · M.Ö. 586").',
+                  },
+                  title: {
+                    type: Type.STRING,
+                    description: 'Concise, evocative Turkish chapter title (2-5 words, max ~36 chars, no trailing period).',
+                  },
                 },
-                triggerPhrase: {
-                  type: Type.STRING,
-                  description: 'Exact verbatim first 3-6 words of the sentence in the transcript that starts this new chapter.',
-                },
-                eyebrow: {
-                  type: Type.STRING,
-                  description: 'Short uppercase Turkish chapter eyebrow label (e.g. "BÖLÜM 1" or "BÖLÜM 2 · M.Ö. 586").',
-                },
-                title: {
-                  type: Type.STRING,
-                  description: 'Concise, evocative Turkish chapter title (2-5 words, max ~36 chars, no trailing period).',
-                },
+                required: ['startSegIdx', 'triggerPhrase', 'eyebrow', 'title'],
               },
-              required: ['startSegIdx', 'triggerPhrase', 'eyebrow', 'title'],
             },
           },
-        },
-      });
+        });
+        response = resObj.response;
+        modelUsed = resObj.modelUsed;
+      } catch (aiErr) {
+        const parsedErr = parseErrorStatus(aiErr);
+        console.warn(
+          '[/api/extract-chapter-titles] AI 429/503/hata aldı, otomatik 0-AI Sessizlik Motoru yedeğine geçiliyor:',
+          parsedErr.upstreamStatus,
+          parsedErr.message
+        );
+        const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
+          totalDurationSec: safeDur,
+          defaultDurationSec: safeDefaultVisDur,
+          minSilenceGapSec: 1.35,
+        });
+        res.json({
+          chapters: offlineRes.chapters,
+          modelUsed: '0-AI Sessizlik Motoru (AI Yedek)',
+          modeUsed: 'offline',
+          fallbackFromAi: true,
+          detectedSilenceAnchors: offlineRes.detectedSilenceAnchors,
+          skippedOutroAnchors: offlineRes.skippedOutroAnchors,
+        });
+        return;
+      }
 
       const rawText = (response.text ?? '[]')
         .trim()
@@ -5728,8 +6755,6 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           .replace(/\s+/g, ' ')
           .trim();
 
-      // Anchor chapter strictly to real Deepgram segment startSec (`segments[startSegIdx].startSec`),
-      // checking adjacent (+1/+2/-1) segments only if triggerPhrase verbatim matches a neighboring sentence start.
       const resolveAnchoredChapterStart = (
         rawSegIdx: number,
         rawStartSec: number,
@@ -5790,7 +6815,18 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           String(item.triggerPhrase || '')
         );
 
-        // Server-side Silence Magnet (Snap): lock chapter within ±4.5s of a >= 1.35s silence gap
+        // Outro Guard for AI output: never allow chapters at/after detected outro or containing outro CTA in tail
+        if (anchored.startSec >= earliestOutroSec - 1.5) continue;
+        const tailSegText = segByIdx.get(anchored.startSegIdx)?.text || '';
+        if (
+          anchored.startSegIdx > minSegIdx &&
+          safeDur - anchored.startSec <= Math.max(60, safeDur * 0.12) &&
+          (OUTRO_CTA_RE.test(tailSegText) || OUTRO_CTA_RE.test(title))
+        ) {
+          continue;
+        }
+
+        // Server-side Silence Magnet (Snap): lock chapter within ±4.5s of a non-outro >= 1.35s silence gap
         const snapped = snapChapterToSilenceAnchor(
           anchored.startSec,
           anchored.startSegIdx,
@@ -5827,7 +6863,9 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
       res.json({
         chapters: deduped,
         modelUsed,
+        modeUsed: 'ai',
         detectedSilenceAnchors: silenceGapAnchors.length,
+        skippedOutroAnchors: outroAnchors.length,
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
@@ -5844,9 +6882,8 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
   /**
    * POST /api/audit-sync
    * 2-Layer Scene Plan & Chapter Title Sync / Drift Auditor:
-   * - Layer 1 (0 API): Mathematical gap/overlap/coverage checks + >=1.35s silence anchor audit for chapters (with suggestedStartSec).
-   * - Layer 2 (Gemini Semantic Referee): Compares each scene's title + short prompt summary against actual transcript text
-   *   in that scene's time range, reporting `ok` | `warning` | `drifted` + short Turkish reason.
+   * - Supports mode: 'offline' (default, 0-AI mathematical + Turkish stem/year semantic audit <100ms)
+   *   | 'ai' (mathematical + Gemini semantic referee with automatic offline fallback).
    */
   app.post('/api/audit-sync', async (req: Request, res: Response) => {
     try {
@@ -5856,12 +6893,14 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         chapterTitles = [],
         totalDurationSec = 0,
         model = 'gemini-4-hydrogen',
+        mode,
         skipAi = false,
       } = req.body as {
         segments?: Array<{ startSec: number; endSec: number; text: string }>;
         scenes?: Array<{
           orderNumber?: number;
           title?: string;
+          era?: string;
           startSec: number;
           endSec: number;
           durationSec?: number;
@@ -5879,6 +6918,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         }>;
         totalDurationSec?: number;
         model?: string;
+        mode?: 'offline' | 'ai';
         skipAi?: boolean;
       };
 
@@ -5897,6 +6937,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         ? scenes.map((sc, idx) => ({
             orderNumber: Number.isFinite(Number(sc.orderNumber)) ? Number(sc.orderNumber) : idx + 1,
             title: String(sc.title || `Sahne ${idx + 1}`).trim(),
+            era: String(sc.era || '').trim(),
             startSec: Number(Math.max(0, Number(sc.startSec) || 0).toFixed(2)),
             endSec: Number(Math.max(0, Number(sc.endSec) || 0).toFixed(2)),
             imagePrompt: String(sc.imagePrompt || '').trim(),
@@ -5912,7 +6953,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           }))
         : [];
 
-      // Layer 1: Mathematical Audit (0 API)
+      // Layer 1: Mathematical Audit (0 API, outro-aware silence anchor check)
       const mathResult = runMathematicalSyncAudit({
         segments: normalizedSegments,
         scenes: normalizedScenes,
@@ -5920,6 +6961,42 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         totalDurationSec: Number(totalDurationSec) || 0,
       });
 
+      const requestedMode: 'offline' | 'ai' = skipAi || mode !== 'ai' ? 'offline' : 'ai';
+
+      // Default 0-AI Offline Semantic + Mathematical Audit (<100ms, 0 API)
+      if (requestedMode === 'offline') {
+        const sceneAudits = runOfflineSemanticSyncAudit(normalizedSegments, normalizedScenes);
+        const okScenes = sceneAudits.filter((s) => s.status === 'ok').length;
+        const warningScenes = sceneAudits.filter((s) => s.status === 'warning').length;
+        const driftedScenes = sceneAudits.filter((s) => s.status === 'drifted').length;
+
+        res.json({
+          ok: true,
+          modeUsed: 'offline',
+          modelUsed: '0-AI Hızlı Denetim',
+          aiAuditPerformed: false,
+          summary: {
+            totalScenes: sceneAudits.length,
+            okScenes,
+            warningScenes,
+            driftedScenes,
+            mathIssueCount: mathResult.mathIssues.length,
+            totalDurationSec: mathResult.totalDurationSec,
+            coveredStartSec: mathResult.coveredStartSec,
+            coveredEndSec: mathResult.coveredEndSec,
+            totalChapters: mathResult.chapterAudits.length,
+            lockedChapters: mathResult.lockedChapters,
+            driftedChapters: mathResult.driftedChapters,
+            detectedSilenceAnchors: mathResult.detectedSilenceAnchors.length,
+          },
+          mathIssues: mathResult.mathIssues,
+          sceneAudits,
+          chapterAudits: mathResult.chapterAudits,
+        });
+        return;
+      }
+
+      // Layer 2 (Optional AI Mode): Gemini Semantic Sync Referee with automatic offline fallback
       const sceneAuditMap = new Map<
         number,
         { status: 'ok' | 'warning' | 'drifted'; reason: string }
@@ -5928,10 +7005,10 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
       let aiAuditPerformed = false;
       let aiAuditNote: string | undefined;
       let modelUsed: string | null = null;
+      let modeUsed: 'offline' | 'ai' = 'ai';
 
-      // Layer 2: AI Semantic Sync Referee
       const keyPool = resolveGeminiKeyPool(req);
-      if (!skipAi && normalizedScenes.length > 0 && keyPool.length > 0) {
+      if (normalizedScenes.length > 0 && keyPool.length > 0) {
         const BATCH_SIZE = 45;
         const refereeSystemInstruction = `Sen titiz bir Türkçe belgesel kurgu ve senkron denetçisisin.
 Görevin: Sana verilen her sahnenin başlığını (title) ve kısa görsel prompt özetini, tam o sahnenin saniye aralığında anlatıcının söylediği GERÇEK transkript metniyle karşılaştırmak ve anlamsal kayma olup olmadığını denetlemektir.
@@ -5969,6 +7046,7 @@ KURALLAR:
               requestedModel: model || 'gemini-4-hydrogen',
               contents: refereePrompt,
               label: `audit-sync:batch-${Math.floor(bStart / BATCH_SIZE) + 1}`,
+              prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
               config: {
                 systemInstruction: refereeSystemInstruction,
                 responseMimeType: 'application/json',
@@ -6021,29 +7099,34 @@ KURALLAR:
         } catch (aiErr) {
           const parsedErr = parseErrorStatus(aiErr);
           console.warn(
-            '[/api/audit-sync] AI anlamsal hakem atlandı (Matematiksel denetim yine de döndürülüyor):',
+            '[/api/audit-sync] AI hakem başarısız, otomatik 0-AI Hızlı Denetim yedeğine geçiliyor:',
             parsedErr.message
           );
-          aiAuditNote = `Anlamsal AI denetimi tamamlanamadı (${parsedErr.message}); matematiksel zaman ve sessizlik denetimi uygulandı.`;
+          modeUsed = 'offline';
+          modelUsed = '0-AI Hızlı Denetim (AI Yedek)';
+          aiAuditNote = `AI hakemi yanıt veremediği için 0-AI Hızlı Denetim uygulandı (${parsedErr.message}).`;
         }
-      } else if (!skipAi && normalizedScenes.length > 0 && keyPool.length === 0) {
-        aiAuditNote =
-          'Gemini API anahtarı bulunamadığı için yalnızca matematiksel zaman & sessizlik denetimi yapıldı.';
+      } else if (normalizedScenes.length > 0 && keyPool.length === 0) {
+        modeUsed = 'offline';
+        modelUsed = '0-AI Hızlı Denetim';
+        aiAuditNote = 'Gemini API anahtarı bulunamadığı için 0-AI Hızlı Denetim uygulandı.';
       }
 
-      const sceneAudits = normalizedScenes.map((sc) => {
-        const evalRes = sceneAuditMap.get(sc.orderNumber);
-        const status = evalRes?.status ?? 'ok';
-        const reason = evalRes?.reason ?? '';
-        return {
-          orderNumber: sc.orderNumber,
-          title: sc.title,
-          startSec: sc.startSec,
-          endSec: sc.endSec,
-          status,
-          reason,
-        };
-      });
+      const sceneAudits = aiAuditPerformed
+        ? normalizedScenes.map((sc) => {
+            const evalRes = sceneAuditMap.get(sc.orderNumber);
+            const status = evalRes?.status ?? 'ok';
+            const reason = evalRes?.reason ?? '';
+            return {
+              orderNumber: sc.orderNumber,
+              title: sc.title,
+              startSec: sc.startSec,
+              endSec: sc.endSec,
+              status,
+              reason,
+            };
+          })
+        : runOfflineSemanticSyncAudit(normalizedSegments, normalizedScenes);
 
       const okScenes = sceneAudits.filter((s) => s.status === 'ok').length;
       const warningScenes = sceneAudits.filter((s) => s.status === 'warning').length;
@@ -6051,7 +7134,8 @@ KURALLAR:
 
       res.json({
         ok: true,
-        modelUsed,
+        modeUsed,
+        modelUsed: modelUsed || '0-AI Hızlı Denetim',
         aiAuditPerformed,
         ...(aiAuditNote ? { aiAuditNote } : {}),
         summary: {

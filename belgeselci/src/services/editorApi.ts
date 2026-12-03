@@ -302,6 +302,28 @@ async function sendWithModelFailover<T>(
 }
 
 /**
+ * Executes a single POST against an endpoint where the server already performs
+ * round-robin multi-key rotation, 60s cooldown, and 3-model failover.
+ * Eliminates the duplicate client-side model failover loop that caused cascading 429 storms.
+ */
+async function sendSingleServerManagedPost<T>(
+  url: string,
+  init: RequestInit,
+  label: string,
+  options?: ApiCallOptions
+): Promise<T> {
+  if (options?.signal?.aborted) {
+    throw new DOMException('İşlem kullanıcı tarafından iptal edildi.', 'AbortError');
+  }
+  const result = await runSingleFetch<T>(url, init, label, options?.signal);
+  options?.onRetryWait?.(null);
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+/**
  * Slices the user's audio in browser into 5-minute (300s) 16kHz mono binary WAV chunks (~9.6 MB),
  * sends each chunk sequentially to Deepgram Pre-Recorded Audio API with 1s polite pacing,
  * automatic 429 retry-after countdown, and per-chunk resume cache.
@@ -662,11 +684,10 @@ export async function generateScenePlanWithHydrogen(
     ? `Açılış özeti: ${openingSnippet}\nOrta bölüm örneği: ${midSnippet}`
     : openingSnippet;
 
-  // Always prioritize gemini-4-hydrogen (Free Tier) first
-  const modelChain = buildAlignmentModelChain('gemini-4-hydrogen');
+  // Server manages multi-key round-robin + 60s cooldown + 3-model failover in a single call
+  const preferredModel = 'gemini-4-hydrogen';
   const allScenes: GeneratedScenePlanItem[] = [];
-  let lastModelUsed = 'gemini-4-hydrogen';
-  let currentModelIdx = 0;
+  let lastModelUsed = preferredModel;
 
   for (let bIdx = 0; bIdx < windows.length; bIdx++) {
     if (options?.signal?.aborted) {
@@ -717,49 +738,45 @@ export async function generateScenePlanWithHydrogen(
 
     const startOrderNumber = allScenes.length + 1;
 
-    const { data, usedModelIndex } = await sendWithModelFailover<{
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (settings.customApiKey.trim()) {
+      headers['x-gemini-api-key'] = settings.customApiKey.trim();
+    }
+
+    const data = await sendSingleServerManagedPost<{
       scenes: GeneratedScenePlanItem[];
       modelUsed?: string;
     }>(
       '/api/generate-scene-plan',
-      modelChain,
-      currentModelIdx,
-      (modelName) => {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        if (settings.customApiKey.trim()) {
-          headers['x-gemini-api-key'] = settings.customApiKey.trim();
-        }
-        return {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            windowSegments: effectiveWindowSegs,
-            blockStartSegIdx: win.blockStartSegIdx,
-            blockEndSegIdx: win.blockEndSegIdx,
-            windowStartSec: win.startSec,
-            windowEndSec: win.endSec,
-            totalDurationSec: effectiveTotal,
-            startOrderNumber,
-            documentaryContext,
-            previousSceneSummary,
-            previousSceneWasStatic,
-            previousConsecutiveStaticCount,
-            styleDirection: options?.styleDirection || '',
-            targetSceneCount: targetForBlock,
-            maxSceneDurationSec: maxSec,
-            model: modelName,
-            ...(studioFlowPayload ? { studioFlow: studioFlowPayload } : {}),
-          }),
-        };
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          windowSegments: effectiveWindowSegs,
+          blockStartSegIdx: win.blockStartSegIdx,
+          blockEndSegIdx: win.blockEndSegIdx,
+          windowStartSec: win.startSec,
+          windowEndSec: win.endSec,
+          totalDurationSec: effectiveTotal,
+          startOrderNumber,
+          documentaryContext,
+          previousSceneSummary,
+          previousSceneWasStatic,
+          previousConsecutiveStaticCount,
+          styleDirection: options?.styleDirection || '',
+          targetSceneCount: targetForBlock,
+          maxSceneDurationSec: maxSec,
+          model: preferredModel,
+          ...(studioFlowPayload ? { studioFlow: studioFlowPayload } : {}),
+        }),
       },
       `Sahne planı Bölüm ${bIdx + 1}/${windows.length}`,
       options
     );
 
-    currentModelIdx = usedModelIndex;
-    lastModelUsed = data.modelUsed || modelChain[usedModelIndex] || 'gemini-4-hydrogen';
+    lastModelUsed = data.modelUsed || preferredModel;
 
     const blockScenes = Array.isArray(data.scenes) ? data.scenes : [];
     for (const sc of blockScenes) {
@@ -864,25 +881,89 @@ function areOverlappingDuplicateQuotes(
 }
 
 /**
- * Extracts ALL direct dialogues (kings, prophets, priests, historical quotes) and sacred scripture
- * verses (Quran, Torah, Bible) from a full timestamped transcript via free Gemini 4 Hydrogen,
- * using short overlapping windows strictly anchored to original Deepgram timestamps.
+ * Extracts direct dialogues, sacred scripture verses, and historical quotes from a timestamped transcript.
+ * Defaults to instant 0-AI regex engine (`mode: 'offline'`); optionally supports deep AI scan (`mode: 'ai'`)
+ * with server-managed key rotation and automatic offline fallback.
  */
 export async function extractDialogueSubtitlesWithHydrogen(
   transcriptSegments: TranscriptSegment[],
   totalDurationSec: number,
   settings: EditorSettings,
   options?: ApiCallOptions & {
+    mode?: 'offline' | 'ai';
     onProgress?: (progress: DialogueSubtitleProgress) => void;
     onPartialEntries?: (entries: DialogueSubtitleEntry[]) => void;
   }
-): Promise<{ entries: DialogueSubtitleEntry[]; modelUsed: string }> {
+): Promise<{ entries: DialogueSubtitleEntry[]; modelUsed: string; modeUsed?: 'offline' | 'ai' }> {
   if (transcriptSegments.length === 0) {
     throw new Error('Seçme altyazı çıkarmak için önce transkript çıkarılmalı veya .SRT yüklenmelidir.');
   }
 
+  const mode: 'offline' | 'ai' = options?.mode === 'ai' ? 'ai' : 'offline';
   const maxSegEnd = transcriptSegments.reduce((m, s) => Math.max(m, s.endSec), 0);
   const effectiveTotal = round2(Math.max(2, totalDurationSec || maxSegEnd));
+
+  // Fast 0-AI mode: single instant server call with full transcript (0 quota, <50ms)
+  if (mode === 'offline') {
+    options?.onProgress?.({
+      currentBlock: 1,
+      totalBlocks: 1,
+      extractedCount: 0,
+      message: '0-AI Regex Motoru ile diyalog, ayet ve alıntılar anında ayıklanıyor...',
+    });
+
+    const indexedSegments = transcriptSegments.map((seg, idx) => ({ idx, ...seg }));
+    const data = await sendSingleServerManagedPost<{
+      entries: Array<{
+        startSec: number;
+        endSec: number;
+        source: string;
+        text: string;
+        kind: DialogueSubtitleKind;
+      }>;
+      modelUsed?: string;
+      modeUsed?: 'offline' | 'ai';
+    }>(
+      '/api/extract-dialogue-subtitles',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          indexedSegments,
+          mode: 'offline',
+        }),
+      },
+      'Seçme altyazı (0-AI)',
+      options
+    );
+
+    const entries: DialogueSubtitleEntry[] = (Array.isArray(data.entries) ? data.entries : [])
+      .map((item, idx) => {
+        const startSec = round2(Math.max(0, Number(item.startSec) || 0));
+        const endSec = round2(Math.max(startSec + 0.8, Number(item.endSec) || startSec + 3));
+        const text = String(item.text || '').trim();
+        const kind: DialogueSubtitleKind =
+          item.kind === 'ayet' || item.kind === 'alinti' ? item.kind : 'diyalog';
+        const cleanedSource = String(item.source || '').trim();
+        return {
+          id: `dsub-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          startSec,
+          endSec,
+          source: cleanedSource || (kind === 'diyalog' ? 'Konuşmacı' : ''),
+          text,
+          kind,
+        };
+      })
+      .filter((e) => e.text.length > 0)
+      .sort((a, b) => a.startSec - b.startSec);
+
+    options?.onPartialEntries?.(entries);
+    return {
+      entries,
+      modelUsed: data.modelUsed || '0-AI Regex Motoru',
+      modeUsed: data.modeUsed || 'offline',
+    };
+  }
 
   const windows: Array<{ startSec: number; endSec: number }> = [];
   if (effectiveTotal <= DIALOGUE_SINGLE_CALL_MAX_SEC) {
@@ -907,10 +988,9 @@ export async function extractDialogueSubtitlesWithHydrogen(
     .join(' ')
     .slice(0, 800);
 
-  const modelChain = buildAlignmentModelChain('gemini-4-hydrogen');
   const allEntries: DialogueSubtitleEntry[] = [];
   let lastModelUsed = 'gemini-4-hydrogen';
-  let currentModelIdx = 0;
+  let lastModeUsed: 'offline' | 'ai' = 'ai';
 
   for (let bIdx = 0; bIdx < windows.length; bIdx++) {
     if (options?.signal?.aborted) {
@@ -930,11 +1010,18 @@ export async function extractDialogueSubtitlesWithHydrogen(
       extractedCount: allEntries.length,
       message:
         windows.length === 1
-          ? 'Gemini 4 Hydrogen ile tüm diyaloglar ve ayet alıntıları satır satır taranıyor...'
-          : `Gemini 4 Hydrogen ile detaylı diyalog ve ayet taraması: Bölüm ${bIdx + 1}/${windows.length}...`,
+          ? 'AI ile tüm diyaloglar ve ayet alıntıları derinlemesine taranıyor...'
+          : `AI ile detaylı diyalog ve ayet taraması: Bölüm ${bIdx + 1}/${windows.length}...`,
     });
 
-    const { data, usedModelIndex } = await sendWithModelFailover<{
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (settings.customApiKey.trim()) {
+      headers['x-gemini-api-key'] = settings.customApiKey.trim();
+    }
+
+    const data = await sendSingleServerManagedPost<{
       entries: Array<{
         startSec: number;
         endSec: number;
@@ -943,33 +1030,25 @@ export async function extractDialogueSubtitlesWithHydrogen(
         kind: DialogueSubtitleKind;
       }>;
       modelUsed?: string;
+      modeUsed?: 'offline' | 'ai';
     }>(
       '/api/extract-dialogue-subtitles',
-      modelChain,
-      currentModelIdx,
-      (modelName) => {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        if (settings.customApiKey.trim()) {
-          headers['x-gemini-api-key'] = settings.customApiKey.trim();
-        }
-        return {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            indexedSegments,
-            documentaryContext,
-            model: modelName,
-          }),
-        };
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          indexedSegments,
+          documentaryContext,
+          model: 'gemini-4-hydrogen',
+          mode: 'ai',
+        }),
       },
       `Seçme altyazı Bölüm ${bIdx + 1}/${windows.length}`,
       options
     );
 
-    currentModelIdx = usedModelIndex;
-    lastModelUsed = data.modelUsed || modelChain[usedModelIndex] || 'gemini-4-hydrogen';
+    lastModelUsed = data.modelUsed || 'gemini-4-hydrogen';
+    if (data.modeUsed) lastModeUsed = data.modeUsed;
 
     const rawEntries = Array.isArray(data.entries) ? data.entries : [];
     for (const item of rawEntries) {
@@ -1025,6 +1104,7 @@ export async function extractDialogueSubtitlesWithHydrogen(
   return {
     entries: allEntries,
     modelUsed: lastModelUsed,
+    modeUsed: lastModeUsed,
   };
 }
 
@@ -1033,29 +1113,34 @@ export interface ChapterTitleProgress {
 }
 
 /**
- * Detects major thematic chapter transitions across the documentary transcript using
- * Free Tier Gemini 4 Hydrogen and returns concise Turkish lower-left chapter titles
- * anchored to exact Deepgram segment timestamps.
+ * Detects major documentary chapter transitions:
+ * - Defaults to instant 0-AI 1.75s silence anchor engine with YouTube outro protection (`mode: 'offline'`).
+ * - Optionally supports AI chapter titling (`mode: 'ai'`) with server-managed rotation and automatic offline fallback.
  */
 export async function extractChapterTitlesWithHydrogen(
   transcriptSegments: TranscriptSegment[],
   totalDurationSec: number,
   settings: EditorSettings,
   options?: ApiCallOptions & {
+    mode?: 'offline' | 'ai';
     defaultDurationSec?: number;
     onProgress?: (progress: ChapterTitleProgress) => void;
   }
-): Promise<{ chapters: ChapterTitleEntry[]; modelUsed: string }> {
+): Promise<{ chapters: ChapterTitleEntry[]; modelUsed: string; modeUsed?: 'offline' | 'ai' }> {
   if (transcriptSegments.length === 0) {
     throw new Error('Bölüm başlıkları çıkarmak için önce transkript çıkarılmalı veya .SRT yüklenmelidir.');
   }
 
+  const mode: 'offline' | 'ai' = options?.mode === 'ai' ? 'ai' : 'offline';
   const maxSegEnd = transcriptSegments.reduce((m, s) => Math.max(m, s.endSec), 0);
   const effectiveTotal = round2(Math.max(2, totalDurationSec || maxSegEnd));
   const defaultDurationSec = Math.max(3, Math.min(15, options?.defaultDurationSec ?? 7));
 
   options?.onProgress?.({
-    message: 'Gemini 4 Hydrogen belgeseldeki ana bölüm geçişlerini tespit ediyor...',
+    message:
+      mode === 'ai'
+        ? 'AI ile belgeseldeki ana bölüm geçişleri ve başlıklar üretiliyor...'
+        : '1.75 sn sessizlik çapalarından bölüm başlıkları anında çıkarılıyor (0-AI)...',
   });
 
   const indexedSegments = transcriptSegments.map((seg, idx) => ({
@@ -1066,8 +1151,14 @@ export async function extractChapterTitlesWithHydrogen(
     text: seg.text,
   }));
 
-  const modelChain = buildAlignmentModelChain('gemini-4-hydrogen');
-  const { data, usedModelIndex } = await sendWithModelFailover<{
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (mode === 'ai' && settings.customApiKey.trim()) {
+    headers['x-gemini-api-key'] = settings.customApiKey.trim();
+  }
+
+  const data = await sendSingleServerManagedPost<{
     chapters: Array<{
       startSec: number;
       durationSec: number;
@@ -1075,29 +1166,21 @@ export async function extractChapterTitlesWithHydrogen(
       title: string;
     }>;
     modelUsed?: string;
+    modeUsed?: 'offline' | 'ai';
   }>(
     '/api/extract-chapter-titles',
-    modelChain,
-    0,
-    (modelName) => {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      if (settings.customApiKey.trim()) {
-        headers['x-gemini-api-key'] = settings.customApiKey.trim();
-      }
-      return {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          indexedSegments,
-          totalDurationSec: effectiveTotal,
-          defaultDurationSec,
-          model: modelName,
-        }),
-      };
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        indexedSegments,
+        totalDurationSec: effectiveTotal,
+        defaultDurationSec,
+        mode,
+        model: 'gemini-4-hydrogen',
+      }),
     },
-    'Bölüm geçişi tespiti',
+    mode === 'ai' ? 'Bölüm geçişi tespiti (AI)' : 'Bölüm geçişi tespiti (0-AI)',
     options
   );
 
@@ -1115,7 +1198,8 @@ export async function extractChapterTitlesWithHydrogen(
 
   return {
     chapters,
-    modelUsed: data.modelUsed || modelChain[usedModelIndex] || 'gemini-4-hydrogen',
+    modelUsed: data.modelUsed || (mode === 'offline' ? '0-AI Sessizlik Motoru' : 'gemini-4-hydrogen'),
+    modeUsed: data.modeUsed || mode,
   };
 }
 
@@ -1167,6 +1251,7 @@ export interface SyncAuditSummary {
 
 export interface SyncAuditResponse {
   ok: boolean;
+  modeUsed?: 'offline' | 'ai';
   modelUsed: string | null;
   aiAuditPerformed: boolean;
   aiAuditNote?: string;
@@ -1177,9 +1262,9 @@ export interface SyncAuditResponse {
 }
 
 /**
- * Runs 2-layer Sync & Drift Audit on the server:
- * 1. Mathematical timeline coverage/gap/overlap + >=1.35s silence anchor check for chapters (0 API)
- * 2. AI semantic sync referee comparing each scene's title & prompt against the actual transcript
+ * Runs Sync & Drift Audit on the server:
+ * - Defaults to instant 0-AI mathematical + Turkish stem/year semantic audit (`mode: 'offline'`).
+ * - Optionally supports AI semantic referee (`mode: 'ai'`) with automatic offline fallback.
  */
 export async function auditSyncWithServer(
   params: {
@@ -1187,6 +1272,7 @@ export async function auditSyncWithServer(
     scenes: GeneratedScenePlanItem[];
     chapterTitles?: ChapterTitleEntry[];
     totalDurationSec?: number;
+    mode?: 'offline' | 'ai';
     skipAi?: boolean;
   },
   settings: EditorSettings,
@@ -1196,10 +1282,12 @@ export async function auditSyncWithServer(
     throw new Error('Senkron kontrolü için önce transkript çıkarılmalı veya .SRT yüklenmelidir.');
   }
 
+  const mode: 'offline' | 'ai' = params.skipAi ? 'offline' : params.mode === 'ai' ? 'ai' : 'offline';
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (settings.customApiKey.trim()) {
+  if (mode === 'ai' && settings.customApiKey.trim()) {
     headers['x-gemini-api-key'] = settings.customApiKey.trim();
   }
 
@@ -1213,6 +1301,7 @@ export async function auditSyncWithServer(
         scenes: params.scenes.map((sc) => ({
           orderNumber: sc.orderNumber,
           title: sc.title,
+          era: sc.era,
           startSec: sc.startSec,
           endSec: sc.endSec,
           durationSec: sc.durationSec,
@@ -1229,8 +1318,9 @@ export async function auditSyncWithServer(
           title: ch.title,
         })),
         totalDurationSec: params.totalDurationSec ?? 0,
+        mode,
         model: settings.alignmentModel || 'gemini-4-hydrogen',
-        skipAi: Boolean(params.skipAi),
+        skipAi: mode === 'offline',
       }),
     },
     'Kayma & Senkron Kontrolü',
