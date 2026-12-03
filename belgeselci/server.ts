@@ -3294,8 +3294,8 @@ function inspectChapterTitleSpan(
       };
     }
 
-    // If a mid-title gap >= 0.70s occurs BEFORE any sentence end, don't cross into the body narration
-    if (j > startArrIdx && gapAfter >= minGapAfterSec - 1e-6) {
+    // If a gap >= minGapAfterSec occurs before any sentence end, NEVER bridge across the silence into body narration
+    if (gapAfter >= minGapAfterSec - 1e-6) {
       break;
     }
   }
@@ -3377,13 +3377,64 @@ export function detectOutroSilencePoint(
   return { isOutro: false };
 }
 
+const DETACHED_TR_SUFFIX_OR_FUNC = new Set([
+  'nin', 'nın', 'nun', 'nün', 'in', 'ın', 'un', 'ün',
+  'de', 'da', 'te', 'ta', 'den', 'dan', 'ten', 'tan',
+  'ye', 'ya', 'le', 'la', 'ki', 'mi', 'mı', 'mu', 'mü',
+  've', 'ile', 'veya', 'ya', 'bir', 'bu', 'şu', 'o', 'ise',
+]);
+
+const SANDWICH_NARRATIVE_STARTER_RE =
+  /^(?:ta\s+ki\b|çünkü\b|oysa(?:\s+ki)?\b|bu\s+|ancak\b|fakat\b|ama\s+|lakin\b|doğa\s+artık\b|sonunda\b|böylece\b|işte\s+|ve\s+|veya\s+|ayrıca\b|üstelik\b|hatta\b|nitekim\b|dolayısıyla\b|bunun\s+|bununla\s+|öte\s+yandan\b|diğer\s+yandan\b|daha\s+sonra\b|ardından\b|sonrasında\b|artık\s+|belki\s+|elbette\b|aslında\b)/iu;
+
 /**
- * Detects definitive chapter silence anchors using 2 rules + Outro Guard + 20s anti-duplication guard:
- * - Rule 1: `gapBefore >= minGapSec` (default 1.30s) outside outro.
- * - Rule 2 (Double-Silence Sandwich): `gapBefore >= 0.85s` outside outro followed within
- *   <= 5 segments / <= 7s by a sentence terminator (`.!?…`) AND a second silence `gapAfter >= 0.70s`.
- * - Merges fragmented short title segments up to the second silence / first sentence end.
- * - Enforces >= 20s minimum spacing between consecutive non-outro chapter anchors.
+ * False-heading quality filter:
+ * - Always requires >= 10 chars and >= 2 meaningful non-suffix words (rejects fragments like "Göbeklitepe Nin").
+ * - In strict/sandwich mode (`strictNarrativeCheck = true`), also rejects long narrative sentences (> 12 words)
+ *   and sentences starting with narrative continuation / conjunction / demonstrative starters
+ *   ("ta ki", "çünkü", "oysa", "bu ", "ancak", "fakat", "ama ", "doğa artık", "sonunda", "böylece", "işte ").
+ */
+export function isPlausibleChapterHeading(
+  rawText: string,
+  strictNarrativeCheck = false
+): boolean {
+  const cleaned = String(rawText || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^["“”'«»\-–—•,;:.\s]+|["“”'«»\-–—•,;:.\s]+$/g, '')
+    .trim();
+
+  if (cleaned.length < 10) return false;
+
+  const rawWords = cleaned
+    .split(/\s+/)
+    .map((w) => w.replace(/^[,;:"“”'«»()]+|[,;:"“”'«»()!?….]+$/g, ''))
+    .filter((w) => w.length > 0);
+
+  if (rawWords.length < 2) return false;
+
+  const meaningfulWords = rawWords.filter((w) => {
+    const lower = w.toLocaleLowerCase('tr-TR');
+    return lower.length >= 2 && !DETACHED_TR_SUFFIX_OR_FUNC.has(lower);
+  });
+  if (meaningfulWords.length < 2) return false;
+
+  if (strictNarrativeCheck) {
+    if (rawWords.length > 12) return false;
+    if (SANDWICH_NARRATIVE_STARTER_RE.test(cleaned)) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Two-Phase Priority Chapter Silence Anchor Detector + Outro Guard + False-Heading Filter:
+ * - Phase 1 (Priority — Definitive Large Silences): Collects all non-outro `gapBefore >= 1.30s`
+ *   points FIRST (plus opening `i=0`), merging fragmented heading segments up to sentence end.
+ *   Guarantees a real `>= 1.30s` chapter break (e.g. 1.60s) can NEVER be overshadowed by an earlier sandwich.
+ * - Phase 2 (Secondary — Double-Silence Sandwich): Only considers `0.85s <= gapBefore < 1.30s`
+ *   with sentence end (`.!?…`) within <=5 segs / <=7s followed by `gapAfter >= 0.75s` IF AND ONLY IF
+ *   it is NOT within `±20s` of any Phase 1 anchor (or already-accepted Phase 2 anchor) AND passes the
+ *   strict false-heading filter (`isPlausibleChapterHeading(mergedText, true)`).
  */
 export function detectChapterSilenceAnchors(
   segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
@@ -3393,7 +3444,7 @@ export function detectChapterSilenceAnchors(
   if (!Array.isArray(segments) || segments.length === 0) return [];
   const rule1Threshold = Number.isFinite(minGapSec) && minGapSec > 0 ? minGapSec : 1.3;
   const SANDWICH_MIN_BEFORE_SEC = 0.85;
-  const SANDWICH_MIN_AFTER_SEC = 0.7;
+  const SANDWICH_MIN_AFTER_SEC = 0.75;
   const MIN_CONSECUTIVE_ANCHOR_GAP_SEC = 20.0;
 
   const resolveIdx = (s: { segIdx?: number; idx?: number }, fallback: number): number =>
@@ -3403,7 +3454,10 @@ export function detectChapterSilenceAnchors(
         ? Math.floor(s.idx)
         : fallback;
 
-  const anchors: ChapterSilenceAnchor[] = [];
+  const outroAnchors: ChapterSilenceAnchor[] = [];
+  const phase1Anchors: ChapterSilenceAnchor[] = [];
+
+  // Opening anchor (i = 0)
   const first = segments[0];
   const firstStart = Number(Math.max(0, Number(first.startSec) || 0).toFixed(2));
   const firstSpan = inspectChapterTitleSpan(segments, 0, {
@@ -3412,7 +3466,7 @@ export function detectChapterSilenceAnchors(
     minGapAfterSec: SANDWICH_MIN_AFTER_SEC,
   });
 
-  anchors.push({
+  phase1Anchors.push({
     segIdx: resolveIdx(first, 0),
     endSegIdx: resolveIdx(segments[firstSpan.endArrIdx], firstSpan.endArrIdx),
     startSec: firstStart,
@@ -3423,28 +3477,106 @@ export function detectChapterSilenceAnchors(
     isOutro: false,
   });
 
-  let lastNonOutroStartSec = firstStart;
-
+  // -------------------------------------------------------------------------
+  // PHASE 1 (Priority): Definitive Large Silences (`gapBefore >= 1.30s`)
+  // -------------------------------------------------------------------------
+  let lastPhase1StartSec = firstStart;
   for (let i = 1; i < segments.length; i++) {
-    const prev = segments[i - 1];
-    const curr = segments[i];
-    const prevEnd = Number(prev.endSec) || 0;
-    const currStart = Number(curr.startSec) || 0;
+    const prevEnd = Number(segments[i - 1].endSec) || 0;
+    const currStart = Number(segments[i].startSec) || 0;
     const gapBefore = currStart - prevEnd;
-
-    if (gapBefore < SANDWICH_MIN_BEFORE_SEC - 1e-6) continue;
+    if (gapBefore < rule1Threshold - 1e-6) continue;
 
     const outroCheck = detectOutroSilencePoint(segments, i, gapBefore, totalDurationSec);
     if (outroCheck.isOutro) {
-      anchors.push({
-        segIdx: resolveIdx(curr, i),
+      outroAnchors.push({
+        segIdx: resolveIdx(segments[i], i),
         startSec: Number(Math.max(0, currStart).toFixed(2)),
         gapSec: Number(gapBefore.toFixed(2)),
-        detectionRule: gapBefore >= rule1Threshold - 1e-6 ? 'gap_before' : 'sandwich',
-        text: String(curr.text || '').replace(/\s+/g, ' ').trim(),
+        detectionRule: 'gap_before',
+        text: String(segments[i].text || '').replace(/\s+/g, ' ').trim(),
         isOutro: true,
         outroReason: outroCheck.reason,
       });
+      continue;
+    }
+
+    const safeStart = Number(Math.max(0, currStart).toFixed(2));
+    if (safeStart - lastPhase1StartSec < MIN_CONSECUTIVE_ANCHOR_GAP_SEC - 1e-6) {
+      continue;
+    }
+
+    const span = inspectChapterTitleSpan(segments, i, {
+      maxSegs: 5,
+      maxSpanSec: 7.0,
+      minGapAfterSec: SANDWICH_MIN_AFTER_SEC,
+    });
+    const mergedText = span.mergedText || String(segments[i].text || '').replace(/\s+/g, ' ').trim();
+
+    // Reject broken 1-word / detached-suffix fragments even on Rule 1
+    if (!isPlausibleChapterHeading(mergedText, false)) {
+      continue;
+    }
+
+    phase1Anchors.push({
+      segIdx: resolveIdx(segments[i], i),
+      endSegIdx: resolveIdx(segments[span.endArrIdx], span.endArrIdx),
+      startSec: safeStart,
+      gapSec: Number(gapBefore.toFixed(2)),
+      ...(span.gapAfterSec > 0 ? { gapAfterSec: span.gapAfterSec } : {}),
+      detectionRule: 'gap_before',
+      text: mergedText,
+      isOutro: false,
+    });
+    lastPhase1StartSec = safeStart;
+    if (span.endArrIdx > i) {
+      i = span.endArrIdx;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // PHASE 2 (Secondary): Double-Silence Sandwich (`0.85 <= gapBefore < 1.30`, `gapAfter >= 0.75`)
+  // ONLY accepted if NOT within ±20s of ANY Phase 1 anchor (or already-accepted Phase 2 anchor)
+  // AND passes strict false-heading filter!
+  // -------------------------------------------------------------------------
+  const phase2Anchors: ChapterSilenceAnchor[] = [];
+  const isNearExistingChapterAnchor = (sec: number): boolean => {
+    for (const a of phase1Anchors) {
+      if (Math.abs(sec - a.startSec) < MIN_CONSECUTIVE_ANCHOR_GAP_SEC - 1e-6) return true;
+    }
+    for (const a of phase2Anchors) {
+      if (Math.abs(sec - a.startSec) < MIN_CONSECUTIVE_ANCHOR_GAP_SEC - 1e-6) return true;
+    }
+    return false;
+  };
+
+  for (let i = 1; i < segments.length; i++) {
+    const prevEnd = Number(segments[i - 1].endSec) || 0;
+    const currStart = Number(segments[i].startSec) || 0;
+    const gapBefore = currStart - prevEnd;
+
+    if (gapBefore < SANDWICH_MIN_BEFORE_SEC - 1e-6) continue;
+    if (gapBefore >= rule1Threshold - 1e-6) continue; // Already handled in Phase 1
+
+    const outroCheck = detectOutroSilencePoint(segments, i, gapBefore, totalDurationSec);
+    if (outroCheck.isOutro) {
+      const safeStart = Number(Math.max(0, currStart).toFixed(2));
+      if (!outroAnchors.some((o) => Math.abs(o.startSec - safeStart) < 1.0)) {
+        outroAnchors.push({
+          segIdx: resolveIdx(segments[i], i),
+          startSec: safeStart,
+          gapSec: Number(gapBefore.toFixed(2)),
+          detectionRule: 'sandwich',
+          text: String(segments[i].text || '').replace(/\s+/g, ' ').trim(),
+          isOutro: true,
+          outroReason: outroCheck.reason,
+        });
+      }
+      continue;
+    }
+
+    const safeStart = Number(Math.max(0, currStart).toFixed(2));
+    if (isNearExistingChapterAnchor(safeStart)) {
       continue;
     }
 
@@ -3454,36 +3586,32 @@ export function detectChapterSilenceAnchors(
       minGapAfterSec: SANDWICH_MIN_AFTER_SEC,
     });
 
-    const matchesRule1 = gapBefore >= rule1Threshold - 1e-6;
-    const matchesRule2 = span.isSandwich && gapBefore >= SANDWICH_MIN_BEFORE_SEC - 1e-6;
+    if (!span.isSandwich) continue;
 
-    if (!matchesRule1 && !matchesRule2) continue;
-
-    const safeStart = Number(Math.max(0, currStart).toFixed(2));
-    // Enforce >= 20s minimum guard between consecutive chapter anchors so the same chapter is never added twice
-    if (safeStart - lastNonOutroStartSec < MIN_CONSECUTIVE_ANCHOR_GAP_SEC - 1e-6) {
+    const mergedText = span.mergedText || String(segments[i].text || '').replace(/\s+/g, ' ').trim();
+    if (!isPlausibleChapterHeading(mergedText, true)) {
       continue;
     }
 
-    anchors.push({
-      segIdx: resolveIdx(curr, i),
+    phase2Anchors.push({
+      segIdx: resolveIdx(segments[i], i),
       endSegIdx: resolveIdx(segments[span.endArrIdx], span.endArrIdx),
       startSec: safeStart,
       gapSec: Number(gapBefore.toFixed(2)),
       ...(span.gapAfterSec > 0 ? { gapAfterSec: span.gapAfterSec } : {}),
-      detectionRule: matchesRule2 && !matchesRule1 ? 'sandwich' : 'gap_before',
-      text: span.mergedText || String(curr.text || '').replace(/\s+/g, ' ').trim(),
+      detectionRule: 'sandwich',
+      text: mergedText,
       isOutro: false,
     });
 
-    lastNonOutroStartSec = safeStart;
-    // Skip past the merged short title segments so inner pauses aren't re-evaluated
     if (span.endArrIdx > i) {
       i = span.endArrIdx;
     }
   }
 
-  return anchors;
+  return [...phase1Anchors, ...phase2Anchors, ...outroAnchors].sort(
+    (a, b) => a.startSec - b.startSec
+  );
 }
 
 /**
@@ -3573,9 +3701,6 @@ const CHAPTER_TRAILING_DANGLING_TR = new Set([
   'olan',
   'olarak',
 ]);
-
-const LONG_BLOCK_TRANSITION_RE =
-  /^(?:şimdi|peki(?:\s+ama|\s+ya)?|ikinci\s+olarak|üçüncü\s+olarak|dördüncü\s+olarak|bölüm\s+\d+|gelelim|yıllar\s+sonra|yüzyıllar\s+sonra|aradan\s+(?:yıllar|zaman|asırlar)\s+geç|ancak\s+(?:asıl|gerçek|burada)|fakat\s+(?:asıl|işte)|işte\s+(?:tam\s+bu|o\s+an|burada)|öte\s+yandan|bir\s+diğer\s+(?:önemli|büyük)|bu\s+noktada|artık\s+yeni)\b/iu;
 
 function toTurkishTitleWord(word: string, isFirst: boolean): string {
   const clean = word.trim();
@@ -3786,7 +3911,8 @@ export function extractChapterTitlesOffline(
     };
   });
 
-  // Fallback for very long (> 6 min = 360s) gapless blocks: insert strong Turkish transition openers
+  // Strict fallback for very long (> 6 min = 360s) gapless blocks:
+  // ONLY allow points backed by a real >= 1.15s silence gap AND passing the strict heading filter (zero fake text guesses).
   const LONG_BLOCK_THRESHOLD_SEC = 360;
   const extraPoints: CandidateChapterPoint[] = [];
   const boundaries = [...points.map((p) => p.startSec), safeTotal];
@@ -3806,21 +3932,35 @@ export function extractChapterTitlesOffline(
       if (!seg.text) continue;
       if (OUTRO_CTA_RE.test(seg.text)) continue;
 
-      if (LONG_BLOCK_TRANSITION_RE.test(seg.text)) {
-        const lookahead = ordered
-          .slice(i, Math.min(ordered.length, i + 2))
-          .map((s) => s.text)
-          .join(' ');
-        if (OUTRO_CTA_RE.test(lookahead)) continue;
-        extraPoints.push({
-          segArrayIdx: i,
-          segIdx: seg.segIdx,
-          startSec: seg.startSec,
-          text: seg.text,
-          lookaheadText: lookahead,
-        });
-        lastPickedSec = seg.startSec;
-      }
+      const gapBefore = seg.startSec - ordered[i - 1].endSec;
+      if (gapBefore < 1.15 - 1e-6) continue;
+
+      const outroCheck = detectOutroSilencePoint(ordered, i, gapBefore, safeTotal);
+      if (outroCheck.isOutro) continue;
+
+      const span = inspectChapterTitleSpan(ordered, i, {
+        maxSegs: 5,
+        maxSpanSec: 7.0,
+        minGapAfterSec: 0.75,
+      });
+      const mergedText = span.mergedText || seg.text;
+      if (!isPlausibleChapterHeading(mergedText, true)) continue;
+
+      const lookahead = ordered
+        .slice(i, Math.min(ordered.length, Math.max(span.endArrIdx + 1, i + 2)))
+        .map((s) => s.text)
+        .join(' ');
+      if (OUTRO_CTA_RE.test(lookahead)) continue;
+
+      extraPoints.push({
+        segArrayIdx: i,
+        segIdx: seg.segIdx,
+        startSec: seg.startSec,
+        text: mergedText,
+        lookaheadText: lookahead,
+        snappedToSilenceGapSec: Number(gapBefore.toFixed(2)),
+      });
+      lastPickedSec = seg.startSec;
     }
   }
 
@@ -3867,6 +4007,429 @@ export function extractChapterTitlesOffline(
     chapters,
     detectedSilenceAnchors: validSilenceGapCount,
     skippedOutroAnchors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Optional 100%-Exact `script_tts_cleaned.txt` Chapter Heading Matcher
+// ---------------------------------------------------------------------------
+
+export interface TtsScriptChapterMatchResult {
+  chapters: OfflineChapterTitleEntry[];
+  parsedHeadings: string[];
+  matchedCount: number;
+  totalHeadings: number;
+  unmatchedHeadings: string[];
+}
+
+function cleanTtsScriptHeading(raw: string): string {
+  const source = String(raw || '').trim();
+  if (!source) return '';
+
+  // If the line contains `<short pause>` (or similar pause tag) between heading and body text,
+  // isolate the heading chunk before the pause tag (unless the pause tag was leading).
+  const pauseChunks = source
+    .split(/<\s*(?:short|long|medium|brief|extra)?\s*pause[^>]*>/gi)
+    .map((chunk) => chunk.replace(/<[^>]+>/g, ' ').replace(/={2,}/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter((chunk) => chunk.length > 0);
+
+  let text = pauseChunks.length > 0 ? pauseChunks[0] : source.replace(/<[^>]+>/g, ' ').trim();
+  if (pauseChunks.length > 1) {
+    const firstWordCount = text.split(/\s+/).filter(Boolean).length;
+    const secondWordCount = pauseChunks[1].split(/\s+/).filter(Boolean).length;
+    // If the very first chunk is just a tiny prefix like "Bölüm 1" or <6 chars, prefer/merge appropriately
+    if (text.length < 6 || (/^(?:bölüm|bolum|kısım|kisim|parça|parca)\s*\d+\s*[:\-–—.]*$/iu.test(text) && secondWordCount <= 12)) {
+      text = pauseChunks[1];
+    } else if (firstWordCount <= 2 && !/[.!?…]$/.test(text) && secondWordCount <= 8) {
+      text = `${text} ${pauseChunks[1]}`;
+    }
+  }
+
+  text = text
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/={2,}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // If a single line contains both a short heading sentence and a long body paragraph without a pause tag,
+  // take only the first sentence.
+  const wordTokens = text.split(/\s+/).filter(Boolean);
+  if (wordTokens.length > 16) {
+    const protectedText = text
+      .replace(/\bM\.\s*Ö\./gi, 'M__O__')
+      .replace(/\bM\.\s*S\./gi, 'M__S__')
+      .replace(/\bHz\./gi, 'Hz__')
+      .replace(/\bDr\./gi, 'Dr__')
+      .replace(/\bProf\./gi, 'Prof__')
+      .replace(/\byy\./gi, 'yy__');
+    const firstSent = protectedText.split(/(?<=[.!?…])\s+/)[0];
+    if (firstSent && firstSent.split(/\s+/).filter(Boolean).length >= 2 && firstSent.split(/\s+/).filter(Boolean).length <= 14) {
+      text = firstSent
+        .replace(/M__O__/g, 'M.Ö.')
+        .replace(/M__S__/g, 'M.S.')
+        .replace(/Hz__/g, 'Hz.')
+        .replace(/Dr__/g, 'Dr.')
+        .replace(/Prof__/g, 'Prof.')
+        .replace(/yy__/g, 'yy.');
+    }
+  }
+
+  text = text
+    .replace(/^["“”'«»\-–—•:\s]+/, '')
+    .replace(/["“”'«»\s]+$/, '')
+    .trim();
+
+  // Strip trailing period unless it belongs to a known Turkish abbreviation (e.g. M.Ö., M.S.)
+  text = text.replace(/\.$/, (m, _off, full) =>
+    /(?:M\.Ö|M\.S|Hz|Dr|Prof|yy)$/i.test(String(full).slice(0, -1)) ? m : ''
+  );
+  text = text.replace(/[,;:]+$/, '').trim();
+  return text;
+}
+
+/**
+ * Parses chapter headings marked with `[BÖLÜM BAŞI...]` (or `=== PARÇA ... [BÖLÜM BAŞI...] ===`)
+ * from a `script_tts_cleaned.txt` file, stripping `<short pause>` and SSML tags.
+ */
+export function parseTtsCleanedChapterHeadings(scriptText: string): string[] {
+  const normalized = String(scriptText || '').replace(/^\uFEFF/, '');
+  if (!normalized.trim()) return [];
+
+  const lines = normalized.split(/\r?\n/);
+  const headings: string[] = [];
+  const CHAPTER_MARKER_RE = /\[B[ÖO]L[ÜU]M\s+BA[ŞS]I([^\]]*)\]/iu;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i].trim();
+    if (!rawLine) continue;
+
+    const markerMatch = rawLine.match(CHAPTER_MARKER_RE);
+    if (!markerMatch) continue;
+
+    const markerFull = markerMatch[0];
+    const markerInner = String(markerMatch[1] || '').trim();
+    // Never treat an explicit outro/closing marker as a chapter heading
+    if (/\b(?:kapan[ıi][şs]|outro)\b/i.test(markerFull)) continue;
+
+    let candidateHeading = '';
+
+    // 1) Check for inline heading text immediately after the closing `]` (excluding `===` separators)
+    const afterBracket = rawLine
+      .slice((markerMatch.index ?? 0) + markerFull.length)
+      .replace(/={2,}/g, ' ')
+      .replace(/^[\s\-–—:|]+/, '')
+      .trim();
+    if (afterBracket.length >= 6) {
+      candidateHeading = cleanTtsScriptHeading(afterBracket);
+    }
+
+    // 2) Otherwise look ahead for the first non-empty non-separator content line
+    if (!candidateHeading) {
+      for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
+        const nextLine = lines[j].trim();
+        if (!nextLine) continue;
+        // Stop if another structural marker starts immediately
+        if (CHAPTER_MARKER_RE.test(nextLine)) break;
+        // Skip pure separator lines like `=== PARÇA 2 ===` or `---` or pure `[TAG]` lines
+        if (/^={2,}.*={2,}$/.test(nextLine)) continue;
+        if (/^[-–—_=*~]{3,}$/.test(nextLine)) continue;
+        if (/^\[[^\]]+\]$/.test(nextLine)) continue;
+        if (/^<\s*(?:short|long|medium|brief|extra)?\s*pause[^>]*>$/i.test(nextLine)) continue;
+
+        const cleaned = cleanTtsScriptHeading(nextLine);
+        if (cleaned.length >= 4) {
+          candidateHeading = cleaned;
+          i = j;
+          break;
+        }
+      }
+    }
+
+    // 3) Fallback: heading embedded inside the bracket after a colon/dash, e.g. `[BÖLÜM BAŞI: Taşların Sırrı]`
+    if (!candidateHeading && markerInner) {
+      const innerAfterSep = markerInner.replace(/^[\s:\-–—|]+/, '').trim();
+      if (
+        innerAfterSep.length >= 6 &&
+        !/^(?:\d+\.?\s*)?(?:b[öo]l[üu]m|par[çc]a|k[ıi]s[ıi]m)\s*\d*$/i.test(innerAfterSep)
+      ) {
+        candidateHeading = cleanTtsScriptHeading(innerAfterSep);
+      }
+    }
+
+    if (candidateHeading) {
+      headings.push(candidateHeading);
+    }
+  }
+
+  return headings;
+}
+
+function normalizeTurkishForChapterMatch(text: string): {
+  words: string[];
+  compact: string;
+} {
+  const folded = String(text || '')
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ç/g, 'c')
+    .replace(/ğ/g, 'g')
+    .replace(/ı/g, 'i')
+    .replace(/i̇/g, 'i')
+    .replace(/ö/g, 'o')
+    .replace(/ş/g, 's')
+    .replace(/ü/g, 'u')
+    .replace(/[âä]/g, 'a')
+    .replace(/[îï]/g, 'i')
+    .replace(/[ûü]/g, 'u');
+
+  const words = folded
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 0);
+
+  const compact = words.join('');
+  return { words, compact };
+}
+
+function charTrigramDice(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 3 || b.length < 3) {
+    return a.includes(b) || b.includes(a) ? 0.75 : 0;
+  }
+  const gramsA = new Map<string, number>();
+  for (let i = 0; i <= a.length - 3; i++) {
+    const g = a.slice(i, i + 3);
+    gramsA.set(g, (gramsA.get(g) || 0) + 1);
+  }
+  let shared = 0;
+  const totalA = a.length - 2;
+  const totalB = b.length - 2;
+  for (let i = 0; i <= b.length - 3; i++) {
+    const g = b.slice(i, i + 3);
+    const count = gramsA.get(g) || 0;
+    if (count > 0) {
+      shared += 1;
+      gramsA.set(g, count - 1);
+    }
+  }
+  return (2 * shared) / (totalA + totalB);
+}
+
+function turkishWordSimilarityMatch(w1: string, w2: string): boolean {
+  if (!w1 || !w2) return false;
+  if (w1 === w2) return true;
+  if (w1.length >= 4 && w2.length >= 4 && (w1.startsWith(w2.slice(0, 4)) || w2.startsWith(w1.slice(0, 4)))) {
+    return true;
+  }
+  if (w1.length >= 5 && w2.length >= 5 && charTrigramDice(w1, w2) >= 0.55) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Matches exact chapter headings parsed from `script_tts_cleaned.txt` chronologically
+ * against Deepgram/SRT transcript segments, locking each heading to its exact timestamp.
+ */
+export function matchTtsScriptChaptersToSegments(
+  scriptText: string,
+  segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
+  options?: {
+    totalDurationSec?: number;
+    defaultDurationSec?: number;
+  }
+): TtsScriptChapterMatchResult {
+  const parsedHeadings = parseTtsCleanedChapterHeadings(scriptText);
+  if (parsedHeadings.length === 0 || segments.length === 0) {
+    return {
+      chapters: [],
+      parsedHeadings,
+      matchedCount: 0,
+      totalHeadings: parsedHeadings.length,
+      unmatchedHeadings: [...parsedHeadings],
+    };
+  }
+
+  const ordered: IndexedSegmentAnchor[] = segments.map((s, i) => ({
+    segIdx:
+      typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
+        ? Math.floor(s.segIdx)
+        : typeof s.idx === 'number' && Number.isFinite(s.idx)
+          ? Math.floor(s.idx)
+          : i,
+    startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
+    endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
+    text: String(s.text || '').replace(/\s+/g, ' ').trim(),
+  }));
+
+  const safeVisDur = Math.max(3, Math.min(15, Number(options?.defaultDurationSec) || 7));
+  const segNorm = ordered.map((s) => normalizeTurkishForChapterMatch(s.text));
+  const gapBeforeArr = ordered.map((s, i) =>
+    i === 0 ? 0 : Number(Math.max(0, s.startSec - ordered[i - 1].endSec).toFixed(2))
+  );
+
+  const matchedChapters: OfflineChapterTitleEntry[] = [];
+  const unmatchedHeadings: string[] = [];
+  let searchStartArrIdx = 0;
+
+  for (let hIdx = 0; hIdx < parsedHeadings.length; hIdx++) {
+    const heading = parsedHeadings[hIdx];
+    const hNorm = normalizeTurkishForChapterMatch(heading);
+    const hMeaningful = hNorm.words.filter((w) => w.length >= 2);
+    const hTargetWords = hMeaningful.length > 0 ? hMeaningful : hNorm.words;
+
+    if (!hNorm.compact || hTargetWords.length === 0) {
+      unmatchedHeadings.push(heading);
+      continue;
+    }
+
+    let bestScore = -1;
+    let bestTextScore = 0;
+    let bestStartIdx = -1;
+    let bestEndIdx = -1;
+
+    for (let i = searchStartArrIdx; i < ordered.length; i++) {
+      const firstNorm = segNorm[i];
+      if (!firstNorm.compact) continue;
+
+      // Fast start-alignment gate: the starting segment `i` MUST overlap the opening of the heading
+      // so an earlier narrative sentence (like seg #223 before #224) can never steal the match.
+      const hLeadingWords = hTargetWords.slice(0, Math.min(3, hTargetWords.length));
+      const firstHasLeadingOverlap = firstNorm.words.some((fw) =>
+        hLeadingWords.some((hw) => turkishWordSimilarityMatch(fw, hw))
+      );
+      const firstCompactPrefixCheck =
+        hNorm.compact.startsWith(firstNorm.compact.slice(0, Math.min(6, firstNorm.compact.length))) ||
+        firstNorm.compact.includes(hNorm.compact.slice(0, Math.min(8, hNorm.compact.length))) ||
+        charTrigramDice(
+          firstNorm.compact,
+          hNorm.compact.slice(0, Math.max(firstNorm.compact.length, 10))
+        ) >= 0.42;
+
+      if (!firstHasLeadingOverlap && !firstCompactPrefixCheck) {
+        continue;
+      }
+
+      const maxJ = Math.min(ordered.length - 1, i + 5);
+      let prevMatchedWordCount = -1;
+
+      for (let j = i; j <= maxJ; j++) {
+        if (j > i && ordered[j].endSec - ordered[i].startSec > 12.0) break;
+
+        const windowWords: string[] = [];
+        let windowCompact = '';
+        for (let k = i; k <= j; k++) {
+          for (const w of segNorm[k].words) windowWords.push(w);
+          windowCompact += segNorm[k].compact;
+        }
+        if (!windowCompact) continue;
+
+        let matchedWords = 0;
+        for (const hw of hTargetWords) {
+          if (windowWords.some((ww) => turkishWordSimilarityMatch(ww, hw))) {
+            matchedWords += 1;
+          }
+        }
+
+        // Stop extending the window if adding segment `j` didn't match any new heading word
+        if (j > i && matchedWords <= prevMatchedWordCount) {
+          break;
+        }
+        prevMatchedWordCount = matchedWords;
+
+        const wordRecall = matchedWords / hTargetWords.length;
+
+        // Compare against prefix slice when a single segment contains heading + following narration
+        const prefixSliceLen = Math.max(
+          hNorm.compact.length,
+          Math.min(windowCompact.length, Math.round(hNorm.compact.length * 1.25) + 6)
+        );
+        const comparedCompact =
+          j === i && windowCompact.length > prefixSliceLen
+            ? windowCompact.slice(0, prefixSliceLen)
+            : windowCompact;
+
+        const dice = charTrigramDice(hNorm.compact, comparedCompact);
+
+        let substringBonus = 0;
+        const idxInWindow = windowCompact.indexOf(hNorm.compact);
+        if (idxInWindow === 0) {
+          substringBonus = 0.28;
+        } else if (idxInWindow > 0 && idxInWindow <= 12) {
+          substringBonus = 0.2 - idxInWindow * 0.012;
+        } else if (
+          hNorm.compact.startsWith(windowCompact) &&
+          windowCompact.length / hNorm.compact.length >= 0.7
+        ) {
+          substringBonus = 0.16;
+        }
+
+        // Extra precision when the first word of segment `i` aligns with the first word of the heading
+        const firstWordBonus =
+          firstNorm.words.length > 0 && turkishWordSimilarityMatch(firstNorm.words[0], hTargetWords[0])
+            ? 0.12
+            : 0;
+
+        // Slight penalty if window has excessive unrelated trailing words
+        const excessRatio =
+          windowWords.length > hTargetWords.length + 4 && j > i
+            ? Math.min(0.18, (windowWords.length - hTargetWords.length - 4) * 0.025)
+            : 0;
+
+        const textScore = wordRecall * 0.55 + dice * 0.45 + substringBonus + firstWordBonus - excessRatio;
+
+        // Silence boundary bonus reinforces real TTS chapter pauses without letting silence alone beat text
+        let silenceBonus = 0;
+        const gapBefore = gapBeforeArr[i];
+        if (gapBefore >= 1.3 - 1e-6) {
+          silenceBonus = 0.16;
+        } else if (gapBefore >= 0.85 - 1e-6) {
+          silenceBonus = 0.1;
+        } else if (i === 0 && hIdx === 0) {
+          silenceBonus = 0.1;
+        }
+
+        const totalScore = textScore + silenceBonus;
+        if (textScore >= 0.5 && totalScore > bestScore) {
+          bestScore = totalScore;
+          bestTextScore = textScore;
+          bestStartIdx = i;
+          bestEndIdx = j;
+        }
+      }
+    }
+
+    if (bestStartIdx >= 0 && bestTextScore >= 0.5) {
+      const matchedSeg = ordered[bestStartIdx];
+      const lookahead = ordered
+        .slice(bestStartIdx, Math.min(ordered.length, Math.max(bestEndIdx + 1, bestStartIdx + 2)))
+        .map((s) => s.text)
+        .join(' ');
+      const chapterNum = matchedChapters.length + 1;
+      const gapBefore = gapBeforeArr[bestStartIdx];
+
+      matchedChapters.push({
+        startSec: matchedSeg.startSec,
+        startSegIdx: matchedSeg.segIdx,
+        durationSec: safeVisDur,
+        eyebrow: deriveTurkishChapterEyebrow(`${heading} ${lookahead}`, chapterNum),
+        title: heading,
+        ...(gapBefore >= 0.85 - 1e-6 ? { snappedToSilenceGapSec: gapBefore } : {}),
+      });
+
+      searchStartArrIdx = Math.min(ordered.length, Math.max(bestStartIdx + 1, bestEndIdx + 1));
+    } else {
+      unmatchedHeadings.push(heading);
+    }
+  }
+
+  return {
+    chapters: matchedChapters,
+    parsedHeadings,
+    matchedCount: matchedChapters.length,
+    totalHeadings: parsedHeadings.length,
+    unmatchedHeadings,
   };
 }
 
@@ -6672,8 +7235,10 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
 
   /**
    * POST /api/extract-chapter-titles
-   * Supports mode: 'offline' (default, 0-AI 1.75s silence anchor engine + outro guard)
-   * | 'ai' (Gemini with silence anchors, outro guard, and automatic offline fallback on 429/503).
+   * Supports:
+   * - Optional `ttsCleanedScript`: 100%-exact chapter heading extraction from `[BÖLÜM BAŞI]` markers matched to Deepgram timestamps
+   * - `mode: 'offline'` (default, 0-AI 1.75s silence anchor engine + double-silence sandwich + outro guard)
+   * - `mode: 'ai'` (Gemini with silence anchors, outro guard, and automatic offline fallback on 429/503).
    */
   app.post('/api/extract-chapter-titles', async (req, res) => {
     try {
@@ -6684,6 +7249,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         defaultDurationSec = 7,
         model = 'gemini-4-hydrogen',
         mode = 'offline',
+        ttsCleanedScript,
       } = req.body as {
         indexedSegments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
         segments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
@@ -6691,6 +7257,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         defaultDurationSec?: number;
         model?: string;
         mode?: 'offline' | 'ai';
+        ttsCleanedScript?: string;
       };
 
       const inputSegs =
@@ -6722,6 +7289,37 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         Number(totalDurationSec) || orderedChapterSegs[orderedChapterSegs.length - 1].endSec
       );
       const safeDefaultVisDur = Math.max(3, Math.min(15, Number(defaultDurationSec) || 7));
+
+      // Optional 100%-Exact `script_tts_cleaned.txt` matcher (0-AI, locks exact headings to exact transcript timestamps)
+      if (typeof ttsCleanedScript === 'string' && ttsCleanedScript.trim().length > 0) {
+        const scriptMatch = matchTtsScriptChaptersToSegments(ttsCleanedScript, orderedChapterSegs, {
+          totalDurationSec: safeDur,
+          defaultDurationSec: safeDefaultVisDur,
+        });
+        if (scriptMatch.totalHeadings === 0) {
+          res.status(400).json({
+            error:
+              'Yüklenen dosyada [BÖLÜM BAŞI] işareti bulunamadı. Lütfen script_tts_cleaned.txt dosyasını seçin.',
+          });
+          return;
+        }
+        if (scriptMatch.chapters.length === 0) {
+          res.status(400).json({
+            error: `Metinde ${scriptMatch.totalHeadings} adet [BÖLÜM BAŞI] başlığı bulundu ancak yüklü transkriptle eşleşmedi. Doğru ses/SRT dosyasının yüklü olduğundan emin olun.`,
+          });
+          return;
+        }
+        res.json({
+          chapters: scriptMatch.chapters,
+          modelUsed: `script_tts_cleaned.txt (%100 Kesin · ${scriptMatch.matchedCount}/${scriptMatch.totalHeadings})`,
+          modeUsed: 'offline',
+          matchedHeadingsCount: scriptMatch.matchedCount,
+          totalScriptHeadingsCount: scriptMatch.totalHeadings,
+          unmatchedHeadings: scriptMatch.unmatchedHeadings,
+        });
+        return;
+      }
+
       const requestedMode: 'offline' | 'ai' = mode === 'ai' ? 'ai' : 'offline';
 
       // Default 0-AI Traditional Chapter Title Engine (0 quota, instant, outro-protected)

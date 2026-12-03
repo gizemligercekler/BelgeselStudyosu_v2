@@ -1124,6 +1124,7 @@ export async function extractChapterTitlesWithHydrogen(
   options?: ApiCallOptions & {
     mode?: 'offline' | 'ai';
     defaultDurationSec?: number;
+    ttsCleanedScript?: string;
     onProgress?: (progress: ChapterTitleProgress) => void;
   }
 ): Promise<{ chapters: ChapterTitleEntry[]; modelUsed: string; modeUsed?: 'offline' | 'ai' }> {
@@ -1131,14 +1132,16 @@ export async function extractChapterTitlesWithHydrogen(
     throw new Error('Bölüm başlıkları çıkarmak için önce transkript çıkarılmalı veya .SRT yüklenmelidir.');
   }
 
-  const mode: 'offline' | 'ai' = options?.mode === 'ai' ? 'ai' : 'offline';
+  const hasTtsScript = Boolean(options?.ttsCleanedScript && options.ttsCleanedScript.trim().length > 0);
+  const mode: 'offline' | 'ai' = hasTtsScript ? 'offline' : options?.mode === 'ai' ? 'ai' : 'offline';
   const maxSegEnd = transcriptSegments.reduce((m, s) => Math.max(m, s.endSec), 0);
   const effectiveTotal = round2(Math.max(2, totalDurationSec || maxSegEnd));
   const defaultDurationSec = Math.max(3, Math.min(15, options?.defaultDurationSec ?? 7));
 
   options?.onProgress?.({
-    message:
-      mode === 'ai'
+    message: hasTtsScript
+      ? 'script_tts_cleaned.txt [BÖLÜM BAŞI] başlıkları transkriptle birebir eşleştiriliyor...'
+      : mode === 'ai'
         ? 'AI ile belgeseldeki ana bölüm geçişleri ve başlıklar üretiliyor...'
         : '1.75 sn sessizlik çapalarından bölüm başlıkları anında çıkarılıyor (0-AI)...',
   });
@@ -1178,9 +1181,14 @@ export async function extractChapterTitlesWithHydrogen(
         defaultDurationSec,
         mode,
         model: 'gemini-4-hydrogen',
+        ...(hasTtsScript ? { ttsCleanedScript: options?.ttsCleanedScript } : {}),
       }),
     },
-    mode === 'ai' ? 'Bölüm geçişi tespiti (AI)' : 'Bölüm geçişi tespiti (0-AI)',
+    hasTtsScript
+      ? 'script_tts_cleaned.txt kesin bölüm eşleme'
+      : mode === 'ai'
+        ? 'Bölüm geçişi tespiti (AI)'
+        : 'Bölüm geçişi tespiti (0-AI)',
     options
   );
 

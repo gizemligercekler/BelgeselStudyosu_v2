@@ -175,6 +175,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const selectiveAbortRef = useRef<AbortController | null>(null);
   const chapterAbortRef = useRef<AbortController | null>(null);
   const syncAuditAbortRef = useRef<AbortController | null>(null);
+  const ttsScriptInputRef = useRef<HTMLInputElement>(null);
 
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
@@ -655,7 +656,10 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setSelectiveViewMode('edit');
   };
 
-  const handleExtractChapterTitles = async (mode: 'offline' | 'ai' = 'offline') => {
+  const handleExtractChapterTitles = async (
+    mode: 'offline' | 'ai' = 'offline',
+    ttsCleanedScript?: string
+  ) => {
     if (segments.length === 0) {
       setChapterError('Önce ses dosyasından transkript çıkarın veya hazır bir .SRT dosyası yükleyin.');
       return;
@@ -683,6 +687,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         {
           mode,
           defaultDurationSec: chapterTitleStyle.defaultDurationSec,
+          ...(ttsCleanedScript ? { ttsCleanedScript } : {}),
           signal: controller.signal,
           onProgress: (p) => setChapterProgress(p),
           onRetryWait: (notice) => setChapterRetryNotice(notice),
@@ -708,6 +713,23 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       setChapterProgress(null);
       setChapterRetryNotice(null);
       chapterAbortRef.current = null;
+    }
+  };
+
+  const handleLoadTtsCleanedScriptFile = async (file: File) => {
+    if (segments.length === 0) {
+      setChapterError('Önce ses dosyasından transkript çıkarın veya hazır bir .SRT dosyası yükleyin.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (!text.trim()) {
+        setChapterError('Seçilen metin dosyası boş.');
+        return;
+      }
+      await handleExtractChapterTitles('offline', text);
+    } catch {
+      setChapterError('script_tts_cleaned.txt dosyası okunamadı.');
     }
   };
 
@@ -1848,27 +1870,49 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="space-y-2">
+                <input
+                  ref={ttsScriptInputRef}
+                  type="file"
+                  accept=".txt,text/plain"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file) void handleLoadTtsCleanedScriptFile(file);
+                  }}
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
+                    onClick={() => void handleExtractChapterTitles('offline')}
+                    className={`flex flex-1 items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      segments.length > 0
+                        ? 'cursor-pointer border-[#D99B26]/50 bg-[#D99B26]/14 text-[#F1F5F9] hover:bg-[#D99B26]/24'
+                        : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
+                    }`}
+                  >
+                    <span>⚡ 1.75sn Sessizlikten Anında Bul (0-AI)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
+                    onClick={() => void handleExtractChapterTitles('ai')}
+                    title="Gemini API kotası kullanarak sinematik bölüm başlıkları türet (hata verirse otomatik 0-AI yedeğe düşer)"
+                    className="shrink-0 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-2 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#D99B26]/40 hover:text-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    AI ile Başlıklandır
+                  </button>
+                </div>
                 <button
                   type="button"
                   disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
-                  onClick={() => void handleExtractChapterTitles('offline')}
-                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                    segments.length > 0
-                      ? 'cursor-pointer border-[#D99B26]/50 bg-[#D99B26]/14 text-[#F1F5F9] hover:bg-[#D99B26]/24'
-                      : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
-                  }`}
+                  onClick={() => ttsScriptInputRef.current?.click()}
+                  title="Opsiyonel: script_tts_cleaned.txt dosyasındaki [BÖLÜM BAŞI] işaretlerinden gerçek başlıkları transkripte %100 kesinlikle eşle (0-AI)"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-400/25 bg-emerald-500/8 px-3 py-1.5 text-[11px] font-medium text-emerald-200 transition-colors hover:border-emerald-400/45 hover:bg-emerald-500/16 disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  <span>⚡ 1.75sn Sessizlikten Anında Bul (0-AI)</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
-                  onClick={() => void handleExtractChapterTitles('ai')}
-                  title="Gemini API kotası kullanarak sinematik bölüm başlıkları türet (hata verirse otomatik 0-AI yedeğe düşer)"
-                  className="shrink-0 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-2 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#D99B26]/40 hover:text-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  AI ile Başlıklandır
+                  <span>📄 script_tts_cleaned.txt Yükle (%100 Kesin)</span>
                 </button>
               </div>
             )}
