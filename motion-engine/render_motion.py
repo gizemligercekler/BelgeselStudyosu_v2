@@ -45,7 +45,8 @@ if hasattr(sys.stderr, "reconfigure"):
 WIDTH = 1920
 HEIGHT = 1080
 FPS = 30
-JPEG_QUALITY = 94
+JPEG_QUALITY = 88
+MIN_VALID_MP4_BYTES = 10_000
 
 ENGINE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = ENGINE_DIR / "templates"
@@ -163,9 +164,9 @@ def render_html_to_mp4(
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "veryfast",
         "-crf",
-        "17",
+        "18",
         "-pix_fmt",
         "yuv420p",
         "-r",
@@ -223,7 +224,11 @@ def render_html_to_mp4(
             t_sec = frame_idx / float(FPS)
             if has_set_time:
                 page.evaluate("([t, d]) => window.setTime(t, d)", [t_sec, float(duration_sec)])
-            jpg_bytes = page.screenshot(type="jpeg", quality=JPEG_QUALITY)
+            jpg_bytes = page.screenshot(
+                type="jpeg",
+                quality=JPEG_QUALITY,
+                animations="disabled",
+            )
             proc.stdin.write(jpg_bytes)
 
         proc.stdin.close()
@@ -318,6 +323,15 @@ def matches_scene_filter(scene: dict[str, Any], index_1based: int, scene_id_filt
     return target in candidates
 
 
+def save_timeline_atomic(timeline_path: Path, timeline: dict[str, Any]) -> None:
+    """Atomically persists timeline.json via a sibling .tmp file and os.replace."""
+    tmp_tl = timeline_path.with_suffix(".tmp.json")
+    with tmp_tl.open("w", encoding="utf-8") as f:
+        json.dump(timeline, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp_tl, timeline_path)
+
+
 def run_batch_mode(args: argparse.Namespace) -> int:
     from playwright.sync_api import sync_playwright
 
@@ -366,7 +380,6 @@ def run_batch_mode(args: argparse.Namespace) -> int:
 
     rendered_count = 0
     skipped_count = 0
-    updated_any = False
 
     with sync_playwright() as p:
         browser: Any = None
@@ -396,8 +409,12 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                 out_path = motion_dir / filename
                 rel_path = f"media/motion/{filename}"
 
-                if out_path.is_file() and out_path.stat().st_size > 0 and not args.force:
-                    safe_log("INFO", f"Scene #{order_num:02d}: exists ({rel_path}), skipping (use --force to overwrite).")
+                existing_size = out_path.stat().st_size if out_path.is_file() else 0
+                if existing_size > MIN_VALID_MP4_BYTES and not args.force:
+                    safe_log(
+                        "INFO",
+                        f"Scene #{order_num:02d}: valid MP4 exists ({rel_path}, {existing_size} B), skipping & linking (use --force to overwrite).",
+                    )
                     skipped_count += 1
                 else:
                     html_path = resolve_template_html(
@@ -414,26 +431,20 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                     render_html_to_mp4(browser, html_path, data, render_dur, out_path)
                     rendered_count += 1
 
-                # Sync timeline.json scene metadata
+                # Sync scene metadata and IMMEDIATELY persist timeline.json atomically so progress survives interruptions
                 motion_spec["renderedPath"] = rel_path
                 sc["filename"] = rel_path
                 sc["videoClips"] = [{"path": rel_path, "durationSec": round(render_dur, 2)}]
                 sc["status"] = "ready"
-                updated_any = True
+                save_timeline_atomic(timeline_path, timeline)
         finally:
             if browser is not None:
                 browser.close()
 
-    if updated_any:
-        tmp_tl = timeline_path.with_suffix(".tmp.json")
-        with tmp_tl.open("w", encoding="utf-8") as f:
-            json.dump(timeline, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.replace(tmp_tl, timeline_path)
-        safe_log(
-            "OK",
-            f"Updated {timeline_path.name} (rendered={rendered_count}, skipped={skipped_count}).",
-        )
+    safe_log(
+        "OK",
+        f"Updated {timeline_path.name} (rendered={rendered_count}, skipped={skipped_count}).",
+    )
 
     return 0
 
