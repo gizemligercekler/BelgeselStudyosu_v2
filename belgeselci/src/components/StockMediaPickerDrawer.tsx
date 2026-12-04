@@ -3,11 +3,13 @@ import {
   AlertCircle,
   Check,
   Download,
+  ExternalLink,
   Film,
   Image as ImageIcon,
   Loader2,
   Plus,
   Search,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -20,6 +22,7 @@ import {
   downloadStockMedia,
   searchStockMedia,
   StockDownloadResponse,
+  uploadSceneMediaFile,
 } from '../services/editorApi';
 
 interface StockMediaPickerDrawerProps {
@@ -189,7 +192,56 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [isUploadingLocal, setIsUploadingLocal] = useState(false);
   const [lastSuccessMsg, setLastSuccessMsg] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleOpenPexelsBrowser = () => {
+    const searchTerm = (query || initialQuery || 'nature landscape').trim();
+    const pathPrefix = mediaKind === 'video' ? 'videos/' : '';
+    const url = `https://www.pexels.com/search/${pathPrefix}${encodeURIComponent(searchTerm)}/?orientation=landscape`;
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleUploadLocalFile = async (file: File) => {
+    setIsUploadingLocal(true);
+    setError(null);
+    setLastSuccessMsg(null);
+    try {
+      const activeSlug = projectSlug || (await onEnsureProjectSlug());
+      const suffix = mediaKind === 'video' ? 'a' : undefined;
+      const uploaded = await uploadSceneMediaFile({
+        projectSlug: activeSlug,
+        file,
+        mediaKind,
+        sceneOrderNumber: scene.orderNumber,
+        suffix,
+      });
+      const syntheticCandidate: StockMediaCandidate = {
+        id: `local_upload_${Date.now()}`,
+        source: 'local',
+        mediaKind,
+        title: file.name,
+        thumbnailUrl: uploaded.previewUrl,
+        previewUrl: uploaded.previewUrl,
+        downloadUrl: uploaded.previewUrl,
+        width: 1920,
+        height: 1080,
+        durationSec:
+          typeof uploaded.durationSec === 'number' && uploaded.durationSec > 0
+            ? uploaded.durationSec
+            : undefined,
+        author: 'Yerel Yükleme',
+        license: 'Kişisel Dosya',
+      };
+      onSelectDownloaded(uploaded, syntheticCandidate, 'replace');
+      setLastSuccessMsg(`Yüklendi ve sahneye atandı: ${uploaded.relativePath}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Yerel medya yüklenemedi.');
+    } finally {
+      setIsUploadingLocal(false);
+    }
+  };
 
   const runSearch = async (searchText: string) => {
     const trimmed = searchText.trim();
@@ -286,14 +338,29 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
 
       {/* Search Bar & Query Suggestions */}
       <div className="mt-3 space-y-2">
+        <input
+          ref={uploadInputRef}
+          type="file"
+          accept={
+            mediaKind === 'video'
+              ? '.mp4,.mov,.webm,video/mp4,video/quicktime,video/webm'
+              : '.jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp'
+          }
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void handleUploadLocalFile(file);
+            e.target.value = '';
+          }}
+        />
         <form
           onSubmit={(e) => {
             e.preventDefault();
             void runSearch(query);
           }}
-          className="flex items-center gap-2"
+          className="flex flex-wrap items-center gap-2"
         >
-          <div className="relative flex-1">
+          <div className="relative min-w-[200px] flex-1">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
             <input
               type="text"
@@ -314,6 +381,33 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
               <Search className="h-3.5 w-3.5 text-[#D99B26]" />
             )}
             <span>Ara</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleOpenPexelsBrowser}
+            title="Bu sorguyu Pexels.com'da yatay (16:9) filtreli olarak tarayıcıda aç"
+            className="flex items-center gap-1.5 rounded-md border border-emerald-400/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
+          >
+            <ExternalLink className="h-3.5 w-3.5 text-emerald-300" />
+            <span>🌐 Pexels&apos;te Ara</span>
+          </button>
+          <button
+            type="button"
+            disabled={isUploadingLocal}
+            onClick={() => uploadInputRef.current?.click()}
+            title={
+              mediaKind === 'video'
+                ? 'Bilgisayarınızdan .mp4/.mov/.webm klip seçip tek tıkla bu sahneye ata'
+                : 'Bilgisayarınızdan .jpg/.png/.webp görsel seçip tek tıkla bu sahneye ata'
+            }
+            className="flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-100 transition-colors hover:border-sky-400/65 hover:bg-sky-500/25 disabled:opacity-50"
+          >
+            {isUploadingLocal ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
+            ) : (
+              <Upload className="h-3.5 w-3.5 text-sky-300" />
+            )}
+            <span>📁 Bilgisayardan Yükle</span>
           </button>
         </form>
 

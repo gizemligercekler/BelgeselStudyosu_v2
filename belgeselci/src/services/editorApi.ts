@@ -1851,6 +1851,41 @@ export async function downloadStockMedia(params: {
   return result.data;
 }
 
+export interface UploadedSceneMediaResponse extends StockDownloadResponse {
+  durationSec?: number;
+}
+
+export async function uploadSceneMediaFile(params: {
+  projectSlug: string;
+  file: File;
+  mediaKind: StockMediaKind;
+  sceneOrderNumber: number;
+  suffix?: string;
+}): Promise<UploadedSceneMediaResponse> {
+  const headers: Record<string, string> = {
+    'Content-Type': params.file.type || 'application/octet-stream',
+    'x-media-filename': encodeURIComponent(params.file.name),
+    'x-media-kind': params.mediaKind,
+    'x-scene-order': String(params.sceneOrderNumber),
+  };
+  if (params.suffix) {
+    headers['x-clip-suffix'] = params.suffix;
+  }
+  const result = await runSingleFetch<UploadedSceneMediaResponse>(
+    `/api/projects/${encodeURIComponent(params.projectSlug)}/upload-scene-media`,
+    {
+      method: 'POST',
+      headers,
+      body: params.file,
+    },
+    'Yerel sahne medyası yükleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 export interface AutoFillStockResultItem {
   sceneId: string;
   orderNumber: number;
@@ -2136,6 +2171,7 @@ export async function startFinalProjectRender(
     chaptersAss?: string | null;
     cpu?: boolean;
     noSfx?: boolean;
+    noAiAudio?: boolean;
     workers?: number;
   }
 ): Promise<FinalRenderStatusResponse> {

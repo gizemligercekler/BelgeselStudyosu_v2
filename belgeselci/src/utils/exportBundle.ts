@@ -185,11 +185,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
   const events: string[] = [];
   const sorted = [...chapters]
     .filter((ch) => ch.title.trim().length > 0)
-    .sort((a, b) => a.startSec - b.startSec);
+    .sort((a, b) => {
+      const aSec = Number.isFinite(a.startSec) ? Math.max(0, a.startSec) : 0;
+      const bSec = Number.isFinite(b.startSec) ? Math.max(0, b.startSec) : 0;
+      return aSec - bSec;
+    });
 
   for (const ch of sorted) {
-    const startStr = formatAssTime(ch.startSec);
-    const endStr = formatAssTime(ch.startSec + Math.max(1.5, ch.durationSec));
+    const safeStart = Number.isFinite(ch.startSec) ? Math.max(0, ch.startSec) : 0;
+    // Start intro chapters (00:00) at 0.50s so libass fade-in never clips on frame 0
+    const assStart = safeStart < 0.5 ? 0.5 : safeStart;
+    const dur = Math.max(1.5, Number.isFinite(ch.durationSec) ? ch.durationSec : 7);
+    const startStr = formatAssTime(assStart);
+    const endStr = formatAssTime(assStart + dur);
     const cleanTitle = escapeAssText(ch.title);
     const cleanEyebrow = ch.eyebrow ? escapeAssText(ch.eyebrow.toLocaleUpperCase('tr-TR')) : '';
     const barHeight = cleanEyebrow ? Math.round(titleSize + eyebrowSize + 44) : Math.round(titleSize + 38);
@@ -288,11 +296,33 @@ export function buildTimelineJson(
         maxStaticImageSec: studioFlow.maxStaticImageSec,
         maxConsecutiveStatic: studioFlow.maxConsecutiveStatic,
         transitionDurationSec: studioFlow.transitionDurationSec,
-        enableSfx: studioFlow.enableSfx,
+        enableSfx: studioFlow.enableSfx === true,
         sfxVolumeDb: studioFlow.sfxVolumeDb,
+        enableAiVideoAudio: studioFlow.enableAiVideoAudio !== false,
+        aiVideoAudioVolumeDb:
+          typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
+          Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
+            ? studioFlow.aiVideoAudioVolumeDb
+            : -22,
         preferLocalLibrary: studioFlow.preferLocalLibrary !== false,
       }
     : undefined;
+
+  const sortedChapterTitles = includeChapters
+    ? [...chapterTitles]
+        .filter((ch) => ch.title.trim().length > 0)
+        .sort((a, b) => {
+          const aSec = Number.isFinite(a.startSec) ? Math.max(0, a.startSec) : 0;
+          const bSec = Number.isFinite(b.startSec) ? Math.max(0, b.startSec) : 0;
+          return aSec - bSec;
+        })
+        .map((ch) => ({
+          startSec: Number.isFinite(ch.startSec) ? Math.max(0, ch.startSec) : 0,
+          durationSec: Math.max(1.5, Number.isFinite(ch.durationSec) ? ch.durationSec : 7),
+          ...(ch.eyebrow?.trim() ? { eyebrow: ch.eyebrow.trim() } : {}),
+          title: ch.title.trim(),
+        }))
+    : [];
 
   return {
     schemaVersion: '2.0',
@@ -310,16 +340,11 @@ export function buildTimelineJson(
     ...(includeChapters
       ? {
           chapterTitleStyle,
-          chapterTitles: chapterTitles.map((ch) => ({
-            startSec: ch.startSec,
-            durationSec: ch.durationSec,
-            ...(ch.eyebrow?.trim() ? { eyebrow: ch.eyebrow.trim() } : {}),
-            title: ch.title.trim(),
-          })),
+          chapterTitles: sortedChapterTitles,
         }
       : {}),
     ...(studioFlowSummary ? { studioFlow: studioFlowSummary } : {}),
-    ...(studioFlow?.enableSfx !== false && sfxTrack.length > 0 ? { sfxTrack } : {}),
+    ...(studioFlow?.enableSfx === true && sfxTrack.length > 0 ? { sfxTrack } : {}),
     scenes: scenes.map((sc) => ({
       id: sc.id,
       orderNumber: sc.orderNumber,

@@ -211,6 +211,14 @@ export default function App() {
         typeof raw?.sfxVolumeDb === 'number'
           ? raw.sfxVolumeDb
           : DEFAULT_STUDIO_FLOW_SETTINGS.sfxVolumeDb,
+      enableAiVideoAudio:
+        typeof raw?.enableAiVideoAudio === 'boolean'
+          ? raw.enableAiVideoAudio
+          : DEFAULT_STUDIO_FLOW_SETTINGS.enableAiVideoAudio,
+      aiVideoAudioVolumeDb:
+        typeof raw?.aiVideoAudioVolumeDb === 'number'
+          ? raw.aiVideoAudioVolumeDb
+          : DEFAULT_STUDIO_FLOW_SETTINGS.aiVideoAudioVolumeDb,
       preferLocalLibrary:
         typeof raw?.preferLocalLibrary === 'boolean'
           ? raw.preferLocalLibrary
@@ -890,6 +898,15 @@ export default function App() {
     setStudioFlow((prev) => ({ ...prev, sfxVolumeDb: clamped }));
   };
 
+  const handleToggleEnableAiVideoAudio = (enabled: boolean) => {
+    setStudioFlow((prev) => ({ ...prev, enableAiVideoAudio: enabled }));
+  };
+
+  const handleChangeAiVideoAudioVolumeDb = (volumeDb: number) => {
+    const clamped = Math.max(-30, Math.min(-12, Math.round(volumeDb)));
+    setStudioFlow((prev) => ({ ...prev, aiVideoAudioVolumeDb: clamped }));
+  };
+
   const handleEnsureProjectSlug = async (preferredName?: string): Promise<string> => {
     const candidate =
       (preferredName || '').trim() ||
@@ -1362,6 +1379,8 @@ export default function App() {
             onAutoGenerateSfx={handleAutoGenerateSfx}
             onToggleEnableSfx={handleToggleEnableSfx}
             onChangeSfxVolumeDb={handleChangeSfxVolumeDb}
+            onToggleEnableAiVideoAudio={handleToggleEnableAiVideoAudio}
+            onChangeAiVideoAudioVolumeDb={handleChangeAiVideoAudioVolumeDb}
             onUploadCustomSelectiveSrt={(file) => void handleUploadCustomSelectiveSrt(file)}
             onBackToTimeline={() => setActiveStep(2)}
           />
