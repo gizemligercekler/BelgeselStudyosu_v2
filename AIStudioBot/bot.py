@@ -622,6 +622,44 @@ def _timeline_dosyasi_sec_etkilesimli() -> Optional[Path]:
     return yol
 
 
+def mevcut_dosyalari_timeline_ile_senkronla(
+    timeline_yolu: Path,
+    project_dir: Path,
+    sahneler: List[Dict[str, Any]],
+) -> List[str]:
+    """
+    Hedef klasorde zaten mevcut (>10 KB) olup timeline.json'da henuz status='ready'
+    isaretlenmemis sahneleri otomatik olarak timeline_sahne_guncelle() ile baglar.
+    """
+    senkronlananlar: List[str] = []
+    for sahne in sahneler:
+        mevcut_dosya = sahne.get("mevcut_dosya")
+        if mevcut_dosya is None:
+            continue
+        dosya_yolu = Path(mevcut_dosya)
+        if not dosya_yolu.is_file():
+            continue
+        if sahne.get("status") != "ready":
+            goreli_yol = dosya_yolu.relative_to(project_dir).as_posix()
+            sure_sn = (
+                sahne["durationSec"]
+                if sahne.get("mediaType") == "ai_video" and float(sahne.get("durationSec") or 0) > 0
+                else None
+            )
+            timeline_sahne_guncelle(
+                timeline_yolu=timeline_yolu,
+                scene_id=sahne["id"],
+                goreli_yol=goreli_yol,
+                media_type=sahne["mediaType"],
+                sure_sn=sure_sn,
+            )
+            sahne["status"] = "ready"
+            sahne["hazir"] = True
+            sahne["timeline_senkron_gerekli"] = False
+            senkronlananlar.append(f"#{sahne['orderNumber']} ({dosya_yolu.name})")
+    return senkronlananlar
+
+
 def _timeline_v2_akisi(
     timeline_yolu: Path,
     gorev: str = "all",
@@ -645,6 +683,17 @@ def _timeline_v2_akisi(
             f"[yellow]Secilen gorev ({gorev}) icin islenecek YZ sahnesi bulunamadi: {timeline_yolu}[/yellow]"
         )
         return
+
+    # Klasorde zaten mevcut (>10 KB) ama timeline.json'da pending kalan dosyalari otomatik ready yap ve atla
+    oto_baglananlar = mevcut_dosyalari_timeline_ile_senkronla(timeline_yolu, project_dir, sahneler)
+    if oto_baglananlar:
+        ozet_str = ", ".join(oto_baglananlar[:6])
+        if len(oto_baglananlar) > 6:
+            ozet_str += f" (+{len(oto_baglananlar) - 6})"
+        console.print(
+            f"[bold green]🔄 Klasorde mevcut {len(oto_baglananlar)} dosya timeline.json icine "
+            f"'ready' olarak baglandi (tekrar uretilmeyecek):[/bold green] {ozet_str}"
+        )
 
     resim_sahneleri = [s for s in sahneler if s["mediaType"] == "ai_image"]
     video_sahneleri = [s for s in sahneler if s["mediaType"] == "ai_video"]
@@ -816,8 +865,25 @@ def _timeline_v2_akisi(
 
     try:
         for sira_idx, sahne in enumerate(sahneler, start=1):
-            # Resume: status == "ready" ve dosya diskte mevcutsa atla
-            if sahne["status"] == "ready" and sahne_medyasi_hazir_mi(project_dir, sahne, hane=sahne["hane"]):
+            # Resume: hedef klasorde gecerli (>10 KB) dosya varsa status='pending' olsa bile otomatik ready yap & atla
+            diskteki_dosya = sahne_medyasi_hazir_mi(project_dir, sahne, hane=sahne["hane"])
+            if diskteki_dosya is not None:
+                if sahne["status"] != "ready":
+                    goreli_yol = diskteki_dosya.relative_to(project_dir).as_posix()
+                    sure_sn = (
+                        sahne["durationSec"]
+                        if sahne["mediaType"] == "ai_video" and float(sahne.get("durationSec") or 0) > 0
+                        else None
+                    )
+                    timeline_sahne_guncelle(
+                        timeline_yolu=timeline_yolu,
+                        scene_id=sahne["id"],
+                        goreli_yol=goreli_yol,
+                        media_type=sahne["mediaType"],
+                        sure_sn=sure_sn,
+                    )
+                    sahne["status"] = "ready"
+                    sahne["hazir"] = True
                 continue
 
             media_type = sahne["mediaType"]
