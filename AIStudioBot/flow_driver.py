@@ -590,13 +590,44 @@ class GoogleFlowDriver:
                     return " ".join(metin.split())[:180]
         return None
 
-    def _yeni_video_bul(self, onceki_srcler: Set[str]) -> Optional[Dict[str, object]]:
+    def _galeri_yukari_kaydir(self) -> None:
+        """
+        Flow galerisinde lazy-load / ekran disinda kalan yeni video kartlarini
+        tetiklemek icin sayfayi ve ana kaydirilabilir galeri konteynerini en uste kaydirir.
+        """
         assert self.page is not None
         try:
-            return self.page.evaluate(
+            self.page.evaluate(
+                """() => {
+                    try { window.scrollTo({ top: 0, left: 0, behavior: 'instant' }); } catch (e) { window.scrollTo(0, 0); }
+                    if (document.documentElement) document.documentElement.scrollTop = 0;
+                    if (document.body) document.body.scrollTop = 0;
+
+                    const nodes = document.querySelectorAll('main, section, div, [role="main"], [class*="scroll" i], [class*="gallery" i], [class*="grid" i], [class*="feed" i]');
+                    for (const el of nodes) {
+                        if (!el || el.scrollHeight <= el.clientHeight + 80) continue;
+                        const st = window.getComputedStyle(el);
+                        const oy = st.overflowY || '';
+                        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+                            if (el.scrollTop > 0) {
+                                el.scrollTop = 0;
+                            }
+                        }
+                    }
+                }"""
+            )
+        except Exception:
+            pass
+
+    def _yeni_video_bul(self, onceki_srcler: Set[str]) -> Optional[Dict[str, object]]:
+        assert self.page is not None
+        birlesik_oncekiler = set(onceki_srcler) | set(self._gorulen_tum_video_urlleri)
+        try:
+            sonuc = self.page.evaluate(
                 """(oncekiler) => {
                     const oncekiSet = new Set(oncekiler);
                     const videos = Array.from(document.querySelectorAll('video'));
+                    let enIyiGorunur = null;
                     let yedekAday = null;
                     for (let i = videos.length - 1; i >= 0; i--) {
                         const v = videos[i];
@@ -607,25 +638,59 @@ class GoogleFlowDriver:
 
                         const rect = v.getBoundingClientRect();
                         const st = window.getComputedStyle(v);
-                        const gorunur = rect.width > 0 && rect.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+                        const gizliDegil = st.visibility !== 'hidden' && st.display !== 'none';
+                        const viewportIcinde = (
+                            gizliDegil &&
+                            rect.width > 0 &&
+                            rect.height > 0 &&
+                            rect.bottom > 0 &&
+                            rect.top < window.innerHeight
+                        );
+
+                        // Ekran disinda veya lazy-load durumunda kaldiysa gorunur alana getirip yuklenmesini tetikle
+                        if (!viewportIcinde && gizliDegil) {
+                            try {
+                                v.scrollIntoView({ behavior: 'instant', block: 'center' });
+                            } catch (e) {
+                                try { v.scrollIntoView(); } catch (_) {}
+                            }
+                        }
+
                         const w = v.videoWidth || 0;
                         const h = v.videoHeight || 0;
                         const dur = Number.isFinite(v.duration) ? v.duration : 0;
                         const readyState = v.readyState || 0;
-                        const info = { src, width: w, height: h, duration: dur, readyState, visible: gorunur };
+                        const info = {
+                            src,
+                            width: w,
+                            height: h,
+                            duration: dur,
+                            readyState,
+                            visible: viewportIcinde,
+                            domIndex: i
+                        };
 
-                        // En son gorunur ve readyState >= 2 olan videoyu (x2 varyasyonlarda sonuncuyu) onceliklendir
-                        if (gorunur && (readyState >= 2 || w >= 256)) {
-                            return info;
+                        if (viewportIcinde && (readyState >= 2 || w >= 256)) {
+                            enIyiGorunur = info;
+                            break;
                         }
-                        if (!yedekAday && (gorunur || readyState >= 2 || readyState >= 1)) {
+                        if (!yedekAday) {
                             yedekAday = info;
                         }
                     }
-                    return yedekAday;
+                    return enIyiGorunur || yedekAday;
                 }""",
-                list(onceki_srcler),
+                list(birlesik_oncekiler),
             )
+            if sonuc and not sonuc.get("visible"):
+                dom_idx = sonuc.get("domIndex")
+                if isinstance(dom_idx, int) and dom_idx >= 0:
+                    try:
+                        loc = self.page.locator("video").nth(dom_idx)
+                        loc.scroll_into_view_if_needed(timeout=2000)
+                    except Exception:
+                        pass
+            return sonuc
         except Exception:
             return None
 
@@ -716,6 +781,7 @@ class GoogleFlowDriver:
 
         guvenli_min_sn = max(0.0, float(min_uretim_sn))
         baslangic = time.time()
+        son_scroll_sn = 0.0
         while time.time() - baslangic < zaman_asimi_sn:
             time.sleep(2.0)
 
@@ -732,6 +798,11 @@ class GoogleFlowDriver:
                     mevcut_srcler.update(yeni_eski)
                     self._gorulen_tum_video_urlleri.update(yeni_eski)
                 continue
+
+            # gecen >= 16 sn olduktan sonra her ~12 sn'de bir galeriyi nazikce en uste kaydir (lazy-load tetikleme)
+            if gecen >= 16.0 and (son_scroll_sn == 0.0 or (gecen - son_scroll_sn) >= 12.0):
+                self._galeri_yukari_kaydir()
+                son_scroll_sn = gecen
 
             yeni_video = self._yeni_video_bul(mevcut_srcler)
             if yeni_video:
@@ -767,15 +838,17 @@ class GoogleFlowDriver:
         for i in range(sayi - 1, -1, -1):
             loc = videos.nth(i)
             try:
-                if not loc.is_visible():
-                    continue
                 if self._son_video_src:
                     src = loc.evaluate(
                         "v => v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '')"
                     )
                     if src == self._son_video_src:
+                        try:
+                            loc.scroll_into_view_if_needed(timeout=1500)
+                        except Exception:
+                            pass
                         return loc
-                else:
+                elif loc.is_visible():
                     return loc
             except Exception:
                 continue

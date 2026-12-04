@@ -2223,3 +2223,100 @@ export async function openProjectOutputFolder(
   }
   return result.data;
 }
+
+// ---------------------------------------------------------------------------
+// Cila 3A: One-Click AIStudioBot Autopilot (Auto Chrome CDP Launch/Close)
+// ---------------------------------------------------------------------------
+
+export type AiStudioBotTask = 'images' | 'videos' | 'all';
+export type AiStudioBotImagePlatform = 'aistudio' | 'gemini';
+export type AiStudioBotVideoModel = 'omni' | 'veo';
+export type AiStudioBotJobStatus =
+  | 'idle'
+  | 'launching_chrome'
+  | 'running'
+  | 'done'
+  | 'error'
+  | 'stopped';
+
+export interface AiStudioBotJobState {
+  projectSlug: string;
+  status: AiStudioBotJobStatus;
+  task: AiStudioBotTask;
+  imagePlatform: AiStudioBotImagePlatform;
+  videoModel: AiStudioBotVideoModel;
+  autoCloseChrome: boolean;
+  weLaunchedChrome: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  currentStage: string;
+  activeSceneLine: string;
+  generatedImagesCount: number;
+  generatedVideosCount: number;
+  logs: string[];
+  error: string | null;
+  exitCode: number | null;
+}
+
+export interface AiStudioBotStatusResponse {
+  ok: boolean;
+  started?: boolean;
+  stopped?: boolean;
+  message?: string;
+  job: AiStudioBotJobState;
+}
+
+export async function runProjectAiStudioBot(
+  projectSlug: string,
+  payload: {
+    task: AiStudioBotTask;
+    imagePlatform?: AiStudioBotImagePlatform;
+    videoModel?: AiStudioBotVideoModel;
+    autoCloseChrome?: boolean;
+    timeline?: ExportTimelinePayload;
+    subtitlesSrt?: string | null;
+    chaptersAss?: string | null;
+  }
+): Promise<AiStudioBotStatusResponse> {
+  const result = await runSingleFetch<AiStudioBotStatusResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/run-aistudiobot`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'AIStudioBot otopilot başlatma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function fetchAiStudioBotStatus(
+  projectSlug: string
+): Promise<AiStudioBotStatusResponse> {
+  const result = await runSingleFetch<AiStudioBotStatusResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/aistudiobot-status`,
+    { method: 'GET' },
+    'AIStudioBot durum sorgulama'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function stopProjectAiStudioBot(
+  projectSlug: string
+): Promise<AiStudioBotStatusResponse> {
+  const result = await runSingleFetch<AiStudioBotStatusResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/stop-aistudiobot`,
+    { method: 'POST' },
+    'AIStudioBot durdurma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
