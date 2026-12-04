@@ -139,25 +139,121 @@ class GoogleFlowDriver:
 
         return temiz
 
+    def _overlay_acik_mi(self) -> bool:
+        assert self.page is not None
+        try:
+            backdrop = self.page.locator(".cdk-overlay-backdrop-showing, .settings-menu-backdrop")
+            sayi = backdrop.count()
+            for i in range(min(sayi, 6)):
+                if backdrop.nth(i).is_visible():
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _overlay_kapat(self) -> None:
+        """
+        Acik kalmis Angular Material settings menusu / cdk-overlay-backdrop katmanini
+        kesin olarak kapatir (en fazla 3x Escape, gerekirse backdrop sol ust kosesine force click).
+        """
+        assert self.page is not None
+        if not self._overlay_acik_mi():
+            return
+
+        for _ in range(3):
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            time.sleep(0.25)
+            if not self._overlay_acik_mi():
+                return
+
+        try:
+            backdrop = self.page.locator(".cdk-overlay-backdrop-showing, .settings-menu-backdrop")
+            if backdrop.count() > 0:
+                backdrop.last.click(position={"x": 5, "y": 5}, force=True)
+                time.sleep(0.25)
+        except Exception:
+            pass
+
+    def _mevcut_ayar_butonu_eslesiyor_mu(
+        self,
+        hedef_desen: re.Pattern,
+        cakisan_desen: Optional[re.Pattern] = None,
+    ) -> bool:
+        """
+        Ekrandaki mevcut ayar chip/buton metninde hedef model veya en-boy orani
+        zaten aktif olarak gorunuyorsa True doner (menuyu bosuna acmamak icin).
+        """
+        assert self.page is not None
+        try:
+            adaylar = self.page.locator(
+                "button, [role='combobox'], mat-select, [role='radio'], [role='tab']"
+            ).filter(has_text=hedef_desen)
+            sayi = min(adaylar.count(), 8)
+            for i in range(sayi):
+                el = adaylar.nth(i)
+                if not el.is_visible():
+                    continue
+                aria_pressed = (el.get_attribute("aria-pressed") or "").lower()
+                aria_checked = (el.get_attribute("aria-checked") or "").lower()
+                aria_selected = (el.get_attribute("aria-selected") or "").lower()
+                if aria_pressed == "true" or aria_checked == "true" or aria_selected == "true":
+                    return True
+
+                aria_haspopup = (el.get_attribute("aria-haspopup") or "").lower()
+                role = (el.get_attribute("role") or "").lower()
+                metin = (el.inner_text() or "").strip()
+                if cakisan_desen and cakisan_desen.search(metin):
+                    continue
+                if aria_haspopup or role == "combobox":
+                    return True
+                # Flow ayar ozet chip'i (orn. "16:9", "Landscape", "Veo 3.1 Lite", "Omni Flash 1.2")
+                if cakisan_desen is not None:
+                    # Ayni anda cakisan diger secenek de acik bir toggle butonu olarak gorunmuyorsa bu tekil aktif chip'tir
+                    cakisan_loc = self.page.locator("button, [role='radio'], [role='tab']").filter(
+                        has_text=cakisan_desen
+                    )
+                    cakisan_gorunur = False
+                    for j in range(min(cakisan_loc.count(), 4)):
+                        if cakisan_loc.nth(j).is_visible():
+                            cakisan_gorunur = True
+                            break
+                    if not cakisan_gorunur:
+                        return True
+        except Exception:
+            pass
+        return False
+
     def _en_boy_orani_sec(self, hedef: str = "16:9") -> None:
         assert self.page is not None
         oran_deseni = re.compile(rf"(?<!\d){re.escape(hedef)}(?!\d)|Landscape", re.I)
+        diger_oran_deseni = re.compile(r"(?<!\d)(?:9:16|1:1|3:4|4:3)(?!\d)|Portrait", re.I)
 
-        # 1. Dogrudan gorunur chip / toggle / button olarak varsa
+        # Ekrandaki mevcut ayar chip/butonunda hedef oran zaten aktif gorunuyorsa menuyu hic acma
+        if self._mevcut_ayar_butonu_eslesiyor_mu(oran_deseni, diger_oran_deseni):
+            return
+
+        # 1. Dogrudan gorunur radio / tab / toggle butonu olarak varsa
         dogrudan = self.page.locator("button, [role='radio'], [role='tab']").filter(has_text=oran_deseni)
         try:
             for i in range(min(dogrudan.count(), 8)):
                 btn = dogrudan.nth(i)
-                if btn.is_visible():
-                    aria_pressed = (btn.get_attribute("aria-pressed") or "").lower()
-                    aria_checked = (btn.get_attribute("aria-checked") or "").lower()
-                    if aria_pressed == "true" or aria_checked == "true":
-                        return
-                    btn.click()
-                    time.sleep(0.35)
+                if not btn.is_visible():
+                    continue
+                aria_pressed = (btn.get_attribute("aria-pressed") or "").lower()
+                aria_checked = (btn.get_attribute("aria-checked") or "").lower()
+                aria_haspopup = (btn.get_attribute("aria-haspopup") or "").lower()
+                if aria_pressed == "true" or aria_checked == "true" or aria_haspopup:
                     return
+                btn.click()
+                time.sleep(0.35)
+                return
         except Exception:
             pass
+        finally:
+            self._overlay_kapat()
 
         # 2. Combobox / dropdown / Settings menusu uzerinden dene
         menu_adaylari = [
@@ -170,24 +266,28 @@ class GoogleFlowDriver:
             self.page.locator('button[aria-label*="Settings" i], button[aria-label*="Aspect" i]'),
         ]
         for loc in menu_adaylari:
+            menu_acildi = False
             try:
                 if loc.count() == 0 or not loc.first.is_visible():
                     continue
                 mevcut = (loc.first.inner_text() or "").strip()
-                if re.search(rf"(?<!\d){re.escape(hedef)}(?!\d)", mevcut):
+                if oran_deseni.search(mevcut):
                     return
                 loc.first.click()
+                menu_acildi = True
                 time.sleep(0.45)
-                secenek = self.page.locator("[role='option'], [role='menuitem'], mat-option, button, li").filter(
+                secenek = self.page.locator("[role='option'], [role='menuitem'], [role='menuitemradio'], mat-option, button, li").filter(
                     has_text=oran_deseni
                 )
                 if secenek.count() > 0 and secenek.first.is_visible():
                     secenek.first.click()
                     time.sleep(0.35)
                     return
-                self.page.keyboard.press("Escape")
             except Exception:
                 continue
+            finally:
+                if menu_acildi or self._overlay_acik_mi():
+                    self._overlay_kapat()
 
         self._uyar(
             f"Flow arayuzunde '{hedef}' en-boy orani secici bulunamadi; Chrome'daki mevcut secimle devam ediliyor."
@@ -197,6 +297,11 @@ class GoogleFlowDriver:
         assert self.page is not None
         anahtar = (model_tercihi or "omni").strip().lower()
         desen = self.MODEL_DESENLERI.get(anahtar, self.MODEL_DESENLERI["omni"])
+        diger_desen = self.MODEL_DESENLERI["veo"] if anahtar == "omni" else self.MODEL_DESENLERI["omni"]
+
+        # Ekrandaki mevcut ayar chip/butonunda hedef model zaten gorunuyorsa menuyu hic acma
+        if self._mevcut_ayar_butonu_eslesiyor_mu(desen, diger_desen):
+            return
 
         # Model dropdown veya ayar butonunu ara
         secici_adaylari = [
@@ -209,7 +314,11 @@ class GoogleFlowDriver:
         for loc in secici_adaylari:
             try:
                 sayi = min(loc.count(), 6)
-                for i in range(sayi):
+            except Exception:
+                continue
+            for i in range(sayi):
+                menu_acildi = False
+                try:
                     btn = loc.nth(i)
                     if not btn.is_visible():
                         continue
@@ -217,6 +326,7 @@ class GoogleFlowDriver:
                     if desen.search(mevcut):
                         return
                     btn.click()
+                    menu_acildi = True
                     time.sleep(0.45)
                     secenek = self.page.locator(
                         "[role='option'], [role='menuitem'], [role='menuitemradio'], mat-option, button, li"
@@ -225,9 +335,11 @@ class GoogleFlowDriver:
                         secenek.first.click()
                         time.sleep(0.4)
                         return
-                    self.page.keyboard.press("Escape")
-            except Exception:
-                continue
+                except Exception:
+                    continue
+                finally:
+                    if menu_acildi or self._overlay_acik_mi():
+                        self._overlay_kapat()
 
         hedef_etiket = "Omni Flash 1.2" if anahtar == "omni" else "Veo 3.1 Lite"
         self._uyar(
@@ -289,24 +401,31 @@ class GoogleFlowDriver:
 
         # Prompt kutusunun gorunmesini yumusak bekle
         try:
-            self.page.locator("textarea, [contenteditable='true'], [role='textbox']").first.wait_for(
-                state="visible", timeout=15000
-            )
+            self.page.locator(
+                'div.ProseMirror[contenteditable="true"], textarea, [contenteditable="true"], [role="textbox"]'
+            ).first.wait_for(state="visible", timeout=15000)
         except Exception:
             self._uyar(
                 "Flow prompt kutusu henuz gorunmedi. Lutfen Chrome'da bir Flow projesinin acik oldugundan emin ol."
             )
 
         time.sleep(0.6)
+        self._overlay_kapat()
         self._en_boy_orani_sec(self.en_boy_orani)
         self._model_sec(self.model_tercihi)
 
         if seed_image_path is not None:
             self._seed_gorsel_yukle(Path(seed_image_path))
 
+        self._overlay_kapat()
+
     def _prompt_kutusunu_bul(self):
         assert self.page is not None
         adaylar = [
+            self.page.locator(
+                'div.ProseMirror[contenteditable="true"][aria-label*="What do you want to create" i]'
+            ),
+            self.page.locator('div.ProseMirror[contenteditable="true"]'),
             self.page.locator(
                 'textarea[placeholder*="Generate" i], '
                 'textarea[placeholder*="Describe" i], '
@@ -329,15 +448,21 @@ class GoogleFlowDriver:
     def _uret_butonunu_bul(self):
         assert self.page is not None
         adaylar = [
-            self.page.get_by_role("button", name=re.compile(r"^\s*(Generate|Create|Make video|Send|Submit)\b", re.I)),
             self.page.locator(
-                'button[aria-label*="Generate" i], '
+                'button:has-text("arrow_forward"), '
+                'button[aria-label*="arrow_forward" i], '
+                'button:has(mat-icon:has-text("arrow_forward")), '
+                'button:has(span:has-text("arrow_forward"))'
+            ),
+            self.page.get_by_role("button", name=re.compile(r"^\s*(Create|Generate|Make video|Send|Submit)\b", re.I)),
+            self.page.locator(
                 'button[aria-label*="Create" i], '
+                'button[aria-label*="Generate" i], '
                 'button[aria-label*="Submit" i], '
                 'button[aria-label*="Send" i]'
             ),
-            self.page.locator("button").filter(has_text=re.compile(r"\b(Generate|Create)\b", re.I)),
-            self.page.locator("form button[type='submit'], button:has(svg)").last,
+            self.page.locator("button").filter(has_text=re.compile(r"\b(Create|Generate|Send|Submit)\b", re.I)),
+            self.page.locator('form button[type="submit"]'),
         ]
         for loc in adaylar:
             try:
@@ -351,6 +476,57 @@ class GoogleFlowDriver:
             except Exception:
                 continue
         return None
+
+    def _kutu_metnini_oku(self, kutu) -> str:
+        try:
+            return str(
+                kutu.evaluate("el => (el.value !== undefined ? el.value : (el.innerText || el.textContent || ''))")
+                or ""
+            ).strip()
+        except Exception:
+            return ""
+
+    def _uretim_gostergesi_basladi_mi(self) -> bool:
+        assert self.page is not None
+        try:
+            return bool(
+                self.page.evaluate(
+                    r"""() => {
+                        const indicators = document.querySelectorAll(
+                            '[role="progressbar"], mat-progress-bar, mat-progress-spinner, mat-spinner, [aria-busy="true"]'
+                        );
+                        for (const el of indicators) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0) return true;
+                        }
+                        const statusNodes = document.querySelectorAll(
+                            '[role="status"], [aria-live="polite"], [class*="progress" i], [class*="loading" i], [class*="generat" i], [class*="queue" i]'
+                        );
+                        const re = /(generating|creating|queued|in progress|rendering|oluşturuluyor|üretiliyor|\b\d{1,2}%\b)/i;
+                        for (const el of statusNodes) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width === 0 || r.height === 0) continue;
+                            const txt = (el.innerText || '').trim();
+                            if (txt && txt.length < 180 && re.test(txt)) return true;
+                        }
+                        return false;
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _gonderim_dogrulandi_mi(self, kutu, hazir_prompt: str, onceki_srcler: Set[str]) -> bool:
+        kalan_metin = self._kutu_metnini_oku(kutu)
+        if not kalan_metin or (len(hazir_prompt) >= 20 and len(kalan_metin) < max(8, len(hazir_prompt) // 4)):
+            return True
+        if self._uretim_gostergesi_basladi_mi():
+            return True
+        if self._yeni_video_bul(onceki_srcler) is not None:
+            return True
+        if self.kota_hatasi_kontrol() is not None:
+            return True
+        return False
 
     def _mevcut_video_bilgilerini_al(self) -> Set[str]:
         assert self.page is not None
@@ -449,11 +625,16 @@ class GoogleFlowDriver:
         hazir_prompt = self._promptu_hazirla(prompt)
         onceki_srcler = self._mevcut_video_bilgilerini_al()
 
+        # Acik kalmis herhangi bir ayar menusu / cdk-overlay-backdrop varsa tiklamadan once kesinlikle kapat
+        self._overlay_kapat()
+
         kutu = self._prompt_kutusunu_bul()
         otomatik_gonderildi = False
 
         if kutu is not None:
             try:
+                self._overlay_kapat()
+                kutu.scroll_into_view_if_needed()
                 kutu.click()
                 time.sleep(0.25)
                 tag = (kutu.evaluate("el => (el.tagName || '').toLowerCase()") or "").strip()
@@ -465,13 +646,36 @@ class GoogleFlowDriver:
                     self.page.keyboard.insert_text(hazir_prompt)
                 time.sleep(0.4)
 
+                # 1. Oncelik: Flow gonderme butonu (arrow_forward / Create / Generate / Send / Submit)
+                self._overlay_kapat()
                 uret_btn = self._uret_butonunu_bul()
                 if uret_btn is not None:
                     uret_btn.click()
-                    otomatik_gonderildi = True
-                else:
+                    time.sleep(0.9)
+                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, onceki_srcler):
+                        otomatik_gonderildi = True
+
+                # 2. Yedek: ProseMirror kutusu icinden Enter tusu
+                if not otomatik_gonderildi:
+                    self._overlay_kapat()
+                    kutu.click()
+                    time.sleep(0.15)
+                    self.page.keyboard.press("Enter")
+                    time.sleep(0.9)
+                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, onceki_srcler):
+                        otomatik_gonderildi = True
+
+                # 3. Son yedek: Control+Enter
+                if not otomatik_gonderildi:
                     self.page.keyboard.press("Control+Enter")
-                    otomatik_gonderildi = True
+                    time.sleep(0.8)
+                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, onceki_srcler):
+                        otomatik_gonderildi = True
+
+                if not otomatik_gonderildi:
+                    self._uyar(
+                        "Prompt yazildi ancak kutunun temizlendigi veya uretimin basladigi dogrulanamadi."
+                    )
             except Exception as e:
                 self._uyar(f"Otomatik prompt gonderimi basarisiz ({e}); manuel gonderim yedegine geciliyor.")
 
