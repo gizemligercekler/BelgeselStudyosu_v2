@@ -594,19 +594,32 @@ class GoogleFlowDriver:
                 """(oncekiler) => {
                     const oncekiSet = new Set(oncekiler);
                     const videos = Array.from(document.querySelectorAll('video'));
+                    let yedekAday = null;
                     for (let i = videos.length - 1; i >= 0; i--) {
                         const v = videos[i];
                         const src = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
                         if (!src || oncekiSet.has(src)) continue;
+                        const gecerliUrl = src.startsWith('http://') || src.startsWith('https://') || src.startsWith('blob:');
+                        if (!gecerliUrl) continue;
+
+                        const rect = v.getBoundingClientRect();
+                        const st = window.getComputedStyle(v);
+                        const gorunur = rect.width > 0 && rect.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
                         const w = v.videoWidth || 0;
                         const h = v.videoHeight || 0;
                         const dur = Number.isFinite(v.duration) ? v.duration : 0;
-                        const ready = v.readyState >= 1 || w >= 256 || src.startsWith('blob:') || src.startsWith('http');
-                        if (ready) {
-                            return { src, width: w, height: h, duration: dur, readyState: v.readyState };
+                        const readyState = v.readyState || 0;
+                        const info = { src, width: w, height: h, duration: dur, readyState, visible: gorunur };
+
+                        // En son gorunur ve readyState >= 2 olan videoyu (x2 varyasyonlarda sonuncuyu) onceliklendir
+                        if (gorunur && (readyState >= 2 || w >= 256)) {
+                            return info;
+                        }
+                        if (!yedekAday && (gorunur || readyState >= 2 || readyState >= 1)) {
+                            yedekAday = info;
                         }
                     }
-                    return null;
+                    return yedekAday;
                 }""",
                 list(onceki_srcler),
             )
@@ -736,33 +749,144 @@ class GoogleFlowDriver:
             return videos.last
         return None
 
+    def _son_video_url_al(self) -> Tuple[Optional[str], float]:
+        """Sayfadaki hedef veya en son gorunur gecerli <video> ogesinin gercek URL'sini ve suresini doner."""
+        assert self.page is not None
+        try:
+            bilgi = self.page.evaluate(
+                """(hedefSrc) => {
+                    const videos = Array.from(document.querySelectorAll('video'));
+                    const getSrc = (v) => v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
+                    const isVisible = (v) => {
+                        const r = v.getBoundingClientRect();
+                        const st = window.getComputedStyle(v);
+                        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+                    };
+                    let secilen = null;
+                    if (hedefSrc) {
+                        for (let i = videos.length - 1; i >= 0; i--) {
+                            if (getSrc(videos[i]) === hedefSrc) {
+                                secilen = videos[i];
+                                break;
+                            }
+                        }
+                    }
+                    if (!secilen) {
+                        for (let i = videos.length - 1; i >= 0; i--) {
+                            const s = getSrc(videos[i]);
+                            if (s && isVisible(videos[i])) {
+                                secilen = videos[i];
+                                break;
+                            }
+                        }
+                    }
+                    if (!secilen) {
+                        for (let i = videos.length - 1; i >= 0; i--) {
+                            if (getSrc(videos[i])) {
+                                secilen = videos[i];
+                                break;
+                            }
+                        }
+                    }
+                    const src = (secilen ? getSrc(secilen) : '') || hedefSrc || '';
+                    const dur = secilen && Number.isFinite(secilen.duration) ? secilen.duration : 0;
+                    return { src, duration: dur };
+                }""",
+                self._son_video_src,
+            )
+            if isinstance(bilgi, dict):
+                url = str(bilgi.get("src") or "").strip() or None
+                dur = float(bilgi.get("duration") or 0.0)
+                return url, dur
+        except Exception:
+            pass
+        return (self._son_video_src or None), 0.0
+
+    @staticmethod
+    def _gecerli_video_baytlari_mi(ham_bayt: bytes, content_type: str = "") -> bool:
+        if not ham_bayt or len(ham_bayt) <= 50_000:
+            return False
+        ct = (content_type or "").lower()
+        mp4_imza = b"ftyp" in ham_bayt[:32]
+        webm_imza = ham_bayt[:4] == b"\x1a\x45\xdf\xa3"
+        return ct.startswith("video/") or mp4_imza or webm_imza
+
     def son_videoyu_kaydet(self, hedef_taban_yolu: Path) -> Tuple[Path, Optional[str]]:
         """
-        Olusturulan son videoyu guvenli sekilde .mp4 olarak kaydeder:
-          1. Yontem: Video uzerindeki Download butonuna tikla (expect_download 45sn).
-          2. Yontem (Yedek): Sayfa icinden fetch(video.src) + FileReader (blob -> base64).
+        Olusturulan son videoyu 3 katmanli CORS-suz stratejiyle .mp4 olarak kaydeder:
+          1. Yontem (En hizli & CORS-suz): http/https URL ise Playwright context.request.get
+             (gerekirse Referer: https://labs.google/ basligiyla tekrar dener).
+          2. Yontem: Video uzerine hover + Download butonu (expect_download 45sn).
+          3. Yontem (Yedek): YALNIZCA blob: URL ise sayfa ici fetch(blob_url) + FileReader.
         """
         assert self.page is not None
         hedef_taban_yolu = Path(hedef_taban_yolu)
         hedef_taban_yolu.parent.mkdir(parents=True, exist_ok=True)
         kayit_yolu = hedef_taban_yolu.with_suffix(".mp4")
 
-        # 1. YONTEM: Download butonu + expect_download (45 saniye)
+        video_url, dom_dur = self._son_video_url_al()
+        if dom_dur > 0:
+            self.son_video_suresi = dom_dur
+
+        # 1. YONTEM (En Hizli & CORS-suz): Playwright APIRequestContext (oturum cerezleriyle, CORS muaf)
+        if video_url and (video_url.startswith("http://") or video_url.startswith("https://")):
+            denemeler = [
+                ("dogrudan", None),
+                ("Referer baslikli", {"Referer": "https://labs.google/", "Origin": "https://labs.google"}),
+            ]
+            for etiket, ek_basliklar in denemeler:
+                try:
+                    if ek_basliklar:
+                        resp = self.page.context.request.get(
+                            video_url, headers=ek_basliklar, timeout=60000
+                        )
+                    else:
+                        resp = self.page.context.request.get(video_url, timeout=60000)
+                    if resp.status == 200:
+                        ham_bayt = resp.body()
+                        ct = str(resp.headers.get("content-type") or "")
+                        if self._gecerli_video_baytlari_mi(ham_bayt, ct):
+                            kayit_yolu.write_bytes(ham_bayt)
+                            boyut_mb = len(ham_bayt) / (1024 * 1024)
+                            return kayit_yolu, f"CORS-suz APIRequestContext ({etiket}, {boyut_mb:.2f} MB)"
+                        self._uyar(
+                            f"context.request.get ({etiket}) gecersiz video yaniti dondu "
+                            f"(boyut={len(ham_bayt)} B, content-type={ct or 'yok'})."
+                        )
+                    else:
+                        self._uyar(f"context.request.get ({etiket}) HTTP {resp.status} dondu.")
+                except Exception as e:
+                    self._uyar(f"context.request.get ({etiket}) basarisiz: {e}")
+
+        # 2. YONTEM: Video uzerine hover + Download butonu (expect_download 45 saniye)
         try:
+            self._overlay_kapat()
             son_video = self._son_video_locator()
             if son_video is not None:
                 son_video.scroll_into_view_if_needed()
                 son_video.hover()
                 time.sleep(0.7)
 
-            dl_btn = self.page.locator(
+            dl_adaylari = self.page.locator(
                 'button[aria-label*="Download" i], '
                 'button[mattooltip*="Download" i], '
                 'button[data-test-id*="download" i], '
+                'button:has-text("download"), '
+                'button:has(mat-icon:has-text("download")), '
                 'a[download]'
-            ).last
+            )
 
-            if dl_btn.count() > 0 and dl_btn.is_visible():
+            dl_btn = None
+            for i in range(dl_adaylari.count() - 1, -1, -1):
+                aday = dl_adaylari.nth(i)
+                try:
+                    if aday.is_visible() and aday.is_enabled():
+                        dl_btn = aday
+                        break
+                except Exception:
+                    continue
+
+            if dl_btn is not None:
                 try:
                     with self.page.expect_download(timeout=45000) as dl_info:
                         dl_btn.click()
@@ -775,71 +899,49 @@ class GoogleFlowDriver:
                             kalite_opt.first.click()
                     download = dl_info.value
                     download.save_as(str(kayit_yolu))
-                    if kayit_yolu.exists() and kayit_yolu.stat().st_size > 1024:
-                        return kayit_yolu, "Flow Download butonu"
-                except Exception:
-                    try:
-                        self.page.keyboard.press("Escape")
-                    except Exception:
-                        pass
+                    if kayit_yolu.exists() and kayit_yolu.stat().st_size > 50_000:
+                        boyut_mb = kayit_yolu.stat().st_size / (1024 * 1024)
+                        return kayit_yolu, f"Flow Download butonu ({boyut_mb:.2f} MB)"
+                except Exception as e:
+                    self._uyar(f"Flow Download butonu ile indirme basarisiz: {e}")
+                finally:
+                    self._overlay_kapat()
         except Exception:
             pass
 
-        # 2. YONTEM (Yedek): Sayfa icinden fetch(video.src) + FileReader (blob -> base64)
-        veri = self.page.evaluate(
-            """async (hedefSrc) => {
-                const videos = Array.from(document.querySelectorAll('video'));
-                let secilen = null;
-                if (hedefSrc) {
-                    secilen = videos.find(v => {
-                        const s = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
-                        return s === hedefSrc;
-                    }) || null;
-                }
-                if (!secilen && videos.length > 0) {
-                    secilen = videos[videos.length - 1];
-                }
-                const src = hedefSrc || (secilen ? (secilen.currentSrc || secilen.src || (secilen.querySelector('source') ? secilen.querySelector('source').src : '')) : '');
-                if (!src) return null;
+        # 3. YONTEM (Yedek — YALNIZCA blob: URL ise; cross-origin https:// icin asla CORS'lu tarayici fetch kullanma!)
+        if video_url and video_url.startswith("blob:"):
+            veri = self.page.evaluate(
+                """async (blobUrl) => {
+                    const res = await fetch(blobUrl);
+                    if (!res.ok) throw new Error('Blob HTTP ' + res.status);
+                    const blob = await res.blob();
+                    const reader = new FileReader();
+                    const dataUrl = await new Promise((resolve, reject) => {
+                        reader.onloadend = () => resolve(reader.result);
+                        reader.onerror = reject;
+                        reader.readAsDataURL(blob);
+                    });
+                    return {
+                        dataUrl,
+                        size: blob.size || 0,
+                        mime: blob.type || 'video/mp4'
+                    };
+                }""",
+                video_url,
+            )
 
-                let res;
-                try {
-                    res = await fetch(src, { credentials: 'include' });
-                    if (!res.ok) throw new Error('HTTP ' + res.status);
-                } catch (e) {
-                    res = await fetch(src);
-                }
-                const blob = await res.blob();
-                const reader = new FileReader();
-                const dataUrl = await new Promise((resolve, reject) => {
-                    reader.onloadend = () => resolve(reader.result);
-                    reader.onerror = reject;
-                    reader.readAsDataURL(blob);
-                });
-                return {
-                    dataUrl,
-                    size: blob.size || 0,
-                    duration: secilen && Number.isFinite(secilen.duration) ? secilen.duration : 0,
-                    mime: blob.type || 'video/mp4'
-                };
-            }""",
-            self._son_video_src,
+            if veri and veri.get("dataUrl"):
+                _, b64_data = str(veri["dataUrl"]).split(",", 1)
+                ham_bayt = base64.b64decode(b64_data)
+                if self._gecerli_video_baytlari_mi(ham_bayt, str(veri.get("mime") or "")):
+                    kayit_yolu.write_bytes(ham_bayt)
+                    boyut_mb = len(ham_bayt) / (1024 * 1024)
+                    return kayit_yolu, f"Blob video kaydi ({boyut_mb:.2f} MB)"
+
+        raise RuntimeError(
+            f"Google Flow videosu kaydedilemedi (URL: {(video_url or 'bulunamadi')[:120]})."
         )
-
-        if not veri or not veri.get("dataUrl"):
-            raise RuntimeError("Kaydedilecek video Google Flow sayfasinda bulunamadi!")
-
-        _, b64_data = str(veri["dataUrl"]).split(",", 1)
-        ham_bayt = base64.b64decode(b64_data)
-        if len(ham_bayt) < 1024:
-            raise RuntimeError("Indirilen video verisi gecersiz veya cok kucuk.")
-
-        kayit_yolu.write_bytes(ham_bayt)
-        dur = float(veri.get("duration") or 0.0)
-        if dur > 0:
-            self.son_video_suresi = dur
-        boyut_mb = len(ham_bayt) / (1024 * 1024)
-        return kayit_yolu, f"Dogrudan video kaydi ({boyut_mb:.2f} MB)"
 
     def son_gorseli_kaydet(self, hedef_taban_yolu: Path) -> Tuple[Path, Optional[str]]:
         """Ortak surucu arayuzu uyumlulugu icin son_videoyu_kaydet takma adi."""
