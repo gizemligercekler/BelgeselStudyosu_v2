@@ -767,6 +767,103 @@ def render_segment_job(
     return job
 
 
+AUDIO_FALLBACK_CANDIDATES = (
+    "input.mp3",
+    "input.wav",
+    "input.m4a",
+    "input.flac",
+    "input.aac",
+    "input.ogg",
+)
+SFX_GROUP_SIZE = 16
+
+
+def resolve_project_narrator_audio(audio_name: str, base_dir: Path) -> Path | None:
+    """
+    Resolves narrator audio path from timeline.json audioFile, falling back to
+    canonical input.* audio files in the project directory if present on disk.
+    """
+    if audio_name:
+        direct = resolve_asset_path(audio_name, base_dir)
+        if direct.is_file() and direct.stat().st_size > 0:
+            return direct
+
+    for cand_name in AUDIO_FALLBACK_CANDIDATES:
+        cand = (base_dir / cand_name).resolve()
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def verify_output_audio_level(
+    ffmpeg_bin: str,
+    media_path: Path,
+    min_mean_db: float = -45.0,
+) -> tuple[float, float]:
+    """
+    Runs `ffmpeg -af volumedetect` on the final rendered file to verify narrator
+    audio is genuinely present (mean_volume > min_mean_db).
+    Returns (mean_volume_db, max_volume_db) or raises RuntimeError if too quiet/silent.
+    """
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-i", str(media_path),
+        "-vn",
+        "-af", "volumedetect",
+        "-f", "null",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+    mean_m = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", combined)
+    max_m = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", combined)
+    if not mean_m:
+        raise RuntimeError(
+            f"Ses dogrulamasi basarisiz ({media_path.name}): volumedetect mean_volume okunamadi!"
+        )
+    mean_db = float(mean_m.group(1))
+    max_db = float(max_m.group(1)) if max_m else mean_db
+    if mean_db < min_mean_db:
+        raise RuntimeError(
+            f"KRITIK SES HATASI: Cikti videosunda anlatici sesi cok dusuk veya kayip! "
+            f"(mean_volume={mean_db:.1f} dB < {min_mean_db:.1f} dB, max_volume={max_db:.1f} dB)"
+        )
+    return mean_db, max_db
+
+
+def detect_aac_encoder(ffmpeg_bin: str) -> str:
+    """
+    On Windows, probes Media Foundation hardware/SIMD AAC encoder (`aac_mf`) which is
+    3–5x faster than software `aac` for 20+ minute SFX mixes; falls back to `aac`.
+    """
+    if os.name == "nt":
+        probe = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-f", "lavfi",
+            "-i", "anullsrc=r=48000:cl=stereo:d=0.05",
+            "-c:a", "aac_mf",
+            "-ar", "48000",
+            "-ac", "2",
+            "-b:a", "320k",
+            "-f", "null",
+            "-",
+        ]
+        try:
+            res = subprocess.run(probe, capture_output=True, text=True, timeout=5)
+            if res.returncode == 0:
+                return "aac_mf"
+        except Exception:
+            pass
+    return "aac"
+
+
 def build_sfx_mux_command(
     ffmpeg_bin: str,
     concat_list_path: Path,
@@ -774,62 +871,115 @@ def build_sfx_mux_command(
     sfx_events: list[dict],
     total_video_sec: float,
     final_output: Path,
+    filter_script_path: Path | None = None,
+    is_concat_list: bool = True,
+    aac_encoder: str | None = None,
 ) -> list[str]:
     """
-    Mixes narrator audio (preserving original -16 LUFS without re-normalizing) with delayed SFX
-    events using adelay + amix=normalize=0 + alimiter=limit=-1.0dB, encoded at 48kHz Stereo 320k AAC.
+    Rock-solid 2-stage audio mixer via `-filter_complex_script` (immune to Windows CLI limits):
+      Stage 1: Formats every SFX to fltp 48kHz stereo, applies volume & adelay, and mixes into
+               a single `[sfx_bus]` (using hierarchical 16-input groups when >16 SFX).
+      Stage 2: Preserves full-strength narrator audio (`volume=1.0`, original -16 LUFS untouched)
+               and mixes `[narr][sfx_bus]` with `amix=inputs=2:duration=first:dropout_transition=0:normalize=0`
+               followed by `alimiter=limit=0.95` -> 48kHz Stereo 320k AAC.
     """
     cmd: list[str] = [
         ffmpeg_bin,
         "-y",
         "-hide_banner",
         "-loglevel", "error",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", str(concat_list_path),
     ]
+    if is_concat_list:
+        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_list_path)])
+    else:
+        cmd.extend(["-i", str(concat_list_path)])
 
     filter_parts: list[str] = []
-    mix_inputs: list[str] = []
     next_in_idx = 1
 
+    # Narrator input (or explicit silence ONLY when --no-audio was requested)
     if audio_path is not None:
         cmd.extend(["-i", str(audio_path)])
-        filter_parts.append(
-            f"[{next_in_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[narr]"
-        )
-        mix_inputs.append("[narr]")
+        narr_in_idx = next_in_idx
         next_in_idx += 1
-    else:
-        filter_parts.append(
-            f"anullsrc=r=48000:cl=stereo:d={max(0.5, total_video_sec):.4f}[narr]"
+        narr_chain = (
+            f"[{narr_in_idx}:a]"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"volume=1.0,asetpts=PTS-STARTPTS[narr]"
         )
-        mix_inputs.append("[narr]")
+    else:
+        narr_chain = (
+            f"anullsrc=r=48000:cl=stereo:d={max(0.5, total_video_sec):.4f},"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[narr]"
+        )
 
+    # Stage 1: Delay + format every SFX event and fold into a single `[sfx_bus]`
+    sfx_labels: list[str] = []
     for idx, ev in enumerate(sfx_events):
         cmd.extend(["-i", str(ev["path"])])
         delay_ms = max(0, int(round(float(ev["atSec"]) * 1000.0)))
         vol_db = float(ev["volumeDb"])
         lbl = f"sfx{idx}"
         filter_parts.append(
-            f"[{next_in_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"[{next_in_idx}:a]"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
             f"volume={vol_db:.2f}dB,adelay={delay_ms}|{delay_ms},asetpts=PTS-STARTPTS[{lbl}]"
         )
-        mix_inputs.append(f"[{lbl}]")
+        sfx_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
-    mix_count = len(mix_inputs)
-    filter_parts.append(
-        f"{''.join(mix_inputs)}amix=inputs={mix_count}:duration=first:dropout_transition=0:normalize=0,"
-        f"alimiter=limit=-1.0dB[aout]"
-    )
+    if len(sfx_labels) == 0:
+        filter_parts.append(narr_chain)
+        filter_parts.append("[narr]alimiter=limit=0.95[aout]")
+    else:
+        # Hierarchically combine SFX in clean <=16-input groups -> [sfx_bus]
+        current_level = sfx_labels
+        stage_idx = 0
+        while len(current_level) > SFX_GROUP_SIZE:
+            next_level: list[str] = []
+            for g_idx in range(0, len(current_level), SFX_GROUP_SIZE):
+                chunk = current_level[g_idx : g_idx + SFX_GROUP_SIZE]
+                grp_lbl = f"sfx_g{stage_idx}_{g_idx // SFX_GROUP_SIZE}"
+                if len(chunk) == 1:
+                    filter_parts.append(f"{chunk[0]}anull[{grp_lbl}]")
+                else:
+                    filter_parts.append(
+                        f"{''.join(chunk)}amix=inputs={len(chunk)}:duration=longest:"
+                        f"dropout_transition=0:normalize=0[{grp_lbl}]"
+                    )
+                next_level.append(f"[{grp_lbl}]")
+            current_level = next_level
+            stage_idx += 1
 
+        if len(current_level) == 1:
+            filter_parts.append(f"{current_level[0]}anull[sfx_bus]")
+        else:
+            filter_parts.append(
+                f"{''.join(current_level)}amix=inputs={len(current_level)}:duration=longest:"
+                f"dropout_transition=0:normalize=0[sfx_bus]"
+            )
+
+        # Stage 2: Combine untouched narrator [narr] + [sfx_bus] -> [aout]
+        filter_parts.append(narr_chain)
+        filter_parts.append(
+            "[narr][sfx_bus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            "alimiter=limit=0.95[aout]"
+        )
+
+    script_content = ";\n".join(filter_parts) + "\n"
+    if filter_script_path is not None:
+        filter_script_path.parent.mkdir(parents=True, exist_ok=True)
+        filter_script_path.write_text(script_content, encoding="utf-8")
+        cmd.extend(["-filter_complex_script", str(filter_script_path)])
+    else:
+        cmd.extend(["-filter_complex", ";".join(filter_parts)])
+
+    chosen_aac = aac_encoder or detect_aac_encoder(ffmpeg_bin)
     cmd.extend([
-        "-filter_complex", ";".join(filter_parts),
         "-map", "0:v:0",
         "-map", "[aout]",
         "-c:v", "copy",
-        "-c:a", "aac",
+        "-c:a", chosen_aac,
         "-ar", "48000",
         "-ac", "2",
         "-b:a", "320k",
@@ -895,8 +1045,9 @@ def main() -> None:
         data = json.load(f)
 
     studio_flow = data.get("studioFlow") if isinstance(data.get("studioFlow"), dict) else {}
-    audio_name = "" if args.no_audio else str(data.get("audioFile") or "").strip()
-    audio_path = resolve_asset_path(audio_name, base_dir) if audio_name else None
+    raw_audio_name = str(data.get("audioFile") or data.get("audioFilename") or "").strip()
+    audio_name = "" if args.no_audio else raw_audio_name
+    audio_path = resolve_project_narrator_audio(audio_name, base_dir) if not args.no_audio else None
     scenes = data.get("scenes") or []
     fps = int(data.get("fps", 30))
     dissolve_sec = float(
@@ -915,10 +1066,24 @@ def main() -> None:
         sys.exit(1)
 
     audio_missing_notice = None
-    if audio_path is not None and not audio_path.exists():
-        audio_missing_notice = audio_name
-        audio_path = None
-        audio_name = ""
+    if not args.no_audio:
+        if audio_path is not None:
+            if audio_name and audio_path.name != Path(audio_name).name:
+                print(
+                    f"[BILGI] timeline.json '{audio_name}' yerine proje klasorundeki gercek ses "
+                    f"dosyasi kullaniliyor: {audio_path.name}",
+                    flush=True,
+                )
+            audio_name = audio_path.name
+        elif audio_name:
+            print(
+                f"HATA: Anlatici ses dosyasi bulunamadi! timeline.json -> '{audio_name}' "
+                f"(ve proje klasorunde input.mp3/wav yok: {base_dir}).\n"
+                "Sessiz video uretmemek icin render durduruldu. "
+                "Eger bilerek sessiz render istiyorsaniz --no-audio bayragini kullanin.",
+                flush=True,
+            )
+            sys.exit(1)
 
     # Resolve SFX events
     enable_sfx_cfg = studio_flow.get("enableSfx", True)
@@ -1378,9 +1543,10 @@ def main() -> None:
         if valid_sfx_events:
             print(
                 f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {len(valid_sfx_events)} SFX "
-                f"anlatici sesine karistiriliyor (48kHz Stereo 320k AAC)...",
+                f"2 asamali filter_complex_script ile anlatici sesine karistiriliyor (48kHz Stereo 320k AAC)...",
                 flush=True,
             )
+            filter_script_path = tmp_dir / "sfx_filtergraph.txt"
             mux_cmd = build_sfx_mux_command(
                 ffmpeg_bin=ffmpeg_bin,
                 concat_list_path=concat_list_path,
@@ -1388,6 +1554,8 @@ def main() -> None:
                 sfx_events=valid_sfx_events,
                 total_video_sec=total_video_sec,
                 final_output=final_output,
+                filter_script_path=filter_script_path,
+                is_concat_list=True,
             )
         elif audio_path is None:
             print("\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor...", flush=True)
@@ -1449,6 +1617,15 @@ def main() -> None:
             ]
 
         run_cmd(mux_cmd, "Final video ve ses birlestirme")
+
+        # Anlatici sesi beklenen renderlarda volumedetect ile gercek ses varligini otomatik dogrula
+        if audio_path is not None:
+            mean_db, max_db = verify_output_audio_level(ffmpeg_bin, final_output, min_mean_db=-45.0)
+            print(
+                f"[SES DOGRULAMA] Cikti sesi dogrulandi: mean_volume={mean_db:.1f} dB | "
+                f"max_volume={max_db:.1f} dB (> -45.0 dB OK)",
+                flush=True,
+            )
 
         total_elapsed = time.time() - started_at
         speed_x = total_video_sec / max(0.1, total_elapsed)

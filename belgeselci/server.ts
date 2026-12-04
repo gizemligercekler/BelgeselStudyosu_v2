@@ -9648,6 +9648,26 @@ KURALLAR:
         // continue
       }
     }
+    // Fallback: detect any other non-empty audio file placed directly in the project folder
+    try {
+      const entries = await fsp.readdir(projectDir, { withFileTypes: true });
+      const audioExts = new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg']);
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!audioExts.has(ext)) continue;
+        const full = resolveSafePathWithin(projectDir, entry.name);
+        if (!full) continue;
+        try {
+          const st = await fsp.stat(full);
+          if (st.isFile() && st.size > 0) return entry.name;
+        } catch {
+          // continue
+        }
+      }
+    } catch {
+      // ignore
+    }
     return null;
   }
 
@@ -10058,22 +10078,65 @@ KURALLAR:
         }
         const timelineToSave: Record<string, unknown> = { ...body.timeline };
         const declaredAudio =
-          typeof timelineToSave.audioFile === 'string' ? timelineToSave.audioFile.trim() : '';
-        if (declaredAudio && !(await fileExistsNonEmpty(projectDir, declaredAudio))) {
-          const localInputAudio = await findExistingProjectAudioFile(projectDir);
-          if (localInputAudio) {
-            timelineToSave.audioFile = localInputAudio;
-          }
+          typeof timelineToSave.audioFile === 'string' && timelineToSave.audioFile.trim()
+            ? timelineToSave.audioFile.trim()
+            : typeof timelineToSave.audioFilename === 'string' && timelineToSave.audioFilename.trim()
+              ? timelineToSave.audioFilename.trim()
+              : '';
+
+        let resolvedAudioOnDisk: string | null = null;
+        if (declaredAudio && (await fileExistsNonEmpty(projectDir, declaredAudio))) {
+          resolvedAudioOnDisk = declaredAudio;
+        } else {
+          resolvedAudioOnDisk = await findExistingProjectAudioFile(projectDir);
         }
+
+        if (resolvedAudioOnDisk) {
+          timelineToSave.audioFile = resolvedAudioOnDisk;
+          if ('audioFilename' in timelineToSave) {
+            timelineToSave.audioFilename = resolvedAudioOnDisk;
+          }
+        } else if (declaredAudio) {
+          res.status(400).json({
+            error: `Proje klasöründe anlatıcı ses dosyası ('${declaredAudio}' veya 'input.mp3') bulunamadı! Sessiz render engellendi — lütfen ses dosyasını projeye tekrar yükleyin veya Adım 2'den '🎵 Sesi Değiştir' ile bağlayın.`,
+          });
+          return;
+        }
+
         await fsp.writeFile(timelinePath, JSON.stringify(timelineToSave, null, 2), 'utf-8');
       } else {
+        let existingTimeline: Record<string, unknown>;
         try {
-          await fsp.access(timelinePath);
+          const rawExisting = await fsp.readFile(timelinePath, 'utf-8');
+          existingTimeline = JSON.parse(rawExisting) as Record<string, unknown>;
         } catch {
           res.status(400).json({
             error: 'Proje klasöründe timeline.json bulunamadı; lütfen önce timeline gönderin.',
           });
           return;
+        }
+
+        const declaredAudio =
+          typeof existingTimeline.audioFile === 'string' && existingTimeline.audioFile.trim()
+            ? existingTimeline.audioFile.trim()
+            : typeof existingTimeline.audioFilename === 'string' && existingTimeline.audioFilename.trim()
+              ? existingTimeline.audioFilename.trim()
+              : '';
+
+        if (declaredAudio && !(await fileExistsNonEmpty(projectDir, declaredAudio))) {
+          const localInputAudio = await findExistingProjectAudioFile(projectDir);
+          if (localInputAudio) {
+            existingTimeline.audioFile = localInputAudio;
+            if ('audioFilename' in existingTimeline) {
+              existingTimeline.audioFilename = localInputAudio;
+            }
+            await fsp.writeFile(timelinePath, JSON.stringify(existingTimeline, null, 2), 'utf-8');
+          } else {
+            res.status(400).json({
+              error: `Proje klasöründe anlatıcı ses dosyası ('${declaredAudio}' veya 'input.mp3') bulunamadı! Sessiz render engellendi — lütfen ses dosyasını projeye tekrar yükleyin.`,
+            });
+            return;
+          }
         }
       }
 
