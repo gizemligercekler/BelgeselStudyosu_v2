@@ -189,6 +189,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [enableSfx, setEnableSfx] = useState<boolean>(mergedFlow.enableSfx);
   const [sfxVolumeDb, setSfxVolumeDb] = useState<number>(mergedFlow.sfxVolumeDb);
+  const [enableAiVideoAudio, setEnableAiVideoAudio] = useState<boolean>(
+    mergedFlow.enableAiVideoAudio !== false
+  );
+  const [aiVideoAudioVolumeDb, setAiVideoAudioVolumeDb] = useState<number>(
+    typeof mergedFlow.aiVideoAudioVolumeDb === 'number' ? mergedFlow.aiVideoAudioVolumeDb : -22
+  );
   const [preferLocalLibrary, setPreferLocalLibrary] = useState<boolean>(
     mergedFlow.preferLocalLibrary !== false
   );
@@ -223,6 +229,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTransitionDurationSec(nextFlow.transitionDurationSec);
       setEnableSfx(Boolean(nextFlow.enableSfx));
       setSfxVolumeDb(nextFlow.sfxVolumeDb);
+      setEnableAiVideoAudio(nextFlow.enableAiVideoAudio !== false);
+      setAiVideoAudioVolumeDb(
+        typeof nextFlow.aiVideoAudioVolumeDb === 'number' ? nextFlow.aiVideoAudioVolumeDb : -22
+      );
       setPreferLocalLibrary(nextFlow.preferLocalLibrary !== false);
       setPexelsApiKey(nextFlow.pexelsApiKey || '');
       setPixabayApiKey(nextFlow.pixabayApiKey || '');
@@ -278,6 +288,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       ),
       enableSfx,
       sfxVolumeDb: Math.max(-40, Math.min(0, Math.round(Number(sfxVolumeDb) || -20))),
+      enableAiVideoAudio,
+      aiVideoAudioVolumeDb: Math.max(
+        -30,
+        Math.min(-12, Math.round(Number(aiVideoAudioVolumeDb) || -22))
+      ),
       preferLocalLibrary,
       pexelsApiKey: pexelsApiKey.trim(),
       pixabayApiKey: pixabayApiKey.trim(),
@@ -805,6 +820,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
+                {/* AI Video Natural Ambient Audio Controls (Google Flow) */}
+                <div className="space-y-2 rounded-md border border-emerald-500/25 bg-emerald-950/15 px-3 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Volume2
+                        className={`h-4 w-4 ${enableAiVideoAudio ? 'text-emerald-400' : 'text-[#64748B]'}`}
+                      />
+                      <div>
+                        <p className="text-xs font-medium text-[#E2E8F0]">
+                          🎬 AI Video Ortam Sesleri (Flow Ateş / Rüzgâr / Doğa)
+                        </p>
+                        <p className="text-[11px] text-[#94A3B8]">
+                          Google Flow kliplerinin kendi doğal ortam sesini yumuşak fade-in/out ile anlatıcının altına miksler.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={enableAiVideoAudio}
+                      onClick={() => setEnableAiVideoAudio((v) => !v)}
+                      className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        enableAiVideoAudio
+                          ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                          : 'border-white/[0.1] bg-[#131924] text-[#94A3B8]'
+                      }`}
+                    >
+                      {enableAiVideoAudio ? 'Açık' : 'Kapalı'}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5 border-t border-white/[0.06] pt-2">
+                    <span className="text-[11px] text-[#94A3B8]">Ortam Sesi Seviyesi:</span>
+                    <input
+                      type="range"
+                      min={-30}
+                      max={-12}
+                      step={1}
+                      disabled={!enableAiVideoAudio}
+                      aria-label="AI video ortam sesi seviyesi (dB)"
+                      value={aiVideoAudioVolumeDb}
+                      onChange={(e) => setAiVideoAudioVolumeDb(Number(e.target.value))}
+                      className="w-36 accent-emerald-400 disabled:opacity-40"
+                    />
+                    <span className="w-12 font-mono text-xs tabular-nums text-emerald-300">
+                      {aiVideoAudioVolumeDb} dB
+                    </span>
+                    <span className="text-[10px] text-[#64748B]">(Varsayılan -22 dB)</span>
+                  </div>
+                </div>
+
                 {/* SFX Controls */}
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-white/[0.06] bg-[#0B0F17]/80 px-3 py-2.5">
                   <div className="flex items-center gap-2">
@@ -812,7 +877,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className={`h-4 w-4 ${enableSfx ? 'text-[#D99B26]' : 'text-[#64748B]'}`}
                     />
                     <div>
-                      <p className="text-xs font-medium text-[#E2E8F0]">SFX Katmanı (Render Miks)</p>
+                      <p className="text-xs font-medium text-[#E2E8F0]">
+                        Sentetik SFX Katmanı (İsteğe Bağlı · Varsayılan Kapalı)
+                      </p>
                       <p className="text-[11px] text-[#64748B]">
                         Anlatıcı sesini koruyarak geçiş/vurgu efektlerini karıştırır.
                       </p>

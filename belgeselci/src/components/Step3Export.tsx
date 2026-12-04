@@ -107,6 +107,8 @@ interface Step3ExportProps {
   onAutoGenerateSfx: () => SfxEvent[];
   onToggleEnableSfx: (enabled: boolean) => void;
   onChangeSfxVolumeDb: (volumeDb: number) => void;
+  onToggleEnableAiVideoAudio?: (enabled: boolean) => void;
+  onChangeAiVideoAudioVolumeDb?: (volumeDb: number) => void;
   onUploadCustomSelectiveSrt: (file: File) => void;
   onBackToTimeline: () => void;
 }
@@ -144,6 +146,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onAutoGenerateSfx,
   onToggleEnableSfx,
   onChangeSfxVolumeDb,
+  onToggleEnableAiVideoAudio,
+  onChangeAiVideoAudioVolumeDb,
   onUploadCustomSelectiveSrt,
   onBackToTimeline,
 }) => {
@@ -171,7 +175,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   // Faz 4B: 1-Click Local Final Render states
   const [renderUseCpu, setRenderUseCpu] = useState(false);
   const [renderIncludeSfx, setRenderIncludeSfx] = useState<boolean>(
-    studioFlow?.enableSfx !== false
+    studioFlow?.enableSfx === true
   );
   const [isPreparingFinalRender, setIsPreparingFinalRender] = useState(false);
   const [finalRenderPrepStep, setFinalRenderPrepStep] = useState<string>('');
@@ -179,6 +183,21 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [finalRenderError, setFinalRenderError] = useState<string | null>(null);
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
   const [openingFolderMsg, setOpeningFolderMsg] = useState<string | null>(null);
+
+  const sfxEnabled = studioFlow?.enableSfx === true;
+  const defaultSfxDb =
+    typeof studioFlow?.sfxVolumeDb === 'number' ? studioFlow.sfxVolumeDb : -20;
+  const aiVideoAudioEnabled = studioFlow?.enableAiVideoAudio !== false;
+  const aiVideoAudioVolumeDb =
+    typeof studioFlow?.aiVideoAudioVolumeDb === 'number' ? studioFlow.aiVideoAudioVolumeDb : -22;
+  const aiVideoSceneCount = useMemo(
+    () => scenes.filter((sc) => sc.mediaType === 'ai_video').length,
+    [scenes]
+  );
+
+  useEffect(() => {
+    setRenderIncludeSfx(sfxEnabled);
+  }, [sfxEnabled]);
 
   useEffect(() => {
     if (projectSlug) {
@@ -248,10 +267,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       renderLogEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }, [finalRenderJob?.logs?.length]);
-
-  const sfxEnabled = studioFlow?.enableSfx !== false;
-  const defaultSfxDb =
-    typeof studioFlow?.sfxVolumeDb === 'number' ? studioFlow.sfxVolumeDb : -20;
 
   const sfxFileChoices = useMemo(() => {
     const names = new Set<string>(DEFAULT_SFX_CATALOG.map((c) => c.file));
@@ -593,7 +608,12 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         chapterTitleStyle,
         renderIncludeSfx ? sfxTrack : [],
         studioFlow
-          ? { ...studioFlow, enableSfx: renderIncludeSfx && sfxEnabled }
+          ? {
+              ...studioFlow,
+              enableSfx: renderIncludeSfx && sfxEnabled,
+              enableAiVideoAudio: aiVideoAudioEnabled,
+              aiVideoAudioVolumeDb,
+            }
           : undefined
       );
 
@@ -603,6 +623,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         chaptersAss: effectiveBurnChapters ? chaptersAssStr : null,
         cpu: renderUseCpu,
         noSfx: !renderIncludeSfx || !sfxEnabled || sfxTrack.length === 0,
+        noAiAudio: !aiVideoAudioEnabled,
       });
 
       setFinalRenderJob(startedRes.job);
@@ -778,11 +799,34 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               </button>
             </div>
 
+            {/* AI Video Natural Ambient Audio Quick Toggle */}
+            <button
+              type="button"
+              disabled={isLocalRenderRunning}
+              onClick={() => onToggleEnableAiVideoAudio?.(!aiVideoAudioEnabled)}
+              className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                aiVideoAudioEnabled
+                  ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-100'
+                  : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              <span>
+                {aiVideoAudioEnabled
+                  ? `🎬 AI Ortam Sesi Açık (${aiVideoAudioVolumeDb} dB)`
+                  : '🎬 AI Ortam Sesi Kapalı'}
+              </span>
+            </button>
+
             {/* SFX Include / Exclude */}
             <button
               type="button"
               disabled={isLocalRenderRunning}
-              onClick={() => setRenderIncludeSfx((v) => !v)}
+              onClick={() => {
+                const next = !(renderIncludeSfx && sfxEnabled);
+                setRenderIncludeSfx(next);
+                onToggleEnableSfx(next);
+              }}
               className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
                 renderIncludeSfx && sfxEnabled && sfxTrack.length > 0
                   ? 'border-sky-400/50 bg-sky-500/15 text-sky-100'
@@ -792,8 +836,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               <Volume2 className="h-3.5 w-3.5" />
               <span>
                 {renderIncludeSfx && sfxEnabled && sfxTrack.length > 0
-                  ? `SFX Dahil (${sfxTrack.length} efekt)`
-                  : 'SFX Hariç (-c:a copy)'}
+                  ? `Sentetik SFX Dahil (${sfxTrack.length})`
+                  : 'Sentetik SFX Kapalı'}
               </span>
             </button>
           </div>
@@ -1298,6 +1342,15 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     const isDragging = draggedChapterId === entry.id;
                     const isDragOver =
                       dragOverChapterId === entry.id && draggedChapterId !== entry.id;
+                    const nextChapter = chapterTitles[idx + 1];
+                    const prevChapter = idx > 0 ? chapterTitles[idx - 1] : undefined;
+                    const isFirstOutOfOrder = Boolean(
+                      idx === 0 && nextChapter && entry.startSec > nextChapter.startSec
+                    );
+                    const isRowOutOfOrder = Boolean(
+                      isFirstOutOfOrder ||
+                        (prevChapter && entry.startSec < prevChapter.startSec)
+                    );
 
                     return (
                       <div
@@ -1441,6 +1494,39 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                               />
                               <span className="text-[#64748B]">sn</span>
                             </div>
+
+                            {isRowOutOfOrder && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  title="Bu bölümün başlangıç zamanı sırasıyla uyuşmuyor; videoda chapters.ass zamana göre sıralanır."
+                                  className="rounded border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 font-sans text-[10px] font-medium text-amber-200"
+                                >
+                                  ⚠️ Zaman sırası dışı ({formatMMSS(entry.startSec)})
+                                </span>
+                                {isFirstOutOfOrder && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setChapterTimeDrafts((prev) => {
+                                        const next = { ...prev };
+                                        delete next[entry.id];
+                                        return next;
+                                      });
+                                      onChangeChapterTitles(
+                                        sortChaptersByStartSec(
+                                          chapterTitles.map((ch) =>
+                                            ch.id === entry.id ? { ...ch, startSec: 0 } : ch
+                                          )
+                                        )
+                                      );
+                                    }}
+                                    className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                                  >
+                                    00:00 Yap
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1">
@@ -1547,6 +1633,76 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           )}
         </div>
 
+        {/* AI Video Natural Ambient Audio Card (Google Flow) */}
+        <div className="mt-4 space-y-3 rounded-md border border-emerald-500/25 bg-emerald-950/15 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Volume2
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  aiVideoAudioEnabled ? 'text-emerald-400' : 'text-[#64748B]'
+                }`}
+              />
+              <div>
+                <p className="text-xs font-medium text-[#E2E8F0]">
+                  🎬 AI Video Ortam Sesleri (Flow Ateş / Rüzgâr / Doğa)
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  {aiVideoSceneCount > 0 ? (
+                    <>
+                      {aiVideoSceneCount} adet AI Video sahnesinin kendi doğal ortam sesi (ateş, rüzgâr,
+                      kalabalık, doğa) anlatıcı sesinin altına{' '}
+                      <span className="font-mono text-emerald-300">{aiVideoAudioVolumeDb} dB</span>{' '}
+                      seviyesinde yumuşak fade-in/out ile mikslenir.
+                    </>
+                  ) : (
+                    <>
+                      AI Video (Google Flow) sahneleri eklendiğinde kliplerin kendi doğal ortam sesleri
+                      anlatıcı sesinin altına otomatik mikslenir.
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={aiVideoAudioEnabled}
+              onClick={() => onToggleEnableAiVideoAudio?.(!aiVideoAudioEnabled)}
+              className={`flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                aiVideoAudioEnabled
+                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                  : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <span>{aiVideoAudioEnabled ? 'Ortam Sesleri Açık' : 'Ortam Sesleri Kapalı'}</span>
+            </button>
+          </div>
+
+          {aiVideoAudioEnabled && (
+            <div className="flex flex-wrap items-center gap-3 border-t border-white/[0.06] pt-3">
+              <label className="flex items-center gap-2 text-[11px] text-[#94A3B8]">
+                <span>Ortam Sesi Seviyesi:</span>
+                <input
+                  type="range"
+                  min={-30}
+                  max={-12}
+                  step={1}
+                  value={aiVideoAudioVolumeDb}
+                  onChange={(e) => onChangeAiVideoAudioVolumeDb?.(Number(e.target.value))}
+                  className="studio-slider w-32 accent-emerald-400"
+                />
+                <span className="w-12 font-mono text-xs tabular-nums text-emerald-300">
+                  {aiVideoAudioVolumeDb} dB
+                </span>
+              </label>
+              <span className="text-[11px] text-[#64748B]">
+                (Önerilen: -22 dB · Ses kanalı olmayan klipler güvenle atlanır)
+              </span>
+            </div>
+          )}
+        </div>
+
         {/* Sound Effects (SFX) Layer Card */}
         <div className="mt-4 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1558,7 +1714,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               />
               <div>
                 <p className="text-xs font-medium text-[#E2E8F0]">
-                  Ses Efektleri (SFX · Telifsiz Yerel 48kHz Stereo)
+                  Sentetik Ses Efektleri (SFX · İsteğe Bağlı / Varsayılan Kapalı)
                 </p>
                 <p className="mt-0.5 text-[11px] text-[#94A3B8]">
                   {sfxTrack.length > 0 ? (

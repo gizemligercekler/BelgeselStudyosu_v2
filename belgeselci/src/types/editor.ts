@@ -69,6 +69,8 @@ export interface StudioFlowSettings {
   transitionDurationSec: number;
   enableSfx: boolean;
   sfxVolumeDb: number;
+  enableAiVideoAudio: boolean;
+  aiVideoAudioVolumeDb: number;
   preferLocalLibrary: boolean;
   pexelsApiKey: string;
   pixabayApiKey: string;
@@ -88,8 +90,10 @@ export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
   maxStaticImageSec: 18,
   maxConsecutiveStatic: 1,
   transitionDurationSec: 1.0,
-  enableSfx: true,
+  enableSfx: false,
   sfxVolumeDb: -20,
+  enableAiVideoAudio: true,
+  aiVideoAudioVolumeDb: -22,
   preferLocalLibrary: true,
   pexelsApiKey: '',
   pixabayApiKey: '',

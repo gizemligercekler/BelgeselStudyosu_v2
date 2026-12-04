@@ -387,12 +387,73 @@ function readActiveLocalLibrary(): { exists: boolean; items: LocalLibraryRecord[
   }
 }
 
+const GENERIC_LOCAL_LIBRARY_TOKENS = new Set([
+  'ancient',
+  'stone',
+  'temple',
+  'history',
+  'historical',
+  'old',
+  'people',
+  'dark',
+  'light',
+  'ruins',
+  'ruin',
+  'building',
+  'architecture',
+  'antique',
+  'vintage',
+  'human',
+  'man',
+  'woman',
+  'scene',
+  'view',
+  'landscape',
+  'nature',
+  'city',
+  'world',
+  'time',
+  'era',
+  'century',
+  'past',
+  'antiquity',
+  'heritage',
+  'culture',
+  'cultural',
+  'traditional',
+  'classic',
+  'classical',
+  'antik',
+  'tas',
+  'tapinak',
+  'tarih',
+  'tarihi',
+  'eski',
+  'insan',
+  'karanlik',
+  'isik',
+]);
+
 function scoreLocalLibraryRecord(
   item: LocalLibraryRecord,
   normalizedQuery: string,
   tokens: string[]
-): { score: number; matchedTokenCount: number } {
-  if (tokens.length === 0 && !normalizedQuery) return { score: 0, matchedTokenCount: 0 };
+): {
+  score: number;
+  matchedTokenCount: number;
+  specificMatchedCount: number;
+  genericMatchedCount: number;
+  exactPhraseMatch: boolean;
+} {
+  if (tokens.length === 0 && !normalizedQuery) {
+    return {
+      score: 0,
+      matchedTokenCount: 0,
+      specificMatchedCount: 0,
+      genericMatchedCount: 0,
+      exactPhraseMatch: false,
+    };
+  }
 
   const tagsEnNorm = item.tagsEn.map(normalizeSearchText);
   const tagsTrNorm = item.tagsTr.map(normalizeSearchText);
@@ -405,47 +466,51 @@ function scoreLocalLibraryRecord(
 
   let score = 0;
   let matchedTokenCount = 0;
+  let specificMatchedCount = 0;
+  let genericMatchedCount = 0;
+  let exactPhraseMatch = false;
 
-  if (normalizedQuery.length >= 3 && combined.includes(normalizedQuery)) {
-    score += 18;
+  if (normalizedQuery.length >= 4 && normalizedQuery.includes(' ') && combined.includes(normalizedQuery)) {
+    score += 22;
+    exactPhraseMatch = true;
   }
 
   for (const tok of tokens) {
-    let tokHit = false;
+    const isGeneric = GENERIC_LOCAL_LIBRARY_TOKENS.has(tok);
+    const weight = isGeneric ? 0.35 : 1.0;
+    let tokScore = 0;
+
     if (tagsEnNorm.some((t) => t === tok)) {
-      score += 14;
-      tokHit = true;
+      tokScore += 14;
     } else if (tagsEnNorm.some((t) => t.includes(tok))) {
-      score += 8;
-      tokHit = true;
+      tokScore += 8;
     }
 
     if (tagsTrNorm.some((t) => t === tok)) {
-      score += 14;
-      tokHit = true;
+      tokScore += 14;
     } else if (tagsTrNorm.some((t) => t.includes(tok))) {
-      score += 8;
-      tokHit = true;
+      tokScore += 8;
     }
 
     if (titleNorm.includes(tok)) {
-      score += 10;
-      tokHit = true;
+      tokScore += 10;
     }
     if (cleanNorm.includes(tok)) {
-      score += 10;
-      tokHit = true;
+      tokScore += 10;
     }
     if (catNorm.includes(tok) || eraNorm.includes(tok)) {
-      score += 7;
-      tokHit = true;
+      tokScore += 7;
     }
     if (descNorm.includes(tok)) {
-      score += 5;
-      tokHit = true;
+      tokScore += 5;
     }
 
-    if (tokHit) matchedTokenCount += 1;
+    if (tokScore > 0) {
+      score += Math.round(tokScore * weight);
+      matchedTokenCount += 1;
+      if (isGeneric) genericMatchedCount += 1;
+      else specificMatchedCount += 1;
+    }
   }
 
   if (score > 0) {
@@ -453,7 +518,7 @@ function scoreLocalLibraryRecord(
     else if (item.width >= 1280) score += 1;
   }
 
-  return { score, matchedTokenCount };
+  return { score, matchedTokenCount, specificMatchedCount, genericMatchedCount, exactPhraseMatch };
 }
 
 function searchLocalLibraryCandidates(params: {
@@ -470,6 +535,8 @@ function searchLocalLibraryCandidates(params: {
   const tokens = tokenizeSearchQuery(query);
   if (tokens.length === 0 && !normalizedQuery) return [];
 
+  const querySpecificTokens = tokens.filter((t) => !GENERIC_LOCAL_LIBRARY_TOKENS.has(t));
+
   const scored: Array<{ item: LocalLibraryRecord; score: number }> = [];
   for (const item of items) {
     if (item.mediaKind !== mediaKind) continue;
@@ -477,12 +544,31 @@ function searchLocalLibraryCandidates(params: {
       item.orientation === 'landscape' || (item.width > 0 && item.height > 0 && item.width >= item.height);
     if (!isLandscape) continue;
 
-    const { score, matchedTokenCount } = scoreLocalLibraryRecord(item, normalizedQuery, tokens);
+    const { score, matchedTokenCount, specificMatchedCount, exactPhraseMatch } =
+      scoreLocalLibraryRecord(item, normalizedQuery, tokens);
     if (score <= 0) continue;
 
+    // Never match unrelated clips solely on a single generic word like "ancient", "stone", "temple", "history"
+    if (querySpecificTokens.length > 0 && specificMatchedCount === 0) {
+      continue;
+    }
+    if (!exactPhraseMatch && matchedTokenCount < 2 && !(tokens.length === 1 && specificMatchedCount === 1 && score >= 16)) {
+      continue;
+    }
+
     if (strictAutoMatch) {
-      const requiredTokens = tokens.length <= 1 ? 1 : Math.min(2, Math.ceil(tokens.length * 0.45));
-      if (score < 12 || matchedTokenCount < requiredTokens) continue;
+      const strongSpecific = specificMatchedCount >= 2 && score >= 20;
+      const strongHybrid = specificMatchedCount >= 1 && matchedTokenCount >= 2 && score >= 24;
+      const strongPhrase = exactPhraseMatch && (specificMatchedCount >= 1 || querySpecificTokens.length === 0) && score >= 26;
+      if (!strongSpecific && !strongHybrid && !strongPhrase) continue;
+    } else {
+      // Even in interactive search drawer, filter out weak generic-only noise
+      const okInteractive =
+        exactPhraseMatch ||
+        specificMatchedCount >= 2 ||
+        (specificMatchedCount >= 1 && matchedTokenCount >= 2 && score >= 16) ||
+        (tokens.length === 1 && specificMatchedCount === 1 && score >= 16);
+      if (!okInteractive) continue;
     }
 
     scored.push({ item, score });
@@ -6010,7 +6096,9 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
 EDİTORYAL AKIŞ KURALLARI (KESİN):
 - ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (stock_video, ai_video, motion_graphic) seç.` : 'İlk giriş penceresi esnek.'}
 - ARDIŞIK STATİK SINIRI: En fazla ${flowCfg.maxConsecutiveStatic} statik sahne (ai_image / stock_image) art arda gelebilir; hemen ardından mutlaka dinamik bir sahne (stock_video / ai_video / motion_graphic) koy.
-- STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR!`
+- STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR!
+- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): Google Flow AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!
+- ANTİK / TARİHÎ BELGESEL STOK KURALI: "stock_video" ve "stock_image" tiplerini YALNIZCA zamansız doğa, gökyüzü, dağ, bozkır, ateş, su, nehir, bulutlar, yıldızlı gece veya gerçek bilinen coğrafya/arkeoloji sahnelerine ata; antik insan, topluluk veya ritüel canlandırmalarını ASLA stok yapma — bunları mutlaka "ai_video", "ai_image" veya "motion_graphic" olarak planla!`
         : '';
 
       const systemInstruction = `Sen ödüllü bir belgesel yönetmeni, tarih danışmanı ve Nano Banana / Gemini görsel prompt uzmanısın.
@@ -6727,7 +6815,12 @@ ${isHybridMode
         { suffix: ' (Alternatif Açı)', prefix: 'Low-angle authentic editorial documentary photograph, ' },
       ];
 
+      const AI_VIDEO_MAX_SCENE_SEC = 11;
+
       const getSceneCapSec = (sc: NormalizedScene): number => {
+        if (isHybridMode && sc.mediaType === 'ai_video') {
+          return Math.min(maxSec, AI_VIDEO_MAX_SCENE_SEC);
+        }
         if (isHybridMode && isStaticMediaType(sc.mediaType)) {
           return Math.min(maxSec, flowCfg.maxStaticImageSec);
         }
@@ -10035,6 +10128,170 @@ KURALLAR:
     }
   );
 
+  // Upload a user-selected local video/image directly into projects/<slug>/media/stock/ or media/images/
+  app.post(
+    '/api/projects/:slug/upload-scene-media',
+    express.raw({ type: '*/*', limit: '150mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const rawSlug = String(req.params.slug || '').trim();
+        if (!isValidProjectSlug(rawSlug)) {
+          res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+          return;
+        }
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({ error: 'Boş medya dosyası gönderildi.' });
+          return;
+        }
+
+        const rawName = String(
+          req.header('x-media-filename') || req.query.filename || ''
+        ).trim();
+        let decodedName = rawName;
+        try {
+          decodedName = decodeURIComponent(rawName);
+        } catch {
+          // keep raw
+        }
+
+        const rawKind = String(
+          req.header('x-media-kind') || req.query.mediaKind || ''
+        )
+          .trim()
+          .toLowerCase();
+        const extFromName = path.extname(decodedName).toLowerCase();
+        const ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm']);
+        const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+
+        let mediaKind: StockMediaKind;
+        let chosenExt: string;
+        if (rawKind === 'video' || (!rawKind && ALLOWED_VIDEO_EXTS.has(extFromName))) {
+          mediaKind = 'video';
+          if (!ALLOWED_VIDEO_EXTS.has(extFromName)) {
+            res.status(400).json({
+              error: 'Desteklenmeyen video formatı. Lütfen .mp4, .mov veya .webm dosyası seçin.',
+            });
+            return;
+          }
+          chosenExt = extFromName;
+        } else {
+          mediaKind = 'image';
+          if (!ALLOWED_IMAGE_EXTS.has(extFromName)) {
+            res.status(400).json({
+              error: 'Desteklenmeyen resim formatı. Lütfen .jpg, .jpeg, .png veya .webp dosyası seçin.',
+            });
+            return;
+          }
+          chosenExt = extFromName;
+        }
+
+        const orderNumRaw = Number(
+          req.header('x-scene-order') || req.query.sceneOrderNumber || 0
+        );
+        const orderPrefix =
+          Number.isFinite(orderNumRaw) && orderNumRaw > 0
+            ? String(Math.floor(orderNumRaw)).padStart(2, '0')
+            : '00';
+        const rawSuffix = String(
+          req.header('x-clip-suffix') || req.query.suffix || ''
+        )
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '')
+          .slice(0, 4);
+        const stemClean = path
+          .basename(decodedName, extFromName)
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/_+/g, '_')
+          .replace(/^_|_$/g, '')
+          .slice(0, 32);
+        const uniqueToken = Date.now().toString(36).slice(-4);
+        const targetSubdir = mediaKind === 'video' ? 'media/stock' : 'media/images';
+        const safeFilename =
+          mediaKind === 'video'
+            ? `${orderPrefix}_upload_${stemClean || 'clip'}${rawSuffix ? `_${rawSuffix}` : ''}_${uniqueToken}${chosenExt}`
+            : `${orderPrefix}_upload_${stemClean || 'image'}_${uniqueToken}${chosenExt}`;
+
+        const { projectDir } = await ensureProjectStructure(rawSlug);
+        const relPath = `${targetSubdir}/${safeFilename}`;
+        const targetPath = resolveSafePathWithin(projectDir, relPath);
+        if (!targetPath) {
+          res.status(403).json({ error: 'Güvenli olmayan hedef medya yolu.' });
+          return;
+        }
+
+        await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+        await fsp.writeFile(targetPath, req.body);
+
+        let durationSec: number | undefined;
+        if (mediaKind === 'video') {
+          try {
+            const probed = await new Promise<number | undefined>((resolve) => {
+              const cp = spawn(
+                'ffprobe',
+                [
+                  '-v',
+                  'error',
+                  '-show_entries',
+                  'format=duration',
+                  '-of',
+                  'default=noprint_wrappers=1:nokey=1',
+                  targetPath,
+                ],
+                { windowsHide: true }
+              );
+              let out = '';
+              cp.stdout?.on('data', (c: Buffer) => {
+                out += c.toString('utf-8');
+              });
+              const t = setTimeout(() => {
+                try {
+                  cp.kill();
+                } catch {
+                  // ignore
+                }
+                resolve(undefined);
+              }, 8000);
+              cp.on('close', () => {
+                clearTimeout(t);
+                const val = Number(out.trim());
+                resolve(Number.isFinite(val) && val > 0 ? Number(val.toFixed(2)) : undefined);
+              });
+              cp.on('error', () => {
+                clearTimeout(t);
+                resolve(undefined);
+              });
+            });
+            durationSec = probed;
+          } catch {
+            // non-fatal
+          }
+        }
+
+        const relFromMedia = relPath.slice('media/'.length);
+        const encodedSub = relFromMedia
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/');
+        const previewUrl = `/api/projects/${encodeURIComponent(rawSlug)}/media/${encodedSub}`;
+
+        res.json({
+          ok: true,
+          relativePath: relPath,
+          filename: safeFilename,
+          mediaKind,
+          sizeBytes: req.body.length,
+          previewUrl,
+          ...(typeof durationSec === 'number' ? { durationSec } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Medya dosyası yüklenemedi.';
+        console.error('[/api/projects/:slug/upload-scene-media] error:', msg);
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
   app.post('/api/projects/:slug/render-final', async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
@@ -10061,6 +10318,7 @@ KURALLAR:
         chaptersAss?: string | null;
         cpu?: boolean;
         noSfx?: boolean;
+        noAiAudio?: boolean;
         workers?: number;
       };
 
@@ -10166,6 +10424,7 @@ KURALLAR:
       const pyArgs: string[] = ['--timeline', timelinePath];
       if (body.cpu === true) pyArgs.push('--cpu');
       if (body.noSfx === true) pyArgs.push('--no-sfx');
+      if (body.noAiAudio === true) pyArgs.push('--no-ai-audio');
       if (typeof body.workers === 'number' && Number.isFinite(body.workers) && body.workers > 0) {
         pyArgs.push('--workers', String(Math.min(12, Math.max(1, Math.floor(body.workers)))));
       }

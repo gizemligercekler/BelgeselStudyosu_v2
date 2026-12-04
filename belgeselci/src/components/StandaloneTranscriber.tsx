@@ -3168,6 +3168,15 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                       const isDragging = draggedChapterId === entry.id;
                       const isDragOver =
                         dragOverChapterId === entry.id && draggedChapterId !== entry.id;
+                      const nextChapter = chapterEntries[idx + 1];
+                      const prevChapter = idx > 0 ? chapterEntries[idx - 1] : undefined;
+                      const isFirstOutOfOrder = Boolean(
+                        idx === 0 && nextChapter && entry.startSec > nextChapter.startSec
+                      );
+                      const isRowOutOfOrder = Boolean(
+                        isFirstOutOfOrder ||
+                          (prevChapter && entry.startSec < prevChapter.startSec)
+                      );
 
                       return (
                         <div
@@ -3322,6 +3331,39 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                                 />
                                 <span className="text-[#64748B]">sn</span>
                               </div>
+
+                              {isRowOutOfOrder && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    title="Bu bölümün başlangıç zamanı sırasıyla uyuşmuyor; videoda ASS zamana göre sıralanır."
+                                    className="rounded border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 font-sans text-[10px] font-medium text-amber-200"
+                                  >
+                                    ⚠️ Zaman sırası dışı ({formatHHMMSS(entry.startSec)})
+                                  </span>
+                                  {isFirstOutOfOrder && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setChapterTimeDrafts((prev) => {
+                                          const next = { ...prev };
+                                          delete next[entry.id];
+                                          return next;
+                                        });
+                                        setChapterEntries((prev) =>
+                                          sortChaptersByStartSec(
+                                            prev.map((item) =>
+                                              item.id === entry.id ? { ...item, startSec: 0 } : item
+                                            )
+                                          )
+                                        );
+                                      }}
+                                      className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                                    >
+                                      00:00 Yap
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-1">

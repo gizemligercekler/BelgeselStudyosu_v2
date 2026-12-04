@@ -576,12 +576,22 @@ def prepare_video_scene(
 
     source_dur = max(0.05, source_dur)
     ratio = target_sec / source_dur
+    media_type = str(scene_meta.get("media_type") or "").strip().lower()
+    is_ai_video = media_type == "ai_video"
 
     # Decide effective duration adaptation strategy
     if source_dur >= target_sec - 0.02:
         strategy = "trim"
     elif fit_mode == "loop":
         strategy = "loop"
+    elif is_ai_video:
+        # AI Video Loop Ban: never jump-loop an AI video unless videoFitMode == "loop" is explicitly set!
+        if fit_mode == "hold_zoom":
+            strategy = "hold_zoom"
+        elif ratio <= 1.40:
+            strategy = "slow_mo"
+        else:
+            strategy = "slow_mo_hold_zoom"
     elif fit_mode == "hold_zoom":
         strategy = "hold_zoom"
     elif ratio <= 1.35:
@@ -625,14 +635,43 @@ def prepare_video_scene(
             filter_parts.append(f"{''.join(stream_labels)}concat=n={len(stream_labels)}:v=1:a=0[vcat]")
 
     # Apply duration fit to [vcat] -> [vfinal]
+    effective_slow_factor = 1.0
+    effective_active_dur = min(target_sec, source_dur)
+
     if strategy == "slow_mo":
         slow_factor = max(1.0, ratio)
+        effective_slow_factor = slow_factor
+        effective_active_dur = target_sec
         filter_parts.append(
             f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
             f"tpad=stop_mode=clone:stop_duration=1.0,setsar=1,format=yuv420p[vfinal]"
         )
+    elif strategy == "slow_mo_hold_zoom":
+        # Play AI clip ONCE at gentle 1.35x cinematic slow-mo, then smoothly sub-pixel zoom on last frame
+        slow_factor = 1.35
+        effective_slow_factor = slow_factor
+        played_dur = min(target_sec, source_dur * slow_factor)
+        effective_active_dur = played_dur
+        played_frames = max(1, min(target_frames - 1, int(round(played_dur * fps))))
+        tail_pad = max(1.0, target_sec - played_dur + 1.0)
+        z_rate = max(0.0015, zoom_speed) / float(fps)
+        z_expr = f"min(1.0+max(0,in-{played_frames})*{z_rate:.7f},1.45)"
+        x0 = f"(W-W/{z_expr})/2"
+        x1 = f"(W+W/{z_expr})/2"
+        y0 = f"(H-H/{z_expr})/2"
+        y2 = f"(H+H/{z_expr})/2"
+        filter_parts.append(
+            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+            f"tpad=stop_mode=clone:stop_duration={tail_pad:.4f},"
+            f"fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+            f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
+            f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
+            f"interpolation=linear:sense=source:eval=frame,"
+            f"setsar=1,format=yuv420p[vfinal]"
+        )
     elif strategy == "hold_zoom":
         src_frames = max(1, min(target_frames - 1, int(round(source_dur * fps))))
+        effective_active_dur = min(target_sec, source_dur)
         tail_pad = max(1.0, target_sec - source_dur + 1.0)
         z_rate = max(0.0015, zoom_speed) / float(fps)
         z_expr = f"min(1.0+max(0,in-{src_frames})*{z_rate:.7f},1.6)"
@@ -650,6 +689,7 @@ def prepare_video_scene(
         )
     else:
         # trim or loop: add 1s clone safety pad in case source rounding is 1 frame shy
+        effective_active_dur = target_sec
         filter_parts.append(
             f"[vcat]tpad=stop_mode=clone:stop_duration=1.0,"
             f"fps={fps},settb=AVTB,setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vfinal]"
@@ -679,6 +719,9 @@ def prepare_video_scene(
     ]
     run_cmd(cmd, f"Video hazirlama (Sahne {scene_meta['scene_num']}: {strategy})")
     scene_meta["fit_strategy_used"] = strategy
+    scene_meta["effective_video_speed"] = 1.0 / max(0.5, effective_slow_factor)
+    scene_meta["effective_active_video_dur"] = effective_active_dur
+    scene_meta["effective_clip_infos"] = clip_infos
     return scene_meta
 
 
@@ -864,6 +907,80 @@ def detect_aac_encoder(ffmpeg_bin: str) -> str:
     return "aac"
 
 
+def probe_has_audio_stream(ffprobe_bin: str, media_path: Path) -> bool:
+    """Returns True if `media_path` contains at least one audio stream."""
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        return res.returncode == 0 and "audio" in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _build_atempo_chain(tempo: float) -> str:
+    """Builds a valid FFmpeg atempo filter chain (each stage within [0.5, 2.0])."""
+    t = max(0.25, min(4.0, float(tempo)))
+    if abs(t - 1.0) < 1e-4:
+        return ""
+    stages: list[str] = []
+    while t < 0.5:
+        stages.append("atempo=0.5")
+        t /= 0.5
+    while t > 2.0:
+        stages.append("atempo=2.0")
+        t /= 2.0
+    if abs(t - 1.0) >= 1e-4:
+        stages.append(f"atempo={t:.6f}")
+    return ",".join(stages)
+
+
+def _fold_audio_bus(
+    input_labels: list[str],
+    out_bus_name: str,
+    prefix: str,
+    filter_parts: list[str],
+) -> None:
+    """Folds N formatted audio streams into a single `[out_bus_name]` in <=16-input groups."""
+    current_level = list(input_labels)
+    stage_idx = 0
+    while len(current_level) > SFX_GROUP_SIZE:
+        next_level: list[str] = []
+        for g_idx in range(0, len(current_level), SFX_GROUP_SIZE):
+            chunk = current_level[g_idx : g_idx + SFX_GROUP_SIZE]
+            grp_lbl = f"{prefix}_g{stage_idx}_{g_idx // SFX_GROUP_SIZE}"
+            if len(chunk) == 1:
+                filter_parts.append(f"{chunk[0]}anull[{grp_lbl}]")
+            else:
+                filter_parts.append(
+                    f"{''.join(chunk)}amix=inputs={len(chunk)}:duration=longest:"
+                    f"dropout_transition=0:normalize=0[{grp_lbl}]"
+                )
+            next_level.append(f"[{grp_lbl}]")
+        current_level = next_level
+        stage_idx += 1
+
+    if len(current_level) == 1:
+        filter_parts.append(f"{current_level[0]}anull[{out_bus_name}]")
+    else:
+        filter_parts.append(
+            f"{''.join(current_level)}amix=inputs={len(current_level)}:duration=longest:"
+            f"dropout_transition=0:normalize=0[{out_bus_name}]"
+        )
+
+
 def build_sfx_mux_command(
     ffmpeg_bin: str,
     concat_list_path: Path,
@@ -874,15 +991,20 @@ def build_sfx_mux_command(
     filter_script_path: Path | None = None,
     is_concat_list: bool = True,
     aac_encoder: str | None = None,
+    ai_audio_events: list[dict] | None = None,
 ) -> list[str]:
     """
     Rock-solid 2-stage audio mixer via `-filter_complex_script` (immune to Windows CLI limits):
-      Stage 1: Formats every SFX to fltp 48kHz stereo, applies volume & adelay, and mixes into
-               a single `[sfx_bus]` (using hierarchical 16-input groups when >16 SFX).
-      Stage 2: Preserves full-strength narrator audio (`volume=1.0`, original -16 LUFS untouched)
-               and mixes `[narr][sfx_bus]` with `amix=inputs=2:duration=first:dropout_transition=0:normalize=0`
-               followed by `alimiter=limit=0.95` -> 48kHz Stereo 320k AAC.
+      Stage 1A: Formats & mixes optional AI video natural ambient audio (with atrim + atempo +
+                0.45s fade-in + 0.55s fade-out + volume + adelay) into `[ambient_bus]`.
+      Stage 1B: Formats & mixes optional synthetic SFX (with volume + adelay, <=16 groups)
+                into `[sfx_bus]`.
+      Stage 2 : Preserves full-strength narrator audio (`volume=1.0`, original -16 LUFS untouched)
+                and mixes `[narr]` with active buses using
+                `amix=inputs=K:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95`
+                -> 48kHz Stereo 320k AAC.
     """
+    ambient_list = list(ai_audio_events or [])
     cmd: list[str] = [
         ffmpeg_bin,
         "-y",
@@ -913,7 +1035,44 @@ def build_sfx_mux_command(
             f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[narr]"
         )
 
-    # Stage 1: Delay + format every SFX event and fold into a single `[sfx_bus]`
+    # Stage 1A: AI Video natural ambient audio -> [ambient_bus]
+    amb_labels: list[str] = []
+    for idx, ev in enumerate(ambient_list):
+        cmd.extend(["-i", str(ev["path"])])
+        trim_start = max(0.0, float(ev.get("trimStartSec") or 0.0))
+        tempo = max(0.25, min(4.0, float(ev.get("tempo") or 1.0)))
+        active_out_dur = max(0.2, float(ev.get("activeOutDur") or 1.0))
+        raw_trim_dur = max(0.1, float(ev.get("rawTrimDur") or (active_out_dur * tempo)))
+        delay_ms = max(0, int(round(float(ev.get("atSec") or 0.0) * 1000.0)))
+        vol_db = float(ev.get("volumeDb", -22.0))
+
+        fade_in = min(0.45, active_out_dur * 0.35)
+        fade_out = min(0.55, active_out_dur * 0.45)
+        fade_out_st = max(0.0, active_out_dur - fade_out)
+
+        atempo_str = _build_atempo_chain(tempo)
+        chain_steps = [
+            f"atrim=start={trim_start:.4f}:duration={raw_trim_dur:.4f}",
+            "asetpts=PTS-STARTPTS",
+            "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
+        ]
+        if atempo_str:
+            chain_steps.append(atempo_str)
+        chain_steps.extend([
+            f"atrim=duration={active_out_dur:.4f}",
+            "asetpts=PTS-STARTPTS",
+            f"afade=t=in:st=0:d={fade_in:.3f}",
+            f"afade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}",
+            f"volume={vol_db:.2f}dB",
+            f"adelay={delay_ms}|{delay_ms}",
+            "asetpts=PTS-STARTPTS",
+        ])
+        lbl = f"amb{idx}"
+        filter_parts.append(f"[{next_in_idx}:a]{','.join(chain_steps)}[{lbl}]")
+        amb_labels.append(f"[{lbl}]")
+        next_in_idx += 1
+
+    # Stage 1B: Delay + format every synthetic SFX event -> [sfx_bus]
     sfx_labels: list[str] = []
     for idx, ev in enumerate(sfx_events):
         cmd.extend(["-i", str(ev["path"])])
@@ -928,42 +1087,21 @@ def build_sfx_mux_command(
         sfx_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
-    if len(sfx_labels) == 0:
-        filter_parts.append(narr_chain)
+    stage2_inputs: list[str] = ["[narr]"]
+    if amb_labels:
+        _fold_audio_bus(amb_labels, "ambient_bus", "amb", filter_parts)
+        stage2_inputs.append("[ambient_bus]")
+    if sfx_labels:
+        _fold_audio_bus(sfx_labels, "sfx_bus", "sfx", filter_parts)
+        stage2_inputs.append("[sfx_bus]")
+
+    filter_parts.append(narr_chain)
+    if len(stage2_inputs) == 1:
         filter_parts.append("[narr]alimiter=limit=0.95[aout]")
     else:
-        # Hierarchically combine SFX in clean <=16-input groups -> [sfx_bus]
-        current_level = sfx_labels
-        stage_idx = 0
-        while len(current_level) > SFX_GROUP_SIZE:
-            next_level: list[str] = []
-            for g_idx in range(0, len(current_level), SFX_GROUP_SIZE):
-                chunk = current_level[g_idx : g_idx + SFX_GROUP_SIZE]
-                grp_lbl = f"sfx_g{stage_idx}_{g_idx // SFX_GROUP_SIZE}"
-                if len(chunk) == 1:
-                    filter_parts.append(f"{chunk[0]}anull[{grp_lbl}]")
-                else:
-                    filter_parts.append(
-                        f"{''.join(chunk)}amix=inputs={len(chunk)}:duration=longest:"
-                        f"dropout_transition=0:normalize=0[{grp_lbl}]"
-                    )
-                next_level.append(f"[{grp_lbl}]")
-            current_level = next_level
-            stage_idx += 1
-
-        if len(current_level) == 1:
-            filter_parts.append(f"{current_level[0]}anull[sfx_bus]")
-        else:
-            filter_parts.append(
-                f"{''.join(current_level)}amix=inputs={len(current_level)}:duration=longest:"
-                f"dropout_transition=0:normalize=0[sfx_bus]"
-            )
-
-        # Stage 2: Combine untouched narrator [narr] + [sfx_bus] -> [aout]
-        filter_parts.append(narr_chain)
         filter_parts.append(
-            "[narr][sfx_bus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            "alimiter=limit=0.95[aout]"
+            f"{''.join(stage2_inputs)}amix=inputs={len(stage2_inputs)}:duration=first:"
+            f"dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
         )
 
     script_content = ";\n".join(filter_parts) + "\n"
@@ -1014,6 +1152,7 @@ def main() -> None:
     )
     parser.add_argument("--no-audio", action="store_true", help="Ses dosyasi olmadan yalnizca goruntu uret.")
     parser.add_argument("--no-sfx", action="store_true", help="SFX katmanini devre disi birak (-c:a copy korur).")
+    parser.add_argument("--no-ai-audio", action="store_true", help="AI video dogal ortam seslerini devre disi birak.")
     parser.add_argument("--cpu", action="store_true", help="GPU yerine her zaman CPU (libx264) kullan.")
     parser.add_argument("--workers", type=int, default=0, help="Ayni anda calisacak paralel FFmpeg isci sayisi.")
     parser.add_argument(
@@ -1085,9 +1224,11 @@ def main() -> None:
             )
             sys.exit(1)
 
-    # Resolve SFX events
-    enable_sfx_cfg = studio_flow.get("enableSfx", True)
+    # Resolve SFX events (synthetic SFX is disabled by default unless explicitly enabled in studioFlow)
+    enable_sfx_cfg = studio_flow.get("enableSfx", False)
     default_sfx_db = float(studio_flow.get("sfxVolumeDb", -20.0))
+    enable_ai_video_audio = (not args.no_ai_audio) and bool(studio_flow.get("enableAiVideoAudio", True))
+    ai_video_audio_db = max(-40.0, min(0.0, float(studio_flow.get("aiVideoAudioVolumeDb", -22.0))))
     raw_sfx_track = [] if (args.no_sfx or enable_sfx_cfg is False) else (data.get("sfxTrack") or [])
     valid_sfx_events: list[dict] = []
     missing: list[str] = []
@@ -1306,6 +1447,7 @@ def main() -> None:
                 "camera_motion": ps["camera_motion"],
                 "head_f": head_f,
                 "tail_f": tail_f,
+                "start_sec": boundary_frames[i] / float(fps),
                 "timeline_f": timeline_frames[i],
                 "l_frames": l_frames,
                 "pose_start": pose_start,
@@ -1338,6 +1480,48 @@ def main() -> None:
                         f"({done_sm['media_type']} | {done_sm['fit_strategy_used']} | {done_sm['l_frames']} kare)",
                         flush=True,
                     )
+
+        # 2.6) AI Video dogal ortam seslerini (Flow ates/ruzgar/doga) topla (yalnizca ses akisi olan ai_video klipleri)
+        valid_ai_audio_events: list[dict] = []
+        if enable_ai_video_audio:
+            for sm in scene_meta:
+                if sm.get("media_type") != "ai_video":
+                    continue
+                clip_infos = sm.get("effective_clip_infos") or []
+                if not clip_infos:
+                    continue
+                active_dur_remaining = float(sm.get("effective_active_video_dur") or 0.0)
+                if active_dur_remaining < 0.25:
+                    continue
+                global_speed = float(sm.get("effective_video_speed") or 1.0)
+                cursor_sec = float(sm.get("start_sec") or 0.0)
+                for ci in clip_infos:
+                    if active_dur_remaining < 0.25:
+                        break
+                    cl_path: Path = ci["path"]
+                    clip_out_dur = min(active_dur_remaining, float(ci["eff_out_dur"]) / max(0.25, global_speed))
+                    if clip_out_dur >= 0.25 and probe_has_audio_stream(ffprobe_bin, cl_path):
+                        eff_tempo = max(0.25, min(4.0, float(ci["speed"]) * global_speed))
+                        raw_trim_dur = min(float(ci["eff_in_dur"]), clip_out_dur * eff_tempo)
+                        valid_ai_audio_events.append({
+                            "scene_num": sm["scene_num"],
+                            "atSec": cursor_sec,
+                            "path": cl_path,
+                            "trimStartSec": float(ci["trim_start"]),
+                            "rawTrimDur": raw_trim_dur,
+                            "tempo": eff_tempo,
+                            "activeOutDur": clip_out_dur,
+                            "volumeDb": ai_video_audio_db,
+                            "label": sm["label"],
+                        })
+                    cursor_sec += clip_out_dur
+                    active_dur_remaining = max(0.0, active_dur_remaining - clip_out_dur)
+            if valid_ai_audio_events:
+                print(
+                    f"[ORTAM SESI] {len(valid_ai_audio_events)} adet AI video klibinde dogal ortam sesi bulundu "
+                    f"({ai_video_audio_db:.0f} dB, 0.45s fade-in / 0.55s fade-out).",
+                    flush=True,
+                )
 
         # 3) Body & Dissolve dilim islerini olustur
         jobs: list[dict] = []
@@ -1530,19 +1714,26 @@ def main() -> None:
         concat_lines = [f"file '{p.name}'" for p in ordered_segment_files]
         concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
+        needs_audio_mix = bool(valid_sfx_events or valid_ai_audio_events)
+
         if args.output:
             final_output = Path(args.output).resolve()
             final_output.parent.mkdir(parents=True, exist_ok=True)
-        elif valid_sfx_events:
+        elif needs_audio_mix:
             final_output = base_dir / "belgesel_1080p.mp4"
         elif audio_path is not None and audio_path.suffix.lower() in LOSSLESS_AUDIO_EXTS:
             final_output = base_dir / "belgesel_1080p.mov"
         else:
             final_output = base_dir / "belgesel_1080p.mp4"
 
-        if valid_sfx_events:
+        if needs_audio_mix:
+            mix_desc_parts = []
+            if valid_ai_audio_events:
+                mix_desc_parts.append(f"{len(valid_ai_audio_events)} AI ortam sesi")
+            if valid_sfx_events:
+                mix_desc_parts.append(f"{len(valid_sfx_events)} SFX")
             print(
-                f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {len(valid_sfx_events)} SFX "
+                f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {' + '.join(mix_desc_parts)} "
                 f"2 asamali filter_complex_script ile anlatici sesine karistiriliyor (48kHz Stereo 320k AAC)...",
                 flush=True,
             )
@@ -1552,6 +1743,7 @@ def main() -> None:
                 concat_list_path=concat_list_path,
                 audio_path=audio_path,
                 sfx_events=valid_sfx_events,
+                ai_audio_events=valid_ai_audio_events,
                 total_video_sec=total_video_sec,
                 final_output=final_output,
                 filter_script_path=filter_script_path,
