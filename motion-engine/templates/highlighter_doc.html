@@ -2,14 +2,14 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Highlighter Document — BelgeselStudyosu v2</title>
+<title>Highlighter Document v2 — BelgeselStudyosu v2</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #070A10;
+    background: #060910;
     font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -23,331 +23,257 @@
     justify-content: center;
     overflow: hidden;
     background:
-      radial-gradient(ellipse 75% 65% at 50% 48%, rgba(217, 155, 38, 0.11) 0%, rgba(16, 22, 34, 0.45) 55%, #06090F 100%),
-      linear-gradient(145deg, #0D121D 0%, #070A11 100%);
+      radial-gradient(ellipse 72% 64% at 50% 46%, rgba(217, 155, 38, 0.13) 0%, rgba(15, 21, 33, 0.6) 52%, #05080E 100%),
+      linear-gradient(150deg, #0D131F 0%, #060910 100%);
   }
 
   .stage.theme-archive_light {
     background:
-      radial-gradient(ellipse 80% 72% at 50% 48%, rgba(214, 173, 98, 0.18) 0%, rgba(26, 21, 16, 0.85) 62%, #0C0907 100%),
-      linear-gradient(145deg, #1A140F 0%, #0B0806 100%);
+      radial-gradient(ellipse 78% 70% at 50% 48%, rgba(216, 174, 96, 0.22) 0%, rgba(28, 22, 16, 0.88) 62%, #0B0806 100%),
+      linear-gradient(150deg, #1B140E 0%, #0B0806 100%);
   }
 
-  /* Subtle background editorial grid */
-  .bg-grid {
+  /* Soft atmospheric light pool */
+  .ambient-glow {
+    position: absolute;
+    width: 1280px;
+    height: 820px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(232, 175, 58, 0.12) 0%, rgba(217, 155, 38, 0.03) 45%, transparent 72%);
+    pointer-events: none;
+    z-index: 2;
+    will-change: transform, opacity;
+  }
+
+  /* Deterministic floating gold dust canvas */
+  #dustCanvas {
     position: absolute;
     inset: 0;
-    background-image:
-      linear-gradient(to right, rgba(217, 155, 38, 0.035) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(217, 155, 38, 0.035) 1px, transparent 1px);
-    background-size: 96px 96px;
+    width: 1920px;
+    height: 1080px;
     pointer-events: none;
+    z-index: 6;
   }
 
-  /* Ambient film grain via inline SVG filter */
+  /* Ambient film grain */
   .grain-overlay {
     position: absolute;
     inset: 0;
-    opacity: 0.075;
+    opacity: 0.065;
     pointer-events: none;
     mix-blend-mode: overlay;
+    z-index: 16;
   }
 
-  /* Cinematic vignette */
+  /* Soft cinematic vignette */
   .vignette {
     position: absolute;
     inset: 0;
-    background: radial-gradient(ellipse 78% 72% at 50% 50%, transparent 45%, rgba(2, 4, 8, 0.78) 100%);
+    background: radial-gradient(ellipse 78% 72% at 50% 50%, transparent 46%, rgba(2, 4, 9, 0.82) 100%);
     pointer-events: none;
     z-index: 20;
   }
 
-  /* Subtle corner frame marks */
-  .frame-corners {
-    position: absolute;
-    inset: 44px;
-    pointer-events: none;
-    z-index: 15;
-  }
-  .corner {
-    position: absolute;
-    width: 34px;
-    height: 34px;
-    border-color: rgba(217, 155, 38, 0.32);
-    border-style: solid;
-    border-width: 0;
-  }
-  .corner.tl { top: 0; left: 0; border-top-width: 2px; border-left-width: 2px; }
-  .corner.tr { top: 0; right: 0; border-top-width: 2px; border-right-width: 2px; }
-  .corner.bl { bottom: 0; left: 0; border-bottom-width: 2px; border-left-width: 2px; }
-  .corner.br { bottom: 0; right: 0; border-bottom-width: 2px; border-right-width: 2px; }
-
-  /* Document card */
+  /* Camera depth wrapper */
   .doc-camera {
     position: relative;
     z-index: 10;
+    perspective: 1600px;
     will-change: transform, opacity;
   }
 
   .doc-card {
     position: relative;
-    width: 1420px;
-    min-height: 670px;
+    width: 1460px;
+    min-height: 600px;
     max-height: 820px;
-    padding: 74px 96px 68px 96px;
-    border-radius: 6px;
+    padding: 80px 104px 86px 104px;
+    border-radius: 8px;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    justify-content: center;
     overflow: hidden;
   }
 
   /* Theme: parchment_dark */
   .theme-parchment_dark .doc-card {
     background:
-      radial-gradient(ellipse 100% 90% at 25% 15%, rgba(217, 155, 38, 0.07) 0%, transparent 65%),
-      linear-gradient(160deg, #1A1612 0%, #13110E 55%, #0F0D0B 100%);
-    border: 1px solid rgba(217, 155, 38, 0.28);
+      radial-gradient(ellipse 95% 85% at 24% 16%, rgba(226, 170, 56, 0.08) 0%, transparent 64%),
+      linear-gradient(162deg, rgba(26, 22, 18, 0.96) 0%, rgba(18, 16, 13, 0.97) 56%, rgba(13, 12, 10, 0.98) 100%);
+    border: 1px solid rgba(217, 155, 38, 0.24);
     box-shadow:
-      0 42px 110px rgba(0, 0, 0, 0.78),
-      0 0 0 1px rgba(255, 232, 185, 0.04) inset,
-      0 0 90px rgba(217, 155, 38, 0.05) inset;
-    color: #EFE6D5;
+      0 48px 120px rgba(0, 0, 0, 0.82),
+      0 0 0 1px rgba(255, 236, 196, 0.04) inset,
+      0 0 100px rgba(217, 155, 38, 0.05) inset;
+    color: #F3EBDC;
   }
 
   /* Theme: archive_light */
   .theme-archive_light .doc-card {
     background:
-      radial-gradient(ellipse 95% 85% at 30% 20%, rgba(255, 251, 240, 0.65) 0%, transparent 65%),
-      linear-gradient(155deg, #F3E9D3 0%, #EADAB9 52%, #DFCCA4 100%);
-    border: 1px solid rgba(133, 96, 40, 0.42);
+      radial-gradient(ellipse 95% 85% at 30% 20%, rgba(255, 252, 242, 0.72) 0%, transparent 65%),
+      linear-gradient(158deg, #F5ECD8 0%, #ECDCBC 52%, #E2CFA8 100%);
+    border: 1px solid rgba(136, 98, 40, 0.38);
     box-shadow:
-      0 44px 110px rgba(0, 0, 0, 0.72),
-      0 0 0 1px rgba(255, 255, 255, 0.45) inset,
-      0 0 110px rgba(138, 97, 37, 0.16) inset;
-    color: #221B13;
+      0 48px 120px rgba(0, 0, 0, 0.76),
+      0 0 0 1px rgba(255, 255, 255, 0.52) inset,
+      0 0 110px rgba(138, 97, 37, 0.14) inset;
+    color: #211910;
   }
 
-  /* Subtle horizontal ruled paper lines inside card */
-  .paper-lines {
-    position: absolute;
-    inset: 0;
-    background-image: repeating-linear-gradient(
-      to bottom,
-      transparent 0px,
-      transparent 55px,
-      rgba(217, 155, 38, 0.045) 55px,
-      rgba(217, 155, 38, 0.045) 56px
-    );
-    pointer-events: none;
-  }
-  .theme-archive_light .paper-lines {
-    background-image: repeating-linear-gradient(
-      to bottom,
-      transparent 0px,
-      transparent 55px,
-      rgba(120, 86, 38, 0.08) 55px,
-      rgba(120, 86, 38, 0.08) 56px
-    );
-  }
-
-  /* Inner decorative double frame */
+  /* Subtle hairline inner frame */
   .doc-inner-border {
     position: absolute;
-    inset: 16px;
-    border: 1px solid rgba(217, 155, 38, 0.14);
-    border-radius: 3px;
+    inset: 18px;
+    border: 1px solid rgba(217, 155, 38, 0.12);
+    border-radius: 4px;
     pointer-events: none;
   }
   .theme-archive_light .doc-inner-border {
-    border-color: rgba(133, 96, 40, 0.22);
+    border-color: rgba(133, 96, 40, 0.2);
   }
 
-  /* Header / Source Label */
+  /* Clean Header: ONLY scene sourceLabel + thin gold rule (hidden if empty) */
   .doc-header {
     position: relative;
     z-index: 2;
-    margin-bottom: 34px;
+    margin-bottom: 44px;
+  }
+  .doc-header.is-empty {
+    display: none;
   }
 
-  .doc-eyebrow-row {
+  .source-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 24px;
-    margin-bottom: 14px;
+    gap: 14px;
+    margin-bottom: 16px;
   }
 
-  .source-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 12px;
-    font-family: "Segoe UI", -apple-system, Arial, sans-serif;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    color: #E3AA3B;
-  }
-  .theme-archive_light .source-badge {
-    color: #8B5B13;
-  }
-
-  .source-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 2px;
+  .source-diamond {
+    width: 9px;
+    height: 9px;
+    border-radius: 1.5px;
     transform: rotate(45deg);
-    background: #D99B26;
-    box-shadow: 0 0 12px rgba(217, 155, 38, 0.6);
+    background: #E2AA3B;
+    box-shadow: 0 0 14px rgba(226, 170, 59, 0.65);
+    flex-shrink: 0;
   }
-  .theme-archive_light .source-dot {
+  .theme-archive_light .source-diamond {
     background: #9B6412;
     box-shadow: none;
   }
 
-  .archive-stamp {
-    font-family: Consolas, "Courier New", monospace;
-    font-size: 16px;
-    letter-spacing: 0.16em;
+  .source-label {
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    font-size: 21px;
+    font-weight: 600;
+    letter-spacing: 0.18em;
     text-transform: uppercase;
-    padding: 5px 14px;
-    border-radius: 3px;
-    border: 1px solid rgba(217, 155, 38, 0.3);
-    color: rgba(235, 211, 167, 0.65);
+    color: #E7B247;
   }
-  .theme-archive_light .archive-stamp {
-    border-color: rgba(122, 83, 28, 0.38);
-    color: rgba(94, 64, 24, 0.72);
+  .theme-archive_light .source-label {
+    color: #875712;
   }
 
   .header-rule {
-    height: 2px;
+    height: 1.5px;
     width: 100%;
-    background: linear-gradient(90deg, #D99B26 0%, rgba(217, 155, 38, 0.38) 55%, transparent 100%);
+    background: linear-gradient(90deg, rgba(226, 170, 59, 0.9) 0%, rgba(226, 170, 59, 0.34) 48%, transparent 100%);
     transform-origin: left center;
   }
   .theme-archive_light .header-rule {
-    background: linear-gradient(90deg, #9A6314 0%, rgba(154, 99, 20, 0.35) 55%, transparent 100%);
+    background: linear-gradient(90deg, rgba(148, 95, 18, 0.85) 0%, rgba(148, 95, 18, 0.28) 48%, transparent 100%);
   }
 
   /* Excerpt Body */
   .doc-body {
     position: relative;
     z-index: 2;
-    flex: 1;
     display: flex;
     align-items: center;
   }
 
   .quote-mark {
     position: absolute;
-    top: -36px;
-    left: -26px;
-    font-size: 160px;
+    top: -48px;
+    left: -34px;
+    font-size: 176px;
     line-height: 1;
-    color: rgba(217, 155, 38, 0.1);
+    color: rgba(217, 155, 38, 0.085);
     pointer-events: none;
     user-select: none;
   }
   .theme-archive_light .quote-mark {
-    color: rgba(139, 91, 19, 0.11);
+    color: rgba(139, 91, 19, 0.095);
   }
 
   .excerpt-text {
     position: relative;
     font-size: 46px;
-    line-height: 1.54;
+    line-height: 1.58;
     letter-spacing: 0.005em;
     font-weight: 400;
-    word-spacing: 0.02em;
+    word-spacing: 0.03em;
   }
 
-  /* Highlighter brush mark */
-  .hl-wrap {
-    position: relative;
-    display: inline;
-    padding: 3px 8px 4px 8px;
-    margin: 0 -4px;
-    border-radius: 4px;
-    box-decoration-break: clone;
-    -webkit-box-decoration-break: clone;
+  /* Kinetic word-by-word unit */
+  .kw {
+    display: inline-block;
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+    will-change: transform, opacity, filter;
+  }
+
+  /* Multi-line safe realistic highlighter stroke per highlighted word */
+  .kw.kw-hl {
     --hl-p: 0;
-  }
-
-  .theme-parchment_dark .hl-wrap {
-    background-image: linear-gradient(
-      102deg,
-      rgba(217, 155, 38, 0.14) 0%,
-      rgba(244, 195, 74, 0.44) 8%,
-      rgba(232, 174, 46, 0.42) 92%,
-      rgba(217, 155, 38, 0.18) 100%
-    );
+    padding: 2px 6px 4px 6px;
+    margin: -2px -5px -4px -5px;
+    border-radius: 4px;
     background-repeat: no-repeat;
     background-position: 0 58%;
     background-size: calc(var(--hl-p) * 100%) 86%;
-    color: #FFF7DF;
-    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.45);
   }
 
-  .theme-archive_light .hl-wrap {
+  .theme-parchment_dark .kw.kw-hl {
     background-image: linear-gradient(
-      102deg,
-      rgba(245, 198, 52, 0.25) 0%,
-      rgba(248, 206, 62, 0.72) 8%,
-      rgba(242, 189, 44, 0.68) 92%,
-      rgba(245, 198, 52, 0.3) 100%
+      100deg,
+      rgba(217, 155, 38, 0.20) 0%,
+      rgba(246, 198, 76, 0.46) 7%,
+      rgba(234, 177, 48, 0.44) 93%,
+      rgba(217, 155, 38, 0.22) 100%
     );
-    background-repeat: no-repeat;
-    background-position: 0 60%;
-    background-size: calc(var(--hl-p) * 100%) 84%;
-    color: #161009;
   }
 
-  /* Footer metadata strip */
-  .doc-footer {
-    position: relative;
-    z-index: 2;
-    margin-top: 40px;
-    padding-top: 20px;
-    border-top: 1px solid rgba(217, 155, 38, 0.16);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-family: "Segoe UI", -apple-system, Arial, sans-serif;
-    font-size: 16px;
-    letter-spacing: 0.08em;
-    color: rgba(235, 220, 192, 0.52);
-  }
-  .theme-archive_light .doc-footer {
-    border-top-color: rgba(128, 90, 34, 0.22);
-    color: rgba(74, 53, 24, 0.68);
+  .theme-parchment_dark .kw.kw-hl.hl-lit {
+    color: #FFF9E6;
+    text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
   }
 
-  .footer-highlights-indicator {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-family: Consolas, "Courier New", monospace;
-    font-size: 15px;
+  .theme-archive_light .kw.kw-hl {
+    background-image: linear-gradient(
+      100deg,
+      rgba(245, 198, 52, 0.28) 0%,
+      rgba(249, 208, 66, 0.74) 7%,
+      rgba(242, 189, 44, 0.70) 93%,
+      rgba(245, 198, 52, 0.30) 100%
+    );
   }
-  .hl-pip {
-    width: 24px;
-    height: 5px;
-    border-radius: 3px;
-    background: rgba(217, 155, 38, 0.22);
-    overflow: hidden;
+
+  .theme-archive_light .kw.kw-hl.hl-lit {
+    color: #140E07;
   }
-  .hl-pip-fill {
-    height: 100%;
-    width: 0%;
-    background: #E8B13C;
+
+  .kw-space {
+    display: inline;
   }
 </style>
 </head>
 <body>
   <div id="stage" class="stage theme-parchment_dark">
-    <div class="bg-grid"></div>
+    <div id="ambientGlow" class="ambient-glow"></div>
+    <canvas id="dustCanvas" width="1920" height="1080"></canvas>
 
     <svg class="grain-overlay" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
       <filter id="paperGrain">
@@ -357,25 +283,14 @@
       <rect width="1920" height="1080" filter="url(#paperGrain)" />
     </svg>
 
-    <div class="frame-corners">
-      <div class="corner tl"></div>
-      <div class="corner tr"></div>
-      <div class="corner bl"></div>
-      <div class="corner br"></div>
-    </div>
-
     <div id="docCamera" class="doc-camera">
       <article class="doc-card">
-        <div class="paper-lines"></div>
         <div class="doc-inner-border"></div>
 
         <header id="docHeader" class="doc-header">
-          <div class="doc-eyebrow-row">
-            <div class="source-badge">
-              <span class="source-dot"></span>
-              <span id="sourceLabel">TARİHSEL ARŞİV BELGESİ</span>
-            </div>
-            <div id="archiveStamp" class="archive-stamp">ARŞİV KAYDI</div>
+          <div class="source-row">
+            <span class="source-diamond"></span>
+            <span id="sourceLabel" class="source-label"></span>
           </div>
           <div id="headerRule" class="header-rule"></div>
         </header>
@@ -384,11 +299,6 @@
           <div class="quote-mark">“</div>
           <p id="excerptText" class="excerpt-text"></p>
         </div>
-
-        <footer id="docFooter" class="doc-footer">
-          <span id="footerLeft">BELGESEL KAYNAK İNCELEMESİ</span>
-          <div id="footerPips" class="footer-highlights-indicator"></div>
-        </footer>
       </article>
     </div>
 
@@ -398,14 +308,37 @@
 <script>
 (function () {
   const DEFAULT_DATA = {
-    sourceLabel: "İskenderiye Arşivi · M.S. 4. Yüzyıl",
-    excerpt: "Antik çağın en büyük bilgi merkezinde binlerce parşömen rulosu, farklı medeniyetlerin astronomi, tıp ve tarih kayıtlarını tek çatı altında topluyordu.",
-    highlights: ["en büyük bilgi merkezinde", "binlerce parşömen rulosu"],
+    sourceLabel: "Göbeklitepe · M.Ö. 9600",
+    excerpt: "İnsanlık önce yerleşik hayata geçip sonra tapınaklar kurmadı; tam tersine, kutsal bir merkez etrafında toplanma arzusu medeniyetin ilk kıvılcımını yaktı.",
+    highlights: ["kutsal bir merkez etrafında toplanma arzusu", "medeniyetin ilk kıvılcımını yaktı"],
     paperStyle: "parchment_dark"
   };
 
-  let hlEls = [];
-  let pipEls = [];
+  let wordItems = [];
+  let hlGroups = [];
+  let isLightTheme = false;
+
+  // Deterministic pseudo-random floating gold dust motes
+  const DUST_PARTICLES = [];
+  (function seedDust() {
+    let s = 918273;
+    const rand = () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+    for (let i = 0; i < 46; i++) {
+      DUST_PARTICLES.push({
+        x0: rand() * 1920,
+        y0: rand() * 1080,
+        r: 1.0 + rand() * 2.4,
+        vx: (rand() - 0.5) * 14,
+        vy: -(8 + rand() * 18),
+        phase: rand() * Math.PI * 2,
+        amp: 6 + rand() * 16,
+        alpha: 0.14 + rand() * 0.34
+      });
+    }
+  })();
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -422,21 +355,16 @@
       .replace(/"/g, "&quot;");
   }
 
-  function buildHighlightedHtml(excerpt, highlights) {
-    const text = String(excerpt || "").trim();
+  function findHighlightRanges(text, highlights) {
     const phrases = Array.isArray(highlights)
       ? highlights.map(h => String(h || "").trim()).filter(h => h.length >= 2)
       : [];
-
-    if (!text) return { html: "", count: 0 };
-
     const lowerText = text.toLocaleLowerCase("tr-TR");
     const ranges = [];
 
     for (const phrase of phrases) {
       const lowerPhrase = phrase.toLocaleLowerCase("tr-TR");
-      let startIdx = 0;
-      const pos = lowerText.indexOf(lowerPhrase, startIdx);
+      const pos = lowerText.indexOf(lowerPhrase);
       if (pos >= 0) {
         const end = pos + phrase.length;
         const overlaps = ranges.some(r => !(end <= r.start || pos >= r.end));
@@ -446,79 +374,152 @@
       }
     }
 
-    // Fallback: if none of the highlight phrases matched verbatim, highlight first meaningful clause
-    if (ranges.length === 0 && text.length > 18) {
+    // Gentle fallback if no verbatim highlight matched
+    if (ranges.length === 0 && text.length > 24) {
       const words = text.split(/\s+/);
-      const takeCount = Math.min(Math.max(3, Math.floor(words.length * 0.32)), 7);
-      const snippet = words.slice(0, takeCount).join(" ");
-      ranges.push({ start: 0, end: snippet.length });
+      const startWord = Math.min(Math.floor(words.length * 0.35), Math.max(0, words.length - 4));
+      const takeCount = Math.min(4, words.length - startWord);
+      const snippet = words.slice(startWord, startWord + takeCount).join(" ");
+      const pos = lowerText.indexOf(snippet.toLocaleLowerCase("tr-TR"));
+      if (pos >= 0) {
+        ranges.push({ start: pos, end: pos + snippet.length });
+      }
     }
 
     ranges.sort((a, b) => a.start - b.start);
+    return ranges;
+  }
 
-    let html = "";
-    let cursor = 0;
-    ranges.forEach((r, idx) => {
-      if (r.start > cursor) {
-        html += escapeHtml(text.slice(cursor, r.start));
-      }
-      html += `<span class="hl-wrap" data-hl-idx="${idx}">${escapeHtml(text.slice(r.start, r.end))}</span>`;
-      cursor = r.end;
+  function buildKineticWordDom(excerptEl, text, highlights) {
+    excerptEl.innerHTML = "";
+    wordItems = [];
+    hlGroups = [];
+
+    if (!text) return;
+
+    const ranges = findHighlightRanges(text, highlights);
+    const groupMap = new Map();
+    ranges.forEach((_, idx) => {
+      groupMap.set(idx, { words: [], totalChars: 0, maxWordIndex: 0 });
     });
-    if (cursor < text.length) {
-      html += escapeHtml(text.slice(cursor));
+
+    // Tokenize keeping exact character offsets so every word knows whether it belongs to a highlight range
+    const tokenRe = /(\S+|\s+)/g;
+    let match;
+    let wordCounter = 0;
+
+    while ((match = tokenRe.exec(text)) !== null) {
+      const token = match[0];
+      const tokStart = match.index;
+      const tokEnd = tokStart + token.length;
+
+      if (/^\s+$/.test(token)) {
+        const sp = document.createElement("span");
+        sp.className = "kw-space";
+        sp.textContent = " ";
+        excerptEl.appendChild(sp);
+        continue;
+      }
+
+      // Check which highlight group overlaps this word most
+      let matchedGroupIdx = -1;
+      for (let g = 0; g < ranges.length; g++) {
+        const r = ranges[g];
+        if (tokEnd > r.start && tokStart < r.end) {
+          matchedGroupIdx = g;
+          break;
+        }
+      }
+
+      const span = document.createElement("span");
+      span.className = matchedGroupIdx >= 0 ? "kw kw-hl" : "kw";
+      span.textContent = token;
+      excerptEl.appendChild(span);
+
+      const item = {
+        el: span,
+        wordIndex: wordCounter,
+        hlGroup: matchedGroupIdx,
+        charLen: Math.max(1, token.length)
+      };
+      wordItems.push(item);
+
+      if (matchedGroupIdx >= 0) {
+        const grp = groupMap.get(matchedGroupIdx);
+        grp.words.push(item);
+        grp.totalChars += item.charLen;
+        grp.maxWordIndex = Math.max(grp.maxWordIndex, wordCounter);
+      }
+
+      wordCounter += 1;
     }
-    return { html, count: ranges.length };
+
+    hlGroups = Array.from(groupMap.values()).filter(g => g.words.length > 0);
+  }
+
+  function renderDust(t) {
+    const canvas = document.getElementById("dustCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 1920, 1080);
+
+    const rgb = isLightTheme ? "168, 122, 42" : "245, 198, 92";
+    for (let i = 0; i < DUST_PARTICLES.length; i++) {
+      const p = DUST_PARTICLES[i];
+      const x = ((p.x0 + p.vx * t + Math.sin(t * 0.65 + p.phase) * p.amp) % 1920 + 1920) % 1920;
+      const y = ((p.y0 + p.vy * t) % 1080 + 1080) % 1080;
+      const twinkle = 0.55 + 0.45 * Math.sin(t * 1.4 + p.phase);
+      const a = p.alpha * twinkle;
+
+      const grad = ctx.createRadialGradient(x, y, 0, x, y, p.r * 3.4);
+      grad.addColorStop(0, `rgba(${rgb}, ${a.toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(x, y, p.r * 3.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   function initMotion(rawData) {
     const data = Object.assign({}, DEFAULT_DATA, rawData || {});
     const stage = document.getElementById("stage");
     const style = data.paperStyle === "archive_light" ? "archive_light" : "parchment_dark";
+    isLightTheme = style === "archive_light";
     stage.className = "stage theme-" + style;
 
+    const headerEl = document.getElementById("docHeader");
     const srcEl = document.getElementById("sourceLabel");
-    srcEl.textContent = String(data.sourceLabel || DEFAULT_DATA.sourceLabel);
-
-    const stampEl = document.getElementById("archiveStamp");
-    stampEl.textContent = style === "archive_light" ? "ARŞİV BELGESİ" : "PARŞÖMEN KAYDI";
+    const srcText = String(data.sourceLabel !== undefined ? data.sourceLabel : DEFAULT_DATA.sourceLabel).trim();
+    if (srcText) {
+      headerEl.classList.remove("is-empty");
+      srcEl.textContent = srcText;
+    } else {
+      headerEl.classList.add("is-empty");
+      srcEl.textContent = "";
+    }
 
     const excerptStr = String(data.excerpt || DEFAULT_DATA.excerpt).trim();
     const excerptEl = document.getElementById("excerptText");
 
-    // Adaptive font size so short and long excerpts both fill the frame gracefully
+    // Adaptive typography scale for comfortable documentary legibility
     const len = excerptStr.length;
-    if (len > 300) {
-      excerptEl.style.fontSize = "31px";
-      excerptEl.style.lineHeight = "1.52";
-    } else if (len > 210) {
-      excerptEl.style.fontSize = "36px";
-      excerptEl.style.lineHeight = "1.54";
-    } else if (len > 130) {
-      excerptEl.style.fontSize = "42px";
-      excerptEl.style.lineHeight = "1.54";
+    if (len > 280) {
+      excerptEl.style.fontSize = "33px";
+      excerptEl.style.lineHeight = "1.56";
+    } else if (len > 200) {
+      excerptEl.style.fontSize = "38px";
+      excerptEl.style.lineHeight = "1.56";
+    } else if (len > 125) {
+      excerptEl.style.fontSize = "44px";
+      excerptEl.style.lineHeight = "1.56";
     } else {
-      excerptEl.style.fontSize = "48px";
-      excerptEl.style.lineHeight = "1.50";
+      excerptEl.style.fontSize = "50px";
+      excerptEl.style.lineHeight = "1.52";
     }
 
-    const built = buildHighlightedHtml(excerptStr, data.highlights);
-    excerptEl.innerHTML = built.html;
-    hlEls = Array.from(excerptEl.querySelectorAll(".hl-wrap"));
-
-    const pipsEl = document.getElementById("footerPips");
-    pipsEl.innerHTML = "";
-    pipEls = [];
-    for (let i = 0; i < hlEls.length; i++) {
-      const pip = document.createElement("div");
-      pip.className = "hl-pip";
-      const fill = document.createElement("div");
-      fill.className = "hl-pip-fill";
-      pip.appendChild(fill);
-      pipsEl.appendChild(pip);
-      pipEls.push(fill);
-    }
-
+    buildKineticWordDom(excerptEl, excerptStr, data.highlights);
     setTime(0, 5);
   }
 
@@ -526,51 +527,82 @@
     const dur = Math.max(0.5, Number(duration) || 5.0);
     const p = clamp01(t / dur);
 
-    // Smooth documentary camera zoom & gentle micro-drift
-    const entryP = easeOutCubic(clamp01(t / Math.min(0.75, dur * 0.22)));
-    const camScale = 0.955 + 0.068 * p;
-    const camY = (1 - entryP) * 28 - 8 * p;
-    const camRot = -0.35 + 0.45 * p;
+    // Deterministic atmospheric dust & breathing light pool
+    renderDust(t);
+    const glow = document.getElementById("ambientGlow");
+    if (glow) {
+      const gx = Math.sin(p * Math.PI * 1.2) * 44;
+      const gy = Math.cos(p * Math.PI * 0.9) * 26;
+      glow.style.transform = `translate3d(${gx.toFixed(2)}px, ${gy.toFixed(2)}px, 0) scale(${(1 + 0.08 * p).toFixed(4)})`;
+    }
 
+    // Smooth cinematic camera depth & micro-drift
+    const entryP = easeOutCubic(clamp01(t / Math.min(0.65, dur * 0.16)));
+    const camScale = 0.962 + 0.062 * p;
+    const camY = (1 - entryP) * 24 - 10 * p;
+    const camRot = -0.28 + 0.36 * p;
     const camEl = document.getElementById("docCamera");
     camEl.style.opacity = entryP.toFixed(4);
     camEl.style.transform = `translate3d(0, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(5)}) rotate(${camRot.toFixed(3)}deg)`;
 
-    // Header & amber rule reveal
-    const headerP = easeOutCubic(clamp01((t - 0.08) / Math.min(0.65, dur * 0.2)));
+    // Source label & golden rule reveal
     const headerEl = document.getElementById("docHeader");
-    headerEl.style.opacity = headerP.toFixed(4);
-    headerEl.style.transform = `translate3d(0, ${((1 - headerP) * 14).toFixed(2)}px, 0)`;
+    if (!headerEl.classList.contains("is-empty")) {
+      const headerP = easeOutCubic(clamp01((t - 0.05) / Math.min(0.55, dur * 0.14)));
+      headerEl.style.opacity = headerP.toFixed(4);
+      headerEl.style.transform = `translate3d(0, ${((1 - headerP) * 12).toFixed(2)}px, 0)`;
 
-    const ruleP = easeInOutCubic(clamp01((t - 0.14) / Math.min(0.75, dur * 0.24)));
-    document.getElementById("headerRule").style.transform = `scaleX(${ruleP.toFixed(4)})`;
+      const ruleP = easeInOutCubic(clamp01((t - 0.10) / Math.min(0.7, dur * 0.20)));
+      document.getElementById("headerRule").style.transform = `scaleX(${ruleP.toFixed(4)})`;
+    }
 
-    // Body text reveal
-    const bodyP = easeOutCubic(clamp01((t - 0.18) / Math.min(0.65, dur * 0.22)));
-    const bodyEl = document.getElementById("docBody");
-    bodyEl.style.opacity = bodyP.toFixed(4);
-    bodyEl.style.transform = `translate3d(0, ${((1 - bodyP) * 16).toFixed(2)}px, 0)`;
+    // Word-by-word kinetic reveal across first 55% of total duration
+    const totalWords = wordItems.length;
+    const revealStart = Math.min(0.18, dur * 0.05);
+    const revealEnd = Math.max(revealStart + 0.45, dur * 0.55);
+    const revealSpan = revealEnd - revealStart;
+    const wordAnimDur = Math.max(0.24, Math.min(0.52, (revealSpan / Math.max(1, totalWords)) * 2.6));
 
-    // Footer reveal
-    const footP = easeOutCubic(clamp01((t - 0.30) / Math.min(0.6, dur * 0.2)));
-    document.getElementById("docFooter").style.opacity = footP.toFixed(4);
+    const wordFinishTimes = new Array(totalWords);
+    for (let i = 0; i < totalWords; i++) {
+      const frac = totalWords > 1 ? i / (totalWords - 1) : 0;
+      const wStart = revealStart + frac * Math.max(0.05, revealSpan - wordAnimDur * 0.55);
+      const wp = easeOutCubic(clamp01((t - wStart) / wordAnimDur));
+      const el = wordItems[i].el;
+      const dy = (1 - wp) * 14;
+      const blurPx = (1 - wp) * 2.6;
+      el.style.opacity = wp.toFixed(4);
+      el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
+      el.style.filter = blurPx > 0.08 ? `blur(${blurPx.toFixed(2)}px)` : "none";
+      wordFinishTimes[i] = wStart + wordAnimDur * 0.78;
+    }
 
-    // Sequential highlighter brush strokes across [18% .. 80%] of duration
-    const n = hlEls.length;
-    if (n > 0) {
-      const startWin = Math.min(dur * 0.22, 0.75);
-      const endWin = Math.max(startWin + 0.4, dur * 0.80);
-      const span = endWin - startWin;
-      const slot = span / n;
-      const drawDur = Math.max(0.32, Math.min(1.15, slot * 0.82));
+    // Multi-line continuous left-to-right amber highlighter brush right after each phrase's words arrive
+    const gCount = hlGroups.length;
+    for (let g = 0; g < gCount; g++) {
+      const grp = hlGroups[g];
+      const anchorReady = wordFinishTimes[grp.maxWordIndex] !== undefined
+        ? wordFinishTimes[grp.maxWordIndex]
+        : revealEnd * 0.6;
+      const hlStart = Math.min(dur * 0.78, Math.max(anchorReady + 0.08, dur * (0.28 + g * 0.16)));
+      const hlDur = Math.max(0.38, Math.min(1.05, (dur * 0.88 - hlStart) / Math.max(1, gCount - g) + 0.25));
+      const groupP = easeInOutCubic(clamp01((t - hlStart) / hlDur));
 
-      for (let i = 0; i < n; i++) {
-        const hlStart = startWin + i * slot;
-        const raw = clamp01((t - hlStart) / drawDur);
-        const eased = easeInOutCubic(raw);
-        hlEls[i].style.setProperty("--hl-p", eased.toFixed(4));
-        if (pipEls[i]) {
-          pipEls[i].style.width = `${(eased * 100).toFixed(2)}%`;
+      // Distribute stroke continuously across all words in this highlight phrase by character length
+      let charCursor = 0;
+      const totalChars = Math.max(1, grp.totalChars);
+      for (let w = 0; w < grp.words.length; w++) {
+        const wi = grp.words[w];
+        const segStart = charCursor / totalChars;
+        const segEnd = (charCursor + wi.charLen) / totalChars;
+        charCursor += wi.charLen;
+
+        const localP = clamp01((groupP - segStart) / Math.max(0.001, segEnd - segStart));
+        wi.el.style.setProperty("--hl-p", localP.toFixed(4));
+        if (localP > 0.18) {
+          wi.el.classList.add("hl-lit");
+        } else {
+          wi.el.classList.remove("hl-lit");
         }
       }
     }

@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { SceneMotionSpec, TimelineScene } from '../types/editor';
+import { CinematicSceneTheme, SceneMotionSpec, TimelineScene } from '../types/editor';
 import { saveCustomMotionHtml } from '../services/editorApi';
 
 type MotionTemplateChoice =
@@ -18,7 +18,20 @@ type MotionTemplateChoice =
   | 'data_chart'
   | 'timeline_bar'
   | 'route_map'
+  | 'cinematic_scene'
   | 'custom_html';
+
+const CINEMATIC_THEME_OPTIONS: ReadonlyArray<{
+  value: CinematicSceneTheme;
+  label: string;
+  desc: string;
+}> = [
+  { value: 'eden_paradise', label: 'Aden Bahçesi / Cennet', desc: 'Altın şafak, nehir yansıması ve hayat ağacı' },
+  { value: 'sacred_temple', label: 'Kutsal Tapınak / Mimari', desc: 'Anıtsal T-sütunlar ve hacimsel ışık huzmeleri' },
+  { value: 'cosmos_stars', label: 'Kozmos & Yıldızlar', desc: 'Dönen yıldız alanı ve altın takımyıldız çizgileri' },
+  { value: 'ancient_desert', label: 'Antik Çöl & Bozkır', desc: 'Katmanlı gün batımı tepeleri ve kum/pus akışı' },
+  { value: 'evolution_tree', label: 'Yaşam & Medeniyet Ağacı', desc: 'Kökten dallara altın ışıkla çizilen ağaç' },
+];
 
 const TEMPLATE_OPTIONS: ReadonlyArray<{
   value: MotionTemplateChoice;
@@ -28,7 +41,12 @@ const TEMPLATE_OPTIONS: ReadonlyArray<{
   {
     value: 'highlighter_doc',
     label: 'Belge / Fosforlu Kalem',
-    desc: 'Parşömen veya arşiv kâğıdı üzerinde soldan sağa fosforlu vurgulama',
+    desc: 'Kelime kelime kinetik akış ve çok satırlı fosforlu vurgulama',
+  },
+  {
+    value: 'cinematic_scene',
+    label: 'Atmosferik Sahne (Cennet / Tapınak / Kozmos / Çöl / Ağaç)',
+    desc: 'Soyut ve manevi anlatılar için 5 temalı sinematik sahne animasyonu',
   },
   {
     value: 'data_chart',
@@ -43,7 +61,7 @@ const TEMPLATE_OPTIONS: ReadonlyArray<{
   {
     value: 'route_map',
     label: 'Rota & Harita Animasyonu',
-    desc: 'Koyu topografik harita üzerinde Bezier rota ve dalgalanan pinler',
+    desc: 'Zengin topografik harita üzerinde kamera takipli rota ve duraklar',
   },
   {
     value: 'custom_html',
@@ -83,10 +101,30 @@ interface MotionEditorDrawerProps {
 function getInitialTemplate(spec?: SceneMotionSpec): MotionTemplateChoice {
   if (spec?.customHtmlPath || spec?.template === 'custom_html') return 'custom_html';
   const t = spec?.template;
-  if (t === 'data_chart' || t === 'timeline_bar' || t === 'route_map' || t === 'highlighter_doc') {
+  if (
+    t === 'data_chart' ||
+    t === 'timeline_bar' ||
+    t === 'route_map' ||
+    t === 'highlighter_doc' ||
+    t === 'cinematic_scene'
+  ) {
     return t;
   }
   return 'highlighter_doc';
+}
+
+function normalizeCinematicTheme(raw: unknown): CinematicSceneTheme {
+  const s = String(raw || '').trim();
+  if (
+    s === 'eden_paradise' ||
+    s === 'sacred_temple' ||
+    s === 'cosmos_stars' ||
+    s === 'ancient_desert' ||
+    s === 'evolution_tree'
+  ) {
+    return s;
+  }
+  return 'sacred_temple';
 }
 
 export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
@@ -200,12 +238,36 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     return arr.length >= 2
       ? arr
       : [
-          { name: 'Başlangıç', year: '', x: 25, y: 60 },
-          { name: scene.cleanTitle.slice(0, 24) || 'Merkez', year: '', x: 72, y: 40 },
+          { name: 'Göbeklitepe', year: '', x: 30, y: 48 },
+          { name: 'Mezopotamya', year: '', x: 72, y: 58 },
         ];
   });
 
-  // 5. custom_html fields
+  // 5. cinematic_scene fields
+  const [cinematicTheme, setCinematicTheme] = useState<CinematicSceneTheme>(() =>
+    normalizeCinematicTheme(rawData.theme)
+  );
+  const [cinematicEraLabel, setCinematicEraLabel] = useState<string>(
+    typeof rawData.eraLabel === 'string' ? rawData.eraLabel : scene.era || ''
+  );
+  const [cinematicHeadline, setCinematicHeadline] = useState<string>(
+    typeof rawData.headline === 'string' && rawData.headline
+      ? rawData.headline
+      : scene.cleanTitle
+  );
+  const [cinematicSubtext, setCinematicSubtext] = useState<string>(
+    typeof rawData.subtext === 'string'
+      ? rawData.subtext
+      : scene.matchedExcerpt || ''
+  );
+  const [cinematicKeywordsText, setCinematicKeywordsText] = useState<string>(() => {
+    const arr = Array.isArray(rawData.keywords)
+      ? rawData.keywords.map((k) => String(k || '').trim()).filter(Boolean)
+      : [];
+    return arr.join(', ');
+  });
+
+  // 6. custom_html fields
   const [customHtmlCode, setCustomHtmlCode] = useState<string>('');
   const [savedCustomHtmlPath, setSavedCustomHtmlPath] = useState<string>(
     scene.motionSpec?.customHtmlPath || ''
@@ -223,6 +285,25 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         customHtmlPath: customPathOverride ?? savedCustomHtmlPath,
         ...(existingRendered ? { renderedPath: existingRendered } : {}),
         data: {},
+      };
+    }
+
+    if (template === 'cinematic_scene') {
+      const keywords = cinematicKeywordsText
+        .split(/\r?\n|,/)
+        .map((k) => k.trim())
+        .filter(Boolean)
+        .slice(0, 5);
+      return {
+        template: 'cinematic_scene',
+        ...(existingRendered ? { renderedPath: existingRendered } : {}),
+        data: {
+          theme: cinematicTheme,
+          eraLabel: cinematicEraLabel.trim(),
+          headline: cinematicHeadline.trim() || scene.cleanTitle,
+          subtext: cinematicSubtext.trim(),
+          keywords,
+        },
       };
     }
 
@@ -375,7 +456,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       </div>
 
       {/* Template Selector */}
-      <div className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+      <div className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
         {TEMPLATE_OPTIONS.map((opt) => {
           const active = template === opt.value;
           return (
@@ -403,6 +484,81 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
 
       {/* Dynamic Form Fields */}
       <div className="mt-3.5 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/75 p-3.5">
+        {template === 'cinematic_scene' && (
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Atmosferik Sahne Teması (theme)
+                </label>
+                <select
+                  value={cinematicTheme}
+                  onChange={(e) => setCinematicTheme(normalizeCinematicTheme(e.target.value))}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                >
+                  {CINEMATIC_THEME_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label} — {opt.desc}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Üst Dönem / Bağlam Etiketi (eraLabel)
+                </label>
+                <input
+                  type="text"
+                  value={cinematicEraLabel}
+                  onChange={(e) => setCinematicEraLabel(e.target.value)}
+                  placeholder="örn. M.Ö. 9600 · YUKARI MEZOPOTAMYA"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#FDE68A] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                Ana Sinematik Başlık (headline — kelime kelime belirir)
+              </label>
+              <input
+                type="text"
+                value={cinematicHeadline}
+                onChange={(e) => setCinematicHeadline(e.target.value)}
+                placeholder="örn. İnsanlığın İlk Kutsal Eşiği"
+                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                Alt Anlatı Cümlesi (subtext — tam ve kesiksiz cümle)
+              </label>
+              <textarea
+                rows={2}
+                value={cinematicSubtext}
+                onChange={(e) => setCinematicSubtext(e.target.value)}
+                placeholder="Bozkırın ortasında yükselen anıtsal taşlar..."
+                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs leading-relaxed text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                Kavram Rozetleri (keywords){' '}
+                <span className="text-[#64748B]">(Virgül veya satır sonuyla ayırın · maks. 5)</span>
+              </label>
+              <input
+                type="text"
+                value={cinematicKeywordsText}
+                onChange={(e) => setCinematicKeywordsText(e.target.value)}
+                placeholder="Kutsal Merkez, Anadolu, İlk Uygarlık, Ortak Bellek"
+                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 font-mono text-xs text-[#FDE68A] focus:border-violet-400/60 focus:outline-none"
+              />
+            </div>
+          </>
+        )}
+
         {template === 'highlighter_doc' && (
           <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

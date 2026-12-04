@@ -55,6 +55,7 @@ BUILTIN_TEMPLATES = {
     "data_chart",
     "timeline_bar",
     "route_map",
+    "cinematic_scene",
 }
 
 

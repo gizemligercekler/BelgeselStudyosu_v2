@@ -1,0 +1,1005 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Cinematic Scene — BelgeselStudyosu v2</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #060910;
+    color: #F8FAFC;
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #060910;
+  }
+
+  #sceneCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    display: block;
+    z-index: 1;
+  }
+
+  /* Subtle readability gradient scrim behind typography */
+  .readability-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    background:
+      radial-gradient(ellipse 68% 58% at 50% 50%, rgba(5, 8, 15, 0.56) 0%, rgba(5, 8, 15, 0.22) 58%, rgba(3, 5, 10, 0.68) 100%);
+    pointer-events: none;
+  }
+
+  /* Subtle film grain */
+  .grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.055;
+    pointer-events: none;
+    mix-blend-mode: overlay;
+    z-index: 8;
+  }
+
+  /* Subtle cinema vignette */
+  .vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 80% 74% at 50% 50%, transparent 45%, rgba(2, 4, 8, 0.80) 100%);
+    pointer-events: none;
+    z-index: 14;
+  }
+
+  /* Center editorial typography overlay */
+  .content-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 12;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 110px 180px;
+    text-align: center;
+    will-change: transform, opacity;
+  }
+
+  .era-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 18px;
+    margin-bottom: 28px;
+    opacity: 0;
+  }
+  .era-row.is-empty {
+    display: none;
+  }
+  .era-line {
+    width: 58px;
+    height: 1.5px;
+    background: linear-gradient(90deg, transparent, rgba(236, 186, 78, 0.85));
+  }
+  .era-line.right {
+    background: linear-gradient(90deg, rgba(236, 186, 78, 0.85), transparent);
+  }
+  .era-label {
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.28em;
+    text-transform: uppercase;
+    color: #F2C45E;
+    text-shadow: 0 2px 16px rgba(0, 0, 0, 0.72);
+  }
+
+  .headline {
+    max-width: 1460px;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 74px;
+    font-weight: 600;
+    line-height: 1.22;
+    letter-spacing: 0.01em;
+    color: #FFFBF0;
+    text-shadow:
+      0 6px 32px rgba(0, 0, 0, 0.78),
+      0 2px 10px rgba(0, 0, 0, 0.65);
+  }
+
+  .hw {
+    display: inline-block;
+    opacity: 0;
+    transform: translate3d(0, 22px, 0);
+    will-change: transform, opacity, filter;
+  }
+
+  .divider {
+    width: 160px;
+    height: 2px;
+    margin: 34px 0 30px 0;
+    background: linear-gradient(90deg, transparent 0%, #EAB649 50%, transparent 100%);
+    transform: scaleX(0);
+    transform-origin: center;
+    opacity: 0.9;
+  }
+
+  .subtext {
+    max-width: 1180px;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    font-size: 31px;
+    font-weight: 400;
+    line-height: 1.56;
+    color: rgba(241, 245, 249, 0.93);
+    text-shadow: 0 3px 22px rgba(0, 0, 0, 0.82);
+    opacity: 0;
+  }
+  .subtext.is-empty {
+    display: none;
+  }
+
+  .keywords-row {
+    margin-top: 46px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    max-width: 1320px;
+  }
+  .keywords-row.is-empty {
+    display: none;
+  }
+
+  .kw-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 24px;
+    border-radius: 999px;
+    border: 1px solid rgba(234, 182, 73, 0.45);
+    background: rgba(9, 14, 24, 0.64);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: #FDE9B2;
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+  .kw-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #F2BE4E;
+    box-shadow: 0 0 10px rgba(242, 190, 78, 0.85);
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <canvas id="sceneCanvas" width="1920" height="1080"></canvas>
+    <div class="readability-scrim"></div>
+
+    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="cinGrain">
+        <feTurbulence type="fractalNoise" baseFrequency="0.68" numOctaves="3" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+      <rect width="1920" height="1080" filter="url(#cinGrain)" />
+    </svg>
+
+    <main id="contentLayer" class="content-layer">
+      <div id="eraRow" class="era-row">
+        <span class="era-line"></span>
+        <span id="eraLabel" class="era-label"></span>
+        <span class="era-line right"></span>
+      </div>
+      <h1 id="headlineEl" class="headline"></h1>
+      <div id="dividerEl" class="divider"></div>
+      <p id="subtextEl" class="subtext"></p>
+      <div id="keywordsRow" class="keywords-row"></div>
+    </main>
+
+    <div class="vignette"></div>
+  </div>
+
+<script>
+(function () {
+  const VALID_THEMES = new Set([
+    "eden_paradise",
+    "sacred_temple",
+    "cosmos_stars",
+    "ancient_desert",
+    "evolution_tree"
+  ]);
+
+  const DEFAULT_DATA = {
+    theme: "eden_paradise",
+    eraLabel: "M.Ö. 9600 · YUKARI MEZOPOTAMYA",
+    headline: "İnsanlığın İlk Kutsal Eşiği",
+    subtext: "Bozkırın ortasında yükselen anıtsal taşlar, gökyüzü ile yeryüzü arasında kurulan ilk ortak hafızanın izlerini taşıyor.",
+    keywords: ["Kutsal Merkez", "Anadolu", "İlk Uygarlık", "Ortak Bellek"]
+  };
+
+  let activeTheme = "sacred_temple";
+  let headlineWords = [];
+  let keywordEls = [];
+
+  // Deterministic PRNG for reproducible frame-exact particles/stars/trees
+  function createRng(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
+  // Pre-seeded deterministic particle & star arrays
+  const STARS = [];
+  (function () {
+    const r = createRng(404199);
+    for (let i = 0; i < 230; i++) {
+      STARS.push({
+        angle: r() * Math.PI * 2,
+        dist: 40 + Math.pow(r(), 0.72) * 1180,
+        size: 0.7 + r() * 2.2,
+        phase: r() * Math.PI * 2,
+        speed: 0.6 + r() * 1.9,
+        warmth: r()
+      });
+    }
+  })();
+
+  const CONSTELLATION_NODES = [
+    { x: 340, y: 260 }, { x: 480, y: 210 }, { x: 640, y: 280 }, { x: 560, y: 390 },
+    { x: 1260, y: 230 }, { x: 1410, y: 190 }, { x: 1560, y: 265 }, { x: 1480, y: 390 }, { x: 1660, y: 350 },
+    { x: 860, y: 170 }, { x: 1010, y: 145 }, { x: 1120, y: 235 }
+  ];
+  const CONSTELLATION_EDGES = [
+    [0, 1], [1, 2], [2, 3], [3, 0],
+    [4, 5], [5, 6], [6, 7], [6, 8], [4, 7],
+    [9, 10], [10, 11], [2, 9], [11, 4]
+  ];
+
+  const MOTES = [];
+  (function () {
+    const r = createRng(771231);
+    for (let i = 0; i < 85; i++) {
+      MOTES.push({
+        x0: r() * 1920,
+        y0: r() * 1080,
+        r: 1.2 + r() * 3.2,
+        vx: (r() - 0.5) * 20,
+        vy: -(10 + r() * 28),
+        phase: r() * Math.PI * 2,
+        amp: 12 + r() * 26,
+        alpha: 0.22 + r() * 0.55
+      });
+    }
+  })();
+
+  const SAND_RIBBONS = [];
+  (function () {
+    const r = createRng(558812);
+    for (let i = 0; i < 18; i++) {
+      SAND_RIBBONS.push({
+        y: 520 + r() * 520,
+        len: 220 + r() * 420,
+        speed: 55 + r() * 95,
+        offset: r() * 2400,
+        amp: 8 + r() * 22,
+        alpha: 0.05 + r() * 0.11,
+        width: 1.5 + r() * 3.5
+      });
+    }
+  })();
+
+  // Pre-build deterministic organic tree branches for evolution_tree theme
+  const TREE_BRANCHES = [];
+  (function buildTree() {
+    const r = createRng(993317);
+    function addBranch(x0, y0, angle, length, thickness, depth, maxDepth, startFrac) {
+      const endX = x0 + Math.cos(angle) * length;
+      const endY = y0 + Math.sin(angle) * length;
+      const ctrlAngle = angle + (r() - 0.5) * 0.28;
+      const cx = x0 + Math.cos(ctrlAngle) * (length * 0.52);
+      const cy = y0 + Math.sin(ctrlAngle) * (length * 0.52);
+      const spanFrac = 0.14 + (depth / maxDepth) * 0.06;
+      TREE_BRANCHES.push({
+        x0, y0, cx, cy, x1: endX, y1: endY,
+        thickness,
+        depth,
+        startFrac,
+        endFrac: Math.min(0.84, startFrac + spanFrac),
+        isLeaf: depth === maxDepth
+      });
+      if (depth >= maxDepth) return;
+
+      const children = depth <= 1 ? 2 : (r() > 0.25 ? 2 : 3);
+      for (let i = 0; i < children; i++) {
+        const spread = children === 2
+          ? (i === 0 ? -1 : 1) * (0.28 + r() * 0.24)
+          : (i - 1) * (0.36 + r() * 0.18);
+        const childLen = length * (0.68 + r() * 0.14);
+        addBranch(
+          endX,
+          endY,
+          angle + spread,
+          childLen,
+          Math.max(1.2, thickness * 0.65),
+          depth + 1,
+          maxDepth,
+          Math.min(0.72, startFrac + spanFrac * 0.72)
+        );
+      }
+    }
+    // Upward canopy trunk
+    addBranch(960, 1020, -Math.PI / 2, 230, 16, 0, 5, 0.02);
+    // Subtle spreading roots
+    addBranch(960, 1020, Math.PI * 0.28, 120, 9, 2, 4, 0.02);
+    addBranch(960, 1020, Math.PI * 0.72, 120, 9, 2, 4, 0.02);
+  })();
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function drawGlowingMotes(ctx, t, colorRgb, count, yMin, yMax) {
+    const limit = Math.min(count, MOTES.length);
+    for (let i = 0; i < limit; i++) {
+      const m = MOTES[i];
+      const spanY = Math.max(120, yMax - yMin);
+      const x = ((m.x0 + m.vx * t + Math.sin(t * 0.7 + m.phase) * m.amp) % 1920 + 1920) % 1920;
+      const y = yMin + (((m.y0 + m.vy * t) % spanY) + spanY) % spanY;
+      const pulse = 0.5 + 0.5 * Math.sin(t * 1.6 + m.phase);
+      const a = m.alpha * pulse;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, m.r * 4.2);
+      g.addColorStop(0, `rgba(${colorRgb}, ${a.toFixed(3)})`);
+      g.addColorStop(1, `rgba(${colorRgb}, 0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, m.r * 4.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawCypressSilhouette(ctx, cx, baseY, h, w) {
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY - h);
+    ctx.bezierCurveTo(cx + w * 0.55, baseY - h * 0.72, cx + w * 0.75, baseY - h * 0.25, cx + w * 0.35, baseY);
+    ctx.lineTo(cx - w * 0.35, baseY);
+    ctx.bezierCurveTo(cx - w * 0.75, baseY - h * 0.25, cx - w * 0.55, baseY - h * 0.72, cx, baseY - h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // THEME 1: eden_paradise — Golden dawn, shimmering river, layered parallax ridges, cypresses & Tree of Life
+  function renderEdenParadise(ctx, t, p) {
+    // Dawn sky gradient
+    const sky = ctx.createLinearGradient(0, 0, 0, 740);
+    sky.addColorStop(0, "#0A1428");
+    sky.addColorStop(0.36, "#1E2A45");
+    sky.addColorStop(0.68, "#7B4B36");
+    sky.addColorStop(0.88, "#D4883A");
+    sky.addColorStop(1, "#F6CA70");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Rising golden dawn sun glow
+    const sunX = 960 + (p - 0.5) * 40;
+    const sunY = 670 - p * 56;
+    const sunGlow = ctx.createRadialGradient(sunX, sunY, 18, sunX, sunY, 640);
+    sunGlow.addColorStop(0, "rgba(255, 246, 212, 0.92)");
+    sunGlow.addColorStop(0.18, "rgba(251, 203, 98, 0.58)");
+    sunGlow.addColorStop(0.50, "rgba(217, 134, 52, 0.20)");
+    sunGlow.addColorStop(1, "rgba(217, 134, 52, 0)");
+    ctx.fillStyle = sunGlow;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Soft sunrise clouds
+    ctx.fillStyle = "rgba(255, 224, 166, 0.08)";
+    for (let i = 0; i < 6; i++) {
+      const cx = ((260 + i * 330 + t * (6 + i * 1.4)) % 2240) - 160;
+      const cy = 190 + (i % 3) * 85;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 240 + (i % 2) * 90, 28 + (i % 3) * 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Far parallax mountains
+    const farShift = -p * 26;
+    ctx.fillStyle = "#2A2436";
+    ctx.beginPath();
+    ctx.moveTo(-80, 740);
+    ctx.lineTo(-80, 590);
+    ctx.quadraticCurveTo(280 + farShift, 440, 620 + farShift, 560);
+    ctx.quadraticCurveTo(960 + farShift, 415, 1340 + farShift, 550);
+    ctx.quadraticCurveTo(1680 + farShift, 445, 2020, 585);
+    ctx.lineTo(2020, 740);
+    ctx.closePath();
+    ctx.fill();
+
+    // Mid fertile hills
+    const midShift = -p * 52;
+    ctx.fillStyle = "#17202A";
+    ctx.beginPath();
+    ctx.moveTo(-80, 790);
+    ctx.lineTo(-80, 645);
+    ctx.bezierCurveTo(320 + midShift, 560, 560 + midShift, 675, 860 + midShift, 675);
+    ctx.bezierCurveTo(1140 + midShift, 675, 1460 + midShift, 555, 2020, 640);
+    ctx.lineTo(2020, 790);
+    ctx.closePath();
+    ctx.fill();
+
+    // Shimmering river valley water plane
+    const water = ctx.createLinearGradient(0, 670, 0, 1080);
+    water.addColorStop(0, "#C9853B");
+    water.addColorStop(0.28, "#3B343D");
+    water.addColorStop(0.68, "#101B29");
+    water.addColorStop(1, "#060B14");
+    ctx.fillStyle = water;
+    ctx.fillRect(0, 670, 1920, 410);
+
+    // Golden water reflection shimmer streaks
+    for (let i = 0; i < 34; i++) {
+      const fy = 682 + i * 11.2;
+      const spread = 52 + i * 11;
+      const wave = Math.sin(t * 2.4 + i * 0.75) * 18;
+      const alpha = Math.max(0.03, 0.36 - i * 0.0095);
+      ctx.fillStyle = `rgba(255, 224, 140, ${alpha.toFixed(3)})`;
+      ctx.fillRect(sunX - spread / 2 + wave, fy, spread, 3.2);
+    }
+
+    // Foreground framing valley banks + cypress silhouettes + stylized Tree of Life
+    const fgShift = -p * 86;
+    ctx.fillStyle = "#080D14";
+    // Left bank
+    ctx.beginPath();
+    ctx.moveTo(-100, 1080);
+    ctx.lineTo(-100, 740);
+    ctx.bezierCurveTo(220 + fgShift, 710, 460 + fgShift, 770, 730 + fgShift, 940);
+    ctx.lineTo(840 + fgShift, 1080);
+    ctx.closePath();
+    ctx.fill();
+    // Right bank
+    ctx.beginPath();
+    ctx.moveTo(2020, 1080);
+    ctx.lineTo(2020, 725);
+    ctx.bezierCurveTo(1710 + fgShift, 700, 1440 + fgShift, 775, 1180 + fgShift, 935);
+    ctx.lineTo(1060 + fgShift, 1080);
+    ctx.closePath();
+    ctx.fill();
+
+    // Cypress groves along banks
+    drawCypressSilhouette(ctx, 180 + fgShift, 770, 170, 34);
+    drawCypressSilhouette(ctx, 250 + fgShift, 790, 130, 26);
+    drawCypressSilhouette(ctx, 340 + fgShift, 820, 110, 24);
+    drawCypressSilhouette(ctx, 1660 + fgShift, 765, 180, 36);
+    drawCypressSilhouette(ctx, 1745 + fgShift, 780, 140, 28);
+    drawCypressSilhouette(ctx, 1560 + fgShift, 800, 115, 24);
+
+    // Stylized Tree of Life crown silhouette on left ridge
+    const tx = 445 + fgShift;
+    const ty = 785;
+    ctx.fillRect(tx - 8, ty - 70, 16, 85);
+    ctx.beginPath();
+    ctx.arc(tx, ty - 95, 58, 0, Math.PI * 2);
+    ctx.arc(tx - 44, ty - 75, 38, 0, Math.PI * 2);
+    ctx.arc(tx + 44, ty - 75, 38, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ascending golden pollen/light motes
+    drawGlowingMotes(ctx, t, "255, 224, 142", 68, 80, 1020);
+  }
+
+  // THEME 2: sacred_temple — Monumental stone T-pillars, arches, volumetric god rays, floating dust
+  function renderSacredTemple(ctx, t, p) {
+    // Deep temple stone atmospheric backdrop
+    const bg = ctx.createRadialGradient(960, 220, 40, 960, 480, 1180);
+    bg.addColorStop(0, "#2A2118");
+    bg.addColorStop(0.42, "#141216");
+    bg.addColorStop(1, "#06070B");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Volumetric diagonal golden god rays descending from upper temple opening
+    ctx.save();
+    for (let i = 0; i < 6; i++) {
+      const sway = Math.sin(t * 0.45 + i * 1.1) * 32;
+      const topX = 540 + i * 170 + sway * 0.5;
+      const botX = 280 + i * 270 + sway;
+      const rayW = 110 + (i % 2) * 55;
+      const grad = ctx.createLinearGradient(topX, 0, botX, 1080);
+      const peakA = 0.085 + 0.03 * Math.sin(t * 0.9 + i);
+      grad.addColorStop(0, `rgba(248, 206, 112, ${(peakA * 1.35).toFixed(3)})`);
+      grad.addColorStop(0.58, `rgba(232, 174, 68, ${peakA.toFixed(3)})`);
+      grad.addColorStop(1, "rgba(217, 155, 38, 0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(topX - rayW * 0.35, 0);
+      ctx.lineTo(topX + rayW * 0.35, 0);
+      ctx.lineTo(botX + rayW, 1080);
+      ctx.lineTo(botX - rayW, 1080);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Back row of distant megalithic arches / columns
+    const backShift = (p - 0.5) * -30;
+    ctx.fillStyle = "rgba(15, 13, 16, 0.85)";
+    for (let i = 0; i < 5; i++) {
+      const x = 180 + i * 390 + backShift;
+      ctx.fillRect(x, 260, 68, 720);
+      ctx.fillRect(x - 24, 232, 116, 38);
+    }
+
+    // Subtle stone floor reflection
+    const floorGrad = ctx.createLinearGradient(0, 820, 0, 1080);
+    floorGrad.addColorStop(0, "rgba(18, 15, 13, 0.92)");
+    floorGrad.addColorStop(1, "#050608");
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(0, 820, 1920, 260);
+
+    // Foreground monumental T-shaped stone pillars (Göbeklitepe / ancient sanctuary homage)
+    const fgShift = (p - 0.5) * -76;
+    const pillars = [
+      { x: 115, w: 120, headW: 230, topY: 165 },
+      { x: 1675, w: 120, headW: 230, topY: 165 },
+      { x: 430, w: 78, headW: 152, topY: 310 },
+      { x: 1410, w: 78, headW: 152, topY: 310 }
+    ];
+    pillars.forEach((pl, idx) => {
+      const px = pl.x + fgShift * (idx < 2 ? 1.0 : 0.65);
+      // Warm rim highlight on inner edge facing the god-rays
+      const rimSide = idx % 2 === 0 ? 1 : -1;
+      ctx.fillStyle = "#0A090C";
+      ctx.fillRect(px - pl.w / 2, pl.topY + 62, pl.w, 1080 - pl.topY);
+      ctx.fillRect(px - pl.headW / 2, pl.topY, pl.headW, 74);
+
+      // Subtle golden rim light edge
+      ctx.fillStyle = "rgba(242, 192, 88, 0.20)";
+      const edgeX = rimSide > 0 ? px + pl.w / 2 - 3 : px - pl.w / 2;
+      ctx.fillRect(edgeX, pl.topY + 62, 3, 1080 - pl.topY);
+      const headEdgeX = rimSide > 0 ? px + pl.headW / 2 - 3 : px - pl.headW / 2;
+      ctx.fillRect(headEdgeX, pl.topY, 3, 74);
+    });
+
+    // Warm sanctuary hearth glow at bottom center
+    const ember = ctx.createRadialGradient(960, 1050, 10, 960, 1050, 460);
+    ember.addColorStop(0, "rgba(235, 148, 52, 0.24)");
+    ember.addColorStop(1, "rgba(235, 148, 52, 0)");
+    ctx.fillStyle = ember;
+    ctx.fillRect(460, 620, 1000, 460);
+
+    // Dust motes illuminated in temple shafts
+    drawGlowingMotes(ctx, t, "250, 212, 128", 74, 40, 1040);
+  }
+
+  // THEME 3: cosmos_stars — Deep celestial sky, slowly rotating starfield, golden constellation lines
+  function renderCosmosStars(ctx, t, p) {
+    const bg = ctx.createLinearGradient(0, 0, 0, 1080);
+    bg.addColorStop(0, "#03060F");
+    bg.addColorStop(0.58, "#081226");
+    bg.addColorStop(0.88, "#13223B");
+    bg.addColorStop(1, "#222A3A");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Subtle cosmic nebula clouds
+    const neb1 = ctx.createRadialGradient(540 + p * 60, 340, 30, 540 + p * 60, 340, 580);
+    neb1.addColorStop(0, "rgba(74, 118, 198, 0.16)");
+    neb1.addColorStop(0.55, "rgba(130, 92, 178, 0.07)");
+    neb1.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = neb1;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    const neb2 = ctx.createRadialGradient(1420 - p * 50, 420, 30, 1420 - p * 50, 420, 520);
+    neb2.addColorStop(0, "rgba(217, 155, 38, 0.12)");
+    neb2.addColorStop(0.6, "rgba(56, 132, 184, 0.06)");
+    neb2.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = neb2;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Slowly rotating starfield centered near celestial pole
+    const poleX = 960;
+    const poleY = 560;
+    const rot = t * 0.014;
+    for (let i = 0; i < STARS.length; i++) {
+      const st = STARS[i];
+      const ang = st.angle + rot;
+      const x = poleX + Math.cos(ang) * st.dist;
+      const y = poleY + Math.sin(ang) * st.dist * 0.72;
+      if (x < -10 || x > 1930 || y < -10 || y > 1020) continue;
+      const tw = 0.45 + 0.55 * Math.sin(t * st.speed + st.phase);
+      const col = st.warmth > 0.65 ? "255, 234, 185" : st.warmth > 0.3 ? "226, 240, 255" : "180, 212, 255";
+      ctx.fillStyle = `rgba(${col}, ${(0.28 + 0.68 * tw).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(x, y, st.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Progressive golden constellation lines drawing across sky
+    const driftX = (p - 0.5) * 28;
+    const drawProg = easeInOutCubic(clamp01((p - 0.06) / 0.68));
+    const totalEdges = CONSTELLATION_EDGES.length;
+    ctx.lineWidth = 1.4;
+    CONSTELLATION_EDGES.forEach(([aIdx, bIdx], idx) => {
+      const segP = clamp01(drawProg * totalEdges - idx);
+      if (segP <= 0) return;
+      const a = CONSTELLATION_NODES[aIdx];
+      const b = CONSTELLATION_NODES[bIdx];
+      const ax = a.x + driftX;
+      const bx = b.x + driftX;
+      const curX = ax + (bx - ax) * segP;
+      const curY = a.y + (b.y - a.y) * segP;
+      ctx.strokeStyle = "rgba(240, 192, 86, 0.34)";
+      ctx.beginPath();
+      ctx.moveTo(ax, a.y);
+      ctx.lineTo(curX, curY);
+      ctx.stroke();
+    });
+
+    CONSTELLATION_NODES.forEach((n, idx) => {
+      const nodeP = easeOutCubic(clamp01((p - 0.04 - idx * 0.035) / 0.14));
+      if (nodeP <= 0) return;
+      const nx = n.x + driftX;
+      const glow = ctx.createRadialGradient(nx, n.y, 0, nx, n.y, 14);
+      glow.addColorStop(0, `rgba(255, 240, 192, ${(0.85 * nodeP).toFixed(3)})`);
+      glow.addColorStop(1, "rgba(240, 184, 62, 0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(nx, n.y, 14, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Horizon atmospheric rim glow + dark terrain silhouette
+    const hor = ctx.createRadialGradient(960, 1080, 60, 960, 1080, 980);
+    hor.addColorStop(0, "rgba(217, 155, 38, 0.22)");
+    hor.addColorStop(0.55, "rgba(56, 104, 168, 0.14)");
+    hor.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = hor;
+    ctx.fillRect(0, 640, 1920, 440);
+
+    ctx.fillStyle = "#04070D";
+    ctx.beginPath();
+    ctx.moveTo(0, 1080);
+    ctx.lineTo(0, 985);
+    ctx.quadraticCurveTo(480, 935, 960, 965);
+    ctx.quadraticCurveTo(1440, 995, 1920, 945);
+    ctx.lineTo(1920, 1080);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // THEME 4: ancient_desert — Layered golden sunset dunes, solar halo, windblown sand/mist ribbons
+  function renderAncientDesert(ctx, t, p) {
+    const sky = ctx.createLinearGradient(0, 0, 0, 760);
+    sky.addColorStop(0, "#12101A");
+    sky.addColorStop(0.35, "#3E2326");
+    sky.addColorStop(0.72, "#9F4D28");
+    sky.addColorStop(1, "#E8A24A");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Warm desert sun halo
+    const sunX = 1180 - p * 48;
+    const sunY = 560 + p * 28;
+    const halo = ctx.createRadialGradient(sunX, sunY, 24, sunX, sunY, 560);
+    halo.addColorStop(0, "rgba(255, 244, 206, 0.88)");
+    halo.addColorStop(0.22, "rgba(248, 186, 86, 0.45)");
+    halo.addColorStop(0.58, "rgba(204, 102, 42, 0.16)");
+    halo.addColorStop(1, "rgba(204, 102, 42, 0)");
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // 4 layered sweeping desert dunes in warm parallax
+    const dunes = [
+      { y: 635, shift: -p * 24, color: "#4D2B22", amp: 68, freq: 0.0022, ph: 0.4 },
+      { y: 725, shift: -p * 48, color: "#361D19", amp: 58, freq: 0.0028, ph: 1.9 },
+      { y: 825, shift: -p * 78, color: "#211211", amp: 48, freq: 0.0033, ph: 3.1 },
+      { y: 925, shift: -p * 112, color: "#11090A", amp: 38, freq: 0.0038, ph: 4.5 }
+    ];
+    dunes.forEach((dn) => {
+      ctx.fillStyle = dn.color;
+      ctx.beginPath();
+      ctx.moveTo(-60, 1080);
+      for (let x = -60; x <= 1980; x += 60) {
+        const y = dn.y + Math.sin((x + dn.shift) * dn.freq + dn.ph) * dn.amp;
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(1980, 1080);
+      ctx.closePath();
+      ctx.fill();
+    });
+
+    // Windblown sand & golden mist streams
+    SAND_RIBBONS.forEach((rb) => {
+      const startX = ((rb.offset + t * rb.speed) % 2400) - 440;
+      const grad = ctx.createLinearGradient(startX, rb.y, startX + rb.len, rb.y);
+      grad.addColorStop(0, "rgba(252, 214, 146, 0)");
+      grad.addColorStop(0.5, `rgba(252, 214, 146, ${rb.alpha.toFixed(3)})`);
+      grad.addColorStop(1, "rgba(252, 214, 146, 0)");
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = rb.width;
+      ctx.beginPath();
+      ctx.moveTo(startX, rb.y);
+      ctx.quadraticCurveTo(
+        startX + rb.len * 0.5,
+        rb.y - rb.amp * Math.sin(t * 1.1 + rb.offset),
+        startX + rb.len,
+        rb.y + 4
+      );
+      ctx.stroke();
+    });
+
+    drawGlowingMotes(ctx, t, "252, 204, 120", 48, 360, 1020);
+  }
+
+  // THEME 5: evolution_tree — Organic golden light-drawn Tree of Life / Civilization
+  function renderEvolutionTree(ctx, t, p) {
+    const bg = ctx.createRadialGradient(960, 560, 60, 960, 560, 1140);
+    bg.addColorStop(0, "#122126");
+    bg.addColorStop(0.45, "#0B131E");
+    bg.addColorStop(1, "#05080F");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Subtle concentric archival rings behind the tree
+    ctx.strokeStyle = "rgba(217, 155, 38, 0.075)";
+    ctx.lineWidth = 1.2;
+    [240, 390, 540, 700].forEach((rad) => {
+      ctx.beginPath();
+      ctx.arc(960, 560, rad + p * 18, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    // Warm golden aura pulsing behind trunk/canopy
+    const aura = ctx.createRadialGradient(960, 580, 20, 960, 580, 540);
+    aura.addColorStop(0, "rgba(232, 178, 64, 0.18)");
+    aura.addColorStop(0.55, "rgba(45, 168, 138, 0.08)");
+    aura.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = aura;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Progressive quadratic Bezier branch drawing from roots -> canopy
+    const sway = Math.sin(t * 0.8) * 4;
+    ctx.lineCap = "round";
+    for (let i = 0; i < TREE_BRANCHES.length; i++) {
+      const b = TREE_BRANCHES[i];
+      const bp = easeOutCubic(clamp01((p - b.startFrac) / Math.max(0.05, b.endFrac - b.startFrac)));
+      if (bp <= 0) continue;
+
+      // Sample quadratic curve up to bp
+      const steps = 10;
+      const sx = sway * (b.depth / 5);
+      ctx.beginPath();
+      ctx.moveTo(b.x0, b.y0);
+      for (let s = 1; s <= steps; s++) {
+        const u = (s / steps) * bp;
+        const inv = 1 - u;
+        const qx = inv * inv * b.x0 + 2 * inv * u * (b.cx + sx * 0.5) + u * u * (b.x1 + sx);
+        const qy = inv * inv * b.y0 + 2 * inv * u * b.cy + u * u * b.y1;
+        ctx.lineTo(qx, qy);
+      }
+
+      // Soft outer gold glow
+      ctx.strokeStyle = `rgba(235, 182, 68, ${(0.18 + 0.14 * (1 - b.depth / 6)).toFixed(3)})`;
+      ctx.lineWidth = b.thickness + 6;
+      ctx.stroke();
+
+      // Crisp inner luminous filament
+      ctx.strokeStyle = b.depth >= 4 ? "rgba(253, 232, 162, 0.78)" : "rgba(232, 176, 62, 0.72)";
+      ctx.lineWidth = b.thickness;
+      ctx.stroke();
+
+      // Blooming golden node at terminal branches
+      if (b.isLeaf && bp > 0.7) {
+        const leafP = clamp01((bp - 0.7) / 0.3);
+        const lx = b.x1 + sx;
+        const ly = b.y1;
+        const lg = ctx.createRadialGradient(lx, ly, 0, lx, ly, 16 * leafP);
+        lg.addColorStop(0, `rgba(255, 244, 198, ${(0.82 * leafP).toFixed(3)})`);
+        lg.addColorStop(1, "rgba(235, 182, 68, 0)");
+        ctx.fillStyle = lg;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 16 * leafP, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    drawGlowingMotes(ctx, t, "248, 214, 128", 58, 100, 1020);
+  }
+
+  function renderThemeCanvas(t, p) {
+    const canvas = document.getElementById("sceneCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 1920, 1080);
+
+    if (activeTheme === "eden_paradise") {
+      renderEdenParadise(ctx, t, p);
+    } else if (activeTheme === "cosmos_stars") {
+      renderCosmosStars(ctx, t, p);
+    } else if (activeTheme === "ancient_desert") {
+      renderAncientDesert(ctx, t, p);
+    } else if (activeTheme === "evolution_tree") {
+      renderEvolutionTree(ctx, t, p);
+    } else {
+      renderSacredTemple(ctx, t, p);
+    }
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const rawTheme = String(data.theme || "").trim();
+    activeTheme = VALID_THEMES.has(rawTheme) ? rawTheme : "sacred_temple";
+
+    const eraRow = document.getElementById("eraRow");
+    const eraEl = document.getElementById("eraLabel");
+    const eraText = String(data.eraLabel !== undefined ? data.eraLabel : DEFAULT_DATA.eraLabel).trim();
+    if (eraText) {
+      eraRow.classList.remove("is-empty");
+      eraEl.textContent = eraText;
+    } else {
+      eraRow.classList.add("is-empty");
+      eraEl.textContent = "";
+    }
+
+    // Build word-by-word kinetic headline
+    const headlineEl = document.getElementById("headlineEl");
+    headlineEl.innerHTML = "";
+    headlineWords = [];
+    const headlineStr = String(data.headline || data.title || DEFAULT_DATA.headline).trim();
+    if (headlineStr.length > 52) {
+      headlineEl.style.fontSize = "58px";
+    } else if (headlineStr.length > 36) {
+      headlineEl.style.fontSize = "66px";
+    } else {
+      headlineEl.style.fontSize = "76px";
+    }
+
+    const words = headlineStr.split(/\s+/).filter(Boolean);
+    words.forEach((w, idx) => {
+      const span = document.createElement("span");
+      span.className = "hw";
+      span.textContent = w;
+      headlineEl.appendChild(span);
+      headlineWords.push(span);
+      if (idx < words.length - 1) {
+        headlineEl.appendChild(document.createTextNode(" "));
+      }
+    });
+
+    // Subtext
+    const subEl = document.getElementById("subtextEl");
+    const subStr = String(data.subtext !== undefined ? data.subtext : DEFAULT_DATA.subtext).trim();
+    if (subStr) {
+      subEl.classList.remove("is-empty");
+      subEl.textContent = subStr;
+      subEl.style.fontSize = subStr.length > 140 ? "27px" : "31px";
+    } else {
+      subEl.classList.add("is-empty");
+      subEl.textContent = "";
+    }
+
+    // Keyword badges
+    const kwRow = document.getElementById("keywordsRow");
+    kwRow.innerHTML = "";
+    keywordEls = [];
+    const rawKws = Array.isArray(data.keywords)
+      ? data.keywords.map(k => String(k || "").trim()).filter(Boolean).slice(0, 5)
+      : [];
+    if (rawKws.length > 0) {
+      kwRow.classList.remove("is-empty");
+      rawKws.forEach((kw) => {
+        const badge = document.createElement("span");
+        badge.className = "kw-badge";
+        const dot = document.createElement("span");
+        dot.className = "kw-dot";
+        const txt = document.createElement("span");
+        txt.textContent = kw;
+        badge.appendChild(dot);
+        badge.appendChild(txt);
+        kwRow.appendChild(badge);
+        keywordEls.push(badge);
+      });
+    } else {
+      kwRow.classList.add("is-empty");
+    }
+
+    setTime(0, 5);
+  }
+
+  function setTime(t, duration) {
+    const dur = Math.max(0.5, Number(duration) || 5.0);
+    const p = clamp01(t / dur);
+
+    // 1. Render deterministic theme artwork & atmospheric lighting
+    renderThemeCanvas(t, p);
+
+    // 2. Subtle slow cinema scale drift on typography container
+    const contentLayer = document.getElementById("contentLayer");
+    const camScale = 0.975 + 0.042 * p;
+    contentLayer.style.transform = `scale(${camScale.toFixed(5)})`;
+
+    // 3. Eyebrow eraLabel reveal (0% -> 14%)
+    const eraRow = document.getElementById("eraRow");
+    if (!eraRow.classList.contains("is-empty")) {
+      const eraP = easeOutCubic(clamp01((t - 0.06) / Math.min(0.55, dur * 0.15)));
+      eraRow.style.opacity = eraP.toFixed(4);
+      eraRow.style.transform = `translate3d(0, ${((1 - eraP) * 14).toFixed(2)}px, 0)`;
+    }
+
+    // 4. Word-by-word kinetic headline entrance (6% -> 40%)
+    const wCount = headlineWords.length;
+    const hwStart = Math.min(0.18, dur * 0.06);
+    const hwEnd = Math.max(hwStart + 0.45, dur * 0.40);
+    const hwSpan = hwEnd - hwStart;
+    const wordDur = Math.max(0.28, Math.min(0.55, (hwSpan / Math.max(1, wCount)) * 1.9));
+
+    for (let i = 0; i < wCount; i++) {
+      const frac = wCount > 1 ? i / (wCount - 1) : 0;
+      const start = hwStart + frac * Math.max(0.05, hwSpan - wordDur * 0.45);
+      const wp = easeOutCubic(clamp01((t - start) / wordDur));
+      const el = headlineWords[i];
+      const dy = (1 - wp) * 22;
+      const blur = (1 - wp) * 3.2;
+      el.style.opacity = wp.toFixed(4);
+      el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
+      el.style.filter = blur > 0.08 ? `blur(${blur.toFixed(2)}px)` : "none";
+    }
+
+    // 5. Golden center divider expansion (24% -> 46%)
+    const divP = easeInOutCubic(clamp01((t - dur * 0.24) / Math.max(0.32, dur * 0.20)));
+    document.getElementById("dividerEl").style.transform = `scaleX(${divP.toFixed(4)})`;
+
+    // 6. Full-sentence subtext glide-in (32% -> 54%)
+    const subEl = document.getElementById("subtextEl");
+    if (!subEl.classList.contains("is-empty")) {
+      const subP = easeOutCubic(clamp01((t - dur * 0.32) / Math.max(0.45, dur * 0.22)));
+      subEl.style.opacity = subP.toFixed(4);
+      subEl.style.transform = `translate3d(0, ${((1 - subP) * 18).toFixed(2)}px, 0)`;
+    }
+
+    // 7. Sequential keyword badges reveal (46% -> 76%)
+    const kCount = keywordEls.length;
+    if (kCount > 0) {
+      const kStartWin = dur * 0.46;
+      const kEndWin = dur * 0.76;
+      const kSpan = Math.max(0.35, kEndWin - kStartWin);
+      const badgeDur = Math.max(0.28, Math.min(0.55, kSpan * 0.55));
+      for (let i = 0; i < kCount; i++) {
+        const frac = kCount > 1 ? i / (kCount - 1) : 0;
+        const bStart = kStartWin + frac * Math.max(0.05, kSpan - badgeDur * 0.45);
+        const bp = easeOutCubic(clamp01((t - bStart) / badgeDur));
+        const el = keywordEls[i];
+        el.style.opacity = bp.toFixed(4);
+        el.style.transform = `translate3d(0, ${((1 - bp) * 16).toFixed(2)}px, 0) scale(${(0.94 + 0.06 * bp).toFixed(4)})`;
+      }
+    }
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>
