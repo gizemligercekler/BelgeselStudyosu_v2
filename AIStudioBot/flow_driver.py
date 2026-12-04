@@ -16,6 +16,7 @@ class GoogleFlowDriver:
 
     FLOW_URL = "https://labs.google/fx/tools/flow"
     TAM_EKRAN_VIDEO_EKI = "full-frame 16:9 cinematic motion"
+    MIN_URETIM_SN = 12.0
 
     MODEL_DESENLERI = {
         "omni": re.compile(r"Omni\s*Flash|Omni\s*1\.2|\bOmni\b", re.I),
@@ -60,6 +61,8 @@ class GoogleFlowDriver:
         self.pw: Optional[Playwright] = None
         self.browser: Optional[Browser] = None
         self.page: Optional[Page] = None
+        self._gorulen_tum_video_urlleri: Set[str] = set()
+        self._son_bulunan_video_url: Optional[str] = None
         self._son_video_src: Optional[str] = None
         self.son_video_suresi: Optional[float] = None
 
@@ -626,17 +629,27 @@ class GoogleFlowDriver:
         except Exception:
             return None
 
-    def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 240) -> Tuple[str, str]:
+    def prompt_gonder_ve_bekle(
+        self,
+        prompt: str,
+        zaman_asimi_sn: int = 240,
+        min_uretim_sn: float = MIN_URETIM_SN,
+    ) -> Tuple[str, str]:
         """
         Donus: (durum, mesaj)
         durum -> "BASARILI" | "KOTA_DOLDU" | "HATA"
         """
         assert self.page is not None
+        self._son_bulunan_video_url = None
         self._son_video_src = None
         self.son_video_suresi = None
 
         hazir_prompt = self._promptu_hazirla(prompt)
-        onceki_srcler = self._mevcut_video_bilgilerini_al()
+
+        # Oturum boyunca gorulen tum video URL'lerini ve DOM'daki mevcut videolari birlestir
+        dom_mevcut = self._mevcut_video_bilgilerini_al()
+        self._gorulen_tum_video_urlleri.update(dom_mevcut)
+        mevcut_srcler: Set[str] = set(self._gorulen_tum_video_urlleri)
 
         # Acik kalmis herhangi bir ayar menusu / cdk-overlay-backdrop varsa tiklamadan once kesinlikle kapat
         self._overlay_kapat()
@@ -665,7 +678,7 @@ class GoogleFlowDriver:
                 if uret_btn is not None:
                     uret_btn.click()
                     time.sleep(0.9)
-                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, onceki_srcler):
+                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, mevcut_srcler):
                         otomatik_gonderildi = True
 
                 # 2. Yedek: ProseMirror kutusu icinden Enter tusu
@@ -675,14 +688,14 @@ class GoogleFlowDriver:
                     time.sleep(0.15)
                     self.page.keyboard.press("Enter")
                     time.sleep(0.9)
-                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, onceki_srcler):
+                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, mevcut_srcler):
                         otomatik_gonderildi = True
 
                 # 3. Son yedek: Control+Enter
                 if not otomatik_gonderildi:
                     self.page.keyboard.press("Control+Enter")
                     time.sleep(0.8)
-                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, onceki_srcler):
+                    if self._gonderim_dogrulandi_mi(kutu, hazir_prompt, mevcut_srcler):
                         otomatik_gonderildi = True
 
                 if not otomatik_gonderildi:
@@ -701,6 +714,7 @@ class GoogleFlowDriver:
             print(hazir_prompt, flush=True)
             print("=" * 72 + "\n", flush=True)
 
+        guvenli_min_sn = max(0.0, float(min_uretim_sn))
         baslangic = time.time()
         while time.time() - baslangic < zaman_asimi_sn:
             time.sleep(2.0)
@@ -709,12 +723,32 @@ class GoogleFlowDriver:
             if kota_mesaji:
                 return "KOTA_DOLDU", f"Google Flow kredi / kota uyarisi: {kota_mesaji}"
 
-            yeni_video = self._yeni_video_bul(onceki_srcler)
+            gecen = time.time() - baslangic
+            if gecen < guvenli_min_sn:
+                # Ilk 12 sn icinde DOM'a dusen her video onceki sahnenin gecikmis / x2 / lazy-load sonucudur; yut!
+                anlik_srcler = self._mevcut_video_bilgilerini_al()
+                yeni_eski = anlik_srcler - mevcut_srcler
+                if yeni_eski:
+                    mevcut_srcler.update(yeni_eski)
+                    self._gorulen_tum_video_urlleri.update(yeni_eski)
+                continue
+
+            yeni_video = self._yeni_video_bul(mevcut_srcler)
             if yeni_video:
-                # Videonun metadata/tam yuklenmesi icin kisa bekleme
-                time.sleep(1.5)
-                guncel = self._yeni_video_bul(onceki_srcler) or yeni_video
-                self._son_video_src = str(guncel.get("src") or "")
+                # Yeni videonun stabilize olmasi ve varsa uretim gostergesinin tamamlanmasi icin 2 sn bekle
+                time.sleep(2.0)
+                if self._uretim_gostergesi_basladi_mi():
+                    # Hala aktif uretim gostergesi varsa kisa ek bekleme (en fazla 4 sn)
+                    for _ in range(2):
+                        time.sleep(2.0)
+                        if not self._uretim_gostergesi_basladi_mi():
+                            break
+                guncel = self._yeni_video_bul(mevcut_srcler) or yeni_video
+                yakalanan_url = str(guncel.get("src") or yeni_video.get("src") or "").strip()
+                if not yakalanan_url or yakalanan_url in mevcut_srcler:
+                    continue
+                self._son_bulunan_video_url = yakalanan_url
+                self._son_video_src = yakalanan_url
                 dur_val = float(guncel.get("duration") or 0.0)
                 if dur_val > 0:
                     self.son_video_suresi = dur_val
@@ -722,7 +756,7 @@ class GoogleFlowDriver:
                 h = int(guncel.get("height") or 0)
                 boyut_str = f"{w}x{h}" if (w > 0 and h > 0) else "hazir"
                 sure_str = f", {dur_val:.1f}s" if dur_val > 0 else ""
-                return "BASARILI", f"Google Flow videosu olustu ({boyut_str}{sure_str})"
+                return "BASARILI", f"Google Flow videosu olustu ({boyut_str}{sure_str}, {gecen:.0f}s)"
 
         return "HATA", f"{zaman_asimi_sn} saniye icinde Google Flow videosu olusmadi."
 
@@ -811,9 +845,23 @@ class GoogleFlowDriver:
         webm_imza = ham_bayt[:4] == b"\x1a\x45\xdf\xa3"
         return ct.startswith("video/") or mp4_imza or webm_imza
 
+    def _video_url_kaydedildi_olarak_isaretle(self, video_url: Optional[str]) -> None:
+        """Indirilen URL'yi ve DOM'daki mevcut eszamanli varyasyonlari gorulen kumesine isler."""
+        if video_url:
+            self._gorulen_tum_video_urlleri.add(video_url)
+        try:
+            if self.page is not None:
+                self._gorulen_tum_video_urlleri.update(self._mevcut_video_bilgilerini_al())
+        except Exception:
+            pass
+        self._son_bulunan_video_url = None
+        self._son_video_src = None
+
     def son_videoyu_kaydet(self, hedef_taban_yolu: Path) -> Tuple[Path, Optional[str]]:
         """
         Olusturulan son videoyu 3 katmanli CORS-suz stratejiyle .mp4 olarak kaydeder:
+          - 1. oncelik olarak her zaman prompt_gonder_ve_bekle() tarafindan yakalanan
+            `self._son_bulunan_video_url` adresini kullanir (DOM'dan rastgele eski video secmez).
           1. Yontem (En hizli & CORS-suz): http/https URL ise Playwright context.request.get
              (gerekirse Referer: https://labs.google/ basligiyla tekrar dener).
           2. Yontem: Video uzerine hover + Download butonu (expect_download 45sn).
@@ -824,9 +872,14 @@ class GoogleFlowDriver:
         hedef_taban_yolu.parent.mkdir(parents=True, exist_ok=True)
         kayit_yolu = hedef_taban_yolu.with_suffix(".mp4")
 
-        video_url, dom_dur = self._son_video_url_al()
-        if dom_dur > 0:
-            self.son_video_suresi = dom_dur
+        # 1. ONCELIK: Yakalanan kesin URL'yi kullan (DOM'daki rastgele son eski videoya kayma!)
+        if self._son_bulunan_video_url:
+            video_url: Optional[str] = self._son_bulunan_video_url
+            self._son_video_src = video_url
+        else:
+            video_url, dom_dur = self._son_video_url_al()
+            if dom_dur > 0:
+                self.son_video_suresi = dom_dur
 
         # 1. YONTEM (En Hizli & CORS-suz): Playwright APIRequestContext (oturum cerezleriyle, CORS muaf)
         if video_url and (video_url.startswith("http://") or video_url.startswith("https://")):
@@ -848,6 +901,7 @@ class GoogleFlowDriver:
                         if self._gecerli_video_baytlari_mi(ham_bayt, ct):
                             kayit_yolu.write_bytes(ham_bayt)
                             boyut_mb = len(ham_bayt) / (1024 * 1024)
+                            self._video_url_kaydedildi_olarak_isaretle(video_url)
                             return kayit_yolu, f"CORS-suz APIRequestContext ({etiket}, {boyut_mb:.2f} MB)"
                         self._uyar(
                             f"context.request.get ({etiket}) gecersiz video yaniti dondu "
@@ -901,6 +955,7 @@ class GoogleFlowDriver:
                     download.save_as(str(kayit_yolu))
                     if kayit_yolu.exists() and kayit_yolu.stat().st_size > 50_000:
                         boyut_mb = kayit_yolu.stat().st_size / (1024 * 1024)
+                        self._video_url_kaydedildi_olarak_isaretle(video_url)
                         return kayit_yolu, f"Flow Download butonu ({boyut_mb:.2f} MB)"
                 except Exception as e:
                     self._uyar(f"Flow Download butonu ile indirme basarisiz: {e}")
@@ -937,6 +992,7 @@ class GoogleFlowDriver:
                 if self._gecerli_video_baytlari_mi(ham_bayt, str(veri.get("mime") or "")):
                     kayit_yolu.write_bytes(ham_bayt)
                     boyut_mb = len(ham_bayt) / (1024 * 1024)
+                    self._video_url_kaydedildi_olarak_isaretle(video_url)
                     return kayit_yolu, f"Blob video kaydi ({boyut_mb:.2f} MB)"
 
         raise RuntimeError(

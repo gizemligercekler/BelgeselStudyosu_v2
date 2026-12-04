@@ -16,6 +16,9 @@ GECERLI_UZANTILAR = {
     "ai_video": {".mp4", ".mov", ".webm", ".mkv"},
 }
 
+# 10 KB altindaki bozuk / bos dosyalari hazir sayma
+MIN_GECERLI_MEDYA_BAYT = 10_000
+
 
 def timeline_yukle(timeline_yolu: Path) -> Dict[str, Any]:
     """
@@ -79,7 +82,7 @@ def _aday_dosyayi_coz(project_dir: Path, yol_degeri: str, hedef_klasor: str) -> 
 
     for aday in adaylar:
         try:
-            if aday.is_file() and aday.stat().st_size > 0:
+            if aday.is_file() and aday.stat().st_size > MIN_GECERLI_MEDYA_BAYT:
                 return aday
         except OSError:
             continue
@@ -93,11 +96,11 @@ def sahne_medyasi_hazir_mi(
     sadece_ready_durumu: bool = False,
 ) -> Optional[Path]:
     """
-    Sahnenin diskte hazir bir medya dosyasina sahip olup olmadigini kontrol eder.
+    Sahnenin diskte hazir bir medya dosyasina (>10 KB) sahip olup olmadigini kontrol eder.
     Dosya varsa Path doner, yoksa None doner.
 
     sadece_ready_durumu=True verilirse yalnizca status == "ready" olan sahneler
-    hazir kabul edilir (resume kontrolu icin).
+    hazir kabul edilir.
     """
     if sadece_ready_durumu and str(sahne.get("status") or "").strip().lower() != "ready":
         return None
@@ -129,19 +132,27 @@ def sahne_medyasi_hazir_mi(
             if not izinli_uzantilar or bulunan.suffix.lower() in izinli_uzantilar:
                 return bulunan
 
-    # 2. Hedef klasorde sahne sira onekiyle (ornek: 04_*) mevcut dosya taramasi
+    # 2. Hedef klasorde sahne sira onekiyle (ornek: 02_*, 002_*) mevcut >10 KB dosya taramasi
     if hedef_klasor:
         klasor = proje_koku / hedef_klasor
         order_num = sahne.get("orderNumber") or sahne.get("index")
         if order_num is not None and klasor.is_dir():
             try:
-                onek = str(int(order_num)).zfill(max(2, hane))
+                num_int = int(order_num)
+                onekler = {
+                    str(num_int).zfill(max(2, hane)),
+                    f"{num_int:02d}",
+                }
                 for dosya in sorted(klasor.iterdir()):
                     if not dosya.is_file():
                         continue
                     if izinli_uzantilar and dosya.suffix.lower() not in izinli_uzantilar:
                         continue
-                    if (dosya.name.startswith(f"{onek}_") or dosya.stem == onek) and dosya.stat().st_size > 0:
+                    ad_eslesti = any(
+                        dosya.name.startswith(f"{onek}_") or dosya.stem == onek
+                        for onek in onekler
+                    )
+                    if ad_eslesti and dosya.stat().st_size > MIN_GECERLI_MEDYA_BAYT:
                         return dosya
             except (ValueError, OSError):
                 pass
@@ -233,7 +244,8 @@ def timeline_sahnelerini_getir(
                 "videoClips": sc.get("videoClips") if isinstance(sc.get("videoClips"), list) else [],
                 "seedImagePath": sc.get("seedImagePath"),
                 "mevcut_dosya": mevcut_dosya,
-                "hazir": status == "ready" and mevcut_dosya is not None,
+                "hazir": mevcut_dosya is not None,
+                "timeline_senkron_gerekli": mevcut_dosya is not None and status != "ready",
             }
         )
 
