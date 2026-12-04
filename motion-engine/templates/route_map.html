@@ -2,14 +2,14 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Route Map — BelgeselStudyosu v2</title>
+<title>Route Map v2 — BelgeselStudyosu v2</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #070C15;
+    background: #060B14;
     color: #F1F5F9;
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
@@ -21,7 +21,17 @@
     height: 1080px;
     overflow: hidden;
     background:
-      radial-gradient(ellipse 78% 72% at 52% 52%, #131F32 0%, #0A111D 58%, #050910 100%);
+      radial-gradient(ellipse 84% 78% at 52% 52%, #111F33 0%, #09111E 56%, #050911 100%);
+  }
+
+  /* Camera wrapper holding BOTH SVG terrain/route AND crisp HTML stop labels in 1:1 lockstep */
+  .map-camera {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    transform-origin: 960px 540px;
+    will-change: transform;
   }
 
   #mapSvg {
@@ -30,22 +40,75 @@
     width: 1920px;
     height: 1080px;
     display: block;
-    will-change: transform;
+  }
+
+  /* HTML overlay for never-truncated, cleanly wrapped stop label cards */
+  #stopsOverlay {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    pointer-events: none;
+    z-index: 12;
+  }
+
+  .stop-label-anchor {
+    position: absolute;
+    left: 0;
+    top: 0;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .stop-card {
+    position: relative;
+    width: max-content;
+    max-width: 310px;
+    min-width: 120px;
+    padding: 10px 18px 11px 18px;
+    border-radius: 7px;
+    background: rgba(7, 12, 22, 0.92);
+    border: 1.5px solid rgba(226, 170, 59, 0.62);
+    box-shadow:
+      0 14px 36px rgba(0, 0, 0, 0.68),
+      0 0 18px rgba(217, 155, 38, 0.14);
+    text-align: center;
+  }
+
+  .stop-name {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.24;
+    color: #F8FAFC;
+    white-space: normal;
+    overflow-wrap: break-word;
+    word-break: normal;
+  }
+
+  .stop-year {
+    margin-top: 4px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #EBB649;
+    white-space: normal;
   }
 
   .grain {
     position: absolute;
     inset: 0;
-    opacity: 0.06;
+    opacity: 0.055;
     pointer-events: none;
     mix-blend-mode: overlay;
-    z-index: 15;
+    z-index: 16;
   }
 
   .vignette {
     position: absolute;
     inset: 0;
-    background: radial-gradient(ellipse 80% 76% at 50% 50%, transparent 44%, rgba(2, 5, 10, 0.84) 100%);
+    background: radial-gradient(ellipse 82% 76% at 50% 50%, transparent 46%, rgba(2, 5, 11, 0.84) 100%);
     pointer-events: none;
     z-index: 20;
   }
@@ -53,8 +116,8 @@
   /* Decorative outer cartographic border */
   .map-frame {
     position: absolute;
-    inset: 34px;
-    border: 1px solid rgba(217, 155, 38, 0.28);
+    inset: 30px;
+    border: 1px solid rgba(217, 155, 38, 0.30);
     pointer-events: none;
     z-index: 18;
   }
@@ -62,87 +125,91 @@
     content: "";
     position: absolute;
     inset: 6px;
-    border: 1px solid rgba(217, 155, 38, 0.12);
+    border: 1px solid rgba(217, 155, 38, 0.13);
   }
 
   /* Top-Left Documentary Title Cartouche */
   .cartouche {
     position: absolute;
-    top: 66px;
-    left: 72px;
+    top: 60px;
+    left: 66px;
     max-width: 680px;
-    padding: 22px 30px 24px 30px;
-    border-radius: 6px;
-    border: 1px solid rgba(217, 155, 38, 0.38);
-    border-left: 5px solid #D99B26;
-    background: rgba(8, 13, 23, 0.86);
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62);
-    z-index: 22;
+    padding: 20px 28px 22px 28px;
+    border-radius: 7px;
+    border: 1px solid rgba(217, 155, 38, 0.40);
+    border-left: 5px solid #E2AA3B;
+    background: rgba(7, 12, 22, 0.88);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    z-index: 24;
   }
 
   .region-label {
     font-family: Consolas, "Courier New", monospace;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 700;
     letter-spacing: 0.22em;
     text-transform: uppercase;
-    color: #E3AA3B;
-    margin-bottom: 8px;
+    color: #E7B247;
+    margin-bottom: 7px;
   }
 
   .map-title {
     font-family: Georgia, "Times New Roman", serif;
-    font-size: 38px;
+    font-size: 36px;
     font-weight: 600;
-    line-height: 1.18;
+    line-height: 1.2;
     color: #F8FAFC;
+    white-space: normal;
   }
 
   /* Bottom-Left Scale Bar */
   .scale-bar {
     position: absolute;
-    bottom: 66px;
-    left: 72px;
-    z-index: 22;
+    bottom: 60px;
+    left: 66px;
+    z-index: 24;
     display: flex;
     flex-direction: column;
     gap: 8px;
     padding: 12px 18px;
-    border-radius: 5px;
-    border: 1px solid rgba(217, 155, 38, 0.22);
-    background: rgba(8, 13, 23, 0.78);
+    border-radius: 6px;
+    border: 1px solid rgba(217, 155, 38, 0.25);
+    background: rgba(7, 12, 22, 0.82);
   }
   .scale-meta {
     font-family: Consolas, "Courier New", monospace;
     font-size: 13px;
     letter-spacing: 0.16em;
-    color: rgba(226, 232, 240, 0.7);
+    color: rgba(226, 232, 240, 0.78);
   }
   .scale-segments {
     display: flex;
-    width: 190px;
+    width: 196px;
     height: 7px;
-    border: 1px solid rgba(217, 155, 38, 0.55);
+    border: 1px solid rgba(217, 155, 38, 0.58);
   }
   .scale-segments span { flex: 1; }
-  .scale-segments span:nth-child(odd) { background: rgba(217, 155, 38, 0.75); }
+  .scale-segments span:nth-child(odd) { background: rgba(226, 170, 59, 0.8); }
   .scale-segments span:nth-child(even) { background: transparent; }
 
-  /* Bottom-Right Compass Rose */
+  /* Bottom-Right Elegant Compass Rose */
   .compass-box {
     position: absolute;
-    bottom: 62px;
-    right: 70px;
-    width: 146px;
-    height: 146px;
-    z-index: 22;
-    opacity: 0.88;
+    bottom: 54px;
+    right: 64px;
+    width: 152px;
+    height: 152px;
+    z-index: 24;
+    opacity: 0.92;
   }
 </style>
 </head>
 <body>
   <div class="stage">
-    <svg id="mapSvg" viewBox="0 0 1920 1080" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="mapCamera" class="map-camera">
+      <svg id="mapSvg" viewBox="0 0 1920 1080" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div id="stopsOverlay"></div>
+    </div>
 
     <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
       <filter id="g"><feTurbulence type="fractalNoise" baseFrequency="0.65" numOctaves="3" /><feColorMatrix type="saturate" values="0" /></filter>
@@ -162,17 +229,24 @@
     </div>
 
     <svg class="compass-box" viewBox="0 0 160 160" xmlns="http://www.w3.org/2000/svg">
-      <circle cx="80" cy="80" r="66" fill="rgba(8, 13, 23, 0.72)" stroke="rgba(217, 155, 38, 0.42)" stroke-width="1.5" />
-      <circle cx="80" cy="80" r="56" fill="none" stroke="rgba(217, 155, 38, 0.22)" stroke-width="1" stroke-dasharray="3 5" />
-      <polygon points="80,22 88,72 80,80 72,72" fill="#E8B13C" />
-      <polygon points="80,138 88,88 80,80 72,88" fill="rgba(217, 155, 38, 0.38)" />
-      <polygon points="138,80 88,88 80,80 88,72" fill="rgba(217, 155, 38, 0.52)" />
-      <polygon points="22,80 72,88 80,80 72,72" fill="rgba(217, 155, 38, 0.52)" />
-      <circle cx="80" cy="80" r="5" fill="#FFF4CC" />
-      <text x="80" y="16" fill="#FCE08B" font-family="Georgia, serif" font-size="14" font-weight="700" text-anchor="middle">K</text>
-      <text x="80" y="156" fill="rgba(226,232,240,0.6)" font-family="Georgia, serif" font-size="12" text-anchor="middle">G</text>
-      <text x="150" y="84" fill="rgba(226,232,240,0.6)" font-family="Georgia, serif" font-size="12" text-anchor="middle">D</text>
-      <text x="10" y="84" fill="rgba(226,232,240,0.6)" font-family="Georgia, serif" font-size="12" text-anchor="middle">B</text>
+      <circle cx="80" cy="80" r="68" fill="rgba(7, 12, 22, 0.78)" stroke="rgba(217, 155, 38, 0.45)" stroke-width="1.4" />
+      <circle cx="80" cy="80" r="59" fill="none" stroke="rgba(217, 155, 38, 0.24)" stroke-width="1" stroke-dasharray="2 5" />
+      <circle cx="80" cy="80" r="46" fill="none" stroke="rgba(217, 155, 38, 0.16)" stroke-width="1" />
+      <!-- Intercardinal subtle rays -->
+      <polygon points="118,42 86,74 80,80 74,74" fill="rgba(217, 155, 38, 0.28)" />
+      <polygon points="42,42 74,74 80,80 74,86" fill="rgba(217, 155, 38, 0.22)" />
+      <polygon points="118,118 86,86 80,80 86,74" fill="rgba(217, 155, 38, 0.22)" />
+      <polygon points="42,118 74,86 80,80 86,86" fill="rgba(217, 155, 38, 0.28)" />
+      <!-- Cardinal points -->
+      <polygon points="80,20 88,71 80,80 72,71" fill="#F0BE4C" />
+      <polygon points="80,140 88,89 80,80 72,89" fill="rgba(217, 155, 38, 0.36)" />
+      <polygon points="140,80 89,88 80,80 89,72" fill="rgba(217, 155, 38, 0.56)" />
+      <polygon points="20,80 71,88 80,80 71,72" fill="rgba(217, 155, 38, 0.56)" />
+      <circle cx="80" cy="80" r="5.5" fill="#FFF6D6" stroke="#D99B26" stroke-width="1.5" />
+      <text x="80" y="15" fill="#FCE08B" font-family="Georgia, serif" font-size="14" font-weight="700" text-anchor="middle">K</text>
+      <text x="80" y="156" fill="rgba(226,232,240,0.62)" font-family="Georgia, serif" font-size="12" text-anchor="middle">G</text>
+      <text x="151" y="84" fill="rgba(226,232,240,0.62)" font-family="Georgia, serif" font-size="12" text-anchor="middle">D</text>
+      <text x="9" y="84" fill="rgba(226,232,240,0.62)" font-family="Georgia, serif" font-size="12" text-anchor="middle">B</text>
     </svg>
 
     <div class="vignette"></div>
@@ -182,13 +256,13 @@
 (function () {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const DEFAULT_DATA = {
-    title: "Antik Akdeniz Ticaret ve Bilgi Rotası",
-    region: "Doğu Akdeniz & Mezopotamya",
+    title: "Yukarı Mezopotamya ve Bereketli Hilal",
+    region: "Anadolu & Mezopotamya",
     stops: [
-      { name: "İskenderiye", year: "M.Ö. 280", x: 24, y: 66 },
-      { name: "Kudüs", year: "M.Ö. 240", x: 46, y: 58 },
-      { name: "Antakya", year: "M.Ö. 190", x: 56, y: 36 },
-      { name: "Babil", year: "M.Ö. 140", x: 78, y: 54 }
+      { name: "Göbeklitepe", year: "M.Ö. 9600", x: 32, y: 42 },
+      { name: "Karahantepe", year: "M.Ö. 9400", x: 46, y: 46 },
+      { name: "Fırat Vadisi", year: "M.Ö. 8500", x: 60, y: 58 },
+      { name: "Eridu & Sümer", year: "M.Ö. 5400", x: 78, y: 68 }
     ]
   };
 
@@ -196,7 +270,9 @@
     routePath: null,
     routeLen: 0,
     leadDot: null,
+    leadHalo: null,
     stopNodes: [],
+    pts: [],
     totalStops: 0
   };
 
@@ -218,68 +294,230 @@
     return el;
   }
 
-  function drawTopographicBackdrop(svg) {
+  function drawRichTopographicMap(svg) {
     const defs = svgEl("defs");
 
-    const routeGlow = svgEl("filter", { id: "routeGlow", x: "-20%", y: "-20%", width: "140%", height: "140%" });
-    routeGlow.appendChild(svgEl("feGaussianBlur", { stdDeviation: "6", result: "blur" }));
+    const routeGlow = svgEl("filter", { id: "routeGlow", x: "-25%", y: "-25%", width: "150%", height: "150%" });
+    routeGlow.appendChild(svgEl("feGaussianBlur", { stdDeviation: "6.5", result: "blur" }));
     const merge = svgEl("feMerge");
     merge.appendChild(svgEl("feMergeNode", { in: "blur" }));
     merge.appendChild(svgEl("feMergeNode", { in: "SourceGraphic" }));
     routeGlow.appendChild(merge);
     defs.appendChild(routeGlow);
 
-    const landGrad = svgEl("linearGradient", { id: "landGrad", x1: "0%", y1: "0%", x2: "100%", y2: "100%" });
-    landGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#1A2538", "stop-opacity": "0.65" }));
-    landGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#101827", "stop-opacity": "0.85" }));
-    defs.appendChild(landGrad);
+    const riverGlow = svgEl("filter", { id: "riverGlow", x: "-10%", y: "-10%", width: "120%", height: "120%" });
+    riverGlow.appendChild(svgEl("feGaussianBlur", { stdDeviation: "3.2", result: "rblur" }));
+    const rmerge = svgEl("feMerge");
+    rmerge.appendChild(svgEl("feMergeNode", { in: "rblur" }));
+    rmerge.appendChild(svgEl("feMergeNode", { in: "SourceGraphic" }));
+    riverGlow.appendChild(rmerge);
+    defs.appendChild(riverGlow);
+
+    const seaGrad = svgEl("radialGradient", { id: "seaGrad", cx: "28%", cy: "72%", r: "78%" });
+    seaGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#0F243B", "stop-opacity": "0.9" }));
+    seaGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#070E1A", "stop-opacity": "0.95" }));
+    defs.appendChild(seaGrad);
+
+    const landBase = svgEl("linearGradient", { id: "landBase", x1: "0%", y1: "0%", x2: "100%", y2: "100%" });
+    landBase.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#1E2A3C", "stop-opacity": "0.92" }));
+    landBase.appendChild(svgEl("stop", { offset: "55%", "stop-color": "#17202E", "stop-opacity": "0.94" }));
+    landBase.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#111824", "stop-opacity": "0.96" }));
+    defs.appendChild(landBase);
+
+    const plateauGrad = svgEl("radialGradient", { id: "plateauGrad", cx: "52%", cy: "42%", r: "52%" });
+    plateauGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#2E3542", "stop-opacity": "0.62" }));
+    plateauGrad.appendChild(svgEl("stop", { offset: "65%", "stop-color": "#1D2634", "stop-opacity": "0.42" }));
+    plateauGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#131C2A", "stop-opacity": "0" }));
+    defs.appendChild(plateauGrad);
+
+    const highlandGrad = svgEl("radialGradient", { id: "highlandGrad", cx: "46%", cy: "36%", r: "40%" });
+    highlandGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#3C3830", "stop-opacity": "0.48" }));
+    highlandGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#1F2633", "stop-opacity": "0" }));
+    defs.appendChild(highlandGrad);
 
     svg.appendChild(defs);
 
-    // Stylized antique topographic landmass contours (100% offline vector cartography)
-    const topoPaths = [
-      "M -60 220 C 180 120, 420 260, 680 180 C 980 90, 1290 150, 1580 90 C 1760 50, 1890 130, 1980 210 L 1980 980 C 1720 940, 1480 860, 1210 920 C 920 980, 620 840, 310 910 C 120 950, 10 890, -60 820 Z",
-      "M 140 310 C 340 240, 560 320, 810 260 C 1070 200, 1340 240, 1620 220 C 1760 210, 1840 360, 1790 540 C 1730 740, 1480 790, 1180 780 C 890 770, 640 830, 380 760 C 170 700, 70 460, 140 310 Z",
-      "M 320 390 C 510 340, 720 400, 960 350 C 1180 305, 1420 350, 1560 440 C 1660 505, 1590 650, 1410 690 C 1160 740, 820 680, 560 710 C 350 735, 220 510, 320 390 Z",
-      "M 520 460 C 710 420, 940 465, 1140 430 C 1320 400, 1430 500, 1360 580 C 1280 665, 960 630, 710 640 C 520 648, 430 510, 520 460 Z"
-    ];
+    // 1. Deep ocean / coastal water backdrop
+    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: 1920, height: 1080, fill: "url(#seaGrad)" }));
 
-    topoPaths.forEach((d, idx) => {
+    // Subtle bathymetry coastal ripple lines in sea areas
+    const bathyPaths = [
+      "M -40 720 C 160 660, 320 790, 560 860 C 780 925, 1020 980, 1280 940 C 1540 900, 1740 830, 1960 880",
+      "M -40 780 C 190 735, 360 855, 620 920 C 860 980, 1100 1030, 1380 990 C 1620 955, 1790 895, 1960 940",
+      "M -40 160 C 210 110, 440 190, 720 130 C 1020 65, 1320 140, 1620 88 C 1790 58, 1880 110, 1960 155"
+    ];
+    bathyPaths.forEach((d, idx) => {
       svg.appendChild(svgEl("path", {
         d,
-        fill: idx === 0 ? "url(#landGrad)" : "none",
-        stroke: `rgba(217, 155, 38, ${(0.07 + idx * 0.028).toFixed(3)})`,
-        "stroke-width": idx === 0 ? "1.5" : "1.2",
-        "stroke-dasharray": idx === 3 ? "5 7" : ""
+        fill: "none",
+        stroke: `rgba(96, 165, 250, ${(0.075 - idx * 0.015).toFixed(3)})`,
+        "stroke-width": "1.2",
+        "stroke-dasharray": "6 8"
       }));
     });
 
-    // Lat/Lon coordinate graticule grid
+    // 2. Stylized continental landmass with coastal shelf & multi-layer elevation relief
+    const landmassD =
+      "M -60 220 C 110 155, 260 230, 460 195 C 670 158, 860 95, 1110 120 C 1340 142, 1530 85, 1760 118 C 1860 132, 1920 175, 1980 230 " +
+      "L 1980 860 C 1810 815, 1650 865, 1470 895 C 1270 928, 1080 835, 880 875 C 690 912, 530 825, 340 785 C 175 750, 75 680, -60 665 Z";
+
+    // Outer coastal shallow glow
+    svg.appendChild(svgEl("path", {
+      d: landmassD,
+      fill: "none",
+      stroke: "rgba(56, 189, 248, 0.14)",
+      "stroke-width": "16",
+      "stroke-linejoin": "round"
+    }));
+    // Main landmass fill + crisp shoreline
+    svg.appendChild(svgEl("path", {
+      d: landmassD,
+      fill: "url(#landBase)",
+      stroke: "rgba(217, 155, 38, 0.34)",
+      "stroke-width": "1.8"
+    }));
+
+    // Hypsometric elevation plateaus & topographic contour rings
+    const topoLayers = [
+      {
+        d: "M 90 280 C 310 215, 560 275, 830 220 C 1100 165, 1380 215, 1670 205 C 1810 200, 1875 355, 1825 535 C 1765 735, 1510 795, 1210 785 C 905 775, 650 820, 385 745 C 165 682, 35 455, 90 280 Z",
+        fill: "url(#plateauGrad)",
+        stroke: "rgba(217, 155, 38, 0.14)",
+        width: 1.2
+      },
+      {
+        d: "M 235 335 C 445 275, 680 325, 935 275 C 1185 225, 1440 270, 1620 355 C 1720 402, 1705 585, 1545 660 C 1320 765, 955 715, 665 725 C 405 734, 195 570, 235 335 Z",
+        fill: "none",
+        stroke: "rgba(217, 155, 38, 0.16)",
+        width: 1.15
+      },
+      {
+        d: "M 390 385 C 585 330, 810 375, 1045 332 C 1265 292, 1460 355, 1530 465 C 1595 568, 1455 645, 1235 660 C 975 678, 725 635, 515 648 C 345 658, 285 470, 390 385 Z",
+        fill: "url(#highlandGrad)",
+        stroke: "rgba(217, 155, 38, 0.20)",
+        width: 1.15
+      },
+      {
+        d: "M 545 430 C 715 385, 920 420, 1110 388 C 1275 360, 1390 438, 1365 525 C 1335 620, 1075 605, 835 608 C 625 610, 465 500, 545 430 Z",
+        fill: "none",
+        stroke: "rgba(232, 179, 64, 0.22)",
+        width: 1.05,
+        dash: "6 6"
+      },
+      // Secondary eastern highland massif contours
+      {
+        d: "M 1180 230 C 1340 190, 1540 215, 1665 295 C 1745 346, 1725 445, 1590 470 C 1425 500, 1245 425, 1175 345 C 1135 298, 1130 245, 1180 230 Z",
+        fill: "rgba(217, 155, 38, 0.04)",
+        stroke: "rgba(217, 155, 38, 0.16)",
+        width: 1.0
+      },
+      {
+        d: "M 1275 270 C 1395 245, 1525 268, 1595 322 C 1640 358, 1605 415, 1505 425 C 1385 438, 1280 375, 1255 325 C 1242 298, 1250 276, 1275 270 Z",
+        fill: "none",
+        stroke: "rgba(217, 155, 38, 0.18)",
+        width: 0.95
+      },
+      // Western ridge contours
+      {
+        d: "M 225 435 C 335 390, 480 410, 545 480 C 600 540, 535 630, 410 640 C 285 650, 185 570, 185 500 C 185 468, 200 446, 225 435 Z",
+        fill: "rgba(217, 155, 38, 0.035)",
+        stroke: "rgba(217, 155, 38, 0.15)",
+        width: 1.0
+      }
+    ];
+
+    topoLayers.forEach((layer) => {
+      svg.appendChild(svgEl("path", {
+        d: layer.d,
+        fill: layer.fill,
+        stroke: layer.stroke,
+        "stroke-width": String(layer.width),
+        "stroke-dasharray": layer.dash || ""
+      }));
+    });
+
+    // 3. Stylized ancient river valleys & tributaries (subtle teal/azure cartographic water veins)
+    const rivers = [
+      {
+        d: "M 740 165 C 785 260, 730 340, 825 435 C 915 525, 1020 570, 1145 660 C 1255 740, 1345 815, 1460 892",
+        width: 3.4,
+        opacity: 0.42
+      },
+      {
+        d: "M 985 155 C 1030 250, 1075 345, 1135 455 C 1190 555, 1275 640, 1365 735 C 1410 785, 1435 835, 1465 892",
+        width: 3.0,
+        opacity: 0.38
+      },
+      {
+        d: "M 420 210 C 445 315, 395 405, 455 510 C 505 595, 470 700, 425 800",
+        width: 2.2,
+        opacity: 0.28
+      },
+      {
+        d: "M 785 330 C 865 348, 925 385, 985 425",
+        width: 1.6,
+        opacity: 0.24
+      }
+    ];
+    rivers.forEach((rv) => {
+      // Soft valley basin tint under each river
+      svg.appendChild(svgEl("path", {
+        d: rv.d,
+        fill: "none",
+        stroke: "rgba(56, 189, 248, 0.09)",
+        "stroke-width": String(rv.width * 5.2),
+        "stroke-linecap": "round"
+      }));
+      // Crisp river channel
+      svg.appendChild(svgEl("path", {
+        d: rv.d,
+        fill: "none",
+        stroke: `rgba(125, 211, 252, ${rv.opacity})`,
+        "stroke-width": String(rv.width),
+        "stroke-linecap": "round",
+        filter: "url(#riverGlow)"
+      }));
+    });
+
+    // 4. Subtle cartographic mountain ridge ticks (hachures)
+    const ridgePoints = [
+      [620, 250], [665, 242], [712, 248], [1280, 282], [1330, 274], [1380, 286],
+      [340, 485], [385, 478], [430, 492], [1480, 360], [1525, 355]
+    ];
+    const hachureG = svgEl("g", { stroke: "rgba(217, 155, 38, 0.20)", "stroke-width": "1.2", fill: "none" });
+    ridgePoints.forEach(([rx, ry]) => {
+      hachureG.appendChild(svgEl("path", {
+        d: `M ${rx - 14} ${ry + 9} L ${rx} ${ry - 7} L ${rx + 14} ${ry + 9}`
+      }));
+    });
+    svg.appendChild(hachureG);
+
+    // 5. Fine lat/lon coordinate graticule grid
     const gridGroup = svgEl("g");
     for (let x = 160; x < 1920; x += 160) {
       gridGroup.appendChild(svgEl("line", {
-        x1: x, y1: 40, x2: x, y2: 1040,
-        stroke: "rgba(148, 163, 184, 0.08)",
+        x1: x, y1: 38, x2: x, y2: 1042,
+        stroke: "rgba(148, 163, 184, 0.085)",
         "stroke-width": "1"
       }));
-      const lonDeg = Math.round(20 + (x / 1920) * 35);
+      const lonDeg = Math.round(24 + (x / 1920) * 32);
       gridGroup.appendChild(svgEl("text", {
-        x: x + 6, y: 56,
-        fill: "rgba(148, 163, 184, 0.32)",
+        x: x + 6, y: 54,
+        fill: "rgba(148, 163, 184, 0.34)",
         "font-family": "Consolas, monospace",
         "font-size": "12"
       }, `${lonDeg}°D`));
     }
     for (let y = 140; y < 1040; y += 140) {
       gridGroup.appendChild(svgEl("line", {
-        x1: 40, y1: y, x2: 1880, y2: y,
-        stroke: "rgba(148, 163, 184, 0.08)",
+        x1: 38, y1: y, x2: 1882, y2: y,
+        stroke: "rgba(148, 163, 184, 0.085)",
         "stroke-width": "1"
       }));
-      const latDeg = Math.round(45 - (y / 1080) * 24);
+      const latDeg = Math.round(44 - (y / 1080) * 20);
       gridGroup.appendChild(svgEl("text", {
-        x: 50, y: y - 6,
-        fill: "rgba(148, 163, 184, 0.32)",
+        x: 48, y: y - 6,
+        fill: "rgba(148, 163, 184, 0.34)",
         "font-family": "Consolas, monospace",
         "font-size": "12"
       }, `${latDeg}°K`));
@@ -288,11 +526,11 @@
   }
 
   function mapCoordToCanvas(x0100, y0100) {
-    // Map [0..100] into a safe central zone avoiding cartouche & compass rose
-    const safeLeft = 220;
-    const safeRight = 1680;
-    const safeTop = 250;
-    const safeBottom = 860;
+    // Safe central cartographic area keeping away from cartouche & compass rose
+    const safeLeft = 240;
+    const safeRight = 1660;
+    const safeTop = 260;
+    const safeBottom = 840;
     const cx = Math.max(0, Math.min(100, Number(x0100) || 50)) / 100;
     const cy = Math.max(0, Math.min(100, Number(y0100) || 50)) / 100;
     return {
@@ -311,19 +549,17 @@
       const p2 = pts[i + 1];
       const p3 = pts[Math.min(pts.length - 1, i + 2)];
 
-      // Catmull-Rom to cubic Bezier with gentle documentary curvature
       const cp1x = p1.x + (p2.x - p0.x) / 6;
       const cp1y = p1.y + (p2.y - p0.y) / 6;
       const cp2x = p2.x - (p3.x - p1.x) / 6;
       const cp2y = p2.y - (p3.y - p1.y) / 6;
 
-      // Slight graceful arc if segment is nearly collinear and only 2 stops exist
       let adj1y = cp1y;
       let adj2y = cp2y;
       if (pts.length === 2) {
         const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-        adj1y -= dist * 0.12;
-        adj2y -= dist * 0.12;
+        adj1y -= dist * 0.13;
+        adj2y -= dist * 0.13;
       }
 
       d += ` C ${cp1x.toFixed(2)} ${adj1y.toFixed(2)}, ${cp2x.toFixed(2)} ${adj2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
@@ -349,8 +585,11 @@
     const stops = cleaned.length >= 2 ? cleaned : DEFAULT_DATA.stops;
 
     const svg = document.getElementById("mapSvg");
+    const overlay = document.getElementById("stopsOverlay");
     svg.innerHTML = "";
-    drawTopographicBackdrop(svg);
+    overlay.innerHTML = "";
+
+    drawRichTopographicMap(svg);
 
     const pts = stops.map(st => {
       const pos = mapCoordToCanvas(st.x, st.y);
@@ -363,16 +602,16 @@
     svg.appendChild(svgEl("path", {
       d: routeD,
       fill: "none",
-      stroke: "rgba(217, 155, 38, 0.22)",
+      stroke: "rgba(217, 155, 38, 0.24)",
       "stroke-width": "3",
-      "stroke-dasharray": "10 10"
+      "stroke-dasharray": "9 10"
     }));
 
     // Main animated glowing golden route path
     const routePath = svgEl("path", {
       d: routeD,
       fill: "none",
-      stroke: "#F0B83E",
+      stroke: "#F4BD44",
       "stroke-width": "5.5",
       "stroke-linecap": "round",
       "stroke-linejoin": "round",
@@ -384,7 +623,6 @@
     routePath.setAttribute("stroke-dasharray", String(routeLen));
     routePath.setAttribute("stroke-dashoffset", String(routeLen));
 
-    // Estimate cumulative arc-length arrival fraction for each stop
     const segDists = [0];
     let totalDist = 0;
     for (let i = 1; i < pts.length; i++) {
@@ -395,103 +633,114 @@
     const stopNodes = [];
     pts.forEach((pt, idx) => {
       const arrivalFrac = totalDist > 0 ? segDists[idx] / totalDist : idx / Math.max(1, pts.length - 1);
+      const placeBelow = pt.y < 380 || (idx % 2 === 1 && pt.y < 740);
 
       const g = svgEl("g");
 
       const ripple1 = svgEl("circle", {
         cx: pt.x, cy: pt.y, r: 10,
-        fill: "none", stroke: "#FCE08B", "stroke-width": "2.5", opacity: 0
+        fill: "none", stroke: "#FCE08B", "stroke-width": "2.6", opacity: 0
       });
       const ripple2 = svgEl("circle", {
         cx: pt.x, cy: pt.y, r: 10,
-        fill: "none", stroke: "#D99B26", "stroke-width": "1.8", opacity: 0
+        fill: "none", stroke: "#E2AA3B", "stroke-width": "1.8", opacity: 0
+      });
+
+      const stemLen = 28;
+      const stem = svgEl("line", {
+        x1: pt.x,
+        y1: placeBelow ? pt.y + 13 : pt.y - 13,
+        x2: pt.x,
+        y2: placeBelow ? pt.y + 13 + stemLen : pt.y - 13 - stemLen,
+        stroke: "rgba(245, 199, 107, 0.65)",
+        "stroke-width": "1.6",
+        opacity: 0
       });
 
       const pinOuter = svgEl("circle", {
         cx: pt.x, cy: pt.y, r: 13,
-        fill: "rgba(217, 155, 38, 0.28)", stroke: "#F5C76B", "stroke-width": "2.5", opacity: 0
+        fill: "rgba(217, 155, 38, 0.30)", stroke: "#F6CB70", "stroke-width": "2.6", opacity: 0
       });
       const pinCore = svgEl("circle", {
-        cx: pt.x, cy: pt.y, r: 6,
-        fill: "#FFF6D6", opacity: 0
+        cx: pt.x, cy: pt.y, r: 6.5,
+        fill: "#FFF8DC", opacity: 0
       });
-
-      // Label pill positioned intelligently above or below pin
-      const placeBelow = pt.y < 360 || (idx % 2 === 1 && pt.y < 760);
-      const labelG = svgEl("g", { opacity: 0 });
-      const titleText = pt.name;
-      const yearText = pt.year;
-      const estW = Math.max(138, Math.max(titleText.length * 14, yearText.length * 12) + 42);
-      const pillH = yearText ? 66 : 44;
-      const boxX = Math.max(70, Math.min(1850 - estW, pt.x - estW / 2));
-      const boxY = placeBelow ? pt.y + 24 : pt.y - 24 - pillH;
-
-      labelG.appendChild(svgEl("line", {
-        x1: pt.x, y1: placeBelow ? pt.y + 13 : pt.y - 13,
-        x2: pt.x, y2: placeBelow ? boxY : boxY + pillH,
-        stroke: "rgba(245, 199, 107, 0.55)", "stroke-width": "1.5"
-      }));
-
-      labelG.appendChild(svgEl("rect", {
-        x: boxX, y: boxY, width: estW, height: pillH, rx: 6,
-        fill: "rgba(8, 13, 23, 0.92)",
-        stroke: "rgba(217, 155, 38, 0.58)",
-        "stroke-width": "1.6"
-      }));
-
-      labelG.appendChild(svgEl("text", {
-        x: boxX + estW / 2,
-        y: boxY + (yearText ? 28 : 29),
-        fill: "#F8FAFC",
-        "font-family": "Georgia, serif",
-        "font-size": "23",
-        "font-weight": "600",
-        "text-anchor": "middle"
-      }, titleText));
-
-      if (yearText) {
-        labelG.appendChild(svgEl("text", {
-          x: boxX + estW / 2,
-          y: boxY + 52,
-          fill: "#E8B13C",
-          "font-family": "Consolas, monospace",
-          "font-size": "16",
-          "font-weight": "700",
-          "text-anchor": "middle"
-        }, yearText));
-      }
 
       g.appendChild(ripple1);
       g.appendChild(ripple2);
+      g.appendChild(stem);
       g.appendChild(pinOuter);
       g.appendChild(pinCore);
-      g.appendChild(labelG);
       svg.appendChild(g);
+
+      // HTML stop card (auto-width, clean multi-line wrap, zero character clipping!)
+      const anchor = document.createElement("div");
+      anchor.className = "stop-label-anchor";
+
+      const card = document.createElement("div");
+      card.className = "stop-card";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "stop-name";
+      nameEl.textContent = pt.name;
+      card.appendChild(nameEl);
+
+      if (pt.year) {
+        const yearEl = document.createElement("div");
+        yearEl.className = "stop-year";
+        yearEl.textContent = pt.year;
+        card.appendChild(yearEl);
+      }
+
+      anchor.appendChild(card);
+      overlay.appendChild(anchor);
+
+      // Measure card width/height after appending so we clamp cleanly inside 1920x1080
+      const rect = card.getBoundingClientRect();
+      const cardW = rect.width || 180;
+      const cardH = rect.height || (pt.year ? 72 : 48);
+      const clampedLeft = Math.max(68, Math.min(1852 - cardW, pt.x - cardW / 2));
+      const baseTop = placeBelow
+        ? pt.y + 13 + stemLen
+        : pt.y - 13 - stemLen - cardH;
+
+      anchor.style.left = `${clampedLeft.toFixed(1)}px`;
+      anchor.style.top = `${Math.max(70, Math.min(1000 - cardH, baseTop)).toFixed(1)}px`;
 
       stopNodes.push({
         arrivalFrac,
+        placeBelow,
         ripple1,
         ripple2,
+        stem,
         pinOuter,
         pinCore,
-        labelG
+        labelAnchor: anchor
       });
     });
 
-    // Leading bright spark traveling along route
+    // Leading bright spark + halo traveling along route
+    const leadHalo = svgEl("circle", {
+      cx: pts[0].x, cy: pts[0].y, r: 18,
+      fill: "rgba(252, 224, 139, 0.25)",
+      opacity: 0
+    });
     const leadDot = svgEl("circle", {
-      cx: pts[0].x, cy: pts[0].y, r: 8,
-      fill: "#FFF9E0",
+      cx: pts[0].x, cy: pts[0].y, r: 7.5,
+      fill: "#FFFCE8",
       filter: "url(#routeGlow)",
       opacity: 0
     });
+    svg.appendChild(leadHalo);
     svg.appendChild(leadDot);
 
     state = {
       routePath,
       routeLen,
       leadDot,
+      leadHalo,
       stopNodes,
+      pts,
       totalStops: stops.length
     };
 
@@ -502,31 +751,43 @@
     const dur = Math.max(0.5, Number(duration) || 5.0);
     const p = clamp01(t / dur);
 
-    // Subtle slow documentary map zoom-in
-    const mapZoom = 1.0 + 0.045 * p;
-    document.getElementById("mapSvg").style.transform = `scale(${mapZoom.toFixed(5)})`;
-
     // Cartouche entrance
-    const cartP = easeOutCubic(clamp01(t / Math.min(0.65, dur * 0.2)));
+    const cartP = easeOutCubic(clamp01(t / Math.min(0.60, dur * 0.18)));
     const cart = document.getElementById("cartouche");
     cart.style.opacity = cartP.toFixed(4);
-    cart.style.transform = `translate3d(${((1 - cartP) * -22).toFixed(2)}px, 0, 0)`;
+    cart.style.transform = `translate3d(${((1 - cartP) * -24).toFixed(2)}px, 0, 0)`;
 
-    // Route drawing progress from 10% -> 82% of duration
-    const routeStart = Math.min(0.32, dur * 0.10);
+    // Route drawing progress from 8% -> 82% of duration
+    const routeStart = Math.min(0.28, dur * 0.08);
     const routeEnd = Math.max(routeStart + 0.6, dur * 0.82);
     const routeP = easeInOutCubic(clamp01((t - routeStart) / (routeEnd - routeStart)));
 
+    let activePt = state.pts[0] || { x: 960, y: 540 };
     if (state.routePath) {
       state.routePath.setAttribute("stroke-dashoffset", (state.routeLen * (1 - routeP)).toFixed(2));
-      if (state.leadDot && state.routePath.getPointAtLength) {
-        const pt = state.routePath.getPointAtLength(state.routeLen * routeP);
-        state.leadDot.setAttribute("cx", pt.x.toFixed(2));
-        state.leadDot.setAttribute("cy", pt.y.toFixed(2));
-        const leadVis = routeP > 0.005 && routeP < 0.995 ? 1 : 0;
-        state.leadDot.setAttribute("opacity", String(leadVis));
+      if (state.routePath.getPointAtLength) {
+        activePt = state.routePath.getPointAtLength(state.routeLen * routeP);
+        if (state.leadDot && state.leadHalo) {
+          state.leadDot.setAttribute("cx", activePt.x.toFixed(2));
+          state.leadDot.setAttribute("cy", activePt.y.toFixed(2));
+          state.leadHalo.setAttribute("cx", activePt.x.toFixed(2));
+          state.leadHalo.setAttribute("cy", activePt.y.toFixed(2));
+          const leadVis = routeP > 0.005 && routeP < 0.995 ? 1 : 0;
+          state.leadDot.setAttribute("opacity", String(leadVis));
+          state.leadHalo.setAttribute("opacity", (leadVis * (0.65 + 0.35 * Math.sin(t * 7))).toFixed(3));
+        }
       }
     }
+
+    // Subtle cinematic camera tracking active route point, gently settling into full view near end
+    const trackWeight = Math.sin(clamp01(p) * Math.PI * 0.85); // smooth arc 0 -> 1 -> settle
+    const zoom = 1.02 + 0.075 * easeInOutCubic(Math.min(1, p * 1.15)) - 0.025 * easeInOutCubic(clamp01((p - 0.78) / 0.22));
+    const rawShiftX = (960 - activePt.x) * 0.14 * trackWeight;
+    const rawShiftY = (540 - activePt.y) * 0.12 * trackWeight;
+    const shiftX = Math.max(-95, Math.min(95, rawShiftX));
+    const shiftY = Math.max(-60, Math.min(60, rawShiftY));
+    document.getElementById("mapCamera").style.transform =
+      `translate3d(${shiftX.toFixed(2)}px, ${shiftY.toFixed(2)}px, 0) scale(${zoom.toFixed(5)})`;
 
     let reachedCount = 0;
     state.stopNodes.forEach((sn) => {
@@ -535,22 +796,26 @@
 
       const appear = easeOutCubic(clamp01((triggerP + 0.02) / 0.12));
       sn.pinOuter.setAttribute("opacity", appear.toFixed(4));
-      sn.pinOuter.setAttribute("r", (6 + 7 * appear).toFixed(2));
+      sn.pinOuter.setAttribute("r", (6 + 7.5 * appear).toFixed(2));
       sn.pinCore.setAttribute("opacity", appear.toFixed(4));
-      sn.labelG.setAttribute("opacity", appear.toFixed(4));
+      sn.stem.setAttribute("opacity", appear.toFixed(4));
 
-      // Expanding ripple rings upon arrival
-      const r1P = clamp01((triggerP + 0.01) / 0.24);
-      const r2P = clamp01((triggerP - 0.06) / 0.28);
+      const cardDy = (1 - appear) * (sn.placeBelow ? 12 : -12);
+      sn.labelAnchor.style.opacity = appear.toFixed(4);
+      sn.labelAnchor.style.transform = `translate3d(0, ${cardDy.toFixed(2)}px, 0) scale(${(0.95 + 0.05 * appear).toFixed(4)})`;
+
+      // Expanding luminous ripple rings upon arrival
+      const r1P = clamp01((triggerP + 0.01) / 0.26);
+      const r2P = clamp01((triggerP - 0.06) / 0.30);
       if (r1P > 0 && r1P < 1) {
-        sn.ripple1.setAttribute("r", (12 + 44 * easeOutCubic(r1P)).toFixed(2));
-        sn.ripple1.setAttribute("opacity", ((1 - r1P) * 0.85).toFixed(4));
+        sn.ripple1.setAttribute("r", (12 + 52 * easeOutCubic(r1P)).toFixed(2));
+        sn.ripple1.setAttribute("opacity", ((1 - r1P) * 0.88).toFixed(4));
       } else {
         sn.ripple1.setAttribute("opacity", "0");
       }
       if (r2P > 0 && r2P < 1) {
-        sn.ripple2.setAttribute("r", (12 + 64 * easeOutCubic(r2P)).toFixed(2));
-        sn.ripple2.setAttribute("opacity", ((1 - r2P) * 0.65).toFixed(4));
+        sn.ripple2.setAttribute("r", (12 + 78 * easeOutCubic(r2P)).toFixed(2));
+        sn.ripple2.setAttribute("opacity", ((1 - r2P) * 0.68).toFixed(4));
       } else {
         sn.ripple2.setAttribute("opacity", "0");
       }

@@ -2769,7 +2769,19 @@ export type CameraMotionServer =
   | 'tilt_down'
   | 'pan_zoom_diag';
 
-export type MotionTemplateServer = 'highlighter_doc' | 'data_chart' | 'timeline_bar' | 'route_map';
+export type MotionTemplateServer =
+  | 'highlighter_doc'
+  | 'data_chart'
+  | 'timeline_bar'
+  | 'route_map'
+  | 'cinematic_scene';
+
+export type CinematicSceneThemeServer =
+  | 'eden_paradise'
+  | 'sacred_temple'
+  | 'cosmos_stars'
+  | 'ancient_desert'
+  | 'evolution_tree';
 
 export interface NormalizedMotionSpecServer {
   template: MotionTemplateServer;
@@ -2869,6 +2881,254 @@ function defaultFallbackStockQueries(rawQueries: unknown, sceneTitle: string, sc
   return Array.from(new Set(candidates)).slice(0, 3);
 }
 
+const VALID_CINEMATIC_THEMES_SERVER = new Set<CinematicSceneThemeServer>([
+  'eden_paradise',
+  'sacred_temple',
+  'cosmos_stars',
+  'ancient_desert',
+  'evolution_tree',
+]);
+
+const PLACEHOLDER_MAP_STOP_RE =
+  /^(?:ba[sş]lang[ıi][cç]|biti[sş]|merkez|hedef|durak(?:\s*\d+)?|nokta(?:\s*\d+)?|var[ıi][sş]|start|end|origin|destination|center|stop(?:\s*\d+)?)$/i;
+
+const SENTENCE_ABBREV_RE =
+  /(?:\bM\.\s*[ÖO]\.|\bM\.\s*S\.|\byy\.|\b[öo]rn\.|\bvb\.|\bvs\.|\bdk\.|\bsn\.|\bDr\.|\bProf\.|\bHz\.|\bSt\.|\b\d+\.)$/i;
+
+/**
+ * Truncates text cleanly without EVER cutting in the middle of a word.
+ * Priority:
+ *   1) Full text if <= maxChars.
+ *   2) Last clean sentence ending (`.`, `!`, `?`) inside the budget (>= 42% of maxChars),
+ *      ignoring abbreviations like `M.Ö.`, `M.S.`, `Dr.`, `vb.` and decimals.
+ *   3) Last complete word boundary <= maxChars, stripping trailing dangling punctuation.
+ */
+export function truncateAtCleanBoundary(text: string, maxChars: number): string {
+  const clean = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const limit = Math.max(8, Math.floor(Number(maxChars) || 120));
+  if (!clean || clean.length <= limit) return clean;
+
+  const windowSlice = clean.slice(0, limit);
+  const minSentencePos = Math.max(16, Math.floor(limit * 0.42));
+
+  // 1. Scan backward for a true sentence ending (. ! ?) inside windowSlice
+  for (let i = windowSlice.length - 1; i >= minSentencePos; i--) {
+    const ch = windowSlice[i];
+    if (ch !== '.' && ch !== '!' && ch !== '?') continue;
+    // Period followed immediately by a non-space/non-quote char in original string (e.g. "M.Ö.", "3.5") is not a sentence end
+    const nextOrig = clean[i + 1];
+    if (nextOrig && !/[\s"”'’)\]]/.test(nextOrig)) continue;
+
+    const candidate = windowSlice.slice(0, i + 1).trim();
+    if (ch === '.' && SENTENCE_ABBREV_RE.test(candidate)) continue;
+    // Also include immediate closing quote if it fits
+    const withQuote =
+      nextOrig && /["”'’]/.test(nextOrig) && i + 2 <= limit
+        ? clean.slice(0, i + 2).trim()
+        : candidate;
+    if (withQuote.length >= minSentencePos) {
+      return withQuote;
+    }
+  }
+
+  // 2. If the very next char after `limit` is whitespace or sentence/clause boundary, windowSlice already ends on a complete word
+  const charAtLimit = clean[limit];
+  let cut: string;
+  if (!charAtLimit || /[\s.,!?;:)\]"”'’]/.test(charAtLimit)) {
+    cut = windowSlice.trim();
+  } else {
+    const lastSpace = windowSlice.lastIndexOf(' ');
+    if (lastSpace > 0) {
+      cut = windowSlice.slice(0, lastSpace).trim();
+    } else {
+      // Single unbroken token longer than limit: keep the whole word rather than mangling it mid-word
+      const nextSpace = clean.indexOf(' ', limit);
+      cut = (nextSpace > 0 ? clean.slice(0, nextSpace) : clean).trim();
+    }
+  }
+
+  // Remove trailing dangling connectors/punctuation (comma, colon, semicolon, dash, open paren)
+  cut = cut.replace(/[,;:\-–—(\[\s]+$/g, '').trim();
+  return cut || clean.split(/\s+/)[0] || '';
+}
+
+function detectCinematicThemeServer(text: string): CinematicSceneThemeServer {
+  const lower = String(text || '').toLocaleLowerCase('tr-TR');
+  if (
+    /(?:aden|cennet|bah[cç]e|f[ıi]rat|dicle|bereket|hayat a[gğ]ac|[ıi]rmak|[sş]afak|vaha|paradise|eden|garden)/i.test(
+      lower
+    )
+  ) {
+    return 'eden_paradise';
+  }
+  if (
+    /(?:y[ıi]ld[ıi]z|kozmos|g[öo]ky[üu]z|galaksi|evren|tak[ıi]my[ıi]ld[ıi]z|astronomi|g[öo]k|gece|ay\s+ve|g[üu]ne[sş]|cosmos|star|universe)/i.test(
+      lower
+    )
+  ) {
+    return 'cosmos_stars';
+  }
+  if (
+    /(?:[cç][öo]l|bozk[ıi]r|kum|kurak|step|plato|ova|kervan|[sş]anl[ıi]urfa|urfa|harran|mezopotamya|desert|steppe)/i.test(
+      lower
+    )
+  ) {
+    return 'ancient_desert';
+  }
+  if (
+    /(?:evrim|uygarl[ıi]k|medeniyet|tar[ıi]m|k[öo]k|nesil|dna|miras|bilin[cç]|toplum|devrim|d[öo]n[üu][sş][üu]m|insanl[ıi]k|a[gğ]a[cç]|evolution|civilization)/i.test(
+      lower
+    )
+  ) {
+    return 'evolution_tree';
+  }
+  return 'sacred_temple';
+}
+
+function isAbstractOrAtmosphericSceneServer(text: string): boolean {
+  const lower = String(text || '').toLocaleLowerCase('tr-TR');
+  return /(?:aden|cennet|kozmos|evren|y[ıi]ld[ıi]z|g[öo]ky[üu]z|bilin[cç]|ruh|kutsal|inanc|inan[cç]|din(?:ler|in)?|dna|mit|efsane|do[gğ]u[sş]|uyan[ıi][sş]|uygarl[ıi]k|medeniyet|insanl[ıi]k|sonsuz|e[sş]ik|r[üu]ya|kader|yarat[ıi]l[ıi][sş]|tap[ıi]nak|ibadet|[sş][öo]len|rit[üu]el|bozk[ıi]r|[cç][öo]l|f[ıi]rat|dicle|bah[cç]e)/i.test(
+    lower
+  );
+}
+
+function extractCleanKeywordsServer(
+  title: string,
+  transcript: string,
+  era: string
+): string[] {
+  const stopWords = new Set([
+    've', 'ile', 'bir', 'bu', 'şu', 'da', 'de', 'ki', 'mi', 'mı', 'mu', 'mü',
+    'için', 'gibi', 'daha', 'çok', 'en', 'ama', 'fakat', 'ancak', 'olan', 'olarak',
+    'ise', 'ya', 'veya', 'hem', 'ne', 'kadar', 'sonra', 'önce', 'artık', 'bile',
+    'her', 'hiç', 'tüm', 'bütün', 'sadece', 'yalnızca', 'kendi', 'burada', 'orada',
+    'nasıl', 'neden', 'böyle', 'şöyle', 'göre', 'karşı', 'üzere', 'arasında',
+  ]);
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const addKw = (raw: string) => {
+    const cleaned = truncateAtCleanBoundary(raw, 28)
+      .replace(/^["“'‘(\[]+|["”'’)\],.;:!?]+$/g, '')
+      .trim();
+    const key = cleaned.toLocaleLowerCase('tr-TR');
+    if (cleaned.length >= 3 && !stopWords.has(key) && !seen.has(key)) {
+      seen.add(key);
+      results.push(cleaned);
+    }
+  };
+
+  if (era && era.trim().length >= 3) {
+    addKw(era.split(/[,·/]/)[0] || era);
+  }
+  const combined = `${title} ${transcript}`;
+  const tokens = combined
+    .replace(/[.,!?;:"“”'’()\[\]—–-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 5);
+  for (const tok of tokens) {
+    if (results.length >= 4) break;
+    addKw(tok);
+  }
+  return results.slice(0, 4);
+}
+
+function isValidRealGeoStopsServer(
+  stops: Array<{ name: string; year?: string; x: number; y: number }>,
+  sceneTitle: string
+): boolean {
+  if (stops.length < 2) return false;
+  const titleNorm = sceneTitle.toLocaleLowerCase('tr-TR').trim();
+  const realNames = new Set<string>();
+  for (const st of stops) {
+    const n = String(st.name || '').trim();
+    if (n.length < 2) continue;
+    if (PLACEHOLDER_MAP_STOP_RE.test(n)) continue;
+    const lower = n.toLocaleLowerCase('tr-TR');
+    // Reject stops that are just a chopped prefix of a long descriptive scene title
+    if (titleNorm.length > 26 && titleNorm.startsWith(lower) && lower.length >= 16 && lower !== titleNorm) {
+      continue;
+    }
+    realNames.add(lower);
+  }
+  return realNames.size >= 2;
+}
+
+function extractCleanHighlightsForExcerpt(
+  excerpt: string,
+  rawHighlights: string[],
+  sceneTitle: string
+): string[] {
+  const lowerExcerpt = excerpt.toLocaleLowerCase('tr-TR');
+  const matched: string[] = [];
+  for (const h of rawHighlights) {
+    const clean = truncateAtCleanBoundary(h, 64);
+    if (clean.length >= 3 && lowerExcerpt.includes(clean.toLocaleLowerCase('tr-TR'))) {
+      matched.push(clean);
+    }
+  }
+  if (matched.length > 0) return matched.slice(0, 3);
+
+  const cleanTitle = truncateAtCleanBoundary(sceneTitle, 48);
+  if (cleanTitle.length >= 3 && lowerExcerpt.includes(cleanTitle.toLocaleLowerCase('tr-TR'))) {
+    return [cleanTitle];
+  }
+
+  // Pick a clean 3-5 word phrase from inside the excerpt itself so highlight always matches cleanly
+  const words = excerpt
+    .replace(/[.,!?;:"“”'’()]/g, '')
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length >= 4) {
+    const startIdx = Math.min(Math.floor(words.length * 0.25), words.length - 3);
+    const phrase = words.slice(startIdx, startIdx + Math.min(4, words.length - startIdx)).join(' ');
+    if (phrase.length >= 4 && lowerExcerpt.includes(phrase.toLocaleLowerCase('tr-TR'))) {
+      return [phrase];
+    }
+  }
+  return [];
+}
+
+function buildSmartFallbackMotionSpec(
+  sceneTitle: string,
+  sceneTranscript: string,
+  sceneEra: string
+): NormalizedMotionSpecServer {
+  const cleanTitle = truncateAtCleanBoundary(sceneTitle || 'Tarihsel Sahne', 72);
+  const cleanEra = truncateAtCleanBoundary(sceneEra || '', 48);
+  const cleanTranscript = truncateAtCleanBoundary(sceneTranscript || cleanTitle, 210);
+  const combined = `${cleanTitle} ${cleanEra} ${sceneTranscript}`;
+
+  if (isAbstractOrAtmosphericSceneServer(combined) || cleanTranscript.length < 48) {
+    const theme = detectCinematicThemeServer(combined);
+    const subtext =
+      cleanTranscript.toLocaleLowerCase('tr-TR') !== cleanTitle.toLocaleLowerCase('tr-TR')
+        ? truncateAtCleanBoundary(sceneTranscript || '', 175)
+        : '';
+    return {
+      template: 'cinematic_scene',
+      data: {
+        theme,
+        eraLabel: cleanEra,
+        headline: cleanTitle,
+        subtext,
+        keywords: extractCleanKeywordsServer(cleanTitle, cleanTranscript, cleanEra),
+      },
+    };
+  }
+
+  return {
+    template: 'highlighter_doc',
+    data: {
+      sourceLabel: cleanEra || cleanTitle,
+      excerpt: cleanTranscript || cleanTitle,
+      highlights: extractCleanHighlightsForExcerpt(cleanTranscript || cleanTitle, [], cleanTitle),
+      paperStyle: 'parchment_dark',
+    },
+  };
+}
+
 function defaultFallbackMotionSpec(
   rawSpec: { template?: string; data?: Record<string, unknown> } | undefined,
   sceneTitle: string,
@@ -2880,6 +3140,7 @@ function defaultFallbackMotionSpec(
     'data_chart',
     'timeline_bar',
     'route_map',
+    'cinematic_scene',
   ]);
   const rawTemplate = String(rawSpec?.template || '').trim() as MotionTemplateServer;
   if (validTemplates.has(rawTemplate) && rawSpec?.data && typeof rawSpec.data === 'object') {
@@ -2888,16 +3149,7 @@ function defaultFallbackMotionSpec(
       data: rawSpec.data,
     };
   }
-  const cleanTitle = String(sceneTitle || 'Tarihsel Belge').trim();
-  return {
-    template: 'highlighter_doc',
-    data: {
-      sourceLabel: String(sceneEra || cleanTitle).trim(),
-      excerpt: String(sceneTranscript || cleanTitle).slice(0, 200).trim() || cleanTitle,
-      highlights: [cleanTitle.slice(0, 40)],
-      paperStyle: 'parchment_dark',
-    },
-  };
+  return buildSmartFallbackMotionSpec(sceneTitle, sceneTranscript, sceneEra);
 }
 
 function defaultFallbackAiVideoPrompt(rawPrompt: string, sceneTitle: string): string {
@@ -3182,7 +3434,8 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       sc.motionSpec &&
         (sc.motionSpec.template === 'data_chart' ||
           sc.motionSpec.template === 'route_map' ||
-          sc.motionSpec.template === 'timeline_bar')
+          sc.motionSpec.template === 'timeline_bar' ||
+          sc.motionSpec.template === 'cinematic_scene')
     );
 
   // Phase A: Fill static deficits (`ai_image`, `stock_image`) first from surplus types
@@ -5741,7 +5994,12 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     | 'tilt_up'
     | 'tilt_down'
     | 'pan_zoom_diag';
-  type MotionTemplateServer = 'highlighter_doc' | 'data_chart' | 'timeline_bar' | 'route_map';
+  type MotionTemplateServer =
+    | 'highlighter_doc'
+    | 'data_chart'
+    | 'timeline_bar'
+    | 'route_map'
+    | 'cinematic_scene';
 
   interface StudioFlowRequestInput {
     sceneRatios?: Partial<Record<SceneMediaTypeServer, number>>;
@@ -5859,6 +6117,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         'data_chart',
         'timeline_bar',
         'route_map',
+        'cinematic_scene',
       ]);
       const isStaticMediaType = (mt?: string): boolean => mt === 'ai_image' || mt === 'stock_image';
 
@@ -5969,11 +6228,17 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
                 motionSpec: {
                   type: Type.OBJECT,
                   description:
-                    'Required when mediaType is motion_graphic. Choose one of 4 templates and fill its corresponding fields inside data.',
+                    'Required when mediaType is motion_graphic. Choose the most fitting of 5 templates and fill its corresponding fields inside data with complete, never-truncated Turkish text.',
                   properties: {
                     template: {
                       type: Type.STRING,
-                      enum: ['highlighter_doc', 'data_chart', 'timeline_bar', 'route_map'],
+                      enum: [
+                        'highlighter_doc',
+                        'data_chart',
+                        'timeline_bar',
+                        'route_map',
+                        'cinematic_scene',
+                      ],
                     },
                     data: {
                       type: Type.OBJECT,
@@ -6020,6 +6285,20 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
                             },
                           },
                         },
+                        theme: {
+                          type: Type.STRING,
+                          enum: [
+                            'eden_paradise',
+                            'sacred_temple',
+                            'cosmos_stars',
+                            'ancient_desert',
+                            'evolution_tree',
+                          ],
+                        },
+                        eraLabel: { type: Type.STRING },
+                        headline: { type: Type.STRING },
+                        subtext: { type: Type.STRING },
+                        keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
                       },
                     },
                   },
@@ -6087,11 +6366,12 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).
    - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
-5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 4 şablondan biri):
-   - "highlighter_doc": data = { sourceLabel: "Kaynak adı (TR)", excerpt: "Kısa tarihsel alıntı/metin (TR)", highlights: ["vurgulanacak 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
-   - "data_chart": data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] }
-   - "timeline_bar": data = { title: "Başlık (TR)", events: [{ year: "M.S. 325", label: "Kısa olay (TR)", highlight: true }, ...] }
-   - "route_map": data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Şehir", year: "622", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
+5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 5 şablondan içeriğe %100 uyanı seç; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
+   - "highlighter_doc": YALNIZCA güçlü tez, tarihsel alıntı veya çarpıcı 1–2 TAM cümle için! data = { sourceLabel: "Kısa kaynak/dönem adı (TR)", excerpt: "Tam ve kesiksiz 1–2 cümle (TR, max ~190 karakter)", highlights: ["excerpt içinde birebir geçen 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
+   - "data_chart": YALNIZCA transkriptte gerçek sayı, oran, yıl farkı veya ölçüm kıyaslaması varsa kullan! data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] } (en az 2 gerçek veri!)
+   - "timeline_bar": Kronolojik çağ, yüzyıl veya olay dizisi akışı için kullan! data = { title: "Başlık (TR)", events: [{ year: "M.Ö. 9600", label: "Kısa olay (TR)", highlight: true }, ...] } (en az 2 gerçek durak!)
+   - "route_map": YALNIZCA metinde/sahne başlığında gerçekten 2+ coğrafi yer, şehir, nehir veya bölge adı geçiyorsa kullan; ASLA "Başlangıç" / "Merkez" gibi uydurma durak yazma! data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Gerçek Yer Adı", year: "M.Ö. 9600", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
+   - "cinematic_scene": Soyut, atmosferik, manevi, mitolojik veya görselleştirmesi derin anlatı sahneleri için (örn. Aden Bahçesi/cennet, kutsal tapınak eşiği, kozmos/yıldızlar, antik çöl/bozkır, uygarlık/insan bilinci doğuşu)! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem/bağlam etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 3–7 kelime)", subtext: "Tam ve akıcı 1 cümle alt metin (TR)", keywords: ["3-4 kısa kavram etiketi"] }
 
 EDİTORYAL AKIŞ KURALLARI (KESİN):
 - ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (stock_video, ai_video, motion_graphic) seç.` : 'İlk giriş penceresi esnek.'}
@@ -6532,14 +6812,50 @@ ${isHybridMode
         sceneTranscript: string,
         sceneEra: string
       ): NormalizedMotionSpec => {
+        const cleanTitle = truncateAtCleanBoundary(sceneTitle || 'Tarihsel Sahne', 72);
+        const cleanEra = truncateAtCleanBoundary(sceneEra || '', 48);
         const rawTemplate = String(rawSpec?.template || '').trim() as MotionTemplateServer;
-        const template: MotionTemplateServer = VALID_MOTION_TEMPLATES.has(rawTemplate)
-          ? rawTemplate
-          : 'highlighter_doc';
+        if (!VALID_MOTION_TEMPLATES.has(rawTemplate)) {
+          return buildSmartFallbackMotionSpec(cleanTitle, sceneTranscript, cleanEra);
+        }
+        const template: MotionTemplateServer = rawTemplate;
         const d = (rawSpec?.data && typeof rawSpec.data === 'object' ? rawSpec.data : {}) as Record<
           string,
           unknown
         >;
+
+        if (template === 'cinematic_scene') {
+          const rawTheme = String(d.theme || '').trim() as CinematicSceneThemeServer;
+          const theme: CinematicSceneThemeServer = VALID_CINEMATIC_THEMES_SERVER.has(rawTheme)
+            ? rawTheme
+            : detectCinematicThemeServer(`${cleanTitle} ${cleanEra} ${sceneTranscript}`);
+          const headline =
+            truncateAtCleanBoundary(String(d.headline || d.title || '').trim(), 72) || cleanTitle;
+          const rawSub = String(d.subtext || d.subtitle || '').trim();
+          const subtext = rawSub
+            ? truncateAtCleanBoundary(rawSub, 185)
+            : truncateAtCleanBoundary(sceneTranscript || '', 175);
+          const rawKeywords = Array.isArray(d.keywords)
+            ? d.keywords
+                .map((k) => truncateAtCleanBoundary(String(k || '').trim(), 28))
+                .filter((k) => k.length >= 2)
+                .slice(0, 5)
+            : [];
+          const keywords =
+            rawKeywords.length >= 2
+              ? rawKeywords
+              : extractCleanKeywordsServer(headline, subtext || sceneTranscript, cleanEra);
+          return {
+            template: 'cinematic_scene',
+            data: {
+              theme,
+              eraLabel: truncateAtCleanBoundary(String(d.eraLabel || '').trim() || cleanEra, 48),
+              headline,
+              subtext,
+              keywords,
+            },
+          };
+        }
 
         if (template === 'data_chart') {
           const chartType =
@@ -6550,27 +6866,28 @@ ${isHybridMode
           const items = rawItems
             .map((it) => {
               const obj = it as { label?: unknown; value?: unknown };
-              const label = String(obj?.label || '').trim();
+              const label = truncateAtCleanBoundary(String(obj?.label || '').trim(), 36);
               const value = Number(obj?.value);
               return label && Number.isFinite(value) ? { label, value } : null;
             })
             .filter((x): x is { label: string; value: number } => Boolean(x))
             .slice(0, 8);
+          // Require real quantitative data (at least 1 for counter, at least 2 for bar/line); never emit fake Dönem I/II/III
+          const minItems = chartType === 'counter' ? 1 : 2;
+          if (items.length < minItems) {
+            return buildSmartFallbackMotionSpec(cleanTitle, sceneTranscript, cleanEra);
+          }
           return {
             template: 'data_chart',
             data: {
-              title: String(d.title || sceneTitle).trim(),
-              subtitle: String(d.subtitle || sceneEra || 'Tarihsel Karşılaştırma').trim(),
+              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
+              subtitle: truncateAtCleanBoundary(
+                String(d.subtitle || cleanEra || 'Tarihsel Karşılaştırma').trim(),
+                64
+              ),
               chartType,
               unit: String(d.unit || '').trim(),
-              items:
-                items.length > 0
-                  ? items
-                  : [
-                      { label: 'Dönem I', value: 40 },
-                      { label: 'Dönem II', value: 75 },
-                      { label: 'Dönem III', value: 100 },
-                    ],
+              items,
             },
           };
         }
@@ -6580,25 +6897,25 @@ ${isHybridMode
           const events = rawEvents
             .map((ev) => {
               const obj = ev as { year?: unknown; label?: unknown; highlight?: unknown };
-              const year = String(obj?.year || '').trim();
-              const label = String(obj?.label || '').trim();
+              const year = truncateAtCleanBoundary(String(obj?.year || '').trim(), 24);
+              const label = truncateAtCleanBoundary(String(obj?.label || '').trim(), 48);
               if (!year && !label) return null;
               return {
-                year: year || sceneEra || 'Dönem',
-                label: label || sceneTitle,
+                year: year || cleanEra || 'Dönem',
+                label: label || cleanTitle,
                 ...(obj?.highlight ? { highlight: true } : {}),
               };
             })
             .filter((x): x is { year: string; label: string; highlight?: boolean } => Boolean(x))
             .slice(0, 7);
+          if (events.length < 2) {
+            return buildSmartFallbackMotionSpec(cleanTitle, sceneTranscript, cleanEra);
+          }
           return {
             template: 'timeline_bar',
             data: {
-              title: String(d.title || sceneTitle).trim(),
-              events:
-                events.length > 0
-                  ? events
-                  : [{ year: sceneEra || 'Tarih', label: sceneTitle, highlight: true }],
+              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
+              events,
             },
           };
         }
@@ -6608,17 +6925,17 @@ ${isHybridMode
           const stops = rawStops
             .map((st, sIdx) => {
               const obj = st as { name?: unknown; year?: unknown; x?: unknown; y?: unknown };
-              const name = String(obj?.name || '').trim();
+              const name = truncateAtCleanBoundary(String(obj?.name || '').trim(), 44);
               if (!name) return null;
               const rawX = Number(obj?.x);
               const rawY = Number(obj?.y);
               const x = Number.isFinite(rawX)
-                ? Math.max(5, Math.min(95, Math.round(rawX)))
+                ? Math.max(8, Math.min(92, Math.round(rawX)))
                 : Math.min(85, 20 + sIdx * 22);
               const y = Number.isFinite(rawY)
-                ? Math.max(8, Math.min(92, Math.round(rawY)))
+                ? Math.max(12, Math.min(88, Math.round(rawY)))
                 : 50;
-              const year = String(obj?.year || '').trim();
+              const year = truncateAtCleanBoundary(String(obj?.year || '').trim(), 24);
               return {
                 name,
                 ...(year ? { year } : {}),
@@ -6628,38 +6945,43 @@ ${isHybridMode
             })
             .filter((x): x is { name: string; year?: string; x: number; y: number } => Boolean(x))
             .slice(0, 8);
+          // Strict guard: only keep route_map if >= 2 real, non-placeholder geographic stops exist!
+          if (!isValidRealGeoStopsServer(stops, cleanTitle)) {
+            return buildSmartFallbackMotionSpec(cleanTitle, sceneTranscript, cleanEra);
+          }
           return {
             template: 'route_map',
             data: {
-              title: String(d.title || sceneTitle).trim(),
-              region: String(d.region || sceneEra || 'Tarihsel Coğrafya').trim(),
-              stops:
-                stops.length >= 2
-                  ? stops
-                  : [
-                      { name: 'Başlangıç', x: 25, y: 58 },
-                      { name: sceneTitle.slice(0, 24) || 'Merkez', x: 70, y: 42 },
-                    ],
+              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
+              region: truncateAtCleanBoundary(
+                String(d.region || cleanEra || 'Tarihsel Coğrafya').trim(),
+                56
+              ),
+              stops,
             },
           };
         }
 
-        // Default: highlighter_doc
-        const excerpt =
-          String(d.excerpt || '').trim() ||
-          sceneTranscript.slice(0, 200).trim() ||
-          sceneTitle;
+        // highlighter_doc (clean full-sentence / full-word boundaries — never mid-word slice!)
+        const rawExcerpt = String(d.excerpt || '').trim();
+        const excerpt = rawExcerpt
+          ? truncateAtCleanBoundary(rawExcerpt, 220)
+          : truncateAtCleanBoundary(sceneTranscript || cleanTitle, 210) || cleanTitle;
         const rawHighlights = Array.isArray(d.highlights)
           ? d.highlights.map((h) => String(h || '').trim()).filter(Boolean).slice(0, 4)
           : [];
+        const highlights = extractCleanHighlightsForExcerpt(excerpt, rawHighlights, cleanTitle);
         const paperStyle =
           d.paperStyle === 'archive_light' ? 'archive_light' : 'parchment_dark';
         return {
           template: 'highlighter_doc',
           data: {
-            sourceLabel: String(d.sourceLabel || sceneEra || sceneTitle).trim(),
+            sourceLabel: truncateAtCleanBoundary(
+              String(d.sourceLabel || '').trim() || cleanEra || cleanTitle,
+              64
+            ),
             excerpt,
-            highlights: rawHighlights.length > 0 ? rawHighlights : [sceneTitle.slice(0, 40)],
+            highlights,
             paperStyle,
           },
         };

@@ -40,6 +40,20 @@ export interface SceneVideoClip {
   speed?: number;
 }
 
+export type BuiltinMotionTemplate =
+  | 'highlighter_doc'
+  | 'data_chart'
+  | 'timeline_bar'
+  | 'route_map'
+  | 'cinematic_scene';
+
+export type CinematicSceneTheme =
+  | 'eden_paradise'
+  | 'sacred_temple'
+  | 'cosmos_stars'
+  | 'ancient_desert'
+  | 'evolution_tree';
+
 export interface SceneMotionSpec {
   template: string;
   renderedPath?: string;

@@ -105,6 +105,7 @@ export const MOTION_TEMPLATE_LABELS: Record<string, string> = {
   data_chart: 'Veri & İstatistik Grafiği',
   timeline_bar: 'Tarihsel Zaman Çizelgesi',
   route_map: 'Rota & Harita Animasyonu',
+  cinematic_scene: 'Atmosferik Sahne',
 };
 
 export function sanitizeSlugClient(raw: string): string {
