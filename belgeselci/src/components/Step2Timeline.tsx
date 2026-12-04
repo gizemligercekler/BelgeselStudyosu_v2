@@ -32,6 +32,8 @@ import {
   Bot,
   Copy,
   Terminal,
+  Square,
+  Rocket,
 } from 'lucide-react';
 import {
   ALL_SCENE_MEDIA_TYPES,
@@ -79,12 +81,19 @@ import {
   SCENE_MEDIA_TYPE_META,
 } from '../utils/sceneMediaMeta';
 import {
+  AiStudioBotImagePlatform,
+  AiStudioBotJobState,
+  AiStudioBotTask,
+  AiStudioBotVideoModel,
   autoFillProjectStock,
+  fetchAiStudioBotStatus,
   loadProjectTimeline,
   renderProjectMotionGraphics,
   RetryNotice,
+  runProjectAiStudioBot,
   saveProjectTimeline,
   StockDownloadResponse,
+  stopProjectAiStudioBot,
 } from '../services/editorApi';
 import { getSubtitlePreviewPresentation } from './SubtitleStyleEditor';
 import {
@@ -1305,6 +1314,159 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
   };
 
+  // Cila 3A: One-Click AIStudioBot Autopilot (Auto Chrome CDP launch/close + live log polling + auto sync)
+  const [aiBotImagePlatform, setAiBotImagePlatform] =
+    useState<AiStudioBotImagePlatform>('aistudio');
+  const [aiBotVideoModel, setAiBotVideoModel] = useState<AiStudioBotVideoModel>('omni');
+  const [aiBotAutoCloseChrome, setAiBotAutoCloseChrome] = useState<boolean>(true);
+  const [aiBotJob, setAiBotJob] = useState<AiStudioBotJobState | null>(null);
+  const [aiBotError, setAiBotError] = useState<string | null>(null);
+  const [isStartingAiBot, setIsStartingAiBot] = useState(false);
+  const [isStoppingAiBot, setIsStoppingAiBot] = useState(false);
+  const [activeAiBotSlug, setActiveAiBotSlug] = useState<string>(projectSlug);
+  const aiBotPollRef = useRef<number | null>(null);
+  const aiBotLogEndRef = useRef<HTMLDivElement | null>(null);
+  const lastAutoSyncedFinishRef = useRef<string | null>(null);
+  const handleSyncAiBotMediaRef = useRef(handleSyncAiBotMedia);
+  handleSyncAiBotMediaRef.current = handleSyncAiBotMedia;
+
+  const isAiBotActive = Boolean(
+    isStartingAiBot ||
+      aiBotJob?.status === 'launching_chrome' ||
+      aiBotJob?.status === 'running'
+  );
+
+  const stopAiBotPolling = useCallback(() => {
+    if (aiBotPollRef.current !== null) {
+      window.clearInterval(aiBotPollRef.current);
+      aiBotPollRef.current = null;
+    }
+  }, []);
+
+  const startAiBotPolling = useCallback(
+    (slug: string) => {
+      stopAiBotPolling();
+      const pollOnce = async () => {
+        try {
+          const res = await fetchAiStudioBotStatus(slug);
+          setAiBotJob(res.job);
+          if (
+            res.job.status === 'done' ||
+            res.job.status === 'error' ||
+            res.job.status === 'stopped'
+          ) {
+            stopAiBotPolling();
+            if (res.job.status === 'error' && res.job.error) {
+              setAiBotError(res.job.error);
+            }
+            if (res.job.status === 'done') {
+              const finishSig = `${res.job.projectSlug}:${res.job.finishedAt || 'done'}`;
+              if (lastAutoSyncedFinishRef.current !== finishSig) {
+                lastAutoSyncedFinishRef.current = finishSig;
+                void handleSyncAiBotMediaRef.current();
+              }
+            }
+          }
+        } catch {
+          // keep polling on transient hiccup
+        }
+      };
+      aiBotPollRef.current = window.setInterval(() => {
+        void pollOnce();
+      }, 2000);
+    },
+    [stopAiBotPolling]
+  );
+
+  useEffect(() => {
+    if (projectSlug) {
+      setActiveAiBotSlug(projectSlug);
+    }
+  }, [projectSlug]);
+
+  useEffect(() => {
+    let mounted = true;
+    if (projectSlug) {
+      void fetchAiStudioBotStatus(projectSlug)
+        .then((res) => {
+          if (!mounted) return;
+          if (res.job.status !== 'idle') {
+            setAiBotJob(res.job);
+            if (res.job.status === 'launching_chrome' || res.job.status === 'running') {
+              startAiBotPolling(projectSlug);
+            }
+          }
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      mounted = false;
+      stopAiBotPolling();
+    };
+  }, [projectSlug, startAiBotPolling, stopAiBotPolling]);
+
+  useEffect(() => {
+    if (aiBotJob?.logs && aiBotJob.logs.length > 0) {
+      aiBotLogEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [aiBotJob?.logs?.length]);
+
+  const handleStartAiBotAutopilot = async (task: AiStudioBotTask) => {
+    if (isAiBotActive || scenes.length === 0) return;
+    setIsStartingAiBot(true);
+    setAiBotError(null);
+    setAiSyncBanner(null);
+
+    try {
+      const slug = projectSlug || (await onEnsureProjectSlug());
+      setActiveAiBotSlug(slug);
+      const timelinePayload = buildCurrentTimelinePayload();
+      const subtitlesSrt =
+        burnSubtitles && activeSubtitleSegments.length > 0
+          ? segmentsToSrt(activeSubtitleSegments)
+          : null;
+      const chaptersAss =
+        burnChapterTitles && chapterTitles.length > 0
+          ? generateChaptersAss(chapterTitles, chapterTitleStyle)
+          : null;
+
+      const res = await runProjectAiStudioBot(slug, {
+        task,
+        imagePlatform: aiBotImagePlatform,
+        videoModel: aiBotVideoModel,
+        autoCloseChrome: aiBotAutoCloseChrome,
+        timeline: timelinePayload,
+        subtitlesSrt,
+        chaptersAss,
+      });
+      setAiBotJob(res.job);
+      startAiBotPolling(slug);
+    } catch (err) {
+      setAiBotError(
+        err instanceof Error ? err.message : 'AIStudioBot otopilot başlatılamadı.'
+      );
+    } finally {
+      setIsStartingAiBot(false);
+    }
+  };
+
+  const handleStopAiBotAutopilot = async () => {
+    const slug = activeAiBotSlug || projectSlug;
+    if (!slug || isStoppingAiBot) return;
+    setIsStoppingAiBot(true);
+    try {
+      const res = await stopProjectAiStudioBot(slug);
+      setAiBotJob(res.job);
+      stopAiBotPolling();
+    } catch (err) {
+      setAiBotError(
+        err instanceof Error ? err.message : 'AIStudioBot durdurulamadı.'
+      );
+    } finally {
+      setIsStoppingAiBot(false);
+    }
+  };
+
   const handleStockCandidateSelected = (
     sceneIdx: number,
     scene: TimelineScene,
@@ -1903,6 +2065,211 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             )}
             <span>{aiSyncBanner.message}</span>
+          </div>
+        )}
+
+        {/* Cila 3A: One-Click AI Media Autopilot Panel (Auto Chrome CDP + Live Logs + Auto Sync) */}
+        {totalAiScenesCount > 0 && (
+          <div className="space-y-3 rounded-lg border border-cyan-400/30 bg-gradient-to-br from-[#0F1B2B] via-[#0E1624] to-[#0B0F17] p-3.5 shadow-md shadow-black/25">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
+                  <Bot className="h-3.5 w-3.5 text-cyan-300" />
+                  🤖 Tek-Tık YZ Medya Otopilotu
+                </span>
+                <span className="text-[11px] text-[#94A3B8]">
+                  Eksik:{' '}
+                  <span className="font-mono font-semibold text-[#FDE68A]">
+                    {missingAiImagesCount} Resim
+                  </span>{' '}
+                  ·{' '}
+                  <span className="font-mono font-semibold text-violet-300">
+                    {missingAiVideosCount} Video
+                  </span>
+                </span>
+                {aiBotJob && aiBotJob.status !== 'idle' && (
+                  <span
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                      aiBotJob.status === 'done'
+                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                        : aiBotJob.status === 'error'
+                          ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+                          : aiBotJob.status === 'stopped'
+                            ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                            : 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
+                    }`}
+                  >
+                    {aiBotJob.status === 'launching_chrome'
+                      ? 'Chrome Açılıyor...'
+                      : aiBotJob.status === 'running'
+                        ? 'Çalışıyor'
+                        : aiBotJob.status === 'done'
+                          ? 'Tamamlandı'
+                          : aiBotJob.status === 'stopped'
+                            ? 'Durduruldu'
+                            : 'Hata'}
+                  </span>
+                )}
+              </div>
+
+              {/* Compact Autopilot Settings */}
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <label className="flex items-center gap-1 text-[#94A3B8]">
+                  <span>Görsel:</span>
+                  <select
+                    disabled={isAiBotActive}
+                    value={aiBotImagePlatform}
+                    onChange={(e) =>
+                      setAiBotImagePlatform(
+                        e.target.value === 'gemini' ? 'gemini' : 'aistudio'
+                      )
+                    }
+                    className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
+                  >
+                    <option value="aistudio">AI Studio</option>
+                    <option value="gemini">Gemini Web</option>
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1 text-[#94A3B8]">
+                  <span>Video:</span>
+                  <select
+                    disabled={isAiBotActive}
+                    value={aiBotVideoModel}
+                    onChange={(e) =>
+                      setAiBotVideoModel(e.target.value === 'veo' ? 'veo' : 'omni')
+                    }
+                    className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
+                  >
+                    <option value="omni">Omni Flash 1.2</option>
+                    <option value="veo">Veo 3.1 Lite</option>
+                  </select>
+                </label>
+
+                <label className="flex cursor-pointer items-center gap-1.5 rounded border border-white/[0.08] bg-[#131924]/80 px-2 py-0.5 text-[11px] text-[#CBD5E1]">
+                  <input
+                    type="checkbox"
+                    disabled={isAiBotActive}
+                    checked={aiBotAutoCloseChrome}
+                    onChange={(e) => setAiBotAutoCloseChrome(e.target.checked)}
+                    className="accent-cyan-400"
+                  />
+                  <span>İşi bitince bot Chrome penceresini otomatik kapat</span>
+                </label>
+              </div>
+            </div>
+
+            {/* 3 One-Click Action Buttons + Stop Button */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isAiBotActive || scenes.length === 0}
+                onClick={() => void handleStartAiBotAutopilot('images')}
+                className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
+                <span>🖼️ YZ Resimleri Üret</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isAiBotActive || scenes.length === 0}
+                onClick={() => void handleStartAiBotAutopilot('videos')}
+                className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Film className="h-3.5 w-3.5 text-violet-300" />
+                <span>🎬 Flow Videoları Üret</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isAiBotActive || scenes.length === 0}
+                onClick={() => void handleStartAiBotAutopilot('all')}
+                className="flex items-center gap-1.5 rounded-md bg-cyan-500 px-3.5 py-1.5 text-xs font-bold text-[#071019] shadow-sm shadow-cyan-500/20 transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isAiBotActive ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Rocket className="h-3.5 w-3.5" />
+                )}
+                <span>🚀 Hepsini Otomatik Üret (Resim + Video)</span>
+              </button>
+
+              {isAiBotActive && (
+                <button
+                  type="button"
+                  disabled={isStoppingAiBot}
+                  onClick={() => void handleStopAiBotAutopilot()}
+                  className="ml-auto flex items-center gap-1.5 rounded-md border border-rose-400/50 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:opacity-50"
+                >
+                  {isStoppingAiBot ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Square className="h-3 w-3 fill-current" />
+                  )}
+                  <span>⏹️ Durdur</span>
+                </button>
+              )}
+            </div>
+
+            {aiBotError && (
+              <div className="flex items-start gap-2 rounded border border-rose-500/35 bg-rose-950/30 px-2.5 py-1.5 text-xs text-rose-200">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span className="break-words">{aiBotError}</span>
+              </div>
+            )}
+
+            {/* Live Autopilot Terminal Log Box */}
+            {aiBotJob && aiBotJob.status !== 'idle' && (
+              <div className="space-y-2 rounded-md border border-white/[0.08] bg-[#070B12] p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2 text-[#E2E8F0]">
+                    {isAiBotActive ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+                    ) : (
+                      <Terminal className="h-3.5 w-3.5 text-cyan-400" />
+                    )}
+                    <span className="font-medium">{aiBotJob.currentStage}</span>
+                  </div>
+                  <div className="flex items-center gap-2.5 font-mono text-[10px] text-[#94A3B8]">
+                    <span>
+                      Resim: <strong className="text-[#FDE68A]">{aiBotJob.generatedImagesCount}</strong>
+                    </span>
+                    <span>
+                      Video: <strong className="text-violet-300">{aiBotJob.generatedVideosCount}</strong>
+                    </span>
+                    <span>
+                      Chrome:{' '}
+                      <strong className="text-cyan-300">
+                        {aiBotJob.weLaunchedChrome ? 'Bot Başlattı' : 'Mevcut Oturum'}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                {aiBotJob.logs.length > 0 && (
+                  <div className="max-h-40 overflow-y-auto rounded border border-white/[0.06] bg-black/55 p-2.5 font-mono text-[11px] leading-relaxed text-[#CBD5E1]">
+                    {aiBotJob.logs.map((line, i) => (
+                      <div
+                        key={`${i}-${line.slice(0, 14)}`}
+                        className={
+                          /HATA|Error|Traceback|KOTA/i.test(line)
+                            ? 'text-rose-300'
+                            : /BASARILI|tamamlandi|kaydedildi|indirildi/i.test(line)
+                              ? 'text-emerald-300'
+                              : /\[Otopilot\]|Sahne/i.test(line)
+                                ? 'text-cyan-200'
+                                : 'text-[#94A3B8]'
+                        }
+                      >
+                        {line}
+                      </div>
+                    ))}
+                    <div ref={aiBotLogEndRef} />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 

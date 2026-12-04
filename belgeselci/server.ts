@@ -1,7 +1,8 @@
 import 'dotenv/config';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -13,6 +14,10 @@ const PORT = Number(process.env.PORT) || 3000;
 const WORKSPACE_ROOT = path.resolve(__dirname, '..');
 const PROJECTS_ROOT = path.resolve(WORKSPACE_ROOT, 'projects');
 const MOTION_ENGINE_SCRIPT = path.resolve(WORKSPACE_ROOT, 'motion-engine', 'render_motion.py');
+const AI_STUDIO_BOT_DIR = path.resolve(WORKSPACE_ROOT, 'AIStudioBot');
+const AI_STUDIO_BOT_SCRIPT = path.resolve(AI_STUDIO_BOT_DIR, 'bot.py');
+const CHROME_CDP_URL = 'http://127.0.0.1:9222/json/version';
+const CHROME_BOT_PROFILE_DIR = path.join(os.homedir(), 'ChromeAIBotProfile');
 const SFX_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets', 'sfx');
 const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
 const LOCAL_LIBRARY_JSON = path.resolve(WORKSPACE_ROOT, 'media-library', 'local_library.json');
@@ -11011,6 +11016,626 @@ KURALLAR:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Çıktı klasörü açılamadı.';
       console.error('[/api/projects/:slug/open-output-folder] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Cila 3A: One-Click AIStudioBot Autopilot (Auto Isolated Chrome CDP Launch/Close)
+  // ---------------------------------------------------------------------------
+  type AiStudioBotTaskServer = 'images' | 'videos' | 'all';
+  type AiStudioBotImagePlatformServer = 'aistudio' | 'gemini';
+  type AiStudioBotVideoModelServer = 'omni' | 'veo';
+  type AiStudioBotJobStatusServer =
+    | 'idle'
+    | 'launching_chrome'
+    | 'running'
+    | 'done'
+    | 'error'
+    | 'stopped';
+
+  interface AiStudioBotJobState {
+    projectSlug: string;
+    status: AiStudioBotJobStatusServer;
+    task: AiStudioBotTaskServer;
+    imagePlatform: AiStudioBotImagePlatformServer;
+    videoModel: AiStudioBotVideoModelServer;
+    autoCloseChrome: boolean;
+    weLaunchedChrome: boolean;
+    startedAt: string | null;
+    finishedAt: string | null;
+    currentStage: string;
+    activeSceneLine: string;
+    generatedImagesCount: number;
+    generatedVideosCount: number;
+    logs: string[];
+    error: string | null;
+    exitCode: number | null;
+  }
+
+  interface AiStudioBotRuntimeHandle {
+    botChild: ChildProcess | null;
+    chromeChild: ChildProcess | null;
+    stopRequested: boolean;
+    chromeClosed: boolean;
+  }
+
+  const MAX_AIBOT_LOG_LINES = 60;
+  const aiBotJobs = new Map<string, AiStudioBotJobState>();
+  const aiBotHandles = new Map<string, AiStudioBotRuntimeHandle>();
+
+  const stripAnsiCodes = (raw: string): string =>
+    raw.replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\r/g, '');
+
+  const makeIdleAiBotJob = (slug: string): AiStudioBotJobState => ({
+    projectSlug: slug,
+    status: 'idle',
+    task: 'all',
+    imagePlatform: 'aistudio',
+    videoModel: 'omni',
+    autoCloseChrome: true,
+    weLaunchedChrome: false,
+    startedAt: null,
+    finishedAt: null,
+    currentStage: 'Bekliyor',
+    activeSceneLine: '',
+    generatedImagesCount: 0,
+    generatedVideosCount: 0,
+    logs: [],
+    error: null,
+    exitCode: null,
+  });
+
+  const isChromeCdpReady = async (timeoutMs = 1500): Promise<boolean> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(CHROME_CDP_URL, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const findChromeExecutable = (): string | null => {
+    const candidates: string[] = [];
+    if (process.env.CHROME_PATH?.trim()) {
+      candidates.push(process.env.CHROME_PATH.trim());
+    }
+    if (process.platform === 'win32') {
+      const programFiles = process.env.PROGRAMFILES || 'C:\\Program Files';
+      const programFilesX86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+      const localAppData = process.env.LOCALAPPDATA || '';
+      candidates.push(
+        path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        ...(localAppData
+          ? [path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')]
+          : [])
+      );
+    } else if (process.platform === 'darwin') {
+      candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    } else {
+      candidates.push('/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium');
+    }
+
+    for (const cand of candidates) {
+      try {
+        if (cand && fs.existsSync(cand)) {
+          return cand;
+        }
+      } catch {
+        // continue
+      }
+    }
+    return null;
+  };
+
+  const killProcessTree = async (child: ChildProcess | null | undefined): Promise<void> => {
+    if (!child) return;
+    const pid = child.pid;
+    if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
+      await new Promise<void>((resolve) => {
+        try {
+          const killer = spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.on('close', () => resolve());
+          killer.on('error', () => {
+            try {
+              child.kill();
+            } catch {
+              // ignore
+            }
+            resolve();
+          });
+        } catch {
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          resolve();
+        }
+      });
+      return;
+    }
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  };
+
+  const closeLaunchedBotChromeIfNeeded = async (
+    job: AiStudioBotJobState,
+    handle: AiStudioBotRuntimeHandle,
+    appendLog: (line: string) => void
+  ): Promise<void> => {
+    if (handle.chromeClosed) return;
+    if (!job.weLaunchedChrome || job.autoCloseChrome === false || !handle.chromeChild) {
+      return;
+    }
+    handle.chromeClosed = true;
+    await killProcessTree(handle.chromeChild);
+    handle.chromeChild = null;
+    appendLog('[Otopilot] İzole bot Chrome penceresi otomatik kapatıldı.');
+  };
+
+  const findAnyActiveAiBotSlug = (): string | null => {
+    for (const [slug, st] of aiBotJobs.entries()) {
+      if (st.status === 'launching_chrome' || st.status === 'running') {
+        return slug;
+      }
+    }
+    return null;
+  };
+
+  app.post('/api/projects/:slug/run-aistudiobot', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const activeSlug = findAnyActiveAiBotSlug();
+      if (activeSlug) {
+        res.status(409).json({
+          error: `AIStudioBot zaten çalışıyor (proje: ${activeSlug}). İkinci bir oturum açmadan önce mevcut işi tamamlayın veya durdurun.`,
+        });
+        return;
+      }
+
+      try {
+        await fsp.access(AI_STUDIO_BOT_SCRIPT);
+      } catch {
+        res.status(500).json({
+          error: `AIStudioBot betiği bulunamadı: ${AI_STUDIO_BOT_SCRIPT}`,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        task?: string;
+        imagePlatform?: string;
+        videoModel?: string;
+        autoCloseChrome?: boolean;
+        timeline?: Record<string, unknown>;
+        subtitlesSrt?: string | null;
+        chaptersAss?: string | null;
+      };
+
+      const task: AiStudioBotTaskServer =
+        body.task === 'images' || body.task === 'videos' ? body.task : 'all';
+      const imagePlatform: AiStudioBotImagePlatformServer =
+        body.imagePlatform === 'gemini' ? 'gemini' : 'aistudio';
+      const videoModel: AiStudioBotVideoModelServer =
+        body.videoModel === 'veo' ? 'veo' : 'omni';
+      const autoCloseChrome = body.autoCloseChrome !== false;
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath) {
+        res.status(403).json({ error: 'Güvenli olmayan proje yolu.' });
+        return;
+      }
+
+      if (body.timeline && typeof body.timeline === 'object') {
+        await fsp.writeFile(timelinePath, JSON.stringify(body.timeline, null, 2), 'utf-8');
+      } else {
+        try {
+          await fsp.access(timelinePath);
+        } catch {
+          res.status(400).json({
+            error: `projects/${rawSlug}/timeline.json bulunamadı. Önce timeline kaydedilmelidir.`,
+          });
+          return;
+        }
+      }
+
+      if (typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0) {
+        const srtPath = resolveSafePathWithin(projectDir, 'subtitles.srt');
+        if (srtPath) await fsp.writeFile(srtPath, body.subtitlesSrt, 'utf-8');
+      }
+      if (typeof body.chaptersAss === 'string' && body.chaptersAss.trim().length > 0) {
+        const assPath = resolveSafePathWithin(projectDir, 'chapters.ass');
+        if (assPath) await fsp.writeFile(assPath, body.chaptersAss, 'utf-8');
+      }
+
+      const job: AiStudioBotJobState = {
+        projectSlug: rawSlug,
+        status: 'launching_chrome',
+        task,
+        imagePlatform,
+        videoModel,
+        autoCloseChrome,
+        weLaunchedChrome: false,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        currentStage: 'Chrome CDP (9222) kontrol ediliyor...',
+        activeSceneLine: '',
+        generatedImagesCount: 0,
+        generatedVideosCount: 0,
+        logs: [
+          `[Otopilot] Görev başlatıldı: task=${task}, görsel=${imagePlatform}, video=${videoModel}, oto-kapat=${autoCloseChrome ? 'açık' : 'kapalı'}`,
+        ],
+        error: null,
+        exitCode: null,
+      };
+      const handle: AiStudioBotRuntimeHandle = {
+        botChild: null,
+        chromeChild: null,
+        stopRequested: false,
+        chromeClosed: false,
+      };
+      aiBotJobs.set(rawSlug, job);
+      aiBotHandles.set(rawSlug, handle);
+
+      const appendLogLine = (rawLine: string) => {
+        const cleaned = stripAnsiCodes(rawLine).trimEnd();
+        if (!cleaned.trim()) return;
+        job.logs.push(cleaned);
+        if (job.logs.length > MAX_AIBOT_LOG_LINES) {
+          job.logs = job.logs.slice(-MAX_AIBOT_LOG_LINES);
+        }
+
+        if (/Sahne\s*#?\d+|\[Sahne\s+\d+|===\s*Sahne/i.test(cleaned)) {
+          job.activeSceneLine = cleaned.trim().slice(0, 140);
+          job.currentStage = job.activeSceneLine;
+        }
+        if (
+          /gorsel.*(?:kaydedildi|indirildi)|resim.*(?:kaydedildi|indirildi)|media\/images\/[^\s]+\.(?:png|jpe?g|webp)/i.test(
+            cleaned
+          )
+        ) {
+          job.generatedImagesCount += 1;
+        }
+        if (
+          /video.*(?:kaydedildi|indirildi)|media\/ai_video\/[^\s]+\.mp4/i.test(cleaned)
+        ) {
+          job.generatedVideosCount += 1;
+        }
+        const sumImg = cleaned.match(/Indirilen YZ gorsel\s*:\s*(\d+)/i);
+        if (sumImg) {
+          const v = Number(sumImg[1]);
+          if (Number.isFinite(v)) job.generatedImagesCount = Math.max(job.generatedImagesCount, v);
+        }
+        const sumVid = cleaned.match(/Indirilen YZ video\s*:\s*(\d+)/i);
+        if (sumVid) {
+          const v = Number(sumVid[1]);
+          if (Number.isFinite(v)) job.generatedVideosCount = Math.max(job.generatedVideosCount, v);
+        }
+      };
+
+      const startAutopilotSequence = async () => {
+        try {
+          let cdpReady = await isChromeCdpReady(1500);
+          if (cdpReady) {
+            job.weLaunchedChrome = false;
+            appendLogLine('[Otopilot] Açık Chrome CDP (127.0.0.1:9222) bulundu; mevcut tarayıcıya bağlanılıyor.');
+          } else {
+            const chromeExe = findChromeExecutable();
+            if (!chromeExe) {
+              throw new Error(
+                'Google Chrome yürütülebilir dosyası bulunamadı. Lütfen Chrome kurun veya 9222 portunda manuel başlatın.'
+              );
+            }
+
+            const startupUrls: string[] = [];
+            if (task === 'images' || task === 'all') {
+              startupUrls.push(
+                imagePlatform === 'gemini'
+                  ? 'https://gemini.google.com/app'
+                  : 'https://aistudio.google.com/prompts/new_chat'
+              );
+            }
+            if (task === 'videos' || task === 'all') {
+              startupUrls.push('https://labs.google/fx/tools/flow');
+            }
+
+            await fsp.mkdir(CHROME_BOT_PROFILE_DIR, { recursive: true });
+            job.currentStage = 'İzole Bot Chrome başlatılıyor (port 9222)...';
+            appendLogLine(
+              `[Otopilot] İzole Bot Chrome başlatılıyor (${CHROME_BOT_PROFILE_DIR})...`
+            );
+
+            const chromeArgs = [
+              '--remote-debugging-port=9222',
+              `--user-data-dir=${CHROME_BOT_PROFILE_DIR}`,
+              '--no-first-run',
+              '--no-default-browser-check',
+              ...startupUrls,
+            ];
+
+            const chromeChild = spawn(chromeExe, chromeArgs, {
+              detached: false,
+              stdio: 'ignore',
+              windowsHide: false,
+            });
+            chromeChild.on('error', (err) => {
+              appendLogLine(`[Otopilot] Chrome başlatma uyarısı: ${err.message}`);
+            });
+            handle.chromeChild = chromeChild;
+            job.weLaunchedChrome = true;
+
+            const deadline = Date.now() + 15_000;
+            while (Date.now() < deadline) {
+              if (handle.stopRequested) {
+                await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+                job.status = 'stopped';
+                job.finishedAt = new Date().toISOString();
+                job.currentStage = 'Kullanıcı tarafından durduruldu';
+                return;
+              }
+              await new Promise((r) => setTimeout(r, 500));
+              if (await isChromeCdpReady(1200)) {
+                cdpReady = true;
+                break;
+              }
+            }
+
+            if (!cdpReady) {
+              await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+              throw new Error(
+                'Bot Chrome 15 saniye içinde 9222 CDP portunu açmadı. Açık başka bir ChromeAIBotProfile penceresi varsa kapatıp tekrar deneyin.'
+              );
+            }
+            appendLogLine('[Otopilot] İzole Bot Chrome hazır (127.0.0.1:9222). AIStudioBot başlatılıyor...');
+          }
+
+          if (handle.stopRequested) {
+            await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+            job.status = 'stopped';
+            job.finishedAt = new Date().toISOString();
+            job.currentStage = 'Kullanıcı tarafından durduruldu';
+            return;
+          }
+
+          job.status = 'running';
+          job.currentStage = 'AIStudioBot çalışıyor...';
+
+          const pyArgs = [
+            '--timeline',
+            timelinePath,
+            '--task',
+            task,
+            '--image-platform',
+            imagePlatform,
+            '--video-model',
+            videoModel,
+            '--mode',
+            'auto',
+          ];
+
+          const candidates: Array<{ cmd: string; fullArgs: string[] }> =
+            process.platform === 'win32'
+              ? [
+                  { cmd: 'python', fullArgs: [AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                  { cmd: 'py', fullArgs: ['-3', AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                ]
+              : [
+                  { cmd: 'python3', fullArgs: [AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                  { cmd: 'python', fullArgs: [AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                ];
+
+          const launchBotCandidate = (idx: number) => {
+            const { cmd, fullArgs } = candidates[idx];
+            let stdoutBuf = '';
+            let stderrBuf = '';
+            let botChild: ChildProcess;
+            try {
+              botChild = spawn(cmd, fullArgs, {
+                cwd: AI_STUDIO_BOT_DIR,
+                env: {
+                  ...process.env,
+                  PYTHONIOENCODING: 'utf-8',
+                  PYTHONUTF8: '1',
+                  PYTHONUNBUFFERED: '1',
+                  NO_COLOR: '1',
+                  COLUMNS: '140',
+                },
+                windowsHide: true,
+              });
+            } catch (spawnErr) {
+              if (idx + 1 < candidates.length) {
+                launchBotCandidate(idx + 1);
+                return;
+              }
+              job.status = 'error';
+              job.finishedAt = new Date().toISOString();
+              job.error =
+                spawnErr instanceof Error ? spawnErr.message : 'AIStudioBot süreci başlatılamadı.';
+              appendLogLine(`HATA: ${job.error}`);
+              void closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+              return;
+            }
+
+            handle.botChild = botChild;
+
+            const feedBuffer = (chunk: Buffer, isStderr: boolean) => {
+              const text = chunk.toString('utf-8');
+              if (isStderr) {
+                stderrBuf += text;
+                const lines = stderrBuf.split('\n');
+                stderrBuf = lines.pop() || '';
+                lines.forEach(appendLogLine);
+              } else {
+                stdoutBuf += text;
+                const lines = stdoutBuf.split('\n');
+                stdoutBuf = lines.pop() || '';
+                lines.forEach(appendLogLine);
+              }
+            };
+
+            botChild.stdout?.on('data', (c: Buffer) => feedBuffer(c, false));
+            botChild.stderr?.on('data', (c: Buffer) => feedBuffer(c, true));
+
+            botChild.on('error', (err: NodeJS.ErrnoException) => {
+              if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
+                launchBotCandidate(idx + 1);
+                return;
+              }
+              job.status = 'error';
+              job.finishedAt = new Date().toISOString();
+              job.error = `AIStudioBot çalıştırılamadı: ${err.message}`;
+              appendLogLine(`HATA: ${job.error}`);
+              void closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+            });
+
+            botChild.on('close', (code) => {
+              if (stdoutBuf.trim()) appendLogLine(stdoutBuf);
+              if (stderrBuf.trim()) appendLogLine(stderrBuf);
+              handle.botChild = null;
+              job.exitCode = typeof code === 'number' ? code : 1;
+              job.finishedAt = new Date().toISOString();
+
+              const finalize = async () => {
+                if (job.weLaunchedChrome && job.autoCloseChrome !== false && handle.chromeChild) {
+                  await new Promise((r) => setTimeout(r, 800));
+                  await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+                }
+                if (handle.stopRequested) {
+                  job.status = 'stopped';
+                  job.currentStage = 'Kullanıcı tarafından durduruldu';
+                } else if (job.exitCode === 0) {
+                  job.status = 'done';
+                  job.currentStage = 'AIStudioBot otopilot tamamlandı!';
+                  appendLogLine('[Otopilot] İş başarıyla tamamlandı.');
+                } else {
+                  const lastErr =
+                    [...job.logs].reverse().find((l) => /HATA|Error|Traceback|KOTA/i.test(l)) ||
+                    job.logs[job.logs.length - 1] ||
+                    `bot.py hata kodu ile çıktı (${job.exitCode}).`;
+                  job.error = lastErr;
+                  job.status = 'error';
+                  job.currentStage = 'Otopilot hata ile durdu';
+                }
+              };
+              void finalize();
+            });
+          };
+
+          launchBotCandidate(0);
+        } catch (seqErr) {
+          const errMsg = seqErr instanceof Error ? seqErr.message : 'Otopilot başlatılamadı.';
+          job.status = 'error';
+          job.finishedAt = new Date().toISOString();
+          job.error = errMsg;
+          job.currentStage = 'Otopilot başlatılamadı';
+          appendLogLine(`HATA: ${errMsg}`);
+          await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+        }
+      };
+
+      void startAutopilotSequence();
+
+      res.status(202).json({
+        ok: true,
+        started: true,
+        job,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AIStudioBot otopilot başlatılamadı.';
+      console.error('[/api/projects/:slug/run-aistudiobot] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/projects/:slug/aistudiobot-status', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const existing = aiBotJobs.get(rawSlug) || makeIdleAiBotJob(rawSlug);
+      res.json({
+        ok: true,
+        job: existing,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AIStudioBot durumu alınamadı.';
+      console.error('[/api/projects/:slug/aistudiobot-status] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/stop-aistudiobot', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const job = aiBotJobs.get(rawSlug);
+      const handle = aiBotHandles.get(rawSlug);
+      if (!job || !handle || (job.status !== 'launching_chrome' && job.status !== 'running')) {
+        res.json({
+          ok: true,
+          stopped: false,
+          message: 'Bu proje için çalışan aktif bir AIStudioBot oturumu yok.',
+          job: job || makeIdleAiBotJob(rawSlug),
+        });
+        return;
+      }
+
+      handle.stopRequested = true;
+      const appendLogLine = (line: string) => {
+        job.logs.push(line);
+        if (job.logs.length > MAX_AIBOT_LOG_LINES) {
+          job.logs = job.logs.slice(-MAX_AIBOT_LOG_LINES);
+        }
+      };
+      appendLogLine('[Otopilot] Durdurma isteği alındı, bot süreci sonlandırılıyor...');
+
+      if (handle.botChild) {
+        await killProcessTree(handle.botChild);
+        handle.botChild = null;
+      }
+      await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+
+      job.status = 'stopped';
+      job.finishedAt = new Date().toISOString();
+      job.currentStage = 'Kullanıcı tarafından durduruldu';
+
+      res.json({
+        ok: true,
+        stopped: true,
+        message: 'AIStudioBot otopilot durduruldu.',
+        job,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AIStudioBot durdurulamadı.';
+      console.error('[/api/projects/:slug/stop-aistudiobot] error:', msg);
       res.status(500).json({ error: msg });
     }
   });
