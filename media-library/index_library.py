@@ -21,6 +21,7 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -82,6 +83,11 @@ MIN_QUALITY_HEIGHT = 560
 MIN_QUALITY_ASPECT = 1.2
 MIN_QUALITY_VIDEO_SEC = 2.0
 QUARANTINE_DIR_NAME = "_ELENENLER"
+DUPLICATE_QUARANTINE_DIR_NAME = "_quarantine_duplicates"
+QUARANTINE_DIR_NAMES = {QUARANTINE_DIR_NAME, DUPLICATE_QUARANTINE_DIR_NAME}
+DEFAULT_IMAGE_DHASH_THRESHOLD = 4
+DEFAULT_VIDEO_DHASH_THRESHOLD = 5
+DEFAULT_VIDEO_DURATION_TOLERANCE_SEC = 0.6
 
 TR_MAP = str.maketrans({
     "ç": "c", "ğ": "g", "ı": "i", "İ": "i", "ö": "o", "ş": "s", "ü": "u",
@@ -1278,7 +1284,7 @@ def _extract_archive_root(file_path_str: str) -> str:
     parent = p.parent
     if parent.name in CATEGORY_SET:
         parent = parent.parent
-    if parent.name == QUARANTINE_DIR_NAME:
+    if parent.name in QUARANTINE_DIR_NAMES:
         parent = parent.parent
     return str(parent)
 
@@ -1361,9 +1367,9 @@ def _cleanup_empty_archive_dirs(file_path: Path) -> None:
         if parent.is_dir() and parent.name in CATEGORY_SET and not any(parent.iterdir()):
             retry_win_file_op(parent.rmdir, max_retries=3, delay_sec=0.1)
             grand = parent.parent
-            if grand.is_dir() and grand.name == QUARANTINE_DIR_NAME and not any(grand.iterdir()):
+            if grand.is_dir() and grand.name in QUARANTINE_DIR_NAMES and not any(grand.iterdir()):
                 retry_win_file_op(grand.rmdir, max_retries=3, delay_sec=0.1)
-        elif parent.is_dir() and parent.name == QUARANTINE_DIR_NAME and not any(parent.iterdir()):
+        elif parent.is_dir() and parent.name in QUARANTINE_DIR_NAMES and not any(parent.iterdir()):
             retry_win_file_op(parent.rmdir, max_retries=3, delay_sec=0.1)
     except OSError:
         pass
@@ -2122,7 +2128,7 @@ def scan_media_files(
 
         for root_dir, dirnames, filenames in os.walk(src_path):
             current_dir = Path(root_dir).resolve()
-            if current_dir.name == QUARANTINE_DIR_NAME:
+            if current_dir.name in QUARANTINE_DIR_NAMES:
                 dirnames[:] = []
                 continue
             # Hedef klasor kaynagin alt klasoruyse sonsuz donguyu engelle
@@ -2134,7 +2140,7 @@ def scan_media_files(
                 except Exception:
                     pass
             dirnames[:] = sorted(
-                d for d in dirnames if not d.startswith(".") and d != QUARANTINE_DIR_NAME
+                d for d in dirnames if not d.startswith(".") and d not in QUARANTINE_DIR_NAMES
             )
             for fname in sorted(filenames):
                 fp = current_dir / fname
@@ -2248,18 +2254,27 @@ def run_undo(
         restored += 1
         print(f"  [GERI ALINDI] {dst_curr.name} -> {src_orig}", flush=True)
 
-        # local_library.json yolunu eski haline dondur
+        # local_library.json yolunu eski haline dondur (veya duplikasyon karantinasindan cikarilani geri ekle)
         item = items_by_id.get(item_id) or items_by_path.get(str(dst_curr.resolve()).lower())
         if item is not None:
             item["path"] = str(src_orig.resolve())
             item["filename"] = src_orig.name
+        elif isinstance(entry.get("removedItem"), dict):
+            restored_item = dict(entry["removedItem"])
+            restored_item["path"] = str(src_orig.resolve())
+            restored_item["filename"] = src_orig.name
+            library["items"].append(restored_item)
+            r_id = str(restored_item.get("id") or "")
+            if r_id:
+                items_by_id[r_id] = restored_item
+            items_by_path[str(src_orig.resolve()).lower()] = restored_item
 
-    # Bosalan hedef kategori ve _ELENENLER klasorlerini nazikce temizle
+    # Bosalan hedef kategori ve karantina klasorlerini nazikce temizle
     for d in touched_dirs:
         try:
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
-                if d.parent.name == QUARANTINE_DIR_NAME and not any(d.parent.iterdir()):
+                if d.parent.name in QUARANTINE_DIR_NAMES and not any(d.parent.iterdir()):
                     d.parent.rmdir()
         except OSError:
             pass
@@ -3480,6 +3495,903 @@ def run_move_rejected(
     }
 
 
+# =============================================================================
+# 0-AI 3 KATMANLI DUPLIKASYON (KOPYA & IKIZ) TARAMA VE GUVENLI KARANTINA MOTORU
+# =============================================================================
+
+_QUALITY_VERDICT_RANK = {
+    "keep": 3,
+    "review": 2,
+    "": 1,
+    "reject": 0,
+}
+
+_MATCH_TYPE_LABELS_TR = {
+    "exact": "Kesin Kopya",
+    "visual_image": "Gorsel Ikiz",
+    "visual_video": "Video Ikiz",
+}
+
+
+def _hamming_distance_64(h1: int, h2: int) -> int:
+    xor_val = (int(h1) ^ int(h2)) & ((1 << 64) - 1)
+    if hasattr(xor_val, "bit_count"):
+        return xor_val.bit_count()
+    return bin(xor_val).count("1")
+
+
+def compute_pil_dhash(img: Any) -> int:
+    """
+    Pillow goruntusunden 9x8 gri tonlamali 64-bit dHash (perceptual difference hash) uretir.
+    """
+    from PIL import Image, ImageOps
+
+    work = img
+    try:
+        work = ImageOps.exif_transpose(img)
+    except Exception:
+        work = img
+
+    resampling = getattr(Image, "Resampling", Image)
+    lanczos = getattr(resampling, "LANCZOS", getattr(Image, "BICUBIC", 3))
+    gray = work.convert("L").resize((9, 8), lanczos)
+    pixels = gray.tobytes()
+
+    bits = 0
+    for row in range(8):
+        row_off = row * 9
+        for col in range(8):
+            bits = (bits << 1) | (1 if pixels[row_off + col] > pixels[row_off + col + 1] else 0)
+    return bits
+
+
+def compute_image_info_and_dhash(file_path: Path) -> Tuple[int, int, Optional[int]]:
+    """
+    Tek acista goruntunun gercek (EXIF duzeltmeli) cozunurlugunu ve 64-bit dHash degerini dondurur.
+    """
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(file_path) as raw_img:
+            try:
+                img = ImageOps.exif_transpose(raw_img)
+            except Exception:
+                img = raw_img
+            width, height = img.size
+            dhash = compute_pil_dhash(img)
+            return int(width or 0), int(height or 0), dhash
+    except Exception:
+        return 0, 0, None
+
+
+def extract_video_mid_frame_dhash(
+    file_path: Path,
+    duration_sec: Optional[float],
+    ffmpeg_bin: Optional[str] = None,
+) -> Optional[int]:
+    """
+    Videonun %50 anindaki orta karesini FFmpeg ile bellege PNG olarak cikarip 64-bit dHash hesaplar.
+    """
+    from PIL import Image
+
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
+    dur = float(duration_sec) if (duration_sec is not None and duration_sec > 0.1) else 0.0
+    mid_ts = max(0.0, round(dur * 0.50, 3)) if dur > 0.0 else 0.0
+
+    def _run_extract(seek_ts: Optional[float]) -> bytes:
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+        if seek_ts is not None and seek_ts > 0.0:
+            cmd.extend(["-ss", f"{seek_ts:.3f}"])
+        cmd.extend([
+            "-i", str(file_path),
+            "-frames:v", "1",
+            "-f", "image2pipe",
+            "-vcodec", "png",
+            "pipe:1",
+        ])
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+        return b""
+
+    raw_png = _run_extract(mid_ts if mid_ts > 0.0 else None)
+    if not raw_png and mid_ts > 0.0:
+        raw_png = _run_extract(None)
+    if not raw_png:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(raw_png)) as img:
+            return compute_pil_dhash(img)
+    except Exception:
+        return None
+
+
+def generate_duplicate_thumbnail_jpeg(
+    file_path: Path,
+    media_kind: str,
+    duration_sec: Optional[float] = None,
+    max_width: int = 240,
+    max_height: int = 160,
+    ffmpeg_bin: Optional[str] = None,
+) -> bytes:
+    """
+    Duplikasyon sonuclari onizlemesi icin hafif JPEG thumbnail uretir (Windows dosya kilidi birakmaz).
+    """
+    from PIL import Image, ImageOps
+
+    fp = Path(file_path)
+    if media_kind == "image":
+        resampling = getattr(Image, "Resampling", Image)
+        lanczos = getattr(resampling, "LANCZOS", getattr(Image, "BICUBIC", 3))
+        with Image.open(fp) as raw_img:
+            try:
+                img = ImageOps.exif_transpose(raw_img)
+            except Exception:
+                img = raw_img
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            elif img.mode == "L":
+                img = img.convert("RGB")
+            img.thumbnail((max_width, max_height), lanczos)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=80, optimize=True)
+            return buf.getvalue()
+
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
+    dur = float(duration_sec) if (duration_sec is not None and duration_sec > 0.1) else 0.0
+    mid_ts = max(0.0, round(dur * 0.50, 3)) if dur > 0.0 else 0.0
+    scale_filter = f"scale='min({max_width},iw)':'min({max_height},ih)':force_original_aspect_ratio=decrease"
+
+    def _run_thumb(seek_ts: Optional[float]) -> bytes:
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+        if seek_ts is not None and seek_ts > 0.0:
+            cmd.extend(["-ss", f"{seek_ts:.3f}"])
+        cmd.extend([
+            "-i", str(fp),
+            "-vf", scale_filter,
+            "-frames:v", "1",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-q:v", "5",
+            "pipe:1",
+        ])
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+        return b""
+
+    raw_jpg = _run_thumb(mid_ts if mid_ts > 0.0 else None)
+    if not raw_jpg and mid_ts > 0.0:
+        raw_jpg = _run_thumb(None)
+    if not raw_jpg:
+        raise RuntimeError(f"Video onizleme karesi cikarilamadi: {fp.name}")
+    return raw_jpg
+
+
+def _duplicate_winner_sort_key(rec: Dict[str, Any]) -> Tuple[int, int, int, int, int, str]:
+    """
+    Akilli 'En Iyiyi Tut' (Keep Winner) siralama anahtari (kucuk deger = daha yuksek oncelik):
+    1) qualityVerdict: KEEP > REVIEW > (belirsiz/indekssiz) > REJECT
+    2) En yuksek cozunurluk (width * height)
+    3) Daha buyuk dosya boyutu (sizeBytes)
+    4) Daha zengin etiket sayisi (tagsTr + tagsEn)
+    5) Katalogda indeksli olma durumu
+    6) Deterministik yol siralamasi
+    """
+    verdict = str(rec.get("qualityVerdict") or "").strip().lower()
+    v_rank = _QUALITY_VERDICT_RANK.get(verdict, 1)
+    width = max(0, int(rec.get("width") or 0))
+    height = max(0, int(rec.get("height") or 0))
+    resolution = width * height
+    size_bytes = max(0, int(rec.get("sizeBytes") or 0))
+    tag_count = max(0, int(rec.get("tagCount") or 0))
+    is_indexed = 1 if rec.get("isIndexed") else 0
+    path_key = str(rec.get("path") or "").lower()
+    return (-v_rank, -resolution, -size_bytes, -tag_count, -is_indexed, path_key)
+
+
+def _describe_winner_reason(winner: Dict[str, Any], others: List[Dict[str, Any]]) -> str:
+    if not others:
+        return "Ana dosya"
+    w_v = str(winner.get("qualityVerdict") or "").strip().lower()
+    w_rank = _QUALITY_VERDICT_RANK.get(w_v, 1)
+    if any(_QUALITY_VERDICT_RANK.get(str(o.get("qualityVerdict") or "").strip().lower(), 1) < w_rank for o in others):
+        if w_v:
+            return f"Kalite onceligi ({w_v.upper()})"
+    w_res = int(winner.get("resolution") or 0)
+    if w_res > 0 and any(int(o.get("resolution") or 0) < w_res for o in others):
+        return f"En yuksek cozunurluk ({winner.get('width', 0)}x{winner.get('height', 0)})"
+    w_sz = int(winner.get("sizeBytes") or 0)
+    if any(int(o.get("sizeBytes") or 0) < w_sz for o in others):
+        return "Daha buyuk dosya boyutu"
+    w_tags = int(winner.get("tagCount") or 0)
+    if any(int(o.get("tagCount") or 0) < w_tags for o in others):
+        return f"Daha zengin etiket ({w_tags})"
+    if winner.get("isIndexed") and any(not o.get("isIndexed") for o in others):
+        return "Katalogda kayitli ana kopya"
+    return "Secilen ana dosya"
+
+
+def _dhash_band_specs(threshold: int) -> List[Tuple[int, int]]:
+    """
+    Guvercin yuvasi ilkesi (Pigeonhole Principle):
+    64-bit dHash'i (threshold + 1) ayrik banda boler.
+    Hamming mesafesi <= threshold olan iki hash EN AZ BIR bandda birebir eslesir.
+    """
+    num_bands = max(1, min(8, int(threshold) + 1))
+    base_width = 64 // num_bands
+    extra = 64 % num_bands
+    specs: List[Tuple[int, int]] = []
+    shift = 0
+    for i in range(num_bands):
+        width = base_width + (1 if i < extra else 0)
+        mask = (1 << width) - 1
+        specs.append((shift, mask))
+        shift += width
+    return specs
+
+
+def find_duplicates(
+    target_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    library_path: Path = DEFAULT_LIBRARY_PATH,
+    image_hamming_threshold: int = DEFAULT_IMAGE_DHASH_THRESHOLD,
+    video_hamming_threshold: int = DEFAULT_VIDEO_DHASH_THRESHOLD,
+    video_duration_tolerance_sec: float = DEFAULT_VIDEO_DURATION_TOLERANCE_SEC,
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """
+    3 Katmanli 0-AI Duplikasyon Tarama Motoru:
+      - Katman 1 (exact): SHA-256 birebir ayni bayt kopyalari (resim + video)
+      - Katman 2 (visual_image): Pillow 9x8 gri 64-bit dHash, Hamming mesafesi <= 4
+      - Katman 3 (visual_video): Yakin sureli (+-0.6 sn) videolarin %50 orta kare 64-bit dHash, Hamming <= 5
+    Her grupta Keep Winner kuraliyla (KEEP > REVIEW > REJECT, cozunurluk, boyut, etiket) 1 ana dosya secer.
+    """
+    t0 = time.monotonic()
+
+    def _emit(stage: str, message: str, done: int = 0, total: int = 0) -> None:
+        if progress_cb is not None:
+            pct = round((done / float(total)) * 100.0, 1) if total > 0 else 0.0
+            try:
+                progress_cb({
+                    "stage": stage,
+                    "message": message,
+                    "done": done,
+                    "total": total,
+                    "percent": pct,
+                })
+            except Exception:
+                pass
+
+    lib_path = Path(library_path)
+    library = load_library(lib_path) if lib_path.is_file() else {"items": []}
+    lib_items: List[Dict[str, Any]] = [it for it in library.get("items", []) if isinstance(it, dict)]
+
+    # Katalog indeksini dosya yoluna gore haritala (verdict, etiketler, cozunurluk/sure onbellegi icin)
+    lib_by_path: Dict[str, Dict[str, Any]] = {}
+    for it in lib_items:
+        p_str = str(it.get("path") or it.get("filePath") or "").strip()
+        if not p_str:
+            continue
+        try:
+            key = str(Path(p_str).resolve()).lower()
+        except OSError:
+            key = p_str.lower()
+        lib_by_path[key] = it
+
+    # Taranacak kaynak klasorleri belirle
+    scan_roots: List[Path] = []
+    if target_dirs:
+        for td in target_dirs:
+            raw = str(td or "").strip()
+            if not raw:
+                continue
+            p = Path(raw).resolve()
+            if p.exists():
+                scan_roots.append(p)
+    else:
+        folders_summary = summarize_library_folders(lib_items)
+        for af in folders_summary.get("activeFolders", []):
+            af_path = Path(str(af.get("path") or "")).resolve()
+            if af_path.is_dir():
+                scan_roots.append(af_path)
+
+    _emit("discover", "Medya dosyalari taranıyor...", 0, 0)
+    discovered: List[Tuple[Path, str]] = []
+    seen_paths: set[str] = set()
+
+    if scan_roots:
+        for fp, kind in scan_media_files(scan_roots, media_filter="all"):
+            key = str(fp.resolve()).lower()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                discovered.append((fp.resolve(), kind))
+    elif not target_dirs:
+        # Katalogdaki mevcut dosyalari yedek kaynak olarak tara
+        for it in lib_items:
+            p_str = str(it.get("path") or it.get("filePath") or "").strip()
+            if not p_str:
+                continue
+            fp = Path(p_str)
+            if not fp.is_file():
+                continue
+            if any(part in QUARANTINE_DIR_NAMES for part in fp.parts):
+                continue
+            ext = fp.suffix.lower()
+            if ext not in ALL_MEDIA_EXTS:
+                continue
+            kind = "image" if ext in IMAGE_EXTS else "video"
+            key = str(fp.resolve()).lower()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                discovered.append((fp.resolve(), kind))
+
+    total_files = len(discovered)
+    inferred_root = str(scan_roots[0]) if scan_roots else ""
+    if not inferred_root and discovered:
+        inferred_root = _extract_archive_root(str(discovered[0][0]))
+
+    if total_files == 0:
+        return {
+            "ok": True,
+            "scannedCount": 0,
+            "imageCount": 0,
+            "videoCount": 0,
+            "groupCount": 0,
+            "exactGroupCount": 0,
+            "visualImageGroupCount": 0,
+            "visualVideoGroupCount": 0,
+            "duplicateFileCount": 0,
+            "reclaimableBytes": 0,
+            "elapsedSec": round(time.monotonic() - t0, 2),
+            "scannedFolders": [str(p) for p in scan_roots],
+            "inferredArchiveRoot": inferred_root,
+            "thresholds": {
+                "imageHamming": int(image_hamming_threshold),
+                "videoHamming": int(video_hamming_threshold),
+                "videoDurationToleranceSec": float(video_duration_tolerance_sec),
+            },
+            "groups": [],
+        }
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+
+    # Katman 1 + Katman 2 on hazirlik: SHA-256, boyut, cozunurluk/sure ve resim dHash
+    records: List[Dict[str, Any]] = []
+    image_count = 0
+    video_count = 0
+
+    for idx, (fp, kind) in enumerate(discovered, start=1):
+        if idx == 1 or idx % 25 == 0 or idx == total_files:
+            _emit(
+                "hash",
+                f"Katman 1 & 2 (SHA-256 + Resim dHash): {idx}/{total_files} · {fp.name}",
+                idx,
+                total_files,
+            )
+        try:
+            size_bytes = fp.stat().st_size
+        except OSError:
+            continue
+        try:
+            sha256_hex = compute_sha256(fp)
+        except OSError:
+            continue
+
+        path_str = str(fp)
+        cat_item = lib_by_path.get(path_str.lower())
+        is_indexed = cat_item is not None
+
+        width = 0
+        height = 0
+        duration_sec: Optional[float] = None
+        dhash_int: Optional[int] = None
+
+        if kind == "image":
+            image_count += 1
+            width, height, dhash_int = compute_image_info_and_dhash(fp)
+            if (width <= 0 or height <= 0) and cat_item is not None:
+                width = int(cat_item.get("width") or 0)
+                height = int(cat_item.get("height") or 0)
+        else:
+            video_count += 1
+            reused_probe = False
+            if (
+                cat_item is not None
+                and str(cat_item.get("sha256") or "") == sha256_hex
+                and int(cat_item.get("width") or 0) > 0
+                and int(cat_item.get("height") or 0) > 0
+                and cat_item.get("durationSec") is not None
+            ):
+                width = int(cat_item.get("width") or 0)
+                height = int(cat_item.get("height") or 0)
+                try:
+                    duration_sec = float(cat_item["durationSec"])
+                    reused_probe = True
+                except (TypeError, ValueError):
+                    reused_probe = False
+            if not reused_probe and ffprobe_bin:
+                meta = probe_media_metadata(fp, "video", ffprobe_bin=ffprobe_bin)
+                width = int(meta.get("width") or 0)
+                height = int(meta.get("height") or 0)
+                duration_sec = meta.get("durationSec")
+
+        tags_tr = cat_item.get("tagsTr") if isinstance(cat_item, dict) and isinstance(cat_item.get("tagsTr"), list) else []
+        tags_en = cat_item.get("tagsEn") if isinstance(cat_item, dict) and isinstance(cat_item.get("tagsEn"), list) else []
+        verdict = str(cat_item.get("qualityVerdict") or "").strip().lower() if isinstance(cat_item, dict) else ""
+        q_score = cat_item.get("qualityScore") if isinstance(cat_item, dict) else None
+
+        records.append({
+            "path": path_str,
+            "filename": fp.name,
+            "folder": str(fp.parent),
+            "mediaKind": kind,
+            "sizeBytes": int(size_bytes),
+            "width": int(width),
+            "height": int(height),
+            "resolution": int(width) * int(height),
+            "durationSec": round(float(duration_sec), 2) if duration_sec is not None else None,
+            "sha256": sha256_hex,
+            "dhash": dhash_int,
+            "dhashHex": f"{dhash_int:016x}" if dhash_int is not None else "",
+            "id": str(cat_item.get("id") or "") if isinstance(cat_item, dict) else "",
+            "titleTr": str(cat_item.get("titleTr") or "") if isinstance(cat_item, dict) else "",
+            "category": str(cat_item.get("category") or "") if isinstance(cat_item, dict) else "",
+            "qualityVerdict": verdict,
+            "qualityScore": q_score,
+            "tagCount": len(tags_tr) + len(tags_en),
+            "isIndexed": is_indexed,
+        })
+
+    n = len(records)
+    if n < 2:
+        return {
+            "ok": True,
+            "scannedCount": n,
+            "imageCount": image_count,
+            "videoCount": video_count,
+            "groupCount": 0,
+            "exactGroupCount": 0,
+            "visualImageGroupCount": 0,
+            "visualVideoGroupCount": 0,
+            "duplicateFileCount": 0,
+            "reclaimableBytes": 0,
+            "elapsedSec": round(time.monotonic() - t0, 2),
+            "scannedFolders": [str(p) for p in scan_roots],
+            "inferredArchiveRoot": inferred_root,
+            "thresholds": {
+                "imageHamming": int(image_hamming_threshold),
+                "videoHamming": int(video_hamming_threshold),
+                "videoDurationToleranceSec": float(video_duration_tolerance_sec),
+            },
+            "groups": [],
+        }
+
+    # Disjoint Set Union (Union-Find) — her dosya yalnizca tek bir grupta yer alir
+    parent_uf = list(range(n))
+
+    def uf_find(x: int) -> int:
+        while parent_uf[x] != x:
+            parent_uf[x] = parent_uf[parent_uf[x]]
+            x = parent_uf[x]
+        return x
+
+    def uf_union(a: int, b: int) -> None:
+        ra, rb = uf_find(a), uf_find(b)
+        if ra != rb:
+            parent_uf[rb] = ra
+
+    # --- KATMAN 1: KESIN KOPYA (SHA-256) ---
+    sha_buckets: Dict[str, List[int]] = {}
+    for i, rec in enumerate(records):
+        sha_buckets.setdefault(rec["sha256"], []).append(i)
+
+    # Her benzersiz SHA-256 icin tek temsilci sec (Katman 2 ve 3'te tekrar isi onler)
+    exact_reps: List[int] = []
+    for idxs in sha_buckets.values():
+        rep = idxs[0]
+        for other in idxs[1:]:
+            uf_union(rep, other)
+        exact_reps.append(rep)
+
+    # --- KATMAN 2: GORSEL IKIZ (RESIMLER · dHash Hamming <= image_hamming_threshold) ---
+    img_reps = [i for i in exact_reps if records[i]["mediaKind"] == "image" and records[i]["dhash"] is not None]
+    _emit("visual_image", f"Katman 2: {len(img_reps)} benzersiz resim dHash ile karsilastiriliyor...", 0, len(img_reps))
+
+    if len(img_reps) >= 2:
+        img_thresh = max(0, int(image_hamming_threshold))
+        band_specs = _dhash_band_specs(img_thresh)
+        buckets: List[Dict[int, List[int]]] = [{} for _ in band_specs]
+
+        for pos, rep_idx in enumerate(img_reps):
+            h_val = int(records[rep_idx]["dhash"])
+            checked: set[int] = set()
+            for b_i, (shift, mask) in enumerate(band_specs):
+                key = (h_val >> shift) & mask
+                cand_list = buckets[b_i].get(key)
+                if cand_list:
+                    for other_idx in cand_list:
+                        if other_idx in checked:
+                            continue
+                        checked.add(other_idx)
+                        if _hamming_distance_64(h_val, int(records[other_idx]["dhash"])) <= img_thresh:
+                            uf_union(rep_idx, other_idx)
+                buckets[b_i].setdefault(key, []).append(rep_idx)
+            if pos + 1 == len(img_reps) or (pos + 1) % 250 == 0:
+                _emit("visual_image", f"Katman 2: {pos + 1}/{len(img_reps)} resim karsilastirildi", pos + 1, len(img_reps))
+
+    # --- KATMAN 3: VIDEO IKIZ (SURE +-0.6 sn + %50 ORTA KARE dHash <= video_hamming_threshold) ---
+    vid_reps = [
+        i for i in exact_reps
+        if records[i]["mediaKind"] == "video" and records[i]["durationSec"] is not None and float(records[i]["durationSec"]) > 0
+    ]
+    vid_reps.sort(key=lambda i: float(records[i]["durationSec"]))
+
+    # Yalnizca baska bir videoya +-tolerance sn yakinliginda olan videolardan orta kare cikar
+    vid_tol = max(0.0, float(video_duration_tolerance_sec))
+    vid_thresh = max(0, int(video_hamming_threshold))
+    candidate_vid_indices: set[int] = set()
+    for pos in range(len(vid_reps)):
+        d_i = float(records[vid_reps[pos]]["durationSec"])
+        j = pos + 1
+        while j < len(vid_reps) and (float(records[vid_reps[j]]["durationSec"]) - d_i) <= vid_tol:
+            candidate_vid_indices.add(vid_reps[pos])
+            candidate_vid_indices.add(vid_reps[j])
+            j += 1
+
+    ordered_vid_cands = [i for i in vid_reps if i in candidate_vid_indices]
+    if ordered_vid_cands and ffmpeg_bin:
+        total_vc = len(ordered_vid_cands)
+        for v_pos, rep_idx in enumerate(ordered_vid_cands, start=1):
+            rec = records[rep_idx]
+            _emit(
+                "visual_video",
+                f"Katman 3 (Video orta kare dHash): {v_pos}/{total_vc} · {rec['filename']}",
+                v_pos,
+                total_vc,
+            )
+            vh = extract_video_mid_frame_dhash(
+                Path(rec["path"]),
+                rec["durationSec"],
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if vh is not None:
+                # Ayni SHA-256'li tum kopyalara da ayni dHash'i yaz
+                for m_idx in sha_buckets.get(rec["sha256"], [rep_idx]):
+                    records[m_idx]["dhash"] = vh
+                    records[m_idx]["dhashHex"] = f"{vh:016x}"
+
+        # Sliding window ile sure +-0.6 sn icindeki videolari karsilastir
+        for pos in range(len(ordered_vid_cands)):
+            idx_a = ordered_vid_cands[pos]
+            h_a = records[idx_a]["dhash"]
+            if h_a is None:
+                continue
+            d_a = float(records[idx_a]["durationSec"])
+            j = pos + 1
+            while j < len(ordered_vid_cands):
+                idx_b = ordered_vid_cands[j]
+                if (float(records[idx_b]["durationSec"]) - d_a) > vid_tol:
+                    break
+                h_b = records[idx_b]["dhash"]
+                if h_b is not None and _hamming_distance_64(int(h_a), int(h_b)) <= vid_thresh:
+                    uf_union(idx_a, idx_b)
+                j += 1
+
+    # Bilesenleri gruplara cevir
+    components: Dict[int, List[int]] = {}
+    for i in range(n):
+        root = uf_find(i)
+        components.setdefault(root, []).append(i)
+
+    groups: List[Dict[str, Any]] = []
+    exact_group_count = 0
+    visual_image_group_count = 0
+    visual_video_group_count = 0
+    duplicate_file_count = 0
+    total_reclaimable_bytes = 0
+
+    for member_indices in components.values():
+        if len(member_indices) < 2:
+            continue
+        members = [records[i] for i in member_indices]
+        unique_shas = {m["sha256"] for m in members}
+        media_kind = members[0]["mediaKind"]
+
+        if len(unique_shas) == 1:
+            match_type = "exact"
+            exact_group_count += 1
+        elif media_kind == "image":
+            match_type = "visual_image"
+            visual_image_group_count += 1
+        else:
+            match_type = "visual_video"
+            visual_video_group_count += 1
+
+        members.sort(key=_duplicate_winner_sort_key)
+        winner = members[0]
+        others = members[1:]
+        winner_reason = _describe_winner_reason(winner, others)
+        winner_dhash = winner.get("dhash")
+        winner_sha = winner.get("sha256")
+
+        group_items: List[Dict[str, Any]] = []
+        max_hamming = 0
+        group_reclaimable = 0
+
+        for m_i, m in enumerate(members):
+            is_winner = (m_i == 0)
+            if m["sha256"] == winner_sha:
+                h_dist = 0
+            elif winner_dhash is not None and m.get("dhash") is not None:
+                h_dist = _hamming_distance_64(int(winner_dhash), int(m["dhash"]))
+            else:
+                h_dist = 0
+            if h_dist > max_hamming:
+                max_hamming = h_dist
+            if not is_winner:
+                group_reclaimable += int(m["sizeBytes"])
+
+            group_items.append({
+                "path": m["path"],
+                "filename": m["filename"],
+                "folder": m["folder"],
+                "mediaKind": m["mediaKind"],
+                "sizeBytes": m["sizeBytes"],
+                "width": m["width"],
+                "height": m["height"],
+                "resolution": m["resolution"],
+                "durationSec": m["durationSec"],
+                "sha256": m["sha256"],
+                "dhashHex": m["dhashHex"],
+                "hammingDistance": h_dist,
+                "id": m["id"],
+                "titleTr": m["titleTr"],
+                "category": m["category"],
+                "qualityVerdict": m["qualityVerdict"],
+                "qualityScore": m["qualityScore"],
+                "tagCount": m["tagCount"],
+                "isIndexed": m["isIndexed"],
+                "isWinner": is_winner,
+                "recommendedAction": "keep" if is_winner else "quarantine",
+                "winnerReason": winner_reason if is_winner else "",
+            })
+
+        duplicate_file_count += len(others)
+        total_reclaimable_bytes += group_reclaimable
+
+        groups.append({
+            "matchType": match_type,
+            "matchTypeLabelTr": _MATCH_TYPE_LABELS_TR.get(match_type, match_type),
+            "mediaKind": media_kind,
+            "fileCount": len(group_items),
+            "candidateCount": len(others),
+            "reclaimableBytes": group_reclaimable,
+            "maxHammingDistance": max_hamming,
+            "winnerPath": winner["path"],
+            "winnerReason": winner_reason,
+            "items": group_items,
+        })
+
+    # Gruplari sirala: exact -> visual_image -> visual_video, kendi icinde kazanilan alan buyukten kucuge
+    type_order = {"exact": 0, "visual_image": 1, "visual_video": 2}
+    groups.sort(key=lambda g: (type_order.get(g["matchType"], 9), -int(g["reclaimableBytes"]), g["winnerPath"].lower()))
+    for idx, grp in enumerate(groups, start=1):
+        grp["groupId"] = f"dup_{idx:03d}"
+
+    _emit("done", f"Tarama tamamlandi: {len(groups)} kopya grubu ({duplicate_file_count} fazlalik dosya).", total_files, total_files)
+
+    return {
+        "ok": True,
+        "scannedCount": n,
+        "imageCount": image_count,
+        "videoCount": video_count,
+        "groupCount": len(groups),
+        "exactGroupCount": exact_group_count,
+        "visualImageGroupCount": visual_image_group_count,
+        "visualVideoGroupCount": visual_video_group_count,
+        "duplicateFileCount": duplicate_file_count,
+        "reclaimableBytes": total_reclaimable_bytes,
+        "elapsedSec": round(time.monotonic() - t0, 2),
+        "scannedFolders": [str(p) for p in scan_roots],
+        "inferredArchiveRoot": inferred_root,
+        "thresholds": {
+            "imageHamming": int(image_hamming_threshold),
+            "videoHamming": int(video_hamming_threshold),
+            "videoDurationToleranceSec": float(video_duration_tolerance_sec),
+        },
+        "groups": groups,
+    }
+
+
+def _resolve_unique_quarantine_file(quarantine_dir: Path, source_path: Path) -> Path:
+    """
+    _quarantine_duplicates/ icinde orijinal dosya adini koruyarak cakismasiz hedef yol uretir.
+    """
+    q_dir = Path(quarantine_dir)
+    q_dir.mkdir(parents=True, exist_ok=True)
+    stem = source_path.stem or "kopya"
+    ext = source_path.suffix.lower()
+    src_resolved = source_path.resolve()
+
+    candidate = q_dir / f"{stem}{ext}"
+    if not candidate.exists() or candidate.resolve() == src_resolved:
+        return candidate
+
+    for n in range(2, 100000):
+        candidate = q_dir / f"{stem}_{n:02d}{ext}"
+        if not candidate.exists() or candidate.resolve() == src_resolved:
+            return candidate
+    raise RuntimeError(f"Karantina hedef dosya adi cakismasi cozulemedi: {q_dir / source_path.name}")
+
+
+def quarantine_duplicates(
+    file_paths: Sequence[Union[str, Path]],
+    archive_root: Optional[Union[str, Path]] = None,
+    library_path: Path = DEFAULT_LIBRARY_PATH,
+    undo_log_path: Path = DEFAULT_UNDO_LOG_PATH,
+) -> Dict[str, Any]:
+    """
+    Onaylanan kopya/ikiz dosyalari ASLA kalici silmeden arsiv kokundeki _quarantine_duplicates/
+    klasorune cakismasiz tasir, her tasimayi undo_log.json'a kaydeder ve tasinan kopyalari
+    local_library.json'dan atomik olarak cikarir.
+    """
+    lib_path = Path(library_path)
+    undo_path = Path(undo_log_path)
+
+    # Girdi yollarini tekillestir
+    unique_paths: List[Path] = []
+    seen_in: set[str] = set()
+    for raw in file_paths or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        p = Path(s)
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            key = s.lower()
+        if key not in seen_in:
+            seen_in.add(key)
+            unique_paths.append(p)
+
+    explicit_root = Path(archive_root).resolve() if (archive_root and str(archive_root).strip()) else None
+
+    lib_exists = lib_path.is_file()
+    library = load_library(lib_path) if lib_exists else {"schemaVersion": "1.0", "updatedAt": utc_now_iso(), "items": []}
+    items: List[Dict[str, Any]] = library["items"]
+
+    # Katalog indeksini normalize yola gore haritala
+    item_idx_by_path: Dict[str, List[int]] = {}
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
+        p_str = str(it.get("path") or it.get("filePath") or "").strip()
+        if not p_str:
+            continue
+        try:
+            k = str(Path(p_str).resolve()).lower()
+        except OSError:
+            k = p_str.lower()
+        item_idx_by_path.setdefault(k, []).append(idx)
+
+    undo_entries = load_undo_log(undo_path)
+    moved_records: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    indices_to_remove: set[int] = set()
+    freed_bytes = 0
+    skipped_missing = 0
+    skipped_already = 0
+    quarantine_dirs_used: List[str] = []
+
+    for curr_path in unique_paths:
+        if not curr_path.is_file():
+            skipped_missing += 1
+            continue
+
+        old_resolved = curr_path.resolve()
+        if DUPLICATE_QUARANTINE_DIR_NAME in old_resolved.parts:
+            skipped_already += 1
+            continue
+
+        if explicit_root is not None:
+            dest_root = explicit_root
+        else:
+            inferred = _extract_archive_root(str(old_resolved))
+            dest_root = Path(inferred).resolve() if inferred else old_resolved.parent
+
+        q_dir = dest_root / DUPLICATE_QUARANTINE_DIR_NAME
+        target = _resolve_unique_quarantine_file(q_dir, old_resolved)
+
+        try:
+            file_sz = old_resolved.stat().st_size
+        except OSError:
+            file_sz = 0
+
+        try:
+            retry_win_file_op(
+                lambda s=str(old_resolved), t=str(target): shutil.move(s, t),
+                max_retries=6,
+                delay_sec=0.15,
+            )
+        except Exception as exc:
+            errors.append({"path": str(old_resolved), "error": str(exc)})
+            continue
+
+        new_resolved = target.resolve()
+        _cleanup_empty_archive_dirs(old_resolved)
+
+        old_key = str(old_resolved).lower()
+        matched_indices = item_idx_by_path.get(old_key, [])
+        removed_item: Optional[Dict[str, Any]] = None
+        removed_item_id = ""
+        for m_idx in matched_indices:
+            indices_to_remove.add(m_idx)
+            if removed_item is None and isinstance(items[m_idx], dict):
+                removed_item = dict(items[m_idx])
+                removed_item_id = str(removed_item.get("id") or "")
+
+        undo_entry: Dict[str, Any] = {
+            "id": removed_item_id,
+            "action": "move",
+            "reason": "duplicate_quarantine",
+            "from": str(old_resolved),
+            "to": str(new_resolved),
+            "timestamp": utc_now_iso(),
+        }
+        if removed_item is not None:
+            undo_entry["removedItem"] = removed_item
+        undo_entries.append(undo_entry)
+
+        freed_bytes += max(0, int(file_sz))
+        q_dir_str = str(q_dir)
+        if q_dir_str not in quarantine_dirs_used:
+            quarantine_dirs_used.append(q_dir_str)
+        moved_records.append({
+            "from": str(old_resolved),
+            "to": str(new_resolved),
+            "sizeBytes": int(file_sz),
+            "removedItemId": removed_item_id,
+        })
+
+    removed_lib_count = 0
+    if indices_to_remove:
+        library["items"] = [it for i, it in enumerate(items) if i not in indices_to_remove]
+        removed_lib_count = len(indices_to_remove)
+        save_library(lib_path, library)
+
+    if moved_records:
+        save_undo_log(undo_path, undo_entries)
+
+    primary_q_dir = quarantine_dirs_used[0] if quarantine_dirs_used else (
+        str(explicit_root / DUPLICATE_QUARANTINE_DIR_NAME) if explicit_root else DUPLICATE_QUARANTINE_DIR_NAME
+    )
+
+    return {
+        "ok": True,
+        "quarantineDir": primary_q_dir,
+        "quarantineDirs": quarantine_dirs_used,
+        "movedCount": len(moved_records),
+        "removedFromLibraryCount": removed_lib_count,
+        "freedBytes": freed_bytes,
+        "skippedMissing": skipped_missing,
+        "skippedAlreadyQuarantined": skipped_already,
+        "errors": errors,
+        "moved": moved_records,
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="index_library.py",
@@ -3587,6 +4499,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--move-rejected",
         action="store_true",
         help="Elenen (reject) kopyalanmis/tasinmis dosyalari geri alinabilir sekilde _ELENENLER/ klasorune tasir.",
+    )
+    ap.add_argument(
+        "--find-duplicates",
+        action="store_true",
+        help="0-AI 3 katmanli (SHA-256 + Resim dHash + Video orta kare dHash) duplikasyon taramasi yapar.",
+    )
+    ap.add_argument(
+        "--quarantine-duplicates",
+        action="store_true",
+        help="0-AI duplikasyon taramasi yapip bulunan fazlaliklari _quarantine_duplicates/ klasorune guvenle tasir.",
     )
     ap.add_argument(
         "--library",
@@ -3802,6 +4724,57 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.move_rejected:
         run_move_rejected(library_path=library_path, undo_log_path=undo_log_path)
+        return
+
+    if args.find_duplicates or args.quarantine_duplicates:
+        target_dirs = [Path(s) for s in args.source] if args.source else None
+        report = find_duplicates(
+            target_dirs=target_dirs,
+            library_path=library_path,
+        )
+        print("=" * 72, flush=True)
+        print("0-AI 3 Katmanli Duplikasyon Tarama Ozeti", flush=True)
+        print(
+            f"Taranan: {report['scannedCount']} dosya ({report['imageCount']} resim, {report['videoCount']} video) | "
+            f"Sure: {report['elapsedSec']} sn",
+            flush=True,
+        )
+        print(
+            f"Kopya Grubu: {report['groupCount']} "
+            f"(Kesin: {report['exactGroupCount']}, Gorsel Ikiz: {report['visualImageGroupCount']}, Video Ikiz: {report['visualVideoGroupCount']})",
+            flush=True,
+        )
+        mb = report["reclaimableBytes"] / (1024 * 1024) if report["reclaimableBytes"] else 0.0
+        print(f"Karantina Adayi: {report['duplicateFileCount']} dosya (~{mb:.2f} MB tasarruf)", flush=True)
+        for grp in report["groups"][:20]:
+            print(f"  [{grp['matchTypeLabelTr']}] {grp['fileCount']} dosya (Hamming<={grp['maxHammingDistance']}):", flush=True)
+            for it in grp["items"]:
+                tag = "TUT" if it["isWinner"] else "KARANTINA"
+                print(
+                    f"    - [{tag}] {it['filename']} ({it['width']}x{it['height']}, {it['sizeBytes']} B) -> {it['path']}",
+                    flush=True,
+                )
+        if args.quarantine_duplicates and report["duplicateFileCount"] > 0:
+            cand_paths = [
+                it["path"]
+                for grp in report["groups"]
+                for it in grp["items"]
+                if not it["isWinner"]
+            ]
+            q_res = quarantine_duplicates(
+                cand_paths,
+                archive_root=report.get("inferredArchiveRoot") or None,
+                library_path=library_path,
+                undo_log_path=undo_log_path,
+            )
+            q_mb = q_res["freedBytes"] / (1024 * 1024) if q_res["freedBytes"] else 0.0
+            print(
+                f"Karantina Tamamlandi -> {q_res['quarantineDir']}: "
+                f"{q_res['movedCount']} dosya tasindi (~{q_mb:.2f} MB), "
+                f"{q_res['removedFromLibraryCount']} kayit local_library.json'dan cikarildi.",
+                flush=True,
+            )
+        print("=" * 72, flush=True)
         return
 
     if not args.source:

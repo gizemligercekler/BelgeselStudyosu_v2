@@ -26,6 +26,7 @@ import argparse
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 import mimetypes
 import os
@@ -57,18 +58,22 @@ from index_library import (  # noqa: E402
     DEFAULT_LIBRARY_PATH,
     DEFAULT_UNDO_LOG_PATH,
     DEFAULT_VISION_CONFIG_PATH,
+    DUPLICATE_QUARANTINE_DIR_NAME,
     FALLBACK_VISION_MODEL,
     MEDIA_FILTERS,
     PRIMARY_VISION_MODEL,
     QUARANTINE_DIR_NAME,
     SCAN_SCOPES,
     VISION_PROVIDERS,
+    find_duplicates,
+    generate_duplicate_thumbnail_jpeg,
     is_original_file,
     load_library,
     load_undo_log,
     load_vision_config,
     normalize_ollama_base_url,
     preview_delete_rejected,
+    quarantine_duplicates,
     resolve_unique_dest_path,
     retry_win_file_op,
     run_delete_rejected,
@@ -1207,6 +1212,234 @@ def build_html() -> str:
     justify-content: flex-end;
     gap: 8px;
   }}
+
+  /* 0-AI Duplikasyon Sonuc Paneli */
+  .dup-panel {{
+    background: var(--panel);
+    border: 1px solid rgba(56,189,248,0.45);
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 18px;
+    display: none;
+    flex-direction: column;
+    gap: 14px;
+  }}
+  .dup-panel.show {{ display: flex; }}
+  .dup-head {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }}
+  .dup-head h2 {{ margin: 0; font-size: 15px; color: #BAE6FD; }}
+  .dup-summary-row {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }}
+  .dup-actions-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }}
+  .dup-quarantine-cta {{
+    background: rgba(239,68,68,0.18);
+    border: 1px solid rgba(248,113,113,0.65);
+    color: #FECACA;
+    font-weight: 700;
+    padding: 8px 14px;
+    font-size: 12.5px;
+  }}
+  .dup-quarantine-cta:hover:not(:disabled) {{
+    background: rgba(239,68,68,0.28);
+    border-color: #F87171;
+  }}
+  .dup-groups-list {{
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-height: 680px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }}
+  .dup-group {{
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }}
+  .dup-group-head {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }}
+  .dup-type-badge {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid transparent;
+  }}
+  .dup-type-exact {{
+    background: rgba(168,85,247,0.16);
+    border-color: rgba(192,132,252,0.55);
+    color: #E9D5FF;
+  }}
+  .dup-type-visual_image {{
+    background: rgba(245,158,11,0.16);
+    border-color: rgba(251,191,36,0.55);
+    color: #FDE68A;
+  }}
+  .dup-type-visual_video {{
+    background: rgba(14,165,233,0.16);
+    border-color: rgba(56,189,248,0.55);
+    color: #BAE6FD;
+  }}
+  .dup-members-row {{
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(245px, 1fr));
+    gap: 10px;
+  }}
+  .dup-member {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: border-color 0.15s ease, opacity 0.15s ease;
+  }}
+  .dup-member.keep {{
+    border-color: rgba(52,211,153,0.65);
+    box-shadow: inset 0 0 0 1px rgba(52,211,153,0.18);
+  }}
+  .dup-member.quarantine {{
+    border-color: rgba(248,113,113,0.62);
+    box-shadow: inset 0 0 0 1px rgba(248,113,113,0.15);
+  }}
+  .dup-thumb-wrap {{
+    position: relative;
+    height: 126px;
+    background: #070B12;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }}
+  .dup-thumb-wrap img {{
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }}
+  .dup-status-badge {{
+    position: absolute;
+    top: 7px;
+    left: 7px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    backdrop-filter: blur(4px);
+  }}
+  .dup-status-badge.keep {{
+    background: rgba(16,185,129,0.88);
+    color: #ECFDF5;
+    border: 1px solid rgba(110,231,183,0.85);
+  }}
+  .dup-status-badge.quarantine {{
+    background: rgba(220,38,38,0.88);
+    color: #FEF2F2;
+    border: 1px solid rgba(252,165,165,0.85);
+  }}
+  .dup-kind-pill {{
+    position: absolute;
+    bottom: 6px;
+    right: 6px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 10px;
+    font-weight: 600;
+    background: rgba(11,15,23,0.84);
+    color: #E2E8F0;
+    border: 1px solid rgba(148,163,184,0.35);
+  }}
+  .dup-member-body {{
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+    flex: 1;
+  }}
+  .dup-fname {{
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .dup-folder {{
+    font-size: 10.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .dup-meta-tags {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 10.5px;
+  }}
+  .dup-chip {{
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 2px 6px;
+    color: #CBD5E1;
+  }}
+  .dup-member-controls {{
+    margin-top: auto;
+    padding-top: 6px;
+    border-top: 1px solid rgba(148,163,184,0.14);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }}
+  .dup-toggle-label {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    cursor: pointer;
+    color: var(--text);
+    user-select: none;
+  }}
+  .dup-mini-btn {{
+    padding: 3px 7px;
+    font-size: 10.5px;
+    border-radius: 6px;
+  }}
 </style>
 </head>
 <body>
@@ -1436,6 +1669,50 @@ def build_html() -> str:
           <button type="button" class="primary job-start-btn" onclick="startAuditJob()">&#x25B6;&#xFE0F; Kalite Denetimini Baslat</button>
         </div>
       </div>
+
+      <!-- Kart 4: 0-AI Kopya / Duplikasyon Tara -->
+      <div class="tool-card">
+        <h2>4. &#x1F50D; 0-AI Kopya / Duplikasyon Tara</h2>
+        <p class="tool-desc">Yapay zeka veya API kullanmadan 3 katmanli tarama yapar: <b>Katman 1</b> SHA-256 Kesin Kopya, <b>Katman 2</b> Pillow Resim dHash (&le;4), <b>Katman 3</b> Video Sure (&plusmn;0.6 sn) + Orta Kare dHash (&le;5).</p>
+        <div class="field">
+          <label>Taranacak Arsiv Klasoru (Bos = aktif kutuphane klasoru)</label>
+          <div class="picker-row">
+            <input type="text" id="tDupFolder" placeholder="Bos birakirsaniz aktif arsiv klasoru taranir..." />
+            <button type="button" class="disk" onclick="pickFolderInto('tDupFolder', 'Duplikasyon Taranacak Arsiv Klasorunu Secin')">&#x1F4C1; Gozat</button>
+          </div>
+        </div>
+        <div class="meta-pill">Maliyet: <b>0 AI &middot; 0 API (Aninda Yerel Tarama)</b></div>
+        <div class="meta-pill">Guvenlik: <b>Kalici silmez &rarr; <code>_quarantine_duplicates/</code> + <code>undo_log.json</code></b></div>
+        <div class="tool-footer">
+          <button type="button" id="btnDupScan" class="primary" onclick="startDuplicateScan()">&#x1F50D; 0-AI Kopya / Duplikasyon Tara</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 0-AI Duplikasyon Sonuc Ekrani -->
+    <div id="dupResultsPanel" class="dup-panel">
+      <div class="dup-head">
+        <h2>&#x1F50D; 0-AI Duplikasyon Tarama Sonuclari</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="btnDupResetSmart" onclick="resetDuplicateSmartSelection()" style="display:none;">&#x2728; Akilli Secime Don</button>
+          <button type="button" onclick="closeDuplicatePanel()">Kapat</button>
+        </div>
+      </div>
+      <div id="dupProgressWrap" style="display:none;flex-direction:column;gap:6px;">
+        <div id="dupProgressMsg" style="font-size:12px;color:#BAE6FD;">Tarama hazirlaniyor...</div>
+        <div class="progress-wrap">
+          <div id="dupProgressFill" class="progress-fill"></div>
+          <div id="dupProgressText" class="progress-label">0%</div>
+        </div>
+      </div>
+      <div id="dupSummaryRow" class="dup-summary-row"></div>
+      <div id="dupActionsBar" class="dup-actions-bar" style="display:none;">
+        <span id="dupSelectionHint" style="font-size:12px;color:var(--muted);">Her grupta yesil rozetli ana dosya korunur, kirmizi rozetli kopyalar karantinaya tasinir.</span>
+        <button type="button" id="btnDupQuarantineAll" class="dup-quarantine-cta" onclick="quarantineSelectedDuplicates()">
+          &#x1F9F9; Tum Kopyalari Guvenli Karantinaya Al (0 dosya &middot; 0.0 MB tasarruf)
+        </button>
+      </div>
+      <div id="dupGroupsList" class="dup-groups-list"></div>
     </div>
 
     <!-- Canli Islem Izleyici -->
@@ -1785,6 +2062,10 @@ async function loadItems() {{
     ).join('');
     const more = activeFolders.length > 4 ? `<span class="folder-chip">+${{activeFolders.length - 4}} klasor daha</span>` : '';
     folderStrip.innerHTML = `<span>Arsiv Klasorleri:</span> ${{chips}} ${{more}}`;
+    const dupInput = document.getElementById('tDupFolder');
+    if (dupInput && !dupInput.value.trim() && activeFolders[0] && activeFolders[0].path) {{
+      dupInput.value = activeFolders[0].path;
+    }}
   }}
 
   renderPager(currentPage, totalPages, data.filteredCount || 0, data.pageSize || pageSize);
@@ -2292,6 +2573,326 @@ async function pollJobStatus() {{
   }}
 }}
 
+// === 0-AI DUPLIKASYON TARAMA & GUVENLI KARANTINA ===
+let dupScanData = null;
+let dupSelectedPaths = new Set();
+let dupPollTimer = null;
+
+function closeDuplicatePanel() {{
+  document.getElementById('dupResultsPanel').classList.remove('show');
+}}
+
+function formatBytesPrecise(bytes) {{
+  const b = Number(bytes || 0);
+  if (b <= 0) return '0.0 MB';
+  if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
+  return (b / 1024).toFixed(0) + ' KB';
+}}
+
+function initSmartDuplicateSelection(data) {{
+  dupSelectedPaths = new Set();
+  if (!data || !Array.isArray(data.groups)) return;
+  for (const grp of data.groups) {{
+    for (const it of (grp.items || [])) {{
+      if (!it.isWinner && it.path) {{
+        dupSelectedPaths.add(it.path);
+      }}
+    }}
+  }}
+}}
+
+function resetDuplicateSmartSelection() {{
+  if (!dupScanData) return;
+  initSmartDuplicateSelection(dupScanData);
+  renderDuplicateResults();
+}}
+
+function toggleDuplicateSelection(idxGroup, idxItem) {{
+  if (!dupScanData || !dupScanData.groups || !dupScanData.groups[idxGroup]) return;
+  const item = (dupScanData.groups[idxGroup].items || [])[idxItem];
+  if (!item || !item.path) return;
+  if (dupSelectedPaths.has(item.path)) {{
+    dupSelectedPaths.delete(item.path);
+  }} else {{
+    dupSelectedPaths.add(item.path);
+  }}
+  renderDuplicateResults();
+}}
+
+function makeDuplicateWinner(idxGroup, idxItem) {{
+  if (!dupScanData || !dupScanData.groups || !dupScanData.groups[idxGroup]) return;
+  const items = dupScanData.groups[idxGroup].items || [];
+  const chosen = items[idxItem];
+  if (!chosen || !chosen.path) return;
+  for (const it of items) {{
+    if (!it.path) continue;
+    if (it.path === chosen.path) {{
+      dupSelectedPaths.delete(it.path);
+    }} else {{
+      dupSelectedPaths.add(it.path);
+    }}
+  }}
+  renderDuplicateResults();
+}}
+
+function updateDupCtaButton() {{
+  const btn = document.getElementById('btnDupQuarantineAll');
+  const bar = document.getElementById('dupActionsBar');
+  if (!btn || !bar) return;
+  if (!dupScanData || !Array.isArray(dupScanData.groups) || dupScanData.groups.length === 0) {{
+    bar.style.display = 'none';
+    return;
+  }}
+  let selCount = 0;
+  let selBytes = 0;
+  for (const grp of dupScanData.groups) {{
+    for (const it of (grp.items || [])) {{
+      if (dupSelectedPaths.has(it.path)) {{
+        selCount += 1;
+        selBytes += Number(it.sizeBytes || 0);
+      }}
+    }}
+  }}
+  bar.style.display = 'flex';
+  btn.disabled = selCount <= 0;
+  btn.textContent = `\\uD83E\\uDDF9 Tum Kopyalari Guvenli Karantinaya Al (${{selCount}} dosya \\u00B7 ${{formatBytesPrecise(selBytes)}} tasarruf)`;
+}}
+
+function renderDuplicateResults() {{
+  const summaryRow = document.getElementById('dupSummaryRow');
+  const listEl = document.getElementById('dupGroupsList');
+  const resetBtn = document.getElementById('btnDupResetSmart');
+  if (!dupScanData) return;
+
+  const d = dupScanData;
+  const groups = Array.isArray(d.groups) ? d.groups : [];
+  resetBtn.style.display = groups.length > 0 ? 'inline-block' : 'none';
+
+  summaryRow.innerHTML = `
+    <span class="meta-pill">Taranan: <b>${{d.scannedCount || 0}}</b> dosya (${{d.imageCount || 0}} resim &middot; ${{d.videoCount || 0}} video)</span>
+    <span class="meta-pill">Kopya Grubu: <b>${{groups.length}}</b></span>
+    <span class="meta-pill">Kesin Kopya: <b>${{d.exactGroupCount || 0}}</b></span>
+    <span class="meta-pill">Gorsel Ikiz: <b>${{d.visualImageGroupCount || 0}}</b></span>
+    <span class="meta-pill">Video Ikiz: <b>${{d.visualVideoGroupCount || 0}}</b></span>
+    <span class="meta-pill">Sure: <b>${{d.elapsedSec || 0}} sn</b></span>
+  `;
+
+  updateDupCtaButton();
+
+  if (groups.length === 0) {{
+    listEl.innerHTML = '<div class="empty" style="padding:26px;">Harika! Secili arsivde kesin kopya veya gorsel ikiz bulunamadi.</div>';
+    return;
+  }}
+
+  listEl.innerHTML = groups.map((grp, gIdx) => {{
+    const mType = grp.matchType || 'exact';
+    const typeLabelMap = {{
+      exact: 'Kesin Kopya (SHA-256)',
+      visual_image: 'Gorsel Ikiz (Resim dHash)',
+      visual_video: 'Video Ikiz (Sure + Orta Kare)',
+    }};
+    const typeLabel = typeLabelMap[mType] || grp.matchTypeLabelTr || mType;
+    const grpItems = grp.items || [];
+    const grpSelCount = grpItems.filter(it => dupSelectedPaths.has(it.path)).length;
+    const grpSelBytes = grpItems.reduce((acc, it) => acc + (dupSelectedPaths.has(it.path) ? Number(it.sizeBytes || 0) : 0), 0);
+    const distNote = mType === 'exact' ? 'Birebir ayni bayt' : `Maks Hamming: ${{grp.maxHammingDistance ?? 0}}`;
+
+    const membersHtml = grpItems.map((it, iIdx) => {{
+      const isQuarantine = dupSelectedPaths.has(it.path);
+      const stateCls = isQuarantine ? 'quarantine' : 'keep';
+      const badgeTxt = isQuarantine ? '&#x1F4E6; Karantinaya Alinacak' : '&#x2705; Tutulacak';
+      const resTxt = (it.width && it.height) ? `${{it.width}}&times;${{it.height}}` : 'Cozunurluk yok';
+      const durTxt = it.durationSec ? ` &middot; ${{it.durationSec}}s` : '';
+      const kindTxt = it.mediaKind === 'video' ? `&#x1F3AC; Video${{durTxt}}` : '&#x1F5BC;&#xFE0F; Resim';
+      const verdictTxt = it.qualityVerdict ? String(it.qualityVerdict).toUpperCase() : '';
+      const verdictChip = verdictTxt ? `<span class="dup-chip">${{esc(verdictTxt)}}</span>` : '';
+      const tagsChip = it.tagCount > 0 ? `<span class="dup-chip">${{it.tagCount}} etiket</span>` : '';
+      const distChip = it.isWinner && it.winnerReason
+        ? `<span class="dup-chip" style="color:#A7F3D0;">${{esc(it.winnerReason)}}</span>`
+        : (mType !== 'exact' ? `<span class="dup-chip">dHash: ${{it.hammingDistance ?? 0}}</span>` : '');
+      const thumbSrc = it.thumbUrl || '';
+
+      return `
+        <div class="dup-member ${{stateCls}}">
+          <div class="dup-thumb-wrap">
+            ${{thumbSrc ? `<img loading="lazy" decoding="async" src="${{esc(thumbSrc)}}" alt="${{esc(it.filename)}}" />` : '<span style="color:var(--muted);font-size:11px;">Onizleme yok</span>'}}
+            <span class="dup-status-badge ${{stateCls}}">${{badgeTxt}}</span>
+            <span class="dup-kind-pill">${{kindTxt}}</span>
+          </div>
+          <div class="dup-member-body">
+            <div class="dup-fname" title="${{esc(it.filename)}}">${{esc(it.filename)}}</div>
+            <div class="dup-folder" title="${{esc(it.path)}}">${{esc(it.folder || it.path)}}</div>
+            <div class="dup-meta-tags">
+              <span class="dup-chip">${{resTxt}}</span>
+              <span class="dup-chip">${{formatBytesPrecise(it.sizeBytes)}}</span>
+              ${{verdictChip}}
+              ${{tagsChip}}
+              ${{distChip}}
+            </div>
+            <div class="dup-member-controls">
+              <label class="dup-toggle-label">
+                <input type="checkbox" ${{isQuarantine ? 'checked' : ''}} onchange="toggleDuplicateSelection(${{gIdx}}, ${{iIdx}})" />
+                <span>${{isQuarantine ? 'Karantinaya al' : 'Korunuyor'}}</span>
+              </label>
+              ${{isQuarantine ? `<button type="button" class="dup-mini-btn keep-btn" onclick="makeDuplicateWinner(${{gIdx}}, ${{iIdx}})">Bunu Tut</button>` : ''}}
+            </div>
+          </div>
+        </div>
+      `;
+    }}).join('');
+
+    return `
+      <div class="dup-group">
+        <div class="dup-group-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="dup-type-badge dup-type-${{esc(mType)}}">${{esc(typeLabel)}}</span>
+            <span><b>${{grpItems.length}} dosya</b> &middot; ${{distNote}}</span>
+          </div>
+          <div style="color:var(--muted);">
+            Secili karantina: <b style="color:#FECACA;">${{grpSelCount}} dosya (${{formatBytesPrecise(grpSelBytes)}})</b>
+          </div>
+        </div>
+        <div class="dup-members-row">${{membersHtml}}</div>
+      </div>
+    `;
+  }}).join('');
+}}
+
+async function pollDuplicateProgress() {{
+  try {{
+    const res = await fetch('/api/duplicates/status');
+    const st = await res.json();
+    if (!st || !st.ok) return;
+    const msgEl = document.getElementById('dupProgressMsg');
+    const fillEl = document.getElementById('dupProgressFill');
+    const txtEl = document.getElementById('dupProgressText');
+    if (msgEl && st.message) msgEl.textContent = st.message;
+    const pct = Math.max(0, Math.min(100, Number(st.percent || 0)));
+    if (fillEl) fillEl.style.width = pct + '%';
+    if (txtEl) txtEl.textContent = st.total > 0 ? `${{st.done || 0}} / ${{st.total}} | %${{pct.toFixed(1)}}` : `%${{pct.toFixed(1)}}`;
+  }} catch (_) {{}}
+}}
+
+async function startDuplicateScan() {{
+  const btn = document.getElementById('btnDupScan');
+  const panel = document.getElementById('dupResultsPanel');
+  const progWrap = document.getElementById('dupProgressWrap');
+  const listEl = document.getElementById('dupGroupsList');
+  const summaryRow = document.getElementById('dupSummaryRow');
+  const actionsBar = document.getElementById('dupActionsBar');
+  const folderVal = (document.getElementById('tDupFolder')?.value || '').trim();
+
+  btn.disabled = true;
+  panel.classList.add('show');
+  progWrap.style.display = 'flex';
+  document.getElementById('dupProgressMsg').textContent = '0-AI 3 katmanli duplikasyon taramasi baslatiliyor...';
+  document.getElementById('dupProgressFill').style.width = '5%';
+  document.getElementById('dupProgressText').textContent = 'Taranıyor...';
+  summaryRow.innerHTML = '';
+  actionsBar.style.display = 'none';
+  listEl.innerHTML = '';
+  panel.scrollIntoView({{ behavior: 'smooth', block: 'nearest' }});
+
+  clearInterval(dupPollTimer);
+  dupPollTimer = setInterval(pollDuplicateProgress, 500);
+
+  try {{
+    const res = await fetch('/api/duplicates/scan', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ folder: folderVal }}),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Duplikasyon taramasi basarisiz.');
+    dupScanData = data;
+    initSmartDuplicateSelection(data);
+    renderDuplicateResults();
+    if (data.groupCount > 0) {{
+      showBanner(
+        `0-AI Duplikasyon taramasi tamamlandi: ${{data.groupCount}} grup, ${{data.duplicateFileCount}} fazlalik dosya (${{formatBytesPrecise(data.reclaimableBytes)}} tasarruf).`,
+        false
+      );
+    }} else {{
+      showBanner(`0-AI Duplikasyon taramasi tamamlandi (${{data.scannedCount || 0}} dosya): Kopya veya ikiz bulunamadi.`, false);
+    }}
+  }} catch (err) {{
+    showBanner('Duplikasyon tarama hatasi: ' + err.message, true);
+    listEl.innerHTML = `<div class="empty" style="color:#FECACA;">Hata: ${{esc(err.message)}}</div>`;
+  }} finally {{
+    clearInterval(dupPollTimer);
+    dupPollTimer = null;
+    progWrap.style.display = 'none';
+    btn.disabled = false;
+  }}
+}}
+
+async function quarantineSelectedDuplicates() {{
+  if (!dupScanData || dupSelectedPaths.size === 0) return;
+
+  // Kullanici bir gruptaki TUM dosyalari secmisse nazik uyari ver
+  const allSelectedGroups = (dupScanData.groups || []).filter(grp => {{
+    const items = grp.items || [];
+    return items.length > 0 && items.every(it => dupSelectedPaths.has(it.path));
+  }});
+  const pathsToMove = Array.from(dupSelectedPaths);
+  const confirmMsg = allSelectedGroups.length > 0
+    ? `Uyari: ${{allSelectedGroups.length}} grupta TUM dosyalar karantinaya isaretli! Yine de ${{pathsToMove.length}} dosya _quarantine_duplicates/ klasorune tasinsin mi? (Kalici silinmez, geri alinabilir.)`
+    : `${{pathsToMove.length}} kopya dosya arsiv kokundeki _quarantine_duplicates/ klasorune guvenle tasinacak ve local_library.json guncellenecek. Devam edilsin mi?`;
+
+  if (!confirm(confirmMsg)) return;
+
+  const btn = document.getElementById('btnDupQuarantineAll');
+  const prevTxt = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Karantinaya tasiniyor...';
+
+  try {{
+    releaseVideoLocks(document);
+    await sleepMs(80);
+    const archiveRoot = dupScanData.inferredArchiveRoot || (document.getElementById('tDupFolder')?.value || '').trim();
+    const res = await fetch('/api/duplicates/quarantine', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{
+        paths: pathsToMove,
+        archiveRoot: archiveRoot,
+      }}),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Karantina islemi basarisiz.');
+
+    const movedSet = new Set((data.moved || []).map(m => String(m.from || '').toLowerCase()));
+    if (dupScanData && Array.isArray(dupScanData.groups)) {{
+      dupScanData.groups = dupScanData.groups
+        .map(grp => ({{
+          ...grp,
+          items: (grp.items || []).filter(it => !movedSet.has(String(it.path || '').toLowerCase())),
+        }}))
+        .filter(grp => (grp.items || []).length >= 2);
+      dupScanData.groupCount = dupScanData.groups.length;
+      dupScanData.exactGroupCount = dupScanData.groups.filter(g => g.matchType === 'exact').length;
+      dupScanData.visualImageGroupCount = dupScanData.groups.filter(g => g.matchType === 'visual_image').length;
+      dupScanData.visualVideoGroupCount = dupScanData.groups.filter(g => g.matchType === 'visual_video').length;
+    }}
+    for (const p of Array.from(dupSelectedPaths)) {{
+      if (movedSet.has(String(p).toLowerCase())) dupSelectedPaths.delete(p);
+    }}
+    renderDuplicateResults();
+
+    const errNote = (data.errors && data.errors.length > 0) ? ` (${{data.errors.length}} hata)` : '';
+    showBanner(
+      `Guvenli karantina tamamlandi: ${{data.movedCount || 0}} kopya _quarantine_duplicates/ klasorune tasindi (${{formatBytesPrecise(data.freedBytes)}} tasarruf, ${{data.removedFromLibraryCount || 0}} katalog kaydi temizlendi)${{errNote}}.`,
+      false
+    );
+    loadItems();
+  }} catch (err) {{
+    showBanner('Duplikasyon karantina hatasi: ' + err.message, true);
+    btn.textContent = prevTxt;
+    updateDupCtaButton();
+  }}
+}}
+
 loadVisionConfigInit();
 loadItems();
 pollJobStatus();
@@ -2312,6 +2913,18 @@ def create_review_server(
     undo_path = Path(undo_log_path)
     html_bytes = build_html().encode("utf-8")
     job_manager = JobManager(lib_path, undo_path)
+
+    dup_lock = threading.Lock()
+    dup_state: Dict[str, Any] = {
+        "running": False,
+        "stage": "idle",
+        "message": "",
+        "done": 0,
+        "total": 0,
+        "percent": 0.0,
+    }
+    dup_thumb_registry: Dict[str, Tuple[Path, str, Optional[float]]] = {}
+    dup_thumb_cache: Dict[str, bytes] = {}
 
     class ReviewRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2460,6 +3073,49 @@ def create_review_server(
 
             if route == "/api/vision-config":
                 self._send_json({"ok": True, "config": load_vision_config(DEFAULT_VISION_CONFIG_PATH)})
+                return
+
+            if route == "/api/duplicates/status":
+                with dup_lock:
+                    snap = dict(dup_state)
+                self._send_json({"ok": True, **snap})
+                return
+
+            if route == "/api/duplicates/thumb":
+                qs = urllib.parse.parse_qs(parsed.query)
+                token = (qs.get("token", [""])[0] or "").strip()
+                with dup_lock:
+                    cached_bytes = dup_thumb_cache.get(token)
+                    reg_entry = dup_thumb_registry.get(token)
+                if cached_bytes is not None:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "private, max-age=600")
+                    self.send_header("Content-Length", str(len(cached_bytes)))
+                    self.end_headers()
+                    self._safe_write(cached_bytes)
+                    return
+                if not reg_entry:
+                    self._send_json({"ok": False, "error": "Onizleme kaydi bulunamadi."}, status=404)
+                    return
+                fp, m_kind, m_dur = reg_entry
+                if not fp.is_file():
+                    self._send_json({"ok": False, "error": "Dosya diskte yok."}, status=404)
+                    return
+                try:
+                    thumb_bytes = generate_duplicate_thumbnail_jpeg(fp, m_kind, duration_sec=m_dur)
+                    with dup_lock:
+                        if len(dup_thumb_cache) >= 400:
+                            dup_thumb_cache.clear()
+                        dup_thumb_cache[token] = thumb_bytes
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "private, max-age=600")
+                    self.send_header("Content-Length", str(len(thumb_bytes)))
+                    self.end_headers()
+                    self._safe_write(thumb_bytes)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Onizleme uretilemedi: {exc}"}, status=500)
                 return
 
             if route == "/api/items":
@@ -2624,6 +3280,134 @@ def create_review_server(
                 res = job_manager.stop_job()
                 res["job"] = job_manager.get_status()
                 self._send_json(res)
+                return
+
+            if route == "/api/duplicates/scan":
+                body, err = self._read_optional_json_body()
+                if err or body is None:
+                    self._send_json({"ok": False, "error": err or "Gecersiz istek."}, status=400)
+                    return
+
+                raw_folder = str(body.get("folder") or "").strip()
+                raw_folders = body.get("folders")
+                target_dirs: Optional[List[Path]] = None
+                if isinstance(raw_folders, list) and raw_folders:
+                    target_dirs = [Path(str(x).strip()) for x in raw_folders if str(x).strip()]
+                elif raw_folder:
+                    target_dirs = [Path(raw_folder)]
+
+                if target_dirs:
+                    missing_dirs = [str(p) for p in target_dirs if not p.exists()]
+                    if missing_dirs:
+                        self._send_json(
+                            {"ok": False, "error": f"Klasor bulunamadi: {', '.join(missing_dirs)}"},
+                            status=400,
+                        )
+                        return
+
+                with dup_lock:
+                    if dup_state.get("running"):
+                        self._send_json(
+                            {"ok": False, "error": "Zaten devam eden bir duplikasyon taramasi var."},
+                            status=409,
+                        )
+                        return
+                    dup_state.update({
+                        "running": True,
+                        "stage": "starting",
+                        "message": "0-AI duplikasyon taramasi baslatiliyor...",
+                        "done": 0,
+                        "total": 0,
+                        "percent": 0.0,
+                    })
+
+                def _on_dup_progress(info: Dict[str, Any]) -> None:
+                    with dup_lock:
+                        dup_state.update({
+                            "running": True,
+                            "stage": str(info.get("stage") or ""),
+                            "message": str(info.get("message") or ""),
+                            "done": int(info.get("done") or 0),
+                            "total": int(info.get("total") or 0),
+                            "percent": float(info.get("percent") or 0.0),
+                        })
+
+                try:
+                    img_thresh = int(body.get("imageHamming", 4))
+                except (TypeError, ValueError):
+                    img_thresh = 4
+                try:
+                    vid_thresh = int(body.get("videoHamming", 5))
+                except (TypeError, ValueError):
+                    vid_thresh = 5
+                try:
+                    vid_tol = float(body.get("videoDurationToleranceSec", 0.6))
+                except (TypeError, ValueError):
+                    vid_tol = 0.6
+
+                try:
+                    report = find_duplicates(
+                        target_dirs=target_dirs,
+                        library_path=lib_path,
+                        image_hamming_threshold=max(0, min(16, img_thresh)),
+                        video_hamming_threshold=max(0, min(16, vid_thresh)),
+                        video_duration_tolerance_sec=max(0.0, min(5.0, vid_tol)),
+                        progress_cb=_on_dup_progress,
+                    )
+                    new_registry: Dict[str, Tuple[Path, str, Optional[float]]] = {}
+                    for grp in report.get("groups", []):
+                        for it in grp.get("items", []):
+                            p_str = str(it.get("path") or "")
+                            if not p_str:
+                                continue
+                            tok = hashlib.sha1(p_str.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                            new_registry[tok] = (Path(p_str), str(it.get("mediaKind") or "image"), it.get("durationSec"))
+                            it["thumbUrl"] = f"/api/duplicates/thumb?token={tok}"
+
+                    with dup_lock:
+                        dup_thumb_registry.clear()
+                        dup_thumb_registry.update(new_registry)
+                        dup_thumb_cache.clear()
+                        dup_state.update({
+                            "running": False,
+                            "stage": "done",
+                            "message": f"Tamamlandi: {report.get('groupCount', 0)} grup bulundu.",
+                            "done": int(report.get("scannedCount") or 0),
+                            "total": int(report.get("scannedCount") or 0),
+                            "percent": 100.0,
+                        })
+                    self._send_json(report)
+                except Exception as exc:
+                    with dup_lock:
+                        dup_state.update({
+                            "running": False,
+                            "stage": "error",
+                            "message": f"Hata: {exc}",
+                        })
+                    self._send_json({"ok": False, "error": f"Duplikasyon tarama hatasi: {exc}"}, status=500)
+                return
+
+            if route == "/api/duplicates/quarantine":
+                body, err = self._read_optional_json_body()
+                if err or body is None:
+                    self._send_json({"ok": False, "error": err or "Gecersiz istek."}, status=400)
+                    return
+                paths = body.get("paths")
+                if not isinstance(paths, list) or not paths:
+                    self._send_json({"ok": False, "error": "Karantinaya alinacak en az bir dosya yolu gerekli."}, status=400)
+                    return
+                archive_root = str(body.get("archiveRoot") or "").strip() or None
+                try:
+                    with LIBRARY_LOCK:
+                        summary = quarantine_duplicates(
+                            file_paths=[str(p) for p in paths if str(p or "").strip()],
+                            archive_root=archive_root,
+                            library_path=lib_path,
+                            undo_log_path=undo_path,
+                        )
+                    self._send_json(summary)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Duplikasyon karantina hatasi: {exc}"}, status=500)
                 return
 
             if route == "/api/quarantine-rejected":
