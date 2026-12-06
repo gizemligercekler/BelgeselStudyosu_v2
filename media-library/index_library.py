@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import urllib.error
@@ -178,14 +179,20 @@ def utc_now_iso() -> str:
 def atomic_write_json(target_path: Path, data: Any) -> None:
     target_path = Path(target_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_name(f"{target_path.name}.{os.getpid()}.tmp")
+    tmp_path = target_path.with_name(
+        f"{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     try:
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, target_path)
+        retry_win_file_op(
+            lambda: os.replace(tmp_path, target_path),
+            max_retries=5,
+            delay_sec=0.15,
+        )
     except Exception:
         try:
             if tmp_path.exists():
@@ -1338,12 +1345,12 @@ def is_original_file(item: Dict[str, Any]) -> bool:
 
 def retry_win_file_op(
     op_fn: Callable[[], Any],
-    max_retries: int = 6,
+    max_retries: int = 5,
     delay_sec: float = 0.15,
 ) -> Any:
     """
-    Windows dosya kilidi (WinError 32 / PermissionError) gecici hatalarina karsi
-    0.15 sn aralikla en fazla 6 kez tekrar dener.
+    Windows dosya kilidi (WinError 5 / 32 / 33 veya PermissionError) gecici hatalarina karsi
+    kisa araliklarla (100-250 ms) en fazla 5 kez tekrar dener; asla asili kalmaz.
     """
     attempts = max(1, int(max_retries))
     last_exc: Optional[BaseException] = None
@@ -1352,11 +1359,12 @@ def retry_win_file_op(
             return op_fn()
         except (PermissionError, OSError) as exc:
             winerr = getattr(exc, "winerror", None)
-            is_lock = isinstance(exc, PermissionError) or winerr == 32
+            is_lock = isinstance(exc, PermissionError) or winerr in (5, 32, 33)
             if not is_lock or attempt >= attempts - 1:
                 raise
             last_exc = exc
-            time.sleep(delay_sec)
+            wait_s = min(0.25, max(0.10, delay_sec + attempt * 0.03))
+            time.sleep(wait_s)
     if last_exc is not None:
         raise last_exc
 
@@ -1403,12 +1411,12 @@ def safe_delete_item(library_path: Path, item_id: str) -> Dict[str, Any]:
         except OSError:
             freed_bytes = int(item.get("sizeBytes") or item.get("fileSizeBytes") or 0)
         try:
-            retry_win_file_op(curr_path.unlink, max_retries=6, delay_sec=0.15)
+            retry_win_file_op(curr_path.unlink, max_retries=5, delay_sec=0.15)
         except (PermissionError, OSError) as exc:
             return {
                 "ok": False,
                 "error": f"Dosya baska bir islem tarafindan kilitli, silinemedi ({exc}). Bir saniye sonra tekrar deneyin.",
-                "status": 423,
+                "status": 409,
             }
         file_deleted = True
         _cleanup_empty_archive_dirs(curr_path)

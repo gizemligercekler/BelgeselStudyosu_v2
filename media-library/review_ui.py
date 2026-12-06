@@ -36,6 +36,8 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import traceback
 import urllib.parse
 import webbrowser
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -65,6 +67,7 @@ from index_library import (  # noqa: E402
     QUARANTINE_DIR_NAME,
     SCAN_SCOPES,
     VISION_PROVIDERS,
+    _cleanup_empty_archive_dirs,
     find_duplicates,
     generate_duplicate_thumbnail_jpeg,
     is_original_file,
@@ -106,16 +109,38 @@ MIME_BY_EXT = {
     ".m4v": "video/x-m4v",
 }
 
-LIBRARY_LOCK = threading.Lock()
+LIBRARY_LOCK = threading.RLock()
 TK_DIALOG_LOCK = threading.Lock()
+
+
+def _log_ui_op_start(route: str, detail: str) -> float:
+    print(f"[UI-ISLEM] POST {route} -> {detail}", flush=True)
+    return time.perf_counter()
+
+
+def _log_ui_op_ok(t0: float, detail: str) -> None:
+    elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+    print(f"[UI-ISLEM] OK ({elapsed_ms} ms) -> {detail}", flush=True)
+
+
+def _log_ui_op_err(method: str, route: str, message: str, exc: Optional[BaseException] = None) -> None:
+    if exc is not None:
+        print(
+            f"[UI-HATA] {method} {route} -> {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        sys.stderr.flush()
+    else:
+        print(f"[UI-HATA] {method} {route} -> {message}", flush=True)
 
 
 def _is_benign_socket_error(exc: Optional[BaseException]) -> bool:
     if exc is None:
         return False
-    if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+    if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
         return True
-    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054, 10060):
         return True
     return False
 
@@ -129,12 +154,13 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
         if _is_benign_socket_error(exc):
             return
-        super().handle_error(request, client_address)
+        _log_ui_op_err("HTTP", str(client_address), str(exc or "Bilinmeyen soket hatasi"), exc=exc)
 
 RE_BATCH_PROGRESS = re.compile(
     r"\[(?:Kalite|Tarama)\s+\d+-(\d+)/(\d+)\s*\|\s*%([0-9.]+)\s*\|\s*Kalan\s+([^\]]+)\]"
@@ -2006,6 +2032,191 @@ function showBanner(msg, isErr) {{
   el.className = 'banner show' + (isErr ? ' err' : '');
 }}
 
+let activeLoadAbort = null;
+const busyCardIds = new Set();
+let lastStats = null;
+let lastFolders = null;
+let lastFilteredCount = 0;
+let lastPageSize = 48;
+const currentItemsById = new Map();
+
+async function fetchJsonWithTimeout(url, options = {{}}, timeoutMs = 15000) {{
+  const controller = new AbortController();
+  const externalSignal = options.signal;
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {{
+    if (externalSignal.aborted) {{
+      controller.abort();
+    }} else {{
+      externalSignal.addEventListener('abort', onExternalAbort, {{ once: true }});
+    }}
+  }}
+  const timerId = setTimeout(() => {{
+    timedOut = true;
+    controller.abort();
+  }}, timeoutMs);
+  try {{
+    const res = await fetch(url, {{ ...options, signal: controller.signal }});
+    const text = await res.text();
+    let data = {{}};
+    if (text && text.trim()) {{
+      try {{
+        data = JSON.parse(text);
+      }} catch (_) {{
+        throw new Error(`Sunucu gecersiz yanit dondurdu (HTTP ${{res.status}}).`);
+      }}
+    }}
+    return {{ res, data }};
+  }} catch (err) {{
+    if (err && err.name === 'AbortError') {{
+      if (timedOut) {{
+        throw new Error(`Istek zaman asimina ugradi (${{Math.round(timeoutMs / 1000)}} sn). Sunucu terminalini kontrol edin veya tekrar deneyin.`);
+      }}
+      throw err;
+    }}
+    throw err;
+  }} finally {{
+    clearTimeout(timerId);
+    if (externalSignal) {{
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }}
+  }}
+}}
+
+function setCardButtonsDisabled(card, disabled) {{
+  if (!card) return;
+  const btns = card.querySelectorAll('.quality-actions button, .actions button');
+  for (const b of btns) {{
+    b.disabled = Boolean(disabled);
+  }}
+}}
+
+function renderStatsAndPager() {{
+  const s = lastStats || {{}};
+  const f = lastFolders || {{}};
+  const shownCount = document.querySelectorAll('#grid article.card').length;
+  document.getElementById('statsBar').innerHTML = `
+    <span class="stat-pill">Toplam: <b>${{s.total || 0}}</b> (${{formatBytes(f.totalBytes)}})</span>
+    <span class="stat-pill">Resim: <b>${{s.images || 0}}</b> · Video: <b>${{s.videos || 0}}</b></span>
+    <span class="stat-pill s-keep">&#x2705; Keep: <b>${{s.keep || 0}}</b></span>
+    <span class="stat-pill s-review">&#x26A0;&#xFE0F; Review: <b>${{s.review || 0}}</b></span>
+    <span class="stat-pill s-reject">&#x274C; Reject: <b>${{s.reject || 0}}</b></span>
+    <span class="stat-pill">Gosterilen: <b>${{shownCount}} / ${{Math.max(0, lastFilteredCount)}}</b></span>
+  `;
+  totalPages = Math.max(1, Math.ceil(Math.max(0, lastFilteredCount) / Math.max(1, lastPageSize)));
+  currentPage = Math.min(currentPage, totalPages);
+  renderPager(currentPage, totalPages, Math.max(0, lastFilteredCount), lastPageSize);
+}}
+
+function itemMatchesActiveFilters(item) {{
+  if (!item) return false;
+  const fQuality = document.getElementById('fQuality').value;
+  const fUnrev = document.getElementById('fUnreviewed').checked;
+  let fIncExcl = document.getElementById('fExcluded').checked;
+  if (fQuality === 'reject') fIncExcl = true;
+  if (!fIncExcl && item.excluded) return false;
+  if (fQuality && String(item.qualityVerdict || '').toLowerCase() !== fQuality) return false;
+  if (fUnrev && item.reviewed) return false;
+  return true;
+}}
+
+function updateCardDomInPlace(card, item) {{
+  if (!card || !item) return;
+  card.classList.toggle('reviewed', Boolean(item.reviewed));
+  card.classList.toggle('excluded', Boolean(item.excluded));
+  const qm = qualityMeta(item);
+  const qBadge = card.querySelector('.badges-bottom .badge');
+  if (qBadge) {{
+    qBadge.className = 'badge ' + qm.cls;
+    qBadge.textContent = qm.label;
+  }}
+  const reasonsRow = card.querySelector('.reasons-row');
+  const reasons = Array.isArray(item.qualityReasons) ? item.qualityReasons : [];
+  if (reasons.length === 0) {{
+    if (reasonsRow) reasonsRow.remove();
+  }} else {{
+    const reasonChipCls = item.qualityVerdict === 'review' ? 'reason-chip warn' : 'reason-chip';
+    const html = reasons.map(r => `<span class="${{reasonChipCls}}">${{esc(r)}}</span>`).join('');
+    if (reasonsRow) {{
+      reasonsRow.innerHTML = html;
+    }} else {{
+      const pathLine = card.querySelector('.path-line');
+      if (pathLine) {{
+        const div = document.createElement('div');
+        div.className = 'reasons-row';
+        div.innerHTML = html;
+        pathLine.insertAdjacentElement('afterend', div);
+      }}
+    }}
+  }}
+  const exclBtn = card.querySelector('.actions button.danger');
+  if (exclBtn) {{
+    exclBtn.textContent = item.excluded ? 'Geri Al' : 'Gizle / Cikar';
+    exclBtn.setAttribute('onclick', `toggleExclude('${{esc(item.id)}}', ${{item.excluded ? 'false' : 'true'}}, this)`);
+  }}
+}}
+
+function applyCardMutationInPlace(id, kind, updatedItem, freedBytes) {{
+  const prevItem = currentItemsById.get(id);
+  const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
+
+  if (lastStats && prevItem) {{
+    const prevVerdict = String(prevItem.qualityVerdict || '').toLowerCase();
+    if (kind === 'delete') {{
+      lastStats.total = Math.max(0, (lastStats.total || 0) - 1);
+      if (prevItem.mediaKind === 'video') lastStats.videos = Math.max(0, (lastStats.videos || 0) - 1);
+      else lastStats.images = Math.max(0, (lastStats.images || 0) - 1);
+      if (prevVerdict === 'keep' || prevVerdict === 'review' || prevVerdict === 'reject') {{
+        lastStats[prevVerdict] = Math.max(0, (lastStats[prevVerdict] || 0) - 1);
+      }}
+      if (prevItem.excluded) lastStats.excluded = Math.max(0, (lastStats.excluded || 0) - 1);
+      if (prevItem.reviewed) lastStats.reviewed = Math.max(0, (lastStats.reviewed || 0) - 1);
+      if (lastFolders && Number(freedBytes) > 0) {{
+        lastFolders.totalBytes = Math.max(0, (lastFolders.totalBytes || 0) - Number(freedBytes));
+      }}
+    }} else if (updatedItem) {{
+      const nextVerdict = String(updatedItem.qualityVerdict || '').toLowerCase();
+      if (prevVerdict !== nextVerdict) {{
+        if (prevVerdict === 'keep' || prevVerdict === 'review' || prevVerdict === 'reject') {{
+          lastStats[prevVerdict] = Math.max(0, (lastStats[prevVerdict] || 0) - 1);
+        }}
+        if (nextVerdict === 'keep' || nextVerdict === 'review' || nextVerdict === 'reject') {{
+          lastStats[nextVerdict] = (lastStats[nextVerdict] || 0) + 1;
+        }}
+      }}
+      if (!prevItem.reviewed && updatedItem.reviewed) lastStats.reviewed = (lastStats.reviewed || 0) + 1;
+      if (Boolean(prevItem.excluded) !== Boolean(updatedItem.excluded)) {{
+        lastStats.excluded = Math.max(0, (lastStats.excluded || 0) + (updatedItem.excluded ? 1 : -1));
+      }}
+    }}
+  }}
+
+  if (kind === 'delete' || (updatedItem && !itemMatchesActiveFilters(updatedItem))) {{
+    currentItemsById.delete(id);
+    if (card) {{
+      releaseVideoLocks(card);
+      card.remove();
+    }}
+    lastFilteredCount = Math.max(0, lastFilteredCount - 1);
+    renderStatsAndPager();
+    const grid = document.getElementById('grid');
+    const remainingCards = grid.querySelectorAll('article.card').length;
+    if (remainingCards === 0) {{
+      if (lastFilteredCount > 0) {{
+        loadItems();
+      }} else {{
+        grid.innerHTML = '<div class="empty">Bu filtrelere uygun medya kaydi bulunamadi.</div>';
+      }}
+    }}
+  }} else if (updatedItem) {{
+    const merged = {{ ...(prevItem || {{}}), ...updatedItem }};
+    currentItemsById.set(id, merged);
+    updateCardDomInPlace(card, merged);
+    renderStatsAndPager();
+  }}
+}}
+
 function qualityMeta(item) {{
   const v = String(item.qualityVerdict || '').toLowerCase();
   const sc = Number.isFinite(Number(item.qualityScore)) ? Number(item.qualityScore) : null;
@@ -2016,6 +2227,12 @@ function qualityMeta(item) {{
 }}
 
 async function loadItems() {{
+  if (activeLoadAbort) {{
+    try {{ activeLoadAbort.abort(); }} catch (_) {{}}
+  }}
+  const reqAbort = new AbortController();
+  activeLoadAbort = reqAbort;
+
   releaseVideoLocks(document);
   const params = new URLSearchParams();
   const q = document.getElementById('fSearch').value.trim();
@@ -2036,21 +2253,28 @@ async function loadItems() {{
   if (document.getElementById('fUnreviewed').checked) params.set('unreviewed', '1');
   if (document.getElementById('fExcluded').checked) params.set('includeExcluded', '1');
 
-  const res = await fetch('/api/items?' + params.toString());
-  const data = await res.json();
+  let data;
+  try {{
+    const out = await fetchJsonWithTimeout('/api/items?' + params.toString(), {{ signal: reqAbort.signal }}, 15000);
+    if (activeLoadAbort !== reqAbort) return;
+    if (!out.res.ok || !out.data.ok) {{
+      throw new Error(out.data.error || `Liste alinamadi (HTTP ${{out.res.status}})`);
+    }}
+    data = out.data;
+  }} catch (err) {{
+    if (err && err.name === 'AbortError') return;
+    showBanner('Liste yukleme hatasi: ' + err.message, true);
+    return;
+  }}
+
   const s = data.stats || {{}};
   const f = data.folders || {{}};
+  lastStats = {{ ...s }};
+  lastFolders = {{ ...f }};
+  lastFilteredCount = Number(data.filteredCount || 0);
+  lastPageSize = Number(data.pageSize || pageSize);
   currentPage = Number(data.page || 1);
   totalPages = Math.max(1, Number(data.totalPages || 1));
-
-  document.getElementById('statsBar').innerHTML = `
-    <span class="stat-pill">Toplam: <b>${{s.total || 0}}</b> (${{formatBytes(f.totalBytes)}})</span>
-    <span class="stat-pill">Resim: <b>${{s.images || 0}}</b> · Video: <b>${{s.videos || 0}}</b></span>
-    <span class="stat-pill s-keep">&#x2705; Keep: <b>${{s.keep || 0}}</b></span>
-    <span class="stat-pill s-review">&#x26A0;&#xFE0F; Review: <b>${{s.review || 0}}</b></span>
-    <span class="stat-pill s-reject">&#x274C; Reject: <b>${{s.reject || 0}}</b></span>
-    <span class="stat-pill">Gosterilen: <b>${{(data.items || []).length}} / ${{data.filteredCount || 0}}</b></span>
-  `;
 
   const activeFolders = f.activeFolders || [];
   const folderStrip = document.getElementById('folderStrip');
@@ -2068,12 +2292,16 @@ async function loadItems() {{
     }}
   }}
 
-  renderPager(currentPage, totalPages, data.filteredCount || 0, data.pageSize || pageSize);
-
+  currentItemsById.clear();
   const grid = document.getElementById('grid');
   if (!data.items || data.items.length === 0) {{
     grid.innerHTML = '<div class="empty">Bu filtrelere uygun medya kaydi bulunamadi.</div>';
+    renderStatsAndPager();
     return;
+  }}
+
+  for (const item of data.items) {{
+    currentItemsById.set(item.id, item);
   }}
 
   grid.innerHTML = data.items.map(item => {{
@@ -2113,8 +2341,8 @@ async function loadItems() {{
           <div class="path-line" title="${{esc(item.path)}}">${{esc(item.path)}}</div>
           ${{reasonsHtml}}
           <div class="quality-actions">
-            <button type="button" class="keep-btn" onclick="setQuality('${{esc(item.id)}}', 'keep', ${{Number(item.qualityScore) || 0}})">Kurtar &amp; Onayla</button>
-            <button type="button" class="reject-btn" onclick="setQuality('${{esc(item.id)}}', 'reject', ${{Number(item.qualityScore) || 0}})">Kalitesiz Isaretle (Ele)</button>
+            <button type="button" class="keep-btn" onclick="setQuality('${{esc(item.id)}}', 'keep', ${{Number(item.qualityScore) || 0}}, this)">Kurtar &amp; Onayla</button>
+            <button type="button" class="reject-btn" onclick="setQuality('${{esc(item.id)}}', 'reject', ${{Number(item.qualityScore) || 0}}, this)">Kalitesiz Isaretle (Ele)</button>
             ${{deleteBtnHtml}}
           </div>
           <div class="field">
@@ -2159,7 +2387,7 @@ async function loadItems() {{
           <div class="actions">
             <button type="button" class="primary" onclick="saveCard('${{esc(item.id)}}', false)">Kaydet</button>
             <button type="button" class="disk" onclick="saveCard('${{esc(item.id)}}', true)">Diskte Adi/Kategoriyi Guncelle</button>
-            <button type="button" class="danger" onclick="toggleExclude('${{esc(item.id)}}', ${{item.excluded ? 'false' : 'true'}})">
+            <button type="button" class="danger" onclick="toggleExclude('${{esc(item.id)}}', ${{item.excluded ? 'false' : 'true'}}, this)">
               ${{item.excluded ? 'Geri Al' : 'Gizle / Cikar'}}
             </button>
           </div>
@@ -2168,9 +2396,18 @@ async function loadItems() {{
       </article>
     `;
   }}).join('');
+  renderStatsAndPager();
 }}
 
-async function setQuality(id, verdict, currentScore) {{
+async function setQuality(id, verdict, currentScore, btnEl) {{
+  if (busyCardIds.has(id)) return;
+  busyCardIds.add(id);
+  const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
+  const origLabel = btnEl ? btnEl.textContent : '';
+  setCardButtonsDisabled(card, true);
+  if (btnEl) {{
+    btnEl.textContent = verdict === 'keep' ? 'Onaylaniyor...' : 'Eleniyor...';
+  }}
   const payload = verdict === 'keep'
     ? {{
         qualityVerdict: 'keep',
@@ -2187,53 +2424,74 @@ async function setQuality(id, verdict, currentScore) {{
         reviewed: true,
       }};
   try {{
-    const res = await fetch('/api/items/' + encodeURIComponent(id), {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify(payload),
-    }});
-    const data = await res.json();
-    if (!res.ok || !data.ok) throw new Error(data.error || 'Kalite guncelleme hatasi');
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/items/' + encodeURIComponent(id),
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+      }},
+      15000
+    );
+    if (!res.ok || !data.ok) throw new Error(data.error || `Kalite guncelleme hatasi (HTTP ${{res.status}})`);
     showBanner(
       verdict === 'keep'
         ? 'Kayit kurtarildi ve onaylandi (keep, aktif).'
         : 'Kayit kalitesiz (reject) olarak isaretlendi ve gizlendi.',
       false
     );
-    loadItems();
+    applyCardMutationInPlace(id, 'update', data.item || payload, 0);
   }} catch (err) {{
     showBanner('Hata: ' + err.message, true);
+  }} finally {{
+    busyCardIds.delete(id);
+    if (card && card.isConnected) {{
+      setCardButtonsDisabled(card, false);
+      if (btnEl) btnEl.textContent = origLabel || (verdict === 'keep' ? 'Kurtar & Onayla' : 'Kalitesiz Isaretle (Ele)');
+    }}
   }}
 }}
 
 async function deleteSingleCopy(id, filename, btnEl) {{
-  if (btnEl && btnEl.disabled) return;
+  if (busyCardIds.has(id) || (btnEl && btnEl.disabled)) return;
   if (!confirm(`"${{filename}}" dosyasinin tasnif edilmis KOPYASI diskten ve kutuphaneden kalici olarak silinecek.\\n(Orijinal yedek klasorunuze dokunulmaz.)\\nDevam edilsin mi?`)) {{
     return;
   }}
+  busyCardIds.add(id);
+  const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
   const origLabel = btnEl ? btnEl.textContent : '';
+  setCardButtonsDisabled(card, true);
   if (btnEl) {{
     btnEl.disabled = true;
     btnEl.textContent = 'Siliniyor...';
   }}
   try {{
-    const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
-    releaseVideoLocks(card || document);
-    await sleepMs(80);
-    const res = await fetch('/api/items/' + encodeURIComponent(id) + '/delete', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: '{{}}',
-    }});
-    const data = await res.json();
-    if (!res.ok || !data.ok) throw new Error(data.error || 'Silme hatasi');
+    if (card) {{
+      releaseVideoLocks(card);
+    }}
+    await sleepMs(60);
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/items/' + encodeURIComponent(id) + '/delete',
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: '{{}}',
+      }},
+      15000
+    );
+    if (!res.ok || !data.ok) throw new Error(data.error || `Silme hatasi (HTTP ${{res.status}})`);
     showBanner(`Silindi: ${{filename}} (${{formatBytes(data.freedBytes)}} bosaltildi).`, false);
-    loadItems();
+    applyCardMutationInPlace(id, 'delete', null, data.freedBytes || 0);
   }} catch (err) {{
     showBanner('Silme hatasi: ' + err.message, true);
-    if (btnEl) {{
-      btnEl.disabled = false;
-      btnEl.textContent = origLabel || 'Kopyayi Sil';
+  }} finally {{
+    busyCardIds.delete(id);
+    if (card && card.isConnected) {{
+      setCardButtonsDisabled(card, false);
+      if (btnEl) {{
+        btnEl.disabled = false;
+        btnEl.textContent = origLabel || 'Kopyayi Sil';
+      }}
     }}
   }}
 }}
@@ -2247,12 +2505,15 @@ async function quarantineRejected() {{
   try {{
     releaseVideoLocks(document);
     await sleepMs(80);
-    const res = await fetch('/api/quarantine-rejected', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: '{{}}',
-    }});
-    const data = await res.json();
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/quarantine-rejected',
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: '{{}}',
+      }},
+      30000
+    );
     if (!res.ok || !data.ok) throw new Error(data.error || 'Karantina hatasi');
     showBanner(
       `_ELENENLER karantina tamamlandi — Tasinan: ${{data.movedCount ?? data.moved ?? 0}}, Zaten karantinada: ${{data.skippedAlreadyQuarantined ?? data.alreadyQuarantined ?? 0}}, Orijinal (korundu): ${{data.skippedOriginal || 0}}`,
@@ -2275,12 +2536,15 @@ async function openDeleteRejectedModal() {{
   modal.classList.add('show');
 
   try {{
-    const res = await fetch('/api/delete-rejected', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify({{ dryRun: true }}),
-    }});
-    const data = await res.json();
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/delete-rejected',
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ dryRun: true }}),
+      }},
+      15000
+    );
     if (!res.ok || !data.ok) throw new Error(data.error || 'Onizleme hatasi');
 
     const cnt = data.deletableCount || 0;
@@ -2320,12 +2584,15 @@ async function confirmDeleteRejected() {{
   try {{
     releaseVideoLocks(document);
     await sleepMs(80);
-    const res = await fetch('/api/delete-rejected', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify({{ dryRun: false }}),
-    }});
-    const data = await res.json();
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/delete-rejected',
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ dryRun: false }}),
+      }},
+      30000
+    );
     if (!res.ok || !data.ok) throw new Error(data.error || 'Toplu silme hatasi');
     closeDeleteModal();
     const lockNote = data.lockedErrors ? `, Kilitli atlanan: ${{data.lockedErrors}}` : '';
@@ -2336,8 +2603,8 @@ async function confirmDeleteRejected() {{
     loadItems();
   }} catch (err) {{
     showBanner('Toplu silme hatasi: ' + err.message, true);
-    confirmBtn.disabled = false;
   }} finally {{
+    confirmBtn.disabled = false;
     confirmBtn.textContent = prevTxt;
   }}
 }}
@@ -2351,12 +2618,15 @@ async function runUndoAction() {{
   try {{
     releaseVideoLocks(document);
     await sleepMs(80);
-    const res = await fetch('/api/undo', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: '{{}}',
-    }});
-    const data = await res.json();
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/undo',
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: '{{}}',
+      }},
+      30000
+    );
     if (!res.ok || !data.ok) throw new Error(data.error || 'Geri alma hatasi');
     showBanner(`Geri alma tamamlandi — Eski yerine donen: ${{data.restored || 0}} dosya, Atlanan: ${{data.skipped || 0}}.`, false);
     loadItems();
@@ -2368,8 +2638,11 @@ async function runUndoAction() {{
 }}
 
 async function saveCard(id, renameOnDisk) {{
+  if (busyCardIds.has(id)) return;
   const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
   if (!card) return;
+  busyCardIds.add(id);
+  setCardButtonsDisabled(card, true);
   const statusEl = card.querySelector('.status-msg');
   statusEl.className = 'status-msg';
   statusEl.textContent = 'Kaydediliyor...';
@@ -2388,15 +2661,19 @@ async function saveCard(id, renameOnDisk) {{
   }};
 
   try {{
-    const res = await fetch('/api/items/' + encodeURIComponent(id), {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify(payload),
-    }});
-    const data = await res.json();
-    if (!res.ok || !data.ok) throw new Error(data.error || 'Kayit hatasi');
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/items/' + encodeURIComponent(id),
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+      }},
+      15000
+    );
+    if (!res.ok || !data.ok) throw new Error(data.error || `Kayit hatasi (HTTP ${{res.status}})`);
     card.classList.add('reviewed');
     if (data.item) {{
+      currentItemsById.set(id, {{ ...(currentItemsById.get(id) || {{}}), ...data.item }});
       card.querySelector('.in-cleanName').value = data.item.cleanName || '';
       const pathEl = card.querySelector('.path-line');
       if (pathEl && data.item.path) {{
@@ -2410,16 +2687,39 @@ async function saveCard(id, renameOnDisk) {{
   }} catch (err) {{
     statusEl.className = 'status-msg err';
     statusEl.textContent = 'Hata: ' + err.message;
+  }} finally {{
+    busyCardIds.delete(id);
+    if (card && card.isConnected) {{
+      setCardButtonsDisabled(card, false);
+    }}
   }}
 }}
 
-async function toggleExclude(id, nextExcluded) {{
-  const res = await fetch('/api/items/' + encodeURIComponent(id), {{
-    method: 'POST',
-    headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify({{ excluded: nextExcluded }}),
-  }});
-  if (res.ok) loadItems();
+async function toggleExclude(id, nextExcluded, btnEl) {{
+  if (busyCardIds.has(id)) return;
+  busyCardIds.add(id);
+  const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
+  setCardButtonsDisabled(card, true);
+  try {{
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/items/' + encodeURIComponent(id),
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ excluded: nextExcluded }}),
+      }},
+      15000
+    );
+    if (!res.ok || !data.ok) throw new Error(data.error || `Guncelleme hatasi (HTTP ${{res.status}})`);
+    applyCardMutationInPlace(id, 'update', data.item || {{ excluded: nextExcluded }}, 0);
+  }} catch (err) {{
+    showBanner('Hata: ' + err.message, true);
+  }} finally {{
+    busyCardIds.delete(id);
+    if (card && card.isConnected) {{
+      setCardButtonsDisabled(card, false);
+    }}
+  }}
 }}
 
 // === SEKME 2: KLASOR SECICI & CANLI ISLEM YONETICISI ===
@@ -2914,6 +3214,69 @@ def create_review_server(
     html_bytes = build_html().encode("utf-8")
     job_manager = JobManager(lib_path, undo_path)
 
+    # Lightweight mtime/size-based library cache so /media/<id> & /api/items NEVER hammer LIBRARY_LOCK
+    lib_cache_lock = threading.Lock()
+    lib_cache: Dict[str, Any] = {
+        "sig": None,
+        "lib": None,
+        "by_id": {},
+    }
+    in_flight_delete_lock = threading.Lock()
+    in_flight_delete_ids: set[str] = set()
+
+    def _stat_lib_sig() -> Optional[Tuple[int, int]]:
+        try:
+            st = lib_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _refresh_lib_cache(lib_data: Dict[str, Any]) -> None:
+        items_list = lib_data.get("items") if isinstance(lib_data, dict) else []
+        if not isinstance(items_list, list):
+            items_list = []
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for it in items_list:
+            if isinstance(it, dict):
+                iid = str(it.get("id") or "")
+                if iid:
+                    by_id[iid] = it
+        sig = _stat_lib_sig()
+        with lib_cache_lock:
+            lib_cache["sig"] = sig
+            lib_cache["lib"] = lib_data
+            lib_cache["by_id"] = by_id
+
+    def _invalidate_lib_cache(updated_lib: Optional[Dict[str, Any]] = None) -> None:
+        if updated_lib is not None:
+            _refresh_lib_cache(updated_lib)
+            return
+        with lib_cache_lock:
+            lib_cache["sig"] = None
+            lib_cache["lib"] = None
+            lib_cache["by_id"] = {}
+
+    def _get_cached_library() -> Dict[str, Any]:
+        sig = _stat_lib_sig()
+        with lib_cache_lock:
+            if lib_cache["lib"] is not None and lib_cache["sig"] == sig:
+                return lib_cache["lib"]
+        with LIBRARY_LOCK:
+            lib_data = load_library(lib_path)
+        _refresh_lib_cache(lib_data)
+        return lib_data
+
+    def _get_item_snapshot_by_id(item_id: str) -> Optional[Dict[str, Any]]:
+        sig = _stat_lib_sig()
+        with lib_cache_lock:
+            if lib_cache["lib"] is not None and lib_cache["sig"] == sig:
+                found = lib_cache["by_id"].get(item_id)
+                return dict(found) if found is not None else None
+        _get_cached_library()
+        with lib_cache_lock:
+            found = lib_cache["by_id"].get(item_id)
+            return dict(found) if found is not None else None
+
     dup_lock = threading.Lock()
     dup_state: Dict[str, Any] = {
         "running": False,
@@ -2928,6 +3291,7 @@ def create_review_server(
 
     class ReviewRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -2937,18 +3301,49 @@ def create_review_server(
                 self.wfile.write(data)
                 return True
             except OSError as exc:
+                self.close_connection = True
                 if _is_benign_socket_error(exc):
                     return False
                 raise
 
-        def _send_json(self, payload: Dict[str, Any], status: int = 200) -> None:
+        def _send_json(
+            self,
+            payload: Dict[str, Any],
+            status: int = 200,
+            *,
+            already_logged: bool = False,
+        ) -> None:
+            if status >= 400 and not already_logged:
+                err_txt = str(payload.get("error") or payload.get("message") or f"HTTP {status}")
+                _log_ui_op_err(self.command or "HTTP", self.path or "/", f"HTTP {status}: {err_txt}")
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self.end_headers()
             self._safe_write(body)
+
+        def _send_bytes(
+            self,
+            data: bytes,
+            content_type: str,
+            *,
+            status: int = 200,
+            cache_control: str = "no-store",
+            head_only: bool = False,
+        ) -> None:
+            self.close_connection = True
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only and data:
+                self._safe_write(data)
 
         def _read_optional_json_body(self, max_bytes: int = 2 * 1024 * 1024) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             try:
@@ -2971,22 +3366,22 @@ def create_review_server(
                 return None, f"Gecersiz JSON: {exc}"
 
         def _serve_media_by_id(self, item_id: str, head_only: bool = False) -> None:
-            with LIBRARY_LOCK:
-                lib = load_library(lib_path)
-            target_item = next(
-                (it for it in lib["items"] if isinstance(it, dict) and str(it.get("id") or "") == item_id),
-                None,
-            )
+            target_item = _get_item_snapshot_by_id(item_id)
             if not target_item:
                 self._send_json({"ok": False, "error": "Kayit bulunamadi."}, status=404)
                 return
 
             file_path = Path(str(target_item.get("path") or ""))
+            try:
+                st = file_path.stat()
+            except OSError:
+                self._send_json({"ok": False, "error": f"Dosya diskte yok: {file_path}"}, status=404)
+                return
             if not file_path.is_file():
                 self._send_json({"ok": False, "error": f"Dosya diskte yok: {file_path}"}, status=404)
                 return
 
-            file_size = file_path.stat().st_size
+            file_size = st.st_size
             ext = file_path.suffix.lower()
             mime = MIME_BY_EXT.get(ext) or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
 
@@ -3004,67 +3399,140 @@ def create_review_server(
                         end = int(e_raw) if e_raw else file_size - 1
                     end = min(end, file_size - 1)
                     if start > end or start >= file_size:
+                        self.close_connection = True
                         self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                         self.send_header("Content-Range", f"bytes */{file_size}")
                         self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         return
 
                     chunk_len = end - start + 1
+                    # For small range slices (<= 4 MB), read & close OS handle immediately before network I/O
+                    if not head_only and chunk_len <= 4 * 1024 * 1024:
+                        try:
+                            with file_path.open("rb") as fh:
+                                fh.seek(start)
+                                mem_chunk = fh.read(chunk_len)
+                        except FileNotFoundError:
+                            self._send_json({"ok": False, "error": "Dosya artik diskte yok."}, status=404)
+                            return
+                        actual_len = len(mem_chunk)
+                        self.close_connection = True
+                        self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Cache-Control", "private, max-age=3600")
+                        self.send_header("Content-Range", f"bytes {start}-{start + max(0, actual_len - 1)}/{file_size}")
+                        self.send_header("Content-Length", str(actual_len))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self._safe_write(mem_chunk)
+                        return
+
+                    self.close_connection = True
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
                     self.send_header("Content-Type", mime)
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Cache-Control", "private, max-age=3600")
                     self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                     self.send_header("Content-Length", str(chunk_len))
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     if not head_only:
-                        with file_path.open("rb") as fh:
-                            fh.seek(start)
-                            remaining = chunk_len
-                            while remaining > 0:
-                                buf = fh.read(min(65536, remaining))
-                                if not buf:
-                                    break
-                                if not self._safe_write(buf):
-                                    break
-                                remaining -= len(buf)
+                        try:
+                            with file_path.open("rb") as fh:
+                                fh.seek(start)
+                                remaining = chunk_len
+                                while remaining > 0:
+                                    buf = fh.read(min(65536, remaining))
+                                    if not buf:
+                                        break
+                                    if not self._safe_write(buf):
+                                        break
+                                    remaining -= len(buf)
+                        except FileNotFoundError:
+                            return
                     return
 
+            # For images / files <= 16 MB, read into memory inside `with open(...)` so Windows file handle
+            # closes IMMEDIATELY before bytes are written to the socket (prevents WinError 32 on delete/move).
+            if not head_only and file_size <= 16 * 1024 * 1024:
+                try:
+                    with file_path.open("rb") as fh:
+                        payload_bytes = fh.read()
+                except FileNotFoundError:
+                    self._send_json({"ok": False, "error": "Dosya artik diskte yok."}, status=404)
+                    return
+                self.close_connection = True
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.send_header("Content-Length", str(len(payload_bytes)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self._safe_write(payload_bytes)
+                return
+
+            self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "private, max-age=3600")
             self.send_header("Content-Length", str(file_size))
+            self.send_header("Connection", "close")
             self.end_headers()
             if not head_only:
-                with file_path.open("rb") as fh:
-                    while True:
-                        buf = fh.read(65536)
-                        if not buf:
-                            break
-                        if not self._safe_write(buf):
-                            break
+                try:
+                    with file_path.open("rb") as fh:
+                        while True:
+                            buf = fh.read(65536)
+                            if not buf:
+                                break
+                            if not self._safe_write(buf):
+                                break
+                except FileNotFoundError:
+                    return
 
         def do_HEAD(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            if parsed.path.startswith("/media/"):
-                item_id = urllib.parse.unquote(parsed.path[len("/media/") :]).strip("/")
-                self._serve_media_by_id(item_id, head_only=True)
-                return
-            self.send_response(HTTPStatus.OK)
-            self.end_headers()
+            try:
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path.startswith("/media/"):
+                    item_id = urllib.parse.unquote(parsed.path[len("/media/") :]).strip("/")
+                    self._serve_media_by_id(item_id, head_only=True)
+                    return
+                self.close_connection = True
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except Exception as exc:
+                if _is_benign_socket_error(exc):
+                    self.close_connection = True
+                    return
+                _log_ui_op_err("HEAD", self.path or "/", str(exc), exc=exc)
+                self.close_connection = True
 
         def do_GET(self) -> None:
+            try:
+                self._dispatch_GET()
+            except Exception as exc:
+                if _is_benign_socket_error(exc):
+                    self.close_connection = True
+                    return
+                _log_ui_op_err("GET", self.path or "/", str(exc), exc=exc)
+                try:
+                    self._send_json({"ok": False, "error": f"Sunucu hatasi: {exc}"}, status=500, already_logged=True)
+                except Exception:
+                    self.close_connection = True
+
+        def _dispatch_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             route = parsed.path
 
             if route in ("/", "/index.html"):
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html_bytes)))
-                self.end_headers()
-                self._safe_write(html_bytes)
+                self._send_bytes(html_bytes, "text/html; charset=utf-8", cache_control="no-cache")
                 return
 
             if route == "/api/job-status":
@@ -3088,12 +3556,7 @@ def create_review_server(
                     cached_bytes = dup_thumb_cache.get(token)
                     reg_entry = dup_thumb_registry.get(token)
                 if cached_bytes is not None:
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Cache-Control", "private, max-age=600")
-                    self.send_header("Content-Length", str(len(cached_bytes)))
-                    self.end_headers()
-                    self._safe_write(cached_bytes)
+                    self._send_bytes(cached_bytes, "image/jpeg", cache_control="private, max-age=600")
                     return
                 if not reg_entry:
                     self._send_json({"ok": False, "error": "Onizleme kaydi bulunamadi."}, status=404)
@@ -3108,14 +3571,10 @@ def create_review_server(
                         if len(dup_thumb_cache) >= 400:
                             dup_thumb_cache.clear()
                         dup_thumb_cache[token] = thumb_bytes
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Cache-Control", "private, max-age=600")
-                    self.send_header("Content-Length", str(len(thumb_bytes)))
-                    self.end_headers()
-                    self._safe_write(thumb_bytes)
+                    self._send_bytes(thumb_bytes, "image/jpeg", cache_control="private, max-age=600")
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": f"Onizleme uretilemedi: {exc}"}, status=500)
+                    _log_ui_op_err("GET", route, str(exc), exc=exc)
+                    self._send_json({"ok": False, "error": f"Onizleme uretilemedi: {exc}"}, status=500, already_logged=True)
                 return
 
             if route == "/api/items":
@@ -3140,19 +3599,18 @@ def create_review_server(
                     req_page_size = 48
                 page_size = max(1, min(200, req_page_size))
 
-                with LIBRARY_LOCK:
-                    lib = load_library(lib_path)
-                all_items: List[Dict[str, Any]] = lib["items"]
+                lib = _get_cached_library()
+                all_items: List[Dict[str, Any]] = list(lib.get("items") or [])
 
                 stats = {
                     "total": len(all_items),
-                    "images": sum(1 for x in all_items if x.get("mediaKind") == "image"),
-                    "videos": sum(1 for x in all_items if x.get("mediaKind") == "video"),
-                    "reviewed": sum(1 for x in all_items if x.get("reviewed")),
-                    "excluded": sum(1 for x in all_items if x.get("excluded")),
-                    "keep": sum(1 for x in all_items if str(x.get("qualityVerdict") or "").lower() == "keep"),
-                    "review": sum(1 for x in all_items if str(x.get("qualityVerdict") or "").lower() == "review"),
-                    "reject": sum(1 for x in all_items if str(x.get("qualityVerdict") or "").lower() == "reject"),
+                    "images": sum(1 for x in all_items if isinstance(x, dict) and x.get("mediaKind") == "image"),
+                    "videos": sum(1 for x in all_items if isinstance(x, dict) and x.get("mediaKind") == "video"),
+                    "reviewed": sum(1 for x in all_items if isinstance(x, dict) and x.get("reviewed")),
+                    "excluded": sum(1 for x in all_items if isinstance(x, dict) and x.get("excluded")),
+                    "keep": sum(1 for x in all_items if isinstance(x, dict) and str(x.get("qualityVerdict") or "").lower() == "keep"),
+                    "review": sum(1 for x in all_items if isinstance(x, dict) and str(x.get("qualityVerdict") or "").lower() == "review"),
+                    "reject": sum(1 for x in all_items if isinstance(x, dict) and str(x.get("qualityVerdict") or "").lower() == "reject"),
                 }
                 folders_info = summarize_library_folders(all_items)
 
@@ -3224,6 +3682,19 @@ def create_review_server(
             self._send_json({"ok": False, "error": "Not found"}, status=404)
 
         def do_POST(self) -> None:
+            try:
+                self._dispatch_POST()
+            except Exception as exc:
+                if _is_benign_socket_error(exc):
+                    self.close_connection = True
+                    return
+                _log_ui_op_err("POST", self.path or "/", str(exc), exc=exc)
+                try:
+                    self._send_json({"ok": False, "error": f"Sunucu hatasi: {exc}"}, status=500, already_logged=True)
+                except Exception:
+                    self.close_connection = True
+
+        def _dispatch_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             route = parsed.path
 
@@ -3236,7 +3707,8 @@ def create_review_server(
                     saved = save_vision_config(body, DEFAULT_VISION_CONFIG_PATH)
                     self._send_json({"ok": True, "config": saved})
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": f"Vision ayari kaydedilemedi: {exc}"}, status=500)
+                    _log_ui_op_err("POST", route, str(exc), exc=exc)
+                    self._send_json({"ok": False, "error": f"Vision ayari kaydedilemedi: {exc}"}, status=500, already_logged=True)
                 return
 
             if route == "/api/vision/test-connection":
@@ -3271,14 +3743,19 @@ def create_review_server(
                 if err or body is None:
                     self._send_json({"ok": False, "error": err or "Gecersiz istek."}, status=400)
                     return
+                t0 = _log_ui_op_start(route, f"gorev={body.get('type') or ''}")
                 ok, msg, code = job_manager.start_job(str(body.get("type") or ""), body)
+                if ok:
+                    _log_ui_op_ok(t0, f"gorev={body.get('type') or ''}")
                 self._send_json({"ok": ok, "message": msg, "error": None if ok else msg, "job": job_manager.get_status()}, status=code)
                 return
 
             if route == "/api/jobs/stop":
                 _body, _err = self._read_optional_json_body()
+                t0 = _log_ui_op_start(route, "gorev=durdur")
                 res = job_manager.stop_job()
                 res["job"] = job_manager.get_status()
+                _log_ui_op_ok(t0, "gorev=durdur")
                 self._send_json(res)
                 return
 
@@ -3345,6 +3822,7 @@ def create_review_server(
                 except (TypeError, ValueError):
                     vid_tol = 0.6
 
+                t0 = _log_ui_op_start(route, f"klasor={raw_folder or 'arsiv'}")
                 try:
                     report = find_duplicates(
                         target_dirs=target_dirs,
@@ -3376,6 +3854,7 @@ def create_review_server(
                             "total": int(report.get("scannedCount") or 0),
                             "percent": 100.0,
                         })
+                    _log_ui_op_ok(t0, f"duplikasyon gruplari={report.get('groupCount', 0)}")
                     self._send_json(report)
                 except Exception as exc:
                     with dup_lock:
@@ -3384,7 +3863,8 @@ def create_review_server(
                             "stage": "error",
                             "message": f"Hata: {exc}",
                         })
-                    self._send_json({"ok": False, "error": f"Duplikasyon tarama hatasi: {exc}"}, status=500)
+                    _log_ui_op_err("POST", route, str(exc), exc=exc)
+                    self._send_json({"ok": False, "error": f"Duplikasyon tarama hatasi: {exc}"}, status=500, already_logged=True)
                 return
 
             if route == "/api/duplicates/quarantine":
@@ -3397,6 +3877,7 @@ def create_review_server(
                     self._send_json({"ok": False, "error": "Karantinaya alinacak en az bir dosya yolu gerekli."}, status=400)
                     return
                 archive_root = str(body.get("archiveRoot") or "").strip() or None
+                t0 = _log_ui_op_start(route, f"dosya_sayisi={len(paths)} (karantina)")
                 try:
                     with LIBRARY_LOCK:
                         summary = quarantine_duplicates(
@@ -3405,16 +3886,22 @@ def create_review_server(
                             library_path=lib_path,
                             undo_log_path=undo_path,
                         )
+                    _invalidate_lib_cache()
+                    _log_ui_op_ok(t0, f"tasinan={summary.get('movedCount', 0)}")
                     self._send_json(summary)
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": f"Duplikasyon karantina hatasi: {exc}"}, status=500)
+                    _log_ui_op_err("POST", route, str(exc), exc=exc)
+                    self._send_json({"ok": False, "error": f"Duplikasyon karantina hatasi: {exc}"}, status=500, already_logged=True)
                 return
 
             if route == "/api/quarantine-rejected":
                 _body, _err = self._read_optional_json_body()
+                t0 = _log_ui_op_start(route, "islem=karantina (_ELENENLER)")
                 try:
                     with LIBRARY_LOCK:
                         summary = run_move_rejected(lib_path, undo_path)
+                    _invalidate_lib_cache()
+                    _log_ui_op_ok(t0, f"tasinan={summary.get('movedCount', 0)}")
                     self._send_json({
                         "ok": True,
                         "quarantineDir": QUARANTINE_DIR_NAME,
@@ -3423,7 +3910,8 @@ def create_review_server(
                         **summary,
                     })
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": f"Karantina hatasi: {exc}"}, status=500)
+                    _log_ui_op_err("POST", route, str(exc), exc=exc)
+                    self._send_json({"ok": False, "error": f"Karantina hatasi: {exc}"}, status=500, already_logged=True)
                 return
 
             if route == "/api/delete-rejected":
@@ -3431,39 +3919,136 @@ def create_review_server(
                 if err:
                     self._send_json({"ok": False, "error": err}, status=400)
                     return
+                is_dry = bool((body or {}).get("dryRun"))
+                t0 = _log_ui_op_start(route, f"islem={'onizleme' if is_dry else 'toplu_sil'}")
                 try:
                     with LIBRARY_LOCK:
-                        if bool((body or {}).get("dryRun")):
+                        if is_dry:
                             prev = preview_delete_rejected(lib_path)
+                            _log_ui_op_ok(t0, f"onizleme silinecek={prev.get('deletableCount', 0)}")
                             self._send_json({"ok": True, "dryRun": True, **prev})
                             return
                         summary = run_delete_rejected(lib_path)
+                    _invalidate_lib_cache()
+                    _log_ui_op_ok(t0, f"silinen={summary.get('deletedCount', 0)} kilitli={summary.get('lockedErrors', 0)}")
                     self._send_json({"ok": True, "dryRun": False, **summary})
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": f"Toplu silme hatasi: {exc}"}, status=500)
+                    _log_ui_op_err("POST", route, str(exc), exc=exc)
+                    self._send_json({"ok": False, "error": f"Toplu silme hatasi: {exc}"}, status=500, already_logged=True)
                 return
 
             if route == "/api/undo":
                 _body, _err = self._read_optional_json_body()
+                t0 = _log_ui_op_start(route, "islem=geri_al")
                 try:
                     with LIBRARY_LOCK:
                         restored, skipped = run_undo(undo_path, lib_path)
+                    _invalidate_lib_cache()
+                    _log_ui_op_ok(t0, f"geri_alinan={restored} atlanan={skipped}")
                     self._send_json({"ok": True, "restored": restored, "skipped": skipped})
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": f"Geri alma hatasi: {exc}"}, status=500)
+                    _log_ui_op_err("POST", route, str(exc), exc=exc)
+                    self._send_json({"ok": False, "error": f"Geri alma hatasi: {exc}"}, status=500, already_logged=True)
                 return
 
             if route.startswith("/api/items/") and route.endswith("/delete"):
                 _body, _err = self._read_optional_json_body()
                 raw_id = route[len("/api/items/") : -len("/delete")].strip("/")
                 item_id = urllib.parse.unquote(raw_id)
+
+                with in_flight_delete_lock:
+                    if item_id in in_flight_delete_ids:
+                        self._send_json(
+                            {"ok": False, "error": "Bu dosya icin silme islemi zaten devam ediyor."},
+                            status=409,
+                        )
+                        return
+                    in_flight_delete_ids.add(item_id)
+
+                t0 = time.perf_counter()
+                file_label = item_id
                 try:
+                    # Step 1 (fast lock): locate item and validate original-file safety
                     with LIBRARY_LOCK:
-                        res = safe_delete_item(lib_path, item_id)
-                    status = int(res.pop("status", 200))
-                    self._send_json(res, status=status)
+                        lib_check = load_library(lib_path)
+                        items_check: List[Dict[str, Any]] = lib_check["items"]
+                        target_item = next(
+                            (it for it in items_check if isinstance(it, dict) and str(it.get("id") or "") == item_id),
+                            None,
+                        )
+                        if target_item is None:
+                            self._send_json({"ok": False, "error": f"Kayit bulunamadi: {item_id}"}, status=404)
+                            return
+                        curr_path = Path(str(target_item.get("path") or target_item.get("filePath") or ""))
+                        file_label = str(target_item.get("filename") or curr_path.name or item_id)
+                        t0 = _log_ui_op_start(route, f"dosya={file_label}")
+                        if is_original_file(target_item):
+                            self._send_json(
+                                {
+                                    "ok": False,
+                                    "error": "Guvenlik kilidi: Bu dosya orijinal kaynak klasorundedir (kopya degildir). Orijinal dosyalar silinemez.",
+                                },
+                                status=400,
+                            )
+                            return
+                        cached_size = int(target_item.get("sizeBytes") or target_item.get("fileSizeBytes") or 0)
+
+                    # Step 2 (OUTSIDE LIBRARY_LOCK): unlink file on disk with Windows lock retries
+                    freed_bytes = 0
+                    file_deleted = False
+                    if curr_path.is_file():
+                        try:
+                            freed_bytes = curr_path.stat().st_size
+                        except OSError:
+                            freed_bytes = cached_size
+                        try:
+                            retry_win_file_op(curr_path.unlink, max_retries=5, delay_sec=0.15)
+                        except (PermissionError, OSError) as exc:
+                            _log_ui_op_err("POST", route, f"dosya={file_label} kilitli: {exc}", exc=exc)
+                            self._send_json(
+                                {
+                                    "ok": False,
+                                    "error": f"Dosya baska bir islem tarafindan kilitli, silinemedi ({exc}). Bir saniye sonra tekrar deneyin.",
+                                },
+                                status=409,
+                                already_logged=True,
+                            )
+                            return
+                        file_deleted = True
+                        _cleanup_empty_archive_dirs(curr_path)
+
+                    # Step 3 (fast lock): remove record from local_library.json and save atomically
+                    with LIBRARY_LOCK:
+                        lib_save = load_library(lib_path)
+                        items_save: List[Dict[str, Any]] = lib_save["items"]
+                        idx = next(
+                            (i for i, it in enumerate(items_save) if isinstance(it, dict) and str(it.get("id") or "") == item_id),
+                            -1,
+                        )
+                        if idx >= 0:
+                            items_save.pop(idx)
+                            save_library(lib_path, lib_save)
+                            _invalidate_lib_cache(lib_save)
+                        else:
+                            _invalidate_lib_cache()
+
+                    _log_ui_op_ok(t0, f"dosya={file_label} (silindi, {freed_bytes} B)")
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "deletedId": item_id,
+                            "deletedPath": str(curr_path),
+                            "fileDeleted": file_deleted,
+                            "freedBytes": freed_bytes,
+                        },
+                        status=200,
+                    )
                 except Exception as exc:
-                    self._send_json({"ok": False, "error": f"Silme hatasi: {exc}"}, status=500)
+                    _log_ui_op_err("POST", route, f"dosya={file_label}: {exc}", exc=exc)
+                    self._send_json({"ok": False, "error": f"Silme hatasi: {exc}"}, status=500, already_logged=True)
+                finally:
+                    with in_flight_delete_lock:
+                        in_flight_delete_ids.discard(item_id)
                 return
 
             if not route.startswith("/api/items/"):
@@ -3476,81 +4061,113 @@ def create_review_server(
                 self._send_json({"ok": False, "error": err or "Gecersiz istek boyutu."}, status=400)
                 return
 
-            with LIBRARY_LOCK:
-                lib = load_library(lib_path)
-                target_item = next(
-                    (it for it in lib["items"] if isinstance(it, dict) and str(it.get("id") or "") == item_id),
-                    None,
-                )
-                if target_item is None:
-                    self._send_json({"ok": False, "error": f"Kayit bulunamadi: {item_id}"}, status=404)
-                    return
+            qv_req = str(body.get("qualityVerdict") or "").strip().lower()
+            action_tag = (
+                "kurtar"
+                if qv_req == "keep"
+                else ("ele" if qv_req == "reject" else ("disk_guncelle" if body.get("renameOnDisk") else "guncelle"))
+            )
+            snap = _get_item_snapshot_by_id(item_id)
+            file_label = str((snap or {}).get("filename") or item_id)
+            t0 = _log_ui_op_start(route, f"islem={action_tag} dosya={file_label}")
 
-                if "titleTr" in body:
-                    target_item["titleTr"] = str(body["titleTr"] or "").strip()[:120]
-                if "cleanName" in body:
-                    target_item["cleanName"] = sanitize_clean_name(
-                        str(body["cleanName"] or ""), fallback=str(target_item.get("cleanName") or "medya")
+            try:
+                with LIBRARY_LOCK:
+                    lib = load_library(lib_path)
+                    target_item = next(
+                        (it for it in lib["items"] if isinstance(it, dict) and str(it.get("id") or "") == item_id),
+                        None,
                     )
-                if "category" in body:
-                    cat = str(body["category"] or "Diger").strip()
-                    target_item["category"] = cat if cat in CATEGORY_SET else "Diger"
-                if "era" in body:
-                    target_item["era"] = str(body["era"] or "Belirsiz").strip()[:80]
-                if "originGuess" in body:
-                    og = str(body["originGuess"] or "real").strip().lower()
-                    target_item["originGuess"] = "ai" if og == "ai" else "real"
-                if "tagsTr" in body:
-                    target_item["tagsTr"] = _parse_tag_input(body["tagsTr"])
-                if "tagsEn" in body:
-                    target_item["tagsEn"] = _parse_tag_input(body["tagsEn"])
-                if "descriptionTr" in body:
-                    target_item["descriptionTr"] = str(body["descriptionTr"] or "").strip()[:500]
-                if "reviewed" in body:
-                    target_item["reviewed"] = bool(body["reviewed"])
-                if "excluded" in body:
-                    target_item["excluded"] = bool(body["excluded"])
-                if "qualityScore" in body:
-                    try:
-                        q_score = max(1, min(10, int(round(float(body["qualityScore"])))))
-                    except (TypeError, ValueError):
-                        q_score = 5
-                    target_item["qualityScore"] = q_score
-                    if "qualityVerdict" not in body:
-                        target_item["qualityVerdict"] = verdict_from_quality_score(q_score)
-                if "qualityVerdict" in body:
-                    qv = str(body["qualityVerdict"] or "").strip().lower()
-                    if qv in ("keep", "review", "reject"):
-                        target_item["qualityVerdict"] = qv
-                        if "qualityScore" not in body:
-                            target_item["qualityScore"] = 8 if qv == "keep" else (5 if qv == "review" else 2)
-                if "qualityReasons" in body:
-                    target_item["qualityReasons"] = _parse_tag_input(body["qualityReasons"])[:8]
-
-                renamed_on_disk = False
-                new_disk_path: Optional[str] = None
-                if body.get("renameOnDisk") is True:
-                    try:
-                        renamed_on_disk, info = _rename_item_on_disk(
-                            target_item,
-                            str(target_item.get("cleanName") or "medya"),
-                            str(target_item.get("category") or "Diger"),
-                            undo_path,
-                        )
-                        if renamed_on_disk:
-                            new_disk_path = info
-                    except Exception as exc:
-                        self._send_json({"ok": False, "error": f"Disk guncelleme hatasi: {exc}"}, status=500)
+                    if target_item is None:
+                        self._send_json({"ok": False, "error": f"Kayit bulunamadi: {item_id}"}, status=404)
                         return
 
-                save_library(lib_path, lib)
+                    file_label = str(target_item.get("filename") or item_id)
 
-            self._send_json({
-                "ok": True,
-                "item": target_item,
-                "renamedOnDisk": renamed_on_disk,
-                "newPath": new_disk_path,
-            })
+                    if "titleTr" in body:
+                        target_item["titleTr"] = str(body["titleTr"] or "").strip()[:120]
+                    if "cleanName" in body:
+                        target_item["cleanName"] = sanitize_clean_name(
+                            str(body["cleanName"] or ""), fallback=str(target_item.get("cleanName") or "medya")
+                        )
+                    if "category" in body:
+                        cat = str(body["category"] or "Diger").strip()
+                        target_item["category"] = cat if cat in CATEGORY_SET else "Diger"
+                    if "era" in body:
+                        target_item["era"] = str(body["era"] or "Belirsiz").strip()[:80]
+                    if "originGuess" in body:
+                        og = str(body["originGuess"] or "real").strip().lower()
+                        target_item["originGuess"] = "ai" if og == "ai" else "real"
+                    if "tagsTr" in body:
+                        target_item["tagsTr"] = _parse_tag_input(body["tagsTr"])
+                    if "tagsEn" in body:
+                        target_item["tagsEn"] = _parse_tag_input(body["tagsEn"])
+                    if "descriptionTr" in body:
+                        target_item["descriptionTr"] = str(body["descriptionTr"] or "").strip()[:500]
+                    if "reviewed" in body:
+                        target_item["reviewed"] = bool(body["reviewed"])
+                    if "excluded" in body:
+                        target_item["excluded"] = bool(body["excluded"])
+                    if "qualityScore" in body:
+                        try:
+                            q_score = max(1, min(10, int(round(float(body["qualityScore"])))))
+                        except (TypeError, ValueError):
+                            q_score = 5
+                        target_item["qualityScore"] = q_score
+                        if "qualityVerdict" not in body:
+                            target_item["qualityVerdict"] = verdict_from_quality_score(q_score)
+                    if "qualityVerdict" in body:
+                        qv = str(body["qualityVerdict"] or "").strip().lower()
+                        if qv in ("keep", "review", "reject"):
+                            target_item["qualityVerdict"] = qv
+                            if "qualityScore" not in body:
+                                target_item["qualityScore"] = 8 if qv == "keep" else (5 if qv == "review" else 2)
+                    if "qualityReasons" in body:
+                        target_item["qualityReasons"] = _parse_tag_input(body["qualityReasons"])[:8]
+
+                    renamed_on_disk = False
+                    new_disk_path: Optional[str] = None
+                    if body.get("renameOnDisk") is True:
+                        try:
+                            renamed_on_disk, info = _rename_item_on_disk(
+                                target_item,
+                                str(target_item.get("cleanName") or "medya"),
+                                str(target_item.get("category") or "Diger"),
+                                undo_path,
+                            )
+                            if renamed_on_disk:
+                                new_disk_path = info
+                        except PermissionError as exc:
+                            _log_ui_op_err("POST", route, f"dosya={file_label} kilitli: {exc}", exc=exc)
+                            self._send_json(
+                                {"ok": False, "error": f"Dosya baska bir islem tarafindan kilitli, tasinamadi ({exc})."},
+                                status=409,
+                                already_logged=True,
+                            )
+                            return
+                        except Exception as exc:
+                            _log_ui_op_err("POST", route, f"dosya={file_label}: {exc}", exc=exc)
+                            self._send_json(
+                                {"ok": False, "error": f"Disk guncelleme hatasi: {exc}"},
+                                status=500,
+                                already_logged=True,
+                            )
+                            return
+
+                    save_library(lib_path, lib)
+                    _invalidate_lib_cache(lib)
+                    saved_copy = dict(target_item)
+
+                _log_ui_op_ok(t0, f"islem={action_tag} dosya={file_label}")
+                self._send_json({
+                    "ok": True,
+                    "item": saved_copy,
+                    "renamedOnDisk": renamed_on_disk,
+                    "newPath": new_disk_path,
+                })
+            except Exception as exc:
+                _log_ui_op_err("POST", route, f"dosya={file_label}: {exc}", exc=exc)
+                self._send_json({"ok": False, "error": f"Guncelleme hatasi: {exc}"}, status=500, already_logged=True)
 
     return QuietThreadingHTTPServer((host, port), ReviewRequestHandler)
 
