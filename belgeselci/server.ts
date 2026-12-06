@@ -226,6 +226,150 @@ async function ensureProjectStructure(projectSlug: string): Promise<{
   return { projectDir, created };
 }
 
+export async function resetProjectPlanAndMediaOnDisk(
+  rawSlug: string,
+  projectsRootOverride?: string
+): Promise<{
+  ok: true;
+  projectSlug: string;
+  existed: boolean;
+  deletedFilesCount: number;
+  removedTimelineJson: boolean;
+  projectPath: string;
+}> {
+  const cleanSlug = String(rawSlug || '').trim();
+  if (!cleanSlug || !isValidProjectSlug(cleanSlug)) {
+    const err = new Error(
+      'Geçersiz proje slug değeri (path traversal engellendi).'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const rootDir = path.resolve(projectsRootOverride || PROJECTS_ROOT);
+  const projectDir = resolveSafePathWithin(rootDir, cleanSlug);
+  if (
+    !projectDir ||
+    projectDir === rootDir ||
+    path.dirname(projectDir) !== rootDir
+  ) {
+    const err = new Error(
+      'Güvenli olmayan proje klasör yolu (path traversal engellendi).'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 403;
+    throw err;
+  }
+
+  // Extra belt-and-suspenders guard: NEVER allow touching media-library or yeni_kategoriler
+  const normalizedTarget = projectDir.replace(/\\/g, '/').toLowerCase();
+  if (
+    normalizedTarget.includes('/media-library') ||
+    normalizedTarget.includes('/yeni_kategoriler')
+  ) {
+    const err = new Error('Arşiv klasörleri korunmaktadır ve silinemez.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const projectPath = projectsRootOverride
+    ? cleanSlug
+    : path.relative(WORKSPACE_ROOT, projectDir).replace(/\\/g, '/');
+
+  let projectStat: fs.Stats;
+  try {
+    projectStat = await fsp.lstat(projectDir);
+  } catch {
+    return {
+      ok: true,
+      projectSlug: cleanSlug,
+      existed: false,
+      deletedFilesCount: 0,
+      removedTimelineJson: false,
+      projectPath,
+    };
+  }
+  if (!projectStat.isDirectory() || projectStat.isSymbolicLink()) {
+    const err = new Error('Hedef proje yolu geçerli bir klasör değil.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 403;
+    throw err;
+  }
+
+  let deletedFilesCount = 0;
+  let removedTimelineJson = false;
+
+  // 1) Safely delete timeline.json inside projects/<slug>/
+  const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+  if (timelinePath && path.dirname(timelinePath) === projectDir) {
+    try {
+      const tStat = await fsp.lstat(timelinePath);
+      if (tStat.isFile() && !tStat.isSymbolicLink()) {
+        await fsp.unlink(timelinePath);
+        removedTimelineJson = true;
+      }
+    } catch {
+      // timeline.json may not exist yet
+    }
+  }
+
+  // 2) Safely clear only files/folders inside projects/<slug>/media/ and recreate standard subdirs
+  const mediaRoot = resolveSafePathWithin(projectDir, 'media');
+  if (mediaRoot && path.dirname(mediaRoot) === projectDir) {
+    let mediaStat: fs.Stats | null = null;
+    try {
+      mediaStat = await fsp.lstat(mediaRoot);
+    } catch {
+      mediaStat = null;
+    }
+
+    if (mediaStat && mediaStat.isDirectory() && !mediaStat.isSymbolicLink()) {
+      const clearDirSafely = async (dirPath: string): Promise<void> => {
+        const safeCheck = resolveSafePathWithin(mediaRoot, path.relative(mediaRoot, dirPath));
+        if (!safeCheck) return;
+        const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+        for (const entry of entries) {
+          const entryPath = resolveSafePathWithin(dirPath, entry.name);
+          if (!entryPath) continue;
+          const st = await fsp.lstat(entryPath);
+          if (st.isSymbolicLink()) {
+            await fsp.unlink(entryPath);
+            deletedFilesCount += 1;
+          } else if (st.isDirectory()) {
+            await clearDirSafely(entryPath);
+            await fsp.rmdir(entryPath).catch(() => {});
+          } else if (st.isFile()) {
+            await fsp.unlink(entryPath);
+            deletedFilesCount += 1;
+          }
+        }
+      };
+
+      await clearDirSafely(mediaRoot);
+
+      // Recreate clean empty media subdirs for the next fresh plan
+      for (const sub of PROJECT_MEDIA_SUBDIRS) {
+        if (!sub.startsWith('media/')) continue;
+        const subPath = resolveSafePathWithin(projectDir, sub);
+        if (subPath) {
+          await fsp.mkdir(subPath, { recursive: true });
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    projectSlug: cleanSlug,
+    existed: true,
+    deletedFilesCount,
+    removedTimelineJson,
+    projectPath,
+  };
+}
+
 function resolvePexelsKey(req: Request): string {
   const headerKey = req.header('x-pexels-key')?.trim();
   if (headerKey) return headerKey;
@@ -242,10 +386,10 @@ function resolvePixabayKey(req: Request): string {
   return '';
 }
 
-type StockSource = 'local' | 'pexels' | 'pixabay' | 'wikimedia';
-type StockMediaKind = 'video' | 'image';
+export type StockSource = 'local' | 'pexels' | 'pixabay' | 'wikimedia';
+export type StockMediaKind = 'video' | 'image';
 
-interface LocalLibraryRecord {
+export interface LocalLibraryRecord {
   id: string;
   filePath: string;
   filename: string;
@@ -262,6 +406,118 @@ interface LocalLibraryRecord {
   tagsEn: string[];
   tagsTr: string[];
   descriptionTr: string;
+  qualityDecision?: 'keep' | 'review' | 'reject' | '';
+}
+
+export function isQuarantinedArchivePath(filePath: string): boolean {
+  const normalized = String(filePath || '')
+    .replace(/\\/g, '/')
+    .toLowerCase();
+  if (!normalized) return false;
+  return normalized.split('/').some((seg) => seg === '_quarantine_duplicates');
+}
+
+export function resolveLocalLibraryQualityDecision(
+  obj: Record<string, unknown>
+): 'keep' | 'review' | 'reject' | '' {
+  const raw = String(
+    obj.qualityDecision ??
+      obj.quality_decision ??
+      obj.qualityVerdict ??
+      obj.quality_verdict ??
+      ''
+  )
+    .trim()
+    .toLowerCase();
+  if (raw === 'keep' || raw === 'review' || raw === 'reject') {
+    return raw;
+  }
+  return '';
+}
+
+export function filterActiveLocalLibraryRecords(
+  rawList: unknown[],
+  options?: { checkFileExists?: boolean }
+): LocalLibraryRecord[] {
+  const checkFileExists = options?.checkFileExists !== false;
+  const active: LocalLibraryRecord[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    if (obj.excluded === true || obj.quarantined === true) continue;
+
+    // Only KEEP (or legacy records with empty qualityDecision/qualityVerdict) are allowed
+    const decision = resolveLocalLibraryQualityDecision(obj);
+    if (decision === 'reject' || decision === 'review') continue;
+
+    const id = String(obj.id || '').trim();
+    const filePath = String(obj.path || obj.filePath || '').trim();
+    if (!id || !filePath) continue;
+    if (isQuarantinedArchivePath(filePath)) continue;
+
+    if (checkFileExists) {
+      try {
+        const st = fs.statSync(filePath);
+        if (!st.isFile() || st.size <= 0) continue;
+      } catch {
+        continue;
+      }
+    }
+
+    const rawKind = String(obj.mediaKind || obj.media_kind || '').trim().toLowerCase();
+    const ext = path.extname(filePath).toLowerCase();
+    const isVidExt = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v']).has(ext);
+    const mediaKind: StockMediaKind =
+      rawKind === 'video' ? 'video' : rawKind === 'image' ? 'image' : isVidExt ? 'video' : 'image';
+
+    const width = Math.max(0, Math.round(Number(obj.width) || 0));
+    const height = Math.max(0, Math.round(Number(obj.height) || 0));
+    const rawOrient = String(obj.orientation || '').trim().toLowerCase();
+    const orientation: 'landscape' | 'portrait' | 'square' =
+      rawOrient === 'landscape' || rawOrient === 'portrait' || rawOrient === 'square'
+        ? rawOrient
+        : width > 0 && height > 0
+          ? width / height > 1.05
+            ? 'landscape'
+            : width / height < 0.95
+              ? 'portrait'
+              : 'square'
+          : 'landscape';
+
+    const durVal = Number(obj.durationSec);
+    const durationSec = Number.isFinite(durVal) && durVal > 0 ? durVal : undefined;
+
+    const toStrList = (v: unknown): string[] =>
+      Array.isArray(v)
+        ? v.map((x) => String(x || '').trim()).filter(Boolean)
+        : typeof v === 'string'
+          ? v
+              .split(',')
+              .map((x) => x.trim())
+              .filter(Boolean)
+          : [];
+
+    active.push({
+      id,
+      filePath,
+      filename: String(obj.filename || path.basename(filePath)),
+      mediaKind,
+      width,
+      height,
+      orientation,
+      durationSec,
+      cleanName: String(obj.cleanName || obj.clean_name || path.basename(filePath, ext)),
+      titleTr: String(obj.titleTr || obj.title_tr || obj.cleanName || path.basename(filePath, ext)),
+      category: String(obj.category || 'Diger'),
+      era: String(obj.era || ''),
+      originGuess: String(obj.originGuess || obj.origin_guess || 'real'),
+      tagsEn: toStrList(obj.tagsEn ?? obj.tags_en),
+      tagsTr: toStrList(obj.tagsTr ?? obj.tags_tr),
+      descriptionTr: String(obj.descriptionTr || obj.description_tr || ''),
+      qualityDecision: decision,
+    });
+  }
+  return active;
 }
 
 const SEARCH_STOPWORDS = new Set([
@@ -302,12 +558,15 @@ function tokenizeSearchQuery(raw: string): string[] {
   return Array.from(new Set(rawTokens));
 }
 
-function readActiveLocalLibrary(): { exists: boolean; items: LocalLibraryRecord[] } {
-  if (!fs.existsSync(LOCAL_LIBRARY_JSON)) {
+export function readActiveLocalLibrary(
+  libraryJsonPath = LOCAL_LIBRARY_JSON,
+  options?: { checkFileExists?: boolean }
+): { exists: boolean; items: LocalLibraryRecord[] } {
+  if (!fs.existsSync(libraryJsonPath)) {
     return { exists: false, items: [] };
   }
   try {
-    const raw = fs.readFileSync(LOCAL_LIBRARY_JSON, 'utf-8').replace(/^\uFEFF/, '');
+    const raw = fs.readFileSync(libraryJsonPath, 'utf-8').replace(/^\uFEFF/, '');
     if (!raw.trim()) return { exists: true, items: [] };
     const parsed = JSON.parse(raw) as { items?: unknown };
     const rawList = Array.isArray(parsed)
@@ -316,73 +575,7 @@ function readActiveLocalLibrary(): { exists: boolean; items: LocalLibraryRecord[
         ? parsed.items
         : [];
 
-    const active: LocalLibraryRecord[] = [];
-    for (const entry of rawList) {
-      if (!entry || typeof entry !== 'object') continue;
-      const obj = entry as Record<string, unknown>;
-      if (obj.excluded === true) continue;
-      const id = String(obj.id || '').trim();
-      const filePath = String(obj.path || obj.filePath || '').trim();
-      if (!id || !filePath) continue;
-      try {
-        const st = fs.statSync(filePath);
-        if (!st.isFile() || st.size <= 0) continue;
-      } catch {
-        continue;
-      }
-
-      const rawKind = String(obj.mediaKind || obj.media_kind || '').trim().toLowerCase();
-      const ext = path.extname(filePath).toLowerCase();
-      const isVidExt = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v']).has(ext);
-      const mediaKind: StockMediaKind =
-        rawKind === 'video' ? 'video' : rawKind === 'image' ? 'image' : isVidExt ? 'video' : 'image';
-
-      const width = Math.max(0, Math.round(Number(obj.width) || 0));
-      const height = Math.max(0, Math.round(Number(obj.height) || 0));
-      const rawOrient = String(obj.orientation || '').trim().toLowerCase();
-      const orientation: 'landscape' | 'portrait' | 'square' =
-        rawOrient === 'landscape' || rawOrient === 'portrait' || rawOrient === 'square'
-          ? rawOrient
-          : width > 0 && height > 0
-            ? width / height > 1.05
-              ? 'landscape'
-              : width / height < 0.95
-                ? 'portrait'
-                : 'square'
-            : 'landscape';
-
-      const durVal = Number(obj.durationSec);
-      const durationSec = Number.isFinite(durVal) && durVal > 0 ? durVal : undefined;
-
-      const toStrList = (v: unknown): string[] =>
-        Array.isArray(v)
-          ? v.map((x) => String(x || '').trim()).filter(Boolean)
-          : typeof v === 'string'
-            ? v
-                .split(',')
-                .map((x) => x.trim())
-                .filter(Boolean)
-            : [];
-
-      active.push({
-        id,
-        filePath,
-        filename: String(obj.filename || path.basename(filePath)),
-        mediaKind,
-        width,
-        height,
-        orientation,
-        durationSec,
-        cleanName: String(obj.cleanName || obj.clean_name || path.basename(filePath, ext)),
-        titleTr: String(obj.titleTr || obj.title_tr || obj.cleanName || path.basename(filePath, ext)),
-        category: String(obj.category || 'Diger'),
-        era: String(obj.era || ''),
-        originGuess: String(obj.originGuess || obj.origin_guess || 'real'),
-        tagsEn: toStrList(obj.tagsEn ?? obj.tags_en),
-        tagsTr: toStrList(obj.tagsTr ?? obj.tags_tr),
-        descriptionTr: String(obj.descriptionTr || obj.description_tr || ''),
-      });
-    }
+    const active = filterActiveLocalLibraryRecords(rawList, options);
     return { exists: true, items: active };
   } catch (err) {
     console.warn(
@@ -527,14 +720,36 @@ function scoreLocalLibraryRecord(
   return { score, matchedTokenCount, specificMatchedCount, genericMatchedCount, exactPhraseMatch };
 }
 
-function searchLocalLibraryCandidates(params: {
+export function localLibraryRecordToStockCandidate(item: LocalLibraryRecord): StockMediaCandidate {
+  const fileUrl = `/api/local-library/file/${encodeURIComponent(item.id)}`;
+  const authorParts = [item.category.replace(/_/g, ' '), item.era].filter(
+    (p) => p && p.toLowerCase() !== 'belirsiz'
+  );
+  return {
+    id: item.id,
+    source: 'local',
+    mediaKind: item.mediaKind,
+    title: item.titleTr || item.cleanName || item.filename,
+    thumbnailUrl: fileUrl,
+    previewUrl: fileUrl,
+    downloadUrl: `local://${item.id}`,
+    width: item.width || 1920,
+    height: item.height || 1080,
+    ...(typeof item.durationSec === 'number' ? { durationSec: item.durationSec } : {}),
+    author: authorParts.join(' · ') || 'Kişisel Arşiv',
+    license: 'Kişisel Arşiv',
+  };
+}
+
+export function searchLocalLibraryCandidates(params: {
   mediaKind: StockMediaKind;
   query: string;
   limit: number;
   strictAutoMatch?: boolean;
+  itemsOverride?: LocalLibraryRecord[];
 }): StockMediaCandidate[] {
-  const { mediaKind, query, limit, strictAutoMatch = false } = params;
-  const { items } = readActiveLocalLibrary();
+  const { mediaKind, query, limit, strictAutoMatch = false, itemsOverride } = params;
+  const items = itemsOverride ?? readActiveLocalLibrary().items;
   if (items.length === 0) return [];
 
   const normalizedQuery = normalizeSearchText(query);
@@ -545,6 +760,8 @@ function searchLocalLibraryCandidates(params: {
 
   const scored: Array<{ item: LocalLibraryRecord; score: number }> = [];
   for (const item of items) {
+    if (item.qualityDecision === 'reject' || item.qualityDecision === 'review') continue;
+    if (isQuarantinedArchivePath(item.filePath)) continue;
     if (item.mediaKind !== mediaKind) continue;
     const isLandscape =
       item.orientation === 'landscape' || (item.width > 0 && item.height > 0 && item.width >= item.height);
@@ -582,29 +799,95 @@ function searchLocalLibraryCandidates(params: {
 
   scored.sort((a, b) => b.score - a.score);
 
-  return scored.slice(0, Math.max(1, limit)).map(({ item }) => {
-    const fileUrl = `/api/local-library/file/${encodeURIComponent(item.id)}`;
-    const authorParts = [item.category.replace(/_/g, ' '), item.era].filter(
-      (p) => p && p.toLowerCase() !== 'belirsiz'
-    );
-    return {
-      id: item.id,
-      source: 'local',
-      mediaKind: item.mediaKind,
-      title: item.titleTr || item.cleanName || item.filename,
-      thumbnailUrl: fileUrl,
-      previewUrl: fileUrl,
-      downloadUrl: `local://${item.id}`,
-      width: item.width || 1920,
-      height: item.height || 1080,
-      ...(typeof item.durationSec === 'number' ? { durationSec: item.durationSec } : {}),
-      author: authorParts.join(' · ') || 'Kişisel Arşiv',
-      license: 'Kişisel Arşiv',
-    };
-  });
+  return scored.slice(0, Math.max(1, limit)).map(({ item }) => localLibraryRecordToStockCandidate(item));
 }
 
-interface StockMediaCandidate {
+/**
+ * Collects the closest 12–15 KEEP local archive candidates for a single scene so the AI Archive Curator
+ * can judge semantic, thematic, and historical era compatibility.
+ */
+export function collectLocalArchiveShortlistForCurator(params: {
+  items: LocalLibraryRecord[];
+  mediaKind: StockMediaKind;
+  queries: string[];
+  title: string;
+  era?: string;
+  matchedExcerpt?: string;
+  imagePrompt?: string;
+  excludeIds?: Set<string>;
+  limit?: number;
+}): LocalLibraryRecord[] {
+  const {
+    items,
+    mediaKind,
+    queries,
+    title,
+    era = '',
+    matchedExcerpt = '',
+    imagePrompt = '',
+    excludeIds,
+    limit = 14,
+  } = params;
+
+  const eligible = items.filter((item) => {
+    if (item.qualityDecision === 'reject' || item.qualityDecision === 'review') return false;
+    if (isQuarantinedArchivePath(item.filePath)) return false;
+    if (item.mediaKind !== mediaKind) return false;
+    if (excludeIds && excludeIds.has(item.id)) return false;
+    const isLandscape =
+      item.orientation === 'landscape' ||
+      (item.width > 0 && item.height > 0 && item.width >= item.height);
+    return isLandscape;
+  });
+
+  if (eligible.length === 0) return [];
+
+  const cleanQueries = queries.map((q) => String(q || '').trim()).filter(Boolean);
+  const combinedRaw = [
+    ...cleanQueries,
+    title,
+    era,
+    matchedExcerpt.slice(0, 280),
+    imagePrompt.slice(0, 220),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const combinedNorm = normalizeSearchText(combinedRaw);
+  const combinedTokens = tokenizeSearchQuery(combinedRaw).slice(0, 32);
+
+  const querySpecs = cleanQueries.slice(0, 4).map((q) => ({
+    norm: normalizeSearchText(q),
+    tokens: tokenizeSearchQuery(q),
+  }));
+
+  const scored: Array<{ item: LocalLibraryRecord; score: number }> = [];
+  for (const item of eligible) {
+    let bestScore = 0;
+    for (const qs of querySpecs) {
+      if (qs.tokens.length === 0) continue;
+      const r = scoreLocalLibraryRecord(item, qs.norm, qs.tokens);
+      if (r.score > bestScore) bestScore = r.score;
+    }
+    const broad = scoreLocalLibraryRecord(item, combinedNorm, combinedTokens);
+    const totalScore = bestScore * 1.4 + broad.score;
+    if (totalScore > 0) {
+      scored.push({ item, score: totalScore });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const capped = Math.max(1, Math.min(15, limit));
+  if (scored.length > 0) {
+    return scored.slice(0, capped).map((s) => s.item);
+  }
+  // For tiny archives (<= 15 eligible items), let the AI Curator inspect all of them even if synonyms didn't overlap
+  if (eligible.length <= capped) {
+    return eligible;
+  }
+  return [];
+}
+
+export interface StockMediaCandidate {
   id: string;
   source: StockSource;
   mediaKind: StockMediaKind;
@@ -3148,6 +3431,850 @@ export async function generateContentWithKeyAndModelFailover(
   }
 
   throw lastErr;
+}
+
+// ---------------------------------------------------------------------------
+// 🧠 AI Medya Küratörü (Arşiv Akıllı Seçicisi + Pexels Vision Hakemli Seçim + Otomatik YZ Dönüşümü)
+// ---------------------------------------------------------------------------
+export const AI_MEDIA_CURATOR_MIN_SCORE = 7;
+export const STATIC_IMAGE_AI_CONVERSION_LIMIT_SEC = 18.5;
+
+export interface ArchiveCuratorSceneInput {
+  sceneId: string;
+  orderNumber: number;
+  title: string;
+  era: string;
+  matchedExcerpt: string;
+  mediaType: string;
+  mediaKind: StockMediaKind;
+  queries: string[];
+  imagePrompt?: string;
+}
+
+export interface ArchiveCuratorDecision {
+  sceneId: string;
+  orderNumber: number;
+  selectedId: string | null;
+  score: number;
+  reason: string;
+  fallbackToKeyword?: boolean;
+}
+
+export type CuratorLlmInvoker = (params: {
+  contents: unknown;
+  systemInstruction: string;
+  responseSchema?: unknown;
+  label: string;
+  expectJsonArray?: boolean;
+}) => Promise<{ text: string; modelUsed: string }>;
+
+export function createDefaultCuratorLlmInvoker(params: {
+  keyPool: string[];
+  requestedModel?: string;
+  llmConfig: ResolvedLlmRequestConfig;
+  prioritizeFirstKey?: boolean;
+  allowVisionGeminiFallback?: boolean;
+}): CuratorLlmInvoker {
+  const {
+    keyPool,
+    requestedModel = 'gemini-4-hydrogen',
+    llmConfig,
+    prioritizeFirstKey = false,
+    allowVisionGeminiFallback = true,
+  } = params;
+
+  return async ({ contents, systemInstruction, responseSchema, label }) => {
+    try {
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel,
+        contents: contents as never,
+        label,
+        prioritizeFirstKey,
+        llmConfig,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          ...(responseSchema ? { responseSchema: responseSchema as never } : {}),
+        },
+      });
+      return { text: response.text ?? '', modelUsed };
+    } catch (err) {
+      if (allowVisionGeminiFallback && llmConfig.provider === 'custom_openai' && keyPool.length > 0) {
+        console.log(
+          `[AI-Curator] Colab (${llmConfig.customModel}) çağrısı başarısız → Gemini (${requestedModel}) yedeği deneniyor...`
+        );
+        const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel,
+          contents: contents as never,
+          label: `${label}:gemini-fallback`,
+          prioritizeFirstKey,
+          llmConfig: { ...llmConfig, provider: 'gemini' },
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            ...(responseSchema ? { responseSchema: responseSchema as never } : {}),
+          },
+        });
+        return { text: response.text ?? '', modelUsed };
+      }
+      throw err;
+    }
+  };
+}
+
+/**
+ * Evaluates scenes in batches of 4–6 (default 5) against the closest 12–15 KEEP archive items per scene.
+ * Accepts ONLY >= 7/10 matches, enforces project-wide archive uniqueness, and flags failed batches for
+ * safe fallback to the strict 2+ term keyword matcher.
+ */
+export async function curateLocalArchiveInBatches(params: {
+  scenes: ArchiveCuratorSceneInput[];
+  archiveItems: LocalLibraryRecord[];
+  usedArchiveIds: Set<string>;
+  llmInvoker: CuratorLlmInvoker;
+  batchSize?: number;
+  shortlistLimit?: number;
+  minScore?: number;
+}): Promise<{
+  decisions: Map<string, ArchiveCuratorDecision>;
+  modelUsed: string;
+  warnings: string[];
+}> {
+  const {
+    scenes,
+    archiveItems,
+    usedArchiveIds,
+    llmInvoker,
+    batchSize = 5,
+    shortlistLimit = 14,
+    minScore = AI_MEDIA_CURATOR_MIN_SCORE,
+  } = params;
+
+  const decisions = new Map<string, ArchiveCuratorDecision>();
+  const warnings: string[] = [];
+  let lastModelUsed = '';
+
+  if (scenes.length === 0 || archiveItems.length === 0) {
+    return { decisions, modelUsed: '', warnings };
+  }
+
+  const effectiveBatchSize = Math.max(1, Math.min(6, batchSize));
+  const effectiveShortlist = Math.max(12, Math.min(15, shortlistLimit));
+
+  const archiveSystemInstruction = `Sen ödüllü bir belgesel kurgu yönetmeni ve kişisel medya arşivi küratörüsün.
+Görevin: Her sahnenin Türkçe anlatımını, başlığını ve tarihsel dönemini (era) dikkatle okuyup, o sahne için listelenen arşiv adayları içinden sahneye GERÇEKTEN uyan en iyi 1 adayı seçmek ve 0–10 arası puan vermektir.
+
+KATI KURALLAR:
+1. Yalnızca anlatılan konu, coğrafya ve tarihsel dönemle GERÇEKTEN örtüşen adayı seç (7–10 puan).
+2. Puan 7/10 altındaysa veya dönem/konu/atmosfer uyumsuzsa KESİNLİKLE "selectedId": "NONE" döndür! Alakasız, modern veya genel geçer klipleri zorlama.
+3. Aynı paketteki farklı sahnelere aynı arşiv dosya kimliğini (id) ASLA tekrar verme.
+4. Yalnızca o sahnenin kendi aday listesinde verilen geçerli bir "id" veya "NONE" yaz.
+
+ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
+[
+  {
+    "sceneId": "scene_1",
+    "orderNumber": 1,
+    "selectedId": "ml_abc123",
+    "score": 9,
+    "reason": "Anlatılan Roma lejyonu yürüyüşü ve dönemle birebir uyumlu."
+  },
+  {
+    "sceneId": "scene_2",
+    "orderNumber": 2,
+    "selectedId": "NONE",
+    "score": 3,
+    "reason": "Adaylar modern şehir görüntüleri içeriyor, MÖ 200 dönemiyle uyumsuz."
+  }
+]`;
+
+  const archiveResponseSchema = {
+    type: Type.ARRAY,
+    items: {
+      type: Type.OBJECT,
+      properties: {
+        sceneId: { type: Type.STRING },
+        orderNumber: { type: Type.INTEGER },
+        selectedId: { type: Type.STRING },
+        score: { type: Type.INTEGER },
+        reason: { type: Type.STRING },
+      },
+      required: ['sceneId', 'orderNumber', 'selectedId', 'score', 'reason'],
+    },
+  };
+
+  for (let start = 0; start < scenes.length; start += effectiveBatchSize) {
+    const rawBatch = scenes.slice(start, start + effectiveBatchSize);
+    const preparedBatch: Array<{
+      scene: ArchiveCuratorSceneInput;
+      candidates: LocalLibraryRecord[];
+      candIdSet: Set<string>;
+    }> = [];
+
+    for (const sc of rawBatch) {
+      const shortlist = collectLocalArchiveShortlistForCurator({
+        items: archiveItems,
+        mediaKind: sc.mediaKind,
+        queries: sc.queries,
+        title: sc.title,
+        era: sc.era,
+        matchedExcerpt: sc.matchedExcerpt,
+        imagePrompt: sc.imagePrompt,
+        excludeIds: usedArchiveIds,
+        limit: effectiveShortlist,
+      });
+
+      if (shortlist.length === 0) {
+        decisions.set(sc.sceneId, {
+          sceneId: sc.sceneId,
+          orderNumber: sc.orderNumber,
+          selectedId: null,
+          score: 0,
+          reason: 'Arşivde bu sahne için uygun KEEP aday bulunamadı.',
+        });
+        continue;
+      }
+
+      preparedBatch.push({
+        scene: sc,
+        candidates: shortlist,
+        candIdSet: new Set(shortlist.map((c) => c.id)),
+      });
+    }
+
+    if (preparedBatch.length === 0) continue;
+
+    const promptSections = preparedBatch.map(({ scene, candidates }) => {
+      const candLines = candidates
+        .map((c, idx) => {
+          const tagsTr = c.tagsTr.slice(0, 8).join(', ');
+          const tagsEn = c.tagsEn.slice(0, 8).join(', ');
+          const desc = (c.descriptionTr || '').slice(0, 180);
+          return `  ${idx + 1}. id="${c.id}" | dosya="${c.filename}" | kategori="${c.category}" | dönem="${c.era || 'Belirsiz'}" | başlık="${c.titleTr}" | açıklama="${desc}" | TR=[${tagsTr}] | EN=[${tagsEn}]`;
+        })
+        .join('\n');
+
+      return `=== SAHNE #${scene.orderNumber} (sceneId="${scene.sceneId}", tür="${scene.mediaType}") ===
+Başlık: ${scene.title}
+Tarihsel Dönem (Era): ${scene.era || 'Belirtilmemiş'}
+Türkçe Anlatım: ${(scene.matchedExcerpt || scene.title).slice(0, 320)}
+Arşiv Adayları (${candidates.length} KEEP kayıt):
+${candLines}`;
+    });
+
+    const userPrompt = `Aşağıdaki ${preparedBatch.length} sahne için arşiv adaylarını değerlendir. Her sahne için en iyi 1 adayı seç (0–10 puan ver; ${minScore}/10 altıysa veya dönem/konu uyumsuzsa KESİNLİKLE "NONE" döndür):\n\n${promptSections.join('\n\n')}`;
+
+    try {
+      const batchIdx = Math.floor(start / effectiveBatchSize) + 1;
+      const llmRes = await llmInvoker({
+        contents: userPrompt,
+        systemInstruction: archiveSystemInstruction,
+        responseSchema: archiveResponseSchema,
+        label: `ai-archive-curator:batch-${batchIdx}`,
+        expectJsonArray: true,
+      });
+      if (llmRes.modelUsed) lastModelUsed = llmRes.modelUsed;
+
+      const parsedRows = parseJsonArrayFromLlmResponse<Record<string, unknown>>(llmRes.text || '[]');
+      const bySceneId = new Map<string, Record<string, unknown>>();
+      const byOrder = new Map<number, Record<string, unknown>>();
+      for (const row of parsedRows) {
+        if (!row || typeof row !== 'object') continue;
+        const sid = String(row.sceneId || '').trim();
+        const ord = Number(row.orderNumber);
+        if (sid) bySceneId.set(sid, row);
+        if (Number.isFinite(ord)) byOrder.set(ord, row);
+      }
+
+      for (const item of preparedBatch) {
+        const { scene, candIdSet } = item;
+        const row = bySceneId.get(scene.sceneId) || byOrder.get(scene.orderNumber);
+        if (!row) {
+          decisions.set(scene.sceneId, {
+            sceneId: scene.sceneId,
+            orderNumber: scene.orderNumber,
+            selectedId: null,
+            score: 0,
+            reason: 'AI Arşiv Küratörü bu sahne için eşleşme önermedi (NONE).',
+          });
+          continue;
+        }
+
+        const rawSelected = String(row.selectedId ?? '').trim();
+        const rawScore = Number(row.score);
+        const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(10, Math.round(rawScore))) : 0;
+        const reason = String(row.reason || '').trim();
+        const isNone = !rawSelected || rawSelected.toUpperCase() === 'NONE';
+
+        if (
+          !isNone &&
+          score >= minScore &&
+          candIdSet.has(rawSelected) &&
+          !usedArchiveIds.has(rawSelected)
+        ) {
+          usedArchiveIds.add(rawSelected);
+          decisions.set(scene.sceneId, {
+            sceneId: scene.sceneId,
+            orderNumber: scene.orderNumber,
+            selectedId: rawSelected,
+            score,
+            reason: reason || `AI Arşiv Küratörü onayı (${score}/10).`,
+          });
+        } else {
+          decisions.set(scene.sceneId, {
+            sceneId: scene.sceneId,
+            orderNumber: scene.orderNumber,
+            selectedId: null,
+            score,
+            reason:
+              reason ||
+              (usedArchiveIds.has(rawSelected)
+                ? 'Seçilen arşiv dosyası projede başka bir sahnede zaten kullanıldı.'
+                : `Arşiv adayları eşik puanı (${minScore}/10) geçemedi.`),
+          });
+        }
+      }
+    } catch (batchErr) {
+      const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+      console.warn(`[ai-archive-curator] Batch başarısız, katı 2+ terim yedeğine düşülüyor:`, msg);
+      warnings.push(
+        `AI Arşiv Küratörü yanıt veremedi (${msg.slice(0, 120)}); ilgili sahnelerde katı 2+ terim yedeği kullanıldı.`
+      );
+      for (const item of preparedBatch) {
+        decisions.set(item.scene.sceneId, {
+          sceneId: item.scene.sceneId,
+          orderNumber: item.scene.orderNumber,
+          selectedId: null,
+          score: 0,
+          reason: 'AI Küratör erişilemedi — katı 2+ terim yedeğine geçildi.',
+          fallbackToKeyword: true,
+        });
+      }
+    }
+  }
+
+  return { decisions, modelUsed: lastModelUsed, warnings };
+}
+
+export interface ThumbnailImagePayload {
+  mimeType: string;
+  data: string;
+}
+
+export type RemoteThumbnailFetcher = (url: string) => Promise<ThumbnailImagePayload | null>;
+
+/**
+ * Fetches a lightweight preview thumbnail into memory (NEVER downloading full HD video/images!)
+ * for Vision LLM pre-download vetting.
+ */
+export async function fetchRemoteThumbnailBase64(url: string): Promise<ThumbnailImagePayload | null> {
+  const cleanUrl = String(url || '').trim();
+  if (!cleanUrl || !isSafeExternalMediaUrl(cleanUrl)) return null;
+  try {
+    const res = await fetch(cleanUrl, {
+      headers: {
+        'User-Agent': WIKIMEDIA_USER_AGENT,
+        Accept: 'image/jpeg,image/png,image/webp,image/*;q=0.8',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    const rawCt = (res.headers.get('content-type') || '').toLowerCase();
+    const mimeType = rawCt.includes('png')
+      ? 'image/png'
+      : rawCt.includes('webp')
+        ? 'image/webp'
+        : rawCt.includes('jpeg') || rawCt.includes('jpg')
+          ? 'image/jpeg'
+          : rawCt.startsWith('image/')
+            ? rawCt.split(';')[0].trim()
+            : 'image/jpeg';
+    const arrBuf = await res.arrayBuffer();
+    const buf = Buffer.from(arrBuf);
+    if (buf.length < 200 || buf.length > 3 * 1024 * 1024) return null;
+    return {
+      mimeType,
+      data: buf.toString('base64'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface VisionStockCuratorResult {
+  approved: boolean;
+  selectedCandidate: StockMediaCandidate | null;
+  runnerUpCandidate: StockMediaCandidate | null;
+  score: number;
+  runnerUpScore: number;
+  reason: string;
+  modelUsed: string;
+  llmFailed: boolean;
+  inspectedCount: number;
+}
+
+/**
+ * Pre-download Vision Curator for Pexels / Pixabay / Wikimedia candidates:
+ * Fetches small thumbnails in memory (max 5 candidates) BEFORE any HD video/image download,
+ * asks Vision LLM to score historical & thematic fit (0–10), and approves ONLY >= 7/10.
+ */
+export async function curateRemoteStockWithVision(params: {
+  sceneId: string;
+  orderNumber: number;
+  title: string;
+  era: string;
+  matchedExcerpt: string;
+  mediaKind: StockMediaKind;
+  candidates: StockMediaCandidate[];
+  llmInvoker: CuratorLlmInvoker;
+  thumbnailFetcher?: RemoteThumbnailFetcher;
+  maxCandidates?: number;
+  minScore?: number;
+}): Promise<VisionStockCuratorResult> {
+  const {
+    orderNumber,
+    title,
+    era,
+    matchedExcerpt,
+    mediaKind,
+    candidates,
+    llmInvoker,
+    thumbnailFetcher = fetchRemoteThumbnailBase64,
+    maxCandidates = 5,
+    minScore = AI_MEDIA_CURATOR_MIN_SCORE,
+  } = params;
+
+  const shortlist = candidates.slice(0, Math.max(1, Math.min(5, maxCandidates)));
+  if (shortlist.length === 0) {
+    return {
+      approved: false,
+      selectedCandidate: null,
+      runnerUpCandidate: null,
+      score: 0,
+      runnerUpScore: 0,
+      reason: 'İncelenecek stok aday bulunamadı.',
+      modelUsed: '',
+      llmFailed: false,
+      inspectedCount: 0,
+    };
+  }
+
+  const fetched = await Promise.all(
+    shortlist.map(async (cand) => {
+      const thumbUrl = cand.thumbnailUrl || (mediaKind === 'image' ? cand.previewUrl : '');
+      const img = thumbUrl ? await thumbnailFetcher(thumbUrl) : null;
+      return { cand, img };
+    })
+  );
+
+  const inspected = fetched.filter(
+    (x): x is { cand: StockMediaCandidate; img: ThumbnailImagePayload } => Boolean(x.img?.data)
+  );
+
+  if (inspected.length === 0) {
+    return {
+      approved: false,
+      selectedCandidate: null,
+      runnerUpCandidate: null,
+      score: 0,
+      runnerUpScore: 0,
+      reason: 'Stok adaylarının önizleme thumbnail görselleri alınamadı.',
+      modelUsed: '',
+      llmFailed: false,
+      inspectedCount: 0,
+    };
+  }
+
+  const visionSystemInstruction = `Sen ödüllü bir belgesel kurgu yönetmeni ve tarihsel doğruluk Vision hakemisin.
+Sana bir belgesel sahnesinin konusu, tarihsel dönemi ve stok sitelerinden (Pexels / Pixabay / Wikimedia) gelen ${inspected.length} küçük önizleme (thumbnail) adayı verilecek.
+
+KATI DENETİM KURALLARI:
+1. Modern araba, asfalt yol, elektrik direği, çağdaş bina, turist/modern kıyafet, ekranda yazı/logo/filigran veya alakasız nesne içeren adayları KESİNLİKLE ELE (puan <= 4).
+2. Sahne atmosferine, coğrafyasına ve tarihsel dönemine gerçekten uyan en iyi 1 adayı seç ve 0–10 puan ver.
+3. Hiçbir aday ${minScore}/10 puanı geçmiyorsa KESİNLİKLE "selectedId": "NONE" döndür!
+4. Eğer ikinci iyi bir aday daha >= ${minScore}/10 ise isteğe bağlı olarak "runnerUpId" ve "runnerUpScore" alanlarında belirt, yoksa "NONE" ve 0 yaz.
+
+ZORUNLU JSON ÇIKTI FORMATI (yalnızca tek bir JSON nesnesi):
+{
+  "selectedId": "pexels_v_12345",
+  "score": 8,
+  "runnerUpId": "NONE",
+  "runnerUpScore": 0,
+  "reason": "Kısa Türkçe gerekçe"
+}`;
+
+  const visionSchema = {
+    type: Type.OBJECT,
+    properties: {
+      selectedId: { type: Type.STRING },
+      score: { type: Type.INTEGER },
+      runnerUpId: { type: Type.STRING },
+      runnerUpScore: { type: Type.INTEGER },
+      reason: { type: Type.STRING },
+    },
+    required: ['selectedId', 'score', 'reason'],
+  };
+
+  const parts: Array<Record<string, unknown>> = [
+    {
+      text: `SAHNE #${orderNumber} (${mediaKind === 'video' ? 'Doğal Video Adayları' : 'Doğal Fotoğraf Adayları'})
+Anlatılan Konu / Başlık: ${title}
+Tarihsel Dönem (Era): ${era || 'Belirtilmemiş'}
+Türkçe Anlatım: ${(matchedExcerpt || title).slice(0, 320)}
+
+Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; modern araba/yazı/alakasız nesne içermeyen, sahne atmosferine gerçekten uyan en iyi adayı seç (0–10 puan). Hiçbiri ${minScore}/10'u geçmiyorsa "NONE" döndür:`,
+    },
+  ];
+
+  for (let i = 0; i < inspected.length; i++) {
+    const { cand, img } = inspected[i];
+    parts.push({
+      text: `\n--- ADAY #${i + 1}: id="${cand.id}" | kaynak=${cand.source} | başlık="${cand.title}" ---`,
+    });
+    parts.push({
+      inlineData: {
+        mimeType: img.mimeType,
+        data: img.data,
+      },
+    });
+  }
+
+  try {
+    const llmRes = await llmInvoker({
+      contents: [{ role: 'user', parts }],
+      systemInstruction: visionSystemInstruction,
+      responseSchema: visionSchema,
+      label: `vision-stock-curator:scene-${orderNumber}`,
+      expectJsonArray: false,
+    });
+
+    const cleaned = cleanOpenSourceJsonText(llmRes.text || '{}');
+    const parsedRaw = JSON.parse(cleaned) as unknown;
+    const obj = (
+      Array.isArray(parsedRaw) ? parsedRaw[0] : parsedRaw
+    ) as Record<string, unknown> | null;
+
+    if (!obj || typeof obj !== 'object') {
+      return {
+        approved: false,
+        selectedCandidate: null,
+        runnerUpCandidate: null,
+        score: 0,
+        runnerUpScore: 0,
+        reason: 'Vision hakemi geçerli JSON nesnesi döndürmedi (NONE).',
+        modelUsed: llmRes.modelUsed || '',
+        llmFailed: false,
+        inspectedCount: inspected.length,
+      };
+    }
+
+    const candById = new Map(inspected.map((x) => [x.cand.id, x.cand]));
+    const rawSelected = String(obj.selectedId ?? '').trim();
+    const rawScore = Number(obj.score);
+    const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(10, Math.round(rawScore))) : 0;
+    const reason = String(obj.reason || '').trim();
+    const isNone = !rawSelected || rawSelected.toUpperCase() === 'NONE';
+
+    // Also allow numeric index fallback if a model answered "1" instead of candidate id
+    const resolveCandidateByIdOrIndex = (val: string): StockMediaCandidate | null => {
+      if (!val || val.toUpperCase() === 'NONE') return null;
+      if (candById.has(val)) return candById.get(val)!;
+      const numMatch = val.match(/^#?(\d+)$/);
+      if (numMatch) {
+        const idx = Number(numMatch[1]) - 1;
+        if (idx >= 0 && idx < inspected.length) return inspected[idx].cand;
+      }
+      return null;
+    };
+
+    const selectedCandidate =
+      !isNone && score >= minScore ? resolveCandidateByIdOrIndex(rawSelected) : null;
+
+    const rawRunnerUp = String(obj.runnerUpId ?? '').trim();
+    const rawRunnerScore = Number(obj.runnerUpScore);
+    const runnerUpScore = Number.isFinite(rawRunnerScore)
+      ? Math.max(0, Math.min(10, Math.round(rawRunnerScore)))
+      : 0;
+    let runnerUpCandidate =
+      runnerUpScore >= minScore ? resolveCandidateByIdOrIndex(rawRunnerUp) : null;
+    if (runnerUpCandidate && selectedCandidate && runnerUpCandidate.id === selectedCandidate.id) {
+      runnerUpCandidate = null;
+    }
+
+    return {
+      approved: Boolean(selectedCandidate),
+      selectedCandidate,
+      runnerUpCandidate,
+      score,
+      runnerUpScore: runnerUpCandidate ? runnerUpScore : 0,
+      reason:
+        reason ||
+        (selectedCandidate
+          ? `Vision Küratörü onayı (${score}/10).`
+          : `Stok thumbnail adayları Vision eşik puanını (${minScore}/10) geçemedi (NONE).`),
+      modelUsed: llmRes.modelUsed || '',
+      llmFailed: false,
+      inspectedCount: inspected.length,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[vision-stock-curator] Sahne #${orderNumber} Vision çağrısı başarısız:`, msg);
+    return {
+      approved: false,
+      selectedCandidate: null,
+      runnerUpCandidate: null,
+      score: 0,
+      runnerUpScore: 0,
+      reason: `Vision Küratörü erişilemedi: ${msg.slice(0, 140)}`,
+      modelUsed: '',
+      llmFailed: true,
+      inspectedCount: inspected.length,
+    };
+  }
+}
+
+export interface AutoConvertedAiSceneResult {
+  sceneId: string;
+  orderNumber: number;
+  mediaType: 'ai_image' | 'motion_graphic';
+  ok: true;
+  convertedToAi: true;
+  convertedMediaType: 'ai_image' | 'motion_graphic';
+  convertedImagePrompt: string;
+  convertedMotionSpec?: {
+    template: 'parallax_stage';
+    data: {
+      title: string;
+      subtitle: string;
+      visualPrompt: string;
+      needsAiBackdrop: true;
+    };
+  };
+  motionNeedsAiBackdrop?: boolean;
+  selectionSource: 'converted_ai_image' | 'converted_parallax_motion';
+  curatorReason: string;
+}
+
+/**
+ * Automatic Smart AI Conversion when neither Local Archive nor Pexels/Pixabay/Wikimedia
+ * has a >= 7/10 approved candidate:
+ * - If durationSec > 18.5s -> converts to `motion_graphic` (`parallax_stage` + `needsAiBackdrop: true`)
+ *   so it never violates the static image duration ceiling.
+ * - Otherwise -> converts to `ai_image` (enters AI Studio queue).
+ */
+export function buildAutoConvertedAiSceneResult(params: {
+  sceneId: string;
+  orderNumber: number;
+  title: string;
+  era: string;
+  durationSec: number;
+  matchedExcerpt?: string;
+  stockQueries?: string[];
+  imagePrompt?: string;
+  reason?: string;
+}): AutoConvertedAiSceneResult {
+  const {
+    sceneId,
+    orderNumber,
+    title,
+    era,
+    durationSec,
+    matchedExcerpt = '',
+    stockQueries = [],
+    imagePrompt = '',
+    reason = 'Uygun stok bulunamadığı için otomatik YZ kuyruğuna çevrildi.',
+  } = params;
+
+  const cleanTitle = String(title || `Sahne #${orderNumber}`).trim();
+  const cleanEra = String(era || '').trim();
+  const existingPrompt = String(imagePrompt || '').trim();
+  const queryHint = stockQueries
+    .map((q) => String(q || '').trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(', ');
+
+  const convertedImagePrompt =
+    existingPrompt ||
+    `Cinematic historical documentary scene: ${queryHint || cleanTitle}${
+      cleanEra ? `, historical era: ${cleanEra}` : ''
+    }${
+      matchedExcerpt ? `, context: ${matchedExcerpt.slice(0, 140)}` : ''
+    }, dramatic natural lighting, 16:9 widescreen, photorealistic, no text, no modern objects`;
+
+  if (durationSec > STATIC_IMAGE_AI_CONVERSION_LIMIT_SEC) {
+    return {
+      sceneId,
+      orderNumber,
+      mediaType: 'motion_graphic',
+      ok: true,
+      convertedToAi: true,
+      convertedMediaType: 'motion_graphic',
+      convertedImagePrompt,
+      convertedMotionSpec: {
+        template: 'parallax_stage',
+        data: {
+          title: cleanTitle,
+          subtitle: cleanEra || '',
+          visualPrompt: convertedImagePrompt,
+          needsAiBackdrop: true,
+        },
+      },
+      motionNeedsAiBackdrop: true,
+      selectionSource: 'converted_parallax_motion',
+      curatorReason: reason,
+    };
+  }
+
+  return {
+    sceneId,
+    orderNumber,
+    mediaType: 'ai_image',
+    ok: true,
+    convertedToAi: true,
+    convertedMediaType: 'ai_image',
+    convertedImagePrompt,
+    selectionSource: 'converted_ai_image',
+    curatorReason: reason,
+  };
+}
+
+/**
+ * Orchestrates Vision curation for a remote stock scene and guarantees:
+ * - When Vision returns NONE (< 7/10), ZERO remote stock files are downloaded and the scene is
+ *   converted automatically to `ai_image` (or `parallax_stage` + `needsAiBackdrop: true` if > 18.5s).
+ * - When Vision approves (>= 7/10), ONLY the approved candidate is passed to `downloader`.
+ */
+export async function resolveRemoteStockWithVisionOrConvert(params: {
+  sceneId: string;
+  orderNumber: number;
+  title: string;
+  era: string;
+  durationSec: number;
+  matchedExcerpt: string;
+  mediaKind: StockMediaKind;
+  stockQueries: string[];
+  imagePrompt?: string;
+  remoteCandidates: StockMediaCandidate[];
+  llmInvoker: CuratorLlmInvoker;
+  thumbnailFetcher?: RemoteThumbnailFetcher;
+  downloader: (candidate: StockMediaCandidate, suffix?: string) => Promise<{
+    relativePath: string;
+    previewUrl: string;
+  }>;
+}): Promise<
+  | {
+      outcome: 'downloaded';
+      primaryCandidate: StockMediaCandidate;
+      primaryDownload: { relativePath: string; previewUrl: string };
+      runnerUpCandidate: StockMediaCandidate | null;
+      score: number;
+      reason: string;
+      modelUsed: string;
+    }
+  | {
+      outcome: 'converted_to_ai';
+      converted: AutoConvertedAiSceneResult;
+      score: number;
+      reason: string;
+      modelUsed: string;
+    }
+  | {
+      outcome: 'llm_failed';
+      reason: string;
+    }
+> {
+  const {
+    sceneId,
+    orderNumber,
+    title,
+    era,
+    durationSec,
+    matchedExcerpt,
+    mediaKind,
+    stockQueries,
+    imagePrompt,
+    remoteCandidates,
+    llmInvoker,
+    thumbnailFetcher,
+    downloader,
+  } = params;
+
+  if (remoteCandidates.length === 0) {
+    return {
+      outcome: 'converted_to_ai',
+      converted: buildAutoConvertedAiSceneResult({
+        sceneId,
+        orderNumber,
+        title,
+        era,
+        durationSec,
+        matchedExcerpt,
+        stockQueries,
+        imagePrompt,
+        reason: 'Pexels / Pixabay / Wikimedia üzerinde aday bulunamadığı için YZ kuyruğuna çevrildi.',
+      }),
+      score: 0,
+      reason: 'Pexels / Pixabay / Wikimedia üzerinde aday bulunamadı.',
+      modelUsed: '',
+    };
+  }
+
+  const visionRes = await curateRemoteStockWithVision({
+    sceneId,
+    orderNumber,
+    title,
+    era,
+    matchedExcerpt,
+    mediaKind,
+    candidates: remoteCandidates,
+    llmInvoker,
+    thumbnailFetcher,
+  });
+
+  if (visionRes.llmFailed) {
+    return {
+      outcome: 'llm_failed',
+      reason: visionRes.reason,
+    };
+  }
+
+  if (!visionRes.approved || !visionRes.selectedCandidate) {
+    return {
+      outcome: 'converted_to_ai',
+      converted: buildAutoConvertedAiSceneResult({
+        sceneId,
+        orderNumber,
+        title,
+        era,
+        durationSec,
+        matchedExcerpt,
+        stockQueries,
+        imagePrompt,
+        reason: visionRes.reason,
+      }),
+      score: visionRes.score,
+      reason: visionRes.reason,
+      modelUsed: visionRes.modelUsed,
+    };
+  }
+
+  const primaryDownload = await downloader(
+    visionRes.selectedCandidate,
+    mediaKind === 'video' ? 'a' : undefined
+  );
+  return {
+    outcome: 'downloaded',
+    primaryCandidate: visionRes.selectedCandidate,
+    primaryDownload,
+    runnerUpCandidate: visionRes.runnerUpCandidate,
+    score: visionRes.score,
+    reason: visionRes.reason,
+    modelUsed: visionRes.modelUsed,
+  };
 }
 
 
@@ -11410,6 +12537,23 @@ KURALLAR:
     }
   });
 
+  app.post('/api/projects/:slug/reset-plan-media', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      const result = await resetProjectPlanAndMediaOnDisk(rawSlug);
+      res.json(result);
+    } catch (err) {
+      const statusCode =
+        err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      const msg =
+        err instanceof Error ? err.message : 'Proje sahne planı ve medyaları sıfırlanamadı.';
+      console.error('[/api/projects/:slug/reset-plan-media] error:', msg);
+      res.status(statusCode).json({ error: msg });
+    }
+  });
+
 
   app.get('/api/projects/:slug/media/*', async (req: Request, res: Response) => {
     try {
@@ -11791,12 +12935,15 @@ KURALLAR:
       const body = (req.body || {}) as {
         projectSlug?: string;
         preferLocalLibrary?: boolean;
+        aiMediaCuratorEnabled?: boolean;
+        model?: string;
         scenes?: Array<{
           id?: string;
           orderNumber?: number;
           cleanTitle?: string;
           title?: string;
           era?: string;
+          matchedExcerpt?: string;
           durationSec?: number;
           mediaType?: string;
           filename?: string;
@@ -11815,6 +12962,7 @@ KURALLAR:
 
       const rawSlug = String(body.projectSlug || '').trim();
       const preferLocalLibrary = body.preferLocalLibrary !== false;
+      const aiMediaCuratorEnabled = body.aiMediaCuratorEnabled !== false;
       if (!rawSlug || !isValidProjectSlug(rawSlug)) {
         res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
         return;
@@ -11829,10 +12977,28 @@ KURALLAR:
       const { projectDir: autoFillProjectDir } = await ensureProjectStructure(rawSlug);
       const pexelsKey = resolvePexelsKey(req);
       const pixabayKey = resolvePixabayKey(req);
+      const keyPool = resolveGeminiKeyPool(req);
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+      const canUseAiCurator = aiMediaCuratorEnabled && hasActiveLlmBackend(keyPool, llmConfig);
+      const curatorLlmInvoker = canUseAiCurator
+        ? createDefaultCuratorLlmInvoker({
+            keyPool,
+            requestedModel,
+            llmConfig,
+            prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          })
+        : null;
+
+      // Read KEEP-only (non-quarantined) local library ONCE for the entire run
+      const { items: activeLocalItems } = readActiveLocalLibrary();
+      const localItemById = new Map(activeLocalItems.map((it) => [it.id, it]));
 
       // Track already-used candidates across the entire documentary so NO clip/photo is reused twice
       const usedCandidateKeys = new Set<string>();
+      const usedLocalArchiveIds = new Set<string>();
       const queryCache = new Map<string, StockMediaCandidate[]>();
+      const globalWarnings = new Set<string>();
 
       const getCachedCandidates = async (
         mediaKind: StockMediaKind,
@@ -11854,12 +13020,12 @@ KURALLAR:
         return { candidates: resSearch.candidates, warnings: resSearch.warnings };
       };
 
-      const getLocalPriorityCandidates = (
+      const getStrictLocalFallbackCandidates = (
         mediaKind: StockMediaKind,
         searchQueries: string[],
         sceneTitle: string
       ): StockMediaCandidate[] => {
-        if (!preferLocalLibrary) return [];
+        if (!preferLocalLibrary || activeLocalItems.length === 0) return [];
         const combinedQueries = Array.from(
           new Set([...searchQueries, sceneTitle].map((q) => q.trim()).filter(Boolean))
         );
@@ -11871,9 +13037,10 @@ KURALLAR:
             query: q,
             limit: 6,
             strictAutoMatch: true,
+            itemsOverride: activeLocalItems,
           });
           for (const m of matches) {
-            if (!seenIds.has(m.id)) {
+            if (!seenIds.has(m.id) && !usedLocalArchiveIds.has(m.id)) {
               seenIds.add(m.id);
               found.push(m);
             }
@@ -11885,339 +13052,47 @@ KURALLAR:
       const pickUnusedCandidate = (list: StockMediaCandidate[]): StockMediaCandidate | null => {
         for (const c of list) {
           const k1 = `${c.source}:${c.id}`;
-          if (!usedCandidateKeys.has(k1) && !usedCandidateKeys.has(c.downloadUrl)) {
+          if (
+            !usedCandidateKeys.has(k1) &&
+            !usedCandidateKeys.has(c.downloadUrl) &&
+            (c.source !== 'local' || !usedLocalArchiveIds.has(c.id))
+          ) {
             return c;
           }
         }
         return null;
       };
 
-      const countUnusedCandidates = (list: StockMediaCandidate[]): number => {
+      const listUnusedCandidates = (list: StockMediaCandidate[]): StockMediaCandidate[] => {
         const seen = new Set<string>();
-        let count = 0;
+        const out: StockMediaCandidate[] = [];
         for (const c of list) {
           const k1 = `${c.source}:${c.id}`;
           if (
             !usedCandidateKeys.has(k1) &&
             !usedCandidateKeys.has(c.downloadUrl) &&
-            !seen.has(c.downloadUrl)
+            !seen.has(c.downloadUrl) &&
+            (c.source !== 'local' || !usedLocalArchiveIds.has(c.id))
           ) {
             seen.add(c.downloadUrl);
-            count += 1;
+            out.push(c);
           }
         }
-        return count;
+        return out;
       };
 
       const markUsed = (c: StockMediaCandidate) => {
         usedCandidateKeys.add(`${c.source}:${c.id}`);
         usedCandidateKeys.add(c.downloadUrl);
+        if (c.source === 'local') {
+          usedLocalArchiveIds.add(c.id);
+        }
       };
 
-      const results: Array<{
-        sceneId: string;
-        orderNumber: number;
-        mediaType: 'stock_video' | 'stock_image' | 'motion_graphic';
-        ok: boolean;
-        filename?: string;
-        previewUrl?: string;
-        videoClips?: Array<{ path: string; durationSec?: number }>;
-        clipPreviewUrls?: string[];
-        candidatesUsed?: Array<{
-          id: string;
-          source: StockSource;
-          title: string;
-          author: string;
-          license: string;
-        }>;
-        motionBackdropImagePath?: string;
-        motionNeedsAiBackdrop?: boolean;
-        error?: string;
-      }> = [];
-
-      let motionBackdropArchiveCount = 0;
-      let motionBackdropQueuedAiCount = 0;
-
-      let filledCount = 0;
-      let skippedCount = 0;
-      let failedCount = 0;
-      const globalWarnings = new Set<string>();
-
-      for (let i = 0; i < scenesInput.length; i++) {
-        const sc = scenesInput[i];
-        const mediaType = sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image'
-          ? sc.mediaType
-          : null;
-        if (!mediaType) continue;
-
-        const orderNumber = Number(sc.orderNumber) || i + 1;
-        const sceneId = String(sc.id || `scene_${orderNumber}`);
-        const durationSec = Math.max(2, Number(sc.durationSec) || 10);
-
-        // Skip if already filled
-        const hasVideoReady =
-          mediaType === 'stock_video' &&
-          Array.isArray(sc.videoClips) &&
-          sc.videoClips.some((c) => c?.path && String(c.path).startsWith('media/'));
-        const hasImageReady =
-          mediaType === 'stock_image' &&
-          typeof sc.filename === 'string' &&
-          sc.filename.startsWith('media/') &&
-          sc.status === 'ready';
-
-        if (hasVideoReady || hasImageReady) {
-          skippedCount += 1;
-          continue;
-        }
-
-        const rawQueries = Array.isArray(sc.stockQueries)
-          ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
-          : [];
-        const fallbackQuery = String(sc.cleanTitle || sc.title || 'ancient historical landscape')
-          .trim();
-        const queries = rawQueries.length > 0 ? rawQueries : [fallbackQuery];
-
-        if (mediaType === 'stock_video') {
-          try {
-            const localVideoPool = getLocalPriorityCandidates('video', queries, fallbackQuery);
-            let remainingPool: StockMediaCandidate[] = [...localVideoPool];
-
-            if (countUnusedCandidates(remainingPool) < 2) {
-              for (const q of queries) {
-                const { candidates, warnings } = await getCachedCandidates('video', q);
-                warnings.forEach((w) => globalWarnings.add(w));
-                remainingPool = [...remainingPool, ...candidates];
-                if (countUnusedCandidates(remainingPool) >= 3) break;
-              }
-            }
-
-            if (countUnusedCandidates(remainingPool) === 0) {
-              const w =
-                "Kişisel arşiv ve Pexels (Browser · API-siz) / Pixabay üzerinde eşleşen yatay video bulunamadı; sahnedeki 'Adayları Gör' çekmecesinden farklı sorgu veya 'Bilgisayardan Yükle' kullanabilirsiniz.";
-              globalWarnings.add(w);
-              failedCount += 1;
-              results.push({
-                sceneId,
-                orderNumber,
-                mediaType,
-                ok: false,
-                error: w,
-              });
-              continue;
-            }
-
-            let clipA: StockMediaCandidate | null = null;
-            let dlA: Awaited<ReturnType<typeof downloadStockMediaToProject>> | null = null;
-            let lastErrA: unknown = null;
-
-            for (let attempt = 0; attempt < 3; attempt++) {
-              const candidate = pickUnusedCandidate(remainingPool);
-              if (!candidate) break;
-              markUsed(candidate);
-              try {
-                dlA = await downloadStockMediaToProject({
-                  projectSlug: rawSlug,
-                  downloadUrl: candidate.downloadUrl,
-                  mediaKind: 'video',
-                  sceneOrderNumber: orderNumber,
-                  source: candidate.source,
-                  suffix: 'a',
-                });
-                clipA = candidate;
-                break;
-              } catch (dlErr) {
-                lastErrA = dlErr;
-              }
-            }
-
-            if (!clipA || !dlA) {
-              failedCount += 1;
-              results.push({
-                sceneId,
-                orderNumber,
-                mediaType,
-                ok: false,
-                error:
-                  lastErrA instanceof Error
-                    ? lastErrA.message
-                    : `Uygun yatay doğal video bulunamadı (sorgular: ${queries.join(', ')}).`,
-              });
-              continue;
-            }
-
-            const clipsOut: Array<{ path: string; durationSec?: number }> = [
-              { path: dlA.relativePath, durationSec: clipA.durationSec },
-            ];
-            const previewUrls: string[] = [dlA.previewUrl];
-            const usedMeta = [
-              {
-                id: clipA.id,
-                source: clipA.source,
-                title: clipA.title,
-                author: clipA.author,
-                license: clipA.license,
-              },
-            ];
-
-            // If scene is longer than clipA's duration (with small slow-mo tolerance), automatically fetch a 2nd distinct clip!
-            const clipADur = clipA.durationSec || 8;
-            if (durationSec > clipADur * 1.25) {
-              let clipB = pickUnusedCandidate(remainingPool);
-              if (!clipB && queries.length > 1) {
-                for (let qi = 1; qi < queries.length; qi++) {
-                  const { candidates } = await getCachedCandidates('video', queries[qi]);
-                  const nextCand = pickUnusedCandidate(candidates);
-                  if (nextCand) {
-                    clipB = nextCand;
-                    break;
-                  }
-                }
-              }
-
-              if (clipB) {
-                markUsed(clipB);
-                try {
-                  const dlB = await downloadStockMediaToProject({
-                    projectSlug: rawSlug,
-                    downloadUrl: clipB.downloadUrl,
-                    mediaKind: 'video',
-                    sceneOrderNumber: orderNumber,
-                    source: clipB.source,
-                    suffix: 'b',
-                  });
-                  clipsOut.push({ path: dlB.relativePath, durationSec: clipB.durationSec });
-                  previewUrls.push(dlB.previewUrl);
-                  usedMeta.push({
-                    id: clipB.id,
-                    source: clipB.source,
-                    title: clipB.title,
-                    author: clipB.author,
-                    license: clipB.license,
-                  });
-                } catch (errB) {
-                  console.warn(
-                    `[/api/stock/auto-fill-project] Sahne #${orderNumber} 2. alt-klip indirilemedi:`,
-                    errB instanceof Error ? errB.message : errB
-                  );
-                }
-              }
-            }
-
-            filledCount += 1;
-            results.push({
-              sceneId,
-              orderNumber,
-              mediaType,
-              ok: true,
-              filename: dlA.relativePath,
-              previewUrl: dlA.previewUrl,
-              videoClips: clipsOut,
-              clipPreviewUrls: previewUrls,
-              candidatesUsed: usedMeta,
-            });
-          } catch (errV) {
-            failedCount += 1;
-            results.push({
-              sceneId,
-              orderNumber,
-              mediaType,
-              ok: false,
-              error: errV instanceof Error ? errV.message : 'Doğal video indirilemedi.',
-            });
-          }
-        } else {
-          // stock_image
-          try {
-            const localImagePool = getLocalPriorityCandidates('image', queries, fallbackQuery);
-            let imagePool: StockMediaCandidate[] = [...localImagePool];
-            if (countUnusedCandidates(imagePool) < 1) {
-              for (const q of queries) {
-                const { candidates, warnings } = await getCachedCandidates('image', q);
-                warnings.forEach((w) => globalWarnings.add(w));
-                imagePool = [...imagePool, ...candidates];
-                if (countUnusedCandidates(imagePool) >= 3) break;
-              }
-            }
-
-            let chosenImg: StockMediaCandidate | null = null;
-            let dlImg: Awaited<ReturnType<typeof downloadStockMediaToProject>> | null = null;
-            let lastErrImg: unknown = null;
-
-            for (let attempt = 0; attempt < 3; attempt++) {
-              const cand = pickUnusedCandidate(imagePool);
-              if (!cand) break;
-              markUsed(cand);
-              try {
-                dlImg = await downloadStockMediaToProject({
-                  projectSlug: rawSlug,
-                  downloadUrl: cand.downloadUrl,
-                  mediaKind: 'image',
-                  sceneOrderNumber: orderNumber,
-                  source: cand.source,
-                });
-                chosenImg = cand;
-                break;
-              } catch (dlErr) {
-                lastErrImg = dlErr;
-              }
-            }
-
-            if (!chosenImg || !dlImg) {
-              failedCount += 1;
-              results.push({
-                sceneId,
-                orderNumber,
-                mediaType,
-                ok: false,
-                error:
-                  lastErrImg instanceof Error
-                    ? lastErrImg.message
-                    : `Uygun yatay doğal görsel bulunamadı (sorgular: ${queries.join(', ')}).`,
-              });
-              continue;
-            }
-
-            filledCount += 1;
-            results.push({
-              sceneId,
-              orderNumber,
-              mediaType,
-              ok: true,
-              filename: dlImg.relativePath,
-              previewUrl: dlImg.previewUrl,
-              candidatesUsed: [
-                {
-                  id: chosenImg.id,
-                  source: chosenImg.source,
-                  title: chosenImg.title,
-                  author: chosenImg.author,
-                  license: chosenImg.license,
-                },
-              ],
-            });
-          } catch (errI) {
-            failedCount += 1;
-            results.push({
-              sceneId,
-              orderNumber,
-              mediaType,
-              ok: false,
-              error: errI instanceof Error ? errI.message : 'Doğal görsel indirilemedi.',
-            });
-          }
-        }
-      }
-
-      // Motion-engine v3 Image-Backed Animation Backdrop Pass:
-      // For annotated_photo, parallax_stage, split_compare, and {{SCENE_IMAGE}} custom_html scenes
-      // without imagePath: check ⭐ Kendi Arşivim (strict 2+ term match); otherwise queue for AI Studio (needsAiBackdrop = true).
-      const { items: localLibItemsForMotion } = readActiveLocalLibrary();
-      const usedMotionLocalIds = new Set<string>();
-      for (let i = 0; i < scenesInput.length; i++) {
-        const sc = scenesInput[i];
-        if (sc.mediaType !== 'motion_graphic') continue;
+      const isImageBackedMotionScene = (sc: (typeof scenesInput)[number]): boolean => {
+        if (sc.mediaType !== 'motion_graphic') return false;
         const ms = sc.motionSpec;
-        if (!ms || typeof ms !== 'object') continue;
+        if (!ms || typeof ms !== 'object') return false;
         const tpl = String(ms.template || '').trim();
         const msData = (ms.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
         let needsImageSlot =
@@ -12240,14 +13115,527 @@ KURALLAR:
             }
           }
         }
-        if (!needsImageSlot) continue;
-
+        if (!needsImageSlot) return false;
         const existingBackdrop =
           (typeof msData.imagePath === 'string' && msData.imagePath.trim()) ||
           (typeof msData.backgroundImage === 'string' && msData.backgroundImage.trim()) ||
           '';
-        if (existingBackdrop) continue;
+        return !existingBackdrop;
+      };
 
+      // Phase 1: Batch AI Archive Curator across natural media + image-backed motion scenes (4–6 per batch)
+      const archiveCuratorInputs: ArchiveCuratorSceneInput[] = [];
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+        const titleText = String(sc.cleanTitle || sc.title || `Sahne #${orderNumber}`).trim();
+        const eraText = String(sc.era || '').trim();
+        const excerptText = String(sc.matchedExcerpt || '').trim();
+        const rawQueries = Array.isArray(sc.stockQueries)
+          ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+          : [];
+
+        if (sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image') {
+          const hasVideoReady =
+            sc.mediaType === 'stock_video' &&
+            Array.isArray(sc.videoClips) &&
+            sc.videoClips.some((c) => c?.path && String(c.path).startsWith('media/'));
+          const hasImageReady =
+            sc.mediaType === 'stock_image' &&
+            typeof sc.filename === 'string' &&
+            sc.filename.startsWith('media/') &&
+            sc.status === 'ready';
+          if (hasVideoReady || hasImageReady) continue;
+
+          archiveCuratorInputs.push({
+            sceneId,
+            orderNumber,
+            title: titleText,
+            era: eraText,
+            matchedExcerpt: excerptText,
+            mediaType: sc.mediaType,
+            mediaKind: sc.mediaType === 'stock_video' ? 'video' : 'image',
+            queries: rawQueries.length > 0 ? rawQueries : [titleText],
+            imagePrompt: sc.imagePrompt,
+          });
+        } else if (isImageBackedMotionScene(sc)) {
+          const msData = (sc.motionSpec?.data && typeof sc.motionSpec.data === 'object'
+            ? sc.motionSpec.data
+            : {}) as Record<string, unknown>;
+          const visualPrompt = String(msData.visualPrompt || sc.imagePrompt || '').trim();
+          archiveCuratorInputs.push({
+            sceneId,
+            orderNumber,
+            title: titleText,
+            era: eraText,
+            matchedExcerpt: excerptText,
+            mediaType: 'motion_graphic',
+            mediaKind: 'image',
+            queries: rawQueries.length > 0 ? rawQueries : [titleText],
+            imagePrompt: visualPrompt,
+          });
+        }
+      }
+
+      const archiveCuratorDecisions = new Map<string, ArchiveCuratorDecision>();
+      let curatorModelUsed = '';
+      if (preferLocalLibrary && activeLocalItems.length > 0 && curatorLlmInvoker && archiveCuratorInputs.length > 0) {
+        const archivePass = await curateLocalArchiveInBatches({
+          scenes: archiveCuratorInputs,
+          archiveItems: activeLocalItems,
+          usedArchiveIds: usedLocalArchiveIds,
+          llmInvoker: curatorLlmInvoker,
+          batchSize: 5,
+          shortlistLimit: 14,
+          minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+        });
+        archivePass.decisions.forEach((dec, sid) => archiveCuratorDecisions.set(sid, dec));
+        archivePass.warnings.forEach((w) => globalWarnings.add(w));
+        if (archivePass.modelUsed) curatorModelUsed = archivePass.modelUsed;
+      }
+
+      const results: Array<{
+        sceneId: string;
+        orderNumber: number;
+        mediaType: 'stock_video' | 'stock_image' | 'motion_graphic' | 'ai_image';
+        ok: boolean;
+        filename?: string;
+        previewUrl?: string;
+        videoClips?: Array<{ path: string; durationSec?: number }>;
+        clipPreviewUrls?: string[];
+        candidatesUsed?: Array<{
+          id: string;
+          source: StockSource;
+          title: string;
+          author: string;
+          license: string;
+        }>;
+        motionBackdropImagePath?: string;
+        motionNeedsAiBackdrop?: boolean;
+        convertedToAi?: boolean;
+        convertedMediaType?: 'ai_image' | 'motion_graphic';
+        convertedImagePrompt?: string;
+        convertedMotionSpec?: {
+          template: 'parallax_stage';
+          data: {
+            title: string;
+            subtitle: string;
+            visualPrompt: string;
+            needsAiBackdrop: true;
+          };
+        };
+        selectionSource?:
+          | 'archive_ai_curator'
+          | 'archive_keyword'
+          | 'stock_vision_curator'
+          | 'stock_legacy'
+          | 'converted_ai_image'
+          | 'converted_parallax_motion';
+        curatorScore?: number;
+        curatorReason?: string;
+        error?: string;
+      }> = [];
+
+      let motionBackdropArchiveCount = 0;
+      let motionBackdropQueuedAiCount = 0;
+      let archiveCuratedCount = 0;
+      let stockVisionSelectedCount = 0;
+      let convertedToAiImageCount = 0;
+      let convertedToMotionBackdropCount = 0;
+
+      let filledCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        const mediaType =
+          sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image' ? sc.mediaType : null;
+        if (!mediaType) continue;
+
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+        const durationSec = Math.max(2, Number(sc.durationSec) || 10);
+        const mediaKind: StockMediaKind = mediaType === 'stock_video' ? 'video' : 'image';
+
+        // Skip if already filled
+        const hasVideoReady =
+          mediaType === 'stock_video' &&
+          Array.isArray(sc.videoClips) &&
+          sc.videoClips.some((c) => c?.path && String(c.path).startsWith('media/'));
+        const hasImageReady =
+          mediaType === 'stock_image' &&
+          typeof sc.filename === 'string' &&
+          sc.filename.startsWith('media/') &&
+          sc.status === 'ready';
+
+        if (hasVideoReady || hasImageReady) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const rawQueries = Array.isArray(sc.stockQueries)
+          ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+          : [];
+        const fallbackQuery = String(sc.cleanTitle || sc.title || 'ancient historical landscape').trim();
+        const queries = rawQueries.length > 0 ? rawQueries : [fallbackQuery];
+        const eraText = String(sc.era || '').trim();
+        const excerptText = String(sc.matchedExcerpt || '').trim();
+
+        // Step A: Try Local Archive (AI Curator first, or strict 2+ term fallback when disabled / batch failed)
+        let approvedArchiveCandidate: StockMediaCandidate | null = null;
+        let archiveSelectionMode: 'archive_ai_curator' | 'archive_keyword' | null = null;
+        let archiveCuratorScore = 0;
+        let archiveCuratorReason = '';
+
+        const aiArchiveDecision = archiveCuratorDecisions.get(sceneId);
+        if (aiArchiveDecision && !aiArchiveDecision.fallbackToKeyword) {
+          if (aiArchiveDecision.selectedId) {
+            const rec = localItemById.get(aiArchiveDecision.selectedId);
+            if (rec && fs.existsSync(rec.filePath)) {
+              approvedArchiveCandidate = localLibraryRecordToStockCandidate(rec);
+              archiveSelectionMode = 'archive_ai_curator';
+              archiveCuratorScore = aiArchiveDecision.score;
+              archiveCuratorReason = aiArchiveDecision.reason;
+            }
+          }
+        } else if (preferLocalLibrary && (!canUseAiCurator || aiArchiveDecision?.fallbackToKeyword)) {
+          const strictLocal = getStrictLocalFallbackCandidates(mediaKind, queries, fallbackQuery);
+          const pickedLocal = pickUnusedCandidate(strictLocal);
+          if (pickedLocal) {
+            approvedArchiveCandidate = pickedLocal;
+            archiveSelectionMode = 'archive_keyword';
+          }
+        }
+
+        if (approvedArchiveCandidate && archiveSelectionMode) {
+          try {
+            markUsed(approvedArchiveCandidate);
+            const dlLocal = await downloadStockMediaToProject({
+              projectSlug: rawSlug,
+              downloadUrl: approvedArchiveCandidate.downloadUrl,
+              mediaKind,
+              sceneOrderNumber: orderNumber,
+              source: 'local',
+              ...(mediaKind === 'video' ? { suffix: 'a' } : {}),
+            });
+
+            if (archiveSelectionMode === 'archive_ai_curator') {
+              archiveCuratedCount += 1;
+            }
+            filledCount += 1;
+
+            const clipsOut =
+              mediaType === 'stock_video'
+                ? [{ path: dlLocal.relativePath, durationSec: approvedArchiveCandidate.durationSec }]
+                : undefined;
+
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType,
+              ok: true,
+              filename: dlLocal.relativePath,
+              previewUrl: dlLocal.previewUrl,
+              ...(clipsOut ? { videoClips: clipsOut, clipPreviewUrls: [dlLocal.previewUrl] } : {}),
+              candidatesUsed: [
+                {
+                  id: approvedArchiveCandidate.id,
+                  source: approvedArchiveCandidate.source,
+                  title: approvedArchiveCandidate.title,
+                  author: approvedArchiveCandidate.author,
+                  license: approvedArchiveCandidate.license,
+                },
+              ],
+              selectionSource: archiveSelectionMode,
+              ...(archiveCuratorScore > 0 ? { curatorScore: archiveCuratorScore } : {}),
+              ...(archiveCuratorReason ? { curatorReason: archiveCuratorReason } : {}),
+            });
+            continue;
+          } catch (localErr) {
+            console.warn(
+              `[/api/stock/auto-fill-project] Sahne #${orderNumber} arşiv kopyalama hatası:`,
+              localErr instanceof Error ? localErr.message : localErr
+            );
+          }
+        }
+
+        // Step B: Gather remote candidates (Pexels -> Pixabay -> Wikimedia)
+        try {
+          let remotePool: StockMediaCandidate[] = [];
+          for (const q of queries) {
+            const { candidates, warnings } = await getCachedCandidates(mediaKind, q);
+            warnings.forEach((w) => globalWarnings.add(w));
+            remotePool = [...remotePool, ...candidates];
+            if (listUnusedCandidates(remotePool).length >= 5) break;
+          }
+          const unusedRemote = listUnusedCandidates(remotePool);
+
+          // Step B1: AI Vision Pre-Download Curator + Automatic Smart AI Conversion
+          if (curatorLlmInvoker) {
+            const visionOutcome = await resolveRemoteStockWithVisionOrConvert({
+              sceneId,
+              orderNumber,
+              title: fallbackQuery,
+              era: eraText,
+              durationSec,
+              matchedExcerpt: excerptText,
+              mediaKind,
+              stockQueries: queries,
+              imagePrompt: sc.imagePrompt,
+              remoteCandidates: unusedRemote,
+              llmInvoker: curatorLlmInvoker,
+              downloader: (cand, suffix) =>
+                downloadStockMediaToProject({
+                  projectSlug: rawSlug,
+                  downloadUrl: cand.downloadUrl,
+                  mediaKind,
+                  sceneOrderNumber: orderNumber,
+                  source: cand.source,
+                  suffix,
+                }),
+            });
+
+            if (visionOutcome.outcome === 'downloaded') {
+              const clipA = visionOutcome.primaryCandidate;
+              const dlA = visionOutcome.primaryDownload;
+              markUsed(clipA);
+              if (visionOutcome.modelUsed) curatorModelUsed = visionOutcome.modelUsed;
+              stockVisionSelectedCount += 1;
+              filledCount += 1;
+
+              const clipsOut: Array<{ path: string; durationSec?: number }> = [
+                { path: dlA.relativePath, durationSec: clipA.durationSec },
+              ];
+              const previewUrls: string[] = [dlA.previewUrl];
+              const usedMeta = [
+                {
+                  id: clipA.id,
+                  source: clipA.source,
+                  title: clipA.title,
+                  author: clipA.author,
+                  license: clipA.license,
+                },
+              ];
+
+              // For long stock_video scenes, attach Vision-approved runner-up clip if available
+              const clipADur = clipA.durationSec || 8;
+              if (
+                mediaType === 'stock_video' &&
+                durationSec > clipADur * 1.25 &&
+                visionOutcome.runnerUpCandidate &&
+                !usedCandidateKeys.has(
+                  `${visionOutcome.runnerUpCandidate.source}:${visionOutcome.runnerUpCandidate.id}`
+                )
+              ) {
+                const clipB = visionOutcome.runnerUpCandidate;
+                markUsed(clipB);
+                try {
+                  const dlB = await downloadStockMediaToProject({
+                    projectSlug: rawSlug,
+                    downloadUrl: clipB.downloadUrl,
+                    mediaKind: 'video',
+                    sceneOrderNumber: orderNumber,
+                    source: clipB.source,
+                    suffix: 'b',
+                  });
+                  clipsOut.push({ path: dlB.relativePath, durationSec: clipB.durationSec });
+                  previewUrls.push(dlB.previewUrl);
+                  usedMeta.push({
+                    id: clipB.id,
+                    source: clipB.source,
+                    title: clipB.title,
+                    author: clipB.author,
+                    license: clipB.license,
+                  });
+                } catch (errB) {
+                  console.warn(
+                    `[/api/stock/auto-fill-project] Sahne #${orderNumber} Vision 2. alt-klip indirilemedi:`,
+                    errB instanceof Error ? errB.message : errB
+                  );
+                }
+              }
+
+              results.push({
+                sceneId,
+                orderNumber,
+                mediaType,
+                ok: true,
+                filename: dlA.relativePath,
+                previewUrl: dlA.previewUrl,
+                ...(mediaType === 'stock_video'
+                  ? { videoClips: clipsOut, clipPreviewUrls: previewUrls }
+                  : {}),
+                candidatesUsed: usedMeta,
+                selectionSource: 'stock_vision_curator',
+                curatorScore: visionOutcome.score,
+                curatorReason: visionOutcome.reason,
+              });
+              continue;
+            }
+
+            if (visionOutcome.outcome === 'converted_to_ai') {
+              if (visionOutcome.modelUsed) curatorModelUsed = visionOutcome.modelUsed;
+              const conv = visionOutcome.converted;
+              if (conv.convertedMediaType === 'motion_graphic') {
+                convertedToMotionBackdropCount += 1;
+                motionBackdropQueuedAiCount += 1;
+              } else {
+                convertedToAiImageCount += 1;
+              }
+              results.push({
+                ...conv,
+                curatorScore: visionOutcome.score,
+              });
+              continue;
+            }
+
+            // outcome === 'llm_failed' -> record warning and fall back to legacy download below
+            globalWarnings.add(
+              `Vision Küratörü sahne #${orderNumber} için erişilemedi (${visionOutcome.reason}); standart stok yedeği uygulandı.`
+            );
+          }
+
+          // Step B2: Legacy download path (when AI Media Curator is disabled or LLM completely unavailable)
+          if (unusedRemote.length === 0) {
+            const w =
+              mediaType === 'stock_video'
+                ? "Kişisel arşiv ve Pexels (Browser · API-siz) / Pixabay üzerinde eşleşen yatay video bulunamadı; sahnedeki 'Adayları Gör' çekmecesinden farklı sorgu veya 'Bilgisayardan Yükle' kullanabilirsiniz."
+                : `Uygun yatay doğal görsel bulunamadı (sorgular: ${queries.join(', ')}).`;
+            globalWarnings.add(w);
+            failedCount += 1;
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType,
+              ok: false,
+              error: w,
+            });
+            continue;
+          }
+
+          let chosen: StockMediaCandidate | null = null;
+          let dlPrimary: Awaited<ReturnType<typeof downloadStockMediaToProject>> | null = null;
+          let lastErr: unknown = null;
+
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const candidate = pickUnusedCandidate(unusedRemote);
+            if (!candidate) break;
+            markUsed(candidate);
+            try {
+              dlPrimary = await downloadStockMediaToProject({
+                projectSlug: rawSlug,
+                downloadUrl: candidate.downloadUrl,
+                mediaKind,
+                sceneOrderNumber: orderNumber,
+                source: candidate.source,
+                ...(mediaKind === 'video' ? { suffix: 'a' } : {}),
+              });
+              chosen = candidate;
+              break;
+            } catch (dlErr) {
+              lastErr = dlErr;
+            }
+          }
+
+          if (!chosen || !dlPrimary) {
+            failedCount += 1;
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType,
+              ok: false,
+              error:
+                lastErr instanceof Error
+                  ? lastErr.message
+                  : `Uygun yatay doğal medya bulunamadı (sorgular: ${queries.join(', ')}).`,
+            });
+            continue;
+          }
+
+          const clipsOut: Array<{ path: string; durationSec?: number }> = [
+            { path: dlPrimary.relativePath, durationSec: chosen.durationSec },
+          ];
+          const previewUrls: string[] = [dlPrimary.previewUrl];
+          const usedMeta = [
+            {
+              id: chosen.id,
+              source: chosen.source,
+              title: chosen.title,
+              author: chosen.author,
+              license: chosen.license,
+            },
+          ];
+
+          const clipADur = chosen.durationSec || 8;
+          if (mediaType === 'stock_video' && durationSec > clipADur * 1.25) {
+            const clipB = pickUnusedCandidate(unusedRemote);
+            if (clipB) {
+              markUsed(clipB);
+              try {
+                const dlB = await downloadStockMediaToProject({
+                  projectSlug: rawSlug,
+                  downloadUrl: clipB.downloadUrl,
+                  mediaKind: 'video',
+                  sceneOrderNumber: orderNumber,
+                  source: clipB.source,
+                  suffix: 'b',
+                });
+                clipsOut.push({ path: dlB.relativePath, durationSec: clipB.durationSec });
+                previewUrls.push(dlB.previewUrl);
+                usedMeta.push({
+                  id: clipB.id,
+                  source: clipB.source,
+                  title: clipB.title,
+                  author: clipB.author,
+                  license: clipB.license,
+                });
+              } catch (errB) {
+                console.warn(
+                  `[/api/stock/auto-fill-project] Sahne #${orderNumber} 2. alt-klip indirilemedi:`,
+                  errB instanceof Error ? errB.message : errB
+                );
+              }
+            }
+          }
+
+          filledCount += 1;
+          results.push({
+            sceneId,
+            orderNumber,
+            mediaType,
+            ok: true,
+            filename: dlPrimary.relativePath,
+            previewUrl: dlPrimary.previewUrl,
+            ...(mediaType === 'stock_video'
+              ? { videoClips: clipsOut, clipPreviewUrls: previewUrls }
+              : {}),
+            candidatesUsed: usedMeta,
+            selectionSource: 'stock_legacy',
+          });
+        } catch (errS) {
+          failedCount += 1;
+          results.push({
+            sceneId,
+            orderNumber,
+            mediaType,
+            ok: false,
+            error: errS instanceof Error ? errS.message : 'Doğal medya indirilemedi.',
+          });
+        }
+      }
+
+      // Motion-engine v3 Image-Backed Animation Backdrop Pass:
+      // For annotated_photo, parallax_stage, split_compare, and {{SCENE_IMAGE}} custom_html scenes
+      // without imagePath: use AI Archive Curator >= 7/10 (or strict 2+ term fallback); otherwise queue for AI Studio (needsAiBackdrop = true).
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        if (!isImageBackedMotionScene(sc)) continue;
+
+        const msData = (sc.motionSpec?.data && typeof sc.motionSpec.data === 'object'
+          ? sc.motionSpec.data
+          : {}) as Record<string, unknown>;
         const orderNumber = Number(sc.orderNumber) || i + 1;
         const sceneId = String(sc.id || `scene_${orderNumber}`);
         const titleText = String(sc.cleanTitle || sc.title || '').trim();
@@ -12262,31 +13650,43 @@ KURALLAR:
           .slice(0, 8)
           .join(' ');
         const searchList = Array.from(
-          new Set([...rawQueries, titleText, eraText ? `${titleText} ${eraText}` : '', promptTerms].filter(Boolean))
+          new Set(
+            [...rawQueries, titleText, eraText ? `${titleText} ${eraText}` : '', promptTerms].filter(Boolean)
+          )
         );
 
-        let matchedLocal: StockMediaCandidate | null = null;
-        if (preferLocalLibrary && localLibItemsForMotion.length > 0) {
+        let libItem: LocalLibraryRecord | undefined;
+        let usedAiArchive = false;
+        let motionCuratorScore = 0;
+        let motionCuratorReason = '';
+
+        const aiArchiveDecision = archiveCuratorDecisions.get(sceneId);
+        if (aiArchiveDecision && !aiArchiveDecision.fallbackToKeyword) {
+          if (aiArchiveDecision.selectedId) {
+            libItem = localItemById.get(aiArchiveDecision.selectedId);
+            usedAiArchive = Boolean(libItem);
+            motionCuratorScore = aiArchiveDecision.score;
+            motionCuratorReason = aiArchiveDecision.reason;
+          }
+        } else if (preferLocalLibrary && activeLocalItems.length > 0 && (!canUseAiCurator || aiArchiveDecision?.fallbackToKeyword)) {
           for (const q of searchList) {
             const cands = searchLocalLibraryCandidates({
               mediaKind: 'image',
               query: q,
               limit: 6,
               strictAutoMatch: true,
+              itemsOverride: activeLocalItems,
             });
-            const unused = cands.find((c) => !usedMotionLocalIds.has(c.id));
+            const unused = cands.find((c) => !usedLocalArchiveIds.has(c.id));
             if (unused) {
-              matchedLocal = unused;
+              libItem = localItemById.get(unused.id);
               break;
             }
           }
         }
 
-        const libItem = matchedLocal
-          ? localLibItemsForMotion.find((it) => it.id === matchedLocal!.id)
-          : undefined;
-        if (matchedLocal && libItem && fs.existsSync(libItem.filePath)) {
-          usedMotionLocalIds.add(matchedLocal.id);
+        if (libItem && fs.existsSync(libItem.filePath)) {
+          usedLocalArchiveIds.add(libItem.id);
           const pad = String(orderNumber).padStart(2, '0');
           const ext = path.extname(libItem.filePath).toLowerCase() || '.jpg';
           const fname = `${pad}_motion_archive${ext}`;
@@ -12295,6 +13695,7 @@ KURALLAR:
             fs.copyFileSync(libItem.filePath, dest);
             const relPath = `media/images/${fname}`;
             motionBackdropArchiveCount += 1;
+            if (usedAiArchive) archiveCuratedCount += 1;
             results.push({
               sceneId,
               orderNumber,
@@ -12302,6 +13703,9 @@ KURALLAR:
               ok: true,
               motionBackdropImagePath: relPath,
               motionNeedsAiBackdrop: false,
+              selectionSource: usedAiArchive ? 'archive_ai_curator' : 'archive_keyword',
+              ...(motionCuratorScore > 0 ? { curatorScore: motionCuratorScore } : {}),
+              ...(motionCuratorReason ? { curatorReason: motionCuratorReason } : {}),
             });
             continue;
           }
@@ -12318,6 +13722,23 @@ KURALLAR:
         });
       }
 
+      const totalConvertedToAi = convertedToAiImageCount + convertedToMotionBackdropCount;
+      let summaryText = '';
+      if (canUseAiCurator) {
+        const parts: string[] = [];
+        parts.push(`${archiveCuratedCount} sahne AI Küratör ile Arşiv'den`);
+        parts.push(`${stockVisionSelectedCount} sahne Pexels Vision ile seçildi`);
+        const left = parts.join(', ');
+        if (totalConvertedToAi > 0) {
+          summaryText = `${left}; ${totalConvertedToAi} sahne uygun stok bulunamadığı için otomatik YZ Resim / Resimli Animasyon'a çevrildi`;
+        } else {
+          summaryText = left;
+        }
+        if (motionBackdropQueuedAiCount - convertedToMotionBackdropCount > 0) {
+          summaryText += ` (${motionBackdropQueuedAiCount - convertedToMotionBackdropCount} resimli animasyon da AI Studio arka plan kuyruğuna eklendi)`;
+        }
+      }
+
       res.json({
         ok: true,
         projectSlug: rawSlug,
@@ -12326,6 +13747,13 @@ KURALLAR:
         failedCount,
         motionBackdropArchiveCount,
         motionBackdropQueuedAiCount,
+        archiveCuratedCount,
+        stockVisionSelectedCount,
+        convertedToAiImageCount,
+        convertedToMotionBackdropCount,
+        aiCuratorUsed: canUseAiCurator,
+        modelUsed: curatorModelUsed || undefined,
+        summaryText: summaryText || undefined,
         warnings: Array.from(globalWarnings),
         results,
       });
@@ -12337,18 +13765,21 @@ KURALLAR:
   });
 
   // ---------------------------------------------------------------------------
-  // Modül 2A: ⭐ Kendi Arşivim Ön-Taraması (Eksik ai_video / ai_image sahnelerini doldur)
+  // Modül 2A: ⭐ Kendi Arşivim Ön-Taraması (Eksik ai_video / ai_image / resimli motion sahnelerini doldur)
   // ---------------------------------------------------------------------------
   app.post('/api/local-library/fill-missing-ai-scenes', async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as {
         projectSlug?: string;
+        aiMediaCuratorEnabled?: boolean;
+        model?: string;
         scenes?: Array<{
           id?: string;
           orderNumber?: number;
           cleanTitle?: string;
           title?: string;
           era?: string;
+          matchedExcerpt?: string;
           durationSec?: number;
           mediaType?: string;
           filename?: string;
@@ -12366,6 +13797,7 @@ KURALLAR:
       };
 
       const rawSlug = String(body.projectSlug || '').trim();
+      const aiMediaCuratorEnabled = body.aiMediaCuratorEnabled !== false;
       if (!rawSlug || !isValidProjectSlug(rawSlug)) {
         res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
         return;
@@ -12386,14 +13818,140 @@ KURALLAR:
           skippedCount: 0,
           unmatchedCount: 0,
           libraryItemCount: 0,
-          warning: 'media-library/local_library.json boş veya bulunamadı.',
+          aiCuratorUsed: false,
+          warning: 'media-library/local_library.json boş veya bulunamadı (yalnızca KEEP kayıtları taranır).',
           results: [],
         });
         return;
       }
 
       const { projectDir } = await ensureProjectStructure(rawSlug);
+      const libItemById = new Map(libItems.map((it) => [it.id, it]));
       const usedLocalIds = new Set<string>();
+      const warnings: string[] = [];
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+      const canUseAiCurator = aiMediaCuratorEnabled && hasActiveLlmBackend(keyPool, llmConfig);
+      const curatorLlmInvoker = canUseAiCurator
+        ? createDefaultCuratorLlmInvoker({
+            keyPool,
+            requestedModel,
+            llmConfig,
+            prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          })
+        : null;
+
+      const isMissingMotionBackdrop = (sc: (typeof scenesInput)[number]): boolean => {
+        if (sc.mediaType !== 'motion_graphic') return false;
+        const ms = sc.motionSpec;
+        const tpl = String(ms?.template || '').trim();
+        const msData = (ms?.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
+        let needsImgSlot =
+          tpl === 'annotated_photo' || tpl === 'parallax_stage' || tpl === 'split_compare';
+        if (!needsImgSlot && tpl === 'custom_html') {
+          if (msData.usesSceneImage === true) {
+            needsImgSlot = true;
+          } else if (typeof ms?.inlineHtml === 'string' && ms.inlineHtml.includes('{{SCENE_IMAGE}}')) {
+            needsImgSlot = true;
+          } else if (typeof ms?.customHtmlPath === 'string' && ms.customHtmlPath.trim()) {
+            const absHtml = resolveSafePathWithin(projectDir, ms.customHtmlPath.trim());
+            if (absHtml && fs.existsSync(absHtml)) {
+              try {
+                if (fs.readFileSync(absHtml, 'utf-8').includes('{{SCENE_IMAGE}}')) {
+                  needsImgSlot = true;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+        if (!needsImgSlot) return false;
+        const existingBackdrop =
+          (typeof msData.imagePath === 'string' && msData.imagePath.trim()) ||
+          (typeof msData.backgroundImage === 'string' && msData.backgroundImage.trim()) ||
+          '';
+        return !existingBackdrop;
+      };
+
+      // Phase 1: Collect unfilled scenes for batch AI Archive Curator (4–6 scenes per batch)
+      const curatorInputs: ArchiveCuratorSceneInput[] = [];
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+        const titleText = String(sc.cleanTitle || sc.title || `Sahne #${orderNumber}`).trim();
+        const eraText = String(sc.era || '').trim();
+        const excerptText = String(sc.matchedExcerpt || '').trim();
+        const rawQueries = Array.isArray(sc.stockQueries)
+          ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+          : [];
+
+        if (isMissingMotionBackdrop(sc)) {
+          const msData = (sc.motionSpec?.data && typeof sc.motionSpec.data === 'object'
+            ? sc.motionSpec.data
+            : {}) as Record<string, unknown>;
+          curatorInputs.push({
+            sceneId,
+            orderNumber,
+            title: titleText,
+            era: eraText,
+            matchedExcerpt: excerptText,
+            mediaType: 'motion_graphic',
+            mediaKind: 'image',
+            queries: rawQueries.length > 0 ? rawQueries : [titleText],
+            imagePrompt: String(msData.visualPrompt || sc.imagePrompt || ''),
+          });
+          continue;
+        }
+
+        if (sc.mediaType !== 'ai_video' && sc.mediaType !== 'ai_image') continue;
+        const hasVideoReady =
+          sc.mediaType === 'ai_video' &&
+          ((Array.isArray(sc.videoClips) &&
+            sc.videoClips.some((c) => c?.path && String(c.path).startsWith('media/'))) ||
+            (typeof sc.filename === 'string' &&
+              sc.filename.startsWith('media/') &&
+              sc.status === 'ready'));
+        const hasImageReady =
+          sc.mediaType === 'ai_image' &&
+          typeof sc.filename === 'string' &&
+          sc.filename.startsWith('media/') &&
+          sc.status === 'ready';
+        if (hasVideoReady || hasImageReady) continue;
+
+        curatorInputs.push({
+          sceneId,
+          orderNumber,
+          title: titleText,
+          era: eraText,
+          matchedExcerpt: excerptText,
+          mediaType: sc.mediaType,
+          mediaKind: sc.mediaType === 'ai_video' ? 'video' : 'image',
+          queries: rawQueries.length > 0 ? rawQueries : [titleText],
+          imagePrompt: sc.imagePrompt,
+        });
+      }
+
+      const curatorDecisions = new Map<string, ArchiveCuratorDecision>();
+      let curatorModelUsed = '';
+      if (curatorLlmInvoker && curatorInputs.length > 0) {
+        const pass = await curateLocalArchiveInBatches({
+          scenes: curatorInputs,
+          archiveItems: libItems,
+          usedArchiveIds: usedLocalIds,
+          llmInvoker: curatorLlmInvoker,
+          batchSize: 5,
+          shortlistLimit: 14,
+          minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+        });
+        pass.decisions.forEach((d, sid) => curatorDecisions.set(sid, d));
+        warnings.push(...pass.warnings);
+        if (pass.modelUsed) curatorModelUsed = pass.modelUsed;
+      }
+
       const results: Array<{
         sceneId: string;
         orderNumber: number;
@@ -12406,6 +13964,8 @@ KURALLAR:
         motionNeedsAiBackdrop?: boolean;
         matchedTitle?: string;
         matchedCategory?: string;
+        curatorScore?: number;
+        curatorReason?: string;
       }> = [];
 
       let filledCount = 0;
@@ -12424,6 +13984,8 @@ KURALLAR:
             tpl === 'annotated_photo' || tpl === 'parallax_stage' || tpl === 'split_compare';
           if (!needsImgSlot && tpl === 'custom_html') {
             if (msData.usesSceneImage === true) {
+              needsImgSlot = true;
+            } else if (typeof ms?.inlineHtml === 'string' && ms.inlineHtml.includes('{{SCENE_IMAGE}}')) {
               needsImgSlot = true;
             } else if (typeof ms?.customHtmlPath === 'string' && ms.customHtmlPath.trim()) {
               const absHtml = resolveSafePathWithin(projectDir, ms.customHtmlPath.trim());
@@ -12469,26 +14031,31 @@ KURALLAR:
             )
           );
 
-          let pickedMotion: StockMediaCandidate | null = null;
-          for (const q of searchQueries) {
-            const matches = searchLocalLibraryCandidates({
-              mediaKind: 'image',
-              query: q,
-              limit: 8,
-              strictAutoMatch: true,
-            });
-            const unused = matches.find((m) => !usedLocalIds.has(m.id));
-            if (unused) {
-              pickedMotion = unused;
-              break;
+          let libItemMotion: LocalLibraryRecord | undefined;
+          const decision = curatorDecisions.get(sceneId);
+          if (decision && !decision.fallbackToKeyword) {
+            if (decision.selectedId) {
+              libItemMotion = libItemById.get(decision.selectedId);
+            }
+          } else {
+            for (const q of searchQueries) {
+              const matches = searchLocalLibraryCandidates({
+                mediaKind: 'image',
+                query: q,
+                limit: 8,
+                strictAutoMatch: true,
+                itemsOverride: libItems,
+              });
+              const unused = matches.find((m) => !usedLocalIds.has(m.id));
+              if (unused) {
+                libItemMotion = libItemById.get(unused.id);
+                break;
+              }
             }
           }
 
-          const libItemMotion = pickedMotion
-            ? libItems.find((it) => it.id === pickedMotion!.id)
-            : undefined;
-          if (pickedMotion && libItemMotion && fs.existsSync(libItemMotion.filePath)) {
-            usedLocalIds.add(pickedMotion.id);
+          if (libItemMotion && fs.existsSync(libItemMotion.filePath)) {
+            usedLocalIds.add(libItemMotion.id);
             const pad = String(orderNumber).padStart(2, '0');
             const srcExt = path.extname(libItemMotion.filePath).toLowerCase() || '.jpg';
             const fname = `${pad}_motion_archive${srcExt}`;
@@ -12504,8 +14071,10 @@ KURALLAR:
                 ok: true,
                 motionBackdropImagePath: relativePath,
                 motionNeedsAiBackdrop: false,
-                matchedTitle: pickedMotion.title,
+                matchedTitle: libItemMotion.titleTr || libItemMotion.cleanName,
                 matchedCategory: libItemMotion.category,
+                ...(decision?.score ? { curatorScore: decision.score } : {}),
+                ...(decision?.reason ? { curatorReason: decision.reason } : {}),
               });
               continue;
             }
@@ -12574,33 +14143,35 @@ KURALLAR:
           )
         );
 
-        let picked: StockMediaCandidate | null = null;
-        for (const q of searchQueries) {
-          const matches = searchLocalLibraryCandidates({
-            mediaKind,
-            query: q,
-            limit: 8,
-            strictAutoMatch: true,
-          });
-          const unused = matches.find((m) => !usedLocalIds.has(m.id));
-          if (unused) {
-            picked = unused;
-            break;
+        let libItem: LocalLibraryRecord | undefined;
+        const decision = curatorDecisions.get(sceneId);
+        if (decision && !decision.fallbackToKeyword) {
+          if (decision.selectedId) {
+            libItem = libItemById.get(decision.selectedId);
+          }
+        } else {
+          for (const q of searchQueries) {
+            const matches = searchLocalLibraryCandidates({
+              mediaKind,
+              query: q,
+              limit: 8,
+              strictAutoMatch: true,
+              itemsOverride: libItems,
+            });
+            const unused = matches.find((m) => !usedLocalIds.has(m.id));
+            if (unused) {
+              libItem = libItemById.get(unused.id);
+              break;
+            }
           }
         }
 
-        if (!picked) {
-          unmatchedCount += 1;
-          continue;
-        }
-
-        const libItem = libItems.find((it) => it.id === picked!.id);
         if (!libItem || !fs.existsSync(libItem.filePath)) {
           unmatchedCount += 1;
           continue;
         }
 
-        usedLocalIds.add(picked.id);
+        usedLocalIds.add(libItem.id);
         const pad = String(orderNumber).padStart(2, '0');
         const srcExt =
           path.extname(libItem.filePath).toLowerCase() || (mediaKind === 'video' ? '.mp4' : '.jpg');
@@ -12637,8 +14208,10 @@ KURALLAR:
                 ],
               }
             : {}),
-          matchedTitle: picked.title,
+          matchedTitle: libItem.titleTr || libItem.cleanName,
           matchedCategory: libItem.category,
+          ...(decision?.score ? { curatorScore: decision.score } : {}),
+          ...(decision?.reason ? { curatorReason: decision.reason } : {}),
         });
       }
 
@@ -12650,6 +14223,9 @@ KURALLAR:
         unmatchedCount,
         motionBackdropQueuedAiCount,
         libraryItemCount: libItems.length,
+        aiCuratorUsed: canUseAiCurator,
+        modelUsed: curatorModelUsed || undefined,
+        ...(warnings.length > 0 ? { warnings } : {}),
         results,
       });
     } catch (err) {

@@ -2093,7 +2093,7 @@ export async function uploadSceneMediaFile(params: {
 export interface AutoFillStockResultItem {
   sceneId: string;
   orderNumber: number;
-  mediaType: 'stock_video' | 'stock_image' | 'motion_graphic';
+  mediaType: 'stock_video' | 'stock_image' | 'motion_graphic' | 'ai_image';
   ok: boolean;
   filename?: string;
   previewUrl?: string;
@@ -2108,6 +2108,27 @@ export interface AutoFillStockResultItem {
   }>;
   motionBackdropImagePath?: string;
   motionNeedsAiBackdrop?: boolean;
+  convertedToAi?: boolean;
+  convertedMediaType?: 'ai_image' | 'motion_graphic';
+  convertedImagePrompt?: string;
+  convertedMotionSpec?: {
+    template: 'parallax_stage';
+    data: {
+      title: string;
+      subtitle: string;
+      visualPrompt: string;
+      needsAiBackdrop: true;
+    };
+  };
+  selectionSource?:
+    | 'archive_ai_curator'
+    | 'archive_keyword'
+    | 'stock_vision_curator'
+    | 'stock_legacy'
+    | 'converted_ai_image'
+    | 'converted_parallax_motion';
+  curatorScore?: number;
+  curatorReason?: string;
   error?: string;
 }
 
@@ -2119,6 +2140,13 @@ export interface AutoFillProjectStockResponse {
   failedCount: number;
   motionBackdropArchiveCount?: number;
   motionBackdropQueuedAiCount?: number;
+  archiveCuratedCount?: number;
+  stockVisionSelectedCount?: number;
+  convertedToAiImageCount?: number;
+  convertedToMotionBackdropCount?: number;
+  aiCuratorUsed?: boolean;
+  modelUsed?: string;
+  summaryText?: string;
   warnings: string[];
   results: AutoFillStockResultItem[];
 }
@@ -2126,11 +2154,15 @@ export interface AutoFillProjectStockResponse {
 export async function autoFillProjectStock(
   projectSlug: string,
   scenes: TimelineScene[],
-  studioFlow?: Pick<StudioFlowSettings, 'pexelsApiKey' | 'pixabayApiKey' | 'preferLocalLibrary'>
+  studioFlow?: Pick<
+    StudioFlowSettings,
+    'pexelsApiKey' | 'pixabayApiKey' | 'preferLocalLibrary' | 'aiMediaCuratorEnabled'
+  >,
+  settings?: EditorSettings
 ): Promise<AutoFillProjectStockResponse> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
+  const headers: Record<string, string> = settings
+    ? buildLlmJsonHeaders(settings)
+    : { 'Content-Type': 'application/json' };
   if (studioFlow?.pexelsApiKey?.trim()) {
     headers['x-pexels-key'] = studioFlow.pexelsApiKey.trim();
   }
@@ -2145,11 +2177,14 @@ export async function autoFillProjectStock(
       body: JSON.stringify({
         projectSlug,
         preferLocalLibrary: studioFlow?.preferLocalLibrary !== false,
+        aiMediaCuratorEnabled: studioFlow?.aiMediaCuratorEnabled !== false,
+        ...(settings?.alignmentModel ? { model: settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
           orderNumber: sc.orderNumber,
           cleanTitle: sc.cleanTitle,
           era: sc.era,
+          matchedExcerpt: sc.matchedExcerpt,
           durationSec: sc.durationSec,
           mediaType: sc.mediaType,
           filename: sc.filename,
@@ -2162,6 +2197,33 @@ export async function autoFillProjectStock(
       }),
     },
     'Otomatik stok medya doldurma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface ResetProjectPlanMediaResponse {
+  ok: boolean;
+  projectSlug: string;
+  existed: boolean;
+  deletedFilesCount: number;
+  removedTimelineJson: boolean;
+  projectPath: string;
+}
+
+export async function resetProjectPlanMedia(
+  projectSlug: string
+): Promise<ResetProjectPlanMediaResponse> {
+  const result = await runSingleFetch<ResetProjectPlanMediaResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/reset-plan-media`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    },
+    'Plan ve medya sıfırlama'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);
@@ -2589,6 +2651,8 @@ export interface FillMissingAiFromArchiveItem {
   motionNeedsAiBackdrop?: boolean;
   matchedTitle?: string;
   matchedCategory?: string;
+  curatorScore?: number;
+  curatorReason?: string;
 }
 
 export interface FillMissingAiFromArchiveResponse {
@@ -2599,27 +2663,40 @@ export interface FillMissingAiFromArchiveResponse {
   unmatchedCount: number;
   motionBackdropQueuedAiCount?: number;
   libraryItemCount: number;
+  aiCuratorUsed?: boolean;
+  modelUsed?: string;
   warning?: string;
+  warnings?: string[];
   results: FillMissingAiFromArchiveItem[];
 }
 
 export async function fillMissingAiScenesFromArchive(
   projectSlug: string,
-  scenes: TimelineScene[]
+  scenes: TimelineScene[],
+  options?: {
+    settings?: EditorSettings;
+    aiMediaCuratorEnabled?: boolean;
+  }
 ): Promise<FillMissingAiFromArchiveResponse> {
+  const headers: Record<string, string> = options?.settings
+    ? buildLlmJsonHeaders(options.settings)
+    : { 'Content-Type': 'application/json' };
   const result = await runSingleFetch<FillMissingAiFromArchiveResponse>(
     '/api/local-library/fill-missing-ai-scenes',
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         projectSlug,
+        aiMediaCuratorEnabled: options?.aiMediaCuratorEnabled !== false,
+        ...(options?.settings?.alignmentModel ? { model: options.settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
           orderNumber: sc.orderNumber,
           cleanTitle: sc.cleanTitle,
           title: sc.cleanTitle,
           era: sc.era,
+          matchedExcerpt: sc.matchedExcerpt,
           durationSec: sc.durationSec,
           mediaType: sc.mediaType,
           filename: sc.filename,

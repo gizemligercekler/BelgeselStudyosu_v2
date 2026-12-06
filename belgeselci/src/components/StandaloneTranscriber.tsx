@@ -134,7 +134,9 @@ interface StandaloneTranscriberProps {
   chapterTitleStyle: ChapterTitleStyleConfig;
   planPrefs: PlanPreferences;
   resetNonce: number;
+  planResetNonce: number;
   onHasDataChange: (hasData: boolean) => void;
+  onRequestResetPlanMedia: () => void;
   onRequestClearAll: () => void;
   onChangeSubtitleStyle: (next: SubtitleStyleConfig) => void;
   onChangeChapterTitleStyle: (next: ChapterTitleStyleConfig) => void;
@@ -173,7 +175,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   chapterTitleStyle,
   planPrefs,
   resetNonce,
+  planResetNonce,
   onHasDataChange,
+  onRequestResetPlanMedia,
   onRequestClearAll,
   onChangeSubtitleStyle,
   onChangeChapterTitleStyle,
@@ -366,6 +370,25 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       handleClearAll();
     }
   }, [resetNonce]);
+
+  // Listen to safe "♻️ Plan & Medyayı Sıfırla" trigger (keeps transcript, chapters, selective subtitles & audio intact!)
+  const lastPlanResetNonceRef = useRef(planResetNonce);
+  useEffect(() => {
+    if (planResetNonce !== lastPlanResetNonceRef.current) {
+      lastPlanResetNonceRef.current = planResetNonce;
+      planAbortRef.current?.abort();
+      syncAuditAbortRef.current?.abort();
+      regenRangesAbortRef.current?.abort();
+      setScenePlan([]);
+      setPlanModelUsed('');
+      setSyncAuditReport(null);
+      setSyncAuditError(null);
+      setSyncAuditSnapNotice(null);
+      setPlanError(null);
+      setPlanSearchQuery('');
+      setActiveRightTab((prev) => (prev === 'plan' ? 'transcript' : prev));
+    }
+  }, [planResetNonce]);
 
   const handleLoadSrtFile = async (file: File) => {
     setErrorMessage(null);
@@ -1830,6 +1853,14 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           {hasStudioWork && !busy && (
             <>
               <span aria-hidden="true" className="text-white/20">·</span>
+              <button
+                type="button"
+                onClick={onRequestResetPlanMedia}
+                title="Sadece Sahne Planı, Zaman Çizelgesi ve proje medyalarını sıfırla — Transkript, Bölüm Başlıkları, Seçme Altyazı ve Ayarlar korunur"
+                className="flex items-center gap-1 rounded border border-amber-400/25 bg-amber-500/[0.08] px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/15 hover:text-amber-100"
+              >
+                <span>♻️ Plan &amp; Medyayı Sıfırla</span>
+              </button>
               <button
                 type="button"
                 onClick={onRequestClearAll}

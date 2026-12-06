@@ -305,6 +305,7 @@ export function buildTimelineJson(
             ? studioFlow.aiVideoAudioVolumeDb
             : -22,
         preferLocalLibrary: studioFlow.preferLocalLibrary !== false,
+        aiMediaCuratorEnabled: studioFlow.aiMediaCuratorEnabled !== false,
         ...(typeof studioFlow.customHtmlRatioPct === 'number' &&
         Number.isFinite(studioFlow.customHtmlRatioPct)
           ? { customHtmlRatioPct: studioFlow.customHtmlRatioPct }

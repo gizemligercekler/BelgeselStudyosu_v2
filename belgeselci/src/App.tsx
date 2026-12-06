@@ -59,6 +59,7 @@ import {
   clearTranscriptionCache,
   fetchServerHealth,
   initProjectFolder,
+  resetProjectPlanMedia,
   RetryNotice,
   TranscribeProgress,
   transcribeAudioInChunks,
@@ -126,6 +127,7 @@ export default function App() {
   );
   const [hasPreprodData, setHasPreprodData] = useState<boolean>(false);
   const [resetNonce, setResetNonce] = useState<number>(0);
+  const [planResetNonce, setPlanResetNonce] = useState<number>(0);
 
   useEffect(() => {
     try {
@@ -238,6 +240,10 @@ export default function App() {
         typeof raw?.preferLocalLibrary === 'boolean'
           ? raw.preferLocalLibrary
           : DEFAULT_STUDIO_FLOW_SETTINGS.preferLocalLibrary,
+      aiMediaCuratorEnabled:
+        typeof raw?.aiMediaCuratorEnabled === 'boolean'
+          ? raw.aiMediaCuratorEnabled
+          : DEFAULT_STUDIO_FLOW_SETTINGS.aiMediaCuratorEnabled,
       pexelsApiKey:
         typeof raw?.pexelsApiKey === 'string'
           ? raw.pexelsApiKey
@@ -258,6 +264,9 @@ export default function App() {
   const [hasDeepgramKey, setHasDeepgramKey] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [planMediaResetConfirmOpen, setPlanMediaResetConfirmOpen] = useState(false);
+  const [isResettingPlanMedia, setIsResettingPlanMedia] = useState(false);
+  const [planMediaResetError, setPlanMediaResetError] = useState<string | null>(null);
 
   // Audio state (original file is NEVER modified or re-encoded)
   const [audioFile, setAudioFile] = useState<File | null>(null);
@@ -1056,6 +1065,48 @@ export default function App() {
     }
   };
 
+  const handlePerformPlanMediaReset = async () => {
+    if (isResettingPlanMedia) return;
+    setIsResettingPlanMedia(true);
+    setPlanMediaResetError(null);
+
+    try {
+      let deletedFilesCount = 0;
+      if (projectSlug.trim()) {
+        const res = await resetProjectPlanMedia(projectSlug.trim());
+        deletedFilesCount = res.deletedFilesCount || 0;
+      }
+
+      abortControllerRef.current?.abort();
+      handleClearImages();
+      handleClearTimingPlan();
+      setScenes([]);
+      setSfxTrack([]);
+      setLastTimeShiftUndo(null);
+      setAlignmentModelUsed('');
+      setErrorMessage(null);
+      setRealignError(null);
+      if (activeView === 'editor' && activeStep !== 1) {
+        setActiveStep(1);
+      }
+      setPlanResetNonce((n) => n + 1);
+      setPlanMediaResetConfirmOpen(false);
+      notifySuccess(
+        'Plan ve proje medyaları sıfırlandı',
+        projectSlug.trim()
+          ? `Transkript, bölüm başlıkları, seçme altyazı ve ayarlarınız korundu (${deletedFilesCount} eski proje medya dosyası temizlendi).`
+          : 'Sahne planı ve zaman çizelgesi temizlendi; transkript, bölüm başlıkları, seçme altyazı ve ayarlarınız korundu.'
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Plan ve proje medyaları sıfırlanırken hata oluştu.';
+      setPlanMediaResetError(msg);
+      notifyError('Sıfırlama başarısız', msg);
+    } finally {
+      setIsResettingPlanMedia(false);
+    }
+  };
+
   const handleUploadCustomSelectiveSrt = async (file: File) => {
     setErrorMessage(null);
     try {
@@ -1258,6 +1309,10 @@ export default function App() {
         }}
         onSelectTranscribeView={() => setActiveView('transcribe')}
         onOpenSettings={() => setSettingsOpen(true)}
+        onResetPlanAndMedia={() => {
+          setPlanMediaResetError(null);
+          setPlanMediaResetConfirmOpen(true);
+        }}
         onResetSession={() => setResetConfirmOpen(true)}
       />
 
@@ -1271,7 +1326,12 @@ export default function App() {
             chapterTitleStyle={chapterTitleStyle}
             planPrefs={planPrefs}
             resetNonce={resetNonce}
+            planResetNonce={planResetNonce}
             onHasDataChange={setHasPreprodData}
+            onRequestResetPlanMedia={() => {
+              setPlanMediaResetError(null);
+              setPlanMediaResetConfirmOpen(true);
+            }}
             onRequestClearAll={() => setResetConfirmOpen(true)}
             onChangeSubtitleStyle={setSubtitleStyle}
             onChangeChapterTitleStyle={setChapterTitleStyle}
@@ -1422,6 +1482,83 @@ export default function App() {
         }}
         onClose={() => setSettingsOpen(false)}
       />
+
+      {/* Safe "Plan & Medyayı Sıfırla" Confirmation Dialog */}
+      {planMediaResetConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => !isResettingPlanMedia && setPlanMediaResetConfirmOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-lg border border-amber-400/25 bg-[#131924] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="font-display text-lg font-medium text-[#F1F5F9]">
+              ♻️ Plan &amp; Medyayı Sıfırla
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-[#94A3B8]">
+              Mevcut sahne planını baştan üretmek için yalnızca eski plan ve proje medyaları temizlenir.
+            </p>
+
+            <div className="mt-4 space-y-3">
+              <div className="rounded-md border border-emerald-500/25 bg-emerald-500/[0.07] p-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+                  ✅ Korunacaklar (Dokunulmaz)
+                </p>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-emerald-100/90">
+                  <li>Transkript ve ses dosyası (SRT / segmentler)</li>
+                  <li>Bölüm Başlıkları (tüm bölüm başlıkları)</li>
+                  <li>Seçme Altyazı verileri</li>
+                  <li>Tüm stil, akış, AI Küratör ve API ayarları</li>
+                  <li>⭐ Kendi Arşivim (media-library &amp; arşiv klasörleri)</li>
+                </ul>
+              </div>
+
+              <div className="rounded-md border border-amber-500/25 bg-amber-500/[0.07] p-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-300">
+                  🗑️ Silinecekler
+                </p>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-amber-100/90">
+                  <li>Mevcut Sahne Planı ve Zaman Çizelgesi (<code className="font-mono">timeline.json</code>)</li>
+                  <li>
+                    Aktif proje klasöründeki eski medyalar:{' '}
+                    <code className="font-mono text-amber-200">
+                      {projectSlug ? `projects/${projectSlug}/media/` : 'projects/<proje>/media/'}
+                    </code>
+                  </li>
+                </ul>
+              </div>
+
+              {planMediaResetError && (
+                <div className="rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  {planMediaResetError}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isResettingPlanMedia}
+                onClick={() => setPlanMediaResetConfirmOpen(false)}
+                className="rounded-md border border-white/[0.08] px-3.5 py-2 text-xs font-medium text-[#94A3B8] hover:bg-white/[0.04] hover:text-[#F1F5F9] disabled:opacity-50"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                disabled={isResettingPlanMedia}
+                onClick={() => void handlePerformPlanMediaReset()}
+                className="rounded-md bg-amber-500 px-3.5 py-2 text-xs font-semibold text-[#0B0F17] hover:bg-amber-400 disabled:opacity-60"
+              >
+                {isResettingPlanMedia ? 'Sıfırlanıyor...' : '♻️ Plan & Medyayı Sıfırla'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Clean In-App Reset Confirmation Dialog (no window.confirm) */}
       {resetConfirmOpen && (

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RotateCcw, Settings, Film, FileText, Volume2, VolumeX } from 'lucide-react';
+import { RotateCcw, RefreshCw, Settings, Film, FileText, Volume2, VolumeX } from 'lucide-react';
 import { WizardStep } from '../types/editor';
 import {
   isSoundNotificationsEnabled,
@@ -19,6 +19,7 @@ interface TopBarProps {
   onSelectStep: (step: WizardStep) => void;
   onSelectTranscribeView: () => void;
   onOpenSettings: () => void;
+  onResetPlanAndMedia: () => void;
   onResetSession: () => void;
 }
 
@@ -37,6 +38,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectStep,
   onSelectTranscribeView,
   onOpenSettings,
+  onResetPlanAndMedia,
   onResetSession,
 }) => {
   const isStepClickable = (step: WizardStep) => {
@@ -133,15 +135,26 @@ export const TopBar: React.FC<TopBarProps> = ({
           {/* Right: Quiet Actions */}
           <div className="flex shrink-0 items-center gap-2">
             {hasAnyData && (
-              <button
-                type="button"
-                onClick={onResetSession}
-                title="Tüm çalışma verilerini (Transkript, Plan, Başlıklar, Kurgu) temizle — stil ve renk ayarlarınız korunur"
-                className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-transparent px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/40 hover:bg-rose-500/10 hover:text-rose-200"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Her Şeyi Temizle</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={onResetPlanAndMedia}
+                  title="Sadece Sahne Planı, Zaman Çizelgesi ve proje medyalarını sıfırla — Transkript, Bölüm Başlıkları, Seçme Altyazı, Ayarlar ve Kendi Arşivim korunur"
+                  className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-amber-400/25 bg-amber-500/[0.08] px-2.5 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/15 hover:text-amber-100"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">♻️ Plan &amp; Medyayı Sıfırla</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onResetSession}
+                  title="Tüm çalışma verilerini (Transkript, Plan, Başlıklar, Kurgu) temizle — stil ve renk ayarlarınız korunur"
+                  className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-transparent px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/40 hover:bg-rose-500/10 hover:text-rose-200"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Her Şeyi Temizle</span>
+                </button>
+              </>
             )}
             <button
               type="button"

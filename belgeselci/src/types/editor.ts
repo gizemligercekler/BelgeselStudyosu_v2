@@ -100,6 +100,7 @@ export interface StudioFlowSettings {
   enableAiVideoAudio: boolean;
   aiVideoAudioVolumeDb: number;
   preferLocalLibrary: boolean;
+  aiMediaCuratorEnabled: boolean;
   pexelsApiKey: string;
   pixabayApiKey: string;
 }
@@ -124,6 +125,7 @@ export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
   enableAiVideoAudio: true,
   aiVideoAudioVolumeDb: -22,
   preferLocalLibrary: true,
+  aiMediaCuratorEnabled: true,
   pexelsApiKey: '',
   pixabayApiKey: '',
 };

@@ -285,6 +285,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [preferLocalLibrary, setPreferLocalLibrary] = useState<boolean>(
     mergedFlow.preferLocalLibrary !== false
   );
+  const [aiMediaCuratorEnabled, setAiMediaCuratorEnabled] = useState<boolean>(
+    mergedFlow.aiMediaCuratorEnabled !== false
+  );
   const [localLibStatus, setLocalLibStatus] = useState<LocalLibraryStatusResponse | null>(null);
   const [loadingLocalStatus, setLoadingLocalStatus] = useState(false);
   const [pexelsApiKey, setPexelsApiKey] = useState<string>(mergedFlow.pexelsApiKey);
@@ -332,6 +335,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         typeof nextFlow.aiVideoAudioVolumeDb === 'number' ? nextFlow.aiVideoAudioVolumeDb : -22
       );
       setPreferLocalLibrary(nextFlow.preferLocalLibrary !== false);
+      setAiMediaCuratorEnabled(nextFlow.aiMediaCuratorEnabled !== false);
       setPexelsApiKey(nextFlow.pexelsApiKey || '');
       setPixabayApiKey(nextFlow.pixabayApiKey || '');
       refreshLocalLibraryStatus();
@@ -435,6 +439,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         Math.min(-12, Math.round(Number(aiVideoAudioVolumeDb) || -22))
       ),
       preferLocalLibrary,
+      aiMediaCuratorEnabled,
       pexelsApiKey: pexelsApiKey.trim(),
       pixabayApiKey: pixabayApiKey.trim(),
     };
@@ -1439,6 +1444,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }`}
                     >
                       {preferLocalLibrary ? '1. Öncelik Açık' : 'Kapalı'}
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
+                    <div className="min-w-0 flex-1 pr-2">
+                      <p className="text-[11px] font-medium text-[#F1F5F9]">
+                        🧠 AI Medya Küratörü (Arşiv &amp; Pexels Vision Onayı)
+                      </p>
+                      <p className="mt-0.5 text-[10px] leading-relaxed text-[#94A3B8]">
+                        Arşivden ve Pexels önizlemelerinden yalnızca 7/10+ dönem uyumlu adayları seçer; uygun stok yoksa alakasız video indirmek yerine sahneyi otomatik YZ Resim / Resimli Animasyon kuyruğuna çevirir.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={aiMediaCuratorEnabled}
+                      onClick={() => setAiMediaCuratorEnabled((v) => !v)}
+                      className={`shrink-0 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        aiMediaCuratorEnabled
+                          ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                          : 'border-white/[0.1] bg-[#131924] text-[#94A3B8]'
+                      }`}
+                    >
+                      {aiMediaCuratorEnabled ? 'Açık' : 'Kapalı'}
                     </button>
                   </div>
                 </div>

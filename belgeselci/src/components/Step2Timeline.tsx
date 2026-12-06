@@ -863,48 +863,97 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
-      const res = await autoFillProjectStock(slug, scenes, studioFlow);
+      const res = await autoFillProjectStock(slug, scenes, studioFlow, editorSettings);
 
       if (res.results.length > 0) {
         const resultById = new Map(res.results.map((r) => [r.sceneId, r]));
-        onBatchUpdateScenes((prev) =>
-          prev.map((sc) => {
-            const match = resultById.get(sc.id);
-            if (!match) return sc;
-            if (match.mediaType === 'motion_graphic') {
-              if (!match.motionBackdropImagePath && !match.motionNeedsAiBackdrop) return sc;
-              const prevSpec = sc.motionSpec || { template: 'parallax_stage', data: {} };
-              const prevData = (prevSpec.data || {}) as Record<string, unknown>;
-              return {
-                ...sc,
-                motionSpec: {
-                  ...prevSpec,
-                  data: {
-                    ...prevData,
-                    ...(match.motionBackdropImagePath
-                      ? { imagePath: match.motionBackdropImagePath, needsAiBackdrop: false }
-                      : { needsAiBackdrop: true }),
-                  },
+        const nextScenes = scenes.map((sc) => {
+          const match = resultById.get(sc.id);
+          if (!match) return sc;
+          if (match.convertedToAi) {
+            if (match.convertedMediaType === 'motion_graphic') {
+              const nextSpec = match.convertedMotionSpec || {
+                template: 'parallax_stage' as const,
+                data: {
+                  title: sc.cleanTitle,
+                  subtitle: sc.era || '',
+                  visualPrompt: match.convertedImagePrompt || sc.imagePrompt || '',
+                  needsAiBackdrop: true,
                 },
               };
-            }
-            if (!match.ok) return sc;
-            if (match.mediaType === 'stock_video') {
               return {
                 ...sc,
-                filename: match.filename || sc.filename,
-                videoClips: match.videoClips || sc.videoClips,
-                status: 'ready',
+                mediaType: 'motion_graphic' as const,
+                filename: '',
+                videoClips: [],
+                imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
+                motionSpec: nextSpec,
+                status: 'pending' as const,
               };
             }
             return {
               ...sc,
-              filename: match.filename || sc.filename,
-              status: 'ready',
+              mediaType: 'ai_image' as const,
+              filename: '',
+              videoClips: [],
+              imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
+              status: 'pending' as const,
             };
-          })
-        );
+          }
+          if (match.mediaType === 'motion_graphic') {
+            if (!match.motionBackdropImagePath && !match.motionNeedsAiBackdrop) return sc;
+            const prevSpec = sc.motionSpec || { template: 'parallax_stage' as const, data: {} };
+            const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+            return {
+              ...sc,
+              motionSpec: {
+                ...prevSpec,
+                data: {
+                  ...prevData,
+                  ...(match.motionBackdropImagePath
+                    ? { imagePath: match.motionBackdropImagePath, needsAiBackdrop: false }
+                    : { needsAiBackdrop: true }),
+                },
+              },
+            };
+          }
+          if (!match.ok) return sc;
+          if (match.mediaType === 'stock_video') {
+            return {
+              ...sc,
+              filename: match.filename || sc.filename,
+              videoClips: match.videoClips || sc.videoClips,
+              status: 'ready' as const,
+            };
+          }
+          return {
+            ...sc,
+            filename: match.filename || sc.filename,
+            status: 'ready' as const,
+          };
+        });
+        onBatchUpdateScenes(() => nextScenes);
         setMediaCacheBust(Date.now());
+
+        // Persist updated timeline.json so newly filled / AI-converted scenes are immediately visible to AIStudioBot & Render
+        try {
+          const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+          const subtitlesSrt =
+            burnSubtitles && activeSubtitleSegments.length > 0
+              ? segmentsToSrt(activeSubtitleSegments)
+              : null;
+          const chaptersAss =
+            burnChapterTitles && chapterTitles.length > 0
+              ? generateChaptersAss(chapterTitles, chapterTitleStyle)
+              : null;
+          await saveProjectTimeline(slug, {
+            timeline: timelinePayload,
+            subtitlesSrt,
+            chaptersAss,
+          });
+        } catch {
+          // timeline save failure should not block UI update
+        }
       }
 
       const backdropParts: string[] = [];
@@ -915,8 +964,18 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         backdropParts.push(`${res.motionBackdropQueuedAiCount} animasyon AI Studio arka plan kuyruğuna eklendi`);
       }
       const backdropSuffix = backdropParts.length > 0 ? ` · ${backdropParts.join(', ')}.` : '';
+      const totalConverted =
+        (res.convertedToAiImageCount || 0) + (res.convertedToMotionBackdropCount || 0);
 
-      if (res.filledCount > 0 && res.failedCount === 0) {
+      if (res.aiCuratorUsed && res.summaryText && (res.filledCount > 0 || totalConverted > 0 || (res.motionBackdropArchiveCount || 0) > 0)) {
+        const msg = `🧠 ${res.summaryText}${res.failedCount > 0 ? ` (${res.failedCount} hata)` : ''}.`;
+        setAutoFillBanner({ kind: res.failedCount > 0 ? 'warning' : 'success', message: msg });
+        if (res.failedCount > 0) {
+          notifyWarning('AI Medya Küratörü kısmen tamamlandı', msg);
+        } else {
+          notifySuccess('AI Medya Küratörü tamamlandı', msg);
+        }
+      } else if (res.filledCount > 0 && res.failedCount === 0) {
         const msg = `${res.filledCount} doğal medya sahnesi otomatik olarak indirildi ve eşleştirildi (${res.skippedCount} sahne zaten hazırdı)${backdropSuffix}`;
         setAutoFillBanner({ kind: 'success', message: msg });
         notifySuccess('Doğal stok medyalar indirildi', msg);
@@ -1611,7 +1670,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
-      const res = await fillMissingAiScenesFromArchive(slug, scenes);
+      const res = await fillMissingAiScenesFromArchive(slug, scenes, {
+        settings: editorSettings,
+        aiMediaCuratorEnabled: studioFlow.aiMediaCuratorEnabled !== false,
+      });
 
       if (res.warning && res.filledCount === 0) {
         setAiSyncBanner({ kind: 'warning', message: res.warning });
@@ -1687,13 +1749,18 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           (res.motionBackdropQueuedAiCount || 0) > 0
             ? ` · ${res.motionBackdropQueuedAiCount} animasyon AI Studio arka plan kuyruğuna alındı`
             : '';
-        const msg = `⭐ Kendi Arşivim ön-taraması: ${res.filledCount} eksik sahne yerel arşivden dolduruldu${aiQueueNote} (kalan eşleşmeyen: ${res.unmatchedCount}).`;
+        const modeLabel = res.aiCuratorUsed
+          ? '🧠 AI Küratör (KEEP Arşiv · ≥7/10)'
+          : '⭐ Kendi Arşivim ön-taraması';
+        const msg = `${modeLabel}: ${res.filledCount} eksik sahne yerel arşivden dolduruldu${aiQueueNote} (kalan eşleşmeyen: ${res.unmatchedCount}).`;
         setAiSyncBanner({ kind: 'success', message: msg });
         notifySuccess('Arşiv taraması tamamlandı', msg);
       } else {
         setAiSyncBanner({
           kind: 'warning',
-          message: `⭐ Kendi Arşivim (${res.libraryItemCount} dosya) tarandı; eksik YZ sahneleri için sıkı eşleşme (2+ anlamlı terim) bulunamadı.`,
+          message: res.aiCuratorUsed
+            ? `🧠 AI Küratör (${res.libraryItemCount} KEEP arşiv dosyası) tarandı; eksik YZ sahneleri için ≥7/10 uyumlu eşleşme bulunamadı.`
+            : `⭐ Kendi Arşivim (${res.libraryItemCount} KEEP dosya) tarandı; eksik YZ sahneleri için sıkı eşleşme (2+ anlamlı terim) bulunamadı.`,
         });
       }
     } catch (err) {
