@@ -106,7 +106,43 @@ export const MOTION_TEMPLATE_LABELS: Record<string, string> = {
   timeline_bar: 'Tarihsel Zaman Çizelgesi',
   route_map: 'Rota & Harita Animasyonu',
   cinematic_scene: 'Atmosferik Sahne',
+  annotated_photo: 'İşaretçili Fotoğraf',
+  parallax_stage: '2.5D Paralaks Sahne',
+  split_compare: 'Önce / Sonra Karşılaştırma',
+  custom_html: 'AI Özel İnteraktif (HTML)',
 };
+
+export const IMAGE_BACKED_MOTION_TEMPLATES = new Set<string>([
+  'annotated_photo',
+  'parallax_stage',
+  'split_compare',
+  'custom_html',
+]);
+
+export function isImageBackedMotionTemplate(template?: string): boolean {
+  return Boolean(template && IMAGE_BACKED_MOTION_TEMPLATES.has(template.trim()));
+}
+
+export function getMotionBackdropImagePath(spec?: { data?: Record<string, unknown> }): string {
+  const d = spec?.data;
+  if (!d || typeof d !== 'object') return '';
+  const primary =
+    (typeof d.imagePath === 'string' && d.imagePath.trim()) ||
+    (typeof d.backgroundImage === 'string' && d.backgroundImage.trim()) ||
+    '';
+  return primary;
+}
+
+export function motionSceneNeedsAiBackdrop(sc: {
+  mediaType?: SceneMediaType;
+  motionSpec?: { data?: Record<string, unknown> };
+}): boolean {
+  if (sc.mediaType !== 'motion_graphic') return false;
+  const d = sc.motionSpec?.data;
+  if (!d || typeof d !== 'object') return false;
+  if (d.needsAiBackdrop !== true) return false;
+  return !getMotionBackdropImagePath(sc.motionSpec);
+}
 
 export function sanitizeSlugClient(raw: string): string {
   const trMap: Record<string, string> = {

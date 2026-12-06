@@ -20,6 +20,7 @@ const CHROME_CDP_URL = 'http://127.0.0.1:9222/json/version';
 const CHROME_BOT_PROFILE_DIR = path.join(os.homedir(), 'ChromeAIBotProfile');
 const SFX_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets', 'sfx');
 const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
+const PEXELS_BROWSER_SCRIPT = path.resolve(__dirname, 'scripts', 'pexels_browser.py');
 const LOCAL_LIBRARY_JSON = path.resolve(WORKSPACE_ROOT, 'media-library', 'local_library.json');
 const API_KEYS_FILE = path.resolve(WORKSPACE_ROOT, 'media-library', 'api_keys.txt');
 export const GEMINI_MODEL_FAILOVER_CHAIN = [
@@ -1028,43 +1029,300 @@ function scoreStockCandidate(c: StockMediaCandidate): number {
   return hdBonus + durationBonus - aspectPenalty;
 }
 
+interface PexelsBrowserRawItem {
+  id?: string | number;
+  title?: string;
+  thumbnail?: string;
+  previewUrl?: string;
+  downloadUrl?: string;
+  pageUrl?: string;
+  width?: number;
+  height?: number;
+  duration?: number | null;
+  author?: string;
+}
+
+interface PexelsBrowserSearchJson {
+  ok?: boolean;
+  cached?: boolean;
+  blocked?: boolean;
+  warning?: string;
+  error?: string;
+  results?: PexelsBrowserRawItem[];
+}
+
+interface PexelsBrowserDownloadJson {
+  ok?: boolean;
+  blocked?: boolean;
+  path?: string;
+  sizeBytes?: number;
+  contentType?: string;
+  sourceUrl?: string;
+  error?: string;
+}
+
+const PEXELS_BROWSER_CACHE_TTL_MS = 20 * 60 * 1000;
+const pexelsBrowserMemCache = new Map<
+  string,
+  { ts: number; candidates: StockMediaCandidate[]; warning?: string }
+>();
+let pexelsBrowserMutex: Promise<void> = Promise.resolve();
+
+function withPexelsBrowserLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = pexelsBrowserMutex;
+  let release!: () => void;
+  pexelsBrowserMutex = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(async () => {
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  });
+}
+
+function parseLastJsonLine<T>(stdout: string): T | null {
+  const lines = String(stdout || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (line.startsWith('{') && line.endsWith('}')) {
+      try {
+        return JSON.parse(line) as T;
+      } catch {
+        // continue
+      }
+    }
+  }
+  return null;
+}
+
+async function searchPexelsViaBrowser(
+  mediaKind: StockMediaKind,
+  query: string,
+  limit: number
+): Promise<{ candidates: StockMediaCandidate[]; warning?: string }> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return { candidates: [] };
+  if (!fs.existsSync(PEXELS_BROWSER_SCRIPT)) {
+    return {
+      candidates: [],
+      warning: 'Pexels tarayıcı yardımcısı (scripts/pexels_browser.py) bulunamadı.',
+    };
+  }
+
+  const cacheKey = `${mediaKind}:${cleanQuery.toLowerCase()}`;
+  const cached = pexelsBrowserMemCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < PEXELS_BROWSER_CACHE_TTL_MS && cached.candidates.length > 0) {
+    return { candidates: cached.candidates.slice(0, limit) };
+  }
+
+  return withPexelsBrowserLock(async () => {
+    // Re-check cache after acquiring lock
+    const recheck = pexelsBrowserMemCache.get(cacheKey);
+    if (recheck && Date.now() - recheck.ts < PEXELS_BROWSER_CACHE_TTL_MS && recheck.candidates.length > 0) {
+      return { candidates: recheck.candidates.slice(0, limit) };
+    }
+
+    const typeArg = mediaKind === 'video' ? 'video' : 'photo';
+    const maxItems = Math.max(4, Math.min(16, limit));
+    try {
+      const pyRes = await runPythonScript(
+        PEXELS_BROWSER_SCRIPT,
+        [
+          '--mode',
+          'search',
+          '--type',
+          typeArg,
+          '--query',
+          cleanQuery,
+          '--limit',
+          String(maxItems),
+          '--timeout',
+          '20',
+        ],
+        28_000
+      );
+
+      const parsed = parseLastJsonLine<PexelsBrowserSearchJson>(pyRes.stdout);
+      if (!parsed) {
+        return {
+          candidates: [],
+          warning:
+            'Pexels tarayıcı motoru geçerli JSON döndürmedi; Pixabay/Wikimedia yedeğine geçiliyor.',
+        };
+      }
+
+      if (!parsed.ok || parsed.blocked) {
+        return {
+          candidates: [],
+          warning:
+            parsed.warning ||
+            parsed.error ||
+            'Pexels tarayıcı araması engellendi veya yanıt vermedi; Pixabay/Wikimedia ve manuel Pexels bağlantısı kullanılabilir.',
+        };
+      }
+
+      const rawList = Array.isArray(parsed.results) ? parsed.results : [];
+      const candidates: StockMediaCandidate[] = [];
+      for (const item of rawList) {
+        const pid = String(item.id || '').replace(/\D+/g, '');
+        const dl = String(item.downloadUrl || '').trim();
+        if (!pid || !dl) continue;
+        const w = Number(item.width) || 1920;
+        const h = Number(item.height) || (mediaKind === 'video' ? 1080 : 1280);
+        if (w < h) continue;
+        const thumb = String(item.thumbnail || '').trim();
+        const prev = String(item.previewUrl || '').trim() || dl;
+        const dur =
+          mediaKind === 'video' && typeof item.duration === 'number' && item.duration > 0
+            ? Number(item.duration)
+            : undefined;
+        candidates.push({
+          id: `pexels_${mediaKind === 'video' ? 'v' : 'i'}_${pid}`,
+          source: 'pexels',
+          mediaKind,
+          title: String(item.title || '').trim() || `${cleanQuery} (Pexels #${pid})`,
+          thumbnailUrl: thumb || (mediaKind === 'image' ? prev : ''),
+          previewUrl: prev,
+          downloadUrl: dl,
+          width: w,
+          height: h,
+          ...(dur !== undefined ? { durationSec: dur } : {}),
+          author: String(item.author || 'Pexels').trim() || 'Pexels',
+          license: 'Pexels (Browser · API-siz)',
+        });
+      }
+
+      if (candidates.length > 0) {
+        pexelsBrowserMemCache.set(cacheKey, { ts: Date.now(), candidates });
+      }
+      return { candidates: candidates.slice(0, limit) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        candidates: [],
+        warning: `Pexels (Browser · API-siz) zaman aşımı/hatası: ${msg} — Pixabay/Wikimedia yedeğine geçiliyor.`,
+      };
+    }
+  });
+}
+
+async function downloadPexelsViaBrowser(params: {
+  downloadUrl: string;
+  pexelsId?: string;
+  mediaKind: StockMediaKind;
+  targetPath: string;
+}): Promise<{ sizeBytes: number; contentType: string }> {
+  if (!fs.existsSync(PEXELS_BROWSER_SCRIPT)) {
+    throw new Error('Pexels tarayıcı yardımcısı (scripts/pexels_browser.py) bulunamadı.');
+  }
+
+  return withPexelsBrowserLock(async () => {
+    const args = [
+      '--mode',
+      'download',
+      '--type',
+      params.mediaKind === 'video' ? 'video' : 'photo',
+      '--url',
+      params.downloadUrl,
+      '--out',
+      params.targetPath,
+      '--timeout',
+      '45',
+    ];
+    if (params.pexelsId) {
+      args.push('--id', params.pexelsId);
+    }
+
+    const pyRes = await runPythonScript(PEXELS_BROWSER_SCRIPT, args, 60_000);
+    const parsed = parseLastJsonLine<PexelsBrowserDownloadJson>(pyRes.stdout);
+    if (!parsed || !parsed.ok) {
+      throw new Error(
+        parsed?.error ||
+          'Pexels tarayıcı indirmesi başarısız oldu; çekmecedeki "Pexels\'te Ara" + "Bilgisayardan Yükle" seçeneğini kullanabilirsiniz.'
+      );
+    }
+    if (!fs.existsSync(params.targetPath)) {
+      throw new Error('Pexels indirme dosyası diske yazılamadı.');
+    }
+    const stat = fs.statSync(params.targetPath);
+    if (stat.size < 50_000) {
+      try {
+        fs.unlinkSync(params.targetPath);
+      } catch {
+        // ignore
+      }
+      throw new Error(`İndirilen Pexels dosyası geçersiz boyutta (${stat.size} bayt).`);
+    }
+    return {
+      sizeBytes: stat.size,
+      contentType:
+        parsed.contentType || (params.mediaKind === 'video' ? 'video/mp4' : 'image/jpeg'),
+    };
+  });
+}
+
 async function searchAllStockSources(params: {
   mediaKind: StockMediaKind;
   query: string;
   count: number;
   pexelsKey: string;
   pixabayKey: string;
+  orderedByPriority?: boolean;
 }): Promise<{
   candidates: StockMediaCandidate[];
   sourcesQueried: StockSource[];
   warnings: string[];
 }> {
-  const { mediaKind, query, count, pexelsKey, pixabayKey } = params;
+  const {
+    mediaKind,
+    query,
+    count,
+    pexelsKey,
+    pixabayKey,
+    orderedByPriority = false,
+  } = params;
   const perProvider = Math.min(20, Math.max(6, count));
-  const tasks: Array<{ source: StockSource; promise: Promise<StockMediaCandidate[]> }> = [];
   const warnings: string[] = [];
 
-  if (mediaKind === 'video') {
+  // Build remote search tasks strictly in priority order:
+  //   Pexels (API or API-less Browser) -> Pixabay API -> Wikimedia Commons (images)
+  const pexelsPromise: Promise<StockMediaCandidate[]> = (async () => {
     if (pexelsKey) {
-      tasks.push({ source: 'pexels', promise: searchPexelsVideos(query, perProvider, pexelsKey) });
+      try {
+        return mediaKind === 'video'
+          ? await searchPexelsVideos(query, perProvider, pexelsKey)
+          : await searchPexelsImages(query, perProvider, pexelsKey);
+      } catch (apiErr) {
+        const browserRes = await searchPexelsViaBrowser(mediaKind, query, Math.min(10, perProvider));
+        if (browserRes.warning) warnings.push(browserRes.warning);
+        if (browserRes.candidates.length > 0) return browserRes.candidates;
+        throw apiErr;
+      }
     }
+    const browserRes = await searchPexelsViaBrowser(mediaKind, query, Math.min(10, perProvider));
+    if (browserRes.warning) warnings.push(browserRes.warning);
+    return browserRes.candidates;
+  })();
+
+  const tasks: Array<{ source: StockSource; promise: Promise<StockMediaCandidate[]> }> = [
+    { source: 'pexels', promise: pexelsPromise },
+  ];
+
+  if (mediaKind === 'video') {
     if (pixabayKey) {
       tasks.push({ source: 'pixabay', promise: searchPixabayVideos(query, perProvider, pixabayKey) });
     }
-    if (tasks.length === 0) {
-      warnings.push(
-        "Doğal video aramak için Ayarlar > Akış & Medya (v2) bölümünden Pexels veya Pixabay API anahtarı girin."
-      );
-      return { candidates: [], sourcesQueried: [], warnings };
-    }
   } else {
-    tasks.push({ source: 'wikimedia', promise: searchWikimediaImages(query, perProvider) });
-    if (pexelsKey) {
-      tasks.push({ source: 'pexels', promise: searchPexelsImages(query, perProvider, pexelsKey) });
-    }
     if (pixabayKey) {
       tasks.push({ source: 'pixabay', promise: searchPixabayImages(query, perProvider, pixabayKey) });
     }
+    tasks.push({ source: 'wikimedia', promise: searchWikimediaImages(query, perProvider) });
   }
 
   const settled = await Promise.allSettled(tasks.map((t) => t.promise));
@@ -1085,25 +1343,40 @@ async function searchAllStockSources(params: {
     }
   }
 
-  // Interleave across sources so results show diversity while respecting quality score
   const merged: StockMediaCandidate[] = [];
   const seenUrls = new Set<string>();
-  let cursor = 0;
-  while (merged.length < count) {
-    let anyBucketHasMore = false;
+
+  if (orderedByPriority) {
+    // Strict priority waterfall for auto-fill: Pexels -> Pixabay -> Wikimedia
     for (const bucket of perSourceBuckets) {
-      if (cursor < bucket.length) {
-        anyBucketHasMore = true;
-        const cand = bucket[cursor];
+      for (const cand of bucket) {
         if (!seenUrls.has(cand.downloadUrl)) {
           seenUrls.add(cand.downloadUrl);
           merged.push(cand);
           if (merged.length >= count) break;
         }
       }
+      if (merged.length >= count) break;
     }
-    if (!anyBucketHasMore) break;
-    cursor += 1;
+  } else {
+    // Drawer mode: interleave starting with Pexels first so results show diversity while favoring Pexels
+    let cursor = 0;
+    while (merged.length < count) {
+      let anyBucketHasMore = false;
+      for (const bucket of perSourceBuckets) {
+        if (cursor < bucket.length) {
+          anyBucketHasMore = true;
+          const cand = bucket[cursor];
+          if (!seenUrls.has(cand.downloadUrl)) {
+            seenUrls.add(cand.downloadUrl);
+            merged.push(cand);
+            if (merged.length >= count) break;
+          }
+        }
+      }
+      if (!anyBucketHasMore) break;
+      cursor += 1;
+    }
   }
 
   return { candidates: merged, sourcesQueried, warnings };
@@ -1194,12 +1467,54 @@ async function downloadStockMediaToProject(params: {
     throw new Error('Geçersiz veya izin verilmeyen indirme URL adresi.');
   }
 
+  const isPexelsMedia =
+    source === 'pexels' || /(?:^|\.)pexels\.com$/i.test(new URL(downloadUrl).hostname);
+  const pexelsIdMatch = downloadUrl.match(/\/(?:video-files|videos|photos|video|photo)\/(?:[^/?#]*-)?(\d+)/);
+  const inferredPexelsId = pexelsIdMatch ? pexelsIdMatch[1] : undefined;
+  const requiresBrowserDownloadFirst =
+    isPexelsMedia && /^https?:\/\/(?:www\.)?pexels\.com\/download\//i.test(downloadUrl);
+
+  const saveViaPexelsBrowser = async () => {
+    const ext = mediaKind === 'video' ? '.mp4' : '.jpg';
+    const filename = `${pad}_pexels${cleanSuffix}${ext}`;
+    const targetPath = resolveSafePathWithin(projectDir, subDir, filename);
+    if (!targetPath) {
+      throw new Error('Güvenli olmayan hedef dosya yolu.');
+    }
+    const browserDl = await downloadPexelsViaBrowser({
+      downloadUrl,
+      pexelsId: inferredPexelsId,
+      mediaKind,
+      targetPath,
+    });
+    const relativePath = `${subDir}/${filename}`;
+    const mediaRelFromMedia = `${mediaKind === 'video' ? 'stock' : 'images'}/${filename}`;
+    const previewUrl = `/api/projects/${encodeURIComponent(projectSlug)}/media/${mediaRelFromMedia}`;
+    return {
+      projectSlug,
+      relativePath,
+      filename,
+      previewUrl,
+      sizeBytes: browserDl.sizeBytes,
+      contentType: browserDl.contentType,
+    };
+  };
+
+  if (requiresBrowserDownloadFirst) {
+    return saveViaPexelsBrowser();
+  }
+
   let response: globalThis.Response | null = null;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const r = await fetch(downloadUrl, {
-        headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
+        headers: {
+          'User-Agent': isPexelsMedia
+            ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            : WIKIMEDIA_USER_AGENT,
+          ...(isPexelsMedia ? { Referer: 'https://www.pexels.com/' } : {}),
+        },
         redirect: 'follow',
         signal: AbortSignal.timeout(60_000),
       });
@@ -1218,21 +1533,39 @@ async function downloadStockMediaToProject(params: {
     }
   }
 
-  if (!response) {
-    throw lastErr instanceof Error ? lastErr : new Error('Medya dosyası indirilemedi.');
-  }
-  if (!response.ok) {
+  if (!response || !response.ok) {
+    if (isPexelsMedia) {
+      return saveViaPexelsBrowser();
+    }
+    if (!response) {
+      throw lastErr instanceof Error ? lastErr : new Error('Medya dosyası indirilemedi.');
+    }
     throw new Error(`Medya indirme başarısız (HTTP ${response.status}).`);
   }
 
   const contentType = response.headers.get('content-type') || '';
   if (/^\s*text\/(?:html|plain)\b/i.test(contentType)) {
+    if (isPexelsMedia) {
+      return saveViaPexelsBrowser();
+    }
     throw new Error(`Medya yerine geçersiz içerik türü döndü (${contentType}).`);
   }
   const arrayBuf = await response.arrayBuffer();
   const buffer = Buffer.from(arrayBuf);
-  if (buffer.byteLength === 0) {
-    throw new Error('İndirilen medya dosyası boş.');
+  const headText = buffer.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
+  const looksLikeHtmlBody =
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<head') ||
+    headText.includes('cloudflare');
+
+  if (buffer.byteLength === 0 || looksLikeHtmlBody || (isPexelsMedia && buffer.byteLength < 50_000)) {
+    if (isPexelsMedia) {
+      return saveViaPexelsBrowser();
+    }
+    throw new Error(
+      looksLikeHtmlBody ? 'Medya yerine HTML/engel sayfası döndü.' : 'İndirilen medya dosyası boş.'
+    );
   }
 
   const ext = inferExtensionForDownload(mediaKind, contentType, downloadUrl);
@@ -1353,13 +1686,15 @@ function resolveGeminiKey(req?: Request): string {
   return resolveGeminiKeyPool(req)[0] || '';
 }
 
+const GEMINI_MODEL_NAME_RE = /^gemini-[a-z0-9.-]+$/i;
+
 export function buildGeminiModelFailoverChain(requestedModel?: string): string[] {
   const primary = typeof requestedModel === 'string' ? requestedModel.trim() : '';
   const chain: string[] = [];
   const pushModel = (m: string) => {
-    if (m && !chain.includes(m)) chain.push(m);
+    if (m && GEMINI_MODEL_NAME_RE.test(m) && !chain.includes(m)) chain.push(m);
   };
-  if (primary) pushModel(primary);
+  if (primary && GEMINI_MODEL_NAME_RE.test(primary)) pushModel(primary);
   for (const m of GEMINI_MODEL_FAILOVER_CHAIN) {
     pushModel(m);
   }
@@ -1777,6 +2112,641 @@ function parseErrorStatus(err: unknown): {
   };
 }
 
+export type LlmProviderMode =
+  | 'gemini'
+  | 'custom_openai'
+  | 'custom_with_gemini_fallback'
+  | 'gemini_with_custom_fallback';
+
+export interface ResolvedLlmRequestConfig {
+  provider: LlmProviderMode;
+  customBaseUrl: string;
+  customModel: string;
+  customApiKey: string;
+}
+
+const CUSTOM_LLM_TIMEOUT_MS = 300_000; // 5 minutes for long-context open-source GPU models
+const CUSTOM_LLM_MAX_TOKENS = 16384;
+
+/**
+ * Normalizes any OpenAI-compatible / Ollama / vLLM / Colab Cloudflare tunnel base URL
+ * by stripping trailing slashes and redundant `/v1`, `/v1/chat/completions`, `/v1/models` suffixes.
+ */
+export function normalizeOpenAiBaseUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Geçersiz özel LLM sunucu adresi. Örn: https://xxxx.trycloudflare.com veya http://127.0.0.1:11434');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Özel LLM sunucu adresi yalnızca http:// veya https:// ile başlayabilir.');
+  }
+  let cleanPath = parsed.pathname.replace(/\/+$/, '');
+  cleanPath = cleanPath
+    .replace(/\/v1\/chat\/completions$/i, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/v1\/models$/i, '')
+    .replace(/\/api\/tags$/i, '')
+    .replace(/\/v1$/i, '')
+    .replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function resolveLlmConfigFromRequest(req?: Request): ResolvedLlmRequestConfig {
+  const rawProvider = String(
+    req?.header('x-llm-provider') ||
+      (req?.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).llmProvider : '') ||
+      process.env.LLM_PROVIDER ||
+      'gemini'
+  )
+    .trim()
+    .toLowerCase();
+
+  const provider: LlmProviderMode =
+    rawProvider === 'custom_openai'
+      ? 'custom_openai'
+      : rawProvider === 'custom_with_gemini_fallback'
+        ? 'custom_with_gemini_fallback'
+        : rawProvider === 'gemini_with_custom_fallback'
+          ? 'gemini_with_custom_fallback'
+          : 'gemini';
+
+  const customBaseUrl = String(
+    req?.header('x-custom-llm-base-url') ||
+      (req?.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).customLlmBaseUrl
+        : '') ||
+      process.env.CUSTOM_LLM_BASE_URL ||
+      ''
+  ).trim();
+
+  const customModel = String(
+    req?.header('x-custom-llm-model') ||
+      (req?.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).customLlmModel
+        : '') ||
+      process.env.CUSTOM_LLM_MODEL ||
+      ''
+  ).trim();
+
+  const customApiKey = String(
+    req?.header('x-custom-llm-api-key') ||
+      (req?.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).customLlmApiKey
+        : '') ||
+      process.env.CUSTOM_LLM_API_KEY ||
+      ''
+  ).trim();
+
+  return {
+    provider,
+    customBaseUrl,
+    customModel,
+    customApiKey,
+  };
+}
+
+export function hasCustomLlmConfigured(cfg?: ResolvedLlmRequestConfig): boolean {
+  return Boolean(cfg && cfg.customBaseUrl.trim() && cfg.customModel.trim());
+}
+
+export function hasActiveLlmBackend(keyPool: string[], cfg?: ResolvedLlmRequestConfig): boolean {
+  if (cfg?.provider === 'custom_openai') {
+    return hasCustomLlmConfigured(cfg);
+  }
+  if (
+    cfg?.provider === 'custom_with_gemini_fallback' ||
+    cfg?.provider === 'gemini_with_custom_fallback'
+  ) {
+    return hasCustomLlmConfigured(cfg) || keyPool.length > 0;
+  }
+  return keyPool.length > 0;
+}
+
+/**
+ * Cleans open-source LLM output before JSON.parse:
+ * - Removes `<think>...</think>` reasoning blocks (including multiline / case-insensitive)
+ * - Removes ```json ... ``` markdown code fences
+ * - Extracts the outermost JSON array `[...]` or object `{...}` if wrapped in conversational text
+ */
+export function cleanOpenSourceJsonText(rawText: string): string {
+  let text = String(rawText || '');
+  // Strip closed <think>...</think> blocks
+  text = text.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '');
+  // Handle rare case where opening <think> tag was emitted without closing tag before fenced JSON
+  if (/<think\b[^>]*>/i.test(text) && !/<\/think>/i.test(text)) {
+    const fenceIdx = text.search(/```(?:json)?\s*[\[{]/i);
+    if (fenceIdx >= 0) {
+      text = text.slice(fenceIdx);
+    } else {
+      text = text.replace(/<think\b[^>]*>/gi, '');
+    }
+  }
+  text = text.trim();
+
+  // Extract content inside ```json ... ``` or ``` ... ``` fence if present
+  const fencedMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fencedMatch && fencedMatch[1].trim()) {
+    text = fencedMatch[1].trim();
+  } else {
+    text = text
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+  }
+
+  // If already valid JSON, return directly
+  if (text.startsWith('[') || text.startsWith('{')) {
+    try {
+      JSON.parse(text);
+      return text;
+    } catch {
+      // fall through to balanced extraction
+    }
+  }
+
+  // Extract outermost JSON array or object from surrounding prose
+  const firstArr = text.indexOf('[');
+  const firstObj = text.indexOf('{');
+  const candidates: Array<{ start: number; open: string; close: string }> = [];
+  if (firstArr >= 0) candidates.push({ start: firstArr, open: '[', close: ']' });
+  if (firstObj >= 0) candidates.push({ start: firstObj, open: '{', close: '}' });
+  candidates.sort((a, b) => a.start - b.start);
+
+  for (const cand of candidates) {
+    const lastClose = text.lastIndexOf(cand.close);
+    if (lastClose > cand.start) {
+      const slice = text.slice(cand.start, lastClose + 1).trim();
+      try {
+        JSON.parse(slice);
+        return slice;
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+
+  return text || '[]';
+}
+
+/**
+ * Parses an LLM JSON response that is expected to be an array.
+ * Handles `<think>...</think>`, markdown fences, AND wrapper objects like `{"scenes":[...]}` or `{"items":[...]}`
+ * that OpenAI-compatible JSON-object mode models sometimes return.
+ */
+export function parseJsonArrayFromLlmResponse<T = Record<string, unknown>>(rawText: string): T[] {
+  const cleaned = cleanOpenSourceJsonText(rawText || '[]');
+  const parsed: unknown = JSON.parse(cleaned);
+  if (Array.isArray(parsed)) {
+    return parsed as T[];
+  }
+  if (parsed && typeof parsed === 'object') {
+    const rec = parsed as Record<string, unknown>;
+    for (const key of ['scenes', 'items', 'alignments', 'chapters', 'entries', 'results', 'data']) {
+      if (Array.isArray(rec[key])) {
+        return rec[key] as T[];
+      }
+    }
+    for (const val of Object.values(rec)) {
+      if (Array.isArray(val)) {
+        return val as T[];
+      }
+    }
+  }
+  return [];
+}
+
+function flattenGeminiContentsToText(
+  contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents']
+): string {
+  if (typeof contents === 'string') return contents;
+  if (Array.isArray(contents)) {
+    return contents
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          if ('text' in part && typeof (part as { text?: unknown }).text === 'string') {
+            return (part as { text: string }).text;
+          }
+          if ('parts' in part && Array.isArray((part as { parts?: unknown[] }).parts)) {
+            return ((part as { parts: Array<{ text?: string }> }).parts)
+              .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+              .join('\n');
+          }
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n\n');
+  }
+  if (contents && typeof contents === 'object') {
+    if ('text' in contents && typeof (contents as { text?: unknown }).text === 'string') {
+      return (contents as { text: string }).text;
+    }
+    if ('parts' in contents && Array.isArray((contents as { parts?: unknown[] }).parts)) {
+      return ((contents as { parts: Array<{ text?: string }> }).parts)
+        .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+        .join('\n');
+    }
+  }
+  return String(contents ?? '');
+}
+
+function flattenSystemInstructionToText(
+  sys: Parameters<GoogleGenAI['models']['generateContent']>[0]['config'] extends {
+    systemInstruction?: infer S;
+  }
+    ? S
+    : unknown
+): string {
+  if (!sys) return '';
+  if (typeof sys === 'string') return sys;
+  return flattenGeminiContentsToText(
+    sys as Parameters<GoogleGenAI['models']['generateContent']>[0]['contents']
+  );
+}
+
+async function readStreamedChatResponse(
+  res: globalThis.Response,
+  protocol: 'ollama_ndjson' | 'openai_sse',
+  cleanModel: string
+): Promise<string> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const isHtml = ct.includes('text/html');
+  if (isHtml) {
+    const snippet = (await res.text()).slice(0, 160);
+    throw new Error(
+      `Colab / Özel LLM sunucusu HTML yanıtı döndürdü (tünel kapalı/zaman aşımı olabilir): ${snippet}`
+    );
+  }
+
+  const contentParts: string[] = [];
+  let totalChars = 0;
+  let nextLogAt = 2000;
+
+  const pushChunkText = (piece: string) => {
+    if (!piece) return;
+    contentParts.push(piece);
+    totalChars += piece.length;
+    while (totalChars >= nextLogAt) {
+      console.log(`[colab-stream] ${cleanModel} · ${totalChars} karakter alındı...`);
+      nextLogAt += 2000;
+    }
+  };
+
+  const processLine = (rawLine: string) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+
+    if (protocol === 'openai_sse') {
+      if (trimmed === 'data: [DONE]' || trimmed === '[DONE]') return;
+      if (trimmed.startsWith(':')) return; // SSE comment / keepalive
+      const jsonStr = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
+      if (!jsonStr || jsonStr === '[DONE]') return;
+      let chunk: {
+        error?: { message?: string } | string;
+        choices?: Array<{
+          delta?: { content?: string | null };
+          message?: { content?: string | null };
+          text?: string | null;
+        }>;
+      };
+      try {
+        chunk = JSON.parse(jsonStr);
+      } catch {
+        return;
+      }
+      if (chunk.error) {
+        const msg =
+          typeof chunk.error === 'string' ? chunk.error : chunk.error.message || 'Stream hatası';
+        throw new Error(`Colab / Özel LLM akış hatası (${cleanModel}): ${msg}`);
+      }
+      const deltaText =
+        chunk.choices?.[0]?.delta?.content ??
+        chunk.choices?.[0]?.message?.content ??
+        chunk.choices?.[0]?.text ??
+        '';
+      if (typeof deltaText === 'string' && deltaText.length > 0) {
+        pushChunkText(deltaText);
+      }
+      return;
+    }
+
+    // Ollama NDJSON line
+    let obj: {
+      error?: string;
+      message?: { content?: string | null };
+      response?: string | null;
+      choices?: Array<{ message?: { content?: string | null }; text?: string | null }>;
+    };
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (obj.error) {
+      throw new Error(`Ollama akış hatası (${cleanModel}): ${obj.error}`);
+    }
+    const piece =
+      obj.message?.content ??
+      obj.response ??
+      obj.choices?.[0]?.message?.content ??
+      obj.choices?.[0]?.text ??
+      '';
+    if (typeof piece === 'string' && piece.length > 0) {
+      pushChunkText(piece);
+    }
+  };
+
+  // Fallback if response has no readable stream body
+  if (!res.body) {
+    const fullText = await res.text();
+    for (const line of fullText.split(/\r?\n/)) {
+      processLine(line);
+    }
+    return contentParts.join('').trim();
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx = buffer.indexOf('\n');
+      while (nlIdx >= 0) {
+        const line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        processLine(line);
+        nlIdx = buffer.indexOf('\n');
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  return contentParts.join('').trim();
+}
+
+/**
+ * Calls any Colab / Ollama / vLLM / OpenAI-compatible server using mandatory streaming (`stream: true`)
+ * to prevent Cloudflare Quick Tunnel 100s HTTP 524 timeouts, and disables thinking mode for 3–5x faster
+ * structured JSON generation:
+ * 1) Tries Ollama native `{base}/api/chat` NDJSON stream with `think: false`, `stream: true`,
+ *    `options: { temperature, num_predict }` (falls back to OpenAI on 404/405).
+ * 2) Falls back to standard OpenAI `{base}/v1/chat/completions` SSE `stream: true` with
+ *    `reasoning_effort: "none"` + `chat_template_kwargs: { enable_thinking: false }`,
+ *    retrying once with pure OpenAI `stream: true` if server returns HTTP 400/422.
+ */
+export async function callOpenAiCompatibleChat(params: {
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  systemInstruction?: string;
+  userPrompt: string;
+  imagesBase64?: string[];
+  expectJson?: boolean;
+  expectJsonArray?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  label?: string;
+}): Promise<{ text: string; rawText: string; modelUsed: string }> {
+  const {
+    baseUrl,
+    model,
+    apiKey = '',
+    systemInstruction = '',
+    userPrompt,
+    imagesBase64 = [],
+    expectJson = false,
+    expectJsonArray = false,
+    temperature = 0.25,
+    maxTokens = CUSTOM_LLM_MAX_TOKENS,
+    timeoutMs = CUSTOM_LLM_TIMEOUT_MS,
+    label = 'custom-llm',
+  } = params;
+
+  const normalizedRoot = normalizeOpenAiBaseUrl(baseUrl);
+  if (!normalizedRoot) {
+    throw new Error('Özel LLM sunucu adresi (URL) boş. Ayarlar > API & Modeller bölümünden girin.');
+  }
+  const cleanModel = String(model || '').trim();
+  if (!cleanModel) {
+    throw new Error('Özel LLM model adı boş. Ayarlar > API & Modeller bölümünden model seçin.');
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+
+  const jsonReinforcement = expectJson
+    ? expectJsonArray
+      ? '\n\nZORUNLU ÇIKTI FORMATI: Yanıtın SADECE geçerli bir JSON dizisi ([...]) veya {"items":[...]} nesnesi olsun. Açıklama, markdown veya <think> metni ekleme.'
+      : '\n\nZORUNLU ÇIKTI FORMATI: Yanıtın SADECE geçerli saf JSON olsun. Açıklama, markdown veya <think> metni ekleme.'
+    : '';
+
+  const cleanImages = Array.isArray(imagesBase64)
+    ? imagesBase64.map((b) => String(b || '').trim()).filter(Boolean)
+    : [];
+
+  const ollamaMessages: Array<Record<string, unknown>> = [];
+  const openAiMessages: Array<Record<string, unknown>> = [];
+  if (systemInstruction.trim() || jsonReinforcement) {
+    const sysContent = `${systemInstruction.trim()}${jsonReinforcement}`.trim();
+    ollamaMessages.push({ role: 'system', content: sysContent });
+    openAiMessages.push({ role: 'system', content: sysContent });
+  }
+  if (cleanImages.length > 0) {
+    ollamaMessages.push({ role: 'user', content: userPrompt, images: cleanImages });
+    openAiMessages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: userPrompt },
+        ...cleanImages.map((b64) => ({
+          type: 'image_url',
+          image_url: { url: `data:image/jpeg;base64,${b64}` },
+        })),
+      ],
+    });
+  } else {
+    ollamaMessages.push({ role: 'user', content: userPrompt });
+    openAiMessages.push({ role: 'user', content: userPrompt });
+  }
+
+  const effectiveTemp = expectJson ? Math.min(temperature, 0.25) : temperature;
+  const effectiveMaxTokens = Math.max(32, maxTokens);
+
+  const extractHttpErrorDetail = async (r: globalThis.Response): Promise<string> => {
+    const raw = await r.text().catch(() => '');
+    let detail = raw.slice(0, 260);
+    try {
+      const errJson = JSON.parse(raw) as { error?: { message?: string } | string };
+      if (typeof errJson?.error === 'string') detail = errJson.error;
+      else if (typeof errJson?.error?.message === 'string') detail = errJson.error.message;
+    } catch {
+      // keep raw snippet
+    }
+    return detail;
+  };
+
+  let rawContent = '';
+  let usedOllamaNative = false;
+
+  // Stage 1: Try Ollama native `/api/chat` NDJSON stream with `think: false` (fastest & avoids Cloudflare 524)
+  const ollamaChatUrl = `${normalizedRoot}/api/chat`;
+  const sendOllamaChat = async (includeThinkFalse: boolean): Promise<globalThis.Response> => {
+    const payload: Record<string, unknown> = {
+      model: cleanModel,
+      messages: ollamaMessages,
+      stream: true,
+      options: {
+        temperature: effectiveTemp,
+        num_predict: effectiveMaxTokens,
+      },
+    };
+    if (includeThinkFalse) {
+      payload.think = false;
+    }
+    return fetch(ollamaChatUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  let fallbackToOpenAi = false;
+  try {
+    let ollamaRes = await sendOllamaChat(true);
+    if (ollamaRes.status === 400 || ollamaRes.status === 422) {
+      // Older Ollama versions might reject `think: false`; retry `/api/chat` once without `think`
+      await ollamaRes.text().catch(() => '');
+      console.warn(
+        `[${label}] Ollama /api/chat think=false için HTTP ${ollamaRes.status} döndürdü; think alanı olmadan akış deneniyor...`
+      );
+      ollamaRes = await sendOllamaChat(false);
+    }
+
+    if (ollamaRes.status === 404 || ollamaRes.status === 405) {
+      // Non-Ollama OpenAI server (vLLM, LM Studio, etc.) -> fall back cleanly to /v1/chat/completions
+      await ollamaRes.text().catch(() => '');
+      fallbackToOpenAi = true;
+    } else if (!ollamaRes.ok) {
+      const ct = (ollamaRes.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html') && ollamaRes.status < 500) {
+        await ollamaRes.text().catch(() => '');
+        fallbackToOpenAi = true;
+      } else {
+        const detail = await extractHttpErrorDetail(ollamaRes);
+        const err = new Error(
+          `Colab / Ollama hatası (HTTP ${ollamaRes.status} · ${cleanModel}): ${detail}`
+        ) as Error & { status?: number };
+        err.status = ollamaRes.status;
+        throw err;
+      }
+    } else {
+      rawContent = await readStreamedChatResponse(ollamaRes, 'ollama_ndjson', cleanModel);
+      usedOllamaNative = true;
+    }
+  } catch (ollamaErr) {
+    if (
+      ollamaErr instanceof Error &&
+      /^Colab \/ Ollama hatası|^Ollama akış hatası/.test(ollamaErr.message)
+    ) {
+      throw ollamaErr;
+    }
+    const msg = ollamaErr instanceof Error ? ollamaErr.message : String(ollamaErr);
+    throw new Error(`Colab / Özel LLM sunucusuna ulaşılamadı (${normalizedRoot}): ${msg}`);
+  }
+
+  // Stage 2: Standard OpenAI `/v1/chat/completions` SSE `stream: true` fallback (vLLM / LM Studio / OpenAI proxies)
+  if (!usedOllamaNative && fallbackToOpenAi) {
+    const chatUrl = `${normalizedRoot}/v1/chat/completions`;
+    const tryJsonObjectFormat = expectJson && !expectJsonArray;
+
+    const sendOpenAiStream = async (includeExtras: boolean): Promise<globalThis.Response> => {
+      const bodyPayload: Record<string, unknown> = {
+        model: cleanModel,
+        messages: openAiMessages,
+        temperature: effectiveTemp,
+        max_tokens: effectiveMaxTokens,
+        stream: true,
+      };
+      if (includeExtras) {
+        bodyPayload.reasoning_effort = 'none';
+        bodyPayload.chat_template_kwargs = { enable_thinking: false };
+        if (tryJsonObjectFormat) {
+          bodyPayload.response_format = { type: 'json_object' };
+        }
+      }
+      return fetch(chatUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyPayload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    };
+
+    let res: globalThis.Response;
+    try {
+      res = await sendOpenAiStream(true);
+      if (res.status === 400 || res.status === 422) {
+        await res.text().catch(() => '');
+        console.warn(
+          `[${label}] Özel LLM /v1/chat/completions ekstra alanlar için HTTP ${res.status} döndürdü; saf OpenAI stream=true ile tekrar deneniyor...`
+        );
+        res = await sendOpenAiStream(false);
+      }
+    } catch (netErr) {
+      const msg = netErr instanceof Error ? netErr.message : String(netErr);
+      throw new Error(`Colab / Özel LLM sunucusuna ulaşılamadı (${normalizedRoot}): ${msg}`);
+    }
+
+    if (!res.ok) {
+      const detail = await extractHttpErrorDetail(res);
+      const err = new Error(
+        `Colab / Özel LLM hatası (HTTP ${res.status} · ${cleanModel}): ${detail}`
+      ) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+
+    rawContent = await readStreamedChatResponse(res, 'openai_sse', cleanModel);
+  }
+
+  if (!rawContent) {
+    throw new Error(`Colab / Özel LLM (${cleanModel}) boş yanıt döndürdü.`);
+  }
+
+  const cleanedText = expectJson
+    ? cleanOpenSourceJsonText(rawContent)
+    : rawContent.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '').trim();
+
+  return {
+    text: cleanedText,
+    rawText: rawContent,
+    modelUsed: `Colab · ${cleanModel}`,
+  };
+}
+
 interface GeminiFailoverCallParams {
   keyPool: string[];
   requestedModel?: string;
@@ -1785,6 +2755,7 @@ interface GeminiFailoverCallParams {
   label?: string;
   retryWaitRangeMs?: [number, number];
   prioritizeFirstKey?: boolean;
+  llmConfig?: ResolvedLlmRequestConfig;
 }
 
 const GEMINI_KEY_COOLDOWN_MS = 60_000; // 60s temporary cooldown when a key hits 429
@@ -1871,7 +2842,7 @@ export function buildRoundRobinKeyOrder(
  * - If all keys remain overloaded/rate-limited on the current model, automatically falls back
  *   through the model chain: `gemini-4-hydrogen` -> `gemini-3.1-flash-lite` -> `gemini-3.8-flash`.
  */
-async function generateContentWithKeyAndModelFailover(
+export async function generateContentWithKeyAndModelFailover(
   params: GeminiFailoverCallParams
 ): Promise<{
   response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
@@ -1887,11 +2858,110 @@ async function generateContentWithKeyAndModelFailover(
     label = 'gemini',
     retryWaitRangeMs = [2500, 5000],
     prioritizeFirstKey = false,
+    llmConfig,
   } = params;
 
+  const extractInlineImagesFromContents = (rawContents: unknown): string[] => {
+    const out: string[] = [];
+    const visit = (node: unknown) => {
+      if (!node) return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item);
+        return;
+      }
+      if (typeof node === 'object') {
+        const obj = node as Record<string, unknown>;
+        if (obj.inlineData && typeof obj.inlineData === 'object') {
+          const inline = obj.inlineData as Record<string, unknown>;
+          const mime = String(inline.mimeType || '').toLowerCase();
+          const data = String(inline.data || '').trim();
+          if (data && mime.startsWith('image/')) {
+            out.push(data);
+          }
+        }
+        if (Array.isArray(obj.parts)) {
+          visit(obj.parts);
+        }
+      }
+    };
+    visit(rawContents);
+    return out;
+  };
+
+  const tryInvokeCustomOpenAi = async () => {
+    const expectJson = config?.responseMimeType === 'application/json';
+    const schemaType = (config?.responseSchema as { type?: unknown } | undefined)?.type;
+    const expectJsonArray = expectJson && schemaType === Type.ARRAY;
+    const sysText = flattenSystemInstructionToText(config?.systemInstruction);
+    const userText = flattenGeminiContentsToText(contents);
+    const imagesBase64 = extractInlineImagesFromContents(contents);
+
+    const customRes = await callOpenAiCompatibleChat({
+      baseUrl: llmConfig!.customBaseUrl,
+      model: llmConfig!.customModel,
+      apiKey: llmConfig!.customApiKey,
+      systemInstruction: sysText,
+      userPrompt: userText,
+      ...(imagesBase64.length > 0 ? { imagesBase64 } : {}),
+      expectJson,
+      expectJsonArray,
+      temperature: expectJson ? 0.3 : 0.4,
+      maxTokens: CUSTOM_LLM_MAX_TOKENS,
+      timeoutMs: CUSTOM_LLM_TIMEOUT_MS,
+      label,
+    });
+    return {
+      response: {
+        text: customRes.text,
+      } as Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>,
+      modelUsed: customRes.modelUsed,
+      keyIndexUsed: -1,
+      attempts: 1,
+    };
+  };
+
+  // Central LLM Router: support Colab / Ollama / vLLM (OpenAI-compatible) directly or with Gemini fallback
+  if (
+    llmConfig &&
+    (llmConfig.provider === 'custom_openai' ||
+      llmConfig.provider === 'custom_with_gemini_fallback')
+  ) {
+    const customReady = hasCustomLlmConfigured(llmConfig);
+    if (!customReady) {
+      if (llmConfig.provider === 'custom_openai') {
+        throw new Error(
+          'Colab / Özel LLM seçili ancak Sunucu URL veya Model Adı eksik. Ayarlar > API & Modeller bölümünden doldurun.'
+        );
+      }
+    } else {
+      try {
+        return await tryInvokeCustomOpenAi();
+      } catch (customErr) {
+        if (llmConfig.provider === 'custom_openai') {
+          throw customErr;
+        }
+        const fallbackGeminiModel =
+          buildGeminiModelFailoverChain(requestedModel)[0] || 'gemini-4-hydrogen';
+        console.log(
+          `[LLM] Colab (${llmConfig.customModel}) erişilemedi → yedek model (${fallbackGeminiModel}) deneniyor...`
+        );
+      }
+    }
+  }
+
+  const useGeminiThenCustomFallback = Boolean(
+    llmConfig &&
+      llmConfig.provider === 'gemini_with_custom_fallback' &&
+      hasCustomLlmConfigured(llmConfig)
+  );
+  let customFallbackAlreadyTried = false;
+
   if (!Array.isArray(keyPool) || keyPool.length === 0) {
+    if (useGeminiThenCustomFallback) {
+      return await tryInvokeCustomOpenAi();
+    }
     throw new Error(
-      'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, GEMINI_API_KEY tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.'
+      'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, GEMINI_API_KEY tanımlayın, media-library/api_keys.txt dosyasına aktif anahtar ekleyin veya Colab / Özel Sunucu seçin.'
     );
   }
 
@@ -1907,10 +2977,18 @@ async function generateContentWithKeyAndModelFailover(
     const orderedKeys = buildRoundRobinKeyOrder(keyPool, prioritizeFirstKey);
     // Prefer only ready keys when at least one ready key exists; otherwise try up to 2 cooling keys
     const readyKeys = orderedKeys.filter((k) => !k.onCooldown && !invalidKeyIndices.has(k.origIdx));
-    const keysToTry =
+    const baseKeysToTry =
       readyKeys.length > 0
         ? readyKeys
         : orderedKeys.filter((k) => !invalidKeyIndices.has(k.origIdx)).slice(0, Math.min(2, orderedKeys.length));
+    // In `gemini_with_custom_fallback` mode on primary Hydrogen (mIdx === 0), try at most 2 keys
+    // before jumping directly to Colab GPU instead of waiting across all keys or dropping to flash-lite.
+    const keysToTry =
+      useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried
+        ? baseKeysToTry.slice(0, Math.min(2, baseKeysToTry.length))
+        : baseKeysToTry;
+
+    let primaryRetryableFailures = 0;
 
     for (let kStep = 0; kStep < keysToTry.length; kStep++) {
       const entry = keysToTry[kStep];
@@ -1966,17 +3044,46 @@ async function generateContentWithKeyAndModelFailover(
           parsed.upstreamStatus === 502 ||
           parsed.upstreamStatus === 504 ||
           parsed.code === 'UNAVAILABLE';
+        const isNetworkError =
+          /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|socket|timeout|network/i.test(
+            rawErrMsg
+          );
 
-        if (!isRateLimit429 && !isTransientBusy) {
+        if (!isRateLimit429 && !isTransientBusy && !(useGeminiThenCustomFallback && isNetworkError)) {
           throw err;
+        }
+
+        if (isRateLimit429) {
+          markGeminiKeyCooldown(apiKey, GEMINI_KEY_COOLDOWN_MS);
+          geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
+        }
+
+        if (useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried) {
+          primaryRetryableFailures += 1;
+          const hasAnotherKeyTry = kStep + 1 < keysToTry.length;
+          if (primaryRetryableFailures >= 2 || !hasAnotherKeyTry) {
+            const reasonParts = [
+              parsed.upstreamStatus ? String(parsed.upstreamStatus) : 'ağ hatası',
+              parsed.code || '',
+            ].filter(Boolean);
+            console.log(
+              `[LLM] ${currentModel} erişilemedi (${reasonParts.join(' ')}) → Colab (${llmConfig!.customModel}) bağlanıyor...`
+            );
+            break;
+          }
+          console.log(
+            `[LLM] ${currentModel} anahtar #${keyIdx + 1} erişilemedi (${parsed.upstreamStatus || 'ağ'}) → 2. anahtar deneniyor...`
+          );
+          if (!isRateLimit429) {
+            await sleepMs(Math.min(1200, minWaitMs));
+          }
+          continue;
         }
 
         const hasAnotherKeyTry = kStep + 1 < keysToTry.length;
         const hasAnotherModel = mIdx + 1 < modelChain.length;
 
         if (isRateLimit429) {
-          markGeminiKeyCooldown(apiKey, GEMINI_KEY_COOLDOWN_MS);
-          geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
           if (hasAnotherKeyTry) {
             console.warn(
               `[${label}] ${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} 429 (60 sn soğumaya alındı) — beklemeden sıradaki uygun anahtara geçiliyor.`
@@ -2014,6 +3121,24 @@ async function generateContentWithKeyAndModelFailover(
           );
           await sleepMs(minWaitMs);
         }
+      }
+    }
+
+    // After primary Hydrogen fails in `gemini_with_custom_fallback` mode, jump DIRECTLY to Colab!
+    // Only if Colab is also unreachable/offline do we fall through to mIdx=1 (gemini-3.1-flash-lite) as last safety net.
+    if (useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried) {
+      customFallbackAlreadyTried = true;
+      try {
+        const colabRes = await tryInvokeCustomOpenAi();
+        return {
+          ...colabRes,
+          attempts: attempts + 1,
+        };
+      } catch {
+        const nextFallbackModel = modelChain[1] || 'gemini-3.1-flash-lite';
+        console.log(
+          `[LLM] Colab (${llmConfig!.customModel}) erişilemedi → yedek model (${nextFallbackModel}) deneniyor...`
+        );
       }
     }
 
@@ -2497,10 +3622,21 @@ const SUBSCENE_STOPWORDS_TR = new Set([
 /**
  * Threshold above which a single scene is treated as a "mega-scene" that Gemini
  * skipped/collapsed and MUST be automatically re-planned into distinct sub-scenes.
+ * Matches `> Math.max(maxVisualDuration * 1.8, 35)`.
  */
 export function getMegaSceneThresholdSec(maxSceneSec: number): number {
   const safeMax = Math.max(8, Number(maxSceneSec) || 25);
-  return Number(Math.max(45, safeMax * 2.5).toFixed(2));
+  return Number(Math.max(35, safeMax * 1.8).toFixed(2));
+}
+
+/**
+ * Threshold above which the 0-AI Sync Auditor flags ANY scene (regardless of media type)
+ * as a critical Giant Scene (`severity: 'error'`).
+ * Matches `> Math.max(maxVisualDuration * 1.75, 35)`.
+ */
+export function getSyncAuditorGiantThresholdSec(maxSceneSec: number): number {
+  const safeMax = Math.max(8, Number(maxSceneSec) || 25);
+  return Number(Math.max(35, safeMax * 1.75).toFixed(2));
 }
 
 /**
@@ -2779,7 +3915,11 @@ export type MotionTemplateServer =
   | 'data_chart'
   | 'timeline_bar'
   | 'route_map'
-  | 'cinematic_scene';
+  | 'cinematic_scene'
+  | 'annotated_photo'
+  | 'parallax_stage'
+  | 'split_compare'
+  | 'custom_html';
 
 export type CinematicSceneThemeServer =
   | 'eden_paradise'
@@ -2790,6 +3930,9 @@ export type CinematicSceneThemeServer =
 
 export interface NormalizedMotionSpecServer {
   template: MotionTemplateServer;
+  customHtmlPath?: string;
+  inlineHtml?: string;
+  renderedPath?: string;
   data: Record<string, unknown>;
 }
 
@@ -3146,6 +4289,10 @@ function defaultFallbackMotionSpec(
     'timeline_bar',
     'route_map',
     'cinematic_scene',
+    'annotated_photo',
+    'parallax_stage',
+    'split_compare',
+    'custom_html',
   ]);
   const rawTemplate = String(rawSpec?.template || '').trim() as MotionTemplateServer;
   if (validTemplates.has(rawTemplate) && rawSpec?.data && typeof rawSpec.data === 'object') {
@@ -3233,7 +4380,7 @@ export function computeTargetMediaCounts(
   let rIdx = 0;
   while (leftover > 0 && remainders.length > 0) {
     const pick = remainders[rIdx % remainders.length];
-    if (pick.weight > 0 || !allowStatic) {
+    if (pick.weight > 0) {
       result[pick.type] += 1;
       leftover -= 1;
     }
@@ -3277,10 +4424,56 @@ export function pickBestDynamicTypeByDeficit(
   return bestType;
 }
 
+export const AI_VIDEO_DURATION_COMPAT_MAX_SEC = 11.5;
+
+function pickBestDynamicTypeByDeficitForDuration(
+  countsByType: Record<SceneMediaTypeServer, number>,
+  targetCounts: Record<SceneMediaTypeServer, number>,
+  ratios: Record<SceneMediaTypeServer, number>,
+  rotCounter: { value: number },
+  durationSec: number
+): SceneMediaTypeServer {
+  const allowAiVideo =
+    (ratios.ai_video ?? 0) > 0 && durationSec <= AI_VIDEO_DURATION_COMPAT_MAX_SEC + 1e-6;
+  const baseDynamics: readonly SceneMediaTypeServer[] = allowAiVideo
+    ? DYNAMIC_SCENE_MEDIA_TYPES_SERVER
+    : (['stock_video', 'motion_graphic'] as const);
+  const positiveDynamics = baseDynamics.filter((dt) => (ratios[dt] ?? 0) > 0);
+  const eligibleDynamics: readonly SceneMediaTypeServer[] =
+    positiveDynamics.length > 0
+      ? positiveDynamics
+      : (['stock_video', 'motion_graphic'] as const);
+
+  let bestType: SceneMediaTypeServer = eligibleDynamics[0];
+  let bestScore = -Infinity;
+
+  for (const dt of eligibleDynamics) {
+    const deficit = targetCounts[dt] - countsByType[dt];
+    const ratioWeight = (ratios[dt] || 0) / 100;
+    const score = deficit * 10 + ratioWeight;
+    if (score > bestScore + 1e-9) {
+      bestScore = score;
+      bestType = dt;
+    }
+  }
+
+  if (bestScore <= 0) {
+    const weighted = eligibleDynamics.filter((dt) => (ratios[dt] || 0) > 0);
+    const pool = weighted.length > 0 ? weighted : eligibleDynamics;
+    const pick = pool[rotCounter.value % pool.length];
+    rotCounter.value += 1;
+    return pick;
+  }
+
+  return bestType;
+}
+
 /**
- * Pass 3 — Deterministic 5-Type Media Ratio Rebalancer.
- * Reassigns surplus media types (e.g. 80-90% `motion_graphic` drift) to under-represented types
- * (`stock_video`, `ai_video`, `ai_image`, `stock_image`) while strictly preserving:
+ * Pass 3 — Deterministic 5-Type Media Ratio Rebalancer (Duration-Compatible, Zero Clone-Split).
+ * Reassigns surplus media types to under-represented types while strictly preserving:
+ * - Duration compatibility: NEVER assigns `ai_video` to scenes > 11.5s, and NEVER assigns static
+ *   (`ai_image` / `stock_image`) to scenes > 18.5s (swapping with shorter scenes when possible to
+ *   preserve target quotas without ever splitting healthy scenes into clones!)
  * - Hook dynamic window (`startSec < hookDynamicWindowSec` is NEVER static)
  * - `maxConsecutiveStatic` streak rule
  * - Required per-type metadata (`stockQueries`, `cameraMotion`, `motionSpec`, `imagePrompt`)
@@ -3303,6 +4496,8 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
   const enforceHookDynamicWindow = studioFlow?.enforceHookDynamicWindow !== false;
   const hookDynamicWindowSec = Math.max(0, Number(studioFlow?.hookDynamicWindowSec ?? 120));
   const maxStaticImageSec = Math.max(0, Number(studioFlow?.maxStaticImageSec ?? 18));
+  const staticCompatMaxSec =
+    maxStaticImageSec > 0 ? Math.min(18.5, maxStaticImageSec + 0.5) : 18.5;
   const maxConsecutiveStatic = Math.max(0, Math.round(Number(studioFlow?.maxConsecutiveStatic ?? 1)));
   const prevStaticCount = Math.max(0, Math.floor(Number(options?.previousConsecutiveStaticCount ?? 0)));
 
@@ -3332,6 +4527,13 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
   const targetCounts = computeTargetMediaCounts(n, ratios, maxConsecutiveStatic > 0);
   const rotCounter = { value: 0 };
 
+  const allowAiVideoByRatio = ratios.ai_video > 0;
+  const canBeAiVideoByDuration = (idx: number): boolean =>
+    allowAiVideoByRatio && out[idx].durationSec <= AI_VIDEO_DURATION_COMPAT_MAX_SEC + 1e-6;
+
+  const canBeStaticByDuration = (idx: number): boolean =>
+    out[idx].durationSec <= staticCompatMaxSec + 1e-6;
+
   const assignMediaType = (idx: number, targetType: SceneMediaTypeServer) => {
     const sc = out[idx];
     const oldType = (sc.mediaType || 'ai_image') as SceneMediaTypeServer;
@@ -3356,8 +4558,18 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       sc.imagePrompt = sanitizeAiVideoPromptFn(sc.imagePrompt, sc.title, transcript, era);
     } else if (targetType === 'motion_graphic') {
       delete sc.cameraMotion;
-      delete sc.stockQueries;
       sc.motionSpec = sanitizeMotionSpecFn(sc.motionSpec, sc.title, transcript, era);
+      const mtpl = sc.motionSpec?.template;
+      const keepsImageQueries =
+        mtpl === 'annotated_photo' ||
+        mtpl === 'parallax_stage' ||
+        mtpl === 'split_compare' ||
+        mtpl === 'custom_html';
+      if (keepsImageQueries) {
+        sc.stockQueries = sanitizeStockQueriesFn(sc.stockQueries, sc.title, era);
+      } else {
+        delete sc.stockQueries;
+      }
     } else if (targetType === 'stock_image') {
       delete sc.motionSpec;
       sc.stockQueries = sanitizeStockQueriesFn(sc.stockQueries, sc.title, era);
@@ -3375,37 +4587,13 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     }
   };
 
-  // Safety guard: ensure hook window & consecutive static rules hold even when called standalone
-  if (enforceHookDynamicWindow && hookDynamicWindowSec > 0) {
-    for (let i = 0; i < n; i++) {
-      if (out[i].startSec < hookDynamicWindowSec && isStaticMediaTypeServer(out[i].mediaType)) {
-        const dt = pickBestDynamicTypeByDeficit(countsByType, targetCounts, ratios, rotCounter);
-        assignMediaType(i, dt);
-      }
-    }
-  }
-
-  let runningStatic = prevStaticCount;
-  for (let i = 0; i < n; i++) {
-    if (isStaticMediaTypeServer(out[i].mediaType)) {
-      runningStatic += 1;
-      if (runningStatic > maxConsecutiveStatic) {
-        const dt = pickBestDynamicTypeByDeficit(countsByType, targetCounts, ratios, rotCounter);
-        assignMediaType(i, dt);
-        runningStatic = 0;
-      }
-    } else {
-      runningStatic = 0;
-    }
-  }
-
   const canBeStaticAt = (idx: number, enforceMaxDur: boolean): boolean => {
     if (maxConsecutiveStatic <= 0) return false;
     const sc = out[idx];
     if (enforceHookDynamicWindow && hookDynamicWindowSec > 0 && sc.startSec < hookDynamicWindowSec) {
       return false;
     }
-    if (enforceMaxDur && maxStaticImageSec > 0 && sc.durationSec > maxStaticImageSec + 0.05) {
+    if (enforceMaxDur && !canBeStaticByDuration(idx)) {
       return false;
     }
 
@@ -3433,6 +4621,137 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     return leftRun + 1 + rightRun <= maxConsecutiveStatic;
   };
 
+  const pickLongSafeDynamic = (idx: number): SceneMediaTypeServer =>
+    pickBestDynamicTypeByDeficitForDuration(
+      countsByType,
+      targetCounts,
+      ratios,
+      rotCounter,
+      Math.max(out[idx].durationSec, AI_VIDEO_DURATION_COMPAT_MAX_SEC + 1)
+    );
+
+  // Pre-Pass 0: Strict Zero-Ratio Guard for `ai_video` (when ai_video = 0%, NEVER leave any scene as ai_video).
+  if (!allowAiVideoByRatio) {
+    for (let i = 0; i < n; i++) {
+      if (out[i].mediaType === 'ai_video') {
+        assignMediaType(i, pickLongSafeDynamic(i));
+      }
+    }
+  }
+
+  // Pre-Pass 0a: Duration Compatibility Guard for `ai_video` (> 11.5s MUST NEVER remain ai_video).
+  // Try swapping with a <= 11.5s scene first to preserve `ai_video` quota without splitting!
+  for (let i = 0; i < n; i++) {
+    if (out[i].mediaType === 'ai_video' && !canBeAiVideoByDuration(i)) {
+      let swapIdx = -1;
+      let swapBestScore = -Infinity;
+      for (let j = 0; j < n; j++) {
+        if (j === i || out[j].mediaType === 'ai_video' || !canBeAiVideoByDuration(j)) continue;
+        const jType = out[j].mediaType as SceneMediaTypeServer;
+        // Can scene i legally adopt jType?
+        const iCanTakeJType =
+          jType === 'stock_video' ||
+          jType === 'motion_graphic' ||
+          (isStaticMediaTypeServer(jType) && canBeStaticAt(i, true));
+        if (!iCanTakeJType) continue;
+        let scScore = 0;
+        if (jType === 'stock_video' || jType === 'motion_graphic') scScore += 5;
+        if (countsByType[jType] > targetCounts[jType]) scScore += 4;
+        if (out[j].durationSec >= 5 && out[j].durationSec <= 10.5) scScore += 3;
+        if (scScore > swapBestScore) {
+          swapBestScore = scScore;
+          swapIdx = j;
+        }
+      }
+
+      if (swapIdx >= 0) {
+        const donorType = out[swapIdx].mediaType as SceneMediaTypeServer;
+        assignMediaType(swapIdx, 'ai_video');
+        assignMediaType(i, donorType);
+      } else {
+        // Reassign > 11.5s scene to stock_video / motion_graphic (or static if <= 18.5s & deficit)
+        let fallbackType: SceneMediaTypeServer = pickLongSafeDynamic(i);
+        if (canBeStaticAt(i, true)) {
+          const bestStaticDef = Math.max(
+            targetCounts.ai_image - countsByType.ai_image,
+            targetCounts.stock_image - countsByType.stock_image
+          );
+          const bestDynDef = Math.max(
+            targetCounts.stock_video - countsByType.stock_video,
+            targetCounts.motion_graphic - countsByType.motion_graphic
+          );
+          if (bestStaticDef > bestDynDef + 1) {
+            fallbackType =
+              targetCounts.ai_image - countsByType.ai_image >=
+              targetCounts.stock_image - countsByType.stock_image
+                ? 'ai_image'
+                : 'stock_image';
+          }
+        }
+        assignMediaType(i, fallbackType);
+      }
+    }
+  }
+
+  // Pre-Pass 0b: Duration Compatibility Guard for static images (> 18.5s MUST NEVER remain static).
+  // Try swapping with a <= 18.5s dynamic scene first to preserve static quota without splitting!
+  for (let i = 0; i < n; i++) {
+    if (isStaticMediaTypeServer(out[i].mediaType) && !canBeStaticByDuration(i)) {
+      const oldStaticType = out[i].mediaType as SceneMediaTypeServer;
+      // Temporarily vacate i so canBeStaticAt checks reflect accurate neighbor streaks
+      assignMediaType(i, pickLongSafeDynamic(i));
+
+      let swapIdx = -1;
+      for (let j = 0; j < n; j++) {
+        if (j === i || isStaticMediaTypeServer(out[j].mediaType)) continue;
+        if (out[j].mediaType === 'ai_video') continue; // keep short ai_video intact
+        if (canBeStaticAt(j, true)) {
+          swapIdx = j;
+          break;
+        }
+      }
+      if (swapIdx >= 0 && countsByType[oldStaticType] < targetCounts[oldStaticType]) {
+        assignMediaType(swapIdx, oldStaticType);
+      }
+    }
+  }
+
+  // Safety guard: ensure hook window & consecutive static rules hold even when called standalone
+  if (enforceHookDynamicWindow && hookDynamicWindowSec > 0) {
+    for (let i = 0; i < n; i++) {
+      if (out[i].startSec < hookDynamicWindowSec && isStaticMediaTypeServer(out[i].mediaType)) {
+        const dt = pickBestDynamicTypeByDeficitForDuration(
+          countsByType,
+          targetCounts,
+          ratios,
+          rotCounter,
+          out[i].durationSec
+        );
+        assignMediaType(i, dt);
+      }
+    }
+  }
+
+  let runningStatic = prevStaticCount;
+  for (let i = 0; i < n; i++) {
+    if (isStaticMediaTypeServer(out[i].mediaType)) {
+      runningStatic += 1;
+      if (runningStatic > maxConsecutiveStatic) {
+        const dt = pickBestDynamicTypeByDeficitForDuration(
+          countsByType,
+          targetCounts,
+          ratios,
+          rotCounter,
+          out[i].durationSec
+        );
+        assignMediaType(i, dt);
+        runningStatic = 0;
+      }
+    } else {
+      runningStatic = 0;
+    }
+  }
+
   const isRichMotionGraphic = (sc: T): boolean =>
     sc.mediaType === 'motion_graphic' &&
     Boolean(
@@ -3440,13 +4759,15 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
         (sc.motionSpec.template === 'data_chart' ||
           sc.motionSpec.template === 'route_map' ||
           sc.motionSpec.template === 'timeline_bar' ||
-          sc.motionSpec.template === 'cinematic_scene')
+          sc.motionSpec.template === 'cinematic_scene' ||
+          sc.motionSpec.template === 'annotated_photo' ||
+          sc.motionSpec.template === 'parallax_stage' ||
+          sc.motionSpec.template === 'split_compare' ||
+          sc.motionSpec.template === 'custom_html')
     );
 
-  // Phase A: Fill static deficits (`ai_image`, `stock_image`) first from surplus types
-  // because static scenes have stricter positional rules (hook window + maxConsecutiveStatic).
+  // Phase A: Fill static deficits (`ai_image`, `stock_image`) strictly on scenes <= staticCompatMaxSec (<= 18.5s)
   for (let guard = 0; guard < n * 2; guard++) {
-    // Pick static type with largest deficit
     let bestStaticDeficitType: SceneMediaTypeServer | null = null;
     let maxDef = 0;
     for (const st of STATIC_SCENE_MEDIA_TYPES_SERVER) {
@@ -3467,7 +4788,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     );
     if (surplusSet.size === 0) break;
 
-    const pickCandidate = (enforceMaxDur: boolean, allowDynamicSwap: boolean): number => {
+    const pickCandidate = (allowDynamicSwap: boolean): number => {
       const eligible: number[] = [];
       for (let i = 0; i < n; i++) {
         const curr = out[i].mediaType as SceneMediaTypeServer;
@@ -3476,13 +4797,12 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
         } else {
           if (!surplusSet.has(curr)) continue;
         }
-        if (!canBeStaticAt(i, enforceMaxDur)) continue;
+        // Strictly enforce duration <= 18.5s for static images (never create oversized static scenes!)
+        if (!canBeStaticAt(i, true)) continue;
         eligible.push(i);
       }
       if (eligible.length === 0) return -1;
 
-      // When remaining eligible slots are tight relative to remaining static deficit,
-      // prefer compact packing (distance-2 from existing static or boundary slots) so every slot fits.
       const tightPacking = eligible.length <= remainingStaticDeficit * 2 + 2;
       const targetPos = eligible[Math.min(eligible.length - 1, Math.floor(eligible.length / (remainingStaticDeficit + 1)))];
 
@@ -3495,12 +4815,10 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
         let score = surplusAmt > 0 ? surplusAmt * 10 : -5;
 
         if (tightPacking) {
-          // Prefer slots that minimize newly blocked eligible neighbors (optimal 1D packing)
           let blockedNeighbors = 0;
           if (i > 0 && eligible.includes(i - 1)) blockedNeighbors += 1;
           if (i + 1 < n && eligible.includes(i + 1)) blockedNeighbors += 1;
           score -= blockedNeighbors * 8;
-          // Prefer distance-2 packing next to an already-placed static scene
           const prev2Static = i >= 2 && isStaticMediaTypeServer(out[i - 2].mediaType);
           const next2Static = i + 2 < n && isStaticMediaTypeServer(out[i + 2].mediaType);
           if (prev2Static || next2Static) score += 6;
@@ -3508,15 +4826,14 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
           score -= Math.abs(i - targetPos) * 0.35;
         }
 
-        // Prefer keeping bespoke charts/maps/timelines intact when donating from motion_graphic
         if (isRichMotionGraphic(out[i])) score -= 2.5;
-        // Prefer shorter scenes for static images
+        // Prefer preserving <= 11.5s scenes for ai_video if ai_video still needs slots
+        if (canBeAiVideoByDuration(i) && countsByType.ai_video < targetCounts.ai_video) {
+          score -= 3.5;
+        }
         if (maxStaticImageSec > 0 && out[i].durationSec <= maxStaticImageSec + 0.05) {
           score += 5 - out[i].durationSec * 0.05;
-        } else {
-          score -= out[i].durationSec * 0.1;
         }
-        // Slight semantic bonus if stock_image candidate already has stockQueries
         if (
           bestStaticDeficitType === 'stock_image' &&
           Array.isArray(out[i].stockQueries) &&
@@ -3524,7 +4841,6 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
         ) {
           score += 2;
         }
-        // Avoid repeating same static type near previously placed static scenes
         const prev2 = i >= 2 ? out[i - 2].mediaType : undefined;
         const next2 = i + 2 < n ? out[i + 2].mediaType : undefined;
         if (prev2 === bestStaticDeficitType || next2 === bestStaticDeficitType) {
@@ -3539,28 +4855,23 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       return bestIdx;
     };
 
-    let chosenIdx = pickCandidate(true, false);
+    let chosenIdx = pickCandidate(false);
     if (chosenIdx < 0) {
-      // Allow swapping a non-hook dynamic scene to static; Phase B will immediately replenish it from surplus dynamic scenes (e.g. in the hook window)
-      chosenIdx = pickCandidate(true, true);
-    }
-    if (chosenIdx < 0) {
-      chosenIdx = pickCandidate(false, false);
-    }
-    if (chosenIdx < 0) {
-      chosenIdx = pickCandidate(false, true);
+      chosenIdx = pickCandidate(true);
     }
     if (chosenIdx < 0) break;
 
     assignMediaType(chosenIdx, bestStaticDeficitType);
   }
 
-  // Phase B: Fill dynamic deficits (`stock_video`, `ai_video`, `motion_graphic`) from any surplus types.
-  // Converting any scene to a dynamic type NEVER violates hook or maxConsecutiveStatic rules.
+  // Phase B: Fill dynamic deficits (`stock_video`, `ai_video`, `motion_graphic`) from surplus types
+  // while strictly respecting `ai_video <= 11.5s` duration compatibility!
+  const unfillableDynamicTypes = new Set<SceneMediaTypeServer>();
   for (let guard = 0; guard < n * 2; guard++) {
     let bestDynDeficitType: SceneMediaTypeServer | null = null;
     let maxDef = 0;
     for (const dt of DYNAMIC_SCENE_MEDIA_TYPES_SERVER) {
+      if (unfillableDynamicTypes.has(dt)) continue;
       const def = targetCounts[dt] - countsByType[dt];
       if (def > maxDef) {
         maxDef = def;
@@ -3580,17 +4891,15 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     for (let i = 0; i < n; i++) {
       const curr = out[i].mediaType as SceneMediaTypeServer;
       if (!surplusSet.has(curr)) continue;
+      // NEVER assign ai_video to scenes > 11.5s!
+      if (bestDynDeficitType === 'ai_video' && !canBeAiVideoByDuration(i)) continue;
 
       let score = (countsByType[curr] - targetCounts[curr]) * 10;
-      // Avoid creating adjacent duplicates of the target dynamic type
       if (i > 0 && out[i - 1].mediaType === bestDynDeficitType) score -= 6;
       if (i + 1 < n && out[i + 1].mediaType === bestDynDeficitType) score -= 6;
-      // Prefer breaking up adjacent duplicates of the surplus type
       if (i > 0 && out[i - 1].mediaType === curr) score += 3;
       if (i + 1 < n && out[i + 1].mediaType === curr) score += 3;
-      // Keep bespoke charts/maps/timelines when donating from motion_graphic
       if (isRichMotionGraphic(out[i])) score -= 4;
-      // Semantic bonuses
       if (
         bestDynDeficitType === 'stock_video' &&
         Array.isArray(out[i].stockQueries) &&
@@ -3601,7 +4910,6 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       if (bestDynDeficitType === 'motion_graphic' && out[i].motionSpec) {
         score += 2.5;
       }
-      // Hook window scenes look great as ai_video / stock_video
       if (
         enforceHookDynamicWindow &&
         hookDynamicWindowSec > 0 &&
@@ -3610,6 +4918,9 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       ) {
         score += 1.5;
       }
+      if (bestDynDeficitType === 'ai_video' && out[i].durationSec >= 5 && out[i].durationSec <= 10.5) {
+        score += 2.0;
+      }
 
       if (score > bestScore) {
         bestScore = score;
@@ -3617,14 +4928,20 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       }
     }
 
-    if (bestIdx < 0) break;
+    if (bestIdx < 0) {
+      unfillableDynamicTypes.add(bestDynDeficitType);
+      continue;
+    }
     assignMediaType(bestIdx, bestDynDeficitType);
   }
 
-  // Final polish: guarantee varied cameraMotion across all static scenes and complete required metadata
+  // Final polish: guarantee varied cameraMotion across all static scenes, zero ai_video when ratio=0, and complete required metadata
   let lastCameraMotion: CameraMotionServer | null = null;
   for (let i = 0; i < n; i++) {
     const sc = out[i];
+    if (!allowAiVideoByRatio && sc.mediaType === 'ai_video') {
+      assignMediaType(i, pickLongSafeDynamic(i));
+    }
     const mt = sc.mediaType as SceneMediaTypeServer;
     if (isStaticMediaTypeServer(mt)) {
       let cm: CameraMotionServer =
@@ -4916,12 +6233,23 @@ export interface SyncChapterAuditItem {
   reason: string;
 }
 
+export type SyncAuditIssueCode =
+  | 'giant_scene'
+  | 'clone_block'
+  | 'fallback_split'
+  | 'semantic_drift'
+  | 'boundary_lag'
+  | 'no_speech';
+
 export interface SyncSceneAuditItemServer {
   orderNumber: number;
   title: string;
   startSec: number;
   endSec: number;
+  durationSec?: number;
   status: 'ok' | 'warning' | 'drifted';
+  severity?: 'ok' | 'warning' | 'error';
+  issueCodes?: SyncAuditIssueCode[];
   reason: string;
 }
 
@@ -5183,11 +6511,300 @@ function turkishStemWordsMatch(a: string, b: string): boolean {
   return a.slice(0, prefixLen) === b.slice(0, prefixLen);
 }
 
+const PROMPT_CLONE_PREFIX_RE =
+  /^(?:(?:wide[\s-]*angle|medium\s+shot|close[\s-]*up|low[\s-]*angle|high[\s-]*angle|establishing\s+shot|aerial\s+view)\b[^:.,]{0,120}[,:]\s*)+/i;
+const PROMPT_DISTINCT_MOMENT_RE =
+  /\bfocusing\s+on\s+a\s+distinct\s+documentary\s+moment\s*\([^)]*\)\s*:?\s*/gi;
+const PROMPT_CLONE_STOPWORDS = new Set([
+  'the', 'and', 'with', 'from', 'that', 'this', 'for', 'are', 'into', 'over', 'under',
+  'near', 'onto', 'upon', 'around', 'through', 'during', 'while', 'where', 'their', 'there',
+  'photograph', 'documentary', 'historical', 'authentic', 'editorial', 'full', 'frame',
+  'edge', 'scene', 'shot', 'view', 'angle', 'wide', 'medium', 'close', 'low', 'high',
+  'light', 'lighting', 'natural', 'period', 'atmosphere', 'subjects', 'capturing',
+  'focusing', 'textures', 'objects', 'weathered', 'realistic', 'photorealistic', 'camera',
+  '16x9', 'widescreen', 'cinematic',
+]);
+
+const MEDIA_TYPE_LABEL_TR_SERVER: Record<string, string> = {
+  motion_graphic: 'Animasyon',
+  ai_video: 'YZ Video',
+  stock_video: 'Doğal Video',
+  ai_image: 'YZ Resim',
+  stock_image: 'Doğal Resim',
+};
+
+function stripSceneFramingSuffixServer(title: string): string {
+  return String(title || '')
+    .replace(CLONE_FRAMING_SUFFIX_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractSceneRootTitleServer(title: string): {
+  baseNormalized: string;
+  rootBeforeDash: string;
+  hasDashSplit: boolean;
+} {
+  const clean = stripSceneFramingSuffixServer(title);
+  const baseNormalized = clean.toLocaleLowerCase('tr-TR');
+  const dashMatch = clean.match(/^(.+?)\s+[—–-]\s+(.+)$/u);
+  if (dashMatch && dashMatch[1].trim().length >= 4) {
+    return {
+      baseNormalized,
+      rootBeforeDash: dashMatch[1].trim().toLocaleLowerCase('tr-TR'),
+      hasDashSplit: true,
+    };
+  }
+  return {
+    baseNormalized,
+    rootBeforeDash: baseNormalized,
+    hasDashSplit: false,
+  };
+}
+
+function areAdjacentTitlesClonedServer(titleA: string, titleB: string): boolean {
+  const a = extractSceneRootTitleServer(titleA);
+  const b = extractSceneRootTitleServer(titleB);
+  if (!a.baseNormalized || !b.baseNormalized) return false;
+  if (a.baseNormalized === b.baseNormalized) return true;
+  if (a.rootBeforeDash.length >= 6 && a.rootBeforeDash === b.rootBeforeDash) {
+    return true;
+  }
+  // Catch shortBase truncation ("First Three Words — Subtopic") produced by deriveDistinctSubSceneTitle
+  if (a.hasDashSplit || b.hasDashSplit) {
+    const aWords = a.rootBeforeDash.split(/\s+/).filter((w) => w.length >= 2);
+    const bWords = b.rootBeforeDash.split(/\s+/).filter((w) => w.length >= 2);
+    const minW = Math.min(aWords.length, bWords.length);
+    if (minW >= 2) {
+      let samePrefix = 0;
+      for (let i = 0; i < minW; i++) {
+        if (aWords[i] === bWords[i]) samePrefix += 1;
+        else break;
+      }
+      if (samePrefix >= 2 && samePrefix === minW) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function normalizePromptCoreForCloneCheck(prompt: string): {
+  cleaned: string;
+  tokens: Set<string>;
+} {
+  const stripped = String(prompt || '')
+    .replace(PROMPT_DISTINCT_MOMENT_RE, ' ')
+    .replace(PROMPT_CLONE_PREFIX_RE, '')
+    .replace(PROMPT_DISTINCT_MOMENT_RE, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const tokens = new Set<string>();
+  for (const w of stripped.split(' ')) {
+    if (w.length >= 3 && !PROMPT_CLONE_STOPWORDS.has(w)) {
+      tokens.add(w);
+    }
+  }
+  return { cleaned: stripped, tokens };
+}
+
+function areAdjacentPromptsClonedServer(promptA: string, promptB: string): {
+  isVerbatimClone: boolean;
+  isTopicSimilar: boolean;
+  isClone: boolean;
+  similarityPct: number;
+} {
+  const a = normalizePromptCoreForCloneCheck(promptA);
+  const b = normalizePromptCoreForCloneCheck(promptB);
+  if (a.cleaned.length < 25 || b.cleaned.length < 25) {
+    return { isVerbatimClone: false, isTopicSimilar: false, isClone: false, similarityPct: 0 };
+  }
+  // Direct verbatim core containment (>= 90% of shorter prompt contained in longer, similar length)
+  const shorter = a.cleaned.length <= b.cleaned.length ? a.cleaned : b.cleaned;
+  const longer = a.cleaned.length <= b.cleaned.length ? b.cleaned : a.cleaned;
+  const verbatimSliceLen = Math.max(40, Math.floor(shorter.length * 0.9));
+  if (
+    shorter.length >= 40 &&
+    shorter.length / longer.length >= 0.85 &&
+    longer.includes(shorter.slice(0, verbatimSliceLen))
+  ) {
+    return { isVerbatimClone: true, isTopicSimilar: true, isClone: true, similarityPct: 95 };
+  }
+  if (a.tokens.size < 4 || b.tokens.size < 4) {
+    return { isVerbatimClone: false, isTopicSimilar: false, isClone: false, similarityPct: 0 };
+  }
+  let intersection = 0;
+  for (const t of a.tokens) {
+    if (b.tokens.has(t)) intersection += 1;
+  }
+  const union = a.tokens.size + b.tokens.size - intersection;
+  const jaccard = union > 0 ? intersection / union : 0;
+  const overlap = intersection / Math.min(a.tokens.size, b.tokens.size);
+  const score = Math.max(jaccard, overlap * 0.92);
+  const similarityPct = Math.round(score * 100);
+  // Real verbatim copy (>= 90% similarity) vs moderate documentary topic overlap
+  const isVerbatimClone = jaccard >= 0.9 || (overlap >= 0.95 && jaccard >= 0.85);
+  const isTopicSimilar = isVerbatimClone || jaccard >= 0.62 || (overlap >= 0.8 && intersection >= 5);
+  return { isVerbatimClone, isTopicSimilar, isClone: isVerbatimClone, similarityPct };
+}
+
+export interface StructuralSceneIssueInfo {
+  isGiant: boolean;
+  isClone: boolean;
+  isFallbackSplit: boolean;
+  reasons: string[];
+  issueCodes: SyncAuditIssueCode[];
+}
+
 /**
- * 0-AI Offline Semantic Sync Auditor (<100ms, 0 API):
- * Compares each scene's `title` + `era` tokens (Turkish-normalized, stopword-filtered,
- * 4-5 char Turkish stem + number/year matching) against the actual transcript segments
- * inside that scene's time range `[startSec, endSec]` and reports `ok | warning | drifted`.
+ * 0-AI Structural Scene Audit:
+ * Detects critical issues regardless of media type:
+ *  a) Giant Scene (`durationSec > Math.max(maxSceneSec * 1.75, 35)`) -> severity: 'error'
+ *  b) Clone Block (2+ consecutive scenes with high prompt similarity or repeated root title) -> severity: 'error'
+ *  c) Explicit fallback-split scenes -> warning/error notice
+ */
+export function detectStructuralSceneIssues(
+  scenes: Array<{
+    orderNumber?: number;
+    title?: string;
+    startSec: number;
+    endSec: number;
+    durationSec?: number;
+    imagePrompt?: string;
+    mediaType?: string;
+    isFallbackSplit?: boolean;
+  }>,
+  maxSceneSec = 25
+): {
+  giantThresholdSec: number;
+  byIndex: Map<number, StructuralSceneIssueInfo>;
+} {
+  const giantThresholdSec = getSyncAuditorGiantThresholdSec(maxSceneSec);
+  const byIndex = new Map<number, StructuralSceneIssueInfo>();
+
+  const ensureInfo = (idx: number): StructuralSceneIssueInfo => {
+    let info = byIndex.get(idx);
+    if (!info) {
+      info = {
+        isGiant: false,
+        isClone: false,
+        isFallbackSplit: false,
+        reasons: [],
+        issueCodes: [],
+      };
+      byIndex.set(idx, info);
+    }
+    return info;
+  };
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const startSec = Number(Math.max(0, Number(sc.startSec) || 0).toFixed(2));
+    const endSec = Number(Math.max(startSec, Number(sc.endSec) || 0).toFixed(2));
+    const dur =
+      typeof sc.durationSec === 'number' && Number.isFinite(sc.durationSec) && sc.durationSec > 0
+        ? Number(sc.durationSec.toFixed(2))
+        : Number((endSec - startSec).toFixed(2));
+
+    if (dur > giantThresholdSec + 1e-6) {
+      const info = ensureInfo(i);
+      info.isGiant = true;
+      if (!info.issueCodes.includes('giant_scene')) info.issueCodes.push('giant_scene');
+      const mtLabel = sc.mediaType ? MEDIA_TYPE_LABEL_TR_SERVER[sc.mediaType] || sc.mediaType : 'Sahne';
+      info.reasons.push(
+        `Dev Sahne (${Math.round(dur)} sn > ${Math.round(giantThresholdSec)} sn kritik sınır · ${mtLabel})`
+      );
+    }
+
+    if (sc.isFallbackSplit) {
+      const info = ensureInfo(i);
+      info.isFallbackSplit = true;
+      if (!info.issueCodes.includes('fallback_split')) info.issueCodes.push('fallback_split');
+      info.reasons.push('Yedek bölme uygulandı — AI ile yenilenmesi önerilir');
+    }
+  }
+
+  // Strict Clone Block detection:
+  // Flag as critical red ONLY for genuine automatic clones:
+  //  1) Same/derived root title (" — " or framing suffix or exact identical title), OR
+  //  2) >= 90% verbatim copy prompt, OR
+  //  3) 3+ consecutive topic-similar scenes in a row.
+  // Do NOT trigger a red alarm for 2 short (<20s) consecutive scenes merely sharing a topic.
+  const pairSignals = [];
+  for (let i = 0; i < scenes.length - 1; i++) {
+    const a = scenes[i];
+    const b = scenes[i + 1];
+    const titleCloned = areAdjacentTitlesClonedServer(String(a.title || ''), String(b.title || ''));
+    const promptCheck = areAdjacentPromptsClonedServer(
+      String(a.imagePrompt || ''),
+      String(b.imagePrompt || '')
+    );
+    const isHardClone = titleCloned || promptCheck.isVerbatimClone;
+    const isSimilarLink = isHardClone || promptCheck.isTopicSimilar;
+    pairSignals.push({ titleCloned, promptCheck, isHardClone, isSimilarLink });
+  }
+
+  // Flag hard 2-scene clones immediately
+  for (let i = 0; i < pairSignals.length; i++) {
+    const sig = pairSignals[i];
+    if (!sig.isHardClone) continue;
+    const cloneDetail =
+      sig.titleCloned && sig.promptCheck.isVerbatimClone
+        ? `Klon Blok (aynı kök başlık + %${sig.promptCheck.similarityPct} birebir prompt kopyası)`
+        : sig.promptCheck.isVerbatimClone
+          ? `Klon Blok (%${sig.promptCheck.similarityPct} birebir ardışık prompt kopyası)`
+          : 'Klon Blok (ardışık sahnelerde aynı kök başlık tekrarı)';
+    for (const targetIdx of [i, i + 1]) {
+      const info = ensureInfo(targetIdx);
+      info.isClone = true;
+      if (!info.issueCodes.includes('clone_block')) info.issueCodes.push('clone_block');
+      if (!info.reasons.some((r) => r.startsWith('Klon Blok'))) {
+        info.reasons.push(cloneDetail);
+      }
+    }
+  }
+
+  // Flag 3+ consecutive repeated/similar runs (length >= 2 consecutive links -> >= 3 scenes)
+  let runStart = 0;
+  while (runStart < pairSignals.length) {
+    if (!pairSignals[runStart].isSimilarLink) {
+      runStart += 1;
+      continue;
+    }
+    let runEnd = runStart;
+    while (runEnd + 1 < pairSignals.length && pairSignals[runEnd + 1].isSimilarLink) {
+      runEnd += 1;
+    }
+    const runSceneCount = runEnd - runStart + 2;
+    if (runSceneCount >= 3) {
+      const maxSim = pairSignals
+        .slice(runStart, runEnd + 1)
+        .reduce((mx, s) => Math.max(mx, s.promptCheck.similarityPct), 0);
+      const cloneDetail = `Klon Blok (${runSceneCount} ardışık tekrar sahne · %${maxSim} benzerlik)`;
+      for (let targetIdx = runStart; targetIdx <= runEnd + 1; targetIdx++) {
+        const info = ensureInfo(targetIdx);
+        info.isClone = true;
+        if (!info.issueCodes.includes('clone_block')) info.issueCodes.push('clone_block');
+        if (!info.reasons.some((r) => r.startsWith('Klon Blok'))) {
+          info.reasons.push(cloneDetail);
+        }
+      }
+    }
+    runStart = runEnd + 1;
+  }
+
+  return { giantThresholdSec, byIndex };
+}
+
+/**
+ * 0-AI Offline Semantic + Structural Sync Auditor (<100ms, 0 API):
+ * 1) Checks critical structural defects: Giant Scenes (> Math.max(maxSceneSec * 1.75, 35)s)
+ *    and Consecutive 2+ Clone Blocks (prompt similarity or root title repetition) -> severity: 'error'.
+ * 2) Compares each scene's `title` + `era` tokens (Turkish-normalized, stopword-filtered,
+ *    4-5 char Turkish stem + number/year matching) against the actual transcript segments
+ *    inside that scene's time range `[startSec, endSec]` and reports `ok | warning | drifted`.
  */
 export function runOfflineSemanticSyncAudit(
   segments: Array<{ startSec: number; endSec: number; text: string }>,
@@ -5197,9 +6814,17 @@ export function runOfflineSemanticSyncAudit(
     era?: string;
     startSec: number;
     endSec: number;
-  }>
+    durationSec?: number;
+    imagePrompt?: string;
+    mediaType?: string;
+    isFallbackSplit?: boolean;
+  }>,
+  options?: { maxSceneSec?: number }
 ): SyncSceneAuditItemServer[] {
   if (!Array.isArray(scenes) || scenes.length === 0) return [];
+
+  const maxSceneSec = Math.max(8, Number(options?.maxSceneSec) || 25);
+  const structural = detectStructuralSceneIssues(scenes, maxSceneSec);
 
   const preparedSegments = segments.map((s) => ({
     startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
@@ -5207,6 +6832,51 @@ export function runOfflineSemanticSyncAudit(
     text: String(s.text || '').trim(),
     tokens: extractSyncTokens(String(s.text || '')),
   }));
+
+  const mergeWithStructural = (
+    idx: number,
+    base: SyncSceneAuditItemServer
+  ): SyncSceneAuditItemServer => {
+    const struct = structural.byIndex.get(idx);
+    const durationSec = Number(Math.max(0, base.endSec - base.startSec).toFixed(2));
+    const baseCodes: SyncAuditIssueCode[] = base.issueCodes ? [...base.issueCodes] : [];
+    if (!struct) {
+      return {
+        ...base,
+        durationSec,
+        severity:
+          base.status === 'drifted' ? 'error' : base.status === 'warning' ? 'warning' : 'ok',
+        ...(baseCodes.length > 0 ? { issueCodes: baseCodes } : {}),
+      };
+    }
+
+    const mergedCodes = Array.from(new Set([...struct.issueCodes, ...baseCodes]));
+    const isCritical = struct.isGiant || struct.isClone || base.status === 'drifted';
+    const mergedStatus: 'ok' | 'warning' | 'drifted' = isCritical
+      ? 'drifted'
+      : struct.isFallbackSplit || base.status === 'warning'
+        ? 'warning'
+        : 'ok';
+    const mergedSeverity: 'ok' | 'warning' | 'error' = isCritical
+      ? 'error'
+      : mergedStatus === 'warning'
+        ? 'warning'
+        : 'ok';
+
+    const reasonParts = [...struct.reasons];
+    if (base.reason && !reasonParts.includes(base.reason)) {
+      reasonParts.push(base.reason);
+    }
+
+    return {
+      ...base,
+      durationSec,
+      status: mergedStatus,
+      severity: mergedSeverity,
+      issueCodes: mergedCodes,
+      reason: reasonParts.join(' · '),
+    };
+  };
 
   return scenes.map((sc, idx) => {
     const orderNumber = Number.isFinite(Number(sc.orderNumber)) ? Number(sc.orderNumber) : idx + 1;
@@ -5225,22 +6895,21 @@ export function runOfflineSemanticSyncAudit(
     );
 
     if (overlapping.length === 0) {
-      return {
+      const noSpeechWarn = endSec - startSec >= 3.0;
+      return mergeWithStructural(idx, {
         orderNumber,
         title,
         startSec,
         endSec,
-        status: endSec - startSec >= 3.0 ? 'warning' : 'ok',
-        reason:
-          endSec - startSec >= 3.0
-            ? 'Bu sahne aralığında konuşma metni bulunmuyor.'
-            : '',
-      };
+        status: noSpeechWarn ? 'warning' : 'ok',
+        ...(noSpeechWarn ? { issueCodes: ['no_speech'] } : {}),
+        reason: noSpeechWarn ? 'Bu sahne aralığında konuşma metni bulunmuyor.' : '',
+      });
     }
 
-    // Generic scene titles without specific content words cannot be flagged as drifted
+    // Generic scene titles without specific content words cannot be flagged as drifted semantically
     if (allQueryWords.length === 0 && allQueryNumbers.length === 0) {
-      return { orderNumber, title, startSec, endSec, status: 'ok', reason: '' };
+      return mergeWithStructural(idx, { orderNumber, title, startSec, endSec, status: 'ok', reason: '' });
     }
 
     const localWords: string[] = [];
@@ -5268,14 +6937,14 @@ export function runOfflineSemanticSyncAudit(
 
     // Strong positive match: at least one title word OR (era word + year) matched locally
     if (matchedTitleWords >= 1 || matchedNumbers >= 1 || matchedEraWords >= 1) {
-      return {
+      return mergeWithStructural(idx, {
         orderNumber,
         title,
         startSec,
         endSec,
         status: 'ok',
         reason: '',
-      };
+      });
     }
 
     // Zero local match: check immediate ±10s neighbor window for slight boundary lag
@@ -5291,15 +6960,16 @@ export function runOfflineSemanticSyncAudit(
       allQueryNumbers.some((n) => neighborNumbers.has(n));
 
     if (matchedInNeighbor) {
-      return {
+      return mergeWithStructural(idx, {
         orderNumber,
         title,
         startSec,
         endSec,
         status: 'warning',
+        issueCodes: ['boundary_lag'],
         reason:
           'Sahne başlığındaki anahtar kelimeler komşu ±10 sn segmentinde geçiyor (hafif sınır kayması olabilir).',
-      };
+      });
     }
 
     // Check if the scene's title keywords appear far away (> 18s away) in the transcript
@@ -5318,35 +6988,38 @@ export function runOfflineSemanticSyncAudit(
     }
 
     if (distantMatchSec !== null) {
-      return {
+      return mergeWithStructural(idx, {
         orderNumber,
         title,
         startSec,
         endSec,
         status: 'drifted',
+        issueCodes: ['semantic_drift'],
         reason: `Sahne başlığı bu saniyelerdeki anlatımla uyuşmuyor; ilgili kavramlar ${formatMMSS(distantMatchSec)} civarında geçiyor.`,
-      };
+      });
     }
 
     if (titleTok.words.length >= 2 && localWords.length >= 4) {
-      return {
+      return mergeWithStructural(idx, {
         orderNumber,
         title,
         startSec,
         endSec,
         status: 'drifted',
+        issueCodes: ['semantic_drift'],
         reason: `Sahne başlığı ("${title}") ile bu saniyelerdeki transkript arasında ortak anahtar kelime/kök bulunamadı.`,
-      };
+      });
     }
 
-    return {
+    return mergeWithStructural(idx, {
       orderNumber,
       title,
       startSec,
       endSec,
       status: 'warning',
+      issueCodes: ['semantic_drift'],
       reason: `Sahne başlığı ("${title}") ile bu aralıktaki anlatım arasında doğrudan kelime eşleşmesi bulunamadı.`,
-    };
+    });
   });
 }
 
@@ -5561,6 +7234,121 @@ async function startServer() {
       geminiKeyCount,
       hasDeepgramKey,
     });
+  });
+
+  // 0b. Test OpenAI-Compatible Custom LLM (Colab / Ollama / vLLM) & fetch installed models
+  app.post('/api/llm/test-custom', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        baseUrl?: string;
+        model?: string;
+        apiKey?: string;
+      };
+      const rawUrl = String(body.baseUrl || req.header('x-custom-llm-base-url') || '').trim();
+      const requestedModel = String(body.model || req.header('x-custom-llm-model') || '').trim();
+      const apiKey = String(body.apiKey || req.header('x-custom-llm-api-key') || '').trim();
+
+      if (!rawUrl) {
+        res.status(400).json({ ok: false, error: 'Sunucu URL adresi boş olamaz.', models: [] });
+        return;
+      }
+
+      const baseUrl = normalizeOpenAiBaseUrl(rawUrl);
+      const authHeaders: Record<string, string> = {};
+      if (apiKey) {
+        authHeaders.Authorization = `Bearer ${apiKey}`;
+      }
+
+      const discoveredModels: string[] = [];
+      let modelsEndpointUsed = '';
+
+      // 1) Try standard OpenAI /v1/models
+      try {
+        const mRes = await fetch(`${baseUrl}/v1/models`, {
+          method: 'GET',
+          headers: authHeaders,
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (mRes.ok) {
+          const mData = (await mRes.json()) as { data?: Array<{ id?: string; name?: string }> };
+          if (Array.isArray(mData?.data)) {
+            for (const item of mData.data) {
+              const id = String(item?.id || item?.name || '').trim();
+              if (id && !discoveredModels.includes(id)) discoveredModels.push(id);
+            }
+            modelsEndpointUsed = '/v1/models';
+          }
+        }
+      } catch {
+        // try Ollama /api/tags fallback next
+      }
+
+      // 2) Fallback to Ollama /api/tags if /v1/models returned nothing
+      if (discoveredModels.length === 0) {
+        try {
+          const tRes = await fetch(`${baseUrl}/api/tags`, {
+            method: 'GET',
+            headers: authHeaders,
+            signal: AbortSignal.timeout(15_000),
+          });
+          if (tRes.ok) {
+            const tData = (await tRes.json()) as {
+              models?: Array<{ name?: string; model?: string }>;
+            };
+            if (Array.isArray(tData?.models)) {
+              for (const item of tData.models) {
+                const name = String(item?.name || item?.model || '').trim();
+                if (name && !discoveredModels.includes(name)) discoveredModels.push(name);
+              }
+              modelsEndpointUsed = '/api/tags';
+            }
+          }
+        } catch {
+          // continue — user might still have entered an explicit model name
+        }
+      }
+
+      const targetModel = requestedModel || discoveredModels[0] || '';
+      if (!targetModel) {
+        res.status(502).json({
+          ok: false,
+          baseUrl,
+          models: discoveredModels,
+          error:
+            'Sunucudan model listesi alınamadı ve model adı belirtilmedi. Sunucunun/Colab tünelinin açık olduğundan emin olun.',
+        });
+        return;
+      }
+
+      // 3) Live tiny "OK" chat completion test with latency measurement
+      const t0 = Date.now();
+      const chatResult = await callOpenAiCompatibleChat({
+        baseUrl,
+        model: targetModel,
+        apiKey,
+        systemInstruction: 'Sadece kısa tek kelime cevap ver.',
+        userPrompt: 'Bağlantı testi: sadece OK yaz.',
+        expectJson: false,
+        temperature: 0.1,
+        maxTokens: 64,
+        timeoutMs: 60_000,
+        label: 'test-custom-llm',
+      });
+      const latencyMs = Date.now() - t0;
+
+      res.json({
+        ok: true,
+        baseUrl,
+        models: discoveredModels,
+        modelsEndpointUsed,
+        testedModel: targetModel,
+        reply: chatResult.text.slice(0, 120),
+        latencyMs,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Özel LLM bağlantı testi başarısız oldu.';
+      res.status(502).json({ ok: false, error: msg, models: [] });
+    }
   });
 
   // 1. Transcribe a 5-minute 16kHz mono WAV audio chunk via Deepgram Pre-Recorded Audio API
@@ -5788,10 +7576,11 @@ async function startServer() {
   app.post('/api/align-images', async (req: Request, res: Response) => {
     try {
       const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      if (!hasActiveLlmBackend(keyPool, llmConfig)) {
         res.status(401).json({
           error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
+            'Aktif LLM sağlayıcısı bulunamadı. Ayarlar penceresinden Gemini API anahtarı girin veya Colab / Özel Sunucu adresini yapılandırın.',
         });
         return;
       }
@@ -5914,6 +7703,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         contents: prompt,
         label: 'align-images',
         prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+        llmConfig,
         config: {
           responseMimeType: 'application/json',
           responseSchema: {
@@ -5948,21 +7738,13 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         },
       });
 
-      const rawText = (response.text ?? '[]')
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim();
-
-      const parsed = JSON.parse(rawText) as Array<{
+      const aiAlignments = parseJsonArrayFromLlmResponse<{
         index?: number;
         filename?: string;
         startSegIdx?: number;
         startSec?: number;
         matchedExcerpt?: string;
-      }>;
-
-      const aiAlignments = Array.isArray(parsed) ? parsed : [];
+      }>(response.text ?? '[]');
       const finalAlignments = anchorAlignmentsBySegmentIndex(
         images,
         transcriptSegments,
@@ -6004,15 +7786,103 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     | 'data_chart'
     | 'timeline_bar'
     | 'route_map'
-    | 'cinematic_scene';
+    | 'cinematic_scene'
+    | 'annotated_photo'
+    | 'parallax_stage'
+    | 'split_compare'
+    | 'custom_html';
 
   interface StudioFlowRequestInput {
     sceneRatios?: Partial<Record<SceneMediaTypeServer, number>>;
+    customHtmlRatioPct?: number;
     enforceHookDynamicWindow?: boolean;
     hookDynamicWindowSec?: number;
     maxStaticImageSec?: number;
     maxConsecutiveStatic?: number;
   }
+
+  const extractCleanHtmlFromLlmText = (rawText: string): string => {
+    let text = String(rawText || '').trim();
+    const fenced = text.match(/```(?:html)?\s*([\s\S]*?)```/i);
+    if (fenced && fenced[1]) {
+      text = fenced[1].trim();
+    }
+    const doctypeIdx = text.search(/<!doctype\s+html/i);
+    if (doctypeIdx > 0) {
+      text = text.slice(doctypeIdx).trim();
+    } else {
+      const htmlIdx = text.search(/<html[\s>]/i);
+      if (htmlIdx > 0) {
+        text = text.slice(htmlIdx).trim();
+      }
+    }
+    return text;
+  };
+
+  const generateCustomMotionHtmlWithLlm = async (params: {
+    req: Request;
+    keyPool: string[];
+    llmConfig: ResolvedLlmRequestConfig;
+    requestedModel: string;
+    title: string;
+    era?: string;
+    transcriptExcerpt?: string;
+    durationSec?: number;
+    visualPrompt?: string;
+    hasSceneImage?: boolean;
+    label: string;
+  }): Promise<{ html: string; modelUsed: string; usesSceneImage: boolean }> => {
+    const dur = Math.max(2, Math.min(60, Number(params.durationSec) || 8));
+    const systemInstruction = `Sen ödüllü bir belgesel motion-graphics tasarımcısı ve HTML/SVG/Canvas geliştiricisisin.
+Görevin: Verilen Türkçe belgesel sahnesi için TEK DOSYA, %100 OFFLINE, 1920x1080 piksel, deterministik 30fps interaktif belgesel animasyonu (HTML5 + CSS + inline SVG/Canvas + vanilla JS) üretmektir.
+
+ZORUNLU TEKNİK SÖZLEŞME (KESİN):
+1. Dış kaynak YASAK: Harici font, CDN, script veya internet URL'si kullanma. Yalnızca yerel güvenli font yığını kullan (Georgia, "Times New Roman", "Segoe UI", Arial, Consolas).
+2. Sabit 1920x1080 sahne: html, body { width: 1920px; height: 1080px; margin: 0; overflow: hidden; background: #060910; }
+3. DETERMINİSTİK ZAMAN SÖZLEŞMESİ:
+   - Mutlaka global \`window.setTime = function(t, duration) { ... }\` tanımla!
+   - \`t\` (saniye, 0..duration) ve \`duration\` değerine göre TÜM görsel/CSS/SVG/Canvas durumunu saf fonksiyon olarak hesapla.
+   - \`requestAnimationFrame\`, \`setInterval\`, \`setTimeout\`, \`Math.random()\` veya CSS \`@keyframes\` ASLA kullanma (parçacık/yıldız gerekirse sabit seed'li deterministik LCG üretici kullan).
+   - Sayfa yüklendiğinde \`window.setTime(0, ${dur.toFixed(1)})\` çağır.
+4. GÖRSEL YER TUTUCUSU (\`{{SCENE_IMAGE}}\`):
+   - Arka plan fotoğrafı olarak \`<img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />\` ekle ve JS/CSS ile \`naturalWidth > 0\` değilse veya boşsa gizleyip şık prosedürel koyu belgesel arka plan (radyal gradyan + vinyet + ince çizgi ızgarası) göster; ASLA kırık resim ikonu çıkmasın!
+   - Görsel varsa 2.5D yavaş Ken Burns / paralaks hareketi ve koyu okunabilirlik katmanı uygula.
+5. %100 TÜRKÇE METİN & SİNEMATİK KALİTE:
+   - Ekrandaki TÜM başlık, etiket, açıklama ve grafik metinleri KESİNLİKLE temiz TÜRKÇE olmalıdır.
+   - Zengin görsel katmanlar (SVG odak halkaları, çizilen hatlar, zamanla açılan buzlu cam kartlar, sıcak kehribar #D99B26 / altın #F6CB6E vurgular, ince vinyet) kur.
+6. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
+
+    const prompt = `SAHNE BİLGİLERİ:
+- Başlık: ${params.title}
+- Dönem / Bağlam: ${params.era || 'Tarihsel Belgesel'}
+- Süre: ${dur.toFixed(1)} saniye
+- Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
+${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
+
+Bu sahneyi 1920x1080 Vox/BBC kalitesinde, \`{{SCENE_IMAGE}}\` arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret.`;
+
+    const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+      keyPool: params.keyPool,
+      requestedModel: params.requestedModel,
+      contents: prompt,
+      label: params.label,
+      prioritizeFirstKey: Boolean(params.req.header('x-gemini-api-key')?.trim()),
+      llmConfig: params.llmConfig,
+      config: {
+        systemInstruction,
+      },
+    });
+
+    const html = extractCleanHtmlFromLlmText(response.text ?? '');
+    if (!html || !/<html[\s>]/i.test(html) || !/setTime/i.test(html)) {
+      throw new Error('AI geçerli bir window.setTime(t, duration) uyumlu HTML animasyon kodu döndürmedi.');
+    }
+    return {
+      html,
+      modelUsed,
+      usesSceneImage: html.includes('{{SCENE_IMAGE}}'),
+    };
+  };
 
   interface ScenePlanWindowRequestPayload {
     windowSegments?: Array<{ segIdx?: number; startSec: number; endSec: number; text: string }>;
@@ -6123,7 +7993,11 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         'timeline_bar',
         'route_map',
         'cinematic_scene',
+        'annotated_photo',
+        'parallax_stage',
+        'split_compare',
       ]);
+      const VALID_PARALLAX_ATMOS = new Set(['dust_rays', 'embers', 'mist', 'stars']);
       const isStaticMediaType = (mt?: string): boolean => mt === 'ai_image' || mt === 'stock_image';
 
       const safeStart = Math.max(0, Number(windowStartSec) || 0);
@@ -6149,6 +8023,10 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
           Math.min(maxSec, Math.round(Number(studioFlow?.maxStaticImageSec ?? 18)))
         ),
         maxConsecutiveStatic: Math.max(0, Math.round(Number(studioFlow?.maxConsecutiveStatic ?? 1))),
+        customHtmlRatioPct: Math.max(
+          0,
+          Math.min(100, Math.round(Number(studioFlow?.customHtmlRatioPct ?? 20)))
+        ),
       };
 
       // Strictly guarantee enough scenes so NO scene needs to exceed maxSec
@@ -6177,6 +8055,14 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
         ? `KULLANICININ ÖZEL GÖRSEL STİL TERCİHİ (Not: ai_image sahnelerinde sinema/film/çözünürlük yasaklı kelimelerini kullanmadan belgesel fotoğraf diliyle uygula): ${styleDirection.trim()}`
         : 'GÖRSEL STİL: Gerçekçi tarihsel belgesel fotoğrafçılığı (realistic historical documentary photograph, authentic editorial documentary photography, natural lighting, authentic weathered textures, muted earthy palette, full-frame edge-to-edge photograph).';
 
+      const allowAiVideoInPlan = flowCfg.sceneRatios.ai_video > 0;
+      const allowedMediaTypeEnum = allowAiVideoInPlan
+        ? ['motion_graphic', 'ai_video', 'stock_video', 'ai_image', 'stock_image']
+        : ['motion_graphic', 'stock_video', 'ai_image', 'stock_image'];
+      const dynamicTypesLabel = allowAiVideoInPlan
+        ? 'stock_video, ai_video, motion_graphic'
+        : 'stock_video, motion_graphic';
+
       const sceneResponseSchema = isHybridMode
         ? {
             type: Type.ARRAY,
@@ -6202,8 +8088,10 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
                 },
                 mediaType: {
                   type: Type.STRING,
-                  enum: ['motion_graphic', 'ai_video', 'stock_video', 'ai_image', 'stock_image'],
-                  description: 'Best documentary visual media type for this scene.',
+                  enum: allowedMediaTypeEnum,
+                  description: allowAiVideoInPlan
+                    ? 'Best documentary visual media type for this scene.'
+                    : 'Best documentary visual media type for this scene (ai_video is DISABLED — never output ai_video).',
                 },
                 cameraMotion: {
                   type: Type.STRING,
@@ -6233,11 +8121,14 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
                 motionSpec: {
                   type: Type.OBJECT,
                   description:
-                    'Required when mediaType is motion_graphic. Choose the most fitting of 5 templates and fill its corresponding fields inside data with complete, never-truncated Turkish text.',
+                    'Required when mediaType is motion_graphic. Choose the most fitting of 8 built-in templates (annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) and fill its corresponding fields inside data with complete, never-truncated 100% Turkish text.',
                   properties: {
                     template: {
                       type: Type.STRING,
                       enum: [
+                        'annotated_photo',
+                        'parallax_stage',
+                        'split_compare',
                         'highlighter_doc',
                         'data_chart',
                         'timeline_bar',
@@ -6248,10 +8139,42 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
                     data: {
                       type: Type.OBJECT,
                       properties: {
+                        // annotated_photo
+                        badge: { type: Type.STRING },
+                        callouts: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              x: { type: Type.NUMBER },
+                              y: { type: Type.NUMBER },
+                              label: { type: Type.STRING },
+                              detail: { type: Type.STRING },
+                            },
+                          },
+                        },
+                        visualPrompt: { type: Type.STRING },
+                        // parallax_stage
+                        atmosphere: {
+                          type: Type.STRING,
+                          enum: ['dust_rays', 'embers', 'mist', 'stars'],
+                        },
+                        era: { type: Type.STRING },
+                        layout: { type: Type.STRING },
+                        // split_compare
+                        leftTitle: { type: Type.STRING },
+                        leftSubtitle: { type: Type.STRING },
+                        leftPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        rightTitle: { type: Type.STRING },
+                        rightSubtitle: { type: Type.STRING },
+                        rightPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        verdict: { type: Type.STRING },
+                        // highlighter_doc
                         sourceLabel: { type: Type.STRING },
                         excerpt: { type: Type.STRING },
                         highlights: { type: Type.ARRAY, items: { type: Type.STRING } },
                         paperStyle: { type: Type.STRING },
+                        // shared / data_chart / timeline_bar / route_map / cinematic_scene
                         title: { type: Type.STRING },
                         subtitle: { type: Type.STRING },
                         chartType: { type: Type.STRING },
@@ -6347,18 +8270,23 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
       const hybridPromptBlock = isHybridMode
         ? `
 
-HİBRİT BELGESEL SAHNE PLANLAYICI v2 (5 GÖRSEL TİPİ VE EDİTORYAL KURALLAR):
-Bu belgesel 5 farklı görsel tipini sinematik akışla harmanlar. Hedef dağılım oranları:
-- motion_graphic (Animasyon / Veri / Harita / Belge Vurgulama): %${flowCfg.sceneRatios.motion_graphic}
-- ai_video (Yapay Zeka Sinematik Video): %${flowCfg.sceneRatios.ai_video}
+HİBRİT BELGESEL SAHNE PLANLAYICI v2 (${allowAiVideoInPlan ? '5 GÖRSEL TİPİ' : '4 GÖRSEL TİPİ — YZ VİDEO KAPALI'} VE AI-ÖNCELİKLİ ZENGİNLEŞTİRME):
+${allowAiVideoInPlan
+  ? 'Bu belgesel 5 farklı görsel tipini sinematik akışla harmanlar. Hedef dağılım oranları:'
+  : 'Bu belgesel YZ VİDEOSUZ (ai_video = %0) moddadır! HİÇBİR SAHNEYE KESİNLİKLE "ai_video" ATAMA! Yalnızca aşağıdaki 4 görsel tipini harmanla. Hedef dağılım oranları:'}
+- motion_graphic (Animasyon / Veri / Harita / Belge Vurgulama): %${flowCfg.sceneRatios.motion_graphic}${allowAiVideoInPlan ? `\n- ai_video (Yapay Zeka Sinematik Video): %${flowCfg.sceneRatios.ai_video}` : ''}
 - stock_video (Doğal Gerçek Video — Pexels/Pixabay): %${flowCfg.sceneRatios.stock_video}
 - ai_image (Yapay Zeka Tarihsel Fotoğraf): %${flowCfg.sceneRatios.ai_image}
 - stock_image (Doğal Tarihsel/Müze/Arşiv Fotoğrafı — Wikimedia/Pexels/Pixabay): %${flowCfg.sceneRatios.stock_image}
 
+AI-ÖNCELİKLİ ZENGİNLEŞTİRME KURALI (HER YENİ PLANDA KESİN AKTİF):
+- Sahneye özel animasyon şablon verisi: Her "motion_graphic" sahnesinde o sahnenin transkriptine %100 özel, somut ve eksiksiz "motionSpec" verisi üret; genel/şablonik doldurma metin ASLA yazma.
+- Bağlamsal stok sorguları: Her "stock_video" ve "stock_image" sahnesinde o sahnenin coğrafyasına, dönemine ve atmosferine birebir uyan 2–3 özgün İNGİLİZCE yatay stok arama sorgusu ("stockQueries") üret; jenerik kalıp sorgular kullanma.
+- TÜRKÇE METİN KURALI (KESİN): Belgesel dili Türkçe olduğu için "title", "era" ve "motion_graphic" animasyonlarındaki TÜM görünür metin alanları (title, subtitle, headline, subtext, excerpt, sourceLabel, label, region, eraLabel, keywords, highlights, events[].label, items[].label, stops[].name) KESİNLİKLE temiz TÜRKÇE olmalıdır.
+
 HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
-1. "mediaType": Yukarıdaki 5 tipten sahne içeriğine en uygun olanı seç:
-   - Tarihsel alıntı/belge, rakamsal kıyaslama, tarih şeridi veya coğrafi rota/göç anlatılıyorsa -> "motion_graphic"
-   - Atmosferik canlı hareket, tarihi olay canlandırması veya etkileyici açılış sahnesiyse -> "ai_video"
+1. "mediaType": Yukarıdaki ${allowAiVideoInPlan ? '5' : '4'} tipten sahne içeriğine en uygun olanı seç:
+   - Tarihsel alıntı/belge, rakamsal kıyaslama, tarih şeridi, coğrafi rota/göç veya derin kavramsal/atmosferik anlatı -> "motion_graphic"${allowAiVideoInPlan ? '\n   - Atmosferik canlı hareket, tarihi olay canlandırması veya etkileyici açılış sahnesiyse -> "ai_video"' : '\n   - YASAK: "ai_video" %0 olduğu için HİÇBİR sahneye "ai_video" yazma!'}
    - Gerçek doğa, antik harabe, gökyüzü, çöl, deniz, kütüphane, mum ışığı, şehir manzarası gibi stok video bulunabilecek sahnelerse -> "stock_video"
    - Müze eseri, gerçek antik yapı, arkeolojik kazı, el yazması fotoğrafı, tarihsel portre/tablo varsa -> "stock_image"
    - Stokta bulunamayacak özel tarihsel canlandırma fotoğrafı gerekiyorsa -> "ai_image"
@@ -6366,24 +8294,27 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    7 hareketten sahne kompozisyonuna en uygun olanı seç ve art arda aynı hareketi tekrarlama:
    "zoom_in" | "zoom_out" | "pan_left" | "pan_right" | "tilt_up" | "tilt_down" | "pan_zoom_diag"
 3. "stockQueries" (stock_video ve stock_image için ZORUNLU):
-   Yatay (landscape) sinematik/tarihsel sahnelere uygun 2–3 temiz İNGİLİZCE arama sorgusu yaz (ör. ["ancient stone ruins aerial", "roman aqueduct sunset", "dead sea scrolls parchment"]).
+   Sahnenin transkriptindeki mekân, doğa, dönem ve atmosfere birebir uyan yatay (landscape) 2–3 temiz İNGİLİZCE bağlamsal arama sorgusu yaz (ör. ["anatolian steppe sunset wind", "megalithic limestone pillars archaeology", "mesopotamian river valley aerial"]).
 4. "imagePrompt":
-   - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).
-   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.
+   - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).${allowAiVideoInPlan ? '\n   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.' : ''}
+   - EKRANDA İNGİLİZCE YAZI / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "newspaper headline", "words appearing on screen", "kinetic typography", "infographic text" gibi yazılı/tipografik sahne isteme! YZ Resim${allowAiVideoInPlan ? ' ve YZ Video' : ''} her zaman yazısız, gerçekçi tarihsel/atmosferik görseller olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
+   - TÜRKÇE METİN KURALI: Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm metin alanları (title, subtitle, headline, subtext, excerpt, sourceLabel, label, keywords) ve görsellerde geçebilecek her türlü görünür metin KESİNLİKLE TÜRKÇE olmalıdır.
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
-5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 5 şablondan içeriğe %100 uyanı seç; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
+5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 8 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
+   - "annotated_photo": YAPI, ESER, ARKEOLOJİK DETAY veya MİMARİ ANLATIMLARDA BİRİNCİL SEÇİM! data = { badge: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Başlık (TR)", callouts: [{ x: 30, y: 44, label: "Kısa odak başlığı (TR)", detail: "1 kısa cümle açıklama (TR)" }, ...] (2–3 nokta, x ve y 12–88 arası!), visualPrompt: "Arka plan fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu" } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" (2–3 adet) ve "imagePrompt" da doldur!
+   - "split_compare": İKİ DÖNEM, TEORİ, DÜNYA GÖRÜŞÜ veya ÖNCE/SONRA KARŞILAŞTIRMALARINDA BİRİNCİL SEÇİM! data = { era: "Üst etiket (TR)", title: "Karşılaştırma sorusu/başlığı (TR)", leftTitle: "Sol taraf (TR)", leftSubtitle: "Tarih/alt başlık (TR)", leftPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], rightTitle: "Sağ taraf (TR)", rightSubtitle: "Tarih/alt başlık (TR)", rightPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], verdict: "Kısa özet sonuç cümlesi (TR)" }
+   - "parallax_stage": ATMOSFERİK DÖNEM AÇILIŞLARI, MEKÂN TANITIMI veya DRAMATİK BÖLÜM GİRİŞLERİ İÇİN! data = { atmosphere: "dust_rays" | "embers" | "mist" | "stars", era: "Dönem/yıl etiketi (TR)", title: "Güçlü kısa başlık (TR)", subtitle: "1 akıcı tez cümlesi (TR)" } — Ayrıca arka plan fotoğrafı için "stockQueries" ve "imagePrompt" doldur!
    - "highlighter_doc": YALNIZCA güçlü tez, tarihsel alıntı veya çarpıcı 1–2 TAM cümle için! data = { sourceLabel: "Kısa kaynak/dönem adı (TR)", excerpt: "Tam ve kesiksiz 1–2 cümle (TR, max ~190 karakter)", highlights: ["excerpt içinde birebir geçen 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
    - "data_chart": YALNIZCA transkriptte gerçek sayı, oran, yıl farkı veya ölçüm kıyaslaması varsa kullan! data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] } (en az 2 gerçek veri!)
    - "timeline_bar": Kronolojik çağ, yüzyıl veya olay dizisi akışı için kullan! data = { title: "Başlık (TR)", events: [{ year: "M.Ö. 9600", label: "Kısa olay (TR)", highlight: true }, ...] } (en az 2 gerçek durak!)
    - "route_map": YALNIZCA metinde/sahne başlığında gerçekten 2+ coğrafi yer, şehir, nehir veya bölge adı geçiyorsa kullan; ASLA "Başlangıç" / "Merkez" gibi uydurma durak yazma! data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Gerçek Yer Adı", year: "M.Ö. 9600", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
-   - "cinematic_scene": Soyut, atmosferik, manevi, mitolojik veya görselleştirmesi derin anlatı sahneleri için (örn. Aden Bahçesi/cennet, kutsal tapınak eşiği, kozmos/yıldızlar, antik çöl/bozkır, uygarlık/insan bilinci doğuşu)! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem/bağlam etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 3–7 kelime)", subtext: "Tam ve akıcı 1 cümle alt metin (TR)", keywords: ["3-4 kısa kavram etiketi"] }
+   - "cinematic_scene": Soyut, manevi, mitolojik anlatı sahneleri için! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 3–7 kelime)", subtext: "Tam ve akıcı 1 cümle alt metin (TR)", keywords: ["3-4 kısa kavram etiketi"] }
 
 EDİTORYAL AKIŞ KURALLARI (KESİN):
-- ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (stock_video, ai_video, motion_graphic) seç.` : 'İlk giriş penceresi esnek.'}
-- ARDIŞIK STATİK SINIRI: En fazla ${flowCfg.maxConsecutiveStatic} statik sahne (ai_image / stock_image) art arda gelebilir; hemen ardından mutlaka dinamik bir sahne (stock_video / ai_video / motion_graphic) koy.
-- STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR!
-- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): Google Flow AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!
-- ANTİK / TARİHÎ BELGESEL STOK KURALI: "stock_video" ve "stock_image" tiplerini YALNIZCA zamansız doğa, gökyüzü, dağ, bozkır, ateş, su, nehir, bulutlar, yıldızlı gece veya gerçek bilinen coğrafya/arkeoloji sahnelerine ata; antik insan, topluluk veya ritüel canlandırmalarını ASLA stok yapma — bunları mutlaka "ai_video", "ai_image" veya "motion_graphic" olarak planla!`
+- ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (${dynamicTypesLabel}) seç.` : 'İlk giriş penceresi esnek.'}
+- ARDIŞIK STATİK SINIRI: En fazla ${flowCfg.maxConsecutiveStatic} statik sahne (ai_image / stock_image) art arda gelebilir; hemen ardından mutlaka dinamik bir sahne (${dynamicTypesLabel}) koy.
+- STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR!${allowAiVideoInPlan ? '\n- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): Google Flow AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn\'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!' : '\n- YZ VİDEO KAPALI (%0): Hiçbir sahneye "ai_video" atama; dinamik sahneleri yalnızca "motion_graphic" ve "stock_video" olarak planla!'}
+- ANTİK / TARİHÎ BELGESEL STOK KURALI: "stock_video" ve "stock_image" tiplerini YALNIZCA zamansız doğa, gökyüzü, dağ, bozkır, ateş, su, nehir, bulutlar, yıldızlı gece veya gerçek bilinen coğrafya/arkeoloji sahnelerine ata; antik insan, topluluk veya ritüel canlandırmalarını ASLA stok yapma — bunları mutlaka ${allowAiVideoInPlan ? '"ai_video", "ai_image" veya "motion_graphic"' : '"ai_image" veya "motion_graphic"'} olarak planla!`
         : '';
 
       const systemInstruction = `Sen ödüllü bir belgesel yönetmeni, tarih danışmanı ve Nano Banana / Gemini görsel prompt uzmanısın.
@@ -6395,6 +8326,7 @@ GÖRSEL PROMPT ÜRETİM KURALLARI (NANO BANANA / GEMINI OPTİMİZASYONU — KES�
 "imagePrompt" içinde aşağıdaki kelimeleri ve türevlerini ASLA kullanma:
 - Sinema / çerçeve tetikleyicileri: "film", "film still", "film frame", "movie", "cinema", "cinematic", "cinematography", "anamorphic", "widescreen", "letterbox", "black bars", "borders", "vignette", "screenshot"
 - Teknik boyut ve çözünürlük ifadeleri: "16:9", "aspect ratio", "1K", "2K", "4K", "8K", "resolution", "HD", "UHD"
+- Yazı / tipografi / ekran metni tetikleyicileri: "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "words appearing on screen", "kinetic typography", "on-screen text" (YZ Resim ve YZ Video her zaman yazısız, gerçekçi tarihsel/atmosferik görseller olmalıdır; yazılı vurgu gereken sahneler yalnızca Türkçe metinli "motion_graphic" olarak planlanır; belgesel dili Türkçe olduğu için görünür her türlü metin KESİNLİKLE Türkçe olmalıdır.)
 (En-boy oranı ve çözünürlük arayüzden ayarlanır; prompt içine kesinlikle yazılmaz.)
 
 2. YERİNE KULLANILACAK BELGESEL FOTOĞRAFÇILIK DİLİ:
@@ -6455,7 +8387,7 @@ NUMARALI VE ZAMAN DAMGALI TRANSKRİPT BLOĞU ([SEG #${resolvedBlockStartIdx}] ..
 ${transcriptBlock}
 
 ${isHybridMode
-  ? `Yukarıdaki segment aralığı ([SEG #${resolvedBlockStartIdx}] -> [SEG #${resolvedBlockEndIdx}]) için kesintisiz (startSegIdx/endSegIdx boşluksuz ve örtüşmesiz), 5 görsel tipini (motion_graphic, ai_video, stock_video, ai_image, stock_image) hedef oranlara ve editoryal akış kurallarına göre dağıtan, her sahnenin startSegIdx/endSegIdx/mediaType/cameraMotion/stockQueries/motionSpec/imagePrompt alanlarını eksiksiz dolduran hibrit belgesel sahne planını JSON dizisi olarak üret.`
+  ? `Yukarıdaki segment aralığı ([SEG #${resolvedBlockStartIdx}] -> [SEG #${resolvedBlockEndIdx}]) için kesintisiz (startSegIdx/endSegIdx boşluksuz ve örtüşmesiz), ${allowAiVideoInPlan ? '5 görsel tipini (motion_graphic, ai_video, stock_video, ai_image, stock_image)' : 'YZ videosuz 4 görsel tipini (motion_graphic, stock_video, ai_image, stock_image — ASLA ai_video kullanma!)'} hedef oranlara ve editoryal akış kurallarına göre dağıtan, AI-öncelikli zenginleştirme kurallarına uygun olarak her sahnenin startSegIdx/endSegIdx/mediaType/cameraMotion/bağlamsal stockQueries/sahneye özel Türkçe motionSpec/imagePrompt alanlarını eksiksiz dolduran hibrit belgesel sahne planını JSON dizisi olarak üret.`
   : `Yukarıdaki segment aralığı ([SEG #${resolvedBlockStartIdx}] -> [SEG #${resolvedBlockEndIdx}]) için kesintisiz (startSegIdx/endSegIdx boşluksuz ve örtüşmesiz), her sahnesi en fazla ${maxSec} saniye süren, 55-85 kelimelik, yasaklı sinema/çözünürlük/olumsuz "no..." ifadelerinden tamamen arındırılmış, HER TEKİL imagePrompt METNİNİN İÇİNE sahnenin geçtiği yüzyılı/yılı İngilizce olarak açıkça yazan (örn. "7th-century CE", "in 610 CE"), "full-frame edge-to-edge photograph" ile biten sahne planını JSON dizisi olarak üret.`}`;
 
       type RawMotionSpec = {
@@ -6479,6 +8411,9 @@ ${isHybridMode
 
       type NormalizedMotionSpec = {
         template: MotionTemplateServer;
+        customHtmlPath?: string;
+        inlineHtml?: string;
+        renderedPath?: string;
         data: Record<string, unknown>;
       };
 
@@ -6496,6 +8431,10 @@ ${isHybridMode
         cameraMotion?: CameraMotionServer;
         stockQueries?: string[];
         motionSpec?: NormalizedMotionSpec;
+        isFallbackSplit?: boolean;
+        warningNote?: string;
+        _aiMotionSpecProvided?: boolean;
+        _aiStockQueriesProvided?: boolean;
       };
 
       const EXPLICIT_MUHAMMAD_RE =
@@ -6829,6 +8768,129 @@ ${isHybridMode
           unknown
         >;
 
+        const sharedBackdropFields: Record<string, unknown> = {};
+        if (typeof d.imagePath === 'string' && d.imagePath.trim()) {
+          sharedBackdropFields.imagePath = d.imagePath.trim();
+        }
+        if (typeof d.backgroundImage === 'string' && d.backgroundImage.trim()) {
+          sharedBackdropFields.backgroundImage = d.backgroundImage.trim();
+        }
+        if (typeof d.leftImagePath === 'string' && d.leftImagePath.trim()) {
+          sharedBackdropFields.leftImagePath = d.leftImagePath.trim();
+        }
+        if (typeof d.rightImagePath === 'string' && d.rightImagePath.trim()) {
+          sharedBackdropFields.rightImagePath = d.rightImagePath.trim();
+        }
+        if (d.needsAiBackdrop === true) {
+          sharedBackdropFields.needsAiBackdrop = true;
+        }
+        if (typeof d.visualPrompt === 'string' && d.visualPrompt.trim()) {
+          sharedBackdropFields.visualPrompt = truncateAtCleanBoundary(d.visualPrompt.trim(), 280);
+        }
+
+        if (template === 'annotated_photo') {
+          const rawCallouts = Array.isArray(d.callouts) ? d.callouts : [];
+          const callouts = rawCallouts
+            .map((c, idx) => {
+              const obj = c as { x?: unknown; y?: unknown; label?: unknown; detail?: unknown };
+              const label = truncateAtCleanBoundary(String(obj?.label || '').trim(), 54);
+              if (!label) return null;
+              const rawX = Number(obj?.x);
+              const rawY = Number(obj?.y);
+              const x = Number.isFinite(rawX)
+                ? Math.max(12, Math.min(88, Math.round(rawX)))
+                : 28 + idx * 22;
+              const y = Number.isFinite(rawY)
+                ? Math.max(18, Math.min(82, Math.round(rawY)))
+                : 44 + (idx % 2) * 18;
+              const detail = truncateAtCleanBoundary(String(obj?.detail || '').trim(), 120);
+              return { x, y, label, ...(detail ? { detail } : {}) };
+            })
+            .filter((x): x is { x: number; y: number; label: string; detail?: string } => Boolean(x))
+            .slice(0, 3);
+          const finalCallouts =
+            callouts.length >= 2
+              ? callouts
+              : [
+                  {
+                    x: 32,
+                    y: 46,
+                    label: cleanTitle,
+                    detail: truncateAtCleanBoundary(sceneTranscript || cleanEra || cleanTitle, 110),
+                  },
+                  {
+                    x: 68,
+                    y: 40,
+                    label: cleanEra || 'Tarihsel Detay',
+                    detail: 'Dönemin özgün mimari ve kültürel izleri.',
+                  },
+                ];
+          return {
+            template: 'annotated_photo',
+            data: {
+              ...sharedBackdropFields,
+              badge: truncateAtCleanBoundary(
+                String(d.badge || d.era || cleanEra || 'TARİHSEL İNCELEME').trim(),
+                56
+              ),
+              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
+              callouts: finalCallouts,
+            },
+          };
+        }
+
+        if (template === 'parallax_stage') {
+          const rawAtmos = String(d.atmosphere || 'dust_rays').trim().toLowerCase();
+          const atmosphere = VALID_PARALLAX_ATMOS.has(rawAtmos) ? rawAtmos : 'dust_rays';
+          const layout = d.layout === 'left' ? 'left' : 'bottom';
+          return {
+            template: 'parallax_stage',
+            data: {
+              ...sharedBackdropFields,
+              atmosphere,
+              era: truncateAtCleanBoundary(
+                String(d.era || d.year || d.eraLabel || cleanEra).trim(),
+                56
+              ),
+              title: truncateAtCleanBoundary(String(d.title || d.headline || cleanTitle).trim(), 72),
+              subtitle: truncateAtCleanBoundary(
+                String(d.subtitle || d.caption || d.subtext || sceneTranscript || '').trim(),
+                180
+              ),
+              layout,
+            },
+          };
+        }
+
+        if (template === 'split_compare') {
+          const leftPoints = (Array.isArray(d.leftPoints) ? d.leftPoints : [])
+            .map((p) => truncateAtCleanBoundary(String(p || '').trim(), 96))
+            .filter(Boolean)
+            .slice(0, 4);
+          const rightPoints = (Array.isArray(d.rightPoints) ? d.rightPoints : [])
+            .map((p) => truncateAtCleanBoundary(String(p || '').trim(), 96))
+            .filter(Boolean)
+            .slice(0, 4);
+          if (leftPoints.length === 0 || rightPoints.length === 0) {
+            return buildSmartFallbackMotionSpec(cleanTitle, sceneTranscript, cleanEra);
+          }
+          return {
+            template: 'split_compare',
+            data: {
+              ...sharedBackdropFields,
+              era: truncateAtCleanBoundary(String(d.era || cleanEra || 'KARŞILAŞTIRMALI ANALİZ').trim(), 52),
+              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 76),
+              leftTitle: truncateAtCleanBoundary(String(d.leftTitle || 'Önceki Dönem').trim(), 48),
+              leftSubtitle: truncateAtCleanBoundary(String(d.leftSubtitle || '').trim(), 44),
+              leftPoints,
+              rightTitle: truncateAtCleanBoundary(String(d.rightTitle || 'Yeni Dönem').trim(), 48),
+              rightSubtitle: truncateAtCleanBoundary(String(d.rightSubtitle || '').trim(), 44),
+              rightPoints,
+              verdict: truncateAtCleanBoundary(String(d.verdict || '').trim(), 145),
+            },
+          };
+        }
+
         if (template === 'cinematic_scene') {
           const rawTheme = String(d.theme || '').trim() as CinematicSceneThemeServer;
           const theme: CinematicSceneThemeServer = VALID_CINEMATIC_THEMES_SERVER.has(rawTheme)
@@ -6853,6 +8915,7 @@ ${isHybridMode
           return {
             template: 'cinematic_scene',
             data: {
+              ...sharedBackdropFields,
               theme,
               eraLabel: truncateAtCleanBoundary(String(d.eraLabel || '').trim() || cleanEra, 48),
               headline,
@@ -6885,6 +8948,7 @@ ${isHybridMode
           return {
             template: 'data_chart',
             data: {
+              ...sharedBackdropFields,
               title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
               subtitle: truncateAtCleanBoundary(
                 String(d.subtitle || cleanEra || 'Tarihsel Karşılaştırma').trim(),
@@ -6919,6 +8983,7 @@ ${isHybridMode
           return {
             template: 'timeline_bar',
             data: {
+              ...sharedBackdropFields,
               title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
               events,
             },
@@ -6957,6 +9022,7 @@ ${isHybridMode
           return {
             template: 'route_map',
             data: {
+              ...sharedBackdropFields,
               title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
               region: truncateAtCleanBoundary(
                 String(d.region || cleanEra || 'Tarihsel Coğrafya').trim(),
@@ -6981,6 +9047,7 @@ ${isHybridMode
         return {
           template: 'highlighter_doc',
           data: {
+            ...sharedBackdropFields,
             sourceLabel: truncateAtCleanBoundary(
               String(d.sourceLabel || '').trim() || cleanEra || cleanTitle,
               64
@@ -7036,9 +9103,15 @@ ${isHybridMode
           }
 
           const rawType = String(item.mediaType || '').trim() as SceneMediaTypeServer;
-          const mediaType: SceneMediaTypeServer = VALID_MEDIA_TYPES.has(rawType)
+          let mediaType: SceneMediaTypeServer = VALID_MEDIA_TYPES.has(rawType)
             ? rawType
             : 'ai_image';
+          if (!allowAiVideoInPlan && mediaType === 'ai_video') {
+            mediaType =
+              flowCfg.sceneRatios.motion_graphic >= flowCfg.sceneRatios.stock_video
+                ? 'motion_graphic'
+                : 'stock_video';
+          }
           const rawMotion = String(item.cameraMotion || '').trim() as CameraMotionServer;
           const cameraMotion: CameraMotionServer = VALID_CAMERA_MOTION_SET.has(rawMotion)
             ? rawMotion
@@ -7049,13 +9122,24 @@ ${isHybridMode
               ? sanitizeAiVideoPrompt(item.imagePrompt || '', cleanTitle, sceneSegText, cleanEra)
               : sanitizeDocumentaryPrompt(item.imagePrompt || '', cleanTitle, sceneSegText, cleanEra);
 
+          const rawValidStockQueries = Array.isArray(item.stockQueries)
+            ? item.stockQueries.map((q) => String(q || '').trim()).filter((q) => q.length >= 3)
+            : [];
+          const hasAiStockQueries = rawValidStockQueries.length >= 2;
           const stockQueries =
             mediaType === 'stock_video' || mediaType === 'stock_image'
               ? sanitizeStockQueries(item.stockQueries, cleanTitle, cleanEra)
-              : Array.isArray(item.stockQueries) && item.stockQueries.length > 0
+              : rawValidStockQueries.length > 0
                 ? sanitizeStockQueries(item.stockQueries, cleanTitle, cleanEra)
                 : undefined;
 
+          const hasAiMotionSpec = Boolean(
+            item.motionSpec &&
+              VALID_MOTION_TEMPLATES.has(String(item.motionSpec.template || '').trim() as MotionTemplateServer) &&
+              item.motionSpec.data &&
+              typeof item.motionSpec.data === 'object' &&
+              Object.keys(item.motionSpec.data).length > 0
+          );
           const motionSpec =
             mediaType === 'motion_graphic'
               ? sanitizeMotionSpec(item.motionSpec, cleanTitle, sceneSegText, cleanEra)
@@ -7075,26 +9159,23 @@ ${isHybridMode
             ...(isStaticMediaType(mediaType) ? { cameraMotion } : {}),
             ...(stockQueries ? { stockQueries } : {}),
             ...(motionSpec ? { motionSpec } : {}),
+            _aiMotionSpecProvided: hasAiMotionSpec,
+            _aiStockQueriesProvided: hasAiStockQueries,
           };
         });
       };
 
       const parseJsonScenes = (text: string): RawSceneItem[] => {
-        const cleaned = (text || '[]')
-          .trim()
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/```\s*$/i, '')
-          .trim();
-        const parsed = JSON.parse(cleaned) as RawSceneItem[];
-        return Array.isArray(parsed)
-          ? parsed.filter(
-              (item) =>
-                item &&
-                ((typeof item.imagePrompt === 'string' && item.imagePrompt.trim()) ||
-                  (isHybridMode && typeof item.title === 'string' && item.title.trim()))
-            )
-          : [];
+        const parsed = parseJsonArrayFromLlmResponse<RawSceneItem>(text || '[]');
+        return parsed.filter(
+          (item) =>
+            item &&
+            ((typeof item.imagePrompt === 'string' && item.imagePrompt.trim()) ||
+              (isHybridMode && typeof item.title === 'string' && item.title.trim()))
+        );
       };
+
+      const llmConfig = resolveLlmConfigFromRequest(req);
 
       const { response, modelUsed: mainModelUsed } = await generateContentWithKeyAndModelFailover({
         keyPool,
@@ -7102,6 +9183,7 @@ ${isHybridMode
         contents: prompt,
         label: logLabel,
         prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+        llmConfig,
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -7128,13 +9210,15 @@ ${isHybridMode
         firstNum
       );
 
-      // Automatic split & anti-clone protection:
-      // 1) Priority Mega-Scene Re-Plan: any scene exceeding Math.max(45, maxSec * 2.5) seconds is
-      //    automatically re-sent to Gemini AT MOST ONCE for its [startSegIdx..endSegIdx] slice to
-      //    generate genuine, distinct topic sub-scenes BEFORE any deterministic split runs.
-      // 2) Smart Deterministic Split Guard: if a minor over-cap scene still requires splitting,
-      //    cap consecutive fallback parts at MAX_DETERMINISTIC_CLONE_PARTS (3) with a warning and
-      //    enrich part 2+ titles/prompts from each sub-scene's own transcriptSnippet.
+      // Automatic split & anti-clone protection (Module 2 — Zero 11s/18s Clone Trap):
+      // 1) NEVER split healthy scenes within `maxSec * 1.15` just because of `ai_video` (11.5s)
+      //    or static image (18.5s) duration limits! Instead, Pass 3 (`rebalanceSceneMediaTypes`)
+      //    swaps/reassigns media types cleanly so >11.5s scenes never get `ai_video` and >18.5s
+      //    scenes never get static images without cloning any scene.
+      // 2) Priority Giant-Scene AI Repair: scenes exceeding `Math.max(maxSec * 1.8, 35)` are
+      //    automatically re-planned via targeted LLM call for their exact transcript slice.
+      // 3) Deterministic fallback split ONLY runs as a last resort when `durationSec > maxSec * 1.5`
+      //    AND AI repair/split failed!
       const framingFallbacks = [
         { suffix: ' (Geniş Plan)', prefix: 'Wide-angle historical documentary photograph, ' },
         { suffix: ' (Orta Plan)', prefix: 'Medium shot historical documentary photograph capturing subjects and authentic period atmosphere, ' },
@@ -7142,30 +9226,25 @@ ${isHybridMode
         { suffix: ' (Alternatif Açı)', prefix: 'Low-angle authentic editorial documentary photograph, ' },
       ];
 
-      const AI_VIDEO_MAX_SCENE_SEC = 11;
+      const SAFE_NO_SPLIT_LIMIT_SEC = Number((maxSec * 1.15).toFixed(2));
+      const FALLBACK_SPLIT_HARD_MIN_SEC = Number((maxSec * 1.5).toFixed(2));
 
-      const getSceneCapSec = (sc: NormalizedScene): number => {
-        if (isHybridMode && sc.mediaType === 'ai_video') {
-          return Math.min(maxSec, AI_VIDEO_MAX_SCENE_SEC);
-        }
-        if (isHybridMode && isStaticMediaType(sc.mediaType)) {
-          return Math.min(maxSec, flowCfg.maxStaticImageSec);
-        }
-        return maxSec;
-      };
-
-      const enforceDeterministicCap = (sc: NormalizedScene): NormalizedScene[] => {
-        const cap = getSceneCapSec(sc);
-        const capSlack = isHybridMode && isStaticMediaType(sc.mediaType) ? 0.01 : 0.5;
-        if (sc.durationSec <= cap + capSlack) return [sc];
-        const rawParts = Math.max(2, Math.ceil(sc.durationSec / cap));
-        const safeParts = Math.min(rawParts, MAX_DETERMINISTIC_CLONE_PARTS);
-        if (rawParts > MAX_DETERMINISTIC_CLONE_PARTS) {
-          console.warn(
-            `[/${logLabel}] WARN: deterministic split capped at ${MAX_DETERMINISTIC_CLONE_PARTS} parts (requested ${rawParts} for "${sc.title}", ${sc.durationSec.toFixed(1)}s) to prevent mass scene cloning.`
-          );
-        }
+      const enforceDeterministicCap = (
+        sc: NormalizedScene,
+        reasonNote?: string
+      ): NormalizedScene[] => {
+        // NEVER clone-split healthy scenes <= maxSec * 1.5!
+        if (sc.durationSec <= FALLBACK_SPLIT_HARD_MIN_SEC + 1e-6) return [sc];
+        const rawParts = Math.max(2, Math.ceil(sc.durationSec / maxSec));
+        const availableSegs = Math.max(2, sc.endSegIdx - sc.startSegIdx + 1);
+        const safeParts = Math.min(rawParts, availableSegs, 24);
+        console.warn(
+          `[/${logLabel}] WARN: last-resort deterministic fallback split (${safeParts} parts, target <= ${maxSec}s for giant "${sc.title}", ${sc.durationSec.toFixed(1)}s > ${FALLBACK_SPLIT_HARD_MIN_SEC}s).`
+        );
         const subRanges = splitAnchoredSceneSegmentRange(sc, safeParts, blockSegByIdx);
+        const explicitWarning =
+          reasonNote ||
+          `AI aralık tamiri başarısız olduğu için son çare yedek bölme uygulandı (${Math.round(sc.durationSec)} sn → ${subRanges.length} parça, hedef maks. ${maxSec} sn) — bu aralığı yenilemeniz önerilir.`;
         return subRanges.map((sr, p) => {
           const fb = framingFallbacks[p % framingFallbacks.length];
           const distinctTitle = deriveDistinctSubSceneTitle(
@@ -7192,6 +9271,8 @@ ${isHybridMode
             endSec: sr.endSec,
             durationSec: sr.durationSec,
             transcriptSnippet: sr.transcriptSnippet,
+            isFallbackSplit: true,
+            warningNote: explicitWarning,
             imagePrompt:
               sc.mediaType === 'ai_video'
                 ? sanitizeAiVideoPrompt(enrichedRawPrompt, distinctTitle, subContextText, sc.era)
@@ -7205,20 +9286,26 @@ ${isHybridMode
               ? { cameraMotion: VALID_CAMERA_MOTIONS[(p + 1) % VALID_CAMERA_MOTIONS.length] }
               : {}),
             ...(isHybridMode && (sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image')
-              ? { stockQueries: sanitizeStockQueries(p === 0 ? sc.stockQueries : undefined, distinctTitle, sc.era) }
+              ? {
+                  stockQueries: sanitizeStockQueries(p === 0 ? sc.stockQueries : undefined, distinctTitle, sc.era),
+                  _aiStockQueriesProvided: p === 0 ? sc._aiStockQueriesProvided : false,
+                }
               : {}),
             ...(isHybridMode && sc.mediaType === 'motion_graphic' && p > 0
-              ? { motionSpec: sanitizeMotionSpec(undefined, distinctTitle, subContextText, sc.era) }
+              ? {
+                  motionSpec: sanitizeMotionSpec(undefined, distinctTitle, subContextText, sc.era),
+                  _aiMotionSpecProvided: false,
+                }
               : {}),
           };
         });
       };
 
-      // Priority Pass 0: Detect & auto-replan mega-scenes (> Math.max(45, maxSec * 2.5)) AT MOST ONCE
+      // Priority Pass 0: Detect & auto-repair giant scenes (> Math.max(maxSec * 1.8, 35)) AT MOST ONCE
       const megaThresholdSec = getMegaSceneThresholdSec(maxSec);
       const megaHits = detectMegaScenes(initialScenes, maxSec);
       const megaHitIndexSet = new Set<number>(megaHits.map((h) => h.index));
-      const postMegaScenes: Array<{ scene: NormalizedScene; alreadyReplanned: boolean }> = [];
+      const postMegaScenes: Array<{ scene: NormalizedScene; alreadyReplanned: boolean; repairFailed?: boolean }> = [];
       let megaScenesReplannedCount = 0;
 
       for (let i = 0; i < initialScenes.length; i++) {
@@ -7232,41 +9319,42 @@ ${isHybridMode
           (seg) => seg.segIdx >= sc.startSegIdx && seg.segIdx <= sc.endSegIdx
         );
         if (subSegs.length < 2) {
-          postMegaScenes.push({ scene: sc, alreadyReplanned: true });
+          postMegaScenes.push({ scene: sc, alreadyReplanned: true, repairFailed: true });
           continue;
         }
 
         const megaIdealDur = Math.max(10, Math.min(24, Math.round(maxSec * 0.72)));
         const megaTargetParts = Math.max(
-          3,
-          Math.min(Math.min(24, subSegs.length), Math.ceil(sc.durationSec / megaIdealDur))
+          Math.ceil(sc.durationSec / maxSec),
+          Math.min(Math.min(28, subSegs.length), Math.ceil(sc.durationSec / megaIdealDur))
         );
         try {
           console.warn(
-            `[/${logLabel}] Mega-scene detected ("${sc.title}", ${sc.durationSec.toFixed(1)}s > ${megaThresholdSec}s, SEG #${sc.startSegIdx}..#${sc.endSegIdx}). Re-planning into ~${megaTargetParts} distinct topic scenes via Gemini (1 retry max)...`
+            `[/${logLabel}] Giant scene detected ("${sc.title}", ${sc.durationSec.toFixed(1)}s > ${megaThresholdSec}s, SEG #${sc.startSegIdx}..#${sc.endSegIdx}). Sending targeted Gemini repair request for ~${megaTargetParts} distinct scenes (max ${maxSec}s)...`
           );
           const subTranscript = formatIndexedSegmentsForPrompt(subSegs, false);
-          const megaReplanPrompt = `KRİTİK DÜZELTME — DEV SAHNE YENİDEN PLANLAMA:
-Önceki yanıtta ${Math.round(sc.durationSec)} saniyelik geniş bir bölüm ([SEG #${sc.startSegIdx}] – [SEG #${sc.endSegIdx}], ${sc.startSec.toFixed(2)}s – ${sc.endSec.toFixed(2)}s) tek bir dev sahne ("${sc.title}") olarak geçiştirildi.
+          const megaReplanPrompt = `KRİTİK ARALIK TAMİRİ — DEV SAHNE YENİDEN PLANLAMA:
+Önceki yanıtta ${Math.round(sc.durationSec)} saniyelik geniş bir bölüm ([SEG #${sc.startSegIdx}] – [SEG #${sc.endSegIdx}], ${sc.startSec.toFixed(2)}s – ${sc.endSec.toFixed(2)}s) tek bir dev sahne ("${sc.title}") olarak bırakıldı.
 
-GÖREVİN: Bu aralığı aynı başlığı veya kamera açılarını klonlamadan, anlatıcının her satırda bahsettiği GERÇEK konuya, olaya, mekâna veya kavrama göre yaklaşık ${megaTargetParts} adet FARKLI ve kesintisiz belgesel sahnesine böl!
+GÖREVİN: Sadece bu zaman aralığı için Maks. ${maxSec} sn kuralına uygun, her biri farklı ve anlatımla birebir uyumlu yaklaşık ${megaTargetParts} adet sahne üret!
 ${styleNote}
 
 ZORUNLU KURALLAR:
 - Yaklaşık ${megaTargetParts} adet FARKLI başlıklı ve FARKLI konulu sahne üret; HİÇBİR sahne ${maxSec} saniyeyi aşmasın (ideal ${Math.max(8, Math.round(maxSec * 0.5))}–${Math.round(maxSec * 0.85)} sn).
 - İlk sahne KESİNLİKLE startSegIdx = ${sc.startSegIdx}, son sahne KESİNLİKLE endSegIdx = ${sc.endSegIdx} olsun; boşluk veya örtüşme olmasın (sahne[i+1].startSegIdx = sahne[i].endSegIdx + 1).
-- ASLA aynı başlığı "(Orta Plan)", "(Yakın Detay)" gibi kopyalayarak tekrarlama! Her sahnenin başlığı ve görsel betimlemesi kendi segment metnine birebir uysun.
-${isHybridMode ? `- 5 medya tipini (motion_graphic %${flowCfg.sceneRatios.motion_graphic}, ai_video %${flowCfg.sceneRatios.ai_video}, stock_video %${flowCfg.sceneRatios.stock_video}, ai_image %${flowCfg.sceneRatios.ai_image}, stock_image %${flowCfg.sceneRatios.stock_image}) dengeli dağıt; ardışık en fazla ${flowCfg.maxConsecutiveStatic} statik görsel kullan ve statik görselleri ${flowCfg.maxStaticImageSec} sn ile sınırla.\n` : ''}- HER BİR sahnenin İngilizce "imagePrompt" metninde dönemin yüzyıl/yıl bilgisini açıkça belirt (Dönem bağlamı: ${sc.era || 'Belgesel dönemi'}).
+- ASLA aynı başlığı veya promptu "(Orta Plan)", "(Yakın Detay)", " — " ile klonlama! Her sahnenin başlığı, görsel betimlemesi ve stok/animasyon verisi kendi transkript satırlarına birebir uysun.
+${isHybridMode ? `- ${allowAiVideoInPlan ? `5 medya tipini (motion_graphic %${flowCfg.sceneRatios.motion_graphic}, ai_video %${flowCfg.sceneRatios.ai_video}, stock_video %${flowCfg.sceneRatios.stock_video}, ai_image %${flowCfg.sceneRatios.ai_image}, stock_image %${flowCfg.sceneRatios.stock_image})` : `4 medya tipini (motion_graphic %${flowCfg.sceneRatios.motion_graphic}, stock_video %${flowCfg.sceneRatios.stock_video}, ai_image %${flowCfg.sceneRatios.ai_image}, stock_image %${flowCfg.sceneRatios.stock_image} — ai_video = %0, HİÇBİR sahneye ai_video atama!)`} dengeli dağıt; ardışık en fazla ${flowCfg.maxConsecutiveStatic} statik görsel kullan, statik görselleri ${flowCfg.maxStaticImageSec} sn ile sınırla; her motion_graphic sahnesi için sahneye özel TÜRKÇE motionSpec, her stock sahnesi için bağlamsal İngilizce stockQueries üret.\n` : ''}- HER BİR sahnenin İngilizce "imagePrompt" metninde dönemin yüzyıl/yıl bilgisini açıkça belirt (Dönem bağlamı: ${sc.era || 'Belgesel dönemi'}).
 
 BU ARALIĞIN NUMARALI TRANSKRİPTİ:
 ${subTranscript}`;
 
           const { response: megaRes } = await generateContentWithKeyAndModelFailover({
             keyPool,
-            requestedModel: mainModelUsed,
+            requestedModel: model,
             contents: megaReplanPrompt,
             label: `${logLabel}:mega-replan`,
             prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+            llmConfig,
             config: {
               systemInstruction,
               responseMimeType: 'application/json',
@@ -7296,27 +9384,27 @@ ${subTranscript}`;
           }
         } catch (megaErr) {
           console.warn(
-            `[/${logLabel}] mega-scene auto-replan failed, falling back to capped split:`,
+            `[/${logLabel}] mega-scene auto-replan failed, falling back to maxSec-targeted split with warning:`,
             megaErr instanceof Error ? megaErr.message : megaErr
           );
         }
 
-        postMegaScenes.push({ scene: sc, alreadyReplanned: true });
+        postMegaScenes.push({ scene: sc, alreadyReplanned: true, repairFailed: true });
       }
 
       const refinedScenes: NormalizedScene[] = [];
       let splitApiCallsUsed = 0;
       const MAX_SPLIT_CALLS_PER_BLOCK = 5;
 
-      for (const { scene: sc, alreadyReplanned } of postMegaScenes) {
-        const cap = getSceneCapSec(sc);
-        const capSlack = isHybridMode && isStaticMediaType(sc.mediaType) ? 0.01 : 0.5;
-        if (sc.durationSec <= cap + capSlack) {
+      for (const { scene: sc, alreadyReplanned, repairFailed } of postMegaScenes) {
+        // NEVER split healthy scenes within maxSec * 1.15 (media-type compatibility is handled via swap in Pass 3)
+        if (sc.durationSec <= SAFE_NO_SPLIT_LIMIT_SEC + 1e-6) {
           refinedScenes.push(sc);
           continue;
         }
 
-        const splitTargetDur = Math.max(6, Math.min(36, Math.round(cap * 0.75)));
+        const cap = maxSec;
+        const splitTargetDur = Math.max(8, Math.min(36, Math.round(cap * 0.78)));
         const targetParts = Math.max(2, Math.ceil(sc.durationSec / splitTargetDur));
         const subSegs = orderedBlockSegs.filter(
           (seg) => seg.segIdx >= sc.startSegIdx && seg.segIdx <= sc.endSegIdx
@@ -7342,7 +9430,7 @@ KURALLAR:
 - Tam olarak ${targetParts} alt sahne üret; her biri en fazla ${cap} saniye (ideal ~${Math.round(sc.durationSec / targetParts)} sn) olsun.
 - İlk alt sahne KESİNLİKLE startSegIdx = ${sc.startSegIdx}, son alt sahne KESİNLİKLE endSegIdx = ${sc.endSegIdx} olsun; boşluk veya örtüşme olmasın (alt[i+1].startSegIdx = alt[i].endSegIdx + 1).
 - Her alt sahneye kendi transkript satırına uygun FARKLI bir başlık, açı ve odak yaz (aynı başlığı tekrarlama).
-${isHybridMode ? '- Alt sahnelerde ardışık statik görsel oluşmaması için mümkünse dinamik (stock_video / ai_video / motion_graphic) ve statik tipleri dengeli karıştır.\n' : ''}- Sinema/film/çözünürlük kelimeleri (ai_image için) ve olumsuz "no ..." kalıpları KESİNLİKLE yasak; her ai_image promptu 55-85 kelime, pozitif tarihsel betimlemeli ve "full-frame edge-to-edge photograph" ile bitsin.
+${isHybridMode ? `- Alt sahnelerde ardışık statik görsel oluşmaması için mümkünse dinamik (${dynamicTypesLabel}${allowAiVideoInPlan ? '' : ' — ai_video KAPALI, asla kullanma!'}) ve statik tipleri dengeli karıştır; her motion_graphic için sahneye özel TÜRKÇE motionSpec, her stock sahnesi için bağlamsal İngilizce stockQueries üret.\n` : ''}- Sinema/film/çözünürlük kelimeleri (ai_image için) ve olumsuz "no ..." kalıpları KESİNLİKLE yasak; her ai_image promptu 55-85 kelime, pozitif tarihsel betimlemeli ve "full-frame edge-to-edge photograph" ile bitsin.
 - HER BİR alt sahnenin İngilizce "imagePrompt" metninin İÇİNE sahnenin yüzyılını veya yılını (örn. "7th-century CE", "in 610 CE", "6th-century BCE") ve o yüzyıla özgü dönem kıyafetlerini/mimarisini MUTLAKA açıkça yaz.
 - Sahne yalnızca Hz. Muhammed hakkında ise tüm alt sahnelerde MUTLAKA "from behind" (arkadan görünüm) kullan ve yüzünü kesinlikle betimleme.
 - Sahne 9. yüzyıl öncesindeyse ve Arapça yazı/harf/hat geçiyorsa MUTLAKA "unvocalized Arabic" ifadesini kullan.
@@ -7352,10 +9440,11 @@ ${subTranscript}`;
 
             const { response: splitRes } = await generateContentWithKeyAndModelFailover({
               keyPool,
-              requestedModel: mainModelUsed,
+              requestedModel: model,
               contents: splitPrompt,
               label: `${logLabel}:split`,
               prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+              llmConfig,
               config: {
                 systemInstruction,
                 responseMimeType: 'application/json',
@@ -7390,8 +9479,15 @@ ${subTranscript}`;
           }
         }
 
-        // Capped, snippet-enriched deterministic fallback if split API call failed or budget reached
-        refinedScenes.push(...enforceDeterministicCap(sc));
+        // Last-resort deterministic split ONLY when scene truly exceeds maxSec * 1.5!
+        refinedScenes.push(
+          ...enforceDeterministicCap(
+            sc,
+            repairFailed
+              ? `AI dev sahne tamiri başarısız oldu; maks. ${cap} sn hedefiyle son çare yedek bölme uygulandı — bu aralığı yenilemeniz önerilir.`
+              : undefined
+          )
+        );
       }
 
       // Server-Side Editorial Rule Shield & 5-Type Ratio Rebalancer (v2 Hybrid Mode)
@@ -7446,22 +9542,23 @@ ${subTranscript}`;
           editorialAdjustments += 1;
         };
 
-        // Pass 1: Enforce Hook Dynamic Window — distribute across stock_video / ai_video / motion_graphic by largest target deficit
+        // Pass 1: Enforce Hook Dynamic Window — duration-aware (never assign ai_video to > 11.5s scenes)
         if (flowCfg.enforceHookDynamicWindow && flowCfg.hookDynamicWindowSec > 0) {
           for (const sc of refinedScenes) {
             if (sc.startSec < flowCfg.hookDynamicWindowSec && isStaticMediaType(sc.mediaType)) {
-              const targetDynamic = pickBestDynamicTypeByDeficit(
+              const targetDynamic = pickBestDynamicTypeByDeficitForDuration(
                 countsByType,
                 targetCounts,
                 flowCfg.sceneRatios,
-                dynamicRotCounter
+                dynamicRotCounter,
+                sc.durationSec
               );
               convertSceneToDynamic(sc, targetDynamic);
             }
           }
         }
 
-        // Pass 2: Enforce Max Consecutive Static — distribute converted scenes by largest dynamic target deficit
+        // Pass 2: Enforce Max Consecutive Static — duration-aware (never assign ai_video to > 11.5s scenes)
         const initialConsecutiveStatic =
           typeof previousConsecutiveStaticCount === 'number' &&
           Number.isFinite(previousConsecutiveStaticCount) &&
@@ -7477,11 +9574,12 @@ ${subTranscript}`;
           if (isStaticMediaType(sc.mediaType)) {
             consecutiveStatic += 1;
             if (consecutiveStatic > flowCfg.maxConsecutiveStatic) {
-              const targetDynamic = pickBestDynamicTypeByDeficit(
+              const targetDynamic = pickBestDynamicTypeByDeficitForDuration(
                 countsByType,
                 targetCounts,
                 flowCfg.sceneRatios,
-                dynamicRotCounter
+                dynamicRotCounter,
+                sc.durationSec
               );
               convertSceneToDynamic(sc, targetDynamic);
               consecutiveStatic = 0;
@@ -7502,7 +9600,7 @@ ${subTranscript}`;
           }
         }
 
-        // Pass 3: Rebalance all 5 media types to match studioFlow.sceneRatios targets
+        // Pass 3: Rebalance all active media types to match studioFlow.sceneRatios targets (strictly 0 ai_video when ratio=0)
         finalScenes = rebalanceSceneMediaTypes(refinedScenes, flowCfg, {
           previousConsecutiveStaticCount: initialConsecutiveStatic,
           getSceneTranscript: getSceneSegText,
@@ -7514,6 +9612,286 @@ ${subTranscript}`;
             editorialAdjustments += 1;
           },
         });
+
+        // Pass 4 (AI-First Enrichment — always active on new plans):
+        // If rebalancing or fallback splitting converted any scene to motion_graphic / stock_video / stock_image
+        // without AI-authored scene-specific Turkish motionSpec or contextual stockQueries, enrich them in one fast AI batch.
+        const scenesNeedingAiEnrich = finalScenes
+          .map((sc, idx) => {
+            const needMotion = sc.mediaType === 'motion_graphic' && !sc._aiMotionSpecProvided;
+            const needStock =
+              (sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image') &&
+              !sc._aiStockQueriesProvided;
+            return { idx, sc, needMotion, needStock };
+          })
+          .filter((entry) => entry.needMotion || entry.needStock);
+
+        if (scenesNeedingAiEnrich.length > 0) {
+          try {
+            const enrichPayloadText = scenesNeedingAiEnrich
+              .map(({ idx, sc, needMotion, needStock }) => {
+                const segText = getSceneSegText(sc) || sc.transcriptSnippet || sc.title;
+                const reqFields = [
+                  needMotion ? 'motionSpec (TÜRKÇE sahneye özel şablon verisi)' : null,
+                  needStock ? 'stockQueries (2-3 bağlamsal İngilizce yatay stok sorgusu)' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' + ');
+                return `[SCENE_IDX=${idx}] Tip: ${sc.mediaType} | Başlık: ${sc.title} | Dönem: ${sc.era || 'Belgesel dönemi'} | İstenen: ${reqFields}\nTranskript: ${truncateAtCleanBoundary(segText, 280)}`;
+              })
+              .join('\n\n');
+
+            const enrichSchema = {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  sceneIdx: { type: Type.INTEGER },
+                  stockQueries: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  motionSpec: {
+                    type: Type.OBJECT,
+                    properties: {
+                      template: {
+                        type: Type.STRING,
+                        enum: [
+                          'annotated_photo',
+                          'parallax_stage',
+                          'split_compare',
+                          'highlighter_doc',
+                          'data_chart',
+                          'timeline_bar',
+                          'route_map',
+                          'cinematic_scene',
+                        ],
+                      },
+                      data: {
+                        type: Type.OBJECT,
+                        properties: {
+                          badge: { type: Type.STRING },
+                          callouts: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                x: { type: Type.NUMBER },
+                                y: { type: Type.NUMBER },
+                                label: { type: Type.STRING },
+                                detail: { type: Type.STRING },
+                              },
+                            },
+                          },
+                          visualPrompt: { type: Type.STRING },
+                          atmosphere: {
+                            type: Type.STRING,
+                            enum: ['dust_rays', 'embers', 'mist', 'stars'],
+                          },
+                          era: { type: Type.STRING },
+                          leftTitle: { type: Type.STRING },
+                          leftSubtitle: { type: Type.STRING },
+                          leftPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          rightTitle: { type: Type.STRING },
+                          rightSubtitle: { type: Type.STRING },
+                          rightPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          verdict: { type: Type.STRING },
+                          sourceLabel: { type: Type.STRING },
+                          excerpt: { type: Type.STRING },
+                          highlights: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          paperStyle: { type: Type.STRING },
+                          title: { type: Type.STRING },
+                          subtitle: { type: Type.STRING },
+                          chartType: { type: Type.STRING },
+                          unit: { type: Type.STRING },
+                          items: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                label: { type: Type.STRING },
+                                value: { type: Type.NUMBER },
+                              },
+                            },
+                          },
+                          events: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                year: { type: Type.STRING },
+                                label: { type: Type.STRING },
+                                highlight: { type: Type.BOOLEAN },
+                              },
+                            },
+                          },
+                          region: { type: Type.STRING },
+                          stops: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                name: { type: Type.STRING },
+                                year: { type: Type.STRING },
+                                x: { type: Type.NUMBER },
+                                y: { type: Type.NUMBER },
+                              },
+                            },
+                          },
+                          theme: {
+                            type: Type.STRING,
+                            enum: [
+                              'eden_paradise',
+                              'sacred_temple',
+                              'cosmos_stars',
+                              'ancient_desert',
+                              'evolution_tree',
+                            ],
+                          },
+                          eraLabel: { type: Type.STRING },
+                          headline: { type: Type.STRING },
+                          subtext: { type: Type.STRING },
+                          keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        },
+                      },
+                    },
+                  },
+                },
+                required: ['sceneIdx'],
+              },
+            };
+
+            const enrichPrompt = `AI-ÖNCELİKLİ SAHNE ZENGİNLEŞTİRME (Belgesel Genel Bağlamı: ${truncateAtCleanBoundary(documentaryContext.trim() || 'Tarihsel belgesel', 220)}):
+Aşağıdaki sahneler editoryal dengeleme sonrasında animasyon (motion_graphic) veya doğal stok (stock_video / stock_image) tipine atandı.
+HER sahne için yalnızca kendi transkriptine ve dönemine birebir özel, zengin veri üret:
+- motion_graphic sahneleri için: 8 şablondan (annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) içeriğe en uygun olanı seç ve data alanlarını %100 TEMİZ TÜRKÇE metinle eksiksiz doldur (asla İngilizce görünür metin veya uydurma yer/veri yazma!). Yapı/eser/detay için annotated_photo, dönem/teori kıyaslaması için split_compare, atmosferik açılış için parallax_stage önceliklidir.
+- stock_video / stock_image sahneleri için: Sahnenin coğrafyasına, doğasına, mimarisine ve atmosferine birebir uyan 2–3 temiz İNGİLİZCE yatay stok arama sorgusu (stockQueries) yaz.
+
+ZENGİNLEŞTİRİLECEK SAHNELER:
+${enrichPayloadText}`;
+
+            const { response: enrichRes } = await generateContentWithKeyAndModelFailover({
+              keyPool,
+              requestedModel: model,
+              contents: enrichPrompt,
+              label: `${logLabel}:ai-first-enrich`,
+              prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+              llmConfig,
+              config: {
+                systemInstruction:
+                  'Sen Türkçe tarih belgeseli animasyon ve stok küratörüsün. Tüm motionSpec görünür metinleri KESİNLİKLE TÜRKÇE, tüm stockQueries arama ifadeleri ise bağlamsal ve yatay kadraja uygun İNGİLİZCE olmalıdır. Sadece geçerli JSON dizisi döndür.',
+                responseMimeType: 'application/json',
+                responseSchema: enrichSchema,
+              },
+            });
+
+            type EnrichItem = {
+              sceneIdx?: number;
+              stockQueries?: string[];
+              motionSpec?: RawMotionSpec;
+            };
+            const enrichItems = parseJsonArrayFromLlmResponse<EnrichItem>(enrichRes.text ?? '[]');
+            const needByIdx = new Map(scenesNeedingAiEnrich.map((e) => [e.idx, e]));
+            for (const item of enrichItems) {
+              const targetIdx = Number(item?.sceneIdx);
+              if (!Number.isInteger(targetIdx)) continue;
+              const entry = needByIdx.get(targetIdx);
+              if (!entry) continue;
+              const sc = finalScenes[targetIdx];
+              if (!sc) continue;
+              const segText = getSceneSegText(sc) || sc.transcriptSnippet || sc.title;
+              if (entry.needMotion && item.motionSpec && sc.mediaType === 'motion_graphic') {
+                sc.motionSpec = sanitizeMotionSpec(item.motionSpec, sc.title, segText, sc.era);
+                sc._aiMotionSpecProvided = true;
+              }
+              if (
+                entry.needStock &&
+                Array.isArray(item.stockQueries) &&
+                item.stockQueries.length > 0 &&
+                (sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image')
+              ) {
+                sc.stockQueries = sanitizeStockQueries(item.stockQueries, sc.title, sc.era);
+                sc._aiStockQueriesProvided = true;
+              }
+            }
+          } catch (enrichErr) {
+            console.warn(
+              `[/${logLabel}] AI-first post-rebalance enrichment skipped (fallbacks active):`,
+              enrichErr instanceof Error ? enrichErr.message : enrichErr
+            );
+          }
+        }
+
+        // Pass 5 (AI Custom Interactive HTML — governed by studioFlow.customHtmlRatioPct):
+        // Upgrades top visual-potential motion_graphic scenes into bespoke 1080p deterministic custom_html.
+        if (flowCfg.customHtmlRatioPct > 0) {
+          const motionIndices = finalScenes
+            .map((sc, idx) => ({ sc, idx }))
+            .filter(({ sc }) => sc.mediaType === 'motion_graphic' && sc.motionSpec?.template !== 'custom_html');
+          const desiredCustomCount = Math.min(
+            4,
+            motionIndices.length,
+            Math.round((motionIndices.length * flowCfg.customHtmlRatioPct) / 100)
+          );
+          if (desiredCustomCount > 0) {
+            const templatePriority = (tpl?: string): number => {
+              if (tpl === 'annotated_photo') return 5;
+              if (tpl === 'parallax_stage') return 4;
+              if (tpl === 'split_compare') return 3;
+              if (tpl === 'cinematic_scene') return 2;
+              return 1;
+            };
+            const pickedForCustom = [...motionIndices]
+              .sort((a, b) => {
+                const pa = templatePriority(a.sc.motionSpec?.template);
+                const pb = templatePriority(b.sc.motionSpec?.template);
+                if (pb !== pa) return pb - pa;
+                return b.sc.durationSec - a.sc.durationSec;
+              })
+              .slice(0, desiredCustomCount);
+
+            for (const { sc } of pickedForCustom) {
+              try {
+                const segText = getSceneSegText(sc) || sc.transcriptSnippet || sc.title;
+                const generated = await generateCustomMotionHtmlWithLlm({
+                  req,
+                  keyPool,
+                  llmConfig,
+                  requestedModel: model,
+                  title: sc.title,
+                  era: sc.era,
+                  transcriptExcerpt: segText,
+                  durationSec: sc.durationSec,
+                  visualPrompt:
+                    (typeof sc.motionSpec?.data?.visualPrompt === 'string'
+                      ? sc.motionSpec.data.visualPrompt
+                      : sc.imagePrompt) || undefined,
+                  label: `${logLabel}:custom-html`,
+                });
+                const prevData = (sc.motionSpec?.data || {}) as Record<string, unknown>;
+                sc.motionSpec = {
+                  template: 'custom_html',
+                  inlineHtml: generated.html,
+                  data: {
+                    ...prevData,
+                    title: sc.title,
+                    era: sc.era || '',
+                    subtitle: truncateAtCleanBoundary(segText, 180),
+                    ...(generated.usesSceneImage ? { usesSceneImage: true } : {}),
+                  },
+                };
+                if (!sc.stockQueries || sc.stockQueries.length === 0) {
+                  sc.stockQueries = sanitizeStockQueries(sc.stockQueries, sc.title, sc.era);
+                }
+              } catch (customErr) {
+                console.warn(
+                  `[/${logLabel}] custom_html auto-generation skipped for "${sc.title}" (built-in template retained):`,
+                  customErr instanceof Error ? customErr.message : customErr
+                );
+              }
+            }
+          }
+        }
       }
 
       const scenes = finalScenes.map((sc, idx) => ({
@@ -7533,6 +9911,8 @@ ${subTranscript}`;
           ? { stockQueries: sc.stockQueries }
           : {}),
         ...(isHybridMode && sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
+        ...(sc.isFallbackSplit ? { isFallbackSplit: true } : {}),
+        ...(sc.warningNote ? { warningNote: sc.warningNote } : {}),
       }));
 
       return {
@@ -7544,14 +9924,15 @@ ${subTranscript}`;
       };
   };
 
-  // 3a. Generate Scene Timing Plan + Historically Accurate 16:9 2K Image Prompts via Gemini 4 Hydrogen
+  // 3a. Generate Scene Timing Plan + Historically Accurate 16:9 2K Image Prompts via Central LLM Router
   app.post('/api/generate-scene-plan', async (req: Request, res: Response) => {
     try {
       const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      if (!hasActiveLlmBackend(keyPool, llmConfig)) {
         res.status(401).json({
           error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
+            'Aktif LLM sağlayıcısı bulunamadı. Ayarlar penceresinden Gemini API anahtarı girin veya Colab / Özel Sunucu adresini yapılandırın.',
         });
         return;
       }
@@ -7591,52 +9972,94 @@ ${subTranscript}`;
   app.post('/api/regenerate-scene-range', async (req: Request, res: Response) => {
     try {
       const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      if (!hasActiveLlmBackend(keyPool, llmConfig)) {
         res.status(401).json({
           error:
-            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, sunucu GEMINI_API_KEY değişkenini tanımlayın veya media-library/api_keys.txt dosyasına aktif anahtar ekleyin.',
+            'Aktif LLM sağlayıcısı bulunamadı. Ayarlar penceresinden Gemini API anahtarı girin veya Colab / Özel Sunucu adresini yapılandırın.',
         });
         return;
       }
 
       const {
         segments = [],
+        transcript = [],
         startSegIdx,
         endSegIdx,
+        startSceneIndex,
+        endSceneIndex,
         rangeStartSec,
         rangeEndSec,
+        startSec,
+        endSec,
         startOrderNumber = 1,
-        maxSceneSec = 25,
+        maxSceneSec,
+        maxDuration,
         visualStyle = '',
         styleDirection = '',
         studioFlow,
+        visualMix,
         previousConsecutiveStaticCount = 0,
         previousSceneSummary = '',
         documentaryContext = '',
         model = 'gemini-4-hydrogen',
       } = req.body as {
         segments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
+        transcript?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
         startSegIdx?: number;
         endSegIdx?: number;
+        startSceneIndex?: number;
+        endSceneIndex?: number;
         rangeStartSec?: number;
         rangeEndSec?: number;
+        startSec?: number;
+        endSec?: number;
         startOrderNumber?: number;
         maxSceneSec?: number;
+        maxDuration?: number;
         visualStyle?: string;
         styleDirection?: string;
         studioFlow?: StudioFlowRequestInput;
+        visualMix?: StudioFlowRequestInput;
         previousConsecutiveStaticCount?: number;
         previousSceneSummary?: string;
         documentaryContext?: string;
         model?: string;
       };
 
-      if (!Array.isArray(segments) || segments.length === 0) {
+      const rawSegmentsInput = Array.isArray(segments) && segments.length > 0 ? segments : transcript;
+      if (!Array.isArray(rawSegmentsInput) || rawSegmentsInput.length === 0) {
         res.status(400).json({ error: 'Yeniden planlanacak transkript segmentleri boş.' });
         return;
       }
 
-      const orderedAll: IndexedSegmentAnchor[] = segments.map((s, idx) => ({
+      const effectiveRangeStartInput =
+        typeof rangeStartSec === 'number' && Number.isFinite(rangeStartSec)
+          ? rangeStartSec
+          : typeof startSec === 'number' && Number.isFinite(startSec)
+            ? startSec
+            : undefined;
+      const effectiveRangeEndInput =
+        typeof rangeEndSec === 'number' && Number.isFinite(rangeEndSec)
+          ? rangeEndSec
+          : typeof endSec === 'number' && Number.isFinite(endSec)
+            ? endSec
+            : undefined;
+      const effectiveStartOrder =
+        typeof startOrderNumber === 'number' && Number.isFinite(startOrderNumber) && startOrderNumber >= 1
+          ? Math.floor(startOrderNumber)
+          : typeof startSceneIndex === 'number' && Number.isFinite(startSceneIndex) && startSceneIndex >= 0
+            ? Math.floor(startSceneIndex) + 1
+            : 1;
+      const effectiveStudioFlow = studioFlow || visualMix;
+      const requestedMaxSec =
+        typeof maxSceneSec === 'number' && Number.isFinite(maxSceneSec)
+          ? maxSceneSec
+          : typeof maxDuration === 'number' && Number.isFinite(maxDuration)
+            ? maxDuration
+            : 25;
+
+      const orderedAll: IndexedSegmentAnchor[] = rawSegmentsInput.map((s, idx) => ({
         segIdx:
           typeof s.segIdx === 'number' && Number.isFinite(s.segIdx)
             ? Math.max(0, Math.floor(s.segIdx))
@@ -7650,39 +10073,56 @@ ${subTranscript}`;
 
       const minAvailIdx = orderedAll[0].segIdx;
       const maxAvailIdx = orderedAll[orderedAll.length - 1].segIdx;
-      const safeStartIdx =
-        typeof startSegIdx === 'number' && Number.isFinite(startSegIdx)
-          ? Math.max(minAvailIdx, Math.min(maxAvailIdx, Math.floor(startSegIdx)))
-          : minAvailIdx;
-      const safeEndIdx =
-        typeof endSegIdx === 'number' && Number.isFinite(endSegIdx)
-          ? Math.max(safeStartIdx, Math.min(maxAvailIdx, Math.floor(endSegIdx)))
-          : maxAvailIdx;
+      const hasExplicitSegIndices =
+        typeof startSegIdx === 'number' &&
+        Number.isFinite(startSegIdx) &&
+        typeof endSegIdx === 'number' &&
+        Number.isFinite(endSegIdx);
 
-      let rangeSegs = orderedAll.filter((s) => s.segIdx >= safeStartIdx && s.segIdx <= safeEndIdx);
-      if (rangeSegs.length === 0 && typeof rangeStartSec === 'number' && typeof rangeEndSec === 'number') {
+      let rangeSegs: IndexedSegmentAnchor[];
+      if (hasExplicitSegIndices) {
+        const safeStartIdx = Math.max(minAvailIdx, Math.min(maxAvailIdx, Math.floor(startSegIdx!)));
+        const safeEndIdx = Math.max(safeStartIdx, Math.min(maxAvailIdx, Math.floor(endSegIdx!)));
+        rangeSegs = orderedAll.filter((s) => s.segIdx >= safeStartIdx && s.segIdx <= safeEndIdx);
+      } else if (
+        typeof effectiveRangeStartInput === 'number' &&
+        typeof effectiveRangeEndInput === 'number'
+      ) {
         rangeSegs = orderedAll.filter(
-          (s) => s.endSec > rangeStartSec + 0.05 && s.startSec < rangeEndSec - 0.05
+          (s) => s.endSec > effectiveRangeStartInput + 0.05 && s.startSec < effectiveRangeEndInput - 0.05
+        );
+      } else {
+        rangeSegs = orderedAll;
+      }
+      if (
+        rangeSegs.length === 0 &&
+        typeof effectiveRangeStartInput === 'number' &&
+        typeof effectiveRangeEndInput === 'number'
+      ) {
+        rangeSegs = orderedAll.filter(
+          (s) => s.endSec > effectiveRangeStartInput + 0.05 && s.startSec < effectiveRangeEndInput - 0.05
         );
       }
       if (rangeSegs.length === 0) {
-        res.status(400).json({ error: 'Verilen [startSegIdx..endSegIdx] aralığında geçerli transkript segmenti bulunamadı.' });
+        res.status(400).json({ error: 'Verilen aralıkta geçerli transkript segmenti bulunamadı.' });
         return;
       }
 
       const resolvedStartSec =
-        typeof rangeStartSec === 'number' && Number.isFinite(rangeStartSec) && rangeStartSec >= 0
-          ? Number(rangeStartSec.toFixed(2))
+        typeof effectiveRangeStartInput === 'number' && Number.isFinite(effectiveRangeStartInput) && effectiveRangeStartInput >= 0
+          ? Number(effectiveRangeStartInput.toFixed(2))
           : rangeSegs[0].startSec;
       const resolvedEndSec =
-        typeof rangeEndSec === 'number' && Number.isFinite(rangeEndSec) && rangeEndSec > resolvedStartSec + 0.5
-          ? Number(rangeEndSec.toFixed(2))
+        typeof effectiveRangeEndInput === 'number' &&
+        Number.isFinite(effectiveRangeEndInput) &&
+        effectiveRangeEndInput > resolvedStartSec + 0.5
+          ? Number(effectiveRangeEndInput.toFixed(2))
           : Math.max(resolvedStartSec + 2, rangeSegs[rangeSegs.length - 1].endSec);
       const totalDur = Math.max(
         resolvedEndSec,
         orderedAll[orderedAll.length - 1].endSec
       );
-      const effectiveMaxSec = Math.max(15, Math.min(180, Math.round(Number(maxSceneSec) || 25)));
+      const effectiveMaxSec = Math.max(15, Math.min(180, Math.round(Number(requestedMaxSec) || 25)));
       const rangeDur = Math.max(2, resolvedEndSec - resolvedStartSec);
       const idealSceneDur = Math.max(10, Math.min(24, Math.round(effectiveMaxSec * 0.72)));
       const computedTargetCount = Math.max(
@@ -7708,7 +10148,7 @@ ${subTranscript}`;
           windowStartSec: resolvedStartSec,
           windowEndSec: resolvedEndSec,
           totalDurationSec: totalDur,
-          startOrderNumber,
+          startOrderNumber: effectiveStartOrder,
           documentaryContext: resolvedDocContext,
           previousSceneSummary,
           previousConsecutiveStaticCount,
@@ -7716,10 +10156,10 @@ ${subTranscript}`;
           targetSceneCount: computedTargetCount,
           maxSceneDurationSec: effectiveMaxSec,
           model,
-          studioFlow,
+          studioFlow: effectiveStudioFlow,
         },
         {
-          allowMegaSceneReplan: false,
+          allowMegaSceneReplan: true,
           allowMinorSplitCalls: false,
           logLabel: 'regenerate-scene-range',
         }
@@ -7728,6 +10168,8 @@ ${subTranscript}`;
       res.json({
         scenes: result.scenes,
         modelUsed: result.modelUsed,
+        ...(typeof startSceneIndex === 'number' ? { startSceneIndex } : {}),
+        ...(typeof endSceneIndex === 'number' ? { endSceneIndex } : {}),
         rangeStartSegIdx: rangeSegs[0].segIdx,
         rangeEndSegIdx: rangeSegs[rangeSegs.length - 1].segIdx,
         rangeStartSec: resolvedStartSec,
@@ -7800,7 +10242,8 @@ ${subTranscript}`;
       }
 
       const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      if (!hasActiveLlmBackend(keyPool, llmConfig)) {
         const offlineEntries = extractDialogueSubtitlesOffline(sourceSegments);
         res.json({
           entries: offlineEntries,
@@ -7885,6 +10328,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
           contents: prompt,
           label: 'extract-dialogue-subtitles',
           prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          llmConfig,
           config: {
             systemInstruction,
             responseMimeType: 'application/json',
@@ -7947,13 +10391,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         return;
       }
 
-      const rawText = (response.text ?? '[]')
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim();
-
-      const parsed = JSON.parse(rawText) as Array<{
+      const rawItems = parseJsonArrayFromLlmResponse<{
         startSegmentIdx?: number;
         endSegmentIdx?: number;
         startSec?: number;
@@ -7961,9 +10399,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         source?: string;
         text?: string;
         kind?: string;
-      }>;
-
-      const rawItems = Array.isArray(parsed) ? parsed : [];
+      }>(response.text ?? '[]');
       const entries: Array<{
         startSec: number;
         endSec: number;
@@ -8202,7 +10638,8 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
       }
 
       const keyPool = resolveGeminiKeyPool(req);
-      if (keyPool.length === 0) {
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      if (!hasActiveLlmBackend(keyPool, llmConfig)) {
         const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
           totalDurationSec: safeDur,
           defaultDurationSec: safeDefaultVisDur,
@@ -8309,6 +10746,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           contents: prompt,
           label: 'extract-chapter-titles',
           prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          llmConfig,
           config: {
             systemInstruction,
             responseMimeType: 'application/json',
@@ -8364,22 +10802,14 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         return;
       }
 
-      const rawText = (response.text ?? '[]')
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim();
-
-      const parsed = JSON.parse(rawText) as Array<{
+      const rawItems = parseJsonArrayFromLlmResponse<{
         startSegIdx?: number;
         segmentIdx?: number;
         startSec?: number;
         triggerPhrase?: string;
         eyebrow?: string;
         title?: string;
-      }>;
-
-      const rawItems = Array.isArray(parsed) ? parsed : [];
+      }>(response.text ?? '[]');
       const minGapSec = safeDur < 240 ? 12 : 35;
 
       const normalizeForMatch = (txt: string): string =>
@@ -8526,6 +10956,8 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         scenes = [],
         chapterTitles = [],
         totalDurationSec = 0,
+        maxSceneSec,
+        maxVisualDuration,
         model = 'gemini-4-hydrogen',
         mode,
         skipAi = false,
@@ -8542,6 +10974,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           mediaType?: string;
           startSegIdx?: number;
           endSegIdx?: number;
+          isFallbackSplit?: boolean;
         }>;
         chapterTitles?: Array<{
           id?: string;
@@ -8551,10 +10984,18 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           title?: string;
         }>;
         totalDurationSec?: number;
+        maxSceneSec?: number;
+        maxVisualDuration?: number;
         model?: string;
         mode?: 'offline' | 'ai';
         skipAi?: boolean;
       };
+
+      const effectiveAuditMaxSceneSec = Math.max(
+        8,
+        Math.min(180, Number(maxSceneSec ?? maxVisualDuration) || 25)
+      );
+      const giantThresholdSec = getSyncAuditorGiantThresholdSec(effectiveAuditMaxSceneSec);
 
       if (!Array.isArray(segments) || segments.length === 0) {
         res.status(400).json({ error: 'Senkron denetimi için transkript segmentleri gereklidir.' });
@@ -8568,15 +11009,25 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
       }));
 
       const normalizedScenes = Array.isArray(scenes)
-        ? scenes.map((sc, idx) => ({
-            orderNumber: Number.isFinite(Number(sc.orderNumber)) ? Number(sc.orderNumber) : idx + 1,
-            title: String(sc.title || `Sahne ${idx + 1}`).trim(),
-            era: String(sc.era || '').trim(),
-            startSec: Number(Math.max(0, Number(sc.startSec) || 0).toFixed(2)),
-            endSec: Number(Math.max(0, Number(sc.endSec) || 0).toFixed(2)),
-            imagePrompt: String(sc.imagePrompt || '').trim(),
-            mediaType: String(sc.mediaType || '').trim(),
-          }))
+        ? scenes.map((sc, idx) => {
+            const sSec = Number(Math.max(0, Number(sc.startSec) || 0).toFixed(2));
+            const eSec = Number(Math.max(sSec, Number(sc.endSec) || 0).toFixed(2));
+            const dSec =
+              typeof sc.durationSec === 'number' && Number.isFinite(sc.durationSec) && sc.durationSec > 0
+                ? Number(sc.durationSec.toFixed(2))
+                : Number((eSec - sSec).toFixed(2));
+            return {
+              orderNumber: Number.isFinite(Number(sc.orderNumber)) ? Number(sc.orderNumber) : idx + 1,
+              title: String(sc.title || `Sahne ${idx + 1}`).trim(),
+              era: String(sc.era || '').trim(),
+              startSec: sSec,
+              endSec: eSec,
+              durationSec: dSec,
+              imagePrompt: String(sc.imagePrompt || '').trim(),
+              mediaType: String(sc.mediaType || '').trim(),
+              ...(sc.isFallbackSplit ? { isFallbackSplit: true } : {}),
+            };
+          })
         : [];
 
       const normalizedChapters = Array.isArray(chapterTitles)
@@ -8597,23 +11048,36 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
 
       const requestedMode: 'offline' | 'ai' = skipAi || mode !== 'ai' ? 'offline' : 'ai';
 
-      // Default 0-AI Offline Semantic + Mathematical Audit (<100ms, 0 API)
+      // Default 0-AI Offline Semantic + Structural + Mathematical Audit (<100ms, 0 API)
       if (requestedMode === 'offline') {
-        const sceneAudits = runOfflineSemanticSyncAudit(normalizedSegments, normalizedScenes);
+        const sceneAudits = runOfflineSemanticSyncAudit(normalizedSegments, normalizedScenes, {
+          maxSceneSec: effectiveAuditMaxSceneSec,
+        });
         const okScenes = sceneAudits.filter((s) => s.status === 'ok').length;
         const warningScenes = sceneAudits.filter((s) => s.status === 'warning').length;
         const driftedScenes = sceneAudits.filter((s) => s.status === 'drifted').length;
+        const giantScenes = sceneAudits.filter((s) => s.issueCodes?.includes('giant_scene')).length;
+        const cloneBlockScenes = sceneAudits.filter((s) =>
+          s.issueCodes?.includes('clone_block')
+        ).length;
+        const criticalScenes = sceneAudits.filter(
+          (s) => s.severity === 'error' || s.status === 'drifted'
+        ).length;
 
         res.json({
           ok: true,
           modeUsed: 'offline',
           modelUsed: '0-AI Hızlı Denetim',
           aiAuditPerformed: false,
+          giantThresholdSec,
           summary: {
             totalScenes: sceneAudits.length,
             okScenes,
             warningScenes,
             driftedScenes,
+            giantScenes,
+            cloneBlockScenes,
+            criticalScenes,
             mathIssueCount: mathResult.mathIssues.length,
             totalDurationSec: mathResult.totalDurationSec,
             coveredStartSec: mathResult.coveredStartSec,
@@ -8642,7 +11106,8 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
       let modeUsed: 'offline' | 'ai' = 'ai';
 
       const keyPool = resolveGeminiKeyPool(req);
-      if (normalizedScenes.length > 0 && keyPool.length > 0) {
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      if (normalizedScenes.length > 0 && hasActiveLlmBackend(keyPool, llmConfig)) {
         const BATCH_SIZE = 45;
         const refereeSystemInstruction = `Sen titiz bir Türkçe belgesel kurgu ve senkron denetçisisin.
 Görevin: Sana verilen her sahnenin başlığını (title) ve kısa görsel prompt özetini, tam o sahnenin saniye aralığında anlatıcının söylediği GERÇEK transkript metniyle karşılaştırmak ve anlamsal kayma olup olmadığını denetlemektir.
@@ -8681,6 +11146,7 @@ KURALLAR:
               contents: refereePrompt,
               label: `audit-sync:batch-${Math.floor(bStart / BATCH_SIZE) + 1}`,
               prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+              llmConfig,
               config: {
                 systemInstruction: refereeSystemInstruction,
                 responseMimeType: 'application/json',
@@ -8705,16 +11171,11 @@ KURALLAR:
             modelUsed = used;
             aiAuditPerformed = true;
 
-            const rawText = (response.text ?? '[]')
-              .trim()
-              .replace(/^```(?:json)?\s*/i, '')
-              .replace(/```\s*$/i, '')
-              .trim();
-            const parsed = JSON.parse(rawText) as Array<{
+            const parsed = parseJsonArrayFromLlmResponse<{
               orderNumber?: number;
               status?: string;
               reason?: string;
-            }>;
+            }>(response.text ?? '[]');
             if (Array.isArray(parsed)) {
               for (const row of parsed) {
                 const ord = Number(row?.orderNumber);
@@ -8746,37 +11207,72 @@ KURALLAR:
         aiAuditNote = 'Gemini API anahtarı bulunamadığı için 0-AI Hızlı Denetim uygulandı.';
       }
 
-      const sceneAudits = aiAuditPerformed
-        ? normalizedScenes.map((sc) => {
+      const structuralAi = detectStructuralSceneIssues(normalizedScenes, effectiveAuditMaxSceneSec);
+      const sceneAudits: SyncSceneAuditItemServer[] = aiAuditPerformed
+        ? normalizedScenes.map((sc, idx) => {
             const evalRes = sceneAuditMap.get(sc.orderNumber);
-            const status = evalRes?.status ?? 'ok';
-            const reason = evalRes?.reason ?? '';
+            const aiStatus = evalRes?.status ?? 'ok';
+            const aiReason = evalRes?.reason ?? '';
+            const struct = structuralAi.byIndex.get(idx);
+            const isCritical = Boolean(struct?.isGiant || struct?.isClone || aiStatus === 'drifted');
+            const mergedStatus: 'ok' | 'warning' | 'drifted' = isCritical
+              ? 'drifted'
+              : struct?.isFallbackSplit || aiStatus === 'warning'
+                ? 'warning'
+                : 'ok';
+            const mergedSeverity: 'ok' | 'warning' | 'error' = isCritical
+              ? 'error'
+              : mergedStatus === 'warning'
+                ? 'warning'
+                : 'ok';
+            const issueCodes: SyncAuditIssueCode[] = [
+              ...(struct?.issueCodes || []),
+              ...(aiStatus === 'drifted' || aiStatus === 'warning' ? (['semantic_drift'] as const) : []),
+            ];
+            const reasonParts = [...(struct?.reasons || [])];
+            if (aiReason && !reasonParts.includes(aiReason)) reasonParts.push(aiReason);
             return {
               orderNumber: sc.orderNumber,
               title: sc.title,
               startSec: sc.startSec,
               endSec: sc.endSec,
-              status,
-              reason,
+              durationSec: sc.durationSec,
+              status: mergedStatus,
+              severity: mergedSeverity,
+              ...(issueCodes.length > 0 ? { issueCodes: Array.from(new Set(issueCodes)) } : {}),
+              reason: reasonParts.join(' · '),
             };
           })
-        : runOfflineSemanticSyncAudit(normalizedSegments, normalizedScenes);
+        : runOfflineSemanticSyncAudit(normalizedSegments, normalizedScenes, {
+            maxSceneSec: effectiveAuditMaxSceneSec,
+          });
 
       const okScenes = sceneAudits.filter((s) => s.status === 'ok').length;
       const warningScenes = sceneAudits.filter((s) => s.status === 'warning').length;
       const driftedScenes = sceneAudits.filter((s) => s.status === 'drifted').length;
+      const giantScenes = sceneAudits.filter((s) => s.issueCodes?.includes('giant_scene')).length;
+      const cloneBlockScenes = sceneAudits.filter((s) =>
+        s.issueCodes?.includes('clone_block')
+      ).length;
+      const criticalScenes = sceneAudits.filter(
+        (s) => s.severity === 'error' || s.status === 'drifted'
+      ).length;
 
       res.json({
         ok: true,
         modeUsed,
         modelUsed: modelUsed || '0-AI Hızlı Denetim',
         aiAuditPerformed,
+        giantThresholdSec,
         ...(aiAuditNote ? { aiAuditNote } : {}),
         summary: {
           totalScenes: sceneAudits.length,
           okScenes,
           warningScenes,
           driftedScenes,
+          giantScenes,
+          cloneBlockScenes,
+          criticalScenes,
           mathIssueCount: mathResult.mathIssues.length,
           totalDurationSec: mathResult.totalDurationSec,
           coveredStartSec: mathResult.coveredStartSec,
@@ -8846,12 +11342,43 @@ KURALLAR:
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const savedFiles: string[] = [];
 
+      const timelineToSave = body.timeline as Record<string, unknown>;
+      // Materialize any AI-generated motionSpec.inlineHtml directly into media/motion/custom_<id>.html
+      if (Array.isArray(timelineToSave.scenes)) {
+        for (let i = 0; i < timelineToSave.scenes.length; i++) {
+          const sc = timelineToSave.scenes[i] as Record<string, unknown>;
+          const ms = sc?.motionSpec as Record<string, unknown> | undefined;
+          if (
+            ms &&
+            typeof ms === 'object' &&
+            typeof ms.inlineHtml === 'string' &&
+            ms.inlineHtml.trim().length > 0
+          ) {
+            const rawToken = String(sc.id ?? sc.orderNumber ?? i + 1).trim();
+            const safeToken =
+              rawToken
+                .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                .replace(/^_+|_+$/g, '')
+                .slice(0, 48) || `scene_${i + 1}`;
+            const htmlFilename = `custom_${safeToken}.html`;
+            const htmlTarget = resolveSafePathWithin(projectDir, 'media/motion', htmlFilename);
+            if (htmlTarget) {
+              await fsp.writeFile(htmlTarget, ms.inlineHtml, 'utf-8');
+              ms.template = 'custom_html';
+              ms.customHtmlPath = `media/motion/${htmlFilename}`;
+              delete ms.inlineHtml;
+              savedFiles.push(`media/motion/${htmlFilename}`);
+            }
+          }
+        }
+      }
+
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
       if (!timelinePath) {
         res.status(403).json({ error: 'Güvenli olmayan hedef dosya yolu.' });
         return;
       }
-      await fsp.writeFile(timelinePath, JSON.stringify(body.timeline, null, 2), 'utf-8');
+      await fsp.writeFile(timelinePath, JSON.stringify(timelineToSave, null, 2), 'utf-8');
       savedFiles.push('timeline.json');
 
       if (typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0) {
@@ -8882,6 +11409,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.get('/api/projects/:slug/media/*', async (req: Request, res: Response) => {
     try {
@@ -9017,6 +11545,7 @@ KURALLAR:
     }
   });
 
+
   // 6. Local Personal Media Library ("Kendi Arşivim") + Natural Stock Search, Download & Auto-Fill Engine
   app.get('/api/local-library/status', (_req: Request, res: Response) => {
     try {
@@ -9044,6 +11573,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.get('/api/local-library/file/:id', async (req: Request, res: Response) => {
     try {
@@ -9145,6 +11675,7 @@ KURALLAR:
     }
   });
 
+
   app.post('/api/stock/search', async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as {
@@ -9186,11 +11717,13 @@ KURALLAR:
         ...remoteCandidates,
       ].slice(0, Math.max(count, localCandidates.length));
 
-      // If local videos were found while no Pexels/Pixabay keys are configured, keep notice informational
+      // Keep warnings informational if usable candidates were returned
       const effectiveWarnings =
-        localCandidates.length > 0 && mediaKind === 'video' && !pexelsKey && !pixabayKey
-          ? []
-          : warnings;
+        mergedCandidates.length > 0 && warnings.length > 0 && remoteCandidates.length > 0
+          ? warnings
+          : localCandidates.length > 0 && remoteCandidates.length === 0
+            ? warnings
+            : warnings;
 
       res.json({
         ok: true,
@@ -9206,6 +11739,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.post('/api/stock/download', async (req: Request, res: Response) => {
     try {
@@ -9251,6 +11785,7 @@ KURALLAR:
     }
   });
 
+
   app.post('/api/stock/auto-fill-project', async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as {
@@ -9261,11 +11796,19 @@ KURALLAR:
           orderNumber?: number;
           cleanTitle?: string;
           title?: string;
+          era?: string;
           durationSec?: number;
           mediaType?: string;
           filename?: string;
           videoClips?: Array<{ path?: string; durationSec?: number }>;
           stockQueries?: string[];
+          imagePrompt?: string;
+          motionSpec?: {
+            template?: string;
+            customHtmlPath?: string;
+            inlineHtml?: string;
+            data?: Record<string, unknown>;
+          };
           status?: string;
         }>;
       };
@@ -9283,7 +11826,7 @@ KURALLAR:
         return;
       }
 
-      await ensureProjectStructure(rawSlug);
+      const { projectDir: autoFillProjectDir } = await ensureProjectStructure(rawSlug);
       const pexelsKey = resolvePexelsKey(req);
       const pixabayKey = resolvePixabayKey(req);
 
@@ -9298,12 +11841,14 @@ KURALLAR:
         const cacheKey = `${mediaKind}:${query.toLowerCase()}`;
         const existing = queryCache.get(cacheKey);
         if (existing) return { candidates: existing, warnings: [] };
+        // Strict auto-fill remote priority: Pexels (Browser · API-siz) -> Pixabay API -> Wikimedia Commons
         const resSearch = await searchAllStockSources({
           mediaKind,
           query,
           count: 14,
           pexelsKey,
           pixabayKey,
+          orderedByPriority: true,
         });
         queryCache.set(cacheKey, resSearch.candidates);
         return { candidates: resSearch.candidates, warnings: resSearch.warnings };
@@ -9372,7 +11917,7 @@ KURALLAR:
       const results: Array<{
         sceneId: string;
         orderNumber: number;
-        mediaType: 'stock_video' | 'stock_image';
+        mediaType: 'stock_video' | 'stock_image' | 'motion_graphic';
         ok: boolean;
         filename?: string;
         previewUrl?: string;
@@ -9385,8 +11930,13 @@ KURALLAR:
           author: string;
           license: string;
         }>;
+        motionBackdropImagePath?: string;
+        motionNeedsAiBackdrop?: boolean;
         error?: string;
       }> = [];
+
+      let motionBackdropArchiveCount = 0;
+      let motionBackdropQueuedAiCount = 0;
 
       let filledCount = 0;
       let skippedCount = 0;
@@ -9432,7 +11982,7 @@ KURALLAR:
             const localVideoPool = getLocalPriorityCandidates('video', queries, fallbackQuery);
             let remainingPool: StockMediaCandidate[] = [...localVideoPool];
 
-            if (countUnusedCandidates(remainingPool) < 2 && (pexelsKey || pixabayKey)) {
+            if (countUnusedCandidates(remainingPool) < 2) {
               for (const q of queries) {
                 const { candidates, warnings } = await getCachedCandidates('video', q);
                 warnings.forEach((w) => globalWarnings.add(w));
@@ -9441,9 +11991,9 @@ KURALLAR:
               }
             }
 
-            if (countUnusedCandidates(remainingPool) === 0 && !pexelsKey && !pixabayKey) {
+            if (countUnusedCandidates(remainingPool) === 0) {
               const w =
-                "Kişisel arşivde eşleşen video bulunamadı; uzak doğa/stok videolar için Ayarlar'dan Pexels veya Pixabay API anahtarı girin.";
+                "Kişisel arşiv ve Pexels (Browser · API-siz) / Pixabay üzerinde eşleşen yatay video bulunamadı; sahnedeki 'Adayları Gör' çekmecesinden farklı sorgu veya 'Bilgisayardan Yükle' kullanabilirsiniz.";
               globalWarnings.add(w);
               failedCount += 1;
               results.push({
@@ -9658,12 +12208,124 @@ KURALLAR:
         }
       }
 
+      // Motion-engine v3 Image-Backed Animation Backdrop Pass:
+      // For annotated_photo, parallax_stage, split_compare, and {{SCENE_IMAGE}} custom_html scenes
+      // without imagePath: check ⭐ Kendi Arşivim (strict 2+ term match); otherwise queue for AI Studio (needsAiBackdrop = true).
+      const { items: localLibItemsForMotion } = readActiveLocalLibrary();
+      const usedMotionLocalIds = new Set<string>();
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        if (sc.mediaType !== 'motion_graphic') continue;
+        const ms = sc.motionSpec;
+        if (!ms || typeof ms !== 'object') continue;
+        const tpl = String(ms.template || '').trim();
+        const msData = (ms.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
+        let needsImageSlot =
+          tpl === 'annotated_photo' || tpl === 'parallax_stage' || tpl === 'split_compare';
+        if (!needsImageSlot && tpl === 'custom_html') {
+          if (msData.usesSceneImage === true) {
+            needsImageSlot = true;
+          } else if (typeof ms.inlineHtml === 'string' && ms.inlineHtml.includes('{{SCENE_IMAGE}}')) {
+            needsImageSlot = true;
+          } else if (typeof ms.customHtmlPath === 'string' && ms.customHtmlPath.trim()) {
+            const absHtml = resolveSafePathWithin(autoFillProjectDir, ms.customHtmlPath.trim());
+            if (absHtml && fs.existsSync(absHtml)) {
+              try {
+                if (fs.readFileSync(absHtml, 'utf-8').includes('{{SCENE_IMAGE}}')) {
+                  needsImageSlot = true;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+        if (!needsImageSlot) continue;
+
+        const existingBackdrop =
+          (typeof msData.imagePath === 'string' && msData.imagePath.trim()) ||
+          (typeof msData.backgroundImage === 'string' && msData.backgroundImage.trim()) ||
+          '';
+        if (existingBackdrop) continue;
+
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+        const titleText = String(sc.cleanTitle || sc.title || '').trim();
+        const eraText = String(sc.era || '').trim();
+        const rawQueries = Array.isArray(sc.stockQueries)
+          ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+          : [];
+        const promptTerms = String(msData.visualPrompt || sc.imagePrompt || '')
+          .replace(/[^A-Za-z0-9\s-]/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 4 && !SEARCH_STOPWORDS.has(w.toLowerCase()))
+          .slice(0, 8)
+          .join(' ');
+        const searchList = Array.from(
+          new Set([...rawQueries, titleText, eraText ? `${titleText} ${eraText}` : '', promptTerms].filter(Boolean))
+        );
+
+        let matchedLocal: StockMediaCandidate | null = null;
+        if (preferLocalLibrary && localLibItemsForMotion.length > 0) {
+          for (const q of searchList) {
+            const cands = searchLocalLibraryCandidates({
+              mediaKind: 'image',
+              query: q,
+              limit: 6,
+              strictAutoMatch: true,
+            });
+            const unused = cands.find((c) => !usedMotionLocalIds.has(c.id));
+            if (unused) {
+              matchedLocal = unused;
+              break;
+            }
+          }
+        }
+
+        const libItem = matchedLocal
+          ? localLibItemsForMotion.find((it) => it.id === matchedLocal!.id)
+          : undefined;
+        if (matchedLocal && libItem && fs.existsSync(libItem.filePath)) {
+          usedMotionLocalIds.add(matchedLocal.id);
+          const pad = String(orderNumber).padStart(2, '0');
+          const ext = path.extname(libItem.filePath).toLowerCase() || '.jpg';
+          const fname = `${pad}_motion_archive${ext}`;
+          const dest = resolveSafePathWithin(autoFillProjectDir, 'media/images', fname);
+          if (dest) {
+            fs.copyFileSync(libItem.filePath, dest);
+            const relPath = `media/images/${fname}`;
+            motionBackdropArchiveCount += 1;
+            results.push({
+              sceneId,
+              orderNumber,
+              mediaType: 'motion_graphic',
+              ok: true,
+              motionBackdropImagePath: relPath,
+              motionNeedsAiBackdrop: false,
+            });
+            continue;
+          }
+        }
+
+        // Not matched in local archive -> queue automatically for AI Studio (Nano Banana 2.1)
+        motionBackdropQueuedAiCount += 1;
+        results.push({
+          sceneId,
+          orderNumber,
+          mediaType: 'motion_graphic',
+          ok: true,
+          motionNeedsAiBackdrop: true,
+        });
+      }
+
       res.json({
         ok: true,
         projectSlug: rawSlug,
         filledCount,
         skippedCount,
         failedCount,
+        motionBackdropArchiveCount,
+        motionBackdropQueuedAiCount,
         warnings: Array.from(globalWarnings),
         results,
       });
@@ -9674,7 +12336,873 @@ KURALLAR:
     }
   });
 
-  // 7. Faz 3B: Motion Graphic Render, Custom Motion HTML, Local SFX & Single-Source Render Script
+  // ---------------------------------------------------------------------------
+  // Modül 2A: ⭐ Kendi Arşivim Ön-Taraması (Eksik ai_video / ai_image sahnelerini doldur)
+  // ---------------------------------------------------------------------------
+  app.post('/api/local-library/fill-missing-ai-scenes', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: string;
+        scenes?: Array<{
+          id?: string;
+          orderNumber?: number;
+          cleanTitle?: string;
+          title?: string;
+          era?: string;
+          durationSec?: number;
+          mediaType?: string;
+          filename?: string;
+          videoClips?: Array<{ path?: string; durationSec?: number }>;
+          stockQueries?: string[];
+          imagePrompt?: string;
+          motionSpec?: {
+            template?: string;
+            customHtmlPath?: string;
+            inlineHtml?: string;
+            data?: Record<string, unknown>;
+          };
+          status?: string;
+        }>;
+      };
+
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!rawSlug || !isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
+        return;
+      }
+
+      const scenesInput = Array.isArray(body.scenes) ? body.scenes : [];
+      if (scenesInput.length === 0) {
+        res.status(400).json({ error: 'Taranacak sahne listesi boş.' });
+        return;
+      }
+
+      const { exists: libExists, items: libItems } = readActiveLocalLibrary();
+      if (!libExists || libItems.length === 0) {
+        res.json({
+          ok: true,
+          projectSlug: rawSlug,
+          filledCount: 0,
+          skippedCount: 0,
+          unmatchedCount: 0,
+          libraryItemCount: 0,
+          warning: 'media-library/local_library.json boş veya bulunamadı.',
+          results: [],
+        });
+        return;
+      }
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const usedLocalIds = new Set<string>();
+      const results: Array<{
+        sceneId: string;
+        orderNumber: number;
+        mediaType: 'ai_video' | 'ai_image' | 'motion_graphic';
+        ok: boolean;
+        filename?: string;
+        previewUrl?: string;
+        videoClips?: Array<{ path: string; durationSec?: number }>;
+        motionBackdropImagePath?: string;
+        motionNeedsAiBackdrop?: boolean;
+        matchedTitle?: string;
+        matchedCategory?: string;
+      }> = [];
+
+      let filledCount = 0;
+      let skippedCount = 0;
+      let unmatchedCount = 0;
+      let motionBackdropQueuedAiCount = 0;
+
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        // Also scan image-backed motion_graphic scenes (annotated_photo, parallax_stage, split_compare, {{SCENE_IMAGE}} custom_html)
+        if (sc.mediaType === 'motion_graphic') {
+          const ms = sc.motionSpec;
+          const tpl = String(ms?.template || '').trim();
+          const msData = (ms?.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
+          let needsImgSlot =
+            tpl === 'annotated_photo' || tpl === 'parallax_stage' || tpl === 'split_compare';
+          if (!needsImgSlot && tpl === 'custom_html') {
+            if (msData.usesSceneImage === true) {
+              needsImgSlot = true;
+            } else if (typeof ms?.customHtmlPath === 'string' && ms.customHtmlPath.trim()) {
+              const absHtml = resolveSafePathWithin(projectDir, ms.customHtmlPath.trim());
+              if (absHtml && fs.existsSync(absHtml)) {
+                try {
+                  if (fs.readFileSync(absHtml, 'utf-8').includes('{{SCENE_IMAGE}}')) {
+                    needsImgSlot = true;
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+          if (!needsImgSlot) continue;
+          const existingBackdrop =
+            (typeof msData.imagePath === 'string' && msData.imagePath.trim()) ||
+            (typeof msData.backgroundImage === 'string' && msData.backgroundImage.trim()) ||
+            '';
+          if (existingBackdrop) {
+            skippedCount += 1;
+            continue;
+          }
+
+          const orderNumber = Number(sc.orderNumber) || i + 1;
+          const sceneId = String(sc.id || `scene_${orderNumber}`);
+          const titleText = String(sc.cleanTitle || sc.title || '').trim();
+          const eraText = String(sc.era || '').trim();
+          const rawQueries = Array.isArray(sc.stockQueries)
+            ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+            : [];
+          const promptSnippet = String(msData.visualPrompt || sc.imagePrompt || '')
+            .replace(/[^A-Za-z0-9\s-]/g, ' ')
+            .split(/\s+/)
+            .filter((w) => w.length >= 4 && !SEARCH_STOPWORDS.has(w.toLowerCase()))
+            .slice(0, 10)
+            .join(' ');
+          const searchQueries = Array.from(
+            new Set(
+              [...rawQueries, titleText, eraText && titleText ? `${titleText} ${eraText}` : '', promptSnippet]
+                .map((q) => q.trim())
+                .filter(Boolean)
+            )
+          );
+
+          let pickedMotion: StockMediaCandidate | null = null;
+          for (const q of searchQueries) {
+            const matches = searchLocalLibraryCandidates({
+              mediaKind: 'image',
+              query: q,
+              limit: 8,
+              strictAutoMatch: true,
+            });
+            const unused = matches.find((m) => !usedLocalIds.has(m.id));
+            if (unused) {
+              pickedMotion = unused;
+              break;
+            }
+          }
+
+          const libItemMotion = pickedMotion
+            ? libItems.find((it) => it.id === pickedMotion!.id)
+            : undefined;
+          if (pickedMotion && libItemMotion && fs.existsSync(libItemMotion.filePath)) {
+            usedLocalIds.add(pickedMotion.id);
+            const pad = String(orderNumber).padStart(2, '0');
+            const srcExt = path.extname(libItemMotion.filePath).toLowerCase() || '.jpg';
+            const fname = `${pad}_motion_archive${srcExt}`;
+            const targetPath = resolveSafePathWithin(projectDir, 'media/images', fname);
+            if (targetPath) {
+              fs.copyFileSync(libItemMotion.filePath, targetPath);
+              const relativePath = `media/images/${fname}`;
+              filledCount += 1;
+              results.push({
+                sceneId,
+                orderNumber,
+                mediaType: 'motion_graphic',
+                ok: true,
+                motionBackdropImagePath: relativePath,
+                motionNeedsAiBackdrop: false,
+                matchedTitle: pickedMotion.title,
+                matchedCategory: libItemMotion.category,
+              });
+              continue;
+            }
+          }
+
+          unmatchedCount += 1;
+          motionBackdropQueuedAiCount += 1;
+          results.push({
+            sceneId,
+            orderNumber,
+            mediaType: 'motion_graphic',
+            ok: true,
+            motionNeedsAiBackdrop: true,
+          });
+          continue;
+        }
+
+        const mediaType =
+          sc.mediaType === 'ai_video' || sc.mediaType === 'ai_image' ? sc.mediaType : null;
+        if (!mediaType) continue;
+
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+
+        const hasVideoReady =
+          mediaType === 'ai_video' &&
+          ((Array.isArray(sc.videoClips) &&
+            sc.videoClips.some((c) => c?.path && String(c.path).startsWith('media/'))) ||
+            (typeof sc.filename === 'string' &&
+              sc.filename.startsWith('media/') &&
+              sc.status === 'ready'));
+        const hasImageReady =
+          mediaType === 'ai_image' &&
+          typeof sc.filename === 'string' &&
+          sc.filename.startsWith('media/') &&
+          sc.status === 'ready';
+
+        if (hasVideoReady || hasImageReady) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const mediaKind: StockMediaKind = mediaType === 'ai_video' ? 'video' : 'image';
+        const titleText = String(sc.cleanTitle || sc.title || '').trim();
+        const eraText = String(sc.era || '').trim();
+        const rawQueries = Array.isArray(sc.stockQueries)
+          ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+          : [];
+        const promptSnippet = String(sc.imagePrompt || '')
+          .replace(/[^A-Za-z0-9\s-]/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 4 && !SEARCH_STOPWORDS.has(w.toLowerCase()))
+          .slice(0, 10)
+          .join(' ');
+
+        const searchQueries = Array.from(
+          new Set(
+            [
+              ...rawQueries,
+              titleText,
+              eraText && titleText ? `${titleText} ${eraText}` : '',
+              promptSnippet,
+            ]
+              .map((q) => q.trim())
+              .filter(Boolean)
+          )
+        );
+
+        let picked: StockMediaCandidate | null = null;
+        for (const q of searchQueries) {
+          const matches = searchLocalLibraryCandidates({
+            mediaKind,
+            query: q,
+            limit: 8,
+            strictAutoMatch: true,
+          });
+          const unused = matches.find((m) => !usedLocalIds.has(m.id));
+          if (unused) {
+            picked = unused;
+            break;
+          }
+        }
+
+        if (!picked) {
+          unmatchedCount += 1;
+          continue;
+        }
+
+        const libItem = libItems.find((it) => it.id === picked!.id);
+        if (!libItem || !fs.existsSync(libItem.filePath)) {
+          unmatchedCount += 1;
+          continue;
+        }
+
+        usedLocalIds.add(picked.id);
+        const pad = String(orderNumber).padStart(2, '0');
+        const srcExt =
+          path.extname(libItem.filePath).toLowerCase() || (mediaKind === 'video' ? '.mp4' : '.jpg');
+        const subDir = mediaKind === 'video' ? 'media/ai_video' : 'media/images';
+        const filename = `${pad}_archive${srcExt}`;
+        const targetPath = resolveSafePathWithin(projectDir, subDir, filename);
+        if (!targetPath) {
+          unmatchedCount += 1;
+          continue;
+        }
+
+        fs.copyFileSync(libItem.filePath, targetPath);
+        const relativePath = `${subDir}/${filename}`;
+        const mediaRel = `${mediaKind === 'video' ? 'ai_video' : 'images'}/${filename}`;
+        const previewUrl = `/api/projects/${encodeURIComponent(rawSlug)}/media/${mediaRel}`;
+
+        filledCount += 1;
+        results.push({
+          sceneId,
+          orderNumber,
+          mediaType,
+          ok: true,
+          filename: relativePath,
+          previewUrl,
+          ...(mediaType === 'ai_video'
+            ? {
+                videoClips: [
+                  {
+                    path: relativePath,
+                    ...(typeof libItem.durationSec === 'number'
+                      ? { durationSec: libItem.durationSec }
+                      : {}),
+                  },
+                ],
+              }
+            : {}),
+          matchedTitle: picked.title,
+          matchedCategory: libItem.category,
+        });
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        filledCount,
+        skippedCount,
+        unmatchedCount,
+        motionBackdropQueuedAiCount,
+        libraryItemCount: libItems.length,
+        results,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Kendi Arşivim YZ sahne ön-taraması başarısız oldu.';
+      console.error('[/api/local-library/fill-missing-ai-scenes] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Modül 2B: 👁️ YZ Görsel Editörü — Doğal Medya Kalite & Tarihsel Uyum Denetçisi
+  // ---------------------------------------------------------------------------
+  const extractPreviewJpeg512Base64 = async (
+    absPath: string,
+    mediaKind: 'image' | 'video'
+  ): Promise<string | null> => {
+    if (!fs.existsSync(absPath)) return null;
+
+    const runFfmpegFrame = (args: string[]): Promise<Buffer | null> =>
+      new Promise((resolve) => {
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const done = (val: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        let ff: ChildProcess;
+        try {
+          ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+        } catch {
+          done(null);
+          return;
+        }
+        const timer = setTimeout(() => {
+          try {
+            ff.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          done(null);
+        }, 12_000);
+        ff.stdout?.on('data', (c: Buffer) => chunks.push(c));
+        ff.on('error', () => {
+          clearTimeout(timer);
+          done(null);
+        });
+        ff.on('close', (code) => {
+          clearTimeout(timer);
+          const buf = Buffer.concat(chunks);
+          done(code === 0 && buf.length > 500 ? buf : null);
+        });
+      });
+
+    if (mediaKind === 'video') {
+      // Probe duration quickly so we grab the middle frame (fallback 1.5s then 0s)
+      let midSec = 1.5;
+      try {
+        const durOut = await new Promise<string>((resolve) => {
+          let out = '';
+          let p: ChildProcess;
+          try {
+            p = spawn(
+              'ffprobe',
+              ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nk=1:nw=1', absPath],
+              { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }
+            );
+          } catch {
+            resolve('');
+            return;
+          }
+          const t = setTimeout(() => {
+            try {
+              p.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            resolve('');
+          }, 5000);
+          p.stdout?.on('data', (c: Buffer) => {
+            out += c.toString('utf-8');
+          });
+          p.on('error', () => {
+            clearTimeout(t);
+            resolve('');
+          });
+          p.on('close', () => {
+            clearTimeout(t);
+            resolve(out.trim());
+          });
+        });
+        const parsedDur = Number.parseFloat(durOut);
+        if (Number.isFinite(parsedDur) && parsedDur > 0.6) {
+          midSec = Number(Math.max(0.3, parsedDur * 0.5).toFixed(2));
+        }
+      } catch {
+        midSec = 1.5;
+      }
+
+      const midBuf =
+        (await runFfmpegFrame([
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-ss',
+          String(midSec),
+          '-i',
+          absPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          "scale='min(512,iw)':-2",
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          '6',
+          'pipe:1',
+        ])) ||
+        (await runFfmpegFrame([
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-i',
+          absPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          "scale='min(512,iw)':-2",
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          '6',
+          'pipe:1',
+        ]));
+      return midBuf ? midBuf.toString('base64') : null;
+    }
+
+    // stock_image: scale down to <= 512px JPEG via ffmpeg, fallback raw file if small JPEG
+    const scaled = await runFfmpegFrame([
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      absPath,
+      '-frames:v',
+      '1',
+      '-vf',
+      "scale='min(512,iw)':-2",
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      '-q:v',
+      '6',
+      'pipe:1',
+    ]);
+    if (scaled) return scaled.toString('base64');
+    try {
+      const rawBuf = fs.readFileSync(absPath);
+      if (rawBuf.length > 0 && rawBuf.length <= 450_000) {
+        return rawBuf.toString('base64');
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  app.post('/api/vision-audit-natural', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: string;
+        model?: string;
+        scenes?: Array<{
+          id?: string;
+          orderNumber?: number;
+          cleanTitle?: string;
+          title?: string;
+          era?: string;
+          mediaType?: string;
+          filename?: string;
+          videoClips?: Array<{ path?: string; durationSec?: number }>;
+          matchedExcerpt?: string;
+          stockQueries?: string[];
+          status?: string;
+        }>;
+      };
+
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!rawSlug || !isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
+        return;
+      }
+
+      const scenesInput = Array.isArray(body.scenes) ? body.scenes : [];
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim();
+
+      interface VisionTarget {
+        sceneId: string;
+        orderNumber: number;
+        title: string;
+        era: string;
+        mediaType: 'stock_image' | 'stock_video';
+        mediaKind: 'image' | 'video';
+        relPath: string;
+        absPath: string;
+        previewUrl: string;
+        matchedExcerpt: string;
+        currentQuery: string;
+        jpegBase64?: string;
+      }
+
+      const targets: VisionTarget[] = [];
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        const mt =
+          sc.mediaType === 'stock_image' || sc.mediaType === 'stock_video' ? sc.mediaType : null;
+        if (!mt) continue;
+
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+        const relPath =
+          mt === 'stock_video'
+            ? String(sc.videoClips?.[0]?.path || sc.filename || '').trim()
+            : String(sc.filename || '').trim();
+        if (!relPath || !relPath.startsWith('media/')) continue;
+
+        const absPath = resolveSafePathWithin(projectDir, relPath);
+        if (!absPath || !fs.existsSync(absPath)) continue;
+
+        const mediaSubPath = relPath.replace(/^media\//, '');
+        targets.push({
+          sceneId,
+          orderNumber,
+          title: String(sc.cleanTitle || sc.title || `Sahne #${orderNumber}`).trim(),
+          era: String(sc.era || 'Belirtilmemiş').trim(),
+          mediaType: mt,
+          mediaKind: mt === 'stock_video' ? 'video' : 'image',
+          relPath,
+          absPath,
+          previewUrl: `/api/projects/${encodeURIComponent(rawSlug)}/media/${mediaSubPath}`,
+          matchedExcerpt: String(sc.matchedExcerpt || '').trim().slice(0, 260),
+          currentQuery:
+            Array.isArray(sc.stockQueries) && sc.stockQueries[0]
+              ? String(sc.stockQueries[0]).trim()
+              : String(sc.cleanTitle || sc.title || '').trim(),
+        });
+      }
+
+      if (targets.length === 0) {
+        res.json({
+          ok: true,
+          projectSlug: rawSlug,
+          auditedCount: 0,
+          flaggedCount: 0,
+          modelUsed: '',
+          items: [],
+        });
+        return;
+      }
+
+      // Extract 512px JPEG previews with concurrency 4
+      const EXTRACT_CONCURRENCY = 4;
+      for (let i = 0; i < targets.length; i += EXTRACT_CONCURRENCY) {
+        const slice = targets.slice(i, i + EXTRACT_CONCURRENCY);
+        await Promise.all(
+          slice.map(async (t) => {
+            const b64 = await extractPreviewJpeg512Base64(t.absPath, t.mediaKind);
+            if (b64) t.jpegBase64 = b64;
+          })
+        );
+      }
+
+      const validTargets = targets.filter((t) => Boolean(t.jpegBase64));
+      if (validTargets.length === 0) {
+        res.status(500).json({
+          error: 'Doğal medya dosyalarından önizleme karesi çıkarılamadı (FFmpeg kontrol edin).',
+        });
+        return;
+      }
+
+      const visionSystemInstruction = `Sen ödüllü bir belgesel kurgu yönetmeni ve tarihsel doğruluk görsel editörüsün.
+Görevin, sana 6'lı paketler halinde verilen doğal stok fotoğraf/video karelerini, o sahnenin Türkçe anlatım metni ve tarihsel dönemiyle (era) karşılaştırıp 1–10 arası puanlamak ve kısa Türkçe editör notu yazmaktır.
+
+PUANLAMA KRİTERLERİ:
+- 8–10 (keep): Döneme, atmosfere ve anlatıma mükemmel uyuyor; anakronizm/modern nesne/İngilizce yazı yok.
+- 6–7 (keep): Kabul edilebilir, küçük atmosfer farkları var ama belgeselde kullanılabilir.
+- 1–5 (replace_stock veya convert_to_ai): Ciddi sorun var! Örn. antik/tarihi dönemde modern asfalt yol, araba, elektrik direği, turist, modern kıyafet, yanlış coğrafya, alakasız konu, bulanık/karanlık görüntü veya ekranda İngilizce yazı/filigran.
+  * Stokta kolayca daha iyi doğa/mekan bulunabilecekse -> "replace_stock" ve daha iyi temiz İNGİLİZCE arama sorgusu (betterQuery) yaz.
+  * Stokta bulunması zor, özel tarihsel canlandırma gerekiyorsa -> "convert_to_ai" öner.
+
+ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
+[
+  {
+    "orderNumber": 12,
+    "score": 4,
+    "reason": "Modern asfalt yol ve araçlar görünüyor, MÖ 9600 dönemiyle uyumsuz.",
+    "suggestedAction": "replace_stock",
+    "betterQuery": "untouched dry anatolian rocky hillside ancient landscape golden hour"
+  }
+]`;
+
+      const visionSchema = {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            orderNumber: { type: Type.INTEGER },
+            score: { type: Type.INTEGER },
+            reason: { type: Type.STRING },
+            suggestedAction: {
+              type: Type.STRING,
+              enum: ['keep', 'replace_stock', 'convert_to_ai'],
+            },
+            betterQuery: { type: Type.STRING },
+          },
+          required: ['orderNumber', 'score', 'reason', 'suggestedAction', 'betterQuery'],
+        },
+      };
+
+      const BATCH_SIZE = 6;
+      const resultMap = new Map<
+        number,
+        {
+          score: number;
+          reason: string;
+          suggestedAction: 'keep' | 'replace_stock' | 'convert_to_ai';
+          betterQuery: string;
+        }
+      >();
+      let lastModelUsed = requestedModel;
+
+      for (let bStart = 0; bStart < validTargets.length; bStart += BATCH_SIZE) {
+        const batch = validTargets.slice(bStart, bStart + BATCH_SIZE);
+        const parts: Array<Record<string, unknown>> = [
+          {
+            text: `Aşağıdaki ${batch.length} belgesel sahnesinin görsellerini sırasıyla incele ve her biri için JSON dizisinde tam olarak 1 değerlendirme nesnesi döndür (orderNumber birebir eşleşsin):`,
+          },
+        ];
+
+        for (const t of batch) {
+          parts.push({
+            text: `\n--- SAHNE #${t.orderNumber} (${t.mediaType === 'stock_video' ? 'Doğal Video Orta Karesi' : 'Doğal Fotoğraf'}) ---\nBaşlık: ${t.title}\nDönem (Era): ${t.era}\nTürkçe Anlatım: ${t.matchedExcerpt || t.title}\nMevcut Arama Sorgusu: ${t.currentQuery}`,
+          });
+          parts.push({
+            inlineData: {
+              mimeType: 'image/jpeg',
+              data: t.jpegBase64!,
+            },
+          });
+        }
+
+        const contentsPayload = [{ role: 'user', parts }];
+        let responseText = '[]';
+        try {
+          const { response: visionRes, modelUsed } = await generateContentWithKeyAndModelFailover({
+            keyPool,
+            requestedModel,
+            contents: contentsPayload as never,
+            label: `vision-audit-natural:batch-${Math.floor(bStart / BATCH_SIZE) + 1}`,
+            prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+            llmConfig,
+            config: {
+              systemInstruction: visionSystemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: visionSchema,
+            },
+          });
+          responseText = visionRes.text ?? '[]';
+          lastModelUsed = modelUsed;
+        } catch (batchErr) {
+          // If custom OpenAI/Colab model does not support Vision, gracefully fall back to Gemini Vision
+          if (llmConfig.provider === 'custom_openai' && keyPool.length > 0) {
+            console.log(
+              `[LLM] Colab (${llmConfig.customModel}) Vision desteklemedi → Gemini Vision (${requestedModel}) deneniyor...`
+            );
+            const { response: fallbackRes, modelUsed } =
+              await generateContentWithKeyAndModelFailover({
+                keyPool,
+                requestedModel,
+                contents: contentsPayload as never,
+                label: `vision-audit-natural:gemini-fallback`,
+                prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+                llmConfig: { ...llmConfig, provider: 'gemini' },
+                config: {
+                  systemInstruction: visionSystemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: visionSchema,
+                },
+              });
+            responseText = fallbackRes.text ?? '[]';
+            lastModelUsed = modelUsed;
+          } else {
+            throw batchErr;
+          }
+        }
+
+        const parsedArr = parseJsonArrayFromLlmResponse(responseText);
+        for (let k = 0; k < parsedArr.length; k++) {
+          const row = parsedArr[k] as Record<string, unknown>;
+          const ord = Number(row?.orderNumber) || batch[k]?.orderNumber;
+          if (!Number.isFinite(ord)) continue;
+          const rawScore = Math.round(Number(row?.score));
+          const score = Number.isFinite(rawScore) ? Math.max(1, Math.min(10, rawScore)) : 6;
+          const rawAction = String(row?.suggestedAction || '').trim();
+          const suggestedAction: 'keep' | 'replace_stock' | 'convert_to_ai' =
+            rawAction === 'replace_stock' || rawAction === 'convert_to_ai' || rawAction === 'keep'
+              ? rawAction
+              : score < 6
+                ? 'replace_stock'
+                : 'keep';
+          resultMap.set(ord, {
+            score,
+            reason:
+              String(row?.reason || '').trim() ||
+              (score >= 6 ? 'Görsel sahneyle uyumlu.' : 'Görsel dönem/konu ile uyumsuz görünüyor.'),
+            suggestedAction,
+            betterQuery: String(row?.betterQuery || '').trim(),
+          });
+        }
+      }
+
+      const items = validTargets.map((t) => {
+        const evalRes = resultMap.get(t.orderNumber) || {
+          score: 7,
+          reason: 'Değerlendirme alınamadı — manuel gözden geçirilebilir.',
+          suggestedAction: 'keep' as const,
+          betterQuery: t.currentQuery,
+        };
+        return {
+          sceneId: t.sceneId,
+          orderNumber: t.orderNumber,
+          title: t.title,
+          era: t.era,
+          mediaType: t.mediaType,
+          filename: t.relPath,
+          previewUrl: t.previewUrl,
+          score: evalRes.score,
+          reason: evalRes.reason,
+          suggestedAction: evalRes.suggestedAction,
+          betterQuery: evalRes.betterQuery || t.currentQuery,
+        };
+      });
+
+      const flaggedCount = items.filter((it) => it.score < 6).length;
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        auditedCount: items.length,
+        flaggedCount,
+        modelUsed: lastModelUsed,
+        items,
+      });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/vision-audit-natural] error:', parsedErr.upstreamStatus, parsedErr.message);
+      res.status(parsedErr.httpStatus || 500).json({
+        error: parsedErr.message || 'YZ Görsel Editörü denetimi başarısız oldu.',
+      });
+    }
+  });
+
+  // 7. Faz 3B: Motion Graphic Render, AI Custom Motion HTML Generator, Local SFX & Single-Source Render Script
+  app.post('/api/generate-custom-motion-html', async (req: Request, res: Response) => {
+    try {
+      const keyPool = resolveGeminiKeyPool(req);
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      if (!hasActiveLlmBackend(keyPool, llmConfig)) {
+        res.status(401).json({
+          error:
+            'Aktif LLM sağlayıcısı bulunamadı. Ayarlar penceresinden Gemini API anahtarı girin veya Colab / Özel Sunucu adresini yapılandırın.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        projectSlug?: string;
+        sceneId?: string | number;
+        orderNumber?: number;
+        title?: string;
+        era?: string;
+        transcriptExcerpt?: string;
+        durationSec?: number;
+        imagePath?: string;
+        visualPrompt?: string;
+        model?: string;
+      };
+
+      const title = String(body.title || '').trim() || `Sahne ${body.orderNumber || 1}`;
+      const generated = await generateCustomMotionHtmlWithLlm({
+        req,
+        keyPool,
+        llmConfig,
+        requestedModel: String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen',
+        title,
+        era: String(body.era || '').trim(),
+        transcriptExcerpt: String(body.transcriptExcerpt || '').trim(),
+        durationSec: Number(body.durationSec) || 8,
+        visualPrompt: String(body.visualPrompt || '').trim() || undefined,
+        hasSceneImage: Boolean(body.imagePath),
+        label: 'generate-custom-motion-html',
+      });
+
+      let relativePath: string | undefined;
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (rawSlug && isValidProjectSlug(rawSlug)) {
+        const { projectDir } = await ensureProjectStructure(rawSlug);
+        const rawToken = String(body.sceneId ?? body.orderNumber ?? Date.now()).trim();
+        const safeSceneId =
+          rawToken
+            .replace(/[^a-zA-Z0-9_-]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 48) || `scene_${Date.now()}`;
+        const filename = `custom_${safeSceneId}.html`;
+        const targetPath = resolveSafePathWithin(projectDir, 'media/motion', filename);
+        if (targetPath) {
+          await fsp.writeFile(targetPath, generated.html, 'utf-8');
+          relativePath = `media/motion/${filename}`;
+        }
+      }
+
+      res.json({
+        ok: true,
+        html: generated.html,
+        modelUsed: generated.modelUsed,
+        usesSceneImage: generated.usesSceneImage,
+        ...(relativePath ? { relativePath } : {}),
+      });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/generate-custom-motion-html] error:', parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
   app.post('/api/projects/:slug/save-custom-motion-html', async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
@@ -9728,6 +13256,7 @@ KURALLAR:
     }
   });
 
+
   app.post('/api/projects/:slug/render-motion', async (req: Request, res: Response) => {
     // Allow up to 30+ minutes for large batch motion graphic renders
     req.setTimeout(1_850_000);
@@ -9757,7 +13286,31 @@ KURALLAR:
           res.status(400).json({ error: 'Geçerli bir timeline JSON nesnesi gönderilmelidir.' });
           return;
         }
-        await fsp.writeFile(timelinePath, JSON.stringify(body.timeline, null, 2), 'utf-8');
+        const timelineToRender = JSON.parse(JSON.stringify(body.timeline)) as Record<string, unknown>;
+        if (Array.isArray(timelineToRender.scenes)) {
+          for (let idx = 0; idx < timelineToRender.scenes.length; idx++) {
+            const sc = timelineToRender.scenes[idx] as Record<string, unknown> | null;
+            if (!sc || typeof sc !== 'object') continue;
+            const ms = sc.motionSpec as Record<string, unknown> | undefined;
+            if (ms && typeof ms === 'object' && typeof ms.inlineHtml === 'string' && ms.inlineHtml.trim()) {
+              const rawToken = String(sc.id ?? sc.orderNumber ?? idx + 1).trim();
+              const safeId =
+                rawToken
+                  .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                  .replace(/^_+|_+$/g, '')
+                  .slice(0, 48) || `scene_${idx + 1}`;
+              const htmlFilename = `custom_${safeId}.html`;
+              const htmlTarget = resolveSafePathWithin(projectDir, 'media/motion', htmlFilename);
+              if (htmlTarget) {
+                await fsp.writeFile(htmlTarget, ms.inlineHtml, 'utf-8');
+                ms.template = 'custom_html';
+                ms.customHtmlPath = `media/motion/${htmlFilename}`;
+                delete ms.inlineHtml;
+              }
+            }
+          }
+        }
+        await fsp.writeFile(timelinePath, JSON.stringify(timelineToRender, null, 2), 'utf-8');
       } else {
         try {
           await fsp.access(timelinePath);
@@ -9875,6 +13428,7 @@ KURALLAR:
     }
   });
 
+
   app.get('/api/sfx/list', async (_req: Request, res: Response) => {
     try {
       let entries: fs.Dirent[] = [];
@@ -9912,6 +13466,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.get('/api/sfx/file/:name', async (req: Request, res: Response) => {
     try {
@@ -9974,6 +13529,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.get('/api/render-script', async (_req: Request, res: Response) => {
     try {
@@ -10241,6 +13797,7 @@ KURALLAR:
         mediaType: string;
         filename: string;
         imagePath?: string;
+        motionBackdropImagePath?: string;
         videoClips?: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
         previewUrl: string | null;
         clipPreviewUrls: string[];
@@ -10266,6 +13823,7 @@ KURALLAR:
               .map((c) => ({ ...c, path: c.path.trim().replace(/\\/g, '/') }))
           : [];
         let existsOnDisk = false;
+        let motionBackdropImagePath: string | undefined;
 
         if (mediaType === 'ai_video') {
           const clipCandidate = resolvedClips[0]?.path || resolvedFilename;
@@ -10332,6 +13890,30 @@ KURALLAR:
               resolvedClips = [{ path: mr }];
             }
           }
+          // Check AIStudioBot / archive backdrop image for motion_graphic scenes
+          const msData =
+            sc.motionSpec?.data && typeof sc.motionSpec.data === 'object'
+              ? (sc.motionSpec.data as Record<string, unknown>)
+              : {};
+          const explicitBackdrop = String(msData.imagePath || msData.backgroundImage || '')
+            .trim()
+            .replace(/\\/g, '/');
+          if (explicitBackdrop && (await fileExistsNonEmpty(projectDir, explicitBackdrop))) {
+            motionBackdropImagePath = explicitBackdrop;
+            readyAiImageCount += 1;
+          } else if (msData.needsAiBackdrop === true) {
+            const byPrefix = await findSceneMediaByOrderPrefix(
+              projectDir,
+              'media/images',
+              orderNumber,
+              imageExts,
+              padDigits
+            );
+            if (byPrefix) {
+              motionBackdropImagePath = byPrefix;
+              readyAiImageCount += 1;
+            }
+          }
         } else if (mediaType === 'stock_video') {
           const validClips: typeof resolvedClips = [];
           for (const c of resolvedClips) {
@@ -10368,6 +13950,7 @@ KURALLAR:
           mediaType,
           filename: resolvedFilename,
           ...(mediaType === 'ai_image' && existsOnDisk ? { imagePath: resolvedFilename } : {}),
+          ...(motionBackdropImagePath ? { motionBackdropImagePath } : {}),
           ...(resolvedClips.length > 0 ? { videoClips: resolvedClips } : {}),
           previewUrl,
           clipPreviewUrls,
@@ -10392,6 +13975,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.post(
     '/api/projects/:slug/save-audio',
@@ -10920,6 +14504,7 @@ KURALLAR:
     }
   });
 
+
   app.get('/api/projects/:slug/render-status', async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
@@ -10964,6 +14549,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.post('/api/projects/:slug/open-output-folder', async (req: Request, res: Response) => {
     try {
@@ -11019,6 +14605,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   // ---------------------------------------------------------------------------
   // Cila 3A: One-Click AIStudioBot Autopilot (Auto Isolated Chrome CDP Launch/Close)
@@ -11371,6 +14958,8 @@ KURALLAR:
               `--user-data-dir=${CHROME_BOT_PROFILE_DIR}`,
               '--no-first-run',
               '--no-default-browser-check',
+              '--disable-features=Translate',
+              '--disable-translate',
               ...startupUrls,
             ];
 
@@ -11437,12 +15026,12 @@ KURALLAR:
           const candidates: Array<{ cmd: string; fullArgs: string[] }> =
             process.platform === 'win32'
               ? [
-                  { cmd: 'python', fullArgs: [AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
-                  { cmd: 'py', fullArgs: ['-3', AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                  { cmd: 'python', fullArgs: ['-u', AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                  { cmd: 'py', fullArgs: ['-3', '-u', AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
                 ]
               : [
-                  { cmd: 'python3', fullArgs: [AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
-                  { cmd: 'python', fullArgs: [AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                  { cmd: 'python3', fullArgs: ['-u', AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
+                  { cmd: 'python', fullArgs: ['-u', AI_STUDIO_BOT_SCRIPT, ...pyArgs] },
                 ];
 
           const launchBotCandidate = (idx: number) => {
@@ -11568,6 +15157,7 @@ KURALLAR:
     }
   });
 
+
   app.get('/api/projects/:slug/aistudiobot-status', async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
@@ -11587,6 +15177,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   app.post('/api/projects/:slug/stop-aistudiobot', async (req: Request, res: Response) => {
     try {
@@ -11639,6 +15230,7 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
 
   // Always return JSON for /api middleware errors (e.g. PayloadTooLargeError / invalid JSON)
   app.use(

@@ -33,6 +33,48 @@
       linear-gradient(150deg, #1B140E 0%, #0B0806 100%);
   }
 
+  /* v3: Optional blurred atmospheric background photo */
+  .bg-photo-layer {
+    position: absolute;
+    inset: -36px;
+    width: calc(100% + 72px);
+    height: calc(100% + 72px);
+    object-fit: cover;
+    z-index: 1;
+    display: none;
+    filter: blur(11px) brightness(0.32) saturate(0.84);
+    will-change: transform;
+  }
+  .bg-photo-layer.is-ready {
+    display: block;
+  }
+
+  /* Subtle archival horizontal paper fiber lines inside card */
+  .doc-paper-fibers {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 1;
+    opacity: 0.24;
+    background-image: repeating-linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent 34px,
+      rgba(217, 155, 38, 0.07) 34px,
+      rgba(217, 155, 38, 0.07) 35px
+    );
+  }
+  .theme-archive_light .doc-paper-fibers {
+    opacity: 0.35;
+    background-image: repeating-linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent 34px,
+      rgba(138, 97, 37, 0.09) 34px,
+      rgba(138, 97, 37, 0.09) 35px
+    );
+  }
+
   /* Soft atmospheric light pool */
   .ambient-glow {
     position: absolute;
@@ -272,6 +314,7 @@
 </head>
 <body>
   <div id="stage" class="stage theme-parchment_dark">
+    <img id="bgPhoto" class="bg-photo-layer" alt="" />
     <div id="ambientGlow" class="ambient-glow"></div>
     <canvas id="dustCanvas" width="1920" height="1080"></canvas>
 
@@ -285,6 +328,7 @@
 
     <div id="docCamera" class="doc-camera">
       <article class="doc-card">
+        <div class="doc-paper-fibers"></div>
         <div class="doc-inner-border"></div>
 
         <header id="docHeader" class="doc-header">
@@ -489,6 +533,24 @@
     isLightTheme = style === "archive_light";
     stage.className = "stage theme-" + style;
 
+    // v3: Optional blurred atmospheric background photo
+    const bgPhoto = document.getElementById("bgPhoto");
+    const bgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    bgPhoto.classList.remove("is-ready");
+    bgPhoto.onload = () => {
+      if (bgPhoto.naturalWidth > 0) bgPhoto.classList.add("is-ready");
+    };
+    bgPhoto.onerror = () => {
+      bgPhoto.classList.remove("is-ready");
+      bgPhoto.removeAttribute("src");
+    };
+    if (bgSrc) {
+      bgPhoto.src = bgSrc;
+      if (bgPhoto.complete && bgPhoto.naturalWidth > 0) bgPhoto.classList.add("is-ready");
+    } else {
+      bgPhoto.removeAttribute("src");
+    }
+
     const headerEl = document.getElementById("docHeader");
     const srcEl = document.getElementById("sourceLabel");
     const srcText = String(data.sourceLabel !== undefined ? data.sourceLabel : DEFAULT_DATA.sourceLabel).trim();
@@ -527,8 +589,12 @@
     const dur = Math.max(0.5, Number(duration) || 5.0);
     const p = clamp01(t / dur);
 
-    // Deterministic atmospheric dust & breathing light pool
+    // Deterministic atmospheric dust, optional bg drift & breathing light pool
     renderDust(t);
+    const bgPhoto = document.getElementById("bgPhoto");
+    if (bgPhoto && bgPhoto.classList.contains("is-ready")) {
+      bgPhoto.style.transform = `translate3d(${(-12 + 24 * p).toFixed(2)}px, ${(6 - 12 * p).toFixed(2)}px, 0) scale(${(1.04 + 0.06 * p).toFixed(4)})`;
+    }
     const glow = document.getElementById("ambientGlow");
     if (glow) {
       const gx = Math.sin(p * Math.PI * 1.2) * 44;

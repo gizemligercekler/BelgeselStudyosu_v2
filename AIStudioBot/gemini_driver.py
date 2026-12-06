@@ -40,35 +40,64 @@ class GeminiDriver:
         self.aktif_oran: str = "16:9"
 
     def baglan(self) -> None:
+        if self.pw is not None:
+            self.kapat()
         self.pw = sync_playwright().start()
         try:
-            self.browser = self.pw.chromium.connect_over_cdp(self.debug_url)
-        except Exception as e:
-            raise RuntimeError(
-                "Acik Chrome'a baglanilamadi! Once 'chrome_baslat.bat' dosyasini calistirdigindan emin ol."
-            ) from e
+            try:
+                self.browser = self.pw.chromium.connect_over_cdp(self.debug_url)
+            except Exception as e:
+                raise RuntimeError(
+                    "Acik Chrome'a baglanilamadi! Once 'chrome_baslat.bat' dosyasini calistirdigindan emin ol."
+                ) from e
 
-        # Acik sekmelerde gemini.google.com ara
-        for context in self.browser.contexts:
-            for p in context.pages:
-                if "gemini.google.com" in p.url:
-                    self.page = p
+            # Acik sekmelerde gemini.google.com ara
+            self.page = None
+            for context in self.browser.contexts:
+                for p in context.pages:
+                    if "gemini.google.com" in p.url:
+                        self.page = p
+                        break
+                if self.page:
                     break
-            if self.page:
-                break
 
-        # Acik Gemini sekmesi yoksa mevcut oturumlu Chrome'da otomatik yeni sekme ac
-        if not self.page:
-            if not self.browser.contexts:
-                raise RuntimeError("Acik Chrome profili bulunamadi!")
-            self.page = self.browser.contexts[0].new_page()
-            self.page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=30000)
+            # Acik Gemini sekmesi yoksa mevcut oturumlu Chrome'da otomatik yeni sekme ac
+            if not self.page:
+                if not self.browser.contexts:
+                    raise RuntimeError("Acik Chrome profili bulunamadi!")
+                self.page = self.browser.contexts[0].new_page()
+                self.page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=30000)
 
-        self.page.bring_to_front()
+            self.page.set_default_timeout(12000)
+            self.page.set_default_navigation_timeout(20000)
+            self.page.bring_to_front()
+        except Exception:
+            self.kapat()
+            raise
+
+    @staticmethod
+    def _durum(mesaj: str) -> None:
+        print(mesaj, flush=True)
+
+    def sayfayi_zorla_yenile(self) -> None:
+        assert self.page is not None
+        self._durum("🔄 Gemini Web sayfası zorla yenileniyor (kurtarma)...")
+        try:
+            self.page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=20000)
+        except Exception:
+            self.page.reload(wait_until="domcontentloaded", timeout=20000)
+        time.sleep(1.5)
 
     def kapat(self) -> None:
-        if self.pw:
-            self.pw.stop()
+        pw = self.pw
+        self.pw = None
+        self.browser = None
+        self.page = None
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
 
     def _promptu_hazirla(self, prompt: str) -> str:
         """
@@ -135,7 +164,7 @@ class GeminiDriver:
 
         # 2. Yontem: Dogrudan temiz sohbet adresine git
         if "/app/" in self.page.url or self.page.locator("model-response, user-query").count() > 0:
-            self.page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=30000)
+            self.page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=15000)
 
     def _model_butonunu_bul(self):
         assert self.page is not None
@@ -212,21 +241,45 @@ class GeminiDriver:
             except Exception:
                 pass
 
-    def sayfayi_yenile_ve_hazirla(self, cozunurluk: str = "2K", en_boy_orani: str = "16:9") -> None:
+    def sayfayi_yenile_ve_hazirla(
+        self,
+        cozunurluk: str = "2K",
+        en_boy_orani: str = "16:9",
+        hazirlik_zaman_asimi_sn: float = 25.0,
+    ) -> None:
         assert self.page is not None
+        baslangic = time.monotonic()
+
+        def _sure_kontrol(adim: str) -> float:
+            kalan = hazirlik_zaman_asimi_sn - (time.monotonic() - baslangic)
+            if kalan <= 0:
+                raise TimeoutError(
+                    f"Gemini Web hazırlık süresi ({int(hazirlik_zaman_asimi_sn)} sn) aşıldı ({adim})."
+                )
+            return kalan
+
         self.aktif_cozunurluk = cozunurluk.upper()
         self.aktif_oran = en_boy_orani
 
+        self._durum("🔄 Gemini yeni sohbet hazırlanıyor...")
         self.page.bring_to_front()
         self._yeni_sohbet_ac()
+        kalan_sn = _sure_kontrol("yeni sohbet")
 
         # Prompt kutusu gorunene kadar bekle
+        self._durum("⏳ Gemini prompt kutusu bekleniyor...")
         self.page.locator(
             "div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], [role='textbox']"
-        ).first.wait_for(state="visible", timeout=25000)
-        time.sleep(0.8)
+        ).first.wait_for(
+            state="visible",
+            timeout=int(max(4.0, min(15.0, kalan_sn)) * 1000),
+        )
+        time.sleep(0.6)
+        _sure_kontrol("prompt kutusu")
 
+        self._durum(f"⚙️ Gemini model ve ayar ({self.aktif_cozunurluk}) kontrol ediliyor...")
         self._neon_medium_kontrol_et()
+        _sure_kontrol("model kontrolü")
 
     def _mevcut_resim_srclerini_al(self) -> Set[str]:
         assert self.page is not None
@@ -282,7 +335,7 @@ class GeminiDriver:
                     return " ".join(metin.split())[:180]
         return None
 
-    def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 180) -> Tuple[str, str]:
+    def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 120) -> Tuple[str, str]:
         """
         Donus: (durum, mesaj) -> "BASARILI" | "KOTA_DOLDU" | "HATA"
         """
@@ -291,8 +344,9 @@ class GeminiDriver:
         hazir_prompt = self._promptu_hazirla(prompt)
         onceki_srcler = self._mevcut_resim_srclerini_al()
 
+        self._durum("📝 Gemini promptu yazılıyor ve gönderiliyor...")
         kutu = self._prompt_kutusunu_bul()
-        kutu.click()
+        kutu.click(timeout=8000)
         time.sleep(0.2)
         self.page.keyboard.press("Control+A")
         self.page.keyboard.press("Backspace")
@@ -304,16 +358,21 @@ class GeminiDriver:
             'button[aria-label*="Send" i], button.send-button, button[mattooltip*="Send" i]'
         ).last
         if gonder_btn.count() > 0 and gonder_btn.is_visible() and gonder_btn.is_enabled():
-            gonder_btn.click()
+            gonder_btn.click(timeout=8000)
         else:
             self.page.keyboard.press("Enter")
 
-        baslangic = time.time()
+        baslangic = time.monotonic()
+        son_nabiz = baslangic
         uretim_basladi_goruldu = False
         bitti_sayaci = 0
 
-        while time.time() - baslangic < zaman_asimi_sn:
+        while time.monotonic() - baslangic < zaman_asimi_sn:
             time.sleep(1.5)
+            gecen = time.monotonic() - baslangic
+            if time.monotonic() - son_nabiz >= 20.0:
+                self._durum(f"⏳ Gemini görsel üretimi bekleniyor... ({int(gecen)}s / {int(zaman_asimi_sn)}s)")
+                son_nabiz = time.monotonic()
 
             kota_mesaji = self.kota_hatasi_kontrol()
             if kota_mesaji:
@@ -324,23 +383,26 @@ class GeminiDriver:
                 bitti_sayaci = 0
                 continue
 
-            yeni_gorsel = self.page.evaluate(
-                """(oncekiler) => {
-                    const oncekiSet = new Set(oncekiler);
-                    const imgs = Array.from(document.querySelectorAll('img'));
-                    for (let i = imgs.length - 1; i >= 0; i--) {
-                        const img = imgs[i];
-                        const src = img.src || '';
-                        if (!src || oncekiSet.has(src)) continue;
-                        if (src.includes('googleusercontent.com/a/')) continue; // profil fotosunu atla
-                        if (img.complete && img.naturalWidth >= 300 && img.naturalHeight >= 200) {
-                            return { width: img.naturalWidth, height: img.naturalHeight };
+            try:
+                yeni_gorsel = self.page.evaluate(
+                    """(oncekiler) => {
+                        const oncekiSet = new Set(oncekiler);
+                        const imgs = Array.from(document.querySelectorAll('img'));
+                        for (let i = imgs.length - 1; i >= 0; i--) {
+                            const img = imgs[i];
+                            const src = img.src || '';
+                            if (!src || oncekiSet.has(src)) continue;
+                            if (src.includes('googleusercontent.com/a/')) continue; // profil fotosunu atla
+                            if (img.complete && img.naturalWidth >= 300 && img.naturalHeight >= 200) {
+                                return { width: img.naturalWidth, height: img.naturalHeight };
+                            }
                         }
-                    }
-                    return null;
-                }""",
-                list(onceki_srcler),
-            )
+                        return null;
+                    }""",
+                    list(onceki_srcler),
+                )
+            except Exception:
+                yeni_gorsel = None
 
             if yeni_gorsel:
                 time.sleep(1.2)
@@ -363,13 +425,14 @@ class GeminiDriver:
         """
         assert self.page is not None
         hedef_taban_yolu.parent.mkdir(parents=True, exist_ok=True)
+        self._durum("💾 Gemini görseli indiriliyor...")
 
         # 1. YONTEM (Oncelikli - Tam 2K/4K cozunurluk): Gorselin ustune gelip Download butonuna tiklamak
         try:
             son_img = self._son_buyuk_img_locator()
             if son_img is not None:
-                son_img.scroll_into_view_if_needed()
-                son_img.hover()
+                son_img.scroll_into_view_if_needed(timeout=5000)
+                son_img.hover(timeout=5000)
                 time.sleep(0.7)
 
             dl_btn = self.page.locator(
@@ -380,8 +443,8 @@ class GeminiDriver:
             ).last
 
             if dl_btn.count() > 0 and dl_btn.is_visible():
-                with self.page.expect_download(timeout=30000) as dl_info:
-                    dl_btn.click()
+                with self.page.expect_download(timeout=20000) as dl_info:
+                    dl_btn.click(timeout=8000)
                 download = dl_info.value
                 uzanti = Path(download.suggested_filename).suffix.lower() or ".jpg"
                 if uzanti == ".jpeg":
@@ -392,7 +455,7 @@ class GeminiDriver:
         except Exception:
             pass
 
-        # 2. YONTEM (Yedek): Tarayici icinden dogrudan gorsel verisini cekmek
+        # 2. YONTEM (Yedek): Tarayici icinden dogrudan gorsel verisini cekmek (15 sn fetch zaman asimi ile)
         veri = self.page.evaluate(
             """async () => {
                 const imgs = Array.from(document.querySelectorAll('img'))
@@ -403,19 +466,25 @@ class GeminiDriver:
                     });
                 if (imgs.length === 0) return null;
                 const img = imgs[imgs.length - 1];
-                const res = await fetch(img.src);
-                const blob = await res.blob();
-                const reader = new FileReader();
-                const dataUrl = await new Promise((resolve, reject) => {
-                    reader.onloadend = () => resolve(reader.result);
-                    reader.onerror = reject;
-                    reader.readAsDataURL(blob);
-                });
-                return {
-                    dataUrl,
-                    width: img.naturalWidth,
-                    height: img.naturalHeight
-                };
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 15000);
+                try {
+                    const res = await fetch(img.src, { signal: ctrl.signal });
+                    const blob = await res.blob();
+                    const reader = new FileReader();
+                    const dataUrl = await new Promise((resolve, reject) => {
+                        reader.onloadend = () => resolve(reader.result);
+                        reader.onerror = reject;
+                        reader.readAsDataURL(blob);
+                    });
+                    return {
+                        dataUrl,
+                        width: img.naturalWidth,
+                        height: img.naturalHeight
+                    };
+                } finally {
+                    clearTimeout(timer);
+                }
             }"""
         )
 

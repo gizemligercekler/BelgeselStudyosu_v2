@@ -53,14 +53,21 @@ if str(SCRIPT_DIR) not in sys.path:
 from index_library import (  # noqa: E402
     CATEGORIES,
     CATEGORY_SET,
+    DEFAULT_COLAB_VISION_MODEL,
     DEFAULT_LIBRARY_PATH,
     DEFAULT_UNDO_LOG_PATH,
+    DEFAULT_VISION_CONFIG_PATH,
     FALLBACK_VISION_MODEL,
+    MEDIA_FILTERS,
     PRIMARY_VISION_MODEL,
     QUARANTINE_DIR_NAME,
+    SCAN_SCOPES,
+    VISION_PROVIDERS,
     is_original_file,
     load_library,
     load_undo_log,
+    load_vision_config,
+    normalize_ollama_base_url,
     preview_delete_rejected,
     resolve_unique_dest_path,
     retry_win_file_op,
@@ -71,7 +78,9 @@ from index_library import (  # noqa: E402
     sanitize_clean_name,
     save_library,
     save_undo_log,
+    save_vision_config,
     summarize_library_folders,
+    test_ollama_connection,
     utc_now_iso,
     verdict_from_quality_score,
 )
@@ -125,7 +134,9 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
 RE_BATCH_PROGRESS = re.compile(
     r"\[(?:Kalite|Tarama)\s+\d+-(\d+)/(\d+)\s*\|\s*%([0-9.]+)\s*\|\s*Kalan\s+([^\]]+)\]"
 )
-RE_FILE_PROGRESS = re.compile(r"^\[(\d+)/(\d+)\s*\|\s*%([0-9.]+)\]")
+RE_FILE_PROGRESS = re.compile(
+    r"^\[(\d+)/(\d+)\s*\|\s*%([0-9.]+)(?:\s*\|\s*Kalan\s+([^\]]+))?\]\s*(.*)$"
+)
 RE_AUTOSAVE_PROGRESS = re.compile(
     r"\[Otomatik Kayit\]\s+(\d+)/(\d+)\s+tamamlandi.*?Kalan\s+([^)]+)\)"
 )
@@ -133,6 +144,7 @@ RE_TOTAL_HINT = re.compile(r"(?:Toplam Kayit|Bulunan medya dosyasi)\s*:\s*(\d+)"
 RE_MODEL_HEADER = re.compile(r"Aktif model / Yedek model\s*:\s*([^\s/|]+)")
 RE_MODEL_INLINE = re.compile(r"Model:\s*([^\s|)]+)")
 RE_MODEL_SWITCH = re.compile(r"\[Model Yedekleme\].*?->\s*([^\s]+)\s+modeline")
+RE_COLAB_FALLBACK = re.compile(r"\[Colab -> Gemini Yedek\].*?Gemini\s*\(([^)]+)\)")
 RE_FOLDER_HEADER = re.compile(r"Incelenen(?: kaynak)? klasor(?:\(ler\))?\s*:\s*(.+)")
 
 
@@ -210,6 +222,7 @@ class JobManager:
         self.progress_total = 0
         self.progress_percent = 0.0
         self.eta = ""
+        self.last_item = ""
         self.logs: Deque[str] = deque(maxlen=80)
 
     def get_status(self) -> Dict[str, Any]:
@@ -229,6 +242,7 @@ class JobManager:
                 "progressTotal": self.progress_total,
                 "progressPercent": round(self.progress_percent, 1),
                 "eta": self.eta,
+                "lastItem": self.last_item,
                 "logs": list(self.logs)[-40:],
             }
 
@@ -248,23 +262,55 @@ class JobManager:
             str(self.undo_log_path),
         ]
 
+        saved_cfg = load_vision_config()
+        provider = str(params.get("provider") or saved_cfg.get("provider") or "colab").strip().lower()
+        if provider not in VISION_PROVIDERS:
+            provider = "colab"
+        colab_url = normalize_ollama_base_url(str(params.get("colabUrl") or saved_cfg.get("colabUrl") or ""))
+        colab_model = str(params.get("colabModel") or saved_cfg.get("colabModel") or DEFAULT_COLAB_VISION_MODEL).strip() or DEFAULT_COLAB_VISION_MODEL
+
         title = ""
         init_model = ""
         init_folder = ""
 
         if jtype == "scan":
             source = str(params.get("source") or "").strip().strip('"').strip("'")
-            mode = str(params.get("mode") or "copy").strip().lower()
+            mode = str(params.get("mode") or "index").strip().lower()
             dest = str(params.get("dest") or "").strip().strip('"').strip("'")
-            model = str(params.get("model") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+            model = str(params.get("model") or saved_cfg.get("geminiModel") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+            media_filter = str(params.get("mediaFilter") or "all").strip().lower()
+            if media_filter not in MEDIA_FILTERS:
+                media_filter = "all"
+            scan_scope = str(params.get("scanScope") or "new_only").strip().lower()
+            if scan_scope not in SCAN_SCOPES:
+                scan_scope = "new_only"
+            organize_files = bool(params.get("organizeFiles", True))
             raw_limit = params.get("limit")
+
             if not source or not Path(source).exists():
                 return False, f"Gecerli bir kaynak klasor secin (bulunamadi: {source or '-'}).", 400
             if mode not in ("index", "copy", "move"):
                 return False, f"Gecersiz tarama modu: {mode}", 400
-            if mode in ("copy", "move") and not dest:
-                return False, f"'{mode}' modu icin hedef klasor belirtmelisiniz.", 400
-            cmd.extend(["--source", source, "--mode", mode, "--model", model])
+            if mode == "copy" and not dest:
+                return False, "'copy' modu icin hedef klasor belirtmelisiniz.", 400
+            if mode == "move" and not dest and not organize_files:
+                return False, "'move' modu icin hedef klasor secin veya yerinde kategori tasimayi acin.", 400
+            if provider == "colab" and not colab_url:
+                return False, "Colab / Ollama Vision icin yukaridaki Vision Saglayici alanina Sunucu URL girin.", 400
+
+            cmd.extend([
+                "--source", source,
+                "--mode", mode,
+                "--model", model,
+                "--provider", provider,
+                "--colab-model", colab_model,
+                "--media-filter", media_filter,
+                "--scan-scope", scan_scope,
+            ])
+            if colab_url:
+                cmd.extend(["--colab-url", colab_url])
+            if organize_files:
+                cmd.append("--organize-files")
             if mode in ("copy", "move") and dest:
                 cmd.extend(["--dest", dest])
             if raw_limit not in (None, "", 0, "0"):
@@ -274,9 +320,16 @@ class JobManager:
                         cmd.extend(["--limit", str(lim_val)])
                 except ValueError:
                     return False, "Limit degeri pozitif tam sayi olmalidir.", 400
-            mode_tr = {"index": "Sadece Indeksle", "copy": "Kopyala", "move": "Tasi"}[mode]
-            title = f"Yeni Klasor Tarama & Tasnif ({mode_tr})"
-            init_model = model
+
+            mode_tr = {
+                "index": "Yerinde Duzenle" if organize_files else "Sadece Indeksle",
+                "copy": "Kopyala",
+                "move": "Tasi",
+            }[mode]
+            kind_tr = {"all": "Tumu", "video": "Videolar", "image": "Resimler"}[media_filter]
+            scope_tr = "Tamamini Yeniden Tara" if scan_scope == "rescan_all" else "Yeni/Kayitsiz"
+            title = f"Tarama & Tasnif ({kind_tr} · {scope_tr} · {mode_tr})"
+            init_model = colab_model if provider in ("colab", "colab_then_gemini") else model
             init_folder = f"{source} -> {dest}" if dest else source
 
         elif jtype == "fix-names":
@@ -286,10 +339,19 @@ class JobManager:
             init_folder = str(self.library_path.parent)
 
         elif jtype == "audit-quality":
-            model = str(params.get("model") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
-            cmd.extend(["--audit-quality", "--model", model])
+            model = str(params.get("model") or saved_cfg.get("geminiModel") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+            if provider == "colab" and not colab_url:
+                return False, "Colab / Ollama Kalite Denetimi icin Sunucu URL girin.", 400
+            cmd.extend([
+                "--audit-quality",
+                "--model", model,
+                "--provider", provider,
+                "--colab-model", colab_model,
+            ])
+            if colab_url:
+                cmd.extend(["--colab-url", colab_url])
             title = "2 Katmanli Kalite Denetimi (--audit-quality)"
-            init_model = model
+            init_model = colab_model if provider in ("colab", "colab_then_gemini") else model
             init_folder = str(self.library_path.parent)
 
         else:
@@ -334,6 +396,7 @@ class JobManager:
             self.progress_total = 0
             self.progress_percent = 0.0
             self.eta = "hesaplaniyor..."
+            self.last_item = "-"
             self.logs.clear()
             self.logs.append(f"[Baslatildi] {title}")
 
@@ -360,17 +423,21 @@ class JobManager:
         return {"ok": True, "stopped": True, "message": "Islem durduruldu."}
 
     def _parse_line_locked(self, line: str) -> None:
-        m_sw = RE_MODEL_SWITCH.search(line)
-        if m_sw:
-            self.model = m_sw.group(1).strip()
+        m_cf = RE_COLAB_FALLBACK.search(line)
+        if m_cf:
+            self.model = f"Gemini Yedek ({m_cf.group(1).strip()})"
         else:
-            m_mh = RE_MODEL_HEADER.search(line)
-            if m_mh:
-                self.model = m_mh.group(1).strip()
+            m_sw = RE_MODEL_SWITCH.search(line)
+            if m_sw:
+                self.model = m_sw.group(1).strip()
             else:
-                m_mi = RE_MODEL_INLINE.search(line)
-                if m_mi:
-                    self.model = m_mi.group(1).strip()
+                m_mh = RE_MODEL_HEADER.search(line)
+                if m_mh:
+                    self.model = m_mh.group(1).strip()
+                else:
+                    m_mi = RE_MODEL_INLINE.search(line)
+                    if m_mi:
+                        self.model = m_mi.group(1).strip()
 
         m_fh = RE_FOLDER_HEADER.search(line)
         if m_fh:
@@ -398,6 +465,11 @@ class JobManager:
             self.progress_done = int(m_file.group(1))
             self.progress_total = max(1, int(m_file.group(2)))
             self.progress_percent = min(100.0, float(m_file.group(3)))
+            if m_file.group(4):
+                self.eta = m_file.group(4).strip()
+            tail = (m_file.group(5) or "").strip()
+            if tail:
+                self.last_item = tail[:160]
             return
 
         m_batch = RE_BATCH_PROGRESS.search(line)
@@ -507,6 +579,7 @@ def build_html() -> str:
     categories_json = json.dumps(CATEGORIES, ensure_ascii=False)
     primary_model_json = json.dumps(PRIMARY_VISION_MODEL)
     fallback_model_json = json.dumps(FALLBACK_VISION_MODEL)
+    default_colab_model_json = json.dumps(DEFAULT_COLAB_VISION_MODEL)
     return f"""<!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -919,6 +992,73 @@ def build_html() -> str:
   }}
 
   /* Sekme 2: Tarama & Bakim Araclari */
+  .vision-panel {{
+    background: linear-gradient(180deg, rgba(217,155,38,0.08), rgba(18,24,38,0.98));
+    border: 1px solid rgba(217,155,38,0.45);
+    border-radius: 12px;
+    padding: 15px 16px;
+    margin-bottom: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }}
+  .vision-panel-head {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .vision-panel-head h2 {{
+    margin: 0;
+    font-size: 15px;
+    color: #FDE68A;
+  }}
+  .vision-grid {{
+    display: grid;
+    grid-template-columns: minmax(220px, 1.1fr) minmax(240px, 1.4fr) minmax(170px, 0.9fr) auto;
+    gap: 10px;
+    align-items: end;
+  }}
+  @media (max-width: 980px) {{
+    .vision-grid {{ grid-template-columns: 1fr; }}
+  }}
+  .vision-status-row {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }}
+  .model-chip {{
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #BAE6FD;
+    cursor: pointer;
+  }}
+  .model-chip:hover {{ border-color: var(--accent); color: #FDE68A; }}
+  .model-chip.active {{
+    background: rgba(217,155,38,0.18);
+    border-color: var(--accent);
+    color: #FDE68A;
+  }}
+  .header-vision-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(217,155,38,0.12);
+    border: 1px solid rgba(217,155,38,0.45);
+    color: #FDE68A;
+    font-size: 11px;
+    cursor: pointer;
+  }}
   .tools-grid {{
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
@@ -1092,7 +1232,12 @@ def build_html() -> str:
         <span id="toolsLiveDot" class="live-dot"></span>
       </button>
     </div>
-    <button type="button" onclick="loadItems()">Listeyi Yenile</button>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <button type="button" id="headerVisionPill" class="header-vision-pill" onclick="switchTab('tools')" title="Vision saglayici ayarlarini ac">
+        &#x1F9E0; Vision: <span id="headerVisionLabel">Colab (qwen4:latest)</span>
+      </button>
+      <button type="button" onclick="loadItems()">Listeyi Yenile</button>
+    </div>
   </div>
 </header>
 
@@ -1154,30 +1299,95 @@ def build_html() -> str:
 
   <!-- SEKME 2: TARAMA & BAKIM ARACLARI -->
   <section id="tabTools" class="tab-panel">
+    <!-- Vision Saglayici Ayar Blogu -->
+    <div class="vision-panel">
+      <div class="vision-panel-head">
+        <div>
+          <h2>&#x1F9E0; Vision Saglayici (Colab Qwen 4 / Gemini API)</h2>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">
+            Colab / Ollama Vision: <code>/api/chat</code> (<code>stream: true</code>, <code>think: false</code>, saf base64) · videolar icin 2–3 temsili kare (%15/%50/%85, maks 640px) · dosya bazli atomik kayit.
+          </div>
+        </div>
+        <span id="vpTestBadge" class="badge q-none">Baglanti bekleniyor</span>
+      </div>
+      <div class="vision-grid">
+        <div class="field">
+          <label>Vision Saglayici</label>
+          <select id="vpProvider" onchange="onVisionConfigChanged()">
+            <option value="colab">Colab / Ollama Vision (Qwen 4 · Onerilen)</option>
+            <option value="colab_then_gemini">Once Colab, Hata Olursa Gemini</option>
+            <option value="gemini">Gemini API (api_keys.txt)</option>
+          </select>
+        </div>
+        <div class="field" id="vpUrlWrap">
+          <label>Sunucu URL (Cloudflare / Ollama)</label>
+          <input type="text" id="vpColabUrl" placeholder="https://xxxx.trycloudflare.com" onchange="onVisionConfigChanged()" />
+        </div>
+        <div class="field" id="vpModelWrap">
+          <label>Colab Model Adi</label>
+          <input type="text" id="vpColabModel" list="vpModelList" value="qwen4:latest" placeholder="qwen4:latest" onchange="onVisionConfigChanged()" />
+          <datalist id="vpModelList">
+            <option value="qwen4:latest"></option>
+            <option value="qwen4:35b-a3b"></option>
+            <option value="qwen3.8:27b"></option>
+            <option value="gemma4:31b"></option>
+          </datalist>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="btnTestVision" class="disk" onclick="testColabVision()">&#x1F50C; Baglantiyi Test Et &amp; Modelleri Cek</button>
+        </div>
+      </div>
+      <div class="vision-status-row" id="vpStatusRow">
+        <span id="vpStatusText">Tercihler tarayicida (localStorage) ve yerel vision_config.json dosyasinda otomatik saklanir.</span>
+        <span id="vpModelChips" style="display:inline-flex;flex-wrap:wrap;gap:5px;"></span>
+      </div>
+    </div>
+
     <div class="tools-grid">
       <!-- Kart 1: Yeni Klasor Tara & Tasnif Et -->
       <div class="tool-card">
-        <h2>1. Yeni Klasor Tara &amp; Tasnif Et</h2>
-        <p class="tool-desc">Kaynak klasordeki resim ve videolari 8'li toplu Gemini Vision analiziyle etiketler, isimlendirir ve istege bagli kopyalar/tasir.</p>
+        <h2>1. Klasor / Arsiv Tara, Etiketle &amp; Tasnif Et</h2>
+        <p class="tool-desc">Secili Vision saglayicisiyla (Colab Qwen 4 veya Gemini) videolari ve resimleri analiz eder, 10–15 TR/EN etiket uretir ve her dosya sonrasi <code>local_library.json</code> dosyasini atomik kaydeder.</p>
         <div class="field">
-          <label>Kaynak Klasor</label>
+          <label>Kaynak Klasor (Orn: yeni_kategoriler veya HamMedya)</label>
           <div class="picker-row">
-            <input type="text" id="tScanSource" placeholder="Orn: D:\\HamMedya" />
+            <input type="text" id="tScanSource" placeholder="Orn: C:\\Users\\...\\yeni_kategoriler" />
             <button type="button" class="disk" onclick="pickFolderInto('tScanSource', 'Kaynak Medya Klasorunu Secin')">&#x1F4C1; Gozat</button>
           </div>
         </div>
         <div class="field-row">
           <div class="field">
-            <label>Islem Modu</label>
-            <select id="tScanMode" onchange="toggleDestField()">
-              <option value="copy" selected>Kopyala (Onerilen - Yedek Korunur)</option>
-              <option value="index">Sadece Indeksle (Yerinde)</option>
-              <option value="move">Tasi (Geri Alinabilir)</option>
+            <label>Medya Turu</label>
+            <select id="tScanMediaFilter">
+              <option value="all" selected>Tumu (Resim + Video)</option>
+              <option value="video">&#x1F3AC; Sadece Videolar</option>
+              <option value="image">&#x1F5BC;&#xFE0F; Sadece Resimler</option>
             </select>
           </div>
           <div class="field">
-            <label>Yapay Zeka Modeli</label>
-            <select id="tScanModel">
+            <label>Tarama Modu</label>
+            <select id="tScanScope">
+              <option value="new_only" selected>Yalnizca Kayitsiz / Yeni Dosyalar (Kok klasor + indekssizler)</option>
+              <option value="rescan_all">&#x1F504; Secili Turun Tamamini Yeniden Tara &amp; Zenginlestir</option>
+            </select>
+          </div>
+        </div>
+        <label class="check-pill" style="color:var(--text);font-size:12px;">
+          <input id="tScanOrganize" type="checkbox" checked onchange="toggleDestField()" />
+          <span>Videolari/dosyalari AI'in onerdigi temiz ada yeniden adlandir ve dogru kategori klasorune tasi (cakismada _02, _03)</span>
+        </label>
+        <div class="field-row">
+          <div class="field">
+            <label>Dosya Yerlesimi</label>
+            <select id="tScanMode" onchange="toggleDestField()">
+              <option value="index" selected>Yerinde Tara &amp; Kategoriye Duzenle (Kaynak ici)</option>
+              <option value="copy">Yeni Klasore Kopyala (Yedek Korunur)</option>
+              <option value="move">Yeni Klasore Tasi (Geri Alinabilir)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Gemini Yedek Modeli</label>
+            <select id="tScanModel" onchange="onVisionConfigChanged()">
               <option value={primary_model_json}>Gemini 3.1 Flash Lite (Hizli)</option>
               <option value={fallback_model_json}>Gemini 4 Hydrogen (En Akilli)</option>
             </select>
@@ -1192,7 +1402,7 @@ def build_html() -> str:
         </div>
         <div class="field">
           <label>Dosya Limiti (Opsiyonel — Hepsi icin bos birakin)</label>
-          <input type="number" id="tScanLimit" min="0" placeholder="Bos = tum yeni dosyalar" />
+          <input type="number" id="tScanLimit" min="0" placeholder="Bos = secili kapsamdaki tum dosyalar" />
         </div>
         <div class="tool-footer">
           <button type="button" class="primary job-start-btn" onclick="startScanJob()">&#x25B6;&#xFE0F; Taramayi Baslat</button>
@@ -1242,6 +1452,7 @@ def build_html() -> str:
         <span class="meta-pill">Aktif Model: <b id="jmModel">-</b></span>
         <span class="meta-pill">Incelenen Klasor: <b id="jmFolder">-</b></span>
         <span class="meta-pill">Tahmini Kalan (ETA): <b id="jmEta">-</b></span>
+        <span class="meta-pill" style="flex:1 1 100%;">Son Islenen: <b id="jmLastItem">-</b></span>
       </div>
       <div class="progress-wrap">
         <div id="jmProgressFill" class="progress-fill"></div>
@@ -1266,6 +1477,8 @@ def build_html() -> str:
 
 <script>
 const CATEGORIES = {categories_json};
+const DEFAULT_COLAB_MODEL = {default_colab_model_json};
+const VISION_CFG_STORAGE_KEY = 'ml_vision_config_v1';
 const catSelect = document.getElementById('fCategory');
 for (const c of CATEGORIES) {{
   const opt = document.createElement('option');
@@ -1374,6 +1587,140 @@ function toggleDestField() {{
   document.getElementById('tScanDestWrap').style.display = mode === 'index' ? 'none' : 'flex';
 }}
 toggleDestField();
+
+function getVisionConfigFromUI() {{
+  return {{
+    provider: document.getElementById('vpProvider').value || 'colab',
+    colabUrl: document.getElementById('vpColabUrl').value.trim(),
+    colabModel: document.getElementById('vpColabModel').value.trim() || DEFAULT_COLAB_MODEL,
+    geminiModel: document.getElementById('tScanModel').value,
+  }};
+}}
+
+function updateVisionUiState() {{
+  const cfg = getVisionConfigFromUI();
+  const isGeminiOnly = cfg.provider === 'gemini';
+  document.getElementById('vpUrlWrap').style.opacity = isGeminiOnly ? '0.45' : '1';
+  document.getElementById('vpModelWrap').style.opacity = isGeminiOnly ? '0.45' : '1';
+  const lbl = cfg.provider === 'gemini'
+    ? `Gemini (${{cfg.geminiModel}})`
+    : (cfg.provider === 'colab_then_gemini'
+        ? `Colab (${{cfg.colabModel}}) -> Gemini`
+        : `Colab (${{cfg.colabModel}})`);
+  const pillLbl = document.getElementById('headerVisionLabel');
+  if (pillLbl) pillLbl.textContent = lbl;
+}}
+
+async function onVisionConfigChanged() {{
+  const cfg = getVisionConfigFromUI();
+  updateVisionUiState();
+  try {{
+    localStorage.setItem(VISION_CFG_STORAGE_KEY, JSON.stringify(cfg));
+  }} catch (_) {{}}
+  try {{
+    await fetch('/api/vision-config', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(cfg),
+    }});
+  }} catch (_) {{}}
+}}
+
+async function loadVisionConfigInit() {{
+  let cfg = {{ provider: 'colab', colabUrl: '', colabModel: DEFAULT_COLAB_MODEL }};
+  try {{
+    const localRaw = localStorage.getItem(VISION_CFG_STORAGE_KEY);
+    if (localRaw) {{
+      const parsed = JSON.parse(localRaw);
+      if (parsed && typeof parsed === 'object') cfg = {{ ...cfg, ...parsed }};
+    }}
+  }} catch (_) {{}}
+  try {{
+    const res = await fetch('/api/vision-config');
+    const data = await res.json();
+    if (res.ok && data && data.ok && data.config) {{
+      const srv = data.config;
+      if (!cfg.colabUrl && srv.colabUrl) cfg.colabUrl = srv.colabUrl;
+      if (srv.provider) cfg.provider = srv.provider;
+      if (srv.colabModel) cfg.colabModel = srv.colabModel;
+      if (srv.geminiModel) cfg.geminiModel = srv.geminiModel;
+    }}
+  }} catch (_) {{}}
+  document.getElementById('vpProvider').value = cfg.provider || 'colab';
+  document.getElementById('vpColabUrl').value = cfg.colabUrl || '';
+  document.getElementById('vpColabModel').value = cfg.colabModel || DEFAULT_COLAB_MODEL;
+  if (cfg.geminiModel && document.getElementById('tScanModel')) {{
+    document.getElementById('tScanModel').value = cfg.geminiModel;
+  }}
+  updateVisionUiState();
+}}
+
+function selectColabModelChip(name) {{
+  document.getElementById('vpColabModel').value = name;
+  onVisionConfigChanged();
+  for (const el of document.querySelectorAll('#vpModelChips .model-chip')) {{
+    el.classList.toggle('active', el.dataset.model === name);
+  }}
+}}
+
+async function testColabVision() {{
+  const cfg = getVisionConfigFromUI();
+  const badge = document.getElementById('vpTestBadge');
+  const statusText = document.getElementById('vpStatusText');
+  const chipsEl = document.getElementById('vpModelChips');
+  const btn = document.getElementById('btnTestVision');
+  if (!cfg.colabUrl) {{
+    badge.className = 'badge q-reject';
+    badge.textContent = 'URL Bos';
+    statusText.textContent = 'Lutfen once Colab / Ollama Sunucu URL adresini girin (orn: https://xxxx.trycloudflare.com).';
+    return;
+  }}
+  btn.disabled = true;
+  badge.className = 'badge q-review';
+  badge.textContent = 'Test ediliyor...';
+  statusText.textContent = 'Sunucuya baglaniliyor ve yuklu modeller cekiliyor...';
+  chipsEl.innerHTML = '';
+  try {{
+    const res = await fetch('/api/vision/test-connection', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ colabUrl: cfg.colabUrl }}),
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok) {{
+      badge.className = 'badge q-reject';
+      badge.textContent = 'Baglanti Hatasi';
+      statusText.textContent = data.error || 'Sunucuya ulasilamadi.';
+      return;
+    }}
+    const models = Array.isArray(data.models) ? data.models : [];
+    badge.className = 'badge q-keep';
+    badge.textContent = `Bagli (${{data.latencyMs || 0}} ms · ${{models.length}} model)`;
+    statusText.textContent = models.length
+      ? `Sunucu aktif (${{data.backend || 'ollama'}}). Kullanmak istediginiz modele tiklayin:`
+      : `Sunucu aktif (${{data.backend || 'ollama'}}), ancak yuklu model listesi bos dondu.`;
+
+    const dl = document.getElementById('vpModelList');
+    if (dl && models.length) {{
+      dl.innerHTML = models.map(m => `<option value="${{esc(m)}}"></option>`).join('');
+    }}
+    if (models.length && !models.includes(cfg.colabModel)) {{
+      const preferred = models.find(m => /qwen4|qwen3\\.8|gemma4/i.test(m)) || models[0];
+      document.getElementById('vpColabModel').value = preferred;
+    }}
+    const activeModel = document.getElementById('vpColabModel').value.trim();
+    chipsEl.innerHTML = models.map(m =>
+      `<span class="model-chip ${{m === activeModel ? 'active' : ''}}" data-model="${{esc(m)}}" onclick="selectColabModelChip('${{esc(m)}}')">${{esc(m)}}</span>`
+    ).join('');
+    await onVisionConfigChanged();
+  }} catch (err) {{
+    badge.className = 'badge q-reject';
+    badge.textContent = 'Hata';
+    statusText.textContent = 'Test istegi basarisiz: ' + err.message;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
 
 function showBanner(msg, isErr) {{
   const el = document.getElementById('topBanner');
@@ -1832,6 +2179,8 @@ async function startJob(payload) {{
 }}
 
 function startScanJob() {{
+  const vcfg = getVisionConfigFromUI();
+  onVisionConfigChanged();
   startJob({{
     type: 'scan',
     source: document.getElementById('tScanSource').value.trim(),
@@ -1839,6 +2188,12 @@ function startScanJob() {{
     dest: document.getElementById('tScanDest').value.trim(),
     model: document.getElementById('tScanModel').value,
     limit: document.getElementById('tScanLimit').value.trim(),
+    mediaFilter: document.getElementById('tScanMediaFilter').value,
+    scanScope: document.getElementById('tScanScope').value,
+    organizeFiles: document.getElementById('tScanOrganize').checked,
+    provider: vcfg.provider,
+    colabUrl: vcfg.colabUrl,
+    colabModel: vcfg.colabModel,
   }});
 }}
 
@@ -1847,9 +2202,14 @@ function startFixNamesJob() {{
 }}
 
 function startAuditJob() {{
+  const vcfg = getVisionConfigFromUI();
+  onVisionConfigChanged();
   startJob({{
     type: 'audit-quality',
     model: document.getElementById('tAuditModel').value,
+    provider: vcfg.provider,
+    colabUrl: vcfg.colabUrl,
+    colabModel: vcfg.colabModel,
   }});
 }}
 
@@ -1903,6 +2263,8 @@ async function pollJobStatus() {{
     document.getElementById('jmModel').textContent = st.model || '-';
     document.getElementById('jmFolder').textContent = st.folder || '-';
     document.getElementById('jmEta').textContent = st.eta || '-';
+    const lastEl = document.getElementById('jmLastItem');
+    if (lastEl) lastEl.textContent = st.lastItem || '-';
 
     const pct = Math.max(0, Math.min(100, Number(st.progressPercent || 0)));
     document.getElementById('jmProgressFill').style.width = pct + '%';
@@ -1930,6 +2292,7 @@ async function pollJobStatus() {{
   }}
 }}
 
+loadVisionConfigInit();
 loadItems();
 pollJobStatus();
 setInterval(pollJobStatus, 1500);
@@ -2095,6 +2458,10 @@ def create_review_server(
                 self._send_json(job_manager.get_status())
                 return
 
+            if route == "/api/vision-config":
+                self._send_json({"ok": True, "config": load_vision_config(DEFAULT_VISION_CONFIG_PATH)})
+                return
+
             if route == "/api/items":
                 qs = urllib.parse.parse_qs(parsed.query)
                 f_cat = (qs.get("category", [""])[0] or "").strip()
@@ -2203,6 +2570,28 @@ def create_review_server(
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             route = parsed.path
+
+            if route == "/api/vision-config":
+                body, err = self._read_optional_json_body()
+                if err or body is None:
+                    self._send_json({"ok": False, "error": err or "Gecersiz istek."}, status=400)
+                    return
+                try:
+                    saved = save_vision_config(body, DEFAULT_VISION_CONFIG_PATH)
+                    self._send_json({"ok": True, "config": saved})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Vision ayari kaydedilemedi: {exc}"}, status=500)
+                return
+
+            if route == "/api/vision/test-connection":
+                body, err = self._read_optional_json_body()
+                if err or body is None:
+                    self._send_json({"ok": False, "error": err or "Gecersiz istek."}, status=400)
+                    return
+                raw_url = str(body.get("colabUrl") or body.get("url") or "").strip()
+                result = test_ollama_connection(raw_url)
+                self._send_json(result, status=200 if result.get("ok") else 502)
+                return
 
             if route == "/api/pick-folder":
                 body, err = self._read_optional_json_body()

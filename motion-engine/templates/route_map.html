@@ -192,6 +192,69 @@
   .scale-segments span:nth-child(odd) { background: rgba(226, 170, 59, 0.8); }
   .scale-segments span:nth-child(even) { background: transparent; }
 
+  /* v3: Optional subtle dark background texture photo */
+  .map-bg-photo {
+    position: absolute;
+    inset: -30px;
+    width: calc(100% + 60px);
+    height: calc(100% + 60px);
+    object-fit: cover;
+    display: none;
+    opacity: 0.22;
+    filter: blur(6px) saturate(0.72) brightness(0.65);
+    z-index: 0;
+    pointer-events: none;
+  }
+  .map-bg-photo.is-ready {
+    display: block;
+  }
+
+  /* v3: Active Stop Mini Info Card (Bottom-Center) */
+  .active-stop-card {
+    position: absolute;
+    bottom: 58px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 24;
+    display: inline-flex;
+    align-items: center;
+    gap: 18px;
+    padding: 13px 26px;
+    border-radius: 999px;
+    background: rgba(7, 12, 22, 0.84);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(235, 184, 72, 0.45);
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.65), 0 0 24px rgba(217, 155, 38, 0.14);
+    opacity: 0;
+  }
+  .active-stop-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #F6CB70;
+    box-shadow: 0 0 12px rgba(246, 203, 112, 0.9);
+    flex-shrink: 0;
+  }
+  .active-stop-name {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 21px;
+    font-weight: 600;
+    color: #FFFBF0;
+  }
+  .active-stop-year {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #F2BE4E;
+    padding-left: 14px;
+    border-left: 1px solid rgba(255, 255, 255, 0.15);
+  }
+  .active-stop-year.is-empty {
+    display: none;
+  }
+
   /* Bottom-Right Elegant Compass Rose */
   .compass-box {
     position: absolute;
@@ -206,6 +269,7 @@
 </head>
 <body>
   <div class="stage">
+    <img id="mapBgPhoto" class="map-bg-photo" alt="" />
     <div id="mapCamera" class="map-camera">
       <svg id="mapSvg" viewBox="0 0 1920 1080" xmlns="http://www.w3.org/2000/svg"></svg>
       <div id="stopsOverlay"></div>
@@ -226,6 +290,12 @@
     <div class="scale-bar">
       <span id="stopCounter" class="scale-meta">ROTA İZLENİYOR</span>
       <div class="scale-segments"><span></span><span></span><span></span><span></span></div>
+    </div>
+
+    <div id="activeStopCard" class="active-stop-card">
+      <span class="active-stop-dot"></span>
+      <span id="activeStopName" class="active-stop-name"></span>
+      <span id="activeStopYear" class="active-stop-year"></span>
     </div>
 
     <svg class="compass-box" viewBox="0 0 160 160" xmlns="http://www.w3.org/2000/svg">
@@ -572,6 +642,18 @@
     document.getElementById("titleEl").textContent = String(data.title || DEFAULT_DATA.title);
     document.getElementById("regionEl").textContent = String(data.region || DEFAULT_DATA.region);
 
+    const bgPhoto = document.getElementById("mapBgPhoto");
+    const bgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    bgPhoto.classList.remove("is-ready");
+    bgPhoto.onload = () => { if (bgPhoto.naturalWidth > 0) bgPhoto.classList.add("is-ready"); };
+    bgPhoto.onerror = () => { bgPhoto.classList.remove("is-ready"); bgPhoto.removeAttribute("src"); };
+    if (bgSrc) {
+      bgPhoto.src = bgSrc;
+      if (bgPhoto.complete && bgPhoto.naturalWidth > 0) bgPhoto.classList.add("is-ready");
+    } else {
+      bgPhoto.removeAttribute("src");
+    }
+
     const rawStops = Array.isArray(data.stops) ? data.stops : [];
     const cleaned = rawStops
       .map((st, idx) => ({
@@ -790,9 +872,13 @@
       `translate3d(${shiftX.toFixed(2)}px, ${shiftY.toFixed(2)}px, 0) scale(${zoom.toFixed(5)})`;
 
     let reachedCount = 0;
-    state.stopNodes.forEach((sn) => {
+    let latestStopIdx = 0;
+    state.stopNodes.forEach((sn, idx) => {
       const triggerP = routeP - sn.arrivalFrac;
-      if (triggerP >= -0.02) reachedCount++;
+      if (triggerP >= -0.02) {
+        reachedCount++;
+        latestStopIdx = idx;
+      }
 
       const appear = easeOutCubic(clamp01((triggerP + 0.02) / 0.12));
       sn.pinOuter.setAttribute("opacity", appear.toFixed(4));
@@ -823,6 +909,23 @@
 
     const counter = document.getElementById("stopCounter");
     counter.textContent = `DURAKLAR: ${reachedCount} / ${state.totalStops}`;
+
+    // v3: Update bottom-center active stop mini info card
+    const activeCard = document.getElementById("activeStopCard");
+    const activePtInfo = state.pts[latestStopIdx];
+    if (activeCard && activePtInfo) {
+      const cardFade = easeOutCubic(clamp01((t - 0.18) / Math.min(0.45, dur * 0.14)));
+      activeCard.style.opacity = cardFade.toFixed(4);
+      document.getElementById("activeStopName").textContent = activePtInfo.name;
+      const yrEl = document.getElementById("activeStopYear");
+      if (activePtInfo.year) {
+        yrEl.classList.remove("is-empty");
+        yrEl.textContent = activePtInfo.year;
+      } else {
+        yrEl.classList.add("is-empty");
+        yrEl.textContent = "";
+      }
+    }
   }
 
   window.initMotion = initMotion;

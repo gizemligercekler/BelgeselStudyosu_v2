@@ -11,6 +11,7 @@ import {
   DEFAULT_ZOOM_SPEED_PER_SEC,
   DialogueSubtitleEntry,
   EditorSettings,
+  formatActiveLlmLabel,
   GeneratedScenePlanItem,
   PersistedSession,
   PersistedUserPreferences,
@@ -52,6 +53,7 @@ import {
   sanitizeSlugClient,
 } from './utils/sceneMediaMeta';
 import { generateAutoSfxTrack } from './utils/sfxPlanner';
+import { notifyError, notifySuccess } from './utils/soundNotifier';
 import {
   alignImagesWithTranscript,
   clearTranscriptionCache,
@@ -141,6 +143,15 @@ export default function App() {
         : DEFAULT_EDITOR_SETTINGS.deepgramModel,
     alignmentModel: mergedSettingsSource?.alignmentModel || DEFAULT_EDITOR_SETTINGS.alignmentModel,
     customApiKey: mergedSettingsSource?.customApiKey || DEFAULT_EDITOR_SETTINGS.customApiKey,
+    llmProvider:
+      mergedSettingsSource?.llmProvider === 'custom_openai' ||
+      mergedSettingsSource?.llmProvider === 'custom_with_gemini_fallback' ||
+      mergedSettingsSource?.llmProvider === 'gemini_with_custom_fallback'
+        ? mergedSettingsSource.llmProvider
+        : 'gemini',
+    customLlmBaseUrl: mergedSettingsSource?.customLlmBaseUrl || '',
+    customLlmModel: mergedSettingsSource?.customLlmModel || '',
+    customLlmApiKey: mergedSettingsSource?.customLlmApiKey || '',
   });
   const [planPrefs, setPlanPrefs] = useState<PlanPreferences>({
     maxSceneSec:
@@ -183,6 +194,10 @@ export default function App() {
             ? raw.sceneRatios.stock_image
             : DEFAULT_STUDIO_FLOW_SETTINGS.sceneRatios.stock_image,
       },
+      customHtmlRatioPct:
+        typeof raw?.customHtmlRatioPct === 'number' && Number.isFinite(raw.customHtmlRatioPct)
+          ? Math.max(0, Math.min(100, Math.round(raw.customHtmlRatioPct)))
+          : DEFAULT_STUDIO_FLOW_SETTINGS.customHtmlRatioPct ?? 20,
       enforceHookDynamicWindow:
         typeof raw?.enforceHookDynamicWindow === 'boolean'
           ? raw.enforceHookDynamicWindow
@@ -716,15 +731,20 @@ export default function App() {
         timingPlanEntries.length > 0 ? `${modelUsed} + .txt` : modelUsed
       );
       setActiveStep(2);
+      notifySuccess(
+        'Transkript ve zaman çizelgesi hazır',
+        `${alignedScenes.length} sahne eşleştirildi (${modelUsed}).`
+      );
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
         setErrorMessage('İşlem iptal edildi.');
       } else {
-        setErrorMessage(
+        const msg =
           err instanceof Error
             ? err.message
-            : 'Transkript veya görsel eşleştirme sırasında bir hata oluştu.'
-        );
+            : 'Transkript veya görsel eşleştirme sırasında bir hata oluştu.';
+        setErrorMessage(msg);
+        notifyError('Transkript / Eşleştirme hatası', msg);
       }
     } finally {
       setIsProcessing(false);
@@ -1314,6 +1334,8 @@ export default function App() {
             chapterTitles={chapterTitles}
             chapterTitleStyle={chapterTitleStyle}
             alignmentModelUsed={alignmentModelUsed}
+            activeLlmLabel={formatActiveLlmLabel(settings)}
+            editorSettings={settings}
             isRealigning={isRealigning}
             realignRetryNotice={realignRetryNotice}
             realignError={realignError}

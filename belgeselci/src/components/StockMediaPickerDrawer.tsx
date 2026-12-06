@@ -30,6 +30,7 @@ interface StockMediaPickerDrawerProps {
   mediaKind: StockMediaKind;
   projectSlug: string;
   studioFlow: StudioFlowSettings;
+  initialQueryOverride?: string;
   onEnsureProjectSlug: () => Promise<string>;
   onSelectDownloaded: (
     downloaded: StockDownloadResponse,
@@ -41,7 +42,7 @@ interface StockMediaPickerDrawerProps {
 
 const SOURCE_LABELS: Record<string, string> = {
   local: '⭐ Kendi Arşivim',
-  pexels: 'Pexels',
+  pexels: 'Pexels (API-siz)',
   pixabay: 'Pixabay',
   wikimedia: 'Wikimedia',
 };
@@ -180,12 +181,16 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   mediaKind,
   projectSlug,
   studioFlow,
+  initialQueryOverride,
   onEnsureProjectSlug,
   onSelectDownloaded,
   onClose,
 }) => {
   const initialQuery =
-    (scene.stockQueries && scene.stockQueries[0]) || scene.cleanTitle || 'ancient history';
+    (initialQueryOverride && initialQueryOverride.trim()) ||
+    (scene.stockQueries && scene.stockQueries[0]) ||
+    scene.cleanTitle ||
+    'ancient history';
   const [query, setQuery] = useState(initialQuery);
   const [isSearching, setIsSearching] = useState(false);
   const [candidates, setCandidates] = useState<StockMediaCandidate[]>([]);
@@ -322,8 +327,8 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           <span className="text-xs font-semibold text-[#F1F5F9]">
             Sahne #{scene.orderNumber} —{' '}
             {mediaKind === 'video'
-              ? 'Doğal Video Adayları (⭐ Kendi Arşivim / Pexels / Pixabay · Üzerine gelerek önizle)'
-              : 'Doğal Resim Adayları (⭐ Kendi Arşivim / Wikimedia Commons / Pexels / Pixabay)'}
+              ? 'Doğal Video Adayları (⭐ Kendi Arşivim → Pexels API-siz → Pixabay · Üzerine gelerek önizle)'
+              : 'Doğal Resim Adayları (⭐ Kendi Arşivim → Pexels API-siz → Pixabay → Wikimedia)'}
           </span>
         </div>
         <button

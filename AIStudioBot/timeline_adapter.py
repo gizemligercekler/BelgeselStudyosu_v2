@@ -9,11 +9,13 @@ from parser import TR_MAP
 HEDEF_KLASORLER = {
     "ai_image": "media/images",
     "ai_video": "media/ai_video",
+    "motion_backdrop": "media/images",
 }
 
 GECERLI_UZANTILAR = {
     "ai_image": {".jpg", ".jpeg", ".png", ".webp"},
     "ai_video": {".mp4", ".mov", ".webm", ".mkv"},
+    "motion_backdrop": {".jpg", ".jpeg", ".png", ".webp"},
 }
 
 # 10 KB altindaki bozuk / bos dosyalari hazir sayma
@@ -89,6 +91,25 @@ def _aday_dosyayi_coz(project_dir: Path, yol_degeri: str, hedef_klasor: str) -> 
     return None
 
 
+def _motion_spec_al(sahne: Dict[str, Any]) -> Dict[str, Any]:
+    ms = sahne.get("motionSpec")
+    return ms if isinstance(ms, dict) else {}
+
+
+def _motion_spec_verisi_al(sahne: Dict[str, Any]) -> Dict[str, Any]:
+    ms = _motion_spec_al(sahne)
+    data = ms.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _motion_sahnesi_ai_arkaplan_istiyor_mu(sahne: Dict[str, Any]) -> bool:
+    media_type = str(sahne.get("mediaType") or "").strip().lower()
+    if media_type != "motion_graphic":
+        return False
+    ms_data = _motion_spec_verisi_al(sahne)
+    return ms_data.get("needsAiBackdrop") is True
+
+
 def sahne_medyasi_hazir_mi(
     project_dir: Path,
     sahne: Dict[str, Any],
@@ -102,17 +123,27 @@ def sahne_medyasi_hazir_mi(
     sadece_ready_durumu=True verilirse yalnizca status == "ready" olan sahneler
     hazir kabul edilir.
     """
-    if sadece_ready_durumu and str(sahne.get("status") or "").strip().lower() != "ready":
+    is_motion_backdrop = bool(sahne.get("isMotionBackdrop")) or _motion_sahnesi_ai_arkaplan_istiyor_mu(sahne)
+    if sadece_ready_durumu and not is_motion_backdrop and str(sahne.get("status") or "").strip().lower() != "ready":
         return None
 
     proje_koku = Path(project_dir)
     media_type = str(sahne.get("mediaType") or "").strip().lower()
-    hedef_klasor = sahne.get("hedef_klasor") or HEDEF_KLASORLER.get(media_type, "")
-    izinli_uzantilar = GECERLI_UZANTILAR.get(media_type, set())
+    etkin_tip = "motion_backdrop" if is_motion_backdrop else media_type
+    hedef_klasor = sahne.get("hedef_klasor") or HEDEF_KLASORLER.get(etkin_tip, "")
+    izinli_uzantilar = GECERLI_UZANTILAR.get(etkin_tip, set())
 
-    # 1. Explicit videoClips / imagePath / filename kontrolu
+    # 1. Explicit videoClips / imagePath / filename / motionSpec.data.imagePath kontrolu
     aday_yollar: List[str] = []
-    if media_type == "ai_video":
+    if etkin_tip == "motion_backdrop":
+        ms_data = _motion_spec_verisi_al(sahne)
+        for anahtar in ("imagePath", "backgroundImage"):
+            val = ms_data.get(anahtar)
+            if isinstance(val, str) and val.strip():
+                aday_yollar.append(val.strip())
+        if sahne.get("imagePath"):
+            aday_yollar.append(str(sahne["imagePath"]))
+    elif media_type == "ai_video":
         klipler = sahne.get("videoClips")
         if isinstance(klipler, list) and klipler:
             ilk = klipler[0]
@@ -143,6 +174,7 @@ def sahne_medyasi_hazir_mi(
                     str(num_int).zfill(max(2, hane)),
                     f"{num_int:02d}",
                 }
+                eslesenler: List[Path] = []
                 for dosya in sorted(klasor.iterdir()):
                     if not dosya.is_file():
                         continue
@@ -153,7 +185,13 @@ def sahne_medyasi_hazir_mi(
                         for onek in onekler
                     )
                     if ad_eslesti and dosya.stat().st_size > MIN_GECERLI_MEDYA_BAYT:
-                        return dosya
+                        eslesenler.append(dosya)
+                if eslesenler:
+                    if etkin_tip == "motion_backdrop":
+                        for aday in eslesenler:
+                            if "backdrop" in aday.stem.lower() or "motion" in aday.stem.lower():
+                                return aday
+                    return eslesenler[0]
             except (ValueError, OSError):
                 pass
 
@@ -167,9 +205,9 @@ def timeline_sahnelerini_getir(
 ) -> List[Dict[str, Any]]:
     """
     timeline.json verisinden goreve uygun YZ sahnelerini doner:
-      - gorev == "images" -> mediaType == "ai_image"
+      - gorev == "images" -> mediaType == "ai_image" + needsAiBackdrop==True olan motion_graphic sahneleri
       - gorev == "videos" -> mediaType == "ai_video"
-      - gorev == "all"    -> hem "ai_image" hem "ai_video"
+      - gorev == "all"    -> hem "ai_image" (+ motion backdrop) hem "ai_video"
     """
     gorev_temiz = (gorev or "all").strip().lower()
     if gorev_temiz == "images":
@@ -196,31 +234,58 @@ def timeline_sahnelerini_getir(
         if not isinstance(sc, dict):
             continue
         media_type = str(sc.get("mediaType") or "").strip().lower()
-        if media_type not in hedef_tipler:
+        is_motion_backdrop = (
+            gorev_temiz in {"images", "all"} and _motion_sahnesi_ai_arkaplan_istiyor_mu(sc)
+        )
+        if media_type not in hedef_tipler and not is_motion_backdrop:
             continue
 
         order_num = int(sc.get("orderNumber") or (idx + 1))
         scene_id = str(sc.get("id") or f"scene_{order_num}")
         title = str(sc.get("cleanTitle") or sc.get("title") or f"Sahne {order_num}").strip()
         era = str(sc.get("era") or "Belirtilmemis").strip()
-        prompt_metni = str(
-            sc.get("imagePrompt")
-            or sc.get("prompt")
-            or sc.get("videoPrompt")
-            or sc.get("matchedExcerpt")
-            or title
-        ).strip()
+        ms = _motion_spec_al(sc)
+        ms_data = _motion_spec_verisi_al(sc)
+        if is_motion_backdrop:
+            prompt_metni = str(
+                ms_data.get("visualPrompt")
+                or sc.get("imagePrompt")
+                or sc.get("prompt")
+                or sc.get("matchedExcerpt")
+                or title
+            ).strip()
+        else:
+            prompt_metni = str(
+                sc.get("imagePrompt")
+                or sc.get("prompt")
+                or sc.get("videoPrompt")
+                or sc.get("matchedExcerpt")
+                or title
+            ).strip()
 
         start_sec = float(sc.get("startSec") or 0.0)
         end_sec = float(sc.get("endSec") or start_sec)
         duration_sec = float(sc.get("durationSec") or sc.get("renderDurationSec") or max(0.0, end_sec - start_sec))
         status = str(sc.get("status") or "pending").strip().lower()
-        hedef_klasor = HEDEF_KLASORLER[media_type]
-        dosya_tabani = sahne_dosya_tabani(order_num, title, hane=hane)
+        etkin_tip = "motion_backdrop" if is_motion_backdrop else media_type
+        hedef_klasor = HEDEF_KLASORLER[etkin_tip]
+        temel_taban = sahne_dosya_tabani(order_num, title, hane=hane)
+        dosya_tabani = f"{temel_taban}_backdrop" if is_motion_backdrop else temel_taban
 
         mevcut_dosya: Optional[Path] = None
         if project_dir is not None:
             mevcut_dosya = sahne_medyasi_hazir_mi(project_dir, sc, hane=hane, sadece_ready_durumu=False)
+
+        explicit_img = (
+            str(ms_data.get("imagePath") or ms_data.get("backgroundImage") or "").strip()
+            if is_motion_backdrop
+            else str(sc.get("imagePath") or "")
+        )
+        senkron_gerekli = (
+            (mevcut_dosya is not None and (ms_data.get("needsAiBackdrop") is True or not explicit_img))
+            if is_motion_backdrop
+            else (mevcut_dosya is not None and status != "ready")
+        )
 
         sonuc.append(
             {
@@ -235,17 +300,20 @@ def timeline_sahnelerini_getir(
                 "durationSec": duration_sec,
                 "zaman": sure_bicimle(start_sec, end_sec),
                 "mediaType": media_type,
+                "updateMediaType": etkin_tip,
+                "isMotionBackdrop": is_motion_backdrop,
+                "motionTemplate": str(ms.get("template") or ""),
                 "status": status,
                 "hedef_klasor": hedef_klasor,
                 "dosya_tabani": dosya_tabani,
                 "hane": hane,
                 "filename": str(sc.get("filename") or ""),
-                "imagePath": str(sc.get("imagePath") or ""),
+                "imagePath": explicit_img,
                 "videoClips": sc.get("videoClips") if isinstance(sc.get("videoClips"), list) else [],
                 "seedImagePath": sc.get("seedImagePath"),
                 "mevcut_dosya": mevcut_dosya,
                 "hazir": mevcut_dosya is not None,
-                "timeline_senkron_gerekli": mevcut_dosya is not None and status != "ready",
+                "timeline_senkron_gerekli": senkron_gerekli,
             }
         )
 
@@ -288,6 +356,17 @@ def timeline_sahne_guncelle(
                 sc["filename"] = temiz_yol
                 sc["imagePath"] = temiz_yol
                 sc["status"] = "ready"
+            elif tip == "motion_backdrop":
+                ms = sc.get("motionSpec")
+                if not isinstance(ms, dict):
+                    ms = {"template": "parallax_stage", "data": {}}
+                    sc["motionSpec"] = ms
+                ms_data = ms.get("data")
+                if not isinstance(ms_data, dict):
+                    ms_data = {}
+                    ms["data"] = ms_data
+                ms_data["imagePath"] = temiz_yol
+                ms_data["needsAiBackdrop"] = False
             elif tip == "ai_video":
                 sc["filename"] = temiz_yol
                 klip: Dict[str, Any] = {

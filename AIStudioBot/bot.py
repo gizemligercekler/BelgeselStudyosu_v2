@@ -8,7 +8,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from deep_translator import MyMemoryTranslator
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
@@ -28,12 +27,12 @@ from timeline_adapter import (
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
 if hasattr(sys.stderr, "reconfigure"):
     try:
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
 
@@ -41,7 +40,15 @@ console = Console()
 CACHE_DOSYASI = Path(__file__).parent / "ceviriler_cache.json"
 OTOMATIK_BEKLEME_SN = getattr(config, "OTOMATIK_BEKLEME_SN", 4)
 MAKS_ARDISIK_HATA = getattr(config, "MAKS_ARDISIK_HATA", 2)
-VIDEO_URETIM_ZAMAN_ASIMI_SN = getattr(config, "VIDEO_URETIM_ZAMAN_ASIMI_SN", 240)
+HAZIRLIK_ZAMAN_ASIMI_SN = float(getattr(config, "HAZIRLIK_ZAMAN_ASIMI_SN", 25))
+GORSEL_URETIM_ZAMAN_ASIMI_SN = int(getattr(config, "URETIM_ZAMAN_ASIMI_SN", 120))
+VIDEO_URETIM_ZAMAN_ASIMI_SN = int(getattr(config, "VIDEO_URETIM_ZAMAN_ASIMI_SN", 180))
+CEVIRI_ZAMAN_ASIMI_SN = 5.0
+_ceviri_ardisik_hata = 0
+
+
+def _canli_log(mesaj: str) -> None:
+    print(mesaj, flush=True)
 
 try:
     ceviri_onbellegi = (
@@ -76,48 +83,73 @@ def _cache_kaydet():
         pass
 
 
-def _google_gtx_cevir(metin: str) -> str:
+def _google_gtx_cevir(metin: str, timeout_sn: float = CEVIRI_ZAMAN_ASIMI_SN) -> str:
     params = urllib.parse.urlencode({
         "client": "gtx",
         "sl": "en",
         "tl": "tr",
         "dt": "t",
-        "q": metin,
+        "q": metin[:1200],
     })
     url = f"https://translate.googleapis.com/translate_a/single?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_sn) as resp:
         veri = json.loads(resp.read().decode("utf-8"))
     return "".join(parca[0] for parca in veri[0] if parca and parca[0])
 
 
-def turkceye_cevir(metin: str) -> str:
+def _mymemory_cevir(metin: str, timeout_sn: float = CEVIRI_ZAMAN_ASIMI_SN) -> str:
+    """
+    deep_translator.MyMemoryTranslator timeout=None ile sonsuza kadar asili kalabildigi icin
+    dogrudan siki timeout=5s urllib cagrisi kullanilir.
+    """
+    params = urllib.parse.urlencode({
+        "q": metin[:450],
+        "langpair": "en|tr",
+    })
+    url = f"https://api.mymemory.translated.net/get?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout_sn) as resp:
+        veri = json.loads(resp.read().decode("utf-8"))
+    return str(((veri.get("responseData") or {}).get("translatedText")) or "").strip()
+
+
+def turkceye_cevir(metin: str, otomatik_mod: bool = False) -> str:
+    global _ceviri_ardisik_hata
     if not metin:
         return ""
     if metin in ceviri_onbellegi:
         return ceviri_onbellegi[metin]
 
+    # Ag / rate-limit nedeniyle 3 kez ust uste zaman asimina ugradiysa oturumun kalaninda sessizce atla
+    if _ceviri_ardisik_hata >= 3:
+        return "(TR onizleme atlandi)"
+
+    timeout_sn = 4.0 if otomatik_mod else CEVIRI_ZAMAN_ASIMI_SN
     try:
-        sonuc = _google_gtx_cevir(metin)
+        sonuc = _google_gtx_cevir(metin, timeout_sn=timeout_sn)
         if sonuc:
+            _ceviri_ardisik_hata = 0
             ceviri_onbellegi[metin] = sonuc
             _cache_kaydet()
             return sonuc
     except Exception:
         pass
 
-    try:
-        translator = MyMemoryTranslator(source="en-GB", target="tr-TR")
-        parcalar = [metin[i:i + 450] for i in range(0, len(metin), 450)]
-        sonuc = " ".join(translator.translate(p) for p in parcalar)
-        if sonuc:
-            ceviri_onbellegi[metin] = sonuc
-            _cache_kaydet()
-            return sonuc
-    except Exception as e:
-        return f"(Ceviri alinamadi: {e})"
+    # Otomatik otopilot modunda yedek harici servisi bekleyip zaman kaybetme; sessizce atla
+    if not otomatik_mod:
+        try:
+            sonuc = _mymemory_cevir(metin, timeout_sn=CEVIRI_ZAMAN_ASIMI_SN)
+            if sonuc:
+                _ceviri_ardisik_hata = 0
+                ceviri_onbellegi[metin] = sonuc
+                _cache_kaydet()
+                return sonuc
+        except Exception:
+            pass
 
-    return "(Ceviri alinamadi)"
+    _ceviri_ardisik_hata += 1
+    return "(TR onizleme atlandi)"
 
 
 def iki_k_ipuclarini_bul(prompt: str, baslik: str = "") -> List[str]:
@@ -160,7 +192,7 @@ def sahne_bilgisini_yazdir(
     detay_coz: str,
     otomatik_mod: bool = False,
 ) -> List[str]:
-    tr_metin = turkceye_cevir(aktif_prompt)
+    tr_metin = turkceye_cevir(aktif_prompt, otomatik_mod=otomatik_mod)
     yakalananlar = iki_k_ipuclarini_bul(aktif_prompt, sahne.baslik)
 
     ipucu = ""
@@ -198,23 +230,35 @@ def timeline_sahne_bilgisini_yazdir(
     detay_coz: str,
     otomatik_mod: bool = False,
 ) -> List[str]:
-    tr_metin = turkceye_cevir(aktif_prompt)
+    tr_metin = turkceye_cevir(aktif_prompt, otomatik_mod=otomatik_mod)
     media_type = sahne["mediaType"]
-    yakalananlar = iki_k_ipuclarini_bul(aktif_prompt, sahne["title"]) if media_type == "ai_image" else []
+    is_motion_backdrop = bool(sahne.get("isMotionBackdrop"))
+    yakalananlar = (
+        iki_k_ipuclarini_bul(aktif_prompt, sahne["title"])
+        if (media_type == "ai_image" or is_motion_backdrop)
+        else []
+    )
 
     ipucu = ""
-    if yakalananlar:
+    if is_motion_backdrop:
+        sablon_notu = f" · {sahne.get('motionTemplate')}" if sahne.get("motionTemplate") else ""
+        ipucu = (
+            f"\n\n[bold black on yellow] 🖼️ {detay_coz} ARKA PLAN ({sablon_notu.lstrip(' · ') or 'motion_graphic'}) [/bold black on yellow] "
+            f"[bold yellow]Animasyon sahnesi icin 2.5D/Ken Burns arka plan gorseli uretiliyor[/bold yellow]"
+        )
+    elif yakalananlar:
         ozet = ", ".join(yakalananlar[:6])
         ipucu = (
             f"\n\n[bold black on yellow] ⚠️ {detay_coz} ONERISI [/bold black on yellow] "
             f"[bold yellow]Yazi / parsomen / kitap / yakin cekim tespit edildi ({ozet})[/bold yellow]"
         )
 
-    tip_etiketi = (
-        "[bold white on blue] 🎬 YZ VIDEO (Flow) [/bold white on blue]"
-        if media_type == "ai_video"
-        else "[bold black on cyan] 🖼️ YZ RESIM [/bold black on cyan]"
-    )
+    if media_type == "ai_video":
+        tip_etiketi = "[bold white on blue] 🎬 YZ VIDEO (Flow) [/bold white on blue]"
+    elif is_motion_backdrop:
+        tip_etiketi = "[bold black on yellow] 🖼️ ANIMASYON ARKA PLANI [/bold black on yellow]"
+    else:
+        tip_etiketi = "[bold black on cyan] 🖼️ YZ RESIM [/bold black on cyan]"
     mod_etiketi = " [bold black on green] 🤖 OTOMATIK [/bold black on green]" if otomatik_mod else ""
 
     icerik = (
@@ -239,6 +283,7 @@ def timeline_sahne_bilgisini_yazdir(
             border_style=border,
         )
     )
+    sys.stdout.flush()
     return yakalananlar
 
 
@@ -357,19 +402,51 @@ def _klasik_prompts_akisi() -> None:
             # ==================== OTOMATIK MOD AKISI ====================
             if otomatik_mod:
                 cozunurluk = otomatik_cozunurluk_hesapla(otomatik_coz_modu, yakalananlar, normal_coz, detay_coz)
-                console.print(
-                    f"[bold green]🤖 [OTOMATIK][/bold green] Sahne {sahne.no} -> [bold]{cozunurluk}[/bold] hazirlaniyor... "
-                    "[dim](Durdurmak icin Ctrl+C)[/dim]"
+                _canli_log(
+                    f"🤖 [OTOMATIK] Sahne {sahne.no} -> {cozunurluk} hazırlanıyor... (Durdurmak için Ctrl+C)"
                 )
-                try:
-                    driver.sayfayi_yenile_ve_hazirla(cozunurluk=cozunurluk)
-                    console.print(f"[yellow]🎨 Prompt gonderildi ({cozunurluk}), gorsel bekleniyor...[/yellow]")
-                    durum, mesaj = driver.prompt_gonder_ve_bekle(
-                        aktif_prompt,
-                        zaman_asimi_sn=config.URETIM_ZAMAN_ASIMI_SN,
-                    )
-                except Exception as e:
-                    durum, mesaj = "HATA", f"Hata olustu: {e}"
+                durum, mesaj = "HATA", "Bilinmeyen hata"
+                kayit_basarili = False
+                for deneme in (1, 2):
+                    try:
+                        driver.sayfayi_yenile_ve_hazirla(
+                            cozunurluk=cozunurluk,
+                            hazirlik_zaman_asimi_sn=HAZIRLIK_ZAMAN_ASIMI_SN,
+                        )
+                        _canli_log(f"🎨 Prompt gönderildi ({cozunurluk}), görsel bekleniyor (maks {GORSEL_URETIM_ZAMAN_ASIMI_SN}s)...")
+                        durum, mesaj = driver.prompt_gonder_ve_bekle(
+                            aktif_prompt,
+                            zaman_asimi_sn=GORSEL_URETIM_ZAMAN_ASIMI_SN,
+                        )
+                    except Exception as e:
+                        durum, mesaj = "HATA", f"Hata olustu: {e}"
+
+                    if durum == "KOTA_DOLDU":
+                        break
+
+                    if durum == "BASARILI":
+                        hedef_taban = cikti_klasoru / sahne.dosya_adi_tabani(hane)
+                        try:
+                            kayit_yolu, yontem = driver.son_gorseli_kaydet(hedef_taban)
+                            indirilen_sayisi += 1
+                            ardisik_hata = 0
+                            kayit_basarili = True
+                            _canli_log(
+                                f"💾 Kaydedildi ({indirilen_sayisi}): {kayit_yolu.name} ({cozunurluk} | {yontem})"
+                            )
+                            break
+                        except Exception as e:
+                            durum, mesaj = "HATA", f"Indirme hatasi: {e}"
+
+                    if deneme == 1:
+                        _canli_log(
+                            f"⚠️ Sahne {sahne.no} takıldı/başarısız ({mesaj}) — sayfa yenilenip 1 kez tekrar deneniyor..."
+                        )
+                        try:
+                            driver.sayfayi_zorla_yenile()
+                        except Exception:
+                            pass
+                        time.sleep(2.0)
 
                 if durum == "KOTA_DOLDU":
                     bip_cal(uyari=True)
@@ -384,26 +461,12 @@ def _klasik_prompts_akisi() -> None:
                     )
                     break
 
-                if durum == "BASARILI":
-                    hedef_taban = cikti_klasoru / sahne.dosya_adi_tabani(hane)
-                    try:
-                        kayit_yolu, yontem = driver.son_gorseli_kaydet(hedef_taban)
-                        indirilen_sayisi += 1
-                        ardisik_hata = 0
-                        console.print(
-                            f"[bold green]💾 Kaydedildi ({indirilen_sayisi}):[/bold green] {kayit_yolu.name} "
-                            f"[dim]({cozunurluk} | {yontem})[/dim]"
-                        )
-                    except Exception as e:
-                        ardisik_hata += 1
-                        atlananlar.append(sahne.no)
-                        console.print(f"[bold red]⚠️ Indirme hatasi (Sahne {sahne.no}):[/bold red] {e}")
-                else:
+                if not kayit_basarili:
                     ardisik_hata += 1
                     atlananlar.append(sahne.no)
-                    console.print(
-                        f"[bold red]⚠️ Sahne {sahne.no} uretilemedi:[/bold red] {mesaj} "
-                        f"[dim](Ardisik hata: {ardisik_hata}/{MAKS_ARDISIK_HATA})[/dim]"
+                    _canli_log(
+                        f"⚠️ Sahne {sahne.no} 2. denemede de tamamlanamadı ({mesaj}) — atlanıp sıradaki sahneye geçiliyor. "
+                        f"(Ardışık hata: {ardisik_hata}/{MAKS_ARDISIK_HATA})"
                     )
 
                 if ardisik_hata >= MAKS_ARDISIK_HATA:
@@ -419,7 +482,7 @@ def _klasik_prompts_akisi() -> None:
                     )
                     break
 
-                console.print(f"[dim]⏳ Siradaki sahne icin {OTOMATIK_BEKLEME_SN} sn bekleniyor...[/dim]")
+                _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
                 time.sleep(OTOMATIK_BEKLEME_SN)
                 continue
 
@@ -639,21 +702,29 @@ def mevcut_dosyalari_timeline_ile_senkronla(
         dosya_yolu = Path(mevcut_dosya)
         if not dosya_yolu.is_file():
             continue
-        if sahne.get("status") != "ready":
+        if sahne.get("timeline_senkron_gerekli") or (
+            not sahne.get("isMotionBackdrop") and sahne.get("status") != "ready"
+        ):
             goreli_yol = dosya_yolu.relative_to(project_dir).as_posix()
             sure_sn = (
                 sahne["durationSec"]
                 if sahne.get("mediaType") == "ai_video" and float(sahne.get("durationSec") or 0) > 0
                 else None
             )
+            guncelle_tipi = sahne.get("updateMediaType") or (
+                "motion_backdrop" if sahne.get("isMotionBackdrop") else sahne["mediaType"]
+            )
             timeline_sahne_guncelle(
                 timeline_yolu=timeline_yolu,
                 scene_id=sahne["id"],
                 goreli_yol=goreli_yol,
-                media_type=sahne["mediaType"],
+                media_type=guncelle_tipi,
                 sure_sn=sure_sn,
             )
-            sahne["status"] = "ready"
+            if sahne.get("isMotionBackdrop"):
+                sahne["imagePath"] = goreli_yol
+            else:
+                sahne["status"] = "ready"
             sahne["hazir"] = True
             sahne["timeline_senkron_gerekli"] = False
             senkronlananlar.append(f"#{sahne['orderNumber']} ({dosya_yolu.name})")
@@ -695,15 +766,17 @@ def _timeline_v2_akisi(
             f"'ready' olarak baglandi (tekrar uretilmeyecek):[/bold green] {ozet_str}"
         )
 
-    resim_sahneleri = [s for s in sahneler if s["mediaType"] == "ai_image"]
+    resim_sahneleri = [s for s in sahneler if s["mediaType"] == "ai_image" or s.get("isMotionBackdrop")]
+    backdrop_sayisi = sum(1 for s in resim_sahneleri if s.get("isMotionBackdrop"))
     video_sahneleri = [s for s in sahneler if s["mediaType"] == "ai_video"]
     hazir_sayisi = sum(1 for s in sahneler if s["hazir"])
     bekleyen_sahneler = [s for s in sahneler if not s["hazir"]]
 
+    backdrop_bilgi = f" (dahil ✨ {backdrop_sayisi} animasyon arka planı)" if backdrop_sayisi > 0 else ""
     console.print(
         f"📁 Proje: [bold]{project_dir.name}[/bold] ({timeline_yolu})\n"
         f"📄 Hedef sahne ({gorev}): [bold]{len(sahneler)}[/bold] "
-        f"(🖼️ YZ Resim: {len(resim_sahneleri)} | 🎬 YZ Video: {len(video_sahneleri)}) | "
+        f"(🖼️ YZ Resim: {len(resim_sahneleri)}{backdrop_bilgi} | 🎬 YZ Video: {len(video_sahneleri)}) | "
         f"✅ Hazir (atlanacak): [bold green]{hazir_sayisi}[/bold green]"
     )
 
@@ -718,8 +791,10 @@ def _timeline_v2_akisi(
     detay_coz = "2K"
     video_model_adi = "Omni Flash 1.2" if video_model == "omni" else "Veo 3.1 Lite"
 
-    gerekli_resim = any(s["mediaType"] == "ai_image" for s in bekleyen_sahneler)
-    gerekli_video = any(s["mediaType"] == "ai_video" for s in bekleyen_sahneler)
+    bekleyen_resimler = [s for s in bekleyen_sahneler if s["mediaType"] == "ai_image" or s.get("isMotionBackdrop")]
+    bekleyen_videolar = [s for s in bekleyen_sahneler if s["mediaType"] == "ai_video"]
+    gerekli_resim = len(bekleyen_resimler) > 0
+    gerekli_video = len(bekleyen_videolar) > 0
 
     if gerekli_resim:
         img_driver, img_platform_adi, normal_coz, detay_coz = _resim_surucusu_olustur(image_platform)
@@ -740,33 +815,28 @@ def _timeline_v2_akisi(
     if otomatik_mod:
         console.print("[bold green]🤖 Otomatik mod aktif! Durdurmak icin Ctrl+C yapabilirsin.[/bold green]\n")
 
-    # Gerekli suruculere baglan
-    try:
-        if img_driver is not None:
-            console.print(f"[yellow]Acik Chrome'daki {img_platform_adi} sekmesine baglaniliyor...[/yellow]")
-            img_driver.baglan()
-            console.print(f"[bold green]✅ {img_platform_adi} sekmesine baglanildi![/bold green]")
-        if video_driver is not None:
-            console.print(f"[yellow]Acik Chrome'daki Google Flow ({video_model_adi}) sekmesine baglaniliyor...[/yellow]")
-            video_driver.baglan()
-            console.print("[bold green]✅ Google Flow sekmesine baglanildi![/bold green]")
-    except Exception as e:
-        console.print(f"[bold red]Baglanti Hatasi:[/bold red] {e}")
-        if img_driver is not None:
-            img_driver.kapat()
-        if video_driver is not None:
-            video_driver.kapat()
-        sys.exit(1)
+    # Onemli: Playwright Sync API ayni surecte iki eszamanli sync_playwright().start() oturumuna
+    # izin vermez ("Sync API inside the asyncio loop"). Bu yuzden --task all modunda fazlar
+    # KESINLIKLE ardisik calisir:
+    #   Faz 1 (Resimler): img_driver.baglan() -> tum resimler -> img_driver.kapat() (Chrome acik kalir)
+    #   Faz 2 (Videolar): video_driver.baglan() -> tum videolar -> video_driver.kapat()
+    fazlar: List[tuple[str, List[Dict[str, Any]]]] = []
+    if gerekli_resim:
+        fazlar.append(("ai_image", bekleyen_resimler))
+    if gerekli_video:
+        fazlar.append(("ai_video", bekleyen_videolar))
 
     indirilen_resim = 0
     indirilen_video = 0
     atlananlar: List[str] = []
-    ardisik_hata = 0
-    img_kota_doldu = False
-    video_kota_doldu = False
+    baglanti_hatasi = False
+    tum_fazlar_tamam = True
 
     def _medya_uret_ve_kaydet(sahne: Dict[str, Any], prompt_metni: str, secili_coz: str) -> str:
         """
+        Tek sahne icin hazirlik (25s) -> uretim (gorsel 120s / video 180s) -> kayit akisini calistirir.
+        Zaman asimi / gecici takilma olursa sayfayi yenileyip 1 kez tekrar dener, yine olmazsa
+        sahneyi atlayip siradaki sahneye gecilmesi icin "HATA" doner.
         Donus: "BASARILI" | "KOTA_DOLDU" | "HATA"
         """
         nonlocal indirilen_resim, indirilen_video
@@ -775,393 +845,511 @@ def _timeline_v2_akisi(
         hedef_klasor_yolu.mkdir(parents=True, exist_ok=True)
         hedef_taban = hedef_klasor_yolu / sahne["dosya_tabani"]
 
-        if media_type == "ai_video":
-            assert video_driver is not None
-            seed_path = None
-            if sahne.get("seedImagePath"):
-                aday_seed = project_dir / str(sahne["seedImagePath"])
-                if aday_seed.is_file():
-                    seed_path = aday_seed
-            try:
-                video_driver.sayfayi_yenile_ve_hazirla(
-                    en_boy_orani="16:9",
-                    model_tercihi=video_model,
-                    seed_image_path=seed_path,
-                )
-                console.print(
-                    f"[yellow]🎬 Flow prompt gonderildi ({video_model_adi}), video bekleniyor...[/yellow]"
-                )
-                durum, mesaj = video_driver.prompt_gonder_ve_bekle(
-                    prompt_metni,
-                    zaman_asimi_sn=VIDEO_URETIM_ZAMAN_ASIMI_SN,
-                )
-            except Exception as e:
-                durum, mesaj = "HATA", f"Video uretim hatasi: {e}"
-
-            if durum == "KOTA_DOLDU":
-                console.print(f"[bold red]🛑 {mesaj}[/bold red]")
-                return "KOTA_DOLDU"
-            if durum != "BASARILI":
-                console.print(f"[bold red]⚠️ {mesaj}[/bold red]")
-                return "HATA"
-
-            try:
-                kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban)
-                goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
-                sure_sn = video_driver.son_video_suresi or (sahne["durationSec"] if sahne["durationSec"] > 0 else None)
-                timeline_sahne_guncelle(
-                    timeline_yolu=timeline_yolu,
-                    scene_id=sahne["id"],
-                    goreli_yol=goreli_yol,
-                    media_type="ai_video",
-                    sure_sn=sure_sn,
-                )
-                indirilen_video += 1
-                console.print(
-                    f"[bold green]💾 Video kaydedildi & timeline.json guncellendi:[/bold green] "
-                    f"{goreli_yol} [dim]({video_model_adi} | {yontem})[/dim]"
-                )
-                return "BASARILI"
-            except Exception as e:
-                console.print(f"[bold red]⚠️ Video indirme / timeline guncelleme hatasi:[/bold red] {e}")
-                return "HATA"
-        else:
-            assert img_driver is not None
-            try:
-                img_driver.sayfayi_yenile_ve_hazirla(cozunurluk=secili_coz)
-                console.print(f"[yellow]🎨 Prompt gonderildi ({secili_coz}), gorsel bekleniyor...[/yellow]")
-                durum, mesaj = img_driver.prompt_gonder_ve_bekle(
-                    prompt_metni,
-                    zaman_asimi_sn=config.URETIM_ZAMAN_ASIMI_SN,
-                )
-            except Exception as e:
-                durum, mesaj = "HATA", f"Gorsel uretim hatasi: {e}"
-
-            if durum == "KOTA_DOLDU":
-                console.print(f"[bold red]🛑 {mesaj}[/bold red]")
-                return "KOTA_DOLDU"
-            if durum != "BASARILI":
-                console.print(f"[bold red]⚠️ {mesaj}[/bold red]")
-                return "HATA"
-
-            try:
-                kayit_yolu, yontem = img_driver.son_gorseli_kaydet(hedef_taban)
-                goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
-                timeline_sahne_guncelle(
-                    timeline_yolu=timeline_yolu,
-                    scene_id=sahne["id"],
-                    goreli_yol=goreli_yol,
-                    media_type="ai_image",
-                )
-                indirilen_resim += 1
-                console.print(
-                    f"[bold green]💾 Gorsel kaydedildi & timeline.json guncellendi:[/bold green] "
-                    f"{goreli_yol} [dim]({secili_coz} | {yontem})[/dim]"
-                )
-                return "BASARILI"
-            except Exception as e:
-                console.print(f"[bold red]⚠️ Gorsel indirme / timeline guncelleme hatasi:[/bold red] {e}")
-                return "HATA"
-
-    try:
-        for sira_idx, sahne in enumerate(sahneler, start=1):
-            # Resume: hedef klasorde gecerli (>10 KB) dosya varsa status='pending' olsa bile otomatik ready yap & atla
-            diskteki_dosya = sahne_medyasi_hazir_mi(project_dir, sahne, hane=sahne["hane"])
-            if diskteki_dosya is not None:
-                if sahne["status"] != "ready":
-                    goreli_yol = diskteki_dosya.relative_to(project_dir).as_posix()
-                    sure_sn = (
-                        sahne["durationSec"]
-                        if sahne["mediaType"] == "ai_video" and float(sahne.get("durationSec") or 0) > 0
-                        else None
+        for deneme in (1, 2):
+            if media_type == "ai_video":
+                assert video_driver is not None
+                seed_path = None
+                if sahne.get("seedImagePath"):
+                    aday_seed = project_dir / str(sahne["seedImagePath"])
+                    if aday_seed.is_file():
+                        seed_path = aday_seed
+                try:
+                    video_driver.sayfayi_yenile_ve_hazirla(
+                        en_boy_orani="16:9",
+                        model_tercihi=video_model,
+                        seed_image_path=seed_path,
+                        hazirlik_zaman_asimi_sn=max(35.0, HAZIRLIK_ZAMAN_ASIMI_SN),
                     )
-                    timeline_sahne_guncelle(
-                        timeline_yolu=timeline_yolu,
-                        scene_id=sahne["id"],
-                        goreli_yol=goreli_yol,
-                        media_type=sahne["mediaType"],
-                        sure_sn=sure_sn,
+                    _canli_log(
+                        f"🎬 Flow prompt gönderildi ({video_model_adi}), video bekleniyor (maks {VIDEO_URETIM_ZAMAN_ASIMI_SN}s)..."
                     )
-                    sahne["status"] = "ready"
-                    sahne["hazir"] = True
-                continue
+                    durum, mesaj = video_driver.prompt_gonder_ve_bekle(
+                        prompt_metni,
+                        zaman_asimi_sn=VIDEO_URETIM_ZAMAN_ASIMI_SN,
+                    )
+                except Exception as e:
+                    durum, mesaj = "HATA", f"Video üretim/hazırlık hatası: {e}"
 
-            media_type = sahne["mediaType"]
-            if media_type == "ai_image" and img_kota_doldu:
-                atlananlar.append(sahne["id"])
-                continue
-            if media_type == "ai_video" and video_kota_doldu:
-                atlananlar.append(sahne["id"])
-                continue
+                if durum == "KOTA_DOLDU":
+                    _canli_log(f"🛑 {mesaj}")
+                    return "KOTA_DOLDU"
 
-            aktif_prompt = sahne["prompt"]
-            yakalananlar = timeline_sahne_bilgisini_yazdir(
-                sahne, sira_idx, len(sahneler), aktif_prompt, detay_coz=detay_coz, otomatik_mod=otomatik_mod
-            )
-
-            if sahne.get("mevcut_dosya"):
-                console.print(
-                    f"[yellow]⚠️ Not: Klasorde eslesen dosya var (status='{sahne['status']}'): "
-                    f"{sahne['mevcut_dosya'].name}[/yellow]"
-                )
-
-            # ==================== OTOMATIK MOD ====================
-            if otomatik_mod:
-                secili_coz = (
-                    "16:9"
-                    if media_type == "ai_video"
-                    else otomatik_cozunurluk_hesapla(otomatik_coz_modu, yakalananlar, normal_coz, detay_coz)
-                )
-                sonuc = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
-
-                if sonuc == "KOTA_DOLDU":
-                    bip_cal(uyari=True)
-                    atlananlar.append(sahne["id"])
-                    if media_type == "ai_image":
-                        img_kota_doldu = True
-                    else:
-                        video_kota_doldu = True
-
-                    diger_bekleyen_var = any(
-                        not s["hazir"]
-                        and (
-                            (s["mediaType"] == "ai_image" and not img_kota_doldu)
-                            or (s["mediaType"] == "ai_video" and not video_kota_doldu)
+                if durum == "BASARILI":
+                    try:
+                        kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban)
+                        goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
+                        sure_sn = video_driver.son_video_suresi or (
+                            sahne["durationSec"] if sahne["durationSec"] > 0 else None
                         )
-                        for s in sahneler[sira_idx:]
-                    )
-                    if not diger_bekleyen_var:
-                        console.print(
-                            Panel(
-                                f"Kota / kredi doldugu icin bot [bold]{sahne['id']}[/bold] sahnesinde guvenle durduruldu.\n"
-                                "Diger platformla veya daha sonra kaldigin yerden devam edebilirsin!",
-                                title="[bold red]🛑 KOTA DOLDU - BOT DURDURULDU[/bold red]",
-                                border_style="red",
-                            )
+                        timeline_sahne_guncelle(
+                            timeline_yolu=timeline_yolu,
+                            scene_id=sahne["id"],
+                            goreli_yol=goreli_yol,
+                            media_type="ai_video",
+                            sure_sn=sure_sn,
                         )
-                        break
-                    console.print("[yellow]⚠️ Bu medya tipinde kota doldu, diger medya tipindeki sahnelere geciliyor...[/yellow]")
+                        indirilen_video += 1
+                        _canli_log(
+                            f"💾 Video kaydedildi & timeline.json güncellendi: {goreli_yol} ({video_model_adi} | {yontem})"
+                        )
+                        return "BASARILI"
+                    except Exception as e:
+                        mesaj = f"Video indirme / timeline güncelleme hatası: {e}"
+
+                if deneme == 1:
+                    _canli_log(
+                        f"⚠️ Sahne #{sahne['orderNumber']} takıldı/başarısız ({mesaj}) — Flow sayfası yenilenip 1 kez tekrar deneniyor..."
+                    )
+                    try:
+                        video_driver.sayfayi_zorla_yenile()
+                    except Exception as reload_err:
+                        _canli_log(f"⚠️ Flow yenileme uyarısı: {reload_err}")
+                    time.sleep(2.0)
                     continue
 
-                if sonuc == "BASARILI":
-                    ardisik_hata = 0
-                else:
-                    ardisik_hata += 1
-                    atlananlar.append(sahne["id"])
-                    console.print(f"[dim](Ardisik hata: {ardisik_hata}/{MAKS_ARDISIK_HATA})[/dim]")
-                    if ardisik_hata >= MAKS_ARDISIK_HATA:
-                        bip_cal(uyari=True)
-                        console.print(
-                            Panel(
-                                f"Ust uste [bold]{ardisik_hata}[/bold] sahne basarisiz oldu.\n"
-                                "Bot kendini guvenle durdurdu!",
-                                title="[bold red]🛑 ARDISIK HATA - BOT DURDURULDU[/bold red]",
-                                border_style="red",
-                            )
-                        )
-                        break
-
-                console.print(f"[dim]⏳ Siradaki sahne icin {OTOMATIK_BEKLEME_SN} sn bekleniyor...[/dim]")
-                time.sleep(OTOMATIK_BEKLEME_SN)
-                continue
-
-            # ==================== MANUEL MOD ====================
-            secili_coz = None
-            while True:
-                if media_type == "ai_video":
-                    secim = Prompt.ask(
-                        f"[bold]Video uretim onayi[/bold] "
-                        f"([green]Enter/1[/green]={video_model_adi} 16:9, "
-                        f"[bold green]O[/bold green]=Otomatik Moda Gec, "
-                        f"[cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)",
-                        default="1",
-                    ).strip().upper()
-                    if secim in ("", "1"):
-                        secili_coz = "16:9"
-                        break
-                else:
-                    secim = Prompt.ask(
-                        f"[bold]Gorsel uretim onayi[/bold] "
-                        f"([green]Enter/1[/green]={normal_coz}, [yellow]2[/yellow]={detay_coz}, "
-                        f"[bold green]O[/bold green]=Otomatik Moda Gec, "
-                        f"[cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)",
-                        default="1",
-                    ).strip().upper()
-                    if secim in ("", "1"):
-                        secili_coz = normal_coz
-                        break
-                    elif secim == "2":
-                        secili_coz = detay_coz
-                        break
-
-                if secim == "O":
-                    otomatik_mod = True
-                    if gerekli_resim:
-                        otomatik_coz_modu = otomatik_cozunurluk_ayari_sor(normal_coz, detay_coz)
-                    secili_coz = (
-                        "16:9"
-                        if media_type == "ai_video"
-                        else otomatik_cozunurluk_hesapla(otomatik_coz_modu, yakalananlar, normal_coz, detay_coz)
-                    )
-                    console.print("[bold green]🤖 Otomatik moda gecildi! Bu sahne dahil otomatik devam edilecek.[/bold green]")
-                    break
-                elif secim == "D":
-                    console.print("[cyan]Yeni promptu yapistir (iptal icin bos birak):[/cyan]")
-                    yeni = input("> ").strip()
-                    if yeni:
-                        aktif_prompt = yeni
-                        yakalananlar = timeline_sahne_bilgisini_yazdir(
-                            sahne, sira_idx, len(sahneler), aktif_prompt, detay_coz=detay_coz
-                        )
-                elif secim == "A":
-                    secili_coz = None
-                    break
-                elif secim == "Q":
-                    console.print("[bold yellow]Bot durduruldu. Kaldigin yerden devam edebilirsin![/bold yellow]")
-                    return
-                else:
-                    console.print("[red]Gecersiz secim.[/red]")
-
-            if secili_coz is None:
-                console.print(f"[dim]Sahne {sahne['id']} atlandi.[/dim]")
-                atlananlar.append(sahne["id"])
-                continue
-
-            if otomatik_mod:
-                sonuc = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
-                if sonuc == "KOTA_DOLDU":
-                    bip_cal(uyari=True)
-                    break
-                if sonuc == "BASARILI":
-                    ardisik_hata = 0
-                    time.sleep(OTOMATIK_BEKLEME_SN)
-                else:
-                    ardisik_hata += 1
-                    atlananlar.append(sahne["id"])
-                continue
-
-            # Manuel uretim ve kaydetme onay dongusu
-            while True:
-                if media_type == "ai_video":
-                    assert video_driver is not None
-                    seed_path = None
-                    if sahne.get("seedImagePath"):
-                        aday_seed = project_dir / str(sahne["seedImagePath"])
-                        if aday_seed.is_file():
-                            seed_path = aday_seed
-                    try:
-                        video_driver.sayfayi_yenile_ve_hazirla(
-                            en_boy_orani="16:9",
-                            model_tercihi=video_model,
-                            seed_image_path=seed_path,
-                        )
-                        console.print(f"[yellow]🎬 Flow prompt gonderildi ({video_model_adi}), video bekleniyor...[/yellow]")
-                        durum, mesaj = video_driver.prompt_gonder_ve_bekle(
-                            aktif_prompt,
-                            zaman_asimi_sn=VIDEO_URETIM_ZAMAN_ASIMI_SN,
-                        )
-                    except Exception as e:
-                        durum, mesaj = "HATA", f"Hata olustu: {e}"
-                else:
-                    assert img_driver is not None
-                    try:
-                        img_driver.sayfayi_yenile_ve_hazirla(cozunurluk=secili_coz)
-                        console.print(f"[yellow]🎨 Prompt gonderildi ({secili_coz}), gorsel bekleniyor...[/yellow]")
-                        durum, mesaj = img_driver.prompt_gonder_ve_bekle(
-                            aktif_prompt,
-                            zaman_asimi_sn=config.URETIM_ZAMAN_ASIMI_SN,
-                        )
-                    except Exception as e:
-                        durum, mesaj = "HATA", f"Hata olustu: {e}"
-
-                bip_cal(uyari=(durum == "KOTA_DOLDU"))
-                if durum == "BASARILI":
-                    console.print(f"[bold green]✨ {mesaj}[/bold green] -> Chrome'daki ciktiya bakabilirsin!")
-                elif durum == "KOTA_DOLDU":
-                    console.print(f"[bold red]🛑 KOTA DOLDU: {mesaj}[/bold red]")
-                    return
-                else:
-                    console.print(f"[bold red]⚠️ {mesaj}[/bold red]")
-
-                karar_secenek = (
-                    f"([green]Enter/E[/green]=Begendim Indir, [bold green]O[/bold green]=Indir & Otomatige Gec, "
-                    f"[yellow]1[/yellow]=Tekrar Uret, [cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)"
-                    if media_type == "ai_video"
-                    else f"([green]Enter/E[/green]=Begendim Indir, [bold green]O[/bold green]=Indir & Otomatige Gec, "
-                    f"[yellow]1[/yellow]={normal_coz} Tekrar, [yellow]2[/yellow]={detay_coz} Tekrar, "
-                    f"[cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)"
+                _canli_log(
+                    f"⚠️ Sahne #{sahne['orderNumber']} 2. denemede de tamamlanamadı ({mesaj}) — atlanıp sıradaki sahneye geçiliyor."
                 )
-                karar = Prompt.ask(
-                    f"[bold]Kararin[/bold] {karar_secenek}",
-                    default="E" if durum == "BASARILI" else "1",
-                ).strip().upper()
+                return "HATA"
 
-                if karar in ("", "E", "O"):
-                    hedef_klasor_yolu = project_dir / sahne["hedef_klasor"]
-                    hedef_klasor_yolu.mkdir(parents=True, exist_ok=True)
-                    hedef_taban = hedef_klasor_yolu / sahne["dosya_tabani"]
+            else:
+                assert img_driver is not None
+                try:
+                    img_driver.sayfayi_yenile_ve_hazirla(
+                        cozunurluk=secili_coz,
+                        hazirlik_zaman_asimi_sn=HAZIRLIK_ZAMAN_ASIMI_SN,
+                    )
+                    _canli_log(
+                        f"🎨 Prompt gönderildi ({secili_coz}), görsel bekleniyor (maks {GORSEL_URETIM_ZAMAN_ASIMI_SN}s)..."
+                    )
+                    durum, mesaj = img_driver.prompt_gonder_ve_bekle(
+                        prompt_metni,
+                        zaman_asimi_sn=GORSEL_URETIM_ZAMAN_ASIMI_SN,
+                    )
+                except Exception as e:
+                    durum, mesaj = "HATA", f"Görsel üretim/hazırlık hatası: {e}"
+
+                if durum == "KOTA_DOLDU":
+                    _canli_log(f"🛑 {mesaj}")
+                    return "KOTA_DOLDU"
+
+                if durum == "BASARILI":
                     try:
-                        if media_type == "ai_video":
-                            assert video_driver is not None
-                            kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban)
-                            sure_sn = video_driver.son_video_suresi or (
-                                sahne["durationSec"] if sahne["durationSec"] > 0 else None
-                            )
-                            goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
-                            timeline_sahne_guncelle(
-                                timeline_yolu=timeline_yolu,
-                                scene_id=sahne["id"],
-                                goreli_yol=goreli_yol,
-                                media_type="ai_video",
-                                sure_sn=sure_sn,
-                            )
-                            indirilen_video += 1
-                        else:
-                            assert img_driver is not None
-                            kayit_yolu, yontem = img_driver.son_gorseli_kaydet(hedef_taban)
-                            goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
-                            timeline_sahne_guncelle(
-                                timeline_yolu=timeline_yolu,
-                                scene_id=sahne["id"],
-                                goreli_yol=goreli_yol,
-                                media_type="ai_image",
-                            )
-                            indirilen_resim += 1
-
-                        console.print(
-                            f"[bold green]💾 Kaydedildi & timeline.json guncellendi:[/bold green] "
-                            f"{goreli_yol} [dim]({yontem})[/dim]"
+                        kayit_yolu, yontem = img_driver.son_gorseli_kaydet(hedef_taban)
+                        goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
+                        guncelle_tipi = "motion_backdrop" if sahne.get("isMotionBackdrop") else "ai_image"
+                        timeline_sahne_guncelle(
+                            timeline_yolu=timeline_yolu,
+                            scene_id=sahne["id"],
+                            goreli_yol=goreli_yol,
+                            media_type=guncelle_tipi,
                         )
-                        if karar == "O":
-                            otomatik_mod = True
-                            if gerekli_resim:
-                                otomatik_coz_modu = otomatik_cozunurluk_ayari_sor(normal_coz, detay_coz)
-                            console.print("[bold green]🤖 Otomatik moda gecildi! Siradaki sahneden itibaren otomatik devam ediliyor...[/bold green]")
-                        break
+                        indirilen_resim += 1
+                        tur_etiket = " · Animasyon Arka Planı" if sahne.get("isMotionBackdrop") else ""
+                        _canli_log(
+                            f"💾 Görsel kaydedildi & timeline.json güncellendi: {goreli_yol} ({secili_coz} | {yontem}{tur_etiket})"
+                        )
+                        return "BASARILI"
                     except Exception as e:
-                        console.print(f"[bold red]Indirme hatasi:[/bold red] {e}")
-                elif karar == "1":
-                    secili_coz = "16:9" if media_type == "ai_video" else normal_coz
-                elif karar == "2" and media_type == "ai_image":
-                    secili_coz = detay_coz
-                elif karar == "D":
-                    console.print("[cyan]Yeni promptu yapistir:[/cyan]")
-                    yeni = input("> ").strip()
-                    if yeni:
-                        aktif_prompt = yeni
-                        yakalananlar = timeline_sahne_bilgisini_yazdir(
-                            sahne, sira_idx, len(sahneler), aktif_prompt, detay_coz=detay_coz
-                        )
-                elif karar == "A":
-                    console.print(f"[dim]Sahne {sahne['id']} indirilmeden atlandi.[/dim]")
-                    atlananlar.append(sahne["id"])
-                    break
-                elif karar == "Q":
-                    console.print("[bold yellow]Bot durduruldu. Kaldigin yerden devam edebilirsin![/bold yellow]")
-                    return
-                else:
-                    console.print("[red]Gecersiz secim.[/red]")
+                        mesaj = f"Görsel indirme / timeline güncelleme hatası: {e}"
+
+                if deneme == 1:
+                    _canli_log(
+                        f"⚠️ Sahne #{sahne['orderNumber']} takıldı/başarısız ({mesaj}) — sayfa yenilenip 1 kez tekrar deneniyor..."
+                    )
+                    try:
+                        img_driver.sayfayi_zorla_yenile()
+                    except Exception as reload_err:
+                        _canli_log(f"⚠️ Sayfa yenileme uyarısı: {reload_err}")
+                    time.sleep(2.0)
+                    continue
+
+                _canli_log(
+                    f"⚠️ Sahne #{sahne['orderNumber']} 2. denemede de tamamlanamadı ({mesaj}) — atlanıp sıradaki sahneye geçiliyor."
+                )
+                return "HATA"
+
+        return "HATA"
+
+    def _fazi_calistir(
+        faz_tipi: str,
+        faz_sahneleri: List[Dict[str, Any]],
+        faz_no: int,
+        toplam_faz: int,
+        sonraki_faz_var: bool,
+    ) -> str:
+        """
+        Tek bir medya fazini kendi izole sync_playwright() oturumunda calistirir ve
+        bitince (Chrome'u kapatmadan!) Playwright oturumunu .kapat() ile temizce durdurur.
+        Donus: "TAMAMLANDI" | "KOTA_DOLDU" | "ARDISIK_HATA" | "CIKIS" | "BAGLANTI_HATASI"
+        """
+        nonlocal otomatik_mod, otomatik_coz_modu, indirilen_resim, indirilen_video
+
+        if faz_tipi == "ai_image":
+            aktif_driver = img_driver
+            faz_baslik = f"YZ Resimler ({img_platform_adi})"
+            baglanti_etiketi = img_platform_adi
         else:
+            aktif_driver = video_driver
+            faz_baslik = f"YZ Videolar (Google Flow · {video_model_adi})"
+            baglanti_etiketi = f"Google Flow ({video_model_adi})"
+
+        assert aktif_driver is not None
+
+        if toplam_faz > 1:
+            console.print(
+                f"\n[bold cyan]━━━ FAZ {faz_no}/{toplam_faz}: {faz_baslik} "
+                f"({len(faz_sahneleri)} bekleyen sahne) ━━━[/bold cyan]"
+            )
+
+        console.print(f"[yellow]Acik Chrome'daki {baglanti_etiketi} sekmesine baglaniliyor...[/yellow]")
+        try:
+            aktif_driver.baglan()
+        except Exception as e:
+            console.print(f"[bold red]Baglanti Hatasi ({baglanti_etiketi}):[/bold red] {e}")
+            aktif_driver.kapat()
+            return "BAGLANTI_HATASI"
+
+        console.print(f"[bold green]✅ {baglanti_etiketi} sekmesine baglanildi![/bold green]")
+
+        ardisik_hata = 0
+        try:
+            for sira_idx, sahne in enumerate(faz_sahneleri, start=1):
+                # Resume: hedef klasorde gecerli (>10 KB) dosya varsa status='pending' veya needsAiBackdrop=True olsa bile otomatik bagla & atla
+                diskteki_dosya = sahne_medyasi_hazir_mi(project_dir, sahne, hane=sahne["hane"])
+                if diskteki_dosya is not None:
+                    if sahne.get("timeline_senkron_gerekli") or (
+                        not sahne.get("isMotionBackdrop") and sahne["status"] != "ready"
+                    ):
+                        goreli_yol = diskteki_dosya.relative_to(project_dir).as_posix()
+                        sure_sn = (
+                            sahne["durationSec"]
+                            if sahne["mediaType"] == "ai_video" and float(sahne.get("durationSec") or 0) > 0
+                            else None
+                        )
+                        guncelle_tipi = sahne.get("updateMediaType") or (
+                            "motion_backdrop" if sahne.get("isMotionBackdrop") else sahne["mediaType"]
+                        )
+                        timeline_sahne_guncelle(
+                            timeline_yolu=timeline_yolu,
+                            scene_id=sahne["id"],
+                            goreli_yol=goreli_yol,
+                            media_type=guncelle_tipi,
+                            sure_sn=sure_sn,
+                        )
+                        if sahne.get("isMotionBackdrop"):
+                            sahne["imagePath"] = goreli_yol
+                        else:
+                            sahne["status"] = "ready"
+                        sahne["hazir"] = True
+                        sahne["timeline_senkron_gerekli"] = False
+                    continue
+
+                media_type = sahne["mediaType"]
+                aktif_prompt = sahne["prompt"]
+                _canli_log(
+                    f"▶ Sıradaki sahneye geçiliyor: #{sahne['orderNumber']} ({sira_idx}/{len(faz_sahneleri)}) — {sahne['title']}"
+                )
+                yakalananlar = timeline_sahne_bilgisini_yazdir(
+                    sahne,
+                    sira_idx,
+                    len(faz_sahneleri),
+                    aktif_prompt,
+                    detay_coz=detay_coz,
+                    otomatik_mod=otomatik_mod,
+                )
+
+                if sahne.get("mevcut_dosya"):
+                    console.print(
+                        f"[yellow]⚠️ Not: Klasorde eslesen dosya var (status='{sahne['status']}'): "
+                        f"{sahne['mevcut_dosya'].name}[/yellow]"
+                    )
+
+                # ==================== OTOMATIK MOD ====================
+                if otomatik_mod:
+                    if media_type == "ai_video":
+                        secili_coz = "16:9"
+                    elif sahne.get("isMotionBackdrop") and otomatik_coz_modu != "1":
+                        secili_coz = detay_coz
+                    else:
+                        secili_coz = otomatik_cozunurluk_hesapla(otomatik_coz_modu, yakalananlar, normal_coz, detay_coz)
+                    sonuc = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
+
+                    if sonuc == "KOTA_DOLDU":
+                        bip_cal(uyari=True)
+                        for kalan in faz_sahneleri[sira_idx - 1 :]:
+                            if kalan["id"] not in atlananlar:
+                                atlananlar.append(kalan["id"])
+                        if not sonraki_faz_var:
+                            console.print(
+                                Panel(
+                                    f"Kota / kredi doldugu icin bot [bold]{sahne['id']}[/bold] sahnesinde guvenle durduruldu.\n"
+                                    "Diger platformla veya daha sonra kaldigin yerden devam edebilirsin!",
+                                    title="[bold red]🛑 KOTA DOLDU - BOT DURDURULDU[/bold red]",
+                                    border_style="red",
+                                )
+                            )
+                        else:
+                            console.print(
+                                "[yellow]⚠️ Bu medya tipinde kota doldu; oturum kapatilip sonraki faza geciliyor...[/yellow]"
+                            )
+                        return "KOTA_DOLDU"
+
+                    if sonuc == "BASARILI":
+                        ardisik_hata = 0
+                    else:
+                        ardisik_hata += 1
+                        atlananlar.append(sahne["id"])
+                        console.print(f"[dim](Ardisik hata: {ardisik_hata}/{MAKS_ARDISIK_HATA})[/dim]")
+                        if ardisik_hata >= MAKS_ARDISIK_HATA:
+                            bip_cal(uyari=True)
+                            console.print(
+                                Panel(
+                                    f"Ust uste [bold]{ardisik_hata}[/bold] sahne basarisiz oldu.\n"
+                                    "Bot kendini guvenle durdurdu!",
+                                    title="[bold red]🛑 ARDISIK HATA - BOT DURDURULDU[/bold red]",
+                                    border_style="red",
+                                )
+                            )
+                            return "ARDISIK_HATA"
+
+                    _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
+                    time.sleep(OTOMATIK_BEKLEME_SN)
+                    continue
+
+                # ==================== MANUEL MOD ====================
+                secili_coz = None
+                while True:
+                    if media_type == "ai_video":
+                        secim = Prompt.ask(
+                            f"[bold]Video uretim onayi[/bold] "
+                            f"([green]Enter/1[/green]={video_model_adi} 16:9, "
+                            f"[bold green]O[/bold green]=Otomatik Moda Gec, "
+                            f"[cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)",
+                            default="1",
+                        ).strip().upper()
+                        if secim in ("", "1"):
+                            secili_coz = "16:9"
+                            break
+                    else:
+                        secim = Prompt.ask(
+                            f"[bold]Gorsel uretim onayi[/bold] "
+                            f"([green]Enter/1[/green]={normal_coz}, [yellow]2[/yellow]={detay_coz}, "
+                            f"[bold green]O[/bold green]=Otomatik Moda Gec, "
+                            f"[cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)",
+                            default="1",
+                        ).strip().upper()
+                        if secim in ("", "1"):
+                            secili_coz = normal_coz
+                            break
+                        elif secim == "2":
+                            secili_coz = detay_coz
+                            break
+
+                    if secim == "O":
+                        otomatik_mod = True
+                        if gerekli_resim:
+                            otomatik_coz_modu = otomatik_cozunurluk_ayari_sor(normal_coz, detay_coz)
+                        if media_type == "ai_video":
+                            secili_coz = "16:9"
+                        elif sahne.get("isMotionBackdrop") and otomatik_coz_modu != "1":
+                            secili_coz = detay_coz
+                        else:
+                            secili_coz = otomatik_cozunurluk_hesapla(otomatik_coz_modu, yakalananlar, normal_coz, detay_coz)
+                        console.print("[bold green]🤖 Otomatik moda gecildi! Bu sahne dahil otomatik devam edilecek.[/bold green]")
+                        break
+                    elif secim == "D":
+                        console.print("[cyan]Yeni promptu yapistir (iptal icin bos birak):[/cyan]")
+                        yeni = input("> ").strip()
+                        if yeni:
+                            aktif_prompt = yeni
+                            yakalananlar = timeline_sahne_bilgisini_yazdir(
+                                sahne, sira_idx, len(faz_sahneleri), aktif_prompt, detay_coz=detay_coz
+                            )
+                    elif secim == "A":
+                        secili_coz = None
+                        break
+                    elif secim == "Q":
+                        console.print("[bold yellow]Bot durduruldu. Kaldigin yerden devam edebilirsin![/bold yellow]")
+                        return "CIKIS"
+                    else:
+                        console.print("[red]Gecersiz secim.[/red]")
+
+                if secili_coz is None:
+                    console.print(f"[dim]Sahne {sahne['id']} atlandi.[/dim]")
+                    atlananlar.append(sahne["id"])
+                    continue
+
+                if otomatik_mod:
+                    sonuc = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
+                    if sonuc == "KOTA_DOLDU":
+                        bip_cal(uyari=True)
+                        for kalan in faz_sahneleri[sira_idx - 1 :]:
+                            if kalan["id"] not in atlananlar:
+                                atlananlar.append(kalan["id"])
+                        return "KOTA_DOLDU"
+                    if sonuc == "BASARILI":
+                        ardisik_hata = 0
+                        time.sleep(OTOMATIK_BEKLEME_SN)
+                    else:
+                        ardisik_hata += 1
+                        atlananlar.append(sahne["id"])
+                    continue
+
+                # Manuel uretim ve kaydetme onay dongusu
+                while True:
+                    if media_type == "ai_video":
+                        assert video_driver is not None
+                        seed_path = None
+                        if sahne.get("seedImagePath"):
+                            aday_seed = project_dir / str(sahne["seedImagePath"])
+                            if aday_seed.is_file():
+                                seed_path = aday_seed
+                        try:
+                            video_driver.sayfayi_yenile_ve_hazirla(
+                                en_boy_orani="16:9",
+                                model_tercihi=video_model,
+                                seed_image_path=seed_path,
+                            )
+                            console.print(f"[yellow]🎬 Flow prompt gonderildi ({video_model_adi}), video bekleniyor...[/yellow]")
+                            durum, mesaj = video_driver.prompt_gonder_ve_bekle(
+                                aktif_prompt,
+                                zaman_asimi_sn=VIDEO_URETIM_ZAMAN_ASIMI_SN,
+                            )
+                        except Exception as e:
+                            durum, mesaj = "HATA", f"Hata olustu: {e}"
+                    else:
+                        assert img_driver is not None
+                        try:
+                            img_driver.sayfayi_yenile_ve_hazirla(cozunurluk=secili_coz)
+                            console.print(f"[yellow]🎨 Prompt gonderildi ({secili_coz}), gorsel bekleniyor...[/yellow]")
+                            durum, mesaj = img_driver.prompt_gonder_ve_bekle(
+                                aktif_prompt,
+                                zaman_asimi_sn=config.URETIM_ZAMAN_ASIMI_SN,
+                            )
+                        except Exception as e:
+                            durum, mesaj = "HATA", f"Hata olustu: {e}"
+
+                    bip_cal(uyari=(durum == "KOTA_DOLDU"))
+                    if durum == "BASARILI":
+                        console.print(f"[bold green]✨ {mesaj}[/bold green] -> Chrome'daki ciktiya bakabilirsin!")
+                    elif durum == "KOTA_DOLDU":
+                        console.print(f"[bold red]🛑 KOTA DOLDU: {mesaj}[/bold red]")
+                        return "CIKIS"
+                    else:
+                        console.print(f"[bold red]⚠️ {mesaj}[/bold red]")
+
+                    karar_secenek = (
+                        f"([green]Enter/E[/green]=Begendim Indir, [bold green]O[/bold green]=Indir & Otomatige Gec, "
+                        f"[yellow]1[/yellow]=Tekrar Uret, [cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)"
+                        if media_type == "ai_video"
+                        else f"([green]Enter/E[/green]=Begendim Indir, [bold green]O[/bold green]=Indir & Otomatige Gec, "
+                        f"[yellow]1[/yellow]={normal_coz} Tekrar, [yellow]2[/yellow]={detay_coz} Tekrar, "
+                        f"[cyan]D[/cyan]=Duzenle, [dim]A[/dim]=Atla, [red]Q[/red]=Cikis)"
+                    )
+                    karar = Prompt.ask(
+                        f"[bold]Kararin[/bold] {karar_secenek}",
+                        default="E" if durum == "BASARILI" else "1",
+                    ).strip().upper()
+
+                    if karar in ("", "E", "O"):
+                        hedef_klasor_yolu = project_dir / sahne["hedef_klasor"]
+                        hedef_klasor_yolu.mkdir(parents=True, exist_ok=True)
+                        hedef_taban = hedef_klasor_yolu / sahne["dosya_tabani"]
+                        try:
+                            if media_type == "ai_video":
+                                assert video_driver is not None
+                                kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban)
+                                sure_sn = video_driver.son_video_suresi or (
+                                    sahne["durationSec"] if sahne["durationSec"] > 0 else None
+                                )
+                                goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
+                                timeline_sahne_guncelle(
+                                    timeline_yolu=timeline_yolu,
+                                    scene_id=sahne["id"],
+                                    goreli_yol=goreli_yol,
+                                    media_type="ai_video",
+                                    sure_sn=sure_sn,
+                                )
+                                indirilen_video += 1
+                            else:
+                                assert img_driver is not None
+                                kayit_yolu, yontem = img_driver.son_gorseli_kaydet(hedef_taban)
+                                goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
+                                guncelle_tipi = "motion_backdrop" if sahne.get("isMotionBackdrop") else "ai_image"
+                                timeline_sahne_guncelle(
+                                    timeline_yolu=timeline_yolu,
+                                    scene_id=sahne["id"],
+                                    goreli_yol=goreli_yol,
+                                    media_type=guncelle_tipi,
+                                )
+                                indirilen_resim += 1
+
+                            console.print(
+                                f"[bold green]💾 Kaydedildi & timeline.json guncellendi:[/bold green] "
+                                f"{goreli_yol} [dim]({yontem})[/dim]"
+                            )
+                            if karar == "O":
+                                otomatik_mod = True
+                                if gerekli_resim:
+                                    otomatik_coz_modu = otomatik_cozunurluk_ayari_sor(normal_coz, detay_coz)
+                                console.print("[bold green]🤖 Otomatik moda gecildi! Siradaki sahneden itibaren otomatik devam ediliyor...[/bold green]")
+                            break
+                        except Exception as e:
+                            console.print(f"[bold red]Indirme hatasi:[/bold red] {e}")
+                    elif karar == "1":
+                        secili_coz = "16:9" if media_type == "ai_video" else normal_coz
+                    elif karar == "2" and media_type != "ai_video":
+                        secili_coz = detay_coz
+                    elif karar == "D":
+                        console.print("[cyan]Yeni promptu yapistir:[/cyan]")
+                        yeni = input("> ").strip()
+                        if yeni:
+                            aktif_prompt = yeni
+                            yakalananlar = timeline_sahne_bilgisini_yazdir(
+                                sahne, sira_idx, len(faz_sahneleri), aktif_prompt, detay_coz=detay_coz
+                            )
+                    elif karar == "A":
+                        console.print(f"[dim]Sahne {sahne['id']} indirilmeden atlandi.[/dim]")
+                        atlananlar.append(sahne["id"])
+                        break
+                    elif karar == "Q":
+                        console.print("[bold yellow]Bot durduruldu. Kaldigin yerden devam edebilirsin![/bold yellow]")
+                        return "CIKIS"
+                    else:
+                        console.print("[red]Gecersiz secim.[/red]")
+
+            return "TAMAMLANDI"
+        finally:
+            # Faz biter bitmez bu surucunun sync_playwright() event loop'unu kapat (Chrome penceresi acik kalir)
+            aktif_driver.kapat()
+            if toplam_faz > 1 and sonraki_faz_var:
+                console.print(f"[dim]🔌 {baglanti_etiketi} Playwright oturumu kapatildi (Chrome acik kaldi).[/dim]")
+
+    try:
+        for faz_idx, (faz_tipi, faz_sahneleri) in enumerate(fazlar, start=1):
+            sonraki_faz_var = faz_idx < len(fazlar)
+            faz_durumu = _fazi_calistir(
+                faz_tipi=faz_tipi,
+                faz_sahneleri=faz_sahneleri,
+                faz_no=faz_idx,
+                toplam_faz=len(fazlar),
+                sonraki_faz_var=sonraki_faz_var,
+            )
+            if faz_durumu == "BAGLANTI_HATASI":
+                baglanti_hatasi = True
+                tum_fazlar_tamam = False
+                break
+            if faz_durumu in ("CIKIS", "ARDISIK_HATA"):
+                tum_fazlar_tamam = False
+                break
+            if faz_durumu == "KOTA_DOLDU":
+                tum_fazlar_tamam = False
+                if sonraki_faz_var:
+                    continue
+                break
+
+        if tum_fazlar_tamam:
             bip_cal()
             console.print("\n[bold green]🎉 Secilen gorevdeki tum sahneler tamamlandi![/bold green]")
 
@@ -1182,6 +1370,9 @@ def _timeline_v2_akisi(
             img_driver.kapat()
         if video_driver is not None:
             video_driver.kapat()
+
+    if baglanti_hatasi:
+        sys.exit(1)
 
 
 def argumanlari_coz(argv: Optional[List[str]] = None) -> argparse.Namespace:

@@ -21,6 +21,28 @@
     height: 1080px;
     overflow: hidden;
     background: #060910;
+    perspective: 1450px;
+  }
+
+  /* v3: Optional atmospheric 2.5D photo backdrop */
+  .bg-photo-rig {
+    position: absolute;
+    inset: -60px;
+    width: 2040px;
+    height: 1200px;
+    z-index: 0;
+    display: none;
+    transform-style: preserve-3d;
+    will-change: transform;
+  }
+  .bg-photo-rig.has-photo {
+    display: block;
+  }
+  .bg-photo-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    filter: contrast(1.06) brightness(0.76) saturate(0.92);
   }
 
   #sceneCanvas {
@@ -29,7 +51,11 @@
     width: 1920px;
     height: 1080px;
     display: block;
-    z-index: 1;
+    z-index: 2;
+  }
+  .stage.has-bg-photo #sceneCanvas {
+    opacity: 0.42;
+    mix-blend-mode: screen;
   }
 
   /* Subtle readability gradient scrim behind typography */
@@ -187,7 +213,10 @@
 </style>
 </head>
 <body>
-  <div class="stage">
+  <div id="stage" class="stage">
+    <div id="bgPhotoRig" class="bg-photo-rig">
+      <img id="bgPhotoImg" class="bg-photo-img" alt="" />
+    </div>
     <canvas id="sceneCanvas" width="1920" height="1080"></canvas>
     <div class="readability-scrim"></div>
 
@@ -233,6 +262,7 @@
   };
 
   let activeTheme = "sacred_temple";
+  let hasBgPhoto = false;
   let headlineWords = [];
   let keywordEls = [];
 
@@ -353,6 +383,12 @@
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeOutBack(x) {
+    const t = clamp01(x);
+    const c1 = 1.3;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
   function easeInOutCubic(x) {
     const t = clamp01(x);
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
@@ -850,6 +886,38 @@
     const rawTheme = String(data.theme || "").trim();
     activeTheme = VALID_THEMES.has(rawTheme) ? rawTheme : "sacred_temple";
 
+    // v3: Optional atmospheric 2.5D background photo layer
+    const stageEl = document.getElementById("stage");
+    const rigEl = document.getElementById("bgPhotoRig");
+    const imgEl = document.getElementById("bgPhotoImg");
+    const bgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    hasBgPhoto = false;
+    stageEl.classList.remove("has-bg-photo");
+    rigEl.classList.remove("has-photo");
+    imgEl.onload = () => {
+      if (imgEl.naturalWidth > 0) {
+        hasBgPhoto = true;
+        stageEl.classList.add("has-bg-photo");
+        rigEl.classList.add("has-photo");
+      }
+    };
+    imgEl.onerror = () => {
+      hasBgPhoto = false;
+      stageEl.classList.remove("has-bg-photo");
+      rigEl.classList.remove("has-photo");
+      imgEl.removeAttribute("src");
+    };
+    if (bgSrc) {
+      imgEl.src = bgSrc;
+      if (imgEl.complete && imgEl.naturalWidth > 0) {
+        hasBgPhoto = true;
+        stageEl.classList.add("has-bg-photo");
+        rigEl.classList.add("has-photo");
+      }
+    } else {
+      imgEl.removeAttribute("src");
+    }
+
     const eraRow = document.getElementById("eraRow");
     const eraEl = document.getElementById("eraLabel");
     const eraText = String(data.eraLabel !== undefined ? data.eraLabel : DEFAULT_DATA.eraLabel).trim();
@@ -930,8 +998,16 @@
     const dur = Math.max(0.5, Number(duration) || 5.0);
     const p = clamp01(t / dur);
 
-    // 1. Render deterministic theme artwork & atmospheric lighting
+    // 1. Render deterministic theme artwork & optional 2.5D photo parallax
     renderThemeCanvas(t, p);
+    if (hasBgPhoto) {
+      const ep = easeInOutCubic(p);
+      const rigEl = document.getElementById("bgPhotoRig");
+      const bgScale = 1.05 + 0.08 * ep;
+      const rotY = -1.6 + 3.2 * ep;
+      const rotX = 0.8 - 1.5 * ep;
+      rigEl.style.transform = `translate3d(${(-16 + 32 * ep).toFixed(2)}px, ${(8 - 16 * ep).toFixed(2)}px, 0) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg) scale(${bgScale.toFixed(5)})`;
+    }
 
     // 2. Subtle slow cinema scale drift on typography container
     const contentLayer = document.getElementById("contentLayer");
@@ -988,9 +1064,10 @@
         const frac = kCount > 1 ? i / (kCount - 1) : 0;
         const bStart = kStartWin + frac * Math.max(0.05, kSpan - badgeDur * 0.45);
         const bp = easeOutCubic(clamp01((t - bStart) / badgeDur));
+        const bSpring = easeOutBack(clamp01((t - bStart) / badgeDur));
         const el = keywordEls[i];
         el.style.opacity = bp.toFixed(4);
-        el.style.transform = `translate3d(0, ${((1 - bp) * 16).toFixed(2)}px, 0) scale(${(0.94 + 0.06 * bp).toFixed(4)})`;
+        el.style.transform = `translate3d(0, ${((1 - bp) * 16).toFixed(2)}px, 0) scale(${(0.92 + 0.08 * bSpring).toFixed(4)})`;
       }
     }
   }

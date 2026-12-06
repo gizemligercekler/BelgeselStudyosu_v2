@@ -483,9 +483,18 @@ export function buildTimelineFromTimingPlan(
  * 3. Static image duration cap: warns when any static image exceeds `maxStaticImageSec`.
  * 4. Computes actual scene-count and duration percentage distributions across all 5 media types.
  */
+const DYNAMIC_MEDIA_TYPE_LABEL_TR: Record<SceneMediaType, string> = {
+  motion_graphic: 'Animasyon',
+  ai_video: 'YZ Video',
+  stock_video: 'Doğal Video',
+  ai_image: 'YZ Resim',
+  stock_image: 'Doğal Resim',
+};
+
 export function validateTimelineEditorialRules(
   scenes: TimelineScene[],
-  settings: StudioFlowSettings = DEFAULT_STUDIO_FLOW_SETTINGS
+  settings: StudioFlowSettings = DEFAULT_STUDIO_FLOW_SETTINGS,
+  maxSceneDurationSec?: number
 ): EditorialValidationReport {
   const cfg: StudioFlowSettings = {
     ...DEFAULT_STUDIO_FLOW_SETTINGS,
@@ -559,6 +568,26 @@ export function validateTimelineEditorialRules(
       }
     } else {
       consecutiveStatic = 0;
+
+      // Also warn on Animation & Video scenes exceeding 35s (critical error above giant threshold)
+      const dynamicWarnCapSec = 35;
+      const giantErrorThresholdSec = Math.max(
+        35,
+        (typeof maxSceneDurationSec === 'number' && Number.isFinite(maxSceneDurationSec) && maxSceneDurationSec > 0
+          ? maxSceneDurationSec
+          : 25) * 1.75
+      );
+      if (dur > dynamicWarnCapSec) {
+        const mediaLabel = DYNAMIC_MEDIA_TYPE_LABEL_TR[mediaType] || mediaType;
+        const isGiant = dur > giantErrorThresholdSec;
+        warnings.push({
+          code: 'dynamic_duration_exceeded',
+          severity: isGiant ? 'error' : 'warning',
+          sceneIndex: i,
+          orderNumber: sc.orderNumber,
+          message: `Sahne #${sc.orderNumber}: ${mediaLabel} sahne süresi (${dur.toFixed(1)} sn) 35 sn üst sınırını aşıyor${isGiant ? ' (Dev Sahne — aralığı yenileyin)' : ''}.`,
+        });
+      }
     }
   }
 

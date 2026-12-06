@@ -9,8 +9,14 @@ CIKTI_KLASORU = Path(r"C:\Users\lener\Desktop\code\python\AIStudioBot\ciktilar")
 # Chrome uzaktan hata ayiklama adresi (chrome_baslat.bat ile uyumlu)
 CHROME_DEBUG_URL = "http://127.0.0.1:9222"
 
+# Sayfa / yeni sohbet / ayar hazirligi icin maksimum bekleme suresi (saniye)
+HAZIRLIK_ZAMAN_ASIMI_SN = 25
+
 # Gorsel uretimi icin maksimum bekleme suresi (saniye)
-URETIM_ZAMAN_ASIMI_SN = 150
+URETIM_ZAMAN_ASIMI_SN = 120
+
+# Google Flow video uretimi icin maksimum bekleme suresi (saniye)
+VIDEO_URETIM_ZAMAN_ASIMI_SN = 180
 
 # Ingilizce promptta tam kelime olarak aranacak 2K ipuclari
 IKI_K_IPUCU_EN = [

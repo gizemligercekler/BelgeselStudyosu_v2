@@ -13,5 +13,5 @@ if "%CHROME_PATH%"=="" (
     exit /b 1
 )
 
-start "" "%CHROME_PATH%" --remote-debugging-port=9222 --user-data-dir="%USERPROFILE%\ChromeAIBotProfile" "https://aistudio.google.com/prompts/new_chat"
+start "" "%CHROME_PATH%" --remote-debugging-port=9222 --user-data-dir="%USERPROFILE%\ChromeAIBotProfile" --disable-features=Translate --disable-translate "https://aistudio.google.com/prompts/new_chat"
 echo Chrome acildi. AI Studio'da Nano Banana 2.1 acik olduktan sonra botu baslatabilirsin!

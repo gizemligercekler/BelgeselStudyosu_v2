@@ -34,6 +34,9 @@ import {
   Terminal,
   Square,
   Rocket,
+  Eye,
+  FolderSearch,
+  X,
 } from 'lucide-react';
 import {
   ALL_SCENE_MEDIA_TYPES,
@@ -41,6 +44,7 @@ import {
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   DialogueSubtitleEntry,
+  EditorSettings,
   FIXED_DISSOLVE_SEC,
   SceneMediaType,
   SceneMotionSpec,
@@ -76,8 +80,10 @@ import {
   buildProjectMediaUrl,
   CAMERA_MOTION_LABEL_MAP,
   evalCameraMotionCssTransform,
+  getMotionBackdropImagePath,
   isVideoPath,
   MOTION_TEMPLATE_LABELS,
+  motionSceneNeedsAiBackdrop,
   SCENE_MEDIA_TYPE_META,
 } from '../utils/sceneMediaMeta';
 import {
@@ -87,13 +93,17 @@ import {
   AiStudioBotVideoModel,
   autoFillProjectStock,
   fetchAiStudioBotStatus,
+  fillMissingAiScenesFromArchive,
   loadProjectTimeline,
   renderProjectMotionGraphics,
   RetryNotice,
   runProjectAiStudioBot,
+  runVisionAuditNatural,
   saveProjectTimeline,
   StockDownloadResponse,
   stopProjectAiStudioBot,
+  VisionAuditItem,
+  VisionAuditResponse,
 } from '../services/editorApi';
 import { getSubtitlePreviewPresentation } from './SubtitleStyleEditor';
 import {
@@ -104,6 +114,11 @@ import {
 import { EditorialSummaryBar } from './EditorialSummaryBar';
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 import { MotionEditorDrawer } from './MotionEditorDrawer';
+import {
+  notifyError,
+  notifySuccess,
+  notifyWarning,
+} from '../utils/soundNotifier';
 
 interface Step2TimelineProps {
   projectSlug: string;
@@ -118,6 +133,8 @@ interface Step2TimelineProps {
   chapterTitles: ChapterTitleEntry[];
   chapterTitleStyle: ChapterTitleStyleConfig;
   alignmentModelUsed: string;
+  activeLlmLabel?: string;
+  editorSettings?: EditorSettings;
   isRealigning: boolean;
   realignRetryNotice: RetryNotice | null;
   realignError: string | null;
@@ -293,6 +310,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   chapterTitles,
   chapterTitleStyle,
   alignmentModelUsed,
+  activeLlmLabel,
+  editorSettings = {
+    customApiKey: '',
+    deepgramApiKey: '',
+    deepgramModel: 'nova-3',
+    alignmentModel: 'gemini-4-hydrogen',
+    llmProvider: 'gemini',
+  } as EditorSettings,
   isRealigning,
   realignRetryNotice,
   realignError,
@@ -457,6 +482,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     () =>
       scenes.filter((sc) => {
         const mt = resolveSceneMediaType(sc);
+        if (mt === 'motion_graphic') {
+          return motionSceneNeedsAiBackdrop({ mediaType: mt, motionSpec: sc.motionSpec });
+        }
         if (mt !== 'ai_image') return false;
         const hasBlob =
           imageUrlByFilename.has(sc.filename) || imageUrlByOrderNumber.has(sc.orderNumber);
@@ -480,11 +508,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [scenes]
   );
 
+  const totalAiVideoScenesCount = useMemo(
+    () => scenes.filter((sc) => resolveSceneMediaType(sc) === 'ai_video').length,
+    [scenes]
+  );
+
+  const isAiVideoDisabled =
+    (studioFlow.sceneRatios?.ai_video ?? 0) <= 0 && totalAiVideoScenesCount === 0;
+
   const totalAiScenesCount = useMemo(
     () =>
       scenes.filter((sc) => {
         const mt = resolveSceneMediaType(sc);
-        return mt === 'ai_image' || mt === 'ai_video';
+        if (mt === 'ai_image' || mt === 'ai_video') return true;
+        return mt === 'motion_graphic' && sc.motionSpec?.data?.needsAiBackdrop === true;
       }).length,
     [scenes]
   );
@@ -833,7 +870,25 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         onBatchUpdateScenes((prev) =>
           prev.map((sc) => {
             const match = resultById.get(sc.id);
-            if (!match || !match.ok) return sc;
+            if (!match) return sc;
+            if (match.mediaType === 'motion_graphic') {
+              if (!match.motionBackdropImagePath && !match.motionNeedsAiBackdrop) return sc;
+              const prevSpec = sc.motionSpec || { template: 'parallax_stage', data: {} };
+              const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+              return {
+                ...sc,
+                motionSpec: {
+                  ...prevSpec,
+                  data: {
+                    ...prevData,
+                    ...(match.motionBackdropImagePath
+                      ? { imagePath: match.motionBackdropImagePath, needsAiBackdrop: false }
+                      : { needsAiBackdrop: true }),
+                  },
+                },
+              };
+            }
+            if (!match.ok) return sc;
             if (match.mediaType === 'stock_video') {
               return {
                 ...sc,
@@ -852,39 +907,50 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         setMediaCacheBust(Date.now());
       }
 
+      const backdropParts: string[] = [];
+      if ((res.motionBackdropArchiveCount || 0) > 0) {
+        backdropParts.push(`${res.motionBackdropArchiveCount} animasyon görseli arşivden bağlandı`);
+      }
+      if ((res.motionBackdropQueuedAiCount || 0) > 0) {
+        backdropParts.push(`${res.motionBackdropQueuedAiCount} animasyon AI Studio arka plan kuyruğuna eklendi`);
+      }
+      const backdropSuffix = backdropParts.length > 0 ? ` · ${backdropParts.join(', ')}.` : '';
+
       if (res.filledCount > 0 && res.failedCount === 0) {
-        setAutoFillBanner({
-          kind: 'success',
-          message: `${res.filledCount} doğal medya sahnesi otomatik olarak indirildi ve eşleştirildi (${res.skippedCount} sahne zaten hazırdı).`,
-        });
+        const msg = `${res.filledCount} doğal medya sahnesi otomatik olarak indirildi ve eşleştirildi (${res.skippedCount} sahne zaten hazırdı)${backdropSuffix}`;
+        setAutoFillBanner({ kind: 'success', message: msg });
+        notifySuccess('Doğal stok medyalar indirildi', msg);
       } else if (res.filledCount > 0 && res.failedCount > 0) {
-        setAutoFillBanner({
-          kind: 'warning',
-          message: `${res.filledCount} sahne indirildi, ${res.failedCount} sahne doldurulamadı.${
-            res.warnings.length > 0 ? ` ${res.warnings[0]}` : ''
-          }`,
-        });
+        const msg = `${res.filledCount} sahne indirildi, ${res.failedCount} sahne doldurulamadı.${
+          res.warnings.length > 0 ? ` ${res.warnings[0]}` : ''
+        }${backdropSuffix}`;
+        setAutoFillBanner({ kind: 'warning', message: msg });
+        notifyWarning('Doğal stok indirme kısmen tamamlandı', msg);
       } else if (res.failedCount > 0) {
-        setAutoFillBanner({
-          kind: 'warning',
-          message:
-            res.warnings[0] ||
-            `${res.failedCount} stok sahnesi için uygun medya bulunamadı veya API anahtarı eksik.`,
-        });
+        const msg =
+          (res.warnings[0] ||
+            `${res.failedCount} stok sahnesi için uygun medya bulunamadı veya API anahtarı eksik.`) +
+          backdropSuffix;
+        setAutoFillBanner({ kind: 'warning', message: msg });
+        notifyWarning('Doğal stok medya bulunamadı', msg);
       } else {
+        const msg =
+          backdropParts.length > 0
+            ? `Doğal medya sahneleri hazır${backdropSuffix}`
+            : 'Tüm doğal video ve doğal resim sahneleri zaten hazır durumda.';
         setAutoFillBanner({
           kind: 'success',
-          message: 'Tüm doğal video ve doğal resim sahneleri zaten hazır durumda.',
+          message: msg,
         });
+        notifySuccess('Doğal stok medyalar hazır', msg);
       }
     } catch (err) {
-      setAutoFillBanner({
-        kind: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Otomatik doğal medya indirme sırasında bir hata oluştu.',
-      });
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Otomatik doğal medya indirme sırasında bir hata oluştu.';
+      setAutoFillBanner({ kind: 'error', message: msg });
+      notifyError('Doğal stok indirme hatası', msg);
     } finally {
       setIsAutoFilling(false);
     }
@@ -1069,33 +1135,29 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       }
 
       if (failedItems.length === 0) {
-        setMotionBanner({
-          kind: 'success',
-          message: `${completedCount} / ${totalMotion} animasyon sahnesi 1080p 30fps olarak hazırlandı ve canlı önizlemeye bağlandı${alreadyReadyCount > 0 ? ` (${alreadyReadyCount} hazır atlandı, ${renderedInRun} işlendi)` : ''}.`,
-        });
+        const msg = `${completedCount} / ${totalMotion} animasyon sahnesi 1080p 30fps olarak hazırlandı ve canlı önizlemeye bağlandı${alreadyReadyCount > 0 ? ` (${alreadyReadyCount} hazır atlandı, ${renderedInRun} işlendi)` : ''}.`;
+        setMotionBanner({ kind: 'success', message: msg });
+        notifySuccess('Animasyon render tamamlandı', msg);
       } else if (renderedInRun > 0 || alreadyReadyCount > 0) {
         const failedPreview = failedItems
           .slice(0, 3)
           .map((f) => f.label)
           .join(', ');
-        setMotionBanner({
-          kind: 'warning',
-          message: `${completedCount} / ${totalMotion} animasyon hazırlandı, ${failedItems.length} sahne hata verdi (${failedPreview}${failedItems.length > 3 ? '...' : ''}). Tekrar "Tüm Animasyonları Render Et" butonuna basarak yalnızca eksikleri yeniden deneyebilirsiniz.`,
-        });
+        const msg = `${completedCount} / ${totalMotion} animasyon hazırlandı, ${failedItems.length} sahne hata verdi (${failedPreview}${failedItems.length > 3 ? '...' : ''}). Tekrar "Tüm Animasyonları Render Et" butonuna basarak yalnızca eksikleri yeniden deneyebilirsiniz.`;
+        setMotionBanner({ kind: 'warning', message: msg });
+        notifyWarning('Animasyon render kısmen tamamlandı', `${completedCount}/${totalMotion} hazır, ${failedItems.length} hatalı.`);
       } else {
-        setMotionBanner({
-          kind: 'error',
-          message: `Animasyon render başarısız oldu (${failedItems[0]?.label}: ${failedItems[0]?.error || 'Bilinmeyen hata'}).`,
-        });
+        const msg = `Animasyon render başarısız oldu (${failedItems[0]?.label}: ${failedItems[0]?.error || 'Bilinmeyen hata'}).`;
+        setMotionBanner({ kind: 'error', message: msg });
+        notifyError('Animasyon render hatası', msg);
       }
     } catch (err) {
-      setMotionBanner({
-        kind: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Animasyonlar render edilirken bir hata oluştu.',
-      });
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Animasyonlar render edilirken bir hata oluştu.';
+      setMotionBanner({ kind: 'error', message: msg });
+      notifyError('Animasyon render hatası', msg);
     } finally {
       setIsRenderingAllMotion(false);
       setMotionRenderProgress(null);
@@ -1204,22 +1266,35 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
   };
 
-  // Faz 4B: Sync newly generated ai_image & ai_video media from AIStudioBot / disk
-  const handleSyncAiBotMedia = async () => {
-    if (isSyncingAiBot || scenes.length === 0) return;
+  // Faz 4B: Sync newly generated ai_image & ai_video media from AIStudioBot / disk (fully automatic)
+  const isSyncingAiBotRef = useRef(false);
+  const autoSyncedOnMountRef = useRef<string | null>(null);
+  const lastLiveSyncedCountRef = useRef<number>(0);
+
+  const handleSyncAiBotMedia = async (options?: {
+    silent?: boolean;
+    slugOverride?: string;
+  }): Promise<number> => {
+    const silent = Boolean(options?.silent);
+    if (isSyncingAiBotRef.current || scenes.length === 0) return 0;
+    isSyncingAiBotRef.current = true;
     setIsSyncingAiBot(true);
-    setAiSyncBanner(null);
+    if (!silent) {
+      setAiSyncBanner(null);
+    }
 
     try {
-      const slug = projectSlug || (await onEnsureProjectSlug());
+      const slug = options?.slugOverride || projectSlug || (await onEnsureProjectSlug());
       const res = await loadProjectTimeline(slug);
 
       if (!res.exists) {
-        setAiSyncBanner({
-          kind: 'warning',
-          message: `projects/${slug}/timeline.json henüz yok. Önce "timeline.json'ı Proje Klasörüne Kaydet" butonuna basıp AIStudioBot'u çalıştırın.`,
-        });
-        return;
+        if (!silent) {
+          setAiSyncBanner({
+            kind: 'warning',
+            message: `projects/${slug}/timeline.json henüz yok. Otopilot başlatıldığında otomatik oluşturulacaktır.`,
+          });
+        }
+        return 0;
       }
 
       const byId = new Map(
@@ -1233,10 +1308,36 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       onBatchUpdateScenes((prev) =>
         prev.map((sc) => {
           const match = byId.get(sc.id) || byOrder.get(sc.orderNumber);
-          if (!match || !match.existsOnDisk) return sc;
-          totalMatchedOnDisk += 1;
+          if (!match) return sc;
 
           const mt = resolveSceneMediaType(sc);
+          // Sync AIStudioBot-produced backdrop image for motion_graphic scenes (needsAiBackdrop -> imagePath)
+          if (mt === 'motion_graphic' && match.motionBackdropImagePath) {
+            const prevSpec = sc.motionSpec || { template: 'parallax_stage', data: {} };
+            const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+            const prevBackdrop = getMotionBackdropImagePath(prevSpec);
+            const changed =
+              prevBackdrop !== match.motionBackdropImagePath || prevData.needsAiBackdrop === true;
+            if (changed) {
+              newlyImportedCount += 1;
+            }
+            totalMatchedOnDisk += 1;
+            return {
+              ...sc,
+              motionSpec: {
+                ...prevSpec,
+                data: {
+                  ...prevData,
+                  imagePath: match.motionBackdropImagePath,
+                  needsAiBackdrop: false,
+                },
+              },
+            };
+          }
+
+          if (!match.existsOnDisk) return sc;
+          totalMatchedOnDisk += 1;
+
           if (mt === 'ai_video' || mt === 'stock_video') {
             const nextClips =
               match.videoClips && match.videoClips.length > 0
@@ -1273,33 +1374,48 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         })
       );
 
-      setMediaCacheBust(Date.now());
+      if (newlyImportedCount > 0 || !silent) {
+        setMediaCacheBust(Date.now());
+      }
+
+      const diskReadyLabel =
+        isAiVideoDisabled && res.readyAiVideoCount === 0
+          ? `${res.readyAiImageCount} YZ Resim`
+          : `${res.readyAiImageCount} YZ Resim, ${res.readyAiVideoCount} YZ Video`;
 
       if (newlyImportedCount > 0) {
         setAiSyncBanner({
           kind: 'success',
-          message: `AIStudioBot senkronizasyonu tamamlandı: ${newlyImportedCount} yeni medya sahnelere bağlandı ve 16:9 önizlemeye aktarıldı (Diskte hazır: ${res.readyAiImageCount} YZ Resim, ${res.readyAiVideoCount} YZ Video).`,
+          message: `Otomatik senkronize edildi: ${newlyImportedCount} yeni medya sahnelere bağlandı ve 16:9 önizlemeye aktarıldı (Diskte hazır: ${diskReadyLabel}).`,
         });
-      } else if (totalMatchedOnDisk > 0) {
+      } else if (!silent && totalMatchedOnDisk > 0) {
         setAiSyncBanner({
           kind: 'success',
-          message: `Tüm mevcut AIStudioBot medyaları güncel (Diskte hazır: ${res.readyAiImageCount} YZ Resim, ${res.readyAiVideoCount} YZ Video).`,
+          message: `Tüm mevcut AIStudioBot medyaları güncel (Diskte hazır: ${diskReadyLabel}).`,
         });
-      } else {
+      } else if (!silent) {
         setAiSyncBanner({
           kind: 'warning',
-          message: `projects/${slug}/media/ klasöründe yeni üretilmiş YZ resim veya YZ video dosyası bulunamadı.`,
+          message: isAiVideoDisabled
+            ? `projects/${slug}/media/ klasöründe yeni üretilmiş YZ resim dosyası bulunamadı.`
+            : `projects/${slug}/media/ klasöründe yeni üretilmiş YZ resim veya YZ video dosyası bulunamadı.`,
         });
       }
+
+      return newlyImportedCount;
     } catch (err) {
-      setAiSyncBanner({
-        kind: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'AIStudioBot medyaları senkronize edilirken hata oluştu.',
-      });
+      if (!silent) {
+        setAiSyncBanner({
+          kind: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'AIStudioBot medyaları senkronize edilirken hata oluştu.',
+        });
+      }
+      return 0;
     } finally {
+      isSyncingAiBotRef.current = false;
       setIsSyncingAiBot(false);
     }
   };
@@ -1350,21 +1466,44 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         try {
           const res = await fetchAiStudioBotStatus(slug);
           setAiBotJob(res.job);
+
+          // Otopilot calisirken yeni resim/video uretildikce canli ve sessiz senkronize et
+          const producedTotal =
+            (res.job.generatedImagesCount || 0) + (res.job.generatedVideosCount || 0);
+          if (
+            (res.job.status === 'running' || res.job.status === 'launching_chrome') &&
+            producedTotal > lastLiveSyncedCountRef.current
+          ) {
+            lastLiveSyncedCountRef.current = producedTotal;
+            void handleSyncAiBotMediaRef.current({ silent: true, slugOverride: slug });
+          }
+
           if (
             res.job.status === 'done' ||
             res.job.status === 'error' ||
             res.job.status === 'stopped'
           ) {
             stopAiBotPolling();
+            const finishSig = `${res.job.projectSlug}:${res.job.status}:${res.job.finishedAt || producedTotal}`;
             if (res.job.status === 'error' && res.job.error) {
               setAiBotError(res.job.error);
+              notifyError('AIStudioBot Otopilot hatası', res.job.error);
+            } else if (res.job.status === 'stopped') {
+              notifyWarning('AIStudioBot Otopilot durduruldu', 'İşlem kullanıcı tarafından durduruldu.');
+            } else if (res.job.status === 'done') {
+              notifySuccess(
+                'AIStudioBot Otopilot tamamlandı',
+                'Üretilen YZ görseller ve videolar zaman çizelgesine otomatik senkronize ediliyor.'
+              );
             }
-            if (res.job.status === 'done') {
-              const finishSig = `${res.job.projectSlug}:${res.job.finishedAt || 'done'}`;
-              if (lastAutoSyncedFinishRef.current !== finishSig) {
-                lastAutoSyncedFinishRef.current = finishSig;
-                void handleSyncAiBotMediaRef.current();
-              }
+
+            // Tamamlanma, kismi basariyla hata veya Durdur — HER durumda otomatik senkronize et!
+            if (lastAutoSyncedFinishRef.current !== finishSig) {
+              lastAutoSyncedFinishRef.current = finishSig;
+              void handleSyncAiBotMediaRef.current({
+                silent: res.job.status !== 'done' && producedTotal === 0,
+                slugOverride: res.job.projectSlug || slug,
+              });
             }
           }
         } catch {
@@ -1405,6 +1544,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     };
   }, [projectSlug, startAiBotPolling, stopAiBotPolling]);
 
+  // 02 Zaman Cizelgesi acildiginda veya proje yuklendiginde diskteki yeni AIStudioBot medyasini sessizce otomatik senkronize et
+  useEffect(() => {
+    if (!projectSlug || scenes.length === 0) return;
+    const mountSig = `${projectSlug}:${scenes.length}`;
+    if (autoSyncedOnMountRef.current === mountSig) return;
+    autoSyncedOnMountRef.current = mountSig;
+    void handleSyncAiBotMediaRef.current({ silent: true, slugOverride: projectSlug });
+  }, [projectSlug, scenes.length]);
+
   useEffect(() => {
     if (aiBotJob?.logs && aiBotJob.logs.length > 0) {
       aiBotLogEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1420,6 +1568,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
       setActiveAiBotSlug(slug);
+      lastLiveSyncedCountRef.current = 0;
+      // Yeniden baslatmadan once diskte halihazirda uretilmis yeni dosyalar varsa sessizce senkronize et
+      await handleSyncAiBotMedia({ silent: true, slugOverride: slug });
       const timelinePayload = buildCurrentTimelinePayload();
       const subtitlesSrt =
         burnSubtitles && activeSubtitleSegments.length > 0
@@ -1450,6 +1601,226 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
   };
 
+  // Modül 2A: ⭐ Kendi Arşivim Ön-Taraması (Eksik ai_video / ai_image sahnelerini doldur)
+  const [isFillingAiFromArchive, setIsFillingAiFromArchive] = useState(false);
+
+  const handleFillMissingAiFromArchive = async () => {
+    if (isFillingAiFromArchive || scenes.length === 0) return;
+    setIsFillingAiFromArchive(true);
+    setAiSyncBanner(null);
+
+    try {
+      const slug = projectSlug || (await onEnsureProjectSlug());
+      const res = await fillMissingAiScenesFromArchive(slug, scenes);
+
+      if (res.warning && res.filledCount === 0) {
+        setAiSyncBanner({ kind: 'warning', message: res.warning });
+        return;
+      }
+
+      const hasUpdates =
+        res.filledCount > 0 || (res.motionBackdropQueuedAiCount || 0) > 0;
+      if (hasUpdates) {
+        const bySceneId = new Map(res.results.map((r) => [r.sceneId, r]));
+        const byOrder = new Map(res.results.map((r) => [r.orderNumber, r]));
+
+        const nextScenes = scenes.map((sc) => {
+          const match = bySceneId.get(sc.id) || byOrder.get(sc.orderNumber);
+          if (!match) return sc;
+          if (match.mediaType === 'motion_graphic') {
+            if (!match.motionBackdropImagePath && !match.motionNeedsAiBackdrop) return sc;
+            const prevSpec = sc.motionSpec || { template: 'parallax_stage', data: {} };
+            const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+            return {
+              ...sc,
+              motionSpec: {
+                ...prevSpec,
+                data: {
+                  ...prevData,
+                  ...(match.motionBackdropImagePath
+                    ? { imagePath: match.motionBackdropImagePath, needsAiBackdrop: false }
+                    : { needsAiBackdrop: true }),
+                },
+              },
+            };
+          }
+          if (!match.ok) return sc;
+          if (match.mediaType === 'ai_video') {
+            return {
+              ...sc,
+              filename: match.filename || sc.filename,
+              videoClips: match.videoClips || sc.videoClips,
+              status: 'ready' as const,
+            };
+          }
+          return {
+            ...sc,
+            filename: match.filename || sc.filename,
+            status: 'ready' as const,
+          };
+        });
+
+        onBatchUpdateScenes(() => nextScenes);
+        setMediaCacheBust(Date.now());
+
+        // timeline.json'ı proje klasörüne de güncel kaydet ki AIStudioBot bu sahneleri otomatik atlasın/kuyruğa alsın
+        try {
+          const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+          const subtitlesSrt =
+            burnSubtitles && activeSubtitleSegments.length > 0
+              ? segmentsToSrt(activeSubtitleSegments)
+              : null;
+          const chaptersAss =
+            burnChapterTitles && chapterTitles.length > 0
+              ? generateChaptersAss(chapterTitles, chapterTitleStyle)
+              : null;
+          await saveProjectTimeline(slug, {
+            timeline: timelinePayload,
+            subtitlesSrt,
+            chaptersAss,
+          });
+        } catch {
+          // timeline save failure should not block UI update
+        }
+
+        const aiQueueNote =
+          (res.motionBackdropQueuedAiCount || 0) > 0
+            ? ` · ${res.motionBackdropQueuedAiCount} animasyon AI Studio arka plan kuyruğuna alındı`
+            : '';
+        const msg = `⭐ Kendi Arşivim ön-taraması: ${res.filledCount} eksik sahne yerel arşivden dolduruldu${aiQueueNote} (kalan eşleşmeyen: ${res.unmatchedCount}).`;
+        setAiSyncBanner({ kind: 'success', message: msg });
+        notifySuccess('Arşiv taraması tamamlandı', msg);
+      } else {
+        setAiSyncBanner({
+          kind: 'warning',
+          message: `⭐ Kendi Arşivim (${res.libraryItemCount} dosya) tarandı; eksik YZ sahneleri için sıkı eşleşme (2+ anlamlı terim) bulunamadı.`,
+        });
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Kendi Arşivim YZ sahne ön-taraması başarısız oldu.';
+      setAiSyncBanner({ kind: 'error', message: msg });
+      notifyError('Arşiv ön-tarama hatası', msg);
+    } finally {
+      setIsFillingAiFromArchive(false);
+    }
+  };
+
+  // Modül 2B: 👁️ YZ Görsel Editörü — Doğal Medya Kalite & Uyum Denetçisi
+  const [isRunningVisionAudit, setIsRunningVisionAudit] = useState(false);
+  const [visionAuditOpen, setVisionAuditOpen] = useState(false);
+  const [visionAuditReport, setVisionAuditReport] = useState<VisionAuditResponse | null>(null);
+  const [visionAuditError, setVisionAuditError] = useState<string | null>(null);
+  const [visionFilterMode, setVisionFilterMode] = useState<'flagged' | 'all'>('flagged');
+  const [stockPickerQueryOverride, setStockPickerQueryOverride] = useState<Record<string, string>>(
+    {}
+  );
+
+  const readyNaturalScenesCount = useMemo(
+    () =>
+      scenes.filter((sc) => {
+        const mt = resolveSceneMediaType(sc);
+        if (mt === 'stock_video') {
+          return Boolean(
+            (sc.videoClips && sc.videoClips.some((c) => c.path && c.path.startsWith('media/'))) ||
+              (sc.filename && sc.filename.startsWith('media/'))
+          );
+        }
+        if (mt === 'stock_image') {
+          return Boolean(sc.filename && sc.filename.startsWith('media/') && sc.status === 'ready');
+        }
+        return false;
+      }).length,
+    [scenes]
+  );
+
+  const handleRunVisionAuditNatural = async () => {
+    if (isRunningVisionAudit || scenes.length === 0) return;
+    setVisionAuditOpen(true);
+    setIsRunningVisionAudit(true);
+    setVisionAuditError(null);
+    try {
+      const slug = projectSlug || (await onEnsureProjectSlug());
+      const res = await runVisionAuditNatural(slug, scenes, editorSettings);
+      setVisionAuditReport(res);
+      setVisionFilterMode(res.flaggedCount > 0 ? 'flagged' : 'all');
+      if (res.auditedCount === 0) {
+        notifyWarning(
+          'Denetlenecek doğal medya yok',
+          'Önce Doğal Video veya Doğal Resim sahnelerini indirin.'
+        );
+      } else if (res.flaggedCount > 0) {
+        notifyWarning(
+          '👁️ YZ Görsel Editörü tamamlandı',
+          `${res.auditedCount} doğal sahne denetlendi, ${res.flaggedCount} sahne 6 puanın altında.`
+        );
+      } else {
+        notifySuccess(
+          '👁️ YZ Görsel Editörü tamamlandı',
+          `${res.auditedCount} doğal sahnenin tamamı 6+ puan aldı.`
+        );
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'YZ Görsel Editörü denetimi başarısız oldu.';
+      setVisionAuditError(msg);
+      notifyError('YZ Görsel Editörü hatası', msg);
+    } finally {
+      setIsRunningVisionAudit(false);
+    }
+  };
+
+  const handleVisionReSearchScene = (item: VisionAuditItem) => {
+    const sceneIdx = scenes.findIndex(
+      (s) => s.id === item.sceneId || s.orderNumber === item.orderNumber
+    );
+    if (sceneIdx < 0) return;
+    const sc = scenes[sceneIdx];
+    if (item.betterQuery.trim()) {
+      setStockPickerQueryOverride((prev) => ({ ...prev, [sc.id]: item.betterQuery.trim() }));
+    }
+    setOpenStockPickerSceneId(sc.id);
+    setVisionAuditOpen(false);
+    window.setTimeout(() => {
+      document
+        .getElementById(`timeline-scene-card-${sc.id}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 80);
+  };
+
+  const handleVisionConvertScene = (
+    item: VisionAuditItem,
+    nextType: 'ai_image' | 'motion_graphic'
+  ) => {
+    const sceneIdx = scenes.findIndex(
+      (s) => s.id === item.sceneId || s.orderNumber === item.orderNumber
+    );
+    if (sceneIdx < 0) return;
+    onChangeSceneMediaType(sceneIdx, nextType);
+    onUpdateScene(sceneIdx, {
+      status: 'pending',
+      filename: '',
+      videoClips: [],
+    });
+    setVisionAuditReport((prev) =>
+      prev
+        ? {
+            ...prev,
+            items: prev.items.filter((x) => x.sceneId !== item.sceneId),
+            flaggedCount: Math.max(0, prev.flaggedCount - (item.score < 6 ? 1 : 0)),
+          }
+        : prev
+    );
+    setAiSyncBanner({
+      kind: 'success',
+      message: `Sahne #${item.orderNumber} (${item.title}) → ${
+        nextType === 'ai_image' ? 'YZ Resim' : 'Animasyon'
+      } tipine çevrildi.`,
+    });
+  };
+
   const handleStopAiBotAutopilot = async () => {
     const slug = activeAiBotSlug || projectSlug;
     if (!slug || isStoppingAiBot) return;
@@ -1458,6 +1829,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const res = await stopProjectAiStudioBot(slug);
       setAiBotJob(res.job);
       stopAiBotPolling();
+      // Kismi basariyla durdurulduysa o ana kadar uretilmis medyalari aninda otomatik senkronize et
+      void handleSyncAiBotMedia({ silent: false, slugOverride: slug });
     } catch (err) {
       setAiBotError(
         err instanceof Error ? err.message : 'AIStudioBot durdurulamadı.'
@@ -1667,6 +2040,18 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 {projectSlug ? `projects/${projectSlug}` : '(Otomatik oluşturulacak)'}
               </span>
             </div>
+            {(activeLlmLabel || alignmentModelUsed) && (
+              <div className="flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1.5 text-xs">
+                <span className="text-[#64748B]">Plan:</span>
+                <span
+                  className={`font-mono font-medium ${
+                    (activeLlmLabel || '').includes('Colab') ? 'text-sky-300' : 'text-[#CBD5E1]'
+                  }`}
+                >
+                  {activeLlmLabel || alignmentModelUsed}
+                </span>
+              </div>
+            )}
             {!projectSlug && (
               <button
                 type="button"
@@ -1686,7 +2071,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               title={
                 stockScenesStats.totalStock === 0
                   ? 'Zaman çizelgesinde Doğal Video veya Doğal Resim tipinde sahne yok'
-                  : 'Eksik tüm Doğal Video ve Doğal Resim sahnelerini Pexels/Pixabay/Wikimedia üzerinden otomatik indir'
+                  : 'Eksik tüm Doğal Video ve Doğal Resim sahnelerini öncelik sırasıyla (Kendi Arşivim → Pexels API-siz → Pixabay → Wikimedia) otomatik indir'
               }
               className="flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
             >
@@ -1761,27 +2146,48 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
             <button
               type="button"
-              disabled={isSyncingAiBot || scenes.length === 0}
-              onClick={() => void handleSyncAiBotMedia()}
-              title="AIStudioBot tarafından üretilen yeni YZ Resim (media/images) ve YZ Video (media/ai_video) dosyalarını diskten okuyup sahnelere bağla"
-              className="flex items-center gap-1.5 rounded-md border border-cyan-400/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-100 transition-colors hover:bg-cyan-500/25 disabled:opacity-45"
+              disabled={isRunningVisionAudit || readyNaturalScenesCount === 0}
+              onClick={() => void handleRunVisionAuditNatural()}
+              title={
+                readyNaturalScenesCount === 0
+                  ? 'Denetlenecek hazır Doğal Video veya Doğal Resim sahnesi yok'
+                  : 'İndirilen Doğal Video ve Doğal Resim karelerini Vision LLM ile dönemsel/konusal uyum açısından 1-10 puanla denetle'
+              }
+              className="flex items-center gap-1.5 rounded-md border border-fuchsia-400/45 bg-fuchsia-500/15 px-3 py-1.5 text-xs font-semibold text-fuchsia-100 transition-colors hover:bg-fuchsia-500/25 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {isSyncingAiBot ? (
+              {isRunningVisionAudit ? (
                 <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
-                  <span>Senkronize Ediliyor...</span>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-fuchsia-300" />
+                  <span>Görseller Denetleniyor...</span>
                 </>
               ) : (
                 <>
-                  <Bot className="h-3.5 w-3.5 text-cyan-300" />
+                  <Eye className="h-3.5 w-3.5 text-fuchsia-300" />
                   <span>
-                    AIStudioBot Medyalarını Senkronize Et
-                    {missingAiImagesCount + missingAiVideosCount > 0
-                      ? ` (${missingAiImagesCount + missingAiVideosCount})`
-                      : ''}
+                    👁️ YZ Görsel Editörü
+                    {visionAuditReport && visionAuditReport.flaggedCount > 0
+                      ? ` (${visionAuditReport.flaggedCount} uyarı)`
+                      : readyNaturalScenesCount > 0
+                        ? ` (${readyNaturalScenesCount})`
+                        : ''}
                   </span>
                 </>
               )}
+            </button>
+
+            <button
+              type="button"
+              disabled={isSyncingAiBot || scenes.length === 0}
+              onClick={() => void handleSyncAiBotMedia({ silent: false })}
+              title="Medyalar otomatik senkronize edilir — isteğe bağlı manuel yenileme için tıklayın"
+              className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1.5 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-cyan-400/35 hover:text-cyan-200 disabled:opacity-45"
+            >
+              {isSyncingAiBot ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+              ) : (
+                <RefreshCw className="h-3 w-3 text-cyan-300/80" />
+              )}
+              <span>{isSyncingAiBot ? 'Senkronize...' : 'Oto-Senkron'}</span>
             </button>
 
             <button
@@ -2081,11 +2487,16 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   Eksik:{' '}
                   <span className="font-mono font-semibold text-[#FDE68A]">
                     {missingAiImagesCount} Resim
-                  </span>{' '}
-                  ·{' '}
-                  <span className="font-mono font-semibold text-violet-300">
-                    {missingAiVideosCount} Video
                   </span>
+                  {!isAiVideoDisabled && (
+                    <>
+                      {' '}
+                      ·{' '}
+                      <span className="font-mono font-semibold text-violet-300">
+                        {missingAiVideosCount} Video
+                      </span>
+                    </>
+                  )}
                 </span>
                 {aiBotJob && aiBotJob.status !== 'idle' && (
                   <span
@@ -2131,20 +2542,22 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   </select>
                 </label>
 
-                <label className="flex items-center gap-1 text-[#94A3B8]">
-                  <span>Video:</span>
-                  <select
-                    disabled={isAiBotActive}
-                    value={aiBotVideoModel}
-                    onChange={(e) =>
-                      setAiBotVideoModel(e.target.value === 'veo' ? 'veo' : 'omni')
-                    }
-                    className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
-                  >
-                    <option value="omni">Omni Flash 1.2</option>
-                    <option value="veo">Veo 3.1 Lite</option>
-                  </select>
-                </label>
+                {!isAiVideoDisabled && (
+                  <label className="flex items-center gap-1 text-[#94A3B8]">
+                    <span>Video:</span>
+                    <select
+                      disabled={isAiBotActive}
+                      value={aiBotVideoModel}
+                      onChange={(e) =>
+                        setAiBotVideoModel(e.target.value === 'veo' ? 'veo' : 'omni')
+                      }
+                      className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
+                    >
+                      <option value="omni">Omni Flash 1.2</option>
+                      <option value="veo">Veo 3.1 Lite</option>
+                    </select>
+                  </label>
+                )}
 
                 <label className="flex cursor-pointer items-center gap-1.5 rounded border border-white/[0.08] bg-[#131924]/80 px-2 py-0.5 text-[11px] text-[#CBD5E1]">
                   <input
@@ -2159,32 +2572,36 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               </div>
             </div>
 
-            {/* 3 One-Click Action Buttons + Stop Button */}
+            {/* One-Click Action Buttons + Stop Button (hides Flow controls when YZ Video = 0%) */}
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={isAiBotActive || scenes.length === 0}
-                onClick={() => void handleStartAiBotAutopilot('images')}
-                className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
-                <span>🖼️ YZ Resimleri Üret</span>
-              </button>
+              {!isAiVideoDisabled && (
+                <button
+                  type="button"
+                  disabled={isAiBotActive || scenes.length === 0}
+                  onClick={() => void handleStartAiBotAutopilot('images')}
+                  className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
+                  <span>🖼️ YZ Resimleri Üret</span>
+                </button>
+              )}
+
+              {!isAiVideoDisabled && (
+                <button
+                  type="button"
+                  disabled={isAiBotActive || scenes.length === 0}
+                  onClick={() => void handleStartAiBotAutopilot('videos')}
+                  className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Film className="h-3.5 w-3.5 text-violet-300" />
+                  <span>🎬 Flow Videoları Üret</span>
+                </button>
+              )}
 
               <button
                 type="button"
                 disabled={isAiBotActive || scenes.length === 0}
-                onClick={() => void handleStartAiBotAutopilot('videos')}
-                className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Film className="h-3.5 w-3.5 text-violet-300" />
-                <span>🎬 Flow Videoları Üret</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isAiBotActive || scenes.length === 0}
-                onClick={() => void handleStartAiBotAutopilot('all')}
+                onClick={() => void handleStartAiBotAutopilot(isAiVideoDisabled ? 'images' : 'all')}
                 className="flex items-center gap-1.5 rounded-md bg-cyan-500 px-3.5 py-1.5 text-xs font-bold text-[#071019] shadow-sm shadow-cyan-500/20 transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isAiBotActive ? (
@@ -2192,7 +2609,44 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 ) : (
                   <Rocket className="h-3.5 w-3.5" />
                 )}
-                <span>🚀 Hepsini Otomatik Üret (Resim + Video)</span>
+                <span>
+                  {isAiVideoDisabled
+                    ? '🚀 YZ Resimleri Otomatik Üret'
+                    : '🚀 Hepsini Otomatik Üret (Resim + Video)'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  isFillingAiFromArchive ||
+                  isAiBotActive ||
+                  missingAiImagesCount + missingAiVideosCount === 0
+                }
+                onClick={() => void handleFillMissingAiFromArchive()}
+                title={
+                  isAiVideoDisabled
+                    ? 'Eksik YZ Resim sahneleri için önce yalnızca ⭐ Kendi Arşivim içinde sıkı eşleşme (2+ anlamlı terim) taraması yapar'
+                    : 'Eksik YZ Video ve YZ Resim sahneleri için önce yalnızca ⭐ Kendi Arşivim içinde sıkı eşleşme (2+ anlamlı terim) taraması yapar'
+                }
+                className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {isFillingAiFromArchive ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-300" />
+                    <span>Arşiv Taranıyor...</span>
+                  </>
+                ) : (
+                  <>
+                    <FolderSearch className="h-3.5 w-3.5 text-amber-300" />
+                    <span>
+                      🔍 Arşivden Eksik YZ Sahnelerini Doldur
+                      {missingAiImagesCount + missingAiVideosCount > 0
+                        ? ` (${missingAiImagesCount + missingAiVideosCount})`
+                        : ''}
+                    </span>
+                  </>
+                )}
               </button>
 
               {isAiBotActive && (
@@ -2235,9 +2689,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     <span>
                       Resim: <strong className="text-[#FDE68A]">{aiBotJob.generatedImagesCount}</strong>
                     </span>
-                    <span>
-                      Video: <strong className="text-violet-300">{aiBotJob.generatedVideosCount}</strong>
-                    </span>
+                    {!isAiVideoDisabled && (
+                      <span>
+                        Video: <strong className="text-violet-300">{aiBotJob.generatedVideosCount}</strong>
+                      </span>
+                    )}
                     <span>
                       Chrome:{' '}
                       <strong className="text-cyan-300">
@@ -2278,7 +2734,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
               <Terminal className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
               <span className="text-[#CBD5E1]">
-                Eksik YZ medya ({missingAiImagesCount} Resim, {missingAiVideosCount} Video) için{' '}
+                {isAiVideoDisabled
+                  ? `Eksik YZ resim (${missingAiImagesCount} Resim) için `
+                  : `Eksik YZ medya (${missingAiImagesCount} Resim, ${missingAiVideosCount} Video) için `}
                 <span className="font-mono text-cyan-200">AIStudioBot</span> komutu:
               </span>
               <code className="max-w-full truncate rounded border border-white/[0.08] bg-[#131924] px-2 py-0.5 font-mono text-[11px] text-[#FDE68A]">
@@ -2312,8 +2770,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
               <span>
                 {studioFlow.preferLocalLibrary !== false
-                  ? 'Önce ⭐ Kendi Arşivim, ardından Pexels, Pixabay ve Wikimedia Commons üzerinden yatay HD adaylar eşleştiriliyor...'
-                  : 'Pexels, Pixabay ve Wikimedia Commons üzerinden yatay HD adaylar aranıp proje klasörüne indiriliyor...'}
+                  ? 'Öncelik sırası: 1. ⭐ Kendi Arşivim → 2. Pexels (Browser · API-siz) → 3. Pixabay → 4. Wikimedia Commons üzerinden yatay HD adaylar eşleştiriliyor...'
+                  : 'Pexels (Browser · API-siz) → Pixabay → Wikimedia Commons üzerinden yatay HD adaylar aranıp proje klasörüne indiriliyor...'}
               </span>
             </div>
             <div className="h-1 w-full overflow-hidden rounded-full bg-[#0B0F17]">
@@ -2440,7 +2898,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         )}
 
         {/* Row 2: Editorial Validation Summary Bar */}
-        <EditorialSummaryBar report={editorialReport} compact />
+        <EditorialSummaryBar
+          report={editorialReport}
+          compact
+          hideZeroAiVideo={isAiVideoDisabled}
+        />
 
         {/* Row 3: Zoom Speed Slider + Timeline Stats + Transcript + Export */}
         <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
@@ -3105,6 +3567,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             return (
               <div
                 key={scene.id}
+                id={`timeline-scene-card-${scene.id}`}
                 onClick={() => seekTo(scene.startSec)}
                 className={`group px-4 py-3.5 transition-colors sm:px-5 ${
                   isActive ? 'bg-[#1A2230]/80' : 'hover:bg-white/[0.02]'
@@ -3304,30 +3767,75 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       </button>
                     )}
 
-                    {/* Motion Graphic Editor & Render Drawer Toggle */}
-                    {isMotionScene && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpenStockPickerSceneId(null);
-                          setOpenMotionEditorSceneId((prev) =>
-                            prev === scene.id ? null : scene.id
-                          );
-                        }}
-                        className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                          isMotionEditorOpen
-                            ? 'border-violet-400/70 bg-violet-500/20 text-violet-100'
-                            : 'border-violet-400/30 bg-[#0B0F17] text-violet-200 hover:border-violet-400/60 hover:text-white'
-                        }`}
-                      >
-                        {renderingMotionSceneId === scene.id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-300" />
-                        ) : (
-                          <Wand2 className="h-3.5 w-3.5 text-violet-400" />
-                        )}
-                        <span>Animasyonu Düzenle / Render Et</span>
-                      </button>
-                    )}
+                    {/* Motion Graphic Quick Backdrop Badge + Editor & Render Drawer Toggle */}
+                    {isMotionScene && (() => {
+                      const backdropImg = getMotionBackdropImagePath(scene.motionSpec);
+                      const queuedAi = scene.motionSpec?.data?.needsAiBackdrop === true && !backdropImg;
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const prevSpec = scene.motionSpec || { template: 'parallax_stage', data: {} };
+                              const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+                              onUpdateScene(idx, {
+                                motionSpec: {
+                                  ...prevSpec,
+                                  data: {
+                                    ...prevData,
+                                    needsAiBackdrop: !queuedAi,
+                                  },
+                                },
+                              });
+                            }}
+                            title={
+                              backdropImg
+                                ? `Animasyon görseli hazır (${backdropImg}). AI Studio kuyruğunu değiştirmek için tıklayın.`
+                                : queuedAi
+                                  ? 'AI Studio (Nano Banana 2.1) arka plan kuyruğunda — çıkarmak için tıklayın'
+                                  : 'Bu animasyon sahnesinin arka plan görselini AI Studio kuyruğuna ekle'
+                            }
+                            className={`flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                              backdropImg
+                                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                                : queuedAi
+                                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
+                                  : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:border-amber-400/40 hover:text-[#FDE68A]'
+                            }`}
+                          >
+                            <span>
+                              {backdropImg
+                                ? '🖼️ Görsel Hazır'
+                                : queuedAi
+                                  ? '✨ AI Arka Plan Kuyrukta'
+                                  : '🖼️ Animasyon Görseli'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenStockPickerSceneId(null);
+                              setOpenMotionEditorSceneId((prev) =>
+                                prev === scene.id ? null : scene.id
+                              );
+                            }}
+                            className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                              isMotionEditorOpen
+                                ? 'border-violet-400/70 bg-violet-500/20 text-violet-100'
+                                : 'border-violet-400/30 bg-[#0B0F17] text-violet-200 hover:border-violet-400/60 hover:text-white'
+                            }`}
+                          >
+                            {renderingMotionSceneId === scene.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-300" />
+                            ) : (
+                              <Wand2 className="h-3.5 w-3.5 text-violet-400" />
+                            )}
+                            <span>Animasyonu Düzenle / Render Et</span>
+                          </button>
+                        </div>
+                      );
+                    })()}
 
                     {/* Editable Duration Control (Adjacent-Only) */}
                     {isLast ? (
@@ -3404,6 +3912,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     mediaKind={mediaType === 'stock_video' ? 'video' : 'image'}
                     projectSlug={projectSlug}
                     studioFlow={studioFlow}
+                    initialQueryOverride={stockPickerQueryOverride[scene.id]}
                     onEnsureProjectSlug={() => onEnsureProjectSlug()}
                     onSelectDownloaded={(downloaded, candidate, mode) =>
                       handleStockCandidateSelected(idx, scene, downloaded, candidate, mode)
@@ -3417,6 +3926,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   <MotionEditorDrawer
                     scene={scene}
                     projectSlug={projectSlug}
+                    studioFlow={studioFlow}
+                    settings={editorSettings}
                     isRendering={isRenderingAllMotion || renderingMotionSceneId === scene.id}
                     onEnsureProjectSlug={() => onEnsureProjectSlug()}
                     onSaveSpec={(nextSpec) => onUpdateScene(idx, { motionSpec: nextSpec })}
@@ -3431,6 +3942,257 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           })}
         </div>
       </section>
+
+      {/* Modül 2B: 👁️ YZ Görsel Editörü — Doğal Medya Kalite & Tarihsel Uyum Modal/Drawer */}
+      {visionAuditOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-end bg-black/70 backdrop-blur-xs">
+          <div className="flex h-full w-full max-w-2xl flex-col border-l border-white/[0.1] bg-[#0B0F17] shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-[#111726] px-5 py-4">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <Eye className="h-4 w-4 text-fuchsia-300" />
+                  <h2 className="text-sm font-semibold text-[#F1F5F9]">
+                    👁️ YZ Görsel Editörü — Doğal Medya Kalite &amp; Uyum Denetçisi
+                  </h2>
+                </div>
+                {visionAuditReport && (
+                  <p className="text-[11px] text-[#94A3B8]">
+                    {visionAuditReport.auditedCount} sahne denetlendi ·{' '}
+                    <span
+                      className={
+                        visionAuditReport.flaggedCount > 0
+                          ? 'font-semibold text-rose-300'
+                          : 'font-semibold text-emerald-300'
+                      }
+                    >
+                      {visionAuditReport.flaggedCount} sorunlu (&lt;6 puan)
+                    </span>{' '}
+                    · Model:{' '}
+                    <span className="font-mono text-[#CBD5E1]">
+                      {visionAuditReport.modelUsed || 'Vision LLM'}
+                    </span>
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isRunningVisionAudit || readyNaturalScenesCount === 0}
+                  onClick={() => void handleRunVisionAuditNatural()}
+                  className="flex items-center gap-1 rounded-md border border-fuchsia-400/40 bg-fuchsia-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/25 disabled:opacity-45"
+                >
+                  {isRunningVisionAudit ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>Yeniden Denetle</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisionAuditOpen(false)}
+                  aria-label="YZ Görsel Editörünü kapat"
+                  className="rounded-md p-1.5 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {visionAuditReport && visionAuditReport.items.length > 0 && (
+              <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-5 py-2.5 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setVisionFilterMode('flagged')}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      visionFilterMode === 'flagged'
+                        ? 'border border-rose-400/40 bg-rose-500/25 text-rose-100'
+                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    Sorunlu (&lt;6 puan: {visionAuditReport.items.filter((i) => i.score < 6).length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisionFilterMode('all')}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      visionFilterMode === 'all'
+                        ? 'border border-fuchsia-400/40 bg-fuchsia-500/25 text-fuchsia-100'
+                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    Tümü ({visionAuditReport.items.length})
+                  </button>
+                </div>
+                <span className="text-[11px] text-[#64748B]">
+                  6&apos;lı Vision paketleriyle puanlanır
+                </span>
+              </div>
+            )}
+
+            <div className="flex-1 space-y-3 overflow-y-auto p-5">
+              {isRunningVisionAudit && (
+                <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-fuchsia-400/25 bg-fuchsia-950/15 py-12 text-center">
+                  <Loader2 className="h-7 w-7 animate-spin text-fuchsia-300" />
+                  <p className="text-sm font-medium text-[#F1F5F9]">
+                    Doğal video/fotoğraf kareleri çıkarılıp Vision LLM ile denetleniyor...
+                  </p>
+                  <p className="text-xs text-[#94A3B8]">
+                    Her doğal videonun orta karesi (512px JPEG) 6&apos;lı paketler halinde tarihsel
+                    uyum açısından incelenir.
+                  </p>
+                </div>
+              )}
+
+              {visionAuditError && !isRunningVisionAudit && (
+                <div className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-950/25 p-3 text-xs text-rose-200">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <span>{visionAuditError}</span>
+                </div>
+              )}
+
+              {!isRunningVisionAudit &&
+                visionAuditReport &&
+                visionAuditReport.items.length === 0 && (
+                  <div className="rounded-lg border border-emerald-400/25 bg-emerald-950/15 p-6 text-center text-xs text-emerald-200">
+                    Denetlenecek hazır Doğal Video veya Doğal Resim sahnesi bulunamadı.
+                  </div>
+                )}
+
+              {!isRunningVisionAudit &&
+                visionAuditReport &&
+                visionAuditReport.items.length > 0 && (() => {
+                  const displayed =
+                    visionFilterMode === 'flagged'
+                      ? visionAuditReport.items.filter((i) => i.score < 6)
+                      : visionAuditReport.items;
+                  if (displayed.length === 0) {
+                    return (
+                      <div className="rounded-lg border border-emerald-400/30 bg-emerald-950/20 p-6 text-center text-xs text-emerald-200">
+                        ✅ 6 puanın altında sorunlu doğal sahne yok! Tüm görseller döneme ve
+                        anlatıma uyumlu görünüyor.
+                      </div>
+                    );
+                  }
+                  return displayed.map((item) => {
+                    const isLow = item.score < 6;
+                    const scoreClass =
+                      item.score >= 8
+                        ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                        : item.score >= 6
+                          ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
+                          : 'border-rose-400/50 bg-rose-500/25 text-rose-100';
+                    const previewSrc =
+                      mediaCacheBust > 0
+                        ? `${item.previewUrl}?v=${mediaCacheBust}`
+                        : item.previewUrl;
+
+                    return (
+                      <div
+                        key={`va-${item.sceneId}-${item.orderNumber}`}
+                        className={`rounded-lg border p-3.5 ${
+                          isLow
+                            ? 'border-rose-500/40 bg-rose-950/15'
+                            : 'border-white/[0.08] bg-[#131924]'
+                        }`}
+                      >
+                        <div className="flex flex-col gap-3 sm:flex-row">
+                          <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded border border-white/[0.08] bg-black sm:w-44">
+                            {item.mediaType === 'stock_video' ? (
+                              <video
+                                src={previewSrc}
+                                muted
+                                playsInline
+                                preload="metadata"
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <img
+                                src={previewSrc}
+                                alt={item.title}
+                                className="h-full w-full object-cover"
+                              />
+                            )}
+                            <span
+                              className={`absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 font-mono text-[11px] font-bold ${scoreClass}`}
+                            >
+                              {item.score}/10
+                            </span>
+                          </div>
+
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="truncate text-xs font-semibold text-[#F1F5F9]">
+                                #{item.orderNumber} · {item.title}
+                              </p>
+                              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-[#94A3B8]">
+                                {item.mediaType === 'stock_video' ? 'Doğal Video' : 'Doğal Resim'} ·{' '}
+                                {item.era}
+                              </span>
+                            </div>
+
+                            <p
+                              className={`text-xs leading-relaxed ${
+                                isLow ? 'text-rose-200' : 'text-[#CBD5E1]'
+                              }`}
+                            >
+                              {item.reason}
+                            </p>
+
+                            {item.betterQuery && (
+                              <p className="text-[11px] text-[#94A3B8]">
+                                Önerilen sorgu:{' '}
+                                <span className="font-mono text-cyan-200">{item.betterQuery}</span>
+                              </p>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handleVisionReSearchScene(item)}
+                                className={`flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                  isLow
+                                    ? 'border border-cyan-400/50 bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/30'
+                                    : 'border border-white/[0.1] bg-white/[0.04] text-[#CBD5E1] hover:bg-white/[0.08]'
+                                }`}
+                              >
+                                <FolderSearch className="h-3 w-3" />
+                                <span>Arşiv/Pexels&apos;te Yeniden Ara</span>
+                              </button>
+
+                              {isLow && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleVisionConvertScene(item, 'ai_image')}
+                                    className="flex items-center gap-1 rounded border border-[#D99B26]/50 bg-[#D99B26]/15 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25"
+                                  >
+                                    <ImageIcon className="h-3 w-3" />
+                                    <span>YZ Resim&apos;e Çevir</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleVisionConvertScene(item, 'motion_graphic')}
+                                    className="flex items-center gap-1 rounded border border-violet-400/50 bg-violet-500/15 px-2.5 py-1 text-[11px] font-semibold text-violet-100 transition-colors hover:bg-violet-500/25"
+                                  >
+                                    <Wand2 className="h-3 w-3" />
+                                    <span>Animasyon&apos;a Çevir</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  });
+                })()}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

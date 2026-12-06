@@ -12,21 +12,35 @@ import {
   ShieldCheck,
   Star,
   RefreshCw,
+  Server,
+  Loader2,
+  Bell,
 } from 'lucide-react';
 import {
   ALL_SCENE_MEDIA_TYPES,
   DEFAULT_STUDIO_FLOW_SETTINGS,
   DeepgramModel,
   EditorSettings,
+  LlmProviderMode,
   SceneMediaRatios,
   SceneMediaType,
   StudioAutomationMode,
   StudioFlowSettings,
 } from '../types/editor';
 import {
+  CustomLlmTestResponse,
   fetchLocalLibraryStatus,
   LocalLibraryStatusResponse,
+  testCustomLlmConnection,
 } from '../services/editorApi';
+import {
+  getDesktopNotificationPermission,
+  isDesktopNotificationsEnabled,
+  isSoundNotificationsEnabled,
+  playSuccessChime,
+  setDesktopNotificationsEnabled,
+  setSoundNotificationsEnabled,
+} from '../utils/soundNotifier';
 
 interface SettingsModalProps {
   open: boolean;
@@ -97,6 +111,53 @@ const MEDIA_RATIO_FIELDS: Array<{
   },
 ];
 
+const MEDIA_RATIO_PRESETS: Array<{
+  id: 'no_ai_video' | 'full_hybrid';
+  label: string;
+  summary: string;
+  ratios: SceneMediaRatios;
+}> = [
+  {
+    id: 'no_ai_video',
+    label: '🎬 Resim + Animasyon + Stok (YZ Videosuz · Önerilen)',
+    summary: 'Animasyon %45 · YZ Resim %30 · Doğal Video %15 · Doğal Resim %10 · YZ Video %0',
+    ratios: {
+      motion_graphic: 45,
+      ai_video: 0,
+      stock_video: 15,
+      ai_image: 30,
+      stock_image: 10,
+    },
+  },
+  {
+    id: 'full_hybrid',
+    label: '🎥 Tam Hibrit (Flow Video Dahil)',
+    summary: 'Animasyon %35 · YZ Video %20 · Doğal Video %20 · YZ Resim %15 · Doğal Resim %10',
+    ratios: {
+      motion_graphic: 35,
+      ai_video: 20,
+      stock_video: 20,
+      ai_image: 15,
+      stock_image: 10,
+    },
+  },
+];
+
+const CUSTOM_HTML_RATIO_OPTIONS: ReadonlyArray<{
+  value: number;
+  label: string;
+  note: string;
+}> = [
+  { value: 0, label: '%0', note: 'Sadece Yerleşik 8 Şablon' },
+  { value: 20, label: '%20', note: 'Dengeli · Önerilen' },
+  { value: 40, label: '%40', note: 'Zengin' },
+  { value: 70, label: '%70', note: 'AI-Ağırlıklı' },
+];
+
+function isSameRatios(a: SceneMediaRatios, b: SceneMediaRatios): boolean {
+  return ALL_SCENE_MEDIA_TYPES.every((k) => (Number(a[k]) || 0) === (Number(b[k]) || 0));
+}
+
 function mergeStudioFlow(raw?: Partial<StudioFlowSettings>): StudioFlowSettings {
   return {
     ...DEFAULT_STUDIO_FLOW_SETTINGS,
@@ -165,8 +226,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settings.alignmentModel || 'gemini-4-hydrogen'
   );
   const [customApiKey, setCustomApiKey] = useState(settings.customApiKey || '');
+  const [llmProvider, setLlmProvider] = useState<LlmProviderMode>(
+    settings.llmProvider || 'gemini'
+  );
+  const [customLlmBaseUrl, setCustomLlmBaseUrl] = useState(settings.customLlmBaseUrl || '');
+  const [customLlmModel, setCustomLlmModel] = useState(settings.customLlmModel || '');
+  const [customLlmApiKey, setCustomLlmApiKey] = useState(settings.customLlmApiKey || '');
+  const [showCustomLlmKey, setShowCustomLlmKey] = useState(false);
+  const [isTestingCustomLlm, setIsTestingCustomLlm] = useState(false);
+  const [customLlmTestResult, setCustomLlmTestResult] = useState<CustomLlmTestResponse | null>(
+    null
+  );
+  const [discoveredLlmModels, setDiscoveredLlmModels] = useState<string[]>([]);
   const [showDeepgramKey, setShowDeepgramKey] = useState(false);
   const [showGeminiKey, setShowGeminiKey] = useState(false);
+
+  // Module 3: Sound & Desktop notification prefs (persisted directly in localStorage)
+  const [soundNotifyEnabled, setSoundNotifyEnabled] = useState<boolean>(() =>
+    isSoundNotificationsEnabled()
+  );
+  const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(() =>
+    isDesktopNotificationsEnabled()
+  );
+  const [desktopPermission, setDesktopPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => getDesktopNotificationPermission());
 
   // v2 Studio Flow & Stock API settings
   const mergedFlow = mergeStudioFlow(studioFlow);
@@ -174,6 +258,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     mergedFlow.automationMode
   );
   const [sceneRatios, setSceneRatios] = useState<SceneMediaRatios>(mergedFlow.sceneRatios);
+  const [customHtmlRatioPct, setCustomHtmlRatioPct] = useState<number>(
+    typeof mergedFlow.customHtmlRatioPct === 'number' ? mergedFlow.customHtmlRatioPct : 20
+  );
   const [enforceHookDynamicWindow, setEnforceHookDynamicWindow] = useState<boolean>(
     mergedFlow.enforceHookDynamicWindow
   );
@@ -218,10 +305,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setDeepgramModel(settings.deepgramModel === 'nova-2' ? 'nova-2' : 'nova-3');
       setAlignmentModel(settings.alignmentModel || 'gemini-4-hydrogen');
       setCustomApiKey(settings.customApiKey || '');
+      setLlmProvider(settings.llmProvider || 'gemini');
+      setCustomLlmBaseUrl(settings.customLlmBaseUrl || '');
+      setCustomLlmModel(settings.customLlmModel || '');
+      setCustomLlmApiKey(settings.customLlmApiKey || '');
+      setCustomLlmTestResult(null);
+      setSoundNotifyEnabled(isSoundNotificationsEnabled());
+      setDesktopNotifyEnabled(isDesktopNotificationsEnabled());
+      setDesktopPermission(getDesktopNotificationPermission());
 
       const nextFlow = mergeStudioFlow(studioFlow);
       setAutomationMode(nextFlow.automationMode === 'manual' ? 'manual' : 'auto');
       setSceneRatios({ ...nextFlow.sceneRatios });
+      setCustomHtmlRatioPct(
+        typeof nextFlow.customHtmlRatioPct === 'number' ? nextFlow.customHtmlRatioPct : 20
+      );
       setEnforceHookDynamicWindow(Boolean(nextFlow.enforceHookDynamicWindow));
       setHookDynamicWindowSec(nextFlow.hookDynamicWindowSec);
       setMaxStaticImageSec(nextFlow.maxStaticImageSec);
@@ -261,6 +359,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSceneRatios({ ...DEFAULT_STUDIO_FLOW_SETTINGS.sceneRatios });
   };
 
+  const handleTestCustomLlm = async () => {
+    if (!customLlmBaseUrl.trim() || isTestingCustomLlm) return;
+    setIsTestingCustomLlm(true);
+    setCustomLlmTestResult(null);
+    try {
+      const res = await testCustomLlmConnection({
+        baseUrl: customLlmBaseUrl,
+        model: customLlmModel,
+        apiKey: customLlmApiKey,
+      });
+      setCustomLlmTestResult(res);
+      if (res.models && res.models.length > 0) {
+        setDiscoveredLlmModels(res.models);
+        if (!customLlmModel.trim()) {
+          setCustomLlmModel(res.testedModel || res.models[0]);
+        }
+      }
+      if (res.ok && res.baseUrl) {
+        setCustomLlmBaseUrl(res.baseUrl);
+      }
+    } finally {
+      setIsTestingCustomLlm(false);
+    }
+  };
+
+  const handleToggleSoundNotify = () => {
+    const next = !soundNotifyEnabled;
+    setSoundNotifyEnabled(next);
+    setSoundNotificationsEnabled(next);
+    if (next) playSuccessChime(true);
+  };
+
+  const handleToggleDesktopNotify = async () => {
+    const res = await setDesktopNotificationsEnabled(!desktopNotifyEnabled);
+    setDesktopNotifyEnabled(res.enabled);
+    setDesktopPermission(res.permission);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const nextSettings: EditorSettings = {
@@ -268,10 +404,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       deepgramModel,
       alignmentModel: alignmentModel.trim() || 'gemini-4-hydrogen',
       customApiKey: customApiKey.trim(),
+      llmProvider,
+      customLlmBaseUrl: customLlmBaseUrl.trim(),
+      customLlmModel: customLlmModel.trim(),
+      customLlmApiKey: customLlmApiKey.trim(),
     };
     const nextStudioFlow: StudioFlowSettings = {
       automationMode,
       sceneRatios: { ...sceneRatios },
+      customHtmlRatioPct: Math.max(0, Math.min(100, Math.round(Number(customHtmlRatioPct) || 0))),
       enforceHookDynamicWindow,
       hookDynamicWindowSec: Math.max(
         0,
@@ -489,6 +630,179 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* 2b. Colab / Local OpenAI-Compatible Custom LLM Server */}
+              <div className="space-y-3 border-t border-white/[0.06] pt-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Server className="h-3.5 w-3.5 text-sky-400" />
+                    <p className="text-xs font-medium text-[#E2E8F0]">
+                      Colab / Lokal AI Sunucu <span className="font-normal text-[#64748B]">(OpenAI-Uyumlu)</span>
+                    </p>
+                  </div>
+                  <span className="font-mono text-[10px] text-[#64748B]">Ollama · vLLM · Colab GPU</span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {(
+                    [
+                      { id: 'gemini', label: 'Gemini API', sub: '6 anahtarlı rotasyon' },
+                      { id: 'custom_openai', label: 'Colab / Özel Sunucu', sub: 'Sadece özel GPU' },
+                      {
+                        id: 'custom_with_gemini_fallback',
+                        label: 'Önce Colab → Gemini',
+                        sub: 'Colab kapalıysa Gemini yedek',
+                      },
+                      {
+                        id: 'gemini_with_custom_fallback',
+                        label: 'Önce Hydrogen → 503/Hata Olursa Direkt Colab',
+                        sub: '2 anahtarda 503/429 olursa flash-lite yerine direkt Colab',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setLlmProvider(opt.id)}
+                      className={`rounded-md border px-2.5 py-2 text-left transition-colors ${
+                        llmProvider === opt.id
+                          ? 'border-sky-400/60 bg-sky-500/15 text-[#F1F5F9]'
+                          : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      <p className="text-[11px] font-semibold leading-tight">{opt.label}</p>
+                      <p className="mt-0.5 text-[10px] text-[#64748B]">{opt.sub}</p>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-2.5 rounded-md border border-white/[0.07] bg-[#0B0F17]/60 p-3">
+                  <div className="space-y-1">
+                    <label htmlFor="custom-llm-url" className="block text-[11px] font-medium text-[#CBD5E1]">
+                      Sunucu URL <span className="font-normal text-[#64748B]">(Colab tüneli veya http://127.0.0.1:11434)</span>
+                    </label>
+                    <input
+                      id="custom-llm-url"
+                      type="text"
+                      value={customLlmBaseUrl}
+                      onChange={(e) => setCustomLlmBaseUrl(e.target.value)}
+                      placeholder="https://xxxx.trycloudflare.com"
+                      autoComplete="off"
+                      className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-1.5 font-mono text-xs text-[#F1F5F9] placeholder-[#475569] focus:border-sky-400/60 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label htmlFor="custom-llm-model" className="block text-[11px] font-medium text-[#CBD5E1]">
+                        Model Adı
+                      </label>
+                      <input
+                        id="custom-llm-model"
+                        type="text"
+                        value={customLlmModel}
+                        onChange={(e) => setCustomLlmModel(e.target.value)}
+                        placeholder="qwen4:latest"
+                        autoComplete="off"
+                        className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-1.5 font-mono text-xs text-[#F1F5F9] placeholder-[#475569] focus:border-sky-400/60 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="custom-llm-key" className="block text-[11px] font-medium text-[#CBD5E1]">
+                        API Key <span className="font-normal text-[#64748B]">(Opsiyonel)</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="custom-llm-key"
+                          type={showCustomLlmKey ? 'text' : 'password'}
+                          value={customLlmApiKey}
+                          onChange={(e) => setCustomLlmApiKey(e.target.value)}
+                          placeholder="Ollama/Colab için boş bırakın"
+                          autoComplete="off"
+                          className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] py-1.5 pl-3 pr-9 font-mono text-xs text-[#F1F5F9] placeholder-[#475569] focus:border-sky-400/60 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowCustomLlmKey((v) => !v)}
+                          aria-label={showCustomLlmKey ? 'Anahtarı gizle' : 'Anahtarı göster'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#CBD5E1]"
+                        >
+                          {showCustomLlmKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={isTestingCustomLlm || !customLlmBaseUrl.trim()}
+                      onClick={() => void handleTestCustomLlm()}
+                      className="flex items-center gap-1.5 rounded-md border border-sky-400/45 bg-sky-500/15 px-3 py-1.5 text-[11px] font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isTestingCustomLlm ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
+                          <span>Bağlantı Test Ediliyor...</span>
+                        </>
+                      ) : (
+                        <>
+                          <RefreshCw className="h-3.5 w-3.5 text-sky-300" />
+                          <span>Bağlantıyı Test Et &amp; Modelleri Çek</span>
+                        </>
+                      )}
+                    </button>
+                    <span className="text-[10px] text-[#64748B]">
+                      Hazır defter: <span className="font-mono text-[#94A3B8]">colab/BelgeselStudyosu_Colab_LLM.ipynb</span>
+                    </span>
+                  </div>
+
+                  {customLlmTestResult && (
+                    <div
+                      className={`rounded border px-2.5 py-2 text-[11px] ${
+                        customLlmTestResult.ok
+                          ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-200'
+                          : 'border-rose-500/35 bg-rose-950/30 text-rose-200'
+                      }`}
+                    >
+                      {customLlmTestResult.ok ? (
+                        <p>
+                          ✅ Bağlantı başarılı ({customLlmTestResult.latencyMs ?? 0} ms) · Model:{' '}
+                          <span className="font-mono font-semibold">{customLlmTestResult.testedModel}</span> · Yanıt:{' '}
+                          <span className="font-mono">&ldquo;{customLlmTestResult.reply}&rdquo;</span>
+                        </p>
+                      ) : (
+                        <p>❌ {customLlmTestResult.error || 'Bağlantı testi başarısız oldu.'}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {discoveredLlmModels.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[10px] text-[#94A3B8]">
+                        Sunucuda kurulu modeller (seçmek için tıklayın):
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {discoveredLlmModels.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setCustomLlmModel(m)}
+                            className={`rounded border px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                              customLlmModel.trim() === m
+                                ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
+                                : 'border-white/[0.08] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
               {/* 3. Stock Media API Keys (v2) */}
               <div className="space-y-3 border-t border-white/[0.06] pt-4">
                 <div className="flex items-center justify-between">
@@ -550,8 +864,82 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
                 <p className="text-[11px] leading-relaxed text-[#64748B]">
-                  Wikimedia Commons anahtar gerektirmez; Pexels ve Pixabay 1080p yatay telifsiz video &amp; fotoğraf araması için kullanılır.
+                  Pexels artık anahtar girmeden <span className="text-emerald-300">Browser (API-siz)</span> motoruyla otomatik çalışır; API anahtarı opsiyoneldir. Wikimedia Commons da anahtar gerektirmez; Pixabay anahtarı isteğe bağlı yedek havuz ekler.
                 </p>
+              </div>
+              {/* 4. Sound & Desktop Notifications (Module 3) */}
+              <div className="space-y-2.5 border-t border-white/[0.06] pt-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Bell className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <p className="text-xs font-medium text-[#E2E8F0]">Bildirimler</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => playSuccessChime(true)}
+                    className="flex items-center gap-1 rounded border border-[#D99B26]/40 bg-[#D99B26]/10 px-2.5 py-1 text-[11px] font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/20"
+                  >
+                    <span>🔊 Test Sesi Çal</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2 rounded-md border border-white/[0.06] bg-[#0B0F17]/70 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-medium text-[#E2E8F0]">Sesli Bildirimler</p>
+                      <p className="text-[11px] text-[#64748B]">
+                        Transkript, plan, stok indirme, animasyon, bot ve final render bittiğinde yumuşak stüdyo zili çalar.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={soundNotifyEnabled}
+                      onClick={handleToggleSoundNotify}
+                      className={`shrink-0 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        soundNotifyEnabled
+                          ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#FDE68A]'
+                          : 'border-white/[0.1] bg-[#131924] text-[#94A3B8]'
+                      }`}
+                    >
+                      {soundNotifyEnabled ? 'Açık' : 'Kapalı'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
+                    <div>
+                      <p className="text-xs font-medium text-[#E2E8F0]">
+                        Masaüstü Bildirimleri{' '}
+                        <span className="font-normal text-[#64748B]">(Sekme arka plandayken)</span>
+                      </p>
+                      <p className="text-[11px] text-[#64748B]">
+                        {desktopPermission === 'unsupported'
+                          ? 'Bu tarayıcı masaüstü bildirimlerini desteklemiyor.'
+                          : desktopPermission === 'denied'
+                            ? 'Tarayıcı bildirim izni reddedilmiş; tarayıcı site ayarlarından açabilirsiniz.'
+                            : 'İşlem tamamlandığında başka pencerede çalışıyorsanız bildirim gösterir.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      disabled={desktopPermission === 'unsupported'}
+                      aria-checked={desktopNotifyEnabled}
+                      onClick={() => void handleToggleDesktopNotify()}
+                      className={`shrink-0 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-40 ${
+                        desktopNotifyEnabled
+                          ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-200'
+                          : 'border-white/[0.1] bg-[#131924] text-[#94A3B8]'
+                      }`}
+                    >
+                      {desktopNotifyEnabled
+                        ? 'Açık'
+                        : desktopPermission === 'default'
+                          ? 'İzin İste'
+                          : 'Kapalı'}
+                    </button>
+                  </div>
+                </div>
               </div>
             </>
           ) : (
@@ -645,6 +1033,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
+                {/* One-Click Preset Profiles */}
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-medium text-[#CBD5E1]">Tek-Tık Hazır Profiller</p>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {MEDIA_RATIO_PRESETS.map((preset) => {
+                      const isActive = isSameRatios(sceneRatios, preset.ratios);
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setSceneRatios({ ...preset.ratios })}
+                          className={`rounded-md border p-2.5 text-left transition-colors ${
+                            isActive
+                              ? preset.id === 'no_ai_video'
+                                ? 'border-emerald-400/60 bg-emerald-500/12 text-[#F1F5F9]'
+                                : 'border-[#D99B26]/60 bg-[#D99B26]/12 text-[#F1F5F9]'
+                              : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <span className="text-[11px] font-semibold leading-snug">
+                              {preset.label}
+                            </span>
+                            {isActive && (
+                              <span
+                                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                                  preset.id === 'no_ai_video'
+                                    ? 'bg-emerald-500/20 text-emerald-200'
+                                    : 'bg-[#D99B26]/20 text-[#FDE68A]'
+                                }`}
+                              >
+                                AKTİF
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 text-[10px] leading-relaxed text-[#64748B]">
+                            {preset.summary}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {(Number(sceneRatios.ai_video) || 0) === 0 && (
+                    <p className="rounded border border-emerald-500/25 bg-emerald-950/20 px-2.5 py-1.5 text-[11px] text-emerald-200/90">
+                      YZ Video %0 seçili: Sahne planlayıcı hiçbir sahneye <span className="font-mono">ai_video</span> atamaz ve Adım 2&apos;de gereksiz Google Flow uyarıları gizlenir.
+                    </p>
+                  )}
+                </div>
+
                 {/* Stacked distribution bar */}
                 <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#0B0F17]">
                   {MEDIA_RATIO_FIELDS.map((field) => {
@@ -701,6 +1138,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
                   ))}
+                </div>
+                {/* 2b. AI Custom Interactive Animation (custom_html) Ratio */}
+                <div className="space-y-2 rounded-md border border-violet-400/25 bg-violet-950/15 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-medium text-violet-100">
+                        🎨 AI Özel İnteraktif Animasyon (custom_html) Oranı
+                      </p>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Animasyon sahnelerinin ne kadarının aktif AI ile sıfırdan 1080p interaktif SVG/Canvas HTML olarak üretileceğini belirler.
+                      </p>
+                    </div>
+                    <span className="rounded bg-violet-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-violet-200">
+                      %{customHtmlRatioPct}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                    {CUSTOM_HTML_RATIO_OPTIONS.map((opt) => {
+                      const active = customHtmlRatioPct === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setCustomHtmlRatioPct(opt.value)}
+                          className={`rounded-md border px-2 py-1.5 text-left transition-colors ${
+                            active
+                              ? 'border-violet-400/70 bg-violet-500/25 text-violet-50'
+                              : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
+                          }`}
+                        >
+                          <div className="font-mono text-xs font-bold">{opt.label}</div>
+                          <div className="mt-0.5 text-[10px] leading-tight opacity-85">
+                            {opt.note}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 

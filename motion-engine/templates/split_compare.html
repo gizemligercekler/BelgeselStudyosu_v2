@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Split Compare v3 — BelgeselStudyosu</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #060911;
+    color: #F8FAFC;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #060911;
+  }
+
+  /* Two contrasting documentary halves (Warm Amber Left vs Deep Petrol-Blue Right) */
+  .half {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 960px;
+    overflow: hidden;
+    z-index: 1;
+  }
+  .half-left {
+    left: 0;
+    background:
+      radial-gradient(ellipse 85% 75% at 32% 42%, rgba(217, 155, 38, 0.20) 0%, rgba(30, 21, 13, 0.72) 55%, #0D0A08 100%),
+      linear-gradient(155deg, #1E150D 0%, #0D0A08 100%);
+  }
+  .half-right {
+    right: 0;
+    background:
+      radial-gradient(ellipse 85% 75% at 68% 42%, rgba(45, 180, 212, 0.20) 0%, rgba(12, 26, 38, 0.74) 55%, #060D15 100%),
+      linear-gradient(155deg, #0D1E2E 0%, #060D15 100%);
+  }
+
+  .half-bg-img {
+    position: absolute;
+    inset: -30px;
+    width: calc(100% + 60px);
+    height: calc(100% + 60px);
+    object-fit: cover;
+    display: none;
+    filter: blur(5px) brightness(0.42) saturate(0.88);
+    will-change: transform;
+  }
+  .half-bg-img.is-ready {
+    display: block;
+  }
+
+  .half-tint {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .half-left .half-tint {
+    background: linear-gradient(160deg, rgba(32, 20, 10, 0.62) 0%, rgba(14, 10, 7, 0.76) 100%);
+  }
+  .half-right .half-tint {
+    background: linear-gradient(160deg, rgba(8, 24, 38, 0.62) 0%, rgba(6, 13, 22, 0.78) 100%);
+  }
+
+  .half-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    background-size: 72px 72px;
+  }
+  .half-left .half-grid {
+    background-image:
+      linear-gradient(to right, rgba(235, 184, 72, 0.045) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(235, 184, 72, 0.045) 1px, transparent 1px);
+  }
+  .half-right .half-grid {
+    background-image:
+      linear-gradient(to right, rgba(56, 189, 248, 0.045) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(56, 189, 248, 0.045) 1px, transparent 1px);
+  }
+
+  /* Animated glowing center divider */
+  .divider-beam {
+    position: absolute;
+    top: 150px;
+    bottom: 120px;
+    left: 958px;
+    width: 4px;
+    z-index: 12;
+    border-radius: 4px;
+    background: linear-gradient(180deg, rgba(246, 204, 102, 0.15) 0%, #F7CE68 25%, #FFF8DE 50%, #38BDF8 75%, rgba(56, 189, 248, 0.15) 100%);
+    box-shadow:
+      0 0 26px rgba(246, 204, 102, 0.55),
+      0 0 36px rgba(56, 189, 248, 0.45);
+    transform-origin: center top;
+    transform: scaleY(0);
+  }
+
+  .vs-badge {
+    position: absolute;
+    top: 50%;
+    left: 960px;
+    width: 74px;
+    height: 74px;
+    margin-left: -37px;
+    margin-top: -37px;
+    border-radius: 50%;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(135deg, rgba(24, 18, 12, 0.96), rgba(9, 22, 34, 0.96));
+    border: 2px solid rgba(247, 206, 104, 0.72);
+    box-shadow:
+      0 14px 36px rgba(0, 0, 0, 0.78),
+      0 0 28px rgba(247, 206, 104, 0.30);
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #FFF7DE;
+    opacity: 0;
+  }
+
+  /* Top Header Question / Title Bar */
+  .top-header {
+    position: absolute;
+    top: 44px;
+    left: 110px;
+    right: 110px;
+    z-index: 18;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    opacity: 0;
+  }
+
+  .header-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 18px;
+    border-radius: 999px;
+    background: rgba(8, 13, 22, 0.76);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    backdrop-filter: blur(10px);
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: #E2E8F0;
+    margin-bottom: 12px;
+  }
+
+  .main-title {
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    font-size: 48px;
+    font-weight: 600;
+    line-height: 1.15;
+    color: #FFFDF8;
+    text-shadow: 0 4px 26px rgba(0, 0, 0, 0.85);
+    max-width: 1520px;
+  }
+
+  /* Side Content Columns */
+  .side-col {
+    position: absolute;
+    top: 205px;
+    bottom: 154px;
+    width: 780px;
+    z-index: 14;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .side-col-left {
+    left: 100px;
+  }
+  .side-col-right {
+    right: 100px;
+  }
+
+  .side-card {
+    padding: 36px 40px;
+    border-radius: 12px;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 28px 72px rgba(0, 0, 0, 0.62);
+    opacity: 0;
+  }
+
+  .side-col-left .side-card {
+    background: linear-gradient(165deg, rgba(32, 23, 14, 0.78) 0%, rgba(16, 12, 9, 0.86) 100%);
+    border: 1px solid rgba(235, 184, 72, 0.40);
+    border-top: 3px solid #EAB649;
+  }
+
+  .side-col-right .side-card {
+    background: linear-gradient(165deg, rgba(12, 28, 42, 0.78) 0%, rgba(7, 15, 24, 0.86) 100%);
+    border: 1px solid rgba(56, 189, 248, 0.40);
+    border-top: 3px solid #38BDF8;
+  }
+
+  .side-subtitle {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    margin-bottom: 10px;
+  }
+  .side-col-left .side-subtitle { color: #F5C862; }
+  .side-col-right .side-subtitle { color: #67E8F9; }
+  .side-subtitle.is-empty { display: none; }
+
+  .side-title {
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    font-size: 40px;
+    font-weight: 600;
+    line-height: 1.18;
+    color: #FFFDF8;
+    margin-bottom: 24px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+  }
+
+  .points-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .point-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    padding: 14px 18px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    opacity: 0;
+  }
+
+  .point-num {
+    flex-shrink: 0;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 15px;
+    font-weight: 700;
+    width: 34px;
+    height: 34px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 1px;
+  }
+  .side-col-left .point-num {
+    background: rgba(235, 184, 72, 0.18);
+    border: 1px solid rgba(235, 184, 72, 0.45);
+    color: #FCE29B;
+  }
+  .side-col-right .point-num {
+    background: rgba(56, 189, 248, 0.18);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #BAE6FD;
+  }
+
+  .point-text {
+    font-size: 23px;
+    line-height: 1.40;
+    color: rgba(241, 245, 249, 0.94);
+    font-weight: 400;
+  }
+
+  /* Bottom Verdict Summary Strip */
+  .verdict-bar {
+    position: absolute;
+    left: 110px;
+    right: 110px;
+    bottom: 42px;
+    z-index: 18;
+    padding: 18px 30px;
+    border-radius: 10px;
+    background: rgba(9, 14, 24, 0.84);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(235, 184, 72, 0.38);
+    box-shadow: 0 20px 54px rgba(0, 0, 0, 0.72);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    opacity: 0;
+  }
+  .verdict-bar.is-empty {
+    display: none;
+  }
+
+  .verdict-tag {
+    flex-shrink: 0;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: #0B0F17;
+    background: linear-gradient(90deg, #F4C452, #67E8F9);
+    padding: 5px 12px;
+    border-radius: 4px;
+  }
+
+  .verdict-text {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 24px;
+    line-height: 1.35;
+    color: #FFFBF0;
+  }
+
+  .grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.055;
+    mix-blend-mode: overlay;
+    pointer-events: none;
+    z-index: 22;
+  }
+
+  .vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 84% 78% at 50% 50%, transparent 46%, rgba(2, 4, 9, 0.82) 100%);
+    pointer-events: none;
+    z-index: 24;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="half half-left">
+      <img id="leftImg" class="half-bg-img" alt="" />
+      <div class="half-tint"></div>
+      <div class="half-grid"></div>
+    </div>
+
+    <div class="half half-right">
+      <img id="rightImg" class="half-bg-img" alt="" />
+      <div class="half-tint"></div>
+      <div class="half-grid"></div>
+    </div>
+
+    <div id="dividerBeam" class="divider-beam"></div>
+    <div id="vsBadge" class="vs-badge">VS</div>
+
+    <header id="topHeader" class="top-header">
+      <div id="headerPill" class="header-pill">KARŞILAŞTIRMALI ANALİZ</div>
+      <h1 id="mainTitle" class="main-title"></h1>
+    </header>
+
+    <section class="side-col side-col-left">
+      <div id="leftCard" class="side-card">
+        <div id="leftSubtitle" class="side-subtitle"></div>
+        <h2 id="leftTitle" class="side-title"></h2>
+        <ul id="leftPoints" class="points-list"></ul>
+      </div>
+    </section>
+
+    <section class="side-col side-col-right">
+      <div id="rightCard" class="side-card">
+        <div id="rightSubtitle" class="side-subtitle"></div>
+        <h2 id="rightTitle" class="side-title"></h2>
+        <ul id="rightPoints" class="points-list"></ul>
+      </div>
+    </section>
+
+    <footer id="verdictBar" class="verdict-bar">
+      <span class="verdict-tag">SONUÇ</span>
+      <p id="verdictText" class="verdict-text"></p>
+    </footer>
+
+    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="scGrain">
+        <feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+      <rect width="1920" height="1080" filter="url(#scGrain)" />
+    </svg>
+
+    <div class="vignette"></div>
+  </div>
+
+<script>
+(function () {
+  const DEFAULT_DATA = {
+    era: "TARİHSEL DÖNÜŞÜM",
+    title: "Göçebe Avcılık mı, Yerleşik Tapınak Kültürü mü?",
+    leftTitle: "Avcı-Toplayıcı Dönem",
+    leftSubtitle: "M.Ö. 12.000 ÖNCESİ",
+    leftPoints: [
+      "Küçük ve hareketli topluluklar halinde mevsimsel göç",
+      "Geçici barınaklar ve doğaya dayalı beslenme düzeni",
+      "Sözlü gelenekle aktarılan doğa odaklı inançlar"
+    ],
+    rightTitle: "Göbeklitepe Çağı",
+    rightSubtitle: "M.Ö. 9600 VE SONRASI",
+    rightPoints: [
+      "Yüzlerce insanın ortak iş gücüyle kurduğu anıtsal yapılar",
+      "T biçimli oymalı sütunlarla kalıcı ortak hafıza merkezleri",
+      "Tapınak etrafında yoğunlaşan sosyal ve tarımsal örgütlenme"
+    ],
+    verdict: "Kutsal merkezde birleşme arzusu, yerleşik uygarlığın doğuşunu hızlandırdı."
+  };
+
+  let leftPointEls = [];
+  let rightPointEls = [];
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+  function easeOutBack(x) {
+    const t = clamp01(x);
+    const c1 = 1.45;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  function bindOptionalImage(el, src) {
+    el.classList.remove("is-ready");
+    el.onload = () => {
+      if (el.naturalWidth > 0) el.classList.add("is-ready");
+    };
+    el.onerror = () => {
+      el.classList.remove("is-ready");
+      el.removeAttribute("src");
+    };
+    const clean = String(src || "").trim();
+    if (clean) {
+      el.src = clean;
+      if (el.complete && el.naturalWidth > 0) el.classList.add("is-ready");
+    } else {
+      el.removeAttribute("src");
+    }
+  }
+
+  function populatePoints(ulEl, rawPoints, fallbackPoints) {
+    ulEl.innerHTML = "";
+    const pts = (Array.isArray(rawPoints) ? rawPoints : [])
+      .map((p) => String(p || "").trim())
+      .filter(Boolean)
+      .slice(0, 4);
+    const list = pts.length > 0 ? pts : fallbackPoints;
+
+    const els = [];
+    list.forEach((txt, idx) => {
+      const li = document.createElement("li");
+      li.className = "point-item";
+
+      const num = document.createElement("span");
+      num.className = "point-num";
+      num.textContent = String(idx + 1).padStart(2, "0");
+
+      const span = document.createElement("span");
+      span.className = "point-text";
+      span.textContent = txt;
+      if (list.length >= 4 || txt.length > 78) {
+        span.style.fontSize = "20px";
+      }
+
+      li.appendChild(num);
+      li.appendChild(span);
+      ulEl.appendChild(li);
+      els.push(li);
+    });
+    return els;
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+
+    bindOptionalImage(
+      document.getElementById("leftImg"),
+      data.leftImageDataUri || data.leftImagePath || ""
+    );
+    bindOptionalImage(
+      document.getElementById("rightImg"),
+      data.rightImageDataUri || data.rightImagePath || ""
+    );
+
+    const pillStr = String(data.era || data.badge || "KARŞILAŞTIRMALI ANALİZ").trim();
+    document.getElementById("headerPill").textContent = pillStr;
+
+    const titleEl = document.getElementById("mainTitle");
+    const titleStr = String(data.title || DEFAULT_DATA.title).trim();
+    titleEl.textContent = titleStr;
+    titleEl.style.fontSize = titleStr.length > 56 ? "40px" : "48px";
+
+    document.getElementById("leftTitle").textContent = String(data.leftTitle || DEFAULT_DATA.leftTitle).trim();
+    document.getElementById("rightTitle").textContent = String(data.rightTitle || DEFAULT_DATA.rightTitle).trim();
+
+    const lSub = document.getElementById("leftSubtitle");
+    const lSubStr = String(data.leftSubtitle !== undefined ? data.leftSubtitle : DEFAULT_DATA.leftSubtitle).trim();
+    lSub.textContent = lSubStr;
+    lSub.className = "side-subtitle" + (lSubStr ? "" : " is-empty");
+
+    const rSub = document.getElementById("rightSubtitle");
+    const rSubStr = String(data.rightSubtitle !== undefined ? data.rightSubtitle : DEFAULT_DATA.rightSubtitle).trim();
+    rSub.textContent = rSubStr;
+    rSub.className = "side-subtitle" + (rSubStr ? "" : " is-empty");
+
+    leftPointEls = populatePoints(document.getElementById("leftPoints"), data.leftPoints, DEFAULT_DATA.leftPoints);
+    rightPointEls = populatePoints(document.getElementById("rightPoints"), data.rightPoints, DEFAULT_DATA.rightPoints);
+
+    const verdictBar = document.getElementById("verdictBar");
+    const verdictText = document.getElementById("verdictText");
+    const vStr = String(data.verdict !== undefined ? data.verdict : DEFAULT_DATA.verdict).trim();
+    if (vStr) {
+      verdictBar.classList.remove("is-empty");
+      verdictText.textContent = vStr;
+      verdictText.style.fontSize = vStr.length > 105 ? "21px" : "24px";
+    } else {
+      verdictBar.classList.add("is-empty");
+      verdictText.textContent = "";
+    }
+
+    setTime(0, 5);
+  }
+
+  function setTime(t, duration) {
+    const dur = Math.max(0.5, Number(duration) || 5.0);
+    const p = clamp01(t / dur);
+
+    // Subtle slow Ken Burns drift on optional split backdrop images
+    const imgScale = 1.04 + 0.06 * p;
+    const leftImg = document.getElementById("leftImg");
+    const rightImg = document.getElementById("rightImg");
+    if (leftImg.classList.contains("is-ready")) {
+      leftImg.style.transform = `translate3d(${(-10 + 20 * p).toFixed(2)}px, 0, 0) scale(${imgScale.toFixed(4)})`;
+    }
+    if (rightImg.classList.contains("is-ready")) {
+      rightImg.style.transform = `translate3d(${(10 - 20 * p).toFixed(2)}px, 0, 0) scale(${imgScale.toFixed(4)})`;
+    }
+
+    // 1. Top Header entrance
+    const hdrP = easeOutCubic(clamp01(t / Math.min(0.50, dur * 0.15)));
+    const hdr = document.getElementById("topHeader");
+    hdr.style.opacity = hdrP.toFixed(4);
+    hdr.style.transform = `translate3d(0, ${((1 - hdrP) * -22).toFixed(2)}px, 0)`;
+
+    // 2. Center Glowing Divider Beam + VS emblem
+    const divP = easeInOutCubic(clamp01((t - 0.08) / Math.min(0.65, dur * 0.20)));
+    document.getElementById("dividerBeam").style.transform = `scaleY(${divP.toFixed(4)})`;
+
+    const vsP = easeOutBack(clamp01((t - 0.22) / Math.min(0.45, dur * 0.16)));
+    const vsAlpha = easeOutCubic(clamp01((t - 0.22) / Math.min(0.38, dur * 0.14)));
+    const vsBadge = document.getElementById("vsBadge");
+    vsBadge.style.opacity = vsAlpha.toFixed(4);
+    vsBadge.style.transform = `scale(${(0.55 + 0.45 * vsP).toFixed(4)})`;
+
+    // 3. Left & Right Cards glide inward
+    const cardP = easeOutCubic(clamp01((t - 0.14) / Math.min(0.58, dur * 0.18)));
+    const leftCard = document.getElementById("leftCard");
+    const rightCard = document.getElementById("rightCard");
+    leftCard.style.opacity = cardP.toFixed(4);
+    leftCard.style.transform = `translate3d(${((1 - cardP) * -36).toFixed(2)}px, 0, 0)`;
+    rightCard.style.opacity = cardP.toFixed(4);
+    rightCard.style.transform = `translate3d(${((1 - cardP) * 36).toFixed(2)}px, 0, 0)`;
+
+    // 4. Staggered comparison bullet points (paired left + right)
+    const maxPts = Math.max(leftPointEls.length, rightPointEls.length, 1);
+    const ptsStart = Math.min(0.42, dur * 0.18);
+    const ptsEnd = Math.max(ptsStart + 0.5, dur * 0.68);
+    const ptsSpan = ptsEnd - ptsStart;
+    const itemDur = Math.max(0.28, Math.min(0.48, ptsSpan / maxPts * 1.1));
+
+    for (let i = 0; i < maxPts; i++) {
+      const frac = maxPts > 1 ? i / (maxPts - 1) : 0;
+      const baseStart = ptsStart + frac * Math.max(0.05, ptsSpan - itemDur);
+
+      if (leftPointEls[i]) {
+        const lp = easeOutCubic(clamp01((t - baseStart) / itemDur));
+        leftPointEls[i].style.opacity = lp.toFixed(4);
+        leftPointEls[i].style.transform = `translate3d(${((1 - lp) * -24).toFixed(2)}px, 0, 0)`;
+      }
+      if (rightPointEls[i]) {
+        const rp = easeOutCubic(clamp01((t - (baseStart + 0.08)) / itemDur));
+        rightPointEls[i].style.opacity = rp.toFixed(4);
+        rightPointEls[i].style.transform = `translate3d(${((1 - rp) * 24).toFixed(2)}px, 0, 0)`;
+      }
+    }
+
+    // 5. Bottom Verdict synthesis strip
+    const verdictBar = document.getElementById("verdictBar");
+    if (!verdictBar.classList.contains("is-empty")) {
+      const vStart = Math.min(dur * 0.62, Math.max(ptsEnd - 0.15, dur * 0.54));
+      const vP = easeOutCubic(clamp01((t - vStart) / Math.min(0.55, dur * 0.18)));
+      verdictBar.style.opacity = vP.toFixed(4);
+      verdictBar.style.transform = `translate3d(0, ${((1 - vP) * 24).toFixed(2)}px, 0)`;
+    }
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>

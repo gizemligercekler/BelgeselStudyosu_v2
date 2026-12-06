@@ -1,6 +1,12 @@
-import React from 'react';
-import { RotateCcw, Settings, Film, FileText } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { RotateCcw, Settings, Film, FileText, Volume2, VolumeX } from 'lucide-react';
 import { WizardStep } from '../types/editor';
+import {
+  isSoundNotificationsEnabled,
+  playSuccessChime,
+  setSoundNotificationsEnabled,
+  subscribeNotificationPrefs,
+} from '../utils/soundNotifier';
 
 export type AppView = 'editor' | 'transcribe';
 
@@ -40,6 +46,22 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   const isTranscribeActive = activeView === 'transcribe';
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isSoundNotificationsEnabled());
+
+  useEffect(() => {
+    return subscribeNotificationPrefs(() => {
+      setSoundEnabled(isSoundNotificationsEnabled());
+    });
+  }, []);
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundNotificationsEnabled(next);
+    setSoundEnabled(next);
+    if (next) {
+      playSuccessChime(true);
+    }
+  };
 
   return (
     <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0B0F17]/95 backdrop-blur-md">
@@ -121,6 +143,28 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <span className="hidden sm:inline">Her Şeyi Temizle</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={handleToggleSound}
+              aria-label={soundEnabled ? 'Sesli bildirimleri kapat' : 'Sesli bildirimleri aç'}
+              title={
+                soundEnabled
+                  ? 'Sesli bildirimler açık (kapatmak için tıklayın)'
+                  : 'Sesli bildirimler kapalı (açmak için tıklayın)'
+              }
+              className={`flex items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1.5 text-xs font-medium transition-colors ${
+                soundEnabled
+                  ? 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#FDE68A] hover:bg-[#D99B26]/20'
+                  : 'border-white/[0.08] bg-[#131924] text-[#64748B] hover:border-white/[0.16] hover:text-[#CBD5E1]'
+              }`}
+            >
+              {soundEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-[#D99B26]" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 text-[#64748B]" />
+              )}
+              <span className="hidden lg:inline">{soundEnabled ? '🔊' : '🔇'}</span>
+            </button>
             <button
               type="button"
               onClick={onOpenSettings}

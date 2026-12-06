@@ -29,6 +29,22 @@
     overflow: hidden;
   }
 
+  /* v3: Optional blurred atmospheric background photo */
+  .bg-photo-layer {
+    position: absolute;
+    inset: -34px;
+    width: calc(100% + 68px);
+    height: calc(100% + 68px);
+    object-fit: cover;
+    z-index: 0;
+    display: none;
+    filter: blur(11px) brightness(0.28) saturate(0.84);
+    will-change: transform;
+  }
+  .bg-photo-layer.is-ready {
+    display: block;
+  }
+
   .bg-grid {
     position: absolute;
     inset: 0;
@@ -130,10 +146,14 @@
   .chart-panel {
     width: 1700px;
     height: 700px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    background: rgba(11, 16, 27, 0.72);
-    box-shadow: 0 32px 80px rgba(0, 0, 0, 0.55);
+    border-radius: 12px;
+    border: 1px solid rgba(235, 184, 72, 0.24);
+    background: rgba(10, 15, 26, 0.72);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    box-shadow:
+      0 34px 86px rgba(0, 0, 0, 0.62),
+      0 1px 0 rgba(255, 240, 200, 0.10) inset;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -163,11 +183,13 @@
     max-width: 780px;
     height: 100%;
     max-height: 520px;
-    border-radius: 10px;
-    border: 1px solid rgba(217, 155, 38, 0.25);
+    border-radius: 12px;
+    border: 1px solid rgba(235, 184, 72, 0.34);
     background:
-      radial-gradient(ellipse 90% 70% at 50% 25%, rgba(217, 155, 38, 0.12) 0%, transparent 70%),
-      linear-gradient(170deg, rgba(22, 30, 46, 0.92) 0%, rgba(11, 16, 26, 0.96) 100%);
+      radial-gradient(ellipse 90% 70% at 50% 25%, rgba(217, 155, 38, 0.14) 0%, transparent 70%),
+      linear-gradient(170deg, rgba(22, 30, 46, 0.84) 0%, rgba(11, 16, 26, 0.90) 100%);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
     padding: 46px 42px;
     display: flex;
     flex-direction: column;
@@ -234,6 +256,7 @@
 </head>
 <body>
   <div class="stage">
+    <img id="bgPhoto" class="bg-photo-layer" alt="" />
     <div class="bg-grid"></div>
     <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
       <filter id="g"><feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" /><feColorMatrix type="saturate" values="0" /></filter>
@@ -574,7 +597,7 @@
         stroke: "rgba(217, 155, 38, 0.55)",
         "stroke-width": "1.5"
       }));
-      g.appendChild(svgEl("text", {
+      const pillText = svgEl("text", {
         x: pt.x,
         y: pillY + 23,
         fill: "#FCE4A6",
@@ -582,10 +605,11 @@
         "font-size": "19",
         "font-weight": "700",
         "text-anchor": "middle"
-      }, valLabel));
+      }, valLabel);
+      g.appendChild(pillText);
 
       svg.appendChild(g);
-      state.lineDots.push({ g, fracX: pt.fracX });
+      state.lineDots.push({ g, fracX: pt.fracX, pillText, value: pt.item.value, unit, decimals });
     });
   }
 
@@ -641,6 +665,20 @@
 
   function initMotion(rawData) {
     const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+
+    // v3: Optional blurred atmospheric background photo
+    const bgPhoto = document.getElementById("bgPhoto");
+    const bgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    bgPhoto.classList.remove("is-ready");
+    bgPhoto.onload = () => { if (bgPhoto.naturalWidth > 0) bgPhoto.classList.add("is-ready"); };
+    bgPhoto.onerror = () => { bgPhoto.classList.remove("is-ready"); bgPhoto.removeAttribute("src"); };
+    if (bgSrc) {
+      bgPhoto.src = bgSrc;
+      if (bgPhoto.complete && bgPhoto.naturalWidth > 0) bgPhoto.classList.add("is-ready");
+    } else {
+      bgPhoto.removeAttribute("src");
+    }
+
     const chartType = (data.chartType === "line" || data.chartType === "counter") ? data.chartType : "bar";
     const unit = String(data.unit || "").trim();
     const rawItems = Array.isArray(data.items) ? data.items : [];
@@ -700,6 +738,12 @@
 
   function setTime(t, duration) {
     const dur = Math.max(0.5, Number(duration) || 5.0);
+    const p = clamp01(t / dur);
+
+    const bgPhoto = document.getElementById("bgPhoto");
+    if (bgPhoto && bgPhoto.classList.contains("is-ready")) {
+      bgPhoto.style.transform = `translate3d(${(-10 + 20 * p).toFixed(2)}px, 0, 0) scale(${(1.04 + 0.05 * p).toFixed(4)})`;
+    }
 
     // Header fade & slide
     const hdrP = easeOutCubic(clamp01(t / Math.min(0.6, dur * 0.2)));
@@ -749,6 +793,12 @@
       state.lineDots.forEach((dot) => {
         const revealP = easeOutCubic(clamp01((lp - dot.fracX * 0.94 + 0.04) / 0.14));
         dot.g.setAttribute("opacity", revealP.toFixed(4));
+        if (dot.pillText) {
+          const curVal = dot.value * revealP;
+          dot.pillText.textContent = dot.unit
+            ? `${formatNumber(curVal, dot.decimals)} ${dot.unit}`
+            : formatNumber(curVal, dot.decimals);
+        }
       });
     } else if (state.chartType === "counter") {
       const n = state.counterNodes.length;

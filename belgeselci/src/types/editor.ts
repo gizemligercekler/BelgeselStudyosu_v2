@@ -45,7 +45,19 @@ export type BuiltinMotionTemplate =
   | 'data_chart'
   | 'timeline_bar'
   | 'route_map'
-  | 'cinematic_scene';
+  | 'cinematic_scene'
+  | 'annotated_photo'
+  | 'parallax_stage'
+  | 'split_compare';
+
+export type ParallaxAtmosphere = 'dust_rays' | 'embers' | 'mist' | 'stars';
+
+export interface AnnotatedPhotoCallout {
+  x: number;
+  y: number;
+  label: string;
+  detail?: string;
+}
 
 export type CinematicSceneTheme =
   | 'eden_paradise'
@@ -58,6 +70,7 @@ export interface SceneMotionSpec {
   template: string;
   renderedPath?: string;
   customHtmlPath?: string;
+  inlineHtml?: string;
   data?: Record<string, unknown>;
 }
 
@@ -76,6 +89,7 @@ export type SceneMediaRatios = Record<SceneMediaType, number>;
 export interface StudioFlowSettings {
   automationMode: StudioAutomationMode;
   sceneRatios: SceneMediaRatios;
+  customHtmlRatioPct?: number; // 0 | 20 | 40 | 70 (default 20)
   enforceHookDynamicWindow: boolean;
   hookDynamicWindowSec: number;
   maxStaticImageSec: number;
@@ -99,6 +113,7 @@ export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
     ai_image: 15,
     stock_image: 15,
   },
+  customHtmlRatioPct: 20,
   enforceHookDynamicWindow: true,
   hookDynamicWindowSec: 120,
   maxStaticImageSec: 18,
@@ -116,7 +131,8 @@ export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
 export type EditorialRuleCode =
   | 'hook_static_image'
   | 'consecutive_static'
-  | 'static_duration_exceeded';
+  | 'static_duration_exceeded'
+  | 'dynamic_duration_exceeded';
 
 export interface EditorialRuleWarning {
   code: EditorialRuleCode;
@@ -188,6 +204,8 @@ export interface GeneratedScenePlanItem extends TimingPlanEntry {
   startSegIdx?: number;
   endSegIdx?: number;
   transcriptSnippet?: string;
+  isFallbackSplit?: boolean;
+  warningNote?: string;
 }
 
 export type DialogueSubtitleKind = 'diyalog' | 'ayet' | 'alinti';
@@ -319,12 +337,42 @@ export interface TimelineScene {
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';
+export type LlmProviderMode =
+  | 'gemini'
+  | 'custom_openai'
+  | 'custom_with_gemini_fallback'
+  | 'gemini_with_custom_fallback';
 
 export interface EditorSettings {
   deepgramApiKey: string; // Optional Deepgram API key override (console.deepgram.com)
   deepgramModel: DeepgramModel; // Deepgram Pre-Recorded Audio model ('nova-3' | 'nova-2')
   alignmentModel: string; // Semantic image-to-transcript alignment model, default 'gemini-4-hydrogen'
   customApiKey: string; // Optional Gemini API key override for image alignment
+  llmProvider?: LlmProviderMode; // 'gemini' | 'custom_openai' | 'custom_with_gemini_fallback'
+  customLlmBaseUrl?: string; // e.g. https://xxxx.trycloudflare.com or http://127.0.0.1:11434
+  customLlmModel?: string; // e.g. qwen3:30b-a3b-instruct-2507-q4_K_M, gemma3:27b, qwen3:14b
+  customLlmApiKey?: string; // Optional Bearer token for OpenAI-compatible server
+}
+
+export function formatActiveLlmLabel(settings?: Partial<EditorSettings>): string {
+  const provider = settings?.llmProvider || 'gemini';
+  const customModel = (settings?.customLlmModel || '').trim();
+  const customUrl = (settings?.customLlmBaseUrl || '').trim();
+  const geminiModel = (settings?.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+
+  if (provider === 'custom_openai') {
+    if (customModel) return `Colab · ${customModel}`;
+    return customUrl ? 'Colab · Özel Sunucu' : 'Colab (Ayarlanmadı)';
+  }
+  if (provider === 'custom_with_gemini_fallback') {
+    if (customModel && customUrl) return `Colab · ${customModel} (+Gemini)`;
+    return `${geminiModel} (Colab Yedekli)`;
+  }
+  if (provider === 'gemini_with_custom_fallback') {
+    if (customModel && customUrl) return `${geminiModel} → Colab (${customModel})`;
+    return `${geminiModel} → Colab`;
+  }
+  return geminiModel;
 }
 
 export interface ZoomSpeedPreset {
@@ -351,6 +399,10 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   deepgramModel: 'nova-3',
   alignmentModel: 'gemini-4-hydrogen',
   customApiKey: '',
+  llmProvider: 'gemini',
+  customLlmBaseUrl: '',
+  customLlmModel: '',
+  customLlmApiKey: '',
 };
 
 export interface PlanPreferences {

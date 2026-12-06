@@ -23,6 +23,9 @@ import {
   GripVertical,
   ArrowUp,
   ArrowDown,
+  RefreshCw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   ALL_SCENE_MEDIA_TYPES,
@@ -32,6 +35,7 @@ import {
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
+  formatActiveLlmLabel,
   GeneratedScenePlanItem,
   PlanPreferences,
   SceneMediaType,
@@ -75,10 +79,13 @@ import {
   extractDialogueSubtitlesWithHydrogen,
   findProblematicSceneRanges,
   generateScenePlanWithHydrogen,
+  ProblematicSceneRange,
   regenerateSceneRangeWithServer,
+  resolveSegmentRangeForWindow,
   RetryNotice,
   ScenePlanProgress,
   spliceRegeneratedSceneRange,
+  SyncAuditIssueCode,
   SyncAuditResponse,
   TranscribeProgress,
   transcribeAudioInChunks,
@@ -88,6 +95,11 @@ import {
   ChapterTitleStyleEditor,
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
+import {
+  notifyError,
+  notifySuccess,
+  notifyWarning,
+} from '../utils/soundNotifier';
 
 export const PREPROD_STORAGE_KEY = 'belgesel_on_hazirlik_v1';
 
@@ -270,11 +282,21 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   // 2-Layer Sync & Drift Audit state
   const [isAuditingSync, setIsAuditingSync] = useState(false);
   const [syncAuditReport, setSyncAuditReport] = useState<SyncAuditResponse | null>(null);
+  const [showBoundaryNotes, setShowBoundaryNotes] = useState(false);
   const [syncAuditError, setSyncAuditError] = useState<string | null>(null);
   const [syncAuditSnapNotice, setSyncAuditSnapNotice] = useState<string | null>(null);
   const [isRegeneratingRanges, setIsRegeneratingRanges] = useState(false);
   const [regenRangesProgress, setRegenRangesProgress] = useState<string | null>(null);
   const regenRangesAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setShowBoundaryNotes(false);
+  }, [syncAuditReport]);
+
+  // Manual Scene Range Regeneration panel state
+  const [showManualRangePanel, setShowManualRangePanel] = useState(false);
+  const [manualRangeStart, setManualRangeStart] = useState<string>('1');
+  const [manualRangeEnd, setManualRangeEnd] = useState<string>('3');
 
   const audioUrlRef = useRef<string | null>(null);
   audioUrlRef.current = audioObjectUrl;
@@ -477,6 +499,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
       if (extracted.length === 0) {
         setErrorMessage('Ses kaydında çözümlenebilir konuşma metni bulunamadı.');
+        notifyWarning('Transkript boş döndü', 'Ses kaydında çözümlenebilir konuşma metni bulunamadı.');
+      } else {
+        notifySuccess('Transkript tamamlandı', `${extracted.length} zaman damgalı segment çıkarıldı.`);
       }
       setSegments(extracted);
       setActiveRightTab('transcript');
@@ -484,9 +509,10 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       if ((err as { name?: string })?.name === 'AbortError') {
         setErrorMessage('Transkript işlemi iptal edildi.');
       } else {
-        setErrorMessage(
-          err instanceof Error ? err.message : 'Transkript çıkarılırken beklenmeyen bir hata oluştu.'
-        );
+        const msg =
+          err instanceof Error ? err.message : 'Transkript çıkarılırken beklenmeyen bir hata oluştu.';
+        setErrorMessage(msg);
+        notifyError('Transkript hatası', msg);
       }
     } finally {
       setIsTranscribing(false);
@@ -534,15 +560,28 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
       setScenePlan(scenes);
       setPlanModelUsed(modelUsed);
+      const hasFallbackSplit = scenes.some((s) => s.isFallbackSplit);
+      if (hasFallbackSplit) {
+        notifyWarning(
+          'Sahne planı uyarı ile tamamlandı',
+          `${scenes.length} sahne üretildi (${modelUsed}), bazı aralıklarda yedek bölme uygulandı.`
+        );
+      } else {
+        notifySuccess(
+          'Sahne planı hazır',
+          `${scenes.length} sahne üretildi (${modelUsed}).`
+        );
+      }
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
         setPlanError('Sahne planı oluşturma işlemi iptal edildi.');
       } else {
-        setPlanError(
+        const msg =
           err instanceof Error
             ? err.message
-            : 'Hydrogen ile sahne planı oluşturulurken bir hata oluştu.'
-        );
+            : 'Sahne planı oluşturulurken bir hata oluştu.';
+        setPlanError(msg);
+        notifyError('Sahne planı hatası', msg);
       }
     } finally {
       setIsGeneratingPlan(false);
@@ -876,6 +915,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           scenes: activeScenes,
           chapterTitles: chapterEntries,
           totalDurationSec: effectiveDur,
+          maxSceneSec,
           mode,
         },
         settings,
@@ -902,18 +942,19 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       findProblematicSceneRanges(
         scenePlan,
         syncAuditReport?.sceneAudits || [],
-        segments
+        segments,
+        maxSceneSec
       ),
-    [scenePlan, syncAuditReport, segments]
+    [scenePlan, syncAuditReport, segments, maxSceneSec]
   );
 
-  const handleRegenerateProblematicSceneRanges = async () => {
+  const runRegenerateSceneRangesList = async (rangesInput: ProblematicSceneRange[]) => {
     if (
       isRegeneratingRanges ||
       isAuditingSync ||
       segments.length === 0 ||
       scenePlan.length === 0 ||
-      problematicSceneRanges.length === 0
+      rangesInput.length === 0
     ) {
       return;
     }
@@ -928,7 +969,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
     try {
       let workingPlan = [...scenePlan];
-      const rangesToFix = [...problematicSceneRanges];
+      const rangesToFix = [...rangesInput].sort((a, b) => a.startSceneIdx - b.startSceneIdx);
       const fixedLabels: string[] = [];
       const docContext = segments
         .slice(0, 6)
@@ -944,7 +985,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             ? `#${range.firstOrderNumber}`
             : `#${range.firstOrderNumber}–#${range.lastOrderNumber}`;
         setRegenRangesProgress(
-          `Yeniden planlanıyor (${step + 1}/${rangesToFix.length}): ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
+          rangesToFix.length === 1
+            ? `Yeniden planlanıyor: ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
+            : `Yeniden planlanıyor (${step + 1}/${rangesToFix.length}): ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
         );
 
         let prevStaticStreak = 0;
@@ -997,7 +1040,11 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
       setScenePlan(workingPlan);
       setSyncAuditSnapNotice(
-        `${fixedLabels.join(', ')} sıfır-kayma ile güncellendi (toplam ${workingPlan.length} sahne). 0-AI senkron kontrolü yenilendi.`
+        `${fixedLabels.join(', ')} sıfır-kayma ile güncellendi (toplam ${workingPlan.length} sahne; sağlam sahnelere ve Bölüm Başlıklarına dokunulmadı). 0-AI senkron kontrolü yenilendi.`
+      );
+      notifySuccess(
+        'Sahne aralığı yenilendi',
+        `${fixedLabels.join(', ')} güncellendi (toplam ${workingPlan.length} sahne).`
       );
       setIsRegeneratingRanges(false);
       setRegenRangesProgress(null);
@@ -1006,16 +1053,63 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       await handleRunSyncAudit('offline', workingPlan, true);
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') return;
-      setSyncAuditError(
+      const msg =
         err instanceof Error
           ? err.message
-          : 'Kaymış/tekrarlı sahne aralığı yeniden planlanırken hata oluştu.'
-      );
+          : 'Seçili sahne aralığı yeniden planlanırken hata oluştu.';
+      setSyncAuditError(msg);
+      notifyError('Aralık yenileme hatası', msg);
     } finally {
       setIsRegeneratingRanges(false);
       setRegenRangesProgress(null);
       regenRangesAbortRef.current = null;
     }
+  };
+
+  const handleRegenerateProblematicSceneRanges = async () => {
+    await runRegenerateSceneRangesList(problematicSceneRanges);
+  };
+
+  const handleRegenerateSingleRange = async (range: ProblematicSceneRange) => {
+    await runRegenerateSceneRangesList([range]);
+  };
+
+  const manualRangeSelection = useMemo(() => {
+    if (scenePlan.length === 0) return null;
+    const rawStart = Math.floor(Number(manualRangeStart));
+    const rawEnd = Math.floor(Number(manualRangeEnd));
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return null;
+    const clampedStartOrd = Math.max(1, Math.min(scenePlan.length, rawStart));
+    const clampedEndOrd = Math.max(clampedStartOrd, Math.min(scenePlan.length, rawEnd));
+    const startSceneIdx = clampedStartOrd - 1;
+    const endSceneIdx = clampedEndOrd - 1;
+    const rangeStartSec = startSceneIdx === 0 ? 0 : Number(scenePlan[startSceneIdx - 1].endSec.toFixed(2));
+    const rangeEndSec = Number(scenePlan[endSceneIdx].endSec.toFixed(2));
+    const durationSec = Math.max(0, Number((rangeEndSec - rangeStartSec).toFixed(2)));
+    const { startSegIdx, endSegIdx } = resolveSegmentRangeForWindow(
+      scenePlan,
+      startSceneIdx,
+      endSceneIdx,
+      segments
+    );
+    return {
+      startSceneIdx,
+      endSceneIdx,
+      firstOrderNumber: scenePlan[startSceneIdx].orderNumber,
+      lastOrderNumber: scenePlan[endSceneIdx].orderNumber,
+      startSegIdx,
+      endSegIdx,
+      rangeStartSec,
+      rangeEndSec,
+      durationSec,
+      sceneCount: endSceneIdx - startSceneIdx + 1,
+      reasons: ['Manuel aralık seçimi'],
+    };
+  }, [scenePlan, manualRangeStart, manualRangeEnd, segments]);
+
+  const handleRegenerateManualRange = async () => {
+    if (!manualRangeSelection) return;
+    await runRegenerateSceneRangesList([manualRangeSelection]);
   };
 
   const handleSnapDriftedChaptersToSilence = () => {
@@ -1155,8 +1249,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       stockQueries: sc.stockQueries,
       motionSpec: sc.motionSpec,
     }));
-    return validateTimelineEditorialRules(asTimelineScenes, studioFlow);
-  }, [scenePlan, studioFlow]);
+    return validateTimelineEditorialRules(asTimelineScenes, studioFlow, maxSceneSec);
+  }, [scenePlan, studioFlow, maxSceneSec]);
 
   const handleChangePlanSceneMediaType = (orderNumber: number, nextType: SceneMediaType) => {
     setScenePlan((prev) =>
@@ -1297,10 +1391,23 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       chapterEntries.length > 0
   );
   const sceneAuditByOrder = useMemo(() => {
-    const map = new Map<number, { status: 'ok' | 'warning' | 'drifted'; reason: string }>();
+    const map = new Map<
+      number,
+      {
+        status: 'ok' | 'warning' | 'drifted';
+        severity?: 'ok' | 'warning' | 'error';
+        issueCodes?: SyncAuditIssueCode[];
+        reason: string;
+      }
+    >();
     if (syncAuditReport?.sceneAudits) {
       for (const item of syncAuditReport.sceneAudits) {
-        map.set(item.orderNumber, { status: item.status, reason: item.reason });
+        map.set(item.orderNumber, {
+          status: item.status,
+          severity: item.severity,
+          issueCodes: item.issueCodes,
+          reason: item.reason,
+        });
       }
     }
     return map;
@@ -1335,20 +1442,51 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       );
     }
 
-    if (!syncAuditReport) return null;
+    if (!syncAuditReport) {
+      if (isRegeneratingRanges || syncAuditSnapNotice) {
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#D99B26]/35 bg-[#D99B26]/10 px-3.5 py-2.5 text-xs text-[#FDE68A]">
+            <div className="flex items-center gap-2">
+              {isRegeneratingRanges ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                  <span>{regenRangesProgress || 'Seçili sahne aralığı AI ile yenileniyor...'}</span>
+                </>
+              ) : (
+                <span className="text-emerald-300">✅ {syncAuditSnapNotice}</span>
+              )}
+            </div>
+          </div>
+        );
+      }
+      return null;
+    }
 
     const { summary, mathIssues, sceneAudits, chapterAudits, modelUsed, aiAuditNote } =
       syncAuditReport;
-    const flaggedScenes = sceneAudits.filter((s) => s.status !== 'ok');
+    const isMildBoundaryNote = (sc: (typeof sceneAudits)[number]) =>
+      sc.status === 'warning' &&
+      sc.severity !== 'error' &&
+      (Boolean(sc.issueCodes?.includes('boundary_lag')) ||
+        /komşu ±10 sn|hafif sınır kayması/i.test(sc.reason || ''));
+    const boundaryNoteScenes = sceneAudits.filter(isMildBoundaryNote);
+    const criticalFlaggedScenes = sceneAudits.filter(
+      (s) => s.status === 'drifted' || s.severity === 'error'
+    );
+    const otherWarningScenes = sceneAudits.filter(
+      (s) => s.status === 'warning' && !isMildBoundaryNote(s)
+    );
+    const actionableFlaggedScenes = [...criticalFlaggedScenes, ...otherWarningScenes];
     const driftedChapterItems = chapterAudits.filter(
       (c) => c.status === 'drifted' && typeof c.suggestedStartSec === 'number'
     );
-    const hasAnyWarning =
-      summary.warningScenes > 0 ||
-      summary.driftedScenes > 0 ||
+    const hasCriticalError =
+      criticalFlaggedScenes.length > 0 ||
+      (summary.giantScenes ?? 0) > 0 ||
+      (summary.cloneBlockScenes ?? 0) > 0 ||
       summary.mathIssueCount > 0 ||
-      summary.driftedChapters > 0 ||
       problematicSceneRanges.length > 0;
+    const hasNonBoundaryNotice = otherWarningScenes.length > 0 || summary.driftedChapters > 0;
 
     const rangeSummaryLabel = problematicSceneRanges
       .map((r) =>
@@ -1361,28 +1499,53 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     return (
       <div
         className={`space-y-2.5 rounded-md border px-3.5 py-3 text-xs ${
-          hasAnyWarning
-            ? 'border-amber-400/30 bg-amber-950/20 text-[#E2E8F0]'
-            : 'border-emerald-400/30 bg-emerald-950/20 text-[#E2E8F0]'
+          hasCriticalError
+            ? 'border-rose-500/45 bg-rose-950/20 text-[#E2E8F0]'
+            : hasNonBoundaryNotice
+              ? 'border-amber-400/25 bg-amber-950/15 text-[#E2E8F0]'
+              : 'border-emerald-400/30 bg-emerald-950/20 text-[#E2E8F0]'
         }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium">
-            {summary.totalScenes > 0 && (
+            {!hasCriticalError && summary.totalScenes > 0 && (
+              <>
+                <span className="font-semibold text-emerald-300">
+                  ✅ Plan üretime hazır (kritik kayma yok)
+                </span>
+                <span aria-hidden="true" className="text-white/25">·</span>
+                <span className="text-[#CBD5E1]">
+                  {summary.okScenes}/{summary.totalScenes} sahne tam senkron
+                </span>
+              </>
+            )}
+            {hasCriticalError && summary.totalScenes > 0 && (
               <span>
                 ✅ {summary.okScenes}/{summary.totalScenes} sahne tam senkron
               </span>
             )}
-            {summary.warningScenes > 0 && (
+            {otherWarningScenes.length > 0 && (
               <>
                 <span aria-hidden="true" className="text-white/25">·</span>
-                <span className="text-amber-300">⚠️ {summary.warningScenes} uyarı</span>
+                <span className="text-amber-300">⚠️ {otherWarningScenes.length} uyarı</span>
               </>
             )}
-            {summary.driftedScenes > 0 && (
+            {criticalFlaggedScenes.length > 0 && (
               <>
                 <span aria-hidden="true" className="text-white/25">·</span>
-                <span className="text-rose-300">❌ {summary.driftedScenes} kayma</span>
+                <span className="text-rose-300">
+                  ❌ {criticalFlaggedScenes.length} kritik sorun
+                  {(summary.giantScenes ?? 0) > 0 || (summary.cloneBlockScenes ?? 0) > 0
+                    ? ` (${[
+                        (summary.giantScenes ?? 0) > 0 ? `${summary.giantScenes} Dev Sahne` : '',
+                        (summary.cloneBlockScenes ?? 0) > 0
+                          ? `${summary.cloneBlockScenes} Klon`
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')})`
+                    : ''}
+                </span>
               </>
             )}
             {summary.mathIssueCount > 0 && (
@@ -1411,12 +1574,12 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {problematicSceneRanges.length > 0 && (
+            {problematicSceneRanges.length > 1 && (
               <button
                 type="button"
                 disabled={isRegeneratingRanges || isAuditingSync || isGeneratingPlan}
                 onClick={() => void handleRegenerateProblematicSceneRanges()}
-                title={`Sağlam sahnelere dokunmadan yalnızca sorunlu aralıkları (${rangeSummaryLabel}) tek API çağrısıyla yeniden planla`}
+                title={`Sağlam sahnelere ve Bölüm Başlıklarına dokunmadan tüm sorunlu aralıkları (${rangeSummaryLabel}) sırayla yenile`}
                 className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isRegeneratingRanges ? (
@@ -1425,7 +1588,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     <span>{regenRangesProgress || 'Yeniden planlanıyor...'}</span>
                   </>
                 ) : (
-                  <span>🔧 Kaymış / Tekrarlı Sahneleri Yeniden Planla ({rangeSummaryLabel})</span>
+                  <span>🔧 Tüm Sorunlu Aralıkları Yenile ({rangeSummaryLabel})</span>
                 )}
               </button>
             )}
@@ -1451,6 +1614,52 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             </button>
           </div>
         </div>
+
+        {/* One-Click Per-Block Regenerate Action Bar for Detected Giant / Clone / Drifted Ranges */}
+        {problematicSceneRanges.length > 0 && (
+          <div className="space-y-1.5 border-t border-white/[0.08] pt-2">
+            <p className="text-[11px] font-semibold text-rose-200">
+              Sorunlu Aralıklar (Sağlam sahnelere ve Bölüm Başlıklarına dokunmadan tek tıkla yenileyin):
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              {problematicSceneRanges.map((range) => {
+                const ordLabel =
+                  range.firstOrderNumber === range.lastOrderNumber
+                    ? `#${range.firstOrderNumber}`
+                    : `#${range.firstOrderNumber}–#${range.lastOrderNumber}`;
+                const timeLabel = `${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)}`;
+                const reasonTag = range.reasons.join(' · ');
+                return (
+                  <button
+                    key={`regen-block-${range.startSceneIdx}-${range.endSceneIdx}`}
+                    type="button"
+                    disabled={isRegeneratingRanges || isAuditingSync || isGeneratingPlan}
+                    onClick={() => void handleRegenerateSingleRange(range)}
+                    title={`${reasonTag} — Sadece ${ordLabel} (${timeLabel}) aralığını AI ile yeniden üret`}
+                    className="flex items-center gap-1.5 rounded-md border border-rose-400/55 bg-rose-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/35 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isRegeneratingRanges ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-rose-200" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5 text-rose-200" />
+                    )}
+                    <span>
+                      Bu Aralığı Yenile ({ordLabel} · {timeLabel})
+                    </span>
+                    {reasonTag && (
+                      <span className="rounded bg-black/30 px-1.5 py-0.5 text-[10px] font-normal text-rose-200/90">
+                        {reasonTag}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {isRegeneratingRanges && regenRangesProgress && (
+              <p className="text-[11px] text-rose-200/90">{regenRangesProgress}</p>
+            )}
+          </div>
+        )}
 
         {syncAuditSnapNotice && (
           <p className="text-[11px] font-medium text-emerald-300">✅ {syncAuditSnapNotice}</p>
@@ -1494,13 +1703,17 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           </div>
         )}
 
-        {flaggedScenes.length > 0 && (
+        {actionableFlaggedScenes.length > 0 && (
           <div className="space-y-1 border-t border-white/[0.07] pt-2">
-            <p className="text-[11px] font-semibold text-amber-300">
-              Dikkat Gerektiren Sahneler ({flaggedScenes.length}):
+            <p
+              className={`text-[11px] font-semibold ${
+                criticalFlaggedScenes.length > 0 ? 'text-rose-300' : 'text-amber-300'
+              }`}
+            >
+              Dikkat Gerektiren Sahneler ({actionableFlaggedScenes.length}):
             </p>
             <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
-              {flaggedScenes.map((sc) => (
+              {actionableFlaggedScenes.map((sc) => (
                 <div
                   key={`fs-${sc.orderNumber}`}
                   className="flex flex-wrap items-start gap-2 text-[11px]"
@@ -1515,10 +1728,12 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   </button>
                   <span
                     className={
-                      sc.status === 'drifted' ? 'font-semibold text-rose-300' : 'font-semibold text-amber-300'
+                      sc.status === 'drifted' || sc.severity === 'error'
+                        ? 'font-semibold text-rose-300'
+                        : 'font-semibold text-amber-300'
                     }
                   >
-                    {sc.status === 'drifted' ? 'Kayma' : 'Uyarı'}:
+                    {sc.status === 'drifted' || sc.severity === 'error' ? 'Kritik' : 'Uyarı'}:
                   </span>
                   <span className="text-[#CBD5E1]">
                     {sc.title} — {sc.reason || 'Transkriptle konu uyuşmazlığı tespit edildi.'}
@@ -1526,6 +1741,48 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {boundaryNoteScenes.length > 0 && (
+          <div className="border-t border-white/[0.07] pt-2">
+            <button
+              type="button"
+              onClick={() => setShowBoundaryNotes((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 rounded bg-white/[0.03] px-2.5 py-1.5 text-left text-[11px] text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-[#CBD5E1]"
+            >
+              <span>
+                ℹ️ {boundaryNoteScenes.length} hafif sınır notu (üretim için sorun değil — incelemek
+                için {showBoundaryNotes ? 'kapat' : 'aç'})
+              </span>
+              {showBoundaryNotes ? (
+                <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              )}
+            </button>
+            {showBoundaryNotes && (
+              <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pl-2 pr-1">
+                {boundaryNoteScenes.map((sc) => (
+                  <div
+                    key={`bn-${sc.orderNumber}`}
+                    className="flex flex-wrap items-start gap-2 text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSeekTo(sc.startSec)}
+                      className="shrink-0 font-mono text-[#D99B26] hover:underline"
+                      title="Bu saniyeden dinle"
+                    >
+                      #{sc.orderNumber} ({formatMMSS(sc.startSec)})
+                    </button>
+                    <span className="text-[#94A3B8]">
+                      {sc.title} — {sc.reason}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1557,7 +1814,18 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           </span>
           <span aria-hidden="true" className="text-white/20">·</span>
           <span>
-            Plan: <span className="font-mono text-[#E2E8F0]">gemini-4-hydrogen</span>
+            Plan:{' '}
+            <span
+              className={`font-mono ${
+                settings.llmProvider === 'custom_openai' ||
+                settings.llmProvider === 'custom_with_gemini_fallback' ||
+                settings.llmProvider === 'gemini_with_custom_fallback'
+                  ? 'text-sky-300'
+                  : 'text-[#E2E8F0]'
+              }`}
+            >
+              {formatActiveLlmLabel(settings)}
+            </span>
           </span>
           {hasStudioWork && !busy && (
             <>
@@ -2452,6 +2720,35 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
                       <button
                         type="button"
+                        disabled={busy || segments.length === 0 || scenePlan.length === 0}
+                        onClick={() => {
+                          setShowManualRangePanel((prev) => {
+                            const next = !prev;
+                            if (next && problematicSceneRanges.length > 0) {
+                              setManualRangeStart(String(problematicSceneRanges[0].firstOrderNumber));
+                              setManualRangeEnd(String(problematicSceneRanges[0].lastOrderNumber));
+                            } else if (next) {
+                              setManualRangeStart('1');
+                              setManualRangeEnd(String(Math.min(scenePlan.length, 3)));
+                            }
+                            return next;
+                          });
+                        }}
+                        title="İstediğiniz #başlangıç–#bitiş sahne aralığını sağlam sahnelere ve Bölüm Başlıklarına dokunmadan AI ile yeniden üretin"
+                        className={`flex items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                          showManualRangePanel
+                            ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
+                            : 'border-sky-400/35 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20'
+                        }`}
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${isRegeneratingRanges ? 'animate-spin' : ''}`}
+                        />
+                        <span>Aralık Yenile</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => copyToClipboard(unifiedPlanTxt, 'all-plan')}
                         className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:text-[#F1F5F9]"
                       >
@@ -2488,8 +2785,93 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     </div>
                   </div>
 
+                  {/* Always-Accessible Manual Scene Range Regenerator Panel */}
+                  {showManualRangePanel && scenePlan.length > 0 && (
+                    <div className="space-y-2 rounded-md border border-sky-400/35 bg-sky-950/20 px-3.5 py-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-sky-200">
+                            Manuel Aralık Yenileme:
+                          </span>
+                          <label className="flex items-center gap-1 text-[11px] text-[#CBD5E1]">
+                            <span>Başlangıç Sahne #</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={scenePlan.length}
+                              value={manualRangeStart}
+                              onChange={(e) => setManualRangeStart(e.target.value)}
+                              className="w-16 rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 font-mono text-xs text-[#F1F5F9] focus:border-sky-400/60 focus:outline-none"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1 text-[11px] text-[#CBD5E1]">
+                            <span>Bitiş Sahne #</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={scenePlan.length}
+                              value={manualRangeEnd}
+                              onChange={(e) => setManualRangeEnd(e.target.value)}
+                              className="w-16 rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 font-mono text-xs text-[#F1F5F9] focus:border-sky-400/60 focus:outline-none"
+                            />
+                          </label>
+                          {manualRangeSelection && (
+                            <span className="rounded border border-white/[0.08] bg-[#0B0F17]/70 px-2 py-0.5 font-mono text-[11px] text-sky-200">
+                              #{manualRangeSelection.firstOrderNumber}–#{manualRangeSelection.lastOrderNumber} ·{' '}
+                              {formatMMSS(manualRangeSelection.rangeStartSec)}–
+                              {formatMMSS(manualRangeSelection.rangeEndSec)} (
+                              {Math.round(manualRangeSelection.durationSec)} sn ·{' '}
+                              {manualRangeSelection.sceneCount} sahne)
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={
+                              !manualRangeSelection ||
+                              isRegeneratingRanges ||
+                              isAuditingSync ||
+                              isGeneratingPlan ||
+                              segments.length === 0
+                            }
+                            onClick={() => void handleRegenerateManualRange()}
+                            className="flex items-center gap-1.5 rounded-md bg-sky-400 px-3 py-1.5 text-[11px] font-semibold text-[#0B0F17] transition-colors hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {isRegeneratingRanges ? (
+                              <>
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                <span>{regenRangesProgress || 'Yenileniyor...'}</span>
+                              </>
+                            ) : (
+                              <>
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                <span>Seçili Aralığı AI ile Yenile</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowManualRangePanel(false)}
+                            aria-label="Manuel aralık panelini kapat"
+                            className="rounded p-1 text-[#94A3B8] hover:text-[#F1F5F9]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Sadece seçili zaman aralığı Maks. {maxSceneSec} sn kuralı ve mevcut hibrit dağılımla yeniden üretilir; aralık dışındaki sağlam sahnelere ve Bölüm Başlıklarına hiç dokunulmaz.
+                      </p>
+                    </div>
+                  )}
+
                   {/* Editorial Validation Summary Bar */}
-                  <EditorialSummaryBar report={planEditorialReport} compact />
+                  <EditorialSummaryBar
+                    report={planEditorialReport}
+                    compact
+                    hideZeroAiVideo={(studioFlow.sceneRatios?.ai_video ?? 0) <= 0}
+                  />
 
                   {/* 2-Layer Sync & Drift Audit Summary Card */}
                   {renderSyncAuditCard()}
@@ -2556,12 +2938,32 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                                         <span
                                           title={auditInfo.reason || 'Senkron uyarısı'}
                                           className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
-                                            auditInfo.status === 'drifted'
-                                              ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+                                            auditInfo.severity === 'error' || auditInfo.status === 'drifted'
+                                              ? 'border-rose-400/45 bg-rose-500/15 text-rose-200'
                                               : 'border-amber-400/40 bg-amber-500/15 text-amber-200'
                                           }`}
                                         >
-                                          {auditInfo.status === 'drifted' ? '❌ Kayma' : '⚠️ Uyarı'}
+                                          {auditInfo.issueCodes?.includes('giant_scene') &&
+                                          auditInfo.issueCodes?.includes('clone_block')
+                                            ? '❌ Dev Sahne · Klon'
+                                            : auditInfo.issueCodes?.includes('giant_scene')
+                                              ? '❌ Dev Sahne'
+                                              : auditInfo.issueCodes?.includes('clone_block')
+                                                ? '❌ Klon Blok'
+                                                : auditInfo.status === 'drifted'
+                                                  ? '❌ Kayma'
+                                                  : '⚠️ Uyarı'}
+                                        </span>
+                                      )}
+                                      {item.isFallbackSplit && (
+                                        <span
+                                          title={
+                                            item.warningNote ||
+                                            'Yedek bölme uygulandı — bu aralığı AI ile yenilemeniz önerilir.'
+                                          }
+                                          className="inline-flex items-center rounded border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200"
+                                        >
+                                          ⚠️ Yedek Bölme
                                         </span>
                                       )}
                                     </div>

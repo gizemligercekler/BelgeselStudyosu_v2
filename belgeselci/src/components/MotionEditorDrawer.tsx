@@ -3,22 +3,40 @@ import {
   AlertCircle,
   Check,
   Code2,
+  Image as ImageIcon,
   Loader2,
   Play,
   Plus,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
-import { CinematicSceneTheme, SceneMotionSpec, TimelineScene } from '../types/editor';
-import { saveCustomMotionHtml } from '../services/editorApi';
+import {
+  AnnotatedPhotoCallout,
+  CinematicSceneTheme,
+  EditorSettings,
+  ParallaxAtmosphere,
+  SceneMotionSpec,
+  StudioFlowSettings,
+  TimelineScene,
+} from '../types/editor';
+import {
+  generateCustomMotionHtmlWithAi,
+  saveCustomMotionHtml,
+} from '../services/editorApi';
+import { buildProjectMediaUrl } from '../utils/sceneMediaMeta';
+import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 
 type MotionTemplateChoice =
+  | 'annotated_photo'
+  | 'parallax_stage'
+  | 'split_compare'
   | 'highlighter_doc'
+  | 'cinematic_scene'
   | 'data_chart'
   | 'timeline_bar'
   | 'route_map'
-  | 'cinematic_scene'
   | 'custom_html';
 
 const CINEMATIC_THEME_OPTIONS: ReadonlyArray<{
@@ -33,11 +51,41 @@ const CINEMATIC_THEME_OPTIONS: ReadonlyArray<{
   { value: 'evolution_tree', label: 'Yaşam & Medeniyet Ağacı', desc: 'Kökten dallara altın ışıkla çizilen ağaç' },
 ];
 
+const PARALLAX_ATMOSPHERE_OPTIONS: ReadonlyArray<{
+  value: ParallaxAtmosphere;
+  label: string;
+  desc: string;
+}> = [
+  { value: 'dust_rays', label: 'Güneş Huzmesi + Altın Toz (dust_rays)', desc: 'Sıcak hacimsel ışık ışınları ve süzülen toz' },
+  { value: 'embers', label: 'Yükselen Ateş Közleri (embers)', desc: 'Sıcak ocak parıltısı ve yükselen kıvılcımlar' },
+  { value: 'mist', label: 'Antik Sis & Pus (mist)', desc: 'Katmanlı serin sis tabakaları' },
+  { value: 'stars', label: 'Gece Yıldızları (stars)', desc: 'Yıldızlı gökyüzü ve gök taşı parıltısı' },
+];
+
 const TEMPLATE_OPTIONS: ReadonlyArray<{
   value: MotionTemplateChoice;
   label: string;
   desc: string;
+  badge?: string;
 }> = [
+  {
+    value: 'annotated_photo',
+    label: 'İşaretçili Fotoğraf',
+    desc: 'Vox/BBC stili 2.5D Ken Burns + odak halkaları ve buzlu cam açıklama kartları',
+    badge: 'v3',
+  },
+  {
+    value: 'parallax_stage',
+    label: '2.5D Paralaks Sahne',
+    desc: 'CSS 3D derinlik + deterministik atmosfer (ışık huzmesi/köz/sis/yıldız)',
+    badge: 'v3',
+  },
+  {
+    value: 'split_compare',
+    label: 'Önce / Sonra Karşılaştırma',
+    desc: 'İki dönem veya kavramı sıcak/soğuk görsel kontrastla karşılaştırır',
+    badge: 'v3',
+  },
   {
     value: 'highlighter_doc',
     label: 'Belge / Fosforlu Kalem',
@@ -45,7 +93,7 @@ const TEMPLATE_OPTIONS: ReadonlyArray<{
   },
   {
     value: 'cinematic_scene',
-    label: 'Atmosferik Sahne (Cennet / Tapınak / Kozmos / Çöl / Ağaç)',
+    label: 'Atmosferik Sahne',
     desc: 'Soyut ve manevi anlatılar için 5 temalı sinematik sahne animasyonu',
   },
   {
@@ -65,8 +113,9 @@ const TEMPLATE_OPTIONS: ReadonlyArray<{
   },
   {
     value: 'custom_html',
-    label: 'Özel HTML (Gemini 4 Neon)',
-    desc: 'window.setTime(t, duration) uyumlu tek-dosya HTML yapıştır',
+    label: 'AI Özel İnteraktif (HTML)',
+    desc: 'window.setTime(t, duration) uyumlu sıfırdan interaktif HTML/SVG/Canvas',
+    badge: 'AI',
   },
 ];
 
@@ -91,6 +140,8 @@ interface RouteMapStop {
 interface MotionEditorDrawerProps {
   scene: TimelineScene;
   projectSlug: string;
+  studioFlow: StudioFlowSettings;
+  settings: EditorSettings;
   isRendering: boolean;
   onEnsureProjectSlug: () => Promise<string>;
   onSaveSpec: (nextSpec: SceneMotionSpec) => void;
@@ -99,9 +150,14 @@ interface MotionEditorDrawerProps {
 }
 
 function getInitialTemplate(spec?: SceneMotionSpec): MotionTemplateChoice {
-  if (spec?.customHtmlPath || spec?.template === 'custom_html') return 'custom_html';
+  if (spec?.customHtmlPath || spec?.inlineHtml || spec?.template === 'custom_html') {
+    return 'custom_html';
+  }
   const t = spec?.template;
   if (
+    t === 'annotated_photo' ||
+    t === 'parallax_stage' ||
+    t === 'split_compare' ||
     t === 'data_chart' ||
     t === 'timeline_bar' ||
     t === 'route_map' ||
@@ -127,9 +183,19 @@ function normalizeCinematicTheme(raw: unknown): CinematicSceneTheme {
   return 'sacred_temple';
 }
 
+function normalizeParallaxAtmosphere(raw: unknown): ParallaxAtmosphere {
+  const s = String(raw || '').trim();
+  if (s === 'dust_rays' || s === 'embers' || s === 'mist' || s === 'stars') {
+    return s;
+  }
+  return 'dust_rays';
+}
+
 export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   scene,
   projectSlug,
+  studioFlow,
+  settings,
   isRendering,
   onEnsureProjectSlug,
   onSaveSpec,
@@ -141,7 +207,126 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     getInitialTemplate(scene.motionSpec)
   );
 
-  // 1. highlighter_doc fields
+  // Shared v3 backdrop image & AI Studio backdrop queue controls
+  const [imagePath, setImagePath] = useState<string>(() => {
+    const p =
+      (typeof rawData.imagePath === 'string' && rawData.imagePath.trim()) ||
+      (typeof rawData.backgroundImage === 'string' && rawData.backgroundImage.trim()) ||
+      '';
+    return p;
+  });
+  const [leftImagePath, setLeftImagePath] = useState<string>(() =>
+    typeof rawData.leftImagePath === 'string' ? rawData.leftImagePath.trim() : ''
+  );
+  const [rightImagePath, setRightImagePath] = useState<string>(() =>
+    typeof rawData.rightImagePath === 'string' ? rawData.rightImagePath.trim() : ''
+  );
+  const [needsAiBackdrop, setNeedsAiBackdrop] = useState<boolean>(
+    rawData.needsAiBackdrop === true
+  );
+  const [backdropPickerTarget, setBackdropPickerTarget] = useState<
+    'main' | 'left' | 'right' | null
+  >(null);
+
+  // New v3: 1) annotated_photo fields
+  const [apBadge, setApBadge] = useState<string>(
+    typeof rawData.badge === 'string' && rawData.badge
+      ? rawData.badge
+      : scene.era || 'TARİHSEL İNCELEME'
+  );
+  const [apTitle, setApTitle] = useState<string>(
+    typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
+  );
+  const [apCallouts, setApCallouts] = useState<AnnotatedPhotoCallout[]>(() => {
+    const arr = Array.isArray(rawData.callouts)
+      ? (rawData.callouts as Array<{ x?: unknown; y?: unknown; label?: unknown; detail?: unknown }>)
+          .map((c, idx) => ({
+            x: Number.isFinite(Number(c?.x)) ? Number(c.x) : 30 + idx * 22,
+            y: Number.isFinite(Number(c?.y)) ? Number(c.y) : 44 + (idx % 2) * 18,
+            label: String(c?.label || '').trim(),
+            detail: String(c?.detail || '').trim(),
+          }))
+          .filter((c) => c.label)
+      : [];
+    return arr.length > 0
+      ? arr
+      : [
+          {
+            x: 32,
+            y: 44,
+            label: scene.cleanTitle,
+            detail: (scene.matchedExcerpt || '').slice(0, 110),
+          },
+          {
+            x: 68,
+            y: 40,
+            label: scene.era || 'Mimari Detay',
+            detail: 'Dönemin özgün yapısal ve tarihsel unsuru.',
+          },
+        ];
+  });
+
+  // New v3: 2) parallax_stage fields
+  const [psAtmosphere, setPsAtmosphere] = useState<ParallaxAtmosphere>(() =>
+    normalizeParallaxAtmosphere(rawData.atmosphere)
+  );
+  const [psEra, setPsEra] = useState<string>(
+    typeof rawData.era === 'string'
+      ? rawData.era
+      : typeof rawData.year === 'string'
+        ? rawData.year
+        : scene.era || ''
+  );
+  const [psTitle, setPsTitle] = useState<string>(
+    typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
+  );
+  const [psSubtitle, setPsSubtitle] = useState<string>(
+    typeof rawData.subtitle === 'string'
+      ? rawData.subtitle
+      : typeof rawData.caption === 'string'
+        ? rawData.caption
+        : scene.matchedExcerpt || ''
+  );
+  const [psLayout, setPsLayout] = useState<'bottom' | 'left'>(
+    rawData.layout === 'left' ? 'left' : 'bottom'
+  );
+
+  // New v3: 3) split_compare fields
+  const [scEra, setScEra] = useState<string>(
+    typeof rawData.era === 'string' ? rawData.era : scene.era || 'KARŞILAŞTIRMALI ANALİZ'
+  );
+  const [scTitle, setScTitle] = useState<string>(
+    typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
+  );
+  const [scLeftTitle, setScLeftTitle] = useState<string>(
+    typeof rawData.leftTitle === 'string' && rawData.leftTitle ? rawData.leftTitle : 'Önceki Dönem'
+  );
+  const [scLeftSubtitle, setScLeftSubtitle] = useState<string>(
+    typeof rawData.leftSubtitle === 'string' ? rawData.leftSubtitle : ''
+  );
+  const [scLeftPointsText, setScLeftPointsText] = useState<string>(() => {
+    const arr = Array.isArray(rawData.leftPoints)
+      ? rawData.leftPoints.map((p) => String(p || '').trim()).filter(Boolean)
+      : [];
+    return arr.length > 0 ? arr.join('\n') : 'Geleneksel dönem düzeni\nYerel kaynaklara dayalı yapı';
+  });
+  const [scRightTitle, setScRightTitle] = useState<string>(
+    typeof rawData.rightTitle === 'string' && rawData.rightTitle ? rawData.rightTitle : 'Yeni Dönem'
+  );
+  const [scRightSubtitle, setScRightSubtitle] = useState<string>(
+    typeof rawData.rightSubtitle === 'string' ? rawData.rightSubtitle : ''
+  );
+  const [scRightPointsText, setScRightPointsText] = useState<string>(() => {
+    const arr = Array.isArray(rawData.rightPoints)
+      ? rawData.rightPoints.map((p) => String(p || '').trim()).filter(Boolean)
+      : [];
+    return arr.length > 0 ? arr.join('\n') : 'Dönüştürücü mimari ve sosyal yapı\nKalıcı ortak bellek';
+  });
+  const [scVerdict, setScVerdict] = useState<string>(
+    typeof rawData.verdict === 'string' ? rawData.verdict : ''
+  );
+
+  // Classic 1. highlighter_doc fields
   const [sourceLabel, setSourceLabel] = useState<string>(
     typeof rawData.sourceLabel === 'string' && rawData.sourceLabel
       ? rawData.sourceLabel
@@ -162,7 +347,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     return arr.join('\n');
   });
 
-  // 2. data_chart fields
+  // Classic 2. data_chart fields
   const [chartTitle, setChartTitle] = useState<string>(
     typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
   );
@@ -193,7 +378,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         ];
   });
 
-  // 3. timeline_bar fields
+  // Classic 3. timeline_bar fields
   const [timelineTitle, setTimelineTitle] = useState<string>(
     typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
   );
@@ -215,7 +400,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         ];
   });
 
-  // 4. route_map fields
+  // Classic 4. route_map fields
   const [mapTitle, setMapTitle] = useState<string>(
     typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
   );
@@ -243,7 +428,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         ];
   });
 
-  // 5. cinematic_scene fields
+  // Classic 5. cinematic_scene fields
   const [cinematicTheme, setCinematicTheme] = useState<CinematicSceneTheme>(() =>
     normalizeCinematicTheme(rawData.theme)
   );
@@ -268,7 +453,9 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   });
 
   // 6. custom_html fields
-  const [customHtmlCode, setCustomHtmlCode] = useState<string>('');
+  const [customHtmlCode, setCustomHtmlCode] = useState<string>(
+    scene.motionSpec?.inlineHtml || ''
+  );
   const [savedCustomHtmlPath, setSavedCustomHtmlPath] = useState<string>(
     scene.motionSpec?.customHtmlPath || ''
   );
@@ -276,15 +463,101 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   const [localError, setLocalError] = useState<string | null>(null);
   const [localSuccess, setLocalSuccess] = useState<string | null>(null);
   const [isSavingHtml, setIsSavingHtml] = useState(false);
+  const [isGeneratingAiHtml, setIsGeneratingAiHtml] = useState(false);
+
+  const attachSharedBackdropFields = (base: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...base };
+    if (template === 'split_compare') {
+      if (leftImagePath.trim()) out.leftImagePath = leftImagePath.trim();
+      if (rightImagePath.trim()) out.rightImagePath = rightImagePath.trim();
+      if (imagePath.trim()) out.imagePath = imagePath.trim();
+    } else if (imagePath.trim()) {
+      out.imagePath = imagePath.trim();
+    }
+    if (needsAiBackdrop) {
+      out.needsAiBackdrop = true;
+    }
+    if (typeof rawData.visualPrompt === 'string' && rawData.visualPrompt.trim()) {
+      out.visualPrompt = rawData.visualPrompt.trim();
+    }
+    return out;
+  };
 
   const buildMotionSpec = (customPathOverride?: string): SceneMotionSpec => {
     const existingRendered = scene.motionSpec?.renderedPath;
+
     if (template === 'custom_html') {
       return {
         template: 'custom_html',
         customHtmlPath: customPathOverride ?? savedCustomHtmlPath,
         ...(existingRendered ? { renderedPath: existingRendered } : {}),
-        data: {},
+        data: attachSharedBackdropFields({
+          title: scene.cleanTitle,
+          era: scene.era || '',
+          subtitle: scene.matchedExcerpt || '',
+        }),
+      };
+    }
+
+    if (template === 'annotated_photo') {
+      return {
+        template: 'annotated_photo',
+        ...(existingRendered ? { renderedPath: existingRendered } : {}),
+        data: attachSharedBackdropFields({
+          badge: apBadge.trim() || scene.era || 'TARİHSEL İNCELEME',
+          title: apTitle.trim() || scene.cleanTitle,
+          callouts: apCallouts
+            .map((c) => ({
+              x: Math.max(8, Math.min(92, Number(c.x) || 50)),
+              y: Math.max(12, Math.min(88, Number(c.y) || 50)),
+              label: c.label.trim(),
+              ...(c.detail?.trim() ? { detail: c.detail.trim() } : {}),
+            }))
+            .filter((c) => c.label.length > 0)
+            .slice(0, 3),
+        }),
+      };
+    }
+
+    if (template === 'parallax_stage') {
+      return {
+        template: 'parallax_stage',
+        ...(existingRendered ? { renderedPath: existingRendered } : {}),
+        data: attachSharedBackdropFields({
+          atmosphere: psAtmosphere,
+          era: psEra.trim(),
+          title: psTitle.trim() || scene.cleanTitle,
+          subtitle: psSubtitle.trim(),
+          layout: psLayout,
+        }),
+      };
+    }
+
+    if (template === 'split_compare') {
+      const leftPoints = scLeftPointsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 4);
+      const rightPoints = scRightPointsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 4);
+      return {
+        template: 'split_compare',
+        ...(existingRendered ? { renderedPath: existingRendered } : {}),
+        data: attachSharedBackdropFields({
+          era: scEra.trim(),
+          title: scTitle.trim() || scene.cleanTitle,
+          leftTitle: scLeftTitle.trim() || 'Önce',
+          leftSubtitle: scLeftSubtitle.trim(),
+          leftPoints,
+          rightTitle: scRightTitle.trim() || 'Sonra',
+          rightSubtitle: scRightSubtitle.trim(),
+          rightPoints,
+          verdict: scVerdict.trim(),
+        }),
       };
     }
 
@@ -297,13 +570,13 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       return {
         template: 'cinematic_scene',
         ...(existingRendered ? { renderedPath: existingRendered } : {}),
-        data: {
+        data: attachSharedBackdropFields({
           theme: cinematicTheme,
           eraLabel: cinematicEraLabel.trim(),
           headline: cinematicHeadline.trim() || scene.cleanTitle,
           subtext: cinematicSubtext.trim(),
           keywords,
-        },
+        }),
       };
     }
 
@@ -311,7 +584,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       return {
         template: 'data_chart',
         ...(existingRendered ? { renderedPath: existingRendered } : {}),
-        data: {
+        data: attachSharedBackdropFields({
           title: chartTitle.trim() || scene.cleanTitle,
           subtitle: chartSubtitle.trim(),
           chartType,
@@ -319,7 +592,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
           items: chartItems
             .map((it) => ({ label: it.label.trim(), value: Number(it.value) || 0 }))
             .filter((it) => it.label.length > 0),
-        },
+        }),
       };
     }
 
@@ -327,7 +600,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       return {
         template: 'timeline_bar',
         ...(existingRendered ? { renderedPath: existingRendered } : {}),
-        data: {
+        data: attachSharedBackdropFields({
           title: timelineTitle.trim() || scene.cleanTitle,
           events: timelineEvents
             .map((ev) => ({
@@ -336,7 +609,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
               ...(ev.highlight ? { highlight: true } : {}),
             }))
             .filter((ev) => ev.year.length > 0 || ev.label.length > 0),
-        },
+        }),
       };
     }
 
@@ -344,7 +617,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       return {
         template: 'route_map',
         ...(existingRendered ? { renderedPath: existingRendered } : {}),
-        data: {
+        data: attachSharedBackdropFields({
           title: mapTitle.trim() || scene.cleanTitle,
           region: mapRegion.trim() || 'Tarihsel Coğrafya',
           stops: mapStops
@@ -355,7 +628,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
               y: Math.max(0, Math.min(100, Number(st.y) || 50)),
             }))
             .filter((st) => st.name.length > 0),
-        },
+        }),
       };
     }
 
@@ -366,12 +639,12 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     return {
       template: 'highlighter_doc',
       ...(existingRendered ? { renderedPath: existingRendered } : {}),
-      data: {
+      data: attachSharedBackdropFields({
         sourceLabel: sourceLabel.trim() || scene.era || scene.cleanTitle,
         excerpt: excerpt.trim() || scene.cleanTitle,
         highlights,
         paperStyle,
-      },
+      }),
     };
   };
 
@@ -393,9 +666,63 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       }
     }
     if (!savedCustomHtmlPath) {
-      throw new Error('Lütfen önce özel HTML kodunu yapıştırın.');
+      throw new Error('Lütfen önce özel HTML kodunu yapıştırın veya "AI ile Özel Animasyon Kodu Üret" butonunu kullanın.');
     }
     return savedCustomHtmlPath;
+  };
+
+  const handleGenerateAiCustomHtml = async () => {
+    if (isGeneratingAiHtml || isRendering || isSavingHtml) return;
+    setLocalError(null);
+    setLocalSuccess(null);
+    setIsGeneratingAiHtml(true);
+    try {
+      const slug = projectSlug || (await onEnsureProjectSlug());
+      const res = await generateCustomMotionHtmlWithAi(settings, {
+        projectSlug: slug,
+        sceneId: scene.id,
+        orderNumber: scene.orderNumber,
+        title: scene.cleanTitle,
+        era: scene.era,
+        transcriptExcerpt: scene.matchedExcerpt || scene.transcriptSnippet || scene.cleanTitle,
+        durationSec: scene.renderDurationSec || scene.durationSec,
+        imagePath: imagePath.trim() || undefined,
+        visualPrompt:
+          (typeof rawData.visualPrompt === 'string' && rawData.visualPrompt.trim()) ||
+          scene.imagePrompt,
+      });
+
+      setTemplate('custom_html');
+      setCustomHtmlCode(res.html);
+      const nextCustomPath = res.relativePath || savedCustomHtmlPath;
+      if (nextCustomPath) {
+        setSavedCustomHtmlPath(nextCustomPath);
+      }
+
+      const nextSpec: SceneMotionSpec = {
+        template: 'custom_html',
+        ...(nextCustomPath ? { customHtmlPath: nextCustomPath } : {}),
+        ...(scene.motionSpec?.renderedPath ? { renderedPath: scene.motionSpec.renderedPath } : {}),
+        data: {
+          title: scene.cleanTitle,
+          era: scene.era || '',
+          subtitle: scene.matchedExcerpt || '',
+          ...(imagePath.trim() ? { imagePath: imagePath.trim() } : {}),
+          ...(needsAiBackdrop ? { needsAiBackdrop: true } : {}),
+          ...(res.usesSceneImage ? { usesSceneImage: true } : {}),
+        },
+      };
+      onSaveSpec(nextSpec);
+      setLocalSuccess(
+        `✨ Özel interaktif 1080p HTML kodu üretildi ve kaydedildi (${res.modelUsed}${res.usesSceneImage ? ' · {{SCENE_IMAGE}} destekli' : ''}).`
+      );
+    } catch (err) {
+      setLocalError(
+        err instanceof Error ? err.message : 'AI ile özel animasyon HTML kodu üretilemedi.'
+      );
+    } finally {
+      setIsGeneratingAiHtml(false);
+    }
   };
 
   const handleSaveOnly = async () => {
@@ -425,7 +752,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     }
   };
 
-  const busy = isRendering || isSavingHtml;
+  const busy = isRendering || isSavingHtml || isGeneratingAiHtml;
+  const mainThumbUrl = buildProjectMediaUrl(projectSlug, imagePath);
+  const leftThumbUrl = buildProjectMediaUrl(projectSlug, leftImagePath);
+  const rightThumbUrl = buildProjectMediaUrl(projectSlug, rightImagePath);
 
   return (
     <div
@@ -434,10 +764,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Sparkles className="h-4 w-4 text-violet-400" />
           <span className="text-xs font-semibold text-[#F1F5F9]">
-            Sahne #{scene.orderNumber} — Animasyon Düzenleyici (1920×1080 · 30fps)
+            Sahne #{scene.orderNumber} — Animasyon Düzenleyici (1920×1080 · 30fps · v3)
           </span>
           {scene.motionSpec?.renderedPath && (
             <span className="rounded border border-emerald-500/35 bg-emerald-950/30 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
@@ -445,17 +775,38 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9]"
-          aria-label="Animasyon düzenleyiciyi kapat"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleGenerateAiCustomHtml()}
+            title="Aktif AI (Hydrogen → Colab Qwen 4 / 3.8) ile bu sahneye özel 1080p interaktif SVG/Canvas HTML animasyon kodu üret"
+            className="flex items-center gap-1.5 rounded-md border border-fuchsia-400/50 bg-fuchsia-500/15 px-2.5 py-1 text-[11px] font-semibold text-fuchsia-100 transition-colors hover:bg-fuchsia-500/25 disabled:opacity-50"
+          >
+            {isGeneratingAiHtml ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-fuchsia-300" />
+                <span>AI Kodu Üretiliyor...</span>
+              </>
+            ) : (
+              <>
+                <Wand2 className="h-3.5 w-3.5 text-fuchsia-300" />
+                <span>✨ AI ile Özel Animasyon Kodu Üret</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9]"
+            aria-label="Animasyon düzenleyiciyi kapat"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Template Selector */}
+      {/* Template Selector (9 choices: 8 built-in + custom_html) */}
       <div className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
         {TEMPLATE_OPTIONS.map((opt) => {
           const active = template === opt.value;
@@ -470,20 +821,535 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 setLocalSuccess(null);
               }}
               title={opt.desc}
-              className={`rounded-md border px-2.5 py-2 text-left text-[11px] font-medium transition-colors ${
+              className={`flex items-center justify-between gap-1.5 rounded-md border px-2.5 py-2 text-left text-[11px] font-medium transition-colors ${
                 active
                   ? 'border-violet-400/70 bg-violet-500/20 text-violet-100'
                   : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
               }`}
             >
-              {opt.label}
+              <span className="truncate">{opt.label}</span>
+              {opt.badge && (
+                <span
+                  className={`shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-bold ${
+                    opt.badge === 'AI'
+                      ? 'bg-fuchsia-500/25 text-fuchsia-200'
+                      : 'bg-amber-500/20 text-amber-200'
+                  }`}
+                >
+                  {opt.badge}
+                </span>
+              )}
             </button>
           );
         })}
       </div>
 
+      {/* Shared v3: 🖼️ Animasyon Görseli & ✨ AI Studio Arka Plan Kuyruğu */}
+      <div className="mt-3 space-y-2.5 rounded-md border border-amber-400/25 bg-amber-950/10 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
+            <span className="text-[11px] font-semibold text-[#FDE68A]">
+              🖼️ Animasyon Görseli {template === 'split_compare' ? '(Sol & Sağ Arka Plan)' : '(Opsiyonel 2.5D / Arka Plan)'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={busy}
+            role="switch"
+            aria-checked={needsAiBackdrop}
+            onClick={() => setNeedsAiBackdrop((v) => !v)}
+            title="Açık olduğunda AIStudioBot (Nano Banana 2.1) bu animasyon sahnesi için 2K arka plan görseli üretip imagePath alanına bağlar"
+            className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+              needsAiBackdrop
+                ? 'border-amber-400/70 bg-amber-500/25 text-amber-100'
+                : 'border-white/[0.12] bg-[#131924] text-[#94A3B8] hover:border-amber-400/40 hover:text-[#FDE68A]'
+            }`}
+          >
+            <Sparkles className="h-3 w-3" />
+            <span>
+              {needsAiBackdrop
+                ? '✨ AI Studio Arka Plan Kuyruğunda'
+                : '✨ AI Studio ile Arka Plan Üret'}
+            </span>
+          </button>
+        </div>
+
+        {template === 'split_compare' ? (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {/* Left Image */}
+            <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/80 px-2.5 py-1.5">
+              <div className="flex min-w-0 items-center gap-2">
+                {leftThumbUrl ? (
+                  <img
+                    src={leftThumbUrl}
+                    alt=""
+                    className="h-9 w-14 shrink-0 rounded object-cover border border-amber-400/40"
+                  />
+                ) : (
+                  <div className="flex h-9 w-14 shrink-0 items-center justify-center rounded border border-white/[0.08] bg-[#131924] text-[10px] text-[#64748B]">
+                    Sol
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-[10px] font-medium text-amber-200">Sol Görsel (leftImagePath)</p>
+                  <p className="truncate font-mono text-[10px] text-[#94A3B8]">
+                    {leftImagePath || 'Prosedürel sıcak fon'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    setBackdropPickerTarget((prev) => (prev === 'left' ? null : 'left'))
+                  }
+                  className="rounded border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/25"
+                >
+                  Seç
+                </button>
+                {leftImagePath && (
+                  <button
+                    type="button"
+                    onClick={() => setLeftImagePath('')}
+                    className="rounded p-1 text-[#64748B] hover:text-rose-400"
+                    title="Sol görseli temizle"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Right Image */}
+            <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/80 px-2.5 py-1.5">
+              <div className="flex min-w-0 items-center gap-2">
+                {rightThumbUrl ? (
+                  <img
+                    src={rightThumbUrl}
+                    alt=""
+                    className="h-9 w-14 shrink-0 rounded object-cover border border-sky-400/40"
+                  />
+                ) : (
+                  <div className="flex h-9 w-14 shrink-0 items-center justify-center rounded border border-white/[0.08] bg-[#131924] text-[10px] text-[#64748B]">
+                    Sağ
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-[10px] font-medium text-sky-200">Sağ Görsel (rightImagePath)</p>
+                  <p className="truncate font-mono text-[10px] text-[#94A3B8]">
+                    {rightImagePath || 'Prosedürel soğuk fon'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    setBackdropPickerTarget((prev) => (prev === 'right' ? null : 'right'))
+                  }
+                  className="rounded border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[10px] font-semibold text-sky-100 hover:bg-sky-500/25"
+                >
+                  Seç
+                </button>
+                {rightImagePath && (
+                  <button
+                    type="button"
+                    onClick={() => setRightImagePath('')}
+                    className="rounded p-1 text-[#64748B] hover:text-rose-400"
+                    title="Sağ görseli temizle"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/80 px-2.5 py-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {mainThumbUrl ? (
+                <img
+                  src={mainThumbUrl}
+                  alt=""
+                  className="h-10 w-16 shrink-0 rounded object-cover border border-amber-400/45"
+                />
+              ) : (
+                <div className="flex h-10 w-16 shrink-0 items-center justify-center rounded border border-white/[0.08] bg-[#131924] text-[#475569]">
+                  <ImageIcon className="h-4 w-4" />
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="truncate font-mono text-[11px] text-[#E2E8F0]">
+                  {imagePath || 'Görsel seçilmedi (Prosedürel sinematik fon kullanılır)'}
+                </p>
+                <p className="text-[10px] text-[#64748B]">
+                  ⭐ Kendi Arşivim / Pexels / Wikimedia / Bilgisayardan Yükle ile seçebilirsiniz
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  setBackdropPickerTarget((prev) => (prev === 'main' ? null : 'main'))
+                }
+                className="flex items-center gap-1 rounded border border-[#D99B26]/50 bg-[#D99B26]/15 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] hover:bg-[#D99B26]/25"
+              >
+                <ImageIcon className="h-3 w-3" />
+                <span>{imagePath ? 'Görseli Değiştir' : 'Görsel Seç / Yükle'}</span>
+              </button>
+              {imagePath && (
+                <button
+                  type="button"
+                  onClick={() => setImagePath('')}
+                  className="rounded border border-white/[0.08] p-1 text-[#94A3B8] hover:border-rose-400/40 hover:text-rose-300"
+                  title="Görseli kaldır"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Embedded StockMediaPickerDrawer for selecting motion backdrop image */}
+        {backdropPickerTarget && (
+          <div className="pt-1">
+            <StockMediaPickerDrawer
+              scene={scene}
+              mediaKind="image"
+              projectSlug={projectSlug}
+              studioFlow={studioFlow}
+              onEnsureProjectSlug={onEnsureProjectSlug}
+              onSelectDownloaded={(downloaded) => {
+                const rel = downloaded.relativePath;
+                if (backdropPickerTarget === 'left') {
+                  setLeftImagePath(rel);
+                } else if (backdropPickerTarget === 'right') {
+                  setRightImagePath(rel);
+                } else {
+                  setImagePath(rel);
+                }
+                setNeedsAiBackdrop(false);
+                setBackdropPickerTarget(null);
+                setLocalSuccess(`Animasyon görseli bağlandı: ${rel}`);
+              }}
+              onClose={() => setBackdropPickerTarget(null)}
+            />
+          </div>
+        )}
+      </div>
+
       {/* Dynamic Form Fields */}
       <div className="mt-3.5 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/75 p-3.5">
+        {template === 'annotated_photo' && (
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Üst Köşe Dönem / Konum Rozeti (badge)
+                </label>
+                <input
+                  type="text"
+                  value={apBadge}
+                  onChange={(e) => setApBadge(e.target.value)}
+                  placeholder="M.Ö. 9600 · GÖBEKLİTEPE"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 font-mono text-xs text-[#FDE68A] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Sahne Başlığı (title)
+                </label>
+                <input
+                  type="text"
+                  value={apTitle}
+                  onChange={(e) => setApTitle(e.target.value)}
+                  placeholder="Anıtsal T Biçimli Dikilitaşlar"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[#94A3B8]">
+                  Odak İşaretçileri (callouts · X/Y 0–100 · maks. 3)
+                </span>
+                <button
+                  type="button"
+                  disabled={apCallouts.length >= 3}
+                  onClick={() =>
+                    setApCallouts((prev) => [
+                      ...prev,
+                      {
+                        x: Math.min(82, 26 + prev.length * 24),
+                        y: 48,
+                        label: `Odak ${prev.length + 1}`,
+                        detail: '',
+                      },
+                    ])
+                  }
+                  className="flex items-center gap-1 rounded border border-white/[0.1] bg-[#131924] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:border-violet-400/50 disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3 text-violet-400" />
+                  <span>İşaretçi Ekle</span>
+                </button>
+              </div>
+              {apCallouts.map((c, i) => (
+                <div
+                  key={i}
+                  className="space-y-1.5 rounded border border-white/[0.06] bg-[#131924]/70 p-2"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={c.label}
+                      onChange={(e) =>
+                        setApCallouts((prev) =>
+                          prev.map((row, idx) =>
+                            idx === i ? { ...row, label: e.target.value } : row
+                          )
+                        )
+                      }
+                      placeholder="Türkçe odak başlığı"
+                      className="min-w-[160px] flex-1 rounded border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                    />
+                    <label className="flex items-center gap-1 font-mono text-[11px] text-[#94A3B8]">
+                      <span>X</span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={95}
+                        value={c.x}
+                        onChange={(e) =>
+                          setApCallouts((prev) =>
+                            prev.map((row, idx) =>
+                              idx === i ? { ...row, x: Number(e.target.value) } : row
+                            )
+                          )
+                        }
+                        className="w-14 rounded border border-white/[0.1] bg-[#0B0F17] px-1.5 py-1 text-center text-xs text-[#F1F5F9]"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1 font-mono text-[11px] text-[#94A3B8]">
+                      <span>Y</span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={95}
+                        value={c.y}
+                        onChange={(e) =>
+                          setApCallouts((prev) =>
+                            prev.map((row, idx) =>
+                              idx === i ? { ...row, y: Number(e.target.value) } : row
+                            )
+                          )
+                        }
+                        className="w-14 rounded border border-white/[0.1] bg-[#0B0F17] px-1.5 py-1 text-center text-xs text-[#F1F5F9]"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={apCallouts.length <= 1}
+                      onClick={() => setApCallouts((prev) => prev.filter((_, idx) => idx !== i))}
+                      className="rounded p-1 text-[#64748B] hover:text-rose-400 disabled:opacity-30"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={c.detail || ''}
+                    onChange={(e) =>
+                      setApCallouts((prev) =>
+                        prev.map((row, idx) =>
+                          idx === i ? { ...row, detail: e.target.value } : row
+                        )
+                      )
+                    }
+                    placeholder="Kısa Türkçe açıklama detayı..."
+                    className="w-full rounded border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-[11px] text-[#CBD5E1] focus:border-violet-400/60 focus:outline-none"
+                  />
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+
+        {template === 'parallax_stage' && (
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Deterministik Atmosfer Katmanı (atmosphere)
+                </label>
+                <select
+                  value={psAtmosphere}
+                  onChange={(e) => setPsAtmosphere(normalizeParallaxAtmosphere(e.target.value))}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                >
+                  {PARALLAX_ATMOSPHERE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Metin Yerleşimi
+                </label>
+                <select
+                  value={psLayout}
+                  onChange={(e) => setPsLayout(e.target.value === 'left' ? 'left' : 'bottom')}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                >
+                  <option value="bottom">Alt Sinematik Şerit</option>
+                  <option value="left">Sol Yan Blok</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Dönem / Yıl Etiketi (era)
+                </label>
+                <input
+                  type="text"
+                  value={psEra}
+                  onChange={(e) => setPsEra(e.target.value)}
+                  placeholder="M.Ö. 9600 · ANADOLU"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 font-mono text-xs text-[#FDE68A] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Ana Başlık (title · clip-path reveal)
+                </label>
+                <input
+                  type="text"
+                  value={psTitle}
+                  onChange={(e) => setPsTitle(e.target.value)}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                Kısa Vurucu Tez Cümlesi (subtitle)
+              </label>
+              <textarea
+                rows={2}
+                value={psSubtitle}
+                onChange={(e) => setPsSubtitle(e.target.value)}
+                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs leading-relaxed text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+              />
+            </div>
+          </>
+        )}
+
+        {template === 'split_compare' && (
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Üst Etiket (era)
+                </label>
+                <input
+                  type="text"
+                  value={scEra}
+                  onChange={(e) => setScEra(e.target.value)}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 font-mono text-xs text-[#FDE68A] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Karşılaştırma Ana Sorusu / Başlığı (title)
+                </label>
+                <input
+                  type="text"
+                  value={scTitle}
+                  onChange={(e) => setScTitle(e.target.value)}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-2 rounded border border-amber-400/25 bg-amber-950/10 p-2.5">
+                <p className="text-[11px] font-semibold text-amber-200">Sol Taraf (Sıcak Kehribar)</p>
+                <input
+                  type="text"
+                  value={scLeftTitle}
+                  onChange={(e) => setScLeftTitle(e.target.value)}
+                  placeholder="Sol başlık"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs text-[#F1F5F9]"
+                />
+                <input
+                  type="text"
+                  value={scLeftSubtitle}
+                  onChange={(e) => setScLeftSubtitle(e.target.value)}
+                  placeholder="Sol alt etiket / tarih"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1 font-mono text-[11px] text-[#FDE68A]"
+                />
+                <textarea
+                  rows={3}
+                  value={scLeftPointsText}
+                  onChange={(e) => setScLeftPointsText(e.target.value)}
+                  placeholder="Her satıra 1 madde (maks. 4)"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs text-[#F1F5F9]"
+                />
+              </div>
+
+              <div className="space-y-2 rounded border border-sky-400/25 bg-sky-950/10 p-2.5">
+                <p className="text-[11px] font-semibold text-sky-200">Sağ Taraf (Petrol Mavisi)</p>
+                <input
+                  type="text"
+                  value={scRightTitle}
+                  onChange={(e) => setScRightTitle(e.target.value)}
+                  placeholder="Sağ başlık"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs text-[#F1F5F9]"
+                />
+                <input
+                  type="text"
+                  value={scRightSubtitle}
+                  onChange={(e) => setScRightSubtitle(e.target.value)}
+                  placeholder="Sağ alt etiket / tarih"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1 font-mono text-[11px] text-sky-200"
+                />
+                <textarea
+                  rows={3}
+                  value={scRightPointsText}
+                  onChange={(e) => setScRightPointsText(e.target.value)}
+                  placeholder="Her satıra 1 madde (maks. 4)"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs text-[#F1F5F9]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                Alt Sonuç / Özet Şeridi (verdict · opsiyonel)
+              </label>
+              <input
+                type="text"
+                value={scVerdict}
+                onChange={(e) => setScVerdict(e.target.value)}
+                placeholder="Karşılaştırmayı özetleyen kısa Türkçe sonuç cümlesi..."
+                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+              />
+            </div>
+          </>
+        )}
+
         {template === 'cinematic_scene' && (
           <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -942,7 +1808,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-[11px] font-medium text-[#CBD5E1]">
                 <Code2 className="h-3.5 w-3.5 text-violet-400" />
-                <span>Tek-Dosya Özel HTML Kodu (window.setTime(t, duration) destekli)</span>
+                <span>Tek-Dosya Özel HTML (window.setTime(t, duration) · {'{{SCENE_IMAGE}}'} destekli)</span>
               </label>
               {savedCustomHtmlPath && (
                 <span className="font-mono text-[10px] text-emerald-300">
@@ -954,7 +1820,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
               rows={7}
               value={customHtmlCode}
               onChange={(e) => setCustomHtmlCode(e.target.value)}
-              placeholder="<!DOCTYPE html>... Gemini 4 Neon'dan kopyaladığınız 1920x1080 tek-dosya HTML animasyon kodunu buraya yapıştırın..."
+              placeholder="<!DOCTYPE html>... Üstteki '✨ AI ile Özel Animasyon Kodu Üret' butonuna basın veya 1920x1080 tek-dosya HTML kodunu yapıştırın..."
               className="w-full rounded border border-white/[0.1] bg-[#131924] p-2.5 font-mono text-[11px] leading-relaxed text-[#E2E8F0] placeholder-[#475569] focus:border-violet-400/60 focus:outline-none"
             />
           </div>
@@ -970,7 +1836,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       )}
       {localSuccess && (
         <div className="mt-2.5 flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
-          <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
           <span>{localSuccess}</span>
         </div>
       )}
@@ -999,7 +1865,13 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
             {busy ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>{isSavingHtml ? 'HTML Kaydediliyor...' : '1080p Render Ediliyor...'}</span>
+                <span>
+                  {isGeneratingAiHtml
+                    ? 'AI HTML Üretiliyor...'
+                    : isSavingHtml
+                      ? 'HTML Kaydediliyor...'
+                      : '1080p Render Ediliyor...'}
+                </span>
               </>
             ) : (
               <>

@@ -36,33 +36,66 @@ class AIStudioDriver:
         self.page: Optional[Page] = None
 
     def baglan(self) -> None:
+        if self.pw is not None:
+            self.kapat()
         self.pw = sync_playwright().start()
         try:
-            self.browser = self.pw.chromium.connect_over_cdp(self.debug_url)
-        except Exception as e:
-            raise RuntimeError(
-                "Acik Chrome'a baglanilamadi! Once 'chrome_baslat.bat' dosyasini calistirdigindan emin ol."
-            ) from e
+            try:
+                self.browser = self.pw.chromium.connect_over_cdp(self.debug_url)
+            except Exception as e:
+                raise RuntimeError(
+                    "Acik Chrome'a baglanilamadi! Once 'chrome_baslat.bat' dosyasini calistirdigindan emin ol."
+                ) from e
 
-        for context in self.browser.contexts:
-            for p in context.pages:
-                if "aistudio.google.com" in p.url:
-                    self.page = p
+            self.page = None
+            for context in self.browser.contexts:
+                for p in context.pages:
+                    if "aistudio.google.com" in p.url:
+                        self.page = p
+                        break
+                if self.page:
                     break
-            if self.page:
-                break
 
-        if not self.page:
-            raise RuntimeError(
-                "Acik Chrome'da AI Studio sekmesi bulunamadi! "
-                "Lutfen aistudio.google.com sayfasini acip Nano Banana 2.1 modelini sec."
+            if not self.page:
+                raise RuntimeError(
+                    "Acik Chrome'da AI Studio sekmesi bulunamadi! "
+                    "Lutfen aistudio.google.com sayfasini acip Nano Banana 2.1 modelini sec."
+                )
+
+            self.page.set_default_timeout(12000)
+            self.page.set_default_navigation_timeout(20000)
+            self.page.bring_to_front()
+        except Exception:
+            self.kapat()
+            raise
+
+    @staticmethod
+    def _durum(mesaj: str) -> None:
+        print(mesaj, flush=True)
+
+    def sayfayi_zorla_yenile(self) -> None:
+        assert self.page is not None
+        self._durum("🔄 AI Studio sayfası zorla yenileniyor (kurtarma)...")
+        try:
+            self.page.goto(
+                "https://aistudio.google.com/prompts/new_chat",
+                wait_until="domcontentloaded",
+                timeout=20000,
             )
-
-        self.page.bring_to_front()
+        except Exception:
+            self.page.reload(wait_until="domcontentloaded", timeout=20000)
+        time.sleep(1.5)
 
     def kapat(self) -> None:
-        if self.pw:
-            self.pw.stop()
+        pw = self.pw
+        self.pw = None
+        self.browser = None
+        self.page = None
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
 
     def _promptu_hazirla(self, prompt: str) -> str:
         """
@@ -125,7 +158,7 @@ class AIStudioDriver:
         for loc in playground_adaylari:
             try:
                 if loc.count() > 0 and loc.first.is_visible():
-                    loc.first.click()
+                    loc.first.click(timeout=6000)
                     tiklandi = True
                     break
             except Exception:
@@ -133,7 +166,7 @@ class AIStudioDriver:
 
         if tiklandi:
             for _ in range(12):
-                time.sleep(0.4)
+                time.sleep(0.35)
                 if self.page.locator(".chat-turn-container").count() == 0:
                     return
 
@@ -145,8 +178,8 @@ class AIStudioDriver:
             for loc in yeni_butonlar:
                 try:
                     if loc.count() > 0 and loc.first.is_visible():
-                        loc.first.click()
-                        time.sleep(1.0)
+                        loc.first.click(timeout=6000)
+                        time.sleep(0.8)
                         if self.page.locator(".chat-turn-container").count() == 0:
                             return
                 except Exception:
@@ -156,22 +189,44 @@ class AIStudioDriver:
             self.page.goto(
                 "https://aistudio.google.com/prompts/new_chat",
                 wait_until="domcontentloaded",
-                timeout=30000,
+                timeout=15000,
             )
 
-    def sayfayi_yenile_ve_hazirla(self, cozunurluk: str = "1K", en_boy_orani: str = "16:9") -> None:
+    def sayfayi_yenile_ve_hazirla(
+        self,
+        cozunurluk: str = "1K",
+        en_boy_orani: str = "16:9",
+        hazirlik_zaman_asimi_sn: float = 25.0,
+    ) -> None:
         assert self.page is not None
+        baslangic = time.monotonic()
+
+        def _sure_kontrol(adim: str) -> float:
+            kalan = hazirlik_zaman_asimi_sn - (time.monotonic() - baslangic)
+            if kalan <= 0:
+                raise TimeoutError(
+                    f"AI Studio hazırlık süresi ({int(hazirlik_zaman_asimi_sn)} sn) aşıldı ({adim})."
+                )
+            return kalan
+
+        self._durum("🔄 Yeni sohbet hazırlanıyor...")
         self.page.bring_to_front()
-
         self._playground_temizle()
+        kalan_sn = _sure_kontrol("yeni sohbet")
 
+        self._durum("⏳ Prompt kutusu bekleniyor...")
         self.page.get_by_placeholder("Start typing a prompt", exact=False).wait_for(
-            state="visible", timeout=25000
+            state="visible",
+            timeout=int(max(4.0, min(15.0, kalan_sn)) * 1000),
         )
-        time.sleep(0.8)
+        time.sleep(0.5)
+        _sure_kontrol("prompt kutusu")
 
+        self._durum(f"⚙️ En-boy oranı ({en_boy_orani}) ve çözünürlük ({cozunurluk.upper()}) ayarlanıyor...")
         self._en_boy_orani_sec(en_boy_orani)
+        _sure_kontrol("en-boy oranı")
         self._cozunurluk_sec(cozunurluk.upper())
+        _sure_kontrol("çözünürlük")
 
     def _en_boy_orani_sec(self, hedef: str = "16:9") -> None:
         assert self.page is not None
@@ -190,11 +245,11 @@ class AIStudioDriver:
                 f"Aspect ratio menusu bulunamadi! Lutfen tarayicida manuel olarak {hedef} sec."
             )
 
-        mevcut_metin = secici.first.inner_text().strip()
+        mevcut_metin = secici.first.inner_text(timeout=6000).strip()
         if re.search(rf"(?<!\d){re.escape(hedef)}(?!\d)", mevcut_metin):
             return
 
-        secici.first.click()
+        secici.first.click(timeout=6000)
         time.sleep(0.4)
 
         secenek = self.page.get_by_role(
@@ -206,7 +261,7 @@ class AIStudioDriver:
             )
 
         secenek.first.wait_for(state="visible", timeout=5000)
-        secenek.first.click()
+        secenek.first.click(timeout=6000)
         time.sleep(0.4)
 
     def _cozunurluk_sec(self, hedef: str) -> None:
@@ -228,11 +283,11 @@ class AIStudioDriver:
                 f"Cozunurluk menusu bulunamadi! Lutfen tarayicida manuel olarak {hedef} sec."
             )
 
-        mevcut_metin = secici.first.inner_text().strip().upper()
+        mevcut_metin = secici.first.inner_text(timeout=6000).strip().upper()
         if mevcut_metin == hedef:
             return
 
-        secici.first.click()
+        secici.first.click(timeout=6000)
         time.sleep(0.4)
 
         secenek = self.page.get_by_role("option", name=re.compile(rf"^\s*{re.escape(hedef)}\s*$", re.I))
@@ -242,7 +297,7 @@ class AIStudioDriver:
             )
 
         secenek.first.wait_for(state="visible", timeout=5000)
-        secenek.first.click()
+        secenek.first.click(timeout=6000)
         time.sleep(0.4)
 
     def _mevcut_resim_srclerini_al(self) -> Set[str]:
@@ -303,7 +358,7 @@ class AIStudioDriver:
                     return temiz_ozet
         return None
 
-    def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 150) -> Tuple[str, str]:
+    def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 120) -> Tuple[str, str]:
         """
         Donus: (durum, mesaj)
         durum -> "BASARILI" | "KOTA_DOLDU" | "HATA"
@@ -312,24 +367,30 @@ class AIStudioDriver:
 
         hazir_prompt = self._promptu_hazirla(prompt)
 
+        self._durum("📝 Prompt kutuya yazılıyor ve gönderiliyor...")
         onceki_srcler = self._mevcut_resim_srclerini_al()
         kutu = self._prompt_kutusunu_bul()
-        kutu.click()
-        kutu.fill(hazir_prompt)
+        kutu.click(timeout=8000)
+        kutu.fill(hazir_prompt, timeout=10000)
         time.sleep(0.3)
 
         run_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Run\b", re.I))
         if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
-            run_btn.last.click()
+            run_btn.last.click(timeout=8000)
         else:
             self.page.keyboard.press("Control+Enter")
 
-        baslangic = time.time()
+        baslangic = time.monotonic()
+        son_nabiz = baslangic
         uretim_basladi_goruldu = False
         bitti_sayaci = 0
 
-        while time.time() - baslangic < zaman_asimi_sn:
+        while time.monotonic() - baslangic < zaman_asimi_sn:
             time.sleep(1.5)
+            gecen = time.monotonic() - baslangic
+            if time.monotonic() - son_nabiz >= 20.0:
+                self._durum(f"⏳ AI Studio görsel üretimi bekleniyor... ({int(gecen)}s / {int(zaman_asimi_sn)}s)")
+                son_nabiz = time.monotonic()
 
             # Aninda kota/limit uyarisi cikti mi kontrol et
             kota_mesaji = self.kota_hatasi_kontrol()
@@ -341,22 +402,25 @@ class AIStudioDriver:
                 bitti_sayaci = 0
                 continue
 
-            yeni_gorsel = self.page.evaluate(
-                """(oncekiler) => {
-                    const oncekiSet = new Set(oncekiler);
-                    const imgs = Array.from(document.querySelectorAll('img'));
-                    for (let i = imgs.length - 1; i >= 0; i--) {
-                        const img = imgs[i];
-                        const src = img.src || '';
-                        if (!src || oncekiSet.has(src)) continue;
-                        if (img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256) {
-                            return { width: img.naturalWidth, height: img.naturalHeight };
+            try:
+                yeni_gorsel = self.page.evaluate(
+                    """(oncekiler) => {
+                        const oncekiSet = new Set(oncekiler);
+                        const imgs = Array.from(document.querySelectorAll('img'));
+                        for (let i = imgs.length - 1; i >= 0; i--) {
+                            const img = imgs[i];
+                            const src = img.src || '';
+                            if (!src || oncekiSet.has(src)) continue;
+                            if (img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256) {
+                                return { width: img.naturalWidth, height: img.naturalHeight };
+                            }
                         }
-                    }
-                    return null;
-                }""",
-                list(onceki_srcler),
-            )
+                        return null;
+                    }""",
+                    list(onceki_srcler),
+                )
+            except Exception:
+                yeni_gorsel = None
 
             if yeni_gorsel:
                 time.sleep(0.8)
@@ -375,13 +439,14 @@ class AIStudioDriver:
     def son_gorseli_kaydet(self, hedef_taban_yolu: Path) -> Tuple[Path, Optional[str]]:
         assert self.page is not None
         hedef_taban_yolu.parent.mkdir(parents=True, exist_ok=True)
+        self._durum("💾 Üretilen görsel indiriliyor...")
 
         # 1. YONTEM: Olusturulan gorselin uzerine gelip Download butonuna tiklamak
         try:
             son_img = self._son_buyuk_img_locator()
             if son_img is not None:
-                son_img.scroll_into_view_if_needed()
-                son_img.hover()
+                son_img.scroll_into_view_if_needed(timeout=5000)
+                son_img.hover(timeout=5000)
                 time.sleep(0.5)
 
             dl_btn = self.page.locator(
@@ -392,7 +457,7 @@ class AIStudioDriver:
 
             if dl_btn.count() > 0 and dl_btn.is_visible():
                 with self.page.expect_download(timeout=15000) as dl_info:
-                    dl_btn.click()
+                    dl_btn.click(timeout=8000)
                 download = dl_info.value
                 uzanti = Path(download.suggested_filename).suffix.lower() or ".jpg"
                 if uzanti == ".jpeg":
@@ -403,27 +468,33 @@ class AIStudioDriver:
         except Exception:
             pass
 
-        # 2. YONTEM (Yedek): Tarayici icinden dogrudan gorsel verisini cekmek
+        # 2. YONTEM (Yedek): Tarayici icinden dogrudan gorsel verisini cekmek (15 sn fetch zaman asimi ile)
         veri = self.page.evaluate(
             """async () => {
                 const imgs = Array.from(document.querySelectorAll('img'))
                     .filter(img => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256);
                 if (imgs.length === 0) return null;
                 const img = imgs[imgs.length - 1];
-                const res = await fetch(img.src);
-                const blob = await res.blob();
-                const reader = new FileReader();
-                const dataUrl = await new Promise((resolve, reject) => {
-                    reader.onloadend = () => resolve(reader.result);
-                    reader.onerror = reject;
-                    reader.readAsDataURL(blob);
-                });
-                return {
-                    dataUrl,
-                    width: img.naturalWidth,
-                    height: img.naturalHeight,
-                    mime: blob.type || ''
-                };
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 15000);
+                try {
+                    const res = await fetch(img.src, { signal: ctrl.signal });
+                    const blob = await res.blob();
+                    const reader = new FileReader();
+                    const dataUrl = await new Promise((resolve, reject) => {
+                        reader.onloadend = () => resolve(reader.result);
+                        reader.onerror = reject;
+                        reader.readAsDataURL(blob);
+                    });
+                    return {
+                        dataUrl,
+                        width: img.naturalWidth,
+                        height: img.naturalHeight,
+                        mime: blob.type || ''
+                    };
+                } finally {
+                    clearTimeout(timer);
+                }
             }"""
         )
 

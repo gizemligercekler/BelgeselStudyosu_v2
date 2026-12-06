@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Annotated Photo v3 — BelgeselStudyosu</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #060910;
+    color: #F8FAFC;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #060910;
+  }
+
+  /* Camera viewport for 2.5D Ken Burns + active callout focus zoom */
+  .photo-camera {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    transform-origin: 960px 540px;
+    will-change: transform;
+    z-index: 1;
+  }
+
+  #fallbackCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    display: block;
+  }
+
+  #heroImg {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    object-fit: cover;
+    display: none;
+    filter: contrast(1.04) saturate(0.95) brightness(0.90);
+  }
+  #heroImg.is-ready {
+    display: block;
+  }
+
+  /* Subtle dark documentary grading scrim */
+  .photo-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    background:
+      linear-gradient(180deg, rgba(5, 8, 15, 0.56) 0%, rgba(5, 8, 15, 0.14) 28%, rgba(5, 8, 15, 0.18) 72%, rgba(5, 8, 15, 0.62) 100%);
+    pointer-events: none;
+  }
+
+  /* Deterministic dust canvas */
+  #dustCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    z-index: 7;
+    pointer-events: none;
+  }
+
+  /* SVG reticles & leader lines locked to projected camera coordinates */
+  #calloutSvg {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    z-index: 12;
+    pointer-events: none;
+  }
+
+  /* Crisp upright glassmorphism HTML callout cards */
+  #cardsLayer {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    z-index: 14;
+    pointer-events: none;
+  }
+
+  .callout-card {
+    position: absolute;
+    width: 400px;
+    padding: 18px 22px 20px 22px;
+    border-radius: 10px;
+    background: rgba(9, 14, 24, 0.78);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(235, 184, 72, 0.52);
+    box-shadow:
+      0 22px 54px rgba(0, 0, 0, 0.68),
+      0 0 0 1px rgba(255, 244, 214, 0.08) inset,
+      0 0 28px rgba(217, 155, 38, 0.14);
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .callout-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 16px;
+    right: 16px;
+    height: 2px;
+    background: linear-gradient(90deg, rgba(246, 204, 102, 0.95), rgba(246, 204, 102, 0.18));
+    border-radius: 2px;
+  }
+
+  .callout-card.is-active {
+    border-color: rgba(250, 208, 104, 0.88);
+    box-shadow:
+      0 26px 64px rgba(0, 0, 0, 0.78),
+      0 0 0 1px rgba(255, 244, 214, 0.14) inset,
+      0 0 38px rgba(235, 184, 72, 0.28);
+  }
+
+  .callout-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+
+  .callout-idx {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #0B0F17;
+    background: linear-gradient(135deg, #F8D47C, #D99B26);
+    padding: 2px 8px;
+    border-radius: 4px;
+  }
+
+  .callout-tag {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 12px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: rgba(244, 204, 114, 0.85);
+  }
+
+  .callout-label {
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    font-size: 25px;
+    font-weight: 600;
+    line-height: 1.24;
+    color: #FFFDF7;
+    margin-bottom: 6px;
+  }
+
+  .callout-detail {
+    font-size: 17px;
+    line-height: 1.46;
+    color: rgba(226, 232, 240, 0.90);
+    font-weight: 400;
+  }
+  .callout-detail.is-empty {
+    display: none;
+  }
+
+  /* Top-left era/location documentary badge */
+  .top-badge-wrap {
+    position: absolute;
+    top: 52px;
+    left: 64px;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 740px;
+    opacity: 0;
+  }
+
+  .era-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    align-self: flex-start;
+    padding: 10px 20px;
+    border-radius: 999px;
+    background: rgba(8, 13, 22, 0.78);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(235, 184, 72, 0.52);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+  }
+
+  .era-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #F4C452;
+    box-shadow: 0 0 12px rgba(244, 196, 82, 0.95);
+  }
+
+  .era-text {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.20em;
+    text-transform: uppercase;
+    color: #FCE29B;
+  }
+
+  .scene-title {
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    font-size: 38px;
+    font-weight: 600;
+    line-height: 1.18;
+    color: #FFFBF2;
+    text-shadow: 0 4px 22px rgba(0, 0, 0, 0.85);
+    padding-left: 4px;
+  }
+  .scene-title.is-empty {
+    display: none;
+  }
+
+  /* Subtle frame guides & cinema vignette */
+  .frame-border {
+    position: absolute;
+    inset: 26px;
+    border: 1px solid rgba(235, 184, 72, 0.16);
+    pointer-events: none;
+    z-index: 18;
+  }
+
+  .grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.06;
+    mix-blend-mode: overlay;
+    pointer-events: none;
+    z-index: 22;
+  }
+
+  .vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 82% 76% at 50% 50%, transparent 44%, rgba(2, 4, 9, 0.82) 100%);
+    pointer-events: none;
+    z-index: 24;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div id="photoCamera" class="photo-camera">
+      <canvas id="fallbackCanvas" width="1920" height="1080"></canvas>
+      <img id="heroImg" alt="" />
+    </div>
+
+    <div class="photo-scrim"></div>
+    <canvas id="dustCanvas" width="1920" height="1080"></canvas>
+
+    <svg id="calloutSvg" viewBox="0 0 1920 1080" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="cardsLayer"></div>
+
+    <div id="topBadgeWrap" class="top-badge-wrap">
+      <div class="era-pill">
+        <span class="era-dot"></span>
+        <span id="badgeText" class="era-text">M.Ö. 9600 · GÖBEKLİTEPE</span>
+      </div>
+      <h1 id="sceneTitle" class="scene-title"></h1>
+    </div>
+
+    <div class="frame-border"></div>
+
+    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="apGrain">
+        <feTurbulence type="fractalNoise" baseFrequency="0.72" numOctaves="3" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+      <rect width="1920" height="1080" filter="url(#apGrain)" />
+    </svg>
+
+    <div class="vignette"></div>
+  </div>
+
+<script>
+(function () {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const DEFAULT_DATA = {
+    badge: "M.Ö. 9600 · GÖBEKLİTEPE",
+    title: "Anıtsal T Biçimli Dikilitaşlar",
+    imagePath: "",
+    callouts: [
+      {
+        x: 32,
+        y: 46,
+        label: "Kabartma Hayvan Sembolleri",
+        detail: "Tilki, yaban domuzu ve turna figürleri kireçtaşına oyulmuştur."
+      },
+      {
+        x: 68,
+        y: 38,
+        label: "5,5 Metrelik Monolit Gövde",
+        detail: "10 ila 16 ton ağırlığındaki bloklar taş ocağından taşınmıştır."
+      },
+      {
+        x: 52,
+        y: 68,
+        label: "Dairesel Kutsal Avlu",
+        detail: "Merkezdeki ikiz sütunları çevreleyen taş duvarlı ritüel halkası."
+      }
+    ]
+  };
+
+  let calloutItems = [];
+  let hasImage = false;
+
+  // Deterministic dust motes (zero Math.random)
+  const DUST = [];
+  (function seedDust() {
+    let s = 3141592;
+    const rand = () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+    for (let i = 0; i < 62; i++) {
+      DUST.push({
+        x0: rand() * 1920,
+        y0: rand() * 1080,
+        r: 1.0 + rand() * 2.5,
+        vx: (rand() - 0.5) * 16,
+        vy: -(8 + rand() * 20),
+        phase: rand() * Math.PI * 2,
+        amp: 8 + rand() * 18,
+        alpha: 0.16 + rand() * 0.36
+      });
+    }
+  })();
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+  function easeOutBack(x) {
+    const t = clamp01(x);
+    const c1 = 1.35;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  function svgEl(tag, attrs) {
+    const el = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, String(v));
+      }
+    }
+    return el;
+  }
+
+  function drawProceduralBackdrop() {
+    const canvas = document.getElementById("fallbackCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const bg = ctx.createRadialGradient(960, 480, 60, 960, 540, 1240);
+    bg.addColorStop(0, "#1E2634");
+    bg.addColorStop(0.5, "#111724");
+    bg.addColorStop(1, "#070A12");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Subtle archival topographic rings & architectural cross-grid
+    ctx.strokeStyle = "rgba(217, 155, 38, 0.08)";
+    ctx.lineWidth = 1.2;
+    for (let x = 120; x < 1920; x += 120) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, 1080);
+      ctx.stroke();
+    }
+    for (let y = 120; y < 1080; y += 120) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(1920, y);
+      ctx.stroke();
+    }
+
+    // Warm archival light pools
+    const pool1 = ctx.createRadialGradient(620, 460, 20, 620, 460, 480);
+    pool1.addColorStop(0, "rgba(217, 155, 38, 0.16)");
+    pool1.addColorStop(1, "rgba(217, 155, 38, 0)");
+    ctx.fillStyle = pool1;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    const pool2 = ctx.createRadialGradient(1320, 520, 20, 1320, 520, 520);
+    pool2.addColorStop(0, "rgba(56, 142, 188, 0.12)");
+    pool2.addColorStop(1, "rgba(56, 142, 188, 0)");
+    ctx.fillStyle = pool2;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Architectural concentric reference arcs
+    ctx.strokeStyle = "rgba(235, 184, 72, 0.12)";
+    ctx.lineWidth = 1.4;
+    [220, 380, 540, 720].forEach((r) => {
+      ctx.beginPath();
+      ctx.arc(960, 540, r, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+  }
+
+  function renderDust(t) {
+    const canvas = document.getElementById("dustCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 1920, 1080);
+
+    for (let i = 0; i < DUST.length; i++) {
+      const m = DUST[i];
+      const x = ((m.x0 + m.vx * t + Math.sin(t * 0.68 + m.phase) * m.amp) % 1920 + 1920) % 1920;
+      const y = ((m.y0 + m.vy * t) % 1080 + 1080) % 1080;
+      const pulse = 0.5 + 0.5 * Math.sin(t * 1.5 + m.phase);
+      const a = m.alpha * pulse;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, m.r * 3.8);
+      g.addColorStop(0, `rgba(250, 214, 128, ${a.toFixed(3)})`);
+      g.addColorStop(1, "rgba(250, 214, 128, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, m.r * 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function buildSmartCallouts(data) {
+    const raw = Array.isArray(data.callouts) ? data.callouts : [];
+    const cleaned = raw
+      .map((c, idx) => ({
+        x: Math.max(12, Math.min(88, Number.isFinite(Number(c?.x)) ? Number(c.x) : 28 + idx * 22)),
+        y: Math.max(18, Math.min(82, Number.isFinite(Number(c?.y)) ? Number(c.y) : 44 + (idx % 2) * 16)),
+        label: String(c?.label || c?.title || "").trim(),
+        detail: String(c?.detail || c?.text || "").trim()
+      }))
+      .filter((c) => c.label)
+      .slice(0, 3);
+
+    if (cleaned.length > 0) return cleaned;
+
+    const title = String(data.title || data.headline || "").trim();
+    const subtitle = String(data.subtitle || data.caption || data.subtext || "").trim();
+    const era = String(data.badge || data.era || data.eraLabel || "").trim();
+    if (title || subtitle) {
+      return [
+        {
+          x: 34,
+          y: 48,
+          label: title || "Odak Noktası",
+          detail: subtitle || (era ? `${era} dönemine ait tarihsel detay.` : "Sahnenin ana belgesel odağı.")
+        },
+        {
+          x: 68,
+          y: 42,
+          label: era || "Dönem Bağlamı",
+          detail: "Tarihsel doku ve mimari katman analizi."
+        }
+      ];
+    }
+    return DEFAULT_DATA.callouts;
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    drawProceduralBackdrop();
+
+    // Safe offline image binding (never broken icon)
+    const imgEl = document.getElementById("heroImg");
+    const imgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    hasImage = false;
+    imgEl.classList.remove("is-ready");
+    imgEl.onload = () => {
+      if (imgEl.naturalWidth > 0) {
+        hasImage = true;
+        imgEl.classList.add("is-ready");
+      }
+    };
+    imgEl.onerror = () => {
+      hasImage = false;
+      imgEl.classList.remove("is-ready");
+      imgEl.removeAttribute("src");
+    };
+    if (imgSrc) {
+      imgEl.src = imgSrc;
+      if (imgEl.complete && imgEl.naturalWidth > 0) {
+        hasImage = true;
+        imgEl.classList.add("is-ready");
+      }
+    } else {
+      imgEl.removeAttribute("src");
+    }
+
+    const badgeStr = String(data.badge || data.era || data.eraLabel || DEFAULT_DATA.badge).trim();
+    document.getElementById("badgeText").textContent = badgeStr || "TARİHSEL İNCELEME";
+
+    const titleEl = document.getElementById("sceneTitle");
+    const titleStr = String(data.title || data.headline || "").trim();
+    if (titleStr) {
+      titleEl.classList.remove("is-empty");
+      titleEl.textContent = titleStr;
+    } else {
+      titleEl.classList.add("is-empty");
+      titleEl.textContent = "";
+    }
+
+    const callouts = buildSmartCallouts(data);
+    const svg = document.getElementById("calloutSvg");
+    const cardsLayer = document.getElementById("cardsLayer");
+    svg.innerHTML = "";
+    cardsLayer.innerHTML = "";
+    calloutItems = [];
+
+    // SVG defs for amber glow
+    const defs = svgEl("defs");
+    const glow = svgEl("filter", { id: "reticleGlow", x: "-40%", y: "-40%", width: "180%", height: "180%" });
+    glow.appendChild(svgEl("feGaussianBlur", { stdDeviation: "4.5", result: "b" }));
+    const merge = svgEl("feMerge");
+    merge.appendChild(svgEl("feMergeNode", { in: "b" }));
+    merge.appendChild(svgEl("feMergeNode", { in: "SourceGraphic" }));
+    glow.appendChild(merge);
+    defs.appendChild(glow);
+    svg.appendChild(defs);
+
+    callouts.forEach((c, idx) => {
+      const g = svgEl("g");
+      const pulseRing = svgEl("circle", {
+        cx: 0, cy: 0, r: 16,
+        fill: "none",
+        stroke: "#FCE08B",
+        "stroke-width": "2.2",
+        opacity: 0
+      });
+      const outerRing = svgEl("circle", {
+        cx: 0, cy: 0, r: 22,
+        fill: "rgba(217, 155, 38, 0.14)",
+        stroke: "#F2BD49",
+        "stroke-width": "2.4",
+        "stroke-dasharray": "8 5",
+        filter: "url(#reticleGlow)",
+        opacity: 0
+      });
+      const coreDot = svgEl("circle", {
+        cx: 0, cy: 0, r: 7,
+        fill: "#FFF8DC",
+        stroke: "#D99B26",
+        "stroke-width": "2.5",
+        filter: "url(#reticleGlow)",
+        opacity: 0
+      });
+      const crossH = svgEl("line", { stroke: "rgba(252, 224, 139, 0.75)", "stroke-width": "1.4", opacity: 0 });
+      const crossV = svgEl("line", { stroke: "rgba(252, 224, 139, 0.75)", "stroke-width": "1.4", opacity: 0 });
+
+      const leaderGlow = svgEl("path", {
+        fill: "none",
+        stroke: "rgba(244, 196, 82, 0.35)",
+        "stroke-width": "5",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        opacity: 0
+      });
+      const leaderPath = svgEl("path", {
+        fill: "none",
+        stroke: "#F7CE68",
+        "stroke-width": "2.2",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        opacity: 0
+      });
+      const anchorDot = svgEl("circle", {
+        cx: 0, cy: 0, r: 4.5,
+        fill: "#FCE08B",
+        opacity: 0
+      });
+
+      g.appendChild(pulseRing);
+      g.appendChild(outerRing);
+      g.appendChild(crossH);
+      g.appendChild(crossV);
+      g.appendChild(leaderGlow);
+      g.appendChild(leaderPath);
+      g.appendChild(anchorDot);
+      g.appendChild(coreDot);
+      svg.appendChild(g);
+
+      const card = document.createElement("div");
+      card.className = "callout-card";
+      const meta = document.createElement("div");
+      meta.className = "callout-meta";
+      const idxEl = document.createElement("span");
+      idxEl.className = "callout-idx";
+      idxEl.textContent = String(idx + 1).padStart(2, "0");
+      const tagEl = document.createElement("span");
+      tagEl.className = "callout-tag";
+      tagEl.textContent = "ODAK NOKTASI";
+      meta.appendChild(idxEl);
+      meta.appendChild(tagEl);
+
+      const lblEl = document.createElement("div");
+      lblEl.className = "callout-label";
+      lblEl.textContent = c.label;
+
+      const detEl = document.createElement("p");
+      detEl.className = "callout-detail" + (c.detail ? "" : " is-empty");
+      detEl.textContent = c.detail;
+
+      card.appendChild(meta);
+      card.appendChild(lblEl);
+      card.appendChild(detEl);
+      cardsLayer.appendChild(card);
+
+      calloutItems.push({
+        xPct: c.x,
+        yPct: c.y,
+        rawX: (c.x / 100) * 1920,
+        rawY: (c.y / 100) * 1080,
+        pulseRing,
+        outerRing,
+        coreDot,
+        crossH,
+        crossV,
+        leaderGlow,
+        leaderPath,
+        anchorDot,
+        card
+      });
+    });
+
+    setTime(0, 5);
+  }
+
+  function setTime(t, duration) {
+    const dur = Math.max(0.5, Number(duration) || 5.0);
+    const p = clamp01(t / dur);
+    renderDust(t);
+
+    // Badge slide-in
+    const badgeP = easeOutCubic(clamp01(t / Math.min(0.55, dur * 0.16)));
+    const badgeWrap = document.getElementById("topBadgeWrap");
+    badgeWrap.style.opacity = badgeP.toFixed(4);
+    badgeWrap.style.transform = `translate3d(${((1 - badgeP) * -28).toFixed(2)}px, 0, 0)`;
+
+    const count = calloutItems.length;
+    const seqStart = Math.min(0.32, dur * 0.10);
+    const seqEnd = Math.max(seqStart + 0.6, dur * 0.84);
+    const slotSpan = (seqEnd - seqStart) / Math.max(1, count);
+
+    // Determine smooth camera focus steering toward active callout
+    let focusTargetX = 960;
+    let focusTargetY = 540;
+    let focusBlend = 0;
+
+    if (count > 0) {
+      let weightSum = 0;
+      let accX = 0;
+      let accY = 0;
+      calloutItems.forEach((ci, idx) => {
+        const cStart = seqStart + idx * slotSpan;
+        const cCenter = cStart + slotSpan * 0.55;
+        const dist = Math.abs(t - cCenter);
+        const w = Math.exp(-Math.pow(dist / Math.max(0.45, slotSpan * 0.72), 2));
+        weightSum += w;
+        accX += ci.rawX * w;
+        accY += ci.rawY * w;
+      });
+      if (weightSum > 0.001) {
+        focusTargetX = accX / weightSum;
+        focusTargetY = accY / weightSum;
+        focusBlend = clamp01(weightSum) * easeInOutCubic(clamp01(t / Math.min(0.8, dur * 0.2)));
+      }
+    }
+
+    // 2.5D Ken Burns zoom + gentle focus steer (clamped so image edges never expose black)
+    const camScale = 1.045 + 0.085 * easeInOutCubic(p) + 0.03 * focusBlend;
+    const maxPanX = (camScale - 1) * 960 * 0.72;
+    const maxPanY = (camScale - 1) * 540 * 0.72;
+    const desiredTx = (960 - focusTargetX) * 0.24 * focusBlend + Math.sin(p * Math.PI) * 14;
+    const desiredTy = (540 - focusTargetY) * 0.22 * focusBlend - 8 * p;
+    const camTx = Math.max(-maxPanX, Math.min(maxPanX, desiredTx));
+    const camTy = Math.max(-maxPanY, Math.min(maxPanY, desiredTy));
+
+    document.getElementById("photoCamera").style.transform =
+      `translate3d(${camTx.toFixed(2)}px, ${camTy.toFixed(2)}px, 0) scale(${camScale.toFixed(5)})`;
+
+    // Track placed card rects to avoid overlaps
+    const placedCards = [];
+
+    calloutItems.forEach((ci, idx) => {
+      const cStart = seqStart + idx * slotSpan;
+      const reticleDur = Math.min(0.45, slotSpan * 0.32);
+      const lineDur = Math.min(0.42, slotSpan * 0.30);
+      const cardDur = Math.min(0.45, slotSpan * 0.34);
+
+      const retP = easeOutCubic(clamp01((t - cStart) / Math.max(0.15, reticleDur)));
+      const lineP = easeInOutCubic(clamp01((t - (cStart + reticleDur * 0.45)) / Math.max(0.15, lineDur)));
+      const cardP = easeOutBack(clamp01((t - (cStart + reticleDur * 0.75)) / Math.max(0.15, cardDur)));
+      const cardAlpha = easeOutCubic(clamp01((t - (cStart + reticleDur * 0.75)) / Math.max(0.15, cardDur)));
+
+      const isActive = t >= cStart && t < (idx === count - 1 ? dur + 1 : cStart + slotSpan);
+      if (isActive && cardAlpha > 0.3) {
+        ci.card.classList.add("is-active");
+      } else {
+        ci.card.classList.remove("is-active");
+      }
+
+      // Project photo point into exact screen coordinates matching transform-origin(960, 540)
+      const sx = 960 + (ci.rawX - 960) * camScale + camTx;
+      const sy = 540 + (ci.rawY - 540) * camScale + camTy;
+
+      // Reticle geometry & deterministic pulse wave
+      ci.outerRing.setAttribute("cx", sx.toFixed(1));
+      ci.outerRing.setAttribute("cy", sy.toFixed(1));
+      ci.outerRing.setAttribute("r", (14 + 10 * retP + (isActive ? 2.5 * Math.sin(t * 4.5) : 0)).toFixed(2));
+      ci.outerRing.setAttribute("opacity", retP.toFixed(4));
+      ci.outerRing.setAttribute("transform", `rotate(${(t * 24 + idx * 40).toFixed(1)} ${sx.toFixed(1)} ${sy.toFixed(1)})`);
+
+      ci.coreDot.setAttribute("cx", sx.toFixed(1));
+      ci.coreDot.setAttribute("cy", sy.toFixed(1));
+      ci.coreDot.setAttribute("opacity", retP.toFixed(4));
+
+      const crossLen = 30 * retP;
+      ci.crossH.setAttribute("x1", (sx - crossLen).toFixed(1));
+      ci.crossH.setAttribute("y1", sy.toFixed(1));
+      ci.crossH.setAttribute("x2", (sx + crossLen).toFixed(1));
+      ci.crossH.setAttribute("y2", sy.toFixed(1));
+      ci.crossH.setAttribute("opacity", (retP * 0.65).toFixed(4));
+
+      ci.crossV.setAttribute("x1", sx.toFixed(1));
+      ci.crossV.setAttribute("y1", (sy - crossLen).toFixed(1));
+      ci.crossV.setAttribute("x2", sx.toFixed(1));
+      ci.crossV.setAttribute("y2", (sy + crossLen).toFixed(1));
+      ci.crossV.setAttribute("opacity", (retP * 0.65).toFixed(4));
+
+      // Repeating deterministic radar pulse while active
+      if (retP > 0.1) {
+        const pulseCycle = ((t - cStart) * 0.85) % 1;
+        const pr = 16 + easeOutCubic(pulseCycle) * (isActive ? 54 : 34);
+        const pa = (1 - pulseCycle) * (isActive ? 0.82 : 0.35) * retP;
+        ci.pulseRing.setAttribute("cx", sx.toFixed(1));
+        ci.pulseRing.setAttribute("cy", sy.toFixed(1));
+        ci.pulseRing.setAttribute("r", pr.toFixed(2));
+        ci.pulseRing.setAttribute("opacity", pa.toFixed(4));
+      } else {
+        ci.pulseRing.setAttribute("opacity", "0");
+      }
+
+      // Compute clean card anchor side (avoid top-left badge and previous cards)
+      const cardW = 400;
+      const cardH = ci.card.offsetHeight || 136;
+      const goRight = sx < 1120;
+      const goDown = sy < 300 || (sy < 680 && idx % 2 === 1);
+      const elbowDx = goRight ? 62 : -62;
+      const elbowDy = goDown ? 54 : -54;
+      const elbowX = sx + elbowDx;
+      const elbowY = sy + elbowDy;
+
+      let cardX = goRight ? elbowX + 54 : elbowX - 54 - cardW;
+      let cardY = elbowY - cardH * 0.45;
+
+      // Clamp cleanly inside safe broadcast title margins
+      cardX = Math.max(64, Math.min(1920 - 64 - cardW, cardX));
+      cardY = Math.max(190, Math.min(1080 - 60 - cardH, cardY));
+
+      // Gentle vertical de-conflict against already placed cards
+      for (const prev of placedCards) {
+        const overlapX = !(cardX + cardW + 18 < prev.x || cardX > prev.x + prev.w + 18);
+        const overlapY = !(cardY + cardH + 16 < prev.y || cardY > prev.y + prev.h + 16);
+        if (overlapX && overlapY) {
+          cardY = prev.y + prev.h + 22;
+          if (cardY + cardH > 1020) {
+            cardY = Math.max(190, prev.y - cardH - 22);
+          }
+        }
+      }
+      placedCards.push({ x: cardX, y: cardY, w: cardW, h: cardH });
+
+      const attachX = cardX + (goRight ? 0 : cardW);
+      const attachY = cardY + Math.min(cardH * 0.36, 48);
+      const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${elbowX.toFixed(1)} ${attachY.toFixed(1)} L ${attachX.toFixed(1)} ${attachY.toFixed(1)}`;
+      ci.leaderPath.setAttribute("d", d);
+      ci.leaderGlow.setAttribute("d", d);
+
+      const seg1 = Math.hypot(elbowX - sx, attachY - sy);
+      const seg2 = Math.hypot(attachX - elbowX, 0);
+      const totalLen = Math.max(1, seg1 + seg2);
+
+      ci.leaderPath.setAttribute("stroke-dasharray", totalLen.toFixed(1));
+      ci.leaderPath.setAttribute("stroke-dashoffset", (totalLen * (1 - lineP)).toFixed(1));
+      ci.leaderPath.setAttribute("opacity", (lineP > 0.01 ? 0.96 : 0).toFixed(4));
+
+      ci.leaderGlow.setAttribute("stroke-dasharray", totalLen.toFixed(1));
+      ci.leaderGlow.setAttribute("stroke-dashoffset", (totalLen * (1 - lineP)).toFixed(1));
+      ci.leaderGlow.setAttribute("opacity", (lineP > 0.01 ? 0.55 : 0).toFixed(4));
+
+      ci.anchorDot.setAttribute("cx", attachX.toFixed(1));
+      ci.anchorDot.setAttribute("cy", attachY.toFixed(1));
+      ci.anchorDot.setAttribute("opacity", clamp01((lineP - 0.8) * 5).toFixed(4));
+
+      const slideX = (1 - cardP) * (goRight ? 26 : -26);
+      const scaleCard = 0.93 + 0.07 * cardP;
+      ci.card.style.left = `${cardX.toFixed(1)}px`;
+      ci.card.style.top = `${cardY.toFixed(1)}px`;
+      ci.card.style.opacity = cardAlpha.toFixed(4);
+      ci.card.style.transform = `translate3d(${slideX.toFixed(2)}px, 0, 0) scale(${scaleCard.toFixed(4)})`;
+    });
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>

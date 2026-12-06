@@ -46,6 +46,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_LIBRARY_PATH = SCRIPT_DIR / "local_library.json"
 DEFAULT_UNDO_LOG_PATH = SCRIPT_DIR / "undo_log.json"
 DEFAULT_API_KEYS_FILE = SCRIPT_DIR / "api_keys.txt"
+DEFAULT_VISION_CONFIG_PATH = SCRIPT_DIR / "vision_config.json"
 BELGESELCI_ENV_FILE = SCRIPT_DIR.parent / "belgeselci" / ".env"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
@@ -69,6 +70,10 @@ CATEGORY_SET = set(CATEGORIES)
 
 PRIMARY_VISION_MODEL = "gemini-3.1-flash-lite"
 FALLBACK_VISION_MODEL = "gemini-4-hydrogen"
+DEFAULT_COLAB_VISION_MODEL = "qwen4:latest"
+VISION_PROVIDERS = ("colab", "colab_then_gemini", "gemini")
+MEDIA_FILTERS = ("all", "video", "image")
+SCAN_SCOPES = ("new_only", "rescan_all")
 DEFAULT_BATCH_SIZE = 8
 DEFAULT_KEY_MIN_INTERVAL_SEC = 3.5
 DEFAULT_KEY_COOLDOWN_SEC = 60.0
@@ -113,16 +118,22 @@ QUALITY_RULES_PROMPT = (
 
 VISION_PROMPT = (
     "Sen bir belgesel arsiv uzmani ve sanat yonetmenisin. Verilen gorseli (veya videodan %15, %50, %85 noktalarindan "
-    "alinmis 3'lu kare seridini) analiz et ve YALNIZCA gecerli bir JSON nesnesi don (markdown/aciklama ekleme).\n"
+    "alinmis temsili kareleri) analiz et ve YALNIZCA gecerli bir JSON nesnesi don (markdown, dusunce metni veya aciklama ekleme).\n"
     "Gerekli JSON alanlari:\n"
-    f"- clean_name: kucuk harf ASCII dosya adi (sadece a-z, 0-9, _; en fazla 55 karakter). SERT KURAL: {CLEAN_NAME_RULE}\n"
+    f"- clean_name: kucuk harf ASCII dosya adi (sadece a-z, 0-9, _; en fazla 55 karakter, ornek: gobeklitepe_t_dikilitas_akbaba_kabartma). SERT KURAL: {CLEAN_NAME_RULE}\n"
     "- title_tr: kisa, aciklayici, gorselde fiziksel olarak goruneni anlatan Turkce baslik (3-8 kelime)\n"
     f"- category: su listeden TAM BIRI -> {', '.join(CATEGORIES)}\n"
-    "- era: tahmini tarihsel donem veya atmosfer (ornek: 'Roma Donemi', 'Orta Cag', 'Modern', 'Belirsiz')\n"
+    "- era: tahmini tarihsel donem veya atmosfer (ornek: 'Neolitik Cag', 'Roma Donemi', 'Orta Cag', 'Modern', 'Belirsiz')\n"
     "- origin_guess: 'real' (gercek cekim/fotograf/arsiv) veya 'ai' (yapay zeka uretimi/dijital cizim)\n"
-    "- tags_en: 8-12 adet Ingilizce arama etiketi (liste)\n"
-    "- tags_tr: 8-12 adet Turkce arama etiketi (liste)\n"
-    "- description_tr: 1-2 cumlelik net Turkce gorsel aciklamasi\n"
+    "- tags_en: 10-15 adet spesifik Ingilizce belgesel arama etiketi (liste; konu, mekan, obje, atmosfer, donem, kamera acisi)\n"
+    "- tags_tr: 10-15 adet spesifik Turkce belgesel arama etiketi (liste; konu, mekan, obje, atmosfer, donem, sahne detayi)\n"
+    "- description_tr: 1 net Turkce cumlelik gorsel/video aciklamasi\n"
+    f"{QUALITY_RULES_PROMPT}\n"
+)
+
+QUALITY_SINGLE_PROMPT = (
+    "Sen bir belgesel sanat yonetmenisin. Verilen gorselin veya video karelerinin YALNIZCA belgesel yayin kalitesini "
+    "degerlendir ve YALNIZCA gecerli bir JSON nesnesi don (markdown veya aciklama ekleme).\n"
     f"{QUALITY_RULES_PROMPT}\n"
 )
 
@@ -137,8 +148,8 @@ BATCH_VISION_PROMPT = (
     f"- category: su listeden TAM BIRI -> {', '.join(CATEGORIES)}\n"
     "- era: tahmini tarihsel donem veya atmosfer (ornek: 'Roma Donemi', 'Orta Cag', 'Modern', 'Belirsiz')\n"
     "- origin_guess: 'real' (gercek cekim/fotograf/arsiv) veya 'ai' (yapay zeka uretimi/dijital cizim)\n"
-    "- tags_en: 8-12 adet Ingilizce arama etiketi (liste)\n"
-    "- tags_tr: 8-12 adet Turkce arama etiketi (liste)\n"
+    "- tags_en: 10-15 adet spesifik Ingilizce arama etiketi (liste)\n"
+    "- tags_tr: 10-15 adet spesifik Turkce arama etiketi (liste)\n"
     "- description_tr: 1-2 cumlelik net Turkce gorsel aciklamasi\n"
     f"{QUALITY_RULES_PROMPT}\n"
     "ONEMLI: Verilen her ITEM #i icin dizide tam olarak bir sonuc nesnesi bulunmalidir.\n"
@@ -224,6 +235,59 @@ def save_undo_log(undo_log_path: Path, entries: List[Dict[str, Any]]) -> None:
         "entries": entries,
     }
     atomic_write_json(undo_log_path, payload)
+
+
+def normalize_ollama_base_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    for suffix in ("/api/chat", "/api/generate", "/api/tags", "/v1/chat/completions", "/v1/models", "/v1"):
+        if url.lower().endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+    return url
+
+
+def load_vision_config(config_path: Path = DEFAULT_VISION_CONFIG_PATH) -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {
+        "provider": "colab",
+        "colabUrl": "",
+        "colabModel": DEFAULT_COLAB_VISION_MODEL,
+        "geminiModel": PRIMARY_VISION_MODEL,
+    }
+    path = Path(config_path)
+    if not path.is_file():
+        return defaults
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            return defaults
+        provider = str(data.get("provider") or defaults["provider"]).strip().lower()
+        if provider not in VISION_PROVIDERS:
+            provider = defaults["provider"]
+        return {
+            "provider": provider,
+            "colabUrl": normalize_ollama_base_url(str(data.get("colabUrl") or "")),
+            "colabModel": str(data.get("colabModel") or DEFAULT_COLAB_VISION_MODEL).strip() or DEFAULT_COLAB_VISION_MODEL,
+            "geminiModel": str(data.get("geminiModel") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL,
+        }
+    except Exception:
+        return defaults
+
+
+def save_vision_config(config: Dict[str, Any], config_path: Path = DEFAULT_VISION_CONFIG_PATH) -> Dict[str, Any]:
+    provider = str(config.get("provider") or "colab").strip().lower()
+    if provider not in VISION_PROVIDERS:
+        provider = "colab"
+    clean = {
+        "provider": provider,
+        "colabUrl": normalize_ollama_base_url(str(config.get("colabUrl") or "")),
+        "colabModel": str(config.get("colabModel") or DEFAULT_COLAB_VISION_MODEL).strip() or DEFAULT_COLAB_VISION_MODEL,
+        "geminiModel": str(config.get("geminiModel") or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL,
+        "updatedAt": utc_now_iso(),
+    }
+    atomic_write_json(config_path, clean)
+    return clean
 
 
 def check_ffmpeg_tools() -> Tuple[str, str]:
@@ -487,6 +551,96 @@ def extract_video_contact_sheet_jpeg(
         return out_jpg.read_bytes()
 
 
+def extract_video_frames_jpeg(
+    file_path: Path,
+    duration_sec: Optional[float],
+    max_width: int = 640,
+    ffmpeg_bin: Optional[str] = None,
+) -> List[bytes]:
+    """
+    Colab / Ollama Vision icin videonun %15, %50 ve %85 anlarindan 2-3 adet ayri JPEG kare
+    (maks 640px genislik) cikarir. Qwen 4 videonun konusunu ve hareketini ayri karelerde net gorur.
+    """
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
+    dur = float(duration_sec) if (duration_sec and duration_sec > 0.25) else 0.0
+    if dur >= 1.5:
+        timestamps = [
+            max(0.0, round(dur * 0.15, 3)),
+            max(0.0, round(dur * 0.50, 3)),
+            max(0.0, min(max(0.0, dur - 0.1), round(dur * 0.85, 3))),
+        ]
+    elif dur > 0.25:
+        timestamps = [
+            max(0.0, round(dur * 0.20, 3)),
+            max(0.0, min(max(0.0, dur - 0.08), round(dur * 0.75, 3))),
+        ]
+    else:
+        timestamps = [0.0]
+
+    frames: List[bytes] = []
+    with tempfile.TemporaryDirectory(prefix="ml_vframes_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for i, ts in enumerate(timestamps):
+            out_jpg = tmp_root / f"frame_{i}.jpg"
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+            ]
+            if ts > 0.0:
+                cmd.extend(["-ss", f"{ts:.3f}"])
+            cmd.extend([
+                "-i", str(file_path),
+                "-vf", f"scale='min({max_width},iw)':-2",
+                "-frames:v", "1",
+                "-q:v", "4",
+                str(out_jpg),
+            ])
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if proc.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                frames.append(out_jpg.read_bytes())
+
+        if not frames:
+            out_jpg = tmp_root / "fallback_0.jpg"
+            fallback_cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-i", str(file_path),
+                "-vf", f"scale='min({max_width},iw)':-2",
+                "-frames:v", "1",
+                "-q:v", "4",
+                str(out_jpg),
+            ]
+            proc2 = subprocess.run(
+                fallback_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if proc2.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                frames.append(out_jpg.read_bytes())
+            else:
+                raise RuntimeError(
+                    f"Video temsili kareleri cikarilamadi ({file_path.name}): {proc2.stderr.strip()[:200]}"
+                )
+
+    return frames
+
+
 def mask_api_key(key: str) -> str:
     """API anahtarini terminale guvenle yazdirmak icin maskeler (ornek: AQ.Ab...1234)."""
     k = str(key or "").strip()
@@ -590,22 +744,36 @@ def discover_api_keys(
     return keys
 
 
-def _extract_json_from_text(raw_text: str) -> Dict[str, Any]:
+def _strip_think_and_fences(raw_text: str) -> str:
     text = str(raw_text or "").strip()
-    if text.startswith("```"):
+    # Qwen / reasoning modellerinden gelebilecek <think>...</think> bloklarini temizle
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+    # Kapanmamis <think> blogu varsa ilk JSON baslangicina kadar atla
+    if re.search(r"<think>", text, flags=re.IGNORECASE):
+        text = re.sub(r"<think>[\s\S]*?(?=[{\[])", "", text, flags=re.IGNORECASE).strip()
+    # Markdown kod citlerini temizle
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    elif text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    return text
+
+
+def _extract_json_from_text(raw_text: str) -> Dict[str, Any]:
+    text = _strip_think_and_fences(raw_text)
     start = text.find("{")
     end = text.rfind("}")
     if start >= 0 and end > start:
         text = text[start : end + 1]
     parsed = json.loads(text)
     if not isinstance(parsed, dict):
-        raise ValueError("Gemini yaniti JSON nesnesi degil.")
+        raise ValueError("Vision yaniti JSON nesnesi degil.")
     return parsed
 
 
-def _clean_tag_list(raw: Any, max_items: int = 12) -> List[str]:
+def _clean_tag_list(raw: Any, max_items: int = 18) -> List[str]:
     if isinstance(raw, str):
         items = [x.strip() for x in raw.split(",")]
     elif isinstance(raw, list):
@@ -769,8 +937,14 @@ def normalize_vision_result(raw: Dict[str, Any], fallback_stem: str) -> Dict[str
     raw_origin = str(raw.get("origin_guess") or raw.get("originGuess") or "real").strip().lower()
     origin_guess = "ai" if raw_origin in ("ai", "yz", "generated", "synthetic") else "real"
 
-    tags_en = _clean_tag_list(raw.get("tags_en") or raw.get("tagsEn"), max_items=12)
-    tags_tr = _clean_tag_list(raw.get("tags_tr") or raw.get("tagsTr"), max_items=12)
+    tags_en = _clean_tag_list(raw.get("tags_en") or raw.get("tagsEn"), max_items=18)
+    tags_tr = _clean_tag_list(raw.get("tags_tr") or raw.get("tagsTr"), max_items=18)
+    extra_keywords = _clean_tag_list(raw.get("keywords") or raw.get("tags"), max_items=18)
+    if extra_keywords:
+        if len(tags_tr) < 10:
+            tags_tr = _clean_tag_list(tags_tr + extra_keywords, max_items=18)
+        if len(tags_en) < 10:
+            tags_en = _clean_tag_list(tags_en + extra_keywords, max_items=18)
     description_tr = str(raw.get("description_tr") or raw.get("descriptionTr") or "").strip()[:500]
     quality = normalize_quality_fields(raw, default_score=8)
 
@@ -794,10 +968,7 @@ def _extract_batch_json_from_text(raw_text: str, expected_count: int) -> Dict[in
     Toplu Gemini Vision yanitindan JSON dizisini cikarir ve {index: dict} eslemesi doner.
     Eksik veya hatali elemanlari atlar (cagiran taraf eksik indeksleri tekli yedekle tamamlar).
     """
-    text = str(raw_text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
+    text = _strip_think_and_fences(raw_text)
 
     parsed: Any = None
     try:
@@ -1455,6 +1626,329 @@ def _invoke_gemini_with_pool(
     raise RuntimeError(f"Gemini Vision analizi basarisiz ({label}): {last_err}")
 
 
+def test_ollama_connection(base_url: str, timeout: float = 15.0) -> Dict[str, Any]:
+    """
+    Colab / Ollama sunucu baglantisini test eder ve yuklu modelleri ceker.
+    Once /api/tags (Ollama native), olmazsa /v1/models (OpenAI uyumlu) ucunu dener.
+    """
+    base = normalize_ollama_base_url(base_url)
+    if not base:
+        return {"ok": False, "baseUrl": "", "models": [], "error": "Sunucu URL bos olamaz."}
+
+    started = time.monotonic()
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "BelgeselStudyosu-MediaLibrary/2.0",
+    }
+
+    last_err = ""
+    # 1. Native Ollama /api/tags
+    try:
+        req = urllib.request.Request(f"{base}/api/tags", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models_raw = body.get("models") if isinstance(body, dict) else []
+        models: List[str] = []
+        if isinstance(models_raw, list):
+            for entry in models_raw:
+                if isinstance(entry, dict):
+                    name = str(entry.get("name") or entry.get("model") or "").strip()
+                    if name and name not in models:
+                        models.append(name)
+        latency_ms = int(round((time.monotonic() - started) * 1000))
+        return {
+            "ok": True,
+            "baseUrl": base,
+            "backend": "ollama",
+            "models": models,
+            "latencyMs": latency_ms,
+        }
+    except Exception as exc:
+        last_err = str(exc)
+
+    # 2. OpenAI-compatible /v1/models fallback
+    try:
+        req2 = urllib.request.Request(f"{base}/v1/models", headers=headers, method="GET")
+        with urllib.request.urlopen(req2, timeout=timeout) as resp2:
+            body2 = json.loads(resp2.read().decode("utf-8", errors="replace"))
+        data_raw = body2.get("data") if isinstance(body2, dict) else []
+        models2: List[str] = []
+        if isinstance(data_raw, list):
+            for entry in data_raw:
+                if isinstance(entry, dict):
+                    mid = str(entry.get("id") or "").strip()
+                    if mid and mid not in models2:
+                        models2.append(mid)
+        latency_ms = int(round((time.monotonic() - started) * 1000))
+        return {
+            "ok": True,
+            "baseUrl": base,
+            "backend": "openai",
+            "models": models2,
+            "latencyMs": latency_ms,
+        }
+    except Exception as exc2:
+        return {
+            "ok": False,
+            "baseUrl": base,
+            "models": [],
+            "error": f"Sunucuya baglanilamadi ({last_err or exc2})",
+        }
+
+
+def _call_ollama_native_chat_vision(
+    base_url: str,
+    model: str,
+    prompt: str,
+    raw_b64_images: List[str],
+    timeout: float = 180.0,
+) -> str:
+    """
+    Ollama native /api/chat ucuna stream=True, think=False ve data: oneki OLMADAN saf base64
+    images dizisi ile istek atar. NDJSON akisini satir satir okur (Cloudflare 524 korumasi).
+    """
+    url = f"{base_url}/api/chat"
+    payload = {
+        "model": model,
+        "stream": True,
+        "think": False,
+        "options": {"temperature": 0.2},
+        "messages": [
+            {
+                "role": "user",
+                "content": prompt,
+                "images": raw_b64_images,
+            }
+        ],
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/x-ndjson, application/json",
+            "User-Agent": "BelgeselStudyosu-MediaLibrary/2.0",
+        },
+        method="POST",
+    )
+    chunks: List[str] = []
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("error"):
+                raise RuntimeError(f"Ollama hata dondurdu: {obj['error']}")
+            msg = obj.get("message")
+            if isinstance(msg, dict):
+                part = msg.get("content")
+                if isinstance(part, str) and part:
+                    chunks.append(part)
+            elif isinstance(obj.get("response"), str) and obj.get("response"):
+                chunks.append(obj["response"])
+            if obj.get("done") is True:
+                break
+    text = "".join(chunks).strip()
+    if not text:
+        raise RuntimeError("Ollama /api/chat bos yanit dondurdu.")
+    return text
+
+
+def _call_openai_compat_vision(
+    base_url: str,
+    model: str,
+    prompt: str,
+    raw_b64_images: List[str],
+    timeout: float = 180.0,
+) -> str:
+    """
+    /api/chat 404 verdiginde OpenAI uyumlu /v1/chat/completions multimodal image_url yedegine duser.
+    """
+    url = f"{base_url}/v1/chat/completions"
+    content_parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for b64 in raw_b64_images:
+        content_parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+        })
+    payload = {
+        "model": model,
+        "stream": True,
+        "temperature": 0.2,
+        "messages": [{"role": "user", "content": content_parts}],
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+            "User-Agent": "BelgeselStudyosu-MediaLibrary/2.0",
+        },
+        method="POST",
+    )
+    chunks: List[str] = []
+    raw_body_lines: List[str] = []
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = str(resp.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype and "event-stream" not in ctype:
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = obj.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                txt = str(msg.get("content") or "").strip()
+                if txt:
+                    return txt
+            raise RuntimeError(f"OpenAI uyumlu yanit bos: {obj}")
+
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            raw_body_lines.append(line)
+            if line.startswith("data:"):
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                choices = obj.get("choices") if isinstance(obj, dict) else None
+                if isinstance(choices, list) and choices:
+                    delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                    if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                        chunks.append(delta["content"])
+                    else:
+                        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+                        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                            chunks.append(msg["content"])
+
+    text = "".join(chunks).strip()
+    if not text and raw_body_lines:
+        try:
+            obj = json.loads("\n".join(raw_body_lines))
+            choices = obj.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                text = str(msg.get("content") or "").strip()
+        except Exception:
+            pass
+    if not text:
+        raise RuntimeError("OpenAI /v1/chat/completions bos yanit dondurdu.")
+    return text
+
+
+def call_ollama_vision(
+    base_url: str,
+    model: str,
+    prompt: str,
+    image_bytes_list: List[bytes],
+    timeout: float = 180.0,
+) -> str:
+    """
+    Colab / Ollama Vision cagrisi:
+    1) Native {base}/api/chat (stream=true, think=false, images=[saf_base64_jpeg])
+    2) /api/chat 404 donerse {base}/v1/chat/completions multimodal image_url yedegi
+    """
+    base = normalize_ollama_base_url(base_url)
+    if not base:
+        raise RuntimeError("Colab / Ollama sunucu URL belirtilmedi.")
+    selected_model = str(model or DEFAULT_COLAB_VISION_MODEL).strip() or DEFAULT_COLAB_VISION_MODEL
+    if not image_bytes_list:
+        raise ValueError("Vision analizi icin en az bir JPEG gorsel gereklidir.")
+
+    # DIKKAT: Ollama native images alani 'data:image/jpeg;base64,' oneki OLMADAN saf base64 ister
+    raw_b64_images = [base64.b64encode(img).decode("ascii") for img in image_bytes_list]
+
+    try:
+        return _call_ollama_native_chat_vision(
+            base_url=base,
+            model=selected_model,
+            prompt=prompt,
+            raw_b64_images=raw_b64_images,
+            timeout=timeout,
+        )
+    except urllib.error.HTTPError as http_err:
+        if http_err.code == 404:
+            print(
+                f"  [Ollama Yedek] {base}/api/chat 404 dondu -> /v1/chat/completions multimodal ucuna geciliyor...",
+                flush=True,
+            )
+            return _call_openai_compat_vision(
+                base_url=base,
+                model=selected_model,
+                prompt=prompt,
+                raw_b64_images=raw_b64_images,
+                timeout=timeout,
+            )
+        err_body = ""
+        try:
+            err_body = http_err.read().decode("utf-8", errors="replace")[:260]
+        except Exception:
+            pass
+        raise RuntimeError(f"Ollama Vision HTTP {http_err.code}: {err_body or http_err.reason}") from http_err
+
+
+def analyze_with_colab_vision(
+    image_bytes_list: List[bytes],
+    media_kind: str,
+    filename_hint: str,
+    meta: Dict[str, Any],
+    colab_url: str,
+    model_name: str = DEFAULT_COLAB_VISION_MODEL,
+) -> Dict[str, Any]:
+    frame_desc = (
+        f"VIDEO ({len(image_bytes_list)} ayri temsili kare: %15, %50, %85 anlari)"
+        if media_kind == "video"
+        else "RESIM"
+    )
+    dur_part = f" | Sure: {meta.get('durationSec')} sn" if meta.get("durationSec") else ""
+    context_line = (
+        f"Dosya turu: {frame_desc} | "
+        f"Mevcut dosya adi ipucu: {filename_hint} | "
+        f"Boyut: {meta.get('width', 0)}x{meta.get('height', 0)} ({meta.get('orientation', 'landscape')}){dur_part}"
+    )
+    full_prompt = f"{VISION_PROMPT}\nBaglam: {context_line}"
+    raw_text = call_ollama_vision(
+        base_url=colab_url,
+        model=model_name,
+        prompt=full_prompt,
+        image_bytes_list=image_bytes_list,
+    )
+    parsed = _extract_json_from_text(raw_text)
+    return normalize_vision_result(parsed, Path(filename_hint).stem)
+
+
+def analyze_quality_with_colab_vision(
+    image_bytes_list: List[bytes],
+    media_kind: str,
+    filename_hint: str,
+    meta: Dict[str, Any],
+    colab_url: str,
+    model_name: str = DEFAULT_COLAB_VISION_MODEL,
+) -> Dict[str, Any]:
+    frame_desc = f"VIDEO ({len(image_bytes_list)} temsili kare)" if media_kind == "video" else "RESIM"
+    context_line = (
+        f"Dosya: {filename_hint} | Tur: {frame_desc} | "
+        f"Boyut: {meta.get('width', 0)}x{meta.get('height', 0)} ({meta.get('orientation', 'landscape')})"
+    )
+    raw_text = call_ollama_vision(
+        base_url=colab_url,
+        model=model_name,
+        prompt=f"{QUALITY_SINGLE_PROMPT}\nBaglam: {context_line}",
+        image_bytes_list=image_bytes_list,
+    )
+    parsed = _extract_json_from_text(raw_text)
+    return normalize_quality_fields(parsed, default_score=7)
+
+
 def analyze_with_gemini_vision(
     jpeg_bytes: bytes,
     media_kind: str,
@@ -1584,11 +2078,21 @@ def analyze_quality_batch_with_gemini(
     return out
 
 
-def scan_media_files(sources: List[Path], dest_to_exclude: Optional[Path] = None) -> List[Tuple[Path, str]]:
-    """Kaynak klasorlerdeki tum resim ve videolari ozyinelemeli tarar."""
+def scan_media_files(
+    sources: List[Path],
+    dest_to_exclude: Optional[Path] = None,
+    media_filter: str = "all",
+) -> List[Tuple[Path, str]]:
+    """Kaynak klasorlerdeki resim ve/veya videolari ozyinelemeli tarar (_ELENENLER haric)."""
     found: List[Tuple[Path, str]] = []
     seen_real: set[str] = set()
     exclude_resolved = dest_to_exclude.resolve() if dest_to_exclude else None
+    mfilter = str(media_filter or "all").strip().lower()
+    if mfilter not in MEDIA_FILTERS:
+        mfilter = "all"
+
+    def _allowed(kind: str) -> bool:
+        return mfilter == "all" or mfilter == kind
 
     for src in sources:
         src_path = Path(src).resolve()
@@ -1599,53 +2103,97 @@ def scan_media_files(sources: List[Path], dest_to_exclude: Optional[Path] = None
         if src_path.is_file():
             ext = src_path.suffix.lower()
             if ext in ALL_MEDIA_EXTS:
-                key = str(src_path).lower()
-                if key not in seen_real:
-                    seen_real.add(key)
-                    found.append((src_path, "image" if ext in IMAGE_EXTS else "video"))
+                kind = "image" if ext in IMAGE_EXTS else "video"
+                if _allowed(kind):
+                    key = str(src_path).lower()
+                    if key not in seen_real:
+                        seen_real.add(key)
+                        found.append((src_path, kind))
             continue
+
+        # Hedef klasor kaynagin kendisi veya ust klasoru ise dislama yapma (yerinde tarama / tasnif)
+        effective_exclude: Optional[Path] = exclude_resolved
+        if effective_exclude is not None:
+            try:
+                if effective_exclude == src_path or effective_exclude in src_path.parents:
+                    effective_exclude = None
+            except Exception:
+                pass
 
         for root_dir, dirnames, filenames in os.walk(src_path):
             current_dir = Path(root_dir).resolve()
-            # Hedef klasor kaynagin icindeyse sonsuz donguyu engelle
-            if exclude_resolved is not None:
+            if current_dir.name == QUARANTINE_DIR_NAME:
+                dirnames[:] = []
+                continue
+            # Hedef klasor kaynagin alt klasoruyse sonsuz donguyu engelle
+            if effective_exclude is not None:
                 try:
-                    if current_dir == exclude_resolved or exclude_resolved in current_dir.parents:
+                    if current_dir == effective_exclude or effective_exclude in current_dir.parents:
                         dirnames[:] = []
                         continue
                 except Exception:
                     pass
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d != QUARANTINE_DIR_NAME
+            )
             for fname in sorted(filenames):
                 fp = current_dir / fname
                 ext = fp.suffix.lower()
                 if ext not in ALL_MEDIA_EXTS:
                     continue
+                kind = "image" if ext in IMAGE_EXTS else "video"
+                if not _allowed(kind):
+                    continue
                 key = str(fp).lower()
                 if key in seen_real:
                     continue
                 seen_real.add(key)
-                found.append((fp, "image" if ext in IMAGE_EXTS else "video"))
+                found.append((fp, kind))
 
     return found
 
 
-def resolve_unique_dest_path(dest_root: Path, category: str, clean_name: str, ext: str) -> Path:
+def resolve_unique_dest_path(
+    dest_root: Path,
+    category: str,
+    clean_name: str,
+    ext: str,
+    current_path: Optional[Path] = None,
+) -> Path:
     cat = category if category in CATEGORY_SET else "Diger"
     base_name = sanitize_clean_name(clean_name, fallback="medya")
     clean_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
     cat_dir = Path(dest_root) / cat
     cat_dir.mkdir(parents=True, exist_ok=True)
+    curr_resolved = current_path.resolve() if current_path is not None else None
 
     candidate = cat_dir / f"{base_name}{clean_ext}"
-    if not candidate.exists():
+    if not candidate.exists() or (curr_resolved is not None and candidate.resolve() == curr_resolved):
         return candidate
 
     for n in range(2, 10000):
         candidate = cat_dir / f"{base_name}_{n:02d}{clean_ext}"
-        if not candidate.exists():
+        if not candidate.exists() or (curr_resolved is not None and candidate.resolve() == curr_resolved):
             return candidate
     raise RuntimeError(f"Hedef dosya adi cakismasi cozulemedi: {cat_dir / base_name}")
+
+
+def _infer_organize_root(file_path: Path, sources: List[Path], dest_path: Optional[Path]) -> Path:
+    if dest_path is not None:
+        return dest_path
+    resolved = file_path.resolve()
+    # Dosya zaten bilinen bir kategori alt klasorundeyse (orn: yeni_kategoriler/Diger/x.mp4) ust arsiv kokunu kullan
+    if resolved.parent.name in CATEGORY_SET:
+        return resolved.parent.parent
+    for src in sources:
+        src_p = Path(src).resolve()
+        if src_p.is_dir():
+            try:
+                if resolved.parent == src_p or src_p in resolved.parents:
+                    return src_p
+            except Exception:
+                pass
+    return resolved.parent
 
 
 def run_undo(
@@ -1739,35 +2287,80 @@ def process_library(
     dry_run: bool = False,
     batch_size: int = DEFAULT_BATCH_SIZE,
     model_name: str = PRIMARY_VISION_MODEL,
+    provider: str = "gemini",
+    colab_url: Optional[str] = None,
+    colab_model: str = DEFAULT_COLAB_VISION_MODEL,
+    media_filter: str = "all",
+    scan_scope: str = "new_only",
+    organize_files: Optional[bool] = None,
     key_pool: Optional[ApiKeyPool] = None,
     analyzer_fn: Optional[Callable[[bytes, str, str, Dict[str, Any]], Dict[str, Any]]] = None,
     batch_analyzer_fn: Optional[Callable[[List[Dict[str, Any]]], Dict[int, Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """
-    Ana tarama, duplicate tespiti, FFprobe + onizleme cikarimi, toplu (batch) Gemini Vision analizi ve
-    index/copy/move tasnif motoru.
+    Ana tarama, duplicate tespiti, FFprobe + onizleme/coklu kare cikarimi,
+    Colab/Ollama Vision (Qwen 4 · 1 dosya/istek akisli) veya Gemini Vision analizi ve
+    guvenli kategori tasima / akilli isimlendirme motoru.
     """
     mode = (mode or "index").strip().lower()
     if mode not in ("index", "copy", "move"):
         raise ValueError(f"Gecersiz mod: {mode!r} (index | copy | move olmali)")
-    if mode in ("copy", "move") and dest is None:
-        raise ValueError(f"'{mode}' modu icin --dest <hedef_klasor> belirtilmelidir.")
 
-    effective_batch_size = max(1, min(10, int(batch_size or DEFAULT_BATCH_SIZE)))
-    selected_model = (model_name or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+    selected_provider = str(provider or "gemini").strip().lower()
+    if selected_provider not in VISION_PROVIDERS:
+        raise ValueError(f"Gecersiz Vision saglayici: {provider!r} (colab | colab_then_gemini | gemini olmali)")
+
+    mfilter = str(media_filter or "all").strip().lower()
+    if mfilter not in MEDIA_FILTERS:
+        mfilter = "all"
+
+    sscope = str(scan_scope or "new_only").strip().lower()
+    if sscope not in SCAN_SCOPES:
+        sscope = "new_only"
+
+    should_organize_in_place = bool(organize_files) if organize_files is not None else False
+    if mode == "copy" and dest is None:
+        raise ValueError("'copy' modu icin --dest <hedef_klasor> belirtilmelidir.")
+    if mode == "move" and dest is None and not should_organize_in_place:
+        raise ValueError("'move' modu icin --dest <hedef_klasor> veya --organize-files belirtilmelidir.")
+
+    resolved_colab_url = normalize_ollama_base_url(colab_url or "")
+    if not resolved_colab_url and selected_provider in ("colab", "colab_then_gemini"):
+        resolved_colab_url = load_vision_config().get("colabUrl", "")
+    selected_colab_model = str(colab_model or DEFAULT_COLAB_VISION_MODEL).strip() or DEFAULT_COLAB_VISION_MODEL
+
+    use_colab = selected_provider in ("colab", "colab_then_gemini")
+    # Colab Vision: dosya bazli (1 dosya/istek -> sifir JSON karismasi, sifir Cloudflare 524)
+    effective_batch_size = 1 if use_colab else max(1, min(10, int(batch_size or DEFAULT_BATCH_SIZE)))
+    selected_gemini_model = (model_name or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+    display_model = selected_colab_model if use_colab else selected_gemini_model
     ffmpeg_bin, ffprobe_bin = check_ffmpeg_tools()
+
+    if not dry_run and use_colab and analyzer_fn is None and batch_analyzer_fn is None:
+        if not resolved_colab_url:
+            if selected_provider == "colab":
+                raise RuntimeError(
+                    "Colab / Ollama Vision icin Sunucu URL belirtilmedi! "
+                    "--colab-url verin veya arayuzdeki Vision Saglayici ayarlarindan kaydedin."
+                )
+            print(
+                "[Uyari] Colab Sunucu URL bos; 'Önce Colab, Hata Olursa Gemini' modu dogrudan Gemini'ye gececek.",
+                flush=True,
+            )
 
     api_keys: List[str] = []
     api_key_source = "yok"
     active_pool = key_pool
     if not dry_run and analyzer_fn is None and batch_analyzer_fn is None and active_pool is None:
-        api_keys, api_key_source = discover_api_keys_with_source(cli_key=api_key)
-        if not api_keys:
-            raise RuntimeError(
-                "Gemini API anahtari bulunamadi! --api-key verin, media-library/api_keys.txt olusturun, "
-                "GEMINI_API_KEY env tanimlayin veya belgeselci/.env icine yazin."
-            )
-        active_pool = ApiKeyPool(api_keys)
+        if selected_provider in ("gemini", "colab_then_gemini"):
+            api_keys, api_key_source = discover_api_keys_with_source(cli_key=api_key)
+            if api_keys:
+                active_pool = ApiKeyPool(api_keys)
+            elif selected_provider == "gemini" or not resolved_colab_url:
+                raise RuntimeError(
+                    "Gemini API anahtari bulunamadi! --api-key verin, media-library/api_keys.txt olusturun, "
+                    "GEMINI_API_KEY env tanimlayin veya belgeselci/.env icine yazin."
+                )
     elif active_pool is not None:
         api_keys = active_pool.keys
         api_key_source = "key_pool"
@@ -1779,34 +2372,62 @@ def process_library(
         for it in items
         if isinstance(it, dict) and it.get("sha256")
     }
-    undo_entries = load_undo_log(undo_log_path) if mode == "move" else []
+    need_undo_log = (mode == "move") or (mode == "index" and should_organize_in_place)
+    undo_entries = load_undo_log(undo_log_path) if need_undo_log else []
 
     dest_path = Path(dest).resolve() if dest else None
-    all_files = scan_media_files(sources, dest_to_exclude=dest_path)
+    all_files = scan_media_files(sources, dest_to_exclude=dest_path, media_filter=mfilter)
 
     stats: Dict[str, Any] = {
         "scanned": len(all_files),
         "processed": 0,
+        "updatedExisting": 0,
         "skippedExisting": 0,
         "duplicates": 0,
         "errors": 0,
         "batchCalls": 0,
         "singleFallbacks": 0,
+        "colabCalls": 0,
+        "colabFallbackToGemini": 0,
         "previewBytesTotal": 0,
         "dryRun": dry_run,
         "mode": mode,
-        "model": selected_model,
+        "provider": selected_provider,
+        "model": display_model,
+        "mediaFilter": mfilter,
+        "scanScope": sscope,
+        "organizeFiles": should_organize_in_place,
         "batchSize": effective_batch_size,
         "itemsDetails": [],
     }
 
-    model_chain = _resolve_model_chain(selected_model)
-    fallback_model = model_chain[1] if len(model_chain) > 1 else selected_model
+    model_chain = _resolve_model_chain(selected_gemini_model)
+    fallback_model = (
+        selected_gemini_model
+        if selected_provider == "colab_then_gemini"
+        else (model_chain[1] if len(model_chain) > 1 else selected_gemini_model)
+    )
     src_display_str = ", ".join(str(Path(s).resolve()) for s in sources)
-    dest_display_str = str(dest_path) if dest_path else "Yok (sadece indeksleme)"
+    dest_display_str = (
+        str(dest_path)
+        if dest_path
+        else ("Yerinde kategori tasima + akilli isimlendirme" if should_organize_in_place else "Yok (sadece indeksleme)")
+    )
+    provider_label = {
+        "colab": f"Colab / Ollama Vision ({resolved_colab_url or '-'})",
+        "colab_then_gemini": f"Once Colab ({resolved_colab_url or '-'}), Hata Olursa Gemini",
+        "gemini": "Gemini API",
+    }[selected_provider]
+    filter_label = {"all": "Tumu (Resim + Video)", "video": "Sadece Videolar", "image": "Sadece Resimler"}[mfilter]
+    scope_label = {
+        "new_only": "Yalnizca Kayitsiz / Yeni Dosyalar",
+        "rescan_all": "Secili Turun Tamamini Yeniden Tara & Zenginlestir",
+    }[sscope]
 
     print("=" * 72, flush=True)
     print(f"Medya Kutuphanesi Tarayici | Mod: {mode.upper()}{' (DRY-RUN)' if dry_run else ''}", flush=True)
+    print(f"Vision Saglayici           : {provider_label}", flush=True)
+    print(f"Medya Turu / Tarama Modu   : {filter_label} | {scope_label}", flush=True)
     print(f"Incelenen kaynak klasor    : {src_display_str}", flush=True)
     print(f"Hedef klasor               : {dest_display_str}", flush=True)
     print(f"Bulunan medya dosyasi      : {len(all_files)} adet", flush=True)
@@ -1818,10 +2439,17 @@ def process_library(
             flush=True,
         )
     if not dry_run:
-        print(
-            f"Aktif model / Yedek model  : {selected_model} / {fallback_model} | Toplu Grup={effective_batch_size} dosya/istek",
-            flush=True,
-        )
+        if use_colab:
+            print(
+                f"Aktif model / Yedek model  : {selected_colab_model} / "
+                f"{fallback_model if selected_provider == 'colab_then_gemini' else 'Yok'} | Akisli 1 dosya/istek",
+                flush=True,
+            )
+        else:
+            print(
+                f"Aktif model / Yedek model  : {selected_gemini_model} / {fallback_model} | Toplu Grup={effective_batch_size} dosya/istek",
+                flush=True,
+            )
     print("=" * 72, flush=True)
 
     run_started_at = time.monotonic()
@@ -1836,31 +2464,57 @@ def process_library(
         meta: Dict[str, Any] = entry["meta"]
         size_bytes: int = entry["sizeBytes"]
         idx_num: int = entry["scanIndex"]
+        existing_rec: Optional[Dict[str, Any]] = entry.get("existingRecord")
 
-        item_id = f"ml_{sha[:12]}"
+        old_name = file_path.name
+        item_id = str(existing_rec.get("id") or f"ml_{sha[:12]}") if existing_rec else f"ml_{sha[:12]}"
         final_path = file_path.resolve()
-        original_path = file_path.resolve()
+        original_path = (
+            Path(str(existing_rec.get("originalPath") or final_path))
+            if existing_rec
+            else file_path.resolve()
+        )
 
         try:
-            if mode == "copy" and dest_path is not None:
-                target = resolve_unique_dest_path(dest_path, vision["category"], vision["clean_name"], file_path.suffix)
-                shutil.copy2(file_path, target)
+            if entry.get("skipDiskOrganize"):
+                pass
+            elif mode == "copy" and dest_path is not None:
+                target = resolve_unique_dest_path(
+                    dest_path, vision["category"], vision["clean_name"], file_path.suffix
+                )
+                if target.resolve() != final_path:
+                    shutil.copy2(file_path, target)
                 final_path = target.resolve()
-            elif mode == "move" and dest_path is not None:
-                target = resolve_unique_dest_path(dest_path, vision["category"], vision["clean_name"], file_path.suffix)
-                shutil.move(str(file_path), str(target))
-                final_path = target.resolve()
-                undo_entries.append({
-                    "id": item_id,
-                    "action": "move",
-                    "from": str(original_path),
-                    "to": str(final_path),
-                    "timestamp": utc_now_iso(),
-                })
-                save_undo_log(undo_log_path, undo_entries)
+            elif mode == "move" or (mode == "index" and should_organize_in_place):
+                org_root = _infer_organize_root(file_path, sources, dest_path)
+                target = resolve_unique_dest_path(
+                    org_root,
+                    vision["category"],
+                    vision["clean_name"],
+                    file_path.suffix,
+                    current_path=final_path,
+                )
+                if target.resolve() != final_path:
+                    old_resolved = final_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    retry_win_file_op(
+                        lambda s=str(old_resolved), t=str(target): shutil.move(s, t),
+                        max_retries=6,
+                        delay_sec=0.15,
+                    )
+                    final_path = target.resolve()
+                    _cleanup_empty_archive_dirs(old_resolved)
+                    undo_entries.append({
+                        "id": item_id,
+                        "action": "move",
+                        "from": str(old_resolved),
+                        "to": str(final_path),
+                        "timestamp": utc_now_iso(),
+                    })
+                    save_undo_log(undo_log_path, undo_entries)
         except Exception as e:
             stats["errors"] += 1
-            print(f"[{idx_num}/{len(all_files)}] [HATA] Dosya {mode}: {file_path.name} -> {e}", flush=True)
+            print(f"[{idx_num}/{len(all_files)}] [HATA] Dosya duzenleme ({mode}): {file_path.name} -> {e}", flush=True)
             return
 
         q_score = int(vision.get("quality_score") or 8)
@@ -1868,7 +2522,7 @@ def process_library(
         q_reasons = list(vision.get("quality_reasons") or [])
         is_rejected = q_verdict == "reject"
 
-        record: Dict[str, Any] = {
+        record_fields: Dict[str, Any] = {
             "id": item_id,
             "sha256": sha,
             "mediaKind": media_kind,
@@ -1893,24 +2547,90 @@ def process_library(
             "qualityScore": q_score,
             "qualityVerdict": q_verdict,
             "qualityReasons": q_reasons,
-            "reviewed": False,
+            "reviewed": bool(existing_rec.get("reviewed", False)) if existing_rec else False,
             "excluded": is_rejected,
-            "duplicatePaths": [],
+            "duplicatePaths": list(existing_rec.get("duplicatePaths") or []) if existing_rec else [],
             "indexedAt": utc_now_iso(),
         }
 
-        items.append(record)
-        existing_by_sha[sha] = record
+        if existing_rec is not None:
+            existing_rec.update(record_fields)
+            existing_by_sha[sha] = existing_rec
+            stats["updatedExisting"] += 1
+        else:
+            items.append(record_fields)
+            existing_by_sha[sha] = record_fields
+
+        # Her dosya islendikten hemen sonra local_library.json atomik olarak kaydedilir (resume korumasi)
+        save_library(library_path, library)
         stats["processed"] += 1
 
         pct = (stats["processed"] / max(1, total_work_target)) * 100.0
+        elapsed_now = max(0.001, time.monotonic() - run_started_at)
+        rem_items = max(0, total_work_target - stats["processed"])
+        eta_now = (elapsed_now / stats["processed"]) * rem_items if stats["processed"] > 0 else None
         q_tag = f"{q_verdict.upper()} {q_score}/10"
         reason_suffix = f" | {', '.join(q_reasons)}" if (q_verdict != "keep" and q_reasons) else ""
+        rename_display = (
+            f"{old_name} -> {vision['category']}/{final_path.name}"
+            if old_name != final_path.name or file_path.parent.name != vision["category"]
+            else f"{vision['category']}/{final_path.name}"
+        )
         print(
-            f"[{stats['processed']}/{total_work_target} | %{pct:.1f}] [{q_tag}] {vision['category']}/{final_path.name} "
-            f"| {vision['title_tr']} ({vision['origin_guess']} | {meta['width']}x{meta['height']}){reason_suffix}",
+            f"[{stats['processed']}/{total_work_target} | %{pct:.1f} | Kalan {format_eta_tr(eta_now)}] "
+            f"[{q_tag}] {rename_display} | {vision['title_tr']} ({vision['origin_guess']} | "
+            f"{meta['width']}x{meta['height']}){reason_suffix}",
             flush=True,
         )
+
+    def _analyze_single_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+        if analyzer_fn is not None:
+            return normalize_vision_result(
+                analyzer_fn(
+                    entry["previewJpeg"],
+                    entry["mediaKind"],
+                    entry["filePath"].name,
+                    entry["meta"],
+                ),
+                entry["filePath"].stem,
+            )
+
+        if use_colab and resolved_colab_url:
+            colab_images: List[bytes] = entry.get("colabFrames") or [entry["previewJpeg"]]
+            try:
+                stats["colabCalls"] += 1
+                return analyze_with_colab_vision(
+                    image_bytes_list=colab_images,
+                    media_kind=entry["mediaKind"],
+                    filename_hint=entry["filePath"].name,
+                    meta=entry["meta"],
+                    colab_url=resolved_colab_url,
+                    model_name=selected_colab_model,
+                )
+            except Exception as colab_exc:
+                if selected_provider == "colab_then_gemini" and active_pool is not None:
+                    stats["colabFallbackToGemini"] += 1
+                    print(
+                        f"  [Colab -> Gemini Yedek] {entry['filePath'].name} icin Colab hatasi "
+                        f"({str(colab_exc)[:120]}) -> Gemini ({selected_gemini_model}) deneniyor...",
+                        flush=True,
+                    )
+                else:
+                    raise
+
+        if active_pool is not None:
+            gemini_jpeg = entry.get("geminiPreviewJpeg") or entry["previewJpeg"]
+            return analyze_with_gemini_vision(
+                gemini_jpeg,
+                entry["mediaKind"],
+                entry["filePath"].name,
+                entry["meta"],
+                api_keys=active_pool.keys,
+                key_pool=active_pool,
+                model_name=selected_gemini_model,
+            )
+
+        raise RuntimeError("Aktif bir Vision saglayicisi (Colab URL veya Gemini API anahtari) bulunamadi.")
 
     def _flush_batch(batch: List[Dict[str, Any]]) -> None:
         if not batch:
@@ -1923,14 +2643,18 @@ def process_library(
         elapsed = max(0.001, time.monotonic() - run_started_at)
         eta_sec = (elapsed / stats["processed"]) * max(0, total_work_target - stats["processed"]) if stats["processed"] > 0 else None
         eta_str = format_eta_tr(eta_sec)
-        key_hint = active_pool.peek_next_key_display() if active_pool is not None else "Yerel/Test"
+        key_hint = (
+            f"Colab: {selected_colab_model}"
+            if use_colab
+            else (active_pool.peek_next_key_display() if active_pool is not None else "Yerel/Test")
+        )
 
-        # 1. Toplu analiz denemesi (batch_size > 1 veya ozel batch_analyzer_fn verildiyse)
+        # 1. Toplu analiz denemesi (yalnizca Gemini veya ozel batch_analyzer_fn modunda)
         if batch_analyzer_fn is not None:
             stats["batchCalls"] += 1
             print(
                 f"\n[Tarama {b_start}-{b_end}/{total_work_target} | %{b_pct:.1f} | Kalan {eta_str}] "
-                f"{len(batch)} dosya gonderiliyor (Model: {selected_model} | {key_hint})...",
+                f"{len(batch)} dosya gonderiliyor (Model: {display_model} | {key_hint})...",
                 flush=True,
             )
             try:
@@ -1946,18 +2670,18 @@ def process_library(
                     f"  [Uyari] Toplu analiz basarisiz ({exc}); eksik dosyalar tek tek deneniyor...",
                     flush=True,
                 )
-        elif analyzer_fn is None and active_pool is not None and (len(batch) > 1 or effective_batch_size > 1):
+        elif (not use_colab) and analyzer_fn is None and active_pool is not None and (len(batch) > 1 or effective_batch_size > 1):
             stats["batchCalls"] += 1
             print(
                 f"\n[Tarama {b_start}-{b_end}/{total_work_target} | %{b_pct:.1f} | Kalan {eta_str}] "
-                f"{len(batch)} dosya gonderiliyor (Model: {selected_model} | {key_hint})...",
+                f"{len(batch)} dosya gonderiliyor (Model: {selected_gemini_model} | {key_hint})...",
                 flush=True,
             )
             try:
                 results_by_idx = analyze_batch_with_gemini_vision(
                     batch,
                     key_pool=active_pool,
-                    model_name=selected_model,
+                    model_name=selected_gemini_model,
                 )
             except Exception as exc:
                 print(
@@ -1965,35 +2689,14 @@ def process_library(
                     flush=True,
                 )
 
-        # 2. Eksik kalan dosyalar icin tekli fallback (0 veri kaybi)
+        # 2. Tekli islem (Colab 1 dosya/istek) veya Gemini eksik oge yedegi
         for b_idx, entry in enumerate(batch):
             vision = results_by_idx.get(b_idx)
             if vision is None:
-                if batch_analyzer_fn is not None or (analyzer_fn is None and len(batch) > 1):
+                if (not use_colab) and (batch_analyzer_fn is not None or (analyzer_fn is None and len(batch) > 1)):
                     stats["singleFallbacks"] += 1
                 try:
-                    if analyzer_fn is not None:
-                        vision = normalize_vision_result(
-                            analyzer_fn(
-                                entry["previewJpeg"],
-                                entry["mediaKind"],
-                                entry["filePath"].name,
-                                entry["meta"],
-                            ),
-                            entry["filePath"].stem,
-                        )
-                    elif active_pool is not None:
-                        vision = analyze_with_gemini_vision(
-                            entry["previewJpeg"],
-                            entry["mediaKind"],
-                            entry["filePath"].name,
-                            entry["meta"],
-                            api_keys=active_pool.keys,
-                            key_pool=active_pool,
-                            model_name=selected_model,
-                        )
-                    else:
-                        raise RuntimeError("Eksik oge icin tekli yedek analiz fonksiyonu bulunamadi.")
+                    vision = _analyze_single_entry(entry)
                 except Exception as exc:
                     stats["errors"] += 1
                     print(
@@ -2004,7 +2707,6 @@ def process_library(
 
             _commit_analyzed_item(entry, vision)
 
-        save_library(library_path, library)
         k_cnt = sum(1 for x in items if isinstance(x, dict) and x.get("qualityVerdict") == "keep")
         r_cnt = sum(1 for x in items if isinstance(x, dict) and x.get("qualityVerdict") == "review")
         rj_cnt = sum(1 for x in items if isinstance(x, dict) and x.get("qualityVerdict") == "reject")
@@ -2022,7 +2724,7 @@ def process_library(
 
     for idx, (file_path, media_kind) in enumerate(all_files, start=1):
         if limit > 0 and (stats["processed"] + len(pending_batch)) >= limit:
-            print(f"\n[--limit {limit}] sinirina ulasildi, tarama tamamlanıyor...", flush=True)
+            print(f"\n[--limit {limit}] sinirina ulasildi, tarama tamamlaniyor...", flush=True)
             break
 
         try:
@@ -2048,16 +2750,16 @@ def process_library(
         seen_sha_this_run[sha] = file_path
 
         # 2. Daha once local_library.json icinde islenmis mi?
-        if sha in existing_by_sha:
+        existing_record: Optional[Dict[str, Any]] = existing_by_sha.get(sha)
+        if existing_record is not None and sscope == "new_only":
             stats["skippedExisting"] += 1
-            existing = existing_by_sha[sha]
             fp_str = str(file_path.resolve())
-            if fp_str != existing.get("path") and fp_str != existing.get("originalPath"):
-                dup_list = existing.setdefault("duplicatePaths", [])
+            if fp_str != existing_record.get("path") and fp_str != existing_record.get("originalPath"):
+                dup_list = existing_record.setdefault("duplicatePaths", [])
                 if fp_str not in dup_list:
                     dup_list.append(fp_str)
             print(
-                f"[{idx}/{len(all_files)}] [ATLANDI - Kutuphanede Var] {file_path.name} -> {existing.get('cleanName')}",
+                f"[{idx}/{len(all_files)}] [ATLANDI - Kutuphanede Var] {file_path.name} -> {existing_record.get('cleanName')}",
                 flush=True,
             )
             continue
@@ -2073,17 +2775,22 @@ def process_library(
         size_bytes = file_path.stat().st_size
         tech_quality = evaluate_technical_quality(meta, media_kind)
 
-        # Katman 1 elendiyse API harcamadan (dry-run degilse) reject + excluded=True olarak kaydet
+        # Katman 1 elendiyse API harcamadan (dry-run degilse) reject + excluded=True olarak kaydet (diskte tasima yapma)
         if not dry_run and not tech_quality["passed"]:
             fallback_clean = sanitize_clean_name(file_path.stem, fallback="medya")
+            preserved_cat = (
+                str(existing_record.get("category") or "")
+                if existing_record
+                else (file_path.parent.name if file_path.parent.name in CATEGORY_SET else "Diger")
+            ) or "Diger"
             tech_vision = {
                 "clean_name": fallback_clean,
                 "title_tr": fallback_clean.replace("_", " ").title(),
-                "category": "Diger",
-                "era": "Belirsiz",
-                "origin_guess": "real",
-                "tags_en": [],
-                "tags_tr": [],
+                "category": preserved_cat,
+                "era": str(existing_record.get("era") or "Belirsiz") if existing_record else "Belirsiz",
+                "origin_guess": str(existing_record.get("originGuess") or "real") if existing_record else "real",
+                "tags_en": list(existing_record.get("tagsEn") or []) if existing_record else [],
+                "tags_tr": list(existing_record.get("tagsTr") or []) if existing_record else [],
                 "description_tr": "; ".join(tech_quality["qualityReasons"]),
                 "quality_score": tech_quality["qualityScore"],
                 "quality_verdict": "reject",
@@ -2097,25 +2804,48 @@ def process_library(
                     "sha256": sha,
                     "meta": meta,
                     "sizeBytes": size_bytes,
+                    "existingRecord": existing_record,
+                    "skipDiskOrganize": True,
                 },
                 tech_vision,
             )
-            save_library(library_path, library)
             print(
                 f"  [Katman 1 Eledi - 0 API] {file_path.name}: {', '.join(tech_quality['qualityReasons'])}",
                 flush=True,
             )
             continue
 
-        # Onizleme cikarimi (512px resim / 3'lu video seridi)
+        # Onizleme / coklu kare cikarimi
+        colab_frames: List[bytes] = []
+        gemini_preview_jpeg: Optional[bytes] = None
         try:
-            if media_kind == "image":
-                preview_jpeg = extract_image_preview_jpeg(file_path, max_width=512, ffmpeg_bin=ffmpeg_bin)
+            if use_colab:
+                if media_kind == "image":
+                    preview_jpeg = extract_image_preview_jpeg(file_path, max_width=640, ffmpeg_bin=ffmpeg_bin)
+                    colab_frames = [preview_jpeg]
+                    gemini_preview_jpeg = preview_jpeg
+                else:
+                    colab_frames = extract_video_frames_jpeg(
+                        file_path, meta.get("durationSec"), max_width=640, ffmpeg_bin=ffmpeg_bin
+                    )
+                    preview_jpeg = colab_frames[0]
+                    if selected_provider == "colab_then_gemini":
+                        try:
+                            gemini_preview_jpeg = extract_video_contact_sheet_jpeg(
+                                file_path, meta.get("durationSec"), ffmpeg_bin=ffmpeg_bin
+                            )
+                        except Exception:
+                            gemini_preview_jpeg = preview_jpeg
+                stats["previewBytesTotal"] += sum(len(f) for f in colab_frames)
             else:
-                preview_jpeg = extract_video_contact_sheet_jpeg(
-                    file_path, meta.get("durationSec"), ffmpeg_bin=ffmpeg_bin
-                )
-            stats["previewBytesTotal"] += len(preview_jpeg)
+                if media_kind == "image":
+                    preview_jpeg = extract_image_preview_jpeg(file_path, max_width=512, ffmpeg_bin=ffmpeg_bin)
+                else:
+                    preview_jpeg = extract_video_contact_sheet_jpeg(
+                        file_path, meta.get("durationSec"), ffmpeg_bin=ffmpeg_bin
+                    )
+                gemini_preview_jpeg = preview_jpeg
+                stats["previewBytesTotal"] += len(preview_jpeg)
         except Exception as e:
             stats["errors"] += 1
             print(f"[{idx}/{len(all_files)}] [HATA] FFmpeg onizleme: {file_path.name} -> {e}", flush=True)
@@ -2126,10 +2856,12 @@ def process_library(
             stats["processed"] += 1
             dur_txt = f", {meta['durationSec']}s" if meta.get("durationSec") else ""
             fps_txt = f", {meta['fps']}fps" if meta.get("fps") else ""
+            frame_info = f"{len(colab_frames)} kare, " if colab_frames else ""
+            total_prev_kb = (sum(len(f) for f in colab_frames) if colab_frames else len(preview_jpeg)) / 1024.0
             print(
                 f"[{idx}/{len(all_files)}] [DRY-RUN OK] {media_kind.upper():5s} | {file_path.name} | "
                 f"{meta['width']}x{meta['height']} ({meta['orientation']}{dur_txt}{fps_txt}) | "
-                f"Onizleme: {len(preview_jpeg) / 1024:.1f} KB",
+                f"Onizleme: {frame_info}{total_prev_kb:.1f} KB",
                 flush=True,
             )
             stats["itemsDetails"].append({
@@ -2149,6 +2881,9 @@ def process_library(
             "meta": meta,
             "sizeBytes": size_bytes,
             "previewJpeg": preview_jpeg,
+            "geminiPreviewJpeg": gemini_preview_jpeg,
+            "colabFrames": colab_frames,
+            "existingRecord": existing_record,
         })
 
         if len(pending_batch) >= effective_batch_size:
@@ -2165,9 +2900,10 @@ def process_library(
 
     print("\n" + "=" * 72, flush=True)
     print(
-        f"OZET | Taranan: {stats['scanned']} | Islenen: {stats['processed']} | "
+        f"OZET | Taranan: {stats['scanned']} | Islenen: {stats['processed']} "
+        f"(Guncellenen: {stats['updatedExisting']}) | "
         f"Mevcut Atlanan: {stats['skippedExisting']} | Duplicate: {stats['duplicates']} | "
-        f"Toplu Istek: {stats['batchCalls']} | Hata: {stats['errors']}",
+        f"Colab Istek: {stats['colabCalls']} | Toplu Istek: {stats['batchCalls']} | Hata: {stats['errors']}",
         flush=True,
     )
     if not dry_run:
@@ -2323,13 +3059,16 @@ def run_audit_quality(
     model_name: str = PRIMARY_VISION_MODEL,
     batch_size: int = DEFAULT_BATCH_SIZE,
     api_key: Optional[str] = None,
+    provider: str = "gemini",
+    colab_url: Optional[str] = None,
+    colab_model: str = DEFAULT_COLAB_VISION_MODEL,
     key_pool: Optional[ApiKeyPool] = None,
     quality_batch_fn: Optional[Callable[[List[Dict[str, Any]]], Dict[int, Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """
     2 Katmanli Belgesel Kalite Hakemi (--audit-quality):
       - Katman 1 (0 API): width < 1000, height < 560, portrait/dar oran (< 1.2) veya video < 2.0 sn -> reject + excluded=True
-      - Katman 2 (8'li batch Vision): Henuz puanlanmamis diger kayitlari sanat yonetmeni gozuyle puanlar (1-10)
+      - Katman 2 (Colab Qwen 4 Vision veya 8'li batch Gemini Vision): Henuz puanlanmamis diger kayitlari sanat yonetmeni gozuyle puanlar (1-10)
     """
     library = load_library(library_path)
     items: List[Dict[str, Any]] = library["items"]
@@ -2337,10 +3076,24 @@ def run_audit_quality(
         print("Denetlenecek kayit bulunamadi (local_library.json bos veya yok).", flush=True)
         return {"checked": 0, "tier1Rejected": 0, "tier2Audited": 0, "keep": 0, "review": 0, "reject": 0, "errors": 0}
 
-    effective_batch = max(1, min(10, int(batch_size or DEFAULT_BATCH_SIZE)))
+    selected_provider = str(provider or "gemini").strip().lower()
+    if selected_provider not in VISION_PROVIDERS:
+        selected_provider = "gemini"
+    resolved_colab_url = normalize_ollama_base_url(colab_url or "")
+    if not resolved_colab_url and selected_provider in ("colab", "colab_then_gemini"):
+        resolved_colab_url = load_vision_config().get("colabUrl", "")
+    selected_colab_model = str(colab_model or DEFAULT_COLAB_VISION_MODEL).strip() or DEFAULT_COLAB_VISION_MODEL
+    use_colab = selected_provider in ("colab", "colab_then_gemini")
+
+    effective_batch = 1 if use_colab else max(1, min(10, int(batch_size or DEFAULT_BATCH_SIZE)))
     selected_model = (model_name or PRIMARY_VISION_MODEL).strip() or PRIMARY_VISION_MODEL
+    display_model = selected_colab_model if use_colab else selected_model
     model_chain = _resolve_model_chain(selected_model)
-    fallback_model = model_chain[1] if len(model_chain) > 1 else selected_model
+    fallback_model = (
+        selected_model
+        if selected_provider == "colab_then_gemini"
+        else (model_chain[1] if len(model_chain) > 1 else selected_model)
+    )
     folder_info = summarize_library_folders(items)
     inspected_folders = ", ".join(f["path"] for f in folder_info["activeFolders"][:4]) or str(library_path.parent)
     if len(folder_info["activeFolders"]) > 4:
@@ -2353,7 +3106,7 @@ def run_audit_quality(
     print("=" * 72, flush=True)
     print(f"2 Katmanli Kalite Denetimi (--audit-quality) | Toplam Kayit: {len(items)}", flush=True)
     print(f"Incelenen klasor(ler)      : {inspected_folders}", flush=True)
-    print(f"Aktif model / Yedek model  : {selected_model} / {fallback_model}", flush=True)
+    print(f"Aktif model / Yedek model  : {display_model} / {fallback_model}", flush=True)
     print("=" * 72, flush=True)
 
     # Katman 1: Sifir Maliyetli Teknik Eleme
@@ -2394,7 +3147,7 @@ def run_audit_quality(
     if lib_dirty:
         save_library(library_path, library)
 
-    # Katman 2: Vision Sanat Yonetmeni (8'li batch)
+    # Katman 2: Vision Sanat Yonetmeni (Colab 1'li akisli veya Gemini 8'li batch)
     tier2_audited = 0
     errors = 0
     total_items = len(items)
@@ -2406,18 +3159,30 @@ def run_audit_quality(
         ffmpeg_bin, _ffprobe_bin = check_ffmpeg_tools()
         active_pool = key_pool
         if quality_batch_fn is None and active_pool is None:
-            api_keys, src_label = discover_api_keys_with_source(cli_key=api_key)
-            if not api_keys:
-                raise RuntimeError(
-                    "Katman 2 kalite denetimi icin Gemini API anahtari bulunamadi! "
-                    "media-library/api_keys.txt veya --api-key kullanin."
+            if selected_provider in ("gemini", "colab_then_gemini"):
+                api_keys, src_label = discover_api_keys_with_source(cli_key=api_key)
+                if api_keys:
+                    active_pool = ApiKeyPool(api_keys)
+                elif selected_provider == "gemini" or not resolved_colab_url:
+                    raise RuntimeError(
+                        "Katman 2 kalite denetimi icin Gemini API anahtari bulunamadi! "
+                        "media-library/api_keys.txt veya --api-key kullanin."
+                    )
+            elif selected_provider == "colab" and not resolved_colab_url:
+                raise RuntimeError("Colab / Ollama kalite denetimi icin Sunucu URL belirtilmelidir.")
+
+            if use_colab:
+                print(
+                    f"Katman 2 Vision Denetimi   : {total_tier2} puanlanmamis kayit | "
+                    f"Saglayici: {selected_provider} ({resolved_colab_url}) | Model: {selected_colab_model}",
+                    flush=True,
                 )
-            active_pool = ApiKeyPool(api_keys)
-            print(
-                f"Katman 2 Vision Denetimi   : {total_tier2} puanlanmamis kayit | "
-                f"Aktif anahtar: {len(api_keys)} ({src_label}) | Model: {selected_model} (Yedek: {fallback_model})",
-                flush=True,
-            )
+            elif active_pool is not None:
+                print(
+                    f"Katman 2 Vision Denetimi   : {total_tier2} puanlanmamis kayit | "
+                    f"Aktif anahtar: {len(active_pool.keys)} | Model: {selected_model} (Yedek: {fallback_model})",
+                    flush=True,
+                )
 
         prepared_batch: List[Dict[str, Any]] = []
 
@@ -2432,12 +3197,17 @@ def run_audit_quality(
             elapsed = max(0.001, time.monotonic() - audit_started_at)
             remaining_t2 = max(0, total_tier2 - tier2_audited)
             eta_sec = (elapsed / tier2_audited) * remaining_t2 if tier2_audited > 0 else None
-            key_hint = active_pool.peek_next_key_display() if active_pool is not None else "Yerel/Test"
-            print(
-                f"\n[Kalite {g_start}-{g_end}/{total_items} | %{g_pct:.1f} | Kalan {format_eta_tr(eta_sec)}] "
-                f"{len(batch)} dosya gonderiliyor (Model: {selected_model} | {key_hint})...",
-                flush=True,
+            key_hint = (
+                f"Colab: {selected_colab_model}"
+                if use_colab
+                else (active_pool.peek_next_key_display() if active_pool is not None else "Yerel/Test")
             )
+            if not use_colab:
+                print(
+                    f"\n[Kalite {g_start}-{g_end}/{total_items} | %{g_pct:.1f} | Kalan {format_eta_tr(eta_sec)}] "
+                    f"{len(batch)} dosya gonderiliyor (Model: {selected_model} | {key_hint})...",
+                    flush=True,
+                )
 
             q_map: Dict[int, Dict[str, Any]] = {}
             try:
@@ -2446,7 +3216,7 @@ def run_audit_quality(
                     for k, v in raw_map.items():
                         if isinstance(v, dict):
                             q_map[int(k)] = normalize_quality_fields(v, default_score=7)
-                elif active_pool is not None:
+                elif (not use_colab) and active_pool is not None:
                     q_map = analyze_quality_batch_with_gemini(
                         batch, key_pool=active_pool, model_name=selected_model
                     )
@@ -2455,16 +3225,38 @@ def run_audit_quality(
 
             for b_idx, entry in enumerate(batch):
                 res_q = q_map.get(b_idx)
-                if res_q is None and quality_batch_fn is None and active_pool is not None:
-                    try:
-                        single_map = analyze_quality_batch_with_gemini(
-                            [entry], key_pool=active_pool, model_name=selected_model
-                        )
-                        res_q = single_map.get(0)
-                    except Exception as exc:
-                        errors += 1
-                        print(f"  [HATA] Kalite puanlanamadi ({entry['filePath'].name}): {exc}", flush=True)
-                        continue
+                if res_q is None and quality_batch_fn is None:
+                    if use_colab and resolved_colab_url:
+                        try:
+                            res_q = analyze_quality_with_colab_vision(
+                                image_bytes_list=entry.get("colabFrames") or [entry["previewJpeg"]],
+                                media_kind=entry["mediaKind"],
+                                filename_hint=entry["filePath"].name,
+                                meta=entry["meta"],
+                                colab_url=resolved_colab_url,
+                                model_name=selected_colab_model,
+                            )
+                        except Exception as colab_exc:
+                            if selected_provider == "colab_then_gemini" and active_pool is not None:
+                                print(
+                                    f"  [Colab -> Gemini Yedek] Kalite denetimi ({entry['filePath'].name}): {str(colab_exc)[:110]}",
+                                    flush=True,
+                                )
+                            else:
+                                errors += 1
+                                print(f"  [HATA] Colab kalite puanlanamadi ({entry['filePath'].name}): {colab_exc}", flush=True)
+                                continue
+
+                    if res_q is None and active_pool is not None:
+                        try:
+                            single_map = analyze_quality_batch_with_gemini(
+                                [entry], key_pool=active_pool, model_name=selected_model
+                            )
+                            res_q = single_map.get(0)
+                        except Exception as exc:
+                            errors += 1
+                            print(f"  [HATA] Kalite puanlanamadi ({entry['filePath'].name}): {exc}", flush=True)
+                            continue
 
                 if res_q is None:
                     errors += 1
@@ -2477,19 +3269,23 @@ def run_audit_quality(
                 if res_q["quality_verdict"] == "reject":
                     rec["excluded"] = True
                 tier2_audited += 1
+                save_library(library_path, library)
+
                 curr_done = already_scored_base + tier2_audited
                 curr_pct = (curr_done / max(1, total_items)) * 100.0
+                elapsed_item = max(0.001, time.monotonic() - audit_started_at)
+                rem_item = max(0, total_tier2 - tier2_audited)
+                eta_item = (elapsed_item / tier2_audited) * rem_item if tier2_audited > 0 else None
                 fname = rec.get("filename") or rec.get("cleanName") or entry["filePath"].name
                 verdict_up = res_q["quality_verdict"].upper()
                 reasons_str = ", ".join(res_q["quality_reasons"])
                 reason_tail = f" | {reasons_str}" if (verdict_up != "KEEP" and reasons_str) else ""
                 print(
-                    f"[{curr_done}/{total_items} | %{curr_pct:.1f}] [{verdict_up} {res_q['quality_score']}/10] "
-                    f"{fname}{reason_tail}",
+                    f"[{curr_done}/{total_items} | %{curr_pct:.1f} | Kalan {format_eta_tr(eta_item)}] "
+                    f"[{verdict_up} {res_q['quality_score']}/10] {fname}{reason_tail}",
                     flush=True,
                 )
 
-            save_library(library_path, library)
             curr_done_after = already_scored_base + tier2_audited
             keep_now = sum(1 for x in items if isinstance(x, dict) and x.get("qualityVerdict") == "keep")
             review_now = sum(1 for x in items if isinstance(x, dict) and x.get("qualityVerdict") == "review")
@@ -2505,13 +3301,25 @@ def run_audit_quality(
 
         for cand in tier2_candidates:
             try:
-                if cand["mediaKind"] == "image":
-                    prev = extract_image_preview_jpeg(cand["filePath"], max_width=512, ffmpeg_bin=ffmpeg_bin)
+                if use_colab:
+                    if cand["mediaKind"] == "image":
+                        prev = extract_image_preview_jpeg(cand["filePath"], max_width=640, ffmpeg_bin=ffmpeg_bin)
+                        cand["colabFrames"] = [prev]
+                        cand["previewJpeg"] = prev
+                    else:
+                        frames = extract_video_frames_jpeg(
+                            cand["filePath"], cand["meta"].get("durationSec"), max_width=640, ffmpeg_bin=ffmpeg_bin
+                        )
+                        cand["colabFrames"] = frames
+                        cand["previewJpeg"] = frames[0]
                 else:
-                    prev = extract_video_contact_sheet_jpeg(
-                        cand["filePath"], cand["meta"].get("durationSec"), ffmpeg_bin=ffmpeg_bin
-                    )
-                cand["previewJpeg"] = prev
+                    if cand["mediaKind"] == "image":
+                        prev = extract_image_preview_jpeg(cand["filePath"], max_width=512, ffmpeg_bin=ffmpeg_bin)
+                    else:
+                        prev = extract_video_contact_sheet_jpeg(
+                            cand["filePath"], cand["meta"].get("durationSec"), ffmpeg_bin=ffmpeg_bin
+                        )
+                    cand["previewJpeg"] = prev
                 prepared_batch.append(cand)
             except Exception as exc:
                 errors += 1
@@ -2707,6 +3515,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=PRIMARY_VISION_MODEL,
         help=f"Gemini Vision modeli (varsayilan: {PRIMARY_VISION_MODEL}, yedek: {FALLBACK_VISION_MODEL}).",
+    )
+    ap.add_argument(
+        "--provider",
+        choices=list(VISION_PROVIDERS),
+        default="gemini",
+        help="Vision saglayici: colab (Ollama/Qwen 4), colab_then_gemini veya gemini (varsayilan: gemini).",
+    )
+    ap.add_argument(
+        "--colab-url",
+        type=str,
+        default=None,
+        help="Colab / Ollama Vision sunucu URL (ornek: https://xxxx.trycloudflare.com).",
+    )
+    ap.add_argument(
+        "--colab-model",
+        type=str,
+        default=DEFAULT_COLAB_VISION_MODEL,
+        help=f"Colab / Ollama Vision model adi (varsayilan: {DEFAULT_COLAB_VISION_MODEL}).",
+    )
+    ap.add_argument(
+        "--media-filter",
+        choices=list(MEDIA_FILTERS),
+        default="all",
+        help="Taranacak medya turu: all (Resim+Video), video (Sadece Videolar), image (Sadece Resimler).",
+    )
+    ap.add_argument(
+        "--scan-scope",
+        choices=list(SCAN_SCOPES),
+        default="new_only",
+        help="Tarama modu: new_only (sadece kayitsiz/yeni dosyalar) veya rescan_all (secili turun tamamini yeniden tara).",
+    )
+    ap.add_argument(
+        "--organize-files",
+        action="store_true",
+        help="Dosyalari AI'in onerdigi temiz ada yeniden adlandirir ve dogru kategori alt klasorune guvenle tasir (cakismada _02, _03).",
     )
     ap.add_argument(
         "--batch-size",
@@ -2951,6 +3794,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             model_name=str(args.model or PRIMARY_VISION_MODEL),
             batch_size=max(1, min(10, int(args.batch_size or DEFAULT_BATCH_SIZE))),
             api_key=args.api_key,
+            provider=str(args.provider or "gemini"),
+            colab_url=args.colab_url,
+            colab_model=str(args.colab_model or DEFAULT_COLAB_VISION_MODEL),
         )
         return
 
@@ -2972,6 +3818,12 @@ def main(argv: Optional[List[str]] = None) -> None:
         dry_run=bool(args.dry_run),
         batch_size=max(1, min(10, int(args.batch_size or DEFAULT_BATCH_SIZE))),
         model_name=str(args.model or PRIMARY_VISION_MODEL),
+        provider=str(args.provider or "gemini"),
+        colab_url=args.colab_url,
+        colab_model=str(args.colab_model or DEFAULT_COLAB_VISION_MODEL),
+        media_filter=str(args.media_filter or "all"),
+        scan_scope=str(args.scan_scope or "new_only"),
+        organize_files=bool(args.organize_files),
     )
 
 

@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Parallax Stage 2.5D v3 — BelgeselStudyosu</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #05080F;
+    color: #F8FAFC;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #05080F;
+    perspective: 1450px;
+  }
+
+  /* 2.5D CSS 3D Depth Stage */
+  .depth-rig {
+    position: absolute;
+    inset: -70px;
+    width: 2060px;
+    height: 1220px;
+    transform-style: preserve-3d;
+    transform-origin: 50% 50%;
+    will-change: transform;
+    z-index: 1;
+  }
+
+  #fallbackCanvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  #stageImg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+    filter: contrast(1.06) saturate(0.96) brightness(0.88);
+  }
+  #stageImg.is-ready {
+    display: block;
+  }
+
+  /* Floating parallax light plane in mid-Z for enhanced 2.5D depth */
+  .parallax-flare {
+    position: absolute;
+    inset: -120px;
+    z-index: 3;
+    pointer-events: none;
+    background: radial-gradient(ellipse 56% 48% at 62% 34%, rgba(246, 198, 98, 0.18) 0%, rgba(217, 155, 38, 0.04) 48%, transparent 74%);
+    mix-blend-mode: screen;
+    will-change: transform;
+  }
+
+  /* Deterministic Canvas 2D Atmosphere Layer (dust_rays | embers | mist | stars) */
+  #atmosphereCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    z-index: 6;
+    pointer-events: none;
+  }
+
+  /* Soft foreground depth vignette + readability gradient */
+  .depth-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    pointer-events: none;
+    background:
+      linear-gradient(180deg, rgba(4, 7, 13, 0.34) 0%, rgba(4, 7, 13, 0.06) 36%, rgba(4, 7, 13, 0.52) 68%, rgba(4, 7, 13, 0.90) 100%);
+  }
+
+  .stage.layout-left .depth-scrim {
+    background:
+      linear-gradient(90deg, rgba(4, 7, 13, 0.88) 0%, rgba(4, 7, 13, 0.62) 44%, rgba(4, 7, 13, 0.14) 76%, rgba(4, 7, 13, 0.36) 100%);
+  }
+
+  /* Editorial Cinematic Typography Block */
+  .caption-panel {
+    position: absolute;
+    left: 112px;
+    right: 140px;
+    bottom: 94px;
+    z-index: 15;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    max-width: 1340px;
+  }
+
+  .stage.layout-left .caption-panel {
+    top: 50%;
+    bottom: auto;
+    right: auto;
+    width: 820px;
+    transform: translateY(-50%);
+  }
+
+  .era-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 18px;
+    opacity: 0;
+  }
+  .era-row.is-empty {
+    display: none;
+  }
+
+  .era-accent {
+    width: 44px;
+    height: 3px;
+    border-radius: 2px;
+    background: linear-gradient(90deg, #F6CB6C, #D99B26);
+    box-shadow: 0 0 14px rgba(235, 184, 72, 0.72);
+  }
+
+  .era-badge {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: #F7D179;
+    padding: 6px 15px;
+    border-radius: 5px;
+    background: rgba(11, 16, 26, 0.66);
+    border: 1px solid rgba(235, 184, 72, 0.42);
+    backdrop-filter: blur(8px);
+  }
+
+  /* Clip-path upward cinematic mask reveal for Title */
+  .title-mask {
+    overflow: hidden;
+    padding: 4px 0 8px 0;
+  }
+
+  .title-el {
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    font-size: 70px;
+    font-weight: 600;
+    line-height: 1.16;
+    letter-spacing: -0.005em;
+    color: #FFFBF2;
+    text-shadow:
+      0 6px 32px rgba(0, 0, 0, 0.85),
+      0 2px 10px rgba(0, 0, 0, 0.72);
+    will-change: transform, clip-path, opacity;
+  }
+
+  .title-rule {
+    width: 240px;
+    height: 2.5px;
+    margin: 22px 0 22px 0;
+    background: linear-gradient(90deg, #F4C452 0%, rgba(244, 196, 82, 0.35) 68%, transparent 100%);
+    transform-origin: left center;
+    transform: scaleX(0);
+  }
+
+  .subtitle-el {
+    max-width: 1080px;
+    font-size: 30px;
+    line-height: 1.50;
+    font-weight: 400;
+    color: rgba(241, 245, 249, 0.92);
+    text-shadow: 0 3px 20px rgba(0, 0, 0, 0.88);
+    opacity: 0;
+  }
+  .subtitle-el.is-empty {
+    display: none;
+  }
+
+  .grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.06;
+    mix-blend-mode: overlay;
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  /* Foreground optical depth frame vignette */
+  .fg-vignette {
+    position: absolute;
+    inset: 0;
+    z-index: 22;
+    pointer-events: none;
+    background: radial-gradient(ellipse 78% 74% at 50% 48%, transparent 42%, rgba(2, 4, 9, 0.86) 100%);
+  }
+
+  .cinema-frame {
+    position: absolute;
+    inset: 28px;
+    border: 1px solid rgba(255, 240, 200, 0.12);
+    pointer-events: none;
+    z-index: 23;
+  }
+</style>
+</head>
+<body>
+  <div id="stage" class="stage">
+    <div id="depthRig" class="depth-rig">
+      <canvas id="fallbackCanvas" width="2060" height="1220"></canvas>
+      <img id="stageImg" alt="" />
+    </div>
+
+    <div id="parallaxFlare" class="parallax-flare"></div>
+    <canvas id="atmosphereCanvas" width="1920" height="1080"></canvas>
+    <div class="depth-scrim"></div>
+
+    <section id="captionPanel" class="caption-panel">
+      <div id="eraRow" class="era-row">
+        <span class="era-accent"></span>
+        <span id="eraBadge" class="era-badge"></span>
+      </div>
+      <div class="title-mask">
+        <h1 id="titleEl" class="title-el"></h1>
+      </div>
+      <div id="titleRule" class="title-rule"></div>
+      <p id="subtitleEl" class="subtitle-el"></p>
+    </section>
+
+    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="psGrain">
+        <feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+      <rect width="1920" height="1080" filter="url(#psGrain)" />
+    </svg>
+
+    <div class="fg-vignette"></div>
+    <div class="cinema-frame"></div>
+  </div>
+
+<script>
+(function () {
+  const VALID_ATMOS = new Set(["dust_rays", "embers", "mist", "stars"]);
+  const DEFAULT_DATA = {
+    atmosphere: "dust_rays",
+    era: "M.Ö. 9600 · YUKARI MEZOPOTAMYA",
+    title: "Taşların Fısıldadığı Kadim Hafıza",
+    subtitle: "İnsanlık, henüz çömlek ve yazı yokken gökyüzüne yükselen anıtsal kutsal alanlar inşa etti.",
+    imagePath: "",
+    layout: "bottom"
+  };
+
+  let activeAtmos = "dust_rays";
+  let isLeftLayout = false;
+
+  // Seeded deterministic PRNG (zero Math.random!)
+  function createRng(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
+  const PARTICLES = [];
+  (function seedParticles() {
+    const r = createRng(842109);
+    for (let i = 0; i < 120; i++) {
+      PARTICLES.push({
+        x0: r() * 1920,
+        y0: r() * 1080,
+        r: 1.0 + r() * 3.4,
+        vx: (r() - 0.5) * 32,
+        vy: -(16 + r() * 68),
+        phase: r() * Math.PI * 2,
+        amp: 12 + r() * 34,
+        alpha: 0.20 + r() * 0.65,
+        warm: r()
+      });
+    }
+  })();
+
+  const STARS = [];
+  (function seedStars() {
+    const r = createRng(519233);
+    for (let i = 0; i < 190; i++) {
+      STARS.push({
+        x: r() * 1920,
+        y: r() * 820,
+        size: 0.8 + r() * 2.3,
+        phase: r() * Math.PI * 2,
+        speed: 0.9 + r() * 2.2,
+        warmth: r()
+      });
+    }
+  })();
+
+  const MIST_BANDS = [];
+  (function seedMist() {
+    const r = createRng(661942);
+    for (let i = 0; i < 16; i++) {
+      MIST_BANDS.push({
+        x0: r() * 2400,
+        y: 440 + r() * 620,
+        rx: 260 + r() * 440,
+        ry: 46 + r() * 84,
+        speed: (i % 2 === 0 ? 1 : -1) * (18 + r() * 32),
+        alpha: 0.04 + r() * 0.09
+      });
+    }
+  })();
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function drawProceduralFallback(atmos) {
+    const c = document.getElementById("fallbackCanvas");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+
+    const w = c.width;
+    const h = c.height;
+    const g = ctx.createLinearGradient(0, 0, 0, h);
+    if (atmos === "embers") {
+      g.addColorStop(0, "#12090B");
+      g.addColorStop(0.55, "#26120D");
+      g.addColorStop(1, "#3D180C");
+    } else if (atmos === "mist") {
+      g.addColorStop(0, "#09131F");
+      g.addColorStop(0.55, "#132230");
+      g.addColorStop(1, "#1D313F");
+    } else if (atmos === "stars") {
+      g.addColorStop(0, "#030610");
+      g.addColorStop(0.6, "#0B162C");
+      g.addColorStop(1, "#18243A");
+    } else {
+      g.addColorStop(0, "#0D1320");
+      g.addColorStop(0.55, "#1E1A16");
+      g.addColorStop(1, "#2E2012");
+    }
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+
+    // Layered cinematic horizon silhouettes
+    ctx.fillStyle = "rgba(6, 9, 15, 0.55)";
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    ctx.lineTo(0, h * 0.64);
+    ctx.quadraticCurveTo(w * 0.25, h * 0.52, w * 0.52, h * 0.62);
+    ctx.quadraticCurveTo(w * 0.78, h * 0.70, w, h * 0.56);
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(4, 6, 11, 0.78)";
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    ctx.lineTo(0, h * 0.74);
+    ctx.quadraticCurveTo(w * 0.35, h * 0.68, w * 0.66, h * 0.76);
+    ctx.quadraticCurveTo(w * 0.85, h * 0.80, w, h * 0.72);
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function renderAtmosphere(t, p) {
+    const c = document.getElementById("atmosphereCanvas");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 1920, 1080);
+
+    if (activeAtmos === "embers") {
+      // Warm bottom hearth pulse
+      const hearth = ctx.createRadialGradient(960, 1120, 40, 960, 1120, 920);
+      const flick = 0.24 + 0.05 * Math.sin(t * 4.2);
+      hearth.addColorStop(0, `rgba(255, 112, 34, ${flick.toFixed(3)})`);
+      hearth.addColorStop(0.5, "rgba(214, 68, 18, 0.08)");
+      hearth.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = hearth;
+      ctx.fillRect(0, 320, 1920, 760);
+
+      for (let i = 0; i < 95; i++) {
+        const pt = PARTICLES[i];
+        const x = ((pt.x0 + pt.vx * t * 1.1 + Math.sin(t * 1.9 + pt.phase) * pt.amp) % 1920 + 1920) % 1920;
+        const y = ((pt.y0 + pt.vy * t * 1.35) % 1140 + 1140) % 1140 - 30;
+        const life = clamp01(1 - (1080 - y) / 1180);
+        const a = pt.alpha * (0.4 + 0.6 * life) * (0.65 + 0.35 * Math.sin(t * 5.2 + pt.phase));
+        const rgb = pt.warm > 0.55 ? "255, 206, 102" : "255, 118, 42";
+        const rad = pt.r * 3.4;
+        const g = ctx.createRadialGradient(x, y, 0, x, y, rad);
+        g.addColorStop(0, `rgba(${rgb}, ${a.toFixed(3)})`);
+        g.addColorStop(0.45, `rgba(255, 106, 26, ${(a * 0.45).toFixed(3)})`);
+        g.addColorStop(1, "rgba(255, 80, 10, 0)");
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(x, y, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
+    }
+
+    if (activeAtmos === "mist") {
+      // Drifting layered ancient fog
+      for (let i = 0; i < MIST_BANDS.length; i++) {
+        const mb = MIST_BANDS[i];
+        const cx = ((mb.x0 + t * mb.speed) % 2400 + 2400) % 2400 - 240;
+        const cy = mb.y + Math.sin(t * 0.45 + i) * 18;
+        const grad = ctx.createRadialGradient(cx, cy, 10, cx, cy, mb.rx);
+        grad.addColorStop(0, `rgba(196, 224, 240, ${mb.alpha.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(148, 184, 208, ${(mb.alpha * 0.45).toFixed(3)})`);
+        grad.addColorStop(1, "rgba(148, 184, 208, 0)");
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(1, mb.ry / mb.rx);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, mb.rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      // Subtle silver mist droplets
+      for (let i = 0; i < 42; i++) {
+        const pt = PARTICLES[i];
+        const x = ((pt.x0 + t * 18 + Math.sin(t * 0.5 + pt.phase) * 24) % 1920 + 1920) % 1920;
+        const y = ((pt.y0 + t * -6) % 1080 + 1080) % 1080;
+        const a = pt.alpha * 0.35;
+        ctx.fillStyle = `rgba(216, 236, 250, ${a.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, pt.r * 0.85, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
+    }
+
+    if (activeAtmos === "stars") {
+      // Twinkling deterministic starfield + gentle celestial meteor
+      for (let i = 0; i < STARS.length; i++) {
+        const st = STARS[i];
+        const x = (st.x - p * 22 + 1920) % 1920;
+        const tw = 0.42 + 0.58 * Math.sin(t * st.speed + st.phase);
+        const col = st.warmth > 0.65 ? "255, 236, 192" : "206, 228, 255";
+        ctx.fillStyle = `rgba(${col}, ${(0.25 + 0.72 * tw).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, st.y, st.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Deterministic meteor streak around p = 0.35..0.55
+      const mp = clamp01((p - 0.32) / 0.18);
+      if (mp > 0 && mp < 1) {
+        const mx = 1480 - mp * 520;
+        const my = 120 + mp * 210;
+        const mg = ctx.createLinearGradient(mx, my, mx + 140, my - 56);
+        mg.addColorStop(0, `rgba(255, 248, 224, ${(Math.sin(mp * Math.PI) * 0.9).toFixed(3)})`);
+        mg.addColorStop(1, "rgba(255, 248, 224, 0)");
+        ctx.strokeStyle = mg;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(mx + 140, my - 56);
+        ctx.stroke();
+      }
+      return;
+    }
+
+    // Default: 'dust_rays' — diagonal golden sunbeams + floating dust motes
+    for (let i = 0; i < 5; i++) {
+      const sway = Math.sin(t * 0.42 + i * 1.15) * 34;
+      const topX = 360 + i * 280 + sway * 0.4;
+      const botX = 120 + i * 350 + sway;
+      const rayW = 115 + (i % 2) * 52;
+      const peakA = 0.075 + 0.024 * Math.sin(t * 0.85 + i);
+      const grad = ctx.createLinearGradient(topX, 0, botX, 1080);
+      grad.addColorStop(0, `rgba(252, 214, 126, ${(peakA * 1.4).toFixed(3)})`);
+      grad.addColorStop(0.55, `rgba(236, 182, 74, ${peakA.toFixed(3)})`);
+      grad.addColorStop(1, "rgba(217, 155, 38, 0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(topX - rayW * 0.38, 0);
+      ctx.lineTo(topX + rayW * 0.38, 0);
+      ctx.lineTo(botX + rayW, 1080);
+      ctx.lineTo(botX - rayW, 1080);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    for (let i = 0; i < 86; i++) {
+      const pt = PARTICLES[i];
+      const x = ((pt.x0 + pt.vx * 0.6 * t + Math.sin(t * 0.72 + pt.phase) * pt.amp) % 1920 + 1920) % 1920;
+      const y = ((pt.y0 + pt.vy * 0.45 * t) % 1080 + 1080) % 1080;
+      const twinkle = 0.48 + 0.52 * Math.sin(t * 1.5 + pt.phase);
+      const a = pt.alpha * 0.78 * twinkle;
+      const rad = pt.r * 3.8;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, rad);
+      g.addColorStop(0, `rgba(255, 224, 144, ${a.toFixed(3)})`);
+      g.addColorStop(1, "rgba(255, 224, 144, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const rawAtmos = String(data.atmosphere || "dust_rays").trim().toLowerCase();
+    activeAtmos = VALID_ATMOS.has(rawAtmos) ? rawAtmos : "dust_rays";
+    isLeftLayout = String(data.layout || "bottom").trim().toLowerCase() === "left";
+
+    const stage = document.getElementById("stage");
+    stage.className = "stage" + (isLeftLayout ? " layout-left" : "");
+
+    drawProceduralFallback(activeAtmos);
+
+    const imgEl = document.getElementById("stageImg");
+    const imgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    imgEl.classList.remove("is-ready");
+    imgEl.onload = () => {
+      if (imgEl.naturalWidth > 0) imgEl.classList.add("is-ready");
+    };
+    imgEl.onerror = () => {
+      imgEl.classList.remove("is-ready");
+      imgEl.removeAttribute("src");
+    };
+    if (imgSrc) {
+      imgEl.src = imgSrc;
+      if (imgEl.complete && imgEl.naturalWidth > 0) {
+        imgEl.classList.add("is-ready");
+      }
+    } else {
+      imgEl.removeAttribute("src");
+    }
+
+    const eraRow = document.getElementById("eraRow");
+    const eraBadge = document.getElementById("eraBadge");
+    const eraStr = String(data.era || data.year || data.eraLabel || "").trim();
+    if (eraStr) {
+      eraRow.classList.remove("is-empty");
+      eraBadge.textContent = eraStr;
+    } else {
+      eraRow.classList.add("is-empty");
+      eraBadge.textContent = "";
+    }
+
+    const titleEl = document.getElementById("titleEl");
+    const titleStr = String(data.title || data.headline || DEFAULT_DATA.title).trim();
+    titleEl.textContent = titleStr;
+    if (titleStr.length > 54) {
+      titleEl.style.fontSize = "52px";
+    } else if (titleStr.length > 36) {
+      titleEl.style.fontSize = "60px";
+    } else {
+      titleEl.style.fontSize = "70px";
+    }
+
+    const subEl = document.getElementById("subtitleEl");
+    const subStr = String(data.subtitle || data.caption || data.subtext || "").trim();
+    if (subStr) {
+      subEl.classList.remove("is-empty");
+      subEl.textContent = subStr;
+      subEl.style.fontSize = subStr.length > 135 ? "26px" : "30px";
+    } else {
+      subEl.classList.add("is-empty");
+      subEl.textContent = "";
+    }
+
+    setTime(0, 5);
+  }
+
+  function setTime(t, duration) {
+    const dur = Math.max(0.5, Number(duration) || 5.0);
+    const p = clamp01(t / dur);
+    const ep = easeInOutCubic(p);
+
+    // 1. 2.5D CSS 3D Perspective Parallax Rig
+    const scale = 1.07 + 0.085 * ep;
+    const rotY = -2.2 + 4.4 * ep;
+    const rotX = 1.1 - 2.0 * ep;
+    const tx = -24 + 48 * ep;
+    const ty = 12 - 22 * ep;
+    document.getElementById("depthRig").style.transform =
+      `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg) scale(${scale.toFixed(5)})`;
+
+    // Mid-plane light flare moves faster for stereo parallax depth
+    const flareX = (ep - 0.5) * 110;
+    const flareY = Math.sin(p * Math.PI) * -28;
+    document.getElementById("parallaxFlare").style.transform =
+      `translate3d(${flareX.toFixed(2)}px, ${flareY.toFixed(2)}px, 0) scale(${(1 + 0.06 * ep).toFixed(4)})`;
+
+    // 2. Deterministic Canvas 2D Atmosphere
+    renderAtmosphere(t, p);
+
+    // 3. Era eyebrow slide-in
+    const eraRow = document.getElementById("eraRow");
+    if (!eraRow.classList.contains("is-empty")) {
+      const eraP = easeOutCubic(clamp01((t - 0.08) / Math.min(0.52, dur * 0.16)));
+      eraRow.style.opacity = eraP.toFixed(4);
+      eraRow.style.transform = `translate3d(${((1 - eraP) * -24).toFixed(2)}px, 0, 0)`;
+    }
+
+    // 4. Title cinematic clip-path mask reveal
+    const titleP = easeOutCubic(clamp01((t - 0.16) / Math.min(0.75, dur * 0.24)));
+    const titleEl = document.getElementById("titleEl");
+    const clipBottom = (1 - titleP) * 100;
+    titleEl.style.clipPath = `inset(0% 0% ${clipBottom.toFixed(2)}% 0%)`;
+    titleEl.style.transform = `translate3d(0, ${((1 - titleP) * 44).toFixed(2)}px, 0)`;
+    titleEl.style.opacity = clamp01(titleP * 1.8).toFixed(4);
+
+    // 5. Golden rule wipe
+    const ruleP = easeInOutCubic(clamp01((t - Math.min(0.45, dur * 0.18)) / Math.min(0.65, dur * 0.22)));
+    document.getElementById("titleRule").style.transform = `scaleX(${ruleP.toFixed(4)})`;
+
+    // 6. Subtitle glide-in
+    const subEl = document.getElementById("subtitleEl");
+    if (!subEl.classList.contains("is-empty")) {
+      const subP = easeOutCubic(clamp01((t - Math.min(0.58, dur * 0.24)) / Math.min(0.65, dur * 0.22)));
+      subEl.style.opacity = subP.toFixed(4);
+      subEl.style.transform = `translate3d(0, ${((1 - subP) * 20).toFixed(2)}px, 0)`;
+    }
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>

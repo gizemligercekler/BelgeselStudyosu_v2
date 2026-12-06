@@ -75,6 +75,7 @@ import {
   ChapterTitleStyleEditor,
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
+import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
 interface Step3ExportProps {
   projectSlug?: string;
@@ -212,6 +213,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
   };
 
+  const lastNotifiedRenderSigRef = useRef<string>('');
+
   const startRenderPolling = (slug: string) => {
     stopRenderPolling();
     const pollOnce = async () => {
@@ -220,6 +223,23 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         setFinalRenderJob(res.job);
         if (res.job.status === 'done' || res.job.status === 'error') {
           stopRenderPolling();
+          const sig = `${res.job.projectSlug}:${res.job.status}:${res.job.finishedAt || ''}`;
+          if (lastNotifiedRenderSigRef.current !== sig) {
+            lastNotifiedRenderSigRef.current = sig;
+            if (res.job.status === 'done') {
+              notifySuccess(
+                'Final GPU Render tamamlandı!',
+                res.job.outputFile
+                  ? `Çıktı hazır: ${res.job.outputFile}`
+                  : 'Belgesel videonuz başarıyla dışa aktarıldı.'
+              );
+            } else {
+              notifyError(
+                'Final GPU Render hatası',
+                res.job.error || 'Render işlemi hata ile sonlandı.'
+              );
+            }
+          }
           if (res.job.status === 'error' && res.job.error) {
             setFinalRenderError(res.job.error);
           }
@@ -632,6 +652,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       const msg =
         err instanceof Error ? err.message : 'Yerel 1080p final render başlatılamadı.';
       setFinalRenderError(msg);
+      notifyError('Final GPU Render hatası', msg);
     } finally {
       setIsPreparingFinalRender(false);
       setFinalRenderPrepStep('');
