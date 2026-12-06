@@ -101,6 +101,7 @@ export const CAMERA_MOTION_LABEL_MAP: Record<CameraMotionType, string> = {
 };
 
 export const MOTION_TEMPLATE_LABELS: Record<string, string> = {
+  living_photo: 'Canlanan Fotoğraf (Aktörlü)',
   highlighter_doc: 'Belge / El Yazması Vurgulama',
   data_chart: 'Veri & İstatistik Grafiği',
   timeline_bar: 'Tarihsel Zaman Çizelgesi',
@@ -113,6 +114,7 @@ export const MOTION_TEMPLATE_LABELS: Record<string, string> = {
 };
 
 export const IMAGE_BACKED_MOTION_TEMPLATES = new Set<string>([
+  'living_photo',
   'annotated_photo',
   'parallax_stage',
   'split_compare',

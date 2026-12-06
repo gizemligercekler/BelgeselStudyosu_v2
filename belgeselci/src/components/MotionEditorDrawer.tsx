@@ -14,8 +14,12 @@ import {
 } from 'lucide-react';
 import {
   AnnotatedPhotoCallout,
+  CinemaActorConfig,
+  CinemaActorType,
   CinematicSceneTheme,
   EditorSettings,
+  LivingPhotoBadgePosition,
+  LivingPhotoLightingTone,
   ParallaxAtmosphere,
   SceneMotionSpec,
   StudioFlowSettings,
@@ -29,6 +33,7 @@ import { buildProjectMediaUrl } from '../utils/sceneMediaMeta';
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 
 type MotionTemplateChoice =
+  | 'living_photo'
   | 'annotated_photo'
   | 'parallax_stage'
   | 'split_compare'
@@ -38,6 +43,103 @@ type MotionTemplateChoice =
   | 'timeline_bar'
   | 'route_map'
   | 'custom_html';
+
+const CINEMA_ACTOR_PRESETS: ReadonlyArray<{
+  type: CinemaActorType;
+  label: string;
+  shortLabel: string;
+  defaults: CinemaActorConfig;
+}> = [
+  {
+    type: 'bird_flock',
+    label: 'Kuş / Akbaba Sürüsü',
+    shortLabel: '🦅 Kuş Sürüsü',
+    defaults: { type: 'bird_flock', count: 6, y: 0.22, direction: 1, scale: 0.9, speed: 0.95, soaring: true, color: '#14110F' },
+  },
+  {
+    type: 'walking_caravan',
+    label: 'Yürüyen İnsan / Kervan',
+    shortLabel: '🚶 Kervan',
+    defaults: { type: 'walking_caravan', count: 6, y: 0.84, direction: 1, scale: 0.92, speed: 0.95, color: '#130F0C' },
+  },
+  {
+    type: 'sailing_ship',
+    label: 'Dalgada Yüzen Gemi',
+    shortLabel: '⛵ Gemi',
+    defaults: { type: 'sailing_ship', style: 'ancient_galley', y: 0.74, direction: 1, scale: 0.95, speed: 0.9, color: '#161922' },
+  },
+  {
+    type: 'aircraft_route',
+    label: 'Uçak & Rota İzi',
+    shortLabel: '✈️ Uçak Rotası',
+    defaults: { type: 'aircraft_route', style: 'propeller', y: 0.32, direction: 1, scale: 1.0, speed: 1.0, color: '#1A202C' },
+  },
+  {
+    type: 'running_animals',
+    label: 'Koşan Hayvan Sürüsü',
+    shortLabel: '🦌 Hayvan Sürüsü',
+    defaults: { type: 'running_animals', species: 'gazelle', count: 5, y: 0.80, direction: 1, scale: 0.95, speed: 1.0, color: '#1A1410' },
+  },
+  {
+    type: 'torch_fire',
+    label: 'Meşale Ateşi & Közler',
+    shortLabel: '🔥 Ateş & Köz',
+    defaults: { type: 'torch_fire', style: 'torch', x: 0.85, y: 0.82, scale: 0.95, wind: -0.35, emberCount: 40, intensity: 1.0 },
+  },
+  {
+    type: 'monument_rise',
+    label: 'Yükselen Antik Yapı',
+    shortLabel: '🏛️ Antik Yapı',
+    defaults: { type: 'monument_rise', style: 'pillars', x: 0.5, y: 0.88, scale: 0.95, duration: 3.6, color: '#1B1612' },
+  },
+  {
+    type: 'atmosphere',
+    label: 'Atmosfer Katmanı',
+    shortLabel: '✨ Atmosfer',
+    defaults: { type: 'atmosphere', mode: 'god_rays', intensity: 0.82, speed: 1.0 },
+  },
+];
+
+const CINEMA_ACTOR_LABEL_MAP: Record<CinemaActorType, string> = {
+  bird_flock: '🦅 Kuş Sürüsü',
+  walking_caravan: '🚶 Kervan',
+  sailing_ship: '⛵ Gemi',
+  aircraft_route: '✈️ Uçak Rotası',
+  running_animals: '🦌 Hayvan Sürüsü',
+  torch_fire: '🔥 Ateş & Köz',
+  monument_rise: '🏛️ Antik Yapı',
+  atmosphere: '✨ Atmosfer',
+};
+
+const VALID_CINEMA_ACTOR_TYPES = new Set<CinemaActorType>([
+  'bird_flock',
+  'walking_caravan',
+  'sailing_ship',
+  'aircraft_route',
+  'running_animals',
+  'torch_fire',
+  'monument_rise',
+  'atmosphere',
+]);
+
+function normalizeLivingPhotoActors(raw: unknown): CinemaActorConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CinemaActorConfig[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawType = String(obj.type || '').trim().toLowerCase() as CinemaActorType;
+    if (!VALID_CINEMA_ACTOR_TYPES.has(rawType)) continue;
+    const preset = CINEMA_ACTOR_PRESETS.find((p) => p.type === rawType);
+    const merged: CinemaActorConfig = {
+      ...(preset ? preset.defaults : { type: rawType }),
+      ...obj,
+      type: rawType,
+    };
+    out.push(merged);
+  }
+  return out.slice(0, 6);
+}
 
 const CINEMATIC_THEME_OPTIONS: ReadonlyArray<{
   value: CinematicSceneTheme;
@@ -68,6 +170,12 @@ const TEMPLATE_OPTIONS: ReadonlyArray<{
   desc: string;
   badge?: string;
 }> = [
+  {
+    value: 'living_photo',
+    label: 'Canlanan Fotoğraf',
+    desc: '2K görsel + 2.5D derinlik + kuş, kervan, gemi, uçak, hayvan, ateş ve atmosfer aktörleri',
+    badge: 'v3.5',
+  },
   {
     value: 'annotated_photo',
     label: 'İşaretçili Fotoğraf',
@@ -155,6 +263,7 @@ function getInitialTemplate(spec?: SceneMotionSpec): MotionTemplateChoice {
   }
   const t = spec?.template;
   if (
+    t === 'living_photo' ||
     t === 'annotated_photo' ||
     t === 'parallax_stage' ||
     t === 'split_compare' ||
@@ -227,6 +336,41 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   const [backdropPickerTarget, setBackdropPickerTarget] = useState<
     'main' | 'left' | 'right' | null
   >(null);
+
+  // New v3.5: 0) living_photo fields (Canlanan Fotoğraf + CinemaActors)
+  const [lpEra, setLpEra] = useState<string>(
+    typeof rawData.era === 'string' ? rawData.era : scene.era || ''
+  );
+  const [lpTitle, setLpTitle] = useState<string>(
+    typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
+  );
+  const [lpSubtitle, setLpSubtitle] = useState<string>(
+    typeof rawData.subtitle === 'string'
+      ? rawData.subtitle
+      : typeof rawData.caption === 'string'
+        ? rawData.caption
+        : ''
+  );
+  const [lpBadgePosition, setLpBadgePosition] = useState<LivingPhotoBadgePosition>(() => {
+    const pos = String(rawData.badgePosition || '').trim();
+    if (pos === 'bottom_right' || pos === 'hidden') return pos;
+    return 'bottom_left';
+  });
+  const [lpLightingTone, setLpLightingTone] = useState<LivingPhotoLightingTone>(() => {
+    const tone = String(rawData.lightingTone || '').trim();
+    if (tone === 'warm' || tone === 'cool' || tone === 'neutral') return tone;
+    return 'golden';
+  });
+  const [lpWaterShimmer, setLpWaterShimmer] = useState<boolean>(rawData.waterShimmer === true);
+  const [lpActors, setLpActors] = useState<CinemaActorConfig[]>(() => {
+    const parsed = normalizeLivingPhotoActors(rawData.actors);
+    if (parsed.length > 0) return parsed;
+    return [
+      { ...CINEMA_ACTOR_PRESETS[7].defaults }, // atmosphere god_rays
+      { ...CINEMA_ACTOR_PRESETS[0].defaults }, // bird_flock
+    ];
+  });
+  const [selectedActorIdx, setSelectedActorIdx] = useState<number>(0);
 
   // New v3: 1) annotated_photo fields
   const [apBadge, setApBadge] = useState<string>(
@@ -499,6 +643,22 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       };
     }
 
+    if (template === 'living_photo') {
+      return {
+        template: 'living_photo',
+        ...(existingRendered ? { renderedPath: existingRendered } : {}),
+        data: attachSharedBackdropFields({
+          era: lpEra.trim(),
+          title: lpTitle.trim(),
+          subtitle: lpSubtitle.trim(),
+          badgePosition: lpBadgePosition,
+          lightingTone: lpLightingTone,
+          ...(lpWaterShimmer ? { waterShimmer: true } : {}),
+          actors: lpActors.map((a) => ({ ...a })),
+        }),
+      };
+    }
+
     if (template === 'annotated_photo') {
       return {
         template: 'annotated_photo',
@@ -767,7 +927,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <Sparkles className="h-4 w-4 text-violet-400" />
           <span className="text-xs font-semibold text-[#F1F5F9]">
-            Sahne #{scene.orderNumber} — Animasyon Düzenleyici (1920×1080 · 30fps · v3)
+            Sahne #{scene.orderNumber} — Animasyon Düzenleyici (1920×1080 · 30fps · v3.5)
           </span>
           {scene.motionSpec?.renderedPath && (
             <span className="rounded border border-emerald-500/35 bg-emerald-950/30 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
@@ -806,7 +966,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         </div>
       </div>
 
-      {/* Template Selector (9 choices: 8 built-in + custom_html) */}
+      {/* Template Selector (10 choices: 9 built-in + custom_html) */}
       <div className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
         {TEMPLATE_OPTIONS.map((opt) => {
           const active = template === opt.value;
@@ -833,7 +993,9 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                   className={`shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-bold ${
                     opt.badge === 'AI'
                       ? 'bg-fuchsia-500/25 text-fuchsia-200'
-                      : 'bg-amber-500/20 text-amber-200'
+                      : opt.badge === 'v3.5'
+                        ? 'bg-emerald-500/25 text-emerald-200'
+                        : 'bg-amber-500/20 text-amber-200'
                   }`}
                 >
                   {opt.badge}
@@ -1047,6 +1209,409 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
 
       {/* Dynamic Form Fields */}
       <div className="mt-3.5 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/75 p-3.5">
+        {template === 'living_photo' && (
+          <>
+            {/* Actor Quick-Add Chips & Active Actor Chips */}
+            <div className="space-y-2 rounded border border-emerald-400/25 bg-emerald-950/10 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-emerald-200">
+                  🎬 Sinematik Aktör Katmanları ({lpActors.length}/6 · CinemaActors v3.5)
+                </span>
+                <span className="text-[10px] text-[#94A3B8]">
+                  Aktör ekleyin, düzenlemek için chip&apos;e tıklayın
+                </span>
+              </div>
+
+              {/* Active Actor Chips */}
+              <div className="flex flex-wrap gap-1.5">
+                {lpActors.length === 0 ? (
+                  <span className="rounded border border-dashed border-white/15 px-2 py-1 text-[10px] text-[#94A3B8]">
+                    Aktör listesi boş — render sırasında başlığa göre akıllı varsayılan aktörler seçilir.
+                  </span>
+                ) : (
+                  lpActors.map((actor, idx) => {
+                    const isSel = idx === selectedActorIdx;
+                    const detailTag =
+                      actor.type === 'sailing_ship' || actor.type === 'aircraft_route' || actor.type === 'monument_rise' || actor.type === 'torch_fire'
+                        ? actor.style || ''
+                        : actor.type === 'running_animals'
+                          ? actor.species || ''
+                          : actor.type === 'atmosphere'
+                            ? actor.mode || 'god_rays'
+                            : actor.count
+                              ? `×${actor.count}`
+                              : '';
+                    return (
+                      <div
+                        key={`${actor.type}_${idx}`}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          isSel
+                            ? 'border-emerald-400/80 bg-emerald-500/25 text-emerald-100'
+                            : 'border-white/[0.12] bg-[#131924] text-[#CBD5E1] hover:border-emerald-400/40'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSelectedActorIdx(idx)}
+                          className="flex items-center gap-1"
+                        >
+                          <span>{CINEMA_ACTOR_LABEL_MAP[actor.type] || actor.type}</span>
+                          {detailTag && (
+                            <span className="font-mono text-[9px] text-emerald-300/90">
+                              ({detailTag})
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLpActors((prev) => prev.filter((_, i) => i !== idx));
+                            setSelectedActorIdx((prevSel) => Math.max(0, Math.min(prevSel, lpActors.length - 2)));
+                          }}
+                          className="ml-0.5 rounded-full p-0.5 text-[#94A3B8] hover:bg-rose-500/20 hover:text-rose-300"
+                          title="Aktörü kaldır"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Add Actor Preset Buttons */}
+              <div className="flex flex-wrap items-center gap-1 border-t border-white/[0.06] pt-2">
+                <span className="mr-1 text-[10px] font-medium text-[#94A3B8]">+ Ekle:</span>
+                {CINEMA_ACTOR_PRESETS.map((preset) => (
+                  <button
+                    key={preset.type}
+                    type="button"
+                    disabled={busy || lpActors.length >= 6}
+                    onClick={() => {
+                      const nextIdx = lpActors.length;
+                      setLpActors((prev) => [...prev, { ...preset.defaults }]);
+                      setSelectedActorIdx(nextIdx);
+                    }}
+                    title={preset.label}
+                    className="rounded border border-white/[0.1] bg-[#0B0F17] px-2 py-0.5 text-[10px] text-[#CBD5E1] transition-colors hover:border-emerald-400/50 hover:text-emerald-100 disabled:opacity-40"
+                  >
+                    + {preset.shortLabel}
+                  </button>
+                ))}
+              </div>
+
+              {/* Selected Actor Parameter Controls */}
+              {lpActors[selectedActorIdx] && (() => {
+                const cur = lpActors[selectedActorIdx];
+                const updateCur = (patch: Partial<CinemaActorConfig>) => {
+                  setLpActors((prev) =>
+                    prev.map((row, i) => (i === selectedActorIdx ? { ...row, ...patch } : row))
+                  );
+                };
+                return (
+                  <div className="grid grid-cols-2 gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/90 p-2.5 sm:grid-cols-4">
+                    {(cur.type === 'bird_flock' || cur.type === 'walking_caravan' || cur.type === 'running_animals') && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Adet (count)
+                        <input
+                          type="number"
+                          min={1}
+                          max={24}
+                          value={cur.count ?? 6}
+                          onChange={(e) => updateCur({ count: Math.max(1, Number(e.target.value) || 1) })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        />
+                      </label>
+                    )}
+
+                    {cur.type === 'sailing_ship' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Gemi Stili
+                        <select
+                          value={cur.style || 'ancient_galley'}
+                          onChange={(e) => updateCur({ style: e.target.value })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        >
+                          <option value="ancient_galley">Antik Kadırga</option>
+                          <option value="tall_ship">Yelkenli Kalyon</option>
+                          <option value="modern_vessel">Modern / Buharlı</option>
+                        </select>
+                      </label>
+                    )}
+
+                    {cur.type === 'aircraft_route' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Uçak Tipi
+                        <select
+                          value={cur.style || 'propeller'}
+                          onChange={(e) => updateCur({ style: e.target.value })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        >
+                          <option value="propeller">Pervaneli (Tarihsel)</option>
+                          <option value="jet">Jet Uçağı</option>
+                        </select>
+                      </label>
+                    )}
+
+                    {cur.type === 'running_animals' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Tür (species)
+                        <select
+                          value={cur.species || 'gazelle'}
+                          onChange={(e) =>
+                            updateCur({
+                              species: e.target.value as 'gazelle' | 'horse' | 'wolf' | 'bull',
+                            })
+                          }
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        >
+                          <option value="gazelle">Ceylan</option>
+                          <option value="horse">At</option>
+                          <option value="wolf">Kurt</option>
+                          <option value="bull">Yaban Boğası</option>
+                        </select>
+                      </label>
+                    )}
+
+                    {cur.type === 'torch_fire' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Ateş Stili
+                        <select
+                          value={cur.style || 'torch'}
+                          onChange={(e) => updateCur({ style: e.target.value })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        >
+                          <option value="torch">Meşale</option>
+                          <option value="campfire">Kamp Ateşi</option>
+                          <option value="embers_only">Sadece Közler</option>
+                        </select>
+                      </label>
+                    )}
+
+                    {cur.type === 'monument_rise' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Mimari Stil
+                        <select
+                          value={cur.style || 'pillars'}
+                          onChange={(e) => updateCur({ style: e.target.value })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        >
+                          <option value="pillars">T-Dikilitaş / Sütunlar</option>
+                          <option value="pyramid">Piramit</option>
+                          <option value="ziggurat">Ziggurat</option>
+                          <option value="city">Antik Şehir</option>
+                        </select>
+                      </label>
+                    )}
+
+                    {cur.type === 'atmosphere' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Atmosfer Modu
+                        <select
+                          value={cur.mode || 'god_rays'}
+                          onChange={(e) =>
+                            updateCur({
+                              mode: e.target.value as
+                                | 'god_rays'
+                                | 'clouds'
+                                | 'mist'
+                                | 'water_shimmer'
+                                | 'starfall',
+                            })
+                          }
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        >
+                          <option value="god_rays">Güneş Hüzmeleri (god_rays)</option>
+                          <option value="clouds">Süzülen Bulutlar (clouds)</option>
+                          <option value="mist">Antik Sis (mist)</option>
+                          <option value="water_shimmer">Su Parıltısı (water_shimmer)</option>
+                          <option value="starfall">Yıldız Kayması (starfall)</option>
+                        </select>
+                      </label>
+                    )}
+
+                    {cur.type !== 'atmosphere' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Dikey Konum (y: 0–1)
+                        <input
+                          type="number"
+                          step={0.05}
+                          min={0.05}
+                          max={0.98}
+                          value={cur.y ?? 0.5}
+                          onChange={(e) => updateCur({ y: Number(e.target.value) })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        />
+                      </label>
+                    )}
+
+                    {(cur.type === 'torch_fire' || cur.type === 'monument_rise') && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Yatay Konum (x: 0–1)
+                        <input
+                          type="number"
+                          step={0.05}
+                          min={0.05}
+                          max={0.95}
+                          value={cur.x ?? (cur.type === 'torch_fire' ? 0.85 : 0.5)}
+                          onChange={(e) => updateCur({ x: Number(e.target.value) })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        />
+                      </label>
+                    )}
+
+                    {(cur.type === 'bird_flock' ||
+                      cur.type === 'walking_caravan' ||
+                      cur.type === 'sailing_ship' ||
+                      cur.type === 'aircraft_route' ||
+                      cur.type === 'running_animals') && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Yön
+                        <select
+                          value={cur.direction === -1 || cur.direction === 'left' ? '-1' : '1'}
+                          onChange={(e) => updateCur({ direction: e.target.value === '-1' ? -1 : 1 })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        >
+                          <option value="1">Sağa →</option>
+                          <option value="-1">← Sola</option>
+                        </select>
+                      </label>
+                    )}
+
+                    {cur.type !== 'atmosphere' && (
+                      <label className="text-[10px] text-[#94A3B8]">
+                        Ölçek (scale)
+                        <input
+                          type="number"
+                          step={0.1}
+                          min={0.3}
+                          max={2.5}
+                          value={cur.scale ?? 1.0}
+                          onChange={(e) => updateCur({ scale: Number(e.target.value) })}
+                          className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                        />
+                      </label>
+                    )}
+
+                    <label className="text-[10px] text-[#94A3B8]">
+                      {cur.type === 'torch_fire' || cur.type === 'atmosphere' ? 'Yoğunluk' : 'Hız (speed)'}
+                      <input
+                        type="number"
+                        step={0.1}
+                        min={0.2}
+                        max={2.5}
+                        value={
+                          cur.type === 'torch_fire' || cur.type === 'atmosphere'
+                            ? cur.intensity ?? 0.9
+                            : cur.speed ?? 1.0
+                        }
+                        onChange={(e) =>
+                          cur.type === 'torch_fire' || cur.type === 'atmosphere'
+                            ? updateCur({ intensity: Number(e.target.value) })
+                            : updateCur({ speed: Number(e.target.value) })
+                        }
+                        className="mt-0.5 w-full rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-xs text-[#F1F5F9]"
+                      />
+                    </label>
+
+                    {cur.type === 'bird_flock' && (
+                      <label className="flex items-center gap-1.5 self-end pb-1 text-[11px] text-[#CBD5E1]">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(cur.soaring)}
+                          onChange={(e) => updateCur({ soaring: e.target.checked })}
+                          className="rounded border-white/20 bg-[#131924]"
+                        />
+                        <span>Süzülme (Akbaba)</span>
+                      </label>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Scene-level Living Photo settings */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Işık Süpürme Tonu
+                </label>
+                <select
+                  value={lpLightingTone}
+                  onChange={(e) => setLpLightingTone(e.target.value as LivingPhotoLightingTone)}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9]"
+                >
+                  <option value="golden">Altın Şafak / Gün Batımı</option>
+                  <option value="warm">Sıcak Ateş / Kehribar</option>
+                  <option value="cool">Serin Mavi / Ay Işığı</option>
+                  <option value="neutral">Nötr Belgesel</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Dönem Rozeti Konumu
+                </label>
+                <select
+                  value={lpBadgePosition}
+                  onChange={(e) => setLpBadgePosition(e.target.value as LivingPhotoBadgePosition)}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9]"
+                >
+                  <option value="bottom_left">Alt-Sol (Önerilen)</option>
+                  <option value="bottom_right">Alt-Sağ</option>
+                  <option value="hidden">Gizle (Saf Görsel)</option>
+                </select>
+              </div>
+              <label className="flex items-center gap-2 self-end rounded border border-white/[0.08] bg-[#131924] px-2.5 py-1.5 text-[11px] text-[#CBD5E1]">
+                <input
+                  type="checkbox"
+                  checked={lpWaterShimmer}
+                  onChange={(e) => setLpWaterShimmer(e.target.checked)}
+                />
+                <span>Alt Bölgede Su Parıltısı</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Dönem Rozeti (era · opsiyonel)
+                </label>
+                <input
+                  type="text"
+                  value={lpEra}
+                  onChange={(e) => setLpEra(e.target.value)}
+                  placeholder="M.Ö. 9600 · GÖBEKLİTEPE"
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 font-mono text-xs text-[#FDE68A] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                  Zarif Sahne Başlığı (title · opsiyonel)
+                </label>
+                <input
+                  type="text"
+                  value={lpTitle}
+                  onChange={(e) => setLpTitle(e.target.value)}
+                  className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                Kısa Alt Not (subtitle · opsiyonel)
+              </label>
+              <input
+                type="text"
+                value={lpSubtitle}
+                onChange={(e) => setLpSubtitle(e.target.value)}
+                placeholder="Görüntüyü kapatmayan tek satırlık kısa belgesel notu..."
+                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
+              />
+            </div>
+          </>
+        )}
+
         {template === 'annotated_photo' && (
           <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

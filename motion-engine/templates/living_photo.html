@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Living Photo v3.5 — Canlanan Fotoğraf — BelgeselStudyosu</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #06080E;
+    color: #F8FAFC;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #06080E;
+    perspective: 1500px;
+  }
+
+  /* 2.5D Living Photo Depth Rig */
+  .photo-rig {
+    position: absolute;
+    inset: -74px;
+    width: 2068px;
+    height: 1228px;
+    transform-style: preserve-3d;
+    transform-origin: 50% 50%;
+    will-change: transform;
+    z-index: 1;
+  }
+
+  #fallbackLandscape {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  #scenePhoto {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+    filter: contrast(1.05) saturate(1.02) brightness(0.92);
+  }
+  #scenePhoto.is-ready {
+    display: block;
+  }
+
+  /* Dynamic warm/cool sweeping cinematic light veil */
+  .light-sweep {
+    position: absolute;
+    inset: -140px;
+    z-index: 4;
+    pointer-events: none;
+    mix-blend-mode: screen;
+    will-change: transform, opacity;
+  }
+
+  /* Full-screen deterministic CinemaActors 2D foreground canvas */
+  #actorsCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    z-index: 8;
+    pointer-events: none;
+  }
+
+  /* Subtle bottom gradient only where badge sits so center image stays completely unobstructed */
+  .corner-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 11;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 64% 48% at 14% 94%, rgba(5, 8, 14, 0.72) 0%, rgba(5, 8, 14, 0.25) 54%, transparent 82%);
+  }
+  .stage.badge-right .corner-scrim {
+    background:
+      radial-gradient(ellipse 64% 48% at 86% 94%, rgba(5, 8, 14, 0.72) 0%, rgba(5, 8, 14, 0.25) 54%, transparent 82%);
+  }
+  .stage.badge-hidden .corner-scrim {
+    display: none;
+  }
+
+  /* Unobtrusive lower-left or lower-right documentary badge & title */
+  .caption-card {
+    position: absolute;
+    left: 72px;
+    bottom: 62px;
+    z-index: 15;
+    max-width: 780px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 18px 26px 20px 26px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, rgba(8, 12, 20, 0.68) 0%, rgba(12, 17, 28, 0.46) 100%);
+    border: 1px solid rgba(244, 198, 102, 0.26);
+    border-left: 4px solid #E5A938;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.48);
+    will-change: transform, opacity;
+  }
+  .stage.badge-right .caption-card {
+    left: auto;
+    right: 72px;
+    align-items: flex-end;
+    text-align: right;
+    border-left: 1px solid rgba(244, 198, 102, 0.26);
+    border-right: 4px solid #E5A938;
+  }
+  .caption-card.is-hidden {
+    display: none;
+  }
+
+  .era-pill {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: #F6CD75;
+    margin-bottom: 8px;
+  }
+  .era-pill.is-empty {
+    display: none;
+  }
+
+  .title-text {
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    font-size: 40px;
+    font-weight: 600;
+    line-height: 1.18;
+    color: #FFFBF2;
+    text-shadow: 0 3px 16px rgba(0, 0, 0, 0.85);
+  }
+  .title-text.is-empty {
+    display: none;
+  }
+
+  .subtitle-text {
+    margin-top: 8px;
+    font-size: 21px;
+    line-height: 1.44;
+    font-weight: 400;
+    color: rgba(241, 245, 249, 0.88);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
+  }
+  .subtitle-text.is-empty {
+    display: none;
+  }
+
+  /* Subtle organic film grain */
+  .film-grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.055;
+    mix-blend-mode: overlay;
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  /* Soft optical cinema vignette */
+  .vignette {
+    position: absolute;
+    inset: 0;
+    z-index: 22;
+    pointer-events: none;
+    background: radial-gradient(ellipse 80% 76% at 50% 48%, transparent 48%, rgba(3, 5, 10, 0.78) 100%);
+  }
+
+  .frame-hairline {
+    position: absolute;
+    inset: 24px;
+    border: 1px solid rgba(255, 236, 190, 0.11);
+    pointer-events: none;
+    z-index: 24;
+  }
+</style>
+<script src="cinema_actors.js"></script>
+</head>
+<body>
+  <div id="stage" class="stage">
+    <div id="photoRig" class="photo-rig">
+      <canvas id="fallbackLandscape" width="2068" height="1228"></canvas>
+      <img id="scenePhoto" alt="" />
+    </div>
+
+    <div id="lightSweep" class="light-sweep"></div>
+    <canvas id="actorsCanvas" width="1920" height="1080"></canvas>
+    <div class="corner-scrim"></div>
+
+    <aside id="captionCard" class="caption-card">
+      <div id="eraPill" class="era-pill"></div>
+      <h1 id="titleText" class="title-text"></h1>
+      <p id="subtitleText" class="subtitle-text"></p>
+    </aside>
+
+    <svg class="film-grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
+      <filter id="lpGrain">
+        <feTurbulence type="fractalNoise" baseFrequency="0.72" numOctaves="3" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+      <rect width="1920" height="1080" filter="url(#lpGrain)" />
+    </svg>
+
+    <div class="vignette"></div>
+    <div class="frame-hairline"></div>
+  </div>
+
+<script>
+(function () {
+  const DEFAULT_DATA = {
+    era: "M.Ö. 9600 · YUKARI MEZOPOTAMYA",
+    title: "Göbeklitepe'de Şafak Vakti",
+    subtitle: "Taş dikilitaşların gölgesinde insanlığın ilk kutsal toplanma alanı.",
+    imagePath: "",
+    badgePosition: "bottom_left",
+    lightingTone: "golden",
+    waterShimmer: false,
+    actors: []
+  };
+
+  let activeActors = [];
+  let activeTone = "golden";
+  let activeWaterShimmer = false;
+  let hasCaptionContent = false;
+
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  /**
+   * Smart context-aware default actors when `actors` array is not supplied.
+   */
+  function pickSmartDefaultActors(data) {
+    const text = [data.title, data.era, data.subtitle, data.visualPrompt]
+      .filter(Boolean)
+      .join(" ")
+      .toLocaleLowerCase("tr-TR");
+
+    if (/(?:gemi|deniz|okyanus|akdeniz|liman|donanma|sefer|ada|filo|ship|sea|ocean|fleet|galley|voyage)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "clouds", intensity: 0.72, speed: 0.85 },
+        { type: "sailing_ship", style: /(?:antik|roma|fenike|yunan|m\.ö|ancient)/i.test(text) ? "ancient_galley" : "tall_ship", y: 0.76, scale: 0.92, speed: 0.85, direction: 1 },
+        { type: "bird_flock", count: 6, y: 0.22, scale: 0.85, speed: 1.0, soaring: true }
+      ];
+    }
+    if (/(?:u[cç]ak|havac[ıi]|u[cç]u[sş]|rota|hava\s+kuvvet|pilot|aircraft|flight|aviation|jet)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "clouds", intensity: 0.8, speed: 1.0 },
+        { type: "aircraft_route", style: /(?:jet|modern|so[gğ]uk\s+sava[sş]|20\.\s*yy)/i.test(text) ? "jet" : "propeller", y: 0.34, scale: 1.05, speed: 1.0 }
+      ];
+    }
+    if (/(?:av|cey[lâa]n|at\s|s[üu]vari|kurt|bo[gğ]a|s[üu]r[üu]|yaban|bozk[ıi]r|gazelle|horse|wolf|bull|herd)/i.test(text)) {
+      const sp = /(?:at|s[üu]vari|horse)/i.test(text) ? "horse" : /(?:kurt|wolf)/i.test(text) ? "wolf" : /(?:bo[gğ]a|yaban\s+s[ıi][gğ][ıi]r|bull)/i.test(text) ? "bull" : "gazelle";
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.78 },
+        { type: "running_animals", species: sp, count: 5, y: 0.80, scale: 0.95, speed: 1.0, direction: 1 },
+        { type: "bird_flock", count: 5, y: 0.22, scale: 0.78, speed: 0.9, soaring: true }
+      ];
+    }
+    if (/(?:kervan|g[öo][cç]|yolculuk|ka[sş]if|hac|y[üu]r[üu]y[üu][sş]|[cç][öo]l|ipek\s+yolu|caravan|desert|migration)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.8 },
+        { type: "bird_flock", count: 5, y: 0.21, scale: 0.82, speed: 0.85, soaring: true },
+        { type: "walking_caravan", count: 6, y: 0.84, scale: 0.92, speed: 0.95, direction: 1 }
+      ];
+    }
+    if (/(?:piramit|ziggurat|babil|s[üu]mer|tap[ıi]nak|g[öo]beklitepe|s[üu]tun|dikilita[sş]|in[sş]a|pyramid|temple|monument)/i.test(text)) {
+      const mStyle = /(?:piramit|m[ıi]s[ıi]r|pyramid)/i.test(text) ? "pyramid" : /(?:ziggurat|babil|s[üu]mer)/i.test(text) ? "ziggurat" : "pillars";
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.82 },
+        { type: "bird_flock", count: 6, y: 0.20, scale: 0.9, speed: 0.85, soaring: true },
+        { type: "torch_fire", x: 0.86, y: 0.82, scale: 0.92, wind: -0.35, emberCount: 38, style: "torch" }
+      ].concat(mStyle === "pillars" && !data.imageDataUri && !data.imagePath ? [{ type: "monument_rise", style: "pillars", y: 0.88, scale: 0.9 }] : []);
+    }
+    if (/(?:gece|y[ıi]ld[ıi]z|kozmos|g[öo]ky[üu]z|ay\s|astronomi|star|night|cosmos)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "starfall", intensity: 0.92 },
+        { type: "torch_fire", x: 0.84, y: 0.84, scale: 0.9, style: "campfire", emberCount: 44 }
+      ];
+    }
+    if (/(?:ate[sş]|me[sş]ale|ocak|rit[üu]el|yang[ıi]n|fire|torch|ritual)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "mist", intensity: 0.65, y: 0.78 },
+        { type: "torch_fire", x: 0.84, y: 0.82, scale: 1.05, wind: -0.3, emberCount: 52 }
+      ];
+    }
+    // Versatile cinematic documentary default
+    return [
+      { type: "atmosphere", mode: "god_rays", intensity: 0.76 },
+      { type: "bird_flock", count: 6, y: 0.22, scale: 0.88, speed: 0.92, soaring: true }
+    ];
+  }
+
+  function drawProceduralLandscape(tone) {
+    const c = document.getElementById("fallbackLandscape");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const w = c.width;
+    const h = c.height;
+
+    const sky = ctx.createLinearGradient(0, 0, 0, h);
+    if (tone === "cool") {
+      sky.addColorStop(0, "#081221");
+      sky.addColorStop(0.5, "#14273D");
+      sky.addColorStop(1, "#233B52");
+    } else if (tone === "warm") {
+      sky.addColorStop(0, "#140B0C");
+      sky.addColorStop(0.48, "#381B14");
+      sky.addColorStop(1, "#5E2B14");
+    } else if (tone === "neutral") {
+      sky.addColorStop(0, "#0B0F17");
+      sky.addColorStop(0.52, "#1C2430");
+      sky.addColorStop(1, "#2A3038");
+    } else {
+      // golden dawn/dusk documentary palette
+      sky.addColorStop(0, "#0D1524");
+      sky.addColorStop(0.45, "#2B221B");
+      sky.addColorStop(0.78, "#5A381C");
+      sky.addColorStop(1, "#2A1B10");
+    }
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, h);
+
+    // Distant warm horizon glow
+    const sunG = ctx.createRadialGradient(w * 0.64, h * 0.54, 15, w * 0.64, h * 0.54, w * 0.44);
+    if (tone === "cool") {
+      sunG.addColorStop(0, "rgba(162, 206, 240, 0.32)");
+      sunG.addColorStop(0.55, "rgba(96, 146, 190, 0.10)");
+      sunG.addColorStop(1, "rgba(0, 0, 0, 0)");
+    } else {
+      sunG.addColorStop(0, "rgba(255, 208, 124, 0.38)");
+      sunG.addColorStop(0.48, "rgba(218, 134, 52, 0.14)");
+      sunG.addColorStop(1, "rgba(0, 0, 0, 0)");
+    }
+    ctx.fillStyle = sunG;
+    ctx.fillRect(0, 0, w, h);
+
+    // Three atmospheric mountain/mesa ridges for 2.5D depth
+    const ridges = [
+      { y: 0.60, col: "rgba(20, 18, 22, 0.52)", p1: 0.52, p2: 0.64, p3: 0.55 },
+      { y: 0.70, col: "rgba(13, 12, 15, 0.74)", p1: 0.66, p2: 0.74, p3: 0.68 },
+      { y: 0.80, col: "rgba(8, 8, 11, 0.90)", p1: 0.78, p2: 0.83, p3: 0.76 },
+    ];
+    for (let i = 0; i < ridges.length; i++) {
+      const rg = ridges[i];
+      ctx.fillStyle = rg.col;
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      ctx.lineTo(0, h * rg.y);
+      ctx.quadraticCurveTo(w * 0.28, h * rg.p1, w * 0.54, h * rg.p2);
+      ctx.quadraticCurveTo(w * 0.78, h * rg.p3, w, h * (rg.y + 0.03));
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function configureLightSweep(tone) {
+    const el = document.getElementById("lightSweep");
+    if (!el) return;
+    if (tone === "cool") {
+      el.style.background =
+        "radial-gradient(ellipse 52% 46% at 62% 32%, rgba(142, 206, 255, 0.20) 0%, rgba(92, 154, 222, 0.06) 46%, transparent 74%)";
+    } else if (tone === "warm") {
+      el.style.background =
+        "radial-gradient(ellipse 56% 48% at 60% 36%, rgba(255, 148, 66, 0.24) 0%, rgba(218, 86, 26, 0.07) 48%, transparent 74%)";
+    } else if (tone === "neutral") {
+      el.style.background =
+        "radial-gradient(ellipse 52% 44% at 56% 32%, rgba(235, 240, 248, 0.14) 0%, rgba(190, 200, 215, 0.04) 48%, transparent 74%)";
+    } else {
+      el.style.background =
+        "radial-gradient(ellipse 58% 48% at 62% 34%, rgba(252, 206, 114, 0.22) 0%, rgba(217, 155, 38, 0.06) 48%, transparent 75%)";
+    }
+  }
+
+  function initMotion(rawData) {
+    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    activeTone = String(data.lightingTone || "golden").trim().toLowerCase();
+    activeWaterShimmer = Boolean(data.waterShimmer);
+
+    const badgePos = String(data.badgePosition || "bottom_left").trim().toLowerCase();
+    const eraStr = String(data.era || data.year || data.eraLabel || "").trim();
+    const titleStr = String(data.title || data.headline || "").trim();
+    const subStr = String(data.subtitle || data.caption || data.subtext || "").trim();
+    const hideBadge = badgePos === "hidden" || badgePos === "none" || (!eraStr && !titleStr && !subStr);
+    hasCaptionContent = !hideBadge;
+
+    const stage = document.getElementById("stage");
+    stage.className =
+      "stage" +
+      (badgePos === "bottom_right" ? " badge-right" : "") +
+      (hideBadge ? " badge-hidden" : "");
+
+    drawProceduralLandscape(activeTone);
+    configureLightSweep(activeTone);
+
+    const imgEl = document.getElementById("scenePhoto");
+    const imgSrc = String(
+      data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || ""
+    ).trim();
+    imgEl.classList.remove("is-ready");
+    imgEl.onload = () => {
+      if (imgEl.naturalWidth > 0) imgEl.classList.add("is-ready");
+    };
+    imgEl.onerror = () => {
+      imgEl.classList.remove("is-ready");
+      imgEl.removeAttribute("src");
+    };
+    if (imgSrc) {
+      imgEl.src = imgSrc;
+      if (imgEl.complete && imgEl.naturalWidth > 0) {
+        imgEl.classList.add("is-ready");
+      }
+    } else {
+      imgEl.removeAttribute("src");
+    }
+
+    // Actors list (use supplied array or smart contextual defaults)
+    if (Array.isArray(data.actors) && data.actors.length > 0) {
+      activeActors = data.actors.filter((a) => a && typeof a === "object" && a.type);
+    } else {
+      activeActors = pickSmartDefaultActors(data);
+    }
+
+    // Caption card text
+    const card = document.getElementById("captionCard");
+    const eraPill = document.getElementById("eraPill");
+    const titleText = document.getElementById("titleText");
+    const subtitleText = document.getElementById("subtitleText");
+
+    if (hideBadge) {
+      card.classList.add("is-hidden");
+    } else {
+      card.classList.remove("is-hidden");
+      if (eraStr) {
+        eraPill.classList.remove("is-empty");
+        eraPill.textContent = eraStr;
+      } else {
+        eraPill.classList.add("is-empty");
+        eraPill.textContent = "";
+      }
+      if (titleStr) {
+        titleText.classList.remove("is-empty");
+        titleText.textContent = titleStr;
+        titleText.style.fontSize = titleStr.length > 48 ? "32px" : titleStr.length > 34 ? "36px" : "40px";
+      } else {
+        titleText.classList.add("is-empty");
+        titleText.textContent = "";
+      }
+      if (subStr) {
+        subtitleText.classList.remove("is-empty");
+        subtitleText.textContent = subStr;
+      } else {
+        subtitleText.classList.add("is-empty");
+        subtitleText.textContent = "";
+      }
+    }
+
+    setTime(0, 6.0);
+  }
+
+  function setTime(t, duration) {
+    const time = Number(t) || 0;
+    const dur = Math.max(0.5, Number(duration) || 6.0);
+    const p = clamp01(time / dur);
+    const ep = easeInOutCubic(p);
+
+    // 1. 2.5D depth breathing + slow gentle camera drift & perspective tilt
+    const breath = Math.sin(time * 0.65) * 0.008;
+    const scale = 1.055 + 0.068 * ep + breath;
+    const tx = -22 + 44 * ep;
+    const ty = 10 - 18 * ep + Math.cos(time * 0.48) * 3.5;
+    const rotY = -1.6 + 3.2 * ep;
+    const rotX = 0.8 - 1.5 * ep;
+    document.getElementById("photoRig").style.transform =
+      `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg) scale(${scale.toFixed(5)})`;
+
+    // 2. Dynamic warm/cool light sweep across the scene
+    const sweepX = -140 + 280 * ep;
+    const sweepY = Math.sin(p * Math.PI) * -36;
+    const sweepOp = 0.68 + 0.24 * Math.sin(time * 0.9);
+    const sweepEl = document.getElementById("lightSweep");
+    sweepEl.style.transform = `translate3d(${sweepX.toFixed(2)}px, ${sweepY.toFixed(2)}px, 0) scale(${(1 + 0.06 * ep).toFixed(4)})`;
+    sweepEl.style.opacity = sweepOp.toFixed(3);
+
+    // 3. Full-screen CinemaActors deterministic Canvas 2D choreography
+    const canvas = document.getElementById("actorsCanvas");
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, 1920, 1080);
+        if (window.CinemaActors) {
+          if (activeWaterShimmer) {
+            window.CinemaActors.drawAtmosphereLayer(ctx, time, {
+              mode: "water_shimmer",
+              y: 0.68,
+              intensity: 0.85,
+              width: 1920,
+              height: 1080
+            });
+          }
+          window.CinemaActors.renderActorList(ctx, time, activeActors, 1920, 1080, dur);
+        }
+      }
+    }
+
+    // 4. Subtle documentary badge entrance & steady readability
+    if (hasCaptionContent) {
+      const card = document.getElementById("captionCard");
+      const inP = easeOutCubic(clamp01((time - 0.12) / Math.min(0.65, dur * 0.25)));
+      const outP = dur > 2.5 ? clamp01((dur - time) / 0.45) : 1;
+      const op = Math.min(inP, outP);
+      card.style.opacity = op.toFixed(4);
+      card.style.transform = `translate3d(0, ${((1 - inP) * 20).toFixed(2)}px, 0)`;
+    }
+  }
+
+  window.initMotion = initMotion;
+  window.setTime = setTime;
+
+  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+})();
+</script>
+</body>
+</html>

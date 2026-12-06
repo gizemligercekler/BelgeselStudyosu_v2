@@ -74,7 +74,9 @@ BUILTIN_TEMPLATES = {
     "annotated_photo",
     "parallax_stage",
     "split_compare",
+    "living_photo",
 }
+CINEMA_ACTORS_JS_PATH = TEMPLATES_DIR / "cinema_actors.js"
 
 IMAGE_FIELD_KEYS = (
     "imagePath",
@@ -392,6 +394,51 @@ def is_jpeg_uniform_solid(page: Any, jpg_bytes: bytes) -> bool:
     return max_range <= 6.0 and std_dev <= 1.8
 
 
+def load_cinema_actors_js() -> str:
+    """Loads motion-engine/templates/cinema_actors.js for 100% offline inline injection."""
+    if not CINEMA_ACTORS_JS_PATH.is_file():
+        safe_log("WARN", f"cinema_actors.js not found at {CINEMA_ACTORS_JS_PATH}; window.CinemaActors unavailable.")
+        return ""
+    return CINEMA_ACTORS_JS_PATH.read_text(encoding="utf-8-sig")
+
+
+def inject_cinema_actors_inline(raw_html: str) -> str:
+    """
+    Injects cinema_actors.js as an inline <script> so both `living_photo.html` and ALL
+    `custom_html` scenes have `window.CinemaActors` ready 100% offline.
+    """
+    actors_js = load_cinema_actors_js()
+    if not actors_js:
+        return raw_html
+
+    # Escape any accidental closing script sequence inside comments/strings
+    safe_js = actors_js.replace("</script>", "<\\/script>")
+    inline_tag = f'<script data-cinema-actors="inline">\n{safe_js}\n</script>'
+
+    # Replace explicit external <script src="...cinema_actors.js"></script> if present
+    external_re = re.compile(
+        r"""<script\b[^>]*\bsrc=["'][^"']*cinema_actors\.js["'][^>]*>\s*</script>""",
+        flags=re.IGNORECASE,
+    )
+    if external_re.search(raw_html):
+        return external_re.sub(lambda _m: inline_tag, raw_html, count=1)
+
+    # Otherwise inject right before </head> (or before first <script>, or before </body>)
+    head_close = re.search(r"</head\s*>", raw_html, flags=re.IGNORECASE)
+    if head_close:
+        return raw_html[: head_close.start()] + inline_tag + "\n" + raw_html[head_close.start() :]
+
+    first_script = re.search(r"<script\b", raw_html, flags=re.IGNORECASE)
+    if first_script:
+        return raw_html[: first_script.start()] + inline_tag + "\n" + raw_html[first_script.start() :]
+
+    body_close = re.search(r"</body\s*>", raw_html, flags=re.IGNORECASE)
+    if body_close:
+        return raw_html[: body_close.start()] + inline_tag + "\n" + raw_html[body_close.start() :]
+
+    return inline_tag + "\n" + raw_html
+
+
 def _render_html_to_mp4_core(
     browser: Any,
     html_path: Path,
@@ -462,13 +509,15 @@ def _render_html_to_mp4_core(
     proc: subprocess.Popen[bytes] | None = None
     try:
         loaded_via_content = False
-        if is_custom_html:
+        needs_inline_actors = is_custom_html or html_path.name.lower() == "living_photo.html"
+        if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")
-            if "{{SCENE_IMAGE}}" in raw_html:
+            if is_custom_html and "{{SCENE_IMAGE}}" in raw_html:
                 scene_img_uri = str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "")
-                replaced_html = raw_html.replace("{{SCENE_IMAGE}}", scene_img_uri)
-                page.set_content(replaced_html, wait_until="load", timeout=30_000)
-                loaded_via_content = True
+                raw_html = raw_html.replace("{{SCENE_IMAGE}}", scene_img_uri)
+            injected_html = inject_cinema_actors_inline(raw_html)
+            page.set_content(injected_html, wait_until="load", timeout=30_000)
+            loaded_via_content = True
 
         if not loaded_via_content:
             file_url = html_path.resolve().as_uri()
@@ -852,7 +901,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--template",
         type=str,
         default=None,
-        help="Built-in template name (highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene, annotated_photo, parallax_stage, split_compare)",
+        help="Built-in template name (highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene, annotated_photo, parallax_stage, split_compare, living_photo)",
     )
     parser.add_argument("--custom-html", type=str, default=None, help="Path to a custom single-file HTML motion graphic")
     parser.add_argument("--data", type=str, default=None, help="Path to JSON data file for the template")

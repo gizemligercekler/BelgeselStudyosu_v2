@@ -48,7 +48,41 @@ export type BuiltinMotionTemplate =
   | 'cinematic_scene'
   | 'annotated_photo'
   | 'parallax_stage'
-  | 'split_compare';
+  | 'split_compare'
+  | 'living_photo';
+
+export type CinemaActorType =
+  | 'bird_flock'
+  | 'walking_caravan'
+  | 'sailing_ship'
+  | 'aircraft_route'
+  | 'running_animals'
+  | 'torch_fire'
+  | 'monument_rise'
+  | 'atmosphere';
+
+export interface CinemaActorConfig {
+  type: CinemaActorType;
+  count?: number;
+  x?: number;
+  y?: number;
+  direction?: 1 | -1 | 'left' | 'right';
+  scale?: number;
+  speed?: number;
+  color?: string;
+  soaring?: boolean;
+  style?: string;
+  species?: 'gazelle' | 'horse' | 'wolf' | 'bull';
+  mode?: 'god_rays' | 'clouds' | 'mist' | 'water_shimmer' | 'starfall';
+  wind?: number;
+  intensity?: number;
+  emberCount?: number;
+  duration?: number;
+  opacity?: number;
+}
+
+export type LivingPhotoLightingTone = 'golden' | 'warm' | 'cool' | 'neutral';
+export type LivingPhotoBadgePosition = 'bottom_left' | 'bottom_right' | 'hidden';
 
 export type ParallaxAtmosphere = 'dust_rays' | 'embers' | 'mist' | 'stars';
 

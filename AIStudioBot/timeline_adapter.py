@@ -21,6 +21,14 @@ GECERLI_UZANTILAR = {
 # 10 KB altindaki bozuk / bos dosyalari hazir sayma
 MIN_GECERLI_MEDYA_BAYT = 10_000
 
+RESIMLI_MOTION_SABLONLARI = {
+    "living_photo",
+    "annotated_photo",
+    "parallax_stage",
+    "split_compare",
+    "custom_html",
+}
+
 
 def timeline_yukle(timeline_yolu: Path) -> Dict[str, Any]:
     """
@@ -106,8 +114,13 @@ def _motion_sahnesi_ai_arkaplan_istiyor_mu(sahne: Dict[str, Any]) -> bool:
     media_type = str(sahne.get("mediaType") or "").strip().lower()
     if media_type != "motion_graphic":
         return False
+    ms = _motion_spec_al(sahne)
     ms_data = _motion_spec_verisi_al(sahne)
-    return ms_data.get("needsAiBackdrop") is True
+    if ms_data.get("needsAiBackdrop") is True:
+        return True
+    tpl = str(ms.get("template") or "").strip().lower()
+    # living_photo scenes with visualPrompt & missing imagePath can also opt-in via needsAiBackdrop=True
+    return tpl in RESIMLI_MOTION_SABLONLARI and ms_data.get("needsAiBackdrop") is True
 
 
 def sahne_medyasi_hazir_mi(

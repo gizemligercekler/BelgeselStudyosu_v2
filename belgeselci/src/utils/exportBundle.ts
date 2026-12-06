@@ -1,8 +1,10 @@
 import JSZip from 'jszip';
 import {
+  BuiltinMotionTemplate,
   CameraMotionType,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  CinemaActorConfig,
   DEFAULT_CHAPTER_TITLE_STYLE,
   DEFAULT_SUBTITLE_STYLE,
   FIXED_DISSOLVE_SEC,
@@ -17,6 +19,8 @@ import {
   TranscriptSegment,
   VideoFitMode,
 } from '../types/editor';
+
+export type { BuiltinMotionTemplate, CinemaActorConfig };
 import {
   formatMMSS,
   formatZoomSpeedPct,

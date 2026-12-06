@@ -5046,6 +5046,7 @@ export type MotionTemplateServer =
   | 'annotated_photo'
   | 'parallax_stage'
   | 'split_compare'
+  | 'living_photo'
   | 'custom_html';
 
 export type CinematicSceneThemeServer =
@@ -5419,6 +5420,7 @@ function defaultFallbackMotionSpec(
     'annotated_photo',
     'parallax_stage',
     'split_compare',
+    'living_photo',
     'custom_html',
   ]);
   const rawTemplate = String(rawSpec?.template || '').trim() as MotionTemplateServer;
@@ -5688,6 +5690,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       sc.motionSpec = sanitizeMotionSpecFn(sc.motionSpec, sc.title, transcript, era);
       const mtpl = sc.motionSpec?.template;
       const keepsImageQueries =
+        mtpl === 'living_photo' ||
         mtpl === 'annotated_photo' ||
         mtpl === 'parallax_stage' ||
         mtpl === 'split_compare' ||
@@ -5887,6 +5890,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
           sc.motionSpec.template === 'route_map' ||
           sc.motionSpec.template === 'timeline_bar' ||
           sc.motionSpec.template === 'cinematic_scene' ||
+          sc.motionSpec.template === 'living_photo' ||
           sc.motionSpec.template === 'annotated_photo' ||
           sc.motionSpec.template === 'parallax_stage' ||
           sc.motionSpec.template === 'split_compare' ||
@@ -8917,6 +8921,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     | 'annotated_photo'
     | 'parallax_stage'
     | 'split_compare'
+    | 'living_photo'
     | 'custom_html';
 
   interface StudioFlowRequestInput {
@@ -8960,8 +8965,8 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     label: string;
   }): Promise<{ html: string; modelUsed: string; usesSceneImage: boolean }> => {
     const dur = Math.max(2, Math.min(60, Number(params.durationSec) || 8));
-    const systemInstruction = `Sen ödüllü bir belgesel motion-graphics tasarımcısı ve HTML/SVG/Canvas geliştiricisisin.
-Görevin: Verilen Türkçe belgesel sahnesi için TEK DOSYA, %100 OFFLINE, 1920x1080 piksel, deterministik 30fps interaktif belgesel animasyonu (HTML5 + CSS + inline SVG/Canvas + vanilla JS) üretmektir.
+    const systemInstruction = `Sen ödüllü bir belgesel motion-graphics yönetmeni ve HTML/SVG/Canvas geliştiricisisin.
+Görevin: Verilen Türkçe belgesel sahnesi için TEK DOSYA, %100 OFFLINE, 1920x1080 piksel, deterministik 30fps sinematik belgesel animasyonu (HTML5 + CSS + inline SVG/Canvas + vanilla JS) üretmektir.
 
 ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 1. Dış kaynak YASAK: Harici font, CDN, script veya internet URL'si kullanma. Yalnızca yerel güvenli font yığını kullan (Georgia, "Times New Roman", "Segoe UI", Arial, Consolas).
@@ -8969,15 +8974,27 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 3. DETERMINİSTİK ZAMAN SÖZLEŞMESİ:
    - Mutlaka global \`window.setTime = function(t, duration) { ... }\` tanımla!
    - \`t\` (saniye, 0..duration) ve \`duration\` değerine göre TÜM görsel/CSS/SVG/Canvas durumunu saf fonksiyon olarak hesapla.
-   - \`requestAnimationFrame\`, \`setInterval\`, \`setTimeout\`, \`Math.random()\` veya CSS \`@keyframes\` ASLA kullanma (parçacık/yıldız gerekirse sabit seed'li deterministik LCG üretici kullan).
+   - \`requestAnimationFrame\`, \`setInterval\`, \`setTimeout\`, \`Math.random()\` veya CSS \`@keyframes\` ASLA kullanma (ekstra parçacık gerekirse sabit seed'li deterministik LCG veya \`window.CinemaActors.createRng(seed)\` kullan).
    - Sayfa yüklendiğinde \`window.setTime(0, ${dur.toFixed(1)})\` çağır.
 4. GÖRSEL YER TUTUCUSU (\`{{SCENE_IMAGE}}\`):
-   - Arka plan fotoğrafı olarak \`<img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />\` ekle ve JS/CSS ile \`naturalWidth > 0\` değilse veya boşsa gizleyip şık prosedürel koyu belgesel arka plan (radyal gradyan + vinyet + ince çizgi ızgarası) göster; ASLA kırık resim ikonu çıkmasın!
-   - Görsel varsa 2.5D yavaş Ken Burns / paralaks hareketi ve koyu okunabilirlik katmanı uygula.
-5. %100 TÜRKÇE METİN & SİNEMATİK KALİTE:
+   - Arka plan fotoğrafı olarak \`<img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />\` ekle ve JS/CSS ile \`naturalWidth > 0\` değilse veya boşsa gizleyip şık prosedürel koyu belgesel manzara/arka plan göster; ASLA kırık resim ikonu çıkmasın!
+   - Görsel varsa 2.5D yavaş Ken Burns / paralaks hareketi ve sinematik atmosferik ışık katmanı uygula.
+5. HAZIR SİNEMATİK AKTÖR KÜTÜPHANESİ (\`window.CinemaActors\` — RENDER SIRASINDA OTOMATİK ENJEKTE EDİLİR!):
+   - İnsan, kuş, gemi, uçak, hayvan, ateş, yükselen antik yapı veya atmosfer gereken sahnelerde ASLA basit çöp-adam veya ilkel çizim yapma; doğrudan tam ekran bir \`<canvas id="actorCanvas" width="1920" height="1080">\` üzerinde hazır \`window.CinemaActors\` fonksiyonlarını \`window.setTime(t, duration)\` içinde çağır (çağırmadan önce \`if (window.CinemaActors)\` kontrolü yap ve her kare başında \`ctx.clearRect(0, 0, 1920, 1080)\` çağır!):
+     * \`CinemaActors.drawBirdFlock(ctx, t, { count, y, direction, scale, speed, color, soaring })\` — Kanat çırpan kuş / süzülen akbaba sürüsü (\`y\`: 0..1 oran veya px, \`direction\`: 1|-1, \`soaring\`: true|false).
+     * \`CinemaActors.drawWalkingCaravan(ctx, t, { count, y, direction, scale, speed, color, withTorch })\` — Eklemli yürüyen insan/kaşif/kervan silüetleri (pelerin, asa, yer gölgesi, toz).
+     * \`CinemaActors.drawSailingShip(ctx, t, { style, y, x, direction, scale, speed, color })\` — Dalgada salınan gemi (\`style\`: 'ancient_galley' | 'tall_ship' | 'modern_vessel'), şişen yelken/duman, deniz dalgaları, köpük izi ve su yansıması.
+     * \`CinemaActors.drawAircraftRoute(ctx, t, { style, y, direction, scale, speed, duration, clouds })\` — Uçak silüeti (\`style\`: 'propeller' | 'jet'), kıvrımlı animasyonlu rota + kontreyl izi ve bulutlar.
+     * \`CinemaActors.drawRunningAnimals(ctx, t, { species, count, y, direction, scale, speed, color })\` — Koşan hayvan sürüsü (\`species\`: 'gazelle' | 'horse' | 'wolf' | 'bull') ve ayaklardan kalkan toz.
+     * \`CinemaActors.drawTorchFireAndEmbers(ctx, t, { x, y, count, scale, wind, intensity, emberCount, style })\` — Titreyen çok katmanlı meşale / kamp ateşi alevi (\`style\`: 'torch' | 'campfire' | 'embers_only'), radyal ışık titremesi ve rüzgârda yükselen közler.
+     * \`CinemaActors.drawMonumentRise(ctx, t, { style, x, y, scale, duration, startTime, color })\` — Yerden toz bulutu ve altın kenar ışığıyla yükselen antik yapı (\`style\`: 'pillars' | 'pyramid' | 'ziggurat' | 'city').
+     * \`CinemaActors.drawAtmosphereLayer(ctx, t, { mode, intensity, speed, y, color })\` — Atmosfer katmanı (\`mode\`: 'god_rays' | 'clouds' | 'mist' | 'water_shimmer' | 'starfall').
+     * \`CinemaActors.renderActorList(ctx, t, actorsArray, 1920, 1080, duration)\` — Birden fazla aktörü JSON dizisiyle tek çağrıda sırayla çizer.
+   - \`{{SCENE_IMAGE}}\` arka planı + 2.5D paralaks + sahneye en uygun 2–4 \`window.CinemaActors\` katmanını + zarif Türkçe belgesel tipografi/rozetini harmanlayarak sinematik koreografi kur!
+6. %100 TÜRKÇE METİN & SİNEMATİK KALİTE:
    - Ekrandaki TÜM başlık, etiket, açıklama ve grafik metinleri KESİNLİKLE temiz TÜRKÇE olmalıdır.
-   - Zengin görsel katmanlar (SVG odak halkaları, çizilen hatlar, zamanla açılan buzlu cam kartlar, sıcak kehribar #D99B26 / altın #F6CB6E vurgular, ince vinyet) kur.
-6. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
+   - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
+7. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
 
     const prompt = `SAHNE BİLGİLERİ:
 - Başlık: ${params.title}
@@ -8986,7 +9003,7 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox/BBC kalitesinde, \`{{SCENE_IMAGE}}\` arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret.`;
+Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, hazır \`window.CinemaActors\` aktörleriyle zengin koreografili, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret.`;
 
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
@@ -9123,6 +9140,17 @@ Bu sahneyi 1920x1080 Vox/BBC kalitesinde, \`{{SCENE_IMAGE}}\` arka plan destekli
         'annotated_photo',
         'parallax_stage',
         'split_compare',
+        'living_photo',
+      ]);
+      const VALID_CINEMA_ACTOR_TYPES = new Set([
+        'bird_flock',
+        'walking_caravan',
+        'sailing_ship',
+        'aircraft_route',
+        'running_animals',
+        'torch_fire',
+        'monument_rise',
+        'atmosphere',
       ]);
       const VALID_PARALLAX_ATMOS = new Set(['dust_rays', 'embers', 'mist', 'stars']);
       const isStaticMediaType = (mt?: string): boolean => mt === 'ai_image' || mt === 'stock_image';
@@ -9248,11 +9276,12 @@ Bu sahneyi 1920x1080 Vox/BBC kalitesinde, \`{{SCENE_IMAGE}}\` arka plan destekli
                 motionSpec: {
                   type: Type.OBJECT,
                   description:
-                    'Required when mediaType is motion_graphic. Choose the most fitting of 8 built-in templates (annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) and fill its corresponding fields inside data with complete, never-truncated 100% Turkish text.',
+                    'Required when mediaType is motion_graphic. Choose the most fitting of 9 built-in templates (living_photo, annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) and fill its corresponding fields inside data with complete, never-truncated 100% Turkish text.',
                   properties: {
                     template: {
                       type: Type.STRING,
                       enum: [
+                        'living_photo',
                         'annotated_photo',
                         'parallax_stage',
                         'split_compare',
@@ -9266,6 +9295,51 @@ Bu sahneyi 1920x1080 Vox/BBC kalitesinde, \`{{SCENE_IMAGE}}\` arka plan destekli
                     data: {
                       type: Type.OBJECT,
                       properties: {
+                        // living_photo (Canlanan Fotoğraf + CinemaActors)
+                        badgePosition: {
+                          type: Type.STRING,
+                          enum: ['bottom_left', 'bottom_right', 'hidden'],
+                        },
+                        lightingTone: {
+                          type: Type.STRING,
+                          enum: ['golden', 'warm', 'cool', 'neutral'],
+                        },
+                        waterShimmer: { type: Type.BOOLEAN },
+                        actors: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              type: {
+                                type: Type.STRING,
+                                enum: [
+                                  'bird_flock',
+                                  'walking_caravan',
+                                  'sailing_ship',
+                                  'aircraft_route',
+                                  'running_animals',
+                                  'torch_fire',
+                                  'monument_rise',
+                                  'atmosphere',
+                                ],
+                              },
+                              count: { type: Type.INTEGER },
+                              x: { type: Type.NUMBER },
+                              y: { type: Type.NUMBER },
+                              direction: { type: Type.INTEGER },
+                              scale: { type: Type.NUMBER },
+                              speed: { type: Type.NUMBER },
+                              color: { type: Type.STRING },
+                              soaring: { type: Type.BOOLEAN },
+                              style: { type: Type.STRING },
+                              species: { type: Type.STRING },
+                              mode: { type: Type.STRING },
+                              wind: { type: Type.NUMBER },
+                              intensity: { type: Type.NUMBER },
+                              emberCount: { type: Type.INTEGER },
+                            },
+                          },
+                        },
                         // annotated_photo
                         badge: { type: Type.STRING },
                         callouts: {
@@ -9427,7 +9501,8 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - EKRANDA İNGİLİZCE YAZI / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "newspaper headline", "words appearing on screen", "kinetic typography", "infographic text" gibi yazılı/tipografik sahne isteme! YZ Resim${allowAiVideoInPlan ? ' ve YZ Video' : ''} her zaman yazısız, gerçekçi tarihsel/atmosferik görseller olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
    - TÜRKÇE METİN KURALI: Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm metin alanları (title, subtitle, headline, subtext, excerpt, sourceLabel, label, keywords) ve görsellerde geçebilecek her türlü görünür metin KESİNLİKLE TÜRKÇE olmalıdır.
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
-5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 8 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
+5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 9 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
+   - "living_photo" ("Canlanan Fotoğraf"): GERÇEKÇİ 2K GÖRSEL + CANLI SİNEMATİK HAREKET (gökyüzünde kanat çırpan kuşlar/akbabalar, ufukta yürüyen kervan, dalgada yüzen gemi, uçak rotası, koşan hayvan sürüsü, yanan meşale/ateş közleri, yükselen antik yapı, güneş hüzmesi/sis/su parıltısı) GEREKEN SAHNELERDE BİRİNCİL SEÇİM! data = { era: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Kısa sahne başlığı (TR)", subtitle: "1 kısa cümle not (TR)", badgePosition: "bottom_left" | "bottom_right", lightingTone: "golden" | "warm" | "cool" | "neutral", waterShimmer: false, visualPrompt: "Arka plan 2K fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu", actors: [1–3 adet aktör: { type: "bird_flock" | "walking_caravan" | "sailing_ship" | "aircraft_route" | "running_animals" | "torch_fire" | "monument_rise" | "atmosphere", ...parametreler (ör. { type: "bird_flock", count: 6, y: 0.22, soaring: true }, { type: "torch_fire", x: 0.85, y: 0.82, style: "torch" }, { type: "walking_caravan", count: 6, y: 0.84, direction: 1 }, { type: "sailing_ship", style: "ancient_galley", y: 0.74 }, { type: "running_animals", species: "gazelle", count: 5, y: 0.8 }, { type: "monument_rise", style: "pillars", y: 0.88 }, { type: "atmosphere", mode: "god_rays" | "clouds" | "mist" | "water_shimmer" | "starfall" }) }] } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" ve "imagePrompt" da doldur!
    - "annotated_photo": YAPI, ESER, ARKEOLOJİK DETAY veya MİMARİ ANLATIMLARDA BİRİNCİL SEÇİM! data = { badge: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Başlık (TR)", callouts: [{ x: 30, y: 44, label: "Kısa odak başlığı (TR)", detail: "1 kısa cümle açıklama (TR)" }, ...] (2–3 nokta, x ve y 12–88 arası!), visualPrompt: "Arka plan fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu" } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" (2–3 adet) ve "imagePrompt" da doldur!
    - "split_compare": İKİ DÖNEM, TEORİ, DÜNYA GÖRÜŞÜ veya ÖNCE/SONRA KARŞILAŞTIRMALARINDA BİRİNCİL SEÇİM! data = { era: "Üst etiket (TR)", title: "Karşılaştırma sorusu/başlığı (TR)", leftTitle: "Sol taraf (TR)", leftSubtitle: "Tarih/alt başlık (TR)", leftPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], rightTitle: "Sağ taraf (TR)", rightSubtitle: "Tarih/alt başlık (TR)", rightPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], verdict: "Kısa özet sonuç cümlesi (TR)" }
    - "parallax_stage": ATMOSFERİK DÖNEM AÇILIŞLARI, MEKÂN TANITIMI veya DRAMATİK BÖLÜM GİRİŞLERİ İÇİN! data = { atmosphere: "dust_rays" | "embers" | "mist" | "stars", era: "Dönem/yıl etiketi (TR)", title: "Güçlü kısa başlık (TR)", subtitle: "1 akıcı tez cümlesi (TR)" } — Ayrıca arka plan fotoğrafı için "stockQueries" ve "imagePrompt" doldur!
@@ -9913,6 +9988,103 @@ ${isHybridMode
         }
         if (typeof d.visualPrompt === 'string' && d.visualPrompt.trim()) {
           sharedBackdropFields.visualPrompt = truncateAtCleanBoundary(d.visualPrompt.trim(), 280);
+        }
+
+        if (template === 'living_photo') {
+          const rawActors = Array.isArray(d.actors) ? d.actors : [];
+          const cleanActors: Array<Record<string, unknown>> = [];
+          for (const item of rawActors) {
+            if (!item || typeof item !== 'object') continue;
+            const obj = item as Record<string, unknown>;
+            const rawType = String(obj.type || '').trim().toLowerCase();
+            if (!VALID_CINEMA_ACTOR_TYPES.has(rawType)) continue;
+            const entry: Record<string, unknown> = { type: rawType };
+            if (Number.isFinite(Number(obj.count))) {
+              entry.count = Math.max(1, Math.min(24, Math.round(Number(obj.count))));
+            }
+            if (Number.isFinite(Number(obj.x))) {
+              entry.x = Number(obj.x);
+            }
+            if (Number.isFinite(Number(obj.y))) {
+              entry.y = Number(obj.y);
+            }
+            if (obj.direction === -1 || obj.direction === 'left') {
+              entry.direction = -1;
+            } else if (obj.direction === 1 || obj.direction === 'right') {
+              entry.direction = 1;
+            }
+            if (Number.isFinite(Number(obj.scale))) {
+              entry.scale = Math.max(0.3, Math.min(2.5, Number(obj.scale)));
+            }
+            if (Number.isFinite(Number(obj.speed))) {
+              entry.speed = Math.max(0.2, Math.min(3.0, Number(obj.speed)));
+            }
+            if (typeof obj.color === 'string' && obj.color.trim()) {
+              entry.color = obj.color.trim().slice(0, 32);
+            }
+            if (typeof obj.soaring === 'boolean') {
+              entry.soaring = obj.soaring;
+            }
+            if (typeof obj.style === 'string' && obj.style.trim()) {
+              entry.style = obj.style.trim().toLowerCase().slice(0, 32);
+            }
+            if (typeof obj.species === 'string' && obj.species.trim()) {
+              const sp = obj.species.trim().toLowerCase();
+              if (sp === 'gazelle' || sp === 'horse' || sp === 'wolf' || sp === 'bull') {
+                entry.species = sp;
+              }
+            }
+            if (typeof obj.mode === 'string' && obj.mode.trim()) {
+              const md = obj.mode.trim().toLowerCase();
+              if (
+                md === 'god_rays' ||
+                md === 'clouds' ||
+                md === 'mist' ||
+                md === 'water_shimmer' ||
+                md === 'starfall'
+              ) {
+                entry.mode = md;
+              }
+            }
+            if (Number.isFinite(Number(obj.wind))) {
+              entry.wind = Math.max(-2, Math.min(2, Number(obj.wind)));
+            }
+            if (Number.isFinite(Number(obj.intensity))) {
+              entry.intensity = Math.max(0.15, Math.min(2.0, Number(obj.intensity)));
+            }
+            if (Number.isFinite(Number(obj.emberCount))) {
+              entry.emberCount = Math.max(8, Math.min(120, Math.round(Number(obj.emberCount))));
+            }
+            cleanActors.push(entry);
+            if (cleanActors.length >= 4) break;
+          }
+
+          const rawPos = String(d.badgePosition || '').trim().toLowerCase();
+          const badgePosition =
+            rawPos === 'bottom_right' || rawPos === 'hidden' ? rawPos : 'bottom_left';
+          const rawTone = String(d.lightingTone || '').trim().toLowerCase();
+          const lightingTone =
+            rawTone === 'warm' || rawTone === 'cool' || rawTone === 'neutral' ? rawTone : 'golden';
+
+          return {
+            template: 'living_photo',
+            data: {
+              ...sharedBackdropFields,
+              era: truncateAtCleanBoundary(
+                String(d.era || d.year || d.eraLabel || cleanEra).trim(),
+                56
+              ),
+              title: truncateAtCleanBoundary(String(d.title || d.headline || cleanTitle).trim(), 72),
+              subtitle: truncateAtCleanBoundary(
+                String(d.subtitle || d.caption || d.subtext || '').trim(),
+                150
+              ),
+              badgePosition,
+              lightingTone,
+              ...(d.waterShimmer === true ? { waterShimmer: true } : {}),
+              actors: cleanActors,
+            },
+          };
         }
 
         if (template === 'annotated_photo') {
@@ -10784,6 +10956,7 @@ ${subTranscript}`;
                       template: {
                         type: Type.STRING,
                         enum: [
+                          'living_photo',
                           'annotated_photo',
                           'parallax_stage',
                           'split_compare',
@@ -10797,6 +10970,50 @@ ${subTranscript}`;
                       data: {
                         type: Type.OBJECT,
                         properties: {
+                          badgePosition: {
+                            type: Type.STRING,
+                            enum: ['bottom_left', 'bottom_right', 'hidden'],
+                          },
+                          lightingTone: {
+                            type: Type.STRING,
+                            enum: ['golden', 'warm', 'cool', 'neutral'],
+                          },
+                          waterShimmer: { type: Type.BOOLEAN },
+                          actors: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                type: {
+                                  type: Type.STRING,
+                                  enum: [
+                                    'bird_flock',
+                                    'walking_caravan',
+                                    'sailing_ship',
+                                    'aircraft_route',
+                                    'running_animals',
+                                    'torch_fire',
+                                    'monument_rise',
+                                    'atmosphere',
+                                  ],
+                                },
+                                count: { type: Type.INTEGER },
+                                x: { type: Type.NUMBER },
+                                y: { type: Type.NUMBER },
+                                direction: { type: Type.INTEGER },
+                                scale: { type: Type.NUMBER },
+                                speed: { type: Type.NUMBER },
+                                color: { type: Type.STRING },
+                                soaring: { type: Type.BOOLEAN },
+                                style: { type: Type.STRING },
+                                species: { type: Type.STRING },
+                                mode: { type: Type.STRING },
+                                wind: { type: Type.NUMBER },
+                                intensity: { type: Type.NUMBER },
+                                emberCount: { type: Type.INTEGER },
+                              },
+                            },
+                          },
                           badge: { type: Type.STRING },
                           callouts: {
                             type: Type.ARRAY,
@@ -10891,7 +11108,7 @@ ${subTranscript}`;
             const enrichPrompt = `AI-ÖNCELİKLİ SAHNE ZENGİNLEŞTİRME (Belgesel Genel Bağlamı: ${truncateAtCleanBoundary(documentaryContext.trim() || 'Tarihsel belgesel', 220)}):
 Aşağıdaki sahneler editoryal dengeleme sonrasında animasyon (motion_graphic) veya doğal stok (stock_video / stock_image) tipine atandı.
 HER sahne için yalnızca kendi transkriptine ve dönemine birebir özel, zengin veri üret:
-- motion_graphic sahneleri için: 8 şablondan (annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) içeriğe en uygun olanı seç ve data alanlarını %100 TEMİZ TÜRKÇE metinle eksiksiz doldur (asla İngilizce görünür metin veya uydurma yer/veri yazma!). Yapı/eser/detay için annotated_photo, dönem/teori kıyaslaması için split_compare, atmosferik açılış için parallax_stage önceliklidir.
+- motion_graphic sahneleri için: 9 şablondan (living_photo, annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) içeriğe en uygun olanı seç ve data alanlarını %100 TEMİZ TÜRKÇE metinle eksiksiz doldur (asla İngilizce görünür metin veya uydurma yer/veri yazma!). Gerçekçi görsel önünde canlı hareket (kuş sürüsü, yürüyen kervan, gemi, uçak rotası, koşan hayvan, ateş/köz, yükselen yapı, atmosfer) için living_photo (+ actors dizisi), yapı/eser/detay için annotated_photo, dönem/teori kıyaslaması için split_compare, atmosferik açılış için parallax_stage önceliklidir.
 - stock_video / stock_image sahneleri için: Sahnenin coğrafyasına, doğasına, mimarisine ve atmosferine birebir uyan 2–3 temiz İNGİLİZCE yatay stok arama sorgusu (stockQueries) yaz.
 
 ZENGİNLEŞTİRİLECEK SAHNELER:
@@ -10963,6 +11180,7 @@ ${enrichPayloadText}`;
           if (desiredCustomCount > 0) {
             const templatePriority = (tpl?: string): number => {
               if (tpl === 'annotated_photo') return 5;
+              if (tpl === 'living_photo') return 4;
               if (tpl === 'parallax_stage') return 4;
               if (tpl === 'split_compare') return 3;
               if (tpl === 'cinematic_scene') return 2;
@@ -13096,7 +13314,10 @@ KURALLAR:
         const tpl = String(ms.template || '').trim();
         const msData = (ms.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
         let needsImageSlot =
-          tpl === 'annotated_photo' || tpl === 'parallax_stage' || tpl === 'split_compare';
+          tpl === 'living_photo' ||
+          tpl === 'annotated_photo' ||
+          tpl === 'parallax_stage' ||
+          tpl === 'split_compare';
         if (!needsImageSlot && tpl === 'custom_html') {
           if (msData.usesSceneImage === true) {
             needsImageSlot = true;
@@ -13626,8 +13847,8 @@ KURALLAR:
         }
       }
 
-      // Motion-engine v3 Image-Backed Animation Backdrop Pass:
-      // For annotated_photo, parallax_stage, split_compare, and {{SCENE_IMAGE}} custom_html scenes
+      // Motion-engine v3.5 Image-Backed Animation Backdrop Pass:
+      // For living_photo, annotated_photo, parallax_stage, split_compare, and {{SCENE_IMAGE}} custom_html scenes
       // without imagePath: use AI Archive Curator >= 7/10 (or strict 2+ term fallback); otherwise queue for AI Studio (needsAiBackdrop = true).
       for (let i = 0; i < scenesInput.length; i++) {
         const sc = scenesInput[i];
@@ -13849,7 +14070,10 @@ KURALLAR:
         const tpl = String(ms?.template || '').trim();
         const msData = (ms?.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
         let needsImgSlot =
-          tpl === 'annotated_photo' || tpl === 'parallax_stage' || tpl === 'split_compare';
+          tpl === 'living_photo' ||
+          tpl === 'annotated_photo' ||
+          tpl === 'parallax_stage' ||
+          tpl === 'split_compare';
         if (!needsImgSlot && tpl === 'custom_html') {
           if (msData.usesSceneImage === true) {
             needsImgSlot = true;
@@ -13975,13 +14199,16 @@ KURALLAR:
 
       for (let i = 0; i < scenesInput.length; i++) {
         const sc = scenesInput[i];
-        // Also scan image-backed motion_graphic scenes (annotated_photo, parallax_stage, split_compare, {{SCENE_IMAGE}} custom_html)
+        // Also scan image-backed motion_graphic scenes (living_photo, annotated_photo, parallax_stage, split_compare, {{SCENE_IMAGE}} custom_html)
         if (sc.mediaType === 'motion_graphic') {
           const ms = sc.motionSpec;
           const tpl = String(ms?.template || '').trim();
           const msData = (ms?.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
           let needsImgSlot =
-            tpl === 'annotated_photo' || tpl === 'parallax_stage' || tpl === 'split_compare';
+            tpl === 'living_photo' ||
+            tpl === 'annotated_photo' ||
+            tpl === 'parallax_stage' ||
+            tpl === 'split_compare';
           if (!needsImgSlot && tpl === 'custom_html') {
             if (msData.usesSceneImage === true) {
               needsImgSlot = true;

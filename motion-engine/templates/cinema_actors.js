@@ -1,0 +1,2103 @@
+/**
+ * BelgeselStudyosu v3.5 — CinemaActors Offline Deterministic Canvas 2D Actor Library
+ * ----------------------------------------------------------------------------------
+ * Zero external dependencies, 100% offline, 100% deterministic with respect to `t` (seconds).
+ * NEVER uses Math.random() or requestAnimationFrame; all variation is driven by fixed seeds
+ * and smooth analytic kinematics (sine/cosine/Bezier/easing).
+ *
+ * Exposed globally as `window.CinemaActors`:
+ *   - drawBirdFlock(ctx, t, opts)
+ *   - drawWalkingCaravan(ctx, t, opts)
+ *   - drawSailingShip(ctx, t, opts)
+ *   - drawAircraftRoute(ctx, t, opts)
+ *   - drawRunningAnimals(ctx, t, opts)
+ *   - drawTorchFireAndEmbers(ctx, t, opts)
+ *   - drawMonumentRise(ctx, t, opts)
+ *   - drawAtmosphereLayer(ctx, t, opts)
+ *   - renderActorList(ctx, t, actors, width, height, duration)
+ */
+(function (globalScope) {
+  'use strict';
+
+  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.5') {
+    return;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Math & Color Utilities (Zero Math.random)
+  // ---------------------------------------------------------------------------
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function lerp(a, b, k) {
+    return a + (b - a) * k;
+  }
+
+  function easeOutCubic(x) {
+    const t = clamp01(x);
+    return 1 - Math.pow(1 - t, 3);
+  }
+
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function smoothstep(edge0, edge1, x) {
+    const t = clamp01((x - edge0) / (edge1 - edge0 || 1));
+    return t * t * (3 - 2 * t);
+  }
+
+  function posMod(v, m) {
+    return ((v % m) + m) % m;
+  }
+
+  function createRng(seed) {
+    let s = (Math.floor(Number(seed) || 1337) >>> 0) || 1337;
+    return function next() {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let z = Math.imul(s ^ (s >>> 15), 1 | s);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function resolveDims(ctx, opts) {
+    const w = Number(opts && opts.width) || (ctx && ctx.canvas && ctx.canvas.width) || 1920;
+    const h = Number(opts && opts.height) || (ctx && ctx.canvas && ctx.canvas.height) || 1080;
+    return { w, h };
+  }
+
+  function resolveCoord(val, dim, fallbackFrac) {
+    if (val === undefined || val === null || val === '') {
+      return dim * fallbackFrac;
+    }
+    const n = Number(val);
+    if (!Number.isFinite(n)) return dim * fallbackFrac;
+    if (n >= 0 && n <= 1) return n * dim;
+    if (n > 1 && n <= 100 && fallbackFrac >= 0 && String(val).endsWith('%')) {
+      return (n / 100) * dim;
+    }
+    return n;
+  }
+
+  function resolveDirection(dir) {
+    if (dir === -1 || dir === 'left' || dir === 'rtl' || dir === 'west') return -1;
+    return 1;
+  }
+
+  function parseColorRgb(colorStr, fallbackRgb) {
+    const fb = fallbackRgb || [20, 17, 15];
+    if (typeof colorStr !== 'string') return fb;
+    const s = colorStr.trim();
+    if (s.startsWith('#')) {
+      let hex = s.slice(1);
+      if (hex.length === 3) {
+        hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+      }
+      if (hex.length >= 6) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+          return [r, g, b];
+        }
+      }
+    }
+    const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
+    if (m) {
+      return [
+        clamp(Math.round(Number(m[1])), 0, 255),
+        clamp(Math.round(Number(m[2])), 0, 255),
+        clamp(Math.round(Number(m[3])), 0, 255),
+      ];
+    }
+    return fb;
+  }
+
+  function rgbaStr(rgb, a) {
+    return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${clamp01(a).toFixed(3)})`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. drawBirdFlock(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawBirdFlock(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const count = clamp(Math.round(Number(opts.count ?? 7)), 1, 36);
+    const baseY = resolveCoord(opts.y, h, 0.24);
+    const dir = resolveDirection(opts.direction);
+    const baseScale = clamp(Number(opts.scale ?? 1.0), 0.25, 3.5);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.1, 4.0);
+    const soaring = Boolean(opts.soaring);
+    const seed = Number(opts.seed ?? 101);
+    const baseRgb = parseColorRgb(opts.color, [18, 15, 13]);
+    const rimColor = opts.rimColor || 'rgba(255, 214, 138, 0.52)';
+    const opacity = clamp01(Number(opts.opacity ?? 0.92));
+    const spreadY = Number(opts.spreadY ?? h * 0.16);
+
+    const rng = createRng(seed);
+    const birds = [];
+    for (let i = 0; i < count; i++) {
+      const depth = 0.42 + rng() * 0.78; // 0.42 (distant) .. 1.20 (near)
+      birds.push({
+        depth,
+        x0: rng() * (w + 460) - 230,
+        yOff: (rng() - 0.5) * 2 * spreadY,
+        phase: rng() * Math.PI * 2,
+        flapFreq: (soaring ? 2.6 : 5.4) + rng() * (soaring ? 1.4 : 2.2),
+        speedMul: (0.72 + depth * 0.46) * (0.85 + rng() * 0.3),
+        soarOffset: rng() * 10.0,
+        sizeMul: 0.75 + rng() * 0.45,
+      });
+    }
+    birds.sort((a, b) => a.depth - b.depth);
+
+    const spanX = w + 520;
+    const time = Number(t) || 0;
+
+    ctx.save();
+    for (let i = 0; i < birds.length; i++) {
+      const b = birds[i];
+      const vx = (soaring ? 88 : 135) * speed * b.speedMul * dir;
+      const x = posMod(b.x0 + vx * time + 260, spanX) - 260;
+
+      // Natural soaring glide vs rhythmic flapping cycle
+      let flapAmp = 1.0;
+      let thermalY = 0;
+      if (soaring) {
+        const cycle = Math.sin(time * 0.85 + b.soarOffset);
+        // Glide most of the time, flap gently during thermal boost windows
+        flapAmp = cycle > 0.35 ? smoothstep(0.35, 0.8, cycle) * 0.9 : 0.16;
+        thermalY = Math.sin(time * 0.55 + b.phase) * 26 * b.depth;
+      } else {
+        const glidePulse = Math.sin(time * 1.15 + b.soarOffset);
+        flapAmp = glidePulse > 0.55 ? 0.35 : 1.0;
+        thermalY = Math.sin(time * 1.4 + b.phase) * 14 * b.depth;
+      }
+
+      const wingPhase = time * b.flapFreq + b.phase;
+      const flap1 = Math.sin(wingPhase) * flapAmp;
+      const flap2 = Math.sin(wingPhase - 0.62) * flapAmp;
+      const bodyBob = -flap1 * 5.2 * b.depth;
+      const y = baseY + b.yOff + thermalY + bodyBob;
+      const s = baseScale * b.depth * b.sizeMul;
+
+      // Atmospheric haze blending for far birds
+      const hazeFactor = clamp01(1 - (b.depth - 0.38) * 0.9);
+      const birdAlpha = opacity * lerp(0.96, 0.46, hazeFactor);
+      const bodyFill = rgbaStr(
+        [
+          Math.round(lerp(baseRgb[0], 54, hazeFactor * 0.55)),
+          Math.round(lerp(baseRgb[1], 50, hazeFactor * 0.55)),
+          Math.round(lerp(baseRgb[2], 58, hazeFactor * 0.55)),
+        ],
+        birdAlpha
+      );
+
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(dir * s, s);
+      const bankPitch = (soaring ? Math.sin(time * 0.7 + b.phase) * 0.12 : 0) + flap1 * 0.05;
+      ctx.rotate(bankPitch);
+
+      // Far (back) wing — slightly shorter & darker for 3D perspective
+      const farMidX = -4;
+      const farMidY = -12 - flap1 * 18;
+      const farTipX = -24;
+      const farTipY = -10 - flap2 * 30;
+      ctx.fillStyle = rgbaStr(
+        [Math.max(0, baseRgb[0] - 8), Math.max(0, baseRgb[1] - 8), Math.max(0, baseRgb[2] - 8)],
+        birdAlpha * 0.82
+      );
+      ctx.beginPath();
+      ctx.moveTo(4, -2);
+      ctx.quadraticCurveTo(farMidX + 4, farMidY - 5, farTipX, farTipY);
+      ctx.quadraticCurveTo(farMidX - 4, farMidY + 4, -8, 1);
+      ctx.closePath();
+      ctx.fill();
+
+      // Sculpted bird body + head + fan tail
+      ctx.fillStyle = bodyFill;
+      ctx.beginPath();
+      // Beak & head
+      ctx.moveTo(22, -1);
+      ctx.quadraticCurveTo(17, -5.5, 11, -4.5);
+      // Back & rump
+      ctx.quadraticCurveTo(0, -6.5, -14, -2);
+      // Spread raptor tail fan
+      ctx.lineTo(-27, -5.5);
+      ctx.lineTo(-29, 0.5);
+      ctx.lineTo(-25, 5.5);
+      ctx.lineTo(-12, 3.5);
+      // Breast & throat
+      ctx.quadraticCurveTo(4, 6.2, 15, 2.2);
+      ctx.lineTo(22, 0.5);
+      ctx.closePath();
+      ctx.fill();
+
+      // Near (front) primary wing with sweeping Bezier airfoil + feather tips for soaring raptors
+      const wMidX = -2;
+      const wMidY = -6 - flap1 * 22;
+      const wTipX = soaring ? -36 : -30;
+      const wTipY = -4 - flap2 * 36;
+      ctx.fillStyle = bodyFill;
+      ctx.beginPath();
+      ctx.moveTo(9, -1);
+      ctx.bezierCurveTo(6, wMidY - 7, wMidX - 6, wMidY - 8, wTipX, wTipY);
+      if (soaring) {
+        // Subtle vulture/eagle primary finger feathers
+        ctx.lineTo(wTipX + 4, wTipY + 4.5);
+        ctx.lineTo(wTipX - 1, wTipY + 6.5);
+        ctx.lineTo(wTipX + 6, wTipY + 9.5);
+      }
+      ctx.bezierCurveTo(wMidX - 8, wMidY + 7, -6, 4, -10, 2);
+      ctx.closePath();
+      ctx.fill();
+
+      // Warm golden sunlit rim along leading edge of wing & back
+      ctx.strokeStyle = rimColor;
+      ctx.globalAlpha = birdAlpha * 0.65;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(19, -2.5);
+      ctx.quadraticCurveTo(10, -5.5, 4, -3);
+      ctx.bezierCurveTo(2, wMidY - 7, wMidX - 6, wMidY - 8, wTipX, wTipY);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. drawWalkingCaravan(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawWalkingCaravan(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const count = clamp(Math.round(Number(opts.count ?? 6)), 1, 24);
+    const baseY = resolveCoord(opts.y, h, 0.83);
+    const dir = resolveDirection(opts.direction);
+    const baseScale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.5);
+    const seed = Number(opts.seed ?? 202);
+    const baseRgb = parseColorRgb(opts.color, [19, 14, 11]);
+    const rimColor = opts.rimColor || 'rgba(250, 202, 118, 0.56)';
+    const dustColor = opts.dustColor || 'rgba(214, 178, 128, 0.28)';
+    const opacity = clamp01(Number(opts.opacity ?? 0.94));
+    const time = Number(t) || 0;
+
+    const rng = createRng(seed);
+    const walkers = [];
+    for (let i = 0; i < count; i++) {
+      const depth = 0.62 + rng() * 0.52; // perspective layering
+      const spacing = (w * 0.72) / Math.max(1, count);
+      walkers.push({
+        depth,
+        x0: w * 0.12 + i * spacing + (rng() - 0.5) * spacing * 0.55,
+        yOff: (depth - 0.85) * 44,
+        phase: rng() * Math.PI * 2,
+        strideFreq: (2.9 + rng() * 0.7) * Math.sqrt(speed),
+        hasStaff: rng() > 0.32,
+        hasPack: rng() > 0.38,
+        hasCloak: rng() > 0.2,
+        hasTorch: i === 0 && Boolean(opts.withTorch),
+        heightMul: 0.9 + rng() * 0.22,
+      });
+    }
+    walkers.sort((a, b) => a.depth - b.depth);
+
+    const spanX = w + 380;
+
+    ctx.save();
+    for (let i = 0; i < walkers.length; i++) {
+      const p = walkers[i];
+      const walkSpeed = 42 * speed * p.depth;
+      const x = posMod(p.x0 + dir * walkSpeed * time + 190, spanX) - 190;
+      const groundY = baseY + p.yOff;
+      const s = baseScale * p.depth * p.heightMul;
+
+      const cycle = time * p.strideFreq + p.phase;
+      const stride = Math.sin(cycle);
+      const bob = Math.abs(Math.cos(cycle)) * 3.8;
+      const haze = clamp01(1 - (p.depth - 0.58) * 1.6);
+      const alpha = opacity * lerp(0.98, 0.58, haze);
+      const figColor = rgbaStr(
+        [
+          Math.round(lerp(baseRgb[0], 56, haze * 0.45)),
+          Math.round(lerp(baseRgb[1], 44, haze * 0.45)),
+          Math.round(lerp(baseRgb[2], 36, haze * 0.45)),
+        ],
+        alpha
+      );
+      const backLimbColor = rgbaStr(
+        [Math.max(0, baseRgb[0] - 6), Math.max(0, baseRgb[1] - 6), Math.max(0, baseRgb[2] - 6)],
+        alpha * 0.78
+      );
+
+      ctx.save();
+      ctx.translate(x, groundY);
+      ctx.scale(dir * s, s);
+
+      // 1. Soft elliptical ground contact shadow
+      ctx.fillStyle = `rgba(0, 0, 0, ${(0.38 * alpha).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 26, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2. Subtle footstep dust puff when back foot pushes off
+      const dustLife = posMod(cycle / Math.PI, 1);
+      if (dustLife < 0.75) {
+        const dA = (1 - dustLife / 0.75) * 0.34 * alpha;
+        const dx = -16 - dustLife * 26;
+        const dy = -4 - dustLife * 14;
+        const dr = 6 + dustLife * 15;
+        const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
+        dg.addColorStop(0, dustColor);
+        dg.addColorStop(1, 'rgba(214, 178, 128, 0)');
+        ctx.save();
+        ctx.globalAlpha = dA * 2.2;
+        ctx.fillStyle = dg;
+        ctx.beginPath();
+        ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Anatomical articulated walker dimensions (~108px tall at scale 1)
+      const hipX = 0;
+      const hipY = -46 - bob;
+      const shoulderX = 3;
+      const shoulderY = -82 - bob;
+
+      // Helper for 2-segment articulated leg
+      function drawLeg(phaseShift, strokeCol, limbWidth) {
+        const ang = Math.sin(cycle + phaseShift);
+        const kneeBend = Math.max(0, Math.cos(cycle + phaseShift)) * 0.65 + 0.12;
+        const thighLen = 24;
+        const shinLen = 24;
+        const thighAngle = ang * 0.46;
+        const kneeX = hipX + Math.sin(thighAngle) * thighLen;
+        const kneeY = hipY + Math.cos(thighAngle) * thighLen;
+        const shinAngle = thighAngle - kneeBend;
+        const footX = kneeX + Math.sin(shinAngle) * shinLen;
+        const footY = Math.min(1, kneeY + Math.cos(shinAngle) * shinLen);
+
+        ctx.strokeStyle = strokeCol;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = limbWidth;
+        ctx.beginPath();
+        ctx.moveTo(hipX, hipY);
+        ctx.lineTo(kneeX, kneeY);
+        ctx.lineTo(footX, footY);
+        ctx.lineTo(footX + 7, footY);
+        ctx.stroke();
+      }
+
+      // Back leg
+      drawLeg(Math.PI, backLimbColor, 7.2);
+
+      // Back arm
+      const backArmAng = Math.sin(cycle) * 0.42;
+      ctx.strokeStyle = backLimbColor;
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.moveTo(shoulderX - 2, shoulderY + 3);
+      ctx.lineTo(shoulderX + Math.sin(backArmAng) * 16, shoulderY + 17);
+      ctx.lineTo(shoulderX + Math.sin(backArmAng) * 24 + 5, shoulderY + 30);
+      ctx.stroke();
+
+      // Backpack / explorer bundle on back
+      if (p.hasPack) {
+        ctx.fillStyle = figColor;
+        ctx.beginPath();
+        ctx.moveTo(-4, shoulderY + 2);
+        ctx.quadraticCurveTo(-21, shoulderY + 4, -20, shoulderY + 24);
+        ctx.quadraticCurveTo(-18, hipY + 2, -4, hipY - 2);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Front leg
+      drawLeg(0, figColor, 7.8);
+
+      // Torso + flowing traveler cloak/robe
+      const windWave = Math.sin(time * 3.6 + p.phase) * 6.5;
+      ctx.fillStyle = figColor;
+      ctx.beginPath();
+      ctx.moveTo(shoulderX + 7, shoulderY + 1);
+      ctx.quadraticCurveTo(10, hipY - 8, 9, hipY + 14);
+      if (p.hasCloak) {
+        ctx.quadraticCurveTo(-4, hipY + 26, -24 - Math.abs(windWave) * 0.6, hipY + 22 + windWave * 0.5);
+        ctx.quadraticCurveTo(-15, shoulderY + 24, shoulderX - 9, shoulderY + 3);
+      } else {
+        ctx.lineTo(-9, hipY + 10);
+        ctx.lineTo(shoulderX - 8, shoulderY + 3);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      // Hooded / headwrapped head silhouette
+      ctx.beginPath();
+      ctx.arc(shoulderX + 3, shoulderY - 11, 9.2, 0, Math.PI * 2);
+      ctx.fill();
+      // Subtle scarf/headwrap tail
+      ctx.beginPath();
+      ctx.moveTo(shoulderX - 4, shoulderY - 12);
+      ctx.quadraticCurveTo(shoulderX - 14, shoulderY - 7, shoulderX - 18 - windWave * 0.4, shoulderY - 1);
+      ctx.lineTo(shoulderX - 6, shoulderY - 4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Front arm + walking staff (or swinging arm)
+      const frontArmAng = -stride * 0.42;
+      const elbowX = shoulderX + 2 + Math.sin(frontArmAng) * 14;
+      const elbowY = shoulderY + 16;
+      const handX = p.hasStaff ? shoulderX + 14 + stride * 5 : elbowX + Math.sin(frontArmAng) * 12 + 4;
+      const handY = p.hasStaff ? shoulderY + 20 - Math.abs(stride) * 2 : elbowY + 14;
+
+      if (p.hasStaff) {
+        // Wooden walking staff
+        ctx.strokeStyle = rgbaStr([42, 30, 20], alpha * 0.92);
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        ctx.moveTo(handX + 5, shoulderY - 22);
+        ctx.lineTo(handX - 3 + stride * 4, 1);
+        ctx.stroke();
+
+        // Optional small warm flame on lead walker's staff
+        if (p.hasTorch) {
+          const fx = handX + 5;
+          const fy = shoulderY - 25;
+          const glow = ctx.createRadialGradient(fx, fy, 1, fx, fy, 36);
+          glow.addColorStop(0, 'rgba(255, 226, 130, 0.85)');
+          glow.addColorStop(0.4, 'rgba(255, 132, 38, 0.35)');
+          glow.addColorStop(1, 'rgba(255, 90, 10, 0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(fx, fy, 36, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      ctx.strokeStyle = figColor;
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 5.6;
+      ctx.beginPath();
+      ctx.moveTo(shoulderX + 2, shoulderY + 4);
+      ctx.lineTo(elbowX, elbowY);
+      ctx.lineTo(handX, handY);
+      ctx.stroke();
+
+      // Sunlit golden rim light along front edge of head, shoulder & cloak
+      ctx.strokeStyle = rimColor;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(shoulderX + 3, shoulderY - 11, 9.2, -Math.PI * 0.45, Math.PI * 0.28);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(shoulderX + 7, shoulderY + 1);
+      ctx.quadraticCurveTo(10, hipY - 8, 9, hipY + 12);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. drawSailingShip(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawSailingShip(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const style = String(opts.style || 'tall_ship').trim().toLowerCase();
+    const waterY = resolveCoord(opts.y, h, 0.72);
+    const dir = resolveDirection(opts.direction);
+    const scale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.1, 4.0);
+    const seed = Number(opts.seed ?? 303);
+    const hullRgb = parseColorRgb(opts.color, [20, 24, 34]);
+    const sailRgb = parseColorRgb(opts.sailColor, [238, 224, 194]);
+    const waterRgb = parseColorRgb(opts.waterColor, [14, 34, 54]);
+    const opacity = clamp01(Number(opts.opacity ?? 0.96));
+    const time = Number(t) || 0;
+
+    // Smooth horizontal progression across sea
+    let shipX;
+    if (opts.x !== undefined && opts.x !== null && opts.x !== '') {
+      shipX = resolveCoord(opts.x, w, 0.48) + dir * speed * 38 * time;
+    } else {
+      const startX = dir === 1 ? w * 0.22 : w * 0.78;
+      shipX = posMod(startX + dir * speed * 62 * time + 260, w + 520) - 260;
+    }
+
+    const bobY = Math.sin(time * 1.7 + seed * 0.1) * 7.5 * scale;
+    const pitch = Math.cos(time * 1.7 + seed * 0.1) * 0.045;
+    const billow = 0.85 + 0.15 * Math.sin(time * 2.3 + 0.7);
+
+    function drawWaveBand(yBase, amp, freq, phaseSpeed, col, alphaBand) {
+      ctx.save();
+      ctx.fillStyle = rgbaStr(col, alphaBand * opacity);
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      for (let x = 0; x <= w + 40; x += 40) {
+        const wy =
+          yBase +
+          Math.sin(x * freq + time * phaseSpeed * dir) * amp +
+          Math.cos(x * freq * 1.9 - time * phaseSpeed * 0.65) * (amp * 0.42);
+        ctx.lineTo(x, wy);
+      }
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+
+      // Subtle sunlit wave crest line
+      ctx.strokeStyle = `rgba(218, 236, 250, ${(alphaBand * 0.28 * opacity).toFixed(3)})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let x = 0; x <= w + 40; x += 40) {
+        const wy =
+          yBase +
+          Math.sin(x * freq + time * phaseSpeed * dir) * amp +
+          Math.cos(x * freq * 1.9 - time * phaseSpeed * 0.65) * (amp * 0.42);
+        if (x === 0) ctx.moveTo(x, wy);
+        else ctx.lineTo(x, wy);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawShipBody(isReflection) {
+      const hullCol = rgbaStr(hullRgb, isReflection ? 0.24 * opacity : 0.96 * opacity);
+      const hullRim = isReflection ? 'rgba(246, 206, 134, 0.12)' : 'rgba(246, 206, 134, 0.55)';
+      const sailCol = rgbaStr(sailRgb, isReflection ? 0.18 * opacity : 0.90 * opacity);
+
+      if (style === 'ancient_galley') {
+        // Mediterranean Trireme / Ancient Galley
+        ctx.fillStyle = hullCol;
+        ctx.beginPath();
+        ctx.moveTo(-125, -18); // upturned stern
+        ctx.quadraticCurveTo(-132, -52, -106, -58);
+        ctx.quadraticCurveTo(-102, -40, -108, -14);
+        ctx.lineTo(105, -12);
+        // Bronze naval ram prow
+        ctx.lineTo(138, -2);
+        ctx.lineTo(114, 12);
+        ctx.quadraticCurveTo(0, 22, -110, 12);
+        ctx.closePath();
+        ctx.fill();
+
+        // Central mast & yardarm
+        ctx.strokeStyle = hullCol;
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(0, -10);
+        ctx.lineTo(0, -146);
+        ctx.moveTo(-66, -122);
+        ctx.lineTo(66, -122);
+        ctx.stroke();
+
+        // Billowing broad square sail
+        const bCurve = 26 * billow;
+        ctx.fillStyle = sailCol;
+        ctx.beginPath();
+        ctx.moveTo(-60, -120);
+        ctx.lineTo(60, -120);
+        ctx.quadraticCurveTo(64 + bCurve, -76, 56, -34);
+        ctx.quadraticCurveTo(0, -44, -56, -34);
+        ctx.quadraticCurveTo(-48 + bCurve * 0.55, -76, -60, -120);
+        ctx.closePath();
+        ctx.fill();
+
+        // Decorative terracotta band across ancient sail
+        if (!isReflection) {
+          ctx.strokeStyle = 'rgba(176, 72, 42, 0.45)';
+          ctx.lineWidth = 6;
+          ctx.beginPath();
+          ctx.moveTo(-54, -76);
+          ctx.quadraticCurveTo(10 + bCurve * 0.6, -82, 59, -76);
+          ctx.stroke();
+        }
+
+        // Synchronized rowing oars dipping into sea
+        if (!isReflection) {
+          ctx.strokeStyle = rgbaStr([46, 36, 26], 0.85 * opacity);
+          ctx.lineWidth = 2.6;
+          for (let k = 0; k < 8; k++) {
+            const ox = -68 + k * 20;
+            const oarPhase = time * 3.8 + k * 0.22;
+            const oarSweep = Math.sin(oarPhase) * 14;
+            const oarDip = Math.cos(oarPhase) * 7;
+            ctx.beginPath();
+            ctx.moveTo(ox, 2);
+            ctx.lineTo(ox - 12 + oarSweep, 26 + oarDip);
+            ctx.stroke();
+          }
+        }
+      } else if (style === 'modern_vessel') {
+        // Historical Steamship / Modern Expedition Vessel
+        ctx.fillStyle = hullCol;
+        ctx.beginPath();
+        ctx.moveTo(-148, -16);
+        ctx.lineTo(132, -16);
+        ctx.lineTo(154, -22);
+        ctx.lineTo(136, 16);
+        ctx.lineTo(-132, 16);
+        ctx.closePath();
+        ctx.fill();
+
+        // Deckhouse & bridge superstructure
+        ctx.fillStyle = rgbaStr([hullRgb[0] + 18, hullRgb[1] + 22, hullRgb[2] + 28], isReflection ? 0.2 : 0.94 * opacity);
+        ctx.fillRect(-76, -46, 134, 30);
+        ctx.fillRect(-44, -68, 72, 22);
+        // Funnel smokestack
+        ctx.fillStyle = hullCol;
+        ctx.fillRect(-26, -104, 24, 38);
+        if (!isReflection) {
+          ctx.fillStyle = 'rgba(196, 78, 44, 0.85)';
+          ctx.fillRect(-26, -95, 24, 9);
+        }
+        // Forward mast
+        ctx.strokeStyle = hullCol;
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(64, -16);
+        ctx.lineTo(64, -110);
+        ctx.moveTo(50, -86);
+        ctx.lineTo(78, -86);
+        ctx.stroke();
+
+        // Glowing warm portholes
+        if (!isReflection) {
+          ctx.fillStyle = 'rgba(255, 214, 122, 0.88)';
+          for (let k = 0; k < 7; k++) {
+            ctx.beginPath();
+            ctx.arc(-62 + k * 18, -31, 3.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          // Deterministic rising funnel smoke puffs
+          for (let pIdx = 0; pIdx < 9; pIdx++) {
+            const age = posMod(time * 0.72 + pIdx / 9, 1);
+            const sx = -18 - age * 155;
+            const sy = -110 - age * 52 - Math.sin(age * 5 + pIdx) * 8;
+            const sr = 9 + age * 28;
+            const sg = ctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
+            sg.addColorStop(0, `rgba(195, 206, 220, ${((1 - age) * 0.36 * opacity).toFixed(3)})`);
+            sg.addColorStop(1, 'rgba(195, 206, 220, 0)');
+            ctx.fillStyle = sg;
+            ctx.beginPath();
+            ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      } else {
+        // Default: 'tall_ship' — Classic Multi-Masted Historic Sailing Vessel
+        ctx.fillStyle = hullCol;
+        ctx.beginPath();
+        ctx.moveTo(-132, -32); // high stern castle
+        ctx.lineTo(-90, -22);
+        ctx.lineTo(106, -20);
+        ctx.lineTo(132, -30); // bow
+        ctx.lineTo(116, 15);
+        ctx.quadraticCurveTo(0, 24, -116, 14);
+        ctx.closePath();
+        ctx.fill();
+
+        // Bowsprit
+        ctx.strokeStyle = hullCol;
+        ctx.lineWidth = 4.2;
+        ctx.beginPath();
+        ctx.moveTo(112, -22);
+        ctx.lineTo(174, -56);
+        ctx.stroke();
+
+        // Three masts + billowing layered sails
+        const masts = [
+          { x: -66, h: 146, w: 34 },
+          { x: 0, h: 186, w: 46 },
+          { x: 64, h: 156, w: 38 },
+        ];
+        for (let m = 0; m < masts.length; m++) {
+          const ms = masts[m];
+          ctx.strokeStyle = hullCol;
+          ctx.lineWidth = 4.2;
+          ctx.beginPath();
+          ctx.moveTo(ms.x, -18);
+          ctx.lineTo(ms.x, -ms.h);
+          ctx.stroke();
+
+          // Lower and upper square sails
+          const tiers = [
+            { yTop: -ms.h * 0.56, yBot: -28, sw: ms.w },
+            { yTop: -ms.h * 0.88, yBot: -ms.h * 0.58, sw: ms.w * 0.78 },
+          ];
+          for (let tr = 0; tr < tiers.length; tr++) {
+            const tier = tiers[tr];
+            const bOut = tier.sw * 0.48 * billow;
+            ctx.fillStyle = sailCol;
+            ctx.beginPath();
+            ctx.moveTo(ms.x - tier.sw * 0.7, tier.yTop);
+            ctx.lineTo(ms.x + tier.sw * 0.85, tier.yTop);
+            ctx.quadraticCurveTo(
+              ms.x + tier.sw * 0.95 + bOut,
+              (tier.yTop + tier.yBot) * 0.5,
+              ms.x + tier.sw * 0.78,
+              tier.yBot
+            );
+            ctx.lineTo(ms.x - tier.sw * 0.65, tier.yBot);
+            ctx.quadraticCurveTo(
+              ms.x - tier.sw * 0.3 + bOut * 0.5,
+              (tier.yTop + tier.yBot) * 0.5,
+              ms.x - tier.sw * 0.7,
+              tier.yTop
+            );
+            ctx.closePath();
+            ctx.fill();
+          }
+
+          // Fluttering pennant flag at masthead
+          if (!isReflection) {
+            const flagWave = Math.sin(time * 6.5 + m) * 5;
+            ctx.fillStyle = 'rgba(217, 155, 38, 0.88)';
+            ctx.beginPath();
+            ctx.moveTo(ms.x, -ms.h);
+            ctx.quadraticCurveTo(ms.x + 14, -ms.h + flagWave, ms.x + 28, -ms.h + 4 - flagWave * 0.5);
+            ctx.lineTo(ms.x, -ms.h + 9);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+
+        // Jib triangular sail on bowsprit
+        ctx.fillStyle = sailCol;
+        ctx.beginPath();
+        ctx.moveTo(64, -142);
+        ctx.quadraticCurveTo(132 + 12 * billow, -92, 166, -54);
+        ctx.lineTo(94, -36);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Warm rim highlight along hull gunwale
+      ctx.strokeStyle = hullRim;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(-110, -18);
+      ctx.lineTo(116, -18);
+      ctx.stroke();
+    }
+
+    ctx.save();
+    // 1. Background ocean swell behind ship
+    drawWaveBand(waterY - 12 * scale, 7 * scale, 0.0065, 1.15, waterRgb, 0.52);
+    drawWaveBand(waterY + 2 * scale, 9 * scale, 0.0085, 1.55, [waterRgb[0] + 6, waterRgb[1] + 10, waterRgb[2] + 16], 0.64);
+
+    // 2. Soft water reflection beneath waterline
+    ctx.save();
+    ctx.translate(shipX, waterY + 20 * scale - bobY * 0.45);
+    ctx.scale(dir * scale, -scale * 0.48);
+    ctx.rotate(-pitch * 0.6);
+    drawShipBody(true);
+    ctx.restore();
+
+    // 3. Trailing frothy white wake behind ship stern
+    ctx.save();
+    for (let k = 0; k < 14; k++) {
+      const frac = k / 14;
+      const wx = shipX - dir * (95 * scale + frac * 240 * scale);
+      const wy = waterY + 12 * scale + Math.sin(time * 3.2 + k * 0.8) * 4 * scale;
+      const rw = (16 + frac * 34) * scale;
+      const rh = (2.6 + frac * 3.4) * scale;
+      ctx.fillStyle = `rgba(232, 244, 255, ${((1 - frac) * 0.34 * opacity).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(wx, wy, rw, rh, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 4. Main ship silhouette
+    ctx.save();
+    ctx.translate(shipX, waterY + bobY);
+    ctx.scale(dir * scale, scale);
+    ctx.rotate(pitch);
+    drawShipBody(false);
+    ctx.restore();
+
+    // 5. Foreground lapping wave layer overlapping bottom of hull
+    drawWaveBand(waterY + 14 * scale, 10 * scale, 0.011, 2.05, [Math.max(4, waterRgb[0] - 4), Math.max(10, waterRgb[1] - 4), Math.max(16, waterRgb[2] - 2)], 0.78);
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. drawAircraftRoute(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawAircraftRoute(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const style = String(opts.style || 'propeller').trim().toLowerCase();
+    const baseY = resolveCoord(opts.y, h, 0.32);
+    const dir = resolveDirection(opts.direction);
+    const scale = clamp(Number(opts.scale ?? 1.0), 0.35, 3.0);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.5);
+    const seed = Number(opts.seed ?? 404);
+    const planeRgb = parseColorRgb(opts.color, [24, 30, 42]);
+    const trailColor = opts.trailColor || 'rgba(246, 203, 110, 0.92)';
+    const contrailColor = opts.contrailColor || 'rgba(235, 244, 255, 0.52)';
+    const opacity = clamp01(Number(opts.opacity ?? 0.94));
+    const curveAmp = Number(opts.curveAmp ?? h * 0.12);
+    const duration = Math.max(1.5, Number(opts.duration ?? 6.5));
+    const showClouds = opts.clouds !== false;
+    const time = Number(t) || 0;
+
+    // Flight progress cycles cleanly over duration / speed
+    const progress = clamp01(posMod((time * speed) / duration, 1.08));
+    const xStart = dir === 1 ? w * 0.06 : w * 0.94;
+    const xEnd = dir === 1 ? w * 0.94 : w * 0.06;
+
+    function pointAt(u) {
+      const x = lerp(xStart, xEnd, u);
+      const y =
+        baseY -
+        Math.sin(u * Math.PI) * curveAmp +
+        Math.sin(u * Math.PI * 2) * (curveAmp * 0.22);
+      return { x, y };
+    }
+
+    ctx.save();
+    // 1. Optional atmospheric cloud puffs for altitude depth
+    if (showClouds) {
+      const rng = createRng(seed);
+      for (let c = 0; c < 6; c++) {
+        const cx0 = rng() * (w + 400) - 200;
+        const cy = baseY + (rng() - 0.5) * h * 0.34;
+        const cr = (70 + rng() * 95) * scale;
+        const cx = posMod(cx0 - dir * time * (16 + rng() * 14) * speed + 200, w + 400) - 200;
+        const cg = ctx.createRadialGradient(cx, cy, cr * 0.12, cx, cy, cr);
+        cg.addColorStop(0, `rgba(235, 242, 252, ${(0.16 * opacity).toFixed(3)})`);
+        cg.addColorStop(0.55, `rgba(210, 224, 240, ${(0.07 * opacity).toFixed(3)})`);
+        cg.addColorStop(1, 'rgba(210, 224, 240, 0)');
+        ctx.fillStyle = cg;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, cr * 1.65, cr * 0.62, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 2. Dashed documentary route preview ahead + solid illuminated route behind
+    const steps = 64;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(246, 203, 110, 0.24)';
+    ctx.lineWidth = 2.2 * scale;
+    ctx.setLineDash([12 * scale, 10 * scale]);
+    ctx.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const pt = pointAt(i / steps);
+      if (i === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Origin waypoint ring
+    const p0 = pointAt(0);
+    const pulse = 0.6 + 0.4 * Math.sin(time * 3.5);
+    ctx.strokeStyle = trailColor;
+    ctx.lineWidth = 2 * scale;
+    ctx.beginPath();
+    ctx.arc(p0.x, p0.y, (7 + pulse * 4) * scale, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = trailColor;
+    ctx.beginPath();
+    ctx.arc(p0.x, p0.y, 4 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 3. Soft expanding contrail + glowing traversed dashed route line
+    const trailSteps = Math.max(2, Math.round(steps * progress));
+    if (progress > 0.005) {
+      // Expanding vapor contrail ribbon
+      for (let i = 1; i <= trailSteps; i++) {
+        const u0 = ((i - 1) / steps);
+        const u1 = Math.min(progress, i / steps);
+        if (u1 <= u0) continue;
+        const a = pointAt(u0);
+        const b = pointAt(u1);
+        const age = clamp01((progress - u1) / 0.45);
+        const cAlpha = (1 - age) * 0.55 * opacity;
+        if (cAlpha > 0.01) {
+          ctx.strokeStyle = contrailColor;
+          ctx.globalAlpha = cAlpha;
+          ctx.lineWidth = (3.5 + age * 14) * scale;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+      ctx.globalAlpha = opacity;
+
+      // Illuminated golden documentary route trace
+      ctx.strokeStyle = trailColor;
+      ctx.lineWidth = 3.0 * scale;
+      ctx.setLineDash([14 * scale, 8 * scale]);
+      ctx.beginPath();
+      for (let i = 0; i <= trailSteps; i++) {
+        const u = Math.min(progress, i / steps);
+        const pt = pointAt(u);
+        if (i === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // 4. Aircraft silhouette aligned precisely along route tangent
+    const cur = pointAt(progress);
+    const ahead = pointAt(Math.min(1, progress + 0.01));
+    const behind = pointAt(Math.max(0, progress - 0.01));
+    const angle = Math.atan2(ahead.y - behind.y, ahead.x - behind.x);
+
+    ctx.save();
+    ctx.translate(cur.x, cur.y);
+    ctx.rotate(angle);
+    ctx.scale(scale, scale);
+
+    ctx.fillStyle = rgbaStr(planeRgb, opacity);
+    if (style === 'jet') {
+      // Swept-wing jet aircraft silhouette (top-3/4 profile)
+      ctx.beginPath();
+      ctx.moveTo(42, 0); // nose cone
+      ctx.quadraticCurveTo(30, -5.5, 14, -5.2);
+      ctx.lineTo(-10, -38); // left swept wing
+      ctx.lineTo(-18, -36);
+      ctx.lineTo(-4, -5);
+      ctx.lineTo(-28, -4);
+      ctx.lineTo(-38, -16); // tailplane
+      ctx.lineTo(-43, -15);
+      ctx.lineTo(-36, 0);
+      ctx.lineTo(-43, 15);
+      ctx.lineTo(-38, 16);
+      ctx.lineTo(-28, 4);
+      ctx.lineTo(-4, 5);
+      ctx.lineTo(-18, 36); // right swept wing
+      ctx.lineTo(-10, 38);
+      ctx.lineTo(14, 5.2);
+      ctx.quadraticCurveTo(30, 5.5, 42, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      // Rim highlight along fuselage & leading wings
+      ctx.strokeStyle = 'rgba(255, 224, 152, 0.72)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(41, -0.5);
+      ctx.lineTo(14, -5);
+      ctx.lineTo(-10, -37);
+      ctx.stroke();
+    } else {
+      // Vintage propeller expedition aircraft (side/3-quarter silhouette)
+      ctx.beginPath();
+      ctx.moveTo(34, -1); // engine cowling
+      ctx.quadraticCurveTo(22, -7.5, 8, -7);
+      ctx.lineTo(3, -11); // cockpit canopy
+      ctx.lineTo(-7, -10.5);
+      ctx.lineTo(-11, -5.5);
+      ctx.lineTo(-34, -4);
+      ctx.lineTo(-40, -17); // tail fin
+      ctx.lineTo(-45, -16);
+      ctx.lineTo(-42, 2);
+      ctx.lineTo(-36, 4);
+      ctx.lineTo(-8, 6);
+      ctx.quadraticCurveTo(18, 8, 34, 4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Main wing (angled perspective)
+      ctx.beginPath();
+      ctx.moveTo(12, -2);
+      ctx.lineTo(-6, -28);
+      ctx.lineTo(-13, -26);
+      ctx.lineTo(-2, 2);
+      ctx.lineTo(-11, 24);
+      ctx.lineTo(-4, 26);
+      ctx.lineTo(12, 3);
+      ctx.closePath();
+      ctx.fill();
+
+      // Spinning propeller blur disc at nose
+      const propR = 13 + Math.sin(time * 36) * 2.2;
+      ctx.strokeStyle = 'rgba(240, 245, 255, 0.65)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.ellipse(36, 1, 2.4, propR, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Golden fuselage rim highlight
+      ctx.strokeStyle = 'rgba(255, 224, 152, 0.68)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(33, -2);
+      ctx.quadraticCurveTo(18, -7.5, 6, -7);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. drawRunningAnimals(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawRunningAnimals(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const species = String(opts.species || 'gazelle').trim().toLowerCase();
+    const count = clamp(Math.round(Number(opts.count ?? 5)), 1, 20);
+    const baseY = resolveCoord(opts.y, h, 0.79);
+    const dir = resolveDirection(opts.direction);
+    const baseScale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 4.0);
+    const seed = Number(opts.seed ?? 505);
+    const baseRgb = parseColorRgb(opts.color, [24, 18, 13]);
+    const rimColor = opts.rimColor || 'rgba(250, 202, 122, 0.56)';
+    const dustColor = opts.dustColor || 'rgba(218, 186, 136, 0.34)';
+    const opacity = clamp01(Number(opts.opacity ?? 0.94));
+    const time = Number(t) || 0;
+
+    const rng = createRng(seed);
+    const herd = [];
+    for (let i = 0; i < count; i++) {
+      const depth = 0.56 + rng() * 0.58;
+      herd.push({
+        depth,
+        x0: w * 0.1 + (i / Math.max(1, count)) * (w * 0.72) + (rng() - 0.5) * 90,
+        yOff: (depth - 0.85) * 55,
+        phase: rng() * Math.PI * 2,
+        strideFreq: (species === 'bull' ? 5.6 : species === 'horse' ? 6.6 : 7.6) * Math.sqrt(speed) * (0.9 + rng() * 0.2),
+        speedMul: (0.78 + depth * 0.42) * (0.88 + rng() * 0.24),
+        sizeMul: 0.85 + rng() * 0.28,
+      });
+    }
+    herd.sort((a, b) => a.depth - b.depth);
+
+    const spanX = w + 460;
+    const baseRunSpeed = species === 'bull' ? 115 : species === 'horse' ? 165 : species === 'wolf' ? 155 : 175;
+
+    ctx.save();
+    for (let i = 0; i < herd.length; i++) {
+      const a = herd[i];
+      const x = posMod(a.x0 + dir * baseRunSpeed * speed * a.speedMul * time + 230, spanX) - 230;
+      const groundY = baseY + a.yOff;
+      const s = baseScale * a.depth * a.sizeMul;
+
+      const cyc = time * a.strideFreq + a.phase;
+      const boundAmp = species === 'gazelle' ? 14 : species === 'wolf' ? 9 : species === 'horse' ? 8 : 5;
+      const lift = Math.max(0, Math.sin(cyc)) * boundAmp;
+      const bodyPitch = Math.cos(cyc) * (species === 'gazelle' ? 0.12 : 0.075);
+
+      const haze = clamp01(1 - (a.depth - 0.54) * 1.45);
+      const alpha = opacity * lerp(0.98, 0.54, haze);
+      const col = rgbaStr(
+        [
+          Math.round(lerp(baseRgb[0], 62, haze * 0.45)),
+          Math.round(lerp(baseRgb[1], 48, haze * 0.45)),
+          Math.round(lerp(baseRgb[2], 36, haze * 0.45)),
+        ],
+        alpha
+      );
+      const backCol = rgbaStr([Math.max(0, baseRgb[0] - 8), Math.max(0, baseRgb[1] - 8), Math.max(0, baseRgb[2] - 8)], alpha * 0.78);
+
+      ctx.save();
+      ctx.translate(x, groundY);
+      ctx.scale(dir * s, s);
+
+      // 1. Ground shadow (shrinks slightly when leaping)
+      ctx.fillStyle = `rgba(0, 0, 0, ${(0.34 * alpha * (1 - lift / 40)).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 34 - lift * 0.35, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2. Kicked-up dust clouds behind hooves
+      for (let d = 0; d < 2; d++) {
+        const dAge = posMod((cyc / (Math.PI * 2)) + d * 0.5, 1);
+        const dx = -24 - dAge * 58;
+        const dy = -4 - dAge * 22;
+        const dr = 8 + dAge * 20;
+        const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
+        dg.addColorStop(0, dustColor);
+        dg.addColorStop(1, 'rgba(218, 186, 136, 0)');
+        ctx.save();
+        ctx.globalAlpha = (1 - dAge) * 0.75 * alpha;
+        ctx.fillStyle = dg;
+        ctx.beginPath();
+        ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.translate(0, -34 - lift);
+      ctx.rotate(bodyPitch);
+
+      function drawAnimalLeg(hipX, hipY, ph, isFront, strokeCol, lw) {
+        const swing = Math.sin(cyc + ph) * (isFront ? 0.68 : 0.72);
+        const lowerBend = isFront
+          ? Math.max(0, -Math.cos(cyc + ph)) * 0.85
+          : Math.max(0, Math.cos(cyc + ph)) * 0.72;
+        const uLen = species === 'wolf' ? 14 : 18;
+        const lLen = species === 'wolf' ? 15 : 19;
+        const kx = hipX + Math.sin(swing) * uLen;
+        const ky = hipY + Math.cos(swing) * uLen;
+        const lAng = isFront ? swing - lowerBend : swing + lowerBend * 0.7;
+        const fx = kx + Math.sin(lAng) * lLen;
+        const fy = ky + Math.cos(lAng) * lLen;
+
+        ctx.strokeStyle = strokeCol;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(hipX, hipY);
+        ctx.lineTo(kx, ky);
+        ctx.lineTo(fx, fy);
+        ctx.stroke();
+      }
+
+      const legW = species === 'bull' ? 6.2 : species === 'horse' ? 5.2 : species === 'wolf' ? 4.4 : 3.4;
+
+      // Back pair of legs
+      drawAnimalLeg(-20, 4, Math.PI * 0.25, false, backCol, legW * 0.9);
+      drawAnimalLeg(20, 3, Math.PI * 1.25, true, backCol, legW * 0.9);
+
+      // Species-specific sculpted torso, neck, head, horns & tail
+      ctx.fillStyle = col;
+      if (species === 'bull') {
+        // Massive Neolithic aurochs / bison silhouette
+        ctx.beginPath();
+        ctx.moveTo(-30, -4);
+        ctx.quadraticCurveTo(-10, -14, 14, -22); // powerful shoulder hump
+        ctx.quadraticCurveTo(32, -20, 39, -10);
+        ctx.lineTo(44, -2); // muzzle
+        ctx.lineTo(36, 8);
+        ctx.quadraticCurveTo(22, 16, 4, 12);
+        ctx.quadraticCurveTo(-18, 12, -28, 6);
+        ctx.closePath();
+        ctx.fill();
+        // Curved horns
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(35, -14);
+        ctx.quadraticCurveTo(44, -22, 39, -29);
+        ctx.stroke();
+        // Tail
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(-29, -2);
+        ctx.quadraticCurveTo(-39, 4 + Math.sin(cyc) * 4, -41, 14);
+        ctx.stroke();
+      } else if (species === 'horse') {
+        // Galloping horse silhouette with arched neck & flowing tail
+        ctx.beginPath();
+        ctx.moveTo(-28, -4);
+        ctx.quadraticCurveTo(0, -13, 22, -10);
+        ctx.quadraticCurveTo(32, -26, 39, -33); // arched neck
+        ctx.lineTo(50, -25); // muzzle
+        ctx.lineTo(45, -19);
+        ctx.quadraticCurveTo(36, -15, 28, 4);
+        ctx.quadraticCurveTo(6, 12, -24, 7);
+        ctx.closePath();
+        ctx.fill();
+        // Ears
+        ctx.beginPath();
+        ctx.moveTo(37, -33);
+        ctx.lineTo(40, -40);
+        ctx.lineTo(43, -32);
+        ctx.closePath();
+        ctx.fill();
+        // Flowing animated tail
+        const tw = Math.sin(cyc * 1.2) * 7;
+        ctx.beginPath();
+        ctx.moveTo(-27, -4);
+        ctx.quadraticCurveTo(-44, -8 + tw * 0.5, -52, 5 + tw);
+        ctx.quadraticCurveTo(-40, 6 + tw * 0.4, -27, 2);
+        ctx.closePath();
+        ctx.fill();
+      } else if (species === 'wolf') {
+        // Low loping wolf silhouette
+        ctx.beginPath();
+        ctx.moveTo(-26, -3);
+        ctx.quadraticCurveTo(-2, -10, 22, -8);
+        ctx.lineTo(35, -14); // head
+        ctx.lineTo(45, -9); // snout
+        ctx.lineTo(34, -3);
+        ctx.quadraticCurveTo(18, 7, -22, 5);
+        ctx.closePath();
+        ctx.fill();
+        // Pointed ears
+        ctx.beginPath();
+        ctx.moveTo(31, -12);
+        ctx.lineTo(34, -21);
+        ctx.lineTo(38, -12);
+        ctx.closePath();
+        ctx.fill();
+        // Bushy wolf tail
+        const tw = Math.sin(cyc) * 5;
+        ctx.beginPath();
+        ctx.moveTo(-25, -2);
+        ctx.quadraticCurveTo(-40, -5 + tw, -48, 3 + tw);
+        ctx.quadraticCurveTo(-36, 8 + tw * 0.5, -24, 3);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        // Default: 'gazelle' — Graceful leaping steppe gazelle
+        ctx.beginPath();
+        ctx.moveTo(-25, -3);
+        ctx.quadraticCurveTo(-2, -11, 20, -8);
+        ctx.quadraticCurveTo(27, -24, 33, -32); // slender neck
+        ctx.lineTo(43, -29); // delicate head
+        ctx.lineTo(38, -24);
+        ctx.quadraticCurveTo(30, -16, 25, 3);
+        ctx.quadraticCurveTo(4, 9, -22, 5);
+        ctx.closePath();
+        ctx.fill();
+        // Curved lyre horns
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(33, -31);
+        ctx.quadraticCurveTo(27, -44, 20, -47);
+        ctx.moveTo(35, -31);
+        ctx.quadraticCurveTo(30, -42, 24, -45);
+        ctx.stroke();
+        // Short flicking tail
+        ctx.beginPath();
+        ctx.moveTo(-25, -2);
+        ctx.lineTo(-32, 3 + Math.sin(cyc) * 3);
+        ctx.stroke();
+      }
+
+      // Front pair of legs
+      drawAnimalLeg(-21, 5, 0, false, col, legW);
+      drawAnimalLeg(19, 4, Math.PI, true, col, legW);
+
+      // Golden rim light along back & neck
+      ctx.strokeStyle = rimColor;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(-24, -5);
+      ctx.quadraticCurveTo(0, -12, 20, -9);
+      ctx.stroke();
+
+      ctx.restore();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. drawTorchFireAndEmbers(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawTorchFireAndEmbers(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const scale = clamp(Number(opts.scale ?? 1.0), 0.35, 3.5);
+    const wind = clamp(Number(opts.wind ?? 0.35), -2.0, 2.0);
+    const intensity = clamp(Number(opts.intensity ?? 1.0), 0.25, 2.2);
+    const emberCount = clamp(Math.round(Number(opts.emberCount ?? 44)), 8, 140);
+    const seed = Number(opts.seed ?? 606);
+    const style = String(opts.style || 'torch').trim().toLowerCase();
+    const showHolder = opts.showTorch !== false && style !== 'campfire' && style !== 'embers_only';
+    const time = Number(t) || 0;
+
+    // Support either single (x, y) or multiple torches via `positions` or `count`
+    let sources = [];
+    if (Array.isArray(opts.positions) && opts.positions.length > 0) {
+      sources = opts.positions.map((pos) => ({
+        x: resolveCoord(pos.x, w, 0.16),
+        y: resolveCoord(pos.y, h, 0.78),
+        s: scale * Number(pos.scale ?? 1.0),
+      }));
+    } else {
+      const count = clamp(Math.round(Number(opts.count ?? 1)), 1, 4);
+      const x0 = resolveCoord(opts.x, w, 0.16);
+      const y0 = resolveCoord(opts.y, h, 0.78);
+      if (count === 1) {
+        sources = [{ x: x0, y: y0, s: scale }];
+      } else {
+        for (let i = 0; i < count; i++) {
+          const frac = count === 2 ? (i === 0 ? 0.14 : 0.86) : 0.14 + (i / (count - 1)) * 0.72;
+          sources.push({ x: w * frac, y: y0, s: scale });
+        }
+      }
+    }
+
+    ctx.save();
+    for (let sIdx = 0; sIdx < sources.length; sIdx++) {
+      const src = sources[sIdx];
+      const fx = src.x;
+      const fy = src.y;
+      const sc = src.s;
+
+      // Multi-harmonic organic deterministic flicker
+      const flick =
+        1.0 +
+        0.09 * Math.sin(time * 7.3 + sIdx * 2.1) +
+        0.05 * Math.sin(time * 13.7 + sIdx * 4.3) +
+        0.03 * Math.cos(time * 21.1 + sIdx);
+
+      // 1. Warm atmospheric radial flicker glow (additive screen light)
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const glowR = 320 * sc * flick * Math.sqrt(intensity);
+      const glow = ctx.createRadialGradient(fx, fy - 32 * sc, 6 * sc, fx, fy - 24 * sc, glowR);
+      glow.addColorStop(0, `rgba(255, 206, 108, ${(0.42 * intensity).toFixed(3)})`);
+      glow.addColorStop(0.28, `rgba(255, 122, 34, ${(0.24 * intensity).toFixed(3)})`);
+      glow.addColorStop(0.62, `rgba(205, 58, 12, ${(0.09 * intensity).toFixed(3)})`);
+      glow.addColorStop(1, 'rgba(180, 40, 5, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(fx, fy - 24 * sc, glowR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // 2. Optional ancient torch brazier / handle silhouette
+      if (showHolder) {
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.scale(sc, sc);
+        ctx.fillStyle = '#19130F';
+        ctx.beginPath();
+        ctx.moveTo(-16, 0);
+        ctx.lineTo(16, 0);
+        ctx.lineTo(10, 22);
+        ctx.lineTo(6, 145);
+        ctx.lineTo(-6, 145);
+        ctx.lineTo(-10, 22);
+        ctx.closePath();
+        ctx.fill();
+        // Warm bronze rim reflection on brazier lip
+        ctx.strokeStyle = `rgba(255, 174, 72, ${(0.65 * flick).toFixed(3)})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-16, 1);
+        ctx.lineTo(16, 1);
+        ctx.stroke();
+        ctx.restore();
+      } else if (style === 'campfire') {
+        // Crossed charred campfire logs
+        ctx.save();
+        ctx.translate(fx, fy + 10 * sc);
+        ctx.scale(sc, sc);
+        ctx.fillStyle = '#18110C';
+        ctx.beginPath();
+        ctx.roundRect(-48, -6, 96, 13, 4);
+        ctx.fill();
+        ctx.rotate(-0.18);
+        ctx.fillRect(-38, -10, 76, 11);
+        ctx.restore();
+      }
+
+      // 3. Multi-layered Bezier flame tongues (skip if embers_only)
+      if (style !== 'embers_only') {
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.scale(sc, sc);
+        ctx.globalCompositeOperation = 'lighter';
+
+        const tongueCount = style === 'campfire' ? 5 : 3;
+        for (let k = 0; k < tongueCount; k++) {
+          const offsetX = (k - (tongueCount - 1) / 2) * (style === 'campfire' ? 18 : 7);
+          const hMul = 1.0 - Math.abs(k - (tongueCount - 1) / 2) * 0.16;
+          const sway1 =
+            wind * 26 +
+            Math.sin(time * (6.2 + k * 1.3) + sIdx * 3 + k) * 12;
+          const sway2 =
+            wind * 42 +
+            Math.sin(time * (9.5 + k * 1.7) + sIdx * 2 + k * 1.5) * 18;
+          const flameH = (style === 'campfire' ? 112 : 96) * hMul * flick;
+          const flameW = (style === 'campfire' ? 36 : 24) * hMul;
+
+          // Outer crimson-orange flame envelope
+          const og = ctx.createLinearGradient(offsetX, 4, offsetX + sway2, -flameH);
+          og.addColorStop(0, 'rgba(255, 92, 16, 0.88)');
+          og.addColorStop(0.55, 'rgba(255, 146, 28, 0.65)');
+          og.addColorStop(1, 'rgba(255, 62, 10, 0)');
+          ctx.fillStyle = og;
+          ctx.beginPath();
+          ctx.moveTo(offsetX - flameW, 2);
+          ctx.bezierCurveTo(
+            offsetX - flameW * 1.08,
+            -flameH * 0.42,
+            offsetX + sway1 - flameW * 0.42,
+            -flameH * 0.72,
+            offsetX + sway2,
+            -flameH
+          );
+          ctx.bezierCurveTo(
+            offsetX + sway1 + flameW * 0.52,
+            -flameH * 0.68,
+            offsetX + flameW * 1.08,
+            -flameH * 0.36,
+            offsetX + flameW,
+            2
+          );
+          ctx.closePath();
+          ctx.fill();
+
+          // Inner molten gold-white core
+          const ig = ctx.createLinearGradient(offsetX, 0, offsetX + sway1 * 0.6, -flameH * 0.64);
+          ig.addColorStop(0, 'rgba(255, 252, 224, 0.94)');
+          ig.addColorStop(0.55, 'rgba(255, 212, 92, 0.78)');
+          ig.addColorStop(1, 'rgba(255, 150, 32, 0)');
+          ctx.fillStyle = ig;
+          ctx.beginPath();
+          ctx.moveTo(offsetX - flameW * 0.52, 0);
+          ctx.bezierCurveTo(
+            offsetX - flameW * 0.55,
+            -flameH * 0.28,
+            offsetX + sway1 * 0.55 - flameW * 0.2,
+            -flameH * 0.46,
+            offsetX + sway1 * 0.72,
+            -flameH * 0.65
+          );
+          ctx.bezierCurveTo(
+            offsetX + sway1 * 0.55 + flameW * 0.24,
+            -flameH * 0.45,
+            offsetX + flameW * 0.55,
+            -flameH * 0.25,
+            offsetX + flameW * 0.52,
+            0
+          );
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // 4. Wind-blown deterministic rising ember particles
+      const rng = createRng(seed + sIdx * 97);
+      const perSourceEmbers = Math.max(8, Math.round(emberCount / sources.length));
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let e = 0; e < perSourceEmbers; e++) {
+        const lifePeriod = 1.6 + rng() * 2.4;
+        const phase = rng() * lifePeriod;
+        const age = posMod(time + phase, lifePeriod) / lifePeriod; // 0..1
+        const spreadX = (rng() - 0.5) * (style === 'embers_only' ? w * 0.95 : 85 * sc);
+        const riseSpeed = (160 + rng() * 260) * sc;
+        const driftX = (wind * 135 + (rng() - 0.5) * 70) * sc;
+        const curlAmp = (12 + rng() * 28) * sc;
+        const curlFreq = 2.5 + rng() * 3.5;
+
+        const ex =
+          (style === 'embers_only' ? w * 0.5 : fx) +
+          spreadX +
+          driftX * age +
+          Math.sin(age * curlFreq * Math.PI + e) * curlAmp;
+        const ey = fy - 12 * sc - riseSpeed * age;
+        const er = (1.3 + rng() * 2.8) * sc * (1 - age * 0.55);
+        const twinkle = 0.55 + 0.45 * Math.sin(time * (8 + rng() * 7) + e);
+        const ea = Math.sin(age * Math.PI) * twinkle * 0.92 * intensity;
+        if (ea <= 0.02) continue;
+
+        const warmGold = rng() > 0.42;
+        const eg = ctx.createRadialGradient(ex, ey, 0, ex, ey, er * 3.4);
+        eg.addColorStop(0, `rgba(${warmGold ? '255, 232, 146' : '255, 142, 48'}, ${clamp01(ea).toFixed(3)})`);
+        eg.addColorStop(0.45, `rgba(255, 98, 22, ${clamp01(ea * 0.48).toFixed(3)})`);
+        eg.addColorStop(1, 'rgba(255, 64, 10, 0)');
+        ctx.fillStyle = eg;
+        ctx.beginPath();
+        ctx.arc(ex, ey, er * 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. drawMonumentRise(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawMonumentRise(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const style = String(opts.style || 'pillars').trim().toLowerCase();
+    const baseX = resolveCoord(opts.x, w, 0.5);
+    const baseY = resolveCoord(opts.y, h, 0.88);
+    const scale = clamp(Number(opts.scale ?? 1.0), 0.35, 2.5);
+    const startTime = Number(opts.startTime ?? 0.0);
+    const duration = Math.max(0.8, Number(opts.duration ?? 3.6));
+    const seed = Number(opts.seed ?? 707);
+    const stoneRgb = parseColorRgb(opts.color, [27, 22, 18]);
+    const rimColor = opts.rimColor || 'rgba(248, 206, 118, 0.78)';
+    const dustRgb = parseColorRgb(opts.dustColor, [218, 184, 132]);
+    const opacity = clamp01(Number(opts.opacity ?? 0.95));
+    const time = Number(t) || 0;
+
+    const rawProg = clamp01((time - startTime) / duration);
+    const overallRise = easeOutCubic(rawProg);
+    const isRising = rawProg > 0.01 && rawProg < 0.99;
+
+    ctx.save();
+    // Clip strictly above the ground baseline so monuments emerge from the earth
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, w, baseY + 6);
+    ctx.clip();
+
+    ctx.translate(baseX, baseY);
+    ctx.scale(scale, scale);
+
+    if (style === 'pyramid') {
+      const specs = [
+        { cx: -275, bw: 230, ph: 170, delay: 0.14 },
+        { cx: 260, bw: 200, ph: 145, delay: 0.22 },
+        { cx: 0, bw: 440, ph: 305, delay: 0.0 },
+      ];
+      for (let i = 0; i < specs.length; i++) {
+        const sp = specs[i];
+        const p = easeOutCubic(clamp01((rawProg - sp.delay) / (1 - sp.delay)));
+        if (p <= 0.001) continue;
+        const drop = (1 - p) * (sp.ph + 30);
+        const topY = -sp.ph + drop;
+        const botY = drop;
+
+        // Sunlit left face
+        ctx.fillStyle = rgbaStr([stoneRgb[0] + 24, stoneRgb[1] + 18, stoneRgb[2] + 10], opacity);
+        ctx.beginPath();
+        ctx.moveTo(sp.cx, topY);
+        ctx.lineTo(sp.cx - sp.bw * 0.52, botY);
+        ctx.lineTo(sp.cx + sp.bw * 0.08, botY);
+        ctx.closePath();
+        ctx.fill();
+
+        // Shadowed right face
+        ctx.fillStyle = rgbaStr(stoneRgb, opacity);
+        ctx.beginPath();
+        ctx.moveTo(sp.cx, topY);
+        ctx.lineTo(sp.cx + sp.bw * 0.08, botY);
+        ctx.lineTo(sp.cx + sp.bw * 0.52, botY);
+        ctx.closePath();
+        ctx.fill();
+
+        // Golden sunlit rim edge
+        ctx.strokeStyle = rimColor;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(sp.cx - sp.bw * 0.52, botY);
+        ctx.lineTo(sp.cx, topY);
+        ctx.lineTo(sp.cx + sp.bw * 0.08, botY);
+        ctx.stroke();
+      }
+    } else if (style === 'ziggurat') {
+      const tiers = [
+        { tw: 520, th: 86, yBot: 0, delay: 0.0 },
+        { tw: 380, th: 78, yBot: -84, delay: 0.16 },
+        { tw: 250, th: 70, yBot: -160, delay: 0.32 },
+        { tw: 132, th: 64, yBot: -228, delay: 0.48 },
+      ];
+      for (let i = 0; i < tiers.length; i++) {
+        const tr = tiers[i];
+        const p = easeOutCubic(clamp01((rawProg - tr.delay) / (1 - tr.delay)));
+        if (p <= 0.001) continue;
+        const drop = (1 - p) * 140;
+        const topY = tr.yBot - tr.th + drop;
+        const botY = tr.yBot + drop;
+
+        ctx.fillStyle = rgbaStr([stoneRgb[0] + i * 5, stoneRgb[1] + i * 4, stoneRgb[2] + i * 3], opacity);
+        ctx.beginPath();
+        ctx.moveTo(-tr.tw * 0.5, botY);
+        ctx.lineTo(-tr.tw * 0.45, topY);
+        ctx.lineTo(tr.tw * 0.45, topY);
+        ctx.lineTo(tr.tw * 0.5, botY);
+        ctx.closePath();
+        ctx.fill();
+
+        // Recessed Mesopotamian wall buttresses
+        ctx.fillStyle = rgbaStr([Math.max(0, stoneRgb[0] - 10), Math.max(0, stoneRgb[1] - 8), Math.max(0, stoneRgb[2] - 6)], opacity * 0.72);
+        const slots = Math.max(3, Math.floor(tr.tw / 52));
+        for (let k = 0; k < slots; k++) {
+          const sx = -tr.tw * 0.38 + (k / Math.max(1, slots - 1)) * (tr.tw * 0.76);
+          ctx.fillRect(sx - 5, topY + 10, 10, tr.th - 16);
+        }
+
+        // Golden terrace rim highlight
+        ctx.strokeStyle = rimColor;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(-tr.tw * 0.45, topY);
+        ctx.lineTo(tr.tw * 0.45, topY);
+        ctx.stroke();
+      }
+      // Central grand stairway
+      if (overallRise > 0.2) {
+        const stP = easeOutCubic(clamp01((rawProg - 0.12) / 0.7));
+        const stH = 225 * stP;
+        ctx.fillStyle = rgbaStr([stoneRgb[0] + 18, stoneRgb[1] + 14, stoneRgb[2] + 9], opacity * 0.95);
+        ctx.beginPath();
+        ctx.moveTo(-42, 4);
+        ctx.lineTo(-24, -stH);
+        ctx.lineTo(24, -stH);
+        ctx.lineTo(42, 4);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (style === 'city') {
+      const rng = createRng(seed);
+      const buildings = [];
+      for (let i = 0; i < 15; i++) {
+        const bx = -420 + i * 60 + (rng() - 0.5) * 16;
+        const bw = 42 + rng() * 44;
+        const bh = 85 + rng() * 195;
+        const kind = i % 4 === 0 ? 'dome' : i % 5 === 2 ? 'spire' : 'block';
+        buildings.push({ bx, bw, bh, kind, delay: rng() * 0.38 });
+      }
+      for (let i = 0; i < buildings.length; i++) {
+        const b = buildings[i];
+        const p = easeOutCubic(clamp01((rawProg - b.delay) / (1 - b.delay)));
+        if (p <= 0.001) continue;
+        const drop = (1 - p) * (b.bh + 35);
+        const topY = -b.bh + drop;
+        const botY = drop;
+        ctx.fillStyle = rgbaStr([stoneRgb[0] + (i % 3) * 6, stoneRgb[1] + (i % 3) * 5, stoneRgb[2] + (i % 3) * 4], opacity);
+        ctx.fillRect(b.bx - b.bw * 0.5, topY, b.bw, botY - topY);
+        if (b.kind === 'dome') {
+          ctx.beginPath();
+          ctx.arc(b.bx, topY, b.bw * 0.44, Math.PI, 0);
+          ctx.fill();
+        } else if (b.kind === 'spire') {
+          ctx.beginPath();
+          ctx.moveTo(b.bx - b.bw * 0.28, topY);
+          ctx.lineTo(b.bx, topY - 62);
+          ctx.lineTo(b.bx + b.bw * 0.28, topY);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.strokeStyle = rimColor;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(b.bx - b.bw * 0.5, botY);
+        ctx.lineTo(b.bx - b.bw * 0.5, topY);
+        ctx.lineTo(b.bx + b.bw * 0.5, topY);
+        ctx.stroke();
+      }
+    } else {
+      // Default: 'pillars' — Monumental Göbeklitepe-inspired T-Shaped Megaliths
+      const pillars = [
+        { x: -310, stemW: 36, capW: 86, h: 195, delay: 0.24 },
+        { x: -165, stemW: 44, capW: 108, h: 255, delay: 0.12 },
+        { x: 0, stemW: 56, capW: 136, h: 325, delay: 0.0 },
+        { x: 165, stemW: 44, capW: 108, h: 245, delay: 0.16 },
+        { x: 310, stemW: 36, capW: 86, h: 185, delay: 0.28 },
+      ];
+      for (let i = 0; i < pillars.length; i++) {
+        const pl = pillars[i];
+        const p = easeOutCubic(clamp01((rawProg - pl.delay) / (1 - pl.delay)));
+        if (p <= 0.001) continue;
+        const drop = (1 - p) * (pl.h + 40);
+        const capH = pl.h * 0.24;
+        const topY = -pl.h + drop;
+        const neckY = topY + capH;
+        const botY = drop;
+
+        // T-Pillar carved monolith silhouette
+        ctx.fillStyle = rgbaStr([stoneRgb[0] + (i === 2 ? 12 : 4), stoneRgb[1] + (i === 2 ? 10 : 3), stoneRgb[2] + (i === 2 ? 6 : 2)], opacity);
+        ctx.beginPath();
+        ctx.moveTo(pl.x - pl.capW * 0.5, topY + 6);
+        ctx.quadraticCurveTo(pl.x - pl.capW * 0.5, topY, pl.x - pl.capW * 0.44, topY);
+        ctx.lineTo(pl.x + pl.capW * 0.44, topY);
+        ctx.quadraticCurveTo(pl.x + pl.capW * 0.5, topY, pl.x + pl.capW * 0.5, topY + 6);
+        ctx.lineTo(pl.x + pl.capW * 0.47, neckY);
+        ctx.lineTo(pl.x + pl.stemW * 0.5, neckY + 4);
+        ctx.lineTo(pl.x + pl.stemW * 0.56, botY);
+        ctx.lineTo(pl.x - pl.stemW * 0.56, botY);
+        ctx.lineTo(pl.x - pl.stemW * 0.5, neckY + 4);
+        ctx.lineTo(pl.x - pl.capW * 0.47, neckY);
+        ctx.closePath();
+        ctx.fill();
+
+        // Subtle carved relief bands on shaft
+        ctx.strokeStyle = 'rgba(248, 206, 118, 0.22)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(pl.x - pl.stemW * 0.34, neckY + 34);
+        ctx.lineTo(pl.x + pl.stemW * 0.34, neckY + 34);
+        ctx.moveTo(pl.x - pl.stemW * 0.34, neckY + 46);
+        ctx.lineTo(pl.x + pl.stemW * 0.34, neckY + 46);
+        ctx.stroke();
+
+        // Golden rim light along top and sunlit left edge
+        ctx.strokeStyle = rimColor;
+        ctx.lineWidth = i === 2 ? 2.6 : 1.8;
+        ctx.beginPath();
+        ctx.moveTo(pl.x - pl.stemW * 0.56, botY);
+        ctx.lineTo(pl.x - pl.stemW * 0.5, neckY + 4);
+        ctx.lineTo(pl.x - pl.capW * 0.47, neckY);
+        ctx.lineTo(pl.x - pl.capW * 0.5, topY + 6);
+        ctx.lineTo(pl.x + pl.capW * 0.44, topY);
+        ctx.stroke();
+      }
+    }
+    ctx.restore(); // end baseline clip
+
+    // Ground-level billowing dust clouds + golden rise glow
+    const rng = createRng(seed + 19);
+    const dustEnvelope = isRising ? Math.sin(rawProg * Math.PI) * 0.9 + 0.32 : 0.25;
+    for (let d = 0; d < 18; d++) {
+      const dx = baseX + (rng() - 0.5) * 860 * scale + Math.sin(time * 0.9 + d) * 28;
+      const dy = baseY - (rng() * 38 + (isRising ? rawProg * 24 : 10)) * scale;
+      const dr = (55 + rng() * 90) * scale;
+      const da = (0.14 + rng() * 0.18) * dustEnvelope * opacity;
+      const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
+      dg.addColorStop(0, rgbaStr(dustRgb, da));
+      dg.addColorStop(1, rgbaStr(dustRgb, 0));
+      ctx.fillStyle = dg;
+      ctx.beginPath();
+      ctx.ellipse(dx, dy, dr * 1.4, dr * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. drawAtmosphereLayer(ctx, t, opts)
+  // ---------------------------------------------------------------------------
+  function drawAtmosphereLayer(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const mode = String(opts.mode || opts.style || opts.atmosphere || 'god_rays').trim().toLowerCase();
+    const intensity = clamp(Number(opts.intensity ?? opts.opacity ?? 0.85), 0.1, 2.0);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.1, 4.0);
+    const seed = Number(opts.seed ?? 808);
+    const time = Number(t) || 0;
+
+    ctx.save();
+    if (mode === 'clouds') {
+      const rng = createRng(seed);
+      const count = clamp(Math.round(Number(opts.count ?? 9)), 3, 20);
+      const dir = resolveDirection(opts.direction);
+      const tintRgb = parseColorRgb(opts.color, [238, 232, 222]);
+      for (let i = 0; i < count; i++) {
+        const cx0 = rng() * (w + 640) - 320;
+        const cy = h * (0.06 + rng() * 0.34);
+        const rx = 180 + rng() * 240;
+        const ry = 55 + rng() * 70;
+        const spd = (14 + rng() * 24) * speed * dir;
+        const cx = posMod(cx0 + spd * time + 320, w + 640) - 320;
+        const a = (0.07 + rng() * 0.11) * intensity;
+
+        // Multi-lobe volumetric cloud puff
+        for (let lobe = -1; lobe <= 1; lobe++) {
+          const lx = cx + lobe * rx * 0.42;
+          const ly = cy + Math.abs(lobe) * ry * 0.22;
+          const lrx = rx * (lobe === 0 ? 1.0 : 0.72);
+          const lry = ry * (lobe === 0 ? 1.0 : 0.78);
+          const g = ctx.createRadialGradient(lx, ly - lry * 0.15, lrx * 0.08, lx, ly, lrx);
+          g.addColorStop(0, rgbaStr(tintRgb, a));
+          g.addColorStop(0.55, rgbaStr(tintRgb, a * 0.42));
+          g.addColorStop(1, rgbaStr(tintRgb, 0));
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.scale(1, lry / lrx);
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(0, 0, lrx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (mode === 'mist' || mode === 'fog') {
+      const rng = createRng(seed + 31);
+      const mistRgb = parseColorRgb(opts.color, [198, 218, 232]);
+      const baseY = resolveCoord(opts.y, h, 0.74);
+      const bands = clamp(Math.round(Number(opts.count ?? 14)), 4, 28);
+      for (let i = 0; i < bands; i++) {
+        const x0 = rng() * (w + 700);
+        const y = baseY + (rng() - 0.5) * h * 0.42;
+        const rx = 240 + rng() * 420;
+        const ry = 42 + rng() * 82;
+        const spd = (i % 2 === 0 ? 1 : -1) * (16 + rng() * 28) * speed;
+        const cx = posMod(x0 + spd * time, w + 700) - 350;
+        const cy = y + Math.sin(time * 0.5 + i) * 16;
+        const a = (0.045 + rng() * 0.075) * intensity;
+        const g = ctx.createRadialGradient(cx, cy, 8, cx, cy, rx);
+        g.addColorStop(0, rgbaStr(mistRgb, a));
+        g.addColorStop(0.55, rgbaStr(mistRgb, a * 0.4));
+        g.addColorStop(1, rgbaStr(mistRgb, 0));
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(1, ry / rx);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (mode === 'water_shimmer') {
+      const rng = createRng(seed + 53);
+      const waterTop = resolveCoord(opts.y, h, 0.68);
+      const shimmerRgb = parseColorRgb(opts.color, [255, 228, 166]);
+      const count = clamp(Math.round(Number(opts.count ?? 72)), 16, 160);
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < count; i++) {
+        const depth = rng(); // 0 near horizon, 1 foreground
+        const y = lerp(waterTop, h * 0.98, depth * depth);
+        const x0 = rng() * w;
+        const x = posMod(x0 + Math.sin(time * (1.2 + depth) * speed + i) * (24 + depth * 36), w);
+        const len = lerp(22, 130, depth) * (0.7 + 0.3 * Math.sin(time * 2.8 + i));
+        const thick = lerp(1.2, 4.0, depth);
+        const glisten = Math.max(0, Math.sin(time * (2.6 + rng() * 3.4) * speed + i * 1.7));
+        const a = glisten * glisten * lerp(0.14, 0.36, depth) * intensity;
+        if (a <= 0.01) continue;
+        const g = ctx.createLinearGradient(x - len * 0.5, y, x + len * 0.5, y);
+        g.addColorStop(0, rgbaStr(shimmerRgb, 0));
+        g.addColorStop(0.5, rgbaStr(shimmerRgb, a));
+        g.addColorStop(1, rgbaStr(shimmerRgb, 0));
+        ctx.fillStyle = g;
+        ctx.fillRect(x - len * 0.5, y - thick * 0.5, len, thick);
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (mode === 'starfall' || mode === 'stars') {
+      const rng = createRng(seed + 77);
+      const starCount = clamp(Math.round(Number(opts.count ?? 140)), 24, 280);
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < starCount; i++) {
+        const sx = posMod(rng() * w - time * 4 * speed, w);
+        const sy = rng() * h * 0.68;
+        const sr = 0.7 + rng() * 2.1;
+        const tw = 0.4 + 0.6 * Math.sin(time * (1.2 + rng() * 2.6) * speed + rng() * 6.28);
+        const warm = rng() > 0.62;
+        ctx.fillStyle = `rgba(${warm ? '255, 236, 194' : '206, 228, 255'}, ${(tw * 0.82 * intensity).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Deterministic periodic shooting stars (2 staggered tracks)
+      for (let m = 0; m < 2; m++) {
+        const period = 3.2 + m * 1.9;
+        const local = posMod(time * speed + m * 1.65, period);
+        const streakDur = 0.75;
+        if (local < streakDur) {
+          const mp = local / streakDur;
+          const sx = w * (0.78 - m * 0.22) - mp * 480;
+          const sy = h * (0.10 + m * 0.08) + mp * 195;
+          const fade = Math.sin(mp * Math.PI);
+          const mg = ctx.createLinearGradient(sx, sy, sx + 150, sy - 60);
+          mg.addColorStop(0, `rgba(255, 250, 230, ${(fade * 0.92 * intensity).toFixed(3)})`);
+          mg.addColorStop(1, 'rgba(255, 250, 230, 0)');
+          ctx.strokeStyle = mg;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(sx + 150, sy - 60);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Default: 'god_rays' / 'dust_rays' — Sweeping volumetric sunbeams + golden dust motes
+    const rayRgb = parseColorRgb(opts.color, [252, 212, 126]);
+    ctx.globalCompositeOperation = 'screen';
+    const rayCount = clamp(Math.round(Number(opts.rayCount ?? 5)), 2, 9);
+    for (let i = 0; i < rayCount; i++) {
+      const sway = Math.sin(time * 0.45 * speed + i * 1.25) * 46;
+      const topX = w * (0.16 + (i / Math.max(1, rayCount - 1)) * 0.68) + sway * 0.45;
+      const botX = topX - w * 0.14 + sway * 1.2;
+      const rayW = (95 + (i % 2) * 58) * (w / 1920);
+      const peakA = (0.068 + 0.025 * Math.sin(time * 0.85 * speed + i * 1.7)) * intensity;
+      const grad = ctx.createLinearGradient(topX, 0, botX, h);
+      grad.addColorStop(0, rgbaStr(rayRgb, peakA * 1.45));
+      grad.addColorStop(0.55, rgbaStr(rayRgb, peakA * 0.9));
+      grad.addColorStop(1, rgbaStr(rayRgb, 0));
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(topX - rayW * 0.36, 0);
+      ctx.lineTo(topX + rayW * 0.36, 0);
+      ctx.lineTo(botX + rayW, h);
+      ctx.lineTo(botX - rayW, h);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Drifting sunlit golden dust motes
+    const rng = createRng(seed + 109);
+    const moteCount = clamp(Math.round(Number(opts.moteCount ?? 64)), 12, 140);
+    for (let i = 0; i < moteCount; i++) {
+      const x0 = rng() * w;
+      const y0 = rng() * h;
+      const vx = (rng() - 0.5) * 28 * speed;
+      const vy = -(10 + rng() * 30) * speed;
+      const phase = rng() * Math.PI * 2;
+      const amp = 14 + rng() * 28;
+      const r = 1.0 + rng() * 2.8;
+      const x = posMod(x0 + vx * time + Math.sin(time * 0.75 + phase) * amp, w);
+      const y = posMod(y0 + vy * time, h);
+      const tw = 0.45 + 0.55 * Math.sin(time * 1.7 + phase);
+      const a = (0.22 + rng() * 0.48) * tw * 0.75 * intensity;
+      const mg = ctx.createRadialGradient(x, y, 0, x, y, r * 3.4);
+      mg.addColorStop(0, rgbaStr(rayRgb, a));
+      mg.addColorStop(1, rgbaStr(rayRgb, 0));
+      ctx.fillStyle = mg;
+      ctx.beginPath();
+      ctx.arc(x, y, r * 3.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9. renderActorList(ctx, t, actors, width, height, duration)
+  // ---------------------------------------------------------------------------
+  const ACTOR_ALIASES = {
+    bird_flock: 'bird_flock',
+    birds: 'bird_flock',
+    vultures: 'bird_flock',
+    walking_caravan: 'walking_caravan',
+    caravan: 'walking_caravan',
+    humans: 'walking_caravan',
+    explorers: 'walking_caravan',
+    sailing_ship: 'sailing_ship',
+    ship: 'sailing_ship',
+    vessel: 'sailing_ship',
+    aircraft_route: 'aircraft_route',
+    aircraft: 'aircraft_route',
+    plane: 'aircraft_route',
+    running_animals: 'running_animals',
+    animals: 'running_animals',
+    herd: 'running_animals',
+    torch_fire: 'torch_fire',
+    torch_fire_and_embers: 'torch_fire',
+    fire: 'torch_fire',
+    campfire: 'torch_fire',
+    embers: 'torch_fire',
+    monument_rise: 'monument_rise',
+    monument: 'monument_rise',
+    architecture: 'monument_rise',
+    atmosphere: 'atmosphere',
+    atmosphere_layer: 'atmosphere',
+    god_rays: 'atmosphere',
+    clouds: 'atmosphere',
+    mist: 'atmosphere',
+    water_shimmer: 'atmosphere',
+    starfall: 'atmosphere',
+  };
+
+  function renderActorList(ctx, t, actors, width, height, duration) {
+    if (!ctx || !Array.isArray(actors) || actors.length === 0) return;
+    const w = Number(width) || (ctx.canvas && ctx.canvas.width) || 1920;
+    const h = Number(height) || (ctx.canvas && ctx.canvas.height) || 1080;
+    const dur = Number(duration) || 6.0;
+
+    for (let i = 0; i < actors.length; i++) {
+      const raw = actors[i];
+      if (!raw || typeof raw !== 'object') continue;
+      const rawType = String(raw.type || '').trim().toLowerCase();
+      const canonical = ACTOR_ALIASES[rawType];
+      if (!canonical) continue;
+
+      const opts = Object.assign({ width: w, height: h, duration: dur, seed: 100 + i * 73 }, raw);
+      if (rawType === 'campfire' && !opts.style) opts.style = 'campfire';
+      if (rawType === 'embers' && !opts.style) opts.style = 'embers_only';
+      if (rawType === 'vultures' && opts.soaring === undefined) opts.soaring = true;
+      if (
+        (rawType === 'god_rays' ||
+          rawType === 'clouds' ||
+          rawType === 'mist' ||
+          rawType === 'water_shimmer' ||
+          rawType === 'starfall') &&
+        !opts.mode
+      ) {
+        opts.mode = rawType;
+      }
+
+      ctx.save();
+      try {
+        switch (canonical) {
+          case 'bird_flock':
+            drawBirdFlock(ctx, t, opts);
+            break;
+          case 'walking_caravan':
+            drawWalkingCaravan(ctx, t, opts);
+            break;
+          case 'sailing_ship':
+            drawSailingShip(ctx, t, opts);
+            break;
+          case 'aircraft_route':
+            drawAircraftRoute(ctx, t, opts);
+            break;
+          case 'running_animals':
+            drawRunningAnimals(ctx, t, opts);
+            break;
+          case 'torch_fire':
+            drawTorchFireAndEmbers(ctx, t, opts);
+            break;
+          case 'monument_rise':
+            drawMonumentRise(ctx, t, opts);
+            break;
+          case 'atmosphere':
+            drawAtmosphereLayer(ctx, t, opts);
+            break;
+        }
+      } finally {
+        ctx.restore();
+      }
+    }
+  }
+
+  globalScope.CinemaActors = {
+    __version: '3.5',
+    ACTOR_TYPES: [
+      'bird_flock',
+      'walking_caravan',
+      'sailing_ship',
+      'aircraft_route',
+      'running_animals',
+      'torch_fire',
+      'monument_rise',
+      'atmosphere',
+    ],
+    createRng,
+    drawBirdFlock,
+    drawWalkingCaravan,
+    drawSailingShip,
+    drawAircraftRoute,
+    drawRunningAnimals,
+    drawTorchFireAndEmbers,
+    drawMonumentRise,
+    drawAtmosphereLayer,
+    renderActorList,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
