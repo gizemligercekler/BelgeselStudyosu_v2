@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -1383,53 +1384,137 @@ def _cleanup_empty_archive_dirs(file_path: Path) -> None:
         pass
 
 
-def safe_delete_item(library_path: Path, item_id: str) -> Dict[str, Any]:
+def safe_delete_item(
+    library_path: Path,
+    item_id: str,
+    *,
+    library_lock: Optional[Any] = None,
+    on_library_saved: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
+    step_logger: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
     """
-    Yalnizca tasnif edilmis (path != originalPath) tek bir dosyayi diskten ve local_library.json'dan siler.
-    Orijinal yedek klasordeki dosyaya ASLA dokunmaz. WinError 32 kilitlerine karsi 6 kez tekrar dener.
+    Yalnizca tasnif edilmis (path != originalPath) tek bir dosyayi diskten (hizli os.remove,
+    send2trash olmadan) ve local_library.json'dan siler.
+    Orijinal yedek klasordeki dosyaya ASLA dokunmaz.
+    Disk silme adimi library_lock DISINDA calisir; adim loglari ve kesin try/except/finally saglar.
     """
-    library = load_library(library_path)
-    items: List[Dict[str, Any]] = library["items"]
-    idx = next((i for i, it in enumerate(items) if isinstance(it, dict) and str(it.get("id") or "") == item_id), -1)
-    if idx < 0:
-        return {"ok": False, "error": f"Kayit bulunamadi: {item_id}", "status": 404}
+    lock_ctx = library_lock if library_lock is not None else nullcontext()
+    t0 = time.perf_counter()
+    step = "init"
+    file_label = item_id
 
-    item = items[idx]
-    if is_original_file(item):
+    def _log_step(step_name: str, detail: str = "") -> None:
+        if step_logger is None:
+            return
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+        suffix = f" ({detail})" if detail else ""
+        try:
+            step_logger(f"[UI-ADIM] safe_delete_item dosya={file_label} step={step_name} +{elapsed_ms}ms{suffix}")
+        except Exception:
+            pass
+
+    try:
+        # Adim 1 (kisa kilit): kaydi bul ve orijinal dosya guvenlik kilidini dogrula
+        step = "lookup"
+        with lock_ctx:
+            library = load_library(library_path)
+            items: List[Dict[str, Any]] = library["items"]
+            target_item = next(
+                (it for it in items if isinstance(it, dict) and str(it.get("id") or "") == item_id),
+                None,
+            )
+            if target_item is None:
+                _log_step("not_found")
+                return {"ok": False, "error": f"Kayit bulunamadi: {item_id}", "status": 404, "step": step}
+
+            curr_path = Path(str(target_item.get("path") or target_item.get("filePath") or ""))
+            file_label = str(target_item.get("filename") or curr_path.name or item_id)
+            if is_original_file(target_item):
+                _log_step("blocked_original")
+                return {
+                    "ok": False,
+                    "error": "Guvenlik kilidi: Bu dosya orijinal kaynak klasorundedir (kopya degildir). Orijinal dosyalar silinemez.",
+                    "status": 400,
+                    "filename": file_label,
+                    "step": "original_guard",
+                }
+            cached_size = int(target_item.get("sizeBytes") or target_item.get("fileSizeBytes") or 0)
+        _log_step("lookup_ok")
+
+        # Adim 2 (KILIT DISINDA): hizli os.remove + Windows kilit yeniden denemesi
+        step = "stat"
+        freed_bytes = 0
+        file_deleted = False
+        if curr_path.is_file():
+            try:
+                freed_bytes = curr_path.stat().st_size
+            except OSError:
+                freed_bytes = cached_size
+            step = "unlink"
+            _log_step("unlink_start", f"{freed_bytes} B")
+            try:
+                retry_win_file_op(lambda: os.remove(curr_path), max_retries=5, delay_sec=0.15)
+            except (PermissionError, OSError) as exc:
+                _log_step("unlink_locked", f"{type(exc).__name__}: {exc}")
+                return {
+                    "ok": False,
+                    "error": f"Dosya baska bir islem tarafindan kilitli, silinemedi ({exc}). Bir saniye sonra tekrar deneyin.",
+                    "status": 409,
+                    "filename": file_label,
+                    "step": step,
+                    "exc": exc,
+                }
+            file_deleted = True
+            _log_step("unlink_ok", f"{freed_bytes} B")
+
+            step = "cleanup_dirs"
+            _cleanup_empty_archive_dirs(curr_path)
+            _log_step("cleanup_dirs_ok")
+        else:
+            _log_step("file_already_missing")
+
+        # Adim 3 (kisa kilit): kaydi local_library.json'dan cikar ve atomik kaydet
+        step = "save_library"
+        with lock_ctx:
+            lib_save = load_library(library_path)
+            items_save: List[Dict[str, Any]] = lib_save["items"]
+            idx = next(
+                (i for i, it in enumerate(items_save) if isinstance(it, dict) and str(it.get("id") or "") == item_id),
+                -1,
+            )
+            if idx >= 0:
+                items_save.pop(idx)
+                save_library(library_path, lib_save)
+                if on_library_saved is not None:
+                    on_library_saved(lib_save)
+            elif on_library_saved is not None:
+                on_library_saved(None)
+        _log_step("save_ok")
+
+        step = "done"
+        return {
+            "ok": True,
+            "status": 200,
+            "deletedId": item_id,
+            "deletedPath": str(curr_path),
+            "filename": file_label,
+            "fileDeleted": file_deleted,
+            "freedBytes": freed_bytes,
+            "step": step,
+        }
+    except Exception as exc:
+        _log_step("error", f"at={step} {type(exc).__name__}: {exc}")
         return {
             "ok": False,
-            "error": "Guvenlik kilidi: Bu dosya orijinal kaynak klasorundedir (kopya degildir). Orijinal dosyalar silinemez.",
-            "status": 400,
+            "error": f"Silme hatasi ({step}): {exc}",
+            "status": 500,
+            "filename": file_label,
+            "step": step,
+            "exc": exc,
         }
-
-    curr_path = Path(str(item.get("path") or item.get("filePath") or ""))
-    freed_bytes = 0
-    file_deleted = False
-    if curr_path.is_file():
-        try:
-            freed_bytes = curr_path.stat().st_size
-        except OSError:
-            freed_bytes = int(item.get("sizeBytes") or item.get("fileSizeBytes") or 0)
-        try:
-            retry_win_file_op(curr_path.unlink, max_retries=5, delay_sec=0.15)
-        except (PermissionError, OSError) as exc:
-            return {
-                "ok": False,
-                "error": f"Dosya baska bir islem tarafindan kilitli, silinemedi ({exc}). Bir saniye sonra tekrar deneyin.",
-                "status": 409,
-            }
-        file_deleted = True
-        _cleanup_empty_archive_dirs(curr_path)
-
-    items.pop(idx)
-    save_library(library_path, library)
-    return {
-        "ok": True,
-        "deletedId": item_id,
-        "deletedPath": str(curr_path),
-        "fileDeleted": file_deleted,
-        "freedBytes": freed_bytes,
-    }
+    finally:
+        if step != "done":
+            _log_step("finally_exit", f"last_step={step}")
 
 
 def preview_delete_rejected(library_path: Path) -> Dict[str, Any]:

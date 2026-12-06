@@ -111,6 +111,7 @@ MIME_BY_EXT = {
 
 LIBRARY_LOCK = threading.RLock()
 TK_DIALOG_LOCK = threading.Lock()
+MAX_MEDIA_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB ust sinir: Windows dosya kilidini soket yazmadan once kapatir
 
 
 def _log_ui_op_start(route: str, detail: str) -> float:
@@ -856,6 +857,55 @@ def build_html() -> str:
     background: rgba(248,113,113,0.12);
     border-color: rgba(248,113,113,0.45);
     color: #FCA5A5;
+  }}
+
+  .toast-stack {{
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 440px;
+    pointer-events: none;
+  }}
+  .toast {{
+    pointer-events: auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    background: rgba(18, 24, 38, 0.97);
+    border: 1px solid rgba(52, 211, 153, 0.55);
+    color: #A7F3D0;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(8px);
+    animation: toastIn 0.18s ease-out;
+  }}
+  .toast.err {{
+    background: rgba(42, 16, 22, 0.97);
+    border-color: rgba(248, 113, 113, 0.75);
+    color: #FECACA;
+  }}
+  .toast-close {{
+    background: transparent;
+    border: none;
+    color: inherit;
+    opacity: 0.75;
+    cursor: pointer;
+    padding: 0 3px;
+    font-size: 14px;
+    line-height: 1;
+  }}
+  .toast-close:hover {{ opacity: 1; }}
+  @keyframes toastIn {{
+    from {{ opacity: 0; transform: translateY(8px); }}
+    to {{ opacity: 1; transform: translateY(0); }}
   }}
 
   .grid {{
@@ -1778,6 +1828,8 @@ def build_html() -> str:
   </div>
 </div>
 
+<div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
 <script>
 const CATEGORIES = {categories_json};
 const DEFAULT_COLAB_MODEL = {default_colab_model_json};
@@ -1818,9 +1870,31 @@ function releaseVideoLocks(rootEl) {{
   const videos = scope.querySelectorAll('video');
   for (const v of videos) {{
     try {{
+      const currSrc = v.getAttribute('src');
+      if (currSrc && !v.dataset.mediaSrc) {{
+        v.dataset.mediaSrc = currSrc;
+      }}
       v.pause();
       v.removeAttribute('src');
+      v.querySelectorAll('source').forEach(s => s.remove());
       v.load();
+    }} catch (_) {{}}
+  }}
+}}
+
+function restoreVideoSrc(rootEl, forcedUrl) {{
+  const scope = rootEl || document;
+  const videos = scope.querySelectorAll('video');
+  for (const v of videos) {{
+    try {{
+      const nextSrc = forcedUrl || v.dataset.mediaSrc;
+      if (nextSrc && !v.getAttribute('src')) {{
+        v.setAttribute('src', nextSrc);
+        v.dataset.mediaSrc = nextSrc;
+      }}
+      const box = v.closest('.media-box');
+      const hint = box ? box.querySelector('.video-hint') : null;
+      if (hint) hint.classList.remove('hidden');
     }} catch (_) {{}}
   }}
 }}
@@ -1831,6 +1905,9 @@ function playCardVideo(overlayEl) {{
   const v = box.querySelector('video');
   overlayEl.classList.add('hidden');
   if (v) {{
+    if (!v.getAttribute('src') && v.dataset.mediaSrc) {{
+      v.setAttribute('src', v.dataset.mediaSrc);
+    }}
     v.play().catch(() => {{}});
   }}
 }}
@@ -2025,11 +2102,38 @@ async function testColabVision() {{
   }}
 }}
 
+function showToast(msg, isErr) {{
+  const stack = document.getElementById('toastStack');
+  if (!stack) return;
+  const toast = document.createElement('div');
+  toast.className = 'toast' + (isErr ? ' err' : '');
+  const textSpan = document.createElement('span');
+  textSpan.textContent = msg;
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.title = 'Kapat';
+  closeBtn.textContent = '\u00d7';
+  const removeToast = () => {{
+    if (toast.isConnected) toast.remove();
+  }};
+  closeBtn.addEventListener('click', removeToast);
+  toast.appendChild(textSpan);
+  toast.appendChild(closeBtn);
+  stack.appendChild(toast);
+  while (stack.children.length > 4) {{
+    stack.firstElementChild.remove();
+  }}
+  setTimeout(removeToast, isErr ? 9000 : 4500);
+}}
+
 function showBanner(msg, isErr) {{
   const el = document.getElementById('topBanner');
-  if (!el) return;
-  el.textContent = msg;
-  el.className = 'banner show' + (isErr ? ' err' : '');
+  if (el) {{
+    el.textContent = msg;
+    el.className = 'banner show' + (isErr ? ' err' : '');
+  }}
+  showToast(msg, Boolean(isErr));
 }}
 
 let activeLoadAbort = null;
@@ -2459,17 +2563,22 @@ async function deleteSingleCopy(id, filename, btnEl) {{
   }}
   busyCardIds.add(id);
   const card = document.querySelector(`article[data-id="${{CSS.escape(id)}}"]`);
+  const statusEl = card ? card.querySelector('.status-msg') : null;
   const origLabel = btnEl ? btnEl.textContent : '';
   setCardButtonsDisabled(card, true);
   if (btnEl) {{
     btnEl.disabled = true;
     btnEl.textContent = 'Siliniyor...';
   }}
+  if (statusEl) {{
+    statusEl.className = 'status-msg';
+    statusEl.textContent = 'Video/dosya baglantisi kapatilip siliniyor...';
+  }}
   try {{
     if (card) {{
       releaseVideoLocks(card);
     }}
-    await sleepMs(60);
+    await sleepMs(100);
     const {{ res, data }} = await fetchJsonWithTimeout(
       '/api/items/' + encodeURIComponent(id) + '/delete',
       {{
@@ -2483,7 +2592,15 @@ async function deleteSingleCopy(id, filename, btnEl) {{
     showBanner(`Silindi: ${{filename}} (${{formatBytes(data.freedBytes)}} bosaltildi).`, false);
     applyCardMutationInPlace(id, 'delete', null, data.freedBytes || 0);
   }} catch (err) {{
-    showBanner('Silme hatasi: ' + err.message, true);
+    const errMsg = (err && err.message) ? err.message : String(err || 'Bilinmeyen silme hatasi');
+    showBanner(`Silme hatasi (${{filename}}): ${{errMsg}}`, true);
+    if (statusEl && statusEl.isConnected) {{
+      statusEl.className = 'status-msg err';
+      statusEl.textContent = 'Silme hatasi: ' + errMsg;
+    }}
+    if (card && card.isConnected) {{
+      restoreVideoSrc(card);
+    }}
   }} finally {{
     busyCardIds.delete(id);
     if (card && card.isConnected) {{
@@ -2504,7 +2621,7 @@ async function quarantineRejected() {{
   btn.disabled = true;
   try {{
     releaseVideoLocks(document);
-    await sleepMs(80);
+    await sleepMs(100);
     const {{ res, data }} = await fetchJsonWithTimeout(
       '/api/quarantine-rejected',
       {{
@@ -2583,7 +2700,7 @@ async function confirmDeleteRejected() {{
   confirmBtn.textContent = 'Siliniyor...';
   try {{
     releaseVideoLocks(document);
-    await sleepMs(80);
+    await sleepMs(100);
     const {{ res, data }} = await fetchJsonWithTimeout(
       '/api/delete-rejected',
       {{
@@ -2617,7 +2734,7 @@ async function runUndoAction() {{
   btn.disabled = true;
   try {{
     releaseVideoLocks(document);
-    await sleepMs(80);
+    await sleepMs(100);
     const {{ res, data }} = await fetchJsonWithTimeout(
       '/api/undo',
       {{
@@ -2661,6 +2778,10 @@ async function saveCard(id, renameOnDisk) {{
   }};
 
   try {{
+    if (renameOnDisk) {{
+      releaseVideoLocks(card);
+      await sleepMs(100);
+    }}
     const {{ res, data }} = await fetchJsonWithTimeout(
       '/api/items/' + encodeURIComponent(id),
       {{
@@ -2680,6 +2801,10 @@ async function saveCard(id, renameOnDisk) {{
         pathEl.textContent = data.item.path;
         pathEl.title = data.item.path;
       }}
+      if (renameOnDisk) {{
+        const freshVer = encodeURIComponent(data.item.filename || Date.now());
+        restoreVideoSrc(card, `/media/${{encodeURIComponent(id)}}?v=${{freshVer}}`);
+      }}
     }}
     statusEl.textContent = data.renamedOnDisk
       ? 'Kaydedildi ve diskte guncellendi (undo_log.json kaydedildi).'
@@ -2687,6 +2812,10 @@ async function saveCard(id, renameOnDisk) {{
   }} catch (err) {{
     statusEl.className = 'status-msg err';
     statusEl.textContent = 'Hata: ' + err.message;
+    showBanner('Kayit hatasi: ' + err.message, true);
+    if (renameOnDisk && card && card.isConnected) {{
+      restoreVideoSrc(card);
+    }}
   }} finally {{
     busyCardIds.delete(id);
     if (card && card.isConnected) {{
@@ -3149,17 +3278,20 @@ async function quarantineSelectedDuplicates() {{
 
   try {{
     releaseVideoLocks(document);
-    await sleepMs(80);
+    await sleepMs(100);
     const archiveRoot = dupScanData.inferredArchiveRoot || (document.getElementById('tDupFolder')?.value || '').trim();
-    const res = await fetch('/api/duplicates/quarantine', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify({{
-        paths: pathsToMove,
-        archiveRoot: archiveRoot,
-      }}),
-    }});
-    const data = await res.json();
+    const {{ res, data }} = await fetchJsonWithTimeout(
+      '/api/duplicates/quarantine',
+      {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          paths: pathsToMove,
+          archiveRoot: archiveRoot,
+        }}),
+      }},
+      30000
+    );
     if (!res.ok || !data.ok) throw new Error(data.error || 'Karantina islemi basarisiz.');
 
     const movedSet = new Set((data.moved || []).map(m => String(m.from || '').toLowerCase()));
@@ -3387,6 +3519,14 @@ def create_review_server(
 
             range_header = self.headers.get("Range")
             if range_header and range_header.startswith("bytes="):
+                if file_size <= 0:
+                    self.close_connection = True
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", "bytes */0")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
                 m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
                 if m:
                     s_raw, e_raw = m.group(1), m.group(2)
@@ -3407,57 +3547,51 @@ def create_review_server(
                         self.end_headers()
                         return
 
+                    # Her Range yanitini en fazla MAX_MEDIA_CHUNK_BYTES (2 MB) ile sinirla;
+                    # tarayici sonraki araligi otomatik ister. Dosyayi RAM'e okuyup taniticiyi
+                    # sokete yazmadan ONCE hemen kapat (Windows'ta dosya asla kilitli kalmaz).
+                    end = min(end, start + MAX_MEDIA_CHUNK_BYTES - 1)
                     chunk_len = end - start + 1
-                    # For small range slices (<= 4 MB), read & close OS handle immediately before network I/O
-                    if not head_only and chunk_len <= 4 * 1024 * 1024:
-                        try:
-                            with file_path.open("rb") as fh:
-                                fh.seek(start)
-                                mem_chunk = fh.read(chunk_len)
-                        except FileNotFoundError:
-                            self._send_json({"ok": False, "error": "Dosya artik diskte yok."}, status=404)
-                            return
-                        actual_len = len(mem_chunk)
+
+                    if head_only:
                         self.close_connection = True
                         self.send_response(HTTPStatus.PARTIAL_CONTENT)
                         self.send_header("Content-Type", mime)
                         self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Cache-Control", "private, max-age=3600")
-                        self.send_header("Content-Range", f"bytes {start}-{start + max(0, actual_len - 1)}/{file_size}")
-                        self.send_header("Content-Length", str(actual_len))
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                        self.send_header("Content-Length", str(chunk_len))
                         self.send_header("Connection", "close")
                         self.end_headers()
-                        self._safe_write(mem_chunk)
                         return
 
+                    try:
+                        with file_path.open("rb") as fh:
+                            fh.seek(start)
+                            mem_chunk = fh.read(chunk_len)
+                    except FileNotFoundError:
+                        self._send_json({"ok": False, "error": "Dosya artik diskte yok."}, status=404)
+                        return
+
+                    actual_len = len(mem_chunk)
+                    if actual_len <= 0:
+                        self._send_json({"ok": False, "error": "Dosya okunamadi."}, status=404)
+                        return
                     self.close_connection = True
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
                     self.send_header("Content-Type", mime)
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Cache-Control", "private, max-age=3600")
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                    self.send_header("Content-Length", str(chunk_len))
+                    self.send_header("Content-Range", f"bytes {start}-{start + actual_len - 1}/{file_size}")
+                    self.send_header("Content-Length", str(actual_len))
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    if not head_only:
-                        try:
-                            with file_path.open("rb") as fh:
-                                fh.seek(start)
-                                remaining = chunk_len
-                                while remaining > 0:
-                                    buf = fh.read(min(65536, remaining))
-                                    if not buf:
-                                        break
-                                    if not self._safe_write(buf):
-                                        break
-                                    remaining -= len(buf)
-                        except FileNotFoundError:
-                            return
+                    self._safe_write(mem_chunk)
                     return
 
-            # For images / files <= 16 MB, read into memory inside `with open(...)` so Windows file handle
-            # closes IMMEDIATELY before bytes are written to the socket (prevents WinError 32 on delete/move).
-            if not head_only and file_size <= 16 * 1024 * 1024:
+            # Range yoksa: <= 2 MB dosyalari tek seferde RAM'e okuyup dosya taniticisini
+            # sokete yazmadan ONCE hemen kapat.
+            if not head_only and file_size <= MAX_MEDIA_CHUNK_BYTES:
                 try:
                     with file_path.open("rb") as fh:
                         payload_bytes = fh.read()
@@ -3472,9 +3606,12 @@ def create_review_server(
                 self.send_header("Content-Length", str(len(payload_bytes)))
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self._safe_write(payload_bytes)
+                if payload_bytes:
+                    self._safe_write(payload_bytes)
                 return
 
+            # Buyuk dosyalarda (200 OK, Range yok): her 2 MB parca icin dosyayi ac, oku ve
+            # sokete yazmadan ONCE hemen kapat (dosya taniticisi asla soket yazarken acik kalmaz).
             self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime)
@@ -3483,21 +3620,32 @@ def create_review_server(
             self.send_header("Content-Length", str(file_size))
             self.send_header("Connection", "close")
             self.end_headers()
-            if not head_only:
-                try:
-                    with file_path.open("rb") as fh:
-                        while True:
-                            buf = fh.read(65536)
-                            if not buf:
-                                break
-                            if not self._safe_write(buf):
-                                break
-                except FileNotFoundError:
-                    return
+            if not head_only and file_size > 0:
+                offset = 0
+                while offset < file_size:
+                    to_read = min(MAX_MEDIA_CHUNK_BYTES, file_size - offset)
+                    try:
+                        with file_path.open("rb") as fh:
+                            fh.seek(offset)
+                            buf = fh.read(to_read)
+                    except FileNotFoundError:
+                        return
+                    if not buf:
+                        break
+                    if not self._safe_write(buf):
+                        break
+                    offset += len(buf)
 
         def do_HEAD(self) -> None:
             try:
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/favicon.ico":
+                    self.close_connection = True
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
                 if parsed.path.startswith("/media/"):
                     item_id = urllib.parse.unquote(parsed.path[len("/media/") :]).strip("/")
                     self._serve_media_by_id(item_id, head_only=True)
@@ -3533,6 +3681,14 @@ def create_review_server(
 
             if route in ("/", "/index.html"):
                 self._send_bytes(html_bytes, "text/html; charset=utf-8", cache_control="no-cache")
+                return
+
+            if route == "/favicon.ico":
+                self.close_connection = True
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
                 return
 
             if route == "/api/job-status":
@@ -3958,95 +4114,74 @@ def create_review_server(
 
                 with in_flight_delete_lock:
                     if item_id in in_flight_delete_ids:
+                        _log_ui_op_err("POST", route, f"id={item_id} -> silme islemi zaten devam ediyor (409)")
                         self._send_json(
                             {"ok": False, "error": "Bu dosya icin silme islemi zaten devam ediyor."},
                             status=409,
+                            already_logged=True,
                         )
                         return
                     in_flight_delete_ids.add(item_id)
 
-                t0 = time.perf_counter()
-                file_label = item_id
+                snap = _get_item_snapshot_by_id(item_id)
+                file_label = str((snap or {}).get("filename") or item_id)
+                t0 = _log_ui_op_start(route, f"dosya={file_label}")
+                result_logged = False
                 try:
-                    # Step 1 (fast lock): locate item and validate original-file safety
-                    with LIBRARY_LOCK:
-                        lib_check = load_library(lib_path)
-                        items_check: List[Dict[str, Any]] = lib_check["items"]
-                        target_item = next(
-                            (it for it in items_check if isinstance(it, dict) and str(it.get("id") or "") == item_id),
-                            None,
-                        )
-                        if target_item is None:
-                            self._send_json({"ok": False, "error": f"Kayit bulunamadi: {item_id}"}, status=404)
-                            return
-                        curr_path = Path(str(target_item.get("path") or target_item.get("filePath") or ""))
-                        file_label = str(target_item.get("filename") or curr_path.name or item_id)
-                        t0 = _log_ui_op_start(route, f"dosya={file_label}")
-                        if is_original_file(target_item):
-                            self._send_json(
-                                {
-                                    "ok": False,
-                                    "error": "Guvenlik kilidi: Bu dosya orijinal kaynak klasorundedir (kopya degildir). Orijinal dosyalar silinemez.",
-                                },
-                                status=400,
-                            )
-                            return
-                        cached_size = int(target_item.get("sizeBytes") or target_item.get("fileSizeBytes") or 0)
-
-                    # Step 2 (OUTSIDE LIBRARY_LOCK): unlink file on disk with Windows lock retries
-                    freed_bytes = 0
-                    file_deleted = False
-                    if curr_path.is_file():
-                        try:
-                            freed_bytes = curr_path.stat().st_size
-                        except OSError:
-                            freed_bytes = cached_size
-                        try:
-                            retry_win_file_op(curr_path.unlink, max_retries=5, delay_sec=0.15)
-                        except (PermissionError, OSError) as exc:
-                            _log_ui_op_err("POST", route, f"dosya={file_label} kilitli: {exc}", exc=exc)
-                            self._send_json(
-                                {
-                                    "ok": False,
-                                    "error": f"Dosya baska bir islem tarafindan kilitli, silinemedi ({exc}). Bir saniye sonra tekrar deneyin.",
-                                },
-                                status=409,
-                                already_logged=True,
-                            )
-                            return
-                        file_deleted = True
-                        _cleanup_empty_archive_dirs(curr_path)
-
-                    # Step 3 (fast lock): remove record from local_library.json and save atomically
-                    with LIBRARY_LOCK:
-                        lib_save = load_library(lib_path)
-                        items_save: List[Dict[str, Any]] = lib_save["items"]
-                        idx = next(
-                            (i for i, it in enumerate(items_save) if isinstance(it, dict) and str(it.get("id") or "") == item_id),
-                            -1,
-                        )
-                        if idx >= 0:
-                            items_save.pop(idx)
-                            save_library(lib_path, lib_save)
-                            _invalidate_lib_cache(lib_save)
-                        else:
-                            _invalidate_lib_cache()
-
-                    _log_ui_op_ok(t0, f"dosya={file_label} (silindi, {freed_bytes} B)")
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "deletedId": item_id,
-                            "deletedPath": str(curr_path),
-                            "fileDeleted": file_deleted,
-                            "freedBytes": freed_bytes,
-                        },
-                        status=200,
+                    result = safe_delete_item(
+                        lib_path,
+                        item_id,
+                        library_lock=LIBRARY_LOCK,
+                        on_library_saved=_invalidate_lib_cache,
+                        step_logger=lambda msg: print(msg, flush=True),
                     )
-                except Exception as exc:
-                    _log_ui_op_err("POST", route, f"dosya={file_label}: {exc}", exc=exc)
-                    self._send_json({"ok": False, "error": f"Silme hatasi: {exc}"}, status=500, already_logged=True)
+                    file_label = str(result.get("filename") or file_label)
+                    status_code = int(result.get("status") or (200 if result.get("ok") else 500))
+                    if result.get("ok"):
+                        freed_bytes = int(result.get("freedBytes") or 0)
+                        _log_ui_op_ok(t0, f"dosya={file_label} (silindi, {freed_bytes} B)")
+                        result_logged = True
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "deletedId": result.get("deletedId", item_id),
+                                "deletedPath": result.get("deletedPath", ""),
+                                "fileDeleted": bool(result.get("fileDeleted", False)),
+                                "freedBytes": freed_bytes,
+                            },
+                            status=200,
+                        )
+                    else:
+                        err_msg = str(result.get("error") or f"Silme hatasi (HTTP {status_code})")
+                        step_name = str(result.get("step") or "unknown")
+                        exc_obj = result.get("exc") if isinstance(result.get("exc"), BaseException) else None
+                        _log_ui_op_err("POST", route, f"dosya={file_label} [step={step_name}] -> {err_msg}", exc=exc_obj)
+                        result_logged = True
+                        self._send_json(
+                            {"ok": False, "error": err_msg},
+                            status=status_code,
+                            already_logged=True,
+                        )
+                except BaseException as exc:
+                    if not result_logged:
+                        _log_ui_op_err(
+                            "POST",
+                            route,
+                            f"dosya={file_label} [beklenmeyen]: {exc}",
+                            exc=exc if isinstance(exc, Exception) else None,
+                        )
+                        result_logged = True
+                    if isinstance(exc, Exception):
+                        if not _is_benign_socket_error(exc):
+                            try:
+                                self._send_json({"ok": False, "error": f"Silme hatasi: {exc}"}, status=500, already_logged=True)
+                            except Exception:
+                                self.close_connection = True
+                    else:
+                        raise
                 finally:
+                    if not result_logged:
+                        _log_ui_op_err("POST", route, f"dosya={file_label} -> islem tamamlanmadan sonlandi")
                     with in_flight_delete_lock:
                         in_flight_delete_ids.discard(item_id)
                 return
