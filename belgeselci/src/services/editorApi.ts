@@ -2456,16 +2456,69 @@ export async function renderProjectMotionGraphics(
     timeline?: ExportTimelinePayload;
     sceneId?: string | number;
     force?: boolean;
-  }
+  },
+  settings?: EditorSettings
 ): Promise<RenderMotionResponse> {
+  const headers = settings
+    ? buildLlmJsonHeaders(settings)
+    : { 'Content-Type': 'application/json' };
   const result = await runSingleFetch<RenderMotionResponse>(
     `/api/projects/${encodeURIComponent(projectSlug)}/render-motion`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     },
     'Animasyon render'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface GroundAnnotatedPhotoCallout {
+  x: number;
+  y: number;
+  label: string;
+  detail?: string;
+}
+
+export interface GroundAnnotatedPhotoResponse {
+  ok: boolean;
+  callouts: GroundAnnotatedPhotoCallout[];
+  guideEnabled: boolean;
+  visionGrounded: boolean;
+  modelUsed: string;
+  reason?: string;
+}
+
+export async function groundAnnotatedPhotoCalloutsApi(
+  settings: EditorSettings,
+  payload: {
+    projectSlug?: string;
+    sceneId?: string | number;
+    imagePath?: string;
+    imageDataUri?: string;
+    narration?: string;
+    matchedExcerpt?: string;
+    title?: string;
+    era?: string;
+    existingCallouts?: Array<{ label?: string; detail?: string }>;
+  }
+): Promise<GroundAnnotatedPhotoResponse> {
+  const headers = buildLlmJsonHeaders(settings);
+  const result = await runSingleFetch<GroundAnnotatedPhotoResponse>(
+    '/api/motion/ground-callouts',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...payload,
+        model: settings.alignmentModel || 'gemini-4-hydrogen',
+      }),
+    },
+    'Vision hedef noktası tespiti'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);

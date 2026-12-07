@@ -14,12 +14,13 @@
  *   - drawTorchFireAndEmbers(ctx, t, opts)
  *   - drawMonumentRise(ctx, t, opts)
  *   - drawAtmosphereLayer(ctx, t, opts)
+ *   - drawGuide(ctx, t, duration, opts)  (alias: CinemaActors.guide — documentary professor / guide)
  *   - renderActorList(ctx, t, actors, width, height, duration)
  */
 (function (globalScope) {
   'use strict';
 
-  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.5') {
+  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.6') {
     return;
   }
 
@@ -1979,7 +1980,673 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 9. renderActorList(ctx, t, actors, width, height, duration)
+  // 9. drawGuide(ctx, t, duration, opts) — Documentary Professor / Guide (v3.6)
+  // ---------------------------------------------------------------------------
+  // Elegant TED-Ed / Vox style miniature professor-archaeologist: navy tweed jacket,
+  // warm ivory skin & gold contour, silver hair & beard, small round gold glasses and a
+  // thin telescopic gold pointer. Walks between `waypoints` (target points), stands at a
+  // safe side offset that never covers the target, turns to face it and extends the
+  // pointer exactly toward the target (x, y) with a soft gold tip glow.
+  // 100% deterministic in `t` (no Math.random, no rAF).
+  const GUIDE_PALETTE = {
+    jacket: '#1F2B48',
+    jacketDeep: '#141B30',
+    jacketLight: '#2E3E63',
+    patch: '#5B4A36',
+    trousers: '#2B2F3A',
+    trousersBack: '#1C1F28',
+    shoe: '#3B2718',
+    skin: '#EFD9BC',
+    skinShade: '#D6B892',
+    hair: '#DEDAD1',
+    hairShade: '#B8B2A6',
+    shirt: '#F7F0DF',
+    tie: '#8C2E29',
+    gold: '#E6BE68',
+    goldBright: '#FCE6A6',
+    goldDeep: '#B3842E',
+    contour: 'rgba(232, 192, 108, 0.92)',
+    lens: 'rgba(214, 236, 255, 0.18)',
+    eye: '#1A1B22',
+  };
+
+  function resolveGuidePoint(val, dim) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return dim * 0.5;
+    if (n >= 0 && n <= 1) return n * dim;
+    return n;
+  }
+
+  function vFromDown(angle, len) {
+    return { x: Math.sin(angle) * len, y: Math.cos(angle) * len };
+  }
+
+  function lerpAngle(a, b, k) {
+    let d = b - a;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return a + d * k;
+  }
+
+  function guideSize(h, opts) {
+    const o = opts || {};
+    return clamp(Number(o.size) || h * 0.17, 60, h * 0.5);
+  }
+
+  /**
+   * Computes where the guide stands for a target (screen px): on the side facing the frame
+   * center (target on the right -> guide on its left and vice versa), never over the target.
+   * Returns { x, y (feet), facing, side, bbox }.
+   */
+  function guideLayout(target, rawOpts) {
+    const opts = rawOpts || {};
+    const w = Number(opts.width) || 1920;
+    const h = Number(opts.height) || 1080;
+    const size = guideSize(h, opts);
+    const tx = resolveGuidePoint(target && target.x, w);
+    const ty = resolveGuidePoint(target && target.y, h);
+    let side = tx > w * 0.5 ? -1 : 1;
+    const forced = (target && target.side) || opts.side;
+    if (forced === 'left') side = -1;
+    else if (forced === 'right') side = 1;
+    const offsetX = Number(opts.offsetX) || size * 0.62 + 64;
+    const halfW = size * 0.3;
+    const minX = halfW + 24;
+    const maxX = w - halfW - 24;
+    let gx = tx + side * offsetX;
+    if (gx < minX || gx > maxX) {
+      const alt = tx - side * offsetX;
+      if (alt >= minX && alt <= maxX) {
+        side = -side;
+        gx = alt;
+      } else {
+        gx = clamp(gx, minX, maxX);
+      }
+    }
+    const gy = clamp(ty + size * 0.56, size * 1.05 + 16, h - 22);
+    const facing = tx >= gx ? 1 : -1;
+    const bw = halfW + size * 0.08;
+    return {
+      x: gx,
+      y: gy,
+      facing,
+      side,
+      size,
+      bbox: { x: gx - bw, y: gy - size * 1.05, w: bw * 2, h: size * 1.09 },
+    };
+  }
+
+  /** Pure deterministic choreography state for the guide at time t. */
+  function computeGuideState(t, duration, rawOpts) {
+    const opts = rawOpts || {};
+    const w = Number(opts.width) || 1920;
+    const h = Number(opts.height) || 1080;
+    const dur = Math.max(0.5, Number(duration) || Number(opts.duration) || 6);
+    const time = clamp(Number(t) || 0, 0, dur);
+    const size = guideSize(h, opts);
+    const rawWps = Array.isArray(opts.waypoints) ? opts.waypoints.filter((wp) => wp && typeof wp === 'object') : [];
+    const n = rawWps.length;
+    if (n === 0) return null;
+
+    const layoutOpts = { width: w, height: h, size, offsetX: opts.offsetX };
+    const wps = [];
+    for (let i = 0; i < n; i++) {
+      const wp = rawWps[i];
+      const tx = resolveGuidePoint(wp.x, w);
+      const ty = resolveGuidePoint(wp.y, h);
+      let sf = Number(wp.startFrac);
+      let ef = Number(wp.endFrac);
+      if (!Number.isFinite(sf)) sf = 0.08 + (0.84 * i) / n;
+      if (!Number.isFinite(ef)) ef = 0.08 + (0.84 * (i + 1)) / n;
+      sf = clamp(sf, 0, 1);
+      ef = clamp(Math.max(ef, sf + 0.02), 0, 1);
+      const stand = guideLayout({ x: tx, y: ty, side: wp.side }, layoutOpts);
+      wps.push({ tx, ty, s: sf * dur, e: ef * dur, stand });
+    }
+
+    // Entry: rises in from the bottom edge, approaching the first target from behind.
+    const first = wps[0].stand;
+    const entry = {
+      x: clamp(first.x - first.facing * size * 0.9, size * 0.3, w - size * 0.3),
+      y: h + size * 0.35,
+    };
+
+    const walkSpeed = Number(opts.walkSpeed) || size * 3.2;
+    const LOWER = 0.25;
+    const segs = [];
+    let pos = entry;
+    for (let i = 0; i < n; i++) {
+      const P = wps[i].stand;
+      const dist = Math.hypot(P.x - pos.x, P.y - pos.y);
+      const slotDur = Math.max(0.4, wps[i].e - wps[i].s);
+      const maxWd = Math.min(1.15, slotDur * 0.42);
+      const wd = dist < 2 ? 0.001 : clamp(dist / walkSpeed, Math.min(0.4, maxWd), maxWd);
+      let ws;
+      if (i === 0) {
+        ws = Math.max(0, wps[0].s - wd * 0.7);
+      } else {
+        const prev = segs[i - 1];
+        const minWs = prev.we + Math.min(0.45, Math.max(0.25, (wps[i - 1].e - prev.we) * 0.45));
+        ws = Math.max(minWs, wps[i].s - wd * 0.45);
+      }
+      const we = Math.min(Math.max(ws + 0.01, dur - 0.25), ws + wd);
+      const pe = Math.min(dur, Math.max(we + 0.35, wps[i].e));
+      segs.push({ i, from: pos, to: P, dist, ws, we, pe });
+      pos = P;
+    }
+
+    let k = 0;
+    for (let i = 0; i < segs.length; i++) {
+      if (time >= segs[i].ws) k = i;
+    }
+    const sg = segs[k];
+    const wp = wps[sg.i];
+    const targetFacing = wp.tx >= sg.to.x ? 1 : -1;
+    const dxWalk = sg.to.x - sg.from.x;
+    const walkFacing = Math.abs(dxWalk) > size * 0.1 ? (dxWalk > 0 ? 1 : -1) : targetFacing;
+
+    let x;
+    let y;
+    let walkAmt = 0;
+    let travel = 0;
+    let facing = walkFacing;
+    let pointAmt = 0;
+
+    if (time < sg.ws) {
+      x = sg.from.x;
+      y = sg.from.y;
+    } else if (time < sg.we) {
+      const u0 = (time - sg.ws) / Math.max(0.001, sg.we - sg.ws);
+      const e = 0.5 - 0.5 * Math.cos(Math.PI * clamp01(u0));
+      x = lerp(sg.from.x, sg.to.x, e);
+      y = lerp(sg.from.y, sg.to.y, e);
+      travel = sg.dist * e;
+      walkAmt = clamp01(Math.sin(Math.PI * clamp01(u0)) * 1.7);
+    } else {
+      x = sg.to.x;
+      y = sg.to.y;
+      const turnK = easeInOutCubic((time - sg.we) / 0.22);
+      facing = lerp(walkFacing, targetFacing, turnK);
+      const nextWs = k + 1 < segs.length ? segs[k + 1].ws : Infinity;
+      const raise = easeOutCubic((time - sg.we - 0.14) / 0.30);
+      const lower = Number.isFinite(nextWs) ? easeInOutCubic((time - (nextWs - LOWER)) / LOWER) : 0;
+      pointAmt = clamp01(raise * (1 - lower));
+    }
+
+    // Opacity: soft fade-in during the entry walk, graceful fade-out at the end.
+    const fadeIn = smoothstep(segs[0].ws, segs[0].ws + 0.6, time);
+    const lastPe = segs[segs.length - 1].pe;
+    const fadeOutStart = Math.max(0, Math.min(dur - 0.45, Math.max(lastPe, dur - 0.9)));
+    const fadeOut = 1 - smoothstep(fadeOutStart, fadeOutStart + 0.45, time);
+    const alpha = clamp01(fadeIn * fadeOut * clamp01(Number(opts.opacity ?? 1)));
+    y += (1 - fadeOut) * size * 0.05;
+
+    return {
+      x,
+      y,
+      size,
+      facing,
+      walkAmt,
+      phase: (travel / (size * 0.7)) * Math.PI * 2,
+      pointAmt,
+      activeIndex: sg.i,
+      target: { x: wp.tx, y: wp.ty },
+      alpha,
+      time,
+    };
+  }
+
+  function drawGuideFigure(ctx, st, opts) {
+    const P = GUIDE_PALETTE;
+    const size = st.size;
+    const u = size / 100;
+    const f = st.facing;
+    const fs = (f < 0 ? -1 : 1) * Math.max(0.12, Math.abs(f));
+    const time = st.time;
+    const walkAmt = st.walkAmt;
+    const phase = st.phase;
+    const point = st.pointAmt;
+    const tipGap = Number(opts.tipGap ?? 26);
+
+    // Target in feet-local units (facing +x)
+    const fsAim = (f < 0 ? -1 : 1) * Math.max(0.3, Math.abs(f));
+    const tLocal = { x: (st.target.x - st.x) / (u * fsAim), y: (st.target.y - st.y) / u };
+
+    const swing = Math.abs(Math.sin(phase)) * 0.44 * walkAmt;
+    const hipDrop = 45 * (1 - Math.cos(swing));
+    const breathe = Math.sin(time * 2.1) * 0.35 * (1 - walkAmt);
+    const hipY = -45 + hipDrop + breathe * 0.3;
+    const lean = 0.05 * walkAmt + 0.025 * point;
+
+    ctx.save();
+    ctx.translate(st.x, st.y);
+    ctx.scale(u * fs, u);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Soft warm backlight halo (separates the figure from dark photos)
+    const halo = ctx.createRadialGradient(0, -52, 4, 0, -52, 64);
+    halo.addColorStop(0, 'rgba(255, 234, 186, 0.13)');
+    halo.addColorStop(1, 'rgba(255, 234, 186, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(0, -52, 64, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ground contact shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+    ctx.beginPath();
+    ctx.ellipse(1, 0.8, 17 - hipDrop * 0.6, 3.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    function drawLeg(shift, color) {
+      const sw = Math.sin(phase + shift) * 0.44 * walkAmt;
+      const bend = Math.max(0, Math.sin(phase + shift + Math.PI / 2)) * 0.55 * walkAmt;
+      const thigh = 22.5;
+      const shin = 22.5;
+      const kx = Math.sin(sw) * thigh;
+      const ky = hipY + Math.cos(sw) * thigh;
+      const sa = sw - bend;
+      const ax = kx + Math.sin(sa) * shin;
+      const ay = Math.min(0, ky + Math.cos(sa) * shin);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 6.2;
+      ctx.beginPath();
+      ctx.moveTo(0, hipY);
+      ctx.lineTo(kx, ky);
+      ctx.lineTo(ax, ay);
+      ctx.stroke();
+      // Polished leather shoe with a thin gold highlight
+      ctx.fillStyle = P.shoe;
+      ctx.beginPath();
+      ctx.moveTo(ax - 2.6, ay - 1.6);
+      ctx.quadraticCurveTo(ax + 6.4, ay - 2.8, ax + 7.4, ay + 0.4);
+      ctx.lineTo(ax + 7.0, ay + 1.1);
+      ctx.lineTo(ax - 2.8, ay + 1.1);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(232, 192, 108, 0.55)';
+      ctx.lineWidth = 0.5;
+      ctx.beginPath();
+      ctx.moveTo(ax - 1.4, ay - 1.7);
+      ctx.quadraticCurveTo(ax + 4.6, ay - 2.6, ax + 6.6, ay - 0.6);
+      ctx.stroke();
+    }
+
+    // Back (far) leg, then far arm, behind the torso
+    drawLeg(Math.PI, P.trousersBack);
+
+    ctx.save();
+    ctx.translate(0, hipY);
+    ctx.rotate(lean);
+
+    // Far arm: swings while walking, rests elegantly behind the back while pointing
+    {
+      const sh = { x: -3.2, y: -31 };
+      const swingA = Math.sin(phase) * 0.38 * walkAmt;
+      const upperA = lerp(swingA - 0.04, -0.42, point);
+      const foreA = lerp(upperA + 0.22, -1.65, point);
+      const el = { x: sh.x + vFromDown(upperA, 14.5).x, y: sh.y + vFromDown(upperA, 14.5).y };
+      const hd = { x: el.x + vFromDown(foreA, 12.5).x, y: el.y + vFromDown(foreA, 12.5).y };
+      ctx.strokeStyle = P.jacketDeep;
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.moveTo(sh.x, sh.y);
+      ctx.lineTo(el.x, el.y);
+      ctx.lineTo(hd.x, hd.y);
+      ctx.stroke();
+      ctx.fillStyle = P.skinShade;
+      ctx.beginPath();
+      ctx.arc(hd.x, hd.y, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Near leg (feet space)
+    drawLeg(0, P.trousers);
+
+    // Torso / upper body in hip space
+    ctx.save();
+    ctx.translate(0, hipY);
+    ctx.rotate(lean);
+    const sway = Math.sin(phase) * 0.9 * walkAmt;
+
+    // Neck
+    ctx.fillStyle = P.skinShade;
+    ctx.fillRect(1.0, -38.5, 3.6, 6);
+
+    // Tweed jacket
+    ctx.beginPath();
+    ctx.moveTo(-8.6, -34);
+    ctx.quadraticCurveTo(-11.8, -14, -11.2 - sway * 0.5, 5.2);
+    ctx.quadraticCurveTo(0, 7.8, 11.2 - sway, 4.2);
+    ctx.quadraticCurveTo(12.4, -14, 9.0, -34);
+    ctx.quadraticCurveTo(0.2, -37.6, -8.6, -34);
+    ctx.closePath();
+    const jg = ctx.createLinearGradient(-11, -34, 12, 6);
+    jg.addColorStop(0, P.jacketLight);
+    jg.addColorStop(0.55, P.jacket);
+    jg.addColorStop(1, P.jacketDeep);
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 10;
+    ctx.fillStyle = jg;
+    ctx.fill();
+    ctx.restore();
+
+    // Subtle herringbone tweed texture (clipped)
+    ctx.save();
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(214, 188, 132, 0.085)';
+    ctx.lineWidth = 0.45;
+    for (let yy = -38; yy < 10; yy += 2.6) {
+      ctx.beginPath();
+      for (let xx = -13; xx < 14; xx += 2.6) {
+        const zig = ((Math.round((xx + 13) / 2.6) % 2) === 0) ? 0 : 1.1;
+        if (xx === -13) ctx.moveTo(xx, yy + zig);
+        else ctx.lineTo(xx, yy + zig);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = P.contour;
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    // Shirt V, tie, lapels, buttons, pocket square
+    ctx.fillStyle = P.shirt;
+    ctx.beginPath();
+    ctx.moveTo(1.0, -34.6);
+    ctx.lineTo(7.6, -34.2);
+    ctx.lineTo(4.4, -21.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = P.tie;
+    ctx.beginPath();
+    ctx.moveTo(3.5, -33.4);
+    ctx.lineTo(5.3, -33.4);
+    ctx.lineTo(5.7, -25.0);
+    ctx.lineTo(4.4, -22.6);
+    ctx.lineTo(3.1, -25.0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = P.jacketDeep;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(0.6, -34.2);
+    ctx.lineTo(4.2, -19.5);
+    ctx.lineTo(8.2, -34.0);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(232, 192, 108, 0.55)';
+    ctx.lineWidth = 0.45;
+    ctx.beginPath();
+    ctx.moveTo(0.2, -33.8);
+    ctx.lineTo(3.9, -18.8);
+    ctx.stroke();
+    ctx.fillStyle = P.gold;
+    ctx.beginPath();
+    ctx.arc(4.9, -14.5, 0.8, 0, Math.PI * 2);
+    ctx.arc(5.1, -7.6, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = P.goldBright;
+    ctx.beginPath();
+    ctx.moveTo(7.6, -24.6);
+    ctx.lineTo(10.0, -24.9);
+    ctx.lineTo(8.6, -22.6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Head (slightly turned/tilted toward the target while pointing)
+    const headAim = Math.atan2(tLocal.y - (hipY - 44.5), Math.max(8, tLocal.x));
+    const headTilt = clamp(headAim * 0.22, -0.2, 0.16) * point + Math.sin(phase * 2) * 0.015 * walkAmt;
+    ctx.save();
+    ctx.translate(2.8, -44.5 + breathe * 0.2);
+    ctx.rotate(headTilt);
+
+    ctx.fillStyle = P.skin;
+    ctx.beginPath();
+    ctx.arc(0, 0, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = P.contour;
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+
+    // Ear
+    ctx.fillStyle = P.skinShade;
+    ctx.beginPath();
+    ctx.ellipse(-1.6, 0.8, 1.5, 2.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Swept-back silver hair
+    ctx.fillStyle = P.hair;
+    ctx.beginPath();
+    ctx.moveTo(-7.7, 3.4);
+    ctx.bezierCurveTo(-10.4, -6.2, -3.2, -11.6, 5.6, -7.0);
+    ctx.quadraticCurveTo(1.2, -6.6, -1.2, -3.4);
+    ctx.quadraticCurveTo(-3.6, 0.4, -4.0, 4.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = P.hairShade;
+    ctx.lineWidth = 0.4;
+    ctx.beginPath();
+    ctx.moveTo(-6.4, -1.6);
+    ctx.quadraticCurveTo(-3.6, -6.6, 2.6, -7.0);
+    ctx.stroke();
+
+    // Neat short beard & moustache
+    ctx.fillStyle = P.hair;
+    ctx.beginPath();
+    ctx.moveTo(-3.6, 2.6);
+    ctx.quadraticCurveTo(-2.0, 8.8, 4.4, 8.5);
+    ctx.quadraticCurveTo(8.7, 6.8, 8.5, 3.0);
+    ctx.quadraticCurveTo(5.6, 5.0, 2.6, 4.4);
+    ctx.quadraticCurveTo(-0.4, 3.8, -3.6, 2.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(6.4, 2.9, 2.3, 0.85, -0.08, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Nose
+    ctx.fillStyle = P.skinShade;
+    ctx.beginPath();
+    ctx.moveTo(7.6, -1.8);
+    ctx.quadraticCurveTo(10.3, 1.0, 7.9, 1.7);
+    ctx.closePath();
+    ctx.fill();
+
+    // Eyes, brows and small round gold glasses
+    ctx.fillStyle = P.eye;
+    ctx.beginPath();
+    ctx.arc(3.9, -1.1, 0.62, 0, Math.PI * 2);
+    ctx.arc(8.1, -1.2, 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = P.hairShade;
+    ctx.lineWidth = 0.6;
+    ctx.beginPath();
+    ctx.moveTo(2.0, -4.3);
+    ctx.lineTo(5.1, -4.6);
+    ctx.moveTo(7.0, -4.5);
+    ctx.lineTo(9.0, -4.1);
+    ctx.stroke();
+    ctx.fillStyle = P.lens;
+    ctx.strokeStyle = P.gold;
+    ctx.lineWidth = 0.62;
+    ctx.beginPath();
+    ctx.arc(3.7, -1.2, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(8.0, -1.3, 1.85, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(6.0, -1.5);
+    ctx.lineTo(6.2, -1.5);
+    ctx.moveTo(1.4, -1.0);
+    ctx.lineTo(-1.0, -0.2);
+    ctx.stroke();
+    ctx.restore(); // head
+
+    // Near arm + telescopic gold pointer
+    const sh = { x: 4.4, y: -31 };
+    const tHip = (() => {
+      const dx = tLocal.x;
+      const dy = tLocal.y - hipY;
+      const c = Math.cos(-lean);
+      const s = Math.sin(-lean);
+      return { x: dx * c - dy * s, y: dx * s + dy * c };
+    })();
+    const swingN = -Math.sin(phase) * 0.38 * walkAmt;
+    const restUpper = swingN + 0.12;
+    const restFore = restUpper + 0.62;
+    const aimRaw = Math.atan2(tHip.x - sh.x, tHip.y - sh.y);
+    const aim = clamp(aimRaw, 0.5, 2.6);
+    const upperA = lerp(restUpper, aim - 0.24, point);
+    const foreA = lerp(restFore, aim - 0.04, point);
+    const elbow = { x: sh.x + vFromDown(upperA, 14).x, y: sh.y + vFromDown(upperA, 14).y };
+    const hand = { x: elbow.x + vFromDown(foreA, 12.5).x, y: elbow.y + vFromDown(foreA, 12.5).y };
+
+    const restPointer = 0.92 + swingN * 0.5;
+    const toTarget = Math.atan2(tHip.x - hand.x, tHip.y - hand.y);
+    const pAng = lerpAngle(restPointer, toTarget, easeInOutCubic(point));
+    const need = Math.hypot(tHip.x - hand.x, tHip.y - hand.y) - tipGap / u;
+    const pLen = lerp(30, clamp(need, 22, 190), easeInOutCubic(point));
+    const pv = vFromDown(pAng, 1);
+    const tip = { x: hand.x + pv.x * pLen, y: hand.y + pv.y * pLen };
+
+    // Pointer shaft
+    const shaftStart = { x: hand.x + pv.x * 5.5, y: hand.y + pv.y * 5.5 };
+    const pg = ctx.createLinearGradient(shaftStart.x, shaftStart.y, tip.x, tip.y);
+    pg.addColorStop(0, P.goldDeep);
+    pg.addColorStop(0.5, P.gold);
+    pg.addColorStop(1, P.goldBright);
+    ctx.strokeStyle = 'rgba(20, 14, 8, 0.45)';
+    ctx.lineWidth = 1.9;
+    ctx.beginPath();
+    ctx.moveTo(shaftStart.x, shaftStart.y + 0.4);
+    ctx.lineTo(tip.x, tip.y + 0.4);
+    ctx.stroke();
+    ctx.strokeStyle = pg;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(shaftStart.x, shaftStart.y);
+    ctx.lineTo(tip.x, tip.y);
+    ctx.stroke();
+    // Ebony handle + gold ferrule
+    ctx.strokeStyle = '#17110C';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(hand.x - pv.x * 3, hand.y - pv.y * 3);
+    ctx.lineTo(shaftStart.x, shaftStart.y);
+    ctx.stroke();
+    ctx.fillStyle = P.gold;
+    ctx.beginPath();
+    ctx.arc(shaftStart.x, shaftStart.y, 1.05, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tip glow
+    if (point > 0.02) {
+      const pulse = 0.65 + 0.35 * Math.sin(time * 5.2);
+      const gr = 5 + 2.4 * pulse;
+      const tg = ctx.createRadialGradient(tip.x, tip.y, 0, tip.x, tip.y, gr);
+      tg.addColorStop(0, `rgba(255, 240, 196, ${(0.85 * point).toFixed(3)})`);
+      tg.addColorStop(0.4, `rgba(246, 204, 102, ${(0.42 * point * pulse).toFixed(3)})`);
+      tg.addColorStop(1, 'rgba(246, 204, 102, 0)');
+      ctx.fillStyle = tg;
+      ctx.beginPath();
+      ctx.arc(tip.x, tip.y, gr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = P.shirt;
+    ctx.beginPath();
+    ctx.arc(tip.x, tip.y, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Near arm (gold-contoured tweed sleeve, ivory cuff, hand gripping the pointer)
+    ctx.strokeStyle = 'rgba(232, 192, 108, 0.6)';
+    ctx.lineWidth = 6.5;
+    ctx.beginPath();
+    ctx.moveTo(sh.x, sh.y);
+    ctx.lineTo(elbow.x, elbow.y);
+    ctx.lineTo(hand.x, hand.y);
+    ctx.stroke();
+    ctx.strokeStyle = P.jacket;
+    ctx.lineWidth = 5.3;
+    ctx.stroke();
+    // Suede elbow patch
+    ctx.fillStyle = P.patch;
+    ctx.beginPath();
+    ctx.ellipse(elbow.x, elbow.y, 1.9, 1.3, upperA, 0, Math.PI * 2);
+    ctx.fill();
+    const cuff = { x: lerp(elbow.x, hand.x, 0.82), y: lerp(elbow.y, hand.y, 0.82) };
+    ctx.strokeStyle = P.shirt;
+    ctx.lineWidth = 4.6;
+    ctx.beginPath();
+    ctx.moveTo(cuff.x, cuff.y);
+    ctx.lineTo(lerp(elbow.x, hand.x, 0.9), lerp(elbow.y, hand.y, 0.9));
+    ctx.stroke();
+    ctx.fillStyle = P.skin;
+    ctx.beginPath();
+    ctx.arc(hand.x, hand.y, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = P.contour;
+    ctx.lineWidth = 0.45;
+    ctx.stroke();
+
+    ctx.restore(); // hip space
+    ctx.restore(); // root
+
+    // Tip in world space (for callers)
+    const c = Math.cos(lean);
+    const s = Math.sin(lean);
+    const tipFeetX = tip.x * c - tip.y * s;
+    const tipFeetY = tip.x * s + tip.y * c + hipY;
+    return { x: st.x + tipFeetX * u * fs, y: st.y + tipFeetY * u };
+  }
+
+  /**
+   * drawGuide(ctx, t, duration, opts)
+   *   opts.waypoints: [{ x, y, startFrac, endFrac, side? }] (px or 0..1 normalized)
+   *   opts.size (figure height px, default 17% of frame height), opts.opacity, opts.tipGap,
+   *   opts.walkSpeed, opts.offsetX, opts.width / opts.height.
+   * Also accepts drawGuide(ctx, t, opts) with opts.duration.
+   * Returns the guide state (+ `tip` world point) or null when nothing is drawn.
+   */
+  function drawGuide(ctx, t, durationArg, rawOpts) {
+    if (!ctx) return null;
+    let duration = durationArg;
+    let opts = rawOpts;
+    if (durationArg && typeof durationArg === 'object') {
+      opts = durationArg;
+      duration = durationArg.duration;
+    }
+    opts = Object.assign({}, opts || {});
+    const { w, h } = resolveDims(ctx, opts);
+    opts.width = w;
+    opts.height = h;
+    const st = computeGuideState(t, duration, opts);
+    if (!st || st.alpha <= 0.002) return st;
+    ctx.save();
+    try {
+      ctx.globalAlpha = (ctx.globalAlpha || 1) * st.alpha;
+      st.tip = drawGuideFigure(ctx, st, opts);
+    } finally {
+      ctx.restore();
+    }
+    return st;
+  }
+
+  const guide = function guideActor(ctx, t, duration, opts) {
+    return drawGuide(ctx, t, duration, opts);
+  };
+  guide.draw = drawGuide;
+  guide.layout = guideLayout;
+  guide.state = computeGuideState;
+
+  // ---------------------------------------------------------------------------
+  // 10. renderActorList(ctx, t, actors, width, height, duration)
   // ---------------------------------------------------------------------------
   const ACTOR_ALIASES = {
     bird_flock: 'bird_flock',
@@ -2013,6 +2680,10 @@
     mist: 'atmosphere',
     water_shimmer: 'atmosphere',
     starfall: 'atmosphere',
+    guide: 'guide',
+    professor: 'guide',
+    rehber: 'guide',
+    profesor: 'guide',
   };
 
   function renderActorList(ctx, t, actors, width, height, duration) {
@@ -2070,6 +2741,9 @@
           case 'atmosphere':
             drawAtmosphereLayer(ctx, t, opts);
             break;
+          case 'guide':
+            drawGuide(ctx, t, dur, opts);
+            break;
         }
       } finally {
         ctx.restore();
@@ -2078,7 +2752,7 @@
   }
 
   globalScope.CinemaActors = {
-    __version: '3.5',
+    __version: '3.6',
     ACTOR_TYPES: [
       'bird_flock',
       'walking_caravan',
@@ -2088,6 +2762,7 @@
       'torch_fire',
       'monument_rise',
       'atmosphere',
+      'guide',
     ],
     createRng,
     drawBirdFlock,
@@ -2098,6 +2773,10 @@
     drawTorchFireAndEmbers,
     drawMonumentRise,
     drawAtmosphereLayer,
+    drawGuide,
+    guide,
+    guideLayout,
+    computeGuideState,
     renderActorList,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

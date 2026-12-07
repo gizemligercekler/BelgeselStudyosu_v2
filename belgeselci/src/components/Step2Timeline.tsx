@@ -1609,10 +1609,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         });
 
         try {
-          const res = await renderProjectMotionGraphics(slug, {
-            sceneId: scene.id,
-            force: false,
-          });
+          const res = await renderProjectMotionGraphics(
+            slug,
+            {
+              sceneId: scene.id,
+              force: false,
+            },
+            editorSettings
+          );
 
           const match =
             res.renderedScenes.find(
@@ -1706,11 +1710,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         idx === sceneIdx ? { ...sc, motionSpec: updatedSpec } : sc
       );
       const timelinePayload = buildCurrentTimelinePayload(nextScenes);
-      const res = await renderProjectMotionGraphics(slug, {
-        timeline: timelinePayload,
-        sceneId: scene.orderNumber,
-        force: true,
-      });
+      const res = await renderProjectMotionGraphics(
+        slug,
+        {
+          timeline: timelinePayload,
+          sceneId: scene.orderNumber,
+          force: true,
+        },
+        editorSettings
+      );
 
       const match =
         res.renderedScenes.find((r) => r.id === scene.id || r.orderNumber === scene.orderNumber) ||

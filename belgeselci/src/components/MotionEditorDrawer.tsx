@@ -33,6 +33,7 @@ import {
 import {
   fetchCustomMotionHtml,
   generateCustomMotionHtmlWithAi,
+  groundAnnotatedPhotoCalloutsApi,
   updateCustomMotionHtml,
 } from '../services/editorApi';
 import {
@@ -391,6 +392,11 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   const [apTitle, setApTitle] = useState<string>(
     typeof rawData.title === 'string' && rawData.title ? rawData.title : scene.cleanTitle
   );
+  const [apGuideEnabled, setApGuideEnabled] = useState<boolean>(rawData.guideEnabled === true);
+  const [apVisionGrounded, setApVisionGrounded] = useState<boolean>(
+    rawData.visionGrounded === true
+  );
+  const [isGroundingCallouts, setIsGroundingCallouts] = useState<boolean>(false);
   const [apCallouts, setApCallouts] = useState<AnnotatedPhotoCallout[]>(() => {
     const arr = Array.isArray(rawData.callouts)
       ? (rawData.callouts as Array<{ x?: unknown; y?: unknown; label?: unknown; detail?: unknown }>)
@@ -742,10 +748,12 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         data: attachSharedBackdropFields({
           badge: apBadge.trim() || scene.era || 'TARİHSEL İNCELEME',
           title: apTitle.trim() || scene.cleanTitle,
+          guideEnabled: apGuideEnabled,
+          ...(apVisionGrounded ? { visionGrounded: true } : {}),
           callouts: apCallouts
             .map((c) => ({
-              x: Math.max(8, Math.min(92, Number(c.x) || 50)),
-              y: Math.max(12, Math.min(88, Number(c.y) || 50)),
+              x: Math.max(12, Math.min(88, Number(c.x) || 50)),
+              y: Math.max(15, Math.min(82, Number(c.y) || 48)),
               label: c.label.trim(),
               ...(c.detail?.trim() ? { detail: c.detail.trim() } : {}),
             }))
@@ -978,6 +986,74 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     }
   };
 
+  const handleGroundCalloutsWithVision = async () => {
+    setLocalError(null);
+    setLocalSuccess(null);
+    const trimmedImg = imagePath.trim();
+    if (!trimmedImg) {
+      setLocalError('Önce bu sahneye bir arka plan fotoğrafı atayın (Vision analiz edecek görseli bulamadı).');
+      return;
+    }
+    setIsGroundingCallouts(true);
+    try {
+      const activeSlug = projectSlug || (await onEnsureProjectSlug());
+      const res = await groundAnnotatedPhotoCalloutsApi(settings, {
+        projectSlug: activeSlug,
+        sceneId: scene.id,
+        imagePath: trimmedImg,
+        narration: scene.matchedExcerpt || scene.transcriptSnippet || '',
+        title: apTitle.trim() || scene.cleanTitle,
+        era: apBadge.trim() || scene.era || '',
+        existingCallouts: apCallouts.map((c) => ({
+          label: c.label,
+          ...(c.detail ? { detail: c.detail } : {}),
+        })),
+      });
+      const nextCallouts: AnnotatedPhotoCallout[] = res.callouts.map((c) => ({
+        x: c.x,
+        y: c.y,
+        label: c.label,
+        detail: c.detail || '',
+      }));
+      setApCallouts(nextCallouts);
+      setApGuideEnabled(res.guideEnabled);
+      setApVisionGrounded(true);
+
+      const nextSpec: SceneMotionSpec = {
+        template: 'annotated_photo',
+        ...(scene.motionSpec?.renderedPath ? { renderedPath: scene.motionSpec.renderedPath } : {}),
+        data: attachSharedBackdropFields({
+          badge: apBadge.trim() || scene.era || 'TARİHSEL İNCELEME',
+          title: apTitle.trim() || scene.cleanTitle,
+          guideEnabled: res.guideEnabled,
+          visionGrounded: true,
+          callouts: nextCallouts.map((c) => ({
+            x: c.x,
+            y: c.y,
+            label: c.label,
+            ...(c.detail?.trim() ? { detail: c.detail.trim() } : {}),
+          })),
+        }),
+      };
+      onSaveSpec(nextSpec);
+      logAction('Animasyon', 'Vision hedef noktaları tespit edildi', {
+        sceneId: scene.id,
+        count: nextCallouts.length,
+        guideEnabled: res.guideEnabled,
+        modelUsed: res.modelUsed,
+      });
+      setLocalSuccess(
+        `🎯 Vision ${nextCallouts.length} hedef noktası tespit etti (${res.modelUsed || 'Vision'} · Rehber: ${res.guideEnabled ? 'Açık' : 'Kapalı'}). İsterseniz hemen yeniden render edebilirsiniz.`
+      );
+    } catch (err) {
+      setLocalError(
+        err instanceof Error ? err.message : 'Vision ile hedef noktaları tespit edilemedi.'
+      );
+    } finally {
+      setIsGroundingCallouts(false);
+    }
+  };
+
   const handleSaveOnly = async () => {
     setLocalError(null);
     setLocalSuccess(null);
@@ -1005,7 +1081,12 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     }
   };
 
-  const busy = isRendering || isSavingHtml || isGeneratingAiHtml || isLoadingCustomHtml;
+  const busy =
+    isRendering ||
+    isSavingHtml ||
+    isGeneratingAiHtml ||
+    isLoadingCustomHtml ||
+    isGroundingCallouts;
   const mainThumbUrl = buildProjectMediaUrl(projectSlug, imagePath);
   const leftThumbUrl = buildProjectMediaUrl(projectSlug, leftImagePath);
   const rightThumbUrl = buildProjectMediaUrl(projectSlug, rightImagePath);
@@ -1261,7 +1342,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
               {imagePath && (
                 <button
                   type="button"
-                  onClick={() => setImagePath('')}
+                  onClick={() => {
+                  setImagePath('');
+                  setApVisionGrounded(false);
+                }}
                   className="rounded border border-white/[0.08] p-1 text-[#94A3B8] hover:border-rose-400/40 hover:text-rose-300"
                   title="Görseli kaldır"
                 >
@@ -1289,6 +1373,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                   setRightImagePath(rel);
                 } else {
                   setImagePath(rel);
+              setApVisionGrounded(false);
                 }
                 setNeedsAiBackdrop(false);
                 setBackdropPickerTarget(null);
@@ -1731,6 +1816,52 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                   placeholder="Anıtsal T Biçimli Dikilitaşlar"
                   className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none"
                 />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-amber-400/20 bg-amber-950/15 px-3 py-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-[#F1F5F9]">
+                <input
+                  type="checkbox"
+                  checked={apGuideEnabled}
+                  onChange={(e) => setApGuideEnabled(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-amber-400/50 bg-[#0B0F17] accent-amber-400"
+                />
+                <span className="font-medium">🎓 Profesör / Rehber Aktörü</span>
+                <span className="rounded border border-white/[0.08] bg-[#0B0F17] px-1.5 py-0.5 text-[10px] text-[#94A3B8]">
+                  {apGuideEnabled ? 'Açık · çubukla işaret eder' : 'Kapalı'}
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {apVisionGrounded && (
+                  <span className="inline-flex items-center gap-1 rounded border border-emerald-400/35 bg-emerald-950/35 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                    <Check className="h-3 w-3" />
+                    Vision Doğrulandı
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={busy || !imagePath.trim()}
+                  onClick={() => void handleGroundCalloutsWithVision()}
+                  title={
+                    imagePath.trim()
+                      ? 'Fotoğrafı Vision modeliyle analiz edip somut nesnelerin gerçek X/Y koordinatlarını bul'
+                      : 'Önce bu sahneye bir arka plan fotoğrafı seçin'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded border border-amber-400/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {isGroundingCallouts ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <span>🎯</span>
+                  )}
+                  <span>
+                    {isGroundingCallouts
+                      ? 'Vision Analiz Ediyor...'
+                      : 'Vision ile Hedef Noktalarını Bul'}
+                  </span>
+                </button>
               </div>
             </div>
 

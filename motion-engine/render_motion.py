@@ -816,7 +816,7 @@ def _render_html_to_mp4_core(
     proc: subprocess.Popen[bytes] | None = None
     try:
         loaded_via_content = False
-        inline_actor_templates = {"living_photo.html", "brand_intro.html", "brand_outro.html"}
+        inline_actor_templates = {"living_photo.html", "annotated_photo.html", "brand_intro.html", "brand_outro.html"}
         needs_inline_actors = is_custom_html or html_path.name.lower() in inline_actor_templates
         if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")

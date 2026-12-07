@@ -18,14 +18,50 @@ import {
   toTurkishTitleCase,
   toTurkishTitleWord as toTurkishTitleWordSafe,
 } from './server/motionTextSanitizer.ts';
+import {
+  ANNOTATED_PHOTO_GROUNDING_SCHEMA,
+  CALLOUT_MIN_SEPARATION_PCT,
+  CALLOUT_X_MAX,
+  CALLOUT_X_MIN,
+  CALLOUT_Y_MAX,
+  CALLOUT_Y_MIN,
+  buildAnnotatedPhotoGroundingPrompt,
+  clampCalloutCoords,
+  groundAnnotatedPhotoCallouts,
+  inferGuideEnabledFromNarration,
+  parseAndSanitizeGroundedCallouts,
+  sanitizeCalloutDetail,
+  sanitizeCalloutLabel,
+  separateOverlappingCallouts,
+  type GroundedCallout,
+  type GroundingLlmInvoker,
+  type VisionGroundingResult,
+} from './server/annotatedPhotoGrounding.ts';
 
 export {
+  ANNOTATED_PHOTO_GROUNDING_SCHEMA,
+  CALLOUT_MIN_SEPARATION_PCT,
+  CALLOUT_X_MAX,
+  CALLOUT_X_MIN,
+  CALLOUT_Y_MAX,
+  CALLOUT_Y_MIN,
+  buildAnnotatedPhotoGroundingPrompt,
+  clampCalloutCoords,
+  groundAnnotatedPhotoCallouts,
+  inferGuideEnabledFromNarration,
   isBrokenSentenceFragment,
   isGenericSceneTitle,
+  parseAndSanitizeGroundedCallouts,
+  sanitizeCalloutDetail,
+  sanitizeCalloutLabel,
   sanitizeCustomMotionHtml,
   sanitizeMotionSubtitle,
   sanitizeMotionTitle,
+  separateOverlappingCallouts,
   toTurkishTitleCase,
+  type GroundedCallout,
+  type GroundingLlmInvoker,
+  type VisionGroundingResult,
 };
 
 const __filename = fileURLToPath(import.meta.url);
@@ -10758,6 +10794,7 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
      * \`CinemaActors.drawTorchFireAndEmbers(ctx, t, { x, y, count, scale, wind, intensity, emberCount, style })\` — Titreyen çok katmanlı meşale / kamp ateşi alevi (\`style\`: 'torch' | 'campfire' | 'embers_only'), radyal ışık titremesi ve rüzgârda yükselen közler.
      * \`CinemaActors.drawMonumentRise(ctx, t, { style, x, y, scale, duration, startTime, color })\` — Yerden toz bulutu ve altın kenar ışığıyla yükselen antik yapı (\`style\`: 'pillars' | 'pyramid' | 'ziggurat' | 'city').
      * \`CinemaActors.drawAtmosphereLayer(ctx, t, { mode, intensity, speed, y, color })\` — Atmosfer katmanı (\`mode\`: 'god_rays' | 'clouds' | 'mist' | 'water_shimmer' | 'starfall').
+     * \`CinemaActors.drawGuide(ctx, t, duration, { waypoints: [{ x, y, startFrac, endFrac }] })\` — TED-Ed/Vox estetiğinde elinde ince altın işaret çubuğuyla yürüyüp detay gösteren minik belgesel profesörü/rehberi. YALNIZCA bilimsel, arkeolojik veya eğitici/açıklayıcı inceleme sahnelerinde kullan (duygusal/dramatik/karanlık sahnelerde ASLA kullanma!). Fotoğraf üzerindeki nesneleri spotlight + altın okla göstermek için öncelikle yerleşik \`annotated_photo\` şablonu (Vision koordinatlı + opsiyonel profesör/rehber) tercih edilebilir.
      * \`CinemaActors.renderActorList(ctx, t, actorsArray, 1920, 1080, duration)\` — Birden fazla aktörü JSON dizisiyle tek çağrıda sırayla çizer.
    - \`{{SCENE_IMAGE}}\` arka planı + 2.5D paralaks + sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa en fazla 1–3 uygun \`window.CinemaActors\` katmanı + zarif Türkçe belgesel tipografi/rozetini harmanlayarak sinematik koreografi kur.
 6. KESİN YASAKLAR (İHLAL EDİLEMEZ!):
@@ -11282,7 +11319,7 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
 5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 9 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
    - "living_photo" ("Canlanan Fotoğraf"): GERÇEKÇİ 2K GÖRSEL + CANLI SİNEMATİK HAREKET (gökyüzünde kanat çırpan kuşlar/akbabalar, ufukta yürüyen kervan, dalgada yüzen gemi, uçak rotası, koşan hayvan sürüsü, yanan meşale/ateş közleri, yükselen antik yapı, güneş hüzmesi/sis/su parıltısı) GEREKEN SAHNELERDE BİRİNCİL SEÇİM! data = { era: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Kısa sahne başlığı (TR)", subtitle: "1 kısa cümle not (TR)", badgePosition: "bottom_left" | "bottom_right", lightingTone: "golden" | "warm" | "cool" | "neutral", waterShimmer: false, visualPrompt: "Arka plan 2K fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu", actors: [1–3 adet aktör: { type: "bird_flock" | "walking_caravan" | "sailing_ship" | "aircraft_route" | "running_animals" | "torch_fire" | "monument_rise" | "atmosphere", ...parametreler (ör. { type: "bird_flock", count: 6, y: 0.22, soaring: true }, { type: "torch_fire", x: 0.85, y: 0.82, style: "torch" }, { type: "walking_caravan", count: 6, y: 0.84, direction: 1 }, { type: "sailing_ship", style: "ancient_galley", y: 0.74 }, { type: "running_animals", species: "gazelle", count: 5, y: 0.8 }, { type: "monument_rise", style: "pillars", y: 0.88 }, { type: "atmosphere", mode: "god_rays" | "clouds" | "mist" | "water_shimmer" | "starfall" }) }] } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" ve "imagePrompt" da doldur!
-   - "annotated_photo": YAPI, ESER, ARKEOLOJİK DETAY veya MİMARİ ANLATIMLARDA BİRİNCİL SEÇİM! data = { badge: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Başlık (TR)", callouts: [{ x: 30, y: 44, label: "Kısa odak başlığı (TR)", detail: "1 kısa cümle açıklama (TR)" }, ...] (2–3 nokta, x ve y 12–88 arası!), visualPrompt: "Arka plan fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu" } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" (2–3 adet) ve "imagePrompt" da doldur!
+   - "annotated_photo": YAPI, ESER, ARKEOLOJİK DETAY, HARİTA/BULGU veya AÇIKLAYICI İNCELEME ANLATIMLARINDA BİRİNCİL SEÇİM! Render öncesinde Vision modeli gerçek fotoğraf üzerindeki nesne koordinatlarını otomatik tespit edip spotlight + kendini çizen altın oklarla odaklanır. data = { badge: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Başlık (TR)", guideEnabled: true | false (açıklayıcı/eğitici/arkeolojik inceleme sahnelerinde elinde altın işaret çubuğuyla yürüyen minik belgesel profesörü/rehberi için true; duygusal/dramatik/karanlık sahnelerde false!), callouts: [{ x: 30, y: 44, label: "2–5 kelimelik kısa Türkçe odak başlığı", detail: "1 kısa tam Türkçe cümle açıklama" }, ...] (2–3 nokta, x 12–88 ve y 15–82 arası!), visualPrompt: "Arka plan fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu" } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" (2–3 adet) ve "imagePrompt" da doldur!
    - "split_compare": İKİ DÖNEM, TEORİ, DÜNYA GÖRÜŞÜ veya ÖNCE/SONRA KARŞILAŞTIRMALARINDA BİRİNCİL SEÇİM! data = { era: "Üst etiket (TR)", title: "Karşılaştırma sorusu/başlığı (TR)", leftTitle: "Sol taraf (TR)", leftSubtitle: "Tarih/alt başlık (TR)", leftPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], rightTitle: "Sağ taraf (TR)", rightSubtitle: "Tarih/alt başlık (TR)", rightPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], verdict: "Kısa özet sonuç cümlesi (TR)" }
    - "parallax_stage": ATMOSFERİK DÖNEM AÇILIŞLARI, MEKÂN TANITIMI veya DRAMATİK BÖLÜM GİRİŞLERİ İÇİN! data = { atmosphere: "dust_rays" | "embers" | "mist" | "stars", era: "Dönem/yıl etiketi (TR)", title: "Güçlü kısa başlık (TR)", subtitle: "1 akıcı tez cümlesi (TR)" } — Ayrıca arka plan fotoğrafı için "stockQueries" ve "imagePrompt" doldur!
    - "highlighter_doc": YALNIZCA güçlü tez, tarihsel alıntı veya çarpıcı 1–2 TAM cümle için! data = { sourceLabel: "Kısa kaynak/dönem adı (TR)", excerpt: "Tam ve kesiksiz 1–2 cümle (TR, max ~190 karakter)", highlights: ["excerpt içinde birebir geçen 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
@@ -18457,6 +18494,232 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   });
 
 
+  // ---------------------------------------------------------------------------
+  // Paket 3C: Vision Koordinatlı İnteraktif Fotoğraf Odaklama (annotated_photo)
+  // ---------------------------------------------------------------------------
+  const IMAGE_EXT_MIME_MAP: Record<string, string> = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+  };
+
+  const resolveProjectImageAbsPath = (projectDir: string, rawPath: unknown): string | null => {
+    const val = String(rawPath || '').trim();
+    if (!val || val.startsWith('data:') || /^https?:\/\//i.test(val)) return null;
+    const cleaned = val.replace(/\\/g, '/').replace(/^\/+/, '');
+    const candidates = cleaned.startsWith('media/')
+      ? [cleaned]
+      : [cleaned, `media/${cleaned}`];
+    for (const rel of candidates) {
+      const abs = resolveSafePathWithin(projectDir, rel);
+      if (abs && fs.existsSync(abs)) {
+        try {
+          if (fs.statSync(abs).isFile()) return abs;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return null;
+  };
+
+  const loadLocalImageForVision = async (
+    absPath: string
+  ): Promise<{ mimeType: string; data: string } | null> => {
+    if (!absPath || !fs.existsSync(absPath)) return null;
+    try {
+      const stat = await fsp.stat(absPath);
+      if (!stat.isFile() || stat.size <= 0) return null;
+      const ext = path.extname(absPath).toLowerCase();
+      const mimeType = IMAGE_EXT_MIME_MAP[ext] || 'image/jpeg';
+
+      // Fast path for moderately sized images (< 1.8 MB): send crisp original directly
+      if (stat.size <= 1_800_000) {
+        const buf = await fsp.readFile(absPath);
+        return { mimeType, data: buf.toString('base64') };
+      }
+
+      // Larger 2K/4K images: downscale cleanly to <= 1280px JPEG so Vision localization stays sharp & fast
+      const resizedBuf = await new Promise<Buffer | null>((resolve) => {
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const done = (v: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(v);
+        };
+        let ff: ChildProcess;
+        try {
+          ff = spawn(
+            'ffmpeg',
+            [
+              '-y',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-i',
+              absPath,
+              '-vf',
+              "scale='min(1280,iw)':-2",
+              '-frames:v',
+              '1',
+              '-q:v',
+              '3',
+              '-f',
+              'image2pipe',
+              '-vcodec',
+              'mjpeg',
+              'pipe:1',
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }
+          );
+        } catch {
+          done(null);
+          return;
+        }
+        const timer = setTimeout(() => {
+          try {
+            ff.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          done(null);
+        }, 10_000);
+        ff.stdout?.on('data', (c: Buffer) => chunks.push(c));
+        ff.on('error', () => {
+          clearTimeout(timer);
+          done(null);
+        });
+        ff.on('close', (code) => {
+          clearTimeout(timer);
+          const out = Buffer.concat(chunks);
+          done(code === 0 && out.length > 500 ? out : null);
+        });
+      });
+
+      if (resizedBuf) {
+        return { mimeType: 'image/jpeg', data: resizedBuf.toString('base64') };
+      }
+      if (stat.size <= 8_000_000) {
+        const buf = await fsp.readFile(absPath);
+        return { mimeType, data: buf.toString('base64') };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  app.post('/api/motion/ground-callouts', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: string;
+        sceneId?: string | number;
+        imagePath?: string;
+        imageDataUri?: string;
+        narration?: string;
+        matchedExcerpt?: string;
+        title?: string;
+        era?: string;
+        existingCallouts?: Array<{ label?: string; detail?: string }>;
+        model?: string;
+      };
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+
+      if (!hasActiveLlmBackend(keyPool, llmConfig)) {
+        res.status(400).json({
+          error:
+            'Vision koordinat tespiti için aktif bir Gemini API anahtarı veya Colab/Özel LLM bağlantısı gerekli.',
+        });
+        return;
+      }
+
+      let imagePayload: { mimeType: string; data: string } | null = null;
+      const rawDataUri = String(body.imageDataUri || '').trim();
+      if (rawDataUri.startsWith('data:image/') && rawDataUri.includes(';base64,')) {
+        const m = rawDataUri.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+        if (m?.[1] && m?.[2]) {
+          imagePayload = { mimeType: m[1], data: m[2] };
+        }
+      }
+
+      if (!imagePayload) {
+        const rawSlug = String(body.projectSlug || '').trim();
+        const rawImgPath = String(body.imagePath || '').trim();
+        if (!rawSlug || !isValidProjectSlug(rawSlug)) {
+          res.status(400).json({ error: 'Geçerli bir projectSlug ve görsel yolu (imagePath) gereklidir.' });
+          return;
+        }
+        if (!rawImgPath) {
+          res.status(400).json({
+            error: 'Önce bu sahneye bir arka plan fotoğrafı atayın (Vision görseli bulamadı).',
+          });
+          return;
+        }
+        const { projectDir } = await ensureProjectStructure(rawSlug);
+        const absImgPath = resolveProjectImageAbsPath(projectDir, rawImgPath);
+        if (!absImgPath) {
+          res.status(404).json({
+            error: `Fotoğraf dosyası proje klasöründe bulunamadı: ${rawImgPath}`,
+          });
+          return;
+        }
+        imagePayload = await loadLocalImageForVision(absImgPath);
+      }
+
+      if (!imagePayload) {
+        res.status(400).json({ error: 'Görsel Vision analizi için okunamadı.' });
+        return;
+      }
+
+      const narrationText = String(body.narration || body.matchedExcerpt || body.title || '').trim();
+      const llmInvoker = createDefaultCuratorLlmInvoker({
+        keyPool,
+        requestedModel,
+        llmConfig,
+        prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+        allowVisionGeminiFallback: true,
+      });
+
+      const result = await groundAnnotatedPhotoCallouts({
+        imageBase64: imagePayload.data,
+        imageMimeType: imagePayload.mimeType,
+        narration: narrationText,
+        title: String(body.title || '').trim(),
+        era: String(body.era || '').trim(),
+        existingCallouts: Array.isArray(body.existingCallouts) ? body.existingCallouts : undefined,
+        llmInvoker,
+        sceneLabel: String(body.sceneId || 'manual'),
+      });
+
+      if (!result.visionGrounded || result.callouts.length === 0) {
+        res.status(422).json({
+          error: result.reason || 'Vision modeli bu fotoğrafta geçerli odak noktası döndüremedi.',
+          modelUsed: result.modelUsed,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        callouts: result.callouts,
+        guideEnabled: result.guideEnabled,
+        visionGrounded: true,
+        modelUsed: result.modelUsed,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Vision koordinat tespiti başarısız oldu.';
+      console.error('[POST /api/motion/ground-callouts] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+
   app.post('/api/projects/:slug/render-motion', async (req: Request, res: Response) => {
     // Allow up to 30+ minutes for large batch motion graphic renders
     req.setTimeout(1_850_000);
@@ -18539,6 +18802,109 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
       if (body.force === true) {
         pyArgs.push('--force');
+      }
+
+      // Paket 3C: Auto-ground ungrounded annotated_photo scenes via Vision BEFORE render_motion.py
+      // Fail-safe: any Vision error or unavailable backend is silently skipped without breaking render.
+      try {
+        const keyPool = resolveGeminiKeyPool(req);
+        const llmConfig = resolveLlmConfigFromRequest(req);
+        if (hasActiveLlmBackend(keyPool, llmConfig)) {
+          const preRaw = await fsp.readFile(timelinePath, 'utf-8');
+          const preTimeline = JSON.parse(preRaw) as { scenes?: Array<Record<string, unknown>> };
+          const preScenes = Array.isArray(preTimeline.scenes) ? preTimeline.scenes : [];
+          let timelineMutated = false;
+
+          const llmInvoker = createDefaultCuratorLlmInvoker({
+            keyPool,
+            requestedModel: 'gemini-4-hydrogen',
+            llmConfig,
+            prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+            allowVisionGeminiFallback: true,
+          });
+
+          for (let i = 0; i < preScenes.length; i++) {
+            const sc = preScenes[i];
+            if (!sc || sc.mediaType !== 'motion_graphic') continue;
+            const orderNumber = Number(sc.orderNumber) || i + 1;
+            if (sceneIdStr) {
+              const matches =
+                String(sc.id || '').trim() === sceneIdStr ||
+                String(orderNumber) === sceneIdStr ||
+                `scene_${orderNumber}` === sceneIdStr;
+              if (!matches) continue;
+            }
+            const ms = sc.motionSpec as Record<string, unknown> | undefined;
+            if (!ms || String(ms.template || '').trim().toLowerCase() !== 'annotated_photo') continue;
+
+            const msData = (
+              ms.data && typeof ms.data === 'object' && !Array.isArray(ms.data) ? ms.data : {}
+            ) as Record<string, unknown>;
+            if (msData.visionGrounded === true) continue;
+
+            const candidateImagePaths = [
+              msData.imagePath,
+              msData.backgroundImage,
+              ms.imagePath,
+              ms.backgroundImage,
+              typeof sc.filename === 'string' && /\.(?:jpg|jpeg|png|webp)$/i.test(sc.filename)
+                ? sc.filename
+                : '',
+            ];
+            let absImgPath: string | null = null;
+            for (const cand of candidateImagePaths) {
+              absImgPath = resolveProjectImageAbsPath(projectDir, cand);
+              if (absImgPath) break;
+            }
+            if (!absImgPath) continue;
+
+            try {
+              const imgPayload = await loadLocalImageForVision(absImgPath);
+              if (!imgPayload) continue;
+              const narration = String(
+                sc.matchedExcerpt || sc.transcriptSnippet || sc.cleanTitle || sc.title || ''
+              ).trim();
+              const grounded = await groundAnnotatedPhotoCallouts({
+                imageBase64: imgPayload.data,
+                imageMimeType: imgPayload.mimeType,
+                narration,
+                title: String(msData.title || sc.cleanTitle || sc.title || '').trim(),
+                era: String(msData.badge || sc.era || '').trim(),
+                existingCallouts: Array.isArray(msData.callouts)
+                  ? (msData.callouts as Array<{ label?: string; detail?: string }>)
+                  : undefined,
+                llmInvoker,
+                sceneLabel: `scene-${orderNumber}`,
+              });
+              if (grounded.visionGrounded && grounded.callouts.length > 0) {
+                msData.callouts = grounded.callouts;
+                msData.visionGrounded = true;
+                if (typeof msData.guideEnabled !== 'boolean') {
+                  msData.guideEnabled = grounded.guideEnabled;
+                }
+                ms.data = msData;
+                timelineMutated = true;
+                console.log(
+                  `[Vision-Ground] Sahne #${orderNumber} → ${grounded.callouts.length} hedef noktası tespit edildi (guideEnabled=${String(msData.guideEnabled)}, model=${grounded.modelUsed || 'unknown'})`
+                );
+              }
+            } catch (groundErr) {
+              console.warn(
+                `[Vision-Ground] Sahne #${orderNumber} için Vision koordinat tespiti atlandı (mevcut callout ile devam):`,
+                groundErr instanceof Error ? groundErr.message : String(groundErr)
+              );
+            }
+          }
+
+          if (timelineMutated) {
+            await fsp.writeFile(timelinePath, JSON.stringify(preTimeline, null, 2), 'utf-8');
+          }
+        }
+      } catch (preGroundErr) {
+        console.warn(
+          '[Vision-Ground] Render öncesi otomatik koordinat taraması atlandı:',
+          preGroundErr instanceof Error ? preGroundErr.message : String(preGroundErr)
+        );
       }
 
       const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs, 1_800_000);

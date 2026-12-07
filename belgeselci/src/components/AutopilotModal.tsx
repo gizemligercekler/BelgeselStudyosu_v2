@@ -1038,10 +1038,14 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
                 const sceneRenderStartMs = Date.now();
                 try {
-                  const res = await renderProjectMotionGraphics(slug, {
-                    sceneId: scene.id,
-                    force: false,
-                  });
+                  const res = await renderProjectMotionGraphics(
+                    slug,
+                    {
+                      sceneId: scene.id,
+                      force: false,
+                    },
+                    effectiveSettings
+                  );
                   if (runIdRef.current !== myRunId) return;
 
                   const match =
