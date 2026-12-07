@@ -626,6 +626,43 @@ def resolve_template_html(
     return html_path
 
 
+def locate_custom_html_source(
+    motion_spec: dict[str, Any], base_dirs: list[Path]
+) -> tuple[Path | None, str | None]:
+    """Find custom_html source: inline HTML first, then htmlPath. Returns (file_path, inline_html)."""
+    data = motion_spec.get("data") if isinstance(motion_spec.get("data"), dict) else {}
+    for src in (motion_spec, data):
+        for key in ("customHtml", "html"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return None, val
+    for src in (motion_spec, data):
+        for key in ("htmlPath", "customHtmlPath"):
+            val = src.get(key)
+            if not isinstance(val, str) or not val.strip():
+                continue
+            cand = Path(val.strip())
+            options = [cand] if cand.is_absolute() else [(b / cand) for b in base_dirs] + [cand]
+            for opt in options:
+                try:
+                    if opt.is_file():
+                        return opt.resolve(), None
+                except OSError:
+                    continue
+    return None, None
+
+
+def scene_has_image(motion_spec: dict[str, Any], data: dict[str, Any]) -> bool:
+    keys = ("imagePath", "imageUrl", "image", "photo", "photoPath", "src", "backgroundImage",
+            "imageDataUri", "backgroundImageDataUri", "sceneImage")
+    for src in (data, motion_spec):
+        for k in keys:
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                return True
+    return False
+
+
 def wait_for_fonts_and_images(page: Any) -> dict[str, int]:
     """Wait for web/system fonts and all active <img> elements to complete decoding before frame 0."""
     stats = page.evaluate(
@@ -1378,28 +1415,68 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                     )
                     skipped_count += 1
                 else:
-                    html_path = resolve_template_html(
-                        None if custom_html_rel else template_name,
-                        str(custom_html_rel) if custom_html_rel else None,
-                        base_dir=project_dir,
-                    )
+                    temp_inline_html: Path | None = None
+                    is_custom_scene = bool(custom_html_rel)
+                    if not custom_html_rel and template_name.lower().replace(".html", "") == "custom_html":
+                        found_path, inline_html = locate_custom_html_source(
+                            motion_spec, [project_dir, timeline_path.parent]
+                        )
+                        if found_path is not None:
+                            custom_html_rel = str(found_path)
+                            is_custom_scene = True
+                        elif inline_html:
+                            fd, tmp_name = tempfile.mkstemp(prefix="custom_html_inline_", suffix=".html")
+                            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                                fh.write(inline_html)
+                            temp_inline_html = Path(tmp_name)
+                            custom_html_rel = str(temp_inline_html)
+                            is_custom_scene = True
+                        else:
+                            has_img = scene_has_image(motion_spec, data)
+                            template_name = "living_photo" if has_img else "parallax_stage"
+                            safe_log(
+                                "UYARI",
+                                f"Scene #{order_num:02d}: custom_html için inline HTML ve htmlPath bulunamadı; "
+                                f"güvenli yedek şablona ('{template_name}') düşülüyor.",
+                            )
+                    try:
+                        html_path = resolve_template_html(
+                            None if custom_html_rel else template_name,
+                            str(custom_html_rel) if custom_html_rel else None,
+                            base_dir=project_dir,
+                        )
+                    except FileNotFoundError as nf_err:
+                        if not custom_html_rel:
+                            raise
+                        template_name = "living_photo" if scene_has_image(motion_spec, data) else "parallax_stage"
+                        safe_log("UYARI", f"Scene #{order_num:02d}: {nf_err}; yedek '{template_name}' kullanılıyor.")
+                        custom_html_rel = None
+                        is_custom_scene = False
+                        html_path = resolve_template_html(template_name, None)
                     if browser is None:
                         browser = launch_browser(p)
                     safe_log(
                         "INFO",
                         f"Scene #{order_num:02d}: rendering {html_path.name} ({render_dur:.2f}s -> {rel_path})...",
                     )
-                    render_html_to_mp4(
-                        browser,
-                        html_path,
-                        data,
-                        render_dur,
-                        out_path,
-                        is_custom_html=bool(custom_html_rel),
-                        search_dirs=[project_dir, project_dir / "media"],
-                        extra_spec=motion_spec,
-                        scene_id_hint=str(sc.get("id") or f"scene_{order_num}"),
-                    )
+                    try:
+                        render_html_to_mp4(
+                            browser,
+                            html_path,
+                            data,
+                            render_dur,
+                            out_path,
+                            is_custom_html=is_custom_scene,
+                            search_dirs=[project_dir, project_dir / "media"],
+                            extra_spec=motion_spec,
+                            scene_id_hint=str(sc.get("id") or f"scene_{order_num}"),
+                        )
+                    finally:
+                        if temp_inline_html is not None:
+                            try:
+                                temp_inline_html.unlink()
+                            except OSError:
+                                pass
                     rendered_count += 1
 
                 # Sync scene metadata
