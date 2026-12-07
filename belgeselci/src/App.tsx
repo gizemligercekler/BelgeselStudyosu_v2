@@ -54,7 +54,12 @@ import {
 } from './utils/sceneMediaMeta';
 import { generateAutoSfxTrack } from './utils/sfxPlanner';
 import { notifyError, notifySuccess } from './utils/soundNotifier';
-import { logAction, logError } from './utils/clientLogger';
+import {
+  isServerReachable,
+  logAction,
+  logError,
+  subscribeServerReachable,
+} from './utils/clientLogger';
 import {
   alignImagesWithTranscript,
   clearTranscriptionCache,
@@ -83,6 +88,10 @@ import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './ut
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
 const PREFS_STORAGE_KEY = 'belgesel_kurgu_prefs_v1';
 const VIEW_STORAGE_KEY = 'belgesel_kurgu_view_v1';
+
+// Module-level session guard so React StrictMode double-mount or '' -> slug hydration
+// can NEVER auto-open the workflow wizard more than once per browser session.
+const autoOpenedGuideSessionKeys = new Set<string>();
 
 function loadSavedView(): AppView {
   try {
@@ -268,6 +277,7 @@ export default function App() {
   );
   const [hasServerGeminiKey, setHasServerGeminiKey] = useState(true);
   const [hasDeepgramKey, setHasDeepgramKey] = useState(false);
+  const [serverOnline, setServerOnline] = useState<boolean>(() => isServerReachable());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [workflowGuideOpen, setWorkflowGuideOpen] = useState(false);
   const [focusSceneRequest, setFocusSceneRequest] = useState<{
@@ -275,7 +285,10 @@ export default function App() {
     orderNumber?: number;
     nonce: number;
   } | null>(null);
-  const autoOpenedGuideKeyRef = useRef<string | null>(null);
+  const autoOpenedGuideRef = useRef<{ opened: boolean; projectKey: string | null }>({
+    opened: false,
+    projectKey: null,
+  });
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [planMediaResetConfirmOpen, setPlanMediaResetConfirmOpen] = useState(false);
   const [isResettingPlanMedia, setIsResettingPlanMedia] = useState(false);
@@ -402,13 +415,30 @@ export default function App() {
     summaryLabel: string;
   } | null>(null);
 
-  // Check server health once on mount
+  // Check server health once on mount & subscribe to global reachability updates
   useEffect(() => {
-    fetchServerHealth().then((h) => {
+    const unsub = subscribeServerReachable(setServerOnline);
+    void fetchServerHealth().then((h) => {
       setHasServerGeminiKey(h.hasServerGeminiKey);
       setHasDeepgramKey(h.hasDeepgramKey);
     });
+    return unsub;
   }, []);
+
+  // While the studio server is unreachable, quietly check /api/health every 5s
+  // so the offline banner disappears automatically once studyoyu_baslat.bat is running again.
+  useEffect(() => {
+    if (serverOnline) return;
+    const timer = window.setInterval(() => {
+      void fetchServerHealth().then((h) => {
+        if (h.ok) {
+          setHasServerGeminiKey(h.hasServerGeminiKey);
+          setHasDeepgramKey(h.hasDeepgramKey);
+        }
+      });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [serverOnline]);
 
   // Automatically initialize ../projects/<slug>/ when entering Step 2 with scenes and no projectSlug yet
   useEffect(() => {
@@ -1300,20 +1330,44 @@ export default function App() {
     preprodSnapshot,
   ]);
 
-  // Auto-open the smart setup wizard once per project/new-project session if enabled
+  // Keep latest scene count & recommended step in refs so state updates never re-trigger wizard auto-open
+  const latestWizardMetaRef = useRef({
+    sceneCount: scenes.length,
+    recommendedStepId: workflowEvaluation.recommendedStepId,
+  });
+  latestWizardMetaRef.current = {
+    sceneCount: scenes.length,
+    recommendedStepId: workflowEvaluation.recommendedStepId,
+  };
+
+  // Auto-open the smart setup wizard strictly ONCE per session (safe under StrictMode & project hydration)
   useEffect(() => {
-    const guideKey = projectSlug.trim() || '__new_project__';
-    if (autoOpenedGuideKeyRef.current === guideKey) return;
-    autoOpenedGuideKeyRef.current = guideKey;
-    if (shouldAutoOpenWorkflowGuide(projectSlug)) {
+    const normalizedSlug = projectSlug.trim();
+    const guideKey = normalizedSlug || '__new_project__';
+
+    if (
+      autoOpenedGuideRef.current.opened ||
+      autoOpenedGuideSessionKeys.has('__session_auto_opened__') ||
+      autoOpenedGuideSessionKeys.has(guideKey)
+    ) {
+      autoOpenedGuideRef.current.projectKey = guideKey;
+      autoOpenedGuideSessionKeys.add(guideKey);
+      return;
+    }
+
+    autoOpenedGuideRef.current = { opened: true, projectKey: guideKey };
+    autoOpenedGuideSessionKeys.add('__session_auto_opened__');
+    autoOpenedGuideSessionKeys.add(guideKey);
+
+    if (shouldAutoOpenWorkflowGuide(normalizedSlug)) {
       setWorkflowGuideOpen(true);
       logAction('Sihirbaz', 'Üretim Sihirbazı otomatik açıldı', {
-        projectSlug: projectSlug || undefined,
-        sceneCount: scenes.length,
-        recommendedStep: workflowEvaluation.recommendedStepId,
+        projectSlug: normalizedSlug || undefined,
+        sceneCount: latestWizardMetaRef.current.sceneCount,
+        recommendedStep: latestWizardMetaRef.current.recommendedStepId,
       });
     }
-  }, [projectSlug, scenes.length, workflowEvaluation.recommendedStepId]);
+  }, [projectSlug]);
 
   const handleOpenWorkflowGuideManual = () => {
     setWorkflowGuideOpen(true);
@@ -1483,6 +1537,21 @@ export default function App() {
         onResetSession={() => setResetConfirmOpen(true)}
       />
 
+      {!serverOnline && (
+        <div
+          role="status"
+          className="border-b border-amber-400/30 bg-amber-500/12 px-4 py-2 text-center text-xs text-amber-100"
+        >
+          <span>
+            ⚠️ Stüdyo sunucusuna ulaşılamıyor —{' '}
+            <code className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[11px] text-amber-200">
+              studyoyu_baslat.bat
+            </code>{' '}
+            penceresi açık mı?
+          </span>
+        </div>
+      )}
+
       <main className="flex-1 pb-12">
         <div className={activeView === 'transcribe' ? 'block' : 'hidden'}>
           <StandaloneTranscriber
@@ -1544,6 +1613,7 @@ export default function App() {
             onStartProcess={handleStartProcess}
             onCancelProcess={handleCancelProcess}
             onGoToExistingTimeline={() => setActiveStep(2)}
+            onOpenTranscribeView={() => setActiveView('transcribe')}
           />
         )}
 

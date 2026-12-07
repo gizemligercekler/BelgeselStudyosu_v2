@@ -1,5 +1,16 @@
-import React, { useEffect, useState } from 'react';
-import { RotateCcw, RefreshCw, Settings, Film, FileText, Volume2, VolumeX, Check, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  FileText,
+  Film,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { WizardStep } from '../types/editor';
 import {
   isSoundNotificationsEnabled,
@@ -37,8 +48,8 @@ interface TopBarProps {
 }
 
 const STEPS: Array<{ step: WizardStep; num: string; label: string }> = [
-  { step: 1, num: '01', label: 'Ses & Görseller' },
-  { step: 2, num: '02', label: 'Zaman Çizelgesi' },
+  { step: 1, num: '01', label: 'Başlat' },
+  { step: 2, num: '02', label: 'Stüdyo' },
   { step: 3, num: '03', label: 'Dışa Aktar' },
 ];
 
@@ -69,6 +80,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isSoundNotificationsEnabled());
   const [errorCount, setErrorCount] = useState<number>(() => getClientErrorCount());
   const [bugCopyState, setBugCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return subscribeNotificationPrefs(() => {
@@ -89,6 +102,24 @@ export const TopBar: React.FC<TopBarProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menuOpen]);
+
   const handleCopyBugReport = async () => {
     if (bugCopyState === 'copying') return;
     setBugCopyState('copying');
@@ -104,13 +135,13 @@ export const TopBar: React.FC<TopBarProps> = ({
     } catch {
       setBugCopyState('failed');
     } finally {
-      window.setTimeout(() => setBugCopyState('idle'), 2600);
+      window.setTimeout(() => setBugCopyState('idle'), 2400);
     }
   };
 
-  const handleClearErrorBadge = (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleClearErrorBadge = () => {
     void clearServerErrorBadge();
+    setMenuOpen(false);
   };
 
   const handleToggleSound = () => {
@@ -124,107 +155,82 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0B0F17]/95 backdrop-blur-md">
-      <div className="mx-auto max-w-[1280px] px-4 sm:px-6">
-        <div className="flex h-14 items-center justify-between gap-4">
-          {/* Left: Minimalist Wordmark */}
-          <div className="flex shrink-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md border border-[#D99B26]/30 bg-[#D99B26]/10 text-[#D99B26]">
-              <Film className="h-4 w-4" />
-            </div>
-            <span className="whitespace-nowrap font-display text-lg font-medium tracking-tight text-[#F1F5F9]">
-              Belgesel Kurgu Asistanı
-            </span>
-          </div>
-
-          {/* Center: 3-step editor navigation + separate standalone Transkript tool (desktop) */}
-          <nav aria-label="Ana Gezinme" className="hidden items-center gap-1 md:flex">
-            {STEPS.map((item, idx) => {
-              const active = activeView === 'editor' && activeStep === item.step;
-              const enabled = isStepClickable(item.step);
-              return (
-                <React.Fragment key={item.step}>
-                  <button
-                    type="button"
-                    disabled={!enabled}
-                    onClick={() => enabled && onSelectStep(item.step)}
-                    className={`flex items-center gap-2 whitespace-nowrap rounded-md px-3 py-1.5 text-sm transition-colors ${
-                      active
-                        ? 'bg-[#1A2230] font-medium text-[#F1F5F9]'
-                        : enabled
-                          ? 'text-[#94A3B8] hover:bg-white/[0.04] hover:text-[#F1F5F9]'
-                          : 'cursor-not-allowed text-[#475569]'
-                    }`}
-                  >
-                    <span
-                      className={`font-mono text-xs tabular-nums ${
-                        active ? 'text-[#D99B26]' : enabled ? 'text-[#64748B]' : 'text-[#334155]'
-                      }`}
-                    >
-                      {item.num}
-                    </span>
-                    <span>{item.label}</span>
-                  </button>
-                  {idx < STEPS.length - 1 && (
-                    <span className="mx-0.5 h-px w-3 bg-white/[0.08]" aria-hidden="true" />
-                  )}
-                </React.Fragment>
-              );
-            })}
-
-            <span className="mx-2 h-4 w-px bg-white/[0.12]" aria-hidden="true" />
-
+      <div className="mx-auto max-w-[1440px] px-4 sm:px-6">
+        <div className="flex h-14 flex-nowrap items-center justify-between gap-3">
+          {/* Left: Compact Logo + 3 Core Step Tabs */}
+          <div className="flex min-w-0 flex-nowrap items-center gap-3">
             <button
               type="button"
-              onClick={onSelectTranscribeView}
-              className={`flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-sm transition-colors ${
-                isTranscribeActive
-                  ? 'bg-[#1A2230] font-medium text-[#F1F5F9]'
-                  : 'text-[#94A3B8] hover:bg-white/[0.04] hover:text-[#F1F5F9]'
-              }`}
+              onClick={() => onSelectStep(canAccessStep2 ? 2 : 1)}
+              className="flex shrink-0 items-center gap-2 rounded-md text-left focus:outline-none"
             >
-              <FileText
-                className={`h-3.5 w-3.5 ${isTranscribeActive ? 'text-[#D99B26]' : 'text-[#64748B]'}`}
-              />
-              <span>Transkript &amp; Plan</span>
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#D99B26]/30 bg-[#D99B26]/10 text-[#D99B26]">
+                <Film className="h-4 w-4" />
+              </div>
+              <span className="whitespace-nowrap font-display text-base font-medium tracking-tight text-[#F1F5F9]">
+                Belgesel Stüdyosu
+              </span>
             </button>
-          </nav>
 
-          {/* Right: Quiet Actions */}
-          <div className="flex shrink-0 items-center gap-2">
-            {hasAnyData && (
-              <>
-                <button
-                  type="button"
-                  onClick={onResetPlanAndMedia}
-                  title="Sadece Sahne Planı, Zaman Çizelgesi ve proje medyalarını sıfırla — Transkript, Bölüm Başlıkları, Seçme Altyazı, Ayarlar ve Kendi Arşivim korunur"
-                  className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-amber-400/25 bg-amber-500/[0.08] px-2.5 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/15 hover:text-amber-100"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">♻️ Plan &amp; Medyayı Sıfırla</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onResetSession}
-                  title="Tüm çalışma verilerini (Transkript, Plan, Başlıklar, Kurgu) temizle — stil ve renk ayarlarınız korunur"
-                  className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-transparent px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/40 hover:bg-rose-500/10 hover:text-rose-200"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Her Şeyi Temizle</span>
-                </button>
-              </>
-            )}
+            <span className="hidden h-4 w-px shrink-0 bg-white/[0.1] md:inline-block" aria-hidden="true" />
+
+            <nav aria-label="Ana Gezinme" className="hidden flex-nowrap items-center gap-1 md:flex">
+              {STEPS.map((item, idx) => {
+                const active = activeView === 'editor' && activeStep === item.step;
+                const enabled = isStepClickable(item.step);
+                return (
+                  <React.Fragment key={item.step}>
+                    <button
+                      type="button"
+                      disabled={!enabled}
+                      onClick={() => enabled && onSelectStep(item.step)}
+                      className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-sm transition-colors ${
+                        active
+                          ? 'bg-[#1A2230] font-medium text-[#F1F5F9] ring-1 ring-white/[0.08]'
+                          : enabled
+                            ? 'text-[#94A3B8] hover:bg-white/[0.04] hover:text-[#F1F5F9]'
+                            : 'cursor-not-allowed text-[#475569]'
+                      }`}
+                    >
+                      <span
+                        className={`font-mono text-xs tabular-nums ${
+                          active ? 'text-[#D99B26]' : enabled ? 'text-[#64748B]' : 'text-[#334155]'
+                        }`}
+                      >
+                        {item.num}
+                      </span>
+                      <span>{item.label}</span>
+                    </button>
+                    {idx < STEPS.length - 1 && (
+                      <span className="mx-0.5 h-px w-2.5 shrink-0 bg-white/[0.08]" aria-hidden="true" />
+                    )}
+                  </React.Fragment>
+                );
+              })}
+              {isTranscribeActive && (
+                <span className="ml-1.5 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[#D99B26]/35 bg-[#D99B26]/10 px-2 py-0.5 text-[11px] font-medium text-[#FDE68A]">
+                  <FileText className="h-3 w-3" />
+                  Transkript &amp; Plan
+                </span>
+              )}
+            </nav>
+          </div>
+
+          {/* Right: Strictly 4 Compact Items (Rehber, Bug, Sound, Menü) */}
+          <div className="flex shrink-0 flex-nowrap items-center gap-2">
+            {/* 1. 🧭 Rehber */}
             {onOpenWorkflowGuide && (
               <button
                 type="button"
                 onClick={onOpenWorkflowGuide}
                 title={
                   workflowCriticalCount > 0
-                    ? `Akıllı Üretim Rehberi — ${workflowCriticalCount} kritik engel var`
+                    ? `Üretim Rehberi — ${workflowCriticalCount} kritik eksik var`
                     : workflowReadyForRender
-                      ? 'Akıllı Üretim Rehberi — Proje Final Render için hazır!'
-                      : 'Akıllı Üretim Sihirbazı ve 3 Seviyeli Uyarı Kılavuzu'
+                      ? 'Üretim Rehberi — Proje Final Render için hazır!'
+                      : 'Üretim Rehberi ve Sihirbazı Aç'
                 }
-                className={`relative flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                   workflowCriticalCount > 0
                     ? 'border-rose-500/40 bg-rose-500/10 text-rose-100 hover:border-rose-400/60 hover:bg-rose-500/20'
                     : workflowReadyForRender
@@ -233,7 +239,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 }`}
               >
                 <span aria-hidden="true">🧭</span>
-                <span className="hidden xl:inline">Üretim Rehberi</span>
+                <span>Rehber</span>
                 {workflowCriticalCount > 0 ? (
                   <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-rose-500 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white">
                     {workflowCriticalCount > 99 ? '99+' : workflowCriticalCount}
@@ -247,56 +253,44 @@ export const TopBar: React.FC<TopBarProps> = ({
                 )}
               </button>
             )}
-            <div className="relative flex items-center">
-              <button
-                type="button"
-                onClick={() => void handleCopyBugReport()}
-                title={
-                  errorCount > 0
-                    ? `Bu oturumda ${errorCount} hata kaydedildi — son hataları ve 25 işlemi Markdown olarak kopyalamak için tıklayın`
-                    : 'Son hataları ve son 25 işlemi kopyala-yapıştır Markdown bug raporu olarak panoya kopyala'
-                }
-                className={`relative flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  bugCopyState === 'copied'
-                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
-                    : bugCopyState === 'failed'
-                      ? 'border-rose-400/45 bg-rose-500/15 text-rose-200'
-                      : errorCount > 0
-                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:border-rose-400/60 hover:bg-rose-500/20'
-                        : 'border-white/[0.08] bg-[#131924] text-[#94A3B8] hover:border-white/[0.16] hover:bg-[#1A2230] hover:text-[#F1F5F9]'
-                } ${errorCount > 0 ? 'rounded-r-none border-r-0' : ''}`}
-              >
-                {bugCopyState === 'copied' ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    <span className="hidden sm:inline">Kopyalandı</span>
-                  </>
-                ) : (
-                  <>
-                    <span aria-hidden="true">🐞</span>
-                    <span className="hidden lg:inline">
-                      {bugCopyState === 'failed' ? 'Kopyalanamadı' : 'Bug Raporu'}
-                    </span>
-                  </>
-                )}
-                {errorCount > 0 && bugCopyState !== 'copied' && (
-                  <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-rose-500 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white shadow-sm">
-                    {errorCount > 99 ? '99+' : errorCount}
-                  </span>
-                )}
-              </button>
-              {errorCount > 0 && (
-                <button
-                  type="button"
-                  onClick={handleClearErrorBadge}
-                  aria-label="Hata sayacını sıfırla"
-                  title="Hata rozeti sayacını sıfırla"
-                  className="flex h-[30px] items-center justify-center rounded-r-md border border-rose-500/40 bg-rose-500/10 px-1.5 text-rose-300 transition-colors hover:bg-rose-500/25 hover:text-white"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+
+            {/* 2. 🐞 Bug Report (compact icon + optional small red badge) */}
+            <button
+              type="button"
+              onClick={() => void handleCopyBugReport()}
+              aria-label="Bug Raporu Kopyala"
+              title={
+                bugCopyState === 'copied'
+                  ? 'Bug raporu panoya kopyalandı'
+                  : errorCount > 0
+                    ? `Bu oturumda ${errorCount} hata kaydedildi — Bug Raporunu Markdown olarak kopyalamak için tıklayın`
+                    : 'Bug Raporunu panoya kopyala'
+              }
+              className={`relative flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md border px-2 text-xs font-medium transition-colors ${
+                bugCopyState === 'copied'
+                  ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                  : bugCopyState === 'failed'
+                    ? 'border-rose-400/45 bg-rose-500/15 text-rose-200'
+                    : errorCount > 0
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:border-rose-400/60 hover:bg-rose-500/20'
+                      : 'border-white/[0.08] bg-[#131924] text-[#94A3B8] hover:border-white/[0.16] hover:bg-[#1A2230] hover:text-[#F1F5F9]'
+              }`}
+            >
+              {bugCopyState === 'copied' ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <span aria-hidden="true" className={errorCount > 0 ? '' : 'opacity-75'}>
+                  🐞
+                </span>
               )}
-            </div>
+              {errorCount > 0 && bugCopyState !== 'copied' && (
+                <span className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 py-0.5 font-mono text-[10px] font-bold leading-none text-white">
+                  {errorCount > 99 ? '99+' : errorCount}
+                </span>
+              )}
+            </button>
+
+            {/* 3. Audio Notification Icon */}
             <button
               type="button"
               onClick={handleToggleSound}
@@ -306,27 +300,142 @@ export const TopBar: React.FC<TopBarProps> = ({
                   ? 'Sesli bildirimler açık (kapatmak için tıklayın)'
                   : 'Sesli bildirimler kapalı (açmak için tıklayın)'
               }
-              className={`flex items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md border transition-colors ${
                 soundEnabled
-                  ? 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#FDE68A] hover:bg-[#D99B26]/20'
+                  ? 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#D99B26] hover:bg-[#D99B26]/20'
                   : 'border-white/[0.08] bg-[#131924] text-[#64748B] hover:border-white/[0.16] hover:text-[#CBD5E1]'
               }`}
             >
               {soundEnabled ? (
-                <Volume2 className="h-3.5 w-3.5 text-[#D99B26]" />
+                <Volume2 className="h-3.5 w-3.5" />
               ) : (
-                <VolumeX className="h-3.5 w-3.5 text-[#64748B]" />
+                <VolumeX className="h-3.5 w-3.5" />
               )}
-              <span className="hidden lg:inline">{soundEnabled ? '🔊' : '🔇'}</span>
             </button>
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.16] hover:bg-[#1A2230] hover:text-[#F1F5F9]"
-            >
-              <Settings className="h-3.5 w-3.5 text-[#94A3B8]" />
-              <span>Ayarlar</span>
-            </button>
+
+            {/* 4. ⚙️ Menü / Ayarlar Dropdown */}
+            <div ref={menuContainerRef} className="relative shrink-0">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((v) => !v)}
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                  menuOpen || isTranscribeActive
+                    ? 'border-[#D99B26]/45 bg-[#1A2230] text-[#F1F5F9]'
+                    : 'border-white/[0.08] bg-[#131924] text-[#CBD5E1] hover:border-white/[0.16] hover:bg-[#1A2230] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <Settings className="h-3.5 w-3.5 text-[#94A3B8]" />
+                <span>Menü</span>
+                <ChevronDown
+                  className={`h-3 w-3 text-[#64748B] transition-transform ${menuOpen ? 'rotate-180' : ''}`}
+                />
+              </button>
+
+              {menuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-64 origin-top-right overflow-hidden rounded-xl border border-white/[0.1] bg-[#111722] p-1.5 shadow-2xl shadow-black/60 ring-1 ring-black/40"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenSettings();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.06]"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <div className="min-w-0 flex-1">
+                      <p>Ayarlar</p>
+                      <p className="text-[10px] font-normal text-[#64748B]">
+                        API, LLM, sahne oranları ve arşiv
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onSelectTranscribeView();
+                    }}
+                    className={`mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors ${
+                      isTranscribeActive
+                        ? 'bg-[#D99B26]/15 text-[#FDE68A]'
+                        : 'text-[#E2E8F0] hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <FileText className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <div className="min-w-0 flex-1">
+                      <p>Transkript &amp; Plan</p>
+                      <p className="text-[10px] font-normal text-[#64748B]">
+                        Ön hazırlık, transkript ve hibrit plan
+                      </p>
+                    </div>
+                    {isTranscribeActive && (
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-[#D99B26]" />
+                    )}
+                  </button>
+
+                  <div className="my-1.5 border-t border-white/[0.07]" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={errorCount === 0}
+                    onClick={handleClearErrorBadge}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <span className="flex items-center gap-2">
+                      <span aria-hidden="true">🐞</span>
+                      <span>Hata Sayacını Sıfırla</span>
+                    </span>
+                    {errorCount > 0 && (
+                      <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
+                        {errorCount}
+                      </span>
+                    )}
+                  </button>
+
+                  {hasAnyData && (
+                    <>
+                      <div className="my-1.5 border-t border-white/[0.07]" />
+                      <p className="px-3 pb-1 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+                        Proje Sıfırlama
+                      </p>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onResetPlanAndMedia();
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/12"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        <span>♻️ Plan &amp; Medyayı Sıfırla</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onResetSession();
+                        }}
+                        className="mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/12"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0 text-rose-300" />
+                        <span>🗑️ Her Şeyi Temizle</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -359,18 +468,6 @@ export const TopBar: React.FC<TopBarProps> = ({
               </button>
             );
           })}
-          <button
-            type="button"
-            onClick={onSelectTranscribeView}
-            className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1.5 py-1 text-xs transition-colors ${
-              isTranscribeActive
-                ? 'bg-[#1A2230] font-medium text-[#F1F5F9]'
-                : 'text-[#94A3B8]'
-            }`}
-          >
-            <FileText className={`h-3 w-3 shrink-0 ${isTranscribeActive ? 'text-[#D99B26]' : ''}`} />
-            <span className="truncate">Transkript &amp; Plan</span>
-          </button>
         </nav>
       </div>
     </header>

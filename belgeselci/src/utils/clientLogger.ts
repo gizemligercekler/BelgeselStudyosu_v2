@@ -18,13 +18,43 @@ interface LocalLogRecord {
 
 const MAX_LOCAL_FALLBACK_LOGS = 30;
 const DEDUP_WINDOW_MS = 2000;
+const NETWORK_DEDUP_WINDOW_MS = 30_000;
 
 let currentErrorCount = 0;
 let isSendingClientLog = false;
 let globalHandlersInitialized = false;
+let serverReachable = true;
+let lastNetworkErrorTs = 0;
 const errorCountListeners = new Set<(count: number) => void>();
+const serverReachableListeners = new Set<(reachable: boolean) => void>();
 const localFallbackLogs: LocalLogRecord[] = [];
 const recentErrorTimestamps = new Map<string, number>();
+
+export function isServerReachable(): boolean {
+  return serverReachable;
+}
+
+export function subscribeServerReachable(listener: (reachable: boolean) => void): () => void {
+  serverReachableListeners.add(listener);
+  return () => {
+    serverReachableListeners.delete(listener);
+  };
+}
+
+export function reportServerReachability(reachable: boolean): void {
+  if (serverReachable === reachable) return;
+  serverReachable = reachable;
+  if (reachable) {
+    lastNetworkErrorTs = 0;
+  }
+  for (const listener of serverReachableListeners) {
+    try {
+      listener(serverReachable);
+    } catch {
+      // ignore listener error
+    }
+  }
+}
 
 function formatTimeNow(): string {
   const d = new Date();
@@ -76,7 +106,7 @@ function sendClientLogSilently(payload: ClientLogPayload): void {
     notifyErrorCount(currentErrorCount + 1);
   }
 
-  if (isSendingClientLog) return;
+  if (isSendingClientLog || !serverReachable) return;
   isSendingClientLog = true;
 
   try {
@@ -88,6 +118,7 @@ function sendClientLogSilently(payload: ClientLogPayload): void {
       keepalive: true,
     })
       .then(async (res) => {
+        reportServerReachability(true);
         if (!res.ok) return;
         const data = (await res.json().catch(() => null)) as { errorCount?: number } | null;
         if (data && typeof data.errorCount === 'number' && Number.isFinite(data.errorCount)) {
@@ -153,6 +184,35 @@ function extractStackFromUnknown(err: unknown): string | undefined {
     return (err as { stack: string }).stack;
   }
   return undefined;
+}
+
+export function logNetworkError(
+  label: string,
+  url: string,
+  err: unknown,
+  options?: { isBackgroundPoll?: boolean }
+): void {
+  reportServerReachability(false);
+  const now = Date.now();
+  if (now - lastNetworkErrorTs < NETWORK_DEDUP_WINDOW_MS) {
+    return;
+  }
+  lastNetworkErrorTs = now;
+
+  const cleanMessage = `Ağ bağlantısı kesildi (${label} · ${url})`;
+  const stack = extractStackFromUnknown(err);
+  // Background polling calls (render-status, aistudiobot-status, sfx/list, local-library/status, load-timeline)
+  // are logged once per 30s as 'warn' so they never spam or inflate the red error badge when server is offline.
+  sendClientLogSilently({
+    level: options?.isBackgroundPoll ? 'warn' : 'error',
+    category: 'API',
+    message: cleanMessage,
+    context: {
+      endpoint: url,
+      ...(options?.isBackgroundPoll ? { backgroundPoll: true } : {}),
+    },
+    ...(stack ? { stack } : {}),
+  });
 }
 
 export function logError(
@@ -229,6 +289,7 @@ export function initGlobalErrorHandlers(): void {
 export async function syncServerErrorCount(): Promise<number> {
   try {
     const res = await fetch('/api/logs/recent?limit=1', { credentials: 'same-origin' });
+    reportServerReachability(true);
     if (!res.ok) return currentErrorCount;
     const data = (await res.json().catch(() => null)) as { errorCount?: number } | null;
     if (data && typeof data.errorCount === 'number' && Number.isFinite(data.errorCount)) {
@@ -236,7 +297,7 @@ export async function syncServerErrorCount(): Promise<number> {
       return data.errorCount;
     }
   } catch {
-    // ignore
+    reportServerReachability(false);
   }
   return currentErrorCount;
 }

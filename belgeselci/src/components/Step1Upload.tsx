@@ -52,6 +52,7 @@ interface Step1UploadProps {
   onStartProcess: () => void;
   onCancelProcess: () => void;
   onGoToExistingTimeline: () => void;
+  onOpenTranscribeView?: () => void;
 }
 
 export const Step1Upload: React.FC<Step1UploadProps> = ({
@@ -88,6 +89,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   onStartProcess,
   onCancelProcess,
   onGoToExistingTimeline,
+  onOpenTranscribeView,
 }) => {
   const audioInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -158,16 +160,28 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
           </p>
         </div>
 
-        {hasExistingTimeline && !isProcessing && (
-          <button
-            type="button"
-            onClick={onGoToExistingTimeline}
-            className="flex shrink-0 items-center gap-1.5 self-start rounded-md border border-white/[0.1] bg-[#131924] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:bg-[#1A2230] hover:text-[#F1F5F9] sm:self-auto"
-          >
-            <span>Kayıtlı Zaman Çizelgesine Dön</span>
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {onOpenTranscribeView && !isProcessing && (
+            <button
+              type="button"
+              onClick={onOpenTranscribeView}
+              className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/35 bg-[#D99B26]/10 px-3.5 py-2 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/60 hover:bg-[#D99B26]/20"
+            >
+              <FileText className="h-3.5 w-3.5 text-[#D99B26]" />
+              <span>Transkript &amp; Plan Stüdyosu</span>
+            </button>
+          )}
+          {hasExistingTimeline && !isProcessing && (
+            <button
+              type="button"
+              onClick={onGoToExistingTimeline}
+              className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#131924] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:bg-[#1A2230] hover:text-[#F1F5F9]"
+            >
+              <span>Kayıtlı Zaman Çizelgesine Dön</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Two-Column Upload Grid */}

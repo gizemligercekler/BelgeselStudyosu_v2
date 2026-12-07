@@ -37,6 +37,8 @@ import {
   Rocket,
   Eye,
   FolderSearch,
+  Palette,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -117,6 +119,7 @@ import { EditorialSummaryBar } from './EditorialSummaryBar';
 import { auditProjectQuality, type QualityIssue } from '../utils/workflowGuide';
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 import { MotionEditorDrawer } from './MotionEditorDrawer';
+import { RetouchModalTab, VisualTextRetouchModal } from './VisualTextRetouchModal';
 import {
   notifyError,
   notifySuccess,
@@ -418,6 +421,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [openMotionEditorSceneId, setOpenMotionEditorSceneId] = useState<string | null>(null);
   const [mediaCacheBust, setMediaCacheBust] = useState<number>(0);
 
+  // Clean Studio Modals: 🎨 Görsel & Metin Rötuşları + 🧰 Gelişmiş Araçlar
+  const [retouchModalOpen, setRetouchModalOpen] = useState(false);
+  const [retouchInitialTab, setRetouchInitialTab] = useState<RetouchModalTab>('ai_images');
+  const [advancedToolsOpen, setAdvancedToolsOpen] = useState(false);
+  const [advancedToolsTab, setAdvancedToolsTab] = useState<
+    'all' | 'media' | 'aibot' | 'motion_sfx' | 'timing_audio'
+  >('all');
+
   const [isAutoFilling, setIsAutoFilling] = useState(false);
   const [isFillingMultiClips, setIsFillingMultiClips] = useState(false);
   const [measuredClipDurations, setMeasuredClipDurations] = useState<Record<string, number>>({});
@@ -458,8 +469,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   } | null>(null);
   const [copiedBotCmd, setCopiedBotCmd] = useState(false);
 
-  // Ripple Time Shift (±sn) panel & Replace Audio feedback state
-  const [showTimeShiftPanel, setShowTimeShiftPanel] = useState(false);
+  // Ripple Time Shift (±sn) & Replace Audio feedback state
   const [timeShiftFromInput, setTimeShiftFromInput] = useState('00:00');
   const [timeShiftDeltaInput, setTimeShiftDeltaInput] = useState('+1.75');
   const [timeShiftBanner, setTimeShiftBanner] = useState<{
@@ -2237,9 +2247,43 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     return Math.round(val * 100) / 100;
   }, [timeShiftDeltaInput]);
 
+  const customHtmlScenesCount = useMemo(
+    () =>
+      scenes.filter(
+        (sc) =>
+          resolveSceneMediaType(sc) === 'motion_graphic' &&
+          Boolean(
+            sc.motionSpec?.template === 'custom_html' ||
+              sc.motionSpec?.customHtmlPath ||
+              sc.motionSpec?.inlineHtml
+          )
+      ).length,
+    [scenes]
+  );
+
+  const totalMissingMediaCount =
+    stockScenesStats.missingStock +
+    motionScenesStats.missingMotion +
+    missingAiImagesCount +
+    missingAiVideosCount;
+
+  const isEverythingReadyForExport =
+    totalMissingMediaCount === 0 && qualityAudit.counts.critical === 0 && scenes.length > 0;
+
+  useEffect(() => {
+    if (!advancedToolsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAdvancedToolsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [advancedToolsOpen]);
+
   const timeShiftPreview = useMemo(() => {
+    const isShiftVisible =
+      advancedToolsOpen && (advancedToolsTab === 'all' || advancedToolsTab === 'timing_audio');
     if (
-      !showTimeShiftPanel ||
+      !isShiftVisible ||
       parsedTimeShiftFromSec === null ||
       parsedTimeShiftDeltaSec === null ||
       Math.abs(parsedTimeShiftDeltaSec) < 0.005 ||
@@ -2259,7 +2303,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       transitionDurationSec: dissolveSec,
     });
   }, [
-    showTimeShiftPanel,
+    advancedToolsOpen,
+    advancedToolsTab,
     parsedTimeShiftFromSec,
     parsedTimeShiftDeltaSec,
     scenes,
@@ -2348,7 +2393,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
   return (
     <div className="mx-auto max-w-[1280px] space-y-6 px-4 py-6 sm:px-6">
-      {/* Always-mounted hidden audio replacement input (works even when audio is already attached) */}
+      {/* Always-mounted hidden audio & image inputs */}
       <input
         ref={replaceAudioInputRef}
         type="file"
@@ -2357,6 +2402,29 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void handleReplaceAudioFileSelected(file);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={reattachAudioInputRef}
+        type="file"
+        accept=".mp3,.wav,.m4a,.aac,.flac,audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onReattachAudio(file);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={reattachImagesInputRef}
+        type="file"
+        multiple
+        accept="image/*,.png,.jpg,.jpeg,.webp"
+        className="hidden"
+        onChange={(e) => {
+          const list = Array.from(e.target.files || []);
+          if (list.length > 0) onReattachImages(list);
           e.target.value = '';
         }}
       />
@@ -2372,21 +2440,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         />
       )}
 
-      {/* TOP HYBRID STUDIO CONTROL BAR */}
-      <section className="space-y-4 rounded-lg border border-white/[0.08] bg-[#131924] p-4 sm:p-5">
-        {/* Row 1: Project Folder + Auto-Fill Stock + Save timeline.json */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-3.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1.5 text-xs">
+      {/* CLEAN SIMPLIFIED STUDIO HEADER BAR (4 Primary Actions Only) */}
+      <section className="space-y-3.5 rounded-xl border border-white/[0.08] bg-[#131924] p-4 sm:p-5">
+        {/* Compact Project Meta & Quick Stats Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.07] pb-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs">
               <FolderOpen className="h-3.5 w-3.5 text-[#D99B26]" />
-              <span className="text-[#64748B]">Proje:</span>
               <span className="font-mono font-medium text-[#F1F5F9]">
-                {projectSlug ? `projects/${projectSlug}` : '(Otomatik oluşturulacak)'}
+                {projectSlug ? `projects/${projectSlug}` : 'Yeni Proje'}
               </span>
             </div>
             {(activeLlmLabel || alignmentModelUsed) && (
-              <div className="flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1.5 text-xs">
-                <span className="text-[#64748B]">Plan:</span>
+              <div className="hidden items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs sm:flex">
+                <span className="text-[#64748B]">Model:</span>
                 <span
                   className={`font-mono font-medium ${
                     (activeLlmLabel || '').includes('Colab') ? 'text-sky-300' : 'text-[#CBD5E1]'
@@ -2400,360 +2467,181 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               <button
                 type="button"
                 onClick={() => void onEnsureProjectSlug()}
-                className="rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                className="rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
               >
                 Klasör Oluştur
               </button>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={isAutoFilling || stockScenesStats.totalStock === 0}
-              onClick={() => void handleAutoFillAllStock()}
-              title={
-                stockScenesStats.totalStock === 0
-                  ? 'Zaman çizelgesinde Doğal Video veya Doğal Resim tipinde sahne yok'
-                  : 'Eksik tüm Doğal Video ve Doğal Resim sahnelerini öncelik sırasıyla (Kendi Arşivim → Pexels API-siz → Pixabay → Wikimedia) otomatik indir'
-              }
-              className="flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {isAutoFilling ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
-                  <span>Doğal Medyalar İndiriliyor...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
-                  <span>
-                    Tüm Doğal Video &amp; Resimleri Otomatik Bul ve İndir
-                    {stockScenesStats.missingStock > 0
-                      ? ` (${stockScenesStats.missingStock})`
-                      : ''}
-                  </span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={
-                isFillingMultiClips ||
-                isAutoFilling ||
-                stockScenesStats.readyStockVideo === 0
-              }
-              onClick={() => void handleFillShortVideoMultiClips()}
-              title={
-                stockScenesStats.readyStockVideo === 0
-                  ? 'Kontrol edilecek hazır Doğal Video sahnesi yok'
-                  : "Mevcut projedeki kısa Doğal Video sahnelerini (klip < sahne - 3sn) ffprobe ile tarayıp ⭐ Kendi Arşivim'den tekrarsız 2. uyumlu klip ekler ve timeline.json'a kaydeder"
-              }
-              className="flex items-center gap-1.5 rounded-md border border-teal-500/40 bg-teal-500/15 px-2.5 py-1.5 text-xs font-semibold text-teal-100 transition-colors hover:bg-teal-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {isFillingMultiClips ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-300" />
-                  <span>2. Klipler Aranıyor...</span>
-                </>
-              ) : (
-                <span>🔗 Kısa Videolara 2. Klip Ekle</span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={
-                isRenderingAllMotion ||
-                Boolean(renderingMotionSceneId) ||
-                motionScenesStats.totalMotion === 0
-              }
-              onClick={() => void handleRenderAllMotionGraphics()}
-              title={
-                motionScenesStats.totalMotion === 0
-                  ? 'Zaman çizelgesinde Animasyon (motion_graphic) tipinde sahne yok'
-                  : 'Eksik tüm Animasyon sahnelerini deterministik 1080p 30fps MP4 olarak render et'
-              }
-              className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {isRenderingAllMotion ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-300" />
-                  <span className="max-w-[320px] truncate">
-                    {motionRenderProgress
-                      ? `🎬 Animasyonlar Render Ediliyor: ${motionRenderProgress.current} / ${motionRenderProgress.total} (${motionRenderProgress.sceneTitle})...`
-                      : '🎬 Animasyonlar Hazırlanıyor...'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Wand2 className="h-3.5 w-3.5 text-violet-300" />
-                  <span>
-                    Tüm Animasyonları Render Et
-                    {motionScenesStats.missingMotion > 0
-                      ? ` (${motionScenesStats.missingMotion})`
-                      : ''}
-                  </span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={scenes.length === 0}
-              onClick={handleAutoPlaceSfx}
-              title="Bölüm geçişleri, animasyonlar ve büyük sahne geçişleri için telifsiz yerel SFX katmanını otomatik oluştur"
-              className="flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:opacity-45"
-            >
-              <Volume2 className="h-3.5 w-3.5 text-sky-300" />
-              <span>
-                SFX&apos;leri Otomatik Yerleştir
-                {sfxTrack.length > 0 ? ` (${sfxTrack.length})` : ''}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isRunningVisionAudit || readyNaturalScenesCount === 0}
-              onClick={() => void handleRunVisionAuditNatural()}
-              title={
-                readyNaturalScenesCount === 0
-                  ? 'Denetlenecek hazır Doğal Video veya Doğal Resim sahnesi yok'
-                  : 'İndirilen Doğal Video ve Doğal Resim karelerini Vision LLM ile dönemsel/konusal uyum açısından 1-10 puanla denetle'
-              }
-              className="flex items-center gap-1.5 rounded-md border border-fuchsia-400/45 bg-fuchsia-500/15 px-3 py-1.5 text-xs font-semibold text-fuchsia-100 transition-colors hover:bg-fuchsia-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {isRunningVisionAudit ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-fuchsia-300" />
-                  <span>Görseller Denetleniyor...</span>
-                </>
-              ) : (
-                <>
-                  <Eye className="h-3.5 w-3.5 text-fuchsia-300" />
-                  <span>
-                    👁️ YZ Görsel Editörü
-                    {visionAuditReport && visionAuditReport.flaggedCount > 0
-                      ? ` (${visionAuditReport.flaggedCount} uyarı)`
-                      : readyNaturalScenesCount > 0
-                        ? ` (${readyNaturalScenesCount})`
-                        : ''}
-                  </span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={isSyncingAiBot || scenes.length === 0}
-              onClick={() => void handleSyncAiBotMedia({ silent: false })}
-              title="Medyalar otomatik senkronize edilir — isteğe bağlı manuel yenileme için tıklayın"
-              className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1.5 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-cyan-400/35 hover:text-cyan-200 disabled:opacity-45"
-            >
-              {isSyncingAiBot ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
-              ) : (
-                <RefreshCw className="h-3 w-3 text-cyan-300/80" />
-              )}
-              <span>{isSyncingAiBot ? 'Senkronize...' : 'Oto-Senkron'}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={scenes.length === 0}
-              onClick={() => setShowTimeShiftPanel((v) => !v)}
-              title="Belirli bir saniyeden sonraki tüm sahne, bölüm başlığı, altyazı, transkript ve SFX zamanlarını ±sn kaydır"
-              className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 ${
-                showTimeShiftPanel
-                  ? 'border-[#D99B26]/70 bg-[#D99B26]/22 text-[#FDE68A]'
-                  : 'border-amber-400/40 bg-amber-500/12 text-amber-100 hover:bg-amber-500/22'
-              }`}
-            >
-              <span>⏱️ Zaman Kaydır (±sn)</span>
-              {showTimeShiftPanel ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => replaceAudioInputRef.current?.click()}
-              title="Güncellenmiş .mp3 / .wav ses dosyasını mevcut sahnelere, altyazılara, başlıklara ve seçili medyalarına hiç dokunmadan bağla"
-              className="flex items-center gap-1.5 rounded-md border border-indigo-400/45 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition-colors hover:bg-indigo-500/25"
-            >
-              <span>🎵 Sesi Değiştir</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isSavingTimeline || scenes.length === 0}
-              onClick={() => void handleSaveTimelineToProject()}
-              className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/50 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-45"
-            >
-              {isSavingTimeline ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
-                  <span>Kaydediliyor...</span>
-                </>
-              ) : (
-                <>
-                  <Save className="h-3.5 w-3.5 text-[#D99B26]" />
-                  <span>timeline.json&apos;ı Proje Klasörüne Kaydet</span>
-                </>
-              )}
-            </button>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#94A3B8]">
+            <span className="font-mono tabular-nums text-[#CBD5E1]">
+              {formatMMSS(totalAudioDuration)}
+            </span>
+            <span className="text-white/15">·</span>
+            <span className="font-mono tabular-nums text-[#CBD5E1]">{scenes.length} sahne</span>
+            <span className="hidden text-white/15 sm:inline">·</span>
+            <span className="hidden font-mono tabular-nums text-[#94A3B8] sm:inline">
+              {dissolveSec.toFixed(1)}s dissolve
+            </span>
+            {transcriptSegments.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowTranscript((v) => !v)}
+                className={`flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  showTranscript
+                    ? 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A]'
+                    : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <FileText className="h-3 w-3" />
+                <span>Transkript</span>
+                {showTranscript ? (
+                  <ChevronUp className="h-3 w-3" />
+                ) : (
+                  <ChevronDown className="h-3 w-3" />
+                )}
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Collapsible Ripple Time Shift (±sn) Panel */}
-        {showTimeShiftPanel && (
-          <div className="space-y-3 rounded-md border border-[#D99B26]/35 bg-[#0B0F17]/90 p-3.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="space-y-0.5">
-                <p className="font-semibold text-[#FDE68A]">
-                  ⏱️ Zincirleme Zaman Kaydır (Ripple Time Shift)
-                </p>
-                <p className="text-[11px] text-[#94A3B8]">
-                  Seçilen andan önceki sahnelere dokunmadan, sonraki tüm sahne, bölüm başlığı, seçme altyazı,
-                  transkript ve SFX kayıtlarını boşluksuz/örtüşmesiz kaydırır.
-                </p>
-              </div>
-              {canUndoTimeShift && (
-                <button
-                  type="button"
-                  onClick={handleUndoTimeShiftClick}
-                  title={lastTimeShiftLabel ? `Geri alınacak: ${lastTimeShiftLabel}` : 'Son kaydırmayı geri al'}
-                  className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/25"
-                >
-                  <span>↩️ Son Kaydırmayı Geri Al</span>
-                </button>
+        {/* 4 Clean, Clear Primary Studio Actions */}
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {/* 1. 🚀 Eksikleri Hazırla */}
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenWorkflowGuide) {
+                onOpenWorkflowGuide();
+              } else {
+                setAdvancedToolsTab('all');
+                setAdvancedToolsOpen(true);
+              }
+            }}
+            className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
+              isEverythingReadyForExport
+                ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-100 hover:bg-emerald-500/20'
+                : 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A] hover:bg-[#D99B26]/20'
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Rocket
+                className={`h-4 w-4 shrink-0 ${
+                  isEverythingReadyForExport ? 'text-emerald-300' : 'text-[#D99B26]'
+                }`}
+              />
+              <span className="truncate">🚀 Eksikleri Hazırla</span>
+            </span>
+            {isEverythingReadyForExport ? (
+              <span className="shrink-0 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                Hazır
+              </span>
+            ) : (
+              <span className="shrink-0 rounded-full bg-[#D99B26]/25 px-2 py-0.5 font-mono text-[10px] font-bold text-[#FDE68A]">
+                {totalMissingMediaCount > 0
+                  ? `${totalMissingMediaCount} eksik`
+                  : `${qualityAudit.counts.critical} uyarı`}
+              </span>
+            )}
+          </button>
+
+          {/* 2. 🎨 Görsel & Metin Rötuşları */}
+          <button
+            type="button"
+            onClick={() => {
+              setRetouchInitialTab(customHtmlScenesCount > 0 ? 'custom_html' : 'ai_images');
+              setRetouchModalOpen(true);
+            }}
+            className="flex items-center justify-between gap-2 rounded-lg border border-fuchsia-400/35 bg-fuchsia-500/10 px-3.5 py-2.5 text-left text-xs font-semibold text-fuchsia-100 transition-colors hover:border-fuchsia-400/55 hover:bg-fuchsia-500/18"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Palette className="h-4 w-4 shrink-0 text-fuchsia-300" />
+              <span className="truncate">🎨 Görsel &amp; Metin Rötuşları</span>
+            </span>
+            {visionAuditReport && visionAuditReport.flaggedCount > 0 ? (
+              <span className="shrink-0 rounded-full bg-rose-500/25 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                {visionAuditReport.flaggedCount}
+              </span>
+            ) : customHtmlScenesCount > 0 ? (
+              <span className="shrink-0 rounded-full bg-violet-500/20 px-2 py-0.5 font-mono text-[10px] text-violet-200">
+                {customHtmlScenesCount} HTML
+              </span>
+            ) : null}
+          </button>
+
+          {/* 3. 🧰 Gelişmiş Araçlar */}
+          <button
+            type="button"
+            onClick={() => {
+              setAdvancedToolsTab('all');
+              setAdvancedToolsOpen(true);
+            }}
+            className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.12] bg-[#0B0F17] px-3.5 py-2.5 text-left text-xs font-semibold text-[#E2E8F0] transition-colors hover:border-white/[0.24] hover:bg-[#1A2230]"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              {isAutoFilling ||
+              isFillingMultiClips ||
+              isRenderingAllMotion ||
+              isAiBotActive ||
+              isFillingAiFromArchive ||
+              isRealigning ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-cyan-300" />
+              ) : (
+                <Wrench className="h-4 w-4 shrink-0 text-[#94A3B8]" />
               )}
+              <span className="truncate">🧰 Gelişmiş Araçlar</span>
+            </span>
+            {(isAutoFilling ||
+              isFillingMultiClips ||
+              isRenderingAllMotion ||
+              isAiBotActive ||
+              isFillingAiFromArchive) && (
+              <span className="shrink-0 rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-semibold text-cyan-200">
+                Çalışıyor
+              </span>
+            )}
+          </button>
+
+          {/* 4. 🎬 Dışa Aktar → */}
+          <button
+            type="button"
+            onClick={onProceedToExport}
+            className="flex items-center justify-center gap-2 rounded-lg bg-[#D99B26] px-4 py-2.5 text-xs font-bold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E5AA38]"
+          >
+            <span>🎬 Dışa Aktar</span>
+            <ArrowRight className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Compact Live AIStudioBot Activity Strip (visible only while running) */}
+        {isAiBotActive && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-400/35 bg-cyan-950/25 px-3 py-2 text-xs text-cyan-100">
+            <div className="flex min-w-0 items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" />
+              <span className="truncate font-medium">
+                🤖 YZ Bot çalışıyor: {aiBotJob?.currentStage || 'Hazırlanıyor...'}
+              </span>
             </div>
-
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-12 md:items-end">
-              {/* Start Time Input + Playhead Capture */}
-              <div className="space-y-1 md:col-span-5">
-                <label htmlFor="ripple-from-sec" className="block text-[11px] font-medium text-[#CBD5E1]">
-                  Başlangıç Zamanı (mm:ss, hh:mm:ss veya saniye)
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    id="ripple-from-sec"
-                    type="text"
-                    value={timeShiftFromInput}
-                    onChange={(e) => setTimeShiftFromInput(e.target.value)}
-                    placeholder="08:41 veya 521.5"
-                    className="w-32 rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleCapturePlayheadForShift}
-                    className="flex items-center gap-1 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
-                  >
-                    <span>📍 Oynatıcı Zamanını Al ({formatMMSS(playheadSec)})</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Delta Input + Quick Chips */}
-              <div className="space-y-1 md:col-span-4">
-                <label htmlFor="ripple-delta-sec" className="block text-[11px] font-medium text-[#CBD5E1]">
-                  Kaydırma Miktarı (± saniye)
-                </label>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <input
-                    id="ripple-delta-sec"
-                    type="text"
-                    value={timeShiftDeltaInput}
-                    onChange={(e) => setTimeShiftDeltaInput(e.target.value)}
-                    placeholder="+1.75 veya -2.0"
-                    className="w-24 rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
-                  />
-                  {(['+1.75', '+2.0', '-2.0'] as const).map((chip) => (
-                    <button
-                      key={chip}
-                      type="button"
-                      onClick={() => setTimeShiftDeltaInput(chip)}
-                      className={`rounded border px-2 py-1 font-mono text-[11px] tabular-nums transition-colors ${
-                        timeShiftDeltaInput.trim() === chip
-                          ? 'border-[#D99B26]/60 bg-[#D99B26]/20 font-semibold text-[#FDE68A]'
-                          : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
-                      }`}
-                    >
-                      {chip} sn
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Apply CTA */}
-              <div className="flex items-center justify-end gap-2 md:col-span-3">
-                <button
-                  type="button"
-                  disabled={
-                    parsedTimeShiftFromSec === null ||
-                    parsedTimeShiftDeltaSec === null ||
-                    Math.abs(parsedTimeShiftDeltaSec) < 0.01 ||
-                    scenes.length === 0
-                  }
-                  onClick={handleApplyTimeShift}
-                  className="w-full rounded-md bg-[#D99B26] px-3.5 py-2 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  Kaydırmayı Uygula
-                </button>
-              </div>
-            </div>
-
-            {/* Live Impact Preview */}
-            <div className="rounded border border-white/[0.07] bg-[#131924]/80 px-3 py-2 text-[11px]">
-              {parsedTimeShiftFromSec === null ? (
-                <span className="text-rose-300">
-                  Geçersiz başlangıç zamanı formatı. Örnek: 08:41, 00:08:41 veya 521.5
-                </span>
-              ) : parsedTimeShiftDeltaSec === null || Math.abs(parsedTimeShiftDeltaSec) < 0.01 ? (
-                <span className="text-[#94A3B8]">
-                  Canlı önizleme için sıfırdan farklı bir ± saniye kaydırma değeri girin.
-                </span>
-              ) : timeShiftPreview ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[#CBD5E1]">
-                  <span>
-                    <strong className="font-mono text-[#FDE68A]">
-                      {formatMMSS(parsedTimeShiftFromSec)}
-                    </strong>{' '}
-                    sonrası{' '}
-                    <strong className="font-mono text-[#FDE68A]">
-                      {parsedTimeShiftDeltaSec >= 0 ? '+' : ''}
-                      {parsedTimeShiftDeltaSec.toFixed(2)} sn
-                    </strong>{' '}
-                    → Etkilenecek:{' '}
-                    <span className="font-mono text-[#F1F5F9]">
-                      {timeShiftPreview.affectedCounts.scenes} sahne
-                    </span>
-                    {' · '}
-                    <span className="font-mono text-[#F1F5F9]">
-                      {timeShiftPreview.affectedCounts.chapterTitles} başlık
-                    </span>
-                    {' · '}
-                    <span className="font-mono text-[#F1F5F9]">
-                      {timeShiftPreview.affectedCounts.dialogueSubtitles} seçme altyazı
-                    </span>
-                    {' · '}
-                    <span className="font-mono text-[#F1F5F9]">
-                      {timeShiftPreview.affectedCounts.transcript} transkript
-                    </span>
-                    {' · '}
-                    <span className="font-mono text-[#F1F5F9]">
-                      {timeShiftPreview.affectedCounts.sfxTrack} SFX
-                    </span>
-                  </span>
-                  <span className="font-mono text-[#94A3B8]">
-                    Yeni toplam: {formatMMSS(timeShiftPreview.newTotalDurationSec)}
-                  </span>
-                </div>
-              ) : null}
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdvancedToolsTab('aibot');
+                  setAdvancedToolsOpen(true);
+                }}
+                className="rounded border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/25"
+              >
+                Logları Gör
+              </button>
+              <button
+                type="button"
+                disabled={isStoppingAiBot}
+                onClick={() => void handleStopAiBotAutopilot()}
+                className="rounded border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+              >
+                ⏹️ Durdur
+              </button>
             </div>
           </div>
         )}
@@ -2826,7 +2714,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         {/* Auto-Fill / Save Feedback Strips */}
         {aiSyncBanner && (
           <div
-            className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+            className={`flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
               aiSyncBanner.kind === 'success'
                 ? 'border-cyan-400/35 bg-cyan-950/25 text-cyan-100'
                 : aiSyncBanner.kind === 'warning'
@@ -2834,301 +2722,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   : 'border-rose-500/30 bg-rose-950/25 text-rose-200'
             }`}
           >
-            {aiSyncBanner.kind === 'success' ? (
-              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-300" />
-            ) : (
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            )}
-            <span>{aiSyncBanner.message}</span>
-          </div>
-        )}
-
-        {/* Cila 3A: One-Click AI Media Autopilot Panel (Auto Chrome CDP + Live Logs + Auto Sync) */}
-        {totalAiScenesCount > 0 && (
-          <div className="space-y-3 rounded-lg border border-cyan-400/30 bg-gradient-to-br from-[#0F1B2B] via-[#0E1624] to-[#0B0F17] p-3.5 shadow-md shadow-black/25">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
-                  <Bot className="h-3.5 w-3.5 text-cyan-300" />
-                  🤖 Tek-Tık YZ Medya Otopilotu
-                </span>
-                <span className="text-[11px] text-[#94A3B8]">
-                  Eksik:{' '}
-                  <span className="font-mono font-semibold text-[#FDE68A]">
-                    {missingAiImagesCount} Resim
-                  </span>
-                  {!isAiVideoDisabled && (
-                    <>
-                      {' '}
-                      ·{' '}
-                      <span className="font-mono font-semibold text-violet-300">
-                        {missingAiVideosCount} Video
-                      </span>
-                    </>
-                  )}
-                </span>
-                {aiBotJob && aiBotJob.status !== 'idle' && (
-                  <span
-                    className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                      aiBotJob.status === 'done'
-                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                        : aiBotJob.status === 'error'
-                          ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
-                          : aiBotJob.status === 'stopped'
-                            ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
-                            : 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
-                    }`}
-                  >
-                    {aiBotJob.status === 'launching_chrome'
-                      ? 'Chrome Açılıyor...'
-                      : aiBotJob.status === 'running'
-                        ? 'Çalışıyor'
-                        : aiBotJob.status === 'done'
-                          ? 'Tamamlandı'
-                          : aiBotJob.status === 'stopped'
-                            ? 'Durduruldu'
-                            : 'Hata'}
-                  </span>
-                )}
-              </div>
-
-              {/* Compact Autopilot Settings */}
-              <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                <label className="flex items-center gap-1 text-[#94A3B8]">
-                  <span>Görsel:</span>
-                  <select
-                    disabled={isAiBotActive}
-                    value={aiBotImagePlatform}
-                    onChange={(e) =>
-                      setAiBotImagePlatform(
-                        e.target.value === 'gemini' ? 'gemini' : 'aistudio'
-                      )
-                    }
-                    className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
-                  >
-                    <option value="aistudio">AI Studio</option>
-                    <option value="gemini">Gemini Web</option>
-                  </select>
-                </label>
-
-                {!isAiVideoDisabled && (
-                  <label className="flex items-center gap-1 text-[#94A3B8]">
-                    <span>Video:</span>
-                    <select
-                      disabled={isAiBotActive}
-                      value={aiBotVideoModel}
-                      onChange={(e) =>
-                        setAiBotVideoModel(e.target.value === 'veo' ? 'veo' : 'omni')
-                      }
-                      className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
-                    >
-                      <option value="omni">Omni Flash 1.2</option>
-                      <option value="veo">Veo 3.1 Lite</option>
-                    </select>
-                  </label>
-                )}
-
-                <label className="flex cursor-pointer items-center gap-1.5 rounded border border-white/[0.08] bg-[#131924]/80 px-2 py-0.5 text-[11px] text-[#CBD5E1]">
-                  <input
-                    type="checkbox"
-                    disabled={isAiBotActive}
-                    checked={aiBotAutoCloseChrome}
-                    onChange={(e) => setAiBotAutoCloseChrome(e.target.checked)}
-                    className="accent-cyan-400"
-                  />
-                  <span>İşi bitince bot Chrome penceresini otomatik kapat</span>
-                </label>
-              </div>
-            </div>
-
-            {/* One-Click Action Buttons + Stop Button (hides Flow controls when YZ Video = 0%) */}
-            <div className="flex flex-wrap items-center gap-2">
-              {!isAiVideoDisabled && (
-                <button
-                  type="button"
-                  disabled={isAiBotActive || scenes.length === 0}
-                  onClick={() => void handleStartAiBotAutopilot('images')}
-                  className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
-                  <span>🖼️ YZ Resimleri Üret</span>
-                </button>
+            <div className="flex items-start gap-2">
+              {aiSyncBanner.kind === 'success' ? (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-300" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               )}
-
-              {!isAiVideoDisabled && (
-                <button
-                  type="button"
-                  disabled={isAiBotActive || scenes.length === 0}
-                  onClick={() => void handleStartAiBotAutopilot('videos')}
-                  className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <Film className="h-3.5 w-3.5 text-violet-300" />
-                  <span>🎬 Flow Videoları Üret</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                disabled={isAiBotActive || scenes.length === 0}
-                onClick={() => void handleStartAiBotAutopilot(isAiVideoDisabled ? 'images' : 'all')}
-                className="flex items-center gap-1.5 rounded-md bg-cyan-500 px-3.5 py-1.5 text-xs font-bold text-[#071019] shadow-sm shadow-cyan-500/20 transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {isAiBotActive ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Rocket className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {isAiVideoDisabled
-                    ? '🚀 YZ Resimleri Otomatik Üret'
-                    : '🚀 Hepsini Otomatik Üret (Resim + Video)'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                disabled={
-                  isFillingAiFromArchive ||
-                  isAiBotActive ||
-                  missingAiImagesCount + missingAiVideosCount === 0
-                }
-                onClick={() => void handleFillMissingAiFromArchive()}
-                title={
-                  isAiVideoDisabled
-                    ? 'Eksik YZ Resim sahneleri için önce yalnızca ⭐ Kendi Arşivim içinde sıkı eşleşme (2+ anlamlı terim) taraması yapar'
-                    : 'Eksik YZ Video ve YZ Resim sahneleri için önce yalnızca ⭐ Kendi Arşivim içinde sıkı eşleşme (2+ anlamlı terim) taraması yapar'
-                }
-                className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                {isFillingAiFromArchive ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-300" />
-                    <span>Arşiv Taranıyor...</span>
-                  </>
-                ) : (
-                  <>
-                    <FolderSearch className="h-3.5 w-3.5 text-amber-300" />
-                    <span>
-                      🔍 Arşivden Eksik YZ Sahnelerini Doldur
-                      {missingAiImagesCount + missingAiVideosCount > 0
-                        ? ` (${missingAiImagesCount + missingAiVideosCount})`
-                        : ''}
-                    </span>
-                  </>
-                )}
-              </button>
-
-              {isAiBotActive && (
-                <button
-                  type="button"
-                  disabled={isStoppingAiBot}
-                  onClick={() => void handleStopAiBotAutopilot()}
-                  className="ml-auto flex items-center gap-1.5 rounded-md border border-rose-400/50 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:opacity-50"
-                >
-                  {isStoppingAiBot ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Square className="h-3 w-3 fill-current" />
-                  )}
-                  <span>⏹️ Durdur</span>
-                </button>
-              )}
-            </div>
-
-            {aiBotError && (
-              <div className="flex items-start gap-2 rounded border border-rose-500/35 bg-rose-950/30 px-2.5 py-1.5 text-xs text-rose-200">
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-                <span className="break-words">{aiBotError}</span>
-              </div>
-            )}
-
-            {/* Live Autopilot Terminal Log Box */}
-            {aiBotJob && aiBotJob.status !== 'idle' && (
-              <div className="space-y-2 rounded-md border border-white/[0.08] bg-[#070B12] p-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-2 text-[#E2E8F0]">
-                    {isAiBotActive ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
-                    ) : (
-                      <Terminal className="h-3.5 w-3.5 text-cyan-400" />
-                    )}
-                    <span className="font-medium">{aiBotJob.currentStage}</span>
-                  </div>
-                  <div className="flex items-center gap-2.5 font-mono text-[10px] text-[#94A3B8]">
-                    <span>
-                      Resim: <strong className="text-[#FDE68A]">{aiBotJob.generatedImagesCount}</strong>
-                    </span>
-                    {!isAiVideoDisabled && (
-                      <span>
-                        Video: <strong className="text-violet-300">{aiBotJob.generatedVideosCount}</strong>
-                      </span>
-                    )}
-                    <span>
-                      Chrome:{' '}
-                      <strong className="text-cyan-300">
-                        {aiBotJob.weLaunchedChrome ? 'Bot Başlattı' : 'Mevcut Oturum'}
-                      </strong>
-                    </span>
-                  </div>
-                </div>
-
-                {aiBotJob.logs.length > 0 && (
-                  <div className="max-h-40 overflow-y-auto rounded border border-white/[0.06] bg-black/55 p-2.5 font-mono text-[11px] leading-relaxed text-[#CBD5E1]">
-                    {aiBotJob.logs.map((line, i) => (
-                      <div
-                        key={`${i}-${line.slice(0, 14)}`}
-                        className={
-                          /HATA|Error|Traceback|KOTA/i.test(line)
-                            ? 'text-rose-300'
-                            : /BASARILI|tamamlandi|kaydedildi|indirildi/i.test(line)
-                              ? 'text-emerald-300'
-                              : /\[Otopilot\]|Sahne/i.test(line)
-                                ? 'text-cyan-200'
-                                : 'text-[#94A3B8]'
-                        }
-                      >
-                        {line}
-                      </div>
-                    ))}
-                    <div ref={aiBotLogEndRef} />
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {totalAiScenesCount > 0 && (missingAiImagesCount > 0 || missingAiVideosCount > 0) && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-cyan-500/20 bg-[#0B0F17]/80 px-3 py-2 text-[11px] text-[#94A3B8]">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-              <Terminal className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-              <span className="text-[#CBD5E1]">
-                {isAiVideoDisabled
-                  ? `Eksik YZ resim (${missingAiImagesCount} Resim) için `
-                  : `Eksik YZ medya (${missingAiImagesCount} Resim, ${missingAiVideosCount} Video) için `}
-                <span className="font-mono text-cyan-200">AIStudioBot</span> komutu:
-              </span>
-              <code className="max-w-full truncate rounded border border-white/[0.08] bg-[#131924] px-2 py-0.5 font-mono text-[11px] text-[#FDE68A]">
-                {aiBotCliCommand}
-              </code>
+              <span>{aiSyncBanner.message}</span>
             </div>
             <button
               type="button"
-              onClick={() => void handleCopyAiBotCommand()}
-              title="AIStudioBot CLI komutunu panoya kopyala (önce timeline.json'ı proje klasörüne kaydedin)"
-              className="flex shrink-0 items-center gap-1 rounded border border-cyan-400/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20"
+              onClick={() => setAiSyncBanner(null)}
+              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
             >
-              {copiedBotCmd ? (
-                <>
-                  <Check className="h-3 w-3 text-emerald-400" />
-                  <span className="text-emerald-300">Kopyalandı</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" />
-                  <span>Komutu Kopyala</span>
-                </>
-              )}
+              ✕
             </button>
           </div>
         )}
@@ -3151,7 +2758,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
         {autoFillBanner && (
           <div
-            className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+            className={`flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
               autoFillBanner.kind === 'success'
                 ? 'border-emerald-500/30 bg-emerald-950/25 text-emerald-200'
                 : autoFillBanner.kind === 'warning'
@@ -3159,12 +2766,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   : 'border-rose-500/30 bg-rose-950/25 text-rose-200'
             }`}
           >
-            {autoFillBanner.kind === 'success' ? (
-              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            ) : (
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            )}
-            <span>{autoFillBanner.message}</span>
+            <div className="flex items-start gap-2">
+              {autoFillBanner.kind === 'success' ? (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{autoFillBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAutoFillBanner(null)}
+              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
           </div>
         )}
 
@@ -3215,7 +2831,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
         {motionBanner && (
           <div
-            className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+            className={`flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
               motionBanner.kind === 'success'
                 ? 'border-violet-400/35 bg-violet-950/25 text-violet-100'
                 : motionBanner.kind === 'warning'
@@ -3223,46 +2839,73 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   : 'border-rose-500/30 bg-rose-950/25 text-rose-200'
             }`}
           >
-            {motionBanner.kind === 'success' ? (
-              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-300" />
-            ) : (
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-            )}
-            <span>{motionBanner.message}</span>
+            <div className="flex items-start gap-2">
+              {motionBanner.kind === 'success' ? (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-300" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              )}
+              <span>{motionBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMotionBanner(null)}
+              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
           </div>
         )}
 
         {sfxBanner && (
           <div
-            className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+            className={`flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
               sfxBanner.kind === 'success'
                 ? 'border-sky-400/35 bg-sky-950/25 text-sky-100'
                 : 'border-amber-500/30 bg-amber-950/25 text-amber-200'
             }`}
           >
-            {sfxBanner.kind === 'success' ? (
-              <Volume2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-300" />
-            ) : (
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
-            )}
-            <span>{sfxBanner.message}</span>
+            <div className="flex items-start gap-2">
+              {sfxBanner.kind === 'success' ? (
+                <Volume2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-300" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              )}
+              <span>{sfxBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSfxBanner(null)}
+              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
           </div>
         )}
 
         {saveTimelineBanner && (
           <div
-            className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+            className={`flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
               saveTimelineBanner.kind === 'success'
                 ? 'border-emerald-500/30 bg-emerald-950/25 text-emerald-200'
                 : 'border-rose-500/30 bg-rose-950/25 text-rose-200'
             }`}
           >
-            {saveTimelineBanner.kind === 'success' ? (
-              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            ) : (
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-            )}
-            <span>{saveTimelineBanner.message}</span>
+            <div className="flex items-start gap-2">
+              {saveTimelineBanner.kind === 'success' ? (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              )}
+              <span>{saveTimelineBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveTimelineBanner(null)}
+              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
           </div>
         )}
 
@@ -3275,121 +2918,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           compact
           hideZeroAiVideo={isAiVideoDisabled}
         />
-
-        {/* Row 3: Zoom Speed Slider + Timeline Stats + Transcript + Export */}
-        <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
-          {/* 1. Global Constant Zoom Speed Slider + 5 Presets */}
-          <div className="flex flex-1 flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <span className="text-xs font-medium text-[#CBD5E1]">
-                  Genel Kamera / Zoom Hızı
-                </span>
-                <span className="font-mono text-sm font-semibold tabular-nums text-[#D99B26]">
-                  {formatZoomSpeedPct(zoomSpeedPerSec)}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {ZOOM_SPEED_PRESETS.map((preset) => {
-                  const selected = Math.abs(zoomSpeedPerSec - preset.speedPerSec) < 0.0001;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => onChangeZoomSpeed(preset.speedPerSec)}
-                      className={`rounded border px-2 py-1 text-[11px] transition-colors ${
-                        selected
-                          ? 'border-[#D99B26]/60 bg-[#D99B26]/15 font-medium text-[#F1F5F9]'
-                          : 'border-white/[0.07] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
-                      }`}
-                    >
-                      <span>{preset.label}</span>{' '}
-                      <span className="font-mono tabular-nums text-[#64748B]">
-                        {preset.pctLabel}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%0.10</span>
-              <input
-                type="range"
-                aria-label="Genel Zoom Hızı (%/sn)"
-                min={0.001}
-                max={0.01}
-                step={0.0005}
-                value={zoomSpeedPerSec}
-                onChange={(e) => onChangeZoomSpeed(Number(e.target.value))}
-                className="studio-slider flex-1"
-              />
-              <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%1.00</span>
-            </div>
-          </div>
-
-          {/* Divider */}
-          <div className="hidden h-12 w-px bg-white/[0.08] xl:block" />
-
-          {/* 2. Dissolve + Total Duration & Scene Count + Transcript Toggle + Export */}
-          <div className="flex flex-wrap items-center justify-between gap-4 xl:justify-end">
-            <div className="flex items-center gap-5 border-t border-white/[0.06] pt-3 xl:border-t-0 xl:pt-0">
-              <div>
-                <p className="text-[11px] text-[#64748B]">Geçiş</p>
-                <p className="font-mono text-xs font-medium tabular-nums text-[#E2E8F0]">
-                  {dissolveSec.toFixed(1)} sn Dissolve
-                </p>
-              </div>
-              <div className="h-6 w-px bg-white/[0.08]" />
-              <div>
-                <p className="text-[11px] text-[#64748B]">Toplam Süre</p>
-                <p className="font-mono text-xs font-medium tabular-nums text-[#E2E8F0]">
-                  {formatMMSS(totalAudioDuration)}
-                </p>
-              </div>
-              <div className="h-6 w-px bg-white/[0.08]" />
-              <div>
-                <p className="text-[11px] text-[#64748B]">Sahne</p>
-                <p className="font-mono text-xs font-medium tabular-nums text-[#E2E8F0]">
-                  {scenes.length} adet
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              {transcriptSegments.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowTranscript((v) => !v)}
-                  className={`flex items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium transition-colors ${
-                    showTranscript
-                      ? 'border-[#D99B26]/40 bg-[#D99B26]/10 text-[#F1F5F9]'
-                      : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
-                  }`}
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  <span>Transkript</span>
-                  {showTranscript ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onProceedToExport}
-                className="flex items-center gap-1.5 rounded-md bg-[#D99B26] px-4 py-2 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38]"
-              >
-                <span>Dışa Aktar</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        </div>
 
         {/* Collapsible Transcript & .SRT Drawer */}
         {showTranscript && transcriptSegments.length > 0 && (
@@ -3433,30 +2961,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             Canlı 16:9 önizleme için yerel anlatım sesini veya elinizdeki YZ görsellerini bağlayabilirsiniz:
           </p>
           <div className="flex items-center gap-2">
-            <input
-              ref={reattachAudioInputRef}
-              type="file"
-              accept=".mp3,.wav,.m4a,.aac,.flac,audio/*"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) onReattachAudio(file);
-                e.target.value = '';
-              }}
-            />
-            <input
-              ref={reattachImagesInputRef}
-              type="file"
-              multiple
-              accept="image/*,.png,.jpg,.jpeg,.webp"
-              className="hidden"
-              onChange={(e) => {
-                const list = Array.from(e.target.files || []);
-                if (list.length > 0) onReattachImages(list);
-                e.target.value = '';
-              }}
-            />
-
             {!audioObjectUrl && (
               <button
                 type="button"
@@ -3889,25 +3393,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               Her sahnenin görsel tipini, kamera hareketini veya doğal video/resim adaylarını doğrudan düzenleyebilirsiniz.
             </p>
           </div>
-
-          <div className="flex items-center gap-2">
-            {transcriptSegments.length > 0 && (
-              <button
-                type="button"
-                disabled={isRealigning}
-                onClick={onRealignWithHydrogen}
-                title="Mevcut transkripti yeniden çıkarmadan yalnızca sahneleri gemini-4-hydrogen ile tekrar eşleştir"
-                className="flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 text-[#D99B26] ${isRealigning ? 'animate-spin' : ''}`}
-                />
-                <span>
-                  {isRealigning ? 'Eşleştiriliyor...' : 'Hydrogen ile Yeniden Eşleştir'}
-                </span>
-              </button>
-            )}
-          </div>
         </div>
 
         {/* Optional Re-alignment Status / Error Strip */}
@@ -4336,6 +3821,802 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           })}
         </div>
       </section>
+
+      {/* 🎨 Görsel & Metin Rötuşları Modalı (2 Sekme: YZ Görselleri + custom_html Animasyon Metinleri) */}
+      <VisualTextRetouchModal
+        open={retouchModalOpen}
+        initialTab={retouchInitialTab}
+        projectSlug={projectSlug}
+        scenes={scenes}
+        imageUrlByFilename={imageUrlByFilename}
+        imageUrlByOrderNumber={imageUrlByOrderNumber}
+        mediaCacheBust={mediaCacheBust}
+        readyNaturalScenesCount={readyNaturalScenesCount}
+        isRunningVisionAudit={isRunningVisionAudit}
+        visionAuditReport={visionAuditReport}
+        onClose={() => setRetouchModalOpen(false)}
+        onOpenVisionAudit={() => setVisionAuditOpen(true)}
+        onRunVisionAudit={() => void handleRunVisionAuditNatural()}
+        onJumpToScene={(scene) =>
+          jumpToTimelineScene({ sceneId: scene.id, orderNumber: scene.orderNumber })
+        }
+        onEditMotionSceneText={(scene) => {
+          setOpenStockPickerSceneId(null);
+          setOpenMotionEditorSceneId(scene.id);
+          jumpToTimelineScene({ sceneId: scene.id, orderNumber: scene.orderNumber });
+        }}
+        onOpenAiBotTools={() => {
+          setAdvancedToolsTab('aibot');
+          setAdvancedToolsOpen(true);
+        }}
+        onReattachLocalImages={() => reattachImagesInputRef.current?.click()}
+      />
+
+      {/* 🧰 Gelişmiş Araçlar Modalı (Kategorili Teknik Araçlar) */}
+      {advancedToolsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-5 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Gelişmiş Araçlar"
+          onClick={() => setAdvancedToolsOpen(false)}
+        >
+          <div
+            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-white/[0.1] bg-[#0F1520] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-[#131924] px-5 py-3.5">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#D99B26]/35 bg-[#D99B26]/10 text-[#D99B26]">
+                  <Wrench className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="truncate font-display text-base font-semibold text-[#F1F5F9]">
+                    🧰 Gelişmiş Araçlar
+                  </h2>
+                  <p className="truncate text-xs text-[#94A3B8]">
+                    Stok indirme, YZ bot otopilotu, animasyon render, SFX, zaman kaydırma ve kamera hızı.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdvancedToolsOpen(false)}
+                aria-label="Gelişmiş Araçları kapat"
+                className="shrink-0 rounded-lg border border-white/[0.08] p-1.5 text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Category Filter Tabs */}
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.08] bg-[#0B0F17]/75 px-5 py-2.5">
+              {(
+                [
+                  { id: 'all', label: 'Tümü' },
+                  { id: 'media', label: '📦 Medya & Stok' },
+                  { id: 'aibot', label: '🤖 YZ Görsel Botu' },
+                  { id: 'motion_sfx', label: '🎬 Animasyon & SFX' },
+                  { id: 'timing_audio', label: '⏱️ Zamanlama & Ses' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setAdvancedToolsTab(tab.id)}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    advancedToolsTab === tab.id
+                      ? 'border-[#D99B26]/50 bg-[#D99B26]/15 text-[#FDE68A]'
+                      : 'border-white/[0.07] bg-[#131924] text-[#94A3B8] hover:border-white/[0.16] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 space-y-4 overflow-y-auto p-5">
+              {/* GROUP 1: 📦 Medya & Stok */}
+              {(advancedToolsTab === 'all' || advancedToolsTab === 'media') && (
+                <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#131924] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-emerald-200">
+                        📦 Medya &amp; Stok
+                      </h3>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Kendi Arşivim → Pexels → Pixabay → Wikimedia otomatik medya doldurma, 2. klip ve kalite denetimi.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isAutoFilling || stockScenesStats.totalStock === 0}
+                      onClick={() => void handleAutoFillAllStock()}
+                      className="flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isAutoFilling ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+                          <span>Doğal Medyalar İndiriliyor...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                          <span>
+                            Tüm Doğal Video &amp; Resimleri Bul
+                            {stockScenesStats.missingStock > 0
+                              ? ` (${stockScenesStats.missingStock})`
+                              : ''}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        isFillingMultiClips ||
+                        isAutoFilling ||
+                        stockScenesStats.readyStockVideo === 0
+                      }
+                      onClick={() => void handleFillShortVideoMultiClips()}
+                      className="flex items-center gap-1.5 rounded-md border border-teal-500/40 bg-teal-500/15 px-3 py-2 text-xs font-semibold text-teal-100 transition-colors hover:bg-teal-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isFillingMultiClips ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-300" />
+                          <span>2. Klipler Aranıyor...</span>
+                        </>
+                      ) : (
+                        <span>🔗 Kısa Videolara 2. Klip Ekle</span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        isFillingAiFromArchive ||
+                        isAiBotActive ||
+                        missingAiImagesCount + missingAiVideosCount === 0
+                      }
+                      onClick={() => void handleFillMissingAiFromArchive()}
+                      className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isFillingAiFromArchive ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-300" />
+                          <span>Arşiv Taranıyor...</span>
+                        </>
+                      ) : (
+                        <>
+                          <FolderSearch className="h-3.5 w-3.5 text-amber-300" />
+                          <span>
+                            🔍 Arşivden Doldur
+                            {missingAiImagesCount + missingAiVideosCount > 0
+                              ? ` (${missingAiImagesCount + missingAiVideosCount})`
+                              : ''}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isSyncingAiBot || scenes.length === 0}
+                      onClick={() => void handleSyncAiBotMedia({ silent: false })}
+                      className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-cyan-400/45 hover:text-cyan-200 disabled:opacity-45"
+                    >
+                      {isSyncingAiBot ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5 text-cyan-300/80" />
+                      )}
+                      <span>{isSyncingAiBot ? 'Senkronize...' : 'Oto-Senkron'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isRunningVisionAudit || readyNaturalScenesCount === 0}
+                      onClick={() => {
+                        setAdvancedToolsOpen(false);
+                        void handleRunVisionAuditNatural();
+                      }}
+                      className="flex items-center gap-1.5 rounded-md border border-fuchsia-400/45 bg-fuchsia-500/15 px-3 py-2 text-xs font-semibold text-fuchsia-100 transition-colors hover:bg-fuchsia-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-fuchsia-300" />
+                      <span>
+                        👁️ YZ Görsel Editörü
+                        {readyNaturalScenesCount > 0 ? ` (${readyNaturalScenesCount})` : ''}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* GROUP 2: 🤖 YZ Görsel Botu (AIStudioBot Autopilot) */}
+              {(advancedToolsTab === 'all' || advancedToolsTab === 'aibot') && (
+                <div className="space-y-3 rounded-xl border border-cyan-400/30 bg-gradient-to-br from-[#0F1B2B] via-[#0E1624] to-[#0B0F17] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
+                        <Bot className="h-3.5 w-3.5 text-cyan-300" />
+                        🤖 Tek-Tık YZ Medya Otopilotu
+                      </span>
+                      <span className="text-[11px] text-[#94A3B8]">
+                        Eksik:{' '}
+                        <span className="font-mono font-semibold text-[#FDE68A]">
+                          {missingAiImagesCount} Resim
+                        </span>
+                        {!isAiVideoDisabled && (
+                          <>
+                            {' '}
+                            ·{' '}
+                            <span className="font-mono font-semibold text-violet-300">
+                              {missingAiVideosCount} Video
+                            </span>
+                          </>
+                        )}
+                      </span>
+                      {aiBotJob && aiBotJob.status !== 'idle' && (
+                        <span
+                          className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                            aiBotJob.status === 'done'
+                              ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                              : aiBotJob.status === 'error'
+                                ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+                                : aiBotJob.status === 'stopped'
+                                  ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                                  : 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
+                          }`}
+                        >
+                          {aiBotJob.status === 'launching_chrome'
+                            ? 'Chrome Açılıyor...'
+                            : aiBotJob.status === 'running'
+                              ? 'Çalışıyor'
+                              : aiBotJob.status === 'done'
+                                ? 'Tamamlandı'
+                                : aiBotJob.status === 'stopped'
+                                  ? 'Durduruldu'
+                                  : 'Hata'}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Autopilot Platform Settings */}
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <label className="flex items-center gap-1 text-[#94A3B8]">
+                        <span>Görsel:</span>
+                        <select
+                          disabled={isAiBotActive}
+                          value={aiBotImagePlatform}
+                          onChange={(e) =>
+                            setAiBotImagePlatform(
+                              e.target.value === 'gemini' ? 'gemini' : 'aistudio'
+                            )
+                          }
+                          className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
+                        >
+                          <option value="aistudio">AI Studio</option>
+                          <option value="gemini">Gemini Web</option>
+                        </select>
+                      </label>
+
+                      {!isAiVideoDisabled && (
+                        <label className="flex items-center gap-1 text-[#94A3B8]">
+                          <span>Video:</span>
+                          <select
+                            disabled={isAiBotActive}
+                            value={aiBotVideoModel}
+                            onChange={(e) =>
+                              setAiBotVideoModel(e.target.value === 'veo' ? 'veo' : 'omni')
+                            }
+                            className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
+                          >
+                            <option value="omni">Omni Flash 1.2</option>
+                            <option value="veo">Veo 3.1 Lite</option>
+                          </select>
+                        </label>
+                      )}
+
+                      <label className="flex cursor-pointer items-center gap-1.5 rounded border border-white/[0.08] bg-[#131924]/80 px-2 py-0.5 text-[11px] text-[#CBD5E1]">
+                        <input
+                          type="checkbox"
+                          disabled={isAiBotActive}
+                          checked={aiBotAutoCloseChrome}
+                          onChange={(e) => setAiBotAutoCloseChrome(e.target.checked)}
+                          className="accent-cyan-400"
+                        />
+                        <span>İşi bitince Chrome&apos;u kapat</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {totalAiScenesCount === 0 ? (
+                    <p className="text-xs text-[#94A3B8]">
+                      Bu projede YZ Resim / YZ Video tipinde sahne bulunmuyor.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!isAiVideoDisabled && (
+                          <button
+                            type="button"
+                            disabled={isAiBotActive || scenes.length === 0}
+                            onClick={() => void handleStartAiBotAutopilot('images')}
+                            className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
+                            <span>🖼️ YZ Resimleri Üret</span>
+                          </button>
+                        )}
+
+                        {!isAiVideoDisabled && (
+                          <button
+                            type="button"
+                            disabled={isAiBotActive || scenes.length === 0}
+                            onClick={() => void handleStartAiBotAutopilot('videos')}
+                            className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <Film className="h-3.5 w-3.5 text-violet-300" />
+                            <span>🎬 Flow Videoları Üret</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={isAiBotActive || scenes.length === 0}
+                          onClick={() =>
+                            void handleStartAiBotAutopilot(isAiVideoDisabled ? 'images' : 'all')
+                          }
+                          className="flex items-center gap-1.5 rounded-md bg-cyan-500 px-3.5 py-1.5 text-xs font-bold text-[#071019] shadow-sm shadow-cyan-500/20 transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {isAiBotActive ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Rocket className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {isAiVideoDisabled
+                              ? '🚀 YZ Resimleri Üret'
+                              : '🚀 Hepsini Otomatik Üret'}
+                          </span>
+                        </button>
+
+                        {isAiBotActive && (
+                          <button
+                            type="button"
+                            disabled={isStoppingAiBot}
+                            onClick={() => void handleStopAiBotAutopilot()}
+                            className="ml-auto flex items-center gap-1.5 rounded-md border border-rose-400/50 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:opacity-50"
+                          >
+                            {isStoppingAiBot ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Square className="h-3 w-3 fill-current" />
+                            )}
+                            <span>⏹️ Durdur</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {aiBotError && (
+                        <div className="flex items-start gap-2 rounded border border-rose-500/35 bg-rose-950/30 px-2.5 py-1.5 text-xs text-rose-200">
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                          <span className="break-words">{aiBotError}</span>
+                        </div>
+                      )}
+
+                      {aiBotJob && aiBotJob.status !== 'idle' && (
+                        <div className="space-y-2 rounded-md border border-white/[0.08] bg-[#070B12] p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex items-center gap-2 text-[#E2E8F0]">
+                              {isAiBotActive ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+                              ) : (
+                                <Terminal className="h-3.5 w-3.5 text-cyan-400" />
+                              )}
+                              <span className="font-medium">{aiBotJob.currentStage}</span>
+                            </div>
+                            <div className="flex items-center gap-2.5 font-mono text-[10px] text-[#94A3B8]">
+                              <span>
+                                Resim:{' '}
+                                <strong className="text-[#FDE68A]">
+                                  {aiBotJob.generatedImagesCount}
+                                </strong>
+                              </span>
+                              {!isAiVideoDisabled && (
+                                <span>
+                                  Video:{' '}
+                                  <strong className="text-violet-300">
+                                    {aiBotJob.generatedVideosCount}
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {aiBotJob.logs.length > 0 && (
+                            <div className="max-h-40 overflow-y-auto rounded border border-white/[0.06] bg-black/55 p-2.5 font-mono text-[11px] leading-relaxed text-[#CBD5E1]">
+                              {aiBotJob.logs.map((line, i) => (
+                                <div
+                                  key={`${i}-${line.slice(0, 14)}`}
+                                  className={
+                                    /HATA|Error|Traceback|KOTA/i.test(line)
+                                      ? 'text-rose-300'
+                                      : /BASARILI|tamamlandi|kaydedildi|indirildi/i.test(line)
+                                        ? 'text-emerald-300'
+                                        : /\[Otopilot\]|Sahne/i.test(line)
+                                          ? 'text-cyan-200'
+                                          : 'text-[#94A3B8]'
+                                  }
+                                >
+                                  {line}
+                                </div>
+                              ))}
+                              <div ref={aiBotLogEndRef} />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {(missingAiImagesCount > 0 || missingAiVideosCount > 0) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-cyan-500/20 bg-[#0B0F17]/80 px-3 py-2 text-[11px] text-[#94A3B8]">
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <Terminal className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                            <code className="min-w-0 flex-1 truncate rounded border border-white/[0.08] bg-[#131924] px-2 py-0.5 font-mono text-[11px] text-[#FDE68A]">
+                              {aiBotCliCommand}
+                            </code>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyAiBotCommand()}
+                            className="flex shrink-0 items-center gap-1 rounded border border-cyan-400/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20"
+                          >
+                            {copiedBotCmd ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-400" />
+                                <span className="text-emerald-300">Kopyalandı</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>CLI Komutu Kopyala</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* GROUP 3: 🎬 Animasyon & SFX */}
+              {(advancedToolsTab === 'all' || advancedToolsTab === 'motion_sfx') && (
+                <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#131924] p-4">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-violet-200">
+                      🎬 Animasyon, SFX &amp; Proje Kaydı
+                    </h3>
+                    <p className="text-[11px] text-[#94A3B8]">
+                      Motion graphic MP4 render, telifsiz SFX yerleşimi ve timeline.json disk kaydı.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        isRenderingAllMotion ||
+                        Boolean(renderingMotionSceneId) ||
+                        motionScenesStats.totalMotion === 0
+                      }
+                      onClick={() => void handleRenderAllMotionGraphics()}
+                      className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isRenderingAllMotion ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-300" />
+                          <span>
+                            {motionRenderProgress
+                              ? `Render: ${motionRenderProgress.current}/${motionRenderProgress.total}`
+                              : 'Animasyonlar Hazırlanıyor...'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Wand2 className="h-3.5 w-3.5 text-violet-300" />
+                          <span>
+                            Tüm Animasyonları Render Et
+                            {motionScenesStats.missingMotion > 0
+                              ? ` (${motionScenesStats.missingMotion})`
+                              : ''}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={scenes.length === 0}
+                      onClick={handleAutoPlaceSfx}
+                      className="flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:opacity-45"
+                    >
+                      <Volume2 className="h-3.5 w-3.5 text-sky-300" />
+                      <span>
+                        SFX Yerleştir{sfxTrack.length > 0 ? ` (${sfxTrack.length})` : ''}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isSavingTimeline || scenes.length === 0}
+                      onClick={() => void handleSaveTimelineToProject()}
+                      className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/50 bg-[#D99B26]/15 px-3 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-45"
+                    >
+                      {isSavingTimeline ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                          <span>Kaydediliyor...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Save className="h-3.5 w-3.5 text-[#D99B26]" />
+                          <span>timeline.json Kaydet</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* GROUP 4: ⏱️ Zamanlama, Kamera & Ses */}
+              {(advancedToolsTab === 'all' || advancedToolsTab === 'timing_audio') && (
+                <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#131924] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-[#FDE68A]">
+                        ⏱️ Zamanlama, Kamera &amp; Ses
+                      </h3>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Genel zoom hızı, ses dosyası değişimi, yeniden eşleştirme ve zincirleme zaman kaydırma.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => replaceAudioInputRef.current?.click()}
+                        className="flex items-center gap-1.5 rounded-md border border-indigo-400/45 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition-colors hover:bg-indigo-500/25"
+                      >
+                        <span>🎵 Sesi Değiştir</span>
+                      </button>
+                      {transcriptSegments.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={isRealigning}
+                          onClick={onRealignWithHydrogen}
+                          className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 text-[#D99B26] ${isRealigning ? 'animate-spin' : ''}`}
+                          />
+                          <span>
+                            {isRealigning ? 'Eşleştiriliyor...' : 'Hydrogen ile Yeniden Eşleştir'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Global Camera / Zoom Speed Slider + 5 Presets */}
+                  <div className="space-y-2.5 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-medium text-[#CBD5E1]">
+                          Genel Kamera / Zoom Hızı
+                        </span>
+                        <span className="font-mono text-sm font-semibold tabular-nums text-[#D99B26]">
+                          {formatZoomSpeedPct(zoomSpeedPerSec)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {ZOOM_SPEED_PRESETS.map((preset) => {
+                          const selected = Math.abs(zoomSpeedPerSec - preset.speedPerSec) < 0.0001;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => onChangeZoomSpeed(preset.speedPerSec)}
+                              className={`rounded border px-2 py-1 text-[11px] transition-colors ${
+                                selected
+                                  ? 'border-[#D99B26]/60 bg-[#D99B26]/15 font-medium text-[#F1F5F9]'
+                                  : 'border-white/[0.07] bg-[#131924] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
+                              }`}
+                            >
+                              <span>{preset.label}</span>{' '}
+                              <span className="font-mono tabular-nums text-[#64748B]">
+                                {preset.pctLabel}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%0.10</span>
+                      <input
+                        type="range"
+                        aria-label="Genel Zoom Hızı (%/sn)"
+                        min={0.001}
+                        max={0.01}
+                        step={0.0005}
+                        value={zoomSpeedPerSec}
+                        onChange={(e) => onChangeZoomSpeed(Number(e.target.value))}
+                        className="studio-slider flex-1"
+                      />
+                      <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%1.00</span>
+                    </div>
+                  </div>
+
+                  {/* Ripple Time Shift (±sn) */}
+                  <div className="space-y-3 rounded-lg border border-[#D99B26]/25 bg-[#0B0F17]/85 p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-[#FDE68A]">
+                          ⏱️ Zaman Kaydır (Ripple Time Shift · ±sn)
+                        </p>
+                        <p className="text-[11px] text-[#94A3B8]">
+                          Seçilen andan sonraki tüm sahne, başlık, altyazı, transkript ve SFX kayıtlarını kaydırır.
+                        </p>
+                      </div>
+                      {canUndoTimeShift && (
+                        <button
+                          type="button"
+                          onClick={handleUndoTimeShiftClick}
+                          title={
+                            lastTimeShiftLabel
+                              ? `Geri alınacak: ${lastTimeShiftLabel}`
+                              : 'Son kaydırmayı geri al'
+                          }
+                          className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/25"
+                        >
+                          <span>↩️ Son Kaydırmayı Geri Al</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-12 md:items-end">
+                      <div className="space-y-1 md:col-span-5">
+                        <label
+                          htmlFor="ripple-from-sec"
+                          className="block text-[11px] font-medium text-[#CBD5E1]"
+                        >
+                          Başlangıç Zamanı (mm:ss veya sn)
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            id="ripple-from-sec"
+                            type="text"
+                            value={timeShiftFromInput}
+                            onChange={(e) => setTimeShiftFromInput(e.target.value)}
+                            placeholder="08:41 veya 521.5"
+                            className="w-28 rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleCapturePlayheadForShift}
+                            className="flex items-center gap-1 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                          >
+                            <span>📍 Oynatıcı ({formatMMSS(playheadSec)})</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1 md:col-span-4">
+                        <label
+                          htmlFor="ripple-delta-sec"
+                          className="block text-[11px] font-medium text-[#CBD5E1]"
+                        >
+                          Kaydırma Miktarı (± sn)
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            id="ripple-delta-sec"
+                            type="text"
+                            value={timeShiftDeltaInput}
+                            onChange={(e) => setTimeShiftDeltaInput(e.target.value)}
+                            placeholder="+1.75 veya -2.0"
+                            className="w-20 rounded-md border border-white/[0.12] bg-[#131924] px-2 py-1.5 font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                          />
+                          {(['+1.75', '+2.0', '-2.0'] as const).map((chip) => (
+                            <button
+                              key={chip}
+                              type="button"
+                              onClick={() => setTimeShiftDeltaInput(chip)}
+                              className={`rounded border px-2 py-1 font-mono text-[11px] tabular-nums transition-colors ${
+                                timeShiftDeltaInput.trim() === chip
+                                  ? 'border-[#D99B26]/60 bg-[#D99B26]/20 font-semibold text-[#FDE68A]'
+                                  : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+                              }`}
+                            >
+                              {chip}s
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end md:col-span-3">
+                        <button
+                          type="button"
+                          disabled={
+                            parsedTimeShiftFromSec === null ||
+                            parsedTimeShiftDeltaSec === null ||
+                            Math.abs(parsedTimeShiftDeltaSec) < 0.01 ||
+                            scenes.length === 0
+                          }
+                          onClick={handleApplyTimeShift}
+                          className="w-full rounded-md bg-[#D99B26] px-3 py-2 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          Kaydırmayı Uygula
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded border border-white/[0.07] bg-[#131924]/80 px-3 py-2 text-[11px]">
+                      {parsedTimeShiftFromSec === null ? (
+                        <span className="text-rose-300">
+                          Geçersiz başlangıç zamanı formatı. Örnek: 08:41, 00:08:41 veya 521.5
+                        </span>
+                      ) : parsedTimeShiftDeltaSec === null ||
+                        Math.abs(parsedTimeShiftDeltaSec) < 0.01 ? (
+                        <span className="text-[#94A3B8]">
+                          Canlı önizleme için sıfırdan farklı bir ± saniye kaydırma değeri girin.
+                        </span>
+                      ) : timeShiftPreview ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[#CBD5E1]">
+                          <span>
+                            <strong className="font-mono text-[#FDE68A]">
+                              {formatMMSS(parsedTimeShiftFromSec)}
+                            </strong>{' '}
+                            sonrası{' '}
+                            <strong className="font-mono text-[#FDE68A]">
+                              {parsedTimeShiftDeltaSec >= 0 ? '+' : ''}
+                              {parsedTimeShiftDeltaSec.toFixed(2)} sn
+                            </strong>{' '}
+                            → {timeShiftPreview.affectedCounts.scenes} sahne ·{' '}
+                            {timeShiftPreview.affectedCounts.chapterTitles} başlık ·{' '}
+                            {timeShiftPreview.affectedCounts.dialogueSubtitles} seçme altyazı ·{' '}
+                            {timeShiftPreview.affectedCounts.sfxTrack} SFX
+                          </span>
+                          <span className="font-mono text-[#94A3B8]">
+                            Yeni toplam: {formatMMSS(timeShiftPreview.newTotalDurationSec)}
+                          </span>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="flex items-center justify-end border-t border-white/[0.08] bg-[#131924] px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setAdvancedToolsOpen(false)}
+                className="rounded-lg border border-white/[0.12] bg-[#1A2230] px-4 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.22] hover:text-white"
+              >
+                Kapat
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modül 2B: 👁️ YZ Görsel Editörü — Doğal Medya Kalite & Tarihsel Uyum Modal/Drawer */}
       {visionAuditOpen && (

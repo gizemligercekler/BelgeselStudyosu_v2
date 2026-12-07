@@ -20,7 +20,11 @@ import {
 import { sliceAudioIntoWavChunks } from '../utils/mediaUtils';
 import { buildValidatedTimeline, isStaticSceneMediaType, round2 } from '../utils/timelineMath';
 import type { ExportTimelinePayload } from '../utils/exportBundle';
-import { logError, syncServerErrorCount } from '../utils/clientLogger';
+import {
+  logNetworkError,
+  reportServerReachability,
+  syncServerErrorCount,
+} from '../utils/clientLogger';
 
 export interface ServerHealth {
   ok: boolean;
@@ -135,6 +139,7 @@ export async function testCustomLlmConnection(params: {
 export async function fetchServerHealth(): Promise<ServerHealth> {
   try {
     const res = await fetch('/api/health', { credentials: 'same-origin' });
+    reportServerReachability(true);
     if (!res.ok) {
       return {
         ok: false,
@@ -161,6 +166,7 @@ export async function fetchServerHealth(): Promise<ServerHealth> {
       hasDeepgramKey: Boolean(parsed.hasDeepgramKey),
     };
   } catch {
+    reportServerReachability(false);
     return {
       ok: false,
       hasServerGeminiKey: false,
@@ -218,11 +224,24 @@ interface SingleAttemptFail {
   errorMessage: string;
 }
 
+const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
+  /\/render-status(?:$|\?)/,
+  /\/aistudiobot-status(?:$|\?)/,
+  /\/api\/sfx\/list(?:$|\?)/,
+  /\/api\/local-library\/status(?:$|\?)/,
+  /\/load-timeline(?:$|\?)/,
+];
+
+function isBackgroundPollUrl(url: string): boolean {
+  return BACKGROUND_POLL_ENDPOINT_PATTERNS.some((re) => re.test(url));
+}
+
 async function runSingleFetch<T>(
   url: string,
   init: RequestInit,
   label: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { isBackgroundPoll?: boolean }
 ): Promise<SingleAttemptResult<T> | SingleAttemptFail> {
   let res: Response;
   try {
@@ -231,17 +250,19 @@ async function runSingleFetch<T>(
       credentials: 'same-origin',
       signal,
     });
+    reportServerReachability(true);
   } catch (netErr) {
     if ((netErr as { name?: string })?.name === 'AbortError' || signal?.aborted) {
       throw new DOMException('İşlem kullanıcı tarafından iptal edildi.', 'AbortError');
     }
-    logError('API', `Ağ bağlantısı kesildi (${label} · ${url})`, netErr, { endpoint: url });
+    const isBgPoll = options?.isBackgroundPoll ?? isBackgroundPollUrl(url);
+    logNetworkError(label, url, netErr, { isBackgroundPoll: isBgPoll });
     return {
       ok: false,
       retryable: true,
       isQuotaOrBusy: false,
       reason: `Ağ bağlantısı kesildi (${label})`,
-      errorMessage: `Sunucuya ulaşılamadı (Failed to fetch · ${label}). İnternet bağlantınızı kontrol edip tekrar deneyin.`,
+      errorMessage: `Stüdyo sunucusuna ulaşılamadı (${label}). studyoyu_baslat.bat penceresinin açık olduğundan emin olun.`,
     };
   }
 

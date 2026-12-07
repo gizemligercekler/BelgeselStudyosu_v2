@@ -19710,6 +19710,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       `Belgesel Kurgu Asistanı hazır → http://127.0.0.1:${PORT} (log: ${studioLogger.getTodayLogFileRelative()})`
     );
   });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err?.code === 'EADDRINUSE') {
+      studioLogger.error(
+        'startup',
+        `Port ${PORT} zaten kullanımda — açık olan diğer studyoyu_baslat.bat penceresini kapatıp tekrar deneyin.`,
+        err
+      );
+      process.exit(1);
+    }
+    studioLogger.error('server', err?.message || 'HTTP sunucu hatası', err);
+  });
   server.requestTimeout = 300_000;
   server.headersTimeout = 310_000;
   server.keepAliveTimeout = 65_000;
