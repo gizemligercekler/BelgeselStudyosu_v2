@@ -2746,8 +2746,8 @@ export function hasActiveLlmBackend(keyPool: string[], cfg?: ResolvedLlmRequestC
  * - Removes ```json ... ``` markdown code fences
  * - Extracts the outermost JSON array `[...]` or object `{...}` if wrapped in conversational text
  */
-export function cleanOpenSourceJsonText(rawText: string): string {
-  let text = String(rawText || '');
+function stripLlmJsonEnvelope(rawText: string): string {
+  let text = String(rawText || '').replace(/^\uFEFF/, '');
   // Strip closed <think>...</think> blocks
   text = text.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '');
   // Handle rare case where opening <think> tag was emitted without closing tag before fenced JSON
@@ -2771,6 +2771,11 @@ export function cleanOpenSourceJsonText(rawText: string): string {
       .replace(/```\s*$/i, '')
       .trim();
   }
+  return text;
+}
+
+export function cleanOpenSourceJsonText(rawText: string): string {
+  const text = stripLlmJsonEnvelope(rawText);
 
   // If already valid JSON, return directly
   if (text.startsWith('[') || text.startsWith('{')) {
@@ -2803,17 +2808,410 @@ export function cleanOpenSourceJsonText(rawText: string): string {
     }
   }
 
+  // Even when malformed or truncated, strip leading prose before first `[` or `{`
+  if (candidates.length > 0) {
+    const first = candidates[0];
+    const lastClose = text.lastIndexOf(first.close);
+    if (lastClose > first.start) {
+      return text.slice(first.start, lastClose + 1).trim();
+    }
+    return text.slice(first.start).trim();
+  }
+
   return text || '[]';
 }
 
 /**
- * Parses an LLM JSON response that is expected to be an array.
- * Handles `<think>...</think>`, markdown fences, AND wrapper objects like `{"scenes":[...]}` or `{"items":[...]}`
- * that OpenAI-compatible JSON-object mode models sometimes return.
+ * Deterministic state-machine JSON repairer (Stage 2) for malformed LLM responses:
+ * - Escapes raw control characters (\n, \r, \t, etc.) inside strings
+ * - Escapes unescaped inner double quotes inside string values without breaking key/value boundaries
+ * - Removes trailing commas before `}` or `]`
+ * - Inserts missing commas (`}{` -> `},{`, adjacent properties/elements)
+ * - Trims truncated trailing incomplete object in an array and closes open brackets
  */
-export function parseJsonArrayFromLlmResponse<T = Record<string, unknown>>(rawText: string): T[] {
-  const cleaned = cleanOpenSourceJsonText(rawText || '[]');
-  const parsed: unknown = JSON.parse(cleaned);
+export function repairMalformedLlmJson(rawInput: string): string {
+  const src = stripLlmJsonEnvelope(rawInput);
+  if (!src) return '[]';
+
+  // Trim any leading prose before the first `[` or `{`
+  const firstArr = src.indexOf('[');
+  const firstObj = src.indexOf('{');
+  let startIdx = 0;
+  if (firstArr >= 0 && firstObj >= 0) {
+    startIdx = Math.min(firstArr, firstObj);
+  } else if (firstArr >= 0) {
+    startIdx = firstArr;
+  } else if (firstObj >= 0) {
+    startIdx = firstObj;
+  }
+  const s = src.slice(startIdx);
+  const len = s.length;
+
+  const isWs = (ch: string) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+  const nextNonWsIdx = (from: number): number => {
+    let k = from;
+    while (k < len && isWs(s[k])) k++;
+    return k;
+  };
+
+  // Checks whether position `quoteIdx` starts a valid `"propertyKey":` token
+  const looksLikeObjectKeyAt = (quoteIdx: number): boolean => {
+    if (quoteIdx >= len || s[quoteIdx] !== '"') return false;
+    let k = quoteIdx + 1;
+    let esc = false;
+    while (k < len && k - quoteIdx <= 120) {
+      const c = s[k];
+      if (esc) {
+        esc = false;
+        k++;
+        continue;
+      }
+      if (c === '\\') {
+        esc = true;
+        k++;
+        continue;
+      }
+      if (c === '\n' || c === '\r') return false;
+      if (c === '"') {
+        const after = nextNonWsIdx(k + 1);
+        return after < len && s[after] === ':';
+      }
+      k++;
+    }
+    return false;
+  };
+
+  type ContainerFrame = {
+    kind: '{' | '[';
+    phase: 'expectKeyOrEnd' | 'afterKey' | 'expectValue' | 'afterValue';
+  };
+
+  const stack: ContainerFrame[] = [];
+  const out: string[] = [];
+  let inString = false;
+  let stringRole: 'key' | 'value' = 'value';
+  let escapeNext = false;
+
+  // Track the end of the last complete top-level object inside an array (handles bare `[...]` and `{"scenes":[...]}`)
+  let lastCompleteArrayItemLen = -1;
+  let lastCompleteArrayCloseSuffix = '';
+
+  const currentFrame = (): ContainerFrame | undefined =>
+    stack.length > 0 ? stack[stack.length - 1] : undefined;
+
+  const isClosingQuote = (quotePos: number): boolean => {
+    const nextIdx = nextNonWsIdx(quotePos + 1);
+    if (nextIdx >= len) return true;
+    const nextCh = s[nextIdx];
+
+    if (stringRole === 'key') {
+      return nextCh === ':';
+    }
+
+    const frame = currentFrame();
+    if (!frame) {
+      return nextCh === ',' || nextCh === '}' || nextCh === ']';
+    }
+
+    if (frame.kind === '{') {
+      if (nextCh === '}') return true;
+      if (nextCh === ',') {
+        const afterComma = nextNonWsIdx(nextIdx + 1);
+        if (afterComma >= len) return true;
+        const ac = s[afterComma];
+        if (ac === '}') return true; // trailing comma before `}`
+        if (ac === '"') return looksLikeObjectKeyAt(afterComma);
+        return false;
+      }
+      // Missing comma before next property on the next line/token: `"val" "nextKey":`
+      if (nextCh === '"' && looksLikeObjectKeyAt(nextIdx)) {
+        return true;
+      }
+      return false;
+    }
+
+    // Inside array `[`
+    if (nextCh === ']') return true;
+    if (nextCh === ',') {
+      const afterComma = nextNonWsIdx(nextIdx + 1);
+      if (afterComma >= len) return true;
+      const ac = s[afterComma];
+      if (ac === ']' || ac === '{' || ac === '[' || ac === '"') return true;
+      if (ac === '-' || (ac >= '0' && ac <= '9')) return true;
+      if (
+        s.startsWith('true', afterComma) ||
+        s.startsWith('false', afterComma) ||
+        s.startsWith('null', afterComma)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  const maybeInsertMissingComma = (nextToken: '{' | '[' | '"' | 'primitive') => {
+    const frame = currentFrame();
+    if (!frame || frame.phase !== 'afterValue') return;
+    out.push(',');
+    frame.phase = frame.kind === '{' ? 'expectKeyOrEnd' : 'expectValue';
+    void nextToken;
+  };
+
+  const recordArrayCompletionIfApplicable = () => {
+    // Top-level bare array: stack === ['[']
+    if (stack.length === 1 && stack[0].kind === '[') {
+      lastCompleteArrayItemLen = out.length;
+      lastCompleteArrayCloseSuffix = ']';
+    } else if (stack.length === 2 && stack[0].kind === '{' && stack[1].kind === '[') {
+      // Wrapper object containing an array: `{"scenes": [ {...}, ...`
+      lastCompleteArrayItemLen = out.length;
+      lastCompleteArrayCloseSuffix = ']}';
+    }
+  };
+
+  let i = 0;
+  while (i < len) {
+    const ch = s[i];
+
+    if (inString) {
+      if (escapeNext) {
+        // Validate JSON escape character
+        if (
+          ch === '"' ||
+          ch === '\\' ||
+          ch === '/' ||
+          ch === 'b' ||
+          ch === 'f' ||
+          ch === 'n' ||
+          ch === 'r' ||
+          ch === 't'
+        ) {
+          out.push('\\', ch);
+        } else if (ch === 'u' && i + 4 < len && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 1, i + 5))) {
+          out.push('\\u', s.slice(i + 1, i + 5));
+          i += 4;
+        } else if (ch === "'") {
+          // `\'` is invalid in JSON; emit literal apostrophe
+          out.push("'");
+        } else {
+          // Escape lone backslash safely
+          out.push('\\\\', ch);
+        }
+        escapeNext = false;
+        i++;
+        continue;
+      }
+
+      if (ch === '\\') {
+        escapeNext = true;
+        i++;
+        continue;
+      }
+
+      if (ch === '\r') {
+        if (i + 1 < len && s[i + 1] === '\n') i++;
+        out.push('\\n');
+        i++;
+        continue;
+      }
+      if (ch === '\n') {
+        out.push('\\n');
+        i++;
+        continue;
+      }
+      if (ch === '\t') {
+        out.push('\\t');
+        i++;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        out.push('\\u' + code.toString(16).padStart(4, '0'));
+        i++;
+        continue;
+      }
+
+      if (ch === '"') {
+        if (isClosingQuote(i)) {
+          out.push('"');
+          inString = false;
+          const frame = currentFrame();
+          if (frame) {
+            if (stringRole === 'key') {
+              frame.phase = 'afterKey';
+            } else {
+              frame.phase = 'afterValue';
+            }
+          }
+        } else {
+          // Unescaped inner double quote inside string value
+          out.push('\\"');
+        }
+        i++;
+        continue;
+      }
+
+      out.push(ch);
+      i++;
+      continue;
+    }
+
+    // Outside string
+    if (isWs(ch)) {
+      out.push(ch);
+      i++;
+      continue;
+    }
+
+    // Skip JS-style comments if an LLM emitted them
+    if (ch === '/' && i + 1 < len && s[i + 1] === '/') {
+      i += 2;
+      while (i < len && s[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && i + 1 < len && s[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < len && !(s[i] === '*' && s[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+
+    if (ch === '{') {
+      maybeInsertMissingComma('{');
+      out.push('{');
+      stack.push({ kind: '{', phase: 'expectKeyOrEnd' });
+      i++;
+      continue;
+    }
+
+    if (ch === '[') {
+      maybeInsertMissingComma('[');
+      out.push('[');
+      stack.push({ kind: '[', phase: 'expectValue' });
+      i++;
+      continue;
+    }
+
+    if (ch === '}') {
+      if (stack.length > 0 && stack[stack.length - 1].kind === '{') {
+        out.push('}');
+        stack.pop();
+        const parent = currentFrame();
+        if (parent) {
+          parent.phase = 'afterValue';
+          recordArrayCompletionIfApplicable();
+        }
+      }
+      // Stop if root container just closed cleanly
+      if (stack.length === 0) {
+        break;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === ']') {
+      if (stack.length > 0 && stack[stack.length - 1].kind === '[') {
+        out.push(']');
+        stack.pop();
+        const parent = currentFrame();
+        if (parent) {
+          parent.phase = 'afterValue';
+        }
+      }
+      if (stack.length === 0) {
+        break;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === ',') {
+      const nextIdx = nextNonWsIdx(i + 1);
+      if (nextIdx >= len || s[nextIdx] === '}' || s[nextIdx] === ']') {
+        // Trailing comma — omit
+        i++;
+        continue;
+      }
+      const frame = currentFrame();
+      if (frame) {
+        if (frame.phase === 'expectKeyOrEnd' || frame.phase === 'expectValue') {
+          // Duplicate comma — omit
+          i++;
+          continue;
+        }
+        frame.phase = frame.kind === '{' ? 'expectKeyOrEnd' : 'expectValue';
+      }
+      out.push(',');
+      i++;
+      continue;
+    }
+
+    if (ch === ':') {
+      out.push(':');
+      const frame = currentFrame();
+      if (frame && frame.kind === '{') {
+        frame.phase = 'expectValue';
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      maybeInsertMissingComma('"');
+      const frame = currentFrame();
+      stringRole = frame && frame.kind === '{' && frame.phase === 'expectKeyOrEnd' ? 'key' : 'value';
+      inString = true;
+      escapeNext = false;
+      out.push('"');
+      i++;
+      continue;
+    }
+
+    // Primitive value (number, true, false, null)
+    maybeInsertMissingComma('primitive');
+    const primStart = i;
+    while (i < len && !isWs(s[i]) && s[i] !== ',' && s[i] !== '}' && s[i] !== ']' && s[i] !== ':') {
+      i++;
+    }
+    const token = s.slice(primStart, i);
+    out.push(token);
+    const frame = currentFrame();
+    if (frame) {
+      frame.phase = 'afterValue';
+    }
+  }
+
+  // Handle truncated JSON at EOF
+  if (inString || stack.length > 0) {
+    if (lastCompleteArrayItemLen > 0) {
+      const trimmed = out.slice(0, lastCompleteArrayItemLen).join('').replace(/,\s*$/, '');
+      return `${trimmed}${lastCompleteArrayCloseSuffix}`;
+    }
+
+    if (inString) {
+      if (escapeNext) {
+        // drop dangling trailing backslash
+      }
+      out.push('"');
+      inString = false;
+    }
+
+    let assembled = out.join('').replace(/,\s*$/, '');
+    // Strip dangling incomplete `"key":` at the end of a truncated object
+    assembled = assembled.replace(/,?\s*"(?:\\.|[^"\\])*"\s*:\s*$/, '');
+    assembled = assembled.replace(/,\s*$/, '');
+    for (let k = stack.length - 1; k >= 0; k--) {
+      assembled += stack[k].kind === '{' ? '}' : ']';
+    }
+    return assembled;
+  }
+
+  return out.join('');
+}
+
+function extractArrayFromParsedJson<T>(parsed: unknown): T[] | null {
   if (Array.isArray(parsed)) {
     return parsed as T[];
   }
@@ -2830,7 +3228,192 @@ export function parseJsonArrayFromLlmResponse<T = Record<string, unknown>>(rawTe
       }
     }
   }
-  return [];
+  return null;
+}
+
+/**
+ * Stage 3 (Object-by-Object Rescue): scans raw/malformed JSON array text for individual `{ ... }`
+ * scene objects and tries to parse + repair each object independently.
+ */
+function rescueTopLevelObjectsFromText<T = Record<string, unknown>>(
+  rawText: string
+): { rescued: T[]; skippedCount: number } {
+  const src = stripLlmJsonEnvelope(rawText);
+  if (!src) return { rescued: [], skippedCount: 0 };
+
+  // Find candidate `{ ... }` blocks at the object level inside the outer array (or root)
+  const firstArr = src.indexOf('[');
+  const scanStr = firstArr >= 0 ? src.slice(firstArr + 1) : src;
+  const candidates: string[] = [];
+
+  let depth = 0;
+  let objStart = -1;
+  let inStr = false;
+  let esc = false;
+
+  for (let i = 0; i < scanStr.length; i++) {
+    const ch = scanStr[i];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (ch === '\\') {
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        // Heuristic: stay inside string if this looks like an unescaped inner quote before letters
+        let j = i + 1;
+        while (j < scanStr.length && (scanStr[j] === ' ' || scanStr[j] === '\t' || scanStr[j] === '\n' || scanStr[j] === '\r')) {
+          j++;
+        }
+        const nextCh = j < scanStr.length ? scanStr[j] : '';
+        if (nextCh === ':' || nextCh === ',' || nextCh === '}' || nextCh === ']' || nextCh === '') {
+          inStr = false;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          candidates.push(scanStr.slice(objStart, i + 1));
+          objStart = -1;
+        }
+      }
+    }
+  }
+
+  // Fallback delimiter split if brace scanning yielded fewer than 2 chunks (e.g. a broken brace mid-stream)
+  if (candidates.length < 2) {
+    const roughChunks = scanStr.split(/\}\s*,?\s*\{/);
+    if (roughChunks.length >= 2) {
+      candidates.length = 0;
+      for (let idx = 0; idx < roughChunks.length; idx++) {
+        let part = roughChunks[idx].trim();
+        if (!part) continue;
+        if (!part.startsWith('{')) {
+          const bracePos = part.indexOf('{');
+          part = bracePos >= 0 ? part.slice(bracePos) : `{${part}`;
+        }
+        if (!part.endsWith('}')) {
+          const lastBrace = part.lastIndexOf('}');
+          part = lastBrace > 0 && idx === roughChunks.length - 1 ? part.slice(0, lastBrace + 1) : `${part}}`;
+        }
+        candidates.push(part);
+      }
+    }
+  }
+
+  const rescued: T[] = [];
+  let skippedCount = 0;
+
+  for (const chunk of candidates) {
+    let parsedObj: unknown = null;
+    try {
+      parsedObj = JSON.parse(chunk);
+    } catch {
+      try {
+        const repairedChunk = repairMalformedLlmJson(chunk);
+        parsedObj = JSON.parse(repairedChunk);
+      } catch {
+        skippedCount++;
+        continue;
+      }
+    }
+
+    if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+      rescued.push(parsedObj as T);
+    } else {
+      skippedCount++;
+    }
+  }
+
+  return { rescued, skippedCount };
+}
+
+/**
+ * General LLM JSON parser (object or array):
+ * Stage 1: fast JSON.parse on cleaned text.
+ * Stage 2: deterministic state-machine repair + JSON.parse.
+ */
+export function parseJsonFromLlmResponse<T = unknown>(rawText: string): T {
+  const cleaned = cleanOpenSourceJsonText(rawText || '{}');
+  // Stage 1: Fast path
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch (stage1Err) {
+    // Stage 2: Deterministic JSON repair
+    try {
+      const repaired = repairMalformedLlmJson(rawText || '{}');
+      return JSON.parse(repaired) as T;
+    } catch {
+      throw stage1Err;
+    }
+  }
+}
+
+/**
+ * Armored 3-stage LLM JSON array parser (Stage 4 retry runs in caller `runAnchoredScenePlanWindow`):
+ * - Stage 1: Fast `JSON.parse` on cleaned text (zero overhead when valid).
+ * - Stage 2: Deterministic state-machine JSON repairer (unescaped inner quotes, raw newlines/tabs,
+ *            trailing commas, missing commas, truncated trailing object).
+ * - Stage 3: Object-by-object rescue (recovers valid top-level `{ ... }` objects when >= `minRescuedObjects`
+ *            succeed and logs `[UYARI]` with recovered vs skipped counts).
+ */
+export function parseJsonArrayFromLlmResponse<T = Record<string, unknown>>(
+  rawText: string,
+  options?: { minRescuedObjects?: number }
+): T[] {
+  const minRescued = Math.max(1, options?.minRescuedObjects ?? 3);
+  const cleaned = cleanOpenSourceJsonText(rawText || '[]');
+
+  // Stage 1: Fast JSON.parse
+  let stage1Err: unknown = null;
+  try {
+    const parsed: unknown = JSON.parse(cleaned);
+    const arr = extractArrayFromParsedJson<T>(parsed);
+    if (arr !== null) return arr;
+    return [];
+  } catch (err) {
+    stage1Err = err;
+  }
+
+  // Stage 2: Deterministic state-machine JSON repair
+  try {
+    const repaired = repairMalformedLlmJson(rawText || '[]');
+    const parsed: unknown = JSON.parse(repaired);
+    const arr = extractArrayFromParsedJson<T>(parsed);
+    if (arr !== null) {
+      console.warn(
+        `[UYARI] LLM JSON yanıtı deterministik onarıcı (Aşama 2) ile kurtarıldı (${arr.length} öğe).`
+      );
+      return arr;
+    }
+  } catch {
+    // Fall through to Stage 3
+  }
+
+  // Stage 3: Object-by-object rescue
+  const { rescued, skippedCount } = rescueTopLevelObjectsFromText<T>(rawText || '[]');
+  if (rescued.length >= minRescued) {
+    console.warn(
+      `[UYARI] LLM JSON dizisi kısmen bozuktu — Aşama 3 obje-obje kurtarıcı ile ${rescued.length} geçerli sahne kurtarıldı, ${skippedCount} bozuk obje atlandı.`
+    );
+    return rescued;
+  }
+
+  throw stage1Err instanceof Error ? stage1Err : new Error(String(stage1Err || 'LLM JSON parse hatası'));
 }
 
 function flattenGeminiContentsToText(
@@ -4810,8 +5393,7 @@ Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; fantastik/
       expectJsonArray: false,
     });
 
-    const cleaned = cleanOpenSourceJsonText(llmRes.text || '{}');
-    const parsedRaw = JSON.parse(cleaned) as unknown;
+    const parsedRaw = parseJsonFromLlmResponse<unknown>(llmRes.text || '{}');
     const obj = (
       Array.isArray(parsedRaw) ? parsedRaw[0] : parsedRaw
     ) as Record<string, unknown> | null;
@@ -11487,7 +12069,8 @@ ZAMANLAMA VE SEGMENT-İNDEKS ÇAPALAMA KURALLARI (SIFIR-KAYMA KİLİDİ — KES�
 - Sahneler arasında HİÇ boşluk veya örtüşme olmamalıdır: her sahnede startSegIdx <= endSegIdx olmalı ve bir sonraki sahne KESİNLİKLE scene[i+1].startSegIdx = scene[i].endSegIdx + 1 kuralına uymalıdır!
 - KESİN SÜRE ÜST SINIRI: Seçtiğin segment aralığının süresi ${maxSec} saniyeden uzun OLMAMALIDIR!
 - İdeal sahne süresi ${idealMinSec}–${idealMaxSec} saniye arasıdır (en az 5 saniye, en fazla ${maxSec} saniye).
-- Anlatıcı aynı konudan ${maxSec} saniyeden uzun bahsediyorsa, o segment aralığını mutlaka farklı fotoğraf açılarıyla birden fazla ardışık sahneye böl (örn. 1. geniş açı mekan -> 2. orta plan -> 3. yakın plan dönem detayı).${hybridPromptBlock}`;
+- Anlatıcı aynı konudan ${maxSec} saniyeden uzun bahsediyorsa, o segment aralığını mutlaka farklı fotoğraf açılarıyla birden fazla ardışık sahneye böl (örn. 1. geniş açı mekan -> 2. orta plan -> 3. yakın plan dönem detayı).
+- JSON GÜVENLİK KURALI: JSON string değerlerinin içinde ASLA kaçırılmamış çift tırnak " kullanma; alıntı gerekiyorsa tek tırnak ' kullan.${hybridPromptBlock}`;
 
       const prompt = `BELGESEL GENEL BAĞLAMI (Toplam Süre: ${formatMMSS(safeTotal)}):
 ${documentaryContext.trim() || '(Genel bağlam transkriptten anlaşılacaktır.)'}
@@ -12373,21 +12956,38 @@ ${isHybridMode
 
       const llmConfig = resolveLlmConfigFromRequest(req);
 
-      const { response, modelUsed: mainModelUsed } = await generateContentWithKeyAndModelFailover({
-        keyPool,
-        requestedModel: model,
-        contents: prompt,
-        label: logLabel,
-        prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
-        llmConfig,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: sceneResponseSchema,
-        },
-      });
-
-      const rawItems = parseJsonScenes(response.text ?? '[]');
+      // Stage 4: If JSON parsing still fails after 3-stage armored recovery, retry once automatically
+      let mainModelUsed = '';
+      let rawItems: RawSceneItem[] = [];
+      const maxJsonAttempts = 2;
+      for (let attempt = 1; attempt <= maxJsonAttempts; attempt++) {
+        const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: model,
+          contents: prompt,
+          label: attempt > 1 ? `${logLabel}:json-retry` : logLabel,
+          prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          llmConfig,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: sceneResponseSchema,
+          },
+        });
+        mainModelUsed = modelUsed;
+        try {
+          rawItems = parseJsonScenes(response.text ?? '[]');
+          break;
+        } catch (parseErr) {
+          if (attempt < maxJsonAttempts) {
+            console.warn(
+              `[UYARI] JSON bozuk geldi, 1 kez yeniden deneniyor... (${logLabel}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)})`
+            );
+            continue;
+          }
+          throw parseErr;
+        }
+      }
       if (rawItems.length === 0) {
         const emptyResErr = new Error(
           'Hydrogen bu bölüm için sahne planı döndürmedi. Lütfen tekrar deneyin.'

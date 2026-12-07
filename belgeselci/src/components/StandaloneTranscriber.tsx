@@ -1820,6 +1820,58 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     );
   };
 
+  const activeLlmUi = useMemo(() => {
+    const provider = String(settings.llmProvider || 'gemini');
+    const customModel = (settings.customLlmModel || '').trim();
+    const customUrl = (settings.customLlmBaseUrl || '').trim();
+    const geminiModel = (settings.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+    const isHydrogen = geminiModel.toLowerCase().includes('hydrogen');
+    const geminiDisplay = isHydrogen ? 'Gemini 4 Hydrogen' : geminiModel;
+    const geminiShort = isHydrogen ? 'Hydrogen' : geminiModel;
+
+    let descriptionModelLabel = geminiDisplay;
+    let primaryEngineName = geminiShort;
+    let autoOptionLabel = 'Otomatik (AI)';
+
+    if (provider === 'custom_openai' || provider === 'custom_only') {
+      descriptionModelLabel = customModel
+        ? `Colab · ${customModel}`
+        : customUrl
+          ? 'Colab · Özel Sunucu'
+          : 'Colab (Ayarlanmadı)';
+      primaryEngineName = customModel ? `Colab (${customModel})` : 'Colab';
+      autoOptionLabel = customModel ? `Otomatik (${customModel})` : 'Otomatik (AI)';
+    } else if (provider === 'custom_with_gemini_fallback') {
+      if (customModel) {
+        descriptionModelLabel = `Colab · ${customModel} (+Gemini yedeği)`;
+        primaryEngineName = `Colab (${customModel})`;
+        autoOptionLabel = `Otomatik (${customModel})`;
+      } else if (customUrl) {
+        descriptionModelLabel = 'Colab · Özel Sunucu (+Gemini yedeği)';
+        primaryEngineName = 'Colab';
+        autoOptionLabel = 'Otomatik (AI)';
+      } else {
+        descriptionModelLabel = `${geminiDisplay} (+Colab yedeği)`;
+        primaryEngineName = geminiShort;
+        autoOptionLabel = 'Otomatik (AI)';
+      }
+    } else if (provider === 'gemini_with_custom_fallback') {
+      descriptionModelLabel = customModel
+        ? `${geminiDisplay} (+Colab · ${customModel})`
+        : `${geminiDisplay} (+Colab)`;
+      primaryEngineName = geminiShort;
+      autoOptionLabel = 'Otomatik (AI)';
+    }
+
+    return {
+      descriptionModelLabel,
+      primaryEngineName,
+      autoOptionLabel,
+      generatePlanButtonLabel: `${primaryEngineName} ile Sahne Planı & Prompt Üret`,
+      regeneratePlanButtonLabel: `${primaryEngineName} ile Sahne Planını Yeniden Üret`,
+    };
+  }, [settings.llmProvider, settings.customLlmModel, settings.customLlmBaseUrl, settings.alignmentModel]);
+
   return (
     <div className="mx-auto max-w-[1220px] space-y-6 px-4 py-8 sm:px-6">
       {/* Calm Header */}
@@ -1833,7 +1885,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           </h1>
           <p className="max-w-2xl text-sm text-[#94A3B8]">
             Belgesel sesinden zaman damgalı transkript çıkarın, ardından{' '}
-            <span className="text-[#CBD5E1]">Gemini 4 Hydrogen</span> ile Nano Banana / Gemini uyumlu tam kare
+            <span className="text-[#CBD5E1]">{activeLlmUi.descriptionModelLabel}</span> ile Nano Banana / Gemini uyumlu tam kare
             belgesel fotoğraf promptlarını ve saniye bazlı sahne planını tek{' '}
             <span className="font-mono text-[#CBD5E1]">.TXT</span> dosyasında üretin.
           </p>
@@ -2119,7 +2171,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             </div>
 
             <p className="text-xs leading-relaxed text-[#94A3B8]">
-              Transkripti <span className="font-mono text-[#CBD5E1]">gemini-4-hydrogen</span>&apos;e göndererek
+              Transkripti <span className="font-mono text-[#CBD5E1]">{activeLlmUi.descriptionModelLabel}</span> motoruna göndererek
               siyah şeritsiz, yalnızca pozitif tarihsel betimlemeli tam kare (
               <span className="font-mono text-[#CBD5E1]">full-frame</span>) belgesel fotoğraf promptlarını ve
               sahne sürelerini tek dosyada üretir.
@@ -2139,7 +2191,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     onChange={(e) => setTargetScenesChoice(Number(e.target.value))}
                     className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-2 text-xs text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none disabled:opacity-50"
                   >
-                    <option value={0}>Otomatik (Hydrogen)</option>
+                    <option value={0}>{activeLlmUi.autoOptionLabel}</option>
                     <option value={40}>~40 sahne</option>
                     <option value={70}>~70 sahne</option>
                     <option value={100}>~100 sahne</option>
@@ -2196,7 +2248,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   <div className="flex min-w-0 items-center gap-2">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#D99B26]" />
                     <span className="truncate text-xs font-medium text-[#F1F5F9]">
-                      {planProgress?.message || 'Hydrogen sahne planını hazırlıyor...'}
+                      {planProgress?.message || `${activeLlmUi.primaryEngineName} sahne planını hazırlıyor...`}
                     </span>
                   </div>
                   <button
@@ -2241,8 +2293,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 <ListOrdered className="h-4 w-4" />
                 <span>
                   {scenePlan.length > 0
-                    ? 'Hydrogen ile Sahne Planını Yeniden Üret'
-                    : 'Hydrogen ile Sahne Planı & Prompt Üret'}
+                    ? activeLlmUi.regeneratePlanButtonLabel
+                    : activeLlmUi.generatePlanButtonLabel}
                 </span>
               </button>
             )}
@@ -2537,7 +2589,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#64748B]">
                     Sol taraftan ses dosyası yükleyip <span className="text-[#CBD5E1]">Transkript Çıkar</span>{' '}
                     düğmesine basın (veya mevcut <span className="font-mono text-[#CBD5E1]">.SRT</span> dosyanızı yükleyin).
-                    Ardından tek tıkla Hydrogen&apos;e sahne süre planını ve Nano Banana uyumlu belgesel fotoğraf promptlarını yazdırabilirsiniz.
+                    Ardından tek tıkla <span className="text-[#CBD5E1]">{activeLlmUi.primaryEngineName}</span> ile sahne süre planını ve Nano Banana uyumlu belgesel fotoğraf promptlarını üretebilirsiniz.
                   </p>
                 </div>
               ) : (
@@ -2701,13 +2753,13 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   </div>
                   <h2 className="text-sm font-medium text-[#E2E8F0]">
                     {isGeneratingPlan
-                      ? planProgress?.message || 'Hydrogen sahne planını yazıyor...'
+                      ? planProgress?.message || `${activeLlmUi.primaryEngineName} sahne planını yazıyor...`
                       : 'Sahne planı ve belgesel fotoğraf promptları burada görünecek'}
                   </h2>
                   <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#64748B]">
                     {isGeneratingPlan
                       ? 'Uzun belgesellerde kesinti ve kayma olmaması için transkript 10 dakikalık bölümler halinde işlenir; sahneler geldikçe burada canlı listelenecektir.'
-                      : 'Önce soldan transkript çıkarın (veya .SRT yükleyin), ardından "Hydrogen ile Sahne Planı & Prompt Üret" düğmesine basın.'}
+                      : `Önce soldan transkript çıkarın (veya .SRT yükleyin), ardından "${activeLlmUi.generatePlanButtonLabel}" düğmesine basın.`}
                   </p>
                 </div>
               ) : (
@@ -3261,13 +3313,13 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   </div>
                   <h2 className="text-sm font-medium text-[#E2E8F0]">
                     {isExtractingSelective
-                      ? selectiveProgress?.message || 'Hydrogen diyalog ve ayetleri arıyor...'
+                      ? selectiveProgress?.message || `${activeLlmUi.primaryEngineName} diyalog ve ayetleri arıyor...`
                       : 'Seçme diyalog ve ayet satırları burada görünecek'}
                   </h2>
                   <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#64748B]">
                     {isExtractingSelective
                       ? 'Uzun transkriptler 6 dakikalık bloklarda satır satır taranır; bulunan diyalog ve ayetler anlık olarak buraya eklenir.'
-                      : 'Soldaki "3. Seçme Altyazı" bölümünden Hydrogen ile otomatik ayıklama başlatabilir ya da "+ Satır Ekle" ile elle ekleyebilirsiniz.'}
+                      : `Soldaki "3. Seçme Altyazı" bölümünden 0-AI Hızlı Ayıkla veya ${activeLlmUi.primaryEngineName} ile otomatik ayıklama başlatabilir ya da "+ Satır Ekle" ile elle ekleyebilirsiniz.`}
                   </p>
                 </div>
               ) : selectiveViewMode === 'srt' ? (
@@ -3586,8 +3638,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     Bölüm başlıkları burada görünecek
                   </h2>
                   <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#64748B]">
-                    Sol taraftan <span className="text-[#CBD5E1]">Hydrogen ile Bölüm Geçişlerini Bul</span>{' '}
-                    düğmesine basın. Hydrogen belgeseldeki ana konu geçişlerini tespit edip sol alt köşede
+                    Sol taraftan <span className="text-[#CBD5E1]">4. Bölüm Başlıkları</span>{' '}
+                    bölümündeki düğmeye basın. 0-AI sessizlik motoru veya{' '}
+                    <span className="text-[#CBD5E1]">{activeLlmUi.primaryEngineName}</span> belgeseldeki ana konu geçişlerini tespit edip sol alt köşede
                     yumuşakça belirip kaybolan başlıklar oluşturur; isterseniz{' '}
                     <span className="text-[#CBD5E1]">+ Bölüm Ekle</span> ile elle de ekleyebilirsiniz.
                   </p>

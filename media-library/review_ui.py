@@ -57,8 +57,11 @@ from index_library import (  # noqa: E402
     CATEGORIES,
     CATEGORY_SET,
     DEFAULT_COLAB_VISION_MODEL,
+    DEFAULT_IMAGE_DHASH_THRESHOLD,
     DEFAULT_LIBRARY_PATH,
     DEFAULT_UNDO_LOG_PATH,
+    DEFAULT_VIDEO_DHASH_THRESHOLD,
+    DEFAULT_VIDEO_DURATION_TOLERANCE_SEC,
     DEFAULT_VISION_CONFIG_PATH,
     DUPLICATE_QUARANTINE_DIR_NAME,
     FALLBACK_VISION_MODEL,
@@ -1045,13 +1048,40 @@ def build_html() -> str:
     gap: 6px;
     align-items: center;
   }}
-  .field-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }}
-  .field {{ display: flex; flex-direction: column; gap: 3px; }}
+  .field-row {{
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }}
+  .field {{
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }}
+  .field select,
+  .field input[type="text"],
+  .field input[type="number"],
+  .field textarea {{
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    text-overflow: ellipsis;
+  }}
   .field label {{
     font-size: 10px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }}
   .actions {{
     display: flex;
@@ -1142,7 +1172,7 @@ def build_html() -> str:
   }}
   .tools-grid {{
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
     gap: 16px;
     margin-bottom: 18px;
   }}
@@ -1154,6 +1184,35 @@ def build_html() -> str:
     display: flex;
     flex-direction: column;
     gap: 12px;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow: hidden;
+  }}
+  .tool-card .field-row {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }}
+  .tool-card .field,
+  .tool-card .picker-row,
+  .tool-card label.check-pill {{
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }}
+  .tool-card select,
+  .tool-card input[type="text"],
+  .tool-card input[type="number"],
+  .tool-card textarea {{
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    text-overflow: ellipsis;
   }}
   .tool-card h2 {{
     margin: 0;
@@ -1170,8 +1229,11 @@ def build_html() -> str:
     display: flex;
     gap: 6px;
     align-items: center;
+    min-width: 0;
+    max-width: 100%;
   }}
-  .picker-row input {{ flex: 1; min-width: 0; }}
+  .picker-row input {{ flex: 1; min-width: 0; max-width: 100%; box-sizing: border-box; }}
+  .picker-row button {{ flex-shrink: 0; }}
   .tool-footer {{
     margin-top: auto;
     padding-top: 6px;
@@ -1749,7 +1811,7 @@ def build_html() -> str:
       <!-- Kart 4: 0-AI Kopya / Duplikasyon Tara -->
       <div class="tool-card">
         <h2>4. &#x1F50D; 0-AI Kopya / Duplikasyon Tara</h2>
-        <p class="tool-desc">Yapay zeka veya API kullanmadan 3 katmanli tarama yapar: <b>Katman 1</b> SHA-256 Kesin Kopya, <b>Katman 2</b> Pillow Resim dHash (&le;4), <b>Katman 3</b> Video Sure (&plusmn;0.6 sn) + Orta Kare dHash (&le;5).</p>
+        <p class="tool-desc">Yapay zeka veya API kullanmadan 3 katmanli tarama yapar: <b>Katman 1</b> SHA-256 Kesin Kopya, <b>Katman 2</b> Resim En-Boy (&le;0.04) + dHash (&le;3) + 32&times;32 RGB Histogram/Korelasyon (&ge;0.97, MAD &le;10/255), <b>Katman 3</b> Video Sure (&plusmn;0.35 sn) + 3 Kare (%20/%50/%80) dHash (&le;3) + RGB Korelasyon (&ge;0.96, MAD &le;12/255) &amp; Karanlik Kare Korumasi.</p>
         <div class="field">
           <label>Taranacak Arsiv Klasoru (Bos = aktif kutuphane klasoru)</label>
           <div class="picker-row">
@@ -3966,17 +4028,17 @@ def create_review_server(
                         })
 
                 try:
-                    img_thresh = int(body.get("imageHamming", 4))
+                    img_thresh = int(body.get("imageHamming", DEFAULT_IMAGE_DHASH_THRESHOLD))
                 except (TypeError, ValueError):
-                    img_thresh = 4
+                    img_thresh = DEFAULT_IMAGE_DHASH_THRESHOLD
                 try:
-                    vid_thresh = int(body.get("videoHamming", 5))
+                    vid_thresh = int(body.get("videoHamming", DEFAULT_VIDEO_DHASH_THRESHOLD))
                 except (TypeError, ValueError):
-                    vid_thresh = 5
+                    vid_thresh = DEFAULT_VIDEO_DHASH_THRESHOLD
                 try:
-                    vid_tol = float(body.get("videoDurationToleranceSec", 0.6))
+                    vid_tol = float(body.get("videoDurationToleranceSec", DEFAULT_VIDEO_DURATION_TOLERANCE_SEC))
                 except (TypeError, ValueError):
-                    vid_tol = 0.6
+                    vid_tol = DEFAULT_VIDEO_DURATION_TOLERANCE_SEC
 
                 t0 = _log_ui_op_start(route, f"klasor={raw_folder or 'arsiv'}")
                 try:

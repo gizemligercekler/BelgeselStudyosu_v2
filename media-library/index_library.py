@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -87,9 +88,18 @@ MIN_QUALITY_VIDEO_SEC = 2.0
 QUARANTINE_DIR_NAME = "_ELENENLER"
 DUPLICATE_QUARANTINE_DIR_NAME = "_quarantine_duplicates"
 QUARANTINE_DIR_NAMES = {QUARANTINE_DIR_NAME, DUPLICATE_QUARANTINE_DIR_NAME}
-DEFAULT_IMAGE_DHASH_THRESHOLD = 4
-DEFAULT_VIDEO_DHASH_THRESHOLD = 5
-DEFAULT_VIDEO_DURATION_TOLERANCE_SEC = 0.6
+DEFAULT_IMAGE_DHASH_THRESHOLD = 3
+DEFAULT_IMAGE_ASPECT_TOLERANCE = 0.04
+DEFAULT_IMAGE_MIN_COSINE = 0.97
+DEFAULT_IMAGE_MAX_MAD = 10.0 / 255.0
+DEFAULT_VIDEO_DHASH_THRESHOLD = 3
+DEFAULT_VIDEO_DURATION_TOLERANCE_SEC = 0.35
+DEFAULT_VIDEO_MIN_COSINE = 0.96
+DEFAULT_VIDEO_MAX_MAD = 12.0 / 255.0
+DEFAULT_VIDEO_ASPECT_TOLERANCE = 0.05
+MIN_VISUAL_FRAME_LUMA = 14.0
+MAX_VISUAL_FRAME_LUMA = 242.0
+MIN_VISUAL_FRAME_STDDEV = 12.0
 
 TR_MAP = str.maketrans({
     "ç": "c", "ğ": "g", "ı": "i", "İ": "i", "ö": "o", "ş": "s", "ü": "u",
@@ -3613,11 +3623,14 @@ def _hamming_distance_64(h1: int, h2: int) -> int:
     return bin(xor_val).count("1")
 
 
-def compute_pil_dhash(img: Any) -> int:
+def compute_pil_visual_signature(img: Any) -> Dict[str, Any]:
     """
-    Pillow goruntusunden 9x8 gri tonlamali 64-bit dHash (perceptual difference hash) uretir.
+    Tek bir Pillow goruntusunden 0-AI gorsel imza uretir:
+    - 64-bit dHash (9x8 gri tonlama)
+    - 32x32 RGB vektoru (renkli piksel korelasyonu, Pearson r ve MAD icin)
+    - Dusuk entropi / asiri karanlik / asiri parlak / tek-renk kare tespiti (false-positive korumasi)
     """
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, ImageStat
 
     work = img
     try:
@@ -3627,20 +3640,109 @@ def compute_pil_dhash(img: Any) -> int:
 
     resampling = getattr(Image, "Resampling", Image)
     lanczos = getattr(resampling, "LANCZOS", getattr(Image, "BICUBIC", 3))
-    gray = work.convert("L").resize((9, 8), lanczos)
-    pixels = gray.tobytes()
 
+    # 1) 64-bit dHash
+    gray9x8 = work.convert("L").resize((9, 8), lanczos)
+    g_pixels = gray9x8.tobytes()
     bits = 0
     for row in range(8):
         row_off = row * 9
         for col in range(8):
-            bits = (bits << 1) | (1 if pixels[row_off + col] > pixels[row_off + col + 1] else 0)
-    return bits
+            bits = (bits << 1) | (1 if g_pixels[row_off + col] > g_pixels[row_off + col + 1] else 0)
+
+    # 2) 32x32 RGB signature + luma/channel variance stats
+    rgb32 = work.convert("RGB").resize((32, 32), lanczos)
+    gray32 = rgb32.convert("L")
+    luma_stat = ImageStat.Stat(gray32)
+    rgb_stat = ImageStat.Stat(rgb32)
+
+    mean_luma = float(luma_stat.mean[0]) if luma_stat.mean else 0.0
+    std_luma = float(luma_stat.stddev[0]) if luma_stat.stddev else 0.0
+    max_channel_std = max((float(s) for s in rgb_stat.stddev), default=0.0)
+
+    is_low_entropy = (
+        mean_luma < MIN_VISUAL_FRAME_LUMA
+        or mean_luma > MAX_VISUAL_FRAME_LUMA
+        or max(std_luma, max_channel_std) < MIN_VISUAL_FRAME_STDDEV
+    )
+
+    rgb_bytes = rgb32.tobytes()  # 32 * 32 * 3 = 3072 uint8 values
+    n_vals = len(rgb_bytes)
+    rgb_sum = 0
+    rgb_sq_sum = 0
+    for v in rgb_bytes:
+        rgb_sum += v
+        rgb_sq_sum += v * v
+    rgb_norm = math.sqrt(float(rgb_sq_sum))
+    rgb_mean = float(rgb_sum) / float(n_vals) if n_vals > 0 else 0.0
+    centered_sq = max(0.0, float(rgb_sq_sum) - float(n_vals) * rgb_mean * rgb_mean)
+    centered_norm = math.sqrt(centered_sq)
+
+    return {
+        "dhash": bits,
+        "rgbBytes": rgb_bytes,
+        "rgbNorm": rgb_norm,
+        "rgbMean": rgb_mean,
+        "centeredNorm": centered_norm,
+        "meanLuma": round(mean_luma, 2),
+        "stdLuma": round(std_luma, 2),
+        "maxChannelStd": round(max_channel_std, 2),
+        "isLowEntropy": is_low_entropy,
+    }
 
 
-def compute_image_info_and_dhash(file_path: Path) -> Tuple[int, int, Optional[int]]:
+def compare_visual_signatures(
+    sig_a: Dict[str, Any],
+    sig_b: Dict[str, Any],
+) -> Tuple[int, float, float, float]:
     """
-    Tek acista goruntunun gercek (EXIF duzeltmeli) cozunurlugunu ve 64-bit dHash degerini dondurur.
+    Iki 32x32 RGB + dHash imzasini karsilastirir.
+    Donus: (hamming_dist, cosine_sim, pearson_r, mad_norm)
+      - mad_norm: [0.0, 1.0] araliginda ortalama mutlak piksel farki (orn. 10/255 ~= 0.0392)
+    """
+    h_dist = _hamming_distance_64(int(sig_a["dhash"]), int(sig_b["dhash"]))
+    bytes_a: bytes = sig_a["rgbBytes"]
+    bytes_b: bytes = sig_b["rgbBytes"]
+    n_vals = min(len(bytes_a), len(bytes_b))
+    if n_vals <= 0:
+        return h_dist, 0.0, 0.0, 1.0
+
+    dot_ab = 0
+    abs_diff = 0
+    for a, b in zip(bytes_a, bytes_b):
+        dot_ab += a * b
+        abs_diff += a - b if a >= b else b - a
+
+    norm_a = float(sig_a["rgbNorm"])
+    norm_b = float(sig_b["rgbNorm"])
+    denom = norm_a * norm_b
+    cos_sim = (float(dot_ab) / denom) if denom > 1e-9 else 0.0
+
+    c_norm_a = float(sig_a["centeredNorm"])
+    c_norm_b = float(sig_b["centeredNorm"])
+    c_denom = c_norm_a * c_norm_b
+    if c_denom > 1e-9:
+        mean_a = float(sig_a["rgbMean"])
+        mean_b = float(sig_b["rgbMean"])
+        cov_ab = float(dot_ab) - float(n_vals) * mean_a * mean_b
+        pearson_r = cov_ab / c_denom
+    else:
+        pearson_r = 0.0
+
+    mad_norm = float(abs_diff) / (float(n_vals) * 255.0)
+    return h_dist, cos_sim, pearson_r, mad_norm
+
+
+def compute_pil_dhash(img: Any) -> int:
+    """
+    Pillow goruntusunden 9x8 gri tonlamali 64-bit dHash (perceptual difference hash) uretir.
+    """
+    return int(compute_pil_visual_signature(img)["dhash"])
+
+
+def compute_image_info_and_signature(file_path: Path) -> Tuple[int, int, Optional[Dict[str, Any]]]:
+    """
+    Tek acista goruntunun gercek (EXIF duzeltmeli) cozunurlugunu ve tam gorsel imzasini dondurur.
     """
     from PIL import Image, ImageOps
 
@@ -3651,32 +3753,48 @@ def compute_image_info_and_dhash(file_path: Path) -> Tuple[int, int, Optional[in
             except Exception:
                 img = raw_img
             width, height = img.size
-            dhash = compute_pil_dhash(img)
-            return int(width or 0), int(height or 0), dhash
+            sig = compute_pil_visual_signature(img)
+            return int(width or 0), int(height or 0), sig
     except Exception:
         return 0, 0, None
 
 
-def extract_video_mid_frame_dhash(
+def compute_image_info_and_dhash(file_path: Path) -> Tuple[int, int, Optional[int]]:
+    """
+    Geriye uyumlu sarmalayici: goruntu cozunurlugu ve 64-bit dHash dondurur.
+    """
+    width, height, sig = compute_image_info_and_signature(file_path)
+    return width, height, (int(sig["dhash"]) if sig is not None else None)
+
+
+def extract_video_multi_frame_signatures(
     file_path: Path,
     duration_sec: Optional[float],
     ffmpeg_bin: Optional[str] = None,
-) -> Optional[int]:
+) -> Optional[List[Dict[str, Any]]]:
     """
-    Videonun %50 anindaki orta karesini FFmpeg ile bellege PNG olarak cikarip 64-bit dHash hesaplar.
+    Videonun 3 ayri zaman noktasindan kare cikarip her biri icin dHash + 32x32 RGB imzasi uretir:
+      - duration >= 1.5 sn -> %20, %50, %80
+      - duration < 1.5 sn  -> %25, %50, %75
+    3 karenin tamami basariyla cikarilamazsa None doner.
     """
     from PIL import Image
 
     ffmpeg = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
     dur = float(duration_sec) if (duration_sec is not None and duration_sec > 0.1) else 0.0
-    mid_ts = max(0.0, round(dur * 0.50, 3)) if dur > 0.0 else 0.0
+    if dur <= 0.0:
+        return None
 
-    def _run_extract(seek_ts: Optional[float]) -> bytes:
+    fractions = (0.25, 0.50, 0.75) if dur < 1.5 else (0.20, 0.50, 0.80)
+    scale_filter = "scale='min(160,iw)':-2:flags=lanczos"
+
+    def _extract_frame_png(seek_ts: float) -> bytes:
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
-        if seek_ts is not None and seek_ts > 0.0:
+        if seek_ts > 0.0:
             cmd.extend(["-ss", f"{seek_ts:.3f}"])
         cmd.extend([
             "-i", str(file_path),
+            "-vf", scale_filter,
             "-frames:v", "1",
             "-f", "image2pipe",
             "-vcodec", "png",
@@ -3692,17 +3810,48 @@ def extract_video_mid_frame_dhash(
             return proc.stdout
         return b""
 
-    raw_png = _run_extract(mid_ts if mid_ts > 0.0 else None)
-    if not raw_png and mid_ts > 0.0:
-        raw_png = _run_extract(None)
-    if not raw_png:
-        return None
+    sigs: List[Dict[str, Any]] = []
+    for frac in fractions:
+        ts = max(0.0, min(max(0.0, dur - 0.05), round(dur * frac, 3)))
+        raw_png = _extract_frame_png(ts)
+        if not raw_png and ts > 0.0:
+            # Bazi kisa/hasarli GOP videolarinda yavas seek (-ss -i sonrasi) yedegi
+            cmd_slow = [
+                ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-i", str(file_path),
+                "-ss", f"{ts:.3f}",
+                "-vf", scale_filter,
+                "-frames:v", "1",
+                "-f", "image2pipe",
+                "-vcodec", "png",
+                "pipe:1",
+            ]
+            proc = subprocess.run(cmd_slow, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if proc.returncode == 0 and proc.stdout:
+                raw_png = proc.stdout
+        if not raw_png:
+            return None
+        try:
+            with Image.open(io.BytesIO(raw_png)) as img:
+                sigs.append(compute_pil_visual_signature(img))
+        except Exception:
+            return None
 
-    try:
-        with Image.open(io.BytesIO(raw_png)) as img:
-            return compute_pil_dhash(img)
-    except Exception:
-        return None
+    return sigs if len(sigs) == 3 else None
+
+
+def extract_video_mid_frame_dhash(
+    file_path: Path,
+    duration_sec: Optional[float],
+    ffmpeg_bin: Optional[str] = None,
+) -> Optional[int]:
+    """
+    Geriye uyumlu sarmalayici: videonun %50 orta karesinin 64-bit dHash degerini doner.
+    """
+    sigs = extract_video_multi_frame_signatures(file_path, duration_sec, ffmpeg_bin=ffmpeg_bin)
+    if sigs and len(sigs) >= 2:
+        return int(sigs[1]["dhash"])
+    return None
 
 
 def generate_duplicate_thumbnail_jpeg(
@@ -3844,10 +3993,13 @@ def find_duplicates(
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """
-    3 Katmanli 0-AI Duplikasyon Tarama Motoru:
+    3 Katmanli Sifir-False-Positive 0-AI Duplikasyon Tarama Motoru:
       - Katman 1 (exact): SHA-256 birebir ayni bayt kopyalari (resim + video)
-      - Katman 2 (visual_image): Pillow 9x8 gri 64-bit dHash, Hamming mesafesi <= 4
-      - Katman 3 (visual_video): Yakin sureli (+-0.6 sn) videolarin %50 orta kare 64-bit dHash, Hamming <= 5
+      - Katman 2 (visual_image): Dusuk-entropi korumasi + En-boy orani (<=0.04) + dHash (<=3)
+                                 + 32x32 RGB piksel korelasyonu (cos>=0.97, MAD<=10/255)
+      - Katman 3 (visual_video): Yakin sureli (+-0.35 sn) videolarin 3 ayri karesi (%20/%50/%80 veya
+                                 <1.5 sn icin %25/%50/%75) — 3/3 karenin tamaminda dusuk-entropi degil,
+                                 dHash<=3, cos>=0.96 ve MAD<=12/255!
     Her grupta Keep Winner kuraliyla (KEEP > REVIEW > REJECT, cozunurluk, boyut, etiket) 1 ana dosya secer.
     """
     t0 = time.monotonic()
@@ -3990,10 +4142,13 @@ def find_duplicates(
         height = 0
         duration_sec: Optional[float] = None
         dhash_int: Optional[int] = None
+        visual_sig: Optional[Dict[str, Any]] = None
 
         if kind == "image":
             image_count += 1
-            width, height, dhash_int = compute_image_info_and_dhash(fp)
+            width, height, visual_sig = compute_image_info_and_signature(fp)
+            if visual_sig is not None:
+                dhash_int = int(visual_sig["dhash"])
             if (width <= 0 or height <= 0) and cat_item is not None:
                 width = int(cat_item.get("width") or 0)
                 height = int(cat_item.get("height") or 0)
@@ -4034,10 +4189,13 @@ def find_duplicates(
             "width": int(width),
             "height": int(height),
             "resolution": int(width) * int(height),
+            "aspectRatio": (float(width) / float(height)) if (width > 0 and height > 0) else None,
             "durationSec": round(float(duration_sec), 2) if duration_sec is not None else None,
             "sha256": sha256_hex,
             "dhash": dhash_int,
             "dhashHex": f"{dhash_int:016x}" if dhash_int is not None else "",
+            "_visualSig": visual_sig,
+            "_videoFrameSigs": None,
             "id": str(cat_item.get("id") or "") if isinstance(cat_item, dict) else "",
             "titleTr": str(cat_item.get("titleTr") or "") if isinstance(cat_item, dict) else "",
             "category": str(cat_item.get("category") or "") if isinstance(cat_item, dict) else "",
@@ -4085,6 +4243,14 @@ def find_duplicates(
         if ra != rb:
             parent_uf[rb] = ra
 
+    evidence_logs: List[str] = []
+    skipped_low_entropy_images = 0
+    skipped_low_entropy_videos = 0
+
+    def _log_dup_evidence(line: str) -> None:
+        evidence_logs.append(line)
+        print(line, flush=True)
+
     # --- KATMAN 1: KESIN KOPYA (SHA-256) ---
     sha_buckets: Dict[str, List[int]] = {}
     for i, rec in enumerate(records):
@@ -4092,15 +4258,38 @@ def find_duplicates(
 
     # Her benzersiz SHA-256 icin tek temsilci sec (Katman 2 ve 3'te tekrar isi onler)
     exact_reps: List[int] = []
-    for idxs in sha_buckets.values():
+    for sha_hex, idxs in sha_buckets.items():
         rep = idxs[0]
+        rec_a = records[rep]
         for other in idxs[1:]:
             uf_union(rep, other)
+            rec_b = records[other]
+            dur_str = "0.00s" if rec_a["mediaKind"] == "video" else "n/a"
+            _log_dup_evidence(
+                f"[DUP-KATMAN1] {rec_a['filename']} == {rec_b['filename']} "
+                f"(dHash=0, mad=0.0000, cos=1.0000, sureFarki={dur_str}, sha256={sha_hex[:12]})"
+            )
         exact_reps.append(rep)
 
-    # --- KATMAN 2: GORSEL IKIZ (RESIMLER · dHash Hamming <= image_hamming_threshold) ---
-    img_reps = [i for i in exact_reps if records[i]["mediaKind"] == "image" and records[i]["dhash"] is not None]
-    _emit("visual_image", f"Katman 2: {len(img_reps)} benzersiz resim dHash ile karsilastiriliyor...", 0, len(img_reps))
+    # --- KATMAN 2: GORSEL IKIZ (RESIMLER · En-boy <=0.04 + dHash <=3 + 32x32 RGB cos>=0.97 & MAD<=10/255) ---
+    img_reps: List[int] = []
+    for i in exact_reps:
+        if records[i]["mediaKind"] != "image":
+            continue
+        sig = records[i].get("_visualSig")
+        if sig is None:
+            continue
+        if sig.get("isLowEntropy"):
+            skipped_low_entropy_images += 1
+            continue
+        img_reps.append(i)
+
+    _emit(
+        "visual_image",
+        f"Katman 2: {len(img_reps)} benzersiz resim dHash + 32x32 RGB korelasyonu ile karsilastiriliyor...",
+        0,
+        len(img_reps),
+    )
 
     if len(img_reps) >= 2:
         img_thresh = max(0, int(image_hamming_threshold))
@@ -4108,7 +4297,10 @@ def find_duplicates(
         buckets: List[Dict[int, List[int]]] = [{} for _ in band_specs]
 
         for pos, rep_idx in enumerate(img_reps):
-            h_val = int(records[rep_idx]["dhash"])
+            rec_a = records[rep_idx]
+            sig_a = rec_a["_visualSig"]
+            h_val = int(sig_a["dhash"])
+            ar_a = rec_a.get("aspectRatio")
             checked: set[int] = set()
             for b_i, (shift, mask) in enumerate(band_specs):
                 key = (h_val >> shift) & mask
@@ -4118,29 +4310,62 @@ def find_duplicates(
                         if other_idx in checked:
                             continue
                         checked.add(other_idx)
-                        if _hamming_distance_64(h_val, int(records[other_idx]["dhash"])) <= img_thresh:
-                            uf_union(rep_idx, other_idx)
+                        rec_b = records[other_idx]
+                        sig_b = rec_b["_visualSig"]
+
+                        # 1) Ayni en-boy orani kontrolu (<= 0.04)
+                        ar_b = rec_b.get("aspectRatio")
+                        ar_diff = abs(float(ar_a) - float(ar_b)) if (ar_a is not None and ar_b is not None) else 0.0
+                        if ar_a is not None and ar_b is not None and ar_diff > DEFAULT_IMAGE_ASPECT_TOLERANCE:
+                            continue
+
+                        # 2) Hizli dHash on filtresi (<= img_thresh, varsayilan 3)
+                        h_dist = _hamming_distance_64(h_val, int(sig_b["dhash"]))
+                        if h_dist > img_thresh:
+                            continue
+
+                        # 3) 32x32 RGB piksel korelasyonu + Pearson r + MAD dogrulamasi
+                        _, cos_sim, pearson_r, mad_norm = compare_visual_signatures(sig_a, sig_b)
+                        min_cos = 0.98 if h_dist >= 3 else DEFAULT_IMAGE_MIN_COSINE
+                        min_pearson = 0.94 if h_dist >= 3 else 0.90
+                        max_mad = (8.0 / 255.0) if h_dist >= 3 else DEFAULT_IMAGE_MAX_MAD
+                        if cos_sim < min_cos or pearson_r < min_pearson or mad_norm > max_mad:
+                            continue
+
+                        uf_union(rep_idx, other_idx)
+                        _log_dup_evidence(
+                            f"[DUP-KATMAN2] {rec_a['filename']} == {rec_b['filename']} "
+                            f"(dHash={h_dist}, mad={mad_norm:.4f} [{mad_norm * 255.0:.1f}/255], "
+                            f"cos={cos_sim:.4f}, pearson={pearson_r:.4f}, arFarki={ar_diff:.4f}, sureFarki=n/a)"
+                        )
                 buckets[b_i].setdefault(key, []).append(rep_idx)
             if pos + 1 == len(img_reps) or (pos + 1) % 250 == 0:
                 _emit("visual_image", f"Katman 2: {pos + 1}/{len(img_reps)} resim karsilastirildi", pos + 1, len(img_reps))
 
-    # --- KATMAN 3: VIDEO IKIZ (SURE +-0.6 sn + %50 ORTA KARE dHash <= video_hamming_threshold) ---
+    # --- KATMAN 3: VIDEO IKIZ (SURE +-0.35 sn + 3 KARE %20/%50/%80 dHash<=3 + RGB cos>=0.96 & MAD<=12/255) ---
     vid_reps = [
         i for i in exact_reps
         if records[i]["mediaKind"] == "video" and records[i]["durationSec"] is not None and float(records[i]["durationSec"]) > 0
     ]
     vid_reps.sort(key=lambda i: float(records[i]["durationSec"]))
 
-    # Yalnizca baska bir videoya +-tolerance sn yakinliginda olan videolardan orta kare cikar
+    # Yalnizca baska bir videoya +-tolerance sn yakinliginda olan videolardan 3 kare cikar
     vid_tol = max(0.0, float(video_duration_tolerance_sec))
     vid_thresh = max(0, int(video_hamming_threshold))
     candidate_vid_indices: set[int] = set()
     for pos in range(len(vid_reps)):
-        d_i = float(records[vid_reps[pos]]["durationSec"])
+        idx_i = vid_reps[pos]
+        d_i = float(records[idx_i]["durationSec"])
+        ar_i = records[idx_i].get("aspectRatio")
         j = pos + 1
         while j < len(vid_reps) and (float(records[vid_reps[j]]["durationSec"]) - d_i) <= vid_tol:
-            candidate_vid_indices.add(vid_reps[pos])
-            candidate_vid_indices.add(vid_reps[j])
+            idx_j = vid_reps[j]
+            ar_j = records[idx_j].get("aspectRatio")
+            if ar_i is not None and ar_j is not None and abs(float(ar_i) - float(ar_j)) > DEFAULT_VIDEO_ASPECT_TOLERANCE:
+                j += 1
+                continue
+            candidate_vid_indices.add(idx_i)
+            candidate_vid_indices.add(idx_j)
             j += 1
 
     ordered_vid_cands = [i for i in vid_reps if i in candidate_vid_indices]
@@ -4150,37 +4375,93 @@ def find_duplicates(
             rec = records[rep_idx]
             _emit(
                 "visual_video",
-                f"Katman 3 (Video orta kare dHash): {v_pos}/{total_vc} · {rec['filename']}",
+                f"Katman 3 (Video 3-kare imza %20/%50/%80): {v_pos}/{total_vc} · {rec['filename']}",
                 v_pos,
                 total_vc,
             )
-            vh = extract_video_mid_frame_dhash(
+            frame_sigs = extract_video_multi_frame_signatures(
                 Path(rec["path"]),
                 rec["durationSec"],
                 ffmpeg_bin=ffmpeg_bin,
             )
-            if vh is not None:
-                # Ayni SHA-256'li tum kopyalara da ayni dHash'i yaz
+            if frame_sigs is not None and len(frame_sigs) == 3:
+                has_low_entropy_frame = any(bool(fs.get("isLowEntropy")) for fs in frame_sigs)
+                if has_low_entropy_frame:
+                    skipped_low_entropy_videos += 1
+                mid_h = int(frame_sigs[1]["dhash"])
                 for m_idx in sha_buckets.get(rec["sha256"], [rep_idx]):
-                    records[m_idx]["dhash"] = vh
-                    records[m_idx]["dhashHex"] = f"{vh:016x}"
+                    records[m_idx]["dhash"] = mid_h
+                    records[m_idx]["dhashHex"] = f"{mid_h:016x}"
+                    records[m_idx]["_videoFrameSigs"] = frame_sigs
 
-        # Sliding window ile sure +-0.6 sn icindeki videolari karsilastir
+        # Sliding window ile sure +-0.35 sn icindeki videolari 3/3 kareyle karsilastir
         for pos in range(len(ordered_vid_cands)):
             idx_a = ordered_vid_cands[pos]
-            h_a = records[idx_a]["dhash"]
-            if h_a is None:
+            rec_a = records[idx_a]
+            sigs_a = rec_a.get("_videoFrameSigs")
+            if not sigs_a or len(sigs_a) != 3:
                 continue
-            d_a = float(records[idx_a]["durationSec"])
+            if any(bool(fs.get("isLowEntropy")) for fs in sigs_a):
+                continue
+            d_a = float(rec_a["durationSec"])
+            ar_a = rec_a.get("aspectRatio")
             j = pos + 1
             while j < len(ordered_vid_cands):
                 idx_b = ordered_vid_cands[j]
-                if (float(records[idx_b]["durationSec"]) - d_a) > vid_tol:
+                rec_b = records[idx_b]
+                dur_diff = abs(float(rec_b["durationSec"]) - d_a)
+                if dur_diff > vid_tol:
                     break
-                h_b = records[idx_b]["dhash"]
-                if h_b is not None and _hamming_distance_64(int(h_a), int(h_b)) <= vid_thresh:
-                    uf_union(idx_a, idx_b)
                 j += 1
+
+                sigs_b = rec_b.get("_videoFrameSigs")
+                if not sigs_b or len(sigs_b) != 3:
+                    continue
+                if any(bool(fs.get("isLowEntropy")) for fs in sigs_b):
+                    continue
+
+                ar_b = rec_b.get("aspectRatio")
+                if ar_a is not None and ar_b is not None and abs(float(ar_a) - float(ar_b)) > DEFAULT_VIDEO_ASPECT_TOLERANCE:
+                    continue
+
+                # 3/3 karenin TAMAMI gecmek zorunda
+                frame_dhashes: List[int] = []
+                frame_cosines: List[float] = []
+                frame_pearsons: List[float] = []
+                frame_mads: List[float] = []
+                all_frames_match = True
+                for k in range(3):
+                    h_k, cos_k, pr_k, mad_k = compare_visual_signatures(sigs_a[k], sigs_b[k])
+                    if (
+                        h_k > vid_thresh
+                        or cos_k < DEFAULT_VIDEO_MIN_COSINE
+                        or pr_k < 0.88
+                        or mad_k > DEFAULT_VIDEO_MAX_MAD
+                    ):
+                        all_frames_match = False
+                        break
+                    frame_dhashes.append(h_k)
+                    frame_cosines.append(cos_k)
+                    frame_pearsons.append(pr_k)
+                    frame_mads.append(mad_k)
+
+                if all_frames_match:
+                    uf_union(idx_a, idx_b)
+                    max_mad = max(frame_mads)
+                    min_cos = min(frame_cosines)
+                    min_pr = min(frame_pearsons)
+                    _log_dup_evidence(
+                        f"[DUP-KATMAN3] {rec_a['filename']} == {rec_b['filename']} "
+                        f"(dHash={frame_dhashes}, mad={max_mad:.4f} [{max_mad * 255.0:.1f}/255], "
+                        f"cos={min_cos:.4f}, pearson={min_pr:.4f}, sureFarki={dur_diff:.2f}s)"
+                    )
+
+    if skipped_low_entropy_images > 0 or skipped_low_entropy_videos > 0:
+        print(
+            f"[DUP-KORUMA] Dusuk entropili / karanlik kare korumasi: "
+            f"{skipped_low_entropy_images} resim, {skipped_low_entropy_videos} video yalnizca SHA-256 ile denetlendi.",
+            flush=True,
+        )
 
     # Bilesenleri gruplara cevir
     components: Dict[int, List[int]] = {}
@@ -4301,9 +4582,20 @@ def find_duplicates(
         "inferredArchiveRoot": inferred_root,
         "thresholds": {
             "imageHamming": int(image_hamming_threshold),
+            "imageAspectTolerance": DEFAULT_IMAGE_ASPECT_TOLERANCE,
+            "imageMinCosine": DEFAULT_IMAGE_MIN_COSINE,
+            "imageMaxMad": round(DEFAULT_IMAGE_MAX_MAD, 4),
             "videoHamming": int(video_hamming_threshold),
             "videoDurationToleranceSec": float(video_duration_tolerance_sec),
+            "videoMinCosine": DEFAULT_VIDEO_MIN_COSINE,
+            "videoMaxMad": round(DEFAULT_VIDEO_MAX_MAD, 4),
+            "videoFrames": 3,
         },
+        "skippedLowEntropy": {
+            "images": skipped_low_entropy_images,
+            "videos": skipped_low_entropy_videos,
+        },
+        "evidenceLogs": evidence_logs,
         "groups": groups,
     }
 
