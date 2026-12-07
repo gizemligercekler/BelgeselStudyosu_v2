@@ -124,23 +124,39 @@ CUSTOM_HTML_RUNTIME_SANITIZER = """<style data-motion-sanitizer="1">
   window.__MOTION_SANITIZER_INSTALLED__ = true;
   var LABEL_RE = /(?:SAHNE\\s+ZAMANI|SAHNE\\s+AKI[ŞS]I|BELGESEL\\s+ANLATIMI)/i;
   var TIMER_RE = /(?:\\b\\d+(?:[.,]\\d+)?\\s*(?:s|sn)\\s*\\/\\s*\\d+(?:[.,]\\d+)?\\s*(?:s|sn)\\b|\\b\\d{1,2}:\\d{2}(?:\\.\\d+)?\\s*\\/\\s*\\d{1,2}:\\d{2}(?:\\.\\d+)?\\b)/i;
-  var SKIP_TAGS = { HTML: 1, BODY: 1, HEAD: 1, SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, TITLE: 1, SVG: 1, CANVAS: 1, IMG: 1 };
+  var SKIP_TAGS = { HTML: 1, BODY: 1, HEAD: 1, MAIN: 1, ARTICLE: 1, SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, TITLE: 1, SVG: 1, CANVAS: 1, IMG: 1 };
+  var PROTECTED_ID_CLASS_RE = /(?:^|\\b)(?:stage|app|root|scene|main|viewport|canvas-wrap|scene-container|content-wrap|wrapper)(?:\\b|$)/i;
 
-  function containsMajorMedia(el) {
-    if (!el || !el.querySelector) return false;
-    if (el.id === 'stage' || (el.classList && el.classList.contains('stage'))) return true;
-    var media = el.querySelector('canvas, img');
-    if (media) return true;
-    var svgs = el.querySelectorAll('svg');
+  function isProtectedContainer(el) {
+    if (!el || SKIP_TAGS[el.tagName] || el === document.body || el === document.documentElement) return true;
+    var id = String(el.id || '');
+    var cls = typeof el.className === 'string' ? el.className : '';
+    if (PROTECTED_ID_CLASS_RE.test(id) || PROTECTED_ID_CLASS_RE.test(cls)) return true;
+    if (el.querySelector && el.querySelector('canvas, img, main, article, h1')) return true;
+    var svgs = el.querySelectorAll ? el.querySelectorAll('svg') : [];
     for (var i = 0; i < svgs.length; i++) {
       var r = svgs[i].getBoundingClientRect ? svgs[i].getBoundingClientRect() : null;
-      if (!r || r.width >= 320 || r.height >= 240) return true;
+      if (!r || r.width >= 240 || r.height >= 180) return true;
     }
     return false;
   }
 
+  function isSmallHudWidget(el) {
+    if (!el || isProtectedContainer(el)) return false;
+    var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!txt || txt.length > 260) return false;
+    var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (rect && rect.width > 0 && rect.height > 0) {
+      // Strictly protect any large layout container: only small leaf/HUD widgets (height < 220px)
+      if (rect.height >= 220 || rect.width >= 1100 || (rect.width * rect.height) >= 1920 * 1080 * 0.16) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function hideNode(el) {
-    if (!el || SKIP_TAGS[el.tagName] || containsMajorMedia(el)) return;
+    if (!isSmallHudWidget(el)) return;
     el.setAttribute('data-sanitized-forbidden', '1');
     el.style.setProperty('display', 'none', 'important');
     el.style.setProperty('visibility', 'hidden', 'important');
@@ -148,31 +164,24 @@ CUSTOM_HTML_RUNTIME_SANITIZER = """<style data-motion-sanitizer="1">
 
   function sweepForbiddenDom() {
     if (!document || !document.body) return;
-    var nodes = document.body.querySelectorAll('div, aside, section, footer, header, p, span, small, h1, h2, h3, h4, label');
-    for (var i = 0; i < nodes.length; i++) {
-      var el = nodes[i];
+    var nodeList = document.body.querySelectorAll('div, aside, section, footer, header, p, span, small, h2, h3, h4, label');
+    // Traverse BOTTOM-UP (deepest leaf widgets first) so an ancestor wrapper is NEVER hidden!
+    for (var i = nodeList.length - 1; i >= 0; i--) {
+      var el = nodeList[i];
       if (!el || SKIP_TAGS[el.tagName] || el.getAttribute('data-sanitized-forbidden') === '1') continue;
-      if (containsMajorMedia(el)) continue;
+      if (el.querySelector && el.querySelector('[data-sanitized-forbidden="1"]')) continue;
+      if (!isSmallHudWidget(el)) continue;
       var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (!txt || txt.length > 900) continue;
-      var hasLabel = LABEL_RE.test(txt);
-      var hasTimer = TIMER_RE.test(txt);
-      if (!hasLabel && !hasTimer) continue;
-      // Prefer hiding the tightest self-contained HUD/card container that holds the forbidden text
+      if (!LABEL_RE.test(txt) && !TIMER_RE.test(txt)) continue;
       var target = el;
       var parent = el.parentElement;
       if (
         parent &&
-        !SKIP_TAGS[parent.tagName] &&
-        !containsMajorMedia(parent) &&
         parent !== document.body &&
-        (parent.textContent || '').replace(/\\s+/g, ' ').trim().length <= 650 &&
-        parent.children.length <= 6
+        parent.children.length <= 3 &&
+        isSmallHudWidget(parent)
       ) {
-        var pRect = parent.getBoundingClientRect ? parent.getBoundingClientRect() : null;
-        if (!pRect || (pRect.width < 1700 && pRect.height < 420)) {
-          target = parent;
-        }
+        target = parent;
       }
       hideNode(target);
     }
@@ -290,13 +299,17 @@ def sanitize_custom_html_document(raw_html: str) -> str:
         inner = match.group(2)
         close_tag = match.group(3)
         # Never hide major layout/media wrappers
-        if re.search(r"<(?:canvas|img|svg|main|article|body)\b", inner, flags=re.IGNORECASE):
+        if re.search(r"<(?:canvas|img|svg|main|article|body|h1)\b", inner, flags=re.IGNORECASE):
             return match.group(0)
-        if re.search(r"\b(?:id|class)\s*=\s*[\"'][^\"']*\bstage\b", open_tag, flags=re.IGNORECASE):
+        if re.search(
+            r"\b(?:id|class)\s*=\s*[\"'][^\"']*\b(?:stage|app|root|scene|main|viewport|wrapper|container|content)\b",
+            open_tag,
+            flags=re.IGNORECASE,
+        ):
             return match.group(0)
         plain_text = re.sub(r"<[^>]+>", " ", inner)
         plain_text = re.sub(r"\s+", " ", plain_text).strip()
-        if not plain_text or len(plain_text) > 700:
+        if not plain_text or len(plain_text) > 260:
             return match.group(0)
         if not FORBIDDEN_CUSTOM_HTML_TEXT_RE.search(plain_text):
             return match.group(0)
@@ -353,6 +366,17 @@ def sanitize_motion_payload_text(
     for sub_key in ("subtitle", "caption", "subtext", "verdict"):
         if sub_key in payload:
             payload[sub_key] = sanitize_motion_subtitle(payload.get(sub_key), 180)
+
+    if tpl == "cinematic_scene":
+        # No PowerPoint narration paragraphs or random cut keyword chips on cinematic_scene
+        payload["subtext"] = ""
+        payload["subtitle"] = ""
+        payload["caption"] = ""
+        payload["keywords"] = []
+        if "headline" in payload:
+            payload["headline"] = sanitize_motion_title(payload.get("headline") or payload.get("title"), 54)
+        if "title" in payload:
+            payload["title"] = sanitize_motion_title(payload.get("title") or payload.get("headline"), 54)
 
     if tpl == "living_photo":
         # Photo-first policy: only show an optional sleek title if genuinely custom & <= 50 chars;
@@ -646,10 +670,25 @@ def wait_for_fonts_and_images(page: Any) -> dict[str, int]:
     return stats if isinstance(stats, dict) else {"total": 0, "loaded": 0, "failed": 0}
 
 
-def is_jpeg_uniform_solid(page: Any, jpg_bytes: bytes) -> bool:
-    """Checks whether a rendered JPEG frame is completely uniform / single solid color (blank)."""
+def analyze_frame_visual_richness(page: Any, jpg_bytes: bytes) -> dict[str, Any]:
+    """
+    Measures visual richness of a rendered JPEG frame via downsampled 160x90 analysis:
+      - maxRange, stdDev: catches solid/uniform blank frames
+      - brightRatio: fraction of visible non-black pixels (luma > 48)
+      - edgeDensity: fraction of adjacent pixel transitions with |dluma| > 18
+      - entropy: 16-bin luma Shannon entropy (0..4 bits)
+    Catches both uniform solid screens AND degenerate empty dark canvases (e.g., 5 faint lines, zero content).
+    """
     if not jpg_bytes:
-        return True
+        return {
+            "isBlank": True,
+            "reason": "empty_jpeg",
+            "maxRange": 0.0,
+            "stdDev": 0.0,
+            "brightRatio": 0.0,
+            "edgeDensity": 0.0,
+            "entropy": 0.0,
+        }
     b64 = base64.b64encode(jpg_bytes).decode("ascii")
     result = page.evaluate(
         """async (b64Str) => {
@@ -657,17 +696,23 @@ def is_jpeg_uniform_solid(page: Any, jpg_bytes: bytes) -> bool:
                 const img = new Image();
                 img.onload = () => {
                     try {
+                        const w = 160;
+                        const h = 90;
                         const c = document.createElement('canvas');
-                        c.width = 64;
-                        c.height = 36;
+                        c.width = w;
+                        c.height = h;
                         const ctx = c.getContext('2d');
-                        ctx.drawImage(img, 0, 0, 64, 36);
-                        const data = ctx.getImageData(0, 0, 64, 36).data;
+                        ctx.drawImage(img, 0, 0, w, h);
+                        const data = ctx.getImageData(0, 0, w, h).data;
+                        const count = w * h;
+                        const lumas = new Float32Array(count);
+                        const hist = new Int32Array(16);
                         let minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
                         let sumLuma = 0;
                         let sumLumaSq = 0;
-                        const count = data.length / 4;
-                        for (let i = 0; i < data.length; i += 4) {
+                        let brightCount = 0;
+                        for (let p = 0; p < count; p++) {
+                            const i = p * 4;
                             const r = data[i], g = data[i + 1], b = data[i + 2];
                             if (r < minR) minR = r;
                             if (r > maxR) maxR = r;
@@ -676,29 +721,95 @@ def is_jpeg_uniform_solid(page: Any, jpg_bytes: bytes) -> bool:
                             if (b < minB) minB = b;
                             if (b > maxB) maxB = b;
                             const y = 0.299 * r + 0.587 * g + 0.114 * b;
+                            lumas[p] = y;
                             sumLuma += y;
                             sumLumaSq += y * y;
+                            if (y > 48) brightCount += 1;
+                            const bin = Math.min(15, Math.max(0, Math.floor(y / 16)));
+                            hist[bin] += 1;
+                        }
+                        let edgeHits = 0;
+                        let edgePairs = 0;
+                        for (let row = 0; row < h; row++) {
+                            const rowOff = row * w;
+                            for (let col = 0; col < w; col++) {
+                                const y0 = lumas[rowOff + col];
+                                if (col + 1 < w) {
+                                    edgePairs += 1;
+                                    if (Math.abs(y0 - lumas[rowOff + col + 1]) > 18) edgeHits += 1;
+                                }
+                                if (row + 1 < h) {
+                                    edgePairs += 1;
+                                    if (Math.abs(y0 - lumas[rowOff + w + col]) > 18) edgeHits += 1;
+                                }
+                            }
+                        }
+                        let entropy = 0;
+                        for (let b = 0; b < 16; b++) {
+                            if (hist[b] > 0) {
+                                const p = hist[b] / count;
+                                entropy -= p * Math.log2(p);
+                            }
                         }
                         const mean = sumLuma / count;
                         const variance = Math.max(0, (sumLumaSq / count) - mean * mean);
                         const stdDev = Math.sqrt(variance);
                         const maxRange = Math.max(maxR - minR, maxG - minG, maxB - minB);
-                        resolve({ maxRange, stdDev });
+                        const brightRatio = brightCount / count;
+                        const edgeDensity = edgePairs > 0 ? (edgeHits / edgePairs) : 0;
+                        resolve({ maxRange, stdDev, brightRatio, edgeDensity, entropy });
                     } catch (_) {
-                        resolve({ maxRange: 99, stdDev: 99 });
+                        resolve({ maxRange: 99, stdDev: 99, brightRatio: 0.5, edgeDensity: 0.1, entropy: 3.0 });
                     }
                 };
-                img.onerror = () => resolve({ maxRange: 0, stdDev: 0 });
+                img.onerror = () => resolve({ maxRange: 0, stdDev: 0, brightRatio: 0, edgeDensity: 0, entropy: 0 });
                 img.src = 'data:image/jpeg;base64,' + b64Str;
             });
         }""",
         b64,
     )
     if not isinstance(result, dict):
-        return False
+        return {
+            "isBlank": False,
+            "reason": "ok",
+            "maxRange": 99.0,
+            "stdDev": 99.0,
+            "brightRatio": 0.5,
+            "edgeDensity": 0.1,
+            "entropy": 3.0,
+        }
     max_range = float(result.get("maxRange", 99))
     std_dev = float(result.get("stdDev", 99))
-    return max_range <= 6.0 and std_dev <= 1.8
+    bright_ratio = float(result.get("brightRatio", 0.5))
+    edge_density = float(result.get("edgeDensity", 0.1))
+    entropy = float(result.get("entropy", 3.0))
+
+    reason = "ok"
+    is_blank = False
+    if max_range <= 10.0 and std_dev <= 3.0:
+        is_blank = True
+        reason = "uniform_solid"
+    elif bright_ratio < 0.012 and edge_density < 0.015:
+        is_blank = True
+        reason = "dark_empty_canvas"
+    elif entropy < 0.85 and edge_density < 0.012:
+        is_blank = True
+        reason = "low_entropy_gradient"
+
+    return {
+        "isBlank": is_blank,
+        "reason": reason,
+        "maxRange": round(max_range, 2),
+        "stdDev": round(std_dev, 2),
+        "brightRatio": round(bright_ratio, 4),
+        "edgeDensity": round(edge_density, 4),
+        "entropy": round(entropy, 3),
+    }
+
+
+def is_jpeg_uniform_solid(page: Any, jpg_bytes: bytes) -> bool:
+    """Backwards-compatible wrapper around analyze_frame_visual_richness."""
+    return bool(analyze_frame_visual_richness(page, jpg_bytes).get("isBlank"))
 
 
 def load_cinema_actors_js() -> str:
@@ -816,7 +927,13 @@ def _render_html_to_mp4_core(
     proc: subprocess.Popen[bytes] | None = None
     try:
         loaded_via_content = False
-        inline_actor_templates = {"living_photo.html", "annotated_photo.html", "brand_intro.html", "brand_outro.html"}
+        inline_actor_templates = {
+            "living_photo.html",
+            "annotated_photo.html",
+            "cinematic_scene.html",
+            "brand_intro.html",
+            "brand_outro.html",
+        }
         needs_inline_actors = is_custom_html or html_path.name.lower() in inline_actor_templates
         if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")
@@ -856,6 +973,52 @@ def _render_html_to_mp4_core(
                 f"{html_path.name}: {img_stats['failed']}/{img_stats['total']} <img> failed to decode; procedural fallback active.",
             )
 
+        # Strict brand logo readiness guard: never allow brand_intro / brand_outro to render fallback star when a logo was supplied
+        if html_path.name.lower() in ("brand_intro.html", "brand_outro.html"):
+            has_supplied_logo = bool(
+                str(
+                    payload.get("imageDataUri")
+                    or payload.get("logoPath")
+                    or payload.get("imagePath")
+                    or ""
+                ).strip()
+            )
+            if has_supplied_logo:
+                page.wait_for_function(
+                    """() => {
+                        const img = document.getElementById('brandLogo');
+                        if (!img) return false;
+                        return Boolean(
+                            img.complete &&
+                            img.naturalWidth > 0 &&
+                            window.__BRAND_LOGO_READY__ !== false
+                        );
+                    }""",
+                    timeout=15_000,
+                )
+                brand_logo_ok = bool(
+                    page.evaluate(
+                        """async () => {
+                            const img = document.getElementById('brandLogo');
+                            const fb = document.getElementById('fallbackEmblem');
+                            if (!img || !img.complete || img.naturalWidth <= 0) return false;
+                            if (typeof img.decode === 'function') {
+                                try { await img.decode(); } catch (_) {}
+                            }
+                            img.classList.add('is-ready');
+                            if (fb) {
+                                fb.classList.add('is-hidden');
+                                fb.style.display = 'none';
+                            }
+                            return img.naturalWidth > 0;
+                        }"""
+                    )
+                )
+                if not brand_logo_ok:
+                    raise RuntimeError(
+                        f"{html_path.name}: Brand logo was supplied but #brandLogo failed to decode (naturalWidth == 0)."
+                    )
+
         if is_custom_html and page_errors:
             raise RuntimeError(f"Custom HTML JS error on load: {page_errors[0]}")
 
@@ -866,23 +1029,29 @@ def _render_html_to_mp4_core(
                 f"window.setTime(t, duration) not defined in {html_path.name}; rendering static frames.",
             )
 
-        # Probe custom_html at mid-duration for JS errors and uniform blank/solid-color frames
+        # Probe custom_html at 25%, 50%, 75% of duration for JS errors and blank/low-entropy/dark-empty frames
         if is_custom_html:
-            probe_t = round(duration_sec * 0.45, 3)
-            if has_set_time:
-                page.evaluate("([t, d]) => window.setTime(t, d)", [probe_t, float(duration_sec)])
-            if page_errors:
-                raise RuntimeError(f"Custom HTML JS error during setTime({probe_t}): {page_errors[0]}")
-            probe_jpg = page.screenshot(type="jpeg", quality=75, animations="disabled")
-            if is_jpeg_uniform_solid(page, probe_jpg):
-                # Double-check at 0.05s in case animation fades out early
+            probe_times = [
+                round(duration_sec * 0.25, 3),
+                round(duration_sec * 0.50, 3),
+                round(duration_sec * 0.75, 3),
+            ]
+            blank_hits: list[str] = []
+            for probe_t in probe_times:
                 if has_set_time:
-                    page.evaluate("([t, d]) => window.setTime(t, d)", [0.05, float(duration_sec)])
-                probe_jpg_2 = page.screenshot(type="jpeg", quality=75, animations="disabled")
-                if is_jpeg_uniform_solid(page, probe_jpg_2):
-                    raise RuntimeError(
-                        f"Custom HTML '{html_path.name}' produced uniform solid/blank frames."
+                    page.evaluate("([t, d]) => window.setTime(t, d)", [probe_t, float(duration_sec)])
+                if page_errors:
+                    raise RuntimeError(f"Custom HTML JS error during setTime({probe_t}): {page_errors[0]}")
+                probe_jpg = page.screenshot(type="jpeg", quality=75, animations="disabled")
+                metrics = analyze_frame_visual_richness(page, probe_jpg)
+                if metrics.get("isBlank"):
+                    blank_hits.append(
+                        f"t={probe_t}s({metrics['reason']}, ent={metrics['entropy']}, edge={metrics['edgeDensity']}, bright={metrics['brightRatio']})"
                     )
+            if len(blank_hits) >= 2:
+                raise RuntimeError(
+                    f"Custom HTML '{html_path.name}' produced empty/low-entropy frames at {len(blank_hits)}/3 probes: {', '.join(blank_hits)}"
+                )
 
         proc = subprocess.Popen(
             ffmpeg_cmd,
@@ -1000,21 +1169,26 @@ def render_html_to_mp4(
             is_custom_html=True,
         )
     except Exception as custom_err:
-        safe_log(
-            "WARN",
-            f"custom_html '{html_path.name}' failed or produced blank frame ({custom_err}). "
-            "Falling back automatically to built-in 'parallax_stage' template!",
+        has_scene_img = bool(
+            str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "").strip()
         )
-        fallback_html = (TEMPLATES_DIR / "parallax_stage.html").resolve()
+        fallback_tpl = "living_photo" if has_scene_img else "parallax_stage"
+        safe_log(
+            "UYARI",
+            f"custom_html '{html_path.name}' bozuk veya boş/düşük entropili kare üretti ({custom_err}). "
+            f"Otomatik olarak güçlü yedek şablona ('{fallback_tpl}') düşülüp yeniden render ediliyor!",
+        )
+        fallback_html = (TEMPLATES_DIR / f"{fallback_tpl}.html").resolve()
+        fallback_payload = sanitize_motion_payload_text(copy.deepcopy(payload), template_name=fallback_tpl)
         result = _render_html_to_mp4_core(
             browser,
             fallback_html,
-            payload,
+            fallback_payload,
             duration_sec,
             out_path,
             is_custom_html=False,
         )
-        result["fallbackTemplate"] = "parallax_stage"
+        result["fallbackTemplate"] = fallback_tpl
         result["fallbackReason"] = str(custom_err)
         return result
 

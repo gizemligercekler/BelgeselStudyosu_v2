@@ -118,17 +118,17 @@
 
   .callout-card {
     position: absolute;
-    width: 400px;
-    padding: 18px 22px 20px 22px;
-    border-radius: 10px;
-    background: rgba(9, 14, 24, 0.78);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    border: 1px solid rgba(235, 184, 72, 0.52);
+    width: 440px;
+    padding: 18px 24px 20px 24px;
+    border-radius: 12px;
+    background: rgba(6, 10, 18, 0.88);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 2px solid rgba(242, 196, 88, 0.72);
     box-shadow:
-      0 22px 54px rgba(0, 0, 0, 0.68),
-      0 0 0 1px rgba(255, 244, 214, 0.08) inset,
-      0 0 28px rgba(217, 155, 38, 0.14);
+      0 22px 54px rgba(0, 0, 0, 0.78),
+      0 0 0 1px rgba(255, 244, 214, 0.12) inset,
+      0 0 28px rgba(217, 155, 38, 0.20);
     opacity: 0;
     will-change: transform, opacity;
   }
@@ -161,36 +161,38 @@
 
   .callout-idx {
     font-family: Consolas, "Courier New", monospace;
-    font-size: 13px;
+    font-size: 15px;
     font-weight: 700;
     letter-spacing: 0.12em;
     color: #0B0F17;
     background: linear-gradient(135deg, #F8D47C, #D99B26);
-    padding: 2px 8px;
+    padding: 3px 10px;
     border-radius: 4px;
   }
 
   .callout-tag {
     font-family: Consolas, "Courier New", monospace;
-    font-size: 12px;
+    font-size: 14px;
+    font-weight: 700;
     letter-spacing: 0.18em;
     text-transform: uppercase;
-    color: rgba(244, 204, 114, 0.85);
+    color: rgba(252, 224, 142, 0.94);
   }
 
   .callout-label {
     font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
-    font-size: 25px;
-    font-weight: 600;
+    font-size: 26px;
+    font-weight: 700;
     line-height: 1.24;
     color: #FFFDF7;
-    margin-bottom: 6px;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
+    margin-bottom: 8px;
   }
 
   .callout-detail {
-    font-size: 17px;
-    line-height: 1.46;
-    color: rgba(226, 232, 240, 0.90);
+    font-size: 22px;
+    line-height: 1.38;
+    color: rgba(241, 245, 249, 0.96);
     font-weight: 400;
   }
   .callout-detail.is-empty {
@@ -995,11 +997,12 @@
         ci.pulseRing.setAttribute("opacity", "0");
       }
 
-      // Compute smart card anchor side (avoid viewport edges, top-left badge, guide actor & other cards)
-      const cardW = 400;
-      const cardH = ci.card.offsetHeight || 136;
+      // Compute smart card anchor side (avoid viewport edges, top-left badge, guide actor, other cards & bottom 18% Kinetic Subtitle band!)
+      const SUBTITLE_SAFE_MAX_Y = 885; // 1080 * 0.82 — never overlap bottom 18% Kinetic Subtitle band
+      const cardW = 440;
+      const cardH = ci.card.offsetHeight || 152;
       const goRight = sx < 980;
-      const goDown = sy < 360 || (sy < 640 && idx % 2 === 1);
+      const goDown = sy < 340 || (sy < 580 && idx % 2 === 1);
       const elbowDx = goRight ? 64 : -64;
       const elbowDy = goDown ? 56 : -56;
       const elbowX = sx + elbowDx;
@@ -1008,9 +1011,9 @@
       let cardX = goRight ? elbowX + 54 : elbowX - 54 - cardW;
       let cardY = elbowY - cardH * 0.45;
 
-      // Clamp cleanly inside safe broadcast title margins
+      // Clamp cleanly inside safe broadcast title margins AND strictly above bottom 18% subtitle band
       cardX = Math.max(64, Math.min(1920 - 64 - cardW, cardX));
-      cardY = Math.max(196, Math.min(1080 - 64 - cardH, cardY));
+      cardY = Math.max(196, Math.min(SUBTITLE_SAFE_MAX_Y - cardH, cardY));
 
       // De-conflict against already placed cards & guide bounding box
       for (const prev of placedCards) {
@@ -1021,10 +1024,10 @@
           const belowY = prev.y + prev.h + 22;
           if (aboveY >= 196) {
             cardY = aboveY;
-          } else if (belowY + cardH <= 1016) {
+          } else if (belowY + cardH <= SUBTITLE_SAFE_MAX_Y) {
             cardY = belowY;
           } else {
-            cardY = Math.max(196, Math.min(1016 - cardH, aboveY));
+            cardY = Math.max(196, Math.min(SUBTITLE_SAFE_MAX_Y - cardH, aboveY));
           }
         }
       }

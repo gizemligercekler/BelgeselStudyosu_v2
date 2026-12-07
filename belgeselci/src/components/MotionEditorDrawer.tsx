@@ -364,8 +364,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   );
   const [lpBadgePosition, setLpBadgePosition] = useState<LivingPhotoBadgePosition>(() => {
     const pos = String(rawData.badgePosition || '').trim();
-    if (pos === 'bottom_right' || pos === 'hidden') return pos;
-    return 'bottom_left';
+    if (pos === 'top_right' || pos === 'bottom_left' || pos === 'bottom_right' || pos === 'hidden') {
+      return pos;
+    }
+    return 'top_left';
   });
   const [lpLightingTone, setLpLightingTone] = useState<LivingPhotoLightingTone>(() => {
     const tone = String(rawData.lightingTone || '').trim();
@@ -1734,8 +1736,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                   onChange={(e) => setLpBadgePosition(e.target.value as LivingPhotoBadgePosition)}
                   className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9]"
                 >
-                  <option value="bottom_left">Alt-Sol (Önerilen)</option>
-                  <option value="bottom_right">Alt-Sağ</option>
+                  <option value="top_left">Üst-Sol (Önerilen — Altyazı Koruma)</option>
+                  <option value="top_right">Üst-Sağ</option>
+                  <option value="bottom_left">Alt-Sol (Altyazı Üstü)</option>
+                  <option value="bottom_right">Alt-Sağ (Altyazı Üstü)</option>
                   <option value="hidden">Gizle (Saf Görsel)</option>
                 </select>
               </div>

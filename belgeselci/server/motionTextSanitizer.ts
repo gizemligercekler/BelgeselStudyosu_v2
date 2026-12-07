@@ -348,22 +348,39 @@ const CUSTOM_HTML_RUNTIME_SANITIZER = `<style data-motion-sanitizer="1">
   window.__MOTION_SANITIZER_INSTALLED__ = true;
   var LABEL_RE = /(?:SAHNE\\s+ZAMANI|SAHNE\\s+AKI[ŞS]I|BELGESEL\\s+ANLATIMI)/i;
   var TIMER_RE = /(?:\\b\\d+(?:[.,]\\d+)?\\s*(?:s|sn)\\s*\\/\\s*\\d+(?:[.,]\\d+)?\\s*(?:s|sn)\\b|\\b\\d{1,2}:\\d{2}(?:\\.\\d+)?\\s*\\/\\s*\\d{1,2}:\\d{2}(?:\\.\\d+)?\\b)/i;
-  var SKIP_TAGS = { HTML: 1, BODY: 1, HEAD: 1, SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, TITLE: 1, SVG: 1, CANVAS: 1, IMG: 1 };
+  var SKIP_TAGS = { HTML: 1, BODY: 1, HEAD: 1, MAIN: 1, ARTICLE: 1, SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, TITLE: 1, SVG: 1, CANVAS: 1, IMG: 1 };
+  var PROTECTED_ID_CLASS_RE = /(?:^|\\b)(?:stage|app|root|scene|main|viewport|canvas-wrap|scene-container|content-wrap|wrapper)(?:\\b|$)/i;
 
-  function containsMajorMedia(el) {
-    if (!el || !el.querySelector) return false;
-    if (el.id === 'stage' || (el.classList && el.classList.contains('stage'))) return true;
-    if (el.querySelector('canvas, img')) return true;
-    var svgs = el.querySelectorAll('svg');
+  function isProtectedContainer(el) {
+    if (!el || SKIP_TAGS[el.tagName] || el === document.body || el === document.documentElement) return true;
+    var id = String(el.id || '');
+    var cls = typeof el.className === 'string' ? el.className : '';
+    if (PROTECTED_ID_CLASS_RE.test(id) || PROTECTED_ID_CLASS_RE.test(cls)) return true;
+    if (el.querySelector && el.querySelector('canvas, img, main, article, h1')) return true;
+    var svgs = el.querySelectorAll ? el.querySelectorAll('svg') : [];
     for (var i = 0; i < svgs.length; i++) {
       var r = svgs[i].getBoundingClientRect ? svgs[i].getBoundingClientRect() : null;
-      if (!r || r.width >= 320 || r.height >= 240) return true;
+      if (!r || r.width >= 240 || r.height >= 180) return true;
     }
     return false;
   }
 
+  function isSmallHudWidget(el) {
+    if (!el || isProtectedContainer(el)) return false;
+    var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!txt || txt.length > 260) return false;
+    var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (rect && rect.width > 0 && rect.height > 0) {
+      // Strictly protect main scene wrappers: only hide small leaf/HUD widget blocks (height < 220px)
+      if (rect.height >= 220 || rect.width >= 1100 || (rect.width * rect.height) >= 1920 * 1080 * 0.16) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function hideNode(el) {
-    if (!el || SKIP_TAGS[el.tagName] || containsMajorMedia(el)) return;
+    if (!isSmallHudWidget(el)) return;
     el.setAttribute('data-sanitized-forbidden', '1');
     el.style.setProperty('display', 'none', 'important');
     el.style.setProperty('visibility', 'hidden', 'important');
@@ -371,28 +388,24 @@ const CUSTOM_HTML_RUNTIME_SANITIZER = `<style data-motion-sanitizer="1">
 
   function sweepForbiddenDom() {
     if (!document || !document.body) return;
-    var nodes = document.body.querySelectorAll('div, aside, section, footer, header, p, span, small, h1, h2, h3, h4, label');
-    for (var i = 0; i < nodes.length; i++) {
+    var nodes = document.body.querySelectorAll('div, aside, section, footer, header, p, span, small, h2, h3, h4, label');
+    // Traverse BOTTOM-UP (leaf widgets first) so ancestor layout containers are NEVER hidden!
+    for (var i = nodes.length - 1; i >= 0; i--) {
       var el = nodes[i];
       if (!el || SKIP_TAGS[el.tagName] || el.getAttribute('data-sanitized-forbidden') === '1') continue;
-      if (containsMajorMedia(el)) continue;
+      if (el.querySelector && el.querySelector('[data-sanitized-forbidden="1"]')) continue;
+      if (!isSmallHudWidget(el)) continue;
       var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (!txt || txt.length > 900) continue;
       if (!LABEL_RE.test(txt) && !TIMER_RE.test(txt)) continue;
       var target = el;
       var parent = el.parentElement;
       if (
         parent &&
-        !SKIP_TAGS[parent.tagName] &&
-        !containsMajorMedia(parent) &&
         parent !== document.body &&
-        (parent.textContent || '').replace(/\\s+/g, ' ').trim().length <= 650 &&
-        parent.children.length <= 6
+        parent.children.length <= 3 &&
+        isSmallHudWidget(parent)
       ) {
-        var pRect = parent.getBoundingClientRect ? parent.getBoundingClientRect() : null;
-        if (!pRect || (pRect.width < 1700 && pRect.height < 420)) {
-          target = parent;
-        }
+        target = parent;
       }
       hideNode(target);
     }
@@ -421,9 +434,10 @@ const CUSTOM_HTML_RUNTIME_SANITIZER = `<style data-motion-sanitizer="1">
 
 /**
  * Deterministic post-sanitizer for AI-generated custom_html scenes:
- * - Marks & hides static HTML containers labeled SAHNE ZAMANI / SAHNE AKIŞI / BELGESEL ANLATIMI
+ * - Marks & hides ONLY small leaf/HUD containers labeled SAHNE ZAMANI / SAHNE AKIŞI / BELGESEL ANLATIMI
  *   or containing debug duration ratios like "10.4s / 15.9s" or "00:11 / 00:20".
- * - Injects an idempotent runtime DOM guard so dynamic setTime() debug timers/boxes are also hidden.
+ * - Strictly preserves main/app/stage/wrapper/content containers so scene content can never vanish.
+ * - Injects an idempotent bottom-up runtime DOM guard so dynamic setTime() debug timers/boxes are also hidden.
  */
 export function sanitizeCustomMotionHtml(rawHtml: string): string {
   if (!rawHtml || typeof rawHtml !== 'string') return rawHtml;
@@ -432,13 +446,19 @@ export function sanitizeCustomMotionHtml(rawHtml: string): string {
     /(<(?:div|aside|section|footer|header|p|span|small)\b[^>]*>)((?:(?!<(?:div|aside|section|footer|header)\b)[\s\S])*?)(<\/(?:div|aside|section|footer|header|p|span|small)>)/gi;
 
   let sanitized = rawHtml.replace(tagRe, (full, openTag: string, inner: string, closeTag: string) => {
-    if (/<(?:canvas|img|svg|main|article|body)\b/i.test(inner)) return full;
-    if (/\b(?:id|class)\s*=\s*["'][^"']*\bstage\b/i.test(openTag)) return full;
+    if (/<(?:canvas|img|svg|main|article|body|h1)\b/i.test(inner)) return full;
+    if (
+      /\b(?:id|class)\s*=\s*["'][^"']*\b(?:stage|app|root|scene|main|viewport|wrapper|container|content)\b/i.test(
+        openTag
+      )
+    ) {
+      return full;
+    }
     const plainText = inner
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    if (!plainText || plainText.length > 700) return full;
+    if (!plainText || plainText.length > 260) return full;
     if (!FORBIDDEN_CUSTOM_HTML_TEXT_RE.test(plainText)) return full;
     if (openTag.includes('data-sanitized-forbidden="1"')) return full;
     const injectedOpen = `${openTag.slice(0, -1)} data-sanitized-forbidden="1" style="display:none !important;visibility:hidden !important;">`;

@@ -87,7 +87,7 @@
     z-index: 14;
   }
 
-  /* Center editorial typography overlay */
+  /* Center editorial typography overlay — positioned cleanly above the bottom 18% Kinetic Subtitle zone */
   .content-layer {
     position: absolute;
     inset: 0;
@@ -96,7 +96,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 110px 180px;
+    padding: 96px 180px 230px 180px;
     text-align: center;
     will-change: transform, opacity;
   }
@@ -215,14 +215,25 @@
     background: #F2BE4E;
     box-shadow: 0 0 10px rgba(242, 190, 78, 0.85);
   }
+  #actorsCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    display: block;
+    z-index: 5;
+    pointer-events: none;
+  }
 </style>
+<script src="cinema_actors.js"></script>
 </head>
 <body>
   <div id="stage" class="stage">
     <div id="bgPhotoRig" class="bg-photo-rig">
-      <img id="bgPhotoImg" class="bg-photo-img" alt="" />
+      <img id="bgPhotoImg" class="bg-photo-img" alt="" src="{{SCENE_IMAGE}}" />
     </div>
     <canvas id="sceneCanvas" width="1920" height="1080"></canvas>
+    <canvas id="actorsCanvas" width="1920" height="1080"></canvas>
     <div class="readability-scrim"></div>
 
     <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
@@ -241,8 +252,6 @@
       </div>
       <h1 id="headlineEl" class="headline"></h1>
       <div id="dividerEl" class="divider"></div>
-      <p id="subtextEl" class="subtext"></p>
-      <div id="keywordsRow" class="keywords-row"></div>
     </main>
 
     <div class="vignette"></div>
@@ -261,15 +270,14 @@
   const DEFAULT_DATA = {
     theme: "eden_paradise",
     eraLabel: "M.Ö. 9600 · YUKARI MEZOPOTAMYA",
-    headline: "İnsanlığın İlk Kutsal Eşiği",
-    subtext: "Bozkırın ortasında yükselen anıtsal taşlar, gökyüzü ile yeryüzü arasında kurulan ilk ortak hafızanın izlerini taşıyor.",
-    keywords: ["Kutsal Merkez", "Anadolu", "İlk Uygarlık", "Ortak Bellek"]
+    headline: "İnsanlığın İlk Kutsal Eşiği"
   };
 
+  const SCENE_IMAGE_TOKEN = "{{" + "SCENE_IMAGE" + "}}";
   let activeTheme = "sacred_temple";
   let hasBgPhoto = false;
   let headlineWords = [];
-  let keywordEls = [];
+  let activeActors = [];
 
   // Deterministic PRNG for reproducible frame-exact particles/stars/trees
   function createRng(seed) {
@@ -910,17 +918,62 @@
     return clean;
   }
 
+  function buildCinematicActors(theme, data) {
+    if (Array.isArray(data.actors) && data.actors.length > 0) {
+      return data.actors.filter((a) => a && typeof a === "object" && a.type).slice(0, 3);
+    }
+    if (theme === "eden_paradise") {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.72, speed: 0.85 },
+        { type: "bird_flock", count: 7, y: 0.24, scale: 0.82, speed: 0.92, soaring: true }
+      ];
+    }
+    if (theme === "ancient_desert") {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.8 },
+        { type: "bird_flock", count: 5, y: 0.22, scale: 0.74, speed: 0.9, soaring: true }
+      ];
+    }
+    if (theme === "cosmos_stars") {
+      return [
+        { type: "atmosphere", mode: "starfall", intensity: 0.85, speed: 0.9 }
+      ];
+    }
+    if (theme === "evolution_tree") {
+      return [
+        { type: "atmosphere", mode: "mist", y: 0.84, intensity: 0.45, speed: 0.7 },
+        { type: "atmosphere", mode: "god_rays", intensity: 0.58, speed: 0.75 }
+      ];
+    }
+    return [
+      { type: "atmosphere", mode: "god_rays", intensity: 0.72, speed: 0.8 },
+      { type: "bird_flock", count: 5, y: 0.20, scale: 0.76, speed: 0.86, soaring: true }
+    ];
+  }
+
+  function isValidSceneImageUri(uri) {
+    const clean = String(uri || "").trim();
+    return Boolean(clean && clean !== SCENE_IMAGE_TOKEN && !clean.includes(SCENE_IMAGE_TOKEN));
+  }
+
   function initMotion(rawData) {
     const isStandaloneDemo = rawData == null;
     const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     const rawTheme = String(data.theme || "").trim();
     activeTheme = VALID_THEMES.has(rawTheme) ? rawTheme : "sacred_temple";
+    activeActors = buildCinematicActors(activeTheme, data);
 
-    // v3: Optional atmospheric 2.5D background photo layer
+    // Optional atmospheric 2.5D background photo layer (supports {{SCENE_IMAGE}} or payload URI)
     const stageEl = document.getElementById("stage");
     const rigEl = document.getElementById("bgPhotoRig");
     const imgEl = document.getElementById("bgPhotoImg");
-    const bgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    const inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
+    const bgSrc =
+      (isValidSceneImageUri(data.imageDataUri) ? data.imageDataUri : "") ||
+      (isValidSceneImageUri(data.backgroundImageDataUri) ? data.backgroundImageDataUri : "") ||
+      (isValidSceneImageUri(data.imagePath) ? data.imagePath : "") ||
+      (isValidSceneImageUri(data.backgroundImage) ? data.backgroundImage : "") ||
+      (isValidSceneImageUri(inlineSrc) ? inlineSrc : "");
     hasBgPhoto = false;
     stageEl.classList.remove("has-bg-photo");
     rigEl.classList.remove("has-photo");
@@ -938,7 +991,9 @@
       imgEl.removeAttribute("src");
     };
     if (bgSrc) {
-      imgEl.src = bgSrc;
+      if (imgEl.getAttribute("src") !== bgSrc) {
+        imgEl.src = bgSrc;
+      }
       if (imgEl.complete && imgEl.naturalWidth > 0) {
         hasBgPhoto = true;
         stageEl.classList.add("has-bg-photo");
@@ -959,7 +1014,7 @@
       eraEl.textContent = "";
     }
 
-    // Build word-by-word kinetic headline
+    // Build word-by-word kinetic headline (short punchy title only — NO long subtext paragraph or random word chips!)
     const headlineEl = document.getElementById("headlineEl");
     const dividerEl = document.getElementById("dividerEl");
     headlineEl.innerHTML = "";
@@ -971,9 +1026,9 @@
       if (headlineStr.length > 52) {
         headlineEl.style.fontSize = "58px";
       } else if (headlineStr.length > 36) {
-        headlineEl.style.fontSize = "66px";
+        headlineEl.style.fontSize = "68px";
       } else {
-        headlineEl.style.fontSize = "76px";
+        headlineEl.style.fontSize = "78px";
       }
 
       const words = headlineStr.split(/\s+/).filter(Boolean);
@@ -992,43 +1047,6 @@
       dividerEl.classList.add("is-empty");
     }
 
-    // Subtext
-    const subEl = document.getElementById("subtextEl");
-    const subStr = sanitizeCleanSubtitle(data.subtext !== undefined ? data.subtext : (data.subtitle !== undefined ? data.subtitle : (isStandaloneDemo ? DEFAULT_DATA.subtext : "")));
-    if (subStr) {
-      subEl.classList.remove("is-empty");
-      subEl.textContent = subStr;
-      subEl.style.fontSize = subStr.length > 140 ? "27px" : "31px";
-    } else {
-      subEl.classList.add("is-empty");
-      subEl.textContent = "";
-    }
-
-    // Keyword badges
-    const kwRow = document.getElementById("keywordsRow");
-    kwRow.innerHTML = "";
-    keywordEls = [];
-    const rawKws = Array.isArray(data.keywords)
-      ? data.keywords.map(k => String(k || "").trim()).filter(Boolean).slice(0, 5)
-      : [];
-    if (rawKws.length > 0) {
-      kwRow.classList.remove("is-empty");
-      rawKws.forEach((kw) => {
-        const badge = document.createElement("span");
-        badge.className = "kw-badge";
-        const dot = document.createElement("span");
-        dot.className = "kw-dot";
-        const txt = document.createElement("span");
-        txt.textContent = kw;
-        badge.appendChild(dot);
-        badge.appendChild(txt);
-        kwRow.appendChild(badge);
-        keywordEls.push(badge);
-      });
-    } else {
-      kwRow.classList.add("is-empty");
-    }
-
     setTime(0, 5);
   }
 
@@ -1036,7 +1054,7 @@
     const dur = Math.max(0.5, Number(duration) || 5.0);
     const p = clamp01(t / dur);
 
-    // 1. Render deterministic theme artwork & optional 2.5D photo parallax
+    // 1. Render deterministic theme artwork & optional 2.5D photo parallax + CinemaActors life
     renderThemeCanvas(t, p);
     if (hasBgPhoto) {
       const ep = easeInOutCubic(p);
@@ -1045,6 +1063,17 @@
       const rotY = -1.6 + 3.2 * ep;
       const rotX = 0.8 - 1.5 * ep;
       rigEl.style.transform = `translate3d(${(-16 + 32 * ep).toFixed(2)}px, ${(8 - 16 * ep).toFixed(2)}px, 0) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg) scale(${bgScale.toFixed(5)})`;
+    }
+
+    const actorsCanvas = document.getElementById("actorsCanvas");
+    if (actorsCanvas) {
+      const aCtx = actorsCanvas.getContext("2d");
+      if (aCtx) {
+        aCtx.clearRect(0, 0, 1920, 1080);
+        if (window.CinemaActors && activeActors.length > 0) {
+          window.CinemaActors.renderActorList(aCtx, t, activeActors, 1920, 1080, dur);
+        }
+      }
     }
 
     // 2. Subtle slow cinema scale drift on typography container
@@ -1082,32 +1111,6 @@
     // 5. Golden center divider expansion (24% -> 46%)
     const divP = easeInOutCubic(clamp01((t - dur * 0.24) / Math.max(0.32, dur * 0.20)));
     document.getElementById("dividerEl").style.transform = `scaleX(${divP.toFixed(4)})`;
-
-    // 6. Full-sentence subtext glide-in (32% -> 54%)
-    const subEl = document.getElementById("subtextEl");
-    if (!subEl.classList.contains("is-empty")) {
-      const subP = easeOutCubic(clamp01((t - dur * 0.32) / Math.max(0.45, dur * 0.22)));
-      subEl.style.opacity = subP.toFixed(4);
-      subEl.style.transform = `translate3d(0, ${((1 - subP) * 18).toFixed(2)}px, 0)`;
-    }
-
-    // 7. Sequential keyword badges reveal (46% -> 76%)
-    const kCount = keywordEls.length;
-    if (kCount > 0) {
-      const kStartWin = dur * 0.46;
-      const kEndWin = dur * 0.76;
-      const kSpan = Math.max(0.35, kEndWin - kStartWin);
-      const badgeDur = Math.max(0.28, Math.min(0.55, kSpan * 0.55));
-      for (let i = 0; i < kCount; i++) {
-        const frac = kCount > 1 ? i / (kCount - 1) : 0;
-        const bStart = kStartWin + frac * Math.max(0.05, kSpan - badgeDur * 0.45);
-        const bp = easeOutCubic(clamp01((t - bStart) / badgeDur));
-        const bSpring = easeOutBack(clamp01((t - bStart) / badgeDur));
-        const el = keywordEls[i];
-        el.style.opacity = bp.toFixed(4);
-        el.style.transform = `translate3d(0, ${((1 - bp) * 16).toFixed(2)}px, 0) scale(${(0.92 + 0.08 * bSpring).toFixed(4)})`;
-      }
-    }
   }
 
   window.initMotion = initMotion;

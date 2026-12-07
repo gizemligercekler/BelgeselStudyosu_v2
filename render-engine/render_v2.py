@@ -1367,16 +1367,18 @@ def build_sfx_mux_command(
             else:
                 covered_dur += max(0.25, tr_dur - crossfade_sec)
             playlist.append(tr)
-            if covered_dur >= safe_total_sec + 1.5:
+            if covered_dur >= safe_total_sec + 4.5:
                 break
 
         mus_labels: list[str] = []
+        leading_silence_trim = "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-45dB"
         for m_idx, tr in enumerate(playlist):
             cmd.extend(["-i", str(tr["path"])])
             lbl = f"mus{m_idx}"
             filter_parts.append(
                 f"[{next_in_idx}:a]"
                 f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"{leading_silence_trim},"
                 f"asetpts=PTS-STARTPTS[{lbl}]"
             )
             mus_labels.append(f"[{lbl}]")

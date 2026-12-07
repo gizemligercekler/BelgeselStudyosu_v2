@@ -224,6 +224,12 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [finalRenderError, setFinalRenderError] = useState<string | null>(null);
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
   const [openingFolderMsg, setOpeningFolderMsg] = useState<string | null>(null);
+  const [diskAudioProbe, setDiskAudioProbe] = useState<{
+    checked: boolean;
+    exists: boolean;
+    filename: string | null;
+    sizeBytes: number;
+  }>({ checked: false, exists: false, filename: null, sizeBytes: 0 });
 
   // Paket 3B: Persistent Channel Brand Intro/Outro & Multi-Track Music Ducking
   const [brandHasLogo, setBrandHasLogo] = useState(false);
@@ -458,6 +464,39 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       }
     };
   }, [projectSlug]);
+
+  useEffect(() => {
+    const slug = (activeRenderSlug || projectSlug || '').trim();
+    if (!slug) {
+      setDiskAudioProbe({ checked: false, exists: false, filename: null, sizeBytes: 0 });
+      return;
+    }
+    let active = true;
+    const requested = audioFileName.trim();
+    const qs = requested ? `?probe=1&file=${encodeURIComponent(requested)}` : '?probe=1';
+    void fetch(`/api/projects/${encodeURIComponent(slug)}/audio${qs}`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : { exists: false, filename: null, sizeBytes: 0 }))
+      .then((data: { exists?: boolean; filename?: string | null; sizeBytes?: number }) => {
+        if (!active) return;
+        const exists = data?.exists === true && typeof data.filename === 'string' && data.filename.length > 0;
+        setDiskAudioProbe({
+          checked: true,
+          exists,
+          filename: exists ? data.filename || null : null,
+          sizeBytes: typeof data?.sizeBytes === 'number' ? data.sizeBytes : 0,
+        });
+        if (exists && data.filename && !audioFileName.trim()) {
+          onChangeAudioFileName(data.filename);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setDiskAudioProbe({ checked: true, exists: false, filename: null, sizeBytes: 0 });
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeRenderSlug, projectSlug, audioFileName, audioFile, onChangeAudioFileName]);
 
   useEffect(() => {
     if (finalRenderJob?.logs && finalRenderJob.logs.length > 0) {
@@ -1415,17 +1454,27 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             </button>
           </div>
 
-          {/* Audio attachment status */}
+          {/* Audio attachment status (verified against disk via /api/projects/:slug/audio) */}
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
             {audioFile ? (
               <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-950/30 px-2.5 py-1 text-emerald-200">
                 <Check className="h-3 w-3 text-emerald-400" />
                 Ses hazır: <span className="font-mono">{audioFile.name}</span>
               </span>
+            ) : diskAudioProbe.exists && diskAudioProbe.filename ? (
+              <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-950/30 px-2.5 py-1 text-emerald-200">
+                <Check className="h-3 w-3 text-emerald-400" />
+                Ses hazır (diskte doğrulandı):{' '}
+                <span className="font-mono">{diskAudioProbe.filename}</span>
+              </span>
             ) : audioFileName.trim() ? (
               <div className="flex items-center gap-2">
-                <span className="text-[#94A3B8]">
-                  Ses: <span className="font-mono text-[#CBD5E1]">{audioFileName}</span>
+                <span className="inline-flex items-center gap-1.5 rounded border border-amber-500/35 bg-amber-950/30 px-2.5 py-1 text-amber-200">
+                  <AlertCircle className="h-3 w-3 text-amber-400" />
+                  {diskAudioProbe.checked
+                    ? 'Diskte ses bulunamadı:'
+                    : 'Ses doğrulanıyor:'}{' '}
+                  <span className="font-mono">{audioFileName}</span>
                 </span>
                 {onReattachAudio && (
                   <button
@@ -1439,7 +1488,19 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 )}
               </div>
             ) : (
-              <span className="text-[#64748B]">Ses dosyası seçilmedi (sessiz 1080p render)</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[#64748B]">Ses dosyası seçilmedi (sessiz 1080p render)</span>
+                {onReattachAudio && (
+                  <button
+                    type="button"
+                    disabled={isLocalRenderRunning}
+                    onClick={() => localAudioReattachRef.current?.click()}
+                    className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] font-medium text-[#FDE68A] hover:border-[#D99B26]/50"
+                  >
+                    Ses Dosyası Seç
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </div>

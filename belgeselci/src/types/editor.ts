@@ -84,7 +84,7 @@ export interface CinemaActorConfig {
 }
 
 export type LivingPhotoLightingTone = 'golden' | 'warm' | 'cool' | 'neutral';
-export type LivingPhotoBadgePosition = 'bottom_left' | 'bottom_right' | 'hidden';
+export type LivingPhotoBadgePosition = 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right' | 'hidden';
 
 export type ParallaxAtmosphere = 'dust_rays' | 'embers' | 'mist' | 'stars';
 

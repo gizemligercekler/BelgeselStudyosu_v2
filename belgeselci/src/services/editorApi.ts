@@ -2306,7 +2306,7 @@ export interface AutoFillStockResultItem {
           era: string;
           title: string;
           subtitle: string;
-          badgePosition: 'bottom_left' | 'bottom_right' | 'hidden';
+          badgePosition: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right' | 'hidden';
           lightingTone: 'golden' | 'warm' | 'cool' | 'neutral';
           visualPrompt: string;
           imagePath?: string;

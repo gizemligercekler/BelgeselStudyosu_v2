@@ -531,21 +531,63 @@
     }
   }
 
+  const SCENE_IMAGE_TOKEN = "{{" + "SCENE_IMAGE" + "}}";
+
+  function isValidLogoUri(uri) {
+    const clean = String(uri || "").trim();
+    return Boolean(clean && clean !== SCENE_IMAGE_TOKEN && !clean.includes(SCENE_IMAGE_TOKEN));
+  }
+
   function applyLogoSource(uri) {
     const img = document.getElementById("brandLogo");
     const fb = document.getElementById("fallbackEmblem");
     if (!img) return;
     const clean = String(uri || "").trim();
-    if (clean && !clean.includes("{{SCENE_IMAGE}}")) {
+    if (isValidLogoUri(clean)) {
+      window.__BRAND_LOGO_EXPECTED__ = true;
+      window.__BRAND_LOGO_READY__ = false;
+      // Never draw or display the 8-point fallback star when a real channel logo is supplied
+      if (fb) {
+        fb.classList.add("is-hidden");
+        fb.style.display = "none";
+      }
+      const markReady = () => {
+        if (img.complete && img.naturalWidth > 0) {
+          img.classList.add("is-ready");
+          if (fb) {
+            fb.classList.add("is-hidden");
+            fb.style.display = "none";
+          }
+          if (typeof img.decode === "function") {
+            img.decode().catch(() => {}).finally(() => {
+              window.__BRAND_LOGO_READY__ = true;
+            });
+          } else {
+            window.__BRAND_LOGO_READY__ = true;
+          }
+        }
+      };
+      img.onload = markReady;
+      img.onerror = () => {
+        window.__BRAND_LOGO_READY__ = false;
+      };
+      img.classList.add("is-ready");
       if (img.getAttribute("src") !== clean) {
         img.src = clean;
       }
-      img.classList.add("is-ready");
-      if (fb) fb.classList.add("is-hidden");
+      if (img.complete && img.naturalWidth > 0) {
+        markReady();
+      }
     } else {
+      window.__BRAND_LOGO_EXPECTED__ = false;
+      window.__BRAND_LOGO_READY__ = true;
+      drawFallbackMedallion();
       img.removeAttribute("src");
       img.classList.remove("is-ready");
-      if (fb) fb.classList.remove("is-hidden");
+      if (fb) {
+        fb.classList.remove("is-hidden");
+        fb.style.display = "block";
+      }
     }
   }
 
@@ -572,16 +614,15 @@
 
   window.initMotion = function (data) {
     buildAncientStoneRelief();
-    drawFallbackMedallion();
     const d = data || window.__MOTION_DATA__ || {};
     const imgEl = document.getElementById("brandLogo");
     const inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
     const resolved =
-      d.imageDataUri ||
-      d.logoPath ||
-      d.imagePath ||
-      d.backgroundImageDataUri ||
-      (inlineSrc && !inlineSrc.includes("{{SCENE_IMAGE}}") ? inlineSrc : "");
+      (isValidLogoUri(d.imageDataUri) ? d.imageDataUri : "") ||
+      (isValidLogoUri(d.logoPath) ? d.logoPath : "") ||
+      (isValidLogoUri(d.imagePath) ? d.imagePath : "") ||
+      (isValidLogoUri(d.backgroundImageDataUri) ? d.backgroundImageDataUri : "") ||
+      (isValidLogoUri(inlineSrc) ? inlineSrc : "");
     applyLogoSource(resolved);
     applyOutroText(d);
     window.setTime(0, Number(d.durationSec) || 10.0);
@@ -651,7 +692,6 @@
   };
 
   buildAncientStoneRelief();
-  drawFallbackMedallion();
   window.addEventListener("DOMContentLoaded", function () {
     window.initMotion(window.__MOTION_DATA__ || {});
   });

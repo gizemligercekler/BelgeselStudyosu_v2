@@ -330,6 +330,7 @@ export async function resetProjectPlanAndMediaOnDisk(
   backedUpAiImages: number;
   skippedDuplicateAiImages: number;
   backupDir?: string;
+  preservedAudioFiles: string[];
 }> {
   const cleanSlug = String(rawSlug || '').trim();
   if (!cleanSlug || !isValidProjectSlug(cleanSlug)) {
@@ -384,6 +385,7 @@ export async function resetProjectPlanAndMediaOnDisk(
       projectPath,
       backedUpAiImages: 0,
       skippedDuplicateAiImages: 0,
+      preservedAudioFiles: [],
     };
   }
   if (!projectStat.isDirectory() || projectStat.isSymbolicLink()) {
@@ -413,12 +415,43 @@ export async function resetProjectPlanAndMediaOnDisk(
     backupDir = backupResult.backupDir;
   }
 
+  // Guard: collect & explicitly preserve all narrator audio files in the project root
+  // (e.g. gobeklitepe_belgeseli.mp3, input.mp3, *.wav, *.m4a, *.flac) — NEVER delete them on reset!
+  const PROTECTED_PROJECT_AUDIO_EXTS = new Set([
+    '.mp3',
+    '.wav',
+    '.m4a',
+    '.aac',
+    '.ogg',
+    '.opus',
+    '.flac',
+    '.aif',
+    '.aiff',
+  ]);
+  const preservedAudioFiles: string[] = [];
+  try {
+    const rootEntries = await fsp.readdir(projectDir, { withFileTypes: true });
+    for (const entry of rootEntries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (PROTECTED_PROJECT_AUDIO_EXTS.has(ext)) {
+        preservedAudioFiles.push(entry.name);
+      }
+    }
+  } catch {
+    // ignore readdir failure
+  }
+
   let deletedFilesCount = 0;
   let removedTimelineJson = false;
 
-  // 1) Safely delete timeline.json inside projects/<slug>/
+  // 1) Safely delete ONLY timeline.json inside projects/<slug>/ (never touch project-root audio/transcript files!)
   const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
-  if (timelinePath && path.dirname(timelinePath) === projectDir) {
+  if (
+    timelinePath &&
+    path.dirname(timelinePath) === projectDir &&
+    path.basename(timelinePath).toLowerCase() === 'timeline.json'
+  ) {
     try {
       const tStat = await fsp.lstat(timelinePath);
       if (tStat.isFile() && !tStat.isSymbolicLink()) {
@@ -484,6 +517,7 @@ export async function resetProjectPlanAndMediaOnDisk(
     projectPath,
     backedUpAiImages,
     skippedDuplicateAiImages,
+    preservedAudioFiles,
     ...(backupDir ? { backupDir } : {}),
   };
 }
@@ -5034,7 +5068,7 @@ export function buildStrictCuratorRejectionRulesPrompt(
 ): string {
   return `ZORUNLU RED KURALLARI (0 PUAN — TEK BİR İHLALDE KESİNLİKLE "NONE" DÖNDÜR):
 1. MECAZ / METAFOR TUZAĞI YASAĞI (0 PUAN): Bu belgesel %100 tarihî ve bilimseldir. Anlatımdaki edebî mecazlar ("taş devler", "tanrıların evi", "devasa eller", "ateşin dansı", "ölümün gölgesi" vb.) ASLA kelimesi kelimesine yorumlanamaz. Fantastik CGI devler, taş golemler, canavarlar, büyücüler, bilim-kurgu/oyun (RPG) karakterleri veya yapay çizgi/fantastik sahneler KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR! (Örn. Göbeklitepe bağlamında "taş devler" yalnızca gerçek arkeolojik T-şekilli taş dikilitaşlar/megalitlerdir.)
-2. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — ANACHRONISM YASAĞI (0 PUAN): Sahnede anlatılan kişilerin mesleği ve tarihsel dönemi, görseldeki insanların giysisi ve ortamıyla %100 uyumlu olmalıdır. Örneğin "arkeologlar, bilim insanları, Neolitik bulgular" anlatılırken rahip/papaz yakalı din adamları, ortaçağ şövalyeleri, modern siyasetçiler veya alakasız dönem insanları — fotoğrafta kafatası, taş veya kitap bulunsa bile — KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR!
+2. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — FARKLI UYGARLIK / ANACHRONISM YASAĞI (0 PUAN / KESİN YASAK): Sahnede anlatılan kişilerin mesleği ve belgeselin ana tarihsel dönemi/uygarlığı, görseldeki insanların giysisi, mimari ve nesnelerle %100 uyumlu olmalıdır. Belgeselin ana dönemine (örn. M.Ö. 9600 Neolitik Göbeklitepe) aykırı FARKLI UYGARLIK/DÖNEM görselleri veya etiketleri (Hitit, Asur, Babil, Roma, Bizans, Ortaçağ şövalyesi, rahip/papaz yakalı din adamı, modern atölye/kitap ciltçisi/müze vitrini) — sahne açıkça o dönemi karşılaştırmıyorsa — fotoğrafta taş, kafatası veya kitap bulunsa bile KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
 3. ANLAŞILIR & AYDINLIK MİMARİ / KONU KURALI (< 6/10 RED): "İbadethane, tapınak, şehir, yapı" gibi açılış veya tanıtım sahnelerinde aşırı karanlık, siluetten ibaret ne olduğu belirsiz harabeler yerine konusu ilk bakışta tanınabilir (örn. ibadethane -> net cami, kilise, sinagog veya tarihi tapınak mimarisi/iç mekânı) görseller seçilir; belirsiz karanlık siluetler KESİNLİKLE < 6/10 puan alır ve reddedilir.
 4. SIKI EŞİK (>= ${minScore}/10): Yalnızca bağlam, dönem, meslek ve görsel kalite açısından gerçekten >= ${minScore}/10 olan adayları kabul et. Emin değilsen veya tek bir kusur/şüphe varsa KESİNLİKLE "selectedId": "NONE" döndür ki sistem zorlama stok/arşiv klibi yerine temiz YZ görseli (ai_image / living_photo) üretsin.`;
 }
@@ -6067,7 +6101,7 @@ export interface AutoConvertedAiSceneResult {
           era: string;
           title: string;
           subtitle: string;
-          badgePosition: 'bottom_left' | 'bottom_right' | 'hidden';
+          badgePosition: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right' | 'hidden';
           lightingTone: 'golden' | 'warm' | 'cool' | 'neutral';
           visualPrompt: string;
           imagePath?: string;
@@ -6154,7 +6188,7 @@ export function buildLivingPhotoBudgetFallbackResult(params: {
         era: livingTitle ? cleanEra : '',
         title: livingTitle,
         subtitle: '',
-        badgePosition: livingTitle ? 'bottom_left' : 'hidden',
+        badgePosition: livingTitle ? 'top_left' : 'hidden',
         lightingTone: 'golden',
         visualPrompt: convertedImagePrompt,
         ...(hasArchiveImg
@@ -7519,38 +7553,287 @@ function buildSmartFallbackMotionSpec(
   sceneTranscript: string,
   sceneEra: string
 ): NormalizedMotionSpecServer {
-  const cleanTitle = sanitizeMotionTitle(sceneTitle, 72);
+  const cleanTitle = sanitizeMotionTitle(sceneTitle, 50);
   const cleanEra = sanitizeMotionTitle(sceneEra, 48);
-  const cleanSubtitle = sanitizeMotionSubtitle(sceneTranscript, 175);
-  const cleanTranscript = truncateAtCleanBoundary(sceneTranscript || cleanTitle, 210);
   const combined = `${cleanTitle} ${cleanEra} ${sceneTranscript}`;
 
-  if (isAbstractOrAtmosphericSceneServer(combined) || cleanTranscript.length < 48) {
-    const theme = detectCinematicThemeServer(combined);
-    const subtext =
-      cleanSubtitle && cleanSubtitle.toLocaleLowerCase('tr-TR') !== cleanTitle.toLocaleLowerCase('tr-TR')
-        ? cleanSubtitle
-        : '';
+  // Visual-first fallback policy: default to photo-backed living_photo / parallax_stage
+  // instead of boring text-heavy PowerPoint slides (cinematic_scene / highlighter_doc).
+  if (isAbstractOrAtmosphericSceneServer(combined)) {
     return {
-      template: 'cinematic_scene',
+      template: 'parallax_stage',
       data: {
-        theme,
-        eraLabel: cleanEra,
-        headline: cleanTitle,
-        subtext,
-        keywords: extractCleanKeywordsServer(cleanTitle, cleanTranscript, cleanEra),
+        atmosphere: /ate[sş]|me[sş]ale|k[öo]z|volkan/i.test(combined)
+          ? 'embers'
+          : /gece|y[ıi]ld[ıi]z|kozmos|g[öo]ky[üu]z/i.test(combined)
+            ? 'stars'
+            : /sis|bulut|vadi|nehir|deniz/i.test(combined)
+              ? 'mist'
+              : 'dust_rays',
+        era: cleanEra,
+        title: cleanTitle,
+        subtitle: '',
+        layout: 'bottom',
+        needsAiBackdrop: true,
       },
     };
   }
 
   return {
-    template: 'highlighter_doc',
+    template: 'living_photo',
     data: {
-      sourceLabel: cleanEra || cleanTitle,
-      excerpt: cleanSubtitle || cleanTranscript || cleanTitle,
-      highlights: extractCleanHighlightsForExcerpt(cleanSubtitle || cleanTranscript || cleanTitle, [], cleanTitle),
-      paperStyle: 'parchment_dark',
+      era: cleanEra,
+      title: cleanTitle,
+      subtitle: '',
+      badgePosition: cleanTitle ? 'top_left' : 'hidden',
+      lightingTone: /gece|y[ıi]ld[ıi]z|buz|k[ıi][sş]/i.test(combined) ? 'cool' : 'golden',
+      actors: [],
+      needsAiBackdrop: true,
     },
+  };
+}
+
+/**
+ * Strips English document / archival-record / plaque / infographic text-trigger phrases from
+ * AI image & video prompts so image generators produce 100% text-free full-frame scenes.
+ */
+export function stripAiImageTextTriggers(rawPrompt: string): string {
+  let p = String(rawPrompt || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!p) return '';
+
+  // Remove explicit document/text-artifact phrases that cause Nano Banana / Gemini to bake English text into images
+  const bannedPhrases: RegExp[] = [
+    /\b(?:archival\s+record|archival\s+card|archival\s+document(?:\s+with\s+text)?|archival\s+page)\b(?:\s*[:\-–—]\s*[^,.;]{1,64})?/gi,
+    /\b(?:museum\s+plaque|museum\s+label|exhibit\s+(?:plaque|sign|label|card|placard)|information\s+plaque|wall\s+plaque)\b/gi,
+    /\b(?:labeled\s+diagram|annotated\s+diagram|annotated\s+chart|diagram\s+with\s+labels?|infographic(?:\s+text|\s+chart|\s+poster)?)\b/gi,
+    /\b(?:document\s+page|book\s+page\s+with\s+text|printed\s+page|manuscript\s+page\s+with\s+(?:english\s+)?text|newspaper(?:\s+headline|\s+page|\s+text|\s+article|\s+clipping)?)\b/gi,
+    /\b(?:vintage\s+poster|propaganda\s+poster|movie\s+poster|editorial\s+poster|poster\s+design|poster)\b/gi,
+    /\b(?:bold\s+text\s+animation|title\s+reveal|title\s+card|text\s+overlay|on[\s-]*screen\s+text|words\s+appearing\s+on\s+screen|kinetic\s+typography|typography\s+overlay|typographic\s+design|caption(?:ed|s)?\s+(?:box|text|overlay|bar)?|subtitle\s+text|headline\s+text|banner\s+text|signage\s+with\s+text|inscribed\s+title|with\s+(?:english\s+)?(?:caption|title|label|text|heading|banner)s?)\b/gi,
+  ];
+
+  for (const re of bannedPhrases) {
+    p = p.replace(re, '');
+  }
+
+  return p
+    .replace(/\s+([,.;:])/g, '$1')
+    .replace(/,\s*,+/g, ',')
+    .replace(/\.\s*,/g, ',')
+    .replace(/,\s*\./g, '.')
+    .replace(/^[,.;:\s\-–—]+/, '')
+    .replace(/[,.;:\s\-–—]+$/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export interface MotionQuotaSceneLike {
+  title: string;
+  era?: string;
+  durationSec?: number;
+  transcriptSnippet?: string;
+  imagePrompt?: string;
+  mediaType?: SceneMediaTypeServer;
+  motionSpec?: NormalizedMotionSpecServer;
+}
+
+const QUOTE_OR_DOCUMENT_CUE_RE =
+  /(?:alıntı|yazıt|kitabe|tablet|belge|rapor|sözü|demiştir|yazmıştır|kaynak|kayıt|kronik|manifesto|yasa|kanun|bildiri|makale|mektup|günlük|destan|ilahi|tez|iddia|sözleri|felsefe)/i;
+
+/**
+ * Enforces documentary-grade motion_graphic template diversity quotas:
+ *  - `cinematic_scene`: hard-capped to <= 8% of total documentary scenes (max 4 across a full doc, max 1 on small windows).
+ *  - `highlighter_doc`: hard-capped to <= 3 across the entire documentary (only on quote/document moments)
+ *    AND NEVER 2 `highlighter_doc` scenes back-to-back (neither adjacent scenes nor adjacent motion_graphic scenes).
+ *  - Excess / consecutive `cinematic_scene` or `highlighter_doc` scenes are upgraded into visual/live/schematic
+ *    templates (`living_photo`, `annotated_photo`, `parallax_stage`) so primary animation weight stays visual.
+ */
+export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
+  scenes: T[],
+  options?: {
+    totalDocumentaryScenes?: number;
+    maxCinematicRatio?: number;
+    maxCinematicAbsolute?: number;
+    maxHighlighterAbsolute?: number;
+  }
+): {
+  scenes: T[];
+  downgradedCinematicCount: number;
+  downgradedHighlighterCount: number;
+} {
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    return { scenes, downgradedCinematicCount: 0, downgradedHighlighterCount: 0 };
+  }
+
+  const totalCount = Math.max(scenes.length, Number(options?.totalDocumentaryScenes) || scenes.length);
+  const maxCinematicRatio =
+    typeof options?.maxCinematicRatio === 'number' ? options.maxCinematicRatio : 0.08;
+  const maxCinematicAbs =
+    typeof options?.maxCinematicAbsolute === 'number' ? options.maxCinematicAbsolute : 4;
+  const maxHighlighterAbs =
+    typeof options?.maxHighlighterAbsolute === 'number' ? options.maxHighlighterAbsolute : 3;
+
+  // Hard cap: max 6-8% of documentary (at most 4 in full doc; 1 on small <= 18 scene batches)
+  const cinematicCap = Math.min(
+    maxCinematicAbs,
+    Math.max(1, Math.floor(totalCount * maxCinematicRatio))
+  );
+  // Hard cap: max 2-3 total across the documentary (at most 3)
+  const highlighterCap = Math.min(
+    maxHighlighterAbs,
+    Math.max(1, Math.floor(totalCount * 0.06))
+  );
+
+  const visualRotation: Array<'living_photo' | 'annotated_photo' | 'parallax_stage'> = [
+    'living_photo',
+    'annotated_photo',
+    'parallax_stage',
+  ];
+  let rotCursor = 0;
+
+  const upgradeToVisualTemplate = (sc: T): NormalizedMotionSpecServer => {
+    const cleanTitle = sanitizeMotionTitle(sc.title, 50);
+    const cleanEra = sanitizeMotionTitle(sc.era || '', 48);
+    const prevData = (sc.motionSpec?.data || {}) as Record<string, unknown>;
+    const visualPrompt =
+      (typeof prevData.visualPrompt === 'string' && prevData.visualPrompt.trim()) ||
+      (typeof sc.imagePrompt === 'string' && sc.imagePrompt.trim()) ||
+      '';
+    const sharedImg: Record<string, unknown> = {
+      ...(typeof prevData.imagePath === 'string' && prevData.imagePath ? { imagePath: prevData.imagePath } : {}),
+      ...(typeof prevData.backgroundImage === 'string' && prevData.backgroundImage
+        ? { backgroundImage: prevData.backgroundImage }
+        : {}),
+      ...(visualPrompt ? { visualPrompt } : {}),
+      needsAiBackdrop: true,
+    };
+
+    const pick = visualRotation[rotCursor % visualRotation.length];
+    rotCursor += 1;
+
+    if (pick === 'annotated_photo') {
+      const callouts: Array<{ x: number; y: number; label: string; detail?: string }> = [];
+      if (cleanTitle) {
+        callouts.push({ x: 34, y: 44, label: cleanTitle });
+      }
+      if (cleanEra && cleanEra !== cleanTitle) {
+        callouts.push({ x: 66, y: 38, label: cleanEra });
+      }
+      return {
+        template: 'annotated_photo',
+        data: {
+          ...sharedImg,
+          badge: cleanEra,
+          title: cleanTitle,
+          callouts,
+        },
+      };
+    }
+
+    if (pick === 'parallax_stage') {
+      return {
+        template: 'parallax_stage',
+        data: {
+          ...sharedImg,
+          atmosphere: 'dust_rays',
+          era: cleanEra,
+          title: cleanTitle,
+          subtitle: '',
+          layout: 'bottom',
+        },
+      };
+    }
+
+    return {
+      template: 'living_photo',
+      data: {
+        ...sharedImg,
+        era: cleanEra,
+        title: cleanTitle,
+        subtitle: '',
+        badgePosition: cleanTitle ? 'top_left' : 'hidden',
+        lightingTone: 'golden',
+        actors: [],
+      },
+    };
+  };
+
+  // Pre-score highlighter_doc candidates so we keep the most genuine quote/document moments within cap
+  const highlighterIndices: Array<{ idx: number; score: number }> = [];
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    if (sc.mediaType === 'motion_graphic' && sc.motionSpec?.template === 'highlighter_doc') {
+      const text = `${sc.title || ''} ${sc.transcriptSnippet || ''} ${String(sc.motionSpec.data?.excerpt || '')}`;
+      const hasCue = QUOTE_OR_DOCUMENT_CUE_RE.test(text);
+      const hasQuoteMarks = /[“”"«»]/.test(text);
+      highlighterIndices.push({ idx: i, score: (hasCue ? 2 : 0) + (hasQuoteMarks ? 1 : 0) });
+    }
+  }
+
+  // Pick up to `highlighterCap` non-consecutive highlighter_doc indices (both globally & among motion_graphics)
+  const keptHighlighters = new Set<number>();
+  const motionIndexBySceneIdx = new Map<number, number>();
+  let mOrd = 0;
+  for (let i = 0; i < scenes.length; i++) {
+    if (scenes[i].mediaType === 'motion_graphic') {
+      motionIndexBySceneIdx.set(i, mOrd);
+      mOrd += 1;
+    }
+  }
+  const sortedHighlighters = [...highlighterIndices].sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const keptHighlighterMotionOrds = new Set<number>();
+  for (const cand of sortedHighlighters) {
+    if (keptHighlighters.size >= highlighterCap) break;
+    const myMOrd = motionIndexBySceneIdx.get(cand.idx) ?? -99;
+    const adjSceneConflict = keptHighlighters.has(cand.idx - 1) || keptHighlighters.has(cand.idx + 1);
+    const adjMotionConflict =
+      keptHighlighterMotionOrds.has(myMOrd - 1) || keptHighlighterMotionOrds.has(myMOrd + 1);
+    if (adjSceneConflict || adjMotionConflict) continue;
+    keptHighlighters.add(cand.idx);
+    keptHighlighterMotionOrds.add(myMOrd);
+  }
+
+  let keptCinematic = 0;
+  let downgradedCinematicCount = 0;
+  let downgradedHighlighterCount = 0;
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    if (sc.mediaType !== 'motion_graphic' || !sc.motionSpec) continue;
+
+    if (sc.motionSpec.template === 'cinematic_scene') {
+      if (keptCinematic < cinematicCap) {
+        keptCinematic += 1;
+        // Strip subtext & random keyword chips even on retained cinematic_scene items
+        sc.motionSpec = {
+          template: 'cinematic_scene',
+          data: {
+            ...sc.motionSpec.data,
+            subtext: '',
+            subtitle: '',
+            keywords: [],
+          },
+        };
+      } else {
+        sc.motionSpec = upgradeToVisualTemplate(sc);
+        downgradedCinematicCount += 1;
+      }
+      continue;
+    }
+
+    if (sc.motionSpec.template === 'highlighter_doc') {
+      if (!keptHighlighters.has(i)) {
+        sc.motionSpec = upgradeToVisualTemplate(sc);
+        downgradedHighlighterCount += 1;
+      }
+    }
+  }
+
+  return {
+    scenes,
+    downgradedCinematicCount,
+    downgradedHighlighterCount,
   };
 }
 
@@ -12025,6 +12308,10 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
      \`"BELGESEL ANLATIMI"\` başlıklı alt kutular veya anlatıcının cümlelerini uzun paragraf halinde ekrana tekrar yazmak KESİNLİKLE YASAK! Ekranda YALNIZCA **kısa anahtar başlık, tarih, konum, sayısal veri veya şematik diyagram etiketleri (en fazla 3–6 kelimelik vurucu noktalar)** yer alabilir.
    - YASAK 3 — ALAKASIZ \`CinemaActors\` AKTÖRÜ EKLEME KESİNLİKLE YASAK:
      Sırf belgesel genel olarak Göbeklitepe veya antik çağ hakkında diye her sahneye rastgele **T-sütunu (\`monument_rise\`), antik mimari veya meşale (\`torch_fire\`)** EKLEME! Örneğin kafatası/arkeolojik bulgu, DNA, psikoloji, laboratuvar veya iç mekân sahnesinde T-sütunu ya da meşale çizmek KESİNLİKLE YASAK! Bir \`CinemaActors\` aktörü YALNIZCA o sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa kullanılabilir; örtüşmüyorsa hiç aktör ekleme (yalnızca hafif atmosferik ışık veya konuya özgü şematik SVG kullan).
+   - YASAK 4 — DÖNEM VE UYGARLIK TUTARLILIĞI (HİTİT / ASUR / ROMA / MODERN CİLTÇİ YASAĞI):
+     Belgeselin ana dönemine (örn. M.Ö. 9600 Neolitik Göbeklitepe) aykırı **farklı uygarlık veya dönem** etiketleri, rozetleri ya da çizimleri (Hitit Dönemi, Asur, Babil, Roma, Bizans, modern kitap ciltçisi/atölye) — sahne anlatımı açıkça o dönemi karşılaştırmıyorsa — KESİNLİKLE YASAKTIR! Her etiket ve görsel motif yalnızca sahnenin kendi dönemine ve coğrafyasına %100 sadık olmalıdır.
+   - YASAK 5 — ALT %18 ALTYAZI KORUMA BÖLGESİ:
+     Ekranın en alt %18'lik (y > 885px) Kinetik Altyazı bandına ASLA metin kutusu, başlık veya etiket yerleştirme!
 7. %100 TÜRKÇE METİN & SİNEMATİK KALİTE:
    - Ekrandaki TÜM başlık, etiket, açıklama ve grafik metinleri KESİNLİKLE temiz TÜRKÇE olmalıdır.
    - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` gibi sahne numaralarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
@@ -12038,7 +12325,7 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: ASLA "SAHNE ZAMANI" / süre sayacı / progress bar koyma, ASLA "BELGESEL ANLATIMI" uzun paragraf kutusu koyma, sahnenin somut konusuyla %100 örtüşmeyen hiçbir T-sütunu/meşale aktörü ekleme!)`;
+Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: ASLA "SAHNE ZAMANI" / süre sayacı / progress bar koyma, ASLA "BELGESEL ANLATIMI" uzun paragraf kutusu koyma, sahnenin somut konusuyla %100 örtüşmeyen hiçbir T-sütunu/meşale aktörü ekleme, belgeselin ana dönemine aykırı başka uygarlık/dönem — örn. Hitit, Asur, Roma, modern atölye — etiketi veya görseli ASLA üretme, alt %18 altyazı bandına kutu koyma!)`;
 
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
@@ -12535,7 +12822,7 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    ${STOCK_QUERY_METAPHOR_TRANSLATION_RULE}
 4. "imagePrompt":
    - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).${allowAiVideoInPlan ? '\n   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.' : ''}
-   - EKRANDA İNGİLİZCE YAZI / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "newspaper headline", "words appearing on screen", "kinetic typography", "infographic text" gibi yazılı/tipografik sahne isteme! YZ Resim${allowAiVideoInPlan ? ' ve YZ Video' : ''} her zaman yazısız, gerçekçi tarihsel/atmosferik görseller olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
+   - EKRANDA İNGİLİZCE YAZI / BELGE / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "archival record", "museum plaque", "labeled diagram", "document page", "newspaper", "book page with text", "poster", "infographic", "caption", "title", "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper headline", "words appearing on screen", "kinetic typography" gibi görsel içine yazı/İngilizce metin doğuran ifadeler ÜRETME! Her YZ görseli${allowAiVideoInPlan ? ' ve YZ Video' : ''} %100 yazısız, tam kare (full-frame) saf sinematik tarihsel/atmosferik fotoğraf/sahne olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
    - TÜRKÇE METİN KURALI: Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm metin alanları (title, subtitle, headline, subtext, excerpt, sourceLabel, label, keywords) ve görsellerde geçebilecek her türlü görünür metin KESİNLİKLE TÜRKÇE olmalıdır.
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
 5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 9 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
@@ -12543,11 +12830,12 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - "annotated_photo": YAPI, ESER, ARKEOLOJİK DETAY, HARİTA/BULGU veya AÇIKLAYICI İNCELEME ANLATIMLARINDA BİRİNCİL SEÇİM! Render öncesinde Vision modeli gerçek fotoğraf üzerindeki nesne koordinatlarını otomatik tespit edip spotlight + kendini çizen altın oklarla odaklanır. data = { badge: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Başlık (TR)", guideEnabled: true | false (açıklayıcı/eğitici/arkeolojik inceleme sahnelerinde elinde altın işaret çubuğuyla yürüyen minik belgesel profesörü/rehberi için true; duygusal/dramatik/karanlık sahnelerde false!), callouts: [{ x: 30, y: 44, label: "2–5 kelimelik kısa Türkçe odak başlığı", detail: "1 kısa tam Türkçe cümle açıklama" }, ...] (2–3 nokta, x 12–88 ve y 15–82 arası!), visualPrompt: "Arka plan fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu" } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" (2–3 adet) ve "imagePrompt" da doldur!
    - "split_compare": İKİ DÖNEM, TEORİ, DÜNYA GÖRÜŞÜ veya ÖNCE/SONRA KARŞILAŞTIRMALARINDA BİRİNCİL SEÇİM! data = { era: "Üst etiket (TR)", title: "Karşılaştırma sorusu/başlığı (TR)", leftTitle: "Sol taraf (TR)", leftSubtitle: "Tarih/alt başlık (TR)", leftPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], rightTitle: "Sağ taraf (TR)", rightSubtitle: "Tarih/alt başlık (TR)", rightPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], verdict: "Kısa özet sonuç cümlesi (TR)" }
    - "parallax_stage": ATMOSFERİK DÖNEM AÇILIŞLARI, MEKÂN TANITIMI veya DRAMATİK BÖLÜM GİRİŞLERİ İÇİN! data = { atmosphere: "dust_rays" | "embers" | "mist" | "stars", era: "Dönem/yıl etiketi (TR)", title: "Güçlü kısa başlık (TR)", subtitle: "1 akıcı tez cümlesi (TR)" } — Ayrıca arka plan fotoğrafı için "stockQueries" ve "imagePrompt" doldur!
-   - "highlighter_doc": YALNIZCA güçlü tez, tarihsel alıntı veya çarpıcı 1–2 TAM cümle için! data = { sourceLabel: "Kısa kaynak/dönem adı (TR)", excerpt: "Tam ve kesiksiz 1–2 cümle (TR, max ~190 karakter)", highlights: ["excerpt içinde birebir geçen 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
+   - "highlighter_doc": KESİN SINIR — Belgesel boyunca EN FAZLA 2–3 SAHNE (YALNIZCA gerçek yazılı alıntı/belge/yazıt anlarında) ve ASLA 2 "highlighter_doc" ARKA ARKAYA GELEMEZ! data = { sourceLabel: "Kısa kaynak/dönem adı (TR)", excerpt: "Tam ve kesiksiz 1–2 cümle (TR, max ~190 karakter)", highlights: ["excerpt içinde birebir geçen 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
    - "data_chart": YALNIZCA transkriptte gerçek sayı, oran, yıl farkı veya ölçüm kıyaslaması varsa kullan! data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] } (en az 2 gerçek veri!)
    - "timeline_bar": Kronolojik çağ, yüzyıl veya olay dizisi akışı için kullan! data = { title: "Başlık (TR)", events: [{ year: "M.Ö. 9600", label: "Kısa olay (TR)", highlight: true }, ...] } (en az 2 gerçek durak!)
    - "route_map": YALNIZCA metinde/sahne başlığında gerçekten 2+ coğrafi yer, şehir, nehir veya bölge adı geçiyorsa kullan; ASLA "Başlangıç" / "Merkez" gibi uydurma durak yazma! data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Gerçek Yer Adı", year: "M.Ö. 9600", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
-   - "cinematic_scene": Soyut, manevi, mitolojik anlatı sahneleri için! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 3–7 kelime)", subtext: "Tam ve akıcı 1 cümle alt metin (TR)", keywords: ["3-4 kısa kavram etiketi"] }
+   - "cinematic_scene": KESİN SINIR — Belgesel boyunca EN FAZLA %6–%8 (yaklaşık 2–4 sahne)! Sıkıcı PowerPoint slaytı, uzun anlatı paragrafı veya kelime çipleri KESİNLİKLE YASAK; yalnızca çok kısa vurucu bir başlık + kısa dönem/yer etiketi + zengin sinematik görsel/doğa sahnesi! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 2–5 kelime)" }
+   - ŞABLON AĞIRLIK KURALI: Animasyon kotasının ana ağırlığını (%80+) mutlaka görselli/canlı/şematik şablonlara ver: living_photo, annotated_photo, parallax_stage, route_map, split_compare, data_chart, timeline_bar!
 
 EDİTORYAL AKIŞ KURALLARI (KESİN):
 - ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (${dynamicTypesLabel}) seç.` : 'İlk giriş penceresi esnek.'}
@@ -12566,7 +12854,7 @@ GÖRSEL PROMPT ÜRETİM KURALLARI (NANO BANANA / GEMINI OPTİMİZASYONU — KES�
 "imagePrompt" içinde aşağıdaki kelimeleri ve türevlerini ASLA kullanma:
 - Sinema / çerçeve tetikleyicileri: "film", "film still", "film frame", "movie", "cinema", "cinematic", "cinematography", "anamorphic", "widescreen", "letterbox", "black bars", "borders", "vignette", "screenshot"
 - Teknik boyut ve çözünürlük ifadeleri: "16:9", "aspect ratio", "1K", "2K", "4K", "8K", "resolution", "HD", "UHD"
-- Yazı / tipografi / ekran metni tetikleyicileri: "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "words appearing on screen", "kinetic typography", "on-screen text" (YZ Resim ve YZ Video her zaman yazısız, gerçekçi tarihsel/atmosferik görseller olmalıdır; yazılı vurgu gereken sahneler yalnızca Türkçe metinli "motion_graphic" olarak planlanır; belgesel dili Türkçe olduğu için görünür her türlü metin KESİNLİKLE Türkçe olmalıdır.)
+- Yazı / İngilizce belge / tipografi tetikleyicileri (KESİN YASAK): ASLA "archival record", "museum plaque", "labeled diagram", "document page", "newspaper", "book page with text", "poster", "infographic", "caption", "title", "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "words appearing on screen", "kinetic typography", "on-screen text" gibi görsel içine yazı/İngilizce metin doğuran ifadeler üretme! Her YZ görseli %100 yazısız, tam kare (full-frame) saf sinematik fotoğraf/sahne olmalıdır; yazılı vurgu gereken sahneler yalnızca Türkçe metinli "motion_graphic" olarak planlanır.
 (En-boy oranı ve çözünürlük arayüzden ayarlanır; prompt içine kesinlikle yazılmaz.)
 
 2. YERİNE KULLANILACAK BELGESEL FOTOĞRAFÇILIK DİLİ:
@@ -12820,7 +13108,10 @@ ${isHybridMode
         // Catch any remaining comma-delimited ", no <short phrase>" tails
         p = p.replace(/,\s*no\s+[a-z0-9][a-z0-9\s-]{1,32}(?=,|\.|$)/gi, '');
 
-        // 2. Replace cinema/film multi-word triggers with documentary photography equivalents
+        // 2. Strip English text/document/archival-record triggers so AI images are 100% text-free
+        p = stripAiImageTextTriggers(p);
+
+        // 2b. Replace cinema/film multi-word triggers with documentary photography equivalents
         p = p
           .replace(/\b(?:cinematic\s+)?(?:film\s+still|film\s+frame|movie\s+still|movie\s+frame|cinema\s+frame)\b/gi, 'historical documentary photograph')
           .replace(/\bcinematic\s+lighting\b/gi, 'natural lighting')
@@ -12916,6 +13207,9 @@ ${isHybridMode
         let p = String(rawPrompt || '')
           .replace(/\s+/g, ' ')
           .trim();
+
+        // Strip English text/document triggers from AI video prompts too
+        p = stripAiImageTextTriggers(p);
 
         // Strip negative clauses
         p = p.replace(
@@ -13107,9 +13401,9 @@ ${isHybridMode
           const badgePosition =
             !lpTitle || rawPos === 'hidden' || rawPos === 'none'
               ? 'hidden'
-              : rawPos === 'bottom_right'
-                ? 'bottom_right'
-                : 'bottom_left';
+              : rawPos === 'top_right' || rawPos === 'bottom_right'
+                ? 'top_right'
+                : 'top_left';
 
           return {
             template: 'living_photo',
@@ -13227,21 +13521,7 @@ ${isHybridMode
           const theme: CinematicSceneThemeServer = VALID_CINEMATIC_THEMES_SERVER.has(rawTheme)
             ? rawTheme
             : detectCinematicThemeServer(`${cleanTitle} ${cleanEra} ${sceneTranscript}`);
-          const headline = sanitizeMotionTitle(d.headline || d.title || cleanTitle, 72);
-          const rawSub = String(d.subtext || d.subtitle || '').trim();
-          const subtext = rawSub
-            ? sanitizeMotionSubtitle(rawSub, 185)
-            : sanitizeMotionSubtitle(sceneTranscript, 175);
-          const rawKeywords = Array.isArray(d.keywords)
-            ? d.keywords
-                .map((k) => truncateAtCleanBoundary(String(k || '').trim(), 28))
-                .filter((k) => k.length >= 2)
-                .slice(0, 5)
-            : [];
-          const keywords =
-            rawKeywords.length >= 2
-              ? rawKeywords
-              : extractCleanKeywordsServer(headline, subtext || sceneTranscript, cleanEra);
+          const headline = sanitizeMotionTitle(d.headline || d.title || cleanTitle, 54);
           return {
             template: 'cinematic_scene',
             data: {
@@ -13249,8 +13529,8 @@ ${isHybridMode
               theme,
               eraLabel: sanitizeMotionTitle(d.eraLabel || cleanEra, 48),
               headline,
-              subtext,
-              keywords,
+              subtext: '',
+              keywords: [],
             },
           };
         }
@@ -14011,7 +14291,7 @@ ${subTranscript}`;
                         properties: {
                           badgePosition: {
                             type: Type.STRING,
-                            enum: ['bottom_left', 'bottom_right', 'hidden'],
+                            enum: ['top_left', 'top_right', 'bottom_left', 'bottom_right', 'hidden'],
                           },
                           lightingTone: {
                             type: Type.STRING,
@@ -14147,7 +14427,9 @@ ${subTranscript}`;
             const enrichPrompt = `AI-ÖNCELİKLİ SAHNE ZENGİNLEŞTİRME (Belgesel Genel Bağlamı: ${truncateAtCleanBoundary(documentaryContext.trim() || 'Tarihsel belgesel', 220)}):
 Aşağıdaki sahneler editoryal dengeleme sonrasında animasyon (motion_graphic) veya doğal stok (stock_video / stock_image) tipine atandı.
 HER sahne için yalnızca kendi transkriptine ve dönemine birebir özel, zengin veri üret:
-- motion_graphic sahneleri için: 9 şablondan (living_photo, annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) içeriğe en uygun olanı seç ve data alanlarını %100 TEMİZ TÜRKÇE metinle eksiksiz doldur (asla İngilizce görünür metin veya uydurma yer/veri yazma!). Gerçekçi görsel önünde canlı hareket (kuş sürüsü, yürüyen kervan, gemi, uçak rotası, koşan hayvan, ateş/köz, yükselen yapı, atmosfer) için living_photo (+ actors dizisi), yapı/eser/detay için annotated_photo, dönem/teori kıyaslaması için split_compare, atmosferik açılış için parallax_stage önceliklidir.
+- motion_graphic sahneleri için: 9 şablondan (living_photo, annotated_photo, parallax_stage, split_compare, route_map, data_chart, timeline_bar, highlighter_doc, cinematic_scene) içeriğe en uygun olanı seç ve data alanlarını %100 TEMİZ TÜRKÇE metinle eksiksiz doldur (asla İngilizce görünür metin veya uydurma yer/veri yazma!).
+  * ÖNCELİK (ANA AĞIRLIK %80+): Gerçekçi görsel önünde canlı hareket için living_photo (+ actors dizisi), yapı/eser/detay için annotated_photo, atmosferik açılış için parallax_stage, dönem/teori kıyaslaması için split_compare, gerçek rota/veri/kronoloji için route_map / data_chart / timeline_bar.
+  * KESİN SINIRLAR: "cinematic_scene" oranı en fazla %6–%8 (kısa başlık + dönem etiketi; ASLA uzun paragraf veya kelime çipleri yok!), "highlighter_doc" en fazla 2–3 sahne (yalnızca gerçek yazılı alıntı/belge anlarında) ve ASLA 2 "highlighter_doc" arka arkaya gelemez!
 - stock_video / stock_image sahneleri için: Sahnenin coğrafyasına, doğasına, mimarisine ve atmosferine birebir uyan 2–3 temiz İNGİLİZCE yatay stok arama sorgusu (stockQueries) yaz.
 ${STOCK_QUERY_METAPHOR_TRANSLATION_RULE}
 
@@ -14205,6 +14487,16 @@ ${enrichPayloadText}`;
             );
           }
         }
+
+        // Pass 4.5: Enforce strict documentary motion_graphic template quotas:
+        // - cinematic_scene capped to max 6-8% (~3-4 scenes across documentary)
+        // - highlighter_doc capped to max 2-3 scenes total AND NEVER 2 back-to-back
+        // - excess/consecutive items auto-upgraded to visual/live templates (living_photo / annotated_photo / parallax_stage)
+        const quotaReport = enforceMotionTemplateQuotas(finalScenes, {
+          totalDocumentaryScenes: finalScenes.length,
+        });
+        editorialAdjustments +=
+          quotaReport.downgradedCinematicCount + quotaReport.downgradedHighlighterCount;
 
         // Pass 5 (AI Custom Interactive HTML — governed by studioFlow.customHtmlRatioPct):
         // Upgrades top visual-potential motion_graphic scenes into bespoke 1080p deterministic custom_html.
@@ -21047,7 +21339,15 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         targetFilename = await findExistingProjectAudioFile(projectDir);
       }
 
+      const isProbe =
+        String(req.query.probe || '').trim() === '1' ||
+        String(req.query.probe || '').trim().toLowerCase() === 'true';
+
       if (!targetFilename) {
+        if (isProbe) {
+          res.status(200).json({ exists: false, filename: null, sizeBytes: 0 });
+          return;
+        }
         res.status(404).json({ error: 'Proje klasöründe ses dosyası bulunamadı.' });
         return;
       }
@@ -21062,7 +21362,21 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const mimeType = AUDIO_MIME_BY_EXT[ext] || 'application/octet-stream';
       const stat = await fsp.stat(targetPath);
       if (!stat.isFile() || stat.size <= 0) {
+        if (isProbe) {
+          res.status(200).json({ exists: false, filename: null, sizeBytes: 0 });
+          return;
+        }
         res.status(404).json({ error: 'Ses dosyası bulunamadı.' });
+        return;
+      }
+
+      if (isProbe) {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.status(200).json({
+          exists: true,
+          filename: targetFilename,
+          sizeBytes: stat.size,
+        });
         return;
       }
 
@@ -23115,7 +23429,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 1,
+              v: 'v2',
               logoHash,
               introSec,
               tplMtime: introTplStat ? Math.round(introTplStat.mtimeMs) : 0,
@@ -23131,7 +23445,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         } else {
           const introPayload: Record<string, unknown> = {
             durationSec: introSec,
-            ...(logo ? { imagePath: logo.absPath } : {}),
+            ...(logo ? { imagePath: logo.absPath, logoPath: logo.absPath } : {}),
           };
           const pyRes = await runPythonScript(
             MOTION_ENGINE_SCRIPT,
@@ -23168,7 +23482,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 1,
+              v: 'v2',
               logoHash,
               outroSec,
               outroTitle,
@@ -23188,7 +23502,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             durationSec: outroSec,
             outroTitle,
             outroSubtitle,
-            ...(logo ? { imagePath: logo.absPath } : {}),
+            ...(logo ? { imagePath: logo.absPath, logoPath: logo.absPath } : {}),
           };
           const pyRes = await runPythonScript(
             MOTION_ENGINE_SCRIPT,
