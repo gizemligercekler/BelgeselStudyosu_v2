@@ -7,6 +7,7 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import { studioLogger, type StudioLogLevel } from './server/logger.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3227,7 +3228,12 @@ export async function generateContentWithKeyAndModelFailover(
     return out;
   };
 
+  const callStartMs = Date.now();
+  let fallbackFrom: string | undefined;
+  let fallbackReason: string | undefined;
+
   const tryInvokeCustomOpenAi = async () => {
+    const customStartMs = Date.now();
     const expectJson = config?.responseMimeType === 'application/json';
     const schemaType = (config?.responseSchema as { type?: unknown } | undefined)?.type;
     const expectJsonArray = expectJson && schemaType === Type.ARRAY;
@@ -3248,6 +3254,15 @@ export async function generateContentWithKeyAndModelFailover(
       maxTokens: CUSTOM_LLM_MAX_TOKENS,
       timeoutMs: CUSTOM_LLM_TIMEOUT_MS,
       label,
+    });
+    studioLogger.llm(label, fallbackFrom ? 'Yedek Colab/Özel LLM yanıt verdi' : 'Colab/Özel LLM yanıt verdi', {
+      durationMs: Date.now() - customStartMs,
+      context: {
+        provider: 'custom_openai',
+        model: customRes.modelUsed,
+        ...(fallbackFrom ? { fallbackFrom } : {}),
+        ...(fallbackReason ? { fallbackReason } : {}),
+      },
     });
     return {
       response: {
@@ -3277,12 +3292,29 @@ export async function generateContentWithKeyAndModelFailover(
         return await tryInvokeCustomOpenAi();
       } catch (customErr) {
         if (llmConfig.provider === 'custom_openai') {
+          studioLogger.error(label, `Colab/Özel LLM hatası: ${customErr instanceof Error ? customErr.message : String(customErr)}`, customErr, {
+            provider: 'custom_openai',
+            model: llmConfig.customModel,
+            durationMs: Date.now() - callStartMs,
+          });
           throw customErr;
         }
+        const customErrMsg = customErr instanceof Error ? customErr.message : String(customErr);
         const fallbackGeminiModel =
           buildGeminiModelFailoverChain(requestedModel)[0] || 'gemini-4-hydrogen';
-        console.log(
-          `[LLM] Colab (${llmConfig.customModel}) erişilemedi → yedek model (${fallbackGeminiModel}) deneniyor...`
+        fallbackFrom = `custom/${llmConfig.customModel}`;
+        fallbackReason = customErrMsg.slice(0, 120);
+        studioLogger.llm(
+          label,
+          `Colab (${llmConfig.customModel}) erişilemedi → yedek Gemini (${fallbackGeminiModel}) deneniyor`,
+          {
+            context: {
+              provider: 'gemini',
+              model: fallbackGeminiModel,
+              fallbackFrom,
+              fallbackReason,
+            },
+          }
         );
       }
     }
@@ -3346,6 +3378,21 @@ export async function generateContentWithKeyAndModelFailover(
         });
         // Advance round-robin cursor so subsequent calls spread load across all active keys
         geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
+        const usedFallback = Boolean(fallbackFrom) || mIdx > 0;
+        studioLogger.llm(
+          label,
+          usedFallback ? `Yedek Gemini yanıt verdi (deneme #${attempts})` : `Gemini yanıt verdi`,
+          {
+            durationMs: Date.now() - callStartMs,
+            context: {
+              provider: 'gemini',
+              model: currentModel,
+              key: `#${keyIdx + 1}/${keyPool.length}`,
+              ...(usedFallback ? { fallbackFrom: fallbackFrom || modelChain[0] } : {}),
+              ...(fallbackReason ? { fallbackReason } : {}),
+            },
+          }
+        );
         return {
           response,
           modelUsed: currentModel,
@@ -3363,15 +3410,21 @@ export async function generateContentWithKeyAndModelFailover(
 
         if (isInvalidKey) {
           invalidKeyIndices.add(keyIdx);
-          console.warn(
-            `[${label}] Anahtar #${keyIdx + 1}/${keyPool.length} yetkisiz/geçersiz (${parsed.upstreamStatus}); sıradaki anahtara geçiliyor.`
+          studioLogger.warn(
+            label,
+            `Gemini anahtar #${keyIdx + 1}/${keyPool.length} yetkisiz/geçersiz (${parsed.upstreamStatus}); sıradaki anahtara geçiliyor`,
+            { provider: 'gemini', model: currentModel }
           );
           continue;
         }
 
         if (parsed.upstreamStatus === 404) {
-          console.warn(
-            `[${label}] Model '${currentModel}' bulunamadı (404); yedek modele geçiliyor.`
+          fallbackFrom = fallbackFrom || currentModel;
+          fallbackReason = '404 model bulunamadı';
+          studioLogger.warn(
+            label,
+            `Model '${currentModel}' bulunamadı (404); yedek modele geçiliyor`,
+            { provider: 'gemini', model: currentModel }
           );
           break;
         }
@@ -3405,13 +3458,26 @@ export async function generateContentWithKeyAndModelFailover(
               parsed.upstreamStatus ? String(parsed.upstreamStatus) : 'ağ hatası',
               parsed.code || '',
             ].filter(Boolean);
-            console.log(
-              `[LLM] ${currentModel} erişilemedi (${reasonParts.join(' ')}) → Colab (${llmConfig!.customModel}) bağlanıyor...`
+            fallbackFrom = currentModel;
+            fallbackReason = reasonParts.join(' ');
+            studioLogger.llm(
+              label,
+              `${currentModel} erişilemedi → Colab (${llmConfig!.customModel}) geçiş yapılıyor`,
+              {
+                context: {
+                  provider: 'custom_openai',
+                  model: llmConfig!.customModel,
+                  fallbackFrom,
+                  fallbackReason,
+                },
+              }
             );
             break;
           }
-          console.log(
-            `[LLM] ${currentModel} anahtar #${keyIdx + 1} erişilemedi (${parsed.upstreamStatus || 'ağ'}) → 2. anahtar deneniyor...`
+          studioLogger.warn(
+            label,
+            `${currentModel} anahtar #${keyIdx + 1} erişilemedi (${parsed.upstreamStatus || 'ağ'}) → 2. anahtar deneniyor`,
+            { provider: 'gemini', model: currentModel }
           );
           if (!isRateLimit429) {
             await sleepMs(Math.min(1200, minWaitMs));
@@ -3424,15 +3490,28 @@ export async function generateContentWithKeyAndModelFailover(
 
         if (isRateLimit429) {
           if (hasAnotherKeyTry) {
-            console.warn(
-              `[${label}] ${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} 429 (60 sn soğumaya alındı) — beklemeden sıradaki uygun anahtara geçiliyor.`
+            studioLogger.warn(
+              label,
+              `${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} 429 (60sn soğuma) → sıradaki anahtara geçiliyor`,
+              { provider: 'gemini', model: currentModel }
             );
             continue;
           }
           if (hasAnotherModel) {
             const nextModel = modelChain[mIdx + 1];
-            console.warn(
-              `[${label}] ${currentModel} tüm uygun anahtarlarda 429; yedek model '${nextModel}' ile devam ediliyor.`
+            fallbackFrom = fallbackFrom || currentModel;
+            fallbackReason = '429 kota dolu';
+            studioLogger.llm(
+              label,
+              `${currentModel} tüm anahtarlarda 429 → yedek model '${nextModel}' deneniyor`,
+              {
+                context: {
+                  provider: 'gemini',
+                  model: nextModel,
+                  fallbackFrom,
+                  fallbackReason,
+                },
+              }
             );
             await sleepMs(1000);
           }
@@ -3446,8 +3525,10 @@ export async function generateContentWithKeyAndModelFailover(
             maxWaitMs,
             minWaitMs + Math.round((waitSpan * Math.min(kStep + 1, 3)) / 3)
           );
-          console.warn(
-            `[${label}] ${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} yoğun (${parsed.upstreamStatus} ${parsed.code || ''}). ${(pacedWaitMs / 1000).toFixed(1)} sn bekleyip sıradaki anahtar deneniyor...`
+          studioLogger.warn(
+            label,
+            `${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} yoğun (${parsed.upstreamStatus} ${parsed.code || ''}) → ${(pacedWaitMs / 1000).toFixed(1)}sn sonra sonraki anahtar`,
+            { provider: 'gemini', model: currentModel }
           );
           await sleepMs(pacedWaitMs);
           continue;
@@ -3455,8 +3536,19 @@ export async function generateContentWithKeyAndModelFailover(
 
         if (hasAnotherModel) {
           const nextModel = modelChain[mIdx + 1];
-          console.warn(
-            `[${label}] ${currentModel} tüm aktif anahtarlarda yoğun (${parsed.upstreamStatus} ${parsed.code || ''}); yedek model '${nextModel}' ile devam ediliyor.`
+          fallbackFrom = fallbackFrom || currentModel;
+          fallbackReason = `${parsed.upstreamStatus || '503'} yoğun`;
+          studioLogger.llm(
+            label,
+            `${currentModel} tüm anahtarlarda yoğun → yedek model '${nextModel}' deneniyor`,
+            {
+              context: {
+                provider: 'gemini',
+                model: nextModel,
+                fallbackFrom,
+                fallbackReason,
+              },
+            }
           );
           await sleepMs(minWaitMs);
         }
@@ -3473,10 +3565,21 @@ export async function generateContentWithKeyAndModelFailover(
           ...colabRes,
           attempts: attempts + 1,
         };
-      } catch {
+      } catch (colabErr) {
         const nextFallbackModel = modelChain[1] || 'gemini-3.1-flash-lite';
-        console.log(
-          `[LLM] Colab (${llmConfig!.customModel}) erişilemedi → yedek model (${nextFallbackModel}) deneniyor...`
+        fallbackFrom = `custom/${llmConfig!.customModel}`;
+        fallbackReason = colabErr instanceof Error ? colabErr.message.slice(0, 100) : 'Colab erişilemedi';
+        studioLogger.llm(
+          label,
+          `Colab (${llmConfig!.customModel}) erişilemedi → yedek Gemini (${nextFallbackModel}) deneniyor`,
+          {
+            context: {
+              provider: 'gemini',
+              model: nextFallbackModel,
+              fallbackFrom,
+              fallbackReason,
+            },
+          }
         );
       }
     }
@@ -9128,8 +9231,9 @@ export function extractDialogueSubtitlesOffline(
 async function startServer() {
   const startupKeyPool = resolveGeminiKeyPool();
   if (startupKeyPool.length > 0) {
-    console.log(
-      `[gemini-keys] ${startupKeyPool.length} aktif Gemini API anahtarı havuza yüklendi (env + media-library/api_keys.txt).`
+    studioLogger.apiOk(
+      'startup',
+      `${startupKeyPool.length} aktif Gemini API anahtarı havuza yüklendi (env + media-library/api_keys.txt)`
     );
   }
 
@@ -9142,6 +9246,177 @@ async function startServer() {
       limit: '25mb',
     })
   );
+
+  // Noise-free API request/response logger (only meaningful operations & errors reach CMD)
+  const isSilentApiSuccessPath = (method: string, reqPath: string): boolean => {
+    if (reqPath === '/api/health') return true;
+    if (reqPath === '/api/client-log') return true;
+    if (reqPath.startsWith('/api/logs/')) return true;
+    if (reqPath === '/api/local-library/status') return true;
+    if (reqPath.startsWith('/api/local-library/file/')) return true;
+    if (reqPath === '/api/sfx/list' || reqPath.startsWith('/api/sfx/file/')) return true;
+    if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
+    if (/^\/api\/projects\/[^/]+\/(render-status|aistudiobot-status)$/.test(reqPath)) return true;
+    if (method === 'GET' && /^\/api\/projects\/[^/]+\/custom-motion-html\//.test(reqPath)) return true;
+    return false;
+  };
+
+  const extractProjectSlugFromReq = (req: Request): string | undefined => {
+    const pathMatch = req.originalUrl.match(/^\/api\/projects\/([^/?]+)/);
+    if (pathMatch?.[1]) {
+      try {
+        return decodeURIComponent(pathMatch[1]);
+      } catch {
+        return pathMatch[1];
+      }
+    }
+    const body = req.body as Record<string, unknown> | undefined;
+    if (body && typeof body === 'object' && typeof body.projectSlug === 'string' && body.projectSlug.trim()) {
+      return body.projectSlug.trim();
+    }
+    return undefined;
+  };
+
+  const extractSceneInfoFromReq = (req: Request): { sceneId?: string | number; sceneNumber?: number } => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const out: { sceneId?: string | number; sceneNumber?: number } = {};
+    if (body && typeof body === 'object') {
+      const rawNum = body.sceneOrderNumber ?? body.orderNumber ?? body.sceneNumber;
+      if (typeof rawNum === 'number' && Number.isFinite(rawNum)) {
+        out.sceneNumber = Math.round(rawNum);
+      }
+      const rawId = body.sceneId;
+      if (typeof rawId === 'string' || typeof rawId === 'number') {
+        if (String(rawId).trim()) out.sceneId = rawId;
+      }
+    }
+    return out;
+  };
+
+  const buildApiOkSummary = (reqPath: string, body: unknown): string => {
+    if (!body || typeof body !== 'object') return 'Tamamlandı';
+    const obj = body as Record<string, unknown>;
+    const parts: string[] = [];
+
+    if (typeof obj.projectSlug === 'string' && obj.projectSlug.trim()) {
+      studioLogger.updateSessionSnapshot({ projectSlug: obj.projectSlug.trim() });
+    }
+    if (Array.isArray(obj.scenes)) {
+      parts.push(`${obj.scenes.length} sahne`);
+      studioLogger.updateSessionSnapshot({ sceneCount: obj.scenes.length });
+    } else if (Array.isArray(obj.syncedScenes)) {
+      parts.push(`${obj.syncedScenes.length} sahne`);
+      if (obj.syncedScenes.length > 0) {
+        studioLogger.updateSessionSnapshot({ sceneCount: obj.syncedScenes.length });
+      }
+    } else if (Array.isArray(obj.segments)) {
+      parts.push(`${obj.segments.length} segment`);
+    } else if (Array.isArray(obj.candidates)) {
+      parts.push(`${obj.candidates.length} aday`);
+    } else if (Array.isArray(obj.alignments)) {
+      parts.push(`${obj.alignments.length} eşleştirme`);
+    } else if (Array.isArray(obj.subtitles)) {
+      parts.push(`${obj.subtitles.length} altyazı`);
+    } else if (Array.isArray(obj.chapters)) {
+      parts.push(`${obj.chapters.length} başlık`);
+    }
+
+    if (typeof obj.renderedCount === 'number') {
+      parts.push(`${obj.renderedCount} animasyon render`);
+    }
+    if (typeof obj.filledCount === 'number') {
+      parts.push(`${obj.filledCount} sahne dolduruldu`);
+    }
+    if (typeof obj.updatedCount === 'number') {
+      parts.push(`${obj.updatedCount} sahne güncellendi`);
+    }
+    if (typeof obj.deletedFilesCount === 'number') {
+      parts.push(`${obj.deletedFilesCount} dosya temizlendi`);
+    }
+    if (typeof obj.auditedCount === 'number') {
+      parts.push(`${obj.auditedCount} sahne denetlendi`);
+    }
+    if (typeof obj.modelUsed === 'string' && obj.modelUsed.trim()) {
+      parts.push(`model=${obj.modelUsed.trim()}`);
+    }
+    if (typeof obj.testedModel === 'string' && obj.testedModel.trim()) {
+      parts.push(`model=${obj.testedModel.trim()}`);
+    }
+    if (obj.started === true && reqPath.includes('render-final')) {
+      parts.push('final render başlatıldı');
+    }
+    if (obj.exists === false && reqPath.includes('load-timeline')) {
+      parts.push('timeline.json henüz yok');
+    }
+    if (typeof obj.filename === 'string' && obj.filename.trim() && reqPath.includes('/stock/download')) {
+      parts.push(obj.filename.trim());
+    }
+
+    return parts.length > 0 ? parts.join(' · ') : 'Tamamlandı';
+  };
+
+  app.use('/api', (req: Request, res: Response, next: express.NextFunction) => {
+    const startMs = Date.now();
+    const reqPath = req.originalUrl.split('?')[0] || req.path;
+    const origJson = res.json.bind(res);
+
+    res.json = ((payload: unknown) => {
+      res.locals.__studioResponsePayload = payload;
+      return origJson(payload);
+    }) as Response['json'];
+
+    res.on('finish', () => {
+      if (res.locals.__studioLogged) return;
+      const durationMs = Date.now() - startMs;
+      const statusCode = res.statusCode;
+      const payload = res.locals.__studioResponsePayload as Record<string, unknown> | undefined;
+      const projectSlug = extractProjectSlugFromReq(req);
+      const sceneInfo = extractSceneInfoFromReq(req);
+      const category = `${req.method} ${reqPath}`;
+
+      if (statusCode >= 500) {
+        const errMsg =
+          (payload && typeof payload.error === 'string' && payload.error) ||
+          `Sunucu hatası (HTTP ${statusCode})`;
+        studioLogger.error(category, errMsg, undefined, {
+          statusCode,
+          durationMs,
+          ...(projectSlug ? { projectSlug } : {}),
+          ...sceneInfo,
+        });
+        return;
+      }
+
+      if (statusCode >= 400) {
+        // Ignore expected 404 probes on pending project media thumbnails
+        if (statusCode === 404 && /^\/api\/projects\/[^/]+\/media\//.test(reqPath)) {
+          return;
+        }
+        const warnMsg =
+          (payload && typeof payload.error === 'string' && payload.error) ||
+          `İstek reddedildi (HTTP ${statusCode})`;
+        studioLogger.warn(category, warnMsg, {
+          statusCode,
+          durationMs,
+          ...(projectSlug ? { projectSlug } : {}),
+          ...sceneInfo,
+        });
+        return;
+      }
+
+      if (isSilentApiSuccessPath(req.method, reqPath)) {
+        return;
+      }
+
+      const summary = buildApiOkSummary(reqPath, payload);
+      studioLogger.apiOk(category, summary, durationMs, {
+        ...(projectSlug ? { projectSlug } : {}),
+        ...sceneInfo,
+      });
+    });
+
+    next();
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const keyPool = resolveGeminiKeyPool();
@@ -9156,6 +9431,112 @@ async function startServer() {
       geminiConfigured,
       geminiKeyCount,
       hasDeepgramKey,
+    });
+  });
+
+  // 0a. Frontend -> CMD Terminal Client Log & Bug Reporting Endpoints
+  app.post('/api/client-log', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        level?: string;
+        category?: string;
+        message?: string;
+        context?: Record<string, unknown>;
+        stack?: string;
+      };
+      const rawLevel = String(body.level || 'info').trim().toLowerCase();
+      const level: StudioLogLevel =
+        rawLevel === 'error' || rawLevel === 'warn' || rawLevel === 'action' || rawLevel === 'info'
+          ? rawLevel
+          : 'info';
+      const category = String(body.category || 'UI').trim().slice(0, 64) || 'UI';
+      const message = String(body.message || '').trim();
+      if (!message) {
+        res.status(400).json({ ok: false, error: 'message alanı gereklidir.' });
+        return;
+      }
+      const context =
+        body.context && typeof body.context === 'object' && !Array.isArray(body.context)
+          ? body.context
+          : undefined;
+      const stack = typeof body.stack === 'string' ? body.stack : undefined;
+
+      if (context) {
+        const ctxSlug = typeof context.projectSlug === 'string' ? context.projectSlug : undefined;
+        const ctxScenes =
+          typeof context.sceneCount === 'number' && Number.isFinite(context.sceneCount)
+            ? context.sceneCount
+            : undefined;
+        if (ctxSlug || ctxScenes !== undefined) {
+          studioLogger.updateSessionSnapshot({ projectSlug: ctxSlug, sceneCount: ctxScenes });
+        }
+      }
+
+      if (level === 'error') {
+        studioLogger.uiError(category, message, stack, context);
+      } else if (level === 'warn') {
+        studioLogger.warn(`UI:${category}`, message, context);
+      } else {
+        studioLogger.uiAction(category, message, context);
+      }
+
+      res.json({
+        ok: true,
+        errorCount: studioLogger.getUnreadErrorCount(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Client log kaydedilemedi.';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.get('/api/logs/recent', (req: Request, res: Response) => {
+    const format = String(req.query.format || 'json').trim().toLowerCase();
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.round(rawLimit)) : 200;
+    const projectSlug = typeof req.query.projectSlug === 'string' ? req.query.projectSlug.trim() : undefined;
+    const rawSceneCount = Number(req.query.sceneCount);
+    const sceneCount =
+      Number.isFinite(rawSceneCount) && rawSceneCount >= 0 ? Math.round(rawSceneCount) : undefined;
+    const activeView = typeof req.query.activeView === 'string' ? req.query.activeView.trim() : undefined;
+    const rawStep = Number(req.query.activeStep);
+    const activeStep = Number.isFinite(rawStep) && rawStep > 0 ? Math.round(rawStep) : undefined;
+
+    if (projectSlug || sceneCount !== undefined) {
+      studioLogger.updateSessionSnapshot({ projectSlug, sceneCount });
+    }
+
+    if (format === 'markdown' || format === 'md') {
+      const markdown = studioLogger.formatMarkdownReport({
+        projectSlug,
+        sceneCount,
+        activeView,
+        activeStep,
+        recentLimit: Math.min(25, limit),
+      });
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.send(markdown);
+      return;
+    }
+
+    const entries = studioLogger.getRecentEntries(limit);
+    const errors = studioLogger.getRecentErrors(50);
+    res.json({
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      logFile: studioLogger.getTodayLogFileRelative(),
+      errorCount: studioLogger.getUnreadErrorCount(),
+      totalBuffered: entries.length,
+      errors,
+      entries,
+    });
+  });
+
+  app.post('/api/logs/clear', (_req: Request, res: Response) => {
+    const result = studioLogger.clearErrorCount();
+    res.json({
+      ok: true,
+      ...result,
     });
   });
 
@@ -9486,7 +9867,8 @@ async function startServer() {
     } catch (err) {
       const errMsg =
         err instanceof Error ? err.message : 'Deepgram isteği sırasında beklenmeyen bir ağ hatası oluştu.';
-      console.error('[/api/transcribe-chunk] unexpected error:', errMsg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/transcribe-chunk', errMsg, err);
       res.status(429).json({
         error: `Deepgram bağlantısı geçici olarak kesildi. Otomatik yeniden denenecek. (${errMsg})`,
         retryAfterSec: 10,
@@ -9679,7 +10061,11 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
       res.json({ alignments: finalAlignments, modelUsed });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/align-images] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/align-images', parsedErr.message, err, {
+        statusCode: parsedErr.httpStatus,
+        code: parsedErr.code,
+      });
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,
@@ -12096,7 +12482,11 @@ ${enrichPayloadText}`;
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/generate-scene-plan] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/generate-scene-plan', parsedErr.message, err, {
+        statusCode: parsedErr.httpStatus,
+        code: parsedErr.code,
+      });
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,
@@ -12316,7 +12706,11 @@ ${enrichPayloadText}`;
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/regenerate-scene-range] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/regenerate-scene-range', parsedErr.message, err, {
+        statusCode: parsedErr.httpStatus,
+        code: parsedErr.code,
+      });
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,
@@ -12659,7 +13053,11 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
       res.json({ entries, modelUsed, modeUsed: 'ai' });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/extract-dialogue-subtitles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/extract-dialogue-subtitles', parsedErr.message, err, {
+        statusCode: parsedErr.httpStatus,
+        code: parsedErr.code,
+      });
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,
@@ -13071,7 +13469,11 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/extract-chapter-titles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/extract-chapter-titles', parsedErr.message, err, {
+        statusCode: parsedErr.httpStatus,
+        code: parsedErr.code,
+      });
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,
@@ -13426,7 +13828,11 @@ KURALLAR:
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/audit-sync] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/audit-sync', parsedErr.message, err, {
+        statusCode: parsedErr.httpStatus,
+        code: parsedErr.code,
+      });
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,
@@ -13453,7 +13859,8 @@ KURALLAR:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Proje klasörü oluşturulamadı.';
-      console.error('[/api/projects/init] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/projects/init', msg, err);
       res.status(400).json({ error: msg });
     }
   });
@@ -13543,7 +13950,10 @@ KURALLAR:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'timeline.json kaydedilemedi.';
-      console.error('[/api/projects/:slug/save-timeline] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/projects/:slug/save-timeline', msg, err, {
+        projectSlug: String(req.params.slug || '').trim(),
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -13560,7 +13970,11 @@ KURALLAR:
           : 500;
       const msg =
         err instanceof Error ? err.message : 'Proje sahne planı ve medyaları sıfırlanamadı.';
-      console.error('[/api/projects/:slug/reset-plan-media] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/projects/:slug/reset-plan-media', msg, err, {
+        projectSlug: String(req.params.slug || '').trim(),
+        statusCode,
+      });
       res.status(statusCode).json({ error: msg });
     }
   });
@@ -13890,7 +14304,8 @@ KURALLAR:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Stok medya araması başarısız oldu.';
-      console.error('[/api/stock/search] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/stock/search', msg, err);
       res.status(500).json({ error: msg });
     }
   });
@@ -13935,7 +14350,11 @@ KURALLAR:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Medya dosyası indirilemedi.';
-      console.error('[/api/stock/download] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/stock/download', msg, err, {
+        projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
+        sceneNumber: (req.body as { sceneOrderNumber?: number })?.sceneOrderNumber,
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -15216,7 +15635,10 @@ KURALLAR:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Otomatik stok doldurma başarısız oldu.';
-      console.error('[/api/stock/auto-fill-project] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/stock/auto-fill-project', msg, err, {
+        projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -15903,7 +16325,10 @@ KURALLAR:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Kısa videolara 2. klip ekleme başarısız oldu.';
-      console.error('[/api/stock/fill-multi-clips] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/stock/fill-multi-clips', msg, err, {
+        projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -16381,7 +16806,10 @@ KURALLAR:
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Kendi Arşivim YZ sahne ön-taraması başarısız oldu.';
-      console.error('[/api/local-library/fill-missing-ai-scenes] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/local-library/fill-missing-ai-scenes', msg, err, {
+        projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -16845,7 +17273,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/vision-audit-natural] error:', parsedErr.upstreamStatus, parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/vision-audit-natural', parsedErr.message, err, {
+        projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
+        statusCode: parsedErr.httpStatus || 500,
+      });
       res.status(parsedErr.httpStatus || 500).json({
         error: parsedErr.message || 'YZ Görsel Editörü denetimi başarısız oldu.',
       });
@@ -16920,7 +17352,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const parsedErr = parseErrorStatus(err);
-      console.error('[/api/generate-custom-motion-html] error:', parsedErr.message);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/generate-custom-motion-html', parsedErr.message, err, {
+        projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
+        sceneId: (req.body as { sceneId?: string | number })?.sceneId,
+        sceneNumber: (req.body as { orderNumber?: number })?.orderNumber,
+        statusCode: parsedErr.httpStatus,
+      });
       res.status(parsedErr.httpStatus).json({
         error: parsedErr.message,
         code: parsedErr.code,
@@ -17401,7 +17839,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Animasyon render işlemi başarısız oldu.';
-      console.error('[/api/projects/:slug/render-motion] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/projects/:slug/render-motion', msg, err, {
+        projectSlug: String(req.params.slug || '').trim(),
+        sceneId: (req.body as { sceneId?: string | number })?.sceneId,
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -17949,7 +18391,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'timeline.json okunamadı.';
-      console.error('[/api/projects/:slug/load-timeline] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('GET /api/projects/:slug/load-timeline', msg, err, {
+        projectSlug: String(req.params.slug || '').trim(),
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -18455,6 +18900,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               job.etaText = 'Tamamlandı';
               job.currentStage = 'Final 1080p belgesel hazır!';
               job.status = 'done';
+              const elapsedMs = job.startedAt ? Date.now() - Date.parse(job.startedAt) : undefined;
+              studioLogger.apiOk(
+                'render-final',
+                `Final 1080p belgesel hazır${job.outputFile ? ` (${job.outputFile})` : ''}`,
+                typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) ? elapsedMs : undefined,
+                { projectSlug: rawSlug }
+              );
             });
           } else {
             const lastErrLine =
@@ -18464,6 +18916,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             job.error = lastErrLine;
             job.currentStage = 'Render hata ile durdu';
             job.status = 'error';
+            studioLogger.error('render-final', `Final render hata ile durdu (kod ${job.exitCode}): ${lastErrLine}`, undefined, {
+              projectSlug: rawSlug,
+            });
           }
         });
       };
@@ -18477,7 +18932,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Final render başlatılamadı.';
-      console.error('[/api/projects/:slug/render-final] error:', msg);
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/projects/:slug/render-final', msg, err, {
+        projectSlug: String(req.params.slug || '').trim(),
+      });
       res.status(500).json({ error: msg });
     }
   });
@@ -19214,8 +19672,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   app.use(
     '/api',
     (
-      err: { status?: number; type?: string; message?: string },
-      _req: Request,
+      err: { status?: number; type?: string; message?: string; stack?: string },
+      req: Request,
       res: Response,
       _next: express.NextFunction
     ) => {
@@ -19224,7 +19682,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         err?.type === 'entity.too.large'
           ? 'Gönderilen dosya sunucu boyut sınırını aştı.'
           : err?.message || 'API isteği işlenirken beklenmeyen bir hata oluştu.';
-      console.error('[/api middleware error]:', status, msg);
+      res.locals.__studioLogged = true;
+      const reqPath = req.originalUrl.split('?')[0] || req.path;
+      studioLogger.error(`${req.method} ${reqPath}`, msg, err, { statusCode: status });
       res.status(status).json({ error: msg });
     }
   );
@@ -19245,7 +19705,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   }
 
   const server = app.listen(PORT, '127.0.0.1', () => {
-    console.log(`Belgesel Kurgu Asistanı sunucusu http://127.0.0.1:${PORT} adresinde hazır.`);
+    studioLogger.apiOk(
+      'server',
+      `Belgesel Kurgu Asistanı hazır → http://127.0.0.1:${PORT} (log: ${studioLogger.getTodayLogFileRelative()})`
+    );
   });
   server.requestTimeout = 300_000;
   server.headersTimeout = 310_000;
@@ -19258,8 +19721,16 @@ const isDirectExecution =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isDirectExecution) {
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled promise rejection');
+    studioLogger.error('process:unhandledRejection', msg, reason);
+  });
+  process.on('uncaughtException', (err) => {
+    studioLogger.error('process:uncaughtException', err?.message || 'Uncaught exception', err);
+  });
+
   startServer().catch((err) => {
-    console.error('Sunucu başlatılamadı:', err);
+    studioLogger.error('startup', err instanceof Error ? err.message : 'Sunucu başlatılamadı', err);
     process.exit(1);
   });
 }

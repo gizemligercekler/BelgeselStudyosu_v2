@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { logAction } from '../utils/clientLogger';
 import {
   Download,
   ArrowLeft,
@@ -585,6 +586,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     setIsPreparingFinalRender(true);
     setFinalRenderError(null);
     setOpeningFolderMsg(null);
+    logAction('FinalRender', `Final 1080p belgesel render başlatıldı (${scenes.length} sahne)`, {
+      projectSlug: activeRenderSlug.trim() || projectSlug.trim() || undefined,
+      sceneCount: scenes.length,
+    });
 
     try {
       setFinalRenderPrepStep('Proje klasörü hazırlanıyor...');

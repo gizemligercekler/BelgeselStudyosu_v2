@@ -54,6 +54,7 @@ import {
 } from './utils/sceneMediaMeta';
 import { generateAutoSfxTrack } from './utils/sfxPlanner';
 import { notifyError, notifySuccess } from './utils/soundNotifier';
+import { logAction, logError } from './utils/clientLogger';
 import {
   alignImagesWithTranscript,
   clearTranscriptionCache,
@@ -524,8 +525,13 @@ export default function App() {
       setAudioObjectUrl(objectUrl);
       setAudioFileName(file.name);
       setTotalAudioDuration(durationSec);
+      logAction('Proje', `Ses dosyası seçildi: ${file.name} (${Math.round(durationSec)}sn)`, {
+        projectSlug: projectSlug || undefined,
+      });
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Ses dosyası okunamadı.');
+      const msg = err instanceof Error ? err.message : 'Ses dosyası okunamadı.';
+      setErrorMessage(msg);
+      logError('Proje', msg, err);
     }
   };
 
@@ -692,6 +698,13 @@ export default function App() {
     setIsProcessing(true);
     setErrorMessage(null);
     setRetryNotice(null);
+    logAction(
+      'Transkript',
+      srtSegments.length > 0
+        ? `Hazır SRT + ${images.length} görsel eşleştirme başlatıldı`
+        : `Transkript ve ${images.length} görsel eşleştirme başlatıldı`,
+      { projectSlug: projectSlug || undefined }
+    );
 
     try {
       let finalTranscript: TranscriptSegment[] = [];
@@ -943,6 +956,10 @@ export default function App() {
       sanitizeSlugClient(audioFileName || srtFileName || 'belgesel_projesi');
     const res = await initProjectFolder(candidate);
     setProjectSlug(res.projectSlug);
+    logAction('Proje', res.created ? `Yeni proje klasörü oluşturuldu` : `Proje açıldı`, {
+      projectSlug: res.projectSlug,
+      sceneCount: scenes.length,
+    });
     return res.projectSlug;
   };
 
@@ -1032,6 +1049,10 @@ export default function App() {
   };
 
   const handlePerformReset = () => {
+    logAction('Sıfırlama', 'Tüm oturum verileri temizlendi (Her Şeyi Temizle)', {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+    });
     abortControllerRef.current?.abort();
     clearTranscriptionCache();
     handleClearAudio();
@@ -1069,6 +1090,10 @@ export default function App() {
     if (isResettingPlanMedia) return;
     setIsResettingPlanMedia(true);
     setPlanMediaResetError(null);
+    logAction('Sıfırlama', 'Plan & Proje Medyası sıfırlama başlatıldı', {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+    });
 
     try {
       let deletedFilesCount = 0;
@@ -1282,6 +1307,9 @@ export default function App() {
     );
     setScenes(hybridScenes);
     setAlignmentModelUsed('Hibrit Sahne Planı v2');
+    logAction('Plan', `Hibrit sahne planı Zaman Çizelgesine aktarıldı (${hybridScenes.length} sahne)`, {
+      sceneCount: hybridScenes.length,
+    });
 
     // Automatically initialize local project folder under BelgeselStudyosu_v2/projects/<slug>/
     const defaultSlugName = sanitizeSlugClient(
@@ -1303,6 +1331,8 @@ export default function App() {
         canAccessStep2={canAccessStep2}
         canAccessStep3={canAccessStep3}
         hasAnyData={hasAnyData}
+        projectSlug={projectSlug}
+        sceneCount={scenes.length}
         onSelectStep={(step) => {
           setActiveView('editor');
           setActiveStep(step);

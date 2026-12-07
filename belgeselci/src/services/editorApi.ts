@@ -20,6 +20,7 @@ import {
 import { sliceAudioIntoWavChunks } from '../utils/mediaUtils';
 import { buildValidatedTimeline, isStaticSceneMediaType, round2 } from '../utils/timelineMath';
 import type { ExportTimelinePayload } from '../utils/exportBundle';
+import { logError, syncServerErrorCount } from '../utils/clientLogger';
 
 export interface ServerHealth {
   ok: boolean;
@@ -234,6 +235,7 @@ async function runSingleFetch<T>(
     if ((netErr as { name?: string })?.name === 'AbortError' || signal?.aborted) {
       throw new DOMException('İşlem kullanıcı tarafından iptal edildi.', 'AbortError');
     }
+    logError('API', `Ağ bağlantısı kesildi (${label} · ${url})`, netErr, { endpoint: url });
     return {
       ok: false,
       retryable: true,
@@ -271,6 +273,9 @@ async function runSingleFetch<T>(
   const errMsg =
     (typeof parsedBody?.error === 'string' && parsedBody.error) ||
     `Sunucu hatası (${res.status})`;
+  if (res.status >= 500) {
+    void syncServerErrorCount();
+  }
   const isQuotaOrBusy =
     res.status === 408 ||
     res.status === 429 ||

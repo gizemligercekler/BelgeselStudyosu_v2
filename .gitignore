@@ -33,3 +33,4 @@ media-library/undo_log.json
 *.wav
 !assets/sfx/*.wav
 *.log
+belgeselci/logs/

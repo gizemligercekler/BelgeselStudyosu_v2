@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RotateCcw, RefreshCw, Settings, Film, FileText, Volume2, VolumeX } from 'lucide-react';
+import { RotateCcw, RefreshCw, Settings, Film, FileText, Volume2, VolumeX, Check, X } from 'lucide-react';
 import { WizardStep } from '../types/editor';
 import {
   isSoundNotificationsEnabled,
@@ -7,6 +7,14 @@ import {
   setSoundNotificationsEnabled,
   subscribeNotificationPrefs,
 } from '../utils/soundNotifier';
+import {
+  clearServerErrorBadge,
+  copyTextToClipboard,
+  fetchBugReportMarkdown,
+  getClientErrorCount,
+  subscribeErrorCount,
+  syncServerErrorCount,
+} from '../utils/clientLogger';
 
 export type AppView = 'editor' | 'transcribe';
 
@@ -16,6 +24,8 @@ interface TopBarProps {
   canAccessStep2: boolean;
   canAccessStep3: boolean;
   hasAnyData: boolean;
+  projectSlug?: string;
+  sceneCount?: number;
   onSelectStep: (step: WizardStep) => void;
   onSelectTranscribeView: () => void;
   onOpenSettings: () => void;
@@ -35,6 +45,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   canAccessStep2,
   canAccessStep3,
   hasAnyData,
+  projectSlug,
+  sceneCount,
   onSelectStep,
   onSelectTranscribeView,
   onOpenSettings,
@@ -49,12 +61,51 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const isTranscribeActive = activeView === 'transcribe';
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isSoundNotificationsEnabled());
+  const [errorCount, setErrorCount] = useState<number>(() => getClientErrorCount());
+  const [bugCopyState, setBugCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
 
   useEffect(() => {
     return subscribeNotificationPrefs(() => {
       setSoundEnabled(isSoundNotificationsEnabled());
     });
   }, []);
+
+  useEffect(() => {
+    const unsub = subscribeErrorCount(setErrorCount);
+    void syncServerErrorCount();
+    const onFocus = () => {
+      void syncServerErrorCount();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      unsub();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
+
+  const handleCopyBugReport = async () => {
+    if (bugCopyState === 'copying') return;
+    setBugCopyState('copying');
+    try {
+      const md = await fetchBugReportMarkdown({
+        projectSlug,
+        sceneCount,
+        activeView,
+        activeStep,
+      });
+      const ok = await copyTextToClipboard(md);
+      setBugCopyState(ok ? 'copied' : 'failed');
+    } catch {
+      setBugCopyState('failed');
+    } finally {
+      window.setTimeout(() => setBugCopyState('idle'), 2600);
+    }
+  };
+
+  const handleClearErrorBadge = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    void clearServerErrorBadge();
+  };
 
   const handleToggleSound = () => {
     const next = !soundEnabled;
@@ -156,6 +207,56 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </button>
               </>
             )}
+            <div className="relative flex items-center">
+              <button
+                type="button"
+                onClick={() => void handleCopyBugReport()}
+                title={
+                  errorCount > 0
+                    ? `Bu oturumda ${errorCount} hata kaydedildi — son hataları ve 25 işlemi Markdown olarak kopyalamak için tıklayın`
+                    : 'Son hataları ve son 25 işlemi kopyala-yapıştır Markdown bug raporu olarak panoya kopyala'
+                }
+                className={`relative flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  bugCopyState === 'copied'
+                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                    : bugCopyState === 'failed'
+                      ? 'border-rose-400/45 bg-rose-500/15 text-rose-200'
+                      : errorCount > 0
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:border-rose-400/60 hover:bg-rose-500/20'
+                        : 'border-white/[0.08] bg-[#131924] text-[#94A3B8] hover:border-white/[0.16] hover:bg-[#1A2230] hover:text-[#F1F5F9]'
+                } ${errorCount > 0 ? 'rounded-r-none border-r-0' : ''}`}
+              >
+                {bugCopyState === 'copied' ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    <span className="hidden sm:inline">Kopyalandı</span>
+                  </>
+                ) : (
+                  <>
+                    <span aria-hidden="true">🐞</span>
+                    <span className="hidden lg:inline">
+                      {bugCopyState === 'failed' ? 'Kopyalanamadı' : 'Bug Raporu'}
+                    </span>
+                  </>
+                )}
+                {errorCount > 0 && bugCopyState !== 'copied' && (
+                  <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-rose-500 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white shadow-sm">
+                    {errorCount > 99 ? '99+' : errorCount}
+                  </span>
+                )}
+              </button>
+              {errorCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearErrorBadge}
+                  aria-label="Hata sayacını sıfırla"
+                  title="Hata rozeti sayacını sıfırla"
+                  className="flex h-[30px] items-center justify-center rounded-r-md border border-rose-500/40 bg-rose-500/10 px-1.5 text-rose-300 transition-colors hover:bg-rose-500/25 hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
             <button
               type="button"
               onClick={handleToggleSound}

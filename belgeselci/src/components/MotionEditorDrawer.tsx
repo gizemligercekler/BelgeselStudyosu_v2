@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { logAction } from '../utils/clientLogger';
 import {
   AlertCircle,
   Check,
@@ -922,6 +923,11 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     setLocalError(null);
     setLocalSuccess(null);
     setIsGeneratingAiHtml(true);
+    logAction('Animasyon', 'AI ile özel HTML animasyon kodu üretimi başlatıldı', {
+      projectSlug: projectSlug || undefined,
+      sceneNumber: scene.orderNumber,
+      sceneId: scene.id,
+    });
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
       const res = await generateCustomMotionHtmlWithAi(settings, {

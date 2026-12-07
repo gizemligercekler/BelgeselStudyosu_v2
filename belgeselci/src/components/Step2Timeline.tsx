@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { logAction } from '../utils/clientLogger';
 import {
   Play,
   Pause,
@@ -946,6 +947,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     if (isAutoFilling || scenes.length === 0) return;
     setIsAutoFilling(true);
     setAutoFillBanner(null);
+    logAction('Medya', `Otomatik doğal medya doldurma başlatıldı (${scenes.length} sahne)`, {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+    });
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
@@ -1110,6 +1115,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     if (isFillingMultiClips || isAutoFilling || scenes.length === 0) return;
     setIsFillingMultiClips(true);
     setAutoFillBanner(null);
+    logAction('Medya', `Kısa videolara 2. klip ekleme başlatıldı`, {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+    });
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
@@ -1203,6 +1212,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     setIsRenderingAllMotion(true);
     setMotionRenderProgress(null);
     setMotionBanner(null);
+    logAction('Animasyon', `Toplu animasyon render başlatıldı (${motionScenesStats.totalMotion} sahne)`, {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+    });
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
@@ -1396,6 +1409,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   ) => {
     setRenderingMotionSceneId(scene.id);
     setMotionBanner(null);
+    logAction('Animasyon', `Tekil animasyon render başlatıldı`, {
+      projectSlug: projectSlug || undefined,
+      sceneNumber: scene.orderNumber,
+      sceneId: scene.id,
+      template: updatedSpec.template,
+    });
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
@@ -1455,6 +1474,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     if (isSavingTimeline || scenes.length === 0) return;
     setIsSavingTimeline(true);
     setSaveTimelineBanner(null);
+    logAction('Proje', `timeline.json kaydediliyor (${scenes.length} sahne)`, {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+    });
 
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
@@ -1505,6 +1528,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     setIsSyncingAiBot(true);
     if (!silent) {
       setAiSyncBanner(null);
+      logAction('Proje', 'Proje disk medyaları ve timeline senkronize ediliyor', {
+        projectSlug: options?.slugOverride || projectSlug || undefined,
+        sceneCount: scenes.length,
+      });
     }
 
     try {
@@ -2100,6 +2127,17 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       });
     }
     setMediaCacheBust(Date.now());
+    logAction(
+      'Medya',
+      mode === 'append_clip'
+        ? `Sahneye ek video klip eklendi (${candidate.source})`
+        : `Sahne medyası güncellendi (${candidate.source})`,
+      {
+        projectSlug: projectSlug || undefined,
+        sceneNumber: scene.orderNumber,
+        sceneId: scene.id,
+      }
+    );
   };
 
   const handleRemoveSubClip = (sceneIdx: number, scene: TimelineScene, clipIdx: number) => {
@@ -2109,6 +2147,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       videoClips: nextClips,
       filename: nextClips[0]?.path || scene.filename,
       status: nextClips.length > 0 ? 'ready' : 'pending',
+    });
+    logAction('Medya', `Sahneden #${clipIdx + 1}. alt klip kaldırıldı`, {
+      projectSlug: projectSlug || undefined,
+      sceneNumber: scene.orderNumber,
+      sceneId: scene.id,
     });
   };
 

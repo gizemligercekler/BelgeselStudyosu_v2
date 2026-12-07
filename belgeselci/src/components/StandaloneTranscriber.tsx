@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { logAction } from '../utils/clientLogger';
 import {
   FileAudio,
   Upload,
@@ -510,6 +511,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setIsTranscribing(true);
     setErrorMessage(null);
     setRetryNotice(null);
+    logAction('Transkript', `Deepgram transkript başlatıldı: ${audioFile.name}`, {
+      model: settings.deepgramModel,
+    });
 
     try {
       const extracted = await transcribeAudioInChunks(audioFile, settings, {
@@ -556,6 +560,10 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setPlanRetryNotice(null);
     setScenePlan([]);
     setActiveRightTab('plan');
+    logAction('SahnePlanı', `Sahne planı üretimi başlatıldı (${segments.length} transkript segmenti)`, {
+      provider: settings.llmProvider,
+      maxSceneSec: planPrefs.maxSceneSec,
+    });
 
     try {
       const effectiveDur =
