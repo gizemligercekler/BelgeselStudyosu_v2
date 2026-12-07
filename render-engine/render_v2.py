@@ -1190,6 +1190,7 @@ def build_sfx_mux_command(
     is_concat_list: bool = True,
     aac_encoder: str | None = None,
     ai_audio_events: list[dict] | None = None,
+    real_sfx_events: list[dict] | None = None,
     intro_offset_sec: float = 0.0,
     doc_end_sec: float | None = None,
     outro_sec: float = 0.0,
@@ -1206,6 +1207,8 @@ def build_sfx_mux_command(
                 0.45s fade-in + 0.55s fade-out + volume + adelay) into `[ambient_bus]`.
       Stage 1B: Formats & mixes optional synthetic SFX (with volume + adelay, <=16 groups)
                 into `[sfx_bus]`.
+      Stage 1B2: Formats & mixes optional Real Cinematic SFX (`sfx-library/`) with atrim +
+                 afade in/out + volume + Intro-synced adelay (<=16 groups) into `[real_sfx_bus]`.
       Stage 1C: Stitches & crossfades optional multi-track background music (`acrossfade=d=3`)
                 and applies smooth ducking envelope (full Intro -> ducked Narration -> full Outro
                 -> tail fade-out) into `[music_bus]`.
@@ -1215,6 +1218,7 @@ def build_sfx_mux_command(
                 -> 48kHz Stereo 320k AAC.
     """
     ambient_list = list(ai_audio_events or [])
+    real_sfx_list = list(real_sfx_events or [])
     music_list = list(music_tracks or [])
     safe_intro_sec = max(0.0, float(intro_offset_sec or 0.0))
     safe_outro_sec = max(0.0, float(outro_sec or 0.0))
@@ -1321,6 +1325,32 @@ def build_sfx_mux_command(
         sfx_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
+    # Stage 1B2: Real Cinematic SFX (sfx-library/) with atrim + smooth fades + clamped volume + Intro-synced adelay -> [real_sfx_bus]
+    real_sfx_labels: list[str] = []
+    for idx, ev in enumerate(real_sfx_list):
+        cmd.extend(["-i", str(ev["path"])])
+        raw_start = max(0.0, float(ev.get("startSec") or 0.0))
+        delay_ms = max(0, int(round((raw_start + safe_intro_sec) * 1000.0)))
+        max_dur = max(0.3, float(ev.get("durationSec") or 5.0))
+        probed_dur = float(ev.get("probedDurationSec") or 0.0)
+        eff_dur = min(max_dur, probed_dur) if probed_dur > 0.2 else max_dur
+        fade_in = max(0.02, min(float(ev.get("fadeInSec") or 0.4), eff_dur * 0.4))
+        fade_out = max(0.05, min(float(ev.get("fadeOutSec") or 0.8), eff_dur * 0.45))
+        fade_out_st = max(0.0, eff_dur - fade_out)
+        eff_db = max(-30.0, min(-4.0, float(ev.get("effectiveDb", -14.0))))
+        lbl = f"rsfx{idx}"
+        filter_parts.append(
+            f"[{next_in_idx}:a]"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"atrim=0:{max_dur:.4f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={fade_in:.3f},"
+            f"afade=t=out:st={fade_out_st:.4f}:d={fade_out:.3f},"
+            f"volume={eff_db:.2f}dB,"
+            f"adelay={delay_ms}|{delay_ms},asetpts=PTS-STARTPTS[{lbl}]"
+        )
+        real_sfx_labels.append(f"[{lbl}]")
+        next_in_idx += 1
+
     # Stage 1C: Multi-track background music crossfade loop + auto ducking envelope -> [music_bus]
     has_music_bus = False
     if music_list:
@@ -1397,6 +1427,9 @@ def build_sfx_mux_command(
     if sfx_labels:
         _fold_audio_bus(sfx_labels, "sfx_bus", "sfx", filter_parts)
         stage2_inputs.append("[sfx_bus]")
+    if real_sfx_labels:
+        _fold_audio_bus(real_sfx_labels, "real_sfx_bus", "rsfx", filter_parts)
+        stage2_inputs.append("[real_sfx_bus]")
     if has_music_bus:
         stage2_inputs.append("[music_bus]")
 
@@ -1471,6 +1504,7 @@ def main() -> None:
     script_dir = Path(__file__).resolve().parent
     repo_root_dir = script_dir.parent
     repo_sfx_dir = repo_root_dir / "assets" / "sfx"
+    repo_sfx_library_dir = repo_root_dir / "sfx-library"
     repo_brand_dir = repo_root_dir / "brand-assets"
     repo_brand_music_dir = repo_brand_dir / "music"
     repo_brand_cache_dir = repo_brand_dir / "cache"
@@ -1570,6 +1604,91 @@ def main() -> None:
             "path": sfx_path,
             "label": str(ev.get("label") or sfx_path.name),
         })
+
+    # Paket 3D: Resolve Real Cinematic SFX events (sfx-library/ — real disk files only, never synthesized)
+    real_sfx_cfg = data.get("realSfxConfig") if isinstance(data.get("realSfxConfig"), dict) else {}
+    real_sfx_enabled = bool(real_sfx_cfg.get("enabled", False))
+    try:
+        real_sfx_master_db = float(real_sfx_cfg.get("masterDb", -14.0))
+    except (TypeError, ValueError):
+        real_sfx_master_db = -14.0
+    real_sfx_master_db = max(-24.0, min(-6.0, real_sfx_master_db))
+    real_sfx_master_offset = real_sfx_master_db - (-14.0)
+    valid_real_sfx_events: list[dict] = []
+
+    if real_sfx_enabled:
+        raw_real_events = real_sfx_cfg.get("events") if isinstance(real_sfx_cfg.get("events"), list) else []
+        for idx_r, ev in enumerate(raw_real_events):
+            if not isinstance(ev, dict):
+                continue
+            raw_fp = str(ev.get("filePath") or "").strip()
+            if not raw_fp:
+                print(
+                    f"[UYARI] Gercek SFX #{idx_r + 1} dosya yolu bos -> atlandi.",
+                    flush=True,
+                )
+                continue
+            cat_id = str(ev.get("categoryId") or "").strip()
+            search_dirs = [repo_sfx_library_dir, repo_root_dir]
+            if cat_id:
+                search_dirs.insert(0, repo_sfx_library_dir / cat_id)
+            rsfx_path = resolve_asset_path(raw_fp, base_dir, search_dirs)
+            if not rsfx_path.is_file() or rsfx_path.stat().st_size <= 0:
+                print(
+                    f"[UYARI] Gercek SFX dosyasi bulunamadi (#{idx_r + 1}, {cat_id or 'genel'}): "
+                    f"{raw_fp} -> sessizce atlandi.",
+                    flush=True,
+                )
+                continue
+            if not probe_has_audio_stream(ffprobe_bin, rsfx_path):
+                print(
+                    f"[UYARI] Gercek SFX dosyasi gecerli ses akisi icermiyor (#{idx_r + 1}): "
+                    f"{rsfx_path.name} -> atlandi.",
+                    flush=True,
+                )
+                continue
+
+            probed_dur = probe_media_duration(ffprobe_bin, rsfx_path)
+            try:
+                ev_start = max(0.0, float(ev.get("startSec", 0.0)))
+            except (TypeError, ValueError):
+                ev_start = 0.0
+            try:
+                ev_dur = max(0.3, float(ev.get("durationSec", 5.0)))
+            except (TypeError, ValueError):
+                ev_dur = 5.0
+            try:
+                ev_fade_in = max(0.02, float(ev.get("fadeInSec", 0.4)))
+            except (TypeError, ValueError):
+                ev_fade_in = 0.4
+            try:
+                ev_fade_out = max(0.05, float(ev.get("fadeOutSec", 0.8)))
+            except (TypeError, ValueError):
+                ev_fade_out = 0.8
+
+            raw_ev_db = ev.get("volumeDb")
+            if raw_ev_db is not None:
+                try:
+                    ev_base_db = float(raw_ev_db)
+                    effective_db = ev_base_db + real_sfx_master_offset
+                except (TypeError, ValueError):
+                    effective_db = real_sfx_master_db
+            else:
+                effective_db = real_sfx_master_db
+            effective_db = max(-30.0, min(-4.0, effective_db))
+
+            valid_real_sfx_events.append({
+                "sceneIndex": ev.get("sceneIndex", idx_r),
+                "categoryId": cat_id,
+                "path": rsfx_path,
+                "startSec": ev_start,
+                "durationSec": ev_dur,
+                "probedDurationSec": probed_dur,
+                "fadeInSec": ev_fade_in,
+                "fadeOutSec": ev_fade_out,
+                "effectiveDb": effective_db,
+                "reasonTr": str(ev.get("reasonTr") or cat_id),
+            })
 
     # Resolve optional brand packaging (Intro / Outro clips + Background Music auto-ducking)
     brand_cfg = data.get("brandPackaging") if isinstance(data.get("brandPackaging"), dict) else {}
@@ -1753,14 +1872,18 @@ def main() -> None:
             flush=True,
         )
     if audio_name:
+        total_sfx_display = len(valid_sfx_events) + len(valid_real_sfx_events)
         audio_mode = (
-            f"SFX Miks ({len(valid_sfx_events)} efekt | 48kHz 320k AAC, -16 LUFS koruma)"
-            if valid_sfx_events
+            f"SFX Miks ({total_sfx_display} efekt | 48kHz 320k AAC, -16 LUFS koruma)"
+            if total_sfx_display > 0
             else "Dokunulmadan -c:a copy"
         )
         print(f"Ses Dosyasi  : {audio_name} ({fmt_time(total_dur)}) [{audio_mode}]", flush=True)
-    elif valid_sfx_events:
-        print(f"Ses Dosyasi  : Yok (Yalnizca {len(valid_sfx_events)} SFX efekti mikslenecek)", flush=True)
+    elif valid_sfx_events or valid_real_sfx_events:
+        print(
+            f"Ses Dosyasi  : Yok (Yalnizca {len(valid_sfx_events) + len(valid_real_sfx_events)} SFX efekti mikslenecek)",
+            flush=True,
+        )
     else:
         print(f"Ses Dosyasi  : Yok (Sessiz 16:9 1080p goruntu | {fmt_time(total_dur)})", flush=True)
     print(
@@ -1785,6 +1908,12 @@ def main() -> None:
         print(
             f"Fon Muzigi   : {len(valid_music_tracks)} parca | Intro/Outro {music_intro_full_db:.1f} dB -> "
             f"Anlatim {music_duck_db:.0f} dB -> Fade-Out {music_outro_fade_out_sec:.1f}s",
+            flush=True,
+        )
+    if valid_real_sfx_events:
+        intro_sync_note = f" | Intro +{actual_intro_sec:.1f}s senkron" if actual_intro_sec > 0.0 else ""
+        print(
+            f"Gercek SFX   : {len(valid_real_sfx_events)} efekt | Seviye {real_sfx_master_db:.1f} dB{intro_sync_note}",
             flush=True,
         )
     print("=" * 72, flush=True)
@@ -2197,6 +2326,7 @@ def main() -> None:
 
         needs_audio_mix = bool(
             valid_sfx_events
+            or valid_real_sfx_events
             or valid_ai_audio_events
             or valid_music_tracks
             or actual_intro_sec > 0.0
@@ -2223,8 +2353,10 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(valid_music_tracks)} fon muzigi (duck {music_duck_db:.0f} dB)")
             if valid_ai_audio_events:
                 mix_desc_parts.append(f"{len(valid_ai_audio_events)} AI ortam sesi")
+            if valid_real_sfx_events:
+                mix_desc_parts.append(f"{len(valid_real_sfx_events)} gercek SFX ({real_sfx_master_db:.0f} dB)")
             if valid_sfx_events:
-                mix_desc_parts.append(f"{len(valid_sfx_events)} SFX")
+                mix_desc_parts.append(f"{len(valid_sfx_events)} sentetik SFX")
             print(
                 f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {' + '.join(mix_desc_parts)} "
                 f"2 asamali filter_complex_script ile anlatici sesine karistiriliyor (48kHz Stereo 320k AAC)...",
@@ -2237,6 +2369,7 @@ def main() -> None:
                 audio_path=audio_path,
                 sfx_events=valid_sfx_events,
                 ai_audio_events=valid_ai_audio_events,
+                real_sfx_events=valid_real_sfx_events,
                 total_video_sec=final_total_sec,
                 final_output=final_output,
                 filter_script_path=filter_script_path,

@@ -10,6 +10,8 @@ import {
   SceneMediaType,
   SceneMotionSpec,
   SceneVideoClip,
+  SfxLibraryFileItem,
+  SfxLibraryStatusResponse,
   StockMediaCandidate,
   StockMediaKind,
   StockMediaSource,
@@ -276,6 +278,7 @@ const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
   /\/aistudiobot-status(?:$|\?)/,
   /\/autopilot-progress(?:$|\?)/,
   /\/api\/sfx\/list(?:$|\?)/,
+  /\/api\/sfx-library\/status(?:$|\?)/,
   /\/api\/local-library\/status(?:$|\?)/,
   /\/load-timeline(?:$|\?)/,
 ];
@@ -3284,6 +3287,67 @@ export async function renderBrandClips(payload: {
       body: JSON.stringify(payload),
     },
     'Marka Intro/Outro klip hazırlama'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+// ---------------------------------------------------------------------------
+// Paket 3D: Real Local Cinematic SFX Library (sfx-library/ — 16 categories)
+// ---------------------------------------------------------------------------
+export interface SfxLibraryUploadResponse {
+  ok: boolean;
+  categoryId: string;
+  file: SfxLibraryFileItem;
+}
+
+export async function fetchSfxLibraryStatus(): Promise<SfxLibraryStatusResponse> {
+  const result = await runSingleFetch<SfxLibraryStatusResponse>(
+    '/api/sfx-library/status',
+    { method: 'GET' },
+    'Gerçek SFX kütüphanesi durumu',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function uploadRealSfxFile(
+  categoryId: string,
+  file: File
+): Promise<SfxLibraryUploadResponse> {
+  const result = await runSingleFetch<SfxLibraryUploadResponse>(
+    '/api/sfx-library/upload',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'x-sfx-category': categoryId,
+        'x-sfx-filename': encodeURIComponent(file.name || `${categoryId}.mp3`),
+      },
+      body: file,
+    },
+    'Gerçek SFX yükleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function deleteRealSfxFile(
+  categoryId: string,
+  filename: string
+): Promise<{ ok: boolean; categoryId: string; deleted: string }> {
+  const result = await runSingleFetch<{ ok: boolean; categoryId: string; deleted: string }>(
+    `/api/sfx-library/${encodeURIComponent(categoryId)}/${encodeURIComponent(filename)}`,
+    { method: 'DELETE' },
+    'Gerçek SFX silme'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);

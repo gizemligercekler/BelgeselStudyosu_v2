@@ -44,7 +44,9 @@ import {
   DEFAULT_BRAND_PACKAGING,
   DialogueSubtitleEntry,
   KineticSubtitleMode,
+  RealSfxConfig,
   SfxEvent,
+  SfxLibraryStatusResponse,
   StudioFlowSettings,
   SubtitleSourceMode,
   SubtitleStyleConfig,
@@ -73,12 +75,14 @@ import {
   sortChaptersByStartSec,
 } from '../utils/timelineMath';
 import { DEFAULT_SFX_CATALOG } from '../utils/sfxPlanner';
+import { matchRealSfxForScenes, summarizeRealSfxEvents } from '../utils/sfxMatcher';
 import {
   deleteBrandMusic,
   fetchAvailableSfxList,
   fetchBrandStatus,
   fetchFinalRenderStatus,
   fetchLatestRenderScript,
+  fetchSfxLibraryStatus,
   FinalRenderJobStatus,
   openProjectOutputFolder,
   renderBrandClips,
@@ -94,6 +98,7 @@ import {
   ChapterTitleStyleEditor,
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
+import { SfxLibraryModal } from './SfxLibraryModal';
 import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
 interface Step3ExportProps {
@@ -131,6 +136,8 @@ interface Step3ExportProps {
   onChangeSfxVolumeDb: (volumeDb: number) => void;
   onToggleEnableAiVideoAudio?: (enabled: boolean) => void;
   onChangeAiVideoAudioVolumeDb?: (volumeDb: number) => void;
+  onToggleEnableRealSfx?: (enabled: boolean) => void;
+  onChangeRealSfxMasterDb?: (volumeDb: number) => void;
   onUploadCustomSelectiveSrt: (file: File) => void;
   onBackToTimeline: () => void;
 }
@@ -172,6 +179,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onChangeSfxVolumeDb,
   onToggleEnableAiVideoAudio,
   onChangeAiVideoAudioVolumeDb,
+  onToggleEnableRealSfx,
+  onChangeRealSfxMasterDb,
   onUploadCustomSelectiveSrt,
   onBackToTimeline,
 }) => {
@@ -222,6 +231,100 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [isUploadingBrandMusic, setIsUploadingBrandMusic] = useState(false);
   const [brandActionError, setBrandActionError] = useState<string | null>(null);
   const [playingBrandMusicName, setPlayingBrandMusicName] = useState<string | null>(null);
+
+  // Paket 3D: Real Local Cinematic SFX Library (sfx-library/)
+  const [sfxLibraryStatus, setSfxLibraryStatus] = useState<SfxLibraryStatusResponse | null>(null);
+  const [sfxLibraryModalOpen, setSfxLibraryModalOpen] = useState(false);
+  const [showRealSfxPreviewList, setShowRealSfxPreviewList] = useState(false);
+  const [isRefreshingRealSfx, setIsRefreshingRealSfx] = useState(false);
+  const [localRealSfxEnabled, setLocalRealSfxEnabled] = useState<boolean>(
+    studioFlow?.enableRealSfx !== false
+  );
+  const [localRealSfxMasterDb, setLocalRealSfxMasterDb] = useState<number>(
+    typeof studioFlow?.realSfxMasterDb === 'number' ? studioFlow.realSfxMasterDb : -14
+  );
+  const [playingRealSfxKey, setPlayingRealSfxKey] = useState<string | null>(null);
+  const realSfxAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const realSfxEnabled =
+    typeof studioFlow?.enableRealSfx === 'boolean'
+      ? studioFlow.enableRealSfx
+      : localRealSfxEnabled;
+  const realSfxMasterDb =
+    typeof studioFlow?.realSfxMasterDb === 'number' &&
+    Number.isFinite(studioFlow.realSfxMasterDb)
+      ? studioFlow.realSfxMasterDb
+      : localRealSfxMasterDb;
+
+  const handleToggleRealSfx = (next: boolean) => {
+    setLocalRealSfxEnabled(next);
+    onToggleEnableRealSfx?.(next);
+  };
+
+  const handleChangeRealSfxDb = (nextDb: number) => {
+    const clamped = Math.max(-24, Math.min(-6, Math.round(nextDb)));
+    setLocalRealSfxMasterDb(clamped);
+    onChangeRealSfxMasterDb?.(clamped);
+  };
+
+  const matchedRealSfxEvents = useMemo(
+    () => matchRealSfxForScenes(scenes, sfxLibraryStatus?.categories || []),
+    [scenes, sfxLibraryStatus]
+  );
+
+  const realSfxSummary = useMemo(
+    () => summarizeRealSfxEvents(matchedRealSfxEvents, sfxLibraryStatus?.categories),
+    [matchedRealSfxEvents, sfxLibraryStatus]
+  );
+
+  const activeRealSfxConfig: RealSfxConfig | undefined = useMemo(() => {
+    if (!realSfxEnabled || matchedRealSfxEvents.length === 0) return undefined;
+    return {
+      enabled: true,
+      masterDb: realSfxMasterDb,
+      events: matchedRealSfxEvents,
+    };
+  }, [realSfxEnabled, realSfxMasterDb, matchedRealSfxEvents]);
+
+  const realSfxReadyCats = sfxLibraryStatus?.readyCategories ?? 0;
+  const realSfxTotalCats = sfxLibraryStatus?.totalCategories ?? 16;
+
+  const handleRefreshAndAutoPlaceRealSfx = async () => {
+    setIsRefreshingRealSfx(true);
+    try {
+      const latest = await fetchSfxLibraryStatus();
+      setSfxLibraryStatus(latest);
+      if (latest.readyCategories > 0) {
+        handleToggleRealSfx(true);
+        setShowRealSfxPreviewList(true);
+      } else {
+        setSfxLibraryModalOpen(true);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setIsRefreshingRealSfx(false);
+    }
+  };
+
+  const handlePreviewRealSfxEvent = (key: string, categoryId: string, fileName?: string) => {
+    if (realSfxAudioRef.current) {
+      realSfxAudioRef.current.pause();
+      realSfxAudioRef.current = null;
+    }
+    if (playingRealSfxKey === key || !fileName) {
+      setPlayingRealSfxKey(null);
+      return;
+    }
+    const audio = new Audio(
+      `/api/sfx-library/file/${encodeURIComponent(categoryId)}/${encodeURIComponent(fileName)}`
+    );
+    audio.onended = () => setPlayingRealSfxKey((p) => (p === key ? null : p));
+    audio.onerror = () => setPlayingRealSfxKey((p) => (p === key ? null : p));
+    realSfxAudioRef.current = audio;
+    setPlayingRealSfxKey(key);
+    void audio.play().catch(() => setPlayingRealSfxKey(null));
+  };
 
   const sfxEnabled = studioFlow?.enableSfx === true;
   const defaultSfxDb =
@@ -296,6 +399,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     void fetchAvailableSfxList().then((files) => {
       if (active) setAvailableSfxFiles(files);
     });
+    void fetchSfxLibraryStatus()
+      .then((status) => {
+        if (active) setSfxLibraryStatus(status);
+      })
+      .catch(() => undefined);
     void fetchLatestRenderScript().then((script) => {
       if (active && script) setServerRenderPy(script);
     });
@@ -338,6 +446,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       if (brandMusicAudioRef.current) {
         brandMusicAudioRef.current.pause();
         brandMusicAudioRef.current = null;
+      }
+      if (realSfxAudioRef.current) {
+        realSfxAudioRef.current.pause();
+        realSfxAudioRef.current = null;
       }
     };
   }, [projectSlug]);
@@ -612,7 +724,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           sfxTrack,
           studioFlow,
           effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
-          effectiveKineticSubtitles
+          effectiveKineticSubtitles,
+          undefined,
+          activeRealSfxConfig
         ),
         null,
         2
@@ -631,6 +745,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       studioFlow,
       effectiveKineticSubtitles,
       kineticSubtitleMode,
+      activeRealSfxConfig,
     ]
   );
 
@@ -726,7 +841,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         studioFlow,
         serverRenderPy,
         effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
-        effectiveKineticSubtitles ? kineticAssStr : ''
+        effectiveKineticSubtitles ? kineticAssStr : '',
+        undefined,
+        activeRealSfxConfig
       );
       setDownloadedOnce(true);
     } finally {
@@ -936,6 +1053,26 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         };
       }
 
+      // Paket 3D: Refresh & auto-match Real Cinematic SFX if enabled
+      let effectiveRealSfxConfig: RealSfxConfig | undefined;
+      if (realSfxEnabled) {
+        let latestSfxStatus = sfxLibraryStatus;
+        if (!latestSfxStatus) {
+          latestSfxStatus = await fetchSfxLibraryStatus().catch(() => null);
+          if (latestSfxStatus) setSfxLibraryStatus(latestSfxStatus);
+        }
+        if (latestSfxStatus && latestSfxStatus.readyCategories > 0) {
+          const freshEvents = matchRealSfxForScenes(scenes, latestSfxStatus.categories);
+          if (freshEvents.length > 0) {
+            effectiveRealSfxConfig = {
+              enabled: true,
+              masterDb: realSfxMasterDb,
+              events: freshEvents,
+            };
+          }
+        }
+      }
+
       setFinalRenderPrepStep('timeline.json kaydediliyor ve render_v2.py başlatılıyor...');
       const timelinePayload = buildTimelineJson(
         resolvedAudioFileForTimeline,
@@ -952,13 +1089,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           ? {
               ...studioFlow,
               enableSfx: renderIncludeSfx && sfxEnabled,
+              enableRealSfx: realSfxEnabled,
+              realSfxMasterDb,
               enableAiVideoAudio: aiVideoAudioEnabled,
               aiVideoAudioVolumeDb,
             }
           : undefined,
         effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
         effectiveKineticSubtitles,
-        effectiveBrandPackaging
+        effectiveBrandPackaging,
+        effectiveRealSfxConfig
       );
 
       const startedRes = await startFinalProjectRender(slug, {
@@ -1169,7 +1309,42 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               </span>
             </button>
 
-            {/* SFX Include / Exclude */}
+            {/* Paket 3D: Real Cinematic SFX Quick Toggle & Library Button */}
+            <button
+              type="button"
+              disabled={isLocalRenderRunning}
+              onClick={() => handleToggleRealSfx(!realSfxEnabled)}
+              className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                realSfxEnabled && matchedRealSfxEvents.length > 0
+                  ? 'border-amber-400/55 bg-amber-500/15 text-amber-100'
+                  : realSfxEnabled
+                    ? 'border-amber-400/30 bg-[#0B0F17] text-amber-200/80 hover:text-amber-100'
+                    : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              <span>
+                {realSfxEnabled
+                  ? matchedRealSfxEvents.length > 0
+                    ? `🔊 Gerçek SFX Açık (${realSfxMasterDb} dB · ${matchedRealSfxEvents.length} sahne)`
+                    : '🔊 Gerçek SFX Açık (Kütüphane Boş)'
+                  : '🔊 Gerçek SFX Kapalı'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isLocalRenderRunning}
+              onClick={() => setSfxLibraryModalOpen(true)}
+              className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#FDE68A]"
+            >
+              <FolderOpen className="h-3.5 w-3.5 text-[#D99B26]" />
+              <span>
+                SFX Kütüphanesi ({realSfxReadyCats}/{realSfxTotalCats} hazır)
+              </span>
+            </button>
+
+            {/* Legacy Synthetic SFX Include / Exclude */}
             <button
               type="button"
               disabled={isLocalRenderRunning}
@@ -1181,7 +1356,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
                 renderIncludeSfx && sfxEnabled && sfxTrack.length > 0
                   ? 'border-sky-400/50 bg-sky-500/15 text-sky-100'
-                  : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                  : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B] hover:text-[#CBD5E1]'
               }`}
             >
               <Volume2 className="h-3.5 w-3.5" />
@@ -2588,6 +2763,223 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           )}
         </div>
 
+        {/* Paket 3D: Real Cinematic SFX Library Card (sfx-library/) */}
+        <div className="mt-4 space-y-3 rounded-md border border-amber-500/30 bg-amber-950/10 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Volume2
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  realSfxEnabled && matchedRealSfxEvents.length > 0
+                    ? 'text-[#D99B26]'
+                    : 'text-[#64748B]'
+                }`}
+              />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-semibold text-[#F1F5F9]">
+                    🔊 Gerçek Sinematik SFX (16 Kategori · Sıfır Yapay Ses)
+                  </p>
+                  <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-200">
+                    {realSfxReadyCats}/{realSfxTotalCats} hazır
+                  </span>
+                  {brandConfig.introEnabled && (
+                    <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-200">
+                      Intro +{brandConfig.introSec}s senkron
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  Yalnızca <span className="font-mono text-[#CBD5E1]">sfx-library/</span> klasöründeki
+                  gerçek <span className="font-mono text-[#CBD5E1]">.mp3/.wav</span> dosyalarını kullanır;
+                  anlatım, <span className="font-mono text-[#CBD5E1]">CinemaActors</span> (akbaba, ateş,
+                  kervan) ve <span className="font-mono text-[#CBD5E1]">guideEnabled</span> profesör yürüyüşüne
+                  göre sahnelerin en fazla %45&apos;ine zarifçe yerleştirir.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSfxLibraryModalOpen(true)}
+                className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                <span>
+                  📂 SFX Kütüphanesi ({realSfxReadyCats}/{realSfxTotalCats} hazır)
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isRefreshingRealSfx}
+                onClick={() => void handleRefreshAndAutoPlaceRealSfx()}
+                className="flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                {isRefreshingRealSfx ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                )}
+                <span>✨ Sahnelere Otomatik Yerleştir</span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={realSfxEnabled}
+                onClick={() => handleToggleRealSfx(!realSfxEnabled)}
+                className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  realSfxEnabled
+                    ? 'border-amber-400/60 bg-amber-500/20 text-[#FDE68A]'
+                    : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+                }`}
+              >
+                {realSfxEnabled ? 'Gerçek SFX Açık' : 'Gerçek SFX Kapalı'}
+              </button>
+            </div>
+          </div>
+
+          {realSfxEnabled && (
+            <div className="space-y-3 border-t border-white/[0.06] pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-[11px] text-[#94A3B8]">SFX Seviyesi:</span>
+                  <div className="inline-flex items-center gap-1">
+                    {([-10, -14, -18] as const).map((presetDb) => (
+                      <button
+                        key={presetDb}
+                        type="button"
+                        onClick={() => handleChangeRealSfxDb(presetDb)}
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                          realSfxMasterDb === presetDb
+                            ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
+                            : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                        }`}
+                      >
+                        {presetDb} dB
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="range"
+                    min={-24}
+                    max={-6}
+                    step={1}
+                    value={realSfxMasterDb}
+                    onChange={(e) => handleChangeRealSfxDb(Number(e.target.value))}
+                    className="studio-slider w-28 accent-amber-400"
+                  />
+                  <span className="w-12 font-mono text-xs tabular-nums text-[#FDE68A]">
+                    {realSfxMasterDb} dB
+                  </span>
+                </div>
+
+                {matchedRealSfxEvents.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowRealSfxPreviewList((v) => !v)}
+                    className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] hover:border-amber-400/50 hover:text-[#FDE68A]"
+                  >
+                    <span>Yerleştirilen Sahneler ({matchedRealSfxEvents.length})</span>
+                    {showRealSfxPreviewList ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {/* Auto-placement summary banner */}
+              <div className="rounded-md border border-white/[0.07] bg-[#0B0F17]/80 px-3 py-2 text-xs">
+                {realSfxReadyCats === 0 ? (
+                  <p className="text-[#94A3B8]">
+                    Henüz gerçek SFX dosyası yüklenmedi.{' '}
+                    <button
+                      type="button"
+                      onClick={() => setSfxLibraryModalOpen(true)}
+                      className="font-semibold text-[#FDE68A] underline underline-offset-2 hover:text-amber-200"
+                    >
+                      SFX Kütüphanesi
+                    </button>{' '}
+                    penceresinden istediğiniz kategorilere (akbaba, ateş, ayak sesi, rüzgar vb.) gerçek{' '}
+                    <span className="font-mono text-[#CBD5E1]">.mp3/.wav</span> ekleyin; boş kategoriler sessizce atlanır.
+                  </p>
+                ) : matchedRealSfxEvents.length > 0 ? (
+                  <p className="text-emerald-200">
+                    ✨ <span className="font-medium">{realSfxSummary.summaryTextTr}</span>
+                    {scenes.length > 0 && (
+                      <span className="ml-2 font-mono text-[11px] text-[#94A3B8]">
+                        (%{Math.round((matchedRealSfxEvents.length / scenes.length) * 100)} yoğunluk)
+                      </span>
+                    )}
+                  </p>
+                ) : (
+                  <p className="text-[#94A3B8]">
+                    Kütüphanede {realSfxReadyCats} kategori hazır ancak mevcut sahne içerikleriyle eşleşen kategori bulunmadı.
+                  </p>
+                )}
+              </div>
+
+              {showRealSfxPreviewList && matchedRealSfxEvents.length > 0 && (
+                <div className="max-h-64 space-y-1.5 overflow-y-auto rounded-md border border-white/[0.08] bg-[#131924]/70 p-2.5">
+                  {matchedRealSfxEvents.map((ev, idx) => {
+                    const key = `${ev.sceneIndex}-${ev.categoryId}-${idx}`;
+                    const isPlaying = playingRealSfxKey === key;
+                    return (
+                      <div
+                        key={key}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-white/[0.07] bg-[#0B0F17] px-2.5 py-1.5 text-xs"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handlePreviewRealSfxEvent(key, ev.categoryId, ev.fileName)
+                            }
+                            title={isPlaying ? 'Durdur' : 'Gerçek SFX dosyasını dinle'}
+                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded border transition-colors ${
+                              isPlaying
+                                ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                                : 'border-white/[0.1] bg-[#131924] text-[#CBD5E1] hover:border-amber-400/50 hover:text-amber-200'
+                            }`}
+                          >
+                            {isPlaying ? (
+                              <Square className="h-2.5 w-2.5 fill-current" />
+                            ) : (
+                              <Play className="h-2.5 w-2.5 fill-current" />
+                            )}
+                          </button>
+                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#D99B26]">
+                            S{ev.orderNumber ?? ev.sceneIndex + 1} · {formatMMSS(ev.startSec)}
+                          </span>
+                          <span className="shrink-0 rounded border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                            {ev.categoryLabelTr || ev.categoryId}
+                          </span>
+                          <span
+                            className="truncate text-[11px] text-[#94A3B8]"
+                            title={ev.reasonTr}
+                          >
+                            {ev.reasonTr}
+                          </span>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[#CBD5E1]">
+                          <span className="max-w-[160px] truncate" title={ev.fileName || ev.filePath}>
+                            {ev.fileName || ev.filePath}
+                          </span>
+                          <span className="text-[#94A3B8]">{ev.durationSec.toFixed(1)}s</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Sound Effects (SFX) Layer Card */}
         <div className="mt-4 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3005,6 +3397,13 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           {activeContent}
         </pre>
       </section>
+
+      <SfxLibraryModal
+        open={sfxLibraryModalOpen}
+        status={sfxLibraryStatus}
+        onClose={() => setSfxLibraryModalOpen(false)}
+        onStatusChange={(next) => setSfxLibraryStatus(next)}
+      />
     </div>
   );
 };

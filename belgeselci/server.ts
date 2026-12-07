@@ -75,6 +75,8 @@ const AI_STUDIO_BOT_SCRIPT = path.resolve(AI_STUDIO_BOT_DIR, 'bot.py');
 const CHROME_CDP_URL = 'http://127.0.0.1:9222/json/version';
 const CHROME_BOT_PROFILE_DIR = path.join(os.homedir(), 'ChromeAIBotProfile');
 const SFX_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets', 'sfx');
+const SFX_LIBRARY_DIR = path.resolve(WORKSPACE_ROOT, 'sfx-library');
+const SFX_LIBRARY_CATALOG_FILE = path.resolve(SFX_LIBRARY_DIR, 'catalog.json');
 const BRAND_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'brand-assets');
 const BRAND_MUSIC_DIR = path.resolve(BRAND_ASSETS_DIR, 'music');
 const BRAND_CACHE_DIR = path.resolve(BRAND_ASSETS_DIR, 'cache');
@@ -9704,6 +9706,7 @@ async function startServer() {
     if (reqPath === '/api/local-library/status') return true;
     if (reqPath.startsWith('/api/local-library/file/')) return true;
     if (reqPath === '/api/sfx/list' || reqPath.startsWith('/api/sfx/file/')) return true;
+    if (reqPath === '/api/sfx-library/status' || reqPath.startsWith('/api/sfx-library/file/')) return true;
     if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
     if (/^\/api\/projects\/[^/]+\/(render-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
     if (method === 'GET' && /^\/api\/projects\/[^/]+\/custom-motion-html\//.test(reqPath)) return true;
@@ -20012,6 +20015,45 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           timelineToSave.brandPackaging = bp;
         }
 
+        if (
+          timelineToSave.realSfxConfig &&
+          typeof timelineToSave.realSfxConfig === 'object' &&
+          !Array.isArray(timelineToSave.realSfxConfig)
+        ) {
+          const rsc = { ...(timelineToSave.realSfxConfig as Record<string, unknown>) };
+          if (Array.isArray(rsc.events)) {
+            rsc.events = rsc.events
+              .map((ev) => {
+                if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
+                const evObj = { ...(ev as Record<string, unknown>) };
+                const rawPath = String(evObj.filePath || '').trim();
+                if (!rawPath) return null;
+                if (path.isAbsolute(rawPath) && fs.existsSync(rawPath)) {
+                  return evObj;
+                }
+                const relFromLib = resolveSafePathWithin(SFX_LIBRARY_DIR, rawPath);
+                if (relFromLib && fs.existsSync(relFromLib)) {
+                  evObj.filePath = relFromLib;
+                  return evObj;
+                }
+                const catId = String(evObj.categoryId || '').trim();
+                if (catId) {
+                  const catFile = resolveSafePathWithin(
+                    SFX_LIBRARY_DIR,
+                    path.join(catId, path.basename(rawPath))
+                  );
+                  if (catFile && fs.existsSync(catFile)) {
+                    evObj.filePath = catFile;
+                    return evObj;
+                  }
+                }
+                return evObj;
+              })
+              .filter(Boolean);
+          }
+          timelineToSave.realSfxConfig = rsc;
+        }
+
         await fsp.writeFile(timelinePath, JSON.stringify(timelineToSave, null, 2), 'utf-8');
       } else {
         let existingTimeline: Record<string, unknown>;
@@ -21659,6 +21701,347 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Marka Intro/Outro klipleri üretilemedi.';
       studioLogger.error('POST /api/brand/render-clips', msg, err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Paket 3D: Real Local Cinematic SFX Library (sfx-library/ — 16 categories)
+  // -------------------------------------------------------------------------
+  const ALLOWED_REAL_SFX_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a']);
+  const REAL_SFX_MIME_BY_EXT: Record<string, string> = {
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.ogg': 'audio/ogg',
+    '.m4a': 'audio/mp4',
+  };
+  const realSfxDurationCache = new Map<string, number>();
+
+  interface RawSfxCatalogCategory {
+    id: string;
+    labelTr: string;
+    descriptionTr: string;
+    keywordsTr: string[];
+    keywordsEn: string[];
+    actorTriggers: string[];
+    defaultDb: number;
+    maxDurationSec: number;
+    fadeInSec: number;
+    fadeOutSec: number;
+  }
+
+  async function readSfxLibraryCatalog(): Promise<RawSfxCatalogCategory[]> {
+    try {
+      const raw = await fsp.readFile(SFX_LIBRARY_CATALOG_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as { categories?: unknown };
+      if (Array.isArray(parsed?.categories)) {
+        return parsed.categories.filter(
+          (c): c is RawSfxCatalogCategory =>
+            Boolean(c && typeof c === 'object' && typeof (c as { id?: unknown }).id === 'string')
+        );
+      }
+    } catch {
+      // catalog.json missing or unreadable
+    }
+    return [];
+  }
+
+  async function scanSfxLibraryStatus() {
+    const catalog = await readSfxLibraryCatalog();
+    const validIds = new Set(catalog.map((c) => c.id));
+    let readyCategories = 0;
+    let totalFiles = 0;
+
+    const categories = await Promise.all(
+      catalog.map(async (cat) => {
+        const catDir = resolveSafePathWithin(SFX_LIBRARY_DIR, cat.id);
+        const files: Array<{
+          name: string;
+          path: string;
+          durationSec: number;
+          sizeBytes: number;
+          url: string;
+        }> = [];
+
+        if (catDir) {
+          let entries: string[] = [];
+          try {
+            entries = await fsp.readdir(catDir);
+          } catch {
+            entries = [];
+          }
+          for (const name of entries.sort((a, b) => a.localeCompare(b))) {
+            if (name.startsWith('.')) continue;
+            const ext = path.extname(name).toLowerCase();
+            if (!ALLOWED_REAL_SFX_EXTS.has(ext)) continue;
+            const absPath = resolveSafePathWithin(catDir, name);
+            if (!absPath) continue;
+            try {
+              const st = await fsp.stat(absPath);
+              if (!st.isFile() || st.size <= 0) continue;
+              const cacheKey = `${cat.id}/${name}:${st.size}:${Math.round(st.mtimeMs)}`;
+              let durationSec = realSfxDurationCache.get(cacheKey);
+              if (durationSec === undefined) {
+                durationSec = (await probeVideoDurationSec(absPath)) ?? 0;
+                realSfxDurationCache.set(cacheKey, durationSec);
+              }
+              files.push({
+                name,
+                path: absPath,
+                durationSec: Math.round(durationSec * 100) / 100,
+                sizeBytes: st.size,
+                url: `/api/sfx-library/file/${encodeURIComponent(cat.id)}/${encodeURIComponent(name)}`,
+              });
+            } catch {
+              continue;
+            }
+          }
+        }
+
+        const ready = files.length > 0;
+        if (ready) readyCategories += 1;
+        totalFiles += files.length;
+
+        return {
+          ...cat,
+          files,
+          ready,
+        };
+      })
+    );
+
+    return {
+      ok: true,
+      totalCategories: catalog.length,
+      readyCategories,
+      totalFiles,
+      categories,
+      validIds,
+    };
+  }
+
+  app.get('/api/sfx-library/status', async (_req: Request, res: Response) => {
+    try {
+      const status = await scanSfxLibraryStatus();
+      res.json({
+        ok: status.ok,
+        totalCategories: status.totalCategories,
+        readyCategories: status.readyCategories,
+        totalFiles: status.totalFiles,
+        categories: status.categories,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX kütüphanesi durumu okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/sfx-library/upload',
+    express.raw({ type: '*/*', limit: '50mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({ error: 'Boş SFX dosyası gönderildi.' });
+          return;
+        }
+
+        const rawCategory = String(
+          req.header('x-sfx-category') || req.query.category || ''
+        ).trim();
+        const catalog = await readSfxLibraryCatalog();
+        const matchedCategory = catalog.find((c) => c.id === rawCategory);
+        if (!matchedCategory) {
+          res.status(400).json({
+            error: `Geçersiz SFX kategorisi: '${rawCategory}'. Lütfen 16 standart kategoriden birini seçin.`,
+          });
+          return;
+        }
+
+        const rawHeaderName = String(
+          req.header('x-sfx-filename') || req.query.filename || `${matchedCategory.id}.mp3`
+        ).trim();
+        let decodedName = rawHeaderName;
+        try {
+          decodedName = decodeURIComponent(rawHeaderName);
+        } catch {
+          // keep raw
+        }
+
+        const contentType = String(req.header('content-type') || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const extFromName = path.extname(decodedName).toLowerCase();
+        const extFromMime = AUDIO_EXT_BY_MIME[contentType] || '';
+        const chosenExt = ALLOWED_REAL_SFX_EXTS.has(extFromName)
+          ? extFromName
+          : ALLOWED_REAL_SFX_EXTS.has(extFromMime)
+            ? extFromMime
+            : '';
+        if (!chosenExt) {
+          res.status(400).json({
+            error: 'Desteklenmeyen SFX dosya formatı. Lütfen .mp3, .wav, .ogg veya .m4a seçin.',
+          });
+          return;
+        }
+
+        const catDir = resolveSafePathWithin(SFX_LIBRARY_DIR, matchedCategory.id);
+        if (!catDir) {
+          res.status(403).json({ error: 'Güvenli olmayan kategori klasörü.' });
+          return;
+        }
+        await fsp.mkdir(catDir, { recursive: true });
+
+        const rawStem = path.basename(decodedName, extFromName || chosenExt);
+        const cleanStem =
+          rawStem
+            .split('')
+            .map((ch) => TR_CHAR_MAP[ch] ?? ch)
+            .join('')
+            .replace(/[^a-zA-Z0-9_-]+/g, '_')
+            .replace(/_+/g, '_')
+            .replace(/^[-_]+|[-_]+$/g, '')
+            .slice(0, 64) || `${matchedCategory.id}_${Date.now().toString(36)}`;
+
+        let safeFilename = `${cleanStem}${chosenExt}`;
+        let targetPath = resolveSafePathWithin(catDir, safeFilename);
+        if (!targetPath) {
+          res.status(403).json({ error: 'Güvenli olmayan SFX dosya yolu.' });
+          return;
+        }
+        if (fs.existsSync(targetPath)) {
+          safeFilename = `${cleanStem}_${Date.now().toString(36).slice(-4)}${chosenExt}`;
+          targetPath = resolveSafePathWithin(catDir, safeFilename);
+          if (!targetPath) {
+            res.status(403).json({ error: 'Güvenli olmayan SFX dosya yolu.' });
+            return;
+          }
+        }
+
+        await fsp.writeFile(targetPath, req.body);
+        const st = await fsp.stat(targetPath);
+        const durationSec = Math.round(((await probeVideoDurationSec(targetPath)) ?? 0) * 100) / 100;
+        const cacheKey = `${matchedCategory.id}/${safeFilename}:${st.size}:${Math.round(st.mtimeMs)}`;
+        realSfxDurationCache.set(cacheKey, durationSec);
+
+        res.json({
+          ok: true,
+          categoryId: matchedCategory.id,
+          file: {
+            name: safeFilename,
+            path: targetPath,
+            durationSec,
+            sizeBytes: st.size,
+            url: `/api/sfx-library/file/${encodeURIComponent(matchedCategory.id)}/${encodeURIComponent(safeFilename)}`,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'SFX dosyası yüklenemedi.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.get('/api/sfx-library/file/:category/:filename', async (req: Request, res: Response) => {
+    try {
+      const category = String(req.params.category || '').trim();
+      const rawName = path.basename(String(req.params.filename || '').trim());
+      if (
+        !category ||
+        !/^[a-z0-9_]+$/.test(category) ||
+        !rawName ||
+        rawName.includes('..') ||
+        rawName.includes('/') ||
+        rawName.includes('\\') ||
+        rawName.startsWith('.')
+      ) {
+        res.status(400).json({ error: 'Geçersiz SFX kategori veya dosya adı.' });
+        return;
+      }
+      const ext = path.extname(rawName).toLowerCase();
+      if (!ALLOWED_REAL_SFX_EXTS.has(ext)) {
+        res.status(415).json({ error: 'Desteklenmeyen SFX dosya formatı.' });
+        return;
+      }
+      const absPath = resolveSafePathWithin(SFX_LIBRARY_DIR, path.join(category, rawName));
+      if (!absPath) {
+        res.status(403).json({ error: 'Path traversal engellendi.' });
+        return;
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = await fsp.stat(absPath);
+      } catch {
+        res.status(404).json({ error: 'SFX dosyası bulunamadı.' });
+        return;
+      }
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'SFX dosyası bulunamadı.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', REAL_SFX_MIME_BY_EXT[ext] || 'audio/mpeg');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'no-cache');
+
+      if (req.method === 'HEAD') {
+        res.status(200).end();
+        return;
+      }
+      const stream = fs.createReadStream(absPath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'SFX dosyası okunamadı.' });
+        } else {
+          res.end();
+        }
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      res.status(200);
+      stream.pipe(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX dosyası sunulamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/sfx-library/:category/:filename', async (req: Request, res: Response) => {
+    try {
+      const category = String(req.params.category || '').trim();
+      const rawName = path.basename(String(req.params.filename || '').trim());
+      if (
+        !category ||
+        !/^[a-z0-9_]+$/.test(category) ||
+        !rawName ||
+        rawName.includes('..') ||
+        rawName.includes('/') ||
+        rawName.includes('\\') ||
+        rawName.startsWith('.')
+      ) {
+        res.status(400).json({ error: 'Geçersiz SFX kategori veya dosya adı.' });
+        return;
+      }
+      const ext = path.extname(rawName).toLowerCase();
+      if (!ALLOWED_REAL_SFX_EXTS.has(ext)) {
+        res.status(400).json({ error: 'Yalnızca ses dosyaları (.mp3/.wav/.ogg/.m4a) silinebilir.' });
+        return;
+      }
+      const absPath = resolveSafePathWithin(SFX_LIBRARY_DIR, path.join(category, rawName));
+      if (!absPath) {
+        res.status(403).json({ error: 'Path traversal engellendi.' });
+        return;
+      }
+      if (fs.existsSync(absPath)) {
+        await fsp.unlink(absPath);
+      }
+      res.json({ ok: true, categoryId: category, deleted: rawName });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX dosyası silinemedi.';
       res.status(500).json({ error: msg });
     }
   });

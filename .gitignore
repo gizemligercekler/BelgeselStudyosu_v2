@@ -35,3 +35,14 @@ media-library/undo_log.json
 !assets/sfx/*.wav
 *.log
 belgeselci/logs/
+
+# Real Local Cinematic SFX Library (track catalog/README/.gitkeep only, ignore user audio)
+sfx-library/**/*.mp3
+sfx-library/**/*.wav
+sfx-library/**/*.ogg
+sfx-library/**/*.m4a
+sfx-library/**/*.flac
+sfx-library/**/*.aac
+!sfx-library/catalog.json
+!sfx-library/README.md
+!sfx-library/**/.gitkeep

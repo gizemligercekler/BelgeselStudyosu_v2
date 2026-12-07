@@ -118,6 +118,61 @@ export interface SfxEvent {
   label?: string;
 }
 
+export interface SfxLibraryCategoryMeta {
+  id: string;
+  labelTr: string;
+  descriptionTr: string;
+  keywordsTr: string[];
+  keywordsEn: string[];
+  actorTriggers: string[];
+  defaultDb: number;
+  maxDurationSec: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+}
+
+export interface SfxLibraryFileItem {
+  name: string;
+  path: string;
+  durationSec: number;
+  sizeBytes?: number;
+  url?: string;
+}
+
+export interface SfxLibraryCategoryStatus extends SfxLibraryCategoryMeta {
+  files: SfxLibraryFileItem[];
+  ready: boolean;
+}
+
+export interface SfxLibraryStatusResponse {
+  ok: boolean;
+  totalCategories: number;
+  readyCategories: number;
+  totalFiles: number;
+  categories: SfxLibraryCategoryStatus[];
+}
+
+export interface RealSfxEvent {
+  sceneIndex: number;
+  orderNumber?: number;
+  categoryId: string;
+  categoryLabelTr?: string;
+  filePath: string;
+  fileName?: string;
+  startSec: number;
+  durationSec: number;
+  volumeDb: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+  reasonTr: string;
+}
+
+export interface RealSfxConfig {
+  enabled: boolean;
+  masterDb: number;
+  events: RealSfxEvent[];
+}
+
 export interface BrandMusicTrackInfo {
   filename: string;
   path: string;
@@ -177,6 +232,8 @@ export interface StudioFlowSettings {
   transitionDurationSec: number;
   enableSfx: boolean;
   sfxVolumeDb: number;
+  enableRealSfx?: boolean;
+  realSfxMasterDb?: number;
   enableAiVideoAudio: boolean;
   aiVideoAudioVolumeDb: number;
   preferLocalLibrary: boolean;
@@ -202,6 +259,8 @@ export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
   transitionDurationSec: 1.0,
   enableSfx: false,
   sfxVolumeDb: -20,
+  enableRealSfx: true,
+  realSfxMasterDb: -14,
   enableAiVideoAudio: true,
   aiVideoAudioVolumeDb: -22,
   preferLocalLibrary: true,

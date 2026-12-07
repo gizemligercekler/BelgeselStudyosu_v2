@@ -11,6 +11,7 @@ import {
   FIXED_DISSOLVE_SEC,
   KineticSubtitleMode,
   KineticSubtitleSceneOverride,
+  RealSfxConfig,
   SceneAssetStatus,
   SceneMediaType,
   SceneMotionSpec,
@@ -61,6 +62,7 @@ export interface ExportTimelinePayload {
   }>;
   studioFlow?: ExportStudioFlowSummary;
   sfxTrack?: SfxEvent[];
+  realSfxConfig?: RealSfxConfig;
   brandPackaging?: BrandPackagingConfig;
   scenes: Array<{
     id?: string;
@@ -292,7 +294,8 @@ export function buildTimelineJson(
   studioFlow?: StudioFlowSettings,
   kineticSubtitleMode: KineticSubtitleMode = 'off',
   hasKineticSubtitles = false,
-  brandPackaging?: BrandPackagingConfig
+  brandPackaging?: BrandPackagingConfig,
+  realSfxConfig?: RealSfxConfig
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -315,6 +318,13 @@ export function buildTimelineJson(
         transitionDurationSec: studioFlow.transitionDurationSec,
         enableSfx: studioFlow.enableSfx === true,
         sfxVolumeDb: studioFlow.sfxVolumeDb,
+        ...(typeof studioFlow.enableRealSfx === 'boolean'
+          ? { enableRealSfx: studioFlow.enableRealSfx }
+          : {}),
+        ...(typeof studioFlow.realSfxMasterDb === 'number' &&
+        Number.isFinite(studioFlow.realSfxMasterDb)
+          ? { realSfxMasterDb: studioFlow.realSfxMasterDb }
+          : {}),
         enableAiVideoAudio: studioFlow.enableAiVideoAudio !== false,
         aiVideoAudioVolumeDb:
           typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
@@ -376,6 +386,12 @@ export function buildTimelineJson(
       : {}),
     ...(studioFlowSummary ? { studioFlow: studioFlowSummary } : {}),
     ...(studioFlow?.enableSfx === true && sfxTrack.length > 0 ? { sfxTrack } : {}),
+    ...(realSfxConfig &&
+    realSfxConfig.enabled &&
+    Array.isArray(realSfxConfig.events) &&
+    realSfxConfig.events.length > 0
+      ? { realSfxConfig }
+      : {}),
     ...(brandPackaging &&
     (brandPackaging.introEnabled ||
       brandPackaging.outroEnabled ||
@@ -1391,7 +1407,9 @@ export async function downloadKurguPaketiZip(
   studioFlow?: StudioFlowSettings,
   renderPyOverride?: string | null,
   kineticSubtitleMode: KineticSubtitleMode = 'off',
-  kineticSubtitlesAss = ''
+  kineticSubtitlesAss = '',
+  brandPackaging?: BrandPackagingConfig,
+  realSfxConfig?: RealSfxConfig
 ): Promise<void> {
   const zip = new JSZip();
   const includeKinetic = kineticSubtitleMode !== 'off' && kineticSubtitlesAss.trim().length > 0;
@@ -1411,7 +1429,9 @@ export async function downloadKurguPaketiZip(
     sfxTrack,
     studioFlow,
     includeKinetic ? kineticSubtitleMode : 'off',
-    includeKinetic
+    includeKinetic,
+    brandPackaging,
+    realSfxConfig
   );
 
   let renderPyContent = typeof renderPyOverride === 'string' && renderPyOverride.trim()

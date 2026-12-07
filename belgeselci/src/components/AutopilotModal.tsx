@@ -19,7 +19,9 @@ import {
   ChapterTitleStyleConfig,
   DialogueSubtitleEntry,
   EditorSettings,
+  RealSfxConfig,
   SfxEvent,
+  SfxLibraryStatusResponse,
   StudioFlowSettings,
   SubtitleStyleConfig,
   TimelineScene,
@@ -29,6 +31,7 @@ import {
   autoFillProjectStock,
   checkColabHealth,
   fetchAiStudioBotStatus,
+  fetchSfxLibraryStatus,
   fillShortVideoMultiClips,
   getAutopilotProgress,
   loadProjectTimeline,
@@ -64,6 +67,7 @@ import {
   buildTimelineJson,
   generateChaptersAss,
 } from '../utils/exportBundle';
+import { matchRealSfxForScenes } from '../utils/sfxMatcher';
 import { segmentsToSrt } from '../utils/mediaUtils';
 import { motionSceneNeedsAiBackdrop } from '../utils/sceneMediaMeta';
 import { logAction, logError, logWarn } from '../utils/clientLogger';
@@ -303,9 +307,27 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     [buildSnapshot, scenes]
   );
 
+  const sfxLibraryCacheRef = useRef<SfxLibraryStatusResponse | null>(null);
+
   const buildCurrentTimelinePayload = useCallback(
-    (scenesOverride: TimelineScene[]) =>
-      buildTimelineJson(
+    (scenesOverride: TimelineScene[], sfxStatusOverride?: SfxLibraryStatusResponse | null) => {
+      const sfxStatus = sfxStatusOverride ?? sfxLibraryCacheRef.current;
+      let realSfxConfig: RealSfxConfig | undefined;
+      if (studioFlow.enableRealSfx !== false && sfxStatus && sfxStatus.readyCategories > 0) {
+        const events = matchRealSfxForScenes(scenesOverride, sfxStatus.categories);
+        if (events.length > 0) {
+          realSfxConfig = {
+            enabled: true,
+            masterDb:
+              typeof studioFlow.realSfxMasterDb === 'number' &&
+              Number.isFinite(studioFlow.realSfxMasterDb)
+                ? studioFlow.realSfxMasterDb
+                : -14,
+            events,
+          };
+        }
+      }
+      return buildTimelineJson(
         audioFileName || 'anlatim.mp3',
         totalAudioDuration,
         zoomSpeedPerSec,
@@ -316,8 +338,13 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         chapterTitles,
         chapterTitleStyle,
         sfxTrack,
-        studioFlow
-      ),
+        studioFlow,
+        'off',
+        false,
+        undefined,
+        realSfxConfig
+      );
+    },
     [
       audioFileName,
       totalAudioDuration,
@@ -336,7 +363,13 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const persistTimelineSnapshot = useCallback(
     async (slug: string, nextScenes: TimelineScene[], reason: string) => {
       try {
-        const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+        if (!sfxLibraryCacheRef.current && studioFlow.enableRealSfx !== false) {
+          sfxLibraryCacheRef.current = await fetchSfxLibraryStatus().catch(() => null);
+        }
+        const timelinePayload = buildCurrentTimelinePayload(
+          nextScenes,
+          sfxLibraryCacheRef.current
+        );
         const subtitlesSrt =
           burnSubtitles && activeSubtitleSegments.length > 0
             ? segmentsToSrt(activeSubtitleSegments)

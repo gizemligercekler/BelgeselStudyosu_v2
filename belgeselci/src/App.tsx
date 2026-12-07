@@ -1087,6 +1087,15 @@ export default function App() {
     setStudioFlow((prev) => ({ ...prev, aiVideoAudioVolumeDb: clamped }));
   };
 
+  const handleToggleEnableRealSfx = (enabled: boolean) => {
+    setStudioFlow((prev) => ({ ...prev, enableRealSfx: enabled }));
+  };
+
+  const handleChangeRealSfxMasterDb = (volumeDb: number) => {
+    const clamped = Math.max(-24, Math.min(-6, Math.round(volumeDb)));
+    setStudioFlow((prev) => ({ ...prev, realSfxMasterDb: clamped }));
+  };
+
   const handleEnsureProjectSlug = async (preferredName?: string): Promise<string> => {
     const candidate =
       (preferredName || '').trim() ||
@@ -1857,6 +1866,8 @@ export default function App() {
             onChangeSfxVolumeDb={handleChangeSfxVolumeDb}
             onToggleEnableAiVideoAudio={handleToggleEnableAiVideoAudio}
             onChangeAiVideoAudioVolumeDb={handleChangeAiVideoAudioVolumeDb}
+            onToggleEnableRealSfx={handleToggleEnableRealSfx}
+            onChangeRealSfxMasterDb={handleChangeRealSfxMasterDb}
             onUploadCustomSelectiveSrt={(file) => void handleUploadCustomSelectiveSrt(file)}
             onBackToTimeline={() => setActiveStep(2)}
           />
