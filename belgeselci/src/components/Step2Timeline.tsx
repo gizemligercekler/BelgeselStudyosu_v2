@@ -114,6 +114,7 @@ import {
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
 import { EditorialSummaryBar } from './EditorialSummaryBar';
+import { auditProjectQuality, type QualityIssue } from '../utils/workflowGuide';
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 import { MotionEditorDrawer } from './MotionEditorDrawer';
 import {
@@ -149,6 +150,8 @@ interface Step2TimelineProps {
   images: UploadedImage[];
   canUndoTimeShift: boolean;
   lastTimeShiftLabel: string;
+  focusSceneRequest?: { sceneId?: string; orderNumber?: number; nonce: number } | null;
+  onOpenWorkflowGuide?: () => void;
   onChangeZoomSpeed: (nextSpeed: number) => void;
   onToggleSubtitles: (enabled: boolean) => void;
   onToggleChapterTitles: (enabled: boolean) => void;
@@ -375,6 +378,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   images,
   canUndoTimeShift,
   lastTimeShiftLabel,
+  focusSceneRequest,
+  onOpenWorkflowGuide,
   onChangeZoomSpeed,
   onToggleSubtitles,
   onToggleChapterTitles,
@@ -485,6 +490,32 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     () => validateTimelineEditorialRules(scenes, studioFlow),
     [scenes, studioFlow]
   );
+
+  const qualityAudit = useMemo(
+    () =>
+      auditProjectQuality({
+        projectSlug,
+        audioFileName,
+        totalAudioDuration,
+        transcriptSegments,
+        chapterTitles,
+        selectiveSubtitles,
+        scenes,
+        uploadedImageFilenames: images.map((im) => im.filename),
+      }),
+    [
+      projectSlug,
+      audioFileName,
+      totalAudioDuration,
+      transcriptSegments,
+      chapterTitles,
+      selectiveSubtitles,
+      scenes,
+      images,
+    ]
+  );
+
+  const [highlightedSceneId, setHighlightedSceneId] = useState<string | null>(null);
 
   const stockScenesStats = useMemo(() => {
     let totalStock = 0;
@@ -705,6 +736,44 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     },
     [audioObjectUrl, totalAudioDuration]
   );
+
+  const jumpToTimelineScene = useCallback(
+    (target: { sceneId?: string; orderNumber?: number }) => {
+      const matched =
+        scenes.find(
+          (sc) =>
+            (target.sceneId && sc.id === target.sceneId) ||
+            (typeof target.orderNumber === 'number' && sc.orderNumber === target.orderNumber)
+        ) || null;
+      if (!matched) return;
+      seekTo(matched.startSec, false);
+      setHighlightedSceneId(matched.id);
+      window.setTimeout(() => {
+        document
+          .getElementById(`timeline-scene-card-${matched.id}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+      window.setTimeout(() => {
+        setHighlightedSceneId((curr) => (curr === matched.id ? null : curr));
+      }, 2800);
+    },
+    [scenes, seekTo]
+  );
+
+  useEffect(() => {
+    if (!focusSceneRequest) return;
+    jumpToTimelineScene(focusSceneRequest);
+  }, [focusSceneRequest, jumpToTimelineScene]);
+
+  const handleQualityIssueJump = (issue: QualityIssue) => {
+    logAction('Timeline', `3 seviyeli uyarıdan sahneye gidildi: ${issue.title}`, {
+      projectSlug: projectSlug || undefined,
+      sceneNumber: issue.orderNumber,
+      sceneId: issue.sceneId,
+      severity: issue.severity,
+    });
+    jumpToTimelineScene({ sceneId: issue.sceneId, orderNumber: issue.orderNumber });
+  };
 
   const togglePlayPause = useCallback(() => {
     const el = audioRef.current;
@@ -3197,9 +3266,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           </div>
         )}
 
-        {/* Row 2: Editorial Validation Summary Bar */}
+        {/* Row 2: 3-Level Quality & Editorial Summary Bar */}
         <EditorialSummaryBar
           report={editorialReport}
+          qualityAudit={qualityAudit}
+          onJumpToScene={handleQualityIssueJump}
+          onOpenWorkflowGuide={onOpenWorkflowGuide}
           compact
           hideZeroAiVideo={isAiVideoDisabled}
         />
@@ -3888,7 +3960,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 id={`timeline-scene-card-${scene.id}`}
                 onClick={() => seekTo(scene.startSec)}
                 className={`group px-4 py-3.5 transition-colors sm:px-5 ${
-                  isActive ? 'bg-[#1A2230]/80' : 'hover:bg-white/[0.02]'
+                  highlightedSceneId === scene.id
+                    ? 'bg-[#D99B26]/15 ring-2 ring-inset ring-[#D99B26]/70'
+                    : isActive
+                      ? 'bg-[#1A2230]/80'
+                      : 'hover:bg-white/[0.02]'
                 }`}
               >
                 <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:gap-4">

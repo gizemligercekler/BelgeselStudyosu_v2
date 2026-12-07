@@ -74,6 +74,11 @@ import {
   PREPROD_STORAGE_KEY,
   StandaloneTranscriber,
 } from './components/StandaloneTranscriber';
+import {
+  shouldAutoOpenWorkflowGuide,
+  WorkflowSetupModal,
+} from './components/WorkflowSetupModal';
+import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './utils/workflowGuide';
 
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
 const PREFS_STORAGE_KEY = 'belgesel_kurgu_prefs_v1';
@@ -264,6 +269,13 @@ export default function App() {
   const [hasServerGeminiKey, setHasServerGeminiKey] = useState(true);
   const [hasDeepgramKey, setHasDeepgramKey] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [workflowGuideOpen, setWorkflowGuideOpen] = useState(false);
+  const [focusSceneRequest, setFocusSceneRequest] = useState<{
+    sceneId?: string;
+    orderNumber?: number;
+    nonce: number;
+  } | null>(null);
+  const autoOpenedGuideKeyRef = useRef<string | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [planMediaResetConfirmOpen, setPlanMediaResetConfirmOpen] = useState(false);
   const [isResettingPlanMedia, setIsResettingPlanMedia] = useState(false);
@@ -1219,6 +1231,128 @@ export default function App() {
       chapterTitles.length > 0
   );
 
+  // Read Pre-Production Studio snapshot safely so the workflow guide knows what is already prepared
+  const preprodSnapshot = useMemo(() => {
+    try {
+      const raw = window.localStorage.getItem(PREPROD_STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as {
+        sourceLabel?: string;
+        audioDuration?: number;
+        segments?: TranscriptSegment[];
+        scenePlan?: GeneratedScenePlanItem[];
+        selectiveEntries?: DialogueSubtitleEntry[];
+        chapterEntries?: ChapterTitleEntry[];
+      };
+    } catch {
+      return null;
+    }
+  }, [hasPreprodData, activeView, workflowGuideOpen, resetNonce, planResetNonce]);
+
+  const workflowEvaluation = useMemo(() => {
+    const mergedTranscript =
+      transcriptSegments.length > 0
+        ? transcriptSegments
+        : srtSegments.length > 0
+          ? srtSegments
+          : Array.isArray(preprodSnapshot?.segments)
+            ? preprodSnapshot.segments
+            : [];
+    const mergedChapters =
+      chapterTitles.length > 0
+        ? chapterTitles
+        : Array.isArray(preprodSnapshot?.chapterEntries)
+          ? preprodSnapshot.chapterEntries
+          : [];
+    const mergedSelective =
+      selectiveSubtitles.length > 0
+        ? selectiveSubtitles
+        : Array.isArray(preprodSnapshot?.selectiveEntries)
+          ? preprodSnapshot.selectiveEntries
+          : [];
+    const effectiveAudioName = audioFileName || preprodSnapshot?.sourceLabel || '';
+    const effectiveAudioDur =
+      totalAudioDuration > 0 ? totalAudioDuration : Number(preprodSnapshot?.audioDuration) || 0;
+
+    return computeWorkflowSteps({
+      projectSlug,
+      audioFileName: effectiveAudioName,
+      totalAudioDuration: effectiveAudioDur,
+      transcriptSegments: mergedTranscript,
+      chapterTitles: mergedChapters,
+      selectiveSubtitles: mergedSelective,
+      scenes,
+      preprodScenePlanCount: Array.isArray(preprodSnapshot?.scenePlan)
+        ? preprodSnapshot.scenePlan.length
+        : 0,
+      uploadedImageFilenames: images.map((im) => im.filename),
+    });
+  }, [
+    projectSlug,
+    audioFileName,
+    totalAudioDuration,
+    transcriptSegments,
+    srtSegments,
+    chapterTitles,
+    selectiveSubtitles,
+    scenes,
+    images,
+    preprodSnapshot,
+  ]);
+
+  // Auto-open the smart setup wizard once per project/new-project session if enabled
+  useEffect(() => {
+    const guideKey = projectSlug.trim() || '__new_project__';
+    if (autoOpenedGuideKeyRef.current === guideKey) return;
+    autoOpenedGuideKeyRef.current = guideKey;
+    if (shouldAutoOpenWorkflowGuide(projectSlug)) {
+      setWorkflowGuideOpen(true);
+      logAction('Sihirbaz', 'Üretim Sihirbazı otomatik açıldı', {
+        projectSlug: projectSlug || undefined,
+        sceneCount: scenes.length,
+        recommendedStep: workflowEvaluation.recommendedStepId,
+      });
+    }
+  }, [projectSlug, scenes.length, workflowEvaluation.recommendedStepId]);
+
+  const handleOpenWorkflowGuideManual = () => {
+    setWorkflowGuideOpen(true);
+    logAction('Sihirbaz', 'Üretim Rehberi manuel açıldı', {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+      criticalCount: workflowEvaluation.audit.counts.critical,
+    });
+  };
+
+  const handleWorkflowNavigateStep = (step: WorkflowStepEvaluation) => {
+    setWorkflowGuideOpen(false);
+    if (step.targetNav.view === 'transcribe') {
+      setActiveView('transcribe');
+      return;
+    }
+    setActiveView('editor');
+    const desired = step.targetNav.step || 1;
+    if (desired === 2 && scenes.length > 0) {
+      setActiveStep(2);
+    } else if (desired === 3 && scenes.length > 0) {
+      setActiveStep(3);
+    } else {
+      setActiveStep(1);
+    }
+  };
+
+  const handleWorkflowJumpToScene = (issue: QualityIssue) => {
+    setWorkflowGuideOpen(false);
+    if (scenes.length === 0) return;
+    setActiveView('editor');
+    setActiveStep(2);
+    setFocusSceneRequest({
+      sceneId: issue.sceneId,
+      orderNumber: issue.orderNumber,
+      nonce: Date.now(),
+    });
+  };
+
   const handleUseStandaloneTranscriptInEditor = (
     extractedSegments: TranscriptSegment[],
     sourceSrtName: string,
@@ -1333,6 +1467,9 @@ export default function App() {
         hasAnyData={hasAnyData}
         projectSlug={projectSlug}
         sceneCount={scenes.length}
+        workflowCriticalCount={workflowEvaluation.audit.counts.critical}
+        workflowReadyForRender={workflowEvaluation.readyForFinalRender}
+        onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
         onSelectStep={(step) => {
           setActiveView('editor');
           setActiveStep(step);
@@ -1438,6 +1575,8 @@ export default function App() {
             images={images}
             canUndoTimeShift={Boolean(lastTimeShiftUndo)}
             lastTimeShiftLabel={lastTimeShiftUndo?.summaryLabel || ''}
+            focusSceneRequest={focusSceneRequest}
+            onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
             onChangeZoomSpeed={handleChangeZoomSpeed}
             onToggleSubtitles={setBurnSubtitles}
             onToggleChapterTitles={setBurnChapterTitles}
@@ -1498,6 +1637,16 @@ export default function App() {
           />
         )}
       </main>
+
+      {/* Smart Flexible Workflow Setup Wizard */}
+      <WorkflowSetupModal
+        open={workflowGuideOpen}
+        projectSlug={projectSlug}
+        evaluation={workflowEvaluation}
+        onClose={() => setWorkflowGuideOpen(false)}
+        onNavigateStep={handleWorkflowNavigateStep}
+        onJumpToScene={handleWorkflowJumpToScene}
+      />
 
       {/* Minimal Settings Modal */}
       <SettingsModal

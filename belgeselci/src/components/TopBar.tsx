@@ -26,6 +26,9 @@ interface TopBarProps {
   hasAnyData: boolean;
   projectSlug?: string;
   sceneCount?: number;
+  workflowCriticalCount?: number;
+  workflowReadyForRender?: boolean;
+  onOpenWorkflowGuide?: () => void;
   onSelectStep: (step: WizardStep) => void;
   onSelectTranscribeView: () => void;
   onOpenSettings: () => void;
@@ -47,6 +50,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   hasAnyData,
   projectSlug,
   sceneCount,
+  workflowCriticalCount = 0,
+  workflowReadyForRender = false,
+  onOpenWorkflowGuide,
   onSelectStep,
   onSelectTranscribeView,
   onOpenSettings,
@@ -206,6 +212,40 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <span className="hidden sm:inline">Her Şeyi Temizle</span>
                 </button>
               </>
+            )}
+            {onOpenWorkflowGuide && (
+              <button
+                type="button"
+                onClick={onOpenWorkflowGuide}
+                title={
+                  workflowCriticalCount > 0
+                    ? `Akıllı Üretim Rehberi — ${workflowCriticalCount} kritik engel var`
+                    : workflowReadyForRender
+                      ? 'Akıllı Üretim Rehberi — Proje Final Render için hazır!'
+                      : 'Akıllı Üretim Sihirbazı ve 3 Seviyeli Uyarı Kılavuzu'
+                }
+                className={`relative flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  workflowCriticalCount > 0
+                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-100 hover:border-rose-400/60 hover:bg-rose-500/20'
+                    : workflowReadyForRender
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400/55 hover:bg-emerald-500/20'
+                      : 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#FDE68A] hover:border-[#D99B26]/55 hover:bg-[#D99B26]/20'
+                }`}
+              >
+                <span aria-hidden="true">🧭</span>
+                <span className="hidden xl:inline">Üretim Rehberi</span>
+                {workflowCriticalCount > 0 ? (
+                  <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-rose-500 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white">
+                    {workflowCriticalCount > 99 ? '99+' : workflowCriticalCount}
+                  </span>
+                ) : (
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      workflowReadyForRender ? 'bg-emerald-400' : 'bg-sky-400'
+                    }`}
+                  />
+                )}
+              </button>
             )}
             <div className="relative flex items-center">
               <button
