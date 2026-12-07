@@ -1632,7 +1632,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const allMotionScenes = latestScenesForMotionRef.current.filter(
         (sc) => resolveSceneMediaType(sc) === 'motion_graphic'
       );
-      const pendingMotionScenes = allMotionScenes.filter((sc) => {
+      let pendingMotionScenes = allMotionScenes.filter((sc) => {
         const syncedMatch = syncedReadyById.get(sc.id) || syncedReadyByOrder.get(sc.orderNumber);
         if (syncedMatch) return false;
         const alreadyReady = Boolean(
@@ -1644,14 +1644,28 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       });
 
       const totalMotion = allMotionScenes.length;
-      const alreadyReadyCount = totalMotion - pendingMotionScenes.length;
+      let alreadyReadyCount = totalMotion - pendingMotionScenes.length;
+      let forceAll = false;
 
       if (pendingMotionScenes.length === 0) {
-        setMotionBanner({
-          kind: 'success',
-          message: `Tüm animasyon sahneleri (${totalMotion} / ${totalMotion}) zaten hazır ve 16:9 oynatıcıya bağlı.`,
+        const confirmed =
+          totalMotion > 0 &&
+          window.confirm(
+            `Tüm ${totalMotion} animasyon zaten render edilmiş. Güncel şablon ve aktörlerle tamamını (3x paralel) yeniden render etmek istiyor musunuz?`
+          );
+        if (!confirmed) {
+          setMotionBanner({
+            kind: 'success',
+            message: `Tüm animasyon sahneleri (${totalMotion} / ${totalMotion}) zaten hazır ve 16:9 oynatıcıya bağlı.`,
+          });
+          return;
+        }
+        forceAll = true;
+        pendingMotionScenes = allMotionScenes;
+        alreadyReadyCount = 0;
+        logAction('Animasyon', `Tüm animasyonlar force:true ile yeniden render ediliyor (${totalMotion})`, {
+          projectSlug: projectSlug || undefined,
         });
-        return;
       }
 
       const poolConcurrency = Math.min(
@@ -1698,7 +1712,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             slug,
             {
               sceneId: scene.id,
-              force: false,
+              force: forceAll,
             },
             editorSettings,
             { signal: workerSignal }
@@ -4941,10 +4955,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         <>
                           <Wand2 className="h-3.5 w-3.5 text-violet-300" />
                           <span>
-                            Tüm Animasyonları Render Et
                             {motionScenesStats.missingMotion > 0
-                              ? ` (${motionScenesStats.missingMotion})`
-                              : ''}
+                              ? `Tüm Eksik Animasyonları Render Et (${motionScenesStats.missingMotion})`
+                              : `Tüm Animasyonları Yeniden Render Et (${motionScenesStats.totalMotion} · 3x Paralel)`}
                           </span>
                         </>
                       )}
