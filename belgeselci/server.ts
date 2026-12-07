@@ -37,6 +37,20 @@ import {
   type GroundingLlmInvoker,
   type VisionGroundingResult,
 } from './server/annotatedPhotoGrounding.ts';
+import {
+  DEFAULT_STUDIO_DEFAULTS,
+  mergeWithStudioDefaults,
+  readRawStudioDefaultsFile,
+  readStudioDefaults,
+  sanitizeStudioDefaultsPatch,
+  updateStudioDefaults,
+  type StudioDefaults,
+} from './server/studioDefaults.ts';
+import {
+  backupProjectAiImagesToLibrary,
+  resolvePersonalMediaLibraryInfo,
+  type BackupAiImagesResult,
+} from './server/aiImageBackup.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -45,22 +59,31 @@ export {
   CALLOUT_X_MIN,
   CALLOUT_Y_MAX,
   CALLOUT_Y_MIN,
+  DEFAULT_STUDIO_DEFAULTS,
+  backupProjectAiImagesToLibrary,
   buildAnnotatedPhotoGroundingPrompt,
   clampCalloutCoords,
   groundAnnotatedPhotoCallouts,
   inferGuideEnabledFromNarration,
   isBrokenSentenceFragment,
   isGenericSceneTitle,
+  mergeWithStudioDefaults,
   parseAndSanitizeGroundedCallouts,
+  readStudioDefaults,
+  resolvePersonalMediaLibraryInfo,
   sanitizeCalloutDetail,
   sanitizeCalloutLabel,
   sanitizeCustomMotionHtml,
   sanitizeMotionSubtitle,
   sanitizeMotionTitle,
+  sanitizeStudioDefaultsPatch,
   separateOverlappingCallouts,
   toTurkishTitleCase,
+  updateStudioDefaults,
+  type BackupAiImagesResult,
   type GroundedCallout,
   type GroundingLlmInvoker,
+  type StudioDefaults,
   type VisionGroundingResult,
 };
 
@@ -84,6 +107,7 @@ const BRAND_CONFIG_FILE = path.resolve(BRAND_ASSETS_DIR, 'brand_config.json');
 const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
 const PEXELS_BROWSER_SCRIPT = path.resolve(__dirname, 'scripts', 'pexels_browser.py');
 const LOCAL_LIBRARY_JSON = path.resolve(WORKSPACE_ROOT, 'media-library', 'local_library.json');
+const STUDIO_DEFAULTS_FILE = path.resolve(__dirname, 'studio-defaults.json');
 const API_KEYS_FILE = path.resolve(WORKSPACE_ROOT, 'media-library', 'api_keys.txt');
 export const GEMINI_MODEL_FAILOVER_CHAIN = [
   'gemini-4-hydrogen',
@@ -290,7 +314,12 @@ async function ensureProjectStructure(projectSlug: string): Promise<{
 
 export async function resetProjectPlanAndMediaOnDisk(
   rawSlug: string,
-  projectsRootOverride?: string
+  projectsRootOverride?: string,
+  options?: {
+    backupAiImagesToLibrary?: boolean;
+    libraryRootOverride?: string;
+    localLibraryJsonPath?: string;
+  }
 ): Promise<{
   ok: true;
   projectSlug: string;
@@ -298,6 +327,9 @@ export async function resetProjectPlanAndMediaOnDisk(
   deletedFilesCount: number;
   removedTimelineJson: boolean;
   projectPath: string;
+  backedUpAiImages: number;
+  skippedDuplicateAiImages: number;
+  backupDir?: string;
 }> {
   const cleanSlug = String(rawSlug || '').trim();
   if (!cleanSlug || !isValidProjectSlug(cleanSlug)) {
@@ -350,6 +382,8 @@ export async function resetProjectPlanAndMediaOnDisk(
       deletedFilesCount: 0,
       removedTimelineJson: false,
       projectPath,
+      backedUpAiImages: 0,
+      skippedDuplicateAiImages: 0,
     };
   }
   if (!projectStat.isDirectory() || projectStat.isSymbolicLink()) {
@@ -358,6 +392,25 @@ export async function resetProjectPlanAndMediaOnDisk(
     };
     err.statusCode = 403;
     throw err;
+  }
+
+  let backedUpAiImages = 0;
+  let skippedDuplicateAiImages = 0;
+  let backupDir: string | undefined;
+
+  // 0) Immediately BEFORE deleting anything, rescue generated AI images into personal archive
+  const shouldBackupAi = options?.backupAiImagesToLibrary !== false;
+  if (shouldBackupAi) {
+    const backupResult = await backupProjectAiImagesToLibrary({
+      projectDir,
+      projectSlug: cleanSlug,
+      libraryRootOverride: options?.libraryRootOverride,
+      localLibraryJsonPath: options?.localLibraryJsonPath ?? LOCAL_LIBRARY_JSON,
+      fallbackRootDir: path.resolve(WORKSPACE_ROOT, 'media-library'),
+    });
+    backedUpAiImages = backupResult.backedUpAiImages;
+    skippedDuplicateAiImages = backupResult.skippedDuplicateAiImages;
+    backupDir = backupResult.backupDir;
   }
 
   let deletedFilesCount = 0;
@@ -429,6 +482,9 @@ export async function resetProjectPlanAndMediaOnDisk(
     deletedFilesCount,
     removedTimelineJson,
     projectPath,
+    backedUpAiImages,
+    skippedDuplicateAiImages,
+    ...(backupDir ? { backupDir } : {}),
   };
 }
 
@@ -9701,6 +9757,8 @@ async function startServer() {
   // Noise-free API request/response logger (only meaningful operations & errors reach CMD)
   const isSilentApiSuccessPath = (method: string, reqPath: string): boolean => {
     if (reqPath === '/api/health') return true;
+    if (reqPath === '/api/studio-defaults') return true;
+    if (reqPath === '/api/brand/config') return true;
     if (reqPath === '/api/client-log') return true;
     if (reqPath.startsWith('/api/logs/')) return true;
     if (reqPath === '/api/local-library/status') return true;
@@ -9781,6 +9839,9 @@ async function startServer() {
     }
     if (typeof obj.updatedCount === 'number') {
       parts.push(`${obj.updatedCount} sahne güncellendi`);
+    }
+    if (typeof obj.backedUpAiImages === 'number' && obj.backedUpAiImages > 0) {
+      parts.push(`${obj.backedUpAiImages} YZ görseli arşive yedeklendi`);
     }
     if (typeof obj.deletedFilesCount === 'number') {
       parts.push(`${obj.deletedFilesCount} dosya temizlendi`);
@@ -9884,6 +9945,39 @@ async function startServer() {
       geminiKeyCount,
       hasDeepgramKey,
     });
+  });
+
+  // Persistent channel & studio defaults (belgeselci/studio-defaults.json — gitignored)
+  app.get('/api/studio-defaults', async (_req: Request, res: Response) => {
+    try {
+      const { defaults, hasPersistedFile } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+      res.json({
+        ok: true,
+        hasPersistedFile,
+        defaults,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Stüdyo varsayılanları okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/studio-defaults', async (req: Request, res: Response) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'Geçerli bir JSON nesnesi gönderilmelidir.' });
+        return;
+      }
+      const nextDefaults = await updateStudioDefaults(STUDIO_DEFAULTS_FILE, body);
+      res.json({
+        ok: true,
+        defaults: nextDefaults,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Stüdyo varsayılanları kaydedilemedi.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   // 0a. Frontend -> CMD Terminal Client Log & Bug Reporting Endpoints
@@ -14592,10 +14686,14 @@ KURALLAR:
     }
   });
 
-  app.post('/api/projects/:slug/reset-plan-media', async (req: Request, res: Response) => {
+  const handleResetProjectPlanMedia = async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
-      const result = await resetProjectPlanAndMediaOnDisk(rawSlug);
+      const body = (req.body || {}) as { backupAiImagesToLibrary?: unknown };
+      const backupAiImagesToLibrary = body.backupAiImagesToLibrary !== false;
+      const result = await resetProjectPlanAndMediaOnDisk(rawSlug, undefined, {
+        backupAiImagesToLibrary,
+      });
       res.json(result);
     } catch (err) {
       const statusCode =
@@ -14611,7 +14709,10 @@ KURALLAR:
       });
       res.status(statusCode).json({ error: msg });
     }
-  });
+  };
+
+  app.post('/api/projects/:slug/reset-plan-media', handleResetProjectPlanMedia);
+  app.post('/api/projects/:slug/reset-plan', handleResetProjectPlanMedia);
 
 
   app.get('/api/projects/:slug/media/*', async (req: Request, res: Response) => {
@@ -21093,13 +21194,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   }
 
   const DEFAULT_PERSISTED_BRAND_CONFIG: PersistedBrandConfig = {
-    introEnabled: false,
+    introEnabled: true,
     introSec: 5,
-    outroEnabled: false,
+    outroEnabled: true,
     outroSec: 10,
     outroTitle: 'İzlediğiniz için teşekkürler',
     outroSubtitle: 'Yeni bölümler için abone olmayı unutmayın',
-    musicEnabled: false,
+    musicEnabled: true,
     musicTracks: [],
     musicDuckDb: -24,
     musicIntroFullDb: -1.5,
@@ -21230,15 +21331,38 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   app.get('/api/brand/status', async (_req: Request, res: Response) => {
     try {
       await ensureBrandDirs();
-      const [logo, musicTracks, config] = await Promise.all([
+      const [logo, musicTracks, config, studioDefaultsRes] = await Promise.all([
         findPersistedBrandLogo(),
         listPersistedBrandMusicTracks(),
         readPersistedBrandConfig(),
+        readStudioDefaults(STUDIO_DEFAULTS_FILE),
       ]);
       const availableMusicNames = new Set(musicTracks.map((t) => t.filename));
       const cleanSelectedTracks = config.musicTracks.filter((name) =>
         availableMusicNames.has(path.basename(name))
       );
+      const sd = studioDefaultsRes.defaults;
+      const sdOverrides = studioDefaultsRes.rawOverrides;
+      const brandConfigExists = fs.existsSync(BRAND_CONFIG_FILE);
+
+      const prefIntro =
+        typeof sdOverrides.brandIntroEnabled === 'boolean'
+          ? sdOverrides.brandIntroEnabled
+          : brandConfigExists
+            ? config.introEnabled
+            : sd.brandIntroEnabled;
+      const prefOutro =
+        typeof sdOverrides.brandOutroEnabled === 'boolean'
+          ? sdOverrides.brandOutroEnabled
+          : brandConfigExists
+            ? config.outroEnabled
+            : sd.brandOutroEnabled;
+      const prefMusic =
+        typeof sdOverrides.brandMusicEnabled === 'boolean'
+          ? sdOverrides.brandMusicEnabled
+          : brandConfigExists
+            ? config.musicEnabled
+            : sd.brandMusicEnabled;
 
       res.json({
         ok: true,
@@ -21248,6 +21372,21 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         musicTracks,
         defaults: {
           ...config,
+          introEnabled: Boolean(logo) ? prefIntro : false,
+          introSec:
+            typeof sdOverrides.brandIntroSec === 'number'
+              ? sdOverrides.brandIntroSec
+              : config.introSec,
+          outroEnabled: Boolean(logo) ? prefOutro : false,
+          outroSec:
+            typeof sdOverrides.brandOutroSec === 'number'
+              ? sdOverrides.brandOutroSec
+              : config.outroSec,
+          musicEnabled: musicTracks.length > 0 ? prefMusic : false,
+          musicDuckDb:
+            typeof sdOverrides.brandMusicDuckDb === 'number'
+              ? sdOverrides.brandMusicDuckDb
+              : config.musicDuckDb,
           musicTracks: cleanSelectedTracks,
         },
       });
@@ -21352,8 +21491,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         await fsp.writeFile(targetPath, req.body);
         const st = await fsp.stat(targetPath);
 
-        const cfg = await readPersistedBrandConfig();
+        const [cfg, studioDefaultsRaw] = await Promise.all([
+          readPersistedBrandConfig(),
+          readRawStudioDefaultsFile(STUDIO_DEFAULTS_FILE),
+        ]);
         cfg.logoFilename = logoFilename;
+        // Auto-activate Intro & Outro when logo is uploaded unless user explicitly turned them off
+        if (studioDefaultsRaw.raw.brandIntroEnabled !== false) {
+          cfg.introEnabled = true;
+        }
+        if (studioDefaultsRaw.raw.brandOutroEnabled !== false) {
+          cfg.outroEnabled = true;
+        }
         await writePersistedBrandConfig(cfg);
 
         res.json({
@@ -21362,6 +21511,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           logoFilename,
           logoUrl: `/api/brand/logo?v=${Math.round(st.mtimeMs)}`,
           sizeBytes: req.body.length,
+          defaults: cfg,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Kanal logosu kaydedilemedi.';
@@ -21441,11 +21591,19 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const cacheKey = `${safeFilename}:${st.size}:${Math.round(st.mtimeMs)}`;
         brandMusicDurationCache.set(cacheKey, durationSec);
 
-        const cfg = await readPersistedBrandConfig();
+        const [cfg, studioDefaultsRaw] = await Promise.all([
+          readPersistedBrandConfig(),
+          readRawStudioDefaultsFile(STUDIO_DEFAULTS_FILE),
+        ]);
+        const hadNoMusicBefore = cfg.musicTracks.length === 0;
         if (!cfg.musicTracks.includes(safeFilename)) {
           cfg.musicTracks = [...cfg.musicTracks, safeFilename];
-          await writePersistedBrandConfig(cfg);
         }
+        // Auto-activate music on first upload unless user explicitly turned it off
+        if (studioDefaultsRaw.raw.brandMusicEnabled !== false || hadNoMusicBefore) {
+          cfg.musicEnabled = true;
+        }
+        await writePersistedBrandConfig(cfg);
 
         res.json({
           ok: true,
@@ -21456,6 +21614,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             sizeBytes: st.size,
             url: `/api/brand/music/${encodeURIComponent(safeFilename)}`,
           },
+          defaults: cfg,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Fon müziği yüklenemedi.';
@@ -21531,6 +21690,19 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           : {}),
       };
       await writePersistedBrandConfig(next);
+      // Mirror brand channel settings into studio-defaults.json for unified persistence
+      await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
+        ...(typeof body.introEnabled === 'boolean' ? { brandIntroEnabled: next.introEnabled } : {}),
+        ...(typeof body.introSec === 'number' ? { brandIntroSec: next.introSec } : {}),
+        ...(typeof body.outroEnabled === 'boolean' ? { brandOutroEnabled: next.outroEnabled } : {}),
+        ...(typeof body.outroSec === 'number' ? { brandOutroSec: next.outroSec } : {}),
+        ...(typeof body.musicEnabled === 'boolean' ? { brandMusicEnabled: next.musicEnabled } : {}),
+        ...(typeof body.musicDuckDb === 'number' ? { brandMusicDuckDb: next.musicDuckDb } : {}),
+        ...(typeof body.outroTitle === 'string' ? { brandOutroTitle: next.outroTitle } : {}),
+        ...(typeof body.outroSubtitle === 'string'
+          ? { brandOutroSubtitle: next.outroSubtitle }
+          : {}),
+      }).catch(() => undefined);
       res.json({ ok: true, defaults: next });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Marka ayarları kaydedilemedi.';

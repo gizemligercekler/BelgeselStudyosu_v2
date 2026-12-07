@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CameraMotionType,
   ChapterTitleEntry,
@@ -6,6 +6,7 @@ import {
   DEFAULT_CHAPTER_TITLE_STYLE,
   DEFAULT_EDITOR_SETTINGS,
   DEFAULT_PLAN_PREFERENCES,
+  DEFAULT_STUDIO_DEFAULTS,
   DEFAULT_STUDIO_FLOW_SETTINGS,
   DEFAULT_SUBTITLE_STYLE,
   DEFAULT_ZOOM_SPEED_PER_SEC,
@@ -19,6 +20,7 @@ import {
   PlanPreferences,
   SceneMediaType,
   SfxEvent,
+  StudioDefaults,
   StudioFlowSettings,
   SubtitleSourceMode,
   SubtitleStyleConfig,
@@ -65,11 +67,14 @@ import {
   alignImagesWithTranscript,
   buildProjectAudioUrl,
   clearTranscriptionCache,
+  fetchBrandStatus,
   fetchServerHealth,
+  fetchStudioDefaults,
   initProjectFolder,
   loadProjectTimeline,
   resetProjectPlanMedia,
   RetryNotice,
+  saveStudioDefaults,
   TranscribeProgress,
   transcribeAudioInChunks,
 } from './services/editorApi';
@@ -247,6 +252,14 @@ export default function App() {
         typeof raw?.sfxVolumeDb === 'number'
           ? raw.sfxVolumeDb
           : DEFAULT_STUDIO_FLOW_SETTINGS.sfxVolumeDb,
+      enableRealSfx:
+        typeof raw?.enableRealSfx === 'boolean'
+          ? raw.enableRealSfx
+          : DEFAULT_STUDIO_FLOW_SETTINGS.enableRealSfx ?? true,
+      realSfxMasterDb:
+        typeof raw?.realSfxMasterDb === 'number' && Number.isFinite(raw.realSfxMasterDb)
+          ? raw.realSfxMasterDb
+          : DEFAULT_STUDIO_FLOW_SETTINGS.realSfxMasterDb ?? -14,
       enableAiVideoAudio:
         typeof raw?.enableAiVideoAudio === 'boolean'
           ? raw.enableAiVideoAudio
@@ -298,8 +311,48 @@ export default function App() {
   });
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [planMediaResetConfirmOpen, setPlanMediaResetConfirmOpen] = useState(false);
+  const [backupAiImagesBeforeReset, setBackupAiImagesBeforeReset] = useState(true);
   const [isResettingPlanMedia, setIsResettingPlanMedia] = useState(false);
   const [planMediaResetError, setPlanMediaResetError] = useState<string | null>(null);
+  const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>({
+    ...DEFAULT_STUDIO_DEFAULTS,
+  });
+  const [playerVolume, setPlayerVolume] = useState<number>(() => {
+    if (typeof savedPrefs?.playerVolume === 'number' && Number.isFinite(savedPrefs.playerVolume)) {
+      return Math.max(0, Math.min(1, savedPrefs.playerVolume));
+    }
+    try {
+      const raw = window.localStorage.getItem('belgeselci_player_audio_prefs_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { volume?: unknown };
+        if (typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)) {
+          return Math.max(0, Math.min(1, parsed.volume));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_STUDIO_DEFAULTS.playerVolume;
+  });
+  const [playerMuted, setPlayerMuted] = useState<boolean>(() => {
+    if (typeof savedPrefs?.playerMuted === 'boolean') {
+      return savedPrefs.playerMuted;
+    }
+    try {
+      const raw = window.localStorage.getItem('belgeselci_player_audio_prefs_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { muted?: unknown };
+        if (typeof parsed.muted === 'boolean') return parsed.muted;
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_STUDIO_DEFAULTS.playerMuted;
+  });
+  const studioDefaultsHydratedRef = useRef(false);
+  const lastSyncedDefaultsSigRef = useRef<string>('');
+  const pendingDefaultsPatchRef = useRef<Partial<StudioDefaults>>({});
+  const defaultsSaveTimerRef = useRef<number | null>(null);
 
   // Audio state (original file is NEVER modified or re-encoded)
   const [audioFile, setAudioFile] = useState<File | null>(null);
@@ -348,7 +401,10 @@ export default function App() {
     if (sessMode === 'off' || sessMode === 'highlights' || sessMode === 'all') {
       return sessMode;
     }
-    return 'off';
+    if (savedPrefs?.burnSubtitles === true || saved?.burnSubtitles === true) {
+      return 'off';
+    }
+    return DEFAULT_STUDIO_DEFAULTS.kineticSubtitleMode;
   });
   const [selectiveSubtitles, setSelectiveSubtitles] = useState<DialogueSubtitleEntry[]>(
     Array.isArray(saved?.selectiveSubtitles) ? saved.selectiveSubtitles : []
@@ -370,7 +426,9 @@ export default function App() {
   const [burnChapterTitles, setBurnChapterTitles] = useState<boolean>(
     typeof savedPrefs?.burnChapterTitles === 'boolean'
       ? savedPrefs.burnChapterTitles
-      : Boolean(saved?.burnChapterTitles)
+      : typeof saved?.burnChapterTitles === 'boolean'
+        ? saved.burnChapterTitles
+        : DEFAULT_STUDIO_DEFAULTS.chaptersEnabled
   );
   const [chapterTitleStyle, setChapterTitleStyle] = useState<ChapterTitleStyleConfig>(() => {
     const raw = {
@@ -436,15 +494,135 @@ export default function App() {
     summaryLabel: string;
   } | null>(null);
 
-  // Check server health once on mount & subscribe to global reachability updates
+  // Check server health once on mount & hydrate persistent server studio-defaults + brand status
   useEffect(() => {
+    let active = true;
     const unsub = subscribeServerReachable(setServerOnline);
     void fetchServerHealth().then((h) => {
+      if (!active) return;
       setHasServerGeminiKey(h.hasServerGeminiKey);
       setHasDeepgramKey(h.hasDeepgramKey);
     });
-    return unsub;
+
+    void Promise.all([
+      fetchStudioDefaults().catch(() => null),
+      fetchBrandStatus().catch(() => null),
+    ]).then(([defaultsRes, brandRes]) => {
+      if (!active) return;
+      const mergedDefaults: StudioDefaults = {
+        ...DEFAULT_STUDIO_DEFAULTS,
+        ...(defaultsRes?.defaults || {}),
+        ...(brandRes?.defaults
+          ? {
+              brandIntroSec: brandRes.defaults.introSec ?? DEFAULT_STUDIO_DEFAULTS.brandIntroSec,
+              brandOutroSec: brandRes.defaults.outroSec ?? DEFAULT_STUDIO_DEFAULTS.brandOutroSec,
+              brandMusicDuckDb:
+                brandRes.defaults.musicDuckDb ?? DEFAULT_STUDIO_DEFAULTS.brandMusicDuckDb,
+            }
+          : {}),
+      };
+      setStudioDefaults(mergedDefaults);
+
+      // Apply server-persisted studio-defaults.json (or smart defaults when no local prefs exist)
+      if (defaultsRes?.hasPersistedFile || !savedPrefs) {
+        const nextZoomSpeed = Math.max(
+          0.001,
+          Math.min(0.01, Number(((mergedDefaults.zoomRate || 0.25) / 100).toFixed(6)))
+        );
+        setKineticSubtitleMode(mergedDefaults.kineticSubtitleMode);
+        setBurnChapterTitles(mergedDefaults.chaptersEnabled);
+        setZoomSpeedPerSec(nextZoomSpeed);
+        setPlayerVolume(mergedDefaults.playerVolume);
+        setPlayerMuted(mergedDefaults.playerMuted);
+        if (typeof mergedDefaults.burnSubtitles === 'boolean') {
+          setBurnSubtitles(mergedDefaults.burnSubtitles);
+        }
+        if (
+          mergedDefaults.subtitleSourceMode === 'selective' ||
+          mergedDefaults.subtitleSourceMode === 'full'
+        ) {
+          setSubtitleSourceMode(mergedDefaults.subtitleSourceMode);
+        }
+        setStudioFlow((prev) => ({
+          ...prev,
+          enableAiVideoAudio: mergedDefaults.ambientAudioEnabled,
+          ...(typeof mergedDefaults.aiVideoAudioVolumeDb === 'number'
+            ? { aiVideoAudioVolumeDb: mergedDefaults.aiVideoAudioVolumeDb }
+            : {}),
+          enableSfx: mergedDefaults.syntheticSfxEnabled,
+          ...(typeof mergedDefaults.sfxVolumeDb === 'number'
+            ? { sfxVolumeDb: mergedDefaults.sfxVolumeDb }
+            : {}),
+          enableRealSfx: mergedDefaults.realSfxEnabled,
+          realSfxMasterDb: mergedDefaults.realSfxMasterDb,
+        }));
+        if (
+          mergedDefaults.llmProvider ||
+          mergedDefaults.alignmentModel ||
+          mergedDefaults.customLlmBaseUrl !== undefined ||
+          mergedDefaults.customLlmModel !== undefined
+        ) {
+          setSettings((prev) => ({
+            ...prev,
+            ...(mergedDefaults.llmProvider ? { llmProvider: mergedDefaults.llmProvider } : {}),
+            ...(mergedDefaults.alignmentModel ? { alignmentModel: mergedDefaults.alignmentModel } : {}),
+            ...(typeof mergedDefaults.customLlmBaseUrl === 'string' &&
+            mergedDefaults.customLlmBaseUrl.trim()
+              ? { customLlmBaseUrl: mergedDefaults.customLlmBaseUrl }
+              : {}),
+            ...(typeof mergedDefaults.customLlmModel === 'string' &&
+            mergedDefaults.customLlmModel.trim()
+              ? { customLlmModel: mergedDefaults.customLlmModel }
+              : {}),
+          }));
+        }
+      }
+
+      // Mark hydration finished after React commits hydrated state so mount never echoes a spurious POST
+      window.setTimeout(() => {
+        if (!active) return;
+        studioDefaultsHydratedRef.current = true;
+      }, 100);
+    });
+
+    return () => {
+      active = false;
+      unsub();
+      if (defaultsSaveTimerRef.current !== null) {
+        window.clearTimeout(defaultsSaveTimerRef.current);
+        defaultsSaveTimerRef.current = null;
+      }
+    };
   }, []);
+
+  const scheduleSaveStudioDefaults = useCallback((patch: Partial<StudioDefaults>) => {
+    pendingDefaultsPatchRef.current = {
+      ...pendingDefaultsPatchRef.current,
+      ...patch,
+    };
+    setStudioDefaults((prev) => ({ ...prev, ...patch }));
+    if (defaultsSaveTimerRef.current !== null) {
+      window.clearTimeout(defaultsSaveTimerRef.current);
+    }
+    defaultsSaveTimerRef.current = window.setTimeout(() => {
+      defaultsSaveTimerRef.current = null;
+      const toSend = pendingDefaultsPatchRef.current;
+      pendingDefaultsPatchRef.current = {};
+      if (Object.keys(toSend).length === 0) return;
+      void saveStudioDefaults(toSend).catch(() => {
+        // Offline/transient error — localStorage still retains user settings
+      });
+    }, 400);
+  }, []);
+
+  const handleChangePlayerAudioPrefs = useCallback(
+    (prefs: { playerVolume: number; playerMuted: boolean }) => {
+      const clampedVol = Math.max(0, Math.min(1, Number(prefs.playerVolume) || 0));
+      setPlayerVolume(clampedVol);
+      setPlayerMuted(Boolean(prefs.playerMuted));
+    },
+    []
+  );
 
   // While the studio server is unreachable, quietly check /api/health every 5s
   // so the offline banner disappears automatically once studyoyu_baslat.bat is running again.
@@ -486,7 +664,7 @@ export default function App() {
       });
   }, [activeView, activeStep, scenes.length, projectSlug, audioFileName, srtFileName, timingPlanFileName]);
 
-  // Auto-save durable user preferences (survives page reloads AND "Yeni Kurgu Başlat" resets)
+  // Auto-save durable user preferences (survives page reloads AND "Yeni Kurgu Başlat" / "Plan & Medyayı Sıfırla")
   useEffect(() => {
     try {
       const prefsPayload: PersistedUserPreferences = {
@@ -500,10 +678,43 @@ export default function App() {
         settings,
         planPrefs,
         studioFlow,
+        playerVolume,
+        playerMuted,
       };
       window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefsPayload));
     } catch {
       // Ignore storage quota errors
+    }
+
+    // Debounced (~400ms) sync of channel preferences to server disk (belgeselci/studio-defaults.json)
+    const serverPatch: Partial<StudioDefaults> = {
+      kineticSubtitleMode,
+      chaptersEnabled: burnChapterTitles,
+      ambientAudioEnabled: studioFlow.enableAiVideoAudio !== false,
+      aiVideoAudioVolumeDb: studioFlow.aiVideoAudioVolumeDb,
+      syntheticSfxEnabled: studioFlow.enableSfx === true,
+      sfxVolumeDb: studioFlow.sfxVolumeDb,
+      realSfxEnabled: studioFlow.enableRealSfx !== false,
+      realSfxMasterDb:
+        typeof studioFlow.realSfxMasterDb === 'number' ? studioFlow.realSfxMasterDb : -14,
+      zoomRate: Number((zoomSpeedPerSec * 100).toFixed(4)),
+      playerVolume: Number(playerVolume.toFixed(3)),
+      playerMuted,
+      burnSubtitles,
+      subtitleSourceMode,
+      llmProvider: settings.llmProvider || 'gemini',
+      alignmentModel: settings.alignmentModel || DEFAULT_EDITOR_SETTINGS.alignmentModel,
+      customLlmBaseUrl: settings.customLlmBaseUrl || '',
+      customLlmModel: settings.customLlmModel || '',
+    };
+    const sig = JSON.stringify(serverPatch);
+    if (!studioDefaultsHydratedRef.current) {
+      lastSyncedDefaultsSigRef.current = sig;
+      return;
+    }
+    if (sig !== lastSyncedDefaultsSigRef.current) {
+      lastSyncedDefaultsSigRef.current = sig;
+      scheduleSaveStudioDefaults(serverPatch);
     }
   }, [
     zoomSpeedPerSec,
@@ -516,6 +727,9 @@ export default function App() {
     settings,
     planPrefs,
     studioFlow,
+    playerVolume,
+    playerMuted,
+    scheduleSaveStudioDefaults,
   ]);
 
   // Auto-save active project session to localStorage
@@ -1247,9 +1461,15 @@ export default function App() {
 
     try {
       let deletedFilesCount = 0;
+      let backedUpAiImages = 0;
+      let skippedDuplicateAiImages = 0;
       if (projectSlug.trim()) {
-        const res = await resetProjectPlanMedia(projectSlug.trim());
+        const res = await resetProjectPlanMedia(projectSlug.trim(), {
+          backupAiImagesToLibrary: backupAiImagesBeforeReset,
+        });
         deletedFilesCount = res.deletedFilesCount || 0;
+        backedUpAiImages = res.backedUpAiImages || 0;
+        skippedDuplicateAiImages = res.skippedDuplicateAiImages || 0;
       }
 
       abortControllerRef.current?.abort();
@@ -1266,12 +1486,24 @@ export default function App() {
       }
       setPlanResetNonce((n) => n + 1);
       setPlanMediaResetConfirmOpen(false);
-      notifySuccess(
-        'Plan ve proje medyaları sıfırlandı',
-        projectSlug.trim()
-          ? `Transkript, bölüm başlıkları, seçme altyazı ve ayarlarınız korundu (${deletedFilesCount} eski proje medya dosyası temizlendi).`
-          : 'Sahne planı ve zaman çizelgesi temizlendi; transkript, bölüm başlıkları, seçme altyazı ve ayarlarınız korundu.'
-      );
+      if (backedUpAiImages > 0) {
+        notifySuccess(
+          'Plan sıfırlandı ve YZ görselleri yedeklendi',
+          `✅ ${backedUpAiImages} YZ görseli arşive yedeklendi ve plan sıfırlandı! Arşiv yöneticisinden tek tıkla indeksleyebilirsiniz.`
+        );
+      } else if (backupAiImagesBeforeReset && skippedDuplicateAiImages > 0) {
+        notifySuccess(
+          'Plan ve proje medyaları sıfırlandı',
+          `Projedeki ${skippedDuplicateAiImages} YZ görseli zaten arşivinizde kayıtlı olduğu için duplikasyon olmadan korundu (${deletedFilesCount} dosya temizlendi).`
+        );
+      } else {
+        notifySuccess(
+          'Plan ve proje medyaları sıfırlandı',
+          projectSlug.trim()
+            ? `Transkript, bölüm başlıkları, ses ve tüm kanal ayarlarınız korundu (${deletedFilesCount} eski proje medya dosyası temizlendi).`
+            : 'Sahne planı ve zaman çizelgesi temizlendi; transkript, bölüm başlıkları, ses ve tüm kanal ayarlarınız korundu.'
+        );
+      }
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Plan ve proje medyaları sıfırlanırken hata oluştu.';
@@ -1686,6 +1918,7 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
         onResetPlanAndMedia={() => {
           setPlanMediaResetError(null);
+          setBackupAiImagesBeforeReset(true);
           setPlanMediaResetConfirmOpen(true);
         }}
         onResetSession={() => setResetConfirmOpen(true)}
@@ -1720,6 +1953,7 @@ export default function App() {
             onHasDataChange={setHasPreprodData}
             onRequestResetPlanMedia={() => {
               setPlanMediaResetError(null);
+              setBackupAiImagesBeforeReset(true);
               setPlanMediaResetConfirmOpen(true);
             }}
             onRequestClearAll={() => setResetConfirmOpen(true)}
@@ -1805,6 +2039,9 @@ export default function App() {
             autopilotPlan={workflowEvaluation.autopilotPlan}
             externalMediaCacheBust={externalMediaCacheBust}
             openRetouchRequestNonce={openRetouchRequestNonce}
+            initialPlayerVolume={playerVolume}
+            initialPlayerMuted={playerMuted}
+            onChangePlayerAudioPrefs={handleChangePlayerAudioPrefs}
             onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
             onOpenAutopilot={handleOpenAutopilot}
             onChangeZoomSpeed={handleChangeZoomSpeed}
@@ -1850,6 +2087,8 @@ export default function App() {
             scenes={scenes}
             sfxTrack={sfxTrack}
             studioFlow={studioFlow}
+            studioDefaults={studioDefaults}
+            onPatchStudioDefaults={scheduleSaveStudioDefaults}
             onEnsureProjectSlug={handleEnsureProjectSlug}
             onReattachAudio={handleReattachAudio}
             onChangeAudioFileName={setAudioFileName}
@@ -1948,16 +2187,35 @@ export default function App() {
             </p>
 
             <div className="mt-4 space-y-3">
+              {/* Auto-backup generated AI images before reset (checked by default) */}
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-sky-400/35 bg-sky-500/[0.08] p-3 transition-colors hover:bg-sky-500/[0.12]">
+                <input
+                  type="checkbox"
+                  checked={backupAiImagesBeforeReset}
+                  disabled={isResettingPlanMedia}
+                  onChange={(e) => setBackupAiImagesBeforeReset(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-sky-400"
+                />
+                <span className="text-xs leading-relaxed text-sky-100">
+                  <strong className="font-semibold text-sky-200">
+                    Silmeden önce bu projede üretilmiş YZ görsellerini kişisel arşivime (<code className="font-mono text-[11px]">_yz_arsiv</code>) yedekle
+                  </strong>
+                  <span className="mt-0.5 block text-[11px] text-sky-200/80">
+                    Yalnızca üretilmiş YZ görselleri SHA-256 ile duplikasyonsuz kurtarılır (motion MP4 ve stok kopyaları hariç).
+                  </span>
+                </span>
+              </label>
+
               <div className="rounded-md border border-emerald-500/25 bg-emerald-500/[0.07] p-3">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
                   ✅ Korunacaklar (Dokunulmaz)
                 </p>
-                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-emerald-100/90">
-                  <li>Transkript ve ses dosyası (SRT / segmentler)</li>
-                  <li>Bölüm Başlıkları (tüm bölüm başlıkları)</li>
-                  <li>Seçme Altyazı verileri</li>
-                  <li>Tüm stil, akış, AI Küratör ve API ayarları</li>
-                  <li>⭐ Kendi Arşivim (media-library &amp; arşiv klasörleri)</li>
+                <p className="mt-1.5 text-xs leading-relaxed text-emerald-100/95">
+                  Transkript, bölüm başlıkları, ses, tüm kanal ayarlarınız, logonuz, müzikleriniz ve yedeklenen YZ görselleri korunur.
+                </p>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-emerald-100/85">
+                  <li>Kinetik altyazı, Intro/Outro, fon müziği, gerçek SFX &amp; LLM/Colab tercihleri</li>
+                  <li>⭐ Kendi Arşivim (media-library &amp; <code className="font-mono">_yz_arsiv</code>)</li>
                 </ul>
               </div>
 

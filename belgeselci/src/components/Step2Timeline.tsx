@@ -172,6 +172,9 @@ interface Step2TimelineProps {
   autopilotPlan?: AutopilotPlan;
   externalMediaCacheBust?: number;
   openRetouchRequestNonce?: number;
+  initialPlayerVolume?: number;
+  initialPlayerMuted?: boolean;
+  onChangePlayerAudioPrefs?: (prefs: { playerVolume: number; playerMuted: boolean }) => void;
   onOpenWorkflowGuide?: () => void;
   onOpenAutopilot?: () => void;
   onChangeZoomSpeed: (nextSpeed: number) => void;
@@ -395,7 +398,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   totalAudioDuration,
   zoomSpeedPerSec,
   burnSubtitles,
-  kineticSubtitleMode = 'off',
+  kineticSubtitleMode = 'highlights',
   subtitleStyle,
   subtitleSourceLabel,
   burnChapterTitles,
@@ -426,6 +429,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   autopilotPlan: externalAutopilotPlan,
   externalMediaCacheBust = 0,
   openRetouchRequestNonce = 0,
+  initialPlayerVolume,
+  initialPlayerMuted,
+  onChangePlayerAudioPrefs,
   onOpenWorkflowGuide,
   onOpenAutopilot,
   onChangeZoomSpeed,
@@ -465,11 +471,38 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
   // Persistent Player Volume & Mute Controls (controls both preview narration audio and video clip audio)
   const initialAudioPrefs = useMemo(() => loadPlayerAudioPrefs(), []);
-  const [playerVolume, setPlayerVolume] = useState<number>(initialAudioPrefs.volume);
-  const [isPlayerMuted, setIsPlayerMuted] = useState<boolean>(initialAudioPrefs.muted);
-  const lastNonZeroVolumeRef = useRef<number>(
-    initialAudioPrefs.volume > 0.01 ? initialAudioPrefs.volume : 0.85
+  const [playerVolume, setPlayerVolume] = useState<number>(() =>
+    typeof initialPlayerVolume === 'number' && Number.isFinite(initialPlayerVolume)
+      ? Math.max(0, Math.min(1, initialPlayerVolume))
+      : initialAudioPrefs.volume
   );
+  const [isPlayerMuted, setIsPlayerMuted] = useState<boolean>(() =>
+    typeof initialPlayerMuted === 'boolean' ? initialPlayerMuted : initialAudioPrefs.muted
+  );
+  const lastNonZeroVolumeRef = useRef<number>(
+    (typeof initialPlayerVolume === 'number' && initialPlayerVolume > 0.01
+      ? initialPlayerVolume
+      : initialAudioPrefs.volume) > 0.01
+      ? typeof initialPlayerVolume === 'number' && initialPlayerVolume > 0.01
+        ? initialPlayerVolume
+        : initialAudioPrefs.volume
+      : 0.85
+  );
+
+  // Sync external server hydration (GET /api/studio-defaults) into local player audio controls
+  useEffect(() => {
+    if (typeof initialPlayerVolume === 'number' && Number.isFinite(initialPlayerVolume)) {
+      const clamped = Math.max(0, Math.min(1, initialPlayerVolume));
+      setPlayerVolume((prev) => (Math.abs(prev - clamped) > 0.001 ? clamped : prev));
+      if (clamped > 0.01) lastNonZeroVolumeRef.current = clamped;
+    }
+  }, [initialPlayerVolume]);
+
+  useEffect(() => {
+    if (typeof initialPlayerMuted === 'boolean') {
+      setIsPlayerMuted((prev) => (prev !== initialPlayerMuted ? initialPlayerMuted : prev));
+    }
+  }, [initialPlayerMuted]);
 
   useEffect(() => {
     try {
@@ -483,26 +516,30 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   }, [playerVolume, isPlayerMuted]);
 
   const handleTogglePlayerMute = useCallback(() => {
-    setIsPlayerMuted((prev) => {
-      const nextMuted = !prev;
-      if (!nextMuted && playerVolume <= 0.001) {
-        setPlayerVolume(lastNonZeroVolumeRef.current || 0.85);
-      }
-      return nextMuted;
-    });
-  }, [playerVolume]);
-
-  const handleChangePlayerVolumePct = useCallback((pct: number) => {
-    const clampedPct = Math.max(0, Math.min(100, Math.round(pct)));
-    const nextVol = clampedPct / 100;
-    setPlayerVolume(nextVol);
-    if (nextVol > 0.001) {
-      lastNonZeroVolumeRef.current = nextVol;
-      setIsPlayerMuted(false);
-    } else {
-      setIsPlayerMuted(true);
+    const nextMuted = !isPlayerMuted;
+    let nextVol = playerVolume;
+    if (!nextMuted && playerVolume <= 0.001) {
+      nextVol = lastNonZeroVolumeRef.current || 0.85;
+      setPlayerVolume(nextVol);
     }
-  }, []);
+    setIsPlayerMuted(nextMuted);
+    onChangePlayerAudioPrefs?.({ playerVolume: nextVol, playerMuted: nextMuted });
+  }, [isPlayerMuted, playerVolume, onChangePlayerAudioPrefs]);
+
+  const handleChangePlayerVolumePct = useCallback(
+    (pct: number) => {
+      const clampedPct = Math.max(0, Math.min(100, Math.round(pct)));
+      const nextVol = clampedPct / 100;
+      const nextMuted = nextVol <= 0.001;
+      setPlayerVolume(nextVol);
+      if (!nextMuted) {
+        lastNonZeroVolumeRef.current = nextVol;
+      }
+      setIsPlayerMuted(nextMuted);
+      onChangePlayerAudioPrefs?.({ playerVolume: nextVol, playerMuted: nextMuted });
+    },
+    [onChangePlayerAudioPrefs]
+  );
 
   // Faz 2 & 3B Hybrid UI states
   const [openStockPickerSceneId, setOpenStockPickerSceneId] = useState<string | null>(null);

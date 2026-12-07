@@ -19,6 +19,7 @@ api_keys.txt
 projects/*
 !projects/.gitkeep
 brand-assets/
+belgeselci/studio-defaults.json
 AIStudioBot/ciktilar/
 AIStudioBot/ceviriler_cache.json
 AIStudioBot/chrome_profile/

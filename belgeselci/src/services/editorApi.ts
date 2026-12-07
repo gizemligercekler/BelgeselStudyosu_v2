@@ -15,6 +15,7 @@ import {
   StockMediaCandidate,
   StockMediaKind,
   StockMediaSource,
+  StudioDefaults,
   StudioFlowSettings,
   TimelineScene,
   TimingPlanEntry,
@@ -2411,19 +2412,60 @@ export interface ResetProjectPlanMediaResponse {
   deletedFilesCount: number;
   removedTimelineJson: boolean;
   projectPath: string;
+  backedUpAiImages?: number;
+  skippedDuplicateAiImages?: number;
+  backupDir?: string;
 }
 
 export async function resetProjectPlanMedia(
-  projectSlug: string
+  projectSlug: string,
+  options?: { backupAiImagesToLibrary?: boolean }
 ): Promise<ResetProjectPlanMediaResponse> {
+  const backupAiImagesToLibrary = options?.backupAiImagesToLibrary !== false;
   const result = await runSingleFetch<ResetProjectPlanMediaResponse>(
     `/api/projects/${encodeURIComponent(projectSlug)}/reset-plan-media`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ backupAiImagesToLibrary }),
     },
     'Plan ve medya sıfırlama'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface StudioDefaultsResponse {
+  ok: boolean;
+  hasPersistedFile: boolean;
+  defaults: StudioDefaults;
+}
+
+export async function fetchStudioDefaults(): Promise<StudioDefaultsResponse> {
+  const result = await runSingleFetch<StudioDefaultsResponse>(
+    '/api/studio-defaults',
+    { method: 'GET' },
+    'Stüdyo varsayılanlarını okuma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function saveStudioDefaults(
+  patch: Partial<StudioDefaults>
+): Promise<{ ok: boolean; defaults: StudioDefaults }> {
+  const result = await runSingleFetch<{ ok: boolean; defaults: StudioDefaults }>(
+    '/api/studio-defaults',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Stüdyo varsayılanlarını kaydetme'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);
@@ -3173,11 +3215,13 @@ export interface BrandUploadLogoResponse {
   logoFilename: string;
   logoUrl: string;
   sizeBytes: number;
+  defaults?: Partial<BrandPackagingConfig>;
 }
 
 export interface BrandUploadMusicResponse {
   ok: boolean;
   track: BrandMusicTrackInfo;
+  defaults?: Partial<BrandPackagingConfig>;
 }
 
 export interface BrandRenderClipsResponse {

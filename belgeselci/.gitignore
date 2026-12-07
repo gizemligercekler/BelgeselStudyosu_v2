@@ -8,3 +8,4 @@ logs/
 .env*
 !.env.example
 scripts/.cache/
+studio-defaults.json

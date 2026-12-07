@@ -47,6 +47,7 @@ import {
   RealSfxConfig,
   SfxEvent,
   SfxLibraryStatusResponse,
+  StudioDefaults,
   StudioFlowSettings,
   SubtitleSourceMode,
   SubtitleStyleConfig,
@@ -120,6 +121,8 @@ interface Step3ExportProps {
   scenes: TimelineScene[];
   sfxTrack?: SfxEvent[];
   studioFlow?: StudioFlowSettings;
+  studioDefaults?: StudioDefaults;
+  onPatchStudioDefaults?: (patch: Partial<StudioDefaults>) => void;
   onEnsureProjectSlug?: (preferredName?: string) => Promise<string>;
   onReattachAudio?: (file: File) => void;
   onChangeAudioFileName: (name: string) => void;
@@ -151,7 +154,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   totalAudioDuration,
   zoomSpeedPerSec,
   burnSubtitles,
-  kineticSubtitleMode = 'off',
+  kineticSubtitleMode = 'highlights',
   transcriptSegments,
   selectiveSubtitles,
   subtitleSourceMode,
@@ -163,6 +166,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   scenes,
   sfxTrack = [],
   studioFlow,
+  studioDefaults,
+  onPatchStudioDefaults,
   onEnsureProjectSlug,
   onReattachAudio,
   onChangeAudioFileName,
@@ -511,6 +516,20 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       void saveBrandConfig(next).catch(() => undefined);
       return next;
     });
+    if (onPatchStudioDefaults) {
+      const defaultsPatch: Partial<StudioDefaults> = {};
+      if (typeof patch.introEnabled === 'boolean') defaultsPatch.brandIntroEnabled = patch.introEnabled;
+      if (typeof patch.introSec === 'number') defaultsPatch.brandIntroSec = patch.introSec;
+      if (typeof patch.outroEnabled === 'boolean') defaultsPatch.brandOutroEnabled = patch.outroEnabled;
+      if (typeof patch.outroSec === 'number') defaultsPatch.brandOutroSec = patch.outroSec;
+      if (typeof patch.musicEnabled === 'boolean') defaultsPatch.brandMusicEnabled = patch.musicEnabled;
+      if (typeof patch.musicDuckDb === 'number') defaultsPatch.brandMusicDuckDb = patch.musicDuckDb;
+      if (typeof patch.outroTitle === 'string') defaultsPatch.brandOutroTitle = patch.outroTitle;
+      if (typeof patch.outroSubtitle === 'string') defaultsPatch.brandOutroSubtitle = patch.outroSubtitle;
+      if (Object.keys(defaultsPatch).length > 0) {
+        onPatchStudioDefaults(defaultsPatch);
+      }
+    }
   };
 
   const orderedBrandMusicTracks = useMemo(() => {
@@ -545,6 +564,25 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       const res = await uploadBrandLogo(file);
       setBrandHasLogo(res.hasLogo);
       setBrandLogoUrl(res.logoUrl);
+      // Auto-enable Intro & Outro when logo is uploaded unless user explicitly turned them off
+      const autoIntro =
+        typeof res.defaults?.introEnabled === 'boolean'
+          ? res.defaults.introEnabled
+          : studioDefaults?.brandIntroEnabled !== false;
+      const autoOutro =
+        typeof res.defaults?.outroEnabled === 'boolean'
+          ? res.defaults.outroEnabled
+          : studioDefaults?.brandOutroEnabled !== false;
+      setBrandConfig((prev) => ({
+        ...prev,
+        ...(res.defaults || {}),
+        introEnabled: autoIntro,
+        outroEnabled: autoOutro,
+      }));
+      onPatchStudioDefaults?.({
+        brandIntroEnabled: autoIntro,
+        brandOutroEnabled: autoOutro,
+      });
     } catch (err) {
       setBrandActionError(err instanceof Error ? err.message : 'Kanal logosu yüklenemedi.');
     } finally {
@@ -558,16 +596,23 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     setBrandActionError(null);
     setIsUploadingBrandMusic(true);
     try {
+      const hadNoMusicBefore = brandMusicPool.length === 0;
       const addedTracks: BrandMusicTrackInfo[] = [];
+      let latestDefaults: Partial<BrandPackagingConfig> | undefined;
       for (const f of list) {
         const res = await uploadBrandMusic(f);
         addedTracks.push(res.track);
+        if (res.defaults) latestDefaults = res.defaults;
       }
       if (addedTracks.length > 0) {
         setBrandMusicPool((prev) => {
           const existing = new Set(prev.map((t) => t.filename));
           return [...prev, ...addedTracks.filter((t) => !existing.has(t.filename))];
         });
+        const nextMusicEnabled =
+          typeof latestDefaults?.musicEnabled === 'boolean'
+            ? latestDefaults.musicEnabled
+            : hadNoMusicBefore || studioDefaults?.brandMusicEnabled !== false;
         setBrandConfig((prev) => {
           const existingSelected = new Set(prev.musicTracks || []);
           const nextTracks = [
@@ -576,12 +621,14 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           ];
           const next: BrandPackagingConfig = {
             ...prev,
-            musicEnabled: true,
+            ...(latestDefaults || {}),
+            musicEnabled: nextMusicEnabled,
             musicTracks: nextTracks,
           };
           void saveBrandConfig(next).catch(() => undefined);
           return next;
         });
+        onPatchStudioDefaults?.({ brandMusicEnabled: nextMusicEnabled });
       }
     } catch (err) {
       setBrandActionError(err instanceof Error ? err.message : 'Fon müziği yüklenemedi.');

@@ -217,6 +217,53 @@ export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
   musicOutroFadeOutSec: 2.5,
 };
 
+export interface StudioDefaults {
+  kineticSubtitleMode: KineticSubtitleMode;
+  chaptersEnabled: boolean;
+  ambientAudioEnabled: boolean;
+  syntheticSfxEnabled: boolean;
+  realSfxEnabled: boolean;
+  realSfxMasterDb: number;
+  brandIntroEnabled: boolean;
+  brandIntroSec: number;
+  brandOutroEnabled: boolean;
+  brandOutroSec: number;
+  brandMusicEnabled: boolean;
+  brandMusicDuckDb: number;
+  zoomRate: number; // percent per second (0.25 => 0.25%/sn <=> 0.0025 decimal/sn)
+  playerVolume: number; // 0..1
+  playerMuted: boolean;
+  burnSubtitles?: boolean;
+  subtitleSourceMode?: SubtitleSourceMode;
+  aiVideoAudioVolumeDb?: number;
+  sfxVolumeDb?: number;
+  brandOutroTitle?: string;
+  brandOutroSubtitle?: string;
+  llmProvider?: LlmProviderMode;
+  alignmentModel?: string;
+  customLlmBaseUrl?: string;
+  customLlmModel?: string;
+  updatedAt?: string;
+}
+
+export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
+  kineticSubtitleMode: 'highlights',
+  chaptersEnabled: true,
+  ambientAudioEnabled: true,
+  syntheticSfxEnabled: false,
+  realSfxEnabled: true,
+  realSfxMasterDb: -14,
+  brandIntroEnabled: true,
+  brandIntroSec: 5,
+  brandOutroEnabled: true,
+  brandOutroSec: 10,
+  brandMusicEnabled: true,
+  brandMusicDuckDb: -24,
+  zoomRate: 0.25,
+  playerVolume: 1.0,
+  playerMuted: false,
+};
+
 export type StudioAutomationMode = 'auto' | 'manual';
 
 export type SceneMediaRatios = Record<SceneMediaType, number>;
@@ -584,6 +631,8 @@ export interface PersistedUserPreferences {
   settings: EditorSettings;
   planPrefs: PlanPreferences;
   studioFlow?: StudioFlowSettings;
+  playerVolume?: number;
+  playerMuted?: boolean;
 }
 
 export interface PersistedSession {
