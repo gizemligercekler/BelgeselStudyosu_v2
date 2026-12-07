@@ -37,6 +37,7 @@ import {
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   DialogueSubtitleEntry,
+  KineticSubtitleMode,
   SfxEvent,
   StudioFlowSettings,
   SubtitleSourceMode,
@@ -52,6 +53,11 @@ import {
   generateExportReadme,
   generateRenderPy,
 } from '../utils/exportBundle';
+import {
+  buildKineticCueGroups,
+  extractTimedWordsFromSegments,
+  generateKineticAss,
+} from '../utils/kineticSubtitles';
 import { chaptersToTxt, segmentsToSrt } from '../utils/mediaUtils';
 import {
   formatMMSS,
@@ -85,6 +91,7 @@ interface Step3ExportProps {
   totalAudioDuration: number;
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
+  kineticSubtitleMode?: KineticSubtitleMode;
   transcriptSegments: TranscriptSegment[];
   selectiveSubtitles: DialogueSubtitleEntry[];
   subtitleSourceMode: SubtitleSourceMode;
@@ -100,6 +107,7 @@ interface Step3ExportProps {
   onReattachAudio?: (file: File) => void;
   onChangeAudioFileName: (name: string) => void;
   onToggleSubtitles: (enabled: boolean) => void;
+  onChangeKineticSubtitleMode?: (mode: KineticSubtitleMode) => void;
   onChangeSubtitleSourceMode: (mode: SubtitleSourceMode) => void;
   onChangeSubtitleStyle: (style: SubtitleStyleConfig) => void;
   onToggleChapterTitles: (enabled: boolean) => void;
@@ -115,7 +123,7 @@ interface Step3ExportProps {
   onBackToTimeline: () => void;
 }
 
-type PreviewTab = 'readme' | 'render' | 'timeline' | 'subtitles' | 'chapters';
+type PreviewTab = 'readme' | 'render' | 'timeline' | 'subtitles' | 'kinetic' | 'chapters';
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
   projectSlug = '',
@@ -124,6 +132,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   totalAudioDuration,
   zoomSpeedPerSec,
   burnSubtitles,
+  kineticSubtitleMode = 'off',
   transcriptSegments,
   selectiveSubtitles,
   subtitleSourceMode,
@@ -139,6 +148,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onReattachAudio,
   onChangeAudioFileName,
   onToggleSubtitles,
+  onChangeKineticSubtitleMode,
   onChangeSubtitleSourceMode,
   onChangeSubtitleStyle,
   onToggleChapterTitles,
@@ -333,13 +343,43 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     onChangeSfxTrack(sfxTrack.filter((ev) => ev.id !== id));
   };
 
+  const kineticSourceSegments = useMemo(
+    () => (transcriptSegments.length > 0 ? transcriptSegments : activeSubtitleSegments),
+    [transcriptSegments, activeSubtitleSegments]
+  );
+
+  const kineticTimingMeta = useMemo(
+    () => extractTimedWordsFromSegments(kineticSourceSegments),
+    [kineticSourceSegments]
+  );
+
+  const kineticCueGroups = useMemo(() => {
+    if (kineticSubtitleMode === 'off' || kineticSourceSegments.length === 0) return [];
+    return buildKineticCueGroups(kineticSourceSegments, {
+      mode: kineticSubtitleMode,
+      scenes,
+      chapterTitles,
+    });
+  }, [kineticSubtitleMode, kineticSourceSegments, scenes, chapterTitles]);
+
+  const kineticAssStr = useMemo(
+    () => (kineticCueGroups.length > 0 ? generateKineticAss(kineticCueGroups) : ''),
+    [kineticCueGroups]
+  );
+
   const hasSubtitlesAvailable = activeSubtitleSegments.length > 0;
-  const effectiveBurnSubtitles = burnSubtitles && hasSubtitlesAvailable;
+  const hasKineticAvailable = kineticSourceSegments.length > 0;
+  const effectiveKineticSubtitles =
+    kineticSubtitleMode !== 'off' && kineticAssStr.trim().length > 0;
+  const effectiveBurnSubtitles = !effectiveKineticSubtitles && burnSubtitles && hasSubtitlesAvailable;
   const hasChaptersAvailable = chapterTitles.length > 0;
   const effectiveBurnChapters = burnChapterTitles && hasChaptersAvailable;
   const { fadeInMs: chFadeInMs, fadeOutMs: chFadeOutMs } = getChapterFadeTiming(chapterTitleStyle);
   const packageFileCount =
-    3 + (effectiveBurnSubtitles ? 1 : 0) + (effectiveBurnChapters ? 1 : 0);
+    3 +
+    (effectiveBurnSubtitles ? 1 : 0) +
+    (effectiveKineticSubtitles ? 1 : 0) +
+    (effectiveBurnChapters ? 1 : 0);
   const isUsingSelective =
     subtitleSourceMode === 'selective' && selectiveSubtitles.length > 0;
 
@@ -360,7 +400,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           chapterTitles,
           chapterTitleStyle,
           sfxTrack,
-          studioFlow
+          studioFlow,
+          effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
+          effectiveKineticSubtitles
         ),
         null,
         2
@@ -377,6 +419,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       chapterTitleStyle,
       sfxTrack,
       studioFlow,
+      effectiveKineticSubtitles,
+      kineticSubtitleMode,
     ]
   );
 
@@ -403,7 +447,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         scenes.length,
         zoomSpeedPerSec,
         effectiveBurnSubtitles,
-        effectiveBurnChapters
+        effectiveBurnChapters,
+        effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
+        effectiveKineticSubtitles
       ),
     [
       audioFileName,
@@ -412,15 +458,19 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       zoomSpeedPerSec,
       effectiveBurnSubtitles,
       effectiveBurnChapters,
+      effectiveKineticSubtitles,
+      kineticSubtitleMode,
     ]
   );
 
   const currentTab: PreviewTab =
     activeTab === 'subtitles' && !effectiveBurnSubtitles
       ? 'readme'
-      : activeTab === 'chapters' && !effectiveBurnChapters
+      : activeTab === 'kinetic' && !effectiveKineticSubtitles
         ? 'readme'
-        : activeTab;
+        : activeTab === 'chapters' && !effectiveBurnChapters
+          ? 'readme'
+          : activeTab;
 
   const activeContent =
     currentTab === 'timeline'
@@ -429,9 +479,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         ? renderPyStr
         : currentTab === 'subtitles'
           ? subtitlesSrtStr
-          : currentTab === 'chapters'
-            ? chaptersAssStr
-            : readmeStr;
+          : currentTab === 'kinetic'
+            ? kineticAssStr
+            : currentTab === 'chapters'
+              ? chaptersAssStr
+              : readmeStr;
 
   const activeFileName =
     currentTab === 'timeline'
@@ -440,9 +492,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         ? 'render.py'
         : currentTab === 'subtitles'
           ? 'subtitles.srt'
-          : currentTab === 'chapters'
-            ? 'chapters.ass'
-            : 'README.md';
+          : currentTab === 'kinetic'
+            ? 'kinetic_subtitles.ass'
+            : currentTab === 'chapters'
+              ? 'chapters.ass'
+              : 'README.md';
 
   const handleDownloadZip = async () => {
     setIsDownloading(true);
@@ -460,7 +514,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         chapterTitleStyle,
         sfxTrack,
         studioFlow,
-        serverRenderPy
+        serverRenderPy,
+        effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
+        effectiveKineticSubtitles ? kineticAssStr : ''
       );
       setDownloadedOnce(true);
     } finally {
@@ -639,13 +695,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               enableAiVideoAudio: aiVideoAudioEnabled,
               aiVideoAudioVolumeDb,
             }
-          : undefined
+          : undefined,
+        effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
+        effectiveKineticSubtitles
       );
 
       const startedRes = await startFinalProjectRender(slug, {
         timeline: timelinePayload,
         subtitlesSrt: effectiveBurnSubtitles ? subtitlesSrtStr : null,
         chaptersAss: effectiveBurnChapters ? chaptersAssStr : null,
+        kineticSubtitlesAss: effectiveKineticSubtitles ? kineticAssStr : null,
         cpu: renderUseCpu,
         noSfx: !renderIncludeSfx || !sfxEnabled || sfxTrack.length === 0,
         noAiAudio: !aiVideoAudioEnabled,
@@ -697,6 +756,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             {effectiveBurnSubtitles && (
               <>
                 , <span className="font-mono text-[#CBD5E1]">subtitles.srt</span>
+              </>
+            )}
+            {effectiveKineticSubtitles && (
+              <>
+                , <span className="font-mono text-[#F5C451]">kinetic_subtitles.ass</span>
               </>
             )}
             {effectiveBurnChapters && (
@@ -1059,9 +1123,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           <div>
             <p className="text-[11px] text-[#64748B]">Altyazı</p>
             <p className="mt-1 font-mono text-xs text-[#F1F5F9]">
-              {effectiveBurnSubtitles
-                ? `${isUsingSelective ? 'Seçme' : 'Tam'} (${activeSubtitleSegments.length} satır)`
-                : 'Kapalı'}
+              {effectiveKineticSubtitles
+                ? `${kineticSubtitleMode === 'highlights' ? '✨ Kinetik Vurgu' : '🎬 Kinetik Tam'} (${kineticCueGroups.length} grup)`
+                : effectiveBurnSubtitles
+                  ? `${isUsingSelective ? 'Seçme .SRT' : 'Tam .SRT'} (${activeSubtitleSegments.length} satır)`
+                  : 'Kapalı'}
             </p>
           </div>
           <div>
@@ -1088,16 +1154,20 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             <div className="flex items-start gap-2.5">
               <Subtitles
                 className={`mt-0.5 h-4 w-4 shrink-0 ${
-                  effectiveBurnSubtitles ? 'text-[#D99B26]' : 'text-[#64748B]'
+                  effectiveKineticSubtitles
+                    ? 'text-[#F5C451]'
+                    : effectiveBurnSubtitles
+                      ? 'text-[#D99B26]'
+                      : 'text-[#64748B]'
                 }`}
               />
               <div>
                 <p className="text-xs font-medium text-[#E2E8F0]">
-                  Videoya Altyazı Göm (İsteğe Bağlı)
+                  Videoya Altyazı Göm (Kinetik Kelime Vurgulu veya Özel .SRT)
                 </p>
                 <p className="mt-0.5 text-[11px] text-[#94A3B8]">
-                  Açık olduğunda pakete <span className="font-mono text-[#CBD5E1]">subtitles.srt</span> ve seçtiğiniz
-                  yazı stili eklenir; <span className="font-mono text-[#CBD5E1]">render.py</span> 1080p videoya birebir işler.
+                  Kinetik mod seçildiğinde <span className="font-mono text-[#FDE68A]">kinetic_subtitles.ass</span> otomatik
+                  üretilir ve söylenen kelime 1080p videoda altın vurgulu olarak işlenir.
                 </p>
               </div>
             </div>
@@ -1117,18 +1187,108 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   type="button"
                   role="switch"
                   aria-checked={effectiveBurnSubtitles}
-                  onClick={() => onToggleSubtitles(!burnSubtitles)}
+                  onClick={() => {
+                    if (effectiveBurnSubtitles) {
+                      onToggleSubtitles(false);
+                    } else {
+                      onChangeKineticSubtitleMode?.('off');
+                      onToggleSubtitles(true);
+                    }
+                  }}
                   className={`flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
                     effectiveBurnSubtitles
                       ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#F1F5F9]'
                       : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
                   }`}
                 >
-                  <span>{effectiveBurnSubtitles ? 'Altyazı Açık' : 'Altyazı Kapalı'}</span>
+                  <span>{effectiveBurnSubtitles ? 'Klasik .SRT Açık' : 'Klasik .SRT'}</span>
                 </button>
               )}
             </div>
           </div>
+
+          {/* 3-Mode Kinetic Documentary Subtitle Selector */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <button
+              type="button"
+              onClick={() => {
+                onChangeKineticSubtitleMode?.('off');
+                onToggleSubtitles(false);
+              }}
+              className={`rounded-md border px-3 py-2 text-left transition-colors ${
+                kineticSubtitleMode === 'off' && !effectiveBurnSubtitles
+                  ? 'border-white/30 bg-[#1A2230] text-[#F1F5F9]'
+                  : 'border-white/[0.08] bg-[#131924]/70 text-[#94A3B8] hover:border-white/[0.16] hover:text-[#E2E8F0]'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span>Kapalı</span>
+                {kineticSubtitleMode === 'off' && !effectiveBurnSubtitles && (
+                  <Check className="h-3.5 w-3.5 text-[#D99B26]" />
+                )}
+              </div>
+              <p className="mt-0.5 text-[10px] text-[#64748B]">
+                Videoya altyazı gömülmez
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={!hasKineticAvailable}
+              onClick={() => onChangeKineticSubtitleMode?.('highlights')}
+              className={`rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                kineticSubtitleMode === 'highlights'
+                  ? 'border-[#F5C451]/70 bg-[#F5C451]/15 text-[#FEF3C7]'
+                  : 'border-white/[0.08] bg-[#131924]/70 text-[#CBD5E1] hover:border-[#F5C451]/40'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-xs font-semibold">
+                <span>✨ Kinetik Vurgu Anları</span>
+                <span className="rounded bg-[#F5C451]/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#F5C451]">
+                  Önerilen
+                </span>
+              </div>
+              <p className="mt-0.5 text-[10px] text-[#94A3B8]">
+                Alıntı, soru, tarih ve vurucu anlarda altın kelime vurgusu (~%20–30)
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={!hasKineticAvailable}
+              onClick={() => onChangeKineticSubtitleMode?.('all')}
+              className={`rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                kineticSubtitleMode === 'all'
+                  ? 'border-[#F5C451]/70 bg-[#F5C451]/15 text-[#FEF3C7]'
+                  : 'border-white/[0.08] bg-[#131924]/70 text-[#CBD5E1] hover:border-[#F5C451]/40'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span>🎬 Tam Kinetik Altyazı</span>
+                {kineticSubtitleMode === 'all' && (
+                  <Check className="h-3.5 w-3.5 text-[#F5C451]" />
+                )}
+              </div>
+              <p className="mt-0.5 text-[10px] text-[#94A3B8]">
+                Belgesel boyunca 3–6 kelimelik akıcı kelime vurgusu
+              </p>
+            </button>
+          </div>
+
+          {effectiveKineticSubtitles && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#F5C451]/30 bg-[#F5C451]/[0.07] px-3 py-2 text-[11px] text-[#FDE68A]">
+              <span>
+                <strong>kinetic_subtitles.ass</strong> hazır ·{' '}
+                <span className="font-mono">{kineticCueGroups.length}</span> temiz belgesel grubu ·{' '}
+                {kineticTimingMeta.hasNativeWordTimestamps
+                  ? 'Deepgram milisaniye kelime senkronu aktif'
+                  : '0-AI ağırlıklı kelime-zaman dağıtıcısı aktif'}
+              </span>
+              <span className="text-[10px] text-[#CBD5E1]">
+                Alt-orta hizalama (chapters.ass ile çakışmasız)
+              </span>
+            </div>
+          )}
 
           {effectiveBurnSubtitles && (
             <div className="space-y-3 border-t border-white/[0.06] pt-3">
@@ -1992,6 +2152,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   , <span className="font-mono text-[#94A3B8]">subtitles.srt</span>
                 </>
               )}
+              {effectiveKineticSubtitles && (
+                <>
+                  , <span className="font-mono text-[#F5C451]">kinetic_subtitles.ass</span>
+                </>
+              )}
               {effectiveBurnChapters && (
                 <>
                   , <span className="font-mono text-[#94A3B8]">chapters.ass</span>
@@ -2076,6 +2241,20 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               >
                 <Subtitles className="h-3.5 w-3.5 text-[#D99B26]" />
                 <span>subtitles.srt</span>
+              </button>
+            )}
+            {effectiveKineticSubtitles && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('kinetic')}
+                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  currentTab === 'kinetic'
+                    ? 'bg-[#1A2230] text-[#FEF3C7]'
+                    : 'text-[#94A3B8] hover:text-[#FEF3C7]'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#F5C451]" />
+                <span>kinetic_subtitles.ass</span>
               </button>
             )}
             {effectiveBurnChapters && (

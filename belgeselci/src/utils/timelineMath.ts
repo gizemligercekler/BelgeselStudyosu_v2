@@ -797,18 +797,36 @@ export function shiftTimelineFromSec(
     transitionDurationSec
   );
 
-  // 2. Shift transcript segments >= fromSec
+  // 2. Shift transcript segments >= fromSec (including native Deepgram word timestamps when present)
   const shiftedTranscript: TranscriptSegment[] = transcript.map((seg) => {
+    const shiftWords = (words: TranscriptSegment['words']) =>
+      Array.isArray(words)
+        ? words.map((w) => {
+            if (w.start >= safeFrom - 1e-6) {
+              const start = Number(Math.max(0, w.start + safeDelta).toFixed(3));
+              const end = Number(Math.max(start + 0.04, w.end + safeDelta).toFixed(3));
+              return { ...w, start, end };
+            }
+            if (w.end > safeFrom + 1e-6) {
+              const end = Number(Math.max(w.start + 0.04, w.end + safeDelta).toFixed(3));
+              return { ...w, end };
+            }
+            return { ...w };
+          })
+        : undefined;
+
     if (seg.startSec >= safeFrom - 1e-6) {
       affectedCounts.transcript += 1;
       const startSec = round2(Math.max(0, seg.startSec + safeDelta));
       const endSec = round2(Math.max(startSec + 0.05, seg.endSec + safeDelta));
-      return { ...seg, startSec, endSec };
+      const words = shiftWords(seg.words);
+      return { ...seg, startSec, endSec, ...(words ? { words } : {}) };
     }
     if (seg.endSec > safeFrom + 1e-6) {
       affectedCounts.transcript += 1;
       const endSec = round2(Math.max(seg.startSec + 0.05, seg.endSec + safeDelta));
-      return { ...seg, endSec };
+      const words = shiftWords(seg.words);
+      return { ...seg, endSec, ...(words ? { words } : {}) };
     }
     return { ...seg };
   });

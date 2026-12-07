@@ -595,7 +595,31 @@ export async function transcribeAudioInChunks(
       const endSec = round2(Math.max(startSec + 0.05, Number(seg.endSec) || 0));
       const text = String(seg.text || '').trim();
       if (text && endSec > startSec) {
-        normalizedChunkSegments.push({ startSec, endSec, text });
+        const rawWords = Array.isArray(seg.words) ? seg.words : [];
+        const normalizedWords = rawWords
+          .map((w) => {
+            const wordText = String(w?.word || w?.punctuated_word || '').trim();
+            const punctuated = typeof w?.punctuated_word === 'string' ? w.punctuated_word.trim() : '';
+            const wStart = Number(w?.start);
+            const wEnd = Number(w?.end);
+            if (!wordText || !Number.isFinite(wStart) || !Number.isFinite(wEnd)) return null;
+            const safeStart = Number(Math.max(0, wStart).toFixed(3));
+            const safeEnd = Number(Math.max(safeStart + 0.04, wEnd).toFixed(3));
+            return {
+              word: wordText,
+              ...(punctuated ? { punctuated_word: punctuated } : {}),
+              start: safeStart,
+              end: safeEnd,
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+
+        normalizedChunkSegments.push({
+          startSec,
+          endSec,
+          text,
+          ...(normalizedWords.length > 0 ? { words: normalizedWords } : {}),
+        });
       }
     }
 
@@ -2005,6 +2029,7 @@ export async function saveProjectTimeline(
     timeline: ExportTimelinePayload;
     subtitlesSrt?: string | null;
     chaptersAss?: string | null;
+    kineticSubtitlesAss?: string | null;
   }
 ): Promise<SaveTimelineResponse> {
   const result = await runSingleFetch<SaveTimelineResponse>(
@@ -2722,6 +2747,7 @@ export async function startFinalProjectRender(
     timeline?: ExportTimelinePayload;
     subtitlesSrt?: string | null;
     chaptersAss?: string | null;
+    kineticSubtitlesAss?: string | null;
     cpu?: boolean;
     noSfx?: boolean;
     noAiAudio?: boolean;
@@ -2829,6 +2855,7 @@ export async function runProjectAiStudioBot(
     timeline?: ExportTimelinePayload;
     subtitlesSrt?: string | null;
     chaptersAss?: string | null;
+    kineticSubtitlesAss?: string | null;
   }
 ): Promise<AiStudioBotStatusResponse> {
   const result = await runSingleFetch<AiStudioBotStatusResponse>(

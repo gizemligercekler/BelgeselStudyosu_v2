@@ -2208,10 +2208,18 @@ interface DeepgramListenResponse {
   };
 }
 
+interface RawRelativeWord {
+  word: string;
+  punctuated_word?: string;
+  start: number;
+  end: number;
+}
+
 interface RawRelativeSegment {
   start: number;
   end: number;
   text: string;
+  words?: RawRelativeWord[];
 }
 
 const SENTENCE_END_RE = /[.!?…]["'”’)\]]*$/;
@@ -2235,15 +2243,22 @@ function splitUtteranceBySentences(utt: DeepgramUtterance): RawRelativeSegment[]
 
   const out: RawRelativeSegment[] = [];
   let tokens: string[] = [];
+  let segWords: RawRelativeWord[] = [];
   let segStart = -1;
   let segEnd = -1;
 
   const flush = () => {
     const text = tokens.join(' ').replace(/\s+/g, ' ').trim();
     if (text && Number.isFinite(segStart) && Number.isFinite(segEnd) && segEnd > segStart) {
-      out.push({ start: segStart, end: segEnd, text });
+      out.push({
+        start: segStart,
+        end: segEnd,
+        text,
+        ...(segWords.length > 0 ? { words: segWords } : {}),
+      });
     }
     tokens = [];
+    segWords = [];
     segStart = -1;
     segEnd = -1;
   };
@@ -2258,6 +2273,12 @@ function splitUtteranceBySentences(utt: DeepgramUtterance): RawRelativeSegment[]
     if (segStart < 0) segStart = wStart;
     segEnd = Math.max(segEnd, wEnd);
     tokens.push(token);
+    segWords.push({
+      word: String(w.word || token).trim() || token,
+      ...(w.punctuated_word ? { punctuated_word: String(w.punctuated_word).trim() } : {}),
+      start: wStart,
+      end: Math.max(wStart + 0.04, wEnd),
+    });
 
     if (SENTENCE_END_RE.test(token)) {
       flush();
@@ -2292,6 +2313,7 @@ function extractDeepgramRelativeSegments(data: DeepgramListenResponse): RawRelat
 
   // Tier 2: Paragraphs -> Sentences
   const paragraphs = firstAlt?.paragraphs?.paragraphs;
+  const altWords = Array.isArray(firstAlt?.words) ? firstAlt.words : [];
   if (Array.isArray(paragraphs) && paragraphs.length > 0) {
     for (const para of paragraphs) {
       const sentences = Array.isArray(para.sentences) ? para.sentences : [];
@@ -2300,7 +2322,29 @@ function extractDeepgramRelativeSegments(data: DeepgramListenResponse): RawRelat
         const start = Number(s.start);
         const end = Number(s.end);
         if (text && Number.isFinite(start) && Number.isFinite(end) && end > start) {
-          rawSegments.push({ start, end, text });
+          const matchedWords: RawRelativeWord[] = [];
+          if (altWords.length > 0) {
+            for (const w of altWords) {
+              const token = String(w.punctuated_word || w.word || '').trim();
+              const wStart = Number(w.start);
+              const wEnd = Number(w.end);
+              if (!token || !Number.isFinite(wStart) || !Number.isFinite(wEnd)) continue;
+              if (wStart >= start - 0.08 && wEnd <= end + 0.08) {
+                matchedWords.push({
+                  word: String(w.word || token).trim() || token,
+                  ...(w.punctuated_word ? { punctuated_word: String(w.punctuated_word).trim() } : {}),
+                  start: wStart,
+                  end: Math.max(wStart + 0.04, wEnd),
+                });
+              }
+            }
+          }
+          rawSegments.push({
+            start,
+            end,
+            text,
+            ...(matchedWords.length > 0 ? { words: matchedWords } : {}),
+          });
         }
       }
     }
@@ -2311,15 +2355,22 @@ function extractDeepgramRelativeSegments(data: DeepgramListenResponse): RawRelat
   const words = firstAlt?.words;
   if (Array.isArray(words) && words.length > 0) {
     let tokens: string[] = [];
+    let segWords: RawRelativeWord[] = [];
     let segStart = -1;
     let segEnd = -1;
 
     const flush = () => {
       const text = tokens.join(' ').replace(/\s+/g, ' ').trim();
       if (text && Number.isFinite(segStart) && Number.isFinite(segEnd) && segEnd > segStart) {
-        rawSegments.push({ start: segStart, end: segEnd, text });
+        rawSegments.push({
+          start: segStart,
+          end: segEnd,
+          text,
+          ...(segWords.length > 0 ? { words: segWords } : {}),
+        });
       }
       tokens = [];
+      segWords = [];
       segStart = -1;
       segEnd = -1;
     };
@@ -2334,6 +2385,12 @@ function extractDeepgramRelativeSegments(data: DeepgramListenResponse): RawRelat
       if (segStart < 0) segStart = wStart;
       segEnd = Math.max(segEnd, wEnd);
       tokens.push(token);
+      segWords.push({
+        word: String(w.word || token).trim() || token,
+        ...(w.punctuated_word ? { punctuated_word: String(w.punctuated_word).trim() } : {}),
+        start: wStart,
+        end: Math.max(wStart + 0.04, wEnd),
+      });
 
       if ((tokens.length >= 8 && SENTENCE_END_RE.test(token)) || tokens.length >= 12) {
         flush();
@@ -10342,7 +10399,12 @@ async function startServer() {
       const dgData = (await dgRes.json()) as DeepgramListenResponse;
       const relativeSegments = extractDeepgramRelativeSegments(dgData);
       const maxChunkEndSec = chunkOffsetSec + chunkDurationSec + 0.5;
-      const segments: Array<{ startSec: number; endSec: number; text: string }> = [];
+      const segments: Array<{
+        startSec: number;
+        endSec: number;
+        text: string;
+        words?: RawRelativeWord[];
+      }> = [];
 
       for (const seg of relativeSegments) {
         const text = seg.text.trim();
@@ -10358,7 +10420,32 @@ async function startServer() {
         const endSec = Number(clampedEnd.toFixed(2));
 
         if (endSec <= startSec) continue;
-        segments.push({ startSec, endSec, text });
+
+        const offsetWords: RawRelativeWord[] = [];
+        if (Array.isArray(seg.words) && seg.words.length > 0) {
+          for (const w of seg.words) {
+            const wStartRaw = Math.max(
+              chunkOffsetSec,
+              Math.min(maxChunkEndSec, w.start + chunkOffsetSec)
+            );
+            const wEndRaw = Math.min(maxChunkEndSec, Math.max(wStartRaw + 0.04, w.end + chunkOffsetSec));
+            const wStart = Number(wStartRaw.toFixed(3));
+            const wEnd = Number(Math.max(wStart + 0.04, wEndRaw).toFixed(3));
+            offsetWords.push({
+              word: w.word,
+              ...(w.punctuated_word ? { punctuated_word: w.punctuated_word } : {}),
+              start: wStart,
+              end: wEnd,
+            });
+          }
+        }
+
+        segments.push({
+          startSec,
+          endSec,
+          text,
+          ...(offsetWords.length > 0 ? { words: offsetWords } : {}),
+        });
       }
 
       segments.sort((a, b) => a.startSec - b.startSec);
@@ -14370,6 +14457,7 @@ KURALLAR:
         timeline?: Record<string, unknown>;
         subtitlesSrt?: string | null;
         chaptersAss?: string | null;
+        kineticSubtitlesAss?: string | null;
       };
 
       if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
@@ -14432,6 +14520,14 @@ KURALLAR:
         if (assPath) {
           await fsp.writeFile(assPath, body.chaptersAss, 'utf-8');
           savedFiles.push('chapters.ass');
+        }
+      }
+
+      if (typeof body.kineticSubtitlesAss === 'string' && body.kineticSubtitlesAss.trim().length > 0) {
+        const kineticAssPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
+        if (kineticAssPath) {
+          await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
+          savedFiles.push('kinetic_subtitles.ass');
         }
       }
 
@@ -19474,6 +19570,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         timeline?: Record<string, unknown>;
         subtitlesSrt?: string | null;
         chaptersAss?: string | null;
+        kineticSubtitlesAss?: string | null;
         cpu?: boolean;
         noSfx?: boolean;
         noAiAudio?: boolean;
@@ -19567,6 +19664,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const assPath = resolveSafePathWithin(projectDir, 'chapters.ass');
         if (assPath) {
           await fsp.writeFile(assPath, body.chaptersAss, 'utf-8');
+        }
+      }
+
+      if (typeof body.kineticSubtitlesAss === 'string' && body.kineticSubtitlesAss.trim().length > 0) {
+        const kineticAssPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
+        if (kineticAssPath) {
+          await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
         }
       }
 
@@ -20077,6 +20181,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         timeline?: Record<string, unknown>;
         subtitlesSrt?: string | null;
         chaptersAss?: string | null;
+        kineticSubtitlesAss?: string | null;
       };
 
       const task: AiStudioBotTaskServer =
@@ -20114,6 +20219,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       if (typeof body.chaptersAss === 'string' && body.chaptersAss.trim().length > 0) {
         const assPath = resolveSafePathWithin(projectDir, 'chapters.ass');
         if (assPath) await fsp.writeFile(assPath, body.chaptersAss, 'utf-8');
+      }
+      if (typeof body.kineticSubtitlesAss === 'string' && body.kineticSubtitlesAss.trim().length > 0) {
+        const kineticAssPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
+        if (kineticAssPath) await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
       }
 
       const job: AiStudioBotJobState = {

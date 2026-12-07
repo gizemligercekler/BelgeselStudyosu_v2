@@ -13,6 +13,7 @@ import {
   EditorSettings,
   formatActiveLlmLabel,
   GeneratedScenePlanItem,
+  KineticSubtitleMode,
   PersistedSession,
   PersistedUserPreferences,
   PlanPreferences,
@@ -338,6 +339,17 @@ export default function App() {
       ? savedPrefs.burnSubtitles
       : Boolean(saved?.burnSubtitles)
   );
+  const [kineticSubtitleMode, setKineticSubtitleMode] = useState<KineticSubtitleMode>(() => {
+    const prefMode = savedPrefs?.kineticSubtitleMode;
+    if (prefMode === 'off' || prefMode === 'highlights' || prefMode === 'all') {
+      return prefMode;
+    }
+    const sessMode = saved?.kineticSubtitleMode;
+    if (sessMode === 'off' || sessMode === 'highlights' || sessMode === 'all') {
+      return sessMode;
+    }
+    return 'off';
+  });
   const [selectiveSubtitles, setSelectiveSubtitles] = useState<DialogueSubtitleEntry[]>(
     Array.isArray(saved?.selectiveSubtitles) ? saved.selectiveSubtitles : []
   );
@@ -480,6 +492,7 @@ export default function App() {
       const prefsPayload: PersistedUserPreferences = {
         zoomSpeedPerSec,
         burnSubtitles,
+        kineticSubtitleMode,
         subtitleSourceMode,
         subtitleStyle,
         burnChapterTitles,
@@ -495,6 +508,7 @@ export default function App() {
   }, [
     zoomSpeedPerSec,
     burnSubtitles,
+    kineticSubtitleMode,
     subtitleSourceMode,
     subtitleStyle,
     burnChapterTitles,
@@ -513,6 +527,7 @@ export default function App() {
         totalAudioDuration,
         zoomSpeedPerSec,
         burnSubtitles,
+        kineticSubtitleMode,
         subtitleSourceMode,
         subtitleStyle,
         selectiveSubtitles,
@@ -537,6 +552,7 @@ export default function App() {
     totalAudioDuration,
     zoomSpeedPerSec,
     burnSubtitles,
+    kineticSubtitleMode,
     subtitleSourceMode,
     subtitleStyle,
     selectiveSubtitles,
@@ -1271,9 +1287,24 @@ export default function App() {
       setSelectiveSubtitles(converted);
       setSelectiveSrtFileName(file.name);
       setSubtitleSourceMode('selective');
+      setKineticSubtitleMode('off');
       setBurnSubtitles(true);
     } catch {
       setErrorMessage('Seçme altyazı dosyası okunamadı.');
+    }
+  };
+
+  const handleToggleClassicSubtitles = (enabled: boolean) => {
+    setBurnSubtitles(enabled);
+    if (enabled) {
+      setKineticSubtitleMode('off');
+    }
+  };
+
+  const handleChangeKineticSubtitleMode = (mode: KineticSubtitleMode) => {
+    setKineticSubtitleMode(mode);
+    if (mode !== 'off') {
+      setBurnSubtitles(false);
     }
   };
 
@@ -1740,6 +1771,7 @@ export default function App() {
             totalAudioDuration={totalAudioDuration}
             zoomSpeedPerSec={zoomSpeedPerSec}
             burnSubtitles={burnSubtitles}
+            kineticSubtitleMode={kineticSubtitleMode}
             subtitleStyle={subtitleStyle}
             subtitleSourceLabel={activeSubtitleSourceLabel}
             burnChapterTitles={burnChapterTitles}
@@ -1767,7 +1799,8 @@ export default function App() {
             onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
             onOpenAutopilot={handleOpenAutopilot}
             onChangeZoomSpeed={handleChangeZoomSpeed}
-            onToggleSubtitles={setBurnSubtitles}
+            onToggleSubtitles={handleToggleClassicSubtitles}
+            onChangeKineticSubtitleMode={handleChangeKineticSubtitleMode}
             onToggleChapterTitles={setBurnChapterTitles}
             onRealignWithHydrogen={handleRealignWithHydrogen}
             onAdjustSceneDuration={handleAdjustSceneDuration}
@@ -1796,6 +1829,7 @@ export default function App() {
             totalAudioDuration={totalAudioDuration}
             zoomSpeedPerSec={zoomSpeedPerSec}
             burnSubtitles={burnSubtitles}
+            kineticSubtitleMode={kineticSubtitleMode}
             transcriptSegments={transcriptSegments}
             selectiveSubtitles={selectiveSubtitles}
             subtitleSourceMode={subtitleSourceMode}
@@ -1810,7 +1844,8 @@ export default function App() {
             onEnsureProjectSlug={handleEnsureProjectSlug}
             onReattachAudio={handleReattachAudio}
             onChangeAudioFileName={setAudioFileName}
-            onToggleSubtitles={setBurnSubtitles}
+            onToggleSubtitles={handleToggleClassicSubtitles}
+            onChangeKineticSubtitleMode={handleChangeKineticSubtitleMode}
             onChangeSubtitleSourceMode={setSubtitleSourceMode}
             onChangeSubtitleStyle={setSubtitleStyle}
             onToggleChapterTitles={setBurnChapterTitles}

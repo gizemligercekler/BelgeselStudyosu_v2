@@ -515,18 +515,29 @@ def build_video_slice_chain(start_frame: int, seg_frames: int, fps: int) -> str:
     )
 
 
+def escape_ffmpeg_filter_path(raw_path: str) -> str:
+    """Escapes Windows drive colons and quotes cleanly for FFmpeg ass='...' filter."""
+    s = raw_path.replace("\\", "/")
+    s = s.replace(":", "\\:")
+    s = s.replace("'", "\\'")
+    return s
+
+
 def build_overlay_suffix(
     t0_sec: float,
     rel_sub_ass: str | None,
     rel_chap_ass: str | None,
+    rel_kinetic_ass: str | None = None,
 ) -> str:
-    if not rel_sub_ass and not rel_chap_ass:
+    if not rel_sub_ass and not rel_chap_ass and not rel_kinetic_ass:
         return ""
     parts = [f"setpts=PTS+{t0_sec:.6f}/TB"]
     if rel_sub_ass:
-        parts.append(f"ass='{rel_sub_ass}'")
+        parts.append(f"ass='{escape_ffmpeg_filter_path(rel_sub_ass)}'")
+    if rel_kinetic_ass:
+        parts.append(f"ass='{escape_ffmpeg_filter_path(rel_kinetic_ass)}'")
     if rel_chap_ass:
-        parts.append(f"ass='{rel_chap_ass}'")
+        parts.append(f"ass='{escape_ffmpeg_filter_path(rel_chap_ass)}'")
     parts.append("setpts=PTS-STARTPTS")
     return "," + ",".join(parts)
 
@@ -717,7 +728,12 @@ def render_segment_job(
     seg_frames = job["frames"]
     out_path: Path = job["out_path"]
     t0_sec: float = job["t0_sec"]
-    overlay_suffix = build_overlay_suffix(t0_sec, job["rel_sub_ass"], job["rel_chap_ass"])
+    overlay_suffix = build_overlay_suffix(
+        t0_sec,
+        job["rel_sub_ass"],
+        job["rel_chap_ass"],
+        job.get("rel_kinetic_ass"),
+    )
 
     if kind == "body":
         if job["a_is_video"]:
@@ -1184,6 +1200,17 @@ def main() -> None:
     burn_chapters = bool(data.get("burnChapterTitles", False))
     chapters_name = str(data.get("chapterTitlesFile") or "chapters.ass")
     chapters_path = resolve_asset_path(chapters_name, base_dir)
+    kinetic_mode = str(data.get("kineticSubtitleMode") or "").strip().lower()
+    raw_kinetic_name = str(data.get("kineticSubtitlesFile") or "").strip()
+    if not raw_kinetic_name and kinetic_mode in ("highlights", "all"):
+        raw_kinetic_name = "kinetic_subtitles.ass"
+    kinetic_path = resolve_asset_path(raw_kinetic_name, base_dir) if raw_kinetic_name else None
+    burn_kinetic = bool(
+        kinetic_path is not None
+        and kinetic_path.exists()
+        and kinetic_path.is_file()
+        and kinetic_path.stat().st_size > 0
+    )
 
     if not scenes:
         print("HATA: timeline.json icinde hic sahne yok.", flush=True)
@@ -1240,6 +1267,12 @@ def main() -> None:
         missing.append(f"Altyazi dosyasi: {subtitle_name}")
     if burn_chapters and not chapters_path.exists():
         missing.append(f"Bolum basliklari dosyasi: {chapters_name}")
+    if kinetic_mode in ("highlights", "all") and raw_kinetic_name and not burn_kinetic:
+        print(
+            f"[UYARI] Kinetik altyazi dosyasi bulunamadi veya bos ({raw_kinetic_name}) -> "
+            f"kinetik altyazi olmadan devam edilecek.",
+            flush=True,
+        )
 
     # Inspect and validate every scene's media sources (v1 + v2)
     parsed_scenes: list[dict] = []
@@ -1361,6 +1394,9 @@ def main() -> None:
     print(f"Kodlayici    : {enc_label} | Paralel Isci: {workers} ({threads_per_worker} thread/isci)", flush=True)
     print(f"Hareket/Gecis: %{zoom_speed * 100:.2f}/sn (7 Kamera Hareketi) + {dissolve_sec:.2f}s Dissolve", flush=True)
     print(f"Altyazi      : {'ACIK (' + subtitle_name + ')' if burn_subtitles else 'KAPALI'}", flush=True)
+    if burn_kinetic and raw_kinetic_name:
+        kin_mode_lbl = kinetic_mode or "ass"
+        print(f"Kinetik Sub  : ACIK ({raw_kinetic_name} | mod={kin_mode_lbl})", flush=True)
     print(f"Bolum Title  : {'ACIK (' + chapters_name + ')' if burn_chapters else 'KAPALI'}", flush=True)
     print("=" * 72, flush=True)
 
@@ -1389,6 +1425,15 @@ def main() -> None:
             chap_intervals = extract_ass_intervals(chap_copy_path)
             if chap_intervals:
                 rel_chap_ass = chap_copy_path.relative_to(base_dir).as_posix()
+
+        kinetic_intervals: list[tuple[float, float]] = []
+        rel_kinetic_ass: str | None = None
+        if burn_kinetic and kinetic_path is not None:
+            kinetic_copy_path = tmp_dir / "kinetic_burn.ass"
+            shutil.copy2(kinetic_path, kinetic_copy_path)
+            kinetic_intervals = extract_ass_intervals(kinetic_copy_path)
+            if kinetic_intervals:
+                rel_kinetic_ass = kinetic_copy_path.relative_to(base_dir).as_posix()
 
         # 2) Kare-hassas (frame-accurate) dilim plani:
         #    [Body 0, Dissolve 0->1, Body 1, Dissolve 1->2, ..., Body N-1]
@@ -1549,6 +1594,7 @@ def main() -> None:
                     "work_weight": float(body_f),
                     "t0_sec": t0_sec,
                     "rel_sub_ass": rel_sub_ass if (rel_sub_ass and has_overlap(sub_intervals, t0_sec, t1_sec)) else None,
+                    "rel_kinetic_ass": rel_kinetic_ass if (rel_kinetic_ass and has_overlap(kinetic_intervals, t0_sec, t1_sec)) else None,
                     "rel_chap_ass": rel_chap_ass if (rel_chap_ass and has_overlap(chap_intervals, t0_sec, t1_sec)) else None,
                     "out_path": out_p,
                 })
@@ -1582,6 +1628,7 @@ def main() -> None:
                     "work_weight": float(tf) * 1.85,
                     "t0_sec": t0_sec,
                     "rel_sub_ass": rel_sub_ass if (rel_sub_ass and has_overlap(sub_intervals, t0_sec, t1_sec)) else None,
+                    "rel_kinetic_ass": rel_kinetic_ass if (rel_kinetic_ass and has_overlap(kinetic_intervals, t0_sec, t1_sec)) else None,
                     "rel_chap_ass": rel_chap_ass if (rel_chap_ass and has_overlap(chap_intervals, t0_sec, t1_sec)) else None,
                     "out_path": out_p,
                 })
@@ -1689,6 +1736,8 @@ def main() -> None:
                             ov_tags = []
                             if finished["rel_sub_ass"]:
                                 ov_tags.append("Altyazi")
+                            if finished.get("rel_kinetic_ass"):
+                                ov_tags.append("Kinetik")
                             if finished["rel_chap_ass"]:
                                 ov_tags.append("Baslik")
                             ov_str = f" [{'+'.join(ov_tags)}]" if ov_tags else ""

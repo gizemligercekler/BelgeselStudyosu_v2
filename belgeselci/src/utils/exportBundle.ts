@@ -8,6 +8,8 @@ import {
   DEFAULT_CHAPTER_TITLE_STYLE,
   DEFAULT_SUBTITLE_STYLE,
   FIXED_DISSOLVE_SEC,
+  KineticSubtitleMode,
+  KineticSubtitleSceneOverride,
   SceneAssetStatus,
   SceneMediaType,
   SceneMotionSpec,
@@ -45,6 +47,8 @@ export interface ExportTimelinePayload {
   burnSubtitles: boolean;
   subtitleFile: string | null;
   subtitleStyle?: SubtitleStyleConfig;
+  kineticSubtitleMode?: KineticSubtitleMode;
+  kineticSubtitlesFile?: string | null;
   burnChapterTitles: boolean;
   chapterTitlesFile: string | null;
   chapterTitleStyle?: ChapterTitleStyleConfig;
@@ -79,6 +83,7 @@ export interface ExportTimelinePayload {
     era?: string;
     imagePrompt?: string;
     clipBudgetChecked?: boolean;
+    kineticSubtitleOverride?: KineticSubtitleSceneOverride;
   }>;
 }
 
@@ -282,9 +287,13 @@ export function buildTimelineJson(
   chapterTitles: ChapterTitleEntry[] = [],
   chapterTitleStyle: ChapterTitleStyleConfig = DEFAULT_CHAPTER_TITLE_STYLE,
   sfxTrack: SfxEvent[] = [],
-  studioFlow?: StudioFlowSettings
+  studioFlow?: StudioFlowSettings,
+  kineticSubtitleMode: KineticSubtitleMode = 'off',
+  hasKineticSubtitles = false
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
+  const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
+  const effectiveBurnClassicSubs = burnSubtitles && !includeKinetic;
   const dissolveDurationSec =
     typeof studioFlow?.transitionDurationSec === 'number' &&
     Number.isFinite(studioFlow.transitionDurationSec) &&
@@ -342,9 +351,18 @@ export function buildTimelineJson(
     dissolveDurationSec,
     resolution: '1920x1080',
     fps: 30,
-    burnSubtitles,
-    subtitleFile: burnSubtitles ? 'subtitles.srt' : null,
-    ...(burnSubtitles ? { subtitleStyle } : {}),
+    burnSubtitles: effectiveBurnClassicSubs,
+    subtitleFile: effectiveBurnClassicSubs ? 'subtitles.srt' : null,
+    ...(effectiveBurnClassicSubs ? { subtitleStyle } : {}),
+    ...(includeKinetic
+      ? {
+          kineticSubtitleMode,
+          kineticSubtitlesFile: 'kinetic_subtitles.ass',
+        }
+      : {
+          kineticSubtitleMode: 'off' as KineticSubtitleMode,
+          kineticSubtitlesFile: null,
+        }),
     burnChapterTitles: includeChapters,
     chapterTitlesFile: includeChapters ? 'chapters.ass' : null,
     ...(includeChapters
@@ -378,6 +396,9 @@ export function buildTimelineJson(
       ...(sc.era ? { era: sc.era } : {}),
       ...(sc.imagePrompt ? { imagePrompt: sc.imagePrompt } : {}),
       ...(sc.clipBudgetChecked === true ? { clipBudgetChecked: true } : {}),
+      ...(sc.kineticSubtitleOverride && sc.kineticSubtitleOverride !== 'auto'
+        ? { kineticSubtitleOverride: sc.kineticSubtitleOverride }
+        : {}),
     })),
   };
 }
@@ -732,14 +753,20 @@ def build_overlay_suffix(
     t0_sec: float,
     rel_sub_ass: str | None,
     rel_chap_ass: str | None,
+    rel_kinetic_ass: str | None = None,
 ) -> str:
-    if not rel_sub_ass and not rel_chap_ass:
+    if not rel_sub_ass and not rel_chap_ass and not rel_kinetic_ass:
         return ""
     parts = [f"setpts=PTS+{t0_sec:.6f}/TB"]
     if rel_sub_ass:
-        parts.append(f"ass='{rel_sub_ass}'")
+        esc_sub = rel_sub_ass.replace("\\\\", "/").replace(":", "\\\\:").replace("'", "\\\\'")
+        parts.append(f"ass='{esc_sub}'")
+    if rel_kinetic_ass:
+        esc_kin = rel_kinetic_ass.replace("\\\\", "/").replace(":", "\\\\:").replace("'", "\\\\'")
+        parts.append(f"ass='{esc_kin}'")
     if rel_chap_ass:
-        parts.append(f"ass='{rel_chap_ass}'")
+        esc_ch = rel_chap_ass.replace("\\\\", "/").replace(":", "\\\\:").replace("'", "\\\\'")
+        parts.append(f"ass='{esc_ch}'")
     parts.append("setpts=PTS-STARTPTS")
     return "," + ",".join(parts)
 
@@ -756,7 +783,9 @@ def render_segment_job(
     seg_frames = job["frames"]
     out_path: Path = job["out_path"]
     t0_sec: float = job["t0_sec"]
-    overlay_suffix = build_overlay_suffix(t0_sec, job["rel_sub_ass"], job["rel_chap_ass"])
+    overlay_suffix = build_overlay_suffix(
+        t0_sec, job["rel_sub_ass"], job["rel_chap_ass"], job.get("rel_kinetic_ass")
+    )
 
     if kind == "body":
         vf = (
@@ -857,6 +886,9 @@ def main() -> None:
     burn_chapters = bool(data.get("burnChapterTitles", False))
     chapters_name = data.get("chapterTitlesFile") or "chapters.ass"
     chapters_path = base_dir / chapters_name
+    kinetic_name = str(data.get("kineticSubtitlesFile") or "").strip()
+    kinetic_path = (base_dir / kinetic_name) if kinetic_name else None
+    has_kinetic = bool(kinetic_path and kinetic_path.exists() and kinetic_path.stat().st_size > 0)
 
     if not scenes:
         print("HATA: timeline.json icinde hic sahne yok.", flush=True)
@@ -950,6 +982,15 @@ def main() -> None:
             if chap_intervals:
                 rel_chap_ass = chap_copy_path.relative_to(base_dir).as_posix()
 
+        kinetic_intervals: list[tuple[float, float]] = []
+        rel_kinetic_ass: str | None = None
+        if has_kinetic and kinetic_path is not None:
+            kin_copy_path = tmp_dir / "kinetic_burn.ass"
+            shutil.copy2(kinetic_path, kin_copy_path)
+            kinetic_intervals = extract_ass_intervals(kin_copy_path)
+            if kinetic_intervals:
+                rel_kinetic_ass = kin_copy_path.relative_to(base_dir).as_posix()
+
         # 2) Kare-hassas (frame-accurate) tek gecisli dilim plani:
         #    [Body 0, Dissolve 0->1, Body 1, Dissolve 1->2, ..., Body N-1]
         #    Toplam kare sayisi timeline ile birebir esittir, sifir kayma!
@@ -1019,6 +1060,7 @@ def main() -> None:
                     "s1": scale_at_frame(sm["s_start"], sm["s_end"], sm["l_frames"], sm["timeline_f"] - 1),
                     "t0_sec": t0_sec,
                     "rel_sub_ass": rel_sub_ass if (rel_sub_ass and has_overlap(sub_intervals, t0_sec, t1_sec)) else None,
+                    "rel_kinetic_ass": rel_kinetic_ass if (rel_kinetic_ass and has_overlap(kinetic_intervals, t0_sec, t1_sec)) else None,
                     "rel_chap_ass": rel_chap_ass if (rel_chap_ass and has_overlap(chap_intervals, t0_sec, t1_sec)) else None,
                     "out_path": out_p,
                 })
@@ -1046,6 +1088,7 @@ def main() -> None:
                     "b_s1": scale_at_frame(sm_next["s_start"], sm_next["s_end"], sm_next["l_frames"], tf - 1),
                     "t0_sec": t0_sec,
                     "rel_sub_ass": rel_sub_ass if (rel_sub_ass and has_overlap(sub_intervals, t0_sec, t1_sec)) else None,
+                    "rel_kinetic_ass": rel_kinetic_ass if (rel_kinetic_ass and has_overlap(kinetic_intervals, t0_sec, t1_sec)) else None,
                     "rel_chap_ass": rel_chap_ass if (rel_chap_ass and has_overlap(chap_intervals, t0_sec, t1_sec)) else None,
                     "out_path": out_p,
                 })
@@ -1260,16 +1303,26 @@ export function generateExportReadme(
   sceneCount: number,
   zoomSpeedPerSec: number,
   burnSubtitles = false,
-  burnChapterTitles = false
+  burnChapterTitles = false,
+  kineticSubtitleMode: KineticSubtitleMode = 'off',
+  hasKineticSubtitles = false
 ): string {
   const cleanAudio = audioFileName.trim();
   const isWav = Boolean(cleanAudio) && /\.(wav|aif|aiff|flac)$/i.test(cleanAudio);
   const outName = isWav ? 'belgesel_1080p.mov' : 'belgesel_1080p.mp4';
+  const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
+  const includeClassicSubs = burnSubtitles && !includeKinetic;
   const extraFiles: string[] = [];
-  if (burnSubtitles) extraFiles.push('`subtitles.srt`');
+  if (includeClassicSubs) extraFiles.push('`subtitles.srt`');
+  if (includeKinetic) extraFiles.push('`kinetic_subtitles.ass`');
   if (burnChapterTitles) extraFiles.push('`chapters.ass`');
   const fileCount = 3 + extraFiles.length;
   const extraFilesList = extraFiles.length > 0 ? `, ${extraFiles.join(', ')}` : '';
+  const subtitleSummary = includeKinetic
+    ? `Kinetik Altyazı Açık (${kineticSubtitleMode === 'highlights' ? 'Akıllı Vurgu Anları' : 'Tüm Video'} — \`kinetic_subtitles.ass\` kelime-senkronize 1920×1080 ASS olarak işlenir)`
+    : includeClassicSubs
+      ? 'Açık (`subtitles.srt` dosyası 1920×1080 piksel-hassas ASS olarak işlenir)'
+      : 'Kapalı';
 
   return `# Belgesel Kurgu Asistanı — Hızlı Tek-Geçişli Render Paketi
 
@@ -1279,7 +1332,7 @@ Bu paket, **Belgesel Kurgu Asistanı** ile hazırladığınız zaman çizelgesin
 - **Ses Dosyası:** ${cleanAudio ? `\`${cleanAudio}\` (${formatMMSS(totalAudioDuration)})` : `Belirtilmedi (Yalnızca 16:9 1080p görüntü · ${formatMMSS(totalAudioDuration)})`}
 - **Görsel Sayısı:** ${sceneCount} adet
 - **Genel Zoom Hızı:** ${formatZoomSpeedPct(zoomSpeedPerSec)} (tüm kliplerde ve 1 sn dissolve boyunca sabit hız)
-- **Videoya Gömülü Altyazı:** ${burnSubtitles ? 'Açık (`subtitles.srt` dosyası 1920×1080 piksel-hassas ASS olarak işlenir)' : 'Kapalı'}
+- **Videoya Gömülü Altyazı:** ${subtitleSummary}
 - **Bölüm Başlıkları (Sol Alt Title):** ${burnChapterTitles ? 'Açık (`chapters.ass` ile sol altta yumuşak belirme/kaybolma efektiyle işlenir)' : 'Kapalı'}
 - **Çıktı Dosyası:** \`${outName}\`${isWav ? ' *(Kayıpsız WAV sesi yeniden kodlamadan korumak için Filmora uyumlu MOV)*' : ''}
 
@@ -1325,10 +1378,13 @@ export async function downloadKurguPaketiZip(
   chapterTitleStyle: ChapterTitleStyleConfig = DEFAULT_CHAPTER_TITLE_STYLE,
   sfxTrack: SfxEvent[] = [],
   studioFlow?: StudioFlowSettings,
-  renderPyOverride?: string | null
+  renderPyOverride?: string | null,
+  kineticSubtitleMode: KineticSubtitleMode = 'off',
+  kineticSubtitlesAss = ''
 ): Promise<void> {
   const zip = new JSZip();
-  const includeSubs = burnSubtitles && transcriptSegments.length > 0;
+  const includeKinetic = kineticSubtitleMode !== 'off' && kineticSubtitlesAss.trim().length > 0;
+  const includeSubs = !includeKinetic && burnSubtitles && transcriptSegments.length > 0;
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
 
   const timelinePayload = buildTimelineJson(
@@ -1342,7 +1398,9 @@ export async function downloadKurguPaketiZip(
     chapterTitles,
     chapterTitleStyle,
     sfxTrack,
-    studioFlow
+    studioFlow,
+    includeKinetic ? kineticSubtitleMode : 'off',
+    includeKinetic
   );
 
   let renderPyContent = typeof renderPyOverride === 'string' && renderPyOverride.trim()
@@ -1370,6 +1428,9 @@ export async function downloadKurguPaketiZip(
   if (includeSubs) {
     zip.file('subtitles.srt', segmentsToSrt(transcriptSegments));
   }
+  if (includeKinetic) {
+    zip.file('kinetic_subtitles.ass', kineticSubtitlesAss);
+  }
   if (includeChapters) {
     zip.file('chapters.ass', generateChaptersAss(chapterTitles, chapterTitleStyle));
   }
@@ -1381,7 +1442,9 @@ export async function downloadKurguPaketiZip(
       scenes.length,
       zoomSpeedPerSec,
       includeSubs,
-      includeChapters
+      includeChapters,
+      includeKinetic ? kineticSubtitleMode : 'off',
+      includeKinetic
     )
   );
 

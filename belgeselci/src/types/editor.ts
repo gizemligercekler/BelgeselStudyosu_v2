@@ -198,11 +198,22 @@ export interface UploadedImage {
   file?: File;
 }
 
+export interface TranscriptWord {
+  word: string;
+  punctuated_word?: string;
+  start: number;
+  end: number;
+}
+
 export interface TranscriptSegment {
   startSec: number;
   endSec: number;
   text: string;
+  words?: TranscriptWord[];
 }
+
+export type KineticSubtitleMode = 'off' | 'highlights' | 'all';
+export type KineticSubtitleSceneOverride = 'auto' | 'force_on' | 'force_off';
 
 export interface TimingPlanEntry {
   orderNumber: number;
@@ -372,6 +383,8 @@ export interface TimelineScene {
   transcriptSnippet?: string;
   /** Infinite-loop protection: true once Autopilot already checked 2nd/3rd clip budget and no additional clip was available */
   clipBudgetChecked?: boolean;
+  /** Optional per-scene override for kinetic documentary subtitles */
+  kineticSubtitleOverride?: KineticSubtitleSceneOverride;
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';
@@ -458,6 +471,7 @@ export const DEFAULT_PLAN_PREFERENCES: PlanPreferences = {
 export interface PersistedUserPreferences {
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
+  kineticSubtitleMode?: KineticSubtitleMode;
   subtitleSourceMode: SubtitleSourceMode;
   subtitleStyle: SubtitleStyleConfig;
   burnChapterTitles: boolean;
@@ -473,6 +487,7 @@ export interface PersistedSession {
   totalAudioDuration: number;
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
+  kineticSubtitleMode?: KineticSubtitleMode;
   subtitleSourceMode?: SubtitleSourceMode;
   subtitleStyle?: SubtitleStyleConfig;
   selectiveSubtitles?: DialogueSubtitleEntry[];
