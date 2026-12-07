@@ -94,6 +94,7 @@ import {
   autoFillProjectStock,
   fetchAiStudioBotStatus,
   fillMissingAiScenesFromArchive,
+  fillShortVideoMultiClips,
   loadProjectTimeline,
   renderProjectMotionGraphics,
   RetryNotice,
@@ -197,16 +198,23 @@ function findSubtitleAtTime(segments: TranscriptSegment[], t: number): string {
 
 interface ResolvedSceneVideoTarget {
   url: string;
+  baseUrl: string;
   clipIndex: number;
   clipCount: number;
   localOffsetSec: number;
+  playbackRate: number;
+  isHoldZoom: boolean;
+  holdScale: number;
+  clipDurationSec: number;
 }
 
 function resolveSceneVideoTarget(
   scene: TimelineScene | null,
   elapsedInSceneSec: number,
   projectSlug: string,
-  cacheBust: number
+  cacheBust: number,
+  zoomSpeedPerSec: number = 0.0025,
+  measuredDurations?: Record<string, number>
 ): ResolvedSceneVideoTarget | null {
   if (!scene) return null;
   const mediaType = resolveSceneMediaType(scene);
@@ -234,39 +242,75 @@ function resolveSceneVideoTarget(
     .map((c) => {
       const base = buildProjectMediaUrl(projectSlug, c.path);
       if (!base) return null;
+      const measured = measuredDurations?.[base];
+      const knownDur =
+        typeof measured === 'number' && Number.isFinite(measured) && measured > 0.2
+          ? measured
+          : typeof c.durationSec === 'number' && Number.isFinite(c.durationSec) && c.durationSec > 0.2
+            ? c.durationSec
+            : 8;
       return {
         url: cacheBust > 0 ? `${base}?v=${cacheBust}` : base,
-        durationSec: Math.max(2, Number(c.durationSec) || 8),
+        baseUrl: base,
+        durationSec: Math.max(0.5, knownDur),
         trimStartSec: Math.max(0, Number(c.trimStartSec) || 0),
       };
     })
-    .filter((x): x is { url: string; durationSec: number; trimStartSec: number } => Boolean(x));
+    .filter(
+      (x): x is { url: string; baseUrl: string; durationSec: number; trimStartSec: number } =>
+        Boolean(x)
+    );
 
   if (resolvedUrls.length === 0) return null;
 
-  const totalClipsDur = resolvedUrls.reduce((acc, c) => acc + c.durationSec, 0);
+  const sceneDur = Math.max(0.5, Number(scene.durationSec) || 8);
+  const totalRawDur = resolvedUrls.reduce((acc, c) => acc + c.durationSec, 0);
   const safeElapsed = Math.max(0, elapsedInSceneSec);
-  const wrapped = totalClipsDur > 0 ? safeElapsed % totalClipsDur : 0;
+
+  // Strict 0-Loop preview: gentle slow-mo down to 0.75x if total clip duration < scene duration,
+  // then hold last frame with subtle CSS Ken Burns zoom instead of ever rewinding/looping!
+  const playbackRate =
+    mediaType !== 'motion_graphic' && totalRawDur < sceneDur - 0.1
+      ? Math.max(0.75, totalRawDur / sceneDur)
+      : 1.0;
 
   let cursor = 0;
   for (let i = 0; i < resolvedUrls.length; i++) {
     const clip = resolvedUrls[i];
-    if (wrapped < cursor + clip.durationSec || i === resolvedUrls.length - 1) {
+    const effClipDur = clip.durationSec / playbackRate;
+    if (safeElapsed < cursor + effClipDur) {
+      const localElapsed = Math.max(0, (safeElapsed - cursor) * playbackRate);
       return {
         url: clip.url,
+        baseUrl: clip.baseUrl,
         clipIndex: i,
         clipCount: resolvedUrls.length,
-        localOffsetSec: clip.trimStartSec + Math.max(0, wrapped - cursor),
+        localOffsetSec: clip.trimStartSec + Math.min(Math.max(0, clip.durationSec - 0.04), localElapsed),
+        playbackRate,
+        isHoldZoom: false,
+        holdScale: 1.0,
+        clipDurationSec: clip.durationSec,
       };
     }
-    cursor += clip.durationSec;
+    cursor += effClipDur;
   }
 
+  // All clips finished before scene end -> stay on final frame of last clip with smooth CSS Ken Burns zoom
+  const lastClip = resolvedUrls[resolvedUrls.length - 1];
+  const holdElapsed = Math.max(0, safeElapsed - cursor);
+  const holdZoomRate = Math.max(0.008, zoomSpeedPerSec * 2.5);
+  const holdScale = Math.min(1.22, 1.0 + holdElapsed * holdZoomRate);
+
   return {
-    url: resolvedUrls[0].url,
-    clipIndex: 0,
+    url: lastClip.url,
+    baseUrl: lastClip.baseUrl,
+    clipIndex: resolvedUrls.length - 1,
     clipCount: resolvedUrls.length,
-    localOffsetSec: resolvedUrls[0].trimStartSec,
+    localOffsetSec: lastClip.trimStartSec + Math.max(0, lastClip.durationSec - 0.05),
+    playbackRate,
+    isHoldZoom: true,
+    holdScale,
+    clipDurationSec: lastClip.durationSec,
   };
 }
 
@@ -369,6 +413,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [mediaCacheBust, setMediaCacheBust] = useState<number>(0);
 
   const [isAutoFilling, setIsAutoFilling] = useState(false);
+  const [isFillingMultiClips, setIsFillingMultiClips] = useState(false);
+  const [measuredClipDurations, setMeasuredClipDurations] = useState<Record<string, number>>({});
   const [autoFillBanner, setAutoFillBanner] = useState<{
     kind: 'success' | 'warning' | 'error';
     message: string;
@@ -442,14 +488,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const stockScenesStats = useMemo(() => {
     let totalStock = 0;
     let missingStock = 0;
+    let readyStockVideo = 0;
     for (const sc of scenes) {
       const mt = resolveSceneMediaType(sc);
       if (mt === 'stock_video') {
         totalStock += 1;
         const hasClip = Boolean(
-          sc.videoClips && sc.videoClips.some((c) => c.path && c.path.startsWith('media/'))
+          (sc.videoClips && sc.videoClips.some((c) => c.path && c.path.startsWith('media/'))) ||
+            (sc.filename && sc.filename.startsWith('media/') && isVideoPath(sc.filename))
         );
-        if (!hasClip) missingStock += 1;
+        if (hasClip) {
+          readyStockVideo += 1;
+        } else {
+          missingStock += 1;
+        }
       } else if (mt === 'stock_image') {
         totalStock += 1;
         const hasImg = Boolean(
@@ -459,7 +511,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         if (!hasImg) missingStock += 1;
       }
     }
-    return { totalStock, missingStock };
+    return { totalStock, missingStock, readyStockVideo };
   }, [scenes, imageUrlByFilename]);
 
   const motionScenesStats = useMemo(() => {
@@ -745,18 +797,46 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     activeScene,
     activeElapsedSec,
     projectSlug,
-    mediaCacheBust
+    mediaCacheBust,
+    zoomSpeedPerSec,
+    measuredClipDurations
   );
 
-  // Synchronize HTML5 <video> element with narration timeline & play/pause state
+  // Synchronize HTML5 <video> element with narration timeline & 0-loop slow-mo + hold_zoom state
   useEffect(() => {
     const vid = activeVideoRef.current;
     if (!vid || !activeVideoTarget) return;
 
     const syncTimeAndPlayback = () => {
       const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+      const desiredRate = Math.max(0.75, Math.min(1.0, activeVideoTarget.playbackRate || 1.0));
+      if (Math.abs(vid.playbackRate - desiredRate) > 0.01) {
+        try {
+          vid.playbackRate = desiredRate;
+        } catch {
+          // ignore
+        }
+      }
+
+      if (activeVideoTarget.isHoldZoom) {
+        const lastFrameTime = dur > 0 ? Math.max(0, dur - 0.06) : activeVideoTarget.localOffsetSec;
+        if (Math.abs(vid.currentTime - lastFrameTime) > 0.15) {
+          try {
+            vid.currentTime = lastFrameTime;
+          } catch {
+            // Video metadata not loaded yet
+          }
+        }
+        if (!vid.paused) {
+          vid.pause();
+        }
+        return;
+      }
+
       const targetTime =
-        dur > 0 ? activeVideoTarget.localOffsetSec % dur : activeVideoTarget.localOffsetSec;
+        dur > 0
+          ? Math.min(Math.max(0, dur - 0.04), activeVideoTarget.localOffsetSec)
+          : activeVideoTarget.localOffsetSec;
       if (Math.abs(vid.currentTime - targetTime) > 0.35) {
         try {
           vid.currentTime = targetTime;
@@ -764,7 +844,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           // Video metadata not loaded yet
         }
       }
-      if (isPlaying) {
+      if (isPlaying && (dur <= 0 || targetTime < dur - 0.06)) {
         if (vid.paused) {
           void vid.play().catch(() => undefined);
         }
@@ -782,7 +862,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     return () => {
       vid.removeEventListener('loadedmetadata', syncTimeAndPlayback);
     };
-  }, [activeVideoTarget?.url, activeVideoTarget?.localOffsetSec, isPlaying]);
+  }, [
+    activeVideoTarget?.url,
+    activeVideoTarget?.localOffsetSec,
+    activeVideoTarget?.playbackRate,
+    activeVideoTarget?.isHoldZoom,
+    isPlaying,
+  ]);
 
   const activeSubtitleText = useMemo(() => {
     if (!burnSubtitles || activeSubtitleSegments.length === 0) return '';
@@ -1012,6 +1098,67 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       notifyError('Doğal stok indirme hatası', msg);
     } finally {
       setIsAutoFilling(false);
+    }
+  };
+
+  // One-click multi-clip enrichment for existing projects: inspect short stock_video scenes via ffprobe & attach 2nd clip from KEEP archive
+  const handleFillShortVideoMultiClips = async () => {
+    if (isFillingMultiClips || isAutoFilling || scenes.length === 0) return;
+    setIsFillingMultiClips(true);
+    setAutoFillBanner(null);
+
+    try {
+      const slug = projectSlug || (await onEnsureProjectSlug());
+      const res = await fillShortVideoMultiClips(slug, scenes, studioFlow, editorSettings);
+
+      if (res.results.length > 0) {
+        const resultById = new Map(res.results.map((r) => [r.sceneId, r]));
+        const nextScenes = scenes.map((sc) => {
+          const match = resultById.get(sc.id);
+          if (!match || !match.videoClips || match.videoClips.length === 0) return sc;
+          return {
+            ...sc,
+            filename: sc.filename || match.videoClips[0].path,
+            videoClips: match.videoClips,
+            status: 'ready' as const,
+          };
+        });
+        onBatchUpdateScenes(() => nextScenes);
+        setMediaCacheBust(Date.now());
+        if (!res.timelineSaved && res.updatedCount > 0) {
+          try {
+            const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+            await saveProjectTimeline(slug, { timeline: timelinePayload });
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+
+      if (res.updatedCount > 0) {
+        const msg = `🔗 ${res.updatedCount}/${res.shortScenesCount} kısa video sahnesine ⭐ Kendi Arşivim'den toplam ${res.addedClipsCount} ek klip eklendi${res.timelineSaved ? ' ve timeline.json güncellendi' : ''}.${res.shortScenesCount > res.updatedCount ? ' Kalan kısa sahneler 0-loop slow-mo + Ken Burns ile korunacak.' : ''}`;
+        setAutoFillBanner({ kind: 'success', message: msg });
+        notifySuccess('2. klipler eklendi', msg);
+      } else if (res.shortScenesCount === 0) {
+        const msg = `🔗 Kontrol edilen ${res.checkedCount} Doğal Video sahnesinin tamamı yeterli uzunlukta (ek klip gerekmiyor).`;
+        setAutoFillBanner({ kind: 'success', message: msg });
+        notifySuccess('Kısa video sahnesi yok', msg);
+      } else {
+        const msg =
+          res.warnings[0] ||
+          `🔗 ${res.shortScenesCount} kısa Doğal Video sahnesi tespit edildi ancak arşivde tekrarsız uyumlu 2. klip bulunamadı — render ve önizleme kesin 0-loop (slow-mo + Ken Burns) ile korunacak.`;
+        setAutoFillBanner({ kind: 'warning', message: msg });
+        notifyWarning('Ek klip bulunamadı', msg);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Kısa videolara 2. klip eklenirken bir hata oluştu.';
+      setAutoFillBanner({ kind: 'error', message: msg });
+      notifyError('2. klip ekleme hatası', msg);
+    } finally {
+      setIsFillingMultiClips(false);
     }
   };
 
@@ -2163,6 +2310,31 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <button
               type="button"
               disabled={
+                isFillingMultiClips ||
+                isAutoFilling ||
+                stockScenesStats.readyStockVideo === 0
+              }
+              onClick={() => void handleFillShortVideoMultiClips()}
+              title={
+                stockScenesStats.readyStockVideo === 0
+                  ? 'Kontrol edilecek hazır Doğal Video sahnesi yok'
+                  : "Mevcut projedeki kısa Doğal Video sahnelerini (klip < sahne - 3sn) ffprobe ile tarayıp ⭐ Kendi Arşivim'den tekrarsız 2. uyumlu klip ekler ve timeline.json'a kaydeder"
+              }
+              className="flex items-center gap-1.5 rounded-md border border-teal-500/40 bg-teal-500/15 px-2.5 py-1.5 text-xs font-semibold text-teal-100 transition-colors hover:bg-teal-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isFillingMultiClips ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-300" />
+                  <span>2. Klipler Aranıyor...</span>
+                </>
+              ) : (
+                <span>🔗 Kısa Videolara 2. Klip Ekle</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={
                 isRenderingAllMotion ||
                 Boolean(renderingMotionSceneId) ||
                 motionScenesStats.totalMotion === 0
@@ -3226,19 +3398,32 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 />
               )}
 
-              {/* Active Clip: Real synchronized <video> OR 7-motion static <img> OR Sleek Pending Media Card */}
+              {/* Active Clip: Real synchronized 0-loop <video> OR 7-motion static <img> OR Sleek Pending Media Card */}
               {activeScene && activeVideoTarget ? (
                 <video
                   ref={activeVideoRef}
                   key={activeVideoTarget.url}
                   src={activeVideoTarget.url}
                   muted
-                  loop
                   playsInline
                   preload="auto"
-                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover"
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0.2) {
+                      const baseKey = activeVideoTarget.baseUrl;
+                      setMeasuredClipDurations((prev) =>
+                        prev[baseKey] && Math.abs(prev[baseKey] - dur) < 0.05
+                          ? prev
+                          : { ...prev, [baseKey]: Number(dur.toFixed(2)) }
+                      );
+                    }
+                  }}
+                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover will-change-transform"
                   style={{
                     opacity: isInDissolve ? dissolveProgress : 1,
+                    transform: activeVideoTarget.isHoldZoom
+                      ? `scale(${activeVideoTarget.holdScale.toFixed(4)})`
+                      : 'scale(1)',
                   }}
                 />
               ) : activeScene && activeImgUrl ? (
@@ -3351,6 +3536,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   ) : activeVideoTarget ? (
                     <span className="hidden font-mono text-[11px] tabular-nums text-emerald-300 sm:inline">
                       · Klip {activeVideoTarget.clipIndex + 1}/{activeVideoTarget.clipCount}
+                      {activeVideoTarget.isHoldZoom
+                        ? ' · Hold Zoom'
+                        : activeVideoTarget.playbackRate < 0.98
+                          ? ` · ${activeVideoTarget.playbackRate.toFixed(2)}x`
+                          : ''}
                     </span>
                   ) : null}
                   {isInDissolve && (

@@ -2204,6 +2204,76 @@ export async function autoFillProjectStock(
   return result.data;
 }
 
+export interface FillMultiClipsResultItem {
+  sceneId: string;
+  orderNumber: number;
+  sceneDurationSec: number;
+  previousDurationSec: number;
+  newTotalDurationSec: number;
+  addedCount: number;
+  videoClips: SceneVideoClip[];
+  clipPreviewUrls: string[];
+  selectionSource?: 'archive_ai_curator' | 'archive_keyword';
+  curatorScore?: number;
+  curatorReason?: string;
+  note?: string;
+}
+
+export interface FillMultiClipsResponse {
+  ok: boolean;
+  projectSlug: string;
+  checkedCount: number;
+  shortScenesCount: number;
+  updatedCount: number;
+  addedClipsCount: number;
+  timelineSaved: boolean;
+  aiCuratorUsed: boolean;
+  modelUsed?: string;
+  warnings: string[];
+  results: FillMultiClipsResultItem[];
+}
+
+export async function fillShortVideoMultiClips(
+  projectSlug: string,
+  scenes: TimelineScene[],
+  studioFlow?: Pick<StudioFlowSettings, 'aiMediaCuratorEnabled'>,
+  settings?: EditorSettings
+): Promise<FillMultiClipsResponse> {
+  const headers: Record<string, string> = settings
+    ? buildLlmJsonHeaders(settings)
+    : { 'Content-Type': 'application/json' };
+  const result = await runSingleFetch<FillMultiClipsResponse>(
+    '/api/stock/fill-multi-clips',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        projectSlug,
+        aiMediaCuratorEnabled: studioFlow?.aiMediaCuratorEnabled !== false,
+        ...(settings?.alignmentModel ? { model: settings.alignmentModel } : {}),
+        scenes: scenes.map((sc) => ({
+          id: sc.id,
+          orderNumber: sc.orderNumber,
+          cleanTitle: sc.cleanTitle,
+          era: sc.era,
+          matchedExcerpt: sc.matchedExcerpt,
+          durationSec: sc.durationSec,
+          mediaType: sc.mediaType,
+          filename: sc.filename,
+          videoClips: sc.videoClips,
+          stockQueries: sc.stockQueries,
+          imagePrompt: sc.imagePrompt,
+        })),
+      }),
+    },
+    'Kısa videolara 2. klip ekleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 export interface ResetProjectPlanMediaResponse {
   ok: boolean;
   projectSlug: string;
@@ -2340,6 +2410,68 @@ export async function saveCustomMotionHtml(
       body: JSON.stringify(payload),
     },
     'Özel animasyon HTML kaydetme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface FetchCustomMotionHtmlResponse {
+  ok: boolean;
+  projectSlug: string;
+  sceneId: string;
+  filename: string;
+  relativePath: string;
+  html: string;
+  source: 'file' | 'inline';
+}
+
+export async function fetchCustomMotionHtml(
+  projectSlug: string,
+  sceneId: string | number,
+  customHtmlPath?: string
+): Promise<FetchCustomMotionHtmlResponse> {
+  const qs = customHtmlPath?.trim()
+    ? `?customHtmlPath=${encodeURIComponent(customHtmlPath.trim())}`
+    : '';
+  const result = await runSingleFetch<FetchCustomMotionHtmlResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/custom-motion-html/${encodeURIComponent(String(sceneId))}${qs}`,
+    { method: 'GET' },
+    'Özel animasyon HTML okuma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface UpdateCustomMotionHtmlResponse {
+  ok: boolean;
+  projectSlug: string;
+  sceneId: string;
+  filename: string;
+  relativePath: string;
+  timelineUpdated: boolean;
+}
+
+export async function updateCustomMotionHtml(
+  projectSlug: string,
+  sceneId: string | number,
+  payload: {
+    html: string;
+    orderNumber?: number;
+    customHtmlPath?: string;
+  }
+): Promise<UpdateCustomMotionHtmlResponse> {
+  const result = await runSingleFetch<UpdateCustomMotionHtmlResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/custom-motion-html/${encodeURIComponent(String(sceneId))}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Özel animasyon HTML güncelleme'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);

@@ -1686,6 +1686,61 @@ function inferExtensionForDownload(
   return '.jpg';
 }
 
+async function probeVideoDurationSec(filePath: string): Promise<number | undefined> {
+  const runProbe = (args: string[]): Promise<number | undefined> =>
+    new Promise((resolve) => {
+      try {
+        const cp = spawn('ffprobe', args, { windowsHide: true });
+        let out = '';
+        cp.stdout?.on('data', (c: Buffer) => {
+          out += c.toString('utf-8');
+        });
+        const t = setTimeout(() => {
+          try {
+            cp.kill();
+          } catch {
+            // ignore
+          }
+          resolve(undefined);
+        }, 8000);
+        cp.on('close', () => {
+          clearTimeout(t);
+          const val = Number(out.trim().split(/\r?\n/)[0] || '');
+          resolve(Number.isFinite(val) && val > 0 ? Number(val.toFixed(2)) : undefined);
+        });
+        cp.on('error', () => {
+          clearTimeout(t);
+          resolve(undefined);
+        });
+      } catch {
+        resolve(undefined);
+      }
+    });
+
+  const formatDur = await runProbe([
+    '-v',
+    'error',
+    '-show_entries',
+    'format=duration',
+    '-of',
+    'default=noprint_wrappers=1:nokey=1',
+    filePath,
+  ]);
+  if (formatDur && formatDur > 0) return formatDur;
+
+  return runProbe([
+    '-v',
+    'error',
+    '-select_streams',
+    'v:0',
+    '-show_entries',
+    'stream=duration',
+    '-of',
+    'default=noprint_wrappers=1:nokey=1',
+    filePath,
+  ]);
+}
+
 async function downloadStockMediaToProject(params: {
   projectSlug: string;
   downloadUrl: string;
@@ -13307,6 +13362,162 @@ KURALLAR:
         }
       };
 
+      const resolveClipDurationSec = async (
+        relPath: string,
+        hintSec?: number
+      ): Promise<number> => {
+        if (typeof hintSec === 'number' && Number.isFinite(hintSec) && hintSec > 0.5) {
+          return Number(hintSec.toFixed(2));
+        }
+        const abs = resolveSafePathWithin(autoFillProjectDir, relPath);
+        if (abs && fs.existsSync(abs)) {
+          const probed = await probeVideoDurationSec(abs);
+          if (probed && probed > 0.5) return probed;
+        }
+        return 8;
+      };
+
+      const attachExtraVideoClipsIfShort = async (params: {
+        orderNumber: number;
+        durationSec: number;
+        queries: string[];
+        fallbackQuery: string;
+        eraText: string;
+        excerptText: string;
+        imagePrompt?: string;
+        clipsOut: Array<{ path: string; durationSec?: number }>;
+        previewUrls: string[];
+        usedMeta: Array<{
+          id: string;
+          source: StockSource;
+          title: string;
+          author: string;
+          license: string;
+        }>;
+        remotePool?: StockMediaCandidate[];
+        priorityRemoteCandidate?: StockMediaCandidate | null;
+      }): Promise<void> => {
+        const {
+          orderNumber,
+          durationSec,
+          queries,
+          fallbackQuery,
+          eraText,
+          excerptText,
+          imagePrompt,
+          clipsOut,
+          previewUrls,
+          usedMeta,
+          priorityRemoteCandidate,
+        } = params;
+
+        if (clipsOut.length === 0) return;
+
+        let totalClipsDur = 0;
+        for (const cl of clipsOut) {
+          const d = await resolveClipDurationSec(cl.path, cl.durationSec);
+          cl.durationSec = d;
+          totalClipsDur += d;
+        }
+
+        let localRemotePool = Array.isArray(params.remotePool) ? [...params.remotePool] : [];
+        let fetchedRemoteFallback = localRemotePool.length > 0;
+        let usedPriority = false;
+
+        while (clipsOut.length < 3 && durationSec > totalClipsDur + 3.0) {
+          const suffix = clipsOut.length === 1 ? 'b' : 'c';
+          let nextCand: StockMediaCandidate | null = null;
+
+          // 1) If a Vision-approved runner-up was provided, try it first
+          if (!usedPriority && priorityRemoteCandidate) {
+            usedPriority = true;
+            const k1 = `${priorityRemoteCandidate.source}:${priorityRemoteCandidate.id}`;
+            if (
+              !usedCandidateKeys.has(k1) &&
+              !usedCandidateKeys.has(priorityRemoteCandidate.downloadUrl)
+            ) {
+              nextCand = priorityRemoteCandidate;
+            }
+          }
+
+          // 2) Try KEEP local archive for an unused compatible video clip
+          if (!nextCand && preferLocalLibrary && activeLocalItems.length > 0) {
+            const strictLocal = getStrictLocalFallbackCandidates('video', queries, fallbackQuery);
+            nextCand = pickUnusedCandidate(strictLocal);
+            if (!nextCand) {
+              const shortlist = collectLocalArchiveShortlistForCurator({
+                items: activeLocalItems,
+                mediaKind: 'video',
+                queries,
+                title: fallbackQuery,
+                era: eraText,
+                matchedExcerpt: excerptText,
+                imagePrompt: imagePrompt || '',
+                excludeIds: usedLocalArchiveIds,
+                limit: 6,
+              });
+              for (const rec of shortlist) {
+                if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+                  nextCand = localLibraryRecordToStockCandidate(rec);
+                  break;
+                }
+              }
+            }
+          }
+
+          // 3) Fall back to remote stock video pool (fetching once if not yet queried)
+          if (!nextCand) {
+            if (!fetchedRemoteFallback) {
+              fetchedRemoteFallback = true;
+              for (const q of queries.slice(0, 2)) {
+                try {
+                  const { candidates, warnings } = await getCachedCandidates('video', q);
+                  warnings.forEach((w) => globalWarnings.add(w));
+                  localRemotePool = [...localRemotePool, ...candidates];
+                  if (listUnusedCandidates(localRemotePool).length >= 3) break;
+                } catch {
+                  // non-fatal for extra clip
+                }
+              }
+            }
+            nextCand = pickUnusedCandidate(localRemotePool);
+          }
+
+          if (!nextCand) break;
+
+          markUsed(nextCand);
+          try {
+            const dlExtra = await downloadStockMediaToProject({
+              projectSlug: rawSlug,
+              downloadUrl: nextCand.downloadUrl,
+              mediaKind: 'video',
+              sceneOrderNumber: orderNumber,
+              source: nextCand.source,
+              suffix,
+            });
+            const extraDur = await resolveClipDurationSec(
+              dlExtra.relativePath,
+              nextCand.durationSec
+            );
+            clipsOut.push({ path: dlExtra.relativePath, durationSec: extraDur });
+            previewUrls.push(dlExtra.previewUrl);
+            usedMeta.push({
+              id: nextCand.id,
+              source: nextCand.source,
+              title: nextCand.title,
+              author: nextCand.author,
+              license: nextCand.license,
+            });
+            totalClipsDur += extraDur;
+          } catch (extraErr) {
+            console.warn(
+              `[/api/stock/auto-fill-project] Sahne #${orderNumber} ${clipsOut.length + 1}. alt-klip indirilemedi:`,
+              extraErr instanceof Error ? extraErr.message : extraErr
+            );
+          }
+        }
+      };
+
       const isImageBackedMotionScene = (sc: (typeof scenesInput)[number]): boolean => {
         if (sc.mediaType !== 'motion_graphic') return false;
         const ms = sc.motionSpec;
@@ -13549,8 +13760,41 @@ KURALLAR:
 
             const clipsOut =
               mediaType === 'stock_video'
-                ? [{ path: dlLocal.relativePath, durationSec: approvedArchiveCandidate.durationSec }]
+                ? [
+                    {
+                      path: dlLocal.relativePath,
+                      durationSec: await resolveClipDurationSec(
+                        dlLocal.relativePath,
+                        approvedArchiveCandidate.durationSec
+                      ),
+                    },
+                  ]
                 : undefined;
+            const previewUrls = [dlLocal.previewUrl];
+            const usedMeta = [
+              {
+                id: approvedArchiveCandidate.id,
+                source: approvedArchiveCandidate.source,
+                title: approvedArchiveCandidate.title,
+                author: approvedArchiveCandidate.author,
+                license: approvedArchiveCandidate.license,
+              },
+            ];
+
+            if (mediaType === 'stock_video' && clipsOut) {
+              await attachExtraVideoClipsIfShort({
+                orderNumber,
+                durationSec,
+                queries,
+                fallbackQuery,
+                eraText,
+                excerptText,
+                imagePrompt: sc.imagePrompt,
+                clipsOut,
+                previewUrls,
+                usedMeta,
+              });
+            }
 
             results.push({
               sceneId,
@@ -13559,16 +13803,8 @@ KURALLAR:
               ok: true,
               filename: dlLocal.relativePath,
               previewUrl: dlLocal.previewUrl,
-              ...(clipsOut ? { videoClips: clipsOut, clipPreviewUrls: [dlLocal.previewUrl] } : {}),
-              candidatesUsed: [
-                {
-                  id: approvedArchiveCandidate.id,
-                  source: approvedArchiveCandidate.source,
-                  title: approvedArchiveCandidate.title,
-                  author: approvedArchiveCandidate.author,
-                  license: approvedArchiveCandidate.license,
-                },
-              ],
+              ...(clipsOut ? { videoClips: clipsOut, clipPreviewUrls: previewUrls } : {}),
+              candidatesUsed: usedMeta,
               selectionSource: archiveSelectionMode,
               ...(archiveCuratorScore > 0 ? { curatorScore: archiveCuratorScore } : {}),
               ...(archiveCuratorReason ? { curatorReason: archiveCuratorReason } : {}),
@@ -13640,42 +13876,22 @@ KURALLAR:
                 },
               ];
 
-              // For long stock_video scenes, attach Vision-approved runner-up clip if available
-              const clipADur = clipA.durationSec || 8;
-              if (
-                mediaType === 'stock_video' &&
-                durationSec > clipADur * 1.25 &&
-                visionOutcome.runnerUpCandidate &&
-                !usedCandidateKeys.has(
-                  `${visionOutcome.runnerUpCandidate.source}:${visionOutcome.runnerUpCandidate.id}`
-                )
-              ) {
-                const clipB = visionOutcome.runnerUpCandidate;
-                markUsed(clipB);
-                try {
-                  const dlB = await downloadStockMediaToProject({
-                    projectSlug: rawSlug,
-                    downloadUrl: clipB.downloadUrl,
-                    mediaKind: 'video',
-                    sceneOrderNumber: orderNumber,
-                    source: clipB.source,
-                    suffix: 'b',
-                  });
-                  clipsOut.push({ path: dlB.relativePath, durationSec: clipB.durationSec });
-                  previewUrls.push(dlB.previewUrl);
-                  usedMeta.push({
-                    id: clipB.id,
-                    source: clipB.source,
-                    title: clipB.title,
-                    author: clipB.author,
-                    license: clipB.license,
-                  });
-                } catch (errB) {
-                  console.warn(
-                    `[/api/stock/auto-fill-project] Sahne #${orderNumber} Vision 2. alt-klip indirilemedi:`,
-                    errB instanceof Error ? errB.message : errB
-                  );
-                }
+              // For stock_video scenes where sceneDuration > clipDuration + 3.0s, attach 2nd (and if needed 3rd) clip
+              if (mediaType === 'stock_video') {
+                await attachExtraVideoClipsIfShort({
+                  orderNumber,
+                  durationSec,
+                  queries,
+                  fallbackQuery,
+                  eraText,
+                  excerptText,
+                  imagePrompt: sc.imagePrompt,
+                  clipsOut,
+                  previewUrls,
+                  usedMeta,
+                  remotePool: unusedRemote,
+                  priorityRemoteCandidate: visionOutcome.runnerUpCandidate || null,
+                });
               }
 
               results.push({
@@ -13789,36 +14005,20 @@ KURALLAR:
             },
           ];
 
-          const clipADur = chosen.durationSec || 8;
-          if (mediaType === 'stock_video' && durationSec > clipADur * 1.25) {
-            const clipB = pickUnusedCandidate(unusedRemote);
-            if (clipB) {
-              markUsed(clipB);
-              try {
-                const dlB = await downloadStockMediaToProject({
-                  projectSlug: rawSlug,
-                  downloadUrl: clipB.downloadUrl,
-                  mediaKind: 'video',
-                  sceneOrderNumber: orderNumber,
-                  source: clipB.source,
-                  suffix: 'b',
-                });
-                clipsOut.push({ path: dlB.relativePath, durationSec: clipB.durationSec });
-                previewUrls.push(dlB.previewUrl);
-                usedMeta.push({
-                  id: clipB.id,
-                  source: clipB.source,
-                  title: clipB.title,
-                  author: clipB.author,
-                  license: clipB.license,
-                });
-              } catch (errB) {
-                console.warn(
-                  `[/api/stock/auto-fill-project] Sahne #${orderNumber} 2. alt-klip indirilemedi:`,
-                  errB instanceof Error ? errB.message : errB
-                );
-              }
-            }
+          if (mediaType === 'stock_video') {
+            await attachExtraVideoClipsIfShort({
+              orderNumber,
+              durationSec,
+              queries,
+              fallbackQuery,
+              eraText,
+              excerptText,
+              imagePrompt: sc.imagePrompt,
+              clipsOut,
+              previewUrls,
+              usedMeta,
+              remotePool: unusedRemote,
+            });
           }
 
           filledCount += 1;
@@ -13981,6 +14181,453 @@ KURALLAR:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Otomatik stok doldurma başarısız oldu.';
       console.error('[/api/stock/auto-fill-project] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Hazır Projeler İçin Tek Tık: Kısa stock_video sahnelerine Kendi Arşivim'den 2. (ve gerekirse 3.) klip ekle
+  // ---------------------------------------------------------------------------
+  app.post('/api/stock/fill-multi-clips', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: string;
+        aiMediaCuratorEnabled?: boolean;
+        model?: string;
+        scenes?: Array<{
+          id?: string;
+          orderNumber?: number;
+          cleanTitle?: string;
+          title?: string;
+          era?: string;
+          matchedExcerpt?: string;
+          durationSec?: number;
+          mediaType?: string;
+          filename?: string;
+          videoClips?: Array<{ path?: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
+          stockQueries?: string[];
+          imagePrompt?: string;
+        }>;
+      };
+
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!rawSlug || !isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
+        return;
+      }
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      let diskTimeline: Record<string, unknown> | null = null;
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        try {
+          diskTimeline = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as Record<string, unknown>;
+        } catch {
+          diskTimeline = null;
+        }
+      }
+
+      const scenesInput =
+        Array.isArray(body.scenes) && body.scenes.length > 0
+          ? body.scenes
+          : Array.isArray(diskTimeline?.scenes)
+            ? (diskTimeline.scenes as NonNullable<typeof body.scenes>)
+            : [];
+
+      if (scenesInput.length === 0) {
+        res.status(400).json({ error: 'Kontrol edilecek sahne bulunamadı.' });
+        return;
+      }
+
+      const aiMediaCuratorEnabled = body.aiMediaCuratorEnabled !== false;
+      const keyPool = resolveGeminiKeyPool(req);
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+      const canUseAiCurator = aiMediaCuratorEnabled && hasActiveLlmBackend(keyPool, llmConfig);
+      const curatorLlmInvoker = canUseAiCurator
+        ? createDefaultCuratorLlmInvoker({
+            keyPool,
+            requestedModel,
+            llmConfig,
+            prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+          })
+        : null;
+
+      // Read KEEP-only active local archive items
+      const { items: activeLocalItems } = readActiveLocalLibrary();
+      const localItemById = new Map(activeLocalItems.map((it) => [it.id, it]));
+      const activeLocalVideos = activeLocalItems.filter((it) => it.mediaKind === 'video');
+
+      // Detect archive video IDs already copied into this project (by exact byte size match) to prevent duplicates
+      const usedLocalArchiveIds = new Set<string>();
+      const archiveVideosBySize = new Map<number, string[]>();
+      for (const item of activeLocalVideos) {
+        try {
+          if (fs.existsSync(item.filePath)) {
+            const sz = fs.statSync(item.filePath).size;
+            if (sz > 0) {
+              const arr = archiveVideosBySize.get(sz) || [];
+              arr.push(item.id);
+              archiveVideosBySize.set(sz, arr);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const markExistingFileAsUsedArchive = (relPath: string) => {
+        const abs = resolveSafePathWithin(projectDir, relPath);
+        if (!abs || !fs.existsSync(abs)) return;
+        try {
+          const sz = fs.statSync(abs).size;
+          const matchingIds = archiveVideosBySize.get(sz);
+          if (matchingIds) {
+            for (const id of matchingIds) usedLocalArchiveIds.add(id);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      for (const sc of scenesInput) {
+        if (sc.filename && typeof sc.filename === 'string' && sc.filename.startsWith('media/')) {
+          markExistingFileAsUsedArchive(sc.filename);
+        }
+        if (Array.isArray(sc.videoClips)) {
+          for (const cl of sc.videoClips) {
+            if (cl?.path && typeof cl.path === 'string' && cl.path.startsWith('media/')) {
+              markExistingFileAsUsedArchive(cl.path);
+            }
+          }
+        }
+      }
+
+      // Inspect every stock_video scene via ffprobe to find scenes where totalClipDur < sceneDur - 3.0
+      interface ShortSceneCandidate {
+        sceneIdx: number;
+        sceneId: string;
+        orderNumber: number;
+        title: string;
+        era: string;
+        excerpt: string;
+        imagePrompt: string;
+        queries: string[];
+        sceneDurationSec: number;
+        existingClips: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
+        totalExistingDur: number;
+      }
+
+      const shortScenes: ShortSceneCandidate[] = [];
+      let checkedCount = 0;
+
+      for (let i = 0; i < scenesInput.length; i++) {
+        const sc = scenesInput[i];
+        if (sc.mediaType !== 'stock_video') continue;
+
+        const orderNumber = Number(sc.orderNumber) || i + 1;
+        const sceneId = String(sc.id || `scene_${orderNumber}`);
+        const sceneDurationSec = Math.max(2, Number(sc.durationSec) || 10);
+
+        const rawClips: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }> = [];
+        if (Array.isArray(sc.videoClips) && sc.videoClips.length > 0) {
+          for (const cl of sc.videoClips) {
+            if (cl?.path && String(cl.path).startsWith('media/')) {
+              rawClips.push({
+                path: String(cl.path).replace(/\\/g, '/'),
+                ...(typeof cl.trimStartSec === 'number' ? { trimStartSec: cl.trimStartSec } : {}),
+                ...(typeof cl.durationSec === 'number' ? { durationSec: cl.durationSec } : {}),
+                ...(typeof cl.speed === 'number' ? { speed: cl.speed } : {}),
+              });
+            }
+          }
+        } else if (typeof sc.filename === 'string' && sc.filename.startsWith('media/')) {
+          rawClips.push({ path: sc.filename.replace(/\\/g, '/') });
+        }
+
+        if (rawClips.length === 0) continue;
+        checkedCount += 1;
+
+        let totalExistingDur = 0;
+        let hasValidFile = false;
+        for (const cl of rawClips) {
+          const abs = resolveSafePathWithin(projectDir, cl.path);
+          if (!abs || !fs.existsSync(abs)) continue;
+          hasValidFile = true;
+          const probed = await probeVideoDurationSec(abs);
+          const effDur = probed ?? (typeof cl.durationSec === 'number' && cl.durationSec > 0 ? cl.durationSec : 8);
+          cl.durationSec = Number(effDur.toFixed(2));
+          totalExistingDur += effDur;
+        }
+
+        if (!hasValidFile) continue;
+        if (rawClips.length >= 3) continue;
+
+        if (totalExistingDur < sceneDurationSec - 3.0) {
+          const rawQueries = Array.isArray(sc.stockQueries)
+            ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
+            : [];
+          const title = String(sc.cleanTitle || sc.title || `Sahne #${orderNumber}`).trim();
+          shortScenes.push({
+            sceneIdx: i,
+            sceneId,
+            orderNumber,
+            title,
+            era: String(sc.era || '').trim(),
+            excerpt: String(sc.matchedExcerpt || '').trim(),
+            imagePrompt: String(sc.imagePrompt || '').trim(),
+            queries: rawQueries.length > 0 ? rawQueries : [title],
+            sceneDurationSec,
+            existingClips: rawClips,
+            totalExistingDur: Number(totalExistingDur.toFixed(2)),
+          });
+        }
+      }
+
+      const warnings: string[] = [];
+      if (activeLocalVideos.length === 0) {
+        warnings.push("⭐ Kendi Arşivim (KEEP) içinde kullanılabilir yatay video klibi bulunamadı.");
+      }
+
+      // Batch AI Archive Curator pass for short scenes
+      const curatorDecisions = new Map<string, ArchiveCuratorDecision>();
+      let curatorModelUsed = '';
+      if (shortScenes.length > 0 && activeLocalVideos.length > 0 && curatorLlmInvoker) {
+        const curatorInputs: ArchiveCuratorSceneInput[] = shortScenes.map((s) => ({
+          sceneId: s.sceneId,
+          orderNumber: s.orderNumber,
+          title: s.title,
+          era: s.era,
+          matchedExcerpt: s.excerpt,
+          mediaType: 'stock_video',
+          mediaKind: 'video',
+          queries: s.queries,
+          imagePrompt: s.imagePrompt,
+        }));
+        const archivePass = await curateLocalArchiveInBatches({
+          scenes: curatorInputs,
+          archiveItems: activeLocalVideos,
+          usedArchiveIds: usedLocalArchiveIds,
+          llmInvoker: curatorLlmInvoker,
+          batchSize: 5,
+          shortlistLimit: 14,
+          minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+        });
+        archivePass.decisions.forEach((dec, sid) => curatorDecisions.set(sid, dec));
+        archivePass.warnings.forEach((w) => warnings.push(w));
+        if (archivePass.modelUsed) curatorModelUsed = archivePass.modelUsed;
+      }
+
+      const pickUnusedArchiveVideoByKeyword = (item: ShortSceneCandidate): LocalLibraryRecord | null => {
+        const combinedQueries = Array.from(new Set([...item.queries, item.title].filter(Boolean)));
+        for (const q of combinedQueries) {
+          const matches = searchLocalLibraryCandidates({
+            mediaKind: 'video',
+            query: q,
+            limit: 6,
+            strictAutoMatch: true,
+            itemsOverride: activeLocalVideos,
+          });
+          for (const m of matches) {
+            if (!usedLocalArchiveIds.has(m.id)) {
+              const rec = localItemById.get(m.id);
+              if (rec && fs.existsSync(rec.filePath)) return rec;
+            }
+          }
+        }
+        const shortlist = collectLocalArchiveShortlistForCurator({
+          items: activeLocalVideos,
+          mediaKind: 'video',
+          queries: item.queries,
+          title: item.title,
+          era: item.era,
+          matchedExcerpt: item.excerpt,
+          imagePrompt: item.imagePrompt,
+          excludeIds: usedLocalArchiveIds,
+          limit: 6,
+        });
+        for (const rec of shortlist) {
+          if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+            return rec;
+          }
+        }
+        return null;
+      };
+
+      const makeUniqueSuffix = (existingPaths: string[], base: string): string => {
+        const existingLower = new Set(existingPaths.map((p) => p.toLowerCase()));
+        const candidates = [base, `${base}2`, `${base}3`, `${base}${Date.now().toString(36).slice(-3)}`];
+        for (const cand of candidates) {
+          const conflict = Array.from(existingLower).some((p) => p.includes(`_local_${cand}.`));
+          if (!conflict) return cand;
+        }
+        return `${base}${Date.now().toString(36).slice(-4)}`;
+      };
+
+      const results: Array<{
+        sceneId: string;
+        orderNumber: number;
+        sceneDurationSec: number;
+        previousDurationSec: number;
+        newTotalDurationSec: number;
+        addedCount: number;
+        videoClips: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
+        clipPreviewUrls: string[];
+        selectionSource?: 'archive_ai_curator' | 'archive_keyword';
+        curatorScore?: number;
+        curatorReason?: string;
+        note?: string;
+      }> = [];
+
+      let updatedCount = 0;
+      let addedClipsCount = 0;
+
+      for (const item of shortScenes) {
+        const nextClips = [...item.existingClips];
+        let runningDur = item.totalExistingDur;
+        let addedForScene = 0;
+        let selectionSource: 'archive_ai_curator' | 'archive_keyword' | undefined;
+        let curatorScore: number | undefined;
+        let curatorReason: string | undefined;
+
+        const dec = curatorDecisions.get(item.sceneId);
+        let firstExtraRec: LocalLibraryRecord | null = null;
+        if (dec && !dec.fallbackToKeyword) {
+          if (dec.selectedId && !usedLocalArchiveIds.has(dec.selectedId)) {
+            const rec = localItemById.get(dec.selectedId);
+            if (rec && fs.existsSync(rec.filePath)) {
+              firstExtraRec = rec;
+              selectionSource = 'archive_ai_curator';
+              curatorScore = dec.score;
+              curatorReason = dec.reason;
+            }
+          }
+        } else if (!canUseAiCurator || dec?.fallbackToKeyword) {
+          firstExtraRec = pickUnusedArchiveVideoByKeyword(item);
+          if (firstExtraRec) {
+            selectionSource = 'archive_keyword';
+          }
+        }
+
+        const appendArchiveRecord = async (rec: LocalLibraryRecord, baseSuffix: string): Promise<boolean> => {
+          usedLocalArchiveIds.add(rec.id);
+          const suffix = makeUniqueSuffix(
+            nextClips.map((c) => c.path),
+            baseSuffix
+          );
+          try {
+            const dl = await downloadStockMediaToProject({
+              projectSlug: rawSlug,
+              downloadUrl: `local://${rec.id}`,
+              mediaKind: 'video',
+              sceneOrderNumber: item.orderNumber,
+              source: 'local',
+              suffix,
+            });
+            const abs = resolveSafePathWithin(projectDir, dl.relativePath);
+            const probed = abs ? await probeVideoDurationSec(abs) : undefined;
+            const dur = probed ?? (typeof rec.durationSec === 'number' && rec.durationSec > 0 ? rec.durationSec : 8);
+            nextClips.push({ path: dl.relativePath, durationSec: Number(dur.toFixed(2)) });
+            runningDur += dur;
+            addedForScene += 1;
+            addedClipsCount += 1;
+            return true;
+          } catch (copyErr) {
+            warnings.push(
+              `Sahne #${item.orderNumber} arşiv klibi kopyalanamadı: ${copyErr instanceof Error ? copyErr.message : String(copyErr)}`
+            );
+            return false;
+          }
+        };
+
+        if (firstExtraRec && nextClips.length < 3 && runningDur < item.sceneDurationSec - 3.0) {
+          await appendArchiveRecord(firstExtraRec, nextClips.length === 1 ? 'b' : 'c');
+        }
+
+        if (addedForScene > 0 && nextClips.length < 3 && runningDur < item.sceneDurationSec - 3.0) {
+          const thirdRec = pickUnusedArchiveVideoByKeyword(item);
+          if (thirdRec) {
+            await appendArchiveRecord(thirdRec, 'c');
+          }
+        }
+
+        if (addedForScene > 0) {
+          updatedCount += 1;
+        }
+
+        const clipPreviewUrls = nextClips.map((cl) => {
+          const relFromMedia = cl.path.startsWith('media/') ? cl.path.slice('media/'.length) : cl.path;
+          const encodedSub = relFromMedia
+            .split('/')
+            .map((seg) => encodeURIComponent(seg))
+            .join('/');
+          return `/api/projects/${encodeURIComponent(rawSlug)}/media/${encodedSub}`;
+        });
+
+        results.push({
+          sceneId: item.sceneId,
+          orderNumber: item.orderNumber,
+          sceneDurationSec: item.sceneDurationSec,
+          previousDurationSec: item.totalExistingDur,
+          newTotalDurationSec: Number(runningDur.toFixed(2)),
+          addedCount: addedForScene,
+          videoClips: nextClips,
+          clipPreviewUrls,
+          ...(selectionSource ? { selectionSource } : {}),
+          ...(curatorScore !== undefined ? { curatorScore } : {}),
+          ...(curatorReason ? { curatorReason } : {}),
+          ...(addedForScene === 0
+            ? {
+                note:
+                  dec?.reason ||
+                  'Arşivde bu sahneye uygun, tekrarsız ek video klibi bulunamadı (0-loop slow_mo + hold_zoom ile korunacak).',
+              }
+            : {}),
+        });
+      }
+
+      // Persist updated videoClips into projects/<slug>/timeline.json when present on disk
+      let timelineSaved = false;
+      if (timelinePath && diskTimeline && Array.isArray(diskTimeline.scenes) && results.length > 0) {
+        const resultById = new Map(results.map((r) => [r.sceneId, r]));
+        const resultByOrder = new Map(results.map((r) => [r.orderNumber, r]));
+        let mutated = false;
+        for (let idx = 0; idx < diskTimeline.scenes.length; idx++) {
+          const dsc = diskTimeline.scenes[idx] as Record<string, unknown> | null;
+          if (!dsc || typeof dsc !== 'object') continue;
+          const sid = String(dsc.id || '');
+          const ord = Number(dsc.orderNumber) || idx + 1;
+          const match = (sid ? resultById.get(sid) : undefined) || resultByOrder.get(ord);
+          if (match && match.videoClips.length > 0) {
+            dsc.videoClips = match.videoClips;
+            if (!dsc.filename && match.videoClips[0]?.path) {
+              dsc.filename = match.videoClips[0].path;
+            }
+            mutated = true;
+          }
+        }
+        if (mutated) {
+          await fsp.writeFile(timelinePath, JSON.stringify(diskTimeline, null, 2), 'utf-8');
+          timelineSaved = true;
+        }
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        checkedCount,
+        shortScenesCount: shortScenes.length,
+        updatedCount,
+        addedClipsCount,
+        timelineSaved,
+        aiCuratorUsed: canUseAiCurator,
+        ...(curatorModelUsed ? { modelUsed: curatorModelUsed } : {}),
+        warnings,
+        results,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Kısa videolara 2. klip ekleme başarısız oldu.';
+      console.error('[/api/stock/fill-multi-clips] error:', msg);
       res.status(500).json({ error: msg });
     }
   });
@@ -15055,6 +15702,258 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Özel animasyon HTML dosyası kaydedilemedi.';
       console.error('[/api/projects/:slug/save-custom-motion-html] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Helper for safe custom_html sceneId validation & lookup
+  const sanitizeCustomMotionSceneToken = (raw: string): string | null => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
+      return null;
+    }
+    const safe = trimmed
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48);
+    return safe || null;
+  };
+
+  const resolveSafeCustomMotionRelPath = (
+    projectDir: string,
+    rawRel: unknown
+  ): { relativePath: string; absPath: string } | null => {
+    if (typeof rawRel !== 'string') return null;
+    const norm = rawRel.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm || norm.includes('..') || norm.includes('\0')) return null;
+    if (!norm.startsWith('media/motion/') || !norm.toLowerCase().endsWith('.html')) return null;
+    const absPath = resolveSafePathWithin(projectDir, norm);
+    if (!absPath) return null;
+    return { relativePath: norm, absPath };
+  };
+
+  const findSceneInTimeline = (
+    scenesArr: unknown[],
+    rawSceneId: string,
+    safeSceneId: string,
+    orderNumberHint?: number
+  ): Record<string, unknown> | null => {
+    for (let i = 0; i < scenesArr.length; i++) {
+      const sc = scenesArr[i];
+      if (!sc || typeof sc !== 'object') continue;
+      const obj = sc as Record<string, unknown>;
+      const scId = String(obj.id || '').trim();
+      const scOrd = Number(obj.orderNumber) || i + 1;
+      const safeScId = scId
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 48);
+      if (
+        (scId && scId === rawSceneId) ||
+        (safeScId && safeScId === safeSceneId) ||
+        String(scOrd) === rawSceneId ||
+        `scene_${scOrd}` === rawSceneId ||
+        (orderNumberHint !== undefined && Number(orderNumberHint) === scOrd)
+      ) {
+        return obj;
+      }
+    }
+    return null;
+  };
+
+  app.get('/api/projects/:slug/custom-motion-html/:sceneId', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+      const rawSceneId = String(req.params.sceneId || '').trim();
+      const safeSceneId = sanitizeCustomMotionSceneToken(rawSceneId);
+      if (!safeSceneId) {
+        res.status(400).json({ error: 'Geçersiz sahne kimliği (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ ok: false, error: `Proje klasörü bulunamadı: ${rawSlug}` });
+        return;
+      }
+
+      let matchedScene: Record<string, unknown> | null = null;
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        try {
+          const parsed = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as { scenes?: unknown[] };
+          if (Array.isArray(parsed.scenes)) {
+            matchedScene = findSceneInTimeline(parsed.scenes, rawSceneId, safeSceneId);
+          }
+        } catch {
+          matchedScene = null;
+        }
+      }
+
+      const ms =
+        matchedScene?.motionSpec && typeof matchedScene.motionSpec === 'object'
+          ? (matchedScene.motionSpec as Record<string, unknown>)
+          : null;
+
+      const candidateRelPaths: string[] = [];
+      const pushCand = (p: unknown) => {
+        if (typeof p === 'string' && p.trim()) candidateRelPaths.push(p.trim());
+      };
+
+      pushCand(typeof req.query.customHtmlPath === 'string' ? req.query.customHtmlPath : '');
+      pushCand(ms?.customHtmlPath);
+      pushCand(`media/motion/custom_${safeSceneId}.html`);
+      if (matchedScene?.id) {
+        const safeMatchedId = sanitizeCustomMotionSceneToken(String(matchedScene.id));
+        if (safeMatchedId) pushCand(`media/motion/custom_${safeMatchedId}.html`);
+      }
+      if (matchedScene?.orderNumber !== undefined) {
+        const ord = Number(matchedScene.orderNumber);
+        if (Number.isFinite(ord) && ord > 0) {
+          pushCand(`media/motion/custom_${ord}.html`);
+          pushCand(`media/motion/custom_scene_${ord}.html`);
+        }
+      }
+
+      const checked = new Set<string>();
+      for (const rawRel of candidateRelPaths) {
+        const resolved = resolveSafeCustomMotionRelPath(projectDir, rawRel);
+        if (!resolved || checked.has(resolved.relativePath)) continue;
+        checked.add(resolved.relativePath);
+        if (fs.existsSync(resolved.absPath)) {
+          const html = await fsp.readFile(resolved.absPath, 'utf-8');
+          res.json({
+            ok: true,
+            projectSlug: rawSlug,
+            sceneId: rawSceneId,
+            filename: path.basename(resolved.absPath),
+            relativePath: resolved.relativePath,
+            html,
+            source: 'file',
+          });
+          return;
+        }
+      }
+
+      if (ms && typeof ms.inlineHtml === 'string' && ms.inlineHtml.trim()) {
+        res.json({
+          ok: true,
+          projectSlug: rawSlug,
+          sceneId: rawSceneId,
+          filename: `custom_${safeSceneId}.html`,
+          relativePath: `media/motion/custom_${safeSceneId}.html`,
+          html: ms.inlineHtml,
+          source: 'inline',
+        });
+        return;
+      }
+
+      res.status(404).json({
+        ok: false,
+        error: 'Bu sahne için kayıtlı özel HTML dosyası veya inlineHtml bulunamadı.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Özel animasyon HTML dosyası okunamadı.';
+      console.error('[GET /api/projects/:slug/custom-motion-html/:sceneId] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.put('/api/projects/:slug/custom-motion-html/:sceneId', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+      const rawSceneId = String(req.params.sceneId || '').trim();
+      const safeSceneId = sanitizeCustomMotionSceneToken(rawSceneId);
+      if (!safeSceneId) {
+        res.status(400).json({ error: 'Geçersiz sahne kimliği (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        html?: string;
+        orderNumber?: number;
+        customHtmlPath?: string;
+      };
+      const htmlContent = typeof body.html === 'string' ? body.html.trim() : '';
+      if (!htmlContent) {
+        res.status(400).json({ error: 'Kaydedilecek özel HTML içeriği boş olamaz.' });
+        return;
+      }
+      if (Buffer.byteLength(htmlContent, 'utf-8') > 5 * 1024 * 1024) {
+        res.status(413).json({ error: 'Özel HTML dosyası 5 MB sınırını aşıyor.' });
+        return;
+      }
+
+      const { projectDir } = await ensureProjectStructure(rawSlug);
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      let diskTimeline: Record<string, unknown> | null = null;
+      let matchedScene: Record<string, unknown> | null = null;
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        try {
+          diskTimeline = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as Record<string, unknown>;
+          if (Array.isArray(diskTimeline.scenes)) {
+            matchedScene = findSceneInTimeline(
+              diskTimeline.scenes,
+              rawSceneId,
+              safeSceneId,
+              typeof body.orderNumber === 'number' ? body.orderNumber : undefined
+            );
+          }
+        } catch {
+          diskTimeline = null;
+        }
+      }
+
+      const existingMs =
+        matchedScene?.motionSpec && typeof matchedScene.motionSpec === 'object'
+          ? (matchedScene.motionSpec as Record<string, unknown>)
+          : null;
+
+      const resolvedTarget =
+        resolveSafeCustomMotionRelPath(projectDir, body.customHtmlPath) ||
+        resolveSafeCustomMotionRelPath(projectDir, existingMs?.customHtmlPath) ||
+        resolveSafeCustomMotionRelPath(projectDir, `media/motion/custom_${safeSceneId}.html`);
+
+      if (!resolvedTarget) {
+        res.status(403).json({ error: 'Güvenli olmayan hedef HTML yolu (path traversal engellendi).' });
+        return;
+      }
+
+      await fsp.mkdir(path.dirname(resolvedTarget.absPath), { recursive: true });
+      await fsp.writeFile(resolvedTarget.absPath, htmlContent, 'utf-8');
+
+      let timelineUpdated = false;
+      if (timelinePath && diskTimeline && matchedScene) {
+        const nextMotionSpec: Record<string, unknown> = {
+          ...(existingMs || {}),
+          template: 'custom_html',
+          customHtmlPath: resolvedTarget.relativePath,
+        };
+        delete nextMotionSpec.inlineHtml;
+        matchedScene.motionSpec = nextMotionSpec;
+        await fsp.writeFile(timelinePath, JSON.stringify(diskTimeline, null, 2), 'utf-8');
+        timelineUpdated = true;
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        sceneId: rawSceneId,
+        filename: path.basename(resolvedTarget.absPath),
+        relativePath: resolvedTarget.relativePath,
+        timelineUpdated,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Özel animasyon HTML dosyası güncellenemedi.';
+      console.error('[PUT /api/projects/:slug/custom-motion-html/:sceneId] error:', msg);
       res.status(500).json({ error: msg });
     }
   });

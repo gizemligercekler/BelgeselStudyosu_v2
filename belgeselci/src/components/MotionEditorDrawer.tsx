@@ -1,12 +1,16 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Image as ImageIcon,
   Loader2,
   Play,
   Plus,
+  RotateCcw,
+  Save,
   Sparkles,
   Trash2,
   Wand2,
@@ -26,9 +30,14 @@ import {
   TimelineScene,
 } from '../types/editor';
 import {
+  fetchCustomMotionHtml,
   generateCustomMotionHtmlWithAi,
-  saveCustomMotionHtml,
+  updateCustomMotionHtml,
 } from '../services/editorApi';
+import {
+  applyCustomHtmlTextEdits,
+  extractEditableTextsFromCustomHtml,
+} from '../utils/customHtmlTextEditor';
 import { buildProjectMediaUrl } from '../utils/sceneMediaMeta';
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 
@@ -596,18 +605,84 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     return arr.join(', ');
   });
 
-  // 6. custom_html fields
+  // 6. custom_html fields + Zero-AI Easy Text Editor state
   const [customHtmlCode, setCustomHtmlCode] = useState<string>(
     scene.motionSpec?.inlineHtml || ''
   );
   const [savedCustomHtmlPath, setSavedCustomHtmlPath] = useState<string>(
     scene.motionSpec?.customHtmlPath || ''
   );
+  const [isLoadingCustomHtml, setIsLoadingCustomHtml] = useState<boolean>(false);
+  const [hasLoadedCustomHtmlForKey, setHasLoadedCustomHtmlForKey] = useState<string>('');
+  const [customTextDrafts, setCustomTextDrafts] = useState<Record<string, string>>({});
+  const [showRawCustomHtml, setShowRawCustomHtml] = useState<boolean>(false);
 
   const [localError, setLocalError] = useState<string | null>(null);
   const [localSuccess, setLocalSuccess] = useState<string | null>(null);
   const [isSavingHtml, setIsSavingHtml] = useState(false);
   const [isGeneratingAiHtml, setIsGeneratingAiHtml] = useState(false);
+
+  const extractedCustomTexts = useMemo(
+    () => extractEditableTextsFromCustomHtml(customHtmlCode),
+    [customHtmlCode]
+  );
+
+  // Sync easy-editor text inputs whenever the underlying HTML changes
+  useEffect(() => {
+    const nextDrafts: Record<string, string> = {};
+    for (const item of extractedCustomTexts) {
+      nextDrafts[item.id] = item.originalText;
+    }
+    setCustomTextDrafts(nextDrafts);
+  }, [extractedCustomTexts]);
+
+  const modifiedCustomTextCount = useMemo(() => {
+    let count = 0;
+    for (const item of extractedCustomTexts) {
+      const draft = customTextDrafts[item.id];
+      if (draft !== undefined && draft !== item.originalText) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [extractedCustomTexts, customTextDrafts]);
+
+  // Auto-load custom_html content from backend when opening a custom_html motion editor
+  useEffect(() => {
+    if (template !== 'custom_html') return;
+    if (!projectSlug) return;
+    const loadKey = `${projectSlug}:${scene.id}:${savedCustomHtmlPath}`;
+    if (hasLoadedCustomHtmlForKey === loadKey) return;
+    if (customHtmlCode.trim().length > 0 && !savedCustomHtmlPath) {
+      setHasLoadedCustomHtmlForKey(loadKey);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingCustomHtml(true);
+    setHasLoadedCustomHtmlForKey(loadKey);
+
+    fetchCustomMotionHtml(projectSlug, scene.id, savedCustomHtmlPath || undefined)
+      .then((res) => {
+        if (cancelled) return;
+        setCustomHtmlCode(res.html);
+        if (res.relativePath) {
+          setSavedCustomHtmlPath(res.relativePath);
+        }
+      })
+      .catch(() => {
+        // Scene may not have a saved custom HTML file yet (new custom_html template); keep editor ready
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingCustomHtml(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [template, projectSlug, scene.id, savedCustomHtmlPath, hasLoadedCustomHtmlForKey, customHtmlCode]);
 
   const attachSharedBackdropFields = (base: Record<string, unknown>): Record<string, unknown> => {
     const out: Record<string, unknown> = { ...base };
@@ -808,18 +883,29 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     };
   };
 
+  const getEffectiveCustomHtml = (): string => {
+    if (template !== 'custom_html' || !customHtmlCode) return customHtmlCode;
+    if (modifiedCustomTextCount === 0) return customHtmlCode;
+    return applyCustomHtmlTextEdits(customHtmlCode, extractedCustomTexts, customTextDrafts);
+  };
+
   const ensureCustomHtmlSavedIfNeeded = async (): Promise<string | undefined> => {
     if (template !== 'custom_html') return undefined;
-    if (customHtmlCode.trim().length > 0) {
+    const effectiveHtml = getEffectiveCustomHtml();
+    if (effectiveHtml.trim().length > 0) {
       setIsSavingHtml(true);
       try {
         const slug = projectSlug || (await onEnsureProjectSlug());
-        const saved = await saveCustomMotionHtml(slug, {
-          sceneId: scene.id,
+        const saved = await updateCustomMotionHtml(slug, scene.id, {
+          html: effectiveHtml,
           orderNumber: scene.orderNumber,
-          html: customHtmlCode,
+          customHtmlPath: savedCustomHtmlPath || undefined,
         });
+        if (effectiveHtml !== customHtmlCode) {
+          setCustomHtmlCode(effectiveHtml);
+        }
         setSavedCustomHtmlPath(saved.relativePath);
+        setHasLoadedCustomHtmlForKey(`${slug}:${scene.id}:${saved.relativePath}`);
         return saved.relativePath;
       } finally {
         setIsSavingHtml(false);
@@ -858,6 +944,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       if (nextCustomPath) {
         setSavedCustomHtmlPath(nextCustomPath);
       }
+      setHasLoadedCustomHtmlForKey(`${slug}:${scene.id}:${nextCustomPath}`);
 
       const nextSpec: SceneMotionSpec = {
         template: 'custom_html',
@@ -912,7 +999,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     }
   };
 
-  const busy = isRendering || isSavingHtml || isGeneratingAiHtml;
+  const busy = isRendering || isSavingHtml || isGeneratingAiHtml || isLoadingCustomHtml;
   const mainThumbUrl = buildProjectMediaUrl(projectSlug, imagePath);
   const leftThumbUrl = buildProjectMediaUrl(projectSlug, leftImagePath);
   const rightThumbUrl = buildProjectMediaUrl(projectSlug, rightImagePath);
@@ -2369,25 +2456,188 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         )}
 
         {template === 'custom_html' && (
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="flex items-center gap-1.5 text-[11px] font-medium text-[#CBD5E1]">
-                <Code2 className="h-3.5 w-3.5 text-violet-400" />
-                <span>Tek-Dosya Özel HTML (window.setTime(t, duration) · {'{{SCENE_IMAGE}}'} destekli)</span>
-              </label>
-              {savedCustomHtmlPath && (
-                <span className="font-mono text-[10px] text-emerald-300">
-                  Kayıtlı: {savedCustomHtmlPath}
-                </span>
+          <div className="space-y-3">
+            {/* Easy Text Editor Panel (0-AI Smart Extractor) */}
+            <div className="space-y-2.5 rounded-md border border-emerald-400/30 bg-emerald-950/10 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-emerald-200">
+                    📝 Ekrandaki Metinler (Kolay Düzenle)
+                  </span>
+                  {extractedCustomTexts.length > 0 && (
+                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
+                      {extractedCustomTexts.length} metin
+                    </span>
+                  )}
+                  {modifiedCustomTextCount > 0 && (
+                    <span className="rounded border border-amber-400/40 bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                      {modifiedCustomTextCount} değişiklik
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {modifiedCustomTextCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        const reset: Record<string, string> = {};
+                        for (const item of extractedCustomTexts) {
+                          reset[item.id] = item.originalText;
+                        }
+                        setCustomTextDrafts(reset);
+                      }}
+                      className="flex items-center gap-1 rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white disabled:opacity-45"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Geri Al</span>
+                    </button>
+                  )}
+                  {savedCustomHtmlPath && (
+                    <span className="font-mono text-[10px] text-emerald-300/90">
+                      {savedCustomHtmlPath}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {isLoadingCustomHtml ? (
+                <div className="flex items-center gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/80 px-3 py-3 text-xs text-[#94A3B8]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+                  <span>Özel HTML içeriği yükleniyor ve görünür metinler ayıklanıyor...</span>
+                </div>
+              ) : extractedCustomTexts.length > 0 ? (
+                <div className="space-y-2">
+                  <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                    {extractedCustomTexts.map((item, idx) => {
+                      const val = customTextDrafts[item.id] ?? item.originalText;
+                      const isModified = val !== item.originalText;
+                      const isMultiline =
+                        item.originalText.length > 78 || item.originalText.includes('\n');
+                      return (
+                        <div
+                          key={item.id}
+                          className={`rounded border p-2 transition-colors ${
+                            isModified
+                              ? 'border-amber-400/50 bg-amber-950/15'
+                              : 'border-white/[0.08] bg-[#0B0F17]/85'
+                          }`}
+                        >
+                          <div className="mb-1 flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 font-mono text-[10px] text-[#94A3B8]">
+                              <span className="text-[#64748B]">#{idx + 1}</span>
+                              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-emerald-200/90">
+                                {item.badge}
+                              </span>
+                            </span>
+                            {isModified && (
+                              <span className="font-mono text-[10px] text-amber-300">
+                                Değiştirildi
+                              </span>
+                            )}
+                          </div>
+                          {isMultiline ? (
+                            <textarea
+                              rows={2}
+                              disabled={busy}
+                              value={val}
+                              onChange={(e) =>
+                                setCustomTextDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs leading-relaxed text-[#F1F5F9] focus:border-emerald-400/60 focus:outline-none disabled:opacity-60"
+                            />
+                          ) : (
+                            <input
+                              type="text"
+                              disabled={busy}
+                              value={val}
+                              onChange={(e) =>
+                                setCustomTextDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-emerald-400/60 focus:outline-none disabled:opacity-60"
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-2">
+                    <span className="text-[10px] text-[#94A3B8]">
+                      JS tırnak/escape ve HTML sözdizimi otomatik korunur · Yalnızca Sahne #{scene.orderNumber} yeniden render edilir
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleRenderClick()}
+                      className="flex items-center gap-1.5 rounded-md border border-emerald-400/50 bg-emerald-600/85 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      {busy ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>
+                            {isSavingHtml ? 'Metinler Kaydediliyor...' : 'Sahne Yeniden Render Ediliyor...'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Save className="h-3.5 w-3.5" />
+                          <span>💾 Metinleri Kaydet &amp; Sadece Bu Sahneyi Yeniden Render Et</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              ) : customHtmlCode.trim().length > 0 ? (
+                <p className="text-[11px] text-[#94A3B8]">
+                  Bu özel HTML dosyasında otomatik düzenlenebilir sabit görünür metin tespit edilmedi. Aşağıdaki ham HTML bölümünden kodu doğrudan düzenleyebilirsiniz.
+                </p>
+              ) : (
+                <p className="text-[11px] text-[#94A3B8]">
+                  Henüz kayıtlı özel HTML kodu yok. Üstteki &ldquo;✨ AI ile Özel Animasyon Kodu Üret&rdquo; butonuna basın veya aşağıdaki ham HTML alanına kodunuzu yapıştırın.
+                </p>
               )}
             </div>
-            <textarea
-              rows={7}
-              value={customHtmlCode}
-              onChange={(e) => setCustomHtmlCode(e.target.value)}
-              placeholder="<!DOCTYPE html>... Üstteki '✨ AI ile Özel Animasyon Kodu Üret' butonuna basın veya 1920x1080 tek-dosya HTML kodunu yapıştırın..."
-              className="w-full rounded border border-white/[0.1] bg-[#131924] p-2.5 font-mono text-[11px] leading-relaxed text-[#E2E8F0] placeholder-[#475569] focus:border-violet-400/60 focus:outline-none"
-            />
+
+            {/* Collapsible Advanced Raw HTML Code Editor */}
+            <div className="rounded-md border border-white/[0.08] bg-[#0B0F17]/70">
+              <button
+                type="button"
+                onClick={() => setShowRawCustomHtml((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.03] hover:text-white"
+              >
+                <span className="flex items-center gap-1.5">
+                  {showRawCustomHtml || customHtmlCode.trim().length === 0 ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-violet-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-violet-400" />
+                  )}
+                  <Code2 className="h-3.5 w-3.5 text-violet-400" />
+                  <span>&lt;/&gt; Gelişmiş: Ham HTML Kodunu Düzenle</span>
+                </span>
+                <span className="font-mono text-[10px] text-[#64748B]">
+                  window.setTime(t, duration) · {'{{SCENE_IMAGE}}'}
+                </span>
+              </button>
+
+              {(showRawCustomHtml || customHtmlCode.trim().length === 0) && (
+                <div className="border-t border-white/[0.07] p-2.5">
+                  <textarea
+                    rows={8}
+                    value={customHtmlCode}
+                    onChange={(e) => setCustomHtmlCode(e.target.value)}
+                    placeholder="<!DOCTYPE html>... Üstteki '✨ AI ile Özel Animasyon Kodu Üret' butonuna basın veya 1920x1080 tek-dosya HTML kodunu yapıştırın..."
+                    className="w-full rounded border border-white/[0.1] bg-[#131924] p-2.5 font-mono text-[11px] leading-relaxed text-[#E2E8F0] placeholder-[#475569] focus:border-violet-400/60 focus:outline-none"
+                  />
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

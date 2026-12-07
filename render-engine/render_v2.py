@@ -12,9 +12,9 @@ Ozellikler:
   eski yakinlas/uzaklas degerleriyle tam geriye donuk uyumluluk.
 - Videolar (stock_video, ai_video, motion_graphic — .mp4/.mov/.webm):
   * Ortak 1920x1080 @ 30fps CFR yuv420p standardizasyonu
-  * Coklu alt-klip (videoClips[]) sirali birlestirme
-  * Akilli sure uyarlama: uzun ise trim, hafif kisa ise (oran <= 1.35) sinematik slow-motion,
-    daha kisa ise videoFitMode'a gore loop veya son karede yavas zoom (hold_zoom)
+  * Coklu alt-klip (videoClips[]) sirali birlestirme (hicbir klip tek basina loop'lanmaz)
+  * Kesin 0-Loop akilli sure uyarlama: uzun ise trim, kisa ise en fazla 1.35*PTS (~0.74x)
+    sinematik slow-motion ve kalan surede son karede yumusak Ken Burns yaklasmasi (hold_zoom)
   * Resim <-> Video <-> Motion her kombinasyonda sifir kare sapmali dissolve (xfade)
 - 1920x1080 piksel-hassas ASS altyazi ve bolum basliklari yalnizca metin iceren dilimlere islenir.
 - Canli TOPLAM KALAN SURE ve tahmini bitis saati (ETA) takibi.
@@ -576,84 +576,67 @@ def prepare_video_scene(
 
     source_dur = max(0.05, source_dur)
     ratio = target_sec / source_dur
-    media_type = str(scene_meta.get("media_type") or "").strip().lower()
-    is_ai_video = media_type == "ai_video"
 
-    # Decide effective duration adaptation strategy
+    # Universal 0-Loop Policy across ALL video types (stock_video, ai_video, motion_graphic):
+    # - Multiple sub-clips in videoClips[] are played sequentially once (never loop any single clip).
+    # - NEVER rewind/loop with -stream_loop or clip repetition even if fit_mode == "loop".
+    # - Stretch at most up to 1.35*PTS (~0.74x cinematic slow-mo), then smoothly extend any
+    #   remaining duration with a sub-pixel Ken Burns hold_zoom on the final high-res frame.
     if source_dur >= target_sec - 0.02:
         strategy = "trim"
-    elif fit_mode == "loop":
-        strategy = "loop"
-    elif is_ai_video:
-        # AI Video Loop Ban: never jump-loop an AI video unless videoFitMode == "loop" is explicitly set!
-        if fit_mode == "hold_zoom":
-            strategy = "hold_zoom"
-        elif ratio <= 1.40:
-            strategy = "slow_mo"
-        else:
-            strategy = "slow_mo_hold_zoom"
     elif fit_mode == "hold_zoom":
         strategy = "hold_zoom"
     elif ratio <= 1.35:
         strategy = "slow_mo"
-    elif fit_mode == "slow_mo" and ratio <= 2.0:
-        strategy = "slow_mo"
     else:
-        strategy = "loop"
+        strategy = "slow_mo_hold_zoom"
 
     # Common 1080p CFR standardization filter mandated by v2 spec
     std_norm = (
         f"scale=1920:1080:force_original_aspect_ratio=increase,"
-        f"crop=1920:1080,fps={fps},settb=AVTB,setpts=PTS-STARTPTS,setsar=1,format=yuv420p"
+        f"crop=1920:1080,fps={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p"
     )
 
     input_args: list[str] = []
     filter_parts: list[str] = []
+    stream_labels: list[str] = []
+    in_idx = 0
+    for ci in clip_infos:
+        if ci["trim_start"] > 0.001:
+            input_args.extend(["-ss", f"{ci['trim_start']:.4f}"])
+        input_args.extend(["-t", f"{ci['eff_in_dur']:.4f}", "-i", str(ci["path"])])
+        lbl = f"vc{in_idx}"
+        speed_f = f"setpts=(PTS-STARTPTS)/{ci['speed']:.6f}," if abs(ci["speed"] - 1.0) > 1e-4 else ""
+        filter_parts.append(f"[{in_idx}:v]{speed_f}{std_norm}[{lbl}]")
+        stream_labels.append(f"[{lbl}]")
+        in_idx += 1
 
-    if strategy == "loop" and len(clip_infos) == 1 and clip_infos[0]["trim_start"] <= 0.001 and abs(clip_infos[0]["speed"] - 1.0) < 1e-4:
-        # Memory-efficient infinite stream loop for single untrimmed clip
-        input_args.extend(["-stream_loop", "-1", "-i", str(clip_infos[0]["path"])])
-        filter_parts.append(f"[0:v]{std_norm}[vcat]")
+    if len(stream_labels) == 1:
+        filter_parts.append(f"{stream_labels[0]}null[vcat]")
     else:
-        repeats = (int(math.ceil(ratio)) + 1) if strategy == "loop" else 1
-        stream_labels: list[str] = []
-        in_idx = 0
-        for _rep in range(repeats):
-            for ci in clip_infos:
-                if ci["trim_start"] > 0.001:
-                    input_args.extend(["-ss", f"{ci['trim_start']:.4f}"])
-                input_args.extend(["-t", f"{ci['eff_in_dur']:.4f}", "-i", str(ci["path"])])
-                lbl = f"vc{in_idx}"
-                speed_f = f"setpts=(PTS-STARTPTS)/{ci['speed']:.6f}," if abs(ci["speed"] - 1.0) > 1e-4 else ""
-                filter_parts.append(f"[{in_idx}:v]{speed_f}{std_norm}[{lbl}]")
-                stream_labels.append(f"[{lbl}]")
-                in_idx += 1
-
-        if len(stream_labels) == 1:
-            filter_parts.append(f"{stream_labels[0]}null[vcat]")
-        else:
-            filter_parts.append(f"{''.join(stream_labels)}concat=n={len(stream_labels)}:v=1:a=0[vcat]")
+        filter_parts.append(f"{''.join(stream_labels)}concat=n={len(stream_labels)}:v=1:a=0[vcat]")
 
     # Apply duration fit to [vcat] -> [vfinal]
     effective_slow_factor = 1.0
     effective_active_dur = min(target_sec, source_dur)
 
     if strategy == "slow_mo":
-        slow_factor = max(1.0, ratio)
+        slow_factor = min(1.35, max(1.0, ratio))
         effective_slow_factor = slow_factor
-        effective_active_dur = target_sec
+        effective_active_dur = min(target_sec, source_dur * slow_factor)
         filter_parts.append(
-            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
-            f"tpad=stop_mode=clone:stop_duration=1.0,setsar=1,format=yuv420p[vfinal]"
+            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
+            f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
         )
     elif strategy == "slow_mo_hold_zoom":
-        # Play AI clip ONCE at gentle 1.35x cinematic slow-mo, then smoothly sub-pixel zoom on last frame
+        # Play clip(s) sequentially ONCE at gentle 1.35x (~0.74x speed) cinematic slow-mo,
+        # then smoothly sub-pixel Ken Burns zoom on the last high-res frame until scene end.
         slow_factor = 1.35
         effective_slow_factor = slow_factor
         played_dur = min(target_sec, source_dur * slow_factor)
         effective_active_dur = played_dur
         played_frames = max(1, min(target_frames - 1, int(round(played_dur * fps))))
-        tail_pad = max(1.0, target_sec - played_dur + 1.0)
+        tail_pad_frames = max(fps, target_frames - played_frames + fps)
         z_rate = max(0.0015, zoom_speed) / float(fps)
         z_expr = f"min(1.0+max(0,in-{played_frames})*{z_rate:.7f},1.45)"
         x0 = f"(W-W/{z_expr})/2"
@@ -661,9 +644,8 @@ def prepare_video_scene(
         y0 = f"(H-H/{z_expr})/2"
         y2 = f"(H+H/{z_expr})/2"
         filter_parts.append(
-            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
-            f"tpad=stop_mode=clone:stop_duration={tail_pad:.4f},"
-            f"fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
+            f"tpad=stop_mode=clone:stop={tail_pad_frames},setpts=N/({fps}*TB),"
             f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
             f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
             f"interpolation=linear:sense=source:eval=frame,"
@@ -672,7 +654,7 @@ def prepare_video_scene(
     elif strategy == "hold_zoom":
         src_frames = max(1, min(target_frames - 1, int(round(source_dur * fps))))
         effective_active_dur = min(target_sec, source_dur)
-        tail_pad = max(1.0, target_sec - source_dur + 1.0)
+        tail_pad_frames = max(fps, target_frames - src_frames + fps)
         z_rate = max(0.0015, zoom_speed) / float(fps)
         z_expr = f"min(1.0+max(0,in-{src_frames})*{z_rate:.7f},1.6)"
         x0 = f"(W-W/{z_expr})/2"
@@ -680,19 +662,17 @@ def prepare_video_scene(
         y0 = f"(H-H/{z_expr})/2"
         y2 = f"(H+H/{z_expr})/2"
         filter_parts.append(
-            f"[vcat]tpad=stop_mode=clone:stop_duration={tail_pad:.4f},"
-            f"fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+            f"[vcat]tpad=stop_mode=clone:stop={tail_pad_frames},setpts=N/({fps}*TB),"
             f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
             f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
             f"interpolation=linear:sense=source:eval=frame,"
             f"setsar=1,format=yuv420p[vfinal]"
         )
     else:
-        # trim or loop: add 1s clone safety pad in case source rounding is 1 frame shy
+        # trim: add 1s clone safety pad in case source rounding is 1 frame shy
         effective_active_dur = target_sec
         filter_parts.append(
-            f"[vcat]tpad=stop_mode=clone:stop_duration=1.0,"
-            f"fps={fps},settb=AVTB,setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vfinal]"
+            f"[vcat]tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
         )
 
     fc = ";".join(filter_parts)
@@ -1042,6 +1022,7 @@ def build_sfx_mux_command(
         trim_start = max(0.0, float(ev.get("trimStartSec") or 0.0))
         tempo = max(0.25, min(4.0, float(ev.get("tempo") or 1.0)))
         active_out_dur = max(0.2, float(ev.get("activeOutDur") or 1.0))
+        hold_pad_sec = max(0.0, float(ev.get("holdPadSec") or 0.0))
         raw_trim_dur = max(0.1, float(ev.get("rawTrimDur") or (active_out_dur * tempo)))
         delay_ms = max(0, int(round(float(ev.get("atSec") or 0.0) * 1000.0)))
         vol_db = float(ev.get("volumeDb", -22.0))
@@ -1064,6 +1045,10 @@ def build_sfx_mux_command(
             f"afade=t=in:st=0:d={fade_in:.3f}",
             f"afade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}",
             f"volume={vol_db:.2f}dB",
+        ])
+        if hold_pad_sec > 0.01:
+            chain_steps.append(f"apad=pad_dur={hold_pad_sec:.4f}")
+        chain_steps.extend([
             f"adelay={delay_ms}|{delay_ms}",
             "asetpts=PTS-STARTPTS",
         ])
@@ -1495,6 +1480,9 @@ def main() -> None:
                     continue
                 global_speed = float(sm.get("effective_video_speed") or 1.0)
                 cursor_sec = float(sm.get("start_sec") or 0.0)
+                scene_slot_dur = float(sm.get("timeline_f") or 0) / float(fps)
+                scene_events_start_idx = len(valid_ai_audio_events)
+                total_played_in_scene = 0.0
                 for ci in clip_infos:
                     if active_dur_remaining < 0.25:
                         break
@@ -1511,11 +1499,17 @@ def main() -> None:
                             "rawTrimDur": raw_trim_dur,
                             "tempo": eff_tempo,
                             "activeOutDur": clip_out_dur,
+                            "holdPadSec": 0.0,
                             "volumeDb": ai_video_audio_db,
                             "label": sm["label"],
                         })
                     cursor_sec += clip_out_dur
+                    total_played_in_scene += clip_out_dur
                     active_dur_remaining = max(0.0, active_dur_remaining - clip_out_dur)
+                if len(valid_ai_audio_events) > scene_events_start_idx:
+                    hold_pad = max(0.0, scene_slot_dur - total_played_in_scene)
+                    if hold_pad > 0.05:
+                        valid_ai_audio_events[-1]["holdPadSec"] = hold_pad
             if valid_ai_audio_events:
                 print(
                     f"[ORTAM SESI] {len(valid_ai_audio_events)} adet AI video klibinde dogal ortam sesi bulundu "
