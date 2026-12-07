@@ -32,10 +32,16 @@ import {
   GripVertical,
   ArrowUp,
   ArrowDown,
+  Music,
+  Image as ImageIcon,
+  Film,
 } from 'lucide-react';
 import {
+  BrandMusicTrackInfo,
+  BrandPackagingConfig,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  DEFAULT_BRAND_PACKAGING,
   DialogueSubtitleEntry,
   KineticSubtitleMode,
   SfxEvent,
@@ -68,14 +74,20 @@ import {
 } from '../utils/timelineMath';
 import { DEFAULT_SFX_CATALOG } from '../utils/sfxPlanner';
 import {
+  deleteBrandMusic,
   fetchAvailableSfxList,
+  fetchBrandStatus,
   fetchFinalRenderStatus,
   fetchLatestRenderScript,
   FinalRenderJobStatus,
   openProjectOutputFolder,
+  renderBrandClips,
+  saveBrandConfig,
   saveProjectAudio,
   SfxAssetInfo,
   startFinalProjectRender,
+  uploadBrandLogo,
+  uploadBrandMusic,
 } from '../services/editorApi';
 import { SubtitleStyleEditor } from './SubtitleStyleEditor';
 import {
@@ -165,6 +177,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
+  const brandLogoInputRef = useRef<HTMLInputElement>(null);
+  const brandMusicInputRef = useRef<HTMLInputElement>(null);
+  const brandMusicAudioRef = useRef<HTMLAudioElement | null>(null);
   const sfxAudioRef = useRef<HTMLAudioElement | null>(null);
   const renderPollRef = useRef<number | null>(null);
   const renderLogEndRef = useRef<HTMLDivElement | null>(null);
@@ -195,6 +210,18 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [finalRenderError, setFinalRenderError] = useState<string | null>(null);
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
   const [openingFolderMsg, setOpeningFolderMsg] = useState<string | null>(null);
+
+  // Paket 3B: Persistent Channel Brand Intro/Outro & Multi-Track Music Ducking
+  const [brandHasLogo, setBrandHasLogo] = useState(false);
+  const [brandLogoUrl, setBrandLogoUrl] = useState<string | null>(null);
+  const [brandMusicPool, setBrandMusicPool] = useState<BrandMusicTrackInfo[]>([]);
+  const [brandConfig, setBrandConfig] = useState<BrandPackagingConfig>({
+    ...DEFAULT_BRAND_PACKAGING,
+  });
+  const [isUploadingBrandLogo, setIsUploadingBrandLogo] = useState(false);
+  const [isUploadingBrandMusic, setIsUploadingBrandMusic] = useState(false);
+  const [brandActionError, setBrandActionError] = useState<string | null>(null);
+  const [playingBrandMusicName, setPlayingBrandMusicName] = useState<string | null>(null);
 
   const sfxEnabled = studioFlow?.enableSfx === true;
   const defaultSfxDb =
@@ -272,6 +299,24 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     void fetchLatestRenderScript().then((script) => {
       if (active && script) setServerRenderPy(script);
     });
+    void fetchBrandStatus()
+      .then((status) => {
+        if (!active) return;
+        setBrandHasLogo(status.hasLogo);
+        setBrandLogoUrl(status.logoUrl);
+        setBrandMusicPool(status.musicTracks || []);
+        if (status.defaults) {
+          setBrandConfig((prev) => ({
+            ...prev,
+            ...status.defaults,
+            musicTracks:
+              Array.isArray(status.defaults.musicTracks) && status.defaults.musicTracks.length > 0
+                ? status.defaults.musicTracks
+                : (status.musicTracks || []).map((t) => t.filename),
+          }));
+        }
+      })
+      .catch(() => undefined);
     if (projectSlug) {
       void fetchFinalRenderStatus(projectSlug)
         .then((res) => {
@@ -289,6 +334,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       if (sfxAudioRef.current) {
         sfxAudioRef.current.pause();
         sfxAudioRef.current = null;
+      }
+      if (brandMusicAudioRef.current) {
+        brandMusicAudioRef.current.pause();
+        brandMusicAudioRef.current = null;
       }
     };
   }, [projectSlug]);
@@ -342,6 +391,167 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
     onChangeSfxTrack(sfxTrack.filter((ev) => ev.id !== id));
   };
+
+  // Paket 3B: Brand Logo / Intro-Outro / Background Music handlers
+  const updateBrandConfig = (patch: Partial<BrandPackagingConfig>) => {
+    setBrandConfig((prev) => {
+      const next = { ...prev, ...patch };
+      void saveBrandConfig(next).catch(() => undefined);
+      return next;
+    });
+  };
+
+  const orderedBrandMusicTracks = useMemo(() => {
+    const byName = new Map(brandMusicPool.map((t) => [t.filename, t]));
+    const ordered: BrandMusicTrackInfo[] = [];
+    const seen = new Set<string>();
+    for (const rawName of brandConfig.musicTracks || []) {
+      const found = byName.get(rawName);
+      if (found && !seen.has(found.filename)) {
+        ordered.push(found);
+        seen.add(found.filename);
+      }
+    }
+    for (const track of brandMusicPool) {
+      if (!seen.has(track.filename)) {
+        ordered.push(track);
+        seen.add(track.filename);
+      }
+    }
+    return ordered;
+  }, [brandMusicPool, brandConfig.musicTracks]);
+
+  const activeBrandMusicNames = useMemo(() => {
+    const poolSet = new Set(brandMusicPool.map((t) => t.filename));
+    return (brandConfig.musicTracks || []).filter((name) => poolSet.has(name));
+  }, [brandMusicPool, brandConfig.musicTracks]);
+
+  const handleUploadBrandLogoFile = async (file: File) => {
+    setBrandActionError(null);
+    setIsUploadingBrandLogo(true);
+    try {
+      const res = await uploadBrandLogo(file);
+      setBrandHasLogo(res.hasLogo);
+      setBrandLogoUrl(res.logoUrl);
+    } catch (err) {
+      setBrandActionError(err instanceof Error ? err.message : 'Kanal logosu yüklenemedi.');
+    } finally {
+      setIsUploadingBrandLogo(false);
+    }
+  };
+
+  const handleUploadBrandMusicFiles = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setBrandActionError(null);
+    setIsUploadingBrandMusic(true);
+    try {
+      const addedTracks: BrandMusicTrackInfo[] = [];
+      for (const f of list) {
+        const res = await uploadBrandMusic(f);
+        addedTracks.push(res.track);
+      }
+      if (addedTracks.length > 0) {
+        setBrandMusicPool((prev) => {
+          const existing = new Set(prev.map((t) => t.filename));
+          return [...prev, ...addedTracks.filter((t) => !existing.has(t.filename))];
+        });
+        setBrandConfig((prev) => {
+          const existingSelected = new Set(prev.musicTracks || []);
+          const nextTracks = [
+            ...(prev.musicTracks || []),
+            ...addedTracks.map((t) => t.filename).filter((n) => !existingSelected.has(n)),
+          ];
+          const next: BrandPackagingConfig = {
+            ...prev,
+            musicEnabled: true,
+            musicTracks: nextTracks,
+          };
+          void saveBrandConfig(next).catch(() => undefined);
+          return next;
+        });
+      }
+    } catch (err) {
+      setBrandActionError(err instanceof Error ? err.message : 'Fon müziği yüklenemedi.');
+    } finally {
+      setIsUploadingBrandMusic(false);
+    }
+  };
+
+  const handleDeleteBrandMusicTrack = async (filename: string) => {
+    setBrandActionError(null);
+    if (playingBrandMusicName === filename && brandMusicAudioRef.current) {
+      brandMusicAudioRef.current.pause();
+      brandMusicAudioRef.current = null;
+      setPlayingBrandMusicName(null);
+    }
+    try {
+      await deleteBrandMusic(filename);
+      setBrandMusicPool((prev) => prev.filter((t) => t.filename !== filename));
+      updateBrandConfig({
+        musicTracks: (brandConfig.musicTracks || []).filter((n) => n !== filename),
+      });
+    } catch (err) {
+      setBrandActionError(err instanceof Error ? err.message : 'Fon müziği silinemedi.');
+    }
+  };
+
+  const handleToggleBrandMusicTrack = (filename: string) => {
+    const current = activeBrandMusicNames;
+    if (current.includes(filename)) {
+      updateBrandConfig({ musicTracks: current.filter((n) => n !== filename) });
+    } else {
+      updateBrandConfig({ musicTracks: [...current, filename], musicEnabled: true });
+    }
+  };
+
+  const handleMoveBrandMusicTrack = (filename: string, delta: -1 | 1) => {
+    const current = [...activeBrandMusicNames];
+    const idx = current.indexOf(filename);
+    if (idx < 0) return;
+    const target = idx + delta;
+    if (target < 0 || target >= current.length) return;
+    const [moved] = current.splice(idx, 1);
+    current.splice(target, 0, moved);
+    updateBrandConfig({ musicTracks: current });
+  };
+
+  const handlePreviewBrandMusic = (track: BrandMusicTrackInfo) => {
+    if (brandMusicAudioRef.current) {
+      brandMusicAudioRef.current.pause();
+      brandMusicAudioRef.current = null;
+    }
+    if (playingBrandMusicName === track.filename) {
+      setPlayingBrandMusicName(null);
+      return;
+    }
+    const audio = new Audio(track.url);
+    audio.onended = () => setPlayingBrandMusicName((p) => (p === track.filename ? null : p));
+    audio.onerror = () => setPlayingBrandMusicName((p) => (p === track.filename ? null : p));
+    brandMusicAudioRef.current = audio;
+    setPlayingBrandMusicName(track.filename);
+    void audio.play().catch(() => setPlayingBrandMusicName(null));
+  };
+
+  const brandEnvelopeSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (brandConfig.introEnabled) {
+      parts.push(`0–${brandConfig.introSec}s Full Ses`);
+    }
+    parts.push(`Anlatım ${brandConfig.musicDuckDb} dB`);
+    if (brandConfig.outroEnabled) {
+      parts.push(`Son ${brandConfig.outroSec}s Full Ses + Fade Out`);
+    } else {
+      parts.push('Son 2.5s Fade Out');
+    }
+    return parts.join(' → ');
+  }, [
+    brandConfig.introEnabled,
+    brandConfig.introSec,
+    brandConfig.musicDuckDb,
+    brandConfig.outroEnabled,
+    brandConfig.outroSec,
+  ]);
 
   const kineticSourceSegments = useMemo(
     () => (transcriptSegments.length > 0 ? transcriptSegments : activeSubtitleSegments),
@@ -676,6 +886,56 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         }
       }
 
+      // Paket 3B: Prepare cached/rendered Intro & Outro clips before launching render_v2.py
+      let effectiveBrandPackaging: BrandPackagingConfig | undefined;
+      const wantsIntro = brandConfig.introEnabled;
+      const wantsOutro = brandConfig.outroEnabled;
+      const wantsMusic = brandConfig.musicEnabled && activeBrandMusicNames.length > 0;
+
+      if (wantsIntro || wantsOutro || wantsMusic) {
+        let introVideoPath: string | null = null;
+        let outroVideoPath: string | null = null;
+
+        if (wantsIntro || wantsOutro) {
+          setFinalRenderPrepStep(
+            'Kanal Intro / Outro animasyonları hazırlanıyor (önbellek kontrolü)...'
+          );
+          const clipsRes = await renderBrandClips({
+            introEnabled: wantsIntro,
+            introSec: brandConfig.introSec,
+            outroEnabled: wantsOutro,
+            outroSec: brandConfig.outroSec,
+            outroTitle: brandConfig.outroTitle,
+            outroSubtitle: brandConfig.outroSubtitle,
+          });
+          introVideoPath = clipsRes.introVideoPath;
+          outroVideoPath = clipsRes.outroVideoPath;
+        }
+
+        const poolByName = new Map(brandMusicPool.map((t) => [t.filename, t.path]));
+        const resolvedMusicTracks = wantsMusic
+          ? activeBrandMusicNames.map((name) => poolByName.get(name) || name)
+          : [];
+
+        effectiveBrandPackaging = {
+          introEnabled: wantsIntro && Boolean(introVideoPath),
+          introSec: brandConfig.introSec,
+          introVideoPath,
+          outroEnabled: wantsOutro && Boolean(outroVideoPath),
+          outroSec: brandConfig.outroSec,
+          outroVideoPath,
+          outroTitle: brandConfig.outroTitle,
+          outroSubtitle: brandConfig.outroSubtitle,
+          musicEnabled: wantsMusic && resolvedMusicTracks.length > 0,
+          musicTracks: resolvedMusicTracks,
+          musicDuckDb: brandConfig.musicDuckDb,
+          musicIntroFullDb: brandConfig.musicIntroFullDb ?? -1.5,
+          musicFadeDownSec: brandConfig.musicFadeDownSec ?? 1.3,
+          musicFadeUpSec: brandConfig.musicFadeUpSec ?? 1.5,
+          musicOutroFadeOutSec: brandConfig.musicOutroFadeOutSec ?? 2.5,
+        };
+      }
+
       setFinalRenderPrepStep('timeline.json kaydediliyor ve render_v2.py başlatılıyor...');
       const timelinePayload = buildTimelineJson(
         resolvedAudioFileForTimeline,
@@ -697,7 +957,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             }
           : undefined,
         effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
-        effectiveKineticSubtitles
+        effectiveKineticSubtitles,
+        effectiveBrandPackaging
       );
 
       const startedRes = await startFinalProjectRender(slug, {
@@ -1088,6 +1349,444 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               )}
             </div>
           )}
+      </section>
+
+      {/* Paket 3B: Channel Brand Intro/Outro & Multi-Track Music Ducking Card */}
+      <section className="space-y-5 rounded-xl border border-amber-500/25 bg-[#121824] p-6 shadow-md shadow-black/20">
+        <input
+          ref={brandLogoInputRef}
+          type="file"
+          accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void handleUploadBrandLogoFile(file);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={brandMusicInputRef}
+          type="file"
+          multiple
+          accept=".mp3,.wav,.m4a,.aac,.flac,.ogg,audio/*"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleUploadBrandMusicFiles(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+
+        <div className="flex flex-col justify-between gap-3 border-b border-white/[0.08] pb-4 sm:flex-row sm:items-center">
+          <div className="space-y-1">
+            <h2 className="font-display text-lg font-semibold tracking-tight text-[#F8FAFC]">
+              🏛️ Kanal Intro / Outro &amp; 🎵 Fon Müziği
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Kalıcı kanal logonuzu bir kez yükleyin; 1080p Final Render&apos;da sinematik Intro/Outro
+              ve otomatik ses kısma (ducking) ile Filmora&apos;ya gerek kalmadan tek tıkla paketleyin.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            {brandConfig.introEnabled && (
+              <span className="rounded-full border border-[#D99B26]/40 bg-[#D99B26]/15 px-2.5 py-0.5 font-medium text-[#FDE68A]">
+                Intro {brandConfig.introSec}s
+              </span>
+            )}
+            {brandConfig.outroEnabled && (
+              <span className="rounded-full border border-[#D99B26]/40 bg-[#D99B26]/15 px-2.5 py-0.5 font-medium text-[#FDE68A]">
+                Outro {brandConfig.outroSec}s
+              </span>
+            )}
+            {brandConfig.musicEnabled && activeBrandMusicNames.length > 0 && (
+              <span className="rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-200">
+                🎵 {activeBrandMusicNames.length} Müzik ({brandConfig.musicDuckDb} dB)
+              </span>
+            )}
+          </div>
+        </div>
+
+        {brandActionError && (
+          <div className="flex items-start gap-2 rounded-md border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <span>{brandActionError}</span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {/* Left Column: Channel Logo + Intro / Outro Controls */}
+          <div className="space-y-4 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 p-4">
+            {/* Persistent Channel Logo */}
+            <div className="flex items-center justify-between gap-3 border-b border-white/[0.07] pb-3.5">
+              <div className="flex items-center gap-3">
+                <div className="relative flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#D99B26]/60 bg-[#141923] shadow-inner">
+                  {brandHasLogo && brandLogoUrl ? (
+                    <img
+                      src={brandLogoUrl}
+                      alt="Kanal Logosu"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <ImageIcon className="h-5 w-5 text-[#64748B]" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[#F1F5F9]">Kanal Logosu (Kalıcı)</p>
+                  <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                    {brandHasLogo
+                      ? 'Kayıtlı — tüm projelerde otomatik hazır'
+                      : 'Bir kez yükleyin (.png / .jpg / .webp)'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isUploadingBrandLogo || isLocalRenderRunning}
+                onClick={() => brandLogoInputRef.current?.click()}
+                className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-50"
+              >
+                {isUploadingBrandLogo ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5" />
+                )}
+                <span>{brandHasLogo ? 'Logo Değiştir' : 'Logo Yükle'}</span>
+              </button>
+            </div>
+
+            {/* Intro Toggle & Duration */}
+            <div className="space-y-2 rounded-md border border-white/[0.06] bg-[#131924]/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Film className="h-4 w-4 text-[#D99B26]" />
+                  <div>
+                    <p className="text-xs font-semibold text-[#E2E8F0]">
+                      Sinematik Intro (&quot;Yükseliş &amp; Keşif&quot;)
+                    </p>
+                    <p className="text-[10px] text-[#94A3B8]">
+                      Obsidyen-altın şafak, kuş &amp; kervan siluetleri, öne büyüyen logo
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={brandConfig.introEnabled}
+                  disabled={isLocalRenderRunning}
+                  onClick={() =>
+                    updateBrandConfig({ introEnabled: !brandConfig.introEnabled })
+                  }
+                  className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
+                    brandConfig.introEnabled
+                      ? 'border-[#D99B26]/60 bg-[#D99B26]/20 text-[#FDE68A]'
+                      : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {brandConfig.introEnabled ? 'Intro Açık' : 'Intro Kapalı'}
+                </button>
+              </div>
+
+              {brandConfig.introEnabled && (
+                <div className="flex items-center justify-between gap-3 pt-1 text-[11px] text-[#CBD5E1]">
+                  <span>Intro Süresi:</span>
+                  <div className="flex items-center gap-1.5">
+                    {[3, 4, 5, 6, 7, 8].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        disabled={isLocalRenderRunning}
+                        onClick={() => updateBrandConfig({ introSec: sec })}
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                          brandConfig.introSec === sec
+                            ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
+                            : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Outro Toggle, Duration & Closing Copy */}
+            <div className="space-y-2.5 rounded-md border border-white/[0.06] bg-[#131924]/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-[#D99B26]" />
+                  <div>
+                    <p className="text-xs font-semibold text-[#E2E8F0]">
+                      Sinematik Outro (&quot;Görkemli Veda &amp; Abone Çağrısı&quot;)
+                    </p>
+                    <p className="text-[10px] text-[#94A3B8]">
+                      Taş kabartma, meşale közleri, geri çekilen logo (YouTube End-Screen uyumlu)
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={brandConfig.outroEnabled}
+                  disabled={isLocalRenderRunning}
+                  onClick={() =>
+                    updateBrandConfig({ outroEnabled: !brandConfig.outroEnabled })
+                  }
+                  className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
+                    brandConfig.outroEnabled
+                      ? 'border-[#D99B26]/60 bg-[#D99B26]/20 text-[#FDE68A]'
+                      : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {brandConfig.outroEnabled ? 'Outro Açık' : 'Outro Kapalı'}
+                </button>
+              </div>
+
+              {brandConfig.outroEnabled && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between gap-3 text-[11px] text-[#CBD5E1]">
+                    <span>Outro Süresi:</span>
+                    <div className="flex items-center gap-1.5">
+                      {[5, 8, 10, 12, 15].map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          disabled={isLocalRenderRunning}
+                          onClick={() => updateBrandConfig({ outroSec: sec })}
+                          className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                            brandConfig.outroSec === sec
+                              ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
+                              : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                          }`}
+                        >
+                          {sec}s
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="block text-[10px] text-[#94A3B8]">Kapanış Başlığı</span>
+                      <input
+                        type="text"
+                        disabled={isLocalRenderRunning}
+                        value={brandConfig.outroTitle ?? ''}
+                        onChange={(e) => updateBrandConfig({ outroTitle: e.target.value })}
+                        placeholder="İzlediğiniz için teşekkürler"
+                        className="w-full rounded border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#D99B26]/60 focus:outline-none"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[10px] text-[#94A3B8]">Abone Çağrısı (Alt Satır)</span>
+                      <input
+                        type="text"
+                        disabled={isLocalRenderRunning}
+                        value={brandConfig.outroSubtitle ?? ''}
+                        onChange={(e) => updateBrandConfig({ outroSubtitle: e.target.value })}
+                        placeholder="Yeni bölümler için abone olmayı unutmayın"
+                        className="w-full rounded border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#D99B26]/60 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right Column: Multi-Track Background Music & Auto-Ducking */}
+          <div className="flex flex-col justify-between space-y-4 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 p-4">
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-3">
+                <div className="flex items-center gap-2">
+                  <Music className="h-4 w-4 text-emerald-400" />
+                  <div>
+                    <p className="text-xs font-semibold text-[#F1F5F9]">
+                      Fon Müziği (Arya / Lyria · Çoklu Parça)
+                    </p>
+                    <p className="text-[10px] text-[#94A3B8]">
+                      Birden fazla parça 3s crossfade ile birleştirilir ve otomatik ducking uygulanır
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isUploadingBrandMusic || isLocalRenderRunning}
+                    onClick={() => brandMusicInputRef.current?.click()}
+                    className="flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:opacity-50"
+                  >
+                    {isUploadingBrandMusic ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                    <span>Müzik Ekle (.mp3 / .wav)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={brandConfig.musicEnabled}
+                    disabled={isLocalRenderRunning}
+                    onClick={() =>
+                      updateBrandConfig({ musicEnabled: !brandConfig.musicEnabled })
+                    }
+                    className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      brandConfig.musicEnabled
+                        ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                        : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    {brandConfig.musicEnabled ? 'Açık' : 'Kapalı'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Track List */}
+              {orderedBrandMusicTracks.length === 0 ? (
+                <div className="rounded-md border border-dashed border-white/[0.1] bg-[#131924]/40 px-4 py-5 text-center text-xs text-[#64748B]">
+                  Henüz fon müziği eklenmedi. &quot;Müzik Ekle&quot; ile 1 veya birden fazla{' '}
+                  <span className="font-mono text-[#94A3B8]">.mp3 / .wav</span> parçası yükleyin.
+                </div>
+              ) : (
+                <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                  {orderedBrandMusicTracks.map((track) => {
+                    const activeIdx = activeBrandMusicNames.indexOf(track.filename);
+                    const isSelected = activeIdx >= 0;
+                    const isPlaying = playingBrandMusicName === track.filename;
+                    return (
+                      <div
+                        key={track.filename}
+                        className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+                          isSelected
+                            ? 'border-emerald-500/35 bg-emerald-950/20 text-[#F1F5F9]'
+                            : 'border-white/[0.06] bg-[#131924]/50 text-[#94A3B8]'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            disabled={isLocalRenderRunning}
+                            onChange={() => handleToggleBrandMusicTrack(track.filename)}
+                            className="h-3.5 w-3.5 accent-emerald-400"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewBrandMusic(track)}
+                            title={isPlaying ? 'Durdur' : 'Önizle'}
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1] hover:border-emerald-400/50 hover:text-emerald-300"
+                          >
+                            {isPlaying ? (
+                              <Square className="h-3 w-3" />
+                            ) : (
+                              <Play className="h-3 w-3" />
+                            )}
+                          </button>
+                          <div className="min-w-0">
+                            <p className="truncate font-mono text-[11px]" title={track.filename}>
+                              {isSelected ? `${activeIdx + 1}. ` : ''}
+                              {track.filename}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          <span className="mr-1 font-mono text-[10px] tabular-nums text-[#94A3B8]">
+                            {track.durationSec > 0 ? formatMMSS(track.durationSec) : '--:--'}
+                          </span>
+                          {isSelected && activeBrandMusicNames.length > 1 && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={activeIdx === 0 || isLocalRenderRunning}
+                                onClick={() => handleMoveBrandMusicTrack(track.filename, -1)}
+                                title="Yukarı taşı"
+                                className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-white disabled:opacity-30"
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  activeIdx === activeBrandMusicNames.length - 1 ||
+                                  isLocalRenderRunning
+                                }
+                                onClick={() => handleMoveBrandMusicTrack(track.filename, 1)}
+                                title="Aşağı taşı"
+                                className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-white disabled:opacity-30"
+                              >
+                                <ArrowDown className="h-3 w-3" />
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isLocalRenderRunning}
+                            onClick={() => void handleDeleteBrandMusicTrack(track.filename)}
+                            title="Parçayı sil"
+                            className="rounded p-1 text-[#94A3B8] hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-30"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Ducking Level Controls */}
+              <div className="space-y-2 rounded-md border border-white/[0.06] bg-[#131924]/70 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-[#E2E8F0]">
+                    Anlatım Sırasında Müzik Seviyesi
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {[-22, -24, -26].map((db) => (
+                      <button
+                        key={db}
+                        type="button"
+                        disabled={isLocalRenderRunning}
+                        onClick={() => updateBrandConfig({ musicDuckDb: db })}
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                          brandConfig.musicDuckDb === db
+                            ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100'
+                            : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                        }`}
+                      >
+                        {db} dB
+                      </button>
+                    ))}
+                    <span className="ml-1 font-mono text-[11px] font-semibold text-emerald-300">
+                      {brandConfig.musicDuckDb} dB
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={-30}
+                  max={-18}
+                  step={1}
+                  disabled={isLocalRenderRunning}
+                  value={brandConfig.musicDuckDb}
+                  onChange={(e) =>
+                    updateBrandConfig({ musicDuckDb: Number(e.target.value) })
+                  }
+                  className="h-1.5 w-full cursor-pointer accent-emerald-400"
+                />
+              </div>
+            </div>
+
+            {/* Single-line Visual Audio-Envelope Summary */}
+            <div className="flex items-center gap-2 rounded-md border border-[#D99B26]/30 bg-[#D99B26]/[0.08] px-3 py-2 text-[11px] text-[#FDE68A]">
+              <Volume2 className="h-3.5 w-3.5 shrink-0 text-[#D99B26]" />
+              <span className="truncate font-mono">{brandEnvelopeSummary}</span>
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* Main Export Card */}

@@ -237,8 +237,9 @@ def hex_to_ass_color(hex_color: str, opacity_pct: float = 100.0) -> str:
     return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}"
 
 
-def _srt_ts_to_ass(h: str, m: str, s: str, ms: str) -> str:
-    total_cs = (int(h) * 3600 + int(m) * 60 + int(s)) * 100 + int(round(int(ms) / 10.0))
+def _srt_ts_to_ass(h: str, m: str, s: str, ms: str, offset_sec: float = 0.0) -> str:
+    offset_cs = int(round(max(0.0, float(offset_sec)) * 100.0))
+    total_cs = (int(h) * 3600 + int(m) * 60 + int(s)) * 100 + int(round(int(ms) / 10.0)) + offset_cs
     ah = total_cs // 360000
     rem = total_cs % 360000
     am = rem // 6000
@@ -250,6 +251,82 @@ def _srt_ts_to_ass(h: str, m: str, s: str, ms: str) -> str:
 
 def _srt_ts_to_sec(h: str, m: str, s: str, ms: str) -> float:
     return int(h) * 3600.0 + int(m) * 60.0 + int(s) + int(ms) / 1000.0
+
+
+def _format_ass_cs(total_cs: int, hour_digits: int = 1) -> str:
+    clamped = max(0, int(total_cs))
+    ah = clamped // 360000
+    rem = clamped % 360000
+    am = rem // 6000
+    rem = rem % 6000
+    asec = rem // 100
+    acs = rem % 100
+    h_str = str(ah).zfill(max(1, hour_digits))
+    return f"{h_str}:{am:02d}:{asec:02d}.{acs:02d}"
+
+
+def _format_srt_ms(total_ms: int, sep: str = ",") -> str:
+    clamped = max(0, int(total_ms))
+    sh = clamped // 3_600_000
+    rem = clamped % 3_600_000
+    sm = rem // 60_000
+    rem = rem % 60_000
+    ssec = rem // 1_000
+    sms = rem % 1_000
+    return f"{sh:02d}:{sm:02d}:{ssec:02d}{sep}{sms:03d}"
+
+
+def shift_ass_timestamps(ass_content: str, offset_sec: float) -> str:
+    """
+    Shifts every Dialogue Start/End timestamp in an ASS document by +offset_sec
+    with integer centisecond precision (0.00s drift). Preserves hour zero-padding.
+    """
+    offset_cs = int(round(float(offset_sec) * 100.0))
+    if offset_cs == 0:
+        return ass_content
+
+    dlg_re = re.compile(
+        r"^(Dialogue:\s*[^,]+,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(\s*,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(,)",
+        flags=re.MULTILINE,
+    )
+
+    def _repl(m: re.Match[str]) -> str:
+        s_h_raw = m.group(2)
+        e_h_raw = m.group(7)
+        s_cs = (int(s_h_raw) * 3600 + int(m.group(3)) * 60 + int(m.group(4))) * 100 + int(m.group(5)) + offset_cs
+        e_cs = (int(e_h_raw) * 3600 + int(m.group(8)) * 60 + int(m.group(9))) * 100 + int(m.group(10)) + offset_cs
+        s_str = _format_ass_cs(s_cs, hour_digits=len(s_h_raw))
+        e_str = _format_ass_cs(e_cs, hour_digits=len(e_h_raw))
+        return f"{m.group(1)}{s_str}{m.group(6)}{e_str}{m.group(11)}"
+
+    return dlg_re.sub(_repl, ass_content)
+
+
+def shift_srt_timestamps(srt_content: str, offset_sec: float) -> str:
+    """
+    Shifts every SRT cue timestamp (`HH:MM:SS,mmm --> HH:MM:SS,mmm`) by +offset_sec
+    with integer millisecond precision (0.000s drift).
+    """
+    offset_ms = int(round(float(offset_sec) * 1000.0))
+    if offset_ms == 0:
+        return srt_content
+
+    ts_re = re.compile(
+        r"(\d{1,2}):(\d{2}):(\d{2})([,.])(\d{3})(\s*-->\s*)(\d{1,2}):(\d{2}):(\d{2})([,.])(\d{3})"
+    )
+
+    def _repl(m: re.Match[str]) -> str:
+        s_ms = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))) * 1000 + int(m.group(5)) + offset_ms
+        e_ms = (int(m.group(7)) * 3600 + int(m.group(8)) * 60 + int(m.group(9))) * 1000 + int(m.group(11)) + offset_ms
+        return f"{_format_srt_ms(s_ms, m.group(4))}{m.group(6)}{_format_srt_ms(e_ms, m.group(10))}"
+
+    return ts_re.sub(_repl, srt_content)
+
+
+def shift_ass_file(src_path: Path, dst_path: Path, offset_sec: float) -> None:
+    content = src_path.read_text(encoding="utf-8-sig", errors="replace")
+    shifted = shift_ass_timestamps(content, offset_sec)
+    dst_path.write_text(shifted, encoding="utf-8")
 
 
 def _escape_srt_line_to_ass(raw_line: str) -> str:
@@ -266,6 +343,7 @@ def convert_srt_to_1080p_ass(
     srt_path: Path,
     ass_out_path: Path,
     style_cfg: dict | None,
+    offset_sec: float = 0.0,
 ) -> list[tuple[float, float]]:
     """
     Converts a UTF-8 .SRT file into a true 1920x1080 ASS file (PlayResX=1920, PlayResY=1080)
@@ -355,10 +433,10 @@ def convert_srt_to_1080p_ass(
                 break
         if match is None:
             continue
-        start_ass = _srt_ts_to_ass(match.group(1), match.group(2), match.group(3), match.group(4))
-        end_ass = _srt_ts_to_ass(match.group(5), match.group(6), match.group(7), match.group(8))
-        s_sec = _srt_ts_to_sec(match.group(1), match.group(2), match.group(3), match.group(4))
-        e_sec = _srt_ts_to_sec(match.group(5), match.group(6), match.group(7), match.group(8))
+        start_ass = _srt_ts_to_ass(match.group(1), match.group(2), match.group(3), match.group(4), offset_sec)
+        end_ass = _srt_ts_to_ass(match.group(5), match.group(6), match.group(7), match.group(8), offset_sec)
+        s_sec = _srt_ts_to_sec(match.group(1), match.group(2), match.group(3), match.group(4)) + max(0.0, float(offset_sec))
+        e_sec = _srt_ts_to_sec(match.group(5), match.group(6), match.group(7), match.group(8)) + max(0.0, float(offset_sec))
         text_lines = [_escape_srt_line_to_ass(ln) for ln in lines[ts_idx + 1 :]]
         text_lines = [ln for ln in text_lines if ln]
         if not text_lines:
@@ -977,6 +1055,130 @@ def _fold_audio_bus(
         )
 
 
+def build_music_ducking_volume_expr(
+    intro_sec: float,
+    doc_end_sec: float,
+    full_db: float = -1.5,
+    duck_db: float = -24.0,
+    fade_down_sec: float = 1.3,
+    fade_up_sec: float = 1.5,
+    outro_sec: float = 0.0,
+) -> str:
+    """
+    Builds a smooth FFmpeg `volume` filter expression (`eval=frame`) for documentary
+    background music ducking with perceptual cosine-eased dB ramps:
+      - Intro (0 -> intro_sec - 0.8s): full volume (`full_db`, default -1.5 dB safe peak)
+      - Intro->Narration duck ramp (~fade_down_sec, default 1.3s spanning [intro-0.8, intro+0.5]):
+        smooth cosine ramp from `full_db` down to `duck_db` (default -24 dB)
+      - Documentary narration body (intro + 0.5s -> doc_end_sec): steady `duck_db`
+      - Narration->Outro swell (doc_end_sec -> doc_end_sec + fade_up_sec, default 1.5s):
+        smooth cosine ramp from `duck_db` back up to `full_db`
+      - Outro (doc_end_sec + fade_up_sec -> end): `full_db` (followed by tail `afade=t=out`)
+    Handles Intro-only, Outro-only, Both, and Narration-only modes cleanly.
+    """
+    intro = max(0.0, float(intro_sec))
+    outro = max(0.0, float(outro_sec))
+    doc_end = max(intro, float(doc_end_sec))
+    f_db = max(-24.0, min(0.0, float(full_db)))
+    d_db = max(-42.0, min(f_db, float(duck_db)))
+    full_gain = 10.0 ** (f_db / 20.0)
+    duck_gain = 10.0 ** (d_db / 20.0)
+
+    has_intro = intro > 0.05
+    has_outro = outro > 0.05
+
+    if not has_intro and not has_outro:
+        return f"{duck_gain:.6f}"
+
+    fd_sec = max(0.2, float(fade_down_sec))
+    fu_sec = max(0.2, float(fade_up_sec))
+
+    if has_intro:
+        down_pre = min(0.8, intro * 0.45)
+        t_down_start = max(0.0, intro - down_pre)
+        t_down_end = t_down_start + fd_sec
+        down_span = max(0.1, t_down_end - t_down_start)
+        down_ramp = (
+            f"pow(10,({f_db:.3f}+({d_db - f_db:.3f})*"
+            f"0.5*(1-cos(PI*(t-{t_down_start:.4f})/{down_span:.4f})))/20)"
+        )
+    else:
+        t_down_start = 0.0
+        t_down_end = 0.0
+        down_ramp = f"{duck_gain:.6f}"
+
+    if has_outro:
+        t_up_start = max(t_down_end, doc_end)
+        t_up_end = t_up_start + fu_sec
+        up_span = max(0.1, t_up_end - t_up_start)
+        up_ramp = (
+            f"pow(10,({d_db:.3f}+({f_db - d_db:.3f})*"
+            f"0.5*(1-cos(PI*(t-{t_up_start:.4f})/{up_span:.4f})))/20)"
+        )
+    else:
+        t_up_start = doc_end
+        t_up_end = doc_end
+        up_ramp = f"{duck_gain:.6f}"
+
+    if has_intro and has_outro:
+        return (
+            f"if(lt(t,{t_down_start:.4f}),{full_gain:.6f},"
+            f"if(lte(t,{t_down_end:.4f}),{down_ramp},"
+            f"if(lt(t,{t_up_start:.4f}),{duck_gain:.6f},"
+            f"if(lte(t,{t_up_end:.4f}),{up_ramp},{full_gain:.6f}))))"
+        )
+    if has_intro:
+        return (
+            f"if(lt(t,{t_down_start:.4f}),{full_gain:.6f},"
+            f"if(lte(t,{t_down_end:.4f}),{down_ramp},{duck_gain:.6f}))"
+        )
+    # Outro only (no intro)
+    return (
+        f"if(lt(t,{t_up_start:.4f}),{duck_gain:.6f},"
+        f"if(lte(t,{t_up_end:.4f}),{up_ramp},{full_gain:.6f}))"
+    )
+
+
+def prepare_brand_clip_segment(
+    src_video: Path,
+    out_path: Path,
+    target_frames: int,
+    ffmpeg_bin: str,
+    fps: int,
+    enc_args: list[str],
+    threads_per_worker: int,
+    label: str,
+) -> Path:
+    """
+    Standardizes a brand intro/outro MP4 clip into exact 1920x1080 @ {fps}fps CFR yuv420p
+    with timescale 30000 and the active pipeline encoder (`enc_args`) so `-f concat -c:v copy`
+    stitches [intro, ...doc_segments, outro] with zero codec or timestamp discontinuity.
+    """
+    vf = (
+        f"scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop=1920:1080,fps={fps},setpts=N/({fps}*TB),"
+        f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p"
+    )
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-threads", str(threads_per_worker),
+        "-i", str(src_video),
+        "-vf", vf,
+        "-frames:v", str(max(1, target_frames)),
+        "-r", str(fps),
+        "-vsync", "cfr",
+        *enc_args,
+        "-video_track_timescale", "30000",
+        "-an",
+        str(out_path),
+    ]
+    run_cmd(cmd, f"Marka klibi standardizasyonu ({label})")
+    return out_path
+
+
 def build_sfx_mux_command(
     ffmpeg_bin: str,
     concat_list_path: Path,
@@ -988,6 +1190,15 @@ def build_sfx_mux_command(
     is_concat_list: bool = True,
     aac_encoder: str | None = None,
     ai_audio_events: list[dict] | None = None,
+    intro_offset_sec: float = 0.0,
+    doc_end_sec: float | None = None,
+    outro_sec: float = 0.0,
+    music_tracks: list[dict] | None = None,
+    music_duck_db: float = -24.0,
+    music_intro_full_db: float = -1.5,
+    music_fade_down_sec: float = 1.3,
+    music_fade_up_sec: float = 1.5,
+    music_outro_fade_out_sec: float = 2.5,
 ) -> list[str]:
     """
     Rock-solid 2-stage audio mixer via `-filter_complex_script` (immune to Windows CLI limits):
@@ -995,12 +1206,25 @@ def build_sfx_mux_command(
                 0.45s fade-in + 0.55s fade-out + volume + adelay) into `[ambient_bus]`.
       Stage 1B: Formats & mixes optional synthetic SFX (with volume + adelay, <=16 groups)
                 into `[sfx_bus]`.
-      Stage 2 : Preserves full-strength narrator audio (`volume=1.0`, original -16 LUFS untouched)
-                and mixes `[narr]` with active buses using
+      Stage 1C: Stitches & crossfades optional multi-track background music (`acrossfade=d=3`)
+                and applies smooth ducking envelope (full Intro -> ducked Narration -> full Outro
+                -> tail fade-out) into `[music_bus]`.
+      Stage 2 : Preserves full-strength narrator audio (`volume=1.0`, delayed by `intro_offset_sec`
+                and padded to exact `total_video_sec`) and mixes `[narr]` with active buses using
                 `amix=inputs=K:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95`
                 -> 48kHz Stereo 320k AAC.
     """
     ambient_list = list(ai_audio_events or [])
+    music_list = list(music_tracks or [])
+    safe_intro_sec = max(0.0, float(intro_offset_sec or 0.0))
+    safe_outro_sec = max(0.0, float(outro_sec or 0.0))
+    safe_total_sec = max(0.5, float(total_video_sec))
+    effective_doc_end = (
+        float(doc_end_sec)
+        if doc_end_sec is not None
+        else max(safe_intro_sec, safe_total_sec - safe_outro_sec)
+    )
+
     cmd: list[str] = [
         ffmpeg_bin,
         "-y",
@@ -1020,14 +1244,23 @@ def build_sfx_mux_command(
         cmd.extend(["-i", str(audio_path)])
         narr_in_idx = next_in_idx
         next_in_idx += 1
-        narr_chain = (
-            f"[{narr_in_idx}:a]"
-            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-            f"volume=1.0,asetpts=PTS-STARTPTS[narr]"
-        )
+        narr_steps = [
+            "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
+            "volume=1.0",
+            "asetpts=PTS-STARTPTS",
+        ]
+        if safe_intro_sec > 0.001:
+            intro_ms = int(round(safe_intro_sec * 1000.0))
+            narr_steps.append(f"adelay={intro_ms}|{intro_ms}")
+            narr_steps.append("asetpts=PTS-STARTPTS")
+        if safe_intro_sec > 0.001 or safe_outro_sec > 0.001 or music_list:
+            narr_steps.append(f"apad=whole_dur={safe_total_sec:.4f}")
+            narr_steps.append(f"atrim=0:{safe_total_sec:.4f}")
+            narr_steps.append("asetpts=PTS-STARTPTS")
+        narr_chain = f"[{narr_in_idx}:a]{','.join(narr_steps)}[narr]"
     else:
         narr_chain = (
-            f"anullsrc=r=48000:cl=stereo:d={max(0.5, total_video_sec):.4f},"
+            f"anullsrc=r=48000:cl=stereo:d={safe_total_sec:.4f},"
             f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[narr]"
         )
 
@@ -1040,7 +1273,7 @@ def build_sfx_mux_command(
         active_out_dur = max(0.2, float(ev.get("activeOutDur") or 1.0))
         hold_pad_sec = max(0.0, float(ev.get("holdPadSec") or 0.0))
         raw_trim_dur = max(0.1, float(ev.get("rawTrimDur") or (active_out_dur * tempo)))
-        delay_ms = max(0, int(round(float(ev.get("atSec") or 0.0) * 1000.0)))
+        delay_ms = max(0, int(round((float(ev.get("atSec") or 0.0) + safe_intro_sec) * 1000.0)))
         vol_db = float(ev.get("volumeDb", -22.0))
 
         fade_in = min(0.45, active_out_dur * 0.35)
@@ -1077,7 +1310,7 @@ def build_sfx_mux_command(
     sfx_labels: list[str] = []
     for idx, ev in enumerate(sfx_events):
         cmd.extend(["-i", str(ev["path"])])
-        delay_ms = max(0, int(round(float(ev["atSec"]) * 1000.0)))
+        delay_ms = max(0, int(round((float(ev["atSec"]) + safe_intro_sec) * 1000.0)))
         vol_db = float(ev["volumeDb"])
         lbl = f"sfx{idx}"
         filter_parts.append(
@@ -1088,6 +1321,75 @@ def build_sfx_mux_command(
         sfx_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
+    # Stage 1C: Multi-track background music crossfade loop + auto ducking envelope -> [music_bus]
+    has_music_bus = False
+    if music_list:
+        min_track_dur = min(max(0.5, float(tr.get("durationSec") or 30.0)) for tr in music_list)
+        crossfade_sec = min(3.0, max(0.2, min_track_dur * 0.35))
+        playlist: list[dict] = []
+        covered_dur = 0.0
+        max_playlist_entries = 64
+        while len(playlist) < max_playlist_entries:
+            tr = music_list[len(playlist) % len(music_list)]
+            tr_dur = max(0.5, float(tr.get("durationSec") or 30.0))
+            if not playlist:
+                covered_dur = tr_dur
+            else:
+                covered_dur += max(0.25, tr_dur - crossfade_sec)
+            playlist.append(tr)
+            if covered_dur >= safe_total_sec + 1.5:
+                break
+
+        mus_labels: list[str] = []
+        for m_idx, tr in enumerate(playlist):
+            cmd.extend(["-i", str(tr["path"])])
+            lbl = f"mus{m_idx}"
+            filter_parts.append(
+                f"[{next_in_idx}:a]"
+                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"asetpts=PTS-STARTPTS[{lbl}]"
+            )
+            mus_labels.append(f"[{lbl}]")
+            next_in_idx += 1
+
+        if len(mus_labels) == 1:
+            stitched_lbl = mus_labels[0]
+        else:
+            prev_lbl = mus_labels[0]
+            for cf_idx in range(1, len(mus_labels)):
+                out_cf = f"mcf{cf_idx}"
+                filter_parts.append(
+                    f"{prev_lbl}{mus_labels[cf_idx]}"
+                    f"acrossfade=d={crossfade_sec:.3f}:c1=tri:c2=tri[{out_cf}]"
+                )
+                prev_lbl = f"[{out_cf}]"
+            stitched_lbl = prev_lbl
+
+        duck_expr = build_music_ducking_volume_expr(
+            intro_sec=safe_intro_sec,
+            doc_end_sec=effective_doc_end,
+            full_db=music_intro_full_db,
+            duck_db=music_duck_db,
+            fade_down_sec=music_fade_down_sec,
+            fade_up_sec=music_fade_up_sec,
+            outro_sec=safe_outro_sec,
+        )
+        head_fade_in = 0.30 if safe_intro_sec > 0.05 else min(1.0, safe_total_sec * 0.25)
+        tail_fade_out = min(
+            max(0.4, float(music_outro_fade_out_sec)),
+            max(0.4, safe_total_sec * 0.45),
+        )
+        tail_fade_st = max(0.0, safe_total_sec - tail_fade_out)
+
+        filter_parts.append(
+            f"{stitched_lbl}"
+            f"atrim=0:{safe_total_sec:.4f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={head_fade_in:.3f},"
+            f"volume='{duck_expr}':eval=frame,"
+            f"afade=t=out:st={tail_fade_st:.4f}:d={tail_fade_out:.3f}[music_bus]"
+        )
+        has_music_bus = True
+
     stage2_inputs: list[str] = ["[narr]"]
     if amb_labels:
         _fold_audio_bus(amb_labels, "ambient_bus", "amb", filter_parts)
@@ -1095,6 +1397,8 @@ def build_sfx_mux_command(
     if sfx_labels:
         _fold_audio_bus(sfx_labels, "sfx_bus", "sfx", filter_parts)
         stage2_inputs.append("[sfx_bus]")
+    if has_music_bus:
+        stage2_inputs.append("[music_bus]")
 
     filter_parts.append(narr_chain)
     if len(stage2_inputs) == 1:
@@ -1165,7 +1469,11 @@ def main() -> None:
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
-    repo_sfx_dir = script_dir.parent / "assets" / "sfx"
+    repo_root_dir = script_dir.parent
+    repo_sfx_dir = repo_root_dir / "assets" / "sfx"
+    repo_brand_dir = repo_root_dir / "brand-assets"
+    repo_brand_music_dir = repo_brand_dir / "music"
+    repo_brand_cache_dir = repo_brand_dir / "cache"
 
     if args.timeline:
         timeline_path = Path(args.timeline).resolve()
@@ -1262,6 +1570,74 @@ def main() -> None:
             "path": sfx_path,
             "label": str(ev.get("label") or sfx_path.name),
         })
+
+    # Resolve optional brand packaging (Intro / Outro clips + Background Music auto-ducking)
+    brand_cfg = data.get("brandPackaging") if isinstance(data.get("brandPackaging"), dict) else {}
+    brand_search_dirs = [repo_brand_dir, repo_brand_cache_dir, repo_brand_music_dir, repo_root_dir]
+    intro_enabled = bool(brand_cfg.get("introEnabled", False))
+    outro_enabled = bool(brand_cfg.get("outroEnabled", False))
+    music_enabled = bool(brand_cfg.get("musicEnabled", False))
+
+    intro_video_path: Path | None = None
+    intro_frames = 0
+    if intro_enabled:
+        raw_intro_path = str(brand_cfg.get("introVideoPath") or "").strip()
+        if raw_intro_path:
+            cand_intro = resolve_asset_path(raw_intro_path, base_dir, brand_search_dirs)
+            if cand_intro.is_file() and cand_intro.stat().st_size > 0:
+                intro_video_path = cand_intro
+                req_intro_sec = float(brand_cfg.get("introSec") or 0.0)
+                if req_intro_sec <= 0.1:
+                    req_intro_sec = probe_media_duration(ffprobe_bin, intro_video_path)
+                intro_frames = max(1, int(round(max(0.5, req_intro_sec) * fps)))
+            else:
+                missing.append(f"Marka Intro videosu: {raw_intro_path}")
+        else:
+            missing.append("Marka Intro acik ancak introVideoPath belirtilmemis")
+
+    outro_video_path: Path | None = None
+    outro_frames = 0
+    if outro_enabled:
+        raw_outro_path = str(brand_cfg.get("outroVideoPath") or "").strip()
+        if raw_outro_path:
+            cand_outro = resolve_asset_path(raw_outro_path, base_dir, brand_search_dirs)
+            if cand_outro.is_file() and cand_outro.stat().st_size > 0:
+                outro_video_path = cand_outro
+                req_outro_sec = float(brand_cfg.get("outroSec") or 0.0)
+                if req_outro_sec <= 0.1:
+                    req_outro_sec = probe_media_duration(ffprobe_bin, outro_video_path)
+                outro_frames = max(1, int(round(max(0.5, req_outro_sec) * fps)))
+            else:
+                missing.append(f"Marka Outro videosu: {raw_outro_path}")
+        else:
+            missing.append("Marka Outro acik ancak outroVideoPath belirtilmemis")
+
+    actual_intro_sec = intro_frames / float(fps)
+    actual_outro_sec = outro_frames / float(fps)
+
+    music_duck_db = max(-36.0, min(-6.0, float(brand_cfg.get("musicDuckDb", -24.0))))
+    music_intro_full_db = max(-12.0, min(0.0, float(brand_cfg.get("musicIntroFullDb", -1.5))))
+    music_fade_down_sec = max(0.3, min(4.0, float(brand_cfg.get("musicFadeDownSec", 1.3))))
+    music_fade_up_sec = max(0.3, min(4.0, float(brand_cfg.get("musicFadeUpSec", 1.5))))
+    music_outro_fade_out_sec = max(0.5, min(6.0, float(brand_cfg.get("musicOutroFadeOutSec", 2.5))))
+
+    valid_music_tracks: list[dict] = []
+    if music_enabled:
+        raw_music_tracks = brand_cfg.get("musicTracks") if isinstance(brand_cfg.get("musicTracks"), list) else []
+        for idx_m, raw_m in enumerate(raw_music_tracks):
+            m_str = str(raw_m or "").strip()
+            if not m_str:
+                continue
+            m_path = resolve_asset_path(m_str, base_dir, [repo_brand_music_dir, repo_brand_dir, repo_root_dir])
+            if not m_path.is_file() or m_path.stat().st_size <= 0:
+                missing.append(f"Fon muzigi (#{idx_m + 1}): {m_str}")
+                continue
+            m_dur = probe_media_duration(ffprobe_bin, m_path)
+            valid_music_tracks.append({
+                "path": m_path,
+                "durationSec": m_dur,
+                "name": m_path.name,
+            })
 
     if burn_subtitles and not subtitle_path.exists():
         missing.append(f"Altyazi dosyasi: {subtitle_name}")
@@ -1398,6 +1774,19 @@ def main() -> None:
         kin_mode_lbl = kinetic_mode or "ass"
         print(f"Kinetik Sub  : ACIK ({raw_kinetic_name} | mod={kin_mode_lbl})", flush=True)
     print(f"Bolum Title  : {'ACIK (' + chapters_name + ')' if burn_chapters else 'KAPALI'}", flush=True)
+    if intro_video_path is not None or outro_video_path is not None:
+        brand_parts = []
+        if intro_video_path is not None:
+            brand_parts.append(f"Intro {actual_intro_sec:.1f}s")
+        if outro_video_path is not None:
+            brand_parts.append(f"Outro {actual_outro_sec:.1f}s")
+        print(f"Marka Paketi : {' + '.join(brand_parts)} (0.000s senkron korumali)", flush=True)
+    if valid_music_tracks:
+        print(
+            f"Fon Muzigi   : {len(valid_music_tracks)} parca | Intro/Outro {music_intro_full_db:.1f} dB -> "
+            f"Anlatim {music_duck_db:.0f} dB -> Fade-Out {music_outro_fade_out_sec:.1f}s",
+            flush=True,
+        )
     print("=" * 72, flush=True)
 
     tmp_dir = base_dir / "_belgesel_render_tmp"
@@ -1408,12 +1797,17 @@ def main() -> None:
     started_at = time.time()
 
     try:
-        # 1) Altyazi ve bolum basliklarini 1080p ASS olarak bir kez hazirla
+        # 1) Altyazi ve bolum basliklarini 1080p ASS olarak bir kez hazirla (+actual_intro_sec kaydirmali)
         sub_intervals: list[tuple[float, float]] = []
         rel_sub_ass: str | None = None
         if burn_subtitles:
             sub_ass_path = tmp_dir / "subtitles_1080p.ass"
-            sub_intervals = convert_srt_to_1080p_ass(subtitle_path, sub_ass_path, data.get("subtitleStyle"))
+            sub_intervals = convert_srt_to_1080p_ass(
+                subtitle_path,
+                sub_ass_path,
+                data.get("subtitleStyle"),
+                offset_sec=actual_intro_sec,
+            )
             if sub_intervals:
                 rel_sub_ass = sub_ass_path.relative_to(base_dir).as_posix()
 
@@ -1421,7 +1815,7 @@ def main() -> None:
         rel_chap_ass: str | None = None
         if burn_chapters:
             chap_copy_path = tmp_dir / "chapters_burn.ass"
-            shutil.copy2(chapters_path, chap_copy_path)
+            shift_ass_file(chapters_path, chap_copy_path, actual_intro_sec)
             chap_intervals = extract_ass_intervals(chap_copy_path)
             if chap_intervals:
                 rel_chap_ass = chap_copy_path.relative_to(base_dir).as_posix()
@@ -1430,7 +1824,7 @@ def main() -> None:
         rel_kinetic_ass: str | None = None
         if burn_kinetic and kinetic_path is not None:
             kinetic_copy_path = tmp_dir / "kinetic_burn.ass"
-            shutil.copy2(kinetic_path, kinetic_copy_path)
+            shift_ass_file(kinetic_path, kinetic_copy_path, actual_intro_sec)
             kinetic_intervals = extract_ass_intervals(kinetic_copy_path)
             if kinetic_intervals:
                 rel_kinetic_ass = kinetic_copy_path.relative_to(base_dir).as_posix()
@@ -1572,8 +1966,8 @@ def main() -> None:
             body_f = sm["timeline_f"] - sm["head_f"]
             if body_f > 0:
                 t0_f = boundary_frames[i] + sm["head_f"]
-                t0_sec = t0_f / float(fps)
-                t1_sec = (t0_f + body_f) / float(fps)
+                t0_sec = actual_intro_sec + (t0_f / float(fps))
+                t1_sec = actual_intro_sec + ((t0_f + body_f) / float(fps))
                 out_p = tmp_dir / f"seg_{seg_counter:05d}_body.mp4"
                 seg_counter += 1
                 ordered_segment_files.append(out_p)
@@ -1603,8 +1997,8 @@ def main() -> None:
                 tf = trans_frames[i]
                 sm_next = scene_meta[i + 1]
                 t0_f = boundary_frames[i + 1]
-                t0_sec = t0_f / float(fps)
-                t1_sec = (t0_f + tf) / float(fps)
+                t0_sec = actual_intro_sec + (t0_f / float(fps))
+                t1_sec = actual_intro_sec + ((t0_f + tf) / float(fps))
                 out_p = tmp_dir / f"seg_{seg_counter:05d}_xfade.mp4"
                 seg_counter += 1
                 ordered_segment_files.append(out_p)
@@ -1752,12 +2146,62 @@ def main() -> None:
             if heartbeat_thread is not None:
                 heartbeat_thread.join(timeout=2.0)
 
-        # 4) Final birlestirme + orijinal ses (-c:a copy) veya SFX miks (48kHz Stereo 320k AAC)
+        # 3.5) Marka Intro & Outro kliplerini ayni 1080p/30fps/kodlayici standardina hazirla (altyazisiz)
+        final_ordered_segments: list[Path] = []
+        if intro_video_path is not None and intro_frames > 0:
+            intro_seg_path = tmp_dir / "seg_00000_brand_intro.mp4"
+            print(
+                f"\n[MARKA INTRO] {intro_video_path.name} ({actual_intro_sec:.2f}s / {intro_frames} kare) hazirlaniyor...",
+                flush=True,
+            )
+            prepare_brand_clip_segment(
+                src_video=intro_video_path,
+                out_path=intro_seg_path,
+                target_frames=intro_frames,
+                ffmpeg_bin=ffmpeg_bin,
+                fps=fps,
+                enc_args=enc_args,
+                threads_per_worker=threads_per_worker,
+                label="Kanal Intro",
+            )
+            final_ordered_segments.append(intro_seg_path)
+
+        final_ordered_segments.extend(ordered_segment_files)
+
+        if outro_video_path is not None and outro_frames > 0:
+            outro_seg_path = tmp_dir / "seg_99999_brand_outro.mp4"
+            print(
+                f"[MARKA OUTRO] {outro_video_path.name} ({actual_outro_sec:.2f}s / {outro_frames} kare) hazirlaniyor...",
+                flush=True,
+            )
+            prepare_brand_clip_segment(
+                src_video=outro_video_path,
+                out_path=outro_seg_path,
+                target_frames=outro_frames,
+                ffmpeg_bin=ffmpeg_bin,
+                fps=fps,
+                enc_args=enc_args,
+                threads_per_worker=threads_per_worker,
+                label="Kanal Outro",
+            )
+            final_ordered_segments.append(outro_seg_path)
+
+        doc_end_global_sec = actual_intro_sec + total_video_sec
+        final_total_frames = intro_frames + total_video_frames + outro_frames
+        final_total_sec = final_total_frames / float(fps)
+
+        # 4) Final birlestirme + orijinal ses (-c:a copy) veya SFX/Muzik/Intro-Outro miks (48kHz Stereo 320k AAC)
         concat_list_path = tmp_dir / "concat_list.txt"
-        concat_lines = [f"file '{p.name}'" for p in ordered_segment_files]
+        concat_lines = [f"file '{p.name}'" for p in final_ordered_segments]
         concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
-        needs_audio_mix = bool(valid_sfx_events or valid_ai_audio_events)
+        needs_audio_mix = bool(
+            valid_sfx_events
+            or valid_ai_audio_events
+            or valid_music_tracks
+            or actual_intro_sec > 0.0
+            or actual_outro_sec > 0.0
+        )
 
         if args.output:
             final_output = Path(args.output).resolve()
@@ -1771,6 +2215,12 @@ def main() -> None:
 
         if needs_audio_mix:
             mix_desc_parts = []
+            if actual_intro_sec > 0.0:
+                mix_desc_parts.append(f"+{actual_intro_sec:.1f}s Intro gecikmesi")
+            if actual_outro_sec > 0.0:
+                mix_desc_parts.append(f"+{actual_outro_sec:.1f}s Outro")
+            if valid_music_tracks:
+                mix_desc_parts.append(f"{len(valid_music_tracks)} fon muzigi (duck {music_duck_db:.0f} dB)")
             if valid_ai_audio_events:
                 mix_desc_parts.append(f"{len(valid_ai_audio_events)} AI ortam sesi")
             if valid_sfx_events:
@@ -1787,10 +2237,19 @@ def main() -> None:
                 audio_path=audio_path,
                 sfx_events=valid_sfx_events,
                 ai_audio_events=valid_ai_audio_events,
-                total_video_sec=total_video_sec,
+                total_video_sec=final_total_sec,
                 final_output=final_output,
                 filter_script_path=filter_script_path,
                 is_concat_list=True,
+                intro_offset_sec=actual_intro_sec,
+                doc_end_sec=doc_end_global_sec,
+                outro_sec=actual_outro_sec,
+                music_tracks=valid_music_tracks,
+                music_duck_db=music_duck_db,
+                music_intro_full_db=music_intro_full_db,
+                music_fade_down_sec=music_fade_down_sec,
+                music_fade_up_sec=music_fade_up_sec,
+                music_outro_fade_out_sec=music_outro_fade_out_sec,
             )
         elif audio_path is None:
             print("\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor...", flush=True)
@@ -1854,7 +2313,7 @@ def main() -> None:
         run_cmd(mux_cmd, "Final video ve ses birlestirme")
 
         # Anlatici sesi beklenen renderlarda volumedetect ile gercek ses varligini otomatik dogrula
-        if audio_path is not None:
+        if audio_path is not None or valid_music_tracks:
             mean_db, max_db = verify_output_audio_level(ffmpeg_bin, final_output, min_mean_db=-45.0)
             print(
                 f"[SES DOGRULAMA] Cikti sesi dogrulandi: mean_volume={mean_db:.1f} dB | "
@@ -1863,10 +2322,10 @@ def main() -> None:
             )
 
         total_elapsed = time.time() - started_at
-        speed_x = total_video_sec / max(0.1, total_elapsed)
+        speed_x = final_total_sec / max(0.1, total_elapsed)
         print("\n" + "=" * 72, flush=True)
         print(f"TAMAMLANDI! Cikti dosyasi : {final_output.name}", flush=True)
-        print(f"Toplam video suresi       : {fmt_time(total_video_sec)} ({total_video_frames} kare @ {fps}fps CFR)", flush=True)
+        print(f"Toplam video suresi       : {fmt_time(final_total_sec)} ({final_total_frames} kare @ {fps}fps CFR)", flush=True)
         print(f"Toplam render suresi      : {fmt_time(total_elapsed)} ({speed_x:.2f}x gercek zamanli)", flush=True)
         print(f"Kullanilan kodlayici      : {enc_label}", flush=True)
         print("=" * 72, flush=True)

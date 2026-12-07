@@ -1,4 +1,6 @@
 import {
+  BrandMusicTrackInfo,
+  BrandPackagingConfig,
   CameraMotionType,
   ChapterTitleEntry,
   DialogueSubtitleEntry,
@@ -3090,6 +3092,145 @@ export async function runVisionAuditNatural(
       }),
     },
     'YZ Görsel Editörü (Doğal Medya Denetimi)'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+// ---------------------------------------------------------------------------
+// Paket 3B: Persistent Channel Brand Logo, Intro/Outro Cache & Background Music
+// ---------------------------------------------------------------------------
+export interface BrandStatusResponse {
+  ok: boolean;
+  hasLogo: boolean;
+  logoUrl: string | null;
+  logoFilename: string | null;
+  musicTracks: BrandMusicTrackInfo[];
+  defaults: BrandPackagingConfig;
+}
+
+export interface BrandUploadLogoResponse {
+  ok: boolean;
+  hasLogo: boolean;
+  logoFilename: string;
+  logoUrl: string;
+  sizeBytes: number;
+}
+
+export interface BrandUploadMusicResponse {
+  ok: boolean;
+  track: BrandMusicTrackInfo;
+}
+
+export interface BrandRenderClipsResponse {
+  ok: boolean;
+  introVideoPath: string | null;
+  outroVideoPath: string | null;
+  introCached: boolean;
+  outroCached: boolean;
+  introSec: number;
+  outroSec: number;
+}
+
+export async function fetchBrandStatus(): Promise<BrandStatusResponse> {
+  const result = await runSingleFetch<BrandStatusResponse>(
+    '/api/brand/status',
+    { method: 'GET' },
+    'Marka varlıkları durumu'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function uploadBrandLogo(file: File): Promise<BrandUploadLogoResponse> {
+  const result = await runSingleFetch<BrandUploadLogoResponse>(
+    '/api/brand/upload-logo',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'x-logo-filename': encodeURIComponent(file.name || 'channel_logo.png'),
+      },
+      body: file,
+    },
+    'Kanal logosu yükleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function uploadBrandMusic(file: File): Promise<BrandUploadMusicResponse> {
+  const result = await runSingleFetch<BrandUploadMusicResponse>(
+    '/api/brand/upload-music',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'x-music-filename': encodeURIComponent(file.name || 'music.mp3'),
+      },
+      body: file,
+    },
+    'Fon müziği yükleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function deleteBrandMusic(filename: string): Promise<{ ok: boolean; deleted: string }> {
+  const result = await runSingleFetch<{ ok: boolean; deleted: string }>(
+    `/api/brand/music/${encodeURIComponent(filename)}`,
+    { method: 'DELETE' },
+    'Fon müziği silme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function saveBrandConfig(
+  config: Partial<BrandPackagingConfig>
+): Promise<{ ok: boolean; defaults: BrandPackagingConfig }> {
+  const result = await runSingleFetch<{ ok: boolean; defaults: BrandPackagingConfig }>(
+    '/api/brand/config',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    },
+    'Marka ayarlarını kaydetme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function renderBrandClips(payload: {
+  introEnabled: boolean;
+  introSec: number;
+  outroEnabled: boolean;
+  outroSec: number;
+  outroTitle?: string;
+  outroSubtitle?: string;
+  force?: boolean;
+}): Promise<BrandRenderClipsResponse> {
+  const result = await runSingleFetch<BrandRenderClipsResponse>(
+    '/api/brand/render-clips',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Marka Intro/Outro klip hazırlama'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);

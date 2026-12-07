@@ -75,11 +75,14 @@ BUILTIN_TEMPLATES = {
     "parallax_stage",
     "split_compare",
     "living_photo",
+    "brand_intro",
+    "brand_outro",
 }
 CINEMA_ACTORS_JS_PATH = TEMPLATES_DIR / "cinema_actors.js"
 
 IMAGE_FIELD_KEYS = (
     "imagePath",
+    "logoPath",
     "backgroundImage",
     "leftImagePath",
     "rightImagePath",
@@ -333,6 +336,13 @@ def sanitize_motion_payload_text(
     if tpl.endswith(".html"):
         tpl = tpl[:-5]
 
+    if tpl in ("brand_intro", "brand_outro"):
+        # Preserve user-authored channel intro/outro closing text verbatim (trim only)
+        for text_key in ("title", "subtitle", "outroTitle", "outroSubtitle"):
+            if text_key in payload and payload[text_key] is not None:
+                payload[text_key] = re.sub(r"\s+", " ", str(payload[text_key])).strip()
+        return payload
+
     if "title" in payload:
         payload["title"] = sanitize_motion_title(payload.get("title"), 50 if tpl == "living_photo" else 72)
     if "headline" in payload:
@@ -508,7 +518,12 @@ def prepare_motion_payload(
         elif key in payload:
             payload[key] = ""
 
-    primary_uri = embedded.get("imagePath") or embedded.get("backgroundImage") or ""
+    primary_uri = (
+        embedded.get("imagePath")
+        or embedded.get("logoPath")
+        or embedded.get("backgroundImage")
+        or ""
+    )
     if primary_uri:
         payload["imageDataUri"] = primary_uri
         if not payload.get("imagePath"):
@@ -801,13 +816,19 @@ def _render_html_to_mp4_core(
     proc: subprocess.Popen[bytes] | None = None
     try:
         loaded_via_content = False
-        needs_inline_actors = is_custom_html or html_path.name.lower() == "living_photo.html"
+        inline_actor_templates = {"living_photo.html", "brand_intro.html", "brand_outro.html"}
+        needs_inline_actors = is_custom_html or html_path.name.lower() in inline_actor_templates
         if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")
+            if "{{SCENE_IMAGE}}" in raw_html:
+                scene_img_uri = str(
+                    payload.get("imageDataUri")
+                    or payload.get("logoPath")
+                    or payload.get("backgroundImageDataUri")
+                    or ""
+                )
+                raw_html = raw_html.replace("{{SCENE_IMAGE}}", scene_img_uri)
             if is_custom_html:
-                if "{{SCENE_IMAGE}}" in raw_html:
-                    scene_img_uri = str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "")
-                    raw_html = raw_html.replace("{{SCENE_IMAGE}}", scene_img_uri)
                 raw_html = sanitize_custom_html_document(raw_html)
             injected_html = inject_cinema_actors_inline(raw_html)
             page.set_content(injected_html, wait_until="load", timeout=30_000)
@@ -1200,7 +1221,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--template",
         type=str,
         default=None,
-        help="Built-in template name (highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene, annotated_photo, parallax_stage, split_compare, living_photo)",
+        help="Built-in template name (highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene, annotated_photo, parallax_stage, split_compare, living_photo, brand_intro, brand_outro)",
     )
     parser.add_argument("--custom-html", type=str, default=None, help="Path to a custom single-file HTML motion graphic")
     parser.add_argument("--data", type=str, default=None, help="Path to JSON data file for the template")

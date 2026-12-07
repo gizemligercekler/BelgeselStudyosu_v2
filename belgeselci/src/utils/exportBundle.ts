@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import {
+  BrandPackagingConfig,
   BuiltinMotionTemplate,
   CameraMotionType,
   ChapterTitleEntry,
@@ -60,6 +61,7 @@ export interface ExportTimelinePayload {
   }>;
   studioFlow?: ExportStudioFlowSummary;
   sfxTrack?: SfxEvent[];
+  brandPackaging?: BrandPackagingConfig;
   scenes: Array<{
     id?: string;
     orderNumber: number;
@@ -289,7 +291,8 @@ export function buildTimelineJson(
   sfxTrack: SfxEvent[] = [],
   studioFlow?: StudioFlowSettings,
   kineticSubtitleMode: KineticSubtitleMode = 'off',
-  hasKineticSubtitles = false
+  hasKineticSubtitles = false,
+  brandPackaging?: BrandPackagingConfig
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -373,6 +376,14 @@ export function buildTimelineJson(
       : {}),
     ...(studioFlowSummary ? { studioFlow: studioFlowSummary } : {}),
     ...(studioFlow?.enableSfx === true && sfxTrack.length > 0 ? { sfxTrack } : {}),
+    ...(brandPackaging &&
+    (brandPackaging.introEnabled ||
+      brandPackaging.outroEnabled ||
+      (brandPackaging.musicEnabled &&
+        Array.isArray(brandPackaging.musicTracks) &&
+        brandPackaging.musicTracks.length > 0))
+      ? { brandPackaging }
+      : {}),
     scenes: scenes.map((sc) => ({
       id: sc.id,
       orderNumber: sc.orderNumber,

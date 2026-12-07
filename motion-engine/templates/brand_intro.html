@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Brand Intro — Yükseliş &amp; Keşif — BelgeselStudyosu</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #05060A;
+    color: #FDF6E3;
+    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #05060A;
+  }
+
+  #bgCanvas, #fgCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    pointer-events: none;
+  }
+  #bgCanvas { z-index: 1; }
+  #fgCanvas { z-index: 12; }
+
+  /* Center medallion rig */
+  .logo-rig {
+    position: absolute;
+    left: 50%;
+    top: 44%;
+    width: 472px;
+    height: 472px;
+    margin-left: -236px;
+    margin-top: -236px;
+    z-index: 8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    will-change: transform, opacity;
+  }
+
+  .logo-aura {
+    position: absolute;
+    inset: -96px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle,
+      rgba(245, 192, 82, 0.34) 0%,
+      rgba(217, 148, 38, 0.16) 36%,
+      rgba(166, 98, 22, 0.05) 60%,
+      transparent 76%
+    );
+    mix-blend-mode: screen;
+    pointer-events: none;
+  }
+
+  .halo-ring {
+    position: absolute;
+    inset: -26px;
+    width: 524px;
+    height: 524px;
+    pointer-events: none;
+  }
+
+  .logo-disc {
+    position: relative;
+    width: 432px;
+    height: 432px;
+    border-radius: 50%;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 45%, #19130D 0%, #09080A 72%, #050507 100%);
+    box-shadow:
+      0 0 0 2px rgba(246, 204, 114, 0.55),
+      0 0 0 8px rgba(217, 155, 38, 0.14),
+      0 24px 68px rgba(0, 0, 0, 0.78),
+      0 0 72px rgba(235, 174, 58, 0.28);
+  }
+
+  /* Soft circular edge feather so dark-background logos fuse seamlessly */
+  .logo-img-wrap {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    overflow: hidden;
+    -webkit-mask-image: radial-gradient(circle, #000 74%, rgba(0, 0, 0, 0.92) 86%, transparent 100%);
+    mask-image: radial-gradient(circle, #000 74%, rgba(0, 0, 0, 0.92) 86%, transparent 100%);
+  }
+
+  #brandLogo {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+    filter: contrast(1.06) saturate(1.06);
+  }
+  #brandLogo.is-ready {
+    display: block;
+  }
+
+  #fallbackEmblem {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #fallbackEmblem.is-hidden {
+    display: none;
+  }
+
+  /* Subtle warm inner edge vignette */
+  .logo-inner-rim {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    pointer-events: none;
+    background: radial-gradient(
+      circle,
+      transparent 66%,
+      rgba(10, 8, 6, 0.42) 88%,
+      rgba(245, 200, 108, 0.32) 98%,
+      rgba(255, 224, 150, 0.55) 100%
+    );
+  }
+
+  /* Diagonal golden specular glint sweep clipped inside the circular disc */
+  .glint-sweep {
+    position: absolute;
+    top: -40%;
+    left: -90%;
+    width: 58%;
+    height: 180%;
+    background: linear-gradient(
+      90deg,
+      rgba(255, 232, 168, 0) 0%,
+      rgba(255, 236, 178, 0.14) 28%,
+      rgba(255, 248, 220, 0.72) 50%,
+      rgba(255, 224, 138, 0.18) 72%,
+      rgba(255, 232, 168, 0) 100%
+    );
+    transform: rotate(24deg);
+    mix-blend-mode: screen;
+    pointer-events: none;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .vignette {
+    position: absolute;
+    inset: 0;
+    z-index: 16;
+    pointer-events: none;
+    background: radial-gradient(
+      ellipse 78% 76% at 50% 48%,
+      transparent 44%,
+      rgba(3, 4, 8, 0.78) 100%
+    );
+  }
+
+  .frame-border {
+    position: absolute;
+    inset: 26px;
+    z-index: 18;
+    border: 1px solid rgba(246, 204, 114, 0.14);
+    pointer-events: none;
+  }
+
+  .fade-curtain {
+    position: absolute;
+    inset: 0;
+    z-index: 25;
+    background: #000000;
+    opacity: 0;
+    pointer-events: none;
+  }
+</style>
+<script src="cinema_actors.js"></script>
+</head>
+<body>
+  <div id="stage" class="stage">
+    <canvas id="bgCanvas" width="1920" height="1080"></canvas>
+
+    <div id="logoRig" class="logo-rig">
+      <div id="logoAura" class="logo-aura"></div>
+      <svg id="haloRing" class="halo-ring" viewBox="0 0 524 524" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="goldStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#FFE6A3" stop-opacity="0.78" />
+            <stop offset="50%" stop-color="#D99B26" stop-opacity="0.22" />
+            <stop offset="100%" stop-color="#FFF0C2" stop-opacity="0.72" />
+          </linearGradient>
+        </defs>
+        <g id="outerRingGroup" transform="rotate(0 262 262)">
+          <circle cx="262" cy="262" r="252" fill="none" stroke="url(#goldStroke)" stroke-width="1.4" stroke-dasharray="14 8 3 8" />
+          <circle cx="262" cy="262" r="236" fill="none" stroke="rgba(246, 204, 114, 0.25)" stroke-width="1" />
+        </g>
+        <g id="innerRingGroup" transform="rotate(0 262 262)">
+          <circle cx="262" cy="262" r="244" fill="none" stroke="rgba(255, 224, 150, 0.35)" stroke-width="1" stroke-dasharray="2 16" />
+        </g>
+      </svg>
+
+      <div class="logo-disc">
+        <div class="logo-img-wrap">
+          <canvas id="fallbackEmblem" width="432" height="432"></canvas>
+          <img id="brandLogo" alt="" src="{{SCENE_IMAGE}}" />
+        </div>
+        <div class="logo-inner-rim"></div>
+        <div id="glintSweep" class="glint-sweep"></div>
+      </div>
+    </div>
+
+    <canvas id="fgCanvas" width="1920" height="1080"></canvas>
+    <div class="vignette"></div>
+    <div class="frame-border"></div>
+    <div id="fadeCurtain" class="fade-curtain"></div>
+  </div>
+
+<script>
+(function () {
+  const W = 1920;
+  const H = 1080;
+
+  function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+  function lerp(a, b, k) { return a + (b - a) * k; }
+  function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+  function smoothstep(e0, e1, x) {
+    const t = clamp01((x - e0) / (e1 - e0 || 1));
+    return t * t * (3 - 2 * t);
+  }
+  function createRng(seed) {
+    let s = (Math.floor(Number(seed) || 4091) >>> 0) || 4091;
+    return function () {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let z = Math.imul(s ^ (s >>> 15), 1 | s);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function posMod(v, m) { return ((v % m) + m) % m; }
+
+  // Deterministic golden dust particles (foreground & mid-depth)
+  const dustRng = createRng(9127);
+  const goldDust = [];
+  for (let i = 0; i < 88; i++) {
+    goldDust.push({
+      x0: dustRng() * W,
+      y0: dustRng() * H,
+      vx: (dustRng() - 0.38) * 34,
+      vy: -(12 + dustRng() * 38),
+      r: 1.0 + dustRng() * 2.8,
+      phase: dustRng() * Math.PI * 2,
+      sway: 12 + dustRng() * 26,
+      bright: dustRng() > 0.52,
+      alpha: 0.28 + dustRng() * 0.54
+    });
+  }
+
+  // Subtle starfield in upper obsidian vault
+  const starRng = createRng(3311);
+  const stars = [];
+  for (let i = 0; i < 65; i++) {
+    stars.push({
+      x: starRng() * W,
+      y: starRng() * (H * 0.55),
+      r: 0.7 + starRng() * 1.4,
+      phase: starRng() * Math.PI * 2,
+      warm: starRng() > 0.45
+    });
+  }
+
+  function drawFallbackMedallion() {
+    const c = document.getElementById("fallbackEmblem");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const cx = 216;
+    const cy = 216;
+
+    const bg = ctx.createRadialGradient(cx, cy - 20, 18, cx, cy, 216);
+    bg.addColorStop(0, "#2B1E10");
+    bg.addColorStop(0.6, "#140E09");
+    bg.addColorStop(1, "#070608");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 432, 432);
+
+    // Ornate 8-point Mesopotamian Shamash sun-star
+    ctx.save();
+    ctx.translate(cx, cy);
+    for (let i = 0; i < 8; i++) {
+      ctx.save();
+      ctx.rotate((i * Math.PI) / 4);
+      const grad = ctx.createLinearGradient(0, -142, 0, 0);
+      grad.addColorStop(0, "#FFE59E");
+      grad.addColorStop(0.55, "#D99B26");
+      grad.addColorStop(1, "#6E4712");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(0, -142);
+      ctx.lineTo(18, -32);
+      ctx.lineTo(0, -18);
+      ctx.lineTo(-18, -32);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Concentric engraved rings
+    ctx.strokeStyle = "rgba(255, 224, 148, 0.72)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 158, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(217, 155, 38, 0.45)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 144, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const core = ctx.createRadialGradient(-8, -8, 4, 0, 0, 42);
+    core.addColorStop(0, "#FFF4CE");
+    core.addColorStop(0.5, "#E0A634");
+    core.addColorStop(1, "#7B4E12");
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.arc(0, 0, 38, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawAncientHorizonArchitecture(ctx, t) {
+    const horizonY = H * 0.875;
+
+    // Distant Mesopotamian mesas & desert dunes
+    ctx.save();
+    ctx.fillStyle = "rgba(18, 13, 10, 0.82)";
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(0, H * 0.82);
+    ctx.quadraticCurveTo(W * 0.16, H * 0.76, W * 0.34, H * 0.82);
+    ctx.quadraticCurveTo(W * 0.52, H * 0.86, W * 0.72, H * 0.79);
+    ctx.quadraticCurveTo(W * 0.88, H * 0.75, W, H * 0.82);
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+
+    // Left distant stepped Sumerian Ziggurat silhouette with warm backlit gold rim
+    const drawZiggurat = (cx, baseY, sc, alpha) => {
+      ctx.save();
+      ctx.translate(cx, baseY);
+      ctx.scale(sc, sc);
+      const tiers = [
+        { w: 320, h: 42, y: 0 },
+        { w: 230, h: 36, y: -40 },
+        { w: 148, h: 32, y: -74 },
+        { w: 78, h: 28, y: -104 }
+      ];
+      for (let i = 0; i < tiers.length; i++) {
+        const tr = tiers[i];
+        ctx.fillStyle = `rgba(14, 10, 8, ${alpha})`;
+        ctx.beginPath();
+        ctx.moveTo(-tr.w * 0.5, tr.y);
+        ctx.lineTo(-tr.w * 0.44, tr.y - tr.h);
+        ctx.lineTo(tr.w * 0.44, tr.y - tr.h);
+        ctx.lineTo(tr.w * 0.5, tr.y);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = `rgba(248, 198, 108, ${(alpha * 0.46).toFixed(3)})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(-tr.w * 0.44, tr.y - tr.h);
+        ctx.lineTo(tr.w * 0.44, tr.y - tr.h);
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    // Subtle parallax drift across the 5s rise
+    const px = (t || 0) * 5.5;
+    drawZiggurat(W * 0.16 - px * 0.4, horizonY + 8, 1.05, 0.90);
+    drawZiggurat(W * 0.84 - px * 0.3, horizonY + 12, 0.86, 0.84);
+
+    // Ancient Mesopotamian colonnade & gateway silhouettes on far right/left flanks
+    ctx.fillStyle = "rgba(11, 8, 7, 0.94)";
+    ctx.fillRect(0, horizonY - 4, W, H - horizonY + 8);
+
+    // Warm golden horizon rim line
+    const rimGrad = ctx.createLinearGradient(0, horizonY - 4, W, horizonY - 4);
+    rimGrad.addColorStop(0, "rgba(217, 155, 38, 0.04)");
+    rimGrad.addColorStop(0.25, "rgba(246, 196, 98, 0.30)");
+    rimGrad.addColorStop(0.5, "rgba(255, 224, 146, 0.52)");
+    rimGrad.addColorStop(0.75, "rgba(246, 196, 98, 0.30)");
+    rimGrad.addColorStop(1, "rgba(217, 155, 38, 0.04)");
+    ctx.fillStyle = rimGrad;
+    ctx.fillRect(0, horizonY - 5, W, 3);
+    ctx.restore();
+  }
+
+  function drawBackground(t, duration) {
+    const c = document.getElementById("bgCanvas");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+
+    const p = clamp01(t / Math.max(0.5, duration));
+
+    // 1. Deep obsidian-gold dawn sky gradient
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0.0, "#040509");
+    sky.addColorStop(0.36, "#0B0A0D");
+    sky.addColorStop(0.68, "#1E140B");
+    sky.addColorStop(0.84, "#4A2B11");
+    sky.addColorStop(0.92, "#191009");
+    sky.addColorStop(1.0, "#070608");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Rising golden dawn sun glow behind the medallion & horizon
+    const glowR = lerp(520, 740, easeOutCubic(p));
+    const glowY = lerp(H * 0.72, H * 0.56, easeOutCubic(p));
+    const sun = ctx.createRadialGradient(W * 0.5, glowY, 24, W * 0.5, glowY, glowR);
+    sun.addColorStop(0, "rgba(255, 214, 122, 0.32)");
+    sun.addColorStop(0.35, "rgba(222, 148, 42, 0.16)");
+    sun.addColorStop(0.7, "rgba(130, 72, 18, 0.06)");
+    sun.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = sun;
+    ctx.fillRect(0, 0, W, H);
+
+    // 3. Faint stars in upper obsidian sky
+    ctx.save();
+    for (let i = 0; i < stars.length; i++) {
+      const st = stars[i];
+      const tw = 0.35 + 0.65 * Math.sin(t * 2.1 + st.phase);
+      ctx.fillStyle = st.warm
+        ? `rgba(255, 232, 182, ${(tw * 0.42).toFixed(3)})`
+        : `rgba(210, 224, 248, ${(tw * 0.32).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 4. CinemaActors volumetric golden rays & distant soaring/flapping birds
+    if (window.CinemaActors) {
+      window.CinemaActors.drawAtmosphereLayer(ctx, t, {
+        width: W,
+        height: H,
+        mode: "god_rays",
+        color: "#F8CB72",
+        intensity: 0.78,
+        speed: 0.9,
+        rayCount: 5,
+        moteCount: 44,
+        seed: 501
+      });
+
+      // Distant horizon bird flock flying across golden dawn
+      window.CinemaActors.drawBirdFlock(ctx, t, {
+        width: W,
+        height: H,
+        count: 8,
+        y: 0.66,
+        spreadY: 64,
+        direction: 1,
+        scale: 0.56,
+        speed: 1.05,
+        soaring: false,
+        color: "#17110C",
+        rimColor: "rgba(255, 214, 130, 0.65)",
+        opacity: 0.85,
+        seed: 612
+      });
+
+      // Upper flank flapping birds
+      window.CinemaActors.drawBirdFlock(ctx, t, {
+        width: W,
+        height: H,
+        count: 5,
+        y: 0.24,
+        spreadY: 72,
+        direction: 1,
+        scale: 0.78,
+        speed: 1.18,
+        soaring: false,
+        color: "#15100B",
+        rimColor: "rgba(255, 220, 140, 0.72)",
+        opacity: 0.88,
+        seed: 719
+      });
+    }
+
+    // 5. Ancient Mesopotamian Ziggurat & horizon ridge silhouettes
+    drawAncientHorizonArchitecture(ctx, t);
+  }
+
+  function drawForeground(t, duration) {
+    const c = document.getElementById("fgCanvas");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, W, H);
+
+    // 1. Advancing ancient Sumerian caravan + galloping horses on lower horizon
+    if (window.CinemaActors) {
+      // Distant horses / riders moving along the golden ridge
+      window.CinemaActors.drawRunningAnimals(ctx, t, {
+        width: W,
+        height: H,
+        species: "horse",
+        count: 3,
+        y: 0.865,
+        direction: 1,
+        scale: 0.54,
+        speed: 0.92,
+        color: "#130D09",
+        rimColor: "rgba(255, 212, 128, 0.72)",
+        dustColor: "rgba(235, 186, 110, 0.26)",
+        opacity: 0.92,
+        seed: 804
+      });
+
+      // Ancient walking caravan with torchbearer
+      window.CinemaActors.drawWalkingCaravan(ctx, t, {
+        width: W,
+        height: H,
+        count: 7,
+        y: 0.925,
+        direction: 1,
+        scale: 0.72,
+        speed: 1.05,
+        withTorch: true,
+        color: "#100B08",
+        rimColor: "rgba(255, 206, 118, 0.76)",
+        dustColor: "rgba(228, 178, 108, 0.30)",
+        opacity: 0.96,
+        seed: 912
+      });
+    }
+
+    // 2. Warm floating golden dust particles across the foreground
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    for (let i = 0; i < goldDust.length; i++) {
+      const d = goldDust[i];
+      const x = posMod(d.x0 + d.vx * t + Math.sin(t * 0.95 + d.phase) * d.sway, W);
+      const y = posMod(d.y0 + d.vy * t, H);
+      const tw = 0.4 + 0.6 * Math.sin(t * 2.4 + d.phase);
+      const a = d.alpha * tw * 0.72;
+      const rg = ctx.createRadialGradient(x, y, 0, x, y, d.r * 3.6);
+      rg.addColorStop(0, d.bright ? `rgba(255, 240, 186, ${a.toFixed(3)})` : `rgba(238, 176, 62, ${a.toFixed(3)})`);
+      rg.addColorStop(1, "rgba(217, 155, 38, 0)");
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(x, y, d.r * 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function applyLogoSource(uri) {
+    const img = document.getElementById("brandLogo");
+    const fb = document.getElementById("fallbackEmblem");
+    if (!img) return;
+    const clean = String(uri || "").trim();
+    if (clean && !clean.includes("{{SCENE_IMAGE}}")) {
+      if (img.getAttribute("src") !== clean) {
+        img.src = clean;
+      }
+      img.classList.add("is-ready");
+      if (fb) fb.classList.add("is-hidden");
+    } else {
+      img.removeAttribute("src");
+      img.classList.remove("is-ready");
+      if (fb) fb.classList.remove("is-hidden");
+    }
+  }
+
+  window.initMotion = function (data) {
+    drawFallbackMedallion();
+    const d = data || window.__MOTION_DATA__ || {};
+    const imgEl = document.getElementById("brandLogo");
+    const inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
+    const resolved =
+      d.imageDataUri ||
+      d.logoPath ||
+      d.imagePath ||
+      d.backgroundImageDataUri ||
+      (inlineSrc && !inlineSrc.includes("{{SCENE_IMAGE}}") ? inlineSrc : "");
+    applyLogoSource(resolved);
+    window.setTime(0, Number(d.durationSec) || 5.0);
+  };
+
+  window.setTime = function (t, duration) {
+    const dur = Math.max(1.5, Number(duration) || 5.0);
+    const time = Math.max(0, Number(t) || 0);
+    const norm = clamp01(time / dur);
+
+    // Draw layered obsidian-gold canvas + CinemaActors
+    drawBackground(time, dur);
+    drawForeground(time, dur);
+
+    // Logo entrance & forward scale rise: 0.72 -> 1.06, opacity 0 -> 1
+    const fadeInP = easeOutCubic(clamp01(time / 0.95));
+    const scaleP = easeOutCubic(clamp01(time / Math.max(1.0, dur - 0.35)));
+    const scale = lerp(0.72, 1.06, scaleP);
+    const ty = lerp(26, -6, easeOutCubic(norm));
+
+    const logoRig = document.getElementById("logoRig");
+    if (logoRig) {
+      logoRig.style.opacity = fadeInP.toFixed(4);
+      logoRig.style.transform = `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(5)})`;
+    }
+
+    // Subtle counter-rotating golden halo rings
+    const outerRing = document.getElementById("outerRingGroup");
+    const innerRing = document.getElementById("innerRingGroup");
+    if (outerRing) {
+      outerRing.setAttribute("transform", `rotate(${(time * 9.5).toFixed(2)} 262 262)`);
+    }
+    if (innerRing) {
+      innerRing.setAttribute("transform", `rotate(${(-time * 14.0).toFixed(2)} 262 262)`);
+    }
+
+    // Breathing golden aura behind logo
+    const aura = document.getElementById("logoAura");
+    if (aura) {
+      const pulse = 0.78 + 0.22 * Math.sin(time * 1.9);
+      aura.style.opacity = (fadeInP * pulse).toFixed(3);
+      aura.style.transform = `scale(${(0.95 + 0.08 * pulse).toFixed(4)})`;
+    }
+
+    // Diagonal golden specular glint sweep across the medallion surface
+    const glint = document.getElementById("glintSweep");
+    if (glint) {
+      const gStart = Math.min(1.25, dur * 0.26);
+      const gEnd = Math.min(dur - 0.7, gStart + Math.min(1.75, dur * 0.38));
+      if (time >= gStart && time <= gEnd) {
+        const gp = easeInOutCubic((time - gStart) / Math.max(0.2, gEnd - gStart));
+        const tx = lerp(-120, 620, gp);
+        const ga = Math.sin(gp * Math.PI) * 0.88;
+        glint.style.opacity = ga.toFixed(3);
+        glint.style.transform = `translate3d(${tx.toFixed(1)}px, 0, 0) rotate(24deg)`;
+      } else {
+        glint.style.opacity = "0";
+      }
+    }
+
+    // Smooth cinematic fade-out in the final 0.45s to hand off cleanly to Scene 1
+    const curtain = document.getElementById("fadeCurtain");
+    if (curtain) {
+      const fadeDur = Math.min(0.45, dur * 0.22);
+      const fadeStart = Math.max(0, dur - fadeDur);
+      const fadeOut = time > fadeStart ? smoothstep(fadeStart, dur, time) : 0;
+      curtain.style.opacity = fadeOut.toFixed(4);
+    }
+  };
+
+  drawFallbackMedallion();
+  window.addEventListener("DOMContentLoaded", function () {
+    window.initMotion(window.__MOTION_DATA__ || {});
+  });
+})();
+</script>
+</body>
+</html>

@@ -49,7 +49,9 @@ export type BuiltinMotionTemplate =
   | 'annotated_photo'
   | 'parallax_stage'
   | 'split_compare'
-  | 'living_photo';
+  | 'living_photo'
+  | 'brand_intro'
+  | 'brand_outro';
 
 export type CinemaActorType =
   | 'bird_flock'
@@ -115,6 +117,50 @@ export interface SfxEvent {
   volumeDb: number;
   label?: string;
 }
+
+export interface BrandMusicTrackInfo {
+  filename: string;
+  path: string;
+  durationSec: number;
+  sizeBytes: number;
+  url: string;
+}
+
+export interface BrandPackagingConfig {
+  introEnabled: boolean;
+  introSec: number;
+  introVideoPath?: string | null;
+  outroEnabled: boolean;
+  outroSec: number;
+  outroVideoPath?: string | null;
+  outroTitle?: string;
+  outroSubtitle?: string;
+  musicEnabled: boolean;
+  musicTracks: string[];
+  musicDuckDb: number;
+  musicIntroFullDb?: number;
+  musicFadeDownSec?: number;
+  musicFadeUpSec?: number;
+  musicOutroFadeOutSec?: number;
+}
+
+export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
+  introEnabled: false,
+  introSec: 5,
+  introVideoPath: null,
+  outroEnabled: false,
+  outroSec: 10,
+  outroVideoPath: null,
+  outroTitle: 'İzlediğiniz için teşekkürler',
+  outroSubtitle: 'Yeni bölümler için abone olmayı unutmayın',
+  musicEnabled: false,
+  musicTracks: [],
+  musicDuckDb: -24,
+  musicIntroFullDb: -1.5,
+  musicFadeDownSec: 1.3,
+  musicFadeUpSec: 1.5,
+  musicOutroFadeOutSec: 2.5,
+};
 
 export type StudioAutomationMode = 'auto' | 'manual';
 

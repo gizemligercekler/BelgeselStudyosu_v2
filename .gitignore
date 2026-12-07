@@ -18,6 +18,7 @@ api_keys.txt
 # Project Outputs, Runtime State & Caches
 projects/*
 !projects/.gitkeep
+brand-assets/
 AIStudioBot/ciktilar/
 AIStudioBot/ceviriler_cache.json
 AIStudioBot/chrome_profile/
