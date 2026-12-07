@@ -1221,7 +1221,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
-                  🚀 Otonom Stüdyo Otopilotu
+                  Otonom Stüdyo Otopilotu
                 </h2>
                 {projectSlug && (
                   <span className="truncate rounded border border-white/[0.09] bg-[#0B0F17] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1]">
@@ -1332,7 +1332,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   ) : (
                     <>
                       <Link2 className="h-3.5 w-3.5" />
-                      <span>🔗 Bağlan ve Otopilotu Başlat</span>
+                      <span>Bağlan ve Otopilotu Başlat</span>
                     </>
                   )}
                 </button>
@@ -1344,7 +1344,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-3.5 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
                 >
                   <Zap className="h-3.5 w-3.5 text-amber-300" />
-                  <span>⚡ Colab Olmadan Gemini API ile Devam Et</span>
+                  <span>Colab Olmadan Gemini API ile Devam Et</span>
                 </button>
               </div>
             </form>
@@ -1380,10 +1380,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     }`}
                   >
                     {isFullyReadyNow
-                      ? '🎉 Proje Hazır!'
+                      ? 'Proje Hazır!'
                       : hadErrorsOrPartial
-                        ? '⚠️ Otopilot Kısmen Tamamlandı'
-                        : '✅ Otomatik Görevler Tamamlandı'}
+                        ? 'Otopilot Kısmen Tamamlandı'
+                        : 'Otomatik Görevler Tamamlandı'}
                   </h3>
                   <p className="text-xs leading-relaxed text-[#CBD5E1]">{runSummary}</p>
                 </div>
@@ -1530,7 +1530,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
-                <span>{isStopping ? 'Durduruluyor...' : '⏹️ Durdur'}</span>
+                <span>{isStopping ? 'Durduruluyor...' : 'Durdur'}</span>
               </button>
             </>
           ) : phase === 'finished' ? (
@@ -1544,7 +1544,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-400/40 bg-fuchsia-500/12 px-3.5 py-2 text-xs font-semibold text-fuchsia-100 transition-colors hover:bg-fuchsia-500/22"
               >
                 <Palette className="h-3.5 w-3.5 text-fuchsia-300" />
-                <span>🎨 Görsel &amp; Metin Rötuşları</span>
+                <span>Görsel &amp; Metin Rötuşları</span>
               </button>
 
               <div className="flex flex-wrap items-center gap-2">

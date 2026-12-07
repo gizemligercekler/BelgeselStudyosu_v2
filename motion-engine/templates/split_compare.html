@@ -175,6 +175,10 @@
     max-width: 1520px;
   }
 
+  .main-title.is-empty {
+    display: none;
+  }
+
   /* Side Content Columns */
   .side-col {
     position: absolute;
@@ -490,8 +494,33 @@
     return els;
   }
 
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
+  const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
+
+  function sanitizeCleanTitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
+  function sanitizeCleanSubtitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (/^(?:\.\.\.|…|[,;:\-–—])/.test(clean)) return "";
+    const firstAlpha = clean.match(/[A-Za-zÇĞİÖŞÜçğıöşü]/);
+    if (firstAlpha && firstAlpha[0] === firstAlpha[0].toLocaleLowerCase("tr-TR") && firstAlpha[0] !== firstAlpha[0].toLocaleUpperCase("tr-TR")) return "";
+    if (/(?:\.\.\.|…|[,;:\-–—(\[])$/.test(clean)) return "";
+    const hasTerminal = /[.!?]["”'’)\]]*$/.test(clean);
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length <= 3 && !hasTerminal) return "";
+    const lastWord = words[words.length - 1].replace(/^["“”'’(\[]+|["“”'’)\].!?,;:]+$/g, "").toLocaleLowerCase("tr-TR");
+    if (!hasTerminal && (TR_DANGLING_WORDS.has(lastWord) || TR_CONVERB_RE.test(lastWord))) return "";
+    return clean;
+  }
+
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
 
     bindOptionalImage(
       document.getElementById("leftImg"),
@@ -502,24 +531,30 @@
       data.rightImageDataUri || data.rightImagePath || ""
     );
 
-    const pillStr = String(data.era || data.badge || "KARŞILAŞTIRMALI ANALİZ").trim();
+    const pillStr = sanitizeCleanTitle(data.era || data.badge || "") || "KARŞILAŞTIRMALI ANALİZ";
     document.getElementById("headerPill").textContent = pillStr;
 
     const titleEl = document.getElementById("mainTitle");
-    const titleStr = String(data.title || DEFAULT_DATA.title).trim();
-    titleEl.textContent = titleStr;
-    titleEl.style.fontSize = titleStr.length > 56 ? "40px" : "48px";
+    const titleStr = sanitizeCleanTitle(data.title || (isStandaloneDemo ? DEFAULT_DATA.title : ""));
+    if (titleStr) {
+      titleEl.classList.remove("is-empty");
+      titleEl.textContent = titleStr;
+      titleEl.style.fontSize = titleStr.length > 56 ? "40px" : "48px";
+    } else {
+      titleEl.classList.add("is-empty");
+      titleEl.textContent = "";
+    }
 
-    document.getElementById("leftTitle").textContent = String(data.leftTitle || DEFAULT_DATA.leftTitle).trim();
-    document.getElementById("rightTitle").textContent = String(data.rightTitle || DEFAULT_DATA.rightTitle).trim();
+    document.getElementById("leftTitle").textContent = sanitizeCleanTitle(data.leftTitle) || DEFAULT_DATA.leftTitle;
+    document.getElementById("rightTitle").textContent = sanitizeCleanTitle(data.rightTitle) || DEFAULT_DATA.rightTitle;
 
     const lSub = document.getElementById("leftSubtitle");
-    const lSubStr = String(data.leftSubtitle !== undefined ? data.leftSubtitle : DEFAULT_DATA.leftSubtitle).trim();
+    const lSubStr = sanitizeCleanTitle(data.leftSubtitle !== undefined ? data.leftSubtitle : (isStandaloneDemo ? DEFAULT_DATA.leftSubtitle : ""));
     lSub.textContent = lSubStr;
     lSub.className = "side-subtitle" + (lSubStr ? "" : " is-empty");
 
     const rSub = document.getElementById("rightSubtitle");
-    const rSubStr = String(data.rightSubtitle !== undefined ? data.rightSubtitle : DEFAULT_DATA.rightSubtitle).trim();
+    const rSubStr = sanitizeCleanTitle(data.rightSubtitle !== undefined ? data.rightSubtitle : (isStandaloneDemo ? DEFAULT_DATA.rightSubtitle : ""));
     rSub.textContent = rSubStr;
     rSub.className = "side-subtitle" + (rSubStr ? "" : " is-empty");
 
@@ -528,7 +563,7 @@
 
     const verdictBar = document.getElementById("verdictBar");
     const verdictText = document.getElementById("verdictText");
-    const vStr = String(data.verdict !== undefined ? data.verdict : DEFAULT_DATA.verdict).trim();
+    const vStr = sanitizeCleanSubtitle(data.verdict !== undefined ? data.verdict : (isStandaloneDemo ? DEFAULT_DATA.verdict : ""));
     if (vStr) {
       verdictBar.classList.remove("is-empty");
       verdictText.textContent = vStr;
@@ -617,7 +652,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>

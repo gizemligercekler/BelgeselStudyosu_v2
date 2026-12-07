@@ -8,6 +8,24 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { studioLogger, type StudioLogLevel } from './server/logger.ts';
+import {
+  isBrokenSentenceFragment,
+  isGenericSceneTitle,
+  sanitizeCustomMotionHtml,
+  sanitizeMotionSubtitle,
+  sanitizeMotionTitle,
+  toTurkishTitleCase,
+  toTurkishTitleWord as toTurkishTitleWordSafe,
+} from './server/motionTextSanitizer.ts';
+
+export {
+  isBrokenSentenceFragment,
+  isGenericSceneTitle,
+  sanitizeCustomMotionHtml,
+  sanitizeMotionSubtitle,
+  sanitizeMotionTitle,
+  toTurkishTitleCase,
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4418,6 +4436,7 @@ export interface AutoConvertedAiSceneResult {
     | {
         template: 'parallax_stage';
         data: {
+          era?: string;
           title: string;
           subtitle: string;
           visualPrompt: string;
@@ -4479,8 +4498,9 @@ export function buildLivingPhotoBudgetFallbackResult(params: {
     reason,
   } = params;
 
-  const cleanTitle = String(title || `Sahne #${orderNumber}`).trim();
-  const cleanEra = String(era || '').trim();
+  const rawCleanTitle = String(title || '').trim();
+  const livingTitle = sanitizeMotionTitle(rawCleanTitle, 50);
+  const cleanEra = sanitizeMotionTitle(era || '', 48);
   const existingPrompt = String(imagePrompt || '').trim();
   const queryHint = stockQueries
     .map((q) => String(q || '').trim())
@@ -4490,13 +4510,12 @@ export function buildLivingPhotoBudgetFallbackResult(params: {
 
   const convertedImagePrompt =
     existingPrompt ||
-    `Authentic historical documentary photograph of ${queryHint || cleanTitle}${
+    `Authentic historical documentary photograph of ${queryHint || livingTitle || rawCleanTitle || 'historical documentary scene'}${
       cleanEra ? `, ${cleanEra}` : ''
     }${
       matchedExcerpt ? `, ${matchedExcerpt.slice(0, 140)}` : ''
     }, natural atmospheric lighting, weathered authentic textures, full-frame edge-to-edge photograph`;
 
-  const subtitle = truncateAtCleanBoundary(matchedExcerpt || cleanEra || cleanTitle, 140);
   const coveragePct = Math.round((totalClipDurationSec / Math.max(1, durationSec)) * 100);
   const hasArchiveImg = Boolean(archiveImagePath && archiveImagePath.trim());
   const defaultReason = `${Math.round(durationSec)} sn sahne için toplam klip süresi (${totalClipDurationSec.toFixed(1)} sn, %${coveragePct}) %60 sınırının altında kaldığı için otomatik Canlanan Fotoğraf (living_photo) animasyonuna dönüştürüldü${
@@ -4514,10 +4533,10 @@ export function buildLivingPhotoBudgetFallbackResult(params: {
     convertedMotionSpec: {
       template: 'living_photo',
       data: {
-        era: cleanEra,
-        title: cleanTitle,
-        subtitle,
-        badgePosition: 'bottom_left',
+        era: livingTitle ? cleanEra : '',
+        title: livingTitle,
+        subtitle: '',
+        badgePosition: livingTitle ? 'bottom_left' : 'hidden',
         lightingTone: 'golden',
         visualPrompt: convertedImagePrompt,
         ...(hasArchiveImg
@@ -4563,8 +4582,9 @@ export function buildAutoConvertedAiSceneResult(params: {
     reason = 'Uygun stok bulunamadığı için otomatik YZ kuyruğuna çevrildi.',
   } = params;
 
-  const cleanTitle = String(title || `Sahne #${orderNumber}`).trim();
-  const cleanEra = String(era || '').trim();
+  const rawTitle = String(title || '').trim();
+  const cleanTitle = sanitizeMotionTitle(rawTitle, 72);
+  const cleanEra = sanitizeMotionTitle(era || '', 48);
   const existingPrompt = String(imagePrompt || '').trim();
   const queryHint = stockQueries
     .map((q) => String(q || '').trim())
@@ -4574,7 +4594,7 @@ export function buildAutoConvertedAiSceneResult(params: {
 
   const convertedImagePrompt =
     existingPrompt ||
-    `Cinematic historical documentary scene: ${queryHint || cleanTitle}${
+    `Cinematic historical documentary scene: ${queryHint || cleanTitle || rawTitle || 'historical documentary scene'}${
       cleanEra ? `, historical era: ${cleanEra}` : ''
     }${
       matchedExcerpt ? `, context: ${matchedExcerpt.slice(0, 140)}` : ''
@@ -4592,8 +4612,9 @@ export function buildAutoConvertedAiSceneResult(params: {
       convertedMotionSpec: {
         template: 'parallax_stage',
         data: {
+          era: cleanEra,
           title: cleanTitle,
-          subtitle: cleanEra || '',
+          subtitle: '',
           visualPrompt: convertedImagePrompt,
           needsAiBackdrop: true,
         },
@@ -5317,26 +5338,28 @@ export function deriveDistinctSubSceneTitle(
       .map((w) => w.slice(0, 5))
   );
 
+  // Preserve internal Turkish apostrophes (e.g. "Ovası'nda", "Göbeklitepe’nin") so suffixes NEVER split into separate capitalized words!
   const snippetWords = String(subSnippet || '')
-    .replace(/[…"“”'«»()[\]{}:;!?.,/\\-]+/g, ' ')
+    .replace(/[…"“”«»()[\]{}:;!?.,/\\-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .split(/\s+/)
+    .map((w) => w.replace(/^['’]+|['’]+$/g, ''))
     .filter((w) => w.length >= 3);
 
   const distinctive: string[] = [];
   const seen = new Set<string>();
   for (const word of snippetWords) {
     const lower = word.toLocaleLowerCase('tr-TR');
-    if (SUBSCENE_STOPWORDS_TR.has(lower)) continue;
-    const stem = lower.slice(0, 5);
+    const rootLower = lower.split(/['’]/)[0] || lower;
+    if (SUBSCENE_STOPWORDS_TR.has(lower) || SUBSCENE_STOPWORDS_TR.has(rootLower)) continue;
+    const stem = rootLower.slice(0, 5);
     if (baseNormTokens.has(stem) || seen.has(stem)) continue;
     seen.add(stem);
-    const formatted =
-      /^[A-ZÇĞİÖŞÜ]{2,}$/.test(word)
-        ? word
-        : lower.charAt(0).toLocaleUpperCase('tr-TR') + lower.slice(1);
-    distinctive.push(formatted);
+    const formatted = toTurkishTitleWordSafe(word, true);
+    if (formatted) {
+      distinctive.push(formatted);
+    }
     if (distinctive.length >= 4) break;
   }
 
@@ -5803,8 +5826,9 @@ function extractCleanKeywordsServer(
   }
   const combined = `${title} ${transcript}`;
   const tokens = combined
-    .replace(/[.,!?;:"“”'’()\[\]—–-]/g, ' ')
+    .replace(/[.,!?;:"“”()\[\]—–-]+/g, ' ')
     .split(/\s+/)
+    .map((w) => w.replace(/^['’]+|['’]+$/g, ''))
     .filter((w) => w.length >= 5);
   for (const tok of tokens) {
     if (results.length >= 4) break;
@@ -5874,16 +5898,17 @@ function buildSmartFallbackMotionSpec(
   sceneTranscript: string,
   sceneEra: string
 ): NormalizedMotionSpecServer {
-  const cleanTitle = truncateAtCleanBoundary(sceneTitle || 'Tarihsel Sahne', 72);
-  const cleanEra = truncateAtCleanBoundary(sceneEra || '', 48);
+  const cleanTitle = sanitizeMotionTitle(sceneTitle, 72);
+  const cleanEra = sanitizeMotionTitle(sceneEra, 48);
+  const cleanSubtitle = sanitizeMotionSubtitle(sceneTranscript, 175);
   const cleanTranscript = truncateAtCleanBoundary(sceneTranscript || cleanTitle, 210);
   const combined = `${cleanTitle} ${cleanEra} ${sceneTranscript}`;
 
   if (isAbstractOrAtmosphericSceneServer(combined) || cleanTranscript.length < 48) {
     const theme = detectCinematicThemeServer(combined);
     const subtext =
-      cleanTranscript.toLocaleLowerCase('tr-TR') !== cleanTitle.toLocaleLowerCase('tr-TR')
-        ? truncateAtCleanBoundary(sceneTranscript || '', 175)
+      cleanSubtitle && cleanSubtitle.toLocaleLowerCase('tr-TR') !== cleanTitle.toLocaleLowerCase('tr-TR')
+        ? cleanSubtitle
         : '';
     return {
       template: 'cinematic_scene',
@@ -5901,8 +5926,8 @@ function buildSmartFallbackMotionSpec(
     template: 'highlighter_doc',
     data: {
       sourceLabel: cleanEra || cleanTitle,
-      excerpt: cleanTranscript || cleanTitle,
-      highlights: extractCleanHighlightsForExcerpt(cleanTranscript || cleanTitle, [], cleanTitle),
+      excerpt: cleanSubtitle || cleanTranscript || cleanTitle,
+      highlights: extractCleanHighlightsForExcerpt(cleanSubtitle || cleanTranscript || cleanTitle, [], cleanTitle),
       paperStyle: 'parchment_dark',
     },
   };
@@ -7503,22 +7528,7 @@ const CHAPTER_TRAILING_DANGLING_TR = new Set([
 ]);
 
 function toTurkishTitleWord(word: string, isFirst: boolean): string {
-  const clean = word.trim();
-  if (!clean) return '';
-  // Preserve explicit era abbreviations like M.Ö. / M.S.
-  if (/^m\.?\s*[öo]\.?$/i.test(clean)) return 'M.Ö.';
-  if (/^m\.?\s*s\.?$/i.test(clean)) return 'M.S.';
-  // Preserve uppercase acronyms with optional Turkish apostrophe suffix (e.g. DNA'sı, ABD'nin, TBMM)
-  const acronymMatch = clean.match(/^([A-ZÇĞİÖŞÜ]{2,})(?:(['’])(.+))?$/);
-  if (acronymMatch) {
-    const [, acr, apos, suffix] = acronymMatch;
-    return suffix ? `${acr}${apos}${suffix.toLocaleLowerCase('tr-TR')}` : acr;
-  }
-  const lower = clean.toLocaleLowerCase('tr-TR');
-  if (!isFirst && CHAPTER_SMALL_WORDS_TR.has(lower)) {
-    return lower;
-  }
-  return lower.charAt(0).toLocaleUpperCase('tr-TR') + lower.slice(1);
+  return toTurkishTitleWordSafe(word, isFirst, CHAPTER_SMALL_WORDS_TR);
 }
 
 function deriveTurkishChapterTitle(rawText: string, fallbackNum: number): string {
@@ -10316,11 +10326,19 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
      * \`CinemaActors.drawMonumentRise(ctx, t, { style, x, y, scale, duration, startTime, color })\` — Yerden toz bulutu ve altın kenar ışığıyla yükselen antik yapı (\`style\`: 'pillars' | 'pyramid' | 'ziggurat' | 'city').
      * \`CinemaActors.drawAtmosphereLayer(ctx, t, { mode, intensity, speed, y, color })\` — Atmosfer katmanı (\`mode\`: 'god_rays' | 'clouds' | 'mist' | 'water_shimmer' | 'starfall').
      * \`CinemaActors.renderActorList(ctx, t, actorsArray, 1920, 1080, duration)\` — Birden fazla aktörü JSON dizisiyle tek çağrıda sırayla çizer.
-   - \`{{SCENE_IMAGE}}\` arka planı + 2.5D paralaks + sahneye en uygun 2–4 \`window.CinemaActors\` katmanını + zarif Türkçe belgesel tipografi/rozetini harmanlayarak sinematik koreografi kur!
-6. %100 TÜRKÇE METİN & SİNEMATİK KALİTE:
+   - \`{{SCENE_IMAGE}}\` arka planı + 2.5D paralaks + sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa en fazla 1–3 uygun \`window.CinemaActors\` katmanı + zarif Türkçe belgesel tipografi/rozetini harmanlayarak sinematik koreografi kur.
+6. KESİN YASAKLAR (İHLAL EDİLEMEZ!):
+   - YASAK 1 — TEKNİK / DEBUG ZAMAN SAYACI VE PROGRESS BAR KESİNLİKLE YASAK:
+     Ekrana ASLA \`"SAHNE ZAMANI"\`, \`"SAHNE AKIŞI"\`, \`"ZAMAN ÇİZELGESİ"\`, \`"10.4s / 15.9s"\`, \`"00:11 / 00:20"\` gibi teknik süre sayaçları, debug HUD'ları veya zaman ilerleme çubukları (progress bar) KOYMA! İzleyici gerçek bir sinema belgeseli izliyor, kurgu programı arayüzü değil.
+   - YASAK 2 — POWERPOINT "BELGESEL ANLATIMI" / TAM KONUŞMA METNİ KUTUSU KESİNLİKLE YASAK:
+     \`"BELGESEL ANLATIMI"\` başlıklı alt kutular veya anlatıcının cümlelerini uzun paragraf halinde ekrana tekrar yazmak KESİNLİKLE YASAK! Ekranda YALNIZCA **kısa anahtar başlık, tarih, konum, sayısal veri veya şematik diyagram etiketleri (en fazla 3–6 kelimelik vurucu noktalar)** yer alabilir.
+   - YASAK 3 — ALAKASIZ \`CinemaActors\` AKTÖRÜ EKLEME KESİNLİKLE YASAK:
+     Sırf belgesel genel olarak Göbeklitepe veya antik çağ hakkında diye her sahneye rastgele **T-sütunu (\`monument_rise\`), antik mimari veya meşale (\`torch_fire\`)** EKLEME! Örneğin kafatası/arkeolojik bulgu, DNA, psikoloji, laboratuvar veya iç mekân sahnesinde T-sütunu ya da meşale çizmek KESİNLİKLE YASAK! Bir \`CinemaActors\` aktörü YALNIZCA o sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa kullanılabilir; örtüşmüyorsa hiç aktör ekleme (yalnızca hafif atmosferik ışık veya konuya özgü şematik SVG kullan).
+7. %100 TÜRKÇE METİN & SİNEMATİK KALİTE:
    - Ekrandaki TÜM başlık, etiket, açıklama ve grafik metinleri KESİNLİKLE temiz TÜRKÇE olmalıdır.
+   - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` gibi sahne numaralarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
    - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
-7. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
+8. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
 
     const prompt = `SAHNE BİLGİLERİ:
 - Başlık: ${params.title}
@@ -10329,7 +10347,7 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, hazır \`window.CinemaActors\` aktörleriyle zengin koreografili, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret.`;
+Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: ASLA "SAHNE ZAMANI" / süre sayacı / progress bar koyma, ASLA "BELGESEL ANLATIMI" uzun paragraf kutusu koyma, sahnenin somut konusuyla %100 örtüşmeyen hiçbir T-sütunu/meşale aktörü ekleme!)`;
 
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
@@ -10343,10 +10361,11 @@ Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCEN
       },
     });
 
-    const html = extractCleanHtmlFromLlmText(response.text ?? '');
-    if (!html || !/<html[\s>]/i.test(html) || !/setTime/i.test(html)) {
+    const rawHtml = extractCleanHtmlFromLlmText(response.text ?? '');
+    if (!rawHtml || !/<html[\s>]/i.test(rawHtml) || !/setTime/i.test(rawHtml)) {
       throw new Error('AI geçerli bir window.setTime(t, duration) uyumlu HTML animasyon kodu döndürmedi.');
     }
+    const html = sanitizeCustomMotionHtml(rawHtml);
     return {
       html,
       modelUsed,
@@ -11285,8 +11304,8 @@ ${isHybridMode
         sceneTranscript: string,
         sceneEra: string
       ): NormalizedMotionSpec => {
-        const cleanTitle = truncateAtCleanBoundary(sceneTitle || 'Tarihsel Sahne', 72);
-        const cleanEra = truncateAtCleanBoundary(sceneEra || '', 48);
+        const cleanTitle = sanitizeMotionTitle(sceneTitle, 72);
+        const cleanEra = sanitizeMotionTitle(sceneEra, 48);
         const rawTemplate = String(rawSpec?.template || '').trim() as MotionTemplateServer;
         if (!VALID_MOTION_TEMPLATES.has(rawTemplate)) {
           return buildSmartFallbackMotionSpec(cleanTitle, sceneTranscript, cleanEra);
@@ -11387,25 +11406,25 @@ ${isHybridMode
           }
 
           const rawPos = String(d.badgePosition || '').trim().toLowerCase();
-          const badgePosition =
-            rawPos === 'bottom_right' || rawPos === 'hidden' ? rawPos : 'bottom_left';
           const rawTone = String(d.lightingTone || '').trim().toLowerCase();
           const lightingTone =
             rawTone === 'warm' || rawTone === 'cool' || rawTone === 'neutral' ? rawTone : 'golden';
+          const lpTitle = sanitizeMotionTitle(d.title || d.headline || cleanTitle, 50);
+          const lpEra = lpTitle ? sanitizeMotionTitle(d.era || d.year || d.eraLabel || cleanEra, 56) : '';
+          const badgePosition =
+            !lpTitle || rawPos === 'hidden' || rawPos === 'none'
+              ? 'hidden'
+              : rawPos === 'bottom_right'
+                ? 'bottom_right'
+                : 'bottom_left';
 
           return {
             template: 'living_photo',
             data: {
               ...sharedBackdropFields,
-              era: truncateAtCleanBoundary(
-                String(d.era || d.year || d.eraLabel || cleanEra).trim(),
-                56
-              ),
-              title: truncateAtCleanBoundary(String(d.title || d.headline || cleanTitle).trim(), 72),
-              subtitle: truncateAtCleanBoundary(
-                String(d.subtitle || d.caption || d.subtext || '').trim(),
-                150
-              ),
+              era: lpEra,
+              title: lpTitle,
+              subtitle: '',
               badgePosition,
               lightingTone,
               ...(d.waterShimmer === true ? { waterShimmer: true } : {}),
@@ -11419,7 +11438,7 @@ ${isHybridMode
           const callouts = rawCallouts
             .map((c, idx) => {
               const obj = c as { x?: unknown; y?: unknown; label?: unknown; detail?: unknown };
-              const label = truncateAtCleanBoundary(String(obj?.label || '').trim(), 54);
+              const label = sanitizeMotionTitle(obj?.label, 54);
               if (!label) return null;
               const rawX = Number(obj?.x);
               const rawY = Number(obj?.y);
@@ -11429,37 +11448,36 @@ ${isHybridMode
               const y = Number.isFinite(rawY)
                 ? Math.max(18, Math.min(82, Math.round(rawY)))
                 : 44 + (idx % 2) * 18;
-              const detail = truncateAtCleanBoundary(String(obj?.detail || '').trim(), 120);
+              const detail = sanitizeMotionSubtitle(obj?.detail, 120);
               return { x, y, label, ...(detail ? { detail } : {}) };
             })
             .filter((x): x is { x: number; y: number; label: string; detail?: string } => Boolean(x))
             .slice(0, 3);
-          const finalCallouts =
-            callouts.length >= 2
-              ? callouts
-              : [
-                  {
-                    x: 32,
-                    y: 46,
-                    label: cleanTitle,
-                    detail: truncateAtCleanBoundary(sceneTranscript || cleanEra || cleanTitle, 110),
-                  },
-                  {
-                    x: 68,
-                    y: 40,
-                    label: cleanEra || 'Tarihsel Detay',
-                    detail: 'Dönemin özgün mimari ve kültürel izleri.',
-                  },
-                ];
+          const fallbackCallouts: Array<{ x: number; y: number; label: string; detail?: string }> = [];
+          if (cleanTitle) {
+            const safeDet = sanitizeMotionSubtitle(sceneTranscript, 110);
+            fallbackCallouts.push({
+              x: 32,
+              y: 46,
+              label: cleanTitle,
+              ...(safeDet ? { detail: safeDet } : {}),
+            });
+          }
+          if (cleanEra && cleanEra !== cleanTitle) {
+            fallbackCallouts.push({
+              x: 68,
+              y: 40,
+              label: cleanEra,
+              detail: 'Dönemin özgün mimari ve kültürel izleri.',
+            });
+          }
+          const finalCallouts = callouts.length >= 2 ? callouts : fallbackCallouts;
           return {
             template: 'annotated_photo',
             data: {
               ...sharedBackdropFields,
-              badge: truncateAtCleanBoundary(
-                String(d.badge || d.era || cleanEra || 'TARİHSEL İNCELEME').trim(),
-                56
-              ),
-              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
+              badge: sanitizeMotionTitle(d.badge || d.era || cleanEra, 56),
+              title: sanitizeMotionTitle(d.title || cleanTitle, 72),
               callouts: finalCallouts,
             },
           };
@@ -11474,15 +11492,9 @@ ${isHybridMode
             data: {
               ...sharedBackdropFields,
               atmosphere,
-              era: truncateAtCleanBoundary(
-                String(d.era || d.year || d.eraLabel || cleanEra).trim(),
-                56
-              ),
-              title: truncateAtCleanBoundary(String(d.title || d.headline || cleanTitle).trim(), 72),
-              subtitle: truncateAtCleanBoundary(
-                String(d.subtitle || d.caption || d.subtext || sceneTranscript || '').trim(),
-                180
-              ),
+              era: sanitizeMotionTitle(d.era || d.year || d.eraLabel || cleanEra, 56),
+              title: sanitizeMotionTitle(d.title || d.headline || cleanTitle, 72),
+              subtitle: sanitizeMotionSubtitle(d.subtitle || d.caption || d.subtext || '', 180),
               layout,
             },
           };
@@ -11504,15 +11516,15 @@ ${isHybridMode
             template: 'split_compare',
             data: {
               ...sharedBackdropFields,
-              era: truncateAtCleanBoundary(String(d.era || cleanEra || 'KARŞILAŞTIRMALI ANALİZ').trim(), 52),
-              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 76),
-              leftTitle: truncateAtCleanBoundary(String(d.leftTitle || 'Önceki Dönem').trim(), 48),
-              leftSubtitle: truncateAtCleanBoundary(String(d.leftSubtitle || '').trim(), 44),
+              era: sanitizeMotionTitle(d.era || cleanEra, 52) || 'KARŞILAŞTIRMALI ANALİZ',
+              title: sanitizeMotionTitle(d.title || cleanTitle, 76),
+              leftTitle: sanitizeMotionTitle(d.leftTitle, 48) || 'Önceki Dönem',
+              leftSubtitle: sanitizeMotionTitle(d.leftSubtitle, 44),
               leftPoints,
-              rightTitle: truncateAtCleanBoundary(String(d.rightTitle || 'Yeni Dönem').trim(), 48),
-              rightSubtitle: truncateAtCleanBoundary(String(d.rightSubtitle || '').trim(), 44),
+              rightTitle: sanitizeMotionTitle(d.rightTitle, 48) || 'Yeni Dönem',
+              rightSubtitle: sanitizeMotionTitle(d.rightSubtitle, 44),
               rightPoints,
-              verdict: truncateAtCleanBoundary(String(d.verdict || '').trim(), 145),
+              verdict: sanitizeMotionSubtitle(d.verdict, 145),
             },
           };
         }
@@ -11522,12 +11534,11 @@ ${isHybridMode
           const theme: CinematicSceneThemeServer = VALID_CINEMATIC_THEMES_SERVER.has(rawTheme)
             ? rawTheme
             : detectCinematicThemeServer(`${cleanTitle} ${cleanEra} ${sceneTranscript}`);
-          const headline =
-            truncateAtCleanBoundary(String(d.headline || d.title || '').trim(), 72) || cleanTitle;
+          const headline = sanitizeMotionTitle(d.headline || d.title || cleanTitle, 72);
           const rawSub = String(d.subtext || d.subtitle || '').trim();
           const subtext = rawSub
-            ? truncateAtCleanBoundary(rawSub, 185)
-            : truncateAtCleanBoundary(sceneTranscript || '', 175);
+            ? sanitizeMotionSubtitle(rawSub, 185)
+            : sanitizeMotionSubtitle(sceneTranscript, 175);
           const rawKeywords = Array.isArray(d.keywords)
             ? d.keywords
                 .map((k) => truncateAtCleanBoundary(String(k || '').trim(), 28))
@@ -11543,7 +11554,7 @@ ${isHybridMode
             data: {
               ...sharedBackdropFields,
               theme,
-              eraLabel: truncateAtCleanBoundary(String(d.eraLabel || '').trim() || cleanEra, 48),
+              eraLabel: sanitizeMotionTitle(d.eraLabel || cleanEra, 48),
               headline,
               subtext,
               keywords,
@@ -11575,11 +11586,8 @@ ${isHybridMode
             template: 'data_chart',
             data: {
               ...sharedBackdropFields,
-              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
-              subtitle: truncateAtCleanBoundary(
-                String(d.subtitle || cleanEra || 'Tarihsel Karşılaştırma').trim(),
-                64
-              ),
+              title: sanitizeMotionTitle(d.title || cleanTitle, 72),
+              subtitle: sanitizeMotionTitle(d.subtitle || cleanEra, 64),
               chartType,
               unit: String(d.unit || '').trim(),
               items,
@@ -11610,7 +11618,7 @@ ${isHybridMode
             template: 'timeline_bar',
             data: {
               ...sharedBackdropFields,
-              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
+              title: sanitizeMotionTitle(d.title || cleanTitle, 72),
               events,
             },
           };
@@ -11649,11 +11657,8 @@ ${isHybridMode
             template: 'route_map',
             data: {
               ...sharedBackdropFields,
-              title: truncateAtCleanBoundary(String(d.title || cleanTitle).trim(), 72),
-              region: truncateAtCleanBoundary(
-                String(d.region || cleanEra || 'Tarihsel Coğrafya').trim(),
-                56
-              ),
+              title: sanitizeMotionTitle(d.title || cleanTitle, 72),
+              region: sanitizeMotionTitle(d.region || cleanEra, 56) || 'Tarihsel Coğrafya',
               stops,
             },
           };
@@ -11674,10 +11679,7 @@ ${isHybridMode
           template: 'highlighter_doc',
           data: {
             ...sharedBackdropFields,
-            sourceLabel: truncateAtCleanBoundary(
-              String(d.sourceLabel || '').trim() || cleanEra || cleanTitle,
-              64
-            ),
+            sourceLabel: sanitizeMotionTitle(d.sourceLabel || cleanEra || cleanTitle, 64),
             excerpt,
             highlights,
             paperStyle,
@@ -12543,12 +12545,12 @@ ${enrichPayloadText}`;
                 const prevData = (sc.motionSpec?.data || {}) as Record<string, unknown>;
                 sc.motionSpec = {
                   template: 'custom_html',
-                  inlineHtml: generated.html,
+                  inlineHtml: sanitizeCustomMotionHtml(generated.html),
                   data: {
                     ...prevData,
-                    title: sc.title,
-                    era: sc.era || '',
-                    subtitle: truncateAtCleanBoundary(segText, 180),
+                    title: sanitizeMotionTitle(sc.title, 72),
+                    era: sanitizeMotionTitle(sc.era || '', 48),
+                    subtitle: sanitizeMotionSubtitle(segText, 180),
                     ...(generated.usesSceneImage ? { usesSceneImage: true } : {}),
                   },
                 };
@@ -14056,7 +14058,7 @@ KURALLAR:
             const htmlFilename = `custom_${safeToken}.html`;
             const htmlTarget = resolveSafePathWithin(projectDir, 'media/motion', htmlFilename);
             if (htmlTarget) {
-              await fsp.writeFile(htmlTarget, ms.inlineHtml, 'utf-8');
+              await fsp.writeFile(htmlTarget, sanitizeCustomMotionHtml(ms.inlineHtml), 'utf-8');
               ms.template = 'custom_html';
               ms.customHtmlPath = `media/motion/${htmlFilename}`;
               delete ms.inlineHtml;
@@ -17564,7 +17566,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      await fsp.writeFile(targetPath, htmlContent, 'utf-8');
+      await fsp.writeFile(targetPath, sanitizeCustomMotionHtml(htmlContent), 'utf-8');
       const relativePath = `media/motion/${filename}`;
 
       res.json({
@@ -17802,7 +17804,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
 
       await fsp.mkdir(path.dirname(resolvedTarget.absPath), { recursive: true });
-      await fsp.writeFile(resolvedTarget.absPath, htmlContent, 'utf-8');
+      await fsp.writeFile(resolvedTarget.absPath, sanitizeCustomMotionHtml(htmlContent), 'utf-8');
 
       let timelineUpdated = false;
       if (timelinePath && diskTimeline && matchedScene) {
@@ -17878,7 +17880,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               const htmlFilename = `custom_${safeId}.html`;
               const htmlTarget = resolveSafePathWithin(projectDir, 'media/motion', htmlFilename);
               if (htmlTarget) {
-                await fsp.writeFile(htmlTarget, ms.inlineHtml, 'utf-8');
+                await fsp.writeFile(htmlTarget, sanitizeCustomMotionHtml(ms.inlineHtml), 'utf-8');
                 ms.template = 'custom_html';
                 ms.customHtmlPath = `media/motion/${htmlFilename}`;
                 delete ms.inlineHtml;
@@ -18343,6 +18345,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           readyAiImageCount: 0,
           readyAiVideoCount: 0,
           detectedAudioFile,
+          audioStreamUrl: detectedAudioFile
+            ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
+            : null,
         });
         return;
       }
@@ -18539,6 +18544,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         });
       }
 
+      let resolvedAudioFile = detectedAudioFile;
+      if (timeline.audioFile && typeof timeline.audioFile === 'string') {
+        const tlAudioBase = path.basename(timeline.audioFile.trim());
+        if (tlAudioBase && (await fileExistsNonEmpty(projectDir, tlAudioBase))) {
+          resolvedAudioFile = tlAudioBase;
+        }
+      }
+
       res.json({
         ok: true,
         projectSlug: rawSlug,
@@ -18547,7 +18560,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         syncedScenes,
         readyAiImageCount,
         readyAiVideoCount,
-        detectedAudioFile,
+        detectedAudioFile: resolvedAudioFile,
+        audioStreamUrl: resolvedAudioFile
+          ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
+          : null,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'timeline.json okunamadı.';
@@ -18556,6 +18572,133 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         projectSlug: String(req.params.slug || '').trim(),
       });
       res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/projects/:slug/audio', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+
+      const AUDIO_MIME_BY_EXT: Record<string, string> = {
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.m4a': 'audio/mp4',
+        '.aac': 'audio/aac',
+        '.ogg': 'audio/ogg',
+        '.opus': 'audio/opus',
+        '.flac': 'audio/flac',
+      };
+
+      let targetFilename: string | null = null;
+      const requestedFile = typeof req.query.file === 'string' ? path.basename(req.query.file.trim()) : '';
+      if (requestedFile && (await fileExistsNonEmpty(projectDir, requestedFile))) {
+        const ext = path.extname(requestedFile).toLowerCase();
+        if (AUDIO_MIME_BY_EXT[ext]) {
+          targetFilename = requestedFile;
+        }
+      }
+
+      if (!targetFilename) {
+        const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+        if (timelinePath) {
+          try {
+            const parsed = JSON.parse((await fsp.readFile(timelinePath, 'utf-8')).replace(/^\uFEFF/, '')) as {
+              audioFile?: string;
+            };
+            if (typeof parsed.audioFile === 'string' && parsed.audioFile.trim()) {
+              const cand = path.basename(parsed.audioFile.trim());
+              if (cand && AUDIO_MIME_BY_EXT[path.extname(cand).toLowerCase()] && (await fileExistsNonEmpty(projectDir, cand))) {
+                targetFilename = cand;
+              }
+            }
+          } catch {
+            // ignore missing/malformed timeline.json
+          }
+        }
+      }
+
+      if (!targetFilename) {
+        targetFilename = await findExistingProjectAudioFile(projectDir);
+      }
+
+      if (!targetFilename) {
+        res.status(404).json({ error: 'Proje klasöründe ses dosyası bulunamadı.' });
+        return;
+      }
+
+      const targetPath = resolveSafePathWithin(projectDir, targetFilename);
+      if (!targetPath) {
+        res.status(403).json({ error: 'Path traversal engellendi.' });
+        return;
+      }
+
+      const ext = path.extname(targetPath).toLowerCase();
+      const mimeType = AUDIO_MIME_BY_EXT[ext] || 'application/octet-stream';
+      const stat = await fsp.stat(targetPath);
+      if (!stat.isFile() || stat.size <= 0) {
+        res.status(404).json({ error: 'Ses dosyası bulunamadı.' });
+        return;
+      }
+
+      const fileSize = stat.size;
+      const rangeHeader = req.headers.range;
+
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'no-cache');
+
+      const pipeSafeStream = (opts?: { start: number; end: number }) => {
+        const stream = opts ? fs.createReadStream(targetPath, opts) : fs.createReadStream(targetPath);
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(500).end();
+          } else {
+            res.end();
+          }
+        });
+        req.on('close', () => {
+          stream.destroy();
+        });
+        stream.pipe(res);
+      };
+
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const start = match[1] ? parseInt(match[1], 10) : Math.max(0, fileSize - parseInt(match[2] || '0', 10));
+        const end = match[2] ? Math.min(fileSize - 1, parseInt(match[2], 10)) : fileSize - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= fileSize) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        pipeSafeStream({ start, end });
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(fileSize));
+      pipeSafeStream();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ses dosyası okunamadı.';
+      if (!res.headersSent) {
+        res.status(500).json({ error: msg });
+      }
     }
   });
 

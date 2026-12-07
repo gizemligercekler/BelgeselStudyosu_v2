@@ -92,6 +92,14 @@
     background:
       linear-gradient(90deg, rgba(4, 7, 13, 0.88) 0%, rgba(4, 7, 13, 0.62) 44%, rgba(4, 7, 13, 0.14) 76%, rgba(4, 7, 13, 0.36) 100%);
   }
+  .stage.caption-hidden .depth-scrim,
+  .stage.caption-hidden .caption-panel {
+    display: none;
+  }
+  .title-mask.is-empty,
+  .title-rule.is-empty {
+    display: none;
+  }
 
   /* Editorial Cinematic Typography Block */
   .caption-panel {
@@ -518,14 +526,44 @@
     }
   }
 
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
+  const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
+
+  function sanitizeCleanTitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
+  function sanitizeCleanSubtitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (/^(?:\.\.\.|…|[,;:\-–—])/.test(clean)) return "";
+    const firstAlpha = clean.match(/[A-Za-zÇĞİÖŞÜçğıöşü]/);
+    if (firstAlpha && firstAlpha[0] === firstAlpha[0].toLocaleLowerCase("tr-TR") && firstAlpha[0] !== firstAlpha[0].toLocaleUpperCase("tr-TR")) return "";
+    if (/(?:\.\.\.|…|[,;:\-–—(\[])$/.test(clean)) return "";
+    const hasTerminal = /[.!?]["”'’)\]]*$/.test(clean);
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length <= 3 && !hasTerminal) return "";
+    const lastWord = words[words.length - 1].replace(/^["“”'’(\[]+|["“”'’)\].!?,;:]+$/g, "").toLocaleLowerCase("tr-TR");
+    if (!hasTerminal && (TR_DANGLING_WORDS.has(lastWord) || TR_CONVERB_RE.test(lastWord))) return "";
+    return clean;
+  }
+
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     const rawAtmos = String(data.atmosphere || "dust_rays").trim().toLowerCase();
     activeAtmos = VALID_ATMOS.has(rawAtmos) ? rawAtmos : "dust_rays";
     isLeftLayout = String(data.layout || "bottom").trim().toLowerCase() === "left";
 
+    const eraStr = sanitizeCleanTitle(data.era || data.year || data.eraLabel || "");
+    const titleStr = sanitizeCleanTitle(data.title || data.headline || "");
+    const subStr = sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "");
+    const hideCaption = !eraStr && !titleStr && !subStr;
+
     const stage = document.getElementById("stage");
-    stage.className = "stage" + (isLeftLayout ? " layout-left" : "");
+    stage.className = "stage" + (isLeftLayout ? " layout-left" : "") + (hideCaption ? " caption-hidden" : "");
 
     drawProceduralFallback(activeAtmos);
 
@@ -550,7 +588,6 @@
 
     const eraRow = document.getElementById("eraRow");
     const eraBadge = document.getElementById("eraBadge");
-    const eraStr = String(data.era || data.year || data.eraLabel || "").trim();
     if (eraStr) {
       eraRow.classList.remove("is-empty");
       eraBadge.textContent = eraStr;
@@ -560,18 +597,26 @@
     }
 
     const titleEl = document.getElementById("titleEl");
-    const titleStr = String(data.title || data.headline || DEFAULT_DATA.title).trim();
-    titleEl.textContent = titleStr;
-    if (titleStr.length > 54) {
-      titleEl.style.fontSize = "52px";
-    } else if (titleStr.length > 36) {
-      titleEl.style.fontSize = "60px";
+    const titleMask = titleEl.parentElement;
+    const titleRule = document.getElementById("titleRule");
+    if (titleStr) {
+      titleMask.classList.remove("is-empty");
+      titleRule.classList.remove("is-empty");
+      titleEl.textContent = titleStr;
+      if (titleStr.length > 54) {
+        titleEl.style.fontSize = "52px";
+      } else if (titleStr.length > 36) {
+        titleEl.style.fontSize = "60px";
+      } else {
+        titleEl.style.fontSize = "70px";
+      }
     } else {
-      titleEl.style.fontSize = "70px";
+      titleMask.classList.add("is-empty");
+      titleRule.classList.add("is-empty");
+      titleEl.textContent = "";
     }
 
     const subEl = document.getElementById("subtitleEl");
-    const subStr = String(data.subtitle || data.caption || data.subtext || "").trim();
     if (subStr) {
       subEl.classList.remove("is-empty");
       subEl.textContent = subStr;
@@ -639,7 +684,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>

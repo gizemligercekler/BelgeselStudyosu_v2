@@ -2642,6 +2642,12 @@ export interface LoadProjectTimelineResponse {
   readyAiImageCount: number;
   readyAiVideoCount: number;
   detectedAudioFile: string | null;
+  audioStreamUrl?: string | null;
+}
+
+export function buildProjectAudioUrl(projectSlug: string, cacheBust?: number | string): string {
+  const base = `/api/projects/${encodeURIComponent(projectSlug)}/audio`;
+  return cacheBust !== undefined ? `${base}?v=${encodeURIComponent(String(cacheBust))}` : base;
 }
 
 export async function loadProjectTimeline(

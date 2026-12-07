@@ -159,6 +159,11 @@
     opacity: 0.9;
   }
 
+  .divider.is-empty,
+  .headline.is-empty {
+    display: none;
+  }
+
   .subtext {
     max-width: 1180px;
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
@@ -881,8 +886,33 @@
     }
   }
 
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
+  const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
+
+  function sanitizeCleanTitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
+  function sanitizeCleanSubtitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (/^(?:\.\.\.|…|[,;:\-–—])/.test(clean)) return "";
+    const firstAlpha = clean.match(/[A-Za-zÇĞİÖŞÜçğıöşü]/);
+    if (firstAlpha && firstAlpha[0] === firstAlpha[0].toLocaleLowerCase("tr-TR") && firstAlpha[0] !== firstAlpha[0].toLocaleUpperCase("tr-TR")) return "";
+    if (/(?:\.\.\.|…|[,;:\-–—(\[])$/.test(clean)) return "";
+    const hasTerminal = /[.!?]["”'’)\]]*$/.test(clean);
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length <= 3 && !hasTerminal) return "";
+    const lastWord = words[words.length - 1].replace(/^["“”'’(\[]+|["“”'’)\].!?,;:]+$/g, "").toLocaleLowerCase("tr-TR");
+    if (!hasTerminal && (TR_DANGLING_WORDS.has(lastWord) || TR_CONVERB_RE.test(lastWord))) return "";
+    return clean;
+  }
+
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     const rawTheme = String(data.theme || "").trim();
     activeTheme = VALID_THEMES.has(rawTheme) ? rawTheme : "sacred_temple";
 
@@ -920,7 +950,7 @@
 
     const eraRow = document.getElementById("eraRow");
     const eraEl = document.getElementById("eraLabel");
-    const eraText = String(data.eraLabel !== undefined ? data.eraLabel : DEFAULT_DATA.eraLabel).trim();
+    const eraText = sanitizeCleanTitle(data.eraLabel !== undefined ? data.eraLabel : (isStandaloneDemo ? DEFAULT_DATA.eraLabel : ""));
     if (eraText) {
       eraRow.classList.remove("is-empty");
       eraEl.textContent = eraText;
@@ -931,32 +961,40 @@
 
     // Build word-by-word kinetic headline
     const headlineEl = document.getElementById("headlineEl");
+    const dividerEl = document.getElementById("dividerEl");
     headlineEl.innerHTML = "";
     headlineWords = [];
-    const headlineStr = String(data.headline || data.title || DEFAULT_DATA.headline).trim();
-    if (headlineStr.length > 52) {
-      headlineEl.style.fontSize = "58px";
-    } else if (headlineStr.length > 36) {
-      headlineEl.style.fontSize = "66px";
-    } else {
-      headlineEl.style.fontSize = "76px";
-    }
-
-    const words = headlineStr.split(/\s+/).filter(Boolean);
-    words.forEach((w, idx) => {
-      const span = document.createElement("span");
-      span.className = "hw";
-      span.textContent = w;
-      headlineEl.appendChild(span);
-      headlineWords.push(span);
-      if (idx < words.length - 1) {
-        headlineEl.appendChild(document.createTextNode(" "));
+    const headlineStr = sanitizeCleanTitle(data.headline || data.title || "");
+    if (headlineStr) {
+      headlineEl.classList.remove("is-empty");
+      dividerEl.classList.remove("is-empty");
+      if (headlineStr.length > 52) {
+        headlineEl.style.fontSize = "58px";
+      } else if (headlineStr.length > 36) {
+        headlineEl.style.fontSize = "66px";
+      } else {
+        headlineEl.style.fontSize = "76px";
       }
-    });
+
+      const words = headlineStr.split(/\s+/).filter(Boolean);
+      words.forEach((w, idx) => {
+        const span = document.createElement("span");
+        span.className = "hw";
+        span.textContent = w;
+        headlineEl.appendChild(span);
+        headlineWords.push(span);
+        if (idx < words.length - 1) {
+          headlineEl.appendChild(document.createTextNode(" "));
+        }
+      });
+    } else {
+      headlineEl.classList.add("is-empty");
+      dividerEl.classList.add("is-empty");
+    }
 
     // Subtext
     const subEl = document.getElementById("subtextEl");
-    const subStr = String(data.subtext !== undefined ? data.subtext : DEFAULT_DATA.subtext).trim();
+    const subStr = sanitizeCleanSubtitle(data.subtext !== undefined ? data.subtext : (data.subtitle !== undefined ? data.subtitle : (isStandaloneDemo ? DEFAULT_DATA.subtext : "")));
     if (subStr) {
       subEl.classList.remove("is-empty");
       subEl.textContent = subStr;
@@ -1075,7 +1113,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>

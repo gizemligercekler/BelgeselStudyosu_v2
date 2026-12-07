@@ -526,8 +526,15 @@
     }
   }
 
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  function sanitizeCleanTitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     const stage = document.getElementById("stage");
     const style = data.paperStyle === "archive_light" ? "archive_light" : "parchment_dark";
     isLightTheme = style === "archive_light";
@@ -553,7 +560,7 @@
 
     const headerEl = document.getElementById("docHeader");
     const srcEl = document.getElementById("sourceLabel");
-    const srcText = String(data.sourceLabel !== undefined ? data.sourceLabel : DEFAULT_DATA.sourceLabel).trim();
+    const srcText = sanitizeCleanTitle(data.sourceLabel !== undefined ? data.sourceLabel : (isStandaloneDemo ? DEFAULT_DATA.sourceLabel : ""));
     if (srcText) {
       headerEl.classList.remove("is-empty");
       srcEl.textContent = srcText;
@@ -677,7 +684,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>

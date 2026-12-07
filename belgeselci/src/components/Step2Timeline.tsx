@@ -29,7 +29,9 @@ import {
   Clapperboard,
   Trash2,
   Wand2,
+  Volume1,
   Volume2,
+  VolumeX,
   Bot,
   Copy,
   Terminal,
@@ -135,6 +137,7 @@ interface Step2TimelineProps {
   projectSlug: string;
   audioFileName: string;
   audioObjectUrl: string | null;
+  projectAudioStatus?: 'idle' | 'checking' | 'found' | 'missing';
   totalAudioDuration: number;
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
@@ -177,6 +180,7 @@ interface Step2TimelineProps {
   onAutoGenerateSfx: () => SfxEvent[];
   onEnsureProjectSlug: (preferredName?: string) => Promise<string>;
   onReattachAudio: (file: File) => void;
+  onProjectAudioDetected?: (detectedAudioFile: string | null, audioStreamUrl?: string | null) => void;
   onReplaceAudio: (
     file: File
   ) => Promise<{ fileName: string; durationSec: number; prevDurationSec: number }>;
@@ -357,10 +361,29 @@ function resolveSceneImageUrl(
   return undefined;
 }
 
+const PLAYER_AUDIO_PREFS_KEY = 'belgeselci_player_audio_prefs_v1';
+
+function loadPlayerAudioPrefs(): { volume: number; muted: boolean } {
+  try {
+    const raw = window.localStorage.getItem(PLAYER_AUDIO_PREFS_KEY);
+    if (!raw) return { volume: 1, muted: false };
+    const parsed = JSON.parse(raw) as { volume?: unknown; muted?: unknown };
+    const vol =
+      typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
+        ? Math.max(0, Math.min(1, parsed.volume))
+        : 1;
+    const muted = Boolean(parsed.muted);
+    return { volume: vol, muted };
+  } catch {
+    return { volume: 1, muted: false };
+  }
+}
+
 export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   projectSlug,
   audioFileName,
   audioObjectUrl,
+  projectAudioStatus = 'idle',
   totalAudioDuration,
   zoomSpeedPerSec,
   burnSubtitles,
@@ -408,6 +431,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   onAutoGenerateSfx,
   onEnsureProjectSlug,
   onReattachAudio,
+  onProjectAudioDetected,
   onReplaceAudio,
   onShiftTimelineFrom,
   onUndoLastTimelineShift,
@@ -428,6 +452,47 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [showTranscript, setShowTranscript] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [editingDraft, setEditingDraft] = useState<Record<string, string>>({});
+
+  // Persistent Player Volume & Mute Controls (controls both preview narration audio and video clip audio)
+  const initialAudioPrefs = useMemo(() => loadPlayerAudioPrefs(), []);
+  const [playerVolume, setPlayerVolume] = useState<number>(initialAudioPrefs.volume);
+  const [isPlayerMuted, setIsPlayerMuted] = useState<boolean>(initialAudioPrefs.muted);
+  const lastNonZeroVolumeRef = useRef<number>(
+    initialAudioPrefs.volume > 0.01 ? initialAudioPrefs.volume : 0.85
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        PLAYER_AUDIO_PREFS_KEY,
+        JSON.stringify({ volume: playerVolume, muted: isPlayerMuted })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [playerVolume, isPlayerMuted]);
+
+  const handleTogglePlayerMute = useCallback(() => {
+    setIsPlayerMuted((prev) => {
+      const nextMuted = !prev;
+      if (!nextMuted && playerVolume <= 0.001) {
+        setPlayerVolume(lastNonZeroVolumeRef.current || 0.85);
+      }
+      return nextMuted;
+    });
+  }, [playerVolume]);
+
+  const handleChangePlayerVolumePct = useCallback((pct: number) => {
+    const clampedPct = Math.max(0, Math.min(100, Math.round(pct)));
+    const nextVol = clampedPct / 100;
+    setPlayerVolume(nextVol);
+    if (nextVol > 0.001) {
+      lastNonZeroVolumeRef.current = nextVol;
+      setIsPlayerMuted(false);
+    } else {
+      setIsPlayerMuted(true);
+    }
+  }, []);
 
   // Faz 2 & 3B Hybrid UI states
   const [openStockPickerSceneId, setOpenStockPickerSceneId] = useState<string | null>(null);
@@ -970,6 +1035,47 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     isPlaying,
   ]);
 
+  // Apply persistent volume & mute to both narration <audio> and active clip <video>
+  useEffect(() => {
+    const audioEl = audioRef.current;
+    const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
+    if (audioEl) {
+      audioEl.muted = effectiveMuted;
+      audioEl.volume = effectiveMuted ? 0 : playerVolume;
+    }
+    const vid = activeVideoRef.current;
+    if (vid) {
+      const isAiVideoWithNarration =
+        Boolean(audioObjectUrl) && activeScene?.mediaType === 'ai_video';
+      const aiClipDisabled =
+        isAiVideoWithNarration && studioFlow.enableAiVideoAudio === false;
+      if (effectiveMuted || aiClipDisabled) {
+        vid.muted = true;
+        vid.volume = 0;
+      } else if (isAiVideoWithNarration) {
+        const db =
+          typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
+          Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
+            ? studioFlow.aiVideoAudioVolumeDb
+            : -22;
+        const linear = Math.max(0.08, Math.min(1, Math.pow(10, db / 20)));
+        vid.muted = false;
+        vid.volume = Math.max(0, Math.min(1, playerVolume * linear));
+      } else {
+        vid.muted = false;
+        vid.volume = playerVolume;
+      }
+    }
+  }, [
+    playerVolume,
+    isPlayerMuted,
+    audioObjectUrl,
+    activeVideoTarget?.url,
+    activeScene?.mediaType,
+    studioFlow.enableAiVideoAudio,
+    studioFlow.aiVideoAudioVolumeDb,
+  ]);
+
   const activeSubtitleText = useMemo(() => {
     if (!burnSubtitles || activeSubtitleSegments.length === 0) return '';
     return findSubtitleAtTime(activeSubtitleSegments, playheadSec);
@@ -1339,6 +1445,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       >();
       try {
         const loaded = await loadProjectTimeline(slug);
+        onProjectAudioDetected?.(loaded.detectedAudioFile, loaded.audioStreamUrl);
         if (loaded.exists && Array.isArray(loaded.syncedScenes)) {
           for (const synced of loaded.syncedScenes) {
             if (
@@ -1641,6 +1748,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     try {
       const slug = options?.slugOverride || projectSlug || (await onEnsureProjectSlug());
       const res = await loadProjectTimeline(slug);
+      onProjectAudioDetected?.(res.detectedAudioFile, res.audioStreamUrl);
 
       if (!res.exists) {
         if (!silent) {
@@ -2502,6 +2610,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           ref={audioRef}
           src={audioObjectUrl}
           preload="auto"
+          onLoadedMetadata={(e) => {
+            const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
+            e.currentTarget.muted = effectiveMuted;
+            e.currentTarget.volume = effectiveMuted ? 0 : playerVolume;
+          }}
           onEnded={() => setIsPlaying(false)}
           className="hidden"
         />
@@ -2606,7 +2719,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 }`}
               />
               <span className="truncate">
-                {autopilotTaskCount > 0 ? '🚀 Otopilot · Eksikleri Hazırla' : '🚀 Otopilot'}
+                {autopilotTaskCount > 0 ? 'Otopilot · Eksikleri Hazırla' : 'Otopilot'}
               </span>
             </span>
             {isEverythingReadyForExport ? (
@@ -2635,7 +2748,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           >
             <span className="flex min-w-0 items-center gap-2">
               <Palette className="h-4 w-4 shrink-0 text-fuchsia-300" />
-              <span className="truncate">🎨 Görsel &amp; Metin Rötuşları</span>
+              <span className="truncate">Görsel &amp; Metin Rötuşları</span>
             </span>
             {visionAuditReport && visionAuditReport.flaggedCount > 0 ? (
               <span className="shrink-0 rounded-full bg-rose-500/25 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-200">
@@ -2668,7 +2781,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               ) : (
                 <Wrench className="h-4 w-4 shrink-0 text-[#94A3B8]" />
               )}
-              <span className="truncate">🧰 Gelişmiş Araçlar</span>
+              <span className="truncate">Gelişmiş Araçlar</span>
             </span>
             {(isAutoFilling ||
               isFillingMultiClips ||
@@ -3032,34 +3145,18 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         )}
       </section>
 
-      {/* Gentle Local Blob Reattach Strip */}
-      {(!audioObjectUrl || missingAiImagesCount > 0) && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#D99B26]/25 bg-[#131924] px-4 py-3 text-xs text-[#CBD5E1]">
-          <p>
-            Canlı 16:9 önizleme için yerel anlatım sesini veya elinizdeki YZ görsellerini bağlayabilirsiniz:
-          </p>
-          <div className="flex items-center gap-2">
-            {!audioObjectUrl && (
-              <button
-                type="button"
-                onClick={() => reattachAudioInputRef.current?.click()}
-                className="flex items-center gap-1.5 rounded border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#F1F5F9] hover:border-[#D99B26]/50"
-              >
-                <Upload className="h-3.5 w-3.5 text-[#D99B26]" />
-                <span>Sesi Bağla ({audioFileName || 'Ses'})</span>
-              </button>
-            )}
-            {missingAiImagesCount > 0 && (
-              <button
-                type="button"
-                onClick={() => reattachImagesInputRef.current?.click()}
-                className="flex items-center gap-1.5 rounded border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#F1F5F9] hover:border-[#D99B26]/50"
-              >
-                <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
-                <span>YZ Görselleri Bağla ({missingAiImagesCount} bekliyor)</span>
-              </button>
-            )}
-          </div>
+      {/* Compact Missing-Audio Notice (hidden whenever audio is auto-bound or uploaded) */}
+      {!audioObjectUrl && projectAudioStatus !== 'checking' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/25 bg-amber-950/15 px-3 py-2 text-xs text-amber-200/90">
+          <span>⚠️ Ses dosyası bulunamadı</span>
+          <button
+            type="button"
+            onClick={() => reattachAudioInputRef.current?.click()}
+            className="flex items-center gap-1.5 rounded border border-amber-400/35 bg-[#0B0F17] px-2.5 py-1 text-xs font-medium text-[#F1F5F9] transition-colors hover:border-[#D99B26]/60"
+          >
+            <Upload className="h-3.5 w-3.5 text-[#D99B26]" />
+            <span>Ses Yükle</span>
+          </button>
         </div>
       )}
 
@@ -3119,11 +3216,30 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   ref={activeVideoRef}
                   key={activeVideoTarget.url}
                   src={activeVideoTarget.url}
-                  muted
+                  muted={isPlayerMuted || playerVolume <= 0.001}
                   playsInline
                   preload="auto"
                   onLoadedMetadata={(e) => {
-                    const dur = e.currentTarget.duration;
+                    const el = e.currentTarget;
+                    const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
+                    const isAiVideoWithNarration =
+                      Boolean(audioObjectUrl) && activeScene.mediaType === 'ai_video';
+                    if (effectiveMuted || (isAiVideoWithNarration && studioFlow.enableAiVideoAudio === false)) {
+                      el.muted = true;
+                      el.volume = 0;
+                    } else if (isAiVideoWithNarration) {
+                      const db =
+                        typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
+                        Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
+                          ? studioFlow.aiVideoAudioVolumeDb
+                          : -22;
+                      el.muted = false;
+                      el.volume = Math.max(0, Math.min(1, playerVolume * Math.max(0.08, Math.min(1, Math.pow(10, db / 20)))));
+                    } else {
+                      el.muted = false;
+                      el.volume = playerVolume;
+                    }
+                    const dur = el.duration;
                     if (Number.isFinite(dur) && dur > 0.2) {
                       const baseKey = activeVideoTarget.baseUrl;
                       setMeasuredClipDurations((prev) =>
@@ -3384,6 +3500,38 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 >
                   <SkipForward className="h-3.5 w-3.5" />
                 </button>
+
+                {/* Player Mute + Volume Slider (0% - 100%, persisted in localStorage) */}
+                <div className="ml-1 flex items-center gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1.5">
+                  <button
+                    type="button"
+                    onClick={handleTogglePlayerMute}
+                    aria-label={isPlayerMuted || playerVolume <= 0.001 ? 'Sesi aç' : 'Sessize al'}
+                    title={isPlayerMuted || playerVolume <= 0.001 ? 'Sesi aç' : 'Sessize al'}
+                    className="text-[#CBD5E1] transition-colors hover:text-[#D99B26]"
+                  >
+                    {isPlayerMuted || playerVolume <= 0.001 ? (
+                      <VolumeX className="h-3.5 w-3.5 text-rose-400" />
+                    ) : playerVolume < 0.5 ? (
+                      <Volume1 className="h-3.5 w-3.5 text-[#D99B26]" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5 text-[#D99B26]" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    aria-label="Oynatıcı ses seviyesi"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={isPlayerMuted ? 0 : Math.round(playerVolume * 100)}
+                    onChange={(e) => handleChangePlayerVolumePct(Number(e.target.value))}
+                    className="studio-slider w-20 sm:w-24"
+                  />
+                  <span className="w-8 shrink-0 text-right font-mono text-[11px] tabular-nums text-[#94A3B8]">
+                    {isPlayerMuted ? '0%' : `${Math.round(playerVolume * 100)}%`}
+                  </span>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -4074,7 +4222,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         <>
                           <FolderSearch className="h-3.5 w-3.5 text-amber-300" />
                           <span>
-                            🔍 Arşivden Doldur
+                            Arşivden Doldur
                             {missingAiImagesCount + missingAiVideosCount > 0
                               ? ` (${missingAiImagesCount + missingAiVideosCount})`
                               : ''}
@@ -4108,7 +4256,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     >
                       <Eye className="h-3.5 w-3.5 text-fuchsia-300" />
                       <span>
-                        👁️ YZ Görsel Editörü
+                        YZ Görsel Editörü
                         {readyNaturalScenesCount > 0 ? ` (${readyNaturalScenesCount})` : ''}
                       </span>
                     </button>
@@ -4123,7 +4271,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
                         <Bot className="h-3.5 w-3.5 text-cyan-300" />
-                        🤖 Tek-Tık YZ Medya Otopilotu
+                        Tek-Tık YZ Medya Otopilotu
                       </span>
                       <span className="text-[11px] text-[#94A3B8]">
                         Eksik:{' '}
@@ -4229,7 +4377,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
-                            <span>🖼️ YZ Resimleri Üret</span>
+                            <span>YZ Resimleri Üret</span>
                           </button>
                         )}
 
@@ -4241,7 +4389,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Film className="h-3.5 w-3.5 text-violet-300" />
-                            <span>🎬 Flow Videoları Üret</span>
+                            <span>Flow Videoları Üret</span>
                           </button>
                         )}
 
@@ -4260,8 +4408,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           )}
                           <span>
                             {isAiVideoDisabled
-                              ? '🚀 YZ Resimleri Üret'
-                              : '🚀 Hepsini Otomatik Üret'}
+                              ? 'YZ Resimleri Üret'
+                              : 'Hepsini Otomatik Üret'}
                           </span>
                         </button>
 
@@ -4277,7 +4425,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             ) : (
                               <Square className="h-3 w-3 fill-current" />
                             )}
-                            <span>⏹️ Durdur</span>
+                            <span>Durdur</span>
                           </button>
                         )}
                       </div>

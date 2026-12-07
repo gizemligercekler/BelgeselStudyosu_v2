@@ -62,9 +62,11 @@ import {
 } from './utils/clientLogger';
 import {
   alignImagesWithTranscript,
+  buildProjectAudioUrl,
   clearTranscriptionCache,
   fetchServerHealth,
   initProjectFolder,
+  loadProjectTimeline,
   resetProjectPlanMedia,
   RetryNotice,
   TranscribeProgress,
@@ -301,6 +303,9 @@ export default function App() {
   // Audio state (original file is NEVER modified or re-encoded)
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
+  const [projectAudioStatus, setProjectAudioStatus] = useState<
+    'idle' | 'checking' | 'found' | 'missing'
+  >('idle');
   const [audioFileName, setAudioFileName] = useState<string>(
     hasSavedTimeline ? saved?.audioFileName || '' : ''
   );
@@ -547,6 +552,12 @@ export default function App() {
     settings,
   ]);
 
+  const revokeBlobUrlIfNeeded = (url: string | null) => {
+    if (url && url.startsWith('blob:')) {
+      URL.revokeObjectURL(url);
+    }
+  };
+
   // Cleanup object URLs on unmount
   const audioUrlRef = useRef<string | null>(null);
   audioUrlRef.current = audioObjectUrl;
@@ -555,22 +566,86 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      revokeBlobUrlIfNeeded(audioUrlRef.current);
       for (const img of imagesRef.current) {
         if (img.objectUrl) URL.revokeObjectURL(img.objectUrl);
       }
     };
   }, []);
 
+  // Automatically bind saved project audio (.mp3/.wav/etc.) via backend Range stream when project opens
+  useEffect(() => {
+    const slug = projectSlug.trim();
+    if (!slug) {
+      setProjectAudioStatus(audioObjectUrl ? 'found' : 'missing');
+      return;
+    }
+    if (audioFile) {
+      setProjectAudioStatus('found');
+      return;
+    }
+    const expectedPrefix = `/api/projects/${encodeURIComponent(slug)}/audio`;
+    if (audioObjectUrl && (audioObjectUrl.startsWith('blob:') || audioObjectUrl.startsWith(expectedPrefix))) {
+      setProjectAudioStatus('found');
+      return;
+    }
+
+    let cancelled = false;
+    setProjectAudioStatus('checking');
+    void loadProjectTimeline(slug)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.detectedAudioFile) {
+          const streamUrl = res.audioStreamUrl || buildProjectAudioUrl(slug);
+          setAudioObjectUrl((prev) => {
+            if (prev && prev.startsWith('blob:')) return prev;
+            return streamUrl;
+          });
+          setAudioFileName((prev) => prev || res.detectedAudioFile || '');
+          setProjectAudioStatus('found');
+        } else {
+          setProjectAudioStatus('missing');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProjectAudioStatus('missing');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [projectSlug, audioFile, audioObjectUrl]);
+
+  const handleProjectAudioDetected = (
+    detectedAudioFile: string | null,
+    audioStreamUrl?: string | null
+  ) => {
+    if (audioFile) {
+      setProjectAudioStatus('found');
+      return;
+    }
+    if (detectedAudioFile && projectSlug.trim()) {
+      const nextUrl = audioStreamUrl || buildProjectAudioUrl(projectSlug.trim());
+      setAudioObjectUrl((prev) => (prev && prev.startsWith('blob:') ? prev : nextUrl));
+      setAudioFileName((prev) => prev || detectedAudioFile);
+      setProjectAudioStatus('found');
+    } else if (!audioObjectUrl) {
+      setProjectAudioStatus('missing');
+    }
+  };
+
   const handleSelectAudio = async (file: File) => {
     setErrorMessage(null);
     try {
       const { durationSec, objectUrl } = await readAudioDuration(file);
-      if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+      revokeBlobUrlIfNeeded(audioObjectUrl);
       setAudioFile(file);
       setAudioObjectUrl(objectUrl);
       setAudioFileName(file.name);
       setTotalAudioDuration(durationSec);
+      setProjectAudioStatus('found');
       logAction('Proje', `Ses dosyası seçildi: ${file.name} (${Math.round(durationSec)}sn)`, {
         projectSlug: projectSlug || undefined,
       });
@@ -582,10 +657,11 @@ export default function App() {
   };
 
   const handleClearAudio = () => {
-    if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+    revokeBlobUrlIfNeeded(audioObjectUrl);
     setAudioFile(null);
     setAudioObjectUrl(null);
     setAudioFileName('');
+    setProjectAudioStatus('missing');
     const srtEnd = srtSegments.reduce((max, s) => Math.max(max, s.endSec), 0);
     const planEnd = timingPlanEntries.reduce((max, e) => Math.max(max, e.endSec), 0);
     const fallbackEnd = Math.max(srtEnd, planEnd);
@@ -1012,9 +1088,11 @@ export default function App() {
   const handleReattachAudio = async (file: File) => {
     try {
       const { objectUrl } = await readAudioDuration(file);
-      if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+      revokeBlobUrlIfNeeded(audioObjectUrl);
       setAudioFile(file);
       setAudioObjectUrl(objectUrl);
+      setAudioFileName(file.name);
+      setProjectAudioStatus('found');
     } catch {
       // ignore invalid file
     }
@@ -1029,11 +1107,12 @@ export default function App() {
   ): Promise<{ fileName: string; durationSec: number; prevDurationSec: number }> => {
     const prevDurationSec = totalAudioDuration;
     const { durationSec, objectUrl } = await readAudioDuration(file);
-    if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+    revokeBlobUrlIfNeeded(audioObjectUrl);
     const cleanDuration = Number(durationSec.toFixed(2));
     setAudioFile(file);
     setAudioObjectUrl(objectUrl);
     setAudioFileName(file.name);
+    setProjectAudioStatus('found');
     if (cleanDuration > 0) {
       setTotalAudioDuration(cleanDuration);
     }
@@ -1657,6 +1736,7 @@ export default function App() {
             projectSlug={projectSlug}
             audioFileName={audioFileName}
             audioObjectUrl={audioObjectUrl}
+            projectAudioStatus={projectAudioStatus}
             totalAudioDuration={totalAudioDuration}
             zoomSpeedPerSec={zoomSpeedPerSec}
             burnSubtitles={burnSubtitles}
@@ -1699,6 +1779,7 @@ export default function App() {
             onAutoGenerateSfx={handleAutoGenerateSfx}
             onEnsureProjectSlug={handleEnsureProjectSlug}
             onReattachAudio={handleReattachAudio}
+            onProjectAudioDetected={handleProjectAudioDetected}
             onReplaceAudio={handleReplaceAudioPreservingTimeline}
             onShiftTimelineFrom={handleShiftTimelineFrom}
             onUndoLastTimelineShift={handleUndoLastTimelineShift}

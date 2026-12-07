@@ -120,6 +120,11 @@
     font-weight: 400;
   }
 
+  .title.is-empty,
+  .subtitle.is-empty {
+    display: none;
+  }
+
   .unit-pill {
     flex-shrink: 0;
     font-family: Consolas, "Courier New", monospace;
@@ -663,8 +668,15 @@
     });
   }
 
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  function sanitizeCleanTitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
 
     // v3: Optional blurred atmospheric background photo
     const bgPhoto = document.getElementById("bgPhoto");
@@ -689,8 +701,24 @@
     const finalItems = items.length > 0 ? items : DEFAULT_DATA.items;
     const decimals = detectDecimals(finalItems);
 
-    document.getElementById("titleEl").textContent = String(data.title || DEFAULT_DATA.title);
-    document.getElementById("subtitleEl").textContent = String(data.subtitle || "");
+    const titleEl = document.getElementById("titleEl");
+    const cleanTitle = sanitizeCleanTitle(data.title || (isStandaloneDemo ? DEFAULT_DATA.title : ""));
+    if (cleanTitle) {
+      titleEl.classList.remove("is-empty");
+      titleEl.textContent = cleanTitle;
+    } else {
+      titleEl.classList.add("is-empty");
+      titleEl.textContent = "";
+    }
+    const subEl = document.getElementById("subtitleEl");
+    const cleanSub = sanitizeCleanTitle(data.subtitle || "");
+    if (cleanSub) {
+      subEl.classList.remove("is-empty");
+      subEl.textContent = cleanSub;
+    } else {
+      subEl.classList.add("is-empty");
+      subEl.textContent = "";
+    }
     document.getElementById("eyebrowText").textContent =
       chartType === "counter" ? "ÖNE ÇIKAN VERİ" : chartType === "line" ? "TREND ANALİZİ" : "VERİ KARŞILAŞTIRMASI";
 
@@ -819,7 +847,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>

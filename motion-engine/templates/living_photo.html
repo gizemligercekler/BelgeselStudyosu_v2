@@ -94,23 +94,23 @@
     display: none;
   }
 
-  /* Unobtrusive lower-left or lower-right documentary badge & title */
+  /* Subtle, sleek lower-left or lower-right editorial title (optional, only for short custom titles) */
   .caption-card {
     position: absolute;
-    left: 72px;
-    bottom: 62px;
+    left: 68px;
+    bottom: 58px;
     z-index: 15;
-    max-width: 780px;
+    max-width: 680px;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    padding: 18px 26px 20px 26px;
-    border-radius: 8px;
-    background: linear-gradient(135deg, rgba(8, 12, 20, 0.68) 0%, rgba(12, 17, 28, 0.46) 100%);
-    border: 1px solid rgba(244, 198, 102, 0.26);
-    border-left: 4px solid #E5A938;
-    backdrop-filter: blur(10px);
-    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.48);
+    padding: 12px 22px 14px 20px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, rgba(8, 12, 20, 0.56) 0%, rgba(12, 17, 28, 0.34) 100%);
+    border: 1px solid rgba(244, 198, 102, 0.20);
+    border-left: 3px solid #E5A938;
+    backdrop-filter: blur(8px);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
     will-change: transform, opacity;
   }
   .stage.badge-right .caption-card {
@@ -392,16 +392,44 @@
     }
   }
 
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
+  const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
+
+  function sanitizeCleanTitle(raw, maxLen) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean || GENERIC_TITLE_RE.test(clean)) return "";
+    if (maxLen && clean.length > maxLen) return "";
+    return clean;
+  }
+
+  function sanitizeCleanSubtitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (/^(?:\.\.\.|…|[,;:\-–—])/.test(clean)) return "";
+    const firstAlpha = clean.match(/[A-Za-zÇĞİÖŞÜçğıöşü]/);
+    if (firstAlpha && firstAlpha[0] === firstAlpha[0].toLocaleLowerCase("tr-TR") && firstAlpha[0] !== firstAlpha[0].toLocaleUpperCase("tr-TR")) return "";
+    if (/(?:\.\.\.|…|[,;:\-–—(\[])$/.test(clean)) return "";
+    const hasTerminal = /[.!?]["”'’)\]]*$/.test(clean);
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length <= 3 && !hasTerminal) return "";
+    const lastWord = words[words.length - 1].replace(/^["“”'’(\[]+|["“”'’)\].!?,;:]+$/g, "").toLocaleLowerCase("tr-TR");
+    if (!hasTerminal && (TR_DANGLING_WORDS.has(lastWord) || TR_CONVERB_RE.test(lastWord))) return "";
+    return clean;
+  }
+
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     activeTone = String(data.lightingTone || "golden").trim().toLowerCase();
     activeWaterShimmer = Boolean(data.waterShimmer);
 
     const badgePos = String(data.badgePosition || "bottom_left").trim().toLowerCase();
-    const eraStr = String(data.era || data.year || data.eraLabel || "").trim();
-    const titleStr = String(data.title || data.headline || "").trim();
-    const subStr = String(data.subtitle || data.caption || data.subtext || "").trim();
-    const hideBadge = badgePos === "hidden" || badgePos === "none" || (!eraStr && !titleStr && !subStr);
+    // Photo-focused template: only show a sleek optional badge if a genuinely custom, short (<= 50 chars), non-generic title exists.
+    const titleStr = sanitizeCleanTitle(data.title || data.headline || "", 50);
+    const eraStr = titleStr ? sanitizeCleanTitle(data.era || data.year || data.eraLabel || "", 56) : "";
+    const subStr = data.showSubtitle === true ? sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "") : "";
+    const hideBadge = badgePos === "hidden" || badgePos === "none" || !titleStr;
     hasCaptionContent = !hideBadge;
 
     const stage = document.getElementById("stage");
@@ -537,7 +565,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>

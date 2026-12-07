@@ -229,7 +229,9 @@
     text-shadow: 0 4px 22px rgba(0, 0, 0, 0.85);
     padding-left: 4px;
   }
-  .scene-title.is-empty {
+  .scene-title.is-empty,
+  .era-pill.is-empty,
+  .top-badge-wrap.is-empty {
     display: none;
   }
 
@@ -446,44 +448,73 @@
     }
   }
 
-  function buildSmartCallouts(data) {
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
+  const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
+
+  function sanitizeCleanTitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
+  function sanitizeCleanSubtitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (/^(?:\.\.\.|…|[,;:\-–—])/.test(clean)) return "";
+    const firstAlpha = clean.match(/[A-Za-zÇĞİÖŞÜçğıöşü]/);
+    if (firstAlpha && firstAlpha[0] === firstAlpha[0].toLocaleLowerCase("tr-TR") && firstAlpha[0] !== firstAlpha[0].toLocaleUpperCase("tr-TR")) return "";
+    if (/(?:\.\.\.|…|[,;:\-–—(\[])$/.test(clean)) return "";
+    const hasTerminal = /[.!?]["”'’)\]]*$/.test(clean);
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length <= 3 && !hasTerminal) return "";
+    const lastWord = words[words.length - 1].replace(/^["“”'’(\[]+|["“”'’)\].!?,;:]+$/g, "").toLocaleLowerCase("tr-TR");
+    if (!hasTerminal && (TR_DANGLING_WORDS.has(lastWord) || TR_CONVERB_RE.test(lastWord))) return "";
+    return clean;
+  }
+
+  function buildSmartCallouts(data, isStandaloneDemo) {
     const raw = Array.isArray(data.callouts) ? data.callouts : [];
     const cleaned = raw
       .map((c, idx) => ({
         x: Math.max(12, Math.min(88, Number.isFinite(Number(c?.x)) ? Number(c.x) : 28 + idx * 22)),
         y: Math.max(18, Math.min(82, Number.isFinite(Number(c?.y)) ? Number(c.y) : 44 + (idx % 2) * 16)),
-        label: String(c?.label || c?.title || "").trim(),
-        detail: String(c?.detail || c?.text || "").trim()
+        label: sanitizeCleanTitle(c?.label || c?.title || ""),
+        detail: sanitizeCleanSubtitle(c?.detail || c?.text || "")
       }))
       .filter((c) => c.label)
       .slice(0, 3);
 
     if (cleaned.length > 0) return cleaned;
 
-    const title = String(data.title || data.headline || "").trim();
-    const subtitle = String(data.subtitle || data.caption || data.subtext || "").trim();
-    const era = String(data.badge || data.era || data.eraLabel || "").trim();
+    const title = sanitizeCleanTitle(data.title || data.headline || "");
+    const subtitle = sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "");
+    const era = sanitizeCleanTitle(data.badge || data.era || data.eraLabel || "");
     if (title || subtitle) {
-      return [
-        {
+      const fallback = [];
+      if (title) {
+        fallback.push({
           x: 34,
           y: 48,
-          label: title || "Odak Noktası",
-          detail: subtitle || (era ? `${era} dönemine ait tarihsel detay.` : "Sahnenin ana belgesel odağı.")
-        },
-        {
+          label: title,
+          detail: subtitle
+        });
+      }
+      if (era && era !== title) {
+        fallback.push({
           x: 68,
           y: 42,
-          label: era || "Dönem Bağlamı",
-          detail: "Tarihsel doku ve mimari katman analizi."
-        }
-      ];
+          label: era,
+          detail: ""
+        });
+      }
+      if (fallback.length > 0) return fallback;
     }
-    return DEFAULT_DATA.callouts;
+    return isStandaloneDemo ? DEFAULT_DATA.callouts : [];
   }
 
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     drawProceduralBackdrop();
 
     // Safe offline image binding (never broken icon)
@@ -512,11 +543,20 @@
       imgEl.removeAttribute("src");
     }
 
-    const badgeStr = String(data.badge || data.era || data.eraLabel || DEFAULT_DATA.badge).trim();
-    document.getElementById("badgeText").textContent = badgeStr || "TARİHSEL İNCELEME";
+    const badgeStr = sanitizeCleanTitle(data.badge || data.era || data.eraLabel || (isStandaloneDemo ? DEFAULT_DATA.badge : ""));
+    const titleStr = sanitizeCleanTitle(data.title || data.headline || "");
+    const badgeWrap = document.getElementById("topBadgeWrap");
+    const eraPill = badgeWrap.querySelector(".era-pill");
+    const badgeTextEl = document.getElementById("badgeText");
+    if (badgeStr) {
+      eraPill.classList.remove("is-empty");
+      badgeTextEl.textContent = badgeStr;
+    } else {
+      eraPill.classList.add("is-empty");
+      badgeTextEl.textContent = "";
+    }
 
     const titleEl = document.getElementById("sceneTitle");
-    const titleStr = String(data.title || data.headline || "").trim();
     if (titleStr) {
       titleEl.classList.remove("is-empty");
       titleEl.textContent = titleStr;
@@ -524,8 +564,13 @@
       titleEl.classList.add("is-empty");
       titleEl.textContent = "";
     }
+    if (!badgeStr && !titleStr) {
+      badgeWrap.classList.add("is-empty");
+    } else {
+      badgeWrap.classList.remove("is-empty");
+    }
 
-    const callouts = buildSmartCallouts(data);
+    const callouts = buildSmartCallouts(data, isStandaloneDemo);
     const svg = document.getElementById("calloutSvg");
     const cardsLayer = document.getElementById("cardsLayer");
     svg.innerHTML = "";
@@ -829,7 +874,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>

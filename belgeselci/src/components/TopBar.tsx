@@ -427,7 +427,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                         className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/12"
                       >
                         <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-                        <span>♻️ Plan &amp; Medyayı Sıfırla</span>
+                        <span>Plan &amp; Medyayı Sıfırla</span>
                       </button>
                       <button
                         type="button"
@@ -439,7 +439,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                         className="mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/12"
                       >
                         <RotateCcw className="h-3.5 w-3.5 shrink-0 text-rose-300" />
-                        <span>🗑️ Her Şeyi Temizle</span>
+                        <span>Her Şeyi Temizle</span>
                       </button>
                     </>
                   )}

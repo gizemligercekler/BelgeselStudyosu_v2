@@ -85,6 +85,297 @@ IMAGE_FIELD_KEYS = (
     "rightImagePath",
 )
 
+GENERIC_SCENE_TITLE_RE = re.compile(
+    r"^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$",
+    flags=re.IGNORECASE,
+)
+
+SENTENCE_ABBREV_RE = re.compile(
+    r"(?:M\.?\s*[ÖO]|M\.?\s*S|Dr|Prof|Hz|yy|vb|vd|vs|bkz|sf|st|No)\.$",
+    flags=re.IGNORECASE,
+)
+
+TR_DANGLING_END_WORDS = {
+    "ve", "veya", "ama", "fakat", "ancak", "lakin", "ile", "için", "icin",
+    "gibi", "kadar", "göre", "gore", "karşı", "karsi", "üzere", "uzere",
+    "ki", "da", "de", "hem", "ya", "ne", "çünkü", "cunku", "eğer", "eger",
+    "oysa", "halbuki", "olan", "olarak", "bu", "şu", "su", "o", "bir",
+    "her", "tüm", "tum", "bütün", "butun", "sonra", "önce", "once",
+    "daha", "çok", "cok", "en", "bile", "artık", "artik", "hatta",
+    "sadece", "yalnızca", "yalnizca", "ise", "diye", "rağmen", "ragmen",
+}
+
+TR_CONVERB_END_RE = re.compile(r"[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$", flags=re.IGNORECASE)
+
+FORBIDDEN_CUSTOM_HTML_TEXT_RE = re.compile(
+    r"(?:SAHNE\s+ZAMANI|SAHNE\s+AKI[ŞS]I|BELGESEL\s+ANLATIMI|\b\d+(?:[.,]\d+)?\s*(?:s|sn)\s*/\s*\d+(?:[.,]\d+)?\s*(?:s|sn)\b|\b\d{1,2}:\d{2}(?:\.\d+)?\s*/\s*\d{1,2}:\d{2}(?:\.\d+)?\b)",
+    flags=re.IGNORECASE,
+)
+
+CUSTOM_HTML_RUNTIME_SANITIZER = """<style data-motion-sanitizer="1">
+[data-sanitized-forbidden="1"] { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }
+</style>
+<script data-motion-sanitizer="1">
+(function () {
+  if (window.__MOTION_SANITIZER_INSTALLED__) return;
+  window.__MOTION_SANITIZER_INSTALLED__ = true;
+  var LABEL_RE = /(?:SAHNE\\s+ZAMANI|SAHNE\\s+AKI[ŞS]I|BELGESEL\\s+ANLATIMI)/i;
+  var TIMER_RE = /(?:\\b\\d+(?:[.,]\\d+)?\\s*(?:s|sn)\\s*\\/\\s*\\d+(?:[.,]\\d+)?\\s*(?:s|sn)\\b|\\b\\d{1,2}:\\d{2}(?:\\.\\d+)?\\s*\\/\\s*\\d{1,2}:\\d{2}(?:\\.\\d+)?\\b)/i;
+  var SKIP_TAGS = { HTML: 1, BODY: 1, HEAD: 1, SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, TITLE: 1, SVG: 1, CANVAS: 1, IMG: 1 };
+
+  function containsMajorMedia(el) {
+    if (!el || !el.querySelector) return false;
+    if (el.id === 'stage' || (el.classList && el.classList.contains('stage'))) return true;
+    var media = el.querySelector('canvas, img');
+    if (media) return true;
+    var svgs = el.querySelectorAll('svg');
+    for (var i = 0; i < svgs.length; i++) {
+      var r = svgs[i].getBoundingClientRect ? svgs[i].getBoundingClientRect() : null;
+      if (!r || r.width >= 320 || r.height >= 240) return true;
+    }
+    return false;
+  }
+
+  function hideNode(el) {
+    if (!el || SKIP_TAGS[el.tagName] || containsMajorMedia(el)) return;
+    el.setAttribute('data-sanitized-forbidden', '1');
+    el.style.setProperty('display', 'none', 'important');
+    el.style.setProperty('visibility', 'hidden', 'important');
+  }
+
+  function sweepForbiddenDom() {
+    if (!document || !document.body) return;
+    var nodes = document.body.querySelectorAll('div, aside, section, footer, header, p, span, small, h1, h2, h3, h4, label');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!el || SKIP_TAGS[el.tagName] || el.getAttribute('data-sanitized-forbidden') === '1') continue;
+      if (containsMajorMedia(el)) continue;
+      var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!txt || txt.length > 900) continue;
+      var hasLabel = LABEL_RE.test(txt);
+      var hasTimer = TIMER_RE.test(txt);
+      if (!hasLabel && !hasTimer) continue;
+      // Prefer hiding the tightest self-contained HUD/card container that holds the forbidden text
+      var target = el;
+      var parent = el.parentElement;
+      if (
+        parent &&
+        !SKIP_TAGS[parent.tagName] &&
+        !containsMajorMedia(parent) &&
+        parent !== document.body &&
+        (parent.textContent || '').replace(/\\s+/g, ' ').trim().length <= 650 &&
+        parent.children.length <= 6
+      ) {
+        var pRect = parent.getBoundingClientRect ? parent.getBoundingClientRect() : null;
+        if (!pRect || (pRect.width < 1700 && pRect.height < 420)) {
+          target = parent;
+        }
+      }
+      hideNode(target);
+    }
+  }
+
+  function wrapSetTime() {
+    if (typeof window.setTime === 'function' && !window.setTime.__motionSanitizedWrapped) {
+      var origSetTime = window.setTime;
+      var wrapped = function (t, d) {
+        var res = origSetTime.apply(this, arguments);
+        try { sweepForbiddenDom(); } catch (_) {}
+        return res;
+      };
+      wrapped.__motionSanitizedWrapped = true;
+      window.setTime = wrapped;
+    }
+  }
+
+  wrapSetTime();
+  try { sweepForbiddenDom(); } catch (_) {}
+  window.addEventListener('DOMContentLoaded', function () { wrapSetTime(); sweepForbiddenDom(); });
+  window.addEventListener('load', function () { wrapSetTime(); sweepForbiddenDom(); });
+  window.__sweepForbiddenMotionDom = sweepForbiddenDom;
+})();
+</script>"""
+
+
+def is_generic_scene_title(text: Any) -> bool:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return True
+    return bool(GENERIC_SCENE_TITLE_RE.match(clean))
+
+
+def sanitize_motion_title(text: Any, max_chars: int = 72) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean or is_generic_scene_title(clean):
+        return ""
+    if max_chars > 0 and len(clean) > max_chars:
+        cut = clean[:max_chars]
+        if len(clean) > max_chars and not re.match(r"[\s.,!?;:\)\]]", clean[max_chars]):
+            sp = cut.rfind(" ")
+            if sp > 0:
+                cut = cut[:sp]
+        clean = re.sub(r"[,;:\-–—(\[\s]+$", "", cut).strip()
+    return "" if is_generic_scene_title(clean) else clean
+
+
+def is_broken_sentence_fragment(text: Any) -> bool:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return True
+    if clean.startswith(("...", "…", ",", ";", ":", "-", "–", "—")):
+        return True
+    first_alpha = re.search(r"[A-Za-zÇĞİÖŞÜçğıöşü]", clean)
+    if first_alpha and first_alpha.group(0).islower():
+        return True
+    if re.search(r"(?:\.\.\.|…|[,;:\-–—(\[])$", clean):
+        return True
+    has_terminal_punct = bool(re.search(r"[.!?][\"”'’)\]]*$", clean))
+    words = [w for w in re.split(r"\s+", clean) if w]
+    if len(words) <= 3 and not has_terminal_punct:
+        return True
+    last_word = re.sub(r"^[\"“”'’(\[]+|[\"“”'’)\].!?,;:]+$", "", words[-1]).lower()
+    if not has_terminal_punct:
+        if last_word in TR_DANGLING_END_WORDS:
+            return True
+        if TR_CONVERB_END_RE.match(last_word):
+            return True
+    return False
+
+
+def sanitize_motion_subtitle(text: Any, max_chars: int = 160) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return ""
+    limit = max(24, int(max_chars or 160))
+    candidate = clean
+    if len(clean) > limit:
+        window_slice = clean[:limit]
+        found_sentence = ""
+        for i in range(len(window_slice) - 1, 15, -1):
+            ch = window_slice[i]
+            if ch not in ".!?":
+                continue
+            next_orig = clean[i + 1] if i + 1 < len(clean) else ""
+            if next_orig and not re.match(r"[\s\"”'’)\]]", next_orig):
+                continue
+            sub = window_slice[: i + 1].strip()
+            if ch == "." and SENTENCE_ABBREV_RE.search(sub):
+                continue
+            found_sentence = sub
+            break
+        if not found_sentence:
+            return ""
+        candidate = found_sentence
+    if is_broken_sentence_fragment(candidate):
+        return ""
+    return candidate
+
+
+def sanitize_custom_html_document(raw_html: str) -> str:
+    """
+    Deterministic post-sanitize safety net for custom_html scenes:
+    1) Hides static leaf/card containers explicitly labeled SAHNE ZAMANI / SAHNE AKIŞI /
+       BELGESEL ANLATIMI or containing debug duration ratios like '10.4s / 15.9s'.
+    2) Injects an idempotent runtime DOM guard so dynamic setTime() debug timers/cards
+       are also hidden on every frame.
+    """
+    if not raw_html or not isinstance(raw_html, str):
+        return raw_html
+
+    def _hide_forbidden_tag(match: re.Match[str]) -> str:
+        open_tag = match.group(1)
+        inner = match.group(2)
+        close_tag = match.group(3)
+        # Never hide major layout/media wrappers
+        if re.search(r"<(?:canvas|img|svg|main|article|body)\b", inner, flags=re.IGNORECASE):
+            return match.group(0)
+        if re.search(r"\b(?:id|class)\s*=\s*[\"'][^\"']*\bstage\b", open_tag, flags=re.IGNORECASE):
+            return match.group(0)
+        plain_text = re.sub(r"<[^>]+>", " ", inner)
+        plain_text = re.sub(r"\s+", " ", plain_text).strip()
+        if not plain_text or len(plain_text) > 700:
+            return match.group(0)
+        if not FORBIDDEN_CUSTOM_HTML_TEXT_RE.search(plain_text):
+            return match.group(0)
+        if 'data-sanitized-forbidden="1"' in open_tag:
+            return match.group(0)
+        injected_open = open_tag[:-1] + ' data-sanitized-forbidden="1" style="display:none !important;visibility:hidden !important;">'
+        return injected_open + inner + close_tag
+
+    # Hide simple non-nested / shallow containers carrying forbidden labels or timers
+    tag_re = re.compile(
+        r"(<(?:div|aside|section|footer|header|p|span|small)\b[^>]*>)((?:(?!<(?:div|aside|section|footer|header)\b)[\s\S])*?)(</(?:div|aside|section|footer|header|p|span|small)>)",
+        flags=re.IGNORECASE,
+    )
+    sanitized = tag_re.sub(_hide_forbidden_tag, raw_html)
+
+    if 'data-motion-sanitizer="1"' not in sanitized:
+        body_close = re.search(r"</body\s*>", sanitized, flags=re.IGNORECASE)
+        if body_close:
+            sanitized = (
+                sanitized[: body_close.start()]
+                + "\n"
+                + CUSTOM_HTML_RUNTIME_SANITIZER
+                + "\n"
+                + sanitized[body_close.start() :]
+            )
+        else:
+            sanitized = sanitized + "\n" + CUSTOM_HTML_RUNTIME_SANITIZER
+    return sanitized
+
+
+def sanitize_motion_payload_text(
+    payload: dict[str, Any],
+    template_name: str | None = None,
+) -> dict[str, Any]:
+    """Cleans generic titles and broken subtitle fragments before injecting into templates."""
+    tpl = str(template_name or "").strip().lower()
+    if tpl.endswith(".html"):
+        tpl = tpl[:-5]
+
+    if "title" in payload:
+        payload["title"] = sanitize_motion_title(payload.get("title"), 50 if tpl == "living_photo" else 72)
+    if "headline" in payload:
+        payload["headline"] = sanitize_motion_title(payload.get("headline"), 72)
+    if "sourceLabel" in payload:
+        payload["sourceLabel"] = sanitize_motion_title(payload.get("sourceLabel"), 64)
+
+    for sub_key in ("subtitle", "caption", "subtext", "verdict"):
+        if sub_key in payload:
+            payload[sub_key] = sanitize_motion_subtitle(payload.get(sub_key), 180)
+
+    if tpl == "living_photo":
+        # Photo-first policy: only show an optional sleek title if genuinely custom & <= 50 chars;
+        # never show broken or narrative subtitle cards on living_photo.
+        raw_title = sanitize_motion_title(payload.get("title") or payload.get("headline"), 50)
+        if len(raw_title) > 50 or not raw_title:
+            payload["title"] = ""
+            payload["headline"] = ""
+            payload["badgePosition"] = "hidden"
+        else:
+            payload["title"] = raw_title
+        if not payload.get("showSubtitle"):
+            payload["subtitle"] = ""
+            payload["caption"] = ""
+            payload["subtext"] = ""
+
+    if isinstance(payload.get("callouts"), list):
+        clean_callouts = []
+        for item in payload["callouts"]:
+            if not isinstance(item, dict):
+                continue
+            c = dict(item)
+            lbl = sanitize_motion_title(c.get("label") or c.get("title"), 54)
+            if not lbl:
+                continue
+            c["label"] = lbl
+            if "detail" in c:
+                c["detail"] = sanitize_motion_subtitle(c.get("detail"), 120)
+            clean_callouts.append(c)
+        payload["callouts"] = clean_callouts
+
+    return payload
+
 
 def safe_log(prefix: str, msg: str) -> None:
     text = f"[{prefix}] {msg}"
@@ -196,8 +487,9 @@ def prepare_motion_payload(
     raw_data: dict[str, Any] | None,
     search_dirs: list[Path],
     extra_spec: dict[str, Any] | None = None,
+    template_name: str | None = None,
 ) -> dict[str, Any]:
-    """Deep-copies payload and embeds all supported local image paths as offline base64 data URIs."""
+    """Deep-copies payload, embeds local image paths as base64 data URIs, and sanitizes text fields."""
     payload: dict[str, Any] = copy.deepcopy(raw_data) if isinstance(raw_data, dict) else {}
 
     # Also inherit optional image fields if placed directly on motionSpec
@@ -230,7 +522,7 @@ def prepare_motion_payload(
 
     payload["leftImageDataUri"] = embedded.get("leftImagePath", "")
     payload["rightImageDataUri"] = embedded.get("rightImagePath", "")
-    return payload
+    return sanitize_motion_payload_text(payload, template_name=template_name)
 
 
 def launch_browser(playwright_instance: Any) -> Any:
@@ -512,9 +804,11 @@ def _render_html_to_mp4_core(
         needs_inline_actors = is_custom_html or html_path.name.lower() == "living_photo.html"
         if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")
-            if is_custom_html and "{{SCENE_IMAGE}}" in raw_html:
-                scene_img_uri = str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "")
-                raw_html = raw_html.replace("{{SCENE_IMAGE}}", scene_img_uri)
+            if is_custom_html:
+                if "{{SCENE_IMAGE}}" in raw_html:
+                    scene_img_uri = str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "")
+                    raw_html = raw_html.replace("{{SCENE_IMAGE}}", scene_img_uri)
+                raw_html = sanitize_custom_html_document(raw_html)
             injected_html = inject_cinema_actors_inline(raw_html)
             page.set_content(injected_html, wait_until="load", timeout=30_000)
             loaded_via_content = True
@@ -658,7 +952,12 @@ def render_html_to_mp4(
         if fallback_dir not in dirs:
             dirs.append(fallback_dir)
 
-    payload = prepare_motion_payload(data, dirs, extra_spec=extra_spec)
+    payload = prepare_motion_payload(
+        data,
+        dirs,
+        extra_spec=extra_spec,
+        template_name=None if is_custom_html else html_path.stem,
+    )
 
     if not is_custom_html:
         return _render_html_to_mp4_core(

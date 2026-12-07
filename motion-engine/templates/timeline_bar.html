@@ -101,6 +101,10 @@
     line-height: 1.12;
   }
 
+  .title.is-empty {
+    display: none;
+  }
+
   .span-badge {
     font-family: Consolas, "Courier New", monospace;
     font-size: 18px;
@@ -342,8 +346,15 @@
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   }
 
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  function sanitizeCleanTitle(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
   function initMotion(rawData) {
-    const data = Object.assign({}, DEFAULT_DATA, rawData || {});
+    const isStandaloneDemo = rawData == null;
+    const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
 
     // v3: Optional blurred atmospheric background photo
     const bgPhoto = document.getElementById("bgPhoto");
@@ -362,13 +373,21 @@
     const events = rawEvents
       .map(ev => ({
         year: String(ev?.year || "").trim() || "Dönem",
-        label: String(ev?.label || "").trim() || "Tarihsel Olay",
+        label: sanitizeCleanTitle(ev?.label || "") || "Tarihsel Olay",
         highlight: Boolean(ev?.highlight)
       }))
       .slice(0, 7);
     const list = events.length > 0 ? events : DEFAULT_DATA.events;
 
-    document.getElementById("titleEl").textContent = String(data.title || DEFAULT_DATA.title);
+    const titleEl = document.getElementById("titleEl");
+    const cleanTitle = sanitizeCleanTitle(data.title || (isStandaloneDemo ? DEFAULT_DATA.title : ""));
+    if (cleanTitle) {
+      titleEl.classList.remove("is-empty");
+      titleEl.textContent = cleanTitle;
+    } else {
+      titleEl.classList.add("is-empty");
+      titleEl.textContent = "";
+    }
     const badge = document.getElementById("spanBadge");
     spanRangeLabel = list.length >= 2
       ? `${list[0].year}  →  ${list[list.length - 1].year}`
@@ -516,7 +535,7 @@
   window.initMotion = initMotion;
   window.setTime = setTime;
 
-  initMotion(window.__MOTION_DATA__ || DEFAULT_DATA);
+  initMotion(window.__MOTION_DATA__ !== undefined ? window.__MOTION_DATA__ : null);
 })();
 </script>
 </body>
