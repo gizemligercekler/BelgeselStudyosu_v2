@@ -78,6 +78,7 @@ import {
   DialogueSubtitleProgress,
   extractChapterTitlesWithHydrogen,
   extractDialogueSubtitlesWithHydrogen,
+  findCriticalAutoRepairRanges,
   findProblematicSceneRanges,
   generateScenePlanWithHydrogen,
   ProblematicSceneRange,
@@ -606,8 +607,40 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           `${scenes.length} sahne üretildi (${modelUsed}).`
         );
       }
-      // Automatically run 0-AI Sync & Drift Audit right after scene plan completes
-      void handleRunSyncAudit('offline', scenes);
+      // Automatically run 0-AI Sync & Drift Audit right after scene plan completes,
+      // and if genuine critical sync drift / time overlap / giant scene (excluding clone-only blocks)
+      // is detected, automatically repair those ranges in at most 1 round without forcing a manual click.
+      void (async () => {
+        const auditReport = await handleRunSyncAudit('offline', scenes);
+        if (!auditReport) return;
+        const criticalRanges = findCriticalAutoRepairRanges(
+          scenes,
+          auditReport,
+          segments,
+          maxSceneSec
+        );
+        if (criticalRanges.length === 0) return;
+        const rangeLabels = criticalRanges
+          .map((r) =>
+            r.firstOrderNumber === r.lastOrderNumber
+              ? `#${r.firstOrderNumber}`
+              : `#${r.firstOrderNumber}–#${r.lastOrderNumber}`
+          )
+          .join(', ');
+        logAction(
+          'SahnePlanı',
+          `Plan sonrası kritik senkron/zaman/dev sahne tespit edildi (${rangeLabels}); otomatik 1 tur onarım başlatılıyor`,
+          {
+            rangeCount: criticalRanges.length,
+            ranges: rangeLabels,
+            reasons: Array.from(new Set(criticalRanges.flatMap((r) => r.reasons))).join(', '),
+          }
+        );
+        await runRegenerateSceneRangesList(criticalRanges, {
+          baseScenes: scenes,
+          autoRepairRound: true,
+        });
+      })();
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
         setPlanError('Sahne planı oluşturma işlemi iptal edildi.');
@@ -923,10 +956,10 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     mode: 'offline' | 'ai' = 'offline',
     overrideScenes?: GeneratedScenePlanItem[],
     preserveSnapNotice = false
-  ) => {
+  ): Promise<SyncAuditResponse | null> => {
     const activeScenes = overrideScenes ?? scenePlan;
     if (segments.length === 0 || (activeScenes.length === 0 && chapterEntries.length === 0) || isAuditingSync) {
-      return;
+      return null;
     }
 
     syncAuditAbortRef.current?.abort();
@@ -958,15 +991,17 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         { signal: controller.signal }
       );
 
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return null;
       setSyncAuditReport(report);
+      return report;
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') return;
+      if ((err as { name?: string })?.name === 'AbortError') return null;
       setSyncAuditError(
         err instanceof Error
           ? err.message
           : 'Kayma ve senkron kontrolü sırasında beklenmeyen bir hata oluştu.'
       );
+      return null;
     } finally {
       setIsAuditingSync(false);
       syncAuditAbortRef.current = null;
@@ -984,12 +1019,20 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     [scenePlan, syncAuditReport, segments, maxSceneSec]
   );
 
-  const runRegenerateSceneRangesList = async (rangesInput: ProblematicSceneRange[]) => {
+  const runRegenerateSceneRangesList = async (
+    rangesInput: ProblematicSceneRange[],
+    options?: {
+      baseScenes?: GeneratedScenePlanItem[];
+      autoRepairRound?: boolean;
+    }
+  ) => {
+    const sourceScenes = options?.baseScenes ?? scenePlan;
+    const isAutoRepair = options?.autoRepairRound === true;
     if (
       isRegeneratingRanges ||
-      isAuditingSync ||
+      (!isAutoRepair && isAuditingSync) ||
       segments.length === 0 ||
-      scenePlan.length === 0 ||
+      sourceScenes.length === 0 ||
       rangesInput.length === 0
     ) {
       return;
@@ -1004,7 +1047,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setSyncAuditSnapNotice(null);
 
     try {
-      let workingPlan = [...scenePlan];
+      let workingPlan = [...sourceScenes];
       const rangesToFix = [...rangesInput].sort((a, b) => a.startSceneIdx - b.startSceneIdx);
       const fixedLabels: string[] = [];
       const docContext = segments
@@ -1020,10 +1063,11 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           range.firstOrderNumber === range.lastOrderNumber
             ? `#${range.firstOrderNumber}`
             : `#${range.firstOrderNumber}–#${range.lastOrderNumber}`;
+        const prefixLabel = isAutoRepair ? 'Otomatik kritik onarım (1/1 tur)' : 'Yeniden planlanıyor';
         setRegenRangesProgress(
           rangesToFix.length === 1
-            ? `Yeniden planlanıyor: ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
-            : `Yeniden planlanıyor (${step + 1}/${rangesToFix.length}): ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
+            ? `${prefixLabel}: ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
+            : `${prefixLabel} (${step + 1}/${rangesToFix.length}): ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
         );
 
         let prevStaticStreak = 0;
@@ -1075,13 +1119,26 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       if (controller.signal.aborted) return;
 
       setScenePlan(workingPlan);
-      setSyncAuditSnapNotice(
-        `${fixedLabels.join(', ')} sıfır-kayma ile güncellendi (toplam ${workingPlan.length} sahne; sağlam sahnelere ve Bölüm Başlıklarına dokunulmadı). 0-AI senkron kontrolü yenilendi.`
-      );
-      notifySuccess(
-        'Sahne aralığı yenilendi',
-        `${fixedLabels.join(', ')} güncellendi (toplam ${workingPlan.length} sahne).`
-      );
+      const noticeText = isAutoRepair
+        ? `Otomatik kritik onarım (1/1 tur) tamamlandı: ${fixedLabels.join(', ')} yenilendi (toplam ${workingPlan.length} sahne; sağlam sahnelere ve Bölüm Başlıklarına dokunulmadı). 0-AI senkron kontrolü güncellendi.`
+        : `${fixedLabels.join(', ')} sıfır-kayma ile güncellendi (toplam ${workingPlan.length} sahne; sağlam sahnelere ve Bölüm Başlıklarına dokunulmadı). 0-AI senkron kontrolü yenilendi.`;
+      setSyncAuditSnapNotice(noticeText);
+      if (isAutoRepair) {
+        logAction(
+          'SahnePlanı',
+          `Otomatik kritik onarım (1/1 tur) tamamlandı: ${fixedLabels.join(', ')} (toplam ${workingPlan.length} sahne)`,
+          { sceneCount: workingPlan.length, repairedRanges: fixedLabels.length }
+        );
+        notifySuccess(
+          'Otomatik kritik onarım tamamlandı',
+          `${fixedLabels.join(', ')} yenilendi (toplam ${workingPlan.length} sahne).`
+        );
+      } else {
+        notifySuccess(
+          'Sahne aralığı yenilendi',
+          `${fixedLabels.join(', ')} güncellendi (toplam ${workingPlan.length} sahne).`
+        );
+      }
       setIsRegeneratingRanges(false);
       setRegenRangesProgress(null);
       regenRangesAbortRef.current = null;
@@ -1094,7 +1151,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           ? err.message
           : 'Seçili sahne aralığı yeniden planlanırken hata oluştu.';
       setSyncAuditError(msg);
-      notifyError('Aralık yenileme hatası', msg);
+      notifyError(isAutoRepair ? 'Otomatik kritik onarım hatası' : 'Aralık yenileme hatası', msg);
     } finally {
       setIsRegeneratingRanges(false);
       setRegenRangesProgress(null);

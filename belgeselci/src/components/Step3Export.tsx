@@ -2267,7 +2267,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   : '0-AI ağırlıklı kelime-zaman dağıtıcısı aktif'}
               </span>
               <span className="text-[10px] text-[#CBD5E1]">
-                Alt-orta hizalama (chapters.ass ile çakışmasız)
+                Modern kutulu (word-pill) 58px stil · Belge sahnelerinde otomatik gizlenir
               </span>
             </div>
           )}

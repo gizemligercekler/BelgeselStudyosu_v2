@@ -46,6 +46,7 @@ import {
   SyncedTimelineSceneInfo,
 } from '../services/editorApi';
 import {
+  cleanAutopilotStatusLine,
   computeStepPercent,
   computeWeightedOverallProgress,
   estimateRemainingSecondsFromEma,
@@ -56,6 +57,11 @@ import {
   formatTurkishDuration,
   updateEmaMs,
 } from '../utils/autopilotProgress';
+import {
+  DEFAULT_MOTION_RENDER_CONCURRENCY,
+  formatParallelRenderCounter,
+  runParallelWorkerPool,
+} from '../utils/parallelPool';
 import {
   AutopilotPlan,
   AutopilotTask,
@@ -298,6 +304,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   activeSlugRef.current = projectSlug;
   const stopRequestedRef = useRef<boolean>(false);
   const isAiBotRunningRef = useRef<boolean>(false);
+  const isParallelMotionRunningRef = useRef<boolean>(false);
   const activeStepAbortRef = useRef<AbortController | null>(null);
   const stopAbortTimerRef = useRef<number | null>(null);
   const runIdRef = useRef<number>(0);
@@ -742,7 +749,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             : task.id === 'generate_missing_ai_images'
               ? formatPerSceneProgressCounter(0, task.count, 'görsel')
               : task.id === 'render_missing_animations'
-                ? formatPerSceneProgressCounter(0, task.count, 'animasyon')
+                ? formatParallelRenderCounter(0, task.count, DEFAULT_MOTION_RENDER_CONCURRENCY)
                 : `0 / ${Math.max(1, task.count)} · %0`;
 
         updateStepState(
@@ -988,10 +995,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     const produced =
                       (job.generatedImagesCount || 0) + (job.generatedVideosCount || 0);
 
-                    const liveLine =
+                    const rawLiveLine =
                       job.activeSceneLine ||
                       job.currentStage ||
                       `AIStudioBot çalışıyor (${produced} görsel üretildi)...`;
+                    const liveLine = cleanAutopilotStatusLine(rawLiveLine);
 
                     if (produced > lastSyncedProduced) {
                       const nowTs = Date.now();
@@ -1101,7 +1109,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             }
           }
 
-          // STEP 5: Render missing motion_graphic animations locally
+          // STEP 5: Render missing motion_graphic animations locally with 3x parallel worker pool
           else if (task.id === 'render_missing_animations') {
             await persistTimelineSnapshot(slug, latestScenesRef.current, 'Animasyon Render Öncesi');
 
@@ -1135,135 +1143,163 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               updateStepState(task.id, 'done', 'Tüm animasyonlar zaten render edilmiş.');
               completedStepsCount += 1;
             } else {
+              const totalAnimations = pendingMotions.length;
+              const poolConcurrency = Math.min(DEFAULT_MOTION_RENDER_CONCURRENCY, totalAnimations);
               let renderedCount = 0;
               const failedLabels: string[] = [];
-              let animEmaMs: number | null = null;
-              const totalAnimations = pendingMotions.length;
 
-              for (let i = 0; i < totalAnimations; i++) {
-                if (runIdRef.current !== myRunId) return;
-                if (stopRequestedRef.current) break;
+              const poolAbortCtrl = new AbortController();
+              activeStepAbortRef.current = poolAbortCtrl;
+              isParallelMotionRunningRef.current = true;
 
-                const scene = pendingMotions[i];
-                const label = `#${scene.orderNumber} ${scene.cleanTitle || 'Animasyon'}`;
-                const missingBackdrop = motionSceneNeedsAiBackdrop({
-                  mediaType: 'motion_graphic',
-                  motionSpec: scene.motionSpec,
-                });
-                const prePct = computeStepPercent(i, totalAnimations);
-                const preEta = estimateRemainingSecondsFromEma(animEmaMs, totalAnimations - i);
-                updateStepState(
-                  task.id,
-                  'running',
-                  `Render ediliyor (${i + 1}/${totalAnimations}): ${label}${missingBackdrop ? ' (arka plan yedekli)' : ''}...`,
-                  {
-                    completed: i,
-                    total: totalAnimations,
-                    percent: prePct,
-                    progressFraction: totalAnimations > 0 ? i / totalAnimations : 0,
-                    counterLabel: formatPerSceneProgressCounter(i, totalAnimations, 'animasyon'),
-                    currentItem: label,
-                    etaSeconds: preEta,
-                    startedAt: stepStartedAt,
-                  }
-                );
-
-                const sceneRenderStartMs = Date.now();
-                const renderAbortCtrl = new AbortController();
-                activeStepAbortRef.current = renderAbortCtrl;
-                try {
-                  const res = await renderProjectMotionGraphics(
-                    slug,
-                    {
-                      sceneId: scene.id,
-                      force: false,
-                    },
-                    effectiveSettings,
-                    {
-                      signal: renderAbortCtrl.signal,
-                      allowFlashFallback: allowFlashForThisTask,
-                    }
-                  );
-                  if (runIdRef.current !== myRunId) return;
-
-                  const match =
-                    res.renderedScenes.find(
-                      (r) => r.id === scene.id || r.orderNumber === scene.orderNumber
-                    ) || res.renderedScenes[0];
-
-                  if (!match) {
-                    throw new Error('Render çıktı dosyası eşleştirilemedi.');
-                  }
-
-                  const nextScenes = latestScenesRef.current.map((sc) => {
-                    if (sc.id !== scene.id && sc.orderNumber !== scene.orderNumber) return sc;
-                    return {
-                      ...sc,
-                      filename: match.renderedPath,
-                      videoClips: match.videoClips,
-                      motionSpec: {
-                        template: sc.motionSpec?.template || match.template,
-                        ...(sc.motionSpec?.customHtmlPath
-                          ? { customHtmlPath: sc.motionSpec.customHtmlPath }
-                          : {}),
-                        ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
-                        renderedPath: match.renderedPath,
-                      },
-                      status: match.status,
-                    };
-                  });
-                  commitScenes(nextScenes);
-                  renderedCount += 1;
-                } catch (sceneErr) {
-                  if (
-                    (sceneErr as { name?: string })?.name === 'AbortError' ||
-                    stopRequestedRef.current
-                  ) {
-                    stopRequestedRef.current = true;
-                    break;
-                  }
-                  if (isFlashApprovalRequiredClientError(sceneErr)) {
-                    throw sceneErr;
-                  }
-                  failedLabels.push(label);
-                  logError(
-                    'Otopilot',
-                    `Animasyon render hatası (${label})`,
-                    sceneErr,
-                    { projectSlug: slug, sceneNumber: scene.orderNumber }
-                  );
-                } finally {
-                  if (activeStepAbortRef.current === renderAbortCtrl) {
-                    activeStepAbortRef.current = null;
-                  }
-                  const elapsedSceneMs = Math.max(300, Date.now() - sceneRenderStartMs);
-                  animEmaMs = updateEmaMs(animEmaMs, elapsedSceneMs);
-                  const doneNow = i + 1;
-                  const postPct = computeStepPercent(doneNow, totalAnimations);
-                  const postEta = estimateRemainingSecondsFromEma(
-                    animEmaMs,
-                    Math.max(0, totalAnimations - doneNow)
-                  );
-                  updateStepProgress(task.id, (prev) => ({
-                    completed: doneNow,
-                    total: totalAnimations,
-                    percent: postPct,
-                    progressFraction: totalAnimations > 0 ? doneNow / totalAnimations : 1,
-                    counterLabel: formatPerSceneProgressCounter(
-                      doneNow,
-                      totalAnimations,
-                      'animasyon'
-                    ),
-                    currentItem: label,
-                    etaSeconds: postEta,
-                    startedAt: prev?.startedAt ?? stepStartedAt,
-                  }));
+              updateStepState(
+                task.id,
+                'running',
+                `3 paralel worker başlatılıyor (${totalAnimations} animasyon)...`,
+                {
+                  completed: 0,
+                  total: totalAnimations,
+                  percent: 0,
+                  progressFraction: 0,
+                  counterLabel: formatParallelRenderCounter(0, totalAnimations, poolConcurrency),
+                  etaSeconds: null,
+                  startedAt: stepStartedAt,
                 }
+              );
+
+              let poolResult: Awaited<
+                ReturnType<typeof runParallelWorkerPool<TimelineScene, { label: string }>>
+              >;
+              try {
+                poolResult = await runParallelWorkerPool({
+                  items: pendingMotions,
+                  concurrency: poolConcurrency,
+                  checkpointInterval: 5,
+                  abortSignal: poolAbortCtrl.signal,
+                  shouldStop: () => stopRequestedRef.current || runIdRef.current !== myRunId,
+                  isFatalError: (err) => isFlashApprovalRequiredClientError(err),
+                  getLabel: (scene) => {
+                    const missingBackdrop = motionSceneNeedsAiBackdrop({
+                      mediaType: 'motion_graphic',
+                      motionSpec: scene.motionSpec,
+                    });
+                    return `#${scene.orderNumber} ${scene.cleanTitle || 'Animasyon'}${
+                      missingBackdrop ? ' (yedek)' : ''
+                    }`;
+                  },
+                  worker: async (scene, _idx, workerSignal) => {
+                    const label = `#${scene.orderNumber} ${scene.cleanTitle || 'Animasyon'}`;
+                    const res = await renderProjectMotionGraphics(
+                      slug,
+                      {
+                        sceneId: scene.id,
+                        force: false,
+                      },
+                      effectiveSettings,
+                      {
+                        signal: workerSignal,
+                        allowFlashFallback: allowFlashForThisTask,
+                      }
+                    );
+                    if (runIdRef.current !== myRunId) {
+                      return { label };
+                    }
+                    const match =
+                      res.renderedScenes.find(
+                        (r) => r.id === scene.id || r.orderNumber === scene.orderNumber
+                      ) || res.renderedScenes[0];
+
+                    if (!match) {
+                      throw new Error('Render çıktı dosyası eşleştirilemedi.');
+                    }
+
+                    const nextScenes = latestScenesRef.current.map((sc) => {
+                      if (sc.id !== scene.id && sc.orderNumber !== scene.orderNumber) return sc;
+                      return {
+                        ...sc,
+                        filename: match.renderedPath,
+                        videoClips: match.videoClips,
+                        motionSpec: {
+                          template: sc.motionSpec?.template || match.template,
+                          ...(sc.motionSpec?.customHtmlPath
+                            ? { customHtmlPath: sc.motionSpec.customHtmlPath }
+                            : {}),
+                          ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
+                          renderedPath: match.renderedPath,
+                        },
+                        status: match.status,
+                      };
+                    });
+                    commitScenes(nextScenes);
+                    return { label };
+                  },
+                  onItemComplete: (outcome) => {
+                    const label = `#${outcome.item.orderNumber} ${outcome.item.cleanTitle || 'Animasyon'}`;
+                    if (outcome.status === 'fulfilled') {
+                      renderedCount += 1;
+                    } else if (outcome.status === 'rejected') {
+                      failedLabels.push(label);
+                      logError(
+                        'Otopilot',
+                        `Animasyon render hatası (${label})`,
+                        outcome.error,
+                        { projectSlug: slug, sceneNumber: outcome.item.orderNumber }
+                      );
+                    }
+                  },
+                  onProgress: (prog) => {
+                    if (runIdRef.current !== myRunId) return;
+                    const activeSummary =
+                      prog.activeLabels.length > 0
+                        ? prog.activeLabels.join(' · ')
+                        : prog.lastCompletedLabel || '';
+                    updateStepState(
+                      task.id,
+                      'running',
+                      `${formatParallelRenderCounter(prog.completed, prog.total, prog.concurrency)}${
+                        prog.failed > 0 ? ` · ${prog.failed} hata` : ''
+                      }`,
+                      {
+                        completed: prog.completed,
+                        total: prog.total,
+                        percent: prog.percent,
+                        progressFraction: prog.total > 0 ? prog.completed / prog.total : 1,
+                        counterLabel: formatParallelRenderCounter(
+                          prog.completed,
+                          prog.total,
+                          prog.concurrency
+                        ),
+                        currentItem: activeSummary,
+                        etaSeconds: prog.etaSeconds,
+                        startedAt: stepStartedAt,
+                      }
+                    );
+                  },
+                  onCheckpoint: async (doneCount) => {
+                    if (runIdRef.current !== myRunId) return;
+                    await persistTimelineSnapshot(
+                      slug,
+                      latestScenesRef.current,
+                      `Animasyon Ara Kayıt (${doneCount}/${totalAnimations})`
+                    );
+                  },
+                });
+              } finally {
+                isParallelMotionRunningRef.current = false;
+                if (activeStepAbortRef.current === poolAbortCtrl) {
+                  activeStepAbortRef.current = null;
+                }
+              }
+
+              if (runIdRef.current !== myRunId) return;
+              if (poolResult.fatalError) {
+                throw poolResult.fatalError;
               }
 
               await persistTimelineSnapshot(slug, latestScenesRef.current, 'Animasyon Render');
 
-              if (stopRequestedRef.current) {
+              if (stopRequestedRef.current || poolResult.cancelled) {
+                stopRequestedRef.current = true;
                 updateStepState(
                   task.id,
                   'partial',
@@ -1281,7 +1317,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 updateStepState(
                   task.id,
                   'done',
-                  `${renderedCount} animasyon 1080p MP4 olarak render edildi ve kaydedildi.`
+                  `${renderedCount} animasyon 1080p MP4 olarak (${poolConcurrency} paralel) render edildi ve kaydedildi.`
                 );
                 completedStepsCount += 1;
               }
@@ -1671,6 +1707,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     if (stopAbortTimerRef.current !== null) {
       window.clearTimeout(stopAbortTimerRef.current);
       stopAbortTimerRef.current = null;
+    }
+
+    // For parallel motion render pool, abort immediately so queued scenes drain and all 3 workers cancel at once
+    if (isParallelMotionRunningRef.current) {
+      activeStepAbortRef.current?.abort();
     }
 
     if (slug) {
@@ -2309,7 +2350,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
                           {step.progress.currentItem && (
                             <p className="truncate text-[10.5px] text-[#94A3B8]">
-                              İşlenen: <span className="text-[#CBD5E1]">{step.progress.currentItem}</span>
+                              İşlenen:{' '}
+                              <span className="text-[#CBD5E1]">
+                                {cleanAutopilotStatusLine(step.progress.currentItem)}
+                              </span>
                             </p>
                           )}
                         </div>

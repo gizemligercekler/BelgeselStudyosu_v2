@@ -260,18 +260,61 @@
 
   /**
    * Smart context-aware default actors when `actors` array is not supplied.
+   * Matches Turkish title/narration/subject keywords to authentic living actors.
    */
   function pickSmartDefaultActors(data) {
-    const text = [data.title, data.era, data.subtitle, data.visualPrompt]
+    const text = [
+      data.title,
+      data.headline,
+      data.era,
+      data.eraLabel,
+      data.subtitle,
+      data.caption,
+      data.subtext,
+      data.visualPrompt,
+      data.matchedExcerpt,
+      data.transcriptSnippet,
+      data._sceneContextText
+    ]
       .filter(Boolean)
       .join(" ")
       .toLocaleLowerCase("tr-TR");
 
+    if (/(?:ceylan|geyik|avc[ıi]|yaban|hayvan|gazelle|deer)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.72 },
+        { type: "deer", count: 5, y: 0.81, scale: 0.96, speed: 1.0, direction: 1 }
+      ];
+    }
+    if (/(?:bu[gğ]day|tah[ıi]l|tar[ıi]m|hasat|tohum|[cç]ift[cç]i|ekmek|wheat|grain|harvest)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.74 },
+        { type: "wheat", stalkCount: 34, grainCount: 46, scale: 1.0, speed: 0.95, wind: 1.0 }
+      ];
+    }
+    if (/(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|[öo]l[üu]|vulture|eagle|raptor)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.72 },
+        { type: "vultures", count: 5, y: 0.24, scale: 1.15, speed: 0.85 }
+      ];
+    }
+    if (/(?:ate[sş]|[sş][öo]len|me[sş]ale|ocak|k[öo]z|rit[üu]el|yang[ıi]n|fire|torch|campfire)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "mist", intensity: 0.58, y: 0.80 },
+        { type: "fire", x: 0.84, y: 0.82, scale: 1.02, wind: -0.3, emberCount: 48 }
+      ];
+    }
+    if (/(?:kervan|g[öo][cç]|y[üu]r[üu]y|insan|kalabal[ıi]k|yolculuk|ka[sş]if|caravan|migration)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.76 },
+        { type: "caravan", count: 6, y: 0.84, scale: 0.92, speed: 0.95, direction: 1 }
+      ];
+    }
     if (/(?:gemi|deniz|okyanus|akdeniz|liman|donanma|sefer|ada|filo|ship|sea|ocean|fleet|galley|voyage)/i.test(text)) {
       return [
         { type: "atmosphere", mode: "clouds", intensity: 0.72, speed: 0.85 },
         { type: "sailing_ship", style: /(?:antik|roma|fenike|yunan|m\.ö|ancient)/i.test(text) ? "ancient_galley" : "tall_ship", y: 0.76, scale: 0.92, speed: 0.85, direction: 1 },
-        { type: "bird_flock", count: 6, y: 0.22, scale: 0.85, speed: 1.0, soaring: true }
+        { type: "bird_flock", count: 5, y: 0.22, scale: 0.82, speed: 1.0, soaring: true }
       ];
     }
     if (/(?:u[cç]ak|havac[ıi]|u[cç]u[sş]|rota|hava\s+kuvvet|pilot|aircraft|flight|aviation|jet)/i.test(text)) {
@@ -280,45 +323,14 @@
         { type: "aircraft_route", style: /(?:jet|modern|so[gğ]uk\s+sava[sş]|20\.\s*yy)/i.test(text) ? "jet" : "propeller", y: 0.34, scale: 1.05, speed: 1.0 }
       ];
     }
-    if (/(?:av|cey[lâa]n|at\s|s[üu]vari|kurt|bo[gğ]a|s[üu]r[üu]|yaban|bozk[ıi]r|gazelle|horse|wolf|bull|herd)/i.test(text)) {
-      const sp = /(?:at|s[üu]vari|horse)/i.test(text) ? "horse" : /(?:kurt|wolf)/i.test(text) ? "wolf" : /(?:bo[gğ]a|yaban\s+s[ıi][gğ][ıi]r|bull)/i.test(text) ? "bull" : "gazelle";
+    if (/(?:gece|y[ıi]ld[ıi]z|kozmos|ay\s|astronomi|star|night|cosmos)/i.test(text)) {
       return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.78 },
-        { type: "running_animals", species: sp, count: 5, y: 0.80, scale: 0.95, speed: 1.0, direction: 1 },
-        { type: "bird_flock", count: 5, y: 0.22, scale: 0.78, speed: 0.9, soaring: true }
+        { type: "atmosphere", mode: "starfall", intensity: 0.9 }
       ];
     }
-    if (/(?:kervan|g[öo][cç]|yolculuk|ka[sş]if|hac|y[üu]r[üu]y[üu][sş]|[cç][öo]l|ipek\s+yolu|caravan|desert|migration)/i.test(text)) {
-      return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.8 },
-        { type: "bird_flock", count: 5, y: 0.21, scale: 0.82, speed: 0.85, soaring: true },
-        { type: "walking_caravan", count: 6, y: 0.84, scale: 0.92, speed: 0.95, direction: 1 }
-      ];
-    }
-    if (/(?:piramit|ziggurat|babil|s[üu]mer|tap[ıi]nak|g[öo]beklitepe|s[üu]tun|dikilita[sş]|in[sş]a|pyramid|temple|monument)/i.test(text)) {
-      const mStyle = /(?:piramit|m[ıi]s[ıi]r|pyramid)/i.test(text) ? "pyramid" : /(?:ziggurat|babil|s[üu]mer)/i.test(text) ? "ziggurat" : "pillars";
-      return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.82 },
-        { type: "bird_flock", count: 6, y: 0.20, scale: 0.9, speed: 0.85, soaring: true },
-        { type: "torch_fire", x: 0.86, y: 0.82, scale: 0.92, wind: -0.35, emberCount: 38, style: "torch" }
-      ].concat(mStyle === "pillars" && !data.imageDataUri && !data.imagePath ? [{ type: "monument_rise", style: "pillars", y: 0.88, scale: 0.9 }] : []);
-    }
-    if (/(?:gece|y[ıi]ld[ıi]z|kozmos|g[öo]ky[üu]z|ay\s|astronomi|star|night|cosmos)/i.test(text)) {
-      return [
-        { type: "atmosphere", mode: "starfall", intensity: 0.92 },
-        { type: "torch_fire", x: 0.84, y: 0.84, scale: 0.9, style: "campfire", emberCount: 44 }
-      ];
-    }
-    if (/(?:ate[sş]|me[sş]ale|ocak|rit[üu]el|yang[ıi]n|fire|torch|ritual)/i.test(text)) {
-      return [
-        { type: "atmosphere", mode: "mist", intensity: 0.65, y: 0.78 },
-        { type: "torch_fire", x: 0.84, y: 0.82, scale: 1.05, wind: -0.3, emberCount: 52 }
-      ];
-    }
-    // Versatile cinematic documentary default
+    // Gentle cinematic documentary default (no unrelated animals/monuments)
     return [
-      { type: "atmosphere", mode: "god_rays", intensity: 0.76 },
-      { type: "bird_flock", count: 6, y: 0.22, scale: 0.88, speed: 0.92, soaring: true }
+      { type: "atmosphere", mode: "god_rays", intensity: 0.74 }
     ];
   }
 

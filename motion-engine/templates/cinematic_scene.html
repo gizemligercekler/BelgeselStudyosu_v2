@@ -922,16 +922,50 @@
     if (Array.isArray(data.actors) && data.actors.length > 0) {
       return data.actors.filter((a) => a && typeof a === "object" && a.type).slice(0, 3);
     }
-    if (theme === "eden_paradise") {
+    const text = [
+      data.headline,
+      data.title,
+      data.eraLabel,
+      data.era,
+      data.subtitle,
+      data.subtext,
+      data.visualPrompt,
+      data.matchedExcerpt,
+      data.transcriptSnippet,
+      data._sceneContextText
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLocaleLowerCase("tr-TR");
+
+    if (/(?:ceylan|geyik|avc[ıi]|yaban|hayvan|gazelle|deer)/i.test(text)) {
       return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.72, speed: 0.85 },
-        { type: "bird_flock", count: 7, y: 0.24, scale: 0.82, speed: 0.92, soaring: true }
+        { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.82 },
+        { type: "deer", count: 5, y: 0.82, scale: 0.94, speed: 0.95, direction: 1 }
       ];
     }
-    if (theme === "ancient_desert") {
+    if (/(?:bu[gğ]day|tah[ıi]l|tar[ıi]m|hasat|tohum|[cç]ift[cç]i|ekmek|wheat|grain|harvest)/i.test(text)) {
       return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.8 },
-        { type: "bird_flock", count: 5, y: 0.22, scale: 0.74, speed: 0.9, soaring: true }
+        { type: "atmosphere", mode: "god_rays", intensity: 0.70, speed: 0.82 },
+        { type: "wheat", stalkCount: 32, grainCount: 44, scale: 0.98, speed: 0.9, wind: 1.0 }
+      ];
+    }
+    if (/(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|[öo]l[üu]|vulture|eagle|raptor)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.82 },
+        { type: "vultures", count: 5, y: 0.24, scale: 1.12, speed: 0.84 }
+      ];
+    }
+    if (/(?:ate[sş]|[sş][öo]len|me[sş]ale|ocak|k[öo]z|fire|torch|campfire)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "mist", y: 0.82, intensity: 0.52, speed: 0.75 },
+        { type: "fire", x: 0.84, y: 0.84, scale: 0.98, wind: -0.3, emberCount: 44 }
+      ];
+    }
+    if (/(?:kervan|g[öo][cç]|y[üu]r[üu]y|insan|kalabal[ıi]k|caravan|migration)/i.test(text)) {
+      return [
+        { type: "atmosphere", mode: "god_rays", intensity: 0.70, speed: 0.82 },
+        { type: "caravan", count: 6, y: 0.84, scale: 0.90, speed: 0.92, direction: 1 }
       ];
     }
     if (theme === "cosmos_stars") {
@@ -945,9 +979,9 @@
         { type: "atmosphere", mode: "god_rays", intensity: 0.58, speed: 0.75 }
       ];
     }
+    // Soft cinematic documentary atmosphere default
     return [
-      { type: "atmosphere", mode: "god_rays", intensity: 0.72, speed: 0.8 },
-      { type: "bird_flock", count: 5, y: 0.20, scale: 0.76, speed: 0.86, soaring: true }
+      { type: "atmosphere", mode: "god_rays", intensity: 0.72, speed: 0.82 }
     ];
   }
 

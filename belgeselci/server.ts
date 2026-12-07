@@ -153,7 +153,8 @@ const AUDIO_MIME_BY_EXT: Record<string, string> = {
 function runPythonScript(
   scriptPath: string,
   args: string[],
-  timeoutMs = 10 * 60 * 1000
+  timeoutMs = 10 * 60 * 1000,
+  options?: { signal?: AbortSignal }
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const candidates: Array<{ cmd: string; fullArgs: string[] }> =
     process.platform === 'win32'
@@ -166,8 +167,16 @@ function runPythonScript(
           { cmd: 'python', fullArgs: [scriptPath, ...args] },
         ];
 
+  const signal = options?.signal;
+
   const attempt = (idx: number): Promise<{ code: number; stdout: string; stderr: string }> =>
     new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const abortErr = new Error('Python betiği iptal edildi.');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+        return;
+      }
       const { cmd, fullArgs } = candidates[idx];
       let child;
       try {
@@ -193,14 +202,51 @@ function runPythonScript(
       const stderrChunks: Buffer[] = [];
       let settled = false;
 
+      const killChildTree = () => {
+        try {
+          if (process.platform === 'win32' && child.pid) {
+            spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+              windowsHide: true,
+              stdio: 'ignore',
+            });
+          } else {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        killChildTree();
+        const abortErr = new Error('Python betiği iptal edildi.');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+      };
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        cleanupListeners();
+        killChildTree();
         reject(new Error(`Python betiği zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn).`));
       }, timeoutMs);
 
@@ -209,7 +255,7 @@ function runPythonScript(
 
       child.on('error', (err: NodeJS.ErrnoException) => {
         if (settled) return;
-        clearTimeout(timer);
+        cleanupListeners();
         if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
           settled = true;
           void attempt(idx + 1).then(resolve, reject);
@@ -222,7 +268,7 @@ function runPythonScript(
       child.on('close', (code) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanupListeners();
         resolve({
           code: typeof code === 'number' ? code : 1,
           stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
@@ -232,6 +278,44 @@ function runPythonScript(
     });
 
   return attempt(0);
+}
+
+const projectTimelineMutexMap = new Map<string, Promise<unknown>>();
+
+function withProjectTimelineLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
+  const key = String(slug || '_default').trim().toLowerCase();
+  const prev = projectTimelineMutexMap.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(
+    () => {
+      if (projectTimelineMutexMap.get(key) === cleanup) {
+        projectTimelineMutexMap.delete(key);
+      }
+    },
+    () => {
+      if (projectTimelineMutexMap.get(key) === cleanup) {
+        projectTimelineMutexMap.delete(key);
+      }
+    }
+  );
+  projectTimelineMutexMap.set(key, cleanup);
+  return next;
+}
+
+async function writeJsonFileAtomic(filePath: string, data: unknown): Promise<void> {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  await fsp.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  try {
+    await fsp.rename(tmpPath, filePath);
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
 }
 
 const TR_CHAR_MAP: Record<string, string> = {
@@ -12290,7 +12374,10 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
    - Görsel varsa 2.5D yavaş Ken Burns / paralaks hareketi ve sinematik atmosferik ışık katmanı uygula.
 5. HAZIR SİNEMATİK AKTÖR KÜTÜPHANESİ (\`window.CinemaActors\` — RENDER SIRASINDA OTOMATİK ENJEKTE EDİLİR!):
    - İnsan, kuş, gemi, uçak, hayvan, ateş, yükselen antik yapı veya atmosfer gereken sahnelerde ASLA basit çöp-adam veya ilkel çizim yapma; doğrudan tam ekran bir \`<canvas id="actorCanvas" width="1920" height="1080">\` üzerinde hazır \`window.CinemaActors\` fonksiyonlarını \`window.setTime(t, duration)\` içinde çağır (çağırmadan önce \`if (window.CinemaActors)\` kontrolü yap ve her kare başında \`ctx.clearRect(0, 0, 1920, 1080)\` çağır!):
-     * \`CinemaActors.drawBirdFlock(ctx, t, { count, y, direction, scale, speed, color, soaring })\` — Kanat çırpan kuş / süzülen akbaba sürüsü (\`y\`: 0..1 oran veya px, \`direction\`: 1|-1, \`soaring\`: true|false).
+     * \`CinemaActors.drawBirdFlock(ctx, t, { count, y, direction, scale, speed, color, soaring })\` — Kanat çırpan kuş sürüsü (\`y\`: 0..1 oran veya px, \`direction\`: 1|-1, \`soaring\`: true|false).
+     * \`CinemaActors.drawSoaringVultures(ctx, t, { count, y, scale, speed, color })\` — (\`type: "vultures"\`) Gökyüzünde geniş kanat açıklığı ve ayrık kanat ucu tüyleriyle görkemli termal daireler çizerek süzülen iri akbabalar.
+     * \`CinemaActors.drawRunningDeer(ctx, t, { count, y, direction, scale, speed, color })\` — (\`type: "deer"\`) Bozkır/ufuk hattında zarif adım ve sıçrama döngüsüyle koşan sıcak altın-kahve yabani ceylan/geyik sürüsü + hafif toz izi.
+     * \`CinemaActors.drawFallingWheat(ctx, t, { stalkCount, grainCount, scale, speed, wind })\` — (\`type: "wheat"\`) Alt kenarda rüzgârda dalgalanan altın buğday başakları ve ekran boyunca süzülerek düşen parlak buğday taneleri/tohumları.
      * \`CinemaActors.drawWalkingCaravan(ctx, t, { count, y, direction, scale, speed, color, withTorch })\` — Eklemli yürüyen insan/kaşif/kervan silüetleri (pelerin, asa, yer gölgesi, toz).
      * \`CinemaActors.drawSailingShip(ctx, t, { style, y, x, direction, scale, speed, color })\` — Dalgada salınan gemi (\`style\`: 'ancient_galley' | 'tall_ship' | 'modern_vessel'), şişen yelken/duman, deniz dalgaları, köpük izi ve su yansıması.
      * \`CinemaActors.drawAircraftRoute(ctx, t, { style, y, direction, scale, speed, duration, clouds })\` — Uçak silüeti (\`style\`: 'propeller' | 'jet'), kıvrımlı animasyonlu rota + kontreyl izi ve bulutlar.
@@ -12467,6 +12554,9 @@ Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCEN
       ]);
       const VALID_CINEMA_ACTOR_TYPES = new Set([
         'bird_flock',
+        'vultures',
+        'deer',
+        'wheat',
         'walking_caravan',
         'sailing_ship',
         'aircraft_route',
@@ -12637,6 +12727,9 @@ Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCEN
                                 type: Type.STRING,
                                 enum: [
                                   'bird_flock',
+                                  'vultures',
+                                  'deer',
+                                  'wheat',
                                   'walking_caravan',
                                   'sailing_ship',
                                   'aircraft_route',
@@ -12826,7 +12919,7 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - TÜRKÇE METİN KURALI: Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm metin alanları (title, subtitle, headline, subtext, excerpt, sourceLabel, label, keywords) ve görsellerde geçebilecek her türlü görünür metin KESİNLİKLE TÜRKÇE olmalıdır.
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
 5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 9 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
-   - "living_photo" ("Canlanan Fotoğraf"): GERÇEKÇİ 2K GÖRSEL + CANLI SİNEMATİK HAREKET (gökyüzünde kanat çırpan kuşlar/akbabalar, ufukta yürüyen kervan, dalgada yüzen gemi, uçak rotası, koşan hayvan sürüsü, yanan meşale/ateş közleri, yükselen antik yapı, güneş hüzmesi/sis/su parıltısı) GEREKEN SAHNELERDE BİRİNCİL SEÇİM! data = { era: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Kısa sahne başlığı (TR)", subtitle: "1 kısa cümle not (TR)", badgePosition: "bottom_left" | "bottom_right", lightingTone: "golden" | "warm" | "cool" | "neutral", waterShimmer: false, visualPrompt: "Arka plan 2K fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu", actors: [1–3 adet aktör: { type: "bird_flock" | "walking_caravan" | "sailing_ship" | "aircraft_route" | "running_animals" | "torch_fire" | "monument_rise" | "atmosphere", ...parametreler (ör. { type: "bird_flock", count: 6, y: 0.22, soaring: true }, { type: "torch_fire", x: 0.85, y: 0.82, style: "torch" }, { type: "walking_caravan", count: 6, y: 0.84, direction: 1 }, { type: "sailing_ship", style: "ancient_galley", y: 0.74 }, { type: "running_animals", species: "gazelle", count: 5, y: 0.8 }, { type: "monument_rise", style: "pillars", y: 0.88 }, { type: "atmosphere", mode: "god_rays" | "clouds" | "mist" | "water_shimmer" | "starfall" }) }] } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" ve "imagePrompt" da doldur!
+   - "living_photo" ("Canlanan Fotoğraf"): GERÇEKÇİ 2K GÖRSEL + CANLI SİNEMATİK HAREKET (gökyüzünde süzülen iri akbabalar/kuşlar, bozkırda koşan ceylan/geyik sürüsü, rüzgârda dalgalanan & düşen altın buğday başakları, ufukta yürüyen kervan, dalgada yüzen gemi, uçak rotası, koşan hayvan sürüsü, yanan meşale/ateş közleri, yükselen antik yapı, güneş hüzmesi/sis/su parıltısı) GEREKEN SAHNELERDE BİRİNCİL SEÇİM! data = { era: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Kısa sahne başlığı (TR)", subtitle: "1 kısa cümle not (TR)", badgePosition: "bottom_left" | "bottom_right", lightingTone: "golden" | "warm" | "cool" | "neutral", waterShimmer: false, visualPrompt: "Arka plan 2K fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu", actors: [1–3 adet aktör: { type: "deer" | "wheat" | "vultures" | "bird_flock" | "walking_caravan" | "sailing_ship" | "aircraft_route" | "running_animals" | "torch_fire" | "monument_rise" | "atmosphere", ...parametreler (ör. { type: "deer", count: 5, y: 0.81 }, { type: "wheat", count: 34 }, { type: "vultures", count: 5, y: 0.24 }, { type: "bird_flock", count: 6, y: 0.22, soaring: true }, { type: "torch_fire", x: 0.85, y: 0.82, style: "torch" }, { type: "walking_caravan", count: 6, y: 0.84, direction: 1 }, { type: "sailing_ship", style: "ancient_galley", y: 0.74 }, { type: "running_animals", species: "gazelle", count: 5, y: 0.8 }, { type: "monument_rise", style: "pillars", y: 0.88 }, { type: "atmosphere", mode: "god_rays" | "clouds" | "mist" | "water_shimmer" | "starfall" }) }] } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" ve "imagePrompt" da doldur!
    - "annotated_photo": YAPI, ESER, ARKEOLOJİK DETAY, HARİTA/BULGU veya AÇIKLAYICI İNCELEME ANLATIMLARINDA BİRİNCİL SEÇİM! Render öncesinde Vision modeli gerçek fotoğraf üzerindeki nesne koordinatlarını otomatik tespit edip spotlight + kendini çizen altın oklarla odaklanır. data = { badge: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Başlık (TR)", guideEnabled: true | false (açıklayıcı/eğitici/arkeolojik inceleme sahnelerinde elinde altın işaret çubuğuyla yürüyen minik belgesel profesörü/rehberi için true; duygusal/dramatik/karanlık sahnelerde false!), callouts: [{ x: 30, y: 44, label: "2–5 kelimelik kısa Türkçe odak başlığı", detail: "1 kısa tam Türkçe cümle açıklama" }, ...] (2–3 nokta, x 12–88 ve y 15–82 arası!), visualPrompt: "Arka plan fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu" } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" (2–3 adet) ve "imagePrompt" da doldur!
    - "split_compare": İKİ DÖNEM, TEORİ, DÜNYA GÖRÜŞÜ veya ÖNCE/SONRA KARŞILAŞTIRMALARINDA BİRİNCİL SEÇİM! data = { era: "Üst etiket (TR)", title: "Karşılaştırma sorusu/başlığı (TR)", leftTitle: "Sol taraf (TR)", leftSubtitle: "Tarih/alt başlık (TR)", leftPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], rightTitle: "Sağ taraf (TR)", rightSubtitle: "Tarih/alt başlık (TR)", rightPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], verdict: "Kısa özet sonuç cümlesi (TR)" }
    - "parallax_stage": ATMOSFERİK DÖNEM AÇILIŞLARI, MEKÂN TANITIMI veya DRAMATİK BÖLÜM GİRİŞLERİ İÇİN! data = { atmosphere: "dust_rays" | "embers" | "mist" | "stars", era: "Dönem/yıl etiketi (TR)", title: "Güçlü kısa başlık (TR)", subtitle: "1 akıcı tez cümlesi (TR)" } — Ayrıca arka plan fotoğrafı için "stockQueries" ve "imagePrompt" doldur!
@@ -14307,6 +14400,9 @@ ${subTranscript}`;
                                   type: Type.STRING,
                                   enum: [
                                     'bird_flock',
+                                    'vultures',
+                                    'deer',
+                                    'wheat',
                                     'walking_caravan',
                                     'sailing_ship',
                                     'aircraft_route',
@@ -20444,6 +20540,15 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     // Allow up to 30+ minutes for large batch motion graphic renders
     req.setTimeout(1_850_000);
     res.setTimeout(1_850_000);
+    let isolatedTmpDir: string | null = null;
+    const reqAbortCtrl = new AbortController();
+    const onResponseClose = () => {
+      if (!res.writableEnded) {
+        reqAbortCtrl.abort();
+      }
+    };
+    res.on('close', onResponseClose);
+
     try {
       const rawSlug = String(req.params.slug || '').trim();
       if (!isValidProjectSlug(rawSlug)) {
@@ -20464,45 +20569,64 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      if (body.timeline !== undefined) {
-        if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
-          res.status(400).json({ error: 'Geçerli bir timeline JSON nesnesi gönderilmelidir.' });
-          return;
-        }
-        const timelineToRender = JSON.parse(JSON.stringify(body.timeline)) as Record<string, unknown>;
-        if (Array.isArray(timelineToRender.scenes)) {
-          for (let idx = 0; idx < timelineToRender.scenes.length; idx++) {
-            const sc = timelineToRender.scenes[idx] as Record<string, unknown> | null;
-            if (!sc || typeof sc !== 'object') continue;
-            const ms = sc.motionSpec as Record<string, unknown> | undefined;
-            if (ms && typeof ms === 'object' && typeof ms.inlineHtml === 'string' && ms.inlineHtml.trim()) {
-              const rawToken = String(sc.id ?? sc.orderNumber ?? idx + 1).trim();
-              const safeId =
-                rawToken
-                  .replace(/[^a-zA-Z0-9_-]+/g, '_')
-                  .replace(/^_+|_+$/g, '')
-                  .slice(0, 48) || `scene_${idx + 1}`;
-              const htmlFilename = `custom_${safeId}.html`;
-              const htmlTarget = resolveSafePathWithin(projectDir, 'media/motion', htmlFilename);
-              if (htmlTarget) {
-                await fsp.writeFile(htmlTarget, sanitizeCustomMotionHtml(ms.inlineHtml), 'utf-8');
-                ms.template = 'custom_html';
-                ms.customHtmlPath = `media/motion/${htmlFilename}`;
-                delete ms.inlineHtml;
+      const sceneIdStr =
+        body.sceneId !== undefined && body.sceneId !== null ? String(body.sceneId).trim() : '';
+
+      // 1) Safely read/write timeline.json under per-slug mutex so 3+ parallel workers never race
+      let snapshotTimelineObj: Record<string, unknown>;
+      try {
+        snapshotTimelineObj = await withProjectTimelineLock(rawSlug, async () => {
+          if (body.timeline !== undefined) {
+            if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
+              throw Object.assign(new Error('Geçerli bir timeline JSON nesnesi gönderilmelidir.'), {
+                httpStatus: 400,
+              });
+            }
+            const timelineToRender = JSON.parse(JSON.stringify(body.timeline)) as Record<string, unknown>;
+            if (Array.isArray(timelineToRender.scenes)) {
+              for (let idx = 0; idx < timelineToRender.scenes.length; idx++) {
+                const sc = timelineToRender.scenes[idx] as Record<string, unknown> | null;
+                if (!sc || typeof sc !== 'object') continue;
+                const ms = sc.motionSpec as Record<string, unknown> | undefined;
+                if (ms && typeof ms === 'object' && typeof ms.inlineHtml === 'string' && ms.inlineHtml.trim()) {
+                  const rawToken = String(sc.id ?? sc.orderNumber ?? idx + 1).trim();
+                  const safeId =
+                    rawToken
+                      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                      .replace(/^_+|_+$/g, '')
+                      .slice(0, 48) || `scene_${idx + 1}`;
+                  const htmlFilename = `custom_${safeId}.html`;
+                  const htmlTarget = resolveSafePathWithin(projectDir, 'media/motion', htmlFilename);
+                  if (htmlTarget) {
+                    await fsp.writeFile(htmlTarget, sanitizeCustomMotionHtml(ms.inlineHtml), 'utf-8');
+                    ms.template = 'custom_html';
+                    ms.customHtmlPath = `media/motion/${htmlFilename}`;
+                    delete ms.inlineHtml;
+                  }
+                }
               }
             }
+            await writeJsonFileAtomic(timelinePath, timelineToRender);
+            return timelineToRender;
           }
-        }
-        await fsp.writeFile(timelinePath, JSON.stringify(timelineToRender, null, 2), 'utf-8');
-      } else {
-        try {
-          await fsp.access(timelinePath);
-        } catch {
-          res.status(400).json({
-            error: 'Proje klasöründe timeline.json bulunamadı; lütfen önce timeline gönderin veya kaydedin.',
-          });
+
+          try {
+            const raw = await fsp.readFile(timelinePath, 'utf-8');
+            return JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            throw Object.assign(
+              new Error('Proje klasöründe timeline.json bulunamadı; lütfen önce timeline gönderin veya kaydedin.'),
+              { httpStatus: 400 }
+            );
+          }
+        });
+      } catch (tlErr) {
+        const httpStatus = (tlErr as { httpStatus?: number })?.httpStatus;
+        if (httpStatus === 400) {
+          res.status(400).json({ error: (tlErr as Error).message });
           return;
         }
+        throw tlErr;
       }
 
       try {
@@ -20514,26 +20638,29 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      const pyArgs: string[] = ['--timeline', timelinePath];
-      const sceneIdStr =
-        body.sceneId !== undefined && body.sceneId !== null ? String(body.sceneId).trim() : '';
-      if (sceneIdStr) {
-        pyArgs.push('--scene-id', sceneIdStr);
-      }
-      if (body.force === true) {
-        pyArgs.push('--force');
-      }
+      // 2) Create an isolated per-request temp folder (zero collisions across parallel workers!)
+      const safeReqToken =
+        (sceneIdStr || 'batch')
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 40) || 'scene';
+      isolatedTmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), `motion_${safeReqToken}_`));
+      const snapshotTimelinePath = path.join(isolatedTmpDir, 'timeline_snapshot.json');
+      const resultJsonPath = path.join(isolatedTmpDir, 'render_result.json');
 
       // Paket 3C: Auto-ground ungrounded annotated_photo scenes via Vision BEFORE render_motion.py
-      // Fail-safe: any Vision error or unavailable backend is silently skipped without breaking render.
+      // Operates on this worker's isolated snapshot copy and records patches to merge under mutex later.
+      const visionGroundedPatches = new Map<
+        string,
+        { callouts: unknown[]; guideEnabled: boolean }
+      >();
       try {
         const keyPool = resolveGeminiKeyPool(req);
         const llmConfig = resolveLlmConfigFromRequest(req);
         if (hasActiveLlmBackend(keyPool, llmConfig)) {
-          const preRaw = await fsp.readFile(timelinePath, 'utf-8');
-          const preTimeline = JSON.parse(preRaw) as { scenes?: Array<Record<string, unknown>> };
-          const preScenes = Array.isArray(preTimeline.scenes) ? preTimeline.scenes : [];
-          let timelineMutated = false;
+          const preScenes = Array.isArray(snapshotTimelineObj.scenes)
+            ? (snapshotTimelineObj.scenes as Array<Record<string, unknown>>)
+            : [];
 
           const llmInvoker = createDefaultCuratorLlmInvoker({
             keyPool,
@@ -20603,7 +20730,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
                   msData.guideEnabled = grounded.guideEnabled;
                 }
                 ms.data = msData;
-                timelineMutated = true;
+                visionGroundedPatches.set(String(sc.id || orderNumber), {
+                  callouts: grounded.callouts,
+                  guideEnabled: Boolean(msData.guideEnabled),
+                });
                 console.log(
                   `[Vision-Ground] Sahne #${orderNumber} → ${grounded.callouts.length} hedef noktası tespit edildi (guideEnabled=${String(msData.guideEnabled)}, model=${grounded.modelUsed || 'unknown'})`
                 );
@@ -20615,10 +20745,6 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               );
             }
           }
-
-          if (timelineMutated) {
-            await fsp.writeFile(timelinePath, JSON.stringify(preTimeline, null, 2), 'utf-8');
-          }
         }
       } catch (preGroundErr) {
         console.warn(
@@ -20627,7 +20753,32 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         );
       }
 
-      const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs, 1_800_000);
+      await fsp.writeFile(
+        snapshotTimelinePath,
+        JSON.stringify(snapshotTimelineObj, null, 2),
+        'utf-8'
+      );
+
+      // 3) Run Playwright + FFmpeg completely OUTSIDE the timeline lock -> 3x parallel workers run freely!
+      const pyArgs: string[] = [
+        '--timeline',
+        snapshotTimelinePath,
+        '--project-dir',
+        projectDir,
+        '--no-timeline-write',
+        '--result-json',
+        resultJsonPath,
+      ];
+      if (sceneIdStr) {
+        pyArgs.push('--scene-id', sceneIdStr);
+      }
+      if (body.force === true) {
+        pyArgs.push('--force');
+      }
+
+      const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs, 1_800_000, {
+        signal: reqAbortCtrl.signal,
+      });
       if (pyResult.code !== 0) {
         const errDetail = (pyResult.stderr || pyResult.stdout || 'Bilinmeyen render hatası').trim();
         res.status(500).json({
@@ -20637,68 +20788,107 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      const updatedRaw = await fsp.readFile(timelinePath, 'utf-8');
-      const updatedTimeline = JSON.parse(updatedRaw) as {
-        scenes?: Array<{
-          id?: string;
-          orderNumber?: number;
-          mediaType?: string;
-          filename?: string;
-          status?: string;
-          videoClips?: Array<{ path: string; durationSec?: number }>;
-          motionSpec?: {
-            template?: string;
-            renderedPath?: string;
-            customHtmlPath?: string;
-            data?: Record<string, unknown>;
-          };
-        }>;
-      };
-
-      const renderedScenes: Array<{
+      // 4) Read isolated worker result and merge ONLY updated scene(s) into live timeline.json under mutex
+      let workerRenderedList: Array<{
         id?: string;
         orderNumber: number;
         template: string;
         renderedPath: string;
-        previewUrl: string;
         videoClips: Array<{ path: string; durationSec?: number }>;
         status: 'ready' | 'pending' | 'error';
       }> = [];
-
-      const scenesList = Array.isArray(updatedTimeline.scenes) ? updatedTimeline.scenes : [];
-      for (let i = 0; i < scenesList.length; i++) {
-        const sc = scenesList[i];
-        if (!sc || sc.mediaType !== 'motion_graphic') continue;
-        const orderNumber = Number(sc.orderNumber) || i + 1;
-        if (sceneIdStr) {
-          const matches =
-            String(sc.id || '').trim() === sceneIdStr ||
-            String(orderNumber) === sceneIdStr ||
-            `scene_${orderNumber}` === sceneIdStr;
-          if (!matches) continue;
+      try {
+        const resRaw = await fsp.readFile(resultJsonPath, 'utf-8');
+        const parsedRes = JSON.parse(resRaw) as {
+          renderedScenes?: typeof workerRenderedList;
+        };
+        if (Array.isArray(parsedRes.renderedScenes)) {
+          workerRenderedList = parsedRes.renderedScenes;
         }
-        const renderedPath = String(sc.motionSpec?.renderedPath || sc.filename || '').replace(/\\/g, '/');
-        if (!renderedPath.startsWith('media/')) continue;
-        const relFromMedia = renderedPath.slice('media/'.length);
-        const encodedSub = relFromMedia
-          .split('/')
-          .map((seg) => encodeURIComponent(seg))
-          .join('/');
-        const previewUrl = `/api/projects/${encodeURIComponent(rawSlug)}/media/${encodedSub}`;
-
-        renderedScenes.push({
-          ...(sc.id ? { id: sc.id } : {}),
-          orderNumber,
-          template: String(sc.motionSpec?.template || 'highlighter_doc'),
-          renderedPath,
-          previewUrl,
-          videoClips:
-            Array.isArray(sc.videoClips) && sc.videoClips.length > 0
-              ? sc.videoClips
-              : [{ path: renderedPath }],
-          status: sc.status === 'ready' ? 'ready' : sc.status === 'error' ? 'error' : 'pending',
-        });
+      } catch {
+        workerRenderedList = [];
       }
+
+      await withProjectTimelineLock(rawSlug, async () => {
+        if (workerRenderedList.length === 0 && visionGroundedPatches.size === 0) return;
+        let liveTimeline: { scenes?: Array<Record<string, unknown>> } = {};
+        try {
+          liveTimeline = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as {
+            scenes?: Array<Record<string, unknown>>;
+          };
+        } catch {
+          return;
+        }
+        const liveScenes = Array.isArray(liveTimeline.scenes) ? liveTimeline.scenes : [];
+        let changed = false;
+
+        for (let i = 0; i < liveScenes.length; i++) {
+          const sc = liveScenes[i];
+          if (!sc || sc.mediaType !== 'motion_graphic') continue;
+          const orderNum = Number(sc.orderNumber) || i + 1;
+          const scIdStr = String(sc.id || '').trim();
+
+          const visionPatch =
+            visionGroundedPatches.get(scIdStr) || visionGroundedPatches.get(String(orderNum));
+          if (visionPatch) {
+            const ms = (sc.motionSpec && typeof sc.motionSpec === 'object'
+              ? sc.motionSpec
+              : {}) as Record<string, unknown>;
+            const msData = (ms.data && typeof ms.data === 'object'
+              ? ms.data
+              : {}) as Record<string, unknown>;
+            msData.callouts = visionPatch.callouts;
+            msData.visionGrounded = true;
+            msData.guideEnabled = visionPatch.guideEnabled;
+            ms.data = msData;
+            sc.motionSpec = ms;
+            changed = true;
+          }
+
+          const renderedMatch = workerRenderedList.find(
+            (r) => (r.id && String(r.id) === scIdStr) || r.orderNumber === orderNum
+          );
+          if (renderedMatch && renderedMatch.renderedPath) {
+            const ms = (sc.motionSpec && typeof sc.motionSpec === 'object'
+              ? sc.motionSpec
+              : { template: renderedMatch.template }) as Record<string, unknown>;
+            ms.renderedPath = renderedMatch.renderedPath;
+            sc.motionSpec = ms;
+            sc.filename = renderedMatch.renderedPath;
+            sc.videoClips = renderedMatch.videoClips;
+            sc.status = renderedMatch.status;
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          await writeJsonFileAtomic(timelinePath, liveTimeline);
+        }
+      });
+
+      const renderedScenes = workerRenderedList
+        .filter((r) => String(r.renderedPath || '').replace(/\\/g, '/').startsWith('media/'))
+        .map((r) => {
+          const renderedPath = String(r.renderedPath).replace(/\\/g, '/');
+          const relFromMedia = renderedPath.slice('media/'.length);
+          const encodedSub = relFromMedia
+            .split('/')
+            .map((seg) => encodeURIComponent(seg))
+            .join('/');
+          const previewUrl = `/api/projects/${encodeURIComponent(rawSlug)}/media/${encodedSub}`;
+          return {
+            ...(r.id ? { id: r.id } : {}),
+            orderNumber: r.orderNumber,
+            template: String(r.template || 'highlighter_doc'),
+            renderedPath,
+            previewUrl,
+            videoClips:
+              Array.isArray(r.videoClips) && r.videoClips.length > 0
+                ? r.videoClips
+                : [{ path: renderedPath }],
+            status: r.status === 'ready' ? ('ready' as const) : r.status === 'error' ? ('error' as const) : ('pending' as const),
+          };
+        });
 
       res.json({
         ok: true,
@@ -20708,13 +20898,26 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         logs: pyResult.stdout.trim(),
       });
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError' || reqAbortCtrl.signal.aborted) {
+        if (!res.headersSent) {
+          res.status(499).json({ error: 'Animasyon render isteği iptal edildi.' });
+        }
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Animasyon render işlemi başarısız oldu.';
       res.locals.__studioLogged = true;
       studioLogger.error('POST /api/projects/:slug/render-motion', msg, err, {
         projectSlug: String(req.params.slug || '').trim(),
         sceneId: (req.body as { sceneId?: string | number })?.sceneId,
       });
-      res.status(500).json({ error: msg });
+      if (!res.headersSent) {
+        res.status(500).json({ error: msg });
+      }
+    } finally {
+      res.off('close', onResponseClose);
+      if (isolatedTmpDir) {
+        await fsp.rm(isolatedTmpDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
   });
 

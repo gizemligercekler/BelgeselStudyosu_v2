@@ -86,6 +86,12 @@ import {
   findActiveKineticState,
   generateKineticAss,
 } from '../utils/kineticSubtitles';
+import { formatEtaLabel } from '../utils/autopilotProgress';
+import {
+  DEFAULT_MOTION_RENDER_CONCURRENCY,
+  formatParallelRenderCounter,
+  runParallelWorkerPool,
+} from '../utils/parallelPool';
 import {
   ALL_CAMERA_MOTIONS,
   buildProjectMediaUrl,
@@ -570,13 +576,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   } | null>(null);
 
   const [isRenderingAllMotion, setIsRenderingAllMotion] = useState(false);
+  const [isStoppingAllMotion, setIsStoppingAllMotion] = useState(false);
   const [motionRenderProgress, setMotionRenderProgress] = useState<{
     current: number;
     total: number;
     sceneTitle: string;
     completed: number;
     failed: number;
+    concurrency: number;
+    etaSeconds: number | null;
+    counterLabel: string;
   } | null>(null);
+  const motionRenderAbortRef = useRef<AbortController | null>(null);
+  const latestScenesForMotionRef = useRef<TimelineScene[]>(scenes);
+  latestScenesForMotionRef.current = scenes;
   const [renderingMotionSceneId, setRenderingMotionSceneId] = useState<string | null>(null);
   const [motionBanner, setMotionBanner] = useState<{
     kind: 'success' | 'warning' | 'error';
@@ -1526,13 +1539,23 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     return ass.trim().length > 0 ? ass : null;
   };
 
-  // Faz 3B: Render missing motion_graphic scenes one-by-one with instant persistence, resume, and live preview updates
+  const handleStopAllMotionRender = () => {
+    if (!isRenderingAllMotion || isStoppingAllMotion) return;
+    setIsStoppingAllMotion(true);
+    motionRenderAbortRef.current?.abort();
+  };
+
+  // Faz 3B + Cerrahi Paket B: Render missing motion_graphic scenes with 3x parallel worker pool,
+  // wall-clock EMA ETA, instant abort/cancel, and automatic timeline.json checkpoints every 5 scenes.
   const handleRenderAllMotionGraphics = async () => {
     if (isRenderingAllMotion || renderingMotionSceneId || motionScenesStats.totalMotion === 0) return;
+    const abortCtrl = new AbortController();
+    motionRenderAbortRef.current = abortCtrl;
     setIsRenderingAllMotion(true);
+    setIsStoppingAllMotion(false);
     setMotionRenderProgress(null);
     setMotionBanner(null);
-    logAction('Animasyon', `Toplu animasyon render başlatıldı (${motionScenesStats.totalMotion} sahne)`, {
+    logAction('Animasyon', `Toplu animasyon render başlatıldı (${motionScenesStats.totalMotion} sahne · 3 paralel)`, {
       projectSlug: projectSlug || undefined,
       sceneCount: scenes.length,
     });
@@ -1541,7 +1564,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const slug = projectSlug || (await onEnsureProjectSlug());
       const timelinePayload = buildCurrentTimelinePayload();
 
-      // 1) Persist latest timeline.json once before per-scene render loop
+      // 1) Persist latest timeline.json once before parallel render pool
       await saveProjectTimeline(slug, { timeline: timelinePayload });
 
       // 2) Quickly sync any already-rendered MP4s on disk via load-timeline so completed scenes are skipped immediately
@@ -1577,28 +1600,28 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             }
           }
           if (syncedReadyByOrder.size > 0) {
-            onBatchUpdateScenes((prev) =>
-              prev.map((sc) => {
-                if (resolveSceneMediaType(sc) !== 'motion_graphic') return sc;
-                const match = syncedReadyById.get(sc.id) || syncedReadyByOrder.get(sc.orderNumber);
-                if (!match) return sc;
-                if (sc.status === 'ready' && sc.motionSpec?.renderedPath === match.filename) return sc;
-                return {
-                  ...sc,
-                  filename: match.filename,
-                  videoClips: match.videoClips,
-                  motionSpec: {
-                    template: sc.motionSpec?.template || 'highlighter_doc',
-                    ...(sc.motionSpec?.customHtmlPath
-                      ? { customHtmlPath: sc.motionSpec.customHtmlPath }
-                      : {}),
-                    ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
-                    renderedPath: match.filename,
-                  },
-                  status: 'ready',
-                };
-              })
-            );
+            const syncedNextScenes = latestScenesForMotionRef.current.map((sc) => {
+              if (resolveSceneMediaType(sc) !== 'motion_graphic') return sc;
+              const match = syncedReadyById.get(sc.id) || syncedReadyByOrder.get(sc.orderNumber);
+              if (!match) return sc;
+              if (sc.status === 'ready' && sc.motionSpec?.renderedPath === match.filename) return sc;
+              return {
+                ...sc,
+                filename: match.filename,
+                videoClips: match.videoClips,
+                motionSpec: {
+                  template: sc.motionSpec?.template || 'highlighter_doc',
+                  ...(sc.motionSpec?.customHtmlPath
+                    ? { customHtmlPath: sc.motionSpec.customHtmlPath }
+                    : {}),
+                  ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
+                  renderedPath: match.filename,
+                },
+                status: 'ready' as const,
+              };
+            });
+            latestScenesForMotionRef.current = syncedNextScenes;
+            onBatchUpdateScenes(() => syncedNextScenes);
             setMediaCacheBust(Date.now());
           }
         }
@@ -1606,7 +1629,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         // Non-fatal: render_motion.py also checks >10KB MP4s on disk per scene
       }
 
-      const allMotionScenes = scenes.filter((sc) => resolveSceneMediaType(sc) === 'motion_graphic');
+      const allMotionScenes = latestScenesForMotionRef.current.filter(
+        (sc) => resolveSceneMediaType(sc) === 'motion_graphic'
+      );
       const pendingMotionScenes = allMotionScenes.filter((sc) => {
         const syncedMatch = syncedReadyById.get(sc.id) || syncedReadyByOrder.get(sc.orderNumber);
         if (syncedMatch) return false;
@@ -1629,30 +1654,54 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         return;
       }
 
+      const poolConcurrency = Math.min(
+        DEFAULT_MOTION_RENDER_CONCURRENCY,
+        pendingMotionScenes.length
+      );
       let completedCount = alreadyReadyCount;
       let renderedInRun = 0;
       const failedItems: Array<{ label: string; error: string }> = [];
 
-      // 3) Render each pending motion_graphic scene sequentially (short HTTP calls, zero 600s timeout risk)
-      for (let i = 0; i < pendingMotionScenes.length; i++) {
-        const scene = pendingMotionScenes[i];
-        const sceneTitle = scene.cleanTitle || `Sahne #${scene.orderNumber}`;
-        setMotionRenderProgress({
-          current: alreadyReadyCount + i + 1,
-          total: totalMotion,
-          sceneTitle,
-          completed: completedCount,
-          failed: failedItems.length,
-        });
-
+      const persistMotionCheckpoint = async () => {
         try {
+          const snapshotPayload = buildCurrentTimelinePayload(latestScenesForMotionRef.current);
+          const kineticSubtitlesAss = buildCurrentKineticAss(latestScenesForMotionRef.current);
+          await saveProjectTimeline(slug, {
+            timeline: snapshotPayload,
+            kineticSubtitlesAss,
+          });
+        } catch {
+          // Non-fatal checkpoint error
+        }
+      };
+
+      setMotionRenderProgress({
+        current: alreadyReadyCount,
+        total: totalMotion,
+        sceneTitle: `${poolConcurrency} paralel worker başlatılıyor...`,
+        completed: alreadyReadyCount,
+        failed: 0,
+        concurrency: poolConcurrency,
+        etaSeconds: null,
+        counterLabel: formatParallelRenderCounter(alreadyReadyCount, totalMotion, poolConcurrency),
+      });
+
+      // 3) Run 3 parallel workers with live EMA ETA, instant abort, and periodic checkpoint saves
+      const poolResult = await runParallelWorkerPool({
+        items: pendingMotionScenes,
+        concurrency: poolConcurrency,
+        checkpointInterval: 5,
+        abortSignal: abortCtrl.signal,
+        getLabel: (scene) => `#${scene.orderNumber} ${scene.cleanTitle || 'Animasyon'}`,
+        worker: async (scene, _idx, workerSignal) => {
           const res = await renderProjectMotionGraphics(
             slug,
             {
               sceneId: scene.id,
               force: false,
             },
-            editorSettings
+            editorSettings,
+            { signal: workerSignal }
           );
 
           const match =
@@ -1664,40 +1713,79 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             throw new Error('Render çıktı dosyası eşleştirilemedi.');
           }
 
-          onBatchUpdateScenes((prev) =>
-            prev.map((sc) => {
-              if (sc.id !== scene.id && sc.orderNumber !== scene.orderNumber) return sc;
-              return {
-                ...sc,
-                filename: match.renderedPath,
-                videoClips: match.videoClips,
-                motionSpec: {
-                  template: sc.motionSpec?.template || match.template,
-                  ...(sc.motionSpec?.customHtmlPath
-                    ? { customHtmlPath: sc.motionSpec.customHtmlPath }
-                    : {}),
-                  ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
-                  renderedPath: match.renderedPath,
-                },
-                status: match.status,
-              };
-            })
-          );
-          setMediaCacheBust(Date.now());
-          completedCount += 1;
-          renderedInRun += 1;
-        } catch (sceneErr) {
-          const errMsg =
-            sceneErr instanceof Error ? sceneErr.message : 'Bilinmeyen render hatası';
-          failedItems.push({
-            label: `#${scene.orderNumber} ${sceneTitle}`,
-            error: errMsg,
+          const updatedScenes = latestScenesForMotionRef.current.map((sc) => {
+            if (sc.id !== scene.id && sc.orderNumber !== scene.orderNumber) return sc;
+            return {
+              ...sc,
+              filename: match.renderedPath,
+              videoClips: match.videoClips,
+              motionSpec: {
+                template: sc.motionSpec?.template || match.template,
+                ...(sc.motionSpec?.customHtmlPath
+                  ? { customHtmlPath: sc.motionSpec.customHtmlPath }
+                  : {}),
+                ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
+                renderedPath: match.renderedPath,
+              },
+              status: match.status,
+            };
           });
-        }
-      }
+          latestScenesForMotionRef.current = updatedScenes;
+          onBatchUpdateScenes(() => updatedScenes);
+          setMediaCacheBust(Date.now());
+          return match;
+        },
+        onItemComplete: (outcome) => {
+          const scene = outcome.item;
+          const sceneTitle = scene.cleanTitle || `Sahne #${scene.orderNumber}`;
+          if (outcome.status === 'fulfilled') {
+            completedCount += 1;
+            renderedInRun += 1;
+          } else if (outcome.status === 'rejected') {
+            const errMsg =
+              outcome.error instanceof Error ? outcome.error.message : 'Bilinmeyen render hatası';
+            failedItems.push({
+              label: `#${scene.orderNumber} ${sceneTitle}`,
+              error: errMsg,
+            });
+          }
+        },
+        onProgress: (prog) => {
+          const totalDoneNow = alreadyReadyCount + prog.succeeded;
+          const totalProcessedNow = alreadyReadyCount + prog.completed;
+          const activeTitle =
+            prog.activeLabels.length > 0
+              ? prog.activeLabels.join(' · ')
+              : prog.lastCompletedLabel || 'Tamamlanıyor...';
+          setMotionRenderProgress({
+            current: totalProcessedNow,
+            total: totalMotion,
+            sceneTitle: activeTitle,
+            completed: totalDoneNow,
+            failed: prog.failed,
+            concurrency: prog.concurrency,
+            etaSeconds: prog.etaSeconds,
+            counterLabel: formatParallelRenderCounter(
+              totalProcessedNow,
+              totalMotion,
+              prog.concurrency
+            ),
+          });
+        },
+        onCheckpoint: async () => {
+          await persistMotionCheckpoint();
+        },
+      });
 
-      if (failedItems.length === 0) {
-        const msg = `${completedCount} / ${totalMotion} animasyon sahnesi 1080p 30fps olarak hazırlandı ve canlı önizlemeye bağlandı${alreadyReadyCount > 0 ? ` (${alreadyReadyCount} hazır atlandı, ${renderedInRun} işlendi)` : ''}.`;
+      // Always persist final timeline.json snapshot after finish or stop
+      await persistMotionCheckpoint();
+
+      if (poolResult.cancelled) {
+        const msg = `⏹️ Animasyon render durduruldu — ${completedCount} / ${totalMotion} hazır animasyon (${renderedInRun} yeni) timeline.json içine kaydedildi.`;
+        setMotionBanner({ kind: 'warning', message: msg });
+        notifyWarning('Animasyon render durduruldu', `${completedCount}/${totalMotion} hazır, ilerleme kaydedildi.`);
+      } else if (failedItems.length === 0) {
+        const msg = `${completedCount} / ${totalMotion} animasyon sahnesi 1080p 30fps olarak (${poolConcurrency} paralel) hazırlandı ve canlı önizlemeye bağlandı${alreadyReadyCount > 0 ? ` (${alreadyReadyCount} hazır atlandı, ${renderedInRun} işlendi)` : ''}.`;
         setMotionBanner({ kind: 'success', message: msg });
         notifySuccess('Animasyon render tamamlandı', msg);
       } else if (renderedInRun > 0 || alreadyReadyCount > 0) {
@@ -1721,7 +1809,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       setMotionBanner({ kind: 'error', message: msg });
       notifyError('Animasyon render hatası', msg);
     } finally {
+      motionRenderAbortRef.current = null;
       setIsRenderingAllMotion(false);
+      setIsStoppingAllMotion(false);
       setMotionRenderProgress(null);
     }
   };
@@ -3106,19 +3196,26 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-400" />
                 <span className="truncate font-medium">
                   {motionRenderProgress
-                    ? `🎬 Animasyonlar Render Ediliyor: ${motionRenderProgress.current} / ${motionRenderProgress.total} (${motionRenderProgress.sceneTitle})...`
+                    ? `🎬 ${motionRenderProgress.counterLabel} — ${motionRenderProgress.sceneTitle}`
                     : '🎬 Timeline kaydediliyor ve hazır animasyonlar kontrol ediliyor...'}
                 </span>
               </div>
-              {motionRenderProgress && (
-                <span className="shrink-0 font-mono text-[11px] tabular-nums text-violet-300">
-                  {Math.round(
-                    (motionRenderProgress.completed / Math.max(1, motionRenderProgress.total)) * 100
-                  )}
-                  % hazır
-                  {motionRenderProgress.failed > 0 ? ` · ${motionRenderProgress.failed} hata` : ''}
-                </span>
-              )}
+              <div className="flex shrink-0 items-center gap-2">
+                {motionRenderProgress && (
+                  <span className="font-mono text-[11px] tabular-nums text-violet-300">
+                    ⏳ {formatEtaLabel(motionRenderProgress.etaSeconds)}
+                    {motionRenderProgress.failed > 0 ? ` · ${motionRenderProgress.failed} hata` : ''}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={isStoppingAllMotion}
+                  onClick={handleStopAllMotionRender}
+                  className="rounded border border-rose-400/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/30 disabled:opacity-50"
+                >
+                  {isStoppingAllMotion ? 'Durduruluyor...' : '⏹️ Durdur'}
+                </button>
+              </div>
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F17]">
               {motionRenderProgress ? (
@@ -3539,12 +3636,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* Live Word-Synced Kinetic Documentary Subtitles */}
+              {/* Live Word-Pill Kinetic Documentary Subtitles */}
               {isKineticActive && activeKineticState && (
                 <div className="pointer-events-none absolute inset-x-4 bottom-5 z-20 flex justify-center sm:inset-x-10 sm:bottom-7">
                   <div
-                    className={`inline-flex max-w-[88%] flex-wrap items-baseline justify-center gap-x-2 gap-y-1 rounded-xl border border-white/[0.12] bg-[#0B0F17]/75 shadow-[0_8px_28px_rgba(0,0,0,0.55)] backdrop-blur-md ${
-                      isFullscreen ? 'px-6 py-3' : 'px-4 py-2 sm:px-5 sm:py-2.5'
+                    className={`inline-flex max-w-[92%] flex-wrap items-center justify-center ${
+                      isFullscreen ? 'gap-x-3 gap-y-2' : 'gap-x-2 gap-y-1.5'
                     }`}
                   >
                     {activeKineticState.group.words.map((w, idx) => {
@@ -3552,18 +3649,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       return (
                         <span
                           key={`${activeKineticState.group.id}_${idx}`}
-                          className={`inline-block origin-center leading-snug tracking-tight transition-all duration-100 ease-out ${
-                            isFullscreen ? 'text-2xl sm:text-3xl' : 'text-sm sm:text-lg'
+                          className={`inline-block origin-center rounded-lg font-bold leading-snug tracking-tight transition-all duration-100 ease-out ${
+                            isFullscreen
+                              ? 'px-3.5 py-1.5 text-[26px] md:text-[32px]'
+                              : 'px-2.5 py-1 text-[18px] md:text-[22px]'
                           } ${
                             isActiveWord
-                              ? 'scale-[1.12] rounded-md bg-[#F5C451]/15 px-1.5 py-0.5 font-bold text-[#F5C451]'
-                              : 'scale-100 font-semibold text-[#E8E6DF]'
+                              ? 'scale-110 bg-[#F5B82E] text-[#111111] shadow-[0_0_18px_rgba(245,184,46,0.55)]'
+                              : 'scale-100 bg-black/65 text-[#F4F1EA] shadow-[0_3px_10px_rgba(0,0,0,0.45)] backdrop-blur-sm'
                           }`}
-                          style={{
-                            textShadow: isActiveWord
-                              ? '0 0 14px rgba(245, 196, 81, 0.55), 0 2px 6px rgba(0,0,0,0.85)'
-                              : '0 1px 4px rgba(0,0,0,0.85)',
-                          }}
                         >
                           {w.text}
                         </span>
@@ -4839,7 +4933,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-300" />
                           <span>
                             {motionRenderProgress
-                              ? `Render: ${motionRenderProgress.current}/${motionRenderProgress.total}`
+                              ? motionRenderProgress.counterLabel
                               : 'Animasyonlar Hazırlanıyor...'}
                           </span>
                         </>

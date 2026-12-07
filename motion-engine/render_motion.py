@@ -36,9 +36,12 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -865,6 +868,7 @@ def _render_html_to_mp4_core(
     out_path: Path,
     *,
     is_custom_html: bool = False,
+    scene_id_hint: str | None = None,
 ) -> dict[str, Any]:
     """Core Playwright -> FFmpeg renderer. Raises on JS error or blank frame when `is_custom_html=True`."""
     if duration_sec <= 0:
@@ -873,12 +877,10 @@ def _render_html_to_mp4_core(
     total_frames = max(1, int(round(duration_sec * FPS)))
     out_path = out_path.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out_path.with_suffix(".tmp.mp4")
-    if tmp_out.exists():
-        try:
-            tmp_out.unlink()
-        except OSError:
-            pass
+    safe_scene_token = sanitize_filename_token(scene_id_hint or out_path.stem)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"motion_{safe_scene_token}_"))
+    tmp_out = tmp_dir / f"{out_path.stem}.mp4"
+    staging_out: Path | None = None
 
     ffmpeg_cmd = [
         "ffmpeg",
@@ -1084,7 +1086,14 @@ def _render_html_to_mp4_core(
         if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError(f"FFmpeg produced empty output file: {tmp_out}")
 
-        os.replace(tmp_out, out_path)
+        try:
+            os.replace(tmp_out, out_path)
+        except OSError:
+            # Cross-device move (e.g., TEMP on C:\ -> project on D:\): stage atomically via unique sibling file
+            staging_out = out_path.parent / f".{out_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4"
+            shutil.copyfile(tmp_out, staging_out)
+            os.replace(staging_out, out_path)
+            staging_out = None
         elapsed = time.perf_counter() - t0
         fps_speed = total_frames / max(0.001, elapsed)
         safe_log(
@@ -1109,9 +1118,9 @@ def _render_html_to_mp4_core(
                 proc.wait(timeout=5)
             except Exception:
                 pass
-        if tmp_out.exists():
+        if staging_out is not None and staging_out.exists():
             try:
-                tmp_out.unlink()
+                staging_out.unlink()
             except OSError:
                 pass
         raise
@@ -1120,6 +1129,7 @@ def _render_html_to_mp4_core(
             context.close()
         except Exception:
             pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def render_html_to_mp4(
@@ -1132,6 +1142,7 @@ def render_html_to_mp4(
     is_custom_html: bool = False,
     search_dirs: list[Path] | None = None,
     extra_spec: dict[str, Any] | None = None,
+    scene_id_hint: str | None = None,
 ) -> dict[str, Any]:
     """
     Render a deterministic 1920x1080 30fps CFR MP4 from an HTML template using virtual time.
@@ -1157,6 +1168,7 @@ def render_html_to_mp4(
             duration_sec,
             out_path,
             is_custom_html=False,
+            scene_id_hint=scene_id_hint,
         )
 
     try:
@@ -1167,6 +1179,7 @@ def render_html_to_mp4(
             duration_sec,
             out_path,
             is_custom_html=True,
+            scene_id_hint=scene_id_hint,
         )
     except Exception as custom_err:
         has_scene_img = bool(
@@ -1187,6 +1200,7 @@ def render_html_to_mp4(
             duration_sec,
             out_path,
             is_custom_html=False,
+            scene_id_hint=scene_id_hint,
         )
         result["fallbackTemplate"] = fallback_tpl
         result["fallbackReason"] = str(custom_err)
@@ -1252,12 +1266,19 @@ def matches_scene_filter(scene: dict[str, Any], index_1based: int, scene_id_filt
 
 
 def save_timeline_atomic(timeline_path: Path, timeline: dict[str, Any]) -> None:
-    """Atomically persists timeline.json via a sibling .tmp file and os.replace."""
-    tmp_tl = timeline_path.with_suffix(".tmp.json")
-    with tmp_tl.open("w", encoding="utf-8") as f:
-        json.dump(timeline, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp_tl, timeline_path)
+    """Atomically persists timeline.json via a unique per-process sibling .tmp file and os.replace."""
+    tmp_tl = timeline_path.parent / f".{timeline_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.json"
+    try:
+        with tmp_tl.open("w", encoding="utf-8") as f:
+            json.dump(timeline, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_tl, timeline_path)
+    finally:
+        if tmp_tl.exists():
+            try:
+                tmp_tl.unlink()
+            except OSError:
+                pass
 
 
 def run_batch_mode(args: argparse.Namespace) -> int:
@@ -1268,7 +1289,7 @@ def run_batch_mode(args: argparse.Namespace) -> int:
         safe_log("ERR", f"Timeline JSON not found: {timeline_path}")
         return 2
 
-    project_dir = timeline_path.parent
+    project_dir = Path(args.project_dir).resolve() if getattr(args, "project_dir", None) else timeline_path.parent
     motion_dir = project_dir / "media" / "motion"
     motion_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1308,6 +1329,8 @@ def run_batch_mode(args: argparse.Namespace) -> int:
 
     rendered_count = 0
     skipped_count = 0
+    processed_results: list[dict[str, Any]] = []
+    no_timeline_write = bool(getattr(args, "no_timeline_write", False))
 
     with sync_playwright() as p:
         browser: Any = None
@@ -1321,7 +1344,17 @@ def run_batch_mode(args: argparse.Namespace) -> int:
 
                 custom_html_rel = motion_spec.get("customHtmlPath")
                 template_name = str(motion_spec.get("template") or "highlighter_doc").strip()
-                data = motion_spec.get("data") if isinstance(motion_spec.get("data"), dict) else {}
+                raw_data = motion_spec.get("data") if isinstance(motion_spec.get("data"), dict) else {}
+                data = dict(raw_data)
+                # Provide non-visual scene narration context so living_photo / cinematic_scene can auto-match actors
+                if not data.get("_sceneContextText"):
+                    ctx_parts = [
+                        str(sc.get("cleanTitle") or sc.get("title") or "").strip(),
+                        str(sc.get("matchedExcerpt") or sc.get("transcriptSnippet") or "").strip(),
+                    ]
+                    ctx_text = " ".join(part for part in ctx_parts if part).strip()
+                    if ctx_text:
+                        data["_sceneContextText"] = ctx_text[:360]
 
                 base_dur = float(sc.get("durationSec") or 5.0)
                 is_last = idx == len(scenes) - 1
@@ -1365,22 +1398,48 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                         is_custom_html=bool(custom_html_rel),
                         search_dirs=[project_dir, project_dir / "media"],
                         extra_spec=motion_spec,
+                        scene_id_hint=str(sc.get("id") or f"scene_{order_num}"),
                     )
                     rendered_count += 1
 
-                # Sync scene metadata and IMMEDIATELY persist timeline.json atomically so progress survives interruptions
+                # Sync scene metadata
+                video_clips = [{"path": rel_path, "durationSec": round(render_dur, 2)}]
                 motion_spec["renderedPath"] = rel_path
                 sc["filename"] = rel_path
-                sc["videoClips"] = [{"path": rel_path, "durationSec": round(render_dur, 2)}]
+                sc["videoClips"] = video_clips
                 sc["status"] = "ready"
-                save_timeline_atomic(timeline_path, timeline)
+                processed_results.append(
+                    {
+                        "id": sc.get("id"),
+                        "orderNumber": order_num,
+                        "template": template_name,
+                        "renderedPath": rel_path,
+                        "videoClips": video_clips,
+                        "status": "ready",
+                    }
+                )
+                if not no_timeline_write:
+                    save_timeline_atomic(timeline_path, timeline)
         finally:
             if browser is not None:
                 browser.close()
 
+    if getattr(args, "result_json", None):
+        result_path = Path(args.result_json).resolve()
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        save_timeline_atomic(
+            result_path,
+            {
+                "ok": True,
+                "renderedCount": rendered_count,
+                "skippedCount": skipped_count,
+                "renderedScenes": processed_results,
+            },
+        )
+
     safe_log(
         "OK",
-        f"Updated {timeline_path.name} (rendered={rendered_count}, skipped={skipped_count}).",
+        f"Processed {timeline_path.name} (rendered={rendered_count}, skipped={skipped_count}, timelineWrite={not no_timeline_write}).",
     )
 
     return 0
@@ -1406,7 +1465,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Batch project mode
     parser.add_argument("--timeline", type=str, default=None, help="Path to project timeline.json (batch mode)")
+    parser.add_argument("--project-dir", type=str, default=None, help="Optional project root dir when --timeline points to an isolated temp snapshot")
     parser.add_argument("--scene-id", type=str, default=None, help="Optional scene id or orderNumber filter (batch mode)")
+    parser.add_argument("--no-timeline-write", action="store_true", help="Do not mutate --timeline on disk (parallel worker safe mode)")
+    parser.add_argument("--result-json", type=str, default=None, help="Optional isolated JSON path to write rendered scene metadata")
     parser.add_argument("--force", action="store_true", help="Re-render existing motion MP4 files in batch mode")
     return parser
 

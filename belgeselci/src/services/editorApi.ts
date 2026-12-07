@@ -1907,6 +1907,128 @@ export function findProblematicSceneRanges(
 }
 
 /**
+ * Selects ONLY genuine critical sync-drift, timing overlap/gap/invalid-duration, or giant-scene ranges
+ * for automatic 1-round post-plan repair — explicitly EXCLUDING clone-only blocks (text similarity only).
+ */
+export function findCriticalAutoRepairRanges(
+  scenes: GeneratedScenePlanItem[],
+  auditReport: SyncAuditResponse | null | undefined,
+  segments: TranscriptSegment[] = [],
+  maxSceneSec = 25
+): ProblematicSceneRange[] {
+  if (!Array.isArray(scenes) || scenes.length === 0 || !auditReport) return [];
+
+  const auditByOrder = new Map<number, SyncSceneAuditItem>();
+  for (const a of auditReport.sceneAudits || []) {
+    auditByOrder.set(a.orderNumber, a);
+  }
+  const giantThresholdSec = Math.max(35, (Number(maxSceneSec) || 25) * 1.75);
+  const flaggedReasonByIdx = new Map<number, Set<string>>();
+
+  const addFlag = (idx: number, reason: string) => {
+    if (idx < 0 || idx >= scenes.length) return;
+    let set = flaggedReasonByIdx.get(idx);
+    if (!set) {
+      set = new Set<string>();
+      flaggedReasonByIdx.set(idx, set);
+    }
+    set.add(reason);
+  };
+
+  // 1) Genuine critical scene audits (sync drift / giant scene) — skip clone-only blocks!
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const audit = auditByOrder.get(sc.orderNumber);
+    if (audit && (audit.severity === 'error' || audit.status === 'drifted')) {
+      const codes = Array.isArray(audit.issueCodes) ? audit.issueCodes : [];
+      const nonCloneCodes = codes.filter((c) => c !== 'clone_block');
+      const isCloneOnly = codes.length > 0 && nonCloneCodes.length === 0;
+      if (!isCloneOnly) {
+        if (codes.includes('giant_scene')) addFlag(i, 'Dev Sahne');
+        if (codes.includes('semantic_drift') || nonCloneCodes.length === 0) {
+          addFlag(i, 'Kritik Senkron Kayması');
+        }
+      }
+    }
+    const dur = Math.max(0, Number(sc.durationSec) || sc.endSec - sc.startSec);
+    if (dur > giantThresholdSec + 1e-6) {
+      addFlag(i, `Dev Sahne (>${Math.round(giantThresholdSec)} sn)`);
+    }
+  }
+
+  // 2) Mathematical timing issues (time overlaps, gaps, invalid durations)
+  const orderToIdx = new Map<number, number>();
+  for (let i = 0; i < scenes.length; i++) {
+    orderToIdx.set(scenes[i].orderNumber, i);
+  }
+  for (const mi of auditReport.mathIssues || []) {
+    if (!mi) continue;
+    const reason =
+      mi.type === 'overlap'
+        ? 'Zaman Çakışması'
+        : mi.type === 'gap'
+          ? 'Zaman Boşluğu'
+          : mi.type === 'invalid_duration'
+            ? 'Geçersiz Sahne Süresi'
+            : 'Zaman Sınır Kayması';
+
+    if (typeof mi.sceneOrderNumber === 'number' && orderToIdx.has(mi.sceneOrderNumber)) {
+      addFlag(orderToIdx.get(mi.sceneOrderNumber)!, reason);
+      continue;
+    }
+    if (typeof mi.atSec === 'number' && Number.isFinite(mi.atSec)) {
+      const matchedIdx = scenes.findIndex(
+        (s) => mi.atSec >= s.startSec - 0.25 && mi.atSec <= s.endSec + 0.25
+      );
+      if (matchedIdx >= 0) {
+        addFlag(matchedIdx, reason);
+      }
+    }
+  }
+
+  const sortedFlagged = Array.from(flaggedReasonByIdx.keys()).sort((a, b) => a - b);
+  if (sortedFlagged.length === 0) return [];
+
+  const ranges: ProblematicSceneRange[] = [];
+  let rStart = sortedFlagged[0];
+  let rEnd = sortedFlagged[0];
+  let reasonAcc = new Set<string>(flaggedReasonByIdx.get(rStart) || []);
+
+  const pushRange = (sIdx: number, eIdx: number, reasons: Set<string>) => {
+    const { startSegIdx, endSegIdx } = resolveSegmentRangeForWindow(scenes, sIdx, eIdx, segments);
+    const rangeStartSec = sIdx === 0 ? 0 : round2(scenes[sIdx - 1].endSec);
+    const rangeEndSec = round2(scenes[eIdx].endSec);
+    ranges.push({
+      startSceneIdx: sIdx,
+      endSceneIdx: eIdx,
+      firstOrderNumber: scenes[sIdx].orderNumber,
+      lastOrderNumber: scenes[eIdx].orderNumber,
+      startSegIdx,
+      endSegIdx,
+      rangeStartSec,
+      rangeEndSec,
+      reasons: Array.from(reasons),
+    });
+  };
+
+  for (let i = 1; i < sortedFlagged.length; i++) {
+    const idx = sortedFlagged[i];
+    if (idx === rEnd + 1) {
+      rEnd = idx;
+      for (const r of flaggedReasonByIdx.get(idx) || []) reasonAcc.add(r);
+    } else {
+      pushRange(rStart, rEnd, reasonAcc);
+      rStart = idx;
+      rEnd = idx;
+      reasonAcc = new Set<string>(flaggedReasonByIdx.get(idx) || []);
+    }
+  }
+  pushRange(rStart, rEnd, reasonAcc);
+
+  return ranges;
+}
+
+/**
  * Splices regenerated scenes strictly into `[startSceneIdx..endSceneIdx]` of `existingScenes`
  * without touching any healthy surrounding scenes, guaranteeing seamless 0-gap, 0-overlap timing
  * from 0.00s to total duration and sequential `orderNumber` (1..N).

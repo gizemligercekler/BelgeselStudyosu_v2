@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   buildKineticCueGroups,
+  computeKineticWordPillLayout,
   extractTimedWordsFromSegments,
   findActiveKineticState,
   generateKineticAss,
@@ -22,6 +23,7 @@ function parseAssTimeToCs(ts: string): number {
 }
 
 function parseDialogueLines(ass: string): Array<{
+  layer: number;
   startCs: number;
   endCs: number;
   style: string;
@@ -39,6 +41,7 @@ function parseDialogueLines(ass: string): Array<{
       rest = rest.slice(idx + 1);
     }
     return {
+      layer: Number(parts[0]),
       startCs: parseAssTimeToCs(parts[1]),
       endCs: parseAssTimeToCs(parts[2]),
       style: parts[3],
@@ -93,26 +96,58 @@ function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
   const ass = generateKineticAss(groups);
   assert.ok(ass.includes('PlayResX: 1920'), '1920px PlayResX olmalı');
   assert.ok(ass.includes('PlayResY: 1080'), '1080px PlayResY olmalı');
-  assert.ok(ass.includes('&H00DFE6E8'), 'Kırık beyaz (#E8E6DF) taban rengi olmalı');
-  assert.ok(ass.includes(',2,120,120,68,1'), 'Alignment=2 ve MarginV=68 olmalı');
+  assert.ok(ass.includes('Style: KineticPillBase,Segoe UI,58,&H3A121418'), 'Koyu yarı-saydam normal kutu stili olmalı');
+  assert.ok(ass.includes('Style: KineticPillActive,Segoe UI,58,&H002EB8F5'), 'Altın aktif kutu stili (#F5B82E -> BGR &H002EB8F5) olmalı');
+  assert.ok(ass.includes('Style: KineticTextBase,Segoe UI,58,&H00EAF1F4'), 'Kırık beyaz (#F4F1EA) kalın metin stili olmalı');
+  assert.ok(ass.includes('Style: KineticTextActive,Segoe UI,58,&H00121212'), 'Koyu obsidyen (#121212) aktif metin stili olmalı');
+  assert.ok(ass.includes(',-1,0,0,0,100,100,0.3,0,1,1.2,1.2,5,0,0,64,1'), 'Bold=-1 ve MarginV=64 olmalı');
   assert.ok(ass.includes('ĞÜŞİÖÇ') && ass.includes('ğüşıöç'), 'Tüm Türkçe karakterler korunmalı');
-  assert.ok(!ass.includes('\\k'), 'Klasik karaoke \\k yerine saf active-word pop kullanılmalı');
+  assert.ok(!ass.includes('\\k'), 'Klasik karaoke \\k yerine 2 katmanlı word-pill kullanılmalı');
+
+  // Verify symmetric non-overlapping pill geometry with 14..18px gap
+  const sampleLayout = computeKineticWordPillLayout(['Göbeklitepe', 'o', 'kitabı', 'ortadan', 'ikiye', 'yırttı.']);
+  assert.ok(sampleLayout.pillGap >= 14 && sampleLayout.pillGap <= 18, `Kutular arası boşluk 14-18px olmalı, gelen: ${sampleLayout.pillGap}`);
+  const leftMargin = sampleLayout.startX;
+  const rightMargin = 1920 - sampleLayout.endX;
+  assert.ok(Math.abs(leftMargin - rightMargin) <= 2, `Satır ekran ortasına simetrik oturmalı: sol=${leftMargin}, sağ=${rightMargin}`);
+  for (let i = 1; i < sampleLayout.items.length; i++) {
+    const gap = sampleLayout.items[i].left - sampleLayout.items[i - 1].right;
+    assert.ok(gap >= 14 && gap <= 18, `Kutular çakışmamalı ve boşluk 14-18px olmalı: ${gap}`);
+  }
 
   const dialogues = parseDialogueLines(ass);
-  assert.ok(dialogues.length >= 13, 'Her kelime dilimi için Dialogue satırı olmalı');
+  assert.ok(dialogues.length >= 26, 'Layer 0 kutular + Layer 1 metinler için Dialogue satırları olmalı');
 
-  let prevEndCs = -1;
-  let activeSliceCount = 0;
+  // Group dialogues by [startCs, endCs] time slice and verify non-overlapping slices and 2-layer structure
+  const bySlice = new Map<string, typeof dialogues>();
   for (const d of dialogues) {
     assert.ok(d.endCs > d.startCs, `Dialogue süresi pozitif olmalı: ${d.startCs}..${d.endCs}`);
-    assert.ok(d.startCs >= prevEndCs, `Dialogue satırları çakışmamalı: prevEnd=${prevEndCs}, curStart=${d.startCs}`);
-    prevEndCs = d.endCs;
+    const key = `${d.startCs}:${d.endCs}`;
+    const arr = bySlice.get(key) || [];
+    arr.push(d);
+    bySlice.set(key, arr);
+  }
+  const orderedSlices = Array.from(bySlice.values()).sort((a, b) => a[0].startCs - b[0].startCs);
+  let prevEndCs = -1;
+  let activeSliceCount = 0;
+  for (const sliceItems of orderedSlices) {
+    const sStart = sliceItems[0].startCs;
+    const sEnd = sliceItems[0].endCs;
+    assert.ok(sStart >= prevEndCs, `Zaman dilimleri çakışmamalı: prevEnd=${prevEndCs}, curStart=${sStart}`);
+    prevEndCs = sEnd;
 
-    const goldMatches = d.text.match(/\\c&H51C4F5&\\fscx112\\fscy112/g) || [];
-    assert.ok(goldMatches.length <= 1, `Aynı anda en fazla 1 aktif kelime vurgulanmalı: ${d.text}`);
-    if (goldMatches.length === 1) {
+    const pillLines = sliceItems.filter((x) => x.layer === 0);
+    const textLines = sliceItems.filter((x) => x.layer === 1);
+    assert.equal(pillLines.length, textLines.length, 'Her kelime için 1 Layer-0 kutu ve 1 Layer-1 metin olmalı');
+    assert.ok(pillLines.every((p) => p.text.includes('\\p1')), 'Layer 0 kutuları ASS vektör çizimi (\\p1) kullanmalı');
+
+    const activePills = pillLines.filter((p) => p.style === 'KineticPillActive');
+    const activeTexts = textLines.filter((t) => t.style === 'KineticTextActive');
+    assert.ok(activePills.length <= 1 && activeTexts.length <= 1, 'Aynı anda en fazla 1 aktif kelime kutusu parlamalı');
+    assert.equal(activePills.length, activeTexts.length, 'Aktif kutu ve aktif metin sayısı eşit olmalı');
+    if (activeTexts.length === 1) {
       activeSliceCount += 1;
-      assert.ok(d.text.includes('{\\r}'), 'Aktif kelimeden sonra kırık beyaza dönüş ({\\r}) olmalı');
+      assert.ok(activeTexts[0].text.includes('\\fscx108\\fscy108'), 'Aktif kelimede \\fscx108\\fscy108 ölçek büyümesi olmalı');
     }
   }
   assert.equal(activeSliceCount, 13, 'Tam olarak 13 aktif kelime vurgu dilimi olmalı');
@@ -126,7 +161,7 @@ function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
   assert.ok(liveAt230, 't=2.30s anında aktif kinetik grup bulunmalı');
   assert.equal(liveAt230.group.words[liveAt230.activeWordIndex]?.text, '9600');
 
-  console.log('✓ Test 1 geçti: Deepgram words[] active-word pop ASS + sıfır çakışma + Türkçe UTF-8');
+  console.log('✓ Test 1 geçti: Modern 2 katmanlı word-pill ASS (58px, altın kutu) + simetri + sıfır çakışma + Türkçe UTF-8');
 }
 
 function runTest2_SegmentOnlyZeroAiInterpolationFallback(): void {
@@ -288,7 +323,105 @@ function runTest3_HighlightsDensityChapterGuardAndSceneOverrides(): void {
   );
 }
 
+function runTest4_DoubleTextGuardOnHighlighterDocScenes(): void {
+  const segments: TranscriptSegment[] = [
+    { startSec: 1.0, endSec: 4.5, text: 'İlk sahnede normal manzara görünür.' },
+    { startSec: 11.0, endSec: 15.0, text: '"Önce tapınak geldi, sonra şehir!" dedi.' },
+    { startSec: 15.5, endSec: 19.0, text: 'Bu tarihi belge her şeyi değiştirdi.' },
+    { startSec: 26.0, endSec: 30.0, text: 'Üçüncü sahnede bozkır ceylanları koşar.' },
+  ];
+
+  const scenes: TimelineScene[] = [
+    {
+      id: 'sc_intro',
+      orderNumber: 1,
+      filename: '01.mp4',
+      cleanTitle: 'Giris',
+      startSec: 0,
+      endSec: 10,
+      durationSec: 10,
+      renderDurationSec: 11,
+      zoomDirection: 'yakinlas',
+      startScale: 1,
+      endScale: 1.08,
+      matchedExcerpt: '',
+      mediaType: 'stock_video',
+    },
+    {
+      id: 'sc_doc',
+      orderNumber: 2,
+      filename: 'media/motion/02_highlighter_doc.mp4',
+      cleanTitle: 'Klaus Schmidt Belgesi',
+      startSec: 10,
+      endSec: 25,
+      durationSec: 15,
+      renderDurationSec: 16,
+      zoomDirection: 'yakinlas',
+      startScale: 1,
+      endScale: 1.0,
+      matchedExcerpt: 'Önce tapınak geldi, sonra şehir!',
+      mediaType: 'motion_graphic',
+      motionSpec: {
+        template: 'highlighter_doc',
+        data: {
+          sourceLabel: 'Klaus Schmidt · 2000',
+          excerpt: 'Önce tapınak geldi, sonra şehir! Bu tarihi belge her şeyi değiştirdi.',
+          highlights: ['Önce tapınak geldi'],
+        },
+      },
+    },
+    {
+      id: 'sc_outro',
+      orderNumber: 3,
+      filename: '03.mp4',
+      cleanTitle: 'Bozkir',
+      startSec: 25,
+      endSec: 35,
+      durationSec: 10,
+      renderDurationSec: 10,
+      zoomDirection: 'uzaklas',
+      startScale: 1.08,
+      endScale: 1,
+      matchedExcerpt: '',
+      mediaType: 'motion_graphic',
+      motionSpec: {
+        template: 'living_photo',
+        data: { title: 'Bozkır' },
+      },
+    },
+  ];
+
+  // Default behavior: kinetic subtitles MUST be automatically skipped during highlighter_doc [10..25s]
+  const allGroupsAuto = buildKineticCueGroups(segments, { mode: 'all', scenes });
+  assert.ok(allGroupsAuto.length >= 2, 'Diğer sahnelerdeki gruplar kalmalı');
+  assert.ok(
+    allGroupsAuto.every((g) => g.endSec <= 10.05 || g.startSec >= 24.95),
+    `highlighter_doc [10..25s] aralığında kinetik altyazı gizlenmeli, sızan: ${JSON.stringify(
+      allGroupsAuto.filter((g) => g.endSec > 10.05 && g.startSec < 24.95)
+    )}`
+  );
+
+  const highlightGroupsAuto = buildKineticCueGroups(segments, { mode: 'highlights', scenes });
+  assert.ok(
+    highlightGroupsAuto.every((g) => g.endSec <= 10.05 || g.startSec >= 24.95),
+    'highlights modunda da highlighter_doc aralığı gizlenmeli'
+  );
+
+  // Explicit user override `kineticSubtitleOverride === 'force_on'` MUST re-enable subtitles on that scene
+  const scenesForceOn = scenes.map((sc) =>
+    sc.id === 'sc_doc' ? { ...sc, kineticSubtitleOverride: 'force_on' as const } : sc
+  );
+  const allGroupsForced = buildKineticCueGroups(segments, { mode: 'all', scenes: scenesForceOn });
+  assert.ok(
+    allGroupsForced.some((g) => g.startSec >= 10 && g.endSec <= 25),
+    'force_on tercihi varsa highlighter_doc sahnesinde altyazı gösterilebilmeli'
+  );
+
+  console.log('✓ Test 4 geçti: highlighter_doc çift-metin koruması + force_on istisnası');
+}
+
 runTest1_DeepgramWordsActivePopAndTurkishChars();
 runTest2_SegmentOnlyZeroAiInterpolationFallback();
 runTest3_HighlightsDensityChapterGuardAndSceneOverrides();
+runTest4_DoubleTextGuardOnHighlighterDocScenes();
 console.log('\nTÜM KİNETİK ALTYAZI TESTLERİ BAŞARIYLA GEÇTİ!');

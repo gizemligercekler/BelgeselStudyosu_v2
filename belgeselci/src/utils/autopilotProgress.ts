@@ -211,3 +211,28 @@ export function computeWeightedOverallProgress(
     totalSteps: steps.length,
   };
 }
+
+/**
+ * Strips decorative ASCII/Unicode box-drawing frames and noisy bot banners
+ * (e.g. `┌─────────── SAHNE #17 (3/36): İlk Kez Kalabalıklaşma 🤖 OTOMATİK ───┐`)
+ * into a crisp, single-line human-readable status string:
+ * `Sahne #17 (3/36): İlk Kez Kalabalıklaşma`.
+ */
+export function cleanAutopilotStatusLine(raw: string | null | undefined): string {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  const cleaned = input
+    // Strip box-drawing & decorative horizontal/vertical border characters
+    .replace(/[┌┐└┘─━│┃┬┴├┤┼═║╔╗╚╝╠╣╦╩╬▀▄█▌▐░▒▓]+/g, ' ')
+    // Strip noisy bot automation suffixes like "🤖 OTOMATİK"
+    .replace(/🤖\s*(?:OTOMAT[İI]K|AUTO(?:MATIC)?)?/giu, ' ')
+    // Strip leading/trailing decorative ASCII dashes, equals, pipes, or bullets
+    .replace(/^[\s\-–—=_|*~•·:]+/, '')
+    .replace(/[\s\-–—=_|*~•·]+$/, '')
+    // Normalize screaming uppercase "SAHNE" prefix to clean Title Case
+    .replace(/\bSAHNE\b/g, 'Sahne')
+    // Collapse whitespace & newlines into a single clean line
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || input;
+}

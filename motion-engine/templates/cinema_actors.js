@@ -14,13 +14,16 @@
  *   - drawTorchFireAndEmbers(ctx, t, opts)
  *   - drawMonumentRise(ctx, t, opts)
  *   - drawAtmosphereLayer(ctx, t, opts)
- *   - drawGuide(ctx, t, duration, opts)  (alias: CinemaActors.guide — documentary professor / guide)
+ *   - drawRunningDeer(ctx, t, opts)        (alias: deer — graceful leaping steppe gazelle/deer herd)
+ *   - drawFallingWheat(ctx, t, opts)       (alias: wheat — swaying golden wheat stalks & drifting grains)
+ *   - drawSoaringVultures(ctx, t, opts)    (alias: vultures — large circling raptors with slotted wingtips)
+ *   - drawGuide(ctx, t, duration, opts)    (alias: CinemaActors.guide — documentary professor / guide)
  *   - renderActorList(ctx, t, actors, width, height, duration)
  */
 (function (globalScope) {
   'use strict';
 
-  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.6') {
+  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.7') {
     return;
   }
 
@@ -2646,12 +2649,644 @@
   guide.state = computeGuideState;
 
   // ---------------------------------------------------------------------------
-  // 10. renderActorList(ctx, t, actors, width, height, duration)
+  // 10. drawRunningDeer(ctx, t, opts) — Leaping Steppe Gazelle / Wild Deer Herd
+  // ---------------------------------------------------------------------------
+  function drawRunningDeer(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const count = clamp(Math.round(Number(opts.count ?? 5)), 1, 16);
+    const baseY = resolveCoord(opts.y, h, 0.81);
+    const dir = resolveDirection(opts.direction);
+    const baseScale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.5);
+    const seed = Number(opts.seed ?? 808);
+    const baseRgb = parseColorRgb(opts.color, [58, 36, 20]);
+    const bellyRgb = parseColorRgb(opts.bellyColor, [148, 110, 68]);
+    const rimColor = opts.rimColor || 'rgba(250, 208, 124, 0.72)';
+    const dustColor = opts.dustColor || 'rgba(222, 182, 122, 0.34)';
+    const opacity = clamp01(Number(opts.opacity ?? 0.94));
+    const time = Number(t) || 0;
+
+    const rng = createRng(seed);
+    const herd = [];
+    for (let i = 0; i < count; i++) {
+      const depth = 0.56 + rng() * 0.62; // 0.56 (horizon) .. 1.18 (near steppe)
+      const spacing = (w * 0.78) / Math.max(1, count);
+      herd.push({
+        depth,
+        x0: w * 0.08 + i * spacing + (rng() - 0.5) * spacing * 0.62,
+        yOff: (depth - 0.86) * 58,
+        phase: rng() * Math.PI * 2,
+        strideFreq: (5.2 + rng() * 1.4) * Math.sqrt(speed),
+        leapAmp: 0.72 + rng() * 0.55,
+        isStag: rng() > 0.45,
+        sizeMul: 0.84 + rng() * 0.3,
+        speedMul: 0.88 + rng() * 0.24,
+      });
+    }
+    herd.sort((a, b) => a.depth - b.depth);
+
+    const spanX = w + 520;
+
+    ctx.save();
+    for (let i = 0; i < herd.length; i++) {
+      const d = herd[i];
+      const runVx = 148 * speed * d.depth * d.speedMul;
+      const x = posMod(d.x0 + dir * runVx * time + 260, spanX) - 260;
+      const groundY = baseY + d.yOff;
+      const s = baseScale * d.depth * d.sizeMul;
+
+      const cycle = time * d.strideFreq + d.phase;
+      const sinC = Math.sin(cycle);
+      const cosC = Math.cos(cycle);
+      // Graceful bounding leap parabola above steppe ground
+      const leapHeight = Math.pow(Math.max(0, sinC), 1.35) * 26 * d.leapAmp;
+      const bodyPitch = -cosC * 0.145;
+      const haze = clamp01(1 - (d.depth - 0.54) * 1.5);
+      const alpha = opacity * lerp(0.98, 0.56, haze);
+
+      const fillRgb = [
+        Math.round(lerp(baseRgb[0], 92, haze * 0.5)),
+        Math.round(lerp(baseRgb[1], 72, haze * 0.5)),
+        Math.round(lerp(baseRgb[2], 54, haze * 0.5)),
+      ];
+      const farLegCol = rgbaStr(
+        [Math.max(0, fillRgb[0] - 16), Math.max(0, fillRgb[1] - 12), Math.max(0, fillRgb[2] - 8)],
+        alpha * 0.84
+      );
+      const nearLegCol = rgbaStr(fillRgb, alpha);
+
+      ctx.save();
+      ctx.translate(x, groundY);
+      ctx.scale(dir * s, s);
+
+      // 1. Dynamic ground contact shadow (shrinks & softens during leap apex)
+      const shadowScale = clamp(1 - leapHeight / 65, 0.45, 1);
+      ctx.fillStyle = `rgba(12, 8, 4, ${(0.34 * alpha * shadowScale).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(-2, 3, 38 * shadowScale, 6.2 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2. Warm golden steppe dust puffs kicked up behind hooves
+      for (let pIdx = 0; pIdx < 3; pIdx++) {
+        const life = posMod(cycle / (Math.PI * 2) + pIdx * 0.33, 1);
+        if (life < 0.82) {
+          const k = life / 0.82;
+          const dx = -30 - k * 54 - pIdx * 10;
+          const dy = -2 - k * 20 - Math.sin(k * Math.PI) * 5;
+          const dr = 6 + k * 20;
+          const da = (1 - k) * 0.42 * alpha;
+          const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
+          dg.addColorStop(0, dustColor);
+          dg.addColorStop(1, 'rgba(222, 182, 122, 0)');
+          ctx.save();
+          ctx.globalAlpha = da * 2.1;
+          ctx.fillStyle = dg;
+          ctx.beginPath();
+          ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // Elevated bounding deer rig
+      ctx.translate(0, -leapHeight);
+      ctx.rotate(bodyPitch);
+
+      function drawDeerLeg(hipX, hipY, legPhase, isFront, strokeCol, widthBase) {
+        const swing = Math.sin(cycle + legPhase);
+        const tuck = Math.max(0, Math.cos(cycle + legPhase));
+        const upperAng = (isFront ? 0.12 : -0.14) + swing * 0.68;
+        const upperLen = isFront ? 22 : 24;
+        const lowerLen = isFront ? 24 : 25;
+        const kneeX = hipX + Math.sin(upperAng) * upperLen;
+        const kneeY = hipY + Math.cos(upperAng) * upperLen;
+        const lowerBend = isFront ? -(0.18 + tuck * 0.85) : 0.22 - tuck * 0.62;
+        const lowerAng = upperAng + lowerBend;
+        const hoofX = kneeX + Math.sin(lowerAng) * lowerLen;
+        const hoofY = kneeY + Math.cos(lowerAng) * lowerLen;
+
+        ctx.strokeStyle = strokeCol;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = widthBase;
+        ctx.beginPath();
+        ctx.moveTo(hipX, hipY);
+        ctx.lineTo(kneeX, kneeY);
+        ctx.stroke();
+
+        ctx.lineWidth = widthBase * 0.68;
+        ctx.beginPath();
+        ctx.moveTo(kneeX, kneeY);
+        ctx.lineTo(hoofX, hoofY);
+        ctx.stroke();
+
+        // Delicate pointed hoof
+        ctx.fillStyle = strokeCol;
+        ctx.beginPath();
+        ctx.ellipse(hoofX + 1.5, hoofY + 0.5, 2.4, 1.5, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Far-side limbs (back right & front right)
+      drawDeerLeg(-24, -44, Math.PI * 0.22, false, farLegCol, 5.2);
+      drawDeerLeg(22, -45, Math.PI * 1.18, true, farLegCol, 4.6);
+
+      // Warm golden-brown body gradient
+      const bodyGrad = ctx.createLinearGradient(0, -68, 0, -34);
+      bodyGrad.addColorStop(0, rgbaStr([Math.min(255, fillRgb[0] + 24), Math.min(255, fillRgb[1] + 18), Math.min(255, fillRgb[2] + 10)], alpha));
+      bodyGrad.addColorStop(0.65, rgbaStr(fillRgb, alpha));
+      bodyGrad.addColorStop(1, rgbaStr(bellyRgb, alpha * 0.88));
+
+      // Sculpted lean gazelle/deer torso + haunch + chest
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath();
+      ctx.moveTo(-30, -52); // rump top
+      ctx.bezierCurveTo(-14, -58, 8, -56, 26, -54); // supple back
+      ctx.quadraticCurveTo(36, -50, 32, -38); // chest
+      ctx.bezierCurveTo(16, -34, -10, -35, -26, -39); // tucked flank
+      ctx.quadraticCurveTo(-36, -42, -30, -52); // hindquarter
+      ctx.closePath();
+      ctx.fill();
+
+      // Flicking pale gazelle tail
+      const tailFlick = Math.sin(cycle * 1.4) * 5;
+      ctx.fillStyle = rgbaStr([236, 214, 174], alpha * 0.88);
+      ctx.beginPath();
+      ctx.moveTo(-30, -50);
+      ctx.quadraticCurveTo(-40, -56 + tailFlick * 0.4, -42, -44 + tailFlick);
+      ctx.quadraticCurveTo(-35, -43, -29, -46);
+      ctx.closePath();
+      ctx.fill();
+
+      // Slender arched neck + sculpted head + pointed ears
+      const neckReach = Math.sin(cycle - 0.5) * 3.5;
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath();
+      ctx.moveTo(19, -53);
+      ctx.quadraticCurveTo(30, -68, 37 + neckReach, -80);
+      // Forehead & slender muzzle
+      ctx.lineTo(50 + neckReach, -76);
+      ctx.quadraticCurveTo(51 + neckReach, -72, 45 + neckReach, -71);
+      ctx.lineTo(36 + neckReach, -71);
+      ctx.quadraticCurveTo(33, -55, 29, -41);
+      ctx.closePath();
+      ctx.fill();
+
+      // Alert pointed ear
+      ctx.fillStyle = nearLegCol;
+      ctx.beginPath();
+      ctx.moveTo(35 + neckReach, -79);
+      ctx.lineTo(29 + neckReach, -90);
+      ctx.lineTo(38 + neckReach, -82);
+      ctx.closePath();
+      ctx.fill();
+
+      // Graceful curved gazelle lyre horns OR branching stag antlers
+      ctx.strokeStyle = rgbaStr([38, 25, 16], alpha * 0.95);
+      ctx.lineCap = 'round';
+      if (d.isStag) {
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(37 + neckReach, -80);
+        ctx.quadraticCurveTo(34 + neckReach, -95, 22 + neckReach, -102);
+        // Antler tines
+        ctx.moveTo(34 + neckReach, -90);
+        ctx.lineTo(41 + neckReach, -96);
+        ctx.moveTo(29 + neckReach, -96);
+        ctx.lineTo(34 + neckReach, -105);
+        ctx.moveTo(25 + neckReach, -100);
+        ctx.lineTo(20 + neckReach, -108);
+        ctx.stroke();
+      } else {
+        // S-curved Anatolian gazelle horns
+        ctx.lineWidth = 1.9;
+        ctx.beginPath();
+        ctx.moveTo(37 + neckReach, -80);
+        ctx.bezierCurveTo(33 + neckReach, -92, 26 + neckReach, -95, 29 + neckReach, -104);
+        ctx.stroke();
+      }
+
+      // Near-side limbs (back left & front left)
+      drawDeerLeg(-22, -43, 0, false, nearLegCol, 5.5);
+      drawDeerLeg(24, -44, Math.PI * 0.92, true, nearLegCol, 4.9);
+
+      // Warm golden sunlit rim light along head, neck & back
+      ctx.strokeStyle = rimColor;
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(-29, -52);
+      ctx.bezierCurveTo(-13, -58, 8, -56, 23, -54);
+      ctx.quadraticCurveTo(31, -68, 37 + neckReach, -80);
+      ctx.lineTo(49 + neckReach, -76);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 11. drawFallingWheat(ctx, t, opts) — Swaying Golden Wheat & Drifting Grains
+  // ---------------------------------------------------------------------------
+  function drawFallingWheat(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const stalkCount = clamp(Math.round(Number(opts.stalkCount ?? opts.count ?? 34)), 8, 80);
+    const grainCount = clamp(Math.round(Number(opts.grainCount ?? 46)), 8, 120);
+    const baseY = resolveCoord(opts.y, h, 1.03);
+    const scale = clamp(Number(opts.scale ?? 1.0), 0.35, 2.5);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.0);
+    const wind = clamp(Number(opts.wind ?? 1.0), -2.5, 2.5);
+    const seed = Number(opts.seed ?? 909);
+    const opacity = clamp01(Number(opts.opacity ?? 0.92));
+    const time = Number(t) || 0;
+
+    const rng = createRng(seed);
+
+    // Pre-generate deterministic golden wheat stalks along the lower edge
+    const stalks = [];
+    for (let i = 0; i < stalkCount; i++) {
+      const depth = 0.45 + rng() * 0.65; // back amber .. front sunlit gold
+      const slotW = (w + 120) / stalkCount;
+      stalks.push({
+        depth,
+        x0: -60 + i * slotW + (rng() - 0.5) * slotW * 0.85,
+        height: (125 + rng() * 140) * depth * scale,
+        lean: (rng() - 0.35) * 32 * scale,
+        phase: rng() * Math.PI * 2,
+        kernels: 6 + Math.floor(rng() * 4),
+        leafSide: rng() > 0.5 ? 1 : -1,
+        warmShift: rng(),
+      });
+    }
+    stalks.sort((a, b) => a.depth - b.depth);
+
+    // Pre-generate deterministic falling & drifting luminous wheat grains/seeds
+    const grains = [];
+    for (let i = 0; i < grainCount; i++) {
+      grains.push({
+        x0: rng() * (w + 260) - 130,
+        y0: rng() * (h + 220) - 110,
+        vy: 38 + rng() * 68,
+        vx: (24 + rng() * 44) * (wind >= 0 ? 1 : -1),
+        flutterAmp: 12 + rng() * 28,
+        flutterFreq: 1.1 + rng() * 1.9,
+        phase: rng() * Math.PI * 2,
+        rot0: rng() * Math.PI * 2,
+        rotSpeed: (rng() - 0.5) * 2.4,
+        size: (3.2 + rng() * 4.4) * scale,
+        alpha: 0.42 + rng() * 0.5,
+        isSpark: rng() > 0.62,
+      });
+    }
+
+    ctx.save();
+
+    // Part A: Gently falling / wind-drifting luminous golden wheat grains & harvest seeds across screen
+    const spanW = w + 260;
+    const spanH = h + 220;
+    for (let i = 0; i < grains.length; i++) {
+      const g = grains[i];
+      const gx =
+        posMod(g.x0 + g.vx * speed * time + Math.sin(time * g.flutterFreq + g.phase) * g.flutterAmp + 130, spanW) -
+        130;
+      const gy = posMod(g.y0 + g.vy * speed * time + 110, spanH) - 110;
+      const shimmer = 0.62 + 0.38 * Math.sin(time * 2.6 + g.phase);
+      const ga = g.alpha * shimmer * opacity;
+
+      ctx.save();
+      ctx.translate(gx, gy);
+      ctx.rotate(g.rot0 + time * g.rotSpeed);
+
+      if (g.isSpark) {
+        // Warm floating sunlit harvest pollen / chaff mote
+        const rad = g.size * 2.1;
+        const rg = ctx.createRadialGradient(0, 0, 0, 0, 0, rad);
+        rg.addColorStop(0, `rgba(255, 236, 168, ${ga.toFixed(3)})`);
+        rg.addColorStop(0.5, `rgba(235, 178, 56, ${(ga * 0.45).toFixed(3)})`);
+        rg.addColorStop(1, 'rgba(235, 178, 56, 0)');
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(0, 0, rad, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Soft sunlit glow behind falling wheat seed
+        const halo = ctx.createRadialGradient(0, 0, 0, 0, 0, g.size * 2.4);
+        halo.addColorStop(0, `rgba(255, 224, 128, ${(ga * 0.38).toFixed(3)})`);
+        halo.addColorStop(1, 'rgba(245, 184, 46, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(0, 0, g.size * 2.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Sculpted golden wheat kernel teardrop
+        ctx.fillStyle = `rgba(246, 202, 88, ${ga.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, g.size * 1.25, g.size * 0.56, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Bright sunlit crease highlight
+        ctx.strokeStyle = `rgba(255, 246, 204, ${(ga * 0.85).toFixed(3)})`;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(-g.size * 0.75, 0);
+        ctx.lineTo(g.size * 0.75, 0);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    // Part B: Swaying golden wheat stalks & detailed ears along bottom foreground edge
+    for (let i = 0; i < stalks.length; i++) {
+      const st = stalks[i];
+      const windWave =
+        Math.sin(time * 1.55 * speed - st.x0 * 0.0042 + st.phase) * 28 * wind * st.depth +
+        Math.sin(time * 2.75 * speed + st.phase * 1.6) * 7 * wind * st.depth;
+      const tipX = st.x0 + st.lean + windWave;
+      const tipY = baseY - st.height;
+      const ctrlX = st.x0 + (tipX - st.x0) * 0.38;
+      const ctrlY = baseY - st.height * 0.58;
+
+      const stAlpha = opacity * lerp(0.55, 0.96, clamp01((st.depth - 0.42) / 0.68));
+      const stemR = Math.round(lerp(138, 212, st.depth * 0.75));
+      const stemG = Math.round(lerp(94, 158, st.depth * 0.75));
+      const stemB = Math.round(lerp(28, 46, st.depth * 0.75));
+
+      // Stalk stem
+      ctx.strokeStyle = `rgba(${stemR}, ${stemG}, ${stemB}, ${stAlpha.toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.4, 2.8 * st.depth * scale);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(st.x0, baseY);
+      ctx.quadraticCurveTo(ctrlX, ctrlY, tipX, tipY);
+      ctx.stroke();
+
+      // Slender arching wheat blade leaf midway up the stalk
+      const leafU = 0.45;
+      const invL = 1 - leafU;
+      const lx = invL * invL * st.x0 + 2 * invL * leafU * ctrlX + leafU * leafU * tipX;
+      const ly = invL * invL * baseY + 2 * invL * leafU * ctrlY + leafU * leafU * tipY;
+      ctx.strokeStyle = `rgba(${stemR + 14}, ${stemG + 12}, ${stemB + 6}, ${(stAlpha * 0.78).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.1, 2.0 * st.depth * scale);
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      ctx.quadraticCurveTo(
+        lx + st.leafSide * 26 * st.depth + windWave * 0.3,
+        ly - 22 * st.depth,
+        lx + st.leafSide * 44 * st.depth + windWave * 0.45,
+        ly + 6 * st.depth
+      );
+      ctx.stroke();
+
+      // Wheat ear (paired golden kernels + delicate sunlit awns along top 34% of stalk)
+      for (let k = 0; k < st.kernels; k++) {
+        const frac = k / Math.max(1, st.kernels - 1);
+        const u = 0.66 + frac * 0.34;
+        const inv = 1 - u;
+        const kx = inv * inv * st.x0 + 2 * inv * u * ctrlX + u * u * tipX;
+        const ky = inv * inv * baseY + 2 * inv * u * ctrlY + u * u * tipY;
+
+        // Tangent angle along Bezier curve
+        const dx = 2 * inv * (ctrlX - st.x0) + 2 * u * (tipX - ctrlX);
+        const dy = 2 * inv * (ctrlY - baseY) + 2 * u * (tipY - ctrlY);
+        const ang = Math.atan2(dy, dx);
+
+        const taper = 1 - frac * 0.32;
+        const krX = 7.2 * st.depth * scale * taper;
+        const krY = 3.2 * st.depth * scale * taper;
+
+        for (let side = -1; side <= 1; side += 2) {
+          const kernAng = ang + side * 0.42;
+          const offX = Math.cos(ang + side * (Math.PI / 2)) * (3.2 * st.depth * scale);
+          const offY = Math.sin(ang + side * (Math.PI / 2)) * (3.2 * st.depth * scale);
+
+          // Delicate golden wheat awn (whisker) extending past kernel
+          ctx.strokeStyle = `rgba(255, 228, 138, ${(stAlpha * 0.46).toFixed(3)})`;
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          ctx.moveTo(kx + offX, ky + offY);
+          ctx.lineTo(
+            kx + offX + Math.cos(kernAng) * (krX * 2.8),
+            ky + offY + Math.sin(kernAng) * (krX * 2.8)
+          );
+          ctx.stroke();
+
+          // Plump golden grain kernel
+          const kCol =
+            st.warmShift > 0.5
+              ? `rgba(246, 198, 78, ${stAlpha.toFixed(3)})`
+              : `rgba(232, 176, 54, ${stAlpha.toFixed(3)})`;
+          ctx.save();
+          ctx.translate(kx + offX, ky + offY);
+          ctx.rotate(kernAng);
+          ctx.fillStyle = kCol;
+          ctx.beginPath();
+          ctx.ellipse(krX * 0.45, 0, krX, krY, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Sunlit golden rim on upper kernels
+          if (st.depth > 0.72) {
+            ctx.fillStyle = `rgba(255, 242, 186, ${(stAlpha * 0.42).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.ellipse(krX * 0.5, -krY * 0.25, krX * 0.65, krY * 0.36, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 12. drawSoaringVultures(ctx, t, opts) — Large Circling Thermal Vultures
+  // ---------------------------------------------------------------------------
+  function drawSoaringVultures(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const count = clamp(Math.round(Number(opts.count ?? 5)), 1, 14);
+    const baseY = resolveCoord(opts.y, h, 0.24);
+    const baseScale = clamp(Number(opts.scale ?? 1.15), 0.35, 3.0);
+    const speed = clamp(Number(opts.speed ?? 0.85), 0.12, 3.0);
+    const seed = Number(opts.seed ?? 707);
+    const baseRgb = parseColorRgb(opts.color, [24, 19, 16]);
+    const rimColor = opts.rimColor || 'rgba(248, 206, 126, 0.62)';
+    const opacity = clamp01(Number(opts.opacity ?? 0.93));
+    const time = Number(t) || 0;
+
+    const rng = createRng(seed);
+    const vultures = [];
+    for (let i = 0; i < count; i++) {
+      const orbitDir = rng() > 0.35 ? 1 : -1;
+      vultures.push({
+        cx: w * (0.2 + rng() * 0.6),
+        cy: baseY + (rng() - 0.5) * h * 0.18,
+        rx: 240 + rng() * 340,
+        ry: 42 + rng() * 72,
+        angle0: rng() * Math.PI * 2,
+        omega: (0.22 + rng() * 0.16) * speed * orbitDir,
+        orbitDir,
+        sizeMul: 0.78 + rng() * 0.44,
+        flapPhase: rng() * 14.0,
+        thermalPhase: rng() * Math.PI * 2,
+      });
+    }
+
+    // Compute live orbital positions & sort back-to-front by orbital depth sin(angle)
+    const rendered = vultures.map((v) => {
+      const ang = v.angle0 + time * v.omega;
+      const cosA = Math.cos(ang);
+      const sinA = Math.sin(ang);
+      const depthNorm = (sinA + 1) * 0.5; // 0 (far arc) .. 1 (near arc)
+      const x = v.cx + cosA * v.rx;
+      const y = v.cy + sinA * v.ry + Math.sin(time * 0.42 + v.thermalPhase) * 14;
+      return { v, ang, cosA, sinA, depthNorm, x, y };
+    });
+    rendered.sort((a, b) => a.depthNorm - b.depthNorm);
+
+    ctx.save();
+    for (let i = 0; i < rendered.length; i++) {
+      const item = rendered[i];
+      const { v, cosA, sinA, depthNorm, x, y } = item;
+
+      const depthScale = lerp(0.62, 1.24, depthNorm);
+      const s = baseScale * depthScale * v.sizeMul;
+      const haze = clamp01(1 - depthNorm * 0.92);
+      const vAlpha = opacity * lerp(0.97, 0.54, haze);
+
+      // Horizontal velocity direction along ellipse: dx/dt = -sin(ang) * rx * omega
+      const vxSign = -sinA * v.orbitDir >= 0 ? 1 : -1;
+      // Natural soaring dihedral bank tilt as raptor turns around thermal
+      const bankAngle = cosA * 0.34 * v.orbitDir;
+      // Rare heavy slow wingbeat (90% locked broad-wing glide)
+      const beatCycle = Math.sin(time * 0.62 + v.flapPhase);
+      const flapAmt = beatCycle > 0.76 ? smoothstep(0.76, 0.96, beatCycle) * Math.sin(time * 3.1 + v.flapPhase) : 0;
+      const wingLift = 8 + flapAmt * 18;
+      const tipLift = 14 + flapAmt * 26;
+
+      const fillCol = rgbaStr(
+        [
+          Math.round(lerp(baseRgb[0], 64, haze * 0.52)),
+          Math.round(lerp(baseRgb[1], 56, haze * 0.52)),
+          Math.round(lerp(baseRgb[2], 58, haze * 0.52)),
+        ],
+        vAlpha
+      );
+      const farWingCol = rgbaStr(
+        [Math.max(0, baseRgb[0] - 8), Math.max(0, baseRgb[1] - 8), Math.max(0, baseRgb[2] - 8)],
+        vAlpha * 0.85
+      );
+
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(vxSign * s, s);
+      ctx.rotate(bankAngle);
+
+      // Helper to draw broad vulture plank-wing with 6 deeply slotted primary finger feathers
+      function drawSlottedWing(signY, wingLen, wingChord, liftAmt, col) {
+        const tipX = signY < 0 ? -wingLen * 0.24 : -wingLen * 0.14;
+        const tipY = signY * wingLen - liftAmt;
+        const leadMidX = 14;
+        const leadMidY = signY * (wingLen * 0.54) - liftAmt * 0.55;
+        const trailMidX = -wingChord;
+        const trailMidY = signY * (wingLen * 0.5) - liftAmt * 0.45;
+
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        // Leading shoulder -> broad wingtip
+        ctx.moveTo(14, signY * 4);
+        ctx.bezierCurveTo(18, leadMidY * 0.45, leadMidX, leadMidY, tipX + 6, tipY);
+
+        // 6 distinct slotted primary wingtip finger feathers (signature griffon vulture silhouette)
+        const fingerCount = 6;
+        for (let f = 0; f < fingerCount; f++) {
+          const frac = f / (fingerCount - 1);
+          const fBaseX = lerp(tipX + 6, tipX - wingChord * 0.72, frac);
+          const fBaseY = lerp(tipY, tipY - signY * 10, frac);
+          const fLen = (11 + (1 - Math.abs(frac - 0.35)) * 7) * (signY < 0 ? 0.9 : 1);
+          const fAngle = signY * (1.28 + frac * 0.46);
+          const fx = fBaseX - Math.sin(frac * 1.2) * 5 + Math.cos(fAngle) * 4;
+          const fy = fBaseY + signY * fLen * 0.82;
+          ctx.lineTo(fx, fy);
+          ctx.lineTo(fBaseX - 3.6, fBaseY - signY * 1.2);
+        }
+
+        // Broad scalloped trailing edge back to body
+        ctx.bezierCurveTo(trailMidX, trailMidY, -wingChord * 0.82, signY * 12, -16, signY * 4);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // 1. Far (upper/inner) sweeping broad wing with slotted primary feathers
+      drawSlottedWing(-1, 66, 23, wingLift * 0.35, farWingCol);
+
+      // 2. Heavy vulture torso + hunched neck/head + broad squared fan tail
+      ctx.fillStyle = fillCol;
+      ctx.beginPath();
+      // Hooked raptor beak & hunched bare head
+      ctx.moveTo(31, 3);
+      ctx.quadraticCurveTo(28, -4, 21, -4.5);
+      // Heavy feathered shoulder ruff & broad back
+      ctx.quadraticCurveTo(12, -9.5, -6, -6.5);
+      ctx.lineTo(-22, -4);
+      // Broad short squared vulture fan tail
+      ctx.lineTo(-37, -11);
+      ctx.lineTo(-40, 0);
+      ctx.lineTo(-37, 11);
+      ctx.lineTo(-22, 5.5);
+      // Deep chest & throat
+      ctx.quadraticCurveTo(6, 9.5, 22, 4);
+      ctx.quadraticCurveTo(27, 4, 31, 3);
+      ctx.closePath();
+      ctx.fill();
+
+      // 3. Near (foreground) massive plank wing with 6 deeply slotted wingtip feathers
+      drawSlottedWing(1, 78, 27, -tipLift * 0.35, fillCol);
+
+      // 4. Warm golden sunlight catching upper wing camber & head during thermal bank
+      const sunCatch = clamp01(0.45 + 0.55 * Math.abs(cosA));
+      ctx.strokeStyle = rimColor;
+      ctx.globalAlpha = vAlpha * 0.72 * sunCatch;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(28, -1.5);
+      ctx.quadraticCurveTo(18, -6.5, 10, -5);
+      ctx.bezierCurveTo(16, -24, 14, -44, -10, -64 - wingLift * 0.35);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 13. renderActorList(ctx, t, actors, width, height, duration)
   // ---------------------------------------------------------------------------
   const ACTOR_ALIASES = {
     bird_flock: 'bird_flock',
     birds: 'bird_flock',
-    vultures: 'bird_flock',
+    vultures: 'vultures',
+    soaring_vultures: 'vultures',
+    raptors: 'vultures',
+    akbaba: 'vultures',
+    akbabalar: 'vultures',
+    deer: 'deer',
+    running_deer: 'deer',
+    gazelle: 'deer',
+    ceylan: 'deer',
+    geyik: 'deer',
+    wheat: 'wheat',
+    falling_wheat: 'wheat',
+    golden_wheat: 'wheat',
+    grain: 'wheat',
+    bugday: 'wheat',
+    'buğday': 'wheat',
     walking_caravan: 'walking_caravan',
     caravan: 'walking_caravan',
     humans: 'walking_caravan',
@@ -2702,7 +3337,6 @@
       const opts = Object.assign({ width: w, height: h, duration: dur, seed: 100 + i * 73 }, raw);
       if (rawType === 'campfire' && !opts.style) opts.style = 'campfire';
       if (rawType === 'embers' && !opts.style) opts.style = 'embers_only';
-      if (rawType === 'vultures' && opts.soaring === undefined) opts.soaring = true;
       if (
         (rawType === 'god_rays' ||
           rawType === 'clouds' ||
@@ -2719,6 +3353,15 @@
         switch (canonical) {
           case 'bird_flock':
             drawBirdFlock(ctx, t, opts);
+            break;
+          case 'vultures':
+            drawSoaringVultures(ctx, t, opts);
+            break;
+          case 'deer':
+            drawRunningDeer(ctx, t, opts);
+            break;
+          case 'wheat':
+            drawFallingWheat(ctx, t, opts);
             break;
           case 'walking_caravan':
             drawWalkingCaravan(ctx, t, opts);
@@ -2752,9 +3395,12 @@
   }
 
   globalScope.CinemaActors = {
-    __version: '3.6',
+    __version: '3.7',
     ACTOR_TYPES: [
       'bird_flock',
+      'vultures',
+      'deer',
+      'wheat',
       'walking_caravan',
       'sailing_ship',
       'aircraft_route',
@@ -2766,6 +3412,9 @@
     ],
     createRng,
     drawBirdFlock,
+    drawSoaringVultures,
+    drawRunningDeer,
+    drawFallingWheat,
     drawWalkingCaravan,
     drawSailingShip,
     drawAircraftRoute,

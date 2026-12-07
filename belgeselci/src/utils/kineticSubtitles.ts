@@ -44,14 +44,41 @@ export interface KineticSubtitleBuildOptions {
 export interface KineticAssOptions {
   fontName?: string;
   fontSize?: number;
-  /** Calm word color in #RRGGBB (default #E8E6DF off-white). */
+  /** Calm word text color in #RRGGBB (default #F4F1EA warm off-white). */
   baseColorHex?: string;
-  /** Active spoken word color in #RRGGBB (default #F5C451 warm documentary gold). */
+  /** Active spoken word text color in #RRGGBB (default #121212 high-contrast dark obsidian). */
   activeColorHex?: string;
-  /** Active spoken word scale percentage (default 112 -> \fscx112\fscy112). */
+  /** Active spoken word pill background color in #RRGGBB (default #F5B82E vibrant warm amber/gold). */
+  activePillColorHex?: string;
+  /** Active spoken word scale percentage (default 108 -> \fscx108\fscy108). */
   activeScalePct?: number;
-  /** Bottom vertical margin in 1080p pixels (default 68; clear of lower-left chapters.ass). */
+  /** Bottom vertical margin in 1080p pixels (default 64; clear of lower-left chapters.ass). */
   marginV?: number;
+  /** Horizontal gap between adjacent word pills in pixels (default 16; clamped 14..18). */
+  pillGapPx?: number;
+}
+
+export interface KineticWordPillLayoutItem {
+  word: string;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+  top: number;
+  centerX: number;
+  centerY: number;
+}
+
+export interface KineticWordPillLineLayout {
+  items: KineticWordPillLayoutItem[];
+  totalWidth: number;
+  startX: number;
+  endX: number;
+  pillGap: number;
+  pillHeight: number;
+  pillRadius: number;
+  effectiveFontSize: number;
+  centerY: number;
 }
 
 export interface ActiveKineticPreviewState {
@@ -361,6 +388,37 @@ function partitionUtteranceIntoCleanChunks(
   return chunks;
 }
 
+function isTextHeavyDocumentScene(scene: TimelineScene | undefined): boolean {
+  if (!scene) return false;
+  const tpl = String(scene.motionSpec?.template || '')
+    .trim()
+    .toLowerCase();
+  if (tpl === 'highlighter_doc') return true;
+  if (scene.mediaType === 'motion_graphic') {
+    const data = scene.motionSpec?.data as Record<string, unknown> | undefined;
+    if (data && typeof data.excerpt === 'string' && data.excerpt.trim().length >= 30) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function overlapsTextHeavyDocumentScene(
+  startSec: number,
+  endSec: number,
+  scenes: TimelineScene[] | undefined
+): boolean {
+  if (!scenes || scenes.length === 0) return false;
+  for (const sc of scenes) {
+    if (!isTextHeavyDocumentScene(sc)) continue;
+    if (sc.kineticSubtitleOverride === 'force_on') continue;
+    if (endSec > sc.startSec + 0.05 && startSec < sc.endSec - 0.05) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function findSceneIndexAtTime(scenes: TimelineScene[] | undefined, t: number): number {
   if (!scenes || scenes.length === 0) return -1;
   for (let i = 0; i < scenes.length; i++) {
@@ -491,6 +549,17 @@ export function buildKineticCueGroups(
       }
 
       const forceOn = scene?.kineticSubtitleOverride === 'force_on';
+
+      // Smart double-text protection: automatically suppress kinetic subtitles over text-heavy
+      // document cards (`highlighter_doc` or excerpt document cards) unless user explicitly sets `force_on`.
+      if (
+        !forceOn &&
+        (isTextHeavyDocumentScene(scene) ||
+          overlapsTextHeavyDocumentScene(startSec, endSec, options.scenes))
+      ) {
+        continue;
+      }
+
       const text = joinWordsText(chunk);
       const isWholeUtterance = chunks.length === 1;
       const { score, reasons } = scoreHighlightGroup(
@@ -666,22 +735,6 @@ function hexToAssAlphaBgr(hex: string, opacityPct = 100): string {
   return `&H${toHex(alpha)}${toHex(b)}${toHex(g)}${toHex(r)}`;
 }
 
-function hexToAssInlineBgr(hex: string): string {
-  const clean = (hex || '#F5C451').replace('#', '').trim();
-  const full =
-    clean.length === 3
-      ? clean
-          .split('')
-          .map((c) => c + c)
-          .join('')
-      : clean.padEnd(6, '0');
-  const r = parseInt(full.slice(0, 2), 16) || 0;
-  const g = parseInt(full.slice(2, 4), 16) || 0;
-  const b = parseInt(full.slice(4, 6), 16) || 0;
-  const toHex = (n: number) => n.toString(16).toUpperCase().padStart(2, '0');
-  return `&H${toHex(b)}${toHex(g)}${toHex(r)}&`;
-}
-
 function formatAssCentiseconds(totalCs: number): string {
   const safeCs = Math.max(0, Math.round(totalCs));
   const cs = safeCs % 100;
@@ -703,13 +756,244 @@ function escapeAssTextPreserveTurkish(raw: string): string {
 }
 
 /**
- * Generates a 1920x1080 UTF-8 `.ASS` kinetic subtitle script (`kinetic_subtitles.ass`).
+ * Proportional character width factors (in em units of fontSize) calibrated for
+ * Bold Segoe UI / Arial at 1920x1080, including full Turkish character metrics.
+ */
+const CHAR_WIDTH_EM_TABLE: Record<string, number> = {
+  // Very narrow
+  i: 0.30,
+  ı: 0.30,
+  l: 0.30,
+  I: 0.34,
+  İ: 0.34,
+  j: 0.32,
+  '|': 0.28,
+  '.': 0.30,
+  ',': 0.30,
+  ':': 0.30,
+  ';': 0.32,
+  '!': 0.34,
+  "'": 0.28,
+  '’': 0.28,
+  '‘': 0.28,
+  '`': 0.30,
+  // Narrow
+  f: 0.38,
+  t: 0.40,
+  r: 0.42,
+  '(': 0.38,
+  ')': 0.38,
+  '[': 0.38,
+  ']': 0.38,
+  '"': 0.44,
+  '“': 0.46,
+  '”': 0.46,
+  '-': 0.42,
+  '–': 0.52,
+  '—': 0.72,
+  '/': 0.44,
+  ' ': 0.30,
+  // Standard lowercase (including Turkish)
+  a: 0.57,
+  b: 0.62,
+  c: 0.53,
+  ç: 0.53,
+  d: 0.62,
+  e: 0.57,
+  g: 0.62,
+  ğ: 0.62,
+  h: 0.61,
+  k: 0.56,
+  n: 0.61,
+  o: 0.62,
+  ö: 0.62,
+  p: 0.62,
+  q: 0.62,
+  s: 0.50,
+  ş: 0.50,
+  u: 0.61,
+  ü: 0.61,
+  v: 0.55,
+  x: 0.55,
+  y: 0.56,
+  z: 0.52,
+  // Wide lowercase
+  m: 0.90,
+  w: 0.84,
+  // Digits & symbols
+  '0': 0.60,
+  '1': 0.56,
+  '2': 0.60,
+  '3': 0.60,
+  '4': 0.60,
+  '5': 0.60,
+  '6': 0.60,
+  '7': 0.60,
+  '8': 0.60,
+  '9': 0.60,
+  '%': 0.86,
+  '?': 0.54,
+  '…': 0.84,
+  '«': 0.56,
+  '»': 0.56,
+  // Uppercase (including Turkish)
+  A: 0.70,
+  B: 0.66,
+  C: 0.67,
+  Ç: 0.67,
+  D: 0.74,
+  E: 0.58,
+  F: 0.55,
+  G: 0.74,
+  Ğ: 0.74,
+  H: 0.75,
+  J: 0.44,
+  K: 0.66,
+  L: 0.55,
+  M: 0.94,
+  N: 0.78,
+  O: 0.78,
+  Ö: 0.78,
+  P: 0.64,
+  Q: 0.78,
+  R: 0.67,
+  S: 0.60,
+  Ş: 0.60,
+  T: 0.62,
+  U: 0.73,
+  Ü: 0.73,
+  V: 0.68,
+  W: 0.98,
+  X: 0.68,
+  Y: 0.64,
+  Z: 0.62,
+};
+
+export function estimateWordPixelWidth(word: string, fontSize: number): number {
+  let emSum = 0;
+  for (const ch of word) {
+    const known = CHAR_WIDTH_EM_TABLE[ch];
+    if (known !== undefined) {
+      emSum += known;
+    } else if (ch >= 'A' && ch <= 'Z') {
+      emSum += 0.70;
+    } else {
+      emSum += 0.60;
+    }
+  }
+  // Small safety multiplier (1.06) accounts for bold stroke weight & kerning variance so text never clips its pill
+  return Math.max(fontSize * 0.45, emSum * fontSize * 1.06);
+}
+
+/**
+ * Generates an ASS `\p1` rounded-rectangle vector path from (0,0) to (width,height).
+ */
+export function buildAssRoundedRectPath(width: number, height: number, radius: number): string {
+  const w = Math.max(12, Math.round(width));
+  const h = Math.max(12, Math.round(height));
+  const r = Math.max(2, Math.min(Math.round(radius), Math.floor(w / 2), Math.floor(h / 2)));
+  const k = Math.round(r * 0.5523);
+  return [
+    `m ${r} 0`,
+    `l ${w - r} 0`,
+    `b ${w - r + k} 0 ${w} ${r - k} ${w} ${r}`,
+    `l ${w} ${h - r}`,
+    `b ${w} ${h - r + k} ${w - r + k} ${h} ${w - r} ${h}`,
+    `l ${r} ${h}`,
+    `b ${r - k} ${h} 0 ${h - r + k} 0 ${h - r}`,
+    `l 0 ${r}`,
+    `b 0 ${r - k} ${r - k} 0 ${r} 0`,
+  ].join(' ');
+}
+
+/**
+ * Computes symmetric, non-overlapping 1920x1080 word-pill geometry for a single cue line.
+ * Guarantees crisp 14..18px gaps between pills and horizontal symmetry around x=960.
+ */
+export function computeKineticWordPillLayout(
+  words: string[],
+  options: {
+    fontSize?: number;
+    marginV?: number;
+    pillGapPx?: number;
+    playResX?: number;
+    playResY?: number;
+  } = {}
+): KineticWordPillLineLayout {
+  const playResX = options.playResX ?? 1920;
+  const playResY = options.playResY ?? 1080;
+  const baseFontSize = Math.max(36, Math.min(72, Math.round(options.fontSize ?? 58)));
+  const marginV = Math.max(40, Math.min(140, Math.round(options.marginV ?? 64)));
+  const pillGap = Math.max(14, Math.min(18, Math.round(options.pillGapPx ?? 16)));
+  const maxSafeWidth = playResX - 160; // >= 80px safe margin on each side
+
+  const measureWithFont = (fs: number) => {
+    const padX = Math.max(14, Math.round(fs * 0.36));
+    const pillHeight = Math.round(fs * 1.44);
+    const pillWidths = words.map((w) =>
+      Math.max(Math.round(fs * 1.1), Math.round(estimateWordPixelWidth(w, fs) + padX * 2))
+    );
+    const totalWidth =
+      pillWidths.reduce((sum, pw) => sum + pw, 0) + Math.max(0, words.length - 1) * pillGap;
+    return { padX, pillHeight, pillWidths, totalWidth };
+  };
+
+  let effectiveFontSize = baseFontSize;
+  let measured = measureWithFont(effectiveFontSize);
+  if (measured.totalWidth > maxSafeWidth && words.length > 0) {
+    const ratio = maxSafeWidth / measured.totalWidth;
+    effectiveFontSize = Math.max(34, Math.floor(baseFontSize * ratio));
+    measured = measureWithFont(effectiveFontSize);
+  }
+
+  const startX = Math.round((playResX - measured.totalWidth) / 2);
+  const bottomY = playResY - marginV;
+  const pillTop = bottomY - measured.pillHeight;
+  const centerY = Math.round(pillTop + measured.pillHeight / 2);
+  const pillRadius = Math.max(10, Math.min(18, Math.round(measured.pillHeight * 0.20)));
+
+  const items: KineticWordPillLayoutItem[] = [];
+  let cursorX = startX;
+  for (let i = 0; i < words.length; i++) {
+    const w = measured.pillWidths[i];
+    const left = cursorX;
+    const right = left + w;
+    items.push({
+      word: words[i],
+      left,
+      right,
+      width: w,
+      height: measured.pillHeight,
+      top: pillTop,
+      centerX: Math.round(left + w / 2),
+      centerY,
+    });
+    cursorX = right + pillGap;
+  }
+
+  return {
+    items,
+    totalWidth: measured.totalWidth,
+    startX,
+    endX: startX + measured.totalWidth,
+    pillGap,
+    pillHeight: measured.pillHeight,
+    pillRadius,
+    effectiveFontSize,
+    centerY,
+  };
+}
+
+/**
+ * Generates a 1920x1080 UTF-8 `.ASS` kinetic word-pill subtitle script (`kinetic_subtitles.ass`).
  *
- * Uses strictly non-overlapping per-word `Dialogue` slices so ONLY the word being spoken
- * at that exact millisecond pops with warm documentary gold (`#F5C451`), subtle 112% scale
- * (`\fscx112\fscy112`), and bold emphasis, then immediately returns to calm off-white (`#E8E6DF`).
- * 100% compatible with all libass / FFmpeg builds and positioned bottom-center (`Alignment=2, MarginV=68`)
- * to stay cleanly clear of lower-left `chapters.ass`.
+ * Uses a 100% libass/FFmpeg-compatible 2-layer architecture:
+ * - Layer 0: Positioned rounded-rectangle vector pills (`\p1`) per word — dark translucent
+ *   `&H3A121418` for calm words, vibrant warm gold `&H002EB8F5` (`#F5B82E` in ASS BGR) for the
+ *   currently spoken word — with clean 16px inter-pill spacing and zero overlap.
+ * - Layer 1: Crisp bold (`Fontsize: 58`, `Bold: -1`) word text centered at the exact same `(x, y)`
+ *   coordinates — off-white `&H00EAF1F4` (`#F4F1EA`) on calm pills, high-contrast dark obsidian
+ *   `&H00121212` (`#121212`) + subtle `\fscx108\fscy108` pop on the active gold pill.
  */
 export function generateKineticAss(
   groups: KineticCueGroup[],
@@ -719,19 +1003,18 @@ export function generateKineticAss(
     return '';
   }
 
-  const fontName = (options.fontName || 'Segoe UI Semibold').replace(/,/g, '').trim() || 'Segoe UI Semibold';
-  const fontSize = Math.max(32, Math.min(68, Math.round(options.fontSize ?? 48)));
-  const baseColorAss = hexToAssAlphaBgr(options.baseColorHex || '#E8E6DF', 100);
-  const activeInlineColor = hexToAssInlineBgr(options.activeColorHex || '#F5C451');
-  const activeScale = Math.max(104, Math.min(125, Math.round(options.activeScalePct ?? 112)));
-  const marginV = Math.max(40, Math.min(140, Math.round(options.marginV ?? 68)));
-
-  // Soft translucent dark outline + crisp drop shadow (BorderStyle=1 avoids per-run box seam glitches on active word scale)
-  const outlineCol = '&H26080C14';
-  const shadowCol = '&H96000000';
+  const fontName = (options.fontName || 'Segoe UI').replace(/,/g, '').trim() || 'Segoe UI';
+  const fontSize = Math.max(36, Math.min(72, Math.round(options.fontSize ?? 58)));
+  const baseTextColorAss = hexToAssAlphaBgr(options.baseColorHex || '#F4F1EA', 100);
+  const activeTextColorAss = hexToAssAlphaBgr(options.activeColorHex || '#121212', 100);
+  const activePillColorAss = hexToAssAlphaBgr(options.activePillColorHex || '#F5B82E', 100);
+  const basePillColorAss = '&H3A121418';
+  const activeScale = Math.max(104, Math.min(118, Math.round(options.activeScalePct ?? 108)));
+  const marginV = Math.max(40, Math.min(140, Math.round(options.marginV ?? 64)));
+  const pillGapPx = Math.max(14, Math.min(18, Math.round(options.pillGapPx ?? 16)));
 
   const header = `[Script Info]
-Title: Belgesel Kurgu Asistani - Kinetik Belgesel Altyazisi (1080p)
+Title: Belgesel Kurgu Asistani - Modern Kutulu Kinetik Altyazi (1080p)
 ScriptType: v4.00+
 PlayResX: 1920
 PlayResY: 1080
@@ -740,7 +1023,10 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: KineticBase,${fontName},${fontSize},${baseColorAss},${baseColorAss},${outlineCol},${shadowCol},0,0,0,0,100,100,0.4,0,1,3.2,2.6,2,120,120,${marginV},1
+Style: KineticPillBase,${fontName},${fontSize},${basePillColorAss},${basePillColorAss},&H55000000,&H88000000,0,0,0,0,100,100,0,0,1,1,2,7,0,0,0,1
+Style: KineticPillActive,${fontName},${fontSize},${activePillColorAss},${activePillColorAss},&H401A7CB8,&H80000000,0,0,0,0,100,100,0,0,1,1.5,3,7,0,0,0,1
+Style: KineticTextBase,${fontName},${fontSize},${baseTextColorAss},${baseTextColorAss},&H70080A0E,&H90000000,-1,0,0,0,100,100,0.3,0,1,1.2,1.2,5,0,0,${marginV},1
+Style: KineticTextActive,${fontName},${fontSize},${activeTextColorAss},${activeTextColorAss},&H00000000,&H00000000,-1,0,0,0,100,100,0.3,0,1,0,0,5,0,0,${marginV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;
@@ -751,14 +1037,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 
   if (sortedGroups.length === 0) return '';
 
-  const activeOpenTag = `{\\b1\\c${activeInlineColor}\\fscx${activeScale}\\fscy${activeScale}}`;
-  const activeCloseTag = `{\\r}`;
-
   interface PendingSlice {
     startCs: number;
     endCs: number;
     activeWordIdx: number; // -1 = calm neutral pause slice
+    rawWords: string[];
     escapedWords: string[];
+    layout: KineticWordPillLineLayout;
     isGroupFirst: boolean;
     isGroupLast: boolean;
   }
@@ -767,7 +1052,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
   let cursorEndCs = 0;
 
   for (const group of sortedGroups) {
-    const escapedWords = group.words.map((w) => escapeAssTextPreserveTurkish(w.text));
+    const rawWords = group.words.map((w) => w.text.replace(/\r?\n/g, ' ').trim());
+    const escapedWords = rawWords.map((w) => escapeAssTextPreserveTurkish(w));
+    const layout = computeKineticWordPillLayout(rawWords, {
+      fontSize,
+      marginV,
+      pillGapPx,
+    });
     const groupSlices: PendingSlice[] = [];
 
     for (let i = 0; i < group.words.length; i++) {
@@ -778,13 +1069,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       const startCs = Math.max(cursorEndCs, rawStartCs);
 
       // If there is an inter-word gap inside the same group, emit a calm neutral slice
-      // so the previous word immediately returns to off-white without flickering the line
+      // so the previous word immediately returns to its dark pill without flickering the line
       if (i > 0 && groupSlices.length > 0 && startCs > cursorEndCs) {
         groupSlices.push({
           startCs: cursorEndCs,
           endCs: startCs,
           activeWordIdx: -1,
+          rawWords,
           escapedWords,
+          layout,
           isGroupFirst: false,
           isGroupLast: false,
         });
@@ -802,7 +1095,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         startCs,
         endCs,
         activeWordIdx: i,
+        rawWords,
         escapedWords,
+        layout,
         isGroupFirst: false,
         isGroupLast: false,
       });
@@ -826,17 +1121,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 
     const fadeIn = sl.isGroupFirst && durCs >= 14 ? 70 : 0;
     const fadeOut = sl.isGroupLast && durCs >= 16 ? 90 : 0;
-    const fadPrefix = fadeIn > 0 || fadeOut > 0 ? `{\\fad(${fadeIn},${fadeOut})}` : '';
+    const fadTag = fadeIn > 0 || fadeOut > 0 ? `\\fad(${fadeIn},${fadeOut})` : '';
+    const startTs = formatAssCentiseconds(sl.startCs);
+    const endTs = formatAssCentiseconds(sl.endCs);
+    const fsOverride =
+      sl.layout.effectiveFontSize !== fontSize ? `\\fs${sl.layout.effectiveFontSize}` : '';
 
-    const renderedLine = sl.escapedWords
-      .map((wordText, idx) =>
-        idx === sl.activeWordIdx ? `${activeOpenTag}${wordText}${activeCloseTag}` : wordText
-      )
-      .join(' ');
+    // Active pill grows subtly around its center while preserving >= 14px clean gap to neighbors
+    const activeGrowX = Math.max(0, Math.min(2, Math.floor((sl.layout.pillGap - 12) / 2)));
+    const activeGrowY = 3;
 
-    events.push(
-      `Dialogue: 5,${formatAssCentiseconds(sl.startCs)},${formatAssCentiseconds(sl.endCs)},KineticBase,,0,0,0,,${fadPrefix}${renderedLine}`
-    );
+    // Layer 0: Individual rounded pill boxes
+    for (let idx = 0; idx < sl.layout.items.length; idx++) {
+      const box = sl.layout.items[idx];
+      const isActive = idx === sl.activeWordIdx;
+      const drawW = isActive ? box.width + activeGrowX * 2 : box.width;
+      const drawH = isActive ? box.height + activeGrowY * 2 : box.height;
+      const posX = isActive ? box.left - activeGrowX : box.left;
+      const posY = isActive ? box.top - activeGrowY : box.top;
+      const pathStr = buildAssRoundedRectPath(drawW, drawH, sl.layout.pillRadius);
+      const pillStyle = isActive ? 'KineticPillActive' : 'KineticPillBase';
+      events.push(
+        `Dialogue: 0,${startTs},${endTs},${pillStyle},,0,0,0,,{${fadTag}\\an7\\pos(${posX},${posY})\\p1}${pathStr}{\\p0}`
+      );
+    }
+
+    // Layer 1: Crisp bold word text centered at identical (centerX, centerY)
+    for (let idx = 0; idx < sl.layout.items.length; idx++) {
+      const box = sl.layout.items[idx];
+      const isActive = idx === sl.activeWordIdx;
+      const textStyle = isActive ? 'KineticTextActive' : 'KineticTextBase';
+      const scaleTag = isActive ? `\\fscx${activeScale}\\fscy${activeScale}` : '';
+      const wordText = sl.escapedWords[idx];
+      events.push(
+        `Dialogue: 1,${startTs},${endTs},${textStyle},,0,0,0,,{${fadTag}\\an5\\pos(${box.centerX},${box.centerY})${fsOverride}${scaleTag}}${wordText}`
+      );
+    }
   }
 
   return `${header}\n${events.join('\n')}\n`;
