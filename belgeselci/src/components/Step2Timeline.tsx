@@ -1053,7 +1053,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const totalConverted =
         (res.convertedToAiImageCount || 0) + (res.convertedToMotionBackdropCount || 0);
 
-      if (res.aiCuratorUsed && res.summaryText && (res.filledCount > 0 || totalConverted > 0 || (res.motionBackdropArchiveCount || 0) > 0)) {
+      if (
+        (res.aiCuratorUsed || (res.convertedToLivingPhotoCount || 0) > 0) &&
+        res.summaryText &&
+        (res.filledCount > 0 || totalConverted > 0 || (res.motionBackdropArchiveCount || 0) > 0)
+      ) {
         const msg = `🧠 ${res.summaryText}${res.failedCount > 0 ? ` (${res.failedCount} hata)` : ''}.`;
         setAutoFillBanner({ kind: res.failedCount > 0 ? 'warning' : 'success', message: msg });
         if (res.failedCount > 0) {
@@ -1115,7 +1119,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         const resultById = new Map(res.results.map((r) => [r.sceneId, r]));
         const nextScenes = scenes.map((sc) => {
           const match = resultById.get(sc.id);
-          if (!match || !match.videoClips || match.videoClips.length === 0) return sc;
+          if (!match) return sc;
+          if (match.convertedToLivingPhoto && match.convertedMotionSpec) {
+            return {
+              ...sc,
+              mediaType: 'motion_graphic' as const,
+              filename: '',
+              videoClips: [],
+              imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
+              motionSpec: match.convertedMotionSpec,
+              status: 'pending' as const,
+            };
+          }
+          if (!match.videoClips || match.videoClips.length === 0) return sc;
           return {
             ...sc,
             filename: sc.filename || match.videoClips[0].path,
@@ -1136,7 +1152,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       }
 
       if (res.updatedCount > 0) {
-        const msg = `🔗 ${res.updatedCount}/${res.shortScenesCount} kısa video sahnesine ⭐ Kendi Arşivim'den toplam ${res.addedClipsCount} ek klip eklendi${res.timelineSaved ? ' ve timeline.json güncellendi' : ''}.${res.shortScenesCount > res.updatedCount ? ' Kalan kısa sahneler 0-loop slow-mo + Ken Burns ile korunacak.' : ''}`;
+        const msg = res.summaryText
+          ? `🔗 ${res.summaryText}${res.timelineSaved ? ' ve timeline.json güncellendi' : ''}.`
+          : `🔗 ${res.updatedCount}/${res.shortScenesCount} kısa video sahnesine ⭐ Kendi Arşivim'den toplam ${res.addedClipsCount} ek klip eklendi${res.timelineSaved ? ' ve timeline.json güncellendi' : ''}.${res.shortScenesCount > res.updatedCount ? ' Kalan kısa sahneler 0-loop slow-mo + Ken Burns ile korunacak.' : ''}`;
         setAutoFillBanner({ kind: 'success', message: msg });
         notifySuccess('2. klipler eklendi', msg);
       } else if (res.shortScenesCount === 0) {

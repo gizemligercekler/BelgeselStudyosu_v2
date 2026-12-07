@@ -484,7 +484,8 @@ export function filterActiveLocalLibraryRecords(
               : 'square'
           : 'landscape';
 
-    const durVal = Number(obj.durationSec);
+    const rawDur = obj.durationSec ?? obj.duration ?? obj.duration_sec;
+    const durVal = Number(rawDur);
     const durationSec = Number.isFinite(durVal) && durVal > 0 ? durVal : undefined;
 
     const toStrList = (v: unknown): string[] =>
@@ -3502,6 +3503,7 @@ export interface ArchiveCuratorSceneInput {
   matchedExcerpt: string;
   mediaType: string;
   mediaKind: StockMediaKind;
+  durationSec?: number;
   queries: string[];
   imagePrompt?: string;
 }
@@ -3510,6 +3512,7 @@ export interface ArchiveCuratorDecision {
   sceneId: string;
   orderNumber: number;
   selectedId: string | null;
+  approvedIds?: string[];
   score: number;
   reason: string;
   fallbackToKeyword?: boolean;
@@ -3626,6 +3629,7 @@ KATI KURALLAR:
 2. Puan 7/10 altındaysa veya dönem/konu/atmosfer uyumsuzsa KESİNLİKLE "selectedId": "NONE" döndür! Alakasız, modern veya genel geçer klipleri zorlama.
 3. Aynı paketteki farklı sahnelere aynı arşiv dosya kimliğini (id) ASLA tekrar verme.
 4. Yalnızca o sahnenin kendi aday listesinde verilen geçerli bir "id" veya "NONE" yaz.
+5. Video sahnelerinde sahne süresi D saniye ise, >= 7/10 onaylı adaylar arasında süresi >= D * 0.78 olan uzun klibe öncelik ver; eğer onaylı klipler kısaysa "approvedIds" dizisinde en fazla 3 onaylı (>= 7/10) aday kimliğini sırayla bildir.
 
 ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
 [
@@ -3633,6 +3637,7 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
     "sceneId": "scene_1",
     "orderNumber": 1,
     "selectedId": "ml_abc123",
+    "approvedIds": ["ml_abc123", "ml_def456"],
     "score": 9,
     "reason": "Anlatılan Roma lejyonu yürüyüşü ve dönemle birebir uyumlu."
   },
@@ -3640,6 +3645,7 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
     "sceneId": "scene_2",
     "orderNumber": 2,
     "selectedId": "NONE",
+    "approvedIds": [],
     "score": 3,
     "reason": "Adaylar modern şehir görüntüleri içeriyor, MÖ 200 dönemiyle uyumsuz."
   }
@@ -3653,6 +3659,7 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
         sceneId: { type: Type.STRING },
         orderNumber: { type: Type.INTEGER },
         selectedId: { type: Type.STRING },
+        approvedIds: { type: Type.ARRAY, items: { type: Type.STRING } },
         score: { type: Type.INTEGER },
         reason: { type: Type.STRING },
       },
@@ -3707,11 +3714,19 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
           const tagsTr = c.tagsTr.slice(0, 8).join(', ');
           const tagsEn = c.tagsEn.slice(0, 8).join(', ');
           const desc = (c.descriptionTr || '').slice(0, 180);
-          return `  ${idx + 1}. id="${c.id}" | dosya="${c.filename}" | kategori="${c.category}" | dönem="${c.era || 'Belirsiz'}" | başlık="${c.titleTr}" | açıklama="${desc}" | TR=[${tagsTr}] | EN=[${tagsEn}]`;
+          const durLabel =
+            c.mediaKind === 'video' && typeof c.durationSec === 'number' && c.durationSec > 0
+              ? ` | süre="${c.durationSec.toFixed(1)}s"`
+              : '';
+          return `  ${idx + 1}. id="${c.id}" | dosya="${c.filename}"${durLabel} | kategori="${c.category}" | dönem="${c.era || 'Belirsiz'}" | başlık="${c.titleTr}" | açıklama="${desc}" | TR=[${tagsTr}] | EN=[${tagsEn}]`;
         })
         .join('\n');
 
-      return `=== SAHNE #${scene.orderNumber} (sceneId="${scene.sceneId}", tür="${scene.mediaType}") ===
+      const durSceneNote =
+        scene.mediaKind === 'video' && typeof scene.durationSec === 'number' && scene.durationSec > 0
+          ? `, süre=${scene.durationSec.toFixed(1)}s (tek klip tam kapsama eşiği >= ${(scene.durationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO).toFixed(1)}s)`
+          : '';
+      return `=== SAHNE #${scene.orderNumber} (sceneId="${scene.sceneId}", tür="${scene.mediaType}"${durSceneNote}) ===
 Başlık: ${scene.title}
 Tarihsel Dönem (Era): ${scene.era || 'Belirtilmemiş'}
 Türkçe Anlatım: ${(scene.matchedExcerpt || scene.title).slice(0, 320)}
@@ -3763,17 +3778,53 @@ ${candLines}`;
         const reason = String(row.reason || '').trim();
         const isNone = !rawSelected || rawSelected.toUpperCase() === 'NONE';
 
+        const rawApprovedList = Array.isArray(row.approvedIds)
+          ? row.approvedIds
+              .map((v) => String(v || '').trim())
+              .filter((id) => id && id.toUpperCase() !== 'NONE' && candIdSet.has(id) && !usedArchiveIds.has(id))
+          : [];
+        const uniqueApprovedIds = Array.from(
+          new Set(
+            [
+              ...(!isNone && score >= minScore && candIdSet.has(rawSelected) && !usedArchiveIds.has(rawSelected)
+                ? [rawSelected]
+                : []),
+              ...(score >= minScore ? rawApprovedList : []),
+            ]
+          )
+        );
+
+        let chosenId: string | null = uniqueApprovedIds[0] || null;
+        // Single-clip full coverage priority for video scenes: prefer an approved candidate >= D * 0.78
         if (
-          !isNone &&
-          score >= minScore &&
-          candIdSet.has(rawSelected) &&
-          !usedArchiveIds.has(rawSelected)
+          chosenId &&
+          scene.mediaKind === 'video' &&
+          typeof scene.durationSec === 'number' &&
+          scene.durationSec > 0 &&
+          uniqueApprovedIds.length > 1
         ) {
-          usedArchiveIds.add(rawSelected);
+          const candById = new Map(item.candidates.map((c) => [c.id, c]));
+          const budgetPick = selectClipsForDurationBudget({
+            sceneDurationSec: scene.durationSec,
+            candidates: uniqueApprovedIds.map((id, idx) => ({
+              id,
+              durationSec: candById.get(id)?.durationSec,
+              score: idx === 0 ? score : Math.max(minScore, score - 1),
+            })),
+          });
+          if (budgetPick.singleClipFullCoverage && budgetPick.selected[0]) {
+            chosenId = budgetPick.selected[0].id;
+          }
+        }
+
+        if (chosenId && score >= minScore && !usedArchiveIds.has(chosenId)) {
+          usedArchiveIds.add(chosenId);
+          const orderedApproved = [chosenId, ...uniqueApprovedIds.filter((id) => id !== chosenId)];
           decisions.set(scene.sceneId, {
             sceneId: scene.sceneId,
             orderNumber: scene.orderNumber,
-            selectedId: rawSelected,
+            selectedId: chosenId,
+            approvedIds: orderedApproved,
             score,
             reason: reason || `AI Arşiv Küratörü onayı (${score}/10).`,
           });
@@ -3782,6 +3833,7 @@ ${candLines}`;
             sceneId: scene.sceneId,
             orderNumber: scene.orderNumber,
             selectedId: null,
+            approvedIds: [],
             score,
             reason:
               reason ||
@@ -3859,10 +3911,130 @@ export async function fetchRemoteThumbnailBase64(url: string): Promise<Thumbnail
   }
 }
 
+export const CLIP_BUDGET_FULL_COVERAGE_RATIO = 0.78;
+export const CLIP_BUDGET_MAX_CLIPS = 3;
+export const CLIP_BUDGET_LIVING_PHOTO_MIN_SCENE_SEC = 15;
+export const CLIP_BUDGET_MIN_COVERAGE_RATIO = 0.6;
+
+export interface BudgetVideoCandidate {
+  id: string;
+  durationSec?: number;
+  score?: number;
+  source?: StockSource;
+}
+
+export interface ClipDurationBudgetSelection<T extends BudgetVideoCandidate> {
+  selected: T[];
+  singleClipFullCoverage: boolean;
+  totalDurationSec: number;
+  targetDurationSec: number;
+  coverageRatio: number;
+  shouldConvertToLivingPhoto: boolean;
+}
+
+/**
+ * Duration-Budget Video Clip Planner:
+ * 1) Single-Clip Full-Coverage Priority: among approved candidates, if any single clip has
+ *    duration >= D * 0.78 (zero freeze frame + zero loop within 0.74x cinematic slow-mo),
+ *    prioritize that single long clip!
+ * 2) Multi-Clip Budget Loop (max 3 clips): when the first clip is shorter than D * 0.78,
+ *    accumulate unique approved 2nd and (if needed) 3rd clips until total duration >= D * 0.78.
+ * 3) Auto-Living-Photo Conversion flag: if D > 15s and even after all additions total duration
+ *    is < D * 0.60, signal conversion to `living_photo` motion_graphic instead of frozen frames.
+ */
+export function selectClipsForDurationBudget<T extends BudgetVideoCandidate>(params: {
+  sceneDurationSec: number;
+  candidates: T[];
+  existingDurationSec?: number;
+  existingCount?: number;
+  maxClips?: number;
+  fullCoverageRatio?: number;
+  minCoverageRatio?: number;
+  livingPhotoMinSceneSec?: number;
+  defaultClipDurationSec?: number;
+}): ClipDurationBudgetSelection<T> {
+  const sceneDur = Math.max(1, Number(params.sceneDurationSec) || 10);
+  const fullRatio = params.fullCoverageRatio ?? CLIP_BUDGET_FULL_COVERAGE_RATIO;
+  const minRatio = params.minCoverageRatio ?? CLIP_BUDGET_MIN_COVERAGE_RATIO;
+  const livingMinScene = params.livingPhotoMinSceneSec ?? CLIP_BUDGET_LIVING_PHOTO_MIN_SCENE_SEC;
+  const maxClips = Math.max(1, Math.min(CLIP_BUDGET_MAX_CLIPS, params.maxClips ?? CLIP_BUDGET_MAX_CLIPS));
+  const defaultDur = Math.max(1, params.defaultClipDurationSec ?? 8);
+
+  const existingDur = Math.max(0, Number(params.existingDurationSec) || 0);
+  const existingCnt = Math.max(0, Math.floor(Number(params.existingCount) || 0));
+  const targetDurationSec = Number((sceneDur * fullRatio).toFixed(2));
+
+  const effDur = (c: T): number =>
+    typeof c.durationSec === 'number' && Number.isFinite(c.durationSec) && c.durationSec > 0.5
+      ? Number(c.durationSec)
+      : defaultDur;
+
+  const uniqueCands: T[] = [];
+  const seenIds = new Set<string>();
+  for (const c of params.candidates || []) {
+    if (!c || !c.id || seenIds.has(c.id)) continue;
+    seenIds.add(c.id);
+    uniqueCands.push(c);
+  }
+
+  const remainingSlots = Math.max(0, maxClips - existingCnt);
+  const selected: T[] = [];
+  let runningDur = existingDur;
+  let singleClipFullCoverage = false;
+
+  if (remainingSlots > 0 && uniqueCands.length > 0 && runningDur < targetDurationSec - 1e-6) {
+    const needed = targetDurationSec - runningDur;
+    const singleFillers = uniqueCands.filter((c) => effDur(c) >= needed - 1e-6);
+
+    if (singleFillers.length > 0) {
+      singleFillers.sort((a, b) => {
+        const scoreDiff = (b.score ?? 7) - (a.score ?? 7);
+        if (Math.abs(scoreDiff) > 1e-6) return scoreDiff;
+        const distA = Math.abs(effDur(a) - (existingCnt === 0 ? sceneDur : needed));
+        const distB = Math.abs(effDur(b) - (existingCnt === 0 ? sceneDur : needed));
+        if (Math.abs(distA - distB) > 1e-6) return distA - distB;
+        return effDur(b) - effDur(a);
+      });
+      const best = singleFillers[0];
+      selected.push(best);
+      runningDur += effDur(best);
+      if (existingCnt === 0) singleClipFullCoverage = true;
+    } else {
+      // Multi-clip budget loop: prefer higher score, then longer clip duration to reach >= D * 0.78 cleanly
+      const ranked = [...uniqueCands].sort((a, b) => {
+        const scoreDiff = (b.score ?? 7) - (a.score ?? 7);
+        if (Math.abs(scoreDiff) > 1e-6) return scoreDiff;
+        return effDur(b) - effDur(a);
+      });
+      for (const cand of ranked) {
+        if (selected.length >= remainingSlots) break;
+        if (runningDur >= targetDurationSec - 1e-6) break;
+        selected.push(cand);
+        runningDur += effDur(cand);
+      }
+    }
+  }
+
+  const totalDurationSec = Number(runningDur.toFixed(2));
+  const coverageRatio = Number((totalDurationSec / sceneDur).toFixed(4));
+  const shouldConvertToLivingPhoto =
+    sceneDur > livingMinScene + 1e-6 && totalDurationSec < sceneDur * minRatio - 1e-6;
+
+  return {
+    selected,
+    singleClipFullCoverage,
+    totalDurationSec,
+    targetDurationSec,
+    coverageRatio,
+    shouldConvertToLivingPhoto,
+  };
+}
+
 export interface VisionStockCuratorResult {
   approved: boolean;
   selectedCandidate: StockMediaCandidate | null;
   runnerUpCandidate: StockMediaCandidate | null;
+  approvedCandidates: Array<{ candidate: StockMediaCandidate; score: number }>;
   score: number;
   runnerUpScore: number;
   reason: string;
@@ -3883,6 +4055,7 @@ export async function curateRemoteStockWithVision(params: {
   era: string;
   matchedExcerpt: string;
   mediaKind: StockMediaKind;
+  sceneDurationSec?: number;
   candidates: StockMediaCandidate[];
   llmInvoker: CuratorLlmInvoker;
   thumbnailFetcher?: RemoteThumbnailFetcher;
@@ -3895,6 +4068,7 @@ export async function curateRemoteStockWithVision(params: {
     era,
     matchedExcerpt,
     mediaKind,
+    sceneDurationSec,
     candidates,
     llmInvoker,
     thumbnailFetcher = fetchRemoteThumbnailBase64,
@@ -3908,6 +4082,7 @@ export async function curateRemoteStockWithVision(params: {
       approved: false,
       selectedCandidate: null,
       runnerUpCandidate: null,
+      approvedCandidates: [],
       score: 0,
       runnerUpScore: 0,
       reason: 'İncelenecek stok aday bulunamadı.',
@@ -3934,6 +4109,7 @@ export async function curateRemoteStockWithVision(params: {
       approved: false,
       selectedCandidate: null,
       runnerUpCandidate: null,
+      approvedCandidates: [],
       score: 0,
       runnerUpScore: 0,
       reason: 'Stok adaylarının önizleme thumbnail görselleri alınamadı.',
@@ -3950,7 +4126,7 @@ KATI DENETİM KURALLARI:
 1. Modern araba, asfalt yol, elektrik direği, çağdaş bina, turist/modern kıyafet, ekranda yazı/logo/filigran veya alakasız nesne içeren adayları KESİNLİKLE ELE (puan <= 4).
 2. Sahne atmosferine, coğrafyasına ve tarihsel dönemine gerçekten uyan en iyi 1 adayı seç ve 0–10 puan ver.
 3. Hiçbir aday ${minScore}/10 puanı geçmiyorsa KESİNLİKLE "selectedId": "NONE" döndür!
-4. Eğer ikinci iyi bir aday daha >= ${minScore}/10 ise isteğe bağlı olarak "runnerUpId" ve "runnerUpScore" alanlarında belirt, yoksa "NONE" ve 0 yaz.
+4. Video sahnelerinde onaylı (>= ${minScore}/10) ek adaylar varsa "runnerUpId" / "runnerUpScore" ve gerekirse "thirdId" / "thirdScore" alanlarında belirt, yoksa "NONE" ve 0 yaz.
 
 ZORUNLU JSON ÇIKTI FORMATI (yalnızca tek bir JSON nesnesi):
 {
@@ -3958,6 +4134,8 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca tek bir JSON nesnesi):
   "score": 8,
   "runnerUpId": "NONE",
   "runnerUpScore": 0,
+  "thirdId": "NONE",
+  "thirdScore": 0,
   "reason": "Kısa Türkçe gerekçe"
 }`;
 
@@ -3968,16 +4146,23 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca tek bir JSON nesnesi):
       score: { type: Type.INTEGER },
       runnerUpId: { type: Type.STRING },
       runnerUpScore: { type: Type.INTEGER },
+      thirdId: { type: Type.STRING },
+      thirdScore: { type: Type.INTEGER },
       reason: { type: Type.STRING },
     },
     required: ['selectedId', 'score', 'reason'],
   };
 
+  const sceneDurHint =
+    mediaKind === 'video' && typeof sceneDurationSec === 'number' && sceneDurationSec > 0
+      ? `\nSahne Süresi: ${sceneDurationSec.toFixed(1)} sn (tek klip tam kapsama eşiği >= ${(sceneDurationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO).toFixed(1)} sn)`
+      : '';
+
   const parts: Array<Record<string, unknown>> = [
     {
       text: `SAHNE #${orderNumber} (${mediaKind === 'video' ? 'Doğal Video Adayları' : 'Doğal Fotoğraf Adayları'})
 Anlatılan Konu / Başlık: ${title}
-Tarihsel Dönem (Era): ${era || 'Belirtilmemiş'}
+Tarihsel Dönem (Era): ${era || 'Belirtilmemiş'}${sceneDurHint}
 Türkçe Anlatım: ${(matchedExcerpt || title).slice(0, 320)}
 
 Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; modern araba/yazı/alakasız nesne içermeyen, sahne atmosferine gerçekten uyan en iyi adayı seç (0–10 puan). Hiçbiri ${minScore}/10'u geçmiyorsa "NONE" döndür:`,
@@ -3986,8 +4171,12 @@ Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; modern ara
 
   for (let i = 0; i < inspected.length; i++) {
     const { cand, img } = inspected[i];
+    const durTag =
+      mediaKind === 'video' && typeof cand.durationSec === 'number' && cand.durationSec > 0
+        ? ` | süre=${cand.durationSec.toFixed(1)}s`
+        : '';
     parts.push({
-      text: `\n--- ADAY #${i + 1}: id="${cand.id}" | kaynak=${cand.source} | başlık="${cand.title}" ---`,
+      text: `\n--- ADAY #${i + 1}: id="${cand.id}" | kaynak=${cand.source}${durTag} | başlık="${cand.title}" ---`,
     });
     parts.push({
       inlineData: {
@@ -4017,6 +4206,7 @@ Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; modern ara
         approved: false,
         selectedCandidate: null,
         runnerUpCandidate: null,
+        approvedCandidates: [],
         score: 0,
         runnerUpScore: 0,
         reason: 'Vision hakemi geçerli JSON nesnesi döndürmedi (NONE).',
@@ -4059,10 +4249,31 @@ Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; modern ara
       runnerUpCandidate = null;
     }
 
+    const rawThird = String(obj.thirdId ?? '').trim();
+    const rawThirdScore = Number(obj.thirdScore);
+    const thirdScore = Number.isFinite(rawThirdScore)
+      ? Math.max(0, Math.min(10, Math.round(rawThirdScore)))
+      : 0;
+    let thirdCandidate =
+      thirdScore >= minScore ? resolveCandidateByIdOrIndex(rawThird) : null;
+    if (
+      thirdCandidate &&
+      ((selectedCandidate && thirdCandidate.id === selectedCandidate.id) ||
+        (runnerUpCandidate && thirdCandidate.id === runnerUpCandidate.id))
+    ) {
+      thirdCandidate = null;
+    }
+
+    const approvedCandidates: Array<{ candidate: StockMediaCandidate; score: number }> = [];
+    if (selectedCandidate) approvedCandidates.push({ candidate: selectedCandidate, score });
+    if (runnerUpCandidate) approvedCandidates.push({ candidate: runnerUpCandidate, score: runnerUpScore });
+    if (thirdCandidate) approvedCandidates.push({ candidate: thirdCandidate, score: thirdScore });
+
     return {
       approved: Boolean(selectedCandidate),
       selectedCandidate,
       runnerUpCandidate,
+      approvedCandidates,
       score,
       runnerUpScore: runnerUpCandidate ? runnerUpScore : 0,
       reason:
@@ -4081,6 +4292,7 @@ Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; modern ara
       approved: false,
       selectedCandidate: null,
       runnerUpCandidate: null,
+      approvedCandidates: [],
       score: 0,
       runnerUpScore: 0,
       reason: `Vision Küratörü erişilemedi: ${msg.slice(0, 140)}`,
@@ -4099,18 +4311,123 @@ export interface AutoConvertedAiSceneResult {
   convertedToAi: true;
   convertedMediaType: 'ai_image' | 'motion_graphic';
   convertedImagePrompt: string;
-  convertedMotionSpec?: {
-    template: 'parallax_stage';
-    data: {
-      title: string;
-      subtitle: string;
-      visualPrompt: string;
-      needsAiBackdrop: true;
-    };
-  };
+  convertedMotionSpec?:
+    | {
+        template: 'parallax_stage';
+        data: {
+          title: string;
+          subtitle: string;
+          visualPrompt: string;
+          needsAiBackdrop: true;
+        };
+      }
+    | {
+        template: 'living_photo';
+        data: {
+          era: string;
+          title: string;
+          subtitle: string;
+          badgePosition: 'bottom_left' | 'bottom_right' | 'hidden';
+          lightingTone: 'golden' | 'warm' | 'cool' | 'neutral';
+          visualPrompt: string;
+          imagePath?: string;
+          needsAiBackdrop: boolean;
+          actors: Array<Record<string, unknown>>;
+        };
+      };
+  motionBackdropImagePath?: string;
   motionNeedsAiBackdrop?: boolean;
-  selectionSource: 'converted_ai_image' | 'converted_parallax_motion';
+  selectionSource:
+    | 'converted_ai_image'
+    | 'converted_parallax_motion'
+    | 'converted_living_photo_budget';
   curatorReason: string;
+}
+
+/**
+ * Automatic Living-Photo Conversion when a `stock_video` scene > 15s ends up with
+ * total clip coverage < 60% of the scene duration even after multi-clip budget attempts.
+ * Uses the best KEEP archive photo if available, otherwise sets `needsAiBackdrop: true`.
+ */
+export function buildLivingPhotoBudgetFallbackResult(params: {
+  sceneId: string;
+  orderNumber: number;
+  title: string;
+  era: string;
+  durationSec: number;
+  matchedExcerpt?: string;
+  stockQueries?: string[];
+  imagePrompt?: string;
+  totalClipDurationSec: number;
+  archiveImagePath?: string;
+  reason?: string;
+}): AutoConvertedAiSceneResult {
+  const {
+    sceneId,
+    orderNumber,
+    title,
+    era,
+    durationSec,
+    matchedExcerpt = '',
+    stockQueries = [],
+    imagePrompt = '',
+    totalClipDurationSec,
+    archiveImagePath,
+    reason,
+  } = params;
+
+  const cleanTitle = String(title || `Sahne #${orderNumber}`).trim();
+  const cleanEra = String(era || '').trim();
+  const existingPrompt = String(imagePrompt || '').trim();
+  const queryHint = stockQueries
+    .map((q) => String(q || '').trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(', ');
+
+  const convertedImagePrompt =
+    existingPrompt ||
+    `Authentic historical documentary photograph of ${queryHint || cleanTitle}${
+      cleanEra ? `, ${cleanEra}` : ''
+    }${
+      matchedExcerpt ? `, ${matchedExcerpt.slice(0, 140)}` : ''
+    }, natural atmospheric lighting, weathered authentic textures, full-frame edge-to-edge photograph`;
+
+  const subtitle = truncateAtCleanBoundary(matchedExcerpt || cleanEra || cleanTitle, 140);
+  const coveragePct = Math.round((totalClipDurationSec / Math.max(1, durationSec)) * 100);
+  const hasArchiveImg = Boolean(archiveImagePath && archiveImagePath.trim());
+  const defaultReason = `${Math.round(durationSec)} sn sahne için toplam klip süresi (${totalClipDurationSec.toFixed(1)} sn, %${coveragePct}) %60 sınırının altında kaldığı için otomatik Canlanan Fotoğraf (living_photo) animasyonuna dönüştürüldü${
+    hasArchiveImg ? ' (KEEP arşiv fotoğrafı bağlandı)' : ' (AI Studio arka plan kuyruğuna eklendi)'
+  }.`;
+
+  return {
+    sceneId,
+    orderNumber,
+    mediaType: 'motion_graphic',
+    ok: true,
+    convertedToAi: true,
+    convertedMediaType: 'motion_graphic',
+    convertedImagePrompt,
+    convertedMotionSpec: {
+      template: 'living_photo',
+      data: {
+        era: cleanEra,
+        title: cleanTitle,
+        subtitle,
+        badgePosition: 'bottom_left',
+        lightingTone: 'golden',
+        visualPrompt: convertedImagePrompt,
+        ...(hasArchiveImg
+          ? { imagePath: archiveImagePath!.trim(), needsAiBackdrop: false }
+          : { needsAiBackdrop: true }),
+        actors: [{ type: 'atmosphere', mode: 'god_rays', intensity: 0.75 }],
+      },
+    },
+    ...(hasArchiveImg ? { motionBackdropImagePath: archiveImagePath!.trim() } : {}),
+    motionNeedsAiBackdrop: !hasArchiveImg,
+    selectionSource: 'converted_living_photo_budget',
+    curatorReason: reason || defaultReason,
+  };
 }
 
 /**
@@ -4226,6 +4543,7 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
       primaryCandidate: StockMediaCandidate;
       primaryDownload: { relativePath: string; previewUrl: string };
       runnerUpCandidate: StockMediaCandidate | null;
+      extraApprovedCandidates: StockMediaCandidate[];
       score: number;
       reason: string;
       modelUsed: string;
@@ -4285,6 +4603,7 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     era,
     matchedExcerpt,
     mediaKind,
+    sceneDurationSec: durationSec,
     candidates: remoteCandidates,
     llmInvoker,
     thumbnailFetcher,
@@ -4317,15 +4636,41 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     };
   }
 
+  // Single-Clip Full-Coverage Priority: among Vision-approved (>= 7/10) video candidates,
+  // prioritize one whose duration >= durationSec * 0.78 to cover the entire scene cleanly in 1 clip!
+  let primaryCandidate = visionRes.selectedCandidate;
+  let extraApprovedCandidates: StockMediaCandidate[] = visionRes.approvedCandidates
+    .map((a) => a.candidate)
+    .filter((c) => c.id !== primaryCandidate.id);
+
+  if (mediaKind === 'video' && visionRes.approvedCandidates.length > 1) {
+    const budgetPick = selectClipsForDurationBudget({
+      sceneDurationSec: durationSec,
+      candidates: visionRes.approvedCandidates.map((a) => ({
+        id: a.candidate.id,
+        durationSec: a.candidate.durationSec,
+        score: a.score,
+        cand: a.candidate,
+      })),
+    });
+    if (budgetPick.singleClipFullCoverage && budgetPick.selected[0]) {
+      primaryCandidate = budgetPick.selected[0].cand;
+      extraApprovedCandidates = visionRes.approvedCandidates
+        .map((a) => a.candidate)
+        .filter((c) => c.id !== primaryCandidate.id);
+    }
+  }
+
   const primaryDownload = await downloader(
-    visionRes.selectedCandidate,
+    primaryCandidate,
     mediaKind === 'video' ? 'a' : undefined
   );
   return {
     outcome: 'downloaded',
-    primaryCandidate: visionRes.selectedCandidate,
+    primaryCandidate,
     primaryDownload,
-    runnerUpCandidate: visionRes.runnerUpCandidate,
+    runnerUpCandidate: extraApprovedCandidates[0] || visionRes.runnerUpCandidate,
+    extraApprovedCandidates,
     score: visionRes.score,
     reason: visionRes.reason,
     modelUsed: visionRes.modelUsed,
@@ -5609,13 +5954,148 @@ export function pickBestDynamicTypeByDeficit(
 }
 
 export const AI_VIDEO_DURATION_COMPAT_MAX_SEC = 11.5;
+export const SHORT_SCENE_DURATION_MAX_SEC = 11.5;
+export const MEDIUM_SCENE_DURATION_MAX_SEC = 16.5;
+export const FLEX_MEDIA_RATIO_MARGIN_PCT = 8;
+
+export type SceneDurationBucket = 'short' | 'medium' | 'long';
+
+export function getSceneDurationBucket(durationSec: number): SceneDurationBucket {
+  if (durationSec <= SHORT_SCENE_DURATION_MAX_SEC + 1e-6) return 'short';
+  if (durationSec <= MEDIUM_SCENE_DURATION_MAX_SEC + 1e-6) return 'medium';
+  return 'long';
+}
+
+/**
+ * Duration-to-mediaType suitability score used across duration-aware assignment & swaps:
+ * - Short (<= 11.5s): highest priority `stock_video` (and `ai_video` if enabled), then static; penalize `motion_graphic`.
+ * - Medium (11.5s – 16.5s): `ai_image`, `stock_image`, `motion_graphic`, or `stock_video`.
+ * - Long (> 16.5s): highest priority `motion_graphic`; `stock_video` only if short/medium cannot fill quota;
+ *   NEVER static > 18.5s.
+ */
+export function getDurationMediaFitScore(
+  mediaType: SceneMediaTypeServer,
+  durationSec: number,
+  options?: { allowAiVideo?: boolean; staticCompatMaxSec?: number }
+): number {
+  const allowAiVideo = options?.allowAiVideo ?? true;
+  const staticCompatMaxSec = options?.staticCompatMaxSec ?? 18.5;
+  const bucket = getSceneDurationBucket(durationSec);
+
+  if (mediaType === 'ai_video') {
+    if (!allowAiVideo || durationSec > AI_VIDEO_DURATION_COMPAT_MAX_SEC + 1e-6) return -1000;
+    return 14;
+  }
+
+  if (bucket === 'short') {
+    if (mediaType === 'stock_video') return 18;
+    if (mediaType === 'ai_image' || mediaType === 'stock_image') return 8;
+    // motion_graphic on short <= 11.5s scenes is deprioritized
+    return -12;
+  }
+
+  if (bucket === 'medium') {
+    if (mediaType === 'ai_image' || mediaType === 'stock_image') return 10;
+    if (mediaType === 'motion_graphic') return 8;
+    if (mediaType === 'stock_video') return 6;
+    return -1000;
+  }
+
+  // Long (> 16.5s)
+  if (mediaType === 'motion_graphic') return 26;
+  if (mediaType === 'stock_video') return -18;
+  // Static images: strictly forbidden > staticCompatMaxSec (18.5s), discouraged in 16.5–18.5s
+  if (durationSec > staticCompatMaxSec + 1e-6) return -1000;
+  return -10;
+}
+
+/**
+ * Computes exact Largest-Remainder target counts AND flexible ±marginPct (default ±8%) min/max count bounds.
+ * Types with ratio === 0 are strictly locked to [0, 0] (100% zero-leak guarantee).
+ */
+export function computeFlexibleMediaCountBounds(
+  totalScenes: number,
+  rawRatios?: Partial<Record<SceneMediaTypeServer, number>>,
+  allowStatic = true,
+  marginPct = FLEX_MEDIA_RATIO_MARGIN_PCT
+): {
+  targetCounts: Record<SceneMediaTypeServer, number>;
+  minCounts: Record<SceneMediaTypeServer, number>;
+  maxCounts: Record<SceneMediaTypeServer, number>;
+  targetPcts: Record<SceneMediaTypeServer, number>;
+} {
+  const targetCounts = computeTargetMediaCounts(totalScenes, rawRatios, allowStatic);
+  const minCounts: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: 0,
+    ai_video: 0,
+    stock_video: 0,
+    ai_image: 0,
+    stock_image: 0,
+  };
+  const maxCounts: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: 0,
+    ai_video: 0,
+    stock_video: 0,
+    ai_image: 0,
+    stock_image: 0,
+  };
+  const targetPcts: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: 0,
+    ai_video: 0,
+    stock_video: 0,
+    ai_image: 0,
+    stock_image: 0,
+  };
+
+  if (totalScenes <= 0) {
+    return { targetCounts, minCounts, maxCounts, targetPcts };
+  }
+
+  const weights: Record<SceneMediaTypeServer, number> = {
+    motion_graphic: Math.max(0, Number(rawRatios?.motion_graphic ?? 25)),
+    ai_video: Math.max(0, Number(rawRatios?.ai_video ?? 20)),
+    stock_video: Math.max(0, Number(rawRatios?.stock_video ?? 25)),
+    ai_image: allowStatic ? Math.max(0, Number(rawRatios?.ai_image ?? 15)) : 0,
+    stock_image: allowStatic ? Math.max(0, Number(rawRatios?.stock_image ?? 15)) : 0,
+  };
+  let sum = ALL_SCENE_MEDIA_TYPES_SERVER.reduce((acc, t) => acc + weights[t], 0);
+  if (sum <= 0) {
+    weights.motion_graphic = 25;
+    weights.ai_video = 20;
+    weights.stock_video = 25;
+    weights.ai_image = allowStatic ? 15 : 0;
+    weights.stock_image = allowStatic ? 15 : 0;
+    sum = ALL_SCENE_MEDIA_TYPES_SERVER.reduce((acc, t) => acc + weights[t], 0);
+  }
+
+  const safeMargin = Math.max(0, Math.min(25, Number(marginPct) || FLEX_MEDIA_RATIO_MARGIN_PCT));
+  for (const t of ALL_SCENE_MEDIA_TYPES_SERVER) {
+    if (weights[t] <= 0) {
+      targetPcts[t] = 0;
+      minCounts[t] = 0;
+      maxCounts[t] = 0;
+      continue;
+    }
+    const pct = (weights[t] / sum) * 100;
+    targetPcts[t] = Number(pct.toFixed(2));
+    const minPct = Math.max(0, pct - safeMargin);
+    const maxPct = Math.min(100, pct + safeMargin);
+    const rawMin = Math.max(0, Math.ceil((minPct / 100) * totalScenes - 1e-9));
+    const rawMax = Math.min(totalScenes, Math.floor((maxPct / 100) * totalScenes + 1e-9));
+    minCounts[t] = Math.min(targetCounts[t], rawMin);
+    maxCounts[t] = Math.max(targetCounts[t], rawMax);
+  }
+
+  return { targetCounts, minCounts, maxCounts, targetPcts };
+}
 
 function pickBestDynamicTypeByDeficitForDuration(
   countsByType: Record<SceneMediaTypeServer, number>,
   targetCounts: Record<SceneMediaTypeServer, number>,
   ratios: Record<SceneMediaTypeServer, number>,
   rotCounter: { value: number },
-  durationSec: number
+  durationSec: number,
+  maxFlexCounts?: Record<SceneMediaTypeServer, number>
 ): SceneMediaTypeServer {
   const allowAiVideo =
     (ratios.ai_video ?? 0) > 0 && durationSec <= AI_VIDEO_DURATION_COMPAT_MAX_SEC + 1e-6;
@@ -5631,33 +6111,34 @@ function pickBestDynamicTypeByDeficitForDuration(
   let bestType: SceneMediaTypeServer = eligibleDynamics[0];
   let bestScore = -Infinity;
 
-  for (const dt of eligibleDynamics) {
+  for (let offset = 0; offset < eligibleDynamics.length; offset++) {
+    const dt = eligibleDynamics[(rotCounter.value + offset) % eligibleDynamics.length];
     const deficit = targetCounts[dt] - countsByType[dt];
     const ratioWeight = (ratios[dt] || 0) / 100;
-    const score = deficit * 10 + ratioWeight;
+    const durFit = getDurationMediaFitScore(dt, durationSec, { allowAiVideo });
+    const overMaxPenalty =
+      maxFlexCounts && countsByType[dt] >= maxFlexCounts[dt] ? -28 : 0;
+    const score = deficit * 6 + durFit + overMaxPenalty + ratioWeight - offset * 0.001;
     if (score > bestScore + 1e-9) {
       bestScore = score;
       bestType = dt;
     }
   }
 
-  if (bestScore <= 0) {
-    const weighted = eligibleDynamics.filter((dt) => (ratios[dt] || 0) > 0);
-    const pool = weighted.length > 0 ? weighted : eligibleDynamics;
-    const pick = pool[rotCounter.value % pool.length];
-    rotCounter.value += 1;
-    return pick;
-  }
-
+  rotCounter.value += 1;
   return bestType;
 }
 
 /**
- * Pass 3 — Deterministic 5-Type Media Ratio Rebalancer (Duration-Compatible, Zero Clone-Split).
- * Reassigns surplus media types to under-represented types while strictly preserving:
- * - Duration compatibility: NEVER assigns `ai_video` to scenes > 11.5s, and NEVER assigns static
- *   (`ai_image` / `stock_image`) to scenes > 18.5s (swapping with shorter scenes when possible to
- *   preserve target quotas without ever splitting healthy scenes into clones!)
+ * Pass 3 — Duration-Aware 5-Type Media Ratio Rebalancer (±8% Flexible Margin, Zero Clone-Split).
+ * Reassigns and swaps media types while strictly preserving:
+ * - Zero-ratio guarantee: when `ai_video === 0`, ZERO scenes ever receive `ai_video`.
+ * - Duration-aware bucket affinity:
+ *   * Short (`<= 11.5s`): highest priority `stock_video` (and `ai_video` when > 0), then static.
+ *   * Medium (`11.5–16.5s`): `ai_image`, `stock_image`, `motion_graphic`, or `stock_video`.
+ *   * Long (`> 16.5s`): highest priority `motion_graphic`; NEVER static `> 18.5s`;
+ *     `stock_video` ONLY if short/medium scenes cannot satisfy quota.
+ * - Target ratios respected within ±8% flexible margin via duration-aware swaps and smart flex bounds.
  * - Hook dynamic window (`startSec < hookDynamicWindowSec` is NEVER static)
  * - `maxConsecutiveStatic` streak rule
  * - Required per-type metadata (`stockQueries`, `cameraMotion`, `motionSpec`, `imagePrompt`)
@@ -5708,7 +6189,11 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     countsByType[mt] += 1;
   }
 
-  const targetCounts = computeTargetMediaCounts(n, ratios, maxConsecutiveStatic > 0);
+  const {
+    targetCounts,
+    minCounts: minFlexCounts,
+    maxCounts: maxFlexCounts,
+  } = computeFlexibleMediaCountBounds(n, ratios, maxConsecutiveStatic > 0, FLEX_MEDIA_RATIO_MARGIN_PCT);
   const rotCounter = { value: 0 };
 
   const allowAiVideoByRatio = ratios.ai_video > 0;
@@ -5717,6 +6202,12 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
 
   const canBeStaticByDuration = (idx: number): boolean =>
     out[idx].durationSec <= staticCompatMaxSec + 1e-6;
+
+  const fitScoreOf = (mt: SceneMediaTypeServer, durSec: number): number =>
+    getDurationMediaFitScore(mt, durSec, {
+      allowAiVideo: allowAiVideoByRatio,
+      staticCompatMaxSec,
+    });
 
   const assignMediaType = (idx: number, targetType: SceneMediaTypeServer) => {
     const sc = out[idx];
@@ -5806,20 +6297,89 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     return leftRun + 1 + rightRun <= maxConsecutiveStatic;
   };
 
-  const pickLongSafeDynamic = (idx: number): SceneMediaTypeServer =>
+  const canLegallySwap = (i: number, j: number): boolean => {
+    if (i === j) return false;
+    const tI = out[i].mediaType as SceneMediaTypeServer;
+    const tJ = out[j].mediaType as SceneMediaTypeServer;
+    if (tI === tJ) return false;
+
+    const checkSlot = (slotIdx: number, nextType: SceneMediaTypeServer): boolean => {
+      if (nextType === 'ai_video' && !canBeAiVideoByDuration(slotIdx)) return false;
+      if (isStaticMediaTypeServer(nextType)) {
+        if (maxConsecutiveStatic <= 0) return false;
+        if (
+          enforceHookDynamicWindow &&
+          hookDynamicWindowSec > 0 &&
+          out[slotIdx].startSec < hookDynamicWindowSec
+        ) {
+          return false;
+        }
+        if (!canBeStaticByDuration(slotIdx)) return false;
+      }
+      return true;
+    };
+
+    if (!checkSlot(i, tJ) || !checkSlot(j, tI)) return false;
+
+    if (isStaticMediaTypeServer(tI) !== isStaticMediaTypeServer(tJ)) {
+      const isStaticAfter = (k: number): boolean => {
+        const mt = k === i ? tJ : k === j ? tI : (out[k].mediaType as SceneMediaTypeServer);
+        return isStaticMediaTypeServer(mt);
+      };
+      const checkStaticRunAt = (center: number): boolean => {
+        if (!isStaticAfter(center)) return true;
+        let run = 1;
+        let k = center - 1;
+        while (k >= 0 && isStaticAfter(k)) {
+          run += 1;
+          k -= 1;
+        }
+        if (k < 0) run += prevStaticCount;
+        let r = center + 1;
+        while (r < n && isStaticAfter(r)) {
+          run += 1;
+          r += 1;
+        }
+        return run <= maxConsecutiveStatic;
+      };
+      if (!checkStaticRunAt(i) || !checkStaticRunAt(j)) return false;
+    }
+
+    return true;
+  };
+
+  const pickDurationSafeDynamic = (idx: number): SceneMediaTypeServer =>
     pickBestDynamicTypeByDeficitForDuration(
       countsByType,
       targetCounts,
       ratios,
       rotCounter,
-      Math.max(out[idx].durationSec, AI_VIDEO_DURATION_COMPAT_MAX_SEC + 1)
+      out[idx].durationSec,
+      maxFlexCounts
     );
+
+  const pickLongSafeDynamic = (idx: number): SceneMediaTypeServer => {
+    const dur = out[idx].durationSec;
+    if (dur > MEDIUM_SCENE_DURATION_MAX_SEC + 1e-6 && ratios.motion_graphic > 0) {
+      if (countsByType.motion_graphic < maxFlexCounts.motion_graphic || ratios.stock_video <= 0) {
+        return 'motion_graphic';
+      }
+    }
+    return pickBestDynamicTypeByDeficitForDuration(
+      countsByType,
+      targetCounts,
+      ratios,
+      rotCounter,
+      Math.max(dur, AI_VIDEO_DURATION_COMPAT_MAX_SEC + 1),
+      maxFlexCounts
+    );
+  };
 
   // Pre-Pass 0: Strict Zero-Ratio Guard for `ai_video` (when ai_video = 0%, NEVER leave any scene as ai_video).
   if (!allowAiVideoByRatio) {
     for (let i = 0; i < n; i++) {
       if (out[i].mediaType === 'ai_video') {
-        assignMediaType(i, pickLongSafeDynamic(i));
+        assignMediaType(i, pickDurationSafeDynamic(i));
       }
     }
   }
@@ -5833,14 +6393,8 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       for (let j = 0; j < n; j++) {
         if (j === i || out[j].mediaType === 'ai_video' || !canBeAiVideoByDuration(j)) continue;
         const jType = out[j].mediaType as SceneMediaTypeServer;
-        // Can scene i legally adopt jType?
-        const iCanTakeJType =
-          jType === 'stock_video' ||
-          jType === 'motion_graphic' ||
-          (isStaticMediaTypeServer(jType) && canBeStaticAt(i, true));
-        if (!iCanTakeJType) continue;
-        let scScore = 0;
-        if (jType === 'stock_video' || jType === 'motion_graphic') scScore += 5;
+        if (!canLegallySwap(i, j)) continue;
+        let scScore = fitScoreOf(jType, out[i].durationSec) - fitScoreOf(jType, out[j].durationSec);
         if (countsByType[jType] > targetCounts[jType]) scScore += 4;
         if (out[j].durationSec >= 5 && out[j].durationSec <= 10.5) scScore += 3;
         if (scScore > swapBestScore) {
@@ -5854,9 +6408,11 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
         assignMediaType(swapIdx, 'ai_video');
         assignMediaType(i, donorType);
       } else {
-        // Reassign > 11.5s scene to stock_video / motion_graphic (or static if <= 18.5s & deficit)
         let fallbackType: SceneMediaTypeServer = pickLongSafeDynamic(i);
-        if (canBeStaticAt(i, true)) {
+        if (
+          canBeStaticAt(i, true) &&
+          out[i].durationSec <= MEDIUM_SCENE_DURATION_MAX_SEC + 1e-6
+        ) {
           const bestStaticDef = Math.max(
             targetCounts.ai_image - countsByType.ai_image,
             targetCounts.stock_image - countsByType.stock_image
@@ -5879,20 +6435,28 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
   }
 
   // Pre-Pass 0b: Duration Compatibility Guard for static images (> 18.5s MUST NEVER remain static).
-  // Try swapping with a <= 18.5s dynamic scene first to preserve static quota without splitting!
+  // Try swapping with a <= 16.5s (or <= 18.5s) dynamic scene first to preserve static quota without splitting!
   for (let i = 0; i < n; i++) {
     if (isStaticMediaTypeServer(out[i].mediaType) && !canBeStaticByDuration(i)) {
       const oldStaticType = out[i].mediaType as SceneMediaTypeServer;
-      // Temporarily vacate i so canBeStaticAt checks reflect accurate neighbor streaks
+      // Long (> 18.5s) scene strongly prefers motion_graphic
       assignMediaType(i, pickLongSafeDynamic(i));
 
       let swapIdx = -1;
+      let swapBestScore = -Infinity;
       for (let j = 0; j < n; j++) {
         if (j === i || isStaticMediaTypeServer(out[j].mediaType)) continue;
-        if (out[j].mediaType === 'ai_video') continue; // keep short ai_video intact
-        if (canBeStaticAt(j, true)) {
+        if (out[j].mediaType === 'ai_video') continue;
+        if (!canBeStaticAt(j, true)) continue;
+        const jBucket = getSceneDurationBucket(out[j].durationSec);
+        let scScore = jBucket === 'medium' ? 12 : jBucket === 'short' ? 6 : -8;
+        if (out[j].mediaType === 'motion_graphic' && jBucket === 'short') scScore += 10;
+        if (countsByType[out[j].mediaType as SceneMediaTypeServer] > targetCounts[out[j].mediaType as SceneMediaTypeServer]) {
+          scScore += 5;
+        }
+        if (scScore > swapBestScore) {
+          swapBestScore = scScore;
           swapIdx = j;
-          break;
         }
       }
       if (swapIdx >= 0 && countsByType[oldStaticType] < targetCounts[oldStaticType]) {
@@ -5905,14 +6469,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
   if (enforceHookDynamicWindow && hookDynamicWindowSec > 0) {
     for (let i = 0; i < n; i++) {
       if (out[i].startSec < hookDynamicWindowSec && isStaticMediaTypeServer(out[i].mediaType)) {
-        const dt = pickBestDynamicTypeByDeficitForDuration(
-          countsByType,
-          targetCounts,
-          ratios,
-          rotCounter,
-          out[i].durationSec
-        );
-        assignMediaType(i, dt);
+        assignMediaType(i, pickDurationSafeDynamic(i));
       }
     }
   }
@@ -5922,14 +6479,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     if (isStaticMediaTypeServer(out[i].mediaType)) {
       runningStatic += 1;
       if (runningStatic > maxConsecutiveStatic) {
-        const dt = pickBestDynamicTypeByDeficitForDuration(
-          countsByType,
-          targetCounts,
-          ratios,
-          rotCounter,
-          out[i].durationSec
-        );
-        assignMediaType(i, dt);
+        assignMediaType(i, pickDurationSafeDynamic(i));
         runningStatic = 0;
       }
     } else {
@@ -5952,15 +6502,65 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
           sc.motionSpec.template === 'custom_html')
     );
 
-  // Phase A: Fill static deficits (`ai_image`, `stock_image`) strictly on scenes <= staticCompatMaxSec (<= 18.5s)
+  // Helper: Pairwise duration-fit swaps (preserves exact media counts while moving long scenes to
+  // motion_graphic and short scenes to stock_video / ai_video / static).
+  const runDurationAwarePairwiseSwaps = () => {
+    for (let pass = 0; pass < n * 2; pass++) {
+      let bestI = -1;
+      let bestJ = -1;
+      let bestGain = 0;
+
+      for (let i = 0; i < n; i++) {
+        const tI = out[i].mediaType as SceneMediaTypeServer;
+        for (let j = i + 1; j < n; j++) {
+          const tJ = out[j].mediaType as SceneMediaTypeServer;
+          if (tI === tJ) continue;
+          if (!canLegallySwap(i, j)) continue;
+
+          const beforeFit = fitScoreOf(tI, out[i].durationSec) + fitScoreOf(tJ, out[j].durationSec);
+          const afterFit = fitScoreOf(tJ, out[i].durationSec) + fitScoreOf(tI, out[j].durationSec);
+          const gain = afterFit - beforeFit;
+          if (gain > bestGain + 1e-6) {
+            bestGain = gain;
+            bestI = i;
+            bestJ = j;
+          }
+        }
+      }
+
+      if (bestI < 0 || bestJ < 0) break;
+      const typeI = out[bestI].mediaType as SceneMediaTypeServer;
+      const typeJ = out[bestJ].mediaType as SceneMediaTypeServer;
+      assignMediaType(bestI, typeJ);
+      assignMediaType(bestJ, typeI);
+    }
+  };
+
+  // Pre-Pass 0c: Align existing assignments with scene durations via zero-quota-distortion swaps
+  runDurationAwarePairwiseSwaps();
+
+  // Phase A: Fill static deficits (`ai_image`, `stock_image`) strictly on scenes <= staticCompatMaxSec (<= 18.5s),
+  // prioritizing medium (11.5–16.5s) and short (<= 11.5s) scenes, respecting ±8% flex margin.
   for (let guard = 0; guard < n * 2; guard++) {
     let bestStaticDeficitType: SceneMediaTypeServer | null = null;
     let maxDef = 0;
+    let mandatoryFloorDeficit = false;
+
     for (const st of STATIC_SCENE_MEDIA_TYPES_SERVER) {
-      const def = targetCounts[st] - countsByType[st];
-      if (def > maxDef) {
-        maxDef = def;
+      const floorDef = minFlexCounts[st] - countsByType[st];
+      if (floorDef > 0 && floorDef > maxDef) {
+        maxDef = floorDef;
         bestStaticDeficitType = st;
+        mandatoryFloorDeficit = true;
+      }
+    }
+    if (!bestStaticDeficitType) {
+      for (const st of STATIC_SCENE_MEDIA_TYPES_SERVER) {
+        const def = targetCounts[st] - countsByType[st];
+        if (def > maxDef) {
+          maxDef = def;
+          bestStaticDeficitType = st;
+        }
       }
     }
     if (!bestStaticDeficitType) break;
@@ -5970,7 +6570,9 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       Math.max(0, targetCounts.stock_image - countsByType.stock_image);
 
     const surplusSet = new Set<SceneMediaTypeServer>(
-      ALL_SCENE_MEDIA_TYPES_SERVER.filter((t) => countsByType[t] > targetCounts[t])
+      ALL_SCENE_MEDIA_TYPES_SERVER.filter((t) =>
+        mandatoryFloorDeficit ? countsByType[t] > minFlexCounts[t] : countsByType[t] > targetCounts[t]
+      )
     );
     if (surplusSet.size === 0) break;
 
@@ -5980,17 +6582,23 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
         const curr = out[i].mediaType as SceneMediaTypeServer;
         if (allowDynamicSwap) {
           if (isStaticMediaTypeServer(curr)) continue;
+          if (!mandatoryFloorDeficit && countsByType[curr] <= minFlexCounts[curr]) continue;
         } else {
           if (!surplusSet.has(curr)) continue;
         }
         // Strictly enforce duration <= 18.5s for static images (never create oversized static scenes!)
         if (!canBeStaticAt(i, true)) continue;
+        // For soft target fill (already >= minFlex), avoid pulling > 16.5s scenes into static
+        if (!mandatoryFloorDeficit && out[i].durationSec > MEDIUM_SCENE_DURATION_MAX_SEC + 1e-6) {
+          continue;
+        }
         eligible.push(i);
       }
       if (eligible.length === 0) return -1;
 
       const tightPacking = eligible.length <= remainingStaticDeficit * 2 + 2;
-      const targetPos = eligible[Math.min(eligible.length - 1, Math.floor(eligible.length / (remainingStaticDeficit + 1)))];
+      const targetPos =
+        eligible[Math.min(eligible.length - 1, Math.floor(eligible.length / (remainingStaticDeficit + 1)))];
 
       let bestIdx = -1;
       let bestScore = -Infinity;
@@ -5998,7 +6606,11 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       for (const i of eligible) {
         const curr = out[i].mediaType as SceneMediaTypeServer;
         const surplusAmt = countsByType[curr] - targetCounts[curr];
-        let score = surplusAmt > 0 ? surplusAmt * 10 : -5;
+        let score = surplusAmt > 0 ? surplusAmt * 10 : -4;
+        if (countsByType[curr] > maxFlexCounts[curr]) score += 14;
+
+        // Duration-fit gain when converting curr -> static
+        score += fitScoreOf(bestStaticDeficitType, out[i].durationSec) - fitScoreOf(curr, out[i].durationSec);
 
         if (tightPacking) {
           let blockedNeighbors = 0;
@@ -6012,13 +6624,11 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
           score -= Math.abs(i - targetPos) * 0.35;
         }
 
-        if (isRichMotionGraphic(out[i])) score -= 2.5;
-        // Prefer preserving <= 11.5s scenes for ai_video if ai_video still needs slots
+        if (isRichMotionGraphic(out[i]) && out[i].durationSec > SHORT_SCENE_DURATION_MAX_SEC + 1e-6) {
+          score -= 2.5;
+        }
         if (canBeAiVideoByDuration(i) && countsByType.ai_video < targetCounts.ai_video) {
           score -= 3.5;
-        }
-        if (maxStaticImageSec > 0 && out[i].durationSec <= maxStaticImageSec + 0.05) {
-          score += 5 - out[i].durationSec * 0.05;
         }
         if (
           bestStaticDeficitType === 'stock_image' &&
@@ -6042,7 +6652,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     };
 
     let chosenIdx = pickCandidate(false);
-    if (chosenIdx < 0) {
+    if (chosenIdx < 0 && mandatoryFloorDeficit) {
       chosenIdx = pickCandidate(true);
     }
     if (chosenIdx < 0) break;
@@ -6050,62 +6660,72 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
     assignMediaType(chosenIdx, bestStaticDeficitType);
   }
 
-  // Phase B: Fill dynamic deficits (`stock_video`, `ai_video`, `motion_graphic`) from surplus types
-  // while strictly respecting `ai_video <= 11.5s` duration compatibility!
-  const unfillableDynamicTypes = new Set<SceneMediaTypeServer>();
-  for (let guard = 0; guard < n * 2; guard++) {
-    let bestDynDeficitType: SceneMediaTypeServer | null = null;
-    let maxDef = 0;
-    for (const dt of DYNAMIC_SCENE_MEDIA_TYPES_SERVER) {
-      if (unfillableDynamicTypes.has(dt)) continue;
-      const def = targetCounts[dt] - countsByType[dt];
-      if (def > maxDef) {
-        maxDef = def;
-        bestDynDeficitType = dt;
-      }
-    }
-    if (!bestDynDeficitType) break;
-
-    const surplusSet = new Set<SceneMediaTypeServer>(
-      ALL_SCENE_MEDIA_TYPES_SERVER.filter((t) => countsByType[t] > targetCounts[t])
-    );
-    if (surplusSet.size === 0) break;
-
+  // Phase B: Fill dynamic deficits (`stock_video`, `ai_video`, `motion_graphic`) and trim any over-+8% surplus
+  // while strictly respecting duration compatibility and ±8% flexible margin!
+  const pickDynamicReassignCandidate = (
+    targetDynType: SceneMediaTypeServer,
+    donorFilter: (curr: SceneMediaTypeServer) => boolean,
+    allowDurationMismatch: boolean
+  ): number => {
     let bestIdx = -1;
     let bestScore = -Infinity;
 
     for (let i = 0; i < n; i++) {
       const curr = out[i].mediaType as SceneMediaTypeServer;
-      if (!surplusSet.has(curr)) continue;
+      if (curr === targetDynType) continue;
+      if (!donorFilter(curr)) continue;
       // NEVER assign ai_video to scenes > 11.5s!
-      if (bestDynDeficitType === 'ai_video' && !canBeAiVideoByDuration(i)) continue;
+      if (targetDynType === 'ai_video' && !canBeAiVideoByDuration(i)) continue;
 
-      let score = (countsByType[curr] - targetCounts[curr]) * 10;
-      if (i > 0 && out[i - 1].mediaType === bestDynDeficitType) score -= 6;
-      if (i + 1 < n && out[i + 1].mediaType === bestDynDeficitType) score -= 6;
-      if (i > 0 && out[i - 1].mediaType === curr) score += 3;
-      if (i + 1 < n && out[i + 1].mediaType === curr) score += 3;
-      if (isRichMotionGraphic(out[i])) score -= 4;
+      const bucket = getSceneDurationBucket(out[i].durationSec);
+      // When soft-filling within ±8% flex band, refuse duration-mismatched assignments:
+      // - Do NOT force `stock_video` onto `> 16.5s` scenes if stock_video is already at/above minFlex
+      // - Do NOT force `motion_graphic` onto `<= 11.5s` scenes if motion_graphic is already at/above minFlex
+      if (!allowDurationMismatch) {
+        if (targetDynType === 'stock_video' && bucket === 'long') continue;
+        if (targetDynType === 'motion_graphic' && bucket === 'short') continue;
+      }
+
+      let score = (countsByType[curr] - targetCounts[curr]) * 8;
+      if (countsByType[curr] > maxFlexCounts[curr]) score += 16;
+
+      // Strong duration-fit differential
+      score += fitScoreOf(targetDynType, out[i].durationSec) - fitScoreOf(curr, out[i].durationSec);
+
+      if (targetDynType === 'stock_video') {
+        if (bucket === 'short') score += 12;
+        else if (bucket === 'medium') score += 4;
+        else score -= 35; // > 16.5s ONLY if short/medium cannot satisfy mandatory quota
+      } else if (targetDynType === 'motion_graphic') {
+        if (bucket === 'long') score += 16;
+        else if (bucket === 'medium') score += 4;
+        else score -= 24;
+      } else if (targetDynType === 'ai_video' && out[i].durationSec >= 5 && out[i].durationSec <= 10.5) {
+        score += 4;
+      }
+
+      if (i > 0 && out[i - 1].mediaType === targetDynType) score -= 5;
+      if (i + 1 < n && out[i + 1].mediaType === targetDynType) score -= 5;
+      if (i > 0 && out[i - 1].mediaType === curr) score += 2.5;
+      if (i + 1 < n && out[i + 1].mediaType === curr) score += 2.5;
+      if (isRichMotionGraphic(out[i]) && bucket !== 'short') score -= 4;
       if (
-        bestDynDeficitType === 'stock_video' &&
+        targetDynType === 'stock_video' &&
         Array.isArray(out[i].stockQueries) &&
         out[i].stockQueries!.length > 0
       ) {
         score += 2.5;
       }
-      if (bestDynDeficitType === 'motion_graphic' && out[i].motionSpec) {
+      if (targetDynType === 'motion_graphic' && out[i].motionSpec) {
         score += 2.5;
       }
       if (
         enforceHookDynamicWindow &&
         hookDynamicWindowSec > 0 &&
         out[i].startSec < hookDynamicWindowSec &&
-        (bestDynDeficitType === 'ai_video' || bestDynDeficitType === 'stock_video')
+        (targetDynType === 'ai_video' || targetDynType === 'stock_video')
       ) {
         score += 1.5;
-      }
-      if (bestDynDeficitType === 'ai_video' && out[i].durationSec >= 5 && out[i].durationSec <= 10.5) {
-        score += 2.0;
       }
 
       if (score > bestScore) {
@@ -6114,11 +6734,128 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       }
     }
 
-    if (bestIdx < 0) {
-      unfillableDynamicTypes.add(bestDynDeficitType);
+    return bestIdx;
+  };
+
+  // Phase B1: Mandatory ±8% floor for all dynamic types (never drop any active type below minFlexCounts)
+  const unfillableFloorDynamics = new Set<SceneMediaTypeServer>();
+  for (let guard = 0; guard < n * 2; guard++) {
+    let bestDyn: SceneMediaTypeServer | null = null;
+    let maxDef = 0;
+    for (const dt of DYNAMIC_SCENE_MEDIA_TYPES_SERVER) {
+      if (unfillableFloorDynamics.has(dt)) continue;
+      const def = minFlexCounts[dt] - countsByType[dt];
+      if (def > maxDef) {
+        maxDef = def;
+        bestDyn = dt;
+      }
+    }
+    if (!bestDyn) break;
+
+    // First try duration-compatible donors strictly above minFlexCounts
+    let idx = pickDynamicReassignCandidate(bestDyn, (c) => countsByType[c] > minFlexCounts[c], false);
+    if (idx < 0) {
+      // Only fall back to duration-mismatched scenes (e.g. > 16.5s for stock_video) if short/medium cannot fill quota!
+      idx = pickDynamicReassignCandidate(bestDyn, (c) => countsByType[c] > minFlexCounts[c], true);
+    }
+    if (idx < 0) {
+      unfillableFloorDynamics.add(bestDyn);
       continue;
     }
-    assignMediaType(bestIdx, bestDynDeficitType);
+    assignMediaType(idx, bestDyn);
+  }
+
+  // Phase B2: Trim any type exceeding +8% ceiling (`countsByType[t] > maxFlexCounts[t]`)
+  for (let guard = 0; guard < n * 2; guard++) {
+    let worstOverType: SceneMediaTypeServer | null = null;
+    let maxOver = 0;
+    for (const t of ALL_SCENE_MEDIA_TYPES_SERVER) {
+      const over = countsByType[t] - maxFlexCounts[t];
+      if (over > maxOver) {
+        maxOver = over;
+        worstOverType = t;
+      }
+    }
+    if (!worstOverType) break;
+
+    let bestMoveIdx = -1;
+    let bestMoveTarget: SceneMediaTypeServer | null = null;
+    let bestMoveScore = -Infinity;
+
+    for (let i = 0; i < n; i++) {
+      if (out[i].mediaType !== worstOverType) continue;
+      for (const candType of ALL_SCENE_MEDIA_TYPES_SERVER) {
+        if (candType === worstOverType) continue;
+        if (ratios[candType] <= 0) continue;
+        if (countsByType[candType] >= maxFlexCounts[candType]) continue;
+        if (candType === 'ai_video' && !canBeAiVideoByDuration(i)) continue;
+        if (isStaticMediaTypeServer(candType) && !canBeStaticAt(i, true)) continue;
+
+        const deficitBoost = (targetCounts[candType] - countsByType[candType]) * 8;
+        const fitDelta = fitScoreOf(candType, out[i].durationSec) - fitScoreOf(worstOverType, out[i].durationSec);
+        const sc = deficitBoost + fitDelta;
+        if (sc > bestMoveScore) {
+          bestMoveScore = sc;
+          bestMoveIdx = i;
+          bestMoveTarget = candType;
+        }
+      }
+    }
+
+    if (bestMoveIdx < 0 || !bestMoveTarget) break;
+    assignMediaType(bestMoveIdx, bestMoveTarget);
+  }
+
+  // Phase B3: Soft refinement toward exact targetCounts ONLY on duration-compatible scenes
+  const unfillableSoftDynamics = new Set<SceneMediaTypeServer>();
+  for (let guard = 0; guard < n * 2; guard++) {
+    let bestDyn: SceneMediaTypeServer | null = null;
+    let maxDef = 0;
+    for (const dt of DYNAMIC_SCENE_MEDIA_TYPES_SERVER) {
+      if (unfillableSoftDynamics.has(dt)) continue;
+      const def = targetCounts[dt] - countsByType[dt];
+      if (def > maxDef) {
+        maxDef = def;
+        bestDyn = dt;
+      }
+    }
+    if (!bestDyn) break;
+
+    const idx = pickDynamicReassignCandidate(bestDyn, (c) => countsByType[c] > targetCounts[c], false);
+    if (idx < 0) {
+      unfillableSoftDynamics.add(bestDyn);
+      continue;
+    }
+    assignMediaType(idx, bestDyn);
+  }
+
+  // Phase C: Final Duration-Aware Pairwise Swaps (preserves counts, maximizes duration compatibility)
+  runDurationAwarePairwiseSwaps();
+
+  // Phase D: ±8% Flex-Band Duration Refinement
+  // If a > 16.5s scene is still `stock_video` (or static 16.5–18.5s) and moving it to `motion_graphic`
+  // stays within ±8% flex bounds, convert it! Likewise for <= 11.5s `motion_graphic` -> `stock_video`.
+  for (let i = 0; i < n; i++) {
+    const curr = out[i].mediaType as SceneMediaTypeServer;
+    const bucket = getSceneDurationBucket(out[i].durationSec);
+
+    if (
+      bucket === 'long' &&
+      (curr === 'stock_video' || isStaticMediaTypeServer(curr)) &&
+      ratios.motion_graphic > 0 &&
+      countsByType[curr] > minFlexCounts[curr] &&
+      countsByType.motion_graphic < maxFlexCounts.motion_graphic
+    ) {
+      assignMediaType(i, 'motion_graphic');
+    } else if (
+      bucket === 'short' &&
+      curr === 'motion_graphic' &&
+      ratios.stock_video > 0 &&
+      countsByType.motion_graphic > minFlexCounts.motion_graphic &&
+      countsByType.stock_video < maxFlexCounts.stock_video
+    ) {
+      assignMediaType(i, 'stock_video');
+    }
   }
 
   // Final polish: guarantee varied cameraMotion across all static scenes, zero ai_video when ratio=0, and complete required metadata
@@ -6126,7 +6863,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
   for (let i = 0; i < n; i++) {
     const sc = out[i];
     if (!allowAiVideoByRatio && sc.mediaType === 'ai_video') {
-      assignMediaType(i, pickLongSafeDynamic(i));
+      assignMediaType(i, pickDurationSafeDynamic(i));
     }
     const mt = sc.mediaType as SceneMediaTypeServer;
     if (isStaticMediaTypeServer(mt)) {
@@ -9570,7 +10307,8 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
 EDİTORYAL AKIŞ KURALLARI (KESİN):
 - ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (${dynamicTypesLabel}) seç.` : 'İlk giriş penceresi esnek.'}
 - ARDIŞIK STATİK SINIRI: En fazla ${flowCfg.maxConsecutiveStatic} statik sahne (ai_image / stock_image) art arda gelebilir; hemen ardından mutlaka dinamik bir sahne (${dynamicTypesLabel}) koy.
-- STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR!${allowAiVideoInPlan ? '\n- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): Google Flow AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn\'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!' : '\n- YZ VİDEO KAPALI (%0): Hiçbir sahneye "ai_video" atama; dinamik sahneleri yalnızca "motion_graphic" ve "stock_video" olarak planla!'}
+- STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR (18.5 sn üstü ASLA statik olamaz)!
+- SÜRE-UYUMLU TİP DAĞILIMI: Kısa sahnelerde (<= 11.5 sn) "stock_video" (ve açıksa "ai_video") ile statik görselleri, orta sahnelerde (11.5–16.5 sn) statik görsel / animasyon / stok videoyu, uzun sahnelerde (> 16.5 sn) ise öncelikle "motion_graphic" (living_photo, annotated_photo, parallax_stage, split_compare, route_map, timeline_bar) seç!${allowAiVideoInPlan ? '\n- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): Google Flow AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn\'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!' : '\n- YZ VİDEO KAPALI (%0): Hiçbir sahneye "ai_video" atama; dinamik sahneleri yalnızca "motion_graphic" ve "stock_video" olarak planla!'}
 - ANTİK / TARİHÎ BELGESEL STOK KURALI: "stock_video" ve "stock_image" tiplerini YALNIZCA zamansız doğa, gökyüzü, dağ, bozkır, ateş, su, nehir, bulutlar, yıldızlı gece veya gerçek bilinen coğrafya/arkeoloji sahnelerine ata; antik insan, topluluk veya ritüel canlandırmalarını ASLA stok yapma — bunları mutlaka ${allowAiVideoInPlan ? '"ai_video", "ai_image" veya "motion_graphic"' : '"ai_image" veya "motion_graphic"'} olarak planla!`
         : '';
 
@@ -13377,6 +14115,138 @@ KURALLAR:
         return 8;
       };
 
+      const resolveCandidateVideoDurationSec = async (
+        cand: StockMediaCandidate
+      ): Promise<number | undefined> => {
+        if (typeof cand.durationSec === 'number' && Number.isFinite(cand.durationSec) && cand.durationSec > 0.5) {
+          return Number(cand.durationSec.toFixed(2));
+        }
+        if (cand.source === 'local') {
+          const rec = localItemById.get(cand.id);
+          if (rec) {
+            if (typeof rec.durationSec === 'number' && Number.isFinite(rec.durationSec) && rec.durationSec > 0.5) {
+              return Number(rec.durationSec.toFixed(2));
+            }
+            if (fs.existsSync(rec.filePath)) {
+              const probed = await probeVideoDurationSec(rec.filePath);
+              if (probed && probed > 0.5) {
+                rec.durationSec = probed;
+                return probed;
+              }
+            }
+          }
+        }
+        return undefined;
+      };
+
+      const pickBestUnusedVideoForNeededSec = async (
+        pool: StockMediaCandidate[],
+        neededSec: number
+      ): Promise<StockMediaCandidate | null> => {
+        const unused = listUnusedCandidates(pool);
+        if (unused.length === 0) return null;
+        const enriched = await Promise.all(
+          unused.slice(0, 12).map(async (c, idx) => ({
+            cand: c,
+            dur: await resolveCandidateVideoDurationSec(c),
+            idx,
+          }))
+        );
+        const fullCover = enriched.filter(
+          (x) => typeof x.dur === 'number' && x.dur >= neededSec - 1e-6
+        );
+        if (fullCover.length > 0) {
+          fullCover.sort((a, b) => {
+            const distA = Math.abs((a.dur ?? neededSec) - neededSec);
+            const distB = Math.abs((b.dur ?? neededSec) - neededSec);
+            if (Math.abs(distA - distB) > 0.5) return distA - distB;
+            return a.idx - b.idx;
+          });
+          return fullCover[0].cand;
+        }
+        // Otherwise pick the longest unused clip to reach budget cleanly
+        enriched.sort((a, b) => {
+          const durDiff = (b.dur ?? 8) - (a.dur ?? 8);
+          if (Math.abs(durDiff) > 0.5) return durDiff;
+          return a.idx - b.idx;
+        });
+        return enriched[0].cand;
+      };
+
+      const pickBestKeepArchivePhotoForLivingPhoto = (params: {
+        orderNumber: number;
+        queries: string[];
+        title: string;
+        eraText: string;
+        excerptText: string;
+        imagePrompt?: string;
+      }): string | undefined => {
+        if (!preferLocalLibrary || activeLocalItems.length === 0) return undefined;
+        const activeLocalImages = activeLocalItems.filter((it) => it.mediaKind === 'image');
+        if (activeLocalImages.length === 0) return undefined;
+
+        let chosenRec: LocalLibraryRecord | undefined;
+        const searchList = Array.from(
+          new Set(
+            [
+              ...params.queries,
+              params.title,
+              params.eraText ? `${params.title} ${params.eraText}` : '',
+            ].filter(Boolean)
+          )
+        );
+        for (const q of searchList) {
+          const matches = searchLocalLibraryCandidates({
+            mediaKind: 'image',
+            query: q,
+            limit: 6,
+            strictAutoMatch: true,
+            itemsOverride: activeLocalImages,
+          });
+          const unused = matches.find((c) => !usedLocalArchiveIds.has(c.id));
+          if (unused) {
+            const rec = localItemById.get(unused.id);
+            if (rec && fs.existsSync(rec.filePath)) {
+              chosenRec = rec;
+              break;
+            }
+          }
+        }
+        if (!chosenRec) {
+          const shortlist = collectLocalArchiveShortlistForCurator({
+            items: activeLocalImages,
+            mediaKind: 'image',
+            queries: params.queries,
+            title: params.title,
+            era: params.eraText,
+            matchedExcerpt: params.excerptText,
+            imagePrompt: params.imagePrompt || '',
+            excludeIds: usedLocalArchiveIds,
+            limit: 4,
+          });
+          for (const rec of shortlist) {
+            if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+              chosenRec = rec;
+              break;
+            }
+          }
+        }
+        if (!chosenRec) return undefined;
+
+        usedLocalArchiveIds.add(chosenRec.id);
+        const pad = String(params.orderNumber).padStart(2, '0');
+        const ext = path.extname(chosenRec.filePath).toLowerCase() || '.jpg';
+        const fname = `${pad}_living_archive${ext}`;
+        const dest = resolveSafePathWithin(autoFillProjectDir, 'media/images', fname);
+        if (!dest) return undefined;
+        try {
+          fs.copyFileSync(chosenRec.filePath, dest);
+          return `media/images/${fname}`;
+        } catch {
+          return undefined;
+        }
+      };
+
       const attachExtraVideoClipsIfShort = async (params: {
         orderNumber: number;
         durationSec: number;
@@ -13396,7 +14266,8 @@ KURALLAR:
         }>;
         remotePool?: StockMediaCandidate[];
         priorityRemoteCandidate?: StockMediaCandidate | null;
-      }): Promise<void> => {
+        approvedExtraCandidates?: StockMediaCandidate[];
+      }): Promise<number> => {
         const {
           orderNumber,
           durationSec,
@@ -13409,9 +14280,10 @@ KURALLAR:
           previewUrls,
           usedMeta,
           priorityRemoteCandidate,
+          approvedExtraCandidates = [],
         } = params;
 
-        if (clipsOut.length === 0) return;
+        if (clipsOut.length === 0) return 0;
 
         let totalClipsDur = 0;
         for (const cl of clipsOut) {
@@ -13420,30 +14292,31 @@ KURALLAR:
           totalClipsDur += d;
         }
 
+        const targetBudgetSec = Number((durationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO).toFixed(2));
+        const approvedQueue: StockMediaCandidate[] = [
+          ...approvedExtraCandidates,
+          ...(priorityRemoteCandidate ? [priorityRemoteCandidate] : []),
+        ];
         let localRemotePool = Array.isArray(params.remotePool) ? [...params.remotePool] : [];
         let fetchedRemoteFallback = localRemotePool.length > 0;
-        let usedPriority = false;
 
-        while (clipsOut.length < 3 && durationSec > totalClipsDur + 3.0) {
+        while (
+          clipsOut.length < CLIP_BUDGET_MAX_CLIPS &&
+          totalClipsDur < targetBudgetSec - 1e-6
+        ) {
           const suffix = clipsOut.length === 1 ? 'b' : 'c';
+          const neededSec = Math.max(1, targetBudgetSec - totalClipsDur);
           let nextCand: StockMediaCandidate | null = null;
 
-          // 1) If a Vision-approved runner-up was provided, try it first
-          if (!usedPriority && priorityRemoteCandidate) {
-            usedPriority = true;
-            const k1 = `${priorityRemoteCandidate.source}:${priorityRemoteCandidate.id}`;
-            if (
-              !usedCandidateKeys.has(k1) &&
-              !usedCandidateKeys.has(priorityRemoteCandidate.downloadUrl)
-            ) {
-              nextCand = priorityRemoteCandidate;
-            }
+          // 1) Try AI-Curator / Vision-approved extra candidates first (preferring one that closes the duration budget)
+          if (approvedQueue.length > 0) {
+            nextCand = await pickBestUnusedVideoForNeededSec(approvedQueue, neededSec);
           }
 
-          // 2) Try KEEP local archive for an unused compatible video clip
+          // 2) Try KEEP local archive for an unused compatible video clip (duration-budget aware)
           if (!nextCand && preferLocalLibrary && activeLocalItems.length > 0) {
             const strictLocal = getStrictLocalFallbackCandidates('video', queries, fallbackQuery);
-            nextCand = pickUnusedCandidate(strictLocal);
+            nextCand = await pickBestUnusedVideoForNeededSec(strictLocal, neededSec);
             if (!nextCand) {
               const shortlist = collectLocalArchiveShortlistForCurator({
                 items: activeLocalItems,
@@ -13454,14 +14327,12 @@ KURALLAR:
                 matchedExcerpt: excerptText,
                 imagePrompt: imagePrompt || '',
                 excludeIds: usedLocalArchiveIds,
-                limit: 6,
+                limit: 8,
               });
-              for (const rec of shortlist) {
-                if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
-                  nextCand = localLibraryRecordToStockCandidate(rec);
-                  break;
-                }
-              }
+              const shortlistCands = shortlist
+                .filter((rec) => !usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath))
+                .map((rec) => localLibraryRecordToStockCandidate(rec));
+              nextCand = await pickBestUnusedVideoForNeededSec(shortlistCands, neededSec);
             }
           }
 
@@ -13474,13 +14345,13 @@ KURALLAR:
                   const { candidates, warnings } = await getCachedCandidates('video', q);
                   warnings.forEach((w) => globalWarnings.add(w));
                   localRemotePool = [...localRemotePool, ...candidates];
-                  if (listUnusedCandidates(localRemotePool).length >= 3) break;
+                  if (listUnusedCandidates(localRemotePool).length >= 4) break;
                 } catch {
                   // non-fatal for extra clip
                 }
               }
             }
-            nextCand = pickUnusedCandidate(localRemotePool);
+            nextCand = await pickBestUnusedVideoForNeededSec(localRemotePool, neededSec);
           }
 
           if (!nextCand) break;
@@ -13516,6 +14387,8 @@ KURALLAR:
             );
           }
         }
+
+        return Number(totalClipsDur.toFixed(2));
       };
 
       const isImageBackedMotionScene = (sc: (typeof scenesInput)[number]): boolean => {
@@ -13588,6 +14461,7 @@ KURALLAR:
             matchedExcerpt: excerptText,
             mediaType: sc.mediaType,
             mediaKind: sc.mediaType === 'stock_video' ? 'video' : 'image',
+            durationSec: Math.max(2, Number(sc.durationSec) || 10),
             queries: rawQueries.length > 0 ? rawQueries : [titleText],
             imagePrompt: sc.imagePrompt,
           });
@@ -13648,22 +14522,15 @@ KURALLAR:
         convertedToAi?: boolean;
         convertedMediaType?: 'ai_image' | 'motion_graphic';
         convertedImagePrompt?: string;
-        convertedMotionSpec?: {
-          template: 'parallax_stage';
-          data: {
-            title: string;
-            subtitle: string;
-            visualPrompt: string;
-            needsAiBackdrop: true;
-          };
-        };
+        convertedMotionSpec?: AutoConvertedAiSceneResult['convertedMotionSpec'];
         selectionSource?:
           | 'archive_ai_curator'
           | 'archive_keyword'
           | 'stock_vision_curator'
           | 'stock_legacy'
           | 'converted_ai_image'
-          | 'converted_parallax_motion';
+          | 'converted_parallax_motion'
+          | 'converted_living_photo_budget';
         curatorScore?: number;
         curatorReason?: string;
         error?: string;
@@ -13675,6 +14542,71 @@ KURALLAR:
       let stockVisionSelectedCount = 0;
       let convertedToAiImageCount = 0;
       let convertedToMotionBackdropCount = 0;
+      let convertedToLivingPhotoCount = 0;
+      let convertedLivingPhotoWithArchiveCount = 0;
+
+      const tryAutoConvertUnderCoveredVideo = (params: {
+        sceneId: string;
+        orderNumber: number;
+        title: string;
+        eraText: string;
+        excerptText: string;
+        durationSec: number;
+        queries: string[];
+        imagePrompt?: string;
+        clipsOut: Array<{ path: string; durationSec?: number }>;
+        totalClipsDur: number;
+      }): AutoConvertedAiSceneResult | null => {
+        const { durationSec, totalClipsDur } = params;
+        if (
+          !(
+            durationSec > CLIP_BUDGET_LIVING_PHOTO_MIN_SCENE_SEC + 1e-6 &&
+            totalClipsDur < durationSec * CLIP_BUDGET_MIN_COVERAGE_RATIO - 1e-6
+          )
+        ) {
+          return null;
+        }
+        // Clean up newly downloaded under-covering video clips for this scene
+        for (const cl of params.clipsOut) {
+          const abs = resolveSafePathWithin(autoFillProjectDir, cl.path);
+          if (abs && fs.existsSync(abs)) {
+            try {
+              fs.unlinkSync(abs);
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+        }
+        const archivePhotoRelPath = pickBestKeepArchivePhotoForLivingPhoto({
+          orderNumber: params.orderNumber,
+          queries: params.queries,
+          title: params.title,
+          eraText: params.eraText,
+          excerptText: params.excerptText,
+          imagePrompt: params.imagePrompt,
+        });
+        const converted = buildLivingPhotoBudgetFallbackResult({
+          sceneId: params.sceneId,
+          orderNumber: params.orderNumber,
+          title: params.title,
+          era: params.eraText,
+          durationSec,
+          matchedExcerpt: params.excerptText,
+          stockQueries: params.queries,
+          imagePrompt: params.imagePrompt,
+          totalClipDurationSec: totalClipsDur,
+          archiveImagePath: archivePhotoRelPath,
+        });
+        convertedToLivingPhotoCount += 1;
+        convertedToMotionBackdropCount += 1;
+        if (archivePhotoRelPath) {
+          convertedLivingPhotoWithArchiveCount += 1;
+          motionBackdropArchiveCount += 1;
+        } else {
+          motionBackdropQueuedAiCount += 1;
+        }
+        return converted;
+      };
 
       let filledCount = 0;
       let skippedCount = 0;
@@ -13717,6 +14649,7 @@ KURALLAR:
 
         // Step A: Try Local Archive (AI Curator first, or strict 2+ term fallback when disabled / batch failed)
         let approvedArchiveCandidate: StockMediaCandidate | null = null;
+        let approvedArchiveExtras: StockMediaCandidate[] = [];
         let archiveSelectionMode: 'archive_ai_curator' | 'archive_keyword' | null = null;
         let archiveCuratorScore = 0;
         let archiveCuratorReason = '';
@@ -13730,11 +14663,24 @@ KURALLAR:
               archiveSelectionMode = 'archive_ai_curator';
               archiveCuratorScore = aiArchiveDecision.score;
               archiveCuratorReason = aiArchiveDecision.reason;
+              if (Array.isArray(aiArchiveDecision.approvedIds)) {
+                approvedArchiveExtras = aiArchiveDecision.approvedIds
+                  .filter((id) => id !== rec.id && !usedLocalArchiveIds.has(id))
+                  .map((id) => localItemById.get(id))
+                  .filter((r): r is LocalLibraryRecord => Boolean(r && fs.existsSync(r.filePath)))
+                  .map((r) => localLibraryRecordToStockCandidate(r));
+              }
             }
           }
         } else if (preferLocalLibrary && (!canUseAiCurator || aiArchiveDecision?.fallbackToKeyword)) {
           const strictLocal = getStrictLocalFallbackCandidates(mediaKind, queries, fallbackQuery);
-          const pickedLocal = pickUnusedCandidate(strictLocal);
+          const pickedLocal =
+            mediaKind === 'video'
+              ? await pickBestUnusedVideoForNeededSec(
+                  strictLocal,
+                  durationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO
+                )
+              : pickUnusedCandidate(strictLocal);
           if (pickedLocal) {
             approvedArchiveCandidate = pickedLocal;
             archiveSelectionMode = 'archive_keyword';
@@ -13752,11 +14698,6 @@ KURALLAR:
               source: 'local',
               ...(mediaKind === 'video' ? { suffix: 'a' } : {}),
             });
-
-            if (archiveSelectionMode === 'archive_ai_curator') {
-              archiveCuratedCount += 1;
-            }
-            filledCount += 1;
 
             const clipsOut =
               mediaType === 'stock_video'
@@ -13782,7 +14723,7 @@ KURALLAR:
             ];
 
             if (mediaType === 'stock_video' && clipsOut) {
-              await attachExtraVideoClipsIfShort({
+              const totalClipsDur = await attachExtraVideoClipsIfShort({
                 orderNumber,
                 durationSec,
                 queries,
@@ -13793,8 +14734,33 @@ KURALLAR:
                 clipsOut,
                 previewUrls,
                 usedMeta,
+                approvedExtraCandidates: approvedArchiveExtras,
               });
+              const convertedLiving = tryAutoConvertUnderCoveredVideo({
+                sceneId,
+                orderNumber,
+                title: fallbackQuery,
+                eraText,
+                excerptText,
+                durationSec,
+                queries,
+                imagePrompt: sc.imagePrompt,
+                clipsOut,
+                totalClipsDur,
+              });
+              if (convertedLiving) {
+                results.push({
+                  ...convertedLiving,
+                  ...(archiveCuratorScore > 0 ? { curatorScore: archiveCuratorScore } : {}),
+                });
+                continue;
+              }
             }
+
+            if (archiveSelectionMode === 'archive_ai_curator') {
+              archiveCuratedCount += 1;
+            }
+            filledCount += 1;
 
             results.push({
               sceneId,
@@ -13859,8 +14825,6 @@ KURALLAR:
               const dlA = visionOutcome.primaryDownload;
               markUsed(clipA);
               if (visionOutcome.modelUsed) curatorModelUsed = visionOutcome.modelUsed;
-              stockVisionSelectedCount += 1;
-              filledCount += 1;
 
               const clipsOut: Array<{ path: string; durationSec?: number }> = [
                 { path: dlA.relativePath, durationSec: clipA.durationSec },
@@ -13876,9 +14840,10 @@ KURALLAR:
                 },
               ];
 
-              // For stock_video scenes where sceneDuration > clipDuration + 3.0s, attach 2nd (and if needed 3rd) clip
+              // Clip Duration Budget: target total clip duration >= D * 0.78 (max 3 clips);
+              // if D > 15s and coverage remains < 60%, auto-convert to `living_photo`.
               if (mediaType === 'stock_video') {
-                await attachExtraVideoClipsIfShort({
+                const totalClipsDur = await attachExtraVideoClipsIfShort({
                   orderNumber,
                   durationSec,
                   queries,
@@ -13891,8 +14856,31 @@ KURALLAR:
                   usedMeta,
                   remotePool: unusedRemote,
                   priorityRemoteCandidate: visionOutcome.runnerUpCandidate || null,
+                  approvedExtraCandidates: visionOutcome.extraApprovedCandidates || [],
                 });
+                const convertedLiving = tryAutoConvertUnderCoveredVideo({
+                  sceneId,
+                  orderNumber,
+                  title: fallbackQuery,
+                  eraText,
+                  excerptText,
+                  durationSec,
+                  queries,
+                  imagePrompt: sc.imagePrompt,
+                  clipsOut,
+                  totalClipsDur,
+                });
+                if (convertedLiving) {
+                  results.push({
+                    ...convertedLiving,
+                    curatorScore: visionOutcome.score,
+                  });
+                  continue;
+                }
               }
+
+              stockVisionSelectedCount += 1;
+              filledCount += 1;
 
               results.push({
                 sceneId,
@@ -13957,7 +14945,13 @@ KURALLAR:
           let lastErr: unknown = null;
 
           for (let attempt = 0; attempt < 3; attempt++) {
-            const candidate = pickUnusedCandidate(unusedRemote);
+            const candidate =
+              mediaKind === 'video'
+                ? await pickBestUnusedVideoForNeededSec(
+                    unusedRemote,
+                    durationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO
+                  )
+                : pickUnusedCandidate(unusedRemote);
             if (!candidate) break;
             markUsed(candidate);
             try {
@@ -14006,7 +15000,7 @@ KURALLAR:
           ];
 
           if (mediaType === 'stock_video') {
-            await attachExtraVideoClipsIfShort({
+            const totalClipsDur = await attachExtraVideoClipsIfShort({
               orderNumber,
               durationSec,
               queries,
@@ -14019,6 +15013,22 @@ KURALLAR:
               usedMeta,
               remotePool: unusedRemote,
             });
+            const convertedLiving = tryAutoConvertUnderCoveredVideo({
+              sceneId,
+              orderNumber,
+              title: fallbackQuery,
+              eraText,
+              excerptText,
+              durationSec,
+              queries,
+              imagePrompt: sc.imagePrompt,
+              clipsOut,
+              totalClipsDur,
+            });
+            if (convertedLiving) {
+              results.push(convertedLiving);
+              continue;
+            }
           }
 
           filledCount += 1;
@@ -14143,21 +15153,46 @@ KURALLAR:
         });
       }
 
-      const totalConvertedToAi = convertedToAiImageCount + convertedToMotionBackdropCount;
+      const nonLivingConvertedCount =
+        convertedToAiImageCount + Math.max(0, convertedToMotionBackdropCount - convertedToLivingPhotoCount);
       let summaryText = '';
       if (canUseAiCurator) {
         const parts: string[] = [];
         parts.push(`${archiveCuratedCount} sahne AI Küratör ile Arşiv'den`);
         parts.push(`${stockVisionSelectedCount} sahne Pexels Vision ile seçildi`);
         const left = parts.join(', ');
-        if (totalConvertedToAi > 0) {
-          summaryText = `${left}; ${totalConvertedToAi} sahne uygun stok bulunamadığı için otomatik YZ Resim / Resimli Animasyon'a çevrildi`;
-        } else {
-          summaryText = left;
+        const extraClauses: string[] = [];
+        if (nonLivingConvertedCount > 0) {
+          extraClauses.push(
+            `${nonLivingConvertedCount} sahne uygun stok bulunamadığı için otomatik YZ Resim / Resimli Animasyon'a çevrildi`
+          );
         }
-        if (motionBackdropQueuedAiCount - convertedToMotionBackdropCount > 0) {
-          summaryText += ` (${motionBackdropQueuedAiCount - convertedToMotionBackdropCount} resimli animasyon da AI Studio arka plan kuyruğuna eklendi)`;
+        if (convertedToLivingPhotoCount > 0) {
+          const livingSrcDetail =
+            convertedLivingPhotoWithArchiveCount > 0
+              ? ` (${convertedLivingPhotoWithArchiveCount} KEEP arşiv fotoğrafı, ${
+                  convertedToLivingPhotoCount - convertedLivingPhotoWithArchiveCount
+                } AI arka plan kuyruğu)`
+              : ' (AI Studio arka plan kuyruğuna eklendi)';
+          extraClauses.push(
+            `${convertedToLivingPhotoCount} uzun video sahnesi yetersiz klip süresi (<%60) nedeniyle otomatik Canlanan Fotoğraf (living_photo) animasyonuna dönüştürüldü${livingSrcDetail}`
+          );
         }
+        summaryText = extraClauses.length > 0 ? `${left}; ${extraClauses.join('; ')}` : left;
+        const extraQueuedBackdrops =
+          motionBackdropQueuedAiCount -
+          (convertedToMotionBackdropCount - convertedLivingPhotoWithArchiveCount);
+        if (extraQueuedBackdrops > 0) {
+          summaryText += ` (${extraQueuedBackdrops} resimli animasyon da AI Studio arka plan kuyruğuna eklendi)`;
+        }
+      } else if (convertedToLivingPhotoCount > 0) {
+        const livingSrcDetail =
+          convertedLivingPhotoWithArchiveCount > 0
+            ? ` (${convertedLivingPhotoWithArchiveCount} KEEP arşiv fotoğrafı, ${
+                convertedToLivingPhotoCount - convertedLivingPhotoWithArchiveCount
+              } AI arka plan kuyruğu)`
+            : ' (AI Studio arka plan kuyruğuna eklendi)';
+        summaryText = `${filledCount} doğal medya sahnesi dolduruldu; ${convertedToLivingPhotoCount} uzun video sahnesi yetersiz klip süresi (<%60) nedeniyle otomatik Canlanan Fotoğraf (living_photo) animasyonuna dönüştürüldü${livingSrcDetail}`;
       }
 
       res.json({
@@ -14172,6 +15207,7 @@ KURALLAR:
         stockVisionSelectedCount,
         convertedToAiImageCount,
         convertedToMotionBackdropCount,
+        convertedToLivingPhotoCount,
         aiCuratorUsed: canUseAiCurator,
         modelUsed: curatorModelUsed || undefined,
         summaryText: summaryText || undefined,
@@ -14303,7 +15339,10 @@ KURALLAR:
         }
       }
 
-      // Inspect every stock_video scene via ffprobe to find scenes where totalClipDur < sceneDur - 3.0
+      const activeLocalImages = activeLocalItems.filter((it) => it.mediaKind === 'image');
+
+      // Inspect every stock_video scene via ffprobe to find scenes where totalClipDur < D * 0.78
+      // (or D > 15s and totalClipDur < D * 0.60 even if 3 short clips already exist).
       interface ShortSceneCandidate {
         sceneIdx: number;
         sceneId: string;
@@ -14361,9 +15400,15 @@ KURALLAR:
         }
 
         if (!hasValidFile) continue;
-        if (rawClips.length >= 3) continue;
 
-        if (totalExistingDur < sceneDurationSec - 3.0) {
+        const targetBudgetSec = sceneDurationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO;
+        const severelyUnderCoveredLong =
+          sceneDurationSec > CLIP_BUDGET_LIVING_PHOTO_MIN_SCENE_SEC + 1e-6 &&
+          totalExistingDur < sceneDurationSec * CLIP_BUDGET_MIN_COVERAGE_RATIO - 1e-6;
+
+        if (rawClips.length >= CLIP_BUDGET_MAX_CLIPS && !severelyUnderCoveredLong) continue;
+
+        if (totalExistingDur < targetBudgetSec - 1e-6 || severelyUnderCoveredLong) {
           const rawQueries = Array.isArray(sc.stockQueries)
             ? sc.stockQueries.map((q) => String(q || '').trim()).filter(Boolean)
             : [];
@@ -14389,7 +15434,7 @@ KURALLAR:
         warnings.push("⭐ Kendi Arşivim (KEEP) içinde kullanılabilir yatay video klibi bulunamadı.");
       }
 
-      // Batch AI Archive Curator pass for short scenes
+      // Batch AI Archive Curator pass for short scenes (with real duration budget context)
       const curatorDecisions = new Map<string, ArchiveCuratorDecision>();
       let curatorModelUsed = '';
       if (shortScenes.length > 0 && activeLocalVideos.length > 0 && curatorLlmInvoker) {
@@ -14401,6 +15446,10 @@ KURALLAR:
           matchedExcerpt: s.excerpt,
           mediaType: 'stock_video',
           mediaKind: 'video',
+          durationSec: Math.max(
+            2,
+            Number((s.sceneDurationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO - s.totalExistingDur).toFixed(1))
+          ),
           queries: s.queries,
           imagePrompt: s.imagePrompt,
         }));
@@ -14418,7 +15467,26 @@ KURALLAR:
         if (archivePass.modelUsed) curatorModelUsed = archivePass.modelUsed;
       }
 
-      const pickUnusedArchiveVideoByKeyword = (item: ShortSceneCandidate): LocalLibraryRecord | null => {
+      const resolveRecordDurationSec = async (rec: LocalLibraryRecord): Promise<number> => {
+        if (typeof rec.durationSec === 'number' && Number.isFinite(rec.durationSec) && rec.durationSec > 0.5) {
+          return Number(rec.durationSec.toFixed(2));
+        }
+        if (fs.existsSync(rec.filePath)) {
+          const probed = await probeVideoDurationSec(rec.filePath);
+          if (probed && probed > 0.5) {
+            rec.durationSec = probed;
+            return probed;
+          }
+        }
+        return 8;
+      };
+
+      const pickUnusedArchiveVideoByKeyword = async (
+        item: ShortSceneCandidate,
+        neededSec: number
+      ): Promise<LocalLibraryRecord | null> => {
+        const collected: LocalLibraryRecord[] = [];
+        const seenRecIds = new Set<string>();
         const combinedQueries = Array.from(new Set([...item.queries, item.title].filter(Boolean)));
         for (const q of combinedQueries) {
           const matches = searchLocalLibraryCandidates({
@@ -14429,29 +15497,118 @@ KURALLAR:
             itemsOverride: activeLocalVideos,
           });
           for (const m of matches) {
-            if (!usedLocalArchiveIds.has(m.id)) {
+            if (!usedLocalArchiveIds.has(m.id) && !seenRecIds.has(m.id)) {
               const rec = localItemById.get(m.id);
-              if (rec && fs.existsSync(rec.filePath)) return rec;
+              if (rec && fs.existsSync(rec.filePath)) {
+                seenRecIds.add(rec.id);
+                collected.push(rec);
+              }
             }
           }
         }
-        const shortlist = collectLocalArchiveShortlistForCurator({
-          items: activeLocalVideos,
-          mediaKind: 'video',
-          queries: item.queries,
-          title: item.title,
-          era: item.era,
-          matchedExcerpt: item.excerpt,
-          imagePrompt: item.imagePrompt,
-          excludeIds: usedLocalArchiveIds,
-          limit: 6,
-        });
-        for (const rec of shortlist) {
-          if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
-            return rec;
+        if (collected.length === 0) {
+          const shortlist = collectLocalArchiveShortlistForCurator({
+            items: activeLocalVideos,
+            mediaKind: 'video',
+            queries: item.queries,
+            title: item.title,
+            era: item.era,
+            matchedExcerpt: item.excerpt,
+            imagePrompt: item.imagePrompt,
+            excludeIds: usedLocalArchiveIds,
+            limit: 8,
+          });
+          for (const rec of shortlist) {
+            if (!usedLocalArchiveIds.has(rec.id) && !seenRecIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+              seenRecIds.add(rec.id);
+              collected.push(rec);
+            }
           }
         }
-        return null;
+        if (collected.length === 0) return null;
+
+        const enriched = await Promise.all(
+          collected.slice(0, 10).map(async (rec, idx) => ({
+            rec,
+            dur: await resolveRecordDurationSec(rec),
+            idx,
+          }))
+        );
+        const singleCover = enriched.filter((x) => x.dur >= neededSec - 1e-6);
+        if (singleCover.length > 0) {
+          singleCover.sort((a, b) => {
+            const distA = Math.abs(a.dur - neededSec);
+            const distB = Math.abs(b.dur - neededSec);
+            if (Math.abs(distA - distB) > 0.5) return distA - distB;
+            return a.idx - b.idx;
+          });
+          return singleCover[0].rec;
+        }
+        enriched.sort((a, b) => {
+          const dDiff = b.dur - a.dur;
+          if (Math.abs(dDiff) > 0.5) return dDiff;
+          return a.idx - b.idx;
+        });
+        return enriched[0].rec;
+      };
+
+      const pickBestArchiveImageForLivingPhoto = (item: ShortSceneCandidate): string | undefined => {
+        if (activeLocalImages.length === 0) return undefined;
+        let chosenRec: LocalLibraryRecord | undefined;
+        const searchList = Array.from(
+          new Set(
+            [...item.queries, item.title, item.era ? `${item.title} ${item.era}` : ''].filter(Boolean)
+          )
+        );
+        for (const q of searchList) {
+          const matches = searchLocalLibraryCandidates({
+            mediaKind: 'image',
+            query: q,
+            limit: 6,
+            strictAutoMatch: true,
+            itemsOverride: activeLocalImages,
+          });
+          const unused = matches.find((c) => !usedLocalArchiveIds.has(c.id));
+          if (unused) {
+            const rec = localItemById.get(unused.id);
+            if (rec && fs.existsSync(rec.filePath)) {
+              chosenRec = rec;
+              break;
+            }
+          }
+        }
+        if (!chosenRec) {
+          const shortlist = collectLocalArchiveShortlistForCurator({
+            items: activeLocalImages,
+            mediaKind: 'image',
+            queries: item.queries,
+            title: item.title,
+            era: item.era,
+            matchedExcerpt: item.excerpt,
+            imagePrompt: item.imagePrompt,
+            excludeIds: usedLocalArchiveIds,
+            limit: 4,
+          });
+          for (const rec of shortlist) {
+            if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+              chosenRec = rec;
+              break;
+            }
+          }
+        }
+        if (!chosenRec) return undefined;
+        usedLocalArchiveIds.add(chosenRec.id);
+        const pad = String(item.orderNumber).padStart(2, '0');
+        const ext = path.extname(chosenRec.filePath).toLowerCase() || '.jpg';
+        const fname = `${pad}_living_archive${ext}`;
+        const dest = resolveSafePathWithin(projectDir, 'media/images', fname);
+        if (!dest) return undefined;
+        try {
+          fs.copyFileSync(chosenRec.filePath, dest);
+          return `media/images/${fname}`;
+        } catch {
+          return undefined;
+        }
       };
 
       const makeUniqueSuffix = (existingPaths: string[], base: string): string => {
@@ -14473,7 +15630,13 @@ KURALLAR:
         addedCount: number;
         videoClips: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
         clipPreviewUrls: string[];
-        selectionSource?: 'archive_ai_curator' | 'archive_keyword';
+        convertedToLivingPhoto?: boolean;
+        convertedMediaType?: 'motion_graphic';
+        convertedImagePrompt?: string;
+        convertedMotionSpec?: AutoConvertedAiSceneResult['convertedMotionSpec'];
+        motionBackdropImagePath?: string;
+        motionNeedsAiBackdrop?: boolean;
+        selectionSource?: 'archive_ai_curator' | 'archive_keyword' | 'converted_living_photo_budget';
         curatorScore?: number;
         curatorReason?: string;
         note?: string;
@@ -14481,31 +15644,34 @@ KURALLAR:
 
       let updatedCount = 0;
       let addedClipsCount = 0;
+      let convertedToLivingPhotoCount = 0;
+      let convertedWithArchivePhotoCount = 0;
 
       for (const item of shortScenes) {
         const nextClips = [...item.existingClips];
         let runningDur = item.totalExistingDur;
         let addedForScene = 0;
-        let selectionSource: 'archive_ai_curator' | 'archive_keyword' | undefined;
+        let selectionSource: 'archive_ai_curator' | 'archive_keyword' | 'converted_living_photo_budget' | undefined;
         let curatorScore: number | undefined;
         let curatorReason: string | undefined;
 
+        const targetBudgetSec = item.sceneDurationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO;
         const dec = curatorDecisions.get(item.sceneId);
-        let firstExtraRec: LocalLibraryRecord | null = null;
+        const approvedExtraQueue: LocalLibraryRecord[] = [];
         if (dec && !dec.fallbackToKeyword) {
-          if (dec.selectedId && !usedLocalArchiveIds.has(dec.selectedId)) {
-            const rec = localItemById.get(dec.selectedId);
+          const candidateIds = Array.from(
+            new Set([...(dec.selectedId ? [dec.selectedId] : []), ...(dec.approvedIds || [])])
+          );
+          for (const cid of candidateIds) {
+            const rec = localItemById.get(cid);
             if (rec && fs.existsSync(rec.filePath)) {
-              firstExtraRec = rec;
-              selectionSource = 'archive_ai_curator';
-              curatorScore = dec.score;
-              curatorReason = dec.reason;
+              approvedExtraQueue.push(rec);
             }
           }
-        } else if (!canUseAiCurator || dec?.fallbackToKeyword) {
-          firstExtraRec = pickUnusedArchiveVideoByKeyword(item);
-          if (firstExtraRec) {
-            selectionSource = 'archive_keyword';
+          if (approvedExtraQueue.length > 0) {
+            selectionSource = 'archive_ai_curator';
+            curatorScore = dec.score;
+            curatorReason = dec.reason;
           }
         }
 
@@ -14540,15 +15706,93 @@ KURALLAR:
           }
         };
 
-        if (firstExtraRec && nextClips.length < 3 && runningDur < item.sceneDurationSec - 3.0) {
-          await appendArchiveRecord(firstExtraRec, nextClips.length === 1 ? 'b' : 'c');
+        const usedInSceneRecIds = new Set<string>();
+        while (nextClips.length < CLIP_BUDGET_MAX_CLIPS && runningDur < targetBudgetSec - 1e-6) {
+          const neededSec = Math.max(1, targetBudgetSec - runningDur);
+          let nextRec: LocalLibraryRecord | null = null;
+
+          // 1) Prefer curator-approved archive clips first (single-clip gap closer prioritized)
+          const availApproved = approvedExtraQueue.filter(
+            (r) => !usedInSceneRecIds.has(r.id) && (r.id === dec?.selectedId || !usedLocalArchiveIds.has(r.id))
+          );
+          if (availApproved.length > 0) {
+            const enriched = await Promise.all(
+              availApproved.map(async (r, idx) => ({
+                rec: r,
+                dur: await resolveRecordDurationSec(r),
+                idx,
+              }))
+            );
+            const fullClosers = enriched.filter((x) => x.dur >= neededSec - 1e-6);
+            if (fullClosers.length > 0) {
+              fullClosers.sort((a, b) => Math.abs(a.dur - neededSec) - Math.abs(b.dur - neededSec));
+              nextRec = fullClosers[0].rec;
+            } else {
+              enriched.sort((a, b) => b.dur - a.dur);
+              nextRec = enriched[0].rec;
+            }
+          }
+
+          // 2) Fall back to keyword-matched KEEP archive videos (when curator disabled/failed or extra clip needed)
+          if (!nextRec && (!canUseAiCurator || dec?.fallbackToKeyword || addedForScene > 0)) {
+            nextRec = await pickUnusedArchiveVideoByKeyword(item, neededSec);
+            if (nextRec && !selectionSource) {
+              selectionSource = 'archive_keyword';
+            }
+          }
+
+          if (!nextRec) break;
+          usedInSceneRecIds.add(nextRec.id);
+          const okAppend = await appendArchiveRecord(nextRec, nextClips.length === 1 ? 'b' : 'c');
+          if (!okAppend) break;
         }
 
-        if (addedForScene > 0 && nextClips.length < 3 && runningDur < item.sceneDurationSec - 3.0) {
-          const thirdRec = pickUnusedArchiveVideoByKeyword(item);
-          if (thirdRec) {
-            await appendArchiveRecord(thirdRec, 'c');
-          }
+        // Under-coverage auto-conversion: if D > 15s and total clip duration < 60% of scene duration,
+        // convert to `living_photo` animation (with best KEEP archive photo or needsAiBackdrop: true)!
+        const shouldConvertLiving =
+          item.sceneDurationSec > CLIP_BUDGET_LIVING_PHOTO_MIN_SCENE_SEC + 1e-6 &&
+          runningDur < item.sceneDurationSec * CLIP_BUDGET_MIN_COVERAGE_RATIO - 1e-6;
+
+        if (shouldConvertLiving) {
+          const archivePhotoPath = pickBestArchiveImageForLivingPhoto(item);
+          const livingFallback = buildLivingPhotoBudgetFallbackResult({
+            sceneId: item.sceneId,
+            orderNumber: item.orderNumber,
+            title: item.title,
+            era: item.era,
+            durationSec: item.sceneDurationSec,
+            matchedExcerpt: item.excerpt,
+            stockQueries: item.queries,
+            imagePrompt: item.imagePrompt,
+            totalClipDurationSec: runningDur,
+            archiveImagePath: archivePhotoPath,
+          });
+          convertedToLivingPhotoCount += 1;
+          if (archivePhotoPath) convertedWithArchivePhotoCount += 1;
+          updatedCount += 1;
+          results.push({
+            sceneId: item.sceneId,
+            orderNumber: item.orderNumber,
+            sceneDurationSec: item.sceneDurationSec,
+            previousDurationSec: item.totalExistingDur,
+            newTotalDurationSec: Number(runningDur.toFixed(2)),
+            addedCount: addedForScene,
+            videoClips: [],
+            clipPreviewUrls: [],
+            convertedToLivingPhoto: true,
+            convertedMediaType: 'motion_graphic',
+            convertedImagePrompt: livingFallback.convertedImagePrompt,
+            convertedMotionSpec: livingFallback.convertedMotionSpec,
+            ...(livingFallback.motionBackdropImagePath
+              ? { motionBackdropImagePath: livingFallback.motionBackdropImagePath }
+              : {}),
+            motionNeedsAiBackdrop: livingFallback.motionNeedsAiBackdrop,
+            selectionSource: 'converted_living_photo_budget',
+            ...(curatorScore !== undefined ? { curatorScore } : {}),
+            curatorReason: livingFallback.curatorReason,
+            note: livingFallback.curatorReason,
+          });
+          continue;
         }
 
         if (addedForScene > 0) {
@@ -14586,7 +15830,7 @@ KURALLAR:
         });
       }
 
-      // Persist updated videoClips into projects/<slug>/timeline.json when present on disk
+      // Persist updated videoClips / living_photo conversions into projects/<slug>/timeline.json when present on disk
       let timelineSaved = false;
       if (timelinePath && diskTimeline && Array.isArray(diskTimeline.scenes) && results.length > 0) {
         const resultById = new Map(results.map((r) => [r.sceneId, r]));
@@ -14598,7 +15842,18 @@ KURALLAR:
           const sid = String(dsc.id || '');
           const ord = Number(dsc.orderNumber) || idx + 1;
           const match = (sid ? resultById.get(sid) : undefined) || resultByOrder.get(ord);
-          if (match && match.videoClips.length > 0) {
+          if (!match) continue;
+          if (match.convertedToLivingPhoto && match.convertedMotionSpec) {
+            dsc.mediaType = 'motion_graphic';
+            dsc.filename = '';
+            dsc.videoClips = [];
+            dsc.motionSpec = match.convertedMotionSpec;
+            if (match.convertedImagePrompt) {
+              dsc.imagePrompt = match.convertedImagePrompt;
+            }
+            dsc.status = 'pending';
+            mutated = true;
+          } else if (match.videoClips.length > 0) {
             dsc.videoClips = match.videoClips;
             if (!dsc.filename && match.videoClips[0]?.path) {
               dsc.filename = match.videoClips[0].path;
@@ -14612,6 +15867,25 @@ KURALLAR:
         }
       }
 
+      const summaryParts: string[] = [];
+      if (addedClipsCount > 0) {
+        summaryParts.push(
+          `${updatedCount - convertedToLivingPhotoCount}/${shortScenes.length} kısa video sahnesine toplam ${addedClipsCount} ek klip eklendi`
+        );
+      }
+      if (convertedToLivingPhotoCount > 0) {
+        const srcInfo =
+          convertedWithArchivePhotoCount > 0
+            ? ` (${convertedWithArchivePhotoCount} KEEP arşiv fotoğrafı, ${
+                convertedToLivingPhotoCount - convertedWithArchivePhotoCount
+              } AI arka plan kuyruğu)`
+            : ' (AI Studio arka plan kuyruğuna eklendi)';
+        summaryParts.push(
+          `${convertedToLivingPhotoCount} uzun video sahnesi yetersiz klip süresi (<%60) nedeniyle otomatik Canlanan Fotoğraf (living_photo) animasyonuna dönüştürüldü${srcInfo}`
+        );
+      }
+      const summaryText = summaryParts.join('; ');
+
       res.json({
         ok: true,
         projectSlug: rawSlug,
@@ -14619,9 +15893,11 @@ KURALLAR:
         shortScenesCount: shortScenes.length,
         updatedCount,
         addedClipsCount,
+        convertedToLivingPhotoCount,
         timelineSaved,
         aiCuratorUsed: canUseAiCurator,
         ...(curatorModelUsed ? { modelUsed: curatorModelUsed } : {}),
+        ...(summaryText ? { summaryText } : {}),
         warnings,
         results,
       });

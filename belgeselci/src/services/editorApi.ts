@@ -2111,22 +2111,38 @@ export interface AutoFillStockResultItem {
   convertedToAi?: boolean;
   convertedMediaType?: 'ai_image' | 'motion_graphic';
   convertedImagePrompt?: string;
-  convertedMotionSpec?: {
-    template: 'parallax_stage';
-    data: {
-      title: string;
-      subtitle: string;
-      visualPrompt: string;
-      needsAiBackdrop: true;
-    };
-  };
+  convertedMotionSpec?:
+    | {
+        template: 'parallax_stage';
+        data: {
+          title: string;
+          subtitle: string;
+          visualPrompt: string;
+          needsAiBackdrop: true;
+        };
+      }
+    | {
+        template: 'living_photo';
+        data: {
+          era: string;
+          title: string;
+          subtitle: string;
+          badgePosition: 'bottom_left' | 'bottom_right' | 'hidden';
+          lightingTone: 'golden' | 'warm' | 'cool' | 'neutral';
+          visualPrompt: string;
+          imagePath?: string;
+          needsAiBackdrop: boolean;
+          actors: Array<Record<string, unknown>>;
+        };
+      };
   selectionSource?:
     | 'archive_ai_curator'
     | 'archive_keyword'
     | 'stock_vision_curator'
     | 'stock_legacy'
     | 'converted_ai_image'
-    | 'converted_parallax_motion';
+    | 'converted_parallax_motion'
+    | 'converted_living_photo_budget';
   curatorScore?: number;
   curatorReason?: string;
   error?: string;
@@ -2144,6 +2160,7 @@ export interface AutoFillProjectStockResponse {
   stockVisionSelectedCount?: number;
   convertedToAiImageCount?: number;
   convertedToMotionBackdropCount?: number;
+  convertedToLivingPhotoCount?: number;
   aiCuratorUsed?: boolean;
   modelUsed?: string;
   summaryText?: string;
@@ -2213,7 +2230,13 @@ export interface FillMultiClipsResultItem {
   addedCount: number;
   videoClips: SceneVideoClip[];
   clipPreviewUrls: string[];
-  selectionSource?: 'archive_ai_curator' | 'archive_keyword';
+  convertedToLivingPhoto?: boolean;
+  convertedMediaType?: 'motion_graphic';
+  convertedImagePrompt?: string;
+  convertedMotionSpec?: AutoFillStockResultItem['convertedMotionSpec'];
+  motionBackdropImagePath?: string;
+  motionNeedsAiBackdrop?: boolean;
+  selectionSource?: 'archive_ai_curator' | 'archive_keyword' | 'converted_living_photo_budget';
   curatorScore?: number;
   curatorReason?: string;
   note?: string;
@@ -2226,9 +2249,11 @@ export interface FillMultiClipsResponse {
   shortScenesCount: number;
   updatedCount: number;
   addedClipsCount: number;
+  convertedToLivingPhotoCount?: number;
   timelineSaved: boolean;
   aiCuratorUsed: boolean;
   modelUsed?: string;
+  summaryText?: string;
   warnings: string[];
   results: FillMultiClipsResultItem[];
 }
