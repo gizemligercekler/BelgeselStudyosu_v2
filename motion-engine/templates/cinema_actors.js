@@ -2649,7 +2649,9 @@
   guide.state = computeGuideState;
 
   // ---------------------------------------------------------------------------
-  // 10. drawRunningDeer(ctx, t, opts) — Leaping Steppe Gazelle / Wild Deer Herd
+  // 10. drawRunningDeer(ctx, t, opts) — Realistic Leaping Gazelle / Deer Herd
+  //     100% deterministic (zero Math.random()), sculpted 4-leg articulated
+  //     anatomy, warm translucent bronze/gold silhouette for photo integration.
   // ---------------------------------------------------------------------------
   function drawRunningDeer(ctx, t, rawOpts) {
     if (!ctx) return;
@@ -2661,225 +2663,324 @@
     const baseScale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
     const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.5);
     const seed = Number(opts.seed ?? 808);
-    const baseRgb = parseColorRgb(opts.color, [58, 36, 20]);
-    const bellyRgb = parseColorRgb(opts.bellyColor, [148, 110, 68]);
-    const rimColor = opts.rimColor || 'rgba(250, 208, 124, 0.72)';
-    const dustColor = opts.dustColor || 'rgba(222, 182, 122, 0.34)';
-    const opacity = clamp01(Number(opts.opacity ?? 0.94));
+    const baseRgb = parseColorRgb(opts.color, [34, 23, 14]);
+    const highlightRgb = parseColorRgb(opts.bellyColor, [94, 66, 36]);
+    const rimColor = opts.rimColor || 'rgba(236, 188, 108, 0.44)';
+    const dustColor = opts.dustColor || 'rgba(226, 184, 118, 0.30)';
+    const opacity = clamp01(Number(opts.opacity ?? 0.78));
     const time = Number(t) || 0;
 
     const rng = createRng(seed);
     const herd = [];
     for (let i = 0; i < count; i++) {
-      const depth = 0.56 + rng() * 0.62; // 0.56 (horizon) .. 1.18 (near steppe)
-      const spacing = (w * 0.78) / Math.max(1, count);
+      const depth = 0.54 + rng() * 0.60; // 0.54 (distant horizon) .. 1.14 (mid-foreground)
+      const spacing = (w * 0.76) / Math.max(1, count);
       herd.push({
         depth,
-        x0: w * 0.08 + i * spacing + (rng() - 0.5) * spacing * 0.62,
-        yOff: (depth - 0.86) * 58,
+        x0: w * 0.08 + i * spacing + (rng() - 0.5) * spacing * 0.56,
+        yOff: (depth - 0.84) * 56,
         phase: rng() * Math.PI * 2,
-        strideFreq: (5.2 + rng() * 1.4) * Math.sqrt(speed),
-        leapAmp: 0.72 + rng() * 0.55,
-        isStag: rng() > 0.45,
-        sizeMul: 0.84 + rng() * 0.3,
-        speedMul: 0.88 + rng() * 0.24,
+        strideFreq: (5.0 + rng() * 1.2) * Math.sqrt(speed),
+        leapAmp: 0.74 + rng() * 0.46,
+        isStag: rng() > 0.46,
+        sizeMul: 0.86 + rng() * 0.26,
+        speedMul: 0.88 + rng() * 0.22,
       });
     }
     herd.sort((a, b) => a.depth - b.depth);
 
-    const spanX = w + 520;
+    const spanX = w + 540;
+
+    // Helper: draws a sculpted tapered limb segment polygon between (x0,y0) and (x1,y1)
+    function fillTaperedSegment(x0, y0, x1, y1, r0, r1, fillStyle) {
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      ctx.fillStyle = fillStyle;
+      ctx.beginPath();
+      ctx.moveTo(x0 + nx * r0, y0 + ny * r0);
+      ctx.lineTo(x1 + nx * r1, y1 + ny * r1);
+      ctx.arc(x1, y1, r1, Math.atan2(ny, nx), Math.atan2(-ny, -nx), false);
+      ctx.lineTo(x0 - nx * r0, y0 - ny * r0);
+      ctx.arc(x0, y0, r0, Math.atan2(-ny, -nx), Math.atan2(ny, nx), false);
+      ctx.closePath();
+      ctx.fill();
+    }
 
     ctx.save();
     for (let i = 0; i < herd.length; i++) {
       const d = herd[i];
-      const runVx = 148 * speed * d.depth * d.speedMul;
-      const x = posMod(d.x0 + dir * runVx * time + 260, spanX) - 260;
+      const runVx = 144 * speed * d.depth * d.speedMul;
+      const x = posMod(d.x0 + dir * runVx * time + 270, spanX) - 270;
       const groundY = baseY + d.yOff;
       const s = baseScale * d.depth * d.sizeMul;
 
       const cycle = time * d.strideFreq + d.phase;
       const sinC = Math.sin(cycle);
       const cosC = Math.cos(cycle);
-      // Graceful bounding leap parabola above steppe ground
-      const leapHeight = Math.pow(Math.max(0, sinC), 1.35) * 26 * d.leapAmp;
-      const bodyPitch = -cosC * 0.145;
-      const haze = clamp01(1 - (d.depth - 0.54) * 1.5);
-      const alpha = opacity * lerp(0.98, 0.56, haze);
+      // Graceful bounding suspension arc
+      const leapHeight = Math.pow(Math.max(0, sinC), 1.35) * 24 * d.leapAmp;
+      // Forward pitch on takeoff, level at apex, slight dip on landing
+      const bodyPitch = -cosC * 0.135;
+      const haze = clamp01(1 - (d.depth - 0.50) * 1.45);
+      const alpha = opacity * lerp(0.95, 0.50, haze);
 
       const fillRgb = [
-        Math.round(lerp(baseRgb[0], 92, haze * 0.5)),
-        Math.round(lerp(baseRgb[1], 72, haze * 0.5)),
-        Math.round(lerp(baseRgb[2], 54, haze * 0.5)),
+        Math.round(lerp(baseRgb[0], 78, haze * 0.48)),
+        Math.round(lerp(baseRgb[1], 56, haze * 0.48)),
+        Math.round(lerp(baseRgb[2], 36, haze * 0.48)),
       ];
-      const farLegCol = rgbaStr(
-        [Math.max(0, fillRgb[0] - 16), Math.max(0, fillRgb[1] - 12), Math.max(0, fillRgb[2] - 8)],
-        alpha * 0.84
-      );
-      const nearLegCol = rgbaStr(fillRgb, alpha);
+      const farRgb = [
+        Math.max(0, fillRgb[0] - 10),
+        Math.max(0, fillRgb[1] - 8),
+        Math.max(0, fillRgb[2] - 6),
+      ];
+      const farFill = rgbaStr(farRgb, alpha * 0.78);
+      const nearFill = rgbaStr(fillRgb, alpha * 0.94);
 
       ctx.save();
       ctx.translate(x, groundY);
       ctx.scale(dir * s, s);
 
-      // 1. Dynamic ground contact shadow (shrinks & softens during leap apex)
-      const shadowScale = clamp(1 - leapHeight / 65, 0.45, 1);
-      ctx.fillStyle = `rgba(12, 8, 4, ${(0.34 * alpha * shadowScale).toFixed(3)})`;
+      // 1. Soft elliptical ground contact shadow
+      const shadowScale = clamp(1 - leapHeight / 68, 0.42, 1);
+      ctx.fillStyle = `rgba(10, 7, 4, ${(0.28 * alpha * shadowScale).toFixed(3)})`;
       ctx.beginPath();
-      ctx.ellipse(-2, 3, 38 * shadowScale, 6.2 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.ellipse(-2, 3, 39 * shadowScale, 5.4 * shadowScale, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // 2. Warm golden steppe dust puffs kicked up behind hooves
-      for (let pIdx = 0; pIdx < 3; pIdx++) {
-        const life = posMod(cycle / (Math.PI * 2) + pIdx * 0.33, 1);
-        if (life < 0.82) {
-          const k = life / 0.82;
-          const dx = -30 - k * 54 - pIdx * 10;
-          const dy = -2 - k * 20 - Math.sin(k * Math.PI) * 5;
-          const dr = 6 + k * 20;
-          const da = (1 - k) * 0.42 * alpha;
+      // 2. Fine golden hoof dust puffs & micro-sparks kicked up behind hooves
+      for (let pIdx = 0; pIdx < 4; pIdx++) {
+        const life = posMod(cycle / (Math.PI * 2) + pIdx * 0.25, 1);
+        if (life < 0.78) {
+          const k = life / 0.78;
+          const dx = -28 - k * 58 - pIdx * 8;
+          const dy = -1 - k * 18 - Math.sin(k * Math.PI) * 5;
+          const dr = 4.5 + k * 15;
+          const da = (1 - k) * 0.34 * alpha;
           const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
           dg.addColorStop(0, dustColor);
-          dg.addColorStop(1, 'rgba(222, 182, 122, 0)');
+          dg.addColorStop(1, 'rgba(226, 184, 118, 0)');
           ctx.save();
-          ctx.globalAlpha = da * 2.1;
+          ctx.globalAlpha = da * 2.0;
           ctx.fillStyle = dg;
           ctx.beginPath();
           ctx.arc(dx, dy, dr, 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
+
+          // Tiny golden dust motes/sparks launched off the hoof
+          const spX = dx + 10 - k * 14;
+          const spY = dy - 3 - Math.sin(k * Math.PI) * 10;
+          ctx.fillStyle = `rgba(255, 224, 152, ${((1 - k) * 0.42 * alpha).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(spX, spY, 1.3 * (1 - k * 0.4), 0, Math.PI * 2);
+          ctx.fill();
         }
       }
 
-      // Elevated bounding deer rig
+      // Elevated bounding gazelle/deer body rig
       ctx.translate(0, -leapHeight);
       ctx.rotate(bodyPitch);
 
-      function drawDeerLeg(hipX, hipY, legPhase, isFront, strokeCol, widthBase) {
+      // True 3-part articulated leg: muscular upper thigh/shoulder -> knee/hock joint -> slender lower shin -> hoof
+      function drawArticulatedLeg(hipX, hipY, legPhase, isFront, fillCol) {
         const swing = Math.sin(cycle + legPhase);
         const tuck = Math.max(0, Math.cos(cycle + legPhase));
-        const upperAng = (isFront ? 0.12 : -0.14) + swing * 0.68;
-        const upperLen = isFront ? 22 : 24;
+
+        // Front leg: shoulder swings forward (+ang) & bends back at carpal knee
+        // Hind leg: femur drives backward (-ang), hock angles backward then cannon sweeps forward/back
+        const upperLen = isFront ? 20 : 23;
         const lowerLen = isFront ? 24 : 25;
+        const upperAng = isFront
+          ? 0.08 + swing * 0.74
+          : -0.22 + swing * 0.70;
+
         const kneeX = hipX + Math.sin(upperAng) * upperLen;
         const kneeY = hipY + Math.cos(upperAng) * upperLen;
-        const lowerBend = isFront ? -(0.18 + tuck * 0.85) : 0.22 - tuck * 0.62;
+
+        // Anatomically accurate joint bend direction (front knee folds backward; hind hock flexes forward/down)
+        const lowerBend = isFront
+          ? -(0.14 + tuck * 0.96 + Math.max(0, -swing) * 0.35)
+          : 0.30 - tuck * 0.72 + Math.max(0, swing) * 0.18;
         const lowerAng = upperAng + lowerBend;
-        const hoofX = kneeX + Math.sin(lowerAng) * lowerLen;
-        const hoofY = kneeY + Math.cos(lowerAng) * lowerLen;
+        const fetlockX = kneeX + Math.sin(lowerAng) * (lowerLen * 0.84);
+        const fetlockY = kneeY + Math.cos(lowerAng) * (lowerLen * 0.84);
+        const hoofAng = lowerAng + (isFront ? -0.18 : 0.14);
+        const hoofX = fetlockX + Math.sin(hoofAng) * (lowerLen * 0.22);
+        const hoofY = fetlockY + Math.cos(hoofAng) * (lowerLen * 0.22);
 
-        ctx.strokeStyle = strokeCol;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.lineWidth = widthBase;
-        ctx.beginPath();
-        ctx.moveTo(hipX, hipY);
-        ctx.lineTo(kneeX, kneeY);
-        ctx.stroke();
+        // Muscular upper segment (wider at hip/shoulder, tapering to joint)
+        fillTaperedSegment(
+          hipX,
+          hipY,
+          kneeX,
+          kneeY,
+          isFront ? 4.4 : 6.4,
+          isFront ? 2.4 : 2.9,
+          fillCol
+        );
 
-        ctx.lineWidth = widthBase * 0.68;
-        ctx.beginPath();
-        ctx.moveTo(kneeX, kneeY);
-        ctx.lineTo(hoofX, hoofY);
-        ctx.stroke();
+        // Slender articulated cannon/shin bone
+        fillTaperedSegment(
+          kneeX,
+          kneeY,
+          fetlockX,
+          fetlockY,
+          isFront ? 2.1 : 2.4,
+          1.35,
+          fillCol
+        );
 
-        // Delicate pointed hoof
-        ctx.fillStyle = strokeCol;
+        // Pastern & small pointed hoof
+        fillTaperedSegment(fetlockX, fetlockY, hoofX, hoofY, 1.3, 1.2, fillCol);
+        ctx.fillStyle = fillCol;
         ctx.beginPath();
-        ctx.ellipse(hoofX + 1.5, hoofY + 0.5, 2.4, 1.5, 0.2, 0, Math.PI * 2);
+        ctx.moveTo(hoofX - 1.5, hoofY - 0.8);
+        ctx.lineTo(hoofX + 3.2, hoofY + 1.0);
+        ctx.lineTo(hoofX - 0.8, hoofY + 2.2);
+        ctx.closePath();
         ctx.fill();
       }
 
-      // Far-side limbs (back right & front right)
-      drawDeerLeg(-24, -44, Math.PI * 0.22, false, farLegCol, 5.2);
-      drawDeerLeg(22, -45, Math.PI * 1.18, true, farLegCol, 4.6);
+      // 3. Far-side legs (hind far + front far, slightly offset in phase for authentic rotary gallop)
+      drawArticulatedLeg(-26, -45, Math.PI * 0.18, false, farFill);
+      drawArticulatedLeg(23, -46, Math.PI * 1.15, true, farFill);
 
-      // Warm golden-brown body gradient
-      const bodyGrad = ctx.createLinearGradient(0, -68, 0, -34);
-      bodyGrad.addColorStop(0, rgbaStr([Math.min(255, fillRgb[0] + 24), Math.min(255, fillRgb[1] + 18), Math.min(255, fillRgb[2] + 10)], alpha));
-      bodyGrad.addColorStop(0.65, rgbaStr(fillRgb, alpha));
-      bodyGrad.addColorStop(1, rgbaStr(bellyRgb, alpha * 0.88));
+      // 4. Sculpted warm bronze-gold translucent torso (sleek waist, deep chest, muscular haunch)
+      const bodyGrad = ctx.createLinearGradient(-34, -64, 34, -34);
+      bodyGrad.addColorStop(
+        0,
+        rgbaStr(
+          [
+            Math.min(255, fillRgb[0] + 22),
+            Math.min(255, fillRgb[1] + 16),
+            Math.min(255, fillRgb[2] + 9),
+          ],
+          alpha * 0.94
+        )
+      );
+      bodyGrad.addColorStop(0.55, rgbaStr(fillRgb, alpha * 0.94));
+      bodyGrad.addColorStop(1, rgbaStr(highlightRgb, alpha * 0.78));
 
-      // Sculpted lean gazelle/deer torso + haunch + chest
       ctx.fillStyle = bodyGrad;
       ctx.beginPath();
-      ctx.moveTo(-30, -52); // rump top
-      ctx.bezierCurveTo(-14, -58, 8, -56, 26, -54); // supple back
-      ctx.quadraticCurveTo(36, -50, 32, -38); // chest
-      ctx.bezierCurveTo(16, -34, -10, -35, -26, -39); // tucked flank
-      ctx.quadraticCurveTo(-36, -42, -30, -52); // hindquarter
+      // Rump crest -> gentle dip of back -> defined withers at shoulder
+      ctx.moveTo(-33, -51);
+      ctx.bezierCurveTo(-22, -57, -6, -54, 12, -56);
+      ctx.quadraticCurveTo(22, -58, 29, -53);
+      // Deep athletic chest curving down to brisket
+      ctx.bezierCurveTo(36, -48, 35, -39, 25, -37);
+      // Graceful tucked slender gazelle waist / flank
+      ctx.bezierCurveTo(10, -37, -4, -39, -18, -38);
+      // Rounded thigh/haunch sweep back to rump
+      ctx.bezierCurveTo(-30, -38, -37, -43, -33, -51);
       ctx.closePath();
       ctx.fill();
 
-      // Flicking pale gazelle tail
-      const tailFlick = Math.sin(cycle * 1.4) * 5;
-      ctx.fillStyle = rgbaStr([236, 214, 174], alpha * 0.88);
+      // 5. Short alert deer/gazelle tail
+      const tailFlick = Math.sin(cycle * 1.35) * 4.5;
+      ctx.fillStyle = rgbaStr(fillRgb, alpha * 0.92);
       ctx.beginPath();
-      ctx.moveTo(-30, -50);
-      ctx.quadraticCurveTo(-40, -56 + tailFlick * 0.4, -42, -44 + tailFlick);
-      ctx.quadraticCurveTo(-35, -43, -29, -46);
+      ctx.moveTo(-32, -50);
+      ctx.quadraticCurveTo(-40, -55 + tailFlick * 0.4, -42, -46 + tailFlick);
+      ctx.quadraticCurveTo(-37, -45, -31, -47);
       ctx.closePath();
       ctx.fill();
 
-      // Slender arched neck + sculpted head + pointed ears
-      const neckReach = Math.sin(cycle - 0.5) * 3.5;
+      // 6. Long, gracefully angled slender neck + sculpted head + muzzle + jaw
+      const neckReach = Math.sin(cycle - 0.45) * 3.0;
+      const headX = 43 + neckReach;
+      const headY = -86;
       ctx.fillStyle = bodyGrad;
       ctx.beginPath();
-      ctx.moveTo(19, -53);
-      ctx.quadraticCurveTo(30, -68, 37 + neckReach, -80);
-      // Forehead & slender muzzle
-      ctx.lineTo(50 + neckReach, -76);
-      ctx.quadraticCurveTo(51 + neckReach, -72, 45 + neckReach, -71);
-      ctx.lineTo(36 + neckReach, -71);
-      ctx.quadraticCurveTo(33, -55, 29, -41);
+      // Base of withers smoothly sweeping up long graceful neck
+      ctx.moveTo(19, -56);
+      ctx.bezierCurveTo(26, -66, 33 + neckReach * 0.6, -77, headX - 3, headY);
+      // Crown & forehead -> sleek tapering bridge of nose -> crisp muzzle
+      ctx.quadraticCurveTo(headX + 3, headY - 2, headX + 8, headY + 1);
+      ctx.lineTo(headX + 18, headY + 5);
+      ctx.quadraticCurveTo(headX + 19, headY + 8.5, headX + 14, headY + 9.5);
+      // Lower jaw & throat curve sweeping cleanly into deep chest
+      ctx.lineTo(headX + 4, headY + 9.5);
+      ctx.quadraticCurveTo(headX - 1, headY + 10, headX - 2, headY + 13);
+      ctx.bezierCurveTo(37 + neckReach * 0.4, -64, 34, -52, 29, -40);
       ctx.closePath();
       ctx.fill();
 
-      // Alert pointed ear
-      ctx.fillStyle = nearLegCol;
+      // 7. Two distinct alert leaf-shaped ears (back ear + near ear)
+      ctx.fillStyle = farFill;
       ctx.beginPath();
-      ctx.moveTo(35 + neckReach, -79);
-      ctx.lineTo(29 + neckReach, -90);
-      ctx.lineTo(38 + neckReach, -82);
+      ctx.moveTo(headX - 1, headY - 1);
+      ctx.quadraticCurveTo(headX - 5, headY - 12, headX - 10, headY - 13);
+      ctx.quadraticCurveTo(headX - 7, headY - 5, headX - 3, headY);
       ctx.closePath();
       ctx.fill();
 
-      // Graceful curved gazelle lyre horns OR branching stag antlers
-      ctx.strokeStyle = rgbaStr([38, 25, 16], alpha * 0.95);
+      ctx.fillStyle = nearFill;
+      ctx.beginPath();
+      ctx.moveTo(headX - 2, headY);
+      ctx.quadraticCurveTo(headX - 8, headY - 10, headX - 13, headY - 10);
+      ctx.quadraticCurveTo(headX - 9, headY - 2, headX - 3, headY + 2);
+      ctx.closePath();
+      ctx.fill();
+
+      // 8. Delicate branching stag antlers OR elegant S-curved gazelle horns
+      ctx.strokeStyle = rgbaStr([46, 32, 18], alpha * 0.90);
       ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       if (d.isStag) {
-        ctx.lineWidth = 2.0;
-        ctx.beginPath();
-        ctx.moveTo(37 + neckReach, -80);
-        ctx.quadraticCurveTo(34 + neckReach, -95, 22 + neckReach, -102);
-        // Antler tines
-        ctx.moveTo(34 + neckReach, -90);
-        ctx.lineTo(41 + neckReach, -96);
-        ctx.moveTo(29 + neckReach, -96);
-        ctx.lineTo(34 + neckReach, -105);
-        ctx.moveTo(25 + neckReach, -100);
-        ctx.lineTo(20 + neckReach, -108);
-        ctx.stroke();
-      } else {
-        // S-curved Anatolian gazelle horns
+        // Main swept antler beam
         ctx.lineWidth = 1.9;
         ctx.beginPath();
-        ctx.moveTo(37 + neckReach, -80);
-        ctx.bezierCurveTo(33 + neckReach, -92, 26 + neckReach, -95, 29 + neckReach, -104);
+        ctx.moveTo(headX + 1, headY - 1);
+        ctx.bezierCurveTo(headX - 2, headY - 14, headX - 11, headY - 22, headX - 19, headY - 26);
+        ctx.stroke();
+
+        // Fine forked tines
+        ctx.lineWidth = 1.35;
+        ctx.beginPath();
+        ctx.moveTo(headX - 1, headY - 9);
+        ctx.lineTo(headX + 7, headY - 15);
+        ctx.moveTo(headX - 7, headY - 17);
+        ctx.lineTo(headX - 2, headY - 26);
+        ctx.moveTo(headX - 13, headY - 22);
+        ctx.lineTo(headX - 11, headY - 31);
+        ctx.moveTo(headX - 17, headY - 25);
+        ctx.lineTo(headX - 24, headY - 30);
+        ctx.stroke();
+      } else {
+        // Graceful curved Anatolian gazelle lyre horns (pair)
+        ctx.lineWidth = 1.65;
+        ctx.beginPath();
+        ctx.moveTo(headX + 1, headY - 1);
+        ctx.bezierCurveTo(headX - 2, headY - 12, headX - 10, headY - 17, headX - 8, headY - 25);
+        ctx.stroke();
+
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = rgbaStr([46, 32, 18], alpha * 0.65);
+        ctx.beginPath();
+        ctx.moveTo(headX + 2.5, headY - 1);
+        ctx.bezierCurveTo(headX, headY - 11, headX - 7, headY - 16, headX - 5, headY - 23);
         ctx.stroke();
       }
 
-      // Near-side limbs (back left & front left)
-      drawDeerLeg(-22, -43, 0, false, nearLegCol, 5.5);
-      drawDeerLeg(24, -44, Math.PI * 0.92, true, nearLegCol, 4.9);
+      // 9. Near-side articulated legs (hind near + front near)
+      drawArticulatedLeg(-24, -44, 0, false, nearFill);
+      drawArticulatedLeg(25, -45, Math.PI * 0.94, true, nearFill);
 
-      // Warm golden sunlit rim light along head, neck & back
+      // 10. Subtle warm sunlit bronze-gold rim glow along spine, neck & forehead (never harsh white wire)
       ctx.strokeStyle = rimColor;
-      ctx.lineWidth = 1.7;
+      ctx.lineWidth = 1.25;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(-29, -52);
-      ctx.bezierCurveTo(-13, -58, 8, -56, 23, -54);
-      ctx.quadraticCurveTo(31, -68, 37 + neckReach, -80);
-      ctx.lineTo(49 + neckReach, -76);
+      ctx.moveTo(-31, -51);
+      ctx.bezierCurveTo(-20, -56.5, -5, -53.8, 12, -55.8);
+      ctx.quadraticCurveTo(21, -57.5, 25, -55);
+      ctx.bezierCurveTo(30, -66, 35 + neckReach * 0.6, -77, headX - 2, headY - 0.5);
+      ctx.quadraticCurveTo(headX + 4, headY - 1.5, headX + 16, headY + 5);
       ctx.stroke();
 
       ctx.restore();

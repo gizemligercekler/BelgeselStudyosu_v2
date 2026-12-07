@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import errno
 import json
 import mimetypes
 import os
@@ -897,6 +898,118 @@ def inject_cinema_actors_inline(raw_html: str) -> str:
     return inline_tag + "\n" + raw_html
 
 
+def _is_windows_file_lock_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        winerr = getattr(exc, "winerror", None)
+        if winerr in (5, 32, 33):  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            return True
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return True
+    return False
+
+
+def safe_atomic_replace(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    max_retries: int = 6,
+    base_delay_sec: float = 0.25,
+    max_delay_sec: float = 0.50,
+    allow_versioned_fallback: bool = True,
+) -> Path:
+    """
+    Windows-safe atomic file replacement with lock-retry and versioned fallback.
+    - Handles cross-device moves via a unique sibling staging file in dst_path.parent.
+    - Retries up to `max_retries` times (default 6) with increasing 250ms..500ms delays on
+      Windows PermissionError / WinError 5 / WinError 32 / WinError 33 file locks.
+    - If `dst_path` remains locked after all retries and `allow_versioned_fallback=True`,
+      saves to a unique sibling `<stem>_r<rand><suffix>` and returns the new path so a
+      rendered MP4 is never lost to a transient preview/antivirus file lock.
+    """
+    src = Path(src_path).resolve()
+    dst = Path(dst_path).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    staging: Path | None = None
+    active_src = src
+
+    def _ensure_same_dir_stage() -> Path:
+        nonlocal staging, active_src
+        if staging is None:
+            staging = dst.parent / f".{dst.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{dst.suffix}"
+            shutil.copyfile(src, staging)
+            active_src = staging
+        return active_src
+
+    retries = max(1, int(max_retries))
+    last_err: BaseException | None = None
+
+    try:
+        for attempt in range(retries):
+            try:
+                os.replace(active_src, dst)
+                staging = None
+                return dst
+            except OSError as exc:
+                last_err = exc
+                if _is_windows_file_lock_error(exc):
+                    if attempt + 1 < retries:
+                        delay = min(max_delay_sec, base_delay_sec + 0.05 * attempt)
+                        safe_log(
+                            "WARN",
+                            f"File lock on '{dst.name}' ({exc}); retry {attempt + 1}/{retries} in {int(delay * 1000)}ms...",
+                        )
+                        time.sleep(delay)
+                        continue
+                    break
+
+                # Non-lock OSError (e.g. EXDEV cross-device link C:\ -> D:\): stage into dst.parent once and retry
+                if staging is None:
+                    _ensure_same_dir_stage()
+                    try:
+                        os.replace(active_src, dst)
+                        staging = None
+                        return dst
+                    except OSError as stage_exc:
+                        last_err = stage_exc
+                        if _is_windows_file_lock_error(stage_exc) and attempt + 1 < retries:
+                            delay = min(max_delay_sec, base_delay_sec + 0.05 * attempt)
+                            safe_log(
+                                "WARN",
+                                f"File lock on '{dst.name}' after cross-device stage ({stage_exc}); retry {attempt + 1}/{retries} in {int(delay * 1000)}ms...",
+                            )
+                            time.sleep(delay)
+                            continue
+                        if not _is_windows_file_lock_error(stage_exc):
+                            raise
+                        break
+                else:
+                    raise
+
+        if allow_versioned_fallback and last_err is not None and _is_windows_file_lock_error(last_err):
+            fallback_dst = dst.parent / f"{dst.stem}_r{uuid.uuid4().hex[:6]}{dst.suffix}"
+            stage_src = _ensure_same_dir_stage()
+            os.replace(stage_src, fallback_dst)
+            staging = None
+            safe_log(
+                "WARN",
+                f"Target '{dst.name}' stayed locked after {retries} retries; saved rendered output to '{fallback_dst.name}'.",
+            )
+            return fallback_dst
+
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError(f"Failed to replace {dst}")
+    finally:
+        if staging is not None and staging.exists():
+            try:
+                staging.unlink()
+            except OSError:
+                pass
+
+
 def _render_html_to_mp4_core(
     browser: Any,
     html_path: Path,
@@ -1123,22 +1236,22 @@ def _render_html_to_mp4_core(
         if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError(f"FFmpeg produced empty output file: {tmp_out}")
 
-        try:
-            os.replace(tmp_out, out_path)
-        except OSError:
-            # Cross-device move (e.g., TEMP on C:\ -> project on D:\): stage atomically via unique sibling file
-            staging_out = out_path.parent / f".{out_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4"
-            shutil.copyfile(tmp_out, staging_out)
-            os.replace(staging_out, out_path)
-            staging_out = None
+        final_out_path = safe_atomic_replace(
+            tmp_out,
+            out_path,
+            max_retries=6,
+            base_delay_sec=0.25,
+            max_delay_sec=0.50,
+            allow_versioned_fallback=True,
+        )
         elapsed = time.perf_counter() - t0
         fps_speed = total_frames / max(0.001, elapsed)
         safe_log(
             "OK",
-            f"Rendered {out_path.name} ({total_frames} frames, {duration_sec:.2f}s) in {elapsed:.2f}s ({fps_speed:.1f} fps)",
+            f"Rendered {final_out_path.name} ({total_frames} frames, {duration_sec:.2f}s) in {elapsed:.2f}s ({fps_speed:.1f} fps)",
         )
         return {
-            "outPath": str(out_path),
+            "outPath": str(final_out_path),
             "frames": total_frames,
             "durationSec": round(duration_sec, 3),
             "elapsedSec": round(elapsed, 2),
@@ -1309,7 +1422,14 @@ def save_timeline_atomic(timeline_path: Path, timeline: dict[str, Any]) -> None:
         with tmp_tl.open("w", encoding="utf-8") as f:
             json.dump(timeline, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        os.replace(tmp_tl, timeline_path)
+        safe_atomic_replace(
+            tmp_tl,
+            timeline_path,
+            max_retries=6,
+            base_delay_sec=0.25,
+            max_delay_sec=0.50,
+            allow_versioned_fallback=False,
+        )
     finally:
         if tmp_tl.exists():
             try:
@@ -1460,7 +1580,7 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                         f"Scene #{order_num:02d}: rendering {html_path.name} ({render_dur:.2f}s -> {rel_path})...",
                     )
                     try:
-                        render_html_to_mp4(
+                        render_res = render_html_to_mp4(
                             browser,
                             html_path,
                             data,
@@ -1471,6 +1591,10 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                             extra_spec=motion_spec,
                             scene_id_hint=str(sc.get("id") or f"scene_{order_num}"),
                         )
+                        actual_out = Path(str(render_res.get("outPath") or out_path)).resolve()
+                        if actual_out.name != filename:
+                            filename = actual_out.name
+                            rel_path = f"media/motion/{filename}"
                     finally:
                         if temp_inline_html is not None:
                             try:

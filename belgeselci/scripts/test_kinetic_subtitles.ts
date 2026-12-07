@@ -96,23 +96,23 @@ function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
   const ass = generateKineticAss(groups);
   assert.ok(ass.includes('PlayResX: 1920'), '1920px PlayResX olmalı');
   assert.ok(ass.includes('PlayResY: 1080'), '1080px PlayResY olmalı');
-  assert.ok(ass.includes('Style: KineticPillBase,Segoe UI,58,&H3A121418'), 'Koyu yarı-saydam normal kutu stili olmalı');
-  assert.ok(ass.includes('Style: KineticPillActive,Segoe UI,58,&H002EB8F5'), 'Altın aktif kutu stili (#F5B82E -> BGR &H002EB8F5) olmalı');
-  assert.ok(ass.includes('Style: KineticTextBase,Segoe UI,58,&H00EAF1F4'), 'Kırık beyaz (#F4F1EA) kalın metin stili olmalı');
-  assert.ok(ass.includes('Style: KineticTextActive,Segoe UI,58,&H00121212'), 'Koyu obsidyen (#121212) aktif metin stili olmalı');
-  assert.ok(ass.includes(',-1,0,0,0,100,100,0.3,0,1,1.2,1.2,5,0,0,64,1'), 'Bold=-1 ve MarginV=64 olmalı');
+  assert.ok(ass.includes('Style: KineticPillBase,Segoe UI,48,&H42121418'), 'Koyu yarı-saydam cam normal kutu stili (48px, &H42121418) olmalı');
+  assert.ok(ass.includes('Style: KineticPillActive,Segoe UI,48,&H002EB8F5'), 'Altın aktif kutu stili (#F5B82E -> BGR &H002EB8F5) olmalı');
+  assert.ok(ass.includes('Style: KineticTextBase,Segoe UI,48,&H00EAF1F4'), 'Kırık beyaz (#F4F1EA) kalın metin stili olmalı');
+  assert.ok(ass.includes('Style: KineticTextActive,Segoe UI,48,&H00121212'), 'Koyu obsidyen (#121212) aktif metin stili olmalı');
+  assert.ok(ass.includes(',-1,0,0,0,100,100,0.3,0,1,1.2,1.2,5,0,0,58,1'), 'Bold=-1 ve MarginV=58 olmalı');
   assert.ok(ass.includes('ĞÜŞİÖÇ') && ass.includes('ğüşıöç'), 'Tüm Türkçe karakterler korunmalı');
   assert.ok(!ass.includes('\\k'), 'Klasik karaoke \\k yerine 2 katmanlı word-pill kullanılmalı');
 
-  // Verify symmetric non-overlapping pill geometry with 14..18px gap
+  // Verify symmetric non-overlapping compact pill geometry with 9px gap
   const sampleLayout = computeKineticWordPillLayout(['Göbeklitepe', 'o', 'kitabı', 'ortadan', 'ikiye', 'yırttı.']);
-  assert.ok(sampleLayout.pillGap >= 14 && sampleLayout.pillGap <= 18, `Kutular arası boşluk 14-18px olmalı, gelen: ${sampleLayout.pillGap}`);
+  assert.equal(sampleLayout.pillGap, 9, `Kutular arası boşluk 9px olmalı, gelen: ${sampleLayout.pillGap}`);
   const leftMargin = sampleLayout.startX;
   const rightMargin = 1920 - sampleLayout.endX;
   assert.ok(Math.abs(leftMargin - rightMargin) <= 2, `Satır ekran ortasına simetrik oturmalı: sol=${leftMargin}, sağ=${rightMargin}`);
   for (let i = 1; i < sampleLayout.items.length; i++) {
     const gap = sampleLayout.items[i].left - sampleLayout.items[i - 1].right;
-    assert.ok(gap >= 14 && gap <= 18, `Kutular çakışmamalı ve boşluk 14-18px olmalı: ${gap}`);
+    assert.equal(gap, 9, `Kutular çakışmamalı ve boşluk tam 9px olmalı: ${gap}`);
   }
 
   const dialogues = parseDialogueLines(ass);
@@ -147,7 +147,7 @@ function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
     assert.equal(activePills.length, activeTexts.length, 'Aktif kutu ve aktif metin sayısı eşit olmalı');
     if (activeTexts.length === 1) {
       activeSliceCount += 1;
-      assert.ok(activeTexts[0].text.includes('\\fscx108\\fscy108'), 'Aktif kelimede \\fscx108\\fscy108 ölçek büyümesi olmalı');
+      assert.ok(activeTexts[0].text.includes('\\fscx105\\fscy105'), 'Aktif kelimede \\fscx105\\fscy105 ölçek büyümesi olmalı');
     }
   }
   assert.equal(activeSliceCount, 13, 'Tam olarak 13 aktif kelime vurgu dilimi olmalı');
@@ -161,7 +161,7 @@ function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
   assert.ok(liveAt230, 't=2.30s anında aktif kinetik grup bulunmalı');
   assert.equal(liveAt230.group.words[liveAt230.activeWordIndex]?.text, '9600');
 
-  console.log('✓ Test 1 geçti: Modern 2 katmanlı word-pill ASS (58px, altın kutu) + simetri + sıfır çakışma + Türkçe UTF-8');
+  console.log('✓ Test 1 geçti: Kompakt 2 katmanlı word-pill ASS (48px, MarginV=58, 9px aralık, altın kutu) + simetri + sıfır çakışma + Türkçe UTF-8');
 }
 
 function runTest2_SegmentOnlyZeroAiInterpolationFallback(): void {

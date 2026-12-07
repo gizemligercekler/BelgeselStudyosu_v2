@@ -1039,6 +1039,160 @@ export function searchLocalLibraryCandidates(params: {
   return scored.slice(0, Math.max(1, limit)).map(({ item }) => localLibraryRecordToStockCandidate(item));
 }
 
+export const ARCHIVE_CLUSTER_MAX_USES_PER_DOC = 1;
+
+const ARCHIVE_CLUSTER_GENERIC_TOKENS = new Set([
+  'pexels', 'pixabay', 'wikimedia', 'commons', 'stock', 'video', 'photo', 'image', 'img', 'vid', 'clip', 'mov', 'dsc',
+  'mp4', 'jpg', 'jpeg', 'png', 'webp', 'copy', 'final', 'edit', 'v1', 'v2', 'v3', 'hd', 'uhd', '4k', '1080p', 'full',
+  'tarih', 'tarihi', 'antik', 'eski', 'sahne', 'gorsel', 'fotograf', 'belgesel', 'alan', 'bolge', 'yer', 'manzara',
+  'ancient', 'historic', 'historical', 'scene', 'view', 'wide', 'shot', 'close', 'closeup', 'detail', 'light', 'dark',
+  'sunset', 'sunrise', 'night', 'day', 'landscape', 'outdoor', 'indoor', 'old', 'vintage', 'traditional', 'classic',
+  'people', 'person', 'human', 'insan', 'kisi', 'adam', 'kadin', 'with', 'from', 'that', 'this', 'into', 'over', 'near',
+  'veya', 'icin', 'olan', 'olarak', 'gibi', 'daha', 'cok', 'bir', 'iki', 'uc', 'ile', 'ama', 'fakat', 'ancak',
+]);
+
+export interface ArchiveVisualClusterSignature {
+  seriesKey: string;
+  rootTokens: string[];
+}
+
+function foldArchiveRootToken(raw: string): string {
+  const folded = raw
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ı/g, 'i')
+    .replace(/İ/g, 'i')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9]/g, '');
+  if (folded.length < 4 || /^\d+$/.test(folded)) return '';
+  if (ARCHIVE_CLUSTER_GENERIC_TOKENS.has(folded)) return '';
+  // Light Turkish/English root stemmer (keeps first 6 chars for >= 7 char words to group declensions/plurals)
+  return folded.length >= 7 ? folded.slice(0, 6) : folded;
+}
+
+/**
+ * Extracts a deterministic visual-series key and normalized subject root tokens for a local archive record
+ * so multiple variants from the same photo/video series (e.g. 5 shots of the same elderly bookbinder or
+ * modern Italian street) cannot repeat across a documentary.
+ */
+export function extractArchiveVisualClusterSignature(
+  item: Pick<
+    LocalLibraryRecord,
+    'filename' | 'cleanName' | 'titleTr' | 'descriptionTr' | 'tagsTr' | 'tagsEn' | 'category'
+  >
+): ArchiveVisualClusterSignature {
+  const rawBase = String(item.cleanName || item.filename || '')
+    .replace(/\.[^.]+$/, '')
+    .replace(/(?:[_\-\s]+(?:v|ver|var|part|pt|clip|shot|angle|alt|copy|take|frame|img|vid|no)?\d+)+$/i, '')
+    .replace(/\b\d+\b/g, ' ');
+
+  const seriesTokens = rawBase
+    .split(/[^A-Za-z0-9çğıöşüÇĞİÖŞÜ]+/)
+    .map((t) => foldArchiveRootToken(t))
+    .filter(Boolean);
+
+  const uniqueSeriesTokens = Array.from(new Set(seriesTokens));
+  const seriesKey =
+    uniqueSeriesTokens.length >= 2
+      ? uniqueSeriesTokens.slice(0, 4).join('_')
+      : uniqueSeriesTokens.length === 1 && uniqueSeriesTokens[0].length >= 6
+        ? uniqueSeriesTokens[0]
+        : '';
+
+  const subjectRaw = [
+    item.titleTr || '',
+    rawBase,
+    ...(Array.isArray(item.tagsTr) ? item.tagsTr.slice(0, 6) : []),
+    ...(Array.isArray(item.tagsEn) ? item.tagsEn.slice(0, 6) : []),
+    String(item.descriptionTr || '').slice(0, 140),
+  ].join(' ');
+
+  const rootSet = new Set<string>();
+  for (const rawTok of subjectRaw.split(/[^A-Za-z0-9çğıöşüÇĞİÖŞÜ]+/)) {
+    const stem = foldArchiveRootToken(rawTok);
+    if (stem) rootSet.add(stem);
+    if (rootSet.size >= 14) break;
+  }
+
+  return {
+    seriesKey,
+    rootTokens: Array.from(rootSet),
+  };
+}
+
+export interface ArchiveVisualClusterTracker {
+  maxPerCluster: number;
+  isBlocked: (item: LocalLibraryRecord) => boolean;
+  markUsed: (item: LocalLibraryRecord) => void;
+  getUsedCountForSeries: (seriesKey: string) => number;
+}
+
+export function createArchiveClusterTracker(
+  maxPerCluster: number = ARCHIVE_CLUSTER_MAX_USES_PER_DOC
+): ArchiveVisualClusterTracker {
+  const limit = Math.max(1, Math.min(3, Math.round(maxPerCluster || 1)));
+  const usedIds = new Set<string>();
+  const seriesCounts = new Map<string, number>();
+  const usedEntries: Array<{ id: string; seriesKey: string; roots: Set<string> }> = [];
+
+  const isSimilarRootSet = (a: Set<string>, b: Set<string>): boolean => {
+    if (a.size === 0 || b.size === 0) return false;
+    let overlap = 0;
+    for (const tok of a) {
+      if (b.has(tok)) overlap += 1;
+    }
+    if (overlap < 2) return false;
+    const minSize = Math.min(a.size, b.size);
+    const unionSize = a.size + b.size - overlap;
+    const jaccard = unionSize > 0 ? overlap / unionSize : 0;
+    if (jaccard >= 0.45) return true;
+    if (minSize <= 4 && overlap >= 2) return true;
+    if (overlap >= 3 && overlap / minSize >= 0.55) return true;
+    return false;
+  };
+
+  return {
+    maxPerCluster: limit,
+    isBlocked(item: LocalLibraryRecord): boolean {
+      if (!item || usedIds.has(item.id)) return true;
+      const sig = extractArchiveVisualClusterSignature(item);
+      if (sig.seriesKey && (seriesCounts.get(sig.seriesKey) || 0) >= limit) {
+        return true;
+      }
+      if (sig.rootTokens.length >= 2 && usedEntries.length > 0) {
+        const candRoots = new Set(sig.rootTokens);
+        let similarHits = 0;
+        for (const prev of usedEntries) {
+          if (isSimilarRootSet(candRoots, prev.roots)) {
+            similarHits += 1;
+            if (similarHits >= limit) return true;
+          }
+        }
+      }
+      return false;
+    },
+    markUsed(item: LocalLibraryRecord): void {
+      if (!item || usedIds.has(item.id)) return;
+      usedIds.add(item.id);
+      const sig = extractArchiveVisualClusterSignature(item);
+      if (sig.seriesKey) {
+        seriesCounts.set(sig.seriesKey, (seriesCounts.get(sig.seriesKey) || 0) + 1);
+      }
+      usedEntries.push({
+        id: item.id,
+        seriesKey: sig.seriesKey,
+        roots: new Set(sig.rootTokens),
+      });
+    },
+    getUsedCountForSeries(seriesKey: string): number {
+      return seriesKey ? seriesCounts.get(seriesKey) || 0 : 0;
+    },
+  };
+}
+
 /**
  * Collects the closest 12–15 KEEP local archive candidates for a single scene so the AI Archive Curator
  * can judge semantic, thematic, and historical era compatibility.
@@ -1052,6 +1206,7 @@ export function collectLocalArchiveShortlistForCurator(params: {
   matchedExcerpt?: string;
   imagePrompt?: string;
   excludeIds?: Set<string>;
+  clusterTracker?: ArchiveVisualClusterTracker;
   limit?: number;
 }): LocalLibraryRecord[] {
   const {
@@ -1063,6 +1218,7 @@ export function collectLocalArchiveShortlistForCurator(params: {
     matchedExcerpt = '',
     imagePrompt = '',
     excludeIds,
+    clusterTracker,
     limit = 14,
   } = params;
 
@@ -1071,6 +1227,7 @@ export function collectLocalArchiveShortlistForCurator(params: {
     if (isQuarantinedArchivePath(item.filePath)) return false;
     if (item.mediaKind !== mediaKind) return false;
     if (excludeIds && excludeIds.has(item.id)) return false;
+    if (clusterTracker && clusterTracker.isBlocked(item)) return false;
     const isLandscape =
       item.orientation === 'landscape' ||
       (item.width > 0 && item.height > 0 && item.width >= item.height);
@@ -1115,7 +1272,17 @@ export function collectLocalArchiveShortlistForCurator(params: {
   scored.sort((a, b) => b.score - a.score);
   const capped = Math.max(1, Math.min(15, limit));
   if (scored.length > 0) {
-    return scored.slice(0, capped).map((s) => s.item);
+    // Keep candidate shortlist visually diverse: avoid filling the shortlist with 5 shots from the exact same seriesKey
+    const diverse: LocalLibraryRecord[] = [];
+    const seenSeriesInShortlist = new Set<string>();
+    for (const s of scored) {
+      if (diverse.length >= capped) break;
+      const sig = extractArchiveVisualClusterSignature(s.item);
+      if (sig.seriesKey && seenSeriesInShortlist.has(sig.seriesKey)) continue;
+      if (sig.seriesKey) seenSeriesInShortlist.add(sig.seriesKey);
+      diverse.push(s.item);
+    }
+    return diverse;
   }
   // For tiny archives (<= 15 eligible items), let the AI Curator inspect all of them even if synonyms didn't overlap
   if (eligible.length <= capped) {
@@ -5152,7 +5319,7 @@ export function buildStrictCuratorRejectionRulesPrompt(
 ): string {
   return `ZORUNLU RED KURALLARI (0 PUAN — TEK BİR İHLALDE KESİNLİKLE "NONE" DÖNDÜR):
 1. MECAZ / METAFOR TUZAĞI YASAĞI (0 PUAN): Bu belgesel %100 tarihî ve bilimseldir. Anlatımdaki edebî mecazlar ("taş devler", "tanrıların evi", "devasa eller", "ateşin dansı", "ölümün gölgesi" vb.) ASLA kelimesi kelimesine yorumlanamaz. Fantastik CGI devler, taş golemler, canavarlar, büyücüler, bilim-kurgu/oyun (RPG) karakterleri veya yapay çizgi/fantastik sahneler KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR! (Örn. Göbeklitepe bağlamında "taş devler" yalnızca gerçek arkeolojik T-şekilli taş dikilitaşlar/megalitlerdir.)
-2. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — FARKLI UYGARLIK / ANACHRONISM YASAĞI (0 PUAN / KESİN YASAK): Sahnede anlatılan kişilerin mesleği ve belgeselin ana tarihsel dönemi/uygarlığı, görseldeki insanların giysisi, mimari ve nesnelerle %100 uyumlu olmalıdır. Belgeselin ana dönemine (örn. M.Ö. 9600 Neolitik Göbeklitepe) aykırı FARKLI UYGARLIK/DÖNEM görselleri veya etiketleri (Hitit, Asur, Babil, Roma, Bizans, Ortaçağ şövalyesi, rahip/papaz yakalı din adamı, modern atölye/kitap ciltçisi/müze vitrini) — sahne açıkça o dönemi karşılaştırmıyorsa — fotoğrafta taş, kafatası veya kitap bulunsa bile KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
+2. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — MODERN / AVRUPA / ANACHRONISM 0-PUAN YASAĞI (KESİN): Sahnede anlatılan kişilerin mesleği ve belgeselin ana tarihsel dönemi/uygarlığı, görseldeki insanların giysisi, mimari ve nesnelerle %100 uyumlu olmalıdır. Modern atölyede kitap ciltçisi/marangoz, modern kıyafetli/gözlüklü yaşlı usta, Vespa/motosiklet/çamaşır asılı modern İtalyan/Avrupa sokağı, modern asfalt/araba/tabela, Yunan/Roma amfitiyatrosu veya alakasız uygarlık (Hitit/Asur/Babil/Mısır/Bizans/Ortaçağ şövalyesi/rahip/papaz yakalı din adamı/müze vitrini) görselleri tarihî Neolitik/Mezopotamya sahnesinde — sahne açıkça o dönemi karşılaştırmıyorsa — fotoğrafta taş, kafatası veya kitap bulunsa bile KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
 3. ANLAŞILIR & AYDINLIK MİMARİ / KONU KURALI (< 6/10 RED): "İbadethane, tapınak, şehir, yapı" gibi açılış veya tanıtım sahnelerinde aşırı karanlık, siluetten ibaret ne olduğu belirsiz harabeler yerine konusu ilk bakışta tanınabilir (örn. ibadethane -> net cami, kilise, sinagog veya tarihi tapınak mimarisi/iç mekânı) görseller seçilir; belirsiz karanlık siluetler KESİNLİKLE < 6/10 puan alır ve reddedilir.
 4. SIKI EŞİK (>= ${minScore}/10): Yalnızca bağlam, dönem, meslek ve görsel kalite açısından gerçekten >= ${minScore}/10 olan adayları kabul et. Emin değilsen veya tek bir kusur/şüphe varsa KESİNLİKLE "selectedId": "NONE" döndür ki sistem zorlama stok/arşiv klibi yerine temiz YZ görseli (ai_image / living_photo) üretsin.`;
 }
@@ -5173,7 +5340,7 @@ ${buildStrictCuratorRejectionRulesPrompt(minScore)}
 EK KÜRATÖR KURALLARI:
 - Yalnızca anlatılan konu, coğrafya, meslek ve tarihsel dönemle GERÇEKTEN örtüşen adayı seç (${minScore}–10 puan).
 - Puan ${minScore}/10 altındaysa veya dönem/konu/meslek/atmosfer uyumsuzsa KESİNLİKLE "selectedId": "NONE" döndür! Alakasız, fantastik, modern veya genel geçer klipleri asla zorlama.
-- Aynı paketteki farklı sahnelere aynı arşiv dosya kimliğini (id) ASLA tekrar verme.
+- Aynı paketteki farklı sahnelere aynı arşiv dosya kimliğini (id) VEYA aynı görsel serisinin/temasının farklı açı/varyant fotoğraflarını ASLA tekrar verme.
 - Yalnızca o sahnenin kendi aday listesinde verilen geçerli bir "id" veya "NONE" yaz.
 - Video sahnelerinde sahne süresi D saniye ise, >= ${minScore}/10 onaylı adaylar arasında süresi >= D * 0.78 olan uzun klibe öncelik ver; eğer onaylı klipler kısaysa "approvedIds" dizisinde en fazla 3 onaylı (>= ${minScore}/10) aday kimliğini sırayla bildir.
 
@@ -5350,6 +5517,7 @@ export async function curateLocalArchiveInBatches(params: {
   scenes: ArchiveCuratorSceneInput[];
   archiveItems: LocalLibraryRecord[];
   usedArchiveIds: Set<string>;
+  clusterTracker?: ArchiveVisualClusterTracker;
   llmInvoker: CuratorLlmInvoker;
   projectContext?: string;
   curatorMode?: 'primary' | 'multi_clip';
@@ -5375,6 +5543,7 @@ export async function curateLocalArchiveInBatches(params: {
     scenes,
     archiveItems,
     usedArchiveIds,
+    clusterTracker: providedClusterTracker,
     llmInvoker,
     projectContext = '',
     curatorMode = 'primary',
@@ -5385,6 +5554,13 @@ export async function curateLocalArchiveInBatches(params: {
     signal,
     onBatchProgress,
   } = params;
+
+  const archiveById = new Map(archiveItems.map((it) => [it.id, it]));
+  const clusterTracker = providedClusterTracker || createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
+  for (const existingId of usedArchiveIds) {
+    const existingRec = archiveById.get(existingId);
+    if (existingRec) clusterTracker.markUsed(existingRec);
+  }
 
   const decisions = new Map<string, ArchiveCuratorDecision>();
   const warnings: string[] = [];
@@ -5505,15 +5681,24 @@ ${candLines}`;
       const reason = String(row.reason || '').trim();
       const isNone = !rawSelected || rawSelected.toUpperCase() === 'NONE';
 
+      const isCandidateAvailable = (id: string): boolean => {
+        if (!id || id.toUpperCase() === 'NONE' || !candIdSet.has(id) || usedArchiveIds.has(id)) {
+          return false;
+        }
+        const rec = archiveById.get(id);
+        if (rec && clusterTracker.isBlocked(rec)) return false;
+        return true;
+      };
+
       const rawApprovedList = Array.isArray(row.approvedIds)
         ? row.approvedIds
             .map((v) => String(v || '').trim())
-            .filter((id) => id && id.toUpperCase() !== 'NONE' && candIdSet.has(id) && !usedArchiveIds.has(id))
+            .filter((id) => isCandidateAvailable(id))
         : [];
       const uniqueApprovedIds = Array.from(
         new Set(
           [
-            ...(!isNone && score >= minScore && candIdSet.has(rawSelected) && !usedArchiveIds.has(rawSelected)
+            ...(!isNone && score >= minScore && isCandidateAvailable(rawSelected)
               ? [rawSelected]
               : []),
             ...(score >= minScore ? rawApprovedList : []),
@@ -5543,8 +5728,10 @@ ${candLines}`;
         }
       }
 
-      if (chosenId && score >= minScore && !usedArchiveIds.has(chosenId)) {
+      if (chosenId && score >= minScore && isCandidateAvailable(chosenId)) {
         usedArchiveIds.add(chosenId);
+        const chosenRec = archiveById.get(chosenId);
+        if (chosenRec) clusterTracker.markUsed(chosenRec);
         const orderedApproved = [chosenId, ...uniqueApprovedIds.filter((id) => id !== chosenId)];
         decisions.set(scene.sceneId, {
           sceneId: scene.sceneId,
@@ -5555,6 +5742,9 @@ ${candLines}`;
           reason: reason || `AI Arşiv Küratörü onayı (${score}/10).`,
         });
       } else {
+        const blockedByCluster = Boolean(
+          !isNone && rawSelected && archiveById.get(rawSelected) && clusterTracker.isBlocked(archiveById.get(rawSelected)!)
+        );
         decisions.set(scene.sceneId, {
           sceneId: scene.sceneId,
           orderNumber: scene.orderNumber,
@@ -5563,8 +5753,8 @@ ${candLines}`;
           score,
           reason:
             reason ||
-            (usedArchiveIds.has(rawSelected)
-              ? 'Seçilen arşiv dosyası projede başka bir sahnede zaten kullanıldı.'
+            (usedArchiveIds.has(rawSelected) || blockedByCluster
+              ? 'Seçilen arşiv dosyası veya aynı görsel serisi projede başka bir sahnede zaten kullanıldı.'
               : `Arşiv adayları eşik puanı (${minScore}/10) geçemedi.`),
         });
       }
@@ -5676,6 +5866,7 @@ ${candLines}`;
         matchedExcerpt: sc.matchedExcerpt,
         imagePrompt: sc.imagePrompt,
         excludeIds: usedArchiveIds,
+        clusterTracker,
         limit: effectiveShortlist,
       });
 
@@ -7725,13 +7916,20 @@ export interface MotionQuotaSceneLike {
 const QUOTE_OR_DOCUMENT_CUE_RE =
   /(?:alıntı|yazıt|kitabe|tablet|belge|rapor|sözü|demiştir|yazmıştır|kaynak|kayıt|kronik|manifesto|yasa|kanun|bildiri|makale|mektup|günlük|destan|ilahi|tez|iddia|sözleri|felsefe)/i;
 
+const CLOSING_OR_FAREWELL_SCENE_RE =
+  /(?:kapan[ıi][sş]|veda|izledi[gğ]iniz\s+i[cç]in\s+te[sş]ekk[üu]r|abone\s+ol|son\s+s[öo]z|ho[sş][cç]a\s+kal|b[öo]l[üu]m[üu]n\s+sonu|kanala\s+abone|be[gğ]enmeyi\s+unutma)/i;
+
+export const MAX_CINEMATIC_SCENE_DURATION_SEC = 11;
+
 /**
  * Enforces documentary-grade motion_graphic template diversity quotas:
- *  - `cinematic_scene`: hard-capped to <= 8% of total documentary scenes (max 4 across a full doc, max 1 on small windows).
- *  - `highlighter_doc`: hard-capped to <= 3 across the entire documentary (only on quote/document moments)
- *    AND NEVER 2 `highlighter_doc` scenes back-to-back (neither adjacent scenes nor adjacent motion_graphic scenes).
- *  - Excess / consecutive `cinematic_scene` or `highlighter_doc` scenes are upgraded into visual/live/schematic
- *    templates (`living_photo`, `annotated_photo`, `parallax_stage`) so primary animation weight stays visual.
+ *  - `cinematic_scene`: hard-capped to <= 3 scenes across the entire documentary AND ONLY allowed on
+ *    short transition scenes (`durationSec <= 11s`). Any `cinematic_scene` > 11s is automatically
+ *    converted to a visual template (`living_photo` / `annotated_photo` / `parallax_stage`).
+ *  - Closing / farewell scenes ("kapanış, veda, izlediğiniz için teşekkürler, abone ol" or the final scene)
+ *    are NEVER allowed to be blank `cinematic_scene` title cards — they become visual `living_photo` scenes.
+ *  - `highlighter_doc`: ONLY allowed on genuine quote/quotation/document scenes, hard-capped to <= 3 across
+ *    the entire documentary AND NEVER 2 `highlighter_doc` scenes back-to-back.
  */
 export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
   scenes: T[],
@@ -7739,6 +7937,7 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
     totalDocumentaryScenes?: number;
     maxCinematicRatio?: number;
     maxCinematicAbsolute?: number;
+    maxCinematicDurationSec?: number;
     maxHighlighterAbsolute?: number;
   }
 ): {
@@ -7754,11 +7953,15 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
   const maxCinematicRatio =
     typeof options?.maxCinematicRatio === 'number' ? options.maxCinematicRatio : 0.08;
   const maxCinematicAbs =
-    typeof options?.maxCinematicAbsolute === 'number' ? options.maxCinematicAbsolute : 4;
+    typeof options?.maxCinematicAbsolute === 'number' ? options.maxCinematicAbsolute : 3;
+  const maxCinematicDurationSec =
+    typeof options?.maxCinematicDurationSec === 'number'
+      ? options.maxCinematicDurationSec
+      : MAX_CINEMATIC_SCENE_DURATION_SEC;
   const maxHighlighterAbs =
     typeof options?.maxHighlighterAbsolute === 'number' ? options.maxHighlighterAbsolute : 3;
 
-  // Hard cap: max 6-8% of documentary (at most 4 in full doc; 1 on small <= 18 scene batches)
+  // Hard cap: max 3 across full documentary (<= 8% ratio; max 1 on small <= 18 scene batches)
   const cinematicCap = Math.min(
     maxCinematicAbs,
     Math.max(1, Math.floor(totalCount * maxCinematicRatio))
@@ -7776,7 +7979,10 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
   ];
   let rotCursor = 0;
 
-  const upgradeToVisualTemplate = (sc: T): NormalizedMotionSpecServer => {
+  const upgradeToVisualTemplate = (
+    sc: T,
+    forcedPick?: 'living_photo' | 'annotated_photo' | 'parallax_stage'
+  ): NormalizedMotionSpecServer => {
     const cleanTitle = sanitizeMotionTitle(sc.title, 50);
     const cleanEra = sanitizeMotionTitle(sc.era || '', 48);
     const prevData = (sc.motionSpec?.data || {}) as Record<string, unknown>;
@@ -7793,8 +7999,8 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
       needsAiBackdrop: true,
     };
 
-    const pick = visualRotation[rotCursor % visualRotation.length];
-    rotCursor += 1;
+    const pick = forcedPick || visualRotation[rotCursor % visualRotation.length];
+    if (!forcedPick) rotCursor += 1;
 
     if (pick === 'annotated_photo') {
       const callouts: Array<{ x: number; y: number; label: string; detail?: string }> = [];
@@ -7843,7 +8049,7 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
     };
   };
 
-  // Pre-score highlighter_doc candidates so we keep the most genuine quote/document moments within cap
+  // Pre-score highlighter_doc candidates so ONLY genuine quote/quotation/document moments are eligible
   const highlighterIndices: Array<{ idx: number; score: number }> = [];
   for (let i = 0; i < scenes.length; i++) {
     const sc = scenes[i];
@@ -7851,7 +8057,10 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
       const text = `${sc.title || ''} ${sc.transcriptSnippet || ''} ${String(sc.motionSpec.data?.excerpt || '')}`;
       const hasCue = QUOTE_OR_DOCUMENT_CUE_RE.test(text);
       const hasQuoteMarks = /[“”"«»]/.test(text);
-      highlighterIndices.push({ idx: i, score: (hasCue ? 2 : 0) + (hasQuoteMarks ? 1 : 0) });
+      const score = (hasCue ? 2 : 0) + (hasQuoteMarks ? 1 : 0);
+      if (score > 0) {
+        highlighterIndices.push({ idx: i, score });
+      }
     }
   }
 
@@ -7887,7 +8096,21 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
     if (sc.mediaType !== 'motion_graphic' || !sc.motionSpec) continue;
 
     if (sc.motionSpec.template === 'cinematic_scene') {
-      if (keptCinematic < cinematicCap) {
+      const dur = Number(sc.durationSec);
+      const exceedsDurationLimit = Number.isFinite(dur) && dur > maxCinematicDurationSec + 1e-6;
+      const closingContext = `${sc.title || ''} ${String(sc.motionSpec.data?.headline || '')} ${sc.transcriptSnippet || ''}`;
+      const isClosingOrFarewell =
+        CLOSING_OR_FAREWELL_SCENE_RE.test(closingContext) ||
+        (scenes.length >= 2 && i === scenes.length - 1);
+
+      if (isClosingOrFarewell) {
+        // Closing / farewell scenes must NEVER be blank title cards (brand Outro follows right after!)
+        sc.motionSpec = upgradeToVisualTemplate(sc, 'living_photo');
+        downgradedCinematicCount += 1;
+      } else if (exceedsDurationLimit || keptCinematic >= cinematicCap) {
+        sc.motionSpec = upgradeToVisualTemplate(sc);
+        downgradedCinematicCount += 1;
+      } else {
         keptCinematic += 1;
         // Strip subtext & random keyword chips even on retained cinematic_scene items
         sc.motionSpec = {
@@ -7899,9 +8122,6 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
             keywords: [],
           },
         };
-      } else {
-        sc.motionSpec = upgradeToVisualTemplate(sc);
-        downgradedCinematicCount += 1;
       }
       continue;
     }
@@ -12927,7 +13147,7 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - "data_chart": YALNIZCA transkriptte gerçek sayı, oran, yıl farkı veya ölçüm kıyaslaması varsa kullan! data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] } (en az 2 gerçek veri!)
    - "timeline_bar": Kronolojik çağ, yüzyıl veya olay dizisi akışı için kullan! data = { title: "Başlık (TR)", events: [{ year: "M.Ö. 9600", label: "Kısa olay (TR)", highlight: true }, ...] } (en az 2 gerçek durak!)
    - "route_map": YALNIZCA metinde/sahne başlığında gerçekten 2+ coğrafi yer, şehir, nehir veya bölge adı geçiyorsa kullan; ASLA "Başlangıç" / "Merkez" gibi uydurma durak yazma! data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Gerçek Yer Adı", year: "M.Ö. 9600", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
-   - "cinematic_scene": KESİN SINIR — Belgesel boyunca EN FAZLA %6–%8 (yaklaşık 2–4 sahne)! Sıkıcı PowerPoint slaytı, uzun anlatı paragrafı veya kelime çipleri KESİNLİKLE YASAK; yalnızca çok kısa vurucu bir başlık + kısa dönem/yer etiketi + zengin sinematik görsel/doğa sahnesi! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 2–5 kelime)" }
+   - "cinematic_scene": KESİN SINIR — Belgesel boyunca EN FAZLA 3 SAHNE ve YALNIZCA <= 11 sn kısa geçiş sahnelerinde kullanılabilir (> 11 sn sahnelerde veya "kapanış/veda/izlediğiniz için teşekkürler/abone ol" içeren son sahnelerde ASLA kullanma — yerine görselli living_photo / ai_image seç)! Sıkıcı PowerPoint slaytı, uzun anlatı paragrafı veya kelime çipleri KESİNLİKLE YASAK; yalnızca çok kısa vurucu bir başlık + kısa dönem/yer etiketi! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 2–5 kelime)" }
    - ŞABLON AĞIRLIK KURALI: Animasyon kotasının ana ağırlığını (%80+) mutlaka görselli/canlı/şematik şablonlara ver: living_photo, annotated_photo, parallax_stage, route_map, split_compare, data_chart, timeline_bar!
 
 EDİTORYAL AKIŞ KURALLARI (KESİN):
@@ -16739,9 +16959,20 @@ KURALLAR:
       const { items: activeLocalItems } = readActiveLocalLibrary();
       const localItemById = new Map(activeLocalItems.map((it) => [it.id, it]));
 
-      // Track already-used candidates across the entire documentary so NO clip/photo is reused twice
+      // Track already-used candidates & visual series clusters across the entire documentary so NO clip/photo/series repeats
       const usedCandidateKeys = new Set<string>();
       const usedLocalArchiveIds = new Set<string>();
+      const archiveClusterTracker = createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
+      const isLocalArchiveAvailable = (id: string): boolean => {
+        if (usedLocalArchiveIds.has(id)) return false;
+        const rec = localItemById.get(id);
+        return rec ? !archiveClusterTracker.isBlocked(rec) : true;
+      };
+      const markLocalArchiveUsed = (id: string) => {
+        usedLocalArchiveIds.add(id);
+        const rec = localItemById.get(id);
+        if (rec) archiveClusterTracker.markUsed(rec);
+      };
       const queryCache = new Map<string, StockMediaCandidate[]>();
       const globalWarnings = new Set<string>();
 
@@ -16785,7 +17016,7 @@ KURALLAR:
             itemsOverride: activeLocalItems,
           });
           for (const m of matches) {
-            if (!seenIds.has(m.id) && !usedLocalArchiveIds.has(m.id)) {
+            if (!seenIds.has(m.id) && isLocalArchiveAvailable(m.id)) {
               seenIds.add(m.id);
               found.push(m);
             }
@@ -16800,7 +17031,7 @@ KURALLAR:
           if (
             !usedCandidateKeys.has(k1) &&
             !usedCandidateKeys.has(c.downloadUrl) &&
-            (c.source !== 'local' || !usedLocalArchiveIds.has(c.id))
+            (c.source !== 'local' || isLocalArchiveAvailable(c.id))
           ) {
             return c;
           }
@@ -16817,7 +17048,7 @@ KURALLAR:
             !usedCandidateKeys.has(k1) &&
             !usedCandidateKeys.has(c.downloadUrl) &&
             !seen.has(c.downloadUrl) &&
-            (c.source !== 'local' || !usedLocalArchiveIds.has(c.id))
+            (c.source !== 'local' || isLocalArchiveAvailable(c.id))
           ) {
             seen.add(c.downloadUrl);
             out.push(c);
@@ -16830,7 +17061,7 @@ KURALLAR:
         usedCandidateKeys.add(`${c.source}:${c.id}`);
         usedCandidateKeys.add(c.downloadUrl);
         if (c.source === 'local') {
-          usedLocalArchiveIds.add(c.id);
+          markLocalArchiveUsed(c.id);
         }
       };
 
@@ -16937,7 +17168,7 @@ KURALLAR:
             strictAutoMatch: true,
             itemsOverride: activeLocalImages,
           });
-          const unused = matches.find((c) => !usedLocalArchiveIds.has(c.id));
+          const unused = matches.find((c) => isLocalArchiveAvailable(c.id));
           if (unused) {
             const rec = localItemById.get(unused.id);
             if (rec && fs.existsSync(rec.filePath)) {
@@ -16956,10 +17187,11 @@ KURALLAR:
             matchedExcerpt: params.excerptText,
             imagePrompt: params.imagePrompt || '',
             excludeIds: usedLocalArchiveIds,
+            clusterTracker: archiveClusterTracker,
             limit: 4,
           });
           for (const rec of shortlist) {
-            if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+            if (isLocalArchiveAvailable(rec.id) && fs.existsSync(rec.filePath)) {
               chosenRec = rec;
               break;
             }
@@ -16967,7 +17199,7 @@ KURALLAR:
         }
         if (!chosenRec) return undefined;
 
-        usedLocalArchiveIds.add(chosenRec.id);
+        markLocalArchiveUsed(chosenRec.id);
         const pad = String(params.orderNumber).padStart(2, '0');
         const ext = path.extname(chosenRec.filePath).toLowerCase() || '.jpg';
         const fname = `${pad}_living_archive${ext}`;
@@ -17061,10 +17293,11 @@ KURALLAR:
                 matchedExcerpt: excerptText,
                 imagePrompt: imagePrompt || '',
                 excludeIds: usedLocalArchiveIds,
+                clusterTracker: archiveClusterTracker,
                 limit: 8,
               });
               const shortlistCands = shortlist
-                .filter((rec) => !usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath))
+                .filter((rec) => isLocalArchiveAvailable(rec.id) && fs.existsSync(rec.filePath))
                 .map((rec) => localLibraryRecordToStockCandidate(rec));
               nextCand = await pickBestUnusedVideoForNeededSec(shortlistCands, neededSec);
             }
@@ -17244,6 +17477,7 @@ KURALLAR:
           scenes: archiveCuratorInputs,
           archiveItems: activeLocalItems,
           usedArchiveIds: usedLocalArchiveIds,
+          clusterTracker: archiveClusterTracker,
           llmInvoker: curatorLlmInvoker,
           projectContext,
           curatorMode: 'primary',
@@ -17439,7 +17673,7 @@ KURALLAR:
               archiveCuratorReason = aiArchiveDecision.reason;
               if (Array.isArray(aiArchiveDecision.approvedIds)) {
                 approvedArchiveExtras = aiArchiveDecision.approvedIds
-                  .filter((id) => id !== rec.id && !usedLocalArchiveIds.has(id))
+                  .filter((id) => id !== rec.id && isLocalArchiveAvailable(id))
                   .map((id) => localItemById.get(id))
                   .filter((r): r is LocalLibraryRecord => Boolean(r && fs.existsSync(r.filePath)))
                   .map((r) => localLibraryRecordToStockCandidate(r));
@@ -18169,8 +18403,19 @@ KURALLAR:
       const localItemById = new Map(activeLocalItems.map((it) => [it.id, it]));
       const activeLocalVideos = activeLocalItems.filter((it) => it.mediaKind === 'video');
 
-      // Detect archive video IDs already copied into this project (by exact byte size match) to prevent duplicates
+      // Detect archive video IDs & visual clusters already copied into this project (by exact byte size match) to prevent duplicates
       const usedLocalArchiveIds = new Set<string>();
+      const multiClipClusterTracker = createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
+      const isMultiClipArchiveAvailable = (id: string): boolean => {
+        if (usedLocalArchiveIds.has(id)) return false;
+        const rec = localItemById.get(id);
+        return rec ? !multiClipClusterTracker.isBlocked(rec) : true;
+      };
+      const markMultiClipArchiveUsed = (id: string) => {
+        usedLocalArchiveIds.add(id);
+        const rec = localItemById.get(id);
+        if (rec) multiClipClusterTracker.markUsed(rec);
+      };
       const archiveVideosBySize = new Map<number, string[]>();
       for (const item of activeLocalVideos) {
         try {
@@ -18194,7 +18439,7 @@ KURALLAR:
           const sz = fs.statSync(abs).size;
           const matchingIds = archiveVideosBySize.get(sz);
           if (matchingIds) {
-            for (const id of matchingIds) usedLocalArchiveIds.add(id);
+            for (const id of matchingIds) markMultiClipArchiveUsed(id);
           }
         } catch {
           // ignore
@@ -18350,6 +18595,7 @@ KURALLAR:
           scenes: curatorInputs,
           archiveItems: activeLocalVideos,
           usedArchiveIds: usedLocalArchiveIds,
+          clusterTracker: multiClipClusterTracker,
           llmInvoker: curatorLlmInvoker,
           projectContext,
           curatorMode: 'multi_clip',
@@ -18409,7 +18655,7 @@ KURALLAR:
             itemsOverride: activeLocalVideos,
           });
           for (const m of matches) {
-            if (!usedLocalArchiveIds.has(m.id) && !seenRecIds.has(m.id)) {
+            if (isMultiClipArchiveAvailable(m.id) && !seenRecIds.has(m.id)) {
               const rec = localItemById.get(m.id);
               if (rec && fs.existsSync(rec.filePath)) {
                 seenRecIds.add(rec.id);
@@ -18428,10 +18674,11 @@ KURALLAR:
             matchedExcerpt: item.excerpt,
             imagePrompt: item.imagePrompt,
             excludeIds: usedLocalArchiveIds,
+            clusterTracker: multiClipClusterTracker,
             limit: 8,
           });
           for (const rec of shortlist) {
-            if (!usedLocalArchiveIds.has(rec.id) && !seenRecIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+            if (isMultiClipArchiveAvailable(rec.id) && !seenRecIds.has(rec.id) && fs.existsSync(rec.filePath)) {
               seenRecIds.add(rec.id);
               collected.push(rec);
             }
@@ -18480,7 +18727,7 @@ KURALLAR:
             strictAutoMatch: true,
             itemsOverride: activeLocalImages,
           });
-          const unused = matches.find((c) => !usedLocalArchiveIds.has(c.id));
+          const unused = matches.find((c) => isMultiClipArchiveAvailable(c.id));
           if (unused) {
             const rec = localItemById.get(unused.id);
             if (rec && fs.existsSync(rec.filePath)) {
@@ -18499,17 +18746,18 @@ KURALLAR:
             matchedExcerpt: item.excerpt,
             imagePrompt: item.imagePrompt,
             excludeIds: usedLocalArchiveIds,
+            clusterTracker: multiClipClusterTracker,
             limit: 4,
           });
           for (const rec of shortlist) {
-            if (!usedLocalArchiveIds.has(rec.id) && fs.existsSync(rec.filePath)) {
+            if (isMultiClipArchiveAvailable(rec.id) && fs.existsSync(rec.filePath)) {
               chosenRec = rec;
               break;
             }
           }
         }
         if (!chosenRec) return undefined;
-        usedLocalArchiveIds.add(chosenRec.id);
+        markMultiClipArchiveUsed(chosenRec.id);
         const pad = String(item.orderNumber).padStart(2, '0');
         const ext = path.extname(chosenRec.filePath).toLowerCase() || '.jpg';
         const fname = `${pad}_living_archive${ext}`;
@@ -18593,7 +18841,7 @@ KURALLAR:
         }
 
         const appendArchiveRecord = async (rec: LocalLibraryRecord, baseSuffix: string): Promise<boolean> => {
-          usedLocalArchiveIds.add(rec.id);
+          markMultiClipArchiveUsed(rec.id);
           const suffix = makeUniqueSuffix(
             nextClips.map((c) => c.path),
             baseSuffix
@@ -18630,7 +18878,7 @@ KURALLAR:
 
           // 1) Prefer curator-approved archive clips first (single-clip gap closer prioritized)
           const availApproved = approvedExtraQueue.filter(
-            (r) => !usedInSceneRecIds.has(r.id) && (r.id === dec?.selectedId || !usedLocalArchiveIds.has(r.id))
+            (r) => !usedInSceneRecIds.has(r.id) && (r.id === dec?.selectedId || isMultiClipArchiveAvailable(r.id))
           );
           if (availApproved.length > 0) {
             const enriched = await Promise.all(
@@ -18975,6 +19223,17 @@ KURALLAR:
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const libItemById = new Map(libItems.map((it) => [it.id, it]));
       const usedLocalIds = new Set<string>();
+      const missingAiClusterTracker = createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
+      const isMissingAiArchiveAvailable = (id: string): boolean => {
+        if (usedLocalIds.has(id)) return false;
+        const rec = libItemById.get(id);
+        return rec ? !missingAiClusterTracker.isBlocked(rec) : true;
+      };
+      const markMissingAiArchiveUsed = (id: string) => {
+        usedLocalIds.add(id);
+        const rec = libItemById.get(id);
+        if (rec) missingAiClusterTracker.markUsed(rec);
+      };
       const warnings: string[] = [];
 
       const keyPool = resolveGeminiKeyPool(req);
@@ -19105,6 +19364,7 @@ KURALLAR:
           scenes: curatorInputs,
           archiveItems: libItems,
           usedArchiveIds: usedLocalIds,
+          clusterTracker: missingAiClusterTracker,
           llmInvoker: curatorLlmInvoker,
           projectContext,
           curatorMode: 'primary',
@@ -19220,7 +19480,7 @@ KURALLAR:
                 strictAutoMatch: true,
                 itemsOverride: libItems,
               });
-              const unused = matches.find((m) => !usedLocalIds.has(m.id));
+              const unused = matches.find((m) => isMissingAiArchiveAvailable(m.id));
               if (unused) {
                 libItemMotion = libItemById.get(unused.id);
                 break;
@@ -19229,7 +19489,7 @@ KURALLAR:
           }
 
           if (libItemMotion && fs.existsSync(libItemMotion.filePath)) {
-            usedLocalIds.add(libItemMotion.id);
+            markMissingAiArchiveUsed(libItemMotion.id);
             const pad = String(orderNumber).padStart(2, '0');
             const srcExt = path.extname(libItemMotion.filePath).toLowerCase() || '.jpg';
             const fname = `${pad}_motion_archive${srcExt}`;
@@ -19332,7 +19592,7 @@ KURALLAR:
               strictAutoMatch: true,
               itemsOverride: libItems,
             });
-            const unused = matches.find((m) => !usedLocalIds.has(m.id));
+            const unused = matches.find((m) => isMissingAiArchiveAvailable(m.id));
             if (unused) {
               libItem = libItemById.get(unused.id);
               break;
@@ -19345,7 +19605,7 @@ KURALLAR:
           continue;
         }
 
-        usedLocalIds.add(libItem.id);
+        markMissingAiArchiveUsed(libItem.id);
         const pad = String(orderNumber).padStart(2, '0');
         const srcExt =
           path.extname(libItem.filePath).toLowerCase() || (mediaKind === 'video' ? '.mp4' : '.jpg');
@@ -23632,7 +23892,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 'v2',
+              v: 'v3',
               logoHash,
               introSec,
               tplMtime: introTplStat ? Math.round(introTplStat.mtimeMs) : 0,
@@ -23685,7 +23945,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 'v2',
+              v: 'v3',
               logoHash,
               outroSec,
               outroTitle,

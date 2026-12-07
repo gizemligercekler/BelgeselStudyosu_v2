@@ -2,14 +2,14 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Brand Outro — Görkemli Veda &amp; Abone Çağrısı — BelgeselStudyosu</title>
+<title>Brand Outro v3 — Premium Obsidian Sanctuary Farewell — BelgeselStudyosu</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #07060A;
+    background: #050407;
     color: #FDF6E3;
     font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
     -webkit-font-smoothing: antialiased;
@@ -20,7 +20,7 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #07060A;
+    background: #050407;
   }
 
   #bgCanvas, #fgCanvas {
@@ -33,16 +33,16 @@
   #bgCanvas { z-index: 1; }
   #fgCanvas { z-index: 12; }
 
-  /* Logo starts large at center (scale 1.10) then glides up & shrinks to 0.76,
-     leaving lower 44% spacious and clear for YouTube End-Screen cards! */
+  /* Logo starts majestic at center-upper (scale 1.06) then glides into upper-center (scale 0.84),
+     keeping bottom & side YouTube End-Screen regions clean and spacious */
   .logo-rig {
     position: absolute;
     left: 50%;
-    top: 410px;
-    width: 410px;
-    height: 410px;
-    margin-left: -205px;
-    margin-top: -205px;
+    top: 392px;
+    width: 396px;
+    height: 396px;
+    margin-left: -198px;
+    margin-top: -198px;
     z-index: 9;
     display: flex;
     align-items: center;
@@ -52,42 +52,43 @@
 
   .logo-warm-glow {
     position: absolute;
-    inset: -110px;
+    inset: -136px;
     border-radius: 50%;
     background: radial-gradient(
       circle,
-      rgba(255, 168, 66, 0.32) 0%,
-      rgba(218, 116, 32, 0.14) 38%,
-      rgba(128, 56, 16, 0.04) 64%,
+      rgba(255, 198, 96, 0.30) 0%,
+      rgba(218, 136, 40, 0.14) 36%,
+      rgba(136, 66, 18, 0.045) 62%,
       transparent 78%
     );
     mix-blend-mode: screen;
     pointer-events: none;
+    will-change: transform, opacity;
   }
 
   .outro-ring {
     position: absolute;
-    inset: -24px;
-    width: 458px;
-    height: 458px;
+    inset: -66px;
+    width: 528px;
+    height: 528px;
     pointer-events: none;
   }
 
   .logo-disc {
     position: relative;
-    width: 374px;
-    height: 374px;
+    width: 364px;
+    height: 364px;
     border-radius: 50%;
     overflow: hidden;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: radial-gradient(circle at 50% 45%, #1D140E 0%, #0A0809 74%, #060507 100%);
+    background: radial-gradient(circle at 50% 44%, #1E150E 0%, #090708 74%, #050406 100%);
     box-shadow:
-      0 0 0 2px rgba(246, 198, 108, 0.52),
-      0 0 0 8px rgba(217, 136, 38, 0.12),
-      0 22px 64px rgba(0, 0, 0, 0.80),
-      0 0 64px rgba(235, 152, 52, 0.24);
+      0 0 0 1.5px rgba(246, 202, 114, 0.56),
+      0 0 0 9px rgba(217, 146, 40, 0.09),
+      0 24px 72px rgba(0, 0, 0, 0.84),
+      0 0 72px rgba(235, 162, 54, 0.22);
   }
 
   .logo-img-wrap {
@@ -96,8 +97,8 @@
     height: 100%;
     border-radius: 50%;
     overflow: hidden;
-    -webkit-mask-image: radial-gradient(circle, #000 74%, rgba(0, 0, 0, 0.92) 86%, transparent 100%);
-    mask-image: radial-gradient(circle, #000 74%, rgba(0, 0, 0, 0.92) 86%, transparent 100%);
+    -webkit-mask-image: radial-gradient(circle, #000 76%, rgba(0, 0, 0, 0.94) 88%, transparent 100%);
+    mask-image: radial-gradient(circle, #000 76%, rgba(0, 0, 0, 0.94) 88%, transparent 100%);
   }
 
   #brandLogo {
@@ -129,20 +130,20 @@
     pointer-events: none;
     background: radial-gradient(
       circle,
-      transparent 66%,
-      rgba(12, 8, 6, 0.45) 88%,
-      rgba(246, 192, 102, 0.30) 98%,
-      rgba(255, 220, 146, 0.50) 100%
+      transparent 68%,
+      rgba(10, 7, 5, 0.40) 89%,
+      rgba(246, 198, 108, 0.30) 98%,
+      rgba(255, 224, 152, 0.52) 100%
     );
   }
 
-  /* Refined golden closing typography positioned right below the retracted upper-center logo
-     (occupies y ~ 438..595px so bottom 485px stays completely free for YouTube End-Screen cards) */
+  /* Refined serif closing typography positioned cleanly under upper-center medallion;
+     lower & side YouTube End-Screen regions remain completely unobstructed */
   .outro-copy {
     position: absolute;
-    left: 160px;
-    right: 160px;
-    top: 432px;
+    left: 240px;
+    right: 240px;
+    top: 452px;
     z-index: 10;
     display: flex;
     flex-direction: column;
@@ -153,13 +154,13 @@
   }
 
   .gold-rule {
-    width: 240px;
-    height: 2px;
-    margin-bottom: 20px;
+    width: 220px;
+    height: 1.5px;
+    margin-bottom: 22px;
     background: linear-gradient(
       90deg,
       rgba(217, 155, 38, 0) 0%,
-      rgba(248, 204, 114, 0.85) 50%,
+      rgba(250, 210, 122, 0.82) 50%,
       rgba(217, 155, 38, 0) 100%
     );
     transform-origin: center;
@@ -168,28 +169,28 @@
 
   .outro-title {
     font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
-    font-size: 54px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    line-height: 1.18;
-    color: #FFF7E0;
+    font-size: 50px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    line-height: 1.20;
+    color: #FFF7E2;
     text-shadow:
-      0 4px 24px rgba(0, 0, 0, 0.88),
-      0 0 32px rgba(235, 168, 56, 0.32);
+      0 4px 26px rgba(0, 0, 0, 0.90),
+      0 0 36px rgba(235, 168, 56, 0.24);
   }
 
   .outro-subtitle {
     margin-top: 14px;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
-    font-size: 24px;
-    font-weight: 500;
-    letter-spacing: 0.09em;
-    color: #F4D28A;
-    text-shadow: 0 3px 16px rgba(0, 0, 0, 0.90);
-    padding: 8px 26px;
+    font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
+    font-size: 23px;
+    font-weight: 400;
+    letter-spacing: 0.10em;
+    color: #F0CE86;
+    text-shadow: 0 3px 16px rgba(0, 0, 0, 0.92);
+    padding: 7px 26px;
     border-radius: 999px;
-    background: rgba(16, 12, 10, 0.44);
-    border: 1px solid rgba(246, 198, 108, 0.24);
+    background: rgba(14, 10, 8, 0.42);
+    border: 1px solid rgba(246, 202, 114, 0.22);
   }
   .outro-subtitle.is-empty {
     display: none;
@@ -201,17 +202,18 @@
     z-index: 16;
     pointer-events: none;
     background: radial-gradient(
-      ellipse 80% 78% at 50% 42%,
-      transparent 44%,
-      rgba(4, 4, 7, 0.82) 100%
+      ellipse 78% 76% at 50% 42%,
+      transparent 40%,
+      rgba(6, 4, 4, 0.56) 76%,
+      rgba(2, 2, 4, 0.88) 100%
     );
   }
 
   .frame-border {
     position: absolute;
-    inset: 28px;
+    inset: 30px;
     z-index: 18;
-    border: 1px solid rgba(242, 188, 96, 0.14);
+    border: 1px solid rgba(242, 192, 100, 0.12);
     pointer-events: none;
   }
 
@@ -224,7 +226,6 @@
     pointer-events: none;
   }
 </style>
-<script src="cinema_actors.js"></script>
 </head>
 <body>
   <div id="stage" class="stage">
@@ -232,16 +233,26 @@
 
     <div id="logoRig" class="logo-rig">
       <div id="logoWarmGlow" class="logo-warm-glow"></div>
-      <svg class="outro-ring" viewBox="0 0 458 458" xmlns="http://www.w3.org/2000/svg">
-        <g id="outroRingOuter" transform="rotate(0 229 229)">
-          <circle cx="229" cy="229" r="218" fill="none" stroke="rgba(248, 200, 108, 0.44)" stroke-width="1.2" stroke-dasharray="22 10 4 10" />
-          <circle cx="229" cy="229" r="204" fill="none" stroke="rgba(217, 148, 42, 0.24)" stroke-width="1" />
+      <svg class="outro-ring" viewBox="0 0 528 528" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="outroGoldHalo" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#FFEBB4" stop-opacity="0.46" />
+            <stop offset="50%" stop-color="#C88A24" stop-opacity="0.12" />
+            <stop offset="100%" stop-color="#F7C96E" stop-opacity="0.42" />
+          </linearGradient>
+        </defs>
+        <g id="outroRingOuter" transform="rotate(0 264 264)">
+          <circle cx="264" cy="264" r="248" fill="none" stroke="url(#outroGoldHalo)" stroke-width="1" />
+          <circle cx="264" cy="264" r="230" fill="none" stroke="rgba(248, 204, 114, 0.24)" stroke-width="1" stroke-dasharray="24 12 3 12" />
+        </g>
+        <g id="outroRingInner" transform="rotate(0 264 264)">
+          <circle cx="264" cy="264" r="212" fill="none" stroke="rgba(255, 224, 152, 0.22)" stroke-width="1" stroke-dasharray="1 10" />
         </g>
       </svg>
 
       <div class="logo-disc">
         <div class="logo-img-wrap">
-          <canvas id="fallbackEmblem" width="374" height="374"></canvas>
+          <canvas id="fallbackEmblem" width="364" height="364"></canvas>
           <img id="brandLogo" alt="" src="{{SCENE_IMAGE}}" />
         </div>
         <div class="logo-inner-rim"></div>
@@ -285,45 +296,52 @@
       return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
     };
   }
+  function posMod(v, m) { return ((v % m) + m) % m; }
 
-  // Pre-generate deterministic stone relief texture offscreen once for crisp performance
+  // Pre-rendered deep dark obsidian / carved stone texture (clean, warm, zero cheap silhouettes)
   const stoneCanvas = document.createElement("canvas");
   stoneCanvas.width = W;
   stoneCanvas.height = H;
 
-  function buildAncientStoneRelief() {
+  function buildObsidianStoneBackdrop() {
     const ctx = stoneCanvas.getContext("2d");
     if (!ctx) return;
 
-    // Deep obsidian-bronze sanctuary base
-    const base = ctx.createLinearGradient(0, 0, W, H);
-    base.addColorStop(0.0, "#09080C");
-    base.addColorStop(0.45, "#140F0C");
-    base.addColorStop(0.8, "#1A120D");
-    base.addColorStop(1.0, "#0A080A");
+    const base = ctx.createLinearGradient(0, 0, 0, H);
+    base.addColorStop(0.0, "#050508");
+    base.addColorStop(0.35, "#0D0A09");
+    base.addColorStop(0.75, "#16100C");
+    base.addColorStop(1.0, "#090707");
     ctx.fillStyle = base;
     ctx.fillRect(0, 0, W, H);
 
-    // Subtle carved ashlar stone courses & relief blocks
+    // Subtle organic stone tonal mottling
     const rng = createRng(8241);
-    const rowH = 90;
-    ctx.strokeStyle = "rgba(255, 214, 146, 0.032)";
-    ctx.lineWidth = 1.5;
-    for (let row = 0; row * rowH < H; row++) {
+    for (let i = 0; i < 34; i++) {
+      const gx = rng() * W;
+      const gy = rng() * H;
+      const gr = 140 + rng() * 340;
+      const warm = rng() > 0.42;
+      const g = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
+      g.addColorStop(0, warm ? "rgba(148, 92, 34, 0.032)" : "rgba(255, 224, 174, 0.016)");
+      g.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // Very subtle carved stone hairline joints (architectural obsidian relief)
+    ctx.strokeStyle = "rgba(248, 212, 148, 0.022)";
+    ctx.lineWidth = 1;
+    const rowH = 120;
+    for (let row = 1; row * rowH < H; row++) {
       const y = row * rowH;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(W, y);
       ctx.stroke();
-
-      let x = (row % 2) * -110;
+      let x = (row % 2) * -140;
       while (x < W) {
-        const bw = 180 + Math.floor(rng() * 140);
-        const shade = (rng() - 0.5) * 14;
-        ctx.fillStyle = shade > 0
-          ? `rgba(255, 212, 152, ${(shade * 0.0022).toFixed(4)})`
-          : `rgba(0, 0, 0, ${(-shade * 0.009).toFixed(4)})`;
-        ctx.fillRect(x + 2, y + 2, bw - 4, rowH - 4);
+        const bw = 240 + Math.floor(rng() * 180);
         ctx.beginPath();
         ctx.moveTo(x, y);
         ctx.lineTo(x, y + rowH);
@@ -332,42 +350,48 @@
       }
     }
 
-    // Carved Mesopotamian geometric frieze bands near top & bottom borders
-    const drawFrieze = (yPos) => {
-      ctx.save();
-      ctx.strokeStyle = "rgba(235, 182, 86, 0.11)";
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(60, yPos - 14);
-      ctx.lineTo(W - 60, yPos - 14);
-      ctx.moveTo(60, yPos + 14);
-      ctx.lineTo(W - 60, yPos + 14);
-      ctx.stroke();
-
-      // Repeating stepped rosette / cuneiform chevron motif
-      for (let x = 84; x < W - 84; x += 48) {
-        ctx.beginPath();
-        ctx.moveTo(x, yPos);
-        ctx.lineTo(x + 12, yPos - 9);
-        ctx.lineTo(x + 24, yPos);
-        ctx.lineTo(x + 12, yPos + 9);
-        ctx.closePath();
-        ctx.stroke();
-      }
-      ctx.restore();
-    };
-    drawFrieze(64);
-    drawFrieze(H - 64);
-
-    // Subtle stone grain speckles
-    for (let i = 0; i < 650; i++) {
+    // Fine basalt mineral grain
+    for (let i = 0; i < 1500; i++) {
       const sx = rng() * W;
       const sy = rng() * H;
-      const sr = 0.8 + rng() * 2.2;
-      const light = rng() > 0.5;
-      ctx.fillStyle = light ? "rgba(255, 224, 170, 0.025)" : "rgba(0, 0, 0, 0.09)";
+      const sr = 0.8 + rng() * 1.9;
+      const light = rng() > 0.54;
+      ctx.fillStyle = light ? "rgba(255, 224, 170, 0.020)" : "rgba(0, 0, 0, 0.085)";
       ctx.fillRect(sx, sy, sr, sr);
     }
+  }
+
+  // Deterministic depth-of-field rising golden embers (background soft bokeh + mid crisp + foreground soft bokeh)
+  const emberRng = createRng(5419);
+  const bgEmbers = [];
+  const fgEmbers = [];
+  for (let i = 0; i < 46; i++) {
+    bgEmbers.push({
+      x0: emberRng() * W,
+      yOff: emberRng(),
+      riseSpeed: 0.032 + emberRng() * 0.038,
+      swayAmp: 16 + emberRng() * 28,
+      swayFreq: 0.45 + emberRng() * 0.55,
+      phase: emberRng() * Math.PI * 2,
+      r: 3.5 + emberRng() * 6.5, // soft distant bokeh
+      alpha: 0.14 + emberRng() * 0.22,
+      warmGold: emberRng() > 0.4,
+    });
+  }
+  for (let i = 0; i < 68; i++) {
+    const isNearBokeh = i >= 50;
+    fgEmbers.push({
+      x0: emberRng() * W,
+      yOff: emberRng(),
+      riseSpeed: isNearBokeh ? 0.068 + emberRng() * 0.045 : 0.044 + emberRng() * 0.048,
+      swayAmp: isNearBokeh ? 34 + emberRng() * 44 : 18 + emberRng() * 34,
+      swayFreq: 0.55 + emberRng() * 0.75,
+      phase: emberRng() * Math.PI * 2,
+      r: isNearBokeh ? 6.5 + emberRng() * 9.5 : 1.1 + emberRng() * 2.6,
+      isNearBokeh,
+      alpha: isNearBokeh ? 0.16 + emberRng() * 0.20 : 0.42 + emberRng() * 0.50,
+      bright: emberRng() > 0.45,
+    });
   }
 
   function drawFallbackMedallion() {
@@ -375,48 +399,48 @@
     if (!c) return;
     const ctx = c.getContext("2d");
     if (!ctx) return;
-    const cx = 187;
-    const cy = 187;
+    const cx = 182;
+    const cy = 182;
 
-    const bg = ctx.createRadialGradient(cx, cy - 16, 16, cx, cy, 187);
-    bg.addColorStop(0, "#2F1E10");
-    bg.addColorStop(0.62, "#150E09");
-    bg.addColorStop(1, "#070608");
+    const bg = ctx.createRadialGradient(cx, cy - 14, 14, cx, cy, 182);
+    bg.addColorStop(0, "#2E1D0F");
+    bg.addColorStop(0.62, "#140D08");
+    bg.addColorStop(1, "#060507");
     ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, 374, 374);
+    ctx.fillRect(0, 0, 364, 364);
 
     ctx.save();
     ctx.translate(cx, cy);
     for (let i = 0; i < 8; i++) {
       ctx.save();
       ctx.rotate((i * Math.PI) / 4);
-      const grad = ctx.createLinearGradient(0, -124, 0, 0);
+      const grad = ctx.createLinearGradient(0, -120, 0, 0);
       grad.addColorStop(0, "#FFE59E");
       grad.addColorStop(0.55, "#D99B26");
       grad.addColorStop(1, "#6E4712");
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.moveTo(0, -124);
-      ctx.lineTo(15, -28);
-      ctx.lineTo(0, -16);
-      ctx.lineTo(-15, -28);
+      ctx.moveTo(0, -120);
+      ctx.lineTo(14, -26);
+      ctx.lineTo(0, -15);
+      ctx.lineTo(-14, -26);
       ctx.closePath();
       ctx.fill();
       ctx.restore();
     }
     ctx.strokeStyle = "rgba(255, 220, 146, 0.70)";
-    ctx.lineWidth = 2.6;
+    ctx.lineWidth = 2.4;
     ctx.beginPath();
-    ctx.arc(0, 0, 138, 0, Math.PI * 2);
+    ctx.arc(0, 0, 134, 0, Math.PI * 2);
     ctx.stroke();
 
-    const core = ctx.createRadialGradient(-6, -6, 3, 0, 0, 34);
+    const core = ctx.createRadialGradient(-6, -6, 3, 0, 0, 32);
     core.addColorStop(0, "#FFF4CE");
     core.addColorStop(0.5, "#E0A634");
     core.addColorStop(1, "#7B4E12");
     ctx.fillStyle = core;
     ctx.beginPath();
-    ctx.arc(0, 0, 32, 0, Math.PI * 2);
+    ctx.arc(0, 0, 30, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -427,58 +451,57 @@
     const ctx = c.getContext("2d");
     if (!ctx) return;
 
-    // 1. Carved ancient stone relief backdrop
+    // 1. Obsidian-stone warm sanctuary base
     ctx.drawImage(stoneCanvas, 0, 0);
 
-    // 2. Warm flickering torchlight wall washes from left & right edges
-    const flickerL = 0.85 + 0.15 * Math.sin(t * 4.7) + 0.08 * Math.sin(t * 11.3);
-    const flickerR = 0.85 + 0.15 * Math.sin(t * 4.1 + 1.9) + 0.08 * Math.sin(t * 10.1 + 0.7);
-    const dim = 1 - outroDim * 0.7;
+    const dim = 1 - outroDim * 0.82;
+    const breathe = 0.88 + 0.12 * Math.sin(t * 1.15);
 
     ctx.save();
     ctx.globalCompositeOperation = "screen";
 
-    const torchL = ctx.createRadialGradient(W * 0.08, H * 0.78, 20, W * 0.08, H * 0.78, 680);
-    torchL.addColorStop(0, `rgba(255, 148, 48, ${(0.24 * flickerL * dim).toFixed(3)})`);
-    torchL.addColorStop(0.45, `rgba(196, 88, 22, ${(0.11 * flickerL * dim).toFixed(3)})`);
-    torchL.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = torchL;
+    // 2. Soft warm bronze hearth glow from lower floor (gives depth to rising embers)
+    const floorGlow = ctx.createRadialGradient(W * 0.5, H * 1.06, 40, W * 0.5, H * 1.06, 980);
+    floorGlow.addColorStop(0.0, `rgba(235, 144, 42, ${(0.20 * breathe * dim).toFixed(3)})`);
+    floorGlow.addColorStop(0.42, `rgba(168, 86, 22, ${(0.09 * breathe * dim).toFixed(3)})`);
+    floorGlow.addColorStop(1.0, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = floorGlow;
     ctx.fillRect(0, 0, W, H);
 
-    const torchR = ctx.createRadialGradient(W * 0.92, H * 0.78, 20, W * 0.92, H * 0.78, 680);
-    torchR.addColorStop(0, `rgba(255, 162, 56, ${(0.22 * flickerR * dim).toFixed(3)})`);
-    torchR.addColorStop(0.45, `rgba(186, 86, 20, ${(0.10 * flickerR * dim).toFixed(3)})`);
-    torchR.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = torchR;
-    ctx.fillRect(0, 0, W, H);
-
-    // Subtle upper sanctuary amber spotlight behind retracted logo
-    const crownGlow = ctx.createRadialGradient(W * 0.5, H * 0.28, 30, W * 0.5, H * 0.28, 640);
-    crownGlow.addColorStop(0, `rgba(248, 198, 102, ${(0.18 * dim).toFixed(3)})`);
-    crownGlow.addColorStop(0.55, `rgba(176, 112, 34, ${(0.06 * dim).toFixed(3)})`);
-    crownGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    // 3. Soft golden sanctuary halo behind upper-center medallion
+    const crownGlow = ctx.createRadialGradient(W * 0.5, H * 0.27, 24, W * 0.5, H * 0.27, 620);
+    crownGlow.addColorStop(0.0, `rgba(252, 206, 112, ${(0.18 * breathe * dim).toFixed(3)})`);
+    crownGlow.addColorStop(0.52, `rgba(182, 114, 34, ${(0.065 * dim).toFixed(3)})`);
+    crownGlow.addColorStop(1.0, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = crownGlow;
     ctx.fillRect(0, 0, W, H);
-    ctx.restore();
 
-    // 3. Calm soaring birds in the upper horizon (opposite direction & serene pace vs Intro)
-    if (window.CinemaActors) {
-      window.CinemaActors.drawBirdFlock(ctx, t, {
-        width: W,
-        height: H,
-        count: 6,
-        y: 0.15,
-        spreadY: 78,
-        direction: -1,
-        scale: 0.70,
-        speed: 0.58,
-        soaring: true,
-        color: "#120E0B",
-        rimColor: "rgba(255, 204, 120, 0.52)",
-        opacity: 0.80 * dim,
-        seed: 1409
-      });
+    // 4. Background depth-of-field soft bokeh rising golden embers
+    for (let i = 0; i < bgEmbers.length; i++) {
+      const e = bgEmbers[i];
+      const life = posMod(e.yOff + t * e.riseSpeed, 1);
+      const y = lerp(H + 40, -60, life);
+      const x = posMod(e.x0 + Math.sin(t * e.swayFreq + e.phase) * e.swayAmp, W);
+      const env = Math.sin(life * Math.PI);
+      const a = e.alpha * env * dim;
+      const rad = e.r * 3.0;
+      const rg = ctx.createRadialGradient(x, y, 0, x, y, rad);
+      if (e.warmGold) {
+        rg.addColorStop(0.0, `rgba(255, 212, 122, ${(a * 0.72).toFixed(3)})`);
+        rg.addColorStop(0.5, `rgba(220, 134, 36, ${(a * 0.28).toFixed(3)})`);
+        rg.addColorStop(1.0, "rgba(180, 88, 18, 0)");
+      } else {
+        rg.addColorStop(0.0, `rgba(255, 166, 68, ${(a * 0.68).toFixed(3)})`);
+        rg.addColorStop(0.5, `rgba(196, 92, 24, ${(a * 0.24).toFixed(3)})`);
+        rg.addColorStop(1.0, "rgba(140, 52, 12, 0)");
+      }
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      ctx.fill();
     }
+
+    ctx.restore();
   }
 
   function drawForeground(t, outroDim) {
@@ -488,47 +511,42 @@
     if (!ctx) return;
     ctx.clearRect(0, 0, W, H);
 
-    const dim = 1 - outroDim * 0.85;
-    if (window.CinemaActors) {
-      // Soft ambient golden mist along lower floor
-      window.CinemaActors.drawAtmosphereLayer(ctx, t, {
-        width: W,
-        height: H,
-        mode: "mist",
-        y: 0.88,
-        color: "#D99848",
-        intensity: 0.36 * dim,
-        speed: 0.55,
-        seed: 1511
-      });
+    const dim = 1 - outroDim * 0.88;
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
 
-      // Rising warm torch embers from left & right hearth zones
-      window.CinemaActors.drawTorchFireAndEmbers(ctx, t, {
-        width: W,
-        height: H,
-        style: "embers_only",
-        x: 0.13,
-        y: 0.98,
-        scale: 1.20,
-        wind: 0.34,
-        emberCount: 44,
-        opacity: 0.88 * dim,
-        seed: 1601
-      });
+    // Mid-plane crisp sparks + near-plane soft blurred bokeh golden embers rising slowly
+    for (let i = 0; i < fgEmbers.length; i++) {
+      const e = fgEmbers[i];
+      const life = posMod(e.yOff + t * e.riseSpeed, 1);
+      const y = lerp(H + 50, -70, life);
+      const x = posMod(e.x0 + Math.sin(t * e.swayFreq + e.phase) * e.swayAmp, W);
+      const env = Math.sin(life * Math.PI);
+      const tw = e.isNearBokeh ? 0.75 + 0.25 * Math.sin(t * 1.4 + e.phase) : 0.48 + 0.52 * Math.sin(t * 3.4 + e.phase);
+      const a = e.alpha * env * tw * dim;
 
-      window.CinemaActors.drawTorchFireAndEmbers(ctx, t, {
-        width: W,
-        height: H,
-        style: "embers_only",
-        x: 0.87,
-        y: 0.98,
-        scale: 1.12,
-        wind: -0.30,
-        emberCount: 40,
-        opacity: 0.84 * dim,
-        seed: 1709
-      });
+      const rad = e.isNearBokeh ? e.r * 3.2 : e.r * 3.4;
+      const rg = ctx.createRadialGradient(x, y, 0, x, y, rad);
+      if (e.isNearBokeh) {
+        rg.addColorStop(0.0, `rgba(255, 222, 138, ${(a * 0.55).toFixed(3)})`);
+        rg.addColorStop(0.45, `rgba(228, 144, 42, ${(a * 0.24).toFixed(3)})`);
+        rg.addColorStop(1.0, "rgba(180, 92, 18, 0)");
+      } else if (e.bright) {
+        rg.addColorStop(0.0, `rgba(255, 248, 214, ${a.toFixed(3)})`);
+        rg.addColorStop(0.32, `rgba(250, 198, 82, ${(a * 0.65).toFixed(3)})`);
+        rg.addColorStop(1.0, "rgba(218, 128, 28, 0)");
+      } else {
+        rg.addColorStop(0.0, `rgba(255, 194, 88, ${(a * 0.92).toFixed(3)})`);
+        rg.addColorStop(0.4, `rgba(226, 118, 30, ${(a * 0.48).toFixed(3)})`);
+        rg.addColorStop(1.0, "rgba(164, 68, 14, 0)");
+      }
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      ctx.fill();
     }
+
+    ctx.restore();
   }
 
   const SCENE_IMAGE_TOKEN = "{{" + "SCENE_IMAGE" + "}}";
@@ -546,7 +564,6 @@
     if (isValidLogoUri(clean)) {
       window.__BRAND_LOGO_EXPECTED__ = true;
       window.__BRAND_LOGO_READY__ = false;
-      // Never draw or display the 8-point fallback star when a real channel logo is supplied
       if (fb) {
         fb.classList.add("is-hidden");
         fb.style.display = "none";
@@ -613,7 +630,7 @@
   }
 
   window.initMotion = function (data) {
-    buildAncientStoneRelief();
+    buildObsidianStoneBackdrop();
     const d = data || window.__MOTION_DATA__ || {};
     const imgEl = document.getElementById("brandLogo");
     const inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
@@ -632,7 +649,7 @@
     const dur = Math.max(3.0, Number(duration) || 10.0);
     const time = Math.max(0, Number(t) || 0);
 
-    // Final 1.8s warm golden dim & fade-out
+    // Final 1.8s warm golden glow dim & graceful fade-out
     const fadeOutDur = Math.min(1.8, dur * 0.28);
     const fadeOutStart = Math.max(0, dur - fadeOutDur);
     const outroDim = time > fadeOutStart ? smoothstep(fadeOutStart, dur, time) : 0;
@@ -640,15 +657,15 @@
     drawBackground(time, dur, outroDim);
     drawForeground(time, outroDim);
 
-    // Logo starts majestic (scale 1.10 at center) then smoothly pulls back to scale 0.76 in upper-center
+    // Medallion starts majestic at center-upper (scale 1.06) then settles gracefully at scale 0.84
     const logoEnter = easeOutCubic(clamp01(time / 0.85));
-    const retractStart = Math.min(1.15, dur * 0.14);
-    const retractEnd = Math.min(3.35, dur * 0.38);
+    const retractStart = Math.min(1.1, dur * 0.13);
+    const retractEnd = Math.min(3.3, dur * 0.36);
     const retractP = easeInOutCubic(clamp01((time - retractStart) / Math.max(0.4, retractEnd - retractStart)));
 
     const breathe = Math.sin(time * 1.15) * 0.008 * retractP;
-    const scale = lerp(1.10, 0.76, retractP) + breathe;
-    const ty = lerp(65, -168, retractP); // Moves from y=475 -> y=242 (upper-center, clear bottom zone)
+    const scale = lerp(1.06, 0.84, retractP) + breathe;
+    const ty = lerp(42, -138, retractP); // Glides from y=434 -> y=254, keeping lower & side End-Screen zones clean
 
     const logoRig = document.getElementById("logoRig");
     if (logoRig) {
@@ -657,29 +674,35 @@
     }
 
     const ringOuter = document.getElementById("outroRingOuter");
+    const ringInner = document.getElementById("outroRingInner");
     if (ringOuter) {
-      ringOuter.setAttribute("transform", `rotate(${(-time * 6.5).toFixed(2)} 229 229)`);
+      ringOuter.setAttribute("transform", `rotate(${(-time * 4.5).toFixed(2)} 264 264)`);
+    }
+    if (ringInner) {
+      ringInner.setAttribute("transform", `rotate(${(time * 6.5).toFixed(2)} 264 264)`);
     }
 
+    // Breathing golden halo around logo
     const warmGlow = document.getElementById("logoWarmGlow");
     if (warmGlow) {
-      const flicker = 0.84 + 0.16 * Math.sin(time * 2.3);
-      warmGlow.style.opacity = (logoEnter * flicker * (1 - outroDim * 0.75)).toFixed(3);
+      const pulse = 0.80 + 0.20 * Math.sin(time * 1.65);
+      warmGlow.style.opacity = (logoEnter * pulse * (1 - outroDim * 0.80)).toFixed(3);
+      warmGlow.style.transform = `scale(${(0.95 + 0.07 * pulse).toFixed(4)})`;
     }
 
-    // Closing typography appears smoothly as logo settles into upper-center
-    const copyStart = Math.min(2.1, dur * 0.24);
-    const copyP = easeOutCubic(clamp01((time - copyStart) / 1.1));
+    // Elegant serif closing copy & golden hairline divider
+    const copyStart = Math.min(2.0, dur * 0.22);
+    const copyP = easeOutCubic(clamp01((time - copyStart) / 1.15));
     const copyEl = document.getElementById("outroCopy");
     if (copyEl) {
-      const copyY = lerp(24, 0, copyP);
-      copyEl.style.opacity = copyP.toFixed(4);
+      const copyY = lerp(22, 0, copyP);
+      copyEl.style.opacity = (copyP * (1 - outroDim * 0.55)).toFixed(4);
       copyEl.style.transform = `translate3d(0, ${copyY.toFixed(2)}px, 0)`;
     }
 
     const ruleEl = document.getElementById("goldRule");
     if (ruleEl) {
-      const ruleP = easeOutCubic(clamp01((time - (copyStart - 0.15)) / 0.95));
+      const ruleP = easeOutCubic(clamp01((time - (copyStart - 0.18)) / 0.95));
       ruleEl.style.opacity = ruleP.toFixed(3);
       ruleEl.style.transform = `scaleX(${ruleP.toFixed(4)})`;
     }
@@ -691,7 +714,7 @@
     }
   };
 
-  buildAncientStoneRelief();
+  buildObsidianStoneBackdrop();
   window.addEventListener("DOMContentLoaded", function () {
     window.initMotion(window.__MOTION_DATA__ || {});
   });

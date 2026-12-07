@@ -50,11 +50,11 @@ export interface KineticAssOptions {
   activeColorHex?: string;
   /** Active spoken word pill background color in #RRGGBB (default #F5B82E vibrant warm amber/gold). */
   activePillColorHex?: string;
-  /** Active spoken word scale percentage (default 108 -> \fscx108\fscy108). */
+  /** Active spoken word scale percentage (default 105 -> \fscx105\fscy105). */
   activeScalePct?: number;
-  /** Bottom vertical margin in 1080p pixels (default 64; clear of lower-left chapters.ass). */
+  /** Bottom vertical margin in 1080p pixels (default 58; clear of lower-left chapters.ass). */
   marginV?: number;
-  /** Horizontal gap between adjacent word pills in pixels (default 16; clamped 14..18). */
+  /** Horizontal gap between adjacent word pills in pixels (default 9; clamped 7..14). */
   pillGapPx?: number;
 }
 
@@ -908,7 +908,7 @@ export function buildAssRoundedRectPath(width: number, height: number, radius: n
 
 /**
  * Computes symmetric, non-overlapping 1920x1080 word-pill geometry for a single cue line.
- * Guarantees crisp 14..18px gaps between pills and horizontal symmetry around x=960.
+ * Guarantees crisp compact inter-pill gaps (default 9px) and horizontal symmetry around x=960.
  */
 export function computeKineticWordPillLayout(
   words: string[],
@@ -922,16 +922,16 @@ export function computeKineticWordPillLayout(
 ): KineticWordPillLineLayout {
   const playResX = options.playResX ?? 1920;
   const playResY = options.playResY ?? 1080;
-  const baseFontSize = Math.max(36, Math.min(72, Math.round(options.fontSize ?? 58)));
-  const marginV = Math.max(40, Math.min(140, Math.round(options.marginV ?? 64)));
-  const pillGap = Math.max(14, Math.min(18, Math.round(options.pillGapPx ?? 16)));
+  const baseFontSize = Math.max(32, Math.min(72, Math.round(options.fontSize ?? 48)));
+  const marginV = Math.max(36, Math.min(140, Math.round(options.marginV ?? 58)));
+  const pillGap = Math.max(7, Math.min(14, Math.round(options.pillGapPx ?? 9)));
   const maxSafeWidth = playResX - 160; // >= 80px safe margin on each side
 
   const measureWithFont = (fs: number) => {
-    const padX = Math.max(14, Math.round(fs * 0.36));
-    const pillHeight = Math.round(fs * 1.44);
+    const padX = Math.max(11, Math.round(fs * 0.28));
+    const pillHeight = Math.round(fs * 1.32);
     const pillWidths = words.map((w) =>
-      Math.max(Math.round(fs * 1.1), Math.round(estimateWordPixelWidth(w, fs) + padX * 2))
+      Math.max(Math.round(fs * 0.95), Math.round(estimateWordPixelWidth(w, fs) + padX * 2))
     );
     const totalWidth =
       pillWidths.reduce((sum, pw) => sum + pw, 0) + Math.max(0, words.length - 1) * pillGap;
@@ -942,7 +942,7 @@ export function computeKineticWordPillLayout(
   let measured = measureWithFont(effectiveFontSize);
   if (measured.totalWidth > maxSafeWidth && words.length > 0) {
     const ratio = maxSafeWidth / measured.totalWidth;
-    effectiveFontSize = Math.max(34, Math.floor(baseFontSize * ratio));
+    effectiveFontSize = Math.max(30, Math.floor(baseFontSize * ratio));
     measured = measureWithFont(effectiveFontSize);
   }
 
@@ -950,7 +950,7 @@ export function computeKineticWordPillLayout(
   const bottomY = playResY - marginV;
   const pillTop = bottomY - measured.pillHeight;
   const centerY = Math.round(pillTop + measured.pillHeight / 2);
-  const pillRadius = Math.max(10, Math.min(18, Math.round(measured.pillHeight * 0.20)));
+  const pillRadius = Math.max(8, Math.min(14, Math.round(measured.pillHeight * 0.19)));
 
   const items: KineticWordPillLayoutItem[] = [];
   let cursorX = startX;
@@ -988,12 +988,12 @@ export function computeKineticWordPillLayout(
  * Generates a 1920x1080 UTF-8 `.ASS` kinetic word-pill subtitle script (`kinetic_subtitles.ass`).
  *
  * Uses a 100% libass/FFmpeg-compatible 2-layer architecture:
- * - Layer 0: Positioned rounded-rectangle vector pills (`\p1`) per word — dark translucent
- *   `&H3A121418` for calm words, vibrant warm gold `&H002EB8F5` (`#F5B82E` in ASS BGR) for the
- *   currently spoken word — with clean 16px inter-pill spacing and zero overlap.
- * - Layer 1: Crisp bold (`Fontsize: 58`, `Bold: -1`) word text centered at the exact same `(x, y)`
- *   coordinates — off-white `&H00EAF1F4` (`#F4F1EA`) on calm pills, high-contrast dark obsidian
- *   `&H00121212` (`#121212`) + subtle `\fscx108\fscy108` pop on the active gold pill.
+ * - Layer 0: Positioned compact rounded-rectangle vector pills (`\p1`) per word — dark translucent
+ *   glass `&H42121418` for calm words, vibrant warm gold `&H002EB8F5` (`#F5B82E` in ASS BGR) for the
+ *   currently spoken word — with clean 9px inter-pill spacing and zero overlap.
+ * - Layer 1: Crisp refined bold (`Fontsize: 48`, `Bold: -1`, `MarginV: 58`) word text centered at
+ *   the exact same `(x, y)` coordinates — off-white `&H00EAF1F4` (`#F4F1EA`) on calm pills,
+ *   high-contrast dark obsidian `&H00121212` (`#121212`) + subtle `\fscx105\fscy105` pop on the active gold pill.
  */
 export function generateKineticAss(
   groups: KineticCueGroup[],
@@ -1004,14 +1004,14 @@ export function generateKineticAss(
   }
 
   const fontName = (options.fontName || 'Segoe UI').replace(/,/g, '').trim() || 'Segoe UI';
-  const fontSize = Math.max(36, Math.min(72, Math.round(options.fontSize ?? 58)));
+  const fontSize = Math.max(32, Math.min(72, Math.round(options.fontSize ?? 48)));
   const baseTextColorAss = hexToAssAlphaBgr(options.baseColorHex || '#F4F1EA', 100);
   const activeTextColorAss = hexToAssAlphaBgr(options.activeColorHex || '#121212', 100);
   const activePillColorAss = hexToAssAlphaBgr(options.activePillColorHex || '#F5B82E', 100);
-  const basePillColorAss = '&H3A121418';
-  const activeScale = Math.max(104, Math.min(118, Math.round(options.activeScalePct ?? 108)));
-  const marginV = Math.max(40, Math.min(140, Math.round(options.marginV ?? 64)));
-  const pillGapPx = Math.max(14, Math.min(18, Math.round(options.pillGapPx ?? 16)));
+  const basePillColorAss = '&H42121418';
+  const activeScale = Math.max(102, Math.min(114, Math.round(options.activeScalePct ?? 105)));
+  const marginV = Math.max(36, Math.min(140, Math.round(options.marginV ?? 58)));
+  const pillGapPx = Math.max(7, Math.min(14, Math.round(options.pillGapPx ?? 9)));
 
   const header = `[Script Info]
 Title: Belgesel Kurgu Asistani - Modern Kutulu Kinetik Altyazi (1080p)
@@ -1127,9 +1127,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     const fsOverride =
       sl.layout.effectiveFontSize !== fontSize ? `\\fs${sl.layout.effectiveFontSize}` : '';
 
-    // Active pill grows subtly around its center while preserving >= 14px clean gap to neighbors
-    const activeGrowX = Math.max(0, Math.min(2, Math.floor((sl.layout.pillGap - 12) / 2)));
-    const activeGrowY = 3;
+    // Active pill grows subtly around its center while preserving clean >= 7px gap to neighbors
+    const activeGrowX = Math.max(0, Math.min(1, Math.floor((sl.layout.pillGap - 6) / 2)));
+    const activeGrowY = 2;
 
     // Layer 0: Individual rounded pill boxes
     for (let idx = 0; idx < sl.layout.items.length; idx++) {

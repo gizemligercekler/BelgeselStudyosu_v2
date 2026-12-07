@@ -938,10 +938,16 @@
       .join(" ")
       .toLocaleLowerCase("tr-TR");
 
-    if (/(?:ceylan|geyik|avc[ıi]|yaban|hayvan|gazelle|deer)/i.test(text)) {
+    const CLOSEUP_OR_INTERIOR_RE =
+      /(?:(?:^|[^a-zçğıöşü])(?:y[üu]z[üu]?|kafatas[ıi]|ta[sş](?:lar|ta|ı)?|kabartma|duvar|ev(?:i|de|in|ler)?|oda(?:s[ıi]|da|lar)?|i[cç](?:\s?mek[aâ]n|inde|eri)?|mezar|sarn[ıi][cç]|tekne|bulgu|alet|heyk(?:el)?|s[üu]tun|portre|yak[ıi]n\s?plan|detay|kemik|seramik|yaz[ıi]t|tablet|relief|skull|face|wall|house|room|interior|tomb|cistern|boat|artifact|tool|close[\s-]?up)(?=$|[^a-zçğıöşü]))/i;
+    const WIDE_CARAVAN_LANDSCAPE_RE =
+      /(?:(?:^|[^a-zçğıöşü])(?:kervan|g[öo][cç](?:ü|ler|ebe)?|ç[öo]l(?:de|ü|ler)?|bozk[ıi]r|geni[sş]\s+(?:manzara|ova|vadi)|aç[ıi]k\s+(?:manzara|alan|arazi)|manzara|yolculuk|yol(?:da|lar|cu)?|caravan|migration|desert|steppe|wide\s+landscape|open\s+road)(?=$|[^a-zçğıöşü]))/i;
+    const isCloseupOrInterior = CLOSEUP_OR_INTERIOR_RE.test(text);
+
+    if (/(?:ceylan|geyik|avc[ıi]|yaban|hayvan|gazelle|deer)/i.test(text) && !isCloseupOrInterior) {
       return [
         { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.82 },
-        { type: "deer", count: 5, y: 0.82, scale: 0.94, speed: 0.95, direction: 1 }
+        { type: "deer", count: 5, y: 0.82, scale: 0.92, speed: 0.94, direction: 1, opacity: 0.76, color: "#22170E", rimColor: "rgba(236, 188, 108, 0.42)" }
       ];
     }
     if (/(?:bu[gğ]day|tah[ıi]l|tar[ıi]m|hasat|tohum|[cç]ift[cç]i|ekmek|wheat|grain|harvest)/i.test(text)) {
@@ -950,7 +956,7 @@
         { type: "wheat", stalkCount: 32, grainCount: 44, scale: 0.98, speed: 0.9, wind: 1.0 }
       ];
     }
-    if (/(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|[öo]l[üu]|vulture|eagle|raptor)/i.test(text)) {
+    if (/(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|[öo]l[üu]|vulture|eagle|raptor)/i.test(text) && !isCloseupOrInterior) {
       return [
         { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.82 },
         { type: "vultures", count: 5, y: 0.24, scale: 1.12, speed: 0.84 }
@@ -959,13 +965,13 @@
     if (/(?:ate[sş]|[sş][öo]len|me[sş]ale|ocak|k[öo]z|fire|torch|campfire)/i.test(text)) {
       return [
         { type: "atmosphere", mode: "mist", y: 0.82, intensity: 0.52, speed: 0.75 },
-        { type: "fire", x: 0.84, y: 0.84, scale: 0.98, wind: -0.3, emberCount: 44 }
+        { type: "fire", style: isCloseupOrInterior ? "embers_only" : "torch", x: 0.84, y: 0.84, scale: 0.98, wind: -0.3, emberCount: 44 }
       ];
     }
-    if (/(?:kervan|g[öo][cç]|y[üu]r[üu]y|insan|kalabal[ıi]k|caravan|migration)/i.test(text)) {
+    if (WIDE_CARAVAN_LANDSCAPE_RE.test(text) && !isCloseupOrInterior) {
       return [
         { type: "atmosphere", mode: "god_rays", intensity: 0.70, speed: 0.82 },
-        { type: "caravan", count: 6, y: 0.84, scale: 0.90, speed: 0.92, direction: 1 }
+        { type: "caravan", count: 6, y: 0.84, scale: 0.88, speed: 0.90, direction: 1 }
       ];
     }
     if (theme === "cosmos_stars") {

@@ -3652,10 +3652,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
               {/* Live Word-Pill Kinetic Documentary Subtitles */}
               {isKineticActive && activeKineticState && (
-                <div className="pointer-events-none absolute inset-x-4 bottom-5 z-20 flex justify-center sm:inset-x-10 sm:bottom-7">
+                <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 flex justify-center sm:inset-x-10 sm:bottom-6">
                   <div
                     className={`inline-flex max-w-[92%] flex-wrap items-center justify-center ${
-                      isFullscreen ? 'gap-x-3 gap-y-2' : 'gap-x-2 gap-y-1.5'
+                      isFullscreen ? 'gap-2' : 'gap-1.5'
                     }`}
                   >
                     {activeKineticState.group.words.map((w, idx) => {
@@ -3663,14 +3663,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       return (
                         <span
                           key={`${activeKineticState.group.id}_${idx}`}
-                          className={`inline-block origin-center rounded-lg font-bold leading-snug tracking-tight transition-all duration-100 ease-out ${
+                          className={`inline-block origin-center rounded-md font-bold leading-snug tracking-tight transition-all duration-100 ease-out ${
                             isFullscreen
-                              ? 'px-3.5 py-1.5 text-[26px] md:text-[32px]'
-                              : 'px-2.5 py-1 text-[18px] md:text-[22px]'
+                              ? 'px-3 py-1 text-[22px] md:text-[26px]'
+                              : 'px-2 py-0.5 text-[15px] md:text-[18px]'
                           } ${
                             isActiveWord
-                              ? 'scale-110 bg-[#F5B82E] text-[#111111] shadow-[0_0_18px_rgba(245,184,46,0.55)]'
-                              : 'scale-100 bg-black/65 text-[#F4F1EA] shadow-[0_3px_10px_rgba(0,0,0,0.45)] backdrop-blur-sm'
+                              ? 'scale-105 bg-[#F5B82E] text-[#121212] shadow-[0_0_16px_rgba(245,184,46,0.52)]'
+                              : 'scale-100 bg-black/65 text-[#F4F1EA] shadow-[0_2px_8px_rgba(0,0,0,0.42)] backdrop-blur-sm'
                           }`}
                         >
                           {w.text}
