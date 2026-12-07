@@ -272,6 +272,7 @@ interface SingleAttemptFail {
 const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
   /\/render-status(?:$|\?)/,
   /\/aistudiobot-status(?:$|\?)/,
+  /\/autopilot-progress(?:$|\?)/,
   /\/api\/sfx\/list(?:$|\?)/,
   /\/api\/local-library\/status(?:$|\?)/,
   /\/load-timeline(?:$|\?)/,
@@ -2843,6 +2844,60 @@ export async function runProjectAiStudioBot(
     throw new Error(result.errorMessage);
   }
   return result.data;
+}
+
+export interface AutopilotProgressSnapshot {
+  active: boolean;
+  taskId?: string;
+  phase?: string;
+  completed: number;
+  total: number;
+  batchIndex?: number;
+  totalBatches?: number;
+  stageProgress?: number;
+  currentItem?: string;
+  startedAt?: number;
+  updatedAt?: number;
+  etaSeconds?: number | null;
+}
+
+/**
+ * Silently polls backend in-memory live autopilot progress for a project slug.
+ * Never throws or spams console/server logs on transient polling errors.
+ */
+export async function getAutopilotProgress(
+  projectSlug: string
+): Promise<AutopilotProgressSnapshot | null> {
+  const cleanSlug = String(projectSlug || '').trim();
+  if (!cleanSlug) return null;
+  try {
+    const result = await runSingleFetch<AutopilotProgressSnapshot & { ok?: boolean }>(
+      `/api/projects/${encodeURIComponent(cleanSlug)}/autopilot-progress`,
+      { method: 'GET' },
+      'Otopilot canlı ilerleme sorgusu',
+      undefined,
+      { isBackgroundPoll: true }
+    );
+    if (!result.ok) return null;
+    const d = result.data;
+    return {
+      active: Boolean(d.active),
+      ...(d.taskId ? { taskId: String(d.taskId) } : {}),
+      ...(d.phase ? { phase: String(d.phase) } : {}),
+      completed: Number.isFinite(Number(d.completed)) ? Math.max(0, Number(d.completed)) : 0,
+      total: Number.isFinite(Number(d.total)) ? Math.max(0, Number(d.total)) : 0,
+      ...(typeof d.batchIndex === 'number' ? { batchIndex: d.batchIndex } : {}),
+      ...(typeof d.totalBatches === 'number' ? { totalBatches: d.totalBatches } : {}),
+      ...(typeof d.stageProgress === 'number' ? { stageProgress: d.stageProgress } : {}),
+      ...(d.currentItem ? { currentItem: String(d.currentItem) } : {}),
+      ...(typeof d.startedAt === 'number' ? { startedAt: d.startedAt } : {}),
+      ...(typeof d.updatedAt === 'number' ? { updatedAt: d.updatedAt } : {}),
+      etaSeconds:
+        typeof d.etaSeconds === 'number' && Number.isFinite(d.etaSeconds) ? d.etaSeconds : null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchAiStudioBotStatus(

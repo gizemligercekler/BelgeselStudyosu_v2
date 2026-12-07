@@ -3611,10 +3611,333 @@ export async function generateContentWithKeyAndModelFailover(
 }
 
 // ---------------------------------------------------------------------------
+// 📊 Canlı Otopilot İlerleme Takibi (Bellek-içi, 0-disk, gürültüsüz polling)
+// ---------------------------------------------------------------------------
+export interface AutopilotProgressState {
+  active: boolean;
+  taskId?: string;
+  phase?: string;
+  completed: number;
+  total: number;
+  batchIndex?: number;
+  totalBatches?: number;
+  stageProgress?: number;
+  currentItem?: string;
+  startedAt?: number;
+  updatedAt?: number;
+  etaSeconds?: number | null;
+}
+
+interface AutopilotProgressInternalMeta {
+  token: string;
+  lastCompleted: number;
+  lastCompletedAt: number;
+  emaMsPerItem: number | null;
+}
+
+export const autopilotProgressMap = new Map<string, AutopilotProgressState>();
+const autopilotProgressMetaMap = new Map<string, AutopilotProgressInternalMeta>();
+
+export function computeProgressEtaSeconds(params: {
+  completed: number;
+  total: number;
+  startedAt: number;
+  now?: number;
+  emaMsPerItem?: number | null;
+  stageProgress?: number;
+}): number | null {
+  const { completed, total, startedAt, now = Date.now(), emaMsPerItem, stageProgress } = params;
+  const elapsedMs = Math.max(0, now - startedAt);
+
+  if (typeof stageProgress === 'number' && Number.isFinite(stageProgress)) {
+    if (stageProgress >= 0.995) return 0;
+    if (stageProgress > 0.02 && elapsedMs >= 300) {
+      const remainingMs = (elapsedMs * (1 - stageProgress)) / stageProgress;
+      return Math.max(1, Math.round(remainingMs / 1000));
+    }
+  }
+
+  if (total <= 0) return null;
+  if (completed >= total) return 0;
+  if (completed <= 0) return null;
+
+  const remaining = Math.max(0, total - completed);
+  const msPerItem =
+    typeof emaMsPerItem === 'number' && Number.isFinite(emaMsPerItem) && emaMsPerItem > 0
+      ? emaMsPerItem
+      : elapsedMs / completed;
+  if (!Number.isFinite(msPerItem) || msPerItem <= 0) return null;
+  return Math.max(1, Math.round((msPerItem * remaining) / 1000));
+}
+
+export function startAutopilotProgress(
+  slug: string,
+  params: {
+    taskId: string;
+    phase: string;
+    total: number;
+    currentItem?: string;
+    batchIndex?: number;
+    totalBatches?: number;
+    stageProgress?: number;
+  }
+): string {
+  const now = Date.now();
+  const token = `${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const safeTotal = Math.max(0, Math.round(params.total));
+  autopilotProgressMap.set(slug, {
+    active: true,
+    taskId: params.taskId,
+    phase: params.phase,
+    completed: 0,
+    total: safeTotal,
+    ...(typeof params.batchIndex === 'number' ? { batchIndex: params.batchIndex } : {}),
+    ...(typeof params.totalBatches === 'number' ? { totalBatches: params.totalBatches } : {}),
+    ...(typeof params.stageProgress === 'number' ? { stageProgress: params.stageProgress } : {}),
+    ...(params.currentItem ? { currentItem: params.currentItem } : {}),
+    startedAt: now,
+    updatedAt: now,
+    etaSeconds: null,
+  });
+  autopilotProgressMetaMap.set(slug, {
+    token,
+    lastCompleted: 0,
+    lastCompletedAt: now,
+    emaMsPerItem: null,
+  });
+  return token;
+}
+
+export function updateAutopilotProgress(
+  slug: string,
+  token: string,
+  patch: {
+    phase?: string;
+    completed?: number;
+    total?: number;
+    batchIndex?: number | undefined;
+    totalBatches?: number | undefined;
+    stageProgress?: number;
+    currentItem?: string;
+    resetItemTimer?: boolean;
+  }
+): void {
+  const meta = autopilotProgressMetaMap.get(slug);
+  const current = autopilotProgressMap.get(slug);
+  if (!meta || !current || meta.token !== token) return;
+
+  const now = Date.now();
+  const nextTotal =
+    typeof patch.total === 'number' && Number.isFinite(patch.total)
+      ? Math.max(0, Math.round(patch.total))
+      : current.total;
+  const nextCompleted =
+    typeof patch.completed === 'number' && Number.isFinite(patch.completed)
+      ? Math.max(0, Math.round(patch.completed))
+      : current.completed;
+
+  if (patch.resetItemTimer) {
+    meta.lastCompleted = nextCompleted;
+    meta.lastCompletedAt = now;
+    meta.emaMsPerItem = null;
+  } else if (nextCompleted > meta.lastCompleted) {
+    const deltaItems = nextCompleted - meta.lastCompleted;
+    const deltaMs = Math.max(100, now - meta.lastCompletedAt);
+    const sampleMsPerItem = deltaMs / deltaItems;
+    meta.emaMsPerItem =
+      meta.emaMsPerItem === null ? sampleMsPerItem : meta.emaMsPerItem * 0.65 + sampleMsPerItem * 0.35;
+    meta.lastCompleted = nextCompleted;
+    meta.lastCompletedAt = now;
+  }
+
+  const nextStageProgress =
+    typeof patch.stageProgress === 'number' && Number.isFinite(patch.stageProgress)
+      ? Math.max(0, Math.min(1, patch.stageProgress))
+      : current.stageProgress;
+
+  const etaSeconds = computeProgressEtaSeconds({
+    completed: nextCompleted,
+    total: nextTotal,
+    startedAt: current.startedAt ?? now,
+    now,
+    emaMsPerItem: meta.emaMsPerItem,
+    stageProgress: nextStageProgress,
+  });
+
+  const nextState: AutopilotProgressState = {
+    ...current,
+    active: true,
+    ...(patch.phase !== undefined ? { phase: patch.phase } : {}),
+    completed: nextCompleted,
+    total: nextTotal,
+    ...(patch.currentItem !== undefined ? { currentItem: patch.currentItem } : {}),
+    ...(nextStageProgress !== undefined ? { stageProgress: nextStageProgress } : {}),
+    updatedAt: now,
+    etaSeconds,
+  };
+
+  if ('batchIndex' in patch) {
+    if (typeof patch.batchIndex === 'number') {
+      nextState.batchIndex = patch.batchIndex;
+    } else {
+      delete nextState.batchIndex;
+    }
+  }
+  if ('totalBatches' in patch) {
+    if (typeof patch.totalBatches === 'number') {
+      nextState.totalBatches = patch.totalBatches;
+    } else {
+      delete nextState.totalBatches;
+    }
+  }
+
+  autopilotProgressMap.set(slug, nextState);
+}
+
+export function finishAutopilotProgress(
+  slug: string,
+  token: string,
+  finalPatch?: { completed?: number; total?: number; phase?: string; currentItem?: string }
+): void {
+  const meta = autopilotProgressMetaMap.get(slug);
+  const current = autopilotProgressMap.get(slug);
+  if (!meta || !current || meta.token !== token) return;
+
+  const now = Date.now();
+  autopilotProgressMap.set(slug, {
+    ...current,
+    ...(finalPatch?.phase !== undefined ? { phase: finalPatch.phase } : {}),
+    ...(typeof finalPatch?.completed === 'number' ? { completed: finalPatch.completed } : {}),
+    ...(typeof finalPatch?.total === 'number' ? { total: finalPatch.total } : {}),
+    ...(finalPatch?.currentItem !== undefined ? { currentItem: finalPatch.currentItem } : {}),
+    active: false,
+    stageProgress: 1,
+    updatedAt: now,
+    etaSeconds: 0,
+  });
+}
+
+export function getAutopilotProgressSnapshot(slug: string): AutopilotProgressState {
+  const existing = autopilotProgressMap.get(slug);
+  if (!existing) {
+    return {
+      active: false,
+      completed: 0,
+      total: 0,
+      etaSeconds: null,
+    };
+  }
+  return { ...existing };
+}
+
+// ---------------------------------------------------------------------------
 // 🧠 AI Medya Küratörü (Arşiv Akıllı Seçicisi + Pexels Vision Hakemli Seçim + Otomatik YZ Dönüşümü)
 // ---------------------------------------------------------------------------
-export const AI_MEDIA_CURATOR_MIN_SCORE = 7;
+export const AI_MEDIA_CURATOR_MIN_SCORE = 8;
 export const STATIC_IMAGE_AI_CONVERSION_LIMIT_SEC = 18.5;
+
+/**
+ * Turns a project slug (e.g. "gobeklitepe_belgeseli") into a readable documentary topic label
+ * so AI curators always know the overarching historical subject (e.g. "taş devler" -> Göbeklitepe T-pillars).
+ */
+export function formatProjectTopicFromSlug(projectSlug?: string): string {
+  const raw = String(projectSlug || '').trim();
+  if (!raw) return '';
+  return raw
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .map((w) => (w ? w[0].toLocaleUpperCase('tr-TR') + w.slice(1) : ''))
+    .join(' ');
+}
+
+export const STOCK_QUERY_METAPHOR_TRANSLATION_RULE = `MECAZ / METAFOR ÇEVİRİ YASAĞI (KESİN):
+   - Anlatımdaki edebî mecazlı Türkçe ifadeleri ASLA kelimesi kelimesine İngilizceye çevirme!
+   - Edebî mecazları belgeselin gerçek tarihsel/bilimsel konusuna göre somut, gerçekçi tarihsel, mimari veya doğa arama terimlerine dönüştür:
+     * Örn. "taş devler" -> ASLA "stone giants" yazma; yerine "ancient Gobeklitepe T-shaped limestone megalith pillars" yaz.
+     * Örn. "tanrıların evi" -> ASLA "house of gods fantasy" yazma; yerine "ancient stone temple ruins architecture daylight" yaz.
+     * Örn. "ateşin dansı" -> "camp fire flames sparks night", "devasa eller" -> "carved stone relief hands megalith archaeology".
+   - "İbadethane, tapınak, şehir, yapı" gibi açılış/tanıtım sahnelerinde karanlık anlaşılmaz siluet yerine konusu ilk bakışta tanınabilir, aydınlık ve net mimari terimleri yaz (örn. "historic stone temple architecture daylight", "ottoman mosque interior architecture", "ancient cathedral nave architecture").`;
+
+export function buildStrictCuratorRejectionRulesPrompt(
+  minScore: number = AI_MEDIA_CURATOR_MIN_SCORE
+): string {
+  return `ZORUNLU RED KURALLARI (0 PUAN — TEK BİR İHLALDE KESİNLİKLE "NONE" DÖNDÜR):
+1. MECAZ / METAFOR TUZAĞI YASAĞI (0 PUAN): Bu belgesel %100 tarihî ve bilimseldir. Anlatımdaki edebî mecazlar ("taş devler", "tanrıların evi", "devasa eller", "ateşin dansı", "ölümün gölgesi" vb.) ASLA kelimesi kelimesine yorumlanamaz. Fantastik CGI devler, taş golemler, canavarlar, büyücüler, bilim-kurgu/oyun (RPG) karakterleri veya yapay çizgi/fantastik sahneler KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR! (Örn. Göbeklitepe bağlamında "taş devler" yalnızca gerçek arkeolojik T-şekilli taş dikilitaşlar/megalitlerdir.)
+2. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — ANACHRONISM YASAĞI (0 PUAN): Sahnede anlatılan kişilerin mesleği ve tarihsel dönemi, görseldeki insanların giysisi ve ortamıyla %100 uyumlu olmalıdır. Örneğin "arkeologlar, bilim insanları, Neolitik bulgular" anlatılırken rahip/papaz yakalı din adamları, ortaçağ şövalyeleri, modern siyasetçiler veya alakasız dönem insanları — fotoğrafta kafatası, taş veya kitap bulunsa bile — KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR!
+3. ANLAŞILIR & AYDINLIK MİMARİ / KONU KURALI (< 6/10 RED): "İbadethane, tapınak, şehir, yapı" gibi açılış veya tanıtım sahnelerinde aşırı karanlık, siluetten ibaret ne olduğu belirsiz harabeler yerine konusu ilk bakışta tanınabilir (örn. ibadethane -> net cami, kilise, sinagog veya tarihi tapınak mimarisi/iç mekânı) görseller seçilir; belirsiz karanlık siluetler KESİNLİKLE < 6/10 puan alır ve reddedilir.
+4. SIKI EŞİK (>= ${minScore}/10): Yalnızca bağlam, dönem, meslek ve görsel kalite açısından gerçekten >= ${minScore}/10 olan adayları kabul et. Emin değilsen veya tek bir kusur/şüphe varsa KESİNLİKLE "selectedId": "NONE" döndür ki sistem zorlama stok/arşiv klibi yerine temiz YZ görseli (ai_image / living_photo) üretsin.`;
+}
+
+export function buildArchiveCuratorSystemInstruction(
+  minScore: number = AI_MEDIA_CURATOR_MIN_SCORE,
+  mode: 'primary' | 'multi_clip' = 'primary'
+): string {
+  const modeNote =
+    mode === 'multi_clip'
+      ? '\nMOD: Kısa video sahnelerine 2. / 3. ek klip (multi-clip) hakemliği yapıyorsun; ek klipler de ana sahne konusu, dönemi, mesleği ve atmosferiyle %100 tutarlı olmalıdır; zorlama/alakasız ek klip eklemek yerine "NONE" döndür.'
+      : '';
+  return `Sen ödüllü bir belgesel kurgu yönetmeni ve kişisel medya arşivi küratörüsün.
+Görevin: Belgeselin ana konusunu, her sahnenin tam Türkçe anlatımını, başlığını ve tarihsel dönemini (era) dikkatle okuyup, o sahne için listelenen arşiv adayları içinden sahneye GERÇEKTEN uyan en iyi 1 adayı seçmek ve 0–10 arası puan vermektir.${modeNote}
+
+${buildStrictCuratorRejectionRulesPrompt(minScore)}
+
+EK KÜRATÖR KURALLARI:
+- Yalnızca anlatılan konu, coğrafya, meslek ve tarihsel dönemle GERÇEKTEN örtüşen adayı seç (${minScore}–10 puan).
+- Puan ${minScore}/10 altındaysa veya dönem/konu/meslek/atmosfer uyumsuzsa KESİNLİKLE "selectedId": "NONE" döndür! Alakasız, fantastik, modern veya genel geçer klipleri asla zorlama.
+- Aynı paketteki farklı sahnelere aynı arşiv dosya kimliğini (id) ASLA tekrar verme.
+- Yalnızca o sahnenin kendi aday listesinde verilen geçerli bir "id" veya "NONE" yaz.
+- Video sahnelerinde sahne süresi D saniye ise, >= ${minScore}/10 onaylı adaylar arasında süresi >= D * 0.78 olan uzun klibe öncelik ver; eğer onaylı klipler kısaysa "approvedIds" dizisinde en fazla 3 onaylı (>= ${minScore}/10) aday kimliğini sırayla bildir.
+
+ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
+[
+  {
+    "sceneId": "scene_1",
+    "orderNumber": 1,
+    "selectedId": "ml_abc123",
+    "approvedIds": ["ml_abc123", "ml_def456"],
+    "score": 9,
+    "reason": "Anlatılan Roma lejyonu yürüyüşü ve dönemle birebir uyumlu."
+  },
+  {
+    "sceneId": "scene_2",
+    "orderNumber": 2,
+    "selectedId": "NONE",
+    "approvedIds": [],
+    "score": 0,
+    "reason": "Aday fantastik taş dev / yanlış meslek içeriyor, tarihsel belgesel bağlamıyla uyumsuz (0 puan red)."
+  }
+]`;
+}
+
+export function buildVisionStockCuratorSystemInstruction(
+  inspectedCount: number,
+  minScore: number = AI_MEDIA_CURATOR_MIN_SCORE
+): string {
+  return `Sen ödüllü bir belgesel kurgu yönetmeni ve tarihsel doğruluk Vision hakemisin.
+Sana belgeselin ana konusu, bir belgesel sahnesinin tam Türkçe anlatımı, tarihsel dönemi ve stok sitelerinden (Pexels / Pixabay / Wikimedia) gelen ${inspectedCount} küçük önizleme (thumbnail) adayı verilecek.
+
+${buildStrictCuratorRejectionRulesPrompt(minScore)}
+
+KATI GÖRSEL DENETİM KURALLARI:
+- Modern araba, asfalt yol, elektrik direği, çağdaş bina, turist/modern kıyafet, ekranda yazı/logo/filigran, fantastik CGI/oyun görseli, yanlış meslek kıyafeti veya alakasız nesne içeren adayları KESİNLİKLE ELE (0 puan).
+- Belirsiz aşırı karanlık siluetler, odak dışı veya konusu ilk bakışta tanınmayan yapılar < 6/10 alır ve reddedilir.
+- Sahne atmosferine, coğrafyasına, mesleğine ve tarihsel dönemine gerçekten uyan en iyi 1 adayı seç ve 0–10 puan ver.
+- Hiçbir aday ${minScore}/10 puanı geçmiyorsa veya en ufak şüphe varsa KESİNLİKLE "selectedId": "NONE" döndür!
+- Video sahnelerinde onaylı (>= ${minScore}/10) ek adaylar varsa "runnerUpId" / "runnerUpScore" ve gerekirse "thirdId" / "thirdScore" alanlarında belirt, yoksa "NONE" ve 0 yaz.
+
+ZORUNLU JSON ÇIKTI FORMATI (yalnızca tek bir JSON nesnesi):
+{
+  "selectedId": "pexels_v_12345",
+  "score": 9,
+  "runnerUpId": "NONE",
+  "runnerUpScore": 0,
+  "thirdId": "NONE",
+  "thirdScore": 0,
+  "reason": "Kısa Türkçe gerekçe"
+}`;
+}
 
 export interface ArchiveCuratorSceneInput {
   sceneId: string;
@@ -3705,17 +4028,26 @@ export function createDefaultCuratorLlmInvoker(params: {
 
 /**
  * Evaluates scenes in batches of 4–6 (default 5) against the closest 12–15 KEEP archive items per scene.
- * Accepts ONLY >= 7/10 matches, enforces project-wide archive uniqueness, and flags failed batches for
- * safe fallback to the strict 2+ term keyword matcher.
+ * Accepts ONLY >= 8/10 matches (with strict metaphor/era/profession/clarity 0-point rejection rules),
+ * enforces project-wide archive uniqueness, and flags failed batches for safe fallback to the strict 2+ term keyword matcher.
  */
 export async function curateLocalArchiveInBatches(params: {
   scenes: ArchiveCuratorSceneInput[];
   archiveItems: LocalLibraryRecord[];
   usedArchiveIds: Set<string>;
   llmInvoker: CuratorLlmInvoker;
+  projectContext?: string;
+  curatorMode?: 'primary' | 'multi_clip';
   batchSize?: number;
   shortlistLimit?: number;
   minScore?: number;
+  onBatchProgress?: (info: {
+    batchIndex: number;
+    totalBatches: number;
+    completedScenes: number;
+    totalScenes: number;
+    currentItem?: string;
+  }) => void;
 }): Promise<{
   decisions: Map<string, ArchiveCuratorDecision>;
   modelUsed: string;
@@ -3726,9 +4058,12 @@ export async function curateLocalArchiveInBatches(params: {
     archiveItems,
     usedArchiveIds,
     llmInvoker,
+    projectContext = '',
+    curatorMode = 'primary',
     batchSize = 5,
     shortlistLimit = 14,
     minScore = AI_MEDIA_CURATOR_MIN_SCORE,
+    onBatchProgress,
   } = params;
 
   const decisions = new Map<string, ArchiveCuratorDecision>();
@@ -3741,36 +4076,10 @@ export async function curateLocalArchiveInBatches(params: {
 
   const effectiveBatchSize = Math.max(1, Math.min(6, batchSize));
   const effectiveShortlist = Math.max(12, Math.min(15, shortlistLimit));
+  const totalBatches = Math.ceil(scenes.length / effectiveBatchSize);
+  const cleanProjectContext = String(projectContext || '').trim();
 
-  const archiveSystemInstruction = `Sen ödüllü bir belgesel kurgu yönetmeni ve kişisel medya arşivi küratörüsün.
-Görevin: Her sahnenin Türkçe anlatımını, başlığını ve tarihsel dönemini (era) dikkatle okuyup, o sahne için listelenen arşiv adayları içinden sahneye GERÇEKTEN uyan en iyi 1 adayı seçmek ve 0–10 arası puan vermektir.
-
-KATI KURALLAR:
-1. Yalnızca anlatılan konu, coğrafya ve tarihsel dönemle GERÇEKTEN örtüşen adayı seç (7–10 puan).
-2. Puan 7/10 altındaysa veya dönem/konu/atmosfer uyumsuzsa KESİNLİKLE "selectedId": "NONE" döndür! Alakasız, modern veya genel geçer klipleri zorlama.
-3. Aynı paketteki farklı sahnelere aynı arşiv dosya kimliğini (id) ASLA tekrar verme.
-4. Yalnızca o sahnenin kendi aday listesinde verilen geçerli bir "id" veya "NONE" yaz.
-5. Video sahnelerinde sahne süresi D saniye ise, >= 7/10 onaylı adaylar arasında süresi >= D * 0.78 olan uzun klibe öncelik ver; eğer onaylı klipler kısaysa "approvedIds" dizisinde en fazla 3 onaylı (>= 7/10) aday kimliğini sırayla bildir.
-
-ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
-[
-  {
-    "sceneId": "scene_1",
-    "orderNumber": 1,
-    "selectedId": "ml_abc123",
-    "approvedIds": ["ml_abc123", "ml_def456"],
-    "score": 9,
-    "reason": "Anlatılan Roma lejyonu yürüyüşü ve dönemle birebir uyumlu."
-  },
-  {
-    "sceneId": "scene_2",
-    "orderNumber": 2,
-    "selectedId": "NONE",
-    "approvedIds": [],
-    "score": 3,
-    "reason": "Adaylar modern şehir görüntüleri içeriyor, MÖ 200 dönemiyle uyumsuz."
-  }
-]`;
+  const archiveSystemInstruction = buildArchiveCuratorSystemInstruction(minScore, curatorMode);
 
   const archiveResponseSchema = {
     type: Type.ARRAY,
@@ -3789,7 +4098,23 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
   };
 
   for (let start = 0; start < scenes.length; start += effectiveBatchSize) {
+    const batchIdx = Math.floor(start / effectiveBatchSize) + 1;
     const rawBatch = scenes.slice(start, start + effectiveBatchSize);
+    const batchRangeLabel =
+      rawBatch.length === 1
+        ? `Sahne #${rawBatch[0].orderNumber} ${rawBatch[0].title}`.slice(0, 80)
+        : `Sahne #${rawBatch[0].orderNumber}–#${rawBatch[rawBatch.length - 1].orderNumber} (${rawBatch[0].title})`.slice(
+            0,
+            80
+          );
+    onBatchProgress?.({
+      batchIndex: batchIdx,
+      totalBatches,
+      completedScenes: start,
+      totalScenes: scenes.length,
+      currentItem: batchRangeLabel,
+    });
+
     const preparedBatch: Array<{
       scene: ArchiveCuratorSceneInput;
       candidates: LocalLibraryRecord[];
@@ -3827,14 +4152,23 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
       });
     }
 
-    if (preparedBatch.length === 0) continue;
+    if (preparedBatch.length === 0) {
+      onBatchProgress?.({
+        batchIndex: batchIdx,
+        totalBatches,
+        completedScenes: Math.min(scenes.length, start + rawBatch.length),
+        totalScenes: scenes.length,
+        currentItem: batchRangeLabel,
+      });
+      continue;
+    }
 
     const promptSections = preparedBatch.map(({ scene, candidates }) => {
       const candLines = candidates
         .map((c, idx) => {
           const tagsTr = c.tagsTr.slice(0, 8).join(', ');
           const tagsEn = c.tagsEn.slice(0, 8).join(', ');
-          const desc = (c.descriptionTr || '').slice(0, 180);
+          const desc = (c.descriptionTr || '').slice(0, 200);
           const durLabel =
             c.mediaKind === 'video' && typeof c.durationSec === 'number' && c.durationSec > 0
               ? ` | süre="${c.durationSec.toFixed(1)}s"`
@@ -3847,18 +4181,23 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca JSON dizisi):
         scene.mediaKind === 'video' && typeof scene.durationSec === 'number' && scene.durationSec > 0
           ? `, süre=${scene.durationSec.toFixed(1)}s (tek klip tam kapsama eşiği >= ${(scene.durationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO).toFixed(1)}s)`
           : '';
+      const queryLine =
+        scene.queries.length > 0 ? `\nStok Arama Terimleri: ${scene.queries.slice(0, 3).join(' | ')}` : '';
       return `=== SAHNE #${scene.orderNumber} (sceneId="${scene.sceneId}", tür="${scene.mediaType}"${durSceneNote}) ===
 Başlık: ${scene.title}
 Tarihsel Dönem (Era): ${scene.era || 'Belirtilmemiş'}
-Türkçe Anlatım: ${(scene.matchedExcerpt || scene.title).slice(0, 320)}
+Tam Türkçe Anlatım Bağlamı: ${(scene.matchedExcerpt || scene.title).slice(0, 600)}${queryLine}
 Arşiv Adayları (${candidates.length} KEEP kayıt):
 ${candLines}`;
     });
 
-    const userPrompt = `Aşağıdaki ${preparedBatch.length} sahne için arşiv adaylarını değerlendir. Her sahne için en iyi 1 adayı seç (0–10 puan ver; ${minScore}/10 altıysa veya dönem/konu uyumsuzsa KESİNLİKLE "NONE" döndür):\n\n${promptSections.join('\n\n')}`;
+    const projectContextHeader = cleanProjectContext
+      ? `BELGESEL ANA KONUSU / PROJE BAĞLAMI: ${cleanProjectContext}\n(Not: Sahnelerdeki edebî mecazları — örn. "taş devler" — daima bu belgeselin gerçek tarihsel konusuna göre yorumla; fantastik/alakasız/yanlış meslek adaylarına 0 puan ver ve "NONE" döndür.)\n\n`
+      : '';
+
+    const userPrompt = `${projectContextHeader}Aşağıdaki ${preparedBatch.length} sahne için arşiv adaylarını değerlendir. Her sahne için en iyi 1 adayı seç (0–10 puan ver; mecaz tuzağı, yanlış meslek/kıyafet veya karanlık belirsiz siluet varsa 0–5 puanla REDDET; ${minScore}/10 altıysa KESİNLİKLE "NONE" döndür):\n\n${promptSections.join('\n\n')}`;
 
     try {
-      const batchIdx = Math.floor(start / effectiveBatchSize) + 1;
       const llmRes = await llmInvoker({
         contents: userPrompt,
         systemInstruction: archiveSystemInstruction,
@@ -3980,6 +4319,14 @@ ${candLines}`;
           fallbackToKeyword: true,
         });
       }
+    } finally {
+      onBatchProgress?.({
+        batchIndex: batchIdx,
+        totalBatches,
+        completedScenes: Math.min(scenes.length, start + rawBatch.length),
+        totalScenes: scenes.length,
+        currentItem: batchRangeLabel,
+      });
     }
   }
 
@@ -4167,7 +4514,8 @@ export interface VisionStockCuratorResult {
 /**
  * Pre-download Vision Curator for Pexels / Pixabay / Wikimedia candidates:
  * Fetches small thumbnails in memory (max 5 candidates) BEFORE any HD video/image download,
- * asks Vision LLM to score historical & thematic fit (0–10), and approves ONLY >= 7/10.
+ * asks Vision LLM to score historical & thematic fit (0–10) with strict metaphor/era/profession/clarity
+ * 0-point rejection rules, and approves ONLY >= 8/10.
  */
 export async function curateRemoteStockWithVision(params: {
   sceneId: string;
@@ -4175,6 +4523,7 @@ export async function curateRemoteStockWithVision(params: {
   title: string;
   era: string;
   matchedExcerpt: string;
+  projectContext?: string;
   mediaKind: StockMediaKind;
   sceneDurationSec?: number;
   candidates: StockMediaCandidate[];
@@ -4188,6 +4537,7 @@ export async function curateRemoteStockWithVision(params: {
     title,
     era,
     matchedExcerpt,
+    projectContext = '',
     mediaKind,
     sceneDurationSec,
     candidates,
@@ -4240,25 +4590,10 @@ export async function curateRemoteStockWithVision(params: {
     };
   }
 
-  const visionSystemInstruction = `Sen ödüllü bir belgesel kurgu yönetmeni ve tarihsel doğruluk Vision hakemisin.
-Sana bir belgesel sahnesinin konusu, tarihsel dönemi ve stok sitelerinden (Pexels / Pixabay / Wikimedia) gelen ${inspected.length} küçük önizleme (thumbnail) adayı verilecek.
-
-KATI DENETİM KURALLARI:
-1. Modern araba, asfalt yol, elektrik direği, çağdaş bina, turist/modern kıyafet, ekranda yazı/logo/filigran veya alakasız nesne içeren adayları KESİNLİKLE ELE (puan <= 4).
-2. Sahne atmosferine, coğrafyasına ve tarihsel dönemine gerçekten uyan en iyi 1 adayı seç ve 0–10 puan ver.
-3. Hiçbir aday ${minScore}/10 puanı geçmiyorsa KESİNLİKLE "selectedId": "NONE" döndür!
-4. Video sahnelerinde onaylı (>= ${minScore}/10) ek adaylar varsa "runnerUpId" / "runnerUpScore" ve gerekirse "thirdId" / "thirdScore" alanlarında belirt, yoksa "NONE" ve 0 yaz.
-
-ZORUNLU JSON ÇIKTI FORMATI (yalnızca tek bir JSON nesnesi):
-{
-  "selectedId": "pexels_v_12345",
-  "score": 8,
-  "runnerUpId": "NONE",
-  "runnerUpScore": 0,
-  "thirdId": "NONE",
-  "thirdScore": 0,
-  "reason": "Kısa Türkçe gerekçe"
-}`;
+  const visionSystemInstruction = buildVisionStockCuratorSystemInstruction(
+    inspected.length,
+    minScore
+  );
 
   const visionSchema = {
     type: Type.OBJECT,
@@ -4278,15 +4613,18 @@ ZORUNLU JSON ÇIKTI FORMATI (yalnızca tek bir JSON nesnesi):
     mediaKind === 'video' && typeof sceneDurationSec === 'number' && sceneDurationSec > 0
       ? `\nSahne Süresi: ${sceneDurationSec.toFixed(1)} sn (tek klip tam kapsama eşiği >= ${(sceneDurationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO).toFixed(1)} sn)`
       : '';
+  const projectContextLine = String(projectContext || '').trim()
+    ? `Belgesel Ana Konusu / Proje Bağlamı: ${String(projectContext).trim()}\n`
+    : '';
 
   const parts: Array<Record<string, unknown>> = [
     {
-      text: `SAHNE #${orderNumber} (${mediaKind === 'video' ? 'Doğal Video Adayları' : 'Doğal Fotoğraf Adayları'})
+      text: `${projectContextLine}SAHNE #${orderNumber} (${mediaKind === 'video' ? 'Doğal Video Adayları' : 'Doğal Fotoğraf Adayları'})
 Anlatılan Konu / Başlık: ${title}
 Tarihsel Dönem (Era): ${era || 'Belirtilmemiş'}${sceneDurHint}
-Türkçe Anlatım: ${(matchedExcerpt || title).slice(0, 320)}
+Tam Türkçe Anlatım Bağlamı: ${(matchedExcerpt || title).slice(0, 600)}
 
-Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; modern araba/yazı/alakasız nesne içermeyen, sahne atmosferine gerçekten uyan en iyi adayı seç (0–10 puan). Hiçbiri ${minScore}/10'u geçmiyorsa "NONE" döndür:`,
+Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; fantastik/mecaz tuzağı, yanlış meslek/kıyafet, modern araba/yazı veya belirsiz karanlık siluet içerenleri 0–5 puanla REDDET. Yalnızca sahne bağlamına gerçekten uyan ve >= ${minScore}/10 alan en iyi adayı seç; hiçbiri ${minScore}/10'u geçmiyorsa "NONE" döndür:`,
     },
   ];
 
@@ -4651,6 +4989,7 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
   era: string;
   durationSec: number;
   matchedExcerpt: string;
+  projectContext?: string;
   mediaKind: StockMediaKind;
   stockQueries: string[];
   imagePrompt?: string;
@@ -4691,6 +5030,7 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     era,
     durationSec,
     matchedExcerpt,
+    projectContext = '',
     mediaKind,
     stockQueries,
     imagePrompt,
@@ -4726,6 +5066,7 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     title,
     era,
     matchedExcerpt,
+    projectContext,
     mediaKind,
     sceneDurationSec: durationSec,
     candidates: remoteCandidates,
@@ -9266,7 +9607,7 @@ async function startServer() {
     if (reqPath.startsWith('/api/local-library/file/')) return true;
     if (reqPath === '/api/sfx/list' || reqPath.startsWith('/api/sfx/file/')) return true;
     if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
-    if (/^\/api\/projects\/[^/]+\/(render-status|aistudiobot-status)$/.test(reqPath)) return true;
+    if (/^\/api\/projects\/[^/]+\/(render-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
     if (method === 'GET' && /^\/api\/projects\/[^/]+\/custom-motion-html\//.test(reqPath)) return true;
     return false;
   };
@@ -10841,6 +11182,7 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    "zoom_in" | "zoom_out" | "pan_left" | "pan_right" | "tilt_up" | "tilt_down" | "pan_zoom_diag"
 3. "stockQueries" (stock_video ve stock_image için ZORUNLU):
    Sahnenin transkriptindeki mekân, doğa, dönem ve atmosfere birebir uyan yatay (landscape) 2–3 temiz İNGİLİZCE bağlamsal arama sorgusu yaz (ör. ["anatolian steppe sunset wind", "megalithic limestone pillars archaeology", "mesopotamian river valley aerial"]).
+   ${STOCK_QUERY_METAPHOR_TRANSLATION_RULE}
 4. "imagePrompt":
    - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).${allowAiVideoInPlan ? '\n   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.' : ''}
    - EKRANDA İNGİLİZCE YAZI / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "newspaper headline", "words appearing on screen", "kinetic typography", "infographic text" gibi yazılı/tipografik sahne isteme! YZ Resim${allowAiVideoInPlan ? ' ve YZ Video' : ''} her zaman yazısız, gerçekçi tarihsel/atmosferik görseller olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
@@ -12439,6 +12781,7 @@ Aşağıdaki sahneler editoryal dengeleme sonrasında animasyon (motion_graphic)
 HER sahne için yalnızca kendi transkriptine ve dönemine birebir özel, zengin veri üret:
 - motion_graphic sahneleri için: 9 şablondan (living_photo, annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) içeriğe en uygun olanı seç ve data alanlarını %100 TEMİZ TÜRKÇE metinle eksiksiz doldur (asla İngilizce görünür metin veya uydurma yer/veri yazma!). Gerçekçi görsel önünde canlı hareket (kuş sürüsü, yürüyen kervan, gemi, uçak rotası, koşan hayvan, ateş/köz, yükselen yapı, atmosfer) için living_photo (+ actors dizisi), yapı/eser/detay için annotated_photo, dönem/teori kıyaslaması için split_compare, atmosferik açılış için parallax_stage önceliklidir.
 - stock_video / stock_image sahneleri için: Sahnenin coğrafyasına, doğasına, mimarisine ve atmosferine birebir uyan 2–3 temiz İNGİLİZCE yatay stok arama sorgusu (stockQueries) yaz.
+${STOCK_QUERY_METAPHOR_TRANSLATION_RULE}
 
 ZENGİNLEŞTİRİLECEK SAHNELER:
 ${enrichPayloadText}`;
@@ -14511,6 +14854,8 @@ KURALLAR:
 
 
   app.post('/api/stock/auto-fill-project', async (req: Request, res: Response) => {
+    let progressSlug = '';
+    let progressToken = '';
     try {
       const body = (req.body || {}) as {
         projectSlug?: string;
@@ -15053,17 +15398,49 @@ KURALLAR:
         }
       }
 
+      const projectContext = formatProjectTopicFromSlug(rawSlug) || rawSlug;
       const archiveCuratorDecisions = new Map<string, ArchiveCuratorDecision>();
       let curatorModelUsed = '';
-      if (preferLocalLibrary && activeLocalItems.length > 0 && curatorLlmInvoker && archiveCuratorInputs.length > 0) {
+      const totalStockWorkScenes = archiveCuratorInputs.length;
+      const willRunArchiveCuratorPhase = Boolean(
+        preferLocalLibrary && activeLocalItems.length > 0 && curatorLlmInvoker && archiveCuratorInputs.length > 0
+      );
+
+      progressSlug = rawSlug;
+      progressToken = startAutopilotProgress(rawSlug, {
+        taskId: 'fetch_missing_stock',
+        phase: willRunArchiveCuratorPhase ? '1/2 AI Arşiv Küratörü' : 'Stok & Vision Eşleştirme',
+        total: totalStockWorkScenes,
+        currentItem:
+          totalStockWorkScenes > 0
+            ? `${totalStockWorkScenes} sahne hazırlanıyor...`
+            : 'Kontrol ediliyor...',
+        stageProgress: 0,
+      });
+
+      if (willRunArchiveCuratorPhase && curatorLlmInvoker) {
         const archivePass = await curateLocalArchiveInBatches({
           scenes: archiveCuratorInputs,
           archiveItems: activeLocalItems,
           usedArchiveIds: usedLocalArchiveIds,
           llmInvoker: curatorLlmInvoker,
+          projectContext,
+          curatorMode: 'primary',
           batchSize: 5,
           shortlistLimit: 14,
           minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+          onBatchProgress: ({ batchIndex, totalBatches, completedScenes, totalScenes, currentItem }) => {
+            const subRatio = totalScenes > 0 ? completedScenes / totalScenes : 1;
+            updateAutopilotProgress(rawSlug, progressToken, {
+              phase: '1/2 AI Arşiv Küratörü',
+              completed: completedScenes,
+              total: totalScenes,
+              batchIndex,
+              totalBatches,
+              currentItem,
+              stageProgress: subRatio * 0.4,
+            });
+          },
         });
         archivePass.decisions.forEach((dec, sid) => archiveCuratorDecisions.set(sid, dec));
         archivePass.warnings.forEach((w) => globalWarnings.add(w));
@@ -15180,6 +15557,38 @@ KURALLAR:
       let filledCount = 0;
       let skippedCount = 0;
       let failedCount = 0;
+      let processedStockScenes = 0;
+      const phase2StartWeight = willRunArchiveCuratorPhase ? 0.4 : 0;
+      const phase2SpanWeight = 1 - phase2StartWeight;
+      const phase2Label = willRunArchiveCuratorPhase
+        ? '2/2 Stok & Vision Seçimi'
+        : 'Stok & Vision Seçimi';
+      if (totalStockWorkScenes > 0) {
+        updateAutopilotProgress(rawSlug, progressToken, {
+          phase: phase2Label,
+          completed: 0,
+          total: totalStockWorkScenes,
+          batchIndex: undefined,
+          totalBatches: undefined,
+          currentItem: 'Sahneler eşleştiriliyor...',
+          stageProgress: phase2StartWeight,
+          resetItemTimer: true,
+        });
+      }
+      const markAutoFillSceneProgress = (orderNum: number, sceneTitle: string, doneIncrement = true) => {
+        if (doneIncrement) {
+          processedStockScenes += 1;
+        }
+        const safeTotal = Math.max(totalStockWorkScenes, processedStockScenes, 1);
+        const subRatio = Math.min(1, processedStockScenes / safeTotal);
+        updateAutopilotProgress(rawSlug, progressToken, {
+          phase: phase2Label,
+          completed: Math.min(safeTotal, processedStockScenes),
+          total: safeTotal,
+          currentItem: `#${orderNum} ${sceneTitle}`.slice(0, 80),
+          stageProgress: phase2StartWeight + subRatio * phase2SpanWeight,
+        });
+      };
 
       for (let i = 0; i < scenesInput.length; i++) {
         const sc = scenesInput[i];
@@ -15215,6 +15624,7 @@ KURALLAR:
         const queries = rawQueries.length > 0 ? rawQueries : [fallbackQuery];
         const eraText = String(sc.era || '').trim();
         const excerptText = String(sc.matchedExcerpt || '').trim();
+        markAutoFillSceneProgress(orderNumber, fallbackQuery, false);
 
         // Step A: Try Local Archive (AI Curator first, or strict 2+ term fallback when disabled / batch failed)
         let approvedArchiveCandidate: StockMediaCandidate | null = null;
@@ -15322,6 +15732,7 @@ KURALLAR:
                   ...convertedLiving,
                   ...(archiveCuratorScore > 0 ? { curatorScore: archiveCuratorScore } : {}),
                 });
+                markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
                 continue;
               }
             }
@@ -15344,6 +15755,7 @@ KURALLAR:
               ...(archiveCuratorScore > 0 ? { curatorScore: archiveCuratorScore } : {}),
               ...(archiveCuratorReason ? { curatorReason: archiveCuratorReason } : {}),
             });
+            markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
             continue;
           } catch (localErr) {
             console.warn(
@@ -15373,6 +15785,7 @@ KURALLAR:
               era: eraText,
               durationSec,
               matchedExcerpt: excerptText,
+              projectContext,
               mediaKind,
               stockQueries: queries,
               imagePrompt: sc.imagePrompt,
@@ -15444,6 +15857,7 @@ KURALLAR:
                     ...convertedLiving,
                     curatorScore: visionOutcome.score,
                   });
+                  markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
                   continue;
                 }
               }
@@ -15466,6 +15880,7 @@ KURALLAR:
                 curatorScore: visionOutcome.score,
                 curatorReason: visionOutcome.reason,
               });
+              markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
               continue;
             }
 
@@ -15482,6 +15897,7 @@ KURALLAR:
                 ...conv,
                 curatorScore: visionOutcome.score,
               });
+              markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
               continue;
             }
 
@@ -15506,6 +15922,7 @@ KURALLAR:
               ok: false,
               error: w,
             });
+            markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
             continue;
           }
 
@@ -15551,6 +15968,7 @@ KURALLAR:
                   ? lastErr.message
                   : `Uygun yatay doğal medya bulunamadı (sorgular: ${queries.join(', ')}).`,
             });
+            markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
             continue;
           }
 
@@ -15596,6 +16014,7 @@ KURALLAR:
             });
             if (convertedLiving) {
               results.push(convertedLiving);
+              markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
               continue;
             }
           }
@@ -15614,6 +16033,7 @@ KURALLAR:
             candidatesUsed: usedMeta,
             selectionSource: 'stock_legacy',
           });
+          markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
         } catch (errS) {
           failedCount += 1;
           results.push({
@@ -15623,6 +16043,7 @@ KURALLAR:
             ok: false,
             error: errS instanceof Error ? errS.message : 'Doğal medya indirilemedi.',
           });
+          markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
         }
       }
 
@@ -15707,6 +16128,7 @@ KURALLAR:
               ...(motionCuratorScore > 0 ? { curatorScore: motionCuratorScore } : {}),
               ...(motionCuratorReason ? { curatorReason: motionCuratorReason } : {}),
             });
+            markAutoFillSceneProgress(orderNumber, titleText || 'Animasyon', true);
             continue;
           }
         }
@@ -15720,6 +16142,7 @@ KURALLAR:
           ok: true,
           motionNeedsAiBackdrop: true,
         });
+        markAutoFillSceneProgress(orderNumber, titleText || 'Animasyon', true);
       }
 
       const nonLivingConvertedCount =
@@ -15790,6 +16213,10 @@ KURALLAR:
         projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
       });
       res.status(500).json({ error: msg });
+    } finally {
+      if (progressSlug && progressToken) {
+        finishAutopilotProgress(progressSlug, progressToken);
+      }
     }
   });
 
@@ -15797,6 +16224,8 @@ KURALLAR:
   // Hazır Projeler İçin Tek Tık: Kısa stock_video sahnelerine Kendi Arşivim'den 2. (ve gerekirse 3.) klip ekle
   // ---------------------------------------------------------------------------
   app.post('/api/stock/fill-multi-clips', async (req: Request, res: Response) => {
+    let progressSlug = '';
+    let progressToken = '';
     try {
       const body = (req.body || {}) as {
         projectSlug?: string;
@@ -16009,10 +16438,26 @@ KURALLAR:
         warnings.push("⭐ Kendi Arşivim (KEEP) içinde kullanılabilir yatay video klibi bulunamadı.");
       }
 
+      const projectContext = formatProjectTopicFromSlug(rawSlug) || rawSlug;
+      const willRunMultiClipCurator = Boolean(
+        shortScenes.length > 0 && activeLocalVideos.length > 0 && curatorLlmInvoker
+      );
+      progressSlug = rawSlug;
+      progressToken = startAutopilotProgress(rawSlug, {
+        taskId: 'fill_short_video_clips',
+        phase: willRunMultiClipCurator ? 'AI Arşiv Küratörü' : 'Ek Klipler Uygulanıyor',
+        total: shortScenes.length,
+        currentItem:
+          shortScenes.length > 0
+            ? `${shortScenes.length} kısa video sahnesi analiz edildi`
+            : 'Kısa sahne bulunmadı',
+        stageProgress: 0,
+      });
+
       // Batch AI Archive Curator pass for short scenes (with real duration budget context)
       const curatorDecisions = new Map<string, ArchiveCuratorDecision>();
       let curatorModelUsed = '';
-      if (shortScenes.length > 0 && activeLocalVideos.length > 0 && curatorLlmInvoker) {
+      if (willRunMultiClipCurator && curatorLlmInvoker) {
         const curatorInputs: ArchiveCuratorSceneInput[] = shortScenes.map((s) => ({
           sceneId: s.sceneId,
           orderNumber: s.orderNumber,
@@ -16033,9 +16478,23 @@ KURALLAR:
           archiveItems: activeLocalVideos,
           usedArchiveIds: usedLocalArchiveIds,
           llmInvoker: curatorLlmInvoker,
+          projectContext,
+          curatorMode: 'multi_clip',
           batchSize: 5,
           shortlistLimit: 14,
           minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+          onBatchProgress: ({ batchIndex, totalBatches, completedScenes, totalScenes, currentItem }) => {
+            const subRatio = totalScenes > 0 ? completedScenes / totalScenes : 1;
+            updateAutopilotProgress(rawSlug, progressToken, {
+              phase: 'AI Arşiv Küratörü',
+              completed: completedScenes,
+              total: totalScenes,
+              batchIndex,
+              totalBatches,
+              currentItem,
+              stageProgress: subRatio * 0.85,
+            });
+          },
         });
         archivePass.decisions.forEach((dec, sid) => curatorDecisions.set(sid, dec));
         archivePass.warnings.forEach((w) => warnings.push(w));
@@ -16221,8 +16680,30 @@ KURALLAR:
       let addedClipsCount = 0;
       let convertedToLivingPhotoCount = 0;
       let convertedWithArchivePhotoCount = 0;
+      const multiClipCopyStart = willRunMultiClipCurator ? 0.85 : 0;
+      const multiClipCopySpan = 1 - multiClipCopyStart;
+      if (shortScenes.length > 0) {
+        updateAutopilotProgress(rawSlug, progressToken, {
+          phase: 'Ek Klipler Uygulanıyor',
+          completed: willRunMultiClipCurator ? shortScenes.length : 0,
+          total: shortScenes.length,
+          batchIndex: undefined,
+          totalBatches: undefined,
+          currentItem: 'Klipler sahnelere uygulanıyor...',
+          stageProgress: multiClipCopyStart,
+        });
+      }
 
-      for (const item of shortScenes) {
+      for (let shortIdx = 0; shortIdx < shortScenes.length; shortIdx++) {
+        const item = shortScenes[shortIdx];
+        updateAutopilotProgress(rawSlug, progressToken, {
+          phase: 'Ek Klipler Uygulanıyor',
+          completed: shortIdx + 1,
+          total: shortScenes.length,
+          currentItem: `#${item.orderNumber} ${item.title}`.slice(0, 80),
+          stageProgress:
+            multiClipCopyStart + ((shortIdx + 1) / Math.max(1, shortScenes.length)) * multiClipCopySpan,
+        });
         const nextClips = [...item.existingClips];
         let runningDur = item.totalExistingDur;
         let addedForScene = 0;
@@ -16492,6 +16973,10 @@ KURALLAR:
         projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
       });
       res.status(500).json({ error: msg });
+    } finally {
+      if (progressSlug && progressToken) {
+        finishAutopilotProgress(progressSlug, progressToken);
+      }
     }
   });
 
@@ -16499,6 +16984,8 @@ KURALLAR:
   // Modül 2A: ⭐ Kendi Arşivim Ön-Taraması (Eksik ai_video / ai_image / resimli motion sahnelerini doldur)
   // ---------------------------------------------------------------------------
   app.post('/api/local-library/fill-missing-ai-scenes', async (req: Request, res: Response) => {
+    let progressSlug = '';
+    let progressToken = '';
     try {
       const body = (req.body || {}) as {
         projectSlug?: string;
@@ -16669,17 +17156,43 @@ KURALLAR:
         });
       }
 
+      const projectContext = formatProjectTopicFromSlug(rawSlug) || rawSlug;
       const curatorDecisions = new Map<string, ArchiveCuratorDecision>();
       let curatorModelUsed = '';
+      if (curatorInputs.length > 0) {
+        progressSlug = rawSlug;
+        progressToken = startAutopilotProgress(rawSlug, {
+          taskId: 'fill_missing_ai_archive',
+          phase: curatorLlmInvoker ? 'AI Arşiv Küratörü' : 'Arşiv Ön-Taraması',
+          total: curatorInputs.length,
+          currentItem: `${curatorInputs.length} sahne taranıyor...`,
+          stageProgress: 0,
+        });
+      }
       if (curatorLlmInvoker && curatorInputs.length > 0) {
         const pass = await curateLocalArchiveInBatches({
           scenes: curatorInputs,
           archiveItems: libItems,
           usedArchiveIds: usedLocalIds,
           llmInvoker: curatorLlmInvoker,
+          projectContext,
+          curatorMode: 'primary',
           batchSize: 5,
           shortlistLimit: 14,
           minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+          onBatchProgress: ({ batchIndex, totalBatches, completedScenes, totalScenes, currentItem }) => {
+            if (!progressToken) return;
+            const subRatio = totalScenes > 0 ? completedScenes / totalScenes : 1;
+            updateAutopilotProgress(rawSlug, progressToken, {
+              phase: 'AI Arşiv Küratörü',
+              completed: completedScenes,
+              total: totalScenes,
+              batchIndex,
+              totalBatches,
+              currentItem,
+              stageProgress: subRatio * 0.9,
+            });
+          },
         });
         pass.decisions.forEach((d, sid) => curatorDecisions.set(sid, d));
         warnings.push(...pass.warnings);
@@ -16973,6 +17486,10 @@ KURALLAR:
         projectSlug: String((req.body as { projectSlug?: string })?.projectSlug || '').trim(),
       });
       res.status(500).json({ error: msg });
+    } finally {
+      if (progressSlug && progressToken) {
+        finishAutopilotProgress(progressSlug, progressToken);
+      }
     }
   });
 
@@ -17260,14 +17777,18 @@ KURALLAR:
         return;
       }
 
+      const visionAuditProjectTopic = formatProjectTopicFromSlug(rawSlug) || rawSlug;
       const visionSystemInstruction = `Sen ödüllü bir belgesel kurgu yönetmeni ve tarihsel doğruluk görsel editörüsün.
+Belgesel Ana Konusu / Proje Bağlamı: ${visionAuditProjectTopic}
 Görevin, sana 6'lı paketler halinde verilen doğal stok fotoğraf/video karelerini, o sahnenin Türkçe anlatım metni ve tarihsel dönemiyle (era) karşılaştırıp 1–10 arası puanlamak ve kısa Türkçe editör notu yazmaktır.
 
+${buildStrictCuratorRejectionRulesPrompt(AI_MEDIA_CURATOR_MIN_SCORE)}
+
 PUANLAMA KRİTERLERİ:
-- 8–10 (keep): Döneme, atmosfere ve anlatıma mükemmel uyuyor; anakronizm/modern nesne/İngilizce yazı yok.
-- 6–7 (keep): Kabul edilebilir, küçük atmosfer farkları var ama belgeselde kullanılabilir.
-- 1–5 (replace_stock veya convert_to_ai): Ciddi sorun var! Örn. antik/tarihi dönemde modern asfalt yol, araba, elektrik direği, turist, modern kıyafet, yanlış coğrafya, alakasız konu, bulanık/karanlık görüntü veya ekranda İngilizce yazı/filigran.
-  * Stokta kolayca daha iyi doğa/mekan bulunabilecekse -> "replace_stock" ve daha iyi temiz İNGİLİZCE arama sorgusu (betterQuery) yaz.
+- 8–10 (keep): Döneme, mesleğe, atmosfere ve anlatıma mükemmel uyuyor; anakronizm/modern nesne/fantastik CGI/İngilizce yazı yok ve konu ilk bakışta net anlaşılıyor.
+- 6–7 (replace_stock veya convert_to_ai): Sınırda/şüpheli veya kısmen zayıf — daha net stok veya YZ sahnesi öner.
+- 1–5 (replace_stock veya convert_to_ai): Ciddi sorun var! Örn. mecazın kelimesi kelimesine yorumlanması (fantastik taş dev/golem/canavar), meslek/kıyafet anakronizmi (arkeolog yerine rahip/papaz), belirsiz karanlık siluet, modern asfalt yol, araba, elektrik direği, turist, modern kıyafet, yanlış coğrafya, alakasız konu veya ekranda İngilizce yazı/filigran.
+  * Stokta kolayca daha iyi somut doğa/mimari bulunabilecekse -> "replace_stock" ve mecazsız, somut, aydınlık İNGİLİZCE arama sorgusu (betterQuery) yaz.
   * Stokta bulunması zor, özel tarihsel canlandırma gerekiyorsa -> "convert_to_ai" öner.
 
 ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
@@ -19896,6 +20417,21 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
+
+  app.get('/api/projects/:slug/autopilot-progress', (req: Request, res: Response) => {
+    const rawSlug = String(req.params.slug || '').trim();
+    if (!isValidProjectSlug(rawSlug)) {
+      res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+      return;
+    }
+
+    const snapshot = getAutopilotProgressSnapshot(rawSlug);
+    res.json({
+      ok: true,
+      projectSlug: rawSlug,
+      ...snapshot,
+    });
+  });
 
   app.get('/api/projects/:slug/aistudiobot-status', async (req: Request, res: Response) => {
     try {

@@ -30,6 +30,7 @@ import {
   checkColabHealth,
   fetchAiStudioBotStatus,
   fillShortVideoMultiClips,
+  getAutopilotProgress,
   loadProjectTimeline,
   renderProjectMotionGraphics,
   runProjectAiStudioBot,
@@ -37,6 +38,17 @@ import {
   stopProjectAiStudioBot,
   SyncedTimelineSceneInfo,
 } from '../services/editorApi';
+import {
+  computeStepPercent,
+  computeWeightedOverallProgress,
+  estimateRemainingSecondsFromEma,
+  formatBackendProgressCounter,
+  formatElapsedClock,
+  formatEtaLabel,
+  formatPerSceneProgressCounter,
+  formatTurkishDuration,
+  updateEmaMs,
+} from '../utils/autopilotProgress';
 import {
   AutopilotPlan,
   AutopilotTask,
@@ -87,11 +99,25 @@ export interface AutopilotModalProps {
 
 type AutopilotPhase = 'checking_colab' | 'needs_colab' | 'running' | 'stopped' | 'finished';
 type StepRunStatus = 'pending' | 'running' | 'done' | 'skipped' | 'partial';
+type BackendPolledTaskId = 'fetch_missing_stock' | 'fill_short_video_clips';
+
+interface StepLiveProgress {
+  completed: number;
+  total: number;
+  percent: number;
+  progressFraction: number;
+  counterLabel: string;
+  phaseLabel?: string;
+  currentItem?: string;
+  etaSeconds: number | null;
+  startedAt: number;
+}
 
 interface LiveAutopilotStep {
   task: AutopilotTask;
   status: StepRunStatus;
   detail: string;
+  progress?: StepLiveProgress;
 }
 
 function usesColabProvider(settings: EditorSettings): boolean {
@@ -237,6 +263,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const [geminiFallbackNotice, setGeminiFallbackNotice] = useState<boolean>(false);
   const [runSummary, setRunSummary] = useState<string>('');
   const [hadErrorsOrPartial, setHadErrorsOrPartial] = useState<boolean>(false);
+  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
+  const [runFinishedAt, setRunFinishedAt] = useState<number | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
+  const [activeBackendPollTask, setActiveBackendPollTask] = useState<BackendPolledTaskId | null>(null);
 
   const latestScenesRef = useRef<TimelineScene[]>(scenes);
   latestScenesRef.current = scenes;
@@ -351,10 +381,56 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   );
 
   const updateStepState = useCallback(
-    (taskId: AutopilotTaskId, status: StepRunStatus, detail: string) => {
+    (
+      taskId: AutopilotTaskId,
+      status: StepRunStatus,
+      detail: string,
+      progressOverride?: StepLiveProgress | null
+    ) => {
+      setLiveSteps((prev) =>
+        prev.map((item) => {
+          if (item.task.id !== taskId) return item;
+          let nextProgress = item.progress;
+          if (progressOverride === null) {
+            nextProgress = undefined;
+          } else if (progressOverride !== undefined) {
+            nextProgress = progressOverride;
+          } else if (status === 'done') {
+            const total = item.progress?.total ?? item.task.count;
+            nextProgress = {
+              completed: total,
+              total,
+              percent: 100,
+              progressFraction: 1,
+              counterLabel: item.progress?.counterLabel || `%100`,
+              phaseLabel: item.progress?.phaseLabel,
+              currentItem: item.progress?.currentItem,
+              etaSeconds: 0,
+              startedAt: item.progress?.startedAt ?? Date.now(),
+            };
+          }
+          return {
+            ...item,
+            status,
+            detail,
+            ...(nextProgress ? { progress: nextProgress } : {}),
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const updateStepProgress = useCallback(
+    (
+      taskId: AutopilotTaskId,
+      updater: (prev: StepLiveProgress | undefined, task: AutopilotTask) => StepLiveProgress
+    ) => {
       setLiveSteps((prev) =>
         prev.map((item) =>
-          item.task.id === taskId ? { ...item, status, detail } : item
+          item.task.id === taskId
+            ? { ...item, progress: updater(item.progress, item.task) }
+            : item
         )
       );
     },
@@ -364,9 +440,14 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const runAutopilotPipeline = useCallback(
     async (effectiveSettings: EditorSettings, initialPlan: AutopilotPlan) => {
       const myRunId = ++runIdRef.current;
+      const startedAtNow = Date.now();
       stopRequestedRef.current = false;
       setIsStopping(false);
       setHadErrorsOrPartial(false);
+      setRunStartedAt(startedAtNow);
+      setRunFinishedAt(null);
+      setClockNowMs(startedAtNow);
+      setActiveBackendPollTask(null);
       setPhase('running');
 
       const queue: LiveAutopilotStep[] = initialPlan.tasks.map((task) => ({
@@ -387,6 +468,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         const msg = err instanceof Error ? err.message : 'Proje klasörü hazırlanamadı.';
         setRunSummary(msg);
         setHadErrorsOrPartial(true);
+        setRunFinishedAt(Date.now());
         setPhase('finished');
         return;
       }
@@ -459,7 +541,25 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           setUsedColabInRun(true);
         }
 
-        updateStepState(task.id, 'running', `Çalışıyor... (${task.engineLabel})`);
+        const stepStartedAt = Date.now();
+        const initialCounterLabel =
+          task.id === 'fetch_missing_stock' || task.id === 'fill_short_video_clips'
+            ? formatBackendProgressCounter({ completed: 0, total: task.count })
+            : task.id === 'generate_missing_ai_images'
+              ? formatPerSceneProgressCounter(0, task.count, 'görsel')
+              : task.id === 'render_missing_animations'
+                ? formatPerSceneProgressCounter(0, task.count, 'animasyon')
+                : `0 / ${Math.max(1, task.count)} · %0`;
+
+        updateStepState(task.id, 'running', `Çalışıyor... (${task.engineLabel})`, {
+          completed: 0,
+          total: task.count,
+          percent: 0,
+          progressFraction: 0,
+          counterLabel: initialCounterLabel,
+          etaSeconds: null,
+          startedAt: stepStartedAt,
+        });
         logAction('Otopilot', `Adım başladı: ${task.title}`, {
           projectSlug: slug,
           taskId: task.id,
@@ -484,12 +584,18 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
           // STEP 2: Auto-fill missing stock_video / stock_image scenes
           else if (task.id === 'fetch_missing_stock') {
-            const res = await autoFillProjectStock(
-              slug,
-              latestScenesRef.current,
-              studioFlow,
-              effectiveSettings
-            );
+            setActiveBackendPollTask('fetch_missing_stock');
+            let res: Awaited<ReturnType<typeof autoFillProjectStock>>;
+            try {
+              res = await autoFillProjectStock(
+                slug,
+                latestScenesRef.current,
+                studioFlow,
+                effectiveSettings
+              );
+            } finally {
+              setActiveBackendPollTask(null);
+            }
             if (runIdRef.current !== myRunId) return;
 
             let nextScenes = latestScenesRef.current;
@@ -581,13 +687,19 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           // STEP 3: Fill short stock_video scenes with 2nd / 3rd clips (+ clipBudgetChecked infinite-loop protection)
           else if (task.id === 'fill_short_video_clips') {
             const targetIds = new Set(task.sceneIds);
-            const res = await fillShortVideoMultiClips(
-              slug,
-              latestScenesRef.current,
-              studioFlow,
-              effectiveSettings,
-              { skipBudgetChecked: true }
-            );
+            setActiveBackendPollTask('fill_short_video_clips');
+            let res: Awaited<ReturnType<typeof fillShortVideoMultiClips>>;
+            try {
+              res = await fillShortVideoMultiClips(
+                slug,
+                latestScenesRef.current,
+                studioFlow,
+                effectiveSettings,
+                { skipBudgetChecked: true }
+              );
+            } finally {
+              setActiveBackendPollTask(null);
+            }
             if (runIdRef.current !== myRunId) return;
 
             const resultById = new Map(res.results.map((r) => [r.sceneId, r]));
@@ -687,10 +799,24 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   ? generateChaptersAss(chapterTitles, chapterTitleStyle)
                   : null;
 
+              const aiImageTotal = Math.max(1, stillNeeded.count);
+              const aiBotStartedAt = Date.now();
+              let aiImageEmaMs: number | null = null;
+              let lastProducedAt = aiBotStartedAt;
+
               updateStepState(
                 task.id,
                 'running',
-                `AIStudioBot başlatılıyor (${stillNeeded.count} görsel)...`
+                `AIStudioBot başlatılıyor (${aiImageTotal} görsel)...`,
+                {
+                  completed: 0,
+                  total: aiImageTotal,
+                  percent: 0,
+                  progressFraction: 0,
+                  counterLabel: formatPerSceneProgressCounter(0, aiImageTotal, 'görsel'),
+                  etaSeconds: null,
+                  startedAt: stepStartedAt,
+                }
               );
 
               isAiBotRunningRef.current = true;
@@ -734,10 +860,40 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                       job.activeSceneLine ||
                       job.currentStage ||
                       `AIStudioBot çalışıyor (${produced} görsel üretildi)...`;
+
+                    if (produced > lastSyncedProduced) {
+                      const nowTs = Date.now();
+                      const delta = produced - lastSyncedProduced;
+                      const sampleMs = Math.max(500, (nowTs - lastProducedAt) / delta);
+                      aiImageEmaMs = updateEmaMs(aiImageEmaMs, sampleMs);
+                      lastProducedAt = nowTs;
+                    }
+
+                    const clampedProduced = Math.min(aiImageTotal, produced);
+                    const pct = computeStepPercent(clampedProduced, aiImageTotal);
+                    const etaSeconds = estimateRemainingSecondsFromEma(
+                      aiImageEmaMs,
+                      Math.max(0, aiImageTotal - clampedProduced)
+                    );
+
                     updateStepState(
                       task.id,
                       'running',
-                      `${liveLine} (${produced}/${stillNeeded.count})`
+                      liveLine,
+                      {
+                        completed: clampedProduced,
+                        total: aiImageTotal,
+                        percent: pct,
+                        progressFraction: aiImageTotal > 0 ? clampedProduced / aiImageTotal : 0,
+                        counterLabel: formatPerSceneProgressCounter(
+                          clampedProduced,
+                          aiImageTotal,
+                          'görsel'
+                        ),
+                        currentItem: liveLine,
+                        etaSeconds,
+                        startedAt: stepStartedAt,
+                      }
                     );
 
                     if (produced > lastSyncedProduced) {
@@ -849,8 +1005,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             } else {
               let renderedCount = 0;
               const failedLabels: string[] = [];
+              let animEmaMs: number | null = null;
+              const totalAnimations = pendingMotions.length;
 
-              for (let i = 0; i < pendingMotions.length; i++) {
+              for (let i = 0; i < totalAnimations; i++) {
                 if (runIdRef.current !== myRunId) return;
                 if (stopRequestedRef.current) break;
 
@@ -860,12 +1018,25 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   mediaType: 'motion_graphic',
                   motionSpec: scene.motionSpec,
                 });
+                const prePct = computeStepPercent(i, totalAnimations);
+                const preEta = estimateRemainingSecondsFromEma(animEmaMs, totalAnimations - i);
                 updateStepState(
                   task.id,
                   'running',
-                  `Render ediliyor (${i + 1}/${pendingMotions.length}): ${label}${missingBackdrop ? ' (arka plan yedekli)' : ''}...`
+                  `Render ediliyor (${i + 1}/${totalAnimations}): ${label}${missingBackdrop ? ' (arka plan yedekli)' : ''}...`,
+                  {
+                    completed: i,
+                    total: totalAnimations,
+                    percent: prePct,
+                    progressFraction: totalAnimations > 0 ? i / totalAnimations : 0,
+                    counterLabel: formatPerSceneProgressCounter(i, totalAnimations, 'animasyon'),
+                    currentItem: label,
+                    etaSeconds: preEta,
+                    startedAt: stepStartedAt,
+                  }
                 );
 
+                const sceneRenderStartMs = Date.now();
                 try {
                   const res = await renderProjectMotionGraphics(slug, {
                     sceneId: scene.id,
@@ -909,6 +1080,29 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     sceneErr,
                     { projectSlug: slug, sceneNumber: scene.orderNumber }
                   );
+                } finally {
+                  const elapsedSceneMs = Math.max(300, Date.now() - sceneRenderStartMs);
+                  animEmaMs = updateEmaMs(animEmaMs, elapsedSceneMs);
+                  const doneNow = i + 1;
+                  const postPct = computeStepPercent(doneNow, totalAnimations);
+                  const postEta = estimateRemainingSecondsFromEma(
+                    animEmaMs,
+                    Math.max(0, totalAnimations - doneNow)
+                  );
+                  updateStepProgress(task.id, (prev) => ({
+                    completed: doneNow,
+                    total: totalAnimations,
+                    percent: postPct,
+                    progressFraction: totalAnimations > 0 ? doneNow / totalAnimations : 1,
+                    counterLabel: formatPerSceneProgressCounter(
+                      doneNow,
+                      totalAnimations,
+                      'animasyon'
+                    ),
+                    currentItem: label,
+                    etaSeconds: postEta,
+                    startedAt: prev?.startedAt ?? stepStartedAt,
+                  }));
                 }
               }
 
@@ -953,6 +1147,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
       if (runIdRef.current !== myRunId) return;
 
+      const finishedAtNow = Date.now();
+      setActiveBackendPollTask(null);
+      setRunFinishedAt(finishedAtNow);
+      setClockNowMs(finishedAtNow);
       setHadErrorsOrPartial(anyPartialOrErr);
       setUsedColabInRun(colabTouched);
 
@@ -1017,10 +1215,72 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       studioFlow,
       totalAudioDuration,
       transcriptSegments,
+      updateStepProgress,
       updateStepState,
       zoomSpeedPerSec,
     ]
   );
+
+  // Live 1-second elapsed clock while Autopilot is running
+  useEffect(() => {
+    if (!open || phase !== 'running') return;
+    setClockNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setClockNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, phase]);
+
+  // Silent 1.5-second backend polling ONLY while a batch/stock backend task is actively running
+  useEffect(() => {
+    if (!open || phase !== 'running' || !activeBackendPollTask) return;
+    let cancelled = false;
+
+    const pollOnce = async () => {
+      const slug = activeSlugRef.current;
+      if (!slug || cancelled) return;
+      const snap = await getAutopilotProgress(slug);
+      if (cancelled || !snap || !snap.active) return;
+      if (snap.taskId && snap.taskId !== activeBackendPollTask) return;
+
+      const pct = computeStepPercent(snap.completed, snap.total, snap.stageProgress);
+      const frac =
+        typeof snap.stageProgress === 'number' && Number.isFinite(snap.stageProgress)
+          ? snap.stageProgress
+          : snap.total > 0
+            ? snap.completed / snap.total
+            : 0;
+      const counterLabel = formatBackendProgressCounter({
+        batchIndex: snap.batchIndex,
+        totalBatches: snap.totalBatches,
+        completed: snap.completed,
+        total: snap.total,
+        stageProgress: snap.stageProgress,
+      });
+
+      updateStepProgress(activeBackendPollTask, (prev, task) => ({
+        completed: snap.completed,
+        total: snap.total > 0 ? snap.total : prev?.total ?? task.count,
+        percent: pct,
+        progressFraction: frac,
+        counterLabel,
+        phaseLabel: snap.phase,
+        currentItem: snap.currentItem,
+        etaSeconds: snap.etaSeconds ?? null,
+        startedAt: prev?.startedAt ?? snap.startedAt ?? Date.now(),
+      }));
+    };
+
+    void pollOnce();
+    const intervalId = window.setInterval(() => {
+      void pollOnce();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [open, phase, activeBackendPollTask, updateStepProgress]);
 
   // Entry flow whenever modal opens
   const startAutopilotFlow = useCallback(
@@ -1035,6 +1295,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         setLiveSteps([]);
         setUsedColabInRun(false);
         setHadErrorsOrPartial(false);
+        setRunStartedAt(null);
+        setRunFinishedAt(null);
         setRunSummary('Projede otopilotun çözmesi gereken hiçbir eksik bulunmuyor!');
         setPhase('finished');
         return;
@@ -1187,6 +1449,20 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const canDismiss = phase !== 'running' && phase !== 'checking_colab';
   const isFullyReadyNow =
     phase === 'finished' && currentEvaluation.readyForFinalRender && !hadErrorsOrPartial;
+
+  const overallProgress = computeWeightedOverallProgress(
+    liveSteps.map((st) => ({
+      taskId: st.task.id,
+      count: st.task.count,
+      status: st.status,
+      progressFraction: st.progress?.progressFraction ?? 0,
+    }))
+  );
+  const totalElapsedMs =
+    runStartedAt !== null
+      ? Math.max(0, (runFinishedAt ?? clockNowMs) - runStartedAt)
+      : 0;
+  const activeRunningStep = liveSteps.find((s) => s.status === 'running') || null;
 
   return (
     <div
@@ -1358,6 +1634,68 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             </div>
           )}
 
+          {/* Overall Live Progress Bar (Running / Finished / Stopped) */}
+          {liveSteps.length > 0 && (phase === 'running' || phase === 'finished' || phase === 'stopped') && (
+            <div className="rounded-xl border border-white/[0.09] bg-[#131924] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-[#CBD5E1]">
+                    Genel İlerleme
+                  </span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 font-mono text-[11px] font-bold ${
+                      phase === 'finished'
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                        : phase === 'stopped'
+                          ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                          : 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
+                    }`}
+                  >
+                    %{overallProgress.percent}
+                  </span>
+                  <span className="text-[11px] text-[#94A3B8]">
+                    ({overallProgress.completedSteps}/{overallProgress.totalSteps} görev)
+                  </span>
+                </div>
+
+                {runStartedAt !== null && (
+                  <div className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 font-mono text-[11px] text-[#E2E8F0]">
+                    <span>⏱️ {formatElapsedClock(totalElapsedMs)}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
+                <div
+                  className={`h-full rounded-full transition-all duration-500 ease-out ${
+                    phase === 'finished'
+                      ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
+                      : phase === 'stopped'
+                        ? 'bg-gradient-to-r from-amber-500 to-amber-300'
+                        : 'bg-gradient-to-r from-cyan-500 via-sky-400 to-[#D99B26]'
+                  }`}
+                  style={{ width: `${Math.max(phase === 'running' ? 2 : 0, overallProgress.percent)}%` }}
+                />
+              </div>
+
+              {phase === 'running' && activeRunningStep && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
+                  <span className="truncate">
+                    Aktif adım: <strong className="text-[#E2E8F0]">{activeRunningStep.task.shortTitle}</strong>
+                    {activeRunningStep.progress?.phaseLabel
+                      ? ` · ${activeRunningStep.progress.phaseLabel}`
+                      : ''}
+                  </span>
+                  {activeRunningStep.progress && (
+                    <span className="font-mono text-[10.5px] text-cyan-200">
+                      {activeRunningStep.progress.counterLabel}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Completion Hero Banner */}
           {phase === 'finished' && (
             <div
@@ -1374,17 +1712,24 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
                 )}
                 <div className="space-y-1">
-                  <h3
-                    className={`font-display text-base font-semibold ${
-                      isFullyReadyNow ? 'text-emerald-200' : 'text-amber-100'
-                    }`}
-                  >
-                    {isFullyReadyNow
-                      ? 'Proje Hazır!'
-                      : hadErrorsOrPartial
-                        ? 'Otopilot Kısmen Tamamlandı'
-                        : 'Otomatik Görevler Tamamlandı'}
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3
+                      className={`font-display text-base font-semibold ${
+                        isFullyReadyNow ? 'text-emerald-200' : 'text-amber-100'
+                      }`}
+                    >
+                      {isFullyReadyNow
+                        ? 'Proje Hazır!'
+                        : hadErrorsOrPartial
+                          ? 'Otopilot Kısmen Tamamlandı'
+                          : 'Otomatik Görevler Tamamlandı'}
+                    </h3>
+                    {runStartedAt !== null && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-white/[0.12] bg-black/25 px-2.5 py-0.5 font-mono text-[11px] text-[#E2E8F0]">
+                        ⏱️ Toplam süre: {formatTurkishDuration(totalElapsedMs)}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs leading-relaxed text-[#CBD5E1]">{runSummary}</p>
                 </div>
               </div>
@@ -1394,7 +1739,14 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           {/* Stopped Banner */}
           {phase === 'stopped' && (
             <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-4 text-xs text-amber-100">
-              <p className="font-semibold">⏹️ Otopilot Güvenli Durduruldu</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold">⏹️ Otopilot Güvenli Durduruldu</p>
+                {runStartedAt !== null && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-black/25 px-2.5 py-0.5 font-mono text-[11px] text-amber-100">
+                    ⏱️ Toplam süre: {formatTurkishDuration(totalElapsedMs)}
+                  </span>
+                )}
+              </div>
               <p className="mt-1 text-[#CBD5E1]">{runSummary}</p>
             </div>
           )}
@@ -1475,6 +1827,52 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                       <p className="mt-1.5 pl-7 text-[11px] leading-relaxed text-[#CBD5E1]/90">
                         {step.detail}
                       </p>
+
+                      {step.status === 'running' && step.progress && (
+                        <div className="mt-2.5 pl-7 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              {step.progress.phaseLabel && (
+                                <span className="rounded border border-cyan-400/30 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
+                                  {step.progress.phaseLabel}
+                                </span>
+                              )}
+                              <span className="font-mono text-[11px] font-semibold text-cyan-100">
+                                {step.progress.counterLabel}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2.5 font-mono text-[10.5px] text-[#CBD5E1]">
+                              <span className="text-slate-300">
+                                ⏱️{' '}
+                                {formatElapsedClock(
+                                  Math.max(0, clockNowMs - step.progress.startedAt)
+                                )}
+                              </span>
+                              <span className="text-amber-200">
+                                ⏳ {formatEtaLabel(step.progress.etaSeconds)}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                            <div
+                              className={`h-full rounded-full bg-gradient-to-r from-cyan-400 to-sky-300 transition-all duration-500 ease-out ${
+                                step.progress.percent === 0 ? 'animate-pulse' : ''
+                              }`}
+                              style={{
+                                width: `${Math.max(3, Math.min(100, step.progress.percent))}%`,
+                              }}
+                            />
+                          </div>
+
+                          {step.progress.currentItem && (
+                            <p className="truncate text-[10.5px] text-[#94A3B8]">
+                              İşlenen: <span className="text-[#CBD5E1]">{step.progress.currentItem}</span>
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
