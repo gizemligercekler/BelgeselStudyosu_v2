@@ -559,6 +559,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setPlanError(null);
     setPlanRetryNotice(null);
     setScenePlan([]);
+    setSyncAuditReport(null);
+    setSyncAuditError(null);
+    setSyncAuditSnapNotice(null);
     setActiveRightTab('plan');
     logAction('SahnePlanı', `Sahne planı üretimi başlatıldı (${segments.length} transkript segmenti)`, {
       provider: settings.llmProvider,
@@ -603,6 +606,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           `${scenes.length} sahne üretildi (${modelUsed}).`
         );
       }
+      // Automatically run 0-AI Sync & Drift Audit right after scene plan completes
+      void handleRunSyncAudit('offline', scenes);
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
         setPlanError('Sahne planı oluşturma işlemi iptal edildi.');
@@ -1604,22 +1609,22 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             {problematicSceneRanges.length > 1 && (
               <button
                 type="button"
                 disabled={isRegeneratingRanges || isAuditingSync || isGeneratingPlan}
                 onClick={() => void handleRegenerateProblematicSceneRanges()}
                 title={`Sağlam sahnelere ve Bölüm Başlıklarına dokunmadan tüm sorunlu aralıkları (${rangeSummaryLabel}) sırayla yenile`}
-                className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex max-w-full items-start gap-1.5 whitespace-normal break-words text-left rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isRegeneratingRanges ? (
                   <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-rose-200" />
-                    <span>{regenRangesProgress || 'Yeniden planlanıyor...'}</span>
+                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-rose-200" />
+                    <span className="break-words">{regenRangesProgress || 'Yeniden planlanıyor...'}</span>
                   </>
                 ) : (
-                  <span>🔧 Tüm Sorunlu Aralıkları Yenile ({rangeSummaryLabel})</span>
+                  <span className="break-words">🔧 Tüm Sorunlu Aralıkları Yenile ({rangeSummaryLabel})</span>
                 )}
               </button>
             )}
@@ -1667,7 +1672,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     disabled={isRegeneratingRanges || isAuditingSync || isGeneratingPlan}
                     onClick={() => void handleRegenerateSingleRange(range)}
                     title={`${reasonTag} — Sadece ${ordLabel} (${timeLabel}) aralığını AI ile yeniden üret`}
-                    className="flex items-center gap-1.5 rounded-md border border-rose-400/55 bg-rose-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/35 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="flex max-w-full flex-wrap items-center gap-1.5 whitespace-normal break-words text-left rounded-md border border-rose-400/55 bg-rose-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/35 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {isRegeneratingRanges ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-rose-200" />

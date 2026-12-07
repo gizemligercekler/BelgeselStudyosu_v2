@@ -69,8 +69,8 @@ const DEEPGRAM_MODEL_OPTIONS: Array<{ id: DeepgramModel; label: string; note: st
 
 const ALIGNMENT_MODEL_OPTIONS = [
   { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Önerilen · Free Tier)' },
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Yedek)' },
-  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite (Hızlı)' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Yalnızca Manuel Seçim)' },
+  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite (Yalnızca Manuel Seçim)' },
 ];
 
 const MEDIA_RATIO_FIELDS: Array<{
@@ -654,13 +654,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       { id: 'custom_openai', label: 'Colab / Özel Sunucu', sub: 'Sadece özel GPU' },
                       {
                         id: 'custom_with_gemini_fallback',
-                        label: 'Önce Colab → Gemini',
-                        sub: 'Colab kapalıysa Gemini yedek',
+                        label: 'Önce Colab → Hydrogen',
+                        sub: 'Colab kapalıysa Hydrogen yedek (sormadan Flash yok)',
                       },
                       {
                         id: 'gemini_with_custom_fallback',
                         label: 'Önce Hydrogen → 503/Hata Olursa Direkt Colab',
-                        sub: '2 anahtarda 503/429 olursa flash-lite yerine direkt Colab',
+                        sub: 'Hydrogen ↔ Colab arası geçiş (onaysız Flash kesinlikle kapalı)',
                       },
                     ] as const
                   ).map((opt) => (

@@ -2145,15 +2145,28 @@ function resolveGeminiKey(req?: Request): string {
 
 const GEMINI_MODEL_NAME_RE = /^gemini-[a-z0-9.-]+$/i;
 
-export function buildGeminiModelFailoverChain(requestedModel?: string): string[] {
+export function isFlashModelName(model?: string): boolean {
+  return /flash/i.test(String(model || '').trim());
+}
+
+export function buildGeminiModelFailoverChain(
+  requestedModel?: string,
+  options?: { allowFlashFallback?: boolean }
+): string[] {
+  const allowFlashFallback = options?.allowFlashFallback === true;
   const primary = typeof requestedModel === 'string' ? requestedModel.trim() : '';
   const chain: string[] = [];
   const pushModel = (m: string) => {
-    if (m && GEMINI_MODEL_NAME_RE.test(m) && !chain.includes(m)) chain.push(m);
+    if (!m || !GEMINI_MODEL_NAME_RE.test(m) || chain.includes(m)) return;
+    if (!allowFlashFallback && isFlashModelName(m)) return;
+    chain.push(m);
   };
   if (primary && GEMINI_MODEL_NAME_RE.test(primary)) pushModel(primary);
   for (const m of GEMINI_MODEL_FAILOVER_CHAIN) {
     pushModel(m);
+  }
+  if (chain.length === 0) {
+    chain.push('gemini-4-hydrogen');
   }
   return chain;
 }
@@ -2537,6 +2550,70 @@ function extractInnerMessage(raw: string): { message: string; code?: number; sta
   return { message: raw };
 }
 
+export function isContextLengthErrorText(text: string): boolean {
+  const s = String(text || '');
+  return /context\s*length|too\s*long|prompt\s*is\s*longer|exceeds?\s*(the\s*)?(max(imum)?\s*)?context|context\s*window|token\s*limit/i.test(
+    s
+  );
+}
+
+export class ContextLengthExceededError extends Error {
+  readonly code = 'CONTEXT_LENGTH_EXCEEDED';
+  readonly status = 400;
+  readonly retryable = false;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'ContextLengthExceededError';
+  }
+}
+
+export function isContextLengthExceededError(err: unknown): err is ContextLengthExceededError {
+  if (!err) return false;
+  if (err instanceof ContextLengthExceededError) return true;
+  const anyErr = err as { code?: string; message?: string };
+  if (anyErr.code === 'CONTEXT_LENGTH_EXCEEDED') return true;
+  return typeof anyErr.message === 'string' && isContextLengthErrorText(anyErr.message);
+}
+
+export class FlashApprovalRequiredError extends Error {
+  readonly code = 'FLASH_APPROVAL_REQUIRED';
+  readonly status = 503;
+  readonly retryable = false;
+  readonly details?: string;
+
+  constructor(message?: string, details?: string) {
+    super(
+      message ||
+        'Hem Gemini Hydrogen hem Colab şu an meşgul/ulaşılamıyor. Sistem sizin izniniz olmadan Flash modeline geçmedi.'
+    );
+    this.name = 'FlashApprovalRequiredError';
+    this.details = details;
+  }
+}
+
+export function isFlashApprovalRequiredError(err: unknown): err is FlashApprovalRequiredError {
+  if (!err) return false;
+  if (err instanceof FlashApprovalRequiredError) return true;
+  return (err as { code?: string })?.code === 'FLASH_APPROVAL_REQUIRED';
+}
+
+export class AutopilotCancelledError extends Error {
+  readonly code = 'AUTOPILOT_CANCELLED';
+
+  constructor(message = 'Otopilot kullanıcı tarafından iptal edildi.') {
+    super(message);
+    this.name = 'AutopilotCancelledError';
+  }
+}
+
+export function isAutopilotCancelledError(err: unknown): err is AutopilotCancelledError {
+  if (!err) return false;
+  if (err instanceof AutopilotCancelledError) return true;
+  const anyErr = err as { code?: string; name?: string };
+  return anyErr.code === 'AUTOPILOT_CANCELLED';
+}
+
 function parseErrorStatus(err: unknown): {
   httpStatus: number;
   upstreamStatus: number;
@@ -2544,6 +2621,24 @@ function parseErrorStatus(err: unknown): {
   code?: string;
   retryable: boolean;
 } {
+  if (isFlashApprovalRequiredError(err)) {
+    return {
+      httpStatus: 503,
+      upstreamStatus: 503,
+      message: err.message,
+      code: 'FLASH_APPROVAL_REQUIRED',
+      retryable: false,
+    };
+  }
+  if (isContextLengthExceededError(err)) {
+    return {
+      httpStatus: 400,
+      upstreamStatus: 400,
+      message: err.message,
+      code: 'CONTEXT_LENGTH_EXCEEDED',
+      retryable: false,
+    };
+  }
   const anyErr = err as {
     status?: number;
     statusCode?: number;
@@ -2637,6 +2732,7 @@ export interface ResolvedLlmRequestConfig {
   customBaseUrl: string;
   customModel: string;
   customApiKey: string;
+  allowFlashFallback?: boolean;
 }
 
 const CUSTOM_LLM_TIMEOUT_MS = 300_000; // 5 minutes for long-context open-source GPU models
@@ -2715,11 +2811,23 @@ export function resolveLlmConfigFromRequest(req?: Request): ResolvedLlmRequestCo
       ''
   ).trim();
 
+  const rawAllowFlash =
+    req?.header('x-allow-flash-fallback') ??
+    (req?.body && typeof req.body === 'object'
+      ? (req.body as Record<string, unknown>).allowFlashFallback
+      : undefined);
+  const allowFlashFallback =
+    rawAllowFlash === true ||
+    String(rawAllowFlash || '')
+      .trim()
+      .toLowerCase() === 'true';
+
   return {
     provider,
     customBaseUrl,
     customModel,
     customApiKey,
+    allowFlashFallback,
   };
 }
 
@@ -3466,10 +3574,68 @@ function flattenSystemInstructionToText(
   );
 }
 
+function composeTimeoutAndCancelSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`İstek zaman aşımına uğradı (${Math.round(timeoutMs / 1000)}sn).`));
+  }, Math.max(1000, timeoutMs));
+
+  const onExternalAbort = () => {
+    controller.abort(
+      externalSignal?.reason instanceof Error
+        ? externalSignal.reason
+        : new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.')
+    );
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+async function sleepMsWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    await sleepMs(ms);
+    return;
+  }
+  if (signal.aborted) {
+    throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function readStreamedChatResponse(
   res: globalThis.Response,
   protocol: 'ollama_ndjson' | 'openai_sse',
-  cleanModel: string
+  cleanModel: string,
+  signal?: AbortSignal
 ): Promise<string> {
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   const isHtml = ct.includes('text/html');
@@ -3571,8 +3737,23 @@ async function readStreamedChatResponse(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
 
+  const onStreamAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    }
+    signal.addEventListener('abort', onStreamAbort, { once: true });
+  }
+
   try {
     while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+      }
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -3588,7 +3769,15 @@ async function readStreamedChatResponse(
     if (buffer.trim()) {
       processLine(buffer);
     }
+  } catch (streamErr) {
+    if (signal?.aborted || isAutopilotCancelledError(streamErr)) {
+      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    }
+    throw streamErr;
   } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onStreamAbort);
+    }
     try {
       reader.releaseLock();
     } catch {
@@ -3622,6 +3811,7 @@ export async function callOpenAiCompatibleChat(params: {
   maxTokens?: number;
   timeoutMs?: number;
   label?: string;
+  signal?: AbortSignal;
 }): Promise<{ text: string; rawText: string; modelUsed: string }> {
   const {
     baseUrl,
@@ -3636,7 +3826,12 @@ export async function callOpenAiCompatibleChat(params: {
     maxTokens = CUSTOM_LLM_MAX_TOKENS,
     timeoutMs = CUSTOM_LLM_TIMEOUT_MS,
     label = 'custom-llm',
+    signal,
   } = params;
+
+  if (signal?.aborted) {
+    throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+  }
 
   const normalizedRoot = normalizeOpenAiBaseUrl(baseUrl);
   if (!normalizedRoot) {
@@ -3710,6 +3905,9 @@ export async function callOpenAiCompatibleChat(params: {
   // Stage 1: Try Ollama native `/api/chat` NDJSON stream with `think: false` (fastest & avoids Cloudflare 524)
   const ollamaChatUrl = `${normalizedRoot}/api/chat`;
   const sendOllamaChat = async (includeThinkFalse: boolean): Promise<globalThis.Response> => {
+    if (signal?.aborted) {
+      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    }
     const payload: Record<string, unknown> = {
       model: cleanModel,
       messages: ollamaMessages,
@@ -3722,20 +3920,30 @@ export async function callOpenAiCompatibleChat(params: {
     if (includeThinkFalse) {
       payload.think = false;
     }
-    return fetch(ollamaChatUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const composed = composeTimeoutAndCancelSignal(timeoutMs, signal);
+    try {
+      return await fetch(ollamaChatUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: composed.signal,
+      });
+    } finally {
+      composed.cleanup();
+    }
   };
 
   let fallbackToOpenAi = false;
   try {
     let ollamaRes = await sendOllamaChat(true);
     if (ollamaRes.status === 400 || ollamaRes.status === 422) {
+      const detail400 = await extractHttpErrorDetail(ollamaRes);
+      if (isContextLengthErrorText(detail400)) {
+        throw new ContextLengthExceededError(
+          `Colab / Ollama bağlam sınırı aşıldı (CONTEXT_LENGTH_EXCEEDED · HTTP ${ollamaRes.status} · ${cleanModel}): ${detail400}`
+        );
+      }
       // Older Ollama versions might reject `think: false`; retry `/api/chat` once without `think`
-      await ollamaRes.text().catch(() => '');
       console.warn(
         `[${label}] Ollama /api/chat think=false için HTTP ${ollamaRes.status} döndürdü; think alanı olmadan akış deneniyor...`
       );
@@ -3753,6 +3961,11 @@ export async function callOpenAiCompatibleChat(params: {
         fallbackToOpenAi = true;
       } else {
         const detail = await extractHttpErrorDetail(ollamaRes);
+        if (isContextLengthErrorText(detail)) {
+          throw new ContextLengthExceededError(
+            `Colab / Ollama bağlam sınırı aşıldı (CONTEXT_LENGTH_EXCEEDED · HTTP ${ollamaRes.status} · ${cleanModel}): ${detail}`
+          );
+        }
         const err = new Error(
           `Colab / Ollama hatası (HTTP ${ollamaRes.status} · ${cleanModel}): ${detail}`
         ) as Error & { status?: number };
@@ -3760,10 +3973,16 @@ export async function callOpenAiCompatibleChat(params: {
         throw err;
       }
     } else {
-      rawContent = await readStreamedChatResponse(ollamaRes, 'ollama_ndjson', cleanModel);
+      rawContent = await readStreamedChatResponse(ollamaRes, 'ollama_ndjson', cleanModel, signal);
       usedOllamaNative = true;
     }
   } catch (ollamaErr) {
+    if (isAutopilotCancelledError(ollamaErr) || signal?.aborted) {
+      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    }
+    if (isContextLengthExceededError(ollamaErr)) {
+      throw ollamaErr;
+    }
     if (
       ollamaErr instanceof Error &&
       /^Colab \/ Ollama hatası|^Ollama akış hatası/.test(ollamaErr.message)
@@ -3780,6 +3999,9 @@ export async function callOpenAiCompatibleChat(params: {
     const tryJsonObjectFormat = expectJson && !expectJsonArray;
 
     const sendOpenAiStream = async (includeExtras: boolean): Promise<globalThis.Response> => {
+      if (signal?.aborted) {
+        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+      }
       const bodyPayload: Record<string, unknown> = {
         model: cleanModel,
         messages: openAiMessages,
@@ -3794,31 +4016,52 @@ export async function callOpenAiCompatibleChat(params: {
           bodyPayload.response_format = { type: 'json_object' };
         }
       }
-      return fetch(chatUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const composed = composeTimeoutAndCancelSignal(timeoutMs, signal);
+      try {
+        return await fetch(chatUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyPayload),
+          signal: composed.signal,
+        });
+      } finally {
+        composed.cleanup();
+      }
     };
 
     let res: globalThis.Response;
     try {
       res = await sendOpenAiStream(true);
       if (res.status === 400 || res.status === 422) {
-        await res.text().catch(() => '');
+        const detail400 = await extractHttpErrorDetail(res);
+        if (isContextLengthErrorText(detail400)) {
+          throw new ContextLengthExceededError(
+            `Colab / Özel LLM bağlam sınırı aşıldı (CONTEXT_LENGTH_EXCEEDED · HTTP ${res.status} · ${cleanModel}): ${detail400}`
+          );
+        }
         console.warn(
           `[${label}] Özel LLM /v1/chat/completions ekstra alanlar için HTTP ${res.status} döndürdü; saf OpenAI stream=true ile tekrar deneniyor...`
         );
         res = await sendOpenAiStream(false);
       }
     } catch (netErr) {
+      if (isAutopilotCancelledError(netErr) || signal?.aborted) {
+        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+      }
+      if (isContextLengthExceededError(netErr)) {
+        throw netErr;
+      }
       const msg = netErr instanceof Error ? netErr.message : String(netErr);
       throw new Error(`Colab / Özel LLM sunucusuna ulaşılamadı (${normalizedRoot}): ${msg}`);
     }
 
     if (!res.ok) {
       const detail = await extractHttpErrorDetail(res);
+      if (isContextLengthErrorText(detail)) {
+        throw new ContextLengthExceededError(
+          `Colab / Özel LLM bağlam sınırı aşıldı (CONTEXT_LENGTH_EXCEEDED · HTTP ${res.status} · ${cleanModel}): ${detail}`
+        );
+      }
       const err = new Error(
         `Colab / Özel LLM hatası (HTTP ${res.status} · ${cleanModel}): ${detail}`
       ) as Error & { status?: number };
@@ -3826,7 +4069,7 @@ export async function callOpenAiCompatibleChat(params: {
       throw err;
     }
 
-    rawContent = await readStreamedChatResponse(res, 'openai_sse', cleanModel);
+    rawContent = await readStreamedChatResponse(res, 'openai_sse', cleanModel, signal);
   }
 
   if (!rawContent) {
@@ -3853,6 +4096,18 @@ interface GeminiFailoverCallParams {
   retryWaitRangeMs?: [number, number];
   prioritizeFirstKey?: boolean;
   llmConfig?: ResolvedLlmRequestConfig;
+  allowFlashFallback?: boolean;
+  signal?: AbortSignal;
+  propagateContextLengthError?: boolean;
+  _testHooks?: {
+    generateGeminiContent?: (args: {
+      apiKey: string;
+      model: string;
+      contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+      config?: Parameters<GoogleGenAI['models']['generateContent']>[0]['config'];
+    }) => Promise<Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>>;
+    callCustomChat?: typeof callOpenAiCompatibleChat;
+  };
 }
 
 const GEMINI_KEY_COOLDOWN_MS = 60_000; // 60s temporary cooldown when a key hits 429
@@ -3956,7 +4211,35 @@ export async function generateContentWithKeyAndModelFailover(
     retryWaitRangeMs = [2500, 5000],
     prioritizeFirstKey = false,
     llmConfig,
+    signal,
+    propagateContextLengthError = false,
+    _testHooks,
   } = params;
+
+  // Strict guardrail: NEVER silently fall back to Flash models unless explicitly approved!
+  const allowFlashFallback = params.allowFlashFallback === true || llmConfig?.allowFlashFallback === true;
+
+  if (signal?.aborted) {
+    throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+  }
+
+  const throwFlashApprovalRequired = (detailReason?: string): never => {
+    const logLine =
+      '[UYARI] Hydrogen ve Colab şu an meşgul; kullanıcı onayı olmadan Flash kullanılmadı.';
+    console.warn(logLine);
+    studioLogger.warn(
+      label,
+      'Hydrogen ve Colab şu an meşgul; kullanıcı onayı olmadan Flash kullanılmadı.',
+      {
+        ...(detailReason ? { detail: detailReason.slice(0, 180) } : {}),
+        provider: llmConfig?.provider || 'gemini',
+      }
+    );
+    throw new FlashApprovalRequiredError(
+      'Hem Gemini Hydrogen hem Colab şu an meşgul/ulaşılamıyor. Sistem sizin izniniz olmadan Flash modeline geçmedi.',
+      detailReason
+    );
+  };
 
   const extractInlineImagesFromContents = (rawContents: unknown): string[] => {
     const out: string[] = [];
@@ -3988,8 +4271,12 @@ export async function generateContentWithKeyAndModelFailover(
   const callStartMs = Date.now();
   let fallbackFrom: string | undefined;
   let fallbackReason: string | undefined;
+  let customFailedDetail = '';
 
   const tryInvokeCustomOpenAi = async () => {
+    if (signal?.aborted) {
+      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    }
     const customStartMs = Date.now();
     const expectJson = config?.responseMimeType === 'application/json';
     const schemaType = (config?.responseSchema as { type?: unknown } | undefined)?.type;
@@ -3998,7 +4285,8 @@ export async function generateContentWithKeyAndModelFailover(
     const userText = flattenGeminiContentsToText(contents);
     const imagesBase64 = extractInlineImagesFromContents(contents);
 
-    const customRes = await callOpenAiCompatibleChat({
+    const customChatFn = _testHooks?.callCustomChat ?? callOpenAiCompatibleChat;
+    const customRes = await customChatFn({
       baseUrl: llmConfig!.customBaseUrl,
       model: llmConfig!.customModel,
       apiKey: llmConfig!.customApiKey,
@@ -4011,6 +4299,7 @@ export async function generateContentWithKeyAndModelFailover(
       maxTokens: CUSTOM_LLM_MAX_TOKENS,
       timeoutMs: CUSTOM_LLM_TIMEOUT_MS,
       label,
+      signal,
     });
     studioLogger.llm(label, fallbackFrom ? 'Yedek Colab/Özel LLM yanıt verdi' : 'Colab/Özel LLM yanıt verdi', {
       durationMs: Date.now() - customStartMs,
@@ -4031,7 +4320,7 @@ export async function generateContentWithKeyAndModelFailover(
     };
   };
 
-  // Central LLM Router: support Colab / Ollama / vLLM (OpenAI-compatible) directly or with Gemini fallback
+  // Central LLM Router: support Colab / Ollama / vLLM (OpenAI-compatible) directly or with Gemini Hydrogen fallback
   if (
     llmConfig &&
     (llmConfig.provider === 'custom_openai' ||
@@ -4048,6 +4337,12 @@ export async function generateContentWithKeyAndModelFailover(
       try {
         return await tryInvokeCustomOpenAi();
       } catch (customErr) {
+        if (isAutopilotCancelledError(customErr) || signal?.aborted) {
+          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+        }
+        if (propagateContextLengthError && isContextLengthExceededError(customErr)) {
+          throw customErr;
+        }
         if (llmConfig.provider === 'custom_openai') {
           studioLogger.error(label, `Colab/Özel LLM hatası: ${customErr instanceof Error ? customErr.message : String(customErr)}`, customErr, {
             provider: 'custom_openai',
@@ -4057,8 +4352,9 @@ export async function generateContentWithKeyAndModelFailover(
           throw customErr;
         }
         const customErrMsg = customErr instanceof Error ? customErr.message : String(customErr);
+        customFailedDetail = customErrMsg;
         const fallbackGeminiModel =
-          buildGeminiModelFailoverChain(requestedModel)[0] || 'gemini-4-hydrogen';
+          buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback })[0] || 'gemini-4-hydrogen';
         fallbackFrom = `custom/${llmConfig.customModel}`;
         fallbackReason = customErrMsg.slice(0, 120);
         studioLogger.llm(
@@ -4086,21 +4382,35 @@ export async function generateContentWithKeyAndModelFailover(
 
   if (!Array.isArray(keyPool) || keyPool.length === 0) {
     if (useGeminiThenCustomFallback) {
-      return await tryInvokeCustomOpenAi();
+      try {
+        return await tryInvokeCustomOpenAi();
+      } catch (colabErr) {
+        if (isAutopilotCancelledError(colabErr) || signal?.aborted) {
+          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+        }
+        if (propagateContextLengthError && isContextLengthExceededError(colabErr)) {
+          throw colabErr;
+        }
+        throw colabErr;
+      }
     }
     throw new Error(
       'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin, GEMINI_API_KEY tanımlayın, media-library/api_keys.txt dosyasına aktif anahtar ekleyin veya Colab / Özel Sunucu seçin.'
     );
   }
 
-  const modelChain = buildGeminiModelFailoverChain(requestedModel);
+  const modelChain = buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback });
   const invalidKeyIndices = new Set<number>();
   const minWaitMs = Math.max(200, retryWaitRangeMs[0]);
   const maxWaitMs = Math.max(minWaitMs, retryWaitRangeMs[1]);
   let attempts = 0;
   let lastErr: unknown = new Error('Gemini API isteği başarısız oldu.');
+  let hadRetryableOrBusyFailure = false;
 
   for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+    if (signal?.aborted) {
+      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    }
     const currentModel = modelChain[mIdx];
     const orderedKeys = buildRoundRobinKeyOrder(keyPool, prioritizeFirstKey);
     // Prefer only ready keys when at least one ready key exists; otherwise try up to 2 cooling keys
@@ -4119,6 +4429,9 @@ export async function generateContentWithKeyAndModelFailover(
     let primaryRetryableFailures = 0;
 
     for (let kStep = 0; kStep < keysToTry.length; kStep++) {
+      if (signal?.aborted) {
+        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+      }
       const entry = keysToTry[kStep];
       const keyIdx = entry.origIdx;
       const apiKey = entry.apiKey;
@@ -4127,12 +4440,29 @@ export async function generateContentWithKeyAndModelFailover(
       attempts += 1;
 
       try {
-        const ai = createGenAIClient(apiKey);
-        const response = await ai.models.generateContent({
-          model: currentModel,
-          contents,
-          ...(config ? { config } : {}),
-        });
+        const callGemini = async () => {
+          if (_testHooks?.generateGeminiContent) {
+            return await _testHooks.generateGeminiContent({
+              apiKey,
+              model: currentModel,
+              contents,
+              ...(config ? { config } : {}),
+            });
+          }
+          const ai = createGenAIClient(apiKey);
+          const effectiveConfig = signal
+            ? ({ ...(config || {}), abortSignal: signal } as typeof config)
+            : config;
+          return await ai.models.generateContent({
+            model: currentModel,
+            contents,
+            ...(effectiveConfig ? { config: effectiveConfig } : {}),
+          });
+        };
+        const response = await callGemini();
+        if (signal?.aborted) {
+          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+        }
         // Advance round-robin cursor so subsequent calls spread load across all active keys
         geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
         const usedFallback = Boolean(fallbackFrom) || mIdx > 0;
@@ -4157,6 +4487,9 @@ export async function generateContentWithKeyAndModelFailover(
           attempts,
         };
       } catch (err) {
+        if (isAutopilotCancelledError(err) || signal?.aborted) {
+          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+        }
         lastErr = err;
         const parsed = parseErrorStatus(err);
         const rawErrMsg = err instanceof Error ? err.message : String(err || '');
@@ -4176,6 +4509,7 @@ export async function generateContentWithKeyAndModelFailover(
         }
 
         if (parsed.upstreamStatus === 404) {
+          hadRetryableOrBusyFailure = true;
           fallbackFrom = fallbackFrom || currentModel;
           fallbackReason = '404 model bulunamadı';
           studioLogger.warn(
@@ -4201,6 +4535,8 @@ export async function generateContentWithKeyAndModelFailover(
         if (!isRateLimit429 && !isTransientBusy && !(useGeminiThenCustomFallback && isNetworkError)) {
           throw err;
         }
+
+        hadRetryableOrBusyFailure = true;
 
         if (isRateLimit429) {
           markGeminiKeyCooldown(apiKey, GEMINI_KEY_COOLDOWN_MS);
@@ -4237,7 +4573,7 @@ export async function generateContentWithKeyAndModelFailover(
             { provider: 'gemini', model: currentModel }
           );
           if (!isRateLimit429) {
-            await sleepMs(Math.min(1200, minWaitMs));
+            await sleepMsWithSignal(Math.min(1200, minWaitMs), signal);
           }
           continue;
         }
@@ -4270,7 +4606,7 @@ export async function generateContentWithKeyAndModelFailover(
                 },
               }
             );
-            await sleepMs(1000);
+            await sleepMsWithSignal(1000, signal);
           }
           continue;
         }
@@ -4287,7 +4623,7 @@ export async function generateContentWithKeyAndModelFailover(
             `${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} yoğun (${parsed.upstreamStatus} ${parsed.code || ''}) → ${(pacedWaitMs / 1000).toFixed(1)}sn sonra sonraki anahtar`,
             { provider: 'gemini', model: currentModel }
           );
-          await sleepMs(pacedWaitMs);
+          await sleepMsWithSignal(pacedWaitMs, signal);
           continue;
         }
 
@@ -4307,13 +4643,13 @@ export async function generateContentWithKeyAndModelFailover(
               },
             }
           );
-          await sleepMs(minWaitMs);
+          await sleepMsWithSignal(minWaitMs, signal);
         }
       }
     }
 
     // After primary Hydrogen fails in `gemini_with_custom_fallback` mode, jump DIRECTLY to Colab!
-    // Only if Colab is also unreachable/offline do we fall through to mIdx=1 (gemini-3.1-flash-lite) as last safety net.
+    // NEVER silently fall through to Flash models unless allowFlashFallback === true!
     if (useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried) {
       customFallbackAlreadyTried = true;
       try {
@@ -4323,12 +4659,23 @@ export async function generateContentWithKeyAndModelFailover(
           attempts: attempts + 1,
         };
       } catch (colabErr) {
+        if (isAutopilotCancelledError(colabErr) || signal?.aborted) {
+          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+        }
+        if (propagateContextLengthError && isContextLengthExceededError(colabErr)) {
+          throw colabErr;
+        }
+        const colabMsg = colabErr instanceof Error ? colabErr.message : String(colabErr || 'Colab erişilemedi');
+        customFailedDetail = colabMsg;
+        if (!allowFlashFallback) {
+          throwFlashApprovalRequired(colabMsg);
+        }
         const nextFallbackModel = modelChain[1] || 'gemini-3.1-flash-lite';
         fallbackFrom = `custom/${llmConfig!.customModel}`;
-        fallbackReason = colabErr instanceof Error ? colabErr.message.slice(0, 100) : 'Colab erişilemedi';
+        fallbackReason = colabMsg.slice(0, 100);
         studioLogger.llm(
           label,
-          `Colab (${llmConfig!.customModel}) erişilemedi → yedek Gemini (${nextFallbackModel}) deneniyor`,
+          `Colab (${llmConfig!.customModel}) erişilemedi → kullanıcı onaylı yedek Gemini (${nextFallbackModel}) deneniyor`,
           {
             context: {
               provider: 'gemini',
@@ -4344,6 +4691,16 @@ export async function generateContentWithKeyAndModelFailover(
     if (invalidKeyIndices.size >= keyPool.length) {
       break;
     }
+  }
+
+  if (!allowFlashFallback && (hadRetryableOrBusyFailure || Boolean(customFailedDetail))) {
+    const detail = [
+      customFailedDetail ? `Colab: ${customFailedDetail.slice(0, 100)}` : '',
+      lastErr instanceof Error ? `Hydrogen: ${lastErr.message.slice(0, 100)}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    throwFlashApprovalRequired(detail);
   }
 
   throw lastErr;
@@ -4376,6 +4733,79 @@ interface AutopilotProgressInternalMeta {
 
 export const autopilotProgressMap = new Map<string, AutopilotProgressState>();
 const autopilotProgressMetaMap = new Map<string, AutopilotProgressInternalMeta>();
+
+// ---------------------------------------------------------------------------
+// ⏹️ Anında Otopilot Backend İptal Kaydı (Slug bazlı cancel set + AbortController haritası)
+// ---------------------------------------------------------------------------
+export const autopilotCancelSet = new Set<string>();
+const autopilotAbortControllers = new Map<string, Set<AbortController>>();
+
+export function isAutopilotCancelled(slug?: string): boolean {
+  const clean = String(slug || '').trim();
+  return Boolean(clean && autopilotCancelSet.has(clean));
+}
+
+export function clearAutopilotCancel(slug?: string): void {
+  const clean = String(slug || '').trim();
+  if (!clean) return;
+  autopilotCancelSet.delete(clean);
+}
+
+export function registerAutopilotAbortController(slug: string): AbortController {
+  const clean = String(slug || '').trim();
+  const ctrl = new AbortController();
+  if (clean) {
+    if (autopilotCancelSet.has(clean)) {
+      ctrl.abort(new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.'));
+    } else {
+      let set = autopilotAbortControllers.get(clean);
+      if (!set) {
+        set = new Set<AbortController>();
+        autopilotAbortControllers.set(clean, set);
+      }
+      set.add(ctrl);
+    }
+  }
+  return ctrl;
+}
+
+export function unregisterAutopilotAbortController(slug: string, ctrl: AbortController): void {
+  const clean = String(slug || '').trim();
+  if (!clean) return;
+  const set = autopilotAbortControllers.get(clean);
+  if (set) {
+    set.delete(ctrl);
+    if (set.size === 0) autopilotAbortControllers.delete(clean);
+  }
+}
+
+export function cancelAutopilotForSlug(slug: string): { abortedCount: number } {
+  const clean = String(slug || '').trim();
+  if (!clean) return { abortedCount: 0 };
+  autopilotCancelSet.add(clean);
+  let abortedCount = 0;
+  const set = autopilotAbortControllers.get(clean);
+  if (set) {
+    for (const ctrl of Array.from(set)) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.'));
+        abortedCount += 1;
+      }
+    }
+    autopilotAbortControllers.delete(clean);
+  }
+  const currentProgress = autopilotProgressMap.get(clean);
+  if (currentProgress && currentProgress.active) {
+    autopilotProgressMap.set(clean, {
+      ...currentProgress,
+      active: false,
+      phase: 'İptal edildi',
+      updatedAt: Date.now(),
+      etaSeconds: 0,
+    });
+  }
+  return { abortedCount };
+}
 
 export function computeProgressEtaSeconds(params: {
   completed: number;
@@ -4715,6 +5145,8 @@ export function createDefaultCuratorLlmInvoker(params: {
   llmConfig: ResolvedLlmRequestConfig;
   prioritizeFirstKey?: boolean;
   allowVisionGeminiFallback?: boolean;
+  allowFlashFallback?: boolean;
+  signal?: AbortSignal;
 }): CuratorLlmInvoker {
   const {
     keyPool,
@@ -4722,9 +5154,14 @@ export function createDefaultCuratorLlmInvoker(params: {
     llmConfig,
     prioritizeFirstKey = false,
     allowVisionGeminiFallback = true,
+    allowFlashFallback = llmConfig.allowFlashFallback === true,
+    signal,
   } = params;
 
   return async ({ contents, systemInstruction, responseSchema, label }) => {
+    if (signal?.aborted) {
+      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    }
     try {
       const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
         keyPool,
@@ -4733,6 +5170,9 @@ export function createDefaultCuratorLlmInvoker(params: {
         label,
         prioritizeFirstKey,
         llmConfig,
+        allowFlashFallback,
+        signal,
+        propagateContextLengthError: true,
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -4741,6 +5181,14 @@ export function createDefaultCuratorLlmInvoker(params: {
       });
       return { text: response.text ?? '', modelUsed };
     } catch (err) {
+      if (
+        isAutopilotCancelledError(err) ||
+        isFlashApprovalRequiredError(err) ||
+        isContextLengthExceededError(err) ||
+        signal?.aborted
+      ) {
+        throw err;
+      }
       if (allowVisionGeminiFallback && llmConfig.provider === 'custom_openai' && keyPool.length > 0) {
         console.log(
           `[AI-Curator] Colab (${llmConfig.customModel}) çağrısı başarısız → Gemini (${requestedModel}) yedeği deneniyor...`
@@ -4751,7 +5199,10 @@ export function createDefaultCuratorLlmInvoker(params: {
           contents: contents as never,
           label: `${label}:gemini-fallback`,
           prioritizeFirstKey,
-          llmConfig: { ...llmConfig, provider: 'gemini' },
+          llmConfig: { ...llmConfig, provider: 'gemini', allowFlashFallback },
+          allowFlashFallback,
+          signal,
+          propagateContextLengthError: true,
           config: {
             systemInstruction,
             responseMimeType: 'application/json',
@@ -4765,10 +5216,17 @@ export function createDefaultCuratorLlmInvoker(params: {
   };
 }
 
+function truncateCompactText(raw: string, maxChars: number): string {
+  const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
 /**
- * Evaluates scenes in batches of 4–6 (default 5) against the closest 12–15 KEEP archive items per scene.
- * Accepts ONLY >= 8/10 matches (with strict metaphor/era/profession/clarity 0-point rejection rules),
- * enforces project-wide archive uniqueness, and flags failed batches for safe fallback to the strict 2+ term keyword matcher.
+ * Evaluates scenes in compact batches (default 3 scenes × top 10 KEEP archive candidates)
+ * so total prompt comfortably stays <= 3,500–4,500 tokens on 8K/16K/32K Colab models.
+ * Auto-halves any batch that hits CONTEXT_LENGTH_EXCEEDED before falling back, respects
+ * instant cancellation, and propagates FLASH_APPROVAL_REQUIRED without swallowing it.
  */
 export async function curateLocalArchiveInBatches(params: {
   scenes: ArchiveCuratorSceneInput[];
@@ -4780,6 +5238,8 @@ export async function curateLocalArchiveInBatches(params: {
   batchSize?: number;
   shortlistLimit?: number;
   minScore?: number;
+  isCancelled?: () => boolean;
+  signal?: AbortSignal;
   onBatchProgress?: (info: {
     batchIndex: number;
     totalBatches: number;
@@ -4791,6 +5251,7 @@ export async function curateLocalArchiveInBatches(params: {
   decisions: Map<string, ArchiveCuratorDecision>;
   modelUsed: string;
   warnings: string[];
+  cancelled: boolean;
 }> {
   const {
     scenes,
@@ -4799,24 +5260,29 @@ export async function curateLocalArchiveInBatches(params: {
     llmInvoker,
     projectContext = '',
     curatorMode = 'primary',
-    batchSize = 5,
-    shortlistLimit = 14,
+    batchSize = 3,
+    shortlistLimit = 10,
     minScore = AI_MEDIA_CURATOR_MIN_SCORE,
+    isCancelled,
+    signal,
     onBatchProgress,
   } = params;
 
   const decisions = new Map<string, ArchiveCuratorDecision>();
   const warnings: string[] = [];
   let lastModelUsed = '';
+  let cancelled = false;
+
+  const checkCancelled = () => Boolean((isCancelled && isCancelled()) || signal?.aborted);
 
   if (scenes.length === 0 || archiveItems.length === 0) {
-    return { decisions, modelUsed: '', warnings };
+    return { decisions, modelUsed: '', warnings, cancelled: false };
   }
 
   const effectiveBatchSize = Math.max(1, Math.min(6, batchSize));
-  const effectiveShortlist = Math.max(12, Math.min(15, shortlistLimit));
+  const effectiveShortlist = Math.max(1, Math.min(10, shortlistLimit));
   const totalBatches = Math.ceil(scenes.length / effectiveBatchSize);
-  const cleanProjectContext = String(projectContext || '').trim();
+  const cleanProjectContext = truncateCompactText(projectContext, 160);
 
   const archiveSystemInstruction = buildArchiveCuratorSystemInstruction(minScore, curatorMode);
 
@@ -4836,7 +5302,233 @@ export async function curateLocalArchiveInBatches(params: {
     },
   };
 
+  type PreparedCuratorItem = {
+    scene: ArchiveCuratorSceneInput;
+    candidates: LocalLibraryRecord[];
+    candIdSet: Set<string>;
+  };
+
+  const buildCompactUserPrompt = (items: PreparedCuratorItem[]): string => {
+    const promptSections = items.map(({ scene, candidates }) => {
+      const candLines = candidates
+        .map((c, idx) => {
+          const tagsCompact = [...c.tagsTr.slice(0, 5), ...c.tagsEn.slice(0, 5)]
+            .map((t) => String(t || '').trim())
+            .filter(Boolean)
+            .join(', ');
+          const summaryBody = [
+            String(c.descriptionTr || '').trim(),
+            tagsCompact ? `etiket: ${tagsCompact}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          const compactSummary = truncateCompactText(summaryBody, 140);
+          const durLabel =
+            c.mediaKind === 'video' && typeof c.durationSec === 'number' && c.durationSec > 0
+              ? ` | süre="${c.durationSec.toFixed(1)}s"`
+              : '';
+          const titleShort = truncateCompactText(c.titleTr || c.cleanName || c.filename, 64);
+          return `  ${idx + 1}. id="${c.id}"${durLabel} | kat="${c.category}" | dönem="${c.era || '?'}" | ad="${titleShort}" | özet="${compactSummary}"`;
+        })
+        .join('\n');
+
+      const durSceneNote =
+        scene.mediaKind === 'video' && typeof scene.durationSec === 'number' && scene.durationSec > 0
+          ? `, süre=${scene.durationSec.toFixed(1)}s (tek klip >= ${(scene.durationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO).toFixed(1)}s)`
+          : '';
+      const queryLine =
+        scene.queries.length > 0
+          ? `\nTerimler: ${truncateCompactText(scene.queries.slice(0, 3).join(' | '), 100)}`
+          : '';
+      const narrationCompact = truncateCompactText(scene.matchedExcerpt || scene.title, 280);
+      return `=== SAHNE #${scene.orderNumber} (sceneId="${scene.sceneId}", tür="${scene.mediaType}"${durSceneNote}) ===
+Başlık: ${truncateCompactText(scene.title, 80)} | Dönem: ${truncateCompactText(scene.era || 'Belirsiz', 40)}
+Anlatım: ${narrationCompact}${queryLine}
+Adaylar (${candidates.length}):
+${candLines}`;
+    });
+
+    const projectContextHeader = cleanProjectContext
+      ? `PROJE BAĞLAMI: ${cleanProjectContext} (Edebî mecazları gerçek tarihsel konuya göre yorumla; fantastik/yanlış meslek adaylarına 0 puan ve "NONE" ver.)\n\n`
+      : '';
+
+    return `${projectContextHeader}Aşağıdaki ${items.length} sahne için en iyi arşivi seç (0–10 puan; ${minScore}/10 altıysa "NONE"):\n\n${promptSections.join('\n\n')}`;
+  };
+
+  const applyParsedRows = (items: PreparedCuratorItem[], rawText: string) => {
+    const parsedRows = parseJsonArrayFromLlmResponse<Record<string, unknown>>(rawText || '[]');
+    const bySceneId = new Map<string, Record<string, unknown>>();
+    const byOrder = new Map<number, Record<string, unknown>>();
+    for (const row of parsedRows) {
+      if (!row || typeof row !== 'object') continue;
+      const sid = String(row.sceneId || '').trim();
+      const ord = Number(row.orderNumber);
+      if (sid) bySceneId.set(sid, row);
+      if (Number.isFinite(ord)) byOrder.set(ord, row);
+    }
+
+    for (const item of items) {
+      const { scene, candIdSet } = item;
+      const row = bySceneId.get(scene.sceneId) || byOrder.get(scene.orderNumber);
+      if (!row) {
+        decisions.set(scene.sceneId, {
+          sceneId: scene.sceneId,
+          orderNumber: scene.orderNumber,
+          selectedId: null,
+          score: 0,
+          reason: 'AI Arşiv Küratörü bu sahne için eşleşme önermedi (NONE).',
+        });
+        continue;
+      }
+
+      const rawSelected = String(row.selectedId ?? '').trim();
+      const rawScore = Number(row.score);
+      const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(10, Math.round(rawScore))) : 0;
+      const reason = String(row.reason || '').trim();
+      const isNone = !rawSelected || rawSelected.toUpperCase() === 'NONE';
+
+      const rawApprovedList = Array.isArray(row.approvedIds)
+        ? row.approvedIds
+            .map((v) => String(v || '').trim())
+            .filter((id) => id && id.toUpperCase() !== 'NONE' && candIdSet.has(id) && !usedArchiveIds.has(id))
+        : [];
+      const uniqueApprovedIds = Array.from(
+        new Set(
+          [
+            ...(!isNone && score >= minScore && candIdSet.has(rawSelected) && !usedArchiveIds.has(rawSelected)
+              ? [rawSelected]
+              : []),
+            ...(score >= minScore ? rawApprovedList : []),
+          ]
+        )
+      );
+
+      let chosenId: string | null = uniqueApprovedIds[0] || null;
+      if (
+        chosenId &&
+        scene.mediaKind === 'video' &&
+        typeof scene.durationSec === 'number' &&
+        scene.durationSec > 0 &&
+        uniqueApprovedIds.length > 1
+      ) {
+        const candById = new Map(item.candidates.map((c) => [c.id, c]));
+        const budgetPick = selectClipsForDurationBudget({
+          sceneDurationSec: scene.durationSec,
+          candidates: uniqueApprovedIds.map((id, idx) => ({
+            id,
+            durationSec: candById.get(id)?.durationSec,
+            score: idx === 0 ? score : Math.max(minScore, score - 1),
+          })),
+        });
+        if (budgetPick.singleClipFullCoverage && budgetPick.selected[0]) {
+          chosenId = budgetPick.selected[0].id;
+        }
+      }
+
+      if (chosenId && score >= minScore && !usedArchiveIds.has(chosenId)) {
+        usedArchiveIds.add(chosenId);
+        const orderedApproved = [chosenId, ...uniqueApprovedIds.filter((id) => id !== chosenId)];
+        decisions.set(scene.sceneId, {
+          sceneId: scene.sceneId,
+          orderNumber: scene.orderNumber,
+          selectedId: chosenId,
+          approvedIds: orderedApproved,
+          score,
+          reason: reason || `AI Arşiv Küratörü onayı (${score}/10).`,
+        });
+      } else {
+        decisions.set(scene.sceneId, {
+          sceneId: scene.sceneId,
+          orderNumber: scene.orderNumber,
+          selectedId: null,
+          approvedIds: [],
+          score,
+          reason:
+            reason ||
+            (usedArchiveIds.has(rawSelected)
+              ? 'Seçilen arşiv dosyası projede başka bir sahnede zaten kullanıldı.'
+              : `Arşiv adayları eşik puanı (${minScore}/10) geçemedi.`),
+        });
+      }
+    }
+  };
+
+  const processPreparedBatch = async (
+    items: PreparedCuratorItem[],
+    batchLabel: string
+  ): Promise<void> => {
+    if (items.length === 0) return;
+    if (checkCancelled()) {
+      cancelled = true;
+      return;
+    }
+
+    const userPrompt = buildCompactUserPrompt(items);
+    try {
+      const llmRes = await llmInvoker({
+        contents: userPrompt,
+        systemInstruction: archiveSystemInstruction,
+        responseSchema: archiveResponseSchema,
+        label: batchLabel,
+        expectJsonArray: true,
+      });
+      if (llmRes.modelUsed) lastModelUsed = llmRes.modelUsed;
+      applyParsedRows(items, llmRes.text || '[]');
+      if (checkCancelled()) {
+        cancelled = true;
+      }
+    } catch (batchErr) {
+      if (isAutopilotCancelledError(batchErr) || checkCancelled()) {
+        cancelled = true;
+        return;
+      }
+      if (isFlashApprovalRequiredError(batchErr)) {
+        throw batchErr;
+      }
+      if (isContextLengthExceededError(batchErr) && items.length > 1) {
+        const mid = Math.ceil(items.length / 2);
+        const left = items.slice(0, mid);
+        const right = items.slice(mid);
+        console.warn(
+          `[UYARI] Bağlam sınırı aşıldı, batch ikiye bölünüyor (${items.length} → ${left.length}+${right.length} sahne)...`
+        );
+        studioLogger.warn(
+          batchLabel,
+          `Bağlam sınırı aşıldı, batch ikiye bölünüyor (${items.length} → ${left.length}+${right.length} sahne)...`
+        );
+        await processPreparedBatch(left, `${batchLabel}a`);
+        if (cancelled || checkCancelled()) {
+          cancelled = true;
+          return;
+        }
+        await processPreparedBatch(right, `${batchLabel}b`);
+        return;
+      }
+
+      const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+      console.warn(`[ai-archive-curator] Batch başarısız, katı 2+ terim yedeğine düşülüyor:`, msg);
+      warnings.push(
+        `AI Arşiv Küratörü yanıt veremedi (${msg.slice(0, 120)}); ilgili sahnelerde katı 2+ terim yedeği kullanıldı.`
+      );
+      for (const item of items) {
+        decisions.set(item.scene.sceneId, {
+          sceneId: item.scene.sceneId,
+          orderNumber: item.scene.orderNumber,
+          selectedId: null,
+          score: 0,
+          reason: 'AI Küratör erişilemedi — katı 2+ terim yedeğine geçildi.',
+          fallbackToKeyword: true,
+        });
+      }
+    }
+  };
+
   for (let start = 0; start < scenes.length; start += effectiveBatchSize) {
+    if (checkCancelled()) {
+      cancelled = true;
+      break;
+    }
+
     const batchIdx = Math.floor(start / effectiveBatchSize) + 1;
     const rawBatch = scenes.slice(start, start + effectiveBatchSize);
     const batchRangeLabel =
@@ -4854,11 +5546,7 @@ export async function curateLocalArchiveInBatches(params: {
       currentItem: batchRangeLabel,
     });
 
-    const preparedBatch: Array<{
-      scene: ArchiveCuratorSceneInput;
-      candidates: LocalLibraryRecord[];
-      candIdSet: Set<string>;
-    }> = [];
+    const preparedBatch: PreparedCuratorItem[] = [];
 
     for (const sc of rawBatch) {
       const shortlist = collectLocalArchiveShortlistForCurator({
@@ -4902,162 +5590,8 @@ export async function curateLocalArchiveInBatches(params: {
       continue;
     }
 
-    const promptSections = preparedBatch.map(({ scene, candidates }) => {
-      const candLines = candidates
-        .map((c, idx) => {
-          const tagsTr = c.tagsTr.slice(0, 8).join(', ');
-          const tagsEn = c.tagsEn.slice(0, 8).join(', ');
-          const desc = (c.descriptionTr || '').slice(0, 200);
-          const durLabel =
-            c.mediaKind === 'video' && typeof c.durationSec === 'number' && c.durationSec > 0
-              ? ` | süre="${c.durationSec.toFixed(1)}s"`
-              : '';
-          return `  ${idx + 1}. id="${c.id}" | dosya="${c.filename}"${durLabel} | kategori="${c.category}" | dönem="${c.era || 'Belirsiz'}" | başlık="${c.titleTr}" | açıklama="${desc}" | TR=[${tagsTr}] | EN=[${tagsEn}]`;
-        })
-        .join('\n');
-
-      const durSceneNote =
-        scene.mediaKind === 'video' && typeof scene.durationSec === 'number' && scene.durationSec > 0
-          ? `, süre=${scene.durationSec.toFixed(1)}s (tek klip tam kapsama eşiği >= ${(scene.durationSec * CLIP_BUDGET_FULL_COVERAGE_RATIO).toFixed(1)}s)`
-          : '';
-      const queryLine =
-        scene.queries.length > 0 ? `\nStok Arama Terimleri: ${scene.queries.slice(0, 3).join(' | ')}` : '';
-      return `=== SAHNE #${scene.orderNumber} (sceneId="${scene.sceneId}", tür="${scene.mediaType}"${durSceneNote}) ===
-Başlık: ${scene.title}
-Tarihsel Dönem (Era): ${scene.era || 'Belirtilmemiş'}
-Tam Türkçe Anlatım Bağlamı: ${(scene.matchedExcerpt || scene.title).slice(0, 600)}${queryLine}
-Arşiv Adayları (${candidates.length} KEEP kayıt):
-${candLines}`;
-    });
-
-    const projectContextHeader = cleanProjectContext
-      ? `BELGESEL ANA KONUSU / PROJE BAĞLAMI: ${cleanProjectContext}\n(Not: Sahnelerdeki edebî mecazları — örn. "taş devler" — daima bu belgeselin gerçek tarihsel konusuna göre yorumla; fantastik/alakasız/yanlış meslek adaylarına 0 puan ver ve "NONE" döndür.)\n\n`
-      : '';
-
-    const userPrompt = `${projectContextHeader}Aşağıdaki ${preparedBatch.length} sahne için arşiv adaylarını değerlendir. Her sahne için en iyi 1 adayı seç (0–10 puan ver; mecaz tuzağı, yanlış meslek/kıyafet veya karanlık belirsiz siluet varsa 0–5 puanla REDDET; ${minScore}/10 altıysa KESİNLİKLE "NONE" döndür):\n\n${promptSections.join('\n\n')}`;
-
     try {
-      const llmRes = await llmInvoker({
-        contents: userPrompt,
-        systemInstruction: archiveSystemInstruction,
-        responseSchema: archiveResponseSchema,
-        label: `ai-archive-curator:batch-${batchIdx}`,
-        expectJsonArray: true,
-      });
-      if (llmRes.modelUsed) lastModelUsed = llmRes.modelUsed;
-
-      const parsedRows = parseJsonArrayFromLlmResponse<Record<string, unknown>>(llmRes.text || '[]');
-      const bySceneId = new Map<string, Record<string, unknown>>();
-      const byOrder = new Map<number, Record<string, unknown>>();
-      for (const row of parsedRows) {
-        if (!row || typeof row !== 'object') continue;
-        const sid = String(row.sceneId || '').trim();
-        const ord = Number(row.orderNumber);
-        if (sid) bySceneId.set(sid, row);
-        if (Number.isFinite(ord)) byOrder.set(ord, row);
-      }
-
-      for (const item of preparedBatch) {
-        const { scene, candIdSet } = item;
-        const row = bySceneId.get(scene.sceneId) || byOrder.get(scene.orderNumber);
-        if (!row) {
-          decisions.set(scene.sceneId, {
-            sceneId: scene.sceneId,
-            orderNumber: scene.orderNumber,
-            selectedId: null,
-            score: 0,
-            reason: 'AI Arşiv Küratörü bu sahne için eşleşme önermedi (NONE).',
-          });
-          continue;
-        }
-
-        const rawSelected = String(row.selectedId ?? '').trim();
-        const rawScore = Number(row.score);
-        const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(10, Math.round(rawScore))) : 0;
-        const reason = String(row.reason || '').trim();
-        const isNone = !rawSelected || rawSelected.toUpperCase() === 'NONE';
-
-        const rawApprovedList = Array.isArray(row.approvedIds)
-          ? row.approvedIds
-              .map((v) => String(v || '').trim())
-              .filter((id) => id && id.toUpperCase() !== 'NONE' && candIdSet.has(id) && !usedArchiveIds.has(id))
-          : [];
-        const uniqueApprovedIds = Array.from(
-          new Set(
-            [
-              ...(!isNone && score >= minScore && candIdSet.has(rawSelected) && !usedArchiveIds.has(rawSelected)
-                ? [rawSelected]
-                : []),
-              ...(score >= minScore ? rawApprovedList : []),
-            ]
-          )
-        );
-
-        let chosenId: string | null = uniqueApprovedIds[0] || null;
-        // Single-clip full coverage priority for video scenes: prefer an approved candidate >= D * 0.78
-        if (
-          chosenId &&
-          scene.mediaKind === 'video' &&
-          typeof scene.durationSec === 'number' &&
-          scene.durationSec > 0 &&
-          uniqueApprovedIds.length > 1
-        ) {
-          const candById = new Map(item.candidates.map((c) => [c.id, c]));
-          const budgetPick = selectClipsForDurationBudget({
-            sceneDurationSec: scene.durationSec,
-            candidates: uniqueApprovedIds.map((id, idx) => ({
-              id,
-              durationSec: candById.get(id)?.durationSec,
-              score: idx === 0 ? score : Math.max(minScore, score - 1),
-            })),
-          });
-          if (budgetPick.singleClipFullCoverage && budgetPick.selected[0]) {
-            chosenId = budgetPick.selected[0].id;
-          }
-        }
-
-        if (chosenId && score >= minScore && !usedArchiveIds.has(chosenId)) {
-          usedArchiveIds.add(chosenId);
-          const orderedApproved = [chosenId, ...uniqueApprovedIds.filter((id) => id !== chosenId)];
-          decisions.set(scene.sceneId, {
-            sceneId: scene.sceneId,
-            orderNumber: scene.orderNumber,
-            selectedId: chosenId,
-            approvedIds: orderedApproved,
-            score,
-            reason: reason || `AI Arşiv Küratörü onayı (${score}/10).`,
-          });
-        } else {
-          decisions.set(scene.sceneId, {
-            sceneId: scene.sceneId,
-            orderNumber: scene.orderNumber,
-            selectedId: null,
-            approvedIds: [],
-            score,
-            reason:
-              reason ||
-              (usedArchiveIds.has(rawSelected)
-                ? 'Seçilen arşiv dosyası projede başka bir sahnede zaten kullanıldı.'
-                : `Arşiv adayları eşik puanı (${minScore}/10) geçemedi.`),
-          });
-        }
-      }
-    } catch (batchErr) {
-      const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
-      console.warn(`[ai-archive-curator] Batch başarısız, katı 2+ terim yedeğine düşülüyor:`, msg);
-      warnings.push(
-        `AI Arşiv Küratörü yanıt veremedi (${msg.slice(0, 120)}); ilgili sahnelerde katı 2+ terim yedeği kullanıldı.`
-      );
-      for (const item of preparedBatch) {
-        decisions.set(item.scene.sceneId, {
-          sceneId: item.scene.sceneId,
-          orderNumber: item.scene.orderNumber,
-          selectedId: null,
-          score: 0,
-          reason: 'AI Küratör erişilemedi — katı 2+ terim yedeğine geçildi.',
-          fallbackToKeyword: true,
-        });
-      }
+      await processPreparedBatch(preparedBatch, `ai-archive-curator:batch-${batchIdx}`);
     } finally {
       onBatchProgress?.({
         batchIndex: batchIdx,
@@ -5067,9 +5601,14 @@ ${candLines}`;
         currentItem: batchRangeLabel,
       });
     }
+
+    if (cancelled || checkCancelled()) {
+      cancelled = true;
+      break;
+    }
   }
 
-  return { decisions, modelUsed: lastModelUsed, warnings };
+  return { decisions, modelUsed: lastModelUsed, warnings, cancelled };
 }
 
 export interface ThumbnailImagePayload {
@@ -5483,6 +6022,9 @@ Aşağıdaki ${inspected.length} thumbnail adayını sırayla incele; fantastik/
       inspectedCount: inspected.length,
     };
   } catch (err) {
+    if (isFlashApprovalRequiredError(err) || isAutopilotCancelledError(err)) {
+      throw err;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`[vision-stock-curator] Sahne #${orderNumber} Vision çağrısı başarısız:`, msg);
     return {
@@ -15698,6 +16240,42 @@ KURALLAR:
   app.post('/api/stock/auto-fill-project', async (req: Request, res: Response) => {
     let progressSlug = '';
     let progressToken = '';
+    let cancelCtrl: AbortController | null = null;
+    let cancelSlug = '';
+    const results: Array<{
+      sceneId: string;
+      orderNumber: number;
+      mediaType: 'stock_video' | 'stock_image' | 'motion_graphic' | 'ai_image';
+      ok: boolean;
+      filename?: string;
+      previewUrl?: string;
+      videoClips?: Array<{ path: string; durationSec?: number }>;
+      clipPreviewUrls?: string[];
+      candidatesUsed?: Array<{
+        id: string;
+        source: StockSource;
+        title: string;
+        author: string;
+        license: string;
+      }>;
+      motionBackdropImagePath?: string;
+      motionNeedsAiBackdrop?: boolean;
+      convertedToAi?: boolean;
+      convertedMediaType?: 'ai_image' | 'motion_graphic';
+      convertedImagePrompt?: string;
+      convertedMotionSpec?: AutoConvertedAiSceneResult['convertedMotionSpec'];
+      selectionSource?:
+        | 'archive_ai_curator'
+        | 'archive_keyword'
+        | 'stock_vision_curator'
+        | 'stock_legacy'
+        | 'converted_ai_image'
+        | 'converted_parallax_motion'
+        | 'converted_living_photo_budget';
+      curatorScore?: number;
+      curatorReason?: string;
+      error?: string;
+    }> = [];
     try {
       const body = (req.body || {}) as {
         projectSlug?: string;
@@ -15741,6 +16319,17 @@ KURALLAR:
         return;
       }
 
+      clearAutopilotCancel(rawSlug);
+      cancelSlug = rawSlug;
+      cancelCtrl = registerAutopilotAbortController(rawSlug);
+      const isCancelledNow = () =>
+        isAutopilotCancelled(rawSlug) || Boolean(cancelCtrl?.signal.aborted);
+      res.on('close', () => {
+        if (!res.writableEnded && cancelCtrl && !cancelCtrl.signal.aborted) {
+          cancelCtrl.abort(new AutopilotCancelledError('İstemci bağlantısı kapatıldı.'));
+        }
+      });
+
       const { projectDir: autoFillProjectDir } = await ensureProjectStructure(rawSlug);
       const pexelsKey = resolvePexelsKey(req);
       const pixabayKey = resolvePixabayKey(req);
@@ -15754,6 +16343,7 @@ KURALLAR:
             requestedModel,
             llmConfig,
             prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+            signal: cancelCtrl.signal,
           })
         : null;
 
@@ -16260,6 +16850,7 @@ KURALLAR:
         stageProgress: 0,
       });
 
+      let wasCancelled = false;
       if (willRunArchiveCuratorPhase && curatorLlmInvoker) {
         const archivePass = await curateLocalArchiveInBatches({
           scenes: archiveCuratorInputs,
@@ -16268,9 +16859,11 @@ KURALLAR:
           llmInvoker: curatorLlmInvoker,
           projectContext,
           curatorMode: 'primary',
-          batchSize: 5,
-          shortlistLimit: 14,
+          batchSize: 3,
+          shortlistLimit: 10,
           minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+          isCancelled: isCancelledNow,
+          signal: cancelCtrl.signal,
           onBatchProgress: ({ batchIndex, totalBatches, completedScenes, totalScenes, currentItem }) => {
             const subRatio = totalScenes > 0 ? completedScenes / totalScenes : 1;
             updateAutopilotProgress(rawSlug, progressToken, {
@@ -16287,42 +16880,10 @@ KURALLAR:
         archivePass.decisions.forEach((dec, sid) => archiveCuratorDecisions.set(sid, dec));
         archivePass.warnings.forEach((w) => globalWarnings.add(w));
         if (archivePass.modelUsed) curatorModelUsed = archivePass.modelUsed;
+        if (archivePass.cancelled || isCancelledNow()) {
+          wasCancelled = true;
+        }
       }
-
-      const results: Array<{
-        sceneId: string;
-        orderNumber: number;
-        mediaType: 'stock_video' | 'stock_image' | 'motion_graphic' | 'ai_image';
-        ok: boolean;
-        filename?: string;
-        previewUrl?: string;
-        videoClips?: Array<{ path: string; durationSec?: number }>;
-        clipPreviewUrls?: string[];
-        candidatesUsed?: Array<{
-          id: string;
-          source: StockSource;
-          title: string;
-          author: string;
-          license: string;
-        }>;
-        motionBackdropImagePath?: string;
-        motionNeedsAiBackdrop?: boolean;
-        convertedToAi?: boolean;
-        convertedMediaType?: 'ai_image' | 'motion_graphic';
-        convertedImagePrompt?: string;
-        convertedMotionSpec?: AutoConvertedAiSceneResult['convertedMotionSpec'];
-        selectionSource?:
-          | 'archive_ai_curator'
-          | 'archive_keyword'
-          | 'stock_vision_curator'
-          | 'stock_legacy'
-          | 'converted_ai_image'
-          | 'converted_parallax_motion'
-          | 'converted_living_photo_budget';
-        curatorScore?: number;
-        curatorReason?: string;
-        error?: string;
-      }> = [];
 
       let motionBackdropArchiveCount = 0;
       let motionBackdropQueuedAiCount = 0;
@@ -16433,6 +16994,10 @@ KURALLAR:
       };
 
       for (let i = 0; i < scenesInput.length; i++) {
+        if (wasCancelled || isCancelledNow()) {
+          wasCancelled = true;
+          break;
+        }
         const sc = scenesInput[i];
         const mediaType =
           sc.mediaType === 'stock_video' || sc.mediaType === 'stock_image' ? sc.mediaType : null;
@@ -16877,6 +17442,13 @@ KURALLAR:
           });
           markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
         } catch (errS) {
+          if (isFlashApprovalRequiredError(errS)) {
+            throw errS;
+          }
+          if (isAutopilotCancelledError(errS) || isCancelledNow()) {
+            wasCancelled = true;
+            break;
+          }
           failedCount += 1;
           results.push({
             sceneId,
@@ -16893,6 +17465,10 @@ KURALLAR:
       // For living_photo, annotated_photo, parallax_stage, split_compare, and {{SCENE_IMAGE}} custom_html scenes
       // without imagePath: use AI Archive Curator >= 7/10 (or strict 2+ term fallback); otherwise queue for AI Studio (needsAiBackdrop = true).
       for (let i = 0; i < scenesInput.length; i++) {
+        if (wasCancelled || isCancelledNow()) {
+          wasCancelled = true;
+          break;
+        }
         const sc = scenesInput[i];
         if (!isImageBackedMotionScene(sc)) continue;
 
@@ -17031,6 +17607,7 @@ KURALLAR:
 
       res.json({
         ok: true,
+        ...(wasCancelled ? { cancelled: true } : {}),
         projectSlug: rawSlug,
         filledCount,
         skippedCount,
@@ -17044,11 +17621,39 @@ KURALLAR:
         convertedToLivingPhotoCount,
         aiCuratorUsed: canUseAiCurator,
         modelUsed: curatorModelUsed || undefined,
-        summaryText: summaryText || undefined,
+        summaryText: wasCancelled
+          ? `Otopilot durduruldu — ${filledCount} doldurulmuş sahne korundu.`
+          : summaryText || undefined,
         warnings: Array.from(globalWarnings),
+        scenes: results,
         results,
       });
     } catch (err) {
+      if (isAutopilotCancelledError(err)) {
+        res.json({
+          ok: true,
+          cancelled: true,
+          projectSlug: cancelSlug,
+          filledCount: results.filter((r) => r.ok && !r.convertedToAi).length,
+          skippedCount: 0,
+          failedCount: 0,
+          summaryText: 'Otopilot durduruldu — o ana kadarki ilerleme korundu.',
+          warnings: [],
+          scenes: results,
+          results,
+        });
+        return;
+      }
+      if (isFlashApprovalRequiredError(err)) {
+        res.status(503).json({
+          error: err.message,
+          code: 'FLASH_APPROVAL_REQUIRED',
+          retryable: false,
+          ...(err.details ? { details: err.details } : {}),
+          results,
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Otomatik stok doldurma başarısız oldu.';
       res.locals.__studioLogged = true;
       studioLogger.error('POST /api/stock/auto-fill-project', msg, err, {
@@ -17056,6 +17661,9 @@ KURALLAR:
       });
       res.status(500).json({ error: msg });
     } finally {
+      if (cancelSlug && cancelCtrl) {
+        unregisterAutopilotAbortController(cancelSlug, cancelCtrl);
+      }
       if (progressSlug && progressToken) {
         finishAutopilotProgress(progressSlug, progressToken);
       }
@@ -17068,6 +17676,28 @@ KURALLAR:
   app.post('/api/stock/fill-multi-clips', async (req: Request, res: Response) => {
     let progressSlug = '';
     let progressToken = '';
+    let cancelCtrl: AbortController | null = null;
+    let cancelSlug = '';
+    const results: Array<{
+      sceneId: string;
+      orderNumber: number;
+      sceneDurationSec: number;
+      previousDurationSec: number;
+      newTotalDurationSec: number;
+      addedCount: number;
+      videoClips: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
+      clipPreviewUrls: string[];
+      convertedToLivingPhoto?: boolean;
+      convertedMediaType?: 'motion_graphic';
+      convertedImagePrompt?: string;
+      convertedMotionSpec?: AutoConvertedAiSceneResult['convertedMotionSpec'];
+      motionBackdropImagePath?: string;
+      motionNeedsAiBackdrop?: boolean;
+      selectionSource?: 'archive_ai_curator' | 'archive_keyword' | 'converted_living_photo_budget';
+      curatorScore?: number;
+      curatorReason?: string;
+      note?: string;
+    }> = [];
     try {
       const body = (req.body || {}) as {
         projectSlug?: string;
@@ -17096,6 +17726,17 @@ KURALLAR:
         res.status(400).json({ error: 'Geçerli bir projectSlug gereklidir.' });
         return;
       }
+
+      clearAutopilotCancel(rawSlug);
+      cancelSlug = rawSlug;
+      cancelCtrl = registerAutopilotAbortController(rawSlug);
+      const isCancelledNow = () =>
+        isAutopilotCancelled(rawSlug) || Boolean(cancelCtrl?.signal.aborted);
+      res.on('close', () => {
+        if (!res.writableEnded && cancelCtrl && !cancelCtrl.signal.aborted) {
+          cancelCtrl.abort(new AutopilotCancelledError('İstemci bağlantısı kapatıldı.'));
+        }
+      });
 
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
@@ -17131,6 +17772,7 @@ KURALLAR:
             requestedModel,
             llmConfig,
             prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+            signal: cancelCtrl.signal,
           })
         : null;
 
@@ -17299,6 +17941,7 @@ KURALLAR:
       // Batch AI Archive Curator pass for short scenes (with real duration budget context)
       const curatorDecisions = new Map<string, ArchiveCuratorDecision>();
       let curatorModelUsed = '';
+      let wasCancelled = false;
       if (willRunMultiClipCurator && curatorLlmInvoker) {
         const curatorInputs: ArchiveCuratorSceneInput[] = shortScenes.map((s) => ({
           sceneId: s.sceneId,
@@ -17322,9 +17965,11 @@ KURALLAR:
           llmInvoker: curatorLlmInvoker,
           projectContext,
           curatorMode: 'multi_clip',
-          batchSize: 5,
-          shortlistLimit: 14,
+          batchSize: 3,
+          shortlistLimit: 10,
           minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+          isCancelled: isCancelledNow,
+          signal: cancelCtrl.signal,
           onBatchProgress: ({ batchIndex, totalBatches, completedScenes, totalScenes, currentItem }) => {
             const subRatio = totalScenes > 0 ? completedScenes / totalScenes : 1;
             updateAutopilotProgress(rawSlug, progressToken, {
@@ -17341,6 +17986,9 @@ KURALLAR:
         archivePass.decisions.forEach((dec, sid) => curatorDecisions.set(sid, dec));
         archivePass.warnings.forEach((w) => warnings.push(w));
         if (archivePass.modelUsed) curatorModelUsed = archivePass.modelUsed;
+        if (archivePass.cancelled || isCancelledNow()) {
+          wasCancelled = true;
+        }
       }
 
       const resolveRecordDurationSec = async (rec: LocalLibraryRecord): Promise<number> => {
@@ -17497,34 +18145,13 @@ KURALLAR:
         return `${base}${Date.now().toString(36).slice(-4)}`;
       };
 
-      const results: Array<{
-        sceneId: string;
-        orderNumber: number;
-        sceneDurationSec: number;
-        previousDurationSec: number;
-        newTotalDurationSec: number;
-        addedCount: number;
-        videoClips: Array<{ path: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
-        clipPreviewUrls: string[];
-        convertedToLivingPhoto?: boolean;
-        convertedMediaType?: 'motion_graphic';
-        convertedImagePrompt?: string;
-        convertedMotionSpec?: AutoConvertedAiSceneResult['convertedMotionSpec'];
-        motionBackdropImagePath?: string;
-        motionNeedsAiBackdrop?: boolean;
-        selectionSource?: 'archive_ai_curator' | 'archive_keyword' | 'converted_living_photo_budget';
-        curatorScore?: number;
-        curatorReason?: string;
-        note?: string;
-      }> = [];
-
       let updatedCount = 0;
       let addedClipsCount = 0;
       let convertedToLivingPhotoCount = 0;
       let convertedWithArchivePhotoCount = 0;
       const multiClipCopyStart = willRunMultiClipCurator ? 0.85 : 0;
       const multiClipCopySpan = 1 - multiClipCopyStart;
-      if (shortScenes.length > 0) {
+      if (shortScenes.length > 0 && !wasCancelled) {
         updateAutopilotProgress(rawSlug, progressToken, {
           phase: 'Ek Klipler Uygulanıyor',
           completed: willRunMultiClipCurator ? shortScenes.length : 0,
@@ -17537,6 +18164,10 @@ KURALLAR:
       }
 
       for (let shortIdx = 0; shortIdx < shortScenes.length; shortIdx++) {
+        if (wasCancelled || isCancelledNow()) {
+          wasCancelled = true;
+          break;
+        }
         const item = shortScenes[shortIdx];
         updateAutopilotProgress(rawSlug, progressToken, {
           phase: 'Ek Klipler Uygulanıyor',
@@ -17795,6 +18426,7 @@ KURALLAR:
 
       res.json({
         ok: true,
+        ...(wasCancelled ? { cancelled: true } : {}),
         projectSlug: rawSlug,
         checkedCount,
         shortScenesCount: shortScenes.length,
@@ -17804,11 +18436,47 @@ KURALLAR:
         timelineSaved,
         aiCuratorUsed: canUseAiCurator,
         ...(curatorModelUsed ? { modelUsed: curatorModelUsed } : {}),
-        ...(summaryText ? { summaryText } : {}),
+        ...(wasCancelled
+          ? {
+              summaryText: `Otopilot durduruldu — ${updatedCount} sahnedeki ek klipler korundu.`,
+            }
+          : summaryText
+            ? { summaryText }
+            : {}),
         warnings,
+        scenes: results,
         results,
       });
     } catch (err) {
+      if (isAutopilotCancelledError(err)) {
+        res.json({
+          ok: true,
+          cancelled: true,
+          projectSlug: cancelSlug,
+          checkedCount: 0,
+          shortScenesCount: 0,
+          updatedCount: results.filter((r) => r.addedCount > 0 || r.convertedToLivingPhoto).length,
+          addedClipsCount: results.reduce((sum, r) => sum + (r.addedCount || 0), 0),
+          convertedToLivingPhotoCount: results.filter((r) => r.convertedToLivingPhoto).length,
+          timelineSaved: false,
+          aiCuratorUsed: true,
+          summaryText: 'Otopilot durduruldu — o ana kadarki ilerleme korundu.',
+          warnings: [],
+          scenes: results,
+          results,
+        });
+        return;
+      }
+      if (isFlashApprovalRequiredError(err)) {
+        res.status(503).json({
+          error: err.message,
+          code: 'FLASH_APPROVAL_REQUIRED',
+          retryable: false,
+          ...(err.details ? { details: err.details } : {}),
+          results,
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Kısa videolara 2. klip ekleme başarısız oldu.';
       res.locals.__studioLogged = true;
       studioLogger.error('POST /api/stock/fill-multi-clips', msg, err, {
@@ -17816,6 +18484,9 @@ KURALLAR:
       });
       res.status(500).json({ error: msg });
     } finally {
+      if (cancelSlug && cancelCtrl) {
+        unregisterAutopilotAbortController(cancelSlug, cancelCtrl);
+      }
       if (progressSlug && progressToken) {
         finishAutopilotProgress(progressSlug, progressToken);
       }
@@ -17828,6 +18499,23 @@ KURALLAR:
   app.post('/api/local-library/fill-missing-ai-scenes', async (req: Request, res: Response) => {
     let progressSlug = '';
     let progressToken = '';
+    let cancelCtrl: AbortController | null = null;
+    let cancelSlug = '';
+    const results: Array<{
+      sceneId: string;
+      orderNumber: number;
+      mediaType: 'ai_video' | 'ai_image' | 'motion_graphic';
+      ok: boolean;
+      filename?: string;
+      previewUrl?: string;
+      videoClips?: Array<{ path: string; durationSec?: number }>;
+      motionBackdropImagePath?: string;
+      motionNeedsAiBackdrop?: boolean;
+      matchedTitle?: string;
+      matchedCategory?: string;
+      curatorScore?: number;
+      curatorReason?: string;
+    }> = [];
     try {
       const body = (req.body || {}) as {
         projectSlug?: string;
@@ -17869,6 +18557,17 @@ KURALLAR:
         return;
       }
 
+      clearAutopilotCancel(rawSlug);
+      cancelSlug = rawSlug;
+      cancelCtrl = registerAutopilotAbortController(rawSlug);
+      const isCancelledNow = () =>
+        isAutopilotCancelled(rawSlug) || Boolean(cancelCtrl?.signal.aborted);
+      res.on('close', () => {
+        if (!res.writableEnded && cancelCtrl && !cancelCtrl.signal.aborted) {
+          cancelCtrl.abort(new AutopilotCancelledError('İstemci bağlantısı kapatıldı.'));
+        }
+      });
+
       const { exists: libExists, items: libItems } = readActiveLocalLibrary();
       if (!libExists || libItems.length === 0) {
         res.json({
@@ -17900,6 +18599,7 @@ KURALLAR:
             requestedModel,
             llmConfig,
             prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
+            signal: cancelCtrl.signal,
           })
         : null;
 
@@ -18001,6 +18701,7 @@ KURALLAR:
       const projectContext = formatProjectTopicFromSlug(rawSlug) || rawSlug;
       const curatorDecisions = new Map<string, ArchiveCuratorDecision>();
       let curatorModelUsed = '';
+      let wasCancelled = false;
       if (curatorInputs.length > 0) {
         progressSlug = rawSlug;
         progressToken = startAutopilotProgress(rawSlug, {
@@ -18019,9 +18720,11 @@ KURALLAR:
           llmInvoker: curatorLlmInvoker,
           projectContext,
           curatorMode: 'primary',
-          batchSize: 5,
-          shortlistLimit: 14,
+          batchSize: 3,
+          shortlistLimit: 10,
           minScore: AI_MEDIA_CURATOR_MIN_SCORE,
+          isCancelled: isCancelledNow,
+          signal: cancelCtrl.signal,
           onBatchProgress: ({ batchIndex, totalBatches, completedScenes, totalScenes, currentItem }) => {
             if (!progressToken) return;
             const subRatio = totalScenes > 0 ? completedScenes / totalScenes : 1;
@@ -18039,23 +18742,10 @@ KURALLAR:
         pass.decisions.forEach((d, sid) => curatorDecisions.set(sid, d));
         warnings.push(...pass.warnings);
         if (pass.modelUsed) curatorModelUsed = pass.modelUsed;
+        if (pass.cancelled || isCancelledNow()) {
+          wasCancelled = true;
+        }
       }
-
-      const results: Array<{
-        sceneId: string;
-        orderNumber: number;
-        mediaType: 'ai_video' | 'ai_image' | 'motion_graphic';
-        ok: boolean;
-        filename?: string;
-        previewUrl?: string;
-        videoClips?: Array<{ path: string; durationSec?: number }>;
-        motionBackdropImagePath?: string;
-        motionNeedsAiBackdrop?: boolean;
-        matchedTitle?: string;
-        matchedCategory?: string;
-        curatorScore?: number;
-        curatorReason?: string;
-      }> = [];
 
       let filledCount = 0;
       let skippedCount = 0;
@@ -18063,6 +18753,10 @@ KURALLAR:
       let motionBackdropQueuedAiCount = 0;
 
       for (let i = 0; i < scenesInput.length; i++) {
+        if (wasCancelled || isCancelledNow()) {
+          wasCancelled = true;
+          break;
+        }
         const sc = scenesInput[i];
         // Also scan image-backed motion_graphic scenes (living_photo, annotated_photo, parallax_stage, split_compare, {{SCENE_IMAGE}} custom_html)
         if (sc.mediaType === 'motion_graphic') {
@@ -18309,6 +19003,7 @@ KURALLAR:
 
       res.json({
         ok: true,
+        ...(wasCancelled ? { cancelled: true } : {}),
         projectSlug: rawSlug,
         filledCount,
         skippedCount,
@@ -18318,9 +19013,35 @@ KURALLAR:
         aiCuratorUsed: canUseAiCurator,
         modelUsed: curatorModelUsed || undefined,
         ...(warnings.length > 0 ? { warnings } : {}),
+        scenes: results,
         results,
       });
     } catch (err) {
+      if (isAutopilotCancelledError(err)) {
+        res.json({
+          ok: true,
+          cancelled: true,
+          projectSlug: cancelSlug,
+          filledCount: results.filter((r) => r.ok && !r.motionNeedsAiBackdrop).length,
+          skippedCount: 0,
+          unmatchedCount: 0,
+          libraryItemCount: 0,
+          aiCuratorUsed: true,
+          scenes: results,
+          results,
+        });
+        return;
+      }
+      if (isFlashApprovalRequiredError(err)) {
+        res.status(503).json({
+          error: err.message,
+          code: 'FLASH_APPROVAL_REQUIRED',
+          retryable: false,
+          ...(err.details ? { details: err.details } : {}),
+          results,
+        });
+        return;
+      }
       const msg =
         err instanceof Error ? err.message : 'Kendi Arşivim YZ sahne ön-taraması başarısız oldu.';
       res.locals.__studioLogged = true;
@@ -18329,6 +19050,9 @@ KURALLAR:
       });
       res.status(500).json({ error: msg });
     } finally {
+      if (cancelSlug && cancelCtrl) {
+        unregisterAutopilotAbortController(cancelSlug, cancelCtrl);
+      }
       if (progressSlug && progressToken) {
         finishAutopilotProgress(progressSlug, progressToken);
       }
@@ -21678,6 +22402,39 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       ok: true,
       projectSlug: rawSlug,
       ...snapshot,
+    });
+  });
+
+  app.post('/api/projects/:slug/autopilot-cancel', (req: Request, res: Response) => {
+    const rawSlug = String(req.params.slug || '').trim();
+    if (!isValidProjectSlug(rawSlug)) {
+      res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+      return;
+    }
+
+    const { abortedCount } = cancelAutopilotForSlug(rawSlug);
+    // Also stop active AIStudioBot child process if running for this project
+    const botJob = aiBotJobs.get(rawSlug);
+    const botHandle = aiBotHandles.get(rawSlug);
+    if (botJob && botHandle && (botJob.status === 'launching_chrome' || botJob.status === 'running')) {
+      botHandle.stopRequested = true;
+      if (botHandle.botChild) {
+        void killProcessTree(botHandle.botChild).catch(() => undefined);
+        botHandle.botChild = null;
+      }
+    }
+
+    res.locals.__studioLogged = true;
+    studioLogger.uiAction('Otopilot', 'Kullanıcı tarafından iptal edildi', {
+      projectSlug: rawSlug,
+      abortedCount,
+    });
+
+    res.json({
+      ok: true,
+      cancelled: true,
+      projectSlug: rawSlug,
+      abortedCount,
     });
   });
 

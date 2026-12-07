@@ -29,11 +29,15 @@ import {
 } from '../types/editor';
 import {
   autoFillProjectStock,
+  AutoFillStockResultItem,
+  cancelProjectAutopilot,
   checkColabHealth,
   fetchAiStudioBotStatus,
   fetchSfxLibraryStatus,
+  FillMultiClipsResultItem,
   fillShortVideoMultiClips,
   getAutopilotProgress,
+  isFlashApprovalRequiredClientError,
   loadProjectTimeline,
   renderProjectMotionGraphics,
   runProjectAiStudioBot,
@@ -101,9 +105,24 @@ export interface AutopilotModalProps {
   onClose: () => void;
 }
 
-type AutopilotPhase = 'checking_colab' | 'needs_colab' | 'running' | 'stopped' | 'finished';
+type AutopilotPhase =
+  | 'checking_colab'
+  | 'needs_colab'
+  | 'flash_approval'
+  | 'running'
+  | 'stopped'
+  | 'finished';
 type StepRunStatus = 'pending' | 'running' | 'done' | 'skipped' | 'partial';
 type BackendPolledTaskId = 'fetch_missing_stock' | 'fill_short_video_clips';
+
+interface FlashApprovalPauseState {
+  task: AutopilotTask;
+  remainingTasks: AutopilotTask[];
+  effectiveSettings: EditorSettings;
+  errorMessage: string;
+  details?: string;
+  showColabUrlEditor: boolean;
+}
 
 interface StepLiveProgress {
   completed: number;
@@ -271,6 +290,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const [runFinishedAt, setRunFinishedAt] = useState<number | null>(null);
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [activeBackendPollTask, setActiveBackendPollTask] = useState<BackendPolledTaskId | null>(null);
+  const [flashApprovalState, setFlashApprovalState] = useState<FlashApprovalPauseState | null>(null);
 
   const latestScenesRef = useRef<TimelineScene[]>(scenes);
   latestScenesRef.current = scenes;
@@ -278,6 +298,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   activeSlugRef.current = projectSlug;
   const stopRequestedRef = useRef<boolean>(false);
   const isAiBotRunningRef = useRef<boolean>(false);
+  const activeStepAbortRef = useRef<AbortController | null>(null);
+  const stopAbortTimerRef = useRef<number | null>(null);
   const runIdRef = useRef<number>(0);
   const sessionStartedRef = useRef<boolean>(false);
 
@@ -470,12 +492,146 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     []
   );
 
+  const applyAutoFillResults = useCallback(
+    (resultItems: AutoFillStockResultItem[]): TimelineScene[] => {
+      if (resultItems.length === 0) return latestScenesRef.current;
+      const resultById = new Map(resultItems.map((r) => [r.sceneId, r]));
+      const nextScenes = latestScenesRef.current.map((sc) => {
+        const match = resultById.get(sc.id);
+        if (!match) return sc;
+        if (match.convertedToAi) {
+          if (match.convertedMediaType === 'motion_graphic') {
+            const nextSpec = match.convertedMotionSpec || {
+              template: 'parallax_stage' as const,
+              data: {
+                title: sc.cleanTitle,
+                subtitle: sc.era || '',
+                visualPrompt: match.convertedImagePrompt || sc.imagePrompt || '',
+                needsAiBackdrop: true,
+              },
+            };
+            return {
+              ...sc,
+              mediaType: 'motion_graphic' as const,
+              filename: '',
+              videoClips: [],
+              imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
+              motionSpec: nextSpec,
+              status: 'pending' as const,
+            };
+          }
+          return {
+            ...sc,
+            mediaType: 'ai_image' as const,
+            filename: '',
+            videoClips: [],
+            imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
+            status: 'pending' as const,
+          };
+        }
+        if (match.mediaType === 'motion_graphic') {
+          if (!match.motionBackdropImagePath && !match.motionNeedsAiBackdrop) return sc;
+          const prevSpec = sc.motionSpec || { template: 'parallax_stage' as const, data: {} };
+          const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+          return {
+            ...sc,
+            motionSpec: {
+              ...prevSpec,
+              data: {
+                ...prevData,
+                ...(match.motionBackdropImagePath
+                  ? { imagePath: match.motionBackdropImagePath, needsAiBackdrop: false }
+                  : { needsAiBackdrop: true }),
+              },
+            },
+          };
+        }
+        if (!match.ok) return sc;
+        if (match.mediaType === 'stock_video') {
+          return {
+            ...sc,
+            filename: match.filename || sc.filename,
+            videoClips: match.videoClips || sc.videoClips,
+            status: 'ready' as const,
+            clipBudgetChecked: undefined,
+          };
+        }
+        return {
+          ...sc,
+          filename: match.filename || sc.filename,
+          status: 'ready' as const,
+        };
+      });
+      commitScenes(nextScenes);
+      return nextScenes;
+    },
+    [commitScenes]
+  );
+
+  const applyMultiClipResults = useCallback(
+    (
+      resultItems: FillMultiClipsResultItem[],
+      targetIds?: Set<string>,
+      markUnmatchedChecked = true
+    ): TimelineScene[] => {
+      if (resultItems.length === 0 && !markUnmatchedChecked) return latestScenesRef.current;
+      const resultById = new Map(resultItems.map((r) => [r.sceneId, r]));
+      const resultByOrder = new Map(resultItems.map((r) => [r.orderNumber, r]));
+
+      const nextScenes = latestScenesRef.current.map((sc) => {
+        const match = resultById.get(sc.id) || resultByOrder.get(sc.orderNumber);
+        if (match) {
+          if (match.convertedToLivingPhoto && match.convertedMotionSpec) {
+            return {
+              ...sc,
+              mediaType: 'motion_graphic' as const,
+              filename: '',
+              videoClips: [],
+              imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
+              motionSpec: match.convertedMotionSpec,
+              status: 'pending' as const,
+              clipBudgetChecked: undefined,
+            };
+          }
+          const nextClips =
+            match.videoClips && match.videoClips.length > 0 ? match.videoClips : sc.videoClips;
+          const stillShort =
+            match.addedCount === 0 ||
+            match.newTotalDurationSec < (sc.durationSec || match.sceneDurationSec) * 0.78;
+          return {
+            ...sc,
+            filename: sc.filename || (nextClips && nextClips[0]?.path) || sc.filename,
+            videoClips: nextClips,
+            status: 'ready' as const,
+            ...(stillShort ? { clipBudgetChecked: true } : { clipBudgetChecked: undefined }),
+          };
+        }
+        if (markUnmatchedChecked && targetIds?.has(sc.id)) {
+          return {
+            ...sc,
+            clipBudgetChecked: true,
+          };
+        }
+        return sc;
+      });
+
+      commitScenes(nextScenes);
+      return nextScenes;
+    },
+    [commitScenes]
+  );
+
   const runAutopilotPipeline = useCallback(
-    async (effectiveSettings: EditorSettings, initialPlan: AutopilotPlan) => {
+    async (
+      effectiveSettings: EditorSettings,
+      initialPlan: AutopilotPlan,
+      resumeOptions?: { allowFlashForFirstTask?: boolean }
+    ) => {
       const myRunId = ++runIdRef.current;
       const startedAtNow = Date.now();
       stopRequestedRef.current = false;
       setIsStopping(false);
+      setFlashApprovalState(null);
       setHadErrorsOrPartial(false);
       setRunStartedAt(startedAtNow);
       setRunFinishedAt(null);
@@ -515,12 +671,14 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           projectSlug: slug,
           sceneCount: latestScenesRef.current.length,
           llmProvider: effectiveSettings.llmProvider || 'gemini',
+          ...(resumeOptions?.allowFlashForFirstTask ? { allowFlashForFirstTask: true } : {}),
         }
       );
 
       let anyPartialOrErr = false;
       let completedStepsCount = 0;
       let colabTouched = false;
+      let allowFlashForNextTask = resumeOptions?.allowFlashForFirstTask === true;
       const executedIds = new Set<AutopilotTaskId>();
 
       // Maintain dynamic list of tasks so newly created living_photo animations can be picked up automatically
@@ -567,6 +725,9 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         if (stopRequestedRef.current) break;
 
         const task = pendingTasks.shift()!;
+        const allowFlashForThisTask = allowFlashForNextTask;
+        // Strictly one-shot: never leak Flash approval into subsequent tasks!
+        allowFlashForNextTask = false;
         executedIds.add(task.id);
 
         if (task.needsLlm && usesColabProvider(effectiveSettings)) {
@@ -584,19 +745,25 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 ? formatPerSceneProgressCounter(0, task.count, 'animasyon')
                 : `0 / ${Math.max(1, task.count)} · %0`;
 
-        updateStepState(task.id, 'running', `Çalışıyor... (${task.engineLabel})`, {
-          completed: 0,
-          total: task.count,
-          percent: 0,
-          progressFraction: 0,
-          counterLabel: initialCounterLabel,
-          etaSeconds: null,
-          startedAt: stepStartedAt,
-        });
+        updateStepState(
+          task.id,
+          'running',
+          `Çalışıyor... (${allowFlashForThisTask ? `${task.engineLabel} · Tek Adım Flash İzinli` : task.engineLabel})`,
+          {
+            completed: 0,
+            total: task.count,
+            percent: 0,
+            progressFraction: 0,
+            counterLabel: initialCounterLabel,
+            etaSeconds: null,
+            startedAt: stepStartedAt,
+          }
+        );
         logAction('Otopilot', `Adım başladı: ${task.title}`, {
           projectSlug: slug,
           taskId: task.id,
           count: task.count,
+          ...(allowFlashForThisTask ? { allowFlashFallback: true } : {}),
         });
 
         try {
@@ -617,6 +784,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
           // STEP 2: Auto-fill missing stock_video / stock_image scenes
           else if (task.id === 'fetch_missing_stock') {
+            const stepAbortCtrl = new AbortController();
+            activeStepAbortRef.current = stepAbortCtrl;
             setActiveBackendPollTask('fetch_missing_stock');
             let res: Awaited<ReturnType<typeof autoFillProjectStock>>;
             try {
@@ -624,85 +793,32 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 slug,
                 latestScenesRef.current,
                 studioFlow,
-                effectiveSettings
+                effectiveSettings,
+                {
+                  signal: stepAbortCtrl.signal,
+                  allowFlashFallback: allowFlashForThisTask,
+                }
               );
             } finally {
+              if (activeStepAbortRef.current === stepAbortCtrl) {
+                activeStepAbortRef.current = null;
+              }
               setActiveBackendPollTask(null);
             }
             if (runIdRef.current !== myRunId) return;
 
-            let nextScenes = latestScenesRef.current;
-            if (res.results.length > 0) {
-              const resultById = new Map(res.results.map((r) => [r.sceneId, r]));
-              nextScenes = latestScenesRef.current.map((sc) => {
-                const match = resultById.get(sc.id);
-                if (!match) return sc;
-                if (match.convertedToAi) {
-                  if (match.convertedMediaType === 'motion_graphic') {
-                    const nextSpec = match.convertedMotionSpec || {
-                      template: 'parallax_stage' as const,
-                      data: {
-                        title: sc.cleanTitle,
-                        subtitle: sc.era || '',
-                        visualPrompt: match.convertedImagePrompt || sc.imagePrompt || '',
-                        needsAiBackdrop: true,
-                      },
-                    };
-                    return {
-                      ...sc,
-                      mediaType: 'motion_graphic' as const,
-                      filename: '',
-                      videoClips: [],
-                      imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
-                      motionSpec: nextSpec,
-                      status: 'pending' as const,
-                    };
-                  }
-                  return {
-                    ...sc,
-                    mediaType: 'ai_image' as const,
-                    filename: '',
-                    videoClips: [],
-                    imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
-                    status: 'pending' as const,
-                  };
-                }
-                if (match.mediaType === 'motion_graphic') {
-                  if (!match.motionBackdropImagePath && !match.motionNeedsAiBackdrop) return sc;
-                  const prevSpec = sc.motionSpec || { template: 'parallax_stage' as const, data: {} };
-                  const prevData = (prevSpec.data || {}) as Record<string, unknown>;
-                  return {
-                    ...sc,
-                    motionSpec: {
-                      ...prevSpec,
-                      data: {
-                        ...prevData,
-                        ...(match.motionBackdropImagePath
-                          ? { imagePath: match.motionBackdropImagePath, needsAiBackdrop: false }
-                          : { needsAiBackdrop: true }),
-                      },
-                    },
-                  };
-                }
-                if (!match.ok) return sc;
-                if (match.mediaType === 'stock_video') {
-                  return {
-                    ...sc,
-                    filename: match.filename || sc.filename,
-                    videoClips: match.videoClips || sc.videoClips,
-                    status: 'ready' as const,
-                    clipBudgetChecked: undefined,
-                  };
-                }
-                return {
-                  ...sc,
-                  filename: match.filename || sc.filename,
-                  status: 'ready' as const,
-                };
-              });
-              commitScenes(nextScenes);
-            }
+            const nextScenes = applyAutoFillResults(res.results);
             await persistTimelineSnapshot(slug, nextScenes, 'Doğal Medya Doldurma');
+
+            if (res.cancelled || stopRequestedRef.current) {
+              stopRequestedRef.current = true;
+              updateStepState(
+                task.id,
+                'partial',
+                '⏹️ Durduruldu — o ana kadarki ilerleme kaydedildi.'
+              );
+              break;
+            }
 
             const summaryMsg =
               res.summaryText ||
@@ -720,6 +836,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           // STEP 3: Fill short stock_video scenes with 2nd / 3rd clips (+ clipBudgetChecked infinite-loop protection)
           else if (task.id === 'fill_short_video_clips') {
             const targetIds = new Set(task.sceneIds);
+            const stepAbortCtrl = new AbortController();
+            activeStepAbortRef.current = stepAbortCtrl;
             setActiveBackendPollTask('fill_short_video_clips');
             let res: Awaited<ReturnType<typeof fillShortVideoMultiClips>>;
             try {
@@ -728,56 +846,37 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 latestScenesRef.current,
                 studioFlow,
                 effectiveSettings,
-                { skipBudgetChecked: true }
+                {
+                  skipBudgetChecked: true,
+                  signal: stepAbortCtrl.signal,
+                  allowFlashFallback: allowFlashForThisTask,
+                }
               );
             } finally {
+              if (activeStepAbortRef.current === stepAbortCtrl) {
+                activeStepAbortRef.current = null;
+              }
               setActiveBackendPollTask(null);
             }
             if (runIdRef.current !== myRunId) return;
 
-            const resultById = new Map(res.results.map((r) => [r.sceneId, r]));
-            const resultByOrder = new Map(res.results.map((r) => [r.orderNumber, r]));
-
-            const nextScenes = latestScenesRef.current.map((sc) => {
-              const match = resultById.get(sc.id) || resultByOrder.get(sc.orderNumber);
-              if (match) {
-                if (match.convertedToLivingPhoto && match.convertedMotionSpec) {
-                  return {
-                    ...sc,
-                    mediaType: 'motion_graphic' as const,
-                    filename: '',
-                    videoClips: [],
-                    imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
-                    motionSpec: match.convertedMotionSpec,
-                    status: 'pending' as const,
-                    clipBudgetChecked: undefined,
-                  };
-                }
-                const nextClips =
-                  match.videoClips && match.videoClips.length > 0 ? match.videoClips : sc.videoClips;
-                const stillShort =
-                  match.addedCount === 0 ||
-                  match.newTotalDurationSec < (sc.durationSec || match.sceneDurationSec) * 0.78;
-                return {
-                  ...sc,
-                  filename: sc.filename || (nextClips && nextClips[0]?.path) || sc.filename,
-                  videoClips: nextClips,
-                  status: 'ready' as const,
-                  ...(stillShort ? { clipBudgetChecked: true } : { clipBudgetChecked: undefined }),
-                };
-              }
-              // Infinite-loop protection: if autopilot targeted this short scene and backend returned no clips for it
-              if (targetIds.has(sc.id)) {
-                return {
-                  ...sc,
-                  clipBudgetChecked: true,
-                };
-              }
-              return sc;
-            });
-
-            commitScenes(nextScenes);
+            const wasCancelled = Boolean(res.cancelled || stopRequestedRef.current);
+            const nextScenes = applyMultiClipResults(
+              res.results,
+              targetIds,
+              !wasCancelled
+            );
             await persistTimelineSnapshot(slug, nextScenes, 'Kısa Video 2./3. Klip');
+
+            if (wasCancelled) {
+              stopRequestedRef.current = true;
+              updateStepState(
+                task.id,
+                'partial',
+                '⏹️ Durduruldu — o ana kadarki ilerleme kaydedildi.'
+              );
+              break;
+            }
 
             const checkedUnmatched = Math.max(
               0,
@@ -1070,6 +1169,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 );
 
                 const sceneRenderStartMs = Date.now();
+                const renderAbortCtrl = new AbortController();
+                activeStepAbortRef.current = renderAbortCtrl;
                 try {
                   const res = await renderProjectMotionGraphics(
                     slug,
@@ -1077,7 +1178,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                       sceneId: scene.id,
                       force: false,
                     },
-                    effectiveSettings
+                    effectiveSettings,
+                    {
+                      signal: renderAbortCtrl.signal,
+                      allowFlashFallback: allowFlashForThisTask,
+                    }
                   );
                   if (runIdRef.current !== myRunId) return;
 
@@ -1110,6 +1215,16 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   commitScenes(nextScenes);
                   renderedCount += 1;
                 } catch (sceneErr) {
+                  if (
+                    (sceneErr as { name?: string })?.name === 'AbortError' ||
+                    stopRequestedRef.current
+                  ) {
+                    stopRequestedRef.current = true;
+                    break;
+                  }
+                  if (isFlashApprovalRequiredClientError(sceneErr)) {
+                    throw sceneErr;
+                  }
                   failedLabels.push(label);
                   logError(
                     'Otopilot',
@@ -1118,6 +1233,9 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     { projectSlug: slug, sceneNumber: scene.orderNumber }
                   );
                 } finally {
+                  if (activeStepAbortRef.current === renderAbortCtrl) {
+                    activeStepAbortRef.current = null;
+                  }
                   const elapsedSceneMs = Math.max(300, Date.now() - sceneRenderStartMs);
                   animEmaMs = updateEmaMs(animEmaMs, elapsedSceneMs);
                   const doneNow = i + 1;
@@ -1170,6 +1288,70 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             }
           }
         } catch (err) {
+          if (stopAbortTimerRef.current !== null) {
+            window.clearTimeout(stopAbortTimerRef.current);
+            stopAbortTimerRef.current = null;
+          }
+          if (
+            (err as { name?: string })?.name === 'AbortError' ||
+            stopRequestedRef.current
+          ) {
+            stopRequestedRef.current = true;
+            updateStepState(
+              task.id,
+              'partial',
+              '⏹️ Durduruldu — o ana kadarki ilerleme kaydedildi.'
+            );
+            await persistTimelineSnapshot(slug, latestScenesRef.current, `Durdurma Koruma (${task.id})`);
+            break;
+          }
+
+          if (isFlashApprovalRequiredClientError(err)) {
+            if (Array.isArray(err.partialResults) && err.partialResults.length > 0) {
+              if (task.id === 'fetch_missing_stock') {
+                applyAutoFillResults(err.partialResults as AutoFillStockResultItem[]);
+              } else if (task.id === 'fill_short_video_clips') {
+                applyMultiClipResults(
+                  err.partialResults as FillMultiClipsResultItem[],
+                  undefined,
+                  false
+                );
+              }
+            }
+            await persistTimelineSnapshot(
+              slug,
+              latestScenesRef.current,
+              `Flash Onayı Bekleniyor (${task.id})`
+            );
+            updateStepState(
+              task.id,
+              'partial',
+              '⏸️ Hydrogen ve Colab şu an meşgul — sizin izniniz olmadan Flash modeline geçilmedi.'
+            );
+            logWarn('Otopilot', `Flash onayı bekleniyor (${task.shortTitle})`, {
+              projectSlug: slug,
+              taskId: task.id,
+              details: err.details,
+            });
+            setActiveBackendPollTask(null);
+            setColabUrlInput(effectiveSettings.customLlmBaseUrl || '');
+            setColabError(null);
+            setFlashApprovalState({
+              task,
+              remainingTasks: [...pendingTasks],
+              effectiveSettings,
+              errorMessage: err.message,
+              details: err.details,
+              showColabUrlEditor: false,
+            });
+            setPhase('flash_approval');
+            notifyWarning(
+              'Otopilot duraklatıldı — onay gerekiyor',
+              'Hem Gemini Hydrogen hem Colab şu an meşgul. Sizin izniniz olmadan Flash kullanılmadı.'
+            );
+            return;
+          }
+
           const msg = err instanceof Error ? err.message : 'Adım çalıştırılırken hata oluştu.';
           anyPartialOrErr = true;
           updateStepState(task.id, 'partial', msg);
@@ -1184,6 +1366,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
       if (runIdRef.current !== myRunId) return;
 
+      if (stopAbortTimerRef.current !== null) {
+        window.clearTimeout(stopAbortTimerRef.current);
+        stopAbortTimerRef.current = null;
+      }
+
       const finishedAtNow = Date.now();
       setActiveBackendPollTask(null);
       setRunFinishedAt(finishedAtNow);
@@ -1195,7 +1382,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         setIsStopping(false);
         setPhase('stopped');
         setRunSummary(
-          `Otopilot güvenli şekilde durduruldu. Tamamlanan ${completedStepsCount} adımın tüm sonuçları timeline.json içine kaydedildi.`
+          `⏹️ Otopilot durduruldu — o ana kadarki ilerleme kaydedildi (${completedStepsCount} tamamlanan adım ve ara kazanımlar timeline.json içine yazıldı).`
         );
         logAction('Otopilot', 'Otopilot kullanıcı tarafından güvenli durduruldu', {
           projectSlug: slug,
@@ -1203,7 +1390,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         });
         notifyWarning(
           'Otopilot durduruldu',
-          'Mevcut ilerleme timeline.json içine güvenle kaydedildi.'
+          'O ana kadarki ilerleme timeline.json içine güvenle kaydedildi.'
         );
         return;
       }
@@ -1239,6 +1426,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       });
     },
     [
+      applyAutoFillResults,
+      applyMultiClipResults,
       buildSnapshot,
       buildCurrentTimelinePayload,
       burnSubtitles,
@@ -1395,6 +1584,13 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       sessionStartedRef.current = false;
       runIdRef.current += 1;
       stopRequestedRef.current = false;
+      if (stopAbortTimerRef.current !== null) {
+        window.clearTimeout(stopAbortTimerRef.current);
+        stopAbortTimerRef.current = null;
+      }
+      activeStepAbortRef.current?.abort();
+      activeStepAbortRef.current = null;
+      setFlashApprovalState(null);
       return;
     }
     if (sessionStartedRef.current) return;
@@ -1470,8 +1666,114 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     if (phase !== 'running' || isStopping) return;
     stopRequestedRef.current = true;
     setIsStopping(true);
-    if (isAiBotRunningRef.current && activeSlugRef.current) {
-      void stopProjectAiStudioBot(activeSlugRef.current).catch(() => undefined);
+    const slug = activeSlugRef.current;
+
+    if (stopAbortTimerRef.current !== null) {
+      window.clearTimeout(stopAbortTimerRef.current);
+      stopAbortTimerRef.current = null;
+    }
+
+    if (slug) {
+      void cancelProjectAutopilot(slug)
+        .catch(() => undefined)
+        .finally(() => {
+          // Ensure frontend fetch aborts promptly if backend hasn't already returned partial JSON
+          if (stopAbortTimerRef.current !== null) {
+            window.clearTimeout(stopAbortTimerRef.current);
+            stopAbortTimerRef.current = null;
+          }
+          stopAbortTimerRef.current = window.setTimeout(() => {
+            activeStepAbortRef.current?.abort();
+            stopAbortTimerRef.current = null;
+          }, 900);
+        });
+      if (isAiBotRunningRef.current) {
+        void stopProjectAiStudioBot(slug).catch(() => undefined);
+      }
+    } else {
+      activeStepAbortRef.current?.abort();
+    }
+
+    // Hard safety cap: guarantee frontend abort within 2 seconds even if cancel endpoint stalls
+    stopAbortTimerRef.current = window.setTimeout(() => {
+      activeStepAbortRef.current?.abort();
+      stopAbortTimerRef.current = null;
+    }, 2000);
+  };
+
+  const buildResumeAutopilotPlan = (tasks: AutopilotTask[]): AutopilotPlan => ({
+    tasks,
+    alreadyDoneSummaries,
+    needsLlm: tasks.some((t) => t.needsLlm),
+    totalTaskCount: tasks.length,
+    totalAffectedItems: tasks.reduce((sum, t) => sum + t.count, 0),
+    llmTaskTitles: tasks.filter((t) => t.needsLlm).map((t) => t.title),
+    summaryHeadline:
+      tasks.length > 0 ? `${tasks.length} adım kaldığı yerden devam ediyor` : 'Tüm adımlar hazır',
+  });
+
+  const handleFlashRetryPrimary = () => {
+    if (!flashApprovalState) return;
+    const resumePlan = buildResumeAutopilotPlan([
+      flashApprovalState.task,
+      ...flashApprovalState.remainingTasks,
+    ]);
+    void runAutopilotPipeline(flashApprovalState.effectiveSettings, resumePlan, {
+      allowFlashForFirstTask: false,
+    });
+  };
+
+  const handleFlashAllowSingleStep = () => {
+    if (!flashApprovalState) return;
+    logAction('Otopilot', `Kullanıcı tek adım için Flash onayı verdi (${flashApprovalState.task.shortTitle})`, {
+      projectSlug: activeSlugRef.current || undefined,
+      taskId: flashApprovalState.task.id,
+    });
+    const resumePlan = buildResumeAutopilotPlan([
+      flashApprovalState.task,
+      ...flashApprovalState.remainingTasks,
+    ]);
+    void runAutopilotPipeline(flashApprovalState.effectiveSettings, resumePlan, {
+      allowFlashForFirstTask: true,
+    });
+  };
+
+  const handleFlashUpdateColabAndResume = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!flashApprovalState) return;
+    const trimmed = colabUrlInput.trim();
+    if (!trimmed || isTestingColabInput) return;
+
+    setIsTestingColabInput(true);
+    setColabError(null);
+    try {
+      const check = await checkColabHealth({
+        url: trimmed,
+        model: flashApprovalState.effectiveSettings.customLlmModel,
+        apiKey: flashApprovalState.effectiveSettings.customLlmApiKey,
+      });
+      if (!check.ok) {
+        setColabError(check.error || 'Colab tüneli yanıt vermedi. URL’yi kontrol edin.');
+        return;
+      }
+
+      const nextSettings: EditorSettings = {
+        ...flashApprovalState.effectiveSettings,
+        customLlmBaseUrl: check.url || trimmed,
+        ...(check.model && !flashApprovalState.effectiveSettings.customLlmModel?.trim()
+          ? { customLlmModel: check.model }
+          : {}),
+      };
+      onUpdateSettings(nextSettings);
+      const resumePlan = buildResumeAutopilotPlan([
+        flashApprovalState.task,
+        ...flashApprovalState.remainingTasks,
+      ]);
+      void runAutopilotPipeline(nextSettings, resumePlan, {
+        allowFlashForFirstTask: false,
+      });
+    } finally {
+      setIsTestingColabInput(false);
     }
   };
 
@@ -1547,13 +1849,15 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   ? 'Sıradaki AI adımları için Colab bağlantısı kontrol ediliyor...'
                   : phase === 'needs_colab'
                     ? 'AI Küratör adımları için bağlantı seçimi gerekiyor.'
-                    : phase === 'running'
-                      ? 'Sadece gereken adımlar sırayla çalıştırılıyor ve her adımda timeline.json kaydediliyor.'
-                      : phase === 'stopped'
-                        ? 'İşlem güvenle durduruldu — tüm ara kazanımlar korundu.'
-                        : isFullyReadyNow
-                          ? 'Tüm otomatik görevler tamamlandı — Final Render’a hazırsınız!'
-                          : 'Otopilot turu tamamlandı.'}
+                    : phase === 'flash_approval'
+                      ? 'Hydrogen ve Colab meşgul — devam etmek için seçiminiz bekleniyor.'
+                      : phase === 'running'
+                        ? 'Sadece gereken adımlar sırayla çalıştırılıyor ve her adımda timeline.json kaydediliyor.'
+                        : phase === 'stopped'
+                          ? '⏹️ Otopilot durduruldu — o ana kadarki ilerleme kaydedildi.'
+                          : isFullyReadyNow
+                            ? 'Tüm otomatik görevler tamamlandı — Final Render’a hazırsınız!'
+                            : 'Otopilot turu tamamlandı.'}
               </p>
             </div>
           </div>
@@ -1661,6 +1965,106 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 </button>
               </div>
             </form>
+          )}
+
+          {/* Flash Fallback Explicit User Approval Box (NEVER auto-fall back to Flash!) */}
+          {phase === 'flash_approval' && flashApprovalState && (
+            <div className="space-y-3.5 rounded-xl border border-amber-400/50 bg-amber-950/25 p-4">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+                <div className="space-y-1">
+                  <p className="text-xs font-semibold leading-relaxed text-amber-100">
+                    ⚠️ Hem Gemini Hydrogen hem Colab şu an meşgul/ulaşılamıyor. Sistem sizin
+                    izniniz olmadan Flash modeline geçmedi.
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-[#CBD5E1]/90">
+                    Duraklatılan adım:{' '}
+                    <strong className="text-white">{flashApprovalState.task.title}</strong>. O ana
+                    kadarki tüm ilerlemeniz <code className="font-mono text-amber-200">timeline.json</code>{' '}
+                    içine güvenle kaydedildi.
+                  </p>
+                  {flashApprovalState.details && (
+                    <p className="rounded bg-black/30 px-2.5 py-1.5 font-mono text-[10px] text-amber-200/85 break-words">
+                      Detay: {flashApprovalState.details}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={isTestingColabInput}
+                  onClick={handleFlashRetryPrimary}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-[#06120D] shadow-sm transition-colors hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  <span>🔄 Hydrogen / Colab ile Tekrar Dene</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isTestingColabInput}
+                  onClick={() =>
+                    setFlashApprovalState((prev) =>
+                      prev ? { ...prev, showColabUrlEditor: !prev.showColabUrlEditor } : prev
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/50 bg-violet-500/20 px-3.5 py-2 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30 disabled:opacity-50"
+                >
+                  <span>🟣 Colab URL Güncelle &amp; Devam Et</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isTestingColabInput}
+                  onClick={handleFlashAllowSingleStep}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
+                >
+                  <span>⚠️ Sadece Bu Adım İçin Flash İzni Ver</span>
+                </button>
+              </div>
+
+              {flashApprovalState.showColabUrlEditor && (
+                <form
+                  onSubmit={(e) => void handleFlashUpdateColabAndResume(e)}
+                  className="space-y-2.5 rounded-lg border border-violet-400/35 bg-[#0B0F17]/80 p-3"
+                >
+                  {colabError && (
+                    <div className="rounded border border-rose-500/35 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
+                      ⚠️ {colabError}
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={colabUrlInput}
+                      onChange={(e) => setColabUrlInput(e.target.value)}
+                      placeholder="https://xxxx-xxxx.trycloudflare.com"
+                      autoComplete="off"
+                      className="flex-1 rounded-lg border border-white/[0.14] bg-[#0B0F17] px-3 py-1.5 font-mono text-xs text-[#F1F5F9] placeholder-[#475569] focus:border-violet-400/70 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!colabUrlInput.trim() || isTestingColabInput}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-violet-500 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-violet-400 disabled:opacity-45"
+                    >
+                      {isTestingColabInput ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>Test Ediliyor...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Link2 className="h-3.5 w-3.5" />
+                          <span>Bağlan &amp; Devam Et</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
           )}
 
           {/* Temporary Gemini mode badge */}

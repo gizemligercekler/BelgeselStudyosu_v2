@@ -79,11 +79,61 @@ export interface CustomLlmTestResponse {
   error?: string;
 }
 
+export class LlmApiError extends Error {
+  code?: string;
+  status?: number;
+  details?: string;
+  partialResults?: unknown[];
+
+  constructor(
+    message: string,
+    opts?: { code?: string; status?: number; details?: string; partialResults?: unknown[] }
+  ) {
+    super(message);
+    this.name = 'LlmApiError';
+    this.code = opts?.code;
+    this.status = opts?.status;
+    this.details = opts?.details;
+    this.partialResults = opts?.partialResults;
+  }
+}
+
+export function isFlashApprovalRequiredClientError(err: unknown): err is LlmApiError {
+  if (!err) return false;
+  return (err as { code?: string })?.code === 'FLASH_APPROVAL_REQUIRED';
+}
+
+export function formatActiveLlmEngineLabel(settings?: EditorSettings): string {
+  const provider = String(settings?.llmProvider || 'gemini');
+  const customModel = (settings?.customLlmModel || '').trim();
+  const customUrl = (settings?.customLlmBaseUrl || '').trim();
+  const geminiModel = (settings?.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+  const geminiDisplay = geminiModel.toLowerCase().includes('hydrogen')
+    ? 'Gemini 4 Hydrogen'
+    : geminiModel;
+
+  if (provider === 'custom_openai') {
+    return customModel ? `Colab (${customModel})` : customUrl ? 'Colab · Özel Sunucu' : 'Colab';
+  }
+  if (provider === 'custom_with_gemini_fallback') {
+    if (customModel) return `Colab (${customModel})`;
+    if (customUrl) return 'Colab · Özel Sunucu';
+    return geminiDisplay;
+  }
+  if (provider === 'gemini_with_custom_fallback') {
+    return customModel ? `${geminiDisplay} / Colab (${customModel})` : `${geminiDisplay} / Colab`;
+  }
+  return geminiDisplay;
+}
+
 /**
  * Builds standard JSON request headers carrying both Gemini API key override and
  * Colab / OpenAI-compatible custom LLM routing settings.
  */
-export function buildLlmJsonHeaders(settings: EditorSettings): Record<string, string> {
+export function buildLlmJsonHeaders(
+  settings: EditorSettings,
+  options?: { allowFlashFallback?: boolean }
+): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -100,6 +150,9 @@ export function buildLlmJsonHeaders(settings: EditorSettings): Record<string, st
   }
   if (settings.customLlmApiKey?.trim()) {
     headers['x-custom-llm-api-key'] = settings.customLlmApiKey.trim();
+  }
+  if (options?.allowFlashFallback === true) {
+    headers['x-allow-flash-fallback'] = 'true';
   }
   return headers;
 }
@@ -272,6 +325,10 @@ interface SingleAttemptFail {
   retryAfterSec?: number;
   reason: string;
   errorMessage: string;
+  code?: string;
+  status?: number;
+  details?: string;
+  partialResults?: unknown[];
 }
 
 const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
@@ -343,19 +400,25 @@ async function runSingleFetch<T>(
     return { ok: true, data: parsedBody as T };
   }
 
+  const errCode = typeof parsedBody?.code === 'string' ? parsedBody.code : undefined;
+  const errDetails = typeof parsedBody?.details === 'string' ? parsedBody.details : undefined;
+  const partialResults = Array.isArray(parsedBody?.results) ? parsedBody.results : undefined;
+  const isFlashApprovalRequired = errCode === 'FLASH_APPROVAL_REQUIRED';
+
   const errMsg =
     (typeof parsedBody?.error === 'string' && parsedBody.error) ||
     `Sunucu hatası (${res.status})`;
-  if (res.status >= 500) {
+  if (res.status >= 500 && !isFlashApprovalRequired) {
     void syncServerErrorCount();
   }
   const isQuotaOrBusy =
-    res.status === 408 ||
-    res.status === 429 ||
-    res.status === 502 ||
-    res.status === 503 ||
-    res.status === 504 ||
-    parsedBody?.retryable === true;
+    !isFlashApprovalRequired &&
+    (res.status === 408 ||
+      res.status === 429 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      res.status === 504 ||
+      parsedBody?.retryable === true);
 
   const rawRetryAfter = Number(parsedBody?.retryAfterSec);
   const retryAfterSec =
@@ -364,8 +427,9 @@ async function runSingleFetch<T>(
       : undefined;
 
   const upstream = Number(parsedBody?.upstreamStatus || res.status);
-  const reason =
-    upstream === 408 || upstream === 499
+  const reason = isFlashApprovalRequired
+    ? 'Kullanıcı Flash onayı gerekiyor'
+    : upstream === 408 || upstream === 499
       ? `Yükleme zaman aşımı (${upstream})`
       : upstream === 500 || upstream === 502 || upstream === 503 || upstream === 504
         ? `Sunucu geçici olarak yoğun (${upstream})`
@@ -378,6 +442,10 @@ async function runSingleFetch<T>(
     retryAfterSec,
     reason,
     errorMessage: errMsg,
+    code: errCode,
+    status: res.status,
+    details: errDetails,
+    partialResults,
   };
 }
 
@@ -469,7 +537,12 @@ async function sendSingleServerManagedPost<T>(
   const result = await runSingleFetch<T>(url, init, label, options?.signal);
   options?.onRetryWait?.(null);
   if (!result.ok) {
-    throw new Error(result.errorMessage);
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+      partialResults: result.partialResults,
+    });
   }
   return result.data;
 }
@@ -646,9 +719,11 @@ export async function transcribeAudioInChunks(
   return allSegments.sort((a, b) => a.startSec - b.startSec);
 }
 
-function buildAlignmentModelChain(preferredModel?: string): string[] {
+function buildAlignmentModelChain(preferredModel?: string, allowFlashFallback = false): string[] {
   const primary = preferredModel?.trim() || 'gemini-4-hydrogen';
-  const order = [primary, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
+  const order = allowFlashFallback
+    ? [primary, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.8-flash']
+    : [/flash/i.test(primary) ? 'gemini-4-hydrogen' : primary, 'gemini-4-hydrogen'];
   return Array.from(new Set(order));
 }
 
@@ -900,14 +975,15 @@ export async function generateScenePlanWithHydrogen(
         }
       : undefined;
 
+    const activeEngineLabel = formatActiveLlmEngineLabel(settings);
     options?.onProgress?.({
       currentBlock: bIdx + 1,
       totalBlocks: windows.length,
       generatedCount: allScenes.length,
       message:
         windows.length === 1
-          ? `Gemini 4 Hydrogen ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn) ve promptlar yazılıyor...`
-          : `Gemini 4 Hydrogen ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn): Bölüm ${bIdx + 1}/${windows.length}...`,
+          ? `${activeEngineLabel} ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn) ve promptlar yazılıyor...`
+          : `${activeEngineLabel} ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn): Bölüm ${bIdx + 1}/${windows.length}...`,
     });
 
     const startOrderNumber = allScenes.length + 1;
@@ -2265,6 +2341,7 @@ export interface AutoFillProjectStockResponse {
   convertedToMotionBackdropCount?: number;
   convertedToLivingPhotoCount?: number;
   aiCuratorUsed?: boolean;
+  cancelled?: boolean;
   modelUsed?: string;
   summaryText?: string;
   warnings: string[];
@@ -2278,11 +2355,15 @@ export async function autoFillProjectStock(
     StudioFlowSettings,
     'pexelsApiKey' | 'pixabayApiKey' | 'preferLocalLibrary' | 'aiMediaCuratorEnabled'
   >,
-  settings?: EditorSettings
+  settings?: EditorSettings,
+  options?: { signal?: AbortSignal; allowFlashFallback?: boolean }
 ): Promise<AutoFillProjectStockResponse> {
   const headers: Record<string, string> = settings
-    ? buildLlmJsonHeaders(settings)
-    : { 'Content-Type': 'application/json' };
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    : {
+        'Content-Type': 'application/json',
+        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+      };
   if (studioFlow?.pexelsApiKey?.trim()) {
     headers['x-pexels-key'] = studioFlow.pexelsApiKey.trim();
   }
@@ -2298,6 +2379,7 @@ export async function autoFillProjectStock(
         projectSlug,
         preferLocalLibrary: studioFlow?.preferLocalLibrary !== false,
         aiMediaCuratorEnabled: studioFlow?.aiMediaCuratorEnabled !== false,
+        ...(options?.allowFlashFallback === true ? { allowFlashFallback: true } : {}),
         ...(settings?.alignmentModel ? { model: settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
@@ -2316,10 +2398,16 @@ export async function autoFillProjectStock(
         })),
       }),
     },
-    'Otomatik stok medya doldurma'
+    'Otomatik stok medya doldurma',
+    options?.signal
   );
   if (!result.ok) {
-    throw new Error(result.errorMessage);
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+      partialResults: result.partialResults,
+    });
   }
   return result.data;
 }
@@ -2355,6 +2443,7 @@ export interface FillMultiClipsResponse {
   convertedToLivingPhotoCount?: number;
   timelineSaved: boolean;
   aiCuratorUsed: boolean;
+  cancelled?: boolean;
   modelUsed?: string;
   summaryText?: string;
   warnings: string[];
@@ -2366,11 +2455,14 @@ export async function fillShortVideoMultiClips(
   scenes: TimelineScene[],
   studioFlow?: Pick<StudioFlowSettings, 'aiMediaCuratorEnabled'>,
   settings?: EditorSettings,
-  options?: { skipBudgetChecked?: boolean }
+  options?: { skipBudgetChecked?: boolean; signal?: AbortSignal; allowFlashFallback?: boolean }
 ): Promise<FillMultiClipsResponse> {
   const headers: Record<string, string> = settings
-    ? buildLlmJsonHeaders(settings)
-    : { 'Content-Type': 'application/json' };
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    : {
+        'Content-Type': 'application/json',
+        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+      };
   const result = await runSingleFetch<FillMultiClipsResponse>(
     '/api/stock/fill-multi-clips',
     {
@@ -2380,6 +2472,7 @@ export async function fillShortVideoMultiClips(
         projectSlug,
         aiMediaCuratorEnabled: studioFlow?.aiMediaCuratorEnabled !== false,
         ...(options?.skipBudgetChecked === true ? { skipBudgetChecked: true } : {}),
+        ...(options?.allowFlashFallback === true ? { allowFlashFallback: true } : {}),
         ...(settings?.alignmentModel ? { model: settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
@@ -2397,10 +2490,16 @@ export async function fillShortVideoMultiClips(
         })),
       }),
     },
-    'Kısa videolara 2. klip ekleme'
+    'Kısa videolara 2. klip ekleme',
+    options?.signal
   );
   if (!result.ok) {
-    throw new Error(result.errorMessage);
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+      partialResults: result.partialResults,
+    });
   }
   return result.data;
 }
@@ -2502,11 +2601,15 @@ export async function renderProjectMotionGraphics(
     sceneId?: string | number;
     force?: boolean;
   },
-  settings?: EditorSettings
+  settings?: EditorSettings,
+  options?: { signal?: AbortSignal; allowFlashFallback?: boolean }
 ): Promise<RenderMotionResponse> {
   const headers = settings
-    ? buildLlmJsonHeaders(settings)
-    : { 'Content-Type': 'application/json' };
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    : {
+        'Content-Type': 'application/json',
+        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+      };
   const result = await runSingleFetch<RenderMotionResponse>(
     `/api/projects/${encodeURIComponent(projectSlug)}/render-motion`,
     {
@@ -2514,10 +2617,16 @@ export async function renderProjectMotionGraphics(
       headers,
       body: JSON.stringify(payload),
     },
-    'Animasyon render'
+    'Animasyon render',
+    options?.signal
   );
   if (!result.ok) {
-    throw new Error(result.errorMessage);
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+      partialResults: result.partialResults,
+    });
   }
   return result.data;
 }
@@ -3027,6 +3136,24 @@ export async function getAutopilotProgress(
   }
 }
 
+export async function cancelProjectAutopilot(
+  projectSlug: string
+): Promise<{ ok: boolean; cancelled: boolean; abortedCount?: number }> {
+  const cleanSlug = String(projectSlug || '').trim();
+  if (!cleanSlug) return { ok: false, cancelled: false };
+  try {
+    const result = await runSingleFetch<{ ok: boolean; cancelled: boolean; abortedCount?: number }>(
+      `/api/projects/${encodeURIComponent(cleanSlug)}/autopilot-cancel`,
+      { method: 'POST' },
+      'Otopilot backend iptal isteği'
+    );
+    if (!result.ok) return { ok: false, cancelled: false };
+    return result.data;
+  } catch {
+    return { ok: false, cancelled: false };
+  }
+}
+
 export async function fetchAiStudioBotStatus(
   projectSlug: string
 ): Promise<AiStudioBotStatusResponse> {
@@ -3083,6 +3210,7 @@ export interface FillMissingAiFromArchiveResponse {
   motionBackdropQueuedAiCount?: number;
   libraryItemCount: number;
   aiCuratorUsed?: boolean;
+  cancelled?: boolean;
   modelUsed?: string;
   warning?: string;
   warnings?: string[];
@@ -3095,11 +3223,16 @@ export async function fillMissingAiScenesFromArchive(
   options?: {
     settings?: EditorSettings;
     aiMediaCuratorEnabled?: boolean;
+    signal?: AbortSignal;
+    allowFlashFallback?: boolean;
   }
 ): Promise<FillMissingAiFromArchiveResponse> {
   const headers: Record<string, string> = options?.settings
-    ? buildLlmJsonHeaders(options.settings)
-    : { 'Content-Type': 'application/json' };
+    ? buildLlmJsonHeaders(options.settings, { allowFlashFallback: options?.allowFlashFallback })
+    : {
+        'Content-Type': 'application/json',
+        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+      };
   const result = await runSingleFetch<FillMissingAiFromArchiveResponse>(
     '/api/local-library/fill-missing-ai-scenes',
     {
@@ -3108,6 +3241,7 @@ export async function fillMissingAiScenesFromArchive(
       body: JSON.stringify({
         projectSlug,
         aiMediaCuratorEnabled: options?.aiMediaCuratorEnabled !== false,
+        ...(options?.allowFlashFallback === true ? { allowFlashFallback: true } : {}),
         ...(options?.settings?.alignmentModel ? { model: options.settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
@@ -3127,10 +3261,16 @@ export async function fillMissingAiScenesFromArchive(
         })),
       }),
     },
-    'Kendi Arşivim eksik YZ sahneleri ön-taraması'
+    'Kendi Arşivim eksik YZ sahneleri ön-taraması',
+    options?.signal
   );
   if (!result.ok) {
-    throw new Error(result.errorMessage);
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+      partialResults: result.partialResults,
+    });
   }
   return result.data;
 }
