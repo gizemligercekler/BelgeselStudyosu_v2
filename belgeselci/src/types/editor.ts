@@ -370,6 +370,8 @@ export interface TimelineScene {
   startSegIdx?: number;
   endSegIdx?: number;
   transcriptSnippet?: string;
+  /** Infinite-loop protection: true once Autopilot already checked 2nd/3rd clip budget and no additional clip was available */
+  clipBudgetChecked?: boolean;
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';

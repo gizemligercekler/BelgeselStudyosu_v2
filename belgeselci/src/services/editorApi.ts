@@ -136,6 +136,51 @@ export async function testCustomLlmConnection(params: {
   }
 }
 
+export interface CheckColabResponse {
+  ok: boolean;
+  url: string;
+  model?: string;
+  models?: string[];
+  latencyMs?: number;
+  error?: string;
+}
+
+export async function checkColabHealth(params: {
+  url: string;
+  model?: string;
+  apiKey?: string;
+}): Promise<CheckColabResponse> {
+  try {
+    const res = await fetch('/api/llm/check-colab', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: (params.url || '').trim(),
+        model: (params.model || '').trim(),
+        apiKey: (params.apiKey || '').trim(),
+      }),
+    });
+    const text = await res.text();
+    const parsed = JSON.parse(text) as Partial<CheckColabResponse>;
+    return {
+      ok: Boolean(parsed.ok),
+      url: String(parsed.url || params.url || '').trim(),
+      ...(parsed.model ? { model: String(parsed.model) } : {}),
+      models: Array.isArray(parsed.models) ? parsed.models : [],
+      ...(typeof parsed.latencyMs === 'number' ? { latencyMs: parsed.latencyMs } : {}),
+      ...(parsed.error ? { error: String(parsed.error) } : {}),
+    };
+  } catch {
+    return {
+      ok: false,
+      url: (params.url || '').trim(),
+      models: [],
+      error: 'Stüdyo sunucusuyla Colab sağlık kontrolü yapılamadı.',
+    };
+  }
+}
+
 export async function fetchServerHealth(): Promise<ServerHealth> {
   try {
     const res = await fetch('/api/health', { credentials: 'same-origin' });
@@ -2288,7 +2333,8 @@ export async function fillShortVideoMultiClips(
   projectSlug: string,
   scenes: TimelineScene[],
   studioFlow?: Pick<StudioFlowSettings, 'aiMediaCuratorEnabled'>,
-  settings?: EditorSettings
+  settings?: EditorSettings,
+  options?: { skipBudgetChecked?: boolean }
 ): Promise<FillMultiClipsResponse> {
   const headers: Record<string, string> = settings
     ? buildLlmJsonHeaders(settings)
@@ -2301,6 +2347,7 @@ export async function fillShortVideoMultiClips(
       body: JSON.stringify({
         projectSlug,
         aiMediaCuratorEnabled: studioFlow?.aiMediaCuratorEnabled !== false,
+        ...(options?.skipBudgetChecked === true ? { skipBudgetChecked: true } : {}),
         ...(settings?.alignmentModel ? { model: settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
@@ -2314,6 +2361,7 @@ export async function fillShortVideoMultiClips(
           videoClips: sc.videoClips,
           stockQueries: sc.stockQueries,
           imagePrompt: sc.imagePrompt,
+          ...(sc.clipBudgetChecked === true ? { clipBudgetChecked: true } : {}),
         })),
       }),
     },

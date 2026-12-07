@@ -78,6 +78,7 @@ export interface ExportTimelinePayload {
     status?: SceneAssetStatus;
     era?: string;
     imagePrompt?: string;
+    clipBudgetChecked?: boolean;
   }>;
 }
 
@@ -376,6 +377,7 @@ export function buildTimelineJson(
       ...(sc.status ? { status: sc.status } : {}),
       ...(sc.era ? { era: sc.era } : {}),
       ...(sc.imagePrompt ? { imagePrompt: sc.imagePrompt } : {}),
+      ...(sc.clipBudgetChecked === true ? { clipBudgetChecked: true } : {}),
     })),
   };
 }

@@ -43,6 +43,8 @@ export interface QualityAuditStats {
   missingAiVideoCount: number;
   missingStockCount: number;
   shortStockVideoCount: number;
+  unresolvedShortStockVideoCount: number;
+  missingMotionBackdropCount: number;
   totalMotionScenes: number;
   renderedMotionScenes: number;
   unrenderedMotionScenes: number;
@@ -94,8 +96,42 @@ export interface WorkflowStepEvaluation {
   };
 }
 
+export type AutopilotTaskId =
+  | 'fix_timing'
+  | 'fetch_missing_stock'
+  | 'fill_short_video_clips'
+  | 'generate_missing_ai_images'
+  | 'render_missing_animations';
+
+export interface AutopilotTask {
+  id: AutopilotTaskId;
+  order: 1 | 2 | 3 | 4 | 5;
+  title: string;
+  shortTitle: string;
+  description: string;
+  count: number;
+  unitLabel: string;
+  needsLlm: boolean;
+  engineLabel: string;
+  sceneIds: string[];
+  sceneOrders: number[];
+}
+
+export interface AutopilotPlan {
+  tasks: AutopilotTask[];
+  alreadyDoneSummaries: string[];
+  totalTaskCount: number;
+  totalAffectedItems: number;
+  needsLlm: boolean;
+  llmTaskTitles: string[];
+  summaryHeadline: string;
+}
+
 export interface WorkflowGuideEvaluation {
   audit: QualityAuditResult;
+  autopilotPlan: AutopilotPlan;
+  autopilotTasks: AutopilotTask[];
+  recommendedAutopilotCta: string | null;
   steps: WorkflowStepEvaluation[];
   recommendedStepId: WorkflowStepId;
   completedCount: number;
@@ -169,6 +205,50 @@ function isCustomHtmlMotion(sc: TimelineScene): boolean {
     Boolean(spec.customHtmlPath?.trim()) ||
     Boolean(spec.inlineHtml?.trim())
   );
+}
+
+function isMotionSceneMissingAiBackdrop(sc: TimelineScene): boolean {
+  if (resolveMediaTypeKey(sc) !== 'motion_graphic') return false;
+  const data = sc.motionSpec?.data;
+  if (!data || typeof data !== 'object') return false;
+  if (data.needsAiBackdrop !== true) return false;
+  const imgPath =
+    (typeof data.imagePath === 'string' && data.imagePath.trim()) ||
+    (typeof data.backgroundImage === 'string' && data.backgroundImage.trim()) ||
+    '';
+  return !imgPath;
+}
+
+function isShortStockVideoChecked(sc: TimelineScene): boolean {
+  return Boolean(
+    sc.clipBudgetChecked === true ||
+      (sc as TimelineScene & { autopilotChecked?: boolean }).autopilotChecked === true
+  );
+}
+
+function getShortStockVideoCoverage(
+  sc: TimelineScene,
+  durationSec: number
+): { isShort: boolean; totalClipDur: number; clipCount: number } {
+  if (resolveMediaTypeKey(sc) !== 'stock_video' || durationSec <= 0) {
+    return { isShort: false, totalClipDur: 0, clipCount: 0 };
+  }
+  const clips = Array.isArray(sc.videoClips) ? sc.videoClips : [];
+  if (clips.length === 0) {
+    return { isShort: false, totalClipDur: 0, clipCount: 0 };
+  }
+  const knownClips = clips.filter(
+    (c) => typeof c?.durationSec === 'number' && Number.isFinite(c.durationSec) && c.durationSec > 0
+  );
+  if (knownClips.length !== clips.length || knownClips.length === 0) {
+    return { isShort: false, totalClipDur: 0, clipCount: clips.length };
+  }
+  const totalClipDur = knownClips.reduce((sum, c) => sum + Number(c.durationSec || 0), 0);
+  return {
+    isShort: totalClipDur < durationSec * 0.78,
+    totalClipDur,
+    clipCount: clips.length,
+  };
 }
 
 function isMotionSceneRendered(sc: TimelineScene): boolean {
@@ -265,6 +345,8 @@ export function auditProjectQuality(snapshot: WorkflowProjectSnapshot): QualityA
     missingAiVideoCount: 0,
     missingStockCount: 0,
     shortStockVideoCount: 0,
+    unresolvedShortStockVideoCount: 0,
+    missingMotionBackdropCount: 0,
     totalMotionScenes: 0,
     renderedMotionScenes: 0,
     unrenderedMotionScenes: 0,
@@ -294,6 +376,9 @@ export function auditProjectQuality(snapshot: WorkflowProjectSnapshot): QualityA
       stats.totalMotionScenes += 1;
       if (isCustomHtmlMotion(sc)) {
         stats.customHtmlScenes += 1;
+      }
+      if (isMotionSceneMissingAiBackdrop(sc)) {
+        stats.missingMotionBackdropCount += 1;
       }
       if (isMotionSceneRendered(sc)) {
         stats.renderedMotionScenes += 1;
@@ -522,29 +607,40 @@ export function auditProjectQuality(snapshot: WorkflowProjectSnapshot): QualityA
     }
 
     // 6. Short stock_video check (total clip duration < 78% of scene duration)
-    if (mediaType === 'stock_video' && durationSec > 0 && Array.isArray(sc.videoClips) && sc.videoClips.length > 0) {
-      const knownClips = sc.videoClips.filter(
-        (c) => typeof c?.durationSec === 'number' && Number.isFinite(c.durationSec) && c.durationSec > 0
-      );
-      if (knownClips.length === sc.videoClips.length && knownClips.length > 0) {
-        const totalClipDur = knownClips.reduce((sum, c) => sum + Number(c.durationSec || 0), 0);
-        if (totalClipDur < durationSec * 0.78) {
-          stats.shortStockVideoCount += 1;
-          issues.push({
-            id: `short_stock_${sc.id || orderNum}`,
-            severity: 'optional',
-            category: 'short_video_clip',
-            sceneIndex: i,
-            orderNumber: orderNum,
-            sceneId: sc.id,
-            title: `Sahne #${orderNum} — Kısa stok video (${totalClipDur.toFixed(1)} sn / ${durationSec.toFixed(1)} sn)`,
-            explanation:
-              "Render motoru 0.74x + tpad ile kurtarır; isterseniz '🔗 Kısa Videolara 2. Klip Ekle' ile daha akıcı yapabilir veya direkt geçebilirsiniz.",
-            actionHint:
-              "İsteğe bağlı: Zaman Çizelgesinde '🔗 Kısa Videolara 2. Klip Ekle' butonuna tıklayın veya geçin.",
-            canSkip: true,
-          });
-        }
+    const shortInfo = getShortStockVideoCoverage(sc, durationSec);
+    if (shortInfo.isShort) {
+      stats.shortStockVideoCount += 1;
+      const alreadyChecked = isShortStockVideoChecked(sc);
+      if (alreadyChecked) {
+        issues.push({
+          id: `short_stock_${sc.id || orderNum}`,
+          severity: 'ignore',
+          category: 'short_video_clip',
+          sceneIndex: i,
+          orderNumber: orderNum,
+          sceneId: sc.id,
+          title: `Sahne #${orderNum} — Kısa stok video (otopilot kontrol edildi: ${shortInfo.totalClipDur.toFixed(1)} sn / ${durationSec.toFixed(1)} sn)`,
+          explanation:
+            'Otopilot arşivde uygun ek klip aradı; uygun klip bulunamadığı için render motoru 0-loop slow-mo + Ken Burns ile koruyacaktır.',
+          actionHint: 'İşlem gerekmez — dilerseniz sahne kartından el ile yeni klip seçebilirsiniz.',
+          canSkip: true,
+        });
+      } else {
+        stats.unresolvedShortStockVideoCount += 1;
+        issues.push({
+          id: `short_stock_${sc.id || orderNum}`,
+          severity: 'optional',
+          category: 'short_video_clip',
+          sceneIndex: i,
+          orderNumber: orderNum,
+          sceneId: sc.id,
+          title: `Sahne #${orderNum} — Kısa stok video (${shortInfo.totalClipDur.toFixed(1)} sn / ${durationSec.toFixed(1)} sn)`,
+          explanation:
+            'Klip süre kapsamı %78 altında; Otopilot bu sahneye otomatik 2./3. klip ekleyebilir veya gerekirse Canlanan Fotoğraf animasyonuna dönüştürebilir.',
+          actionHint:
+            "🚀 Otopilotu başlatın — kısa videolara 2./3. klip otomatik eklenecektir.",
+          canSkip: false,
+        });
       }
     }
   }
@@ -610,12 +706,258 @@ const TIMING_CRITICAL_CATEGORIES = new Set<QualityIssueCategory>([
   'giant_scene',
 ]);
 
+const AUTOPILOT_FIXABLE_TIMING_CATEGORIES = new Set<QualityIssueCategory>([
+  'broken_timing',
+  'timing_gap',
+]);
+
+/**
+ * Pure deterministic Autopilot planner: inspects project state and returns ONLY
+ * the automated tasks actually needed, in safe execution order:
+ * 1. `fix_timing` (0-AI Lokal, needsLlm: false)
+ * 2. `fetch_missing_stock` (AI Küratör / Stok, needsLlm: true)
+ * 3. `fill_short_video_clips` (2./3. Klip veya Canlanan Fotoğraf, needsLlm: true)
+ * 4. `generate_missing_ai_images` (Eksik ai_image veya needsAiBackdrop, AIStudioBot, needsLlm: false)
+ * 5. `render_missing_animations` (Lokal Motion Motoru, needsLlm: false)
+ */
+export function computeAutopilotPlan(
+  snapshot: WorkflowProjectSnapshot,
+  existingAudit?: QualityAuditResult
+): AutopilotPlan {
+  const scenes = Array.isArray(snapshot.scenes) ? snapshot.scenes : [];
+  if (scenes.length === 0) {
+    return {
+      tasks: [],
+      alreadyDoneSummaries: [],
+      totalTaskCount: 0,
+      totalAffectedItems: 0,
+      needsLlm: false,
+      llmTaskTitles: [],
+      summaryHeadline: 'Otopilot için önce sahne planı oluşturulmalıdır.',
+    };
+  }
+
+  const audit = existingAudit ?? auditProjectQuality(snapshot);
+  const uploadedNames =
+    snapshot.uploadedImageFilenames instanceof Set
+      ? snapshot.uploadedImageFilenames
+      : new Set(Array.isArray(snapshot.uploadedImageFilenames) ? snapshot.uploadedImageFilenames : []);
+
+  const tasks: AutopilotTask[] = [];
+  const alreadyDoneSummaries: string[] = [];
+
+  // 1. fix_timing — Critical broken timing / boundary gap-overlap / >1.5s transcript drift
+  const timingIssueSceneIds = new Set<string>();
+  const timingIssueOrders = new Set<number>();
+  for (const issue of audit.critical) {
+    if (!AUTOPILOT_FIXABLE_TIMING_CATEGORIES.has(issue.category)) continue;
+    if (issue.sceneId) timingIssueSceneIds.add(issue.sceneId);
+    if (typeof issue.orderNumber === 'number') timingIssueOrders.add(issue.orderNumber);
+  }
+  const timingCount = Math.max(timingIssueSceneIds.size, timingIssueOrders.size);
+  if (timingCount > 0) {
+    tasks.push({
+      id: 'fix_timing',
+      order: 1,
+      title: `Kritik zaman kaymasını düzelt (${timingCount} sahne)`,
+      shortTitle: 'Oto-Senkron & Zamanlama',
+      description:
+        'Bozuk aralıkları, 1.5 sn üstü sahne kopmalarını ve transkript kaymalarını 0-AI lokal senkron motoruyla hizalar.',
+      count: timingCount,
+      unitLabel: `${timingCount} kritik kayma`,
+      needsLlm: false,
+      engineLabel: '0-AI Lokal',
+      sceneIds: Array.from(timingIssueSceneIds),
+      sceneOrders: Array.from(timingIssueOrders).sort((a, b) => a - b),
+    });
+  } else {
+    alreadyDoneSummaries.push('Zamanlama ve sahne sınırları dengeli');
+  }
+
+  // Scan scenes once for tasks 2, 3, 4, 5
+  const missingStockIds: string[] = [];
+  const missingStockOrders: number[] = [];
+  const shortVideoIds: string[] = [];
+  const shortVideoOrders: number[] = [];
+  const missingAiImageIds: string[] = [];
+  const missingAiImageOrders: number[] = [];
+  const unrenderedMotionIds: string[] = [];
+  const unrenderedMotionOrders: number[] = [];
+  let totalStockCount = 0;
+  let totalStockVideoCount = 0;
+  let totalAiImageOrBackdropCount = 0;
+  let totalMotionCount = 0;
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const orderNum = Number(sc.orderNumber) || i + 1;
+    const sid = sc.id || `scene_${orderNum}`;
+    const mediaType = resolveMediaTypeKey(sc);
+    const startSec = Number(sc.startSec);
+    const endSec = Number(sc.endSec);
+    const rawDuration =
+      Number.isFinite(startSec) && Number.isFinite(endSec)
+        ? endSec - startSec
+        : Number(sc.durationSec) || 0;
+    const durationSec = Math.max(0, Number.isFinite(rawDuration) ? rawDuration : 0);
+
+    if (mediaType === 'stock_video' || mediaType === 'stock_image' || mediaType === 'stock_photo') {
+      totalStockCount += 1;
+      if (mediaType === 'stock_video') totalStockVideoCount += 1;
+      const ready = isNonMotionMediaReady(sc, mediaType, uploadedNames);
+      if (!ready) {
+        missingStockIds.push(sid);
+        missingStockOrders.push(orderNum);
+      } else if (mediaType === 'stock_video') {
+        const shortInfo = getShortStockVideoCoverage(sc, durationSec);
+        if (shortInfo.isShort && !isShortStockVideoChecked(sc)) {
+          shortVideoIds.push(sid);
+          shortVideoOrders.push(orderNum);
+        }
+      }
+    } else if (mediaType === 'ai_image') {
+      totalAiImageOrBackdropCount += 1;
+      if (!isNonMotionMediaReady(sc, mediaType, uploadedNames)) {
+        missingAiImageIds.push(sid);
+        missingAiImageOrders.push(orderNum);
+      }
+    } else if (mediaType === 'motion_graphic') {
+      totalMotionCount += 1;
+      if (isMotionSceneMissingAiBackdrop(sc)) {
+        totalAiImageOrBackdropCount += 1;
+        missingAiImageIds.push(sid);
+        missingAiImageOrders.push(orderNum);
+      }
+      if (!isMotionSceneRendered(sc)) {
+        unrenderedMotionIds.push(sid);
+        unrenderedMotionOrders.push(orderNum);
+      }
+    }
+  }
+
+  // 2. fetch_missing_stock
+  if (missingStockIds.length > 0) {
+    tasks.push({
+      id: 'fetch_missing_stock',
+      order: 2,
+      title: `Eksik doğal medyaları bul (${missingStockIds.length} sahne)`,
+      shortTitle: 'Eksik Doğal Medyalar',
+      description:
+        'Eksik Doğal Video ve Doğal Resim sahnelerini Kendi Arşivim ve Pexels/Pixabay kaynaklarından AI Küratör ile eşleştirir.',
+      count: missingStockIds.length,
+      unitLabel: `${missingStockIds.length} doğal medya`,
+      needsLlm: true,
+      engineLabel: 'AI Küratör (Colab / Gemini)',
+      sceneIds: missingStockIds,
+      sceneOrders: missingStockOrders,
+    });
+  } else if (totalStockCount > 0) {
+    alreadyDoneSummaries.push(`Doğal medya sahneleri tam (${totalStockCount}/${totalStockCount})`);
+  }
+
+  // 3. fill_short_video_clips
+  if (shortVideoIds.length > 0) {
+    tasks.push({
+      id: 'fill_short_video_clips',
+      order: 3,
+      title: `Kısa videolara otomatik 2./3. klip ekle (${shortVideoIds.length} sahne)`,
+      shortTitle: 'Kısa Videolara 2./3. Klip',
+      description:
+        'Süre kapsamı %78 altındaki Doğal Video sahnelerine tekrarsız 2./3. klip ekler; klip bulunamayanları işaretler veya Canlanan Fotoğraf yapar.',
+      count: shortVideoIds.length,
+      unitLabel: `${shortVideoIds.length} kısa video`,
+      needsLlm: true,
+      engineLabel: 'AI Küratör (Colab / Gemini)',
+      sceneIds: shortVideoIds,
+      sceneOrders: shortVideoOrders,
+    });
+  } else if (totalStockVideoCount > 0) {
+    alreadyDoneSummaries.push('Kısa video klip kapsamları tamamlandı');
+  }
+
+  // 4. generate_missing_ai_images
+  if (missingAiImageIds.length > 0) {
+    tasks.push({
+      id: 'generate_missing_ai_images',
+      order: 4,
+      title: `Eksik YZ görsellerini üret (${missingAiImageIds.length} görsel)`,
+      shortTitle: 'YZ Görsel Üretimi',
+      description:
+        'Eksik YZ Resim ve arka plan bekleyen animasyon sahneleri için AIStudioBot üzerinden görselleri üretir ve otomatik senkronize eder.',
+      count: missingAiImageIds.length,
+      unitLabel: `${missingAiImageIds.length} YZ görsel`,
+      needsLlm: false,
+      engineLabel: 'AIStudioBot (Chrome)',
+      sceneIds: missingAiImageIds,
+      sceneOrders: missingAiImageOrders,
+    });
+  } else if (totalAiImageOrBackdropCount > 0) {
+    alreadyDoneSummaries.push('YZ görselleri eksiksiz hazır');
+  }
+
+  // 5. render_missing_animations
+  if (unrenderedMotionIds.length > 0) {
+    tasks.push({
+      id: 'render_missing_animations',
+      order: 5,
+      title: `Eksik animasyonları render et (${unrenderedMotionIds.length} sahne)`,
+      shortTitle: 'Animasyon Render',
+      description:
+        'Render edilmemiş animasyon (motion_graphic) sahnelerini bilgisayarınızda 1080p 30fps MP4 olarak sırayla üretir.',
+      count: unrenderedMotionIds.length,
+      unitLabel: `${unrenderedMotionIds.length} animasyon`,
+      needsLlm: false,
+      engineLabel: 'Lokal Motor',
+      sceneIds: unrenderedMotionIds,
+      sceneOrders: unrenderedMotionOrders,
+    });
+  } else if (totalMotionCount > 0) {
+    alreadyDoneSummaries.push(`Tüm animasyonlar render edildi (${totalMotionCount}/${totalMotionCount})`);
+  }
+
+  const totalAffectedItems = tasks.reduce((sum, t) => sum + t.count, 0);
+  const llmTasks = tasks.filter((t) => t.needsLlm);
+  const needsLlm = llmTasks.length > 0;
+  const llmTaskTitles = llmTasks.map((t) => t.title);
+
+  let summaryHeadline = 'Tüm otomatik görevler tamamlandı.';
+  if (tasks.length === 1) {
+    const only = tasks[0];
+    if (only.id === 'fill_short_video_clips') {
+      summaryHeadline = `${only.count} kısa video sahnesine otomatik 2./3. klip eklenecek — Otopilotu başlatın`;
+    } else if (only.id === 'fetch_missing_stock') {
+      summaryHeadline = `${only.count} eksik doğal medya sahnesi otomatik doldurulacak — Otopilotu başlatın`;
+    } else if (only.id === 'render_missing_animations') {
+      summaryHeadline = `${only.count} animasyon sahnesi lokal motorda otomatik render edilecek — Otopilotu başlatın`;
+    } else if (only.id === 'generate_missing_ai_images') {
+      summaryHeadline = `${only.count} eksik YZ görseli AIStudioBot ile otomatik üretilecek — Otopilotu başlatın`;
+    } else {
+      summaryHeadline = `${only.count} kritik zaman kayması 0-AI lokal senkronla düzeltilecek — Otopilotu başlatın`;
+    }
+  } else if (tasks.length > 1) {
+    const parts = tasks.map((t) => t.unitLabel).join(' · ');
+    summaryHeadline = `${tasks.length} otomatik görev bekliyor (${parts}) — Otopilotu başlatın`;
+  }
+
+  return {
+    tasks,
+    alreadyDoneSummaries,
+    totalTaskCount: tasks.length,
+    totalAffectedItems,
+    needsLlm,
+    llmTaskTitles,
+    summaryHeadline,
+  };
+}
+
 /**
  * Evaluates the 5 flexible production workflow steps from current project state,
  * picks the most logical `recommendedStepId`, and explains what is already ready vs skippable.
  */
 export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): WorkflowGuideEvaluation {
   const audit = auditProjectQuality(snapshot);
+  const autopilotPlan = computeAutopilotPlan(snapshot, audit);
+  const autopilotTasks = autopilotPlan.tasks;
   const scenes = Array.isArray(snapshot.scenes) ? snapshot.scenes : [];
   const transcript = Array.isArray(snapshot.transcriptSegments) ? snapshot.transcriptSegments : [];
   const chapters = Array.isArray(snapshot.chapterTitles) ? snapshot.chapterTitles : [];
@@ -680,11 +1022,12 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
   const {
     readyMediaScenes,
     totalScenes,
-    missingMediaScenes,
     missingAiImageCount,
     missingAiVideoCount,
     missingStockCount,
     shortStockVideoCount,
+    unresolvedShortStockVideoCount,
+    missingMotionBackdropCount,
     totalMotionScenes,
     renderedMotionScenes,
     unrenderedMotionScenes,
@@ -695,7 +1038,11 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
   const nonMotionTotal = totalScenes - totalMotionScenes;
   const nonMotionMissing = missingAiImageCount + missingAiVideoCount + missingStockCount;
   const nonMotionReady = Math.max(0, nonMotionTotal - nonMotionMissing);
-  const step3Done = hasTimelineScenes && nonMotionMissing === 0;
+  const step3Done =
+    hasTimelineScenes &&
+    nonMotionMissing === 0 &&
+    unresolvedShortStockVideoCount === 0 &&
+    missingMotionBackdropCount === 0;
   const step3Details: string[] = [];
   if (hasTimelineScenes) {
     step3Details.push(`Genel medya durumu: ${readyMediaScenes}/${totalScenes} sahne hazır`);
@@ -707,12 +1054,21 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
         `Eksik YZ medya: ${missingAiImageCount} YZ Resim${missingAiVideoCount > 0 ? `, ${missingAiVideoCount} YZ Video` : ''}`
       );
     }
+    if (missingMotionBackdropCount > 0) {
+      step3Details.push(
+        `Arka plan görseli bekleyen animasyon: ${missingMotionBackdropCount} sahne (AIStudioBot)`
+      );
+    }
     if (missingStockCount > 0) {
       step3Details.push(`Eksik doğal stok sahnesi: ${missingStockCount} sahne`);
     }
-    if (shortStockVideoCount > 0) {
+    if (unresolvedShortStockVideoCount > 0) {
       step3Details.push(
-        `İsteğe bağlı 2. klip adayı: ${shortStockVideoCount} kısa Doğal Video sahnesi (geçilebilir)`
+        `Otopilot görevi: ${unresolvedShortStockVideoCount} kısa Doğal Video sahnesine 2./3. klip eklenecek`
+      );
+    } else if (shortStockVideoCount > 0) {
+      step3Details.push(
+        `${shortStockVideoCount} kısa Doğal Video sahnesi otopilot tarafından kontrol edildi (0-loop slow-mo korumalı)`
       );
     }
   } else {
@@ -740,12 +1096,13 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
     step4Details.push('Animasyon sahneleri plan oluşturulduktan sonra burada görünür.');
   }
 
-  // Step 5: 1080p Final Render & Dışa Aktarım
-  const readyForFinalRender = hasTimelineScenes && audit.counts.critical === 0;
+  // Step 5: 1080p Final Render & Dışa Aktarım ("Gerçekten Hazır" Kuralı)
+  const readyForFinalRender =
+    hasTimelineScenes && audit.counts.critical === 0 && autopilotTasks.length === 0;
   const firstBlockingStepTitle =
     timingCriticalCount > 0
       ? '2. Sahne Planı & Zamanlama Denetimi'
-      : nonMotionMissing > 0
+      : nonMotionMissing > 0 || unresolvedShortStockVideoCount > 0 || missingMotionBackdropCount > 0
         ? '3. Görsel & Medya Kürasyonu'
         : unrenderedMotionScenes > 0
           ? '4. Animasyon & Metin Kontrolü'
@@ -755,13 +1112,21 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
   if (!hasTimelineScenes) {
     step5Details.push('Final render için önce sahne zaman çizelgesi oluşturulmalı.');
   } else if (readyForFinalRender) {
-    step5Details.push(`Tüm ${totalScenes} sahne render için hazır (0 kritik engel).`);
+    step5Details.push(`Tüm ${totalScenes} sahne ve klip kapsamları tamamen hazır (0 kritik engel, 0 bekleyen otopilot görevi).`);
     if (audit.counts.optional > 0) {
       step5Details.push(
-        `${audit.counts.optional} isteğe bağlı iyileştirme mevcut — dilerseniz görmezden gelip doğrudan render alabilirsiniz.`
+        `${audit.counts.optional} isteğe bağlı ince ayar mevcut — dilerseniz doğrudan final render alabilirsiniz.`
       );
     }
     step5Details.push('Intel QSV / Lokal FFmpeg ile çalışır — Colab gerekmez.');
+  } else if (autopilotTasks.length > 0) {
+    step5Details.push(autopilotPlan.summaryHeadline);
+    for (const task of autopilotTasks) {
+      step5Details.push(`Otomatik görev: ${task.title} (${task.engineLabel})`);
+    }
+    if (audit.counts.critical > 0) {
+      step5Details.push(`Ek olarak ${audit.counts.critical} kritik denetim uyarısı bulunuyor.`);
+    }
   } else {
     step5Details.push(`${audit.counts.critical} kritik engel final render öncesi tamamlanmalı.`);
     step5Details.push(`Önce dönülmesi gereken adım: ${firstBlockingStepTitle}`);
@@ -866,23 +1231,27 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
       status: resolveStatus(
         'media_curation',
         step3Done,
-        !hasTimelineScenes || nonMotionMissing > 0,
-        step3Done && shortStockVideoCount > 0
+        !hasTimelineScenes ||
+          nonMotionMissing > 0 ||
+          unresolvedShortStockVideoCount > 0 ||
+          missingMotionBackdropCount > 0
       ),
       needsColab: 'optional',
       colabBadgeLabel: step3Done
         ? '🟢 Colab Gerekmez (Medyalar Hazır)'
-        : '🟣 Colab Opsiyonel (AI Küratör İçin)',
+        : unresolvedShortStockVideoCount > 0 || missingStockCount > 0
+          ? '🟣 Colab veya Gemini Önerilir (AI Küratör)'
+          : '🟢 Colab Gerekmez (AIStudioBot / Lokal)',
       colabNote: step3Done
-        ? 'Tüm görsel ve video medyaları sahnelere bağlı. Colab gerekmeden ilerleyebilirsiniz.'
-        : 'Manuel seçim ve arşiv taraması lokaldir; yalnızca AI Küratör/Vision hakem kullanacaksanız Gemini veya Colab gerekir.',
+        ? 'Tüm görsel, video ve çoklu klip kapsamları hazır. Colab gerekmeden ilerleyebilirsiniz.'
+        : 'Otopilot yalnızca doğal stok/2. klip seçiminde AI Küratör (Colab/Gemini) kullanır; Colab kapalıysa URL ister veya Gemini API ile devam eder.',
       summary: !hasTimelineScenes
         ? 'Önce sahne planı oluşturun; ardından sahnelerin görsel ve video medyaları burada eşleştirilir.'
         : step3Done
-          ? shortStockVideoCount > 0
-            ? `Tüm görsel & video sahneleri hazır (${nonMotionReady}/${nonMotionTotal}). ${shortStockVideoCount} kısa video için 2. klip isteğe bağlıdır; dilerseniz bu adımı atlayabilirsiniz.`
-            : `Tüm görsel & video medyaları hazır (${nonMotionReady}/${nonMotionTotal}) — bu adımı atlayabilirsiniz.`
-          : `${nonMotionReady}/${nonMotionTotal} medya hazır; ${nonMotionMissing} sahnede eksik medya bulunuyor.`,
+          ? `Tüm görsel, video ve klip kapsamları hazır (${nonMotionReady}/${nonMotionTotal}) — bu adımı atlayabilirsiniz.`
+          : nonMotionMissing === 0 && unresolvedShortStockVideoCount > 0
+            ? `${unresolvedShortStockVideoCount} kısa video sahnesine otomatik 2./3. klip eklenecek — Otopilotu başlatın.`
+            : `${nonMotionReady}/${nonMotionTotal} medya hazır; ${nonMotionMissing} eksik medya${unresolvedShortStockVideoCount > 0 ? ` ve ${unresolvedShortStockVideoCount} kısa video` : ''}${missingMotionBackdropCount > 0 ? ` ve ${missingMotionBackdropCount} animasyon arka planı` : ''} bulunuyor.`,
       details: step3Details,
       canSkip: step3Done,
       skipMessage: step3Done
@@ -939,10 +1308,12 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
       colabNote:
         'Final 1080p render tamamen lokal donanımınızla (Intel QSV / FFmpeg) çalışır — Colab’ı güvenle kapatabilirsiniz.',
       summary: readyForFinalRender
-        ? "🟢 Final Render'a Hazır! (Intel QSV Lokal — Colab gerekmez)"
+        ? "✅ Final Render'a Tamamen Hazır! (Intel QSV Lokal — Colab gerekmez)"
         : !hasTimelineScenes
           ? 'Final render için önce sahne planı ve medyaların hazırlanması gerekir.'
-          : `Final render öncesi ${audit.counts.critical} kritik engel var — önce "${firstBlockingStepTitle}" adımını tamamlayın.`,
+          : autopilotTasks.length > 0
+            ? autopilotPlan.summaryHeadline
+            : `Final render öncesi ${audit.counts.critical} kritik engel var — önce "${firstBlockingStepTitle}" adımını tamamlayın.`,
       details: step5Details,
       canSkip: false,
       targetNav: {
@@ -954,9 +1325,16 @@ export function computeWorkflowSteps(snapshot: WorkflowProjectSnapshot): Workflo
   ];
 
   const completedCount = steps.filter((s) => s.status === 'completed').length;
+  const recommendedAutopilotCta =
+    autopilotTasks.length > 0
+      ? `🚀 Otopilotla Eksikleri Tamamla (${autopilotTasks.length} otomatik görev)`
+      : null;
 
   return {
     audit,
+    autopilotPlan,
+    autopilotTasks,
+    recommendedAutopilotCta,
     steps,
     recommendedStepId,
     completedCount,

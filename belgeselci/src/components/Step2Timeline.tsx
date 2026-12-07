@@ -116,7 +116,12 @@ import {
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
 import { EditorialSummaryBar } from './EditorialSummaryBar';
-import { auditProjectQuality, type QualityIssue } from '../utils/workflowGuide';
+import {
+  auditProjectQuality,
+  computeAutopilotPlan,
+  type AutopilotPlan,
+  type QualityIssue,
+} from '../utils/workflowGuide';
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 import { MotionEditorDrawer } from './MotionEditorDrawer';
 import { RetouchModalTab, VisualTextRetouchModal } from './VisualTextRetouchModal';
@@ -154,7 +159,11 @@ interface Step2TimelineProps {
   canUndoTimeShift: boolean;
   lastTimeShiftLabel: string;
   focusSceneRequest?: { sceneId?: string; orderNumber?: number; nonce: number } | null;
+  autopilotPlan?: AutopilotPlan;
+  externalMediaCacheBust?: number;
+  openRetouchRequestNonce?: number;
   onOpenWorkflowGuide?: () => void;
+  onOpenAutopilot?: () => void;
   onChangeZoomSpeed: (nextSpeed: number) => void;
   onToggleSubtitles: (enabled: boolean) => void;
   onToggleChapterTitles: (enabled: boolean) => void;
@@ -382,7 +391,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   canUndoTimeShift,
   lastTimeShiftLabel,
   focusSceneRequest,
+  autopilotPlan: externalAutopilotPlan,
+  externalMediaCacheBust = 0,
+  openRetouchRequestNonce = 0,
   onOpenWorkflowGuide,
+  onOpenAutopilot,
   onChangeZoomSpeed,
   onToggleSubtitles,
   onToggleChapterTitles,
@@ -420,6 +433,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [openStockPickerSceneId, setOpenStockPickerSceneId] = useState<string | null>(null);
   const [openMotionEditorSceneId, setOpenMotionEditorSceneId] = useState<string | null>(null);
   const [mediaCacheBust, setMediaCacheBust] = useState<number>(0);
+
+  // Sync external cache-busting updates triggered by AutopilotModal
+  useEffect(() => {
+    if (externalMediaCacheBust > 0) {
+      setMediaCacheBust(externalMediaCacheBust);
+    }
+  }, [externalMediaCacheBust]);
 
   // Clean Studio Modals: 🎨 Görsel & Metin Rötuşları + 🧰 Gelişmiş Araçlar
   const [retouchModalOpen, setRetouchModalOpen] = useState(false);
@@ -1217,14 +1237,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               imagePrompt: match.convertedImagePrompt || sc.imagePrompt,
               motionSpec: match.convertedMotionSpec,
               status: 'pending' as const,
+              clipBudgetChecked: undefined,
             };
           }
           if (!match.videoClips || match.videoClips.length === 0) return sc;
+          const stillShort =
+            match.addedCount === 0 ||
+            match.newTotalDurationSec < (sc.durationSec || match.sceneDurationSec) * 0.78;
           return {
             ...sc,
             filename: sc.filename || match.videoClips[0].path,
             videoClips: match.videoClips,
             status: 'ready' as const,
+            ...(stillShort ? { clipBudgetChecked: true } : { clipBudgetChecked: undefined }),
           };
         });
         onBatchUpdateScenes(() => nextScenes);
@@ -2261,6 +2286,45 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [scenes]
   );
 
+  const resolvedAutopilotPlan = useMemo(
+    () =>
+      externalAutopilotPlan ??
+      computeAutopilotPlan(
+        {
+          projectSlug,
+          audioFileName,
+          totalAudioDuration,
+          transcriptSegments,
+          chapterTitles,
+          selectiveSubtitles,
+          scenes,
+          uploadedImageFilenames: images.map((im) => im.filename),
+        },
+        qualityAudit
+      ),
+    [
+      externalAutopilotPlan,
+      projectSlug,
+      audioFileName,
+      totalAudioDuration,
+      transcriptSegments,
+      chapterTitles,
+      selectiveSubtitles,
+      scenes,
+      images,
+      qualityAudit,
+    ]
+  );
+
+  const autopilotTaskCount = resolvedAutopilotPlan.tasks.length;
+
+  useEffect(() => {
+    if (openRetouchRequestNonce > 0) {
+      setRetouchInitialTab(customHtmlScenesCount > 0 ? 'custom_html' : 'ai_images');
+      setRetouchModalOpen(true);
+    }
+  }, [openRetouchRequestNonce, customHtmlScenesCount]);
+
   const totalMissingMediaCount =
     stockScenesStats.missingStock +
     motionScenesStats.missingMotion +
@@ -2268,7 +2332,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     missingAiVideosCount;
 
   const isEverythingReadyForExport =
-    totalMissingMediaCount === 0 && qualityAudit.counts.critical === 0 && scenes.length > 0;
+    totalMissingMediaCount === 0 &&
+    qualityAudit.counts.critical === 0 &&
+    autopilotTaskCount === 0 &&
+    scenes.length > 0;
 
   useEffect(() => {
     if (!advancedToolsOpen) return;
@@ -2508,21 +2575,28 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
         {/* 4 Clean, Clear Primary Studio Actions */}
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-          {/* 1. 🚀 Eksikleri Hazırla */}
+          {/* 1. 🚀 Otopilot / Eksikleri Hazırla */}
           <button
             type="button"
             onClick={() => {
-              if (onOpenWorkflowGuide) {
+              if (onOpenAutopilot) {
+                onOpenAutopilot();
+              } else if (onOpenWorkflowGuide) {
                 onOpenWorkflowGuide();
               } else {
                 setAdvancedToolsTab('all');
                 setAdvancedToolsOpen(true);
               }
             }}
+            title={
+              autopilotTaskCount > 0
+                ? resolvedAutopilotPlan.summaryHeadline
+                : 'Otonom Stüdyo Otopilotunu aç'
+            }
             className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
               isEverythingReadyForExport
                 ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-100 hover:bg-emerald-500/20'
-                : 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A] hover:bg-[#D99B26]/20'
+                : 'border-[#D99B26]/50 bg-[#D99B26]/14 text-[#FDE68A] hover:bg-[#D99B26]/22'
             }`}
           >
             <span className="flex min-w-0 items-center gap-2">
@@ -2531,17 +2605,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   isEverythingReadyForExport ? 'text-emerald-300' : 'text-[#D99B26]'
                 }`}
               />
-              <span className="truncate">🚀 Eksikleri Hazırla</span>
+              <span className="truncate">
+                {autopilotTaskCount > 0 ? '🚀 Otopilot · Eksikleri Hazırla' : '🚀 Otopilot'}
+              </span>
             </span>
             {isEverythingReadyForExport ? (
               <span className="shrink-0 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
                 Hazır
               </span>
-            ) : (
+            ) : autopilotTaskCount > 0 ? (
               <span className="shrink-0 rounded-full bg-[#D99B26]/25 px-2 py-0.5 font-mono text-[10px] font-bold text-[#FDE68A]">
-                {totalMissingMediaCount > 0
-                  ? `${totalMissingMediaCount} eksik`
-                  : `${qualityAudit.counts.critical} uyarı`}
+                {autopilotTaskCount} görev
+              </span>
+            ) : (
+              <span className="shrink-0 rounded-full bg-rose-500/25 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                {qualityAudit.counts.critical} uyarı
               </span>
             )}
           </button>

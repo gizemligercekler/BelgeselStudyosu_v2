@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Compass,
   ExternalLink,
+  Rocket,
   SkipForward,
   Sparkles,
   X,
@@ -78,6 +79,7 @@ interface WorkflowSetupModalProps {
   projectSlug?: string;
   evaluation: WorkflowGuideEvaluation;
   onClose: () => void;
+  onStartAutopilot?: () => void;
   onNavigateStep: (step: WorkflowStepEvaluation) => void;
   onJumpToScene: (issue: QualityIssue) => void;
 }
@@ -116,6 +118,7 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
   projectSlug,
   evaluation,
   onClose,
+  onStartAutopilot,
   onNavigateStep,
   onJumpToScene,
 }) => {
@@ -145,7 +148,16 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
 
   if (!open) return null;
 
-  const { steps, audit, completedCount, totalSteps, readyForFinalRender } = evaluation;
+  const {
+    steps,
+    audit,
+    autopilotPlan,
+    autopilotTasks,
+    recommendedAutopilotCta,
+    completedCount,
+    totalSteps,
+    readyForFinalRender,
+  } = evaluation;
   const activeStepIdx = Math.max(
     0,
     steps.findIndex((s) => s.id === selectedStepId)
@@ -221,12 +233,16 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
                   className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                     readyForFinalRender
                       ? 'border border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                      : 'border border-white/[0.08] bg-white/[0.04] text-[#94A3B8]'
+                      : autopilotTasks.length > 0
+                        ? 'border border-[#D99B26]/45 bg-[#D99B26]/15 text-[#FDE68A]'
+                        : 'border border-white/[0.08] bg-white/[0.04] text-[#94A3B8]'
                   }`}
                 >
                   {readyForFinalRender
-                    ? '🟢 Final Render’a Hazır'
-                    : `${completedCount}/${totalSteps} adım hazır`}
+                    ? '✅ Final Render’a Tamamen Hazır!'
+                    : autopilotTasks.length > 0
+                      ? `🚀 ${autopilotTasks.length} otomatik görev bekliyor`
+                      : `${completedCount}/${totalSteps} adım hazır`}
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-[#94A3B8]">
@@ -270,6 +286,59 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* One-Click Autonomous Autopilot Recommendation Banner */}
+          {autopilotTasks.length > 0 && onStartAutopilot && (
+            <div className="flex flex-col gap-3 rounded-xl border border-[#D99B26]/45 bg-gradient-to-r from-[#D99B26]/15 via-[#1A2230] to-[#131924] p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[#D99B26]/50 bg-[#D99B26]/20 px-2 py-0.5 text-[10px] font-bold text-[#FDE68A]">
+                    👉 Önerilen Tek-Tık Aksiyon
+                  </span>
+                  {autopilotPlan.needsLlm ? (
+                    <span className="rounded-full border border-violet-400/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200">
+                      🟣 AI Küratör (Colab / Gemini)
+                    </span>
+                  ) : (
+                    <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200">
+                      🟢 Colab Gerekmez (Lokal)
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs font-semibold text-[#F1F5F9]">
+                  {autopilotPlan.summaryHeadline}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {autopilotTasks.map((task) => (
+                    <span
+                      key={task.id}
+                      className="rounded border border-white/[0.1] bg-[#0B0F17]/80 px-2 py-0.5 font-mono text-[10px] text-[#CBD5E1]"
+                    >
+                      {task.unitLabel}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  logAction('Sihirbaz', 'Otonom Otopilot başlatıldı (Sihirbaz ana aksiyonu)', {
+                    projectSlug: projectSlug || undefined,
+                    autopilotTaskCount: autopilotTasks.length,
+                  });
+                  onStartAutopilot();
+                }}
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-[#D99B26] px-4 py-2.5 text-xs font-bold text-[#0B0F17] shadow-md transition-colors hover:bg-[#E8AF3C]"
+              >
+                <Rocket className="h-4 w-4" />
+                <span>
+                  {recommendedAutopilotCta ||
+                    `🚀 Otopilotla Eksikleri Tamamla (${autopilotTasks.length} otomatik görev)`}
+                </span>
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
             {/* Left Sidebar: 5 Flexible Clickable Steps */}
             <nav aria-label="Üretim Adımları" className="space-y-1.5 md:col-span-5">

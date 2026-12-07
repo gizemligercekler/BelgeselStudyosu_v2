@@ -9655,6 +9655,154 @@ async function startServer() {
     }
   });
 
+  // 0c. Lightweight Colab / Ollama Tunnel Health Check (4.5s timeout, no LLM generation cost)
+  app.post('/api/llm/check-colab', async (req: Request, res: Response) => {
+    const t0 = Date.now();
+    try {
+      const body = (req.body || {}) as {
+        url?: string;
+        baseUrl?: string;
+        model?: string;
+        apiKey?: string;
+      };
+      const rawUrl = String(
+        body.url || body.baseUrl || req.header('x-custom-llm-base-url') || ''
+      ).trim();
+      const requestedModel = String(body.model || req.header('x-custom-llm-model') || '').trim();
+      const apiKey = String(body.apiKey || req.header('x-custom-llm-api-key') || '').trim();
+
+      if (!rawUrl) {
+        res.json({
+          ok: false,
+          url: '',
+          models: [],
+          error: 'Colab / LLM sunucu URL adresi girilmemiş.',
+        });
+        return;
+      }
+
+      const baseUrl = normalizeOpenAiBaseUrl(rawUrl);
+      if (!/^https?:\/\/[^/\s]+/i.test(baseUrl)) {
+        res.json({
+          ok: false,
+          url: baseUrl,
+          models: [],
+          error: 'Geçersiz Colab URL formatı (https://xxxx.trycloudflare.com şeklinde olmalı).',
+        });
+        return;
+      }
+
+      const authHeaders: Record<string, string> = {};
+      if (apiKey) {
+        authHeaders.Authorization = `Bearer ${apiKey}`;
+      }
+
+      const probeTimeoutMs = 4500;
+      const probeOpenAiModels = async (): Promise<string[]> => {
+        const mRes = await fetch(`${baseUrl}/v1/models`, {
+          method: 'GET',
+          headers: authHeaders,
+          signal: AbortSignal.timeout(probeTimeoutMs),
+        });
+        if (!mRes.ok) {
+          throw new Error(`HTTP ${mRes.status}`);
+        }
+        const mData = (await mRes.json()) as { data?: Array<{ id?: string; name?: string }> };
+        const list: string[] = [];
+        if (Array.isArray(mData?.data)) {
+          for (const item of mData.data) {
+            const id = String(item?.id || item?.name || '').trim();
+            if (id && !list.includes(id)) list.push(id);
+          }
+        }
+        return list;
+      };
+
+      const probeOllamaTags = async (): Promise<string[]> => {
+        const tRes = await fetch(`${baseUrl}/api/tags`, {
+          method: 'GET',
+          headers: authHeaders,
+          signal: AbortSignal.timeout(probeTimeoutMs),
+        });
+        if (!tRes.ok) {
+          throw new Error(`HTTP ${tRes.status}`);
+        }
+        const tData = (await tRes.json()) as {
+          models?: Array<{ name?: string; model?: string }>;
+        };
+        const list: string[] = [];
+        if (Array.isArray(tData?.models)) {
+          for (const item of tData.models) {
+            const name = String(item?.name || item?.model || '').trim();
+            if (name && !list.includes(name)) list.push(name);
+          }
+        }
+        return list;
+      };
+
+      const [openAiRes, ollamaRes] = await Promise.allSettled([
+        probeOpenAiModels(),
+        probeOllamaTags(),
+      ]);
+
+      const discoveredModels: string[] = [];
+      let reachable = false;
+      if (openAiRes.status === 'fulfilled') {
+        reachable = true;
+        for (const m of openAiRes.value) {
+          if (!discoveredModels.includes(m)) discoveredModels.push(m);
+        }
+      }
+      if (ollamaRes.status === 'fulfilled') {
+        reachable = true;
+        for (const m of ollamaRes.value) {
+          if (!discoveredModels.includes(m)) discoveredModels.push(m);
+        }
+      }
+
+      const latencyMs = Date.now() - t0;
+
+      if (reachable) {
+        const resolvedModel = requestedModel || discoveredModels[0] || undefined;
+        res.json({
+          ok: true,
+          url: baseUrl,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          models: discoveredModels,
+          latencyMs,
+        });
+        return;
+      }
+
+      const firstErr =
+        (openAiRes.status === 'rejected' && openAiRes.reason instanceof Error
+          ? openAiRes.reason.message
+          : '') ||
+        (ollamaRes.status === 'rejected' && ollamaRes.reason instanceof Error
+          ? ollamaRes.reason.message
+          : '');
+      const isTimeout = /timeout|aborted/i.test(firstErr);
+      res.json({
+        ok: false,
+        url: baseUrl,
+        models: [],
+        latencyMs,
+        error: isTimeout
+          ? 'Colab tüneli 4.5 saniye içinde yanıt vermedi (Colab oturumu kapanmış veya duraklamış olabilir).'
+          : `Colab sunucusuna ulaşılamadı (${firstErr || 'bağlantı reddedildi / tünel kapalı'}).`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Colab bağlantı kontrolü başarısız oldu.';
+      res.json({
+        ok: false,
+        url: '',
+        models: [],
+        latencyMs: Date.now() - t0,
+        error: msg,
+      });
+    }
+  });
+
   // 1. Transcribe a 5-minute 16kHz mono WAV audio chunk via Deepgram Pre-Recorded Audio API
   app.post('/api/transcribe-chunk', async (req: Request, res: Response) => {
     try {
@@ -15651,6 +15799,7 @@ KURALLAR:
       const body = (req.body || {}) as {
         projectSlug?: string;
         aiMediaCuratorEnabled?: boolean;
+        skipBudgetChecked?: boolean;
         model?: string;
         scenes?: Array<{
           id?: string;
@@ -15665,6 +15814,7 @@ KURALLAR:
           videoClips?: Array<{ path?: string; trimStartSec?: number; durationSec?: number; speed?: number }>;
           stockQueries?: string[];
           imagePrompt?: string;
+          clipBudgetChecked?: boolean;
         }>;
       };
 
@@ -15785,6 +15935,7 @@ KURALLAR:
       for (let i = 0; i < scenesInput.length; i++) {
         const sc = scenesInput[i];
         if (sc.mediaType !== 'stock_video') continue;
+        if (body.skipBudgetChecked === true && sc.clipBudgetChecked === true) continue;
 
         const orderNumber = Number(sc.orderNumber) || i + 1;
         const sceneId = String(sc.id || `scene_${orderNumber}`);
@@ -16274,11 +16425,20 @@ KURALLAR:
               dsc.imagePrompt = match.convertedImagePrompt;
             }
             dsc.status = 'pending';
+            delete dsc.clipBudgetChecked;
             mutated = true;
           } else if (match.videoClips.length > 0) {
             dsc.videoClips = match.videoClips;
             if (!dsc.filename && match.videoClips[0]?.path) {
               dsc.filename = match.videoClips[0].path;
+            }
+            if (
+              match.addedCount === 0 ||
+              match.newTotalDurationSec < match.sceneDurationSec * 0.78
+            ) {
+              dsc.clipBudgetChecked = true;
+            } else {
+              delete dsc.clipBudgetChecked;
             }
             mutated = true;
           }

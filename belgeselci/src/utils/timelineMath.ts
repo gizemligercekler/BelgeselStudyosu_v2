@@ -930,3 +930,116 @@ export function moveChapterInList(
   next.splice(toIndex, 0, moved);
   return renumberChapterEyebrows(next);
 }
+
+export interface AutoFixCriticalTimingResult {
+  scenes: TimelineScene[];
+  fixedCount: number;
+  summary: string;
+}
+
+/**
+ * Deterministic 0-AI local timing normalizer used by Autopilot (`fix_timing`):
+ * 1. Repairs broken ranges (`endSec <= startSec` or non-finite timestamps).
+ * 2. Snaps scenes with >1.5s transcript-anchor drift (`startSegIdx`) back toward their
+ *    transcript timestamp whenever monotonic neighbors permit (preserving >= 2.0s min duration).
+ * 3. Eliminates all adjacent boundary gaps and overlaps (`scenes[i].startSec = scenes[i - 1].endSec`).
+ * 4. Recalculates `durationSec`, `renderDurationSec`, `startScale`, and `endScale`.
+ */
+export function autoFixCriticalTiming(
+  scenes: TimelineScene[],
+  transcriptSegments: TranscriptSegment[],
+  totalAudioDuration: number,
+  zoomSpeedPerSec: number,
+  transitionDurationSec: number = FIXED_DISSOLVE_SEC
+): AutoFixCriticalTimingResult {
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    return { scenes: [], fixedCount: 0, summary: 'Düzeltilecek sahne yok.' };
+  }
+
+  const working: TimelineScene[] = scenes.map((sc) => ({ ...sc }));
+  let fixedCount = 0;
+
+  // Pass 1: Repair non-finite or inverted start/end bounds
+  for (let i = 0; i < working.length; i++) {
+    const sc = working[i];
+    const prevEnd = i === 0 ? 0 : working[i - 1].endSec;
+    let s = Number.isFinite(sc.startSec) && sc.startSec >= 0 ? round2(sc.startSec) : round2(prevEnd);
+    let e = Number.isFinite(sc.endSec) ? round2(sc.endSec) : round2(s + Math.max(MIN_SCENE_DURATION_SEC, Number(sc.durationSec) || 6));
+    if (e <= s) {
+      e = round2(s + Math.max(MIN_SCENE_DURATION_SEC, Number(sc.durationSec) || 6));
+      fixedCount += 1;
+    }
+    if (s !== sc.startSec || e !== sc.endSec) {
+      working[i] = { ...sc, startSec: s, endSec: e };
+    }
+  }
+
+  // Pass 2: Pull critical (>1.5s) transcript-anchor drifts back toward startSegIdx when safe
+  if (Array.isArray(transcriptSegments) && transcriptSegments.length > 0) {
+    for (let i = 1; i < working.length; i++) {
+      const sc = working[i];
+      if (
+        typeof sc.startSegIdx === 'number' &&
+        Number.isInteger(sc.startSegIdx) &&
+        sc.startSegIdx >= 0 &&
+        sc.startSegIdx < transcriptSegments.length
+      ) {
+        const anchorSec = round2(Math.max(0, Number(transcriptSegments[sc.startSegIdx].startSec) || 0));
+        const drift = Math.abs(sc.startSec - anchorSec);
+        if (drift > 1.5) {
+          const prevStart = working[i - 1].startSec;
+          const nextEnd = working[i].endSec;
+          const minBound = round2(prevStart + MIN_SCENE_DURATION_SEC);
+          const maxBound = round2(nextEnd - MIN_SCENE_DURATION_SEC);
+          if (maxBound >= minBound) {
+            const clampedAnchor = round2(Math.max(minBound, Math.min(maxBound, anchorSec)));
+            if (Math.abs(clampedAnchor - sc.startSec) > 0.05) {
+              working[i - 1] = { ...working[i - 1], endSec: clampedAnchor };
+              working[i] = { ...working[i], startSec: clampedAnchor };
+              fixedCount += 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 3: Strictly eliminate boundary gaps & overlaps while keeping monotonic >= 2.0s durations
+  const totalFromAudio = Number.isFinite(totalAudioDuration) && totalAudioDuration > 0 ? round2(totalAudioDuration) : 0;
+  for (let i = 0; i < working.length; i++) {
+    const sc = working[i];
+    const desiredStart = i === 0 ? 0 : working[i - 1].endSec;
+    if (Math.abs(sc.startSec - desiredStart) > 0.02) {
+      fixedCount += 1;
+    }
+    const startSec = round2(desiredStart);
+    let endSec = round2(sc.endSec);
+
+    if (i === working.length - 1) {
+      const targetEnd = totalFromAudio > startSec + MIN_SCENE_DURATION_SEC ? totalFromAudio : endSec;
+      endSec = round2(Math.max(startSec + MIN_SCENE_DURATION_SEC, targetEnd));
+    } else if (endSec < startSec + MIN_SCENE_DURATION_SEC) {
+      endSec = round2(startSec + MIN_SCENE_DURATION_SEC);
+      fixedCount += 1;
+    }
+
+    working[i] = {
+      ...sc,
+      startSec,
+      endSec,
+      durationSec: round2(endSec - startSec),
+    };
+  }
+
+  const normalized = recalculateAllScenes(working, zoomSpeedPerSec, transitionDurationSec);
+  const summary =
+    fixedCount > 0
+      ? `${fixedCount} kritik zaman kayması/boşluğu 0-AI lokal senkronla düzeltildi.`
+      : 'Zaman çizelgesi sınırları doğrulandı ve sabit zoom hızlarıyla hizalandı.';
+
+  return {
+    scenes: normalized,
+    fixedCount,
+    summary,
+  };
+}

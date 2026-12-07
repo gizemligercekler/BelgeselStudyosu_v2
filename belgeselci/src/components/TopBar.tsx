@@ -38,6 +38,7 @@ interface TopBarProps {
   projectSlug?: string;
   sceneCount?: number;
   workflowCriticalCount?: number;
+  workflowAutopilotTaskCount?: number;
   workflowReadyForRender?: boolean;
   onOpenWorkflowGuide?: () => void;
   onSelectStep: (step: WizardStep) => void;
@@ -62,6 +63,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   projectSlug,
   sceneCount,
   workflowCriticalCount = 0,
+  workflowAutopilotTaskCount = 0,
   workflowReadyForRender = false,
   onOpenWorkflowGuide,
   onSelectStep,
@@ -226,16 +228,20 @@ export const TopBar: React.FC<TopBarProps> = ({
                 title={
                   workflowCriticalCount > 0
                     ? `Üretim Rehberi — ${workflowCriticalCount} kritik eksik var`
-                    : workflowReadyForRender
-                      ? 'Üretim Rehberi — Proje Final Render için hazır!'
-                      : 'Üretim Rehberi ve Sihirbazı Aç'
+                    : workflowAutopilotTaskCount > 0
+                      ? `Üretim Rehberi — ${workflowAutopilotTaskCount} otomatik otopilot görevi bekliyor`
+                      : workflowReadyForRender
+                        ? 'Üretim Rehberi — Proje Final Render için tamamen hazır!'
+                        : 'Üretim Rehberi ve Sihirbazı Aç'
                 }
                 className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                   workflowCriticalCount > 0
                     ? 'border-rose-500/40 bg-rose-500/10 text-rose-100 hover:border-rose-400/60 hover:bg-rose-500/20'
-                    : workflowReadyForRender
-                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400/55 hover:bg-emerald-500/20'
-                      : 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#FDE68A] hover:border-[#D99B26]/55 hover:bg-[#D99B26]/20'
+                    : workflowAutopilotTaskCount > 0
+                      ? 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A] hover:border-[#D99B26]/65 hover:bg-[#D99B26]/20'
+                      : workflowReadyForRender
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400/55 hover:bg-emerald-500/20'
+                        : 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#FDE68A] hover:border-[#D99B26]/55 hover:bg-[#D99B26]/20'
                 }`}
               >
                 <span aria-hidden="true">🧭</span>
@@ -243,6 +249,10 @@ export const TopBar: React.FC<TopBarProps> = ({
                 {workflowCriticalCount > 0 ? (
                   <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-rose-500 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white">
                     {workflowCriticalCount > 99 ? '99+' : workflowCriticalCount}
+                  </span>
+                ) : workflowAutopilotTaskCount > 0 ? (
+                  <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-[#D99B26] px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-[#0B0F17]">
+                    {workflowAutopilotTaskCount}
                   </span>
                 ) : (
                   <span

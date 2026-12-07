@@ -83,6 +83,7 @@ import {
   shouldAutoOpenWorkflowGuide,
   WorkflowSetupModal,
 } from './components/WorkflowSetupModal';
+import { AutopilotModal } from './components/AutopilotModal';
 import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './utils/workflowGuide';
 
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
@@ -280,6 +281,9 @@ export default function App() {
   const [serverOnline, setServerOnline] = useState<boolean>(() => isServerReachable());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [workflowGuideOpen, setWorkflowGuideOpen] = useState(false);
+  const [autopilotOpen, setAutopilotOpen] = useState(false);
+  const [externalMediaCacheBust, setExternalMediaCacheBust] = useState(0);
+  const [openRetouchRequestNonce, setOpenRetouchRequestNonce] = useState(0);
   const [focusSceneRequest, setFocusSceneRequest] = useState<{
     sceneId?: string;
     orderNumber?: number;
@@ -1375,7 +1379,37 @@ export default function App() {
       projectSlug: projectSlug || undefined,
       sceneCount: scenes.length,
       criticalCount: workflowEvaluation.audit.counts.critical,
+      autopilotTaskCount: workflowEvaluation.autopilotTasks.length,
     });
+  };
+
+  const handleOpenAutopilot = () => {
+    setWorkflowGuideOpen(false);
+    if (scenes.length > 0) {
+      setActiveView('editor');
+      setActiveStep(2);
+    }
+    setAutopilotOpen(true);
+    logAction('Otopilot', 'Otonom Otopilot penceresi açıldı', {
+      projectSlug: projectSlug || undefined,
+      sceneCount: scenes.length,
+      autopilotTaskCount: workflowEvaluation.autopilotTasks.length,
+    });
+  };
+
+  const handleOpenRetouchFromAutopilot = () => {
+    setActiveView('editor');
+    if (scenes.length > 0) {
+      setActiveStep(2);
+    }
+    setOpenRetouchRequestNonce((n) => n + 1);
+  };
+
+  const handleProceedToFinalRenderFromAutopilot = () => {
+    setActiveView('editor');
+    if (scenes.length > 0) {
+      setActiveStep(3);
+    }
   };
 
   const handleWorkflowNavigateStep = (step: WorkflowStepEvaluation) => {
@@ -1522,6 +1556,7 @@ export default function App() {
         projectSlug={projectSlug}
         sceneCount={scenes.length}
         workflowCriticalCount={workflowEvaluation.audit.counts.critical}
+        workflowAutopilotTaskCount={workflowEvaluation.autopilotTasks.length}
         workflowReadyForRender={workflowEvaluation.readyForFinalRender}
         onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
         onSelectStep={(step) => {
@@ -1646,7 +1681,11 @@ export default function App() {
             canUndoTimeShift={Boolean(lastTimeShiftUndo)}
             lastTimeShiftLabel={lastTimeShiftUndo?.summaryLabel || ''}
             focusSceneRequest={focusSceneRequest}
+            autopilotPlan={workflowEvaluation.autopilotPlan}
+            externalMediaCacheBust={externalMediaCacheBust}
+            openRetouchRequestNonce={openRetouchRequestNonce}
             onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
+            onOpenAutopilot={handleOpenAutopilot}
             onChangeZoomSpeed={handleChangeZoomSpeed}
             onToggleSubtitles={setBurnSubtitles}
             onToggleChapterTitles={setBurnChapterTitles}
@@ -1714,8 +1753,38 @@ export default function App() {
         projectSlug={projectSlug}
         evaluation={workflowEvaluation}
         onClose={() => setWorkflowGuideOpen(false)}
+        onStartAutopilot={handleOpenAutopilot}
         onNavigateStep={handleWorkflowNavigateStep}
         onJumpToScene={handleWorkflowJumpToScene}
+      />
+
+      {/* Real 1-Click Autonomous Studio Autopilot Modal */}
+      <AutopilotModal
+        open={autopilotOpen}
+        projectSlug={projectSlug}
+        scenes={scenes}
+        transcriptSegments={transcriptSegments}
+        chapterTitles={chapterTitles}
+        selectiveSubtitles={selectiveSubtitles}
+        activeSubtitleSegments={activeSubtitleSegments}
+        audioFileName={audioFileName}
+        totalAudioDuration={totalAudioDuration}
+        zoomSpeedPerSec={zoomSpeedPerSec}
+        burnSubtitles={burnSubtitles}
+        subtitleStyle={subtitleStyle}
+        burnChapterTitles={burnChapterTitles}
+        chapterTitleStyle={chapterTitleStyle}
+        sfxTrack={sfxTrack}
+        studioFlow={studioFlow}
+        editorSettings={settings}
+        uploadedImageFilenames={images.map((im) => im.filename)}
+        onBatchUpdateScenes={handleBatchUpdateScenes}
+        onUpdateSettings={setSettings}
+        onEnsureProjectSlug={handleEnsureProjectSlug}
+        onMediaUpdated={() => setExternalMediaCacheBust(Date.now())}
+        onOpenRetouchModal={handleOpenRetouchFromAutopilot}
+        onProceedToFinalRender={handleProceedToFinalRenderFromAutopilot}
+        onClose={() => setAutopilotOpen(false)}
       />
 
       {/* Minimal Settings Modal */}
