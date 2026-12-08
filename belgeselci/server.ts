@@ -25503,7 +25503,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 'v3',
+              v: 'v4.1-B',
               logoHash,
               outroSec,
               outroTitle,

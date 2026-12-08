@@ -44,7 +44,7 @@ LOSSLESS_AUDIO_EXTS = {".wav", ".aif", ".aiff", ".flac"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 IMAGE_MEDIA_TYPES = {"ai_image", "stock_image"}
 VIDEO_MEDIA_TYPES = {"stock_video", "ai_video", "motion_graphic"}
-VALID_CAMERA_MOTIONS = {
+SINGLE_AXIS_CAMERA_MOTIONS: tuple[str, ...] = (
     "zoom_in",
     "zoom_out",
     "pan_left",
@@ -52,7 +52,17 @@ VALID_CAMERA_MOTIONS = {
     "tilt_up",
     "tilt_down",
     "pan_zoom_diag",
-}
+)
+COMPOUND_CAMERA_MOTIONS: tuple[str, ...] = (
+    "zoom_then_pan_right",
+    "pan_left_then_zoom_in",
+    "zoom_out_then_pan_left",
+    "tilt_up_then_zoom",
+)
+COMPOUND_CAMERA_MIN_DURATION_SEC = 7.0
+COMPOUND_ZOOMPAN_SUPERSAMPLE_W = 2560
+COMPOUND_ZOOMPAN_SUPERSAMPLE_H = 1440
+VALID_CAMERA_MOTIONS = set(SINGLE_AXIS_CAMERA_MOTIONS) | set(COMPOUND_CAMERA_MOTIONS)
 CAMERA_MOTION_LABELS = {
     "zoom_in": "Zoom In",
     "zoom_out": "Zoom Out",
@@ -61,6 +71,10 @@ CAMERA_MOTION_LABELS = {
     "tilt_up": "Tilt Yukari",
     "tilt_down": "Tilt Asagi",
     "pan_zoom_diag": "Capraz Pan+Zoom",
+    "zoom_then_pan_right": "Yaklas + Saga Kay",
+    "pan_left_then_zoom_in": "Sola Tara + Odaklan",
+    "zoom_out_then_pan_left": "Geri Cekil + Sola Kay",
+    "tilt_up_then_zoom": "Yukari Tilt + Odaklan",
 }
 
 # v3.8-B: Cinematic Transition Director, Zero-Drift Chunked Stitching & Tactile Audio Bridges
@@ -125,12 +139,13 @@ VIDEO_GENTLE_SLOWMO_MAX_GAP_SEC = 1.0
 VIDEO_TAIL_TRIM_SAFE_SEC = 0.12
 VIDEO_KEN_BURNS_TAIL_ZOOM = 1.08
 
-# v4.0-B: Universal Prestige YouTube RGBA Engagement Overlays & Local SFX Sync
+# v4.1-B: Viral Red-White YouTube RGBA Engagement Overlays & Local SFX Sync
 CTA_VARIANT_DURATIONS: dict[str, float] = {
-    "early_like": 4.5,
-    "mid_subscribe": 5.5,
-    "closing_farewell": 7.0,
+    "early_like": 7.0,
+    "mid_subscribe": 8.5,
+    "closing_farewell": 9.0,
 }
+CTA_CLOSING_TAIL_MARGIN_SEC = 0.8
 CTA_CHAPTER_AVOID_SEC = 8.0
 CTA_SFX_WHOOSH_CATEGORIES = ("whoosh", "transition")
 CTA_SFX_CLICK_CATEGORIES = ("click", "ui", "pop")
@@ -791,13 +806,13 @@ def plan_youtube_cta_overlays(
     durations: dict[str, float] | None = None,
 ) -> list[dict]:
     """
-    Plans up to 3 prestigious universal YouTube RGBA engagement overlays for any documentary:
-      1. `early_like` (4.5s, bottom-right): enabled when `narration_dur >= 180s`, targeted at ~9%
+    Plans up to 3 high-impact universal YouTube RGBA engagement overlays for any documentary:
+      1. `early_like` (7.0s, bottom-right): enabled when `narration_dur >= 180s`, targeted at ~9%
          clamped to [45s, 110s] narration time, shifted away from any chapter boundary by ±8s.
-      2. `mid_subscribe` (5.5s, bottom-right): enabled when `narration_dur >= 300s`, targeted at
+      2. `mid_subscribe` (8.5s, bottom-right): enabled when `narration_dur >= 300s`, targeted at
          ~50% narration midpoint, shifted away from any chapter boundary by ±8s.
-      3. `closing_farewell` (7.0s, bottom-center): enabled when `narration_dur >= 45s`, placed in
-         the final `[narration_dur - 8.0, narration_dur - 1.0]` window right before Brand Outro.
+      3. `closing_farewell` (9.0s, bottom-center): enabled when `narration_dur >= 45s`, placed in
+         the final `[narration_dur - 9.8, narration_dur - 0.8]` window right before Brand Outro.
 
     All returned intervals are strictly inside `[0, narration_dur]` (zero duration overflow) and
     carry both narration-relative (`narrationStartSec`) and global (`globalStartSec = +intro_sec`) times.
@@ -827,8 +842,9 @@ def plan_youtube_cta_overlays(
     placed_intervals: list[tuple[float, float]] = []
 
     # 3) Reserve closing_farewell window first so earlier CTAs never collide with it
+    #    Window: [nar_dur - (closing_dur + 0.8), nar_dur - 0.8] -> [nar_dur - 9.8, nar_dur - 0.8] for 9.0s
     closing_dur = dur_map["closing_farewell"]
-    closing_start = max(0.0, nar_dur - (closing_dur + 1.0))
+    closing_start = max(0.0, nar_dur - (closing_dur + CTA_CLOSING_TAIL_MARGIN_SEC))
     closing_end = closing_start + closing_dur
     if closing_end <= nar_dur - 0.1:
         placed_intervals.append((closing_start, closing_end))
@@ -982,19 +998,19 @@ def plan_youtube_cta_sfx_events(
             continue
 
     variant_keyframes: dict[str, list[tuple[str, float, float, float, float, float]]] = {
-        # (role, offset_sec, db, max_dur, fade_in, fade_out)
+        # (role, offset_sec, db, max_dur, fade_in, fade_out) — synced to v4.1-B live cursor clicks
         "early_like": [
             ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.9, 0.03, 0.25),
-            ("click",  0.85, CTA_SFX_CLICK_DB,  0.6, 0.02, 0.15),
+            ("click",  1.35, CTA_SFX_CLICK_DB,  0.6, 0.02, 0.15),
         ],
         "mid_subscribe": [
             ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.9, 0.03, 0.25),
-            ("click",  1.05, CTA_SFX_CLICK_DB,  0.6, 0.02, 0.15),
-            ("bell",   1.95, CTA_SFX_BELL_DB,   1.2, 0.02, 0.35),
+            ("click",  1.55, CTA_SFX_CLICK_DB,  0.6, 0.02, 0.15),
+            ("bell",   3.20, CTA_SFX_BELL_DB,   1.2, 0.02, 0.35),
         ],
         "closing_farewell": [
             ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.9, 0.03, 0.25),
-            ("bell",   3.60, CTA_SFX_BELL_DB,   1.2, 0.02, 0.35),
+            ("bell",   5.20, CTA_SFX_BELL_DB,   1.2, 0.02, 0.35),
         ],
     }
 
@@ -1563,6 +1579,181 @@ def build_perspective_chain(
     )
 
 
+def assign_photo_camera_motions(
+    parsed_scenes: list[dict],
+    scene_durations_sec: list[float],
+) -> dict[str, int]:
+    """
+    Deterministic v4.1-B cinematic camera choreographer across photo scenes:
+      - Never assigns the same motion to two consecutive photo scenes.
+      - Naturally promotes ~50% (45-55%) of eligible photo scenes (`duration >= 7.0s`)
+        to 2-phase compound moves cycling evenly through `COMPOUND_CAMERA_MOTIONS`.
+      - Preserves explicitly specified compound motions while still avoiding consecutive repeats.
+    Returns summary counts `{"photo_total": int, "compound_count": int, "single_count": int}`.
+    """
+    prev_photo_motion: str | None = None
+    eligible_idx = 0
+    compound_cursor = 0
+    single_cursor = 0
+    photo_total = 0
+    compound_count = 0
+
+    for idx, ps in enumerate(parsed_scenes):
+        if ps.get("is_video"):
+            continue
+        photo_total += 1
+        dur = float(scene_durations_sec[idx]) if idx < len(scene_durations_sec) else 0.0
+        raw_sc = ps.get("raw") if isinstance(ps.get("raw"), dict) else {}
+        explicit_raw = str(raw_sc.get("cameraMotion") or "").strip().lower()
+        requested = str(ps.get("camera_motion") or "zoom_in").strip().lower()
+        if requested not in VALID_CAMERA_MOTIONS:
+            requested = "zoom_in"
+
+        chosen: str
+        if explicit_raw in COMPOUND_CAMERA_MOTIONS:
+            chosen = explicit_raw
+            if chosen == prev_photo_motion:
+                alt_idx = (COMPOUND_CAMERA_MOTIONS.index(chosen) + 1) % len(COMPOUND_CAMERA_MOTIONS)
+                chosen = COMPOUND_CAMERA_MOTIONS[alt_idx]
+        elif dur >= COMPOUND_CAMERA_MIN_DURATION_SEC and not bool(raw_sc.get("lockCameraMotion")):
+            use_compound = (eligible_idx % 2) == 0
+            eligible_idx += 1
+            if use_compound:
+                cand = COMPOUND_CAMERA_MOTIONS[compound_cursor % len(COMPOUND_CAMERA_MOTIONS)]
+                compound_cursor += 1
+                if cand == prev_photo_motion:
+                    cand = COMPOUND_CAMERA_MOTIONS[compound_cursor % len(COMPOUND_CAMERA_MOTIONS)]
+                    compound_cursor += 1
+                chosen = cand
+            else:
+                cand = requested if requested in SINGLE_AXIS_CAMERA_MOTIONS else SINGLE_AXIS_CAMERA_MOTIONS[single_cursor % len(SINGLE_AXIS_CAMERA_MOTIONS)]
+                if cand == prev_photo_motion:
+                    start_pos = (SINGLE_AXIS_CAMERA_MOTIONS.index(cand) + 1) if cand in SINGLE_AXIS_CAMERA_MOTIONS else single_cursor
+                    cand = SINGLE_AXIS_CAMERA_MOTIONS[start_pos % len(SINGLE_AXIS_CAMERA_MOTIONS)]
+                single_cursor += 1
+                chosen = cand
+        else:
+            cand = requested if requested in SINGLE_AXIS_CAMERA_MOTIONS else SINGLE_AXIS_CAMERA_MOTIONS[single_cursor % len(SINGLE_AXIS_CAMERA_MOTIONS)]
+            if cand == prev_photo_motion:
+                start_pos = (SINGLE_AXIS_CAMERA_MOTIONS.index(cand) + 1) if cand in SINGLE_AXIS_CAMERA_MOTIONS else single_cursor
+                cand = SINGLE_AXIS_CAMERA_MOTIONS[start_pos % len(SINGLE_AXIS_CAMERA_MOTIONS)]
+            single_cursor += 1
+            chosen = cand
+
+        ps["camera_motion"] = chosen
+        prev_photo_motion = chosen
+        if chosen in COMPOUND_CAMERA_MOTIONS:
+            compound_count += 1
+
+    return {
+        "photo_total": photo_total,
+        "compound_count": compound_count,
+        "single_count": max(0, photo_total - compound_count),
+    }
+
+
+def build_compound_zoompan_chain(
+    motion: str,
+    start_frame: int,
+    seg_frames: int,
+    total_frames: int,
+    fps: int,
+    supersample_w: int = COMPOUND_ZOOMPAN_SUPERSAMPLE_W,
+    supersample_h: int = COMPOUND_ZOOMPAN_SUPERSAMPLE_H,
+) -> str:
+    """
+    v4.1-B 2-phase C1-continuous cinematic camera choreography via supersampled `zoompan`.
+    - Pre-scales source image to >= 2560x1440 (`lanczos`) to eliminate integer pixel-step jitter.
+    - Uses cosine S-curves (`0.5 - 0.5*cos(PI*clip(...))`) so Phase 1 -> Phase 2 transitions have
+      zero velocity discontinuity (C1 smooth).
+    - Strictly clamps `x` and `y` with `clip(..., 0, iw - iw/zoom)` and `clip(..., 0, ih - ih/zoom)`
+      and keeps zoom >= 1.0005 so black borders / overflow / NaN bounds are mathematically impossible.
+    - Evaluates global normalized progress `u = clip((on + start_frame) / (total_frames - 1), 0, 1)`
+      so body and dissolve slices remain 100% continuous with 0.0000s frame drift.
+    """
+    safe_seg = max(1, int(seg_frames))
+    safe_total = max(2, int(total_frames))
+    denom = safe_total - 1
+    sf = max(0, int(start_frame))
+    ss_w = max(2560, int(supersample_w))
+    ss_h = max(1440, int(supersample_h))
+
+    u = f"clip((on+{sf})/{denom},0,1)"
+
+    def _cos_phase(start_u: float, span_u: float) -> str:
+        if start_u <= 0.0:
+            return f"(0.5-0.5*cos(PI*clip({u}/{span_u:.4f},0,1)))"
+        return f"(0.5-0.5*cos(PI*clip(({u}-{start_u:.4f})/{span_u:.4f},0,1)))"
+
+    if motion == "zoom_then_pan_right":
+        # Phase 1 (0% -> 50%): center silky zoom 1.0005 -> 1.1500
+        # Phase 2 (50% -> 100%): subtle zoom 1.1500 -> 1.1700 + smooth slider pan center -> right
+        p1 = _cos_phase(0.0, 0.50)
+        p2 = _cos_phase(0.50, 0.50)
+        z_expr = f"1.0005+0.1495*{p1}+0.0200*{p2}"
+        x_expr = f"clip((iw-iw/zoom)*(0.5000+0.4400*{p2}),0,iw-iw/zoom)"
+        y_expr = "clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)"
+    elif motion == "pan_left_then_zoom_in":
+        # Phase 1 (0% -> 50%): 1.12 scale smooth scan from right -> center
+        # Phase 2 (50% -> 100%): dramatic center zoom-in 1.12 -> 1.21
+        p1 = _cos_phase(0.0, 0.50)
+        p2 = _cos_phase(0.50, 0.50)
+        z_expr = f"1.1200+0.0900*{p2}"
+        x_expr = f"clip((iw-iw/zoom)*(0.9400-0.4400*{p1}),0,iw-iw/zoom)"
+        y_expr = "clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)"
+    elif motion == "zoom_out_then_pan_left":
+        # Phase 1 (0% -> 52%): smooth reveal pull-back 1.20 -> 1.09
+        # Phase 2 (52% -> 100%): calm landscape pan left at 1.09 scale
+        p1 = _cos_phase(0.0, 0.52)
+        p2 = _cos_phase(0.52, 0.48)
+        z_expr = f"1.2000-0.1100*{p1}"
+        x_expr = f"clip((iw-iw/zoom)*(0.5000-0.4400*{p2}),0,iw-iw/zoom)"
+        y_expr = "clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)"
+    elif motion == "tilt_up_then_zoom":
+        # Phase 1 (0% -> 55%): monumental rise bottom -> top at 1.14 scale
+        # Phase 2 (55% -> 100%): smooth top-focused zoom-in 1.14 -> 1.20
+        p1 = _cos_phase(0.0, 0.55)
+        p2 = _cos_phase(0.55, 0.45)
+        z_expr = f"1.1400+0.0600*{p2}"
+        x_expr = "clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)"
+        y_expr = f"clip((ih-ih/zoom)*(0.9400-0.8400*{p1}),0,ih-ih/zoom)"
+    else:
+        # Fallback to zoom_then_pan_right if ever called with unknown compound key
+        p1 = _cos_phase(0.0, 0.50)
+        p2 = _cos_phase(0.50, 0.50)
+        z_expr = f"1.0005+0.1495*{p1}+0.0200*{p2}"
+        x_expr = f"clip((iw-iw/zoom)*(0.5000+0.4400*{p2}),0,iw-iw/zoom)"
+        y_expr = "clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)"
+
+    return (
+        f"scale={ss_w}:{ss_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={ss_w}:{ss_h},setsar=1,trim=end_frame=1,"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={safe_seg}:s=1920x1080:fps={fps},"
+        "setsar=1,format=yuv420p"
+    )
+
+
+def build_photo_camera_chain(
+    motion: str,
+    seg_frames: int,
+    pose0: tuple[float, float, float],
+    pose1: tuple[float, float, float],
+    fps: int,
+    start_frame: int = 0,
+    total_frames: int | None = None,
+) -> str:
+    """Dispatches 2-phase compound motions to supersampled `zoompan` and single-axis moves to sub-pixel `perspective`."""
+    if motion in COMPOUND_CAMERA_MOTIONS:
+        return build_compound_zoompan_chain(
+            motion=motion,
+            start_frame=start_frame,
+            seg_frames=seg_frames,
+            total_frames=total_frames if (total_frames and total_frames > 1) else max(2, start_frame + seg_frames),
+            fps=fps,
+        )
+    return build_perspective_chain(seg_frames, pose0, pose1, fps)
+
+
 def build_video_slice_chain(start_frame: int, seg_frames: int, fps: int) -> str:
     """Extracts an exact [start_frame, start_frame + seg_frames) slice from a prepared CFR 1080p clip."""
     end_frame = start_frame + seg_frames
@@ -1816,7 +2007,15 @@ def render_segment_job(
             chain_a = build_video_slice_chain(job["a_start_f"], seg_frames, fps)
             src_a = job["a_video_path"]
         else:
-            chain_a = build_perspective_chain(seg_frames, job["a_pose0"], job["a_pose1"], fps)
+            chain_a = build_photo_camera_chain(
+                motion=str(job.get("a_camera_motion") or job.get("camera_motion") or "zoom_in"),
+                seg_frames=seg_frames,
+                pose0=job["a_pose0"],
+                pose1=job["a_pose1"],
+                fps=fps,
+                start_frame=int(job.get("a_start_f", 0)),
+                total_frames=int(job.get("a_total_frames") or seg_frames),
+            )
             src_a = job["a_img_path"]
 
         vf = (
@@ -1845,14 +2044,30 @@ def render_segment_job(
             chain_a = build_video_slice_chain(job["a_start_f"], seg_frames, fps)
             src_a = job["a_video_path"]
         else:
-            chain_a = build_perspective_chain(seg_frames, job["a_pose0"], job["a_pose1"], fps)
+            chain_a = build_photo_camera_chain(
+                motion=str(job.get("a_camera_motion") or "zoom_in"),
+                seg_frames=seg_frames,
+                pose0=job["a_pose0"],
+                pose1=job["a_pose1"],
+                fps=fps,
+                start_frame=int(job.get("a_start_f", 0)),
+                total_frames=int(job.get("a_total_frames") or seg_frames),
+            )
             src_a = job["a_img_path"]
 
         if job["b_is_video"]:
             chain_b = build_video_slice_chain(job["b_start_f"], seg_frames, fps)
             src_b = job["b_video_path"]
         else:
-            chain_b = build_perspective_chain(seg_frames, job["b_pose0"], job["b_pose1"], fps)
+            chain_b = build_photo_camera_chain(
+                motion=str(job.get("b_camera_motion") or "zoom_in"),
+                seg_frames=seg_frames,
+                pose0=job["b_pose0"],
+                pose1=job["b_pose1"],
+                fps=fps,
+                start_frame=int(job.get("b_start_f", 0)),
+                total_frames=int(job.get("b_total_frames") or seg_frames),
+            )
             src_b = job["b_img_path"]
 
         trans_type = str(job.get("transition") or "fade").strip().lower()
@@ -4038,6 +4253,11 @@ def main() -> None:
         brand_transition_sec=BRAND_TRANSITION_SEC,
     )
     trans_counts = transition_plan["counts"]
+    # v4.1-B: Deterministic 2-phase camera choreography across photo scenes (no consecutive repeats, ~50% compound on >=7s photos)
+    camera_choreo_stats = assign_photo_camera_motions(
+        parsed_scenes=parsed_scenes,
+        scene_durations_sec=[sp["timeline_f"] / float(fps) for sp in transition_plan["scene_plans"]],
+    )
     raw_sfx_lib_override = str(data.get("sfxLibraryDir") or "").strip()
     effective_sfx_library_dir = (
         resolve_asset_path(raw_sfx_lib_override, base_dir)
@@ -4144,7 +4364,7 @@ def main() -> None:
     )
     print(f"Kodlayici    : {enc_label} | Paralel Isci: {workers} ({threads_per_worker} thread/isci)", flush=True)
     print(
-        f"Hareket/Gecis: %{zoom_speed * 100:.2f}/sn (7 Kamera Hareketi) | "
+        f"Hareket/Gecis: %{zoom_speed * 100:.2f}/sn (11 Kamera Hareketi | 2-Fazli={camera_choreo_stats['compound_count']}/{camera_choreo_stats['photo_total']} foto) | "
         f"Akilli Gecis: fadeblack={trans_counts['fadeblack']}, smoothleft={trans_counts['smoothleft']}, "
         f"fade={trans_counts['fade']}, cut={trans_counts['cut']} (sapma={transition_plan['drift_sec']:.3f}s)",
         flush=True,
@@ -4449,6 +4669,8 @@ def main() -> None:
                 "b_img_path": sm0["img_path"],
                 "b_video_path": sm0["prepared_video_path"],
                 "b_start_f": 0,
+                "b_total_frames": sm0["l_frames"],
+                "b_camera_motion": sm0["camera_motion"],
                 "b_pose0": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], 0),
                 "b_pose1": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], intro_xf_frames - 1),
                 "frames": intro_xf_frames,
@@ -4481,6 +4703,8 @@ def main() -> None:
                     "a_img_path": sm["img_path"],
                     "a_video_path": sm["prepared_video_path"],
                     "a_start_f": sm["head_f"],
+                    "a_total_frames": sm["l_frames"],
+                    "a_camera_motion": sm["camera_motion"],
                     "a_pose0": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["head_f"]),
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"] - 1),
                     "frames": body_f,
@@ -4512,12 +4736,16 @@ def main() -> None:
                     "a_img_path": sm["img_path"],
                     "a_video_path": sm["prepared_video_path"],
                     "a_start_f": sm["timeline_f"],
+                    "a_total_frames": sm["l_frames"],
+                    "a_camera_motion": sm["camera_motion"],
                     "a_pose0": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"]),
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
                     "b_is_video": sm_next["is_video"],
                     "b_img_path": sm_next["img_path"],
                     "b_video_path": sm_next["prepared_video_path"],
                     "b_start_f": 0,
+                    "b_total_frames": sm_next["l_frames"],
+                    "b_camera_motion": sm_next["camera_motion"],
                     "b_pose0": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], 0),
                     "b_pose1": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], tf - 1),
                     "frames": tf,
@@ -4549,6 +4777,8 @@ def main() -> None:
                 "a_img_path": last_sm["img_path"],
                 "a_video_path": last_sm["prepared_video_path"],
                 "a_start_f": last_sm["timeline_f"],
+                "a_total_frames": last_sm["l_frames"],
+                "a_camera_motion": last_sm["camera_motion"],
                 "a_pose0": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["timeline_f"]),
                 "a_pose1": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["l_frames"] - 1),
                 "b_is_video": True,

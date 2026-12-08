@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Brand Outro v3 — Premium Obsidian Sanctuary Farewell — BelgeselStudyosu</title>
+<title>Brand Outro v4.1-B — Interactive Luxury Obsidian Farewell — BelgeselStudyosu</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -11,8 +11,9 @@
     overflow: hidden;
     background: #050407;
     color: #FDF6E3;
-    font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
+    font-family: "Segoe UI", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
     -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
   }
 
   .stage {
@@ -31,18 +32,19 @@
     pointer-events: none;
   }
   #bgCanvas { z-index: 1; }
-  #fgCanvas { z-index: 12; }
+  #fgCanvas { z-index: 14; }
 
-  /* Logo starts majestic at center-upper (scale 1.06) then glides into upper-center (scale 0.84),
-     keeping bottom & side YouTube End-Screen regions clean and spacious */
+  /* =====================================================================
+     UPPER-CENTER ROTATING MEDALLION LOGO
+     ===================================================================== */
   .logo-rig {
     position: absolute;
     left: 50%;
-    top: 392px;
-    width: 396px;
-    height: 396px;
-    margin-left: -198px;
-    margin-top: -198px;
+    top: 320px;
+    width: 320px;
+    height: 320px;
+    margin-left: -160px;
+    margin-top: -160px;
     z-index: 9;
     display: flex;
     align-items: center;
@@ -52,13 +54,13 @@
 
   .logo-warm-glow {
     position: absolute;
-    inset: -136px;
+    inset: -120px;
     border-radius: 50%;
     background: radial-gradient(
       circle,
-      rgba(255, 198, 96, 0.30) 0%,
-      rgba(218, 136, 40, 0.14) 36%,
-      rgba(136, 66, 18, 0.045) 62%,
+      rgba(255, 202, 98, 0.34) 0%,
+      rgba(222, 138, 42, 0.16) 38%,
+      rgba(140, 68, 18, 0.05) 64%,
       transparent 78%
     );
     mix-blend-mode: screen;
@@ -68,27 +70,27 @@
 
   .outro-ring {
     position: absolute;
-    inset: -66px;
-    width: 528px;
-    height: 528px;
+    inset: -60px;
+    width: 440px;
+    height: 440px;
     pointer-events: none;
   }
 
   .logo-disc {
     position: relative;
-    width: 364px;
-    height: 364px;
+    width: 286px;
+    height: 286px;
     border-radius: 50%;
     overflow: hidden;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: radial-gradient(circle at 50% 44%, #1E150E 0%, #090708 74%, #050406 100%);
+    background: radial-gradient(circle at 50% 44%, #20160E 0%, #090708 74%, #050406 100%);
     box-shadow:
-      0 0 0 1.5px rgba(246, 202, 114, 0.56),
-      0 0 0 9px rgba(217, 146, 40, 0.09),
-      0 24px 72px rgba(0, 0, 0, 0.84),
-      0 0 72px rgba(235, 162, 54, 0.22);
+      0 0 0 1.8px rgba(248, 204, 114, 0.64),
+      0 0 0 8px rgba(217, 146, 40, 0.10),
+      0 22px 64px rgba(0, 0, 0, 0.86),
+      0 0 64px rgba(235, 162, 54, 0.26);
   }
 
   .logo-img-wrap {
@@ -97,8 +99,8 @@
     height: 100%;
     border-radius: 50%;
     overflow: hidden;
-    -webkit-mask-image: radial-gradient(circle, #000 76%, rgba(0, 0, 0, 0.94) 88%, transparent 100%);
-    mask-image: radial-gradient(circle, #000 76%, rgba(0, 0, 0, 0.94) 88%, transparent 100%);
+    -webkit-mask-image: radial-gradient(circle, #000 77%, rgba(0, 0, 0, 0.94) 89%, transparent 100%);
+    mask-image: radial-gradient(circle, #000 77%, rgba(0, 0, 0, 0.94) 89%, transparent 100%);
   }
 
   #brandLogo {
@@ -106,11 +108,9 @@
     height: 100%;
     object-fit: cover;
     display: none;
-    filter: contrast(1.05) saturate(1.04);
+    filter: contrast(1.05) saturate(1.05);
   }
-  #brandLogo.is-ready {
-    display: block;
-  }
+  #brandLogo.is-ready { display: block; }
 
   #fallbackEmblem {
     position: absolute;
@@ -119,9 +119,7 @@
     height: 100%;
     display: block;
   }
-  #fallbackEmblem.is-hidden {
-    display: none;
-  }
+  #fallbackEmblem.is-hidden { display: none; }
 
   .logo-inner-rim {
     position: absolute;
@@ -131,89 +129,440 @@
     background: radial-gradient(
       circle,
       transparent 68%,
-      rgba(10, 7, 5, 0.40) 89%,
-      rgba(246, 198, 108, 0.30) 98%,
-      rgba(255, 224, 152, 0.52) 100%
+      rgba(10, 7, 5, 0.42) 89%,
+      rgba(246, 198, 108, 0.34) 98%,
+      rgba(255, 226, 156, 0.56) 100%
     );
   }
 
-  /* Refined serif closing typography positioned cleanly under upper-center medallion;
-     lower & side YouTube End-Screen regions remain completely unobstructed */
+  /* =====================================================================
+     LIQUID-GOLD SHIMMER TYPOGRAPHY + SYMMETRIC DIAMOND DIVIDER
+     ===================================================================== */
   .outro-copy {
     position: absolute;
-    left: 240px;
-    right: 240px;
-    top: 452px;
+    left: 220px;
+    right: 220px;
+    top: 318px;
     z-index: 10;
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
     pointer-events: none;
-    will-change: transform, opacity;
   }
 
-  .gold-rule {
-    width: 220px;
+  .divider-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+
+  .divider-wing {
+    width: 148px;
     height: 1.5px;
-    margin-bottom: 22px;
     background: linear-gradient(
       90deg,
-      rgba(217, 155, 38, 0) 0%,
-      rgba(250, 210, 122, 0.82) 50%,
-      rgba(217, 155, 38, 0) 100%
+      rgba(245, 184, 46, 0) 0%,
+      rgba(255, 220, 136, 0.88) 100%
     );
-    transform-origin: center;
+    transform-origin: right center;
     will-change: transform, opacity;
+  }
+  .divider-wing.right {
+    background: linear-gradient(
+      90deg,
+      rgba(255, 220, 136, 0.88) 0%,
+      rgba(245, 184, 46, 0) 100%
+    );
+    transform-origin: left center;
+  }
+
+  .divider-diamond {
+    width: 10px;
+    height: 10px;
+    background: linear-gradient(135deg, #FFF7D6 0%, #F5B82E 58%, #C47F14 100%);
+    transform: rotate(45deg);
+    box-shadow:
+      0 0 14px rgba(255, 214, 112, 0.95),
+      0 0 28px rgba(245, 184, 46, 0.58);
+    will-change: transform, opacity, box-shadow;
+  }
+
+  .title-mask {
+    overflow: hidden;
+    padding: 4px 28px 8px 28px;
   }
 
   .outro-title {
     font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
-    font-size: 50px;
-    font-weight: 500;
+    font-size: 52px;
+    font-weight: 600;
     letter-spacing: 0.04em;
-    line-height: 1.20;
-    color: #FFF7E2;
-    text-shadow:
-      0 4px 26px rgba(0, 0, 0, 0.90),
-      0 0 36px rgba(235, 168, 56, 0.24);
+    line-height: 1.22;
+    background-image: linear-gradient(
+      110deg,
+      #E8C67A 0%,
+      #FFF6DF 28%,
+      #F6C34C 42%,
+      #FFFFFF 50%,
+      #F6C34C 58%,
+      #FFF6DF 72%,
+      #E8C67A 100%
+    );
+    background-size: 240% 100%;
+    background-position: 120% 0%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 5px 24px rgba(0, 0, 0, 0.92)) drop-shadow(0 0 28px rgba(245, 184, 46, 0.24));
+    will-change: transform, opacity, letter-spacing, background-position;
   }
 
   .outro-subtitle {
-    margin-top: 14px;
+    margin-top: 10px;
     font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
-    font-size: 23px;
+    font-size: 20px;
     font-weight: 400;
-    letter-spacing: 0.10em;
-    color: #F0CE86;
-    text-shadow: 0 3px 16px rgba(0, 0, 0, 0.92);
-    padding: 7px 26px;
+    letter-spacing: 0.09em;
+    color: #F2D38D;
+    text-shadow: 0 3px 14px rgba(0, 0, 0, 0.92);
+    padding: 6px 24px;
     border-radius: 999px;
-    background: rgba(14, 10, 8, 0.42);
-    border: 1px solid rgba(246, 202, 114, 0.22);
+    background: rgba(14, 11, 9, 0.52);
+    border: 1px solid rgba(246, 202, 114, 0.26);
+    will-change: transform, opacity;
   }
-  .outro-subtitle.is-empty {
+  .outro-subtitle.is-empty { display: none; }
+
+  /* =====================================================================
+     YOUTUBE END-SCREEN LUXURY 16:9 FRAMES (LEFT & RIGHT)
+     ===================================================================== */
+  .endscreen-slot {
+    position: absolute;
+    top: 494px;
+    width: 508px;
+    height: 286px;
+    border-radius: 18px;
+    z-index: 10;
+    background: linear-gradient(
+      155deg,
+      rgba(18, 16, 22, 0.62) 0%,
+      rgba(10, 10, 15, 0.50) 60%,
+      rgba(16, 13, 12, 0.64) 100%
+    );
+    border: 1px solid rgba(245, 184, 46, 0.26);
+    box-shadow:
+      0 22px 54px rgba(0, 0, 0, 0.62),
+      inset 0 1px 0 rgba(255, 232, 174, 0.16),
+      0 0 34px rgba(245, 184, 46, 0.08);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    will-change: transform, opacity, border-color, box-shadow;
+  }
+
+  #slotNextDoc { left: 112px; }
+  #slotPlaylist { right: 112px; }
+
+  .slot-sheen {
+    position: absolute;
+    top: -40%;
+    left: 0;
+    width: 170px;
+    height: 180%;
+    background: linear-gradient(
+      90deg,
+      rgba(255, 240, 194, 0) 0%,
+      rgba(245, 184, 46, 0.09) 35%,
+      rgba(255, 248, 222, 0.22) 50%,
+      rgba(245, 184, 46, 0.09) 65%,
+      rgba(255, 240, 194, 0) 100%
+    );
+    transform: translate3d(-260px, 0, 0) skewX(-22deg);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .corner {
+    position: absolute;
+    width: 24px;
+    height: 24px;
+    pointer-events: none;
+  }
+  .corner::before, .corner::after {
+    content: "";
+    position: absolute;
+    background: linear-gradient(135deg, #FFE49B 0%, #D99B26 100%);
+    box-shadow: 0 0 10px rgba(245, 184, 46, 0.55);
+  }
+  .corner.tl { top: 10px; left: 10px; }
+  .corner.tl::before { top: 0; left: 0; width: 22px; height: 2px; }
+  .corner.tl::after  { top: 0; left: 0; width: 2px; height: 22px; }
+
+  .corner.tr { top: 10px; right: 10px; }
+  .corner.tr::before { top: 0; right: 0; width: 22px; height: 2px; }
+  .corner.tr::after  { top: 0; right: 0; width: 2px; height: 22px; }
+
+  .corner.bl { bottom: 10px; left: 10px; }
+  .corner.bl::before { bottom: 0; left: 0; width: 22px; height: 2px; }
+  .corner.bl::after  { bottom: 0; left: 0; width: 2px; height: 22px; }
+
+  .corner.br { bottom: 10px; right: 10px; }
+  .corner.br::before { bottom: 0; right: 0; width: 22px; height: 2px; }
+  .corner.br::after  { bottom: 0; right: 0; width: 2px; height: 22px; }
+
+  .slot-emblem {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    border: 1.2px solid rgba(245, 184, 46, 0.36);
+    background: radial-gradient(circle, rgba(245, 184, 46, 0.14) 0%, rgba(12, 10, 8, 0.35) 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 224, 146, 0.85);
+  }
+  .slot-emblem svg { width: 24px; height: 24px; display: block; }
+
+  .slot-label {
+    font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
+    font-size: 21px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    color: rgba(255, 242, 206, 0.88);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
+  }
+
+  .slot-kicker {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: rgba(245, 184, 46, 0.66);
+  }
+
+  /* =====================================================================
+     LIVE INTERACTIVE BOTTOM ENGAGEMENT BAR (RED-WHITE + CURSOR)
+     ===================================================================== */
+  .outro-bar-wrap {
+    position: absolute;
+    left: 50%;
+    bottom: 54px;
+    transform: translate3d(-50%, 0, 0);
+    z-index: 15;
+    will-change: transform, opacity;
+  }
+
+  .outro-bar-stage {
+    position: relative;
+    display: inline-block;
+    overflow: visible;
+  }
+
+  .outro-cta-bar {
+    position: relative;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 22px;
+    border-radius: 999px;
+    background: linear-gradient(
+      146deg,
+      rgba(20, 21, 28, 0.92) 0%,
+      rgba(13, 14, 20, 0.90) 60%,
+      rgba(10, 10, 15, 0.94) 100%
+    );
+    border: 1.5px solid rgba(255, 255, 255, 0.22);
+    box-shadow:
+      0 20px 54px rgba(0, 0, 0, 0.72),
+      0 0 32px rgba(255, 0, 51, 0.20),
+      inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+
+  .bar-top-accent {
+    position: absolute;
+    top: 0;
+    left: 36px;
+    right: 36px;
+    height: 2px;
+    background: linear-gradient(
+      90deg,
+      rgba(255, 0, 51, 0) 0%,
+      rgba(255, 0, 51, 0.92) 30%,
+      rgba(255, 224, 146, 0.95) 50%,
+      rgba(255, 0, 51, 0.92) 70%,
+      rgba(255, 0, 51, 0) 100%
+    );
+    pointer-events: none;
+  }
+
+  .bar-sheen {
+    position: absolute;
+    top: -45%;
+    left: 0;
+    width: 180px;
+    height: 190%;
+    background: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0) 0%,
+      rgba(255, 255, 255, 0.14) 35%,
+      rgba(255, 255, 255, 0.34) 50%,
+      rgba(255, 255, 255, 0.14) 65%,
+      rgba(255, 255, 255, 0) 100%
+    );
+    transform: translate3d(-240px, 0, 0) skewX(-22deg);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .bar-btn {
+    position: relative;
+    height: 44px;
+    padding: 0 18px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 15px;
+    font-weight: 700;
+    color: #FFFFFF;
+    background: rgba(255, 255, 255, 0.10);
+    border: 1.5px solid rgba(255, 255, 255, 0.24);
+    white-space: nowrap;
+    will-change: transform, background, border-color, color, box-shadow;
+  }
+
+  .bar-btn svg { width: 17px; height: 17px; display: block; }
+
+  .bar-sub-btn {
+    min-width: 158px;
+    font-weight: 800;
+    background: linear-gradient(135deg, #FF1A47 0%, #FF0033 54%, #D90026 100%);
+    border-color: rgba(255, 255, 255, 0.45);
+    box-shadow: 0 8px 24px rgba(255, 0, 51, 0.48);
+  }
+
+  .bar-check-badge {
     display: none;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #FF0033;
+    color: #FFFFFF;
   }
+
+  .bar-bell-btn {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border-radius: 50%;
+  }
+
+  .bar-bell-swing {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transform-origin: 50% 18%;
+    will-change: transform;
+  }
+
+  .bar-bell-waves {
+    position: absolute;
+    inset: -9px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .bar-sep {
+    width: 1px;
+    height: 26px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0));
+  }
+
+  .bar-fx-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: visible;
+    z-index: 30;
+  }
+
+  .bar-ripple {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 26px;
+    height: 26px;
+    margin-left: -13px;
+    margin-top: -13px;
+    border-radius: 50%;
+    border: 2.8px solid #FF0033;
+    box-shadow: 0 0 16px rgba(255, 0, 51, 0.72);
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .bar-confetti {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+  }
+
+  .bar-confetti-dot {
+    position: absolute;
+    left: 0;
+    top: 0;
+    border-radius: 50%;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .bar-cursor {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 40px;
+    height: 40px;
+    margin-left: -5px;
+    margin-top: -3px;
+    transform-origin: 5px 3px;
+    opacity: 0;
+    z-index: 40;
+    filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.7));
+    will-change: transform, opacity;
+  }
+  .bar-cursor svg { width: 40px; height: 40px; display: block; }
 
   .vignette {
     position: absolute;
     inset: 0;
-    z-index: 16;
+    z-index: 18;
     pointer-events: none;
     background: radial-gradient(
-      ellipse 78% 76% at 50% 42%,
-      transparent 40%,
-      rgba(6, 4, 4, 0.56) 76%,
-      rgba(2, 2, 4, 0.88) 100%
+      ellipse 80% 78% at 50% 44%,
+      transparent 44%,
+      rgba(6, 4, 4, 0.52) 78%,
+      rgba(2, 2, 4, 0.86) 100%
     );
   }
 
   .frame-border {
     position: absolute;
-    inset: 30px;
-    z-index: 18;
-    border: 1px solid rgba(242, 192, 100, 0.12);
+    inset: 28px;
+    z-index: 19;
+    border: 1px solid rgba(242, 192, 100, 0.14);
     pointer-events: none;
   }
 
@@ -231,38 +580,153 @@
   <div id="stage" class="stage">
     <canvas id="bgCanvas" width="1920" height="1080"></canvas>
 
+    <!-- Rotating Sümer Kronikleri Medallion -->
     <div id="logoRig" class="logo-rig">
       <div id="logoWarmGlow" class="logo-warm-glow"></div>
-      <svg class="outro-ring" viewBox="0 0 528 528" xmlns="http://www.w3.org/2000/svg">
+      <svg class="outro-ring" viewBox="0 0 440 440" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <linearGradient id="outroGoldHalo" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stop-color="#FFEBB4" stop-opacity="0.46" />
-            <stop offset="50%" stop-color="#C88A24" stop-opacity="0.12" />
-            <stop offset="100%" stop-color="#F7C96E" stop-opacity="0.42" />
+            <stop offset="0%" stop-color="#FFEBB4" stop-opacity="0.52" />
+            <stop offset="50%" stop-color="#C88A24" stop-opacity="0.14" />
+            <stop offset="100%" stop-color="#F7C96E" stop-opacity="0.48" />
           </linearGradient>
         </defs>
-        <g id="outroRingOuter" transform="rotate(0 264 264)">
-          <circle cx="264" cy="264" r="248" fill="none" stroke="url(#outroGoldHalo)" stroke-width="1" />
-          <circle cx="264" cy="264" r="230" fill="none" stroke="rgba(248, 204, 114, 0.24)" stroke-width="1" stroke-dasharray="24 12 3 12" />
+        <g id="outroRingOuter" transform="rotate(0 220 220)">
+          <circle cx="220" cy="220" r="206" fill="none" stroke="url(#outroGoldHalo)" stroke-width="1.2" />
+          <circle cx="220" cy="220" r="190" fill="none" stroke="rgba(248, 204, 114, 0.28)" stroke-width="1" stroke-dasharray="22 10 3 10" />
         </g>
-        <g id="outroRingInner" transform="rotate(0 264 264)">
-          <circle cx="264" cy="264" r="212" fill="none" stroke="rgba(255, 224, 152, 0.22)" stroke-width="1" stroke-dasharray="1 10" />
+        <g id="outroRingInner" transform="rotate(0 220 220)">
+          <circle cx="220" cy="220" r="174" fill="none" stroke="rgba(255, 224, 152, 0.26)" stroke-width="1" stroke-dasharray="1 9" />
         </g>
       </svg>
 
       <div class="logo-disc">
         <div class="logo-img-wrap">
-          <canvas id="fallbackEmblem" width="364" height="364"></canvas>
+          <canvas id="fallbackEmblem" width="286" height="286"></canvas>
           <img id="brandLogo" alt="" src="{{SCENE_IMAGE}}" />
         </div>
         <div class="logo-inner-rim"></div>
       </div>
     </div>
 
+    <!-- Animated Shimmer Typography -->
     <div id="outroCopy" class="outro-copy">
-      <div id="goldRule" class="gold-rule"></div>
-      <h1 id="outroTitle" class="outro-title">İzlediğiniz için teşekkürler</h1>
+      <div class="divider-row">
+        <div id="divLeft" class="divider-wing"></div>
+        <div id="divDiamond" class="divider-diamond"></div>
+        <div id="divRight" class="divider-wing right"></div>
+      </div>
+      <div class="title-mask">
+        <h1 id="outroTitle" class="outro-title">İzlediğiniz için teşekkürler</h1>
+      </div>
       <p id="outroSubtitle" class="outro-subtitle">Yeni bölümler için abone olmayı unutmayın</p>
+    </div>
+
+    <!-- YouTube End-Screen Luxury 16:9 Frames -->
+    <div id="slotNextDoc" class="endscreen-slot">
+      <div id="slotSheenLeft" class="slot-sheen"></div>
+      <span class="corner tl"></span>
+      <span class="corner tr"></span>
+      <span class="corner bl"></span>
+      <span class="corner br"></span>
+      <div class="slot-emblem">
+        <svg viewBox="0 0 24 24" fill="currentColor">
+          <polygon points="7,4 20,12 7,20"></polygon>
+        </svg>
+      </div>
+      <div class="slot-label">Sıradaki Belgesel</div>
+      <div class="slot-kicker">İZLEMEYE DEVAM ET</div>
+    </div>
+
+    <div id="slotPlaylist" class="endscreen-slot">
+      <div id="slotSheenRight" class="slot-sheen"></div>
+      <span class="corner tl"></span>
+      <span class="corner tr"></span>
+      <span class="corner bl"></span>
+      <span class="corner br"></span>
+      <div class="slot-emblem">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="4" y1="6" x2="16" y2="6"></line>
+          <line x1="4" y1="12" x2="14" y2="12"></line>
+          <line x1="4" y1="18" x2="11" y2="18"></line>
+          <polygon points="15,13 21,16.5 15,20" fill="currentColor" stroke="none"></polygon>
+        </svg>
+      </div>
+      <div class="slot-label">Oynatma Listesi</div>
+      <div class="slot-kicker">TÜM BÖLÜMLER</div>
+    </div>
+
+    <!-- Live Interactive Bottom Engagement Bar -->
+    <div id="outroBarWrap" class="outro-bar-wrap">
+      <div id="outroBarStage" class="outro-bar-stage">
+        <div class="outro-cta-bar">
+          <div class="bar-top-accent"></div>
+          <div id="barSheen" class="bar-sheen"></div>
+
+          <div id="outroSubBtn" class="bar-btn bar-sub-btn">
+            <span id="outroSubPlay" style="display:inline-flex;align-items:center;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                <polygon points="5,3 20,12 5,21"></polygon>
+              </svg>
+            </span>
+            <span id="outroSubCheck" class="bar-check-badge">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </span>
+            <span id="outroSubText">Abone Ol</span>
+          </div>
+
+          <div id="outroBellBtn" class="bar-btn bar-bell-btn">
+            <svg id="outroBellWaves" class="bar-bell-waves" viewBox="0 0 62 62" fill="none">
+              <path d="M11 21C8 26 8 36 11 41" stroke="#FF0033" stroke-width="2.3" stroke-linecap="round"/>
+              <path d="M51 21C54 26 54 36 51 41" stroke="#FF0033" stroke-width="2.3" stroke-linecap="round"/>
+              <path d="M5 17C1 25 1 37 5 45" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" opacity="0.85"/>
+              <path d="M57 17C61 25 61 37 57 45" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" opacity="0.85"/>
+            </svg>
+            <div id="outroBellSwing" class="bar-bell-swing">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+              </svg>
+            </div>
+          </div>
+
+          <div id="outroJoinBtn" class="bar-btn">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+            </svg>
+            <span>Katıl</span>
+          </div>
+
+          <div class="bar-sep"></div>
+
+          <div id="outroLikeBtn" class="bar-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3zm0 0l3.7-6.3A1.7 1.7 0 0 1 13.8 4.8L13 10h6.1a2 2 0 0 1 1.96 2.38l-1.2 6.2A2.2 2.2 0 0 1 17.7 20.5H7"/>
+            </svg>
+            <span>Beğen</span>
+          </div>
+
+          <div id="outroHypeBtn" class="bar-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 21.5c4.2 0 7.2-3 7.2-7.2 0-3.2-1.8-5.9-4.1-8.1-.1 1.7-.7 3-1.8 3.9.4-2.5-.2-5.4-2.1-7.8-1.4 2.8-4.5 5-5.6 8.3-.5 1.4-.8 2.4-.8 3.7 0 4.2 3 7.2 7.2 7.2z"/>
+            </svg>
+            <span>Hype'la</span>
+          </div>
+        </div>
+
+        <div class="bar-fx-layer">
+          <div id="barRipple" class="bar-ripple"></div>
+          <div id="barConfetti" class="bar-confetti"></div>
+          <div id="barCursor" class="bar-cursor">
+            <svg viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M7 4L7 33.5L14.8 26.2L20.4 38.5L25.4 36.2L19.8 24.1L30.2 23.6L7 4Z" fill="#FFFFFF" stroke="#111218" stroke-width="2.4" stroke-linejoin="round"/>
+              <path d="M10.2 10.6L23.5 21.4L17 21.8L21.8 32.4" stroke="#FF0033" stroke-width="1.4" stroke-linecap="round" opacity="0.72"/>
+            </svg>
+          </div>
+        </div>
+      </div>
     </div>
 
     <canvas id="fgCanvas" width="1920" height="1080"></canvas>
@@ -273,6 +737,8 @@
 
 <script>
 (function () {
+  "use strict";
+
   const W = 1920;
   const H = 1080;
 
@@ -283,9 +749,38 @@
     const t = clamp01(x);
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   }
+  function easeOutBack(x) {
+    const t = clamp01(x);
+    const c1 = 1.65;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
   function smoothstep(e0, e1, x) {
     const t = clamp01((x - e0) / (e1 - e0 || 1));
     return t * t * (3 - 2 * t);
+  }
+  function quadBezier(p0, p1, p2, u) {
+    const k = clamp01(u);
+    const inv = 1 - k;
+    return {
+      x: inv * inv * p0.x + 2 * inv * k * p1.x + k * k * p2.x,
+      y: inv * inv * p0.y + 2 * inv * k * p1.y + k * k * p2.y,
+    };
+  }
+  function springClickScale(t, clickT) {
+    const dt = t - clickT;
+    if (dt < 0 || dt > 0.54) return 1.0;
+    if (dt < 0.12) return lerp(1.0, 0.88, easeOutCubic(dt / 0.12));
+    if (dt < 0.28) return lerp(0.88, 1.08, easeOutCubic((dt - 0.12) / 0.16));
+    return lerp(1.08, 1.0, easeOutCubic((dt - 0.28) / 0.26));
+  }
+  function mixRgb(r1, g1, b1, r2, g2, b2, k) {
+    const t = clamp01(k);
+    return `rgb(${Math.round(lerp(r1, r2, t))}, ${Math.round(lerp(g1, g2, t))}, ${Math.round(lerp(b1, b2, t))})`;
+  }
+  function mixRgba(r1, g1, b1, a1, r2, g2, b2, a2, k) {
+    const t = clamp01(k);
+    return `rgba(${Math.round(lerp(r1, r2, t))}, ${Math.round(lerp(g1, g2, t))}, ${Math.round(lerp(b1, b2, t))}, ${lerp(a1, a2, t).toFixed(3)})`;
   }
   function createRng(seed) {
     let s = (Math.floor(Number(seed) || 7717) >>> 0) || 7717;
@@ -298,7 +793,7 @@
   }
   function posMod(v, m) { return ((v % m) + m) % m; }
 
-  // Pre-rendered deep dark obsidian / carved stone texture (clean, warm, zero cheap silhouettes)
+  // Pre-rendered deep obsidian / carved stone texture (100% deterministic)
   const stoneCanvas = document.createElement("canvas");
   stoneCanvas.width = W;
   stoneCanvas.height = H;
@@ -308,14 +803,13 @@
     if (!ctx) return;
 
     const base = ctx.createLinearGradient(0, 0, 0, H);
-    base.addColorStop(0.0, "#050508");
-    base.addColorStop(0.35, "#0D0A09");
-    base.addColorStop(0.75, "#16100C");
-    base.addColorStop(1.0, "#090707");
+    base.addColorStop(0.0, "#050509");
+    base.addColorStop(0.36, "#0E0B0A");
+    base.addColorStop(0.76, "#17100C");
+    base.addColorStop(1.0, "#090708");
     ctx.fillStyle = base;
     ctx.fillRect(0, 0, W, H);
 
-    // Subtle organic stone tonal mottling
     const rng = createRng(8241);
     for (let i = 0; i < 34; i++) {
       const gx = rng() * W;
@@ -323,14 +817,13 @@
       const gr = 140 + rng() * 340;
       const warm = rng() > 0.42;
       const g = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
-      g.addColorStop(0, warm ? "rgba(148, 92, 34, 0.032)" : "rgba(255, 224, 174, 0.016)");
+      g.addColorStop(0, warm ? "rgba(154, 96, 36, 0.036)" : "rgba(255, 224, 174, 0.018)");
       g.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, W, H);
     }
 
-    // Very subtle carved stone hairline joints (architectural obsidian relief)
-    ctx.strokeStyle = "rgba(248, 212, 148, 0.022)";
+    ctx.strokeStyle = "rgba(248, 212, 148, 0.024)";
     ctx.lineWidth = 1;
     const rowH = 120;
     for (let row = 1; row * rowH < H; row++) {
@@ -350,47 +843,46 @@
       }
     }
 
-    // Fine basalt mineral grain
     for (let i = 0; i < 1500; i++) {
       const sx = rng() * W;
       const sy = rng() * H;
       const sr = 0.8 + rng() * 1.9;
       const light = rng() > 0.54;
-      ctx.fillStyle = light ? "rgba(255, 224, 170, 0.020)" : "rgba(0, 0, 0, 0.085)";
+      ctx.fillStyle = light ? "rgba(255, 224, 170, 0.022)" : "rgba(0, 0, 0, 0.085)";
       ctx.fillRect(sx, sy, sr, sr);
     }
   }
 
-  // Deterministic depth-of-field rising golden embers (background soft bokeh + mid crisp + foreground soft bokeh)
+  // Fully deterministic depth-of-field rising golden embers
   const emberRng = createRng(5419);
   const bgEmbers = [];
   const fgEmbers = [];
-  for (let i = 0; i < 46; i++) {
+  for (let i = 0; i < 48; i++) {
     bgEmbers.push({
       x0: emberRng() * W,
       yOff: emberRng(),
-      riseSpeed: 0.032 + emberRng() * 0.038,
-      swayAmp: 16 + emberRng() * 28,
-      swayFreq: 0.45 + emberRng() * 0.55,
+      riseSpeed: 0.036 + emberRng() * 0.042,
+      swayAmp: 18 + emberRng() * 30,
+      swayFreq: 0.48 + emberRng() * 0.55,
       phase: emberRng() * Math.PI * 2,
-      r: 3.5 + emberRng() * 6.5, // soft distant bokeh
-      alpha: 0.14 + emberRng() * 0.22,
-      warmGold: emberRng() > 0.4,
+      r: 3.5 + emberRng() * 6.5,
+      alpha: 0.16 + emberRng() * 0.24,
+      warmGold: emberRng() > 0.38,
     });
   }
-  for (let i = 0; i < 68; i++) {
-    const isNearBokeh = i >= 50;
+  for (let i = 0; i < 72; i++) {
+    const isNearBokeh = i >= 52;
     fgEmbers.push({
       x0: emberRng() * W,
       yOff: emberRng(),
-      riseSpeed: isNearBokeh ? 0.068 + emberRng() * 0.045 : 0.044 + emberRng() * 0.048,
-      swayAmp: isNearBokeh ? 34 + emberRng() * 44 : 18 + emberRng() * 34,
-      swayFreq: 0.55 + emberRng() * 0.75,
+      riseSpeed: isNearBokeh ? 0.072 + emberRng() * 0.048 : 0.048 + emberRng() * 0.052,
+      swayAmp: isNearBokeh ? 34 + emberRng() * 44 : 20 + emberRng() * 34,
+      swayFreq: 0.58 + emberRng() * 0.78,
       phase: emberRng() * Math.PI * 2,
-      r: isNearBokeh ? 6.5 + emberRng() * 9.5 : 1.1 + emberRng() * 2.6,
+      r: isNearBokeh ? 6.5 + emberRng() * 9.5 : 1.2 + emberRng() * 2.8,
       isNearBokeh,
-      alpha: isNearBokeh ? 0.16 + emberRng() * 0.20 : 0.42 + emberRng() * 0.50,
-      bright: emberRng() > 0.45,
+      alpha: isNearBokeh ? 0.18 + emberRng() * 0.22 : 0.46 + emberRng() * 0.50,
+      bright: emberRng() > 0.44,
     });
   }
 
@@ -399,48 +891,48 @@
     if (!c) return;
     const ctx = c.getContext("2d");
     if (!ctx) return;
-    const cx = 182;
-    const cy = 182;
+    const cx = 143;
+    const cy = 143;
 
-    const bg = ctx.createRadialGradient(cx, cy - 14, 14, cx, cy, 182);
+    const bg = ctx.createRadialGradient(cx, cy - 10, 10, cx, cy, 143);
     bg.addColorStop(0, "#2E1D0F");
     bg.addColorStop(0.62, "#140D08");
     bg.addColorStop(1, "#060507");
     ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, 364, 364);
+    ctx.fillRect(0, 0, 286, 286);
 
     ctx.save();
     ctx.translate(cx, cy);
     for (let i = 0; i < 8; i++) {
       ctx.save();
       ctx.rotate((i * Math.PI) / 4);
-      const grad = ctx.createLinearGradient(0, -120, 0, 0);
+      const grad = ctx.createLinearGradient(0, -96, 0, 0);
       grad.addColorStop(0, "#FFE59E");
       grad.addColorStop(0.55, "#D99B26");
       grad.addColorStop(1, "#6E4712");
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.moveTo(0, -120);
-      ctx.lineTo(14, -26);
-      ctx.lineTo(0, -15);
-      ctx.lineTo(-14, -26);
+      ctx.moveTo(0, -96);
+      ctx.lineTo(12, -22);
+      ctx.lineTo(0, -12);
+      ctx.lineTo(-12, -22);
       ctx.closePath();
       ctx.fill();
       ctx.restore();
     }
-    ctx.strokeStyle = "rgba(255, 220, 146, 0.70)";
-    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = "rgba(255, 220, 146, 0.72)";
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
-    ctx.arc(0, 0, 134, 0, Math.PI * 2);
+    ctx.arc(0, 0, 106, 0, Math.PI * 2);
     ctx.stroke();
 
-    const core = ctx.createRadialGradient(-6, -6, 3, 0, 0, 32);
+    const core = ctx.createRadialGradient(-5, -5, 2, 0, 0, 26);
     core.addColorStop(0, "#FFF4CE");
     core.addColorStop(0.5, "#E0A634");
     core.addColorStop(1, "#7B4E12");
     ctx.fillStyle = core;
     ctx.beginPath();
-    ctx.arc(0, 0, 30, 0, Math.PI * 2);
+    ctx.arc(0, 0, 24, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -451,32 +943,28 @@
     const ctx = c.getContext("2d");
     if (!ctx) return;
 
-    // 1. Obsidian-stone warm sanctuary base
     ctx.drawImage(stoneCanvas, 0, 0);
 
     const dim = 1 - outroDim * 0.82;
-    const breathe = 0.88 + 0.12 * Math.sin(t * 1.15);
+    const breathe = 0.86 + 0.14 * Math.sin(t * 1.25);
 
     ctx.save();
     ctx.globalCompositeOperation = "screen";
 
-    // 2. Soft warm bronze hearth glow from lower floor (gives depth to rising embers)
-    const floorGlow = ctx.createRadialGradient(W * 0.5, H * 1.06, 40, W * 0.5, H * 1.06, 980);
-    floorGlow.addColorStop(0.0, `rgba(235, 144, 42, ${(0.20 * breathe * dim).toFixed(3)})`);
-    floorGlow.addColorStop(0.42, `rgba(168, 86, 22, ${(0.09 * breathe * dim).toFixed(3)})`);
+    const floorGlow = ctx.createRadialGradient(W * 0.5, H * 1.05, 40, W * 0.5, H * 1.05, 1020);
+    floorGlow.addColorStop(0.0, `rgba(235, 140, 42, ${(0.22 * breathe * dim).toFixed(3)})`);
+    floorGlow.addColorStop(0.40, `rgba(176, 82, 26, ${(0.10 * breathe * dim).toFixed(3)})`);
     floorGlow.addColorStop(1.0, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = floorGlow;
     ctx.fillRect(0, 0, W, H);
 
-    // 3. Soft golden sanctuary halo behind upper-center medallion
-    const crownGlow = ctx.createRadialGradient(W * 0.5, H * 0.27, 24, W * 0.5, H * 0.27, 620);
-    crownGlow.addColorStop(0.0, `rgba(252, 206, 112, ${(0.18 * breathe * dim).toFixed(3)})`);
-    crownGlow.addColorStop(0.52, `rgba(182, 114, 34, ${(0.065 * dim).toFixed(3)})`);
+    const crownGlow = ctx.createRadialGradient(W * 0.5, H * 0.19, 20, W * 0.5, H * 0.19, 580);
+    crownGlow.addColorStop(0.0, `rgba(252, 208, 114, ${(0.22 * breathe * dim).toFixed(3)})`);
+    crownGlow.addColorStop(0.52, `rgba(186, 116, 36, ${(0.075 * dim).toFixed(3)})`);
     crownGlow.addColorStop(1.0, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = crownGlow;
     ctx.fillRect(0, 0, W, H);
 
-    // 4. Background depth-of-field soft bokeh rising golden embers
     for (let i = 0; i < bgEmbers.length; i++) {
       const e = bgEmbers[i];
       const life = posMod(e.yOff + t * e.riseSpeed, 1);
@@ -487,12 +975,12 @@
       const rad = e.r * 3.0;
       const rg = ctx.createRadialGradient(x, y, 0, x, y, rad);
       if (e.warmGold) {
-        rg.addColorStop(0.0, `rgba(255, 212, 122, ${(a * 0.72).toFixed(3)})`);
-        rg.addColorStop(0.5, `rgba(220, 134, 36, ${(a * 0.28).toFixed(3)})`);
+        rg.addColorStop(0.0, `rgba(255, 214, 126, ${(a * 0.74).toFixed(3)})`);
+        rg.addColorStop(0.5, `rgba(224, 136, 38, ${(a * 0.30).toFixed(3)})`);
         rg.addColorStop(1.0, "rgba(180, 88, 18, 0)");
       } else {
-        rg.addColorStop(0.0, `rgba(255, 166, 68, ${(a * 0.68).toFixed(3)})`);
-        rg.addColorStop(0.5, `rgba(196, 92, 24, ${(a * 0.24).toFixed(3)})`);
+        rg.addColorStop(0.0, `rgba(255, 166, 68, ${(a * 0.70).toFixed(3)})`);
+        rg.addColorStop(0.5, `rgba(196, 92, 24, ${(a * 0.25).toFixed(3)})`);
         rg.addColorStop(1.0, "rgba(140, 52, 12, 0)");
       }
       ctx.fillStyle = rg;
@@ -515,7 +1003,6 @@
     ctx.save();
     ctx.globalCompositeOperation = "screen";
 
-    // Mid-plane crisp sparks + near-plane soft blurred bokeh golden embers rising slowly
     for (let i = 0; i < fgEmbers.length; i++) {
       const e = fgEmbers[i];
       const life = posMod(e.yOff + t * e.riseSpeed, 1);
@@ -528,7 +1015,7 @@
       const rad = e.isNearBokeh ? e.r * 3.2 : e.r * 3.4;
       const rg = ctx.createRadialGradient(x, y, 0, x, y, rad);
       if (e.isNearBokeh) {
-        rg.addColorStop(0.0, `rgba(255, 222, 138, ${(a * 0.55).toFixed(3)})`);
+        rg.addColorStop(0.0, `rgba(255, 224, 142, ${(a * 0.56).toFixed(3)})`);
         rg.addColorStop(0.45, `rgba(228, 144, 42, ${(a * 0.24).toFixed(3)})`);
         rg.addColorStop(1.0, "rgba(180, 92, 18, 0)");
       } else if (e.bright) {
@@ -549,6 +1036,120 @@
     ctx.restore();
   }
 
+  // Fully deterministic confetti bursts for bottom interactive bar
+  const BAR_CONFETTI_SPECS = [
+    { angleDeg: -155, dist: 58, size: 7.0, color: "#FF0033" },
+    { angleDeg: -128, dist: 72, size: 6.0, color: "#FFFFFF" },
+    { angleDeg: -102, dist: 56, size: 6.8, color: "#FFD046" },
+    { angleDeg: -76,  dist: 76, size: 7.4, color: "#FF0033" },
+    { angleDeg: -48,  dist: 62, size: 6.2, color: "#FFFFFF" },
+    { angleDeg: -22,  dist: 68, size: 6.8, color: "#FFD046" },
+    { angleDeg: 10,   dist: 54, size: 6.0, color: "#FF0033" },
+    { angleDeg: 145,  dist: 60, size: 6.4, color: "#FFFFFF" },
+    { angleDeg: 170,  dist: 56, size: 6.6, color: "#FFD046" },
+    { angleDeg: -175, dist: 52, size: 6.2, color: "#FF0033" },
+    { angleDeg: 35,   dist: 52, size: 5.8, color: "#FFD046" },
+    { angleDeg: 122,  dist: 54, size: 6.0, color: "#FF0033" },
+  ];
+
+  function initBarConfetti() {
+    const layer = document.getElementById("barConfetti");
+    if (!layer || layer.children.length >= BAR_CONFETTI_SPECS.length) return;
+    layer.innerHTML = "";
+    for (let i = 0; i < BAR_CONFETTI_SPECS.length; i++) {
+      const s = BAR_CONFETTI_SPECS[i];
+      const d = document.createElement("span");
+      d.className = "bar-confetti-dot";
+      d.style.width = `${s.size}px`;
+      d.style.height = `${s.size}px`;
+      d.style.background = s.color;
+      d.style.boxShadow = `0 0 10px ${s.color}`;
+      layer.appendChild(d);
+    }
+  }
+
+  let barTargets = null;
+  function measureBarTargets() {
+    const wrap = document.getElementById("outroBarWrap");
+    const stageEl = document.getElementById("outroBarStage");
+    if (!wrap || !stageEl) return null;
+    const prevT = wrap.style.transform;
+    const prevO = wrap.style.opacity;
+    wrap.style.transform = "translate3d(-50%, 0, 0)";
+    wrap.style.opacity = "1";
+    const sr = stageEl.getBoundingClientRect();
+    const ids = ["outroSubBtn", "outroBellBtn", "outroJoinBtn", "outroLikeBtn", "outroHypeBtn"];
+    const out = { _w: sr.width || 620 };
+    for (let i = 0; i < ids.length; i++) {
+      const el = document.getElementById(ids[i]);
+      if (el) {
+        const r = el.getBoundingClientRect();
+        out[ids[i]] = {
+          x: r.left - sr.left + r.width * 0.55,
+          y: r.top - sr.top + r.height * 0.58,
+        };
+      }
+    }
+    wrap.style.transform = prevT;
+    wrap.style.opacity = prevO;
+    barTargets = out;
+    return out;
+  }
+
+  function getBarPt(id, fx, fy) {
+    if (!barTargets || barTargets._w < 20) measureBarTargets();
+    if (barTargets && barTargets[id]) return barTargets[id];
+    return { x: fx, y: fy };
+  }
+
+  function renderBarFx(origin, t, startT, dur, flameMode) {
+    const ripple = document.getElementById("barRipple");
+    const layer = document.getElementById("barConfetti");
+    const dt = t - startT;
+    if (!origin || dt < 0 || dt > dur) {
+      if (ripple) ripple.style.opacity = "0";
+      if (layer) {
+        for (let i = 0; i < layer.children.length; i++) layer.children[i].style.opacity = "0";
+      }
+      return;
+    }
+    const p = clamp01(dt / dur);
+    if (ripple) {
+      const rp = clamp01(dt / Math.min(0.62, dur));
+      ripple.style.borderColor = flameMode ? "#FF6B00" : "#FF0033";
+      ripple.style.opacity = ((1 - rp) * 0.90).toFixed(3);
+      ripple.style.transform = `translate3d(${origin.x.toFixed(1)}px, ${origin.y.toFixed(1)}px, 0) scale(${lerp(0.5, 3.4, easeOutCubic(rp)).toFixed(3)})`;
+    }
+    if (layer) {
+      const travel = easeOutCubic(p);
+      const fade = Math.sin(clamp01(p * 1.15) * Math.PI) * (1 - p * 0.35);
+      for (let i = 0; i < layer.children.length; i++) {
+        const sp = BAR_CONFETTI_SPECS[i % BAR_CONFETTI_SPECS.length];
+        const rad = (sp.angleDeg * Math.PI) / 180;
+        const dx = Math.cos(rad) * sp.dist * travel;
+        const dy = Math.sin(rad) * sp.dist * travel + (flameMode ? -26 * p * p : 20 * p * p);
+        const sc = lerp(0.55, 1.15, Math.sin(p * Math.PI * 0.8)) * (1 - p * 0.45);
+        const dot = layer.children[i];
+        dot.style.background = flameMode ? (i % 2 === 0 ? "#FF0033" : "#FFB800") : sp.color;
+        dot.style.opacity = clamp01(fade * 1.1).toFixed(3);
+        dot.style.transform = `translate3d(${(origin.x + dx).toFixed(1)}px, ${(origin.y + dy).toFixed(1)}px, 0) scale(${sc.toFixed(3)})`;
+      }
+    }
+  }
+
+  function applySheen(el, t, startT, endT, travelPx) {
+    if (!el) return;
+    if (t < startT || t > endT) {
+      el.style.opacity = "0";
+      el.style.transform = "translate3d(-260px, 0, 0) skewX(-22deg)";
+      return;
+    }
+    const p = clamp01((t - startT) / Math.max(0.01, endT - startT));
+    const x = lerp(-260, travelPx, easeOutCubic(p));
+    el.style.opacity = (Math.sin(p * Math.PI) * 0.90).toFixed(3);
+    el.style.transform = `translate3d(${x.toFixed(1)}px, 0, 0) skewX(-22deg)`;
+  }
+
   const SCENE_IMAGE_TOKEN = "{{" + "SCENE_IMAGE" + "}}";
 
   function isValidLogoUri(uri) {
@@ -564,47 +1165,30 @@
     if (isValidLogoUri(clean)) {
       window.__BRAND_LOGO_EXPECTED__ = true;
       window.__BRAND_LOGO_READY__ = false;
-      if (fb) {
-        fb.classList.add("is-hidden");
-        fb.style.display = "none";
-      }
+      if (fb) { fb.classList.add("is-hidden"); fb.style.display = "none"; }
       const markReady = () => {
         if (img.complete && img.naturalWidth > 0) {
           img.classList.add("is-ready");
-          if (fb) {
-            fb.classList.add("is-hidden");
-            fb.style.display = "none";
-          }
+          if (fb) { fb.classList.add("is-hidden"); fb.style.display = "none"; }
           if (typeof img.decode === "function") {
-            img.decode().catch(() => {}).finally(() => {
-              window.__BRAND_LOGO_READY__ = true;
-            });
+            img.decode().catch(() => {}).finally(() => { window.__BRAND_LOGO_READY__ = true; });
           } else {
             window.__BRAND_LOGO_READY__ = true;
           }
         }
       };
       img.onload = markReady;
-      img.onerror = () => {
-        window.__BRAND_LOGO_READY__ = false;
-      };
+      img.onerror = () => { window.__BRAND_LOGO_READY__ = false; };
       img.classList.add("is-ready");
-      if (img.getAttribute("src") !== clean) {
-        img.src = clean;
-      }
-      if (img.complete && img.naturalWidth > 0) {
-        markReady();
-      }
+      if (img.getAttribute("src") !== clean) img.src = clean;
+      if (img.complete && img.naturalWidth > 0) markReady();
     } else {
       window.__BRAND_LOGO_EXPECTED__ = false;
       window.__BRAND_LOGO_READY__ = true;
       drawFallbackMedallion();
       img.removeAttribute("src");
       img.classList.remove("is-ready");
-      if (fb) {
-        fb.classList.remove("is-hidden");
-        fb.style.display = "block";
-      }
+      if (fb) { fb.classList.remove("is-hidden"); fb.style.display = "block"; }
     }
   }
 
@@ -615,9 +1199,7 @@
     const rawTitle = String(d.outroTitle ?? d.title ?? "İzlediğiniz için teşekkürler").trim();
     const rawSub = String(d.outroSubtitle ?? d.subtitle ?? "Yeni bölümler için abone olmayı unutmayın").trim();
 
-    if (titleEl) {
-      titleEl.textContent = rawTitle || "İzlediğiniz için teşekkürler";
-    }
+    if (titleEl) titleEl.textContent = rawTitle || "İzlediğiniz için teşekkürler";
     if (subEl) {
       if (rawSub) {
         subEl.textContent = rawSub;
@@ -631,6 +1213,7 @@
 
   window.initMotion = function (data) {
     buildObsidianStoneBackdrop();
+    initBarConfetti();
     const d = data || window.__MOTION_DATA__ || {};
     const imgEl = document.getElementById("brandLogo");
     const inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
@@ -642,72 +1225,281 @@
       (isValidLogoUri(inlineSrc) ? inlineSrc : "");
     applyLogoSource(resolved);
     applyOutroText(d);
+    barTargets = null;
+    measureBarTargets();
     window.setTime(0, Number(d.durationSec) || 10.0);
   };
 
   window.setTime = function (t, duration) {
-    const dur = Math.max(3.0, Number(duration) || 10.0);
+    const dur = Math.max(4.0, Number(duration) || 10.0);
     const time = Math.max(0, Number(t) || 0);
 
-    // Final 1.8s warm golden glow dim & graceful fade-out
-    const fadeOutDur = Math.min(1.8, dur * 0.28);
+    // Final 1.6s warm golden glow dim & graceful fade-out
+    const fadeOutDur = Math.min(1.6, dur * 0.22);
     const fadeOutStart = Math.max(0, dur - fadeOutDur);
     const outroDim = time > fadeOutStart ? smoothstep(fadeOutStart, dur, time) : 0;
 
     drawBackground(time, dur, outroDim);
     drawForeground(time, outroDim);
 
-    // Medallion starts majestic at center-upper (scale 1.06) then settles gracefully at scale 0.84
-    const logoEnter = easeOutCubic(clamp01(time / 0.85));
-    const retractStart = Math.min(1.1, dur * 0.13);
-    const retractEnd = Math.min(3.3, dur * 0.36);
-    const retractP = easeInOutCubic(clamp01((time - retractStart) / Math.max(0.4, retractEnd - retractStart)));
-
-    const breathe = Math.sin(time * 1.15) * 0.008 * retractP;
-    const scale = lerp(1.06, 0.84, retractP) + breathe;
-    const ty = lerp(42, -138, retractP); // Glides from y=434 -> y=254, keeping lower & side End-Screen zones clean
+    // 1) Rotating Medallion enters majestic then settles into top-center crown
+    const logoEnter = easeOutCubic(clamp01(time / 0.78));
+    const retractP = easeInOutCubic(clamp01((time - 0.75) / 1.55));
+    const breathe = Math.sin(time * 1.25) * 0.010 * retractP;
+    const scale = lerp(1.08, 0.72, retractP) + breathe;
+    const ty = lerp(48, -142, retractP); // Center moves y=368 -> y=178
 
     const logoRig = document.getElementById("logoRig");
     if (logoRig) {
-      logoRig.style.opacity = logoEnter.toFixed(4);
+      logoRig.style.opacity = (logoEnter * (1 - outroDim * 0.55)).toFixed(4);
       logoRig.style.transform = `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(5)})`;
     }
 
     const ringOuter = document.getElementById("outroRingOuter");
     const ringInner = document.getElementById("outroRingInner");
-    if (ringOuter) {
-      ringOuter.setAttribute("transform", `rotate(${(-time * 4.5).toFixed(2)} 264 264)`);
-    }
-    if (ringInner) {
-      ringInner.setAttribute("transform", `rotate(${(time * 6.5).toFixed(2)} 264 264)`);
-    }
+    if (ringOuter) ringOuter.setAttribute("transform", `rotate(${(-time * 6.5).toFixed(2)} 220 220)`);
+    if (ringInner) ringInner.setAttribute("transform", `rotate(${(time * 9.5).toFixed(2)} 220 220)`);
 
-    // Breathing golden halo around logo
     const warmGlow = document.getElementById("logoWarmGlow");
     if (warmGlow) {
-      const pulse = 0.80 + 0.20 * Math.sin(time * 1.65);
+      const pulse = 0.78 + 0.22 * Math.sin(time * 1.75);
       warmGlow.style.opacity = (logoEnter * pulse * (1 - outroDim * 0.80)).toFixed(3);
-      warmGlow.style.transform = `scale(${(0.95 + 0.07 * pulse).toFixed(4)})`;
+      warmGlow.style.transform = `scale(${(0.95 + 0.08 * pulse).toFixed(4)})`;
     }
 
-    // Elegant serif closing copy & golden hairline divider
-    const copyStart = Math.min(2.0, dur * 0.22);
-    const copyP = easeOutCubic(clamp01((time - copyStart) / 1.15));
-    const copyEl = document.getElementById("outroCopy");
-    if (copyEl) {
-      const copyY = lerp(22, 0, copyP);
-      copyEl.style.opacity = (copyP * (1 - outroDim * 0.55)).toFixed(4);
-      copyEl.style.transform = `translate3d(0, ${copyY.toFixed(2)}px, 0)`;
+    // 2) Divider wings + central glowing diamond + masked shimmer title
+    const divP = easeOutCubic(clamp01((time - 1.15) / 0.85));
+    const divL = document.getElementById("divLeft");
+    const divR = document.getElementById("divRight");
+    const divD = document.getElementById("divDiamond");
+    const diamondPulse = 0.75 + 0.25 * Math.sin(time * 3.1);
+    if (divL) { divL.style.opacity = (divP * (1 - outroDim * 0.6)).toFixed(3); divL.style.transform = `scaleX(${divP.toFixed(4)})`; }
+    if (divR) { divR.style.opacity = (divP * (1 - outroDim * 0.6)).toFixed(3); divR.style.transform = `scaleX(${divP.toFixed(4)})`; }
+    if (divD) {
+      divD.style.opacity = (divP * (1 - outroDim * 0.6)).toFixed(3);
+      divD.style.transform = `rotate(45deg) scale(${(divP * (0.92 + 0.16 * diamondPulse)).toFixed(3)})`;
+      divD.style.boxShadow = `0 0 ${(12 + 10 * diamondPulse).toFixed(1)}px rgba(255, 224, 136, 0.95), 0 0 ${(22 + 16 * diamondPulse).toFixed(1)}px rgba(245, 184, 46, 0.62)`;
     }
 
-    const ruleEl = document.getElementById("goldRule");
-    if (ruleEl) {
-      const ruleP = easeOutCubic(clamp01((time - (copyStart - 0.18)) / 0.95));
-      ruleEl.style.opacity = ruleP.toFixed(3);
-      ruleEl.style.transform = `scaleX(${ruleP.toFixed(4)})`;
+    const titleEl = document.getElementById("outroTitle");
+    if (titleEl) {
+      const titleEnter = easeOutCubic(clamp01((time - 1.35) / 0.95));
+      const spacingOpen = easeOutCubic(clamp01((time - 1.35) / 2.2));
+      const spacingBreath = Math.sin(time * 0.95) * 0.005 * spacingOpen;
+      const letterSp = lerp(0.015, 0.062, spacingOpen) + spacingBreath;
+      // Liquid-gold shimmer sweep repeating cleanly every 3.5 seconds!
+      const sweepPhase = posMod(time - 1.5, 3.5) / 3.5;
+      const sweepActive = clamp01(sweepPhase / 0.58);
+      const bgPosX = lerp(125, -25, easeInOutCubic(sweepActive));
+      const titleY = lerp(56, 0, titleEnter);
+      titleEl.style.opacity = (titleEnter * (1 - outroDim * 0.55)).toFixed(4);
+      titleEl.style.transform = `translate3d(0, ${titleY.toFixed(2)}px, 0)`;
+      titleEl.style.letterSpacing = `${letterSp.toFixed(4)}em`;
+      titleEl.style.backgroundPosition = `${bgPosX.toFixed(1)}% 0%`;
     }
 
-    // Smooth cinematic fade-out curtain over the last 1.8s
+    const subEl = document.getElementById("outroSubtitle");
+    if (subEl && !subEl.classList.contains("is-empty")) {
+      const subEnter = easeOutCubic(clamp01((time - 1.78) / 0.85));
+      subEl.style.opacity = (subEnter * (1 - outroDim * 0.60)).toFixed(4);
+      subEl.style.transform = `translate3d(0, ${lerp(18, 0, subEnter).toFixed(2)}px, 0)`;
+    }
+
+    // 3) YouTube End-Screen 16:9 Frames (Left: Sıradaki Belgesel, Right: Oynatma Listesi)
+    const slotEnter = easeOutCubic(clamp01((time - 2.05) / 0.90));
+    const slotGlow = 0.5 + 0.5 * Math.sin(time * 1.45);
+    const slotL = document.getElementById("slotNextDoc");
+    const slotR = document.getElementById("slotPlaylist");
+    const borderAlpha = lerp(0.24, 0.44, slotGlow);
+    const shadowAlpha = lerp(0.06, 0.16, slotGlow);
+    if (slotL) {
+      slotL.style.opacity = (slotEnter * (1 - outroDim * 0.65)).toFixed(4);
+      slotL.style.transform = `translate3d(${lerp(-42, 0, slotEnter).toFixed(2)}px, ${(Math.sin(time * 1.1) * 2.5 * slotEnter).toFixed(2)}px, 0)`;
+      slotL.style.borderColor = `rgba(245, 184, 46, ${borderAlpha.toFixed(3)})`;
+      slotL.style.boxShadow = `0 22px 54px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 232, 174, 0.18), 0 0 38px rgba(245, 184, 46, ${shadowAlpha.toFixed(3)})`;
+    }
+    if (slotR) {
+      slotR.style.opacity = (slotEnter * (1 - outroDim * 0.65)).toFixed(4);
+      slotR.style.transform = `translate3d(${lerp(42, 0, slotEnter).toFixed(2)}px, ${(Math.sin(time * 1.1 + 1.2) * 2.5 * slotEnter).toFixed(2)}px, 0)`;
+      slotR.style.borderColor = `rgba(245, 184, 46, ${borderAlpha.toFixed(3)})`;
+      slotR.style.boxShadow = `0 22px 54px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 232, 174, 0.18), 0 0 38px rgba(245, 184, 46, ${shadowAlpha.toFixed(3)})`;
+    }
+    applySheen(document.getElementById("slotSheenLeft"), posMod(time, 4.2), 2.1, 3.4, 620);
+    applySheen(document.getElementById("slotSheenRight"), posMod(time, 4.2), 2.45, 3.75, 620);
+
+    // 4) Interactive Bottom Engagement Bar (enters at t=2.35s; live clicks at t=3.5s -> 6.5s)
+    const barEnter = easeOutBack(clamp01((time - 2.35) / 0.72));
+    const barAlpha = easeOutCubic(clamp01((time - 2.35) / 0.52));
+    const barWrap = document.getElementById("outroBarWrap");
+    if (barWrap) {
+      barWrap.style.opacity = (barAlpha * (1 - outroDim * 0.68)).toFixed(4);
+      barWrap.style.transform = `translate3d(-50%, ${lerp(36, 0, barEnter).toFixed(2)}px, 0)`;
+    }
+    applySheen(document.getElementById("barSheen"), posMod(time, 4.5), 2.8, 4.1, 900);
+
+    const pSub = getBarPt("outroSubBtn", 92, 34);
+    const pBell = getBarPt("outroBellBtn", 204, 34);
+    const pJoin = getBarPt("outroJoinBtn", 285, 34);
+    const pLike = getBarPt("outroLikeBtn", 398, 34);
+    const pHype = getBarPt("outroHypeBtn", 512, 34);
+
+    // Cursor choreography over t = 3.25s -> 6.95s:
+    // 3.25..3.80: fly to Abone Ol -> click at 3.80s
+    // 4.15..4.70: arc to Bell -> click at 4.70s
+    // 5.10..5.65: arc to Beğen -> click at 5.65s
+    // 5.90..6.35: arc to Hype'la -> click at 6.35s
+    // 6.65..7.15: fade out cleanly
+    const tSubClick = 3.80;
+    const tBellClick = 4.70;
+    const tJoinShine = 5.15;
+    const tLikeClick = 5.65;
+    const tHypeClick = 6.35;
+
+    let cx = pSub.x - 110;
+    let cy = pSub.y + 72;
+    let cOp = 0;
+    let cSc = 1;
+    let cRot = 0;
+
+    if (time >= 3.20 && time < tSubClick) {
+      const u = easeInOutCubic((time - 3.20) / (tSubClick - 3.20));
+      const pt = quadBezier({ x: pSub.x - 120, y: pSub.y + 68 }, { x: pSub.x - 36, y: pSub.y + 52 }, pSub, u);
+      cx = pt.x; cy = pt.y; cOp = easeOutCubic((time - 3.20) / 0.25); cRot = lerp(-12, 0, u);
+    } else if (time >= tSubClick && time < 4.18) {
+      cx = pSub.x; cy = pSub.y; cOp = 1;
+      const press = time <= tSubClick + 0.26 ? Math.sin(clamp01((time - tSubClick) / 0.26) * Math.PI) : 0;
+      cSc = 1 - 0.16 * press; cRot = -9 * press;
+    } else if (time >= 4.18 && time < tBellClick) {
+      const u = easeInOutCubic((time - 4.18) / (tBellClick - 4.18));
+      const pt = quadBezier(pSub, { x: (pSub.x + pBell.x) * 0.5, y: pSub.y - 32 }, pBell, u);
+      cx = pt.x; cy = pt.y; cOp = 1; cRot = Math.sin(u * Math.PI) * 8;
+    } else if (time >= tBellClick && time < 5.08) {
+      cx = pBell.x; cy = pBell.y; cOp = 1;
+      const press = time <= tBellClick + 0.26 ? Math.sin(clamp01((time - tBellClick) / 0.26) * Math.PI) : 0;
+      cSc = 1 - 0.16 * press; cRot = -9 * press;
+    } else if (time >= 5.08 && time < tLikeClick) {
+      const u = easeInOutCubic((time - 5.08) / (tLikeClick - 5.08));
+      const pt = quadBezier(pBell, { x: pJoin.x, y: pBell.y - 38 }, pLike, u);
+      cx = pt.x; cy = pt.y; cOp = 1; cRot = Math.sin(u * Math.PI) * 8;
+    } else if (time >= tLikeClick && time < 5.95) {
+      cx = pLike.x; cy = pLike.y; cOp = 1;
+      const press = time <= tLikeClick + 0.24 ? Math.sin(clamp01((time - tLikeClick) / 0.24) * Math.PI) : 0;
+      cSc = 1 - 0.16 * press; cRot = -8 * press;
+    } else if (time >= 5.95 && time < tHypeClick) {
+      const u = easeInOutCubic((time - 5.95) / (tHypeClick - 5.95));
+      const pt = quadBezier(pLike, { x: (pLike.x + pHype.x) * 0.5, y: pLike.y - 30 }, pHype, u);
+      cx = pt.x; cy = pt.y; cOp = 1; cRot = Math.sin(u * Math.PI) * 7;
+    } else if (time >= tHypeClick && time < 6.68) {
+      cx = pHype.x; cy = pHype.y; cOp = 1;
+      const press = time <= tHypeClick + 0.24 ? Math.sin(clamp01((time - tHypeClick) / 0.24) * Math.PI) : 0;
+      cSc = 1 - 0.16 * press; cRot = -8 * press;
+    } else if (time >= 6.68 && time <= 7.22) {
+      const u = easeInOutCubic((time - 6.68) / 0.54);
+      cx = lerp(pHype.x, pHype.x + 88, u);
+      cy = lerp(pHype.y, pHype.y + 52, u);
+      cOp = 1 - u; cRot = lerp(0, 12, u);
+    }
+
+    const cursorEl = document.getElementById("barCursor");
+    if (cursorEl) {
+      cursorEl.style.opacity = clamp01(cOp).toFixed(3);
+      cursorEl.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0) scale(${cSc.toFixed(3)}) rotate(${cRot.toFixed(1)}deg)`;
+    }
+
+    // Abone Ol -> ✓ Abone Olundu
+    const subBtn = document.getElementById("outroSubBtn");
+    const subPlay = document.getElementById("outroSubPlay");
+    const subCheck = document.getElementById("outroSubCheck");
+    const subText = document.getElementById("outroSubText");
+    const isSub = time >= tSubClick + 0.14;
+    const subK = smoothstep(tSubClick + 0.06, tSubClick + 0.44, time);
+    if (subPlay) subPlay.style.display = isSub ? "none" : "inline-flex";
+    if (subCheck) subCheck.style.display = isSub ? "inline-flex" : "none";
+    if (subText) subText.textContent = isSub ? "Abone Olundu" : "Abone Ol";
+    if (subBtn) {
+      subBtn.style.transform = `scale(${springClickScale(time, tSubClick).toFixed(4)})`;
+      if (subK < 0.45) {
+        subBtn.style.background = "linear-gradient(135deg, #FF1A47 0%, #FF0033 54%, #D90026 100%)";
+        subBtn.style.color = "#FFFFFF";
+        subBtn.style.borderColor = "rgba(255, 255, 255, 0.45)";
+        subBtn.style.boxShadow = "0 8px 24px rgba(255, 0, 51, 0.48)";
+      } else {
+        const k = clamp01((subK - 0.45) / 0.55);
+        subBtn.style.background = mixRgba(255, 0, 51, 0.96, 255, 255, 255, 0.96, k);
+        subBtn.style.color = mixRgb(255, 255, 255, 16, 17, 24, k);
+        subBtn.style.borderColor = mixRgba(255, 255, 255, 0.5, 255, 0, 51, 0.72, k);
+        subBtn.style.boxShadow = `0 0 ${(20 * k).toFixed(1)}px rgba(255, 0, 51, ${(0.44 * k).toFixed(3)})`;
+      }
+    }
+
+    // Ringing Bell ±22°
+    const bellBtn = document.getElementById("outroBellBtn");
+    const bellSwing = document.getElementById("outroBellSwing");
+    const bellWaves = document.getElementById("outroBellWaves");
+    const bellLit = smoothstep(tBellClick - 0.02, tBellClick + 0.24, time);
+    let bellAngle = 0;
+    let waveOp = 0;
+    if (time >= tBellClick && time <= tBellClick + 1.45) {
+      const bu = clamp01((time - tBellClick) / 1.45);
+      bellAngle = 22.0 * Math.exp(-2.6 * bu) * Math.sin(bu * Math.PI * 5.5);
+      waveOp = Math.sin(bu * Math.PI) * 0.96;
+    }
+    if (bellSwing) bellSwing.style.transform = `rotate(${bellAngle.toFixed(2)}deg)`;
+    if (bellWaves) bellWaves.style.opacity = waveOp.toFixed(3);
+    if (bellBtn) {
+      bellBtn.style.transform = `scale(${springClickScale(time, tBellClick).toFixed(4)})`;
+      bellBtn.style.background = bellLit > 0.55
+        ? "linear-gradient(135deg, #FF1A47 0%, #FF0033 60%, #D90026 100%)"
+        : mixRgba(255, 255, 255, 0.10, 255, 0, 51, 0.95, bellLit);
+      bellBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 255, 255, 0.85, bellLit);
+      bellBtn.style.boxShadow = bellLit > 0.02 ? `0 0 ${(24 * bellLit).toFixed(1)}px rgba(255, 0, 51, ${(0.65 * bellLit).toFixed(3)})` : "none";
+    }
+
+    // ★ Katıl golden highlight
+    const joinBtn = document.getElementById("outroJoinBtn");
+    if (joinBtn) {
+      const jp = time >= tJoinShine && time <= tJoinShine + 0.85 ? Math.sin(clamp01((time - tJoinShine) / 0.85) * Math.PI) : 0;
+      const jl = time > tJoinShine + 0.85 ? 0.55 : smoothstep(tJoinShine, tJoinShine + 0.35, time) * 0.55;
+      const jk = Math.max(jp, jl);
+      joinBtn.style.background = mixRgba(255, 255, 255, 0.10, 255, 204, 62, 0.94, jk);
+      joinBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 244, 192, 0.96, jk);
+      joinBtn.style.color = mixRgb(255, 255, 255, 18, 15, 10, jk);
+      joinBtn.style.transform = `scale(${(1 + 0.06 * jp).toFixed(4)})`;
+      joinBtn.style.boxShadow = jk > 0.02 ? `0 0 ${(20 * jk).toFixed(1)}px rgba(255, 200, 56, ${(0.45 * jk).toFixed(3)})` : "none";
+    }
+
+    // 👍 Beğen red ignition
+    const likeBtn = document.getElementById("outroLikeBtn");
+    if (likeBtn) {
+      const lk = smoothstep(tLikeClick - 0.02, tLikeClick + 0.22, time);
+      likeBtn.style.transform = `scale(${springClickScale(time, tLikeClick).toFixed(4)})`;
+      likeBtn.style.background = lk > 0.6 ? "linear-gradient(135deg, #FF1A47 0%, #FF0033 55%, #D90026 100%)" : mixRgba(255, 255, 255, 0.10, 255, 0, 51, 0.95, lk);
+      likeBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 255, 255, 0.82, lk);
+      likeBtn.style.boxShadow = lk > 0.02 ? `0 0 ${(22 * lk).toFixed(1)}px rgba(255, 0, 51, ${(0.56 * lk).toFixed(3)})` : "none";
+    }
+
+    // 🔥 Hype'la fiery ignition
+    const hypeBtn = document.getElementById("outroHypeBtn");
+    if (hypeBtn) {
+      const hk = smoothstep(tHypeClick - 0.02, tHypeClick + 0.22, time);
+      hypeBtn.style.transform = `scale(${springClickScale(time, tHypeClick).toFixed(4)})`;
+      hypeBtn.style.background = hk > 0.6 ? "linear-gradient(135deg, #FF0033 0%, #FF5500 54%, #FFB800 100%)" : mixRgba(255, 255, 255, 0.10, 255, 58, 12, 0.95, hk);
+      hypeBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 238, 174, 0.92, hk);
+      hypeBtn.style.boxShadow = hk > 0.02 ? `0 0 ${(24 * hk).toFixed(1)}px rgba(255, 86, 0, ${(0.58 * hk).toFixed(3)})` : "none";
+    }
+
+    // Active ripple & confetti bursts for bottom bar clicks
+    if (time < tBellClick - 0.05) {
+      renderBarFx(pSub, time, tSubClick + 0.01, 0.88, false);
+    } else if (time < tLikeClick - 0.05) {
+      renderBarFx(pBell, time, tBellClick + 0.01, 0.82, false);
+    } else if (time < tHypeClick - 0.05) {
+      renderBarFx(pLike, time, tLikeClick + 0.01, 0.66, false);
+    } else {
+      renderBarFx(pHype, time, tHypeClick + 0.01, 0.96, true);
+    }
+
+    // Smooth cinematic fade-out curtain over the last 1.6s
     const curtain = document.getElementById("fadeCurtain");
     if (curtain) {
       curtain.style.opacity = outroDim.toFixed(4);
@@ -715,6 +1507,7 @@
   };
 
   buildObsidianStoneBackdrop();
+  initBarConfetti();
   window.addEventListener("DOMContentLoaded", function () {
     window.initMotion(window.__MOTION_DATA__ || {});
   });

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-BelgeselStudyosu v4.0-B — Transparent RGBA YouTube Engagement CTA Overlay Renderer & Smart Cache.
+BelgeselStudyosu v4.1-B — Transparent RGBA Viral Red-White YouTube CTA Overlay Renderer & Smart Cache.
 
 Renders `motion-engine/templates/youtube_cta_overlay.html` via Playwright Chromium with
 `omit_background=True` (32-bit PNG pipe) into lossless alpha-channel 1920x1080 30fps CFR
@@ -8,7 +8,7 @@ Renders `motion-engine/templates/youtube_cta_overlay.html` via Playwright Chromi
 
 Smart Cache (`brand-assets/cta-cache/`):
   - Keys every rendered variant by SHA-256 of:
-      template version (`v4.0-B`) + template HTML hash + logo bytes hash + channelName + farewellText + codec
+      template version (`v4.1-B`) + template HTML hash + logo bytes hash + channelName + farewellText + codec
   - When all requested variants already exist in cache, returns them in ~0.0s without
     ever launching Chromium!
 
@@ -46,7 +46,7 @@ if str(ENGINE_DIR) not in sys.path:
 
 import render_motion  # noqa: E402
 
-CTA_TEMPLATE_VERSION = "v4.0-B"
+CTA_TEMPLATE_VERSION = "v4.1-B"
 CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_overlay.html"
 DEFAULT_BRAND_DIR = REPO_ROOT / "brand-assets"
 DEFAULT_CTA_CACHE_DIR = DEFAULT_BRAND_DIR / "cta-cache"
@@ -58,9 +58,9 @@ DEFAULT_CTA_CODEC = "qtrle"
 MIN_VALID_ALPHA_MOV_BYTES = 25_000
 
 CTA_VARIANT_DURATIONS: dict[str, float] = {
-    "early_like": 4.5,
-    "mid_subscribe": 5.5,
-    "closing_farewell": 7.0,
+    "early_like": 7.0,
+    "mid_subscribe": 8.5,
+    "closing_farewell": 9.0,
 }
 
 CTA_VARIANT_ORDER: tuple[str, ...] = (
@@ -521,7 +521,7 @@ def ensure_cta_overlays(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="BelgeselStudyosu v4.0-B — Transparent RGBA YouTube CTA Overlay Renderer & Smart Cache"
+        description="BelgeselStudyosu v4.1-B — Transparent RGBA Viral Red-White YouTube CTA Overlay Renderer & Smart Cache"
     )
     parser.add_argument(
         "--variants",

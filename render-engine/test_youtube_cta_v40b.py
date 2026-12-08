@@ -156,6 +156,7 @@ class TestYouTubeCtaV40B(unittest.TestCase):
         for required_tr in (
             "Beğen",
             "Hype'la",
+            "Katıl",
             "Paylaş",
             "Abone Ol",
             "Abone Olundu",
@@ -183,11 +184,11 @@ class TestYouTubeCtaV40B(unittest.TestCase):
         self.assertAlmostEqual(mid["narrationStartSec"], 600.0, places=2)
         self.assertAlmostEqual(mid["globalStartSec"], 606.0, places=2)
         self.assertFalse(mid["shiftedFromChapter"])
-        # closing_farewell: [1192.0, 1199.0] narration -> [1198.0, 1205.0] global
-        self.assertAlmostEqual(close["narrationStartSec"], 1192.0, places=2)
-        self.assertAlmostEqual(close["narrationEndSec"], 1199.0, places=2)
-        self.assertAlmostEqual(close["globalStartSec"], 1198.0, places=2)
-        self.assertAlmostEqual(close["globalEndSec"], 1205.0, places=2)
+        # closing_farewell (9.0s): [1190.2, 1199.2] narration -> [1196.2, 1205.2] global
+        self.assertAlmostEqual(close["narrationStartSec"], 1190.2, places=2)
+        self.assertAlmostEqual(close["narrationEndSec"], 1199.2, places=2)
+        self.assertAlmostEqual(close["globalStartSec"], 1196.2, places=2)
+        self.assertAlmostEqual(close["globalEndSec"], 1205.2, places=2)
 
         # B) Chapter collision avoidance (±8s) on BOTH early_like (108s) and mid_subscribe (600s)
         colliding_chapters = [0.0, 106.0, 598.0, 900.0]
@@ -212,7 +213,7 @@ class TestYouTubeCtaV40B(unittest.TestCase):
         p90 = render_v2.plan_youtube_cta_overlays(90.0, intro_sec=4.0, enabled=True)
         self.assertEqual([p["variant"] for p in p90], ["closing_farewell"])
         self.assertLess(p90[0]["narrationEndSec"], 90.0)
-        self.assertAlmostEqual(p90[0]["narrationStartSec"], 82.0, places=2)
+        self.assertAlmostEqual(p90[0]["narrationStartSec"], 80.2, places=2)
 
         p220 = render_v2.plan_youtube_cta_overlays(220.0, enabled=True)
         self.assertEqual([p["variant"] for p in p220], ["early_like", "closing_farewell"])
@@ -285,11 +286,11 @@ class TestYouTubeCtaV40B(unittest.TestCase):
             )
             self.assertEqual(set(rendered.keys()), {"early_like", "mid_subscribe", "closing_farewell"})
 
-            # 2) Verify alpha channel & transparent vs opaque pixels on mid-frame for every variant
+            # 2) Verify alpha channel, transparent/opaque pixels & vibrant YouTube red on mid-frame
             for variant, expected_dur in (
-                ("early_like", 4.5),
-                ("mid_subscribe", 5.5),
-                ("closing_farewell", 7.0),
+                ("early_like", 7.0),
+                ("mid_subscribe", 8.5),
+                ("closing_farewell", 9.0),
             ):
                 ov_path = Path(rendered[variant]["path"])
                 self.assertTrue(ov_path.is_file(), f"Missing rendered overlay: {ov_path}")
@@ -305,16 +306,22 @@ class TestYouTubeCtaV40B(unittest.TestCase):
                 total_px = len(alphas)
                 transparent_px = alphas.count(0)
                 opaque_px = sum(1 for a in alphas if a > 200)
+                red_px = sum(
+                    1
+                    for r, g, a in zip(rgba[0::4], rgba[1::4], alphas)
+                    if a > 200 and r > 180 and g < 70
+                )
                 trans_pct = (transparent_px / total_px) * 100.0
                 opaque_pct = (opaque_px / total_px) * 100.0
                 print(
                     f"[ALPHA-OK] {variant:16s} | pix_fmt={info['pix_fmt']:8s} | "
                     f"dur={info['duration']:.3f}s ({info['nb_frames']}f) | "
-                    f"transparent(a==0)={trans_pct:5.2f}% | opaque(a>200)={opaque_pct:5.2f}%",
+                    f"transparent(a==0)={trans_pct:5.2f}% | opaque(a>200)={opaque_pct:5.2f}% | red_px={red_px}",
                     flush=True,
                 )
                 self.assertGreater(trans_pct, 60.0, f"{variant} should be mostly transparent background")
                 self.assertGreater(opaque_pct, 0.5, f"{variant} should have clearly visible opaque UI glass")
+                self.assertGreater(red_px, 250, f"{variant} should contain vibrant YouTube Red (#FF0033) pixels")
 
             # 3) Verify Smart Cache 0s reuse (must NOT re-render!)
             t_cache0 = time.perf_counter()
@@ -332,13 +339,13 @@ class TestYouTubeCtaV40B(unittest.TestCase):
             self.assertLess(cache_elapsed, 1.0, f"Cache hit should be instant, took {cache_elapsed:.2f}s")
             print(f"[CACHE-OK] Smart cache reused all 3 RGBA clips in {cache_elapsed:.4f}s", flush=True)
 
-            # 4) Generate 12.0s colored 1080p 30fps test background video (360 frames)
-            bg_mp4 = tmp / "bg_12s_blue.mp4"
-            comp_mp4 = tmp / "composited_12s.mp4"
+            # 4) Generate 18.0s colored 1080p 30fps test background video (540 frames)
+            bg_mp4 = tmp / "bg_18s_blue.mp4"
+            comp_mp4 = tmp / "composited_18s.mp4"
             subprocess.run(
                 [
                     self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=c=#2E6DA4:s=1920x1080:r=30:d=12.0",
+                    "-f", "lavfi", "-i", "color=c=#2E6DA4:s=1920x1080:r=30:d=18.0",
                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
                     "-pix_fmt", "yuv420p", "-r", "30", "-vsync", "cfr",
                     "-an", str(bg_mp4),
@@ -352,15 +359,15 @@ class TestYouTubeCtaV40B(unittest.TestCase):
                     "variant": "early_like",
                     "path": Path(rendered["early_like"]["path"]),
                     "globalStartSec": 1.0,
-                    "globalEndSec": 5.5,
-                    "durationSec": 4.5,
+                    "globalEndSec": 8.0,
+                    "durationSec": 7.0,
                 },
                 {
                     "variant": "closing_farewell",
                     "path": Path(rendered["closing_farewell"]["path"]),
-                    "globalStartSec": 4.5,
-                    "globalEndSec": 11.5,
-                    "durationSec": 7.0,
+                    "globalStartSec": 8.2,
+                    "globalEndSec": 17.2,
+                    "durationSec": 9.0,
                 },
             ]
             comp_cmd = render_v2.build_cta_overlay_composite_command(
@@ -372,9 +379,9 @@ class TestYouTubeCtaV40B(unittest.TestCase):
                 fps=30,
                 is_concat_list=False,
                 audio_path=None,
-                expected_frames=360,
+                expected_frames=540,
             )
-            render_v2.run_cmd(comp_cmd, "v4.0-B alpha composite smoke test")
+            render_v2.run_cmd(comp_cmd, "v4.1-B alpha composite smoke test")
 
             bg_info = _probe_video_info(self.ffprobe_bin, bg_mp4)
             comp_info = _probe_video_info(self.ffprobe_bin, comp_mp4)
@@ -384,29 +391,29 @@ class TestYouTubeCtaV40B(unittest.TestCase):
                 f"actual={comp_info['duration']:.4f}s ({comp_info['nb_frames']}f) | drift={drift:.4f}s",
                 flush=True,
             )
-            self.assertEqual(comp_info["nb_frames"], 360, "Exact 360 CFR frames must be preserved")
+            self.assertEqual(comp_info["nb_frames"], 540, "Exact 540 CFR frames must be preserved")
             self.assertLessEqual(drift, 0.001, f"Duration drift must be 0.000s, got {drift:.4f}s")
 
             # Verify pixel regions:
             # - t=0.4s (before CTA): bottom-right untouched
-            bg_br = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 0.4, 1400, 880, 460, 140)
-            c0_br = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 0.4, 1400, 880, 460, 140)
+            bg_br = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 0.4, 1340, 880, 520, 140)
+            c0_br = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 0.4, 1340, 880, 520, 140)
             self.assertLess(_rgb_mad(bg_br, c0_br), 1.5, "Before CTA starts, bottom-right must stay untouched")
 
-            # - t=2.5s (early_like active): bottom-right clearly changed, top-left untouched
-            c1_br = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 2.5, 1400, 880, 460, 140)
-            bg_tl = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 2.5, 60, 60, 480, 240)
-            c1_tl = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 2.5, 60, 60, 480, 240)
+            # - t=4.2s (early_like active): bottom-right clearly changed, top-left untouched
+            c1_br = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 4.2, 1340, 880, 520, 140)
+            bg_tl = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 4.2, 60, 60, 480, 240)
+            c1_tl = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 4.2, 60, 60, 480, 240)
             mad_early_roi = _rgb_mad(bg_br, c1_br)
             mad_early_bg = _rgb_mad(bg_tl, c1_tl)
             self.assertGreater(mad_early_roi, 15.0, f"early_like ROI should clearly appear, MAD={mad_early_roi:.2f}")
             self.assertLess(mad_early_bg, 1.5, f"Outside early_like background must stay untouched, MAD={mad_early_bg:.2f}")
 
-            # - t=7.5s (closing_farewell active): bottom-center clearly changed, top-right & far-left untouched
-            bg_bc = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 7.5, 560, 840, 800, 170)
-            c2_bc = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 7.5, 560, 840, 800, 170)
-            bg_tr = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 7.5, 1400, 60, 460, 200)
-            c2_tr = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 7.5, 1400, 60, 460, 200)
+            # - t=12.5s (closing_farewell active): bottom-center clearly changed, top-right untouched
+            bg_bc = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 12.5, 480, 830, 960, 180)
+            c2_bc = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 12.5, 480, 830, 960, 180)
+            bg_tr = _extract_rgb_crop(self.ffmpeg_bin, bg_mp4, 12.5, 1400, 60, 460, 200)
+            c2_tr = _extract_rgb_crop(self.ffmpeg_bin, comp_mp4, 12.5, 1400, 60, 460, 200)
             mad_close_roi = _rgb_mad(bg_bc, c2_bc)
             mad_close_bg = _rgb_mad(bg_tr, c2_tr)
             self.assertGreater(mad_close_roi, 15.0, f"closing_farewell ROI should clearly appear, MAD={mad_close_roi:.2f}")
