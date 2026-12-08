@@ -85,12 +85,21 @@
     z-index: 10;
     pointer-events: none;
     background:
-      linear-gradient(180deg, rgba(4, 7, 13, 0.34) 0%, rgba(4, 7, 13, 0.06) 36%, rgba(4, 7, 13, 0.52) 68%, rgba(4, 7, 13, 0.90) 100%);
+      linear-gradient(180deg, rgba(16, 26, 44, 0.24) 0%, rgba(16, 26, 44, 0.04) 38%, rgba(12, 20, 36, 0.44) 70%, rgba(10, 18, 32, 0.84) 100%);
+  }
+
+  .stage.theme-light .depth-scrim {
+    background:
+      linear-gradient(180deg, rgba(252, 245, 232, 0.06) 0%, rgba(252, 245, 232, 0.02) 48%, rgba(248, 238, 218, 0.52) 76%, rgba(242, 228, 200, 0.86) 100%);
   }
 
   .stage.layout-left .depth-scrim {
     background:
-      linear-gradient(90deg, rgba(4, 7, 13, 0.88) 0%, rgba(4, 7, 13, 0.62) 44%, rgba(4, 7, 13, 0.14) 76%, rgba(4, 7, 13, 0.36) 100%);
+      linear-gradient(90deg, rgba(12, 22, 38, 0.84) 0%, rgba(12, 22, 38, 0.56) 44%, rgba(12, 22, 38, 0.12) 76%, rgba(12, 22, 38, 0.28) 100%);
+  }
+  .stage.theme-light.layout-left .depth-scrim {
+    background:
+      linear-gradient(90deg, rgba(248, 238, 218, 0.86) 0%, rgba(248, 238, 218, 0.54) 44%, rgba(248, 238, 218, 0.08) 76%, transparent 100%);
   }
   .stage.caption-hidden .depth-scrim,
   .stage.caption-hidden .caption-panel {
@@ -196,11 +205,33 @@
     display: none;
   }
 
-  .grain {
+  .stage.theme-light .era-badge {
+    color: #6E450B;
+    background: rgba(252, 245, 232, 0.78);
+    border: 1px solid rgba(154, 104, 28, 0.42);
+  }
+  .stage.theme-light .title-el {
+    color: #1A1510;
+    text-shadow: 0 2px 16px rgba(255, 250, 238, 0.65);
+  }
+  .stage.theme-light .subtitle-el {
+    color: #2D2318;
+    text-shadow: 0 1px 12px rgba(255, 250, 238, 0.62);
+  }
+  .stage.theme-light .fg-vignette {
+    background: radial-gradient(ellipse 84% 78% at 50% 48%, transparent 56%, rgba(74, 54, 34, 0.18) 100%);
+  }
+  .stage.theme-light .cinema-frame {
+    border-color: rgba(138, 96, 36, 0.22);
+  }
+
+  #grainCanvas {
     position: absolute;
     inset: 0;
-    opacity: 0.06;
-    mix-blend-mode: overlay;
+    width: 1920px;
+    height: 1080px;
+    opacity: 0.068;
+    mix-blend-mode: soft-light;
     pointer-events: none;
     z-index: 20;
   }
@@ -211,7 +242,7 @@
     inset: 0;
     z-index: 22;
     pointer-events: none;
-    background: radial-gradient(ellipse 78% 74% at 50% 48%, transparent 42%, rgba(2, 4, 9, 0.86) 100%);
+    background: radial-gradient(ellipse 80% 76% at 50% 48%, transparent 48%, rgba(10, 18, 34, 0.72) 100%);
   }
 
   .cinema-frame {
@@ -246,13 +277,7 @@
       <p id="subtitleEl" class="subtitle-el"></p>
     </section>
 
-    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
-      <filter id="psGrain">
-        <feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" stitchTiles="stitch" />
-        <feColorMatrix type="saturate" values="0" />
-      </filter>
-      <rect width="1920" height="1080" filter="url(#psGrain)" />
-    </svg>
+    <canvas id="grainCanvas" width="1920" height="1080"></canvas>
 
     <div class="fg-vignette"></div>
     <div class="cinema-frame"></div>
@@ -271,7 +296,9 @@
   };
 
   let activeAtmos = "dust_rays";
+  let activePalette = "golden_dawn";
   let isLeftLayout = false;
+  let grainBuilt = false;
 
   // Seeded deterministic PRNG (zero Math.random!)
   function createRng(seed) {
@@ -280,6 +307,35 @@
       s = (s * 1664525 + 1013904223) >>> 0;
       return s / 4294967296;
     };
+  }
+
+  function buildDeterministicFilmGrain() {
+    if (grainBuilt) return;
+    const c = document.getElementById("grainCanvas");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const tile = document.createElement("canvas");
+    tile.width = 256;
+    tile.height = 256;
+    const tCtx = tile.getContext("2d");
+    const img = tCtx.createImageData(256, 256);
+    const d = img.data;
+    const rng = createRng(912445);
+    for (let i = 0; i < d.length; i += 4) {
+      const v = Math.round(76 + ((rng() + rng()) * 0.5) * 160);
+      d[i] = v;
+      d[i + 1] = Math.round(v * 0.985);
+      d[i + 2] = Math.round(v * 0.96);
+      d[i + 3] = 255;
+    }
+    tCtx.putImageData(img, 0, 0);
+    const pat = ctx.createPattern(tile, "repeat");
+    if (pat) {
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, 1920, 1080);
+    }
+    grainBuilt = true;
   }
 
   const PARTICLES = [];
@@ -337,7 +393,7 @@
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   }
 
-  function drawProceduralFallback(atmos) {
+  function drawProceduralFallback(atmos, paletteName) {
     const c = document.getElementById("fallbackCanvas");
     if (!c) return;
     const ctx = c.getContext("2d");
@@ -346,43 +402,46 @@
     const w = c.width;
     const h = c.height;
     const g = ctx.createLinearGradient(0, 0, 0, h);
-    if (atmos === "embers") {
-      g.addColorStop(0, "#12090B");
-      g.addColorStop(0.55, "#26120D");
-      g.addColorStop(1, "#3D180C");
-    } else if (atmos === "mist") {
-      g.addColorStop(0, "#09131F");
-      g.addColorStop(0.55, "#132230");
-      g.addColorStop(1, "#1D313F");
-    } else if (atmos === "stars") {
-      g.addColorStop(0, "#030610");
-      g.addColorStop(0.6, "#0B162C");
-      g.addColorStop(1, "#18243A");
+    const pal = paletteName || (atmos === "stars" ? "twilight_silver" : atmos === "mist" ? "daylight_steppe" : "golden_dawn");
+    if (pal === "twilight_silver") {
+      g.addColorStop(0, "#162640");
+      g.addColorStop(0.55, "#21385A");
+      g.addColorStop(1, "#2E4A70");
+    } else if (pal === "ivory_parchment") {
+      g.addColorStop(0, "#F3EBDC");
+      g.addColorStop(0.55, "#EFE6D4");
+      g.addColorStop(1, "#DFCEB2");
+    } else if (pal === "daylight_steppe") {
+      g.addColorStop(0, "#7FA6C9");
+      g.addColorStop(0.55, "#DCE4E8");
+      g.addColorStop(1, "#E8D5B0");
     } else {
-      g.addColorStop(0, "#0D1320");
-      g.addColorStop(0.55, "#1E1A16");
-      g.addColorStop(1, "#2E2012");
+      // golden_dawn (bright sunlit default — never muddy dark brown!)
+      g.addColorStop(0, "#6E859E");
+      g.addColorStop(0.50, "#E6B980");
+      g.addColorStop(1, "#F7E3BE");
     }
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, w, h);
 
-    // Layered cinematic horizon silhouettes
-    ctx.fillStyle = "rgba(6, 9, 15, 0.55)";
+    // Layered sunlit or twilight cinematic horizon ridges
+    const isDarkPal = pal === "twilight_silver";
+    ctx.fillStyle = isDarkPal ? "rgba(18, 34, 58, 0.62)" : pal === "ivory_parchment" ? "rgba(176, 148, 108, 0.22)" : "rgba(188, 152, 108, 0.45)";
     ctx.beginPath();
     ctx.moveTo(0, h);
-    ctx.lineTo(0, h * 0.64);
-    ctx.quadraticCurveTo(w * 0.25, h * 0.52, w * 0.52, h * 0.62);
-    ctx.quadraticCurveTo(w * 0.78, h * 0.70, w, h * 0.56);
+    ctx.lineTo(0, h * 0.66);
+    ctx.quadraticCurveTo(w * 0.25, h * 0.56, w * 0.52, h * 0.64);
+    ctx.quadraticCurveTo(w * 0.78, h * 0.71, w, h * 0.59);
     ctx.lineTo(w, h);
     ctx.closePath();
     ctx.fill();
 
-    ctx.fillStyle = "rgba(4, 6, 11, 0.78)";
+    ctx.fillStyle = isDarkPal ? "rgba(12, 24, 44, 0.78)" : pal === "ivory_parchment" ? "rgba(154, 126, 86, 0.28)" : "rgba(154, 118, 76, 0.55)";
     ctx.beginPath();
     ctx.moveTo(0, h);
-    ctx.lineTo(0, h * 0.74);
-    ctx.quadraticCurveTo(w * 0.35, h * 0.68, w * 0.66, h * 0.76);
-    ctx.quadraticCurveTo(w * 0.85, h * 0.80, w, h * 0.72);
+    ctx.lineTo(0, h * 0.76);
+    ctx.quadraticCurveTo(w * 0.35, h * 0.70, w * 0.66, h * 0.77);
+    ctx.quadraticCurveTo(w * 0.85, h * 0.81, w, h * 0.74);
     ctx.lineTo(w, h);
     ctx.closePath();
     ctx.fill();
@@ -551,39 +610,65 @@
   }
 
   function initMotion(rawData) {
+    buildDeterministicFilmGrain();
     const isStandaloneDemo = rawData == null;
     const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     const rawAtmos = String(data.atmosphere || "dust_rays").trim().toLowerCase();
     activeAtmos = VALID_ATMOS.has(rawAtmos) ? rawAtmos : "dust_rays";
     isLeftLayout = String(data.layout || "bottom").trim().toLowerCase() === "left";
 
+    const rawPal = String(data.palette || "").trim().toLowerCase();
+    if (["golden_dawn", "daylight_steppe", "ivory_parchment", "twilight_silver"].includes(rawPal)) {
+      activePalette = rawPal;
+    } else if (activeAtmos === "stars") {
+      activePalette = "twilight_silver";
+    } else if (activeAtmos === "mist") {
+      activePalette = "daylight_steppe";
+    } else {
+      activePalette = "golden_dawn";
+    }
+
     const eraStr = sanitizeCleanTitle(data.era || data.year || data.eraLabel || "");
     const titleStr = sanitizeCleanTitle(data.title || data.headline || "");
     const subStr = sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "");
     const hideCaption = !eraStr && !titleStr && !subStr;
 
-    const stage = document.getElementById("stage");
-    stage.className = "stage" + (isLeftLayout ? " layout-left" : "") + (hideCaption ? " caption-hidden" : "");
-
-    drawProceduralFallback(activeAtmos);
-
     const imgEl = document.getElementById("stageImg");
     const imgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
+    const stage = document.getElementById("stage");
+    const updateStageClasses = (hasPhoto) => {
+      const useLight = !hasPhoto && activePalette !== "twilight_silver";
+      stage.className =
+        "stage" +
+        (useLight ? " theme-light" : " theme-dark") +
+        (isLeftLayout ? " layout-left" : "") +
+        (hideCaption ? " caption-hidden" : "");
+    };
+    updateStageClasses(Boolean(imgSrc));
+
+    drawProceduralFallback(activeAtmos, activePalette);
+
     imgEl.classList.remove("is-ready");
     imgEl.onload = () => {
-      if (imgEl.naturalWidth > 0) imgEl.classList.add("is-ready");
+      if (imgEl.naturalWidth > 0) {
+        imgEl.classList.add("is-ready");
+        updateStageClasses(true);
+      }
     };
     imgEl.onerror = () => {
       imgEl.classList.remove("is-ready");
       imgEl.removeAttribute("src");
+      updateStageClasses(false);
     };
     if (imgSrc) {
       imgEl.src = imgSrc;
       if (imgEl.complete && imgEl.naturalWidth > 0) {
         imgEl.classList.add("is-ready");
+        updateStageClasses(true);
       }
     } else {
       imgEl.removeAttribute("src");
+      updateStageClasses(false);
     }
 
     const eraRow = document.getElementById("eraRow");

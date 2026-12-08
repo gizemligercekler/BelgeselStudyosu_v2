@@ -23,7 +23,7 @@
 (function (globalScope) {
   'use strict';
 
-  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.7') {
+  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.8') {
     return;
   }
 
@@ -128,6 +128,68 @@
     return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${clamp01(a).toFixed(3)})`;
   }
 
+  /**
+   * Automatic Light/Dark Contrast Mode for universal cinematic palettes:
+   * - `theme: 'light'` (golden_dawn, daylight_steppe, ivory_parchment):
+   *   razor-sharp dark obsidian-bronze silhouette (#221810) + warm sunlit rim (#F8D89C)
+   * - `theme: 'dark'` (twilight_silver):
+   *   luminous warm gold-ivory silhouette (#F2DFB4) + bright starlight rim (#FFF7DC)
+   */
+  function resolveActorTheme(opts) {
+    const raw = String((opts && (opts.theme || opts.contrastMode || opts.paletteMode)) || '')
+      .trim()
+      .toLowerCase();
+    if (raw === 'dark' || raw === 'night' || raw === 'twilight_silver') return 'dark';
+    if (
+      raw === 'light' ||
+      raw === 'day' ||
+      raw === 'golden_dawn' ||
+      raw === 'daylight_steppe' ||
+      raw === 'ivory_parchment'
+    ) {
+      return 'light';
+    }
+    return '';
+  }
+
+  function resolveSilhouetteStyle(opts, fallbackRgb, fallbackRim) {
+    const theme = resolveActorTheme(opts);
+    if (theme === 'dark') {
+      return {
+        theme: 'dark',
+        baseRgb: opts && opts.color ? parseColorRgb(opts.color, [242, 223, 180]) : [242, 223, 180],
+        hazeRgb: [168, 192, 222],
+        rimColor: (opts && opts.rimColor) || 'rgba(255, 247, 220, 0.86)',
+        bellyRgb: opts && opts.bellyColor ? parseColorRgb(opts.bellyColor, [252, 242, 212]) : [252, 242, 212],
+        dustColor: (opts && opts.dustColor) || 'rgba(218, 232, 248, 0.30)',
+        antlerRgb: [248, 234, 198],
+        defaultOpacity: 0.94,
+      };
+    }
+    if (theme === 'light') {
+      return {
+        theme: 'light',
+        baseRgb: opts && opts.color ? parseColorRgb(opts.color, [34, 24, 16]) : [34, 24, 16],
+        hazeRgb: [94, 74, 54],
+        rimColor: (opts && opts.rimColor) || 'rgba(248, 216, 156, 0.82)',
+        bellyRgb: opts && opts.bellyColor ? parseColorRgb(opts.bellyColor, [62, 44, 28]) : [62, 44, 28],
+        dustColor: (opts && opts.dustColor) || 'rgba(196, 162, 114, 0.34)',
+        antlerRgb: [36, 25, 16],
+        defaultOpacity: 0.96,
+      };
+    }
+    return {
+      theme: 'auto',
+      baseRgb: parseColorRgb(opts && opts.color, fallbackRgb || [34, 24, 16]),
+      hazeRgb: [64, 54, 48],
+      rimColor: (opts && opts.rimColor) || fallbackRim || 'rgba(248, 216, 156, 0.62)',
+      bellyRgb: parseColorRgb(opts && opts.bellyColor, [84, 58, 34]),
+      dustColor: (opts && opts.dustColor) || 'rgba(218, 182, 126, 0.32)',
+      antlerRgb: [46, 32, 18],
+      defaultOpacity: 0.92,
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // 1. drawBirdFlock(ctx, t, opts)
   // ---------------------------------------------------------------------------
@@ -142,9 +204,10 @@
     const speed = clamp(Number(opts.speed ?? 1.0), 0.1, 4.0);
     const soaring = Boolean(opts.soaring);
     const seed = Number(opts.seed ?? 101);
-    const baseRgb = parseColorRgb(opts.color, [18, 15, 13]);
-    const rimColor = opts.rimColor || 'rgba(255, 214, 138, 0.52)';
-    const opacity = clamp01(Number(opts.opacity ?? 0.92));
+    const sil = resolveSilhouetteStyle(opts, [34, 24, 16], 'rgba(248, 216, 156, 0.65)');
+    const baseRgb = sil.baseRgb;
+    const rimColor = sil.rimColor;
+    const opacity = clamp01(Number(opts.opacity ?? sil.defaultOpacity));
     const spreadY = Number(opts.spreadY ?? h * 0.16);
 
     const rng = createRng(seed);
@@ -199,9 +262,9 @@
       const birdAlpha = opacity * lerp(0.96, 0.46, hazeFactor);
       const bodyFill = rgbaStr(
         [
-          Math.round(lerp(baseRgb[0], 54, hazeFactor * 0.55)),
-          Math.round(lerp(baseRgb[1], 50, hazeFactor * 0.55)),
-          Math.round(lerp(baseRgb[2], 58, hazeFactor * 0.55)),
+          Math.round(lerp(baseRgb[0], sil.hazeRgb[0], hazeFactor * 0.45)),
+          Math.round(lerp(baseRgb[1], sil.hazeRgb[1], hazeFactor * 0.45)),
+          Math.round(lerp(baseRgb[2], sil.hazeRgb[2], hazeFactor * 0.45)),
         ],
         birdAlpha
       );
@@ -294,10 +357,11 @@
     const baseScale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
     const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.5);
     const seed = Number(opts.seed ?? 202);
-    const baseRgb = parseColorRgb(opts.color, [19, 14, 11]);
-    const rimColor = opts.rimColor || 'rgba(250, 202, 118, 0.56)';
-    const dustColor = opts.dustColor || 'rgba(214, 178, 128, 0.28)';
-    const opacity = clamp01(Number(opts.opacity ?? 0.94));
+    const sil = resolveSilhouetteStyle(opts, [34, 24, 16], 'rgba(248, 216, 156, 0.68)');
+    const baseRgb = sil.baseRgb;
+    const rimColor = sil.rimColor;
+    const dustColor = sil.dustColor;
+    const opacity = clamp01(Number(opts.opacity ?? sil.defaultOpacity));
     const time = Number(t) || 0;
 
     const rng = createRng(seed);
@@ -337,9 +401,9 @@
       const alpha = opacity * lerp(0.98, 0.58, haze);
       const figColor = rgbaStr(
         [
-          Math.round(lerp(baseRgb[0], 56, haze * 0.45)),
-          Math.round(lerp(baseRgb[1], 44, haze * 0.45)),
-          Math.round(lerp(baseRgb[2], 36, haze * 0.45)),
+          Math.round(lerp(baseRgb[0], sil.hazeRgb[0], haze * 0.42)),
+          Math.round(lerp(baseRgb[1], sil.hazeRgb[1], haze * 0.42)),
+          Math.round(lerp(baseRgb[2], sil.hazeRgb[2], haze * 0.42)),
         ],
         alpha
       );
@@ -533,9 +597,10 @@
     const scale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
     const speed = clamp(Number(opts.speed ?? 1.0), 0.1, 4.0);
     const seed = Number(opts.seed ?? 303);
-    const hullRgb = parseColorRgb(opts.color, [20, 24, 34]);
-    const sailRgb = parseColorRgb(opts.sailColor, [238, 224, 194]);
-    const waterRgb = parseColorRgb(opts.waterColor, [14, 34, 54]);
+    const sil = resolveSilhouetteStyle(opts, [34, 24, 16], 'rgba(248, 216, 156, 0.68)');
+    const hullRgb = sil.baseRgb;
+    const sailRgb = parseColorRgb(opts.sailColor, sil.theme === 'dark' ? [246, 236, 210] : [250, 243, 228]);
+    const waterRgb = parseColorRgb(opts.waterColor, sil.theme === 'light' ? [68, 108, 138] : [18, 42, 68]);
     const opacity = clamp01(Number(opts.opacity ?? 0.96));
     const time = Number(t) || 0;
 
@@ -1078,10 +1143,11 @@
     const baseScale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
     const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 4.0);
     const seed = Number(opts.seed ?? 505);
-    const baseRgb = parseColorRgb(opts.color, [24, 18, 13]);
-    const rimColor = opts.rimColor || 'rgba(250, 202, 122, 0.56)';
-    const dustColor = opts.dustColor || 'rgba(218, 186, 136, 0.34)';
-    const opacity = clamp01(Number(opts.opacity ?? 0.94));
+    const sil = resolveSilhouetteStyle(opts, [34, 24, 16], 'rgba(248, 216, 156, 0.68)');
+    const baseRgb = sil.baseRgb;
+    const rimColor = sil.rimColor;
+    const dustColor = sil.dustColor;
+    const opacity = clamp01(Number(opts.opacity ?? sil.defaultOpacity));
     const time = Number(t) || 0;
 
     const rng = createRng(seed);
@@ -2663,11 +2729,12 @@
     const baseScale = clamp(Number(opts.scale ?? 1.0), 0.3, 3.0);
     const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.5);
     const seed = Number(opts.seed ?? 808);
-    const baseRgb = parseColorRgb(opts.color, [34, 23, 14]);
-    const highlightRgb = parseColorRgb(opts.bellyColor, [94, 66, 36]);
-    const rimColor = opts.rimColor || 'rgba(236, 188, 108, 0.44)';
-    const dustColor = opts.dustColor || 'rgba(226, 184, 118, 0.30)';
-    const opacity = clamp01(Number(opts.opacity ?? 0.78));
+    const sil = resolveSilhouetteStyle(opts, [34, 24, 16], 'rgba(248, 216, 156, 0.78)');
+    const baseRgb = sil.baseRgb;
+    const highlightRgb = sil.bellyRgb;
+    const rimColor = sil.rimColor;
+    const dustColor = sil.dustColor;
+    const opacity = clamp01(Number(opts.opacity ?? (sil.theme === 'light' || sil.theme === 'dark' ? sil.defaultOpacity : 0.86)));
     const time = Number(t) || 0;
 
     const rng = createRng(seed);
@@ -2728,9 +2795,9 @@
       const alpha = opacity * lerp(0.95, 0.50, haze);
 
       const fillRgb = [
-        Math.round(lerp(baseRgb[0], 78, haze * 0.48)),
-        Math.round(lerp(baseRgb[1], 56, haze * 0.48)),
-        Math.round(lerp(baseRgb[2], 36, haze * 0.48)),
+        Math.round(lerp(baseRgb[0], sil.hazeRgb[0], haze * 0.42)),
+        Math.round(lerp(baseRgb[1], sil.hazeRgb[1], haze * 0.42)),
+        Math.round(lerp(baseRgb[2], sil.hazeRgb[2], haze * 0.42)),
       ];
       const farRgb = [
         Math.max(0, fillRgb[0] - 10),
@@ -2928,7 +2995,7 @@
       ctx.fill();
 
       // 8. Delicate branching stag antlers OR elegant S-curved gazelle horns
-      ctx.strokeStyle = rgbaStr([46, 32, 18], alpha * 0.90);
+      ctx.strokeStyle = rgbaStr(sil.antlerRgb, alpha * 0.92);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       if (d.isStag) {
@@ -3002,7 +3069,9 @@
     const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.0);
     const wind = clamp(Number(opts.wind ?? 1.0), -2.5, 2.5);
     const seed = Number(opts.seed ?? 909);
-    const opacity = clamp01(Number(opts.opacity ?? 0.92));
+    const wheatTheme = resolveActorTheme(opts);
+    const isLightWheat = wheatTheme === 'light';
+    const opacity = clamp01(Number(opts.opacity ?? 0.94));
     const time = Number(t) || 0;
 
     const rng = createRng(seed);
@@ -3112,10 +3181,10 @@
       const ctrlX = st.x0 + (tipX - st.x0) * 0.38;
       const ctrlY = baseY - st.height * 0.58;
 
-      const stAlpha = opacity * lerp(0.55, 0.96, clamp01((st.depth - 0.42) / 0.68));
-      const stemR = Math.round(lerp(138, 212, st.depth * 0.75));
-      const stemG = Math.round(lerp(94, 158, st.depth * 0.75));
-      const stemB = Math.round(lerp(28, 46, st.depth * 0.75));
+      const stAlpha = opacity * lerp(0.62, 0.98, clamp01((st.depth - 0.42) / 0.68));
+      const stemR = Math.round(lerp(isLightWheat ? 74 : 138, isLightWheat ? 148 : 212, st.depth * 0.78));
+      const stemG = Math.round(lerp(isLightWheat ? 50 : 94, isLightWheat ? 104 : 158, st.depth * 0.78));
+      const stemB = Math.round(lerp(isLightWheat ? 16 : 28, isLightWheat ? 26 : 46, st.depth * 0.78));
 
       // Stalk stem
       ctx.strokeStyle = `rgba(${stemR}, ${stemG}, ${stemB}, ${stAlpha.toFixed(3)})`;
@@ -3176,9 +3245,12 @@
           );
           ctx.stroke();
 
-          // Plump golden grain kernel
-          const kCol =
-            st.warmShift > 0.5
+          // Plump golden grain kernel (rich warm bronze on light backdrops, luminous gold on dark)
+          const kCol = isLightWheat
+            ? st.warmShift > 0.5
+              ? `rgba(146, 94, 22, ${stAlpha.toFixed(3)})`
+              : `rgba(116, 72, 16, ${stAlpha.toFixed(3)})`
+            : st.warmShift > 0.5
               ? `rgba(246, 198, 78, ${stAlpha.toFixed(3)})`
               : `rgba(232, 176, 54, ${stAlpha.toFixed(3)})`;
           ctx.save();
@@ -3216,9 +3288,10 @@
     const baseScale = clamp(Number(opts.scale ?? 1.15), 0.35, 3.0);
     const speed = clamp(Number(opts.speed ?? 0.85), 0.12, 3.0);
     const seed = Number(opts.seed ?? 707);
-    const baseRgb = parseColorRgb(opts.color, [24, 19, 16]);
-    const rimColor = opts.rimColor || 'rgba(248, 206, 126, 0.62)';
-    const opacity = clamp01(Number(opts.opacity ?? 0.93));
+    const sil = resolveSilhouetteStyle(opts, [34, 24, 16], 'rgba(248, 216, 156, 0.78)');
+    const baseRgb = sil.baseRgb;
+    const rimColor = sil.rimColor;
+    const opacity = clamp01(Number(opts.opacity ?? sil.defaultOpacity));
     const time = Number(t) || 0;
 
     const rng = createRng(seed);
@@ -3273,9 +3346,9 @@
 
       const fillCol = rgbaStr(
         [
-          Math.round(lerp(baseRgb[0], 64, haze * 0.52)),
-          Math.round(lerp(baseRgb[1], 56, haze * 0.52)),
-          Math.round(lerp(baseRgb[2], 58, haze * 0.52)),
+          Math.round(lerp(baseRgb[0], sil.hazeRgb[0], haze * 0.44)),
+          Math.round(lerp(baseRgb[1], sil.hazeRgb[1], haze * 0.44)),
+          Math.round(lerp(baseRgb[2], sil.hazeRgb[2], haze * 0.44)),
         ],
         vAlpha
       );
@@ -3422,11 +3495,17 @@
     profesor: 'guide',
   };
 
-  function renderActorList(ctx, t, actors, width, height, duration) {
+  function renderActorList(ctx, t, actors, width, height, duration, renderOpts) {
     if (!ctx || !Array.isArray(actors) || actors.length === 0) return;
     const w = Number(width) || (ctx.canvas && ctx.canvas.width) || 1920;
     const h = Number(height) || (ctx.canvas && ctx.canvas.height) || 1080;
     const dur = Number(duration) || 6.0;
+    const defaultTheme =
+      typeof renderOpts === 'string'
+        ? renderOpts
+        : renderOpts && typeof renderOpts === 'object' && renderOpts.theme
+          ? renderOpts.theme
+          : '';
 
     for (let i = 0; i < actors.length; i++) {
       const raw = actors[i];
@@ -3435,7 +3514,11 @@
       const canonical = ACTOR_ALIASES[rawType];
       if (!canonical) continue;
 
-      const opts = Object.assign({ width: w, height: h, duration: dur, seed: 100 + i * 73 }, raw);
+      const opts = Object.assign(
+        { width: w, height: h, duration: dur, seed: 100 + i * 73 },
+        defaultTheme ? { theme: defaultTheme } : {},
+        raw
+      );
       if (rawType === 'campfire' && !opts.style) opts.style = 'campfire';
       if (rawType === 'embers' && !opts.style) opts.style = 'embers_only';
       if (
@@ -3496,7 +3579,7 @@
   }
 
   globalScope.CinemaActors = {
-    __version: '3.7',
+    __version: '3.8',
     ACTOR_TYPES: [
       'bird_flock',
       'vultures',

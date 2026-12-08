@@ -1,5 +1,6 @@
 import {
   ChapterTitleEntry,
+  KineticHighlightSelectionMap,
   KineticSubtitleMode,
   TimelineScene,
   TranscriptSegment,
@@ -14,6 +15,8 @@ export interface KineticWordToken {
 
 export interface KineticCueGroup {
   id: string;
+  /** Stable deterministic key (rounded start time + normalized text) for user tick persistence */
+  key?: string;
   startSec: number;
   endSec: number;
   text: string;
@@ -25,41 +28,60 @@ export interface KineticCueGroup {
   isHighlight: boolean;
 }
 
+export interface KineticHighlightCandidate extends KineticCueGroup {
+  key: string;
+  isAutoSelected: boolean;
+  isSelected: boolean;
+  blockedByChapter: boolean;
+}
+
 export interface KineticSubtitleBuildOptions {
   mode: KineticSubtitleMode;
   scenes?: TimelineScene[];
   chapterTitles?: ChapterTitleEntry[];
+  /** Explicit user checkbox overrides (candidate.key -> true | false) for highlights mode. */
+  highlightSelection?: KineticHighlightSelectionMap;
   /** Avoid colliding with the opening window of lower-left chapter titles in highlights mode (default 4.0s). */
   chapterAvoidWindowSec?: number;
-  /** Minimum spacing between consecutive highlight groups in seconds (default 6.0s). */
+  /** Minimum spacing between consecutive highlight groups in seconds (default 16.0s). */
   minHighlightGapSec?: number;
-  /** Maximum words per single-line documentary cue group (default 6). */
+  /** Maximum number of auto-selected highlights across a documentary (default 22). */
+  maxAutoHighlights?: number;
+  /** Maximum words per single-line documentary cue group in `all` mode (default 6). */
   maxWordsPerGroup?: number;
-  /** Minimum preferred words per cue group (default 3). */
+  /** Minimum preferred words per cue group in `all` mode (default 3). */
   minWordsPerGroup?: number;
-  /** Maximum characters per single-line cue group (default 42). */
+  /** Maximum characters per single-line cue group in `all` mode (default 42). */
   maxCharsPerGroup?: number;
 }
 
 export interface KineticAssOptions {
   fontName?: string;
+  /** Compact 1080p ASS font size (default 42). */
   fontSize?: number;
-  /** Calm word text color in #RRGGBB (default #F4F1EA warm off-white). */
+  /** Calm word text color in #RRGGBB (default #F2F4F7 crisp off-white). */
   baseColorHex?: string;
-  /** Active spoken word text color in #RRGGBB (default #121212 high-contrast dark obsidian). */
+  /** Active spoken word text color in #RRGGBB (default #111111 high-contrast dark obsidian). */
   activeColorHex?: string;
-  /** Active spoken word pill background color in #RRGGBB (default #F5B82E vibrant warm amber/gold). */
+  /** Active spoken word pill background color in #RRGGBB (default #F5B82E warm amber/gold). */
   activePillColorHex?: string;
-  /** Active spoken word scale percentage (default 105 -> \fscx105\fscy105). */
+  /** Single outer dark glass capsule color in ASS &HAABBGGRR (default &H46101218). */
+  capsuleColorAss?: string;
+  /** Active spoken word scale percentage (default 103 -> \fscx103\fscy103). */
   activeScalePct?: number;
-  /** Bottom vertical margin in 1080p pixels (default 58; clear of lower-left chapters.ass). */
+  /** Bottom vertical margin in 1080p pixels (default 54; clear of lower-left chapters.ass). */
   marginV?: number;
-  /** Horizontal gap between adjacent word pills in pixels (default 9; clamped 7..14). */
+  /** Tight natural gap between active pill edge & neighbor word in pixels (default 7; clamped 6..10). */
   pillGapPx?: number;
 }
 
 export interface KineticWordPillLayoutItem {
   word: string;
+  /** Word text bounding box left/right/width */
+  textLeft: number;
+  textRight: number;
+  textWidth: number;
+  /** Active golden pill bounding box (tightly hugging word with 8px X / 4px Y padding) */
   left: number;
   right: number;
   width: number;
@@ -71,10 +93,18 @@ export interface KineticWordPillLayoutItem {
 
 export interface KineticWordPillLineLayout {
   items: KineticWordPillLayoutItem[];
+  /** Outer single dark-glass capsule geometry */
+  capsuleLeft: number;
+  capsuleTop: number;
+  capsuleWidth: number;
+  capsuleHeight: number;
+  capsuleRadius: number;
   totalWidth: number;
   startX: number;
   endX: number;
+  /** Tight inter-word visual gap (6–8px between golden pill & adjacent word) */
   pillGap: number;
+  wordTextGap: number;
   pillHeight: number;
   pillRadius: number;
   effectiveFontSize: number;
@@ -92,8 +122,11 @@ export interface ExtractedTimedWordsResult {
 }
 
 const SENTENCE_END_RE = /[.!?…]["'”’)\]]*$/;
+const ABBREV_END_RE =
+  /(?:^|[\s("“])(?:M\.?\s*[ÖO]|M\.?\s*S|Dr|Prof|Hz|yy|vb|vd|vs|bkz|sf|st|No)\.$/i;
 const CLAUSE_BREAK_RE = /[,;:]["'”’)\]]*$/;
 const QUOTE_CHAR_RE = /["“”«»]/;
+
 const TURKISH_CONJUNCTIONS = new Set([
   've',
   'veya',
@@ -106,18 +139,65 @@ const TURKISH_CONJUNCTIONS = new Set([
   'ile',
   'ki',
   'hatta',
-  'fakat',
   'yahut',
 ]);
 
+const DANGLING_END_WORDS = new Set([
+  've',
+  'veya',
+  'ama',
+  'fakat',
+  'ancak',
+  'lakin',
+  'ile',
+  'için',
+  'gibi',
+  'kadar',
+  'göre',
+  'karşı',
+  'üzere',
+  'ki',
+  'da',
+  'de',
+  'hem',
+  'ya',
+  'ne',
+  'çünkü',
+  'eğer',
+  'oysa',
+  'halbuki',
+  'olan',
+  'olarak',
+  'bir',
+  'bu',
+  'şu',
+  'o',
+  'her',
+  'tüm',
+  'bütün',
+  'daha',
+  'çok',
+  'en',
+  'bile',
+  'hatta',
+  'henüz',
+  'sadece',
+  'yalnızca',
+  'ise',
+  'diye',
+  'rağmen',
+]);
+
+const FIRST_MILESTONE_RE =
+  /\b(ilk\s+(tarım|ev|tapınak|ibadet|yazı|şehir|kent|devlet|imparatorluk|medeniyet|uygarlık|keşif|insan|ateş|tekerlek|yasa|kanun|anıt|savaş|sefer|devrim|kez|defa|defasında|defadır)|tarihte\s+ilk|dünyanın\s+ilk|insanlığın\s+ilk|bilinen\s+en\s+eski)\b/i;
 const DIALOGUE_VERB_RE =
   /\b(dedi|söyledi|haykırdı|fısıldadı|emretti|yazıyordu|anlattı|ilan etti|seslendi|buyurdu)\b/i;
 const QUESTION_WORD_RE =
   /(\?|(\b(neden|niçin|niye|nasıl|acaba|kimdi|neydi|hangi|gerçekten mi|mıydı|miydi|muydu|müydü)\b))/i;
 const DATE_NUMBER_STAT_RE =
   /(m\.?\s*ö\.?|m\.?\s*s\.?|%|yüzde|\b\d+(?:[.,]\d+)?\b|\b(bin|milyon|milyar|yüzyıl|asır|yıl önce|kilometre|metre|ton|kat daha)\b)/i;
-const EMPHASIS_KEYWORD_RE =
-  /([!…]|\b(ilk kez|tarihte ilk|en eski|en büyük|en gizemli|insanlık|gizem|sır|mucize|devrim|imkansız|inanılmaz|tamamen|asla|kayıp|keşif|kanıt|felaket|değiştirdi|yok oldu|sıradışı|olağanüstü|tarihi)\b)/i;
+const THESIS_EMPHASIS_RE =
+  /([!…]|\b(en eski|en büyük|en gizemli|insanlık|gizem|sır|mucize|devrim|imkansız|inanılmaz|tamamen|asla|kayıp|keşif|kanıt|felaket|değiştirdi|yok oldu|yıktı|yırttı|başlattı|çöktü|doğdu|sıradışı|olağanüstü|tarihi|dönüm noktası|geride kalıyor|bambaşka|artık|her şey|kaderi|hakikat)\b)/i;
 
 function roundMs(sec: number): number {
   return Math.round(Math.max(0, sec) * 1000) / 1000;
@@ -129,10 +209,27 @@ function normalizeWordForCheck(token: string): string {
     .replace(/^[^a-zçğıöşü0-9]+|[^a-zçğıöşü0-9]+$/gi, '');
 }
 
+function isSentenceTerminatingToken(token: string): boolean {
+  const trimmed = token.trim();
+  if (!trimmed || !SENTENCE_END_RE.test(trimmed)) return false;
+  if (ABBREV_END_RE.test(trimmed)) return false;
+  return true;
+}
+
+export function buildKineticCueKey(startSec: number, text: string): string {
+  const dec = Math.round(Math.max(0, startSec) * 10);
+  const slug = text
+    .toLocaleLowerCase('tr-TR')
+    .replace(/[^a-zçğıöşü0-9]+/gi, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return `k_${dec}_${slug || 'cue'}`;
+}
+
 function computeWordWeight(token: string): number {
   const alnum = token.replace(/[^a-zA-Z0-9çğıöşüÇĞİÖŞÜ]/g, '');
   let weight = Math.max(2, alnum.length);
-  if (SENTENCE_END_RE.test(token)) {
+  if (isSentenceTerminatingToken(token)) {
     weight += 2.2;
   } else if (CLAUSE_BREAK_RE.test(token)) {
     weight += 1.3;
@@ -157,7 +254,9 @@ export function extractTimedWordsFromSegments(
     if (!seg) continue;
 
     const segStart = Number.isFinite(seg.startSec) ? Math.max(0, seg.startSec) : 0;
-    const segEnd = Number.isFinite(seg.endSec) ? Math.max(segStart + 0.05, seg.endSec) : segStart + 0.5;
+    const segEnd = Number.isFinite(seg.endSec)
+      ? Math.max(segStart + 0.05, seg.endSec)
+      : segStart + 0.5;
 
     const nativeWords = Array.isArray(seg.words) ? seg.words : [];
     const validNative: KineticWordToken[] = [];
@@ -248,7 +347,7 @@ function splitWordsIntoUtterances(words: KineticWordToken[]): KineticWordToken[]
       const gap = w.startSec - prev.endSec;
       const segmentChanged = w.segmentIndex !== prev.segmentIndex;
       if (
-        SENTENCE_END_RE.test(prev.text) ||
+        isSentenceTerminatingToken(prev.text) ||
         gap >= 0.72 ||
         (segmentChanged && gap >= 0.35 && CLAUSE_BREAK_RE.test(prev.text))
       ) {
@@ -268,6 +367,46 @@ function splitWordsIntoUtterances(words: KineticWordToken[]): KineticWordToken[]
 
 function joinWordsText(words: KineticWordToken[]): string {
   return words.map((w) => w.text).join(' ');
+}
+
+/**
+ * Strict completeness check for `highlights` mode:
+ * NEVER allows mid-sentence chopped fragments (e.g. "Ona göre burası ıssız bir",
+ * "hatta insanlık henüz buğdayı"). Requires a self-contained complete sentence
+ * ending in terminal punctuation (. ! ? …) with clean capitalization and 2–8 words
+ * (up to 9 words if compact <= 68 chars and high impact).
+ */
+export function isCompleteHighlightSentence(
+  utterance: KineticWordToken[],
+  allowExtendedHighImpact = false
+): boolean {
+  if (!Array.isArray(utterance) || utterance.length < 2) return false;
+  const maxAllowedWords = allowExtendedHighImpact ? 9 : 8;
+  if (utterance.length > maxAllowedWords) return false;
+
+  const text = joinWordsText(utterance).trim();
+  if (!text) return false;
+  if (text.length > (allowExtendedHighImpact ? 68 : 62)) return false;
+
+  // Must start cleanly (not continuation punctuation or lowercase letter)
+  if (/^(?:\.\.\.|…|[,;:\-–—)\]])/.test(text)) return false;
+  const firstAlphaMatch = text.match(/[A-Za-zÇĞİÖŞÜçğıöşü]/);
+  if (firstAlphaMatch) {
+    const ch = firstAlphaMatch[0];
+    if (ch === ch.toLocaleLowerCase('tr-TR') && ch !== ch.toLocaleUpperCase('tr-TR')) {
+      return false;
+    }
+  }
+
+  // Must end with genuine terminal sentence punctuation (not abbreviation like M.Ö. or comma/colon)
+  const lastToken = utterance[utterance.length - 1].text.trim();
+  if (!isSentenceTerminatingToken(lastToken)) return false;
+
+  // Reject dangling final function words even if mistakenly punctuated
+  const lastClean = normalizeWordForCheck(lastToken);
+  if (DANGLING_END_WORDS.has(lastClean)) return false;
+
+  return true;
 }
 
 function partitionUtteranceIntoCleanChunks(
@@ -293,7 +432,6 @@ function partitionUtteranceIntoCleanChunks(
       break;
     }
 
-    // Determine maximum count that fits within maxWords & maxChars
     let maxFit = 1;
     let charLen = utterance[idx].text.length;
     for (let k = 2; k <= Math.min(maxWords, remaining); k++) {
@@ -303,7 +441,6 @@ function partitionUtteranceIntoCleanChunks(
       maxFit = k;
     }
 
-    // Avoid leaving a 1-word orphan when possible
     let upperBound = maxFit;
     if (remaining - upperBound === 1 && upperBound >= 3) {
       upperBound = Math.max(2, Math.ceil(remaining / 2));
@@ -325,35 +462,15 @@ function partitionUtteranceIntoCleanChunks(
       const textLen = joinWordsText(slice).length;
 
       let score = 0;
+      if (CLAUSE_BREAK_RE.test(lastWord.text)) score += 4.5;
+      if (nextWord && nextWord.startSec - lastWord.endSec >= 0.28) score += 2.8;
+      if (nextWord && TURKISH_CONJUNCTIONS.has(normalizeWordForCheck(nextWord.text))) score += 2.2;
+      if (TURKISH_CONJUNCTIONS.has(normalizeWordForCheck(lastWord.text))) score -= 2.0;
 
-      // Strong bonus for breaking right after clause punctuation
-      if (CLAUSE_BREAK_RE.test(lastWord.text)) {
-        score += 4.5;
-      }
-
-      // Bonus for breaking on a natural micro-pause
-      if (nextWord && nextWord.startSec - lastWord.endSec >= 0.28) {
-        score += 2.8;
-      }
-
-      // Bonus for breaking right before a Turkish conjunction
-      if (nextWord && TURKISH_CONJUNCTIONS.has(normalizeWordForCheck(nextWord.text))) {
-        score += 2.2;
-      }
-
-      // Slight penalty for ending a line on a conjunction
-      if (TURKISH_CONJUNCTIONS.has(normalizeWordForCheck(lastWord.text))) {
-        score -= 2.0;
-      }
-
-      // Prefer comfortable documentary chunk length (4-5 words, ~26-38 chars)
       const idealWords = Math.min(5, maxWords);
       score -= Math.abs(k - idealWords) * 0.45;
-      if (textLen >= 20 && textLen <= maxChars) {
-        score += 0.9;
-      }
+      if (textLen >= 20 && textLen <= maxChars) score += 0.9;
 
-      // If tail would fit in one clean final chunk of 3..maxWords, reward balanced split
       if (tailLen >= minWords && tailLen <= maxWords) {
         const tailTextLen = joinWordsText(utterance.slice(idx + k)).length;
         if (tailTextLen <= maxChars) {
@@ -371,7 +488,6 @@ function partitionUtteranceIntoCleanChunks(
     idx += bestCut;
   }
 
-  // Final orphan guard: if last chunk ended up with 1 word and previous has >= 4 words, rebalance
   if (chunks.length >= 2) {
     const last = chunks[chunks.length - 1];
     const prev = chunks[chunks.length - 2];
@@ -454,43 +570,46 @@ function isBlockedByChapterIntroWindow(
   return false;
 }
 
-function scoreHighlightGroup(
-  groupText: string,
-  utteranceText: string,
+function scoreCompleteHighlightSentence(
+  sentenceText: string,
   wordCount: number,
-  isWholeUtterance: boolean,
   scene: TimelineScene | undefined
 ): { score: number; reasons: string[] } {
   let score = 0;
   const reasons: string[] = [];
 
-  if (QUOTE_CHAR_RE.test(groupText) || QUOTE_CHAR_RE.test(utteranceText) || DIALOGUE_VERB_RE.test(groupText)) {
-    score += 4.0;
+  if (FIRST_MILESTONE_RE.test(sentenceText)) {
+    score += 4.5;
+    reasons.push('ilk_donum');
+  }
+
+  if (QUOTE_CHAR_RE.test(sentenceText) || DIALOGUE_VERB_RE.test(sentenceText)) {
+    score += 3.8;
     reasons.push('alinti');
   }
 
-  if (QUESTION_WORD_RE.test(groupText) || (isWholeUtterance && QUESTION_WORD_RE.test(utteranceText))) {
-    score += 3.4;
+  if (QUESTION_WORD_RE.test(sentenceText)) {
+    score += 3.6;
     reasons.push('soru');
   }
 
-  if (DATE_NUMBER_STAT_RE.test(groupText)) {
-    score += 3.1;
+  if (DATE_NUMBER_STAT_RE.test(sentenceText)) {
+    score += 3.2;
     reasons.push('tarih_sayi');
   }
 
-  if (EMPHASIS_KEYWORD_RE.test(groupText)) {
-    score += 2.3;
-    reasons.push('vurgu');
+  if (THESIS_EMPHASIS_RE.test(sentenceText)) {
+    score += 2.6;
+    reasons.push('keskin_tez');
   }
 
-  if (isWholeUtterance && wordCount >= 3 && wordCount <= 6 && SENTENCE_END_RE.test(groupText)) {
-    score += 1.2;
-    reasons.push('kisa_guclu');
+  if (wordCount >= 2 && wordCount <= 6 && isSentenceTerminatingToken(sentenceText)) {
+    score += 1.4;
+    reasons.push('kisa_tez');
   }
 
   if (scene?.mediaType === 'motion_graphic') {
-    score += 1.0;
+    score += 0.8;
     reasons.push('animasyon_ani');
   }
 
@@ -498,13 +617,196 @@ function scoreHighlightGroup(
 }
 
 /**
- * Builds clean 3–6 word single-line documentary cue groups with active-word timing.
+ * Returns ALL eligible complete short sentences (2–8 words, or high-impact <= 9 words)
+ * for the pre-render highlight editor and the `highlights` mode selector.
+ *
+ * Guarantees:
+ * - Zero chopped mid-sentence fragments (ONLY complete sentences ending in . ! ? …).
+ * - Automatic double-text protection on `highlighter_doc` scenes (unless `force_on`).
+ * - Elite density: ~12–22 strongest key sentences across a full documentary spaced >= 16s apart.
+ * - Honors `options.highlightSelection` user checkbox overrides 1:1.
+ */
+export function getKineticHighlightCandidates(
+  segments: TranscriptSegment[],
+  options: Omit<KineticSubtitleBuildOptions, 'mode'> = {}
+): KineticHighlightCandidate[] {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+
+  const chapterAvoidWindowSec = Math.max(0, options.chapterAvoidWindowSec ?? 4.0);
+  const minHighlightGapSec = Math.max(0, options.minHighlightGapSec ?? 16.0);
+  const maxAutoHighlights = Math.max(1, Math.min(30, options.maxAutoHighlights ?? 22));
+  const selectionMap = options.highlightSelection || {};
+
+  const { words } = extractTimedWordsFromSegments(segments);
+  if (words.length === 0) return [];
+
+  const totalSpanSec = Math.max(
+    1,
+    words[words.length - 1].endSec - words[0].startSec
+  );
+  const utterances = splitWordsIntoUtterances(words);
+
+  const rawCandidates: Array<{
+    cand: KineticHighlightCandidate;
+    forceOn: boolean;
+  }> = [];
+
+  let counter = 0;
+
+  for (const utterance of utterances) {
+    if (utterance.length < 2) continue;
+
+    const text = joinWordsText(utterance);
+    const startSec = utterance[0].startSec;
+    const endSec = utterance[utterance.length - 1].endSec;
+    const midSec = (startSec + endSec) / 2;
+    const sceneIndex = findSceneIndexAtTime(options.scenes, midSec);
+    const scene = sceneIndex >= 0 ? options.scenes?.[sceneIndex] : undefined;
+
+    if (scene?.kineticSubtitleOverride === 'force_off') {
+      continue;
+    }
+
+    const forceOn = scene?.kineticSubtitleOverride === 'force_on';
+
+    // Smart double-text protection over text-heavy document scenes (`highlighter_doc`)
+    if (
+      !forceOn &&
+      (isTextHeavyDocumentScene(scene) ||
+        overlapsTextHeavyDocumentScene(startSec, endSec, options.scenes))
+    ) {
+      continue;
+    }
+
+    const { score, reasons } = scoreCompleteHighlightSentence(text, utterance.length, scene);
+    const isHighImpact = score >= 3.0;
+    const isComplete = isCompleteHighlightSentence(utterance, isHighImpact);
+
+    // Strictly reject mid-sentence chopped fragments!
+    if (!isComplete) {
+      continue;
+    }
+
+    const blockedByChapter =
+      !forceOn &&
+      isBlockedByChapterIntroWindow(
+        startSec,
+        endSec,
+        options.chapterTitles,
+        chapterAvoidWindowSec
+      );
+
+    counter += 1;
+    const key = buildKineticCueKey(startSec, text);
+    rawCandidates.push({
+      cand: {
+        id: `kin_hl_${counter}`,
+        key,
+        startSec,
+        endSec,
+        text,
+        words: utterance,
+        segmentIndex: utterance[0].segmentIndex,
+        sceneIndex,
+        highlightScore: forceOn ? Math.max(score, 10) : score,
+        highlightReasons: forceOn ? Array.from(new Set([...reasons, 'sahne_zorunlu'])) : reasons,
+        isHighlight: false,
+        isAutoSelected: false,
+        isSelected: false,
+        blockedByChapter,
+      },
+      forceOn,
+    });
+  }
+
+  if (rawCandidates.length === 0) return [];
+
+  // Elite documentary density target: ~12–22 key sentences for full documentaries, scaled cleanly for shorter clips
+  let desiredAutoCount: number;
+  if (totalSpanSec >= 300) {
+    desiredAutoCount = Math.max(12, Math.min(maxAutoHighlights, Math.round(totalSpanSec / 45)));
+  } else {
+    desiredAutoCount = Math.max(1, Math.min(12, Math.round(totalSpanSec / 22)));
+  }
+  desiredAutoCount = Math.min(desiredAutoCount, maxAutoHighlights, rawCandidates.length);
+
+  const autoPicked: KineticHighlightCandidate[] = [];
+
+  const fitsSpacing = (cand: KineticHighlightCandidate, minGap: number): boolean => {
+    for (const existing of autoPicked) {
+      const gapAfter = cand.startSec - existing.endSec;
+      const gapBefore = existing.startSec - cand.endSec;
+      if (gapAfter < minGap && gapBefore < minGap) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // 1) Always auto-include scene-level force_on complete sentences first
+  for (const item of rawCandidates) {
+    if (item.forceOn && fitsSpacing(item.cand, 0.05)) {
+      item.cand.isAutoSelected = true;
+      autoPicked.push(item.cand);
+    }
+  }
+
+  // 2) Pick highest-scoring complete sentences respecting chapter guard & >= 16s spacing
+  const eligible = rawCandidates
+    .filter((item) => !item.forceOn && !item.cand.blockedByChapter)
+    .sort(
+      (a, b) =>
+        b.cand.highlightScore - a.cand.highlightScore ||
+        a.cand.startSec - b.cand.startSec
+    );
+
+  for (const item of eligible) {
+    if (autoPicked.length >= desiredAutoCount) break;
+    if (item.cand.highlightScore < 1.4) continue;
+    if (fitsSpacing(item.cand, minHighlightGapSec)) {
+      item.cand.isAutoSelected = true;
+      autoPicked.push(item.cand);
+    }
+  }
+
+  // Graceful fallback if narration was very plain and fewer than minimum complete sentences were picked
+  const minFallback = Math.min(
+    eligible.length,
+    totalSpanSec >= 300 ? Math.min(12, desiredAutoCount) : Math.max(1, Math.min(3, desiredAutoCount))
+  );
+  if (autoPicked.length < minFallback) {
+    for (const item of eligible) {
+      if (autoPicked.length >= minFallback) break;
+      if (item.cand.isAutoSelected) continue;
+      if (fitsSpacing(item.cand, minHighlightGapSec)) {
+        item.cand.isAutoSelected = true;
+        autoPicked.push(item.cand);
+      }
+    }
+  }
+
+  // 3) Apply explicit user checkbox overrides (true/false)
+  const finalList = rawCandidates.map(({ cand }) => {
+    const override = selectionMap[cand.key];
+    const isSelected = typeof override === 'boolean' ? override : cand.isAutoSelected;
+    return {
+      ...cand,
+      isSelected,
+      isHighlight: isSelected,
+    };
+  });
+
+  finalList.sort((a, b) => a.startSec - b.startSec);
+  return finalList;
+}
+
+/**
+ * Builds clean documentary cue groups with active-word timing.
  * Supports:
  * - `mode === 'off'` -> returns []
- * - `mode === 'all'` -> returns all cue groups (respecting per-scene `force_off`)
- * - `mode === 'highlights'` -> 0-AI deterministic selector picking ~20%–30% punchy moments
- *   (quotes, questions, dates/numbers, emphasis, motion scenes) spaced >= 6s apart and
- *   politely avoiding the opening 4s of lower-left chapter title cards.
+ * - `mode === 'all'` -> returns all cue groups (3–6 word chunks, respecting `force_off` & `highlighter_doc` guard)
+ * - `mode === 'highlights'` -> strictly selects ONLY complete punchy key sentences (2–8 words, zero fragments!),
+ *   ~12–22 per documentary spaced >= 16s apart, honoring user checkbox overrides in `highlightSelection`.
  */
 export function buildKineticCueGroups(
   segments: TranscriptSegment[],
@@ -514,26 +816,32 @@ export function buildKineticCueGroups(
     return [];
   }
 
+  if (options.mode === 'highlights') {
+    const candidates = getKineticHighlightCandidates(segments, options);
+    const chosen = candidates.filter((c) => c.isSelected);
+    // Guard against overlapping cues if user manually checked adjacent overlapping items
+    const nonOverlapping: KineticCueGroup[] = [];
+    for (const c of chosen) {
+      const prev = nonOverlapping[nonOverlapping.length - 1];
+      if (prev && c.startSec < prev.endSec) continue;
+      nonOverlapping.push(c);
+    }
+    return nonOverlapping;
+  }
+
+  // mode === 'all': clean 3–6 word single-line cue groups across entire narration
   const minWords = Math.max(2, Math.min(4, options.minWordsPerGroup ?? 3));
   const maxWords = Math.max(minWords, Math.min(8, options.maxWordsPerGroup ?? 6));
   const maxChars = Math.max(24, Math.min(64, options.maxCharsPerGroup ?? 42));
-  const chapterAvoidWindowSec = Math.max(0, options.chapterAvoidWindowSec ?? 4.0);
-  const minHighlightGapSec = Math.max(0, options.minHighlightGapSec ?? 6.0);
 
   const { words } = extractTimedWordsFromSegments(segments);
   if (words.length === 0) return [];
 
   const utterances = splitWordsIntoUtterances(words);
-  const allCandidates: Array<{
-    group: KineticCueGroup;
-    forceOn: boolean;
-    blockedByChapter: boolean;
-  }> = [];
-
+  const results: KineticCueGroup[] = [];
   let groupCounter = 0;
 
   for (const utterance of utterances) {
-    const utteranceText = joinWordsText(utterance);
     const chunks = partitionUtteranceIntoCleanChunks(utterance, minWords, maxWords, maxChars);
 
     for (const chunk of chunks) {
@@ -550,8 +858,6 @@ export function buildKineticCueGroups(
 
       const forceOn = scene?.kineticSubtitleOverride === 'force_on';
 
-      // Smart double-text protection: automatically suppress kinetic subtitles over text-heavy
-      // document cards (`highlighter_doc` or excerpt document cards) unless user explicitly sets `force_on`.
       if (
         !forceOn &&
         (isTextHeavyDocumentScene(scene) ||
@@ -561,116 +867,26 @@ export function buildKineticCueGroups(
       }
 
       const text = joinWordsText(chunk);
-      const isWholeUtterance = chunks.length === 1;
-      const { score, reasons } = scoreHighlightGroup(
-        text,
-        utteranceText,
-        chunk.length,
-        isWholeUtterance,
-        scene
-      );
-
-      const blockedByChapter =
-        !forceOn &&
-        isBlockedByChapterIntroWindow(
-          startSec,
-          endSec,
-          options.chapterTitles,
-          chapterAvoidWindowSec
-        );
+      const { score, reasons } = scoreCompleteHighlightSentence(text, chunk.length, scene);
 
       groupCounter += 1;
-      allCandidates.push({
-        group: {
-          id: `kin_${groupCounter}`,
-          startSec,
-          endSec,
-          text,
-          words: chunk,
-          segmentIndex: chunk[0].segmentIndex,
-          sceneIndex,
-          highlightScore: forceOn ? Math.max(score, 10) : score,
-          highlightReasons: forceOn ? Array.from(new Set([...reasons, 'sahne_zorunlu'])) : reasons,
-          isHighlight: options.mode === 'all' || forceOn,
-        },
-        forceOn,
-        blockedByChapter,
+      results.push({
+        id: `kin_${groupCounter}`,
+        key: buildKineticCueKey(startSec, text),
+        startSec,
+        endSec,
+        text,
+        words: chunk,
+        segmentIndex: chunk[0].segmentIndex,
+        sceneIndex,
+        highlightScore: forceOn ? Math.max(score, 10) : score,
+        highlightReasons: forceOn ? Array.from(new Set([...reasons, 'sahne_zorunlu'])) : reasons,
+        isHighlight: true,
       });
     }
   }
 
-  if (options.mode === 'all') {
-    return allCandidates.map((c) => c.group);
-  }
-
-  // mode === 'highlights': 0-AI deterministic selection (~20%-30%, min gap, chapter collision guard)
-  const totalCount = allCandidates.length;
-  if (totalCount === 0) return [];
-
-  const selected: KineticCueGroup[] = [];
-
-  const fitsSpacing = (cand: KineticCueGroup, minGap: number): boolean => {
-    for (const existing of selected) {
-      const gapAfter = cand.startSec - existing.endSec;
-      const gapBefore = existing.startSec - cand.endSec;
-      if (gapAfter < minGap && gapBefore < minGap) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  // 1) Always include scene-level force_on groups first (preventing exact overlap only)
-  for (const item of allCandidates) {
-    if (item.forceOn && fitsSpacing(item.group, 0.05)) {
-      selected.push({ ...item.group, isHighlight: true });
-    }
-  }
-
-  // 2) Target ~26% of all cue groups (clamped sensibly for short clips)
-  const eligible = allCandidates.filter((c) => !c.forceOn && !c.blockedByChapter);
-  if (eligible.length > 0) {
-    const desiredTotal = Math.max(
-      1,
-      Math.min(eligible.length + selected.length, Math.round(totalCount * 0.26))
-    );
-
-    const highRanked = [...eligible]
-      .filter((c) => c.group.highlightScore >= 1.5)
-      .sort(
-        (a, b) =>
-          b.group.highlightScore - a.group.highlightScore ||
-          a.group.startSec - b.group.startSec
-      );
-
-    for (const item of highRanked) {
-      if (selected.length >= desiredTotal) break;
-      if (fitsSpacing(item.group, minHighlightGapSec)) {
-        selected.push({ ...item.group, isHighlight: true });
-      }
-    }
-
-    // If narration was very plain and fewer than ~20% were selected, backfill gracefully with well-spaced lines
-    const minFallbackTarget = Math.max(1, Math.min(eligible.length, Math.round(totalCount * 0.2)));
-    if (selected.length < minFallbackTarget) {
-      const remaining = [...eligible]
-        .filter((c) => !selected.some((s) => s.id === c.group.id))
-        .sort(
-          (a, b) =>
-            b.group.highlightScore - a.group.highlightScore ||
-            a.group.startSec - b.group.startSec
-        );
-      for (const item of remaining) {
-        if (selected.length >= minFallbackTarget) break;
-        if (fitsSpacing(item.group, minHighlightGapSec)) {
-          selected.push({ ...item.group, isHighlight: true });
-        }
-      }
-    }
-  }
-
-  selected.sort((a, b) => a.startSec - b.startSec);
-  return selected;
+  return results;
 }
 
 /**
@@ -718,7 +934,7 @@ export function findActiveKineticState(
 }
 
 function hexToAssAlphaBgr(hex: string, opacityPct = 100): string {
-  const clean = (hex || '#E8E6DF').replace('#', '').trim();
+  const clean = (hex || '#F2F4F7').replace('#', '').trim();
   const full =
     clean.length === 3
       ? clean
@@ -756,117 +972,120 @@ function escapeAssTextPreserveTurkish(raw: string): string {
 }
 
 /**
- * Proportional character width factors (in em units of fontSize) calibrated for
- * Bold Segoe UI / Arial at 1920x1080, including full Turkish character metrics.
+ * Calibrated Segoe UI Bold proportional advance widths (in units of ASS Fontsize)
+ * at 1920x1080 — zero bloat!
+ * - Narrow glyphs (i, ı, l, t, f, j, r, ., ,): 0.26–0.35 * fontSize
+ * - Standard glyphs: ~0.49 * fontSize
+ * - Wide glyphs (m, w, M, W, G, Ö, Ü): 0.72–0.82 * fontSize
  */
 const CHAR_WIDTH_EM_TABLE: Record<string, number> = {
-  // Very narrow
-  i: 0.30,
-  ı: 0.30,
-  l: 0.30,
-  I: 0.34,
-  İ: 0.34,
-  j: 0.32,
-  '|': 0.28,
-  '.': 0.30,
-  ',': 0.30,
-  ':': 0.30,
-  ';': 0.32,
-  '!': 0.34,
-  "'": 0.28,
-  '’': 0.28,
-  '‘': 0.28,
-  '`': 0.30,
-  // Narrow
-  f: 0.38,
-  t: 0.40,
-  r: 0.42,
-  '(': 0.38,
-  ')': 0.38,
-  '[': 0.38,
-  ']': 0.38,
-  '"': 0.44,
-  '“': 0.46,
-  '”': 0.46,
-  '-': 0.42,
-  '–': 0.52,
-  '—': 0.72,
-  '/': 0.44,
-  ' ': 0.30,
-  // Standard lowercase (including Turkish)
-  a: 0.57,
-  b: 0.62,
-  c: 0.53,
-  ç: 0.53,
-  d: 0.62,
-  e: 0.57,
-  g: 0.62,
-  ğ: 0.62,
-  h: 0.61,
-  k: 0.56,
-  n: 0.61,
-  o: 0.62,
-  ö: 0.62,
-  p: 0.62,
-  q: 0.62,
-  s: 0.50,
-  ş: 0.50,
-  u: 0.61,
-  ü: 0.61,
-  v: 0.55,
-  x: 0.55,
-  y: 0.56,
-  z: 0.52,
+  // Very narrow (0.24 - 0.30)
+  i: 0.27,
+  ı: 0.27,
+  l: 0.27,
+  I: 0.29,
+  İ: 0.29,
+  j: 0.28,
+  '|': 0.26,
+  '.': 0.26,
+  ',': 0.26,
+  ':': 0.26,
+  ';': 0.27,
+  '!': 0.29,
+  "'": 0.24,
+  '’': 0.24,
+  '‘': 0.24,
+  '`': 0.26,
+  // Narrow (0.31 - 0.36)
+  f: 0.32,
+  t: 0.33,
+  r: 0.35,
+  '(': 0.32,
+  ')': 0.32,
+  '[': 0.32,
+  ']': 0.32,
+  '"': 0.38,
+  '“': 0.39,
+  '”': 0.39,
+  '-': 0.35,
+  '–': 0.44,
+  '—': 0.64,
+  '/': 0.36,
+  ' ': 0.26,
+  // Standard lowercase (centered around 0.49, including Turkish)
+  a: 0.49,
+  b: 0.52,
+  c: 0.45,
+  ç: 0.45,
+  d: 0.52,
+  e: 0.49,
+  g: 0.52,
+  ğ: 0.52,
+  h: 0.51,
+  k: 0.48,
+  n: 0.51,
+  o: 0.52,
+  ö: 0.52,
+  p: 0.52,
+  q: 0.52,
+  s: 0.43,
+  ş: 0.43,
+  u: 0.51,
+  ü: 0.51,
+  v: 0.47,
+  x: 0.47,
+  y: 0.48,
+  z: 0.44,
   // Wide lowercase
-  m: 0.90,
-  w: 0.84,
+  m: 0.76,
+  w: 0.72,
   // Digits & symbols
-  '0': 0.60,
-  '1': 0.56,
-  '2': 0.60,
-  '3': 0.60,
-  '4': 0.60,
-  '5': 0.60,
-  '6': 0.60,
-  '7': 0.60,
-  '8': 0.60,
-  '9': 0.60,
-  '%': 0.86,
-  '?': 0.54,
-  '…': 0.84,
-  '«': 0.56,
-  '»': 0.56,
+  '0': 0.50,
+  '1': 0.46,
+  '2': 0.50,
+  '3': 0.50,
+  '4': 0.50,
+  '5': 0.50,
+  '6': 0.50,
+  '7': 0.50,
+  '8': 0.50,
+  '9': 0.50,
+  '%': 0.72,
+  '?': 0.45,
+  '…': 0.70,
+  '«': 0.46,
+  '»': 0.46,
   // Uppercase (including Turkish)
-  A: 0.70,
-  B: 0.66,
-  C: 0.67,
-  Ç: 0.67,
-  D: 0.74,
-  E: 0.58,
-  F: 0.55,
-  G: 0.74,
-  Ğ: 0.74,
-  H: 0.75,
-  J: 0.44,
-  K: 0.66,
-  L: 0.55,
-  M: 0.94,
-  N: 0.78,
-  O: 0.78,
-  Ö: 0.78,
-  P: 0.64,
-  Q: 0.78,
-  R: 0.67,
-  S: 0.60,
-  Ş: 0.60,
-  T: 0.62,
-  U: 0.73,
-  Ü: 0.73,
-  V: 0.68,
-  W: 0.98,
-  X: 0.68,
-  Y: 0.64,
-  Z: 0.62,
+  A: 0.62,
+  B: 0.58,
+  C: 0.58,
+  Ç: 0.58,
+  D: 0.64,
+  E: 0.50,
+  F: 0.48,
+  G: 0.72,
+  Ğ: 0.72,
+  H: 0.66,
+  J: 0.38,
+  K: 0.58,
+  L: 0.47,
+  M: 0.80,
+  N: 0.68,
+  O: 0.72,
+  Ö: 0.72,
+  P: 0.56,
+  Q: 0.72,
+  R: 0.59,
+  S: 0.52,
+  Ş: 0.52,
+  T: 0.54,
+  U: 0.68,
+  Ü: 0.72,
+  V: 0.59,
+  W: 0.82,
+  X: 0.59,
+  Y: 0.56,
+  Z: 0.54,
 };
 
 export function estimateWordPixelWidth(word: string, fontSize: number): number {
@@ -876,21 +1095,22 @@ export function estimateWordPixelWidth(word: string, fontSize: number): number {
     if (known !== undefined) {
       emSum += known;
     } else if (ch >= 'A' && ch <= 'Z') {
-      emSum += 0.70;
-    } else {
       emSum += 0.60;
+    } else {
+      emSum += 0.49;
     }
   }
-  // Small safety multiplier (1.06) accounts for bold stroke weight & kerning variance so text never clips its pill
-  return Math.max(fontSize * 0.45, emSum * fontSize * 1.06);
+  // libass Fontsize includes WinAscent+WinDescent (~1.18x CSS em-square for Segoe UI Bold),
+  // so 0.84 calibrates advance widths millimetrically to actual libass pixel output.
+  return Math.max(fontSize * 0.30, emSum * fontSize * 0.84);
 }
 
 /**
  * Generates an ASS `\p1` rounded-rectangle vector path from (0,0) to (width,height).
  */
 export function buildAssRoundedRectPath(width: number, height: number, radius: number): string {
-  const w = Math.max(12, Math.round(width));
-  const h = Math.max(12, Math.round(height));
+  const w = Math.max(10, Math.round(width));
+  const h = Math.max(10, Math.round(height));
   const r = Math.max(2, Math.min(Math.round(radius), Math.floor(w / 2), Math.floor(h / 2)));
   const k = Math.round(r * 0.5523);
   return [
@@ -907,8 +1127,11 @@ export function buildAssRoundedRectPath(width: number, height: number, radius: n
 }
 
 /**
- * Computes symmetric, non-overlapping 1920x1080 word-pill geometry for a single cue line.
- * Guarantees crisp compact inter-pill gaps (default 9px) and horizontal symmetry around x=960.
+ * Computes symmetric 1920x1080 Single-Capsule + Active-Gold-Pill geometry for a single cue line:
+ * - Outer single dark glass capsule wraps the entire line (horizontal pad 18px, vertical pad 9px).
+ * - Adjacent words sit at tight, natural spacing (`pillGap` = 6–8px from active pill edge to neighbor word,
+ *   i.e., ~15px text-to-text at 42px Segoe UI Bold — cohesive sentence flow, never fragmented).
+ * - Active golden pill hugs ONLY the spoken word millimetrically (horizontal pad 8px, vertical pad 4px).
  */
 export function computeKineticWordPillLayout(
   words: string[],
@@ -922,61 +1145,97 @@ export function computeKineticWordPillLayout(
 ): KineticWordPillLineLayout {
   const playResX = options.playResX ?? 1920;
   const playResY = options.playResY ?? 1080;
-  const baseFontSize = Math.max(32, Math.min(72, Math.round(options.fontSize ?? 48)));
-  const marginV = Math.max(36, Math.min(140, Math.round(options.marginV ?? 58)));
-  const pillGap = Math.max(7, Math.min(14, Math.round(options.pillGapPx ?? 9)));
+  const baseFontSize = Math.max(28, Math.min(64, Math.round(options.fontSize ?? 42)));
+  const marginV = Math.max(36, Math.min(140, Math.round(options.marginV ?? 54)));
+  const pillGap = Math.max(6, Math.min(10, Math.round(options.pillGapPx ?? 7)));
+  const activePadX = 8;
+  const activePadY = 4;
+  const capsulePadX = 18;
+  const capsulePadY = 9;
   const maxSafeWidth = playResX - 160; // >= 80px safe margin on each side
 
   const measureWithFont = (fs: number) => {
-    const padX = Math.max(11, Math.round(fs * 0.28));
-    const pillHeight = Math.round(fs * 1.32);
-    const pillWidths = words.map((w) =>
-      Math.max(Math.round(fs * 0.95), Math.round(estimateWordPixelWidth(w, fs) + padX * 2))
-    );
-    const totalWidth =
-      pillWidths.reduce((sum, pw) => sum + pw, 0) + Math.max(0, words.length - 1) * pillGap;
-    return { padX, pillHeight, pillWidths, totalWidth };
+    const scaleRatio = fs / 42;
+    const effActivePadX = Math.max(6, Math.round(activePadX * scaleRatio));
+    const effActivePadY = Math.max(3, Math.round(activePadY * scaleRatio));
+    const effCapsulePadX = Math.max(14, Math.round(capsulePadX * scaleRatio));
+    const effCapsulePadY = Math.max(7, Math.round(capsulePadY * scaleRatio));
+    // Text-to-text gap = activePadX + pillGap so the golden pill (extending activePadX past the word)
+    // leaves a crisp, tight `pillGap` (6–8px) before the adjacent word's letters!
+    const wordTextGap = effActivePadX + pillGap;
+    const textWidths = words.map((w) => Math.max(Math.round(fs * 0.36), Math.round(estimateWordPixelWidth(w, fs))));
+    const innerTextLineWidth =
+      textWidths.reduce((sum, tw) => sum + tw, 0) + Math.max(0, words.length - 1) * wordTextGap;
+    const capsuleWidth = innerTextLineWidth + effCapsulePadX * 2;
+    const pillHeight = Math.round(fs + effActivePadY * 2);
+    const capsuleHeight = Math.round(fs + effCapsulePadY * 2);
+    return {
+      effActivePadX,
+      effActivePadY,
+      effCapsulePadX,
+      effCapsulePadY,
+      wordTextGap,
+      textWidths,
+      innerTextLineWidth,
+      capsuleWidth,
+      pillHeight,
+      capsuleHeight,
+    };
   };
 
   let effectiveFontSize = baseFontSize;
   let measured = measureWithFont(effectiveFontSize);
-  if (measured.totalWidth > maxSafeWidth && words.length > 0) {
-    const ratio = maxSafeWidth / measured.totalWidth;
-    effectiveFontSize = Math.max(30, Math.floor(baseFontSize * ratio));
+  if (measured.capsuleWidth > maxSafeWidth && words.length > 0) {
+    const ratio = maxSafeWidth / measured.capsuleWidth;
+    effectiveFontSize = Math.max(28, Math.floor(baseFontSize * ratio));
     measured = measureWithFont(effectiveFontSize);
   }
 
-  const startX = Math.round((playResX - measured.totalWidth) / 2);
-  const bottomY = playResY - marginV;
-  const pillTop = bottomY - measured.pillHeight;
-  const centerY = Math.round(pillTop + measured.pillHeight / 2);
-  const pillRadius = Math.max(8, Math.min(14, Math.round(measured.pillHeight * 0.19)));
+  const capsuleLeft = Math.round((playResX - measured.capsuleWidth) / 2);
+  const capsuleBottom = playResY - marginV;
+  const capsuleTop = capsuleBottom - measured.capsuleHeight;
+  const centerY = Math.round(capsuleTop + measured.capsuleHeight / 2);
+  const pillTop = Math.round(centerY - measured.pillHeight / 2);
+  const capsuleRadius = Math.max(11, Math.min(18, Math.round(measured.capsuleHeight * 0.25)));
+  const pillRadius = Math.max(7, Math.min(12, Math.round(measured.pillHeight * 0.19)));
 
   const items: KineticWordPillLayoutItem[] = [];
-  let cursorX = startX;
+  let cursorX = capsuleLeft + measured.effCapsulePadX;
   for (let i = 0; i < words.length; i++) {
-    const w = measured.pillWidths[i];
-    const left = cursorX;
-    const right = left + w;
+    const tw = measured.textWidths[i];
+    const textLeft = cursorX;
+    const textRight = textLeft + tw;
+    const pillLeft = textLeft - measured.effActivePadX;
+    const pillRight = textRight + measured.effActivePadX;
+    const pillWidth = pillRight - pillLeft;
     items.push({
       word: words[i],
-      left,
-      right,
-      width: w,
+      textLeft,
+      textRight,
+      textWidth: tw,
+      left: pillLeft,
+      right: pillRight,
+      width: pillWidth,
       height: measured.pillHeight,
       top: pillTop,
-      centerX: Math.round(left + w / 2),
+      centerX: Math.round(textLeft + tw / 2),
       centerY,
     });
-    cursorX = right + pillGap;
+    cursorX = textRight + measured.wordTextGap;
   }
 
   return {
     items,
-    totalWidth: measured.totalWidth,
-    startX,
-    endX: startX + measured.totalWidth,
+    capsuleLeft,
+    capsuleTop,
+    capsuleWidth: measured.capsuleWidth,
+    capsuleHeight: measured.capsuleHeight,
+    capsuleRadius,
+    totalWidth: measured.capsuleWidth,
+    startX: capsuleLeft,
+    endX: capsuleLeft + measured.capsuleWidth,
     pillGap,
+    wordTextGap: measured.wordTextGap,
     pillHeight: measured.pillHeight,
     pillRadius,
     effectiveFontSize,
@@ -985,15 +1244,14 @@ export function computeKineticWordPillLayout(
 }
 
 /**
- * Generates a 1920x1080 UTF-8 `.ASS` kinetic word-pill subtitle script (`kinetic_subtitles.ass`).
- *
- * Uses a 100% libass/FFmpeg-compatible 2-layer architecture:
- * - Layer 0: Positioned compact rounded-rectangle vector pills (`\p1`) per word — dark translucent
- *   glass `&H42121418` for calm words, vibrant warm gold `&H002EB8F5` (`#F5B82E` in ASS BGR) for the
- *   currently spoken word — with clean 9px inter-pill spacing and zero overlap.
- * - Layer 1: Crisp refined bold (`Fontsize: 48`, `Bold: -1`, `MarginV: 58`) word text centered at
- *   the exact same `(x, y)` coordinates — off-white `&H00EAF1F4` (`#F4F1EA`) on calm pills,
- *   high-contrast dark obsidian `&H00121212` (`#121212`) + subtle `\fscx105\fscy105` pop on the active gold pill.
+ * Generates a 1920x1080 UTF-8 `.ASS` Single-Capsule + Active-Gold-Pill kinetic subtitle script
+ * (`kinetic_subtitles.ass`) using a 100% libass/FFmpeg-compatible 3-layer architecture:
+ * - Layer 0: Single sleek rounded dark translucent glass capsule (`&H46101218`) wrapping the entire line
+ *   (18px horizontal padding, 9px vertical padding, thin crisp border).
+ * - Layer 1: Bright warm amber/gold pill (`&H002EB8F5`) fitting millimetrically ONLY behind the currently
+ *   spoken word (8px horizontal padding, 4px vertical padding).
+ * - Layer 2: Crisp Segoe UI Bold (`Fontsize: 42`, `Bold: -1`, `MarginV: 54`) words aligned cleanly —
+ *   off-white (`#F2F4F7`) for normal words, dark obsidian (`#111111`) + subtle `\fscx103\fscy103` for the active word.
  */
 export function generateKineticAss(
   groups: KineticCueGroup[],
@@ -1004,17 +1262,17 @@ export function generateKineticAss(
   }
 
   const fontName = (options.fontName || 'Segoe UI').replace(/,/g, '').trim() || 'Segoe UI';
-  const fontSize = Math.max(32, Math.min(72, Math.round(options.fontSize ?? 48)));
-  const baseTextColorAss = hexToAssAlphaBgr(options.baseColorHex || '#F4F1EA', 100);
-  const activeTextColorAss = hexToAssAlphaBgr(options.activeColorHex || '#121212', 100);
+  const fontSize = Math.max(28, Math.min(64, Math.round(options.fontSize ?? 42)));
+  const baseTextColorAss = hexToAssAlphaBgr(options.baseColorHex || '#F2F4F7', 100);
+  const activeTextColorAss = hexToAssAlphaBgr(options.activeColorHex || '#111111', 100);
   const activePillColorAss = hexToAssAlphaBgr(options.activePillColorHex || '#F5B82E', 100);
-  const basePillColorAss = '&H42121418';
-  const activeScale = Math.max(102, Math.min(114, Math.round(options.activeScalePct ?? 105)));
-  const marginV = Math.max(36, Math.min(140, Math.round(options.marginV ?? 58)));
-  const pillGapPx = Math.max(7, Math.min(14, Math.round(options.pillGapPx ?? 9)));
+  const capsuleColorAss = (options.capsuleColorAss || '&H46101218').replace(/&$/, '');
+  const activeScale = Math.max(101, Math.min(110, Math.round(options.activeScalePct ?? 103)));
+  const marginV = Math.max(36, Math.min(140, Math.round(options.marginV ?? 54)));
+  const pillGapPx = Math.max(6, Math.min(10, Math.round(options.pillGapPx ?? 7)));
 
   const header = `[Script Info]
-Title: Belgesel Kurgu Asistani - Modern Kutulu Kinetik Altyazi (1080p)
+Title: Belgesel Kurgu Asistani - Tek-Kapsul Kompakt Kinetik Altyazi (1080p)
 ScriptType: v4.00+
 PlayResX: 1920
 PlayResY: 1080
@@ -1023,10 +1281,10 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: KineticPillBase,${fontName},${fontSize},${basePillColorAss},${basePillColorAss},&H55000000,&H88000000,0,0,0,0,100,100,0,0,1,1,2,7,0,0,0,1
-Style: KineticPillActive,${fontName},${fontSize},${activePillColorAss},${activePillColorAss},&H401A7CB8,&H80000000,0,0,0,0,100,100,0,0,1,1.5,3,7,0,0,0,1
-Style: KineticTextBase,${fontName},${fontSize},${baseTextColorAss},${baseTextColorAss},&H70080A0E,&H90000000,-1,0,0,0,100,100,0.3,0,1,1.2,1.2,5,0,0,${marginV},1
-Style: KineticTextActive,${fontName},${fontSize},${activeTextColorAss},${activeTextColorAss},&H00000000,&H00000000,-1,0,0,0,100,100,0.3,0,1,0,0,5,0,0,${marginV},1
+Style: KineticCapsule,${fontName},${fontSize},${capsuleColorAss},${capsuleColorAss},&H64424856,&H96000000,0,0,0,0,100,100,0,0,1,1.2,2.2,7,0,0,0,1
+Style: KineticPillActive,${fontName},${fontSize},${activePillColorAss},${activePillColorAss},&H401A7CB8,&H80000000,0,0,0,0,100,100,0,0,1,0.8,1.5,7,0,0,0,1
+Style: KineticTextBase,${fontName},${fontSize},${baseTextColorAss},${baseTextColorAss},&H80080A0E,&H90000000,-1,0,0,0,100,100,0.2,0,1,1.0,1.0,5,0,0,${marginV},1
+Style: KineticTextActive,${fontName},${fontSize},${activeTextColorAss},${activeTextColorAss},&H00000000,&H00000000,-1,0,0,0,100,100,0.2,0,1,0,0,5,0,0,${marginV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;
@@ -1048,7 +1306,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     isGroupLast: boolean;
   }
 
-  const slices: PendingSlice[] = [];
+  const events: string[] = [];
   let cursorEndCs = 0;
 
   for (const group of sortedGroups) {
@@ -1068,8 +1326,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 
       const startCs = Math.max(cursorEndCs, rawStartCs);
 
-      // If there is an inter-word gap inside the same group, emit a calm neutral slice
-      // so the previous word immediately returns to its dark pill without flickering the line
       if (i > 0 && groupSlices.length > 0 && startCs > cursorEndCs) {
         groupSlices.push({
           startCs: cursorEndCs,
@@ -1105,59 +1361,69 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       cursorEndCs = endCs;
     }
 
-    if (groupSlices.length > 0) {
-      groupSlices[0].isGroupFirst = true;
-      groupSlices[groupSlices.length - 1].isGroupLast = true;
-      slices.push(...groupSlices);
+    if (groupSlices.length === 0) continue;
+
+    groupSlices[0].isGroupFirst = true;
+    groupSlices[groupSlices.length - 1].isGroupLast = true;
+
+    const groupStartCs = groupSlices[0].startCs;
+    const groupEndCs = groupSlices[groupSlices.length - 1].endCs;
+    const groupDurCs = groupEndCs - groupStartCs;
+    const groupFadeIn = groupDurCs >= 14 ? 70 : 0;
+    const groupFadeOut = groupDurCs >= 16 ? 90 : 0;
+    const groupFadTag =
+      groupFadeIn > 0 || groupFadeOut > 0 ? `\\fad(${groupFadeIn},${groupFadeOut})` : '';
+
+    // Layer 0: Single sleek dark-glass capsule spanning the whole line & entire cue group
+    const capsulePath = buildAssRoundedRectPath(
+      layout.capsuleWidth,
+      layout.capsuleHeight,
+      layout.capsuleRadius
+    );
+    events.push(
+      `Dialogue: 0,${formatAssCentiseconds(groupStartCs)},${formatAssCentiseconds(groupEndCs)},KineticCapsule,,0,0,0,,{${groupFadTag}\\an7\\pos(${layout.capsuleLeft},${layout.capsuleTop})\\p1}${capsulePath}{\\p0}`
+    );
+
+    for (const sl of groupSlices) {
+      const durCs = sl.endCs - sl.startCs;
+      if (durCs <= 0) continue;
+
+      const fadeIn = sl.isGroupFirst && durCs >= 14 ? 70 : 0;
+      const fadeOut = sl.isGroupLast && durCs >= 16 ? 90 : 0;
+      const fadTag = fadeIn > 0 || fadeOut > 0 ? `\\fad(${fadeIn},${fadeOut})` : '';
+      const startTs = formatAssCentiseconds(sl.startCs);
+      const endTs = formatAssCentiseconds(sl.endCs);
+      const fsOverride =
+        sl.layout.effectiveFontSize !== fontSize ? `\\fs${sl.layout.effectiveFontSize}` : '';
+
+      // Layer 1: Warm amber/gold pill ONLY behind the currently spoken word
+      if (sl.activeWordIdx >= 0 && sl.activeWordIdx < sl.layout.items.length) {
+        const activeBox = sl.layout.items[sl.activeWordIdx];
+        const activePath = buildAssRoundedRectPath(
+          activeBox.width,
+          activeBox.height,
+          sl.layout.pillRadius
+        );
+        events.push(
+          `Dialogue: 1,${startTs},${endTs},KineticPillActive,,0,0,0,,{${fadTag}\\an7\\pos(${activeBox.left},${activeBox.top})\\p1}${activePath}{\\p0}`
+        );
+      }
+
+      // Layer 2: Crisp bold word text aligned accurately at (centerX, centerY - 2) to compensate Segoe UI ascender metric
+      const textCenterY = sl.layout.centerY - 2;
+      for (let idx = 0; idx < sl.layout.items.length; idx++) {
+        const box = sl.layout.items[idx];
+        const isActive = idx === sl.activeWordIdx;
+        const textStyle = isActive ? 'KineticTextActive' : 'KineticTextBase';
+        const scaleTag = isActive ? `\\fscx${activeScale}\\fscy${activeScale}` : '';
+        const wordText = sl.escapedWords[idx];
+        events.push(
+          `Dialogue: 2,${startTs},${endTs},${textStyle},,0,0,0,,{${fadTag}\\an5\\pos(${box.centerX},${textCenterY})${fsOverride}${scaleTag}}${wordText}`
+        );
+      }
     }
   }
 
-  if (slices.length === 0) return '';
-
-  const events: string[] = [];
-  for (const sl of slices) {
-    const durCs = sl.endCs - sl.startCs;
-    if (durCs <= 0) continue;
-
-    const fadeIn = sl.isGroupFirst && durCs >= 14 ? 70 : 0;
-    const fadeOut = sl.isGroupLast && durCs >= 16 ? 90 : 0;
-    const fadTag = fadeIn > 0 || fadeOut > 0 ? `\\fad(${fadeIn},${fadeOut})` : '';
-    const startTs = formatAssCentiseconds(sl.startCs);
-    const endTs = formatAssCentiseconds(sl.endCs);
-    const fsOverride =
-      sl.layout.effectiveFontSize !== fontSize ? `\\fs${sl.layout.effectiveFontSize}` : '';
-
-    // Active pill grows subtly around its center while preserving clean >= 7px gap to neighbors
-    const activeGrowX = Math.max(0, Math.min(1, Math.floor((sl.layout.pillGap - 6) / 2)));
-    const activeGrowY = 2;
-
-    // Layer 0: Individual rounded pill boxes
-    for (let idx = 0; idx < sl.layout.items.length; idx++) {
-      const box = sl.layout.items[idx];
-      const isActive = idx === sl.activeWordIdx;
-      const drawW = isActive ? box.width + activeGrowX * 2 : box.width;
-      const drawH = isActive ? box.height + activeGrowY * 2 : box.height;
-      const posX = isActive ? box.left - activeGrowX : box.left;
-      const posY = isActive ? box.top - activeGrowY : box.top;
-      const pathStr = buildAssRoundedRectPath(drawW, drawH, sl.layout.pillRadius);
-      const pillStyle = isActive ? 'KineticPillActive' : 'KineticPillBase';
-      events.push(
-        `Dialogue: 0,${startTs},${endTs},${pillStyle},,0,0,0,,{${fadTag}\\an7\\pos(${posX},${posY})\\p1}${pathStr}{\\p0}`
-      );
-    }
-
-    // Layer 1: Crisp bold word text centered at identical (centerX, centerY)
-    for (let idx = 0; idx < sl.layout.items.length; idx++) {
-      const box = sl.layout.items[idx];
-      const isActive = idx === sl.activeWordIdx;
-      const textStyle = isActive ? 'KineticTextActive' : 'KineticTextBase';
-      const scaleTag = isActive ? `\\fscx${activeScale}\\fscy${activeScale}` : '';
-      const wordText = sl.escapedWords[idx];
-      events.push(
-        `Dialogue: 1,${startTs},${endTs},${textStyle},,0,0,0,,{${fadTag}\\an5\\pos(${box.centerX},${box.centerY})${fsOverride}${scaleTag}}${wordText}`
-      );
-    }
-  }
-
+  if (events.length === 0) return '';
   return `${header}\n${events.join('\n')}\n`;
 }

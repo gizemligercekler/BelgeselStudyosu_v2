@@ -2,15 +2,15 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Cinematic Scene — BelgeselStudyosu v2</title>
+<title>Cinematic Scene v3.8 — BelgeselStudyosu</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #060910;
-    color: #F8FAFC;
+    background: #EFE6D4;
+    color: #1A1510;
     font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -20,11 +20,15 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #060910;
+    background: #EFE6D4;
     perspective: 1450px;
   }
+  .stage.theme-dark {
+    background: #162640;
+    color: #F6F2EA;
+  }
 
-  /* v3: Optional atmospheric 2.5D photo backdrop */
+  /* Optional atmospheric 2.5D photo backdrop */
   .bg-photo-rig {
     position: absolute;
     inset: -60px;
@@ -42,7 +46,7 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
-    filter: contrast(1.06) brightness(0.76) saturate(0.92);
+    filter: contrast(1.05) brightness(0.84) saturate(0.95);
   }
 
   #sceneCanvas {
@@ -54,37 +58,62 @@
     z-index: 2;
   }
   .stage.has-bg-photo #sceneCanvas {
-    opacity: 0.42;
-    mix-blend-mode: screen;
+    opacity: 0.34;
+    mix-blend-mode: soft-light;
   }
 
-  /* Subtle readability gradient scrim behind typography */
+  #actorsCanvas {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    display: block;
+    z-index: 5;
+    pointer-events: none;
+  }
+
+  /* WCAG Readability Scrim — Light palettes stay bright & airy; Dark palette uses clean sapphire veil */
   .readability-scrim {
     position: absolute;
     inset: 0;
     z-index: 6;
-    background:
-      radial-gradient(ellipse 68% 58% at 50% 50%, rgba(5, 8, 15, 0.56) 0%, rgba(5, 8, 15, 0.22) 58%, rgba(3, 5, 10, 0.68) 100%);
     pointer-events: none;
+    background:
+      radial-gradient(ellipse 64% 46% at 50% 41%, rgba(252, 245, 232, 0.42) 0%, rgba(252, 245, 232, 0.14) 56%, transparent 100%);
+  }
+  .stage.theme-dark .readability-scrim,
+  .stage.has-bg-photo .readability-scrim {
+    background:
+      radial-gradient(ellipse 68% 58% at 50% 46%, rgba(12, 24, 46, 0.46) 0%, rgba(10, 20, 38, 0.22) 60%, rgba(8, 16, 32, 0.56) 100%);
   }
 
-  /* Subtle film grain */
-  .grain {
+  /* Deterministic 35mm Organic Film Grain Canvas (0 Math.random) */
+  #grainCanvas {
     position: absolute;
     inset: 0;
-    opacity: 0.055;
+    width: 1920px;
+    height: 1080px;
     pointer-events: none;
-    mix-blend-mode: overlay;
-    z-index: 8;
+    opacity: 0.068;
+    mix-blend-mode: soft-light;
+    z-index: 9;
+  }
+  .stage.palette-ivory_parchment #grainCanvas {
+    opacity: 0.085;
+    mix-blend-mode: multiply;
   }
 
-  /* Subtle cinema vignette */
+  /* Gentle optical vignette — never muddy dark brown on light palettes */
   .vignette {
     position: absolute;
     inset: 0;
-    background: radial-gradient(ellipse 80% 74% at 50% 50%, transparent 45%, rgba(2, 4, 8, 0.80) 100%);
+    background: radial-gradient(ellipse 84% 78% at 50% 50%, transparent 56%, rgba(72, 54, 34, 0.16) 100%);
     pointer-events: none;
     z-index: 14;
+  }
+  .stage.theme-dark .vignette,
+  .stage.has-bg-photo .vignette {
+    background: radial-gradient(ellipse 82% 76% at 50% 50%, transparent 48%, rgba(8, 15, 30, 0.68) 100%);
   }
 
   /* Center editorial typography overlay — positioned cleanly above the bottom 18% Kinetic Subtitle zone */
@@ -96,7 +125,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 96px 180px 230px 180px;
+    padding: 84px 180px 260px 180px;
     text-align: center;
     will-change: transform, opacity;
   }
@@ -105,7 +134,7 @@
     display: inline-flex;
     align-items: center;
     gap: 18px;
-    margin-bottom: 28px;
+    margin-bottom: 24px;
     opacity: 0;
   }
   .era-row.is-empty {
@@ -114,19 +143,33 @@
   .era-line {
     width: 58px;
     height: 1.5px;
-    background: linear-gradient(90deg, transparent, rgba(236, 186, 78, 0.85));
+    background: linear-gradient(90deg, transparent, rgba(138, 90, 20, 0.85));
   }
   .era-line.right {
-    background: linear-gradient(90deg, rgba(236, 186, 78, 0.85), transparent);
+    background: linear-gradient(90deg, rgba(138, 90, 20, 0.85), transparent);
   }
+  .stage.theme-dark .era-line,
+  .stage.has-bg-photo .era-line {
+    background: linear-gradient(90deg, transparent, rgba(242, 196, 94, 0.88));
+  }
+  .stage.theme-dark .era-line.right,
+  .stage.has-bg-photo .era-line.right {
+    background: linear-gradient(90deg, rgba(242, 196, 94, 0.88), transparent);
+  }
+
   .era-label {
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
     font-size: 20px;
     font-weight: 700;
     letter-spacing: 0.28em;
     text-transform: uppercase;
+    color: #6B420B;
+    text-shadow: 0 1px 10px rgba(255, 248, 234, 0.68);
+  }
+  .stage.theme-dark .era-label,
+  .stage.has-bg-photo .era-label {
     color: #F2C45E;
-    text-shadow: 0 2px 16px rgba(0, 0, 0, 0.72);
+    text-shadow: 0 2px 16px rgba(8, 14, 28, 0.78);
   }
 
   .headline {
@@ -134,12 +177,22 @@
     font-family: Georgia, "Times New Roman", serif;
     font-size: 74px;
     font-weight: 600;
-    line-height: 1.22;
+    line-height: 1.20;
     letter-spacing: 0.01em;
-    color: #FFFBF0;
+    color: #1A1510;
     text-shadow:
-      0 6px 32px rgba(0, 0, 0, 0.78),
-      0 2px 10px rgba(0, 0, 0, 0.65);
+      0 2px 18px rgba(255, 249, 236, 0.65),
+      0 1px 4px rgba(255, 250, 240, 0.50);
+  }
+  .stage.palette-ivory_parchment .headline {
+    color: #1B1610;
+  }
+  .stage.theme-dark .headline,
+  .stage.has-bg-photo .headline {
+    color: #F6F2EA;
+    text-shadow:
+      0 6px 32px rgba(6, 12, 24, 0.78),
+      0 2px 10px rgba(6, 12, 24, 0.65);
   }
 
   .hw {
@@ -150,99 +203,35 @@
   }
 
   .divider {
-    width: 160px;
+    width: 164px;
     height: 2px;
-    margin: 34px 0 30px 0;
-    background: linear-gradient(90deg, transparent 0%, #EAB649 50%, transparent 100%);
+    margin: 30px 0 24px 0;
+    background: linear-gradient(90deg, transparent 0%, #B47B1B 50%, transparent 100%);
     transform: scaleX(0);
     transform-origin: center;
-    opacity: 0.9;
+    opacity: 0.92;
+  }
+  .stage.theme-dark .divider,
+  .stage.has-bg-photo .divider {
+    background: linear-gradient(90deg, transparent 0%, #EAB649 50%, transparent 100%);
   }
 
   .divider.is-empty,
   .headline.is-empty {
     display: none;
   }
-
-  .subtext {
-    max-width: 1180px;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
-    font-size: 31px;
-    font-weight: 400;
-    line-height: 1.56;
-    color: rgba(241, 245, 249, 0.93);
-    text-shadow: 0 3px 22px rgba(0, 0, 0, 0.82);
-    opacity: 0;
-  }
-  .subtext.is-empty {
-    display: none;
-  }
-
-  .keywords-row {
-    margin-top: 46px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-    max-width: 1320px;
-  }
-  .keywords-row.is-empty {
-    display: none;
-  }
-
-  .kw-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    padding: 11px 24px;
-    border-radius: 999px;
-    border: 1px solid rgba(234, 182, 73, 0.45);
-    background: rgba(9, 14, 24, 0.64);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
-    font-size: 20px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    color: #FDE9B2;
-    opacity: 0;
-    transform: translate3d(0, 16px, 0);
-  }
-  .kw-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #F2BE4E;
-    box-shadow: 0 0 10px rgba(242, 190, 78, 0.85);
-  }
-  #actorsCanvas {
-    position: absolute;
-    inset: 0;
-    width: 1920px;
-    height: 1080px;
-    display: block;
-    z-index: 5;
-    pointer-events: none;
-  }
 </style>
 <script src="cinema_actors.js"></script>
 </head>
 <body>
-  <div id="stage" class="stage">
+  <div id="stage" class="stage theme-light palette-golden_dawn">
     <div id="bgPhotoRig" class="bg-photo-rig">
       <img id="bgPhotoImg" class="bg-photo-img" alt="" src="{{SCENE_IMAGE}}" />
     </div>
     <canvas id="sceneCanvas" width="1920" height="1080"></canvas>
     <canvas id="actorsCanvas" width="1920" height="1080"></canvas>
     <div class="readability-scrim"></div>
-
-    <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
-      <filter id="cinGrain">
-        <feTurbulence type="fractalNoise" baseFrequency="0.68" numOctaves="3" stitchTiles="stitch" />
-        <feColorMatrix type="saturate" values="0" />
-      </filter>
-      <rect width="1920" height="1080" filter="url(#cinGrain)" />
-    </svg>
+    <canvas id="grainCanvas" width="1920" height="1080"></canvas>
 
     <main id="contentLayer" class="content-layer">
       <div id="eraRow" class="era-row">
@@ -259,27 +248,38 @@
 
 <script>
 (function () {
-  const VALID_THEMES = new Set([
-    "eden_paradise",
-    "sacred_temple",
-    "cosmos_stars",
-    "ancient_desert",
-    "evolution_tree"
+  const VALID_PALETTES = new Set([
+    "golden_dawn",
+    "daylight_steppe",
+    "ivory_parchment",
+    "twilight_silver"
+  ]);
+
+  const LIVING_ACTOR_TYPES = new Set([
+    "vultures", "soaring_vultures", "raptors", "akbaba", "akbabalar",
+    "bird_flock", "birds",
+    "deer", "running_deer", "gazelle", "ceylan", "geyik",
+    "running_animals", "animals", "herd",
+    "walking_caravan", "caravan", "humans", "explorers",
+    "wheat", "falling_wheat", "golden_wheat", "grain", "bugday", "buğday",
+    "sailing_ship", "ship", "vessel"
   ]);
 
   const DEFAULT_DATA = {
-    theme: "eden_paradise",
+    palette: "golden_dawn",
     eraLabel: "M.Ö. 9600 · YUKARI MEZOPOTAMYA",
     headline: "İnsanlığın İlk Kutsal Eşiği"
   };
 
   const SCENE_IMAGE_TOKEN = "{{" + "SCENE_IMAGE" + "}}";
-  let activeTheme = "sacred_temple";
+  let activePalette = "golden_dawn";
+  let activeThemeMode = "light"; // 'light' | 'dark'
   let hasBgPhoto = false;
   let headlineWords = [];
   let activeActors = [];
+  let grainBuilt = false;
 
-  // Deterministic PRNG for reproducible frame-exact particles/stars/trees
+  // Deterministic PRNG (ZERO Math.random anywhere!)
   function createRng(seed) {
     let s = seed >>> 0;
     return function () {
@@ -288,11 +288,61 @@
     };
   }
 
-  // Pre-seeded deterministic particle & star arrays
+  // Build deterministic 35mm fine film grain + organic paper micro-specks onto #grainCanvas
+  function buildDeterministicFilmGrain() {
+    if (grainBuilt) return;
+    const canvas = document.getElementById("grainCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const tileSize = 256;
+    const tile = document.createElement("canvas");
+    tile.width = tileSize;
+    tile.height = tileSize;
+    const tCtx = tile.getContext("2d");
+    const imgData = tCtx.createImageData(tileSize, tileSize);
+    const buf = imgData.data;
+    const rng = createRng(3829173);
+
+    for (let i = 0; i < buf.length; i += 4) {
+      // Soft Gaussian-like film grain distribution (sum of 2 uniform samples)
+      const n = (rng() + rng()) * 0.5;
+      const v = Math.round(70 + n * 165);
+      buf[i] = v;
+      buf[i + 1] = Math.round(v * 0.985);
+      buf[i + 2] = Math.round(v * 0.955);
+      buf[i + 3] = 255;
+    }
+    tCtx.putImageData(imgData, 0, 0);
+
+    // Subtle organic paper fibers inside tile
+    tCtx.strokeStyle = "rgba(110, 88, 58, 0.16)";
+    tCtx.lineWidth = 0.7;
+    for (let f = 0; f < 22; f++) {
+      const fx = rng() * tileSize;
+      const fy = rng() * tileSize;
+      const len = 8 + rng() * 22;
+      const ang = (rng() - 0.5) * 0.4;
+      tCtx.beginPath();
+      tCtx.moveTo(fx, fy);
+      tCtx.lineTo(fx + Math.cos(ang) * len, fy + Math.sin(ang) * len);
+      tCtx.stroke();
+    }
+
+    const pat = ctx.createPattern(tile, "repeat");
+    if (pat) {
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, 1920, 1080);
+    }
+    grainBuilt = true;
+  }
+
+  // Pre-seeded deterministic stars, clouds, dust motes
   const STARS = [];
   (function () {
     const r = createRng(404199);
-    for (let i = 0; i < 230; i++) {
+    for (let i = 0; i < 240; i++) {
       STARS.push({
         angle: r() * Math.PI * 2,
         dist: 40 + Math.pow(r(), 0.72) * 1180,
@@ -318,353 +368,330 @@
   const MOTES = [];
   (function () {
     const r = createRng(771231);
-    for (let i = 0; i < 85; i++) {
+    for (let i = 0; i < 72; i++) {
       MOTES.push({
         x0: r() * 1920,
         y0: r() * 1080,
-        r: 1.2 + r() * 3.2,
-        vx: (r() - 0.5) * 20,
-        vy: -(10 + r() * 28),
+        r: 1.2 + r() * 3.0,
+        vx: (r() - 0.5) * 18,
+        vy: -(8 + r() * 22),
         phase: r() * Math.PI * 2,
-        amp: 12 + r() * 26,
-        alpha: 0.22 + r() * 0.55
+        amp: 12 + r() * 24,
+        alpha: 0.16 + r() * 0.36
       });
     }
   })();
 
-  const SAND_RIBBONS = [];
+  const CLOUDS = [];
   (function () {
-    const r = createRng(558812);
-    for (let i = 0; i < 18; i++) {
-      SAND_RIBBONS.push({
-        y: 520 + r() * 520,
-        len: 220 + r() * 420,
-        speed: 55 + r() * 95,
-        offset: r() * 2400,
-        amp: 8 + r() * 22,
-        alpha: 0.05 + r() * 0.11,
-        width: 1.5 + r() * 3.5
+    const r = createRng(618442);
+    for (let i = 0; i < 11; i++) {
+      CLOUDS.push({
+        x0: r() * 2240 - 160,
+        y: 110 + r() * 340,
+        rx: 170 + r() * 240,
+        ry: 24 + r() * 34,
+        speed: 6 + r() * 14,
+        alpha: 0.18 + r() * 0.24
       });
     }
-  })();
-
-  // Pre-build deterministic organic tree branches for evolution_tree theme
-  const TREE_BRANCHES = [];
-  (function buildTree() {
-    const r = createRng(993317);
-    function addBranch(x0, y0, angle, length, thickness, depth, maxDepth, startFrac) {
-      const endX = x0 + Math.cos(angle) * length;
-      const endY = y0 + Math.sin(angle) * length;
-      const ctrlAngle = angle + (r() - 0.5) * 0.28;
-      const cx = x0 + Math.cos(ctrlAngle) * (length * 0.52);
-      const cy = y0 + Math.sin(ctrlAngle) * (length * 0.52);
-      const spanFrac = 0.14 + (depth / maxDepth) * 0.06;
-      TREE_BRANCHES.push({
-        x0, y0, cx, cy, x1: endX, y1: endY,
-        thickness,
-        depth,
-        startFrac,
-        endFrac: Math.min(0.84, startFrac + spanFrac),
-        isLeaf: depth === maxDepth
-      });
-      if (depth >= maxDepth) return;
-
-      const children = depth <= 1 ? 2 : (r() > 0.25 ? 2 : 3);
-      for (let i = 0; i < children; i++) {
-        const spread = children === 2
-          ? (i === 0 ? -1 : 1) * (0.28 + r() * 0.24)
-          : (i - 1) * (0.36 + r() * 0.18);
-        const childLen = length * (0.68 + r() * 0.14);
-        addBranch(
-          endX,
-          endY,
-          angle + spread,
-          childLen,
-          Math.max(1.2, thickness * 0.65),
-          depth + 1,
-          maxDepth,
-          Math.min(0.72, startFrac + spanFrac * 0.72)
-        );
-      }
-    }
-    // Upward canopy trunk
-    addBranch(960, 1020, -Math.PI / 2, 230, 16, 0, 5, 0.02);
-    // Subtle spreading roots
-    addBranch(960, 1020, Math.PI * 0.28, 120, 9, 2, 4, 0.02);
-    addBranch(960, 1020, Math.PI * 0.72, 120, 9, 2, 4, 0.02);
   })();
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
-  function easeOutBack(x) {
-    const t = clamp01(x);
-    const c1 = 1.3;
-    const c3 = c1 + 1;
-    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-  }
   function easeInOutCubic(x) {
     const t = clamp01(x);
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   }
 
-  function drawGlowingMotes(ctx, t, colorRgb, count, yMin, yMax) {
+  function drawSunlitMotes(ctx, t, colorRgb, count, yMin, yMax) {
     const limit = Math.min(count, MOTES.length);
     for (let i = 0; i < limit; i++) {
       const m = MOTES[i];
       const spanY = Math.max(120, yMax - yMin);
       const x = ((m.x0 + m.vx * t + Math.sin(t * 0.7 + m.phase) * m.amp) % 1920 + 1920) % 1920;
       const y = yMin + (((m.y0 + m.vy * t) % spanY) + spanY) % spanY;
-      const pulse = 0.5 + 0.5 * Math.sin(t * 1.6 + m.phase);
+      const pulse = 0.5 + 0.5 * Math.sin(t * 1.5 + m.phase);
       const a = m.alpha * pulse;
-      const g = ctx.createRadialGradient(x, y, 0, x, y, m.r * 4.2);
+      const g = ctx.createRadialGradient(x, y, 0, x, y, m.r * 3.8);
       g.addColorStop(0, `rgba(${colorRgb}, ${a.toFixed(3)})`);
       g.addColorStop(1, `rgba(${colorRgb}, 0)`);
       ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.arc(x, y, m.r * 4.2, 0, Math.PI * 2);
+      ctx.arc(x, y, m.r * 3.8, 0, Math.PI * 2);
       ctx.fill();
     }
   }
 
-  function drawCypressSilhouette(ctx, cx, baseY, h, w) {
-    ctx.beginPath();
-    ctx.moveTo(cx, baseY - h);
-    ctx.bezierCurveTo(cx + w * 0.55, baseY - h * 0.72, cx + w * 0.75, baseY - h * 0.25, cx + w * 0.35, baseY);
-    ctx.lineTo(cx - w * 0.35, baseY);
-    ctx.bezierCurveTo(cx - w * 0.75, baseY - h * 0.25, cx - w * 0.55, baseY - h * 0.72, cx, baseY - h);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  // THEME 1: eden_paradise — Golden dawn, shimmering river, layered parallax ridges, cypresses & Tree of Life
-  function renderEdenParadise(ctx, t, p) {
-    // Dawn sky gradient
-    const sky = ctx.createLinearGradient(0, 0, 0, 740);
-    sky.addColorStop(0, "#0A1428");
-    sky.addColorStop(0.36, "#1E2A45");
-    sky.addColorStop(0.68, "#7B4B36");
-    sky.addColorStop(0.88, "#D4883A");
-    sky.addColorStop(1, "#F6CA70");
+  // PALETTE 1: golden_dawn — Warm Dawn Sky (#6E859E -> #E6B980 -> #F7E3BE) + Sunlit Layered Horizons
+  function renderGoldenDawn(ctx, t, p) {
+    const sky = ctx.createLinearGradient(0, 0, 0, 820);
+    sky.addColorStop(0, "#6E859E");
+    sky.addColorStop(0.46, "#E6B980");
+    sky.addColorStop(0.86, "#F7E3BE");
+    sky.addColorStop(1, "#FBF0D9");
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, 1920, 1080);
 
-    // Rising golden dawn sun glow
-    const sunX = 960 + (p - 0.5) * 40;
-    const sunY = 670 - p * 56;
-    const sunGlow = ctx.createRadialGradient(sunX, sunY, 18, sunX, sunY, 640);
-    sunGlow.addColorStop(0, "rgba(255, 246, 212, 0.92)");
-    sunGlow.addColorStop(0.18, "rgba(251, 203, 98, 0.58)");
-    sunGlow.addColorStop(0.50, "rgba(217, 134, 52, 0.20)");
-    sunGlow.addColorStop(1, "rgba(217, 134, 52, 0)");
+    // Rising morning sun halo
+    const sunX = 1040 + (p - 0.5) * 44;
+    const sunY = 670 - p * 46;
+    const sunGlow = ctx.createRadialGradient(sunX, sunY, 18, sunX, sunY, 680);
+    sunGlow.addColorStop(0, "rgba(255, 252, 238, 0.95)");
+    sunGlow.addColorStop(0.22, "rgba(252, 224, 158, 0.62)");
+    sunGlow.addColorStop(0.55, "rgba(235, 184, 114, 0.20)");
+    sunGlow.addColorStop(1, "rgba(235, 184, 114, 0)");
     ctx.fillStyle = sunGlow;
     ctx.fillRect(0, 0, 1920, 1080);
 
-    // Soft sunrise clouds
-    ctx.fillStyle = "rgba(255, 224, 166, 0.08)";
-    for (let i = 0; i < 6; i++) {
-      const cx = ((260 + i * 330 + t * (6 + i * 1.4)) % 2240) - 160;
-      const cy = 190 + (i % 3) * 85;
+    // Soft sunlit morning clouds
+    for (let i = 0; i < CLOUDS.length; i++) {
+      const c = CLOUDS[i];
+      const cx = ((c.x0 + t * c.speed) % 2320 + 2320) % 2320 - 200;
+      const cg = ctx.createRadialGradient(cx, c.y, 10, cx, c.y, c.rx);
+      cg.addColorStop(0, `rgba(255, 246, 228, ${(c.alpha * 0.72).toFixed(3)})`);
+      cg.addColorStop(1, "rgba(255, 240, 212, 0)");
+      ctx.save();
+      ctx.translate(cx, c.y);
+      ctx.scale(1, c.ry / c.rx);
+      ctx.fillStyle = cg;
       ctx.beginPath();
-      ctx.ellipse(cx, cy, 240 + (i % 2) * 90, 28 + (i % 3) * 10, 0, 0, Math.PI * 2);
+      ctx.arc(0, 0, c.rx, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
     }
 
-    // Far parallax mountains
+    // Distant sunlit mist mountains (warm dusty lavender-sandstone — bright & atmospheric)
     const farShift = -p * 26;
-    ctx.fillStyle = "#2A2436";
+    ctx.fillStyle = "#C9AF90";
     ctx.beginPath();
-    ctx.moveTo(-80, 740);
-    ctx.lineTo(-80, 590);
-    ctx.quadraticCurveTo(280 + farShift, 440, 620 + farShift, 560);
-    ctx.quadraticCurveTo(960 + farShift, 415, 1340 + farShift, 550);
-    ctx.quadraticCurveTo(1680 + farShift, 445, 2020, 585);
-    ctx.lineTo(2020, 740);
+    ctx.moveTo(-80, 1080);
+    ctx.lineTo(-80, 690);
+    ctx.quadraticCurveTo(320 + farShift, 565, 680 + farShift, 655);
+    ctx.quadraticCurveTo(1040 + farShift, 545, 1420 + farShift, 645);
+    ctx.quadraticCurveTo(1720 + farShift, 575, 2020, 675);
+    ctx.lineTo(2020, 1080);
     ctx.closePath();
     ctx.fill();
 
-    // Mid fertile hills
-    const midShift = -p * 52;
-    ctx.fillStyle = "#17202A";
+    // Mid warm golden-ochre hills
+    const midShift = -p * 54;
+    const midGrad = ctx.createLinearGradient(0, 650, 0, 1080);
+    midGrad.addColorStop(0, "#C79F6D");
+    midGrad.addColorStop(1, "#A87E4E");
+    ctx.fillStyle = midGrad;
     ctx.beginPath();
-    ctx.moveTo(-80, 790);
-    ctx.lineTo(-80, 645);
-    ctx.bezierCurveTo(320 + midShift, 560, 560 + midShift, 675, 860 + midShift, 675);
-    ctx.bezierCurveTo(1140 + midShift, 675, 1460 + midShift, 555, 2020, 640);
-    ctx.lineTo(2020, 790);
+    ctx.moveTo(-80, 1080);
+    ctx.lineTo(-80, 765);
+    ctx.bezierCurveTo(340 + midShift, 690, 660 + midShift, 790, 1040 + midShift, 745);
+    ctx.bezierCurveTo(1380 + midShift, 705, 1680 + midShift, 780, 2020, 735);
+    ctx.lineTo(2020, 1080);
     ctx.closePath();
     ctx.fill();
 
-    // Shimmering river valley water plane
-    const water = ctx.createLinearGradient(0, 670, 0, 1080);
-    water.addColorStop(0, "#C9853B");
-    water.addColorStop(0.28, "#3B343D");
-    water.addColorStop(0.68, "#101B29");
-    water.addColorStop(1, "#060B14");
-    ctx.fillStyle = water;
-    ctx.fillRect(0, 670, 1920, 410);
-
-    // Golden water reflection shimmer streaks
-    for (let i = 0; i < 34; i++) {
-      const fy = 682 + i * 11.2;
-      const spread = 52 + i * 11;
-      const wave = Math.sin(t * 2.4 + i * 0.75) * 18;
-      const alpha = Math.max(0.03, 0.36 - i * 0.0095);
-      ctx.fillStyle = `rgba(255, 224, 140, ${alpha.toFixed(3)})`;
-      ctx.fillRect(sunX - spread / 2 + wave, fy, spread, 3.2);
-    }
-
-    // Foreground framing valley banks + cypress silhouettes + stylized Tree of Life
+    // Foreground sunlit earth terrace (medium warm ochre-sand so #221810 actors stand out sharply!)
     const fgShift = -p * 86;
-    ctx.fillStyle = "#080D14";
-    // Left bank
+    const fgGrad = ctx.createLinearGradient(0, 820, 0, 1080);
+    fgGrad.addColorStop(0, "#B78E5D");
+    fgGrad.addColorStop(1, "#8D683F");
+    ctx.fillStyle = fgGrad;
     ctx.beginPath();
     ctx.moveTo(-100, 1080);
-    ctx.lineTo(-100, 740);
-    ctx.bezierCurveTo(220 + fgShift, 710, 460 + fgShift, 770, 730 + fgShift, 940);
-    ctx.lineTo(840 + fgShift, 1080);
-    ctx.closePath();
-    ctx.fill();
-    // Right bank
-    ctx.beginPath();
-    ctx.moveTo(2020, 1080);
-    ctx.lineTo(2020, 725);
-    ctx.bezierCurveTo(1710 + fgShift, 700, 1440 + fgShift, 775, 1180 + fgShift, 935);
-    ctx.lineTo(1060 + fgShift, 1080);
+    ctx.lineTo(-100, 865);
+    ctx.bezierCurveTo(320 + fgShift, 825, 680 + fgShift, 892, 1140 + fgShift, 855);
+    ctx.bezierCurveTo(1520 + fgShift, 826, 1780 + fgShift, 872, 2020, 850);
+    ctx.lineTo(2020, 1080);
     ctx.closePath();
     ctx.fill();
 
-    // Cypress groves along banks
-    drawCypressSilhouette(ctx, 180 + fgShift, 770, 170, 34);
-    drawCypressSilhouette(ctx, 250 + fgShift, 790, 130, 26);
-    drawCypressSilhouette(ctx, 340 + fgShift, 820, 110, 24);
-    drawCypressSilhouette(ctx, 1660 + fgShift, 765, 180, 36);
-    drawCypressSilhouette(ctx, 1745 + fgShift, 780, 140, 28);
-    drawCypressSilhouette(ctx, 1560 + fgShift, 800, 115, 24);
-
-    // Stylized Tree of Life crown silhouette on left ridge
-    const tx = 445 + fgShift;
-    const ty = 785;
-    ctx.fillRect(tx - 8, ty - 70, 16, 85);
-    ctx.beginPath();
-    ctx.arc(tx, ty - 95, 58, 0, Math.PI * 2);
-    ctx.arc(tx - 44, ty - 75, 38, 0, Math.PI * 2);
-    ctx.arc(tx + 44, ty - 75, 38, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Ascending golden pollen/light motes
-    drawGlowingMotes(ctx, t, "255, 224, 142", 68, 80, 1020);
-  }
-
-  // THEME 2: sacred_temple — Monumental stone T-pillars, arches, volumetric god rays, floating dust
-  function renderSacredTemple(ctx, t, p) {
-    // Deep temple stone atmospheric backdrop
-    const bg = ctx.createRadialGradient(960, 220, 40, 960, 480, 1180);
-    bg.addColorStop(0, "#2A2118");
-    bg.addColorStop(0.42, "#141216");
-    bg.addColorStop(1, "#06070B");
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, 1920, 1080);
-
-    // Volumetric diagonal golden god rays descending from upper temple opening
+    // Subtle diagonal warm morning sunbeams
     ctx.save();
-    for (let i = 0; i < 6; i++) {
-      const sway = Math.sin(t * 0.45 + i * 1.1) * 32;
-      const topX = 540 + i * 170 + sway * 0.5;
-      const botX = 280 + i * 270 + sway;
-      const rayW = 110 + (i % 2) * 55;
-      const grad = ctx.createLinearGradient(topX, 0, botX, 1080);
-      const peakA = 0.085 + 0.03 * Math.sin(t * 0.9 + i);
-      grad.addColorStop(0, `rgba(248, 206, 112, ${(peakA * 1.35).toFixed(3)})`);
-      grad.addColorStop(0.58, `rgba(232, 174, 68, ${peakA.toFixed(3)})`);
-      grad.addColorStop(1, "rgba(217, 155, 38, 0)");
-      ctx.fillStyle = grad;
+    for (let i = 0; i < 4; i++) {
+      const sway = Math.sin(t * 0.4 + i * 1.2) * 28;
+      const topX = 680 + i * 240 + sway * 0.4;
+      const botX = 380 + i * 310 + sway;
+      const g = ctx.createLinearGradient(topX, 0, botX, 900);
+      g.addColorStop(0, "rgba(255, 250, 232, 0.22)");
+      g.addColorStop(0.6, "rgba(252, 228, 174, 0.10)");
+      g.addColorStop(1, "rgba(252, 228, 174, 0)");
+      ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.moveTo(topX - rayW * 0.35, 0);
-      ctx.lineTo(topX + rayW * 0.35, 0);
-      ctx.lineTo(botX + rayW, 1080);
-      ctx.lineTo(botX - rayW, 1080);
+      ctx.moveTo(topX - 50, 0);
+      ctx.lineTo(topX + 50, 0);
+      ctx.lineTo(botX + 135, 920);
+      ctx.lineTo(botX - 135, 920);
       ctx.closePath();
       ctx.fill();
     }
     ctx.restore();
 
-    // Back row of distant megalithic arches / columns
-    const backShift = (p - 0.5) * -30;
-    ctx.fillStyle = "rgba(15, 13, 16, 0.85)";
-    for (let i = 0; i < 5; i++) {
-      const x = 180 + i * 390 + backShift;
-      ctx.fillRect(x, 260, 68, 720);
-      ctx.fillRect(x - 24, 232, 116, 38);
-    }
-
-    // Subtle stone floor reflection
-    const floorGrad = ctx.createLinearGradient(0, 820, 0, 1080);
-    floorGrad.addColorStop(0, "rgba(18, 15, 13, 0.92)");
-    floorGrad.addColorStop(1, "#050608");
-    ctx.fillStyle = floorGrad;
-    ctx.fillRect(0, 820, 1920, 260);
-
-    // Foreground monumental T-shaped stone pillars (Göbeklitepe / ancient sanctuary homage)
-    const fgShift = (p - 0.5) * -76;
-    const pillars = [
-      { x: 115, w: 120, headW: 230, topY: 165 },
-      { x: 1675, w: 120, headW: 230, topY: 165 },
-      { x: 430, w: 78, headW: 152, topY: 310 },
-      { x: 1410, w: 78, headW: 152, topY: 310 }
-    ];
-    pillars.forEach((pl, idx) => {
-      const px = pl.x + fgShift * (idx < 2 ? 1.0 : 0.65);
-      // Warm rim highlight on inner edge facing the god-rays
-      const rimSide = idx % 2 === 0 ? 1 : -1;
-      ctx.fillStyle = "#0A090C";
-      ctx.fillRect(px - pl.w / 2, pl.topY + 62, pl.w, 1080 - pl.topY);
-      ctx.fillRect(px - pl.headW / 2, pl.topY, pl.headW, 74);
-
-      // Subtle golden rim light edge
-      ctx.fillStyle = "rgba(242, 192, 88, 0.20)";
-      const edgeX = rimSide > 0 ? px + pl.w / 2 - 3 : px - pl.w / 2;
-      ctx.fillRect(edgeX, pl.topY + 62, 3, 1080 - pl.topY);
-      const headEdgeX = rimSide > 0 ? px + pl.headW / 2 - 3 : px - pl.headW / 2;
-      ctx.fillRect(headEdgeX, pl.topY, 3, 74);
-    });
-
-    // Warm sanctuary hearth glow at bottom center
-    const ember = ctx.createRadialGradient(960, 1050, 10, 960, 1050, 460);
-    ember.addColorStop(0, "rgba(235, 148, 52, 0.24)");
-    ember.addColorStop(1, "rgba(235, 148, 52, 0)");
-    ctx.fillStyle = ember;
-    ctx.fillRect(460, 620, 1000, 460);
-
-    // Dust motes illuminated in temple shafts
-    drawGlowingMotes(ctx, t, "250, 212, 128", 74, 40, 1040);
+    drawSunlitMotes(ctx, t, "255, 248, 220", 48, 120, 960);
   }
 
-  // THEME 3: cosmos_stars — Deep celestial sky, slowly rotating starfield, golden constellation lines
-  function renderCosmosStars(ctx, t, p) {
-    const bg = ctx.createLinearGradient(0, 0, 0, 1080);
-    bg.addColorStop(0, "#03060F");
-    bg.addColorStop(0.58, "#081226");
-    bg.addColorStop(0.88, "#13223B");
-    bg.addColorStop(1, "#222A3A");
+  // PALETTE 2: daylight_steppe — Crisp Sky Blue (#7FA6C9 -> #DCE4E8 -> #E8D5B0) + Open Steppe Horizon
+  function renderDaylightSteppe(ctx, t, p) {
+    const sky = ctx.createLinearGradient(0, 0, 0, 800);
+    sky.addColorStop(0, "#7FA6C9");
+    sky.addColorStop(0.54, "#DCE4E8");
+    sky.addColorStop(0.90, "#E8D5B0");
+    sky.addColorStop(1, "#F2E3C6");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Soft bright daylight sun glow
+    const sunX = 1360 - p * 42;
+    const sunY = 260 + p * 18;
+    const sunGlow = ctx.createRadialGradient(sunX, sunY, 16, sunX, sunY, 540);
+    sunGlow.addColorStop(0, "rgba(255, 253, 244, 0.90)");
+    sunGlow.addColorStop(0.30, "rgba(255, 244, 214, 0.36)");
+    sunGlow.addColorStop(1, "rgba(255, 244, 214, 0)");
+    ctx.fillStyle = sunGlow;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Airy drifting daylight clouds
+    for (let i = 0; i < CLOUDS.length; i++) {
+      const c = CLOUDS[i];
+      const cx = ((c.x0 + t * c.speed * 1.15) % 2320 + 2320) % 2320 - 200;
+      const cg = ctx.createRadialGradient(cx, c.y, 12, cx, c.y, c.rx);
+      cg.addColorStop(0, `rgba(255, 255, 255, ${(c.alpha * 0.88).toFixed(3)})`);
+      cg.addColorStop(0.65, `rgba(244, 248, 252, ${(c.alpha * 0.36).toFixed(3)})`);
+      cg.addColorStop(1, "rgba(244, 248, 252, 0)");
+      ctx.save();
+      ctx.translate(cx, c.y);
+      ctx.scale(1, c.ry / c.rx);
+      ctx.fillStyle = cg;
+      ctx.beginPath();
+      ctx.arc(0, 0, c.rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Far sunlit mountain plateau
+    const farShift = -p * 24;
+    ctx.fillStyle = "#C3C7C0";
+    ctx.beginPath();
+    ctx.moveTo(-80, 1080);
+    ctx.lineTo(-80, 710);
+    ctx.quadraticCurveTo(380 + farShift, 615, 780 + farShift, 690);
+    ctx.quadraticCurveTo(1220 + farShift, 600, 1640 + farShift, 685);
+    ctx.lineTo(2020, 670);
+    ctx.lineTo(2020, 1080);
+    ctx.closePath();
+    ctx.fill();
+
+    // Mid rolling golden steppe plain
+    const midShift = -p * 52;
+    const steppeMid = ctx.createLinearGradient(0, 700, 0, 1080);
+    steppeMid.addColorStop(0, "#DECBA4");
+    steppeMid.addColorStop(1, "#C2AB7E");
+    ctx.fillStyle = steppeMid;
+    ctx.beginPath();
+    ctx.moveTo(-80, 1080);
+    ctx.lineTo(-80, 765);
+    ctx.bezierCurveTo(360 + midShift, 725, 760 + midShift, 785, 1180 + midShift, 750);
+    ctx.bezierCurveTo(1540 + midShift, 722, 1780 + midShift, 770, 2020, 755);
+    ctx.lineTo(2020, 1080);
+    ctx.closePath();
+    ctx.fill();
+
+    // Foreground sunlit steppe meadow ridge (bright warm sand-gold for sharp dark silhouettes!)
+    const fgShift = -p * 84;
+    const steppeFg = ctx.createLinearGradient(0, 830, 0, 1080);
+    steppeFg.addColorStop(0, "#CCB483");
+    steppeFg.addColorStop(1, "#A98F5F");
+    ctx.fillStyle = steppeFg;
+    ctx.beginPath();
+    ctx.moveTo(-100, 1080);
+    ctx.lineTo(-100, 862);
+    ctx.bezierCurveTo(340 + fgShift, 835, 760 + fgShift, 882, 1220 + fgShift, 852);
+    ctx.bezierCurveTo(1600 + fgShift, 830, 1820 + fgShift, 868, 2020, 848);
+    ctx.lineTo(2020, 1080);
+    ctx.closePath();
+    ctx.fill();
+
+    // Delicate wind-swept sunlit steppe horizon haze band
+    const haze = ctx.createLinearGradient(0, 690, 0, 860);
+    haze.addColorStop(0, "rgba(255, 249, 234, 0)");
+    haze.addColorStop(0.5, "rgba(255, 249, 234, 0.24)");
+    haze.addColorStop(1, "rgba(255, 249, 234, 0)");
+    ctx.fillStyle = haze;
+    ctx.fillRect(0, 690, 1920, 170);
+
+    drawSunlitMotes(ctx, t, "255, 250, 232", 42, 140, 960);
+  }
+
+  // PALETTE 3: ivory_parchment — Warm Archival Ivory (#EFE6D4 -> #DFCEB2) + Classical Stone & Gold Geometry
+  function renderIvoryParchment(ctx, t, p) {
+    const bg = ctx.createLinearGradient(0, 0, 1920, 1080);
+    bg.addColorStop(0, "#F3EBDC");
+    bg.addColorStop(0.52, "#EFE6D4");
+    bg.addColorStop(1, "#DFCEB2");
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, 1920, 1080);
 
-    // Subtle cosmic nebula clouds
+    // Warm sunlit center illumination pool
+    const pool = ctx.createRadialGradient(960 + (p - 0.5) * 60, 460, 40, 960, 480, 920);
+    pool.addColorStop(0, "rgba(255, 252, 244, 0.72)");
+    pool.addColorStop(0.65, "rgba(239, 230, 212, 0.14)");
+    pool.addColorStop(1, "rgba(186, 158, 114, 0.18)");
+    ctx.fillStyle = pool;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Subtle editorial architectural framing & archival concentric astrolabe geometry
+    const cx = 960;
+    const cy = 510;
+    ctx.save();
+    ctx.strokeStyle = "rgba(148, 104, 34, 0.14)";
+    ctx.lineWidth = 1.2;
+    [250, 390, 540, 710].forEach((rad, idx) => {
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad + p * (idx % 2 === 0 ? 12 : -10), 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    // Subtle classical stone pilasters at left and right edges (soft sandstone depth)
+    const pShift = (p - 0.5) * -32;
+    ctx.fillStyle = "rgba(154, 126, 88, 0.14)";
+    ctx.fillRect(110 + pShift, 120, 56, 840);
+    ctx.fillRect(92 + pShift, 104, 92, 24);
+    ctx.fillRect(1754 + pShift, 120, 56, 840);
+    ctx.fillRect(1736 + pShift, 104, 92, 24);
+
+    // Fine gold manuscript double border
+    ctx.strokeStyle = "rgba(164, 116, 36, 0.28)";
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(48, 44, 1824, 992);
+    ctx.strokeStyle = "rgba(164, 116, 36, 0.14)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(58, 54, 1804, 972);
+    ctx.restore();
+
+    drawSunlitMotes(ctx, t, "182, 134, 48", 34, 80, 960);
+  }
+
+  // PALETTE 4: twilight_silver — Clean Deep Sapphire-Navy (#162640 -> #2E4A70) + Silver-Gold Constellations
+  function renderTwilightSilver(ctx, t, p) {
+    const bg = ctx.createLinearGradient(0, 0, 0, 1080);
+    bg.addColorStop(0, "#162640");
+    bg.addColorStop(0.55, "#21385A");
+    bg.addColorStop(1, "#2E4A70");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 1920, 1080);
+
+    // Luminous silver-sapphire atmospheric nebula
     const neb1 = ctx.createRadialGradient(540 + p * 60, 340, 30, 540 + p * 60, 340, 580);
-    neb1.addColorStop(0, "rgba(74, 118, 198, 0.16)");
-    neb1.addColorStop(0.55, "rgba(130, 92, 178, 0.07)");
+    neb1.addColorStop(0, "rgba(128, 174, 232, 0.18)");
     neb1.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = neb1;
     ctx.fillRect(0, 0, 1920, 1080);
 
     const neb2 = ctx.createRadialGradient(1420 - p * 50, 420, 30, 1420 - p * 50, 420, 520);
-    neb2.addColorStop(0, "rgba(217, 155, 38, 0.12)");
-    neb2.addColorStop(0.6, "rgba(56, 132, 184, 0.06)");
+    neb2.addColorStop(0, "rgba(242, 204, 124, 0.14)");
     neb2.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = neb2;
     ctx.fillRect(0, 0, 1920, 1080);
 
-    // Slowly rotating starfield centered near celestial pole
+    // Slowly rotating crisp silver & warm-gold starfield
     const poleX = 960;
     const poleY = 560;
     const rot = t * 0.014;
@@ -675,18 +702,18 @@
       const y = poleY + Math.sin(ang) * st.dist * 0.72;
       if (x < -10 || x > 1930 || y < -10 || y > 1020) continue;
       const tw = 0.45 + 0.55 * Math.sin(t * st.speed + st.phase);
-      const col = st.warmth > 0.65 ? "255, 234, 185" : st.warmth > 0.3 ? "226, 240, 255" : "180, 212, 255";
-      ctx.fillStyle = `rgba(${col}, ${(0.28 + 0.68 * tw).toFixed(3)})`;
+      const col = st.warmth > 0.65 ? "255, 236, 186" : st.warmth > 0.3 ? "236, 244, 255" : "196, 220, 252";
+      ctx.fillStyle = `rgba(${col}, ${(0.34 + 0.64 * tw).toFixed(3)})`;
       ctx.beginPath();
       ctx.arc(x, y, st.size, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Progressive golden constellation lines drawing across sky
+    // Progressive golden-ivory constellation lines
     const driftX = (p - 0.5) * 28;
     const drawProg = easeInOutCubic(clamp01((p - 0.06) / 0.68));
     const totalEdges = CONSTELLATION_EDGES.length;
-    ctx.lineWidth = 1.4;
+    ctx.lineWidth = 1.5;
     CONSTELLATION_EDGES.forEach(([aIdx, bIdx], idx) => {
       const segP = clamp01(drawProg * totalEdges - idx);
       if (segP <= 0) return;
@@ -696,7 +723,7 @@
       const bx = b.x + driftX;
       const curX = ax + (bx - ax) * segP;
       const curY = a.y + (b.y - a.y) * segP;
-      ctx.strokeStyle = "rgba(240, 192, 86, 0.34)";
+      ctx.strokeStyle = "rgba(246, 214, 134, 0.42)";
       ctx.beginPath();
       ctx.moveTo(ax, a.y);
       ctx.lineTo(curX, curY);
@@ -707,222 +734,53 @@
       const nodeP = easeOutCubic(clamp01((p - 0.04 - idx * 0.035) / 0.14));
       if (nodeP <= 0) return;
       const nx = n.x + driftX;
-      const glow = ctx.createRadialGradient(nx, n.y, 0, nx, n.y, 14);
-      glow.addColorStop(0, `rgba(255, 240, 192, ${(0.85 * nodeP).toFixed(3)})`);
-      glow.addColorStop(1, "rgba(240, 184, 62, 0)");
+      const glow = ctx.createRadialGradient(nx, n.y, 0, nx, n.y, 15);
+      glow.addColorStop(0, `rgba(255, 244, 206, ${(0.90 * nodeP).toFixed(3)})`);
+      glow.addColorStop(1, "rgba(240, 194, 82, 0)");
       ctx.fillStyle = glow;
       ctx.beginPath();
-      ctx.arc(nx, n.y, 14, 0, Math.PI * 2);
+      ctx.arc(nx, n.y, 15, 0, Math.PI * 2);
       ctx.fill();
     });
 
-    // Horizon atmospheric rim glow + dark terrain silhouette
-    const hor = ctx.createRadialGradient(960, 1080, 60, 960, 1080, 980);
-    hor.addColorStop(0, "rgba(217, 155, 38, 0.22)");
-    hor.addColorStop(0.55, "rgba(56, 104, 168, 0.14)");
-    hor.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = hor;
-    ctx.fillRect(0, 640, 1920, 440);
-
-    ctx.fillStyle = "#04070D";
+    // Subtle deep-indigo horizon ridge silhouette (never muddy brown)
+    ctx.fillStyle = "#101E34";
     ctx.beginPath();
     ctx.moveTo(0, 1080);
-    ctx.lineTo(0, 985);
-    ctx.quadraticCurveTo(480, 935, 960, 965);
-    ctx.quadraticCurveTo(1440, 995, 1920, 945);
+    ctx.lineTo(0, 960);
+    ctx.quadraticCurveTo(480, 905, 960, 945);
+    ctx.quadraticCurveTo(1440, 980, 1920, 925);
     ctx.lineTo(1920, 1080);
     ctx.closePath();
     ctx.fill();
   }
 
-  // THEME 4: ancient_desert — Layered golden sunset dunes, solar halo, windblown sand/mist ribbons
-  function renderAncientDesert(ctx, t, p) {
-    const sky = ctx.createLinearGradient(0, 0, 0, 760);
-    sky.addColorStop(0, "#12101A");
-    sky.addColorStop(0.35, "#3E2326");
-    sky.addColorStop(0.72, "#9F4D28");
-    sky.addColorStop(1, "#E8A24A");
-    ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, 1920, 1080);
-
-    // Warm desert sun halo
-    const sunX = 1180 - p * 48;
-    const sunY = 560 + p * 28;
-    const halo = ctx.createRadialGradient(sunX, sunY, 24, sunX, sunY, 560);
-    halo.addColorStop(0, "rgba(255, 244, 206, 0.88)");
-    halo.addColorStop(0.22, "rgba(248, 186, 86, 0.45)");
-    halo.addColorStop(0.58, "rgba(204, 102, 42, 0.16)");
-    halo.addColorStop(1, "rgba(204, 102, 42, 0)");
-    ctx.fillStyle = halo;
-    ctx.fillRect(0, 0, 1920, 1080);
-
-    // 4 layered sweeping desert dunes in warm parallax
-    const dunes = [
-      { y: 635, shift: -p * 24, color: "#4D2B22", amp: 68, freq: 0.0022, ph: 0.4 },
-      { y: 725, shift: -p * 48, color: "#361D19", amp: 58, freq: 0.0028, ph: 1.9 },
-      { y: 825, shift: -p * 78, color: "#211211", amp: 48, freq: 0.0033, ph: 3.1 },
-      { y: 925, shift: -p * 112, color: "#11090A", amp: 38, freq: 0.0038, ph: 4.5 }
-    ];
-    dunes.forEach((dn) => {
-      ctx.fillStyle = dn.color;
-      ctx.beginPath();
-      ctx.moveTo(-60, 1080);
-      for (let x = -60; x <= 1980; x += 60) {
-        const y = dn.y + Math.sin((x + dn.shift) * dn.freq + dn.ph) * dn.amp;
-        ctx.lineTo(x, y);
-      }
-      ctx.lineTo(1980, 1080);
-      ctx.closePath();
-      ctx.fill();
-    });
-
-    // Windblown sand & golden mist streams
-    SAND_RIBBONS.forEach((rb) => {
-      const startX = ((rb.offset + t * rb.speed) % 2400) - 440;
-      const grad = ctx.createLinearGradient(startX, rb.y, startX + rb.len, rb.y);
-      grad.addColorStop(0, "rgba(252, 214, 146, 0)");
-      grad.addColorStop(0.5, `rgba(252, 214, 146, ${rb.alpha.toFixed(3)})`);
-      grad.addColorStop(1, "rgba(252, 214, 146, 0)");
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = rb.width;
-      ctx.beginPath();
-      ctx.moveTo(startX, rb.y);
-      ctx.quadraticCurveTo(
-        startX + rb.len * 0.5,
-        rb.y - rb.amp * Math.sin(t * 1.1 + rb.offset),
-        startX + rb.len,
-        rb.y + 4
-      );
-      ctx.stroke();
-    });
-
-    drawGlowingMotes(ctx, t, "252, 204, 120", 48, 360, 1020);
-  }
-
-  // THEME 5: evolution_tree — Organic golden light-drawn Tree of Life / Civilization
-  function renderEvolutionTree(ctx, t, p) {
-    const bg = ctx.createRadialGradient(960, 560, 60, 960, 560, 1140);
-    bg.addColorStop(0, "#122126");
-    bg.addColorStop(0.45, "#0B131E");
-    bg.addColorStop(1, "#05080F");
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, 1920, 1080);
-
-    // Subtle concentric archival rings behind the tree
-    ctx.strokeStyle = "rgba(217, 155, 38, 0.075)";
-    ctx.lineWidth = 1.2;
-    [240, 390, 540, 700].forEach((rad) => {
-      ctx.beginPath();
-      ctx.arc(960, 560, rad + p * 18, 0, Math.PI * 2);
-      ctx.stroke();
-    });
-
-    // Warm golden aura pulsing behind trunk/canopy
-    const aura = ctx.createRadialGradient(960, 580, 20, 960, 580, 540);
-    aura.addColorStop(0, "rgba(232, 178, 64, 0.18)");
-    aura.addColorStop(0.55, "rgba(45, 168, 138, 0.08)");
-    aura.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = aura;
-    ctx.fillRect(0, 0, 1920, 1080);
-
-    // Progressive quadratic Bezier branch drawing from roots -> canopy
-    const sway = Math.sin(t * 0.8) * 4;
-    ctx.lineCap = "round";
-    for (let i = 0; i < TREE_BRANCHES.length; i++) {
-      const b = TREE_BRANCHES[i];
-      const bp = easeOutCubic(clamp01((p - b.startFrac) / Math.max(0.05, b.endFrac - b.startFrac)));
-      if (bp <= 0) continue;
-
-      // Sample quadratic curve up to bp
-      const steps = 10;
-      const sx = sway * (b.depth / 5);
-      ctx.beginPath();
-      ctx.moveTo(b.x0, b.y0);
-      for (let s = 1; s <= steps; s++) {
-        const u = (s / steps) * bp;
-        const inv = 1 - u;
-        const qx = inv * inv * b.x0 + 2 * inv * u * (b.cx + sx * 0.5) + u * u * (b.x1 + sx);
-        const qy = inv * inv * b.y0 + 2 * inv * u * b.cy + u * u * b.y1;
-        ctx.lineTo(qx, qy);
-      }
-
-      // Soft outer gold glow
-      ctx.strokeStyle = `rgba(235, 182, 68, ${(0.18 + 0.14 * (1 - b.depth / 6)).toFixed(3)})`;
-      ctx.lineWidth = b.thickness + 6;
-      ctx.stroke();
-
-      // Crisp inner luminous filament
-      ctx.strokeStyle = b.depth >= 4 ? "rgba(253, 232, 162, 0.78)" : "rgba(232, 176, 62, 0.72)";
-      ctx.lineWidth = b.thickness;
-      ctx.stroke();
-
-      // Blooming golden node at terminal branches
-      if (b.isLeaf && bp > 0.7) {
-        const leafP = clamp01((bp - 0.7) / 0.3);
-        const lx = b.x1 + sx;
-        const ly = b.y1;
-        const lg = ctx.createRadialGradient(lx, ly, 0, lx, ly, 16 * leafP);
-        lg.addColorStop(0, `rgba(255, 244, 198, ${(0.82 * leafP).toFixed(3)})`);
-        lg.addColorStop(1, "rgba(235, 182, 68, 0)");
-        ctx.fillStyle = lg;
-        ctx.beginPath();
-        ctx.arc(lx, ly, 16 * leafP, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    drawGlowingMotes(ctx, t, "248, 214, 128", 58, 100, 1020);
-  }
-
-  function renderThemeCanvas(t, p) {
+  function renderPaletteCanvas(t, p) {
     const canvas = document.getElementById("sceneCanvas");
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.clearRect(0, 0, 1920, 1080);
 
-    if (activeTheme === "eden_paradise") {
-      renderEdenParadise(ctx, t, p);
-    } else if (activeTheme === "cosmos_stars") {
-      renderCosmosStars(ctx, t, p);
-    } else if (activeTheme === "ancient_desert") {
-      renderAncientDesert(ctx, t, p);
-    } else if (activeTheme === "evolution_tree") {
-      renderEvolutionTree(ctx, t, p);
+    if (activePalette === "daylight_steppe") {
+      renderDaylightSteppe(ctx, t, p);
+    } else if (activePalette === "ivory_parchment") {
+      renderIvoryParchment(ctx, t, p);
+    } else if (activePalette === "twilight_silver") {
+      renderTwilightSilver(ctx, t, p);
     } else {
-      renderSacredTemple(ctx, t, p);
+      renderGoldenDawn(ctx, t, p);
     }
   }
 
   const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
-  const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
-  const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
-
   function sanitizeCleanTitle(raw) {
     const clean = String(raw || "").replace(/\s+/g, " ").trim();
     return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
   }
 
-  function sanitizeCleanSubtitle(raw) {
-    const clean = String(raw || "").replace(/\s+/g, " ").trim();
-    if (!clean) return "";
-    if (/^(?:\.\.\.|…|[,;:\-–—])/.test(clean)) return "";
-    const firstAlpha = clean.match(/[A-Za-zÇĞİÖŞÜçğıöşü]/);
-    if (firstAlpha && firstAlpha[0] === firstAlpha[0].toLocaleLowerCase("tr-TR") && firstAlpha[0] !== firstAlpha[0].toLocaleUpperCase("tr-TR")) return "";
-    if (/(?:\.\.\.|…|[,;:\-–—(\[])$/.test(clean)) return "";
-    const hasTerminal = /[.!?]["”'’)\]]*$/.test(clean);
-    const words = clean.split(/\s+/).filter(Boolean);
-    if (words.length <= 3 && !hasTerminal) return "";
-    const lastWord = words[words.length - 1].replace(/^["“”'’(\[]+|["“”'’)\].!?,;:]+$/g, "").toLocaleLowerCase("tr-TR");
-    if (!hasTerminal && (TR_DANGLING_WORDS.has(lastWord) || TR_CONVERB_RE.test(lastWord))) return "";
-    return clean;
-  }
-
-  function buildCinematicActors(theme, data) {
-    if (Array.isArray(data.actors) && data.actors.length > 0) {
-      return data.actors.filter((a) => a && typeof a === "object" && a.type).slice(0, 3);
-    }
-    const text = [
+  function extractContextText(data) {
+    return [
       data.headline,
       data.title,
       data.eraLabel,
@@ -937,58 +795,104 @@
       .filter(Boolean)
       .join(" ")
       .toLocaleLowerCase("tr-TR");
+  }
 
+  function buildCinematicActors(data) {
+    if (Array.isArray(data.actors) && data.actors.length > 0) {
+      return data.actors.filter((a) => a && typeof a === "object" && a.type).slice(0, 3);
+    }
+    const text = extractContextText(data);
     const CLOSEUP_OR_INTERIOR_RE =
-      /(?:(?:^|[^a-zçğıöşü])(?:y[üu]z[üu]?|kafatas[ıi]|ta[sş](?:lar|ta|ı)?|kabartma|duvar|ev(?:i|de|in|ler)?|oda(?:s[ıi]|da|lar)?|i[cç](?:\s?mek[aâ]n|inde|eri)?|mezar|sarn[ıi][cç]|tekne|bulgu|alet|heyk(?:el)?|s[üu]tun|portre|yak[ıi]n\s?plan|detay|kemik|seramik|yaz[ıi]t|tablet|relief|skull|face|wall|house|room|interior|tomb|cistern|boat|artifact|tool|close[\s-]?up)(?=$|[^a-zçğıöşü]))/i;
+      /(?:(?:^|[^a-zçğıöşü])(?:y[üu]z[üu]?|kafatas[ıi]|kabartma|duvar|ev(?:i|de|in|ler)?|oda(?:s[ıi]|da|lar)?|i[cç](?:\s?mek[aâ]n|inde|eri)?|mezar|sarn[ıi][cç]|bulgu|alet|heyk(?:el)?|portre|yak[ıi]n\s?plan|detay|kemik|seramik|yaz[ıi]t|tablet|relief|skull|face|wall|house|room|interior|tomb|cistern|artifact|tool|close[\s-]?up)(?=$|[^a-zçğıöşü]))/i;
     const WIDE_CARAVAN_LANDSCAPE_RE =
       /(?:(?:^|[^a-zçğıöşü])(?:kervan|g[öo][cç](?:ü|ler|ebe)?|ç[öo]l(?:de|ü|ler)?|bozk[ıi]r|geni[sş]\s+(?:manzara|ova|vadi)|aç[ıi]k\s+(?:manzara|alan|arazi)|manzara|yolculuk|yol(?:da|lar|cu)?|caravan|migration|desert|steppe|wide\s+landscape|open\s+road)(?=$|[^a-zçğıöşü]))/i;
     const isCloseupOrInterior = CLOSEUP_OR_INTERIOR_RE.test(text);
 
     if (/(?:ceylan|geyik|avc[ıi]|yaban|hayvan|gazelle|deer)/i.test(text) && !isCloseupOrInterior) {
       return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.82 },
-        { type: "deer", count: 5, y: 0.82, scale: 0.92, speed: 0.94, direction: 1, opacity: 0.76, color: "#22170E", rimColor: "rgba(236, 188, 108, 0.42)" }
+        { type: "deer", count: 5, y: 0.85, scale: 0.96, speed: 0.94, direction: 1, opacity: 0.96 }
       ];
     }
     if (/(?:bu[gğ]day|tah[ıi]l|tar[ıi]m|hasat|tohum|[cç]ift[cç]i|ekmek|wheat|grain|harvest)/i.test(text)) {
       return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.70, speed: 0.82 },
-        { type: "wheat", stalkCount: 32, grainCount: 44, scale: 0.98, speed: 0.9, wind: 1.0 }
+        { type: "wheat", stalkCount: 34, grainCount: 44, scale: 1.0, speed: 0.9, wind: 1.0 }
       ];
     }
-    if (/(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|[öo]l[üu]|vulture|eagle|raptor)/i.test(text) && !isCloseupOrInterior) {
+    if (/(?:akbaba|kartal|[sş]ahin|kanat|ku[sş]|vulture|eagle|raptor|bird)/i.test(text) && !isCloseupOrInterior) {
       return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.68, speed: 0.82 },
-        { type: "vultures", count: 5, y: 0.24, scale: 1.12, speed: 0.84 }
+        { type: "vultures", count: 5, y: 0.23, scale: 1.12, speed: 0.84, opacity: 0.96 }
       ];
     }
-    if (/(?:ate[sş]|[sş][öo]len|me[sş]ale|ocak|k[öo]z|fire|torch|campfire)/i.test(text)) {
+    if (/(?:gemi|donanma|denizci|kalyon|yelken|ship|vessel|fleet|voyage)/i.test(text) && !isCloseupOrInterior) {
       return [
-        { type: "atmosphere", mode: "mist", y: 0.82, intensity: 0.52, speed: 0.75 },
-        { type: "fire", style: isCloseupOrInterior ? "embers_only" : "torch", x: 0.84, y: 0.84, scale: 0.98, wind: -0.3, emberCount: 44 }
+        { type: "sailing_ship", y: 0.78, scale: 0.95, speed: 0.85, direction: 1 }
       ];
     }
     if (WIDE_CARAVAN_LANDSCAPE_RE.test(text) && !isCloseupOrInterior) {
       return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.70, speed: 0.82 },
-        { type: "caravan", count: 6, y: 0.84, scale: 0.88, speed: 0.90, direction: 1 }
+        { type: "caravan", count: 6, y: 0.86, scale: 0.90, speed: 0.90, direction: 1, opacity: 0.96 }
       ];
     }
-    if (theme === "cosmos_stars") {
+    if (String(data.theme || "").trim().toLowerCase() === "cosmos_stars" || /(?:gece|y[ıi]ld[ıi]z|evren|kozmos|galaksi|tak[ıi]my[ıi]ld[ıi]z|night|stars|cosmos|galaxy)/i.test(text)) {
       return [
-        { type: "atmosphere", mode: "starfall", intensity: 0.85, speed: 0.9 }
+        { type: "atmosphere", mode: "starfall", intensity: 0.78, speed: 0.9 }
       ];
     }
-    if (theme === "evolution_tree") {
-      return [
-        { type: "atmosphere", mode: "mist", y: 0.84, intensity: 0.45, speed: 0.7 },
-        { type: "atmosphere", mode: "god_rays", intensity: 0.58, speed: 0.75 }
-      ];
+    return [];
+  }
+
+  function hasLivingActor(actors) {
+    if (!Array.isArray(actors)) return false;
+    return actors.some((a) => LIVING_ACTOR_TYPES.has(String(a && a.type || "").trim().toLowerCase()));
+  }
+
+  function resolveCinematicPalette(data, actors) {
+    const rawPalette = String(data.palette || "").trim().toLowerCase();
+    const rawTheme = String(data.theme || "").trim().toLowerCase();
+    const text = extractContextText(data);
+    const livingPresent = hasLivingActor(actors);
+
+    // HARD RULE: Whenever living outdoor actors are present, dark/brown/black is STRICTLY FORBIDDEN!
+    if (livingPresent) {
+      if (rawPalette === "daylight_steppe" || rawPalette === "golden_dawn" || rawPalette === "ivory_parchment") {
+        return rawPalette;
+      }
+      const actorTypes = actors.map((a) => String(a.type || "").toLowerCase());
+      if (
+        actorTypes.some((t) => ["deer", "running_deer", "gazelle", "ceylan", "geyik", "wheat", "falling_wheat", "sailing_ship", "ship", "running_animals"].includes(t)) ||
+        /(?:ceylan|geyik|bozk[ıi]r|tar[ıi]m|bu[gğ]day|hasat|ke[sş]if|sava[sş]|ordu|gemi|deniz|steppe|harvest|battle)/i.test(text)
+      ) {
+        return "daylight_steppe";
+      }
+      return "golden_dawn";
     }
-    // Soft cinematic documentary atmosphere default
-    return [
-      { type: "atmosphere", mode: "god_rays", intensity: 0.72, speed: 0.82 }
-    ];
+
+    if (VALID_PALETTES.has(rawPalette)) {
+      return rawPalette;
+    }
+
+    if (
+      rawTheme === "cosmos_stars" ||
+      /(?:gece|y[ıi]ld[ıi]z|evren|kozmos|galaksi|astronomi|tak[ıi]my[ıi]ld[ıi]z|karanl[ıi]k\s+g[öo]ky[üu]z[üu]|night|stars|cosmos|galaxy)/i.test(text)
+    ) {
+      return "twilight_silver";
+    }
+
+    if (
+      rawTheme === "sacred_temple" ||
+      rawTheme === "evolution_tree" ||
+      /(?:felsefe|din|inan[cç]|tap[ıi]nak|ibadet|belge|yaz[ıi]t|tablet|mimari|s[üu]tun|bilim|kitap|kanun|an[ıi]t|philosophy|faith|temple|architecture|manuscript)/i.test(text)
+    ) {
+      return "ivory_parchment";
+    }
+
+    if (
+      /(?:ke[sş]if|tar[ıi]m|bu[gğ]day|do[gğ]a|bozk[ıi]r|ova|sava[sş]|ordu|meydan|steppe|nature|discovery|battle)/i.test(text)
+    ) {
+      return "daylight_steppe";
+    }
+
+    return "golden_dawn";
   }
 
   function isValidSceneImageUri(uri) {
@@ -997,14 +901,18 @@
   }
 
   function initMotion(rawData) {
+    buildDeterministicFilmGrain();
     const isStandaloneDemo = rawData == null;
     const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
-    const rawTheme = String(data.theme || "").trim();
-    activeTheme = VALID_THEMES.has(rawTheme) ? rawTheme : "sacred_temple";
-    activeActors = buildCinematicActors(activeTheme, data);
 
-    // Optional atmospheric 2.5D background photo layer (supports {{SCENE_IMAGE}} or payload URI)
+    activeActors = buildCinematicActors(data);
+    activePalette = resolveCinematicPalette(data, activeActors);
+    activeThemeMode = activePalette === "twilight_silver" ? "dark" : "light";
+
     const stageEl = document.getElementById("stage");
+    stageEl.className = `stage theme-${activeThemeMode} palette-${activePalette}`;
+
+    // Optional atmospheric 2.5D background photo layer
     const rigEl = document.getElementById("bgPhotoRig");
     const imgEl = document.getElementById("bgPhotoImg");
     const inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
@@ -1015,7 +923,6 @@
       (isValidSceneImageUri(data.backgroundImage) ? data.backgroundImage : "") ||
       (isValidSceneImageUri(inlineSrc) ? inlineSrc : "");
     hasBgPhoto = false;
-    stageEl.classList.remove("has-bg-photo");
     rigEl.classList.remove("has-photo");
     imgEl.onload = () => {
       if (imgEl.naturalWidth > 0) {
@@ -1045,7 +952,9 @@
 
     const eraRow = document.getElementById("eraRow");
     const eraEl = document.getElementById("eraLabel");
-    const eraText = sanitizeCleanTitle(data.eraLabel !== undefined ? data.eraLabel : (isStandaloneDemo ? DEFAULT_DATA.eraLabel : ""));
+    const eraText = sanitizeCleanTitle(
+      data.eraLabel !== undefined ? data.eraLabel : (isStandaloneDemo ? DEFAULT_DATA.eraLabel : "")
+    );
     if (eraText) {
       eraRow.classList.remove("is-empty");
       eraEl.textContent = eraText;
@@ -1054,7 +963,6 @@
       eraEl.textContent = "";
     }
 
-    // Build word-by-word kinetic headline (short punchy title only — NO long subtext paragraph or random word chips!)
     const headlineEl = document.getElementById("headlineEl");
     const dividerEl = document.getElementById("dividerEl");
     headlineEl.innerHTML = "";
@@ -1064,11 +972,11 @@
       headlineEl.classList.remove("is-empty");
       dividerEl.classList.remove("is-empty");
       if (headlineStr.length > 52) {
-        headlineEl.style.fontSize = "58px";
+        headlineEl.style.fontSize = "56px";
       } else if (headlineStr.length > 36) {
-        headlineEl.style.fontSize = "68px";
+        headlineEl.style.fontSize = "66px";
       } else {
-        headlineEl.style.fontSize = "78px";
+        headlineEl.style.fontSize = "76px";
       }
 
       const words = headlineStr.split(/\s+/).filter(Boolean);
@@ -1094,8 +1002,8 @@
     const dur = Math.max(0.5, Number(duration) || 5.0);
     const p = clamp01(t / dur);
 
-    // 1. Render deterministic theme artwork & optional 2.5D photo parallax + CinemaActors life
-    renderThemeCanvas(t, p);
+    // 1. Render bright high-contrast palette canvas + optional 2.5D photo parallax
+    renderPaletteCanvas(t, p);
     if (hasBgPhoto) {
       const ep = easeInOutCubic(p);
       const rigEl = document.getElementById("bgPhotoRig");
@@ -1105,23 +1013,27 @@
       rigEl.style.transform = `translate3d(${(-16 + 32 * ep).toFixed(2)}px, ${(8 - 16 * ep).toFixed(2)}px, 0) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg) scale(${bgScale.toFixed(5)})`;
     }
 
+    // 2. Render CinemaActors with automatic high-contrast light/dark theme mode!
     const actorsCanvas = document.getElementById("actorsCanvas");
     if (actorsCanvas) {
       const aCtx = actorsCanvas.getContext("2d");
       if (aCtx) {
         aCtx.clearRect(0, 0, 1920, 1080);
         if (window.CinemaActors && activeActors.length > 0) {
-          window.CinemaActors.renderActorList(aCtx, t, activeActors, 1920, 1080, dur);
+          const actorContrastMode = hasBgPhoto ? "dark" : activeThemeMode;
+          window.CinemaActors.renderActorList(aCtx, t, activeActors, 1920, 1080, dur, {
+            theme: actorContrastMode
+          });
         }
       }
     }
 
-    // 2. Subtle slow cinema scale drift on typography container
+    // 3. Subtle slow cinema drift on editorial typography container
     const contentLayer = document.getElementById("contentLayer");
-    const camScale = 0.975 + 0.042 * p;
+    const camScale = 0.98 + 0.038 * p;
     contentLayer.style.transform = `scale(${camScale.toFixed(5)})`;
 
-    // 3. Eyebrow eraLabel reveal (0% -> 14%)
+    // 4. Eyebrow eraLabel reveal (0% -> 14%)
     const eraRow = document.getElementById("eraRow");
     if (!eraRow.classList.contains("is-empty")) {
       const eraP = easeOutCubic(clamp01((t - 0.06) / Math.min(0.55, dur * 0.15)));
@@ -1129,7 +1041,7 @@
       eraRow.style.transform = `translate3d(0, ${((1 - eraP) * 14).toFixed(2)}px, 0)`;
     }
 
-    // 4. Word-by-word kinetic headline entrance (6% -> 40%)
+    // 5. Word-by-word kinetic headline entrance (6% -> 40%)
     const wCount = headlineWords.length;
     const hwStart = Math.min(0.18, dur * 0.06);
     const hwEnd = Math.max(hwStart + 0.45, dur * 0.40);
@@ -1142,13 +1054,13 @@
       const wp = easeOutCubic(clamp01((t - start) / wordDur));
       const el = headlineWords[i];
       const dy = (1 - wp) * 22;
-      const blur = (1 - wp) * 3.2;
+      const blur = (1 - wp) * 2.8;
       el.style.opacity = wp.toFixed(4);
       el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
       el.style.filter = blur > 0.08 ? `blur(${blur.toFixed(2)}px)` : "none";
     }
 
-    // 5. Golden center divider expansion (24% -> 46%)
+    // 6. Gold center divider expansion (24% -> 46%)
     const divP = easeInOutCubic(clamp01((t - dur * 0.24) / Math.max(0.32, dur * 0.20)));
     document.getElementById("dividerEl").style.transform = `scaleX(${divP.toFixed(4)})`;
   }

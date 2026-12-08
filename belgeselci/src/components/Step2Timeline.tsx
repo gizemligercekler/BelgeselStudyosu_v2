@@ -51,6 +51,7 @@ import {
   DialogueSubtitleEntry,
   EditorSettings,
   FIXED_DISSOLVE_SEC,
+  KineticHighlightSelectionMap,
   KineticSubtitleMode,
   SceneMediaType,
   SceneMotionSpec,
@@ -154,6 +155,7 @@ interface Step2TimelineProps {
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
   kineticSubtitleMode?: KineticSubtitleMode;
+  kineticHighlightSelection?: KineticHighlightSelectionMap;
   subtitleStyle: SubtitleStyleConfig;
   subtitleSourceLabel?: string;
   burnChapterTitles: boolean;
@@ -405,6 +407,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   zoomSpeedPerSec,
   burnSubtitles,
   kineticSubtitleMode = 'highlights',
+  kineticHighlightSelection,
   subtitleStyle,
   subtitleSourceLabel,
   burnChapterTitles,
@@ -1168,8 +1171,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       mode: kineticSubtitleMode,
       scenes,
       chapterTitles,
+      highlightSelection: kineticHighlightSelection,
     });
-  }, [kineticSubtitleMode, kineticSourceSegments, scenes, chapterTitles]);
+  }, [kineticSubtitleMode, kineticSourceSegments, scenes, chapterTitles, kineticHighlightSelection]);
 
   const isKineticActive = kineticSubtitleMode !== 'off' && kineticCueGroups.length > 0;
 
@@ -1532,6 +1536,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           mode: kineticSubtitleMode,
           scenes: scenesOverride,
           chapterTitles,
+          highlightSelection: kineticHighlightSelection,
         })
       : kineticCueGroups;
     if (groups.length === 0) return null;
@@ -3650,12 +3655,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* Live Word-Pill Kinetic Documentary Subtitles */}
+              {/* Live Single-Capsule Compact Kinetic Documentary Subtitles */}
               {isKineticActive && activeKineticState && (
                 <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 flex justify-center sm:inset-x-10 sm:bottom-6">
                   <div
-                    className={`inline-flex max-w-[92%] flex-wrap items-center justify-center ${
-                      isFullscreen ? 'gap-2' : 'gap-1.5'
+                    className={`inline-flex max-w-[92%] flex-wrap items-center justify-center rounded-xl border border-white/15 bg-black/70 shadow-[0_6px_22px_rgba(0,0,0,0.48)] backdrop-blur-md ${
+                      isFullscreen ? 'gap-2 px-4 py-2' : 'gap-1.5 px-3 py-1.5'
                     }`}
                   >
                     {activeKineticState.group.words.map((w, idx) => {
@@ -3663,14 +3668,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       return (
                         <span
                           key={`${activeKineticState.group.id}_${idx}`}
-                          className={`inline-block origin-center rounded-md font-bold leading-snug tracking-tight transition-all duration-100 ease-out ${
+                          className={`inline-block origin-center font-bold leading-snug tracking-tight transition-all duration-100 ease-out ${
                             isFullscreen
-                              ? 'px-3 py-1 text-[22px] md:text-[26px]'
-                              : 'px-2 py-0.5 text-[15px] md:text-[18px]'
-                          } ${
-                            isActiveWord
-                              ? 'scale-105 bg-[#F5B82E] text-[#121212] shadow-[0_0_16px_rgba(245,184,46,0.52)]'
-                              : 'scale-100 bg-black/65 text-[#F4F1EA] shadow-[0_2px_8px_rgba(0,0,0,0.42)] backdrop-blur-sm'
+                              ? isActiveWord
+                                ? 'scale-[1.03] rounded-md bg-[#F5B82E] px-2.5 py-0.5 text-[20px] md:text-[23px] text-[#111111] shadow-[0_0_14px_rgba(245,184,46,0.45)]'
+                                : 'px-1.5 text-[20px] md:text-[23px] text-[#F2F4F7]'
+                              : isActiveWord
+                                ? 'scale-[1.03] rounded-md bg-[#F5B82E] px-2 py-0.5 text-[14px] md:text-[16px] text-[#111111] shadow-[0_0_12px_rgba(245,184,46,0.42)]'
+                                : 'px-1 text-[14px] md:text-[16px] text-[#F2F4F7]'
                           }`}
                         >
                           {w.text}

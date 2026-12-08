@@ -20,8 +20,9 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
+    perspective: 1600px;
     background:
-      radial-gradient(ellipse 84% 78% at 52% 52%, #111F33 0%, #09111E 56%, #050911 100%);
+      radial-gradient(ellipse 84% 78% at 52% 52%, #14253D 0%, #0B1526 56%, #060C16 100%);
   }
 
   /* Camera wrapper holding BOTH SVG terrain/route AND crisp HTML stop labels in 1:1 lockstep */
@@ -31,6 +32,7 @@
     width: 1920px;
     height: 1080px;
     transform-origin: 960px 540px;
+    transform-style: preserve-3d;
     will-change: transform;
   }
 
@@ -40,6 +42,7 @@
     width: 1920px;
     height: 1080px;
     display: block;
+    overflow: visible;
   }
 
   /* HTML overlay for never-truncated, cleanly wrapped stop label cards */
@@ -411,8 +414,8 @@
 
     svg.appendChild(defs);
 
-    // 1. Deep ocean / coastal water backdrop
-    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: 1920, height: 1080, fill: "url(#seaGrad)" }));
+    // 1. Deep ocean / coastal water backdrop (extended bleed for 1.55x 2.5D camera zoom/pan)
+    svg.appendChild(svgEl("rect", { x: -720, y: -480, width: 3360, height: 2040, fill: "url(#seaGrad)" }));
 
     // Subtle bathymetry coastal ripple lines in sea areas
     const bathyPaths = [
@@ -858,12 +861,15 @@
     cart.style.opacity = cartP.toFixed(4);
     cart.style.transform = `translate3d(${((1 - cartP) * -24).toFixed(2)}px, 0, 0)`;
 
-    // Route drawing progress from 8% -> 82% of duration
-    const routeStart = Math.min(0.28, dur * 0.08);
-    const routeEnd = Math.max(routeStart + 0.6, dur * 0.82);
-    const routeP = easeInOutCubic(clamp01((t - routeStart) / (routeEnd - routeStart)));
+    // Route drawing progress across middle 60% of duration (15% -> 75%) so camera smoothly
+    // zooms in during 0..15%, tracks Stop 1 -> Stop N during 15..75%, and pulls back during 75..100%!
+    const routeStart = dur * 0.15;
+    const routeEnd = dur * 0.75;
+    const routeP = easeInOutCubic(clamp01((t - routeStart) / Math.max(0.25, routeEnd - routeStart)));
 
-    let activePt = state.pts[0] || { x: 960, y: 540 };
+    const firstPt = state.pts[0] || { x: 960, y: 540 };
+    const lastPt = state.pts[state.pts.length - 1] || firstPt;
+    let activePt = firstPt;
     if (state.routePath) {
       state.routePath.setAttribute("stroke-dashoffset", (state.routeLen * (1 - routeP)).toFixed(2));
       if (state.routePath.getPointAtLength) {
@@ -880,15 +886,40 @@
       }
     }
 
-    // Subtle cinematic camera tracking active route point, gently settling into full view near end
-    const trackWeight = Math.sin(clamp01(p) * Math.PI * 0.85); // smooth arc 0 -> 1 -> settle
-    const zoom = 1.02 + 0.075 * easeInOutCubic(Math.min(1, p * 1.15)) - 0.025 * easeInOutCubic(clamp01((p - 0.78) / 0.22));
-    const rawShiftX = (960 - activePt.x) * 0.14 * trackWeight;
-    const rawShiftY = (540 - activePt.y) * 0.12 * trackWeight;
-    const shiftX = Math.max(-95, Math.min(95, rawShiftX));
-    const shiftY = Math.max(-60, Math.min(60, rawShiftY));
+    // LEMMiNO & Johnny Harris 3-Phase Deterministic 2.5D Virtual Camera:
+    // - Phase 1 (0% -> 15%): Smooth zoom-in 1.00 -> 1.55 onto Stop 1
+    // - Phase 2 (15% -> 75%): Glide smoothly tracking active route head (Stop 1 -> Stop N) at 1.55x
+    // - Phase 3 (75% -> 100%): Majestic zoom-out 1.55 -> 1.04 back to full geography overview
+    let camScale = 1.0;
+    let camFocusX = 960;
+    let camFocusY = 540;
+    let camTiltX = 0;
+
+    if (p < 0.15) {
+      const zIn = easeInOutCubic(p / 0.15);
+      camScale = 1.0 + 0.55 * zIn;
+      camFocusX = 960 + (firstPt.x - 960) * zIn;
+      camFocusY = 540 + (firstPt.y - 540) * zIn;
+      camTiltX = 4.2 * zIn;
+    } else if (p <= 0.75) {
+      const trackPhase = (p - 0.15) / 0.60;
+      camScale = 1.55 + Math.sin(trackPhase * Math.PI) * 0.04;
+      camFocusX = activePt.x;
+      camFocusY = activePt.y;
+      camTiltX = 4.2 + Math.sin(trackPhase * Math.PI) * 1.4;
+    } else {
+      const zOut = easeInOutCubic((p - 0.75) / 0.25);
+      camScale = 1.55 - 0.51 * zOut; // 1.55 -> 1.04
+      camFocusX = lastPt.x + (960 - lastPt.x) * zOut;
+      camFocusY = lastPt.y + (540 - lastPt.y) * zOut;
+      camTiltX = 4.2 * (1 - zOut);
+    }
+
+    // Pan so camFocus sits near viewport center, scaled safely to avoid off-map voids
+    const panX = Math.max(-520, Math.min(520, (960 - camFocusX) * camScale * 0.68));
+    const panY = Math.max(-300, Math.min(300, (540 - camFocusY) * camScale * 0.68));
     document.getElementById("mapCamera").style.transform =
-      `translate3d(${shiftX.toFixed(2)}px, ${shiftY.toFixed(2)}px, 0) scale(${zoom.toFixed(5)})`;
+      `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) rotateX(${camTiltX.toFixed(3)}deg) scale(${camScale.toFixed(5)})`;
 
     let reachedCount = 0;
     let latestStopIdx = 0;

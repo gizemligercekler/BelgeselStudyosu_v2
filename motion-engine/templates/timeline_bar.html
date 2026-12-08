@@ -116,7 +116,7 @@
     background: rgba(217, 155, 38, 0.09);
   }
 
-  /* Timeline Axis Area */
+  /* Timeline Axis Area with dynamic 2.5D virtual camera tracking */
   .timeline-canvas {
     position: absolute;
     top: 230px;
@@ -124,6 +124,15 @@
     width: 1920px;
     height: 760px;
     z-index: 10;
+    transform-origin: 960px 377px;
+    will-change: transform;
+  }
+
+  .event-node.is-active-focus .event-card {
+    border-color: rgba(248, 206, 98, 0.82);
+    box-shadow:
+      0 26px 62px rgba(0, 0, 0, 0.72),
+      0 0 38px rgba(245, 184, 46, 0.34);
   }
 
   .axis-track {
@@ -455,8 +464,10 @@
 
       renderedNodes.push({
         frac,
+        xPx,
         isAbove,
         highlight: ev.highlight,
+        node,
         pulse,
         ring,
         stem,
@@ -482,23 +493,28 @@
     hdr.style.opacity = hdrP.toFixed(4);
     hdr.style.transform = `translate3d(0, ${((1 - hdrP) * 18).toFixed(2)}px, 0)`;
 
-    // Axis progress beam from 8% -> 82% of duration
-    const beamStart = Math.min(0.25, dur * 0.08);
-    const beamEnd = Math.max(beamStart + 0.5, dur * 0.82);
-    const beamP = easeInOutCubic(clamp01((t - beamStart) / (beamEnd - beamStart)));
+    // Axis progress beam from 12% -> 78% of duration (aligned with virtual camera phases)
+    const beamStart = dur * 0.12;
+    const beamEnd = dur * 0.78;
+    const beamP = easeInOutCubic(clamp01((t - beamStart) / Math.max(0.35, beamEnd - beamStart)));
 
     const beamW = AXIS_WIDTH * beamP;
     document.getElementById("axisBeam").style.width = `${beamW.toFixed(2)}px`;
     const head = document.getElementById("axisHead");
-    head.style.left = `${(AXIS_LEFT + beamW).toFixed(2)}px`;
+    const headX = AXIS_LEFT + beamW;
+    head.style.left = `${headX.toFixed(2)}px`;
     head.style.opacity = clamp01(beamP * 8).toFixed(4);
 
     // Reveal each event node right as the beam arrives at its X fraction
     const revealSpan = 0.14;
     let reachedNodes = 0;
-    renderedNodes.forEach((rn) => {
+    let activeFocusIdx = 0;
+    renderedNodes.forEach((rn, idx) => {
       const localP = clamp01((beamP - rn.frac + 0.03) / revealSpan);
-      if (localP > 0.1) reachedNodes += 1;
+      if (localP > 0.1) {
+        reachedNodes += 1;
+        activeFocusIdx = idx;
+      }
       const eased = easeOutCubic(localP);
       const spring = easeOutBack(localP);
 
@@ -525,6 +541,50 @@
       rn.card.style.opacity = eased.toFixed(4);
       rn.card.style.transform = `translate3d(0, ${offsetY.toFixed(2)}px, 0) scale(${Math.min(baseScale, cardScale).toFixed(4)})`;
     });
+
+    // Dynamic Chronology Virtual Camera (scale 1.0 -> 1.22 -> 1.0) smoothly focusing on active milestone card
+    const firstNode = renderedNodes[0] || { xPx: 960, isAbove: true };
+    const lastNode = renderedNodes[renderedNodes.length - 1] || firstNode;
+    const focusedNode = renderedNodes[activeFocusIdx] || firstNode;
+
+    renderedNodes.forEach((rn, idx) => {
+      if (rn.node) {
+        if (idx === activeFocusIdx && p >= 0.10 && p <= 0.84) {
+          rn.node.classList.add("is-active-focus");
+        } else {
+          rn.node.classList.remove("is-active-focus");
+        }
+      }
+    });
+
+    let camScale = 1.0;
+    let targetX = 960;
+    let targetYOffset = 0;
+
+    if (p < 0.14) {
+      const zIn = easeInOutCubic(p / 0.14);
+      camScale = 1.0 + 0.22 * zIn;
+      targetX = 960 + (firstNode.xPx - 960) * zIn;
+      targetYOffset = (firstNode.isAbove ? 34 : -34) * zIn;
+    } else if (p <= 0.78) {
+      camScale = 1.22;
+      // Blend smoothly between beam head & currently active milestone for silky tracking
+      const trackX = headX * 0.72 + focusedNode.xPx * 0.28;
+      targetX = trackX;
+      targetYOffset = focusedNode.isAbove ? 32 : -32;
+    } else {
+      const zOut = easeInOutCubic((p - 0.78) / 0.22);
+      camScale = 1.22 - 0.22 * zOut; // smoothly returns to 1.00 full overview
+      targetX = lastNode.xPx + (960 - lastNode.xPx) * zOut;
+      targetYOffset = (lastNode.isAbove ? 32 : -32) * (1 - zOut);
+    }
+
+    const panX = Math.max(-290, Math.min(290, (960 - targetX) * 0.42 * ((camScale - 1.0) / 0.22)));
+    const panY = targetYOffset * ((camScale - 1.0) / 0.22);
+    const tlCanvas = document.getElementById("timelineCanvas");
+    if (tlCanvas) {
+      tlCanvas.style.transform = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${camScale.toFixed(5)})`;
+    }
 
     const badge = document.getElementById("spanBadge");
     if (badge && renderedNodes.length > 0) {

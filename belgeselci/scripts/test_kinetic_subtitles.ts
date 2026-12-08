@@ -5,6 +5,7 @@ import {
   extractTimedWordsFromSegments,
   findActiveKineticState,
   generateKineticAss,
+  getKineticHighlightCandidates,
 } from '../src/utils/kineticSubtitles';
 import {
   ChapterTitleEntry,
@@ -19,7 +20,7 @@ function parseAssTimeToCs(ts: string): number {
   const min = Number(m[2]);
   const sec = Number(m[3]);
   const cs = Number(m[4]);
-  return ((h * 3600 + min * 60 + sec) * 100) + cs;
+  return (h * 3600 + min * 60 + sec) * 100 + cs;
 }
 
 function parseDialogueLines(ass: string): Array<{
@@ -50,7 +51,7 @@ function parseDialogueLines(ass: string): Array<{
   });
 }
 
-function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
+function runTest1_SingleCapsuleThreeLayerAssAndTurkishChars(): void {
   const segments: TranscriptSegment[] = [
     {
       startSec: 1.0,
@@ -89,70 +90,91 @@ function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
   assert.ok(groups.length >= 2, 'En az 2 temiz grup oluşmalı');
 
   for (const g of groups) {
-    assert.ok(g.words.length >= 2 && g.words.length <= 6, `Grup kelime sayısı 2-6 olmalı, gelen: ${g.words.length} (${g.text})`);
+    assert.ok(
+      g.words.length >= 2 && g.words.length <= 6,
+      `Grup kelime sayısı 2-6 olmalı, gelen: ${g.words.length} (${g.text})`
+    );
     assert.ok(g.text.length <= 48, `Grup satırı makul uzunlukta olmalı: ${g.text}`);
   }
 
   const ass = generateKineticAss(groups);
   assert.ok(ass.includes('PlayResX: 1920'), '1920px PlayResX olmalı');
   assert.ok(ass.includes('PlayResY: 1080'), '1080px PlayResY olmalı');
-  assert.ok(ass.includes('Style: KineticPillBase,Segoe UI,48,&H42121418'), 'Koyu yarı-saydam cam normal kutu stili (48px, &H42121418) olmalı');
-  assert.ok(ass.includes('Style: KineticPillActive,Segoe UI,48,&H002EB8F5'), 'Altın aktif kutu stili (#F5B82E -> BGR &H002EB8F5) olmalı');
-  assert.ok(ass.includes('Style: KineticTextBase,Segoe UI,48,&H00EAF1F4'), 'Kırık beyaz (#F4F1EA) kalın metin stili olmalı');
-  assert.ok(ass.includes('Style: KineticTextActive,Segoe UI,48,&H00121212'), 'Koyu obsidyen (#121212) aktif metin stili olmalı');
-  assert.ok(ass.includes(',-1,0,0,0,100,100,0.3,0,1,1.2,1.2,5,0,0,58,1'), 'Bold=-1 ve MarginV=58 olmalı');
+  assert.ok(
+    ass.includes('Style: KineticCapsule,Segoe UI,42,&H46101218'),
+    'Tek koyu cam kapsül stili (42px, &H46101218) olmalı'
+  );
+  assert.ok(
+    ass.includes('Style: KineticPillActive,Segoe UI,42,&H002EB8F5'),
+    'Altın aktif hap stili (42px, #F5B82E -> BGR &H002EB8F5) olmalı'
+  );
+  assert.ok(
+    ass.includes('Style: KineticTextBase,Segoe UI,42,&H00F7F4F2'),
+    'Kırık beyaz (#F2F4F7) 42px kalın metin stili olmalı'
+  );
+  assert.ok(
+    ass.includes('Style: KineticTextActive,Segoe UI,42,&H00111111'),
+    'Koyu obsidyen (#111111) aktif metin stili olmalı'
+  );
+  assert.ok(
+    ass.includes(',-1,0,0,0,100,100,0.2,0,1,1.0,1.0,5,0,0,54,1'),
+    'Bold=-1 ve MarginV=54 olmalı'
+  );
   assert.ok(ass.includes('ĞÜŞİÖÇ') && ass.includes('ğüşıöç'), 'Tüm Türkçe karakterler korunmalı');
-  assert.ok(!ass.includes('\\k'), 'Klasik karaoke \\k yerine 2 katmanlı word-pill kullanılmalı');
+  assert.ok(!ass.includes('\\k'), 'Klasik karaoke \\k yerine 3 katmanlı tek-kapsül kullanılmalı');
 
-  // Verify symmetric non-overlapping compact pill geometry with 9px gap
-  const sampleLayout = computeKineticWordPillLayout(['Göbeklitepe', 'o', 'kitabı', 'ortadan', 'ikiye', 'yırttı.']);
-  assert.equal(sampleLayout.pillGap, 9, `Kutular arası boşluk 9px olmalı, gelen: ${sampleLayout.pillGap}`);
-  const leftMargin = sampleLayout.startX;
-  const rightMargin = 1920 - sampleLayout.endX;
-  assert.ok(Math.abs(leftMargin - rightMargin) <= 2, `Satır ekran ortasına simetrik oturmalı: sol=${leftMargin}, sağ=${rightMargin}`);
+  // Verify symmetric compact single-capsule geometry with tight 6..8px pill-to-word spacing
+  const sampleLayout = computeKineticWordPillLayout([
+    'Göbeklitepe',
+    'o',
+    'kitabı',
+    'ortadan',
+    'ikiye',
+    'yırttı.',
+  ]);
+  assert.ok(
+    sampleLayout.pillGap >= 6 && sampleLayout.pillGap <= 8,
+    `Kelime-hap boşluğu 6–8px aralığında olmalı, gelen: ${sampleLayout.pillGap}`
+  );
+  const leftMargin = sampleLayout.capsuleLeft;
+  const rightMargin = 1920 - (sampleLayout.capsuleLeft + sampleLayout.capsuleWidth);
+  assert.ok(
+    Math.abs(leftMargin - rightMargin) <= 2,
+    `Kapsül ekran ortasına simetrik oturmalı: sol=${leftMargin}, sağ=${rightMargin}`
+  );
   for (let i = 1; i < sampleLayout.items.length; i++) {
-    const gap = sampleLayout.items[i].left - sampleLayout.items[i - 1].right;
-    assert.equal(gap, 9, `Kutular çakışmamalı ve boşluk tam 9px olmalı: ${gap}`);
+    const gapBetweenActivePillAndNextWord =
+      sampleLayout.items[i].textLeft - sampleLayout.items[i - 1].right;
+    assert.ok(
+      gapBetweenActivePillAndNextWord >= 6 && gapBetweenActivePillAndNextWord <= 8,
+      `Aktif altın hap ile sonraki kelime arasında sıkı 6–8px boşluk olmalı: ${gapBetweenActivePillAndNextWord}`
+    );
   }
 
   const dialogues = parseDialogueLines(ass);
-  assert.ok(dialogues.length >= 26, 'Layer 0 kutular + Layer 1 metinler için Dialogue satırları olmalı');
+  const capsules = dialogues.filter((d) => d.layer === 0);
+  const activePills = dialogues.filter((d) => d.layer === 1);
+  const textEvents = dialogues.filter((d) => d.layer === 2);
 
-  // Group dialogues by [startCs, endCs] time slice and verify non-overlapping slices and 2-layer structure
-  const bySlice = new Map<string, typeof dialogues>();
-  for (const d of dialogues) {
-    assert.ok(d.endCs > d.startCs, `Dialogue süresi pozitif olmalı: ${d.startCs}..${d.endCs}`);
-    const key = `${d.startCs}:${d.endCs}`;
-    const arr = bySlice.get(key) || [];
-    arr.push(d);
-    bySlice.set(key, arr);
-  }
-  const orderedSlices = Array.from(bySlice.values()).sort((a, b) => a[0].startCs - b[0].startCs);
-  let prevEndCs = -1;
-  let activeSliceCount = 0;
-  for (const sliceItems of orderedSlices) {
-    const sStart = sliceItems[0].startCs;
-    const sEnd = sliceItems[0].endCs;
-    assert.ok(sStart >= prevEndCs, `Zaman dilimleri çakışmamalı: prevEnd=${prevEndCs}, curStart=${sStart}`);
-    prevEndCs = sEnd;
+  assert.equal(capsules.length, groups.length, 'Her cue grubu için tek bir Layer-0 koyu cam kapsül olmalı');
+  assert.ok(
+    capsules.every((c) => c.style === 'KineticCapsule' && c.text.includes('\\p1')),
+    'Layer 0 kapsülleri KineticCapsule vektörü olmalı'
+  );
+  assert.equal(activePills.length, 13, 'Tam olarak 13 aktif kelime için Layer-1 altın hap olmalı');
+  assert.ok(
+    activePills.every((p) => p.style === 'KineticPillActive' && p.text.includes('\\p1')),
+    'Layer 1 yalnız aktif kelime altın hapı olmalı'
+  );
+  assert.ok(textEvents.length >= 26, 'Layer 2 net kelime yazıları olmalı');
 
-    const pillLines = sliceItems.filter((x) => x.layer === 0);
-    const textLines = sliceItems.filter((x) => x.layer === 1);
-    assert.equal(pillLines.length, textLines.length, 'Her kelime için 1 Layer-0 kutu ve 1 Layer-1 metin olmalı');
-    assert.ok(pillLines.every((p) => p.text.includes('\\p1')), 'Layer 0 kutuları ASS vektör çizimi (\\p1) kullanmalı');
+  const activeTexts = textEvents.filter((t) => t.style === 'KineticTextActive');
+  assert.equal(activeTexts.length, 13, 'Tam olarak 13 aktif kelime metni olmalı');
+  assert.ok(
+    activeTexts.every((t) => t.text.includes('\\fscx103\\fscy103')),
+    'Aktif kelimede zarif \\fscx103\\fscy103 büyümesi olmalı'
+  );
 
-    const activePills = pillLines.filter((p) => p.style === 'KineticPillActive');
-    const activeTexts = textLines.filter((t) => t.style === 'KineticTextActive');
-    assert.ok(activePills.length <= 1 && activeTexts.length <= 1, 'Aynı anda en fazla 1 aktif kelime kutusu parlamalı');
-    assert.equal(activePills.length, activeTexts.length, 'Aktif kutu ve aktif metin sayısı eşit olmalı');
-    if (activeTexts.length === 1) {
-      activeSliceCount += 1;
-      assert.ok(activeTexts[0].text.includes('\\fscx105\\fscy105'), 'Aktif kelimede \\fscx105\\fscy105 ölçek büyümesi olmalı');
-    }
-  }
-  assert.equal(activeSliceCount, 13, 'Tam olarak 13 aktif kelime vurgu dilimi olmalı');
-
-  // Verify live preview state lookup
   const liveAt120 = findActiveKineticState(groups, 1.2);
   assert.ok(liveAt120, 't=1.20s anında aktif kinetik grup bulunmalı');
   assert.equal(liveAt120.group.words[liveAt120.activeWordIndex]?.text, 'Göbeklitepe');
@@ -161,7 +183,9 @@ function runTest1_DeepgramWordsActivePopAndTurkishChars(): void {
   assert.ok(liveAt230, 't=2.30s anında aktif kinetik grup bulunmalı');
   assert.equal(liveAt230.group.words[liveAt230.activeWordIndex]?.text, '9600');
 
-  console.log('✓ Test 1 geçti: Kompakt 2 katmanlı word-pill ASS (48px, MarginV=58, 9px aralık, altın kutu) + simetri + sıfır çakışma + Türkçe UTF-8');
+  console.log(
+    '✓ Test 1 geçti: Tek-kapsül 3 katmanlı kompakt ASS (42px, MarginV=54, 7px sıkı aralık, \\fscx103) + simetri + Türkçe UTF-8'
+  );
 }
 
 function runTest2_SegmentOnlyZeroAiInterpolationFallback(): void {
@@ -182,7 +206,6 @@ function runTest2_SegmentOnlyZeroAiInterpolationFallback(): void {
   assert.equal(extracted.hasNativeWordTimestamps, false, 'words[] yoksa interpolasyon bayrağı false olmalı');
   assert.equal(extracted.words.length, 12, 'Tüm kelimeler bölünmeli');
 
-  // Longer word ("olağanüstü") should get longer duration than short word ("Bu")
   const shortW = extracted.words[0];
   const longW = extracted.words[1];
   assert.equal(shortW.text, 'Bu');
@@ -192,7 +215,6 @@ function runTest2_SegmentOnlyZeroAiInterpolationFallback(): void {
     'Karakter ağırlıklı 0-AI interpolasyon uzun kelimeye daha fazla süre vermeli'
   );
 
-  // Monotonic non-overlapping words
   for (let i = 1; i < extracted.words.length; i++) {
     assert.ok(
       extracted.words[i].startSec >= extracted.words[i - 1].endSec,
@@ -208,40 +230,59 @@ function runTest2_SegmentOnlyZeroAiInterpolationFallback(): void {
   console.log('✓ Test 2 geçti: words[] olmayan eski segment verisinde 0-AI ağırlıklı interpolasyon fallback');
 }
 
-function runTest3_HighlightsDensityChapterGuardAndSceneOverrides(): void {
-  // 20 sentences spanning 120 seconds (every 6 seconds)
-  const texts = [
-    'M.Ö. 9600 yılında her şey başladı.', // 0-4s -> collides with intro chapter!
-    'Toprağın altında sessiz bir tepe yatıyordu.',
-    'Rüzgar her mevsim ovadan geçip giderdi.',
-    'Peki bu devasa taşları kim dikti?', // 18-22s -> strong question
-    'Çobanlar sürülerini bu yamaçlarda otlatırdı.',
-    'Güneş doğarken gölgeler uzamaya başlardı.',
-    '"Bu keşif insanlık tarihini tamamen değiştirdi!"', // 36-40s -> quote + emphasis
-    'Kazı ekibi toprağı sabırla temizlemeye devam etti.',
-    'Sıcak yaz günlerinde çalışmalar erken başlardı.',
-    'Bölüm ikinin tam başında 12 bin yıllık sır.', // 54-58s -> collides with chapter 2 at 54s!
-    'Her taş dikkatlice kayıt altına alınıyordu.',
-    'Tam 20 ton ağırlığındaki T biçimli sütunlar.', // 66-70s -> numbers + stat
-    'Vadi boyunca yürümek saatler alabiliyordu.',
-    'Köylüler eski zamanlardan kalan taşları bilirdi.',
-    'Nasıl oldu da avcı toplayıcılar bunu başardı?', // 84-88s -> question
-    'Akşamları gökyüzü berrak ve yıldızlı olurdu.',
-    'Araştırmacılar notlarını her gece gözden geçirirdi.',
-    'Bu alan dünyada bilinen en eski tapınaktı!', // 102-106s -> emphasis
-    'Zaman içinde yeni katmanlar ortaya çıkarıldı.',
-    'Sessiz tepenin öyküsü böylece dünyaya yayıldı.',
+function runTest3_CompleteSentencesOnlyNoFragmentsAndUserCheckboxes(): void {
+  // Realistic documentary spanning ~360s with fragments, long sentences, and punchy complete sentences
+  const entries: Array<{ start: number; end: number; text: string }> = [
+    // Collides with intro chapter (0..4.5s)
+    { start: 0.5, end: 3.5, text: 'M.Ö. 9600 yılında her şey başladı.' },
+    // HALF-SENTENCE FRAGMENTS — MUST NEVER BE SELECTED!
+    { start: 10.0, end: 13.0, text: 'Ona göre burası ıssız bir' },
+    { start: 16.0, end: 19.0, text: 'hatta insanlık henüz buğdayı' },
+    // Long sprawling sentence (> 9 words) — MUST NOT be chopped into fragments in highlights mode!
+    {
+      start: 22.0,
+      end: 31.0,
+      text: 'Yüzyıllar boyunca tarihçiler insanların önce tarımı öğrenip sonra köyler kurduğuna ve en sonunda tapınaklar yaptığına inanıyordu.',
+    },
+    // Punchy complete thesis (3 words) -> SHOULD BE SELECTED
+    { start: 35.0, end: 38.0, text: 'Avcı artık çiftçiydi.' },
+    // Plain short complete sentence -> candidate, user can manually toggle ON
+    { start: 46.0, end: 49.0, text: 'Rüzgar ovadan sessizce geçerdi.' },
+    // High-impact first milestone (`ilk tapınak`) -> SHOULD BE SELECTED
+    { start: 58.0, end: 62.0, text: 'İnsanlık ilk tapınağı burada inşa etti.' },
+    // Breakthrough question -> SHOULD BE SELECTED
+    { start: 82.0, end: 86.0, text: 'Peki bu devasa taşları kim dikti?' },
+    // Chapter 2 starts at 100s -> collides with 100..104s
+    { start: 100.5, end: 103.5, text: 'Tam 12 bin yıllık bir sır!' },
+    // First milestone (`ilk tarım`) -> SHOULD BE SELECTED
+    { start: 112.0, end: 116.0, text: 'İlk tarım bu bereketli vadide doğdu.' },
+    // Punchy complete thesis -> SHOULD BE SELECTED
+    { start: 138.0, end: 142.0, text: 'Göbeklitepe o kitabı ortadan ikiye yırttı.' },
+    // Quote -> SHOULD BE SELECTED
+    { start: 165.0, end: 169.0, text: '"Dışarıdaki dünya geride kalıyor." dedi.' },
+    // Another fragment without period -> MUST NEVER APPEAR
+    { start: 185.0, end: 188.0, text: 'büyük taş blokların arasında kalan' },
+    // Date/stat complete sentence -> SHOULD BE SELECTED
+    { start: 195.0, end: 199.0, text: 'Her sütun tam 20 ton ağırlığındaydı.' },
+    // First city (`ilk şehir`) -> SHOULD BE SELECTED
+    { start: 225.0, end: 229.0, text: 'İlk şehir bu inancın etrafında yükseldi.' },
+    // First writing (`ilk yazı`) -> SHOULD BE SELECTED
+    { start: 255.0, end: 259.0, text: 'İlk yazı binlerce yıl sonra ortaya çıktı.' },
+    // First time (`ilk kez`) -> SHOULD BE SELECTED
+    { start: 285.0, end: 289.0, text: 'Tarihte ilk kez kalıcı anıtlar dikildi.' },
+    // Final punchy complete sentence
+    { start: 315.0, end: 319.0, text: 'İnsanlık tarihi yeniden yazıldı!' },
   ];
 
-  const segments: TranscriptSegment[] = texts.map((text, idx) => ({
-    startSec: idx * 6.0,
-    endSec: idx * 6.0 + 3.8,
-    text,
+  const segments: TranscriptSegment[] = entries.map((e) => ({
+    startSec: e.start,
+    endSec: e.end,
+    text: e.text,
   }));
 
   const chapters: ChapterTitleEntry[] = [
     { id: 'ch1', startSec: 0.0, durationSec: 7.0, eyebrow: 'BÖLÜM 1', title: 'Giriş' },
-    { id: 'ch2', startSec: 54.0, durationSec: 7.0, eyebrow: 'BÖLÜM 2', title: 'Büyük Sır' },
+    { id: 'ch2', startSec: 100.0, durationSec: 7.0, eyebrow: 'BÖLÜM 2', title: 'Büyük Sır' },
   ];
 
   const scenes: TimelineScene[] = [
@@ -251,9 +292,9 @@ function runTest3_HighlightsDensityChapterGuardAndSceneOverrides(): void {
       filename: '01.png',
       cleanTitle: 'Giris',
       startSec: 0,
-      endSec: 60,
-      durationSec: 60,
-      renderDurationSec: 61,
+      endSec: 180,
+      durationSec: 180,
+      renderDurationSec: 181,
       zoomDirection: 'yakinlas',
       startScale: 1,
       endScale: 1.1,
@@ -263,11 +304,11 @@ function runTest3_HighlightsDensityChapterGuardAndSceneOverrides(): void {
       id: 'sc2',
       orderNumber: 2,
       filename: '02.png',
-      cleanTitle: 'Orta',
-      startSec: 60,
-      endSec: 120,
-      durationSec: 60,
-      renderDurationSec: 60,
+      cleanTitle: 'Sonuc',
+      startSec: 180,
+      endSec: 340,
+      durationSec: 160,
+      renderDurationSec: 160,
       zoomDirection: 'uzaklas',
       startScale: 1.1,
       endScale: 1,
@@ -275,35 +316,103 @@ function runTest3_HighlightsDensityChapterGuardAndSceneOverrides(): void {
     },
   ];
 
-  const allGroups = buildKineticCueGroups(segments, { mode: 'all', scenes, chapterTitles: chapters });
-  const highlightGroups = buildKineticCueGroups(segments, {
+  const candidates = getKineticHighlightCandidates(segments, { scenes, chapterTitles: chapters });
+  const autoHighlights = buildKineticCueGroups(segments, {
     mode: 'highlights',
     scenes,
     chapterTitles: chapters,
   });
 
-  const ratio = highlightGroups.length / allGroups.length;
+  // 1) ZERO fragments anywhere in candidates or autoHighlights!
+  for (const c of candidates) {
+    assert.ok(
+      !c.text.includes('Ona göre burası ıssız bir'),
+      `Yarım cümle aday olmamalı: ${c.text}`
+    );
+    assert.ok(
+      !c.text.includes('hatta insanlık henüz buğdayı'),
+      `Küçük harfli yarım parça aday olmamalı: ${c.text}`
+    );
+    assert.ok(
+      !c.text.includes('büyük taş blokların arasında kalan'),
+      `Noktasız yarım parça aday olmamalı: ${c.text}`
+    );
+    assert.ok(
+      /[.!?…]["'”’)\]]*$/.test(c.text),
+      `Her vurgu adayı tam cümle noktalama işaretiyle bitmeli: ${c.text}`
+    );
+  }
+
+  // 2) Key `ilk ...` & punchy thesis sentences ARE selected!
+  const selectedTexts = autoHighlights.map((g) => g.text);
   assert.ok(
-    ratio >= 0.18 && ratio <= 0.36,
-    `Highlights oranı ~%20-%35 aralığında olmalı, gelen: %${(ratio * 100).toFixed(1)} (${highlightGroups.length}/${allGroups.length})`
+    selectedTexts.some((t) => t.includes('ilk tapınağı')),
+    'ilk tapınak cümlesi otomatik seçilmeli'
+  );
+  assert.ok(
+    selectedTexts.some((t) => t.includes('İlk tarım')),
+    'ilk tarım cümlesi otomatik seçilmeli'
+  );
+  assert.ok(
+    selectedTexts.some((t) => t.includes('Göbeklitepe o kitabı ortadan ikiye yırttı.')),
+    'Çarpıcı tam tez cümlesi otomatik seçilmeli'
+  );
+  assert.ok(
+    selectedTexts.some((t) => t.includes('Peki bu devasa taşları kim dikti?')),
+    'Kırılma sorusu otomatik seçilmeli'
   );
 
-  // Check chapter title collision guard (first 4 seconds of chapters at 0s -> 0.5..4.5s and 54s -> 54..58s)
-  for (const g of highlightGroups) {
+  // 3) Respect chapter intro collision guard & >= 16s spacing
+  for (const g of autoHighlights) {
     assert.ok(!(g.startSec < 4.5 && g.endSec > 0), `Intro bölüm başlığıyla çakışmamalı: ${g.text}`);
-    assert.ok(!(g.startSec <= 58.0 && g.endSec >= 53.75), `Bölüm 2 başlığıyla çakışmamalı: ${g.text}`);
+    assert.ok(
+      !(g.startSec <= 104.0 && g.endSec >= 99.75),
+      `Bölüm 2 başlığıyla çakışmamalı: ${g.text}`
+    );
+  }
+  for (let i = 1; i < autoHighlights.length; i++) {
+    const gap = autoHighlights[i].startSec - autoHighlights[i - 1].endSec;
+    assert.ok(gap >= 15.9, `Vurgu cümleleri arası en az 16sn olmalı, gelen: ${gap.toFixed(2)}sn`);
   }
 
-  // Check minimum 6s spacing between consecutive highlights
-  for (let i = 1; i < highlightGroups.length; i++) {
-    const gap = highlightGroups[i].startSec - highlightGroups[i - 1].endSec;
-    assert.ok(gap >= 5.99, `Vurgu anları arası en az 6sn olmalı, gelen: ${gap.toFixed(2)}sn`);
-  }
+  // 4) User checkbox overrides (`highlightSelection`) reflect 1:1 in buildKineticCueGroups & ASS!
+  const removedCand = candidates.find((c) => c.isAutoSelected && c.text.includes('ilk tapınağı'));
+  const addedCand = candidates.find((c) => !c.isAutoSelected && c.text.includes('Rüzgar ovadan'));
+  assert.ok(removedCand, 'Kapatılacak otomatik seçili aday bulunmalı');
+  assert.ok(addedCand, 'Elle eklenecek seçilmemiş tam cümle adayı bulunmalı');
+
+  const userSelection = {
+    [removedCand.key]: false,
+    [addedCand.key]: true,
+  };
+  const customGroups = buildKineticCueGroups(segments, {
+    mode: 'highlights',
+    scenes,
+    chapterTitles: chapters,
+    highlightSelection: userSelection,
+  });
+  const customAss = generateKineticAss(customGroups);
+
+  assert.ok(
+    !customGroups.some((g) => g.text.includes('ilk tapınağı')),
+    'Kullanıcının tikini kapattığı cümle seçilmemeli'
+  );
+  assert.ok(
+    !customAss.includes('tapınağı'),
+    'Kullanıcının kapattığı cümle ASS çıktısına girmemeli'
+  );
+  assert.ok(
+    customGroups.some((g) => g.text.includes('Rüzgar ovadan sessizce geçerdi.')),
+    'Kullanıcının elle tiklediği tam cümle vurgulara eklenmeli'
+  );
+  assert.ok(
+    customAss.includes('Rüzgar') && customAss.includes('geçerdi.'),
+    'Kullanıcının elle tiklediği cümle ASS çıktısına birebir yansımalı'
+  );
 
   // Verify off mode returns empty
-  const offGroups = buildKineticCueGroups(segments, { mode: 'off', scenes, chapterTitles: chapters });
-  assert.equal(offGroups.length, 0, 'off modu boş dönmeli');
-  assert.equal(generateKineticAss(offGroups), '', 'off modu boş ASS dönmeli');
+  assert.equal(buildKineticCueGroups(segments, { mode: 'off', scenes }).length, 0);
+  assert.equal(generateKineticAss([]), '');
 
   // Verify per-scene force_off override
   const scenesWithForceOff: TimelineScene[] = scenes.map((sc, idx) =>
@@ -314,12 +423,12 @@ function runTest3_HighlightsDensityChapterGuardAndSceneOverrides(): void {
     scenes: scenesWithForceOff,
   });
   assert.ok(
-    filteredGroups.every((g) => g.startSec >= 60),
+    filteredGroups.every((g) => g.startSec >= 180),
     'force_off sahnesindeki gruplar tamamen hariç tutulmalı'
   );
 
   console.log(
-    `✓ Test 3 geçti: highlights modu (%${(ratio * 100).toFixed(1)}, ${highlightGroups.length}/${allGroups.length} grup) + bölüm başlığı çakışma koruması + sahne override`
+    `✓ Test 3 geçti: Yalnızca tam cümle seçici (${autoHighlights.length} kilit vurgu, 0 yarım parça, >=16sn ara) + kullanıcı tik aç/kapa ASS senkronu`
   );
 }
 
@@ -391,14 +500,11 @@ function runTest4_DoubleTextGuardOnHighlighterDocScenes(): void {
     },
   ];
 
-  // Default behavior: kinetic subtitles MUST be automatically skipped during highlighter_doc [10..25s]
   const allGroupsAuto = buildKineticCueGroups(segments, { mode: 'all', scenes });
   assert.ok(allGroupsAuto.length >= 2, 'Diğer sahnelerdeki gruplar kalmalı');
   assert.ok(
     allGroupsAuto.every((g) => g.endSec <= 10.05 || g.startSec >= 24.95),
-    `highlighter_doc [10..25s] aralığında kinetik altyazı gizlenmeli, sızan: ${JSON.stringify(
-      allGroupsAuto.filter((g) => g.endSec > 10.05 && g.startSec < 24.95)
-    )}`
+    'highlighter_doc [10..25s] aralığında kinetik altyazı gizlenmeli'
   );
 
   const highlightGroupsAuto = buildKineticCueGroups(segments, { mode: 'highlights', scenes });
@@ -407,7 +513,6 @@ function runTest4_DoubleTextGuardOnHighlighterDocScenes(): void {
     'highlights modunda da highlighter_doc aralığı gizlenmeli'
   );
 
-  // Explicit user override `kineticSubtitleOverride === 'force_on'` MUST re-enable subtitles on that scene
   const scenesForceOn = scenes.map((sc) =>
     sc.id === 'sc_doc' ? { ...sc, kineticSubtitleOverride: 'force_on' as const } : sc
   );
@@ -420,8 +525,8 @@ function runTest4_DoubleTextGuardOnHighlighterDocScenes(): void {
   console.log('✓ Test 4 geçti: highlighter_doc çift-metin koruması + force_on istisnası');
 }
 
-runTest1_DeepgramWordsActivePopAndTurkishChars();
+runTest1_SingleCapsuleThreeLayerAssAndTurkishChars();
 runTest2_SegmentOnlyZeroAiInterpolationFallback();
-runTest3_HighlightsDensityChapterGuardAndSceneOverrides();
+runTest3_CompleteSentencesOnlyNoFragmentsAndUserCheckboxes();
 runTest4_DoubleTextGuardOnHighlighterDocScenes();
 console.log('\nTÜM KİNETİK ALTYAZI TESTLERİ BAŞARIYLA GEÇTİ!');

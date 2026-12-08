@@ -226,15 +226,45 @@
   }
 
   .counter-number {
+    display: inline-flex;
+    align-items: baseline;
     font-family: Consolas, "Courier New", monospace;
     font-size: 98px;
     font-weight: 700;
+    line-height: 1.05;
     color: #F7D37A;
     text-shadow: 0 0 38px rgba(217, 155, 38, 0.38);
     letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
   }
   .counter-card.single .counter-number { font-size: 148px; }
   .counter-card.dense .counter-number { font-size: 72px; }
+
+  /* Vox Mechanical Rolling Odometer Digit Reel */
+  .odo-slot {
+    display: inline-block;
+    height: 1.05em;
+    overflow: hidden;
+    vertical-align: bottom;
+    position: relative;
+  }
+  .odo-reel {
+    display: flex;
+    flex-direction: column;
+    will-change: transform;
+  }
+  .odo-reel span {
+    display: block;
+    height: 1.05em;
+    line-height: 1.05em;
+    text-align: center;
+  }
+  .odo-sep {
+    display: inline-block;
+    height: 1.05em;
+    line-height: 1.05em;
+    padding: 0 0.02em;
+  }
 
   .counter-unit {
     font-size: 30px;
@@ -322,9 +352,63 @@
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeOutQuart(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 4); }
   function easeInOutCubic(x) {
     const t = clamp01(x);
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  /**
+   * Builds a deterministic Vox-style rolling mechanical odometer DOM inside `containerEl`
+   * matching the formatted target string (e.g. "12.500" or "72,4").
+   */
+  function createOdometerDisplay(containerEl, targetValue, decimals) {
+    containerEl.innerHTML = "";
+    const formatted = formatNumber(targetValue, decimals);
+    const digitSlots = [];
+    let digitOrdinal = 0;
+
+    for (let i = 0; i < formatted.length; i++) {
+      const ch = formatted[i];
+      if (ch >= "0" && ch <= "9") {
+        const targetDigit = Number(ch);
+        const slot = document.createElement("span");
+        slot.className = "odo-slot";
+        const reel = document.createElement("span");
+        reel.className = "odo-reel";
+        // Populate 20 digits (0..9 repeated twice) so multi-turn roll stays seamless
+        for (let d = 0; d < 20; d++) {
+          const sp = document.createElement("span");
+          sp.textContent = String(d % 10);
+          reel.appendChild(sp);
+        }
+        slot.appendChild(reel);
+        containerEl.appendChild(slot);
+        digitSlots.push({ reel, targetDigit, ordinal: digitOrdinal });
+        digitOrdinal += 1;
+      } else {
+        const sep = document.createElement("span");
+        sep.className = "odo-sep";
+        sep.textContent = ch;
+        containerEl.appendChild(sep);
+      }
+    }
+
+    return {
+      update(progress) {
+        const p = easeOutQuart(progress);
+        const totalSlots = Math.max(1, digitSlots.length);
+        for (let i = 0; i < digitSlots.length; i++) {
+          const ds = digitSlots[i];
+          // Lower-order right-hand digits spin slightly more turns like a real mechanical odometer
+          const placeFactor = (ds.ordinal + 1) / totalSlots;
+          const extraTurns = placeFactor >= 0.65 ? 10 : 0;
+          const localP = easeOutQuart(clamp01((progress - i * 0.04) / Math.max(0.35, 1 - i * 0.04)));
+          const pos = (ds.targetDigit + extraTurns) * localP;
+          ds.reel.style.transform = `translate3d(0, ${(-pos * 1.05).toFixed(4)}em, 0)`;
+        }
+      }
+    };
   }
 
   function svgEl(tag, attrs, textContent) {
@@ -376,10 +460,17 @@
     const defs = svgEl("defs");
 
     const barGrad = svgEl("linearGradient", { id: "barGrad", x1: "0%", y1: "100%", x2: "0%", y2: "0%" });
-    barGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#7D4E0D", "stop-opacity": "0.85" }));
-    barGrad.appendChild(svgEl("stop", { offset: "55%", "stop-color": "#D99B26", "stop-opacity": "0.95" }));
+    barGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#7D4E0D", "stop-opacity": "0.90" }));
+    barGrad.appendChild(svgEl("stop", { offset: "55%", "stop-color": "#E2A528", "stop-opacity": "0.98" }));
     barGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#FBE08C", "stop-opacity": "1" }));
     defs.appendChild(barGrad);
+
+    // Refined editorial slate gradient for non-peak bars so the single gold peak bar pops Vox-style
+    const barMutedGrad = svgEl("linearGradient", { id: "barMutedGrad", x1: "0%", y1: "100%", x2: "0%", y2: "0%" });
+    barMutedGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#263246", "stop-opacity": "0.86" }));
+    barMutedGrad.appendChild(svgEl("stop", { offset: "65%", "stop-color": "#3C4E68", "stop-opacity": "0.94" }));
+    barMutedGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#586E8C", "stop-opacity": "0.98" }));
+    defs.appendChild(barMutedGrad);
 
     const areaGrad = svgEl("linearGradient", { id: "areaGrad", x1: "0%", y1: "0%", x2: "0%", y2: "100%" });
     areaGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#D99B26", "stop-opacity": "0.38" }));
@@ -434,10 +525,16 @@
     const n = items.length;
     const slotW = plot.width / n;
     const barW = Math.min(160, Math.max(52, slotW * 0.52));
+    // Identify single signature gold accent bar (highest value, or explicitly flagged)
+    let peakIdx = 0;
+    for (let i = 1; i < n; i++) {
+      if (items[i].value >= items[peakIdx].value) peakIdx = i;
+    }
 
     state.barNodes = [];
 
     items.forEach((item, idx) => {
+      const isPeak = idx === peakIdx;
       const cx = plot.left + slotW * (idx + 0.5);
       const x = cx - barW / 2;
       const targetH = Math.max(4, (Math.max(0, item.value) / maxAxisVal) * plot.height);
@@ -458,7 +555,7 @@
         width: barW,
         height: 0,
         rx: 5,
-        fill: "url(#barGrad)"
+        fill: isPeak ? "url(#barGrad)" : "url(#barMutedGrad)"
       });
       svg.appendChild(rect);
 
@@ -466,9 +563,9 @@
         x,
         y: plot.bottom,
         width: barW,
-        height: 4,
+        height: isPeak ? 5 : 3,
         rx: 2,
-        fill: "#FFF4CC",
+        fill: isPeak ? "#FFF4CC" : "#D9A441",
         opacity: 0
       });
       svg.appendChild(cap);
@@ -476,9 +573,9 @@
       const valText = svgEl("text", {
         x: cx,
         y: plot.bottom - 16,
-        fill: "#FCE4A6",
+        fill: isPeak ? "#FCE4A6" : "#DCE4F0",
         "font-family": "Consolas, monospace",
-        "font-size": n > 6 ? "20" : "24",
+        "font-size": n > 6 ? "20" : isPeak ? "26" : "23",
         "font-weight": "700",
         "text-anchor": "middle",
         opacity: 0
@@ -636,7 +733,7 @@
       row.className = "counter-value-row";
       const numEl = document.createElement("span");
       numEl.className = "counter-number";
-      numEl.textContent = "0";
+      const odo = createOdometerDisplay(numEl, item.value, decimals);
       row.appendChild(numEl);
 
       if (unit) {
@@ -660,6 +757,7 @@
       state.counterNodes.push({
         card,
         numEl,
+        odo,
         fill,
         value: item.value,
         fillTargetPct: Math.max(18, Math.min(100, (Math.abs(item.value) / maxVal) * 100)),
@@ -794,7 +892,8 @@
       const barDur = Math.max(0.35, animSpan - stagger * Math.max(0, n - 1));
 
       state.barNodes.forEach((b, idx) => {
-        const bp = easeOutCubic(clamp01((t - (animStart + idx * stagger)) / barDur));
+        const rawP = clamp01((t - (animStart + idx * stagger)) / barDur);
+        const bp = easeOutQuart(rawP);
         const h = b.targetH * bp;
         const y = b.bottomY - h;
         b.rect.setAttribute("y", y.toFixed(2));
@@ -802,13 +901,14 @@
         b.cap.setAttribute("y", Math.max(0, y).toFixed(2));
         b.cap.setAttribute("opacity", bp > 0.05 ? "0.95" : "0");
 
+        // Ease-out odometer number climb (0 -> target)
         const curVal = b.value * bp;
         const label = b.unit
           ? `${formatNumber(curVal, b.decimals)} ${b.unit}`
           : formatNumber(curVal, b.decimals);
         b.valText.textContent = label;
         b.valText.setAttribute("y", (y - 16).toFixed(2));
-        b.valText.setAttribute("opacity", clamp01(bp * 2.2).toFixed(4));
+        b.valText.setAttribute("opacity", clamp01(bp * 2.4).toFixed(4));
       });
     } else if (state.chartType === "line") {
       const lp = easeInOutCubic(clamp01((t - animStart) / animSpan));
@@ -819,7 +919,7 @@
         state.areaPath.setAttribute("opacity", (easeOutCubic(lp) * 0.92).toFixed(4));
       }
       state.lineDots.forEach((dot) => {
-        const revealP = easeOutCubic(clamp01((lp - dot.fracX * 0.94 + 0.04) / 0.14));
+        const revealP = easeOutQuart(clamp01((lp - dot.fracX * 0.94 + 0.04) / 0.16));
         dot.g.setAttribute("opacity", revealP.toFixed(4));
         if (dot.pillText) {
           const curVal = dot.value * revealP;
@@ -831,12 +931,16 @@
     } else if (state.chartType === "counter") {
       const n = state.counterNodes.length;
       const stagger = n > 1 ? Math.min(0.18, (animSpan * 0.25) / (n - 1)) : 0;
-      const cDur = Math.max(0.45, animSpan - stagger * Math.max(0, n - 1));
+      const cDur = Math.max(0.55, animSpan - stagger * Math.max(0, n - 1));
 
       state.counterNodes.forEach((cn, idx) => {
-        const cp = easeOutCubic(clamp01((t - (animStart + idx * stagger)) / cDur));
-        const curVal = cn.value * cp;
-        cn.numEl.textContent = formatNumber(curVal, cn.decimals);
+        const rawP = clamp01((t - (animStart + idx * stagger)) / cDur);
+        const cp = easeOutQuart(rawP);
+        if (cn.odo) {
+          cn.odo.update(rawP);
+        } else {
+          cn.numEl.textContent = formatNumber(cn.value * cp, cn.decimals);
+        }
         cn.fill.style.width = `${(cn.fillTargetPct * cp).toFixed(2)}%`;
         cn.card.style.opacity = clamp01(cp * 3.0 + 0.15).toFixed(4);
         cn.card.style.transform = `translate3d(0, ${((1 - Math.min(1, cp * 2.5)) * 18).toFixed(2)}px, 0)`;

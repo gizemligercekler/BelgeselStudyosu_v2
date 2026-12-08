@@ -14,6 +14,7 @@ import {
   EditorSettings,
   formatActiveLlmLabel,
   GeneratedScenePlanItem,
+  KineticHighlightSelectionMap,
   KineticSubtitleMode,
   PersistedSession,
   PersistedUserPreferences,
@@ -406,6 +407,11 @@ export default function App() {
     }
     return DEFAULT_STUDIO_DEFAULTS.kineticSubtitleMode;
   });
+  const [kineticHighlightSelection, setKineticHighlightSelection] =
+    useState<KineticHighlightSelectionMap>(() => {
+      const raw = saved?.kineticHighlightSelection;
+      return raw && typeof raw === 'object' ? { ...raw } : {};
+    });
   const [selectiveSubtitles, setSelectiveSubtitles] = useState<DialogueSubtitleEntry[]>(
     Array.isArray(saved?.selectiveSubtitles) ? saved.selectiveSubtitles : []
   );
@@ -742,6 +748,7 @@ export default function App() {
         zoomSpeedPerSec,
         burnSubtitles,
         kineticSubtitleMode,
+        kineticHighlightSelection,
         subtitleSourceMode,
         subtitleStyle,
         selectiveSubtitles,
@@ -767,6 +774,7 @@ export default function App() {
     zoomSpeedPerSec,
     burnSubtitles,
     kineticSubtitleMode,
+    kineticHighlightSelection,
     subtitleSourceMode,
     subtitleStyle,
     selectiveSubtitles,
@@ -1425,6 +1433,7 @@ export default function App() {
     handleClearTimingPlan();
     setTotalAudioDuration(0);
     setTranscriptSegments([]);
+    setKineticHighlightSelection({});
     setSelectiveSubtitles([]);
     setSelectiveSrtFileName('');
     setChapterTitles([]);
@@ -2015,6 +2024,7 @@ export default function App() {
             zoomSpeedPerSec={zoomSpeedPerSec}
             burnSubtitles={burnSubtitles}
             kineticSubtitleMode={kineticSubtitleMode}
+            kineticHighlightSelection={kineticHighlightSelection}
             subtitleStyle={subtitleStyle}
             subtitleSourceLabel={activeSubtitleSourceLabel}
             burnChapterTitles={burnChapterTitles}
@@ -2076,6 +2086,7 @@ export default function App() {
             zoomSpeedPerSec={zoomSpeedPerSec}
             burnSubtitles={burnSubtitles}
             kineticSubtitleMode={kineticSubtitleMode}
+            kineticHighlightSelection={kineticHighlightSelection}
             transcriptSegments={transcriptSegments}
             selectiveSubtitles={selectiveSubtitles}
             subtitleSourceMode={subtitleSourceMode}
@@ -2094,6 +2105,7 @@ export default function App() {
             onChangeAudioFileName={setAudioFileName}
             onToggleSubtitles={handleToggleClassicSubtitles}
             onChangeKineticSubtitleMode={handleChangeKineticSubtitleMode}
+            onChangeKineticHighlightSelection={setKineticHighlightSelection}
             onChangeSubtitleSourceMode={setSubtitleSourceMode}
             onChangeSubtitleStyle={setSubtitleStyle}
             onToggleChapterTitles={setBurnChapterTitles}

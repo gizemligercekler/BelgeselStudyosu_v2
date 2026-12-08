@@ -366,6 +366,8 @@ export interface TranscriptSegment {
 
 export type KineticSubtitleMode = 'off' | 'highlights' | 'all';
 export type KineticSubtitleSceneOverride = 'auto' | 'force_on' | 'force_off';
+/** Maps deterministic kinetic highlight candidate keys -> explicit user enabled/disabled override */
+export type KineticHighlightSelectionMap = Record<string, boolean>;
 
 export interface TimingPlanEntry {
   orderNumber: number;
@@ -642,6 +644,7 @@ export interface PersistedSession {
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
   kineticSubtitleMode?: KineticSubtitleMode;
+  kineticHighlightSelection?: KineticHighlightSelectionMap;
   subtitleSourceMode?: SubtitleSourceMode;
   subtitleStyle?: SubtitleStyleConfig;
   selectiveSubtitles?: DialogueSubtitleEntry[];

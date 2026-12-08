@@ -43,6 +43,7 @@ import {
   ChapterTitleStyleConfig,
   DEFAULT_BRAND_PACKAGING,
   DialogueSubtitleEntry,
+  KineticHighlightSelectionMap,
   KineticSubtitleMode,
   RealSfxConfig,
   SfxEvent,
@@ -66,6 +67,7 @@ import {
   buildKineticCueGroups,
   extractTimedWordsFromSegments,
   generateKineticAss,
+  getKineticHighlightCandidates,
 } from '../utils/kineticSubtitles';
 import { chaptersToTxt, segmentsToSrt } from '../utils/mediaUtils';
 import {
@@ -110,6 +112,7 @@ interface Step3ExportProps {
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
   kineticSubtitleMode?: KineticSubtitleMode;
+  kineticHighlightSelection?: KineticHighlightSelectionMap;
   transcriptSegments: TranscriptSegment[];
   selectiveSubtitles: DialogueSubtitleEntry[];
   subtitleSourceMode: SubtitleSourceMode;
@@ -128,6 +131,7 @@ interface Step3ExportProps {
   onChangeAudioFileName: (name: string) => void;
   onToggleSubtitles: (enabled: boolean) => void;
   onChangeKineticSubtitleMode?: (mode: KineticSubtitleMode) => void;
+  onChangeKineticHighlightSelection?: (next: KineticHighlightSelectionMap) => void;
   onChangeSubtitleSourceMode: (mode: SubtitleSourceMode) => void;
   onChangeSubtitleStyle: (style: SubtitleStyleConfig) => void;
   onToggleChapterTitles: (enabled: boolean) => void;
@@ -155,6 +159,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   zoomSpeedPerSec,
   burnSubtitles,
   kineticSubtitleMode = 'highlights',
+  kineticHighlightSelection = {},
   transcriptSegments,
   selectiveSubtitles,
   subtitleSourceMode,
@@ -173,6 +178,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onChangeAudioFileName,
   onToggleSubtitles,
   onChangeKineticSubtitleMode,
+  onChangeKineticHighlightSelection,
   onChangeSubtitleSourceMode,
   onChangeSubtitleStyle,
   onToggleChapterTitles,
@@ -200,6 +206,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const uploadedAudioSigRef = useRef<{ sig: string; savedFilename: string } | null>(null);
   const [activeTab, setActiveTab] = useState<PreviewTab>('readme');
   const [showStyleEditor, setShowStyleEditor] = useState(true);
+  const [showKineticHighlightEditor, setShowKineticHighlightEditor] = useState(false);
+  const [showAllShortCompleteSentences, setShowAllShortCompleteSentences] = useState(false);
   const [showChapterListEditor, setShowChapterListEditor] = useState(false);
   const [chapterTimeDrafts, setChapterTimeDrafts] = useState<Record<string, string>>({});
   const [draggedChapterId, setDraggedChapterId] = useState<string | null>(null);
@@ -761,14 +769,48 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     [kineticSourceSegments]
   );
 
+  const kineticHighlightCandidates = useMemo(() => {
+    if (kineticSourceSegments.length === 0) return [];
+    return getKineticHighlightCandidates(kineticSourceSegments, {
+      scenes,
+      chapterTitles,
+      highlightSelection: kineticHighlightSelection,
+    });
+  }, [kineticSourceSegments, scenes, chapterTitles, kineticHighlightSelection]);
+
   const kineticCueGroups = useMemo(() => {
     if (kineticSubtitleMode === 'off' || kineticSourceSegments.length === 0) return [];
     return buildKineticCueGroups(kineticSourceSegments, {
       mode: kineticSubtitleMode,
       scenes,
       chapterTitles,
+      highlightSelection: kineticHighlightSelection,
     });
-  }, [kineticSubtitleMode, kineticSourceSegments, scenes, chapterTitles]);
+  }, [kineticSubtitleMode, kineticSourceSegments, scenes, chapterTitles, kineticHighlightSelection]);
+
+  const kineticHighlightOverrideCount = useMemo(
+    () => Object.keys(kineticHighlightSelection || {}).length,
+    [kineticHighlightSelection]
+  );
+
+  const visibleKineticCandidates = useMemo(() => {
+    if (showAllShortCompleteSentences) return kineticHighlightCandidates;
+    return kineticHighlightCandidates.filter(
+      (c) => c.isSelected || c.isAutoSelected || kineticHighlightSelection[c.key] !== undefined
+    );
+  }, [kineticHighlightCandidates, showAllShortCompleteSentences, kineticHighlightSelection]);
+
+  const handleToggleKineticHighlight = (key: string, nextChecked: boolean) => {
+    if (!onChangeKineticHighlightSelection) return;
+    onChangeKineticHighlightSelection({
+      ...(kineticHighlightSelection || {}),
+      [key]: nextChecked,
+    });
+  };
+
+  const handleResetKineticHighlights = () => {
+    onChangeKineticHighlightSelection?.({});
+  };
 
   const kineticAssStr = useMemo(
     () => (kineticCueGroups.length > 0 ? generateKineticAss(kineticCueGroups) : ''),
@@ -2231,7 +2273,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 </span>
               </div>
               <p className="mt-0.5 text-[10px] text-[#94A3B8]">
-                Alıntı, soru, tarih ve vurucu anlarda altın kelime vurgusu (~%20–30)
+                Yalnızca tam &amp; çarpıcı kilit cümleler (~12–22 vurgu · 15–20sn ara)
               </p>
             </button>
 
@@ -2267,8 +2309,139 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   : '0-AI ağırlıklı kelime-zaman dağıtıcısı aktif'}
               </span>
               <span className="text-[10px] text-[#CBD5E1]">
-                Modern kutulu (word-pill) 58px stil · Belge sahnelerinde otomatik gizlenir
+                Tek-kapsül 42px kompakt stil · Belge sahnelerinde otomatik gizlenir
               </span>
+            </div>
+          )}
+
+          {/* Render Öncesi Vurgu Seçim & Düzenleme Paneli (Yalnızca highlights modunda) */}
+          {kineticSubtitleMode === 'highlights' && hasKineticAvailable && (
+            <div className="rounded-md border border-white/[0.08] bg-[#101622]/90">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowKineticHighlightEditor((v) => !v)}
+                  className="flex items-center gap-2 text-left text-xs font-semibold text-[#FEF3C7] transition-colors hover:text-[#F5C451]"
+                >
+                  <span>
+                    🎯 Vurgulanacak Kilit Cümleler ({kineticCueGroups.length} seçili)
+                  </span>
+                  <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-normal text-[#94A3B8]">
+                    {kineticHighlightCandidates.length} tam cümle adayı
+                  </span>
+                  {showKineticHighlightEditor ? (
+                    <ChevronUp className="h-3.5 w-3.5 text-[#94A3B8]" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 text-[#94A3B8]" />
+                  )}
+                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {kineticHighlightOverrideCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleResetKineticHighlights}
+                      className="rounded border border-white/[0.1] bg-[#161F2E] px-2 py-1 text-[10px] font-medium text-[#CBD5E1] transition-colors hover:border-[#F5C451]/40 hover:text-[#FEF3C7]"
+                    >
+                      Otomatik Seçime Sıfırla
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowKineticHighlightEditor((v) => !v)}
+                    className="rounded border border-[#F5C451]/35 bg-[#F5C451]/10 px-2.5 py-1 text-[10px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#F5C451]/20"
+                  >
+                    {showKineticHighlightEditor ? 'Listeyi Gizle' : 'Düzenle'}
+                  </button>
+                </div>
+              </div>
+
+              {showKineticHighlightEditor && (
+                <div className="space-y-2.5 border-t border-white/[0.06] px-3 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <p className="text-[#94A3B8]">
+                      Yarım cümleler otomatik elenir. Render öncesi tek tıkla istediğiniz kilit cümleyi açıp kapatabilirsiniz.
+                    </p>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-white/[0.09] bg-[#141C2B] px-2.5 py-1 text-[11px] font-medium text-[#E2E8F0] hover:border-[#F5C451]/45">
+                      <input
+                        type="checkbox"
+                        checked={showAllShortCompleteSentences}
+                        onChange={(e) => setShowAllShortCompleteSentences(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#F5B82E]"
+                      />
+                      <span>
+                        Tüm Kısa Tam Cümleleri Göster ({kineticHighlightCandidates.length})
+                      </span>
+                    </label>
+                  </div>
+
+                  {visibleKineticCandidates.length === 0 ? (
+                    <p className="rounded border border-white/[0.05] bg-[#0B0F17]/60 px-3 py-2 text-[11px] text-[#94A3B8]">
+                      Bu transkriptte 2–8 kelimelik tam vurgu cümlesi bulunamadı.
+                    </p>
+                  ) : (
+                    <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
+                      {visibleKineticCandidates.map((cand) => {
+                        const reasonLabelMap: Record<string, string> = {
+                          ilk_donum: 'İlk / Dönüm',
+                          alinti: 'Alıntı',
+                          soru: 'Soru',
+                          tarih_sayi: 'Tarih / Sayı',
+                          keskin_tez: 'Keskin Tez',
+                          kisa_tez: 'Kısa Tez',
+                          animasyon_ani: 'Animasyon',
+                          sahne_zorunlu: 'Sahne Zorunlu',
+                        };
+                        const topReasons = cand.highlightReasons
+                          .slice(0, 2)
+                          .map((r) => reasonLabelMap[r] || r);
+                        const isManualOn =
+                          !cand.isAutoSelected && cand.isSelected;
+                        return (
+                          <label
+                            key={cand.key}
+                            className={`flex cursor-pointer items-center gap-2.5 rounded border px-2.5 py-1.5 text-[11px] transition-colors ${
+                              cand.isSelected
+                                ? 'border-[#F5B82E]/35 bg-[#F5B82E]/[0.08] text-[#F8FAFC]'
+                                : 'border-white/[0.05] bg-[#0B0F17]/55 text-[#94A3B8] hover:border-white/[0.12] hover:text-[#CBD5E1]'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={cand.isSelected}
+                              onChange={(e) =>
+                                handleToggleKineticHighlight(cand.key, e.target.checked)
+                              }
+                              className="h-3.5 w-3.5 shrink-0 accent-[#F5B82E]"
+                            />
+                            <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#F5C451]">
+                              {formatMMSS(cand.startSec)}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate font-medium">
+                              &ldquo;{cand.text}&rdquo;
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1">
+                              {isManualOn && (
+                                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+                                  Elle Eklendi
+                                </span>
+                              )}
+                              {topReasons.map((lbl) => (
+                                <span
+                                  key={lbl}
+                                  className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[9px] text-[#CBD5E1]"
+                                >
+                                  {lbl}
+                                </span>
+                              ))}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
