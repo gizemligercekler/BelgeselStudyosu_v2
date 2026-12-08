@@ -495,7 +495,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       : scene.era || scene.cleanTitle
   );
   const [paperStyle, setPaperStyle] = useState<'parchment_dark' | 'archive_light'>(
-    rawData.paperStyle === 'archive_light' ? 'archive_light' : 'parchment_dark'
+    rawData.paperStyle === 'parchment_dark' ? 'parchment_dark' : 'archive_light'
   );
   const [excerpt, setExcerpt] = useState<string>(
     typeof rawData.excerpt === 'string' && rawData.excerpt

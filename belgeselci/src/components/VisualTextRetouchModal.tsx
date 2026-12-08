@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
+  Check,
   CheckCircle2,
   Clock,
   Code2,
   ExternalLink,
   Eye,
+  Highlighter,
   Image as ImageIcon,
   Loader2,
   Palette,
@@ -14,7 +16,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { TimelineScene } from '../types/editor';
+import { SceneMotionSpec, TimelineScene } from '../types/editor';
 import { formatMMSS, resolveSceneMediaType } from '../utils/timelineMath';
 import {
   buildProjectMediaUrl,
@@ -41,6 +43,7 @@ interface VisualTextRetouchModalProps {
   onRunVisionAudit: () => void;
   onJumpToScene: (scene: TimelineScene) => void;
   onEditMotionSceneText: (scene: TimelineScene) => void;
+  onSaveMotionSpec?: (scene: TimelineScene, nextSpec: SceneMotionSpec) => void;
   onOpenAiBotTools: () => void;
   onReattachLocalImages: () => void;
 }
@@ -51,6 +54,87 @@ function isCustomHtmlScene(scene: TimelineScene): boolean {
   return Boolean(
     spec?.template === 'custom_html' || spec?.customHtmlPath || spec?.inlineHtml
   );
+}
+
+function isHighlighterDocScene(scene: TimelineScene): boolean {
+  if (resolveSceneMediaType(scene) !== 'motion_graphic' || isCustomHtmlScene(scene)) {
+    return false;
+  }
+  return scene.motionSpec?.template === 'highlighter_doc';
+}
+
+function extractHighlighterInitialState(scene: TimelineScene): {
+  excerpt: string;
+  highlight: string;
+} {
+  const data = (scene.motionSpec?.data || {}) as Record<string, unknown>;
+  const excerpt =
+    (typeof data.excerpt === 'string' && data.excerpt.trim()) ||
+    (typeof data.quote === 'string' && data.quote.trim()) ||
+    scene.transcriptSnippet ||
+    scene.matchedExcerpt ||
+    scene.cleanTitle ||
+    '';
+  const list: string[] = [];
+  if (Array.isArray(data.highlights)) {
+    for (const h of data.highlights) {
+      const s = String(h || '').trim();
+      if (s) list.push(s);
+    }
+  }
+  if (list.length === 0) {
+    for (const k of ['highlight', 'highlightText', 'highlightWords'] as const) {
+      const v = data[k];
+      if (typeof v === 'string' && v.trim()) {
+        list.push(v.trim());
+        break;
+      }
+    }
+  }
+  return { excerpt, highlight: list.join(', ') };
+}
+
+function renderHighlightedPreview(excerpt: string, highlightInput: string): React.ReactNode {
+  const phrases = highlightInput
+    .split(/\r?\n|,/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+  if (!excerpt || phrases.length === 0) return excerpt;
+
+  const lower = excerpt.toLocaleLowerCase('tr-TR');
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (const p of phrases) {
+    const pos = lower.indexOf(p.toLocaleLowerCase('tr-TR'));
+    if (pos >= 0) {
+      const end = pos + p.length;
+      if (!ranges.some((r) => !(end <= r.start || pos >= r.end))) {
+        ranges.push({ start: pos, end });
+      }
+    }
+  }
+  if (ranges.length === 0) return excerpt;
+  ranges.sort((a, b) => a.start - b.start);
+
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  ranges.forEach((r, idx) => {
+    if (r.start > cursor) {
+      nodes.push(<span key={`t-${idx}`}>{excerpt.slice(cursor, r.start)}</span>);
+    }
+    nodes.push(
+      <mark
+        key={`h-${idx}`}
+        className="rounded-sm bg-amber-400/35 px-1 py-0.5 font-medium text-amber-100"
+      >
+        {excerpt.slice(r.start, r.end)}
+      </mark>
+    );
+    cursor = r.end;
+  });
+  if (cursor < excerpt.length) {
+    nodes.push(<span key="tail">{excerpt.slice(cursor)}</span>);
+  }
+  return nodes;
 }
 
 export const VisualTextRetouchModal: React.FC<VisualTextRetouchModalProps> = ({
@@ -69,17 +153,28 @@ export const VisualTextRetouchModal: React.FC<VisualTextRetouchModalProps> = ({
   onRunVisionAudit,
   onJumpToScene,
   onEditMotionSceneText,
+  onSaveMotionSpec,
   onOpenAiBotTools,
   onReattachLocalImages,
 }) => {
   const [activeTab, setActiveTab] = useState<RetouchModalTab>(initialTab);
   const [showOtherMotionTemplates, setShowOtherMotionTemplates] = useState(false);
+  const [hlDrafts, setHlDrafts] = useState<Record<string, { excerpt: string; highlight: string }>>({});
+  const [savedHlSceneIds, setSavedHlSceneIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (open) {
       setActiveTab(initialTab);
+      const nextDrafts: Record<string, { excerpt: string; highlight: string }> = {};
+      for (const sc of scenes) {
+        if (isHighlighterDocScene(sc)) {
+          nextDrafts[sc.id] = extractHighlighterInitialState(sc);
+        }
+      }
+      setHlDrafts(nextDrafts);
+      setSavedHlSceneIds({});
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, scenes]);
 
   useEffect(() => {
     if (!open) return;
@@ -95,10 +190,18 @@ export const VisualTextRetouchModal: React.FC<VisualTextRetouchModalProps> = ({
     [scenes]
   );
 
+  const highlighterDocScenes = useMemo(
+    () => scenes.filter((sc) => isHighlighterDocScene(sc)),
+    [scenes]
+  );
+
   const otherMotionScenes = useMemo(
     () =>
       scenes.filter(
-        (sc) => resolveSceneMediaType(sc) === 'motion_graphic' && !isCustomHtmlScene(sc)
+        (sc) =>
+          resolveSceneMediaType(sc) === 'motion_graphic' &&
+          !isCustomHtmlScene(sc) &&
+          !isHighlighterDocScene(sc)
       ),
     [scenes]
   );
@@ -205,9 +308,9 @@ export const VisualTextRetouchModal: React.FC<VisualTextRetouchModalProps> = ({
             }`}
           >
             <Code2 className="h-3.5 w-3.5" />
-            <span>Animasyon Metinleri (custom_html)</span>
+            <span>Animasyon Metinleri &amp; Vurgu</span>
             <span className="rounded-full bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px]">
-              {customHtmlScenes.length}
+              {customHtmlScenes.length + highlighterDocScenes.length}
             </span>
           </button>
         </div>
@@ -401,18 +504,171 @@ export const VisualTextRetouchModal: React.FC<VisualTextRetouchModalProps> = ({
             </div>
           ) : (
             <div className="space-y-5">
-              {/* Custom HTML Easy Text Editor Quick Access */}
+              {/* Custom HTML & Highlighter Quick Text Editor */}
               <div className="rounded-lg border border-violet-400/25 bg-violet-950/15 px-4 py-3 text-xs text-violet-100">
                 <p className="font-medium">
-                  ✍️ 0-AI Kolay Metin Düzenleyici — API harcamadan hızlı metin rötuşu
+                  ✍️ 0-AI Kolay Metin &amp; Vurgu Düzenleyici — API harcamadan hızlı rötuş
                 </p>
                 <p className="mt-0.5 text-[11px] text-violet-200/80">
-                  Bir <code className="rounded bg-black/30 px-1 py-0.5 font-mono">custom_html</code> kartına
-                  tıkladığınızda ilgili sahneye kaydırılır ve Kolay Metin Düzenleyici doğrudan açılır.
+                  Belge vurgu (<code className="rounded bg-black/30 px-1 py-0.5 font-mono">highlighter_doc</code>)
+                  sahnelerinin alıntı ve fosforlu vurgu ifadesini doğrudan buradan güncelleyebilir,{' '}
+                  <code className="rounded bg-black/30 px-1 py-0.5 font-mono">custom_html</code> kartlarında
+                  Kolay Metin Düzenleyici&apos;yi tek tıkla açabilirsiniz.
                 </p>
               </div>
 
-              {customHtmlScenes.length === 0 ? (
+              {/* Highlighter Document Quick Inline Editor */}
+              {highlighterDocScenes.length > 0 && (
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Highlighter className="h-4 w-4 text-amber-300" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-amber-200">
+                      Belge Vurgu Sahneleri — highlighter_doc ({highlighterDocScenes.length})
+                    </h3>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3">
+                    {highlighterDocScenes.map((scene) => {
+                      const draft = hlDrafts[scene.id] || extractHighlighterInitialState(scene);
+                      const isSaved = Boolean(savedHlSceneIds[scene.id]);
+                      const parsedHighlights = draft.highlight
+                        .split(/\r?\n|,/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const hasMatchInExcerpt =
+                        parsedHighlights.length === 0 ||
+                        parsedHighlights.some((h) =>
+                          draft.excerpt.toLocaleLowerCase('tr-TR').includes(h.toLocaleLowerCase('tr-TR'))
+                        );
+
+                      const handleQuickSave = () => {
+                        if (!onSaveMotionSpec) return;
+                        const prevSpec = scene.motionSpec || { template: 'highlighter_doc', data: {} };
+                        const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+                        const nextSpec: SceneMotionSpec = {
+                          ...prevSpec,
+                          template: 'highlighter_doc',
+                          data: {
+                            ...prevData,
+                            excerpt: draft.excerpt.trim() || scene.cleanTitle,
+                            highlights: parsedHighlights,
+                          },
+                        };
+                        onSaveMotionSpec(scene, nextSpec);
+                        setSavedHlSceneIds((prev) => ({ ...prev, [scene.id]: true }));
+                      };
+
+                      return (
+                        <div
+                          key={scene.id}
+                          className="space-y-3 rounded-xl border border-amber-400/30 bg-[#131924] p-4"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="shrink-0 font-mono text-xs font-bold text-[#D99B26]">
+                                #{scene.orderNumber}
+                              </span>
+                              <h4 className="truncate text-sm font-semibold text-[#F1F5F9]">
+                                {scene.cleanTitle || scene.filename}
+                              </h4>
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                                {formatMMSS(scene.startSec)} – {formatMMSS(scene.endSec)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onClose();
+                                  onEditMotionSceneText(scene);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:text-white"
+                              >
+                                <Wand2 className="h-3 w-3" />
+                                <span>Detaylı Düzenle</span>
+                              </button>
+                              {onSaveMotionSpec && (
+                                <button
+                                  type="button"
+                                  onClick={handleQuickSave}
+                                  className={`inline-flex items-center gap-1 rounded-md px-3 py-1 text-[11px] font-semibold transition-colors ${
+                                    isSaved
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'bg-amber-500 text-[#0B0F17] hover:bg-amber-400'
+                                  }`}
+                                >
+                                  {isSaved ? (
+                                    <>
+                                      <Check className="h-3 w-3" />
+                                      <span>Kaydedildi</span>
+                                    </>
+                                  ) : (
+                                    <span>Vurguyu Kaydet</span>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Live visual preview of highlight inside excerpt */}
+                          <div className="rounded-lg border border-amber-400/15 bg-[#0B0F17]/80 px-3 py-2 text-xs leading-relaxed text-[#E2E8F0]">
+                            {renderHighlightedPreview(draft.excerpt, draft.highlight)}
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
+                                Alıntı Metni (excerpt)
+                              </label>
+                              <textarea
+                                rows={2}
+                                value={draft.excerpt}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setHlDrafts((prev) => ({
+                                    ...prev,
+                                    [scene.id]: { ...draft, excerpt: val },
+                                  }));
+                                  setSavedHlSceneIds((prev) => ({ ...prev, [scene.id]: false }));
+                                }}
+                                className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 text-xs leading-relaxed text-[#F1F5F9] focus:border-amber-400/60 focus:outline-none"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-amber-200/90">
+                                Vurgulanan İfade (highlight — 2–5 kelime asıl gerçek)
+                              </label>
+                              <input
+                                type="text"
+                                value={draft.highlight}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setHlDrafts((prev) => ({
+                                    ...prev,
+                                    [scene.id]: { ...draft, highlight: val },
+                                  }));
+                                  setSavedHlSceneIds((prev) => ({ ...prev, [scene.id]: false }));
+                                }}
+                                placeholder="örn. hiçbirinin yüzü yoktur"
+                                className="w-full rounded-md border border-amber-400/35 bg-[#0B0F17] px-2.5 py-1.5 font-mono text-xs text-[#FDE68A] focus:border-amber-400 focus:outline-none"
+                              />
+                              {!hasMatchInExcerpt && (
+                                <p className="mt-1 text-[10px] text-amber-300/90">
+                                  İpucu: İfade alıntı metninde birebir geçmelidir (boş bırakırsanız akıllı vurgu otomatik seçer).
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {customHtmlScenes.length === 0 && highlighterDocScenes.length === 0 ? (
                 <div className="rounded-xl border border-white/[0.08] bg-[#131924] p-7 text-center">
                   <Code2 className="mx-auto mb-2 h-6 w-6 text-[#64748B]" />
                   <p className="text-sm font-medium text-[#E2E8F0]">
@@ -423,7 +679,7 @@ export const VisualTextRetouchModal: React.FC<VisualTextRetouchModalProps> = ({
                     AI Özel İnteraktif (HTML) şablonunu seçebilirsiniz.
                   </p>
                 </div>
-              ) : (
+              ) : customHtmlScenes.length > 0 ? (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {customHtmlScenes.map((scene) => {
                     const isRendered = Boolean(
@@ -514,7 +770,7 @@ export const VisualTextRetouchModal: React.FC<VisualTextRetouchModalProps> = ({
                     );
                   })}
                 </div>
-              )}
+              ) : null}
 
               {/* Optional secondary list of standard motion templates */}
               {otherMotionScenes.length > 0 && (

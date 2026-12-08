@@ -12,7 +12,11 @@ import { studioLogger, type StudioLogLevel } from './server/logger.ts';
 import {
   isBrokenSentenceFragment,
   isGenericSceneTitle,
+  isWeakFillerHighlight,
+  pickBestSemanticHighlight,
   sanitizeCustomMotionHtml,
+  sanitizeHighlighterHighlights,
+  sanitizeHighlighterPhrase,
   sanitizeMotionSubtitle,
   sanitizeMotionTitle,
   toTurkishTitleCase,
@@ -5314,6 +5318,12 @@ export const STOCK_QUERY_METAPHOR_TRANSLATION_RULE = `MECAZ / METAFOR ÇEVİRİ 
      * Örn. "ateşin dansı" -> "camp fire flames sparks night", "devasa eller" -> "carved stone relief hands megalith archaeology".
    - "İbadethane, tapınak, şehir, yapı" gibi açılış/tanıtım sahnelerinde karanlık anlaşılmaz siluet yerine konusu ilk bakışta tanınabilir, aydınlık ve net mimari terimleri yaz (örn. "historic stone temple architecture daylight", "ottoman mosque interior architecture", "ancient cathedral nave architecture").`;
 
+export const HIGHLIGHTER_PAYLOAD_PROMPT_RULE = `FOSFORLU KALEM VURGU KURALI — GİRİŞ VS. ASIL GERÇEK (SETUP VS. PAYLOAD — KESİN):
+   - YASAKLI DOLGU / KANCA VURGULARI: Metnin girişindeki merak uyandırıcı veya bağlaçlı kanca/geçiş ifadelerini ASLA vurgulama! (Örn: "dikkatinizi çeker", "ürpertici bir detay", "şaşırtıcı bir gerçek", "ilginç olan şu ki", "işte tam burada", "asıl soru şu", "buna göre", "fakat burada", "her şey değişti").
+   - ZORUNLU ASIL GERÇEK (PAYLOAD) VURGUSU: Metin iki cümle ise, genellikle ikinci cümlede yer alan somut keşfi, çelişkiyi, tarihi sayıyı/tarihi, kesin yargıyı veya şok edici eksikliği/eylemi içeren 2–5 ardışık kelimeyi (excerpt içinde birebir geçen alt dize) seç.
+   - Örnek 1: "Ama ürpertici bir detay hemen dikkatinizi çeker. Bu taş devlerin hiçbirinin yüzü yoktur." -> YANLIŞ: "detay hemen dikkatinizi çeker" | DOĞRU: "hiçbirinin yüzü yoktur"
+   - Örnek 2: "Fakat asıl şaşırtıcı nokta burada gizli. Roma ordusu tek bir kılıç çekmeden teslim oldu." -> YANLIŞ: "şaşırtıcı nokta burada gizli" | DOĞRU: "tek bir kılıç çekmeden teslim oldu"`;
+
 export function buildStrictCuratorRejectionRulesPrompt(
   minScore: number = AI_MEDIA_CURATOR_MIN_SCORE
 ): string {
@@ -7788,37 +7798,29 @@ function isValidRealGeoStopsServer(
   return realNames.size >= 2;
 }
 
+export {
+  isWeakFillerHighlight,
+  pickBestSemanticHighlight,
+  sanitizeHighlighterHighlights,
+  sanitizeHighlighterPhrase,
+};
+
 function extractCleanHighlightsForExcerpt(
   excerpt: string,
   rawHighlights: string[],
   sceneTitle: string
 ): string[] {
+  const sanitized = sanitizeHighlighterHighlights(excerpt, rawHighlights);
+  if (sanitized.length > 0) return sanitized;
+
   const lowerExcerpt = excerpt.toLocaleLowerCase('tr-TR');
-  const matched: string[] = [];
-  for (const h of rawHighlights) {
-    const clean = truncateAtCleanBoundary(h, 64);
-    if (clean.length >= 3 && lowerExcerpt.includes(clean.toLocaleLowerCase('tr-TR'))) {
-      matched.push(clean);
-    }
-  }
-  if (matched.length > 0) return matched.slice(0, 3);
-
   const cleanTitle = truncateAtCleanBoundary(sceneTitle, 48);
-  if (cleanTitle.length >= 3 && lowerExcerpt.includes(cleanTitle.toLocaleLowerCase('tr-TR'))) {
+  if (
+    cleanTitle.length >= 3 &&
+    lowerExcerpt.includes(cleanTitle.toLocaleLowerCase('tr-TR')) &&
+    !isWeakFillerHighlight(cleanTitle, excerpt)
+  ) {
     return [cleanTitle];
-  }
-
-  // Pick a clean 3-5 word phrase from inside the excerpt itself so highlight always matches cleanly
-  const words = excerpt
-    .replace(/[.,!?;:"“”'’()]/g, '')
-    .split(/\s+/)
-    .filter(Boolean);
-  if (words.length >= 4) {
-    const startIdx = Math.min(Math.floor(words.length * 0.25), words.length - 3);
-    const phrase = words.slice(startIdx, startIdx + Math.min(4, words.length - startIdx)).join(' ');
-    if (phrase.length >= 4 && lowerExcerpt.includes(phrase.toLocaleLowerCase('tr-TR'))) {
-      return [phrase];
-    }
   }
   return [];
 }
@@ -13143,7 +13145,8 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - "annotated_photo": YAPI, ESER, ARKEOLOJİK DETAY, HARİTA/BULGU veya AÇIKLAYICI İNCELEME ANLATIMLARINDA BİRİNCİL SEÇİM! Render öncesinde Vision modeli gerçek fotoğraf üzerindeki nesne koordinatlarını otomatik tespit edip spotlight + kendini çizen altın oklarla odaklanır. data = { badge: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Başlık (TR)", guideEnabled: true | false (açıklayıcı/eğitici/arkeolojik inceleme sahnelerinde elinde altın işaret çubuğuyla yürüyen minik belgesel profesörü/rehberi için true; duygusal/dramatik/karanlık sahnelerde false!), callouts: [{ x: 30, y: 44, label: "2–5 kelimelik kısa Türkçe odak başlığı", detail: "1 kısa tam Türkçe cümle açıklama" }, ...] (2–3 nokta, x 12–88 ve y 15–82 arası!), visualPrompt: "Arka plan fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu" } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" (2–3 adet) ve "imagePrompt" da doldur!
    - "split_compare": İKİ DÖNEM, TEORİ, DÜNYA GÖRÜŞÜ veya ÖNCE/SONRA KARŞILAŞTIRMALARINDA BİRİNCİL SEÇİM! data = { era: "Üst etiket (TR)", title: "Karşılaştırma sorusu/başlığı (TR)", leftTitle: "Sol taraf (TR)", leftSubtitle: "Tarih/alt başlık (TR)", leftPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], rightTitle: "Sağ taraf (TR)", rightSubtitle: "Tarih/alt başlık (TR)", rightPoints: ["Madde 1 (TR)", "Madde 2 (TR)", "Madde 3 (TR)"], verdict: "Kısa özet sonuç cümlesi (TR)" }
    - "parallax_stage": ATMOSFERİK DÖNEM AÇILIŞLARI, MEKÂN TANITIMI veya DRAMATİK BÖLÜM GİRİŞLERİ İÇİN! data = { atmosphere: "dust_rays" | "embers" | "mist" | "stars", era: "Dönem/yıl etiketi (TR)", title: "Güçlü kısa başlık (TR)", subtitle: "1 akıcı tez cümlesi (TR)" } — Ayrıca arka plan fotoğrafı için "stockQueries" ve "imagePrompt" doldur!
-   - "highlighter_doc": KESİN SINIR — Belgesel boyunca EN FAZLA 2–3 SAHNE (YALNIZCA gerçek yazılı alıntı/belge/yazıt anlarında) ve ASLA 2 "highlighter_doc" ARKA ARKAYA GELEMEZ! data = { sourceLabel: "Kısa kaynak/dönem adı (TR)", excerpt: "Tam ve kesiksiz 1–2 cümle (TR, max ~190 karakter)", highlights: ["excerpt içinde birebir geçen 1-3 kısa ifade"], paperStyle: "parchment_dark" | "archive_light" }
+   - "highlighter_doc": KESİN SINIR — Belgesel boyunca EN FAZLA 2–3 SAHNE (YALNIZCA gerçek yazılı alıntı/belge/yazıt anlarında) ve ASLA 2 "highlighter_doc" ARKA ARKAYA GELEMEZ! data = { sourceLabel: "Kısa kaynak/dönem adı (TR)", excerpt: "Tam ve kesiksiz 1–2 cümle (TR, max ~190 karakter)", highlights: ["excerpt içinde birebir geçen 2–5 kelimelik ASIL GERÇEK ifadesi"], paperStyle: "archive_light" | "parchment_dark" }
+     ${HIGHLIGHTER_PAYLOAD_PROMPT_RULE}
    - "data_chart": YALNIZCA transkriptte gerçek sayı, oran, yıl farkı veya ölçüm kıyaslaması varsa kullan! data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] } (en az 2 gerçek veri!)
    - "timeline_bar": Kronolojik çağ, yüzyıl veya olay dizisi akışı için kullan! data = { title: "Başlık (TR)", events: [{ year: "M.Ö. 9600", label: "Kısa olay (TR)", highlight: true }, ...] } (en az 2 gerçek durak!)
    - "route_map": YALNIZCA metinde/sahne başlığında gerçekten 2+ coğrafi yer, şehir, nehir veya bölge adı geçiyorsa kullan; ASLA "Başlangıç" / "Merkez" gibi uydurma durak yazma! data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Gerçek Yer Adı", year: "M.Ö. 9600", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
@@ -13950,17 +13953,33 @@ ${isHybridMode
           };
         }
 
-        // highlighter_doc (clean full-sentence / full-word boundaries — never mid-word slice!)
-        const rawExcerpt = String(d.excerpt || '').trim();
+        // highlighter_doc (clean full-sentence / full-word boundaries + semantic payload highlight audit!)
+        const rawExcerpt = String(d.excerpt || d.quote || '').trim();
         const excerpt = rawExcerpt
           ? truncateAtCleanBoundary(rawExcerpt, 220)
           : truncateAtCleanBoundary(sceneTranscript || cleanTitle, 210) || cleanTitle;
-        const rawHighlights = Array.isArray(d.highlights)
-          ? d.highlights.map((h) => String(h || '').trim()).filter(Boolean).slice(0, 4)
-          : [];
+        const rawHighlightCandidates: string[] = [];
+        if (Array.isArray(d.highlights)) {
+          for (const h of d.highlights) {
+            const s = String(h || '').trim();
+            if (s) rawHighlightCandidates.push(s);
+          }
+        }
+        for (const aliasKey of ['highlight', 'highlightText', 'highlightWords'] as const) {
+          const val = d[aliasKey];
+          if (typeof val === 'string' && val.trim()) {
+            rawHighlightCandidates.push(val.trim());
+          } else if (Array.isArray(val)) {
+            for (const h of val) {
+              const s = String(h || '').trim();
+              if (s) rawHighlightCandidates.push(s);
+            }
+          }
+        }
+        const rawHighlights = rawHighlightCandidates.slice(0, 4);
         const highlights = extractCleanHighlightsForExcerpt(excerpt, rawHighlights, cleanTitle);
         const paperStyle =
-          d.paperStyle === 'archive_light' ? 'archive_light' : 'parchment_dark';
+          d.paperStyle === 'parchment_dark' ? 'parchment_dark' : 'archive_light';
         return {
           template: 'highlighter_doc',
           data: {
@@ -14746,6 +14765,7 @@ HER sahne için yalnızca kendi transkriptine ve dönemine birebir özel, zengin
 - motion_graphic sahneleri için: 9 şablondan (living_photo, annotated_photo, parallax_stage, split_compare, route_map, data_chart, timeline_bar, highlighter_doc, cinematic_scene) içeriğe en uygun olanı seç ve data alanlarını %100 TEMİZ TÜRKÇE metinle eksiksiz doldur (asla İngilizce görünür metin veya uydurma yer/veri yazma!).
   * ÖNCELİK (ANA AĞIRLIK %80+): Gerçekçi görsel önünde canlı hareket için living_photo (+ actors dizisi), yapı/eser/detay için annotated_photo, atmosferik açılış için parallax_stage, dönem/teori kıyaslaması için split_compare, gerçek rota/veri/kronoloji için route_map / data_chart / timeline_bar.
   * KESİN SINIRLAR: "cinematic_scene" oranı en fazla %6–%8 (kısa başlık + dönem etiketi; ASLA uzun paragraf veya kelime çipleri yok!), "highlighter_doc" en fazla 2–3 sahne (yalnızca gerçek yazılı alıntı/belge anlarında) ve ASLA 2 "highlighter_doc" arka arkaya gelemez!
+  * ${HIGHLIGHTER_PAYLOAD_PROMPT_RULE}
 - stock_video / stock_image sahneleri için: Sahnenin coğrafyasına, doğasına, mimarisine ve atmosferine birebir uyan 2–3 temiz İNGİLİZCE yatay stok arama sorgusu (stockQueries) yaz.
 ${STOCK_QUERY_METAPHOR_TRANSLATION_RULE}
 

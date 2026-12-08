@@ -97,7 +97,7 @@
     z-index: 6;
   }
 
-  /* Deterministic organic film & archival paper grain canvas (0 Math.random) */
+  /* Deterministic organic film & archival paper grain canvas (100% seeded PRNG) */
   #grainCanvas {
     position: absolute;
     inset: 0;
@@ -290,59 +290,70 @@
     will-change: transform, opacity, filter;
   }
 
-  /* Multi-line safe realistic hand-brushed angled felt-tip highlighter stroke */
-  .kw.kw-hl {
+  /* Continuous single-stroke hand-brushed felt-tip highlighter ribbon (no inter-word gaps) */
+  .hl-phrase {
     --hl-p: 0;
-    position: relative;
-    z-index: 1;
-    padding: 2px 7px 4px 7px;
-    margin: -2px -6px -4px -6px;
-  }
-  .kw.kw-hl::before {
-    content: "";
-    position: absolute;
-    inset: 10% -2px 6% -2px;
-    z-index: -1;
-    border-radius: 7px 3px 8px 4px;
-    transform: skewX(-10deg) rotate(-0.55deg);
-    transform-origin: left center;
-    clip-path: inset(0 calc((1 - var(--hl-p)) * 100%) 0 0 round 6px 3px 7px 4px);
-    pointer-events: none;
+    display: inline;
+    padding: 2px 9px 4px 9px;
+    margin: 0 -6px;
+    border-radius: 9px 4px 10px 5px;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+    background-repeat: no-repeat;
+    background-position: left 72%;
+    background-size: calc(var(--hl-p) * 100%) 76%;
   }
 
-  .theme-parchment_dark .kw.kw-hl::before {
-    background: linear-gradient(
-      96deg,
-      rgba(224, 162, 42, 0.32) 0%,
-      rgba(248, 202, 74, 0.54) 10%,
-      rgba(238, 182, 46, 0.50) 88%,
-      rgba(217, 155, 38, 0.28) 100%
-    );
-    box-shadow: 0 2px 12px rgba(242, 188, 52, 0.18);
+  .theme-parchment_dark .hl-phrase {
+    background-image:
+      linear-gradient(
+        103deg,
+        rgba(255, 220, 102, 0.16) 0%,
+        rgba(244, 190, 52, 0.18) 54%,
+        rgba(217, 155, 38, 0.22) 100%
+      ),
+      linear-gradient(
+        180deg,
+        rgba(246, 196, 62, 0.34) 0%,
+        rgba(236, 176, 44, 0.56) 56%,
+        rgba(216, 152, 30, 0.46) 100%
+      );
   }
 
-  .theme-parchment_dark .kw.kw-hl.hl-lit {
+  .theme-parchment_dark .hl-phrase.hl-lit .kw-in-hl {
     color: #FFF9E6;
-    text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
+    text-shadow: 0 1px 12px rgba(0, 0, 0, 0.62);
   }
 
-  .theme-archive_light .kw.kw-hl::before {
-    background: linear-gradient(
-      96deg,
-      rgba(245, 194, 48, 0.42) 0%,
-      rgba(250, 208, 62, 0.84) 9%,
-      rgba(244, 189, 42, 0.78) 90%,
-      rgba(238, 178, 36, 0.46) 100%
-    );
-    box-shadow: 0 2px 8px rgba(196, 140, 24, 0.14);
+  .theme-archive_light .hl-phrase {
+    background-image:
+      linear-gradient(
+        103deg,
+        rgba(255, 224, 96, 0.24) 0%,
+        rgba(250, 204, 54, 0.20) 52%,
+        rgba(232, 168, 22, 0.26) 100%
+      ),
+      linear-gradient(
+        180deg,
+        rgba(253, 219, 86, 0.48) 0%,
+        rgba(250, 204, 52, 0.78) 56%,
+        rgba(238, 180, 32, 0.68) 90%,
+        rgba(218, 152, 18, 0.42) 100%
+      );
   }
 
-  .theme-archive_light .kw.kw-hl.hl-lit {
-    color: #140E07;
+  .theme-archive_light .hl-phrase.hl-lit .kw-in-hl {
+    color: #130C05;
   }
 
   .kw-space {
     display: inline;
+  }
+
+  .kw-punct {
+    display: inline;
+    opacity: 0;
+    will-change: opacity;
   }
 </style>
 </head>
@@ -511,10 +522,278 @@
       .replace(/"/g, "&quot;");
   }
 
-  function findHighlightRanges(text, highlights) {
-    const phrases = Array.isArray(highlights)
-      ? highlights.map(h => String(h || "").trim()).filter(h => h.length >= 2)
-      : [];
+  // -------------------------------------------------------------------------
+  // v3.8-C: Deterministic 0-AI Semantic Highlight Auditor & Rescuer
+  // -------------------------------------------------------------------------
+  const HL_ABBREV_RE = /(?:M\.?\s*[ÖO]|M\.?\s*S|Dr|Prof|Hz|yy|vb|vd|vs|bkz|sf|st|No)\.$/i;
+  const HL_PURE_STOPWORDS = new Set([
+    "ve", "veya", "ile", "bir", "bu", "şu", "o", "da", "de", "ki", "mi", "mı", "mu", "mü",
+    "için", "gibi", "ama", "fakat", "ancak", "lakin", "oysa", "halbuki", "çünkü", "eğer",
+    "ise", "ya", "hem", "ne", "kadar", "göre", "karşı", "üzere", "olan", "olarak",
+    "daha", "çok", "en", "bile", "hatta", "diye", "buna", "şuna", "ona", "bunun", "şunun"
+  ]);
+  const HL_DANGLING_START = new Set([
+    "ve", "veya", "ama", "fakat", "ancak", "lakin", "oysa", "halbuki", "çünkü", "eğer",
+    "ile", "için", "gibi", "ki", "da", "de", "bu", "şu", "o", "bir", "olan", "olarak",
+    "ise", "ya", "hem", "hatta", "bile", "buna", "şuna", "ona", "diye", "mi", "mı", "mu", "mü"
+  ]);
+  const HL_DANGLING_END = new Set([
+    "ve", "veya", "ama", "fakat", "ancak", "lakin", "oysa", "halbuki", "çünkü", "eğer",
+    "ile", "için", "gibi", "ki", "da", "de", "bu", "şu", "o", "bir", "her", "tüm", "bütün",
+    "en", "çok", "daha", "olan", "olarak", "ise", "ya", "hem", "kadar", "göre", "karşı",
+    "üzere", "tam", "hemen", "asıl", "işte", "diye"
+  ]);
+  const HL_LIGHT_AUX = new Set([
+    "oldu", "olur", "olmuş", "olmuştur", "olacak", "oluyor", "olmaz", "olmadı",
+    "etti", "eder", "etmiş", "etmiştir", "edecek", "ediyor", "etmez", "etmedi",
+    "edildi", "edilir", "edilmiş", "edilmiştir", "ediliyor",
+    "erdi", "erer", "ermiş", "verdi", "kaldı", "kıldı", "yaptı"
+  ]);
+  const HL_FILLER_WORD_RE = /^(?:dikkat(?:iniz|in|imiz|ler|i|e|le)?|çek(?:er|iyor|ti|mekte|mektedir|ecek|ici)?|detay(?:ı|ı?n|lar|ları|dır)?|nokta(?:da|sı|ya|dan|yı|lar|dır)?|şaşırt(?:ıcı|an|ıyor|tı|ır)?|ürpert(?:ici|en|iyor)?|ilginç(?:tir|liği)?|gizli(?:dir|yor)?|gizlen(?:iyor|miş|en)?|burada|orada|şurada|şöyle|böyle|öyle|ancak|fakat|ama|lakin|oysa|halbuki|işte|hemen|asıl|tam|bakalım|görelim|unutma(?:mak|yın|yalım)?|hatırla(?:yalım|yın)?|düşün(?:ün|elim)?|baktığımızda|bakıldığında|incelendiğinde|görüldüğü|anlaşılacağı|önemli(?:dir|si)?|mühim|gerçek(?:ten|tir)?|soru(?:su|dur)?|mesele(?:si)?|şey(?:in|i|ler|leri)?|her|tuhaf(?:tır|lık)?|garip(?:tir)?|hayret|merak(?:la)?|buna|şuna|aslında|göre)$/iu;
+  const HL_FILLER_PHRASES = [
+    /dikkatiniz[iı]?\s+çek/iu,
+    /dikkat\s+çek/iu,
+    /hemen\s+dikkat/iu,
+    /(?:ürpertici|şaşırtıcı|ilginç|tuhaf|garip|önemli|kritik)\s+(?:bir\s+)?(?:detay|nokta|gerçek|soru|mesele|olan)/iu,
+    /\bbir\s+detay\b/iu,
+    /\bişte\s+tam\b/iu,
+    /\btam\s+bu\s+nokta/iu,
+    /\btam\s+burada\b/iu,
+    /\bburada\s+gizli/iu,
+    /\basıl\s+(?:soru|gerçek|mesele|nokta|şaşırtıcı|ilginç|detay)/iu,
+    /\bgerçek\s+şu\b/iu,
+    /\bsoru\s+şu\b/iu,
+    /\bilginç\s+olan\b/iu,
+    /\bher\s+şey\s+değiş/iu,
+    /\bher\s+şey\b/iu,
+    /\bbuna\s+göre\b/iu,
+    /\b(?:fakat|ancak|ama)\s+burada\b/iu,
+    /\bunutmamak\s+gerek/iu
+  ];
+  const HL_UNIT_OR_ERA_RE = /^(?:m\.?ö\.?|m\.?s\.?|yüzyıl(?:da|ın|a)?|yıl(?:da|dır|lık|ı|ın)?|bin(?:lerce)?|milyon(?:larca)?|milyar|kilometre(?:lik)?|metre(?:lik)?|santimetre|ton(?:luk)?|kilo(?:gram)?|saniye(?:de|lik)?|dakika(?:da)?|saat(?:te)?|yüzde|derece|kat(?:ı|ına)?|km|kg|cm|mm)$/iu;
+  const HL_DECISIVE_NEG_RE = /^(?:hiçbir(?:inin|ini|i|ine|inde)?|yoktur|yoktu|yok|asla|sıfır|tamamen|bütünüyle|sadece|yalnızca|yasak(?:tı|landı|lanmış)?|imkansız(?:dı|dır)?|olanaksız|değildir|değildi|değil|kalmadı|kalmamış|bulunamadı|görülmemiş|bilinmiyor|bilinmeyen|çözülemedi|yapılamadı|ilk(?:i|tir)?)$/iu;
+  const HL_DRAMATIC_PRED_RE = /^(?:teslim|yıkıl(?:dı|mış|ışı)?|çök(?:tü|üş|müş)?|değiştir(?:di|miştir|en)?|keşf(?:etti|edildi|edilen|i)|icat|bulundu|kuruldu|feth(?:etti|edildi)|fetih|öldür(?:üldü|dü)|yasakla(?:ndı|dı)|sürgün|devrim(?:i|ini)?|bağımsız(?:lık)?|kurtuluş|zafer(?:i)?|yenilgi(?:si)?|kaybol(?:du|muş)|tükendi|ilerler|ulaşır|aşıyor|parçalan(?:dı|mış)|yandı|battı|doğdu|inşa|ekti|yak(?:tı|ıldı)|başlattı|sona)$/iu;
+  const HL_STRONG_IDIOMS = [
+    /\btek\s+bir\b/iu,
+    /\bilk\s+(?:kez|defa)\b/iu,
+    /\ben\s+(?:eski|büyük|küçük|yüksek|hızlı|uzun|derin|ağır|güçlü)\b/iu,
+    /\btam\s+tersi(?:ne)?\b/iu,
+    /\bhiç\s+(?:bir|kimse)\b/iu,
+    /\btek\s+başına\b/iu,
+    /\bson\s+verdi\b|\bsona\s+erdi\b/iu
+  ];
+  const HL_PRIVATIVE_RE = /^[a-zçğıöşü]{3,}m[ae]d[ae]n$/iu;
+  const HL_CONVERB_END_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/iu;
+
+  function cleanEdgePunct(raw) {
+    let s = String(raw || "").replace(/\s+/g, " ").trim();
+    s = s.replace(/^[\s"“”'‘’«»(\[—–\-.,;:!?]+/, "");
+    s = s.replace(HL_ABBREV_RE.test(s) ? /[\s"“”'‘’«»)\],;:!?—–\-]+$/ : /[\s"“”'‘’«»)\],.;:!?—–\-]+$/, "");
+    return s.trim();
+  }
+
+  function normHlWord(raw) {
+    return String(raw || "")
+      .replace(/^["“”'‘’«»(\[—–\-.,;:!?]+|["“”'‘’«»)\],.;:!?—–\-]+$/g, "")
+      .toLocaleLowerCase("tr-TR");
+  }
+
+  function splitTrSentences(text) {
+    const src = String(text || "");
+    const out = [];
+    if (!src.trim()) return out;
+    let segStart = 0;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch !== "." && ch !== "!" && ch !== "?") continue;
+      const next = src[i + 1];
+      if (next && !/[\s"”'’»)\]]/.test(next)) continue;
+      const sliceToHere = src.slice(segStart, i + 1).trim();
+      if (ch === "." && HL_ABBREV_RE.test(sliceToHere)) continue;
+      let endIdx = i + 1;
+      if (next && /["”'’»)\]]/.test(next)) endIdx = i + 2;
+      const rawChunk = src.slice(segStart, endIdx);
+      const trimmed = rawChunk.trim();
+      if (trimmed) {
+        const lead = rawChunk.indexOf(trimmed);
+        out.push({ text: trimmed, start: segStart + Math.max(0, lead), end: segStart + Math.max(0, lead) + trimmed.length });
+      }
+      segStart = endIdx;
+      while (segStart < src.length && /\s/.test(src[segStart])) segStart += 1;
+    }
+    if (segStart < src.length) {
+      const rawTail = src.slice(segStart);
+      const trimmed = rawTail.trim();
+      if (trimmed) {
+        const lead = rawTail.indexOf(trimmed);
+        out.push({ text: trimmed, start: segStart + Math.max(0, lead), end: segStart + Math.max(0, lead) + trimmed.length });
+      }
+    }
+    return out;
+  }
+
+  function countConcreteWords(text) {
+    const toks = String(text || "").split(/\s+/).map(normHlWord).filter(Boolean);
+    let c = 0;
+    for (const w of toks) {
+      if (w.length >= 2 && !HL_PURE_STOPWORDS.has(w) && !HL_FILLER_WORD_RE.test(w)) c += 1;
+    }
+    return c;
+  }
+
+  function isWeakFillerHighlight(candidate, fullExcerpt) {
+    const cleanCand = cleanEdgePunct(candidate);
+    if (!cleanCand || cleanCand.length < 3) return true;
+    const words = cleanCand.split(/\s+/).map(normHlWord).filter(Boolean);
+    if (words.length === 0) return true;
+    if (fullExcerpt) {
+      const pos = fullExcerpt.toLocaleLowerCase("tr-TR").indexOf(cleanCand.toLocaleLowerCase("tr-TR"));
+      const rem = pos >= 0 ? (fullExcerpt.slice(0, pos) + " " + fullExcerpt.slice(pos + cleanCand.length)) : fullExcerpt;
+      if (countConcreteWords(rem) < 2) return false;
+    }
+    const matchesFillerPhrase = HL_FILLER_PHRASES.some(re => re.test(cleanCand));
+    let nonStop = 0, fillerCnt = 0, concreteCnt = 0;
+    for (const w of words) {
+      if (HL_FILLER_WORD_RE.test(w)) { fillerCnt += 1; nonStop += 1; continue; }
+      if (HL_PURE_STOPWORDS.has(w)) continue;
+      nonStop += 1;
+      concreteCnt += 1;
+    }
+    if (nonStop === 0 || concreteCnt === 0) return true;
+    const fillerRatio = fillerCnt / Math.max(1, nonStop);
+    const hasStrong = /\d/.test(cleanCand)
+      || HL_STRONG_IDIOMS.some(re => re.test(cleanCand))
+      || words.some(w => HL_DECISIVE_NEG_RE.test(w) || HL_PRIVATIVE_RE.test(w) || HL_UNIT_OR_ERA_RE.test(w));
+    if (matchesFillerPhrase && concreteCnt <= 1) return true;
+    if (hasStrong && !matchesFillerPhrase && fillerRatio < 0.5) return false;
+    if (fillerRatio >= 0.5) return true;
+    if ((HL_DANGLING_START.has(words[0]) || HL_DANGLING_END.has(words[words.length - 1])) && fillerRatio >= 0.35) return true;
+    return false;
+  }
+
+  function pickBestSemanticHighlight(excerpt) {
+    const text = String(excerpt || "").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    const sentences = splitTrSentences(text);
+    let bestPhrase = "";
+    let bestScore = -Infinity;
+    for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+      const sent = sentences[sIdx];
+      const tokRe = /\S+/g;
+      const words = [];
+      let m;
+      while ((m = tokRe.exec(sent.text)) !== null) {
+        const lower = normHlWord(m[0]);
+        if (!lower) continue;
+        words.push({
+          raw: m[0],
+          clean: cleanEdgePunct(m[0]),
+          lower,
+          start: sent.start + m.index,
+          end: sent.start + m.index + m[0].length
+        });
+      }
+      if (words.length === 0) continue;
+      if (words.length === 1) {
+        const single = cleanEdgePunct(words[0].raw);
+        if (single.length >= 3 && !bestPhrase) bestPhrase = single;
+        continue;
+      }
+      let sFill = 0, sMean = 0;
+      for (const w of words) {
+        if (HL_FILLER_WORD_RE.test(w.lower)) { sFill += 1; sMean += 1; }
+        else if (!HL_PURE_STOPWORDS.has(w.lower)) { sMean += 1; }
+      }
+      const sFillDens = sMean > 0 ? sFill / sMean : 0;
+      const maxWin = Math.min(5, words.length);
+      for (let i = 0; i < words.length; i++) {
+        for (let len = 2; len <= maxWin && i + len <= words.length; len++) {
+          const slice = words.slice(i, i + len);
+          const phrase = cleanEdgePunct(text.slice(slice[0].start, slice[len - 1].end));
+          if (phrase.length < 4) continue;
+          let score = 0;
+          if (sentences.length >= 2) {
+            if (sIdx === sentences.length - 1) score += 28;
+            else if (sIdx > 0) score += 12;
+            else if (sFillDens >= 0.35) score -= 16;
+          }
+          const midPos = (i + len / 2) / words.length;
+          score += Math.round(midPos * 14);
+          if (i + len === words.length) score += 6;
+          if (/\d/.test(phrase)) score += 28;
+
+          let unitB = 0, negB = 0, predB = 0, privB = 0, concB = 0, propB = 0, fillP = 0;
+          for (let k = 0; k < slice.length; k++) {
+            const w = slice[k];
+            const lw = w.lower;
+            const isF = HL_FILLER_WORD_RE.test(lw);
+            const isS = HL_PURE_STOPWORDS.has(lw);
+            if (isF) fillP += 22;
+            if (HL_UNIT_OR_ERA_RE.test(lw) || w.raw.includes("%")) unitB += 10;
+            if (HL_DECISIVE_NEG_RE.test(lw)) negB += 16;
+            if (HL_DRAMATIC_PRED_RE.test(lw)) predB += 10;
+            if (HL_PRIVATIVE_RE.test(lw)) privB += 12;
+            if (!isF && !isS && lw.length >= 3) concB += 4;
+            if (i + k > 0 && /^[A-ZÇĞİÖŞÜ]/.test(w.clean) && !isF && !isS) propB += 4;
+          }
+          score += Math.min(20, unitB) + Math.min(36, negB) + Math.min(24, predB)
+            + Math.min(18, privB) + Math.min(12, concB) + Math.min(8, propB) - fillP;
+          if (HL_STRONG_IDIOMS.some(re => re.test(phrase))) score += 16;
+          if (HL_FILLER_PHRASES.some(re => re.test(phrase))) score -= 42;
+          if (i + len === words.length - 1 && HL_LIGHT_AUX.has(words[words.length - 1].lower)) score -= 34;
+          if (len === 3 || len === 4) score += 8;
+          else if (len === 5) score += 5;
+          else if (len === 2) score += 2;
+          if (phrase.length > 48) score -= 6;
+          if (phrase.length < 8) score -= 10;
+          if (HL_DANGLING_START.has(slice[0].lower)) score -= 18;
+          if (HL_DANGLING_END.has(slice[len - 1].lower)) score -= 22;
+          if (i + len < words.length && (HL_PRIVATIVE_RE.test(slice[len - 1].lower) || HL_CONVERB_END_RE.test(slice[len - 1].lower))) score -= 22;
+          if (/[,;:—–]/.test(phrase)) score -= 16;
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestPhrase = phrase;
+          }
+        }
+      }
+    }
+    return bestPhrase;
+  }
+
+  function sanitizeHighlighterHighlights(excerpt, rawHighlights) {
+    const cleanExcerpt = String(excerpt || "").replace(/\s+/g, " ").trim();
+    if (!cleanExcerpt) return [];
+    const lowerExcerpt = cleanExcerpt.toLocaleLowerCase("tr-TR");
+    const inputs = Array.isArray(rawHighlights)
+      ? rawHighlights.map(h => String(h || "").trim()).filter(Boolean)
+      : (typeof rawHighlights === "string" && rawHighlights.trim() ? [rawHighlights.trim()] : []);
+    const kept = [];
+    const seen = new Set();
+    for (const rawCand of inputs) {
+      const cleaned = cleanEdgePunct(rawCand);
+      const variants = [rawCand, cleaned].filter(v => v.length >= 3);
+      for (const variant of variants) {
+        const pos = lowerExcerpt.indexOf(variant.toLocaleLowerCase("tr-TR"));
+        if (pos >= 0) {
+          const verbatim = cleanEdgePunct(cleanExcerpt.slice(pos, pos + variant.length));
+          const key = verbatim.toLocaleLowerCase("tr-TR");
+          if (verbatim.length >= 3 && !seen.has(key) && !isWeakFillerHighlight(verbatim, cleanExcerpt)) {
+            seen.add(key);
+            kept.push(verbatim);
+          }
+          break;
+        }
+      }
+      if (kept.length >= 3) break;
+    }
+    if (kept.length > 0) return kept;
+    const rescued = pickBestSemanticHighlight(cleanExcerpt);
+    return rescued ? [rescued] : [];
+  }
+
+  function findHighlightRanges(text, rawHighlights) {
+    const phrases = sanitizeHighlighterHighlights(text, rawHighlights);
     const lowerText = text.toLocaleLowerCase("tr-TR");
     const ranges = [];
 
@@ -530,87 +809,95 @@
       }
     }
 
-    // Gentle fallback if no verbatim highlight matched
-    if (ranges.length === 0 && text.length > 24) {
-      const words = text.split(/\s+/);
-      const startWord = Math.min(Math.floor(words.length * 0.35), Math.max(0, words.length - 4));
-      const takeCount = Math.min(4, words.length - startWord);
-      const snippet = words.slice(startWord, startWord + takeCount).join(" ");
-      const pos = lowerText.indexOf(snippet.toLocaleLowerCase("tr-TR"));
-      if (pos >= 0) {
-        ranges.push({ start: pos, end: pos + snippet.length });
-      }
-    }
-
     ranges.sort((a, b) => a.start - b.start);
     return ranges;
   }
 
-  function buildKineticWordDom(excerptEl, text, highlights) {
+  function buildKineticWordDom(excerptEl, text, rawHighlights) {
     excerptEl.innerHTML = "";
     wordItems = [];
     hlGroups = [];
 
     if (!text) return;
 
-    const ranges = findHighlightRanges(text, highlights);
-    const groupMap = new Map();
-    ranges.forEach((_, idx) => {
-      groupMap.set(idx, { words: [], totalChars: 0, maxWordIndex: 0 });
-    });
-
-    // Tokenize keeping exact character offsets so every word knows whether it belongs to a highlight range
-    const tokenRe = /(\S+|\s+)/g;
-    let match;
+    const ranges = findHighlightRanges(text, rawHighlights);
     let wordCounter = 0;
 
-    while ((match = tokenRe.exec(text)) !== null) {
-      const token = match[0];
-      const tokStart = match.index;
-      const tokEnd = tokStart + token.length;
-
-      if (/^\s+$/.test(token)) {
-        const sp = document.createElement("span");
-        sp.className = "kw-space";
-        sp.textContent = " ";
-        excerptEl.appendChild(sp);
-        continue;
-      }
-
-      // Check which highlight group overlaps this word most
-      let matchedGroupIdx = -1;
-      for (let g = 0; g < ranges.length; g++) {
-        const r = ranges[g];
-        if (tokEnd > r.start && tokStart < r.end) {
-          matchedGroupIdx = g;
-          break;
+    function appendSegmentTokens(segmentText, containerEl, inHighlight, groupObj) {
+      const tokenRe = /(\S+|\s+)/g;
+      let match;
+      while ((match = tokenRe.exec(segmentText)) !== null) {
+        const token = match[0];
+        if (/^\s+$/.test(token)) {
+          if (inHighlight) {
+            // Plain space text node inside .hl-phrase guarantees a seamless unbroken marker ribbon
+            containerEl.appendChild(document.createTextNode(" "));
+          } else {
+            const sp = document.createElement("span");
+            sp.className = "kw-space";
+            sp.textContent = " ";
+            containerEl.appendChild(sp);
+          }
+          continue;
         }
+        const span = document.createElement("span");
+        span.className = inHighlight ? "kw kw-in-hl" : "kw";
+        span.textContent = token;
+        containerEl.appendChild(span);
+
+        const item = {
+          el: span,
+          wordIndex: wordCounter,
+          charLen: Math.max(1, token.length)
+        };
+        wordItems.push(item);
+
+        if (groupObj) {
+          groupObj.words.push(item);
+          groupObj.maxWordIndex = Math.max(groupObj.maxWordIndex, wordCounter);
+        }
+        wordCounter += 1;
       }
-
-      const span = document.createElement("span");
-      span.className = matchedGroupIdx >= 0 ? "kw kw-hl" : "kw";
-      span.textContent = token;
-      excerptEl.appendChild(span);
-
-      const item = {
-        el: span,
-        wordIndex: wordCounter,
-        hlGroup: matchedGroupIdx,
-        charLen: Math.max(1, token.length)
-      };
-      wordItems.push(item);
-
-      if (matchedGroupIdx >= 0) {
-        const grp = groupMap.get(matchedGroupIdx);
-        grp.words.push(item);
-        grp.totalChars += item.charLen;
-        grp.maxWordIndex = Math.max(grp.maxWordIndex, wordCounter);
-      }
-
-      wordCounter += 1;
     }
 
-    hlGroups = Array.from(groupMap.values()).filter(g => g.words.length > 0);
+    let cursor = 0;
+    for (let g = 0; g < ranges.length; g++) {
+      const r = ranges[g];
+      if (r.start > cursor) {
+        appendSegmentTokens(text.slice(cursor, r.start), excerptEl, false, null);
+      }
+      const hlSpan = document.createElement("span");
+      hlSpan.className = "hl-phrase";
+      hlSpan.setAttribute("data-hl-group", String(g));
+      const grp = { el: hlSpan, words: [], maxWordIndex: 0 };
+      appendSegmentTokens(text.slice(r.start, r.end), hlSpan, true, grp);
+      excerptEl.appendChild(hlSpan);
+      if (grp.words.length > 0) {
+        hlGroups.push(grp);
+      }
+      cursor = r.end;
+
+      // Glue immediately-following punctuation (e.g. "." or "," with no space) via Word Joiner so it NEVER orphans onto a new line
+      const punctMatch = text.slice(cursor).match(/^[.,!?;:"”'’»)\]]+/);
+      if (punctMatch) {
+        const pSpan = document.createElement("span");
+        pSpan.className = "kw-punct";
+        pSpan.textContent = "\u2060" + punctMatch[0];
+        excerptEl.appendChild(pSpan);
+        const anchorIdx = Math.max(0, wordCounter - 1);
+        wordItems.push({
+          el: pSpan,
+          wordIndex: anchorIdx,
+          isPunct: true,
+          charLen: punctMatch[0].length
+        });
+        cursor += punctMatch[0].length;
+      }
+    }
+
+    if (cursor < text.length) {
+      appendSegmentTokens(text.slice(cursor), excerptEl, false, null);
+    }
   }
 
   function renderDust(t) {
@@ -682,7 +969,7 @@
       srcEl.textContent = "";
     }
 
-    const excerptStr = String(data.excerpt || DEFAULT_DATA.excerpt).trim();
+    const excerptStr = String(data.excerpt || data.quote || DEFAULT_DATA.excerpt).trim();
     const excerptEl = document.getElementById("excerptText");
 
     // Adaptive typography scale for comfortable documentary legibility
@@ -697,11 +984,31 @@
       excerptEl.style.fontSize = "44px";
       excerptEl.style.lineHeight = "1.56";
     } else {
-      excerptEl.style.fontSize = "50px";
-      excerptEl.style.lineHeight = "1.52";
+      excerptEl.style.fontSize = "46px";
+      excerptEl.style.lineHeight = "1.54";
     }
 
-    buildKineticWordDom(excerptEl, excerptStr, data.highlights);
+    // Collect highlight candidates from highlights[] or singular highlight / highlightText / highlightWords aliases
+    const rawHighlightInputs = [];
+    if (Array.isArray(data.highlights)) {
+      for (const h of data.highlights) {
+        const s = String(h || "").trim();
+        if (s) rawHighlightInputs.push(s);
+      }
+    }
+    for (const k of ["highlight", "highlightText", "highlightWords"]) {
+      const v = data[k];
+      if (typeof v === "string" && v.trim()) {
+        rawHighlightInputs.push(v.trim());
+      } else if (Array.isArray(v)) {
+        for (const h of v) {
+          const s = String(h || "").trim();
+          if (s) rawHighlightInputs.push(s);
+        }
+      }
+    }
+
+    buildKineticWordDom(excerptEl, excerptStr, rawHighlightInputs);
     setTime(0, 5);
   }
 
@@ -750,20 +1057,27 @@
     const wordAnimDur = Math.max(0.24, Math.min(0.52, (revealSpan / Math.max(1, totalWords)) * 2.6));
 
     const wordFinishTimes = new Array(totalWords);
+    const nonPunctTotal = Math.max(1, wordItems.filter(w => !w.isPunct).length);
     for (let i = 0; i < totalWords; i++) {
-      const frac = totalWords > 1 ? i / (totalWords - 1) : 0;
+      const item = wordItems[i];
+      const wIdx = item.wordIndex;
+      const frac = nonPunctTotal > 1 ? wIdx / (nonPunctTotal - 1) : 0;
       const wStart = revealStart + frac * Math.max(0.05, revealSpan - wordAnimDur * 0.55);
       const wp = easeOutCubic(clamp01((t - wStart) / wordAnimDur));
-      const el = wordItems[i].el;
-      const dy = (1 - wp) * 14;
-      const blurPx = (1 - wp) * 2.6;
-      el.style.opacity = wp.toFixed(4);
-      el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
-      el.style.filter = blurPx > 0.08 ? `blur(${blurPx.toFixed(2)}px)` : "none";
-      wordFinishTimes[i] = wStart + wordAnimDur * 0.78;
+      const el = item.el;
+      if (item.isPunct) {
+        el.style.opacity = wp.toFixed(4);
+      } else {
+        const dy = (1 - wp) * 14;
+        const blurPx = (1 - wp) * 2.6;
+        el.style.opacity = wp.toFixed(4);
+        el.style.transform = wp >= 0.999 ? "none" : `translate3d(0, ${dy.toFixed(2)}px, 0)`;
+        el.style.filter = blurPx > 0.08 ? `blur(${blurPx.toFixed(2)}px)` : "none";
+      }
+      wordFinishTimes[wIdx] = wStart + wordAnimDur * 0.78;
     }
 
-    // Multi-line continuous left-to-right amber highlighter brush right after each phrase's words arrive
+    // Continuous single-stroke left-to-right amber highlighter sweep right after each phrase arrives
     const gCount = hlGroups.length;
     for (let g = 0; g < gCount; g++) {
       const grp = hlGroups[g];
@@ -774,22 +1088,11 @@
       const hlDur = Math.max(0.38, Math.min(1.05, (dur * 0.88 - hlStart) / Math.max(1, gCount - g) + 0.25));
       const groupP = easeInOutCubic(clamp01((t - hlStart) / hlDur));
 
-      // Distribute stroke continuously across all words in this highlight phrase by character length
-      let charCursor = 0;
-      const totalChars = Math.max(1, grp.totalChars);
-      for (let w = 0; w < grp.words.length; w++) {
-        const wi = grp.words[w];
-        const segStart = charCursor / totalChars;
-        const segEnd = (charCursor + wi.charLen) / totalChars;
-        charCursor += wi.charLen;
-
-        const localP = clamp01((groupP - segStart) / Math.max(0.001, segEnd - segStart));
-        wi.el.style.setProperty("--hl-p", localP.toFixed(4));
-        if (localP > 0.18) {
-          wi.el.classList.add("hl-lit");
-        } else {
-          wi.el.classList.remove("hl-lit");
-        }
+      grp.el.style.setProperty("--hl-p", groupP.toFixed(4));
+      if (groupP > 0.18) {
+        grp.el.classList.add("hl-lit");
+      } else {
+        grp.el.classList.remove("hl-lit");
       }
     }
   }

@@ -481,3 +481,560 @@ export function sanitizeCustomMotionHtml(rawHtml: string): string {
 
   return sanitized;
 }
+
+// ---------------------------------------------------------------------------
+// v3.8-C: 0-AI Semantic Highlight Auditor & Rescuer (Universal Turkish Rules)
+// ---------------------------------------------------------------------------
+
+const HL_PURE_STOPWORDS = new Set<string>([
+  've', 'veya', 'ile', 'bir', 'bu', 'şu', 'o', 'da', 'de', 'ki', 'mi', 'mı', 'mu', 'mü',
+  'için', 'gibi', 'ama', 'fakat', 'ancak', 'lakin', 'oysa', 'halbuki', 'çünkü', 'eğer',
+  'ise', 'ya', 'hem', 'ne', 'kadar', 'göre', 'karşı', 'üzere', 'olan', 'olarak',
+  'daha', 'çok', 'en', 'bile', 'hatta', 'diye', 'buna', 'şuna', 'ona', 'bunun', 'şunun',
+]);
+
+const HL_DANGLING_START_WORDS = new Set<string>([
+  've', 'veya', 'ama', 'fakat', 'ancak', 'lakin', 'oysa', 'halbuki', 'çünkü', 'eğer',
+  'ile', 'için', 'gibi', 'ki', 'da', 'de', 'bu', 'şu', 'o', 'bir', 'olan', 'olarak',
+  'ise', 'ya', 'hem', 'hatta', 'bile', 'buna', 'şuna', 'ona', 'diye', 'mi', 'mı', 'mu', 'mü',
+]);
+
+const HL_DANGLING_END_WORDS = new Set<string>([
+  've', 'veya', 'ama', 'fakat', 'ancak', 'lakin', 'oysa', 'halbuki', 'çünkü', 'eğer',
+  'ile', 'için', 'gibi', 'ki', 'da', 'de', 'bu', 'şu', 'o', 'bir', 'her', 'tüm', 'bütün',
+  'en', 'çok', 'daha', 'olan', 'olarak', 'ise', 'ya', 'hem', 'kadar', 'göre', 'karşı',
+  'üzere', 'tam', 'hemen', 'asıl', 'işte', 'diye',
+]);
+
+const HL_LIGHT_AUX_VERBS = new Set<string>([
+  'oldu', 'olur', 'olmuş', 'olmuştur', 'olacak', 'oluyor', 'olmaz', 'olmadı',
+  'etti', 'eder', 'etmiş', 'etmiştir', 'edecek', 'ediyor', 'etmez', 'etmedi',
+  'edildi', 'edilir', 'edilmiş', 'edilmiştir', 'ediliyor',
+  'erdi', 'erer', 'ermiş', 'verdi', 'kaldı', 'kıldı', 'yaptı',
+]);
+
+// Rhetorical hook / setup / transition stems (universal across all Turkish documentary domains)
+const HL_FILLER_WORD_RE =
+  /^(?:dikkat(?:iniz|in|imiz|ler|i|e|le)?|çek(?:er|iyor|ti|mekte|mektedir|ecek|ici)?|detay(?:ı|ı?n|lar|ları|dır)?|nokta(?:da|sı|ya|dan|yı|lar|dır)?|şaşırt(?:ıcı|an|ıyor|tı|ır)?|ürpert(?:ici|en|iyor)?|ilginç(?:tir|liği)?|gizli(?:dir|yor)?|gizlen(?:iyor|miş|en)?|burada|orada|şurada|şöyle|böyle|öyle|ancak|fakat|ama|lakin|oysa|halbuki|işte|hemen|asıl|tam|bakalım|görelim|unutma(?:mak|yın|yalım)?|hatırla(?:yalım|yın)?|düşün(?:ün|elim)?|baktığımızda|bakıldığında|incelendiğinde|görüldüğü|anlaşılacağı|önemli(?:dir|si)?|mühim|gerçek(?:ten|tir)?|soru(?:su|dur)?|mesele(?:si)?|şey(?:in|i|ler|leri)?|her|tuhaf(?:tır|lık)?|garip(?:tir)?|hayret|merak(?:la)?|buna|şuna|aslında|göre)$/iu;
+
+const HL_FILLER_PHRASE_PATTERNS: RegExp[] = [
+  /dikkatiniz[iı]?\s+çek/iu,
+  /dikkat\s+çek/iu,
+  /hemen\s+dikkat/iu,
+  /(?:ürpertici|şaşırtıcı|ilginç|tuhaf|garip|önemli|kritik)\s+(?:bir\s+)?(?:detay|nokta|gerçek|soru|mesele|olan)/iu,
+  /\bbir\s+detay\b/iu,
+  /\bişte\s+tam\b/iu,
+  /\btam\s+bu\s+nokta/iu,
+  /\btam\s+burada\b/iu,
+  /\bburada\s+gizli/iu,
+  /\basıl\s+(?:soru|gerçek|mesele|nokta|şaşırtıcı|ilginç|detay)/iu,
+  /\bgerçek\s+şu\b/iu,
+  /\bsoru\s+şu\b/iu,
+  /\bilginç\s+olan\b/iu,
+  /\bher\s+şey\s+değiş/iu,
+  /\bher\s+şey\b/iu,
+  /\bbuna\s+göre\b/iu,
+  /\b(?:fakat|ancak|ama)\s+burada\b/iu,
+  /\bunutmamak\s+gerek/iu,
+];
+
+// Universal numeric/date/measurement units
+const HL_UNIT_OR_ERA_RE =
+  /^(?:m\.?ö\.?|m\.?s\.?|yüzyıl(?:da|ın|a)?|yıl(?:da|dır|lık|ı|ın)?|bin(?:lerce)?|milyon(?:larca)?|milyar|kilometre(?:lik)?|metre(?:lik)?|santimetre|ton(?:luk)?|kilo(?:gram)?|saniye(?:de|lik)?|dakika(?:da)?|saat(?:te)?|yüzde|derece|kat(?:ı|ına)?|km|kg|cm|mm)$/iu;
+
+// Universal decisive negation / absence / uniqueness / absolute payload markers
+const HL_DECISIVE_NEGATION_RE =
+  /^(?:hiçbir(?:inin|ini|i|ine|inde)?|yoktur|yoktu|yok|asla|sıfır|tamamen|bütünüyle|sadece|yalnızca|yasak(?:tı|landı|lanmış)?|imkansız(?:dı|dır)?|olanaksız|değildir|değildi|değil|kalmadı|kalmamış|bulunamadı|görülmemiş|bilinmiyor|bilinmeyen|çözülemedi|yapılamadı|ilk(?:i|tir)?)$/iu;
+
+// Universal dramatic action / historical-scientific turning-point predicates
+const HL_DRAMATIC_PREDICATE_RE =
+  /^(?:teslim|yıkıl(?:dı|mış|ışı)?|çök(?:tü|üş|müş)?|değiştir(?:di|miştir|en)?|keşf(?:etti|edildi|edilen|i)|icat|bulundu|kuruldu|feth(?:etti|edildi)|fetih|öldür(?:üldü|dü)|yasakla(?:ndı|dı)|sürgün|devrim(?:i|ini)?|bağımsız(?:lık)?|kurtuluş|zafer(?:i)?|yenilgi(?:si)?|kaybol(?:du|muş)|tükendi|ilerler|ulaşır|aşıyor|parçalan(?:dı|mış)|yandı|battı|doğdu|inşa|ekti|yak(?:tı|ıldı)|başlattı|sona)$/iu;
+
+const HL_STRONG_IDIOM_PATTERNS: RegExp[] = [
+  /\btek\s+bir\b/iu,
+  /\bilk\s+(?:kez|defa)\b/iu,
+  /\ben\s+(?:eski|büyük|küçük|yüksek|hızlı|uzun|derin|ağır|güçlü)\b/iu,
+  /\btam\s+tersi(?:ne)?\b/iu,
+  /\bhiç\s+(?:bir|kimse)\b/iu,
+  /\btek\s+başına\b/iu,
+  /\bson\s+verdi\b|\bsona\s+erdi\b/iu,
+];
+
+// Turkish privative converb "-madan / -meden" (e.g. "çekmeden", "savaşmadan", "bilmeden")
+const HL_PRIVATIVE_MEDEN_RE = /^[a-zçğıöşü]{3,}m[ae]d[ae]n$/iu;
+
+function cleanEdgePunctuation(raw: string): string {
+  let s = String(raw || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  s = s.replace(/^[\s"“”'‘’«»(\[—–\-.,;:!?]+/, '');
+  // Keep trailing dot if it completes a known abbreviation like M.Ö. / M.S. / Dr.
+  if (!SENTENCE_ABBREV_RE.test(s)) {
+    s = s.replace(/[\s"“”'‘’«»)\],.;:!?—–\-]+$/, '');
+  } else {
+    s = s.replace(/[\s"“”'‘’«»)\],;:!?—–\-]+$/, '');
+  }
+  return s.trim();
+}
+
+function normalizeHlWord(raw: string): string {
+  return String(raw || '')
+    .replace(/^["“”'‘’«»(\[—–\-.,;:!?]+|["“”'‘’«»)\],.;:!?—–\-]+$/g, '')
+    .toLocaleLowerCase('tr-TR');
+}
+
+export interface TurkishSentenceSpan {
+  text: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * Splits Turkish documentary text into sentences without falsely breaking on
+ * abbreviations (`M.Ö.`, `M.S.`, `Dr.`, `Prof.`, `Hz.`, `yy.`, `vb.`) or
+ * formatted numbers (`300.000`, `12.000`, `3.5`).
+ */
+export function splitTurkishSentences(text: string): TurkishSentenceSpan[] {
+  const src = String(text || '');
+  const results: TurkishSentenceSpan[] = [];
+  if (!src.trim()) return results;
+
+  let segStart = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch !== '.' && ch !== '!' && ch !== '?') continue;
+
+    const next = src[i + 1];
+    // Period followed immediately by a non-whitespace / non-quote character (e.g. "300.000", "M.Ö.")
+    if (next && !/[\s"”'’»)\]]/.test(next)) continue;
+
+    const sliceToHere = src.slice(segStart, i + 1).trim();
+    if (ch === '.' && SENTENCE_ABBREV_RE.test(sliceToHere)) continue;
+
+    let endIdx = i + 1;
+    if (next && /["”'’»)\]]/.test(next)) {
+      endIdx = i + 2;
+    }
+
+    const rawChunk = src.slice(segStart, endIdx);
+    const trimmed = rawChunk.trim();
+    if (trimmed) {
+      const leadOffset = rawChunk.indexOf(trimmed);
+      results.push({
+        text: trimmed,
+        start: segStart + Math.max(0, leadOffset),
+        end: segStart + Math.max(0, leadOffset) + trimmed.length,
+      });
+    }
+    segStart = endIdx;
+    while (segStart < src.length && /\s/.test(src[segStart])) segStart += 1;
+  }
+
+  if (segStart < src.length) {
+    const rawTail = src.slice(segStart);
+    const trimmed = rawTail.trim();
+    if (trimmed) {
+      const leadOffset = rawTail.indexOf(trimmed);
+      results.push({
+        text: trimmed,
+        start: segStart + Math.max(0, leadOffset),
+        end: segStart + Math.max(0, leadOffset) + trimmed.length,
+      });
+    }
+  }
+
+  return results;
+}
+
+function countConcreteWords(text: string): number {
+  const tokens = String(text || '')
+    .split(/\s+/)
+    .map(normalizeHlWord)
+    .filter(Boolean);
+  let count = 0;
+  for (const w of tokens) {
+    if (w.length < 2) continue;
+    if (HL_PURE_STOPWORDS.has(w)) continue;
+    if (HL_FILLER_WORD_RE.test(w)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+function hasStrongPayloadInText(phrase: string, tokens: string[]): boolean {
+  if (/\d/.test(phrase)) return true;
+  if (HL_STRONG_IDIOM_PATTERNS.some((re) => re.test(phrase))) return true;
+  for (const w of tokens) {
+    if (HL_DECISIVE_NEGATION_RE.test(w)) return true;
+    if (HL_PRIVATIVE_MEDEN_RE.test(w)) return true;
+    if (HL_UNIT_OR_ERA_RE.test(w)) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if the candidate highlight is a weak rhetorical hook / filler / setup phrase
+ * (e.g. "detay hemen dikkatinizi çeker", "şaşırtıcı detay burada gizli", "tam bu noktada her şey")
+ * AND the remaining excerpt contains real concrete factual content.
+ */
+export function isWeakFillerHighlight(candidate: string, fullExcerpt?: string): boolean {
+  const cleanCand = cleanEdgePunctuation(candidate);
+  if (!cleanCand || cleanCand.length < 3) return true;
+
+  const lowerCand = cleanCand.toLocaleLowerCase('tr-TR');
+  const words = cleanCand
+    .split(/\s+/)
+    .map(normalizeHlWord)
+    .filter((w) => w.length > 0);
+  if (words.length === 0) return true;
+
+  // If fullExcerpt is provided, ensure there is real concrete payload elsewhere before rejecting
+  if (typeof fullExcerpt === 'string' && fullExcerpt.trim().length > 0) {
+    const lowerFull = fullExcerpt.toLocaleLowerCase('tr-TR');
+    const pos = lowerFull.indexOf(lowerCand);
+    const remainder =
+      pos >= 0
+        ? `${fullExcerpt.slice(0, pos)} ${fullExcerpt.slice(pos + cleanCand.length)}`
+        : fullExcerpt;
+    if (countConcreteWords(remainder) < 2) {
+      return false;
+    }
+  }
+
+  const matchesFillerPhrase = HL_FILLER_PHRASE_PATTERNS.some((re) => re.test(cleanCand));
+
+  let nonStopCount = 0;
+  let fillerWordCount = 0;
+  let concreteWordCount = 0;
+
+  for (const w of words) {
+    const isFiller = HL_FILLER_WORD_RE.test(w);
+    const isPureStop = HL_PURE_STOPWORDS.has(w);
+
+    if (isFiller) {
+      fillerWordCount += 1;
+      nonStopCount += 1;
+      continue;
+    }
+    if (isPureStop) {
+      continue;
+    }
+    nonStopCount += 1;
+    concreteWordCount += 1;
+  }
+
+  // Entirely stopwords / rhetorical fillers (e.g. "tam bu noktada her şey")
+  if (nonStopCount === 0 || concreteWordCount === 0) {
+    return true;
+  }
+
+  const fillerRatio = fillerWordCount / Math.max(1, nonStopCount);
+  const strongPayload = hasStrongPayloadInText(cleanCand, words);
+
+  // Explicit rhetorical hook phrase with <= 1 concrete word
+  if (matchesFillerPhrase && concreteWordCount <= 1) {
+    return true;
+  }
+
+  // Strong concrete payload without filler-hook pattern is NEVER rejected
+  if (strongPayload && !matchesFillerPhrase && fillerRatio < 0.5) {
+    return false;
+  }
+
+  // >= 50% of meaningful words are rhetorical hook/filler words -> WEAK
+  if (fillerRatio >= 0.5) {
+    return true;
+  }
+
+  // Awkward dangling boundary combined with heavy filler presence
+  const startsDangling = HL_DANGLING_START_WORDS.has(words[0]);
+  const endsDangling = HL_DANGLING_END_WORDS.has(words[words.length - 1]);
+  if ((startsDangling || endsDangling) && fillerRatio >= 0.35) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Deterministically picks the highest-impact 2–5 consecutive word verbatim payload substring
+ * from a Turkish documentary excerpt (numbers, dates, decisive negations, privatives,
+ * concrete verdicts, and conclusion-sentence priority).
+ */
+export function pickBestSemanticHighlight(excerpt: string): string {
+  const text = String(excerpt || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+
+  const sentences = splitTurkishSentences(text);
+  if (sentences.length === 0) return '';
+
+  let bestPhrase = '';
+  let bestScore = -Infinity;
+
+  for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+    const sent = sentences[sIdx];
+    const tokenRe = /\S+/g;
+    const words: Array<{
+      raw: string;
+      clean: string;
+      lower: string;
+      start: number;
+      end: number;
+    }> = [];
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(sent.text)) !== null) {
+      const raw = m[0];
+      const lower = normalizeHlWord(raw);
+      if (!lower) continue;
+      words.push({
+        raw,
+        clean: cleanEdgePunctuation(raw),
+        lower,
+        start: sent.start + m.index,
+        end: sent.start + m.index + raw.length,
+      });
+    }
+
+    if (words.length === 0) continue;
+    if (words.length === 1) {
+      const single = cleanEdgePunctuation(words[0].raw);
+      if (single.length >= 3 && !bestPhrase) bestPhrase = single;
+      continue;
+    }
+
+    // Measure filler density of this sentence to detect setup-hook first sentences
+    let sentFillerCount = 0;
+    let sentMeaningfulCount = 0;
+    for (const w of words) {
+      if (HL_FILLER_WORD_RE.test(w.lower)) {
+        sentFillerCount += 1;
+        sentMeaningfulCount += 1;
+      } else if (!HL_PURE_STOPWORDS.has(w.lower)) {
+        sentMeaningfulCount += 1;
+      }
+    }
+    const sentFillerDensity =
+      sentMeaningfulCount > 0 ? sentFillerCount / sentMeaningfulCount : 0;
+
+    const maxWindow = Math.min(5, words.length);
+    for (let i = 0; i < words.length; i++) {
+      for (let len = 2; len <= maxWindow && i + len <= words.length; len++) {
+        const slice = words.slice(i, i + len);
+        const rawSub = text.slice(slice[0].start, slice[len - 1].end);
+        const phrase = cleanEdgePunctuation(rawSub);
+        if (phrase.length < 4) continue;
+
+        let score = 0;
+
+        // 1. Setup vs. Payload sentence priority (strong priority to final conclusion sentence)
+        if (sentences.length >= 2) {
+          if (sIdx === sentences.length - 1) {
+            score += 28;
+          } else if (sIdx > 0) {
+            score += 12;
+          } else if (sentFillerDensity >= 0.35) {
+            score -= 16;
+          }
+        }
+
+        // Turkish SOV order: punchline/predicate lands in the second half & end of sentence
+        const midPos = (i + len / 2) / words.length;
+        score += Math.round(midPos * 14);
+        if (i + len === words.length) {
+          score += 6;
+        }
+
+        // 2. Concrete numbers, years, percentages, measurements
+        const hasDigits = /\d/.test(phrase);
+        if (hasDigits) score += 28;
+
+        let unitBonus = 0;
+        let negationBonus = 0;
+        let predicateBonus = 0;
+        let privativeBonus = 0;
+        let concreteBonus = 0;
+        let properNounBonus = 0;
+        let fillerPenalty = 0;
+
+        for (let k = 0; k < slice.length; k++) {
+          const w = slice[k];
+          const lw = w.lower;
+          const isFiller = HL_FILLER_WORD_RE.test(lw);
+          const isStop = HL_PURE_STOPWORDS.has(lw);
+
+          if (isFiller) {
+            fillerPenalty += 22;
+          }
+          if (HL_UNIT_OR_ERA_RE.test(lw) || w.raw.includes('%')) {
+            unitBonus += 10;
+          }
+          if (HL_DECISIVE_NEGATION_RE.test(lw)) {
+            negationBonus += 16;
+          }
+          if (HL_DRAMATIC_PREDICATE_RE.test(lw)) {
+            predicateBonus += 10;
+          }
+          if (HL_PRIVATIVE_MEDEN_RE.test(lw)) {
+            privativeBonus += 12;
+          }
+          if (!isFiller && !isStop && lw.length >= 3) {
+            concreteBonus += 4;
+          }
+          // Mid-sentence proper noun (capitalized & not sentence-initial)
+          const globalWordIdx = i + k;
+          if (
+            globalWordIdx > 0 &&
+            /^[A-ZÇĞİÖŞÜ]/.test(w.clean) &&
+            !isFiller &&
+            !isStop
+          ) {
+            properNounBonus += 4;
+          }
+        }
+
+        score += Math.min(20, unitBonus);
+        score += Math.min(36, negationBonus);
+        score += Math.min(24, predicateBonus);
+        score += Math.min(18, privativeBonus);
+        score += Math.min(12, concreteBonus);
+        score += Math.min(8, properNounBonus);
+        score -= fillerPenalty;
+
+        // Strong universal multi-word idioms ("ilk kez", "tek bir", "en eski", "tam tersine")
+        if (HL_STRONG_IDIOM_PATTERNS.some((re) => re.test(phrase))) {
+          score += 16;
+        }
+
+        // Heavy penalty for rhetorical filler phrases
+        if (HL_FILLER_PHRASE_PATTERNS.some((re) => re.test(phrase))) {
+          score -= 42;
+        }
+
+        // Never split Turkish light-verb compounds right before sentence-final auxiliary ("teslim" | "oldu")
+        if (i + len === words.length - 1 && HL_LIGHT_AUX_VERBS.has(words[words.length - 1].lower)) {
+          score -= 34;
+        }
+
+        // Length sweet spot (3-4 words ideal, 5 solid, 2 acceptable)
+        if (len === 3 || len === 4) score += 8;
+        else if (len === 5) score += 5;
+        else if (len === 2) score += 2;
+
+        if (phrase.length > 48) score -= 6;
+        if (phrase.length < 8) score -= 10;
+
+        // Penalize awkward starts/ends, dangling Turkish converbs before the main predicate, & internal clause breaks
+        if (HL_DANGLING_START_WORDS.has(slice[0].lower)) score -= 18;
+        if (HL_DANGLING_END_WORDS.has(slice[len - 1].lower)) score -= 22;
+        if (
+          i + len < words.length &&
+          (HL_PRIVATIVE_MEDEN_RE.test(slice[len - 1].lower) ||
+            TR_CONVERB_END_RE.test(slice[len - 1].lower))
+        ) {
+          score -= 22;
+        }
+        if (/[,;:—–]/.test(phrase)) score -= 16;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestPhrase = phrase;
+        }
+      }
+    }
+  }
+
+  return bestPhrase;
+}
+
+/**
+ * Audits a single candidate highlight phrase against the full excerpt:
+ * - Preserves valid verbatim LLM highlights that are NOT rhetorical filler traps.
+ * - Automatically rescues empty, non-matching, or weak filler highlights using
+ *   `pickBestSemanticHighlight(excerpt)`.
+ */
+export function sanitizeHighlighterPhrase(
+  excerpt: string,
+  candidate?: string | null
+): string {
+  const cleanExcerpt = String(excerpt || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanExcerpt) return '';
+
+  const lowerExcerpt = cleanExcerpt.toLocaleLowerCase('tr-TR');
+  const rawCand = String(candidate || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (rawCand.length >= 3) {
+    // Try exact trimmed match first, then edge-punctuation-cleaned match
+    const cleanedCand = cleanEdgePunctuation(rawCand);
+    const matchVariants = [rawCand, cleanedCand].filter((v) => v.length >= 3);
+    for (const variant of matchVariants) {
+      const pos = lowerExcerpt.indexOf(variant.toLocaleLowerCase('tr-TR'));
+      if (pos >= 0) {
+        const verbatim = cleanEdgePunctuation(cleanExcerpt.slice(pos, pos + variant.length));
+        if (verbatim.length >= 3 && !isWeakFillerHighlight(verbatim, cleanExcerpt)) {
+          return verbatim;
+        }
+      }
+    }
+  }
+
+  return pickBestSemanticHighlight(cleanExcerpt);
+}
+
+/**
+ * Audits & rescues a highlighter_doc `highlights` array (or single highlight string):
+ * - Keeps all valid non-filler verbatim highlights (up to 3).
+ * - If all provided highlights are empty, non-matching, or weak filler traps, rescues
+ *   with `[pickBestSemanticHighlight(excerpt)]`.
+ */
+export function sanitizeHighlighterHighlights(
+  excerpt: string,
+  rawHighlights?: string[] | string | null
+): string[] {
+  const cleanExcerpt = String(excerpt || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanExcerpt) return [];
+
+  const lowerExcerpt = cleanExcerpt.toLocaleLowerCase('tr-TR');
+  const inputs: string[] = Array.isArray(rawHighlights)
+    ? rawHighlights.map((h) => String(h || '').trim()).filter(Boolean)
+    : typeof rawHighlights === 'string' && rawHighlights.trim()
+      ? [rawHighlights.trim()]
+      : [];
+
+  const kept: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawCand of inputs) {
+    const cleanedCand = cleanEdgePunctuation(rawCand);
+    const variants = [rawCand, cleanedCand].filter((v) => v.length >= 3);
+    for (const variant of variants) {
+      const pos = lowerExcerpt.indexOf(variant.toLocaleLowerCase('tr-TR'));
+      if (pos >= 0) {
+        const verbatim = cleanEdgePunctuation(cleanExcerpt.slice(pos, pos + variant.length));
+        const key = verbatim.toLocaleLowerCase('tr-TR');
+        if (
+          verbatim.length >= 3 &&
+          !seen.has(key) &&
+          !isWeakFillerHighlight(verbatim, cleanExcerpt)
+        ) {
+          seen.add(key);
+          kept.push(verbatim);
+        }
+        break;
+      }
+    }
+    if (kept.length >= 3) break;
+  }
+
+  if (kept.length > 0) return kept;
+
+  const rescued = pickBestSemanticHighlight(cleanExcerpt);
+  return rescued ? [rescued] : [];
+}

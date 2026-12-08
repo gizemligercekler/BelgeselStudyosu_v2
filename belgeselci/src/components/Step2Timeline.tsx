@@ -4473,6 +4473,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           setOpenMotionEditorSceneId(scene.id);
           jumpToTimelineScene({ sceneId: scene.id, orderNumber: scene.orderNumber });
         }}
+        onSaveMotionSpec={(targetScene, nextSpec) => {
+          const targetIdx = scenes.findIndex((s) => s.id === targetScene.id);
+          if (targetIdx >= 0) {
+            onUpdateScene(targetIdx, { motionSpec: nextSpec });
+          }
+        }}
         onOpenAiBotTools={() => {
           setAdvancedToolsTab('aibot');
           setAdvancedToolsOpen(true);
