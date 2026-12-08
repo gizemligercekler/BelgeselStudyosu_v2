@@ -562,6 +562,9 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             ...sc,
             filename: match.filename || sc.filename,
             videoClips: match.videoClips || sc.videoClips,
+            ...(match.candidatesUsed && match.candidatesUsed.length > 0
+              ? { candidatesUsed: match.candidatesUsed }
+              : {}),
             status: 'ready' as const,
             clipBudgetChecked: undefined,
           };
@@ -569,6 +572,9 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         return {
           ...sc,
           filename: match.filename || sc.filename,
+          ...(match.candidatesUsed && match.candidatesUsed.length > 0
+            ? { candidatesUsed: match.candidatesUsed }
+            : {}),
           status: 'ready' as const,
         };
       });

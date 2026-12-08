@@ -870,6 +870,18 @@ const GENERIC_LOCAL_LIBRARY_TOKENS = new Set([
   'isik',
 ]);
 
+function extractSearchTokenStem(tok: string): string {
+  const t = String(tok || '').trim();
+  if (t.length < 5) return '';
+  const stripped = t.replace(
+    /(?:lari|leri|lar|ler|lik|luk|ci|cu|ing|tion|sion|ment|ies|es|ed|s)$/i,
+    ''
+  );
+  if (stripped.length >= 4 && stripped !== t) return stripped;
+  if (t.length >= 7) return t.slice(0, Math.max(4, t.length - 2));
+  return '';
+}
+
 function scoreLocalLibraryRecord(
   item: LocalLibraryRecord,
   normalizedQuery: string,
@@ -879,6 +891,7 @@ function scoreLocalLibraryRecord(
   matchedTokenCount: number;
   specificMatchedCount: number;
   genericMatchedCount: number;
+  rootMatchedCount: number;
   exactPhraseMatch: boolean;
 } {
   if (tokens.length === 0 && !normalizedQuery) {
@@ -887,6 +900,7 @@ function scoreLocalLibraryRecord(
       matchedTokenCount: 0,
       specificMatchedCount: 0,
       genericMatchedCount: 0,
+      rootMatchedCount: 0,
       exactPhraseMatch: false,
     };
   }
@@ -895,15 +909,22 @@ function scoreLocalLibraryRecord(
   const tagsTrNorm = item.tagsTr.map(normalizeSearchText);
   const titleNorm = normalizeSearchText(item.titleTr);
   const cleanNorm = normalizeSearchText(item.cleanName.replace(/_/g, ' '));
+  const filenameNorm = normalizeSearchText(
+    String(item.filename || '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[_\-]+/g, ' ')
+  );
   const catNorm = normalizeSearchText(item.category.replace(/_/g, ' '));
   const eraNorm = normalizeSearchText(item.era);
   const descNorm = normalizeSearchText(item.descriptionTr);
-  const combined = `${tagsEnNorm.join(' ')} ${tagsTrNorm.join(' ')} ${titleNorm} ${cleanNorm} ${catNorm} ${eraNorm} ${descNorm}`;
+  const combined = `${tagsEnNorm.join(' ')} ${tagsTrNorm.join(' ')} ${titleNorm} ${cleanNorm} ${filenameNorm} ${catNorm} ${eraNorm} ${descNorm}`;
+  const combinedWords = combined.split(' ').filter((w) => w.length >= 3);
 
   let score = 0;
   let matchedTokenCount = 0;
   let specificMatchedCount = 0;
   let genericMatchedCount = 0;
+  let rootMatchedCount = 0;
   let exactPhraseMatch = false;
 
   if (normalizedQuery.length >= 4 && normalizedQuery.includes(' ') && combined.includes(normalizedQuery)) {
@@ -915,6 +936,7 @@ function scoreLocalLibraryRecord(
     const isGeneric = GENERIC_LOCAL_LIBRARY_TOKENS.has(tok);
     const weight = isGeneric ? 0.35 : 1.0;
     let tokScore = 0;
+    let matchedViaRoot = false;
 
     if (tagsEnNorm.some((t) => t === tok)) {
       tokScore += 14;
@@ -931,7 +953,7 @@ function scoreLocalLibraryRecord(
     if (titleNorm.includes(tok)) {
       tokScore += 10;
     }
-    if (cleanNorm.includes(tok)) {
+    if (cleanNorm.includes(tok) || filenameNorm.includes(tok)) {
       tokScore += 10;
     }
     if (catNorm.includes(tok) || eraNorm.includes(tok)) {
@@ -941,9 +963,34 @@ function scoreLocalLibraryRecord(
       tokScore += 5;
     }
 
+    // Light Turkish/English root/stem fallback when exact token didn't match
+    if (tokScore === 0) {
+      const stem = extractSearchTokenStem(tok);
+      if (stem.length >= 4) {
+        const stemInPrimary =
+          tagsEnNorm.some((t) => t.split(' ').some((w) => w.startsWith(stem))) ||
+          tagsTrNorm.some((t) => t.split(' ').some((w) => w.startsWith(stem))) ||
+          titleNorm.split(' ').some((w) => w.startsWith(stem)) ||
+          cleanNorm.split(' ').some((w) => w.startsWith(stem)) ||
+          filenameNorm.split(' ').some((w) => w.startsWith(stem));
+        if (stemInPrimary) {
+          tokScore += 7;
+          matchedViaRoot = true;
+        } else if (
+          catNorm.split(' ').some((w) => w.startsWith(stem)) ||
+          eraNorm.split(' ').some((w) => w.startsWith(stem)) ||
+          combinedWords.some((w) => w.startsWith(stem))
+        ) {
+          tokScore += 4;
+          matchedViaRoot = true;
+        }
+      }
+    }
+
     if (tokScore > 0) {
-      score += Math.round(tokScore * weight);
+      score += Math.max(1, Math.round(tokScore * weight));
       matchedTokenCount += 1;
+      if (matchedViaRoot) rootMatchedCount += 1;
       if (isGeneric) genericMatchedCount += 1;
       else specificMatchedCount += 1;
     }
@@ -954,7 +1001,14 @@ function scoreLocalLibraryRecord(
     else if (item.width >= 1280) score += 1;
   }
 
-  return { score, matchedTokenCount, specificMatchedCount, genericMatchedCount, exactPhraseMatch };
+  return {
+    score,
+    matchedTokenCount,
+    specificMatchedCount,
+    genericMatchedCount,
+    rootMatchedCount,
+    exactPhraseMatch,
+  };
 }
 
 export function localLibraryRecordToStockCandidate(item: LocalLibraryRecord): StockMediaCandidate {
@@ -975,17 +1029,18 @@ export function localLibraryRecordToStockCandidate(item: LocalLibraryRecord): St
     ...(typeof item.durationSec === 'number' ? { durationSec: item.durationSec } : {}),
     author: authorParts.join(' · ') || 'Kişisel Arşiv',
     license: 'Kişisel Arşiv',
+    filename: item.filename,
+    cleanName: item.cleanName,
   };
 }
 
-export function searchLocalLibraryCandidates(params: {
+export function rankLocalLibraryRecords(params: {
   mediaKind: StockMediaKind;
   query: string;
-  limit: number;
   strictAutoMatch?: boolean;
   itemsOverride?: LocalLibraryRecord[];
-}): StockMediaCandidate[] {
-  const { mediaKind, query, limit, strictAutoMatch = false, itemsOverride } = params;
+}): Array<{ item: LocalLibraryRecord; score: number }> {
+  const { mediaKind, query, strictAutoMatch = false, itemsOverride } = params;
   const items = itemsOverride ?? readActiveLocalLibrary().items;
   if (items.length === 0) return [];
 
@@ -1008,35 +1063,52 @@ export function searchLocalLibraryCandidates(params: {
       scoreLocalLibraryRecord(item, normalizedQuery, tokens);
     if (score <= 0) continue;
 
-    // Never match unrelated clips solely on a single generic word like "ancient", "stone", "temple", "history"
-    if (querySpecificTokens.length > 0 && specificMatchedCount === 0) {
-      continue;
-    }
-    if (!exactPhraseMatch && matchedTokenCount < 2 && !(tokens.length === 1 && specificMatchedCount === 1 && score >= 16)) {
-      continue;
-    }
-
     if (strictAutoMatch) {
+      // Never match unrelated clips solely on a single generic word in auto-curator
+      if (querySpecificTokens.length > 0 && specificMatchedCount === 0) {
+        continue;
+      }
+      if (!exactPhraseMatch && matchedTokenCount < 2 && !(tokens.length === 1 && specificMatchedCount === 1 && score >= 16)) {
+        continue;
+      }
       const strongSpecific = specificMatchedCount >= 2 && score >= 20;
       const strongHybrid = specificMatchedCount >= 1 && matchedTokenCount >= 2 && score >= 24;
       const strongPhrase = exactPhraseMatch && (specificMatchedCount >= 1 || querySpecificTokens.length === 0) && score >= 26;
       if (!strongSpecific && !strongHybrid && !strongPhrase) continue;
     } else {
-      // Even in interactive search drawer, filter out weak generic-only noise
-      const okInteractive =
-        exactPhraseMatch ||
-        specificMatchedCount >= 2 ||
-        (specificMatchedCount >= 1 && matchedTokenCount >= 2 && score >= 16) ||
-        (tokens.length === 1 && specificMatchedCount === 1 && score >= 16);
-      if (!okInteractive) continue;
+      // v4.1-A interactive search: rich multi-word/root/category ranking — boost exact/specific matches naturally
+      // while allowing single-token/root/category matches further down the list for a deep 20+ candidate pool
+      const boostedScore =
+        score +
+        (exactPhraseMatch ? 25 : 0) +
+        specificMatchedCount * 12 +
+        (matchedTokenCount >= 2 ? 10 : 0);
+      scored.push({ item, score: boostedScore });
+      continue;
     }
 
     scored.push({ item, score });
   }
 
   scored.sort((a, b) => b.score - a.score);
+  return scored;
+}
 
-  return scored.slice(0, Math.max(1, limit)).map(({ item }) => localLibraryRecordToStockCandidate(item));
+export function searchLocalLibraryCandidates(params: {
+  mediaKind: StockMediaKind;
+  query: string;
+  limit: number;
+  strictAutoMatch?: boolean;
+  itemsOverride?: LocalLibraryRecord[];
+}): StockMediaCandidate[] {
+  const { mediaKind, query, limit, strictAutoMatch = false, itemsOverride } = params;
+  const ranked = rankLocalLibraryRecords({
+    mediaKind,
+    query,
+    strictAutoMatch,
+    itemsOverride,
+  });
+  return ranked.slice(0, Math.max(1, limit)).map(({ item }) => localLibraryRecordToStockCandidate(item));
 }
 
 export const ARCHIVE_CLUSTER_MAX_USES_PER_DOC = 1;
@@ -1220,6 +1292,12 @@ export function extractMediaUniquenessKeys(input: {
   if (rawId) {
     if (rawSource) keys.add(`id:${rawSource}:${rawId.toLowerCase()}`);
     keys.add(`rawid:${rawId.toLowerCase()}`);
+    if (rawSource === 'pexels' && /^\d{4,12}$/.test(rawId)) {
+      keys.add(`pexels_id:${rawId}`);
+    }
+    if (rawSource === 'pixabay' && /^\d{4,12}$/.test(rawId)) {
+      keys.add(`pixabay_id:${rawId}`);
+    }
   }
 
   // Extract canonical Pexels / Pixabay numeric IDs across different CDN URLs or ID formats
@@ -1228,6 +1306,7 @@ export function extractMediaUniquenessKeys(input: {
     const pexMatch =
       s.match(/pexels(?:[_-]?[vi])?[_:-](\d{4,12})/i) ||
       s.match(/pexels\.com\/(?:video|photo)\/[^/?#]*?-(\d{4,12})/i) ||
+      s.match(/pexels\.com\/download\/(?:video|photo)\/(\d{4,12})/i) ||
       s.match(/videos\.pexels\.com\/video-files\/(\d{4,12})\//i) ||
       s.match(/images\.pexels\.com\/photos\/(\d{4,12})\//i);
     if (pexMatch) {
@@ -1253,6 +1332,10 @@ export function extractMediaUniquenessKeys(input: {
       if (localId) {
         keys.add(`id:local:${localId}`);
         keys.add(`rawid:${localId}`);
+        const localBase = path.posix.basename(localId.replace(/\\/g, '/'));
+        if (localBase && /\.[a-z0-9]{2,5}$/i.test(localBase) && !GENERIC_SCENE_OUTPUT_BASENAME_RE.test(localBase)) {
+          keys.add(`file:${localBase}`);
+        }
       }
     }
   }
@@ -1305,49 +1388,326 @@ export function seedUsedMediaKeysFromScenes(
   scenes: Array<Record<string, unknown>>
 ): void {
   if (!Array.isArray(scenes)) return;
-  for (const sc of scenes) {
+  const map = collectProjectUsedMediaMap({ scenesOverride: scenes });
+  for (const k of map.usedKeys) {
+    usedMediaKeys.add(k);
+  }
+}
+
+export interface ProjectUsedMediaEntry {
+  sceneId: string;
+  sceneNumber: number;
+  sceneTitle?: string;
+}
+
+export interface ProjectUsedMediaMap {
+  keyToScene: Map<string, ProjectUsedMediaEntry>;
+  usedKeys: Set<string>;
+}
+
+/**
+ * v4.1-A: Extracts every media uniqueness key (local file path/basename, sourceFile/localPath,
+ * Pexels/Pixabay ID, URL) used across a project's scenes along with the owning scene number (`Sahne #N`),
+ * excluding the currently edited scene (`excludeSceneId` / `excludeSceneOrderNumber`).
+ */
+export function collectProjectUsedMediaMap(params: {
+  projectSlug?: string;
+  timelinePathOverride?: string;
+  projectsRootOverride?: string;
+  scenesOverride?: Array<Record<string, unknown>>;
+  excludeSceneId?: string | number;
+  excludeSceneOrderNumber?: number;
+  usedMediaKeys?: string[];
+}): ProjectUsedMediaMap {
+  const keyToScene = new Map<string, ProjectUsedMediaEntry>();
+  const usedKeys = new Set<string>();
+
+  const registerKeys = (
+    input: Parameters<typeof extractMediaUniquenessKeys>[0],
+    entry: ProjectUsedMediaEntry
+  ) => {
+    const keys = extractMediaUniquenessKeys(input);
+    for (const k of keys) {
+      usedKeys.add(k);
+      if (!keyToScene.has(k) || (keyToScene.get(k)!.sceneNumber === 0 && entry.sceneNumber > 0)) {
+        keyToScene.set(k, entry);
+      }
+    }
+  };
+
+  let scenes: Array<Record<string, unknown>> = [];
+  if (Array.isArray(params.scenesOverride)) {
+    scenes = params.scenesOverride;
+  } else {
+    let tlPath: string | null = null;
+    if (params.timelinePathOverride) {
+      tlPath = params.timelinePathOverride;
+    } else if (params.projectSlug && isValidProjectSlug(params.projectSlug)) {
+      const rootDir = params.projectsRootOverride || PROJECTS_ROOT;
+      tlPath = resolveSafePathWithin(rootDir, params.projectSlug, 'timeline.json');
+    }
+    if (tlPath && fs.existsSync(tlPath)) {
+      try {
+        const raw = fs.readFileSync(tlPath, 'utf-8').replace(/^\uFEFF/, '');
+        const parsed = JSON.parse(raw) as { scenes?: unknown };
+        if (Array.isArray(parsed?.scenes)) {
+          scenes = parsed.scenes as Array<Record<string, unknown>>;
+        }
+      } catch {
+        // Non-fatal: ignore unreadable timeline.json
+      }
+    }
+  }
+
+  const excludeIdNorm =
+    params.excludeSceneId !== undefined && params.excludeSceneId !== null
+      ? String(params.excludeSceneId).trim()
+      : '';
+  const excludeOrderNum =
+    typeof params.excludeSceneOrderNumber === 'number' &&
+    Number.isFinite(params.excludeSceneOrderNumber) &&
+    params.excludeSceneOrderNumber > 0
+      ? Math.floor(params.excludeSceneOrderNumber)
+      : undefined;
+
+  for (let idx = 0; idx < scenes.length; idx++) {
+    const sc = scenes[idx];
     if (!sc || typeof sc !== 'object') continue;
-    const filename = typeof sc.filename === 'string' ? sc.filename.trim() : '';
-    if (filename) markMediaAsUsed(usedMediaKeys, { relativePath: filename });
+
+    const scId = String(sc.id ?? '').trim();
+    const scNum = Math.max(1, Math.floor(Number(sc.orderNumber) || idx + 1));
+    const scTitle = typeof sc.cleanTitle === 'string'
+      ? sc.cleanTitle.trim()
+      : typeof sc.title === 'string'
+        ? sc.title.trim()
+        : undefined;
+
+    if (excludeIdNorm) {
+      if (scId && scId === excludeIdNorm) continue;
+      if (!scId && /^\d+$/.test(excludeIdNorm) && Number(excludeIdNorm) === scNum) continue;
+    } else if (excludeOrderNum !== undefined && scNum === excludeOrderNum) {
+      continue;
+    }
+
+    const entry: ProjectUsedMediaEntry = {
+      sceneId: scId || `scene_${scNum}`,
+      sceneNumber: scNum,
+      ...(scTitle ? { sceneTitle: scTitle } : {}),
+    };
+
+    const strField = (obj: Record<string, unknown>, key: string): string =>
+      typeof obj[key] === 'string' ? (obj[key] as string).trim() : '';
+
+    const filename = strField(sc, 'filename');
+    const sourceFile = strField(sc, 'sourceFile');
+    const localPath = strField(sc, 'localPath');
+    const filePath = strField(sc, 'filePath');
+    const downloadUrl = strField(sc, 'downloadUrl') || strField(sc, 'sourceUrl');
+    const sourceId = strField(sc, 'sourceId') || strField(sc, 'pexelsId') || strField(sc, 'pixabayId');
+    const source =
+      strField(sc, 'source') ||
+      (strField(sc, 'pexelsId') ? 'pexels' : strField(sc, 'pixabayId') ? 'pixabay' : '');
+
+    if (filename) registerKeys({ relativePath: filename, filename }, entry);
+    if (sourceFile) registerKeys({ filePath: sourceFile, filename: sourceFile }, entry);
+    if (localPath) registerKeys({ filePath: localPath, filename: localPath }, entry);
+    if (filePath) registerKeys({ filePath, filename: filePath }, entry);
+    if (downloadUrl) registerKeys({ downloadUrl, source: source || undefined }, entry);
+    if (sourceId) registerKeys({ id: sourceId, source: source || undefined }, entry);
 
     const clips = Array.isArray(sc.videoClips) ? sc.videoClips : [];
     for (const cl of clips) {
-      if (cl && typeof cl === 'object') {
-        const clObj = cl as Record<string, unknown>;
-        if (typeof clObj.path === 'string' && clObj.path.trim()) {
-          markMediaAsUsed(usedMediaKeys, { relativePath: clObj.path.trim() });
-        }
-        if (typeof clObj.sourceId === 'string' && clObj.sourceId.trim()) {
-          markMediaAsUsed(usedMediaKeys, {
-            id: clObj.sourceId.trim(),
-            source: typeof clObj.source === 'string' ? clObj.source : undefined,
-          });
-        }
-      }
+      if (!cl || typeof cl !== 'object') continue;
+      const clObj = cl as Record<string, unknown>;
+      const clPath = strField(clObj, 'path');
+      const clFilename = strField(clObj, 'filename');
+      const clSourceFile = strField(clObj, 'sourceFile');
+      const clLocalPath = strField(clObj, 'localPath');
+      const clFilePath = strField(clObj, 'filePath');
+      const clUrl = strField(clObj, 'downloadUrl') || strField(clObj, 'sourceUrl');
+      const clSourceId =
+        strField(clObj, 'sourceId') ||
+        strField(clObj, 'id') ||
+        strField(clObj, 'pexelsId') ||
+        strField(clObj, 'pixabayId');
+      const clSource =
+        strField(clObj, 'source') ||
+        (strField(clObj, 'pexelsId') ? 'pexels' : strField(clObj, 'pixabayId') ? 'pixabay' : '');
+
+      if (clPath) registerKeys({ relativePath: clPath }, entry);
+      if (clFilename) registerKeys({ filename: clFilename }, entry);
+      if (clSourceFile) registerKeys({ filePath: clSourceFile, filename: clSourceFile }, entry);
+      if (clLocalPath) registerKeys({ filePath: clLocalPath, filename: clLocalPath }, entry);
+      if (clFilePath) registerKeys({ filePath: clFilePath }, entry);
+      if (clUrl) registerKeys({ downloadUrl: clUrl, source: clSource || undefined }, entry);
+      if (clSourceId) registerKeys({ id: clSourceId, source: clSource || undefined }, entry);
     }
 
     const candsUsed = Array.isArray(sc.candidatesUsed) ? sc.candidatesUsed : [];
     for (const cu of candsUsed) {
-      if (cu && typeof cu === 'object') {
-        const cuObj = cu as Record<string, unknown>;
-        markMediaAsUsed(usedMediaKeys, {
-          id: typeof cuObj.id === 'string' ? cuObj.id : undefined,
-          source: typeof cuObj.source === 'string' ? cuObj.source : undefined,
-        });
-      }
+      if (!cu || typeof cu !== 'object') continue;
+      const cuObj = cu as Record<string, unknown>;
+      registerKeys(
+        {
+          id: strField(cuObj, 'id') || strField(cuObj, 'sourceId') || undefined,
+          source: strField(cuObj, 'source') || undefined,
+          downloadUrl: strField(cuObj, 'downloadUrl') || strField(cuObj, 'sourceUrl') || undefined,
+          filePath: strField(cuObj, 'filePath') || strField(cuObj, 'localPath') || strField(cuObj, 'sourceFile') || undefined,
+          filename: strField(cuObj, 'filename') || strField(cuObj, 'sourceFile') || undefined,
+          cleanName: strField(cuObj, 'cleanName') || undefined,
+        },
+        entry
+      );
     }
 
     const ms = sc.motionSpec && typeof sc.motionSpec === 'object' ? (sc.motionSpec as Record<string, unknown>) : null;
     const msData = ms && ms.data && typeof ms.data === 'object' ? (ms.data as Record<string, unknown>) : null;
     if (msData) {
-      for (const k of ['imagePath', 'backgroundImage', 'leftImagePath', 'rightImagePath']) {
-        const v = msData[k];
-        if (typeof v === 'string' && v.trim()) {
-          markMediaAsUsed(usedMediaKeys, { relativePath: v.trim() });
-        }
+      for (const k of ['imagePath', 'backgroundImage', 'leftImagePath', 'rightImagePath', 'sourceFile', 'localPath']) {
+        const v = strField(msData, k);
+        if (v) registerKeys({ relativePath: v, filePath: v }, entry);
+      }
+      const msSourceId = strField(msData, 'sourceId');
+      const msSource = strField(msData, 'source');
+      const msUrl = strField(msData, 'downloadUrl');
+      if (msSourceId) registerKeys({ id: msSourceId, source: msSource || undefined }, entry);
+      if (msUrl) registerKeys({ downloadUrl: msUrl, source: msSource || undefined }, entry);
+    }
+  }
+
+  if (Array.isArray(params.usedMediaKeys)) {
+    const fallbackEntry: ProjectUsedMediaEntry = { sceneId: '', sceneNumber: 0 };
+    for (const rawKey of params.usedMediaKeys) {
+      const k = String(rawKey || '').trim();
+      if (!k) continue;
+      const lower = k.toLowerCase();
+      usedKeys.add(lower);
+      if (!keyToScene.has(lower)) {
+        keyToScene.set(lower, fallbackEntry);
+      }
+      registerKeys(
+        {
+          id: k,
+          downloadUrl: k,
+          filePath: k,
+          filename: k,
+        },
+        fallbackEntry
+      );
+    }
+  }
+
+  return { keyToScene, usedKeys };
+}
+
+export function findDuplicateMediaUsage(
+  usedMap: ProjectUsedMediaMap,
+  input: Parameters<typeof extractMediaUniquenessKeys>[0]
+): ProjectUsedMediaEntry | null {
+  if (!usedMap || usedMap.usedKeys.size === 0) return null;
+  const keys = extractMediaUniquenessKeys(input);
+  for (const k of keys) {
+    if (usedMap.keyToScene.has(k)) {
+      return usedMap.keyToScene.get(k)!;
+    }
+    if (usedMap.usedKeys.has(k)) {
+      return { sceneId: '', sceneNumber: 0 };
+    }
+  }
+  return null;
+}
+
+export interface DuplicateMediaCheckResult {
+  duplicate: boolean;
+  error?: 'DUPLICATE_MEDIA_IN_PROJECT';
+  message?: string;
+  usedInSceneNumber?: number;
+  usedInSceneId?: string;
+}
+
+export function checkProjectDuplicateMediaForDownload(params: {
+  projectSlug?: string;
+  downloadUrl?: string;
+  source?: StockSource | string;
+  candidateId?: string;
+  filename?: string;
+  filePath?: string;
+  cleanName?: string;
+  excludeSceneId?: string | number;
+  sceneOrderNumber?: number;
+  usedMediaKeys?: string[];
+  timelinePathOverride?: string;
+  projectsRootOverride?: string;
+  scenesOverride?: Array<Record<string, unknown>>;
+  localLibraryItemsOverride?: LocalLibraryRecord[];
+}): DuplicateMediaCheckResult {
+  const usedMap = collectProjectUsedMediaMap({
+    projectSlug: params.projectSlug,
+    timelinePathOverride: params.timelinePathOverride,
+    projectsRootOverride: params.projectsRootOverride,
+    scenesOverride: params.scenesOverride,
+    excludeSceneId: params.excludeSceneId,
+    excludeSceneOrderNumber:
+      params.excludeSceneId === undefined ? params.sceneOrderNumber : undefined,
+    usedMediaKeys: params.usedMediaKeys,
+  });
+
+  if (usedMap.usedKeys.size === 0) {
+    return { duplicate: false };
+  }
+
+  let resolvedId = String(params.candidateId || '').trim();
+  let resolvedFilePath = String(params.filePath || '').trim();
+  let resolvedFilename = String(params.filename || '').trim();
+  let resolvedCleanName = String(params.cleanName || '').trim();
+  const downloadUrl = String(params.downloadUrl || '').trim();
+  const source = String(params.source || '').trim().toLowerCase();
+
+  if (source === 'local' || /^local:\/\//i.test(downloadUrl)) {
+    const localToken = downloadUrl.replace(/^local:\/\//i, '').trim() || resolvedId || resolvedFilename;
+    if (localToken) {
+      const items = params.localLibraryItemsOverride ?? readActiveLocalLibrary().items;
+      const match = items.find(
+        (it) =>
+          it.id === localToken ||
+          it.filename.toLowerCase() === localToken.toLowerCase() ||
+          path.basename(it.filePath).toLowerCase() === localToken.toLowerCase()
+      );
+      if (match) {
+        resolvedId = resolvedId || match.id;
+        resolvedFilePath = resolvedFilePath || match.filePath;
+        resolvedFilename = resolvedFilename || match.filename;
+        resolvedCleanName = resolvedCleanName || match.cleanName;
       }
     }
   }
+
+  const hit = findDuplicateMediaUsage(usedMap, {
+    id: resolvedId || undefined,
+    source: source || undefined,
+    downloadUrl: downloadUrl || undefined,
+    filePath: resolvedFilePath || undefined,
+    filename: resolvedFilename || undefined,
+    cleanName: resolvedCleanName || undefined,
+  });
+
+  if (!hit) {
+    return { duplicate: false };
+  }
+
+  const sceneNum = hit.sceneNumber > 0 ? hit.sceneNumber : 0;
+  const message =
+    sceneNum > 0
+      ? `Bu medya zaten Sahne #${sceneNum} içinde kullanılıyor. Aynı belgeselde duble gösterim engellendi.`
+      : 'Bu medya aynı belgeselde başka bir sahnede zaten kullanılıyor. Aynı belgeselde duble gösterim engellendi.';
+
+  return {
+    duplicate: true,
+    error: 'DUPLICATE_MEDIA_IN_PROJECT',
+    message,
+    usedInSceneNumber: sceneNum,
+    usedInSceneId: hit.sceneId || undefined,
+  };
 }
 
 const CURATOR_ENGLISH_ARCHIVE_TEXT_RE =
@@ -1557,6 +1917,8 @@ export interface StockMediaCandidate {
   durationSec?: number;
   author: string;
   license: string;
+  filename?: string;
+  cleanName?: string;
 }
 
 function stripHtmlTags(raw: string): string {
@@ -1598,9 +1960,11 @@ function isSafeExternalMediaUrl(rawUrl: string): boolean {
 async function searchPexelsVideos(
   query: string,
   perPage: number,
-  apiKey: string
+  apiKey: string,
+  page = 1
 ): Promise<StockMediaCandidate[]> {
-  const url = `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&orientation=landscape&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const url = `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&orientation=landscape&per_page=${Math.min(40, Math.max(4, perPage))}&page=${safePage}`;
   const res = await fetch(url, {
     headers: { Authorization: apiKey, 'User-Agent': WIKIMEDIA_USER_AGENT },
     signal: AbortSignal.timeout(15_000),
@@ -1685,9 +2049,11 @@ async function searchPexelsVideos(
 async function searchPixabayVideos(
   query: string,
   perPage: number,
-  apiKey: string
+  apiKey: string,
+  page = 1
 ): Promise<StockMediaCandidate[]> {
-  const url = `https://pixabay.com/api/videos/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const url = `https://pixabay.com/api/videos/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&per_page=${Math.min(40, Math.max(4, perPage))}&page=${safePage}`;
   const res = await fetch(url, {
     headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
     signal: AbortSignal.timeout(15_000),
@@ -1747,15 +2113,19 @@ async function searchPixabayVideos(
 
 async function searchWikimediaImages(
   query: string,
-  limit: number
+  limit: number,
+  page = 1
 ): Promise<StockMediaCandidate[]> {
-  const gsrLimit = Math.min(35, Math.max(15, limit * 3));
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const gsrLimit = Math.min(40, Math.max(18, limit * 2));
+  const gsrOffset = (safePage - 1) * gsrLimit;
   const params = new URLSearchParams({
     action: 'query',
     generator: 'search',
     gsrnamespace: '6',
     gsrsearch: `${query} filetype:bitmap`,
     gsrlimit: String(gsrLimit),
+    ...(gsrOffset > 0 ? { gsroffset: String(gsrOffset) } : {}),
     prop: 'imageinfo',
     iiprop: 'url|size|mime|extmetadata',
     iiurlwidth: '960',
@@ -1854,9 +2224,11 @@ async function searchWikimediaImages(
 async function searchPexelsImages(
   query: string,
   perPage: number,
-  apiKey: string
+  apiKey: string,
+  page = 1
 ): Promise<StockMediaCandidate[]> {
-  const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&orientation=landscape&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&orientation=landscape&per_page=${Math.min(40, Math.max(4, perPage))}&page=${safePage}`;
   const res = await fetch(url, {
     headers: { Authorization: apiKey, 'User-Agent': WIKIMEDIA_USER_AGENT },
     signal: AbortSignal.timeout(15_000),
@@ -1907,9 +2279,11 @@ async function searchPexelsImages(
 async function searchPixabayImages(
   query: string,
   perPage: number,
-  apiKey: string
+  apiKey: string,
+  page = 1
 ): Promise<StockMediaCandidate[]> {
-  const url = `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=horizontal&min_width=1000&per_page=${Math.min(30, Math.max(4, perPage))}`;
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const url = `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=horizontal&min_width=1000&per_page=${Math.min(40, Math.max(4, perPage))}&page=${safePage}`;
   const res = await fetch(url, {
     headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
     signal: AbortSignal.timeout(15_000),
@@ -2044,7 +2418,8 @@ function parseLastJsonLine<T>(stdout: string): T | null {
 async function searchPexelsViaBrowser(
   mediaKind: StockMediaKind,
   query: string,
-  limit: number
+  limit: number,
+  page = 1
 ): Promise<{ candidates: StockMediaCandidate[]; warning?: string }> {
   const cleanQuery = query.trim();
   if (!cleanQuery) return { candidates: [] };
@@ -2055,7 +2430,8 @@ async function searchPexelsViaBrowser(
     };
   }
 
-  const cacheKey = `${mediaKind}:${cleanQuery.toLowerCase()}`;
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const cacheKey = `${mediaKind}:${cleanQuery.toLowerCase()}:p${safePage}`;
   const cached = pexelsBrowserMemCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < PEXELS_BROWSER_CACHE_TTL_MS && cached.candidates.length > 0) {
     return { candidates: cached.candidates.slice(0, limit) };
@@ -2069,7 +2445,7 @@ async function searchPexelsViaBrowser(
     }
 
     const typeArg = mediaKind === 'video' ? 'video' : 'photo';
-    const maxItems = Math.max(4, Math.min(16, limit));
+    const maxItems = Math.max(4, Math.min(28, limit));
     try {
       const pyRes = await runPythonScript(
         PEXELS_BROWSER_SCRIPT,
@@ -2082,10 +2458,12 @@ async function searchPexelsViaBrowser(
           cleanQuery,
           '--limit',
           String(maxItems),
+          '--page',
+          String(safePage),
           '--timeout',
-          '20',
+          '22',
         ],
-        28_000
+        30_000
       );
 
       const parsed = parseLastJsonLine<PexelsBrowserSearchJson>(pyRes.stdout);
@@ -2214,6 +2592,8 @@ async function searchAllStockSources(params: {
   pexelsKey: string;
   pixabayKey: string;
   orderedByPriority?: boolean;
+  page?: number;
+  perProviderOverride?: number;
 }): Promise<{
   candidates: StockMediaCandidate[];
   sourcesQueried: StockSource[];
@@ -2226,8 +2606,14 @@ async function searchAllStockSources(params: {
     pexelsKey,
     pixabayKey,
     orderedByPriority = false,
+    page = 1,
+    perProviderOverride,
   } = params;
-  const perProvider = Math.min(20, Math.max(6, count));
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const perProvider =
+    typeof perProviderOverride === 'number' && Number.isFinite(perProviderOverride)
+      ? Math.min(40, Math.max(6, Math.round(perProviderOverride)))
+      : Math.min(28, Math.max(6, count));
   const warnings: string[] = [];
 
   // Build remote search tasks strictly in priority order:
@@ -2236,16 +2622,16 @@ async function searchAllStockSources(params: {
     if (pexelsKey) {
       try {
         return mediaKind === 'video'
-          ? await searchPexelsVideos(query, perProvider, pexelsKey)
-          : await searchPexelsImages(query, perProvider, pexelsKey);
+          ? await searchPexelsVideos(query, perProvider, pexelsKey, safePage)
+          : await searchPexelsImages(query, perProvider, pexelsKey, safePage);
       } catch (apiErr) {
-        const browserRes = await searchPexelsViaBrowser(mediaKind, query, Math.min(10, perProvider));
+        const browserRes = await searchPexelsViaBrowser(mediaKind, query, Math.min(24, perProvider), safePage);
         if (browserRes.warning) warnings.push(browserRes.warning);
         if (browserRes.candidates.length > 0) return browserRes.candidates;
         throw apiErr;
       }
     }
-    const browserRes = await searchPexelsViaBrowser(mediaKind, query, Math.min(10, perProvider));
+    const browserRes = await searchPexelsViaBrowser(mediaKind, query, Math.min(24, perProvider), safePage);
     if (browserRes.warning) warnings.push(browserRes.warning);
     return browserRes.candidates;
   })();
@@ -2256,13 +2642,13 @@ async function searchAllStockSources(params: {
 
   if (mediaKind === 'video') {
     if (pixabayKey) {
-      tasks.push({ source: 'pixabay', promise: searchPixabayVideos(query, perProvider, pixabayKey) });
+      tasks.push({ source: 'pixabay', promise: searchPixabayVideos(query, perProvider, pixabayKey, safePage) });
     }
   } else {
     if (pixabayKey) {
-      tasks.push({ source: 'pixabay', promise: searchPixabayImages(query, perProvider, pixabayKey) });
+      tasks.push({ source: 'pixabay', promise: searchPixabayImages(query, perProvider, pixabayKey, safePage) });
     }
-    tasks.push({ source: 'wikimedia', promise: searchWikimediaImages(query, perProvider) });
+    tasks.push({ source: 'wikimedia', promise: searchWikimediaImages(query, perProvider, safePage) });
   }
 
   const settled = await Promise.allSettled(tasks.map((t) => t.promise));
@@ -2320,6 +2706,234 @@ async function searchAllStockSources(params: {
   }
 
   return { candidates: merged, sourcesQueried, warnings };
+}
+
+export interface PaginatedStockSearchResult {
+  results: StockMediaCandidate[];
+  candidates: StockMediaCandidate[];
+  totalAvailable: number;
+  filteredUsedCount: number;
+  page: number;
+  limit: number;
+  hasMore: boolean;
+  sourcesQueried: StockSource[];
+  warnings: string[];
+}
+
+/**
+ * v4.1-A: Project-wide zero-duplicate stock + local archive search with rich 36+ candidate pool
+ * and non-overlapping page pagination (`page=1, 2, ...`).
+ */
+export async function searchStockCandidatesWithDedupAndPagination(params: {
+  mediaKind: StockMediaKind;
+  query: string;
+  page?: number;
+  limit?: number;
+  includeLocalLibrary?: boolean;
+  projectSlug?: string;
+  sceneId?: string | number;
+  excludeSceneId?: string | number;
+  sceneOrderNumber?: number;
+  usedMediaKeys?: string[];
+  excludeCandidateIds?: string[];
+  pexelsKey?: string;
+  pixabayKey?: string;
+  // Isolated test overrides
+  localItemsOverride?: LocalLibraryRecord[];
+  remoteFetcherOverride?: (args: {
+    mediaKind: StockMediaKind;
+    query: string;
+    page: number;
+    perPage: number;
+  }) => Promise<{
+    candidates: StockMediaCandidate[];
+    sourcesQueried?: StockSource[];
+    warnings?: string[];
+    hasMore?: boolean;
+  }>;
+  timelinePathOverride?: string;
+  projectsRootOverride?: string;
+  scenesOverride?: Array<Record<string, unknown>>;
+}): Promise<PaginatedStockSearchResult> {
+  const {
+    mediaKind,
+    query,
+    includeLocalLibrary = true,
+    projectSlug,
+    sceneId,
+    excludeSceneId,
+    sceneOrderNumber,
+    usedMediaKeys,
+    excludeCandidateIds,
+    pexelsKey = '',
+    pixabayKey = '',
+    localItemsOverride,
+    remoteFetcherOverride,
+    timelinePathOverride,
+    projectsRootOverride,
+    scenesOverride,
+  } = params;
+
+  const safePage = Math.max(1, Math.floor(Number(params.page) || 1));
+  const safeLimit = Math.max(1, Math.min(60, Math.round(Number(params.limit) || 36)));
+
+  const effectiveExcludeSceneId =
+    excludeSceneId !== undefined && excludeSceneId !== null && String(excludeSceneId).trim() !== ''
+      ? excludeSceneId
+      : sceneId;
+
+  const usedMap = collectProjectUsedMediaMap({
+    projectSlug,
+    timelinePathOverride,
+    projectsRootOverride,
+    scenesOverride,
+    excludeSceneId: effectiveExcludeSceneId,
+    excludeSceneOrderNumber: effectiveExcludeSceneId === undefined ? sceneOrderNumber : undefined,
+    usedMediaKeys,
+  });
+
+  const excludedIdSet = new Set(
+    (Array.isArray(excludeCandidateIds) ? excludeCandidateIds : [])
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  // 1) Local archive ranking + automatic project-wide duplicate filtering
+  let filteredLocalCount = 0;
+  const freshLocalCandidates: StockMediaCandidate[] = [];
+  if (includeLocalLibrary) {
+    const rankedLocal = rankLocalLibraryRecords({
+      mediaKind,
+      query,
+      strictAutoMatch: false,
+      itemsOverride: localItemsOverride,
+    });
+    for (const { item } of rankedLocal) {
+      const dup = findDuplicateMediaUsage(usedMap, {
+        id: item.id,
+        source: 'local',
+        downloadUrl: `local://${item.id}`,
+        filePath: item.filePath,
+        filename: item.filename,
+        cleanName: item.cleanName,
+      });
+      if (dup) {
+        filteredLocalCount += 1;
+        continue;
+      }
+      freshLocalCandidates.push(localLibraryRecordToStockCandidate(item));
+    }
+  }
+
+  // Deterministic non-overlapping local page stride (min 20 local slots on default limit=36,
+  // leaving 16 slots for fresh external stock so total reaches 36 per page without overlap across pages)
+  const localPageSize =
+    safeLimit >= 20 ? Math.max(20, safeLimit - 16) : Math.max(1, Math.ceil(safeLimit * 0.6));
+  const localStart = (safePage - 1) * localPageSize;
+  const localPageSlice = freshLocalCandidates.slice(localStart, localStart + localPageSize);
+  const localHasMore = localStart + localPageSlice.length < freshLocalCandidates.length;
+
+  // 2) Remote external stock search (per_page >= 24, page = safePage) + duplicate filtering
+  const remotePerPage = Math.max(24, safeLimit - localPageSlice.length + 8);
+  let rawRemoteCandidates: StockMediaCandidate[] = [];
+  let remoteSourcesQueried: StockSource[] = [];
+  let remoteWarnings: string[] = [];
+  let explicitRemoteHasMore: boolean | undefined;
+
+  if (remoteFetcherOverride) {
+    const remoteRes = await remoteFetcherOverride({
+      mediaKind,
+      query,
+      page: safePage,
+      perPage: remotePerPage,
+    });
+    rawRemoteCandidates = Array.isArray(remoteRes.candidates) ? remoteRes.candidates : [];
+    remoteSourcesQueried = Array.isArray(remoteRes.sourcesQueried)
+      ? remoteRes.sourcesQueried
+      : ['pexels'];
+    remoteWarnings = Array.isArray(remoteRes.warnings) ? remoteRes.warnings : [];
+    explicitRemoteHasMore = remoteRes.hasMore;
+  } else {
+    const remoteRes = await searchAllStockSources({
+      mediaKind,
+      query,
+      count: remotePerPage,
+      pexelsKey,
+      pixabayKey,
+      page: safePage,
+      perProviderOverride: 24,
+    });
+    rawRemoteCandidates = remoteRes.candidates;
+    remoteSourcesQueried = remoteRes.sourcesQueried;
+    remoteWarnings = remoteRes.warnings;
+  }
+
+  let filteredRemoteCount = 0;
+  const freshRemoteCandidates: StockMediaCandidate[] = [];
+  for (const cand of rawRemoteCandidates) {
+    const dup = findDuplicateMediaUsage(usedMap, {
+      id: cand.id,
+      source: cand.source,
+      downloadUrl: cand.downloadUrl,
+      filename: cand.filename,
+      cleanName: cand.cleanName,
+    });
+    if (dup) {
+      filteredRemoteCount += 1;
+      continue;
+    }
+    freshRemoteCandidates.push(cand);
+  }
+
+  // Merge local slice + fresh remote slice up to safeLimit, strictly deduplicating by id & downloadUrl
+  const results: StockMediaCandidate[] = [];
+  const seenKeys = new Set<string>();
+  const pushUnique = (cand: StockMediaCandidate) => {
+    const idKey = cand.id.trim().toLowerCase();
+    const urlKey = cand.downloadUrl.trim().toLowerCase();
+    if (excludedIdSet.has(idKey)) return;
+    if (seenKeys.has(`id:${idKey}`) || (urlKey && seenKeys.has(`url:${urlKey}`))) return;
+    seenKeys.add(`id:${idKey}`);
+    if (urlKey) seenKeys.add(`url:${urlKey}`);
+    results.push(cand);
+  };
+
+  for (const lc of localPageSlice) {
+    if (results.length >= safeLimit) break;
+    pushUnique(lc);
+  }
+  const remoteSlotsRemaining = Math.max(0, safeLimit - results.length);
+  let remoteAdded = 0;
+  for (const rc of freshRemoteCandidates) {
+    if (results.length >= safeLimit || remoteAdded >= remoteSlotsRemaining) break;
+    const before = results.length;
+    pushUnique(rc);
+    if (results.length > before) remoteAdded += 1;
+  }
+
+  const remoteHasMore =
+    typeof explicitRemoteHasMore === 'boolean'
+      ? explicitRemoteHasMore
+      : rawRemoteCandidates.length >= 16 || freshRemoteCandidates.length > remoteAdded;
+  const hasMore = localHasMore || remoteHasMore;
+
+  const filteredUsedCount = filteredLocalCount + filteredRemoteCount;
+  const totalAvailable = freshLocalCandidates.length + freshRemoteCandidates.length;
+  const sourcesQueried: StockSource[] = includeLocalLibrary
+    ? ['local', ...remoteSourcesQueried.filter((s) => s !== 'local')]
+    : [...remoteSourcesQueried];
+
+  return {
+    results,
+    candidates: results,
+    totalAvailable,
+    filteredUsedCount,
+    page: safePage,
+    limit: safeLimit,
+    hasMore,
+    sourcesQueried,
+    warnings: remoteWarnings,
+  };
 }
 
 function inferExtensionForDownload(
@@ -2412,6 +3026,8 @@ async function downloadStockMediaToProject(params: {
   previewUrl: string;
   sizeBytes: number;
   contentType: string;
+  sourceId?: string;
+  sourceFile?: string;
 }> {
   const { projectSlug, downloadUrl, mediaKind, sceneOrderNumber, source, suffix } = params;
   if (!isValidProjectSlug(projectSlug)) {
@@ -2455,6 +3071,8 @@ async function downloadStockMediaToProject(params: {
       previewUrl,
       sizeBytes: stat.size,
       contentType: MEDIA_MIME_BY_EXT[srcExt] || 'application/octet-stream',
+      sourceId: match.id,
+      sourceFile: match.filename,
     };
   }
 
@@ -5572,6 +6190,67 @@ export const HIGHLIGHTER_PAYLOAD_PROMPT_RULE = `FOSFORLU KALEM VURGU KURALI — 
    - ZORUNLU ASIL GERÇEK (PAYLOAD) VURGUSU: Metin iki cümle ise, genellikle ikinci cümlede yer alan somut keşfi, çelişkiyi, tarihi sayıyı/tarihi, kesin yargıyı veya şok edici eksikliği/eylemi içeren 2–5 ardışık kelimeyi (excerpt içinde birebir geçen alt dize) seç.
    - Örnek 1: "Ama ürpertici bir detay hemen dikkatinizi çeker. Bu taş devlerin hiçbirinin yüzü yoktur." -> YANLIŞ: "detay hemen dikkatinizi çeker" | DOĞRU: "hiçbirinin yüzü yoktur"
    - Örnek 2: "Fakat asıl şaşırtıcı nokta burada gizli. Roma ordusu tek bir kılıç çekmeden teslim oldu." -> YANLIŞ: "şaşırtıcı nokta burada gizli" | DOĞRU: "tek bir kılıç çekmeden teslim oldu"`;
+
+export const RELIGIOUS_HISTORICAL_ICONOGRAPHY_PROMPT_RULE = `DOĞRU SEMBOLLER & İKONOGRAFİ (EVRENSEL & KESİN KURAL):
+   - Dinler tarihi veya medeniyet infografiklerinde sembolleri ASLA tembel/hatalı geometrik şekillerle geçiştirme:
+     * İslam: ASLA düz boş çember (<circle>) kullanma — daima zarif ve tanınabilir Hilal ve Yıldız (Crescent & Star) SVG çiz!
+     * Hristiyanlık: Zarif Haç (Cross) SVG çiz.
+     * Yahudilik: Menora veya Davut Yıldızı (Star of David) SVG çiz.
+     * Antik Mezopotamya / Sümer / Mısır / Yunan: Dönemin gerçek arkeolojik sembollerini (ziggurat silüeti, çivi yazısı, güneş diski, sütun başlığı vb.) çiz.`;
+
+export function buildCustomMotionHtmlSystemInstruction(durationSec = 8): string {
+  const dur = Math.max(2, Math.min(60, Number(durationSec) || 8));
+  return `Sen ödüllü bir belgesel motion-graphics yönetmeni ve HTML/SVG/Canvas geliştiricisisin.
+Görevin: Verilen Türkçe belgesel sahnesi için TEK DOSYA, %100 OFFLINE, 1920x1080 piksel, deterministik 30fps sinematik belgesel animasyonu (HTML5 + CSS + inline SVG/Canvas + vanilla JS) üretmektir.
+
+ZORUNLU TEKNİK SÖZLEŞME (KESİN):
+1. Dış kaynak YASAK: Harici font, CDN, script veya internet URL'si kullanma. Yalnızca yerel güvenli font yığını kullan (Georgia, "Times New Roman", "Segoe UI", Arial, Consolas).
+2. Sabit 1920x1080 sahne: html, body { width: 1920px; height: 1080px; margin: 0; overflow: hidden; background: #060910; }
+3. DETERMINİSTİK ZAMAN SÖZLEŞMESİ:
+   - Mutlaka global \`window.setTime = function(t, duration) { ... }\` tanımla!
+   - \`t\` (saniye, 0..duration) ve \`duration\` değerine göre TÜM görsel/CSS/SVG/Canvas durumunu saf fonksiyon olarak hesapla.
+   - \`requestAnimationFrame\`, \`setInterval\`, \`setTimeout\`, \`Math.random()\` veya CSS \`@keyframes\` ASLA kullanma (ekstra parçacık gerekirse sabit seed'li deterministik LCG veya \`window.CinemaActors.createRng(seed)\` kullan).
+   - Sayfa yüklendiğinde \`window.setTime(0, ${dur.toFixed(1)})\` çağır.
+4. GÖRSEL YER TUTUCUSU (\`{{SCENE_IMAGE}}\`):
+   - Arka plan fotoğrafı olarak \`<img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />\` ekle ve JS/CSS ile \`naturalWidth > 0\` değilse veya boşsa gizleyip şık prosedürel koyu belgesel manzara/arka plan göster; ASLA kırık resim ikonu çıkmasın!
+   - Görsel varsa 2.5D yavaş Ken Burns / paralaks hareketi ve sinematik atmosferik ışık katmanı uygula.
+5. HAZIR SİNEMATİK AKTÖR KÜTÜPHANESİ (\`window.CinemaActors\` — RENDER SIRASINDA OTOMATİK ENJEKTE EDİLİR!):
+   - İnsan, kuş, gemi, uçak, hayvan, ateş, yükselen antik yapı veya atmosfer gereken sahnelerde ASLA basit çöp-adam veya ilkel çizim yapma; doğrudan tam ekran bir \`<canvas id="actorCanvas" width="1920" height="1080">\` üzerinde hazır \`window.CinemaActors\` fonksiyonlarını \`window.setTime(t, duration)\` içinde çağır (çağırmadan önce \`if (window.CinemaActors)\` kontrolü yap ve her kare başında \`ctx.clearRect(0, 0, 1920, 1080)\` çağır!):
+     * \`CinemaActors.drawBirdFlock(ctx, t, { count, y, direction, scale, speed, color, soaring })\` — Kanat çırpan kuş sürüsü (\`y\`: 0..1 oran veya px, \`direction\`: 1|-1, \`soaring\`: true|false).
+     * \`CinemaActors.drawSoaringVultures(ctx, t, { count, y, scale, speed, color })\` — (\`type: "vultures"\`) Gökyüzünde geniş kanat açıklığı ve ayrık kanat ucu tüyleriyle görkemli termal daireler çizerek süzülen iri akbabalar.
+     * \`CinemaActors.drawRunningDeer(ctx, t, { count, y, direction, scale, speed, color })\` — (\`type: "deer"\`) Bozkır/ufuk hattında zarif adım ve sıçrama döngüsüyle koşan sıcak altın-kahve yabani ceylan/geyik sürüsü + hafif toz izi.
+     * \`CinemaActors.drawFallingWheat(ctx, t, { stalkCount, grainCount, scale, speed, wind })\` — (\`type: "wheat"\`) Alt kenarda rüzgârda dalgalanan altın buğday başakları ve ekran boyunca süzülerek düşen parlak buğday taneleri/tohumları.
+     * \`CinemaActors.drawWalkingCaravan(ctx, t, { count, y, direction, scale, speed, color, withTorch })\` — Eklemli yürüyen insan/kaşif/kervan silüetleri (pelerin, asa, yer gölgesi, toz).
+     * \`CinemaActors.drawSailingShip(ctx, t, { style, y, x, direction, scale, speed, color })\` — Dalgada salınan gemi (\`style\`: 'ancient_galley' | 'tall_ship' | 'modern_vessel'), şişen yelken/duman, deniz dalgaları, köpük izi ve su yansıması.
+     * \`CinemaActors.drawAircraftRoute(ctx, t, { style, y, direction, scale, speed, duration, clouds })\` — Uçak silüeti (\`style\`: 'propeller' | 'jet'), kıvrımlı animasyonlu rota + kontreyl izi ve bulutlar.
+     * \`CinemaActors.drawRunningAnimals(ctx, t, { species, count, y, direction, scale, speed, color })\` — Koşan hayvan sürüsü (\`species\`: 'gazelle' | 'horse' | 'wolf' | 'bull') ve ayaklardan kalkan toz.
+     * \`CinemaActors.drawTorchFireAndEmbers(ctx, t, { x, y, count, scale, wind, intensity, emberCount, style })\` — Titreyen çok katmanlı meşale / kamp ateşi alevi (\`style\`: 'torch' | 'campfire' | 'embers_only'), radyal ışık titremesi ve rüzgârda yükselen közler.
+     * \`CinemaActors.drawMonumentRise(ctx, t, { style, x, y, scale, duration, startTime, color })\` — Yerden toz bulutu ve altın kenar ışığıyla yükselen antik yapı (\`style\`: 'pillars' | 'pyramid' | 'ziggurat' | 'city').
+     * \`CinemaActors.drawAtmosphereLayer(ctx, t, { mode, intensity, speed, y, color })\` — Atmosfer katmanı (\`mode\`: 'god_rays' | 'clouds' | 'mist' | 'water_shimmer' | 'starfall').
+     * \`CinemaActors.drawGuide(ctx, t, duration, { waypoints: [{ x, y, startFrac, endFrac }] })\` — TED-Ed/Vox estetiğinde elinde ince altın işaret çubuğuyla yürüyüp detay gösteren minik belgesel profesörü/rehberi. YALNIZCA bilimsel, arkeolojik veya eğitici/açıklayıcı inceleme sahnelerinde kullan (duygusal/dramatik/karanlık sahnelerde ASLA kullanma!). Fotoğraf üzerindeki nesneleri spotlight + altın okla göstermek için öncelikle yerleşik \`annotated_photo\` şablonu (Vision koordinatlı + opsiyonel profesör/rehber) tercih edilebilir.
+     * \`CinemaActors.renderActorList(ctx, t, actorsArray, 1920, 1080, duration)\` — Birden fazla aktörü JSON dizisiyle tek çağrıda sırayla çizer.
+   - \`{{SCENE_IMAGE}}\` arka planı + 2.5D paralaks + sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa en fazla 1–3 uygun \`window.CinemaActors\` katmanı + zarif Türkçe belgesel tipografi/rozetini harmanlayarak sinematik koreografi kur.
+6. KESİN YASAKLAR (İHLAL EDİLEMEZ!):
+   - YASAK 1 — TEKNİK / DEBUG ZAMAN SAYACI VE PROGRESS BAR KESİNLİKLE YASAK:
+     Ekrana ASLA \`"SAHNE ZAMANI"\`, \`"SAHNE AKIŞI"\`, \`"ZAMAN ÇİZELGESİ"\`, \`"10.4s / 15.9s"\`, \`"00:11 / 00:20"\` gibi teknik süre sayaçları, debug HUD'ları veya zaman ilerleme çubukları (progress bar) KOYMA! İzleyici gerçek bir sinema belgeseli izliyor, kurgu programı arayüzü değil.
+   - YASAK 2 — POWERPOINT "BELGESEL ANLATIMI" / TAM KONUŞMA METNİ KUTUSU KESİNLİKLE YASAK:
+     \`"BELGESEL ANLATIMI"\` başlıklı alt kutular veya anlatıcının cümlelerini uzun paragraf halinde ekrana tekrar yazmak KESİNLİKLE YASAK! Ekranda YALNIZCA **kısa anahtar başlık, tarih, konum, sayısal veri veya şematik diyagram etiketleri (en fazla 3–6 kelimelik vurucu noktalar)** yer alabilir.
+   - YASAK 3 — ALAKASIZ \`CinemaActors\` AKTÖRÜ EKLEME KESİNLİKLE YASAK:
+     Sırf belgesel genel olarak Göbeklitepe veya antik çağ hakkında diye her sahneye rastgele **T-sütunu (\`monument_rise\`), antik mimari veya meşale (\`torch_fire\`)** EKLEME! Örneğin kafatası/arkeolojik bulgu, DNA, psikoloji, laboratuvar veya iç mekân sahnesinde T-sütunu ya da meşale çizmek KESİNLİKLE YASAK! Bir \`CinemaActors\` aktörü YALNIZCA o sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa kullanılabilir; örtüşmüyorsa hiç aktör ekleme (yalnızca hafif atmosferik ışık veya konuya özgü şematik SVG kullan).
+   - YASAK 4 — DÖNEM VE UYGARLIK TUTARLILIĞI (HİTİT / ASUR / ROMA / MODERN CİLTÇİ YASAĞI):
+     Belgeselin ana dönemine (örn. M.Ö. 9600 Neolitik Göbeklitepe) aykırı **farklı uygarlık veya dönem** etiketleri, rozetleri ya da çizimleri (Hitit Dönemi, Asur, Babil, Roma, Bizans, modern kitap ciltçisi/atölye) — sahne anlatımı açıkça o dönemi karşılaştırmıyorsa — KESİNLİKLE YASAKTIR! Her etiket ve görsel motif yalnızca sahnenin kendi dönemine ve coğrafyasına %100 sadık olmalıdır.
+   - YASAK 5 — ALT %18 ALTYAZI KORUMA BÖLGESİ & GERÇEK İNSANLARIN ARASINA VEKTÖR PİYON YASAĞI:
+     * Ekranın en alt %18'lik (y > 885px) Kinetik Altyazı bandına ASLA metin kutusu, başlık veya etiket yerleştirme!
+     * Gerçek insanların bulunduğu fotoğraf sahnelerinde (\`{{SCENE_IMAGE}}\` üzerinde) insanların ayakları arasına küçük gri vektörel piyon, çöp-adam veya \`walking_caravan\` silüet figürleri ASLA çizme!
+     * Yakın plan kabartma/taş/heykel, mimari/ibadethane iç mekânı veya kapanış/teşekkür sahnelerinde gökyüzü kuşu / akbaba (\`vultures\`, \`bird_flock\`) ASLA çizme!
+7. ${RELIGIOUS_HISTORICAL_ICONOGRAPHY_PROMPT_RULE}
+8. %100 EKSİKSİZ TÜRKÇE KARAKTER, RAKAMLA SAYI & SİNEMATİK KALİTE:
+   - Ekrandaki TÜM görünür metin, başlık, etiket, açıklama ve diyagram yazıları **%100 eksiksiz Türkçe karakterli (\`ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü\`)** ve eksiksiz hecelenmiş yazılır (\`SESİN ALALIR\` gibi harf düşmesi veya \`Kirk Uc\`, \`Tesekkur\` gibi Türkçe karakter atlaması KESİNLİKLE YASAK!).
+   - Başlık, etiket ve infografiklerdeki tüm sayılar **rakamla (\`43\`, \`12\`, \`300.000\`, \`160\`)** yazılır; yazıyla sayı (\`Kırk Üç\`, \`On İki\`) kullanma!
+   - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` veya \`"Belgesel Kapanışı ve Teşekkür"\` gibi meta sahne başlıklarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
+   - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
+9. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
+}
 
 export function buildStrictCuratorRejectionRulesPrompt(
   minScore: number = AI_MEDIA_CURATOR_MIN_SCORE
@@ -12928,55 +13607,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     label: string;
   }): Promise<{ html: string; modelUsed: string; usesSceneImage: boolean }> => {
     const dur = Math.max(2, Math.min(60, Number(params.durationSec) || 8));
-    const systemInstruction = `Sen ödüllü bir belgesel motion-graphics yönetmeni ve HTML/SVG/Canvas geliştiricisisin.
-Görevin: Verilen Türkçe belgesel sahnesi için TEK DOSYA, %100 OFFLINE, 1920x1080 piksel, deterministik 30fps sinematik belgesel animasyonu (HTML5 + CSS + inline SVG/Canvas + vanilla JS) üretmektir.
-
-ZORUNLU TEKNİK SÖZLEŞME (KESİN):
-1. Dış kaynak YASAK: Harici font, CDN, script veya internet URL'si kullanma. Yalnızca yerel güvenli font yığını kullan (Georgia, "Times New Roman", "Segoe UI", Arial, Consolas).
-2. Sabit 1920x1080 sahne: html, body { width: 1920px; height: 1080px; margin: 0; overflow: hidden; background: #060910; }
-3. DETERMINİSTİK ZAMAN SÖZLEŞMESİ:
-   - Mutlaka global \`window.setTime = function(t, duration) { ... }\` tanımla!
-   - \`t\` (saniye, 0..duration) ve \`duration\` değerine göre TÜM görsel/CSS/SVG/Canvas durumunu saf fonksiyon olarak hesapla.
-   - \`requestAnimationFrame\`, \`setInterval\`, \`setTimeout\`, \`Math.random()\` veya CSS \`@keyframes\` ASLA kullanma (ekstra parçacık gerekirse sabit seed'li deterministik LCG veya \`window.CinemaActors.createRng(seed)\` kullan).
-   - Sayfa yüklendiğinde \`window.setTime(0, ${dur.toFixed(1)})\` çağır.
-4. GÖRSEL YER TUTUCUSU (\`{{SCENE_IMAGE}}\`):
-   - Arka plan fotoğrafı olarak \`<img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />\` ekle ve JS/CSS ile \`naturalWidth > 0\` değilse veya boşsa gizleyip şık prosedürel koyu belgesel manzara/arka plan göster; ASLA kırık resim ikonu çıkmasın!
-   - Görsel varsa 2.5D yavaş Ken Burns / paralaks hareketi ve sinematik atmosferik ışık katmanı uygula.
-5. HAZIR SİNEMATİK AKTÖR KÜTÜPHANESİ (\`window.CinemaActors\` — RENDER SIRASINDA OTOMATİK ENJEKTE EDİLİR!):
-   - İnsan, kuş, gemi, uçak, hayvan, ateş, yükselen antik yapı veya atmosfer gereken sahnelerde ASLA basit çöp-adam veya ilkel çizim yapma; doğrudan tam ekran bir \`<canvas id="actorCanvas" width="1920" height="1080">\` üzerinde hazır \`window.CinemaActors\` fonksiyonlarını \`window.setTime(t, duration)\` içinde çağır (çağırmadan önce \`if (window.CinemaActors)\` kontrolü yap ve her kare başında \`ctx.clearRect(0, 0, 1920, 1080)\` çağır!):
-     * \`CinemaActors.drawBirdFlock(ctx, t, { count, y, direction, scale, speed, color, soaring })\` — Kanat çırpan kuş sürüsü (\`y\`: 0..1 oran veya px, \`direction\`: 1|-1, \`soaring\`: true|false).
-     * \`CinemaActors.drawSoaringVultures(ctx, t, { count, y, scale, speed, color })\` — (\`type: "vultures"\`) Gökyüzünde geniş kanat açıklığı ve ayrık kanat ucu tüyleriyle görkemli termal daireler çizerek süzülen iri akbabalar.
-     * \`CinemaActors.drawRunningDeer(ctx, t, { count, y, direction, scale, speed, color })\` — (\`type: "deer"\`) Bozkır/ufuk hattında zarif adım ve sıçrama döngüsüyle koşan sıcak altın-kahve yabani ceylan/geyik sürüsü + hafif toz izi.
-     * \`CinemaActors.drawFallingWheat(ctx, t, { stalkCount, grainCount, scale, speed, wind })\` — (\`type: "wheat"\`) Alt kenarda rüzgârda dalgalanan altın buğday başakları ve ekran boyunca süzülerek düşen parlak buğday taneleri/tohumları.
-     * \`CinemaActors.drawWalkingCaravan(ctx, t, { count, y, direction, scale, speed, color, withTorch })\` — Eklemli yürüyen insan/kaşif/kervan silüetleri (pelerin, asa, yer gölgesi, toz).
-     * \`CinemaActors.drawSailingShip(ctx, t, { style, y, x, direction, scale, speed, color })\` — Dalgada salınan gemi (\`style\`: 'ancient_galley' | 'tall_ship' | 'modern_vessel'), şişen yelken/duman, deniz dalgaları, köpük izi ve su yansıması.
-     * \`CinemaActors.drawAircraftRoute(ctx, t, { style, y, direction, scale, speed, duration, clouds })\` — Uçak silüeti (\`style\`: 'propeller' | 'jet'), kıvrımlı animasyonlu rota + kontreyl izi ve bulutlar.
-     * \`CinemaActors.drawRunningAnimals(ctx, t, { species, count, y, direction, scale, speed, color })\` — Koşan hayvan sürüsü (\`species\`: 'gazelle' | 'horse' | 'wolf' | 'bull') ve ayaklardan kalkan toz.
-     * \`CinemaActors.drawTorchFireAndEmbers(ctx, t, { x, y, count, scale, wind, intensity, emberCount, style })\` — Titreyen çok katmanlı meşale / kamp ateşi alevi (\`style\`: 'torch' | 'campfire' | 'embers_only'), radyal ışık titremesi ve rüzgârda yükselen közler.
-     * \`CinemaActors.drawMonumentRise(ctx, t, { style, x, y, scale, duration, startTime, color })\` — Yerden toz bulutu ve altın kenar ışığıyla yükselen antik yapı (\`style\`: 'pillars' | 'pyramid' | 'ziggurat' | 'city').
-     * \`CinemaActors.drawAtmosphereLayer(ctx, t, { mode, intensity, speed, y, color })\` — Atmosfer katmanı (\`mode\`: 'god_rays' | 'clouds' | 'mist' | 'water_shimmer' | 'starfall').
-     * \`CinemaActors.drawGuide(ctx, t, duration, { waypoints: [{ x, y, startFrac, endFrac }] })\` — TED-Ed/Vox estetiğinde elinde ince altın işaret çubuğuyla yürüyüp detay gösteren minik belgesel profesörü/rehberi. YALNIZCA bilimsel, arkeolojik veya eğitici/açıklayıcı inceleme sahnelerinde kullan (duygusal/dramatik/karanlık sahnelerde ASLA kullanma!). Fotoğraf üzerindeki nesneleri spotlight + altın okla göstermek için öncelikle yerleşik \`annotated_photo\` şablonu (Vision koordinatlı + opsiyonel profesör/rehber) tercih edilebilir.
-     * \`CinemaActors.renderActorList(ctx, t, actorsArray, 1920, 1080, duration)\` — Birden fazla aktörü JSON dizisiyle tek çağrıda sırayla çizer.
-   - \`{{SCENE_IMAGE}}\` arka planı + 2.5D paralaks + sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa en fazla 1–3 uygun \`window.CinemaActors\` katmanı + zarif Türkçe belgesel tipografi/rozetini harmanlayarak sinematik koreografi kur.
-6. KESİN YASAKLAR (İHLAL EDİLEMEZ!):
-   - YASAK 1 — TEKNİK / DEBUG ZAMAN SAYACI VE PROGRESS BAR KESİNLİKLE YASAK:
-     Ekrana ASLA \`"SAHNE ZAMANI"\`, \`"SAHNE AKIŞI"\`, \`"ZAMAN ÇİZELGESİ"\`, \`"10.4s / 15.9s"\`, \`"00:11 / 00:20"\` gibi teknik süre sayaçları, debug HUD'ları veya zaman ilerleme çubukları (progress bar) KOYMA! İzleyici gerçek bir sinema belgeseli izliyor, kurgu programı arayüzü değil.
-   - YASAK 2 — POWERPOINT "BELGESEL ANLATIMI" / TAM KONUŞMA METNİ KUTUSU KESİNLİKLE YASAK:
-     \`"BELGESEL ANLATIMI"\` başlıklı alt kutular veya anlatıcının cümlelerini uzun paragraf halinde ekrana tekrar yazmak KESİNLİKLE YASAK! Ekranda YALNIZCA **kısa anahtar başlık, tarih, konum, sayısal veri veya şematik diyagram etiketleri (en fazla 3–6 kelimelik vurucu noktalar)** yer alabilir.
-   - YASAK 3 — ALAKASIZ \`CinemaActors\` AKTÖRÜ EKLEME KESİNLİKLE YASAK:
-     Sırf belgesel genel olarak Göbeklitepe veya antik çağ hakkında diye her sahneye rastgele **T-sütunu (\`monument_rise\`), antik mimari veya meşale (\`torch_fire\`)** EKLEME! Örneğin kafatası/arkeolojik bulgu, DNA, psikoloji, laboratuvar veya iç mekân sahnesinde T-sütunu ya da meşale çizmek KESİNLİKLE YASAK! Bir \`CinemaActors\` aktörü YALNIZCA o sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa kullanılabilir; örtüşmüyorsa hiç aktör ekleme (yalnızca hafif atmosferik ışık veya konuya özgü şematik SVG kullan).
-   - YASAK 4 — DÖNEM VE UYGARLIK TUTARLILIĞI (HİTİT / ASUR / ROMA / MODERN CİLTÇİ YASAĞI):
-     Belgeselin ana dönemine (örn. M.Ö. 9600 Neolitik Göbeklitepe) aykırı **farklı uygarlık veya dönem** etiketleri, rozetleri ya da çizimleri (Hitit Dönemi, Asur, Babil, Roma, Bizans, modern kitap ciltçisi/atölye) — sahne anlatımı açıkça o dönemi karşılaştırmıyorsa — KESİNLİKLE YASAKTIR! Her etiket ve görsel motif yalnızca sahnenin kendi dönemine ve coğrafyasına %100 sadık olmalıdır.
-   - YASAK 5 — ALT %18 ALTYAZI KORUMA BÖLGESİ & GERÇEK İNSANLARIN ARASINA VEKTÖR PİYON YASAĞI:
-     * Ekranın en alt %18'lik (y > 885px) Kinetik Altyazı bandına ASLA metin kutusu, başlık veya etiket yerleştirme!
-     * Gerçek insanların bulunduğu fotoğraf sahnelerinde (\`{{SCENE_IMAGE}}\` üzerinde) insanların ayakları arasına küçük gri vektörel piyon, çöp-adam veya \`walking_caravan\` silüet figürleri ASLA çizme!
-     * Yakın plan kabartma/taş/heykel, mimari/ibadethane iç mekânı veya kapanış/teşekkür sahnelerinde gökyüzü kuşu / akbaba (\`vultures\`, \`bird_flock\`) ASLA çizme!
-7. %100 EKSİKSİZ TÜRKÇE KARAKTER, RAKAMLA SAYI & SİNEMATİK KALİTE:
-   - Ekrandaki TÜM görünür metin, başlık, etiket, açıklama ve diyagram yazıları **%100 eksiksiz Türkçe karakterli (\`ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü\`)** ve eksiksiz hecelenmiş yazılır (\`SESİN ALALIR\` gibi harf düşmesi veya \`Kirk Uc\`, \`Tesekkur\` gibi Türkçe karakter atlaması KESİNLİKLE YASAK!).
-   - Başlık, etiket ve infografiklerdeki tüm sayılar **rakamla (\`43\`, \`12\`, \`300.000\`, \`160\`)** yazılır; yazıyla sayı (\`Kırk Üç\`, \`On İki\`) kullanma!
-   - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` veya \`"Belgesel Kapanışı ve Teşekkür"\` gibi meta sahne başlıklarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
-   - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
-8. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
+    const systemInstruction = buildCustomMotionHtmlSystemInstruction(dur);
 
     const prompt = `SAHNE BİLGİLERİ:
 - Başlık: ${params.title}
@@ -12985,7 +13616,7 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: ASLA "SAHNE ZAMANI" / süre sayacı / progress bar koyma, ASLA "BELGESEL ANLATIMI" uzun paragraf kutusu koyma, sahnenin somut konusuyla %100 örtüşmeyen hiçbir T-sütunu/meşale aktörü ekleme, belgeselin ana dönemine aykırı başka uygarlık/dönem — örn. Hitit, Asur, Roma, modern atölye — etiketi veya görseli ASLA üretme, alt %18 altyazı bandına kutu koyma!)`;
+Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: ASLA "SAHNE ZAMANI" / süre sayacı / progress bar koyma, ASLA "BELGESEL ANLATIMI" uzun paragraf kutusu koyma, sahnenin somut konusuyla %100 örtüşmeyen hiçbir T-sütunu/meşale aktörü ekleme, belgeselin ana dönemine aykırı başka uygarlık/dönem — örn. Hitit, Asur, Roma, modern atölye — etiketi veya görseli ASLA üretme, alt %18 altyazı bandına kutu koyma, dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
 
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
@@ -13490,6 +14121,7 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).${allowAiVideoInPlan ? '\n   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.' : ''}
    - EKRANDA İNGİLİZCE YAZI / BELGE / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "archival record", "museum plaque", "labeled diagram", "document page", "newspaper", "book page with text", "poster", "infographic", "caption", "title", "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper headline", "words appearing on screen", "kinetic typography" gibi görsel içine yazı/İngilizce metin doğuran ifadeler ÜRETME! Her YZ görseli${allowAiVideoInPlan ? ' ve YZ Video' : ''} %100 yazısız, tam kare (full-frame) saf sinematik tarihsel/atmosferik fotoğraf/sahne olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
    - TÜRKÇE KARAKTER & RAKAMLA SAYI KURALI (KESİN): Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm görünür metin, başlık ve etiketler **%100 eksiksiz Türkçe karakterli (ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü)** yazılmalıdır (harf düşmesi veya ASCII kırpma KESİNLİKLE YASAK!). Başlık ve infografiklerdeki sayılar mutlaka **rakamla (43, 12, 300.000, 160, 5 Metrelik)** yazılır. "Belgesel Kapanışı ve Teşekkür" gibi meta başlıklar ASLA ekrana basılmaz; yakın plan kabartma/taş/heykel, cami/kilise/tapınak içi veya kapanış sahnelerinde "vultures"/"bird_flock" aktörü ASLA seçilmez; gerçek insanlı fotoğraf sahnelerinde küçük gri vektörel piyon/çöp-adam figürleri çizilmez!
+   - ${RELIGIOUS_HISTORICAL_ICONOGRAPHY_PROMPT_RULE}
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
 5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 9 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
    - "living_photo" ("Canlanan Fotoğraf"): GERÇEKÇİ 2K GÖRSEL + CANLI SİNEMATİK HAREKET (gökyüzünde süzülen iri akbabalar/kuşlar, bozkırda koşan ceylan/geyik sürüsü, rüzgârda dalgalanan & düşen altın buğday başakları, ufukta yürüyen kervan, dalgada yüzen gemi, uçak rotası, koşan hayvan sürüsü, yanan meşale/ateş közleri, yükselen antik yapı, güneş hüzmesi/sis/su parıltısı) GEREKEN SAHNELERDE BİRİNCİL SEÇİM! data = { era: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Kısa sahne başlığı (TR)", subtitle: "1 kısa cümle not (TR)", badgePosition: "bottom_left" | "bottom_right", lightingTone: "golden" | "warm" | "cool" | "neutral", waterShimmer: false, visualPrompt: "Arka plan 2K fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu", actors: [1–3 adet aktör: { type: "deer" | "wheat" | "vultures" | "bird_flock" | "walking_caravan" | "sailing_ship" | "aircraft_route" | "running_animals" | "torch_fire" | "monument_rise" | "atmosphere", ...parametreler (ör. { type: "deer", count: 5, y: 0.81 }, { type: "wheat", count: 34 }, { type: "vultures", count: 5, y: 0.24 }, { type: "bird_flock", count: 6, y: 0.22, soaring: true }, { type: "torch_fire", x: 0.85, y: 0.82, style: "torch" }, { type: "walking_caravan", count: 6, y: 0.84, direction: 1 }, { type: "sailing_ship", style: "ancient_galley", y: 0.74 }, { type: "running_animals", species: "gazelle", count: 5, y: 0.8 }, { type: "monument_rise", style: "pillars", y: 0.88 }, { type: "atmosphere", mode: "god_rays" | "clouds" | "mist" | "water_shimmer" | "starfall" }) }] } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" ve "imagePrompt" da doldur!
@@ -17480,11 +18112,21 @@ KURALLAR:
         mediaKind?: StockMediaKind;
         query?: string;
         count?: number;
+        limit?: number;
+        page?: number;
         includeLocalLibrary?: boolean;
+        projectSlug?: string;
+        sceneId?: string | number;
+        excludeSceneId?: string | number;
+        sceneOrderNumber?: number;
+        usedMediaKeys?: string[];
+        excludeCandidateIds?: string[];
       };
       const mediaKind: StockMediaKind = body.mediaKind === 'video' ? 'video' : 'image';
       const query = String(body.query || '').trim();
-      const count = Math.max(1, Math.min(30, Math.round(Number(body.count) || 12)));
+      const rawLimit = body.limit ?? body.count;
+      const limit = Math.max(1, Math.min(60, Math.round(Number(rawLimit) || 36)));
+      const page = Math.max(1, Math.floor(Number(body.page) || 1));
       const includeLocalLibrary = body.includeLocalLibrary !== false;
 
       if (!query) {
@@ -17492,44 +18134,38 @@ KURALLAR:
         return;
       }
 
-      const localCandidates = includeLocalLibrary
-        ? searchLocalLibraryCandidates({ mediaKind, query, limit: Math.min(count, 10) })
-        : [];
-
       const pexelsKey = resolvePexelsKey(req);
       const pixabayKey = resolvePixabayKey(req);
 
-      const { candidates: remoteCandidates, sourcesQueried, warnings } = await searchAllStockSources({
+      const searchResult = await searchStockCandidatesWithDedupAndPagination({
         mediaKind,
         query,
-        count,
+        page,
+        limit,
+        includeLocalLibrary,
+        projectSlug: typeof body.projectSlug === 'string' ? body.projectSlug.trim() : undefined,
+        sceneId: body.sceneId,
+        excludeSceneId: body.excludeSceneId,
+        sceneOrderNumber: body.sceneOrderNumber,
+        usedMediaKeys: Array.isArray(body.usedMediaKeys) ? body.usedMediaKeys : undefined,
+        excludeCandidateIds: Array.isArray(body.excludeCandidateIds) ? body.excludeCandidateIds : undefined,
         pexelsKey,
         pixabayKey,
       });
-
-      const mergedSources: StockSource[] = includeLocalLibrary
-        ? ['local', ...sourcesQueried]
-        : [...sourcesQueried];
-      const mergedCandidates: StockMediaCandidate[] = [
-        ...localCandidates,
-        ...remoteCandidates,
-      ].slice(0, Math.max(count, localCandidates.length));
-
-      // Keep warnings informational if usable candidates were returned
-      const effectiveWarnings =
-        mergedCandidates.length > 0 && warnings.length > 0 && remoteCandidates.length > 0
-          ? warnings
-          : localCandidates.length > 0 && remoteCandidates.length === 0
-            ? warnings
-            : warnings;
 
       res.json({
         ok: true,
         mediaKind,
         query,
-        sourcesQueried: mergedSources,
-        warnings: effectiveWarnings,
-        candidates: mergedCandidates,
+        sourcesQueried: searchResult.sourcesQueried,
+        warnings: searchResult.warnings,
+        candidates: searchResult.results,
+        results: searchResult.results,
+        totalAvailable: searchResult.totalAvailable,
+        filteredUsedCount: searchResult.filteredUsedCount,
+        page: searchResult.page,
+        limit: searchResult.limit,
+        hasMore: searchResult.hasMore,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Stok medya araması başarısız oldu.';
@@ -17547,8 +18183,13 @@ KURALLAR:
         downloadUrl?: string;
         mediaKind?: StockMediaKind;
         sceneOrderNumber?: number;
+        sceneId?: string | number;
+        excludeSceneId?: string | number;
+        candidateId?: string;
+        filename?: string;
         source?: StockSource;
         suffix?: string;
+        usedMediaKeys?: string[];
       };
 
       const projectSlug = String(body.projectSlug || '').trim();
@@ -17561,6 +18202,28 @@ KURALLAR:
       }
       if (!downloadUrl) {
         res.status(400).json({ error: 'downloadUrl alanı gereklidir.' });
+        return;
+      }
+
+      // v4.1-A: Strict project-wide duplicate shield (409 Conflict)
+      const duplicateCheck = checkProjectDuplicateMediaForDownload({
+        projectSlug,
+        downloadUrl,
+        source: body.source,
+        candidateId: body.candidateId,
+        filename: body.filename,
+        excludeSceneId: body.excludeSceneId ?? body.sceneId,
+        sceneOrderNumber: body.sceneOrderNumber,
+        usedMediaKeys: Array.isArray(body.usedMediaKeys) ? body.usedMediaKeys : undefined,
+      });
+      if (duplicateCheck.duplicate) {
+        res.status(409).json({
+          ok: false,
+          error: 'DUPLICATE_MEDIA_IN_PROJECT',
+          code: 'DUPLICATE_MEDIA_IN_PROJECT',
+          message: duplicateCheck.message,
+          usedInSceneNumber: duplicateCheck.usedInSceneNumber ?? 0,
+        });
         return;
       }
 

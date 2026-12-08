@@ -15,6 +15,7 @@ import {
   SceneAssetStatus,
   SceneMediaType,
   SceneMotionSpec,
+  SceneUsedCandidateMeta,
   SceneVideoClip,
   SfxEvent,
   StudioFlowSettings,
@@ -81,6 +82,7 @@ export interface ExportTimelinePayload {
     mediaType?: SceneMediaType;
     cameraMotion?: CameraMotionType;
     videoClips?: SceneVideoClip[];
+    candidatesUsed?: SceneUsedCandidateMeta[];
     videoFitMode?: VideoFitMode;
     motionSpec?: SceneMotionSpec;
     stockQueries?: string[];
@@ -514,6 +516,9 @@ export function buildTimelineJson(
             }
           : {}),
         ...(sc.videoClips && sc.videoClips.length > 0 ? { videoClips: sc.videoClips } : {}),
+        ...(sc.candidatesUsed && sc.candidatesUsed.length > 0
+          ? { candidatesUsed: sc.candidatesUsed }
+          : {}),
         ...(sc.videoFitMode ? { videoFitMode: sc.videoFitMode } : {}),
         ...(sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
         ...(sc.stockQueries && sc.stockQueries.length > 0 ? { stockQueries: sc.stockQueries } : {}),

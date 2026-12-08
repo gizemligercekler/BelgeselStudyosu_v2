@@ -476,12 +476,15 @@ def extract_items_from_dom(page: Any, media_type: str, query: str) -> List[Dict[
     return items
 
 
-def run_search(media_type: str, query: str, limit: int, timeout_sec: int, use_cache: bool) -> Dict[str, Any]:
+def run_search(
+    media_type: str, query: str, limit: int, timeout_sec: int, use_cache: bool, page_num: int = 1
+) -> Dict[str, Any]:
     clean_q = normalize_query(query)
     if not clean_q:
         return {"ok": False, "blocked": False, "error": "Arama sorgusu boş.", "results": []}
 
-    cache_key = hashlib.sha1(f"{media_type}:{clean_q.lower()}".encode("utf-8")).hexdigest()
+    safe_page = max(1, int(page_num or 1))
+    cache_key = hashlib.sha1(f"{media_type}:{clean_q.lower()}:p{safe_page}".encode("utf-8")).hexdigest()
     if use_cache:
         cached = load_search_cache(cache_key)
         if cached:
@@ -491,6 +494,7 @@ def run_search(media_type: str, query: str, limit: int, timeout_sec: int, use_ca
                 "blocked": False,
                 "query": clean_q,
                 "type": media_type,
+                "page": safe_page,
                 "results": cached[:limit],
             }
 
@@ -500,7 +504,8 @@ def run_search(media_type: str, query: str, limit: int, timeout_sec: int, use_ca
 
     path_prefix = "videos/" if media_type == "video" else ""
     encoded_q = urllib.parse.quote(clean_q)
-    search_url = f"https://www.pexels.com/search/{path_prefix}{encoded_q}/?orientation=landscape"
+    page_qs = f"&page={safe_page}" if safe_page > 1 else ""
+    search_url = f"https://www.pexels.com/search/{path_prefix}{encoded_q}/?orientation=landscape{page_qs}"
 
     captured_json_payloads: List[Any] = []
     nav_status = 200
@@ -829,6 +834,7 @@ def main() -> None:
     parser.add_argument("--type", required=True, choices=["video", "photo"])
     parser.add_argument("--query", default="")
     parser.add_argument("--limit", type=int, default=8)
+    parser.add_argument("--page", type=int, default=1)
     parser.add_argument("--url", default="")
     parser.add_argument("--id", default="")
     parser.add_argument("--out", default="")
@@ -838,9 +844,12 @@ def main() -> None:
 
     try:
         if args.mode == "search":
-            limit = max(1, min(20, int(args.limit)))
+            limit = max(1, min(30, int(args.limit)))
+            page_num = max(1, int(args.page))
             timeout_sec = max(8, min(30, int(args.timeout)))
-            result = run_search(args.type, args.query, limit, timeout_sec, use_cache=not args.no_cache)
+            result = run_search(
+                args.type, args.query, limit, timeout_sec, use_cache=not args.no_cache, page_num=page_num
+            )
             emit_json(result, exit_code=0)
         else:
             timeout_sec = max(15, min(90, int(args.timeout if args.timeout != 20 else 45)))

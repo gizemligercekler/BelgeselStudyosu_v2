@@ -38,6 +38,10 @@ export interface SceneVideoClip {
   trimStartSec?: number;
   durationSec?: number;
   speed?: number;
+  source?: StockMediaSource;
+  sourceId?: string;
+  sourceFile?: string;
+  downloadUrl?: string;
 }
 
 export type BuiltinMotionTemplate =
@@ -398,6 +402,18 @@ export interface StockMediaCandidate {
   durationSec?: number;
   author: string;
   license: string;
+  filename?: string;
+  cleanName?: string;
+}
+
+export interface SceneUsedCandidateMeta {
+  id: string;
+  source: StockMediaSource;
+  title?: string;
+  author?: string;
+  license?: string;
+  filename?: string;
+  downloadUrl?: string;
 }
 
 export interface GeneratedScenePlanItem extends TimingPlanEntry {
@@ -544,6 +560,8 @@ export interface TimelineScene {
   clipBudgetChecked?: boolean;
   /** Optional per-scene override for kinetic documentary subtitles */
   kineticSubtitleOverride?: KineticSubtitleSceneOverride;
+  /** Provenance of stock/local candidates assigned to this scene (v4.1-A project-wide duplicate shield) */
+  candidatesUsed?: SceneUsedCandidateMeta[];
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';

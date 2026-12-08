@@ -2572,10 +2572,30 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     candidate: StockMediaCandidate,
     mode: 'replace' | 'append_clip'
   ) => {
+    const resolvedSourceId = downloaded.sourceId || candidate.id;
+    const resolvedSourceFile = downloaded.sourceFile || candidate.filename;
+    const usedCandidateEntry = {
+      id: resolvedSourceId,
+      source: candidate.source,
+      title: candidate.title,
+      author: candidate.author,
+      license: candidate.license,
+      ...(resolvedSourceFile ? { filename: resolvedSourceFile } : {}),
+      ...(candidate.downloadUrl ? { downloadUrl: candidate.downloadUrl } : {}),
+    };
+    const nextCandidatesUsed =
+      mode === 'append_clip' && scene.candidatesUsed && scene.candidatesUsed.length > 0
+        ? [...scene.candidatesUsed, usedCandidateEntry]
+        : [usedCandidateEntry];
+
     if (candidate.mediaKind === 'video') {
       const newClip = {
         path: downloaded.relativePath,
         durationSec: candidate.durationSec,
+        source: candidate.source,
+        sourceId: resolvedSourceId,
+        ...(resolvedSourceFile ? { sourceFile: resolvedSourceFile } : {}),
+        ...(candidate.downloadUrl ? { downloadUrl: candidate.downloadUrl } : {}),
       };
       const nextClips =
         mode === 'append_clip' && scene.videoClips && scene.videoClips.length > 0
@@ -2584,11 +2604,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       onUpdateScene(sceneIdx, {
         filename: nextClips[0].path,
         videoClips: nextClips,
+        candidatesUsed: nextCandidatesUsed,
         status: 'ready',
       });
     } else {
       onUpdateScene(sceneIdx, {
         filename: downloaded.relativePath,
+        candidatesUsed: nextCandidatesUsed,
         status: 'ready',
       });
     }
@@ -4446,6 +4468,22 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     projectSlug={projectSlug}
                     studioFlow={studioFlow}
                     initialQueryOverride={stockPickerQueryOverride[scene.id]}
+                    projectUsedMediaKeys={scenes
+                      .filter((other) => other.id !== scene.id)
+                      .flatMap((other) => {
+                        const keys: string[] = [];
+                        for (const cu of other.candidatesUsed || []) {
+                          if (cu.id) keys.push(cu.id);
+                          if (cu.filename) keys.push(cu.filename);
+                          if (cu.downloadUrl) keys.push(cu.downloadUrl);
+                        }
+                        for (const cl of other.videoClips || []) {
+                          if (cl.sourceId) keys.push(cl.sourceId);
+                          if (cl.sourceFile) keys.push(cl.sourceFile);
+                          if (cl.downloadUrl) keys.push(cl.downloadUrl);
+                        }
+                        return keys;
+                      })}
                     onEnsureProjectSlug={() => onEnsureProjectSlug()}
                     onSelectDownloaded={(downloaded, candidate, mode) =>
                       handleStockCandidateSelected(idx, scene, downloaded, candidate, mode)

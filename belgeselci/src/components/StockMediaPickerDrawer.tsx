@@ -22,6 +22,7 @@ import {
   downloadStockMedia,
   searchStockMedia,
   StockDownloadResponse,
+  StockDuplicateMediaError,
   uploadSceneMediaFile,
 } from '../services/editorApi';
 
@@ -31,6 +32,7 @@ interface StockMediaPickerDrawerProps {
   projectSlug: string;
   studioFlow: StudioFlowSettings;
   initialQueryOverride?: string;
+  projectUsedMediaKeys?: string[];
   onEnsureProjectSlug: () => Promise<string>;
   onSelectDownloaded: (
     downloaded: StockDownloadResponse,
@@ -182,6 +184,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   projectSlug,
   studioFlow,
   initialQueryOverride,
+  projectUsedMediaKeys,
   onEnsureProjectSlug,
   onSelectDownloaded,
   onClose,
@@ -192,10 +195,17 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     scene.cleanTitle ||
     'ancient history';
   const [query, setQuery] = useState(initialQuery);
+  const [activeSearchQuery, setActiveSearchQuery] = useState(initialQuery);
   const [isSearching, setIsSearching] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [filteredUsedCount, setFilteredUsedCount] = useState(0);
   const [candidates, setCandidates] = useState<StockMediaCandidate[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [isUploadingLocal, setIsUploadingLocal] = useState(false);
   const [lastSuccessMsg, setLastSuccessMsg] = useState<string | null>(null);
@@ -248,30 +258,73 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     }
   };
 
-  const runSearch = async (searchText: string) => {
+  const runSearch = async (searchText: string, nextPage = 1, append = false) => {
     const trimmed = searchText.trim();
     if (!trimmed) return;
-    setIsSearching(true);
+    if (append) {
+      setIsLoadingMore(true);
+    } else {
+      setIsSearching(true);
+      setWarnings([]);
+      setLastSuccessMsg(null);
+      setActiveSearchQuery(trimmed);
+    }
     setError(null);
-    setWarnings([]);
-    setLastSuccessMsg(null);
+    setDuplicateWarning(null);
     try {
+      const existingIds = append ? candidates.map((c) => c.id) : undefined;
       const res = await searchStockMedia(
-        { mediaKind, query: trimmed, count: 12, includeLocalLibrary: true },
+        {
+          mediaKind,
+          query: trimmed,
+          page: nextPage,
+          limit: 36,
+          includeLocalLibrary: true,
+          projectSlug: projectSlug || undefined,
+          sceneId: scene.id,
+          excludeSceneId: scene.id,
+          sceneOrderNumber: scene.orderNumber,
+          ...(projectUsedMediaKeys && projectUsedMediaKeys.length > 0
+            ? { usedMediaKeys: projectUsedMediaKeys }
+            : {}),
+          ...(existingIds && existingIds.length > 0 ? { excludeCandidateIds: existingIds } : {}),
+        },
         studioFlow
       );
-      setCandidates(res.candidates);
-      setWarnings(res.warnings || []);
+      const incoming = res.results ?? res.candidates ?? [];
+      if (append) {
+        setCandidates((prev) => {
+          const seen = new Set(prev.map((c) => c.id.toLowerCase()));
+          const fresh = incoming.filter((c) => !seen.has(c.id.toLowerCase()));
+          return [...prev, ...fresh];
+        });
+        setFilteredUsedCount((prev) => Math.max(prev, Number(res.filteredUsedCount) || 0));
+      } else {
+        setCandidates(incoming);
+        setFilteredUsedCount(Number(res.filteredUsedCount) || 0);
+        setWarnings(res.warnings || []);
+      }
+      setPage(Number(res.page) || nextPage);
+      setHasMore(Boolean(res.hasMore));
+      setHasSearched(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Stok medya araması başarısız oldu.');
-      setCandidates([]);
+      if (!append) {
+        setCandidates([]);
+        setHasMore(false);
+        setFilteredUsedCount(0);
+      }
     } finally {
-      setIsSearching(false);
+      if (append) {
+        setIsLoadingMore(false);
+      } else {
+        setIsSearching(false);
+      }
     }
   };
 
   useEffect(() => {
-    void runSearch(initialQuery);
+    void runSearch(initialQuery, 1, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scene.id, mediaKind]);
 
@@ -281,6 +334,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   ) => {
     setDownloadingId(candidate.id);
     setError(null);
+    setDuplicateWarning(null);
     setLastSuccessMsg(null);
     try {
       const activeSlug = projectSlug || (await onEnsureProjectSlug());
@@ -296,13 +350,24 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         downloadUrl: candidate.downloadUrl,
         mediaKind,
         sceneOrderNumber: scene.orderNumber,
+        sceneId: scene.id,
+        excludeSceneId: scene.id,
+        candidateId: candidate.id,
+        filename: candidate.filename,
         source: candidate.source,
         suffix,
+        ...(projectUsedMediaKeys && projectUsedMediaKeys.length > 0
+          ? { usedMediaKeys: projectUsedMediaKeys }
+          : {}),
       });
       onSelectDownloaded(downloaded, candidate, mode);
       setLastSuccessMsg(`İndirildi: ${downloaded.relativePath}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Medya indirilemedi.');
+      if (err instanceof StockDuplicateMediaError) {
+        setDuplicateWarning(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Medya indirilemedi.');
+      }
     } finally {
       setDownloadingId(null);
     }
@@ -448,6 +513,13 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         </div>
       )}
 
+      {duplicateWarning && (
+        <div className="mt-2.5 flex items-start gap-2 rounded border border-amber-400/50 bg-rose-950/35 px-3 py-2 text-xs font-medium text-amber-100">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <span>{duplicateWarning}</span>
+        </div>
+      )}
+
       {error && (
         <div className="mt-2.5 flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
           <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
@@ -465,6 +537,18 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
 
       {/* Results Grid */}
       <div className="mt-3">
+        {!isSearching && hasSearched && (
+          <div className="mb-2 text-[11px] text-[#94A3B8]">
+            <span className="font-medium text-[#E2E8F0]">{candidates.length} aday bulundu</span>
+            {filteredUsedCount > 0 && (
+              <span className="text-amber-300/90">
+                {' '}
+                · Bu projede zaten kullanılan {filteredUsedCount} medya gizlendi (duble koruması aktif)
+              </span>
+            )}
+          </div>
+        )}
+
         {isSearching ? (
           <div className="flex items-center justify-center gap-2 py-8 text-xs text-[#94A3B8]">
             <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
@@ -475,18 +559,34 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
             Bu sorgu için yatay HD aday bulunamadı. Farklı İngilizce anahtar kelimelerle tekrar deneyin.
           </div>
         ) : (
-          <div className="grid max-h-[380px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
-            {candidates.map((cand) => (
-              <CandidateCard
-                key={cand.id}
-                candidate={cand}
-                mediaKind={mediaKind}
-                isDownloading={downloadingId === cand.id}
-                canAppendClip={canAppendClip}
-                onPick={(mode) => void handleDownloadCandidate(cand, mode)}
-              />
-            ))}
-          </div>
+          <>
+            <div className="grid max-h-[420px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+              {candidates.map((cand) => (
+                <CandidateCard
+                  key={cand.id}
+                  candidate={cand}
+                  mediaKind={mediaKind}
+                  isDownloading={downloadingId === cand.id}
+                  canAppendClip={canAppendClip}
+                  onPick={(mode) => void handleDownloadCandidate(cand, mode)}
+                />
+              ))}
+            </div>
+
+            {hasMore && (
+              <div className="mt-3 flex justify-center">
+                <button
+                  type="button"
+                  disabled={isLoadingMore}
+                  onClick={() => void runSearch(activeSearchQuery || query, page + 1, true)}
+                  className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-4 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/20 disabled:opacity-50"
+                >
+                  {isLoadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />}
+                  <span>{isLoadingMore ? 'Yükleniyor...' : '+ Daha Fazla Aday Yükle'}</span>
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

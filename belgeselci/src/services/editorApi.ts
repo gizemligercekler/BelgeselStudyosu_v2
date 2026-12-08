@@ -329,6 +329,7 @@ interface SingleAttemptFail {
   status?: number;
   details?: string;
   partialResults?: unknown[];
+  usedInSceneNumber?: number;
 }
 
 const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
@@ -400,13 +401,22 @@ async function runSingleFetch<T>(
     return { ok: true, data: parsedBody as T };
   }
 
-  const errCode = typeof parsedBody?.code === 'string' ? parsedBody.code : undefined;
+  const errCode =
+    typeof parsedBody?.code === 'string'
+      ? parsedBody.code
+      : typeof parsedBody?.error === 'string' && /^[A-Z0-9_]{3,}$/.test(parsedBody.error)
+        ? parsedBody.error
+        : undefined;
   const errDetails = typeof parsedBody?.details === 'string' ? parsedBody.details : undefined;
   const partialResults = Array.isArray(parsedBody?.results) ? parsedBody.results : undefined;
+  const rawUsedInScene = Number(parsedBody?.usedInSceneNumber);
+  const usedInSceneNumber =
+    Number.isFinite(rawUsedInScene) && rawUsedInScene > 0 ? Math.floor(rawUsedInScene) : undefined;
   const isFlashApprovalRequired = errCode === 'FLASH_APPROVAL_REQUIRED';
 
   const errMsg =
-    (typeof parsedBody?.error === 'string' && parsedBody.error) ||
+    (typeof parsedBody?.message === 'string' && parsedBody.message.trim()) ||
+    (typeof parsedBody?.error === 'string' && parsedBody.error.trim()) ||
     `Sunucu hatası (${res.status})`;
   if (res.status >= 500 && !isFlashApprovalRequired) {
     void syncServerErrorCount();
@@ -446,6 +456,7 @@ async function runSingleFetch<T>(
     status: res.status,
     details: errDetails,
     partialResults,
+    usedInSceneNumber,
   };
 }
 
@@ -2336,6 +2347,12 @@ export interface StockSearchResponse {
   sourcesQueried: StockMediaSource[];
   warnings: string[];
   candidates: StockMediaCandidate[];
+  results?: StockMediaCandidate[];
+  totalAvailable?: number;
+  filteredUsedCount?: number;
+  page?: number;
+  limit?: number;
+  hasMore?: boolean;
 }
 
 export async function searchStockMedia(
@@ -2343,7 +2360,15 @@ export async function searchStockMedia(
     mediaKind: StockMediaKind;
     query: string;
     count?: number;
+    limit?: number;
+    page?: number;
     includeLocalLibrary?: boolean;
+    projectSlug?: string;
+    sceneId?: string | number;
+    excludeSceneId?: string | number;
+    sceneOrderNumber?: number;
+    usedMediaKeys?: string[];
+    excludeCandidateIds?: string[];
   },
   studioFlow?: Pick<StudioFlowSettings, 'pexelsApiKey' | 'pixabayApiKey'>
 ): Promise<StockSearchResponse> {
@@ -2379,6 +2404,20 @@ export interface StockDownloadResponse {
   previewUrl: string;
   sizeBytes: number;
   contentType: string;
+  sourceId?: string;
+  sourceFile?: string;
+}
+
+export class StockDuplicateMediaError extends Error {
+  code = 'DUPLICATE_MEDIA_IN_PROJECT';
+  status = 409;
+  usedInSceneNumber?: number;
+
+  constructor(message: string, usedInSceneNumber?: number) {
+    super(message);
+    this.name = 'StockDuplicateMediaError';
+    this.usedInSceneNumber = usedInSceneNumber;
+  }
 }
 
 export async function downloadStockMedia(params: {
@@ -2386,8 +2425,13 @@ export async function downloadStockMedia(params: {
   downloadUrl: string;
   mediaKind: StockMediaKind;
   sceneOrderNumber: number;
+  sceneId?: string | number;
+  excludeSceneId?: string | number;
+  candidateId?: string;
+  filename?: string;
   source?: StockMediaSource;
   suffix?: string;
+  usedMediaKeys?: string[];
 }): Promise<StockDownloadResponse> {
   const result = await runSingleFetch<StockDownloadResponse>(
     '/api/stock/download',
@@ -2399,6 +2443,9 @@ export async function downloadStockMedia(params: {
     'Stok medya indirme'
   );
   if (!result.ok) {
+    if (result.status === 409 || result.code === 'DUPLICATE_MEDIA_IN_PROJECT') {
+      throw new StockDuplicateMediaError(result.errorMessage, result.usedInSceneNumber);
+    }
     throw new Error(result.errorMessage);
   }
   return result.data;
