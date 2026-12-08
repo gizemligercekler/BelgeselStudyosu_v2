@@ -98,6 +98,10 @@ import {
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
 import {
+  formatElapsedClock,
+  formatEtaLabel,
+} from '../utils/autopilotProgress';
+import {
   notifyError,
   notifySuccess,
   notifyWarning,
@@ -244,6 +248,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const setMaxSceneSec = (val: number) => onChangePlanPrefs({ ...planPrefs, maxSceneSec: val });
   const [isGeneratingPlan, setIsGeneratingPlan] = useState(false);
   const [planProgress, setPlanProgress] = useState<ScenePlanProgress | null>(null);
+  const [planStartedAt, setPlanStartedAt] = useState<number | null>(null);
+  const [planNowMs, setPlanNowMs] = useState<number>(() => Date.now());
   const [planRetryNotice, setPlanRetryNotice] = useState<RetryNotice | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [scenePlan, setScenePlan] = useState<GeneratedScenePlanItem[]>(
@@ -363,6 +369,14 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     activeRightTab,
     onHasDataChange,
   ]);
+
+  // Live 1-second timer while scene plan is generating
+  useEffect(() => {
+    if (!isGeneratingPlan) return;
+    setPlanNowMs(Date.now());
+    const id = window.setInterval(() => setPlanNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isGeneratingPlan]);
 
   // Listen to global "Her Şeyi Temizle" reset trigger from TopBar
   const lastResetNonceRef = useRef(resetNonce);
@@ -556,7 +570,10 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     const controller = new AbortController();
     planAbortRef.current = controller;
 
+    const startNow = Date.now();
     setIsGeneratingPlan(true);
+    setPlanStartedAt(startNow);
+    setPlanNowMs(startNow);
     setPlanError(null);
     setPlanRetryNotice(null);
     setScenePlan([]);
@@ -655,6 +672,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     } finally {
       setIsGeneratingPlan(false);
       setPlanProgress(null);
+      setPlanStartedAt(null);
       setPlanRetryNotice(null);
       planAbortRef.current = null;
     }
@@ -1463,10 +1481,49 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         ? 10
         : 0;
 
-  const planPercent =
-    planProgress && planProgress.totalBlocks > 0
-      ? Math.round(((planProgress.currentBlock - 0.4) / planProgress.totalBlocks) * 95)
-      : 12;
+  const planElapsedMs =
+    isGeneratingPlan && planStartedAt !== null
+      ? Math.max(0, planNowMs - planStartedAt)
+      : 0;
+
+  const planPercent = useMemo(() => {
+    if (!planProgress || planProgress.totalBlocks <= 0) return isGeneratingPlan ? 4 : 0;
+    const total = planProgress.totalBlocks;
+    const completed = Math.max(
+      0,
+      Math.min(
+        total,
+        typeof planProgress.completedBlocks === 'number'
+          ? planProgress.completedBlocks
+          : Math.max(0, planProgress.currentBlock - 1)
+      )
+    );
+    const basePct =
+      typeof planProgress.percent === 'number' && Number.isFinite(planProgress.percent)
+        ? Math.max(0, Math.min(100, Math.round(planProgress.percent)))
+        : Math.round((completed / total) * 100);
+    if (completed >= total) return 100;
+    // Gentle intra-block ramp up to 80% of the active block so the bar visibly breathes without overshooting
+    const blockSlice = 100 / total;
+    const approxBlockSec = Math.max(25, completed > 0 ? planElapsedMs / 1000 / completed : 45);
+    const activeBlockElapsedSec =
+      completed > 0
+        ? Math.max(0, planElapsedMs / 1000 - completed * approxBlockSec)
+        : planElapsedMs / 1000;
+    const intraPct = Math.min(
+      blockSlice * 0.8,
+      blockSlice * 0.8 * (1 - Math.exp(-activeBlockElapsedSec / Math.max(20, approxBlockSec)))
+    );
+    return Math.min(99, Math.max(basePct, Math.round(basePct + intraPct)));
+  }, [planProgress, isGeneratingPlan, planElapsedMs]);
+
+  const planEtaText = useMemo(() => {
+    if (!isGeneratingPlan) return '';
+    if (typeof planProgress?.etaSeconds === 'number' && Number.isFinite(planProgress.etaSeconds)) {
+      return formatEtaLabel(planProgress.etaSeconds);
+    }
+    return 'Hesaplanıyor...';
+  }, [isGeneratingPlan, planProgress?.etaSeconds]);
 
   const selectivePercent =
     selectiveProgress && selectiveProgress.totalBlocks > 0
@@ -2328,10 +2385,23 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   </p>
                 )}
 
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F17]">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                  <span className="font-semibold text-[#FDE68A]">
+                    %{planPercent}
+                    {planProgress && planProgress.totalBlocks > 0
+                      ? ` · Bölüm ${planProgress.currentBlock}/${planProgress.totalBlocks}`
+                      : ''}
+                  </span>
+                  <div className="flex items-center gap-2.5 text-[#CBD5E1]">
+                    <span>⏱️ {formatElapsedClock(planElapsedMs)}</span>
+                    <span className="text-amber-200">⏳ {planEtaText}</span>
+                  </div>
+                </div>
+
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[#0B0F17]">
                   <div
-                    className="h-full bg-[#D99B26] transition-all duration-300"
-                    style={{ width: `${Math.max(8, planPercent)}%` }}
+                    className="h-full bg-gradient-to-r from-[#D99B26] to-[#F5C451] transition-all duration-300"
+                    style={{ width: `${Math.max(4, planPercent)}%` }}
                   />
                 </div>
 
@@ -2818,6 +2888,19 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                       ? planProgress?.message || `${activeLlmUi.primaryEngineName} sahne planını yazıyor...`
                       : 'Sahne planı ve belgesel fotoğraf promptları burada görünecek'}
                   </h2>
+                  {isGeneratingPlan && (
+                    <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2.5 font-mono text-xs tabular-nums">
+                      <span className="rounded-full border border-[#D99B26]/40 bg-[#D99B26]/15 px-2.5 py-0.5 font-semibold text-[#FDE68A]">
+                        %{planPercent}
+                      </span>
+                      <span className="rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-0.5 text-[#E2E8F0]">
+                        ⏱️ {formatElapsedClock(planElapsedMs)}
+                      </span>
+                      <span className="rounded-md border border-amber-400/25 bg-amber-500/10 px-2.5 py-0.5 text-amber-200">
+                        ⏳ {planEtaText}
+                      </span>
+                    </div>
+                  )}
                   <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#64748B]">
                     {isGeneratingPlan
                       ? 'Uzun belgesellerde kesinti ve kayma olmaması için transkript 10 dakikalık bölümler halinde işlenir; sahneler geldikçe burada canlı listelenecektir.'
@@ -4013,27 +4096,27 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             </div>
           )}
 
-          {/* Bottom 1-Click Handoff to Step 1 Documentary Editor */}
+          {/* Bottom 1-Click Direct Handoff to 02 Stüdyo */}
           {(segments.length > 0 ||
             scenePlan.length > 0 ||
             selectiveEntries.length > 0 ||
             chapterEntries.length > 0) && (
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-4 text-xs text-[#64748B]">
               <span>
-                {chapterEntries.length > 0 || selectiveEntries.length > 0
+                {scenePlan.length > 0
                   ? [
-                      scenePlan.length > 0 ? `${scenePlan.length} sahne planı` : null,
-                      selectiveEntries.length > 0 ? `${selectiveEntries.length} seçme altyazı` : null,
+                      `${scenePlan.length} sahne planı`,
+                      audioFile ? audioFile.name : null,
+                      segments.length > 0 ? `${segments.length} SRT satırı` : null,
                       chapterEntries.length > 0 ? `${chapterEntries.length} bölüm başlığı` : null,
+                      selectiveEntries.length > 0 ? `${selectiveEntries.length} seçme altyazı` : null,
                     ]
                       .filter(Boolean)
-                      .join(' · ') + ' doğrudan Kurgu & Render paketine aktarılır.'
-                  : scenePlan.length > 0
-                    ? 'Üretilen sahne süre planını (.TXT) ve transkripti (.SRT) tek tıkla Kurgu Adım 1’e aktarın; ardından numaralı görselleri bırakmanız yeterli.'
-                    : 'Bu transkripti doğrudan Kurgu Adım 1’e aktarabilirsiniz.'}
+                      .join(' · ') + ' doğrudan 02 Stüdyo ekranına (Otopilot’a hazır) aktarılır.'
+                  : 'Bu transkripti doğrudan Kurgu Adım 1’e aktarabilirsiniz.'}
               </span>
               <div className="flex flex-wrap items-center gap-2">
-                {scenePlan.length > 0 && (
+                {scenePlan.length > 0 ? (
                   <button
                     type="button"
                     disabled={busy}
@@ -4048,45 +4131,40 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                         chapterEntries.length > 0 ? chapterEntries : undefined
                       )
                     }
-                    className="flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#D99B26] px-3.5 py-1.5 font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:opacity-50"
+                    className="flex items-center gap-2 whitespace-nowrap rounded-md bg-[#D99B26] px-4 py-2 text-xs font-bold text-[#0B0F17] shadow-md shadow-[#D99B26]/20 transition-colors hover:bg-[#E5AA38] disabled:opacity-50"
                   >
-                    <span>Hibrit Planı Kurgu Asistanı&apos;na Aktar</span>
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <span>🚀 Planı Aktar &amp; Stüdyoya Geç →</span>
                   </button>
-                )}
-
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    onUseTranscriptInEditor(
-                      segments,
-                      `${baseName}.srt`,
-                      audioFile,
-                      audioDuration,
-                      scenePlan.length > 0 ? scenePlan : undefined,
-                      scenePlan.length > 0 ? `${baseName}_sahne_plani_ve_promptlar.txt` : undefined,
-                      selectiveEntries.length > 0 ? selectiveEntries : undefined,
-                      chapterEntries.length > 0 ? chapterEntries : undefined
-                    )
-                  }
-                  className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/40 bg-[#D99B26]/10 px-3 py-1.5 font-medium text-[#F1F5F9] transition-colors hover:bg-[#D99B26]/20 disabled:opacity-50"
-                >
-                  <span>
-                    {chapterEntries.length > 0 && selectiveEntries.length > 0
-                      ? "Tümünü Adım 1'e Aktar"
-                      : chapterEntries.length > 0
-                        ? "Bölüm Başlıklarıyla Adım 1'e Aktar"
-                        : scenePlan.length > 0 && selectiveEntries.length > 0
-                          ? "Plan + Seçme Altyazıyı Adım 1'e Aktar"
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      onUseTranscriptInEditor(
+                        segments,
+                        `${baseName}.srt`,
+                        audioFile,
+                        audioDuration,
+                        undefined,
+                        undefined,
+                        selectiveEntries.length > 0 ? selectiveEntries : undefined,
+                        chapterEntries.length > 0 ? chapterEntries : undefined
+                      )
+                    }
+                    className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/40 bg-[#D99B26]/10 px-3.5 py-1.5 font-medium text-[#F1F5F9] transition-colors hover:bg-[#D99B26]/20 disabled:opacity-50"
+                  >
+                    <span>
+                      {chapterEntries.length > 0 && selectiveEntries.length > 0
+                        ? "Tümünü Adım 1'e Aktar"
+                        : chapterEntries.length > 0
+                          ? "Bölüm Başlıklarıyla Adım 1'e Aktar"
                           : selectiveEntries.length > 0
                             ? "Seçme Altyazıyı Adım 1'e Aktar"
-                            : scenePlan.length > 0
-                              ? "Plan + Transkripti Adım 1'e Aktar"
-                              : "Transkripti Adım 1'e Aktar"}
-                  </span>
-                  <ArrowRight className="h-3.5 w-3.5 text-[#D99B26]" />
-                </button>
+                            : "Transkripti Adım 1'e Aktar"}
+                    </span>
+                    <ArrowRight className="h-3.5 w-3.5 text-[#D99B26]" />
+                  </button>
+                )}
               </div>
             </div>
           )}

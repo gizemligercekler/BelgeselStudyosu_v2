@@ -56,6 +56,7 @@ import {
   formatEtaLabel,
   formatPerSceneProgressCounter,
   formatTurkishDuration,
+  resolveMonotonicBackendStepProgress,
   updateEmaMs,
 } from '../utils/autopilotProgress';
 import {
@@ -310,6 +311,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const stopAbortTimerRef = useRef<number | null>(null);
   const runIdRef = useRef<number>(0);
   const sessionStartedRef = useRef<boolean>(false);
+  const overallHighWaterPctRef = useRef<number>(0);
 
   const buildSnapshot = useCallback(
     (scenesOverride?: TimelineScene[]) => ({
@@ -637,6 +639,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     ) => {
       const myRunId = ++runIdRef.current;
       const startedAtNow = Date.now();
+      overallHighWaterPctRef.current = 0;
       stopRequestedRef.current = false;
       setIsStopping(false);
       setFlashApprovalState(null);
@@ -1523,32 +1526,33 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       if (cancelled || !snap || !snap.active) return;
       if (snap.taskId && snap.taskId !== activeBackendPollTask) return;
 
-      const pct = computeStepPercent(snap.completed, snap.total, snap.stageProgress);
-      const frac =
-        typeof snap.stageProgress === 'number' && Number.isFinite(snap.stageProgress)
-          ? snap.stageProgress
-          : snap.total > 0
-            ? snap.completed / snap.total
-            : 0;
-      const counterLabel = formatBackendProgressCounter({
-        batchIndex: snap.batchIndex,
-        totalBatches: snap.totalBatches,
-        completed: snap.completed,
-        total: snap.total,
-        stageProgress: snap.stageProgress,
+      updateStepProgress(activeBackendPollTask, (prev, task) => {
+        const monotonic = resolveMonotonicBackendStepProgress({
+          phase: snap.phase,
+          completed: snap.completed,
+          total: snap.total,
+          stageProgress: snap.stageProgress,
+          prevFraction: prev?.progressFraction ?? 0,
+        });
+        const counterLabel = formatBackendProgressCounter({
+          batchIndex: snap.batchIndex,
+          totalBatches: snap.totalBatches,
+          completed: snap.completed,
+          total: snap.total,
+          stageProgress: monotonic.progressFraction,
+        });
+        return {
+          completed: snap.completed,
+          total: snap.total > 0 ? snap.total : prev?.total ?? task.count,
+          percent: Math.max(prev?.percent ?? 0, monotonic.percent),
+          progressFraction: monotonic.progressFraction,
+          counterLabel,
+          phaseLabel: snap.phase,
+          currentItem: snap.currentItem,
+          etaSeconds: snap.etaSeconds ?? null,
+          startedAt: prev?.startedAt ?? snap.startedAt ?? Date.now(),
+        };
       });
-
-      updateStepProgress(activeBackendPollTask, (prev, task) => ({
-        completed: snap.completed,
-        total: snap.total > 0 ? snap.total : prev?.total ?? task.count,
-        percent: pct,
-        progressFraction: frac,
-        counterLabel,
-        phaseLabel: snap.phase,
-        currentItem: snap.currentItem,
-        etaSeconds: snap.etaSeconds ?? null,
-        startedAt: prev?.startedAt ?? snap.startedAt ?? Date.now(),
-      }));
     };
 
     void pollOnce();
@@ -1854,8 +1858,12 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       count: st.task.count,
       status: st.status,
       progressFraction: st.progress?.progressFraction ?? 0,
-    }))
+    })),
+    overallHighWaterPctRef.current
   );
+  if (phase === 'running' && overallProgress.percent > overallHighWaterPctRef.current) {
+    overallHighWaterPctRef.current = overallProgress.percent;
+  }
   const totalElapsedMs =
     runStartedAt !== null
       ? Math.max(0, (runFinishedAt ?? clockNowMs) - runStartedAt)

@@ -1502,24 +1502,22 @@ export default function App() {
           res.warningMessage ||
             'Hydrogen ve Colab şu an açık olmadığından dosyalar güvenle yeni_kategoriler/ içinde bırakıldı (izinsiz Flash kullanılmadı).'
         );
+      } else if (res.manualReviewNeeded > 0) {
+        const summaryParts: string[] = [
+          `${res.moved} dosya otomatik tasnif edildi`,
+          ...(res.deduplicated > 0 ? [`${res.deduplicated} duplikat temizlendi`] : []),
+          `${res.manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`,
+        ];
+        notifySuccess('Otonom medya tasnifi tamamlandı', summaryParts.join(' · '));
       } else if (res.moved > 0 || res.deduplicated > 0) {
         const parts: string[] = [];
         if (res.moved > 0) {
-          parts.push(`✅ ${res.moved} adet dosya otomatik adlandırılıp kütüphaneye tasnif edildi`);
+          parts.push(`✅ ${res.moved} dosya otomatik tasnif edildi`);
         }
         if (res.deduplicated > 0) {
           parts.push(`${res.deduplicated} duplikat temizlendi`);
         }
-        if (res.manualReviewNeeded > 0) {
-          parts.push(`${res.manualReviewNeeded} belirsiz dosya manuel inceleme için bırakıldı`);
-        }
         notifySuccess('Otonom medya tasnifi tamamlandı', `${parts.join(' · ')}.`);
-      } else if (res.manualReviewNeeded > 0) {
-        notifyError(
-          'Manuel inceleme gerekiyor',
-          res.warningMessage ||
-            `${res.manualReviewNeeded} dosya belirsiz/düşük güven skorlu olduğu için kütüphaneye taşınmadı.`
-        );
       } else {
         notifySuccess('Bekleyen medya yok', 'yeni_kategoriler/ klasöründe tasnif bekleyen dosya bulunmuyor.');
       }
@@ -1585,11 +1583,11 @@ export default function App() {
         if (intakeAutoClassify && intakeAutoClassify.moved > 0 && !intakeAutoClassify.deferredLlmOffline) {
           const extraNote =
             intakeAutoClassify.manualReviewNeeded > 0
-              ? ` (${intakeAutoClassify.manualReviewNeeded} belirsiz dosya manuel incelemeye bırakıldı.)`
+              ? ` · ${intakeAutoClassify.manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı.`
               : '';
           notifySuccess(
             'Plan sıfırlandı ve YZ görselleri tasnif edildi',
-            `✅ ${intakeAutoClassify.moved} adet benzersiz YZ görseli otomatik adlandırılıp kütüphaneye tasnif edildi.${extraNote}`
+            `✅ ${intakeAutoClassify.moved} dosya otomatik tasnif edildi${extraNote}`
           );
         } else if (intakeAutoClassify?.deferredLlmOffline) {
           notifySuccess(

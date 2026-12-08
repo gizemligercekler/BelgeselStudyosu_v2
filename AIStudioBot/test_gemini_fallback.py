@@ -13,6 +13,8 @@ if str(BOT_DIR) not in sys.path:
     sys.path.insert(0, str(BOT_DIR))
 
 import bot
+import config
+from ai_studio_driver import AIStudioDriver
 from fallback_policy import (
     FallbackKararMotoru,
     GEMINI_WIDE_16_9_EKI,
@@ -454,6 +456,145 @@ class TestIsolatedTimelineFallbackWorkflow(unittest.TestCase):
             self.assertIn("[AIStudioBot] Özet: 50/57 hazır · 7 eksik", out)
             self.assertIn("[AIStudioBot] [Gemini Web] Yedek geçiş başarısız:", out)
             self.assertNotIn("tum sahneler tamamlandi", out)
+
+
+class TestChromeTabHygieneAndRestoreFlags(unittest.TestCase):
+    def test_aistudio_to_gemini_opens_gemini_tab_before_closing_old_aistudio_tab(self):
+        events = []
+
+        class FakePage:
+            def __init__(self, name: str, url: str, ctx):
+                self.name = name
+                self.url = url
+                self.context = ctx
+                self.closed = False
+
+            def goto(self, url: str, **kwargs):
+                self.url = url
+                events.append(f"goto:{self.name}:{url}")
+
+            def close(self):
+                self.closed = True
+                events.append(f"close:{self.name}")
+                if self in self.context.pages:
+                    self.context.pages.remove(self)
+
+        class FakeContext:
+            def __init__(self):
+                self.pages = []
+
+            def new_page(self):
+                p = FakePage("new_gemini_tab", "about:blank", self)
+                self.pages.append(p)
+                events.append("new_page:new_gemini_tab")
+                return p
+
+        ctx = FakeContext()
+        old_ai_page = FakePage("ai_studio_tab", "https://aistudio.google.com/prompts/new_chat", ctx)
+        ctx.pages.append(old_ai_page)
+
+        drv = AIStudioDriver()
+        drv.pw = mock.MagicMock()
+        drv.browser = mock.MagicMock(contexts=[ctx])
+        drv.page = old_ai_page
+
+        drv.kapat(sekmeyi_kapat=True, yedek_url=GeminiDriver.GEMINI_APP_URL)
+
+        # Gemini tab MUST be opened & navigated BEFORE old AI Studio tab is closed so Chrome never dies!
+        self.assertIn("new_page:new_gemini_tab", events)
+        self.assertIn(f"goto:new_gemini_tab:{GeminiDriver.GEMINI_APP_URL}", events)
+        self.assertIn("close:ai_studio_tab", events)
+        self.assertLess(events.index("new_page:new_gemini_tab"), events.index("close:ai_studio_tab"))
+        self.assertLess(
+            events.index(f"goto:new_gemini_tab:{GeminiDriver.GEMINI_APP_URL}"),
+            events.index("close:ai_studio_tab"),
+        )
+        self.assertTrue(old_ai_page.closed)
+        self.assertEqual(len(ctx.pages), 1)
+        self.assertEqual(ctx.pages[0].url, GeminiDriver.GEMINI_APP_URL)
+
+    def test_gemini_driver_closes_working_tab_cleanly_on_exit(self):
+        events = []
+
+        class FakePage:
+            def __init__(self, name: str, url: str, ctx):
+                self.name = name
+                self.url = url
+                self.context = ctx
+                self.closed = False
+
+            def goto(self, url: str, **kwargs):
+                self.url = url
+                events.append(f"goto:{self.name}:{url}")
+
+            def close(self):
+                self.closed = True
+                events.append(f"close:{self.name}")
+                if self in self.context.pages:
+                    self.context.pages.remove(self)
+
+        class FakeContext:
+            def __init__(self):
+                self.pages = []
+
+            def new_page(self):
+                p = FakePage("blank_tab", "about:blank", self)
+                self.pages.append(p)
+                events.append("new_page:blank_tab")
+                return p
+
+        # Case 1: Multiple tabs open -> Gemini tab closes cleanly with zero zombie tabs
+        ctx_multi = FakeContext()
+        other_tab = FakePage("other_tab", "https://example.com", ctx_multi)
+        gem_tab = FakePage("gemini_tab", "https://gemini.google.com/app", ctx_multi)
+        ctx_multi.pages.extend([other_tab, gem_tab])
+
+        drv1 = GeminiDriver()
+        drv1.pw = mock.MagicMock()
+        drv1.browser = mock.MagicMock(contexts=[ctx_multi])
+        drv1.page = gem_tab
+        drv1.kapat(sekmeyi_kapat=True)
+
+        self.assertTrue(gem_tab.closed)
+        self.assertEqual(len(ctx_multi.pages), 1)
+        self.assertIs(ctx_multi.pages[0], other_tab)
+
+        # Case 2: Sole tab open -> opens about:blank BEFORE closing Gemini tab so Chrome exits cleanly
+        events.clear()
+        ctx_single = FakeContext()
+        sole_gem_tab = FakePage("sole_gemini_tab", "https://gemini.google.com/app", ctx_single)
+        ctx_single.pages.append(sole_gem_tab)
+
+        drv2 = GeminiDriver()
+        drv2.pw = mock.MagicMock()
+        drv2.browser = mock.MagicMock(contexts=[ctx_single])
+        drv2.page = sole_gem_tab
+        drv2.kapat(sekmeyi_kapat=True)
+
+        self.assertTrue(sole_gem_tab.closed)
+        self.assertLess(events.index("new_page:blank_tab"), events.index("close:sole_gemini_tab"))
+        self.assertEqual(len(ctx_single.pages), 1)
+        self.assertEqual(ctx_single.pages[0].url, "about:blank")
+
+    def test_chrome_launch_flags_suppress_restore_pages_bubble(self):
+        required_flags = (
+            "--hide-crash-restore-bubble",
+            "--disable-session-crashed-bubble",
+            "--noerrdialogs",
+        )
+        # 1) config.py CHROME_LAUNCH_FLAGS
+        for flag in required_flags:
+            self.assertIn(flag, config.CHROME_LAUNCH_FLAGS)
+
+        # 2) AIStudioBot/chrome_baslat.bat
+        bat_text = (BOT_DIR / "chrome_baslat.bat").read_text(encoding="utf-8")
+        for flag in required_flags:
+            self.assertIn(flag, bat_text, f"{flag} missing in chrome_baslat.bat")
+
+        # 3) belgeselci/server.ts Chrome CDP launcher
+        server_ts = (BOT_DIR.parent / "belgeselci" / "server.ts").read_text(encoding="utf-8")
+        for flag in required_flags:
+            self.assertIn(flag, server_ts, f"{flag} missing in belgeselci/server.ts")
 
 
 if __name__ == "__main__":

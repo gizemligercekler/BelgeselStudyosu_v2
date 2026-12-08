@@ -794,6 +794,11 @@ export async function alignImagesWithTranscript(
 export interface ScenePlanProgress {
   currentBlock: number;
   totalBlocks: number;
+  completedBlocks?: number;
+  percent?: number;
+  etaSeconds?: number | null;
+  startedAt?: number;
+  modelUsed?: string;
   generatedCount: number;
   message: string;
 }
@@ -933,6 +938,8 @@ export async function generateScenePlanWithHydrogen(
   const preferredModel = 'gemini-4-hydrogen';
   const allScenes: GeneratedScenePlanItem[] = [];
   let lastModelUsed = preferredModel;
+  const planStartedAt = Date.now();
+  let avgBlockMs: number | null = null;
 
   for (let bIdx = 0; bIdx < windows.length; bIdx++) {
     if (options?.signal?.aborted) {
@@ -976,9 +983,20 @@ export async function generateScenePlanWithHydrogen(
       : undefined;
 
     const activeEngineLabel = formatActiveLlmEngineLabel(settings);
+    const blockStartAt = Date.now();
+    const startPct = Math.round((bIdx / Math.max(1, windows.length)) * 100);
+    const startEtaSec =
+      avgBlockMs !== null
+        ? Math.max(1, Math.round((avgBlockMs * (windows.length - bIdx)) / 1000))
+        : null;
     options?.onProgress?.({
       currentBlock: bIdx + 1,
       totalBlocks: windows.length,
+      completedBlocks: bIdx,
+      percent: startPct,
+      etaSeconds: startEtaSec,
+      startedAt: planStartedAt,
+      modelUsed: lastModelUsed,
       generatedCount: allScenes.length,
       message:
         windows.length === 1
@@ -1005,6 +1023,9 @@ export async function generateScenePlanWithHydrogen(
           windowEndSec: win.endSec,
           totalDurationSec: effectiveTotal,
           startOrderNumber,
+          blockIndex: bIdx + 1,
+          totalBlocks: windows.length,
+          planStartedAt,
           documentaryContext,
           previousSceneSummary,
           previousSceneWasStatic,
@@ -1021,6 +1042,9 @@ export async function generateScenePlanWithHydrogen(
     );
 
     lastModelUsed = data.modelUsed || preferredModel;
+    const blockDurationMs = Math.max(500, Date.now() - blockStartAt);
+    avgBlockMs =
+      avgBlockMs === null ? blockDurationMs : avgBlockMs * 0.55 + blockDurationMs * 0.45;
 
     const blockScenes = Array.isArray(data.scenes) ? data.scenes : [];
     for (const sc of blockScenes) {
@@ -1051,6 +1075,30 @@ export async function generateScenePlanWithHydrogen(
     }
 
     options?.onPartialScenes?.([...allScenes]);
+
+    const completedAfter = bIdx + 1;
+    const donePct = Math.round((completedAfter / Math.max(1, windows.length)) * 100);
+    const remainingBlocks = windows.length - completedAfter;
+    const doneEtaSec =
+      remainingBlocks <= 0
+        ? 0
+        : avgBlockMs !== null
+          ? Math.max(1, Math.round((avgBlockMs * remainingBlocks) / 1000))
+          : null;
+    options?.onProgress?.({
+      currentBlock: Math.min(windows.length, completedAfter + (remainingBlocks > 0 ? 1 : 0)),
+      totalBlocks: windows.length,
+      completedBlocks: completedAfter,
+      percent: donePct,
+      etaSeconds: doneEtaSec,
+      startedAt: planStartedAt,
+      modelUsed: lastModelUsed,
+      generatedCount: allScenes.length,
+      message:
+        remainingBlocks > 0
+          ? `Bölüm ${completedAfter}/${windows.length} tamamlandı (${allScenes.length} sahne) · Sıradaki bölüm hazırlanıyor...`
+          : `Tüm ${windows.length} bölüm tamamlandı (${allScenes.length} sahne)!`,
+    });
 
     if (bIdx < windows.length - 1) {
       await sleepWithAbort(SCENE_PLAN_INTER_BLOCK_DELAY_MS, options?.signal);

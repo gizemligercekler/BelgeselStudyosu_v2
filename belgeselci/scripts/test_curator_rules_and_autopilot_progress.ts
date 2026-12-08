@@ -21,7 +21,9 @@ import {
   type StockMediaCandidate,
 } from '../server.ts';
 import {
+  clampMonotonicFraction,
   computeStepPercent,
+  computeSubPhaseProgressFraction,
   computeWeightedOverallProgress,
   estimateRemainingSecondsFromEma,
   evaluateAiStudioBotStepOutcome,
@@ -30,6 +32,7 @@ import {
   formatEtaLabel,
   formatPerSceneProgressCounter,
   formatTurkishDuration,
+  resolveMonotonicBackendStepProgress,
   updateEmaMs,
 } from '../src/utils/autopilotProgress.ts';
 
@@ -475,7 +478,100 @@ async function runTests() {
   assert.match(stoppedOutcome.detail, /6\/10 üretildi · 4 görsel eksik/);
   console.log('✓ Test 5 geçti: Dürüst AIStudioBot Otopilot Görev 2 durum raporlaması doğrulandı');
 
-  console.log('\nTÜM PAKET 2 + v3.9-C TESTLERİ BAŞARIYLA GEÇTİ (5/5).');
+  // =========================================================================
+  // 6. Monotonic 2-Phase Autopilot Progress (v4.0-C: 1/2 -> 0..50%, 2/2 -> 50..100%)
+  // =========================================================================
+  {
+    // Sub-phase 1/2: 0..100% maps strictly to 0.00..0.50
+    assert.equal(computeSubPhaseProgressFraction(1, 2, 0, 20), 0);
+    assert.equal(computeSubPhaseProgressFraction(1, 2, 10, 20), 0.25);
+    assert.equal(computeSubPhaseProgressFraction(1, 2, 20, 20), 0.5);
+
+    // Sub-phase 2/2: 0..100% maps strictly to 0.50..1.00
+    assert.equal(computeSubPhaseProgressFraction(2, 2, 0, 20), 0.5);
+    assert.equal(computeSubPhaseProgressFraction(2, 2, 10, 20), 0.75);
+    assert.equal(computeSubPhaseProgressFraction(2, 2, 20, 20), 1);
+
+    // Simulate full Task 1 lifecycle (1/2 Yerel Arşiv Küratörü -> 2/2 Stok & Vision Seçimi)
+    // and assert ZERO backwards jumps in step percent, counter label percent, OR overall percent!
+    const snapshots = [
+      { phase: '1/2 Yerel Arşiv Küratörü', completed: 0, total: 20, stageProgress: 0.0 },
+      { phase: '1/2 Yerel Arşiv Küratörü', completed: 5, total: 20, stageProgress: 0.125 },
+      { phase: '1/2 Yerel Arşiv Küratörü', completed: 10, total: 20, stageProgress: 0.25 },
+      { phase: '1/2 Yerel Arşiv Küratörü', completed: 19, total: 20, stageProgress: 0.475 },
+      { phase: '1/2 Yerel Arşiv Küratörü', completed: 20, total: 20, stageProgress: 0.5 },
+      // Critical transition: 2/2 starts with completed=0/20! Must stay at 50%, NEVER drop to 0% or 4%!
+      { phase: '2/2 Stok & Vision Seçimi', completed: 0, total: 20, stageProgress: 0.5 },
+      { phase: '2/2 Stok & Vision Seçimi', completed: 1, total: 20, stageProgress: 0.525 },
+      { phase: '2/2 Stok & Vision Seçimi', completed: 10, total: 20, stageProgress: 0.75 },
+      { phase: '2/2 Stok & Vision Seçimi', completed: 20, total: 20, stageProgress: 1.0 },
+    ];
+
+    let prevStepFrac = 0;
+    let prevStepPct = 0;
+    let prevOverallPct = 0;
+
+    for (const snap of snapshots) {
+      const resolved = resolveMonotonicBackendStepProgress({
+        phase: snap.phase,
+        completed: snap.completed,
+        total: snap.total,
+        stageProgress: snap.stageProgress,
+        prevFraction: prevStepFrac,
+      });
+      assert.ok(
+        resolved.progressFraction >= prevStepFrac,
+        `Step fraction regressed: ${resolved.progressFraction} < ${prevStepFrac}`
+      );
+      assert.ok(
+        resolved.percent >= prevStepPct,
+        `Step percent regressed: ${resolved.percent}% < ${prevStepPct}%`
+      );
+      if (snap.phase.startsWith('1/2')) {
+        assert.ok(resolved.percent <= 50, `1/2 sub-phase must stay in 0..50%, got ${resolved.percent}%`);
+      } else {
+        assert.ok(resolved.percent >= 50, `2/2 sub-phase must stay in 50..100%, got ${resolved.percent}%`);
+      }
+
+      const counterLabel = formatBackendProgressCounter({
+        completed: snap.completed,
+        total: snap.total,
+        stageProgress: resolved.progressFraction,
+      });
+      assert.ok(
+        counterLabel.endsWith(`%${resolved.percent}`),
+        `Counter label must match monotonic step percent: ${counterLabel}`
+      );
+
+      const overall = computeWeightedOverallProgress(
+        [
+          {
+            taskId: 'fetch_missing_stock',
+            count: 20,
+            status: 'running',
+            progressFraction: resolved.progressFraction,
+          },
+          { taskId: 'generate_missing_ai_images', count: 10, status: 'pending' },
+          { taskId: 'render_missing_animations', count: 5, status: 'pending' },
+        ],
+        prevOverallPct
+      );
+      assert.ok(
+        overall.percent >= prevOverallPct,
+        `Overall percent regressed: ${overall.percent}% < ${prevOverallPct}%`
+      );
+
+      prevStepFrac = resolved.progressFraction;
+      prevStepPct = resolved.percent;
+      prevOverallPct = overall.percent;
+    }
+
+    assert.equal(prevStepPct, 100);
+    assert.equal(clampMonotonicFraction(0.1, 0.5), 0.5);
+    console.log('✓ Test 6 geçti: Monoton 2-aşama Otopilot ilerleme barı (1/2: %0→%50, 2/2: %50→%100, sıfır geri sıçrama) doğrulandı');
+  }
+
+  console.log('\nTÜM PAKET 2 + v3.9-C + v4.0-C TESTLERİ BAŞARIYLA GEÇTİ (6/6).');
 }
 
 runTests().catch((err) => {

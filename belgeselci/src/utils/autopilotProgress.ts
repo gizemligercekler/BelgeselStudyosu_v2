@@ -109,21 +109,105 @@ export function estimateRemainingSecondsFromEma(
 }
 
 /**
+ * Maps a sub-phase's local progress (0..subTotal) into its dedicated slice of [0..1].
+ * For example, in a 2-phase task (`1/2 Yerel Arşiv Küratörü`, `2/2 Stok & Vision Seçimi`):
+ *   - Phase 1/2 (`subPhaseIndex = 1, totalSubPhases = 2`): 0..100% -> 0.00..0.50
+ *   - Phase 2/2 (`subPhaseIndex = 2, totalSubPhases = 2`): 0..100% -> 0.50..1.00
+ */
+export function computeSubPhaseProgressFraction(
+  subPhaseIndex: number,
+  totalSubPhases: number,
+  subCompleted: number,
+  subTotal: number
+): number {
+  const safeTotalPhases = Math.max(1, Math.round(Number(totalSubPhases) || 1));
+  const safePhaseIdx = Math.max(1, Math.min(safeTotalPhases, Math.round(Number(subPhaseIndex) || 1)));
+  const sliceSpan = 1 / safeTotalPhases;
+  const sliceStart = (safePhaseIdx - 1) * sliceSpan;
+  const subRatio = subTotal > 0 ? clamp01(subCompleted / subTotal) : 0;
+  return clamp01(sliceStart + subRatio * sliceSpan);
+}
+
+/**
+ * Parses a phase label like "1/2 Yerel Arşiv Küratörü" or "2/2 Stok & Vision Seçimi"
+ * into its 1-based sub-phase index and total sub-phases, or null if single-phase.
+ */
+export function parseSubPhaseFromLabel(
+  phaseLabel: string | null | undefined
+): { index: number; total: number } | null {
+  const match = /^\s*(\d+)\s*\/\s*(\d+)\b/.exec(String(phaseLabel || ''));
+  if (!match) return null;
+  const index = Number(match[1]);
+  const total = Number(match[2]);
+  if (!Number.isFinite(index) || !Number.isFinite(total) || total <= 1 || index < 1 || index > total) {
+    return null;
+  }
+  return { index, total };
+}
+
+/**
+ * Clamps a progress fraction so it NEVER regresses below a previous high-water mark.
+ */
+export function clampMonotonicFraction(
+  nextFraction: number,
+  prevHighWaterFraction = 0
+): number {
+  return Math.max(clamp01(prevHighWaterFraction), clamp01(nextFraction));
+}
+
+/**
  * Computes a clean integer percentage (0..100) from completed/total counts or a stageProgress fraction.
+ * When `stageProgress` (0..1) is provided (e.g. multi-sub-phase backend task), it takes precedence
+ * so the percentage reflects the true combined phase slice instead of resetting to 0% on sub-phase 2/2.
  */
 export function computeStepPercent(
   completed: number,
   total: number,
   stageProgress?: number
 ): number {
+  if (typeof stageProgress === 'number' && Number.isFinite(stageProgress)) {
+    return Math.round(clamp01(stageProgress) * 100);
+  }
   if (total > 0) {
     const ratio = clamp01(completed / total);
     return Math.round(ratio * 100);
   }
-  if (typeof stageProgress === 'number' && Number.isFinite(stageProgress)) {
-    return Math.round(clamp01(stageProgress) * 100);
-  }
   return 0;
+}
+
+/**
+ * Resolves a backend progress snapshot into a monotonic 0..1 fraction and integer 0..100 percent,
+ * ensuring 2-phase tasks (`1/2` -> 0..50%, `2/2` -> 50..100%) never jump backwards.
+ */
+export function resolveMonotonicBackendStepProgress(params: {
+  phase?: string;
+  completed: number;
+  total: number;
+  stageProgress?: number;
+  prevFraction?: number;
+}): { progressFraction: number; percent: number } {
+  const parsedSub = parseSubPhaseFromLabel(params.phase);
+  let rawFraction: number;
+  if (typeof params.stageProgress === 'number' && Number.isFinite(params.stageProgress)) {
+    rawFraction = clamp01(params.stageProgress);
+  } else if (parsedSub) {
+    rawFraction = computeSubPhaseProgressFraction(
+      parsedSub.index,
+      parsedSub.total,
+      params.completed,
+      params.total
+    );
+  } else if (params.total > 0) {
+    rawFraction = clamp01(params.completed / params.total);
+  } else {
+    rawFraction = 0;
+  }
+
+  const monotonicFraction = clampMonotonicFraction(rawFraction, params.prevFraction ?? 0);
+  return {
+    progressFraction: monotonicFraction,
+    percent: Math.round(monotonicFraction * 100),
+  };
 }
 
 /**
@@ -172,7 +256,8 @@ export function formatPerSceneProgressCounter(
  * Computes weighted overall autopilot progress (0..100%) across all queued tasks.
  */
 export function computeWeightedOverallProgress(
-  steps: WeightedAutopilotStepInput[]
+  steps: WeightedAutopilotStepInput[],
+  prevHighWaterPercent = 0
 ): { percent: number; completedSteps: number; totalSteps: number } {
   if (steps.length === 0) {
     return { percent: 100, completedSteps: 0, totalSteps: 0 };
@@ -204,7 +289,10 @@ export function computeWeightedOverallProgress(
 
   const allFinished = completedSteps === steps.length;
   const rawPct = Math.round((earnedWeight / totalWeight) * 100);
-  const percent = allFinished ? 100 : Math.max(0, Math.min(99, rawPct));
+  const safeHighWater = Number.isFinite(prevHighWaterPercent)
+    ? Math.max(0, Math.min(99, Math.round(prevHighWaterPercent)))
+    : 0;
+  const percent = allFinished ? 100 : Math.max(safeHighWater, Math.min(99, rawPct));
   return {
     percent,
     completedSteps,

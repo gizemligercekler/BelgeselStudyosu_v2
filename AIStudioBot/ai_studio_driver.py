@@ -22,7 +22,7 @@ class AIStudioDriver:
 
     def baglan(self) -> None:
         if self.pw is not None:
-            self.kapat()
+            self.kapat(sekmeyi_kapat=False)
         self.pw = sync_playwright().start()
         try:
             try:
@@ -51,7 +51,7 @@ class AIStudioDriver:
             self.page.set_default_navigation_timeout(20000)
             self.page.bring_to_front()
         except Exception:
-            self.kapat()
+            self.kapat(sekmeyi_kapat=False)
             raise
 
     @staticmethod
@@ -71,7 +71,52 @@ class AIStudioDriver:
             self.page.reload(wait_until="domcontentloaded", timeout=20000)
         time.sleep(1.5)
 
-    def kapat(self) -> None:
+    def _sekmeyi_temiz_kapat(self, yedek_url: Optional[str] = None) -> None:
+        """
+        Calisma sekmesini (AI Studio) temizce kapatir.
+        - `yedek_url` verilmisse (orn. gemini.google.com/app), Chrome penceresinin
+          olmemesi icin ONCE yeni yedek sekmeyi acar (yoksa), ARDINDAN eski AI Studio
+          sekmesini `page.close()` ile kapatir.
+        - Normal cikista tek sekme kalmissa Chrome'un cokmemesi icin once `about:blank`
+          acar, ardindan calisma sekmesini kapatir.
+        """
+        page = self.page
+        if page is None:
+            return
+        try:
+            ctx = getattr(page, "context", None)
+            if ctx is None and self.browser is not None:
+                contexts = getattr(self.browser, "contexts", None) or []
+                ctx = contexts[0] if contexts else None
+
+            if yedek_url and ctx is not None:
+                mevcut_sayfalar = list(getattr(ctx, "pages", []) or [])
+                hedef_var = any(
+                    p is not page and "gemini.google.com" in (getattr(p, "url", "") or "")
+                    for p in mevcut_sayfalar
+                )
+                if not hedef_var:
+                    yeni_sayfa = ctx.new_page()
+                    try:
+                        yeni_sayfa.goto(yedek_url, wait_until="domcontentloaded", timeout=20000)
+                    except Exception:
+                        pass
+            elif ctx is not None:
+                mevcut_sayfalar = list(getattr(ctx, "pages", []) or [])
+                if len(mevcut_sayfalar) <= 1:
+                    try:
+                        bos = ctx.new_page()
+                        bos.goto("about:blank")
+                    except Exception:
+                        pass
+
+            page.close()
+        except Exception:
+            pass
+
+    def kapat(self, sekmeyi_kapat: bool = True, yedek_url: Optional[str] = None) -> None:
+        if sekmeyi_kapat and self.page is not None:
+            self._sekmeyi_temiz_kapat(yedek_url=yedek_url)
         pw = self.pw
         self.pw = None
         self.browser = None

@@ -69,6 +69,7 @@ import {
   scanPendingIntake,
   type ClassifyAndOrganizeIntakeResult,
   type IntakeLlmInvoker,
+  type IntakeVisionInvoker,
   type PendingIntakeScanResult,
 } from './server/services/mediaIntakeClassifier.ts';
 
@@ -106,6 +107,7 @@ export {
   scanPendingIntake,
   type ClassifyAndOrganizeIntakeResult,
   type IntakeLlmInvoker,
+  type IntakeVisionInvoker,
   type PendingIntakeMetaEntry,
   type PendingIntakeScanResult,
   sanitizeMotionSubtitle,
@@ -15273,6 +15275,49 @@ ${enrichPayloadText}`;
         return;
       }
 
+      const bodyMeta = (req.body || {}) as {
+        blockIndex?: unknown;
+        totalBlocks?: unknown;
+        planStartedAt?: unknown;
+      };
+      const blockIndex = Math.max(1, Math.round(Number(bodyMeta.blockIndex) || 1));
+      const totalBlocks = Math.max(blockIndex, Math.round(Number(bodyMeta.totalBlocks) || 1));
+      const planStartedAt =
+        typeof bodyMeta.planStartedAt === 'number' && Number.isFinite(bodyMeta.planStartedAt) && bodyMeta.planStartedAt > 0
+          ? bodyMeta.planStartedAt
+          : Date.now();
+
+      const formatPlanClock = (ms: number): string => {
+        const totalSec = Math.max(0, Math.floor(ms / 1000));
+        const mins = Math.floor(totalSec / 60);
+        const secs = totalSec % 60;
+        return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+      };
+      const formatPlanEta = (sec: number | null): string => {
+        if (sec === null || !Number.isFinite(sec)) return 'Hesaplanıyor...';
+        const rounded = Math.max(0, Math.round(sec));
+        if (rounded === 0) return '00:00';
+        const mins = Math.floor(rounded / 60);
+        const rem = rounded % 60;
+        return `~${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+      };
+      const activeEngineDesc =
+        llmConfig.provider === 'custom_openai'
+          ? `Colab ${llmConfig.customModel || 'qwen4'}`
+          : llmConfig.customBaseUrl
+            ? `gemini-4-hydrogen / Colab ${llmConfig.customModel || 'qwen4'}`
+            : 'gemini-4-hydrogen';
+
+      const startElapsedMs = Math.max(0, Date.now() - planStartedAt);
+      const startPct = Math.round(((blockIndex - 1) / totalBlocks) * 100);
+      const startEtaSec =
+        blockIndex > 1
+          ? Math.round(((startElapsedMs / (blockIndex - 1)) * (totalBlocks - (blockIndex - 1))) / 1000)
+          : null;
+      console.log(
+        `[PLAN] %${startPct} (${blockIndex}/${totalBlocks} bölüm başladı) · Geçen: ${formatPlanClock(startElapsedMs)} · Kalan: ${formatPlanEta(startEtaSec)} · Aktif: ${activeEngineDesc}`
+      );
+
       const result = await runAnchoredScenePlanWindow(
         req,
         keyPool,
@@ -15282,6 +15327,17 @@ ${enrichPayloadText}`;
           allowMinorSplitCalls: true,
           logLabel: 'generate-scene-plan',
         }
+      );
+
+      const doneElapsedMs = Math.max(0, Date.now() - planStartedAt);
+      const donePct = Math.round((blockIndex / totalBlocks) * 100);
+      const remainingBlocks = Math.max(0, totalBlocks - blockIndex);
+      const doneEtaSec =
+        remainingBlocks > 0
+          ? Math.round(((doneElapsedMs / blockIndex) * remainingBlocks) / 1000)
+          : 0;
+      console.log(
+        `[PLAN] %${donePct} (${blockIndex}/${totalBlocks} bölüm) · Geçen: ${formatPlanClock(doneElapsedMs)} · Kalan: ${formatPlanEta(doneEtaSec)} · Aktif: ${result.modelUsed || activeEngineDesc}`
       );
 
       res.json({
@@ -16948,10 +17004,10 @@ KURALLAR:
     return { libraryRoot, extraIntakeDirs };
   };
 
-  const buildStrictMediaIntakeInvoker = async (
+  const buildStrictMediaIntakeInvokers = async (
     req: Request,
     signal?: AbortSignal
-  ): Promise<IntakeLlmInvoker | undefined> => {
+  ): Promise<{ llmInvoker?: IntakeLlmInvoker; visionInvoker?: IntakeVisionInvoker }> => {
     const keyPool = resolveGeminiKeyPool(req);
     const reqCfg = resolveLlmConfigFromRequest(req);
     let customBaseUrl = reqCfg.customBaseUrl;
@@ -16981,10 +17037,10 @@ KURALLAR:
     };
 
     if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
-      return undefined;
+      return {};
     }
 
-    return async ({ prompt, systemInstruction, label, signal: callSignal }) => {
+    const llmInvoker: IntakeLlmInvoker = async ({ prompt, systemInstruction, label, signal: callSignal }) => {
       const effectiveSignal = callSignal || signal;
       const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
         keyPool,
@@ -17003,6 +17059,44 @@ KURALLAR:
       });
       return { text: response.text ?? '', modelUsed };
     };
+
+    const visionInvoker: IntakeVisionInvoker = async ({
+      prompt,
+      systemInstruction,
+      images,
+      label,
+      signal: callSignal,
+    }) => {
+      const effectiveSignal = callSignal || signal;
+      const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+      for (const img of images) {
+        parts.push({ text: `\n--- GÖRSEL #${img.index} (${img.filename}) ---` });
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.dataBase64,
+          },
+        });
+      }
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: 'gemini-4-hydrogen',
+        contents: [{ role: 'user', parts }] as never,
+        label,
+        llmConfig: strictLlmConfig,
+        allowFlashFallback: false,
+        propagateContextLengthError: true,
+        retryWaitRangeMs: [1200, 2000],
+        signal: effectiveSignal,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+        },
+      });
+      return { text: response.text ?? '', modelUsed };
+    };
+
+    return { llmInvoker, visionInvoker };
   };
 
   const handleResetProjectPlanMedia = async (req: Request, res: Response) => {
@@ -17025,12 +17119,16 @@ KURALLAR:
           const postResetController = new AbortController();
           const postResetTimer = setTimeout(() => postResetController.abort(), 18_000);
           try {
-            const llmInvoker = await buildStrictMediaIntakeInvoker(req, postResetController.signal);
+            const { llmInvoker, visionInvoker } = await buildStrictMediaIntakeInvokers(
+              req,
+              postResetController.signal
+            );
             intakeAutoClassify = await classifyAndOrganizeIntake({
               mediaLibraryRoot: libraryRoot,
               extraIntakeDirs,
               localLibraryJsonPath: LOCAL_LIBRARY_JSON,
               llmInvoker,
+              visionInvoker,
               parseJsonArray: parseJsonArrayFromLlmResponse,
               signal: postResetController.signal,
             });
@@ -17109,12 +17207,13 @@ KURALLAR:
   app.post('/api/media/auto-classify-intake', async (req: Request, res: Response) => {
     try {
       const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
-      const llmInvoker = await buildStrictMediaIntakeInvoker(req);
+      const { llmInvoker, visionInvoker } = await buildStrictMediaIntakeInvokers(req);
       const result = await classifyAndOrganizeIntake({
         mediaLibraryRoot: libraryRoot,
         extraIntakeDirs,
         localLibraryJsonPath: LOCAL_LIBRARY_JSON,
         llmInvoker,
+        visionInvoker,
         parseJsonArray: parseJsonArrayFromLlmResponse,
       });
 
@@ -18180,7 +18279,7 @@ KURALLAR:
       progressSlug = rawSlug;
       progressToken = startAutopilotProgress(rawSlug, {
         taskId: 'fetch_missing_stock',
-        phase: willRunArchiveCuratorPhase ? '1/2 AI Arşiv Küratörü' : 'Stok & Vision Eşleştirme',
+        phase: willRunArchiveCuratorPhase ? '1/2 Yerel Arşiv Küratörü' : 'Stok & Vision Eşleştirme',
         total: totalStockWorkScenes,
         currentItem:
           totalStockWorkScenes > 0
@@ -18208,13 +18307,13 @@ KURALLAR:
           onBatchProgress: ({ batchIndex, totalBatches, completedScenes, totalScenes, currentItem }) => {
             const subRatio = totalScenes > 0 ? completedScenes / totalScenes : 1;
             updateAutopilotProgress(rawSlug, progressToken, {
-              phase: '1/2 AI Arşiv Küratörü',
+              phase: '1/2 Yerel Arşiv Küratörü',
               completed: completedScenes,
               total: totalScenes,
               batchIndex,
               totalBatches,
               currentItem,
-              stageProgress: subRatio * 0.4,
+              stageProgress: subRatio * 0.5,
             });
           },
         });
@@ -18302,7 +18401,7 @@ KURALLAR:
       let skippedCount = 0;
       let failedCount = 0;
       let processedStockScenes = 0;
-      const phase2StartWeight = willRunArchiveCuratorPhase ? 0.4 : 0;
+      const phase2StartWeight = willRunArchiveCuratorPhase ? 0.5 : 0;
       const phase2SpanWeight = 1 - phase2StartWeight;
       const phase2Label = willRunArchiveCuratorPhase
         ? '2/2 Stok & Vision Seçimi'
@@ -23722,6 +23821,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               `--user-data-dir=${CHROME_BOT_PROFILE_DIR}`,
               '--no-first-run',
               '--no-default-browser-check',
+              '--hide-crash-restore-bubble',
+              '--disable-session-crashed-bubble',
+              '--noerrdialogs',
               '--disable-features=Translate',
               '--disable-translate',
               ...startupUrls,

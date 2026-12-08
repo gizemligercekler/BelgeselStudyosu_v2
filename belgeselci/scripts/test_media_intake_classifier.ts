@@ -146,7 +146,8 @@ async function runTests() {
     }
 
     // =========================================================================
-    // SCENARIO 2: Anlamsız İsimli / Düşük Güvenli Dosya -> ASLA taşınmaz
+    // SCENARIO 2: Anlamsız İsimli / Düşük Güvenli Dosya -> kütüphaneyi kirletmez,
+    //             yeni_kategoriler/_manuel_inceleme/ içine taşınır & sonsuz döngü biter!
     // =========================================================================
     {
       const libRoot = path.join(tempRoot, 's2_media_library');
@@ -190,17 +191,27 @@ async function runTests() {
         }),
       });
 
+      const manualReviewDir = path.join(intakeDir, '_manuel_inceleme');
       assert.equal(result.status, 'partial_manual_review');
-      assert.equal(result.moved, 0, 'Low confidence / opaque files must NEVER be moved');
+      assert.equal(result.moved, 0, 'Low confidence / opaque files must NEVER enter category folders');
       assert.equal(result.manualReviewNeeded, 2);
       assert.equal(result.skippedManualReview, 2);
-      assert.equal(result.pendingCount, 2);
-      assert.equal(fs.existsSync(opaqueFile), true, 'IMG_9999.jpg must stay safely in yeni_kategoriler/');
-      assert.equal(fs.existsSync(lowConfFile), true, 'belirsiz_kare.png must stay safely in yeni_kategoriler/');
+      assert.equal(result.pendingCount, 0, 'After moving to _manuel_inceleme/, pendingCount must drop to 0');
+      assert.equal(fs.existsSync(opaqueFile), false, 'IMG_9999.jpg must be moved out of pending root');
+      assert.equal(fs.existsSync(lowConfFile), false, 'belirsiz_kare.png must be moved out of pending root');
+      assert.equal(fs.existsSync(path.join(manualReviewDir, 'IMG_9999.jpg')), true);
+      assert.equal(fs.existsSync(path.join(manualReviewDir, 'belirsiz_kare.png')), true);
       assert.equal((await fsp.readdir(antikDir)).length, 0);
       assert.equal((await fsp.readdir(dinlerDir)).length, 0);
-      assert.ok(result.warningMessage && result.warningMessage.includes('2'), 'Proactive manual review warning expected');
-      console.log('[PASS] Scenario 2: Opaque / low-confidence files safely held for manual review (zero pollution)');
+      assert.ok(
+        result.warningMessage && result.warningMessage.includes('_manuel_inceleme/'),
+        'Warning message should state files were moved to _manuel_inceleme/'
+      );
+
+      // Infinite-loop guard verification: next scanPendingIntake MUST return 0!
+      const followUpScan = await scanPendingIntake(libRoot);
+      assert.equal(followUpScan.pendingCount, 0, 'Subsequent scanPendingIntake must return 0 (no infinite loop!)');
+      console.log('[PASS] Scenario 2: Opaque / low-confidence files moved to _manuel_inceleme/ (zero pollution & zero infinite loop)');
     }
 
     // =========================================================================
@@ -426,7 +437,125 @@ async function runTests() {
       console.log('[PASS] Bonus Scenario 5: Reset _pending_meta.json recording + CONTEXT_LENGTH_EXCEEDED auto-halve verified');
     }
 
-    console.log('\n✅ ALL v3.9-A AUTONOMOUS MEDIA INTAKE CLASSIFIER TESTS PASSED!');
+    // =========================================================================
+    // SCENARIO 6 (v4.0-C): Metadata'sız Görsel için Mock Vision Tasnif +
+    //                      Belirsiz Dosya -> _manuel_inceleme/ & pendingCount === 0
+    // =========================================================================
+    {
+      const libRoot = path.join(tempRoot, 's6_media_library');
+      const antikDir = path.join(libRoot, 'antik_anadolu');
+      const yzDir = path.join(libRoot, 'yeni_kategoriler', '_yz_arsiv');
+      await fsp.mkdir(antikDir, { recursive: true });
+      await fsp.mkdir(yzDir, { recursive: true });
+
+      const localLibJson = path.join(libRoot, 'local_library.json');
+      await fsp.writeFile(
+        localLibJson,
+        JSON.stringify({ schemaVersion: '1.0', updatedAt: new Date().toISOString(), items: [] }, null, 2),
+        'utf-8'
+      );
+
+      // 1) Opaque metadata-less image -> classified by mock Vision
+      const imgBytes = Buffer.from('\x89PNG\r\n\x1a\nFAKE_VISION_GOBEKLI_VULTURE_STONE');
+      const imgSha = sha256Of(imgBytes);
+      const opaqueImgPath = path.join(yzDir, 'IMG_4821.png');
+      await fsp.writeFile(opaqueImgPath, imgBytes);
+
+      // 2) Opaque metadata-less blurry image -> Vision returns low confidence -> _manuel_inceleme/
+      const blurryBytes = Buffer.from('\x89PNG\r\n\x1a\nFAKE_BLURRY_BLACK_FRAME');
+      const blurryImgPath = path.join(yzDir, 'a8f2c1.png');
+      await fsp.writeFile(blurryImgPath, blurryBytes);
+
+      // 3) Unexplained raw video -> goes to text LLM, low confidence -> _manuel_inceleme/
+      const rawVidPath = path.join(yzDir, 'VID_9012.mp4');
+      await fsp.writeFile(rawVidPath, Buffer.from('FAKE_RAW_MP4_BYTES'));
+
+      let visionCalledWithCount = 0;
+      const visionResult = await classifyAndOrganizeIntake({
+        mediaLibraryRoot: libRoot,
+        localLibraryJsonPath: localLibJson,
+        parseJsonArray: parseJsonArrayFromLlmResponse,
+        visionInvoker: async ({ images }) => {
+          visionCalledWithCount += images.length;
+          assert.equal(images.length, 2, 'Both opaque metadata-less images should be sent to Vision');
+          assert.ok(images.every((img) => img.dataBase64.length > 0 && img.mimeType === 'image/png'));
+          return {
+            modelUsed: 'gemini-4-hydrogen',
+            text: JSON.stringify(
+              images.map((img) =>
+                img.filename === 'IMG_4821.png'
+                  ? {
+                      index: img.index,
+                      category: 'antik_anadolu',
+                      slugName: 'neolitik_gobeklitepe_akbaba_tas',
+                      titleTr: 'Göbeklitepe Akbaba Taş Kabartması',
+                      era: 'Neolitik Çağ',
+                      tags: ['göbeklitepe', 'neolitik', 'akbaba', 'kabartma'],
+                      confidence: 0.91,
+                      needsManualReview: false,
+                      reason: 'Vision görselde Göbeklitepe T-sütunu üzerinde akbaba kabartması tespit etti.',
+                    }
+                  : {
+                      index: img.index,
+                      category: 'diger',
+                      slugName: 'bulanik_kare',
+                      tags: ['belirsiz'],
+                      confidence: 0.3,
+                      needsManualReview: true,
+                      reason: 'Görsel çok karanlık ve konusu belirsiz.',
+                    }
+              )
+            ),
+          };
+        },
+        llmInvoker: async () => ({
+          modelUsed: 'gemini-4-hydrogen',
+          text: JSON.stringify([
+            {
+              index: 0,
+              category: 'diger',
+              slugName: 'ham_video',
+              tags: ['video'],
+              confidence: 0.25,
+              needsManualReview: true,
+              reason: 'Açıklamasız ham video dosyası.',
+            },
+          ]),
+        }),
+      });
+
+      assert.equal(visionCalledWithCount, 2, 'Vision invoker must be called for the 2 opaque images');
+      assert.equal(visionResult.moved, 1, '1 image should be auto-classified by Vision');
+      assert.equal(visionResult.manualReviewNeeded, 2, '2 low-confidence items should go to _manuel_inceleme/');
+      assert.equal(visionResult.pendingCount, 0, 'Pending count must be 0 after Vision + _manuel_inceleme/ move');
+      assert.equal(
+        visionResult.warningMessage,
+        '1 dosya otomatik tasnif edildi · 2 dosya _manuel_inceleme/ klasörüne ayrıldı'
+      );
+
+      const expectedVisionTarget = path.join(
+        antikDir,
+        `neolitik_gobeklitepe_akbaba_tas_${imgSha.slice(0, 6)}.png`
+      );
+      assert.equal(fs.existsSync(expectedVisionTarget), true, 'Vision-classified image must exist in antik_anadolu/');
+      assert.equal(fs.existsSync(opaqueImgPath), false);
+
+      const manualDir = path.join(libRoot, 'yeni_kategoriler', '_manuel_inceleme');
+      assert.equal(fs.existsSync(path.join(manualDir, 'a8f2c1.png')), true);
+      assert.equal(fs.existsSync(path.join(manualDir, 'VID_9012.mp4')), true);
+
+      // Verify local_library.json includes the Vision-classified image
+      const activeLib = readActiveLocalLibrary(localLibJson, { checkFileExists: true });
+      assert.equal(activeLib.items.length, 1);
+      assert.equal(activeLib.items[0].category, 'antik_anadolu');
+
+      // Verify infinite loop is permanently gone
+      const afterScan = await scanPendingIntake(libRoot);
+      assert.equal(afterScan.pendingCount, 0, 'scanPendingIntake must return 0 after _manuel_inceleme/ isolation');
+      console.log('[PASS] Scenario 6 (v4.0-C): Mock Vision classified opaque image + unclassifiable files isolated to _manuel_inceleme/ (pendingCount === 0)');
+    }
+
+    console.log('\n✅ ALL v3.9-A + v4.0-C AUTONOMOUS MEDIA INTAKE CLASSIFIER TESTS PASSED!');
   } finally {
     await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
   }

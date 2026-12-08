@@ -9,6 +9,16 @@ CIKTI_KLASORU = Path(r"C:\Users\lener\Desktop\code\python\AIStudioBot\ciktilar")
 # Chrome uzaktan hata ayiklama adresi (chrome_baslat.bat ile uyumlu)
 CHROME_DEBUG_URL = "http://127.0.0.1:9222"
 
+# Chrome CDP baslatma bayraklari (Restore Pages balonunu ve hata diyaloglarini engeller)
+CHROME_LAUNCH_FLAGS = [
+    "--remote-debugging-port=9222",
+    "--hide-crash-restore-bubble",
+    "--disable-session-crashed-bubble",
+    "--noerrdialogs",
+    "--disable-features=Translate",
+    "--disable-translate",
+]
+
 # Sayfa / yeni sohbet / ayar hazirligi icin maksimum bekleme suresi (saniye)
 HAZIRLIK_ZAMAN_ASIMI_SN = 25
 

@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import json
 import re
 import sys
@@ -321,6 +322,36 @@ def _resim_surucusu_olustur(platform: str):
     return AIStudioDriver(config.CHROME_DEBUG_URL), "AI Studio (Nano Banana 2.1)", "1K", "2K"
 
 
+def _surucuyu_temiz_kapat(
+    surucu: Any,
+    sekmeyi_kapat: bool = True,
+    yedek_url: Optional[str] = None,
+) -> None:
+    """
+    Surucunun `kapat()` metodunu temiz sekme kapatma parametreleriyle cagirir.
+    Eger birim testindeki hafif mock `kapat()` parametre almiyorsa geriye uyumlu cagirir.
+    """
+    if surucu is None:
+        return
+    kapat_fn = getattr(surucu, "kapat", None)
+    if kapat_fn is None:
+        return
+    try:
+        sig = inspect.signature(kapat_fn)
+        params = sig.parameters
+        kwargs: Dict[str, Any] = {}
+        if "sekmeyi_kapat" in params:
+            kwargs["sekmeyi_kapat"] = sekmeyi_kapat
+        if "yedek_url" in params and yedek_url is not None:
+            kwargs["yedek_url"] = yedek_url
+        if kwargs:
+            kapat_fn(**kwargs)
+            return
+    except (TypeError, ValueError):
+        pass
+    kapat_fn()
+
+
 def _klasik_prompts_akisi() -> None:
     prompt_dosyasi = config.PROMPT_DOSYASI
     cikti_klasoru = config.CIKTI_KLASORU
@@ -487,7 +518,11 @@ def _klasik_prompts_akisi() -> None:
                         _canli_log(
                             f"[AIStudioBot] Nano Banana 2.1 limiti tespit edildi → gemini.google.com yedeğine geçiliyor (kalan: {kalan_gorsel} görsel)..."
                         )
-                        driver.kapat()
+                        _surucuyu_temiz_kapat(
+                            driver,
+                            sekmeyi_kapat=True,
+                            yedek_url=GeminiDriver.GEMINI_APP_URL,
+                        )
                         yeni_driver, yeni_platform_adi, yeni_normal, yeni_detay = _resim_surucusu_olustur("gemini")
                         try:
                             yeni_driver.baglan()
@@ -936,7 +971,11 @@ def _timeline_v2_akisi(
 
         if img_driver is not None:
             try:
-                img_driver.kapat()
+                _surucuyu_temiz_kapat(
+                    img_driver,
+                    sekmeyi_kapat=True,
+                    yedek_url=GeminiDriver.GEMINI_APP_URL,
+                )
             except Exception:
                 pass
 

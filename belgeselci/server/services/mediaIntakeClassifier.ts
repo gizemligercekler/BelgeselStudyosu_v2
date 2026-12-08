@@ -33,6 +33,8 @@ const EXCLUDED_CATEGORY_DIR_NAMES = new Set([
 
 const PENDING_META_FILENAME = '_pending_meta.json';
 const MAX_BATCH_SIZE = 8;
+const MAX_VISION_BATCH_SIZE = 4;
+const MAX_VISION_IMAGE_BYTES = 15 * 1024 * 1024;
 const DEFAULT_MIN_CONFIDENCE = 0.65;
 const MAX_SLUG_LENGTH = 48;
 
@@ -95,6 +97,26 @@ export interface IntakeLlmCallParams {
 
 export type IntakeLlmInvoker = (
   params: IntakeLlmCallParams
+) => Promise<{ text: string; modelUsed: string }>;
+
+export interface IntakeVisionImageInput {
+  index: number;
+  filename: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface IntakeVisionCallParams {
+  prompt: string;
+  systemInstruction: string;
+  images: IntakeVisionImageInput[];
+  label: string;
+  expectJsonArray: true;
+  signal?: AbortSignal;
+}
+
+export type IntakeVisionInvoker = (
+  params: IntakeVisionCallParams
 ) => Promise<{ text: string; modelUsed: string }>;
 
 export interface RawIntakeLlmDecision {
@@ -166,6 +188,7 @@ export interface ClassifyAndOrganizeIntakeParams {
   extraIntakeDirs?: string[];
   localLibraryJsonPath?: string;
   llmInvoker?: IntakeLlmInvoker;
+  visionInvoker?: IntakeVisionInvoker;
   parseJsonArray?: <T = Record<string, unknown>>(rawText: string) => T[];
   batchSize?: number;
   minConfidence?: number;
@@ -980,6 +1003,41 @@ function buildIntakeBatchPrompt(
   ].join('\n');
 }
 
+function buildIntakeVisionSystemInstruction(existingCategories: string[]): string {
+  const categoryList =
+    existingCategories.length > 0 ? existingCategories.join(', ') : '(henüz kategori klasörü yok)';
+  return [
+    'Sen bir belgesel medya kütüphanesi görsel analiz (Vision), otonom tasnif ve adlandırma uzmanısın.',
+    'Sana verilen her görseli (pixel içeriğini bizzat inceleyerek) analiz et ve YALNIZCA geçerli bir JSON DİZİSİ (array) döndür (markdown/açıklama ekleme).',
+    `Mevcut kütüphane kategori klasörleri: [${categoryList}]`,
+    'Her eleman için gerekli JSON alanları:',
+    '- index: girişteki tam sayı index (0, 1, 2, ...)',
+    '- category: ÖNCELİKLE mevcut kategori klasörlerinden en uygun olanını TAM ADIYLA seç. Hiçbiri uymuyorsa küçük harf ASCII snake_case yeni kategori öner.',
+    '- slugName: Görseldeki dönem, konu ve ana detayı net anlatan Türkçe/ASCII küçük harf snake_case dosya adı (uzantısız, maks 48 karakter; biçim: <donem_konu_detay>, örn: neolitik_gobeklitepe_t_sutun_kabartma).',
+    '- titleTr: 3-8 kelimelik net Türkçe başlık.',
+    '- era: Tarihsel dönem veya atmosfer (örn. "Neolitik Çağ", "Roma Dönemi", "Doğa / Belgesel").',
+    '- descriptionTr: Görselde görülen sahneyi 1 kısa Türkçe cümleyle anlat.',
+    '- tags: 4-8 adet kısa Türkçe arama etiketi.',
+    '- tagsEn: 4-8 adet kısa İngilizce arama etiketi.',
+    '- confidence: 0.0 ile 1.0 arası sayısal güven skoru.',
+    '- needsManualReview: boolean. Görsel bozuk, tamamen siyah/bulanık veya konusu kesinlikle anlaşılamıyorsa needsManualReview: true ve confidence <= 0.45 döndür.',
+    '- reason: Görselden ne gördüğünü özetleyen 1 kısa Türkçe gerekçe.',
+  ].join('\n');
+}
+
+function getImageMimeTypeForExt(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case '.png':
+      return 'image/png';
+    case '.webp':
+      return 'image/webp';
+    case '.jpg':
+    case '.jpeg':
+    default:
+      return 'image/jpeg';
+  }
+}
+
 function resolveCategoryMatch(
   rawCategory: string | undefined,
   existingCategories: string[]
@@ -1128,7 +1186,7 @@ export async function classifyAndOrganizeIntake(
     };
   }
 
-  if (!params.llmInvoker) {
+  if (!params.llmInvoker && !params.visionInvoker) {
     const remainingPending = toClassify.length;
     return {
       ok: true,
@@ -1157,8 +1215,37 @@ export async function classifyAndOrganizeIntake(
   }
 
   const systemInstruction = buildIntakeClassifierSystemInstruction(scan.existingCategories);
+  const visionSystemInstruction = buildIntakeVisionSystemInstruction(scan.existingCategories);
 
-  // Recursive batch classifier with auto-halve on context overflow or malformed multi-item output
+  const matchParsedDecisionsToChunk = (
+    parsed: RawIntakeLlmDecision[],
+    chunk: PendingIntakeFile[]
+  ): Map<string, RawIntakeLlmDecision> => {
+    const map = new Map<string, RawIntakeLlmDecision>();
+    for (const decision of parsed) {
+      if (!decision || typeof decision !== 'object') continue;
+      let matchedFile: PendingIntakeFile | undefined;
+      if (
+        typeof decision.index === 'number' &&
+        Number.isInteger(decision.index) &&
+        decision.index >= 0 &&
+        decision.index < chunk.length
+      ) {
+        matchedFile = chunk[decision.index];
+      } else if (typeof decision.id === 'string' && decision.id.trim()) {
+        matchedFile = chunk.find((f) => f.id === decision.id?.trim());
+      } else if (typeof decision.filename === 'string' && decision.filename.trim()) {
+        const targetLower = decision.filename.trim().toLowerCase();
+        matchedFile = chunk.find((f) => f.filename.toLowerCase() === targetLower);
+      }
+      if (matchedFile && !map.has(matchedFile.id)) {
+        map.set(matchedFile.id, decision);
+      }
+    }
+    return map;
+  };
+
+  // Recursive text batch classifier with auto-halve on context overflow or malformed multi-item output
   const classifyChunk = async (
     chunk: PendingIntakeFile[],
     batchLabel: string
@@ -1187,28 +1274,7 @@ export async function classifyAndOrganizeIntake(
         throw parseErr;
       }
 
-      const map = new Map<string, RawIntakeLlmDecision>();
-      for (const decision of parsed) {
-        if (!decision || typeof decision !== 'object') continue;
-        let matchedFile: PendingIntakeFile | undefined;
-        if (
-          typeof decision.index === 'number' &&
-          Number.isInteger(decision.index) &&
-          decision.index >= 0 &&
-          decision.index < chunk.length
-        ) {
-          matchedFile = chunk[decision.index];
-        } else if (typeof decision.id === 'string' && decision.id.trim()) {
-          matchedFile = chunk.find((f) => f.id === decision.id?.trim());
-        } else if (typeof decision.filename === 'string' && decision.filename.trim()) {
-          const targetLower = decision.filename.trim().toLowerCase();
-          matchedFile = chunk.find((f) => f.filename.toLowerCase() === targetLower);
-        }
-        if (matchedFile && !map.has(matchedFile.id)) {
-          map.set(matchedFile.id, decision);
-        }
-      }
-      return map;
+      return matchParsedDecisionsToChunk(parsed, chunk);
     } catch (err) {
       if (isContextLengthErr(err) && chunk.length > 1) {
         const mid = Math.ceil(chunk.length / 2);
@@ -1220,38 +1286,374 @@ export async function classifyAndOrganizeIntake(
     }
   };
 
+  // Recursive Vision batch classifier for metadata-less images with meaningless filenames
+  const classifyVisionChunk = async (
+    chunk: PendingIntakeFile[],
+    batchLabel: string
+  ): Promise<Map<string, RawIntakeLlmDecision>> => {
+    const images: IntakeVisionImageInput[] = [];
+    const readableChunk: PendingIntakeFile[] = [];
+    for (const file of chunk) {
+      if (file.sizeBytes > MAX_VISION_IMAGE_BYTES) continue;
+      try {
+        const bytes = await fsp.readFile(file.filePath);
+        if (bytes.length === 0) continue;
+        const idx = readableChunk.length;
+        readableChunk.push(file);
+        images.push({
+          index: idx,
+          filename: file.filename,
+          mimeType: getImageMimeTypeForExt(file.ext),
+          dataBase64: bytes.toString('base64'),
+        });
+      } catch {
+        // unreadable image will be sent to _manuel_inceleme/
+      }
+    }
+
+    if (readableChunk.length === 0) {
+      return new Map();
+    }
+
+    const prompt = [
+      `Mevcut kategoriler: ${JSON.stringify(scan.existingCategories)}`,
+      `Aşağıdaki ${readableChunk.length} adet metadata'sız görseli bizzat incele ve her index (0..${readableChunk.length - 1}) için tam 1 JSON nesnesi içeren JSON dizisi döndür.`,
+      `Dosya listesi: ${JSON.stringify(readableChunk.map((f, idx) => ({ index: idx, filename: f.filename, source: f.source })))}`,
+    ].join('\n');
+
+    try {
+      const res = await params.visionInvoker!({
+        prompt,
+        systemInstruction: visionSystemInstruction,
+        images,
+        label: batchLabel,
+        expectJsonArray: true,
+        signal: params.signal,
+      });
+      if (res.modelUsed) modelUsed = res.modelUsed;
+
+      let parsed: RawIntakeLlmDecision[];
+      try {
+        parsed = parseArray<RawIntakeLlmDecision>(res.text);
+      } catch (parseErr) {
+        if (readableChunk.length > 1) {
+          const mid = Math.ceil(readableChunk.length / 2);
+          const left = await classifyVisionChunk(readableChunk.slice(0, mid), `${batchLabel}a`);
+          const right = await classifyVisionChunk(readableChunk.slice(mid), `${batchLabel}b`);
+          return new Map([...left, ...right]);
+        }
+        throw parseErr;
+      }
+
+      return matchParsedDecisionsToChunk(parsed, readableChunk);
+    } catch (err) {
+      if (isContextLengthErr(err) && readableChunk.length > 1) {
+        const mid = Math.ceil(readableChunk.length / 2);
+        const left = await classifyVisionChunk(readableChunk.slice(0, mid), `${batchLabel}a`);
+        const right = await classifyVisionChunk(readableChunk.slice(mid), `${batchLabel}b`);
+        return new Map([...left, ...right]);
+      }
+      throw err;
+    }
+  };
+
+  // Infinite-loop guard: move unclassifiable / low-confidence files into yeni_kategoriler/_manuel_inceleme/
+  // so scanPendingIntake never loops on them again.
+  const moveToManualReviewFolder = async (
+    file: PendingIntakeFile
+  ): Promise<{ targetPath: string; targetFilename: string }> => {
+    const manualDir = path.join(resolvedRoot, 'yeni_kategoriler', '_manuel_inceleme');
+    await fsp.mkdir(manualDir, { recursive: true });
+    const baseStem = path.basename(file.filename, file.ext);
+    const extLower = file.ext.toLowerCase();
+    let targetFilename = file.filename;
+    let targetPath = path.join(manualDir, targetFilename);
+    if (fs.existsSync(targetPath)) {
+      const sha6 = file.sha256.slice(0, 6);
+      targetFilename = `${baseStem}_${sha6}${extLower}`;
+      targetPath = path.join(manualDir, targetFilename);
+      let suffix = 2;
+      while (fs.existsSync(targetPath) && suffix < 1000) {
+        targetFilename = `${baseStem}_${sha6}_${suffix}${extLower}`;
+        targetPath = path.join(manualDir, targetFilename);
+        suffix += 1;
+      }
+    }
+    await safeMoveFile(file.filePath, targetPath);
+    if (file.metaFilePath) {
+      await removeMetaEntryFromFile(file.metaFilePath, {
+        sha256: file.sha256,
+        filename: file.filename,
+      });
+    }
+    await cleanupEmptySubdirIfUnderIntake(path.dirname(file.filePath), resolvedRoot);
+    return { targetPath, targetFilename };
+  };
+
   const newlyIndexedItems: NewlyIndexedLibraryItem[] = [];
   let deferredLlmOffline = false;
   let offlineWarning = '';
 
-  const totalBatches = Math.ceil(toClassify.length / batchSize);
-  for (let b = 0; b < totalBatches; b++) {
-    const chunk = toClassify.slice(b * batchSize, (b + 1) * batchSize);
-    let decisionsMap: Map<string, RawIntakeLlmDecision>;
-    try {
-      decisionsMap = await classifyChunk(chunk, `media-intake-b${b + 1}`);
-    } catch (err) {
-      if (isFlashApprovalErr(err) || isLlmOfflineOrUnreachableErr(err)) {
-        deferredLlmOffline = true;
-        offlineWarning = isFlashApprovalErr(err)
-          ? 'Hydrogen ve Colab şu an meşgul/ulaşılamıyor; izinsiz Flash kullanılmadı. Bekleyen dosyalar güvenle yeni_kategoriler/ içinde bırakıldı.'
-          : 'Hydrogen ve Colab şu an erişilemiyor. Bekleyen dosyalar güvenle yeni_kategoriler/ içinde bırakıldı; hazır olduğunuzda tek tıkla tasnif edebilirsiniz.';
-        for (const rem of toClassify.slice(b * batchSize)) {
-          details.push({
-            originalPath: rem.filePath,
-            filename: rem.filename,
-            sha256: rem.sha256,
-            source: rem.source,
-            action: 'deferred_llm_offline',
-            reason: offlineWarning,
-          });
-        }
-        break;
+  const applyDecisionForFile = async (
+    file: PendingIntakeFile,
+    dec: RawIntakeLlmDecision | undefined,
+    classifiedByVision: boolean
+  ): Promise<void> => {
+    const sendToManualReview = async (confidence: number, reason: string) => {
+      try {
+        const { targetPath, targetFilename } = await moveToManualReviewFolder(file);
+        manualReviewNeeded += 1;
+        details.push({
+          originalPath: file.filePath,
+          filename: file.filename,
+          sha256: file.sha256,
+          source: file.source,
+          action: 'manual_review',
+          category: '_manuel_inceleme',
+          targetPath,
+          targetFilename,
+          confidence,
+          reason,
+        });
+      } catch (moveErr) {
+        manualReviewNeeded += 1;
+        details.push({
+          originalPath: file.filePath,
+          filename: file.filename,
+          sha256: file.sha256,
+          source: file.source,
+          action: 'manual_review',
+          confidence,
+          reason: `${reason} (_manuel_inceleme taşınamadı: ${moveErr instanceof Error ? moveErr.message : String(moveErr)})`,
+        });
       }
-      // Unexpected non-network error: keep remaining files safely without crashing
+    };
+
+    if (!dec) {
+      await sendToManualReview(
+        0,
+        'LLM bu dosya için sınıflandırma kararı döndürmedi; _manuel_inceleme/ klasörüne ayrıldı.'
+      );
+      return;
+    }
+
+    const rawConfidence = Number(dec.confidence);
+    const confidence = Number.isFinite(rawConfidence)
+      ? Math.max(0, Math.min(1, rawConfidence))
+      : 0;
+    const llmNeedsManual =
+      dec.needsManualReview === true || dec.needs_manual_review === true;
+    const opaqueWithoutMeta = !file.meta && isMeaninglessFilename(file.filename);
+
+    if (
+      llmNeedsManual ||
+      confidence < minConfidence ||
+      (!classifiedByVision && opaqueWithoutMeta && confidence < 0.85)
+    ) {
+      await sendToManualReview(
+        confidence,
+        dec.reason ||
+          (opaqueWithoutMeta
+            ? 'Metadata yok ve dosya adı anlamsız; _manuel_inceleme/ klasörüne ayrıldı.'
+            : `Güven skoru (${confidence.toFixed(2)}) eşik değerin (${minConfidence.toFixed(2)}) altında; _manuel_inceleme/ klasörüne ayrıldı.`)
+      );
+      return;
+    }
+
+    const targetCategory = resolveCategoryMatch(dec.category, scan.existingCategories);
+    const targetCategoryDir = resolveSafePathWithin(resolvedRoot, targetCategory);
+    if (!targetCategoryDir) {
+      await sendToManualReview(
+        confidence,
+        'Geçersiz hedef kategori yolu engellendi; _manuel_inceleme/ klasörüne ayrıldı.'
+      );
+      return;
+    }
+
+    const rawSlug =
+      dec.slugName ||
+      dec.slug_name ||
+      dec.cleanName ||
+      dec.clean_name ||
+      path.basename(file.filename, file.ext);
+    const cleanSlug =
+      sanitizeAsciiSlug(rawSlug, MAX_SLUG_LENGTH) ||
+      sanitizeAsciiSlug(path.basename(file.filename, file.ext), MAX_SLUG_LENGTH) ||
+      'medya_dosyasi';
+
+    const sha6 = file.sha256.slice(0, 6);
+    const extLower = file.ext.toLowerCase();
+    let targetFilename = `${cleanSlug}_${sha6}${extLower}`;
+    let targetPath = path.join(targetCategoryDir, targetFilename);
+
+    // Collision guard
+    if (fs.existsSync(targetPath)) {
+      try {
+        const existingDestSha = (await computeFileSha256(targetPath)).toLowerCase();
+        if (existingDestSha === file.sha256) {
+          await retryWinFileOp(() => fsp.unlink(file.filePath));
+          if (file.metaFilePath) {
+            await removeMetaEntryFromFile(file.metaFilePath, {
+              sha256: file.sha256,
+              filename: file.filename,
+            });
+          }
+          await cleanupEmptySubdirIfUnderIntake(path.dirname(file.filePath), resolvedRoot);
+          deduplicated += 1;
+          details.push({
+            originalPath: file.filePath,
+            filename: file.filename,
+            sha256: file.sha256,
+            source: file.source,
+            action: 'deduplicated',
+            category: targetCategory,
+            targetPath,
+            targetFilename,
+            reason: 'Hedef konumda birebir aynı SHA-256 dosyası zaten mevcut.',
+          });
+          return;
+        }
+      } catch {
+        // fall through to numbered suffix
+      }
+
+      let suffix = 2;
+      while (fs.existsSync(targetPath) && suffix < 1000) {
+        targetFilename = `${cleanSlug}_${sha6}_${suffix}${extLower}`;
+        targetPath = path.join(targetCategoryDir, targetFilename);
+        suffix += 1;
+      }
+    }
+
+    try {
+      await safeMoveFile(file.filePath, targetPath);
+      if (file.metaFilePath) {
+        await removeMetaEntryFromFile(file.metaFilePath, {
+          sha256: file.sha256,
+          filename: file.filename,
+        });
+      }
+      await cleanupEmptySubdirIfUnderIntake(path.dirname(file.filePath), resolvedRoot);
+
+      const tagsTr = Array.isArray(dec.tagsTr)
+        ? dec.tagsTr.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+        : Array.isArray(dec.tags)
+          ? dec.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+          : [];
+      const tagsEn = Array.isArray(dec.tagsEn)
+        ? dec.tagsEn.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+        : tagsTr;
+
+      moved += 1;
+      newlyIndexedItems.push({
+        sha256: file.sha256,
+        mediaKind: file.mediaKind,
+        destPath: targetPath,
+        originalPath: file.filePath,
+        sizeBytes: file.sizeBytes,
+        cleanName: cleanSlug,
+        titleTr: String(dec.titleTr || dec.title_tr || '').trim() || humanizeSlugTr(cleanSlug),
+        category: targetCategory,
+        era: String(dec.era || '').trim(),
+        originGuess: file.source === 'ai_archive' ? 'ai' : 'real',
+        tagsTr,
+        tagsEn,
+        descriptionTr:
+          String(dec.descriptionTr || dec.description_tr || '').trim() ||
+          file.meta?.imagePrompt?.slice(0, 220) ||
+          file.meta?.narration?.slice(0, 220) ||
+          '',
+      });
+
+      details.push({
+        originalPath: file.filePath,
+        filename: file.filename,
+        sha256: file.sha256,
+        source: file.source,
+        action: 'moved',
+        category: targetCategory,
+        targetPath,
+        targetFilename,
+        tags: tagsTr,
+        confidence,
+        reason:
+          dec.reason ||
+          `${targetCategory} kategorisine ${classifiedByVision ? 'Vision ile ' : ''}tasnif edildi.`,
+      });
+    } catch (moveErr) {
+      details.push({
+        originalPath: file.filePath,
+        filename: file.filename,
+        sha256: file.sha256,
+        source: file.source,
+        action: 'error',
+        category: targetCategory,
+        reason: moveErr instanceof Error ? moveErr.message : 'Dosya taşınamadı.',
+      });
+    }
+  };
+
+  // Partition: metadata-less opaque images go to Vision (if visionInvoker available),
+  // everything else goes to text classification.
+  const visionQueue: PendingIntakeFile[] = [];
+  const textQueue: PendingIntakeFile[] = [];
+  for (const file of toClassify) {
+    const needsVision =
+      Boolean(params.visionInvoker) &&
+      file.mediaKind === 'image' &&
+      !file.meta &&
+      isMeaninglessFilename(file.filename);
+    if (needsVision) {
+      visionQueue.push(file);
+    } else {
+      textQueue.push(file);
+    }
+  }
+
+  // Pass 1: Vision classification for opaque metadata-less images (allowFlashFallback: false enforced by caller)
+  if (visionQueue.length > 0 && params.visionInvoker) {
+    const visionBatchSize = Math.min(MAX_VISION_BATCH_SIZE, batchSize);
+    const totalVisionBatches = Math.ceil(visionQueue.length / visionBatchSize);
+    for (let vb = 0; vb < totalVisionBatches; vb++) {
+      const chunk = visionQueue.slice(vb * visionBatchSize, (vb + 1) * visionBatchSize);
+      let decisionsMap: Map<string, RawIntakeLlmDecision>;
+      try {
+        decisionsMap = await classifyVisionChunk(chunk, `media-intake-vision-b${vb + 1}`);
+      } catch (err) {
+        if (isFlashApprovalErr(err) || isLlmOfflineOrUnreachableErr(err)) {
+          deferredLlmOffline = true;
+          offlineWarning = isFlashApprovalErr(err)
+            ? 'Hydrogen ve Colab şu an meşgul/ulaşılamıyor; izinsiz Flash kullanılmadı. Bekleyen dosyalar güvenle yeni_kategoriler/ içinde bırakıldı.'
+            : 'Hydrogen ve Colab Vision şu an erişilemiyor. Bekleyen dosyalar güvenle yeni_kategoriler/ içinde bırakıldı; hazır olduğunuzda tek tıkla tasnif edebilirsiniz.';
+          for (const rem of [...visionQueue.slice(vb * visionBatchSize), ...textQueue]) {
+            details.push({
+              originalPath: rem.filePath,
+              filename: rem.filename,
+              sha256: rem.sha256,
+              source: rem.source,
+              action: 'deferred_llm_offline',
+              reason: offlineWarning,
+            });
+          }
+          break;
+        }
+        // Vision not supported or non-network parse failure: move chunk to _manuel_inceleme/ safely
+        decisionsMap = new Map();
+      }
+
+      for (const file of chunk) {
+        await applyDecisionForFile(file, decisionsMap.get(file.id), true);
+      }
+    }
+  }
+
+  // Pass 2: Standard metadata / filename LLM classification
+  if (!deferredLlmOffline && textQueue.length > 0) {
+    if (!params.llmInvoker) {
       deferredLlmOffline = true;
-      offlineWarning = `Tasnif sırasında LLM yanıtı alınamadı (${err instanceof Error ? err.message : String(err)}). Dosyalar güvenle beklemede bırakıldı.`;
-      for (const rem of toClassify.slice(b * batchSize)) {
+      offlineWarning =
+        'Hydrogen ve Colab şu an yapılandırılmamış veya çevrimdışı (izinsiz Flash kullanılmadı). Dosyalar güvenle yeni_kategoriler/ içinde bırakıldı.';
+      for (const rem of textQueue) {
         details.push({
           originalPath: rem.filePath,
           filename: rem.filename,
@@ -1261,185 +1663,50 @@ export async function classifyAndOrganizeIntake(
           reason: offlineWarning,
         });
       }
-      break;
-    }
-
-    for (const file of chunk) {
-      const dec = decisionsMap.get(file.id);
-      if (!dec) {
-        manualReviewNeeded += 1;
-        details.push({
-          originalPath: file.filePath,
-          filename: file.filename,
-          sha256: file.sha256,
-          source: file.source,
-          action: 'manual_review',
-          confidence: 0,
-          reason: 'LLM bu dosya için sınıflandırma kararı döndürmedi; manuel incelemeye bırakıldı.',
-        });
-        continue;
-      }
-
-      const rawConfidence = Number(dec.confidence);
-      const confidence = Number.isFinite(rawConfidence)
-        ? Math.max(0, Math.min(1, rawConfidence))
-        : 0;
-      const llmNeedsManual =
-        dec.needsManualReview === true || dec.needs_manual_review === true;
-      const opaqueWithoutMeta = !file.meta && isMeaninglessFilename(file.filename);
-
-      if (llmNeedsManual || confidence < minConfidence || (opaqueWithoutMeta && confidence < 0.85)) {
-        manualReviewNeeded += 1;
-        details.push({
-          originalPath: file.filePath,
-          filename: file.filename,
-          sha256: file.sha256,
-          source: file.source,
-          action: 'manual_review',
-          confidence,
-          reason:
-            dec.reason ||
-            (opaqueWithoutMeta
-              ? 'Metadata yok ve dosya adı anlamsız; kütüphane kirliliğini önlemek için manuel incelemeye bırakıldı.'
-              : `Güven skoru (${confidence.toFixed(2)}) eşik değerin (${minConfidence.toFixed(2)}) altında; manuel incelemeye bırakıldı.`),
-        });
-        continue;
-      }
-
-      const targetCategory = resolveCategoryMatch(dec.category, scan.existingCategories);
-      const targetCategoryDir = resolveSafePathWithin(resolvedRoot, targetCategory);
-      if (!targetCategoryDir) {
-        manualReviewNeeded += 1;
-        details.push({
-          originalPath: file.filePath,
-          filename: file.filename,
-          sha256: file.sha256,
-          source: file.source,
-          action: 'manual_review',
-          confidence,
-          reason: 'Geçersiz hedef kategori yolu engellendi; dosya güvenle yerinde bırakıldı.',
-        });
-        continue;
-      }
-
-      const rawSlug =
-        dec.slugName ||
-        dec.slug_name ||
-        dec.cleanName ||
-        dec.clean_name ||
-        path.basename(file.filename, file.ext);
-      const cleanSlug =
-        sanitizeAsciiSlug(rawSlug, MAX_SLUG_LENGTH) ||
-        sanitizeAsciiSlug(path.basename(file.filename, file.ext), MAX_SLUG_LENGTH) ||
-        'medya_dosyasi';
-
-      const sha6 = file.sha256.slice(0, 6);
-      const extLower = file.ext.toLowerCase();
-      let targetFilename = `${cleanSlug}_${sha6}${extLower}`;
-      let targetPath = path.join(targetCategoryDir, targetFilename);
-
-      // Collision guard
-      if (fs.existsSync(targetPath)) {
+    } else {
+      const totalBatches = Math.ceil(textQueue.length / batchSize);
+      for (let b = 0; b < totalBatches; b++) {
+        const chunk = textQueue.slice(b * batchSize, (b + 1) * batchSize);
+        let decisionsMap: Map<string, RawIntakeLlmDecision>;
         try {
-          const existingDestSha = (await computeFileSha256(targetPath)).toLowerCase();
-          if (existingDestSha === file.sha256) {
-            await retryWinFileOp(() => fsp.unlink(file.filePath));
-            if (file.metaFilePath) {
-              await removeMetaEntryFromFile(file.metaFilePath, {
-                sha256: file.sha256,
-                filename: file.filename,
+          decisionsMap = await classifyChunk(chunk, `media-intake-b${b + 1}`);
+        } catch (err) {
+          if (isFlashApprovalErr(err) || isLlmOfflineOrUnreachableErr(err)) {
+            deferredLlmOffline = true;
+            offlineWarning = isFlashApprovalErr(err)
+              ? 'Hydrogen ve Colab şu an meşgul/ulaşılamıyor; izinsiz Flash kullanılmadı. Bekleyen dosyalar güvenle yeni_kategoriler/ içinde bırakıldı.'
+              : 'Hydrogen ve Colab şu an erişilemiyor. Bekleyen dosyalar güvenle yeni_kategoriler/ içinde bırakıldı; hazır olduğunuzda tek tıkla tasnif edebilirsiniz.';
+            for (const rem of textQueue.slice(b * batchSize)) {
+              details.push({
+                originalPath: rem.filePath,
+                filename: rem.filename,
+                sha256: rem.sha256,
+                source: rem.source,
+                action: 'deferred_llm_offline',
+                reason: offlineWarning,
               });
             }
-            await cleanupEmptySubdirIfUnderIntake(path.dirname(file.filePath), resolvedRoot);
-            deduplicated += 1;
-            details.push({
-              originalPath: file.filePath,
-              filename: file.filename,
-              sha256: file.sha256,
-              source: file.source,
-              action: 'deduplicated',
-              category: targetCategory,
-              targetPath,
-              targetFilename,
-              reason: 'Hedef konumda birebir aynı SHA-256 dosyası zaten mevcut.',
-            });
-            continue;
+            break;
           }
-        } catch {
-          // fall through to numbered suffix
+          // Unexpected non-network error: keep remaining files safely without crashing
+          deferredLlmOffline = true;
+          offlineWarning = `Tasnif sırasında LLM yanıtı alınamadı (${err instanceof Error ? err.message : String(err)}). Dosyalar güvenle beklemede bırakıldı.`;
+          for (const rem of textQueue.slice(b * batchSize)) {
+            details.push({
+              originalPath: rem.filePath,
+              filename: rem.filename,
+              sha256: rem.sha256,
+              source: rem.source,
+              action: 'deferred_llm_offline',
+              reason: offlineWarning,
+            });
+          }
+          break;
         }
 
-        let suffix = 2;
-        while (fs.existsSync(targetPath) && suffix < 1000) {
-          targetFilename = `${cleanSlug}_${sha6}_${suffix}${extLower}`;
-          targetPath = path.join(targetCategoryDir, targetFilename);
-          suffix += 1;
+        for (const file of chunk) {
+          await applyDecisionForFile(file, decisionsMap.get(file.id), false);
         }
-      }
-
-      try {
-        await safeMoveFile(file.filePath, targetPath);
-        if (file.metaFilePath) {
-          await removeMetaEntryFromFile(file.metaFilePath, {
-            sha256: file.sha256,
-            filename: file.filename,
-          });
-        }
-        await cleanupEmptySubdirIfUnderIntake(path.dirname(file.filePath), resolvedRoot);
-
-        const tagsTr = Array.isArray(dec.tagsTr)
-          ? dec.tagsTr.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
-          : Array.isArray(dec.tags)
-            ? dec.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
-            : [];
-        const tagsEn = Array.isArray(dec.tagsEn)
-          ? dec.tagsEn.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
-          : tagsTr;
-
-        moved += 1;
-        newlyIndexedItems.push({
-          sha256: file.sha256,
-          mediaKind: file.mediaKind,
-          destPath: targetPath,
-          originalPath: file.filePath,
-          sizeBytes: file.sizeBytes,
-          cleanName: cleanSlug,
-          titleTr: String(dec.titleTr || dec.title_tr || '').trim() || humanizeSlugTr(cleanSlug),
-          category: targetCategory,
-          era: String(dec.era || '').trim(),
-          originGuess: file.source === 'ai_archive' ? 'ai' : 'real',
-          tagsTr,
-          tagsEn,
-          descriptionTr:
-            String(dec.descriptionTr || dec.description_tr || '').trim() ||
-            file.meta?.imagePrompt?.slice(0, 220) ||
-            file.meta?.narration?.slice(0, 220) ||
-            '',
-        });
-
-        details.push({
-          originalPath: file.filePath,
-          filename: file.filename,
-          sha256: file.sha256,
-          source: file.source,
-          action: 'moved',
-          category: targetCategory,
-          targetPath,
-          targetFilename,
-          tags: tagsTr,
-          confidence,
-          reason: dec.reason || `${targetCategory} kategorisine tasnif edildi.`,
-        });
-      } catch (moveErr) {
-        details.push({
-          originalPath: file.filePath,
-          filename: file.filename,
-          sha256: file.sha256,
-          source: file.source,
-          action: 'error',
-          category: targetCategory,
-          reason: moveErr instanceof Error ? moveErr.message : 'Dosya taşınamadı.',
-        });
       }
     }
   }
@@ -1456,7 +1723,7 @@ export async function classifyAndOrganizeIntake(
     }
   }
 
-  // Rescan remaining pending count accurately
+  // Rescan remaining pending count accurately (_manuel_inceleme/ is excluded -> pendingCount === 0!)
   const postScan = await scanPendingIntake(resolvedRoot, {
     extraIntakeDirs: params.extraIntakeDirs,
   });
@@ -1469,7 +1736,7 @@ export async function classifyAndOrganizeIntake(
 
   let warningMessage = offlineWarning || undefined;
   if (!warningMessage && manualReviewNeeded > 0) {
-    warningMessage = `${manualReviewNeeded} adet dosya belirsiz/düşük güven skorlu olduğu için kütüphane kirliliğini önlemek adına yeni_kategoriler/ içinde bırakıldı.`;
+    warningMessage = `${moved} dosya otomatik tasnif edildi · ${manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`;
   }
 
   return {

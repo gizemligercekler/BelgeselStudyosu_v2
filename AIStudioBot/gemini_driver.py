@@ -104,7 +104,7 @@ class GeminiDriver:
 
     def baglan(self) -> None:
         if self.pw is not None:
-            self.kapat()
+            self.kapat(sekmeyi_kapat=False)
         self.pw = sync_playwright().start()
         try:
             try:
@@ -148,7 +148,7 @@ class GeminiDriver:
                 )
             self._durum("[AIStudioBot] [Gemini Web] ✅ gemini.google.com oturumu hazır.")
         except Exception:
-            self.kapat()
+            self.kapat(sekmeyi_kapat=False)
             raise
 
     @staticmethod
@@ -164,7 +164,35 @@ class GeminiDriver:
             self.page.reload(wait_until="domcontentloaded", timeout=20000)
         time.sleep(1.5)
 
-    def kapat(self) -> None:
+    def _sekmeyi_temiz_kapat(self) -> None:
+        """
+        Gemini Web calisma sekmesini gorev bitiminde temizce kapatir (arkada zombi sekme birikmez).
+        Eger Chrome penceresindeki tek sekme buysa once temiz bir `about:blank` sekmesi acar,
+        ardindan calisma sekmesini `page.close()` ile kapatir.
+        """
+        page = self.page
+        if page is None:
+            return
+        try:
+            ctx = getattr(page, "context", None)
+            if ctx is None and self.browser is not None:
+                contexts = getattr(self.browser, "contexts", None) or []
+                ctx = contexts[0] if contexts else None
+            if ctx is not None:
+                mevcut_sayfalar = list(getattr(ctx, "pages", []) or [])
+                if len(mevcut_sayfalar) <= 1:
+                    try:
+                        bos = ctx.new_page()
+                        bos.goto("about:blank")
+                    except Exception:
+                        pass
+            page.close()
+        except Exception:
+            pass
+
+    def kapat(self, sekmeyi_kapat: bool = True) -> None:
+        if sekmeyi_kapat and self.page is not None:
+            self._sekmeyi_temiz_kapat()
         pw = self.pw
         self.pw = None
         self.browser = None
