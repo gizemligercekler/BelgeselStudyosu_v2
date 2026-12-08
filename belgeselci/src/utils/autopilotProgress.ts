@@ -236,3 +236,98 @@ export function cleanAutopilotStatusLine(raw: string | null | undefined): string
     .trim();
   return cleaned || input;
 }
+
+export interface AiStudioBotStepOutcomeInput {
+  finalStatus: 'done' | 'error' | 'stopped';
+  finalError?: string | null;
+  initialMissingCount: number;
+  remainingMissingCount: number;
+  producedCount: number;
+  fallbackUsed?: boolean;
+  jobReadyCount?: number | null;
+  jobTotalCount?: number | null;
+  jobMissingCount?: number | null;
+}
+
+export interface AiStudioBotStepOutcome {
+  stepStatus: 'done' | 'partial';
+  isPartialOrError: boolean;
+  detail: string;
+  produced: number;
+  total: number;
+  missing: number;
+}
+
+/**
+ * Computes an honest Autopilot Step 2 (generate_missing_ai_images) outcome after
+ * AIStudioBot exits and disk files are synchronized back into timeline state.
+ * Never marks the step as green 'done' when missing AI images remain (> 0).
+ */
+export function evaluateAiStudioBotStepOutcome(
+  input: AiStudioBotStepOutcomeInput
+): AiStudioBotStepOutcome {
+  const safeInitial = Math.max(0, Math.round(Number(input.initialMissingCount) || 0));
+  const safeRemaining = Math.max(0, Math.round(Number(input.remainingMissingCount) || 0));
+  const safeProduced = Math.max(0, Math.round(Number(input.producedCount) || 0));
+  const jobMissing =
+    typeof input.jobMissingCount === 'number' && Number.isFinite(input.jobMissingCount)
+      ? Math.max(0, Math.round(input.jobMissingCount))
+      : null;
+  const jobTotal =
+    typeof input.jobTotalCount === 'number' && Number.isFinite(input.jobTotalCount)
+      ? Math.max(0, Math.round(input.jobTotalCount))
+      : null;
+
+  const missing = safeRemaining > 0 ? safeRemaining : jobMissing ?? 0;
+  const total =
+    jobTotal !== null && jobTotal >= Math.max(safeInitial, missing)
+      ? jobTotal
+      : Math.max(1, safeInitial, safeProduced + missing);
+  const produced = Math.max(0, Math.min(total, total - missing));
+
+  if (input.finalStatus === 'stopped') {
+    const missingSuffix = missing > 0 ? ` · ${missing} görsel eksik` : '';
+    return {
+      stepStatus: 'partial',
+      isPartialOrError: true,
+      detail: `Kullanıcı durdurdu — ${produced}/${total} üretildi${missingSuffix} (korundu ve kaydedildi).`,
+      produced,
+      total,
+      missing,
+    };
+  }
+
+  if (missing > 0) {
+    const errSuffix =
+      input.finalStatus === 'error' && input.finalError ? ` — ${input.finalError}` : '';
+    return {
+      stepStatus: 'partial',
+      isPartialOrError: true,
+      detail: `${produced}/${total} üretildi · ${missing} görsel eksik (tekrar dene veya Gemini Web kontrol et)${errSuffix}`,
+      produced,
+      total,
+      missing,
+    };
+  }
+
+  if (input.finalStatus === 'error') {
+    return {
+      stepStatus: 'partial',
+      isPartialOrError: true,
+      detail: input.finalError || `AIStudioBot hata ile durdu (${produced}/${total} görsel korundu).`,
+      produced,
+      total,
+      missing,
+    };
+  }
+
+  const fallbackSuffix = input.fallbackUsed ? ' · Gemini Web yedeği kullanıldı' : '';
+  return {
+    stepStatus: 'done',
+    isPartialOrError: false,
+    detail: `AIStudioBot tamamlandı (${produced}/${total} görsel${fallbackSuffix}) ve zaman çizelgesine bağlandı.`,
+    produced,
+    total,
+    missing: 0,
+  };
+}

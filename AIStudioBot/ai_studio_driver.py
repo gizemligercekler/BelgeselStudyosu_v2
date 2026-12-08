@@ -6,28 +6,13 @@ from typing import Optional, Set, Tuple
 
 from playwright.sync_api import Browser, Page, Playwright, sync_playwright
 
+from fallback_policy import RATE_LIMIT_PATTERNS, kota_hatasi_tespit_et
+
 
 class AIStudioDriver:
     TAM_EKRAN_EKI = "full-frame edge-to-edge photograph"
 
-    KOTA_IFADELERI = [
-        "quota",
-        "rate limit",
-        "resource exhausted",
-        "resource_exhausted",
-        "too many requests",
-        "429",
-        "daily limit",
-        "usage limit",
-        "limit reached",
-        "reached your limit",
-        "reached the limit",
-        "exceeded your current quota",
-        "generation limit",
-        "try again tomorrow",
-        "try again later",
-        "out of credits",
-    ]
+    KOTA_IFADELERI = list(RATE_LIMIT_PATTERNS)
 
     def __init__(self, debug_url: str = "http://127.0.0.1:9222"):
         self.debug_url = debug_url
@@ -322,8 +307,8 @@ class AIStudioDriver:
 
     def kota_hatasi_kontrol(self) -> Optional[str]:
         """
-        Sayfadaki uyari kutularinda (toast/snackbar/alert) veya model cevabinda
-        kota/limit hatasi olup olmadigini kontrol eder.
+        Sayfadaki uyari kutularinda (toast/snackbar/alert/dialog/error) veya model cevabinda
+        kota/limit hatasi olup olmadigini kontrol eder (TR/EN, buyuk/kucuk harf duyarsiz).
         """
         assert self.page is not None
         try:
@@ -331,17 +316,32 @@ class AIStudioDriver:
                 """() => {
                     const seciciler = [
                         '[role="alert"]',
+                        '[role="status"]',
                         'mat-snack-bar-container',
                         '.mat-mdc-snack-bar-container',
                         '.cdk-overlay-container',
+                        '.mat-mdc-dialog-container',
+                        'mat-dialog-container',
                         '[class*="error" i]',
-                        '[data-turn-role="Model"]'
+                        '[class*="toast" i]',
+                        '[class*="banner" i]',
+                        '[class*="warning" i]',
+                        '[class*="limit" i]',
+                        '[data-turn-role="Model"]',
+                        '.model-prompt-container'
                     ];
                     const sonuc = [];
+                    const gorulen = new Set();
                     for (const s of seciciler) {
                         document.querySelectorAll(s).forEach(el => {
+                            if (el.closest('textarea, [contenteditable="true"], [data-turn-role="User"]')) {
+                                return;
+                            }
                             const t = (el.innerText || '').trim();
-                            if (t && t.length < 600) sonuc.push(t);
+                            if (t && t.length < 1200 && !gorulen.has(t)) {
+                                gorulen.add(t);
+                                sonuc.push(t);
+                            }
                         });
                     }
                     return sonuc;
@@ -350,13 +350,17 @@ class AIStudioDriver:
         except Exception:
             return None
 
-        for metin in metinler:
-            kucuk = metin.lower()
-            for ifade in self.KOTA_IFADELERI:
-                if ifade in kucuk:
-                    temiz_ozet = " ".join(metin.split())[:180]
-                    return temiz_ozet
-        return None
+        return kota_hatasi_tespit_et(metinler, ekstra_ifadeler=self.KOTA_IFADELERI)
+
+    def _run_butonu_kilitli_mi(self) -> bool:
+        assert self.page is not None
+        try:
+            run_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Run\b", re.I))
+            if run_btn.count() > 0 and run_btn.last.is_visible():
+                return not run_btn.last.is_enabled()
+        except Exception:
+            pass
+        return False
 
     def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 120) -> Tuple[str, str]:
         """
@@ -374,10 +378,15 @@ class AIStudioDriver:
         kutu.fill(hazir_prompt, timeout=10000)
         time.sleep(0.3)
 
+        run_butonu_kilitli = False
         run_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Run\b", re.I))
         if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
             run_btn.last.click(timeout=8000)
         else:
+            run_butonu_kilitli = run_btn.count() > 0 and run_btn.last.is_visible() and not run_btn.last.is_enabled()
+            kota_erken = self.kota_hatasi_kontrol()
+            if kota_erken:
+                return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_erken}"
             self.page.keyboard.press("Control+Enter")
 
         baslangic = time.monotonic()
@@ -425,6 +434,13 @@ class AIStudioDriver:
             if yeni_gorsel:
                 time.sleep(0.8)
                 return "BASARILI", f"Gorsel olustu ({yeni_gorsel['width']}x{yeni_gorsel['height']})"
+
+            if run_butonu_kilitli and not uretim_basladi_goruldu and gecen >= 20.0:
+                if self._run_butonu_kilitli_mi():
+                    kota_mesaji = self.kota_hatasi_kontrol()
+                    if kota_mesaji:
+                        return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
+                    return "HATA", "AI Studio Run butonu kilitli ve gorsel uretimi baslamadi (sessiz limit olabilir)."
 
             if uretim_basladi_goruldu:
                 bitti_sayaci += 1

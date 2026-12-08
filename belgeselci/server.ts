@@ -23016,6 +23016,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     activeSceneLine: string;
     generatedImagesCount: number;
     generatedVideosCount: number;
+    readyCount: number | null;
+    totalCount: number | null;
+    missingCount: number | null;
+    fallbackUsed: boolean;
     logs: string[];
     error: string | null;
     exitCode: number | null;
@@ -23049,6 +23053,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     activeSceneLine: '',
     generatedImagesCount: 0,
     generatedVideosCount: 0,
+    readyCount: null,
+    totalCount: null,
+    missingCount: null,
+    fallbackUsed: false,
     logs: [],
     error: null,
     exitCode: null,
@@ -23256,6 +23264,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         activeSceneLine: '',
         generatedImagesCount: 0,
         generatedVideosCount: 0,
+        readyCount: null,
+        totalCount: null,
+        missingCount: null,
+        fallbackUsed: false,
         logs: [
           `[Otopilot] Görev başlatıldı: task=${task}, görsel=${imagePlatform}, video=${videoModel}, oto-kapat=${autoCloseChrome ? 'açık' : 'kapalı'}`,
         ],
@@ -23282,6 +23294,23 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         if (/Sahne\s*#?\d+|\[Sahne\s+\d+|===\s*Sahne/i.test(cleaned)) {
           job.activeSceneLine = cleaned.trim().slice(0, 140);
           job.currentStage = job.activeSceneLine;
+        }
+        if (/Nano Banana 2\.1 limiti tespit edildi|\[Gemini Web\]/i.test(cleaned)) {
+          job.fallbackUsed = true;
+          job.activeSceneLine = cleaned.trim().slice(0, 140);
+          job.currentStage = job.activeSceneLine;
+        }
+        const summaryMatch = cleaned.match(
+          /\[AIStudioBot\]\s*Özet:\s*(\d+)\s*\/\s*(\d+)\s*haz[ıi]r\s*·\s*(\d+)\s*eksik/i
+        );
+        if (summaryMatch) {
+          const rCount = Number(summaryMatch[1]);
+          const tCount = Number(summaryMatch[2]);
+          const mCount = Number(summaryMatch[3]);
+          if (Number.isFinite(rCount)) job.readyCount = rCount;
+          if (Number.isFinite(tCount)) job.totalCount = tCount;
+          if (Number.isFinite(mCount)) job.missingCount = mCount;
+          if (/Gemini Web/i.test(cleaned)) job.fallbackUsed = true;
         }
         if (
           /gorsel.*(?:kaydedildi|indirildi)|resim.*(?:kaydedildi|indirildi)|media\/images\/[^\s]+\.(?:png|jpe?g|webp)/i.test(
@@ -23501,8 +23530,21 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
                   job.currentStage = 'Kullanıcı tarafından durduruldu';
                 } else if (job.exitCode === 0) {
                   job.status = 'done';
-                  job.currentStage = 'AIStudioBot otopilot tamamlandı!';
-                  appendLogLine('[Otopilot] İş başarıyla tamamlandı.');
+                  if (typeof job.missingCount === 'number' && job.missingCount > 0) {
+                    const readyLabel =
+                      typeof job.readyCount === 'number' ? job.readyCount : job.generatedImagesCount;
+                    const totalLabel =
+                      typeof job.totalCount === 'number'
+                        ? job.totalCount
+                        : readyLabel + job.missingCount;
+                    job.currentStage = `${readyLabel}/${totalLabel} üretildi · ${job.missingCount} görsel eksik (tekrar dene veya Gemini Web kontrol et)`;
+                    appendLogLine(`[Otopilot] ${job.currentStage}`);
+                  } else {
+                    job.currentStage = job.fallbackUsed
+                      ? 'AIStudioBot tamamlandı (Gemini Web yedeği kullanıldı)!'
+                      : 'AIStudioBot otopilot tamamlandı!';
+                    appendLogLine('[Otopilot] İş başarıyla tamamlandı.');
+                  }
                 } else {
                   const lastErr =
                     [...job.logs].reverse().find((l) => /HATA|Error|Traceback|KOTA/i.test(l)) ||

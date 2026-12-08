@@ -14,10 +14,12 @@ from rich.prompt import Prompt
 
 import config
 from ai_studio_driver import AIStudioDriver
+from fallback_policy import FallbackKararMotoru
 from flow_driver import GoogleFlowDriver
 from gemini_driver import GeminiDriver
 from parser import Sahne, prompt_dosyasini_oku
 from timeline_adapter import (
+    MIN_GECERLI_MEDYA_BAYT,
     projeleri_listele,
     sahne_medyasi_hazir_mi,
     timeline_sahne_guncelle,
@@ -180,8 +182,15 @@ def sahne_zaten_var_mi(klasor: Path, sahne: Sahne, hane: int) -> Optional[Path]:
     if not klasor.exists():
         return None
     for dosya in klasor.iterdir():
-        if dosya.is_file() and (dosya.name.startswith(f"{onek}_") or dosya.stem == onek):
-            return dosya
+        try:
+            if (
+                dosya.is_file()
+                and dosya.stat().st_size > MIN_GECERLI_MEDYA_BAYT
+                and (dosya.name.startswith(f"{onek}_") or dosya.stem == onek)
+            ):
+                return dosya
+        except OSError:
+            continue
     return None
 
 
@@ -345,9 +354,11 @@ def _klasik_prompts_akisi() -> None:
         default="1",
     ).strip()
 
-    driver, platform_adi, normal_coz, detay_coz = _resim_surucusu_olustur(
-        "gemini" if platform_secim == "2" else "aistudio"
-    )
+    baslangic_platform = "gemini" if platform_secim == "2" else "aistudio"
+    driver, platform_adi, normal_coz, detay_coz = _resim_surucusu_olustur(baslangic_platform)
+    fallback_motoru = FallbackKararMotoru(baslangic_platformu=baslangic_platform)
+    gemini_hedef_sayisi = 0
+    gemini_uretim_sayaci = 0
     console.print(f"🎯 Secilen platform: [bold]{platform_adi}[/bold] (Normal: {normal_coz} | Yazi/Detay: {detay_coz})\n")
 
     # 2. BASLANGIC SAHNESI
@@ -383,12 +394,16 @@ def _klasik_prompts_akisi() -> None:
     ardisik_hata = 0
 
     try:
-        for sahne in sahneler:
+        sahne_idx = 0
+        while sahne_idx < len(sahneler):
+            sahne = sahneler[sahne_idx]
             if baslangic_no is not None and sahne.no < baslangic_no:
+                sahne_idx += 1
                 continue
 
             var_olan = sahne_zaten_var_mi(cikti_klasoru, sahne, hane)
             if var_olan and (baslangic_no is None or otomatik_mod):
+                sahne_idx += 1
                 continue
 
             aktif_prompt = sahne.prompt
@@ -407,6 +422,7 @@ def _klasik_prompts_akisi() -> None:
                 )
                 durum, mesaj = "HATA", "Bilinmeyen hata"
                 kayit_basarili = False
+                ayni_gorsel_hatalari = 0
                 for deneme in (1, 2):
                     try:
                         driver.sayfayi_yenile_ve_hazirla(
@@ -430,7 +446,13 @@ def _klasik_prompts_akisi() -> None:
                             kayit_yolu, yontem = driver.son_gorseli_kaydet(hedef_taban)
                             indirilen_sayisi += 1
                             ardisik_hata = 0
+                            fallback_motoru.basarili_kaydet()
                             kayit_basarili = True
+                            if fallback_motoru.fallback_kullanildi:
+                                gemini_uretim_sayaci += 1
+                                _canli_log(
+                                    f"[AIStudioBot] [Gemini Web] Görsel üretildi ({gemini_uretim_sayaci}/{gemini_hedef_sayisi}): {kayit_yolu.name}"
+                                )
                             _canli_log(
                                 f"💾 Kaydedildi ({indirilen_sayisi}): {kayit_yolu.name} ({cozunurluk} | {yontem})"
                             )
@@ -438,6 +460,7 @@ def _klasik_prompts_akisi() -> None:
                         except Exception as e:
                             durum, mesaj = "HATA", f"Indirme hatasi: {e}"
 
+                    ayni_gorsel_hatalari += 1
                     if deneme == 1:
                         _canli_log(
                             f"⚠️ Sahne {sahne.no} takıldı/başarısız ({mesaj}) — sayfa yenilenip 1 kez tekrar deneniyor..."
@@ -447,6 +470,39 @@ def _klasik_prompts_akisi() -> None:
                         except Exception:
                             pass
                         time.sleep(2.0)
+
+                if not kayit_basarili:
+                    gecis_nedeni = fallback_motoru.hata_degerlendir(
+                        durum,
+                        ayni_gorsel_hata_sayisi=ayni_gorsel_hatalari,
+                    )
+                    if gecis_nedeni is not None:
+                        kalan_gorsel = sum(
+                            1
+                            for s in sahneler[sahne_idx:]
+                            if (baslangic_no is None or s.no >= baslangic_no)
+                            and sahne_zaten_var_mi(cikti_klasoru, s, hane) is None
+                        )
+                        kalan_gorsel = max(1, kalan_gorsel)
+                        _canli_log(
+                            f"[AIStudioBot] Nano Banana 2.1 limiti tespit edildi → gemini.google.com yedeğine geçiliyor (kalan: {kalan_gorsel} görsel)..."
+                        )
+                        driver.kapat()
+                        yeni_driver, yeni_platform_adi, yeni_normal, yeni_detay = _resim_surucusu_olustur("gemini")
+                        try:
+                            yeni_driver.baglan()
+                            driver = yeni_driver
+                            platform_adi = yeni_platform_adi
+                            normal_coz = yeni_normal
+                            detay_coz = yeni_detay
+                            fallback_motoru.gemini_yedegine_gec(neden=gecis_nedeni)
+                            gemini_hedef_sayisi = kalan_gorsel
+                            gemini_uretim_sayaci = 0
+                            ardisik_hata = 0
+                            continue
+                        except Exception as fb_err:
+                            yeni_driver.kapat()
+                            _canli_log(f"[AIStudioBot] [Gemini Web] Yedek geçiş başarısız: {fb_err}")
 
                 if durum == "KOTA_DOLDU":
                     bip_cal(uyari=True)
@@ -484,6 +540,7 @@ def _klasik_prompts_akisi() -> None:
 
                 _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
                 time.sleep(OTOMATIK_BEKLEME_SN)
+                sahne_idx += 1
                 continue
 
             # ==================== MANUEL MOD AKISI ====================
@@ -529,6 +586,7 @@ def _klasik_prompts_akisi() -> None:
             if cozunurluk is None:
                 console.print(f"[dim]Sahne {sahne.no} atlandi.[/dim]")
                 atlananlar.append(sahne.no)
+                sahne_idx += 1
                 continue
 
             if otomatik_mod:
@@ -557,6 +615,7 @@ def _klasik_prompts_akisi() -> None:
                     ardisik_hata += 1
                     atlananlar.append(sahne.no)
                     console.print(f"[bold red]⚠️ Sahne {sahne.no} uretilemedi:[/bold red] {mesaj}")
+                sahne_idx += 1
                 continue
 
             # Manuel uretim ve onay dongusu
@@ -624,6 +683,8 @@ def _klasik_prompts_akisi() -> None:
                     return
                 else:
                     console.print("[red]Gecersiz secim.[/red]")
+
+            sahne_idx += 1
 
         else:
             bip_cal()
@@ -738,7 +799,7 @@ def _timeline_v2_akisi(
     video_model: str = "omni",
     mode: str = "manual",
     etkilesimli: bool = False,
-) -> None:
+) -> Dict[str, Any]:
     timeline_yolu = Path(timeline_yolu).resolve()
     project_dir = timeline_yolu.parent
 
@@ -753,7 +814,16 @@ def _timeline_v2_akisi(
         console.print(
             f"[yellow]Secilen gorev ({gorev}) icin islenecek YZ sahnesi bulunamadi: {timeline_yolu}[/yellow]"
         )
-        return
+        return {
+            "total": 0,
+            "ready": 0,
+            "missing": 0,
+            "generated_images": 0,
+            "generated_videos": 0,
+            "fallback_used": False,
+            "fallback_reason": None,
+            "skipped": [],
+        }
 
     # Klasorde zaten mevcut (>10 KB) ama timeline.json'da pending kalan dosyalari otomatik ready yap ve atla
     oto_baglananlar = mevcut_dosyalari_timeline_ile_senkronla(timeline_yolu, project_dir, sahneler)
@@ -782,7 +852,17 @@ def _timeline_v2_akisi(
 
     if not bekleyen_sahneler:
         console.print("[bold green]🎉 Secilen gorevdeki tum YZ sahneleri zaten hazir![/bold green]")
-        return
+        _canli_log(f"[AIStudioBot] Özet: {len(sahneler)}/{len(sahneler)} hazır · 0 eksik")
+        return {
+            "total": len(sahneler),
+            "ready": len(sahneler),
+            "missing": 0,
+            "generated_images": 0,
+            "generated_videos": 0,
+            "fallback_used": False,
+            "fallback_reason": None,
+            "skipped": [],
+        }
 
     img_driver = None
     video_driver: Optional[GoogleFlowDriver] = None
@@ -790,6 +870,9 @@ def _timeline_v2_akisi(
     normal_coz = "1K"
     detay_coz = "2K"
     video_model_adi = "Omni Flash 1.2" if video_model == "omni" else "Veo 3.1 Lite"
+    fallback_motoru = FallbackKararMotoru(baslangic_platformu=image_platform)
+    gemini_hedef_sayisi = 0
+    gemini_uretim_sayaci = 0
 
     bekleyen_resimler = [s for s in bekleyen_sahneler if s["mediaType"] == "ai_image" or s.get("isMotionBackdrop")]
     bekleyen_videolar = [s for s in bekleyen_sahneler if s["mediaType"] == "ai_video"]
@@ -798,6 +881,8 @@ def _timeline_v2_akisi(
 
     if gerekli_resim:
         img_driver, img_platform_adi, normal_coz, detay_coz = _resim_surucusu_olustur(image_platform)
+        if fallback_motoru.aktif_platform == "gemini":
+            gemini_hedef_sayisi = len(bekleyen_resimler)
         console.print(f"🖼️ Resim platformu: [bold]{img_platform_adi}[/bold] (Normal: {normal_coz} | Detay: {detay_coz})")
     if gerekli_video:
         video_driver = GoogleFlowDriver(
@@ -818,7 +903,7 @@ def _timeline_v2_akisi(
     # Onemli: Playwright Sync API ayni surecte iki eszamanli sync_playwright().start() oturumuna
     # izin vermez ("Sync API inside the asyncio loop"). Bu yuzden --task all modunda fazlar
     # KESINLIKLE ardisik calisir:
-    #   Faz 1 (Resimler): img_driver.baglan() -> tum resimler -> img_driver.kapat() (Chrome acik kalir)
+    #   Faz 1 (Resimler): img_driver.baglan() -> tum resimler (kota/limit olursa temizce kapatilip GeminiDriver'a gecilir) -> img_driver.kapat()
     #   Faz 2 (Videolar): video_driver.baglan() -> tum videolar -> video_driver.kapat()
     fazlar: List[tuple[str, List[Dict[str, Any]]]] = []
     if gerekli_resim:
@@ -832,18 +917,63 @@ def _timeline_v2_akisi(
     baglanti_hatasi = False
     tum_fazlar_tamam = True
 
-    def _medya_uret_ve_kaydet(sahne: Dict[str, Any], prompt_metni: str, secili_coz: str) -> str:
+    def _gemini_yedegine_gec(kalan_gorsel_sayisi: int, neden: str) -> bool:
+        """
+        AIStudioDriver oturumunu (Chrome'u kapatmadan!) temizce kapatip ayni Chrome CDP
+        uzerinden gemini.google.com yedege gecer.
+        """
+        nonlocal img_driver, img_platform_adi, normal_coz, detay_coz
+        nonlocal gemini_hedef_sayisi, gemini_uretim_sayaci
+
+        kalan_temiz = max(1, int(kalan_gorsel_sayisi))
+        _canli_log(
+            f"[AIStudioBot] Nano Banana 2.1 limiti tespit edildi → gemini.google.com yedeğine geçiliyor (kalan: {kalan_temiz} görsel)..."
+        )
+        if neden != "kota_limiti":
+            _canli_log(
+                f"[AIStudioBot] Sessiz limit / ardışık hata koruması tetiklendi ({neden}) → Gemini Web yedeği devreye alınıyor."
+            )
+
+        if img_driver is not None:
+            try:
+                img_driver.kapat()
+            except Exception:
+                pass
+
+        yeni_driver, yeni_platform_adi, yeni_normal, yeni_detay = _resim_surucusu_olustur("gemini")
+        try:
+            yeni_driver.baglan()
+        except Exception as e:
+            try:
+                yeni_driver.kapat()
+            except Exception:
+                pass
+            _canli_log(f"[AIStudioBot] [Gemini Web] Yedek geçiş başarısız: {e}")
+            return False
+
+        img_driver = yeni_driver
+        img_platform_adi = yeni_platform_adi
+        normal_coz = yeni_normal
+        detay_coz = yeni_detay
+        fallback_motoru.gemini_yedegine_gec(neden=neden)
+        gemini_hedef_sayisi = kalan_temiz
+        gemini_uretim_sayaci = 0
+        console.print(f"[bold green]✅ {img_platform_adi} yedeğine geçildi (kalan: {kalan_temiz} görsel)![/bold green]")
+        return True
+
+    def _medya_uret_ve_kaydet(sahne: Dict[str, Any], prompt_metni: str, secili_coz: str) -> tuple[str, int]:
         """
         Tek sahne icin hazirlik (25s) -> uretim (gorsel 120s / video 180s) -> kayit akisini calistirir.
         Zaman asimi / gecici takilma olursa sayfayi yenileyip 1 kez tekrar dener, yine olmazsa
-        sahneyi atlayip siradaki sahneye gecilmesi icin "HATA" doner.
-        Donus: "BASARILI" | "KOTA_DOLDU" | "HATA"
+        ("HATA", deneme_hata_sayisi) doner.
+        Donus: (durum, ayni_gorsel_hata_sayisi) -> durum: "BASARILI" | "KOTA_DOLDU" | "HATA"
         """
-        nonlocal indirilen_resim, indirilen_video
+        nonlocal indirilen_resim, indirilen_video, gemini_uretim_sayaci
         media_type = sahne["mediaType"]
         hedef_klasor_yolu = project_dir / sahne["hedef_klasor"]
         hedef_klasor_yolu.mkdir(parents=True, exist_ok=True)
         hedef_taban = hedef_klasor_yolu / sahne["dosya_tabani"]
+        deneme_hatalari = 0
 
         for deneme in (1, 2):
             if media_type == "ai_video":
@@ -872,7 +1002,7 @@ def _timeline_v2_akisi(
 
                 if durum == "KOTA_DOLDU":
                     _canli_log(f"🛑 {mesaj}")
-                    return "KOTA_DOLDU"
+                    return "KOTA_DOLDU", deneme_hatalari
 
                 if durum == "BASARILI":
                     try:
@@ -892,10 +1022,11 @@ def _timeline_v2_akisi(
                         _canli_log(
                             f"💾 Video kaydedildi & timeline.json güncellendi: {goreli_yol} ({video_model_adi} | {yontem})"
                         )
-                        return "BASARILI"
+                        return "BASARILI", deneme_hatalari
                     except Exception as e:
                         mesaj = f"Video indirme / timeline güncelleme hatası: {e}"
 
+                deneme_hatalari += 1
                 if deneme == 1:
                     _canli_log(
                         f"⚠️ Sahne #{sahne['orderNumber']} takıldı/başarısız ({mesaj}) — Flow sayfası yenilenip 1 kez tekrar deneniyor..."
@@ -910,7 +1041,7 @@ def _timeline_v2_akisi(
                 _canli_log(
                     f"⚠️ Sahne #{sahne['orderNumber']} 2. denemede de tamamlanamadı ({mesaj}) — atlanıp sıradaki sahneye geçiliyor."
                 )
-                return "HATA"
+                return "HATA", deneme_hatalari
 
             else:
                 assert img_driver is not None
@@ -931,7 +1062,7 @@ def _timeline_v2_akisi(
 
                 if durum == "KOTA_DOLDU":
                     _canli_log(f"🛑 {mesaj}")
-                    return "KOTA_DOLDU"
+                    return "KOTA_DOLDU", deneme_hatalari
 
                 if durum == "BASARILI":
                     try:
@@ -946,13 +1077,20 @@ def _timeline_v2_akisi(
                         )
                         indirilen_resim += 1
                         tur_etiket = " · Animasyon Arka Planı" if sahne.get("isMotionBackdrop") else ""
+                        if fallback_motoru.aktif_platform == "gemini":
+                            gemini_uretim_sayaci += 1
+                            hedef_payda = max(gemini_hedef_sayisi, gemini_uretim_sayaci)
+                            _canli_log(
+                                f"[AIStudioBot] [Gemini Web] Görsel üretildi ({gemini_uretim_sayaci}/{hedef_payda}): {kayit_yolu.name}"
+                            )
                         _canli_log(
                             f"💾 Görsel kaydedildi & timeline.json güncellendi: {goreli_yol} ({secili_coz} | {yontem}{tur_etiket})"
                         )
-                        return "BASARILI"
+                        return "BASARILI", deneme_hatalari
                     except Exception as e:
                         mesaj = f"Görsel indirme / timeline güncelleme hatası: {e}"
 
+                deneme_hatalari += 1
                 if deneme == 1:
                     _canli_log(
                         f"⚠️ Sahne #{sahne['orderNumber']} takıldı/başarısız ({mesaj}) — sayfa yenilenip 1 kez tekrar deneniyor..."
@@ -965,11 +1103,11 @@ def _timeline_v2_akisi(
                     continue
 
                 _canli_log(
-                    f"⚠️ Sahne #{sahne['orderNumber']} 2. denemede de tamamlanamadı ({mesaj}) — atlanıp sıradaki sahneye geçiliyor."
+                    f"⚠️ Sahne #{sahne['orderNumber']} 2. denemede de tamamlanamadı ({mesaj})."
                 )
-                return "HATA"
+                return "HATA", deneme_hatalari
 
-        return "HATA"
+        return "HATA", deneme_hatalari
 
     def _fazi_calistir(
         faz_tipi: str,
@@ -1014,8 +1152,12 @@ def _timeline_v2_akisi(
 
         ardisik_hata = 0
         try:
-            for sira_idx, sahne in enumerate(faz_sahneleri, start=1):
-                # Resume: hedef klasorde gecerli (>10 KB) dosya varsa status='pending' veya needsAiBackdrop=True olsa bile otomatik bagla & atla
+            idx = 0
+            while idx < len(faz_sahneleri):
+                sahne = faz_sahneleri[idx]
+                sira_idx = idx + 1
+
+                # Resume-Safe: hedef klasorde gecerli (>10 KB) dosya varsa status='pending' veya needsAiBackdrop=True olsa bile otomatik bagla & atla
                 diskteki_dosya = sahne_medyasi_hazir_mi(project_dir, sahne, hane=sahne["hane"])
                 if diskteki_dosya is not None:
                     if sahne.get("timeline_senkron_gerekli") or (
@@ -1043,6 +1185,7 @@ def _timeline_v2_akisi(
                             sahne["status"] = "ready"
                         sahne["hazir"] = True
                         sahne["timeline_senkron_gerekli"] = False
+                    idx += 1
                     continue
 
                 media_type = sahne["mediaType"]
@@ -1073,11 +1216,50 @@ def _timeline_v2_akisi(
                         secili_coz = detay_coz
                     else:
                         secili_coz = otomatik_cozunurluk_hesapla(otomatik_coz_modu, yakalananlar, normal_coz, detay_coz)
-                    sonuc = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
+
+                    sonuc, deneme_hata_sayisi = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
+
+                    if sonuc == "BASARILI":
+                        ardisik_hata = 0
+                        if faz_tipi == "ai_image":
+                            fallback_motoru.basarili_kaydet()
+                        idx += 1
+                        if idx < len(faz_sahneleri):
+                            _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
+                            time.sleep(OTOMATIK_BEKLEME_SN)
+                        continue
+
+                    # Nano Banana 2.1 -> gemini.google.com otomatik yedek gecisi kontrolu
+                    gecis_nedeni = (
+                        fallback_motoru.hata_degerlendir(
+                            sonuc,
+                            ayni_gorsel_hata_sayisi=deneme_hata_sayisi,
+                        )
+                        if faz_tipi == "ai_image"
+                        else None
+                    )
+                    if gecis_nedeni is not None:
+                        kalan_gorsel = sum(
+                            1
+                            for s in faz_sahneleri[idx:]
+                            if sahne_medyasi_hazir_mi(project_dir, s, hane=s["hane"]) is None
+                        )
+                        if _gemini_yedegine_gec(kalan_gorsel, gecis_nedeni):
+                            aktif_driver = img_driver
+                            baglanti_etiketi = img_platform_adi
+                            ardisik_hata = 0
+                            # Ayni sahneyi (idx) hemen Gemini Web uzerinden tekrar dene!
+                            continue
+                        # Gemini Web gecisi basarisiz olduysa (orn. oturum acik degil) kalanlari atlananlara ekle
+                        bip_cal(uyari=True)
+                        for kalan in faz_sahneleri[idx:]:
+                            if kalan["id"] not in atlananlar:
+                                atlananlar.append(kalan["id"])
+                        return "KOTA_DOLDU"
 
                     if sonuc == "KOTA_DOLDU":
                         bip_cal(uyari=True)
-                        for kalan in faz_sahneleri[sira_idx - 1 :]:
+                        for kalan in faz_sahneleri[idx:]:
                             if kalan["id"] not in atlananlar:
                                 atlananlar.append(kalan["id"])
                         if not sonraki_faz_var:
@@ -1095,26 +1277,29 @@ def _timeline_v2_akisi(
                             )
                         return "KOTA_DOLDU"
 
-                    if sonuc == "BASARILI":
-                        ardisik_hata = 0
-                    else:
-                        ardisik_hata += 1
+                    ardisik_hata += 1
+                    if sahne["id"] not in atlananlar:
                         atlananlar.append(sahne["id"])
-                        console.print(f"[dim](Ardisik hata: {ardisik_hata}/{MAKS_ARDISIK_HATA})[/dim]")
-                        if ardisik_hata >= MAKS_ARDISIK_HATA:
-                            bip_cal(uyari=True)
-                            console.print(
-                                Panel(
-                                    f"Ust uste [bold]{ardisik_hata}[/bold] sahne basarisiz oldu.\n"
-                                    "Bot kendini guvenle durdurdu!",
-                                    title="[bold red]🛑 ARDISIK HATA - BOT DURDURULDU[/bold red]",
-                                    border_style="red",
-                                )
+                    console.print(f"[dim](Ardisik hata: {ardisik_hata}/{MAKS_ARDISIK_HATA})[/dim]")
+                    if ardisik_hata >= MAKS_ARDISIK_HATA:
+                        bip_cal(uyari=True)
+                        for kalan in faz_sahneleri[idx + 1 :]:
+                            if kalan["id"] not in atlananlar:
+                                atlananlar.append(kalan["id"])
+                        console.print(
+                            Panel(
+                                f"Ust uste [bold]{ardisik_hata}[/bold] sahne basarisiz oldu.\n"
+                                "Bot kendini guvenle durdurdu!",
+                                title="[bold red]🛑 ARDISIK HATA - BOT DURDURULDU[/bold red]",
+                                border_style="red",
                             )
-                            return "ARDISIK_HATA"
+                        )
+                        return "ARDISIK_HATA"
 
-                    _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
-                    time.sleep(OTOMATIK_BEKLEME_SN)
+                    idx += 1
+                    if idx < len(faz_sahneleri):
+                        _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
+                        time.sleep(OTOMATIK_BEKLEME_SN)
                     continue
 
                 # ==================== MANUEL MOD ====================
@@ -1178,22 +1363,46 @@ def _timeline_v2_akisi(
                 if secili_coz is None:
                     console.print(f"[dim]Sahne {sahne['id']} atlandi.[/dim]")
                     atlananlar.append(sahne["id"])
+                    idx += 1
                     continue
 
                 if otomatik_mod:
-                    sonuc = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
+                    sonuc, deneme_hata_sayisi = _medya_uret_ve_kaydet(sahne, aktif_prompt, secili_coz)
+                    if sonuc == "BASARILI":
+                        ardisik_hata = 0
+                        if faz_tipi == "ai_image":
+                            fallback_motoru.basarili_kaydet()
+                        idx += 1
+                        time.sleep(OTOMATIK_BEKLEME_SN)
+                        continue
+                    gecis_nedeni = (
+                        fallback_motoru.hata_degerlendir(
+                            sonuc,
+                            ayni_gorsel_hata_sayisi=deneme_hata_sayisi,
+                        )
+                        if faz_tipi == "ai_image"
+                        else None
+                    )
+                    if gecis_nedeni is not None:
+                        kalan_gorsel = sum(
+                            1
+                            for s in faz_sahneleri[idx:]
+                            if sahne_medyasi_hazir_mi(project_dir, s, hane=s["hane"]) is None
+                        )
+                        if _gemini_yedegine_gec(kalan_gorsel, gecis_nedeni):
+                            aktif_driver = img_driver
+                            baglanti_etiketi = img_platform_adi
+                            ardisik_hata = 0
+                            continue
                     if sonuc == "KOTA_DOLDU":
                         bip_cal(uyari=True)
-                        for kalan in faz_sahneleri[sira_idx - 1 :]:
+                        for kalan in faz_sahneleri[idx:]:
                             if kalan["id"] not in atlananlar:
                                 atlananlar.append(kalan["id"])
                         return "KOTA_DOLDU"
-                    if sonuc == "BASARILI":
-                        ardisik_hata = 0
-                        time.sleep(OTOMATIK_BEKLEME_SN)
-                    else:
-                        ardisik_hata += 1
-                        atlananlar.append(sahne["id"])
+                    ardisik_hata += 1
+                    atlananlar.append(sahne["id"])
+                    idx += 1
                     continue
 
                 # Manuel uretim ve kaydetme onay dongusu
@@ -1319,10 +1528,15 @@ def _timeline_v2_akisi(
                     else:
                         console.print("[red]Gecersiz secim.[/red]")
 
+                idx += 1
+
             return "TAMAMLANDI"
         finally:
-            # Faz biter bitmez bu surucunun sync_playwright() event loop'unu kapat (Chrome penceresi acik kalir)
-            aktif_driver.kapat()
+            # Faz biter bitmez aktif surucunun sync_playwright() event loop'unu kapat (Chrome penceresi acik kalir)
+            if faz_tipi == "ai_image" and img_driver is not None:
+                img_driver.kapat()
+            elif aktif_driver is not None:
+                aktif_driver.kapat()
             if toplam_faz > 1 and sonraki_faz_var:
                 console.print(f"[dim]🔌 {baglanti_etiketi} Playwright oturumu kapatildi (Chrome acik kaldi).[/dim]")
 
@@ -1349,18 +1563,30 @@ def _timeline_v2_akisi(
                     continue
                 break
 
-        if tum_fazlar_tamam:
+        kalan_eksikler = [
+            s for s in sahneler if sahne_medyasi_hazir_mi(project_dir, s, hane=s["hane"]) is None
+        ]
+        if tum_fazlar_tamam and len(kalan_eksikler) == 0:
             bip_cal()
             console.print("\n[bold green]🎉 Secilen gorevdeki tum sahneler tamamlandi![/bold green]")
 
     except KeyboardInterrupt:
         console.print("\n[bold yellow]⏹️ Ctrl+C ile durduruldu. Kaldigin yerden devam edebilirsin![/bold yellow]")
     finally:
+        kalan_eksikler = [
+            s for s in sahneler if sahne_medyasi_hazir_mi(project_dir, s, hane=s["hane"]) is None
+        ]
+        toplam_hazir = len(sahneler) - len(kalan_eksikler)
+        yedek_not = " · Gemini Web yedeği kullanıldı" if fallback_motoru.fallback_kullanildi else ""
+        _canli_log(
+            f"[AIStudioBot] Özet: {toplam_hazir}/{len(sahneler)} hazır · {len(kalan_eksikler)} eksik{yedek_not}"
+        )
         console.print(
             Panel(
                 f"📁 Proje: [bold]{project_dir.name}[/bold]\n"
                 f"🖼️ Indirilen YZ gorsel: [bold green]{indirilen_resim}[/bold green]\n"
                 f"🎬 Indirilen YZ video: [bold green]{indirilen_video}[/bold green]\n"
+                f"📊 Durum: [bold]{toplam_hazir}/{len(sahneler)} hazir · {len(kalan_eksikler)} eksik[/bold]{yedek_not}\n"
                 f"⏭️ Atlanan / tekrar bakilacak sahneler: [bold yellow]{atlananlar if atlananlar else 'Yok'}[/bold yellow]",
                 title="[bold cyan]Oturum Ozeti (timeline.json v2)[/bold cyan]",
                 border_style="cyan",
@@ -1373,6 +1599,17 @@ def _timeline_v2_akisi(
 
     if baglanti_hatasi:
         sys.exit(1)
+
+    return {
+        "total": len(sahneler),
+        "ready": toplam_hazir,
+        "missing": len(kalan_eksikler),
+        "generated_images": indirilen_resim,
+        "generated_videos": indirilen_video,
+        "fallback_used": fallback_motoru.fallback_kullanildi,
+        "fallback_reason": fallback_motoru.fallback_nedeni,
+        "skipped": list(atlananlar),
+    }
 
 
 def argumanlari_coz(argv: Optional[List[str]] = None) -> argparse.Namespace:

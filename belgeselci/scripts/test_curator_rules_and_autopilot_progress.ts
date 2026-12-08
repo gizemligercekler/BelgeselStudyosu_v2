@@ -24,6 +24,7 @@ import {
   computeStepPercent,
   computeWeightedOverallProgress,
   estimateRemainingSecondsFromEma,
+  evaluateAiStudioBotStepOutcome,
   formatBackendProgressCounter,
   formatElapsedClock,
   formatEtaLabel,
@@ -427,7 +428,54 @@ async function runTests() {
   assert.equal(overallDone.completedSteps, 2);
   console.log('✓ Test 4 geçti: Frontend genel ilerleme çubuğu, sayaç etiketleri ve EMA ETA hesapları doğrulandı');
 
-  console.log('\nTÜM PAKET 2 TESTLERİ BAŞARIYLA GEÇTİ (4/4).');
+  // =========================================================================
+  // 5. Honest AIStudioBot Step 2 Outcome Reporting (v3.9-C)
+  // =========================================================================
+  const partialOutcome = evaluateAiStudioBotStepOutcome({
+    finalStatus: 'done',
+    initialMissingCount: 57,
+    remainingMissingCount: 7,
+    producedCount: 50,
+    jobReadyCount: 50,
+    jobTotalCount: 57,
+    jobMissingCount: 7,
+  });
+  assert.equal(partialOutcome.stepStatus, 'partial', 'Eksik görsel > 0 iken kesinlikle green done olmamalı');
+  assert.equal(partialOutcome.isPartialOrError, true);
+  assert.equal(partialOutcome.produced, 50);
+  assert.equal(partialOutcome.total, 57);
+  assert.equal(partialOutcome.missing, 7);
+  assert.equal(
+    partialOutcome.detail,
+    '50/57 üretildi · 7 görsel eksik (tekrar dene veya Gemini Web kontrol et)'
+  );
+
+  const completeWithFallback = evaluateAiStudioBotStepOutcome({
+    finalStatus: 'done',
+    initialMissingCount: 57,
+    remainingMissingCount: 0,
+    producedCount: 57,
+    fallbackUsed: true,
+    jobReadyCount: 57,
+    jobTotalCount: 57,
+    jobMissingCount: 0,
+  });
+  assert.equal(completeWithFallback.stepStatus, 'done');
+  assert.equal(completeWithFallback.isPartialOrError, false);
+  assert.match(completeWithFallback.detail, /57\/57 görsel/);
+  assert.match(completeWithFallback.detail, /Gemini Web yedeği kullanıldı/);
+
+  const stoppedOutcome = evaluateAiStudioBotStepOutcome({
+    finalStatus: 'stopped',
+    initialMissingCount: 10,
+    remainingMissingCount: 4,
+    producedCount: 6,
+  });
+  assert.equal(stoppedOutcome.stepStatus, 'partial');
+  assert.match(stoppedOutcome.detail, /6\/10 üretildi · 4 görsel eksik/);
+  console.log('✓ Test 5 geçti: Dürüst AIStudioBot Otopilot Görev 2 durum raporlaması doğrulandı');
+
+  console.log('\nTÜM PAKET 2 + v3.9-C TESTLERİ BAŞARIYLA GEÇTİ (5/5).');
 }
 
 runTests().catch((err) => {

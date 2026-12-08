@@ -3258,6 +3258,10 @@ export interface AiStudioBotJobState {
   activeSceneLine: string;
   generatedImagesCount: number;
   generatedVideosCount: number;
+  readyCount?: number | null;
+  totalCount?: number | null;
+  missingCount?: number | null;
+  fallbackUsed?: boolean;
   logs: string[];
   error: string | null;
   exitCode: number | null;

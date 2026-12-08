@@ -50,6 +50,7 @@ import {
   computeStepPercent,
   computeWeightedOverallProgress,
   estimateRemainingSecondsFromEma,
+  evaluateAiStudioBotStepOutcome,
   formatBackendProgressCounter,
   formatElapsedClock,
   formatEtaLabel,
@@ -973,6 +974,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 let lastSyncedProduced = 0;
                 let finalStatus: 'done' | 'error' | 'stopped' = 'done';
                 let finalErr: string | null = null;
+                let finalBotFallbackUsed = false;
+                let finalJobReadyCount: number | null = null;
+                let finalJobTotalCount: number | null = null;
+                let finalJobMissingCount: number | null = null;
 
                 while (true) {
                   if (runIdRef.current !== myRunId) return;
@@ -992,6 +997,12 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   try {
                     const statusRes = await fetchAiStudioBotStatus(slug);
                     const job = statusRes.job;
+                    if (job.fallbackUsed) {
+                      finalBotFallbackUsed = true;
+                    }
+                    if (typeof job.readyCount === 'number') finalJobReadyCount = job.readyCount;
+                    if (typeof job.totalCount === 'number') finalJobTotalCount = job.totalCount;
+                    if (typeof job.missingCount === 'number') finalJobMissingCount = job.missingCount;
                     const produced =
                       (job.generatedImagesCount || 0) + (job.generatedVideosCount || 0);
 
@@ -1081,26 +1092,33 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 }
                 await persistTimelineSnapshot(slug, latestScenesRef.current, 'AIStudioBot Senkronu');
 
+                // Dürüst durum kontrolü: disk senkronu sonrası gerçekten kaç YZ görseli hâlâ eksik?
+                const postBotPlan = computeAutopilotPlan(buildSnapshot(latestScenesRef.current));
+                const remainingAiTask = postBotPlan.tasks.find(
+                  (t) => t.id === 'generate_missing_ai_images'
+                );
+                const remainingMissingCount = remainingAiTask?.count ?? 0;
+
+                const botOutcome = evaluateAiStudioBotStepOutcome({
+                  finalStatus,
+                  finalError: finalErr,
+                  initialMissingCount: aiImageTotal,
+                  remainingMissingCount,
+                  producedCount: lastSyncedProduced,
+                  fallbackUsed: finalBotFallbackUsed,
+                  jobReadyCount: finalJobReadyCount,
+                  jobTotalCount: finalJobTotalCount,
+                  jobMissingCount: finalJobMissingCount,
+                });
+
                 if (finalStatus === 'stopped') {
-                  updateStepState(
-                    task.id,
-                    'partial',
-                    `Kullanıcı durdurdu — üretilen ${lastSyncedProduced} görsel korundu ve kaydedildi.`
-                  );
+                  updateStepState(task.id, botOutcome.stepStatus, botOutcome.detail);
                   break;
-                } else if (finalStatus === 'error') {
+                } else if (botOutcome.isPartialOrError) {
                   anyPartialOrErr = true;
-                  updateStepState(
-                    task.id,
-                    'partial',
-                    finalErr || `AIStudioBot hata ile durdu (${lastSyncedProduced} görsel korundu).`
-                  );
+                  updateStepState(task.id, botOutcome.stepStatus, botOutcome.detail);
                 } else {
-                  updateStepState(
-                    task.id,
-                    'done',
-                    `AIStudioBot tamamlandı ve görseller zaman çizelgesine bağlandı.`
-                  );
+                  updateStepState(task.id, botOutcome.stepStatus, botOutcome.detail);
                   completedStepsCount += 1;
                 }
               } finally {

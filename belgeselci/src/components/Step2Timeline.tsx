@@ -2195,10 +2195,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             } else if (res.job.status === 'stopped') {
               notifyWarning('AIStudioBot Otopilot durduruldu', 'İşlem kullanıcı tarafından durduruldu.');
             } else if (res.job.status === 'done') {
-              notifySuccess(
-                'AIStudioBot Otopilot tamamlandı',
-                'Üretilen YZ görseller ve videolar zaman çizelgesine otomatik senkronize ediliyor.'
-              );
+              if (typeof res.job.missingCount === 'number' && res.job.missingCount > 0) {
+                const readyCount = res.job.readyCount ?? producedTotal;
+                const totalCount = res.job.totalCount ?? readyCount + res.job.missingCount;
+                notifyWarning(
+                  'AIStudioBot kısmen tamamlandı',
+                  `${readyCount}/${totalCount} üretildi · ${res.job.missingCount} görsel eksik (tekrar dene veya Gemini Web kontrol et).`
+                );
+              } else {
+                notifySuccess(
+                  'AIStudioBot Otopilot tamamlandı',
+                  'Üretilen YZ görseller ve videolar zaman çizelgesine otomatik senkronize ediliyor.'
+                );
+              }
             }
 
             // Tamamlanma, kismi basariyla hata veya Durdur — HER durumda otomatik senkronize et!
