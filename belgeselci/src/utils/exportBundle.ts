@@ -64,6 +64,7 @@ export interface ExportTimelinePayload {
   sfxTrack?: SfxEvent[];
   realSfxConfig?: RealSfxConfig;
   brandPackaging?: BrandPackagingConfig;
+  youtubeCtaEnabled?: boolean;
   scenes: Array<{
     id?: string;
     orderNumber: number;
@@ -299,7 +300,8 @@ export function buildTimelineJson(
   kineticSubtitleMode: KineticSubtitleMode = 'off',
   hasKineticSubtitles = false,
   brandPackaging?: BrandPackagingConfig,
-  realSfxConfig?: RealSfxConfig
+  realSfxConfig?: RealSfxConfig,
+  youtubeCtaEnabled = true
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -484,6 +486,7 @@ export function buildTimelineJson(
         brandPackaging.musicTracks.length > 0))
       ? { brandPackaging }
       : {}),
+    youtubeCtaEnabled: youtubeCtaEnabled !== false,
     scenes: scenes.map((sc, idx) => {
       const chMeta = sceneChapterMetaList[idx];
       const motionTemplate = sc.motionSpec?.template?.trim() || undefined;

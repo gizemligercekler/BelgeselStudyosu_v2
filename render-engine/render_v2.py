@@ -125,6 +125,24 @@ VIDEO_GENTLE_SLOWMO_MAX_GAP_SEC = 1.0
 VIDEO_TAIL_TRIM_SAFE_SEC = 0.12
 VIDEO_KEN_BURNS_TAIL_ZOOM = 1.08
 
+# v4.0-B: Universal Prestige YouTube RGBA Engagement Overlays & Local SFX Sync
+CTA_VARIANT_DURATIONS: dict[str, float] = {
+    "early_like": 4.5,
+    "mid_subscribe": 5.5,
+    "closing_farewell": 7.0,
+}
+CTA_CHAPTER_AVOID_SEC = 8.0
+CTA_SFX_WHOOSH_CATEGORIES = ("whoosh", "transition")
+CTA_SFX_CLICK_CATEGORIES = ("click", "ui", "pop")
+CTA_SFX_BELL_CATEGORIES = ("bell", "chime")
+CTA_SFX_WHOOSH_DB = -21.0
+CTA_SFX_CLICK_DB = -17.0
+CTA_SFX_BELL_DB = -18.0
+CTA_SFX_COLLISION_WINDOW_SEC = TRANSITION_SFX_COLLISION_WINDOW_SEC
+CTA_SFX_SILENT_NOTICE = (
+    "[CTA-SFX] sfx-library/ içinde lokal UI/click/bell dosyası bulunamadı — sessiz CTA overlay uygulandı"
+)
+
 
 def _extract_scene_template(scene: dict | None) -> str:
     """Extracts normalized motion/visual template name from a scene dict (raw or parsed)."""
@@ -683,6 +701,346 @@ def plan_transition_audio_bridges(
         })
 
     return bridges
+
+
+def _normalize_chapter_times(chapter_times_sec: list[float] | list[dict] | None) -> list[float]:
+    """Extracts sorted non-negative chapter start timestamps from float list or chapterTitles dicts."""
+    if not chapter_times_sec:
+        return []
+    out: list[float] = []
+    for item in chapter_times_sec:
+        raw_val = item.get("startSec", item.get("start_sec")) if isinstance(item, dict) else item
+        try:
+            f = float(raw_val)
+            if math.isfinite(f) and f >= 0.0:
+                out.append(f)
+        except (TypeError, ValueError):
+            continue
+    out.sort()
+    return out
+
+
+def _find_clean_cta_slot(
+    target_t: float,
+    dur: float,
+    min_t: float,
+    max_t: float,
+    chapter_times: list[float],
+    avoid_sec: float,
+    placed_intervals: list[tuple[float, float]],
+) -> tuple[float, bool] | None:
+    """
+    Finds the closest narration timestamp inside `[min_t, max_t]` that stays at least
+    `avoid_sec` away from every chapter boundary (`±avoid_sec`) and never overlaps placed CTAs.
+    """
+    if max_t < min_t:
+        return None
+
+    clamped_target = max(min_t, min(max_t, float(target_t)))
+    safe_avoid = max(0.0, float(avoid_sec))
+
+    def _overlaps_placed(cand: float) -> bool:
+        c_end = cand + dur
+        for p_start, p_end in placed_intervals:
+            if cand < (p_end + 2.0) and c_end > (p_start - 2.0):
+                return True
+        return False
+
+    def _is_clear_of_chapters(cand: float) -> bool:
+        if safe_avoid <= 0.0 or not chapter_times:
+            return True
+        return all(abs(cand - ch_t) >= safe_avoid for ch_t in chapter_times)
+
+    if (not _overlaps_placed(clamped_target)) and _is_clear_of_chapters(clamped_target):
+        return (round(clamped_target, 3), False)
+
+    max_span = max(max_t - clamped_target, clamped_target - min_t)
+    steps = int(math.ceil(max_span * 2.0)) + 1
+    for step_idx in range(1, steps + 1):
+        delta = step_idx * 0.5
+        for cand in (clamped_target + delta, clamped_target - delta):
+            if cand < min_t - 1e-6 or cand > max_t + 1e-6:
+                continue
+            c = max(min_t, min(max_t, cand))
+            if (not _overlaps_placed(c)) and _is_clear_of_chapters(c):
+                return (round(c, 3), True)
+
+    # Dense-chapters fallback: pick valid timestamp maximizing distance to nearest chapter
+    best_cand: float | None = None
+    best_dist = -1.0
+    sample_count = max(1, int(math.ceil((max_t - min_t) * 2.0)))
+    for i in range(sample_count + 1):
+        c = min(max_t, min_t + i * 0.5)
+        if _overlaps_placed(c):
+            continue
+        dist = min((abs(c - ch_t) for ch_t in chapter_times), default=9999.0)
+        if dist > best_dist:
+            best_dist = dist
+            best_cand = c
+    if best_cand is None:
+        return None
+    return (round(best_cand, 3), abs(best_cand - clamped_target) > 0.05)
+
+
+def plan_youtube_cta_overlays(
+    narration_dur_sec: float,
+    intro_sec: float = 0.0,
+    chapter_times_sec: list[float] | list[dict] | None = None,
+    enabled: bool = True,
+    chapter_avoid_sec: float = CTA_CHAPTER_AVOID_SEC,
+    durations: dict[str, float] | None = None,
+) -> list[dict]:
+    """
+    Plans up to 3 prestigious universal YouTube RGBA engagement overlays for any documentary:
+      1. `early_like` (4.5s, bottom-right): enabled when `narration_dur >= 180s`, targeted at ~9%
+         clamped to [45s, 110s] narration time, shifted away from any chapter boundary by ±8s.
+      2. `mid_subscribe` (5.5s, bottom-right): enabled when `narration_dur >= 300s`, targeted at
+         ~50% narration midpoint, shifted away from any chapter boundary by ±8s.
+      3. `closing_farewell` (7.0s, bottom-center): enabled when `narration_dur >= 45s`, placed in
+         the final `[narration_dur - 8.0, narration_dur - 1.0]` window right before Brand Outro.
+
+    All returned intervals are strictly inside `[0, narration_dur]` (zero duration overflow) and
+    carry both narration-relative (`narrationStartSec`) and global (`globalStartSec = +intro_sec`) times.
+    """
+    if not enabled:
+        return []
+    try:
+        nar_dur = float(narration_dur_sec)
+        safe_intro = max(0.0, float(intro_sec))
+    except (TypeError, ValueError):
+        return []
+    if not math.isfinite(nar_dur) or nar_dur < 45.0:
+        return []
+
+    dur_map = dict(CTA_VARIANT_DURATIONS)
+    if isinstance(durations, dict):
+        for k, v in durations.items():
+            try:
+                fv = float(v)
+                if math.isfinite(fv) and fv > 0.5:
+                    dur_map[str(k)] = fv
+            except (TypeError, ValueError):
+                continue
+
+    chapters = _normalize_chapter_times(chapter_times_sec)
+    plans: list[dict] = []
+    placed_intervals: list[tuple[float, float]] = []
+
+    # 3) Reserve closing_farewell window first so earlier CTAs never collide with it
+    closing_dur = dur_map["closing_farewell"]
+    closing_start = max(0.0, nar_dur - (closing_dur + 1.0))
+    closing_end = closing_start + closing_dur
+    if closing_end <= nar_dur - 0.1:
+        placed_intervals.append((closing_start, closing_end))
+        plans.append({
+            "variant": "closing_farewell",
+            "durationSec": round(closing_dur, 3),
+            "narrationStartSec": round(closing_start, 3),
+            "narrationEndSec": round(closing_end, 3),
+            "globalStartSec": round(safe_intro + closing_start, 3),
+            "globalEndSec": round(safe_intro + closing_end, 3),
+            "shiftedFromChapter": False,
+            "position": "bottom_center",
+        })
+
+    # 1) early_like (>= 180s narration)
+    early_end_ref = 0.0
+    if nar_dur >= 180.0:
+        early_dur = dur_map["early_like"]
+        early_target = max(45.0, min(110.0, nar_dur * 0.09))
+        early_min = 30.0
+        early_max = min(145.0, nar_dur - early_dur - 15.0)
+        slot = _find_clean_cta_slot(
+            target_t=early_target,
+            dur=early_dur,
+            min_t=early_min,
+            max_t=early_max,
+            chapter_times=chapters,
+            avoid_sec=chapter_avoid_sec,
+            placed_intervals=placed_intervals,
+        )
+        if slot is not None:
+            st, shifted = slot
+            en = round(st + early_dur, 3)
+            if en <= nar_dur:
+                early_end_ref = en
+                placed_intervals.append((st, en))
+                plans.append({
+                    "variant": "early_like",
+                    "durationSec": round(early_dur, 3),
+                    "narrationStartSec": st,
+                    "narrationEndSec": en,
+                    "globalStartSec": round(safe_intro + st, 3),
+                    "globalEndSec": round(safe_intro + en, 3),
+                    "shiftedFromChapter": shifted,
+                    "position": "bottom_right",
+                })
+
+    # 2) mid_subscribe (>= 300s narration)
+    if nar_dur >= 300.0:
+        mid_dur = dur_map["mid_subscribe"]
+        mid_target = nar_dur * 0.50
+        mid_min = max(nar_dur * 0.32, early_end_ref + 25.0 if early_end_ref > 0 else 60.0)
+        mid_max = min(nar_dur * 0.72, nar_dur - mid_dur - 15.0)
+        slot = _find_clean_cta_slot(
+            target_t=mid_target,
+            dur=mid_dur,
+            min_t=mid_min,
+            max_t=mid_max,
+            chapter_times=chapters,
+            avoid_sec=chapter_avoid_sec,
+            placed_intervals=placed_intervals,
+        )
+        if slot is not None:
+            st, shifted = slot
+            en = round(st + mid_dur, 3)
+            if en <= nar_dur:
+                placed_intervals.append((st, en))
+                plans.append({
+                    "variant": "mid_subscribe",
+                    "durationSec": round(mid_dur, 3),
+                    "narrationStartSec": st,
+                    "narrationEndSec": en,
+                    "globalStartSec": round(safe_intro + st, 3),
+                    "globalEndSec": round(safe_intro + en, 3),
+                    "shiftedFromChapter": shifted,
+                    "position": "bottom_right",
+                })
+
+    plans.sort(key=lambda item: float(item["narrationStartSec"]))
+    return plans
+
+
+def plan_youtube_cta_sfx_events(
+    cta_plans: list[dict],
+    sfx_library_dir: Path,
+    existing_sfx_times: list[float] | None = None,
+    ffprobe_bin: str | None = None,
+    collision_window_sec: float = CTA_SFX_COLLISION_WINDOW_SEC,
+) -> tuple[list[dict], bool]:
+    """
+    Synchronizes ONLY real existing local audio files from `sfx-library/` to planned CTA
+    animation keyframes (zero synthesis; skips silently when library has no matching files):
+      - `whoosh` / `transition` at CTA entry (-21 dB)
+      - `click` / `ui` / `pop` at button press (-17 dB)
+      - `bell` / `chime` at bell ring (-18 dB)
+
+    Respects the ±1.5s collision window against all external/existing SFX events.
+    Returns `(cta_sfx_events, found_any_local_files)`.
+    """
+    if not cta_plans or not sfx_library_dir or not sfx_library_dir.is_dir():
+        return ([], False)
+
+    role_lookup = {
+        "whoosh": discover_sfx_library_category_files(sfx_library_dir, CTA_SFX_WHOOSH_CATEGORIES),
+        "click": discover_sfx_library_category_files(sfx_library_dir, CTA_SFX_CLICK_CATEGORIES),
+        "bell": discover_sfx_library_category_files(sfx_library_dir, CTA_SFX_BELL_CATEGORIES),
+    }
+
+    has_any_candidate = any(bool(files) for _, files in role_lookup.values())
+    if not has_any_candidate:
+        return ([], False)
+
+    probe_cache: dict[Path, tuple[bool, float]] = {}
+
+    def _validate_and_probe(audio_file: Path) -> tuple[bool, float]:
+        if audio_file in probe_cache:
+            return probe_cache[audio_file]
+        if not ffprobe_bin:
+            probe_cache[audio_file] = (True, 1.0)
+            return probe_cache[audio_file]
+        if not probe_has_audio_stream(ffprobe_bin, audio_file):
+            probe_cache[audio_file] = (False, 0.0)
+            return probe_cache[audio_file]
+        try:
+            dur = probe_media_duration(ffprobe_bin, audio_file)
+            probe_cache[audio_file] = (True, dur)
+        except Exception:
+            probe_cache[audio_file] = (False, 0.0)
+        return probe_cache[audio_file]
+
+    valid_role_files: dict[str, tuple[str, list[tuple[Path, float]]]] = {}
+    for role, (cat_name, files) in role_lookup.items():
+        ok_list: list[tuple[Path, float]] = []
+        for f in files:
+            ok, dur = _validate_and_probe(f)
+            if ok:
+                ok_list.append((f, dur))
+        if ok_list:
+            valid_role_files[role] = (cat_name, ok_list)
+
+    if not valid_role_files:
+        return ([], False)
+
+    external_occupied: list[float] = []
+    for t in (existing_sfx_times or []):
+        try:
+            ft = float(t)
+            if math.isfinite(ft):
+                external_occupied.append(ft)
+        except (TypeError, ValueError):
+            continue
+
+    variant_keyframes: dict[str, list[tuple[str, float, float, float, float, float]]] = {
+        # (role, offset_sec, db, max_dur, fade_in, fade_out)
+        "early_like": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.9, 0.03, 0.25),
+            ("click",  0.85, CTA_SFX_CLICK_DB,  0.6, 0.02, 0.15),
+        ],
+        "mid_subscribe": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.9, 0.03, 0.25),
+            ("click",  1.05, CTA_SFX_CLICK_DB,  0.6, 0.02, 0.15),
+            ("bell",   1.95, CTA_SFX_BELL_DB,   1.2, 0.02, 0.35),
+        ],
+        "closing_farewell": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.9, 0.03, 0.25),
+            ("bell",   3.60, CTA_SFX_BELL_DB,   1.2, 0.02, 0.35),
+        ],
+    }
+
+    win = max(0.0, float(collision_window_sec))
+    pick_counters = {"whoosh": 0, "click": 0, "bell": 0}
+    cta_sfx_events: list[dict] = []
+
+    for plan_idx, plan in enumerate(cta_plans):
+        variant = str(plan.get("variant") or "")
+        base_t = max(0.0, float(plan.get("narrationStartSec", 0.0)))
+        cues = variant_keyframes.get(variant, [])
+        card_placed_times: list[float] = []
+
+        for role, offset_sec, eff_db, max_dur, fade_in, fade_out in cues:
+            if role not in valid_role_files:
+                continue
+            cue_t = round(base_t + offset_sec, 4)
+            if any(abs(ext_t - cue_t) <= win for ext_t in external_occupied):
+                continue
+            if any(abs(local_t - cue_t) < 0.35 for local_t in card_placed_times):
+                continue
+
+            cat_name, file_entries = valid_role_files[role]
+            chosen_path, probed_dur = file_entries[pick_counters[role] % len(file_entries)]
+            pick_counters[role] += 1
+            card_placed_times.append(cue_t)
+
+            cta_sfx_events.append({
+                "sceneIndex": -(plan_idx + 1),
+                "categoryId": cat_name,
+                "path": chosen_path,
+                "startSec": cue_t,
+                "durationSec": max_dur,
+                "probedDurationSec": probed_dur,
+                "fadeInSec": fade_in,
+                "fadeOutSec": fade_out,
+                "effectiveDb": eff_db,
+                "isCtaSfx": True,
+                "ctaVariant": variant,
+                "ctaRole": role,
+                "reasonTr": f"CTA {variant} {role} ({cat_name})",
+            })
+
+        external_occupied.extend(card_placed_times)
+
+    return (cta_sfx_events, True)
 
 
 def fmt_time(seconds: float) -> str:
@@ -2976,6 +3334,186 @@ def build_final_video_audio_mux_command(
     return cmd
 
 
+def build_cta_overlay_composite_command(
+    ffmpeg_bin: str,
+    base_video_path: Path,
+    cta_overlays: list[dict],
+    final_output: Path,
+    enc_args: list[str],
+    fps: int = 30,
+    is_concat_list: bool = False,
+    audio_path: Path | None = None,
+    audio_copy: bool = False,
+    aac_encoder: str | None = None,
+    expected_frames: int | None = None,
+    threads: int = 0,
+) -> list[str]:
+    """
+    Builds a zero-drift (`0.0000s` drift) FFmpeg command compositing transparent RGBA `.mov`
+    YouTube CTA overlays onto `base_video_path` using `-itsoffset` + `overlay=eof_action=pass:shortest=0`
+    with exact `between(t, start, end)` gating and `format=yuv420p` (Intel QSV / NVENC / libx264 safe).
+    """
+    valid_overlays: list[dict] = []
+    for ov in (cta_overlays or []):
+        if not isinstance(ov, dict):
+            continue
+        raw_p = ov.get("path")
+        if not raw_p:
+            continue
+        ov_p = Path(raw_p)
+        if not ov_p.is_file():
+            continue
+        start_sec = max(0.0, float(ov.get("globalStartSec", ov.get("startSec", 0.0))))
+        dur_sec = max(0.2, float(ov.get("durationSec", 4.5)))
+        end_sec = max(start_sec + 0.1, float(ov.get("globalEndSec", start_sec + dur_sec)))
+        valid_overlays.append({
+            "path": ov_p,
+            "startSec": start_sec,
+            "endSec": end_sec,
+            "variant": str(ov.get("variant") or "cta"),
+        })
+
+    if not valid_overlays:
+        raise ValueError("build_cta_overlay_composite_command requires at least one valid overlay file.")
+
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+    ]
+    if is_concat_list:
+        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(base_video_path)])
+    else:
+        cmd.extend(["-i", str(base_video_path)])
+
+    has_audio = audio_path is not None and Path(audio_path).is_file()
+    if has_audio:
+        cmd.extend(["-i", str(audio_path)])
+
+    ov_start_idx = 2 if has_audio else 1
+    filter_parts: list[str] = []
+    prev_lbl = "[0:v]"
+    for i, ov in enumerate(valid_overlays):
+        cmd.extend(["-itsoffset", f"{ov['startSec']:.4f}", "-i", str(ov["path"])])
+        in_idx = ov_start_idx + i
+        is_last = i == len(valid_overlays) - 1
+        out_lbl = "[vout]" if is_last else f"[cta_v{i}]"
+        fmt_suffix = ",format=yuv420p" if is_last else ""
+        filter_parts.append(
+            f"{prev_lbl}[{in_idx}:v]"
+            f"overlay=x=0:y=0:eof_action=pass:shortest=0:format=yuv420:"
+            f"enable='between(t,{ov['startSec']:.4f},{ov['endSec']:.4f})'"
+            f"{fmt_suffix}{out_lbl}"
+        )
+        prev_lbl = out_lbl
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "[vout]",
+        *enc_args,
+        "-r", str(max(1, int(fps))),
+        "-vsync", "cfr",
+    ])
+    if threads and threads > 0:
+        cmd.extend(["-threads", str(int(threads))])
+    if expected_frames is not None and int(expected_frames) > 0:
+        cmd.extend(["-frames:v", str(int(expected_frames))])
+
+    if has_audio:
+        cmd.extend(["-map", "1:a:0"])
+        if audio_copy:
+            cmd.extend(["-c:a", "copy"])
+        else:
+            chosen_aac = aac_encoder or detect_aac_encoder(ffmpeg_bin)
+            cmd.extend(["-c:a", chosen_aac, "-ar", "48000", "-ac", "2", "-b:a", "320k"])
+    else:
+        cmd.extend(["-an"])
+
+    if final_output.suffix.lower() != ".mov":
+        cmd.extend(["-movflags", "+faststart"])
+    cmd.append(str(final_output))
+    return cmd
+
+
+def _resolve_youtube_cta_enabled(
+    timeline_data: dict,
+    brand_cfg: dict,
+    studio_defaults_path: Path,
+    cli_no_cta: bool = False,
+) -> bool:
+    """Resolves `youtubeCtaEnabled` (default True) with backward-compatible fallback chain."""
+    if cli_no_cta:
+        return False
+    if "youtubeCtaEnabled" in timeline_data and isinstance(timeline_data["youtubeCtaEnabled"], bool):
+        return bool(timeline_data["youtubeCtaEnabled"])
+    if "youtubeCtaEnabled" in brand_cfg and isinstance(brand_cfg["youtubeCtaEnabled"], bool):
+        return bool(brand_cfg["youtubeCtaEnabled"])
+    if studio_defaults_path.is_file():
+        try:
+            raw_sd = json.loads(studio_defaults_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_sd, dict) and isinstance(raw_sd.get("youtubeCtaEnabled"), bool):
+                return bool(raw_sd["youtubeCtaEnabled"])
+        except Exception:
+            pass
+    return True
+
+
+def _prepare_cached_cta_overlay_files(
+    cta_plans: list[dict],
+    repo_root_dir: Path,
+    ffmpeg_bin: str,
+    fps: int = 30,
+    channel_name_override: str | None = None,
+    farewell_text_override: str | None = None,
+) -> list[dict]:
+    """
+    Ensures cached RGBA `.mov` files exist in `brand-assets/cta-cache/` for each planned CTA
+    and returns enriched overlay dicts containing `path`. Falls back gracefully if Playwright is missing.
+    """
+    if not cta_plans:
+        return []
+    motion_dir = repo_root_dir / "motion-engine"
+    if str(motion_dir) not in sys.path:
+        sys.path.insert(0, str(motion_dir))
+    try:
+        import render_cta_overlays  # noqa: E402
+    except Exception as exc:
+        print(f"[CTA-UYARI] render_cta_overlays modulu yuklenemedi ({exc}) — CTA overlay atlandi.", flush=True)
+        return []
+
+    needed_variants = [str(p["variant"]) for p in cta_plans if p.get("variant")]
+    try:
+        rendered_map = render_cta_overlays.ensure_cta_overlays(
+            variants=needed_variants,
+            cache_dir=repo_root_dir / "brand-assets" / "cta-cache",
+            brand_dir=repo_root_dir / "brand-assets",
+            studio_defaults_path=repo_root_dir / "belgeselci" / "studio-defaults.json",
+            channel_name=channel_name_override,
+            farewell_text=farewell_text_override,
+            fps=fps,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+    except Exception as exc:
+        print(f"[CTA-UYARI] YouTube CTA RGBA overlay hazirlanamadi ({exc}) — temiz video ile devam ediliyor.", flush=True)
+        return []
+
+    enriched: list[dict] = []
+    for p in cta_plans:
+        v = str(p.get("variant") or "")
+        info = rendered_map.get(v)
+        if not info or not info.get("path"):
+            continue
+        ov_path = Path(str(info["path"]))
+        if not ov_path.is_file() or ov_path.stat().st_size <= 0:
+            continue
+        item = dict(p)
+        item["path"] = ov_path
+        item["cached"] = bool(info.get("cached", False))
+        enriched.append(item)
+    return enriched
+
+
 def build_sfx_mux_command(
     ffmpeg_bin: str,
     concat_list_path: Path,
@@ -3088,6 +3626,7 @@ def main() -> None:
     parser.add_argument("--no-audio", action="store_true", help="Ses dosyasi olmadan yalnizca goruntu uret.")
     parser.add_argument("--no-sfx", action="store_true", help="SFX katmanini devre disi birak.")
     parser.add_argument("--no-ai-audio", action="store_true", help="AI video dogal ortam seslerini devre disi birak.")
+    parser.add_argument("--no-cta", action="store_true", help="YouTube RGBA etkilesim animasyonlarini (CTA) devre disi birak.")
     parser.add_argument(
         "--raw-audio-copy",
         action="store_true",
@@ -3510,6 +4049,62 @@ def main() -> None:
     )
     all_real_sfx_events = [*valid_real_sfx_events, *transition_audio_bridges]
 
+    # v4.0-B: Universal Prestige YouTube RGBA Engagement Overlays & Local SFX Sync
+    studio_defaults_path = repo_root_dir / "belgeselci" / "studio-defaults.json"
+    youtube_cta_enabled = _resolve_youtube_cta_enabled(
+        timeline_data=data,
+        brand_cfg=brand_cfg,
+        studio_defaults_path=studio_defaults_path,
+        cli_no_cta=bool(args.no_cta),
+    )
+    cta_chapter_times: list[float] = _normalize_chapter_times(raw_chapter_titles)
+    for tr in transition_plan["transitions"]:
+        if tr.get("reason") == "chapter_start":
+            ch_t = float(tr.get("start_sec", 0.0))
+            if all(abs(ch_t - existing) > 0.5 for existing in cta_chapter_times):
+                cta_chapter_times.append(ch_t)
+    cta_chapter_times.sort()
+
+    planned_cta_overlays = plan_youtube_cta_overlays(
+        narration_dur_sec=float(transition_plan["expected_doc_sec"]),
+        intro_sec=actual_intro_sec,
+        chapter_times_sec=cta_chapter_times,
+        enabled=youtube_cta_enabled,
+    )
+    resolved_cta_overlays: list[dict] = []
+    cta_sfx_events: list[dict] = []
+    cta_sfx_silent_notice_needed = False
+    if planned_cta_overlays:
+        cta_channel_override = str(
+            data.get("channelName") or brand_cfg.get("channelName") or ""
+        ).strip() or None
+        cta_farewell_override = str(
+            data.get("ctaFarewellText") or brand_cfg.get("ctaFarewellText") or ""
+        ).strip() or None
+        resolved_cta_overlays = _prepare_cached_cta_overlay_files(
+            cta_plans=planned_cta_overlays,
+            repo_root_dir=repo_root_dir,
+            ffmpeg_bin=ffmpeg_bin,
+            fps=fps,
+            channel_name_override=cta_channel_override,
+            farewell_text_override=cta_farewell_override,
+        )
+        if resolved_cta_overlays and (not args.no_sfx):
+            sfx_occupied_for_cta = [
+                *existing_sfx_times,
+                *(float(ev["startSec"]) for ev in transition_audio_bridges),
+            ]
+            cta_sfx_events, found_local_cta_sfx = plan_youtube_cta_sfx_events(
+                cta_plans=resolved_cta_overlays,
+                sfx_library_dir=effective_sfx_library_dir,
+                existing_sfx_times=sfx_occupied_for_cta,
+                ffprobe_bin=ffprobe_bin,
+            )
+            if cta_sfx_events:
+                all_real_sfx_events.extend(cta_sfx_events)
+            elif not found_local_cta_sfx:
+                cta_sfx_silent_notice_needed = True
+
     print("=" * 72, flush=True)
     print("Belgesel Studyosu v2.0 - Hibrit Tek-Gecisli 16:9 1080p Render Motoru", flush=True)
     if audio_missing_notice:
@@ -3581,6 +4176,22 @@ def main() -> None:
             f"Gercek SFX   : {len(valid_real_sfx_events)} efekt | Seviye {real_sfx_master_db:.1f} dB{intro_sync_note}",
             flush=True,
         )
+    if resolved_cta_overlays:
+        cta_summary = ", ".join(
+            f"{ov['variant']}@{ov['globalStartSec']:.1f}s" for ov in resolved_cta_overlays
+        )
+        cache_hits = sum(1 for ov in resolved_cta_overlays if ov.get("cached"))
+        print(
+            f"YouTube CTA  : ACIK ({len(resolved_cta_overlays)} RGBA katman: {cta_summary} | "
+            f"onbellek={cache_hits}/{len(resolved_cta_overlays)}, CTA-SFX={len(cta_sfx_events)})",
+            flush=True,
+        )
+        if cta_sfx_silent_notice_needed:
+            print(CTA_SFX_SILENT_NOTICE, flush=True)
+    elif youtube_cta_enabled:
+        print("YouTube CTA  : ACIK (kisa video/uygun aralik yok -> 0 katman)", flush=True)
+    else:
+        print("YouTube CTA  : KAPALI", flush=True)
     print("=" * 72, flush=True)
 
     tmp_dir = base_dir / "_belgesel_render_tmp"
@@ -4177,6 +4788,8 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(valid_real_sfx_events)} gercek SFX ({real_sfx_master_db:.0f} dB)")
             if transition_audio_bridges:
                 mix_desc_parts.append(f"{len(transition_audio_bridges)} gecis ses koprusu")
+            if cta_sfx_events:
+                mix_desc_parts.append(f"{len(cta_sfx_events)} CTA lokal SFX")
             if valid_sfx_events:
                 mix_desc_parts.append(f"{len(valid_sfx_events)} sentetik SFX")
             chapter_swell_times = [
@@ -4186,8 +4799,13 @@ def main() -> None:
             ]
             if chapter_swell_times and valid_music_tracks:
                 mix_desc_parts.append(f"{len(chapter_swell_times)} bolum basi muzik dalgasi (+{BGM_CHAPTER_SWELL_DB:.1f} dB)")
+            video_mode_label = (
+                f"{len(resolved_cta_overlays)} YouTube RGBA CTA katmani ile 0.000s senkron kompozitleniyor"
+                if resolved_cta_overlays
+                else "kayipsiz (-c:v copy) birlestiriliyor"
+            )
             print(
-                f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {' + '.join(mix_desc_parts)} "
+                f"\nTum dilimler {video_mode_label} ve {' + '.join(mix_desc_parts)} "
                 f"uygulaniyor (48kHz Stereo 320k AAC)...",
                 flush=True,
             )
@@ -4212,73 +4830,174 @@ def main() -> None:
                 chapter_swell_times=chapter_swell_times,
                 emit_logs=True,
             )
-            mux_cmd = build_final_video_audio_mux_command(
-                ffmpeg_bin=ffmpeg_bin,
-                concat_list_path=concat_list_path,
-                mastered_audio_path=broadcast_audio_result["mastered_wav"],
-                final_output=final_output,
-                is_concat_list=True,
-            )
+            if resolved_cta_overlays:
+                mux_cmd = build_cta_overlay_composite_command(
+                    ffmpeg_bin=ffmpeg_bin,
+                    base_video_path=concat_list_path,
+                    cta_overlays=resolved_cta_overlays,
+                    final_output=final_output,
+                    enc_args=enc_args,
+                    fps=fps,
+                    is_concat_list=True,
+                    audio_path=broadcast_audio_result["mastered_wav"],
+                    audio_copy=False,
+                    expected_frames=final_total_frames,
+                    threads=max(2, cpu_cores),
+                )
+            else:
+                mux_cmd = build_final_video_audio_mux_command(
+                    ffmpeg_bin=ffmpeg_bin,
+                    concat_list_path=concat_list_path,
+                    mastered_audio_path=broadcast_audio_result["mastered_wav"],
+                    final_output=final_output,
+                    is_concat_list=True,
+                )
         elif audio_path is None:
-            print("\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor...", flush=True)
-            mux_cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-f", "concat",
-                "-safe", "0",
-                "-i", str(concat_list_path),
-                "-c:v", "copy",
-                "-an",
-                "-movflags", "+faststart",
-                str(final_output),
-            ]
+            if resolved_cta_overlays:
+                print(
+                    f"\nTum dilimler {len(resolved_cta_overlays)} YouTube RGBA CTA katmani ile kompozitleniyor...",
+                    flush=True,
+                )
+                mux_cmd = build_cta_overlay_composite_command(
+                    ffmpeg_bin=ffmpeg_bin,
+                    base_video_path=concat_list_path,
+                    cta_overlays=resolved_cta_overlays,
+                    final_output=final_output,
+                    enc_args=enc_args,
+                    fps=fps,
+                    is_concat_list=True,
+                    audio_path=None,
+                    expected_frames=final_total_frames,
+                    threads=max(2, cpu_cores),
+                )
+            else:
+                print("\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor...", flush=True)
+                mux_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-f", "concat",
+                    "-safe", "0",
+                    "-i", str(concat_list_path),
+                    "-c:v", "copy",
+                    "-an",
+                    "-movflags", "+faststart",
+                    str(final_output),
+                ]
         elif final_output.suffix.lower() == ".mov" and audio_path.suffix.lower() in LOSSLESS_AUDIO_EXTS:
-            print(
-                "\nTum dilimler kayipsiz (-c:v copy) ve orijinal PCM ses dokunulmadan (-c:a copy) "
-                "Filmora uyumlu MOV olarak kaydediliyor...",
-                flush=True,
-            )
-            mux_cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-f", "concat",
-                "-safe", "0",
-                "-i", str(concat_list_path),
-                "-i", str(audio_path),
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "copy",
-                str(final_output),
-            ]
+            if resolved_cta_overlays:
+                print(
+                    f"\nTum dilimler {len(resolved_cta_overlays)} YouTube RGBA CTA katmani ile kompozitlenip "
+                    "orijinal PCM ses (-c:a copy) ile Filmora uyumlu MOV olarak kaydediliyor...",
+                    flush=True,
+                )
+                mux_cmd = build_cta_overlay_composite_command(
+                    ffmpeg_bin=ffmpeg_bin,
+                    base_video_path=concat_list_path,
+                    cta_overlays=resolved_cta_overlays,
+                    final_output=final_output,
+                    enc_args=enc_args,
+                    fps=fps,
+                    is_concat_list=True,
+                    audio_path=audio_path,
+                    audio_copy=True,
+                    expected_frames=final_total_frames,
+                    threads=max(2, cpu_cores),
+                )
+            else:
+                print(
+                    "\nTum dilimler kayipsiz (-c:v copy) ve orijinal PCM ses dokunulmadan (-c:a copy) "
+                    "Filmora uyumlu MOV olarak kaydediliyor...",
+                    flush=True,
+                )
+                mux_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-f", "concat",
+                    "-safe", "0",
+                    "-i", str(concat_list_path),
+                    "-i", str(audio_path),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-c:a", "copy",
+                    str(final_output),
+                ]
         else:
-            print(
-                "\nTum dilimler kayipsiz (-c:v copy) ve orijinal ses dokunulmadan (-c:a copy) "
-                "MP4 videoya birlestiriliyor...",
-                flush=True,
-            )
-            mux_cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-f", "concat",
-                "-safe", "0",
-                "-i", str(concat_list_path),
-                "-i", str(audio_path),
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "copy",
-                "-movflags", "+faststart",
-                str(final_output),
-            ]
+            if resolved_cta_overlays:
+                print(
+                    f"\nTum dilimler {len(resolved_cta_overlays)} YouTube RGBA CTA katmani ile kompozitlenip "
+                    "orijinal ses (-c:a copy) ile MP4 videoya kaydediliyor...",
+                    flush=True,
+                )
+                mux_cmd = build_cta_overlay_composite_command(
+                    ffmpeg_bin=ffmpeg_bin,
+                    base_video_path=concat_list_path,
+                    cta_overlays=resolved_cta_overlays,
+                    final_output=final_output,
+                    enc_args=enc_args,
+                    fps=fps,
+                    is_concat_list=True,
+                    audio_path=audio_path,
+                    audio_copy=True,
+                    expected_frames=final_total_frames,
+                    threads=max(2, cpu_cores),
+                )
+            else:
+                print(
+                    "\nTum dilimler kayipsiz (-c:v copy) ve orijinal ses dokunulmadan (-c:a copy) "
+                    "MP4 videoya birlestiriliyor...",
+                    flush=True,
+                )
+                mux_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-f", "concat",
+                    "-safe", "0",
+                    "-i", str(concat_list_path),
+                    "-i", str(audio_path),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    str(final_output),
+                ]
 
-        run_cmd(mux_cmd, "Final video ve ses birlestirme")
+        try:
+            run_cmd(mux_cmd, "Final video ve ses birlestirme")
+        except RuntimeError as gpu_comp_err:
+            if resolved_cta_overlays and is_gpu:
+                print(
+                    f"[UYARI] GPU CTA kompoziti basarisiz ({gpu_comp_err}); CPU libx264 ile yeniden deneniyor...",
+                    flush=True,
+                )
+                _, cpu_fallback_args, _ = detect_video_encoder(ffmpeg_bin, force_cpu=True)
+                fallback_cmd = build_cta_overlay_composite_command(
+                    ffmpeg_bin=ffmpeg_bin,
+                    base_video_path=concat_list_path,
+                    cta_overlays=resolved_cta_overlays,
+                    final_output=final_output,
+                    enc_args=cpu_fallback_args,
+                    fps=fps,
+                    is_concat_list=True,
+                    audio_path=(
+                        broadcast_audio_result["mastered_wav"]
+                        if broadcast_audio_result is not None
+                        else audio_path
+                    ),
+                    audio_copy=(broadcast_audio_result is None and audio_path is not None),
+                    expected_frames=final_total_frames,
+                    threads=max(2, cpu_cores),
+                )
+                run_cmd(fallback_cmd, "Final video ve ses birlestirme (CPU libx264 CTA fallback)")
+            else:
+                raise
 
         # Anlatici sesi beklenen renderlarda volumedetect & final LUFS broadcast raporu ile otomatik dogrula
         if audio_path is not None or valid_music_tracks:

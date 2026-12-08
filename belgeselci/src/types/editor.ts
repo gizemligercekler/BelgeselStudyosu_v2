@@ -197,6 +197,7 @@ export interface BrandPackagingConfig {
   musicFadeDownSec?: number;
   musicFadeUpSec?: number;
   musicOutroFadeOutSec?: number;
+  youtubeCtaEnabled?: boolean;
 }
 
 export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
@@ -230,6 +231,7 @@ export interface StudioDefaults {
   brandOutroSec: number;
   brandMusicEnabled: boolean;
   brandMusicDuckDb: number;
+  youtubeCtaEnabled: boolean;
   zoomRate: number; // percent per second (0.25 => 0.25%/sn <=> 0.0025 decimal/sn)
   playerVolume: number; // 0..1
   playerMuted: boolean;
@@ -239,6 +241,8 @@ export interface StudioDefaults {
   sfxVolumeDb?: number;
   brandOutroTitle?: string;
   brandOutroSubtitle?: string;
+  channelName?: string;
+  ctaFarewellText?: string;
   llmProvider?: LlmProviderMode;
   alignmentModel?: string;
   customLlmBaseUrl?: string;
@@ -259,6 +263,7 @@ export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   brandOutroSec: 10,
   brandMusicEnabled: true,
   brandMusicDuckDb: -24,
+  youtubeCtaEnabled: true,
   zoomRate: 0.25,
   playerVolume: 1.0,
   playerMuted: false,

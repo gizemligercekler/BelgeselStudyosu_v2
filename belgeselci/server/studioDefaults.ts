@@ -22,6 +22,7 @@ export interface StudioDefaults {
   brandOutroSec: number;
   brandMusicEnabled: boolean;
   brandMusicDuckDb: number;
+  youtubeCtaEnabled: boolean;
   zoomRate: number; // percent per second, e.g. 0.25 => 0.25%/sn (0.0025 decimal/sn)
   playerVolume: number; // 0..1
   playerMuted: boolean;
@@ -32,6 +33,8 @@ export interface StudioDefaults {
   sfxVolumeDb?: number;
   brandOutroTitle?: string;
   brandOutroSubtitle?: string;
+  channelName?: string;
+  ctaFarewellText?: string;
   llmProvider?: StudioLlmProviderMode;
   alignmentModel?: string;
   customLlmBaseUrl?: string;
@@ -52,6 +55,7 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   brandOutroSec: 10,
   brandMusicEnabled: true,
   brandMusicDuckDb: -24,
+  youtubeCtaEnabled: true,
   zoomRate: 0.25,
   playerVolume: 1.0,
   playerMuted: false,
@@ -131,6 +135,9 @@ export function sanitizeStudioDefaultsPatch(
   if (typeof obj.brandMusicEnabled === 'boolean') {
     out.brandMusicEnabled = obj.brandMusicEnabled;
   }
+  if (typeof obj.youtubeCtaEnabled === 'boolean') {
+    out.youtubeCtaEnabled = obj.youtubeCtaEnabled;
+  }
   if (obj.brandMusicDuckDb !== undefined) {
     const n = Number(obj.brandMusicDuckDb);
     if (Number.isFinite(n)) {
@@ -176,6 +183,10 @@ export function sanitizeStudioDefaultsPatch(
   if (outroTitle !== undefined) out.brandOutroTitle = outroTitle;
   const outroSubtitle = sanitizeOptionalString(obj.brandOutroSubtitle, 160);
   if (outroSubtitle !== undefined) out.brandOutroSubtitle = outroSubtitle;
+  const channelName = sanitizeOptionalString(obj.channelName, 80);
+  if (channelName !== undefined) out.channelName = channelName;
+  const ctaFarewellText = sanitizeOptionalString(obj.ctaFarewellText, 120);
+  if (ctaFarewellText !== undefined) out.ctaFarewellText = ctaFarewellText;
 
   if (
     obj.llmProvider === 'gemini' ||

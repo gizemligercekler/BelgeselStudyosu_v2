@@ -1,0 +1,1227 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>YouTube Prestige CTA Overlay v4.0-B — BelgeselStudyosu</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: transparent !important;
+    background-color: transparent !important;
+    color: #F4EFE6;
+    font-family: "Segoe UI", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: transparent !important;
+    pointer-events: none;
+  }
+
+  .variant-root {
+    display: none;
+    position: absolute;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+  .variant-root.is-active {
+    display: block;
+  }
+
+  /* =====================================================================
+     COMMON PRESTIGE GLASS & BRUSHED LIQUID-GOLD DNA
+     ===================================================================== */
+  .cta-glass {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(
+      148deg,
+      rgba(16, 18, 25, 0.91) 0%,
+      rgba(12, 14, 19, 0.88) 58%,
+      rgba(9, 10, 14, 0.92) 100%
+    );
+    border: 1px solid rgba(245, 184, 46, 0.48);
+    box-shadow:
+      0 20px 52px rgba(0, 0, 0, 0.58),
+      0 4px 18px rgba(0, 0, 0, 0.44),
+      0 0 28px rgba(245, 184, 46, 0.12),
+      inset 0 1px 0 rgba(255, 232, 174, 0.22),
+      inset 0 -1px 0 rgba(245, 184, 46, 0.14);
+  }
+
+  /* Deterministic left-to-right liquid-gold specular sheen */
+  .specular-sheen {
+    position: absolute;
+    top: -45%;
+    left: 0;
+    width: 180px;
+    height: 190%;
+    background: linear-gradient(
+      90deg,
+      rgba(255, 236, 178, 0) 0%,
+      rgba(245, 184, 46, 0.10) 28%,
+      rgba(255, 245, 210, 0.34) 50%,
+      rgba(245, 184, 46, 0.10) 72%,
+      rgba(255, 236, 178, 0) 100%
+    );
+    transform: translate3d(-260px, 0, 0) skewX(-22deg);
+    pointer-events: none;
+    z-index: 6;
+    opacity: 0;
+  }
+
+  .gold-top-accent {
+    position: absolute;
+    top: 0;
+    left: 24px;
+    right: 24px;
+    height: 1px;
+    background: linear-gradient(
+      90deg,
+      rgba(245, 184, 46, 0) 0%,
+      rgba(255, 224, 138, 0.72) 50%,
+      rgba(245, 184, 46, 0) 100%
+    );
+    pointer-events: none;
+    z-index: 7;
+  }
+
+  .pill-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    height: 48px;
+    padding: 0 22px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(245, 184, 46, 0.28);
+    color: #EAE4D7;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: 0.025em;
+    white-space: nowrap;
+    will-change: transform, background, border-color, color, box-shadow;
+  }
+
+  .pill-icon {
+    width: 21px;
+    height: 21px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pill-icon svg {
+    width: 21px;
+    height: 21px;
+    display: block;
+  }
+
+  /* =====================================================================
+     VARIANT 1: EARLY LIKE (4.5s — Bottom Right: bottom 68px, right 56px)
+     ===================================================================== */
+  #rootEarlyLike {
+    right: 56px;
+    bottom: 68px;
+  }
+
+  .early-shell {
+    position: relative;
+    padding: 18px 20px;
+  }
+
+  .early-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 20px;
+    border-radius: 22px;
+  }
+
+  .early-divider {
+    width: 1px;
+    height: 30px;
+    background: linear-gradient(
+      180deg,
+      rgba(245, 184, 46, 0) 0%,
+      rgba(245, 184, 46, 0.44) 50%,
+      rgba(245, 184, 46, 0) 100%
+    );
+  }
+
+  .like-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .like-spark-layer {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+    z-index: 12;
+  }
+
+  .spark-dot {
+    position: absolute;
+    width: 7px;
+    height: 7px;
+    margin-left: -3.5px;
+    margin-top: -3.5px;
+    border-radius: 50%;
+    background: radial-gradient(circle, #FFF8DC 0%, #F5B82E 60%, rgba(245, 184, 46, 0) 100%);
+    box-shadow: 0 0 10px rgba(245, 184, 46, 0.92);
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .hype-ring-pulse {
+    position: absolute;
+    inset: -3px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(245, 184, 46, 0.85);
+    opacity: 0;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+
+  /* =====================================================================
+     VARIANT 2: MID SUBSCRIBE (5.5s — Bottom Right: bottom 68px, right 56px)
+     ===================================================================== */
+  #rootMidSubscribe {
+    right: 56px;
+    bottom: 68px;
+  }
+
+  .mid-card {
+    width: 536px;
+    border-radius: 22px;
+    padding: 16px 20px 14px 18px;
+  }
+
+  .mid-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    position: relative;
+    z-index: 4;
+  }
+
+  .mid-brand {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .medallion-ring {
+    position: relative;
+    width: 52px;
+    height: 52px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    padding: 2px;
+    background: linear-gradient(135deg, #FFE49B 0%, #F5B82E 48%, #9B6816 100%);
+    box-shadow:
+      0 0 18px rgba(245, 184, 46, 0.34),
+      0 4px 12px rgba(0, 0, 0, 0.6);
+  }
+
+  .medallion-inner {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    overflow: hidden;
+    background: radial-gradient(circle at 42% 35%, #24190F 0%, #0C0D12 78%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #channelLogoImg {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+  }
+  #channelLogoImg.is-ready {
+    display: block;
+  }
+
+  #channelMonogram {
+    font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #FAD275;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.8);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #channelMonogram.is-hidden {
+    display: none;
+  }
+
+  .mid-channel-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .mid-channel-name {
+    font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: #FAF3E3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.2;
+  }
+
+  .mid-channel-kicker {
+    margin-top: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(245, 184, 46, 0.82);
+  }
+
+  .mid-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .sub-btn {
+    position: relative;
+    overflow: hidden;
+    height: 44px;
+    min-width: 158px;
+    padding: 0 18px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    background: linear-gradient(135deg, #FFD875 0%, #F5B82E 52%, #D49218 100%);
+    color: #120F08;
+    border: 1px solid rgba(255, 238, 186, 0.72);
+    box-shadow: 0 6px 20px rgba(245, 184, 46, 0.28);
+    will-change: transform, background, color, border-color, box-shadow;
+  }
+
+  .sub-ripple {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 24px;
+    height: 24px;
+    margin-left: -12px;
+    margin-top: -12px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(255, 252, 232, 0.82) 0%, rgba(245, 184, 46, 0.35) 55%, rgba(245, 184, 46, 0) 100%);
+    opacity: 0;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+
+  .sub-label-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    z-index: 2;
+  }
+
+  .bell-btn {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(245, 184, 46, 0.30);
+    color: #D9D2C4;
+    will-change: background, border-color, color, box-shadow;
+  }
+
+  .bell-svg-wrap {
+    width: 22px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transform-origin: 50% 18%;
+    will-change: transform;
+  }
+
+  .bell-waves {
+    position: absolute;
+    inset: -7px;
+    pointer-events: none;
+    opacity: 0;
+  }
+
+  .mid-bottom-strip {
+    margin-top: 13px;
+    padding-top: 10px;
+    border-top: 1px solid rgba(245, 184, 46, 0.18);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    position: relative;
+    z-index: 4;
+  }
+
+  .micro-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    color: rgba(232, 226, 214, 0.72);
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    will-change: color, background, border-color, transform;
+  }
+
+  .micro-tag svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+
+  .micro-sep {
+    color: rgba(245, 184, 46, 0.45);
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  /* =====================================================================
+     VARIANT 3: CLOSING FAREWELL (7.0s — Bottom Center: bottom 84px)
+     ===================================================================== */
+  #rootClosingFarewell {
+    left: 50%;
+    bottom: 84px;
+    transform: translate3d(-50%, 0, 0);
+  }
+
+  .closing-card {
+    min-width: 820px;
+    max-width: 1060px;
+    border-radius: 26px;
+    padding: 22px 38px 22px 38px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+
+  .closing-gold-rule {
+    width: 170px;
+    height: 1.5px;
+    margin-bottom: 14px;
+    background: linear-gradient(
+      90deg,
+      rgba(245, 184, 46, 0) 0%,
+      rgba(255, 226, 146, 0.92) 50%,
+      rgba(245, 184, 46, 0) 100%
+    );
+    transform-origin: center;
+    will-change: transform, opacity;
+  }
+
+  .closing-farewell-text {
+    font-family: Georgia, "Palatino Linotype", "Times New Roman", serif;
+    font-size: 30px;
+    font-weight: 500;
+    letter-spacing: 0.035em;
+    line-height: 1.25;
+    color: #FFF7E4;
+    text-shadow: 0 3px 18px rgba(0, 0, 0, 0.72);
+    margin-bottom: 18px;
+    position: relative;
+    z-index: 4;
+  }
+
+  .closing-capsules-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    position: relative;
+    z-index: 4;
+  }
+
+  .closing-cap {
+    height: 44px;
+    padding: 0 20px;
+    font-size: 15.5px;
+    gap: 9px;
+  }
+
+  .closing-cap .pill-icon,
+  .closing-cap .pill-icon svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .closing-bell-spark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: 2px;
+    transform-origin: 50% 18%;
+    will-change: transform, opacity;
+  }
+
+  .closing-bell-spark svg {
+    width: 16px;
+    height: 16px;
+    display: block;
+  }
+</style>
+</head>
+<body>
+  <div id="stage" class="stage">
+
+    <!-- ===============================================================
+         VARIANT 1: EARLY LIKE (4.5s — Bottom Right)
+         =============================================================== -->
+    <div id="rootEarlyLike" class="variant-root">
+      <div class="early-shell">
+        <div class="cta-glass early-card">
+          <div class="gold-top-accent"></div>
+          <div id="earlySheen" class="specular-sheen"></div>
+
+          <div class="like-wrap">
+            <div id="earlyLikePill" class="pill-btn">
+              <span class="pill-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path id="earlyThumbFill" d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3zm0 0l3.7-6.3A1.7 1.7 0 0 1 13.8 4.8L13 10h6.1a2 2 0 0 1 1.96 2.38l-1.2 6.2A2.2 2.2 0 0 1 17.7 20.5H7" fill="rgba(245,184,46,0)"/>
+                </svg>
+              </span>
+              <span>Beğen</span>
+            </div>
+            <div id="likeSparkLayer" class="like-spark-layer">
+              <span class="spark-dot" data-idx="0"></span>
+              <span class="spark-dot" data-idx="1"></span>
+              <span class="spark-dot" data-idx="2"></span>
+              <span class="spark-dot" data-idx="3"></span>
+              <span class="spark-dot" data-idx="4"></span>
+              <span class="spark-dot" data-idx="5"></span>
+            </div>
+          </div>
+
+          <div class="early-divider"></div>
+
+          <div id="earlyHypePill" class="pill-btn">
+            <div id="earlyHypeRing" class="hype-ring-pulse"></div>
+            <span class="pill-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2.5l2.35 5.65L20 10.5l-5.65 2.35L12 18.5l-2.35-5.65L4 10.5l5.65-2.35L12 2.5z" fill="currentColor" fill-opacity="0.18"/>
+                <path d="M18.5 3.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8.8-1.9z" fill="currentColor" stroke="none"/>
+              </svg>
+            </span>
+            <span>Hype'la</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===============================================================
+         VARIANT 2: MID SUBSCRIBE (5.5s — Bottom Right)
+         =============================================================== -->
+    <div id="rootMidSubscribe" class="variant-root">
+      <div class="cta-glass mid-card">
+        <div class="gold-top-accent"></div>
+        <div id="midSheen" class="specular-sheen"></div>
+
+        <div class="mid-top-row">
+          <div class="mid-brand">
+            <div class="medallion-ring">
+              <div class="medallion-inner">
+                <img id="channelLogoImg" alt="" src="{{SCENE_IMAGE}}" />
+                <div id="channelMonogram">SK</div>
+              </div>
+            </div>
+            <div class="mid-channel-meta">
+              <div id="midChannelName" class="mid-channel-name">Sümer Kronikleri</div>
+              <div class="mid-channel-kicker">YENİ BÖLÜMLER</div>
+            </div>
+          </div>
+
+          <div class="mid-actions">
+            <div id="midSubBtn" class="sub-btn">
+              <div id="midSubRipple" class="sub-ripple"></div>
+              <span class="sub-label-wrap">
+                <span id="midSubCheck" style="display:none;align-items:center;">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"></polyline>
+                  </svg>
+                </span>
+                <span id="midSubText">Abone Ol</span>
+              </span>
+            </div>
+
+            <div id="midBellBtn" class="bell-btn">
+              <svg id="midBellWaves" class="bell-waves" viewBox="0 0 58 58" fill="none">
+                <path d="M9 22C6.5 26 6.5 32 9 36" stroke="#F5B82E" stroke-width="1.8" stroke-linecap="round"/>
+                <path d="M49 22C51.5 26 51.5 32 49 36" stroke="#F5B82E" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+              <div id="midBellSwing" class="bell-svg-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+                </svg>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="mid-bottom-strip">
+          <span id="midTagLike" class="micro-tag">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3zm0 0l3.7-6.3A1.7 1.7 0 0 1 13.8 4.8L13 10h6.1a2 2 0 0 1 1.96 2.38l-1.2 6.2A2.2 2.2 0 0 1 17.7 20.5H7"/>
+            </svg>
+            <span>Beğen</span>
+          </span>
+          <span class="micro-sep">·</span>
+          <span id="midTagHype" class="micro-tag">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2.5l2.35 5.65L20 10.5l-5.65 2.35L12 18.5l-2.35-5.65L4 10.5l5.65-2.35L12 2.5z"/>
+            </svg>
+            <span>Hype'la</span>
+          </span>
+          <span class="micro-sep">·</span>
+          <span id="midTagShare" class="micro-tag">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7"></path>
+              <polyline points="16 6 12 2 8 6"></polyline>
+              <line x1="12" y1="2" x2="12" y2="15"></line>
+            </svg>
+            <span>Paylaş</span>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===============================================================
+         VARIANT 3: CLOSING FAREWELL (7.0s — Bottom Center)
+         =============================================================== -->
+    <div id="rootClosingFarewell" class="variant-root">
+      <div class="cta-glass closing-card">
+        <div class="gold-top-accent"></div>
+        <div id="closingSheen" class="specular-sheen"></div>
+
+        <div id="closingRule" class="closing-gold-rule"></div>
+        <div id="closingFarewellText" class="closing-farewell-text">Bir sonraki bölümde görüşmek üzere</div>
+
+        <div class="closing-capsules-row">
+          <div id="closeCapLike" class="pill-btn closing-cap">
+            <span class="pill-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3zm0 0l3.7-6.3A1.7 1.7 0 0 1 13.8 4.8L13 10h6.1a2 2 0 0 1 1.96 2.38l-1.2 6.2A2.2 2.2 0 0 1 17.7 20.5H7"/>
+              </svg>
+            </span>
+            <span>Beğen</span>
+          </div>
+
+          <div id="closeCapHype" class="pill-btn closing-cap">
+            <span class="pill-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2.5l2.35 5.65L20 10.5l-5.65 2.35L12 18.5l-2.35-5.65L4 10.5l5.65-2.35L12 2.5z"/>
+              </svg>
+            </span>
+            <span>Hype'la</span>
+          </div>
+
+          <div id="closeCapShare" class="pill-btn closing-cap">
+            <span class="pill-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7"></path>
+                <polyline points="16 6 12 2 8 6"></polyline>
+                <line x1="12" y1="2" x2="12" y2="15"></line>
+              </svg>
+            </span>
+            <span>Paylaş</span>
+          </div>
+
+          <div id="closeCapSub" class="pill-btn closing-cap">
+            <span class="pill-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                <circle cx="8.5" cy="7" r="4"></circle>
+                <line x1="20" y1="8" x2="20" y2="14"></line>
+                <line x1="23" y1="11" x2="17" y2="11"></line>
+              </svg>
+            </span>
+            <span>Abone Ol</span>
+            <span id="closingBellSpark" class="closing-bell-spark">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+              </svg>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  const SCENE_IMAGE_TOKEN = "{{" + "SCENE_IMAGE" + "}}";
+  const DEFAULT_CHANNEL_NAME = "Sümer Kronikleri";
+  const DEFAULT_FAREWELL_TEXT = "Bir sonraki bölümde görüşmek üzere";
+  const VARIANT_DEFAULTS = {
+    early_like: 4.5,
+    mid_subscribe: 5.5,
+    closing_farewell: 7.0,
+  };
+
+  let activeVariant = "early_like";
+  let activeDuration = 4.5;
+
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function lerp(a, b, k) {
+    return a + (b - a) * k;
+  }
+
+  function easeOutCubic(x) {
+    const t = clamp01(x);
+    return 1 - Math.pow(1 - t, 3);
+  }
+
+  function easeInCubic(x) {
+    const t = clamp01(x);
+    return t * t * t;
+  }
+
+  function easeOutBack(x) {
+    const t = clamp01(x);
+    const c1 = 1.45;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  function smoothstep(e0, e1, x) {
+    const t = clamp01((x - e0) / (e1 - e0 || 1));
+    return t * t * (3 - 2 * t);
+  }
+
+  function mixRgb(r1, g1, b1, r2, g2, b2, k) {
+    const t = clamp01(k);
+    const r = Math.round(lerp(r1, r2, t));
+    const g = Math.round(lerp(g1, g2, t));
+    const b = Math.round(lerp(b1, b2, t));
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+
+  function mixRgba(r1, g1, b1, a1, r2, g2, b2, a2, k) {
+    const t = clamp01(k);
+    const r = Math.round(lerp(r1, r2, t));
+    const g = Math.round(lerp(g1, g2, t));
+    const b = Math.round(lerp(b1, b2, t));
+    const a = lerp(a1, a2, t);
+    return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+  }
+
+  function isValidLogoUri(uri) {
+    const clean = String(uri || "").trim();
+    return Boolean(clean && clean !== SCENE_IMAGE_TOKEN && !clean.includes(SCENE_IMAGE_TOKEN));
+  }
+
+  function buildMonogram(name) {
+    const words = String(name || DEFAULT_CHANNEL_NAME)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (words.length >= 2) {
+      return (words[0].charAt(0) + words[1].charAt(0)).toLocaleUpperCase("tr-TR");
+    }
+    if (words.length === 1) {
+      return words[0].slice(0, 2).toLocaleUpperCase("tr-TR");
+    }
+    return "SK";
+  }
+
+  function applyChannelLogo(uri, channelName) {
+    const img = document.getElementById("channelLogoImg");
+    const mono = document.getElementById("channelMonogram");
+    if (mono) {
+      mono.textContent = buildMonogram(channelName);
+    }
+    if (!img) return;
+    const clean = String(uri || "").trim();
+    if (isValidLogoUri(clean)) {
+      window.__CTA_LOGO_EXPECTED__ = true;
+      window.__CTA_LOGO_READY__ = false;
+      const markReady = function () {
+        if (img.complete && img.naturalWidth > 0) {
+          img.classList.add("is-ready");
+          if (mono) mono.classList.add("is-hidden");
+          if (typeof img.decode === "function") {
+            img.decode().catch(function () {}).finally(function () {
+              window.__CTA_LOGO_READY__ = true;
+            });
+          } else {
+            window.__CTA_LOGO_READY__ = true;
+          }
+        }
+      };
+      img.onload = markReady;
+      img.onerror = function () {
+        window.__CTA_LOGO_READY__ = false;
+        img.classList.remove("is-ready");
+        if (mono) mono.classList.remove("is-hidden");
+      };
+      if (img.getAttribute("src") !== clean) {
+        img.src = clean;
+      }
+      if (img.complete && img.naturalWidth > 0) {
+        markReady();
+      }
+    } else {
+      window.__CTA_LOGO_EXPECTED__ = false;
+      window.__CTA_LOGO_READY__ = true;
+      img.removeAttribute("src");
+      img.classList.remove("is-ready");
+      if (mono) mono.classList.remove("is-hidden");
+    }
+  }
+
+  function applySpecularSweep(el, t, startSec, endSec, travelPx) {
+    if (!el) return;
+    const p = clamp01((t - startSec) / Math.max(0.001, endSec - startSec));
+    if (t < startSec || t > endSec) {
+      el.style.opacity = "0";
+      el.style.transform = `translate3d(-240px, 0, 0) skewX(-22deg)`;
+      return;
+    }
+    const env = Math.sin(p * Math.PI);
+    const x = lerp(-240, travelPx, easeOutCubic(p));
+    el.style.opacity = (env * 0.92).toFixed(3);
+    el.style.transform = `translate3d(${x.toFixed(1)}px, 0, 0) skewX(-22deg)`;
+  }
+
+  function styleGoldCapsule(el, lit, pulseBoost) {
+    if (!el) return;
+    const k = clamp01(lit);
+    const pb = clamp01(pulseBoost || 0);
+    el.style.background = mixRgba(255, 255, 255, 0.055, 245, 184, 46, 0.96, k);
+    el.style.borderColor = mixRgba(245, 184, 46, 0.28, 255, 232, 166, 0.96, Math.max(k, pb));
+    el.style.color = mixRgb(234, 228, 215, 18, 15, 9, k);
+    const glowAlpha = Math.max(k * 0.42, pb * 0.50);
+    const glowSpread = lerp(0, 26, Math.max(k, pb));
+    el.style.boxShadow =
+      glowAlpha > 0.01
+        ? `0 6px 22px rgba(245, 184, 46, ${glowAlpha.toFixed(3)}), 0 0 ${glowSpread.toFixed(1)}px rgba(245, 184, 46, ${(glowAlpha * 0.72).toFixed(3)})`
+        : "none";
+  }
+
+  function styleSoftGoldCapsule(el, glowK) {
+    if (!el) return;
+    const k = clamp01(glowK);
+    el.style.background = mixRgba(255, 255, 255, 0.055, 245, 184, 46, 0.24, k);
+    el.style.borderColor = mixRgba(245, 184, 46, 0.28, 245, 184, 46, 0.95, k);
+    el.style.color = mixRgb(234, 228, 215, 255, 232, 162, k);
+    el.style.boxShadow =
+      k > 0.01
+        ? `0 0 ${(24 * k).toFixed(1)}px rgba(245, 184, 46, ${(0.36 * k).toFixed(3)}), inset 0 0 ${(14 * k).toFixed(1)}px rgba(245, 184, 46, ${(0.22 * k).toFixed(3)})`
+        : "none";
+  }
+
+  /* =====================================================================
+     RENDERER 1: early_like (4.5s)
+     ===================================================================== */
+  const SPARK_SPECS = [
+    { angleDeg: -145, dist: 56, size: 6.5 },
+    { angleDeg: -102, dist: 48, size: 7.5 },
+    { angleDeg: -52,  dist: 52, size: 6.0 },
+    { angleDeg: 18,   dist: 58, size: 7.0 },
+    { angleDeg: 138,  dist: 54, size: 6.0 },
+    { angleDeg: 175,  dist: 60, size: 7.2 },
+  ];
+
+  function renderEarlyLike(t, dur) {
+    const root = document.getElementById("rootEarlyLike");
+    if (!root) return;
+
+    const enterP = easeOutCubic(clamp01(t / 0.55));
+    const exitStart = Math.max(0.6, dur - 0.65);
+    const exitP = t > exitStart ? easeInCubic(clamp01((t - exitStart) / (dur - exitStart))) : 0;
+
+    const tx = lerp(92, 0, enterP) + lerp(0, 76, exitP);
+    const opacity = enterP * (1 - exitP);
+    root.style.opacity = opacity.toFixed(4);
+    root.style.transform = `translate3d(${tx.toFixed(2)}px, 0, 0)`;
+
+    // Specular sheen sweep across glass card
+    applySpecularSweep(document.getElementById("earlySheen"), t, 0.35, 1.85, 520);
+
+    // 0.8–1.5s: Beğen transforms to liquid-gold (#F5B82E) + 6 deterministic golden particles
+    const likeLit = easeOutCubic(clamp01((t - 0.80) / 0.42));
+    const pressPulse = t >= 0.78 && t <= 1.25
+      ? Math.sin(clamp01((t - 0.78) / 0.47) * Math.PI)
+      : 0;
+    const likeScale = 1 + 0.075 * pressPulse;
+    const likePill = document.getElementById("earlyLikePill");
+    if (likePill) {
+      styleGoldCapsule(likePill, likeLit, pressPulse);
+      likePill.style.transform = `scale(${likeScale.toFixed(4)})`;
+    }
+    const thumbFill = document.getElementById("earlyThumbFill");
+    if (thumbFill) {
+      thumbFill.setAttribute("fill", `rgba(18, 15, 9, ${(likeLit * 0.25).toFixed(3)})`);
+    }
+
+    // 6 deterministic golden spark particles around Beğen (0.85s..1.65s)
+    const sparkP = clamp01((t - 0.85) / 0.78);
+    const sparkDots = document.querySelectorAll("#likeSparkLayer .spark-dot");
+    for (let i = 0; i < sparkDots.length; i++) {
+      const dot = sparkDots[i];
+      const spec = SPARK_SPECS[i % SPARK_SPECS.length];
+      if (t < 0.85 || t > 1.72) {
+        dot.style.opacity = "0";
+        dot.style.transform = "translate3d(0, 0, 0) scale(0.1)";
+        continue;
+      }
+      const rad = (spec.angleDeg * Math.PI) / 180;
+      const travel = easeOutCubic(sparkP) * spec.dist;
+      const sx = Math.cos(rad) * travel;
+      const sy = Math.sin(rad) * travel;
+      const shimmer = 0.72 + 0.28 * Math.sin(sparkP * Math.PI * 3 + i * 1.1);
+      const env = Math.sin(sparkP * Math.PI);
+      const sc = lerp(0.55, 1.15, Math.sin(sparkP * Math.PI * 0.85)) * (1 - sparkP * 0.35);
+      dot.style.width = `${spec.size}px`;
+      dot.style.height = `${spec.size}px`;
+      dot.style.opacity = (env * shimmer).toFixed(3);
+      dot.style.transform = `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${sc.toFixed(3)})`;
+    }
+
+    // 1.8–2.8s: Hype'la badge glows with elegant golden pulse
+    const hypeU = clamp01((t - 1.80) / 1.00);
+    const hypeWave = t >= 1.80 && t <= 2.85 ? Math.sin(hypeU * Math.PI) : 0;
+    const hypeLinger = t > 2.85 ? 0.32 * (1 - exitP) : smoothstep(1.80, 2.30, t) * 0.32;
+    const hypeGlow = Math.max(hypeWave, hypeLinger);
+    const hypePill = document.getElementById("earlyHypePill");
+    if (hypePill) {
+      styleSoftGoldCapsule(hypePill, hypeGlow);
+      const hScale = 1 + 0.045 * hypeWave;
+      hypePill.style.transform = `scale(${hScale.toFixed(4)})`;
+    }
+    const hypeRing = document.getElementById("earlyHypeRing");
+    if (hypeRing) {
+      if (t >= 1.85 && t <= 2.75) {
+        const rp = clamp01((t - 1.85) / 0.85);
+        const rScale = lerp(1.0, 1.16, easeOutCubic(rp));
+        const rAlpha = (1 - rp) * Math.sin(clamp01(rp * 3) * Math.PI * 0.5) * 0.78;
+        hypeRing.style.opacity = rAlpha.toFixed(3);
+        hypeRing.style.transform = `scale(${rScale.toFixed(4)})`;
+      } else {
+        hypeRing.style.opacity = "0";
+        hypeRing.style.transform = "scale(1)";
+      }
+    }
+  }
+
+  /* =====================================================================
+     RENDERER 2: mid_subscribe (5.5s)
+     ===================================================================== */
+  function renderMidSubscribe(t, dur) {
+    const root = document.getElementById("rootMidSubscribe");
+    if (!root) return;
+
+    const enterP = easeOutCubic(clamp01(t / 0.60));
+    const exitStart = Math.max(0.7, dur - 0.65);
+    const exitP = t > exitStart ? easeInCubic(clamp01((t - exitStart) / (dur - exitStart))) : 0;
+
+    const tx = lerp(108, 0, enterP) + lerp(0, 88, exitP);
+    const opacity = enterP * (1 - exitP);
+    root.style.opacity = opacity.toFixed(4);
+    root.style.transform = `translate3d(${tx.toFixed(2)}px, 0, 0)`;
+
+    applySpecularSweep(document.getElementById("midSheen"), t, 0.35, 1.95, 760);
+
+    // 1.0–1.7s: Golden "Abone Ol" -> ripple -> "✓ Abone Olundu"
+    const subBtn = document.getElementById("midSubBtn");
+    const subText = document.getElementById("midSubText");
+    const subCheck = document.getElementById("midSubCheck");
+    const subRipple = document.getElementById("midSubRipple");
+
+    const subTransition = smoothstep(1.05, 1.55, t);
+    const isSubscribed = t >= 1.24;
+    if (subText) {
+      subText.textContent = isSubscribed ? "Abone Olundu" : "Abone Ol";
+    }
+    if (subCheck) {
+      subCheck.style.display = isSubscribed ? "inline-flex" : "none";
+    }
+    if (subBtn) {
+      const clickDip = t >= 0.98 && t <= 1.38
+        ? -0.055 * Math.sin(clamp01((t - 0.98) / 0.40) * Math.PI)
+        : 0;
+      const settlePop = t >= 1.38 && t <= 1.72
+        ? 0.03 * Math.sin(clamp01((t - 1.38) / 0.34) * Math.PI)
+        : 0;
+      const s = 1 + clickDip + settlePop;
+      subBtn.style.transform = `scale(${s.toFixed(4)})`;
+
+      if (subTransition < 0.5) {
+        subBtn.style.background = "linear-gradient(135deg, #FFD875 0%, #F5B82E 52%, #D49218 100%)";
+        subBtn.style.color = "#120F08";
+        subBtn.style.borderColor = "rgba(255, 238, 186, 0.72)";
+        subBtn.style.boxShadow = "0 6px 20px rgba(245, 184, 46, 0.28)";
+      } else {
+        const k = clamp01((subTransition - 0.5) * 2);
+        subBtn.style.background = mixRgba(245, 184, 46, 0.85, 245, 184, 46, 0.16, k);
+        subBtn.style.color = mixRgb(18, 15, 8, 248, 206, 108, k);
+        subBtn.style.borderColor = mixRgba(255, 238, 186, 0.72, 245, 184, 46, 0.65, k);
+        subBtn.style.boxShadow = `0 0 ${(18 * k).toFixed(1)}px rgba(245, 184, 46, ${(0.22 * k).toFixed(3)})`;
+      }
+    }
+    if (subRipple) {
+      if (t >= 1.00 && t <= 1.68) {
+        const rp = clamp01((t - 1.00) / 0.68);
+        const rScale = lerp(0.4, 8.2, easeOutCubic(rp));
+        const rOpacity = (1 - rp) * 0.78;
+        subRipple.style.opacity = rOpacity.toFixed(3);
+        subRipple.style.transform = `scale(${rScale.toFixed(3)})`;
+      } else {
+        subRipple.style.opacity = "0";
+        subRipple.style.transform = "scale(0.4)";
+      }
+    }
+
+    // 1.9–2.9s: Bell swings with damped pendulum (±16° deterministic sine) & glows in liquid gold
+    const bellBtn = document.getElementById("midBellBtn");
+    const bellSwing = document.getElementById("midBellSwing");
+    const bellWaves = document.getElementById("midBellWaves");
+    const bellLit = smoothstep(1.88, 2.15, t);
+    let bellAngle = 0;
+    let waveOpacity = 0;
+    if (t >= 1.90 && t <= 2.95) {
+      const u = clamp01((t - 1.90) / 1.05);
+      // Exact damped pendulum starting at ±16°
+      bellAngle = 16.0 * Math.exp(-3.0 * u) * Math.sin(u * Math.PI * 5.0);
+      waveOpacity = Math.sin(u * Math.PI) * 0.92;
+    }
+    if (bellSwing) {
+      bellSwing.style.transform = `rotate(${bellAngle.toFixed(2)}deg)`;
+    }
+    if (bellWaves) {
+      bellWaves.style.opacity = waveOpacity.toFixed(3);
+    }
+    if (bellBtn) {
+      bellBtn.style.background = mixRgba(255, 255, 255, 0.055, 245, 184, 46, 0.22, bellLit);
+      bellBtn.style.borderColor = mixRgba(245, 184, 46, 0.30, 245, 184, 46, 0.92, bellLit);
+      bellBtn.style.color = mixRgb(217, 210, 196, 245, 184, 46, bellLit);
+      bellBtn.style.boxShadow =
+        bellLit > 0.01
+          ? `0 0 ${(22 * bellLit).toFixed(1)}px rgba(245, 184, 46, ${(0.42 * bellLit).toFixed(3)})`
+          : "none";
+    }
+
+    // 3.0–4.3s: Bottom strip micro-labels "Beğen · Hype'la · Paylaş" highlight left-to-right in gold
+    const tagDefs = [
+      { id: "midTagLike",  start: 3.00, end: 3.55 },
+      { id: "midTagHype",  start: 3.42, end: 3.96 },
+      { id: "midTagShare", start: 3.82, end: 4.35 },
+    ];
+    for (let i = 0; i < tagDefs.length; i++) {
+      const def = tagDefs[i];
+      const tagEl = document.getElementById(def.id);
+      if (!tagEl) continue;
+      const activePeak = t >= def.start && t <= def.end
+        ? Math.sin(clamp01((t - def.start) / (def.end - def.start)) * Math.PI)
+        : 0;
+      const linger = t > def.end ? 0.45 : smoothstep(def.start, def.start + 0.25, t) * 0.45;
+      const k = Math.max(activePeak, linger);
+      tagEl.style.color = mixRgb(212, 206, 194, 245, 184, 46, k);
+      tagEl.style.background = mixRgba(245, 184, 46, 0, 245, 184, 46, 0.16, activePeak);
+      tagEl.style.borderColor = mixRgba(245, 184, 46, 0, 245, 184, 46, 0.56, activePeak);
+      tagEl.style.transform = `scale(${(1 + 0.045 * activePeak).toFixed(4)})`;
+    }
+  }
+
+  /* =====================================================================
+     RENDERER 3: closing_farewell (7.0s — Bottom Center)
+     ===================================================================== */
+  function renderClosingFarewell(t, dur) {
+    const root = document.getElementById("rootClosingFarewell");
+    if (!root) return;
+
+    const enterP = easeOutCubic(clamp01(t / 0.72));
+    const exitStart = Math.max(1.0, dur - 0.80);
+    const exitP = t > exitStart ? easeInCubic(clamp01((t - exitStart) / (dur - exitStart))) : 0;
+
+    const ty = lerp(28, 0, enterP) + lerp(0, 12, exitP);
+    const opacity = enterP * (1 - exitP);
+    root.style.opacity = opacity.toFixed(4);
+    root.style.transform = `translate3d(-50%, ${ty.toFixed(2)}px, 0)`;
+
+    const ruleEl = document.getElementById("closingRule");
+    if (ruleEl) {
+      const ruleP = easeOutCubic(clamp01((t - 0.12) / 0.65));
+      ruleEl.style.opacity = ruleP.toFixed(3);
+      ruleEl.style.transform = `scaleX(${ruleP.toFixed(4)})`;
+    }
+
+    // Two gentle specular sweeps across the wide closing bar
+    if (t <= 3.0) {
+      applySpecularSweep(document.getElementById("closingSheen"), t, 0.55, 2.35, 1180);
+    } else {
+      applySpecularSweep(document.getElementById("closingSheen"), t, 4.10, 5.85, 1180);
+    }
+
+    // 4 engagement capsules illuminate sequentially in gold (1.0s -> 4.5s)
+    const capDefs = [
+      { id: "closeCapLike",  start: 1.00, end: 1.95 },
+      { id: "closeCapHype",  start: 1.85, end: 2.80 },
+      { id: "closeCapShare", start: 2.70, end: 3.65 },
+      { id: "closeCapSub",   start: 3.55, end: 4.55 },
+    ];
+    for (let i = 0; i < capDefs.length; i++) {
+      const def = capDefs[i];
+      const el = document.getElementById(def.id);
+      if (!el) continue;
+      const peak = t >= def.start && t <= def.end
+        ? Math.sin(clamp01((t - def.start) / (def.end - def.start)) * Math.PI)
+        : 0;
+      const settled = t > def.end ? 0.34 : smoothstep(def.start, def.start + 0.35, t) * 0.34;
+      const isLastSub = i === 3;
+
+      if (isLastSub) {
+        const subFill = smoothstep(def.start, def.start + 0.45, t);
+        styleGoldCapsule(el, subFill * 0.92, peak);
+        el.style.transform = `scale(${(1 + 0.05 * peak).toFixed(4)})`;
+      } else {
+        const glow = Math.max(peak, settled);
+        styleSoftGoldCapsule(el, glow);
+        el.style.transform = `scale(${(1 + 0.045 * peak).toFixed(4)})`;
+      }
+    }
+
+    // Subtle bell sparkle on Abone Ol capsule (3.65s..4.75s)
+    const bellSpark = document.getElementById("closingBellSpark");
+    if (bellSpark) {
+      if (t >= 3.65 && t <= 4.75) {
+        const bu = clamp01((t - 3.65) / 1.10);
+        const angle = 15.0 * Math.exp(-2.8 * bu) * Math.sin(bu * Math.PI * 5.0);
+        bellSpark.style.transform = `rotate(${angle.toFixed(2)}deg) scale(${(1 + 0.14 * Math.sin(bu * Math.PI)).toFixed(3)})`;
+      } else {
+        bellSpark.style.transform = "rotate(0deg) scale(1)";
+      }
+    }
+  }
+
+  function activateVariantDom(variant) {
+    const map = {
+      early_like: "rootEarlyLike",
+      mid_subscribe: "rootMidSubscribe",
+      closing_farewell: "rootClosingFarewell",
+    };
+    const keys = Object.keys(map);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const el = document.getElementById(map[k]);
+      if (el) {
+        if (k === variant) {
+          el.classList.add("is-active");
+        } else {
+          el.classList.remove("is-active");
+        }
+      }
+    }
+  }
+
+  window.initMotion = function (data) {
+    const d = data || window.__MOTION_DATA__ || {};
+    const rawVariant = String(d.variant || "early_like").trim().toLowerCase();
+    activeVariant = VARIANT_DEFAULTS[rawVariant] ? rawVariant : "early_like";
+    activeDuration = Number(d.durationSec) > 0 ? Number(d.durationSec) : VARIANT_DEFAULTS[activeVariant];
+
+    const channelName = String(d.channelName || DEFAULT_CHANNEL_NAME).trim() || DEFAULT_CHANNEL_NAME;
+    const farewellText = String(d.farewellText || DEFAULT_FAREWELL_TEXT).trim() || DEFAULT_FAREWELL_TEXT;
+
+    const chNameEl = document.getElementById("midChannelName");
+    if (chNameEl) chNameEl.textContent = channelName;
+
+    const farewellEl = document.getElementById("closingFarewellText");
+    if (farewellEl) farewellEl.textContent = farewellText;
+
+    const imgEl = document.getElementById("channelLogoImg");
+    const inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
+    const resolvedLogo =
+      (isValidLogoUri(d.logoPath) ? d.logoPath : "") ||
+      (isValidLogoUri(d.imageDataUri) ? d.imageDataUri : "") ||
+      (isValidLogoUri(d.imagePath) ? d.imagePath : "") ||
+      (isValidLogoUri(inlineSrc) ? inlineSrc : "");
+    applyChannelLogo(resolvedLogo, channelName);
+
+    activateVariantDom(activeVariant);
+    window.setTime(0, activeDuration);
+  };
+
+  window.setTime = function (t, duration) {
+    const dur = Number(duration) > 0 ? Number(duration) : activeDuration;
+    const time = Math.max(0, Number(t) || 0);
+    if (activeVariant === "early_like") {
+      renderEarlyLike(time, dur);
+    } else if (activeVariant === "mid_subscribe") {
+      renderMidSubscribe(time, dur);
+    } else {
+      renderClosingFarewell(time, dur);
+    }
+  };
+
+  window.addEventListener("DOMContentLoaded", function () {
+    window.initMotion(window.__MOTION_DATA__ || {});
+  });
+})();
+</script>
+</body>
+</html>

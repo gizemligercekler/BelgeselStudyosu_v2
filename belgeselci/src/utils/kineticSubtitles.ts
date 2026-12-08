@@ -53,6 +53,8 @@ export interface KineticSubtitleBuildOptions {
   minWordsPerGroup?: number;
   /** Maximum characters per single-line cue group in `all` mode (default 42). */
   maxCharsPerGroup?: number;
+  /** Exclude generic closing/farewell/subscribe CTA sentences in the final N seconds of `highlights` mode (default 15.0s). */
+  closingFarewellGuardSec?: number;
 }
 
 export interface KineticAssOptions {
@@ -198,6 +200,22 @@ const DATE_NUMBER_STAT_RE =
   /(m\.?\s*ö\.?|m\.?\s*s\.?|%|yüzde|\b\d+(?:[.,]\d+)?\b|\b(bin|milyon|milyar|yüzyıl|asır|yıl önce|kilometre|metre|ton|kat daha)\b)/i;
 const THESIS_EMPHASIS_RE =
   /([!…]|\b(en eski|en büyük|en gizemli|insanlık|gizem|sır|mucize|devrim|imkansız|inanılmaz|tamamen|asla|kayıp|keşif|kanıt|felaket|değiştirdi|yok oldu|yıktı|yırttı|başlattı|çöktü|doğdu|sıradışı|olağanüstü|tarihi|dönüm noktası|geride kalıyor|bambaşka|artık|her şey|kaderi|hakikat)\b)/i;
+
+/**
+ * v4.0-B: Matches generic closing / farewell / YouTube engagement CTA sentences
+ * so `highlights` mode never places a kinetic subtitle over the lower-center
+ * `closing_farewell` prestige glass bar during the final 15 seconds.
+ */
+const CLOSING_FAREWELL_CTA_RE =
+  /(?:izledi(?:ğin|ğiniz)\s+için\s+teşekkür|belgesel(?:imiz)?i\s+izledi(?:ğin|ğiniz)|abone\s+ol(?:mayı|un|ursanız|arak|up)?|bildirim(?:leri)?\s+aç|zil(?:i|e)?\s+(?:aç|tıkla|bas)|beğen(?:meyi|ip|in)?\s+(?:ve|unutma|hype|paylaş)|videoyu\s+beğen|hype'?la|yorum(?:larda|lara)?\s+(?:yaz|belirt|paylaş|unutma)|bir\s+sonraki\s+(?:bölümde|videoda|belgeselde|yolculukta)\s+görüşmek|görüşmek\s+üzere|hoşça\s+kal(?:ın)?|esen\s+kal(?:ın)?|kendinize\s+iyi\s+bakın|kanala\s+(?:abone|destek)|bizi\s+takip\s+et)/i;
+
+export function isClosingFarewellCtaSentence(text: string): boolean {
+  const clean = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return false;
+  return CLOSING_FAREWELL_CTA_RE.test(clean);
+}
 
 function roundMs(sec: number): number {
   return Math.round(Math.max(0, sec) * 1000) / 1000;
@@ -649,14 +667,22 @@ export function getKineticHighlightCandidates(
   const chapterAvoidWindowSec = Math.max(0, options.chapterAvoidWindowSec ?? 4.0);
   const minHighlightGapSec = Math.max(0, options.minHighlightGapSec ?? 16.0);
   const maxAutoHighlights = Math.max(1, Math.min(30, options.maxAutoHighlights ?? 22));
+  const closingFarewellGuardSec = Math.max(0, options.closingFarewellGuardSec ?? 15.0);
   const selectionMap = options.highlightSelection || {};
 
   const { words } = extractTimedWordsFromSegments(segments);
   if (words.length === 0) return [];
 
+  const lastWordEndSec = words[words.length - 1].endSec;
+  const lastSceneEndSec =
+    options.scenes && options.scenes.length > 0
+      ? Math.max(...options.scenes.map((s) => (Number.isFinite(s.endSec) ? s.endSec : 0)))
+      : 0;
+  const effectiveClosingEndSec = Math.max(lastWordEndSec, lastSceneEndSec);
+  const closingGuardStartSec = Math.max(0, effectiveClosingEndSec - closingFarewellGuardSec);
   const totalSpanSec = Math.max(
     1,
-    words[words.length - 1].endSec - words[0].startSec
+    lastWordEndSec - words[0].startSec
   );
   const utterances = splitWordsIntoUtterances(words);
 
@@ -688,6 +714,17 @@ export function getKineticHighlightCandidates(
       !forceOn &&
       (isTextHeavyDocumentScene(scene) ||
         overlapsTextHeavyDocumentScene(startSec, endSec, options.scenes))
+    ) {
+      continue;
+    }
+
+    // v4.0-B: Never select generic closing/farewell/subscribe CTA sentences in the final 15s
+    // so lower-center kinetic subtitles never collide with `closing_farewell` glass bar.
+    if (
+      !forceOn &&
+      closingFarewellGuardSec > 0 &&
+      endSec >= closingGuardStartSec &&
+      isClosingFarewellCtaSentence(text)
     ) {
       continue;
     }

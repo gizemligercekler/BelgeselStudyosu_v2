@@ -81,6 +81,7 @@ BUILTIN_TEMPLATES = {
     "living_photo",
     "brand_intro",
     "brand_outro",
+    "youtube_cta_overlay",
 }
 CINEMA_ACTORS_JS_PATH = TEMPLATES_DIR / "cinema_actors.js"
 
@@ -387,9 +388,9 @@ def sanitize_motion_payload_text(
     if tpl.endswith(".html"):
         tpl = tpl[:-5]
 
-    if tpl in ("brand_intro", "brand_outro"):
-        # Preserve user-authored channel intro/outro closing text verbatim (trim only)
-        for text_key in ("title", "subtitle", "outroTitle", "outroSubtitle"):
+    if tpl in ("brand_intro", "brand_outro", "youtube_cta_overlay"):
+        # Preserve user-authored channel intro/outro/CTA text verbatim (trim only)
+        for text_key in ("title", "subtitle", "outroTitle", "outroSubtitle", "channelName", "farewellText"):
             if text_key in payload and payload[text_key] is not None:
                 payload[text_key] = re.sub(r"\s+", " ", str(payload[text_key])).strip()
         return payload

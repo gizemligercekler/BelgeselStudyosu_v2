@@ -6,6 +6,7 @@ import {
   findActiveKineticState,
   generateKineticAss,
   getKineticHighlightCandidates,
+  isClosingFarewellCtaSentence,
 } from '../src/utils/kineticSubtitles';
 import {
   ChapterTitleEntry,
@@ -525,8 +526,43 @@ function runTest4_DoubleTextGuardOnHighlighterDocScenes(): void {
   console.log('✓ Test 4 geçti: highlighter_doc çift-metin koruması + force_on istisnası');
 }
 
+function runTest5_ClosingFarewellExcludedFromHighlightsLast15Sec(): void {
+  const segments: TranscriptSegment[] = [
+    { startSec: 12.0, endSec: 16.0, text: 'İlk medeniyet bu vadide yükseldi.' },
+    { startSec: 55.0, endSec: 59.0, text: 'Peki bu sır nasıl çözüldü?' },
+    // Inside last 15s (end=120s -> guard starts at 105s): genuine editorial sentence MUST remain allowed
+    { startSec: 105.5, endSec: 109.0, text: 'İnsanlık tarihi burada yeniden yazıldı!' },
+    // Inside last 15s: generic closing/farewell/CTA sentences MUST be excluded in highlights mode
+    { startSec: 110.0, endSec: 113.5, text: 'Belgeselimizi izlediğin için teşekkürler.' },
+    { startSec: 114.0, endSec: 117.0, text: 'Yeni bölümler için abone olmayı unutma!' },
+    { startSec: 117.2, endSec: 120.0, text: 'Bir sonraki bölümde görüşmek üzere.' },
+  ];
+
+  assert.equal(isClosingFarewellCtaSentence('Belgeselimizi izlediğin için teşekkürler.'), true);
+  assert.equal(isClosingFarewellCtaSentence('Yeni bölümler için abone olmayı unutma!'), true);
+  assert.equal(isClosingFarewellCtaSentence('Bir sonraki bölümde görüşmek üzere.'), true);
+  assert.equal(isClosingFarewellCtaSentence('İnsanlık tarihi burada yeniden yazıldı!'), false);
+
+  const candidates = getKineticHighlightCandidates(segments);
+  const highlights = buildKineticCueGroups(segments, { mode: 'highlights' });
+
+  for (const list of [candidates, highlights]) {
+    assert.ok(
+      !list.some((g) => /teşekkürler|abone olmayı|görüşmek üzere/i.test(g.text)),
+      `Son 15sn kapanış veda/CTA cümleleri highlights moduna girmemeli: ${JSON.stringify(list.map((x) => x.text))}`
+    );
+  }
+  assert.ok(
+    candidates.some((g) => g.text.includes('İnsanlık tarihi burada yeniden yazıldı!')),
+    'Son 15sn içindeki gerçek editoryal tez cümlesi korunmalı'
+  );
+
+  console.log('✓ Test 5 geçti: v4.0-B son 15sn kapanış teşekkür/abone/veda cümleleri highlights modundan dışlandı');
+}
+
 runTest1_SingleCapsuleThreeLayerAssAndTurkishChars();
 runTest2_SegmentOnlyZeroAiInterpolationFallback();
 runTest3_CompleteSentencesOnlyNoFragmentsAndUserCheckboxes();
 runTest4_DoubleTextGuardOnHighlighterDocScenes();
+runTest5_ClosingFarewellExcludedFromHighlightsLast15Sec();
 console.log('\nTÜM KİNETİK ALTYAZI TESTLERİ BAŞARIYLA GEÇTİ!');

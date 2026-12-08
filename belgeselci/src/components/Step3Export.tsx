@@ -1226,7 +1226,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         effectiveKineticSubtitles ? kineticSubtitleMode : 'off',
         effectiveKineticSubtitles,
         effectiveBrandPackaging,
-        effectiveRealSfxConfig
+        effectiveRealSfxConfig,
+        studioDefaults?.youtubeCtaEnabled !== false
       );
 
       const startedRes = await startFinalProjectRender(slug, {
