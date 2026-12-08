@@ -87,6 +87,33 @@ CHAPTER_BRIDGE_DB = -18.0
 EDITORIAL_BRIDGE_DB = -21.0
 TRANSITION_SFX_COLLISION_WINDOW_SEC = 1.5
 
+# v3.9-B: Broadcast Audio Engineer (-14 LUFS YouTube Master, Auto BGM Norm, Breathing Sidechain, Vocal EQ)
+BROADCAST_TARGET_LUFS = -14.0
+BROADCAST_TARGET_TP = -1.0
+BROADCAST_TARGET_LRA = 11.0
+VOICE_TARGET_LUFS = -15.5
+VOICE_GAIN_MIN_DB = -12.0
+VOICE_GAIN_MAX_DB = 14.0
+VOICE_HIGHPASS_HZ = 75
+VOICE_LIMITER_DB = -1.2
+BGM_TARGET_LUFS = -15.5
+BGM_GAIN_MIN_DB = -18.0
+BGM_GAIN_MAX_DB = 18.0
+BGM_BREATHING_FLOOR_DB = -13.5
+BGM_DEFAULT_LEGACY_DUCK_DB = -24.0
+BGM_USER_TRIM_MIN_DB = -8.0
+BGM_USER_TRIM_MAX_DB = 6.0
+BGM_VOCAL_EQ_FREQ_HZ = 1800
+BGM_VOCAL_EQ_Q = 0.9
+BGM_VOCAL_EQ_GAIN_DB = -4.0
+BGM_SIDECHAIN_THRESHOLD = 0.025
+BGM_SIDECHAIN_RATIO = 4.5
+BGM_SIDECHAIN_ATTACK_MS = 90.0
+BGM_SIDECHAIN_RELEASE_MS = 950.0
+BGM_SIDECHAIN_KNEE = 4.0
+NARRATION_CLIPPING_WARN_TP = -0.2
+NARRATION_TOO_QUIET_WARN_LUFS = -32.0
+
 
 def _extract_scene_template(scene: dict | None) -> str:
     """Extracts normalized motion/visual template name from a scene dict (raw or parsed)."""
@@ -1506,6 +1533,235 @@ def resolve_project_narrator_audio(audio_name: str, base_dir: Path) -> Path | No
     return None
 
 
+def _parse_loudnorm_float(value: object) -> float | None:
+    """Safely parses an FFmpeg loudnorm JSON numeric string into a finite float (or None)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(str(value).strip())
+        if math.isfinite(parsed):
+            return parsed
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def parse_loudnorm_json(ffmpeg_output: str) -> dict:
+    """
+    Extracts and parses the JSON metrics block emitted by FFmpeg's
+    `loudnorm=...:print_format=json` filter. Never raises; returns `valid=False`
+    for silent (`-inf`) or unparseable output.
+    """
+    fallback = {
+        "valid": False,
+        "input_i": None,
+        "input_tp": None,
+        "input_lra": None,
+        "input_thresh": None,
+        "output_i": None,
+        "output_tp": None,
+        "output_lra": None,
+        "output_thresh": None,
+        "target_offset": None,
+        "normalization_type": "",
+        "raw": {},
+    }
+    if not ffmpeg_output:
+        return fallback
+
+    # Locate the last JSON object containing "input_i"
+    matches = list(re.finditer(r"\{[^{}]*\"input_i\"[^{}]*\}", ffmpeg_output, flags=re.DOTALL))
+    if not matches:
+        return fallback
+
+    raw_json_str = matches[-1].group(0)
+    try:
+        raw_obj = json.loads(raw_json_str)
+    except Exception:
+        return fallback
+
+    if not isinstance(raw_obj, dict):
+        return fallback
+
+    input_i = _parse_loudnorm_float(raw_obj.get("input_i"))
+    input_tp = _parse_loudnorm_float(raw_obj.get("input_tp"))
+    input_lra = _parse_loudnorm_float(raw_obj.get("input_lra"))
+    input_thresh = _parse_loudnorm_float(raw_obj.get("input_thresh"))
+    output_i = _parse_loudnorm_float(raw_obj.get("output_i"))
+    output_tp = _parse_loudnorm_float(raw_obj.get("output_tp"))
+    output_lra = _parse_loudnorm_float(raw_obj.get("output_lra"))
+    output_thresh = _parse_loudnorm_float(raw_obj.get("output_thresh"))
+    target_offset = _parse_loudnorm_float(raw_obj.get("target_offset"))
+    norm_type = str(raw_obj.get("normalization_type") or "").strip().lower()
+
+    return {
+        "valid": input_i is not None,
+        "input_i": input_i,
+        "input_tp": input_tp,
+        "input_lra": input_lra,
+        "input_thresh": input_thresh,
+        "output_i": output_i,
+        "output_tp": output_tp,
+        "output_lra": output_lra,
+        "output_thresh": output_thresh,
+        "target_offset": target_offset,
+        "normalization_type": norm_type,
+        "raw": raw_obj,
+    }
+
+
+def measure_audio_loudness(
+    ffmpeg_bin: str,
+    audio_path: Path,
+    target_i: float = BROADCAST_TARGET_LUFS,
+    target_tp: float = BROADCAST_TARGET_TP,
+    target_lra: float = BROADCAST_TARGET_LRA,
+) -> dict:
+    """
+    Measures ITU-R BS.1770 / EBU R128 loudness (Integrated LUFS, True Peak dBTP,
+    LRA, threshold, offset) using FFmpeg `loudnorm=print_format=json -f null -`.
+    Safely handles silent (`-inf`) or unreadable files without raising.
+    """
+    fallback = parse_loudnorm_json("")
+    if not audio_path:
+        return fallback
+    try:
+        p = Path(audio_path)
+        if not p.is_file() or p.stat().st_size <= 0:
+            return fallback
+    except OSError:
+        return fallback
+
+    af = f"loudnorm=I={target_i:.1f}:TP={target_tp:.1f}:LRA={target_lra:.1f}:print_format=json"
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-i", str(p),
+        "-vn",
+        "-af", af,
+        "-f", "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except Exception:
+        return fallback
+
+    combined = f"{res.stderr or ''}\n{res.stdout or ''}"
+    parsed = parse_loudnorm_json(combined)
+    return parsed
+
+
+def analyze_narration_health(loudness_info: dict | None, emit_print: bool = True) -> list[str]:
+    """
+    Proactively checks source narration loudness & true peak for recording issues
+    (digital clipping or excessively quiet input) and logs clear `[AUDIO-WARN]` messages.
+    """
+    warnings: list[str] = []
+    info = loudness_info if isinstance(loudness_info, dict) else {}
+    input_i = info.get("input_i")
+    input_tp = info.get("input_tp")
+    valid = bool(info.get("valid", False))
+
+    if not valid or input_i is None:
+        warnings.append(
+            "[AUDIO-WARN] Kaynak anlatım sesi ölçülemedi veya tamamen sessiz (I=-inf LUFS) — güvenli fallback uygulanıyor"
+        )
+    else:
+        if input_tp is not None and float(input_tp) > NARRATION_CLIPPING_WARN_TP:
+            warnings.append(
+                f"[AUDIO-WARN] Kaynak anlatım sesinde kırpılma (clipping) tespit edildi (TP={float(input_tp):.2f} dBTP)"
+            )
+        if float(input_i) < NARRATION_TOO_QUIET_WARN_LUFS:
+            warnings.append(
+                f"[AUDIO-WARN] Kaynak anlatım sesi aşırı düşük (I={float(input_i):.2f} LUFS) — otomatik broadcast eşitleme uygulanıyor"
+            )
+
+    if emit_print:
+        for w in warnings:
+            print(w, flush=True)
+    return warnings
+
+
+def compute_safe_gain_db(
+    measured_i: float | None,
+    target_i: float,
+    min_db: float,
+    max_db: float,
+) -> float:
+    """Computes clamped linear gain (dB) to reach `target_i` LUFS; returns 0.0 for invalid input."""
+    if measured_i is None:
+        return 0.0
+    try:
+        m = float(measured_i)
+        if not math.isfinite(m):
+            return 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    delta = float(target_i) - m
+    return max(float(min_db), min(float(max_db), delta))
+
+
+def compute_bgm_breathing_floor_db(
+    music_duck_db: float = BGM_DEFAULT_LEGACY_DUCK_DB,
+    user_offset_db: float | None = None,
+) -> float:
+    """
+    Computes the BGM narration breathing floor (default -13.5 dB when `music_duck_db == -24.0`).
+    Preserves backward compatibility with UI `musicDuckDb` offsets as a safe trim.
+    """
+    if user_offset_db is not None:
+        try:
+            raw_trim = float(user_offset_db)
+            if not math.isfinite(raw_trim):
+                raw_trim = 0.0
+        except (TypeError, ValueError):
+            raw_trim = 0.0
+    else:
+        try:
+            raw_trim = float(music_duck_db) - BGM_DEFAULT_LEGACY_DUCK_DB
+            if not math.isfinite(raw_trim):
+                raw_trim = 0.0
+        except (TypeError, ValueError):
+            raw_trim = 0.0
+    safe_trim = max(BGM_USER_TRIM_MIN_DB, min(BGM_USER_TRIM_MAX_DB, raw_trim))
+    return max(-24.0, min(-4.0, BGM_BREATHING_FLOOR_DB + safe_trim))
+
+
+def format_broadcast_master_report(
+    voice_orig_lufs: float | None,
+    bgm_orig_lufs: float | None,
+    final_lufs: float | None,
+    final_tp: float | None,
+    target_lufs: float = BROADCAST_TARGET_LUFS,
+    target_tp: float = BROADCAST_TARGET_TP,
+) -> str:
+    """Formats the single-line `[AUDIO-MASTER]` broadcast summary report."""
+    v_str = f"{voice_orig_lufs:.2f}" if voice_orig_lufs is not None else "N/A"
+    b_str = f"{bgm_orig_lufs:.2f}" if bgm_orig_lufs is not None else "N/A"
+    f_str = f"{final_lufs:.2f}" if final_lufs is not None else "N/A"
+    tp_str = f"{final_tp:.2f}" if final_tp is not None else "N/A"
+    is_ok = (
+        final_lufs is not None
+        and abs(final_lufs - target_lufs) <= 1.5
+        and final_tp is not None
+        and final_tp <= target_tp + 0.25
+    )
+    status = "YouTube Broadcast OK" if is_ok else "Check Audio Levels"
+    return (
+        f"[AUDIO-MASTER] VoiceOrig={v_str} LUFS | BGMOrig={b_str} LUFS | "
+        f"FinalMaster={f_str} LUFS | TruePeak={tp_str} dBTP | Status={status}"
+    )
+
+
 def verify_output_audio_level(
     ffmpeg_bin: str,
     media_path: Path,
@@ -1869,43 +2125,43 @@ def prepare_brand_clip_segment(
     return out_path
 
 
-def build_sfx_mux_command(
+def _build_broadcast_audio_filtergraph(
     ffmpeg_bin: str,
-    concat_list_path: Path,
     audio_path: Path | None,
     sfx_events: list[dict],
     total_video_sec: float,
-    final_output: Path,
-    filter_script_path: Path | None = None,
-    is_concat_list: bool = True,
-    aac_encoder: str | None = None,
+    start_input_idx: int,
     ai_audio_events: list[dict] | None = None,
     real_sfx_events: list[dict] | None = None,
     intro_offset_sec: float = 0.0,
     doc_end_sec: float | None = None,
     outro_sec: float = 0.0,
     music_tracks: list[dict] | None = None,
-    music_duck_db: float = -24.0,
+    music_duck_db: float = BGM_DEFAULT_LEGACY_DUCK_DB,
+    music_volume_offset_db: float | None = None,
     music_intro_full_db: float = -1.5,
     music_fade_down_sec: float = 1.3,
-    music_fade_up_sec: float = 1.5,
+    music_fade_up_sec: float = 1.2,
     music_outro_fade_out_sec: float = 2.5,
-) -> list[str]:
+    voice_loudness: dict | None = None,
+    bgm_loudness_map: dict[str, dict] | None = None,
+    apply_final_limiter: bool = False,
+    tap_music_bus: bool = False,
+) -> tuple[list[str], list[str], dict]:
     """
-    Rock-solid 2-stage audio mixer via `-filter_complex_script` (immune to Windows CLI limits):
-      Stage 1A: Formats & mixes optional AI video natural ambient audio (with atrim + atempo +
-                0.45s fade-in + 0.55s fade-out + volume + adelay) into `[ambient_bus]`.
-      Stage 1B: Formats & mixes optional synthetic SFX (with volume + adelay, <=16 groups)
-                into `[sfx_bus]`.
-      Stage 1B2: Formats & mixes optional Real Cinematic SFX (`sfx-library/`) with atrim +
-                 afade in/out + volume + Intro-synced adelay (<=16 groups) into `[real_sfx_bus]`.
-      Stage 1C: Stitches & crossfades optional multi-track background music (`acrossfade=d=3`)
-                and applies smooth ducking envelope (full Intro -> ducked Narration -> full Outro
-                -> tail fade-out) into `[music_bus]`.
-      Stage 2 : Preserves full-strength narrator audio (`volume=1.0`, delayed by `intro_offset_sec`
-                and padded to exact `total_video_sec`) and mixes `[narr]` with active buses using
-                `amix=inputs=K:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95`
-                -> 48kHz Stereo 320k AAC.
+    Constructs input arguments and filter_complex stages for the v3.9-B 4-stage
+    broadcast audio mixing pipeline:
+      1) Narration prep (ZERO duration change — no silenceremove):
+         highpass=75Hz + linear gain to -15.5 LUFS (clamped [-12, +14] dB) +
+         transparent safety alimiter (-1.2 dB, level=false) + exact +introSec adelay.
+      2) BGM auto-normalization to -15.5 LUFS per track (keeping 00:00.0 leading
+         silenceremove & multi-track acrossfade) + Intro/Outro/Breathing-Floor (-13.5 dB)
+         cosine envelope + Narration Vocal EQ Pocket (1800 Hz, Q=0.9, -4.0 dB) +
+         anti-pumping breathing sidechaincompress (threshold=0.025, ratio=4.5,
+         attack=90ms, release=950ms, knee=4.0) + 2.5s tail fade-out.
+      3) AI ambient audio, synthetic SFX, and real/v3.8-B transition SFX bridges
+         with +introSec sync, folded cleanly with amix=normalize=0.
+      4) Bus sum into `[aout]` (float32 headroom for 2-pass linear -14.0 LUFS master).
     """
     ambient_list = list(ai_audio_events or [])
     real_sfx_list = list(real_sfx_events or [])
@@ -1919,49 +2175,97 @@ def build_sfx_mux_command(
         else max(safe_intro_sec, safe_total_sec - safe_outro_sec)
     )
 
-    cmd: list[str] = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-loglevel", "error",
-    ]
-    if is_concat_list:
-        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_list_path)])
-    else:
-        cmd.extend(["-i", str(concat_list_path)])
-
+    input_args: list[str] = []
     filter_parts: list[str] = []
-    next_in_idx = 1
+    next_in_idx = int(start_input_idx)
 
-    # Narrator input (or explicit silence ONLY when --no-audio was requested)
+    # Measure narration loudness if not pre-supplied
+    eff_voice_loudness: dict | None = None
+    voice_gain_db = 0.0
     if audio_path is not None:
-        cmd.extend(["-i", str(audio_path)])
+        eff_voice_loudness = (
+            voice_loudness
+            if isinstance(voice_loudness, dict)
+            else measure_audio_loudness(ffmpeg_bin, audio_path)
+        )
+        voice_gain_db = compute_safe_gain_db(
+            eff_voice_loudness.get("input_i"),
+            VOICE_TARGET_LUFS,
+            VOICE_GAIN_MIN_DB,
+            VOICE_GAIN_MAX_DB,
+        )
+
+    # Measure unique BGM tracks (cached per resolved path)
+    measured_bgm: dict[str, dict] = dict(bgm_loudness_map or {})
+    bgm_orig_values: list[float] = []
+    bgm_norm_gains: dict[str, float] = {}
+    for tr in music_list:
+        tr_path = Path(tr["path"])
+        key = str(tr_path.resolve())
+        if key not in measured_bgm:
+            pre_lufs = tr.get("measuredLufs")
+            if pre_lufs is not None:
+                try:
+                    pf = float(pre_lufs)
+                    if math.isfinite(pf):
+                        measured_bgm[key] = {"valid": True, "input_i": pf, "input_tp": None}
+                except (TypeError, ValueError):
+                    pass
+        if key not in measured_bgm:
+            measured_bgm[key] = measure_audio_loudness(ffmpeg_bin, tr_path)
+        b_i = measured_bgm[key].get("input_i")
+        if b_i is not None and math.isfinite(float(b_i)):
+            bgm_orig_values.append(float(b_i))
+        bgm_norm_gains[key] = compute_safe_gain_db(
+            b_i,
+            BGM_TARGET_LUFS,
+            BGM_GAIN_MIN_DB,
+            BGM_GAIN_MAX_DB,
+        )
+
+    use_sidechain = bool(music_list and audio_path is not None)
+
+    # Stage 1: Narrator voice prep (ZERO duration change: never silenceremove!)
+    if audio_path is not None:
+        input_args.extend(["-i", str(audio_path)])
         narr_in_idx = next_in_idx
         next_in_idx += 1
         narr_steps = [
             "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
-            "volume=1.0",
+            f"highpass=f={VOICE_HIGHPASS_HZ}",
+            f"volume={voice_gain_db:.3f}dB",
+            f"alimiter=limit={VOICE_LIMITER_DB:.1f}dB:attack=5:release=50:level=false",
             "asetpts=PTS-STARTPTS",
         ]
         if safe_intro_sec > 0.001:
             intro_ms = int(round(safe_intro_sec * 1000.0))
             narr_steps.append(f"adelay={intro_ms}|{intro_ms}")
             narr_steps.append("asetpts=PTS-STARTPTS")
-        if safe_intro_sec > 0.001 or safe_outro_sec > 0.001 or music_list:
-            narr_steps.append(f"apad=whole_dur={safe_total_sec:.4f}")
-            narr_steps.append(f"atrim=0:{safe_total_sec:.4f}")
-            narr_steps.append("asetpts=PTS-STARTPTS")
-        narr_chain = f"[{narr_in_idx}:a]{','.join(narr_steps)}[narr]"
+        narr_steps.append(f"apad=whole_dur={safe_total_sec:.4f}")
+        narr_steps.append(f"atrim=0:{safe_total_sec:.4f}")
+        narr_steps.append("asetpts=PTS-STARTPTS")
+        narr_step_str = ",".join(narr_steps)
+        narr_chain = f"[{narr_in_idx}:a]{narr_step_str}[narr_mix]"
+        # Use a dedicated independent input for sidechain key `[narr_sc]` instead of `asplit`
+        # to eliminate libavfilter diamond-graph backpressure deadlocks between `sidechaincompress` and `amix`.
+        if use_sidechain:
+            input_args.extend(["-i", str(audio_path)])
+            narr_sc_idx = next_in_idx
+            next_in_idx += 1
+            narr_sc_chain = f"[{narr_sc_idx}:a]{narr_step_str}[narr_sc]"
+        else:
+            narr_sc_chain = ""
     else:
         narr_chain = (
             f"anullsrc=r=48000:cl=stereo:d={safe_total_sec:.4f},"
-            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[narr]"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[narr_mix]"
         )
+        narr_sc_chain = ""
 
     # Stage 1A: AI Video natural ambient audio -> [ambient_bus]
     amb_labels: list[str] = []
     for idx, ev in enumerate(ambient_list):
-        cmd.extend(["-i", str(ev["path"])])
+        input_args.extend(["-i", str(ev["path"])])
         trim_start = max(0.0, float(ev.get("trimStartSec") or 0.0))
         tempo = max(0.25, min(4.0, float(ev.get("tempo") or 1.0)))
         active_out_dur = max(0.2, float(ev.get("activeOutDur") or 1.0))
@@ -2000,10 +2304,10 @@ def build_sfx_mux_command(
         amb_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
-    # Stage 1B: Delay + format every synthetic SFX event -> [sfx_bus]
+    # Stage 1B: Synthetic SFX -> [sfx_bus]
     sfx_labels: list[str] = []
     for idx, ev in enumerate(sfx_events):
-        cmd.extend(["-i", str(ev["path"])])
+        input_args.extend(["-i", str(ev["path"])])
         delay_ms = max(0, int(round((float(ev["atSec"]) + safe_intro_sec) * 1000.0)))
         vol_db = float(ev["volumeDb"])
         lbl = f"sfx{idx}"
@@ -2015,10 +2319,10 @@ def build_sfx_mux_command(
         sfx_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
-    # Stage 1B2: Real Cinematic SFX (sfx-library/) with atrim + smooth fades + clamped volume + Intro-synced adelay -> [real_sfx_bus]
+    # Stage 1B2: Real Cinematic SFX & v3.8-B Transition Audio Bridges (sfx-library/) -> [real_sfx_bus]
     real_sfx_labels: list[str] = []
     for idx, ev in enumerate(real_sfx_list):
-        cmd.extend(["-i", str(ev["path"])])
+        input_args.extend(["-i", str(ev["path"])])
         raw_start = max(0.0, float(ev.get("startSec") or 0.0))
         delay_ms = max(0, int(round((raw_start + safe_intro_sec) * 1000.0)))
         max_dur = max(0.3, float(ev.get("durationSec") or 5.0))
@@ -2041,8 +2345,12 @@ def build_sfx_mux_command(
         real_sfx_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
-    # Stage 1C: Multi-track background music crossfade loop + auto ducking envelope -> [music_bus]
+    # Stage 2: Background Music Auto-LUFS (-15.5 LUFS) + Vocal EQ Pocket + Breathing Sidechain Ducking
     has_music_bus = False
+    breathing_floor_db = compute_bgm_breathing_floor_db(
+        music_duck_db=music_duck_db,
+        user_offset_db=music_volume_offset_db,
+    )
     if music_list:
         min_track_dur = min(max(0.5, float(tr.get("durationSec") or 30.0)) for tr in music_list)
         crossfade_sec = min(3.0, max(0.2, min_track_dur * 0.35))
@@ -2063,12 +2371,16 @@ def build_sfx_mux_command(
         mus_labels: list[str] = []
         leading_silence_trim = "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-45dB"
         for m_idx, tr in enumerate(playlist):
-            cmd.extend(["-i", str(tr["path"])])
+            tr_path = Path(tr["path"])
+            key = str(tr_path.resolve())
+            norm_db = bgm_norm_gains.get(key, 0.0)
+            input_args.extend(["-i", str(tr_path)])
             lbl = f"mus{m_idx}"
             filter_parts.append(
                 f"[{next_in_idx}:a]"
                 f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
                 f"{leading_silence_trim},"
+                f"volume={norm_db:.3f}dB,"
                 f"asetpts=PTS-STARTPTS[{lbl}]"
             )
             mus_labels.append(f"[{lbl}]")
@@ -2091,7 +2403,7 @@ def build_sfx_mux_command(
             intro_sec=safe_intro_sec,
             doc_end_sec=effective_doc_end,
             full_db=music_intro_full_db,
-            duck_db=music_duck_db,
+            duck_db=breathing_floor_db,
             fade_down_sec=music_fade_down_sec,
             fade_up_sec=music_fade_up_sec,
             outro_sec=safe_outro_sec,
@@ -2103,16 +2415,49 @@ def build_sfx_mux_command(
         )
         tail_fade_st = max(0.0, safe_total_sec - tail_fade_out)
 
-        filter_parts.append(
-            f"{stitched_lbl}"
-            f"atrim=0:{safe_total_sec:.4f},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d={head_fade_in:.3f},"
-            f"volume='{duck_expr}':eval=frame,"
-            f"afade=t=out:st={tail_fade_st:.4f}:d={tail_fade_out:.3f}[music_bus]"
-        )
-        has_music_bus = True
+        music_pre_steps = [
+            f"apad=whole_dur={safe_total_sec:.4f}",
+            f"atrim=0:{safe_total_sec:.4f}",
+            "asetpts=PTS-STARTPTS",
+            f"afade=t=in:st=0:d={head_fade_in:.3f}",
+            f"volume='{duck_expr}':eval=frame",
+        ]
+        # Vocal Clarity EQ Pocket (800 Hz - 3.2 kHz) ONLY over the narration span
+        eq_start = max(0.0, safe_intro_sec)
+        eq_end = max(eq_start, min(safe_total_sec, effective_doc_end))
+        if use_sidechain and (eq_end - eq_start) > 0.05:
+            music_pre_steps.append(
+                f"equalizer=f={BGM_VOCAL_EQ_FREQ_HZ}:width_type=q:width={BGM_VOCAL_EQ_Q:.2f}:"
+                f"g={BGM_VOCAL_EQ_GAIN_DB:.1f}:enable='between(t,{eq_start:.4f},{eq_end:.4f})'"
+            )
 
-    stage2_inputs: list[str] = ["[narr]"]
+        if use_sidechain:
+            filter_parts.append(f"{stitched_lbl}{','.join(music_pre_steps)}[music_pre]")
+            # Emit independent narrator mix & sidechain key chains before sidechaincompress consumes [narr_sc]
+            filter_parts.append(narr_chain)
+            if narr_sc_chain:
+                filter_parts.append(narr_sc_chain)
+            filter_parts.append(
+                f"[music_pre][narr_sc]sidechaincompress="
+                f"threshold={BGM_SIDECHAIN_THRESHOLD}:ratio={BGM_SIDECHAIN_RATIO}:"
+                f"attack={BGM_SIDECHAIN_ATTACK_MS:.1f}:release={BGM_SIDECHAIN_RELEASE_MS:.1f}:"
+                f"knee={BGM_SIDECHAIN_KNEE:.1f}[music_ducked]"
+            )
+            tail_chain = f"[music_ducked]afade=t=out:st={tail_fade_st:.4f}:d={tail_fade_out:.3f}"
+        else:
+            filter_parts.append(narr_chain)
+            music_pre_steps.append(f"afade=t=out:st={tail_fade_st:.4f}:d={tail_fade_out:.3f}")
+            tail_chain = f"{stitched_lbl}{','.join(music_pre_steps)}"
+
+        if tap_music_bus:
+            filter_parts.append(f"{tail_chain},asplit=2[music_bus][music_bus_tap]")
+        else:
+            filter_parts.append(f"{tail_chain}[music_bus]")
+        has_music_bus = True
+    else:
+        filter_parts.append(narr_chain)
+
+    stage2_inputs: list[str] = ["[narr_mix]"]
     if amb_labels:
         _fold_audio_bus(amb_labels, "ambient_bus", "amb", filter_parts)
         stage2_inputs.append("[ambient_bus]")
@@ -2125,14 +2470,479 @@ def build_sfx_mux_command(
     if has_music_bus:
         stage2_inputs.append("[music_bus]")
 
-    filter_parts.append(narr_chain)
+    limiter_suffix = ",alimiter=limit=-1.0dB:attack=5:release=50:level=false" if apply_final_limiter else ""
     if len(stage2_inputs) == 1:
-        filter_parts.append("[narr]alimiter=limit=0.95[aout]")
+        filter_parts.append(
+            f"[narr_mix]atrim=0:{safe_total_sec:.4f},asetpts=PTS-STARTPTS{limiter_suffix}[aout]"
+        )
     else:
         filter_parts.append(
             f"{''.join(stage2_inputs)}amix=inputs={len(stage2_inputs)}:duration=first:"
-            f"dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+            f"dropout_transition=0:normalize=0,atrim=0:{safe_total_sec:.4f},"
+            f"asetpts=PTS-STARTPTS{limiter_suffix}[aout]"
         )
+
+    bgm_orig_avg = (sum(bgm_orig_values) / len(bgm_orig_values)) if bgm_orig_values else None
+    meta = {
+        "voice_loudness": eff_voice_loudness,
+        "voice_orig_lufs": eff_voice_loudness.get("input_i") if eff_voice_loudness else None,
+        "voice_gain_db": voice_gain_db,
+        "bgm_loudness_map": measured_bgm,
+        "bgm_norm_gains": bgm_norm_gains,
+        "bgm_orig_lufs": bgm_orig_avg,
+        "bgm_breathing_floor_db": breathing_floor_db,
+        "use_sidechain": use_sidechain,
+        "has_music_bus": has_music_bus,
+        "total_sec": safe_total_sec,
+    }
+    return input_args, filter_parts, meta
+
+
+def build_broadcast_audio_mix_command(
+    ffmpeg_bin: str,
+    audio_path: Path | None,
+    sfx_events: list[dict],
+    total_video_sec: float,
+    out_wav_path: Path,
+    filter_script_path: Path | None = None,
+    ai_audio_events: list[dict] | None = None,
+    real_sfx_events: list[dict] | None = None,
+    intro_offset_sec: float = 0.0,
+    doc_end_sec: float | None = None,
+    outro_sec: float = 0.0,
+    music_tracks: list[dict] | None = None,
+    music_duck_db: float = BGM_DEFAULT_LEGACY_DUCK_DB,
+    music_volume_offset_db: float | None = None,
+    music_intro_full_db: float = -1.5,
+    music_fade_down_sec: float = 1.3,
+    music_fade_up_sec: float = 1.2,
+    music_outro_fade_out_sec: float = 2.5,
+    voice_loudness: dict | None = None,
+    bgm_loudness_map: dict[str, dict] | None = None,
+    music_bus_out_path: Path | None = None,
+) -> tuple[list[str], dict]:
+    """
+    Builds an audio-only FFmpeg command rendering the 4-stage broadcast mix into a
+    32-bit float 48kHz stereo WAV (`out_wav_path`) ready for 2-pass linear `-14.0 LUFS` mastering.
+    Optionally taps the isolated `[music_bus]` to `music_bus_out_path` for verification/QA.
+    """
+    tap_music = bool(music_bus_out_path is not None and music_tracks)
+    input_args, filter_parts, meta = _build_broadcast_audio_filtergraph(
+        ffmpeg_bin=ffmpeg_bin,
+        audio_path=audio_path,
+        sfx_events=sfx_events,
+        total_video_sec=total_video_sec,
+        start_input_idx=0,
+        ai_audio_events=ai_audio_events,
+        real_sfx_events=real_sfx_events,
+        intro_offset_sec=intro_offset_sec,
+        doc_end_sec=doc_end_sec,
+        outro_sec=outro_sec,
+        music_tracks=music_tracks,
+        music_duck_db=music_duck_db,
+        music_volume_offset_db=music_volume_offset_db,
+        music_intro_full_db=music_intro_full_db,
+        music_fade_down_sec=music_fade_down_sec,
+        music_fade_up_sec=music_fade_up_sec,
+        music_outro_fade_out_sec=music_outro_fade_out_sec,
+        voice_loudness=voice_loudness,
+        bgm_loudness_map=bgm_loudness_map,
+        apply_final_limiter=False,
+        tap_music_bus=tap_music,
+    )
+
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        *input_args,
+    ]
+    script_content = ";\n".join(filter_parts) + "\n"
+    if filter_script_path is not None:
+        filter_script_path.parent.mkdir(parents=True, exist_ok=True)
+        filter_script_path.write_text(script_content, encoding="utf-8")
+        cmd.extend(["-filter_complex_script", str(filter_script_path)])
+    else:
+        cmd.extend(["-filter_complex", ";".join(filter_parts)])
+
+    out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd.extend([
+        "-map", "[aout]",
+        "-c:a", "pcm_f32le",
+        "-ar", "48000",
+        "-ac", "2",
+        str(out_wav_path),
+    ])
+    if tap_music and music_bus_out_path is not None:
+        music_bus_out_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd.extend([
+            "-map", "[music_bus_tap]",
+            "-c:a", "pcm_f32le",
+            "-ar", "48000",
+            "-ac", "2",
+            str(music_bus_out_path),
+        ])
+    return cmd, meta
+
+
+def master_audio_broadcast_2pass(
+    ffmpeg_bin: str,
+    input_wav: Path,
+    output_wav: Path,
+    target_i: float = BROADCAST_TARGET_LUFS,
+    target_tp: float = BROADCAST_TARGET_TP,
+    target_lra: float = BROADCAST_TARGET_LRA,
+    exact_duration_sec: float | None = None,
+) -> dict:
+    """
+    True 2-pass linear YouTube Broadcast Master (`-14.0 LUFS` / True Peak `<= -1.0 dBTP`).
+      Pass 1: Measures integrated LUFS, LRA, True Peak, threshold, and offset via `loudnorm`.
+      Pass 2: Runs `loudnorm=linear=true` with exact measured parameters (zero dynamic pumping!).
+              If extreme crest factor / LRA prevents strictly linear loudnorm, falls back to
+              constant measured linear gain (`volume=...dB`) + transparent `alimiter=limit=-1.1dB:level=false`
+              so there is NEVER dynamic pumping and True Peak strictly stays `<= -1.0 dBTP`.
+    """
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    pass1 = measure_audio_loudness(
+        ffmpeg_bin,
+        input_wav,
+        target_i=target_i,
+        target_tp=target_tp,
+        target_lra=target_lra,
+    )
+    dur_trim = (
+        f",atrim=0:{float(exact_duration_sec):.4f},asetpts=PTS-STARTPTS"
+        if (exact_duration_sec is not None and float(exact_duration_sec) > 0.1)
+        else ""
+    )
+
+    if not pass1.get("valid") or pass1.get("input_i") is None:
+        # Silent input fallback — preserve exact duration without crashing
+        cmd_silent = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(input_wav),
+            "-af", f"alimiter=limit=-1.0dB:attack=5:release=50:level=false{dur_trim}",
+            "-c:a", "pcm_s24le",
+            "-ar", "48000",
+            "-ac", "2",
+            str(output_wav),
+        ]
+        run_cmd(cmd_silent, "Broadcast Master (sessiz fallback)")
+        final_metrics = measure_audio_loudness(
+            ffmpeg_bin, output_wav, target_i=target_i, target_tp=target_tp, target_lra=target_lra
+        )
+        return {"pass1": pass1, "final": final_metrics, "mode": "silent_fallback"}
+
+    m_i = float(pass1["input_i"])
+    m_tp = float(pass1["input_tp"]) if pass1.get("input_tp") is not None else -1.0
+    m_lra = max(0.1, float(pass1["input_lra"])) if pass1.get("input_lra") is not None else 5.0
+    m_thresh = float(pass1["input_thresh"]) if pass1.get("input_thresh") is not None else -26.0
+    m_offset = float(pass1["target_offset"]) if pass1.get("target_offset") is not None else 0.0
+
+    predicted_linear_tp = m_tp + (target_i - m_i)
+    can_try_linear_loudnorm = (
+        m_lra <= target_lra
+        and predicted_linear_tp <= target_tp
+        and -70.0 <= m_i <= 0.0
+    )
+
+    mode = "linear_trim_limiter_fallback"
+    used_linear_loudnorm = False
+
+    if can_try_linear_loudnorm:
+        ln_filter = (
+            f"loudnorm=I={target_i:.1f}:TP={target_tp:.1f}:LRA={target_lra:.1f}:linear=true:"
+            f"measured_I={m_i:.2f}:measured_LRA={m_lra:.2f}:measured_TP={m_tp:.2f}:"
+            f"measured_thresh={m_thresh:.2f}:offset={m_offset:.2f}:print_format=json,"
+            f"aresample=48000{dur_trim}"
+        )
+        cmd_p2 = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-nostats",
+            "-i", str(input_wav),
+            "-af", ln_filter,
+            "-c:a", "pcm_s24le",
+            "-ar", "48000",
+            "-ac", "2",
+            str(output_wav),
+        ]
+        proc_p2 = subprocess.run(
+            cmd_p2,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc_p2.returncode == 0 and output_wav.is_file() and output_wav.stat().st_size > 0:
+            p2_info = parse_loudnorm_json(f"{proc_p2.stderr or ''}\n{proc_p2.stdout or ''}")
+            if p2_info.get("normalization_type") == "linear":
+                used_linear_loudnorm = True
+                mode = "linear_2pass"
+
+    if not used_linear_loudnorm:
+        # Constant measured linear gain + transparent lookahead true-peak safety limiter (zero pumping!)
+        trim_db = compute_safe_gain_db(m_i, target_i, -18.0, 18.0)
+        safe_limit_db = min(-1.1, target_tp - 0.1)
+        af_fb = (
+            f"volume={trim_db:.3f}dB,"
+            f"alimiter=limit={safe_limit_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
+        )
+        cmd_fb = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(input_wav),
+            "-af", af_fb,
+            "-c:a", "pcm_s24le",
+            "-ar", "48000",
+            "-ac", "2",
+            str(output_wav),
+        ]
+        run_cmd(cmd_fb, "Broadcast Master (dogrusal trim + alimiter fallback)")
+
+        # Single bounded makeup refinement if heavy transient limiting pulled LUFS >0.6 dB off target
+        check_fb = measure_audio_loudness(
+            ffmpeg_bin, output_wav, target_i=target_i, target_tp=target_tp, target_lra=target_lra
+        )
+        cur_i = check_fb.get("input_i")
+        if cur_i is not None and abs(float(cur_i) - target_i) > 0.6:
+            refine_db = max(-3.5, min(3.5, target_i - float(cur_i)))
+            af_ref = (
+                f"volume={trim_db + refine_db:.3f}dB,"
+                f"alimiter=limit={safe_limit_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
+            )
+            cmd_ref = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-i", str(input_wav),
+                "-af", af_ref,
+                "-c:a", "pcm_s24le",
+                "-ar", "48000",
+                "-ac", "2",
+                str(output_wav),
+            ]
+            run_cmd(cmd_ref, "Broadcast Master (dogrusal trim + alimiter ince ayar)")
+
+    final_metrics = measure_audio_loudness(
+        ffmpeg_bin,
+        output_wav,
+        target_i=target_i,
+        target_tp=target_tp,
+        target_lra=target_lra,
+    )
+    return {
+        "pass1": pass1,
+        "final": final_metrics,
+        "mode": mode,
+    }
+
+
+def run_broadcast_audio_pipeline(
+    ffmpeg_bin: str,
+    tmp_dir: Path,
+    audio_path: Path | None,
+    sfx_events: list[dict],
+    total_video_sec: float,
+    ai_audio_events: list[dict] | None = None,
+    real_sfx_events: list[dict] | None = None,
+    intro_offset_sec: float = 0.0,
+    doc_end_sec: float | None = None,
+    outro_sec: float = 0.0,
+    music_tracks: list[dict] | None = None,
+    music_duck_db: float = BGM_DEFAULT_LEGACY_DUCK_DB,
+    music_volume_offset_db: float | None = None,
+    music_intro_full_db: float = -1.5,
+    music_fade_down_sec: float = 1.3,
+    music_fade_up_sec: float = 1.2,
+    music_outro_fade_out_sec: float = 2.5,
+    emit_logs: bool = True,
+    music_bus_out_path: Path | None = None,
+) -> dict:
+    """
+    Executes the full v3.9-B 4-stage broadcast audio mastering pipeline:
+      1) Source narration LUFS measurement + proactive health check (`[AUDIO-WARN]`)
+      2) Multi-bus broadcast mix (Voice -15.5 LUFS + Auto-Norm BGM -15.5 LUFS +
+         Vocal EQ 1800Hz/-4dB + Breathing Sidechain + SFX/Bridges) -> `mixed_audio.wav`
+      3) True 2-pass linear YouTube Broadcast Master (-14.0 LUFS / <= -1.0 dBTP) -> `mastered_audio.wav`
+      4) Returns mastered path, loudness stats, warnings, and `[AUDIO-MASTER]` summary line.
+    """
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    voice_loudness = (
+        measure_audio_loudness(ffmpeg_bin, audio_path)
+        if audio_path is not None
+        else None
+    )
+    health_warnings = (
+        analyze_narration_health(voice_loudness, emit_print=emit_logs)
+        if audio_path is not None
+        else []
+    )
+
+    mixed_wav = tmp_dir / "mixed_audio.wav"
+    mastered_wav = tmp_dir / "mastered_audio.wav"
+    filter_script_path = tmp_dir / "broadcast_audio_filtergraph.txt"
+
+    mix_cmd, mix_meta = build_broadcast_audio_mix_command(
+        ffmpeg_bin=ffmpeg_bin,
+        audio_path=audio_path,
+        sfx_events=sfx_events,
+        total_video_sec=total_video_sec,
+        out_wav_path=mixed_wav,
+        filter_script_path=filter_script_path,
+        ai_audio_events=ai_audio_events,
+        real_sfx_events=real_sfx_events,
+        intro_offset_sec=intro_offset_sec,
+        doc_end_sec=doc_end_sec,
+        outro_sec=outro_sec,
+        music_tracks=music_tracks,
+        music_duck_db=music_duck_db,
+        music_volume_offset_db=music_volume_offset_db,
+        music_intro_full_db=music_intro_full_db,
+        music_fade_down_sec=music_fade_down_sec,
+        music_fade_up_sec=music_fade_up_sec,
+        music_outro_fade_out_sec=music_outro_fade_out_sec,
+        voice_loudness=voice_loudness,
+        music_bus_out_path=music_bus_out_path,
+    )
+    run_cmd(mix_cmd, "Broadcast 4-asamali ses miksaji")
+
+    master_info = master_audio_broadcast_2pass(
+        ffmpeg_bin=ffmpeg_bin,
+        input_wav=mixed_wav,
+        output_wav=mastered_wav,
+        target_i=BROADCAST_TARGET_LUFS,
+        target_tp=BROADCAST_TARGET_TP,
+        target_lra=BROADCAST_TARGET_LRA,
+        exact_duration_sec=total_video_sec,
+    )
+    final_metrics = master_info["final"]
+    report_line = format_broadcast_master_report(
+        voice_orig_lufs=mix_meta.get("voice_orig_lufs"),
+        bgm_orig_lufs=mix_meta.get("bgm_orig_lufs"),
+        final_lufs=final_metrics.get("input_i"),
+        final_tp=final_metrics.get("input_tp"),
+    )
+    return {
+        "mixed_wav": mixed_wav,
+        "mastered_wav": mastered_wav,
+        "music_bus_wav": music_bus_out_path,
+        "voice_loudness": voice_loudness,
+        "health_warnings": health_warnings,
+        "mix_meta": mix_meta,
+        "master_info": master_info,
+        "final_metrics": final_metrics,
+        "report_line": report_line,
+    }
+
+
+def build_final_video_audio_mux_command(
+    ffmpeg_bin: str,
+    concat_list_path: Path,
+    mastered_audio_path: Path,
+    final_output: Path,
+    is_concat_list: bool = True,
+    aac_encoder: str | None = None,
+) -> list[str]:
+    """Losslessly muxes video (`-c:v copy`) with mastered stereo broadcast WAV -> 48kHz 320k AAC."""
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+    ]
+    if is_concat_list:
+        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_list_path)])
+    else:
+        cmd.extend(["-i", str(concat_list_path)])
+    cmd.extend(["-i", str(mastered_audio_path)])
+
+    chosen_aac = aac_encoder or detect_aac_encoder(ffmpeg_bin)
+    cmd.extend([
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", chosen_aac,
+        "-ar", "48000",
+        "-ac", "2",
+        "-b:a", "320k",
+        "-movflags", "+faststart",
+        str(final_output),
+    ])
+    return cmd
+
+
+def build_sfx_mux_command(
+    ffmpeg_bin: str,
+    concat_list_path: Path,
+    audio_path: Path | None,
+    sfx_events: list[dict],
+    total_video_sec: float,
+    final_output: Path,
+    filter_script_path: Path | None = None,
+    is_concat_list: bool = True,
+    aac_encoder: str | None = None,
+    ai_audio_events: list[dict] | None = None,
+    real_sfx_events: list[dict] | None = None,
+    intro_offset_sec: float = 0.0,
+    doc_end_sec: float | None = None,
+    outro_sec: float = 0.0,
+    music_tracks: list[dict] | None = None,
+    music_duck_db: float = BGM_DEFAULT_LEGACY_DUCK_DB,
+    music_volume_offset_db: float | None = None,
+    music_intro_full_db: float = -1.5,
+    music_fade_down_sec: float = 1.3,
+    music_fade_up_sec: float = 1.2,
+    music_outro_fade_out_sec: float = 2.5,
+) -> list[str]:
+    """
+    Backward-compatible single-command muxer using the v3.9-B broadcast filtergraph
+    (auto-normalized voice & BGM, vocal EQ pocket, breathing sidechain ducking,
+    SFX/bridge buses, and transparent `-1.0 dB` safety limiter).
+    For full 2-pass linear `-14.0 LUFS` mastering, use `run_broadcast_audio_pipeline`
+    + `build_final_video_audio_mux_command`.
+    """
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+    ]
+    if is_concat_list:
+        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_list_path)])
+    else:
+        cmd.extend(["-i", str(concat_list_path)])
+
+    input_args, filter_parts, _meta = _build_broadcast_audio_filtergraph(
+        ffmpeg_bin=ffmpeg_bin,
+        audio_path=audio_path,
+        sfx_events=sfx_events,
+        total_video_sec=total_video_sec,
+        start_input_idx=1,
+        ai_audio_events=ai_audio_events,
+        real_sfx_events=real_sfx_events,
+        intro_offset_sec=intro_offset_sec,
+        doc_end_sec=doc_end_sec,
+        outro_sec=outro_sec,
+        music_tracks=music_tracks,
+        music_duck_db=music_duck_db,
+        music_volume_offset_db=music_volume_offset_db,
+        music_intro_full_db=music_intro_full_db,
+        music_fade_down_sec=music_fade_down_sec,
+        music_fade_up_sec=music_fade_up_sec,
+        music_outro_fade_out_sec=music_outro_fade_out_sec,
+        apply_final_limiter=True,
+    )
+    cmd.extend(input_args)
 
     script_content = ";\n".join(filter_parts) + "\n"
     if filter_script_path is not None:
@@ -2181,8 +2991,13 @@ def main() -> None:
         help="Cikti video yolu (varsayilan: timeline klasorunde belgesel_1080p.mp4 / .mov).",
     )
     parser.add_argument("--no-audio", action="store_true", help="Ses dosyasi olmadan yalnizca goruntu uret.")
-    parser.add_argument("--no-sfx", action="store_true", help="SFX katmanini devre disi birak (-c:a copy korur).")
+    parser.add_argument("--no-sfx", action="store_true", help="SFX katmanini devre disi birak.")
     parser.add_argument("--no-ai-audio", action="store_true", help="AI video dogal ortam seslerini devre disi birak.")
+    parser.add_argument(
+        "--raw-audio-copy",
+        action="store_true",
+        help="Broadcast ses masterini atla ve (miksaj yoksa) orijinal sesi -c:a copy ile koru.",
+    )
     parser.add_argument("--cpu", action="store_true", help="GPU yerine her zaman CPU (libx264) kullan.")
     parser.add_argument("--workers", type=int, default=0, help="Ayni anda calisacak paralel FFmpeg isci sayisi.")
     parser.add_argument(
@@ -2272,7 +3087,7 @@ def main() -> None:
 
     # Resolve SFX events (synthetic SFX is disabled by default unless explicitly enabled in studioFlow)
     enable_sfx_cfg = studio_flow.get("enableSfx", False)
-    default_sfx_db = float(studio_flow.get("sfxVolumeDb", -20.0))
+    default_sfx_db = float(studio_flow.get("sfxVolumeDb", studio_flow.get("sfx_volume", -20.0)))
     enable_ai_video_audio = (not args.no_ai_audio) and bool(studio_flow.get("enableAiVideoAudio", True))
     ai_video_audio_db = max(-40.0, min(0.0, float(studio_flow.get("aiVideoAudioVolumeDb", -22.0))))
     raw_sfx_track = [] if (args.no_sfx or enable_sfx_cfg is False) else (data.get("sfxTrack") or [])
@@ -2426,10 +3241,21 @@ def main() -> None:
     actual_intro_sec = intro_frames / float(fps)
     actual_outro_sec = outro_frames / float(fps)
 
-    music_duck_db = max(-36.0, min(-6.0, float(brand_cfg.get("musicDuckDb", -24.0))))
+    raw_music_duck = brand_cfg.get(
+        "musicDuckDb",
+        brand_cfg.get("bgm_volume", brand_cfg.get("music_volume", BGM_DEFAULT_LEGACY_DUCK_DB)),
+    )
+    music_duck_db = max(-36.0, min(-6.0, float(raw_music_duck)))
+    raw_music_offset = brand_cfg.get("musicVolumeOffsetDb")
+    music_volume_offset_db: float | None = None
+    if raw_music_offset is not None:
+        try:
+            music_volume_offset_db = float(raw_music_offset)
+        except (TypeError, ValueError):
+            music_volume_offset_db = None
     music_intro_full_db = max(-12.0, min(0.0, float(brand_cfg.get("musicIntroFullDb", -1.5))))
     music_fade_down_sec = max(0.3, min(4.0, float(brand_cfg.get("musicFadeDownSec", 1.3))))
-    music_fade_up_sec = max(0.3, min(4.0, float(brand_cfg.get("musicFadeUpSec", 1.5))))
+    music_fade_up_sec = max(0.3, min(4.0, float(brand_cfg.get("musicFadeUpSec", 1.2))))
     music_outro_fade_out_sec = max(0.5, min(6.0, float(brand_cfg.get("musicOutroFadeOutSec", 2.5))))
 
     valid_music_tracks: list[dict] = []
@@ -2598,11 +3424,11 @@ def main() -> None:
         )
     if audio_name:
         total_sfx_display = len(valid_sfx_events) + len(all_real_sfx_events)
-        audio_mode = (
-            f"SFX Miks ({total_sfx_display} efekt | 48kHz 320k AAC, -16 LUFS koruma)"
-            if total_sfx_display > 0
-            else "Dokunulmadan -c:a copy"
-        )
+        if args.raw_audio_copy and total_sfx_display == 0 and not valid_music_tracks and actual_intro_sec <= 0.0 and actual_outro_sec <= 0.0:
+            audio_mode = "Dokunulmadan -c:a copy (--raw-audio-copy)"
+        else:
+            sfx_note = f"{total_sfx_display} efekt + " if total_sfx_display > 0 else ""
+            audio_mode = f"Broadcast Master v3.9-B ({sfx_note}-14.0 LUFS / <= -1.0 dBTP, 48kHz 320k AAC)"
         print(f"Ses Dosyasi  : {audio_name} ({fmt_time(total_dur)}) [{audio_mode}]", flush=True)
     elif valid_sfx_events or all_real_sfx_events:
         print(
@@ -2647,9 +3473,11 @@ def main() -> None:
             brand_parts.append(f"Outro {actual_outro_sec:.1f}s{outro_xf_note}")
         print(f"Marka Paketi : {' + '.join(brand_parts)} (0.000s senkron korumali)", flush=True)
     if valid_music_tracks:
+        eff_breathing_floor = compute_bgm_breathing_floor_db(music_duck_db, music_volume_offset_db)
         print(
-            f"Fon Muzigi   : {len(valid_music_tracks)} parca | Intro/Outro {music_intro_full_db:.1f} dB -> "
-            f"Anlatim {music_duck_db:.0f} dB -> Fade-Out {music_outro_fade_out_sec:.1f}s",
+            f"Fon Muzigi   : {len(valid_music_tracks)} parca (Oto -15.5 LUFS) | "
+            f"Intro/Outro {music_intro_full_db:.1f} dB -> Nefes {eff_breathing_floor:.1f} dB / "
+            f"Sidechain -22..-24 dB (Vocal EQ 1.8kHz -4dB) -> Fade-Out {music_outro_fade_out_sec:.1f}s",
             flush=True,
         )
     if valid_real_sfx_events:
@@ -3222,25 +4050,32 @@ def main() -> None:
             or actual_intro_sec > 0.0
             or actual_outro_sec > 0.0
         )
+        use_broadcast_master = bool(
+            (audio_path is not None or needs_audio_mix)
+            and not (args.raw_audio_copy and not needs_audio_mix)
+        )
 
         if args.output:
             final_output = Path(args.output).resolve()
             final_output.parent.mkdir(parents=True, exist_ok=True)
-        elif needs_audio_mix:
+        elif use_broadcast_master or needs_audio_mix:
             final_output = base_dir / "belgesel_1080p.mp4"
         elif audio_path is not None and audio_path.suffix.lower() in LOSSLESS_AUDIO_EXTS:
             final_output = base_dir / "belgesel_1080p.mov"
         else:
             final_output = base_dir / "belgesel_1080p.mp4"
 
-        if needs_audio_mix:
-            mix_desc_parts = []
+        broadcast_audio_result: dict | None = None
+        if use_broadcast_master:
+            mix_desc_parts = ["2-pass -14.0 LUFS Broadcast Master"]
             if actual_intro_sec > 0.0:
                 mix_desc_parts.append(f"+{actual_intro_sec:.1f}s Intro gecikmesi")
             if actual_outro_sec > 0.0:
                 mix_desc_parts.append(f"+{actual_outro_sec:.1f}s Outro")
             if valid_music_tracks:
-                mix_desc_parts.append(f"{len(valid_music_tracks)} fon muzigi (duck {music_duck_db:.0f} dB)")
+                mix_desc_parts.append(
+                    f"{len(valid_music_tracks)} fon muzigi (oto-LUFS + nefes alan sidechain + vokal EQ)"
+                )
             if valid_ai_audio_events:
                 mix_desc_parts.append(f"{len(valid_ai_audio_events)} AI ortam sesi")
             if valid_real_sfx_events:
@@ -3251,30 +4086,35 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(valid_sfx_events)} sentetik SFX")
             print(
                 f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {' + '.join(mix_desc_parts)} "
-                f"2 asamali filter_complex_script ile anlatici sesine karistiriliyor (48kHz Stereo 320k AAC)...",
+                f"uygulaniyor (48kHz Stereo 320k AAC)...",
                 flush=True,
             )
-            filter_script_path = tmp_dir / "sfx_filtergraph.txt"
-            mux_cmd = build_sfx_mux_command(
+            broadcast_audio_result = run_broadcast_audio_pipeline(
                 ffmpeg_bin=ffmpeg_bin,
-                concat_list_path=concat_list_path,
+                tmp_dir=tmp_dir,
                 audio_path=audio_path,
                 sfx_events=valid_sfx_events,
                 ai_audio_events=valid_ai_audio_events,
                 real_sfx_events=all_real_sfx_events,
                 total_video_sec=final_total_sec,
-                final_output=final_output,
-                filter_script_path=filter_script_path,
-                is_concat_list=True,
                 intro_offset_sec=actual_intro_sec,
                 doc_end_sec=doc_end_global_sec,
                 outro_sec=actual_outro_sec,
                 music_tracks=valid_music_tracks,
                 music_duck_db=music_duck_db,
+                music_volume_offset_db=music_volume_offset_db,
                 music_intro_full_db=music_intro_full_db,
                 music_fade_down_sec=music_fade_down_sec,
                 music_fade_up_sec=music_fade_up_sec,
                 music_outro_fade_out_sec=music_outro_fade_out_sec,
+                emit_logs=True,
+            )
+            mux_cmd = build_final_video_audio_mux_command(
+                ffmpeg_bin=ffmpeg_bin,
+                concat_list_path=concat_list_path,
+                mastered_audio_path=broadcast_audio_result["mastered_wav"],
+                final_output=final_output,
+                is_concat_list=True,
             )
         elif audio_path is None:
             print("\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor...", flush=True)
@@ -3337,7 +4177,7 @@ def main() -> None:
 
         run_cmd(mux_cmd, "Final video ve ses birlestirme")
 
-        # Anlatici sesi beklenen renderlarda volumedetect ile gercek ses varligini otomatik dogrula
+        # Anlatici sesi beklenen renderlarda volumedetect & final LUFS broadcast raporu ile otomatik dogrula
         if audio_path is not None or valid_music_tracks:
             mean_db, max_db = verify_output_audio_level(ffmpeg_bin, final_output, min_mean_db=-45.0)
             print(
@@ -3345,6 +4185,24 @@ def main() -> None:
                 f"max_volume={max_db:.1f} dB (> -45.0 dB OK)",
                 flush=True,
             )
+            if broadcast_audio_result is not None:
+                final_mp4_loudness = measure_audio_loudness(ffmpeg_bin, final_output)
+                mix_meta = broadcast_audio_result.get("mix_meta") or {}
+                final_report_line = format_broadcast_master_report(
+                    voice_orig_lufs=mix_meta.get("voice_orig_lufs"),
+                    bgm_orig_lufs=mix_meta.get("bgm_orig_lufs"),
+                    final_lufs=(
+                        final_mp4_loudness.get("input_i")
+                        if final_mp4_loudness.get("valid")
+                        else (broadcast_audio_result.get("final_metrics") or {}).get("input_i")
+                    ),
+                    final_tp=(
+                        final_mp4_loudness.get("input_tp")
+                        if final_mp4_loudness.get("valid")
+                        else (broadcast_audio_result.get("final_metrics") or {}).get("input_tp")
+                    ),
+                )
+                print(final_report_line, flush=True)
 
         total_elapsed = time.time() - started_at
         speed_x = final_total_sec / max(0.1, total_elapsed)
