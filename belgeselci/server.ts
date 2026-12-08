@@ -16334,6 +16334,155 @@ KURALLAR:
     }
   });
 
+  /**
+   * Backward-compatible manifest enrichment for v3.8-B cinematic transition director:
+   * - Propagates `motionTemplate` from `motionSpec.template` when absent.
+   * - Maps `chapterTitles` (and/or existing scene `chapter`/`section` fields) onto scenes
+   *   with `chapter`, `chapterTitle`, and `is_chapter_start` (always `false` on scene 0 so
+   *   `brand_intro -> scene 1` never triggers a double blackout).
+   */
+  const enrichTimelineSceneTransitionMeta = (
+    timelineObj: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const rawScenes = timelineObj.scenes;
+    if (!Array.isArray(rawScenes) || rawScenes.length === 0) {
+      return timelineObj;
+    }
+
+    const rawChapters = Array.isArray(timelineObj.chapterTitles) ? timelineObj.chapterTitles : [];
+    const validChapters = rawChapters
+      .filter(
+        (ch): ch is Record<string, unknown> =>
+          Boolean(ch) &&
+          typeof ch === 'object' &&
+          !Array.isArray(ch) &&
+          typeof (ch as Record<string, unknown>).title === 'string' &&
+          String((ch as Record<string, unknown>).title).trim().length > 0
+      )
+      .map((ch, idx) => ({
+        startSec: Number.isFinite(Number(ch.startSec)) ? Math.max(0, Number(ch.startSec)) : 0,
+        chapter:
+          typeof ch.eyebrow === 'string' && ch.eyebrow.trim()
+            ? ch.eyebrow.trim()
+            : `BÖLÜM ${idx + 1}`,
+        chapterTitle: String(ch.title).trim(),
+      }))
+      .sort((a, b) => a.startSec - b.startSec);
+
+    let cursorSec = 0;
+    const sceneBounds = rawScenes.map((entry) => {
+      const sc =
+        entry && typeof entry === 'object' && !Array.isArray(entry)
+          ? (entry as Record<string, unknown>)
+          : {};
+      const dur = Number.isFinite(Number(sc.durationSec))
+        ? Math.max(0.1, Number(sc.durationSec))
+        : 0.1;
+      const start = Number.isFinite(Number(sc.startSec))
+        ? Math.max(0, Number(sc.startSec))
+        : cursorSec;
+      const end =
+        Number.isFinite(Number(sc.endSec)) && Number(sc.endSec) > start
+          ? Number(sc.endSec)
+          : start + dur;
+      cursorSec = end;
+      return { start, end };
+    });
+
+    const chapterStartMap = new Map<number, { chapter: string; chapterTitle: string }>();
+    for (const ch of validChapters) {
+      let targetIdx = -1;
+      for (let k = 0; k < sceneBounds.length; k++) {
+        const { start, end } = sceneBounds[k];
+        if (ch.startSec >= start - 0.05 && ch.startSec < end) {
+          if (k + 1 < sceneBounds.length && end - ch.startSec <= 1.0 && ch.startSec - start > 2.0) {
+            targetIdx = k + 1;
+          } else {
+            targetIdx = k;
+          }
+          break;
+        }
+      }
+      if (targetIdx < 0) {
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (let k = 0; k < sceneBounds.length; k++) {
+          const d = Math.abs(sceneBounds[k].start - ch.startSec);
+          if (d < bestDist) {
+            bestDist = d;
+            targetIdx = k;
+          }
+        }
+      }
+      if (targetIdx >= 0 && !chapterStartMap.has(targetIdx)) {
+        chapterStartMap.set(targetIdx, {
+          chapter: ch.chapter,
+          chapterTitle: ch.chapterTitle,
+        });
+      }
+    }
+
+    let activeChapter: { chapter: string; chapterTitle: string } | null = null;
+    let prevExplicitChapterKey = '';
+
+    timelineObj.scenes = rawScenes.map((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return entry;
+      }
+      const sc: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+      const ms =
+        sc.motionSpec && typeof sc.motionSpec === 'object' && !Array.isArray(sc.motionSpec)
+          ? (sc.motionSpec as Record<string, unknown>)
+          : null;
+      if (
+        (!sc.motionTemplate || typeof sc.motionTemplate !== 'string' || !sc.motionTemplate.trim()) &&
+        ms &&
+        typeof ms.template === 'string' &&
+        ms.template.trim()
+      ) {
+        sc.motionTemplate = ms.template.trim();
+      }
+
+      const explicitFlag =
+        typeof sc.is_chapter_start === 'boolean'
+          ? sc.is_chapter_start
+          : typeof sc.isChapterStart === 'boolean'
+            ? sc.isChapterStart
+            : undefined;
+      const explicitKey = String(
+        sc.chapterTitle ?? sc.chapter ?? sc.sectionTitle ?? sc.section ?? ''
+      ).trim();
+
+      const started = chapterStartMap.get(idx);
+      if (started) {
+        activeChapter = started;
+        if (!sc.chapter) sc.chapter = started.chapter;
+        if (!sc.chapterTitle) sc.chapterTitle = started.chapterTitle;
+        sc.is_chapter_start = idx > 0 ? (explicitFlag ?? true) : false;
+      } else if (activeChapter) {
+        if (!sc.chapter) sc.chapter = activeChapter.chapter;
+        if (!sc.chapterTitle) sc.chapterTitle = activeChapter.chapterTitle;
+        if (explicitFlag !== undefined) {
+          sc.is_chapter_start = idx > 0 ? explicitFlag : false;
+        } else if (sc.is_chapter_start === undefined) {
+          sc.is_chapter_start = false;
+        }
+      } else if (explicitFlag !== undefined) {
+        sc.is_chapter_start = idx > 0 ? explicitFlag : false;
+      } else if (explicitKey) {
+        sc.is_chapter_start = idx > 0 && explicitKey !== prevExplicitChapterKey;
+      }
+
+      if (explicitKey) {
+        prevExplicitChapterKey = explicitKey;
+      } else if (activeChapter) {
+        prevExplicitChapterKey = activeChapter.chapterTitle;
+      }
+      return sc;
+    });
+
+    return timelineObj;
+  };
+
   app.post('/api/projects/:slug/save-timeline', async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
@@ -16387,6 +16536,8 @@ KURALLAR:
           }
         }
       }
+
+      enrichTimelineSceneTransitionMeta(timelineToSave);
 
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
       if (!timelinePath) {
@@ -22256,6 +22407,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           timelineToSave.realSfxConfig = rsc;
         }
 
+        enrichTimelineSceneTransitionMeta(timelineToSave);
         await fsp.writeFile(timelinePath, JSON.stringify(timelineToSave, null, 2), 'utf-8');
       } else {
         let existingTimeline: Record<string, unknown>;
@@ -22276,6 +22428,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               ? existingTimeline.audioFilename.trim()
               : '';
 
+        let shouldPersistExisting = false;
         if (declaredAudio && !(await fileExistsNonEmpty(projectDir, declaredAudio))) {
           const localInputAudio = await findExistingProjectAudioFile(projectDir);
           if (localInputAudio) {
@@ -22283,13 +22436,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             if ('audioFilename' in existingTimeline) {
               existingTimeline.audioFilename = localInputAudio;
             }
-            await fsp.writeFile(timelinePath, JSON.stringify(existingTimeline, null, 2), 'utf-8');
+            shouldPersistExisting = true;
           } else {
             res.status(400).json({
               error: `Proje klasöründe anlatıcı ses dosyası ('${declaredAudio}' veya 'input.mp3') bulunamadı! Sessiz render engellendi — lütfen ses dosyasını projeye tekrar yükleyin.`,
             });
             return;
           }
+        }
+        enrichTimelineSceneTransitionMeta(existingTimeline);
+        if (shouldPersistExisting || Array.isArray(existingTimeline.scenes)) {
+          await fsp.writeFile(timelinePath, JSON.stringify(existingTimeline, null, 2), 'utf-8');
         }
       }
 

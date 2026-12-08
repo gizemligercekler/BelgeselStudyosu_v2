@@ -88,6 +88,10 @@ export interface ExportTimelinePayload {
     imagePrompt?: string;
     clipBudgetChecked?: boolean;
     kineticSubtitleOverride?: KineticSubtitleSceneOverride;
+    motionTemplate?: string;
+    chapter?: string;
+    chapterTitle?: string;
+    is_chapter_start?: boolean;
   }>;
 }
 
@@ -356,6 +360,86 @@ export function buildTimelineJson(
         }))
     : [];
 
+  // Map chapter boundaries onto scenes (backward-compatible metadata for v3.8-B transition director).
+  // Scene 0 immediately follows brand_intro, so is_chapter_start stays false at index 0 to prevent
+  // double blackout while still carrying chapterTitle/chapter metadata.
+  const allValidChapters = [...chapterTitles]
+    .filter((ch) => ch.title.trim().length > 0)
+    .sort((a, b) => {
+      const aSec = Number.isFinite(a.startSec) ? Math.max(0, a.startSec) : 0;
+      const bSec = Number.isFinite(b.startSec) ? Math.max(0, b.startSec) : 0;
+      return aSec - bSec;
+    });
+
+  const sceneChapterStartMap = new Map<number, { chapter: string; chapterTitle: string }>();
+  if (allValidChapters.length > 0 && scenes.length > 0) {
+    const sceneBounds = scenes.map((sc, idx) => {
+      const dur = Number.isFinite(sc.durationSec) ? Math.max(0.1, sc.durationSec) : 0.1;
+      const start = Number.isFinite(sc.startSec)
+        ? Math.max(0, sc.startSec)
+        : idx === 0
+          ? 0
+          : scenes
+              .slice(0, idx)
+              .reduce((acc, prev) => acc + (Number.isFinite(prev.durationSec) ? Math.max(0.1, prev.durationSec) : 0.1), 0);
+      const end = Number.isFinite(sc.endSec) && sc.endSec > start ? sc.endSec : start + dur;
+      return { start, end };
+    });
+
+    allValidChapters.forEach((ch, cIdx) => {
+      const chStart = Number.isFinite(ch.startSec) ? Math.max(0, ch.startSec) : 0;
+      let targetIdx = -1;
+      for (let k = 0; k < sceneBounds.length; k++) {
+        const { start, end } = sceneBounds[k];
+        if (chStart >= start - 0.05 && chStart < end) {
+          if (k + 1 < sceneBounds.length && end - chStart <= 1.0 && chStart - start > 2.0) {
+            targetIdx = k + 1;
+          } else {
+            targetIdx = k;
+          }
+          break;
+        }
+      }
+      if (targetIdx < 0) {
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (let k = 0; k < sceneBounds.length; k++) {
+          const d = Math.abs(sceneBounds[k].start - chStart);
+          if (d < bestDist) {
+            bestDist = d;
+            targetIdx = k;
+          }
+        }
+      }
+      if (targetIdx >= 0 && !sceneChapterStartMap.has(targetIdx)) {
+        sceneChapterStartMap.set(targetIdx, {
+          chapter: ch.eyebrow?.trim() || `BÖLÜM ${cIdx + 1}`,
+          chapterTitle: ch.title.trim(),
+        });
+      }
+    });
+  }
+
+  let activeChapterMeta: { chapter: string; chapterTitle: string } | null = null;
+  const sceneChapterMetaList = scenes.map((_, idx) => {
+    const started = sceneChapterStartMap.get(idx);
+    if (started) {
+      activeChapterMeta = started;
+      return {
+        chapter: started.chapter,
+        chapterTitle: started.chapterTitle,
+        is_chapter_start: idx > 0,
+      };
+    }
+    if (activeChapterMeta) {
+      return {
+        chapter: activeChapterMeta.chapter,
+        chapterTitle: activeChapterMeta.chapterTitle,
+        is_chapter_start: false,
+      };
+    }
+    return null;
+  });
+
   return {
     schemaVersion: '2.0',
     audioFile: audioFileName,
@@ -400,33 +484,45 @@ export function buildTimelineJson(
         brandPackaging.musicTracks.length > 0))
       ? { brandPackaging }
       : {}),
-    scenes: scenes.map((sc) => ({
-      id: sc.id,
-      orderNumber: sc.orderNumber,
-      filename: sc.filename,
-      cleanTitle: sc.cleanTitle,
-      startSec: sc.startSec,
-      endSec: sc.endSec,
-      durationSec: sc.durationSec,
-      renderDurationSec: sc.renderDurationSec,
-      zoomDirection: sc.zoomDirection,
-      startScale: sc.startScale,
-      endScale: sc.endScale,
-      matchedExcerpt: sc.matchedExcerpt,
-      mediaType: resolveSceneMediaType(sc),
-      cameraMotion: resolveSceneCameraMotion(sc),
-      ...(sc.videoClips && sc.videoClips.length > 0 ? { videoClips: sc.videoClips } : {}),
-      ...(sc.videoFitMode ? { videoFitMode: sc.videoFitMode } : {}),
-      ...(sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
-      ...(sc.stockQueries && sc.stockQueries.length > 0 ? { stockQueries: sc.stockQueries } : {}),
-      ...(sc.status ? { status: sc.status } : {}),
-      ...(sc.era ? { era: sc.era } : {}),
-      ...(sc.imagePrompt ? { imagePrompt: sc.imagePrompt } : {}),
-      ...(sc.clipBudgetChecked === true ? { clipBudgetChecked: true } : {}),
-      ...(sc.kineticSubtitleOverride && sc.kineticSubtitleOverride !== 'auto'
-        ? { kineticSubtitleOverride: sc.kineticSubtitleOverride }
-        : {}),
-    })),
+    scenes: scenes.map((sc, idx) => {
+      const chMeta = sceneChapterMetaList[idx];
+      const motionTemplate = sc.motionSpec?.template?.trim() || undefined;
+      return {
+        id: sc.id,
+        orderNumber: sc.orderNumber,
+        filename: sc.filename,
+        cleanTitle: sc.cleanTitle,
+        startSec: sc.startSec,
+        endSec: sc.endSec,
+        durationSec: sc.durationSec,
+        renderDurationSec: sc.renderDurationSec,
+        zoomDirection: sc.zoomDirection,
+        startScale: sc.startScale,
+        endScale: sc.endScale,
+        matchedExcerpt: sc.matchedExcerpt,
+        mediaType: resolveSceneMediaType(sc),
+        cameraMotion: resolveSceneCameraMotion(sc),
+        ...(motionTemplate ? { motionTemplate } : {}),
+        ...(chMeta
+          ? {
+              chapter: chMeta.chapter,
+              chapterTitle: chMeta.chapterTitle,
+              is_chapter_start: chMeta.is_chapter_start,
+            }
+          : {}),
+        ...(sc.videoClips && sc.videoClips.length > 0 ? { videoClips: sc.videoClips } : {}),
+        ...(sc.videoFitMode ? { videoFitMode: sc.videoFitMode } : {}),
+        ...(sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
+        ...(sc.stockQueries && sc.stockQueries.length > 0 ? { stockQueries: sc.stockQueries } : {}),
+        ...(sc.status ? { status: sc.status } : {}),
+        ...(sc.era ? { era: sc.era } : {}),
+        ...(sc.imagePrompt ? { imagePrompt: sc.imagePrompt } : {}),
+        ...(sc.clipBudgetChecked === true ? { clipBudgetChecked: true } : {}),
+        ...(sc.kineticSubtitleOverride && sc.kineticSubtitleOverride !== 'auto'
+          ? { kineticSubtitleOverride: sc.kineticSubtitleOverride }
+          : {}),
+      };
+    }),
   };
 }
 

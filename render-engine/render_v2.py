@@ -63,6 +63,589 @@ CAMERA_MOTION_LABELS = {
     "pan_zoom_diag": "Capraz Pan+Zoom",
 }
 
+# v3.8-B: Cinematic Transition Director, Zero-Drift Chunked Stitching & Tactile Audio Bridges
+EDITORIAL_PANEL_TEMPLATES = frozenset({
+    "route_map",
+    "timeline_bar",
+    "data_chart",
+    "highlighter_doc",
+    "split_compare",
+})
+ALLOWED_XFADE_TRANSITIONS = frozenset({
+    "fade",
+    "fadeblack",
+    "smoothleft",
+    "cut",
+})
+XFADE_CHUNK_SIZE = 16
+CONCAT_CHUNK_SEGMENTS = 32  # 16 scenes x 2 segments (body + xfade)
+BRAND_TRANSITION_SEC = 0.45
+REAL_SFX_AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"})
+CHAPTER_BRIDGE_CATEGORIES = ("chapter", "transition", "whoosh", "impact", "boom")
+EDITORIAL_BRIDGE_CATEGORIES = ("page_turn", "paper", "whoosh", "ui", "click")
+CHAPTER_BRIDGE_DB = -18.0
+EDITORIAL_BRIDGE_DB = -21.0
+TRANSITION_SFX_COLLISION_WINDOW_SEC = 1.5
+
+
+def _extract_scene_template(scene: dict | None) -> str:
+    """Extracts normalized motion/visual template name from a scene dict (raw or parsed)."""
+    if not isinstance(scene, dict):
+        return ""
+    for key in ("motionTemplate", "motion_template", "template", "visualType", "visual_type"):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    ms = scene.get("motionSpec")
+    if isinstance(ms, dict):
+        tmpl = ms.get("template")
+        if isinstance(tmpl, str) and tmpl.strip():
+            return tmpl.strip().lower()
+    raw = scene.get("raw")
+    if isinstance(raw, dict):
+        return _extract_scene_template(raw)
+    return ""
+
+
+def _extract_scene_chapter_key(scene: dict | None) -> str:
+    """Extracts normalized chapter/section identifier from a scene dict (raw or parsed)."""
+    if not isinstance(scene, dict):
+        return ""
+    for key in (
+        "chapterTitle",
+        "chapter_title",
+        "chapter",
+        "sectionTitle",
+        "section_title",
+        "section",
+    ):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return str(val)
+    raw = scene.get("raw")
+    if isinstance(raw, dict):
+        return _extract_scene_chapter_key(raw)
+    return ""
+
+
+def _extract_explicit_chapter_start_flag(scene: dict | None) -> bool | None:
+    """Returns explicit boolean is_chapter_start / isChapterStart flag if present, else None."""
+    if not isinstance(scene, dict):
+        return None
+    for key in ("is_chapter_start", "isChapterStart"):
+        val = scene.get(key)
+        if isinstance(val, bool):
+            return val
+    raw = scene.get("raw")
+    if isinstance(raw, dict):
+        return _extract_explicit_chapter_start_flag(raw)
+    return None
+
+
+def _extract_scene_duration(scene: dict | None, default_sec: float = 5.0) -> float:
+    """Extracts scene duration in seconds from raw or parsed scene dict."""
+    if not isinstance(scene, dict):
+        return default_sec
+    for key in ("durationSec", "duration_sec", "duration"):
+        val = scene.get(key)
+        if val is not None:
+            try:
+                f = float(val)
+                if math.isfinite(f) and f > 0.0:
+                    return f
+            except (TypeError, ValueError):
+                pass
+    if "startSec" in scene and "endSec" in scene:
+        try:
+            diff = float(scene["endSec"]) - float(scene["startSec"])
+            if math.isfinite(diff) and diff > 0.0:
+                return diff
+        except (TypeError, ValueError):
+            pass
+    raw = scene.get("raw")
+    if isinstance(raw, dict):
+        return _extract_scene_duration(raw, default_sec)
+    return default_sec
+
+
+def _is_chapter_start_scene(prev_scene: dict | None, next_scene: dict) -> bool:
+    """Determines whether transitioning into `next_scene` opens a new documentary chapter."""
+    explicit = _extract_explicit_chapter_start_flag(next_scene)
+    if explicit is not None:
+        return explicit
+    next_ch = _extract_scene_chapter_key(next_scene)
+    if not next_ch or prev_scene is None:
+        return False
+    prev_ch = _extract_scene_chapter_key(prev_scene)
+    return next_ch != prev_ch
+
+
+def select_scene_transition(prev_scene: dict, next_scene: dict) -> dict:
+    """
+    Pure cinematic transition director between two consecutive scenes (prev_scene -> next_scene).
+    Returns {"transition": str, "duration": float, "reason": str}.
+
+    Rules (Johnny Harris / LEMMiNO / Vox documentary pacing):
+      1. Chapter start -> `fadeblack`, 0.70s (cinematic breathing curtain)
+      2. Editorial panel template (`route_map`, `timeline_bar`, `data_chart`,
+         `highlighter_doc`, `split_compare`) -> `smoothleft`, 0.40s
+      3. Standard scene (archival photo/video/cinematic/living_photo/etc.) -> `fade`, 0.55s
+      4. Short scene safety guard: if min(prev_dur, next_dur) < 3.0s, shrink duration to
+         `min(dur, round(min_dur * 0.22, 2))`; if < 0.15s, emit crisp `cut` (0.0s).
+    """
+    if _is_chapter_start_scene(prev_scene, next_scene):
+        trans_type = "fadeblack"
+        dur = 0.70
+        reason = "chapter_start"
+    elif _extract_scene_template(next_scene) in EDITORIAL_PANEL_TEMPLATES:
+        trans_type = "smoothleft"
+        dur = 0.40
+        reason = "editorial_panel"
+    else:
+        trans_type = "fade"
+        dur = 0.55
+        reason = "standard_dissolve"
+
+    prev_dur = _extract_scene_duration(prev_scene)
+    next_dur = _extract_scene_duration(next_scene)
+    min_dur = min(prev_dur, next_dur)
+    if min_dur < 3.0:
+        dur = min(dur, round(min_dur * 0.22, 2))
+
+    if dur < 0.15:
+        return {"transition": "cut", "duration": 0.0, "reason": "short_scene_cut"}
+
+    return {"transition": trans_type, "duration": round(dur, 2), "reason": reason}
+
+
+def resolve_scene_chapter_flags(
+    scenes: list[dict],
+    chapter_titles: list[dict] | None = None,
+) -> list[dict]:
+    """
+    Produces shallow copies of `scenes` enriched with backward-compatible `is_chapter_start`
+    and `_resolved_chapter_title` metadata derived from explicit scene fields and/or top-level
+    `chapterTitles`. Index 0 is never marked `is_chapter_start=True` so `brand_intro -> scene 1`
+    never triggers a double blackout.
+    """
+    n = len(scenes)
+    if n == 0:
+        return []
+
+    scene_bounds: list[tuple[float, float]] = []
+    cursor_sec = 0.0
+    for sc in scenes:
+        dur = _extract_scene_duration(sc, default_sec=0.1)
+        try:
+            raw_start = sc.get("startSec")
+            start = max(0.0, float(raw_start)) if raw_start is not None else cursor_sec
+        except (TypeError, ValueError):
+            start = cursor_sec
+        try:
+            raw_end = sc.get("endSec")
+            end = float(raw_end) if (raw_end is not None and float(raw_end) > start) else (start + dur)
+        except (TypeError, ValueError):
+            end = start + dur
+        cursor_sec = end
+        scene_bounds.append((start, end))
+
+    chapter_start_map: dict[int, tuple[str, str]] = {}
+    if isinstance(chapter_titles, list) and chapter_titles:
+        valid_ch: list[tuple[float, str, str]] = []
+        for c_idx, ch in enumerate(chapter_titles):
+            if not isinstance(ch, dict):
+                continue
+            title = str(ch.get("title") or "").strip()
+            if not title:
+                continue
+            try:
+                ch_start = max(0.0, float(ch.get("startSec", 0.0)))
+            except (TypeError, ValueError):
+                ch_start = 0.0
+            eyebrow = str(ch.get("eyebrow") or f"BOLUM {c_idx + 1}").strip()
+            valid_ch.append((ch_start, eyebrow, title))
+        valid_ch.sort(key=lambda item: item[0])
+
+        for ch_start, eyebrow, title in valid_ch:
+            target_idx = -1
+            for k, (s_start, s_end) in enumerate(scene_bounds):
+                if (s_start - 0.05) <= ch_start < s_end:
+                    if k + 1 < n and (s_end - ch_start) <= 1.0 and (ch_start - s_start) > 2.0:
+                        target_idx = k + 1
+                    else:
+                        target_idx = k
+                    break
+            if target_idx < 0:
+                target_idx = min(range(n), key=lambda k: abs(scene_bounds[k][0] - ch_start))
+            if target_idx >= 0 and target_idx not in chapter_start_map:
+                chapter_start_map[target_idx] = (eyebrow, title)
+
+    resolved: list[dict] = []
+    active_ch: tuple[str, str] | None = None
+    prev_explicit_key = ""
+    for idx, sc in enumerate(scenes):
+        copy_sc = dict(sc) if isinstance(sc, dict) else {}
+        explicit_flag = _extract_explicit_chapter_start_flag(copy_sc)
+        explicit_key = _extract_scene_chapter_key(copy_sc)
+        started = chapter_start_map.get(idx)
+
+        if started is not None:
+            active_ch = started
+            copy_sc.setdefault("chapter", started[0])
+            copy_sc.setdefault("chapterTitle", started[1])
+            copy_sc["is_chapter_start"] = (explicit_flag if explicit_flag is not None else True) if idx > 0 else False
+            copy_sc["_resolved_chapter_title"] = started[1]
+        elif active_ch is not None:
+            copy_sc.setdefault("chapter", active_ch[0])
+            copy_sc.setdefault("chapterTitle", active_ch[1])
+            if explicit_flag is not None:
+                copy_sc["is_chapter_start"] = explicit_flag if idx > 0 else False
+            else:
+                copy_sc["is_chapter_start"] = False
+            copy_sc["_resolved_chapter_title"] = active_ch[1]
+        elif explicit_flag is not None:
+            copy_sc["is_chapter_start"] = explicit_flag if idx > 0 else False
+            copy_sc["_resolved_chapter_title"] = explicit_key
+        elif explicit_key:
+            copy_sc["is_chapter_start"] = idx > 0 and explicit_key != prev_explicit_key
+            copy_sc["_resolved_chapter_title"] = explicit_key
+        else:
+            copy_sc["_resolved_chapter_title"] = ""
+
+        if explicit_key:
+            prev_explicit_key = explicit_key
+        elif active_ch is not None:
+            prev_explicit_key = active_ch[1]
+        resolved.append(copy_sc)
+
+    return resolved
+
+
+def compute_zero_drift_transition_plan(
+    scenes: list[dict],
+    fps: int = 30,
+    chapter_titles: list[dict] | None = None,
+    intro_frames: int = 0,
+    outro_frames: int = 0,
+    brand_transition_sec: float = BRAND_TRANSITION_SEC,
+) -> dict:
+    """
+    Computes a frame-accurate, zero-drift timeline and transition plan across N scenes
+    (including optional brand intro/outro smooth 0.45s fades).
+
+    Zero-Drift Guarantee:
+      For every scene i -> i+1 transition of `tf` frames, scene i is extended by `tail_f = tf`
+      frames (via clone/extra frames, never looping) while scene i+1 starts its body at frame
+      `head_f = tf`. The emitted segment frame sum telescopes identically to:
+          intro_frames + boundary_frames[-1] + outro_frames
+      producing 0 frames (0.000s) cumulative drift at any length (60-150+ scenes).
+    """
+    n = len(scenes)
+    safe_fps = max(1, int(fps))
+    safe_intro_f = max(0, int(intro_frames))
+    safe_outro_f = max(0, int(outro_frames))
+    enriched_scenes = resolve_scene_chapter_flags(scenes, chapter_titles)
+
+    boundary_frames = [0]
+    cum_sec = 0.0
+    for sc in enriched_scenes:
+        dur_sec = max(0.1, _extract_scene_duration(sc, default_sec=0.1))
+        cum_sec += dur_sec
+        b = max(boundary_frames[-1] + 2, int(round(cum_sec * safe_fps)))
+        boundary_frames.append(b)
+
+    timeline_frames = [boundary_frames[i + 1] - boundary_frames[i] for i in range(n)]
+
+    transitions: list[dict] = []
+    counts = {"fadeblack": 0, "smoothleft": 0, "fade": 0, "cut": 0}
+    for i in range(max(0, n - 1)):
+        spec = select_scene_transition(enriched_scenes[i], enriched_scenes[i + 1])
+        t_type = spec["transition"]
+        if t_type not in ALLOWED_XFADE_TRANSITIONS:
+            t_type = "fade"
+        t_dur = float(spec["duration"])
+        tf = 0 if (t_type == "cut" or t_dur < 0.15) else int(round(t_dur * safe_fps))
+        max_tf = min(max(0, timeline_frames[i] - 2), max(0, timeline_frames[i + 1] - 2))
+        tf = min(tf, max_tf)
+        if tf < 2:
+            tf = 0
+            t_type = "cut"
+            actual_dur = 0.0
+            reason = "short_scene_cut"
+        else:
+            actual_dur = tf / float(safe_fps)
+            reason = spec["reason"]
+
+        counts[t_type] = counts.get(t_type, 0) + 1
+        start_f = boundary_frames[i + 1]
+        transitions.append({
+            "index": i,
+            "from_scene": i + 1,
+            "to_scene": i + 2,
+            "transition": t_type,
+            "duration": actual_dur,
+            "requested_duration": t_dur,
+            "frames": tf,
+            "start_frame": start_f,
+            "start_sec": start_f / float(safe_fps),
+            "mid_sec": (start_f + (tf / 2.0)) / float(safe_fps),
+            "reason": reason,
+            "chapter_title": str(enriched_scenes[i + 1].get("_resolved_chapter_title") or ""),
+        })
+
+    # Smooth zero-drift brand intro -> scene 0 and last scene -> brand outro fades
+    desired_brand_f = max(0, int(round(max(0.0, float(brand_transition_sec)) * safe_fps)))
+    intro_xf_frames = 0
+    if safe_intro_f > 0 and n > 0 and desired_brand_f >= 2:
+        max_intro_xf = min(max(0, safe_intro_f // 3), max(0, timeline_frames[0] - 2))
+        cand_intro_xf = min(desired_brand_f, max_intro_xf)
+        if cand_intro_xf >= 2:
+            intro_xf_frames = cand_intro_xf
+
+    outro_xf_frames = 0
+    if safe_outro_f > 0 and n > 0 and desired_brand_f >= 2:
+        last_head_f = transitions[n - 2]["frames"] if n > 1 else intro_xf_frames
+        last_body_avail = timeline_frames[n - 1] - last_head_f
+        max_outro_xf = min(max(0, safe_outro_f // 3), max(0, last_body_avail - 2))
+        cand_outro_xf = min(desired_brand_f, max_outro_xf)
+        if cand_outro_xf >= 2:
+            outro_xf_frames = cand_outro_xf
+
+    scene_plans: list[dict] = []
+    emitted_frames = 0
+    if safe_intro_f > 0:
+        emitted_frames += safe_intro_f  # intro body
+        emitted_frames += intro_xf_frames  # intro -> scene 0 xfade
+
+    for i in range(n):
+        head_f = intro_xf_frames if i == 0 else transitions[i - 1]["frames"]
+        tail_f = transitions[i]["frames"] if i < n - 1 else outro_xf_frames
+        body_f = timeline_frames[i] - head_f
+        l_frames = timeline_frames[i] + tail_f
+        emitted_frames += body_f
+        if i < n - 1:
+            emitted_frames += transitions[i]["frames"]
+        scene_plans.append({
+            "index": i,
+            "scene_num": i + 1,
+            "start_frame": boundary_frames[i],
+            "start_sec": boundary_frames[i] / float(safe_fps),
+            "timeline_f": timeline_frames[i],
+            "head_f": head_f,
+            "tail_f": tail_f,
+            "body_f": body_f,
+            "l_frames": l_frames,
+            "template": _extract_scene_template(enriched_scenes[i]),
+            "is_chapter_start": bool(enriched_scenes[i].get("is_chapter_start", False)),
+            "chapter_title": str(enriched_scenes[i].get("_resolved_chapter_title") or ""),
+        })
+
+    if safe_outro_f > 0:
+        emitted_frames += outro_xf_frames  # last scene -> outro xfade
+        emitted_frames += (safe_outro_f - outro_xf_frames)  # outro body
+
+    expected_doc_frames = boundary_frames[-1]
+    expected_total_frames = safe_intro_f + expected_doc_frames + safe_outro_f
+    drift_frames = emitted_frames - expected_total_frames
+
+    return {
+        "fps": safe_fps,
+        "enriched_scenes": enriched_scenes,
+        "boundary_frames": boundary_frames,
+        "timeline_frames": timeline_frames,
+        "transitions": transitions,
+        "scene_plans": scene_plans,
+        "intro_xf_frames": intro_xf_frames,
+        "outro_xf_frames": outro_xf_frames,
+        "expected_doc_frames": expected_doc_frames,
+        "expected_doc_sec": expected_doc_frames / float(safe_fps),
+        "expected_total_frames": expected_total_frames,
+        "expected_total_sec": expected_total_frames / float(safe_fps),
+        "actual_planned_frames": emitted_frames,
+        "actual_planned_sec": emitted_frames / float(safe_fps),
+        "drift_frames": drift_frames,
+        "drift_sec": drift_frames / float(safe_fps),
+        "counts": counts,
+    }
+
+
+def discover_sfx_library_category_files(
+    sfx_library_dir: Path,
+    category_priority: tuple[str, ...],
+) -> tuple[str, list[Path]]:
+    """
+    Searches ONLY real local audio files inside `sfx_library_dir` following `category_priority`.
+    Checks exact directory matches first, then deterministic alphabetical prefix/substring matches
+    (e.g., `whoosh` matches `whoosh_reveal`, `page_turn` matches `page_turn`).
+    Never synthesizes audio; returns ("", []) when no real files exist.
+    """
+    if not sfx_library_dir or not sfx_library_dir.is_dir():
+        return ("", [])
+
+    def _list_audio_files(folder: Path) -> list[Path]:
+        if not folder.is_dir():
+            return []
+        found: list[Path] = []
+        try:
+            for item in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+                if (
+                    item.is_file()
+                    and item.suffix.lower() in REAL_SFX_AUDIO_EXTS
+                    and item.stat().st_size > 0
+                ):
+                    found.append(item)
+        except OSError:
+            return []
+        return found
+
+    try:
+        all_subdirs = sorted(
+            [p for p in sfx_library_dir.iterdir() if p.is_dir()],
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return ("", [])
+
+    for kw in category_priority:
+        kw_low = kw.strip().lower()
+        if not kw_low:
+            continue
+        # 1) Exact match first
+        exact_dir = sfx_library_dir / kw
+        files = _list_audio_files(exact_dir)
+        if files:
+            return (exact_dir.name, files)
+        # 2) Prefix or substring match (e.g. "whoosh" -> "whoosh_reveal")
+        for sub in all_subdirs:
+            sub_low = sub.name.lower()
+            if sub_low == kw_low or sub_low.startswith(kw_low) or kw_low in sub_low:
+                files = _list_audio_files(sub)
+                if files:
+                    return (sub.name, files)
+
+    return ("", [])
+
+
+def plan_transition_audio_bridges(
+    transitions: list[dict],
+    sfx_library_dir: Path,
+    existing_sfx_times: list[float] | None = None,
+    ffprobe_bin: str | None = None,
+    collision_window_sec: float = TRANSITION_SFX_COLLISION_WINDOW_SEC,
+) -> list[dict]:
+    """
+    Plans tactile local SFX bridges from `sfx-library/` for `fadeblack` (-18 dB) and
+    `smoothleft` (-21 dB) transitions centered at `transition_mid` (+introSec added by muxer).
+
+    - Uses ONLY real existing local audio files from `sfx_library_dir` (zero synthesis).
+    - Skips silently if no matching local file exists.
+    - Collision guard: skips any transition within +/-`collision_window_sec` (default 1.5s)
+      of an existing scene SFX (or a previously placed bridge).
+    """
+    if not transitions or not sfx_library_dir or not sfx_library_dir.is_dir():
+        return []
+
+    occupied_times: list[float] = []
+    for t in (existing_sfx_times or []):
+        try:
+            f = float(t)
+            if math.isfinite(f):
+                occupied_times.append(f)
+        except (TypeError, ValueError):
+            continue
+
+    # Cache category lookups & probed durations to avoid redundant disk/ffprobe scans
+    cat_cache: dict[str, tuple[str, list[Path]]] = {}
+    probe_cache: dict[Path, tuple[bool, float]] = {}
+
+    def _get_category_files(trans_type: str) -> tuple[str, list[Path]]:
+        if trans_type not in cat_cache:
+            prio = CHAPTER_BRIDGE_CATEGORIES if trans_type == "fadeblack" else EDITORIAL_BRIDGE_CATEGORIES
+            cat_cache[trans_type] = discover_sfx_library_category_files(sfx_library_dir, prio)
+        return cat_cache[trans_type]
+
+    def _validate_and_probe(audio_file: Path) -> tuple[bool, float]:
+        if audio_file in probe_cache:
+            return probe_cache[audio_file]
+        if not ffprobe_bin:
+            probe_cache[audio_file] = (True, 1.5)
+            return probe_cache[audio_file]
+        if not probe_has_audio_stream(ffprobe_bin, audio_file):
+            probe_cache[audio_file] = (False, 0.0)
+            return probe_cache[audio_file]
+        try:
+            dur = probe_media_duration(ffprobe_bin, audio_file)
+            probe_cache[audio_file] = (True, dur)
+        except Exception:
+            probe_cache[audio_file] = (False, 0.0)
+        return probe_cache[audio_file]
+
+    bridges: list[dict] = []
+    pick_counters = {"fadeblack": 0, "smoothleft": 0}
+    win = max(0.0, float(collision_window_sec))
+
+    for tr in transitions:
+        t_type = str(tr.get("transition") or "")
+        if t_type not in ("fadeblack", "smoothleft"):
+            continue
+        if int(tr.get("frames") or 0) <= 0:
+            continue
+
+        mid_sec = max(0.0, float(tr.get("mid_sec", tr.get("start_sec", 0.0))))
+        if any(abs(existing_t - mid_sec) <= win for existing_t in occupied_times):
+            continue
+
+        cat_name, candidate_files = _get_category_files(t_type)
+        if not candidate_files:
+            continue
+
+        chosen_path: Path | None = None
+        probed_dur = 1.5
+        start_offset = pick_counters[t_type] % len(candidate_files)
+        for shift in range(len(candidate_files)):
+            cand = candidate_files[(start_offset + shift) % len(candidate_files)]
+            ok, dur = _validate_and_probe(cand)
+            if ok:
+                chosen_path = cand
+                probed_dur = dur
+                break
+
+        if chosen_path is None:
+            continue
+
+        pick_counters[t_type] += 1
+        occupied_times.append(mid_sec)
+
+        if t_type == "fadeblack":
+            eff_db = CHAPTER_BRIDGE_DB
+            max_dur = 2.2
+            fade_in = 0.06
+            fade_out = 0.45
+        else:
+            eff_db = EDITORIAL_BRIDGE_DB
+            max_dur = 1.4
+            fade_in = 0.04
+            fade_out = 0.30
+
+        bridges.append({
+            "sceneIndex": int(tr.get("index", 0)),
+            "categoryId": cat_name,
+            "path": chosen_path,
+            "startSec": round(mid_sec, 4),
+            "durationSec": max_dur,
+            "probedDurationSec": probed_dur,
+            "fadeInSec": fade_in,
+            "fadeOutSec": fade_out,
+            "effectiveDb": eff_db,
+            "isTransitionBridge": True,
+            "transitionType": t_type,
+            "reasonTr": f"Gecis ses koprusu ({t_type} -> {cat_name})",
+        })
+
+    return bridges
+
 
 def fmt_time(seconds: float) -> str:
     s = max(0, int(round(seconds)))
@@ -821,7 +1404,10 @@ def render_segment_job(
             chain_a = build_perspective_chain(seg_frames, job["a_pose0"], job["a_pose1"], fps)
             src_a = job["a_img_path"]
 
-        vf = f"{chain_a}{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
+        vf = (
+            f"{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
+            f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
+        )
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -854,11 +1440,16 @@ def render_segment_job(
             chain_b = build_perspective_chain(seg_frames, job["b_pose0"], job["b_pose1"], fps)
             src_b = job["b_img_path"]
 
+        trans_type = str(job.get("transition") or "fade").strip().lower()
+        if trans_type not in ALLOWED_XFADE_TRANSITIONS or trans_type == "cut":
+            trans_type = "fade"
         trans_dur = seg_frames / float(fps)
+        # +1 safety clone frame on both inputs prevents FFmpeg xfade/fps EOF rounding from dropping
+        # the final boundary frame (which previously accumulated -1 frame/transition drift).
         fc = (
-            f"[0:v]{chain_a},settb=1/30000,fps={fps},format=yuv420p[va];"
-            f"[1:v]{chain_b},settb=1/30000,fps={fps},format=yuv420p[vb];"
-            f"[va][vb]xfade=transition=fade:duration={trans_dur:.6f}:offset=0"
+            f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[va];"
+            f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[vb];"
+            f"[va][vb]xfade=transition={trans_type}:duration={trans_dur:.6f}:offset=0"
             f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
         )
         cmd = [
@@ -1137,6 +1728,105 @@ def build_music_ducking_volume_expr(
         f"if(lt(t,{t_up_start:.4f}),{duck_gain:.6f},"
         f"if(lte(t,{t_up_end:.4f}),{up_ramp},{full_gain:.6f}))"
     )
+
+
+def prepare_brand_mezzanine(
+    src_video: Path,
+    out_path: Path,
+    target_frames: int,
+    ffmpeg_bin: str,
+    fps: int,
+    threads_per_worker: int,
+    label: str,
+) -> Path:
+    """
+    Standardizes a brand intro/outro clip into a high-bitrate CFR 1080p mezzanine with
+    `tpad=stop_mode=clone` (0-Loop) so intro->scene1 and last_scene->outro smooth fades
+    share exact timestamps and zero drift.
+    """
+    pad_frames = max(fps, int(target_frames // 2) + fps)
+    vf = (
+        f"scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop=1920:1080,fps={fps},setpts=N/({fps}*TB),"
+        f"tpad=stop_mode=clone:stop={pad_frames},setpts=N/({fps}*TB),setsar=1,format=yuv420p"
+    )
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-threads", str(threads_per_worker),
+        "-i", str(src_video),
+        "-vf", vf,
+        "-frames:v", str(max(1, target_frames)),
+        "-r", str(fps),
+        "-vsync", "cfr",
+        "-c:v", "libx264",
+        "-crf", "12",
+        "-preset", "ultrafast",
+        "-tune", "fastdecode",
+        "-pix_fmt", "yuv420p",
+        "-video_track_timescale", "30000",
+        "-an",
+        str(out_path),
+    ]
+    run_cmd(cmd, f"Marka klibi mezzanine ({label})")
+    return out_path
+
+
+def build_chunked_concat_list(
+    segments: list[Path],
+    tmp_dir: Path,
+    ffmpeg_bin: str,
+    chunk_size: int = CONCAT_CHUNK_SEGMENTS,
+) -> Path:
+    """
+    Scalable lossless (-c:v copy) chunked concatenation for 100-300+ scene documentaries.
+    When segment count exceeds `chunk_size` (default 32 = 16 scenes), stitches lossless
+    intermediate chunks first so final muxing stays O(1) memory & immune to OS handle limits.
+    """
+    safe_chunk = max(4, int(chunk_size))
+    master_list = tmp_dir / "concat_list.txt"
+    if len(segments) <= safe_chunk:
+        master_list.write_text(
+            "\n".join(f"file '{p.name}'" for p in segments) + "\n",
+            encoding="utf-8",
+        )
+        return master_list
+
+    chunk_outputs: list[Path] = []
+    for c_idx in range(0, len(segments), safe_chunk):
+        block = segments[c_idx : c_idx + safe_chunk]
+        if len(block) == 1:
+            chunk_outputs.append(block[0])
+            continue
+        chunk_num = c_idx // safe_chunk
+        chunk_list_path = tmp_dir / f"concat_chunk_{chunk_num:03d}.txt"
+        chunk_mp4 = tmp_dir / f"concat_chunk_{chunk_num:03d}.mp4"
+        chunk_list_path.write_text(
+            "\n".join(f"file '{p.name}'" for p in block) + "\n",
+            encoding="utf-8",
+        )
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(chunk_list_path),
+            "-c:v", "copy",
+            "-an",
+            str(chunk_mp4),
+        ]
+        run_cmd(cmd, f"Blok birlestirme (#{chunk_num + 1}, {len(block)} dilim)")
+        chunk_outputs.append(chunk_mp4)
+
+    master_list.write_text(
+        "\n".join(f"file '{p.name}'" for p in chunk_outputs) + "\n",
+        encoding="utf-8",
+    )
+    return master_list
 
 
 def prepare_brand_clip_segment(
@@ -1866,6 +2556,39 @@ def main() -> None:
     total_dur = float(data.get("totalAudioDuration", sum(float(s["durationSec"]) for s in scenes)))
     eta_interval_min = max(0.0, float(args.eta_interval))
 
+    # v3.8-B: Compute zero-drift smart transition plan & tactile local SFX bridges
+    raw_chapter_titles = data.get("chapterTitles") if isinstance(data.get("chapterTitles"), list) else None
+    transition_plan = compute_zero_drift_transition_plan(
+        scenes=scenes,
+        fps=fps,
+        chapter_titles=raw_chapter_titles,
+        intro_frames=intro_frames if intro_video_path is not None else 0,
+        outro_frames=outro_frames if outro_video_path is not None else 0,
+        brand_transition_sec=BRAND_TRANSITION_SEC,
+    )
+    trans_counts = transition_plan["counts"]
+    raw_sfx_lib_override = str(data.get("sfxLibraryDir") or "").strip()
+    effective_sfx_library_dir = (
+        resolve_asset_path(raw_sfx_lib_override, base_dir)
+        if raw_sfx_lib_override
+        else repo_sfx_library_dir
+    )
+    enable_transition_sfx = (not args.no_sfx) and bool(studio_flow.get("enableTransitionSfx", True))
+    existing_sfx_times = [float(ev["atSec"]) for ev in valid_sfx_events] + [
+        float(ev["startSec"]) for ev in valid_real_sfx_events
+    ]
+    transition_audio_bridges: list[dict] = (
+        plan_transition_audio_bridges(
+            transitions=transition_plan["transitions"],
+            sfx_library_dir=effective_sfx_library_dir,
+            existing_sfx_times=existing_sfx_times,
+            ffprobe_bin=ffprobe_bin,
+        )
+        if enable_transition_sfx
+        else []
+    )
+    all_real_sfx_events = [*valid_real_sfx_events, *transition_audio_bridges]
+
     print("=" * 72, flush=True)
     print("Belgesel Studyosu v2.0 - Hibrit Tek-Gecisli 16:9 1080p Render Motoru", flush=True)
     if audio_missing_notice:
@@ -1874,16 +2597,16 @@ def main() -> None:
             flush=True,
         )
     if audio_name:
-        total_sfx_display = len(valid_sfx_events) + len(valid_real_sfx_events)
+        total_sfx_display = len(valid_sfx_events) + len(all_real_sfx_events)
         audio_mode = (
             f"SFX Miks ({total_sfx_display} efekt | 48kHz 320k AAC, -16 LUFS koruma)"
             if total_sfx_display > 0
             else "Dokunulmadan -c:a copy"
         )
         print(f"Ses Dosyasi  : {audio_name} ({fmt_time(total_dur)}) [{audio_mode}]", flush=True)
-    elif valid_sfx_events or valid_real_sfx_events:
+    elif valid_sfx_events or all_real_sfx_events:
         print(
-            f"Ses Dosyasi  : Yok (Yalnizca {len(valid_sfx_events) + len(valid_real_sfx_events)} SFX efekti mikslenecek)",
+            f"Ses Dosyasi  : Yok (Yalnizca {len(valid_sfx_events) + len(all_real_sfx_events)} SFX efekti mikslenecek)",
             flush=True,
         )
     else:
@@ -1893,7 +2616,22 @@ def main() -> None:
         flush=True,
     )
     print(f"Kodlayici    : {enc_label} | Paralel Isci: {workers} ({threads_per_worker} thread/isci)", flush=True)
-    print(f"Hareket/Gecis: %{zoom_speed * 100:.2f}/sn (7 Kamera Hareketi) + {dissolve_sec:.2f}s Dissolve", flush=True)
+    print(
+        f"Hareket/Gecis: %{zoom_speed * 100:.2f}/sn (7 Kamera Hareketi) | "
+        f"Akilli Gecis: fadeblack={trans_counts['fadeblack']}, smoothleft={trans_counts['smoothleft']}, "
+        f"fade={trans_counts['fade']}, cut={trans_counts['cut']} (sapma={transition_plan['drift_sec']:.3f}s)",
+        flush=True,
+    )
+    if transition_audio_bridges:
+        fb_br = sum(1 for b in transition_audio_bridges if b.get("transitionType") == "fadeblack")
+        sl_br = sum(1 for b in transition_audio_bridges if b.get("transitionType") == "smoothleft")
+        print(
+            f"Ses Koprusu  : {len(transition_audio_bridges)} gecis SFX "
+            f"(fadeblack={fb_br} @ {CHAPTER_BRIDGE_DB:.0f} dB, smoothleft={sl_br} @ {EDITORIAL_BRIDGE_DB:.0f} dB)",
+            flush=True,
+        )
+    else:
+        print("Ses Koprusu  : 0 (uygun lokal sfx-library dosyasi yok veya cakisma korumasiyla atlandi)", flush=True)
     print(f"Altyazi      : {'ACIK (' + subtitle_name + ')' if burn_subtitles else 'KAPALI'}", flush=True)
     if burn_kinetic and raw_kinetic_name:
         kin_mode_lbl = kinetic_mode or "ass"
@@ -1902,9 +2640,11 @@ def main() -> None:
     if intro_video_path is not None or outro_video_path is not None:
         brand_parts = []
         if intro_video_path is not None:
-            brand_parts.append(f"Intro {actual_intro_sec:.1f}s")
+            intro_xf_note = f" +{transition_plan['intro_xf_frames'] / float(fps):.2f}s fade" if transition_plan["intro_xf_frames"] > 0 else ""
+            brand_parts.append(f"Intro {actual_intro_sec:.1f}s{intro_xf_note}")
         if outro_video_path is not None:
-            brand_parts.append(f"Outro {actual_outro_sec:.1f}s")
+            outro_xf_note = f" +{transition_plan['outro_xf_frames'] / float(fps):.2f}s fade" if transition_plan["outro_xf_frames"] > 0 else ""
+            brand_parts.append(f"Outro {actual_outro_sec:.1f}s{outro_xf_note}")
         print(f"Marka Paketi : {' + '.join(brand_parts)} (0.000s senkron korumali)", flush=True)
     if valid_music_tracks:
         print(
@@ -1960,31 +2700,23 @@ def main() -> None:
             if kinetic_intervals:
                 rel_kinetic_ass = kinetic_copy_path.relative_to(base_dir).as_posix()
 
-        # 2) Kare-hassas (frame-accurate) dilim plani:
-        #    [Body 0, Dissolve 0->1, Body 1, Dissolve 1->2, ..., Body N-1]
-        boundary_frames = [0]
-        cum_sec = 0.0
-        for sc in scenes:
-            cum_sec += float(sc["durationSec"])
-            b = max(boundary_frames[-1] + 2, int(round(cum_sec * fps)))
-            boundary_frames.append(b)
-
-        timeline_frames = [boundary_frames[i + 1] - boundary_frames[i] for i in range(total_scenes)]
-        base_dissolve_frames = max(0, int(round(dissolve_sec * fps)))
-        trans_frames: list[int] = []
-        for i in range(total_scenes - 1):
-            tf = min(base_dissolve_frames, max(0, timeline_frames[i] - 1), max(0, timeline_frames[i + 1] - 1))
-            if tf < 2:
-                tf = 0
-            trans_frames.append(tf)
+        # 2) Kare-hassas (frame-accurate) Zero-Drift dilim ve Akilli Gecis Yonetmeni plani:
+        #    [Intro, Intro->S1, Body 0, Trans 0->1, Body 1, ..., Body N-1, SN->Outro, Outro]
+        boundary_frames: list[int] = transition_plan["boundary_frames"]
+        timeline_frames: list[int] = transition_plan["timeline_frames"]
+        planned_transitions: list[dict] = transition_plan["transitions"]
+        scene_plans: list[dict] = transition_plan["scene_plans"]
+        intro_xf_frames: int = transition_plan["intro_xf_frames"]
+        outro_xf_frames: int = transition_plan["outro_xf_frames"]
 
         scene_meta: list[dict] = []
         video_prep_list: list[dict] = []
 
         for i, ps in enumerate(parsed_scenes):
-            head_f = trans_frames[i - 1] if i > 0 else 0
-            tail_f = trans_frames[i] if i < total_scenes - 1 else 0
-            l_frames = timeline_frames[i] + tail_f
+            sp = scene_plans[i]
+            head_f = sp["head_f"]
+            tail_f = sp["tail_f"]
+            l_frames = sp["l_frames"]
             l_sec = l_frames / float(fps)
             pose_start, pose_end = compute_camera_endpoints(ps["camera_motion"], l_sec, zoom_speed)
 
@@ -2002,8 +2734,8 @@ def main() -> None:
                 "camera_motion": ps["camera_motion"],
                 "head_f": head_f,
                 "tail_f": tail_f,
-                "start_sec": boundary_frames[i] / float(fps),
-                "timeline_f": timeline_frames[i],
+                "start_sec": sp["start_sec"],
+                "timeline_f": sp["timeline_f"],
                 "l_frames": l_frames,
                 "pose_start": pose_start,
                 "pose_end": pose_end,
@@ -2035,6 +2767,43 @@ def main() -> None:
                         f"({done_sm['media_type']} | {done_sm['fit_strategy_used']} | {done_sm['l_frames']} kare)",
                         flush=True,
                     )
+
+        # 2.55) Yumusak Intro->Sahne1 ve SonSahne->Outro gecisleri icin marka mezzanine kliplerini hazirla
+        prep_intro_path: Path | None = None
+        if intro_video_path is not None and intro_frames > 0 and intro_xf_frames > 0:
+            prep_intro_path = tmp_dir / "prep_brand_intro.mp4"
+            print(
+                f"\n[MARKA INTRO] {intro_video_path.name} ({actual_intro_sec:.2f}s + "
+                f"{intro_xf_frames / float(fps):.2f}s yumusak gecis) mezzanine hazirlaniyor...",
+                flush=True,
+            )
+            prepare_brand_mezzanine(
+                src_video=intro_video_path,
+                out_path=prep_intro_path,
+                target_frames=intro_frames + intro_xf_frames,
+                ffmpeg_bin=ffmpeg_bin,
+                fps=fps,
+                threads_per_worker=threads_per_worker,
+                label="Kanal Intro",
+            )
+
+        prep_outro_path: Path | None = None
+        if outro_video_path is not None and outro_frames > 0 and outro_xf_frames > 0:
+            prep_outro_path = tmp_dir / "prep_brand_outro.mp4"
+            print(
+                f"[MARKA OUTRO] {outro_video_path.name} ({actual_outro_sec:.2f}s | "
+                f"{outro_xf_frames / float(fps):.2f}s yumusak gecis) mezzanine hazirlaniyor...",
+                flush=True,
+            )
+            prepare_brand_mezzanine(
+                src_video=outro_video_path,
+                out_path=prep_outro_path,
+                target_frames=outro_frames,
+                ffmpeg_bin=ffmpeg_bin,
+                fps=fps,
+                threads_per_worker=threads_per_worker,
+                label="Kanal Outro",
+            )
 
         # 2.6) AI Video dogal ortam seslerini (Flow ates/ruzgar/doga) topla (yalnizca ses akisi olan ai_video klipleri)
         valid_ai_audio_events: list[dict] = []
@@ -2087,10 +2856,64 @@ def main() -> None:
                     flush=True,
                 )
 
-        # 3) Body & Dissolve dilim islerini olustur
+        # 3) Body & Akilli Gecis (fadeblack / smoothleft / fade / brand fade) dilim islerini olustur
         jobs: list[dict] = []
+        intro_segment_files: list[Path] = []
         ordered_segment_files: list[Path] = []
+        outro_segment_files: list[Path] = []
         seg_counter = 0
+
+        if prep_intro_path is not None and intro_frames > 0 and intro_xf_frames > 0:
+            intro_body_p = tmp_dir / "seg_00000_brand_intro.mp4"
+            intro_xf_p = tmp_dir / "seg_00000_brand_intro_xfade.mp4"
+            intro_segment_files.extend([intro_body_p, intro_xf_p])
+            jobs.append({
+                "kind": "body",
+                "is_brand": True,
+                "scene_num": 0,
+                "label": "Kanal Intro",
+                "media_type": "stock_video",
+                "camera_motion": "zoom_in",
+                "fit_strategy": "brand_intro",
+                "a_is_video": True,
+                "a_img_path": None,
+                "a_video_path": prep_intro_path,
+                "a_start_f": 0,
+                "frames": intro_frames,
+                "work_weight": float(intro_frames),
+                "t0_sec": 0.0,
+                "rel_sub_ass": None,
+                "rel_kinetic_ass": None,
+                "rel_chap_ass": None,
+                "out_path": intro_body_p,
+            })
+            sm0 = scene_meta[0]
+            xf0_t0 = actual_intro_sec
+            xf0_t1 = actual_intro_sec + (intro_xf_frames / float(fps))
+            jobs.append({
+                "kind": "dissolve",
+                "is_brand": True,
+                "transition": "fade",
+                "scene_num": 0,
+                "label": "Intro->1 (fade)",
+                "a_is_video": True,
+                "a_img_path": None,
+                "a_video_path": prep_intro_path,
+                "a_start_f": intro_frames,
+                "b_is_video": sm0["is_video"],
+                "b_img_path": sm0["img_path"],
+                "b_video_path": sm0["prepared_video_path"],
+                "b_start_f": 0,
+                "b_pose0": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], 0),
+                "b_pose1": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], intro_xf_frames - 1),
+                "frames": intro_xf_frames,
+                "work_weight": float(intro_xf_frames) * 1.85,
+                "t0_sec": xf0_t0,
+                "rel_sub_ass": rel_sub_ass if (rel_sub_ass and has_overlap(sub_intervals, xf0_t0, xf0_t1)) else None,
+                "rel_kinetic_ass": rel_kinetic_ass if (rel_kinetic_ass and has_overlap(kinetic_intervals, xf0_t0, xf0_t1)) else None,
+                "rel_chap_ass": rel_chap_ass if (rel_chap_ass and has_overlap(chap_intervals, xf0_t0, xf0_t1)) else None,
+                "out_path": intro_xf_p,
+            })
 
         for i in range(total_scenes):
             sm = scene_meta[i]
@@ -2124,8 +2947,10 @@ def main() -> None:
                     "out_path": out_p,
                 })
 
-            if i < total_scenes - 1 and trans_frames[i] > 0:
-                tf = trans_frames[i]
+            if i < total_scenes - 1 and planned_transitions[i]["frames"] > 0:
+                tr_info = planned_transitions[i]
+                tf = tr_info["frames"]
+                t_type = tr_info["transition"]
                 sm_next = scene_meta[i + 1]
                 t0_f = boundary_frames[i + 1]
                 t0_sec = actual_intro_sec + (t0_f / float(fps))
@@ -2135,8 +2960,9 @@ def main() -> None:
                 ordered_segment_files.append(out_p)
                 jobs.append({
                     "kind": "dissolve",
+                    "transition": t_type,
                     "scene_num": i + 1,
-                    "label": f"{i + 1}->{i + 2}",
+                    "label": f"{i + 1}->{i + 2} ({t_type})",
                     "a_is_video": sm["is_video"],
                     "a_img_path": sm["img_path"],
                     "a_video_path": sm["prepared_video_path"],
@@ -2160,8 +2986,63 @@ def main() -> None:
 
         total_video_frames = boundary_frames[-1]
         total_video_sec = total_video_frames / float(fps)
+        doc_end_global_sec = actual_intro_sec + total_video_sec
+
+        if prep_outro_path is not None and outro_frames > 0 and outro_xf_frames > 0:
+            last_sm = scene_meta[-1]
+            outro_xf_p = tmp_dir / "seg_99998_brand_outro_xfade.mp4"
+            outro_body_p = tmp_dir / "seg_99999_brand_outro.mp4"
+            outro_body_f = outro_frames - outro_xf_frames
+            outro_segment_files.append(outro_xf_p)
+            jobs.append({
+                "kind": "dissolve",
+                "is_brand": True,
+                "transition": "fade",
+                "scene_num": total_scenes,
+                "label": f"{total_scenes}->Outro (fade)",
+                "a_is_video": last_sm["is_video"],
+                "a_img_path": last_sm["img_path"],
+                "a_video_path": last_sm["prepared_video_path"],
+                "a_start_f": last_sm["timeline_f"],
+                "a_pose0": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["timeline_f"]),
+                "a_pose1": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["l_frames"] - 1),
+                "b_is_video": True,
+                "b_img_path": None,
+                "b_video_path": prep_outro_path,
+                "b_start_f": 0,
+                "frames": outro_xf_frames,
+                "work_weight": float(outro_xf_frames) * 1.85,
+                "t0_sec": doc_end_global_sec,
+                "rel_sub_ass": None,
+                "rel_kinetic_ass": None,
+                "rel_chap_ass": None,
+                "out_path": outro_xf_p,
+            })
+            if outro_body_f > 0:
+                outro_segment_files.append(outro_body_p)
+                jobs.append({
+                    "kind": "body",
+                    "is_brand": True,
+                    "scene_num": total_scenes + 1,
+                    "label": "Kanal Outro",
+                    "media_type": "stock_video",
+                    "camera_motion": "zoom_out",
+                    "fit_strategy": "brand_outro",
+                    "a_is_video": True,
+                    "a_img_path": None,
+                    "a_video_path": prep_outro_path,
+                    "a_start_f": outro_xf_frames,
+                    "frames": outro_body_f,
+                    "work_weight": float(outro_body_f),
+                    "t0_sec": doc_end_global_sec + (outro_xf_frames / float(fps)),
+                    "rel_sub_ass": None,
+                    "rel_kinetic_ass": None,
+                    "rel_chap_ass": None,
+                    "out_path": outro_body_p,
+                })
+
         total_work_weight = sum(j["work_weight"] for j in jobs)
-        total_bodies = sum(1 for j in jobs if j["kind"] == "body")
+        total_bodies = sum(1 for j in jobs if j["kind"] == "body" and not j.get("is_brand"))
 
         progress_lock = threading.Lock()
         done_weight = 0.0
@@ -2242,9 +3123,10 @@ def main() -> None:
                     finished = fut.result()
                     with progress_lock:
                         done_weight += finished["work_weight"]
-                        done_frames += finished["frames"]
+                        if not finished.get("is_brand"):
+                            done_frames += finished["frames"]
                         last_done_elapsed = max(0.001, time.time() - started_at)
-                        if finished["kind"] == "body":
+                        if finished["kind"] == "body" and not finished.get("is_brand"):
                             done_bodies += 1
                             pct, elapsed, eta_sec, finish_clock = format_eta_snapshot()
                             eta_txt = (
@@ -2277,9 +3159,11 @@ def main() -> None:
             if heartbeat_thread is not None:
                 heartbeat_thread.join(timeout=2.0)
 
-        # 3.5) Marka Intro & Outro kliplerini ayni 1080p/30fps/kodlayici standardina hazirla (altyazisiz)
+        # 3.5) Marka Intro & Outro kliplerini siralama listesine ekle (mezzanine+fade yoksa dogrudan hazirla)
         final_ordered_segments: list[Path] = []
-        if intro_video_path is not None and intro_frames > 0:
+        if intro_segment_files:
+            final_ordered_segments.extend(intro_segment_files)
+        elif intro_video_path is not None and intro_frames > 0:
             intro_seg_path = tmp_dir / "seg_00000_brand_intro.mp4"
             print(
                 f"\n[MARKA INTRO] {intro_video_path.name} ({actual_intro_sec:.2f}s / {intro_frames} kare) hazirlaniyor...",
@@ -2299,7 +3183,9 @@ def main() -> None:
 
         final_ordered_segments.extend(ordered_segment_files)
 
-        if outro_video_path is not None and outro_frames > 0:
+        if outro_segment_files:
+            final_ordered_segments.extend(outro_segment_files)
+        elif outro_video_path is not None and outro_frames > 0:
             outro_seg_path = tmp_dir / "seg_99999_brand_outro.mp4"
             print(
                 f"[MARKA OUTRO] {outro_video_path.name} ({actual_outro_sec:.2f}s / {outro_frames} kare) hazirlaniyor...",
@@ -2317,18 +3203,20 @@ def main() -> None:
             )
             final_ordered_segments.append(outro_seg_path)
 
-        doc_end_global_sec = actual_intro_sec + total_video_sec
         final_total_frames = intro_frames + total_video_frames + outro_frames
         final_total_sec = final_total_frames / float(fps)
 
-        # 4) Final birlestirme + orijinal ses (-c:a copy) veya SFX/Muzik/Intro-Outro miks (48kHz Stereo 320k AAC)
-        concat_list_path = tmp_dir / "concat_list.txt"
-        concat_lines = [f"file '{p.name}'" for p in final_ordered_segments]
-        concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+        # 4) Final birlestirme (100+ sahnede bloklu/chunked -c:v copy) + ses miksaji
+        concat_list_path = build_chunked_concat_list(
+            segments=final_ordered_segments,
+            tmp_dir=tmp_dir,
+            ffmpeg_bin=ffmpeg_bin,
+            chunk_size=CONCAT_CHUNK_SEGMENTS,
+        )
 
         needs_audio_mix = bool(
             valid_sfx_events
-            or valid_real_sfx_events
+            or all_real_sfx_events
             or valid_ai_audio_events
             or valid_music_tracks
             or actual_intro_sec > 0.0
@@ -2357,6 +3245,8 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(valid_ai_audio_events)} AI ortam sesi")
             if valid_real_sfx_events:
                 mix_desc_parts.append(f"{len(valid_real_sfx_events)} gercek SFX ({real_sfx_master_db:.0f} dB)")
+            if transition_audio_bridges:
+                mix_desc_parts.append(f"{len(transition_audio_bridges)} gecis ses koprusu")
             if valid_sfx_events:
                 mix_desc_parts.append(f"{len(valid_sfx_events)} sentetik SFX")
             print(
@@ -2371,7 +3261,7 @@ def main() -> None:
                 audio_path=audio_path,
                 sfx_events=valid_sfx_events,
                 ai_audio_events=valid_ai_audio_events,
-                real_sfx_events=valid_real_sfx_events,
+                real_sfx_events=all_real_sfx_events,
                 total_video_sec=final_total_sec,
                 final_output=final_output,
                 filter_script_path=filter_script_path,
