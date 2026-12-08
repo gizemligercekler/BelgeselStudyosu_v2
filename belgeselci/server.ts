@@ -27,6 +27,8 @@ import {
   toTurkishTitleCase,
   toTurkishTitleWord as toTurkishTitleWordSafe,
 } from './server/motionTextSanitizer.ts';
+import { isShipActorType, isShipAllowedForText } from './server/shipActorGuard.ts';
+import { readJsonWithRetry, withProjectTimelineLock, writeJsonFileAtomic } from './server/timelineIo.ts';
 import {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
   CALLOUT_MIN_SEPARATION_PCT,
@@ -314,44 +316,6 @@ function runPythonScript(
     });
 
   return attempt(0);
-}
-
-const projectTimelineMutexMap = new Map<string, Promise<unknown>>();
-
-function withProjectTimelineLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
-  const key = String(slug || '_default').trim().toLowerCase();
-  const prev = projectTimelineMutexMap.get(key) || Promise.resolve();
-  const next = prev.then(fn, fn);
-  const cleanup = next.then(
-    () => {
-      if (projectTimelineMutexMap.get(key) === cleanup) {
-        projectTimelineMutexMap.delete(key);
-      }
-    },
-    () => {
-      if (projectTimelineMutexMap.get(key) === cleanup) {
-        projectTimelineMutexMap.delete(key);
-      }
-    }
-  );
-  projectTimelineMutexMap.set(key, cleanup);
-  return next;
-}
-
-async function writeJsonFileAtomic(filePath: string, data: unknown): Promise<void> {
-  const dir = path.dirname(filePath);
-  const base = path.basename(filePath);
-  const tmpPath = path.join(
-    dir,
-    `.${base}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
-  );
-  await fsp.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
-  try {
-    await fsp.rename(tmpPath, filePath);
-  } catch (err) {
-    await fsp.unlink(tmpPath).catch(() => undefined);
-    throw err;
-  }
 }
 
 const TR_CHAR_MAP: Record<string, string> = {
@@ -13962,6 +13926,10 @@ ${isHybridMode
             const obj = item as Record<string, unknown>;
             const rawType = String(obj.type || '').trim().toLowerCase();
             if (!VALID_CINEMA_ACTOR_TYPES.has(rawType)) continue;
+            if (isShipActorType(rawType) && !isShipAllowedForText(sceneTitle, sceneTranscript)) {
+              console.warn(`[sanitizeMotionSpec] 'ship' aktörü reddedildi (denizcilik dışı sahne): "${sceneTitle}"`);
+              continue;
+            }
             const entry: Record<string, unknown> = { type: rawType };
             if (Number.isFinite(Number(obj.count))) {
               entry.count = Math.max(1, Math.min(24, Math.round(Number(obj.count))));
@@ -16943,7 +16911,10 @@ KURALLAR:
         res.status(403).json({ error: 'Güvenli olmayan hedef dosya yolu.' });
         return;
       }
-      await fsp.writeFile(timelinePath, JSON.stringify(timelineToSave, null, 2), 'utf-8');
+      // v4.0-D: serialise per project + atomic temp->rename (never leaves a gap for concurrent render-motion readers)
+      await withProjectTimelineLock(rawSlug, async () => {
+        await writeJsonFileAtomic(timelinePath, timelineToSave);
+      });
       savedFiles.push('timeline.json');
 
       if (typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0) {
@@ -19184,7 +19155,7 @@ KURALLAR:
       let diskTimeline: Record<string, unknown> | null = null;
       if (timelinePath && fs.existsSync(timelinePath)) {
         try {
-          diskTimeline = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as Record<string, unknown>;
+          diskTimeline = (await readJsonWithRetry<any>(timelinePath)) as Record<string, unknown>;
         } catch {
           diskTimeline = null;
         }
@@ -19855,7 +19826,7 @@ KURALLAR:
           }
         }
         if (mutated) {
-          await fsp.writeFile(timelinePath, JSON.stringify(diskTimeline, null, 2), 'utf-8');
+          await writeJsonFileAtomic(timelinePath, diskTimeline);
           timelineSaved = true;
         }
       }
@@ -21215,7 +21186,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
       if (timelinePath && fs.existsSync(timelinePath)) {
         try {
-          const parsed = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as { scenes?: unknown[] };
+          const parsed = (await readJsonWithRetry<any>(timelinePath)) as { scenes?: unknown[] };
           if (Array.isArray(parsed.scenes)) {
             matchedScene = findSceneInTimeline(parsed.scenes, rawSceneId, safeSceneId);
           }
@@ -21264,8 +21235,54 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             relativePath: resolved.relativePath,
             html,
             source: 'file',
+            found: true,
           });
           return;
+        }
+      }
+
+      // v4.0-D: legacy-layout discovery — media/motion/*<sceneId>*.html, motion/*.html, custom_html/*.html
+      {
+        const idTokens = Array.from(
+          new Set(
+            [
+              safeSceneId,
+              matchedScene?.id ? sanitizeCustomMotionSceneToken(String(matchedScene.id)) : null,
+              matchedScene?.orderNumber !== undefined ? String(Number(matchedScene.orderNumber)) : null,
+            ].filter((t): t is string => Boolean(t && t !== 'NaN'))
+          )
+        );
+        for (const sub of ['media/motion', 'motion', 'custom_html']) {
+          const dirAbs = resolveSafePathWithin(projectDir, sub);
+          if (!dirAbs || !fs.existsSync(dirAbs)) continue;
+          let names: string[] = [];
+          try {
+            names = (await fsp.readdir(dirAbs)).filter((n) => n.toLowerCase().endsWith('.html'));
+          } catch {
+            continue;
+          }
+          const hit = names.find((n) => {
+            const stem = n.replace(/\.html$/i, '');
+            return idTokens.some((tok) => {
+              const re = new RegExp(`(^|[^0-9a-zA-Z])${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^0-9a-zA-Z])`);
+              return re.test(stem) && (/custom/i.test(stem) || sub === 'custom_html');
+            });
+          });
+          if (hit) {
+            const absHit = path.join(dirAbs, hit);
+            const html = await fsp.readFile(absHit, 'utf-8');
+            res.json({
+              ok: true,
+              found: true,
+              projectSlug: rawSlug,
+              sceneId: rawSceneId,
+              filename: hit,
+              relativePath: `${sub}/${hit}`,
+              html,
+              source: 'file',
+            });
+            return;
+          }
         }
       }
 
@@ -21278,12 +21295,21 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           relativePath: `media/motion/custom_${safeSceneId}.html`,
           html: ms.inlineHtml,
           source: 'inline',
+          found: true,
         });
         return;
       }
 
-      res.status(404).json({
-        ok: false,
+      // Never hang / error: fast, explicit "not found" the UI can render
+      res.json({
+        ok: true,
+        found: false,
+        html: '',
+        projectSlug: rawSlug,
+        sceneId: rawSceneId,
+        filename: '',
+        relativePath: '',
+        source: 'none',
         error: 'Bu sahne için kayıtlı özel HTML dosyası veya inlineHtml bulunamadı.',
       });
     } catch (err) {
@@ -21328,7 +21354,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       let matchedScene: Record<string, unknown> | null = null;
       if (timelinePath && fs.existsSync(timelinePath)) {
         try {
-          diskTimeline = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as Record<string, unknown>;
+          diskTimeline = (await readJsonWithRetry<any>(timelinePath)) as Record<string, unknown>;
           if (Array.isArray(diskTimeline.scenes)) {
             matchedScene = findSceneInTimeline(
               diskTimeline.scenes,
@@ -21369,7 +21395,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         };
         delete nextMotionSpec.inlineHtml;
         matchedScene.motionSpec = nextMotionSpec;
-        await fsp.writeFile(timelinePath, JSON.stringify(diskTimeline, null, 2), 'utf-8');
+        await writeJsonFileAtomic(timelinePath, diskTimeline);
         timelineUpdated = true;
       }
 
@@ -21690,8 +21716,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           }
 
           try {
-            const raw = await fsp.readFile(timelinePath, 'utf-8');
-            return JSON.parse(raw) as Record<string, unknown>;
+            return await readJsonWithRetry<Record<string, unknown>>(timelinePath);
           } catch {
             throw Object.assign(
               new Error('Proje klasöründe timeline.json bulunamadı; lütfen önce timeline gönderin veya kaydedin.'),
@@ -21892,7 +21917,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         if (workerRenderedList.length === 0 && visionGroundedPatches.size === 0) return;
         let liveTimeline: { scenes?: Array<Record<string, unknown>> } = {};
         try {
-          liveTimeline = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as {
+          liveTimeline = (await readJsonWithRetry<any>(timelinePath)) as {
             scenes?: Array<Record<string, unknown>>;
           };
         } catch {
@@ -23076,7 +23101,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         }
 
         enrichTimelineSceneTransitionMeta(timelineToSave);
-        await fsp.writeFile(timelinePath, JSON.stringify(timelineToSave, null, 2), 'utf-8');
+        await writeJsonFileAtomic(timelinePath, timelineToSave);
       } else {
         let existingTimeline: Record<string, unknown>;
         try {
@@ -23114,7 +23139,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         }
         enrichTimelineSceneTransitionMeta(existingTimeline);
         if (shouldPersistExisting || Array.isArray(existingTimeline.scenes)) {
-          await fsp.writeFile(timelinePath, JSON.stringify(existingTimeline, null, 2), 'utf-8');
+          await writeJsonFileAtomic(timelinePath, existingTimeline);
         }
       }
 

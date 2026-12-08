@@ -331,6 +331,14 @@
       .toLocaleLowerCase("tr-TR");
   }
 
+  // v4.0-D: strict maritime gate — `ship` / `sailing_ship` (blue ocean strip + sailboat) only for real sea-voyage scenes
+  const MARITIME_RE = /(?<![a-zçğıöşü])(?:gemi|yelkenli|donanma|deniz\s+sefer|okyanus|akdeniz\s+ticaret|liman|kalyon|denizci|ship|sailing|fleet|voyage\s+at\s+sea|ocean|maritime|naval)/i;
+  const SHIP_FORBID_RE = /(?<![a-zçğıöşü])(?:tap[ıi]nak|ibadet|mabet|kutsal|tanr[ıi]|g[öo]bekli|s[üu]tun|ta[sş]\s+dev|ta[sş]\s+s[üu]tun|[cç][öo]l|g[öo]ky[üu]z|i[cç]\s+mek[aâ]n|temple|worship|sanctuary|shrine|pillar|monolith|desert|god(?:s|dess)?\b|deity)/i;
+  function shipAllowedForText(text) {
+    const t = String(text || "").toLocaleLowerCase("tr-TR");
+    return MARITIME_RE.test(t) && !SHIP_FORBID_RE.test(t);
+  }
+  const SHIP_ACTOR_TYPES = new Set(["ship", "sailing_ship", "vessel", "boat", "galley"]);
   function filterAndRefineActorsForContext(actors, contextText) {
     if (!Array.isArray(actors) || actors.length === 0) return [];
     const forbidBirds = FORBID_SKY_BIRDS_RE.test(contextText || "");
@@ -353,6 +361,7 @@
         out.push(copy);
         continue;
       }
+      if (SHIP_ACTOR_TYPES.has(tLow) && !shipAllowedForText(contextText)) continue;
       out.push(a);
     }
     return out;
@@ -414,7 +423,7 @@
         { type: "caravan", count: 6, y: 0.84, scale: 0.90, speed: 0.92, direction: 1 }
       ];
     }
-    if (/(?:gemi|deniz|okyanus|akdeniz|liman|donanma|sefer|ada|filo|ship|sea|ocean|fleet|galley|voyage)/i.test(text)) {
+    if (shipAllowedForText(text) && !isCloseupOrInterior) {
       const seaActors = [
         { type: "atmosphere", mode: "clouds", intensity: 0.72, speed: 0.85 },
         { type: "sailing_ship", style: /(?:antik|roma|fenike|yunan|m\.ö|ancient)/i.test(text) ? "ancient_galley" : "tall_ship", y: 0.76, scale: 0.92, speed: 0.85, direction: 1 }

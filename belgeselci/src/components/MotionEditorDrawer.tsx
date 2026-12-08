@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { logAction } from '../utils/clientLogger';
 import {
   AlertCircle,
@@ -622,6 +622,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     scene.motionSpec?.customHtmlPath || ''
   );
   const [isLoadingCustomHtml, setIsLoadingCustomHtml] = useState<boolean>(false);
+  const [customHtmlNotFound, setCustomHtmlNotFound] = useState<boolean>(false);
   const [hasLoadedCustomHtmlForKey, setHasLoadedCustomHtmlForKey] = useState<string>('');
   const [customTextDrafts, setCustomTextDrafts] = useState<Record<string, string>>({});
   const [showRawCustomHtml, setShowRawCustomHtml] = useState<boolean>(false);
@@ -657,41 +658,52 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   }, [extractedCustomTexts, customTextDrafts]);
 
   // Auto-load custom_html content from backend when opening a custom_html motion editor
+  // v4.0-D: the load key lives in a ref (NOT state/deps). Previously setting state-based key re-ran the
+  // effect, whose cleanup flagged `cancelled` before fetch resolved -> isLoading stayed true forever.
+  const customHtmlLoadKeyRef = useRef<string>('');
   useEffect(() => {
     if (template !== 'custom_html') return;
     if (!projectSlug) return;
-    const loadKey = `${projectSlug}:${scene.id}:${savedCustomHtmlPath}`;
-    if (hasLoadedCustomHtmlForKey === loadKey) return;
-    if (customHtmlCode.trim().length > 0 && !savedCustomHtmlPath) {
-      setHasLoadedCustomHtmlForKey(loadKey);
-      return;
-    }
-
-    let cancelled = false;
-    setIsLoadingCustomHtml(true);
+    const loadKey = `${projectSlug}:${scene.id}`;
+    if (customHtmlLoadKeyRef.current === loadKey) return;
+    customHtmlLoadKeyRef.current = loadKey;
     setHasLoadedCustomHtmlForKey(loadKey);
+    if (customHtmlCode.trim().length > 0 && !savedCustomHtmlPath) return;
+
+    let alive = true;
+    setIsLoadingCustomHtml(true);
+    setCustomHtmlNotFound(false);
+
+    const timeoutId = window.setTimeout(() => {
+      if (!alive) return;
+      alive = false;
+      setIsLoadingCustomHtml(false);
+      setCustomHtmlNotFound(true);
+    }, 12000);
 
     fetchCustomMotionHtml(projectSlug, scene.id, savedCustomHtmlPath || undefined)
       .then((res) => {
-        if (cancelled) return;
+        if (!alive) return;
+        if (res.found === false || !res.html) {
+          setCustomHtmlNotFound(true);
+          return;
+        }
         setCustomHtmlCode(res.html);
         if (res.relativePath) {
           setSavedCustomHtmlPath(res.relativePath);
         }
       })
       .catch(() => {
-        // Scene may not have a saved custom HTML file yet (new custom_html template); keep editor ready
+        if (alive) setCustomHtmlNotFound(true);
       })
       .finally(() => {
-        if (!cancelled) {
-          setIsLoadingCustomHtml(false);
-        }
+        window.clearTimeout(timeoutId);
+        if (alive) setIsLoadingCustomHtml(false);
+        alive = false;
       });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [template, projectSlug, scene.id, savedCustomHtmlPath, hasLoadedCustomHtmlForKey, customHtmlCode]);
+    // Intentionally no cleanup that cancels: loading flag must always be released.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [template, projectSlug, scene.id]);
 
   const attachSharedBackdropFields = (base: Record<string, unknown>): Record<string, unknown> => {
     const out: Record<string, unknown> = { ...base };
@@ -2741,6 +2753,9 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 </p>
               ) : (
                 <p className="text-[11px] text-[#94A3B8]">
+                  {customHtmlNotFound
+                    ? 'Bu sahne için diskte özel HTML dosyası bulunamadı. '
+                    : ''}
                   Henüz kayıtlı özel HTML kodu yok. Üstteki &ldquo;✨ AI ile Özel Animasyon Kodu Üret&rdquo; butonuna basın veya aşağıdaki ham HTML alanına kodunuzu yapıştırın.
                 </p>
               )}

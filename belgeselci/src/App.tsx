@@ -1468,7 +1468,16 @@ export default function App() {
     }
   };
 
-  const refreshPendingMediaIntake = useCallback(async () => {
+  // v4.0-D: in-flight + 10s throttle so renders/timeline updates can never spam GET /api/media/pending-intake.
+  // Only startup, reset and manual classification pass `force` (still blocked while a request is in flight).
+  const pendingIntakeInFlightRef = useRef(false);
+  const pendingIntakeLastAtRef = useRef(0);
+  const refreshPendingMediaIntake = useCallback(async (opts?: { force?: boolean }) => {
+    if (pendingIntakeInFlightRef.current) return;
+    const now = Date.now();
+    if (!opts?.force && now - pendingIntakeLastAtRef.current < 10_000) return;
+    pendingIntakeInFlightRef.current = true;
+    pendingIntakeLastAtRef.current = now;
     try {
       const status = await fetchPendingMediaIntake();
       setPendingMediaIntake(status);
@@ -1477,6 +1486,8 @@ export default function App() {
       }
     } catch {
       // ignore background poll errors when server is offline
+    } finally {
+      pendingIntakeInFlightRef.current = false;
     }
   }, []);
 
@@ -1494,7 +1505,7 @@ export default function App() {
     try {
       const res = await autoClassifyMediaIntake(settings);
       setLastMediaIntakeResult(res);
-      await refreshPendingMediaIntake();
+      await refreshPendingMediaIntake({ force: true });
 
       if (res.deferredLlmOffline) {
         notifyError(
@@ -1576,7 +1587,7 @@ export default function App() {
       }
       if (backedUpAiImages > 0) {
         setIntakeBannerDismissed(false);
-        void refreshPendingMediaIntake();
+        void refreshPendingMediaIntake({ force: true });
       }
 
       if (backedUpAiImages > 0) {

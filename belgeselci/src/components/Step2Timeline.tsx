@@ -2699,15 +2699,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     autopilotTaskCount === 0 &&
     scenes.length > 0;
 
+  // v4.0-D: keep the latest callback in a ref so an inline arrow from the parent (new identity every render)
+  // can never retrigger this effect and spam GET /api/media/pending-intake while renders are running.
+  const onRefreshPendingMediaIntakeRef = useRef(onRefreshPendingMediaIntake);
+  onRefreshPendingMediaIntakeRef.current = onRefreshPendingMediaIntake;
   useEffect(() => {
     if (!advancedToolsOpen) return;
-    onRefreshPendingMediaIntake?.();
+    onRefreshPendingMediaIntakeRef.current?.();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setAdvancedToolsOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [advancedToolsOpen, onRefreshPendingMediaIntake]);
+  }, [advancedToolsOpen]);
 
   const timeShiftPreview = useMemo(() => {
     const isShiftVisible =

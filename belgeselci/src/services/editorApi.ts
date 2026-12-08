@@ -3023,11 +3023,11 @@ export interface FetchCustomMotionHtmlResponse {
   filename: string;
   relativePath: string;
   html: string;
-  source: 'file' | 'inline';
+  source: 'file' | 'inline' | 'none';
+  found?: boolean;
 }
 
-export async function fetchCustomMotionHtml(
-  projectSlug: string,
+export async function fetchCustomMotionHtml(  projectSlug: string,
   sceneId: string | number,
   customHtmlPath?: string
 ): Promise<FetchCustomMotionHtmlResponse> {

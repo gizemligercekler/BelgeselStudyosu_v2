@@ -757,6 +757,43 @@ def locate_custom_html_source(
     return None, None
 
 
+def discover_custom_html_on_disk(
+    project_dir: Path, scene: dict[str, Any], order_num: int
+) -> Path | None:
+    """v4.0-D: Find a scene's real custom_html file on disk by scene id / order number.
+
+    Searches media/motion, motion and custom_html under the project dir so `--force`
+    re-renders never silently lose a real infographic to a fallback template.
+    """
+    import re as _re
+
+    tokens: list[str] = []
+    sid = str(scene.get("id") or "").strip()
+    if sid:
+        tokens.append(_re.sub(r"[^a-zA-Z0-9_-]+", "_", sid).strip("_")[:48])
+    tokens.extend([str(order_num), f"scene_{order_num}", f"{order_num:02d}"])
+    tokens = [t for t in tokens if t]
+    for sub in ("media/motion", "motion", "custom_html"):
+        d = project_dir / sub
+        try:
+            if not d.is_dir():
+                continue
+            files = sorted(d.glob("*.html"))
+        except OSError:
+            continue
+        for tok in tokens:
+            for exact in (f"custom_{tok}.html", f"{tok}.html"):
+                cand = d / exact
+                if cand.is_file():
+                    return cand.resolve()
+        for tok in tokens:
+            pat = _re.compile(rf"(?<![0-9a-zA-Z]){_re.escape(tok)}(?![0-9a-zA-Z])")
+            for f in files:
+                if pat.search(f.stem) and "custom" in f.stem.lower():
+                    return f.resolve()
+    return None
+
+
 def scene_has_image(motion_spec: dict[str, Any], data: dict[str, Any]) -> bool:
     keys = ("imagePath", "imageUrl", "image", "photo", "photoPath", "src", "backgroundImage",
             "imageDataUri", "backgroundImageDataUri", "sceneImage")
@@ -1342,6 +1379,30 @@ def _render_html_to_mp4_core(
                         f"t={probe_t}s({metrics['reason']}, std={metrics['stdDev']}, ent={metrics['entropy']}, "
                         f"edge={metrics['edgeDensity']}, lc={metrics.get('localContrast', 0)}, bright={metrics['brightRatio']})"
                     )
+            if len(blank_hits) >= 2 and is_custom_html:
+                # v4.0-D: never drop a custom_html that has real visible text / SVG / cards
+                try:
+                    dom = page.evaluate(
+                        """() => ({
+                            text: (document.body && document.body.innerText || '').replace(/\\s+/g, ' ').trim().length,
+                            svg: document.querySelectorAll('svg, canvas, img').length,
+                            blocks: document.querySelectorAll('div, section, article, li, p, h1, h2, h3').length
+                        })"""
+                    )
+                except Exception:
+                    dom = {}
+                rich = (
+                    int(dom.get("text", 0)) >= 12
+                    or int(dom.get("svg", 0)) >= 1
+                    or int(dom.get("blocks", 0)) >= 8
+                )
+                if rich:
+                    safe_log(
+                        "INFO",
+                        f"custom_html '{html_path.name}' zengin DOM içeriyor (text={dom.get('text')}, "
+                        f"svg/canvas/img={dom.get('svg')}, blocks={dom.get('blocks')}); düşük detay uyarısı yok sayıldı, fallback YOK.",
+                    )
+                    blank_hits = []
             if len(blank_hits) >= 2:
                 raise RuntimeError(
                     f"Template '{html_path.name}' produced empty/flat-pastel frames at {len(blank_hits)}/3 probes: {', '.join(blank_hits)}"
@@ -1760,6 +1821,10 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                             temp_inline_html = Path(tmp_name)
                             custom_html_rel = str(temp_inline_html)
                             is_custom_scene = True
+                        elif (disc := discover_custom_html_on_disk(project_dir, sc, order_num)) is not None:
+                            custom_html_rel = str(disc)
+                            is_custom_scene = True
+                            safe_log("INFO", f"Scene #{order_num:02d}: custom_html diskte bulundu ({disc.name}).")
                         else:
                             has_img = scene_has_image(motion_spec, data)
                             template_name = "living_photo" if has_img else "parallax_stage"
@@ -1777,11 +1842,18 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                     except FileNotFoundError as nf_err:
                         if not custom_html_rel:
                             raise
-                        template_name = "living_photo" if scene_has_image(motion_spec, data) else "parallax_stage"
-                        safe_log("UYARI", f"Scene #{order_num:02d}: {nf_err}; yedek '{template_name}' kullanılıyor.")
-                        custom_html_rel = None
-                        is_custom_scene = False
-                        html_path = resolve_template_html(template_name, None)
+                        disc2 = discover_custom_html_on_disk(project_dir, sc, order_num)
+                        if disc2 is not None:
+                            custom_html_rel = str(disc2)
+                            is_custom_scene = True
+                            safe_log("INFO", f"Scene #{order_num:02d}: customHtmlPath bozuk; diskte bulunan '{disc2.name}' kullanılıyor.")
+                            html_path = resolve_template_html(None, custom_html_rel, base_dir=project_dir)
+                        else:
+                            template_name = "living_photo" if scene_has_image(motion_spec, data) else "parallax_stage"
+                            safe_log("UYARI", f"Scene #{order_num:02d}: {nf_err}; yedek '{template_name}' kullanılıyor.")
+                            custom_html_rel = None
+                            is_custom_scene = False
+                            html_path = resolve_template_html(template_name, None)
                     if browser is None:
                         browser = launch_browser(p)
                     safe_log(

@@ -90,8 +90,8 @@ TRANSITION_SFX_COLLISION_WINDOW_SEC = 1.5
 # v3.9-B + v4.0-A: Broadcast Audio Engineer (-14 LUFS YouTube Master, <= -1.0 dBTP Lock, Auto BGM Norm, Breathing Sidechain, Chapter Swell)
 BROADCAST_TARGET_LUFS = -14.0
 BROADCAST_TARGET_TP = -1.0
-BROADCAST_LOUDNORM_TP = -1.5
-BROADCAST_FINAL_LIMITER_DB = -1.2
+BROADCAST_LOUDNORM_TP = -2.0
+BROADCAST_FINAL_LIMITER_DB = -1.8
 BROADCAST_TARGET_LRA = 11.0
 VOICE_TARGET_LUFS = -15.5
 VOICE_GAIN_MIN_DB = -12.0
@@ -3036,6 +3036,18 @@ def build_broadcast_audio_mix_command(
     return cmd, meta
 
 
+def _tp_safe_limiter(limit_db: float) -> str:
+    """v4.0-D: True-Peak-safe final limiter.
+
+    A plain sample-peak `alimiter` leaves inter-sample overs (hard percussion + speech transients can sit
+    1-3 dB above the sample peak), which 320k AAC then pushes above -1.0 dBTP. Limiting on a 4x oversampled
+    (192 kHz) grid makes the limiter act on the *true* peak; result is brought back to 48 kHz.
+    """
+    return (
+        f"aresample=192000,alimiter=limit={limit_db:.2f}dB:attack=5:release=50:level=false,"
+        f"aresample=48000"
+    )
+
 def master_audio_broadcast_2pass(
     ffmpeg_bin: str,
     input_wav: Path,
@@ -3047,8 +3059,8 @@ def master_audio_broadcast_2pass(
 ) -> dict:
     """
     True 2-pass linear YouTube Broadcast Master (`-14.0 LUFS` / True Peak `<= -1.0 dBTP` even after AAC encode):
-      Pass 1: Measures integrated LUFS, LRA, True Peak, threshold, and offset via `loudnorm` (`TP=-1.5`).
-      Pass 2: Runs `loudnorm=linear=true` (`TP=-1.5`) + transparent safety `alimiter=limit=-1.2dB:attack=5:release=50:level=false`
+      Pass 1: Measures integrated LUFS, LRA, True Peak, threshold, and offset via `loudnorm` (`TP=-2.0`).
+      Pass 2: Runs `loudnorm=linear=true` (`TP=-2.0`) + transparent safety `alimiter=limit=-1.8dB:attack=5:release=50:level=false`
               so there is zero dynamic pumping AND post-AAC TruePeak stays strictly `<= -1.0 dBTP`.
     """
     output_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -3074,7 +3086,7 @@ def master_audio_broadcast_2pass(
             "-hide_banner",
             "-loglevel", "error",
             "-i", str(input_wav),
-            "-af", f"alimiter=limit={BROADCAST_FINAL_LIMITER_DB:.2f}dB:attack=5:release=50:level=false{dur_trim}",
+            "-af", f"{_tp_safe_limiter(BROADCAST_FINAL_LIMITER_DB)}{dur_trim}",
             "-c:a", "pcm_s24le",
             "-ar", "48000",
             "-ac", "2",
@@ -3107,8 +3119,7 @@ def master_audio_broadcast_2pass(
             f"loudnorm=I={target_i:.1f}:TP={target_tp:.1f}:LRA={target_lra:.1f}:linear=true:"
             f"measured_I={m_i:.2f}:measured_LRA={m_lra:.2f}:measured_TP={m_tp:.2f}:"
             f"measured_thresh={m_thresh:.2f}:offset={m_offset:.2f}:print_format=json,"
-            f"aresample=48000,"
-            f"alimiter=limit={BROADCAST_FINAL_LIMITER_DB:.2f}dB:attack=5:release=50:level=false{dur_trim}"
+            f"{_tp_safe_limiter(BROADCAST_FINAL_LIMITER_DB)}{dur_trim}"
         )
         cmd_p2 = [
             ffmpeg_bin,
@@ -3141,7 +3152,7 @@ def master_audio_broadcast_2pass(
         trim_db = compute_safe_gain_db(m_i, target_i, -18.0, 18.0)
         af_fb = (
             f"volume={trim_db:.3f}dB,"
-            f"alimiter=limit={safe_limiter_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
+            f"{_tp_safe_limiter(safe_limiter_db)}{dur_trim}"
         )
         cmd_fb = [
             ffmpeg_bin,
@@ -3166,7 +3177,7 @@ def master_audio_broadcast_2pass(
             refine_db = max(-3.5, min(3.5, target_i - float(cur_i)))
             af_ref = (
                 f"volume={trim_db + refine_db:.3f}dB,"
-                f"alimiter=limit={safe_limiter_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
+                f"{_tp_safe_limiter(safe_limiter_db)}{dur_trim}"
             )
             cmd_ref = [
                 ffmpeg_bin,
@@ -3224,7 +3235,7 @@ def run_broadcast_audio_pipeline(
       2) Multi-bus broadcast mix (Voice -15.5 LUFS + Auto-Norm BGM -15.5 LUFS +
          -16.0 dB breathing floor + +4.5 dB Chapter Music Swell + Vocal EQ 1800Hz/-4dB +
          Breathing Sidechain + SFX/Bridges) -> `mixed_audio.wav`
-      3) True 2-pass linear YouTube Broadcast Master (-14.0 LUFS / TP=-1.5 + -1.2dB safety alimiter
+      3) True 2-pass linear YouTube Broadcast Master (-14.0 LUFS / TP=-2.0 + -1.8dB safety alimiter
          for guaranteed post-AAC True Peak <= -1.0 dBTP) -> `mastered_audio.wav`
       4) Returns mastered path, loudness stats, warnings, and `[AUDIO-MASTER]` summary line.
     """

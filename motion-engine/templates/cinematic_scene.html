@@ -797,9 +797,21 @@
       .toLocaleLowerCase("tr-TR");
   }
 
+  // v4.0-D: strict maritime gate — `ship` / `sailing_ship` (blue ocean strip + sailboat) only for real sea-voyage scenes
+  const MARITIME_RE = /(?<![a-zçğıöşü])(?:gemi|yelkenli|donanma|deniz\s+sefer|okyanus|akdeniz\s+ticaret|liman|kalyon|denizci|ship|sailing|fleet|voyage\s+at\s+sea|ocean|maritime|naval)/i;
+  const SHIP_FORBID_RE = /(?<![a-zçğıöşü])(?:tap[ıi]nak|ibadet|mabet|kutsal|tanr[ıi]|g[öo]bekli|s[üu]tun|ta[sş]\s+dev|ta[sş]\s+s[üu]tun|[cç][öo]l|g[öo]ky[üu]z|i[cç]\s+mek[aâ]n|temple|worship|sanctuary|shrine|pillar|monolith|desert|god(?:s|dess)?\b|deity)/i;
+  function shipAllowedForText(text) {
+    const t = String(text || "").toLocaleLowerCase("tr-TR");
+    return MARITIME_RE.test(t) && !SHIP_FORBID_RE.test(t);
+  }
+  const SHIP_ACTOR_TYPES = new Set(["ship", "sailing_ship", "vessel", "boat", "galley"]);
   function buildCinematicActors(data) {
     if (Array.isArray(data.actors) && data.actors.length > 0) {
-      return data.actors.filter((a) => a && typeof a === "object" && a.type).slice(0, 3);
+      const ctxForShip = extractContextText(data);
+      return data.actors
+        .filter((a) => a && typeof a === "object" && a.type)
+        .filter((a) => !SHIP_ACTOR_TYPES.has(String(a.type).trim().toLowerCase()) || shipAllowedForText(ctxForShip))
+        .slice(0, 3);
     }
     const text = extractContextText(data);
     const CLOSEUP_OR_INTERIOR_RE =
@@ -823,7 +835,7 @@
         { type: "vultures", count: 5, y: 0.23, scale: 1.12, speed: 0.84, opacity: 0.96 }
       ];
     }
-    if (/(?:gemi|donanma|denizci|kalyon|yelken|ship|vessel|fleet|voyage)/i.test(text) && !isCloseupOrInterior) {
+    if (shipAllowedForText(text) && !isCloseupOrInterior) {
       return [
         { type: "sailing_ship", y: 0.78, scale: 0.95, speed: 0.85, direction: 1 }
       ];
