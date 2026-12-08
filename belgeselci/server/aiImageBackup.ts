@@ -251,11 +251,138 @@ export function resolvePersonalMediaLibraryInfo(options?: {
   };
 }
 
+export interface PendingIntakeMetaEntry {
+  sha256: string;
+  originalName: string;
+  archivedFilename?: string;
+  archivedRelPath?: string;
+  projectSlug: string;
+  imagePrompt: string;
+  narration: string;
+  chapterTitle: string;
+  visualStyle: string;
+  archivedAt: string;
+}
+
+export interface PendingIntakeMetaFile {
+  schemaVersion: '1.0';
+  updatedAt: string;
+  items: PendingIntakeMetaEntry[];
+}
+
+interface ExtractedSceneAiMeta {
+  imagePrompt: string;
+  narration: string;
+  chapterTitle: string;
+  visualStyle: string;
+}
+
+async function retryWinFsOp<T>(fn: () => Promise<T>, maxRetries = 5, delayMs = 120): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, delayMs * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+export async function atomicWriteJsonFile(targetPath: string, data: unknown): Promise<void> {
+  const dir = path.dirname(targetPath);
+  await fsp.mkdir(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  try {
+    const content = `${JSON.stringify(data, null, 2)}\n`;
+    await fsp.writeFile(tmpPath, content, 'utf-8');
+    await retryWinFsOp(() => fsp.rename(tmpPath, targetPath));
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+}
+
+function readExistingPendingMetaEntries(metaFilePath: string): PendingIntakeMetaEntry[] {
+  if (!fs.existsSync(metaFilePath)) return [];
+  try {
+    const raw = fs.readFileSync(metaFilePath, 'utf-8').replace(/^\uFEFF/, '');
+    if (!raw.trim()) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    const rawItems = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown }).items)
+        ? ((parsed as { items: unknown[] }).items)
+        : parsed && typeof parsed === 'object'
+          ? Object.values(parsed as Record<string, unknown>)
+          : [];
+    const out: PendingIntakeMetaEntry[] = [];
+    for (const entry of rawItems) {
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as Record<string, unknown>;
+      const sha256 = typeof obj.sha256 === 'string' ? obj.sha256.trim().toLowerCase() : '';
+      const originalName = typeof obj.originalName === 'string' ? obj.originalName.trim() : '';
+      if (!sha256 && !originalName) continue;
+      out.push({
+        sha256,
+        originalName,
+        ...(typeof obj.archivedFilename === 'string' && obj.archivedFilename.trim()
+          ? { archivedFilename: obj.archivedFilename.trim() }
+          : {}),
+        ...(typeof obj.archivedRelPath === 'string' && obj.archivedRelPath.trim()
+          ? { archivedRelPath: obj.archivedRelPath.trim() }
+          : {}),
+        projectSlug: typeof obj.projectSlug === 'string' ? obj.projectSlug.trim() : '',
+        imagePrompt: typeof obj.imagePrompt === 'string' ? obj.imagePrompt.trim() : '',
+        narration: typeof obj.narration === 'string' ? obj.narration.trim().slice(0, 280) : '',
+        chapterTitle: typeof obj.chapterTitle === 'string' ? obj.chapterTitle.trim() : '',
+        visualStyle: typeof obj.visualStyle === 'string' ? obj.visualStyle.trim() : '',
+        archivedAt:
+          typeof obj.archivedAt === 'string' && obj.archivedAt.trim()
+            ? obj.archivedAt.trim()
+            : new Date().toISOString(),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function appendPendingMetaEntriesAtomic(
+  metaFilePath: string,
+  newEntries: PendingIntakeMetaEntry[]
+): Promise<void> {
+  if (newEntries.length === 0) return;
+  const existing = readExistingPendingMetaEntries(metaFilePath);
+  const byKey = new Map<string, PendingIntakeMetaEntry>();
+  for (const item of existing) {
+    const key = item.sha256 || `name:${item.originalName.toLowerCase()}`;
+    byKey.set(key, item);
+  }
+  for (const item of newEntries) {
+    const key = item.sha256 || `name:${item.originalName.toLowerCase()}`;
+    byKey.set(key, item);
+  }
+  const payload: PendingIntakeMetaFile = {
+    schemaVersion: '1.0',
+    updatedAt: new Date().toISOString(),
+    items: Array.from(byKey.values()),
+  };
+  await atomicWriteJsonFile(metaFilePath, payload);
+}
+
 export interface BackupAiImagesResult {
   backedUpAiImages: number;
   skippedDuplicateAiImages: number;
   scannedCandidates: number;
   backupDir?: string;
+  pendingMetaPath?: string;
   libraryRoot: string;
 }
 
@@ -288,6 +415,24 @@ export async function backupProjectAiImagesToLibrary(params: {
 
   const excludedRelPaths = new Set<string>();
   const explicitAiRelPaths = new Set<string>();
+  const sceneMetaByKey = new Map<string, ExtractedSceneAiMeta>();
+
+  const registerSceneMetaForPath = (rawPath: unknown, meta: ExtractedSceneAiMeta) => {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return;
+    const norm = normalizeRelPath(rawPath);
+    if (!norm || path.isAbsolute(norm) || norm.includes('..')) return;
+    const normLower = norm.toLowerCase();
+    sceneMetaByKey.set(normLower, meta);
+    const baseLower = path.basename(normLower);
+    if (baseLower && !sceneMetaByKey.has(`base:${baseLower}`)) {
+      sceneMetaByKey.set(`base:${baseLower}`, meta);
+    }
+    if (!normLower.includes('/')) {
+      sceneMetaByKey.set(`media/images/${normLower}`, meta);
+      sceneMetaByKey.set(`ai_images/${normLower}`, meta);
+      sceneMetaByKey.set(`images/${normLower}`, meta);
+    }
+  };
 
   const addCandidateRel = (set: Set<string>, rawPath: unknown) => {
     if (typeof rawPath !== 'string' || !rawPath.trim()) return;
@@ -301,14 +446,77 @@ export async function backupProjectAiImagesToLibrary(params: {
     }
   };
 
-  // 1) Read timeline.json if available for authoritative mediaType & needsAiBackdrop flags
+  // 1) Read timeline.json if available for authoritative mediaType, needsAiBackdrop flags, and 0-AI metadata
   const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+  let timelineVisualStyle = '';
   if (timelinePath) {
     try {
       const rawTimeline = await fsp.readFile(timelinePath, 'utf-8');
       const parsed = JSON.parse(rawTimeline.replace(/^\uFEFF/, '')) as {
+        visualStyle?: unknown;
+        studioFlow?: Record<string, unknown>;
+        chapterTitles?: Array<{ startSec?: unknown; title?: unknown; eyebrow?: unknown }>;
         scenes?: Array<Record<string, unknown>>;
       };
+      const flow =
+        parsed?.studioFlow && typeof parsed.studioFlow === 'object' ? parsed.studioFlow : null;
+      timelineVisualStyle = String(
+        parsed?.visualStyle ||
+          flow?.visualStyle ||
+          flow?.stylePreset ||
+          flow?.imageStyle ||
+          flow?.documentaryStyle ||
+          ''
+      ).trim();
+
+      const chapterList = Array.isArray(parsed?.chapterTitles)
+        ? parsed.chapterTitles
+            .filter((c) => c && typeof c === 'object' && typeof c.title === 'string' && c.title.trim())
+            .map((c) => ({
+              startSec: Number(c.startSec) || 0,
+              title: String(c.title).trim(),
+            }))
+            .sort((a, b) => a.startSec - b.startSec)
+        : [];
+
+      const resolveChapterForScene = (sc: Record<string, unknown>): string => {
+        const direct = String(sc.chapterTitle || sc.chapter || '').trim();
+        if (direct) return direct;
+        const startSec = Number(sc.startSec);
+        if (Number.isFinite(startSec) && chapterList.length > 0) {
+          let active = '';
+          for (const ch of chapterList) {
+            if (ch.startSec <= startSec + 0.5) {
+              active = ch.title;
+            } else {
+              break;
+            }
+          }
+          return active;
+        }
+        return '';
+      };
+
+      const buildSceneMeta = (
+        sc: Record<string, unknown>,
+        extraPrompt?: unknown
+      ): ExtractedSceneAiMeta => {
+        const imagePrompt = String(
+          extraPrompt || sc.imagePrompt || sc.prompt || sc.cleanTitle || ''
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
+        const narration = String(
+          sc.matchedExcerpt || sc.narration || sc.excerpt || sc.cleanTitle || ''
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 280);
+        const chapterTitle = resolveChapterForScene(sc);
+        const visualStyle = String(sc.visualStyle || timelineVisualStyle || '').trim();
+        return { imagePrompt, narration, chapterTitle, visualStyle };
+      };
+
       const scenes = Array.isArray(parsed?.scenes) ? parsed.scenes : [];
       for (const sc of scenes) {
         if (!sc || typeof sc !== 'object') continue;
@@ -350,12 +558,20 @@ export async function backupProjectAiImagesToLibrary(params: {
                   !isStockOrArchiveFilename(backdropPath))
               ) {
                 addCandidateRel(explicitAiRelPaths, backdropPath);
+                const meta = buildSceneMeta(
+                  sc,
+                  msData.backdropPrompt || msData.imagePrompt || msData.prompt
+                );
+                registerSceneMetaForPath(backdropPath, meta);
               }
             }
           }
         } else if (mediaType === 'ai_image') {
           addCandidateRel(explicitAiRelPaths, sc.imagePath);
           addCandidateRel(explicitAiRelPaths, sc.filename);
+          const meta = buildSceneMeta(sc);
+          registerSceneMetaForPath(sc.imagePath, meta);
+          registerSceneMetaForPath(sc.filename, meta);
         }
       }
     } catch {
@@ -444,7 +660,9 @@ export async function backupProjectAiImagesToLibrary(params: {
 
   // 3) Prepare destination folder <libraryRoot>/_yz_arsiv/<projectSlug>/ and hash existing files
   const safeSlugFolder = cleanSlug.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'belgesel_projesi';
-  const backupDir = path.join(libraryRoot, '_yz_arsiv', safeSlugFolder);
+  const yzArsivRoot = path.join(libraryRoot, '_yz_arsiv');
+  const backupDir = path.join(yzArsivRoot, safeSlugFolder);
+  const pendingMetaPath = path.join(yzArsivRoot, '_pending_meta.json');
 
   const existingHashes = new Set<string>(knownSha256s);
   if (fs.existsSync(backupDir)) {
@@ -468,6 +686,7 @@ export async function backupProjectAiImagesToLibrary(params: {
   let backedUpAiImages = 0;
   let skippedDuplicateAiImages = 0;
   let backupDirCreated = false;
+  const newPendingMetaEntries: PendingIntakeMetaEntry[] = [];
 
   for (const srcPath of orderedCandidates) {
     let sha: string;
@@ -487,7 +706,8 @@ export async function backupProjectAiImagesToLibrary(params: {
       backupDirCreated = true;
     }
 
-    const { stem, ext } = sanitizeBackupFilename(path.basename(srcPath), '.png');
+    const originalName = path.basename(srcPath);
+    const { stem, ext } = sanitizeBackupFilename(originalName, '.png');
     let destName = `${stem}${ext}`;
     let destPath = path.join(backupDir, destName);
 
@@ -499,6 +719,28 @@ export async function backupProjectAiImagesToLibrary(params: {
     await fsp.copyFile(srcPath, destPath);
     existingHashes.add(sha);
     backedUpAiImages += 1;
+
+    const relFromProject = normalizeRelPath(path.relative(projectDir, srcPath)).toLowerCase();
+    const matchedMeta =
+      sceneMetaByKey.get(relFromProject) ||
+      sceneMetaByKey.get(`base:${originalName.toLowerCase()}`);
+
+    newPendingMetaEntries.push({
+      sha256: sha,
+      originalName,
+      archivedFilename: destName,
+      archivedRelPath: normalizeRelPath(path.relative(yzArsivRoot, destPath)),
+      projectSlug: cleanSlug || safeSlugFolder,
+      imagePrompt: matchedMeta?.imagePrompt || '',
+      narration: (matchedMeta?.narration || '').slice(0, 280),
+      chapterTitle: matchedMeta?.chapterTitle || '',
+      visualStyle: matchedMeta?.visualStyle || timelineVisualStyle || '',
+      archivedAt: new Date().toISOString(),
+    });
+  }
+
+  if (newPendingMetaEntries.length > 0) {
+    await appendPendingMetaEntriesAtomic(pendingMetaPath, newPendingMetaEntries);
   }
 
   return {
@@ -506,6 +748,7 @@ export async function backupProjectAiImagesToLibrary(params: {
     skippedDuplicateAiImages,
     scannedCandidates: orderedCandidates.length,
     ...(backedUpAiImages > 0 || fs.existsSync(backupDir) ? { backupDir } : {}),
+    ...(newPendingMetaEntries.length > 0 || fs.existsSync(pendingMetaPath) ? { pendingMetaPath } : {}),
     libraryRoot,
   };
 }

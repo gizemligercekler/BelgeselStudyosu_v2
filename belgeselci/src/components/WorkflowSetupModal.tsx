@@ -7,11 +7,17 @@ import {
   ChevronRight,
   Compass,
   ExternalLink,
+  FolderSync,
+  Loader2,
   Rocket,
   SkipForward,
   Sparkles,
   X,
 } from 'lucide-react';
+import {
+  AutoClassifyMediaIntakeResponse,
+  PendingMediaIntakeResponse,
+} from '../services/editorApi';
 import {
   QualityIssue,
   WorkflowGuideEvaluation,
@@ -78,6 +84,10 @@ interface WorkflowSetupModalProps {
   open: boolean;
   projectSlug?: string;
   evaluation: WorkflowGuideEvaluation;
+  pendingMediaIntake?: PendingMediaIntakeResponse | null;
+  isClassifyingMediaIntake?: boolean;
+  lastMediaIntakeResult?: AutoClassifyMediaIntakeResponse | null;
+  onAutoClassifyMediaIntake?: () => void;
   onClose: () => void;
   onStartAutopilot?: () => void;
   onNavigateStep: (step: WorkflowStepEvaluation) => void;
@@ -117,6 +127,10 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
   open,
   projectSlug,
   evaluation,
+  pendingMediaIntake,
+  isClassifyingMediaIntake = false,
+  lastMediaIntakeResult,
+  onAutoClassifyMediaIntake,
   onClose,
   onStartAutopilot,
   onNavigateStep,
@@ -200,6 +214,8 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
   };
 
   const colabIsLocal = activeStep.colabBadgeLabel.startsWith('🟢');
+  const pendingIntakeCount = pendingMediaIntake?.pendingCount ?? 0;
+  const effectiveOptionalCount = audit.counts.optional + (pendingIntakeCount > 0 ? 1 : 0);
 
   return (
     <div
@@ -267,8 +283,8 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
                 <span className={audit.counts.critical > 0 ? 'text-rose-300 font-bold' : 'text-[#64748B]'}>
                   🔴{audit.counts.critical}
                 </span>
-                <span className={audit.counts.optional > 0 ? 'text-amber-300' : 'text-[#64748B]'}>
-                  🟡{audit.counts.optional}
+                <span className={effectiveOptionalCount > 0 ? 'text-amber-300' : 'text-[#64748B]'}>
+                  🟡{effectiveOptionalCount}
                 </span>
                 <span className="text-emerald-300/80">🟢{audit.counts.ignore}</span>
               </span>
@@ -335,6 +351,53 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
                   {recommendedAutopilotCta ||
                     `🚀 Otopilotla Eksikleri Tamamla (${autopilotTasks.length} otomatik görev)`}
                 </span>
+              </button>
+            </div>
+          )}
+
+          {/* Proactive Pending Media Intake Banner (ONLY when pendingCount > 0) */}
+          {pendingIntakeCount > 0 && onAutoClassifyMediaIntake && (
+            <div className="flex flex-col gap-2.5 rounded-xl border border-amber-400/35 bg-amber-950/20 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                    🟡 İsteğe Bağlı · Proaktif Öneri
+                  </span>
+                  <span className="text-xs font-semibold text-amber-100">
+                    📦 <code className="rounded bg-black/30 px-1 py-0.5 font-mono text-[11px]">yeni_kategoriler/</code> klasöründe tasnif bekleyen {pendingIntakeCount} dosya var
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#CBD5E1]/90">
+                  {pendingMediaIntake && pendingMediaIntake.aiArchiveCount > 0
+                    ? `${pendingMediaIntake.aiArchiveCount} YZ arşivi, ${pendingMediaIntake.manualCount} manuel dosya`
+                    : `${pendingIntakeCount} dosya`}{' '}
+                  — yalnızca Hydrogen / Colab (qwen4) ile otomatik adlandırılıp ilgili kategoriye taşınır (izinsiz Flash kullanılmaz).
+                </p>
+                {lastMediaIntakeResult && (
+                  <p className="text-[11px] text-amber-200/90">
+                    {lastMediaIntakeResult.deferredLlmOffline
+                      ? `⚠️ ${lastMediaIntakeResult.warningMessage || 'Hydrogen/Colab şu an kapalı; dosyalar güvenle beklemede bırakıldı.'}`
+                      : `Son işlem: ${lastMediaIntakeResult.moved} taşındı, ${lastMediaIntakeResult.deduplicated} duplikat elendi, ${lastMediaIntakeResult.manualReviewNeeded} manuel incelemede.`}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={isClassifyingMediaIntake}
+                onClick={onAutoClassifyMediaIntake}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-amber-400/45 bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {isClassifyingMediaIntake ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-200" />
+                    <span>Tasnif Ediliyor...</span>
+                  </>
+                ) : (
+                  <>
+                    <FolderSync className="h-3.5 w-3.5 text-amber-200" />
+                    <span>🗂️ Otomatik Tasnif Et (Hydrogen/Qwen)</span>
+                  </>
+                )}
               </button>
             </div>
           )}
@@ -508,7 +571,7 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
                   🔴 {audit.counts.critical} Kritik
                 </span>
                 <span className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-amber-200">
-                  🟡 {audit.counts.optional} İsteğe Bağlı
+                  🟡 {effectiveOptionalCount} İsteğe Bağlı
                 </span>
                 <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-200">
                   🟢 {audit.counts.ignore} Önemsiz (Normal)
@@ -562,14 +625,46 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
                 {/* 🟡 Optional Group */}
                 <div className="rounded-lg border border-amber-500/30 bg-amber-950/15 p-3">
                   <h4 className="text-xs font-semibold text-amber-200">
-                    🟡 İsteğe Bağlı — Geçilebilir, yapılırsa kalite artar ({audit.counts.optional})
+                    🟡 İsteğe Bağlı — Geçilebilir, yapılırsa kalite artar ({effectiveOptionalCount})
                   </h4>
-                  {audit.optional.length === 0 ? (
+                  {audit.optional.length === 0 && pendingIntakeCount === 0 ? (
                     <p className="mt-1.5 text-[11px] text-[#94A3B8]">
                       İsteğe bağlı iyileştirme uyarısı yok (kısa stok video veya 0.6–1.5 sn orta kayma bulunmadı).
                     </p>
                   ) : (
                     <ul className="mt-2 max-h-48 space-y-2 overflow-y-auto pr-1">
+                      {pendingIntakeCount > 0 && onAutoClassifyMediaIntake && (
+                        <li className="flex flex-col gap-1.5 rounded-md border border-amber-500/30 bg-[#0B0F17]/80 p-2.5 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-xs font-medium text-amber-200">
+                              📦 yeni_kategoriler/ klasöründe tasnif bekleyen {pendingIntakeCount} dosya var
+                            </p>
+                            <p className="text-[11px] leading-relaxed text-[#CBD5E1]">
+                              AI Küratörün bu medyaları anında bulabilmesi için Hydrogen / Colab qwen4 ile otomatik kategorilendirip temiz dosya adlarına dönüştürebilirsiniz.
+                            </p>
+                            {lastMediaIntakeResult?.warningMessage && (
+                              <p className="text-[11px] text-amber-300/85">
+                                💡 {lastMediaIntakeResult.warningMessage}
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isClassifyingMediaIntake}
+                            onClick={onAutoClassifyMediaIntake}
+                            className="inline-flex shrink-0 items-center gap-1 self-start rounded-md border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-100 transition-colors hover:bg-amber-500/30 disabled:opacity-55"
+                          >
+                            {isClassifyingMediaIntake ? (
+                              <>
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                                <span>Tasnif Ediliyor...</span>
+                              </>
+                            ) : (
+                              <span>🗂️ Otomatik Tasnif Et (Hydrogen/Qwen)</span>
+                            )}
+                          </button>
+                        </li>
+                      )}
                       {audit.optional.map((issue) => (
                         <li
                           key={issue.id}

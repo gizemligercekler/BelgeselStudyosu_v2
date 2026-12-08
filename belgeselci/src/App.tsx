@@ -66,13 +66,17 @@ import {
 } from './utils/clientLogger';
 import {
   alignImagesWithTranscript,
+  autoClassifyMediaIntake,
+  AutoClassifyMediaIntakeResponse,
   buildProjectAudioUrl,
   clearTranscriptionCache,
   fetchBrandStatus,
+  fetchPendingMediaIntake,
   fetchServerHealth,
   fetchStudioDefaults,
   initProjectFolder,
   loadProjectTimeline,
+  PendingMediaIntakeResponse,
   resetProjectPlanMedia,
   RetryNotice,
   saveStudioDefaults,
@@ -296,6 +300,11 @@ export default function App() {
   const [hasServerGeminiKey, setHasServerGeminiKey] = useState(true);
   const [hasDeepgramKey, setHasDeepgramKey] = useState(false);
   const [serverOnline, setServerOnline] = useState<boolean>(() => isServerReachable());
+  const [pendingMediaIntake, setPendingMediaIntake] = useState<PendingMediaIntakeResponse | null>(null);
+  const [isClassifyingMediaIntake, setIsClassifyingMediaIntake] = useState(false);
+  const [lastMediaIntakeResult, setLastMediaIntakeResult] =
+    useState<AutoClassifyMediaIntakeResponse | null>(null);
+  const [intakeBannerDismissed, setIntakeBannerDismissed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [workflowGuideOpen, setWorkflowGuideOpen] = useState(false);
   const [autopilotOpen, setAutopilotOpen] = useState(false);
@@ -1459,6 +1468,70 @@ export default function App() {
     }
   };
 
+  const refreshPendingMediaIntake = useCallback(async () => {
+    try {
+      const status = await fetchPendingMediaIntake();
+      setPendingMediaIntake(status);
+      if (status.pendingCount === 0) {
+        setIntakeBannerDismissed(false);
+      }
+    } catch {
+      // ignore background poll errors when server is offline
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!serverOnline) return;
+    void refreshPendingMediaIntake();
+  }, [serverOnline, refreshPendingMediaIntake]);
+
+  const handleRunAutoClassifyMediaIntake = useCallback(async () => {
+    if (isClassifyingMediaIntake) return;
+    setIsClassifyingMediaIntake(true);
+    logAction('Medya Tasnifi', 'Otonom medya tasnifi başlatıldı (Hydrogen / Colab qwen4)', {
+      pendingCount: pendingMediaIntake?.pendingCount ?? 0,
+    });
+    try {
+      const res = await autoClassifyMediaIntake(settings);
+      setLastMediaIntakeResult(res);
+      await refreshPendingMediaIntake();
+
+      if (res.deferredLlmOffline) {
+        notifyError(
+          'Tasnif beklemede (Hydrogen/Colab kapalı)',
+          res.warningMessage ||
+            'Hydrogen ve Colab şu an açık olmadığından dosyalar güvenle yeni_kategoriler/ içinde bırakıldı (izinsiz Flash kullanılmadı).'
+        );
+      } else if (res.moved > 0 || res.deduplicated > 0) {
+        const parts: string[] = [];
+        if (res.moved > 0) {
+          parts.push(`✅ ${res.moved} adet dosya otomatik adlandırılıp kütüphaneye tasnif edildi`);
+        }
+        if (res.deduplicated > 0) {
+          parts.push(`${res.deduplicated} duplikat temizlendi`);
+        }
+        if (res.manualReviewNeeded > 0) {
+          parts.push(`${res.manualReviewNeeded} belirsiz dosya manuel inceleme için bırakıldı`);
+        }
+        notifySuccess('Otonom medya tasnifi tamamlandı', `${parts.join(' · ')}.`);
+      } else if (res.manualReviewNeeded > 0) {
+        notifyError(
+          'Manuel inceleme gerekiyor',
+          res.warningMessage ||
+            `${res.manualReviewNeeded} dosya belirsiz/düşük güven skorlu olduğu için kütüphaneye taşınmadı.`
+        );
+      } else {
+        notifySuccess('Bekleyen medya yok', 'yeni_kategoriler/ klasöründe tasnif bekleyen dosya bulunmuyor.');
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Otonom medya tasnifi sırasında beklenmeyen hata oluştu.';
+      notifyError('Medya tasnifi başarısız', msg);
+    } finally {
+      setIsClassifyingMediaIntake(false);
+    }
+  }, [isClassifyingMediaIntake, pendingMediaIntake?.pendingCount, refreshPendingMediaIntake, settings]);
+
   const handlePerformPlanMediaReset = async () => {
     if (isResettingPlanMedia) return;
     setIsResettingPlanMedia(true);
@@ -1472,13 +1545,17 @@ export default function App() {
       let deletedFilesCount = 0;
       let backedUpAiImages = 0;
       let skippedDuplicateAiImages = 0;
+      let intakeAutoClassify: AutoClassifyMediaIntakeResponse | undefined;
       if (projectSlug.trim()) {
         const res = await resetProjectPlanMedia(projectSlug.trim(), {
           backupAiImagesToLibrary: backupAiImagesBeforeReset,
+          autoClassify: backupAiImagesBeforeReset,
+          settings,
         });
         deletedFilesCount = res.deletedFilesCount || 0;
         backedUpAiImages = res.backedUpAiImages || 0;
         skippedDuplicateAiImages = res.skippedDuplicateAiImages || 0;
+        intakeAutoClassify = res.intakeAutoClassify;
       }
 
       abortControllerRef.current?.abort();
@@ -1495,11 +1572,36 @@ export default function App() {
       }
       setPlanResetNonce((n) => n + 1);
       setPlanMediaResetConfirmOpen(false);
+
+      if (intakeAutoClassify) {
+        setLastMediaIntakeResult(intakeAutoClassify);
+      }
       if (backedUpAiImages > 0) {
-        notifySuccess(
-          'Plan sıfırlandı ve YZ görselleri yedeklendi',
-          `✅ ${backedUpAiImages} YZ görseli arşive yedeklendi ve plan sıfırlandı! Arşiv yöneticisinden tek tıkla indeksleyebilirsiniz.`
-        );
+        setIntakeBannerDismissed(false);
+        void refreshPendingMediaIntake();
+      }
+
+      if (backedUpAiImages > 0) {
+        if (intakeAutoClassify && intakeAutoClassify.moved > 0 && !intakeAutoClassify.deferredLlmOffline) {
+          const extraNote =
+            intakeAutoClassify.manualReviewNeeded > 0
+              ? ` (${intakeAutoClassify.manualReviewNeeded} belirsiz dosya manuel incelemeye bırakıldı.)`
+              : '';
+          notifySuccess(
+            'Plan sıfırlandı ve YZ görselleri tasnif edildi',
+            `✅ ${intakeAutoClassify.moved} adet benzersiz YZ görseli otomatik adlandırılıp kütüphaneye tasnif edildi.${extraNote}`
+          );
+        } else if (intakeAutoClassify?.deferredLlmOffline) {
+          notifySuccess(
+            'Plan sıfırlandı — tasnif beklemede',
+            `📦 ${backedUpAiImages} adet YZ görseli _yz_arsiv içine yedeklendi; Hydrogen/Colab açık olmadığından tasnif beklemede — hazır olduğunuzda tek tıkla tasnif edebilirsiniz.`
+          );
+        } else {
+          notifySuccess(
+            'Plan sıfırlandı ve YZ görselleri yedeklendi',
+            `📦 ${backedUpAiImages} YZ görseli _yz_arsiv içine yedeklendi ve plan sıfırlandı! Hazır olduğunuzda tek tıkla otomatik tasnif edebilirsiniz.`
+          );
+        }
       } else if (backupAiImagesBeforeReset && skippedDuplicateAiImages > 0) {
         notifySuccess(
           'Plan ve proje medyaları sıfırlandı',
@@ -1948,6 +2050,46 @@ export default function App() {
         </div>
       )}
 
+      {serverOnline &&
+        pendingMediaIntake &&
+        pendingMediaIntake.pendingCount > 0 &&
+        !intakeBannerDismissed && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-b border-amber-400/25 bg-amber-500/[0.08] px-4 py-1.5 text-xs text-amber-100"
+          >
+            <span>
+              📦{' '}
+              <code className="rounded bg-black/30 px-1 py-0.5 font-mono text-[11px] text-amber-200">
+                yeni_kategoriler/
+              </code>{' '}
+              klasöründe tasnif bekleyen{' '}
+              <strong>{pendingMediaIntake.pendingCount}</strong> dosya var
+              {pendingMediaIntake.aiArchiveCount > 0
+                ? ` (${pendingMediaIntake.aiArchiveCount} YZ arşivi)`
+                : ''}
+            </span>
+            <button
+              type="button"
+              disabled={isClassifyingMediaIntake}
+              onClick={() => void handleRunAutoClassifyMediaIntake()}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-400/45 bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 disabled:opacity-55"
+            >
+              {isClassifyingMediaIntake
+                ? '⏳ Tasnif Ediliyor...'
+                : '🗂️ Otomatik Tasnif Et (Hydrogen/Qwen)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setIntakeBannerDismissed(true)}
+              aria-label="Tasnif bildirimini gizle"
+              className="rounded px-1.5 py-0.5 text-[11px] text-amber-200/70 transition-colors hover:bg-white/10 hover:text-amber-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
       <main className="flex-1 pb-12">
         <div className={activeView === 'transcribe' ? 'block' : 'hidden'}>
           <StandaloneTranscriber
@@ -2051,6 +2193,11 @@ export default function App() {
             openRetouchRequestNonce={openRetouchRequestNonce}
             initialPlayerVolume={playerVolume}
             initialPlayerMuted={playerMuted}
+            pendingMediaIntake={pendingMediaIntake}
+            isClassifyingMediaIntake={isClassifyingMediaIntake}
+            lastMediaIntakeResult={lastMediaIntakeResult}
+            onAutoClassifyMediaIntake={() => void handleRunAutoClassifyMediaIntake()}
+            onRefreshPendingMediaIntake={() => void refreshPendingMediaIntake()}
             onChangePlayerAudioPrefs={handleChangePlayerAudioPrefs}
             onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
             onOpenAutopilot={handleOpenAutopilot}
@@ -2130,6 +2277,10 @@ export default function App() {
         open={workflowGuideOpen}
         projectSlug={projectSlug}
         evaluation={workflowEvaluation}
+        pendingMediaIntake={pendingMediaIntake}
+        isClassifyingMediaIntake={isClassifyingMediaIntake}
+        lastMediaIntakeResult={lastMediaIntakeResult}
+        onAutoClassifyMediaIntake={() => void handleRunAutoClassifyMediaIntake()}
         onClose={() => setWorkflowGuideOpen(false)}
         onStartAutopilot={handleOpenAutopilot}
         onNavigateStep={handleWorkflowNavigateStep}

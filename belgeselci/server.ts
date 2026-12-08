@@ -54,7 +54,18 @@ import {
   backupProjectAiImagesToLibrary,
   resolvePersonalMediaLibraryInfo,
   type BackupAiImagesResult,
+  type PendingIntakeMetaEntry,
 } from './server/aiImageBackup.ts';
+import {
+  classifyAndOrganizeIntake,
+  isMeaninglessFilename,
+  safeMoveFile,
+  sanitizeAsciiSlug,
+  scanPendingIntake,
+  type ClassifyAndOrganizeIntakeResult,
+  type IntakeLlmInvoker,
+  type PendingIntakeScanResult,
+} from './server/services/mediaIntakeClassifier.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -67,17 +78,26 @@ export {
   backupProjectAiImagesToLibrary,
   buildAnnotatedPhotoGroundingPrompt,
   clampCalloutCoords,
+  classifyAndOrganizeIntake,
   groundAnnotatedPhotoCallouts,
   inferGuideEnabledFromNarration,
   isBrokenSentenceFragment,
   isGenericSceneTitle,
+  isMeaninglessFilename,
   mergeWithStudioDefaults,
   parseAndSanitizeGroundedCallouts,
   readStudioDefaults,
   resolvePersonalMediaLibraryInfo,
+  safeMoveFile,
+  sanitizeAsciiSlug,
   sanitizeCalloutDetail,
   sanitizeCalloutLabel,
   sanitizeCustomMotionHtml,
+  scanPendingIntake,
+  type ClassifyAndOrganizeIntakeResult,
+  type IntakeLlmInvoker,
+  type PendingIntakeMetaEntry,
+  type PendingIntakeScanResult,
   sanitizeMotionSubtitle,
   sanitizeMotionTitle,
   sanitizeStudioDefaultsPatch,
@@ -16607,15 +16627,143 @@ KURALLAR:
     }
   });
 
+  const resolveMediaIntakeTargets = () => {
+    const fallbackRoot = path.resolve(WORKSPACE_ROOT, 'media-library');
+    const { libraryRoot } = resolvePersonalMediaLibraryInfo({
+      localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      fallbackRootDir: fallbackRoot,
+    });
+    const workspaceIntakeDir = path.resolve(WORKSPACE_ROOT, 'media-library', 'yeni_kategoriler');
+    const extraIntakeDirs: string[] = [];
+    if (
+      fs.existsSync(workspaceIntakeDir) &&
+      path.resolve(workspaceIntakeDir).toLowerCase() !==
+        path.resolve(libraryRoot, 'yeni_kategoriler').toLowerCase()
+    ) {
+      extraIntakeDirs.push(workspaceIntakeDir);
+    }
+    return { libraryRoot, extraIntakeDirs };
+  };
+
+  const buildStrictMediaIntakeInvoker = async (
+    req: Request,
+    signal?: AbortSignal
+  ): Promise<IntakeLlmInvoker | undefined> => {
+    const keyPool = resolveGeminiKeyPool(req);
+    const reqCfg = resolveLlmConfigFromRequest(req);
+    let customBaseUrl = reqCfg.customBaseUrl;
+    let customModel = reqCfg.customModel;
+    if (!customBaseUrl || !customModel) {
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+        }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+      } catch {
+        // ignore defaults read failure
+      }
+    }
+
+    // Strict guardrail: ALWAYS use central router `gemini_with_custom_fallback`
+    // (Hydrogen first -> 2s Colab qwen4:latest) with `allowFlashFallback: false`!
+    const strictLlmConfig: ResolvedLlmRequestConfig = {
+      provider: 'gemini_with_custom_fallback',
+      customBaseUrl,
+      customModel: customModel || 'qwen4:latest',
+      customApiKey: reqCfg.customApiKey,
+      allowFlashFallback: false,
+    };
+
+    if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+      return undefined;
+    }
+
+    return async ({ prompt, systemInstruction, label, signal: callSignal }) => {
+      const effectiveSignal = callSignal || signal;
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: 'gemini-4-hydrogen',
+        contents: prompt as never,
+        label,
+        llmConfig: strictLlmConfig,
+        allowFlashFallback: false,
+        propagateContextLengthError: true,
+        retryWaitRangeMs: [1200, 2000],
+        signal: effectiveSignal,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+        },
+      });
+      return { text: response.text ?? '', modelUsed };
+    };
+  };
+
   const handleResetProjectPlanMedia = async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
-      const body = (req.body || {}) as { backupAiImagesToLibrary?: unknown };
+      const body = (req.body || {}) as {
+        backupAiImagesToLibrary?: unknown;
+        autoClassify?: unknown;
+      };
       const backupAiImagesToLibrary = body.backupAiImagesToLibrary !== false;
+      const autoClassify = body.autoClassify !== false;
       const result = await resetProjectPlanAndMediaOnDisk(rawSlug, undefined, {
         backupAiImagesToLibrary,
       });
-      res.json(result);
+
+      let intakeAutoClassify: ClassifyAndOrganizeIntakeResult | undefined;
+      if (backupAiImagesToLibrary && autoClassify && result.backedUpAiImages > 0) {
+        try {
+          const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
+          const postResetController = new AbortController();
+          const postResetTimer = setTimeout(() => postResetController.abort(), 18_000);
+          try {
+            const llmInvoker = await buildStrictMediaIntakeInvoker(req, postResetController.signal);
+            intakeAutoClassify = await classifyAndOrganizeIntake({
+              mediaLibraryRoot: libraryRoot,
+              extraIntakeDirs,
+              localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+              llmInvoker,
+              parseJsonArray: parseJsonArrayFromLlmResponse,
+              signal: postResetController.signal,
+            });
+          } finally {
+            clearTimeout(postResetTimer);
+          }
+        } catch (classifyErr) {
+          const msg = classifyErr instanceof Error ? classifyErr.message : String(classifyErr || '');
+          studioLogger.warn(
+            'POST /api/projects/:slug/reset-plan-media',
+            `Reset sonrası otomatik medya tasnifi beklemede bırakıldı: ${msg.slice(0, 180)}`,
+            { projectSlug: rawSlug }
+          );
+          const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
+          const pending = await scanPendingIntake(libraryRoot, { extraIntakeDirs }).catch(() => null);
+          intakeAutoClassify = {
+            ok: true,
+            status: 'deferred_llm_offline',
+            moved: 0,
+            deduplicated: 0,
+            manualReviewNeeded: 0,
+            skippedManualReview: 0,
+            pendingCount: pending?.pendingCount ?? result.backedUpAiImages,
+            deferredLlmOffline: true,
+            modelUsed: '',
+            warningMessage:
+              'Hydrogen/Colab şu an açık olmadığından tasnif beklemede — hazır olduğunuzda tek tıkla tasnif edebilirsiniz.',
+            details: [],
+          };
+        }
+      }
+
+      res.json({
+        ...result,
+        ...(intakeAutoClassify ? { intakeAutoClassify } : {}),
+      });
     } catch (err) {
       const statusCode =
         err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode?: unknown }).statusCode === 'number'
@@ -16634,6 +16782,58 @@ KURALLAR:
 
   app.post('/api/projects/:slug/reset-plan-media', handleResetProjectPlanMedia);
   app.post('/api/projects/:slug/reset-plan', handleResetProjectPlanMedia);
+
+  app.get('/api/media/pending-intake', async (_req: Request, res: Response) => {
+    try {
+      const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
+      const scan = await scanPendingIntake(libraryRoot, { extraIntakeDirs });
+      res.json({
+        ok: true,
+        pendingCount: scan.pendingCount,
+        aiArchiveCount: scan.aiArchiveCount,
+        manualCount: scan.manualCount,
+        existingCategories: scan.existingCategories,
+        samples: scan.samples,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Bekleyen medya intake taraması başarısız oldu.';
+      studioLogger.error('GET /api/media/pending-intake', msg, err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/media/auto-classify-intake', async (req: Request, res: Response) => {
+    try {
+      const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
+      const llmInvoker = await buildStrictMediaIntakeInvoker(req);
+      const result = await classifyAndOrganizeIntake({
+        mediaLibraryRoot: libraryRoot,
+        extraIntakeDirs,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        llmInvoker,
+        parseJsonArray: parseJsonArrayFromLlmResponse,
+      });
+
+      studioLogger.log({
+        tag: 'API-OK',
+        level: 'info',
+        category: 'POST /api/media/auto-classify-intake',
+        message: `Otonom tasnif sonucu: status=${result.status}, moved=${result.moved}, deduplicated=${result.deduplicated}, manualReview=${result.manualReviewNeeded}, remaining=${result.pendingCount}`,
+        context: {
+          model: result.modelUsed || undefined,
+          deferredLlmOffline: result.deferredLlmOffline,
+        },
+      });
+
+      res.json(result);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Otonom medya tasnifi sırasında hata oluştu.';
+      studioLogger.error('POST /api/media/auto-classify-intake', msg, err);
+      res.status(500).json({ error: msg });
+    }
+  });
 
 
   app.get('/api/projects/:slug/media/*', async (req: Request, res: Response) => {

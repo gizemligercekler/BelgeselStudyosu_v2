@@ -109,11 +109,13 @@ import {
   AiStudioBotJobState,
   AiStudioBotTask,
   AiStudioBotVideoModel,
+  AutoClassifyMediaIntakeResponse,
   autoFillProjectStock,
   fetchAiStudioBotStatus,
   fillMissingAiScenesFromArchive,
   fillShortVideoMultiClips,
   loadProjectTimeline,
+  PendingMediaIntakeResponse,
   renderProjectMotionGraphics,
   RetryNotice,
   runProjectAiStudioBot,
@@ -182,6 +184,11 @@ interface Step2TimelineProps {
   openRetouchRequestNonce?: number;
   initialPlayerVolume?: number;
   initialPlayerMuted?: boolean;
+  pendingMediaIntake?: PendingMediaIntakeResponse | null;
+  isClassifyingMediaIntake?: boolean;
+  lastMediaIntakeResult?: AutoClassifyMediaIntakeResponse | null;
+  onAutoClassifyMediaIntake?: () => void;
+  onRefreshPendingMediaIntake?: () => void;
   onChangePlayerAudioPrefs?: (prefs: { playerVolume: number; playerMuted: boolean }) => void;
   onOpenWorkflowGuide?: () => void;
   onOpenAutopilot?: () => void;
@@ -440,6 +447,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   openRetouchRequestNonce = 0,
   initialPlayerVolume,
   initialPlayerMuted,
+  pendingMediaIntake,
+  isClassifyingMediaIntake = false,
+  lastMediaIntakeResult,
+  onAutoClassifyMediaIntake,
+  onRefreshPendingMediaIntake,
   onChangePlayerAudioPrefs,
   onOpenWorkflowGuide,
   onOpenAutopilot,
@@ -2680,12 +2692,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
   useEffect(() => {
     if (!advancedToolsOpen) return;
+    onRefreshPendingMediaIntake?.();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setAdvancedToolsOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [advancedToolsOpen]);
+  }, [advancedToolsOpen, onRefreshPendingMediaIntake]);
 
   const timeShiftPreview = useMemo(() => {
     const isShiftVisible =
@@ -4669,6 +4682,103 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       </span>
                     </button>
                   </div>
+
+                  {/* Otonom Medya Tasnifçisi (yeni_kategoriler/ & _yz_arsiv/) */}
+                  {onAutoClassifyMediaIntake && (
+                    <div className="rounded-lg border border-amber-400/25 bg-[#0B0F17]/80 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-amber-200">
+                              🗂️ Otonom Medya Tasnifçisi
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                                (pendingMediaIntake?.pendingCount ?? 0) > 0
+                                  ? 'border border-amber-400/45 bg-amber-500/20 text-amber-200'
+                                  : 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                              }`}
+                            >
+                              {(pendingMediaIntake?.pendingCount ?? 0) > 0
+                                ? `📦 Bekleyen: ${pendingMediaIntake?.pendingCount ?? 0} dosya`
+                                : '✅ Bekleyen dosya yok'}
+                            </span>
+                            {pendingMediaIntake && pendingMediaIntake.pendingCount > 0 && (
+                              <span className="text-[10px] text-[#94A3B8]">
+                                ({pendingMediaIntake.aiArchiveCount} YZ arşivi, {pendingMediaIntake.manualCount} manuel)
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                            <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[10px]">yeni_kategoriler/</code> ve{' '}
+                            <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[10px]">_yz_arsiv/</code> içindeki dosyaları Hydrogen / Colab (qwen4) ile kategorilendirir, temiz adlandırır ve kataloğa işler.
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {onRefreshPendingMediaIntake && (
+                            <button
+                              type="button"
+                              disabled={isClassifyingMediaIntake}
+                              onClick={onRefreshPendingMediaIntake}
+                              title="Bekleyen dosya sayısını yenile"
+                              className="rounded-md border border-white/[0.1] bg-[#131924] p-2 text-[#94A3B8] transition-colors hover:border-white/[0.2] hover:text-white disabled:opacity-45"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={
+                              isClassifyingMediaIntake ||
+                              (pendingMediaIntake?.pendingCount ?? 0) === 0
+                            }
+                            onClick={onAutoClassifyMediaIntake}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            {isClassifyingMediaIntake ? (
+                              <>
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-200" />
+                                <span>Tasnif Ediliyor...</span>
+                              </>
+                            ) : (
+                              <span>
+                                🗂️ Yeni Medyaları Otomatik Tasnif Et
+                                {(pendingMediaIntake?.pendingCount ?? 0) > 0
+                                  ? ` (${pendingMediaIntake?.pendingCount})`
+                                  : ''}
+                              </span>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {lastMediaIntakeResult && (
+                        <div
+                          className={`rounded-md border px-2.5 py-1.5 text-[11px] ${
+                            lastMediaIntakeResult.deferredLlmOffline
+                              ? 'border-amber-400/35 bg-amber-500/10 text-amber-100'
+                              : lastMediaIntakeResult.manualReviewNeeded > 0
+                                ? 'border-sky-400/30 bg-sky-500/10 text-sky-100'
+                                : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                          }`}
+                        >
+                          {lastMediaIntakeResult.deferredLlmOffline ? (
+                            <span>
+                              ⚠️ {lastMediaIntakeResult.warningMessage || 'Hydrogen/Colab şu an kapalı; dosyalar güvenle beklemede bırakıldı.'}
+                            </span>
+                          ) : (
+                            <span>
+                              ✅ Taşınan: <strong>{lastMediaIntakeResult.moved}</strong> · Duplikat elenen:{' '}
+                              <strong>{lastMediaIntakeResult.deduplicated}</strong> · Manuel inceleme:{' '}
+                              <strong>{lastMediaIntakeResult.manualReviewNeeded}</strong>
+                              {lastMediaIntakeResult.modelUsed ? ` (${lastMediaIntakeResult.modelUsed})` : ''}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

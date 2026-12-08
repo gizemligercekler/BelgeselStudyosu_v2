@@ -2626,6 +2626,89 @@ export async function fillShortVideoMultiClips(
   return result.data;
 }
 
+export interface PendingMediaIntakeSample {
+  filename: string;
+  relativePath: string;
+  source: 'ai_archive' | 'manual';
+  mediaKind: 'image' | 'video';
+  hasMeta: boolean;
+  projectSlug?: string;
+}
+
+export interface PendingMediaIntakeResponse {
+  ok: boolean;
+  pendingCount: number;
+  aiArchiveCount: number;
+  manualCount: number;
+  existingCategories?: string[];
+  samples: PendingMediaIntakeSample[];
+}
+
+export interface AutoClassifyMediaIntakeDetail {
+  originalPath: string;
+  filename: string;
+  sha256: string;
+  source: 'ai_archive' | 'manual';
+  action: 'moved' | 'deduplicated' | 'manual_review' | 'deferred_llm_offline' | 'error';
+  category?: string;
+  targetPath?: string;
+  targetFilename?: string;
+  tags?: string[];
+  confidence?: number;
+  reason?: string;
+}
+
+export interface AutoClassifyMediaIntakeResponse {
+  ok: boolean;
+  status: 'completed' | 'nothing_pending' | 'partial_manual_review' | 'deferred_llm_offline';
+  moved: number;
+  deduplicated: number;
+  manualReviewNeeded: number;
+  skippedManualReview?: number;
+  pendingCount: number;
+  deferredLlmOffline: boolean;
+  modelUsed: string;
+  warningMessage?: string;
+  details: AutoClassifyMediaIntakeDetail[];
+}
+
+export async function fetchPendingMediaIntake(): Promise<PendingMediaIntakeResponse> {
+  const result = await runSingleFetch<PendingMediaIntakeResponse>(
+    '/api/media/pending-intake',
+    { method: 'GET' },
+    'Bekleyen medya intake taraması'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function autoClassifyMediaIntake(
+  settings?: EditorSettings
+): Promise<AutoClassifyMediaIntakeResponse> {
+  const headers: Record<string, string> = settings
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: false })
+    : { 'Content-Type': 'application/json' };
+  // Enforce central router Hydrogen -> Colab qwen4:latest, NEVER unauthorized Flash
+  headers['x-llm-provider'] = 'gemini_with_custom_fallback';
+  delete headers['x-allow-flash-fallback'];
+
+  const result = await runSingleFetch<AutoClassifyMediaIntakeResponse>(
+    '/api/media/auto-classify-intake',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ allowFlashFallback: false }),
+    },
+    'Otonom medya tasnifi'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 export interface ResetProjectPlanMediaResponse {
   ok: boolean;
   projectSlug: string;
@@ -2636,19 +2719,31 @@ export interface ResetProjectPlanMediaResponse {
   backedUpAiImages?: number;
   skippedDuplicateAiImages?: number;
   backupDir?: string;
+  intakeAutoClassify?: AutoClassifyMediaIntakeResponse;
 }
 
 export async function resetProjectPlanMedia(
   projectSlug: string,
-  options?: { backupAiImagesToLibrary?: boolean }
+  options?: {
+    backupAiImagesToLibrary?: boolean;
+    autoClassify?: boolean;
+    settings?: EditorSettings;
+  }
 ): Promise<ResetProjectPlanMediaResponse> {
   const backupAiImagesToLibrary = options?.backupAiImagesToLibrary !== false;
+  const autoClassify = options?.autoClassify !== false;
+  const headers: Record<string, string> = options?.settings
+    ? buildLlmJsonHeaders(options.settings, { allowFlashFallback: false })
+    : { 'Content-Type': 'application/json' };
+  headers['x-llm-provider'] = 'gemini_with_custom_fallback';
+  delete headers['x-allow-flash-fallback'];
+
   const result = await runSingleFetch<ResetProjectPlanMediaResponse>(
     `/api/projects/${encodeURIComponent(projectSlug)}/reset-plan-media`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ backupAiImagesToLibrary }),
+      headers,
+      body: JSON.stringify({ backupAiImagesToLibrary, autoClassify }),
     },
     'Plan ve medya sıfırlama'
   );
