@@ -54,8 +54,8 @@ _TR_ASCII_MAP = str.maketrans(
 _HTTP_429_RE = re.compile(r"(?<!\d)429(?!\d)")
 
 TAM_EKRAN_EKI = "full-frame edge-to-edge photograph"
-GEMINI_WIDE_16_9_EKI = "Wide 16:9 horizontal widescreen composition"
-GEMINI_TEMIZ_CERCEVE_EKI = "no borders, no frames, no watermark, no overlay text"
+GEMINI_WIDE_16_9_EKI = "widescreen 16:9 documentary photograph"
+GEMINI_TEMIZ_CERCEVE_EKI = "no borders, no watermark, no text"
 
 
 def metni_normalize_et(metin: str) -> str:
@@ -109,15 +109,49 @@ def kota_hatasi_tespit_et(
     return None
 
 
+GECICI_HATA_PATTERNS = (
+    "encountered an error",
+    "something went wrong",
+    "could you try again",
+    "try again",
+    "bir hata olustu",
+    "tekrar deneyin",
+    "unable to generate",
+    "couldn't create",
+    "could not create",
+)
+
+GECICI_HATA_BEKLEMELERI_SN = (12, 20)
+GEMINI_BASARI_SONRASI_BEKLEME_SN = 8
+
+
+def gecici_hata_tespit_et(metinler: Iterable[str]) -> Optional[str]:
+    """
+    Gemini Web'in gecici arka uc hatasini ('I encountered an error doing what you
+    asked. Could you try again?' vb., TR/EN) tespit eder. Kota/rate-limit kalibi
+    iceren metinler asla gecici hata sayilmaz (kota onceliklidir).
+    """
+    for ham in metinler:
+        if not ham or not isinstance(ham, str):
+            continue
+        if kota_hatasi_tespit_et([ham]):
+            continue
+        katli = _ascii_katla(ham)
+        for ifade in GECICI_HATA_PATTERNS:
+            if _ascii_katla(ifade) in katli:
+                return " ".join(ham.split())[:180]
+    return None
+
+
 def gemini_web_prompt_hazirla(
     prompt: str,
     en_boy_orani: str = "16:9",
     cozunurluk: str = "2K",
 ) -> str:
     """
-    Gemini Web icin promptu temizler ve 16:9 yatay belgesel formatina
-    ('Wide 16:9 horizontal widescreen composition', gereksiz metin/cerceve olmadan)
-    uygun hale getirir.
+    Gemini Web icin sade, dogal 16:9 prompt uretir. Cozunurluk ('2K resolution' vb.)
+    prompta YAZILMAZ (arka uc arac hatasina yol acabiliyor); 'cozunurluk' parametresi
+    yalnizca geriye uyumluluk icin tutulur.
     """
     temiz = str(prompt or "").strip()
 
@@ -128,30 +162,24 @@ def gemini_web_prompt_hazirla(
         r"\b\d+\s*:\s*\d+\s*(?:widescreen\s*)?(?:aspect\s*ratio)?\b",
         r"\bwidescreen(?:\s*aspect\s*ratio)?\b",
         r"\baspect\s*ratio\b",
-        r"\b(?:512|1k|2k|4k|8k)\s*resolution\b",
-        r"\b(?:1k|2k|4k)\b",
+        r"\b(?:512|1k|2k|4k|8k)\s*(?:resolution|res)\b",
+        r"\b(?:1k|2k|4k|8k)\b",
+        r"\b(?:ultra[\s-]*)?high[\s-]*resolution\b",
+        r"\bresolution\b",
     ]
     for desen in kaldirilacaklar:
         temiz = re.sub(desen, "", temiz, flags=re.IGNORECASE)
 
     temiz = re.sub(r"\s*,\s*(?:,\s*)+", ", ", temiz)
     temiz = re.sub(r"\s{2,}", " ", temiz)
-    temiz = temiz.strip(" ,.;")
+    temiz = temiz.strip(" ,.;:")
 
-    ekler = []
-    temiz_kucuk = temiz.lower()
-    if "wide 16:9 horizontal widescreen composition" not in temiz_kucuk:
-        ekler.append(GEMINI_WIDE_16_9_EKI)
-    if "edge-to-edge" not in temiz_kucuk and "full-frame" not in temiz_kucuk:
-        ekler.append(TAM_EKRAN_EKI)
-    if "no borders" not in temiz_kucuk and "no frames" not in temiz_kucuk:
-        ekler.append(GEMINI_TEMIZ_CERCEVE_EKI)
-
-    ek_metin = ", ".join(ekler)
-    govde = f"{temiz}, {ek_metin}" if (temiz and ek_metin) else (temiz or ek_metin)
     oran = (en_boy_orani or "16:9").strip()
-    coz = (cozunurluk or "2K").strip().upper()
-    return f"Generate a {oran}, {coz} resolution documentary image: {govde}"
+    bas = f"Create a widescreen {oran} documentary photograph"
+    son = "Full-frame edge-to-edge composition, no borders, no watermark, no text."
+    if temiz:
+        return f"{bas}: {temiz}. {son}"
+    return f"{bas}. {son}"
 
 
 @dataclass

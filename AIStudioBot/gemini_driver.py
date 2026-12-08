@@ -7,7 +7,10 @@ from typing import Optional, Set, Tuple
 from playwright.sync_api import Browser, Page, Playwright, sync_playwright
 
 from fallback_policy import (
+    GECICI_HATA_BEKLEMELERI_SN,
+    GEMINI_BASARI_SONRASI_BEKLEME_SN,
     RATE_LIMIT_PATTERNS,
+    gecici_hata_tespit_et,
     gemini_web_prompt_hazirla,
     kota_hatasi_tespit_et,
 )
@@ -302,6 +305,88 @@ class GeminiDriver:
             except Exception:
                 pass
 
+    def _aspect_ratio_butonu_bul(self):
+        assert self.page is not None
+        aday = self.page.locator("button, [role='button']").filter(
+            has_text=re.compile(r"Aspect ratio|En boy oran", re.I)
+        )
+        for i in range(aday.count()):
+            btn = aday.nth(i)
+            try:
+                if btn.is_visible():
+                    return btn
+            except Exception:
+                continue
+        return None
+
+    def _images_aracini_sec(self) -> bool:
+        """
+        'Images' / 'Gorseller' arac chip'i secili degilse secer. Zaten seciliyse
+        (veya 'Aspect ratio' menusu gorunuyorsa) dokunmaz. Hata firlatmaz.
+        """
+        assert self.page is not None
+        try:
+            if self._aspect_ratio_butonu_bul() is not None:
+                return True
+            aday = self.page.locator("button, [role='button'], [role='menuitem']").filter(
+                has_text=re.compile(r"^\s*(Images?|Görseller|Gorseller|Create images?|Resim oluştur)\s*$", re.I)
+            )
+            for i in range(aday.count()):
+                btn = aday.nth(i)
+                try:
+                    if not btn.is_visible():
+                        continue
+                    secili = btn.evaluate(
+                        """el => el.getAttribute('aria-pressed') === 'true'
+                            || el.getAttribute('aria-checked') === 'true'
+                            || el.getAttribute('aria-selected') === 'true'
+                            || /(^|\\s)(selected|active|is-selected)(\\s|$)/.test(el.className || '')"""
+                    )
+                    if secili:
+                        return True
+                    btn.click(timeout=4000)
+                    time.sleep(0.8)
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    def _aspect_ratio_16_9_sec(self) -> bool:
+        """
+        'Aspect ratio' / 'En boy orani' acilir menusunden 16:9 secer. Menu yoksa
+        veya secenek bulunamazsa cokmeden False doner (prompttaki 16:9 yeterli).
+        """
+        assert self.page is not None
+        try:
+            btn = self._aspect_ratio_butonu_bul()
+            if btn is None:
+                return False
+            if "16:9" in (btn.inner_text() or ""):
+                return True
+            btn.click(timeout=4000)
+            time.sleep(0.6)
+            secenek = self.page.locator(
+                "[role='menuitem'], [role='option'], [role='menuitemradio'], button, li, div[mat-menu-item]"
+            ).filter(has_text=re.compile(r"16\s*:\s*9"))
+            for i in range(secenek.count()):
+                s = secenek.nth(i)
+                try:
+                    if s.is_visible():
+                        s.click(timeout=4000)
+                        time.sleep(0.6)
+                        return True
+                except Exception:
+                    continue
+            self.page.keyboard.press("Escape")
+        except Exception:
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+        return False
+
     def sayfayi_yenile_ve_hazirla(
         self,
         cozunurluk: str = "2K",
@@ -346,6 +431,13 @@ class GeminiDriver:
             pass
         _sure_kontrol("model kontrolü")
 
+        self._durum("🖼️ Gemini 'Images' aracı ve 'Aspect ratio → 16:9' kontrol ediliyor...")
+        try:
+            self._images_aracini_sec()
+            self._aspect_ratio_16_9_sec()
+        except Exception:
+            pass
+
     def _mevcut_resim_srclerini_al(self) -> Set[str]:
         assert self.page is not None
         return set(
@@ -369,10 +461,10 @@ class GeminiDriver:
             pass
         return False
 
-    def kota_hatasi_kontrol(self) -> Optional[str]:
+    def _hata_metinlerini_al(self):
         assert self.page is not None
         try:
-            metinler = self.page.evaluate(
+            return self.page.evaluate(
                 """() => {
                     const seciciler = [
                         '[role="alert"]',
@@ -405,12 +497,85 @@ class GeminiDriver:
         except Exception:
             return None
 
+    def kota_hatasi_kontrol(self) -> Optional[str]:
+        metinler = self._hata_metinlerini_al()
+        if metinler is None:
+            return None
         return kota_hatasi_tespit_et(metinler, ekstra_ifadeler=self.KOTA_IFADELERI)
+
+    def gecici_hata_kontrol(self) -> Optional[str]:
+        """Kota olmayan gecici Gemini hatasi ('I encountered an error...') var mi?"""
+        metinler = self._hata_metinlerini_al()
+        if metinler is None:
+            return None
+        if kota_hatasi_tespit_et(metinler, ekstra_ifadeler=self.KOTA_IFADELERI):
+            return None
+        return gecici_hata_tespit_et(metinler)
+
+    def _tekrar_dene_butonuna_tikla(self) -> bool:
+        """Yanitta 'Try again' / 'Redo' / 'Yeniden dene' butonu varsa tiklar."""
+        assert self.page is not None
+        try:
+            aday = self.page.locator("button, [role='button']").filter(
+                has_text=re.compile(r"^\s*(Try again|Redo|Retry|Yeniden dene|Tekrar dene)\s*$", re.I)
+            )
+            if aday.count() == 0:
+                aday = self.page.locator(
+                    'button[aria-label*="Try again" i], button[aria-label*="Redo" i], '
+                    'button[aria-label*="Yeniden dene" i], button[aria-label*="Tekrar dene" i]'
+                )
+            for i in range(aday.count() - 1, -1, -1):
+                btn = aday.nth(i)
+                if btn.is_visible():
+                    btn.click(timeout=5000)
+                    return True
+        except Exception:
+            pass
+        return False
 
     def prompt_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int = 120) -> Tuple[str, str]:
         """
         Donus: (durum, mesaj) -> "BASARILI" | "KOTA_DOLDU" | "HATA"
+        Gecici Gemini hatasinda (12s -> 20s bekleme) 'Try again' butonu veya yeni
+        sohbetle toplam 3 deneme yapar. Basarili gorselden sonra 8s nefes araligi.
         """
+        beklemeler = list(GECICI_HATA_BEKLEMELERI_SN)
+        toplam_deneme = len(beklemeler) + 1
+        durum, mesaj = "HATA", "Gemini yaniti alinamadi."
+
+        for deneme in range(1, toplam_deneme + 1):
+            if deneme == 1:
+                durum, mesaj = self._tek_deneme_gonder_ve_bekle(prompt, zaman_asimi_sn)
+            else:
+                bekleme = beklemeler[deneme - 2]
+                self._durum(
+                    f"⏳ Gemini geçici hata — {bekleme}s bekleniyor, deneme {deneme}/{toplam_deneme}..."
+                )
+                time.sleep(bekleme)
+                if self._tekrar_dene_butonuna_tikla():
+                    self._durum("🔁 Gemini 'Try again' butonuna tıklandı.")
+                    durum, mesaj = self._yanit_bekle(self._mevcut_resim_srclerini_al(), zaman_asimi_sn)
+                else:
+                    try:
+                        self.sayfayi_yenile_ve_hazirla(
+                            cozunurluk=self.aktif_cozunurluk,
+                            en_boy_orani=self.aktif_oran,
+                        )
+                    except Exception as e:
+                        durum, mesaj = "HATA", f"Gemini yeni sohbet hazirlanamadi: {e}"
+                        continue
+                    durum, mesaj = self._tek_deneme_gonder_ve_bekle(prompt, zaman_asimi_sn)
+
+            if durum != "GECICI_HATA":
+                break
+
+        if durum == "GECICI_HATA":
+            durum = "HATA"
+        if durum == "BASARILI":
+            time.sleep(GEMINI_BASARI_SONRASI_BEKLEME_SN)
+        return durum, mesaj
+
+    def _tek_deneme_gonder_ve_bekle(self, prompt: str, zaman_asimi_sn: int) -> Tuple[str, str]:
         assert self.page is not None
 
         hazir_prompt = self._promptu_hazirla(prompt)
@@ -441,6 +606,11 @@ class GeminiDriver:
         else:
             self.page.keyboard.press("Enter")
 
+        return self._yanit_bekle(onceki_srcler, zaman_asimi_sn)
+
+    def _yanit_bekle(self, onceki_srcler: Set[str], zaman_asimi_sn: int) -> Tuple[str, str]:
+        assert self.page is not None
+        self._son_uretilen_src = None
         baslangic = time.monotonic()
         son_nabiz = baslangic
         uretim_basladi_goruldu = False
@@ -486,6 +656,11 @@ class GeminiDriver:
             except Exception:
                 yeni_gorsel = None
 
+            if not yeni_gorsel:
+                gecici = self.gecici_hata_kontrol()
+                if gecici:
+                    return "GECICI_HATA", f"Gemini geçici hata: {gecici}"
+
             if yeni_gorsel:
                 self._son_uretilen_src = str(yeni_gorsel.get("src") or "") or None
                 time.sleep(1.2)
@@ -497,6 +672,9 @@ class GeminiDriver:
                     kota_mesaji = self.kota_hatasi_kontrol()
                     if kota_mesaji:
                         return "KOTA_DOLDU", f"Gemini kota / limit uyarisi: {kota_mesaji}"
+                    gecici = self.gecici_hata_kontrol()
+                    if gecici:
+                        return "GECICI_HATA", f"Gemini geçici hata: {gecici}"
                     return "HATA", "Gemini yaniti bitirdi ama gorsel olusmadi (metin yaniti veya filtre olabilir)."
 
         return "HATA", f"{zaman_asimi_sn} saniye icinde gorsel olusmadi."

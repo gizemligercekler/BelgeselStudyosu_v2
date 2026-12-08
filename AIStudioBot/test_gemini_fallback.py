@@ -16,6 +16,7 @@ import bot
 from fallback_policy import (
     FallbackKararMotoru,
     GEMINI_WIDE_16_9_EKI,
+    gecici_hata_tespit_et,
     gemini_web_prompt_hazirla,
     kota_hatasi_tespit_et,
 )
@@ -141,14 +142,89 @@ class TestRateLimitAndFallbackPolicy(unittest.TestCase):
         raw = "Cinematic film still of Gobeklitepe T-shaped pillars at sunrise, 16:9 widescreen, 2K resolution"
         prepared = gemini_web_prompt_hazirla(raw, en_boy_orani="16:9", cozunurluk="2K")
         self.assertIn(GEMINI_WIDE_16_9_EKI, prepared)
-        self.assertIn("full-frame edge-to-edge photograph", prepared)
-        self.assertIn("no borders, no frames, no watermark, no overlay text", prepared)
+        self.assertIn("edge-to-edge", prepared)
+        self.assertIn("no borders, no watermark, no text", prepared)
         self.assertNotIn("film still", prepared.lower())
-        self.assertTrue(prepared.startswith("Generate a 16:9, 2K resolution documentary image:"))
+        self.assertNotIn("2k resolution", prepared.lower())
+        self.assertNotIn("resolution", prepared.lower())
+        self.assertTrue(prepared.startswith("Create a widescreen 16:9 documentary photograph:"))
 
         # GeminiDriver._promptu_hazirla matches helper output
         drv = GeminiDriver()
         self.assertEqual(drv._promptu_hazirla(raw), prepared)
+
+
+class TestGeminiTransientErrorRetry(unittest.TestCase):
+    EN = "I encountered an error doing what you asked. Could you try again?"
+
+    def test_prompt_has_no_resolution_and_clean_16_9(self):
+        for coz in ("2K", "4K"):
+            p = gemini_web_prompt_hazirla("Aerial view of ruins, 4K resolution", cozunurluk=coz)
+            self.assertNotIn("2K resolution", p)
+            self.assertNotIn("4K", p)
+            self.assertIn("16:9", p)
+            self.assertTrue(p.endswith("no borders, no watermark, no text."))
+
+    def test_transient_error_detected_without_quota_confusion(self):
+        for txt in (
+            self.EN,
+            "Something went wrong. Please try again.",
+            "Bir hata oluştu, lütfen tekrar deneyin.",
+            "I'm unable to generate that image",
+            "Sorry, I couldn't create the image",
+        ):
+            self.assertIsNotNone(gecici_hata_tespit_et([txt]), txt)
+            self.assertIsNone(kota_hatasi_tespit_et([txt]), txt)
+        self.assertIsNone(gecici_hata_tespit_et(["You've reached your daily limit. Try again later."]))
+        self.assertIsNone(gecici_hata_tespit_et(["Here is your image"]))
+
+    def _driver(self, script):
+        drv = GeminiDriver()
+        drv.page = mock.MagicMock()
+        drv._tek_deneme_gonder_ve_bekle = mock.MagicMock(side_effect=list(script))
+        drv._tekrar_dene_butonuna_tikla = mock.MagicMock(return_value=False)
+        drv.sayfayi_yenile_ve_hazirla = mock.MagicMock()
+        return drv
+
+    def test_retry_recovers_scene_after_transient_error(self):
+        drv = self._driver([("GECICI_HATA", "err"), ("BASARILI", "ok")])
+        with mock.patch("gemini_driver.time.sleep") as slp, redirect_stdout(io.StringIO()):
+            durum, _ = drv.prompt_gonder_ve_bekle("scene")
+        self.assertEqual(durum, "BASARILI")
+        self.assertEqual(drv._tek_deneme_gonder_ve_bekle.call_count, 2)
+        waits = [c.args[0] for c in slp.call_args_list]
+        self.assertEqual(waits, [12, 8])
+
+    def test_try_again_button_used_when_available(self):
+        drv = self._driver([("GECICI_HATA", "err")])
+        drv._tekrar_dene_butonuna_tikla.return_value = True
+        drv._yanit_bekle = mock.MagicMock(return_value=("BASARILI", "ok"))
+        drv._mevcut_resim_srclerini_al = mock.MagicMock(return_value=set())
+        with mock.patch("gemini_driver.time.sleep"), redirect_stdout(io.StringIO()):
+            durum, _ = drv.prompt_gonder_ve_bekle("scene")
+        self.assertEqual(durum, "BASARILI")
+        drv.sayfayi_yenile_ve_hazirla.assert_not_called()
+
+    def test_gives_up_after_three_attempts_with_increasing_wait(self):
+        drv = self._driver([("GECICI_HATA", "e")] * 3)
+        with mock.patch("gemini_driver.time.sleep") as slp, redirect_stdout(io.StringIO()):
+            durum, _ = drv.prompt_gonder_ve_bekle("scene")
+        self.assertEqual(durum, "HATA")
+        self.assertEqual(drv._tek_deneme_gonder_ve_bekle.call_count, 3)
+        self.assertEqual([c.args[0] for c in slp.call_args_list], [12, 20])
+
+    def test_quota_is_not_retried(self):
+        drv = self._driver([("KOTA_DOLDU", "q")])
+        with mock.patch("gemini_driver.time.sleep"), redirect_stdout(io.StringIO()):
+            durum, _ = drv.prompt_gonder_ve_bekle("scene")
+        self.assertEqual(durum, "KOTA_DOLDU")
+        self.assertEqual(drv._tek_deneme_gonder_ve_bekle.call_count, 1)
+
+    def test_aspect_ratio_selection_survives_missing_menu(self):
+        drv = GeminiDriver()
+        drv.page = mock.MagicMock()
+        drv._aspect_ratio_butonu_bul = mock.MagicMock(return_value=None)
+        self.assertFalse(drv._aspect_ratio_16_9_sec())
 
 
 class TestIsolatedTimelineFallbackWorkflow(unittest.TestCase):
