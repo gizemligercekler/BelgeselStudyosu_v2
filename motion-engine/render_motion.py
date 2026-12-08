@@ -93,9 +93,43 @@ IMAGE_FIELD_KEYS = (
 )
 
 GENERIC_SCENE_TITLE_RE = re.compile(
-    r"^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$",
+    r"^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi|belgesel\s+kapan[ıi][sş][ıi]?(?:\s+ve\s+te[sş]ekk[üu]r)?|kapan[ıi][sş](?:\s+ve\s+te[sş]ekk[üu]r)?|te[sş]ekk[üu]r(?:ler)?|veda(?:\s+sahnesi)?|outro|intro)\s*(?:#|no\.?)?\s*\d*$",
     flags=re.IGNORECASE,
 )
+
+GENERIC_ERA_BADGE_RE = re.compile(
+    r"^(?:g[üu]n[üu]m[üu]z(?:de)?|bug[üu]n|tarih\s+boyunca|zamans[ıi]z|insanl[ıi]k\s+tarihi|tarihsel\s+belgesel|tarihsel\s+sahne|belgesel\s+kapan[ıi][sş][ıi]?(?:\s+ve\s+te[sş]ekk[üu]r)?|kapan[ıi][sş](?:\s+ve\s+te[sş]ekk[üu]r)?|te[sş]ekk[üu]r(?:ler)?|veda|outro|intro|giri[sş]|sonu[cç]|belirsiz|bilinmiyor|genel|yok|none|unknown|modern\s+day|present\s+day|timeless|sahne\s*\d*|b[öo]l[üu]m\s*\d*)$",
+    flags=re.IGNORECASE,
+)
+
+FORBID_SKY_BIRDS_RE = re.compile(
+    r"(?:^|[^a-zçğıöşü])(?:close[\s-]?up|closeup|yak[ıi]n\s?plan|relief|kabartma|oyma|carving|ta[sş](?:lar|ta|ı|tan)?|stone|pillar|dikilita[sş]|s[üu]tun|statue|heyk(?:el|eli|eller)?|b[üu]st|bust|mosque|cathedral|church|synagogue|cami(?:i|si|de)?|kilise(?:si|de)?|sinagog|havra|mabet|tap[ıi]nak\s+i[cç]i|temple\s+interior|interior|i[cç]\s?mek[aâ]n|ev\s+i[cç]i|indoor|room|oda(?:s[ıi]|da)?|hall|nave|altar|dome|kubbe|kapan[ıi][sş]|te[sş]ekk[üu]r|veda|outro|farewell|abone\s+ol|izledi[gğ]iniz|kafatas[ıi]|skull|portre|portrait|y[üu]z[üu]?|face|artifact|bulgu|tablet|yaz[ıi]t|seramik|m[üu]ze|museum)(?=$|[^a-zçğıöşü])",
+    flags=re.IGNORECASE,
+)
+
+SKY_BIRD_ACTOR_TYPES = frozenset({
+    "vultures",
+    "soaring_vultures",
+    "raptors",
+    "akbaba",
+    "akbabalar",
+    "bird_flock",
+    "birds",
+})
+
+IMAGE_EXPECTING_TEMPLATES = frozenset({
+    "living_photo",
+    "parallax_stage",
+    "annotated_photo",
+})
+
+RICHNESS_PROBED_TEMPLATES = frozenset({
+    "living_photo",
+    "parallax_stage",
+    "cinematic_scene",
+})
+
+IMAGE_FILE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 
 SENTENCE_ABBREV_RE = re.compile(
     r"(?:M\.?\s*[ÖO]|M\.?\s*S|Dr|Prof|Hz|yy|vb|vd|vs|bkz|sf|st|No)\.$",
@@ -382,20 +416,89 @@ def sanitize_motion_payload_text(
         if "title" in payload:
             payload["title"] = sanitize_motion_title(payload.get("title") or payload.get("headline"), 54)
 
-    if tpl == "living_photo":
-        # Photo-first policy: only show an optional sleek title if genuinely custom & <= 50 chars;
-        # never show broken or narrative subtitle cards on living_photo.
-        raw_title = sanitize_motion_title(payload.get("title") or payload.get("headline"), 50)
-        if len(raw_title) > 50 or not raw_title:
+    if tpl in ("living_photo", "parallax_stage"):
+        # Preserve scene context before clearing display title so smart actors & bird guards stay accurate
+        ctx_blob = " ".join(
+            str(payload.get(k) or "").strip()
+            for k in (
+                "title",
+                "headline",
+                "era",
+                "eraLabel",
+                "location",
+                "region",
+                "visualPrompt",
+                "imagePrompt",
+                "matchedExcerpt",
+                "transcriptSnippet",
+                "_sceneContextText",
+            )
+            if payload.get(k)
+        ).strip()
+        if ctx_blob and not payload.get("_sceneContextText"):
+            payload["_sceneContextText"] = ctx_blob[:420]
+
+        # v4.0-A: Filter generic/outro era labels so top-right badge only shows authentic date/location
+        for era_key in ("era", "eraLabel", "year", "location", "region"):
+            if era_key in payload and payload[era_key]:
+                clean_era = re.sub(r"\s+", " ", str(payload[era_key])).strip()
+                tr_low = clean_era.replace("İ", "i").replace("I", "ı").lower()
+                if (
+                    not clean_era
+                    or GENERIC_ERA_BADGE_RE.match(tr_low)
+                    or GENERIC_SCENE_TITLE_RE.match(tr_low)
+                    or re.search(r"(?:belgesel\s+kapan|kapan[ıi][sş]\s+ve\s+te[sş]ekk[üu]r)", tr_low, flags=re.IGNORECASE)
+                ):
+                    payload[era_key] = ""
+                else:
+                    payload[era_key] = clean_era
+
+        # v4.0-A: Remove large title/subtitle overlays by default unless explicitly opted in via showTitleCard=True
+        if payload.get("showTitleCard") is not True:
             payload["title"] = ""
             payload["headline"] = ""
-            payload["badgePosition"] = "hidden"
-        else:
-            payload["title"] = raw_title
-        if not payload.get("showSubtitle"):
             payload["subtitle"] = ""
             payload["caption"] = ""
             payload["subtext"] = ""
+        elif tpl == "living_photo":
+            raw_title = sanitize_motion_title(payload.get("title") or payload.get("headline"), 50)
+            if len(raw_title) > 50 or not raw_title:
+                payload["title"] = ""
+                payload["headline"] = ""
+                payload["badgePosition"] = "hidden"
+            else:
+                payload["title"] = raw_title
+            if not payload.get("showSubtitle"):
+                payload["subtitle"] = ""
+                payload["caption"] = ""
+                payload["subtext"] = ""
+
+        # v4.0-A: Strip cardboard vultures/birds on close-up / relief / stone / architecture / interior / outro scenes
+        if isinstance(payload.get("actors"), list):
+            forbid_birds = bool(FORBID_SKY_BIRDS_RE.search(ctx_blob))
+            filtered_actors = []
+            for act in payload["actors"]:
+                if not isinstance(act, dict):
+                    continue
+                act_type = str(act.get("type") or "").strip().lower()
+                if act_type in SKY_BIRD_ACTOR_TYPES:
+                    if forbid_birds:
+                        continue
+                    act_copy = dict(act)
+                    try:
+                        sc = float(act_copy.get("scale", 0.68))
+                        act_copy["scale"] = round(min(0.75, max(0.35, sc * 0.72)), 3)
+                    except (TypeError, ValueError):
+                        act_copy["scale"] = 0.65
+                    try:
+                        op = float(act_copy.get("opacity", 0.62))
+                        act_copy["opacity"] = round(min(0.68, max(0.25, op)), 3)
+                    except (TypeError, ValueError):
+                        act_copy["opacity"] = 0.62
+                    filtered_actors.append(act_copy)
+                else:
+                    filtered_actors.append(act)
+            payload["actors"] = filtered_actors
 
     if isinstance(payload.get("callouts"), list):
         clean_callouts = []
@@ -770,18 +873,26 @@ def analyze_frame_visual_richness(page: Any, jpg_bytes: bytes) -> dict[str, Any]
                             hist[bin] += 1;
                         }
                         let edgeHits = 0;
+                        let midEdgeHits = 0;
                         let edgePairs = 0;
+                        let sumAbsDiff = 0;
                         for (let row = 0; row < h; row++) {
                             const rowOff = row * w;
                             for (let col = 0; col < w; col++) {
                                 const y0 = lumas[rowOff + col];
                                 if (col + 1 < w) {
                                     edgePairs += 1;
-                                    if (Math.abs(y0 - lumas[rowOff + col + 1]) > 18) edgeHits += 1;
+                                    const d = Math.abs(y0 - lumas[rowOff + col + 1]);
+                                    sumAbsDiff += d;
+                                    if (d > 18) edgeHits += 1;
+                                    if (d > 10) midEdgeHits += 1;
                                 }
                                 if (row + 1 < h) {
                                     edgePairs += 1;
-                                    if (Math.abs(y0 - lumas[rowOff + w + col]) > 18) edgeHits += 1;
+                                    const d = Math.abs(y0 - lumas[rowOff + w + col]);
+                                    sumAbsDiff += d;
+                                    if (d > 18) edgeHits += 1;
+                                    if (d > 10) midEdgeHits += 1;
                                 }
                             }
                         }
@@ -798,12 +909,14 @@ def analyze_frame_visual_richness(page: Any, jpg_bytes: bytes) -> dict[str, Any]
                         const maxRange = Math.max(maxR - minR, maxG - minG, maxB - minB);
                         const brightRatio = brightCount / count;
                         const edgeDensity = edgePairs > 0 ? (edgeHits / edgePairs) : 0;
-                        resolve({ maxRange, stdDev, brightRatio, edgeDensity, entropy });
+                        const midEdgeDensity = edgePairs > 0 ? (midEdgeHits / edgePairs) : 0;
+                        const localContrast = edgePairs > 0 ? (sumAbsDiff / edgePairs) : 0;
+                        resolve({ maxRange, stdDev, brightRatio, edgeDensity, midEdgeDensity, localContrast, entropy });
                     } catch (_) {
-                        resolve({ maxRange: 99, stdDev: 99, brightRatio: 0.5, edgeDensity: 0.1, entropy: 3.0 });
+                        resolve({ maxRange: 99, stdDev: 99, brightRatio: 0.5, edgeDensity: 0.1, midEdgeDensity: 0.15, localContrast: 8.0, entropy: 3.0 });
                     }
                 };
-                img.onerror = () => resolve({ maxRange: 0, stdDev: 0, brightRatio: 0, edgeDensity: 0, entropy: 0 });
+                img.onerror = () => resolve({ maxRange: 0, stdDev: 0, brightRatio: 0, edgeDensity: 0, midEdgeDensity: 0, localContrast: 0, entropy: 0 });
                 img.src = 'data:image/jpeg;base64,' + b64Str;
             });
         }""",
@@ -817,12 +930,16 @@ def analyze_frame_visual_richness(page: Any, jpg_bytes: bytes) -> dict[str, Any]
             "stdDev": 99.0,
             "brightRatio": 0.5,
             "edgeDensity": 0.1,
+            "midEdgeDensity": 0.15,
+            "localContrast": 8.0,
             "entropy": 3.0,
         }
     max_range = float(result.get("maxRange", 99))
     std_dev = float(result.get("stdDev", 99))
     bright_ratio = float(result.get("brightRatio", 0.5))
     edge_density = float(result.get("edgeDensity", 0.1))
+    mid_edge_density = float(result.get("midEdgeDensity", 0.15))
+    local_contrast = float(result.get("localContrast", 8.0))
     entropy = float(result.get("entropy", 3.0))
 
     reason = "ok"
@@ -836,6 +953,12 @@ def analyze_frame_visual_richness(page: Any, jpg_bytes: bytes) -> dict[str, Any]
     elif entropy < 0.85 and edge_density < 0.012:
         is_blank = True
         reason = "low_entropy_gradient"
+    elif edge_density < 0.006 and mid_edge_density < 0.018 and local_contrast < 2.2:
+        is_blank = True
+        reason = "flat_pastel_gradient"
+    elif std_dev < 14.0 and edge_density < 0.012 and local_contrast < 2.8:
+        is_blank = True
+        reason = "low_detail_pastel"
 
     return {
         "isBlank": is_blank,
@@ -844,6 +967,8 @@ def analyze_frame_visual_richness(page: Any, jpg_bytes: bytes) -> dict[str, Any]
         "stdDev": round(std_dev, 2),
         "brightRatio": round(bright_ratio, 4),
         "edgeDensity": round(edge_density, 4),
+        "midEdgeDensity": round(mid_edge_density, 4),
+        "localContrast": round(local_contrast, 3),
         "entropy": round(entropy, 3),
     }
 
@@ -1019,6 +1144,7 @@ def _render_html_to_mp4_core(
     *,
     is_custom_html: bool = False,
     scene_id_hint: str | None = None,
+    check_visual_richness: bool = False,
 ) -> dict[str, Any]:
     """Core Playwright -> FFmpeg renderer. Raises on JS error or blank frame when `is_custom_html=True`."""
     if duration_sec <= 0:
@@ -1181,8 +1307,22 @@ def _render_html_to_mp4_core(
                 f"window.setTime(t, duration) not defined in {html_path.name}; rendering static frames.",
             )
 
-        # Probe custom_html at 25%, 50%, 75% of duration for JS errors and blank/low-entropy/dark-empty frames
-        if is_custom_html:
+        # v4.0-A: Probe custom_html AND photo/atmospheric templates at 25%, 50%, 75% of duration
+        # to catch JS errors, missing/broken images, uniform blank frames, and flat pastel gradients!
+        tpl_stem = html_path.stem.lower()
+        should_probe_richness = is_custom_html or check_visual_richness
+        if should_probe_richness:
+            # Immediate guard if an image-expecting template received no valid image at all
+            has_embedded_photo = bool(
+                str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "").strip()
+            )
+            if (not is_custom_html) and tpl_stem in IMAGE_EXPECTING_TEMPLATES:
+                if (not has_embedded_photo) or (img_stats.get("total", 0) > 0 and img_stats.get("loaded", 0) == 0):
+                    raise RuntimeError(
+                        f"Template '{html_path.name}' expected a background photo but none loaded "
+                        f"(embedded={has_embedded_photo}, img_loaded={img_stats.get('loaded', 0)}/{img_stats.get('total', 0)})."
+                    )
+
             probe_times = [
                 round(duration_sec * 0.25, 3),
                 round(duration_sec * 0.50, 3),
@@ -1192,17 +1332,18 @@ def _render_html_to_mp4_core(
             for probe_t in probe_times:
                 if has_set_time:
                     page.evaluate("([t, d]) => window.setTime(t, d)", [probe_t, float(duration_sec)])
-                if page_errors:
+                if is_custom_html and page_errors:
                     raise RuntimeError(f"Custom HTML JS error during setTime({probe_t}): {page_errors[0]}")
                 probe_jpg = page.screenshot(type="jpeg", quality=75, animations="disabled")
                 metrics = analyze_frame_visual_richness(page, probe_jpg)
                 if metrics.get("isBlank"):
                     blank_hits.append(
-                        f"t={probe_t}s({metrics['reason']}, ent={metrics['entropy']}, edge={metrics['edgeDensity']}, bright={metrics['brightRatio']})"
+                        f"t={probe_t}s({metrics['reason']}, std={metrics['stdDev']}, ent={metrics['entropy']}, "
+                        f"edge={metrics['edgeDensity']}, lc={metrics.get('localContrast', 0)}, bright={metrics['brightRatio']})"
                     )
             if len(blank_hits) >= 2:
                 raise RuntimeError(
-                    f"Custom HTML '{html_path.name}' produced empty/low-entropy frames at {len(blank_hits)}/3 probes: {', '.join(blank_hits)}"
+                    f"Template '{html_path.name}' produced empty/flat-pastel frames at {len(blank_hits)}/3 probes: {', '.join(blank_hits)}"
                 )
 
         proc = subprocess.Popen(
@@ -1310,7 +1451,10 @@ def render_html_to_mp4(
         template_name=None if is_custom_html else html_path.stem,
     )
 
-    if not is_custom_html:
+    tpl_stem = html_path.stem.lower()
+    should_probe_builtin = (not is_custom_html) and (tpl_stem in RICHNESS_PROBED_TEMPLATES)
+
+    if not is_custom_html and not should_probe_builtin:
         return _render_html_to_mp4_core(
             browser,
             html_path,
@@ -1320,6 +1464,57 @@ def render_html_to_mp4(
             is_custom_html=False,
             scene_id_hint=scene_id_hint,
         )
+
+    if not is_custom_html and should_probe_builtin:
+        try:
+            return _render_html_to_mp4_core(
+                browser,
+                html_path,
+                payload,
+                duration_sec,
+                out_path,
+                is_custom_html=False,
+                scene_id_hint=scene_id_hint,
+                check_visual_richness=True,
+            )
+        except Exception as flat_err:
+            # v4.0-A Recovery: never emit a blank/flat pastel gradient screen!
+            has_scene_img = bool(
+                str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "").strip()
+            )
+            fallback_tpl = "living_photo" if (has_scene_img and tpl_stem != "living_photo") else "cinematic_scene"
+            safe_log(
+                "UYARI",
+                f"'{html_path.name}' boş/düz pastel veya görselsiz kare üretti ({flat_err}). "
+                f"Güvenli yedek şablona ('{fallback_tpl}') geçilerek kurtarılıyor!",
+            )
+            fallback_html = (TEMPLATES_DIR / f"{fallback_tpl}.html").resolve()
+            fallback_payload = copy.deepcopy(payload)
+            if fallback_tpl == "cinematic_scene":
+                # Ensure cinematic_scene has a rich high-contrast visual theme & clean title/era fallback
+                fallback_payload.setdefault("theme", "sacred_temple")
+                if not fallback_payload.get("headline") and not fallback_payload.get("title"):
+                    fallback_payload["headline"] = sanitize_motion_title(
+                        (data or {}).get("title") or (data or {}).get("headline") or "", 54
+                    )
+                if not fallback_payload.get("eraLabel") and not fallback_payload.get("era"):
+                    fallback_payload["eraLabel"] = sanitize_motion_title(
+                        (data or {}).get("era") or (data or {}).get("eraLabel") or "", 48
+                    )
+            fallback_payload = sanitize_motion_payload_text(fallback_payload, template_name=fallback_tpl)
+            result = _render_html_to_mp4_core(
+                browser,
+                fallback_html,
+                fallback_payload,
+                duration_sec,
+                out_path,
+                is_custom_html=False,
+                scene_id_hint=scene_id_hint,
+                check_visual_richness=False,
+            )
+            result["fallbackTemplate"] = fallback_tpl
+            result["fallbackReason"] = str(flat_err)
+            return result
 
     try:
         return _render_html_to_mp4_core(
@@ -1335,14 +1530,17 @@ def render_html_to_mp4(
         has_scene_img = bool(
             str(payload.get("imageDataUri") or payload.get("backgroundImageDataUri") or "").strip()
         )
-        fallback_tpl = "living_photo" if has_scene_img else "parallax_stage"
+        fallback_tpl = "living_photo" if has_scene_img else "cinematic_scene"
         safe_log(
             "UYARI",
             f"custom_html '{html_path.name}' bozuk veya boş/düşük entropili kare üretti ({custom_err}). "
             f"Otomatik olarak güçlü yedek şablona ('{fallback_tpl}') düşülüp yeniden render ediliyor!",
         )
         fallback_html = (TEMPLATES_DIR / f"{fallback_tpl}.html").resolve()
-        fallback_payload = sanitize_motion_payload_text(copy.deepcopy(payload), template_name=fallback_tpl)
+        fallback_payload = copy.deepcopy(payload)
+        if fallback_tpl == "cinematic_scene":
+            fallback_payload.setdefault("theme", "sacred_temple")
+        fallback_payload = sanitize_motion_payload_text(fallback_payload, template_name=fallback_tpl)
         result = _render_html_to_mp4_core(
             browser,
             fallback_html,
@@ -1503,6 +1701,16 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                 template_name = str(motion_spec.get("template") or "highlighter_doc").strip()
                 raw_data = motion_spec.get("data") if isinstance(motion_spec.get("data"), dict) else {}
                 data = dict(raw_data)
+                # v4.0-A: Auto-recover scene's own real image if template expects an image and data.imagePath is empty
+                if not data.get("imagePath") and not data.get("backgroundImage"):
+                    for img_cand_key in ("motionBackdropImagePath", "backdropImagePath", "imagePath", "filename"):
+                        raw_cand = str(sc.get(img_cand_key) or "").strip()
+                        if raw_cand and Path(raw_cand).suffix.lower() in IMAGE_FILE_EXTS:
+                            resolved_cand = resolve_local_image_path(raw_cand, [project_dir, project_dir / "media"])
+                            if resolved_cand is not None:
+                                data["imagePath"] = str(resolved_cand)
+                                break
+
                 # Provide non-visual scene narration context so living_photo / cinematic_scene can auto-match actors
                 if not data.get("_sceneContextText"):
                     ctx_parts = [

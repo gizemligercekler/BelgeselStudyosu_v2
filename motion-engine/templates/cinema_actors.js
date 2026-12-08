@@ -200,7 +200,7 @@
     const count = clamp(Math.round(Number(opts.count ?? 7)), 1, 36);
     const baseY = resolveCoord(opts.y, h, 0.24);
     const dir = resolveDirection(opts.direction);
-    const baseScale = clamp(Number(opts.scale ?? 1.0), 0.25, 3.5);
+    const baseScale = clamp(Number(opts.scale ?? 0.76), 0.25, 1.5);
     const speed = clamp(Number(opts.speed ?? 1.0), 0.1, 4.0);
     const soaring = Boolean(opts.soaring);
     const seed = Number(opts.seed ?? 101);
@@ -3285,13 +3285,13 @@
     const { w, h } = resolveDims(ctx, opts);
     const count = clamp(Math.round(Number(opts.count ?? 5)), 1, 14);
     const baseY = resolveCoord(opts.y, h, 0.24);
-    const baseScale = clamp(Number(opts.scale ?? 1.15), 0.35, 3.0);
+    const baseScale = clamp(Number(opts.scale ?? 0.72), 0.30, 1.45);
     const speed = clamp(Number(opts.speed ?? 0.85), 0.12, 3.0);
     const seed = Number(opts.seed ?? 707);
     const sil = resolveSilhouetteStyle(opts, [34, 24, 16], 'rgba(248, 216, 156, 0.78)');
     const baseRgb = sil.baseRgb;
     const rimColor = sil.rimColor;
-    const opacity = clamp01(Number(opts.opacity ?? sil.defaultOpacity));
+    const opacity = clamp01(Number(opts.opacity ?? Math.min(0.76, sil.defaultOpacity)));
     const time = Number(t) || 0;
 
     const rng = createRng(seed);
@@ -3495,6 +3495,14 @@
     profesor: 'guide',
   };
 
+  const FORBID_SKY_BIRDS_CONTEXT_RE =
+    /(?:(?:^|[^a-zçğıöşü])(?:close[\s-]?up|closeup|yak[ıi]n\s?plan|relief|kabartma|oyma|carving|ta[sş](?:lar|ta|ı|tan)?|stone|pillar|dikilita[sş]|s[üu]tun|statue|heyk(?:el|eli|eller)?|b[üu]st|bust|mosque|cathedral|church|synagogue|cami(?:i|si|de)?|kilise(?:si|de)?|sinagog|havra|mabet|tap[ıi]nak\s+i[cç]i|temple\s+interior|interior|i[cç]\s?mek[aâ]n|ev\s+i[cç]i|indoor|room|oda(?:s[ıi]|da)?|hall|nave|altar|dome|kubbe|kapan[ıi][sş]|te[sş]ekk[üu]r|veda|outro|farewell|abone\s+ol|izledi[gğ]iniz|kafatas[ıi]|skull|portre|portrait|y[üu]z[üu]?|face|artifact|bulgu|tablet|yaz[ıi]t|seramik|m[üu]ze|museum)(?=$|[^a-zçğıöşü]))/i;
+
+  function isSkyBirdsForbiddenForContext(contextText) {
+    const clean = String(contextText || '').trim().toLocaleLowerCase('tr-TR');
+    return Boolean(clean && FORBID_SKY_BIRDS_CONTEXT_RE.test(clean));
+  }
+
   function renderActorList(ctx, t, actors, width, height, duration, renderOpts) {
     if (!ctx || !Array.isArray(actors) || actors.length === 0) return;
     const w = Number(width) || (ctx.canvas && ctx.canvas.width) || 1920;
@@ -3506,6 +3514,11 @@
         : renderOpts && typeof renderOpts === 'object' && renderOpts.theme
           ? renderOpts.theme
           : '';
+    const sceneContext =
+      renderOpts && typeof renderOpts === 'object' && typeof renderOpts.sceneContext === 'string'
+        ? renderOpts.sceneContext
+        : '';
+    const forbidSkyBirds = isSkyBirdsForbiddenForContext(sceneContext);
 
     for (let i = 0; i < actors.length; i++) {
       const raw = actors[i];
@@ -3513,6 +3526,12 @@
       const rawType = String(raw.type || '').trim().toLowerCase();
       const canonical = ACTOR_ALIASES[rawType];
       if (!canonical) continue;
+      if (
+        (canonical === 'vultures' || canonical === 'bird_flock') &&
+        (forbidSkyBirds || isSkyBirdsForbiddenForContext(raw.sceneContext))
+      ) {
+        continue;
+      }
 
       const opts = Object.assign(
         { width: w, height: h, duration: dur, seed: 100 + i * 73 },
@@ -3610,6 +3629,7 @@
     guide,
     guideLayout,
     computeGuideState,
+    isSkyBirdsForbiddenForContext,
     renderActorList,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

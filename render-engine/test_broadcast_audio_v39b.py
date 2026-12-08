@@ -130,11 +130,11 @@ class TestBroadcastAudioV39B(unittest.TestCase):
         )
         self.assertEqual(ok_warnings, [])
 
-        # Backward-compatible breathing floor offset mapping
-        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-24.0), -13.5, places=2)
-        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-20.0), -9.5, places=2)
-        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-28.0), -17.5, places=2)
-        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-24.0, user_offset_db=2.5), -11.0, places=2)
+        # Backward-compatible breathing floor offset mapping (v4.0-A default: -16.0 dB)
+        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-24.0), -16.0, places=2)
+        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-20.0), -12.0, places=2)
+        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-28.0), -20.0, places=2)
+        self.assertAlmostEqual(render_v2.compute_bgm_breathing_floor_db(-24.0, user_offset_db=2.5), -13.5, places=2)
 
     def test_bgm_auto_normalization_loud_vs_quiet_tracks(self) -> None:
         """Two synthetic BGM tracks (-8 LUFS loud & -26 LUFS quiet) normalize to identical -15.5 LUFS."""
@@ -371,7 +371,7 @@ class TestBroadcastAudioV39B(unittest.TestCase):
             final_tp = float(mp4_loud["input_tp"])
             self.assertGreaterEqual(final_lufs, -15.2, f"Final LUFS too quiet: {final_lufs:.2f}")
             self.assertLessEqual(final_lufs, -12.8, f"Final LUFS too loud: {final_lufs:.2f}")
-            self.assertLessEqual(final_tp, -0.8, f"Final True Peak too hot: {final_tp:.2f} dBTP")
+            self.assertLessEqual(final_tp, -1.0, f"Final True Peak too hot: {final_tp:.2f} dBTP")
 
             report = render_v2.format_broadcast_master_report(
                 voice_orig_lufs=result["mix_meta"]["voice_orig_lufs"],
@@ -444,7 +444,7 @@ class TestBroadcastAudioV39B(unittest.TestCase):
             )
             self.assertEqual(res["mode"], "linear_2pass")
             self.assertAlmostEqual(final_i, -14.0, delta=0.5)
-            self.assertLessEqual(final_tp, -0.9)
+            self.assertLessEqual(final_tp, -1.0)
             self.assertLessEqual(abs(out_dur - 8.0), 0.05)
 
 

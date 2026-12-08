@@ -10,10 +10,15 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { studioLogger, type StudioLogLevel } from './server/logger.ts';
 import {
+  extractEnglishEraTag,
+  filterSceneActorsForContext,
   isBrokenSentenceFragment,
   isGenericSceneTitle,
+  isSkyBirdsForbiddenForContext,
   isWeakFillerHighlight,
+  normalizeTurkishSpelledNumbersToDigits,
   pickBestSemanticHighlight,
+  sanitizeCleanEraBadge,
   sanitizeCustomMotionHtml,
   sanitizeHighlighterHighlights,
   sanitizeHighlighterPhrase,
@@ -79,12 +84,16 @@ export {
   buildAnnotatedPhotoGroundingPrompt,
   clampCalloutCoords,
   classifyAndOrganizeIntake,
+  extractEnglishEraTag,
+  filterSceneActorsForContext,
   groundAnnotatedPhotoCallouts,
   inferGuideEnabledFromNarration,
   isBrokenSentenceFragment,
   isGenericSceneTitle,
   isMeaninglessFilename,
+  isSkyBirdsForbiddenForContext,
   mergeWithStudioDefaults,
+  normalizeTurkishSpelledNumbersToDigits,
   parseAndSanitizeGroundedCallouts,
   readStudioDefaults,
   resolvePersonalMediaLibraryInfo,
@@ -92,6 +101,7 @@ export {
   sanitizeAsciiSlug,
   sanitizeCalloutDetail,
   sanitizeCalloutLabel,
+  sanitizeCleanEraBadge,
   sanitizeCustomMotionHtml,
   scanPendingIntake,
   type ClassifyAndOrganizeIntakeResult,
@@ -1217,6 +1227,225 @@ export function createArchiveClusterTracker(
   };
 }
 
+// ---------------------------------------------------------------------------
+// v4.0-A: Global Media Uniqueness Lock (0 Duplicates / Documentary) & Curator Hard-Reject Rules
+// ---------------------------------------------------------------------------
+
+const GENERIC_SCENE_OUTPUT_BASENAME_RE =
+  /^\d{1,3}_(?:stock|local|pexels|pixabay|wikimedia|motion|living|ai|scene|clip)(?:_[a-z0-9]+)?\.[a-z0-9]{2,5}$/i;
+
+export function extractMediaUniquenessKeys(input: {
+  id?: string;
+  source?: string;
+  downloadUrl?: string;
+  filePath?: string;
+  filename?: string;
+  relativePath?: string;
+  cleanName?: string;
+}): string[] {
+  const keys = new Set<string>();
+  const rawId = String(input.id || '').trim();
+  const rawSource = String(input.source || '').trim().toLowerCase();
+  const rawUrl = String(input.downloadUrl || '').trim();
+  const rawPath = String(input.filePath || input.relativePath || '').trim();
+  const rawFilename = String(input.filename || '').trim();
+  const rawCleanName = String(input.cleanName || '').trim();
+
+  if (rawId) {
+    if (rawSource) keys.add(`id:${rawSource}:${rawId.toLowerCase()}`);
+    keys.add(`rawid:${rawId.toLowerCase()}`);
+  }
+
+  // Extract canonical Pexels / Pixabay numeric IDs across different CDN URLs or ID formats
+  const inspectForStockId = [rawId, rawUrl, rawPath, rawFilename].filter(Boolean);
+  for (const s of inspectForStockId) {
+    const pexMatch =
+      s.match(/pexels(?:[_-]?[vi])?[_:-](\d{4,12})/i) ||
+      s.match(/pexels\.com\/(?:video|photo)\/[^/?#]*?-(\d{4,12})/i) ||
+      s.match(/videos\.pexels\.com\/video-files\/(\d{4,12})\//i) ||
+      s.match(/images\.pexels\.com\/photos\/(\d{4,12})\//i);
+    if (pexMatch) {
+      keys.add(`pexels_id:${pexMatch[1]}`);
+    }
+    const pixMatch =
+      s.match(/pixabay(?:[_-]?[vi])?[_:-](\d{4,12})/i) ||
+      s.match(/pixabay\.com\/(?:videos|photos|illustrations)\/[^/?#]*?-(\d{4,12})/i);
+    if (pixMatch) {
+      keys.add(`pixabay_id:${pixMatch[1]}`);
+    }
+  }
+
+  if (rawUrl) {
+    const lowerUrl = rawUrl.toLowerCase();
+    keys.add(`url:${lowerUrl}`);
+    const noQuery = lowerUrl.split('?')[0];
+    if (noQuery && noQuery !== lowerUrl) {
+      keys.add(`url:${noQuery}`);
+    }
+    if (lowerUrl.startsWith('local://')) {
+      const localId = lowerUrl.slice('local://'.length).trim();
+      if (localId) {
+        keys.add(`id:local:${localId}`);
+        keys.add(`rawid:${localId}`);
+      }
+    }
+  }
+
+  if (rawPath) {
+    const normPath = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    if (normPath) keys.add(`path:${normPath}`);
+    const base = path.posix.basename(normPath);
+    if (base && !GENERIC_SCENE_OUTPUT_BASENAME_RE.test(base)) {
+      keys.add(`file:${base}`);
+    }
+  }
+
+  if (rawFilename) {
+    const normFn = path.posix.basename(rawFilename.replace(/\\/g, '/')).toLowerCase();
+    if (normFn && !GENERIC_SCENE_OUTPUT_BASENAME_RE.test(normFn)) {
+      keys.add(`file:${normFn}`);
+    }
+  }
+
+  if (rawCleanName && rawCleanName.length >= 6 && !/^\d{1,3}_/.test(rawCleanName)) {
+    keys.add(`clean:${rawCleanName.toLowerCase()}`);
+  }
+
+  return Array.from(keys);
+}
+
+export function isMediaAlreadyUsed(
+  usedMediaKeys: Set<string>,
+  input: Parameters<typeof extractMediaUniquenessKeys>[0]
+): boolean {
+  if (!usedMediaKeys || usedMediaKeys.size === 0) return false;
+  const keys = extractMediaUniquenessKeys(input);
+  return keys.some((k) => usedMediaKeys.has(k));
+}
+
+export function markMediaAsUsed(
+  usedMediaKeys: Set<string>,
+  input: Parameters<typeof extractMediaUniquenessKeys>[0]
+): string[] {
+  const keys = extractMediaUniquenessKeys(input);
+  for (const k of keys) {
+    usedMediaKeys.add(k);
+  }
+  return keys;
+}
+
+export function seedUsedMediaKeysFromScenes(
+  usedMediaKeys: Set<string>,
+  scenes: Array<Record<string, unknown>>
+): void {
+  if (!Array.isArray(scenes)) return;
+  for (const sc of scenes) {
+    if (!sc || typeof sc !== 'object') continue;
+    const filename = typeof sc.filename === 'string' ? sc.filename.trim() : '';
+    if (filename) markMediaAsUsed(usedMediaKeys, { relativePath: filename });
+
+    const clips = Array.isArray(sc.videoClips) ? sc.videoClips : [];
+    for (const cl of clips) {
+      if (cl && typeof cl === 'object') {
+        const clObj = cl as Record<string, unknown>;
+        if (typeof clObj.path === 'string' && clObj.path.trim()) {
+          markMediaAsUsed(usedMediaKeys, { relativePath: clObj.path.trim() });
+        }
+        if (typeof clObj.sourceId === 'string' && clObj.sourceId.trim()) {
+          markMediaAsUsed(usedMediaKeys, {
+            id: clObj.sourceId.trim(),
+            source: typeof clObj.source === 'string' ? clObj.source : undefined,
+          });
+        }
+      }
+    }
+
+    const candsUsed = Array.isArray(sc.candidatesUsed) ? sc.candidatesUsed : [];
+    for (const cu of candsUsed) {
+      if (cu && typeof cu === 'object') {
+        const cuObj = cu as Record<string, unknown>;
+        markMediaAsUsed(usedMediaKeys, {
+          id: typeof cuObj.id === 'string' ? cuObj.id : undefined,
+          source: typeof cuObj.source === 'string' ? cuObj.source : undefined,
+        });
+      }
+    }
+
+    const ms = sc.motionSpec && typeof sc.motionSpec === 'object' ? (sc.motionSpec as Record<string, unknown>) : null;
+    const msData = ms && ms.data && typeof ms.data === 'object' ? (ms.data as Record<string, unknown>) : null;
+    if (msData) {
+      for (const k of ['imagePath', 'backgroundImage', 'leftImagePath', 'rightImagePath']) {
+        const v = msData[k];
+        if (typeof v === 'string' && v.trim()) {
+          markMediaAsUsed(usedMediaKeys, { relativePath: v.trim() });
+        }
+      }
+    }
+  }
+}
+
+const CURATOR_ENGLISH_ARCHIVE_TEXT_RE =
+  /\b(?:archival\s+record|fig\.?\s*\d+|museum\s+plaque|labeled\s+diagram|infographic|newspaper\s+headline|book\s+page\s+with\s+text|poster\s+text|watermark(?:ed)?|text\s+overlay|english\s+diagram)\b/i;
+
+const CURATOR_MODERN_ANACHRONISM_RE =
+  /\b(?:jeans|kot\s+pantolon|business\s+suit|tak[ıi]m\s+elbise|tuxedo|modern\s+(?:city|street|clothes|clothing|outfit|fashion|car|building|urban|people|tourist)|skyscraper|g[öo]kdelen|laundry|[cç]ama[sş][ıi]r\s+as[ıi]l[ıi]|vespa|scooter|smartphone|laptop|headphones|sneakers|asphalt\s+road|traffic\s+light|neon\s+sign)\b/i;
+
+const CURATOR_HISTORICAL_SCENE_RE =
+  /(?:m\.?\s*[öo]\.?|\bbce\b|\bbc\b|y[ıi]l\s*[öo]nce|neolitik|neolithic|g[öo]beklitepe|antik|ancient|mezopotamya|mesopotamia|osmanl[ıi]|ottoman|orta[cç]a[gğ]|medieval|bizans|byzantine|roma|roman|yunan|greek|s[üu]mer|babil|m[ıi]s[ıi]r|hitit|asur|\b[1-9]\.\s*(?:y[üu]zy[ıi]l|yy)|1[0-8]\.\s*(?:y[üu]zy[ıi]l|yy)|prehistoric|paleolitik|kalkolitik|tun[cç]\s+[cç]a[gğ][ıi])/i;
+
+const CURATOR_NEOLITHIC_SCENE_RE =
+  /(?:neolitik|neolithic|g[öo]beklitepe|karahantepe|ta[sş]\s+tepe|m\.?\s*[öo]\.?\s*(?:[6-9]\d{3}|1[0-2]\d{3})|avc[ıi][\s-]toplay[ıi]c[ıi]|hunter[\s-]gatherer|paleolitik|buzul\s+[cç]a[gğ][ıi])/i;
+
+const CURATOR_WRONG_CIV_FOR_NEOLITHIC_RE =
+  /\b(?:minotaur|bull[\s-]?headed|toga|togal[ıi]|roman\s+(?:ritual|senate|amphitheater|colosseum|legion|emperor|statue)|greek\s+(?:toga|temple|parthenon|statue|ritual)|pharaoh|firavun|egyptian\s+(?:god|pyramid|sphinx|pharaoh|statue)|babylonian\s+(?:bull|gate|statue)|ishtar\s+gate|gladiator|knight|crusader|viking)\b/i;
+
+/**
+ * v4.0-A Deterministic Curator Hard-Reject Guard (0 score / HARD REJECT):
+ * - English archival text/labels/diagrams (`ARCHIVAL RECORD`, `Fig. 1`, `museum plaque`, etc.)
+ * - Modern city/street/laundry/jeans/business suit/modern clothes in historical scenes
+ * - Era/civilization mismatch (e.g., Egyptian/Babylonian bull-headed Minotaur or Ancient Roman/Greek toga ritual in Neolithic/Göbeklitepe)
+ */
+export function isCandidateHardRejectedByCuratorRules(params: {
+  candidateText: string;
+  sceneEra?: string;
+  sceneTitle?: string;
+  sceneExcerpt?: string;
+}): { rejected: boolean; reason: string } {
+  const candText = String(params.candidateText || '').trim();
+  if (!candText) return { rejected: false, reason: '' };
+
+  if (CURATOR_ENGLISH_ARCHIVE_TEXT_RE.test(candText)) {
+    return {
+      rejected: true,
+      reason: 'İngilizce metinli/etiketli arşiv belgesi veya müze plaketi (0 puan / KESİN RED).',
+    };
+  }
+
+  const sceneCtx = `${params.sceneEra || ''} ${params.sceneTitle || ''} ${params.sceneExcerpt || ''}`.trim();
+  const isHistorical = CURATOR_HISTORICAL_SCENE_RE.test(sceneCtx);
+  const sceneExplicitlyModern = /(?:g[üu]n[üu]m[üu]z|modern\s+d[üu]nya|21\.\s*y[üu]zy[ıi]l|bug[üu]nk[üu]\s+[sş]ehir)/i.test(
+    `${params.sceneEra || ''} ${params.sceneTitle || ''}`
+  );
+
+  if (isHistorical && !sceneExplicitlyModern && CURATOR_MODERN_ANACHRONISM_RE.test(candText)) {
+    return {
+      rejected: true,
+      reason: 'Tarihî sahnede modern şehir/sokak/çamaşır/kot/takım elbise anakronizmi (0 puan / KESİN RED).',
+    };
+  }
+
+  const isNeolithic = CURATOR_NEOLITHIC_SCENE_RE.test(sceneCtx);
+  const sceneMentionsOtherCiv = /(?:m[ıi]s[ıi]r|egypt|babil|babylon|roma|roman|yunan|greek|minotaur|firavun)/i.test(sceneCtx);
+  if (isNeolithic && !sceneMentionsOtherCiv && CURATOR_WRONG_CIV_FOR_NEOLITHIC_RE.test(candText)) {
+    return {
+      rejected: true,
+      reason: 'Neolitik/Göbeklitepe sahnesiyle uyumsuz dönem/uygarlık (Minotaur/Roma-Yunan toga/Mısır-Babil — 0 puan / KESİN RED).',
+    };
+  }
+
+  return { rejected: false, reason: '' };
+}
+
 /**
  * Collects the closest 12–15 KEEP local archive candidates for a single scene so the AI Archive Curator
  * can judge semantic, thematic, and historical era compatibility.
@@ -1230,6 +1459,7 @@ export function collectLocalArchiveShortlistForCurator(params: {
   matchedExcerpt?: string;
   imagePrompt?: string;
   excludeIds?: Set<string>;
+  usedMediaKeys?: Set<string>;
   clusterTracker?: ArchiveVisualClusterTracker;
   limit?: number;
 }): LocalLibraryRecord[] {
@@ -1242,6 +1472,7 @@ export function collectLocalArchiveShortlistForCurator(params: {
     matchedExcerpt = '',
     imagePrompt = '',
     excludeIds,
+    usedMediaKeys,
     clusterTracker,
     limit = 14,
   } = params;
@@ -1251,7 +1482,39 @@ export function collectLocalArchiveShortlistForCurator(params: {
     if (isQuarantinedArchivePath(item.filePath)) return false;
     if (item.mediaKind !== mediaKind) return false;
     if (excludeIds && excludeIds.has(item.id)) return false;
+    if (
+      usedMediaKeys &&
+      isMediaAlreadyUsed(usedMediaKeys, {
+        id: item.id,
+        source: 'local',
+        filePath: item.filePath,
+        filename: item.filename,
+        cleanName: item.cleanName,
+      })
+    ) {
+      return false;
+    }
     if (clusterTracker && clusterTracker.isBlocked(item)) return false;
+    const candMetaText = [
+      item.titleTr,
+      item.cleanName,
+      item.filename,
+      item.descriptionTr,
+      ...(item.tagsTr || []),
+      ...(item.tagsEn || []),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (
+      isCandidateHardRejectedByCuratorRules({
+        candidateText: candMetaText,
+        sceneEra: era,
+        sceneTitle: title,
+        sceneExcerpt: matchedExcerpt,
+      }).rejected
+    ) {
+      return false;
+    }
     const isLandscape =
       item.orientation === 'landscape' ||
       (item.width > 0 && item.height > 0 && item.width >= item.height);
@@ -5349,9 +5612,12 @@ export function buildStrictCuratorRejectionRulesPrompt(
 ): string {
   return `ZORUNLU RED KURALLARI (0 PUAN — TEK BİR İHLALDE KESİNLİKLE "NONE" DÖNDÜR):
 1. MECAZ / METAFOR TUZAĞI YASAĞI (0 PUAN): Bu belgesel %100 tarihî ve bilimseldir. Anlatımdaki edebî mecazlar ("taş devler", "tanrıların evi", "devasa eller", "ateşin dansı", "ölümün gölgesi" vb.) ASLA kelimesi kelimesine yorumlanamaz. Fantastik CGI devler, taş golemler, canavarlar, büyücüler, bilim-kurgu/oyun (RPG) karakterleri veya yapay çizgi/fantastik sahneler KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR! (Örn. Göbeklitepe bağlamında "taş devler" yalnızca gerçek arkeolojik T-şekilli taş dikilitaşlar/megalitlerdir.)
-2. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — MODERN / AVRUPA / ANACHRONISM 0-PUAN YASAĞI (KESİN): Sahnede anlatılan kişilerin mesleği ve belgeselin ana tarihsel dönemi/uygarlığı, görseldeki insanların giysisi, mimari ve nesnelerle %100 uyumlu olmalıdır. Modern atölyede kitap ciltçisi/marangoz, modern kıyafetli/gözlüklü yaşlı usta, Vespa/motosiklet/çamaşır asılı modern İtalyan/Avrupa sokağı, modern asfalt/araba/tabela, Yunan/Roma amfitiyatrosu veya alakasız uygarlık (Hitit/Asur/Babil/Mısır/Bizans/Ortaçağ şövalyesi/rahip/papaz yakalı din adamı/müze vitrini) görselleri tarihî Neolitik/Mezopotamya sahnesinde — sahne açıkça o dönemi karşılaştırmıyorsa — fotoğrafta taş, kafatası veya kitap bulunsa bile KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
-3. ANLAŞILIR & AYDINLIK MİMARİ / KONU KURALI (< 6/10 RED): "İbadethane, tapınak, şehir, yapı" gibi açılış veya tanıtım sahnelerinde aşırı karanlık, siluetten ibaret ne olduğu belirsiz harabeler yerine konusu ilk bakışta tanınabilir (örn. ibadethane -> net cami, kilise, sinagog veya tarihi tapınak mimarisi/iç mekânı) görseller seçilir; belirsiz karanlık siluetler KESİNLİKLE < 6/10 puan alır ve reddedilir.
-4. SIKI EŞİK (>= ${minScore}/10): Yalnızca bağlam, dönem, meslek ve görsel kalite açısından gerçekten >= ${minScore}/10 olan adayları kabul et. Emin değilsen veya tek bir kusur/şüphe varsa KESİNLİKLE "selectedId": "NONE" döndür ki sistem zorlama stok/arşiv klibi yerine temiz YZ görseli (ai_image / living_photo) üretsin.`;
+2. İNGİLİZCE METİN / ARŞİV BELGESİ / MÜZE ETİKETİ YASAĞI (0 PUAN / KESİN RED): Görselin üzerinde İngilizce metin, başlık, diyagram, eski arşiv damgası veya müze etiketi ("ARCHIVAL RECORD", "Fig. 1", "museum plaque", İngilizce gazete/kitap sayfası/harita yazısı/afiş/filigran) varsa KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
+3. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — UYGARLIK / MODERN / AVRUPA / ANACHRONISM 0-PUAN YASAĞI (KESİN): Sahnede anlatılan kişilerin mesleği ve belgeselin ana tarihsel dönemi/uygarlığı, görseldeki insanların giysisi, mimari ve nesnelerle %100 uyumlu olmalıdır.
+   - Dönem/uygarlık uyumsuzluğu: Neolitik/Mezopotamya/Göbeklitepe sahnesine Mısır/Babil boğa-başlı Minotaur heykeli, Antik Roma/Yunan togalı ritüel, Yunan/Roma amfitiyatrosu veya alakasız uygarlık (Hitit/Asur/Babil/Mısır/Bizans/Ortaçağ şövalyesi/rahip/papaz yakalı din adamı/müze vitrini) görselleri — sahne açıkça o dönemi karşılaştırmıyorsa — KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
+   - Modern şehir/sokak/kıyafet yasağı: Modern atölyede kitap ciltçisi/marangoz, modern kıyafetli/gözlüklü yaşlı usta, kot pantolon, takım elbise, modern şehir/sokak, Vespa/motosiklet/çamaşır asılı modern İtalyan/Avrupa sokağı, modern asfalt/araba/tabela veya modern kıyafetli turist/insanlar içeren görseller tarihî sahnelerde fotoğrafta taş, kafatası veya kitap bulunsa bile KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
+4. ANLAŞILIR & AYDINLIK MİMARİ / KONU KURALI (< 6/10 RED): "İbadethane, tapınak, şehir, yapı" gibi açılış veya tanıtım sahnelerinde aşırı karanlık, siluetten ibaret ne olduğu belirsiz harabeler yerine konusu ilk bakışta tanınabilir (örn. ibadethane -> net cami, kilise, sinagog veya tarihi tapınak mimarisi/iç mekânı) görseller seçilir; belirsiz karanlık siluetler KESİNLİKLE < 6/10 puan alır ve reddedilir.
+5. SIKI EŞİK (>= ${minScore}/10): Yalnızca bağlam, dönem, meslek ve görsel kalite açısından gerçekten >= ${minScore}/10 olan adayları kabul et. Emin değilsen veya tek bir kusur/şüphe varsa KESİNLİKLE "selectedId": "NONE" döndür ki sistem zorlama stok/arşiv klibi yerine temiz YZ görseli (ai_image / living_photo) üretsin.`;
 }
 
 export function buildArchiveCuratorSystemInstruction(
@@ -5547,6 +5813,7 @@ export async function curateLocalArchiveInBatches(params: {
   scenes: ArchiveCuratorSceneInput[];
   archiveItems: LocalLibraryRecord[];
   usedArchiveIds: Set<string>;
+  usedMediaKeys?: Set<string>;
   clusterTracker?: ArchiveVisualClusterTracker;
   llmInvoker: CuratorLlmInvoker;
   projectContext?: string;
@@ -5573,6 +5840,7 @@ export async function curateLocalArchiveInBatches(params: {
     scenes,
     archiveItems,
     usedArchiveIds,
+    usedMediaKeys: providedMediaKeys,
     clusterTracker: providedClusterTracker,
     llmInvoker,
     projectContext = '',
@@ -5585,11 +5853,21 @@ export async function curateLocalArchiveInBatches(params: {
     onBatchProgress,
   } = params;
 
+  const usedMediaKeys = providedMediaKeys || new Set<string>();
   const archiveById = new Map(archiveItems.map((it) => [it.id, it]));
   const clusterTracker = providedClusterTracker || createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
   for (const existingId of usedArchiveIds) {
     const existingRec = archiveById.get(existingId);
-    if (existingRec) clusterTracker.markUsed(existingRec);
+    if (existingRec) {
+      clusterTracker.markUsed(existingRec);
+      markMediaAsUsed(usedMediaKeys, {
+        id: existingRec.id,
+        source: 'local',
+        filePath: existingRec.filePath,
+        filename: existingRec.filename,
+        cleanName: existingRec.cleanName,
+      });
+    }
   }
 
   const decisions = new Map<string, ArchiveCuratorDecision>();
@@ -5716,7 +5994,20 @@ ${candLines}`;
           return false;
         }
         const rec = archiveById.get(id);
-        if (rec && clusterTracker.isBlocked(rec)) return false;
+        if (rec) {
+          if (clusterTracker.isBlocked(rec)) return false;
+          if (
+            isMediaAlreadyUsed(usedMediaKeys, {
+              id: rec.id,
+              source: 'local',
+              filePath: rec.filePath,
+              filename: rec.filename,
+              cleanName: rec.cleanName,
+            })
+          ) {
+            return false;
+          }
+        }
         return true;
       };
 
@@ -5761,7 +6052,16 @@ ${candLines}`;
       if (chosenId && score >= minScore && isCandidateAvailable(chosenId)) {
         usedArchiveIds.add(chosenId);
         const chosenRec = archiveById.get(chosenId);
-        if (chosenRec) clusterTracker.markUsed(chosenRec);
+        if (chosenRec) {
+          clusterTracker.markUsed(chosenRec);
+          markMediaAsUsed(usedMediaKeys, {
+            id: chosenRec.id,
+            source: 'local',
+            filePath: chosenRec.filePath,
+            filename: chosenRec.filename,
+            cleanName: chosenRec.cleanName,
+          });
+        }
         const orderedApproved = [chosenId, ...uniqueApprovedIds.filter((id) => id !== chosenId)];
         decisions.set(scene.sceneId, {
           sceneId: scene.sceneId,
@@ -5896,6 +6196,7 @@ ${candLines}`;
         matchedExcerpt: sc.matchedExcerpt,
         imagePrompt: sc.imagePrompt,
         excludeIds: usedArchiveIds,
+        usedMediaKeys,
         clusterTracker,
         limit: effectiveShortlist,
       });
@@ -6396,6 +6697,8 @@ export interface AutoConvertedAiSceneResult {
           era?: string;
           title: string;
           subtitle: string;
+          showTitleCard?: boolean;
+          badgePosition?: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right' | 'hidden';
           visualPrompt: string;
           needsAiBackdrop: true;
         };
@@ -6406,6 +6709,7 @@ export interface AutoConvertedAiSceneResult {
           era: string;
           title: string;
           subtitle: string;
+          showTitleCard?: boolean;
           badgePosition: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right' | 'hidden';
           lightingTone: 'golden' | 'warm' | 'cool' | 'neutral';
           visualPrompt: string;
@@ -6479,6 +6783,7 @@ export function buildLivingPhotoBudgetFallbackResult(params: {
     hasArchiveImg ? ' (KEEP arşiv fotoğrafı bağlandı)' : ' (AI Studio arka plan kuyruğuna eklendi)'
   }.`;
 
+  const cleanEraBadge = sanitizeCleanEraBadge(cleanEra, 48);
   return {
     sceneId,
     orderNumber,
@@ -6490,10 +6795,11 @@ export function buildLivingPhotoBudgetFallbackResult(params: {
     convertedMotionSpec: {
       template: 'living_photo',
       data: {
-        era: livingTitle ? cleanEra : '',
-        title: livingTitle,
+        era: cleanEraBadge,
+        title: '',
         subtitle: '',
-        badgePosition: livingTitle ? 'top_left' : 'hidden',
+        showTitleCard: false,
+        badgePosition: cleanEraBadge ? 'top_right' : 'hidden',
         lightingTone: 'golden',
         visualPrompt: convertedImagePrompt,
         ...(hasArchiveImg
@@ -6558,6 +6864,7 @@ export function buildAutoConvertedAiSceneResult(params: {
     }, dramatic natural lighting, 16:9 widescreen, photorealistic, no text, no modern objects`;
 
   if (durationSec > STATIC_IMAGE_AI_CONVERSION_LIMIT_SEC) {
+    const cleanEraBadge = sanitizeCleanEraBadge(cleanEra, 48);
     return {
       sceneId,
       orderNumber,
@@ -6569,9 +6876,11 @@ export function buildAutoConvertedAiSceneResult(params: {
       convertedMotionSpec: {
         template: 'parallax_stage',
         data: {
-          era: cleanEra,
-          title: cleanTitle,
+          era: cleanEraBadge,
+          title: '',
           subtitle: '',
+          showTitleCard: false,
+          badgePosition: cleanEraBadge ? 'top_right' : 'hidden',
           visualPrompt: convertedImagePrompt,
           needsAiBackdrop: true,
         },
@@ -6613,6 +6922,7 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
   stockQueries: string[];
   imagePrompt?: string;
   remoteCandidates: StockMediaCandidate[];
+  usedMediaKeys?: Set<string>;
   llmInvoker: CuratorLlmInvoker;
   thumbnailFetcher?: RemoteThumbnailFetcher;
   downloader: (candidate: StockMediaCandidate, suffix?: string) => Promise<{
@@ -6654,12 +6964,38 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     stockQueries,
     imagePrompt,
     remoteCandidates,
+    usedMediaKeys,
     llmInvoker,
     thumbnailFetcher,
     downloader,
   } = params;
 
-  if (remoteCandidates.length === 0) {
+  // v4.0-A: Strictly filter out already-used media (global uniqueness lock) AND hard-rejected rule violators BEFORE Vision!
+  const eligibleCandidates = remoteCandidates.filter((cand) => {
+    if (
+      usedMediaKeys &&
+      isMediaAlreadyUsed(usedMediaKeys, {
+        id: cand.id,
+        source: cand.source,
+        downloadUrl: cand.downloadUrl,
+      })
+    ) {
+      return false;
+    }
+    if (
+      isCandidateHardRejectedByCuratorRules({
+        candidateText: `${cand.title || ''} ${cand.author || ''}`,
+        sceneEra: era,
+        sceneTitle: title,
+        sceneExcerpt: matchedExcerpt,
+      }).rejected
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  if (eligibleCandidates.length === 0) {
     return {
       outcome: 'converted_to_ai',
       converted: buildAutoConvertedAiSceneResult({
@@ -6671,10 +7007,10 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
         matchedExcerpt,
         stockQueries,
         imagePrompt,
-        reason: 'Pexels / Pixabay / Wikimedia üzerinde aday bulunamadığı için YZ kuyruğuna çevrildi.',
+        reason: 'Pexels / Pixabay / Wikimedia üzerinde benzersiz uygun aday bulunamadığı için YZ kuyruğuna çevrildi.',
       }),
       score: 0,
-      reason: 'Pexels / Pixabay / Wikimedia üzerinde aday bulunamadı.',
+      reason: 'Pexels / Pixabay / Wikimedia üzerinde benzersiz uygun aday bulunamadı.',
       modelUsed: '',
     };
   }
@@ -6688,7 +7024,7 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     projectContext,
     mediaKind,
     sceneDurationSec: durationSec,
-    candidates: remoteCandidates,
+    candidates: eligibleCandidates,
     llmInvoker,
     thumbnailFetcher,
   });
@@ -6700,7 +7036,18 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     };
   }
 
-  if (!visionRes.approved || !visionRes.selectedCandidate) {
+  // Filter Vision-approved candidates once more against global usedMediaKeys lock
+  const freshApproved = visionRes.approvedCandidates.filter(
+    (entry) =>
+      !usedMediaKeys ||
+      !isMediaAlreadyUsed(usedMediaKeys, {
+        id: entry.candidate.id,
+        source: entry.candidate.source,
+        downloadUrl: entry.candidate.downloadUrl,
+      })
+  );
+
+  if (!visionRes.approved || freshApproved.length === 0) {
     return {
       outcome: 'converted_to_ai',
       converted: buildAutoConvertedAiSceneResult({
@@ -6722,15 +7069,15 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
 
   // Single-Clip Full-Coverage Priority: among Vision-approved (>= 7/10) video candidates,
   // prioritize one whose duration >= durationSec * 0.78 to cover the entire scene cleanly in 1 clip!
-  let primaryCandidate = visionRes.selectedCandidate;
-  let extraApprovedCandidates: StockMediaCandidate[] = visionRes.approvedCandidates
+  let primaryCandidate = freshApproved[0].candidate;
+  let extraApprovedCandidates: StockMediaCandidate[] = freshApproved
     .map((a) => a.candidate)
     .filter((c) => c.id !== primaryCandidate.id);
 
-  if (mediaKind === 'video' && visionRes.approvedCandidates.length > 1) {
+  if (mediaKind === 'video' && freshApproved.length > 1) {
     const budgetPick = selectClipsForDurationBudget({
       sceneDurationSec: durationSec,
-      candidates: visionRes.approvedCandidates.map((a) => ({
+      candidates: freshApproved.map((a) => ({
         id: a.candidate.id,
         durationSec: a.candidate.durationSec,
         score: a.score,
@@ -6739,21 +7086,32 @@ export async function resolveRemoteStockWithVisionOrConvert(params: {
     });
     if (budgetPick.singleClipFullCoverage && budgetPick.selected[0]) {
       primaryCandidate = budgetPick.selected[0].cand;
-      extraApprovedCandidates = visionRes.approvedCandidates
+      extraApprovedCandidates = freshApproved
         .map((a) => a.candidate)
         .filter((c) => c.id !== primaryCandidate.id);
     }
+  }
+
+  if (usedMediaKeys) {
+    markMediaAsUsed(usedMediaKeys, {
+      id: primaryCandidate.id,
+      source: primaryCandidate.source,
+      downloadUrl: primaryCandidate.downloadUrl,
+    });
   }
 
   const primaryDownload = await downloader(
     primaryCandidate,
     mediaKind === 'video' ? 'a' : undefined
   );
+  if (usedMediaKeys && primaryDownload?.relativePath) {
+    markMediaAsUsed(usedMediaKeys, { relativePath: primaryDownload.relativePath });
+  }
   return {
     outcome: 'downloaded',
     primaryCandidate,
     primaryDownload,
-    runnerUpCandidate: extraApprovedCandidates[0] || visionRes.runnerUpCandidate,
+    runnerUpCandidate: extraApprovedCandidates[0] || null,
     extraApprovedCandidates,
     score: visionRes.score,
     reason: visionRes.reason,
@@ -8043,15 +8401,18 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
       };
     }
 
+    const cleanEraBadge = sanitizeCleanEraBadge(cleanEra, 48);
     if (pick === 'parallax_stage') {
       return {
         template: 'parallax_stage',
         data: {
           ...sharedImg,
           atmosphere: 'dust_rays',
-          era: cleanEra,
-          title: cleanTitle,
+          era: cleanEraBadge,
+          title: '',
           subtitle: '',
+          showTitleCard: false,
+          badgePosition: cleanEraBadge ? 'top_right' : 'hidden',
           layout: 'bottom',
         },
       };
@@ -8061,10 +8422,11 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
       template: 'living_photo',
       data: {
         ...sharedImg,
-        era: cleanEra,
-        title: cleanTitle,
+        era: cleanEraBadge,
+        title: '',
         subtitle: '',
-        badgePosition: cleanTitle ? 'top_left' : 'hidden',
+        showTitleCard: false,
+        badgePosition: cleanEraBadge ? 'top_right' : 'hidden',
         lightingTone: 'golden',
         actors: [],
       },
@@ -12639,11 +13001,14 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
      Sırf belgesel genel olarak Göbeklitepe veya antik çağ hakkında diye her sahneye rastgele **T-sütunu (\`monument_rise\`), antik mimari veya meşale (\`torch_fire\`)** EKLEME! Örneğin kafatası/arkeolojik bulgu, DNA, psikoloji, laboratuvar veya iç mekân sahnesinde T-sütunu ya da meşale çizmek KESİNLİKLE YASAK! Bir \`CinemaActors\` aktörü YALNIZCA o sahnenin SOMUT fiziksel konusuyla %100 örtüşüyorsa kullanılabilir; örtüşmüyorsa hiç aktör ekleme (yalnızca hafif atmosferik ışık veya konuya özgü şematik SVG kullan).
    - YASAK 4 — DÖNEM VE UYGARLIK TUTARLILIĞI (HİTİT / ASUR / ROMA / MODERN CİLTÇİ YASAĞI):
      Belgeselin ana dönemine (örn. M.Ö. 9600 Neolitik Göbeklitepe) aykırı **farklı uygarlık veya dönem** etiketleri, rozetleri ya da çizimleri (Hitit Dönemi, Asur, Babil, Roma, Bizans, modern kitap ciltçisi/atölye) — sahne anlatımı açıkça o dönemi karşılaştırmıyorsa — KESİNLİKLE YASAKTIR! Her etiket ve görsel motif yalnızca sahnenin kendi dönemine ve coğrafyasına %100 sadık olmalıdır.
-   - YASAK 5 — ALT %18 ALTYAZI KORUMA BÖLGESİ:
-     Ekranın en alt %18'lik (y > 885px) Kinetik Altyazı bandına ASLA metin kutusu, başlık veya etiket yerleştirme!
-7. %100 TÜRKÇE METİN & SİNEMATİK KALİTE:
-   - Ekrandaki TÜM başlık, etiket, açıklama ve grafik metinleri KESİNLİKLE temiz TÜRKÇE olmalıdır.
-   - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` gibi sahne numaralarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
+   - YASAK 5 — ALT %18 ALTYAZI KORUMA BÖLGESİ & GERÇEK İNSANLARIN ARASINA VEKTÖR PİYON YASAĞI:
+     * Ekranın en alt %18'lik (y > 885px) Kinetik Altyazı bandına ASLA metin kutusu, başlık veya etiket yerleştirme!
+     * Gerçek insanların bulunduğu fotoğraf sahnelerinde (\`{{SCENE_IMAGE}}\` üzerinde) insanların ayakları arasına küçük gri vektörel piyon, çöp-adam veya \`walking_caravan\` silüet figürleri ASLA çizme!
+     * Yakın plan kabartma/taş/heykel, mimari/ibadethane iç mekânı veya kapanış/teşekkür sahnelerinde gökyüzü kuşu / akbaba (\`vultures\`, \`bird_flock\`) ASLA çizme!
+7. %100 EKSİKSİZ TÜRKÇE KARAKTER, RAKAMLA SAYI & SİNEMATİK KALİTE:
+   - Ekrandaki TÜM görünür metin, başlık, etiket, açıklama ve diyagram yazıları **%100 eksiksiz Türkçe karakterli (\`ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü\`)** ve eksiksiz hecelenmiş yazılır (\`SESİN ALALIR\` gibi harf düşmesi veya \`Kirk Uc\`, \`Tesekkur\` gibi Türkçe karakter atlaması KESİNLİKLE YASAK!).
+   - Başlık, etiket ve infografiklerdeki tüm sayılar **rakamla (\`43\`, \`12\`, \`300.000\`, \`160\`)** yazılır; yazıyla sayı (\`Kırk Üç\`, \`On İki\`) kullanma!
+   - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` veya \`"Belgesel Kapanışı ve Teşekkür"\` gibi meta sahne başlıklarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
    - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
 8. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
 
@@ -13158,7 +13523,7 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
 4. "imagePrompt":
    - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).${allowAiVideoInPlan ? '\n   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.' : ''}
    - EKRANDA İNGİLİZCE YAZI / BELGE / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "archival record", "museum plaque", "labeled diagram", "document page", "newspaper", "book page with text", "poster", "infographic", "caption", "title", "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper headline", "words appearing on screen", "kinetic typography" gibi görsel içine yazı/İngilizce metin doğuran ifadeler ÜRETME! Her YZ görseli${allowAiVideoInPlan ? ' ve YZ Video' : ''} %100 yazısız, tam kare (full-frame) saf sinematik tarihsel/atmosferik fotoğraf/sahne olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
-   - TÜRKÇE METİN KURALI: Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm metin alanları (title, subtitle, headline, subtext, excerpt, sourceLabel, label, keywords) ve görsellerde geçebilecek her türlü görünür metin KESİNLİKLE TÜRKÇE olmalıdır.
+   - TÜRKÇE KARAKTER & RAKAMLA SAYI KURALI (KESİN): Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm görünür metin, başlık ve etiketler **%100 eksiksiz Türkçe karakterli (ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü)** yazılmalıdır (harf düşmesi veya ASCII kırpma KESİNLİKLE YASAK!). Başlık ve infografiklerdeki sayılar mutlaka **rakamla (43, 12, 300.000, 160, 5 Metrelik)** yazılır. "Belgesel Kapanışı ve Teşekkür" gibi meta başlıklar ASLA ekrana basılmaz; yakın plan kabartma/taş/heykel, cami/kilise/tapınak içi veya kapanış sahnelerinde "vultures"/"bird_flock" aktörü ASLA seçilmez; gerçek insanlı fotoğraf sahnelerinde küçük gri vektörel piyon/çöp-adam figürleri çizilmez!
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
 5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 9 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
    - "living_photo" ("Canlanan Fotoğraf"): GERÇEKÇİ 2K GÖRSEL + CANLI SİNEMATİK HAREKET (gökyüzünde süzülen iri akbabalar/kuşlar, bozkırda koşan ceylan/geyik sürüsü, rüzgârda dalgalanan & düşen altın buğday başakları, ufukta yürüyen kervan, dalgada yüzen gemi, uçak rotası, koşan hayvan sürüsü, yanan meşale/ateş közleri, yükselen antik yapı, güneş hüzmesi/sis/su parıltısı) GEREKEN SAHNELERDE BİRİNCİL SEÇİM! data = { era: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Kısa sahne başlığı (TR)", subtitle: "1 kısa cümle not (TR)", badgePosition: "bottom_left" | "bottom_right", lightingTone: "golden" | "warm" | "cool" | "neutral", waterShimmer: false, visualPrompt: "Arka plan 2K fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu", actors: [1–3 adet aktör: { type: "deer" | "wheat" | "vultures" | "bird_flock" | "walking_caravan" | "sailing_ship" | "aircraft_route" | "running_animals" | "torch_fire" | "monument_rise" | "atmosphere", ...parametreler (ör. { type: "deer", count: 5, y: 0.81 }, { type: "wheat", count: 34 }, { type: "vultures", count: 5, y: 0.24 }, { type: "bird_flock", count: 6, y: 0.22, soaring: true }, { type: "torch_fire", x: 0.85, y: 0.82, style: "torch" }, { type: "walking_caravan", count: 6, y: 0.84, direction: 1 }, { type: "sailing_ship", style: "ancient_galley", y: 0.74 }, { type: "running_animals", species: "gazelle", count: 5, y: 0.8 }, { type: "monument_rise", style: "pillars", y: 0.88 }, { type: "atmosphere", mode: "god_rays" | "clouds" | "mist" | "water_shimmer" | "starfall" }) }] } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" ve "imagePrompt" da doldur!
@@ -13344,86 +13709,14 @@ ${isHybridMode
         return PRE_9TH_CENTURY_RE.test(combined);
       };
 
-      const toOrdinal = (n: number): string => {
-        const mod100 = n % 100;
-        if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
-        switch (n % 10) {
-          case 1:
-            return `${n}st`;
-          case 2:
-            return `${n}nd`;
-          case 3:
-            return `${n}rd`;
-          default:
-            return `${n}th`;
-        }
-      };
-
       const HAS_EXPLICIT_ERA_IN_PROMPT_RE =
         /\b(?:\d{1,2}(?:st|nd|rd|th)[\s-]+century|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|twenty-first)[\s-]+century|\d{3,4}\s*(?:ce|bce|bc|ad)\b|(?:ce|ad|bc|bce)\s*\d{3,4}\b|(?:in|circa|c\.|around|year|early|mid-|late)\s+(?:[1-9]\d{2}|1\d{3}|20[0-2]\d)\b|(?:1[1-9]\d{2}s|19\d{2}|20[0-2]\d)\b)/i;
 
       const HAS_HUMAN_SUBJECT_RE =
         /\b(?:man|men|woman|women|person|people|crowd|villagers?|merchants?|soldiers?|warriors?|scholars?|scribes?|priests?|pilgrims?|travelers?|elders?|kings?|rulers?|prophets?|figure|figures|arab|bedouin|shepherd|family|child|children|nomads?|caravan\s+leaders?)\b/i;
 
-      // Extract a clean English historical century/year tag from `sceneEra` (or documentaryContext)
-      // so Nano Banana ALWAYS sees the exact era INSIDE `imagePrompt` and never draws modern clothes!
-      const extractEnglishEraTag = (era: string, fallbackText = ''): string => {
-        const candidates: Array<{ src: string; strictYear: boolean }> = [];
-        const cleanEraSrc = String(era || '').trim();
-        const cleanFallbackSrc = String(fallbackText || '').trim();
-        if (cleanEraSrc) candidates.push({ src: cleanEraSrc, strictYear: false });
-        if (cleanFallbackSrc) candidates.push({ src: cleanFallbackSrc, strictYear: true });
-
-        for (const { src, strictYear } of candidates) {
-          const isBce = /(?:m\.?\s*ö\.?|bce|\bbc\b)/i.test(src);
-
-          // 1. Turkish century: "7. Yüzyıl", "7. yy", "M.Ö. 6. yüzyıl"
-          const trCent = src.match(/(?:^|[^\d])(\d{1,2})\.\s*(?:yüzyıl|yy\b)/i);
-          if (trCent) {
-            const c = Number(trCent[1]);
-            if (c >= 1 && c <= 21) {
-              if (isBce) return `${toOrdinal(c)}-century BCE`;
-              return c <= 14 ? `${toOrdinal(c)}-century CE` : `${toOrdinal(c)}-century`;
-            }
-          }
-
-          // 2. English century: "7th century", "7th-century CE"
-          const enCent = src.match(/\b(\d{1,2})(?:st|nd|rd|th)[\s-]+century(?:\s+(bce|bc|ce|ad))?/i);
-          if (enCent) {
-            const c = Number(enCent[1]);
-            const suffix = (enCent[2] || '').toUpperCase();
-            if (c >= 1 && c <= 21) {
-              if (suffix === 'BCE' || suffix === 'BC' || isBce) return `${toOrdinal(c)}-century BCE`;
-              return c <= 14 ? `${toOrdinal(c)}-century CE` : `${toOrdinal(c)}-century`;
-            }
-          }
-
-          // 3. Specific historical year: in `era` allow bare years ("610", "1453"); in fallback text require explicit year markers
-          const yearMatch = strictYear
-            ? src.match(
-                /(?:(?:m\.?\s*ö\.?|m\.?\s*s\.?|ce|bce|bc|ad|in|circa|around|yılında|senesinde)\s+([1-9]\d{2}|1\d{3}|20[0-2]\d)\b|\b([1-9]\d{2}|1\d{3}|20[0-2]\d)\s*(?:ce|bce|bc|ad|yılında|yılı|senesinde)\b)/i
-              )
-            : src.match(/(?:(?:m\.?\s*ö\.?|m\.?\s*s\.?|ce|bce|bc|ad)\s*)?\b([1-9]\d{2}|1\d{3}|20[0-2]\d)\b/i);
-          const yrStr = yearMatch ? yearMatch[1] || yearMatch[2] : '';
-          if (yrStr) {
-            const yr = Number(yrStr);
-            if (isBce) {
-              const cent = Math.floor((yr - 1) / 100) + 1;
-              return `${toOrdinal(cent)}-century BCE (${yr} BCE)`;
-            }
-            if (yr < 1000) {
-              const cent = Math.floor((yr - 1) / 100) + 1;
-              return `${toOrdinal(cent)}-century CE (${yr} CE)`;
-            }
-            if (yr < 1900) {
-              const cent = Math.floor((yr - 1) / 100) + 1;
-              return `${toOrdinal(cent)}-century (${yr})`;
-            }
-            return `${yr}`;
-          }
-        }
-        return '';
-      };
+      // Uses exported v4.0-A `extractEnglishEraTag` from ./server/motionTextSanitizer.ts
+      // (fixes dotted-thousand 300.000 -> 300 BCE and M.Ö.–M.S. range CE/BCE parsing bugs).
 
       // Deterministic sanitizer enforcing all Nano Banana / Gemini rules even if LLM slips a term
       const sanitizeDocumentaryPrompt = (
@@ -13728,30 +14021,37 @@ ${isHybridMode
             if (cleanActors.length >= 4) break;
           }
 
+          const actorContextBlob = [
+            cleanTitle,
+            cleanEra,
+            sceneTranscript,
+            String(d.visualPrompt || ''),
+            String(d.title || d.headline || ''),
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const filteredActors = filterSceneActorsForContext(cleanActors, actorContextBlob);
+
           const rawPos = String(d.badgePosition || '').trim().toLowerCase();
           const rawTone = String(d.lightingTone || '').trim().toLowerCase();
           const lightingTone =
             rawTone === 'warm' || rawTone === 'cool' || rawTone === 'neutral' ? rawTone : 'golden';
-          const lpTitle = sanitizeMotionTitle(d.title || d.headline || cleanTitle, 50);
-          const lpEra = lpTitle ? sanitizeMotionTitle(d.era || d.year || d.eraLabel || cleanEra, 56) : '';
+          const lpEra = sanitizeCleanEraBadge(d.era || d.year || d.eraLabel || cleanEra, 56);
           const badgePosition =
-            !lpTitle || rawPos === 'hidden' || rawPos === 'none'
-              ? 'hidden'
-              : rawPos === 'top_right' || rawPos === 'bottom_right'
-                ? 'top_right'
-                : 'top_left';
+            !lpEra || rawPos === 'hidden' || rawPos === 'none' ? 'hidden' : 'top_right';
 
           return {
             template: 'living_photo',
             data: {
               ...sharedBackdropFields,
               era: lpEra,
-              title: lpTitle,
+              title: '',
               subtitle: '',
+              showTitleCard: false,
               badgePosition,
               lightingTone,
               ...(d.waterShimmer === true ? { waterShimmer: true } : {}),
-              actors: cleanActors,
+              actors: filteredActors,
             },
           };
         }
@@ -13810,14 +14110,17 @@ ${isHybridMode
           const rawAtmos = String(d.atmosphere || 'dust_rays').trim().toLowerCase();
           const atmosphere = VALID_PARALLAX_ATMOS.has(rawAtmos) ? rawAtmos : 'dust_rays';
           const layout = d.layout === 'left' ? 'left' : 'bottom';
+          const psEra = sanitizeCleanEraBadge(d.era || d.year || d.eraLabel || cleanEra, 56);
           return {
             template: 'parallax_stage',
             data: {
               ...sharedBackdropFields,
               atmosphere,
-              era: sanitizeMotionTitle(d.era || d.year || d.eraLabel || cleanEra, 56),
-              title: sanitizeMotionTitle(d.title || d.headline || cleanTitle, 72),
-              subtitle: sanitizeMotionSubtitle(d.subtitle || d.caption || d.subtext || '', 180),
+              era: psEra,
+              title: '',
+              subtitle: '',
+              showTitleCard: false,
+              badgePosition: psEra ? 'top_right' : 'hidden',
               layout,
             },
           };
@@ -17330,19 +17633,54 @@ KURALLAR:
       const { items: activeLocalItems } = readActiveLocalLibrary();
       const localItemById = new Map(activeLocalItems.map((it) => [it.id, it]));
 
-      // Track already-used candidates & visual series clusters across the entire documentary so NO clip/photo/series repeats
-      const usedCandidateKeys = new Set<string>();
+      // v4.0-A: Global Media Uniqueness Lock (0 Duplicates / Documentary) across ALL scenes,
+      // seeded with every media file/ID/path already assigned in `timeline.json` and `scenesInput`!
+      const usedMediaKeys = new Set<string>();
       const usedLocalArchiveIds = new Set<string>();
       const archiveClusterTracker = createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
+
+      // Seed from existing project timeline.json on disk (if any) + incoming scenesInput
+      const existingTimelinePath = path.join(autoFillProjectDir, 'timeline.json');
+      if (fs.existsSync(existingTimelinePath)) {
+        try {
+          const parsedTl = JSON.parse(fs.readFileSync(existingTimelinePath, 'utf-8').replace(/^\uFEFF/, '')) as {
+            scenes?: Array<Record<string, unknown>>;
+          };
+          if (Array.isArray(parsedTl?.scenes)) {
+            seedUsedMediaKeysFromScenes(usedMediaKeys, parsedTl.scenes);
+          }
+        } catch {
+          // Non-fatal if timeline.json doesn't exist yet or is malformed
+        }
+      }
+      seedUsedMediaKeysFromScenes(usedMediaKeys, scenesInput as unknown as Array<Record<string, unknown>>);
+
       const isLocalArchiveAvailable = (id: string): boolean => {
         if (usedLocalArchiveIds.has(id)) return false;
         const rec = localItemById.get(id);
-        return rec ? !archiveClusterTracker.isBlocked(rec) : true;
+        if (!rec) return true;
+        if (archiveClusterTracker.isBlocked(rec)) return false;
+        return !isMediaAlreadyUsed(usedMediaKeys, {
+          id: rec.id,
+          source: 'local',
+          filePath: rec.filePath,
+          filename: rec.filename,
+          cleanName: rec.cleanName,
+        });
       };
       const markLocalArchiveUsed = (id: string) => {
         usedLocalArchiveIds.add(id);
         const rec = localItemById.get(id);
-        if (rec) archiveClusterTracker.markUsed(rec);
+        if (rec) {
+          archiveClusterTracker.markUsed(rec);
+          markMediaAsUsed(usedMediaKeys, {
+            id: rec.id,
+            source: 'local',
+            filePath: rec.filePath,
+            filename: rec.filename,
+            cleanName: rec.cleanName,
+          });
+        }
       };
       const queryCache = new Map<string, StockMediaCandidate[]>();
       const globalWarnings = new Set<string>();
@@ -17398,10 +17736,12 @@ KURALLAR:
 
       const pickUnusedCandidate = (list: StockMediaCandidate[]): StockMediaCandidate | null => {
         for (const c of list) {
-          const k1 = `${c.source}:${c.id}`;
           if (
-            !usedCandidateKeys.has(k1) &&
-            !usedCandidateKeys.has(c.downloadUrl) &&
+            !isMediaAlreadyUsed(usedMediaKeys, {
+              id: c.id,
+              source: c.source,
+              downloadUrl: c.downloadUrl,
+            }) &&
             (c.source !== 'local' || isLocalArchiveAvailable(c.id))
           ) {
             return c;
@@ -17414,14 +17754,16 @@ KURALLAR:
         const seen = new Set<string>();
         const out: StockMediaCandidate[] = [];
         for (const c of list) {
-          const k1 = `${c.source}:${c.id}`;
+          const cKeys = extractMediaUniquenessKeys({
+            id: c.id,
+            source: c.source,
+            downloadUrl: c.downloadUrl,
+          });
           if (
-            !usedCandidateKeys.has(k1) &&
-            !usedCandidateKeys.has(c.downloadUrl) &&
-            !seen.has(c.downloadUrl) &&
+            cKeys.every((k) => !usedMediaKeys.has(k) && !seen.has(k)) &&
             (c.source !== 'local' || isLocalArchiveAvailable(c.id))
           ) {
-            seen.add(c.downloadUrl);
+            cKeys.forEach((k) => seen.add(k));
             out.push(c);
           }
         }
@@ -17429,8 +17771,11 @@ KURALLAR:
       };
 
       const markUsed = (c: StockMediaCandidate) => {
-        usedCandidateKeys.add(`${c.source}:${c.id}`);
-        usedCandidateKeys.add(c.downloadUrl);
+        markMediaAsUsed(usedMediaKeys, {
+          id: c.id,
+          source: c.source,
+          downloadUrl: c.downloadUrl,
+        });
         if (c.source === 'local') {
           markLocalArchiveUsed(c.id);
         }
@@ -17558,6 +17903,7 @@ KURALLAR:
             matchedExcerpt: params.excerptText,
             imagePrompt: params.imagePrompt || '',
             excludeIds: usedLocalArchiveIds,
+            usedMediaKeys,
             clusterTracker: archiveClusterTracker,
             limit: 4,
           });
@@ -17664,6 +18010,7 @@ KURALLAR:
                 matchedExcerpt: excerptText,
                 imagePrompt: imagePrompt || '',
                 excludeIds: usedLocalArchiveIds,
+                usedMediaKeys,
                 clusterTracker: archiveClusterTracker,
                 limit: 8,
               });
@@ -17848,6 +18195,7 @@ KURALLAR:
           scenes: archiveCuratorInputs,
           archiveItems: activeLocalItems,
           usedArchiveIds: usedLocalArchiveIds,
+          usedMediaKeys,
           clusterTracker: archiveClusterTracker,
           llmInvoker: curatorLlmInvoker,
           projectContext,
@@ -18190,6 +18538,7 @@ KURALLAR:
               stockQueries: queries,
               imagePrompt: sc.imagePrompt,
               remoteCandidates: unusedRemote,
+              usedMediaKeys,
               llmInvoker: curatorLlmInvoker,
               downloader: (cand, suffix) =>
                 downloadStockMediaToProject({
@@ -18509,7 +18858,7 @@ KURALLAR:
               strictAutoMatch: true,
               itemsOverride: activeLocalItems,
             });
-            const unused = cands.find((c) => !usedLocalArchiveIds.has(c.id));
+            const unused = cands.find((c) => isLocalArchiveAvailable(c.id));
             if (unused) {
               libItem = localItemById.get(unused.id);
               break;
@@ -18518,7 +18867,7 @@ KURALLAR:
         }
 
         if (libItem && fs.existsSync(libItem.filePath)) {
-          usedLocalArchiveIds.add(libItem.id);
+          markLocalArchiveUsed(libItem.id);
           const pad = String(orderNumber).padStart(2, '0');
           const ext = path.extname(libItem.filePath).toLowerCase() || '.jpg';
           const fname = `${pad}_motion_archive${ext}`;

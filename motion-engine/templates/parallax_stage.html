@@ -110,6 +110,46 @@
     display: none;
   }
 
+  /* v4.0-A: Ultra-clean minimal top-right date/location tag (clear of bottom-left BÖLÜM & bottom-center subtitles) */
+  .era-location-badge {
+    position: absolute;
+    top: 44px;
+    right: 56px;
+    z-index: 16;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(6, 10, 18, 0.56);
+    border: 1px solid rgba(242, 200, 106, 0.34);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(252, 234, 186, 0.94);
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.72);
+    opacity: 0;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+  .era-location-badge::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #F2C14E;
+    box-shadow: 0 0 8px rgba(242, 193, 78, 0.75);
+    flex-shrink: 0;
+  }
+  .era-location-badge.is-hidden {
+    display: none;
+  }
+
   /* Editorial Cinematic Typography Block */
   .caption-panel {
     position: absolute;
@@ -265,6 +305,8 @@
     <canvas id="atmosphereCanvas" width="1920" height="1080"></canvas>
     <div class="depth-scrim"></div>
 
+    <div id="eraLocationBadge" class="era-location-badge is-hidden"></div>
+
     <section id="captionPanel" class="caption-panel">
       <div id="eraRow" class="era-row">
         <span class="era-accent"></span>
@@ -299,6 +341,8 @@
   let activePalette = "golden_dawn";
   let isLeftLayout = false;
   let grainBuilt = false;
+  let hasEraBadgeContent = false;
+  let hasCaptionPanelContent = false;
 
   // Seeded deterministic PRNG (zero Math.random!)
   function createRng(seed) {
@@ -585,13 +629,36 @@
     }
   }
 
-  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi|belgesel\s+kapan[ıi][sş][ıi]?(?:\s+ve\s+te[sş]ekk[üu]r)?|kapan[ıi][sş](?:\s+ve\s+te[sş]ekk[üu]r)?|te[sş]ekk[üu]r(?:ler)?|veda(?:\s+sahnesi)?|outro|intro)\s*(?:#|no\.?)?\s*\d*$/i;
+  const GENERIC_ERA_BADGE_RE = /^(?:g[üu]n[üu]m[üu]z(?:de)?|bug[üu]n|tarih\s+boyunca|zamans[ıi]z|insanl[ıi]k\s+tarihi|tarihsel\s+belgesel|tarihsel\s+sahne|belgesel\s+kapan[ıi][sş][ıi]?(?:\s+ve\s+te[sş]ekk[üu]r)?|kapan[ıi][sş](?:\s+ve\s+te[sş]ekk[üu]r)?|te[sş]ekk[üu]r(?:ler)?|veda|outro|intro|giri[sş]|sonu[cç]|belirsiz|bilinmiyor|genel|yok|none|unknown|modern\s+day|present\s+day|timeless|sahne\s*\d*|b[öo]l[üu]m\s*\d*)$/i;
   const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
   const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
 
   function sanitizeCleanTitle(raw) {
     const clean = String(raw || "").replace(/\s+/g, " ").trim();
     return !clean || GENERIC_TITLE_RE.test(clean) ? "" : clean;
+  }
+
+  function sanitizeCleanEraLocationBadge(data) {
+    const rawEra = String(data.era || data.eraLabel || data.year || "").replace(/\s+/g, " ").trim();
+    const rawLoc = String(data.location || data.region || "").replace(/\s+/g, " ").trim();
+    const isValidPart = (v) => {
+      if (!v || v.length < 3 || v.length > 56) return false;
+      const trLow = v.toLocaleLowerCase("tr-TR");
+      if (GENERIC_ERA_BADGE_RE.test(trLow) || GENERIC_TITLE_RE.test(trLow)) return false;
+      if (/(?:belgesel\s+kapan|kapan[ıi][sş]\s+ve\s+te[sş]ekk[üu]r)/i.test(trLow)) return false;
+      return true;
+    };
+    const eraOk = isValidPart(rawEra) ? rawEra : "";
+    const locOk = isValidPart(rawLoc) ? rawLoc : "";
+    if (eraOk && locOk) {
+      if (eraOk.toLocaleLowerCase("tr-TR").includes(locOk.toLocaleLowerCase("tr-TR"))) {
+        return eraOk;
+      }
+      const combined = `${eraOk} · ${locOk}`;
+      return combined.length <= 60 ? combined : eraOk;
+    }
+    return eraOk || locOk || "";
   }
 
   function sanitizeCleanSubtitle(raw) {
@@ -628,10 +695,30 @@
       activePalette = "golden_dawn";
     }
 
-    const eraStr = sanitizeCleanTitle(data.era || data.year || data.eraLabel || "");
-    const titleStr = sanitizeCleanTitle(data.title || data.headline || "");
-    const subStr = sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "");
-    const hideCaption = !eraStr && !titleStr && !subStr;
+    // v4.0-A: Large title overlay box is OFF by default so photographs breathe cleanly and never collide with BÖLÜM cards!
+    const allowLegacyTitleCard = data.showTitleCard === true;
+    const eraStr = allowLegacyTitleCard ? sanitizeCleanTitle(data.era || data.year || data.eraLabel || "") : "";
+    const titleStr = allowLegacyTitleCard ? sanitizeCleanTitle(data.title || data.headline || "") : "";
+    const subStr = allowLegacyTitleCard ? sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "") : "";
+    const hideCaption = !allowLegacyTitleCard || (!eraStr && !titleStr && !subStr);
+    hasCaptionPanelContent = !hideCaption;
+
+    const cleanEraBadgeText =
+      hideCaption && data.hideEraBadge !== true && data.badgePosition !== "hidden" && data.badgePosition !== "none"
+        ? sanitizeCleanEraLocationBadge(data)
+        : "";
+    hasEraBadgeContent = Boolean(cleanEraBadgeText);
+
+    const eraBadgeTopEl = document.getElementById("eraLocationBadge");
+    if (eraBadgeTopEl) {
+      if (hasEraBadgeContent) {
+        eraBadgeTopEl.classList.remove("is-hidden");
+        eraBadgeTopEl.textContent = cleanEraBadgeText;
+      } else {
+        eraBadgeTopEl.classList.add("is-hidden");
+        eraBadgeTopEl.textContent = "";
+      }
+    }
 
     const imgEl = document.getElementById("stageImg");
     const imgSrc = String(data.imageDataUri || data.backgroundImageDataUri || data.imagePath || data.backgroundImage || "").trim();
@@ -737,7 +824,23 @@
     // 2. Deterministic Canvas 2D Atmosphere
     renderAtmosphere(t, p);
 
-    // 3. Era eyebrow slide-in
+    // 3. Minimal top-right era/location tag (0.4s fade-in -> hold -> smooth fade-out after 3.5s)
+    if (hasEraBadgeContent) {
+      const eraBadgeTopEl = document.getElementById("eraLocationBadge");
+      if (eraBadgeTopEl) {
+        const inP = easeOutCubic(clamp01(t / 0.4));
+        const fadeOutStart = Math.min(3.5, Math.max(0.8, dur - 0.7));
+        const fadeOutDur = 0.55;
+        const outP = t <= fadeOutStart ? 1 : 1 - easeInOutCubic(clamp01((t - fadeOutStart) / fadeOutDur));
+        const op = Math.min(inP, outP);
+        eraBadgeTopEl.style.opacity = op.toFixed(4);
+        eraBadgeTopEl.style.transform = `translate3d(0, ${((1 - inP) * -8).toFixed(2)}px, 0)`;
+      }
+    }
+
+    if (!hasCaptionPanelContent) return;
+
+    // 4. Era eyebrow slide-in (legacy explicit showTitleCard only)
     const eraRow = document.getElementById("eraRow");
     if (!eraRow.classList.contains("is-empty")) {
       const eraP = easeOutCubic(clamp01((t - 0.08) / Math.min(0.52, dur * 0.16)));

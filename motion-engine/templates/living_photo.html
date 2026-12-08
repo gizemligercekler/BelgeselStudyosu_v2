@@ -77,7 +77,7 @@
     pointer-events: none;
   }
 
-  /* Subtle top corner gradient only where badge sits so center image and bottom 18% subtitle band stay completely unobstructed */
+  /* Subtle top corner gradient only where explicit legacy title card sits */
   .corner-scrim {
     position: absolute;
     inset: 0;
@@ -95,6 +95,46 @@
       radial-gradient(ellipse 58% 38% at 14% 76%, rgba(5, 8, 14, 0.68) 0%, rgba(5, 8, 14, 0.22) 56%, transparent 82%);
   }
   .stage.badge-hidden .corner-scrim {
+    display: none;
+  }
+
+  /* v4.0-A: Ultra-clean, minimal top-right date/location tag (clear of bottom-left BÖLÜM & bottom-center subtitles) */
+  .era-location-badge {
+    position: absolute;
+    top: 44px;
+    right: 56px;
+    z-index: 16;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(6, 10, 18, 0.56);
+    border: 1px solid rgba(242, 200, 106, 0.34);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(252, 234, 186, 0.94);
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.72);
+    opacity: 0;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+  .era-location-badge::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #F2C14E;
+    box-shadow: 0 0 8px rgba(242, 193, 78, 0.75);
+    flex-shrink: 0;
+  }
+  .era-location-badge.is-hidden {
     display: none;
   }
 
@@ -215,7 +255,9 @@
     <canvas id="actorsCanvas" width="1920" height="1080"></canvas>
     <div class="corner-scrim"></div>
 
-    <aside id="captionCard" class="caption-card">
+    <div id="eraLocationBadge" class="era-location-badge is-hidden"></div>
+
+    <aside id="captionCard" class="caption-card is-hidden">
       <div id="eraPill" class="era-pill"></div>
       <h1 id="titleText" class="title-text"></h1>
       <p id="subtitleText" class="subtitle-text"></p>
@@ -249,7 +291,72 @@
   let activeActors = [];
   let activeTone = "golden";
   let activeWaterShimmer = false;
+  let activeSceneContext = "";
   let hasCaptionContent = false;
+  let hasEraBadgeContent = false;
+
+  const FORBID_SKY_BIRDS_RE =
+    /(?:(?:^|[^a-zçğıöşü])(?:close[\s-]?up|closeup|yak[ıi]n\s?plan|relief|kabartma|oyma|carving|ta[sş](?:lar|ta|ı|tan)?|stone|pillar|dikilita[sş]|s[üu]tun|statue|heyk(?:el|eli|eller)?|b[üu]st|bust|mosque|cathedral|church|synagogue|cami(?:i|si|de)?|kilise(?:si|de)?|sinagog|havra|mabet|tap[ıi]nak\s+i[cç]i|temple\s+interior|interior|i[cç]\s?mek[aâ]n|ev\s+i[cç]i|indoor|room|oda(?:s[ıi]|da)?|hall|nave|altar|dome|kubbe|kapan[ıi][sş]|te[sş]ekk[üu]r|veda|outro|farewell|abone\s+ol|izledi[gğ]iniz|kafatas[ıi]|skull|portre|portrait|y[üu]z[üu]?|face|artifact|bulgu|tablet|yaz[ıi]t|seramik|m[üu]ze|museum)(?=$|[^a-zçğıöşü]))/i;
+  const WIDE_OPEN_SKY_RE =
+    /(?:(?:^|[^a-zçğıöşü])(?:g[öo]ky[üu]z[üu]|sky|horizon|ufuk|vadi|valley|ova|plain|bozk[ıi]r|steppe|da[gğ]|mountain|ç[öo]l|desert|tepe|hill|manzara|landscape|aerial|havadan|geni[sş]\s+a[cç][ıi]|wide[\s-]?angle|panorama|panoramic|do[gğ]a|nature|open\s+sky|savanna|canyon|kanyon)(?=$|[^a-zçğıöşü]))/i;
+  const SKY_BIRD_ACTOR_TYPES = new Set([
+    "vultures",
+    "soaring_vultures",
+    "raptors",
+    "akbaba",
+    "akbabalar",
+    "bird_flock",
+    "birds"
+  ]);
+
+  function collectSceneContextText(data) {
+    return [
+      data.title,
+      data.headline,
+      data.era,
+      data.eraLabel,
+      data.location,
+      data.region,
+      data.subtitle,
+      data.caption,
+      data.subtext,
+      data.visualPrompt,
+      data.imagePrompt,
+      data.matchedExcerpt,
+      data.transcriptSnippet,
+      data._sceneContextText
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLocaleLowerCase("tr-TR");
+  }
+
+  function filterAndRefineActorsForContext(actors, contextText) {
+    if (!Array.isArray(actors) || actors.length === 0) return [];
+    const forbidBirds = FORBID_SKY_BIRDS_RE.test(contextText || "");
+    const out = [];
+    for (let i = 0; i < actors.length; i++) {
+      const a = actors[i];
+      if (!a || typeof a !== "object" || !a.type) continue;
+      const tLow = String(a.type).trim().toLowerCase();
+      if (SKY_BIRD_ACTOR_TYPES.has(tLow)) {
+        if (forbidBirds) continue;
+        // Keep soaring vultures/birds small, distant, and subtle in open sky
+        const copy = Object.assign({}, a);
+        const origScale = Number(copy.scale);
+        copy.scale = Number.isFinite(origScale) ? Math.min(0.75, Math.max(0.35, origScale * 0.72)) : 0.65;
+        const origOp = Number(copy.opacity);
+        copy.opacity = Number.isFinite(origOp) ? Math.min(0.68, origOp) : 0.62;
+        if (copy.count !== undefined) {
+          copy.count = Math.min(4, Math.max(2, Math.round(Number(copy.count) || 3)));
+        }
+        out.push(copy);
+        continue;
+      }
+      out.push(a);
+    }
+    return out;
+  }
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -263,28 +370,14 @@
    * Matches Turkish title/narration/subject keywords to authentic living actors.
    */
   function pickSmartDefaultActors(data) {
-    const text = [
-      data.title,
-      data.headline,
-      data.era,
-      data.eraLabel,
-      data.subtitle,
-      data.caption,
-      data.subtext,
-      data.visualPrompt,
-      data.matchedExcerpt,
-      data.transcriptSnippet,
-      data._sceneContextText
-    ]
-      .filter(Boolean)
-      .join(" ")
-      .toLocaleLowerCase("tr-TR");
+    const text = collectSceneContextText(data);
 
     const CLOSEUP_OR_INTERIOR_RE =
       /(?:(?:^|[^a-zçğıöşü])(?:y[üu]z[üu]?|kafatas[ıi]|ta[sş](?:lar|ta|ı)?|kabartma|duvar|ev(?:i|de|in|ler)?|oda(?:s[ıi]|da|lar)?|i[cç](?:\s?mek[aâ]n|inde|eri)?|mezar|sarn[ıi][cç]|tekne|bulgu|alet|heyk(?:el)?|s[üu]tun|portre|yak[ıi]n\s?plan|detay|kemik|seramik|yaz[ıi]t|tablet|relief|skull|face|wall|house|room|interior|tomb|cistern|boat|artifact|tool|close[\s-]?up)(?=$|[^a-zçğıöşü]))/i;
     const WIDE_CARAVAN_LANDSCAPE_RE =
       /(?:(?:^|[^a-zçğıöşü])(?:kervan|g[öo][cç](?:ü|ler|ebe)?|ç[öo]l(?:de|ü|ler)?|bozk[ıi]r|geni[sş]\s+(?:manzara|ova|vadi)|aç[ıi]k\s+(?:manzara|alan|arazi)|manzara|yolculuk|yol(?:da|lar|cu)?|caravan|migration|desert|steppe|wide\s+landscape|open\s+road)(?=$|[^a-zçğıöşü]))/i;
     const isCloseupOrInterior = CLOSEUP_OR_INTERIOR_RE.test(text);
+    const forbidBirds = isCloseupOrInterior || FORBID_SKY_BIRDS_RE.test(text);
 
     if (/(?:ceylan|geyik|avc[ıi]|yaban|hayvan|gazelle|deer)/i.test(text) && !isCloseupOrInterior) {
       return [
@@ -298,10 +391,14 @@
         { type: "wheat", stalkCount: 34, grainCount: 46, scale: 1.0, speed: 0.95, wind: 1.0 }
       ];
     }
-    if (/(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|[öo]l[üu]|vulture|eagle|raptor)/i.test(text) && !isCloseupOrInterior) {
+    if (
+      /(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|vulture|eagle|raptor)/i.test(text) &&
+      !forbidBirds &&
+      WIDE_OPEN_SKY_RE.test(text)
+    ) {
       return [
         { type: "atmosphere", mode: "god_rays", intensity: 0.72 },
-        { type: "vultures", count: 5, y: 0.24, scale: 1.15, speed: 0.85 }
+        { type: "vultures", count: 3, y: 0.19, scale: 0.65, speed: 0.78, opacity: 0.62 }
       ];
     }
     if (/(?:ate[sş]|[sş][öo]len|me[sş]ale|ocak|k[öo]z|rit[üu]el|yang[ıi]n|fire|torch|campfire)/i.test(text)) {
@@ -318,11 +415,14 @@
       ];
     }
     if (/(?:gemi|deniz|okyanus|akdeniz|liman|donanma|sefer|ada|filo|ship|sea|ocean|fleet|galley|voyage)/i.test(text)) {
-      return [
+      const seaActors = [
         { type: "atmosphere", mode: "clouds", intensity: 0.72, speed: 0.85 },
-        { type: "sailing_ship", style: /(?:antik|roma|fenike|yunan|m\.ö|ancient)/i.test(text) ? "ancient_galley" : "tall_ship", y: 0.76, scale: 0.92, speed: 0.85, direction: 1 },
-        { type: "bird_flock", count: 5, y: 0.22, scale: 0.82, speed: 1.0, soaring: true }
+        { type: "sailing_ship", style: /(?:antik|roma|fenike|yunan|m\.ö|ancient)/i.test(text) ? "ancient_galley" : "tall_ship", y: 0.76, scale: 0.92, speed: 0.85, direction: 1 }
       ];
+      if (!forbidBirds) {
+        seaActors.push({ type: "bird_flock", count: 4, y: 0.19, scale: 0.62, speed: 0.9, opacity: 0.60, soaring: true });
+      }
+      return seaActors;
     }
     if (/(?:u[cç]ak|havac[ıi]|u[cç]u[sş]|rota|hava\s+kuvvet|pilot|aircraft|flight|aviation|jet)/i.test(text)) {
       return [
@@ -424,7 +524,8 @@
     }
   }
 
-  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi)\s*(?:#|no\.?)?\s*\d*$/i;
+  const GENERIC_TITLE_RE = /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi|belgesel\s+kapan[ıi][sş][ıi]?(?:\s+ve\s+te[sş]ekk[üu]r)?|kapan[ıi][sş](?:\s+ve\s+te[sş]ekk[üu]r)?|te[sş]ekk[üu]r(?:ler)?|veda(?:\s+sahnesi)?|outro|intro)\s*(?:#|no\.?)?\s*\d*$/i;
+  const GENERIC_ERA_BADGE_RE = /^(?:g[üu]n[üu]m[üu]z(?:de)?|bug[üu]n|tarih\s+boyunca|zamans[ıi]z|insanl[ıi]k\s+tarihi|tarihsel\s+belgesel|tarihsel\s+sahne|belgesel\s+kapan[ıi][sş][ıi]?(?:\s+ve\s+te[sş]ekk[üu]r)?|kapan[ıi][sş](?:\s+ve\s+te[sş]ekk[üu]r)?|te[sş]ekk[üu]r(?:ler)?|veda|outro|intro|giri[sş]|sonu[cç]|belirsiz|bilinmiyor|genel|yok|none|unknown|modern\s+day|present\s+day|timeless|sahne\s*\d*|b[öo]l[üu]m\s*\d*)$/i;
   const TR_DANGLING_WORDS = new Set(["ve","veya","ama","fakat","ancak","lakin","ile","için","icin","gibi","kadar","göre","gore","karşı","karsi","üzere","uzere","ki","da","de","hem","ya","ne","çünkü","cunku","eğer","eger","oysa","halbuki","olan","olarak","bu","şu","su","o","bir","her","tüm","tum","bütün","butun","sonra","önce","once","daha","çok","cok","en","bile","artık","artik","hatta","sadece","yalnızca","yalnizca","ise","diye","rağmen","ragmen"]);
   const TR_CONVERB_RE = /^[a-zçğıöşü]{3,}(?:[ıiuü]p|[ae]r[ae]k)$/i;
 
@@ -433,6 +534,28 @@
     if (!clean || GENERIC_TITLE_RE.test(clean)) return "";
     if (maxLen && clean.length > maxLen) return "";
     return clean;
+  }
+
+  function sanitizeCleanEraLocationBadge(data) {
+    const rawEra = String(data.era || data.eraLabel || data.year || "").replace(/\s+/g, " ").trim();
+    const rawLoc = String(data.location || data.region || "").replace(/\s+/g, " ").trim();
+    const isValidPart = (v) => {
+      if (!v || v.length < 3 || v.length > 56) return false;
+      const trLow = v.toLocaleLowerCase("tr-TR");
+      if (GENERIC_ERA_BADGE_RE.test(trLow) || GENERIC_TITLE_RE.test(trLow)) return false;
+      if (/(?:belgesel\s+kapan|kapan[ıi][sş]\s+ve\s+te[sş]ekk[üu]r)/i.test(trLow)) return false;
+      return true;
+    };
+    const eraOk = isValidPart(rawEra) ? rawEra : "";
+    const locOk = isValidPart(rawLoc) ? rawLoc : "";
+    if (eraOk && locOk) {
+      if (eraOk.toLocaleLowerCase("tr-TR").includes(locOk.toLocaleLowerCase("tr-TR"))) {
+        return eraOk;
+      }
+      const combined = `${eraOk} · ${locOk}`;
+      return combined.length <= 60 ? combined : eraOk;
+    }
+    return eraOk || locOk || "";
   }
 
   function sanitizeCleanSubtitle(raw) {
@@ -455,21 +578,30 @@
     const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
     activeTone = String(data.lightingTone || "golden").trim().toLowerCase();
     activeWaterShimmer = Boolean(data.waterShimmer);
+    activeSceneContext = collectSceneContextText(data);
 
-    const badgePos = String(data.badgePosition || "top_left").trim().toLowerCase();
-    // Photo-focused template: only show a sleek optional badge if a genuinely custom, short (<= 50 chars), non-generic title exists.
-    const titleStr = sanitizeCleanTitle(data.title || data.headline || "", 50);
+    const badgePos = String(data.badgePosition || "top_right").trim().toLowerCase();
+    // v4.0-A: Large title overlay box is OFF by default so photographs breathe cleanly and never collide with BÖLÜM cards!
+    const allowLegacyTitleCard = data.showTitleCard === true;
+    const titleStr = allowLegacyTitleCard ? sanitizeCleanTitle(data.title || data.headline || "", 50) : "";
     const eraStr = titleStr ? sanitizeCleanTitle(data.era || data.year || data.eraLabel || "", 56) : "";
-    const subStr = data.showSubtitle === true ? sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "") : "";
-    const hideBadge = badgePos === "hidden" || badgePos === "none" || !titleStr;
-    hasCaptionContent = !hideBadge;
+    const subStr = allowLegacyTitleCard && data.showSubtitle === true ? sanitizeCleanSubtitle(data.subtitle || data.caption || data.subtext || "") : "";
+    const hideTitleCard = !allowLegacyTitleCard || badgePos === "hidden" || badgePos === "none" || !titleStr;
+    hasCaptionContent = !hideTitleCard;
+
+    // v4.0-A: Ultra-clean minimal top-right era/location tag (only when meaningful & non-generic)
+    const cleanEraBadgeText =
+      !hasCaptionContent && badgePos !== "hidden" && badgePos !== "none" && data.hideEraBadge !== true
+        ? sanitizeCleanEraLocationBadge(data)
+        : "";
+    hasEraBadgeContent = Boolean(cleanEraBadgeText);
 
     const stage = document.getElementById("stage");
     stage.className =
       "stage" +
       (badgePos === "top_right" || badgePos === "bottom_right" ? " badge-right" : "") +
       (badgePos === "bottom_left" || badgePos === "bottom_right" ? " badge-bottom-safe" : "") +
-      (hideBadge ? " badge-hidden" : "");
+      (hideTitleCard ? " badge-hidden" : "");
 
     drawProceduralLandscape(activeTone);
     configureLightSweep(activeTone);
@@ -495,20 +627,32 @@
       imgEl.removeAttribute("src");
     }
 
-    // Actors list (use supplied array or smart contextual defaults)
+    // Actors list (use supplied array or smart contextual defaults), strictly filtered by v4.0-A sky-bird guard
     if (Array.isArray(data.actors) && data.actors.length > 0) {
-      activeActors = data.actors.filter((a) => a && typeof a === "object" && a.type);
+      activeActors = filterAndRefineActorsForContext(data.actors, activeSceneContext);
     } else {
-      activeActors = pickSmartDefaultActors(data);
+      activeActors = filterAndRefineActorsForContext(pickSmartDefaultActors(data), activeSceneContext);
     }
 
-    // Caption card text
+    // Minimal top-right era/location pill
+    const eraBadgeEl = document.getElementById("eraLocationBadge");
+    if (eraBadgeEl) {
+      if (hasEraBadgeContent) {
+        eraBadgeEl.classList.remove("is-hidden");
+        eraBadgeEl.textContent = cleanEraBadgeText;
+      } else {
+        eraBadgeEl.classList.add("is-hidden");
+        eraBadgeEl.textContent = "";
+      }
+    }
+
+    // Legacy caption card text (hidden by default in v4.0-A)
     const card = document.getElementById("captionCard");
     const eraPill = document.getElementById("eraPill");
     const titleText = document.getElementById("titleText");
     const subtitleText = document.getElementById("subtitleText");
 
-    if (hideBadge) {
+    if (hideTitleCard) {
       card.classList.add("is-hidden");
     } else {
       card.classList.remove("is-hidden");
@@ -579,12 +723,28 @@
               height: 1080
             });
           }
-          window.CinemaActors.renderActorList(ctx, time, activeActors, 1920, 1080, dur);
+          window.CinemaActors.renderActorList(ctx, time, activeActors, 1920, 1080, dur, {
+            sceneContext: activeSceneContext
+          });
         }
       }
     }
 
-    // 4. Subtle documentary badge entrance & steady readability
+    // 4. Minimal top-right era/location tag (0.4s fade-in -> hold -> smooth fade-out after 3.5s)
+    if (hasEraBadgeContent) {
+      const eraBadgeEl = document.getElementById("eraLocationBadge");
+      if (eraBadgeEl) {
+        const inP = easeOutCubic(clamp01(time / 0.4));
+        const fadeOutStart = Math.min(3.5, Math.max(0.8, dur - 0.7));
+        const fadeOutDur = 0.55;
+        const outP = time <= fadeOutStart ? 1 : 1 - easeInOutCubic(clamp01((time - fadeOutStart) / fadeOutDur));
+        const op = Math.min(inP, outP);
+        eraBadgeEl.style.opacity = op.toFixed(4);
+        eraBadgeEl.style.transform = `translate3d(0, ${((1 - inP) * -8).toFixed(2)}px, 0)`;
+      }
+    }
+
+    // 5. Optional legacy documentary title card (only when explicitly enabled via showTitleCard: true)
     if (hasCaptionContent) {
       const card = document.getElementById("captionCard");
       const inP = easeOutCubic(clamp01((time - 0.12) / Math.min(0.65, dur * 0.25)));

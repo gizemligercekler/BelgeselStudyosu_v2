@@ -87,9 +87,11 @@ CHAPTER_BRIDGE_DB = -18.0
 EDITORIAL_BRIDGE_DB = -21.0
 TRANSITION_SFX_COLLISION_WINDOW_SEC = 1.5
 
-# v3.9-B: Broadcast Audio Engineer (-14 LUFS YouTube Master, Auto BGM Norm, Breathing Sidechain, Vocal EQ)
+# v3.9-B + v4.0-A: Broadcast Audio Engineer (-14 LUFS YouTube Master, <= -1.0 dBTP Lock, Auto BGM Norm, Breathing Sidechain, Chapter Swell)
 BROADCAST_TARGET_LUFS = -14.0
 BROADCAST_TARGET_TP = -1.0
+BROADCAST_LOUDNORM_TP = -1.5
+BROADCAST_FINAL_LIMITER_DB = -1.2
 BROADCAST_TARGET_LRA = 11.0
 VOICE_TARGET_LUFS = -15.5
 VOICE_GAIN_MIN_DB = -12.0
@@ -99,10 +101,13 @@ VOICE_LIMITER_DB = -1.2
 BGM_TARGET_LUFS = -15.5
 BGM_GAIN_MIN_DB = -18.0
 BGM_GAIN_MAX_DB = 18.0
-BGM_BREATHING_FLOOR_DB = -13.5
+BGM_BREATHING_FLOOR_DB = -16.0
 BGM_DEFAULT_LEGACY_DUCK_DB = -24.0
 BGM_USER_TRIM_MIN_DB = -8.0
 BGM_USER_TRIM_MAX_DB = 6.0
+BGM_CHAPTER_SWELL_DB = 4.5
+BGM_CHAPTER_SWELL_PRE_SEC = 0.5
+BGM_CHAPTER_SWELL_POST_SEC = 1.4
 BGM_VOCAL_EQ_FREQ_HZ = 1800
 BGM_VOCAL_EQ_Q = 0.9
 BGM_VOCAL_EQ_GAIN_DB = -4.0
@@ -113,6 +118,12 @@ BGM_SIDECHAIN_RELEASE_MS = 950.0
 BGM_SIDECHAIN_KNEE = 4.0
 NARRATION_CLIPPING_WARN_TP = -0.2
 NARRATION_TOO_QUIET_WARN_LUFS = -32.0
+
+# v4.0-A: Smooth Video Policy (Zero Judder >= 0.88x or 1.0x Natural + Seamless Last-Frame Ken Burns Tail)
+VIDEO_GENTLE_SLOWMO_MIN_SPEED = 0.88
+VIDEO_GENTLE_SLOWMO_MAX_GAP_SEC = 1.0
+VIDEO_TAIL_TRIM_SAFE_SEC = 0.12
+VIDEO_KEN_BURNS_TAIL_ZOOM = 1.08
 
 
 def _extract_scene_template(scene: dict | None) -> str:
@@ -1275,20 +1286,30 @@ def prepare_video_scene(
 
     source_dur = max(0.05, source_dur)
     ratio = target_sec / source_dur
+    gap_sec = max(0.0, target_sec - source_dur)
+    natural_speed_ratio = source_dur / max(0.05, target_sec)
+    media_type = str(scene_meta.get("media_type") or "").strip().lower()
 
-    # Universal 0-Loop Policy across ALL video types (stock_video, ai_video, motion_graphic):
-    # - Multiple sub-clips in videoClips[] are played sequentially once (never loop any single clip).
-    # - NEVER rewind/loop with -stream_loop or clip repetition even if fit_mode == "loop".
-    # - Stretch at most up to 1.35*PTS (~0.74x cinematic slow-mo), then smoothly extend any
-    #   remaining duration with a sub-pixel Ken Burns hold_zoom on the final high-res frame.
+    # v4.0-A Smooth Video Policy (0-Loop & 0-Judder):
+    # - motion_graphic MP4 clips NEVER get slow_mo (clean last-frame tpad if slightly short).
+    # - Stock/archive/AI video clips NEVER get juddery heavy slow-mo (speed < 0.88x):
+    #   * Case A (gap <= 1.0s AND clip_dur/target_dur >= 0.88): silky gentle slow-mo (>= 0.88x).
+    #   * Case B (short clip: gap > 1.0s OR ratio < 0.88): play at 1.0x full natural speed
+    #     (play_dur = max(0.5, clip_dur - 0.12) avoiding corrupt/black final frame), then
+    #     seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 Ken Burns zoom
+    #     for exact remaining frames (0.000s cumulative drift!).
     if source_dur >= target_sec - 0.02:
         strategy = "trim"
-    elif fit_mode == "hold_zoom":
-        strategy = "hold_zoom"
-    elif ratio <= 1.35:
-        strategy = "slow_mo"
+    elif media_type == "motion_graphic":
+        strategy = "motion_tpad"
+    elif (
+        fit_mode != "hold_zoom"
+        and gap_sec <= VIDEO_GENTLE_SLOWMO_MAX_GAP_SEC + 1e-6
+        and natural_speed_ratio >= VIDEO_GENTLE_SLOWMO_MIN_SPEED - 1e-6
+    ):
+        strategy = "gentle_slow_mo"
     else:
-        strategy = "slow_mo_hold_zoom"
+        strategy = "natural_ken_burns_tail"
 
     # Common 1080p CFR standardization filter mandated by v2 spec
     std_norm = (
@@ -1318,54 +1339,61 @@ def prepare_video_scene(
     # Apply duration fit to [vcat] -> [vfinal]
     effective_slow_factor = 1.0
     effective_active_dur = min(target_sec, source_dur)
+    tail_frames_used = 0
 
-    if strategy == "slow_mo":
-        slow_factor = min(1.35, max(1.0, ratio))
+    if strategy == "gentle_slow_mo":
+        max_gentle_pts = 1.0 / VIDEO_GENTLE_SLOWMO_MIN_SPEED
+        slow_factor = min(max_gentle_pts, max(1.0, ratio))
         effective_slow_factor = slow_factor
         effective_active_dur = min(target_sec, source_dur * slow_factor)
         filter_parts.append(
             f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
             f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
         )
-    elif strategy == "slow_mo_hold_zoom":
-        # Play clip(s) sequentially ONCE at gentle 1.35x (~0.74x speed) cinematic slow-mo,
-        # then smoothly sub-pixel Ken Burns zoom on the last high-res frame until scene end.
-        slow_factor = 1.35
-        effective_slow_factor = slow_factor
-        played_dur = min(target_sec, source_dur * slow_factor)
-        effective_active_dur = played_dur
-        played_frames = max(1, min(target_frames - 1, int(round(played_dur * fps))))
-        tail_pad_frames = max(fps, target_frames - played_frames + fps)
-        z_rate = max(0.0015, zoom_speed) / float(fps)
-        z_expr = f"min(1.0+max(0,in-{played_frames})*{z_rate:.7f},1.45)"
-        x0 = f"(W-W/{z_expr})/2"
-        x1 = f"(W+W/{z_expr})/2"
-        y0 = f"(H-H/{z_expr})/2"
-        y2 = f"(H+H/{z_expr})/2"
-        filter_parts.append(
-            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
-            f"tpad=stop_mode=clone:stop={tail_pad_frames},setpts=N/({fps}*TB),"
-            f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
-            f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
-            f"interpolation=linear:sense=source:eval=frame,"
-            f"setsar=1,format=yuv420p[vfinal]"
-        )
-    elif strategy == "hold_zoom":
-        src_frames = max(1, min(target_frames - 1, int(round(source_dur * fps))))
+    elif strategy == "motion_tpad":
+        # Zero-judder clean last-frame hold for HTML motion_graphic clips
+        src_frames = max(1, min(target_frames, int(round(source_dur * fps))))
+        tail_frames_used = max(0, target_frames - src_frames)
+        pad_frames = max(fps, tail_frames_used + fps)
         effective_active_dur = min(target_sec, source_dur)
-        tail_pad_frames = max(fps, target_frames - src_frames + fps)
-        z_rate = max(0.0015, zoom_speed) / float(fps)
-        z_expr = f"min(1.0+max(0,in-{src_frames})*{z_rate:.7f},1.6)"
+        filter_parts.append(
+            f"[vcat]tpad=stop_mode=clone:stop={pad_frames},setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
+        )
+    elif strategy == "natural_ken_burns_tail":
+        # Play video at 1.0x natural fluid speed (trimming final 0.12s guard against corrupt/black frame),
+        # then seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 Ken Burns zoom!
+        play_dur = min(source_dur, max(0.5, source_dur - VIDEO_TAIL_TRIM_SAFE_SEC))
+        play_frames = max(1, min(target_frames - 1, int(round(play_dur * fps))))
+        tail_frames = max(1, target_frames - play_frames)
+        tail_frames_used = tail_frames
+        effective_slow_factor = 1.0
+        effective_active_dur = play_frames / float(fps)
+
+        zoom_delta = max(0.02, VIDEO_KEN_BURNS_TAIL_ZOOM - 1.0)
+        denom = max(1, tail_frames - 1)
+        z_expr = f"(1.000000+({zoom_delta:.6f})*min(in/{denom},1))"
         x0 = f"(W-W/{z_expr})/2"
         x1 = f"(W+W/{z_expr})/2"
         y0 = f"(H-H/{z_expr})/2"
         y2 = f"(H+H/{z_expr})/2"
+
+        # Safety tpad before trimming ensures play_frames is always available even with slight VFR/header rounding
         filter_parts.append(
-            f"[vcat]tpad=stop_mode=clone:stop={tail_pad_frames},setpts=N/({fps}*TB),"
+            f"[vcat]tpad=stop_mode=clone:stop={fps},trim=end_frame={play_frames},"
+            f"setpts=N/({fps}*TB),split=2[vplay][vtail_src]"
+        )
+        filter_parts.append(
+            f"[vtail_src]trim=start_frame={play_frames - 1}:end_frame={play_frames},"
+            f"setpts=PTS-STARTPTS,"
+            f"loop=loop={max(0, tail_frames - 1)}:size=1:start=0,"
+            f"setpts=N/({fps}*TB),"
             f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
             f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
             f"interpolation=linear:sense=source:eval=frame,"
-            f"setsar=1,format=yuv420p[vfinal]"
+            f"setsar=1,format=yuv420p[vtail]"
+        )
+        filter_parts.append(
+            f"[vplay][vtail]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
         )
     else:
         # trim: add 1s clone safety pad in case source rounding is 1 frame shy
@@ -1400,6 +1428,8 @@ def prepare_video_scene(
     scene_meta["fit_strategy_used"] = strategy
     scene_meta["effective_video_speed"] = 1.0 / max(0.5, effective_slow_factor)
     scene_meta["effective_active_video_dur"] = effective_active_dur
+    scene_meta["ken_burns_tail_frames"] = tail_frames_used
+    scene_meta["ken_burns_tail_sec"] = tail_frames_used / float(fps)
     scene_meta["effective_clip_infos"] = clip_infos
     return scene_meta
 
@@ -1715,7 +1745,8 @@ def compute_bgm_breathing_floor_db(
     user_offset_db: float | None = None,
 ) -> float:
     """
-    Computes the BGM narration breathing floor (default -13.5 dB when `music_duck_db == -24.0`).
+    Computes the BGM narration breathing floor (v4.0-A default -16.0 dB when `music_duck_db == -24.0`,
+    landing smoothly at -25..-26 dB during speech via sidechaincompress).
     Preserves backward compatibility with UI `musicDuckDb` offsets as a safe trim.
     """
     if user_offset_db is not None:
@@ -1733,7 +1764,7 @@ def compute_bgm_breathing_floor_db(
         except (TypeError, ValueError):
             raw_trim = 0.0
     safe_trim = max(BGM_USER_TRIM_MIN_DB, min(BGM_USER_TRIM_MAX_DB, raw_trim))
-    return max(-24.0, min(-4.0, BGM_BREATHING_FLOOR_DB + safe_trim))
+    return max(-26.0, min(-6.0, BGM_BREATHING_FLOOR_DB + safe_trim))
 
 
 def format_broadcast_master_report(
@@ -1753,7 +1784,7 @@ def format_broadcast_master_report(
         final_lufs is not None
         and abs(final_lufs - target_lufs) <= 1.5
         and final_tp is not None
-        and final_tp <= target_tp + 0.25
+        and final_tp <= target_tp + 0.02
     )
     status = "YouTube Broadcast OK" if is_ok else "Check Audio Levels"
     return (
@@ -1986,6 +2017,50 @@ def build_music_ducking_volume_expr(
     )
 
 
+def build_chapter_swell_volume_expr(
+    chapter_swell_times: list[float] | None,
+    swell_db: float = BGM_CHAPTER_SWELL_DB,
+    pre_sec: float = BGM_CHAPTER_SWELL_PRE_SEC,
+    post_sec: float = BGM_CHAPTER_SWELL_POST_SEC,
+    min_active_sec: float = 0.0,
+    max_active_sec: float | None = None,
+) -> str | None:
+    """
+    v4.0-A: Builds a smooth raised-cosine bell-curve FFmpeg `volume` expression (`eval=frame`)
+    adding a cinematic +4.5 dB BGM swell across each chapter transition window `[t_ch - 0.5s, t_ch + 1.4s]`.
+    Zero duration change / 0ms sync drift; never modifies narration audio!
+    """
+    if not chapter_swell_times or swell_db <= 0.05:
+        return None
+    safe_pre = max(0.05, float(pre_sec))
+    safe_post = max(0.10, float(post_sec))
+    span = safe_pre + safe_post
+    safe_db = min(8.0, max(0.1, float(swell_db)))
+    lo_guard = max(0.0, float(min_active_sec))
+    hi_guard = float(max_active_sec) if (max_active_sec is not None and math.isfinite(max_active_sec)) else None
+
+    terms: list[str] = []
+    seen_sorted = sorted(
+        {round(float(t), 3) for t in chapter_swell_times if isinstance(t, (int, float)) and math.isfinite(float(t))}
+    )
+    for t_ch in seen_sorted:
+        win_start = max(lo_guard, t_ch - safe_pre)
+        win_end = t_ch + safe_post
+        if hi_guard is not None:
+            win_end = min(hi_guard, win_end)
+        if win_end - win_start < 0.25:
+            continue
+        actual_span = max(0.25, win_end - win_start)
+        terms.append(
+            f"between(t,{win_start:.4f},{win_end:.4f})*{safe_db:.3f}*0.5*"
+            f"(1-cos(2*PI*(t-{win_start:.4f})/{actual_span:.4f}))"
+        )
+    if not terms:
+        return None
+    db_sum = terms[0] if len(terms) == 1 else f"min({safe_db:.3f},{'+'.join(terms)})"
+    return f"pow(10,({db_sum})/20)"
+
+
 def prepare_brand_mezzanine(
     src_video: Path,
     out_path: Path,
@@ -2143,6 +2218,7 @@ def _build_broadcast_audio_filtergraph(
     music_fade_down_sec: float = 1.3,
     music_fade_up_sec: float = 1.2,
     music_outro_fade_out_sec: float = 2.5,
+    chapter_swell_times: list[float] | None = None,
     voice_loudness: dict | None = None,
     bgm_loudness_map: dict[str, dict] | None = None,
     apply_final_limiter: bool = False,
@@ -2422,6 +2498,20 @@ def _build_broadcast_audio_filtergraph(
             f"afade=t=in:st=0:d={head_fade_in:.3f}",
             f"volume='{duck_expr}':eval=frame",
         ]
+        # v4.0-A: Cinematic Chapter Music Swell (+4.5 dB smooth bell-curve at each chapter transition, 0ms drift)
+        swell_min_sec = (safe_intro_sec + max(0.2, float(music_fade_down_sec))) if safe_intro_sec > 0.05 else 0.0
+        swell_max_sec = max(swell_min_sec, min(safe_total_sec, effective_doc_end - 0.15))
+        chapter_swell_expr = build_chapter_swell_volume_expr(
+            chapter_swell_times=chapter_swell_times,
+            swell_db=BGM_CHAPTER_SWELL_DB,
+            pre_sec=BGM_CHAPTER_SWELL_PRE_SEC,
+            post_sec=BGM_CHAPTER_SWELL_POST_SEC,
+            min_active_sec=swell_min_sec,
+            max_active_sec=swell_max_sec,
+        )
+        if chapter_swell_expr:
+            music_pre_steps.append(f"volume='{chapter_swell_expr}':eval=frame")
+
         # Vocal Clarity EQ Pocket (800 Hz - 3.2 kHz) ONLY over the narration span
         eq_start = max(0.0, safe_intro_sec)
         eq_end = max(eq_start, min(safe_total_sec, effective_doc_end))
@@ -2517,6 +2607,7 @@ def build_broadcast_audio_mix_command(
     music_fade_down_sec: float = 1.3,
     music_fade_up_sec: float = 1.2,
     music_outro_fade_out_sec: float = 2.5,
+    chapter_swell_times: list[float] | None = None,
     voice_loudness: dict | None = None,
     bgm_loudness_map: dict[str, dict] | None = None,
     music_bus_out_path: Path | None = None,
@@ -2545,6 +2636,7 @@ def build_broadcast_audio_mix_command(
         music_fade_down_sec=music_fade_down_sec,
         music_fade_up_sec=music_fade_up_sec,
         music_outro_fade_out_sec=music_outro_fade_out_sec,
+        chapter_swell_times=chapter_swell_times,
         voice_loudness=voice_loudness,
         bgm_loudness_map=bgm_loudness_map,
         apply_final_limiter=False,
@@ -2591,19 +2683,18 @@ def master_audio_broadcast_2pass(
     input_wav: Path,
     output_wav: Path,
     target_i: float = BROADCAST_TARGET_LUFS,
-    target_tp: float = BROADCAST_TARGET_TP,
+    target_tp: float = BROADCAST_LOUDNORM_TP,
     target_lra: float = BROADCAST_TARGET_LRA,
     exact_duration_sec: float | None = None,
 ) -> dict:
     """
-    True 2-pass linear YouTube Broadcast Master (`-14.0 LUFS` / True Peak `<= -1.0 dBTP`).
-      Pass 1: Measures integrated LUFS, LRA, True Peak, threshold, and offset via `loudnorm`.
-      Pass 2: Runs `loudnorm=linear=true` with exact measured parameters (zero dynamic pumping!).
-              If extreme crest factor / LRA prevents strictly linear loudnorm, falls back to
-              constant measured linear gain (`volume=...dB`) + transparent `alimiter=limit=-1.1dB:level=false`
-              so there is NEVER dynamic pumping and True Peak strictly stays `<= -1.0 dBTP`.
+    True 2-pass linear YouTube Broadcast Master (`-14.0 LUFS` / True Peak `<= -1.0 dBTP` even after AAC encode):
+      Pass 1: Measures integrated LUFS, LRA, True Peak, threshold, and offset via `loudnorm` (`TP=-1.5`).
+      Pass 2: Runs `loudnorm=linear=true` (`TP=-1.5`) + transparent safety `alimiter=limit=-1.2dB:attack=5:release=50:level=false`
+              so there is zero dynamic pumping AND post-AAC TruePeak stays strictly `<= -1.0 dBTP`.
     """
     output_wav.parent.mkdir(parents=True, exist_ok=True)
+    safe_limiter_db = min(BROADCAST_FINAL_LIMITER_DB, float(target_tp))
     pass1 = measure_audio_loudness(
         ffmpeg_bin,
         input_wav,
@@ -2625,7 +2716,7 @@ def master_audio_broadcast_2pass(
             "-hide_banner",
             "-loglevel", "error",
             "-i", str(input_wav),
-            "-af", f"alimiter=limit=-1.0dB:attack=5:release=50:level=false{dur_trim}",
+            "-af", f"alimiter=limit={BROADCAST_FINAL_LIMITER_DB:.2f}dB:attack=5:release=50:level=false{dur_trim}",
             "-c:a", "pcm_s24le",
             "-ar", "48000",
             "-ac", "2",
@@ -2638,7 +2729,7 @@ def master_audio_broadcast_2pass(
         return {"pass1": pass1, "final": final_metrics, "mode": "silent_fallback"}
 
     m_i = float(pass1["input_i"])
-    m_tp = float(pass1["input_tp"]) if pass1.get("input_tp") is not None else -1.0
+    m_tp = float(pass1["input_tp"]) if pass1.get("input_tp") is not None else -1.5
     m_lra = max(0.1, float(pass1["input_lra"])) if pass1.get("input_lra") is not None else 5.0
     m_thresh = float(pass1["input_thresh"]) if pass1.get("input_thresh") is not None else -26.0
     m_offset = float(pass1["target_offset"]) if pass1.get("target_offset") is not None else 0.0
@@ -2658,7 +2749,8 @@ def master_audio_broadcast_2pass(
             f"loudnorm=I={target_i:.1f}:TP={target_tp:.1f}:LRA={target_lra:.1f}:linear=true:"
             f"measured_I={m_i:.2f}:measured_LRA={m_lra:.2f}:measured_TP={m_tp:.2f}:"
             f"measured_thresh={m_thresh:.2f}:offset={m_offset:.2f}:print_format=json,"
-            f"aresample=48000{dur_trim}"
+            f"aresample=48000,"
+            f"alimiter=limit={BROADCAST_FINAL_LIMITER_DB:.2f}dB:attack=5:release=50:level=false{dur_trim}"
         )
         cmd_p2 = [
             ffmpeg_bin,
@@ -2689,10 +2781,9 @@ def master_audio_broadcast_2pass(
     if not used_linear_loudnorm:
         # Constant measured linear gain + transparent lookahead true-peak safety limiter (zero pumping!)
         trim_db = compute_safe_gain_db(m_i, target_i, -18.0, 18.0)
-        safe_limit_db = min(-1.1, target_tp - 0.1)
         af_fb = (
             f"volume={trim_db:.3f}dB,"
-            f"alimiter=limit={safe_limit_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
+            f"alimiter=limit={safe_limiter_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
         )
         cmd_fb = [
             ffmpeg_bin,
@@ -2717,7 +2808,7 @@ def master_audio_broadcast_2pass(
             refine_db = max(-3.5, min(3.5, target_i - float(cur_i)))
             af_ref = (
                 f"volume={trim_db + refine_db:.3f}dB,"
-                f"alimiter=limit={safe_limit_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
+                f"alimiter=limit={safe_limiter_db:.2f}dB:attack=5:release=50:level=false{dur_trim}"
             )
             cmd_ref = [
                 ffmpeg_bin,
@@ -2765,15 +2856,18 @@ def run_broadcast_audio_pipeline(
     music_fade_down_sec: float = 1.3,
     music_fade_up_sec: float = 1.2,
     music_outro_fade_out_sec: float = 2.5,
+    chapter_swell_times: list[float] | None = None,
     emit_logs: bool = True,
     music_bus_out_path: Path | None = None,
 ) -> dict:
     """
-    Executes the full v3.9-B 4-stage broadcast audio mastering pipeline:
+    Executes the full v3.9-B + v4.0-A 4-stage broadcast audio mastering pipeline:
       1) Source narration LUFS measurement + proactive health check (`[AUDIO-WARN]`)
       2) Multi-bus broadcast mix (Voice -15.5 LUFS + Auto-Norm BGM -15.5 LUFS +
-         Vocal EQ 1800Hz/-4dB + Breathing Sidechain + SFX/Bridges) -> `mixed_audio.wav`
-      3) True 2-pass linear YouTube Broadcast Master (-14.0 LUFS / <= -1.0 dBTP) -> `mastered_audio.wav`
+         -16.0 dB breathing floor + +4.5 dB Chapter Music Swell + Vocal EQ 1800Hz/-4dB +
+         Breathing Sidechain + SFX/Bridges) -> `mixed_audio.wav`
+      3) True 2-pass linear YouTube Broadcast Master (-14.0 LUFS / TP=-1.5 + -1.2dB safety alimiter
+         for guaranteed post-AAC True Peak <= -1.0 dBTP) -> `mastered_audio.wav`
       4) Returns mastered path, loudness stats, warnings, and `[AUDIO-MASTER]` summary line.
     """
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -2811,6 +2905,7 @@ def run_broadcast_audio_pipeline(
         music_fade_down_sec=music_fade_down_sec,
         music_fade_up_sec=music_fade_up_sec,
         music_outro_fade_out_sec=music_outro_fade_out_sec,
+        chapter_swell_times=chapter_swell_times,
         voice_loudness=voice_loudness,
         music_bus_out_path=music_bus_out_path,
     )
@@ -2821,7 +2916,7 @@ def run_broadcast_audio_pipeline(
         input_wav=mixed_wav,
         output_wav=mastered_wav,
         target_i=BROADCAST_TARGET_LUFS,
-        target_tp=BROADCAST_TARGET_TP,
+        target_tp=BROADCAST_LOUDNORM_TP,
         target_lra=BROADCAST_TARGET_LRA,
         exact_duration_sec=total_video_sec,
     )
@@ -3477,7 +3572,7 @@ def main() -> None:
         print(
             f"Fon Muzigi   : {len(valid_music_tracks)} parca (Oto -15.5 LUFS) | "
             f"Intro/Outro {music_intro_full_db:.1f} dB -> Nefes {eff_breathing_floor:.1f} dB / "
-            f"Sidechain -22..-24 dB (Vocal EQ 1.8kHz -4dB) -> Fade-Out {music_outro_fade_out_sec:.1f}s",
+            f"Sidechain -25..-26 dB (Vocal EQ 1.8kHz -4dB + Chapter Swell +{BGM_CHAPTER_SWELL_DB:.1f} dB) -> Fade-Out {music_outro_fade_out_sec:.1f}s",
             flush=True,
         )
     if valid_real_sfx_events:
@@ -4084,6 +4179,13 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(transition_audio_bridges)} gecis ses koprusu")
             if valid_sfx_events:
                 mix_desc_parts.append(f"{len(valid_sfx_events)} sentetik SFX")
+            chapter_swell_times = [
+                round(float(tr["start_sec"]) + actual_intro_sec, 4)
+                for tr in planned_transitions
+                if tr.get("reason") == "chapter_start"
+            ]
+            if chapter_swell_times and valid_music_tracks:
+                mix_desc_parts.append(f"{len(chapter_swell_times)} bolum basi muzik dalgasi (+{BGM_CHAPTER_SWELL_DB:.1f} dB)")
             print(
                 f"\nTum dilimler kayipsiz (-c:v copy) birlestiriliyor ve {' + '.join(mix_desc_parts)} "
                 f"uygulaniyor (48kHz Stereo 320k AAC)...",
@@ -4107,6 +4209,7 @@ def main() -> None:
                 music_fade_down_sec=music_fade_down_sec,
                 music_fade_up_sec=music_fade_up_sec,
                 music_outro_fade_out_sec=music_outro_fade_out_sec,
+                chapter_swell_times=chapter_swell_times,
                 emit_logs=True,
             )
             mux_cmd = build_final_video_audio_mux_command(

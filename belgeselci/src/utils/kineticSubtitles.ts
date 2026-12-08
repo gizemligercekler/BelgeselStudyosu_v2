@@ -238,6 +238,18 @@ function computeWordWeight(token: string): number {
 }
 
 /**
+ * v4.0-A: Cleans common Deepgram Turkish era abbreviation glitches in kinetic subtitles:
+ * standalone word `MO` / `MÖ` -> `M.Ö.`, `MS` -> `M.S.` (strict word boundary, preserving words like MODERN/OSMAN).
+ */
+export function cleanDeepgramTurkishAbbreviations(raw: string): string {
+  const s = String(raw ?? '');
+  if (!s) return s;
+  return s
+    .replace(/(?<![A-Za-zÇĞİÖŞÜçğıöşü])M[ÖO]\.?(?![A-Za-zÇĞİÖŞÜçğıöşü])/g, 'M.Ö.')
+    .replace(/(?<![A-Za-zÇĞİÖŞÜçğıöşü])MS\.?(?![A-Za-zÇĞİÖŞÜçğıöşü])/g, 'M.S.');
+}
+
+/**
  * Extracts word-level timestamps from transcript segments.
  * - Uses native Deepgram `words[]` timestamps with millisecond precision when available.
  * - Automatically falls back to deterministic character-length weighted 0-AI interpolation
@@ -263,7 +275,7 @@ export function extractTimedWordsFromSegments(
 
     for (const w of nativeWords) {
       if (!w) continue;
-      const text = String(w.punctuated_word || w.word || '').trim();
+      const text = cleanDeepgramTurkishAbbreviations(String(w.punctuated_word || w.word || '').trim());
       const rawStart = Number(w.start);
       const rawEnd = Number(w.end);
       if (!text || !Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
@@ -284,9 +296,11 @@ export function extractTimedWordsFromSegments(
     }
 
     // 0-AI deterministic character-length weighted interpolation fallback
-    const cleanText = String(seg.text || '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const cleanText = cleanDeepgramTurkishAbbreviations(
+      String(seg.text || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
     if (!cleanText) continue;
 
     const rawTokens = cleanText.split(' ').filter(Boolean);
