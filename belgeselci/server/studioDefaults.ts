@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 
 export type StudioKineticSubtitleMode = 'off' | 'highlights' | 'all';
+export type StudioBrandIntroPlacement = 'after_hook' | 'start';
 export type StudioLlmProviderMode =
   | 'gemini'
   | 'custom_openai'
@@ -18,6 +19,7 @@ export interface StudioDefaults {
   realSfxMasterDb: number;
   brandIntroEnabled: boolean;
   brandIntroSec: number;
+  brandIntroPlacement?: StudioBrandIntroPlacement;
   brandOutroEnabled: boolean;
   brandOutroSec: number;
   brandMusicEnabled: boolean;
@@ -51,6 +53,7 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   realSfxMasterDb: -14,
   brandIntroEnabled: true,
   brandIntroSec: 5,
+  brandIntroPlacement: 'after_hook',
   brandOutroEnabled: true,
   brandOutroSec: 10,
   brandMusicEnabled: true,
@@ -122,6 +125,9 @@ export function sanitizeStudioDefaultsPatch(
     if (Number.isFinite(n)) {
       out.brandIntroSec = Math.round(Math.max(3, Math.min(8, n)) * 10) / 10;
     }
+  }
+  if (obj.brandIntroPlacement === 'after_hook' || obj.brandIntroPlacement === 'start') {
+    out.brandIntroPlacement = obj.brandIntroPlacement;
   }
   if (typeof obj.brandOutroEnabled === 'boolean') {
     out.brandOutroEnabled = obj.brandOutroEnabled;

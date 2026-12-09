@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Brand Intro v3 — Premium Obsidian &amp; Liquid Gold — BelgeselStudyosu</title>
+<title>Brand Intro v4.2-A — Dynamic Living Medallion &amp; Liquid Gold — BelgeselStudyosu</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -90,6 +90,7 @@
       0 0 0 10px rgba(217, 155, 38, 0.08),
       0 28px 80px rgba(0, 0, 0, 0.86),
       0 0 90px rgba(235, 174, 58, 0.24);
+    will-change: filter, box-shadow;
   }
 
   .logo-img-wrap {
@@ -242,7 +243,7 @@
         </g>
       </svg>
 
-      <div class="logo-disc">
+      <div id="logoDisc" class="logo-disc">
         <div class="logo-img-wrap">
           <canvas id="fallbackEmblem" width="444" height="444"></canvas>
           <img id="brandLogo" alt="" src="{{SCENE_IMAGE}}" />
@@ -646,62 +647,117 @@
     const time = Math.max(0, Number(t) || 0);
     const norm = clamp01(time / dur);
 
+    // 3-phase universal luxury choreography (v4.2-A, 100% deterministic from t & dur):
+    //   Phase 1 Entry  (0.0s -> 1.2s):     ease-out scale 0.82 -> 1.00 + gentle brightness lift + staggered gold rings
+    //   Phase 2 Focus  (1.2s -> T-0.9s):   living slow push-in 1.00 -> 1.08 + diagonal shimmer sweep + breathing warm glow
+    //   Phase 3 Exit   (T-0.9s -> T):      cinematic zoom-dissolve 1.08 -> 1.16 + soft opacity -> 0
+    const entryEnd = Math.min(1.2, dur * 0.32);
+    const exitDur = Math.min(0.9, dur * 0.28);
+    const exitStart = Math.max(entryEnd + 0.1, dur - exitDur);
+
+    const entryP = easeOutCubic(clamp01(time / Math.max(0.1, entryEnd)));
+    const focusRaw = clamp01((time - entryEnd) / Math.max(0.1, exitStart - entryEnd));
+    const focusSmooth = lerp(focusRaw, easeInOutCubic(focusRaw), 0.35);
+    const exitRaw = time > exitStart ? clamp01((time - exitStart) / Math.max(0.1, dur - exitStart)) : 0;
+    const exitEase = easeInOutCubic(exitRaw);
+    const exitDissolve = time > exitStart ? smoothstep(exitStart, dur, time) : 0;
+
+    let scale;
+    if (time <= entryEnd) {
+      scale = lerp(0.82, 1.00, entryP);
+    } else if (time <= exitStart) {
+      scale = lerp(1.00, 1.08, focusSmooth);
+    } else {
+      scale = lerp(1.08, 1.16, exitEase);
+    }
+
     drawBackground(time, dur);
     drawForeground(time, dur);
 
-    // Majestic slow scale rise: 0.84 -> 1.04
-    const fadeInP = easeOutCubic(clamp01(time / 0.88));
-    const scaleP = easeOutCubic(clamp01(time / Math.max(1.0, dur - 0.25)));
-    const scale = lerp(0.84, 1.04, scaleP);
-    const ty = lerp(10, -4, easeOutCubic(norm));
+    const enterAlpha = easeOutCubic(clamp01(time / Math.max(0.1, entryEnd * 0.85)));
+    const rigOpacity = enterAlpha * (1 - exitDissolve);
+    const ty = lerp(12, 0, entryP) - focusSmooth * 4 - exitEase * 4;
+    const warmBreath = 0.5 + 0.5 * Math.sin((time - entryEnd) * 2.1 + 0.4);
+    const focusActive = smoothstep(entryEnd * 0.75, entryEnd + 0.2, time) * (1 - exitDissolve);
+    const brightness = lerp(0.58, 1.0, entryP) + 0.06 * warmBreath * focusActive + 0.08 * exitDissolve;
+    const exitBlurPx = exitDissolve * 3.2;
 
     const logoRig = document.getElementById("logoRig");
     if (logoRig) {
-      logoRig.style.opacity = fadeInP.toFixed(4);
+      logoRig.style.opacity = clamp01(rigOpacity).toFixed(4);
       logoRig.style.transform = `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(5)})`;
     }
 
-    // Slow, dignified opposite rotations for ancient astronomical rings
+    const logoDisc = document.getElementById("logoDisc");
+    if (logoDisc) {
+      const glowRadius = 86 + 34 * warmBreath * focusActive + 24 * exitDissolve;
+      const glowAlpha = (0.20 + 0.16 * warmBreath * focusActive) * enterAlpha * (1 - exitDissolve * 0.65);
+      const rimAlpha = 0.56 + 0.22 * warmBreath * focusActive;
+      logoDisc.style.filter = exitBlurPx > 0.05
+        ? `brightness(${brightness.toFixed(3)}) blur(${exitBlurPx.toFixed(2)}px)`
+        : `brightness(${brightness.toFixed(3)})`;
+      logoDisc.style.boxShadow =
+        `0 0 0 1.5px rgba(248, 210, 128, ${rimAlpha.toFixed(3)}), ` +
+        `0 0 0 10px rgba(217, 155, 38, ${(0.07 + 0.05 * warmBreath * focusActive).toFixed(3)}), ` +
+        `0 28px 80px rgba(0, 0, 0, 0.86), ` +
+        `0 0 ${glowRadius.toFixed(1)}px rgba(235, 174, 58, ${glowAlpha.toFixed(3)})`;
+    }
+
+    // Staggered golden halo rings opening during 0.0s -> 1.2s, counter-rotating & expanding gently on exit
+    const innerOpenP = easeOutCubic(clamp01((time - entryEnd * 0.10) / Math.max(0.1, entryEnd * 0.72)));
+    const outerOpenP = easeOutCubic(clamp01((time - entryEnd * 0.24) / Math.max(0.1, entryEnd * 0.76)));
+    const innerRingScale = lerp(0.76, 1.00, innerOpenP) + 0.03 * focusSmooth + 0.07 * exitEase;
+    const outerRingScale = lerp(0.70, 1.00, outerOpenP) + 0.04 * focusSmooth + 0.10 * exitEase;
+
     const outerRing = document.getElementById("outerRingGroup");
     const innerRing = document.getElementById("innerRingGroup");
     if (outerRing) {
-      outerRing.setAttribute("transform", `rotate(${(time * 5.2).toFixed(2)} 390 390)`);
+      const outerDeg = time * 5.2;
+      outerRing.setAttribute(
+        "transform",
+        `translate(390 390) rotate(${outerDeg.toFixed(2)}) scale(${outerRingScale.toFixed(4)}) translate(-390 -390)`
+      );
+      outerRing.style.opacity = clamp01(outerOpenP * (1 - exitDissolve * 0.92)).toFixed(4);
     }
     if (innerRing) {
-      innerRing.setAttribute("transform", `rotate(${(-time * 7.8).toFixed(2)} 390 390)`);
+      const innerDeg = -time * 7.8;
+      innerRing.setAttribute(
+        "transform",
+        `translate(390 390) rotate(${innerDeg.toFixed(2)}) scale(${innerRingScale.toFixed(4)}) translate(-390 -390)`
+      );
+      innerRing.style.opacity = clamp01(innerOpenP * (1 - exitDissolve * 0.88)).toFixed(4);
     }
 
-    // Soft breathing radial aura behind medallion
+    // Warm breathing golden corona behind medallion
     const aura = document.getElementById("logoAura");
     if (aura) {
-      const pulse = 0.82 + 0.18 * Math.sin(time * 1.7);
-      aura.style.opacity = (fadeInP * pulse).toFixed(3);
-      aura.style.transform = `scale(${(0.96 + 0.06 * pulse).toFixed(4)})`;
+      const pulse = 0.78 + 0.22 * warmBreath;
+      aura.style.opacity = clamp01(enterAlpha * pulse * (1 - exitDissolve * 0.90)).toFixed(3);
+      aura.style.transform = `scale(${(lerp(0.84, 1.00, entryP) + 0.08 * pulse * focusActive + 0.12 * exitEase).toFixed(4)})`;
     }
 
-    // Liquid-gold metallic specular glint sweep across the channel logo
+    // Deterministic diagonal golden shimmer sweep across the medallion during Focus & Breathe (1.2s -> T-0.9s)
     const glint = document.getElementById("glintSweep");
     if (glint) {
-      const gStart = Math.min(1.1, dur * 0.22);
-      const gEnd = Math.min(dur - 0.65, gStart + Math.min(1.85, dur * 0.38));
+      const gStart = entryEnd + 0.12;
+      const gEnd = Math.max(gStart + 0.75, exitStart - 0.10);
       if (time >= gStart && time <= gEnd) {
         const gp = easeInOutCubic((time - gStart) / Math.max(0.2, gEnd - gStart));
-        const tx = lerp(-150, 680, gp);
-        const ga = Math.sin(gp * Math.PI) * 0.92;
-        glint.style.opacity = ga.toFixed(3);
+        const tx = lerp(-160, 700, gp);
+        const ga = Math.sin(gp * Math.PI) * 0.94 * (1 - exitDissolve);
+        glint.style.opacity = clamp01(ga).toFixed(3);
         glint.style.transform = `translate3d(${tx.toFixed(1)}px, 0, 0) rotate(26deg)`;
       } else {
         glint.style.opacity = "0";
       }
     }
 
-    // Graceful fade-out over the final 0.50s
+    // Seamless cinematic fade-to-black curtain aligned with the zoom-dissolve exit (T-0.9s -> T)
     const curtain = document.getElementById("fadeCurtain");
     if (curtain) {
-      const fadeDur = Math.min(0.5, dur * 0.22);
-      const fadeStart = Math.max(0, dur - fadeDur);
-      const fadeOut = time > fadeStart ? smoothstep(fadeStart, dur, time) : 0;
-      curtain.style.opacity = fadeOut.toFixed(4);
+      const curtainStart = Math.max(exitStart + exitDur * 0.18, dur - Math.min(0.75, exitDur));
+      const fadeOut = time > curtainStart ? smoothstep(curtainStart, dur, time) : 0;
+      curtain.style.opacity = clamp01(fadeOut).toFixed(4);
     }
   };
 

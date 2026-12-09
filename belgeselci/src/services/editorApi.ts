@@ -3269,6 +3269,7 @@ export async function startFinalProjectRender(
     subtitlesSrt?: string | null;
     chaptersAss?: string | null;
     kineticSubtitlesAss?: string | null;
+    introPlacement?: 'start' | 'after_hook';
     cpu?: boolean;
     noSfx?: boolean;
     noAiAudio?: boolean;
@@ -3686,6 +3687,8 @@ export interface BrandRenderClipsResponse {
   outroVideoPath: string | null;
   introCached: boolean;
   outroCached: boolean;
+  introTemplateHash?: string;
+  outroTemplateHash?: string;
   introSec: number;
   outroSec: number;
 }

@@ -185,9 +185,12 @@ export interface BrandMusicTrackInfo {
   url: string;
 }
 
+export type BrandIntroPlacement = 'after_hook' | 'start';
+
 export interface BrandPackagingConfig {
   introEnabled: boolean;
   introSec: number;
+  introPlacement?: BrandIntroPlacement;
   introVideoPath?: string | null;
   outroEnabled: boolean;
   outroSec: number;
@@ -207,6 +210,7 @@ export interface BrandPackagingConfig {
 export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
   introEnabled: false,
   introSec: 5,
+  introPlacement: 'after_hook',
   introVideoPath: null,
   outroEnabled: false,
   outroSec: 10,
@@ -231,6 +235,7 @@ export interface StudioDefaults {
   realSfxMasterDb: number;
   brandIntroEnabled: boolean;
   brandIntroSec: number;
+  brandIntroPlacement?: BrandIntroPlacement;
   brandOutroEnabled: boolean;
   brandOutroSec: number;
   brandMusicEnabled: boolean;
@@ -263,6 +268,7 @@ export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   realSfxMasterDb: -14,
   brandIntroEnabled: true,
   brandIntroSec: 5,
+  brandIntroPlacement: 'after_hook',
   brandOutroEnabled: true,
   brandOutroSec: 10,
   brandMusicEnabled: true,

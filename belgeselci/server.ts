@@ -23654,11 +23654,16 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         subtitlesSrt?: string | null;
         chaptersAss?: string | null;
         kineticSubtitlesAss?: string | null;
+        introPlacement?: 'start' | 'after_hook';
         cpu?: boolean;
         noSfx?: boolean;
         noAiAudio?: boolean;
         workers?: number;
       };
+      let resolvedIntroPlacement: 'start' | 'after_hook' =
+        body.introPlacement === 'start' || body.introPlacement === 'after_hook'
+          ? body.introPlacement
+          : 'after_hook';
 
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
@@ -23705,6 +23710,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           !Array.isArray(timelineToSave.brandPackaging)
         ) {
           const bp = { ...(timelineToSave.brandPackaging as Record<string, unknown>) };
+          if (body.introPlacement === 'start' || body.introPlacement === 'after_hook') {
+            resolvedIntroPlacement = body.introPlacement;
+          } else if (bp.introPlacement === 'start' || bp.introPlacement === 'after_hook') {
+            resolvedIntroPlacement = bp.introPlacement;
+          }
+          bp.introPlacement = resolvedIntroPlacement;
           if (Array.isArray(bp.musicTracks)) {
             bp.musicTracks = bp.musicTracks
               .map((entry) => {
@@ -23800,6 +23811,20 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             return;
           }
         }
+        const existingBp =
+          existingTimeline.brandPackaging &&
+          typeof existingTimeline.brandPackaging === 'object' &&
+          !Array.isArray(existingTimeline.brandPackaging)
+            ? (existingTimeline.brandPackaging as Record<string, unknown>)
+            : null;
+        if (
+          body.introPlacement !== 'start' &&
+          body.introPlacement !== 'after_hook' &&
+          existingBp &&
+          (existingBp.introPlacement === 'start' || existingBp.introPlacement === 'after_hook')
+        ) {
+          resolvedIntroPlacement = existingBp.introPlacement;
+        }
         enrichTimelineSceneTransitionMeta(existingTimeline);
         if (shouldPersistExisting || Array.isArray(existingTimeline.scenes)) {
           await writeJsonFileAtomic(timelinePath, existingTimeline);
@@ -23836,7 +23861,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      const pyArgs: string[] = ['--timeline', timelinePath];
+      const pyArgs: string[] = ['--timeline', timelinePath, '--intro-placement', resolvedIntroPlacement];
       if (body.cpu === true) pyArgs.push('--cpu');
       if (body.noSfx === true) pyArgs.push('--no-sfx');
       if (body.noAiAudio === true) pyArgs.push('--no-ai-audio');
@@ -24872,6 +24897,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     logoFilename?: string;
     introEnabled: boolean;
     introSec: number;
+    introPlacement: 'after_hook' | 'start';
     outroEnabled: boolean;
     outroSec: number;
     outroTitle: string;
@@ -24888,6 +24914,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   const DEFAULT_PERSISTED_BRAND_CONFIG: PersistedBrandConfig = {
     introEnabled: true,
     introSec: 5,
+    introPlacement: 'after_hook',
     outroEnabled: true,
     outroSec: 10,
     outroTitle: 'İzlediğiniz için teşekkürler',
@@ -24915,6 +24942,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ...DEFAULT_PERSISTED_BRAND_CONFIG,
         ...(parsed && typeof parsed === 'object' ? parsed : {}),
         introSec: Math.max(3, Math.min(8, Number(parsed?.introSec ?? 5) || 5)),
+        introPlacement: parsed?.introPlacement === 'start' ? 'start' : 'after_hook',
         outroSec: Math.max(5, Math.min(15, Number(parsed?.outroSec ?? 10) || 10)),
         musicDuckDb: Math.max(-30, Math.min(-18, Number(parsed?.musicDuckDb ?? -24) || -24)),
         musicIntroFullDb: Math.max(-12, Math.min(0, Number(parsed?.musicIntroFullDb ?? -1.5))),
@@ -25069,6 +25097,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             typeof sdOverrides.brandIntroSec === 'number'
               ? sdOverrides.brandIntroSec
               : config.introSec,
+          introPlacement:
+            sdOverrides.brandIntroPlacement === 'start' ||
+            sdOverrides.brandIntroPlacement === 'after_hook'
+              ? sdOverrides.brandIntroPlacement
+              : config.introPlacement,
           outroEnabled: Boolean(logo) ? prefOutro : false,
           outroSec:
             typeof sdOverrides.brandOutroSec === 'number'
@@ -25351,6 +25384,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ...(typeof body.introSec === 'number' && Number.isFinite(body.introSec)
           ? { introSec: Math.max(3, Math.min(8, Math.round(body.introSec * 10) / 10)) }
           : {}),
+        ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'
+          ? { introPlacement: body.introPlacement }
+          : {}),
         ...(typeof body.outroEnabled === 'boolean' ? { outroEnabled: body.outroEnabled } : {}),
         ...(typeof body.outroSec === 'number' && Number.isFinite(body.outroSec)
           ? { outroSec: Math.max(5, Math.min(15, Math.round(body.outroSec * 10) / 10)) }
@@ -25386,6 +25422,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
         ...(typeof body.introEnabled === 'boolean' ? { brandIntroEnabled: next.introEnabled } : {}),
         ...(typeof body.introSec === 'number' ? { brandIntroSec: next.introSec } : {}),
+        ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'
+          ? { brandIntroPlacement: next.introPlacement }
+          : {}),
         ...(typeof body.outroEnabled === 'boolean' ? { brandOutroEnabled: next.outroEnabled } : {}),
         ...(typeof body.outroSec === 'number' ? { brandOutroSec: next.outroSec } : {}),
         ...(typeof body.musicEnabled === 'boolean' ? { brandMusicEnabled: next.musicEnabled } : {}),
@@ -25440,8 +25479,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
       const introTemplateFile = path.resolve(WORKSPACE_ROOT, 'motion-engine', 'templates', 'brand_intro.html');
       const outroTemplateFile = path.resolve(WORKSPACE_ROOT, 'motion-engine', 'templates', 'brand_outro.html');
-      const introTplStat = await fsp.stat(introTemplateFile).catch(() => null);
-      const outroTplStat = await fsp.stat(outroTemplateFile).catch(() => null);
+      const hashTemplatePrefix = async (filePath: string): Promise<string> => {
+        try {
+          const bytes = await fsp.readFile(filePath);
+          return crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 12);
+        } catch {
+          return 'missing';
+        }
+      };
+      const [introTplHash, outroTplHash] = await Promise.all([
+        hashTemplatePrefix(introTemplateFile),
+        hashTemplatePrefix(outroTemplateFile),
+      ]);
 
       let introVideoPath: string | null = null;
       let introCached = false;
@@ -25450,17 +25499,31 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 'v3',
+              v: 'v4.2-A',
               logoHash,
               introSec,
-              tplMtime: introTplStat ? Math.round(introTplStat.mtimeMs) : 0,
+              tplHash: introTplHash,
             })
           )
           .digest('hex')
           .slice(0, 12);
         const introOut = path.join(BRAND_CACHE_DIR, `brand_intro_${introKey}.mp4`);
+        const introMetaPath = path.join(BRAND_CACHE_DIR, `brand_intro_${introKey}.meta.json`);
         const existingStat = await fsp.stat(introOut).catch(() => null);
-        if (!force && existingStat && existingStat.isFile() && existingStat.size > 10_000) {
+        const existingMetaRaw = await fsp.readFile(introMetaPath, 'utf-8').catch(() => '');
+        let metaValid = false;
+        if (existingMetaRaw) {
+          try {
+            const parsedMeta = JSON.parse(existingMetaRaw) as { tplHash?: string; logoHash?: string; introSec?: number };
+            metaValid =
+              parsedMeta.tplHash === introTplHash &&
+              parsedMeta.logoHash === logoHash &&
+              Number(parsedMeta.introSec) === introSec;
+          } catch {
+            metaValid = false;
+          }
+        }
+        if (!force && existingStat && existingStat.isFile() && existingStat.size > 10_000 && metaValid) {
           introVideoPath = introOut;
           introCached = true;
         } else {
@@ -25491,6 +25554,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             });
             return;
           }
+          await fsp
+            .writeFile(
+              introMetaPath,
+              JSON.stringify({ v: 'v4.2-A', tplHash: introTplHash, logoHash, introSec }, null, 2),
+              'utf-8'
+            )
+            .catch(() => undefined);
           introVideoPath = introOut;
           introCached = false;
         }
@@ -25503,19 +25573,41 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 'v4.1-B',
+              v: 'v4.2-A',
               logoHash,
               outroSec,
               outroTitle,
               outroSubtitle,
-              tplMtime: outroTplStat ? Math.round(outroTplStat.mtimeMs) : 0,
+              tplHash: outroTplHash,
             })
           )
           .digest('hex')
           .slice(0, 12);
         const outroOut = path.join(BRAND_CACHE_DIR, `brand_outro_${outroKey}.mp4`);
+        const outroMetaPath = path.join(BRAND_CACHE_DIR, `brand_outro_${outroKey}.meta.json`);
         const existingStat = await fsp.stat(outroOut).catch(() => null);
-        if (!force && existingStat && existingStat.isFile() && existingStat.size > 10_000) {
+        const existingMetaRaw = await fsp.readFile(outroMetaPath, 'utf-8').catch(() => '');
+        let metaValid = false;
+        if (existingMetaRaw) {
+          try {
+            const parsedMeta = JSON.parse(existingMetaRaw) as {
+              tplHash?: string;
+              logoHash?: string;
+              outroSec?: number;
+              outroTitle?: string;
+              outroSubtitle?: string;
+            };
+            metaValid =
+              parsedMeta.tplHash === outroTplHash &&
+              parsedMeta.logoHash === logoHash &&
+              Number(parsedMeta.outroSec) === outroSec &&
+              parsedMeta.outroTitle === outroTitle &&
+              parsedMeta.outroSubtitle === outroSubtitle;
+          } catch {
+            metaValid = false;
+          }
+        }
+        if (!force && existingStat && existingStat.isFile() && existingStat.size > 10_000 && metaValid) {
           outroVideoPath = outroOut;
           outroCached = true;
         } else {
@@ -25548,6 +25640,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             });
             return;
           }
+          await fsp
+            .writeFile(
+              outroMetaPath,
+              JSON.stringify(
+                { v: 'v4.2-A', tplHash: outroTplHash, logoHash, outroSec, outroTitle, outroSubtitle },
+                null,
+                2
+              ),
+              'utf-8'
+            )
+            .catch(() => undefined);
           outroVideoPath = outroOut;
           outroCached = false;
         }
@@ -25559,6 +25662,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         outroVideoPath,
         introCached,
         outroCached,
+        introTemplateHash: introTplHash,
+        outroTemplateHash: outroTplHash,
         introSec: introEnabled ? introSec : 0,
         outroSec: outroEnabled ? outroSec : 0,
       });

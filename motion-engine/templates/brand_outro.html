@@ -1451,21 +1451,31 @@
       bellBtn.style.background = bellLit > 0.55
         ? "linear-gradient(135deg, #FF1A47 0%, #FF0033 60%, #D90026 100%)"
         : mixRgba(255, 255, 255, 0.10, 255, 0, 51, 0.95, bellLit);
+      bellBtn.style.color = "#FFFFFF";
       bellBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 255, 255, 0.85, bellLit);
       bellBtn.style.boxShadow = bellLit > 0.02 ? `0 0 ${(24 * bellLit).toFixed(1)}px rgba(255, 0, 51, ${(0.65 * bellLit).toFixed(3)})` : "none";
     }
 
-    // ★ Katıl golden highlight
+    // ★ Katıl golden active state — crisp high-contrast dark obsidian ink (#141008) on rich gold
     const joinBtn = document.getElementById("outroJoinBtn");
     if (joinBtn) {
-      const jp = time >= tJoinShine && time <= tJoinShine + 0.85 ? Math.sin(clamp01((time - tJoinShine) / 0.85) * Math.PI) : 0;
-      const jl = time > tJoinShine + 0.85 ? 0.55 : smoothstep(tJoinShine, tJoinShine + 0.35, time) * 0.55;
-      const jk = Math.max(jp, jl);
-      joinBtn.style.background = mixRgba(255, 255, 255, 0.10, 255, 204, 62, 0.94, jk);
-      joinBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 244, 192, 0.96, jk);
-      joinBtn.style.color = mixRgb(255, 255, 255, 18, 15, 10, jk);
-      joinBtn.style.transform = `scale(${(1 + 0.06 * jp).toFixed(4)})`;
-      joinBtn.style.boxShadow = jk > 0.02 ? `0 0 ${(20 * jk).toFixed(1)}px rgba(255, 200, 56, ${(0.45 * jk).toFixed(3)})` : "none";
+      const jp = time >= tJoinShine && time <= tJoinShine + 0.65 ? Math.sin(clamp01((time - tJoinShine) / 0.65) * Math.PI) : 0;
+      const jk = smoothstep(tJoinShine - 0.02, tJoinShine + 0.26, time);
+      const isGoldActive = jk >= 0.45;
+      joinBtn.style.background = isGoldActive
+        ? "linear-gradient(135deg, #FFE07D 0%, #F5BC38 56%, #E39D16 100%)"
+        : mixRgba(255, 255, 255, 0.10, 245, 188, 56, 0.98, jk);
+      joinBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 246, 204, 0.98, jk);
+      joinBtn.style.color = isGoldActive ? "#141008" : "#FFFFFF";
+      joinBtn.style.fontWeight = "700";
+      joinBtn.style.textShadow = "none";
+      const joinIcon = joinBtn.querySelector("svg");
+      if (joinIcon) {
+        joinIcon.style.color = isGoldActive ? "#141008" : "#FFFFFF";
+        joinIcon.style.fill = isGoldActive ? "#141008" : "#FFFFFF";
+      }
+      joinBtn.style.transform = `scale(${(1 + 0.07 * jp).toFixed(4)})`;
+      joinBtn.style.boxShadow = jk > 0.02 ? `0 0 ${(22 * jk).toFixed(1)}px rgba(245, 188, 56, ${(0.52 * jk).toFixed(3)})` : "none";
     }
 
     // 👍 Beğen red ignition
@@ -1474,16 +1484,20 @@
       const lk = smoothstep(tLikeClick - 0.02, tLikeClick + 0.22, time);
       likeBtn.style.transform = `scale(${springClickScale(time, tLikeClick).toFixed(4)})`;
       likeBtn.style.background = lk > 0.6 ? "linear-gradient(135deg, #FF1A47 0%, #FF0033 55%, #D90026 100%)" : mixRgba(255, 255, 255, 0.10, 255, 0, 51, 0.95, lk);
+      likeBtn.style.color = "#FFFFFF";
+      likeBtn.style.textShadow = lk > 0.5 ? "0 1px 2px rgba(0, 0, 0, 0.35)" : "none";
       likeBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 255, 255, 0.82, lk);
       likeBtn.style.boxShadow = lk > 0.02 ? `0 0 ${(22 * lk).toFixed(1)}px rgba(255, 0, 51, ${(0.56 * lk).toFixed(3)})` : "none";
     }
 
-    // 🔥 Hype'la fiery ignition
+    // 🔥 Hype'la fiery ignition (deep crimson-ember gradient for strong white text contrast)
     const hypeBtn = document.getElementById("outroHypeBtn");
     if (hypeBtn) {
       const hk = smoothstep(tHypeClick - 0.02, tHypeClick + 0.22, time);
       hypeBtn.style.transform = `scale(${springClickScale(time, tHypeClick).toFixed(4)})`;
-      hypeBtn.style.background = hk > 0.6 ? "linear-gradient(135deg, #FF0033 0%, #FF5500 54%, #FFB800 100%)" : mixRgba(255, 255, 255, 0.10, 255, 58, 12, 0.95, hk);
+      hypeBtn.style.background = hk > 0.6 ? "linear-gradient(135deg, #E6002B 0%, #D93800 54%, #B84200 100%)" : mixRgba(255, 255, 255, 0.10, 224, 52, 10, 0.96, hk);
+      hypeBtn.style.color = "#FFFFFF";
+      hypeBtn.style.textShadow = hk > 0.5 ? "0 1px 3px rgba(0, 0, 0, 0.45)" : "none";
       hypeBtn.style.borderColor = mixRgba(255, 255, 255, 0.24, 255, 238, 174, 0.92, hk);
       hypeBtn.style.boxShadow = hk > 0.02 ? `0 0 ${(24 * hk).toFixed(1)}px rgba(255, 86, 0, ${(0.58 * hk).toFixed(3)})` : "none";
     }

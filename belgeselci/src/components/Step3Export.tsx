@@ -391,6 +391,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           setBrandConfig((prev) => ({
             ...prev,
             ...status.defaults,
+            introPlacement:
+              status.defaults.introPlacement === 'start' ? 'start' : 'after_hook',
             musicTracks:
               Array.isArray(status.defaults.musicTracks) && status.defaults.musicTracks.length > 0
                 ? status.defaults.musicTracks
@@ -475,6 +477,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       const defaultsPatch: Partial<StudioDefaults> = {};
       if (typeof patch.introEnabled === 'boolean') defaultsPatch.brandIntroEnabled = patch.introEnabled;
       if (typeof patch.introSec === 'number') defaultsPatch.brandIntroSec = patch.introSec;
+      if (patch.introPlacement === 'after_hook' || patch.introPlacement === 'start') {
+        defaultsPatch.brandIntroPlacement = patch.introPlacement;
+      }
       if (typeof patch.outroEnabled === 'boolean') defaultsPatch.brandOutroEnabled = patch.outroEnabled;
       if (typeof patch.outroSec === 'number') defaultsPatch.brandOutroSec = patch.outroSec;
       if (typeof patch.musicEnabled === 'boolean') defaultsPatch.brandMusicEnabled = patch.musicEnabled;
@@ -646,10 +651,17 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     void audio.play().catch(() => setPlayingBrandMusicName(null));
   };
 
+  const effectiveIntroPlacement: 'after_hook' | 'start' =
+    brandConfig.introPlacement === 'start' ? 'start' : 'after_hook';
+
   const brandEnvelopeSummary = useMemo(() => {
     const parts: string[] = [];
     if (brandConfig.introEnabled) {
-      parts.push(`0–${brandConfig.introSec}s Full Ses`);
+      if (effectiveIntroPlacement === 'after_hook') {
+        parts.push(`Kanca → Intro ${brandConfig.introSec}s Full Ses`);
+      } else {
+        parts.push(`0–${brandConfig.introSec}s Full Ses`);
+      }
     }
     parts.push(`Anlatım ${brandConfig.musicDuckDb} dB`);
     if (brandConfig.outroEnabled) {
@@ -661,6 +673,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   }, [
     brandConfig.introEnabled,
     brandConfig.introSec,
+    effectiveIntroPlacement,
     brandConfig.musicDuckDb,
     brandConfig.outroEnabled,
     brandConfig.outroSec,
@@ -925,6 +938,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         effectiveBrandPackaging = {
           introEnabled: wantsIntro && Boolean(introVideoPath),
           introSec: brandConfig.introSec,
+          introPlacement: effectiveIntroPlacement,
           introVideoPath,
           outroEnabled: wantsOutro && Boolean(outroVideoPath),
           outroSec: brandConfig.outroSec,
@@ -994,6 +1008,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         subtitlesSrt: effectiveBurnSubtitles ? subtitlesSrtStr : null,
         chaptersAss: effectiveBurnChapters ? chaptersAssStr : null,
         kineticSubtitlesAss: effectiveKineticSubtitles ? kineticAssStr : null,
+        introPlacement: effectiveIntroPlacement,
         cpu: false,
         noSfx: true,
         noAiAudio: true,
@@ -1426,24 +1441,52 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               </div>
 
               {brandConfig.introEnabled && (
-                <div className="flex items-center justify-between gap-3 pt-1 text-[11px] text-[#CBD5E1]">
-                  <span>Süre:</span>
-                  <div className="flex items-center gap-1.5">
-                    {[3, 4, 5, 6, 7, 8].map((sec) => (
-                      <button
-                        key={sec}
-                        type="button"
-                        disabled={isLocalRenderRunning}
-                        onClick={() => updateBrandConfig({ introSec: sec })}
-                        className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                          brandConfig.introSec === sec
-                            ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
-                            : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
-                        }`}
-                      >
-                        {sec}s
-                      </button>
-                    ))}
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between gap-3 text-[11px] text-[#CBD5E1]">
+                    <span>Süre:</span>
+                    <div className="flex items-center gap-1.5">
+                      {[3, 4, 5, 6, 7, 8].map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          disabled={isLocalRenderRunning}
+                          onClick={() => updateBrandConfig({ introSec: sec })}
+                          className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                            brandConfig.introSec === sec
+                              ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
+                              : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                          }`}
+                        >
+                          {sec}s
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      disabled={isLocalRenderRunning}
+                      onClick={() => updateBrandConfig({ introPlacement: 'after_hook' })}
+                      className={`rounded border px-2.5 py-1 text-left text-[11px] font-medium transition-colors ${
+                        effectiveIntroPlacement === 'after_hook'
+                          ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
+                          : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      Kanca Sonrası (15-30 sn · Algoritma Önerisi)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLocalRenderRunning}
+                      onClick={() => updateBrandConfig({ introPlacement: 'start' })}
+                      className={`rounded border px-2.5 py-1 text-left text-[11px] font-medium transition-colors ${
+                        effectiveIntroPlacement === 'start'
+                          ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
+                          : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      Videonun Başında (00:00)
+                    </button>
                   </div>
                 </div>
               )}
