@@ -98,6 +98,7 @@ import {
 } from './ChapterTitleStyleEditor';
 import { SfxLibraryModal } from './SfxLibraryModal';
 import { QualityAuditModal } from './QualityAuditModal';
+import { getQualityAuditStatusSummary } from '../utils/qualityAuditFormat';
 import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
 interface Step3ExportProps {
@@ -1251,38 +1252,39 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
 
           <div className="flex flex-col items-stretch gap-2 lg:items-end">
             {/* Ultra-thin 1-line proactive QA status strip (never locks Final Render) */}
-            {(activeRenderSlug || projectSlug) && (
-              <div
-                className={`flex items-center justify-between gap-2.5 rounded-md border px-2.5 py-1 text-[11px] ${
-                  qaAuditReport && qaAuditReport.stats.criticalCount > 0
-                    ? 'border-rose-500/40 bg-rose-950/35 text-rose-200'
-                    : qaAuditReport
+            {(activeRenderSlug || projectSlug) && (() => {
+              const qaStatus = getQualityAuditStatusSummary(qaAuditReport);
+              const stripClass =
+                qaStatus.kind === 'critical' || qaStatus.kind === 'incomplete'
+                  ? 'border-rose-500/40 bg-rose-950/35 text-rose-200'
+                  : qaStatus.kind === 'partial'
+                    ? 'border-amber-400/40 bg-amber-950/30 text-amber-200'
+                    : qaStatus.kind === 'clean'
                       ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-200'
-                      : 'border-white/[0.1] bg-[#0B0F17]/80 text-[#94A3B8]'
-                }`}
-              >
-                <span className="truncate">
-                  {qaAuditReport && qaAuditReport.stats.criticalCount > 0
-                    ? `⚠️ Son Kontrol: ${qaAuditReport.stats.criticalCount} kritik uyarı var`
-                    : qaAuditReport
-                      ? `✅ YZ Son Kontrol Temiz${qaAuditReport.stats.warningCount > 0 ? ` (${qaAuditReport.stats.warningCount} uyarı)` : ''}`
-                      : '🕵️ Final öncesi YZ Son Kontrol yapılmadı'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setQaAuditModalOpen(true)}
-                  className={`shrink-0 font-semibold underline-offset-2 hover:underline ${
-                    qaAuditReport && qaAuditReport.stats.criticalCount > 0
-                      ? 'text-amber-200'
-                      : qaAuditReport
-                        ? 'text-emerald-300'
-                        : 'text-[#FDE68A]'
-                  }`}
+                      : 'border-white/[0.1] bg-[#0B0F17]/80 text-[#94A3B8]';
+              const btnClass =
+                qaStatus.kind === 'critical' ||
+                qaStatus.kind === 'incomplete' ||
+                qaStatus.kind === 'partial'
+                  ? 'text-amber-200'
+                  : qaStatus.kind === 'clean'
+                    ? 'text-emerald-300'
+                    : 'text-[#FDE68A]';
+              return (
+                <div
+                  className={`flex items-center justify-between gap-2.5 rounded-md border px-2.5 py-1 text-[11px] ${stripClass}`}
                 >
-                  {qaAuditReport ? 'İncele' : 'Çalıştır'}
-                </button>
-              </div>
-            )}
+                  <span className="truncate">{qaStatus.label}</span>
+                  <button
+                    type="button"
+                    onClick={() => setQaAuditModalOpen(true)}
+                    className={`shrink-0 font-semibold underline-offset-2 hover:underline ${btnClass}`}
+                  >
+                    {qaAuditReport ? 'İncele' : 'Çalıştır'}
+                  </button>
+                </div>
+              );
+            })()}
 
             <div className="flex flex-wrap items-center justify-end gap-2.5">
               {hasReadyLocalOutput && (

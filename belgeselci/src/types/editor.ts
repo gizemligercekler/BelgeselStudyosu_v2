@@ -745,6 +745,14 @@ export type QualityAuditCategory =
 
 export type QualityAuditScope = 'all' | 'custom_and_ai' | 'selected';
 
+export interface TimelineEraAnchor {
+  label: string;
+  era: string;
+  region: string;
+  allowedArchitecture: string[];
+  allowedGarments: string[];
+}
+
 export interface EraAnchorSheet {
   genre: string;
   era: string;
@@ -755,6 +763,7 @@ export interface EraAnchorSheet {
   forbiddenAnachronisms: string[];
   iconographyRules: string[];
   ambientPalette: string[];
+  timelineEras?: TimelineEraAnchor[];
   generatedAt?: string;
   modelUsed?: string;
 }

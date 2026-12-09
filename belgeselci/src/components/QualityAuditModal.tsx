@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Eye,
   Loader2,
   RefreshCw,
@@ -32,6 +33,11 @@ import {
   startQualityAudit,
   toggleQualityAuditIssueDismissed,
 } from '../services/editorApi';
+import {
+  copyTextToClipboard,
+  formatQualityAuditReportForClipboard,
+  getQualityAuditStatusSummary,
+} from '../utils/qualityAuditFormat';
 
 interface QualityAuditModalProps {
   open: boolean;
@@ -102,8 +108,18 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   const [anchorExpanded, setAnchorExpanded] = useState(false);
   const [showDismissed, setShowDismissed] = useState(false);
   const [togglingIssueIds, setTogglingIssueIds] = useState<Record<string, boolean>>({});
+  const [copiedReport, setCopiedReport] = useState(false);
 
   const pollTimerRef = useRef<number | null>(null);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -269,12 +285,38 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
     return Math.min(100, Math.max(0, Math.round((progress.checked / progress.total) * 100)));
   }, [progress]);
 
+  const handleCopyReport = async () => {
+    if (!report) return;
+    const text = formatQualityAuditReportForClipboard({
+      projectName: projectSlug || 'Belgesel Projesi',
+      report,
+      eraAnchor,
+      scenes,
+    });
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      setActionError('Rapor panoya kopyalanamadı.');
+      return;
+    }
+    setCopiedReport(true);
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current);
+    }
+    copyFeedbackTimerRef.current = window.setTimeout(() => {
+      setCopiedReport(false);
+      copyFeedbackTimerRef.current = null;
+    }, 2000);
+  };
+
+  const statusSummary = useMemo(() => getQualityAuditStatusSummary(report), [report]);
+
   if (!open) return null;
 
-  const activeCritical = report?.stats?.criticalCount ?? 0;
-  const activeWarning = report?.stats?.warningCount ?? 0;
+  const activeCritical = statusSummary.criticalCount;
+  const activeWarning = statusSummary.warningCount;
+  const auditedCount = statusSummary.auditedScenes;
   const dismissedCount = report?.stats?.dismissedCount ?? 0;
-  const skippedCount = report?.skippedScenes?.length ?? report?.stats?.skippedScenes ?? 0;
+  const skippedCount = statusSummary.skippedScenes;
 
   return (
     <div
@@ -369,6 +411,16 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                   <div className="font-semibold text-fuchsia-300">İkonografi Kuralları</div>
                   <p className="mt-0.5 text-[#94A3B8]">
                     {eraAnchor.iconographyRules.join(' · ')}
+                  </p>
+                </div>
+              )}
+              {Array.isArray(eraAnchor.timelineEras) && eraAnchor.timelineEras.length > 0 && (
+                <div className="sm:col-span-2">
+                  <div className="font-semibold text-sky-300">Alt Dönemler (Çok-Dönemli Kapsam)</div>
+                  <p className="mt-0.5 text-[#94A3B8]">
+                    {eraAnchor.timelineEras
+                      .map((item) => `${item.label} (${item.era}${item.region ? `, ${item.region}` : ''})`)
+                      .join(' · ')}
                   </p>
                 </div>
               )}
@@ -513,7 +565,17 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
               {/* Stats Summary Row */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#131924] px-4 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                  {activeCritical > 0 ? (
+                  {statusSummary.kind === 'incomplete' ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-200">
+                      <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+                      {statusSummary.label}
+                    </span>
+                  ) : statusSummary.kind === 'partial' ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                      {statusSummary.label}
+                    </span>
+                  ) : activeCritical > 0 ? (
                     <span className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-200">
                       <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
                       {activeCritical} Kritik
@@ -529,6 +591,10 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                     {activeWarning} Uyarı
                   </span>
 
+                  <span className="rounded border border-white/[0.08] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#CBD5E1]">
+                    {auditedCount} tarandı
+                  </span>
+
                   {dismissedCount > 0 && (
                     <span className="inline-flex items-center gap-1 rounded border border-white/[0.1] bg-[#0B0F17] px-2 py-0.5 text-[#94A3B8]">
                       <CheckCircle2 className="h-3 w-3 text-emerald-400" />
@@ -537,7 +603,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                   )}
 
                   {skippedCount > 0 && (
-                    <span className="rounded border border-white/[0.08] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#94A3B8]">
+                    <span className="rounded border border-amber-400/25 bg-amber-950/30 px-2 py-0.5 text-[11px] text-amber-200">
                       {skippedCount} atlandı
                     </span>
                   )}
@@ -549,32 +615,78 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                   </span>
                 </div>
 
-                {dismissedCount > 0 && (
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#94A3B8]">
-                    <input
-                      type="checkbox"
-                      checked={showDismissed}
-                      onChange={(e) => setShowDismissed(e.target.checked)}
-                      className="accent-[#D99B26]"
-                    />
-                    <span>Çözülenleri göster ({dismissedCount})</span>
-                  </label>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {dismissedCount > 0 && (
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#94A3B8]">
+                      <input
+                        type="checkbox"
+                        checked={showDismissed}
+                        onChange={(e) => setShowDismissed(e.target.checked)}
+                        className="accent-[#D99B26]"
+                      />
+                      <span>Çözülenleri göster ({dismissedCount})</span>
+                    </label>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyReport()}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      copiedReport
+                        ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/[0.12] bg-[#0B0F17] text-[#E2E8F0] hover:border-[#D99B26]/50 hover:text-[#FDE68A]'
+                    }`}
+                  >
+                    {copiedReport ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-300" />
+                        <span>✓ Kopyalandı</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3 text-[#D99B26]" />
+                        <span>📋 Raporu Kopyala</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
-              {/* Clean state */}
+              {/* Honest empty-issues state */}
               {sortedIssues.length === 0 ? (
-                <div className="flex flex-col items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-950/15 p-8 text-center">
-                  <CheckCircle2 className="mb-2.5 h-8 w-8 text-emerald-400" />
-                  <h3 className="text-sm font-semibold text-emerald-100">
-                    YZ Son Kontrol Temiz
-                  </h3>
-                  <p className="mt-1 text-xs text-emerald-200/75">
-                    {dismissedCount > 0
-                      ? 'Aktif açık uyarı bulunmuyor (tüm bulgular çözüldü olarak işaretlendi).'
-                      : 'Taranan sahnelerde anakronizm, ikonografi, metin veya kare kusuru tespit edilmedi.'}
-                  </p>
-                </div>
+                statusSummary.kind === 'incomplete' ? (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-rose-500/35 bg-rose-950/20 p-8 text-center">
+                    <AlertTriangle className="mb-2.5 h-8 w-8 text-rose-400" />
+                    <h3 className="text-sm font-semibold text-rose-100">
+                      {statusSummary.label}
+                    </h3>
+                    <p className="mt-1 max-w-md text-xs text-rose-200/80">
+                      {statusSummary.detail}
+                    </p>
+                  </div>
+                ) : statusSummary.kind === 'partial' ? (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-amber-400/35 bg-amber-950/20 p-8 text-center">
+                    <AlertTriangle className="mb-2.5 h-8 w-8 text-amber-400" />
+                    <h3 className="text-sm font-semibold text-amber-100">
+                      {statusSummary.label}
+                    </h3>
+                    <p className="mt-1 max-w-md text-xs text-amber-200/80">
+                      {statusSummary.detail}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-950/15 p-8 text-center">
+                    <CheckCircle2 className="mb-2.5 h-8 w-8 text-emerald-400" />
+                    <h3 className="text-sm font-semibold text-emerald-100">
+                      ✅ YZ Son Kontrol Temiz
+                    </h3>
+                    <p className="mt-1 text-xs text-emerald-200/75">
+                      {dismissedCount > 0
+                        ? 'Aktif açık uyarı bulunmuyor (tüm bulgular çözüldü olarak işaretlendi).'
+                        : statusSummary.detail}
+                    </p>
+                  </div>
+                )
               ) : (
                 <div className="space-y-3">
                   {sortedIssues.map((issue) => {

@@ -5290,6 +5290,10 @@ interface GeminiFailoverCallParams {
   prioritizeFirstKey?: boolean;
   llmConfig?: ResolvedLlmRequestConfig;
   allowFlashFallback?: boolean;
+  geminiTimeoutMs?: number;
+  customTimeoutMs?: number;
+  customMaxTokens?: number;
+  skipPrimaryGemini?: boolean;
   signal?: AbortSignal;
   propagateContextLengthError?: boolean;
   _testHooks?: {
@@ -5394,6 +5398,9 @@ export async function generateContentWithKeyAndModelFailover(
   modelUsed: string;
   keyIndexUsed: number;
   attempts: number;
+  fallbackFrom?: string;
+  fallbackReason?: string;
+  hydrogenFailedStatus?: number;
 }> {
   const {
     keyPool,
@@ -5404,6 +5411,10 @@ export async function generateContentWithKeyAndModelFailover(
     retryWaitRangeMs = [2500, 5000],
     prioritizeFirstKey = false,
     llmConfig,
+    geminiTimeoutMs,
+    customTimeoutMs,
+    customMaxTokens,
+    skipPrimaryGemini = false,
     signal,
     propagateContextLengthError = false,
     _testHooks,
@@ -5464,7 +5475,22 @@ export async function generateContentWithKeyAndModelFailover(
   const callStartMs = Date.now();
   let fallbackFrom: string | undefined;
   let fallbackReason: string | undefined;
+  let hydrogenFailedStatus: number | undefined;
   let customFailedDetail = '';
+
+  const effectiveCustomMaxTokens =
+    typeof customMaxTokens === 'number' && Number.isFinite(customMaxTokens) && customMaxTokens > 0
+      ? Math.round(customMaxTokens)
+      : typeof config?.maxOutputTokens === 'number' &&
+          Number.isFinite(config.maxOutputTokens) &&
+          config.maxOutputTokens > 0
+        ? Math.round(config.maxOutputTokens)
+        : CUSTOM_LLM_MAX_TOKENS;
+
+  const effectiveCustomTimeoutMs =
+    typeof customTimeoutMs === 'number' && Number.isFinite(customTimeoutMs) && customTimeoutMs > 0
+      ? Math.round(customTimeoutMs)
+      : CUSTOM_LLM_TIMEOUT_MS;
 
   const tryInvokeCustomOpenAi = async () => {
     if (signal?.aborted) {
@@ -5489,8 +5515,8 @@ export async function generateContentWithKeyAndModelFailover(
       expectJson,
       expectJsonArray,
       temperature: expectJson ? 0.3 : 0.4,
-      maxTokens: CUSTOM_LLM_MAX_TOKENS,
-      timeoutMs: CUSTOM_LLM_TIMEOUT_MS,
+      maxTokens: effectiveCustomMaxTokens,
+      timeoutMs: effectiveCustomTimeoutMs,
       label,
       signal,
     });
@@ -5510,6 +5536,9 @@ export async function generateContentWithKeyAndModelFailover(
       modelUsed: customRes.modelUsed,
       keyIndexUsed: -1,
       attempts: 1,
+      ...(fallbackFrom ? { fallbackFrom } : {}),
+      ...(fallbackReason ? { fallbackReason } : {}),
+      ...(typeof hydrogenFailedStatus === 'number' ? { hydrogenFailedStatus } : {}),
     };
   };
 
@@ -5572,6 +5601,26 @@ export async function generateContentWithKeyAndModelFailover(
       hasCustomLlmConfigured(llmConfig)
   );
   let customFallbackAlreadyTried = false;
+
+  // v4.2-F: 90s Hydrogen Circuit Breaker — bypass Hydrogen directly to Colab qwen4 when cooling down
+  if (useGeminiThenCustomFallback && skipPrimaryGemini) {
+    try {
+      return await tryInvokeCustomOpenAi();
+    } catch (colabErr) {
+      if (isAutopilotCancelledError(colabErr) || signal?.aborted) {
+        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+      }
+      if (propagateContextLengthError && isContextLengthExceededError(colabErr)) {
+        throw colabErr;
+      }
+      const colabMsg =
+        colabErr instanceof Error ? colabErr.message : String(colabErr || 'Colab erişilemedi');
+      if (!allowFlashFallback) {
+        throwFlashApprovalRequired(colabMsg);
+      }
+      throw colabErr;
+    }
+  }
 
   if (!Array.isArray(keyPool) || keyPool.length === 0) {
     if (useGeminiThenCustomFallback) {
@@ -5643,14 +5692,69 @@ export async function generateContentWithKeyAndModelFailover(
             });
           }
           const ai = createGenAIClient(apiKey);
-          const effectiveConfig = signal
-            ? ({ ...(config || {}), abortSignal: signal } as typeof config)
-            : config;
-          return await ai.models.generateContent({
-            model: currentModel,
-            contents,
-            ...(effectiveConfig ? { config: effectiveConfig } : {}),
+          const hasPerCallTimeout =
+            typeof geminiTimeoutMs === 'number' &&
+            Number.isFinite(geminiTimeoutMs) &&
+            geminiTimeoutMs > 0;
+          if (!hasPerCallTimeout) {
+            const effectiveConfig = signal
+              ? ({ ...(config || {}), abortSignal: signal } as typeof config)
+              : config;
+            return await ai.models.generateContent({
+              model: currentModel,
+              contents,
+              ...(effectiveConfig ? { config: effectiveConfig } : {}),
+            });
+          }
+
+          const attemptCtrl = new AbortController();
+          let timedOut = false;
+          const onParentAbort = () => attemptCtrl.abort();
+          if (signal) {
+            if (signal.aborted) {
+              attemptCtrl.abort();
+            } else {
+              signal.addEventListener('abort', onParentAbort, { once: true });
+            }
+          }
+          let timerId: ReturnType<typeof setTimeout> | null = null;
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timerId = setTimeout(() => {
+              timedOut = true;
+              attemptCtrl.abort();
+              reject(
+                new Error(
+                  `${currentModel} isteği ${Math.round(geminiTimeoutMs / 1000)}sn içinde yanıt vermedi (timeout)`
+                )
+              );
+            }, geminiTimeoutMs);
           });
+
+          const effectiveConfig = {
+            ...(config || {}),
+            abortSignal: attemptCtrl.signal,
+          } as typeof config;
+
+          try {
+            return await Promise.race([
+              ai.models.generateContent({
+                model: currentModel,
+                contents,
+                config: effectiveConfig,
+              }),
+              timeoutPromise,
+            ]);
+          } catch (innerErr) {
+            if (timedOut && !signal?.aborted) {
+              throw new Error(
+                `${currentModel} isteği ${Math.round(geminiTimeoutMs / 1000)}sn içinde yanıt vermedi (timeout)`
+              );
+            }
+            throw innerErr;
+          } finally {
+            if (timerId !== null) clearTimeout(timerId);
+            if (signal) signal.removeEventListener('abort', onParentAbort);
+          }
         };
         const response = await callGemini();
         if (signal?.aborted) {
@@ -5738,10 +5842,13 @@ export async function generateContentWithKeyAndModelFailover(
 
         if (useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried) {
           primaryRetryableFailures += 1;
+          if (parsed.upstreamStatus === 503 || parsed.upstreamStatus === 429) {
+            hydrogenFailedStatus = parsed.upstreamStatus;
+          }
           const hasAnotherKeyTry = kStep + 1 < keysToTry.length;
           if (primaryRetryableFailures >= 2 || !hasAnotherKeyTry) {
             const reasonParts = [
-              parsed.upstreamStatus ? String(parsed.upstreamStatus) : 'ağ hatası',
+              parsed.upstreamStatus ? String(parsed.upstreamStatus) : isNetworkError ? 'timeout/ağ hatası' : 'ağ hatası',
               parsed.code || '',
             ].filter(Boolean);
             fallbackFrom = currentModel;
@@ -24988,8 +25095,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       prompt,
       systemInstruction,
       label,
+      maxTokens,
+      hydrogenTimeoutMs,
+      colabTimeoutMs,
       signal,
     }) => {
+      const effectiveMaxTokens = maxTokens ?? 1600;
       const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
         keyPool,
         requestedModel: 'gemini-4-hydrogen',
@@ -24997,12 +25108,16 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         label,
         llmConfig: strictLlmConfig,
         allowFlashFallback: false,
+        geminiTimeoutMs: hydrogenTimeoutMs ?? 45_000,
+        customTimeoutMs: colabTimeoutMs ?? 90_000,
+        customMaxTokens: effectiveMaxTokens,
         propagateContextLengthError: true,
         retryWaitRangeMs: [1200, 2000],
         signal,
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
+          maxOutputTokens: effectiveMaxTokens,
         },
       });
       return { text: response.text ?? '', modelUsed };
@@ -25014,8 +25129,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       imageBase64,
       imageMimeType,
       label,
+      maxTokens,
+      hydrogenTimeoutMs,
+      colabTimeoutMs,
+      preferColabDirect,
       signal,
     }) => {
+      const effectiveMaxTokens = maxTokens ?? 1200;
       const parts: Array<Record<string, unknown>> = [
         { text: prompt },
         {
@@ -25025,22 +25145,34 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           },
         },
       ];
-      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
-        keyPool,
-        requestedModel: 'gemini-4-hydrogen',
-        contents: [{ role: 'user', parts }] as never,
-        label,
-        llmConfig: strictLlmConfig,
-        allowFlashFallback: false,
-        propagateContextLengthError: true,
-        retryWaitRangeMs: [1200, 2000],
-        signal,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-        },
-      });
-      return { text: response.text ?? '', modelUsed };
+      const { response, modelUsed, fallbackFrom, fallbackReason, hydrogenFailedStatus } =
+        await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: 'gemini-4-hydrogen',
+          contents: [{ role: 'user', parts }] as never,
+          label,
+          llmConfig: strictLlmConfig,
+          allowFlashFallback: false,
+          geminiTimeoutMs: hydrogenTimeoutMs ?? 35_000,
+          customTimeoutMs: colabTimeoutMs ?? 90_000,
+          customMaxTokens: effectiveMaxTokens,
+          skipPrimaryGemini: Boolean(preferColabDirect && hasCustomLlmConfigured(strictLlmConfig)),
+          propagateContextLengthError: true,
+          retryWaitRangeMs: [1200, 2000],
+          signal,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            maxOutputTokens: effectiveMaxTokens,
+          },
+        });
+      return {
+        text: response.text ?? '',
+        modelUsed,
+        ...(fallbackFrom ? { fallbackFrom } : {}),
+        ...(fallbackReason ? { fallbackReason } : {}),
+        ...(typeof hydrogenFailedStatus === 'number' ? { hydrogenFailedStatus } : {}),
+      };
     };
 
     return { llmInvoker, visionInvoker };

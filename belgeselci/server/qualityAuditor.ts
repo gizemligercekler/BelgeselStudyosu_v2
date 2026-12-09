@@ -35,6 +35,14 @@ export type QualityAuditCategory =
 
 export type QualityAuditScope = 'all' | 'custom_and_ai' | 'selected';
 
+export interface TimelineEraAnchor {
+  label: string;
+  era: string;
+  region: string;
+  allowedArchitecture: string[];
+  allowedGarments: string[];
+}
+
 export interface EraAnchorSheet {
   genre: string;
   era: string;
@@ -45,6 +53,7 @@ export interface EraAnchorSheet {
   forbiddenAnachronisms: string[];
   iconographyRules: string[];
   ambientPalette: string[];
+  timelineEras?: TimelineEraAnchor[];
   generatedAt?: string;
   modelUsed?: string;
 }
@@ -114,6 +123,8 @@ export interface AuditTimelineScene {
   title?: string;
   era?: string;
   mediaType?: string;
+  visualType?: string;
+  customHtmlPath?: string;
   matchedExcerpt?: string;
   transcriptSnippet?: string;
   imagePrompt?: string;
@@ -136,11 +147,20 @@ export interface AuditTimelineDocument {
   transcriptSegments?: Array<{ text?: string; startSec?: number; endSec?: number }>;
 }
 
+export const QA_VISION_MAX_TOKENS = 1200;
+export const QA_HYDROGEN_TIMEOUT_MS = 35_000;
+export const QA_COLAB_TIMEOUT_MS = 90_000;
+export const QA_HYDROGEN_CIRCUIT_COOLDOWN_MS = 90_000;
+export const QA_MAX_ISSUES_PER_SCENE = 3;
+
 export interface QualityAuditLlmCallParams {
   prompt: string;
   systemInstruction: string;
   label: string;
   allowFlashFallback: false;
+  maxTokens?: number;
+  hydrogenTimeoutMs?: number;
+  colabTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -151,7 +171,19 @@ export interface QualityAuditVisionCallParams {
   imageMimeType: 'image/jpeg';
   label: string;
   allowFlashFallback: false;
+  maxTokens?: number;
+  hydrogenTimeoutMs?: number;
+  colabTimeoutMs?: number;
+  preferColabDirect?: boolean;
   signal?: AbortSignal;
+}
+
+export interface QualityAuditVisionCallResult {
+  text: string;
+  modelUsed?: string;
+  fallbackFrom?: string;
+  fallbackReason?: string;
+  hydrogenFailedStatus?: number;
 }
 
 export type QualityAuditLlmInvoker = (
@@ -160,7 +192,7 @@ export type QualityAuditLlmInvoker = (
 
 export type QualityAuditVisionInvoker = (
   params: QualityAuditVisionCallParams
-) => Promise<{ text: string; modelUsed?: string }>;
+) => Promise<QualityAuditVisionCallResult>;
 
 export interface QualityAuditParserHooks {
   parseJsonObject?: <T = Record<string, unknown>>(rawText: string) => T;
@@ -191,6 +223,8 @@ export interface RunQualityAuditOptions {
   parserHooks?: QualityAuditParserHooks;
   harnessesDir?: string;
   tempDir?: string;
+  hydrogenCircuitCooldownMs?: number;
+  nowFn?: () => number;
   signal?: AbortSignal;
   onProgress?: (progress: QualityAuditProgress) => void;
 }
@@ -217,10 +251,10 @@ const ENGLISH_ARCHIVE_LABEL_PATTERNS: Array<{ re: RegExp; label: string }> = [
 ];
 
 const ISLAM_CONTEXT_REGEX =
-  /(?:^|[^a-zA-ZçğıöşüÇĞİÖŞÜ])(islam[a-zçğıöşü]*|islâm[a-zçğıöşü]*|müslüman[a-zçğıöşü]*|muslim[a-z]*|kuran[a-zçğıöşü]*|kur['’]an[a-zçğıöşü]*|cami[a-zçğıöşü]*|mosque[a-z]*|hilal[a-zçğıöşü]*|halife[a-zçğıöşü]*|mekke|medine)(?:$|[^a-zA-ZçğıöşüÇĞİÖŞÜ])/iu;
+  /(?:^|[^a-zA-ZçğıöşüÇĞİÖŞÜ])([iİ]slam[a-zçğıöşüİ]*|[iİ]slâm[a-zçğıöşüİ]*|müslüman[a-zçğıöşüİ]*|muslim[a-z]*|kuran[a-zçğıöşüİ]*|kur['’]an[a-zçğıöşüİ]*|cam[iİ][a-zçğıöşüİ]*|mosque[a-z]*|h[iİ]lal[a-zçğıöşüİ]*|hal[iİ]fe[a-zçğıöşüİ]*|mekke|med[iİ]ne)(?:$|[^a-zA-ZçğıöşüÇĞİÖŞÜ])/iu;
 
 const CRESCENT_OR_STAR_SIGNAL_REGEX =
-  /(hilal|crescent|yıldız|yildiz|star|☾|☪|★|☆|<polygon\b|clipPath|<mask\b)/i;
+  /(h[iİ]lal|crescent|y[ıI]ld[ıI]z|y[iİ]ld[iİ]z|star|☾|☪|★|☆|<polygon\b|clipPath|<mask\b)/i;
 
 // ---------------------------------------------------------------------------
 // Path Confinement Helper
@@ -468,6 +502,9 @@ function resolveExistingFileInsideProject(
     const normalized = cleaned.replace(/\\/g, '/').replace(/^\/+/, '');
     const candidatePaths = [
       normalized,
+      `custom_html/${normalized}`,
+      `custom_scenes/${normalized}`,
+      `motion/${normalized}`,
       `media/${normalized}`,
       `media/ai_images/${normalized}`,
       `media/ai_videos/${normalized}`,
@@ -493,6 +530,94 @@ function resolveExistingFileInsideProject(
   return null;
 }
 
+function discoverCustomHtmlOnDisk(
+  projectDir: string,
+  scene: AuditTimelineScene,
+  sceneIndex?: number
+): string | null {
+  const explicitCandidates: Array<string | undefined> = [
+    scene.customHtmlPath,
+    scene.motionSpec?.customHtmlPath,
+  ];
+  const explicitFound = resolveExistingFileInsideProject(projectDir, explicitCandidates);
+  if (explicitFound && explicitFound.absPath.toLowerCase().endsWith('.html')) {
+    return explicitFound.absPath;
+  }
+
+  // Stem-based lookup from renderedPath or filename (e.g. media/motion/scene_04.mp4 -> custom_html/scene_04.html)
+  const stems = new Set<string>();
+  for (const ref of [scene.motionSpec?.renderedPath, scene.filename]) {
+    const trimmed = String(ref || '').trim();
+    if (!trimmed) continue;
+    const base = path.basename(trimmed).replace(/\.[^.]+$/, '');
+    if (base) stems.add(base);
+  }
+  const tokens = new Set<string>();
+  if (scene.id) {
+    const cleanId = String(scene.id).trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    if (cleanId) tokens.add(cleanId);
+  }
+  const orderNum =
+    typeof scene.orderNumber === 'number'
+      ? scene.orderNumber
+      : typeof sceneIndex === 'number'
+        ? sceneIndex + 1
+        : undefined;
+  if (typeof orderNum === 'number' && Number.isFinite(orderNum) && orderNum > 0) {
+    tokens.add(String(orderNum));
+    tokens.add(String(orderNum).padStart(2, '0'));
+    tokens.add(String(orderNum).padStart(3, '0'));
+  }
+
+  const htmlDirs = ['custom_html', 'custom_scenes', 'media/motion', 'motion'];
+  for (const sub of htmlDirs) {
+    for (const stem of stems) {
+      const abs = resolveInsideDir(projectDir, sub, `${stem}.html`);
+      if (abs) {
+        try {
+          if (fs.statSync(abs).isFile()) return abs;
+        } catch {
+          // continue
+        }
+      }
+    }
+  }
+
+  // Directory scan for custom_html / custom_scenes / media/motion matching scene id or orderNumber
+  const shouldScanDirs =
+    scene.mediaType === 'motion_graphic' ||
+    scene.visualType === 'custom_html' ||
+    scene.motionSpec?.template === 'custom_html' ||
+    Boolean(scene.customHtmlPath || scene.motionSpec?.customHtmlPath);
+  if (!shouldScanDirs || tokens.size === 0) return null;
+
+  for (const sub of htmlDirs) {
+    const dirAbs = resolveInsideDir(projectDir, sub);
+    if (!dirAbs) continue;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dirAbs).filter((n) => n.toLowerCase().endsWith('.html'));
+    } catch {
+      continue;
+    }
+    for (const fileName of names) {
+      const stem = fileName.replace(/\.html$/i, '');
+      const isCustomDir = sub === 'custom_html' || sub === 'custom_scenes';
+      const matchesToken = Array.from(tokens).some((tok) => {
+        const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(^|[^0-9a-zA-Z])(?:scene[_-]?|custom[_-]?|s)?${escaped}($|[^0-9a-zA-Z])`, 'i');
+        return re.test(stem) && (isCustomDir || /custom/i.test(stem));
+      });
+      if (matchesToken) {
+        const hitAbs = resolveInsideDir(projectDir, sub, fileName);
+        if (hitAbs) return hitAbs;
+      }
+    }
+  }
+
+  return null;
+}
+
 export interface ResolvedSceneMediaTarget {
   absPath: string | null;
   relPath: string | null;
@@ -505,21 +630,21 @@ export interface ResolvedSceneMediaTarget {
 
 function resolveSceneMediaTarget(
   projectDir: string,
-  scene: AuditTimelineScene
+  scene: AuditTimelineScene,
+  sceneIndex?: number
 ): ResolvedSceneMediaTarget {
   const mediaType = String(scene.mediaType || 'ai_image').trim();
   const ms = scene.motionSpec;
-  const isCustomHtml = Boolean(
-    ms && (ms.template === 'custom_html' || ms.customHtmlPath || ms.inlineHtml)
-  );
-
-  let customHtmlPath: string | null = null;
-  if (ms?.customHtmlPath) {
-    const foundHtml = resolveExistingFileInsideProject(projectDir, [ms.customHtmlPath]);
-    if (foundHtml) customHtmlPath = foundHtml.absPath;
-  }
+  const customHtmlPath = discoverCustomHtmlOnDisk(projectDir, scene, sceneIndex);
   const inlineHtml =
     typeof ms?.inlineHtml === 'string' && ms.inlineHtml.trim().length > 0 ? ms.inlineHtml : null;
+  const isCustomHtml = Boolean(
+    scene.visualType === 'custom_html' ||
+      scene.customHtmlPath ||
+      customHtmlPath ||
+      inlineHtml ||
+      (ms && (ms.template === 'custom_html' || ms.customHtmlPath || ms.inlineHtml))
+  );
 
   const candidates: Array<string | undefined> = [];
   if (mediaType === 'motion_graphic') {
@@ -767,10 +892,33 @@ function normalizeStringArray(val: unknown): string[] {
     .slice(0, 16);
 }
 
+function normalizeTimelineEras(val: unknown): TimelineEraAnchor[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  const out: TimelineEraAnchor[] = [];
+  for (const item of val) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const label = String(obj.label || '').trim();
+    const era = String(obj.era || '').trim();
+    const region = String(obj.region || '').trim();
+    if (!label && !era) continue;
+    out.push({
+      label: label || era,
+      era: era || label,
+      region: region || 'Genel',
+      allowedArchitecture: normalizeStringArray(obj.allowedArchitecture),
+      allowedGarments: normalizeStringArray(obj.allowedGarments),
+    });
+    if (out.length >= 12) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function normalizeEraAnchorSheet(
   raw: Record<string, unknown>,
   modelUsed?: string
 ): EraAnchorSheet {
+  const timelineEras = normalizeTimelineEras(raw.timelineEras);
   return {
     genre: String(raw.genre || 'belgesel').trim() || 'belgesel',
     era: String(raw.era || 'Belirtilmemiş dönem').trim() || 'Belirtilmemiş dönem',
@@ -781,6 +929,7 @@ function normalizeEraAnchorSheet(
     forbiddenAnachronisms: normalizeStringArray(raw.forbiddenAnachronisms),
     iconographyRules: normalizeStringArray(raw.iconographyRules),
     ambientPalette: normalizeStringArray(raw.ambientPalette),
+    ...(timelineEras ? { timelineEras } : {}),
     generatedAt:
       typeof raw.generatedAt === 'string' && raw.generatedAt.trim()
         ? raw.generatedAt
@@ -924,6 +1073,88 @@ function extractVisibleTextFromHtml(html: string): string {
     .trim();
 }
 
+const CSS_CIRCLE_RADIUS_REGEX = /border-radius\s*:\s*(?:50%|100%|999\d*px)(?![0-9a-zA-Z%])/i;
+
+function extractCssCircleClassNames(html: string): Set<string> {
+  const classes = new Set<string>();
+  const styleBlocks = html.match(/<style[\s\S]*?<\/style>/gi) || [];
+  const ruleRe = /([^{}]+)\{([^{}]+)\}/g;
+  for (const block of styleBlocks) {
+    const inner = block.replace(/<\/?style[^>]*>/gi, '');
+    let match: RegExpExecArray | null;
+    while ((match = ruleRe.exec(inner)) !== null) {
+      const selector = match[1] || '';
+      const body = match[2] || '';
+      if (CSS_CIRCLE_RADIUS_REGEX.test(body)) {
+        const clsMatches = selector.match(/\.[a-zA-Z_-][a-zA-Z0-9_-]*/g) || [];
+        for (const cls of clsMatches) {
+          classes.add(cls.slice(1));
+        }
+      }
+    }
+  }
+  return classes;
+}
+
+const LOCAL_CRESCENT_OR_STAR_REGEX =
+  /(h[iİ]lal|crescent|y[ıI]ld[ıI]z|y[iİ]ld[iİ]z|star|☾|☪|★|☆|clipPath|<mask\b|<path\b[^>]*\bd\s*=\s*["'][^"']*[aA][^"']*["'])/i;
+
+function detectIslamicEmptyCircleInHtml(
+  htmlContent: string,
+  narrationContext: string
+): { detected: boolean; kind: 'svg_circle' | 'css_circle' | null } {
+  if (!ISLAM_CONTEXT_REGEX.test(narrationContext)) {
+    return { detected: false, kind: null };
+  }
+
+  const cssCircleClasses = extractCssCircleClassNames(htmlContent);
+  const hasGlobalSvgCircle = /<circle\b/i.test(htmlContent);
+  const hasGlobalCssCircle =
+    CSS_CIRCLE_RADIUS_REGEX.test(htmlContent) || cssCircleClasses.size > 0;
+  const hasGlobalCrescentOrStar =
+    CRESCENT_OR_STAR_SIGNAL_REGEX.test(htmlContent) ||
+    /<path\b[^>]*\bd\s*=\s*["'][^"']*[aA][^"']*["']/i.test(htmlContent);
+
+  if (!hasGlobalCrescentOrStar) {
+    if (hasGlobalSvgCircle) return { detected: true, kind: 'svg_circle' };
+    if (hasGlobalCssCircle) return { detected: true, kind: 'css_circle' };
+  }
+
+  // Multi-religion / comparative infographic check: inspect local markup around any Islam label
+  const globalIslamRe = new RegExp(ISLAM_CONTEXT_REGEX.source, 'giu');
+  const htmlWithoutStyle = htmlContent
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ');
+
+  let m: RegExpExecArray | null;
+  while ((m = globalIslamRe.exec(htmlWithoutStyle)) !== null) {
+    const start = Math.max(0, m.index - 650);
+    const end = Math.min(htmlWithoutStyle.length, m.index + m[0].length + 650);
+    const localBlock = htmlWithoutStyle.slice(start, end);
+    if (LOCAL_CRESCENT_OR_STAR_REGEX.test(localBlock)) {
+      continue;
+    }
+    if (/<circle\b/i.test(localBlock)) {
+      return { detected: true, kind: 'svg_circle' };
+    }
+    if (CSS_CIRCLE_RADIUS_REGEX.test(localBlock)) {
+      return { detected: true, kind: 'css_circle' };
+    }
+    if (cssCircleClasses.size > 0) {
+      const classAttrRe = /class\s*=\s*["']([^"']+)["']/gi;
+      let cm: RegExpExecArray | null;
+      while ((cm = classAttrRe.exec(localBlock)) !== null) {
+        const classTokens = cm[1].split(/\s+/);
+        if (classTokens.some((tok) => cssCircleClasses.has(tok))) {
+          return { detected: true, kind: 'css_circle' };
+        }
+      }
+    }
+  }
+
+  return { detected: false, kind: null };
+}
+
 export async function runLocalPreChecks(params: {
   projectDir: string;
   scenes: AuditTimelineScene[];
@@ -941,7 +1172,7 @@ export async function runLocalPreChecks(params: {
 
     const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
     const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
-    const target = resolveSceneMediaTarget(params.projectDir, scene);
+    const target = resolveSceneMediaTarget(params.projectDir, scene, sceneIndex);
 
     // 2a. Missing or 0-byte media check
     const hasCustomHtmlSource = Boolean(target.customHtmlPath || target.inlineHtml);
@@ -961,6 +1192,7 @@ export async function runLocalPreChecks(params: {
           scene.motionSpec?.renderedPath ||
           scene.videoClips?.[0]?.path ||
           scene.filename ||
+          scene.customHtmlPath ||
           scene.motionSpec?.customHtmlPath ||
           '(dosya yolu boş)';
         const evidence =
@@ -1037,24 +1269,21 @@ export async function runLocalPreChecks(params: {
         });
       }
 
-      // Check 2: Islamic iconography check (plain <circle without crescent/star/hilal)
+      // Check 2: Islamic iconography check (SVG <circle> OR CSS border-radius: 50% empty circle without crescent/star)
       const narrationContext = [
         sceneTitle,
         scene.matchedExcerpt || '',
         scene.transcriptSnippet || '',
         scene.imagePrompt || '',
-        visibleText.slice(0, 600),
+        visibleText.slice(0, 1200),
       ].join(' ');
 
-      const hasIslamContext = ISLAM_CONTEXT_REGEX.test(narrationContext);
-      const hasPlainCircle = /<circle\b/i.test(htmlContent);
-      const hasCrescentOrStar =
-        CRESCENT_OR_STAR_SIGNAL_REGEX.test(htmlContent) ||
-        /<path\b[^>]*\bd\s*=\s*["'][^"']*[aA][^"']*["']/i.test(htmlContent);
-
-      if (hasIslamContext && hasPlainCircle && !hasCrescentOrStar) {
-        const evidence =
-          'İslam/Müslüman/Kuran/Cami bağlamlı sahnenin custom_html kodunda yalnızca düz <circle> var; Hilal & Yıldız (path/crescent/star) ikonu bulunamadı.';
+      const islamCircleCheck = detectIslamicEmptyCircleInHtml(htmlContent, narrationContext);
+      if (islamCircleCheck.detected) {
+        const isCss = islamCircleCheck.kind === 'css_circle';
+        const evidence = isCss
+          ? 'İslam/Müslüman/Kuran/Cami bağlamlı sahnenin custom_html kodunda CSS border-radius: 50% ile içi boş çember çizilmiş; Hilal & Yıldız (SVG path/crescent/star) ikonu bulunamadı.'
+          : 'İslam/Müslüman/Kuran/Cami bağlamlı sahnenin custom_html kodunda yalnızca düz <circle> var; Hilal & Yıldız (path/crescent/star) ikonu bulunamadı.';
         issues.push({
           id: buildQualityIssueId({
             sceneIndex,
@@ -1067,11 +1296,12 @@ export async function runLocalPreChecks(params: {
           sceneTitle,
           severity: 'critical',
           category: 'iconography',
-          visualObservation:
-            'İslam bağlamlı grafikte Hilal & Yıldız yerine yalnızca düz boş daire (<circle>) çizilmiş.',
+          visualObservation: isCss
+            ? 'İslam bağlamlı grafikte Hilal & Yıldız yerine CSS border-radius: 50% ile içi boş çember çizilmiş.'
+            : 'İslam bağlamlı grafikte Hilal & Yıldız yerine yalnızca düz boş daire (<circle>) çizilmiş.',
           evidence,
           fixHint:
-            'Düz daireyi gerçek bir Hilal & Yıldız SVG path/polygon ikonuyla değiştirin.',
+            'İçi boş çemberi gerçek bir Hilal & Yıldız SVG path/polygon ikonuyla değiştirin.',
           source: 'local',
         });
       }
@@ -1291,6 +1521,82 @@ function selectTargetSceneIndices(
   return scenes.map((_, i) => i);
 }
 
+function resolveSceneVisualType(
+  scene: AuditTimelineScene,
+  target: ResolvedSceneMediaTarget
+): string {
+  const explicit = String(scene.visualType || '').trim();
+  if (explicit) return explicit;
+  if (target.isCustomHtml || scene.motionSpec?.template === 'custom_html') {
+    return 'custom_html';
+  }
+  if (scene.motionSpec?.template === 'living_photo') {
+    return 'living_photo';
+  }
+  if (scene.mediaType === 'motion_graphic') {
+    return scene.motionSpec?.template
+      ? `motion_graphic:${scene.motionSpec.template}`
+      : 'custom_html';
+  }
+  if (scene.mediaType === 'stock_video') return 'stock_video';
+  if (scene.mediaType === 'ai_video') return 'ai_video';
+  return 'photo';
+}
+
+function tokenizeForSimilarity(text: string): Set<string> {
+  const norm = normalizeForKey(text);
+  const tokens = new Set<string>();
+  for (const word of norm.split(' ')) {
+    if (word.length >= 3) tokens.add(word);
+  }
+  return tokens;
+}
+
+function areSimilarSceneIssues(a: QualityAuditIssue, b: QualityAuditIssue): boolean {
+  if (a.sceneIndex !== b.sceneIndex || a.category !== b.category) return false;
+  const normA = normalizeForKey(a.evidence);
+  const normB = normalizeForKey(b.evidence);
+  if (!normA || !normB) return normA === normB;
+  if (normA.slice(0, 36) === normB.slice(0, 36)) return true;
+
+  const setA = tokenizeForSimilarity(`${a.evidence} ${a.visualObservation}`);
+  const setB = tokenizeForSimilarity(`${b.evidence} ${b.visualObservation}`);
+  if (setA.size === 0 || setB.size === 0) return false;
+  let inter = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 && inter / union >= 0.45;
+}
+
+export function dedupeAndCapSceneVisionIssues(
+  issues: QualityAuditIssue[],
+  maxPerScene = QA_MAX_ISSUES_PER_SCENE
+): QualityAuditIssue[] {
+  const unique: QualityAuditIssue[] = [];
+  const severityRank = (s: QualityAuditSeverity) => (s === 'critical' ? 2 : 1);
+
+  for (const candidate of issues) {
+    const existingIdx = unique.findIndex((item) => areSimilarSceneIssues(item, candidate));
+    if (existingIdx < 0) {
+      unique.push(candidate);
+      continue;
+    }
+    const existing = unique[existingIdx];
+    if (
+      severityRank(candidate.severity) > severityRank(existing.severity) ||
+      (severityRank(candidate.severity) === severityRank(existing.severity) &&
+        candidate.evidence.length > existing.evidence.length)
+    ) {
+      unique[existingIdx] = candidate;
+    }
+  }
+
+  unique.sort((a, b) => severityRank(b.severity) - severityRank(a.severity));
+  return unique.slice(0, Math.max(1, maxPerScene));
+}
+
 function normalizeVisionIssue(
   raw: Record<string, unknown>,
   fallbackSceneIndex: number,
@@ -1385,6 +1691,8 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     parserHooks,
     harnessesDir,
     tempDir,
+    hydrogenCircuitCooldownMs = QA_HYDROGEN_CIRCUIT_COOLDOWN_MS,
+    nowFn = () => Date.now(),
     signal,
     onProgress,
   } = options;
@@ -1400,7 +1708,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
 
   const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
   const targetIndices = selectTargetSceneIndices(scenes, scope, sceneIndices);
-  const startedAt = Date.now();
+  const startedAt = nowFn();
 
   const emitProgress = (patch: Partial<QualityAuditProgress>) => {
     if (!onProgress) return;
@@ -1563,7 +1871,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     }
   }
 
-  // Step 3: Two-Stage Forensic Vision Audit per scene
+  // Step 3: Two-Stage Forensic Vision Audit per scene (with 90s Hydrogen Circuit Breaker)
   if (!stoppedReason && visionInvoker) {
     const qaSystemInstruction = loadHarness('qa_auditor', undefined, {
       baseDir: harnessesDir,
@@ -1571,6 +1879,8 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     const parseArr = parserHooks?.parseJsonArray || fallbackParseJsonArray;
     const anchorJsonCompact = JSON.stringify(eraAnchor || {});
     let avgSceneMs: number | null = null;
+    let consecutiveHydrogenBusyFallback = 0;
+    let hydrogenCooldownUntil = 0;
 
     for (let i = 0; i < targetIndices.length; i++) {
       if (signal?.aborted) {
@@ -1598,7 +1908,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
       });
 
       const sceneStart = Date.now();
-      const target = resolveSceneMediaTarget(projectDir, scene);
+      const target = resolveSceneMediaTarget(projectDir, scene, sceneIndex);
       if (!target.absPath || target.sizeBytes === 0 || target.mediaKind === 'none') {
         skippedScenes.push({
           sceneIndex,
@@ -1628,13 +1938,26 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
       )
         .trim()
         .slice(0, 700);
+      const visualType = resolveSceneVisualType(scene, target);
+      const isInfographicOrHud =
+        visualType === 'custom_html' ||
+        visualType.startsWith('motion_graphic') ||
+        target.isCustomHtml;
 
-      const prompt = [
+      const promptLines = [
         `ERA_ANCHOR_SHEET: ${anchorJsonCompact}`,
-        `SAHNE_BILGISI: sceneIndex=${sceneIndex}, orderNumber=${orderNumber}, title="${sceneTitle}", mediaType="${scene.mediaType || 'ai_image'}"`,
+        `SAHNE_BILGISI: sceneIndex=${sceneIndex}, orderNumber=${orderNumber}, title="${sceneTitle}", era="${scene.era || ''}", mediaType="${scene.mediaType || 'ai_image'}", visualType="${visualType}"`,
         `SAHNE_ANLATIMI: "${narration}"`,
-        `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de EraAnchorSheet ve anlatımla çapraz sorgula. Kusur yoksa [] döndür. Kusur varsa her nesnede "sceneIndex", "severity", "category", "visualObservation" (görselde fiilen ne gördüğün), "evidence", "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
-      ].join('\n');
+        ...(isInfographicOrHud
+          ? [
+              `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; yalnızca gerçek İngilizce sızıntı, yanlış dini/kültürel ikonografi veya boş/bozuk katman varsa raporla.`,
+            ]
+          : []),
+        `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de EraAnchorSheet (ve varsa timelineEras[]) + sahnenin KENDİ dönemi/anlatımıyla çapraz sorgula. Tüm alanlar %100 Türkçe olmalı (Türkçe İ/I kuralına uy; kesik ses anlatımını kusur sayma). Aynı sahne için en fazla ${QA_MAX_ISSUES_PER_SCENE} en kritik benzersiz bulgu döndür; kusur yoksa [] döndür. Her nesnede "sceneIndex", "severity", "category", "visualObservation" (saf görsel olgu), "evidence" (kural/anlatım çelişkisi — visualObservation kopyası olmasın), "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
+      ];
+      const prompt = promptLines.join('\n');
+
+      const preferColabDirect = hydrogenCooldownUntil > nowFn();
 
       try {
         const visionRes = await visionInvoker({
@@ -1644,18 +1967,55 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           imageMimeType: 'image/jpeg',
           label: `qa_vision:${projectSlug}:s${orderNumber}`,
           allowFlashFallback: false,
+          maxTokens: QA_VISION_MAX_TOKENS,
+          hydrogenTimeoutMs: QA_HYDROGEN_TIMEOUT_MS,
+          colabTimeoutMs: QA_COLAB_TIMEOUT_MS,
+          preferColabDirect,
           signal,
         });
 
         if (visionRes.modelUsed) lastModelUsed = visionRes.modelUsed;
+
+        // 90s Hydrogen Circuit Breaker state update
+        if (!preferColabDirect) {
+          const usedColab = Boolean(
+            visionRes.modelUsed && /(colab|qwen|custom)/i.test(visionRes.modelUsed)
+          );
+          const hydrogenHit503Or429 =
+            visionRes.hydrogenFailedStatus === 503 ||
+            visionRes.hydrogenFailedStatus === 429 ||
+            Boolean(
+              visionRes.fallbackFrom &&
+                /hydrogen/i.test(visionRes.fallbackFrom) &&
+                /(503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|timeout)/i.test(
+                  visionRes.fallbackReason || ''
+                )
+            );
+          if (usedColab && hydrogenHit503Or429) {
+            consecutiveHydrogenBusyFallback += 1;
+            if (consecutiveHydrogenBusyFallback >= 2) {
+              hydrogenCooldownUntil = nowFn() + Math.max(0, hydrogenCircuitCooldownMs);
+              consecutiveHydrogenBusyFallback = 0;
+            }
+          } else if (!usedColab) {
+            consecutiveHydrogenBusyFallback = 0;
+          }
+        }
+
         const parsedRaw = parseArr<Record<string, unknown>>(visionRes.text || '[]');
+        const sceneRawIssues: QualityAuditIssue[] = [];
         for (const item of parsedRaw) {
           if (!item || typeof item !== 'object') continue;
           const normalized = normalizeVisionIssue(item, sceneIndex, scene);
           if (normalized) {
-            visionIssues.push(normalized);
+            sceneRawIssues.push(normalized);
           }
         }
+        const cappedSceneIssues = dedupeAndCapSceneVisionIssues(
+          sceneRawIssues,
+          QA_MAX_ISSUES_PER_SCENE
+        );
+        visionIssues.push(...cappedSceneIssues);
         auditedVisionCount += 1;
       } catch (err) {
         if (isAbortOrCancelError(err) || signal?.aborted) {
