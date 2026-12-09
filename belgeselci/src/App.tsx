@@ -136,6 +136,27 @@ function loadPersistedPreferences(): Partial<PersistedUserPreferences> | null {
   }
 }
 
+const DISMISSED_PENDING_INTAKE_SIG_KEY = 'dismissedPendingIntakeSig';
+
+function buildPendingIntakeSignature(status: PendingMediaIntakeResponse | null): string {
+  if (!status || status.pendingCount <= 0) return '';
+  const sampleKeys = Array.isArray(status.samples)
+    ? status.samples
+        .map((s) => `${s.source}:${s.relativePath || s.filename}`)
+        .sort()
+        .join('|')
+    : '';
+  return `${status.pendingCount}:${status.aiArchiveCount}:${status.manualCount}:${sampleKeys}`;
+}
+
+function loadDismissedPendingIntakeSig(): string {
+  try {
+    return window.localStorage.getItem(DISMISSED_PENDING_INTAKE_SIG_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
 export default function App() {
   const initial = useRef<Partial<PersistedSession> | null>(null);
   const initialPrefs = useRef<Partial<PersistedUserPreferences> | null>(null);
@@ -304,7 +325,9 @@ export default function App() {
   const [isClassifyingMediaIntake, setIsClassifyingMediaIntake] = useState(false);
   const [lastMediaIntakeResult, setLastMediaIntakeResult] =
     useState<AutoClassifyMediaIntakeResponse | null>(null);
-  const [intakeBannerDismissed, setIntakeBannerDismissed] = useState(false);
+  const [dismissedPendingIntakeSig, setDismissedPendingIntakeSig] = useState<string>(() =>
+    loadDismissedPendingIntakeSig()
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [workflowGuideOpen, setWorkflowGuideOpen] = useState(false);
   const [autopilotOpen, setAutopilotOpen] = useState(false);
@@ -1482,7 +1505,12 @@ export default function App() {
       const status = await fetchPendingMediaIntake();
       setPendingMediaIntake(status);
       if (status.pendingCount === 0) {
-        setIntakeBannerDismissed(false);
+        setDismissedPendingIntakeSig('');
+        try {
+          window.localStorage.removeItem(DISMISSED_PENDING_INTAKE_SIG_KEY);
+        } catch {
+          // ignore
+        }
       }
     } catch {
       // ignore background poll errors when server is offline
@@ -1490,6 +1518,21 @@ export default function App() {
       pendingIntakeInFlightRef.current = false;
     }
   }, []);
+
+  const currentPendingIntakeSig = buildPendingIntakeSignature(pendingMediaIntake);
+  const isIntakeBannerDismissed =
+    Boolean(currentPendingIntakeSig) && dismissedPendingIntakeSig === currentPendingIntakeSig;
+
+  const handleDismissPendingIntakeBanner = useCallback(() => {
+    const sig = buildPendingIntakeSignature(pendingMediaIntake);
+    if (!sig) return;
+    setDismissedPendingIntakeSig(sig);
+    try {
+      window.localStorage.setItem(DISMISSED_PENDING_INTAKE_SIG_KEY, sig);
+    } catch {
+      // ignore storage errors
+    }
+  }, [pendingMediaIntake]);
 
   useEffect(() => {
     if (!serverOnline) return;
@@ -1586,7 +1629,12 @@ export default function App() {
         setLastMediaIntakeResult(intakeAutoClassify);
       }
       if (backedUpAiImages > 0) {
-        setIntakeBannerDismissed(false);
+        setDismissedPendingIntakeSig('');
+        try {
+          window.localStorage.removeItem(DISMISSED_PENDING_INTAKE_SIG_KEY);
+        } catch {
+          // ignore
+        }
         void refreshPendingMediaIntake({ force: true });
       }
 
@@ -2060,9 +2108,10 @@ export default function App() {
       )}
 
       {serverOnline &&
+        !(activeView === 'editor' && activeStep === 3) &&
         pendingMediaIntake &&
         pendingMediaIntake.pendingCount > 0 &&
-        !intakeBannerDismissed && (
+        !isIntakeBannerDismissed && (
           <div
             role="status"
             className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-b border-amber-400/25 bg-amber-500/[0.08] px-4 py-1.5 text-xs text-amber-100"
@@ -2090,7 +2139,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setIntakeBannerDismissed(true)}
+              onClick={handleDismissPendingIntakeBanner}
               aria-label="Tasnif bildirimini gizle"
               className="rounded px-1.5 py-0.5 text-[11px] text-amber-200/70 transition-colors hover:bg-white/10 hover:text-amber-100"
             >

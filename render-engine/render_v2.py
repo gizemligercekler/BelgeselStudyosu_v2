@@ -27,6 +27,7 @@ Ozellikler:
 from __future__ import annotations
 
 import argparse
+import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import json
@@ -129,6 +130,11 @@ BGM_CHAPTER_PAUSE_SWELL_DB = 5.0
 BGM_CHAPTER_SWELL_PRE_SEC = 0.5
 BGM_CHAPTER_SWELL_POST_SEC = 1.4
 CHAPTER_PAUSE_MAX_SEC = 6.0
+SILENCE_SNAP_WINDOW_SEC = 0.85
+SILENCE_SNAP_DEEP_DBFS = -42.0
+SILENCE_SNAP_SPEECH_DBFS = -32.0
+SILENCE_SNAP_FRAME_MS = 20
+SILENCE_SNAP_HOP_MS = 10
 BGM_VOCAL_EQ_FREQ_HZ = 1800
 BGM_VOCAL_EQ_Q = 0.9
 BGM_VOCAL_EQ_GAIN_DB = -4.0
@@ -463,6 +469,223 @@ def map_narration_time_to_global(
     return t + d
 
 
+def snap_split_to_silence_valley(
+    audio_path: Path | str | None,
+    target_t: float,
+    window_sec: float = SILENCE_SNAP_WINDOW_SEC,
+    min_t: float = 0.5,
+    max_t: float | None = None,
+    ffmpeg_bin: str | None = None,
+) -> dict:
+    """
+    v4.2-G Zero-Syllable-Cut Silence Valley Catcher:
+      - Reads ONLY `[max(0, target_t - window_sec), target_t + window_sec]` (clamped to `[min_t, max_t]`)
+        via FFmpeg hybrid fast-seek at 48kHz mono PCM f32le (never decodes the full file).
+      - Computes 20ms sliding-window (10ms hop) short-time RMS energy profile (dBFS).
+      - If `target_t` is already inside deep silence (`< -42 dBFS`), avoids unnecessary shifting.
+      - If `target_t` sits on speech (`> -32 dBFS`) or a quieter valley exists, snaps to the exact
+        midpoint of the lowest-energy silence valley block (breaking ties toward `target_t`).
+    """
+    safe_target = max(0.0, float(target_t))
+    unchanged = {
+        "target_t": safe_target,
+        "snapped_t": safe_target,
+        "delta_sec": 0.0,
+        "rms_before_db": -120.0,
+        "rms_after_db": -120.0,
+        "snapped": False,
+    }
+    if audio_path is None:
+        return unchanged
+    audio_p = Path(audio_path)
+    if not audio_p.is_file() or audio_p.stat().st_size <= 0:
+        return unchanged
+
+    safe_window = max(0.05, float(window_sec))
+    lo_t = max(0.0, float(min_t) if min_t is not None else 0.0, safe_target - safe_window)
+    hi_t = safe_target + safe_window
+    if max_t is not None and math.isfinite(float(max_t)):
+        hi_t = min(hi_t, float(max_t))
+    if hi_t <= lo_t + 0.04:
+        return unchanged
+
+    eff_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not eff_ffmpeg:
+        try:
+            eff_ffmpeg, _ = check_ffmpeg()
+        except SystemExit:
+            return unchanged
+
+    pre_seek = max(0.0, lo_t - 0.5)
+    fine_seek = max(0.0, lo_t - pre_seek)
+    read_dur = max(0.04, hi_t - lo_t)
+    cmd = [
+        eff_ffmpeg,
+        "-hide_banner",
+        "-loglevel", "error",
+        "-ss", f"{pre_seek:.6f}",
+        "-i", str(audio_p),
+        "-ss", f"{fine_seek:.6f}",
+        "-t", f"{read_dur:.6f}",
+        "-vn",
+        "-ac", "1",
+        "-ar", "48000",
+        "-f", "f32le",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    except Exception:
+        return unchanged
+    if proc.returncode != 0 or not proc.stdout:
+        return unchanged
+
+    raw = proc.stdout
+    n_samples = len(raw) // 4
+    sr = 48000
+    hop_samples = int(sr * SILENCE_SNAP_HOP_MS / 1000)    # 480 (10ms)
+    win_samples = int(sr * SILENCE_SNAP_FRAME_MS / 1000)  # 960 (20ms)
+    if n_samples < win_samples:
+        return unchanged
+
+    pcm = array.array("f")
+    pcm.frombytes(raw[: n_samples * 4])
+    if sys.byteorder != "little":
+        pcm.byteswap()
+
+    n_chunks = n_samples // hop_samples
+    if n_chunks < 2:
+        return unchanged
+
+    chunk_sq: list[float] = []
+    for c in range(n_chunks):
+        start_s = c * hop_samples
+        end_s = start_s + hop_samples
+        acc = 0.0
+        for val in pcm[start_s:end_s]:
+            acc += val * val
+        chunk_sq.append(acc)
+
+    rms_db: list[float] = []
+    t_centers: list[float] = []
+    inv_win = 1.0 / float(win_samples)
+    hop_sec = SILENCE_SNAP_HOP_MS / 1000.0
+    for k in range(n_chunks - 1):
+        mean_sq = (chunk_sq[k] + chunk_sq[k + 1]) * inv_win
+        db = 10.0 * math.log10(mean_sq) if mean_sq > 1e-12 else -120.0
+        rms_db.append(db)
+        t_centers.append(lo_t + (k + 1) * hop_sec)
+
+    m = len(rms_db)
+    if m < 2:
+        return unchanged
+
+    target_idx = min(range(m), key=lambda idx: abs(t_centers[idx] - safe_target))
+    rms_before_db = rms_db[target_idx]
+
+    # Already inside deep silence (< -42 dBFS): keep exact target_t without unnecessary shift
+    if rms_before_db < SILENCE_SNAP_DEEP_DBFS:
+        return {
+            "target_t": safe_target,
+            "snapped_t": safe_target,
+            "delta_sec": 0.0,
+            "rms_before_db": rms_before_db,
+            "rms_after_db": rms_before_db,
+            "snapped": False,
+        }
+
+    min_rms_db = min(rms_db)
+
+    # Between -42 and -32 dBFS: only snap if a clear deep silence valley exists
+    if rms_before_db <= SILENCE_SNAP_SPEECH_DBFS:
+        if min_rms_db >= SILENCE_SNAP_DEEP_DBFS or (rms_before_db - min_rms_db) < 6.0:
+            return {
+                "target_t": safe_target,
+                "snapped_t": safe_target,
+                "delta_sec": 0.0,
+                "rms_before_db": rms_before_db,
+                "rms_after_db": rms_before_db,
+                "snapped": False,
+            }
+    else:
+        # Target sits on loud speech (> -32 dBFS): if entire window is flat continuous tone, no valley exists
+        if min_rms_db > -35.0 and (rms_before_db - min_rms_db) < 4.0:
+            return {
+                "target_t": safe_target,
+                "snapped_t": safe_target,
+                "delta_sec": 0.0,
+                "rms_before_db": rms_before_db,
+                "rms_after_db": rms_before_db,
+                "snapped": False,
+            }
+
+    # Build contiguous lowest-energy valley blocks
+    if min_rms_db < -45.0:
+        valley_thresh = max(min_rms_db + 3.0, -45.0)
+    elif min_rms_db < SILENCE_SNAP_DEEP_DBFS:
+        valley_thresh = max(min_rms_db + 3.0, SILENCE_SNAP_DEEP_DBFS)
+    else:
+        valley_thresh = min_rms_db + 3.0
+
+    blocks: list[tuple[int, int]] = []
+    b_start: int | None = None
+    for idx, db in enumerate(rms_db):
+        if db <= valley_thresh:
+            if b_start is None:
+                b_start = idx
+        else:
+            if b_start is not None:
+                blocks.append((b_start, idx - 1))
+                b_start = None
+    if b_start is not None:
+        blocks.append((b_start, m - 1))
+
+    if not blocks:
+        return {
+            "target_t": safe_target,
+            "snapped_t": safe_target,
+            "delta_sec": 0.0,
+            "rms_before_db": rms_before_db,
+            "rms_after_db": rms_before_db,
+            "snapped": False,
+        }
+
+    # Prefer multi-frame silence blocks (>= 30ms) over single-frame dips when available
+    multi_blocks = [blk for blk in blocks if (blk[1] - blk[0]) >= 1]
+    cand_blocks = multi_blocks if multi_blocks else blocks
+
+    def _block_rank(blk: tuple[int, int]) -> tuple[int, float, int]:
+        s_i, e_i = blk
+        mid_t = 0.5 * (t_centers[s_i] + t_centers[e_i])
+        floor_db = max(-48.0, min(rms_db[s_i : e_i + 1]))
+        energy_tier = int(round(floor_db / 3.0))
+        return (energy_tier, abs(mid_t - safe_target), -(e_i - s_i))
+
+    best_s, best_e = min(cand_blocks, key=_block_rank)
+    snapped_t = max(lo_t, min(hi_t, 0.5 * (t_centers[best_s] + t_centers[best_e])))
+    snapped_idx = min(range(m), key=lambda idx: abs(t_centers[idx] - snapped_t))
+    rms_after_db = rms_db[snapped_idx]
+
+    if rms_after_db >= rms_before_db - 1.5:
+        return {
+            "target_t": safe_target,
+            "snapped_t": safe_target,
+            "delta_sec": 0.0,
+            "rms_before_db": rms_before_db,
+            "rms_after_db": rms_before_db,
+            "snapped": False,
+        }
+
+    return {
+        "target_t": safe_target,
+        "snapped_t": snapped_t,
+        "delta_sec": snapped_t - safe_target,
+        "rms_before_db": rms_before_db,
+        "rms_after_db": rms_after_db,
+        "snapped": abs(snapped_t - safe_target) >= 0.005,
+    }
+
+
 class TimelineOffsetMapper:
     """
     v4.2-C Unified deterministic piecewise-monotonic timeline offset mapper.
@@ -513,9 +736,17 @@ class TimelineOffsetMapper:
                 continue
             if ev_t <= 1.0 or ev_d <= 1e-6:
                 continue
+            raw_orig_t_val = ev.get("raw_orig_start_sec", ev.get("raw_orig_t", ev_t))
+            try:
+                raw_orig_t = float(raw_orig_t_val)
+                if not math.isfinite(raw_orig_t):
+                    raw_orig_t = ev_t
+            except (TypeError, ValueError):
+                raw_orig_t = ev_t
             raw_events.append({
                 "kind": "chapter_pause",
                 "orig_t": ev_t,
+                "raw_orig_t": raw_orig_t,
                 "dur": ev_d,
                 "scene_index": int(ev.get("scene_index", -1)),
                 "chapter_title": str(ev.get("chapter_title") or ""),
@@ -586,7 +817,10 @@ class TimelineOffsetMapper:
             best_ev: dict | None = None
             best_dist = float("inf")
             for ev in self.chapter_events:
-                dist = abs(ev["orig_t"] - t)
+                dist = min(
+                    abs(ev["orig_t"] - t),
+                    abs(float(ev.get("raw_orig_t", ev["orig_t"])) - t),
+                )
                 if dist <= match_tol_sec and dist < best_dist:
                     best_dist = dist
                     best_ev = ev
@@ -678,6 +912,9 @@ def compute_zero_drift_transition_plan(
     brand_transition_sec: float = BRAND_TRANSITION_SEC,
     intro_placement: str = "start",
     chapter_pause_sec: float = 0.0,
+    audio_path: Path | str | None = None,
+    ffmpeg_bin: str | None = None,
+    silence_snap_window_sec: float = SILENCE_SNAP_WINDOW_SEC,
 ) -> dict:
     """
     Computes a frame-accurate, zero-drift timeline and transition plan across N scenes
@@ -764,6 +1001,86 @@ def compute_zero_drift_transition_plan(
                     if (orig_boundary_frames[i] / float(safe_fps)) > 1.0:
                         chapter_pause_scene_indices.add(i)
 
+    desired_brand_f = max(0, int(round(max(0.0, float(brand_transition_sec)) * safe_fps)))
+    req_placement = "after_hook" if str(intro_placement or "").strip().lower() == "after_hook" else "start"
+    use_after_hook = bool(req_placement == "after_hook" and safe_intro_f > 0 and n >= 2)
+
+    hook_scene_index = -1
+    hook_end_orig_frame = 0
+    hook_end_orig_sec = 0.0
+    hook_end_global_frame = 0
+    hook_end_global_sec = 0.0
+    intro_in_xf_frames = 0
+    intro_out_xf_frames = 0
+    intro_xf_frames = 0
+
+    if use_after_hook:
+        # Select hook boundary on ORIGINAL unpaused narration boundaries so hook choice is stable
+        hook_scene_index, hook_end_orig_frame, hook_end_orig_sec = select_after_hook_boundary(
+            orig_boundary_frames, safe_fps
+        )
+
+    # v4.2-G: Zero-Syllable-Cut Silence Valley Snapping for both after_hook & chapter_pause splits.
+    # Gently adjusts the shared boundary frame between scene (b_idx - 1) and scene b_idx so video cuts,
+    # TimelineOffsetMapper thresholds, and 48kHz narrator audio splits stay locked with 0.0000s Zero-Drift!
+    raw_orig_t_by_boundary: dict[int, float] = {
+        k: orig_boundary_frames[k] / float(safe_fps) for k in range(len(orig_boundary_frames))
+    }
+    silence_snap_events: list[dict] = []
+    if audio_path is not None and n >= 2:
+        split_roles: dict[int, list[str]] = {}
+        if use_after_hook and 0 <= hook_scene_index < (n - 1):
+            split_roles.setdefault(hook_scene_index + 1, []).append("after_hook")
+        for ch_idx in sorted(chapter_pause_scene_indices):
+            if 0 < ch_idx < n:
+                split_roles.setdefault(ch_idx, []).append("chapter_pause")
+
+        for b_idx in sorted(split_roles.keys()):
+            roles = split_roles[b_idx]
+            old_f = orig_boundary_frames[b_idx]
+            target_t = old_f / float(safe_fps)
+            prev_len_f = orig_boundary_frames[b_idx] - orig_boundary_frames[b_idx - 1]
+            next_len_f = orig_boundary_frames[b_idx + 1] - orig_boundary_frames[b_idx]
+            min_scene_f = max(2, min(int(round(0.5 * safe_fps)), prev_len_f // 2, next_len_f // 2))
+            min_f_bound = orig_boundary_frames[b_idx - 1] + min_scene_f
+            max_f_bound = orig_boundary_frames[b_idx + 1] - min_scene_f
+            if "chapter_pause" in roles:
+                min_f_bound = max(min_f_bound, int(math.ceil(1.05 * safe_fps)))
+            if max_f_bound <= min_f_bound + 2:
+                continue
+
+            snap_res = snap_split_to_silence_valley(
+                audio_path=audio_path,
+                target_t=target_t,
+                window_sec=silence_snap_window_sec,
+                min_t=max(0.5, min_f_bound / float(safe_fps)),
+                max_t=max_f_bound / float(safe_fps),
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            snapped_raw_t = float(snap_res["snapped_t"])
+            new_f = max(min_f_bound, min(max_f_bound, int(round(snapped_raw_t * safe_fps))))
+            snapped_frame_t = new_f / float(safe_fps)
+            if new_f != old_f:
+                orig_boundary_frames[b_idx] = new_f
+                orig_timeline_frames[b_idx - 1] = orig_boundary_frames[b_idx] - orig_boundary_frames[b_idx - 1]
+                orig_timeline_frames[b_idx] = orig_boundary_frames[b_idx + 1] - orig_boundary_frames[b_idx]
+
+            silence_snap_events.append({
+                "boundary_index": b_idx,
+                "scene_num": b_idx + 1,
+                "roles": roles,
+                "target_t": target_t,
+                "snapped_t": snapped_frame_t,
+                "delta_sec": snapped_frame_t - target_t,
+                "rms_before_db": float(snap_res["rms_before_db"]),
+                "rms_after_db": float(snap_res["rms_after_db"]),
+                "snapped": new_f != old_f,
+            })
+
+        if use_after_hook and 0 <= hook_scene_index < (n - 1):
+            hook_end_orig_frame = orig_boundary_frames[hook_scene_index + 1]
+            hook_end_orig_sec = hook_end_orig_frame / float(safe_fps)
+
     scene_pause_frames = [pause_frames if i in chapter_pause_scene_indices else 0 for i in range(n)]
     timeline_frames = [orig_timeline_frames[i] + scene_pause_frames[i] for i in range(n)]
 
@@ -809,24 +1126,7 @@ def compute_zero_drift_transition_plan(
             "chapter_title": str(enriched_scenes[i + 1].get("_resolved_chapter_title") or ""),
         })
 
-    desired_brand_f = max(0, int(round(max(0.0, float(brand_transition_sec)) * safe_fps)))
-    req_placement = "after_hook" if str(intro_placement or "").strip().lower() == "after_hook" else "start"
-    use_after_hook = bool(req_placement == "after_hook" and safe_intro_f > 0 and n >= 2)
-
-    hook_scene_index = -1
-    hook_end_orig_frame = 0
-    hook_end_orig_sec = 0.0
-    hook_end_global_frame = 0
-    hook_end_global_sec = 0.0
-    intro_in_xf_frames = 0
-    intro_out_xf_frames = 0
-    intro_xf_frames = 0
-
     if use_after_hook:
-        # Always select hook boundary on ORIGINAL unpaused narration boundaries so hook choice is stable
-        hook_scene_index, hook_end_orig_frame, hook_end_orig_sec = select_after_hook_boundary(
-            orig_boundary_frames, safe_fps
-        )
         hook_end_global_frame = boundary_frames[hook_scene_index + 1]
         hook_end_global_sec = hook_end_global_frame / float(safe_fps)
         # Replace direct transition between hook_scene_index and hook_scene_index + 1 with brand_intro
@@ -948,6 +1248,7 @@ def compute_zero_drift_transition_plan(
             "scene_num": i + 1,
             "orig_start_frame": orig_boundary_frames[i],
             "orig_start_sec": orig_boundary_frames[i] / float(safe_fps),
+            "raw_orig_start_sec": raw_orig_t_by_boundary.get(i, orig_boundary_frames[i] / float(safe_fps)),
             "pause_frames": scene_pause_frames[i],
             "pause_sec": scene_pause_frames[i] / float(safe_fps),
             "chapter_title": str(enriched_scenes[i].get("_resolved_chapter_title") or ""),
@@ -991,6 +1292,7 @@ def compute_zero_drift_transition_plan(
         "chapter_pause_total_frames": total_pause_frames,
         "chapter_pause_total_sec": total_pause_frames / float(safe_fps),
         "chapter_pause_events": chapter_pause_events,
+        "silence_snap_events": silence_snap_events,
         "timeline_mapper": timeline_mapper,
         "expected_doc_frames": expected_doc_frames,
         "expected_doc_sec": expected_doc_frames / float(safe_fps),
@@ -2108,6 +2410,52 @@ def lerp_camera_pose(
     return (z, cx, cy)
 
 
+def build_single_axis_zoompan_chain(
+    seg_frames: int,
+    pose0: tuple[float, float, float],
+    pose1: tuple[float, float, float],
+    fps: int,
+    supersample_w: int = COMPOUND_ZOOMPAN_SUPERSAMPLE_W,
+    supersample_h: int = COMPOUND_ZOOMPAN_SUPERSAMPLE_H,
+) -> str:
+    """
+    v4.2-G Zero Micro-Jitter 1-phase still-image camera chain for all 7 single-axis motions
+    (Zoom In, Zoom Out, Pan Sol, Pan Sag, Tilt Yukari, Tilt Asagi, Capraz Pan+Zoom).
+    Runs `zoompan` at 2560x1440 supersampled resolution and downscales to 1920x1080 via Lanczos
+    to completely eliminate 1080p integer pixel-rounding micro-jitter while preserving mathematically
+    continuous velocity across body & dissolve segments.
+    """
+    safe_seg = max(1, int(seg_frames))
+    ss_w = max(2560, int(supersample_w))
+    ss_h = max(1440, int(supersample_h))
+    z0 = max(1.0005, float(pose0[0]))
+    cx0 = float(pose0[1])
+    cy0 = float(pose0[2])
+    z1 = max(1.0005, float(pose1[0]))
+    cx1 = float(pose1[1])
+    cy1 = float(pose1[2])
+
+    if safe_seg <= 1:
+        z_expr = f"{z0:.6f}"
+        cx_expr = f"{cx0:.6f}"
+        cy_expr = f"{cy0:.6f}"
+    else:
+        denom = safe_seg - 1
+        t_expr = f"clip(on/{denom},0,1)"
+        z_expr = f"({z0:.6f}+({z1 - z0:.6f})*{t_expr})" if abs(z1 - z0) > 1e-7 else f"{z0:.6f}"
+        cx_expr = f"({cx0:.6f}+({cx1 - cx0:.6f})*{t_expr})" if abs(cx1 - cx0) > 1e-7 else f"{cx0:.6f}"
+        cy_expr = f"({cy0:.6f}+({cy1 - cy0:.6f})*{t_expr})" if abs(cy1 - cy0) > 1e-7 else f"{cy0:.6f}"
+
+    x_expr = f"clip(iw*({cx_expr}-0.5/zoom),0,iw-iw/zoom)"
+    y_expr = f"clip(ih*({cy_expr}-0.5/zoom),0,ih-ih/zoom)"
+    return (
+        f"scale={ss_w}:{ss_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={ss_w}:{ss_h},setsar=1,trim=end_frame=1,"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={safe_seg}:s={ss_w}x{ss_h}:fps={fps},"
+        "scale=1920:1080:flags=lanczos,setsar=1,format=yuv420p"
+    )
+
+
 def build_perspective_chain(
     seg_frames: int,
     pose0: tuple[float, float, float],
@@ -2115,35 +2463,14 @@ def build_perspective_chain(
     fps: int,
 ) -> str:
     """
-    Sub-pixel smooth 1920x1080 perspective transform supporting all 7 camera motions
-    (zoom_in, zoom_out, pan_left, pan_right, tilt_up, tilt_down, pan_zoom_diag)
-    with zero integer-rounding jitter and mathematically continuous velocity across dissolves.
+    Backward-compatible alias upgraded in v4.2-G to route all single-axis camera moves through
+    the 2560x1440 Lanczos supersampled `zoompan` -> 1920x1080 Lanczos pipeline (zero micro-jitter).
     """
-    z0, cx0, cy0 = pose0
-    z1, cx1, cy1 = pose1
-    if seg_frames <= 1:
-        z_expr = f"{z0:.6f}"
-        cx_expr = f"{cx0:.6f}"
-        cy_expr = f"{cy0:.6f}"
-    else:
-        denom = seg_frames - 1
-        t_expr = f"min(in/{denom},1)"
-        z_expr = f"({z0:.6f}+({z1 - z0:.6f})*{t_expr})" if abs(z1 - z0) > 1e-7 else f"{z0:.6f}"
-        cx_expr = f"({cx0:.6f}+({cx1 - cx0:.6f})*{t_expr})" if abs(cx1 - cx0) > 1e-7 else f"{cx0:.6f}"
-        cy_expr = f"({cy0:.6f}+({cy1 - cy0:.6f})*{t_expr})" if abs(cy1 - cy0) > 1e-7 else f"{cy0:.6f}"
-
-    x0 = f"W*({cx_expr}-0.5/{z_expr})"
-    x1 = f"W*({cx_expr}+0.5/{z_expr})"
-    y0 = f"H*({cy_expr}-0.5/{z_expr})"
-    y2 = f"H*({cy_expr}+0.5/{z_expr})"
-    return (
-        "scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,"
-        "crop=1920:1080,setsar=1,format=yuv420p,"
-        f"loop=loop={max(0, seg_frames - 1)}:size=1:start=0,"
-        f"setpts=N/({fps}*TB),"
-        f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
-        f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
-        "interpolation=linear:sense=source:eval=frame"
+    return build_single_axis_zoompan_chain(
+        seg_frames=seg_frames,
+        pose0=pose0,
+        pose1=pose1,
+        fps=fps,
     )
 
 
@@ -2296,8 +2623,8 @@ def build_compound_zoompan_chain(
     return (
         f"scale={ss_w}:{ss_h}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={ss_w}:{ss_h},setsar=1,trim=end_frame=1,"
-        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={safe_seg}:s=1920x1080:fps={fps},"
-        "setsar=1,format=yuv420p"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={safe_seg}:s={ss_w}x{ss_h}:fps={fps},"
+        "scale=1920:1080:flags=lanczos,setsar=1,format=yuv420p"
     )
 
 
@@ -2310,7 +2637,10 @@ def build_photo_camera_chain(
     start_frame: int = 0,
     total_frames: int | None = None,
 ) -> str:
-    """Dispatches 2-phase compound motions to supersampled `zoompan` and single-axis moves to sub-pixel `perspective`."""
+    """
+    Dispatches both 2-phase compound motions and all 7 single-axis moves through the unified
+    2560x1440 Lanczos supersampled `zoompan` -> 1920x1080 Lanczos zero-micro-jitter pipeline.
+    """
     if motion in COMPOUND_CAMERA_MOTIONS:
         return build_compound_zoompan_chain(
             motion=motion,
@@ -2319,7 +2649,29 @@ def build_photo_camera_chain(
             total_frames=total_frames if (total_frames and total_frames > 1) else max(2, start_frame + seg_frames),
             fps=fps,
         )
-    return build_perspective_chain(seg_frames, pose0, pose1, fps)
+    return build_single_axis_zoompan_chain(
+        seg_frames=seg_frames,
+        pose0=pose0,
+        pose1=pose1,
+        fps=fps,
+    )
+
+
+def build_mp4_lead_in_zoom_expr(
+    lead_in_frames: int,
+    start_zoom: float = VIDEO_CHAPTER_LEAD_IN_ZOOM,
+) -> str:
+    """
+    v4.2-G Seamless MP4 chapter breathing lead-in zoom expression (`1.04 -> 1.00` ease-out):
+    Starts at `start_zoom` (1.04x) at `t = 0` and eases smoothly via `(1 - u)^2` to exact
+    `1.000000x` (zero velocity, zero 1-frame jump) at `t = P` right as live MP4 motion begins.
+    """
+    lead_zoom_delta = max(0.01, float(start_zoom) - 1.0)
+    if int(lead_in_frames) <= 1:
+        return "1.000000"
+    lead_denom = max(1, int(lead_in_frames) - 1)
+    lead_u = f"clip(on/{lead_denom},0,1)"
+    return f"(1.000000+({lead_zoom_delta:.6f})*pow(1-{lead_u},2))"
 
 
 def build_video_slice_chain(start_frame: int, seg_frames: int, fps: int) -> str:
@@ -2370,8 +2722,9 @@ def prepare_video_scene(
     Standardizes and fits a video/motion scene (1 or more clips) into an exact frame-count
     1920x1080 @ 30fps CFR yuv420p mezzanine clip so downstream Body & Dissolve segments
     combine video <-> image <-> motion with zero frame drift.
-    v4.2-C: If `chapter_pause_frames > 0`, prepends a silky `1.00 -> 1.04` Ken Burns zoom-in
-    lead-in from the clip's very first frame for exact `chapter_pause_frames` (zero black frame),
+    v4.2-G: If `chapter_pause_frames > 0`, prepends a seamless `1.04 -> 1.00` ease-out
+    2560x1440 Lanczos-supersampled Ken Burns lead-in from the clip's very first frame for exact
+    `chapter_pause_frames` (landing at exact `1.000x` at `t = P` with zero 1-frame jump),
     then launches the original MP4 clip frame-synced at `t = P` right as narration enters!
     """
     clips: list[dict] = scene_meta["video_clips"]
@@ -2458,29 +2811,26 @@ def prepare_video_scene(
     else:
         filter_parts.append(f"{''.join(stream_labels)}concat=n={len(stream_labels)}:v=1:a=0[vcat]")
 
-    # v4.2-C: If this MP4/motion clip opens a chapter with a breathing pause, split frame 0
-    # into a smooth 1.00 -> 1.04 Ken Burns lead-in of exact `lead_in_frames`!
+    # v4.2-G: If this MP4/motion clip opens a chapter with a breathing pause, split frame 0
+    # into a seamless 1.04 -> 1.00 ease-out Ken Burns lead-in (2560x1440 Lanczos supersampled)
+    # of exact `lead_in_frames`, landing at exact 1.000x at t = P so there is zero 1-frame jump!
     content_in_lbl = "vcat"
     content_out_lbl = "vfinal"
     if lead_in_frames > 0:
         content_in_lbl = "vcontent_in"
         content_out_lbl = "vcontent_raw"
         filter_parts.append("[vcat]split=2[vlead_src][vcontent_in]")
-        lead_zoom_delta = max(0.01, VIDEO_CHAPTER_LEAD_IN_ZOOM - 1.0)
-        lead_denom = max(1, lead_in_frames - 1)
-        lead_z_expr = f"(1.000000+({lead_zoom_delta:.6f})*min(in/{lead_denom},1))"
-        lx0 = f"(W-W/{lead_z_expr})/2"
-        lx1 = f"(W+W/{lead_z_expr})/2"
-        ly0 = f"(H-H/{lead_z_expr})/2"
-        ly2 = f"(H+H/{lead_z_expr})/2"
+        lead_z_expr = build_mp4_lead_in_zoom_expr(lead_in_frames, VIDEO_CHAPTER_LEAD_IN_ZOOM)
+        ss_w = COMPOUND_ZOOMPAN_SUPERSAMPLE_W
+        ss_h = COMPOUND_ZOOMPAN_SUPERSAMPLE_H
         filter_parts.append(
             f"[vlead_src]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS,"
-            f"loop=loop={max(0, lead_in_frames - 1)}:size=1:start=0,"
-            f"setpts=N/({fps}*TB),"
-            f"perspective=x0='{lx0}':y0='{ly0}':x1='{lx1}':y1='{ly0}':"
-            f"x2='{lx0}':y2='{ly2}':x3='{lx1}':y3='{ly2}':"
-            f"interpolation=linear:sense=source:eval=frame,"
-            f"setsar=1,format=yuv420p[vlead]"
+            f"scale={ss_w}:{ss_h}:flags=lanczos,setsar=1,"
+            f"zoompan=z='{lead_z_expr}':"
+            f"x='clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)':"
+            f"y='clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)':"
+            f"d={lead_in_frames}:s={ss_w}x{ss_h}:fps={fps},"
+            f"scale=1920:1080:flags=lanczos,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vlead]"
         )
 
     # Apply duration fit to `[content_in_lbl]` -> `[content_out_lbl]`
@@ -2508,7 +2858,7 @@ def prepare_video_scene(
         )
     elif strategy == "natural_ken_burns_tail":
         # Play video at 1.0x natural fluid speed (trimming final 0.12s guard against corrupt/black frame),
-        # then seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 Ken Burns zoom!
+        # then seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 2560x1440 Lanczos Ken Burns zoom!
         play_dur = min(source_dur, max(0.5, source_dur - VIDEO_TAIL_TRIM_SAFE_SEC))
         play_frames = max(1, min(content_target_frames - 1, int(round(play_dur * fps))))
         tail_frames = max(1, content_target_frames - play_frames)
@@ -2518,11 +2868,9 @@ def prepare_video_scene(
 
         zoom_delta = max(0.02, VIDEO_KEN_BURNS_TAIL_ZOOM - 1.0)
         denom = max(1, tail_frames - 1)
-        z_expr = f"(1.000000+({zoom_delta:.6f})*min(in/{denom},1))"
-        x0 = f"(W-W/{z_expr})/2"
-        x1 = f"(W+W/{z_expr})/2"
-        y0 = f"(H-H/{z_expr})/2"
-        y2 = f"(H+H/{z_expr})/2"
+        z_expr = f"(1.000000+({zoom_delta:.6f})*clip(on/{denom},0,1))"
+        ss_w = COMPOUND_ZOOMPAN_SUPERSAMPLE_W
+        ss_h = COMPOUND_ZOOMPAN_SUPERSAMPLE_H
 
         # Safety tpad before trimming ensures play_frames is always available even with slight VFR/header rounding
         filter_parts.append(
@@ -2532,12 +2880,12 @@ def prepare_video_scene(
         filter_parts.append(
             f"[vtail_src]trim=start_frame={play_frames - 1}:end_frame={play_frames},"
             f"setpts=PTS-STARTPTS,"
-            f"loop=loop={max(0, tail_frames - 1)}:size=1:start=0,"
-            f"setpts=N/({fps}*TB),"
-            f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':"
-            f"x2='{x0}':y2='{y2}':x3='{x1}':y3='{y2}':"
-            f"interpolation=linear:sense=source:eval=frame,"
-            f"setsar=1,format=yuv420p[vtail]"
+            f"scale={ss_w}:{ss_h}:flags=lanczos,setsar=1,"
+            f"zoompan=z='{z_expr}':"
+            f"x='clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)':"
+            f"y='clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)':"
+            f"d={tail_frames}:s={ss_w}x{ss_h}:fps={fps},"
+            f"scale=1920:1080:flags=lanczos,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vtail]"
         )
         filter_parts.append(
             f"[vplay][vtail]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
@@ -5421,7 +5769,8 @@ def main() -> None:
     total_dur = float(data.get("totalAudioDuration", sum(float(s["durationSec"]) for s in scenes)))
     eta_interval_min = max(0.0, float(args.eta_interval))
 
-    # v3.8-B + v4.2-A + v4.2-C: Compute zero-drift smart transition plan (start/after_hook intro + chapter breathing pauses)
+    # v3.8-B + v4.2-A + v4.2-C + v4.2-G: Compute zero-drift smart transition plan
+    # (start/after_hook intro + chapter breathing pauses + silence-valley audio split snapping)
     raw_chapter_titles = data.get("chapterTitles") if isinstance(data.get("chapterTitles"), list) else None
     transition_plan = compute_zero_drift_transition_plan(
         scenes=scenes,
@@ -5432,7 +5781,10 @@ def main() -> None:
         brand_transition_sec=BRAND_TRANSITION_SEC,
         intro_placement=requested_intro_placement,
         chapter_pause_sec=requested_chapter_pause_sec,
+        audio_path=audio_path if (not args.no_audio) else None,
+        ffmpeg_bin=ffmpeg_bin,
     )
+    silence_snap_events: list[dict] = transition_plan.get("silence_snap_events") or []
     effective_intro_placement: str = transition_plan["intro_placement"]
     hook_scene_index: int = int(transition_plan["hook_scene_index"])
     hook_end_frame: int = int(transition_plan["hook_end_frame"])
@@ -5712,6 +6064,13 @@ def main() -> None:
         f"total_added={chapter_pause_total_sec:.2f}s drift={transition_plan['drift_sec']:.4f}s",
         flush=True,
     )
+    for snap_ev in silence_snap_events:
+        print(
+            f"[SILENCE_SNAP] target={snap_ev['target_t']:.2f}s -> snapped={snap_ev['snapped_t']:.2f}s "
+            f"delta={snap_ev['delta_sec']:+.2f}s rms_before={snap_ev['rms_before_db']:.1f}dB "
+            f"rms_after={snap_ev['rms_after_db']:.1f}dB",
+            flush=True,
+        )
     print(
         f"[ATMOSPHERE] fx={atmosphere_fx_mode} applied_scenes={atmo_fx_applied_scenes} "
         f"ambience_blocks={len(ambience_audio_blocks)} library_ready={len(ambience_library)}/7",
