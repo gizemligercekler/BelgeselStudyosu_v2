@@ -18,9 +18,10 @@ Aşama 1 ham olgularını `EraAnchorSheet` (`allowedGarments`, `allowedArchitect
 3. **Kesin Türkçe Çıktı & Türkçe İ/I Kuralı:** Tüm alanlar (`visualObservation`, `evidence`, `fixHint`) **%100 Türkçe** olacak; asla İngilizce cümle/paragraf yazma! Türkçe büyük/küçük harf kuralı kesindir: `i → İ`, `ı → I` (`İBADETHANELERİN`, `İNSAN`, `İLK`, `İSLAM` DOĞRUDUR — asla `İ`'yi `I` yapma önerisi verme!). Küçük veya sıkıştırılmış rozet yazılarında kesin emin olmadığın OCR tahminlerini yazım hatası diye uydurma.
 4. **Kesik Anlatım Muafiyeti:** Sahne anlatımı sürekli ses kaydının dilimidir ve cümle ortasından başlayıp bitebilir; anlatım metnini "cümle kesik/yarım" diye görsel veya anakronizm kusuru olarak ASLA raporlama!
 5. **Tekilleştirme & Özlü Raporlama:** Aynı sahne için en fazla **3 en kritik benzersiz bulgu** döndür (aynı kabartma, figür veya metin için birden fazla kopya kayıt açma!). `visualObservation` (ekranda fiilen gördüğün saf görsel olgu) ve `evidence` (hangi dönem/ikonografi/anlatım kuralıyla neden çeliştiği) birbirinin birebir kopyası olmasın.
+6. **Düz 2D Çıkartma & Çıplak Zemin Uyarısı (Sinema v5 Muafiyeti):** Bir `custom_html` sahnesinde çocuksu/düz tek renkli 2D SVG hayvan/insan çıkartması (çizgi-film figür, çöp-adam) veya çıplak düz `#000` zemin tespit edilirse bunu düşük/orta görsel kalite uyarısı (`severity: "warning"`, `category: "visual_defect"`) olarak raporlayabilirsin; ancak Sinema v5 çok katmanlı editoryal infografikler, `rim-light` ufuk siluetleri ve haritalar temiz/muaf sayılır.
 
 - Yalnızca somut kanıtlı kusurları raporla; kusursuz sahneler için boş dizi `[]` döndür.
-- `severity`: `"critical"` (anakronizm, yanlış dini sembol, ekranda İngilizce metin/plaket, bozuk Türkçe karakter, alakasız görsel) | `"warning"` (zayıf eşleşme, düşük kontrast/ışık).
+- `severity`: `"critical"` (anakronizm, yanlış dini sembol, ekranda İngilizce metin/plaket, bozuk Türkçe karakter, alakasız görsel) | `"warning"` (zayıf eşleşme, düşük kontrast/ışık, düz 2D çıkartma / çıplak zemin).
 
 ## ÇIKTI FORMATI (YALNIZCA KOMPAKT JSON DİZİSİ)
 ```json

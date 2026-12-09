@@ -33,6 +33,7 @@ import argparse
 import base64
 import copy
 import errno
+import hashlib
 import json
 import mimetypes
 import os
@@ -84,6 +85,38 @@ BUILTIN_TEMPLATES = {
     "youtube_cta_overlay",
 }
 CINEMA_ACTORS_JS_PATH = TEMPLATES_DIR / "cinema_actors.js"
+CINEMA_V5_DIR = ENGINE_DIR / "cinema_v5"
+CINEMA_V5_KIT_CSS_PATH = CINEMA_V5_DIR / "cinema_v5_kit.css"
+CINEMA_V5_RUNTIME_JS_PATH = CINEMA_V5_DIR / "cinema_v5_runtime.js"
+CINEMA_V5_TEMPLATES_DIR = CINEMA_V5_DIR / "templates"
+CINEMA_V5_VERSION = "5.0.0"
+
+PROTECTED_BRAND_TEMPLATES = frozenset({
+    "brand_intro",
+    "brand_intro.html",
+    "brand_outro",
+    "brand_outro.html",
+    "youtube_cta_overlay",
+    "youtube_cta_overlay.html",
+})
+
+PROTECTED_BRAND_HTML_RES = (
+    re.compile(r'data-cinema-v5-skip=["\']1["\']', flags=re.IGNORECASE),
+    re.compile(r"<title>[^<]*Brand\s+(?:Intro|Outro)\b", flags=re.IGNORECASE),
+    re.compile(r"youtube_cta_overlay", flags=re.IGNORECASE),
+    re.compile(r'id=["\']brandLogo["\']', flags=re.IGNORECASE),
+    re.compile(r'id=["\']channelLogoImg["\']', flags=re.IGNORECASE),
+)
+
+CINEMA_V5_HTML_RES = (
+    re.compile(r'class=["\'][^"\']*\bcv5-stage\b', flags=re.IGNORECASE),
+    re.compile(r'\bdata-cinema-v5=["\']1["\']', flags=re.IGNORECASE),
+    re.compile(r'\bdata-depth=["\'][0-9.]+["\']', flags=re.IGNORECASE),
+    re.compile(r"\bdata-rack-focus=", flags=re.IGNORECASE),
+    re.compile(r'class=["\'][^"\']*\bcv5-safe-area\b', flags=re.IGNORECASE),
+    re.compile(r"cinema_v5_kit\.css", flags=re.IGNORECASE),
+    re.compile(r"__CINEMA_V5_TICK"),
+)
 
 IMAGE_FIELD_KEYS = (
     "imagePath",
@@ -724,6 +757,9 @@ def resolve_template_html(
         clean_name = clean_name[:-5]
     html_path = (TEMPLATES_DIR / f"{clean_name}.html").resolve()
     if not html_path.is_file():
+        v5_cand = (CINEMA_V5_TEMPLATES_DIR / f"{clean_name}.html").resolve()
+        if v5_cand.is_file():
+            return v5_cand
         available = ", ".join(sorted(BUILTIN_TEMPLATES))
         raise FileNotFoundError(
             f"Template '{template_name}' not found at {html_path}. Available: {available}"
@@ -1061,6 +1097,135 @@ def inject_cinema_actors_inline(raw_html: str) -> str:
     return inline_tag + "\n" + raw_html
 
 
+def is_protected_brand_template(raw_html: str = "", template_name: str = "") -> bool:
+    norm_name = Path(str(template_name or "")).name.strip().lower()
+    if norm_name and norm_name in PROTECTED_BRAND_TEMPLATES:
+        return True
+    src = str(raw_html or "")
+    return any(pat.search(src) for pat in PROTECTED_BRAND_HTML_RES)
+
+
+def is_cinema_v5_html(raw_html: str = "") -> bool:
+    src = str(raw_html or "")
+    return any(pat.search(src) for pat in CINEMA_V5_HTML_RES)
+
+
+def load_cinema_v5_assets() -> tuple[str, str]:
+    css = CINEMA_V5_KIT_CSS_PATH.read_text(encoding="utf-8-sig") if CINEMA_V5_KIT_CSS_PATH.is_file() else ""
+    js = CINEMA_V5_RUNTIME_JS_PATH.read_text(encoding="utf-8-sig") if CINEMA_V5_RUNTIME_JS_PATH.is_file() else ""
+    return css, js
+
+
+def compute_cinema_v5_cache_hash(
+    raw_html: str,
+    *,
+    is_custom_html: bool = True,
+    template_name: str = "",
+    duration_sec: float = 6.0,
+) -> tuple[str, bool]:
+    src = str(raw_html or "")
+    dur = f"{float(duration_sec or 0.0):.3f}"
+    is_v5 = (not is_protected_brand_template(src, template_name)) and is_custom_html and is_cinema_v5_html(src)
+    if is_v5:
+        css, js = load_cinema_v5_assets()
+        css_hash = hashlib.sha256(css.encode("utf-8")).hexdigest()[:16]
+        js_hash = hashlib.sha256(js.encode("utf-8")).hexdigest()[:16]
+        payload_obj: dict[str, Any] = {
+            "engine": "cinema_v5",
+            "version": CINEMA_V5_VERSION,
+            "cssSha256": css_hash,
+            "jsSha256": js_hash,
+            "durationSec": dur,
+            "html": src,
+        }
+    else:
+        payload_obj = {
+            "engine": "legacy",
+            "durationSec": dur,
+            "html": src,
+        }
+    digest = hashlib.sha256(
+        json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return digest, is_v5
+
+
+def inject_cinema_v5_inline(
+    raw_html: str,
+    *,
+    template_name: str = "",
+    is_custom_html: bool = True,
+    enhance_legacy: bool = True,
+) -> str:
+    """
+    Safely injects Cinema v5 offline CSS kit and deterministic JS runtime once.
+    - Strictly leaves brand_intro, brand_outro, and youtube_cta_overlay untouched.
+    - Idempotent: never double-injects when data-cinema-v5-kit/runtime markers exist.
+    """
+    if not raw_html or not isinstance(raw_html, str):
+        return raw_html
+    if is_protected_brand_template(raw_html, template_name):
+        return raw_html
+
+    is_v5 = is_cinema_v5_html(raw_html)
+    if not is_custom_html and not is_v5:
+        return raw_html
+
+    css, js = load_cinema_v5_assets()
+    if not css and not js:
+        return raw_html
+
+    safe_css = css.replace("</style>", "<\\/style>")
+    safe_js = js.replace("</script>", "<\\/script>")
+    style_tag = f'<style data-cinema-v5-kit="1" data-cinema-v5-version="{CINEMA_V5_VERSION}">\n{safe_css}\n</style>'
+    script_tag = f'<script data-cinema-v5-runtime="1" data-cinema-v5-version="{CINEMA_V5_VERSION}">\n{safe_js}\n</script>'
+
+    out = raw_html
+
+    if css and not re.search(r'data-cinema-v5-kit=["\']1["\']', out, flags=re.IGNORECASE):
+        ext_css_re = re.compile(r'<link\b[^>]*\bhref=["\'][^"\']*cinema_v5_kit\.css["\'][^>]*>', flags=re.IGNORECASE)
+        if ext_css_re.search(out):
+            out = ext_css_re.sub(lambda _m: style_tag, out, count=1)
+        else:
+            head_close = re.search(r"</head\s*>", out, flags=re.IGNORECASE)
+            if head_close:
+                out = out[: head_close.start()] + style_tag + "\n" + out[head_close.start() :]
+            else:
+                out = style_tag + "\n" + out
+
+    if (
+        (not is_v5)
+        and is_custom_html
+        and enhance_legacy
+        and not re.search(r'class=["\'][^"\']*\b(?:vignette|cv5-vignette|cv5-legacy-atmosphere)\b', out, flags=re.IGNORECASE)
+    ):
+        legacy_overlay = '<div class="cv5-legacy-atmosphere" data-cinema-v5-legacy="1" aria-hidden="true"></div>'
+        body_close = re.search(r"</body\s*>", out, flags=re.IGNORECASE)
+        if body_close:
+            out = out[: body_close.start()] + legacy_overlay + "\n" + out[body_close.start() :]
+        else:
+            out = out + "\n" + legacy_overlay
+
+    if js and not re.search(r'data-cinema-v5-runtime=["\']1["\']', out, flags=re.IGNORECASE):
+        ext_js_re = re.compile(
+            r'<script\b[^>]*\bsrc=["\'][^"\']*cinema_v5_runtime\.js["\'][^>]*>\s*</script>',
+            flags=re.IGNORECASE,
+        )
+        if ext_js_re.search(out):
+            out = ext_js_re.sub(lambda _m: script_tag, out, count=1)
+        else:
+            body_close = re.search(r"</body\s*>", out, flags=re.IGNORECASE)
+            if body_close:
+                out = out[: body_close.start()] + script_tag + "\n" + out[body_close.start() :]
+            else:
+                out = out + "\n" + script_tag
+
+    if is_v5 and re.search(r"<html\b(?![^>]*data-cinema-v5=)", out, flags=re.IGNORECASE):
+        out = re.sub(r"<html\b", '<html data-cinema-v5="1"', out, count=1, flags=re.IGNORECASE)
+
+    return out
+
+
 def _is_windows_file_lock_error(exc: BaseException) -> bool:
     if isinstance(exc, PermissionError):
         return True
@@ -1250,7 +1415,8 @@ def _render_html_to_mp4_core(
             "brand_intro.html",
             "brand_outro.html",
         }
-        needs_inline_actors = is_custom_html or html_path.name.lower() in inline_actor_templates
+        is_v5_template_file = html_path.parent.resolve() == CINEMA_V5_TEMPLATES_DIR.resolve()
+        needs_inline_actors = is_custom_html or is_v5_template_file or html_path.name.lower() in inline_actor_templates
         if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")
             if "{{SCENE_IMAGE}}" in raw_html:
@@ -1264,6 +1430,11 @@ def _render_html_to_mp4_core(
             if is_custom_html:
                 raw_html = sanitize_custom_html_document(raw_html)
             injected_html = inject_cinema_actors_inline(raw_html)
+            injected_html = inject_cinema_v5_inline(
+                injected_html,
+                template_name=html_path.name,
+                is_custom_html=is_custom_html or is_v5_template_file,
+            )
             page.set_content(injected_html, wait_until="load", timeout=30_000)
             loaded_via_content = True
 
@@ -1798,7 +1969,24 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                 rel_path = f"media/motion/{filename}"
 
                 existing_size = out_path.stat().st_size if out_path.is_file() else 0
-                if existing_size > MIN_VALID_MP4_BYTES and not args.force:
+                v5_sidecar = out_path.parent / f".{out_path.stem}.cv5.sha256"
+                v5_cache_stale = False
+                if existing_size > MIN_VALID_MP4_BYTES and not args.force and v5_sidecar.is_file() and custom_html_rel:
+                    try:
+                        cand_html_path = resolve_template_html(None, str(custom_html_rel), base_dir=project_dir)
+                        cand_html_src = cand_html_path.read_text(encoding="utf-8-sig")
+                        expected_hash, cand_is_v5 = compute_cinema_v5_cache_hash(
+                            cand_html_src,
+                            is_custom_html=True,
+                            template_name=cand_html_path.name,
+                            duration_sec=render_dur,
+                        )
+                        if cand_is_v5 and v5_sidecar.read_text(encoding="utf-8").strip() != expected_hash:
+                            v5_cache_stale = True
+                    except Exception:
+                        v5_cache_stale = False
+
+                if existing_size > MIN_VALID_MP4_BYTES and not args.force and not v5_cache_stale:
                     safe_log(
                         "INFO",
                         f"Scene #{order_num:02d}: valid MP4 exists ({rel_path}, {existing_size} B), skipping & linking (use --force to overwrite).",
@@ -1876,6 +2064,20 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                         if actual_out.name != filename:
                             filename = actual_out.name
                             rel_path = f"media/motion/{filename}"
+                        if is_custom_scene and html_path.is_file():
+                            try:
+                                rendered_src = html_path.read_text(encoding="utf-8-sig")
+                                v5_hash, rendered_is_v5 = compute_cinema_v5_cache_hash(
+                                    rendered_src,
+                                    is_custom_html=True,
+                                    template_name=html_path.name,
+                                    duration_sec=render_dur,
+                                )
+                                if rendered_is_v5:
+                                    sidecar_out = actual_out.parent / f".{actual_out.stem}.cv5.sha256"
+                                    sidecar_out.write_text(v5_hash + "\n", encoding="utf-8")
+                            except Exception:
+                                pass
                     finally:
                         if temp_inline_html is not None:
                             try:

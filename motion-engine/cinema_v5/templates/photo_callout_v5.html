@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="tr" data-cinema-v5="1">
+<head>
+<meta charset="UTF-8" />
+<title>Fotoğraf Üstü 2.5D Editoryal Analiz v5 — Sinema v5 Evrensel Şablon</title>
+<link rel="stylesheet" href="../cinema_v5_kit.css" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #080b11;
+  }
+
+  .pc-procedural-fallback {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 68% 62% at 38% 46%, rgba(196, 146, 78, 0.22) 0%, rgba(30, 36, 48, 0.65) 48%, #090c13 100%);
+  }
+
+  .pc-fallback-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0.56;
+  }
+
+  #sceneBgImg {
+    display: none;
+  }
+  #sceneBgImg.is-loaded {
+    display: block;
+  }
+
+  .pc-reticle-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .pc-magnifier {
+    position: absolute;
+    left: 486px;
+    top: 332px;
+    width: 268px;
+    height: 268px;
+  }
+
+  .pc-magnifier-cross {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 16px;
+    height: 16px;
+    margin: -8px 0 0 -8px;
+    border: 1.5px solid var(--cv5-accent-bright);
+    border-radius: 50%;
+  }
+
+  .pc-leader-svg {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+  }
+
+  .pc-grid {
+    display: grid;
+    grid-template-columns: 1fr 640px;
+    gap: 48px;
+    align-items: center;
+    flex: 1;
+  }
+
+  .pc-analysis-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .pc-fact-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .pc-fact-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 18px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--cv5-hairline-subtle);
+    font-size: 20px;
+  }
+
+  .pc-fact-key {
+    font-family: var(--cv5-font-mono);
+    font-size: 16px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--cv5-ink-muted);
+  }
+
+  .pc-fact-val {
+    font-family: var(--cv5-font-serif);
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--cv5-ink-primary);
+    text-align: right;
+  }
+
+  .pc-bottom-ruler {
+    margin-top: auto;
+  }
+</style>
+</head>
+<body>
+  <div id="stage" class="cv5-stage" data-palette="slate" data-duration="6" data-cam-pan-x="56" data-cam-pan-y="14" data-cam-zoom="0.046">
+    <!-- Derinlik Katmanı 1 (0.15): Sinematik renk derecelendirilmiş fotoğraf + offline arşiv fallback (Rack-Focus BG) -->
+    <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.2" data-base-filter="contrast(1.06) saturate(0.84)">
+      <div class="cv5-photo-backdrop">
+        <div id="proceduralFallback" class="pc-procedural-fallback">
+          <div class="cv5-texture-slate"></div>
+          <svg class="pc-fallback-svg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+            <g fill="none" stroke="rgba(217,160,67,0.22)" stroke-width="1.2">
+              <ellipse cx="620" cy="466" rx="410" ry="260" />
+              <ellipse cx="620" cy="466" rx="310" ry="190" stroke-dasharray="8 10" />
+              <ellipse cx="620" cy="466" rx="205" ry="126" />
+              <path d="M180 760 C380 610 520 670 720 520 C910 380 1160 460 1440 310" stroke="rgba(245,205,120,0.30)" stroke-width="2" />
+              <path d="M140 830 C410 690 590 740 820 590 C1020 460 1250 520 1560 390" stroke="rgba(176,196,226,0.20)" stroke-width="1.4" />
+            </g>
+            <!-- Topografik/arkeolojik referans karelajı -->
+            <g stroke="rgba(244,238,225,0.06)" stroke-width="1">
+              <line x1="620" y1="80" x2="620" y2="980" />
+              <line x1="120" y1="466" x2="1120" y2="466" />
+            </g>
+          </svg>
+        </div>
+        <img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />
+        <div class="cv5-photo-scrim"></div>
+      </div>
+    </div>
+
+    <!-- Derinlik Katmanı 2 (0.45): 2.5D optik büyüteç halkası ve ölçüm işaretçi çizgisi -->
+    <div class="cv5-layer" data-depth="0.45">
+      <div class="pc-reticle-layer">
+        <div id="magnifierRing" class="cv5-callout-ring pc-magnifier">
+          <div class="pc-magnifier-cross"></div>
+        </div>
+        <svg class="pc-leader-svg" viewBox="0 0 1920 1080">
+          <path id="leaderPath" d="M754 466 L936 466 L1012 418 L1120 418" fill="none" stroke="#f5cd78" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+          <circle id="leaderAnchor" cx="754" cy="466" r="5" fill="#f5cd78" />
+          <circle id="leaderEnd" cx="1120" cy="418" r="5" fill="#f5cd78" />
+        </svg>
+      </div>
+    </div>
+
+    <!-- Derinlik Katmanı 3 (0.80): %8 Güvenli Çerçeve içinde Türkçe Editoryal Analiz Kartı & Ölçüm Cetveli -->
+    <div class="cv5-layer" data-depth="0.80">
+      <div class="cv5-safe-area">
+        <header>
+          <div id="eyebrow" class="cv5-eyebrow">GÖRSEL ANALİZ · 2.5D EDİTORYAL İNCELEME</div>
+          <h1 id="mainTitle" class="cv5-title">Yüzey Katmanlarının Teknik Çözümlemesi</h1>
+        </header>
+
+        <div class="pc-grid">
+          <div></div>
+          <aside id="analysisCard" class="cv5-editorial-card cv5-contact-shadow pc-analysis-panel cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.2">
+            <div>
+              <div id="cardTag" class="cv5-stat-label">ODAK BÖLGESİ · ÖLÇÜM KAYDI</div>
+              <h2 id="cardHeading" style="margin:10px 0 10px; font-family:var(--cv5-font-serif); font-size:32px; line-height:1.2; color:var(--cv5-ink-primary);">
+                Yapısal İz ve Geometri
+              </h2>
+              <p id="cardBody" style="margin:0; font-size:20px; line-height:1.46; color:var(--cv5-ink-secondary);">
+                Yüksek kontrastlı büyüteç odağı, arka plan görselindeki kritik dokuyu ve tarihsel ölçüm eksenini belirginleştirir.
+              </p>
+            </div>
+            <div class="cv5-divider"></div>
+            <ul id="factList" class="pc-fact-list"></ul>
+          </aside>
+        </div>
+
+        <footer class="pc-bottom-ruler">
+          <div id="rulerBar" class="cv5-ruler">
+            <span class="cv5-ruler-tick">ÖLÇEK 1:100</span>
+            <span class="cv5-ruler-tick">ODAK EKSENİ 38°</span>
+            <span class="cv5-ruler-tick">KATMAN DERİNLİĞİ 2.5D</span>
+            <span class="cv5-ruler-tick">ARŞİV DOĞRULAMA</span>
+          </div>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık ve deterministik toz -->
+    <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
+      <div class="cv5-light-shaft"></div>
+      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="24"></canvas>
+    </div>
+
+    <div class="cv5-vignette"></div>
+    <div class="cv5-grain"></div>
+  </div>
+
+<script>
+(function () {
+  var SCENE_IMAGE_TOKEN = "{{" + "SCENE_IMAGE" + "}}";
+  var DEFAULT_DATA = {
+    eyebrow: "GÖRSEL ANALİZ · 2.5D EDİTORYAL İNCELEME",
+    title: "Yüzey Katmanlarının Teknik Çözümlemesi",
+    cardTag: "ODAK BÖLGESİ · ÖLÇÜM KAYDI",
+    cardHeading: "Yapısal İz ve Geometri",
+    cardBody: "Yüksek kontrastlı büyüteç odağı, arka plan görselindeki kritik dokuyu ve tarihsel ölçüm eksenini belirginleştirir.",
+    facts: [
+      { key: "DÖNEM / BAĞLAM", value: "Belgesel Arşivi" },
+      { key: "KONUM EKSENİ", value: "Ana Referans Noktası" },
+      { key: "BULGU TÜRÜ", value: "Yüzey & Oran Analizi" }
+    ]
+  };
+
+  function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+  function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+
+  function bindSceneImage(rawUri) {
+    var img = document.getElementById("sceneBgImg");
+    var fb = document.getElementById("proceduralFallback");
+    if (!img) return;
+    var clean = String(rawUri || "").trim();
+    var valid = Boolean(clean && clean !== SCENE_IMAGE_TOKEN && clean.indexOf(SCENE_IMAGE_TOKEN) === -1);
+    if (!valid) {
+      img.removeAttribute("src");
+      img.classList.remove("is-loaded");
+      if (fb) fb.style.display = "block";
+      return;
+    }
+    img.onload = function () {
+      if (img.naturalWidth > 0) {
+        img.classList.add("is-loaded");
+        if (fb) fb.style.display = "none";
+      }
+    };
+    img.onerror = function () {
+      img.classList.remove("is-loaded");
+      if (fb) fb.style.display = "block";
+    };
+    if (img.getAttribute("src") !== clean) {
+      img.src = clean;
+    }
+    if (img.complete && img.naturalWidth > 0) {
+      img.classList.add("is-loaded");
+      if (fb) fb.style.display = "none";
+    }
+  }
+
+  function applyData(raw) {
+    var d = Object.assign({}, DEFAULT_DATA, raw || {});
+    var setText = function (id, txt) {
+      var el = document.getElementById(id);
+      if (el && txt) el.textContent = String(txt);
+    };
+    setText("eyebrow", d.eyebrow || d.eraLabel);
+    setText("mainTitle", d.title || d.headline);
+    setText("cardTag", d.cardTag);
+    setText("cardHeading", d.cardHeading);
+    setText("cardBody", d.cardBody || d.subtitle);
+
+    var list = document.getElementById("factList");
+    var facts = Array.isArray(d.facts) && d.facts.length > 0 ? d.facts.slice(0, 4) : DEFAULT_DATA.facts;
+    if (list) {
+      list.innerHTML = "";
+      for (var i = 0; i < facts.length; i++) {
+        var li = document.createElement("li");
+        li.className = "pc-fact-item";
+        li.innerHTML = '<span class="pc-fact-key"></span><span class="pc-fact-val"></span>';
+        li.querySelector(".pc-fact-key").textContent = String(facts[i].key || "");
+        li.querySelector(".pc-fact-val").textContent = String(facts[i].value || "");
+        list.appendChild(li);
+      }
+    }
+
+    var imgEl = document.getElementById("sceneBgImg");
+    var inlineSrc = imgEl ? (imgEl.getAttribute("src") || "") : "";
+    bindSceneImage(d.imageDataUri || d.backgroundImageDataUri || d.imagePath || inlineSrc);
+  }
+
+  window.initMotion = function (data) {
+    applyData(data || window.__MOTION_DATA__ || {});
+    window.setTime(0, Number((data && data.durationSec) || 6.0));
+  };
+
+  window.setTime = function (t, duration) {
+    var dur = Math.max(0.5, Number(duration) || 6.0);
+    var p = clamp01((Number(t) || 0) / dur);
+
+    var ringP = easeOutCubic(clamp01(p / 0.28));
+    var leaderP = easeOutCubic(clamp01((p - 0.12) / 0.30));
+    var cardP = easeOutCubic(clamp01((p - 0.20) / 0.28));
+
+    var ring = document.getElementById("magnifierRing");
+    if (ring) {
+      var scale = 0.86 + 0.14 * ringP + 0.025 * Math.sin(p * Math.PI);
+      ring.style.opacity = ringP.toFixed(3);
+      ring.style.transform = "scale(" + scale.toFixed(4) + ")";
+    }
+
+    var leader = document.getElementById("leaderPath");
+    if (leader) {
+      var totalLen = 430;
+      leader.style.strokeDasharray = String(totalLen);
+      leader.style.strokeDashoffset = (totalLen * (1 - leaderP)).toFixed(2);
+    }
+
+    var card = document.getElementById("analysisCard");
+    if (card) {
+      card.style.opacity = cardP.toFixed(3);
+      card.style.transform = "translate3d(" + ((1 - cardP) * 28).toFixed(2) + "px, 0, 0)";
+    }
+
+    if (typeof window.__CINEMA_V5_TICK === "function") {
+      window.__CINEMA_V5_TICK(t, dur);
+    }
+  };
+
+  applyData(window.__MOTION_DATA__ || {});
+  window.setTime(0, 6.0);
+})();
+</script>
+<script src="../cinema_v5_runtime.js"></script>
+</body>
+</html>

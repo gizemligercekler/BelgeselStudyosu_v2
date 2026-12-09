@@ -2463,10 +2463,10 @@ function buildQaHtmlFixPrompt(params: {
     'Sen 1080p 30fps deterministik belgesel HTML/SVG hareketli grafik onarım uzmanısın.',
     'Görevin: Verilen tek bir sahnenin custom_html kodundaki YALNIZCA raporlanan QA bulgusunu gidermek.',
     'KESİN KURALLAR:',
-    '1. Mevcut 1920x1080 yerleşimi, renk armonisini ve deterministik window.setTime(t) yapısını koru; ASLA Math.random() veya setInterval() ekleme.',
+    '1. Mevcut 1920x1080 yerleşimi, renk armonisini, Sinema v5 yapısını (cv5-stage, data-depth, data-rack-focus, %8 güvenli çerçeve cv5-safe-area) ve deterministik window.setTime(t) yapısını koru; ASLA Math.random() veya setInterval() ekleme.',
     '2. İngilizce etiket/metin bulgusu varsa %100 doğal Türkçeye çevir (Türkçe İ/ı/Ş/ş/Ğ/ğ/Ü/ü/Ö/ö/Ç/ç karakterlerini doğru kullan).',
     '3. İkonografi / boş çember bulgusu varsa içi boş daireyi sahneye uygun temiz, eksiksiz vektörel SVG path/polygon simgesiyle (ör. Hilal & Yıldız) değiştir.',
-    '4. Kontrast veya küçük yazı bulgusu varsa okunaklı boyut (>=20px) ve yüksek kontrast sağla.',
+    '4. Kontrast, küçük yazı, çıplak düz #000 zemin veya düz 2D çıkartma bulgusu varsa okunaklı boyut (>=20px), yüksek kontrast, %8 güvenli çerçeve (sıfır metin taşması) ve çok katmanlı koyu müze/editoryal Sinema v5 derinliği sağla.',
     '5. SADECE geçerli, eksiksiz ham HTML belgesi döndür; açıklama metni veya markdown kod bloğu ekleme.',
   ].join('\n');
 

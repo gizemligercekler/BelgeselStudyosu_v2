@@ -1,0 +1,465 @@
+/* ============================================================================
+ * Belgesel Stüdyosu — Cinema v5 Optical & Depth Kit (v5.0.0)
+ * 100% Offline, Deterministic, Universal Editorial Documentary Styling
+ * Vox / LEMMiNO / Johnny Harris / Fern / Netflix Cinema Aesthetic
+ * Strictly scoped to .cv5-* / [data-cinema-v5="1"] — zero legacy breakage.
+ * ============================================================================ */
+
+:root {
+  --cv5-bg-obsidian: #080b11;
+  --cv5-bg-slate: #111824;
+  --cv5-bg-parchment: #1a1510;
+  --cv5-bg-surface: rgba(12, 16, 24, 0.78);
+  --cv5-bg-surface-strong: rgba(10, 13, 20, 0.88);
+  --cv5-ink-primary: #f4eee1;
+  --cv5-ink-secondary: #c4bba8;
+  --cv5-ink-muted: #8a8274;
+  --cv5-accent: #d9a043;
+  --cv5-accent-bright: #f5cd78;
+  --cv5-accent-copper: #c87643;
+  --cv5-accent-crimson: #b83d3d;
+  --cv5-hairline: rgba(217, 160, 67, 0.36);
+  --cv5-hairline-subtle: rgba(244, 238, 225, 0.14);
+  --cv5-shadow-deep: rgba(2, 4, 8, 0.78);
+
+  /* Deterministic frame clock CSS variables (updated by cinema_v5_runtime.js) */
+  --cv5-p: 0;
+  --cv5-t: 0;
+  --cv5-ease: 0;
+  --cv5-cam-x: 0px;
+  --cv5-cam-y: 0px;
+  --cv5-cam-scale: 1;
+  --cv5-rack-bg-blur: 0.5px;
+  --cv5-rack-fg-blur: 0px;
+  --cv5-light-x: 0px;
+  --cv5-light-opacity: 0.22;
+
+  /* Offline editorial typography stack (zero external web fonts) */
+  --cv5-font-serif: Georgia, "Palatino Linotype", "Book Antiqua", "Times New Roman", serif;
+  --cv5-font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --cv5-font-mono: Consolas, "Cascadia Mono", "Courier New", monospace;
+}
+
+/* ---------------------------------------------------------------------------
+ * 1. Cinema v5 Stage — Zero Flat #000 Backdrop, GPU-Friendly 2.5D Perspective
+ * --------------------------------------------------------------------------- */
+.cv5-stage {
+  position: relative;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  box-sizing: border-box;
+  isolation: isolate;
+  perspective: 1600px;
+  transform-style: preserve-3d;
+  color: var(--cv5-ink-primary);
+  font-family: var(--cv5-font-sans);
+  -webkit-font-smoothing: antialiased;
+  background:
+    radial-gradient(ellipse 92% 76% at 50% 38%, rgba(28, 36, 52, 0.62) 0%, rgba(12, 16, 24, 0.88) 54%, #07090e 100%),
+    linear-gradient(155deg, #111824 0%, #090c12 52%, #130f0c 100%);
+}
+
+.cv5-stage *,
+.cv5-stage *::before,
+.cv5-stage *::after {
+  box-sizing: border-box;
+}
+
+.cv5-stage[data-palette="parchment"] {
+  --cv5-bg-obsidian: #130f0b;
+  --cv5-bg-slate: #1d1711;
+  --cv5-accent: #d89d42;
+  background:
+    radial-gradient(ellipse 90% 74% at 48% 40%, rgba(56, 42, 26, 0.54) 0%, rgba(20, 15, 11, 0.90) 58%, #0c0907 100%),
+    linear-gradient(160deg, #1d1711 0%, #100c09 100%);
+}
+
+.cv5-stage[data-palette="crimson"] {
+  --cv5-accent: #c94848;
+  --cv5-accent-bright: #f08a7e;
+  --cv5-hairline: rgba(201, 72, 72, 0.42);
+  background:
+    radial-gradient(ellipse 88% 72% at 52% 36%, rgba(46, 20, 24, 0.58) 0%, rgba(14, 10, 14, 0.90) 56%, #070609 100%),
+    linear-gradient(150deg, #170e12 0%, #09090f 100%);
+}
+
+.cv5-stage[data-palette="copper"] {
+  --cv5-accent: #c87643;
+  --cv5-accent-bright: #e8a774;
+  --cv5-hairline: rgba(200, 118, 67, 0.40);
+  background:
+    radial-gradient(ellipse 90% 76% at 50% 42%, rgba(44, 30, 22, 0.56) 0%, rgba(15, 13, 14, 0.90) 56%, #08080a 100%),
+    linear-gradient(155deg, #181312 0%, #0a0b0e 100%);
+}
+
+/* ---------------------------------------------------------------------------
+ * 2. 2.5D Parallax Depth Layers
+ * --------------------------------------------------------------------------- */
+.cv5-layer {
+  position: absolute;
+  inset: 0;
+  will-change: transform, filter;
+  transform: translate3d(0, 0, 0);
+  transform-origin: 50% 50%;
+}
+
+/* Overscan background & mid-background layers so parallax never exposes edges */
+.cv5-layer[data-depth="0.15"],
+.cv5-layer[data-depth="0.20"],
+.cv5-layer[data-depth="0.25"] {
+  inset: -42px -68px;
+  z-index: 2;
+}
+
+.cv5-layer[data-depth="0.45"],
+.cv5-layer[data-depth="0.50"] {
+  inset: -24px -40px;
+  z-index: 5;
+}
+
+.cv5-layer[data-depth="0.75"],
+.cv5-layer[data-depth="0.80"],
+.cv5-layer[data-depth="0.85"] {
+  inset: 0;
+  z-index: 9;
+}
+
+.cv5-layer[data-depth="1.0"],
+.cv5-layer[data-depth="1"] {
+  inset: 0;
+  z-index: 12;
+}
+
+/* ---------------------------------------------------------------------------
+ * 3. Optical Depth of Field (Rack-Focus)
+ * --------------------------------------------------------------------------- */
+.cv5-rack-bg {
+  filter: blur(var(--cv5-rack-bg-blur, calc(var(--cv5-p, 0) * 4.2px)));
+  will-change: filter, transform;
+}
+
+.cv5-rack-fg {
+  filter: blur(var(--cv5-rack-fg-blur, calc((1 - var(--cv5-p, 0)) * 2.6px)));
+  will-change: filter, transform;
+}
+
+/* ---------------------------------------------------------------------------
+ * 4. Atmospheric Textures, 35mm Offline Film Grain, Volumetric Light & Vignette
+ * --------------------------------------------------------------------------- */
+.cv5-texture-archive {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0.22;
+  background-image:
+    linear-gradient(rgba(244, 238, 225, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(244, 238, 225, 0.045) 1px, transparent 1px),
+    radial-gradient(circle at 22% 28%, rgba(217, 160, 67, 0.09) 0%, transparent 48%),
+    radial-gradient(circle at 80% 72%, rgba(92, 122, 164, 0.07) 0%, transparent 52%);
+  background-size: 96px 96px, 96px 96px, 100% 100%, 100% 100%;
+}
+
+.cv5-texture-parchment {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0.26;
+  background-image:
+    repeating-linear-gradient(
+      -28deg,
+      rgba(244, 224, 186, 0.025) 0px,
+      rgba(244, 224, 186, 0.025) 1px,
+      transparent 1px,
+      transparent 9px
+    ),
+    radial-gradient(ellipse 80% 70% at 50% 45%, rgba(217, 160, 67, 0.08) 0%, transparent 72%);
+}
+
+.cv5-texture-slate {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0.24;
+  background-image:
+    repeating-linear-gradient(
+      12deg,
+      rgba(182, 200, 228, 0.025) 0px,
+      rgba(182, 200, 228, 0.025) 2px,
+      transparent 2px,
+      transparent 18px
+    ),
+    radial-gradient(ellipse 78% 66% at 62% 34%, rgba(124, 152, 196, 0.09) 0%, transparent 68%);
+}
+
+/* Slow-drifting volumetric light shaft */
+.cv5-light-shaft {
+  position: absolute;
+  top: -22%;
+  left: 8%;
+  width: 62%;
+  height: 148%;
+  z-index: 14;
+  pointer-events: none;
+  mix-blend-mode: screen;
+  opacity: var(--cv5-light-opacity, 0.22);
+  transform: translate3d(var(--cv5-light-x, 0px), 0, 0) rotate(-18deg);
+  background: linear-gradient(
+    90deg,
+    rgba(245, 205, 120, 0) 0%,
+    rgba(245, 205, 120, 0.07) 26%,
+    rgba(255, 232, 178, 0.22) 50%,
+    rgba(217, 160, 67, 0.08) 72%,
+    rgba(245, 205, 120, 0) 100%
+  );
+  filter: blur(26px);
+  will-change: transform, opacity;
+}
+
+/* Ultra-fine 35mm film grain via 100% offline inline SVG feTurbulence data-URI */
+.cv5-grain {
+  position: absolute;
+  inset: -6%;
+  z-index: 26;
+  pointer-events: none;
+  opacity: 0.065;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.85'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+/* Multi-layered optical cinema vignette */
+.cv5-vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 84% 80% at 50% 48%, transparent 46%, rgba(5, 7, 11, 0.44) 76%, rgba(2, 3, 6, 0.84) 100%),
+    linear-gradient(180deg, rgba(3, 5, 8, 0.42) 0%, transparent 16%, transparent 78%, rgba(2, 3, 6, 0.68) 100%);
+}
+
+/* Deterministic floating atmospheric dust canvas (ultra-subtle, never blocks text) */
+.cv5-dust-canvas {
+  position: absolute;
+  inset: 0;
+  width: 1920px;
+  height: 1080px;
+  z-index: 15;
+  pointer-events: none;
+}
+
+/* Grounded contact shadow helper */
+.cv5-contact-shadow {
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.52),
+    0 18px 46px rgba(0, 0, 0, 0.62),
+    0 34px 88px rgba(0, 0, 0, 0.44);
+}
+
+/* Rim-lit layered architectural / figure silhouette helper */
+.cv5-rim-silhouette {
+  filter:
+    drop-shadow(0 -1.5px 0 rgba(245, 205, 120, 0.42))
+    drop-shadow(0 0 14px rgba(217, 160, 67, 0.16))
+    drop-shadow(0 26px 34px rgba(0, 0, 0, 0.84));
+}
+
+/* ---------------------------------------------------------------------------
+ * 5. 2.5D Photo-Overlaid Editorial Collage Backdrop
+ * --------------------------------------------------------------------------- */
+.cv5-photo-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 80% 70% at 55% 42%, #1d2534 0%, #0d121b 60%, #07090f 100%);
+}
+
+.cv5-photo-backdrop img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: contrast(1.08) saturate(0.76) brightness(0.56);
+  transform-origin: 50% 50%;
+}
+
+.cv5-photo-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg, rgba(6, 9, 15, 0.82) 0%, rgba(6, 9, 15, 0.42) 48%, rgba(6, 9, 15, 0.64) 100%),
+    linear-gradient(180deg, rgba(6, 9, 15, 0.48) 0%, transparent 24%, transparent 70%, rgba(5, 7, 12, 0.86) 100%);
+}
+
+/* ---------------------------------------------------------------------------
+ * 6. Vox / LEMMiNO Editorial Layout & 8% Safe Area (Zero Overflow, Subtitle Safe)
+ * --------------------------------------------------------------------------- */
+.cv5-safe-area {
+  position: absolute;
+  top: 8%;
+  left: 8%;
+  right: 8%;
+  bottom: 18%;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+}
+
+.cv5-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--cv5-font-mono);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--cv5-accent-bright);
+}
+
+.cv5-eyebrow::before {
+  content: "";
+  display: inline-block;
+  width: 28px;
+  height: 2px;
+  background: var(--cv5-accent);
+}
+
+.cv5-title {
+  margin: 12px 0 0;
+  font-family: var(--cv5-font-serif);
+  font-size: 56px;
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.015em;
+  color: var(--cv5-ink-primary);
+  text-shadow: 0 6px 26px rgba(0, 0, 0, 0.72);
+}
+
+.cv5-subtitle {
+  margin: 14px 0 0;
+  font-family: var(--cv5-font-sans);
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 1.44;
+  color: var(--cv5-ink-secondary);
+  max-width: 920px;
+}
+
+.cv5-editorial-card {
+  background: var(--cv5-bg-surface);
+  border: 1px solid var(--cv5-hairline);
+  border-left: 3px solid var(--cv5-accent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  padding: 26px 30px;
+  color: var(--cv5-ink-primary);
+}
+
+.cv5-divider {
+  width: 100%;
+  height: 1px;
+  background: linear-gradient(90deg, var(--cv5-accent) 0%, rgba(217, 160, 67, 0.28) 46%, transparent 100%);
+}
+
+/* Precision Gold/Amber Measurement Ruler */
+.cv5-ruler {
+  position: relative;
+  width: 100%;
+  height: 44px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--cv5-hairline);
+  font-family: var(--cv5-font-mono);
+  font-size: 16px;
+  letter-spacing: 0.12em;
+  color: var(--cv5-ink-muted);
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(217, 160, 67, 0.34) 0px,
+    rgba(217, 160, 67, 0.34) 1px,
+    transparent 1px,
+    transparent 24px
+  );
+  background-position: left bottom;
+  background-size: 100% 10px;
+  background-repeat: no-repeat;
+  padding-bottom: 14px;
+}
+
+.cv5-ruler-tick {
+  position: relative;
+  color: var(--cv5-ink-secondary);
+}
+
+.cv5-ruler-tick::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -14px;
+  width: 1px;
+  height: 14px;
+  background: var(--cv5-accent);
+}
+
+/* Optical Callout Magnifier Ring & Leader */
+.cv5-callout-ring {
+  position: relative;
+  border-radius: 50%;
+  border: 2px solid var(--cv5-accent-bright);
+  box-shadow:
+    0 0 0 8px rgba(217, 160, 67, 0.12),
+    inset 0 0 28px rgba(245, 205, 120, 0.14),
+    0 18px 46px rgba(0, 0, 0, 0.62);
+}
+
+.cv5-callout-ring::before {
+  content: "";
+  position: absolute;
+  inset: 10px;
+  border-radius: 50%;
+  border: 1px dashed rgba(245, 205, 120, 0.44);
+}
+
+.cv5-stat-value {
+  font-family: var(--cv5-font-serif);
+  font-size: 46px;
+  font-weight: 700;
+  color: var(--cv5-accent-bright);
+  line-height: 1.05;
+}
+
+.cv5-stat-label {
+  font-family: var(--cv5-font-mono);
+  font-size: 16px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--cv5-ink-secondary);
+}
+
+/* ---------------------------------------------------------------------------
+ * 7. Non-intrusive Subtle Atmosphere Layer for Legacy v4 Editorial Scenes
+ * --------------------------------------------------------------------------- */
+.cv5-legacy-atmosphere {
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 88% 84% at 50% 50%,
+    transparent 60%,
+    rgba(3, 5, 9, 0.34) 100%
+  );
+}

@@ -1,0 +1,224 @@
+/**
+ * Belgesel Stüdyosu — Cinema v5 Safe Offline Injector & Cache Hash Helper (v5.0.0)
+ *
+ * - Injects `cinema_v5_kit.css` and `cinema_v5_runtime.js` inline into `custom_html`
+ *   scenes before render (idempotent: zero double injection).
+ * - Strictly preserves `brand_intro`, `brand_outro`, and `youtube_cta_overlay` byte-for-byte.
+ * - Non-destructive on legacy v4 `custom_html` scenes (optional subtle atmosphere without
+ *   altering existing layout or contrast).
+ * - Computes SHA-256 cache signature including Cinema v5 version ONLY for v5 `custom_html`
+ *   scenes so legacy project caches are never touched.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const CINEMA_V5_VERSION = '5.0.0';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export const CINEMA_V5_KIT_CSS_PATH = path.join(__dirname, 'cinema_v5_kit.css');
+export const CINEMA_V5_RUNTIME_JS_PATH = path.join(__dirname, 'cinema_v5_runtime.js');
+
+const PROTECTED_TEMPLATE_NAMES = new Set([
+  'brand_intro',
+  'brand_intro.html',
+  'brand_outro',
+  'brand_outro.html',
+  'youtube_cta_overlay',
+  'youtube_cta_overlay.html',
+]);
+
+const PROTECTED_HTML_MARKERS = [
+  /data-cinema-v5-skip=["']1["']/i,
+  /<title>[^<]*Brand\s+(?:Intro|Outro)\b/i,
+  /youtube_cta_overlay/i,
+  /id=["']brandLogo["']/i,
+  /id=["']channelLogoImg["']/i,
+];
+
+const V5_HTML_MARKERS = [
+  /class=["'][^"']*\bcv5-stage\b/i,
+  /\bdata-cinema-v5=["']1["']/i,
+  /\bdata-depth=["'][0-9.]+["']/i,
+  /\bdata-rack-focus=/i,
+  /class=["'][^"']*\bcv5-safe-area\b/i,
+  /cinema_v5_kit\.css/i,
+  /__CINEMA_V5_TICK/,
+];
+
+let cachedAssets = null;
+
+export function loadCinemaV5Assets() {
+  if (cachedAssets) return cachedAssets;
+  const css = fs.readFileSync(CINEMA_V5_KIT_CSS_PATH, 'utf-8');
+  const js = fs.readFileSync(CINEMA_V5_RUNTIME_JS_PATH, 'utf-8');
+  const cssSha256 = crypto.createHash('sha256').update(css, 'utf-8').digest('hex').slice(0, 16);
+  const jsSha256 = crypto.createHash('sha256').update(js, 'utf-8').digest('hex').slice(0, 16);
+  cachedAssets = { css, js, cssSha256, jsSha256, version: CINEMA_V5_VERSION };
+  return cachedAssets;
+}
+
+export function isProtectedBrandTemplate(html = '', templateName = '') {
+  const normName = String(templateName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^.*[\\/]/, '');
+  if (normName && PROTECTED_TEMPLATE_NAMES.has(normName)) {
+    return true;
+  }
+  const source = String(html || '');
+  return PROTECTED_HTML_MARKERS.some((re) => re.test(source));
+}
+
+export function isCinemaV5Html(html = '') {
+  const source = String(html || '');
+  return V5_HTML_MARKERS.some((re) => re.test(source));
+}
+
+/**
+ * Safely injects `cinema_v5_kit.css` and `cinema_v5_runtime.js` into an HTML document.
+ *
+ * @param {string} rawHtml
+ * @param {object} [options]
+ * @param {string} [options.templateName]
+ * @param {boolean} [options.isCustomHtml=true]
+ * @param {boolean} [options.enhanceLegacy=true]
+ * @returns {{ html: string, injected: boolean, skippedReason: string | null, isV5: boolean }}
+ */
+export function injectCinemaV5(rawHtml, options = {}) {
+  const source = String(rawHtml || '');
+  if (!source.trim()) {
+    return { html: source, injected: false, skippedReason: 'empty_html', isV5: false };
+  }
+
+  const templateName = String(options.templateName || '');
+  const isCustomHtml = options.isCustomHtml !== false;
+  const enhanceLegacy = options.enhanceLegacy !== false;
+
+  if (isProtectedBrandTemplate(source, templateName)) {
+    return { html: source, injected: false, skippedReason: 'protected_brand_or_cta', isV5: false };
+  }
+
+  const isV5 = isCinemaV5Html(source);
+  if (!isCustomHtml && !isV5) {
+    return { html: source, injected: false, skippedReason: 'non_v5_builtin_template', isV5: false };
+  }
+
+  const { css, js } = loadCinemaV5Assets();
+  const safeCss = css.replace(/<\/style>/gi, '<\\/style>');
+  const safeJs = js.replace(/<\/script>/gi, '<\\/script>');
+  const styleTag = `<style data-cinema-v5-kit="1" data-cinema-v5-version="${CINEMA_V5_VERSION}">\n${safeCss}\n</style>`;
+  const scriptTag = `<script data-cinema-v5-runtime="1" data-cinema-v5-version="${CINEMA_V5_VERSION}">\n${safeJs}\n</script>`;
+
+  let out = source;
+  let injectedSomething = false;
+
+  // 1. Inject or replace CSS (never double-inject)
+  const hasInlineKit = /data-cinema-v5-kit=["']1["']/i.test(out);
+  if (!hasInlineKit) {
+    const extCssRe = /<link\b[^>]*\bhref=["'][^"']*cinema_v5_kit\.css["'][^>]*>/i;
+    if (extCssRe.test(out)) {
+      out = out.replace(extCssRe, () => styleTag);
+    } else if (/<\/head\s*>/i.test(out)) {
+      out = out.replace(/<\/head\s*>/i, (m) => `${styleTag}\n${m}`);
+    } else if (/<body\b[^>]*>/i.test(out)) {
+      out = out.replace(/<body\b[^>]*>/i, (m) => `${styleTag}\n${m}`);
+    } else {
+      out = `${styleTag}\n${out}`;
+    }
+    injectedSomething = true;
+  }
+
+  // 2. Inject subtle non-breaking legacy editorial vignette ONLY for legacy v4 custom_html
+  //    that does not already declare its own vignette or cv5-stage.
+  if (
+    !isV5 &&
+    isCustomHtml &&
+    enhanceLegacy &&
+    !/class=["'][^"']*\b(?:vignette|cv5-vignette|cv5-legacy-atmosphere)\b/i.test(out)
+  ) {
+    const legacyOverlay = '<div class="cv5-legacy-atmosphere" data-cinema-v5-legacy="1" aria-hidden="true"></div>';
+    if (/<\/body\s*>/i.test(out)) {
+      out = out.replace(/<\/body\s*>/i, (m) => `${legacyOverlay}\n${m}`);
+    } else {
+      out = `${out}\n${legacyOverlay}`;
+    }
+    injectedSomething = true;
+  }
+
+  // 3. Inject or replace Runtime JS (placed before </body> so it wraps scene window.setTime)
+  const hasInlineRuntime = /data-cinema-v5-runtime=["']1["']/i.test(out);
+  if (!hasInlineRuntime) {
+    const extJsRe = /<script\b[^>]*\bsrc=["'][^"']*cinema_v5_runtime\.js["'][^>]*>\s*<\/script>/i;
+    if (extJsRe.test(out)) {
+      out = out.replace(extJsRe, () => scriptTag);
+    } else if (/<\/body\s*>/i.test(out)) {
+      out = out.replace(/<\/body\s*>/i, (m) => `${scriptTag}\n${m}`);
+    } else {
+      out = `${out}\n${scriptTag}`;
+    }
+    injectedSomething = true;
+  }
+
+  // 4. Mark <html> tag with data-cinema-v5="1" for v5 documents
+  if (isV5 && /<html\b(?![^>]*data-cinema-v5=)/i.test(out)) {
+    out = out.replace(/<html\b/i, '<html data-cinema-v5="1"');
+  }
+
+  return {
+    html: out,
+    injected: injectedSomething,
+    skippedReason: injectedSomething ? null : 'already_injected',
+    isV5,
+  };
+}
+
+/**
+ * Computes a deterministic SHA-256 cache key.
+ * Includes Cinema v5 engine version + kit hashes ONLY for v5 `custom_html` scenes
+ * (leaves brand_intro, brand_outro, CTA, and legacy v4 hashes completely untouched).
+ */
+export function computeCinemaV5CacheHash({
+  html = '',
+  isCustomHtml = true,
+  templateName = '',
+  durationSec = 6,
+} = {}) {
+  const source = String(html || '');
+  const dur = Number(durationSec || 0).toFixed(3);
+  const protectedTpl = isProtectedBrandTemplate(source, templateName);
+  const isV5 = !protectedTpl && isCustomHtml && isCinemaV5Html(source);
+
+  const payload = isV5
+    ? (() => {
+        const { cssSha256, jsSha256 } = loadCinemaV5Assets();
+        return {
+          engine: 'cinema_v5',
+          version: CINEMA_V5_VERSION,
+          cssSha256,
+          jsSha256,
+          durationSec: dur,
+          html: source,
+        };
+      })()
+    : {
+        engine: 'legacy',
+        durationSec: dur,
+        html: source,
+      };
+
+  const hash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload), 'utf-8')
+    .digest('hex');
+
+  return {
+    hash,
+    shortHash: hash.slice(0, 16),
+    includesCinemaV5Version: isV5,
+    version: isV5 ? CINEMA_V5_VERSION : null,
+  };
+}

@@ -6437,7 +6437,14 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
    - Başlık, etiket ve infografiklerdeki tüm sayılar **rakamla (\`43\`, \`12\`, \`300.000\`, \`160\`)** yazılır; yazıyla sayı (\`Kırk Üç\`, \`On İki\`) kullanma!
    - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` veya \`"Belgesel Kapanışı ve Teşekkür"\` gibi meta sahne başlıklarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
    - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
-9. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
+9. ZORUNLU SİNEMA v5 STANDARDI & DÜZ 2D ÇIKARTMA YASAĞI (VOX / LEMMiNO / JOHNNY HARRIS / FERN EDİTORYAL KALİTE):
+   - **KESİN YASAK (DÜZ 2D ÇIKARTMA & ÇIPLAK ZEMİN):** Düz tek renkli 2D SVG hayvan/insan çıkartmaları (çizgi-film geyik, kuş, çöp-adam), neon gökkuşağı kutular, çıplak düz \`#000\` zeminler, metin taşmaları ve İngilizce etiketler KESİNLİKLE YASAKTIR!
+   - **ZORUNLU KATMAN MİMARİSİ (\`cinema_v5\` kiti render sırasında offline otomatik enjekte edilir):**
+     * Kök sahne kabı mutlaka \`<div class="cv5-stage">\` olmalı ve en az **3 derinlik katmanı** (\`class="cv5-layer" data-depth="0.15"\`, \`data-depth="0.50"\`, \`data-depth="0.85"\`) + **%8 güvenli çerçeve (\`class="cv5-safe-area"\`)** içermelidir (sıfır metin taşması!).
+     * Optik derinlik için uygun arka/ön katmanlarda \`data-rack-focus="bg"\` / \`data-rack-focus="fg"\`, atmosfer için \`.cv5-vignette\`, \`.cv5-grain\`, \`.cv5-light-shaft\` ve deterministik \`window.__CINEMA_V5_TICK(t, duration)\` zaman kancasını destekle.
+     * Koyu müze/belgesel paleti (obsidyen/arduvaz/sıcak parşömen + tek ana vurgu rengi: altın/kehribar/bakır/kızıl) ve yüksek kontrast kullan; tüm yazılar %100 Türkçe (\`İ/ı/I/i\`) olsun.
+     * Figür veya manzara gerekiyorsa düz 2D çizim yerine **çok katmanlı gölgeli + \`rim-light\` (\`.cv5-rim-silhouette\`) ışıklı sisli ufuk silueti**, **gravür/taş kabartma estetiği**, **LEMMiNO/Vox tarzı harita/kronoloji/ölçüm cetveli (\`.cv5-ruler\`)** veya **yerel fotoğraf (\`.cv5-photo-backdrop\` + \`{{SCENE_IMAGE}}\`) üzerine 2.5D editoryal analiz katmanı** üret.
+10. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
 }
 
 export function buildStrictCuratorRejectionRulesPrompt(
@@ -13842,7 +13849,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox/BBC/National Geographic sinematik kalitesinde, \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: ASLA "SAHNE ZAMANI" / süre sayacı / progress bar koyma, ASLA "BELGESEL ANLATIMI" uzun paragraf kutusu koyma, sahnenin somut konusuyla %100 örtüşmeyen hiçbir T-sütunu/meşale aktörü ekleme, belgeselin ana dönemine aykırı başka uygarlık/dönem — örn. Hitit, Asur, Roma, modern atölye — etiketi veya görseli ASLA üretme, alt %18 altyazı bandına kutu koyma, dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
+Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` %8 güvenli çerçeve, \`rack-focus\` / vinyet / gren atmosferi), \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: Düz tek renkli 2D SVG hayvan/insan çıkartmaları, neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
 
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
