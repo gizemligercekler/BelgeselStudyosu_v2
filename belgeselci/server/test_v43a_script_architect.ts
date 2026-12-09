@@ -42,8 +42,8 @@ async function main() {
       assert.ok(entry, 'getHarnessStats() must register script_architect');
       assert.equal(entry.file, '05_script_architect.md');
       assert.ok(
-        entry.estimatedTokens >= 900 && entry.estimatedTokens <= 1300,
-        `Expected 05_script_architect.md estimated tokens in [900, 1300], got ${entry.estimatedTokens}`
+        entry.estimatedTokens >= 1300 && entry.estimatedTokens <= 1600,
+        `Expected 05_script_architect.md estimated tokens in [1300, 1600], got ${entry.estimatedTokens}`
       );
 
       // Verify key structural rules exist in the harness
@@ -51,6 +51,16 @@ async function main() {
       assert.ok(harnessText.includes('BÖLÜM 1:'), 'Harness must specify exact BÖLÜM N: format');
       assert.ok(harnessText.includes('tarihin tozlu sayfaları'), 'Harness must include Turkish AI cliché blacklist');
       assert.ok(harnessText.includes('3 Sessiz Eleştiri Turu') || harnessText.includes('3-TURLU SESSİZ ELEŞTİRMEN'), 'Harness must include 3-round silent critic loop');
+
+      // v4.3-A.1 literary craft, name/date diet, sensory human connection, multi-layered finale & zero-fabrication checks
+      assert.ok(
+        harnessText.includes('İsim & Tarih Diyeti') &&
+          harnessText.includes('3–8 kelimelik') &&
+          harnessText.includes('İnsani Bağ & Duyusal Sahneleme') &&
+          harnessText.includes('Çok Katmanlı İnsani Final') &&
+          harnessText.includes('Sıfır Uydurma Sigortası'),
+        'Harness must include all v4.3-A.1 literary storytelling & consistency principles'
+      );
 
       // Also verify isolated loading from os.tmpdir()
       const tmpHarnessDir = path.join(tmpRoot, 'harnesses_copy');
