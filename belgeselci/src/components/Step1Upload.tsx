@@ -14,11 +14,13 @@ import {
   MessageSquareQuote,
   Bookmark,
 } from 'lucide-react';
-import { TimingPlanEntry, TranscriptSegment, UploadedImage } from '../types/editor';
+import { EditorSettings, TimingPlanEntry, TranscriptSegment, UploadedImage } from '../types/editor';
 import { formatMMSS } from '../utils/timelineMath';
 import { RetryNotice, TranscribeProgress } from '../services/editorApi';
+import { ScriptArchitectModal } from './ScriptArchitectModal';
 
 interface Step1UploadProps {
+  settings: EditorSettings;
   audioFile: File | null;
   audioFileName: string;
   totalAudioDuration: number;
@@ -56,6 +58,7 @@ interface Step1UploadProps {
 }
 
 export const Step1Upload: React.FC<Step1UploadProps> = ({
+  settings,
   audioFile,
   audioFileName,
   totalAudioDuration,
@@ -100,6 +103,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
 
   const [audioDragOver, setAudioDragOver] = useState(false);
   const [imagesDragOver, setImagesDragOver] = useState(false);
+  const [scriptArchitectOpen, setScriptArchitectOpen] = useState(false);
 
   const planTotalSec = timingPlanEntries.reduce((max, e) => Math.max(max, e.endSec), 0);
   const needsAudioReattach = Boolean(
@@ -161,6 +165,16 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {!isProcessing && (
+            <button
+              type="button"
+              onClick={() => setScriptArchitectOpen(true)}
+              className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3.5 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/25"
+            >
+              <span aria-hidden="true">✍️</span>
+              <span>Senaryo Mimarı</span>
+            </button>
+          )}
           {onOpenTranscribeView && !isProcessing && (
             <button
               type="button"
@@ -771,6 +785,12 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
           </div>
         )}
       </div>
+
+      <ScriptArchitectModal
+        open={scriptArchitectOpen}
+        settings={settings}
+        onClose={() => setScriptArchitectOpen(false)}
+      />
     </div>
   );
 };

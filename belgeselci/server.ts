@@ -97,6 +97,22 @@ import {
   type QualityAuditScope,
   type QualityAuditVisionInvoker,
 } from './server/qualityAuditor.ts';
+import {
+  analyzeScriptHealth,
+  buildScriptArchitectPrompt,
+  cleanScriptForTts,
+  extractScriptChapters,
+  generateScriptWithArchitect,
+  NEON_HIGH_SUGGESTION,
+  SCRIPT_COLAB_TIMEOUT_MS,
+  SCRIPT_HYDROGEN_TIMEOUT_MS,
+  type CompiledScriptPromptResult,
+  type GenerateScriptResult,
+  type ScriptArchitectLlmInvoker,
+  type ScriptArchitectPromptInput,
+  type ScriptHealthReport,
+  type ScriptTone,
+} from './server/scriptArchitect.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -158,6 +174,17 @@ export {
   type HarnessId,
   type HarnessStatEntry,
   type HarnessStatsSummary,
+  analyzeScriptHealth,
+  buildScriptArchitectPrompt,
+  cleanScriptForTts,
+  extractScriptChapters,
+  generateScriptWithArchitect,
+  type CompiledScriptPromptResult,
+  type GenerateScriptResult,
+  type ScriptArchitectLlmInvoker,
+  type ScriptArchitectPromptInput,
+  type ScriptHealthReport,
+  type ScriptTone,
 };
 
 const __filename = fileURLToPath(import.meta.url);
@@ -11342,6 +11369,20 @@ export function parseTtsCleanedChapterHeadings(scriptText: string): string[] {
 
     if (candidateHeading) {
       headings.push(candidateHeading);
+    }
+  }
+
+  // Fallback for clean v4.3-A scripts using plain `BÖLÜM 1: Başlık` lines (0 brackets, TTS-ready)
+  if (headings.length === 0) {
+    const PLAIN_BOLUM_RE = /^\s*B[ÖO]L[ÜU]M\s+\d+\s*[:\-–—]\s*(.+)$/iu;
+    for (const raw of lines) {
+      const m = raw.trim().match(PLAIN_BOLUM_RE);
+      if (m && m[1]) {
+        const cleaned = cleanTtsScriptHeading(m[1]);
+        if (cleaned.length >= 4) {
+          headings.push(cleaned);
+        }
+      }
     }
   }
 
@@ -25382,6 +25423,192 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Bulgu durumu güncellenemedi.';
       res.status(500).json({ error: msg });
+    }
+  });
+
+  // =========================================================================
+  // v4.3-A — Evrensel Senaryo Mimarı (/api/script/*)
+  // =========================================================================
+
+  app.post('/api/script/prompt', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        topic?: unknown;
+        targetWords?: unknown;
+        tone?: unknown;
+        notes?: unknown;
+        nextVideoBridge?: unknown;
+      };
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      if (!topic) {
+        res.status(400).json({ error: 'Konu / başlık alanı zorunludur.' });
+        return;
+      }
+      const compiled = buildScriptArchitectPrompt({
+        topic,
+        targetWords: typeof body.targetWords === 'number' ? body.targetWords : Number(body.targetWords),
+        tone: typeof body.tone === 'string' ? body.tone : 'auto',
+        notes: typeof body.notes === 'string' ? body.notes : '',
+        nextVideoBridge: typeof body.nextVideoBridge === 'string' ? body.nextVideoBridge : '',
+      });
+      res.json({
+        ok: true,
+        prompt: compiled.prompt,
+        estimatedPromptTokens: compiled.estimatedPromptTokens,
+        targetWords: compiled.targetWords,
+        estimatedMinutes: compiled.estimatedMinutes,
+        tone: compiled.tone,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Master prompt derlenemedi.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/script/analyze', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { script?: unknown; targetWords?: unknown };
+      const script = typeof body.script === 'string' ? body.script.slice(0, 300_000) : '';
+      const rawTarget = Number(body.targetWords);
+      const targetWords = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : undefined;
+      const report = analyzeScriptHealth(script, targetWords);
+      res.json({
+        ok: true,
+        ...report,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Senaryo analizi başarısız oldu.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/script/clean-tts', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { script?: unknown; targetWords?: unknown };
+      const script = typeof body.script === 'string' ? body.script.slice(0, 300_000) : '';
+      const rawTarget = Number(body.targetWords);
+      const targetWords = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : undefined;
+      const cleanedScript = cleanScriptForTts(script);
+      const health = analyzeScriptHealth(cleanedScript, targetWords);
+      res.json({
+        ok: true,
+        cleanedScript,
+        health,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'TTS temizleme başarısız oldu.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/script/generate', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        topic?: unknown;
+        targetWords?: unknown;
+        tone?: unknown;
+        notes?: unknown;
+        nextVideoBridge?: unknown;
+      };
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      if (!topic) {
+        res.status(400).json({ error: 'Konu / başlık alanı zorunludur.' });
+        return;
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const reqCfg = resolveLlmConfigFromRequest(req);
+      let customBaseUrl = reqCfg.customBaseUrl;
+      let customModel = reqCfg.customModel;
+      if (!customBaseUrl || !customModel) {
+        try {
+          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+          if (!customBaseUrl && defaults.customLlmBaseUrl) {
+            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+          }
+          if (!customModel && defaults.customLlmModel) {
+            customModel = String(defaults.customLlmModel).trim();
+          }
+        } catch {
+          // ignore defaults read failure
+        }
+      }
+
+      // Strict v4.3-A guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      const strictLlmConfig: ResolvedLlmRequestConfig = {
+        provider: 'gemini_with_custom_fallback',
+        customBaseUrl,
+        customModel: customModel || 'qwen4:latest',
+        customApiKey: reqCfg.customApiKey,
+        allowFlashFallback: false,
+      };
+
+      if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+        res.status(400).json({
+          error: `Aktif Gemini Hydrogen anahtarı veya Colab sunucusu yapılandırılmamış. ${NEON_HIGH_SUGGESTION}`,
+        });
+        return;
+      }
+
+      const llmInvoker: ScriptArchitectLlmInvoker = async ({
+        systemInstruction,
+        prompt,
+        label,
+        maxTokens,
+        hydrogenTimeoutMs,
+        colabTimeoutMs,
+        signal,
+      }) => {
+        const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: 'gemini-4-hydrogen',
+          contents: prompt as never,
+          label,
+          llmConfig: strictLlmConfig,
+          allowFlashFallback: false,
+          geminiTimeoutMs: hydrogenTimeoutMs ?? SCRIPT_HYDROGEN_TIMEOUT_MS,
+          customTimeoutMs: colabTimeoutMs ?? SCRIPT_COLAB_TIMEOUT_MS,
+          customMaxTokens: maxTokens,
+          retryWaitRangeMs: [1500, 2500],
+          signal,
+          config: {
+            systemInstruction,
+            maxOutputTokens: maxTokens,
+          },
+        });
+        return { text: response.text ?? '', modelUsed };
+      };
+
+      const result = await generateScriptWithArchitect({
+        input: {
+          topic,
+          targetWords: typeof body.targetWords === 'number' ? body.targetWords : Number(body.targetWords),
+          tone: typeof body.tone === 'string' ? body.tone : 'auto',
+          notes: typeof body.notes === 'string' ? body.notes : '',
+          nextVideoBridge: typeof body.nextVideoBridge === 'string' ? body.nextVideoBridge : '',
+        },
+        llmInvoker,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.apiOk(
+        'POST /api/script/generate',
+        `Senaryo üretildi (${result.health.wordCount} kelime · ${result.modelUsed})`
+      );
+
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      const status = code === 'FLASH_APPROVAL_REQUIRED' ? 503 : 500;
+      const rawMsg = err instanceof Error ? err.message : 'Senaryo üretimi başarısız oldu.';
+      const msg = rawMsg.includes('Neon High') ? rawMsg : `${rawMsg} ${NEON_HIGH_SUGGESTION}`;
+      res.status(status).json({
+        error: msg,
+        ...(code ? { code } : {}),
+      });
     }
   });
 

@@ -2177,6 +2177,7 @@ export default function App() {
 
         {activeView === 'editor' && activeStep === 1 && (
           <Step1Upload
+            settings={settings}
             audioFile={audioFile}
             audioFileName={audioFileName}
             totalAudioDuration={totalAudioDuration}

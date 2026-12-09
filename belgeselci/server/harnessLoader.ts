@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type HarnessId = 'era_anchor' | 'scene_planner' | 'curator' | 'qa_auditor';
+export type HarnessId =
+  | 'era_anchor'
+  | 'scene_planner'
+  | 'curator'
+  | 'qa_auditor'
+  | 'script_architect';
 
 export interface HarnessStatEntry {
   id: HarnessId;
@@ -27,9 +32,16 @@ export const HARNESS_FILES: Record<HarnessId, string> = {
   scene_planner: '02_scene_planner.md',
   curator: '03_curator.md',
   qa_auditor: '04_qa_auditor.md',
+  script_architect: '05_script_architect.md',
 };
 
-const HARNESS_ORDER: HarnessId[] = ['era_anchor', 'scene_planner', 'curator', 'qa_auditor'];
+const HARNESS_ORDER: HarnessId[] = [
+  'era_anchor',
+  'scene_planner',
+  'curator',
+  'qa_auditor',
+  'script_architect',
+];
 
 interface HarnessCacheEntry {
   mtimeMs: number;

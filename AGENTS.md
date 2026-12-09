@@ -7,7 +7,7 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 - `motion-engine/`: 1080p 30fps deterministik HTML/JS şablonları (`templates/*.html`, `render_motion.py`).
 - `render-engine/render_v2.py`: FFmpeg (QSV/H.264) 0-drift final video ve broadcast ses motoru.
 - `AIStudioBot/`: Chrome CDP tabanlı otomatik YZ görsel/medya üretim botu (`bot.py`, `chrome_baslat.bat`).
-- `harnesses/`: Belgesel YZ pipeline'ı için 4 token-optimum evrensel harness (`01_era_anchor.md` .. `04_qa_auditor.md`) — yükleyici: `belgeselci/server/harnessLoader.ts`.
+- `harnesses/`: Belgesel YZ pipeline'ı için 5 token-optimum evrensel harness (`01_era_anchor.md` .. `05_script_architect.md`) — yükleyici: `belgeselci/server/harnessLoader.ts`.
 - `studyoyu_baslat.bat`: Windows tek-tık yerel başlatıcı (`belgeselci/` içinde `npm run dev` + `http://localhost:3000`).
 
 ## 2. Kırmızı Çizgiler (İstisnasız)

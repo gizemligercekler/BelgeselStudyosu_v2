@@ -4003,3 +4003,172 @@ export async function toggleQualityAuditIssueDismissed(
   return result.data;
 }
 
+// =========================================================================
+// v4.3-A — Evrensel Senaryo Mimarı Client API
+// =========================================================================
+
+export type ScriptArchitectTone =
+  | 'auto'
+  | 'history_myth'
+  | 'science'
+  | 'politics_news'
+  | 'biography_story';
+
+export interface ScriptClicheMatch {
+  phrase: string;
+  count: number;
+}
+
+export interface ScriptTtsIssue {
+  kind: 'stage_direction' | 'markdown' | 'footnote' | 'url';
+  label: string;
+  count: number;
+  samples: string[];
+}
+
+export interface ScriptHealthReport {
+  wordCount: number;
+  estimatedMinutes: number;
+  chapterCount: number;
+  chapterHeadings: string[];
+  hookWords: number;
+  hookStatus: 'ideal' | 'short' | 'long' | 'missing';
+  clichesFound: ScriptClicheMatch[];
+  totalClicheCount: number;
+  ttsIssues: ScriptTtsIssue[];
+  totalTtsIssueCount: number;
+  targetWords?: number;
+  targetDeviationPct?: number;
+  status: 'clean' | 'warn' | 'issue';
+  summary: string;
+}
+
+export interface ScriptPromptRequest {
+  topic: string;
+  targetWords: number;
+  tone: ScriptArchitectTone;
+  notes?: string;
+  nextVideoBridge?: string;
+}
+
+export interface ScriptPromptResponse {
+  ok: boolean;
+  prompt: string;
+  estimatedPromptTokens: number;
+  targetWords: number;
+  estimatedMinutes: number;
+  tone: ScriptArchitectTone;
+}
+
+export async function compileScriptArchitectPrompt(
+  payload: ScriptPromptRequest
+): Promise<ScriptPromptResponse> {
+  const result = await runSingleFetch<ScriptPromptResponse>(
+    '/api/script/prompt',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Senaryo Mimarı prompt derleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function analyzeScriptHealthApi(
+  script: string,
+  targetWords?: number,
+  signal?: AbortSignal
+): Promise<ScriptHealthReport> {
+  const result = await runSingleFetch<{ ok: boolean } & ScriptHealthReport>(
+    '/api/script/analyze',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        script,
+        ...(typeof targetWords === 'number' && targetWords > 0 ? { targetWords } : {}),
+      }),
+    },
+    'Senaryo sağlık analizi',
+    signal,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function cleanScriptForTtsApi(
+  script: string,
+  targetWords?: number
+): Promise<{ cleanedScript: string; health: ScriptHealthReport }> {
+  const result = await runSingleFetch<{
+    ok: boolean;
+    cleanedScript: string;
+    health: ScriptHealthReport;
+  }>(
+    '/api/script/clean-tts',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        script,
+        ...(typeof targetWords === 'number' && targetWords > 0 ? { targetWords } : {}),
+      }),
+    },
+    'TTS metin temizleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return {
+    cleanedScript: result.data.cleanedScript,
+    health: result.data.health,
+  };
+}
+
+export async function generateScriptWithStudioApi(
+  payload: ScriptPromptRequest,
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<{
+  script: string;
+  modelUsed: string;
+  targetWords: number;
+  estimatedMinutes: number;
+  health: ScriptHealthReport;
+}> {
+  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const result = await runSingleFetch<{
+    ok: boolean;
+    script: string;
+    modelUsed: string;
+    targetWords: number;
+    estimatedMinutes: number;
+    health: ScriptHealthReport;
+  }>(
+    '/api/script/generate',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    'Stüdyo içi senaryo üretimi',
+    signal
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+    });
+  }
+  return result.data;
+}
+
+
