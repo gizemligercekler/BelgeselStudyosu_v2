@@ -1,19 +1,31 @@
-# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.2-B)
+# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.3-E)
 
 Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (AI Studio Apps Neon) için bağlayıcı tek kaynaktır.
 
 ## 1. Mimari Harita
 - `belgeselci/`: React 19 + TypeScript + Vite + Express ana stüdyo (`server.ts`, `server/`, `src/`). Kök `package.json` workspace scriptlerini buraya yönlendirir.
-- `motion-engine/`: 1080p 30fps deterministik HTML/JS şablonları (`templates/*.html`, `render_motion.py`).
+- `motion-engine/`: 1080p 30fps deterministik HTML/JS şablonları (`templates/*.html`, `render_motion.py`, Sinema v5).
 - `render-engine/render_v2.py`: FFmpeg (QSV/H.264) 0-drift final video ve broadcast ses motoru.
-- `AIStudioBot/`: Chrome CDP tabanlı otomatik YZ görsel/medya üretim botu (`bot.py`, `chrome_baslat.bat`).
-- `harnesses/`: Belgesel YZ pipeline'ı için 5 token-optimum evrensel harness (`01_era_anchor.md` .. `05_script_architect.md`) — yükleyici: `belgeselci/server/harnessLoader.ts`.
+- `AIStudioBot/`: Chrome CDP tabanlı otomatik YZ görsel/medya üretim botu (`bot.py`, `chrome_baslat.bat`) — **Görsel Motor Önceliği:** `Nano Banana 3` (`gemini-nano-banana-3`, öncelikli) → `Nano Banana 2.1` (güvenli yedek) → `gemini.google.com/app`.
+- `harnesses/`: Belgesel YZ pipeline'ı için 6 token-optimum evrensel harness (`01_era_anchor.md` .. `06_youtube_packager.md`) — yükleyici: `belgeselci/server/harnessLoader.ts`.
 - `studyoyu_baslat.bat`: Windows tek-tık yerel başlatıcı (`belgeselci/` içinde `npm run dev` + `http://localhost:3000`).
+
+### Evrensel Harness Envanteri (v4.3-E · `getHarnessStats()`)
+| # | Dosya | Görev | Tahmini Token |
+|---|-------|-------|---------------|
+| 01 | `harnesses/01_era_anchor.md` | Dinamik Dönem & Alan Çıpa Kartı (`EraAnchorSheet`) | ~637 |
+| 02 | `harnesses/02_scene_planner.md` | İlk Sahne Planlaması & Sinema v5 Master Kuralları | ~575 |
+| 03 | `harnesses/03_curator.md` | Medya Küratörü, Eleme Matrisi & `Nano Banana 3` Yönlendirmesi | ~509 |
+| 04 | `harnesses/04_qa_auditor.md` | 2 Aşamalı Adli Son Kontrol (Forensic QA) | ~916 |
+| 05 | `harnesses/05_script_architect.md` | Evrensel Belgesel Senaryo Mimarı (`ScriptArchitect`) | ~1.345 |
+| 06 | `harnesses/06_youtube_packager.md` | YouTube Yayın & CTR Paketleme Mimarı (`Nano Banana 3` Thumbnail) | ~839 |
+| — | **Toplam (01–06)** | **Tüm pipeline harness'ları** | **~4.821** |
 
 ## 2. Kırmızı Çizgiler (İstisnasız)
 - **Gerçek Veri Dokunulmazlığı:** `projects/gobeklitepe_belgeseli/` ve `media-library/` içindeki gerçek proje/medya dosyalarına ASLA dokunma, değiştirme veya silme.
 - **İzole & Sıfır-API Test:** Tüm otomatik testler YALNIZCA `os.tmpdir()` (`%TEMP%` / `/tmp`) altında çalışır, 0 canlı LLM/API çağrısı yapar ve `finally` bloğunda temizlenir.
 - **LLM Rotası & Flash Yasağı:** `allowFlashFallback: false` kesin varsayılandır. Kullanıcı açıkça onaylamadan ASLA `gemini-3.1-flash-lite` veya `gemini-3.8-flash` kullanılmaz. Ana rota: `gemini-4-hydrogen` → `Colab qwen4:latest`.
+- **Görsel Motor Standardı:** Tüm yeni görsel & thumbnail üretiminde 1. öncelik **`Nano Banana 3`** (`gemini-nano-banana-3`), güvenli yedek `Nano Banana 2.1` → `gemini.google.com/app` zinciridir.
 - **Deterministik Motion Engine:** `motion-engine/` şablonları %100 deterministik `window.setTime(t)` ile çalışır (`0 Math.random()`, `0 setInterval`).
 - **Broadcast Render Disiplini:** `render_v2.py` ses-video `0.0000s` Zero-Drift, `-14.0 LUFS` Broadcast ses, `0-loop` ve `< 0.88x` ağır çekim yasağını korur.
 - **Minimalist UI & Tam Otomasyon:** Gereksiz buton, sayfa, sekme veya kart ekleme; tam otomasyon + proaktif hata/kalite uyarısı önceliklidir.

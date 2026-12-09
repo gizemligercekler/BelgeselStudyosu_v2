@@ -124,7 +124,7 @@ flowchart TD
     J --> L["Sürücü Çağrısı"]
     K --> L
 
-    L --> M1["AIStudioDriver\n(Nano Banana 2.1 | 1K/2K)"]
+    L --> M1["AIStudioDriver\n(Nano Banana 3 → 2.1 | 1K/2K)"]
     L --> M2["GeminiDriver\n(Neon Medium | 2K/4K)"]
 
     M1 --> N["Playwright CDP\nhttp://127.0.0.1:9222"]
@@ -145,7 +145,7 @@ flowchart TD
 | Özellik | Google AI Studio (`AIStudioDriver`) | Google Gemini Web (`GeminiDriver`) |
 | :--- | :--- | :--- |
 | **Hedef URL** | `https://aistudio.google.com/...` | `https://gemini.google.com/app` |
-| **Hedef Model** | Nano Banana 2.1 *(kullanıcı tarafından seçilir)* | Gemini 4 Neon — *Medium Thinking* *(otomatik doğrulanır)* |
+| **Hedef Model** | **Nano Banana 3** (`gemini-nano-banana-3`, öncelikli) → `Nano Banana 2.1` *(güvenli yedek)* | Gemini 4 Neon — *Medium Thinking* *(otomatik doğrulanır)* |
 | **Normal / Detay Çözünürlük** | `1K` / `2K` | `2K` / `4K` |
 | **Çözünürlük & Oran Ayarı** | Arayüzdeki dropdown menülerden (`Aspect ratio` & `Resolution`) seçilir | Prompt başına metin komutu olarak eklenir: `Generate a 16:9, 2K resolution image: ...` |
 | **Sekme Bulunamazsa** | Hata fırlatır (`RuntimeError`), kullanıcının açmasını ister | Mevcut Chrome oturumunda otomatik yeni sekme açar ve `gemini.google.com/app` adresine gider |
@@ -204,7 +204,7 @@ CIKTI_KLASORU = BASE_DIR / "ciktilar"
    - Kendi günlük Chrome profilinizi etkilemez.
 2. Açılan Chrome penceresinde:
    - İlk çalıştırmada Google hesabınızla giriş yapın (sonraki çalıştırmalarda oturumunuz hatırlanacaktır).
-   - **AI Studio** kullanacaksanız `aistudio.google.com` sekmesinde görsel üretim modelini (örn. *Nano Banana 2.1*) seçin.
+   - **AI Studio** kullanacaksanız `aistudio.google.com` sekmesinde görsel üretim modelini (**Nano Banana 3**, yedek *Nano Banana 2.1*) açık tutun (bot otomatik doğrular/seçer).
    - **Gemini Web** kullanacaksanız `gemini.google.com/app` üzerinde giriş yapmış olmanız yeterlidir (sekme açık olmasa bile bot otomatik açar).
 
 > **macOS / Linux Kullanıcıları İçin Not:** `chrome_baslat.bat` yerine Chrome'u terminalden şu parametrelerle başlatabilirsiniz:
@@ -254,7 +254,7 @@ python bot.py
 Bot açıldığında sırasıyla 3 (otomatik modda 4) soru sorar:
 
 1. **Platform Seçimi:**
-   - `1` *(varsayılan)*: **AI Studio** (Nano Banana 2.1 | Normal: `1K`, Detay: `2K`)
+   - `1` *(varsayılan)*: **AI Studio** (Nano Banana 3 → yedek 2.1 | Normal: `1K`, Detay: `2K`)
    - `2`: **Gemini Web** (Neon Medium | Normal: `2K`, Detay: `4K`)
 2. **Başlangıç Sahnesi:**
    - Boş bırakıp `Enter` yaparsanız `ciktilar/` klasöründe olmayan **ilk eksik sahneden** başlar ve zaten var olan sahneleri atlar.

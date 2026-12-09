@@ -4340,5 +4340,94 @@ export async function applyQaCleanMediaApi(payload: {
   return result.data;
 }
 
+export interface YoutubePackagerClientPayload {
+  projectTitle?: string;
+  scenes: Array<{
+    id?: string | number;
+    startSec?: number;
+    endSec?: number;
+    durationSec?: number;
+    text?: string;
+    title?: string;
+    isChapterStart?: boolean;
+    chapterTitle?: string;
+  }>;
+  introEnabled?: boolean;
+  introPlacement?: 'start' | 'after_hook';
+  introDurationSec?: number;
+  chapterPauseSec?: number;
+  chapterTitles?: Array<{
+    id?: string;
+    title: string;
+    startSec: number;
+    endSec?: number;
+  }>;
+  coldOpenSummary?: string;
+  focusNote?: string;
+}
 
+export async function computeYoutubeChaptersApi(
+  payload: YoutubePackagerClientPayload,
+  signal?: AbortSignal
+): Promise<import('../types/editor').YoutubeChaptersResponse> {
+  const result = await runSingleFetch<import('../types/editor').YoutubeChaptersResponse>(
+    '/api/publish/chapters',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'YouTube Bölüm Zaman Damgaları',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
 
+export async function compileYoutubePackagerPromptApi(
+  payload: YoutubePackagerClientPayload & { projectTitle: string },
+  signal?: AbortSignal
+): Promise<import('../types/editor').YoutubePackagerPromptResponse> {
+  const result = await runSingleFetch<import('../types/editor').YoutubePackagerPromptResponse>(
+    '/api/publish/prompt',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'YouTube Yayın Paketi Promptu',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function generateYoutubePackageApi(
+  payload: YoutubePackagerClientPayload & { projectTitle: string },
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<import('../types/editor').YoutubePackagerGenerateResponse> {
+  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const result = await runSingleFetch<import('../types/editor').YoutubePackagerGenerateResponse>(
+    '/api/publish/generate',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    'YouTube Yayın Paketi Üretimi',
+    signal
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+    });
+  }
+  return result.data;
+}

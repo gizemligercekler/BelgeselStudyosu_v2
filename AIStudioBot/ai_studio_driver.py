@@ -6,11 +6,27 @@ from typing import Optional, Set, Tuple
 
 from playwright.sync_api import Browser, Page, Playwright, sync_playwright
 
-from fallback_policy import RATE_LIMIT_PATTERNS, kota_hatasi_tespit_et
+from fallback_policy import (
+    AI_STUDIO_FALLBACK_MODEL,
+    AI_STUDIO_FALLBACK_MODEL_ID,
+    AI_STUDIO_PRIMARY_MODEL,
+    AI_STUDIO_PRIMARY_MODEL_ID,
+    RATE_LIMIT_PATTERNS,
+    kota_hatasi_tespit_et,
+)
 
 
 class AIStudioDriver:
     TAM_EKRAN_EKI = "full-frame edge-to-edge photograph"
+    AI_STUDIO_NEW_CHAT_URL = "https://aistudio.google.com/prompts/new_chat"
+    PRIMARY_MODEL_LABEL = AI_STUDIO_PRIMARY_MODEL
+    PRIMARY_MODEL_ID = AI_STUDIO_PRIMARY_MODEL_ID
+    FALLBACK_MODEL_LABEL = AI_STUDIO_FALLBACK_MODEL
+    FALLBACK_MODEL_ID = AI_STUDIO_FALLBACK_MODEL_ID
+    MODEL_ONCELIK_ZINCIRI = (
+        {"label": AI_STUDIO_PRIMARY_MODEL, "id": AI_STUDIO_PRIMARY_MODEL_ID},
+        {"label": AI_STUDIO_FALLBACK_MODEL, "id": AI_STUDIO_FALLBACK_MODEL_ID},
+    )
 
     KOTA_IFADELERI = list(RATE_LIMIT_PATTERNS)
 
@@ -19,6 +35,9 @@ class AIStudioDriver:
         self.pw: Optional[Playwright] = None
         self.browser: Optional[Browser] = None
         self.page: Optional[Page] = None
+        self.hedef_model_index: int = 0
+        self.aktif_model: str = self.PRIMARY_MODEL_LABEL
+        self.aktif_model_id: str = self.PRIMARY_MODEL_ID
 
     def baglan(self) -> None:
         if self.pw is not None:
@@ -44,12 +63,16 @@ class AIStudioDriver:
             if not self.page:
                 raise RuntimeError(
                     "Acik Chrome'da AI Studio sekmesi bulunamadi! "
-                    "Lutfen aistudio.google.com sayfasini acip Nano Banana 2.1 modelini sec."
+                    "Lutfen aistudio.google.com sayfasini acip Nano Banana 3 (veya yedek Nano Banana 2.1) modelini sec."
                 )
 
             self.page.set_default_timeout(12000)
             self.page.set_default_navigation_timeout(20000)
             self.page.bring_to_front()
+            try:
+                self.hedef_modeli_dogrula_veya_yedekle()
+            except Exception:
+                pass
         except Exception:
             self.kapat(sekmeyi_kapat=False)
             raise
@@ -252,11 +275,155 @@ class AIStudioDriver:
         time.sleep(0.5)
         _sure_kontrol("prompt kutusu")
 
-        self._durum(f"⚙️ En-boy oranı ({en_boy_orani}) ve çözünürlük ({cozunurluk.upper()}) ayarlanıyor...")
+        try:
+            self.hedef_modeli_dogrula_veya_yedekle()
+        except Exception:
+            pass
+        _sure_kontrol("model secimi")
+
+        self._durum(
+            f"⚙️ Model ({self.aktif_model}) · En-boy oranı ({en_boy_orani}) ve çözünürlük ({cozunurluk.upper()}) ayarlanıyor..."
+        )
         self._en_boy_orani_sec(en_boy_orani)
         _sure_kontrol("en-boy oranı")
         self._cozunurluk_sec(cozunurluk.upper())
         _sure_kontrol("çözünürlük")
+
+    def _model_secicisini_bul(self):
+        assert self.page is not None
+        adaylar = [
+            self.page.locator("button, mat-select, [role='combobox']").filter(
+                has_text=re.compile(r"Nano\s*Banana|gemini-nano-banana", re.I)
+            ),
+            self.page.locator(
+                "xpath=//*[normalize-space()='Model']/following::*[self::button or self::mat-select or @role='combobox'][1]"
+            ),
+            self.page.locator(
+                "button[aria-label*='model' i], [data-testid*='model-selector' i], .model-selector-card"
+            ),
+        ]
+        for loc in adaylar:
+            try:
+                if loc.count() > 0 and loc.first.is_visible():
+                    return loc.first
+            except Exception:
+                continue
+        return None
+
+    def _model_sec(self, model_etiketi: str, model_id: str = "") -> bool:
+        """
+        AI Studio model secicisinden hedef modeli (once Nano Banana 3, yedek Nano Banana 2.1)
+        guvenle secmeye calisir. Secici DOM yapisi degismisse asla cokmez; False doner.
+        """
+        if self.page is None:
+            return False
+
+        hedef_desen = re.compile(
+            rf"(?:{re.escape(model_etiketi)}|{re.escape(model_id)})"
+            if model_id
+            else re.escape(model_etiketi),
+            re.I,
+        )
+
+        secici = self._model_secicisini_bul()
+        if secici is None:
+            return False
+
+        try:
+            mevcut_metin = (secici.inner_text(timeout=3000) or "").strip()
+            if hedef_desen.search(mevcut_metin):
+                self.aktif_model = model_etiketi
+                if model_id:
+                    self.aktif_model_id = model_id
+                return True
+        except Exception:
+            pass
+
+        try:
+            secici.click(timeout=5000)
+            time.sleep(0.45)
+
+            secenek_adaylari = [
+                self.page.get_by_role("option", name=hedef_desen),
+                self.page.get_by_role("menuitem", name=hedef_desen),
+                self.page.get_by_role("button", name=hedef_desen),
+                self.page.locator("mat-option, [role='option'], .model-option, button").filter(
+                    has_text=hedef_desen
+                ),
+            ]
+            for secenek in secenek_adaylari:
+                try:
+                    if secenek.count() > 0 and secenek.first.is_visible():
+                        secenek.first.click(timeout=5000)
+                        time.sleep(0.4)
+                        self.aktif_model = model_etiketi
+                        if model_id:
+                            self.aktif_model_id = model_id
+                        return True
+                except Exception:
+                    continue
+
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+        except Exception:
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+    def hedef_modeli_dogrula_veya_yedekle(self) -> str:
+        """
+        1. Oncelik: Nano Banana 3 (gemini-nano-banana-3).
+        Eger UI'da secilemezse otomatik olarak Nano Banana 2.1 yedege duser;
+        hicbiri DOM'da yakalanamazsa mevcut acik modeli bozmadan devam eder.
+        """
+        if self.page is None:
+            return self.aktif_model
+
+        baslangic_idx = min(max(0, self.hedef_model_index), len(self.MODEL_ONCELIK_ZINCIRI) - 1)
+        for idx in range(baslangic_idx, len(self.MODEL_ONCELIK_ZINCIRI)):
+            aday = self.MODEL_ONCELIK_ZINCIRI[idx]
+            if self._model_sec(aday["label"], aday["id"]):
+                if idx > baslangic_idx:
+                    self._durum(
+                        f"[AIStudioBot] {self.MODEL_ONCELIK_ZINCIRI[baslangic_idx]['label']} seçilemedi "
+                        f"→ güvenli yedek {aday['label']} aktif edildi."
+                    )
+                self.hedef_model_index = idx
+                self.aktif_model = aday["label"]
+                self.aktif_model_id = aday["id"]
+                return self.aktif_model
+
+        return self.aktif_model
+
+    def yedek_modele_gec(self, neden: str = "kota_limiti") -> bool:
+        """
+        AI Studio icinde Nano Banana 3 -> Nano Banana 2.1 guvenli yedek gecisi yapar.
+        Zaten Nano Banana 2.1'deyse veya NB 2.1 UI'da secilemezse False doner
+        (boylece orkestrator aninda gemini.google.com/app yedege gecer).
+        """
+        sonraki_idx = self.hedef_model_index + 1
+        if sonraki_idx >= len(self.MODEL_ONCELIK_ZINCIRI):
+            return False
+
+        onceki = self.aktif_model
+        hedef = self.MODEL_ONCELIK_ZINCIRI[sonraki_idx]
+        if self.page is not None:
+            secildi = self._model_sec(hedef["label"], hedef["id"])
+            if not secildi:
+                return False
+
+        self.hedef_model_index = sonraki_idx
+        self.aktif_model = hedef["label"]
+        self.aktif_model_id = hedef["id"]
+        self._durum(
+            f"[AIStudioBot] {onceki} → {hedef['label']} güvenli yedeğine geçildi ({neden})."
+        )
+        return True
 
     def _en_boy_orani_sec(self, hedef: str = "16:9") -> None:
         assert self.page is not None

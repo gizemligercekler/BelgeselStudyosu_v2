@@ -105,6 +105,7 @@ import {
 } from './components/DirectorAssistantModal';
 import { ScriptArchitectModal } from './components/ScriptArchitectModal';
 import { QualityAuditModal } from './components/QualityAuditModal';
+import { YoutubePackagerModal } from './components/YoutubePackagerModal';
 import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './utils/workflowGuide';
 
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
@@ -358,6 +359,7 @@ export default function App() {
   const [directorAssistantOpen, setDirectorAssistantOpen] = useState(false);
   const [scriptArchitectOpen, setScriptArchitectOpen] = useState(false);
   const [directorQaModalOpen, setDirectorQaModalOpen] = useState(false);
+  const [youtubePackagerOpen, setYoutubePackagerOpen] = useState(false);
   const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>(() => ({
     ...DEFAULT_STUDIO_DEFAULTS,
     ...(typeof savedPrefs?.chapterPauseSec === 'number'
@@ -2176,6 +2178,7 @@ export default function App() {
       const prevStep = activeStep;
       const prevScriptOpen = scriptArchitectOpen;
       const prevQaOpen = directorQaModalOpen;
+      const prevYoutubePackagerOpen = youtubePackagerOpen;
 
       const defaultsPatch: Partial<StudioDefaults> = {};
       const summaries: string[] = [];
@@ -2247,6 +2250,10 @@ export default function App() {
               setDirectorQaModalOpen(true);
               summaries.push('QA Adli Müfettişi açıldı');
               shouldAutoClose = true;
+            } else if (action.value === 'youtube_packager') {
+              setYoutubePackagerOpen(true);
+              summaries.push('YouTube Yayın Paketi açıldı');
+              shouldAutoClose = true;
             }
             break;
         }
@@ -2267,6 +2274,7 @@ export default function App() {
           setActiveStep(prevStep);
           setScriptArchitectOpen(prevScriptOpen);
           setDirectorQaModalOpen(prevQaOpen);
+          setYoutubePackagerOpen(prevYoutubePackagerOpen);
         },
       };
 
@@ -2289,6 +2297,7 @@ export default function App() {
       studioDefaults.atmosphereFxMode,
       studioDefaults.brandIntroPlacement,
       studioDefaults.chapterPauseSec,
+      youtubePackagerOpen,
     ]
   );
 
@@ -2568,6 +2577,7 @@ export default function App() {
               });
             }}
             onSceneUpdated={handleQaSceneUpdated}
+            onOpenYoutubePackager={() => setYoutubePackagerOpen(true)}
           />
         )}
       </main>
@@ -2663,6 +2673,20 @@ export default function App() {
           });
         }}
         onSceneUpdated={handleQaSceneUpdated}
+      />
+
+      {/* v4.3-E: Global YouTube Yayın & CTR Paketi Modal (accessible from Step 3 & Ctrl+K) */}
+      <YoutubePackagerModal
+        open={youtubePackagerOpen}
+        projectSlug={projectSlug}
+        scenes={scenes}
+        chapterTitles={chapterTitles}
+        introEnabled={studioDefaults.brandIntroEnabled !== false}
+        introPlacement={studioDefaults.brandIntroPlacement ?? 'after_hook'}
+        introDurationSec={studioDefaults.brandIntroSec ?? DEFAULT_STUDIO_DEFAULTS.brandIntroSec}
+        chapterPauseSec={studioDefaults.chapterPauseSec ?? DEFAULT_STUDIO_DEFAULTS.chapterPauseSec ?? 3}
+        settings={settings}
+        onClose={() => setYoutubePackagerOpen(false)}
       />
 
       {/* Safe "Plan & Medyayı Sıfırla" Confirmation Dialog */}

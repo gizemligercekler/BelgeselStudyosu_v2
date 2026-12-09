@@ -28,6 +28,21 @@ URETIM_ZAMAN_ASIMI_SN = 120
 # Google Flow video uretimi icin maksimum bekleme suresi (saniye)
 VIDEO_URETIM_ZAMAN_ASIMI_SN = 180
 
+# AI Studio gorsel uretim model oncelik zinciri (v4.3-E)
+# 1. Oncelik: Nano Banana 3 (gemini-nano-banana-3)
+# 2. Guvenli Yedek (AI Studio ici): Nano Banana 2.1 (gemini-nano-banana-2.1)
+# 3. Guvenli Yedek (Platform): gemini.google.com/app
+AI_STUDIO_NEW_CHAT_URL = "https://aistudio.google.com/prompts/new_chat"
+AI_STUDIO_PRIMARY_MODEL = "Nano Banana 3"
+AI_STUDIO_PRIMARY_MODEL_ID = "gemini-nano-banana-3"
+AI_STUDIO_FALLBACK_MODEL = "Nano Banana 2.1"
+AI_STUDIO_FALLBACK_MODEL_ID = "gemini-nano-banana-2.1"
+AI_STUDIO_MODEL_PRIORITY = (
+    {"label": AI_STUDIO_PRIMARY_MODEL, "id": AI_STUDIO_PRIMARY_MODEL_ID},
+    {"label": AI_STUDIO_FALLBACK_MODEL, "id": AI_STUDIO_FALLBACK_MODEL_ID},
+)
+GEMINI_WEB_FALLBACK_URL = "https://gemini.google.com/app"
+
 # Ingilizce promptta tam kelime olarak aranacak 2K ipuclari
 IKI_K_IPUCU_EN = [
     # Parsomen, kitap, el yazmasi, tomar

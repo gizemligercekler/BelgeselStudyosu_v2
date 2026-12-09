@@ -2,7 +2,16 @@ import re
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
-# Kapsamli TR/EN Nano Banana 2.1 (AI Studio) ve Gemini Web kota / rate-limit kaliplari
+# AI Studio gorsel model oncelik & yedek zinciri (v4.3-E)
+AI_STUDIO_PRIMARY_MODEL = "Nano Banana 3"
+AI_STUDIO_PRIMARY_MODEL_ID = "gemini-nano-banana-3"
+AI_STUDIO_FALLBACK_MODEL = "Nano Banana 2.1"
+AI_STUDIO_FALLBACK_MODEL_ID = "gemini-nano-banana-2.1"
+AI_STUDIO_MODEL_CHAIN = (AI_STUDIO_PRIMARY_MODEL, AI_STUDIO_FALLBACK_MODEL)
+AI_STUDIO_MODEL_ID_CHAIN = (AI_STUDIO_PRIMARY_MODEL_ID, AI_STUDIO_FALLBACK_MODEL_ID)
+GEMINI_WEB_FALLBACK_URL = "https://gemini.google.com/app"
+
+# Kapsamli TR/EN Nano Banana 3 / 2.1 (AI Studio) ve Gemini Web kota / rate-limit kaliplari
 RATE_LIMIT_PATTERNS = (
     "rate limit",
     "quota",
@@ -185,10 +194,10 @@ def gemini_web_prompt_hazirla(
 @dataclass
 class FallbackKararMotoru:
     """
-    Nano Banana 2.1 (AI Studio) -> gemini.google.com otomatik yedek gecis durum makinesi.
+    Nano Banana 3 -> Nano Banana 2.1 (AI Studio) -> gemini.google.com/app otomatik yedek gecis durum makinesi.
 
     Asagidaki durumlardan herhangi birinde (yalnizca aktif platform 'aistudio' ise
-    ve yedek daha once kullanilmadiysa) Gemini Web gecisini tetikler:
+    ve yedek daha once kullanilmadiysa) bir sonraki yedek kademeye gecisi tetikler:
       1. Acik kota/rate-limit tespiti (durum == "KOTA_DOLDU")
       2. Ayni gorselde arka arkaya `ayni_gorsel_hata_esigi` (varsayilan 2) basarisizlik/timeout
       3. Ardisik `ardisik_hata_esigi` (varsayilan 2) sahne basarisizligi/timeout (sessiz limit)
@@ -198,6 +207,8 @@ class FallbackKararMotoru:
     ayni_gorsel_hata_esigi: int = 2
     ardisik_hata_esigi: int = 2
     aktif_platform: str = ""
+    aktif_aistudio_modeli: str = AI_STUDIO_PRIMARY_MODEL
+    aistudio_yedek_kullanildi: bool = False
     fallback_kullanildi: bool = False
     fallback_nedeni: Optional[str] = None
     ardisik_basarisiz_sahne: int = 0
@@ -212,6 +223,14 @@ class FallbackKararMotoru:
     def yedek_gecis_mumkun_mu(self) -> bool:
         return self.aktif_platform == "aistudio" and not self.fallback_kullanildi
 
+    @property
+    def aistudio_model_yedegi_mumkun_mu(self) -> bool:
+        return (
+            self.aktif_platform == "aistudio"
+            and not self.aistudio_yedek_kullanildi
+            and self.aktif_aistudio_modeli == AI_STUDIO_PRIMARY_MODEL
+        )
+
     def basarili_kaydet(self) -> None:
         self.ardisik_basarisiz_sahne = 0
 
@@ -222,7 +241,7 @@ class FallbackKararMotoru:
     ) -> Optional[str]:
         """
         Bir gorsel uretim sonucu basarisiz/kota oldugunda cagirilir.
-        Gemini Web yedegine gecilmeli ise sebep kodunu doner:
+        Yedege gecilmeli ise sebep kodunu doner:
           - "kota_limiti"
           - "ayni_gorsel_2x_hata"
           - "ardisik_2x_hata"
@@ -250,6 +269,23 @@ class FallbackKararMotoru:
             return "ardisik_2x_hata"
 
         return None
+
+    def aistudio_model_yedegine_gec(
+        self,
+        yeni_model: str = AI_STUDIO_FALLBACK_MODEL,
+        neden: str = "kota_limiti",
+    ) -> bool:
+        """
+        AI Studio icinde Nano Banana 3 -> Nano Banana 2.1 gecisini kaydeder.
+        Gemini Web (3. kademe) yedegini acik tutar ve ardisik hata sayacini sifirlar.
+        """
+        if not self.aistudio_model_yedegi_mumkun_mu:
+            return False
+        self.aktif_aistudio_modeli = yeni_model
+        self.aistudio_yedek_kullanildi = True
+        self.fallback_nedeni = neden
+        self.ardisik_basarisiz_sahne = 0
+        return True
 
     def gemini_yedegine_gec(self, neden: str = "kota_limiti") -> None:
         self.aktif_platform = "gemini"

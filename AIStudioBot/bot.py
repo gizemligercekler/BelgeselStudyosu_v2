@@ -319,7 +319,7 @@ def _resim_surucusu_olustur(platform: str):
     sec = (platform or "aistudio").strip().lower()
     if sec == "gemini":
         return GeminiDriver(config.CHROME_DEBUG_URL), "Gemini Web (Neon Medium)", "2K", "4K"
-    return AIStudioDriver(config.CHROME_DEBUG_URL), "AI Studio (Nano Banana 2.1)", "1K", "2K"
+    return AIStudioDriver(config.CHROME_DEBUG_URL), "AI Studio (Nano Banana 3)", "1K", "2K"
 
 
 def _surucuyu_temiz_kapat(
@@ -380,7 +380,7 @@ def _klasik_prompts_akisi() -> None:
     # 1. PLATFORM SECIMI
     platform_secim = Prompt.ask(
         "[bold]Platform sec[/bold] "
-        "([cyan]1[/cyan]=AI Studio [Nano Banana 2.1 | 1K/2K], "
+        "([cyan]1[/cyan]=AI Studio [Nano Banana 3 -> yedek 2.1 | 1K/2K], "
         "[magenta]2[/magenta]=Gemini Web [Neon Medium | 2K/4K])",
         default="1",
     ).strip()
@@ -508,6 +508,26 @@ def _klasik_prompts_akisi() -> None:
                         ayni_gorsel_hata_sayisi=ayni_gorsel_hatalari,
                     )
                     if gecis_nedeni is not None:
+                        # 1. Kademe Yedek: AI Studio icinde Nano Banana 3 -> Nano Banana 2.1
+                        yedek_model_fn = getattr(driver, "yedek_modele_gec", None)
+                        if (
+                            callable(yedek_model_fn)
+                            and fallback_motoru.aistudio_model_yedegi_mumkun_mu
+                            and yedek_model_fn(neden=gecis_nedeni)
+                        ):
+                            yeni_model_adi = getattr(driver, "aktif_model", "Nano Banana 2.1")
+                            fallback_motoru.aistudio_model_yedegine_gec(
+                                yeni_model=yeni_model_adi,
+                                neden=gecis_nedeni,
+                            )
+                            platform_adi = f"AI Studio ({yeni_model_adi})"
+                            ardisik_hata = 0
+                            _canli_log(
+                                f"[AIStudioBot] Nano Banana 3 limiti tespit edildi → {yeni_model_adi} yedeğine geçiliyor..."
+                            )
+                            continue
+
+                        # 2. Kademe Yedek: gemini.google.com/app (Gemini Web)
                         kalan_gorsel = sum(
                             1
                             for s in sahneler[sahne_idx:]
@@ -515,8 +535,12 @@ def _klasik_prompts_akisi() -> None:
                             and sahne_zaten_var_mi(cikti_klasoru, s, hane) is None
                         )
                         kalan_gorsel = max(1, kalan_gorsel)
+                        aktif_model_etiket = (
+                            getattr(driver, "aktif_model", None)
+                            or ("Nano Banana 2.1" if "2.1" in platform_adi else "Nano Banana 3")
+                        )
                         _canli_log(
-                            f"[AIStudioBot] Nano Banana 2.1 limiti tespit edildi → gemini.google.com yedeğine geçiliyor (kalan: {kalan_gorsel} görsel)..."
+                            f"[AIStudioBot] {aktif_model_etiket} limiti tespit edildi → gemini.google.com yedeğine geçiliyor (kalan: {kalan_gorsel} görsel)..."
                         )
                         _surucuyu_temiz_kapat(
                             driver,
@@ -952,6 +976,32 @@ def _timeline_v2_akisi(
     baglanti_hatasi = False
     tum_fazlar_tamam = True
 
+    def _aistudio_model_yedegine_gec(neden: str) -> bool:
+        """
+        AI Studio icinde Nano Banana 3 -> Nano Banana 2.1 guvenli yedek gecisini dener.
+        Surucu desteklemiyorsa veya gecis basarisizsa False doner (hemen Gemini Web'e dusulur).
+        """
+        nonlocal img_platform_adi
+        if img_driver is None or not fallback_motoru.aistudio_model_yedegi_mumkun_mu:
+            return False
+        yedek_model_fn = getattr(img_driver, "yedek_modele_gec", None)
+        if not callable(yedek_model_fn):
+            return False
+        try:
+            gecildi = bool(yedek_model_fn(neden=neden))
+        except Exception:
+            gecildi = False
+        if not gecildi:
+            return False
+
+        yeni_model_adi = getattr(img_driver, "aktif_model", "Nano Banana 2.1")
+        fallback_motoru.aistudio_model_yedegine_gec(yeni_model=yeni_model_adi, neden=neden)
+        img_platform_adi = f"AI Studio ({yeni_model_adi})"
+        _canli_log(
+            f"[AIStudioBot] Nano Banana 3 limiti tespit edildi → {yeni_model_adi} yedeğine geçiliyor..."
+        )
+        return True
+
     def _gemini_yedegine_gec(kalan_gorsel_sayisi: int, neden: str) -> bool:
         """
         AIStudioDriver oturumunu (Chrome'u kapatmadan!) temizce kapatip ayni Chrome CDP
@@ -961,8 +1011,12 @@ def _timeline_v2_akisi(
         nonlocal gemini_hedef_sayisi, gemini_uretim_sayaci
 
         kalan_temiz = max(1, int(kalan_gorsel_sayisi))
+        aktif_model_etiket = (
+            getattr(img_driver, "aktif_model", None)
+            or ("Nano Banana 2.1" if "2.1" in img_platform_adi else "Nano Banana 3")
+        )
         _canli_log(
-            f"[AIStudioBot] Nano Banana 2.1 limiti tespit edildi → gemini.google.com yedeğine geçiliyor (kalan: {kalan_temiz} görsel)..."
+            f"[AIStudioBot] {aktif_model_etiket} limiti tespit edildi → gemini.google.com yedeğine geçiliyor (kalan: {kalan_temiz} görsel)..."
         )
         if neden != "kota_limiti":
             _canli_log(
@@ -1268,7 +1322,7 @@ def _timeline_v2_akisi(
                             time.sleep(OTOMATIK_BEKLEME_SN)
                         continue
 
-                    # Nano Banana 2.1 -> gemini.google.com otomatik yedek gecisi kontrolu
+                    # Nano Banana 3 -> Nano Banana 2.1 -> gemini.google.com otomatik yedek zinciri
                     gecis_nedeni = (
                         fallback_motoru.hata_degerlendir(
                             sonuc,
@@ -1278,6 +1332,11 @@ def _timeline_v2_akisi(
                         else None
                     )
                     if gecis_nedeni is not None:
+                        if _aistudio_model_yedegine_gec(gecis_nedeni):
+                            baglanti_etiketi = img_platform_adi
+                            ardisik_hata = 0
+                            # Ayni sahneyi (idx) hemen Nano Banana 2.1 uzerinden tekrar dene!
+                            continue
                         kalan_gorsel = sum(
                             1
                             for s in faz_sahneleri[idx:]
@@ -1423,6 +1482,10 @@ def _timeline_v2_akisi(
                         else None
                     )
                     if gecis_nedeni is not None:
+                        if _aistudio_model_yedegine_gec(gecis_nedeni):
+                            baglanti_etiketi = img_platform_adi
+                            ardisik_hata = 0
+                            continue
                         kalan_gorsel = sum(
                             1
                             for s in faz_sahneleri[idx:]
@@ -1728,7 +1791,7 @@ def main(argv: Optional[List[str]] = None):
         image_platform = "aistudio"
         if gorev in ("all", "images"):
             p_sec = Prompt.ask(
-                "[bold]YZ Resim platformu[/bold] ([cyan]1[/cyan]=AI Studio [1K/2K], [magenta]2[/magenta]=Gemini Web [2K/4K])",
+                "[bold]YZ Resim platformu[/bold] ([cyan]1[/cyan]=AI Studio [Nano Banana 3 -> 2.1 | 1K/2K], [magenta]2[/magenta]=Gemini Web [2K/4K])",
                 default="1",
             ).strip()
             image_platform = "gemini" if p_sec == "2" else "aistudio"

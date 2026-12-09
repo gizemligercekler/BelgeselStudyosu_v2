@@ -149,6 +149,7 @@ interface Step3ExportProps {
   editorSettings?: EditorSettings;
   onJumpToScene?: (sceneIndex: number, orderNumber?: number) => void;
   onSceneUpdated?: (sceneIndex: number, updatedScene: Record<string, unknown>) => void;
+  onOpenYoutubePackager?: () => void;
 }
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
@@ -190,6 +191,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   editorSettings = DEFAULT_EDITOR_SETTINGS,
   onJumpToScene,
   onSceneUpdated,
+  onOpenYoutubePackager,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
@@ -1250,14 +1252,25 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onBackToTimeline}
-          className="flex shrink-0 items-center gap-1.5 self-start rounded-md border border-white/[0.1] bg-[#131924] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:bg-[#1A2230] hover:text-[#F1F5F9] sm:self-auto"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Zaman Çizelgesine Dön</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {onOpenYoutubePackager && (
+            <button
+              type="button"
+              onClick={onOpenYoutubePackager}
+              className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/40 bg-[#D99B26]/15 px-3.5 py-2 text-xs font-semibold text-[#F6C866] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/25 hover:text-[#FEF0C7]"
+            >
+              <span>📦 Yayın Paketi</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onBackToTimeline}
+            className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#131924] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/[0.2] hover:bg-[#1A2230] hover:text-[#F1F5F9]"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Zaman Çizelgesine Dön</span>
+          </button>
+        </div>
       </div>
 
       {/* =====================================================================

@@ -2,7 +2,7 @@ export type ChapterPauseValue = 0 | 2 | 3 | 4 | 5;
 export type AtmosphereFxValue = 'off' | 'subtle' | 'vivid';
 export type IntroPlacementValue = 'start' | 'after_hook';
 export type NavigateStepValue = 1 | 2 | 3;
-export type OpenModalValue = 'script_architect' | 'quality_audit';
+export type OpenModalValue = 'script_architect' | 'quality_audit' | 'youtube_packager';
 
 export type DirectorAction =
   | { type: 'set_chapter_pause'; value: ChapterPauseValue }
@@ -57,7 +57,11 @@ const VALID_CHAPTER_PAUSE: ReadonlySet<number> = new Set([0, 2, 3, 4, 5]);
 const VALID_ATMOSPHERE_FX: ReadonlySet<string> = new Set(['off', 'subtle', 'vivid']);
 const VALID_INTRO_PLACEMENT: ReadonlySet<string> = new Set(['start', 'after_hook']);
 const VALID_NAVIGATE_STEP: ReadonlySet<number> = new Set([1, 2, 3]);
-const VALID_OPEN_MODAL: ReadonlySet<string> = new Set(['script_architect', 'quality_audit']);
+const VALID_OPEN_MODAL: ReadonlySet<string> = new Set([
+  'script_architect',
+  'quality_audit',
+  'youtube_packager',
+]);
 
 function normalizeTurkish(input: string): string {
   const lower = String(input || '').toLocaleLowerCase('tr-TR').trim();
@@ -231,6 +235,13 @@ function extractOpenModal(clause: string): OpenModalValue | null {
   ) {
     return 'quality_audit';
   }
+  if (
+    /\b(yayin\s+paket\w*|youtube\s+paket\w*|youtube\s+yayin\w*|youtube[_\s]?packager|thumbnail\w*|kapak\s+(?:tasarim\w*|metn\w*|prompt\w*|uret\w*|oner\w*|ac\w*)|ctr\s+(?:paket\w*|baslik\w*)|(?:youtube\s+)?baslik\s+(?:ve\s+kapak\w*|uret\w*|oner\w*)|zaman\s+damga\w*)\b/.test(
+      clause,
+    )
+  ) {
+    return 'youtube_packager';
+  }
   return null;
 }
 
@@ -294,7 +305,9 @@ export function describeDirectorActionTr(action: DirectorAction): string {
     case 'open_modal':
       return action.value === 'script_architect'
         ? 'Senaryo Mimarı penceresi açıldı'
-        : 'QA Adli Müfettişi penceresi açıldı';
+        : action.value === 'youtube_packager'
+          ? 'YouTube Yayın Paketi penceresi açıldı'
+          : 'QA Adli Müfettişi penceresi açıldı';
   }
 }
 
@@ -536,7 +549,7 @@ export function buildDirectorAssistantLlmPrompt(command: string): {
     '4. {"type":"set_ambience_audio","value":true|false}',
     '5. {"type":"set_micro_sfx","value":true|false}',
     '6. {"type":"navigate_step","value":1|2|3} (1=Başlat, 2=Stüdyo, 3=Dışa Aktar)',
-    '7. {"type":"open_modal","value":"script_architect"|"quality_audit"}',
+    '7. {"type":"open_modal","value":"script_architect"|"quality_audit"|"youtube_packager"}',
     'SADECE geçerli JSON döndür: {"actions":[...],"warningTr":"opsiyonel kısa Türkçe uyarı"}',
     'Uygun aksiyon yoksa {"actions":[],"warningTr":"kısa açıklama"} döndür.',
   ].join('\n');

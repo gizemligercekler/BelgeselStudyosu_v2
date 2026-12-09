@@ -865,7 +865,7 @@ export type DirectorAction =
   | { type: 'set_ambience_audio'; value: boolean }
   | { type: 'set_micro_sfx'; value: boolean }
   | { type: 'navigate_step'; value: WizardStep }
-  | { type: 'open_modal'; value: 'script_architect' | 'quality_audit' };
+  | { type: 'open_modal'; value: 'script_architect' | 'quality_audit' | 'youtube_packager' };
 
 export type PacingRadarAlertCode = 'hook_slow' | 'long_static_scene' | 'monotone_streak';
 
@@ -983,4 +983,45 @@ export interface QaRevertSceneResponse {
   updatedScene: Record<string, unknown>;
 }
 
+// ---------------------------------------------------------------------------
+// v4.3-E: YouTube Publish & CTR Packager Types
+// ---------------------------------------------------------------------------
+export interface YoutubeChapterEntry {
+  index: number;
+  timestamp: string;
+  globalStartSec: number;
+  origStartSec: number;
+  shiftedBySec: number;
+  title: string;
+  isColdOpen: boolean;
+}
 
+export interface YoutubeChaptersResponse {
+  ok: boolean;
+  chapters: YoutubeChapterEntry[];
+  formattedText: string;
+  effectiveIntroPlacement: BrandIntroPlacement;
+  effectiveIntroDurationSec: number;
+  hookEndOrigSec: number;
+  chapterPauseSec: number;
+  totalOriginalDurationSec: number;
+  totalFinalDurationSec: number;
+  hasHoursFormat: boolean;
+}
+
+export interface YoutubePackagerPromptResponse {
+  ok: boolean;
+  prompt: string;
+  estimatedPromptTokens: number;
+  projectTitle: string;
+  coldOpenSummary: string;
+  chaptersResult: Omit<YoutubeChaptersResponse, 'ok'>;
+}
+
+export interface YoutubePackagerGenerateResponse {
+  ok: boolean;
+  packageText: string;
+  modelUsed: string;
+  projectTitle: string;
+  chaptersResult: Omit<YoutubeChaptersResponse, 'ok'>;
+}

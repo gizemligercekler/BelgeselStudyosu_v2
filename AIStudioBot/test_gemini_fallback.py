@@ -596,6 +596,81 @@ class TestChromeTabHygieneAndRestoreFlags(unittest.TestCase):
         for flag in required_flags:
             self.assertIn(flag, server_ts, f"{flag} missing in belgeselci/server.ts")
 
+    def test_nano_banana_3_priority_and_three_tier_fallback_chain(self):
+        # 1) Primary priority is Nano Banana 3 (gemini-nano-banana-3) -> safe fallback Nano Banana 2.1
+        self.assertEqual(config.AI_STUDIO_PRIMARY_MODEL, "Nano Banana 3")
+        self.assertEqual(config.AI_STUDIO_PRIMARY_MODEL_ID, "gemini-nano-banana-3")
+        self.assertEqual(config.AI_STUDIO_FALLBACK_MODEL, "Nano Banana 2.1")
+        self.assertEqual(AIStudioDriver.MODEL_ONCELIK_ZINCIRI[0]["label"], "Nano Banana 3")
+        self.assertEqual(AIStudioDriver.MODEL_ONCELIK_ZINCIRI[1]["label"], "Nano Banana 2.1")
+
+        # 2) Full 3-tier fallback in isolated temp project:
+        #    Scene #85 succeeds on NB3, Scene #87 hits quota on NB3 -> switches to NB2.1 & succeeds,
+        #    Scene #89 hits quota on NB2.1 -> switches to gemini.google.com/app & succeeds!
+        class ThreeTierAiDriver(FakeImageDriver):
+            def __init__(self, script: list):
+                super().__init__("aistudio", script)
+                self.aktif_model = "Nano Banana 3"
+                self.aktif_model_id = "gemini-nano-banana-3"
+                self.switched_models = []
+
+            def yedek_modele_gec(self, neden: str = "kota_limiti") -> bool:
+                if self.aktif_model == "Nano Banana 3":
+                    self.aktif_model = "Nano Banana 2.1"
+                    self.aktif_model_id = "gemini-nano-banana-2.1"
+                    self.switched_models.append(self.aktif_model)
+                    return True
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp)
+            helper = TestIsolatedTimelineFallbackWorkflow()
+            timeline_path = helper._build_temp_project(
+                project_dir,
+                existing_count=1,
+                missing_orders=[85, 87, 89],
+            )
+            ai_driver = ThreeTierAiDriver(
+                script=[
+                    ("BASARILI", "nb3 ok 85"),
+                    ("KOTA_DOLDU", "Nano Banana 3 quota reached"),
+                    ("BASARILI", "nb2.1 ok 87"),
+                    ("KOTA_DOLDU", "Nano Banana 2.1 quota reached"),
+                ]
+            )
+            gemini_driver = FakeImageDriver("gemini", script=[])
+
+            def fake_factory(platform: str):
+                if platform == "gemini":
+                    return gemini_driver, "Gemini Web (Neon Medium)", "2K", "4K"
+                return ai_driver, "AI Studio (Nano Banana 3)", "1K", "2K"
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(bot, "_resim_surucusu_olustur", side_effect=fake_factory),
+                mock.patch.object(bot, "turkceye_cevir", return_value="(mock tr)"),
+                mock.patch.object(bot, "bip_cal"),
+                mock.patch.object(bot.time, "sleep"),
+                redirect_stdout(buf),
+            ):
+                summary = bot._timeline_v2_akisi(
+                    timeline_yolu=timeline_path,
+                    gorev="images",
+                    image_platform="aistudio",
+                    mode="auto",
+                    etkilesimli=False,
+                )
+
+            out = buf.getvalue()
+            self.assertEqual(ai_driver.switched_models, ["Nano Banana 2.1"])
+            self.assertEqual(len(ai_driver.saved_paths), 2)
+            self.assertEqual(len(gemini_driver.saved_paths), 1)
+            self.assertEqual(summary["ready"], 4)
+            self.assertEqual(summary["missing"], 0)
+            self.assertTrue(summary["fallback_used"])
+            self.assertIn("Nano Banana 3 limiti tespit edildi → Nano Banana 2.1 yedeğine geçiliyor", out)
+            self.assertIn("Nano Banana 2.1 limiti tespit edildi → gemini.google.com yedeğine geçiliyor", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

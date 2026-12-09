@@ -131,6 +131,19 @@ import {
   interpretDirectorCommand,
   type DirectorAssistantLlmInvoker,
 } from './server/directorAssistant.ts';
+import {
+  buildYoutubePackagerPrompt,
+  computeYoutubeChapters,
+  generateYoutubePackageWithAi,
+  YOUTUBE_PACKAGER_ALLOW_FLASH_FALLBACK,
+  YOUTUBE_PACKAGER_COLAB_TIMEOUT_MS,
+  YOUTUBE_PACKAGER_HYDROGEN_TIMEOUT_MS,
+  YOUTUBE_PACKAGER_NEON_HIGH_SUGGESTION,
+  YOUTUBE_PACKAGER_NOTES_MAX_CHARS,
+  type ComputeYoutubeChaptersOptions,
+  type YoutubePackagerLlmInvoker,
+  type YoutubePackagerSceneInput,
+} from './server/youtubePackager.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -24798,7 +24811,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           job.activeSceneLine = cleaned.trim().slice(0, 140);
           job.currentStage = job.activeSceneLine;
         }
-        if (/Nano Banana 2\.1 limiti tespit edildi|\[Gemini Web\]/i.test(cleaned)) {
+        if (/Nano Banana (?:3|2\.1)?\s*limiti tespit edildi|Nano Banana 3 → Nano Banana 2\.1|\[Gemini Web\]/i.test(cleaned)) {
           job.fallbackUsed = true;
           job.activeSceneLine = cleaned.trim().slice(0, 140);
           job.currentStage = job.activeSceneLine;
@@ -25653,6 +25666,229 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const status = code === 'FLASH_APPROVAL_REQUIRED' ? 503 : 500;
       const rawMsg = err instanceof Error ? err.message : 'Senaryo üretimi başarısız oldu.';
       const msg = rawMsg.includes('Neon High') ? rawMsg : `${rawMsg} ${NEON_HIGH_SUGGESTION}`;
+      res.status(status).json({
+        error: msg,
+        ...(code ? { code } : {}),
+      });
+    }
+  });
+
+  // =========================================================================
+  // v4.3-E — YouTube Yayın & CTR Paketleme Mimarı (/api/publish/*)
+  // =========================================================================
+  const parseYoutubePackagerBody = (rawBody: unknown) => {
+    const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as {
+      projectTitle?: unknown;
+      scenes?: unknown;
+      introEnabled?: unknown;
+      introPlacement?: unknown;
+      introDurationSec?: unknown;
+      chapterPauseSec?: unknown;
+      chapterTitles?: unknown;
+      coldOpenLabel?: unknown;
+      coldOpenSummary?: unknown;
+      focusNote?: unknown;
+    };
+
+    const scenes: YoutubePackagerSceneInput[] = Array.isArray(body.scenes)
+      ? body.scenes
+          .slice(0, 2000)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            id: typeof item.id === 'string' || typeof item.id === 'number' ? item.id : undefined,
+            startSec: typeof item.startSec === 'number' ? item.startSec : undefined,
+            endSec: typeof item.endSec === 'number' ? item.endSec : undefined,
+            durationSec: typeof item.durationSec === 'number' ? item.durationSec : undefined,
+            text: typeof item.text === 'string' ? item.text.slice(0, 1500) : undefined,
+            title: typeof item.title === 'string' ? item.title.slice(0, 200) : undefined,
+            isChapterStart: Boolean(item.isChapterStart ?? item.is_chapter_start),
+            chapterTitle:
+              typeof item.chapterTitle === 'string'
+                ? item.chapterTitle.slice(0, 200)
+                : typeof item.chapter_title === 'string'
+                  ? item.chapter_title.slice(0, 200)
+                  : undefined,
+          }))
+      : [];
+
+    const chapterTitles = Array.isArray(body.chapterTitles)
+      ? body.chapterTitles
+          .slice(0, 200)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            id: typeof item.id === 'string' ? item.id : undefined,
+            title: typeof item.title === 'string' ? item.title.slice(0, 200) : '',
+            startSec: Number(item.startSec),
+            endSec: typeof item.endSec === 'number' ? item.endSec : undefined,
+            sceneIndex: typeof item.sceneIndex === 'number' ? item.sceneIndex : undefined,
+          }))
+          .filter((item) => Number.isFinite(item.startSec))
+      : undefined;
+
+    const chapterOptions: ComputeYoutubeChaptersOptions = {
+      introEnabled: body.introEnabled !== false,
+      introPlacement: typeof body.introPlacement === 'string' ? body.introPlacement : 'start',
+      introDurationSec:
+        typeof body.introDurationSec === 'number'
+          ? body.introDurationSec
+          : Number(body.introDurationSec || 0),
+      chapterPauseSec:
+        typeof body.chapterPauseSec === 'number'
+          ? body.chapterPauseSec
+          : Number(body.chapterPauseSec || 0),
+      chapterTitles,
+      coldOpenLabel: typeof body.coldOpenLabel === 'string' ? body.coldOpenLabel.slice(0, 120) : undefined,
+    };
+
+    return {
+      projectTitle: typeof body.projectTitle === 'string' ? body.projectTitle.trim().slice(0, 260) : '',
+      scenes,
+      chapterOptions,
+      coldOpenSummary: typeof body.coldOpenSummary === 'string' ? body.coldOpenSummary.slice(0, 800) : '',
+      focusNote:
+        typeof body.focusNote === 'string'
+          ? body.focusNote.slice(0, YOUTUBE_PACKAGER_NOTES_MAX_CHARS)
+          : '',
+    };
+  };
+
+  app.post('/api/publish/chapters', (req: Request, res: Response) => {
+    try {
+      const parsed = parseYoutubePackagerBody(req.body);
+      const result = computeYoutubeChapters(parsed.scenes, parsed.chapterOptions);
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bölüm zaman damgaları hesaplanamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/publish/prompt', (req: Request, res: Response) => {
+    try {
+      const parsed = parseYoutubePackagerBody(req.body);
+      if (!parsed.projectTitle) {
+        res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
+        return;
+      }
+      const compiled = buildYoutubePackagerPrompt({
+        projectTitle: parsed.projectTitle,
+        scenes: parsed.scenes,
+        chapterOptions: parsed.chapterOptions,
+        coldOpenSummary: parsed.coldOpenSummary,
+        focusNote: parsed.focusNote,
+      });
+      res.json({
+        ok: true,
+        ...compiled,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Yayın paketi promptu oluşturulamadı.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/publish/generate', async (req: Request, res: Response) => {
+    try {
+      const parsed = parseYoutubePackagerBody(req.body);
+      if (!parsed.projectTitle) {
+        res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
+        return;
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const reqCfg = resolveLlmConfigFromRequest(req);
+      let customBaseUrl = reqCfg.customBaseUrl;
+      let customModel = reqCfg.customModel;
+      if (!customBaseUrl || !customModel) {
+        try {
+          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+          if (!customBaseUrl && defaults.customLlmBaseUrl) {
+            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+          }
+          if (!customModel && defaults.customLlmModel) {
+            customModel = String(defaults.customLlmModel).trim();
+          }
+        } catch {
+          // ignore defaults read failure
+        }
+      }
+
+      // Strict v4.3-E guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      const strictLlmConfig: ResolvedLlmRequestConfig = {
+        provider: 'gemini_with_custom_fallback',
+        customBaseUrl,
+        customModel: customModel || 'qwen4:latest',
+        customApiKey: reqCfg.customApiKey,
+        allowFlashFallback: YOUTUBE_PACKAGER_ALLOW_FLASH_FALLBACK,
+      };
+
+      if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+        res.status(400).json({
+          error: `Aktif Gemini Hydrogen anahtarı veya Colab sunucusu yapılandırılmamış. ${YOUTUBE_PACKAGER_NEON_HIGH_SUGGESTION}`,
+        });
+        return;
+      }
+
+      const llmInvoker: YoutubePackagerLlmInvoker = async ({
+        systemInstruction,
+        prompt,
+        label,
+        maxTokens,
+        hydrogenTimeoutMs,
+        colabTimeoutMs,
+        signal,
+      }) => {
+        const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: 'gemini-4-hydrogen',
+          contents: prompt as never,
+          label,
+          llmConfig: strictLlmConfig,
+          allowFlashFallback: YOUTUBE_PACKAGER_ALLOW_FLASH_FALLBACK,
+          geminiTimeoutMs: hydrogenTimeoutMs ?? YOUTUBE_PACKAGER_HYDROGEN_TIMEOUT_MS,
+          customTimeoutMs: colabTimeoutMs ?? YOUTUBE_PACKAGER_COLAB_TIMEOUT_MS,
+          customMaxTokens: maxTokens,
+          retryWaitRangeMs: [1500, 2500],
+          signal,
+          config: {
+            systemInstruction,
+            maxOutputTokens: maxTokens,
+          },
+        });
+        return { text: response.text ?? '', modelUsed };
+      };
+
+      const result = await generateYoutubePackageWithAi({
+        input: {
+          projectTitle: parsed.projectTitle,
+          scenes: parsed.scenes,
+          chapterOptions: parsed.chapterOptions,
+          coldOpenSummary: parsed.coldOpenSummary,
+          focusNote: parsed.focusNote,
+        },
+        llmInvoker,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.apiOk(
+        'POST /api/publish/generate',
+        `YouTube yayın paketi üretildi (${result.chaptersResult.chapters.length} bölüm · ${result.modelUsed})`
+      );
+
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      const status = code === 'FLASH_APPROVAL_REQUIRED' ? 503 : 500;
+      const rawMsg = err instanceof Error ? err.message : 'YouTube yayın paketi üretilemedi.';
+      const msg = rawMsg.includes('Neon High')
+        ? rawMsg
+        : `${rawMsg} ${YOUTUBE_PACKAGER_NEON_HIGH_SUGGESTION}`;
       res.status(status).json({
         error: msg,
         ...(code ? { code } : {}),
