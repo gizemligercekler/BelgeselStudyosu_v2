@@ -4171,4 +4171,135 @@ export async function generateScriptWithStudioApi(
   return result.data;
 }
 
+// =========================================================================
+// v4.3-B — Yönetmen Komut Asistanı & QA Tek Tık Düzelt API İstemcisi
+// =========================================================================
+
+export async function interpretDirectorCommandApi(
+  command: string,
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<import('../types/editor').DirectorInterpretResponse> {
+  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const result = await runSingleFetch<import('../types/editor').DirectorInterpretResponse>(
+    '/api/assistant/interpret',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ command }),
+    },
+    'Yönetmen Komut Asistanı',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function fixQaSceneHtmlApi(
+  payload: {
+    projectSlug: string;
+    sceneIndex: number;
+    issue?: Pick<
+      import('../types/editor').QualityAuditIssue,
+      'id' | 'category' | 'severity' | 'visualObservation' | 'evidence' | 'fixHint'
+    >;
+  },
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<import('../types/editor').QaFixHtmlResponse> {
+  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const result = await runSingleFetch<import('../types/editor').QaFixHtmlResponse>(
+    '/api/qa/fix-html',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    'QA HTML Otomatik Düzeltme',
+    signal
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+    });
+  }
+  return result.data;
+}
+
+export async function revertQaSceneFixApi(payload: {
+  projectSlug: string;
+  sceneIndex: number;
+  revertType: 'html' | 'media';
+  previousHtml?: string;
+  previousCustomHtmlPath?: string | null;
+  previousInlineHtml?: string | null;
+  previousRenderedPath?: string | null;
+  previousMedia?: import('../types/editor').QaSceneMediaSnapshot;
+}): Promise<import('../types/editor').QaRevertSceneResponse> {
+  const result = await runSingleFetch<import('../types/editor').QaRevertSceneResponse>(
+    '/api/qa/revert-scene',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'QA Sahne Geri Alma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function suggestQaCleanMediaApi(payload: {
+  projectSlug: string;
+  sceneIndex: number;
+  issue?: Pick<
+    import('../types/editor').QualityAuditIssue,
+    'id' | 'category' | 'severity' | 'visualObservation' | 'evidence' | 'fixHint'
+  >;
+}): Promise<import('../types/editor').QaSuggestMediaResponse> {
+  const result = await runSingleFetch<import('../types/editor').QaSuggestMediaResponse>(
+    '/api/qa/suggest-media',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'QA Temiz Medya Adayı Önerme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function applyQaCleanMediaApi(payload: {
+  projectSlug: string;
+  sceneIndex: number;
+  candidateId: string;
+}): Promise<import('../types/editor').QaApplyMediaResponse> {
+  const result = await runSingleFetch<import('../types/editor').QaApplyMediaResponse>(
+    '/api/qa/apply-media',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'QA Temiz Medya Atama'
+  );
+  if (!result.ok) {
+    if (result.status === 409 || result.code === 'DUPLICATE_MEDIA_IN_PROJECT') {
+      throw new StockDuplicateMediaError(result.errorMessage, result.usedInSceneNumber);
+    }
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+
 

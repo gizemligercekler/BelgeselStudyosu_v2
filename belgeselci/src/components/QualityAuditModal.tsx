@@ -8,18 +8,23 @@ import {
   ChevronUp,
   Copy,
   Eye,
+  Image as ImageIcon,
   Loader2,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Square,
+  Wrench,
   X,
   Zap,
 } from 'lucide-react';
 import {
   EditorSettings,
   EraAnchorSheet,
+  QaCleanMediaCandidate,
+  QaSceneMediaSnapshot,
   QualityAuditCategory,
   QualityAuditIssue,
   QualityAuditProgress,
@@ -28,9 +33,13 @@ import {
   TimelineScene,
 } from '../types/editor';
 import {
+  applyQaCleanMediaApi,
   cancelQualityAudit,
   fetchQualityAuditState,
+  fixQaSceneHtmlApi,
+  revertQaSceneFixApi,
   startQualityAudit,
+  suggestQaCleanMediaApi,
   toggleQualityAuditIssueDismissed,
 } from '../services/editorApi';
 import {
@@ -47,6 +56,35 @@ interface QualityAuditModalProps {
   onClose: () => void;
   onJumpToScene: (sceneIndex: number, orderNumber?: number) => void;
   onReportChange?: (report: QualityAuditReport | null) => void;
+  onSceneUpdated?: (sceneIndex: number, updatedScene: Record<string, unknown>) => void;
+}
+
+interface IssueFixRecord {
+  revertType: 'html' | 'media';
+  summaryTr: string;
+  needsRerender?: boolean;
+  previousHtml?: string;
+  previousCustomHtmlPath?: string | null;
+  previousInlineHtml?: string | null;
+  previousRenderedPath?: string | null;
+  previousMedia?: QaSceneMediaSnapshot;
+}
+
+interface IssueMediaSuggestState {
+  loading: boolean;
+  candidates: QaCleanMediaCandidate[];
+  excludedUsedCount: number;
+  searchSuggestionTr: string;
+  emptyReasonTr?: string;
+  error?: string;
+}
+
+function isCustomHtmlScene(scene?: TimelineScene): boolean {
+  if (!scene) return false;
+  if (scene.motionSpec?.template === 'custom_html') return true;
+  if (scene.motionSpec?.customHtmlPath || scene.motionSpec?.inlineHtml) return true;
+  if (scene.mediaType === 'motion_graphic' && Boolean(scene.motionSpec?.customHtmlPath)) return true;
+  return false;
 }
 
 const CATEGORY_META: Record<
@@ -95,6 +133,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   onClose,
   onJumpToScene,
   onReportChange,
+  onSceneUpdated,
 }) => {
   const [report, setReport] = useState<QualityAuditReport | null>(null);
   const [eraAnchor, setEraAnchor] = useState<EraAnchorSheet | null>(null);
@@ -109,6 +148,14 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   const [showDismissed, setShowDismissed] = useState(false);
   const [togglingIssueIds, setTogglingIssueIds] = useState<Record<string, boolean>>({});
   const [copiedReport, setCopiedReport] = useState(false);
+  const [fixingIssueIds, setFixingIssueIds] = useState<Record<string, boolean>>({});
+  const [revertingIssueIds, setRevertingIssueIds] = useState<Record<string, boolean>>({});
+  const [applyingMediaKey, setApplyingMediaKey] = useState<string | null>(null);
+  const [issueFixRecords, setIssueFixRecords] = useState<Record<string, IssueFixRecord>>({});
+  const [issueMediaSuggestions, setIssueMediaSuggestions] = useState<
+    Record<string, IssueMediaSuggestState>
+  >({});
+  const [issueInlineErrors, setIssueInlineErrors] = useState<Record<string, string>>({});
 
   const pollTimerRef = useRef<number | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
@@ -262,6 +309,196 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
         const copy = { ...prev };
         delete copy[issue.id];
         return copy;
+      });
+    }
+  };
+
+  const handleFixCustomHtml = async (issue: QualityAuditIssue) => {
+    const slug = projectSlug.trim();
+    if (!slug) return;
+    setIssueInlineErrors((prev) => {
+      const next = { ...prev };
+      delete next[issue.id];
+      return next;
+    });
+    setFixingIssueIds((prev) => ({ ...prev, [issue.id]: true }));
+    try {
+      const res = await fixQaSceneHtmlApi(
+        {
+          projectSlug: slug,
+          sceneIndex: issue.sceneIndex,
+          issue: {
+            id: issue.id,
+            category: issue.category,
+            severity: issue.severity,
+            visualObservation: issue.visualObservation,
+            evidence: issue.evidence,
+            fixHint: issue.fixHint,
+          },
+        },
+        editorSettings
+      );
+      setIssueFixRecords((prev) => ({
+        ...prev,
+        [issue.id]: {
+          revertType: 'html',
+          summaryTr: `HTML yamalandı${res.modelUsed ? ` (${res.modelUsed})` : ''}${res.needsRerender ? ' · Animasyon yeniden render edilecek' : ''}.`,
+          needsRerender: res.needsRerender,
+          previousHtml: res.previousHtml,
+          previousCustomHtmlPath: res.previousCustomHtmlPath,
+          previousInlineHtml: res.previousInlineHtml,
+          previousRenderedPath: res.previousRenderedPath,
+        },
+      }));
+      onSceneUpdated?.(issue.sceneIndex, res.updatedScene);
+    } catch (err) {
+      setIssueInlineErrors((prev) => ({
+        ...prev,
+        [issue.id]: err instanceof Error ? err.message : 'HTML düzeltilemedi.',
+      }));
+    } finally {
+      setFixingIssueIds((prev) => {
+        const copy = { ...prev };
+        delete copy[issue.id];
+        return copy;
+      });
+    }
+  };
+
+  const handleSuggestCleanMedia = async (issue: QualityAuditIssue) => {
+    const slug = projectSlug.trim();
+    if (!slug) return;
+    setIssueInlineErrors((prev) => {
+      const next = { ...prev };
+      delete next[issue.id];
+      return next;
+    });
+    setIssueMediaSuggestions((prev) => ({
+      ...prev,
+      [issue.id]: {
+        loading: true,
+        candidates: prev[issue.id]?.candidates || [],
+        excludedUsedCount: prev[issue.id]?.excludedUsedCount || 0,
+        searchSuggestionTr: prev[issue.id]?.searchSuggestionTr || '',
+      },
+    }));
+    try {
+      const res = await suggestQaCleanMediaApi({
+        projectSlug: slug,
+        sceneIndex: issue.sceneIndex,
+        issue: {
+          id: issue.id,
+          category: issue.category,
+          severity: issue.severity,
+          visualObservation: issue.visualObservation,
+          evidence: issue.evidence,
+          fixHint: issue.fixHint,
+        },
+      });
+      setIssueMediaSuggestions((prev) => ({
+        ...prev,
+        [issue.id]: {
+          loading: false,
+          candidates: res.candidates,
+          excludedUsedCount: res.excludedUsedCount,
+          searchSuggestionTr: res.searchSuggestionTr,
+          emptyReasonTr: res.emptyReasonTr,
+        },
+      }));
+    } catch (err) {
+      setIssueMediaSuggestions((prev) => ({
+        ...prev,
+        [issue.id]: {
+          loading: false,
+          candidates: [],
+          excludedUsedCount: 0,
+          searchSuggestionTr: '',
+          error: err instanceof Error ? err.message : 'Temiz adaylar yüklenemedi.',
+        },
+      }));
+    }
+  };
+
+  const handleApplyCleanMedia = async (
+    issue: QualityAuditIssue,
+    candidate: QaCleanMediaCandidate
+  ) => {
+    const slug = projectSlug.trim();
+    if (!slug) return;
+    const key = `${issue.id}:${candidate.id}`;
+    setApplyingMediaKey(key);
+    setIssueInlineErrors((prev) => {
+      const next = { ...prev };
+      delete next[issue.id];
+      return next;
+    });
+    try {
+      const res = await applyQaCleanMediaApi({
+        projectSlug: slug,
+        sceneIndex: issue.sceneIndex,
+        candidateId: candidate.id,
+      });
+      setIssueFixRecords((prev) => ({
+        ...prev,
+        [issue.id]: {
+          revertType: 'media',
+          summaryTr: `Temiz görsel atandı: ${res.appliedMedia.titleTr}`,
+          previousMedia: res.previousMedia,
+        },
+      }));
+      setIssueMediaSuggestions((prev) => {
+        const next = { ...prev };
+        delete next[issue.id];
+        return next;
+      });
+      onSceneUpdated?.(issue.sceneIndex, res.updatedScene);
+    } catch (err) {
+      setIssueInlineErrors((prev) => ({
+        ...prev,
+        [issue.id]: err instanceof Error ? err.message : 'Görsel sahneye atanamadı.',
+      }));
+    } finally {
+      setApplyingMediaKey(null);
+    }
+  };
+
+  const handleRevertIssueFix = async (issue: QualityAuditIssue) => {
+    const slug = projectSlug.trim();
+    const record = issueFixRecords[issue.id];
+    if (!slug || !record) return;
+    setRevertingIssueIds((prev) => ({ ...prev, [issue.id]: true }));
+    setIssueInlineErrors((prev) => {
+      const next = { ...prev };
+      delete next[issue.id];
+      return next;
+    });
+    try {
+      const res = await revertQaSceneFixApi({
+        projectSlug: slug,
+        sceneIndex: issue.sceneIndex,
+        revertType: record.revertType,
+        previousHtml: record.previousHtml,
+        previousCustomHtmlPath: record.previousCustomHtmlPath,
+        previousInlineHtml: record.previousInlineHtml,
+        previousRenderedPath: record.previousRenderedPath,
+        previousMedia: record.previousMedia,
+      });
+      setIssueFixRecords((prev) => {
+        const next = { ...prev };
+        delete next[issue.id];
+        return next;
+      });
+      onSceneUpdated?.(issue.sceneIndex, res.updatedScene);
+    } catch (err) {
+      setIssueInlineErrors((prev) => ({
+        ...prev,
+        [issue.id]: err instanceof Error ? err.message : 'Geri alma başarısız oldu.',
+      }));
+    } finally {
+      setRevertingIssueIds((prev) => {
+        const next = { ...prev };
+        delete next[issue.id];
+        return next;
       });
     }
   };
@@ -697,6 +934,12 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                       issue.sceneTitle || scene?.cleanTitle || `Sahne #${orderNum}`;
                     const isCritical = issue.severity === 'critical';
                     const isBusy = Boolean(togglingIssueIds[issue.id]);
+                    const isHtmlScene = isCustomHtmlScene(scene);
+                    const isFixingHtml = Boolean(fixingIssueIds[issue.id]);
+                    const isReverting = Boolean(revertingIssueIds[issue.id]);
+                    const fixRecord = issueFixRecords[issue.id];
+                    const mediaSuggest = issueMediaSuggestions[issue.id];
+                    const inlineError = issueInlineErrors[issue.id];
 
                     return (
                       <article
@@ -736,7 +979,47 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                             </span>
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
+                          <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+                            {isHtmlScene ? (
+                              <button
+                                type="button"
+                                disabled={isFixingHtml || isReverting || !projectSlug.trim()}
+                                onClick={() => void handleFixCustomHtml(issue)}
+                                className="inline-flex items-center gap-1 rounded-md border border-sky-400/45 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {isFixingHtml ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Wrench className="h-3 w-3" />
+                                )}
+                                <span>
+                                  {isFixingHtml ? 'Düzeltiliyor...' : '🔧 YZ ile HTML Düzelt'}
+                                </span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={
+                                  Boolean(mediaSuggest?.loading) ||
+                                  isReverting ||
+                                  !projectSlug.trim()
+                                }
+                                onClick={() => void handleSuggestCleanMedia(issue)}
+                                className="inline-flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {mediaSuggest?.loading ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <ImageIcon className="h-3 w-3" />
+                                )}
+                                <span>
+                                  {mediaSuggest?.loading
+                                    ? 'Adaylar Aranıyor...'
+                                    : '🖼️ Temiz Aday Öner'}
+                                </span>
+                              </button>
+                            )}
+
                             <button
                               type="button"
                               onClick={() => {
@@ -779,6 +1062,138 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                             <span>{issue.fixHint}</span>
                           </div>
                         </div>
+
+                        {/* Inline Error */}
+                        {inlineError && (
+                          <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-[11px] text-rose-200">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                            <span>{inlineError}</span>
+                          </div>
+                        )}
+
+                        {/* One-Click Fix Success + Undo Bar */}
+                        {fixRecord && (
+                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-100">
+                            <div className="flex items-center gap-1.5">
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              <span>{fixRecord.summaryTr}</span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isReverting}
+                              onClick={() => void handleRevertIssueFix(issue)}
+                              className="inline-flex items-center gap-1 rounded-md border border-white/[0.15] bg-[#0B0F17] px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:border-[#D99B26]/60 disabled:opacity-50"
+                            >
+                              {isReverting ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <RotateCcw className="h-3 w-3" />
+                              )}
+                              <span>{isReverting ? 'Geri Alınıyor...' : '↩️ Geri Al'}</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Inline Clean Media Candidates Grid (max 4, 100% Zero-Duplicate) */}
+                        {mediaSuggest && !mediaSuggest.loading && (
+                          <div className="mt-3 rounded-lg border border-white/[0.08] bg-[#0B0F17]/90 p-3">
+                            {mediaSuggest.error ? (
+                              <p className="text-[11px] text-rose-300">{mediaSuggest.error}</p>
+                            ) : mediaSuggest.candidates.length === 0 ? (
+                              <div className="space-y-1 text-[11px]">
+                                <p className="text-amber-200">
+                                  {mediaSuggest.emptyReasonTr ||
+                                    'Kütüphanede uygun kullanılmamış aday bulunamadı.'}
+                                </p>
+                                {mediaSuggest.searchSuggestionTr && (
+                                  <p className="text-[#94A3B8]">
+                                    Dönem uyumlu temiz arama önerisi:{' '}
+                                    <span className="font-mono text-[#E2E8F0]">
+                                      {mediaSuggest.searchSuggestionTr}
+                                    </span>
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#94A3B8]">
+                                  <span>
+                                    Projede kullanılmamış {mediaSuggest.candidates.length} temiz aday
+                                    (0 kota · Sıfır Duble Kalkanı)
+                                  </span>
+                                  {mediaSuggest.excludedUsedCount > 0 && (
+                                    <span className="text-[10px] text-[#64748B]">
+                                      {mediaSuggest.excludedUsedCount} kullanılan dosya elendi
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                                  {mediaSuggest.candidates.map((cand) => {
+                                    const applyKey = `${issue.id}:${cand.id}`;
+                                    const isApplyingThis = applyingMediaKey === applyKey;
+                                    return (
+                                      <div
+                                        key={cand.id}
+                                        className="flex flex-col overflow-hidden rounded-lg border border-white/[0.08] bg-[#131924]"
+                                      >
+                                        <div className="relative aspect-video w-full overflow-hidden bg-black">
+                                          {cand.mediaKind === 'video' ? (
+                                            <video
+                                              src={cand.previewUrl}
+                                              muted
+                                              playsInline
+                                              preload="metadata"
+                                              className="h-full w-full object-cover"
+                                            />
+                                          ) : (
+                                            <img
+                                              src={cand.previewUrl}
+                                              alt={cand.titleTr}
+                                              loading="lazy"
+                                              className="h-full w-full object-cover"
+                                            />
+                                          )}
+                                        </div>
+                                        <div className="flex flex-1 flex-col justify-between p-2">
+                                          <div>
+                                            <p
+                                              className="truncate text-[11px] font-semibold text-[#F1F5F9]"
+                                              title={cand.filename}
+                                            >
+                                              {cand.titleTr}
+                                            </p>
+                                            <p className="mt-0.5 line-clamp-2 text-[10px] text-[#94A3B8]">
+                                              {cand.reasonTr}
+                                            </p>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(applyingMediaKey)}
+                                            onClick={() =>
+                                              void handleApplyCleanMedia(issue, cand)
+                                            }
+                                            className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-100 ring-1 ring-emerald-400/35 transition-colors hover:bg-emerald-500/30 disabled:opacity-50"
+                                          >
+                                            {isApplyingThis ? (
+                                              <Loader2 className="h-3 w-3 animate-spin" />
+                                            ) : (
+                                              <Check className="h-3 w-3" />
+                                            )}
+                                            <span>
+                                              {isApplyingThis
+                                                ? 'Atanıyor...'
+                                                : '✓ Bu Görseli Ata'}
+                                            </span>
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </article>
                     );
                   })}

@@ -19,6 +19,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { loadHarness } from './harnessLoader.ts';
 import {
   readJsonWithRetry,
+  renameWithRetry,
   withProjectTimelineLock,
   writeJsonFileAtomic,
 } from './timelineIo.ts';
@@ -2251,3 +2252,865 @@ export function startQualityAuditBackgroundJob(
     progress: { ...job.progress },
   };
 }
+
+// ---------------------------------------------------------------------------
+// 7. v4.3-B — One-Click QA Fix (HTML Patch, Atomic Revert, Clean Media Suggest)
+// ---------------------------------------------------------------------------
+
+export const QA_HTML_FIX_ALLOW_FLASH_FALLBACK = false as const;
+export const QA_HTML_FIX_TIMEOUT_MS = 60_000;
+export const QA_HTML_FIX_MAX_TOKENS = 4096;
+export const QA_CLEAN_MEDIA_MAX_CANDIDATES = 4;
+
+export interface QaIssueBrief {
+  id?: string;
+  category?: QualityAuditCategory | string;
+  severity?: QualityAuditSeverity | string;
+  visualObservation?: string;
+  evidence?: string;
+  fixHint?: string;
+}
+
+export interface QaSceneMediaSnapshot {
+  filename?: string;
+  mediaType?: string;
+  source?: string;
+  stockSource?: string;
+  stockId?: string;
+  sourceFile?: string;
+  previewUrl?: string;
+  videoClips?: Array<{ path?: string; durationSec?: number }>;
+}
+
+export interface FixSceneCustomHtmlParams {
+  projectDir: string;
+  projectSlug: string;
+  sceneIndex: number;
+  issue?: QaIssueBrief;
+  llmInvoker: QualityAuditLlmInvoker;
+  signal?: AbortSignal;
+}
+
+export interface FixSceneCustomHtmlResult {
+  sceneIndex: number;
+  orderNumber: number;
+  customHtmlPath: string | null;
+  previousHtml: string;
+  previousCustomHtmlPath: string | null;
+  previousInlineHtml: string | null;
+  previousRenderedPath: string | null;
+  patchedHtml: string;
+  modelUsed?: string;
+  needsRerender: boolean;
+  invalidatedCachePath: string | null;
+  updatedScene: Record<string, unknown>;
+}
+
+export interface RevertQualityAuditSceneFixParams {
+  projectDir: string;
+  projectSlug: string;
+  sceneIndex: number;
+  revertType: 'html' | 'media';
+  previousHtml?: string;
+  previousCustomHtmlPath?: string | null;
+  previousInlineHtml?: string | null;
+  previousRenderedPath?: string | null;
+  previousMedia?: QaSceneMediaSnapshot;
+}
+
+export interface RevertQualityAuditSceneFixResult {
+  ok: true;
+  sceneIndex: number;
+  orderNumber: number;
+  revertType: 'html' | 'media';
+  updatedScene: Record<string, unknown>;
+}
+
+export interface QaLibraryItemLike {
+  id: string;
+  filePath: string;
+  filename: string;
+  mediaKind: 'image' | 'video';
+  width?: number;
+  height?: number;
+  orientation?: 'landscape' | 'portrait' | 'square';
+  durationSec?: number;
+  cleanName?: string;
+  titleTr?: string;
+  category?: string;
+  era?: string;
+  originGuess?: string;
+  tagsEn?: string[];
+  tagsTr?: string[];
+  descriptionTr?: string;
+  qualityDecision?: 'keep' | 'review' | 'reject' | '';
+}
+
+export interface CleanMediaSuggestion {
+  id: string;
+  filePath: string;
+  filename: string;
+  mediaKind: 'image' | 'video';
+  previewUrl: string;
+  titleTr: string;
+  era: string;
+  category: string;
+  orientation: 'landscape' | 'portrait' | 'square';
+  width: number;
+  height: number;
+  score: number;
+  reasonTr: string;
+}
+
+export interface SuggestCleanMediaResult {
+  sceneIndex: number;
+  orderNumber: number;
+  candidates: CleanMediaSuggestion[];
+  excludedUsedCount: number;
+  totalLibraryCount: number;
+  searchSuggestionTr: string;
+  emptyReasonTr?: string;
+}
+
+async function writeTextFileAtomic(filePath: string, content: string): Promise<void> {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  await fsp.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `${base}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  await fsp.writeFile(tmpPath, content, 'utf-8');
+  try {
+    await renameWithRetry(tmpPath, filePath);
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+}
+
+export function validatePatchedCustomHtml(
+  rawHtml: string,
+  previousHtml?: string
+): { ok: true; html: string } | { ok: false; error: string } {
+  const cleaned = String(rawHtml || '')
+    .trim()
+    .replace(/^```(?:html)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (cleaned.length < 40) {
+    return { ok: false, error: 'Üretilen yamalı HTML çok kısa veya boş.' };
+  }
+
+  const hasStructuralTag = /<(?:!doctype\s+html|html|body|div|svg|section|main|canvas)\b/i.test(
+    cleaned
+  );
+  if (!hasStructuralTag) {
+    return { ok: false, error: 'Üretilen yanıt geçerli HTML yapısal etiketleri içermiyor.' };
+  }
+
+  if (/<html\b/i.test(cleaned) && !/<\/html\s*>/i.test(cleaned)) {
+    return { ok: false, error: 'Üretilen HTML eksik/kesilmiş görünüyor (</html> kapanışı yok).' };
+  }
+  if (/<body\b/i.test(cleaned) && !/<\/body\s*>/i.test(cleaned)) {
+    return { ok: false, error: 'Üretilen HTML eksik/kesilmiş görünüyor (</body> kapanışı yok).' };
+  }
+  if (/<svg\b/i.test(cleaned) && !/<\/svg\s*>/i.test(cleaned)) {
+    return { ok: false, error: 'Üretilen HTML içindeki SVG bloğu kapanmamış.' };
+  }
+
+  const prevHadSetTime = Boolean(previousHtml && /\bsetTime\b/.test(previousHtml));
+  if (prevHadSetTime && !/\bsetTime\b/.test(cleaned)) {
+    return {
+      ok: false,
+      error: 'Yamalı HTML deterministik window.setTime(t) fonksiyonunu koruyamadı.',
+    };
+  }
+
+  const prevHadRandom = Boolean(previousHtml && /Math\.random\s*\(/.test(previousHtml));
+  if (!prevHadRandom && /Math\.random\s*\(/.test(cleaned)) {
+    return {
+      ok: false,
+      error: 'Yamalı HTML yasaklı Math.random() çağrısı içeriyor (deterministik motor kuralı).',
+    };
+  }
+
+  const prevHadInterval = Boolean(previousHtml && /setInterval\s*\(/.test(previousHtml));
+  if (!prevHadInterval && /setInterval\s*\(/.test(cleaned)) {
+    return {
+      ok: false,
+      error: 'Yamalı HTML yasaklı setInterval() çağrısı içeriyor (deterministik motor kuralı).',
+    };
+  }
+
+  return { ok: true, html: cleaned };
+}
+
+function buildQaHtmlFixPrompt(params: {
+  scene: AuditTimelineScene;
+  orderNumber: number;
+  currentHtml: string;
+  issue?: QaIssueBrief;
+}): { systemInstruction: string; prompt: string } {
+  const { scene, orderNumber, currentHtml, issue } = params;
+  const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+  const narration = String(scene.matchedExcerpt || scene.transcriptSnippet || '')
+    .trim()
+    .slice(0, 600);
+
+  const systemInstruction = [
+    'Sen 1080p 30fps deterministik belgesel HTML/SVG hareketli grafik onarım uzmanısın.',
+    'Görevin: Verilen tek bir sahnenin custom_html kodundaki YALNIZCA raporlanan QA bulgusunu gidermek.',
+    'KESİN KURALLAR:',
+    '1. Mevcut 1920x1080 yerleşimi, renk armonisini ve deterministik window.setTime(t) yapısını koru; ASLA Math.random() veya setInterval() ekleme.',
+    '2. İngilizce etiket/metin bulgusu varsa %100 doğal Türkçeye çevir (Türkçe İ/ı/Ş/ş/Ğ/ğ/Ü/ü/Ö/ö/Ç/ç karakterlerini doğru kullan).',
+    '3. İkonografi / boş çember bulgusu varsa içi boş daireyi sahneye uygun temiz, eksiksiz vektörel SVG path/polygon simgesiyle (ör. Hilal & Yıldız) değiştir.',
+    '4. Kontrast veya küçük yazı bulgusu varsa okunaklı boyut (>=20px) ve yüksek kontrast sağla.',
+    '5. SADECE geçerli, eksiksiz ham HTML belgesi döndür; açıklama metni veya markdown kod bloğu ekleme.',
+  ].join('\n');
+
+  const prompt = [
+    `SAHNE: #${orderNumber} — ${sceneTitle}`,
+    narration ? `ANLATIM: "${narration}"` : '',
+    `QA BULGUSU:`,
+    `- Kategori: ${String(issue?.category || 'visual_defect')}`,
+    `- Gözlem: ${String(issue?.visualObservation || 'HTML görsel/metin düzeltmesi gerekiyor.')}`,
+    `- Kanıt: ${String(issue?.evidence || '')}`,
+    `- Düzeltme İpucu: ${String(issue?.fixHint || '')}`,
+    '',
+    'MEVCUT custom_html KODU:',
+    currentHtml,
+    '',
+    'YALNIZCA yukarıdaki QA bulgusunu gideren eksiksiz, geçerli HTML kodunu döndür.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return { systemInstruction, prompt };
+}
+
+export async function fixSceneCustomHtmlWithAi(
+  params: FixSceneCustomHtmlParams
+): Promise<FixSceneCustomHtmlResult> {
+  const { projectDir, projectSlug, sceneIndex, issue, llmInvoker, signal } = params;
+  const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+  if (!timelinePath || !fs.existsSync(timelinePath)) {
+    throw new Error(`Proje timeline.json dosyası bulunamadı (${projectSlug}).`);
+  }
+
+  const timeline = await readJsonWithRetry<AuditTimelineDocument>(timelinePath);
+  const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
+  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex >= scenes.length) {
+    throw new Error(`Geçersiz sahne indeksi: ${sceneIndex}`);
+  }
+
+  const scene = scenes[sceneIndex];
+  const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+  const target = resolveSceneMediaTarget(projectDir, scene, sceneIndex);
+
+  let currentHtml = '';
+  let previousCustomHtmlPath: string | null = null;
+  let previousInlineHtml: string | null = null;
+
+  if (target.customHtmlPath && fs.existsSync(target.customHtmlPath)) {
+    currentHtml = await fsp.readFile(target.customHtmlPath, 'utf-8');
+    previousCustomHtmlPath = path.relative(projectDir, target.customHtmlPath).replace(/\\/g, '/');
+  }
+  if (typeof scene.motionSpec?.inlineHtml === 'string' && scene.motionSpec.inlineHtml.trim()) {
+    previousInlineHtml = scene.motionSpec.inlineHtml;
+    if (!currentHtml) {
+      currentHtml = scene.motionSpec.inlineHtml;
+    }
+  }
+
+  if (!currentHtml.trim()) {
+    throw new Error(
+      `Sahne #${orderNumber} için düzenlenebilir custom_html kaynağı bulunamadı.`
+    );
+  }
+
+  const previousHtml = currentHtml;
+  const previousRenderedPath =
+    typeof scene.motionSpec?.renderedPath === 'string' && scene.motionSpec.renderedPath.trim()
+      ? scene.motionSpec.renderedPath.trim()
+      : null;
+
+  const { systemInstruction, prompt } = buildQaHtmlFixPrompt({
+    scene,
+    orderNumber,
+    currentHtml,
+    issue,
+  });
+
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), QA_HTML_FIX_TIMEOUT_MS);
+  const onParentAbort = () => timeoutController.abort();
+  if (signal) {
+    if (signal.aborted) timeoutController.abort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  let llmRes: { text: string; modelUsed?: string };
+  try {
+    llmRes = await llmInvoker({
+      prompt,
+      systemInstruction,
+      label: `qa_fix_html:${projectSlug}:s${orderNumber}`,
+      allowFlashFallback: QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
+      maxTokens: QA_HTML_FIX_MAX_TOKENS,
+      hydrogenTimeoutMs: QA_HTML_FIX_TIMEOUT_MS,
+      colabTimeoutMs: QA_HTML_FIX_TIMEOUT_MS,
+      signal: timeoutController.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
+  }
+
+  const validation = validatePatchedCustomHtml(llmRes.text, previousHtml);
+  if (!validation.ok) {
+    throw new Error(`YZ HTML doğrulaması başarısız: ${validation.error}`);
+  }
+  const patchedHtml = validation.html;
+
+  return withProjectTimelineLock(projectSlug, async () => {
+    const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+    const freshScenes = Array.isArray(freshTimeline.scenes)
+      ? (freshTimeline.scenes as Array<Record<string, unknown>>)
+      : [];
+    const targetScene = freshScenes[sceneIndex];
+    if (!targetScene) {
+      throw new Error(`Sahne #${orderNumber} timeline.json içinde bulunamadı.`);
+    }
+
+    let savedRelHtmlPath: string | null = previousCustomHtmlPath;
+    if (previousCustomHtmlPath) {
+      const absHtmlPath = resolveInsideDir(projectDir, previousCustomHtmlPath);
+      if (!absHtmlPath) {
+        throw new Error('Güvenli olmayan custom_html dosya yolu engellendi.');
+      }
+      await writeTextFileAtomic(absHtmlPath, patchedHtml);
+    }
+
+    const motionSpec: Record<string, unknown> =
+      targetScene.motionSpec && typeof targetScene.motionSpec === 'object'
+        ? { ...(targetScene.motionSpec as Record<string, unknown>) }
+        : { template: 'custom_html' };
+
+    if (previousInlineHtml !== null || !previousCustomHtmlPath) {
+      motionSpec.inlineHtml = patchedHtml;
+    }
+    if (savedRelHtmlPath) {
+      motionSpec.customHtmlPath = savedRelHtmlPath;
+      if (typeof targetScene.customHtmlPath === 'string') {
+        targetScene.customHtmlPath = savedRelHtmlPath;
+      }
+    }
+
+    // Invalidate stale rendered MP4 cache safely inside projectDir so next render uses patched HTML
+    let invalidatedCachePath: string | null = null;
+    const rawRendered =
+      typeof motionSpec.renderedPath === 'string' ? motionSpec.renderedPath.trim() : '';
+    if (rawRendered) {
+      const absRendered = resolveInsideDir(projectDir, rawRendered);
+      if (absRendered && path.extname(absRendered).toLowerCase() === '.mp4' && fs.existsSync(absRendered)) {
+        await fsp.unlink(absRendered).catch(() => undefined);
+        invalidatedCachePath = path.relative(projectDir, absRendered).replace(/\\/g, '/');
+      }
+      delete motionSpec.renderedPath;
+    }
+    motionSpec.needsRerender = true;
+    targetScene.motionSpec = motionSpec;
+
+    await writeJsonFileAtomic(timelinePath, freshTimeline);
+
+    return {
+      sceneIndex,
+      orderNumber,
+      customHtmlPath: savedRelHtmlPath,
+      previousHtml,
+      previousCustomHtmlPath,
+      previousInlineHtml,
+      previousRenderedPath,
+      patchedHtml,
+      modelUsed: llmRes.modelUsed,
+      needsRerender: true,
+      invalidatedCachePath,
+      updatedScene: targetScene,
+    };
+  });
+}
+
+export async function revertQualityAuditSceneFix(
+  params: RevertQualityAuditSceneFixParams
+): Promise<RevertQualityAuditSceneFixResult> {
+  const {
+    projectDir,
+    projectSlug,
+    sceneIndex,
+    revertType,
+    previousHtml,
+    previousCustomHtmlPath,
+    previousInlineHtml,
+    previousRenderedPath,
+    previousMedia,
+  } = params;
+
+  const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+  if (!timelinePath || !fs.existsSync(timelinePath)) {
+    throw new Error(`Proje timeline.json dosyası bulunamadı (${projectSlug}).`);
+  }
+
+  return withProjectTimelineLock(projectSlug, async () => {
+    const timeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+    const scenes = Array.isArray(timeline.scenes)
+      ? (timeline.scenes as Array<Record<string, unknown>>)
+      : [];
+    if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex >= scenes.length) {
+      throw new Error(`Geçersiz sahne indeksi: ${sceneIndex}`);
+    }
+
+    const scene = scenes[sceneIndex];
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+
+    if (revertType === 'html') {
+      if (typeof previousHtml !== 'string' || !previousHtml.trim()) {
+        throw new Error('Geri yüklenecek önceki HTML içeriği boş.');
+      }
+
+      const motionSpec: Record<string, unknown> =
+        scene.motionSpec && typeof scene.motionSpec === 'object'
+          ? { ...(scene.motionSpec as Record<string, unknown>) }
+          : { template: 'custom_html' };
+
+      const relPath =
+        (typeof previousCustomHtmlPath === 'string' && previousCustomHtmlPath.trim()) ||
+        (typeof motionSpec.customHtmlPath === 'string' && motionSpec.customHtmlPath.trim()) ||
+        (typeof scene.customHtmlPath === 'string' && scene.customHtmlPath.trim()) ||
+        '';
+
+      if (relPath) {
+        const absPath = resolveInsideDir(projectDir, relPath);
+        if (!absPath) {
+          throw new Error('Güvenli olmayan HTML geri yükleme yolu engellendi.');
+        }
+        await writeTextFileAtomic(absPath, previousHtml);
+        motionSpec.customHtmlPath = relPath;
+      }
+
+      if (typeof previousInlineHtml === 'string') {
+        motionSpec.inlineHtml = previousInlineHtml;
+      } else if (!relPath) {
+        motionSpec.inlineHtml = previousHtml;
+      }
+
+      if (typeof previousRenderedPath === 'string' && previousRenderedPath.trim()) {
+        const absRendered = resolveInsideDir(projectDir, previousRenderedPath.trim());
+        if (absRendered && fs.existsSync(absRendered)) {
+          motionSpec.renderedPath = previousRenderedPath.trim();
+          delete motionSpec.needsRerender;
+        } else {
+          motionSpec.needsRerender = true;
+        }
+      } else {
+        motionSpec.needsRerender = true;
+      }
+
+      scene.motionSpec = motionSpec;
+    } else if (revertType === 'media') {
+      if (!previousMedia || typeof previousMedia !== 'object') {
+        throw new Error('Geri yüklenecek önceki medya bilgisi eksik.');
+      }
+
+      const setOrDelete = (key: keyof QaSceneMediaSnapshot) => {
+        const val = previousMedia[key];
+        if (val === undefined) {
+          delete scene[key];
+        } else {
+          scene[key] = val;
+        }
+      };
+
+      setOrDelete('filename');
+      setOrDelete('mediaType');
+      setOrDelete('source');
+      setOrDelete('stockSource');
+      setOrDelete('stockId');
+      setOrDelete('sourceFile');
+      setOrDelete('previewUrl');
+      setOrDelete('videoClips');
+    } else {
+      throw new Error('Geçersiz geri alma türü (html veya media olmalıdır).');
+    }
+
+    await writeJsonFileAtomic(timelinePath, timeline);
+
+    return {
+      ok: true,
+      sceneIndex,
+      orderNumber,
+      revertType,
+      updatedScene: scene,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 8. v4.3-B — 0-Quota Clean Media Candidate Suggester (100% Zero-Duplicate Shield)
+// ---------------------------------------------------------------------------
+
+const STOP_WORDS_TR_EN = new Set([
+  've', 'ile', 'bir', 'bu', 'su', 'o', 'da', 'de', 'ki', 'mi', 'mu', 'icin', 'gibi', 'daha',
+  'cok', 'en', 'ama', 'fakat', 'ancak', 'ise', 'olarak', 'olan', 'kadar', 'sonra', 'once',
+  'uzerinde', 'icinde', 'hakkinda', 'sahne', 'gorsel', 'video', 'fotograf', 'resim', 'ekran',
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'near', 'scene', 'image',
+  'photo', 'still', 'frame', 'shot', 'view', 'wide', 'close',
+]);
+
+function normalizeSearchTokens(text: string): string[] {
+  const folded = String(text || '')
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+  if (!folded) return [];
+  const out: string[] = [];
+  for (const tok of folded.split(/\s+/)) {
+    if (tok.length >= 3 && !STOP_WORDS_TR_EN.has(tok)) {
+      out.push(tok);
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+function collectUsedMediaKeysFromScenes(scenes: AuditTimelineScene[]): Set<string> {
+  const used = new Set<string>();
+  const addKey = (raw: unknown) => {
+    const str = String(raw || '').trim();
+    if (!str) return;
+    const norm = str.replace(/\\/g, '/').toLowerCase();
+    used.add(norm);
+    const base = path.posix.basename(norm);
+    if (base) {
+      used.add(base);
+      const stem = base.replace(/\.[a-z0-9]{2,5}$/i, '');
+      if (stem.length >= 3) used.add(stem);
+    }
+  };
+
+  for (const rawScene of scenes) {
+    const sc = rawScene as unknown as Record<string, unknown>;
+    if (!sc || typeof sc !== 'object') continue;
+    addKey(sc.filename);
+    addKey(sc.sourceFile);
+    addKey(sc.stockId);
+    addKey(sc.mediaId);
+    addKey(sc.localId);
+    if (Array.isArray(sc.videoClips)) {
+      for (const clip of sc.videoClips) {
+        if (clip && typeof clip === 'object') {
+          const c = clip as Record<string, unknown>;
+          addKey(c.path);
+          addKey(c.sourceFile);
+          addKey(c.stockId);
+        }
+      }
+    }
+    if (Array.isArray(sc.candidatesUsed)) {
+      for (const cand of sc.candidatesUsed) {
+        if (typeof cand === 'string') addKey(cand);
+        else if (cand && typeof cand === 'object') {
+          const obj = cand as Record<string, unknown>;
+          addKey(obj.id);
+          addKey(obj.filename);
+          addKey(obj.filePath);
+        }
+      }
+    }
+    const ms = sc.motionSpec as Record<string, unknown> | undefined;
+    if (ms && typeof ms === 'object') {
+      const data = ms.data as Record<string, unknown> | undefined;
+      if (data && typeof data === 'object') {
+        addKey(data.imagePath);
+      }
+    }
+  }
+  return used;
+}
+
+function isLibraryItemUsedInProject(
+  item: QaLibraryItemLike,
+  usedKeys: Set<string>,
+  isDuplicateFn?: (item: QaLibraryItemLike) => boolean
+): boolean {
+  if (isDuplicateFn && isDuplicateFn(item)) return true;
+  const probes = [
+    item.id,
+    item.filename,
+    item.filePath,
+    item.cleanName,
+    path.posix.basename(String(item.filePath || '').replace(/\\/g, '/')),
+  ];
+  for (const probe of probes) {
+    const norm = String(probe || '').trim().replace(/\\/g, '/').toLowerCase();
+    if (!norm) continue;
+    if (usedKeys.has(norm)) return true;
+    const base = path.posix.basename(norm);
+    if (base && usedKeys.has(base)) return true;
+    const stem = base.replace(/\.[a-z0-9]{2,5}$/i, '');
+    if (stem.length >= 3 && usedKeys.has(stem)) return true;
+  }
+  return false;
+}
+
+export async function suggestCleanMediaCandidates(params: {
+  projectDir: string;
+  projectSlug: string;
+  sceneIndex: number;
+  issue?: QaIssueBrief;
+  timeline?: AuditTimelineDocument;
+  eraAnchor?: EraAnchorSheet | null;
+  localLibraryItems: QaLibraryItemLike[];
+  isDuplicateFn?: (item: QaLibraryItemLike) => boolean;
+  maxCandidates?: number;
+}): Promise<SuggestCleanMediaResult> {
+  const {
+    projectDir,
+    projectSlug,
+    sceneIndex,
+    issue,
+    localLibraryItems,
+    isDuplicateFn,
+  } = params;
+  const maxCandidates = Math.max(1, Math.min(4, params.maxCandidates ?? QA_CLEAN_MEDIA_MAX_CANDIDATES));
+
+  let timeline = params.timeline;
+  if (!timeline) {
+    const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+    if (!timelinePath || !fs.existsSync(timelinePath)) {
+      throw new Error(`Proje timeline.json dosyası bulunamadı (${projectSlug}).`);
+    }
+    timeline = await readJsonWithRetry<AuditTimelineDocument>(timelinePath);
+  }
+
+  const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
+  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex >= scenes.length) {
+    throw new Error(`Geçersiz sahne indeksi: ${sceneIndex}`);
+  }
+
+  const scene = scenes[sceneIndex];
+  const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+  const eraAnchor = params.eraAnchor ?? (await readExistingEraAnchor(projectDir));
+
+  // Build project-wide zero-duplicate exclusion set (ALL scenes including current scene)
+  const usedKeys = collectUsedMediaKeysFromScenes(scenes);
+
+  // Positive semantic tokens from narration + scene + era anchor
+  const narrationTokens = new Set(
+    normalizeSearchTokens(
+      [
+        scene.cleanTitle || '',
+        scene.title || '',
+        scene.matchedExcerpt || '',
+        scene.transcriptSnippet || '',
+        scene.imagePrompt || '',
+      ].join(' ')
+    )
+  );
+
+  const eraTokens = new Set(
+    normalizeSearchTokens(
+      [
+        scene.era || '',
+        eraAnchor?.era || '',
+        eraAnchor?.region || '',
+        eraAnchor?.genre || '',
+        ...(eraAnchor?.allowedArchitecture || []),
+        ...(eraAnchor?.allowedGarments || []),
+        ...(eraAnchor?.allowedProps || []),
+      ].join(' ')
+    )
+  );
+
+  // Forbidden anachronism / defect tokens from EraAnchorSheet + QA finding
+  const forbiddenTokens = new Set<string>(
+    normalizeSearchTokens((eraAnchor?.forbiddenAnachronisms || []).join(' '))
+  );
+  if (issue?.category === 'anachronism' || issue?.visualObservation || issue?.evidence) {
+    const issueCombined = `${issue.visualObservation || ''} ${issue.evidence || ''}`;
+    const modernLeakHints = [
+      'modern', 'araba', 'otomobil', 'asfalt', 'gokdelen', 'telefon', 'akilli', 'bilgisayar',
+      'elektrik', 'lamba', 'neon', 'tabela', 'trafik', 'kamyon', 'ucak', 'beton', 'plastik',
+      'takim', 'kravat', 'kot', 'tisort', 'gozluk', 'saat', 'mikrofon', 'kamera', 'drone',
+      'car', 'road', 'skyscraper', 'phone', 'modern', 'suit', 'asphalt', 'electricity', 'neon',
+    ];
+    const issueNormTokens = new Set(normalizeSearchTokens(issueCombined));
+    for (const hint of modernLeakHints) {
+      if (issueNormTokens.has(hint)) {
+        forbiddenTokens.add(hint);
+      }
+    }
+  }
+
+  const preferredKind: 'image' | 'video' =
+    scene.mediaType === 'stock_video' || scene.mediaType === 'ai_video' ? 'video' : 'image';
+
+  let excludedUsedCount = 0;
+  const seenCandidateIds = new Set<string>();
+  const scored: CleanMediaSuggestion[] = [];
+
+  for (const item of localLibraryItems) {
+    if (!item || !item.id || !item.filePath) continue;
+    if (item.qualityDecision === 'reject') continue;
+    if (String(item.filePath).replace(/\\/g, '/').toLowerCase().includes('/_quarantine_duplicates/')) {
+      continue;
+    }
+
+    if (isLibraryItemUsedInProject(item, usedKeys, isDuplicateFn)) {
+      excludedUsedCount += 1;
+      continue;
+    }
+
+    const dedupeKey = `${item.id.toLowerCase()}|${path.posix.basename(item.filePath.replace(/\\/g, '/')).toLowerCase()}`;
+    if (seenCandidateIds.has(dedupeKey)) continue;
+    seenCandidateIds.add(dedupeKey);
+
+    const itemText = [
+      item.titleTr || '',
+      item.cleanName || '',
+      item.filename || '',
+      item.category || '',
+      item.era || '',
+      item.originGuess || '',
+      item.descriptionTr || '',
+      ...(item.tagsTr || []),
+      ...(item.tagsEn || []),
+    ].join(' ');
+    const itemTokens = normalizeSearchTokens(itemText);
+    const itemTokenSet = new Set(itemTokens);
+
+    const hasTokenMatch = (needle: string): boolean => {
+      if (itemTokenSet.has(needle)) return true;
+      if (needle.length >= 4) {
+        for (const cand of itemTokens) {
+          if (cand.length < 4) continue;
+          const minLen = Math.min(needle.length, cand.length);
+          const maxLen = Math.max(needle.length, cand.length);
+          if (maxLen - minLen <= 4 && (needle.startsWith(cand) || cand.startsWith(needle))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // Check forbidden anachronisms
+    let forbiddenHits = 0;
+    for (const fTok of forbiddenTokens) {
+      if (hasTokenMatch(fTok)) {
+        forbiddenHits += 1;
+      }
+    }
+    if (forbiddenHits > 0) {
+      continue;
+    }
+
+    const matchedNarration: string[] = [];
+    for (const tok of narrationTokens) {
+      if (hasTokenMatch(tok)) matchedNarration.push(tok);
+    }
+
+    const matchedEra: string[] = [];
+    for (const tok of eraTokens) {
+      if (hasTokenMatch(tok) && !matchedNarration.includes(tok)) {
+        matchedEra.push(tok);
+      }
+    }
+
+    let score = 0;
+    score += Math.min(20, matchedNarration.length * 4);
+    score += Math.min(12, matchedEra.length * 3);
+    if (item.orientation === 'landscape') score += 2.5;
+    if (item.qualityDecision === 'keep') score += 2;
+    if (item.mediaKind === preferredKind) score += 1.5;
+
+    const reasonParts: string[] = [];
+    if (matchedNarration.length > 0) {
+      reasonParts.push(`Anlatım uyumu (${matchedNarration.slice(0, 3).join(', ')})`);
+    }
+    if (matchedEra.length > 0) {
+      reasonParts.push(`Dönem uyumu (${matchedEra.slice(0, 2).join(', ')})`);
+    } else if (item.era) {
+      reasonParts.push(`Dönem: ${item.era}`);
+    }
+    if (item.orientation === 'landscape') {
+      reasonParts.push('Yatay 16:9');
+    }
+    if (reasonParts.length === 0) {
+      reasonParts.push('Projede kullanılmamış temiz arşiv adayı');
+    }
+
+    scored.push({
+      id: item.id,
+      filePath: item.filePath,
+      filename: item.filename,
+      mediaKind: item.mediaKind === 'video' ? 'video' : 'image',
+      previewUrl: `/api/local-library/file/${encodeURIComponent(item.id)}`,
+      titleTr: String(item.titleTr || item.cleanName || item.filename).trim(),
+      era: String(item.era || '').trim(),
+      category: String(item.category || '').trim(),
+      orientation:
+        item.orientation === 'portrait' || item.orientation === 'square'
+          ? item.orientation
+          : 'landscape',
+      width: Number(item.width) || 0,
+      height: Number(item.height) || 0,
+      score: Number(score.toFixed(2)),
+      reasonTr: reasonParts.join(' • '),
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.filename.localeCompare(b.filename));
+  const candidates = scored.slice(0, maxCandidates);
+
+  const cleanSearchTerms = [
+    ...(eraAnchor?.era ? [eraAnchor.era] : scene.era ? [scene.era] : []),
+    ...(eraAnchor?.region && eraAnchor.region !== 'Genel' ? [eraAnchor.region] : []),
+    ...Array.from(narrationTokens)
+      .filter((t) => !forbiddenTokens.has(t))
+      .slice(0, 4),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const searchSuggestionTr =
+    cleanSearchTerms.trim() ||
+    String(scene.cleanTitle || scene.title || 'dönem uyumlu belgesel görseli').trim();
+
+  const emptyReasonTr =
+    candidates.length === 0
+      ? localLibraryItems.length === 0
+        ? 'Kişisel medya kütüphanesinde henüz kayıtlı görsel/video bulunmuyor.'
+        : excludedUsedCount > 0
+          ? `Kütüphanedeki uygun dosyalar projede zaten kullanılıyor (${excludedUsedCount} dosya sıfır duble kalkanıyla elendi) veya dönem filtresinden geçemedi.`
+          : 'Kütüphanede anakronizm/dönem filtresinden geçen uygun temiz aday bulunamadı.'
+      : undefined;
+
+  return {
+    sceneIndex,
+    orderNumber,
+    candidates,
+    excludedUsedCount,
+    totalLibraryCount: localLibraryItems.length,
+    searchSuggestionTr,
+    ...(emptyReasonTr ? { emptyReasonTr } : {}),
+  };
+}
+

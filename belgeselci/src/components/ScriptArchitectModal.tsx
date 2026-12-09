@@ -25,6 +25,7 @@ import {
 import { copyTextToClipboard } from '../utils/clientLogger';
 
 const DRAFT_STORAGE_KEY = 'belgeselci_script_architect_draft_v1';
+const NOTES_MAX_CHARS = 4000;
 const QUICK_WORD_CHIPS = [2000, 2500, 3500, 5000] as const;
 
 const TONE_OPTIONS: Array<{ value: ScriptArchitectTone; label: string }> = [
@@ -60,16 +61,16 @@ function loadDraft(): Partial<SavedDraftState> {
 }
 
 function splitNotesAndBridge(raw: string): { notes: string; nextVideoBridge: string } {
-  const text = raw.trim();
+  const text = raw.replace(/\r\n/g, '\n').trim();
   if (!text) return { notes: '', nextVideoBridge: '' };
   const bridgeMatch = text.match(
-    /(?:^|\n)\s*(?:köprü|sıradaki\s+video|sonraki\s+video)\s*[:\-]\s*(.+)$/iu
+    /(?:^|\n)\s*(?:köprü|sıradaki\s+video|sonraki\s+video)\s*[:\-]\s*([^\n]+)/iu
   );
   if (!bridgeMatch) {
-    return { notes: text, nextVideoBridge: '' };
+    return { notes: text.slice(0, NOTES_MAX_CHARS), nextVideoBridge: '' };
   }
   const nextVideoBridge = bridgeMatch[1].trim();
-  const notes = text.replace(bridgeMatch[0], '').trim();
+  const notes = text.replace(bridgeMatch[0], '').trim().slice(0, NOTES_MAX_CHARS);
   return { notes, nextVideoBridge };
 }
 
@@ -455,23 +456,37 @@ export const ScriptArchitectModal: React.FC<ScriptArchitectModalProps> = ({
               </div>
             </div>
 
-            {/* Field 3: Optional Director Notes & Next Video Bridge */}
+            {/* Field 3: Optional Multi-Line Director Notes, Research, Claims & Next Video Bridge */}
             <div className="space-y-1">
-              <label
-                htmlFor="sa-notes"
-                className="block text-xs font-medium text-[#CBD5E1]"
-              >
-                3. Yönetmen Notu &amp; Sıradaki Video Köprüsü{' '}
-                <span className="font-normal text-[#64748B]">(Opsiyonel)</span>
-              </label>
-              <input
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="sa-notes"
+                  className="block text-xs font-medium text-[#CBD5E1]"
+                >
+                  3. Yönetmen Notu &amp; Sıradaki Video Köprüsü{' '}
+                  <span className="font-normal text-[#64748B]">(Opsiyonel)</span>
+                </label>
+                <span
+                  className={`font-mono text-[10.5px] tabular-nums ${
+                    notesAndBridge.length >= NOTES_MAX_CHARS
+                      ? 'text-rose-300'
+                      : notesAndBridge.length >= 3400
+                        ? 'text-amber-300'
+                        : 'text-[#64748B]'
+                  }`}
+                >
+                  {notesAndBridge.length} / {NOTES_MAX_CHARS}
+                </span>
+              </div>
+              <textarea
                 id="sa-notes"
-                type="text"
+                rows={3}
+                maxLength={NOTES_MAX_CHARS}
                 disabled={isGenerating}
                 value={notesAndBridge}
-                onChange={(e) => setNotesAndBridge(e.target.value)}
-                placeholder="Örn: Ugarit tabletlerine odaklan. Köprü: Molek ve Kartaca ritüelleri"
-                className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-2 text-xs text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none disabled:opacity-50"
+                onChange={(e) => setNotesAndBridge(e.target.value.slice(0, NOTES_MAX_CHARS))}
+                placeholder="İşlenecek özel bilgiler, iddialar, çürütülecek popüler komplo teorileri, kilit kaynaklar/tabletler veya sıradaki video köprüsü — madde madde yapıştırabilirsin..."
+                className="w-full resize-y rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-2 text-xs leading-relaxed text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none disabled:opacity-50"
               />
             </div>
           </div>

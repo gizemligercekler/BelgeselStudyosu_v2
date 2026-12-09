@@ -705,6 +705,10 @@ export interface PersistedUserPreferences {
   studioFlow?: StudioFlowSettings;
   playerVolume?: number;
   playerMuted?: boolean;
+  chapterPauseSec?: ChapterPauseSec;
+  atmosphereFxMode?: AtmosphereFxMode;
+  brandIntroPlacement?: BrandIntroPlacement;
+  ambienceAudioEnabled?: boolean;
 }
 
 export interface PersistedSession {
@@ -832,4 +836,105 @@ export interface QualityAuditStateResponse {
   eraAnchor: EraAnchorSheet | null;
   progress: QualityAuditProgress;
 }
+
+// ---------------------------------------------------------------------------
+// v4.3-B: Director Command Assistant & QA One-Click Fix Types
+// ---------------------------------------------------------------------------
+export type DirectorAction =
+  | { type: 'set_chapter_pause'; value: ChapterPauseSec }
+  | { type: 'set_atmosphere_fx'; value: AtmosphereFxMode }
+  | { type: 'set_intro_placement'; value: BrandIntroPlacement }
+  | { type: 'set_ambience_audio'; value: boolean }
+  | { type: 'navigate_step'; value: WizardStep }
+  | { type: 'open_modal'; value: 'script_architect' | 'quality_audit' };
+
+export type DirectorInterpretSource = 'local' | 'llm' | 'blocked';
+
+export interface DirectorInterpretResponse {
+  ok: boolean;
+  source: DirectorInterpretSource;
+  actions: DirectorAction[];
+  summaryTr: string;
+  warningTr?: string;
+  rejectedCount?: number;
+  modelUsed?: string;
+}
+
+export interface QaSceneMediaSnapshot {
+  filename?: string;
+  mediaType?: string;
+  source?: string;
+  stockSource?: string;
+  stockId?: string;
+  sourceFile?: string;
+  previewUrl?: string;
+  videoClips?: Array<{ path?: string; durationSec?: number }>;
+}
+
+export interface QaCleanMediaCandidate {
+  id: string;
+  filePath: string;
+  filename: string;
+  mediaKind: 'image' | 'video';
+  previewUrl: string;
+  titleTr: string;
+  era: string;
+  category: string;
+  orientation: 'landscape' | 'portrait' | 'square';
+  width: number;
+  height: number;
+  score: number;
+  reasonTr: string;
+}
+
+export interface QaFixHtmlResponse {
+  ok: boolean;
+  sceneIndex: number;
+  orderNumber: number;
+  customHtmlPath: string | null;
+  previousHtml: string;
+  previousCustomHtmlPath: string | null;
+  previousInlineHtml: string | null;
+  previousRenderedPath: string | null;
+  patchedHtml: string;
+  modelUsed?: string;
+  needsRerender: boolean;
+  invalidatedCachePath: string | null;
+  updatedScene: Record<string, unknown>;
+}
+
+export interface QaSuggestMediaResponse {
+  ok: boolean;
+  sceneIndex: number;
+  orderNumber: number;
+  candidates: QaCleanMediaCandidate[];
+  excludedUsedCount: number;
+  totalLibraryCount: number;
+  searchSuggestionTr: string;
+  emptyReasonTr?: string;
+}
+
+export interface QaApplyMediaResponse {
+  ok: boolean;
+  sceneIndex: number;
+  orderNumber: number;
+  previousMedia: QaSceneMediaSnapshot;
+  appliedMedia: {
+    candidateId: string;
+    filename: string;
+    relativePath: string;
+    previewUrl: string;
+    titleTr: string;
+  };
+  updatedScene: Record<string, unknown>;
+}
+
+export interface QaRevertSceneResponse {
+  ok: boolean;
+  sceneIndex: number;
+  orderNumber: number;
+  revertType: 'html' | 'media';
+  updatedScene: Record<string, unknown>;
+}
+
 

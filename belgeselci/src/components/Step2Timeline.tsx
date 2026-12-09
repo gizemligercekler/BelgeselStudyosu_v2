@@ -4593,6 +4593,28 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           });
         }}
         onReportChange={setForensicAuditReport}
+        onSceneUpdated={(sceneIndex, updatedScene) => {
+          const nextPatch: Partial<TimelineScene> = {};
+          if (typeof updatedScene.filename === 'string') nextPatch.filename = updatedScene.filename;
+          if (typeof updatedScene.mediaType === 'string') {
+            nextPatch.mediaType = updatedScene.mediaType as TimelineScene['mediaType'];
+          }
+          if (typeof updatedScene.status === 'string') {
+            nextPatch.status = updatedScene.status as TimelineScene['status'];
+          }
+          if (Array.isArray(updatedScene.candidatesUsed)) {
+            nextPatch.candidatesUsed = updatedScene.candidatesUsed as TimelineScene['candidatesUsed'];
+          }
+          if (Array.isArray(updatedScene.videoClips)) {
+            nextPatch.videoClips = updatedScene.videoClips as TimelineScene['videoClips'];
+          } else if (updatedScene.videoClips === undefined && updatedScene.mediaType !== 'stock_video') {
+            nextPatch.videoClips = undefined;
+          }
+          if (updatedScene.motionSpec && typeof updatedScene.motionSpec === 'object') {
+            nextPatch.motionSpec = updatedScene.motionSpec as TimelineScene['motionSpec'];
+          }
+          onUpdateScene(sceneIndex, nextPatch);
+        }}
       />
 
       {/* 🧰 Gelişmiş Araçlar Modalı (Kategorili Teknik Araçlar) */}

@@ -146,6 +146,7 @@ interface Step3ExportProps {
   onBackToTimeline: () => void;
   editorSettings?: EditorSettings;
   onJumpToScene?: (sceneIndex: number, orderNumber?: number) => void;
+  onSceneUpdated?: (sceneIndex: number, updatedScene: Record<string, unknown>) => void;
 }
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
@@ -186,6 +187,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onBackToTimeline,
   editorSettings = DEFAULT_EDITOR_SETTINGS,
   onJumpToScene,
+  onSceneUpdated,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
@@ -233,7 +235,37 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [brandMusicPool, setBrandMusicPool] = useState<BrandMusicTrackInfo[]>([]);
   const [brandConfig, setBrandConfig] = useState<BrandPackagingConfig>({
     ...DEFAULT_BRAND_PACKAGING,
+    ...(studioDefaults?.brandIntroPlacement
+      ? { introPlacement: studioDefaults.brandIntroPlacement }
+      : {}),
+    ...(typeof studioDefaults?.chapterPauseSec === 'number'
+      ? { chapterPauseSec: studioDefaults.chapterPauseSec }
+      : {}),
   });
+
+  useEffect(() => {
+    if (!studioDefaults) return;
+    setBrandConfig((prev) => {
+      const nextIntro =
+        studioDefaults.brandIntroPlacement === 'start' ||
+        studioDefaults.brandIntroPlacement === 'after_hook'
+          ? studioDefaults.brandIntroPlacement
+          : prev.introPlacement;
+      const nextPause =
+        typeof studioDefaults.chapterPauseSec === 'number' &&
+        Number.isFinite(studioDefaults.chapterPauseSec)
+          ? studioDefaults.chapterPauseSec
+          : prev.chapterPauseSec;
+      if (prev.introPlacement === nextIntro && prev.chapterPauseSec === nextPause) {
+        return prev;
+      }
+      return {
+        ...prev,
+        introPlacement: nextIntro,
+        chapterPauseSec: nextPause,
+      };
+    });
+  }, [studioDefaults?.brandIntroPlacement, studioDefaults?.chapterPauseSec]);
   const [isUploadingBrandLogo, setIsUploadingBrandLogo] = useState(false);
   const [isUploadingBrandMusic, setIsUploadingBrandMusic] = useState(false);
   const [brandActionError, setBrandActionError] = useState<string | null>(null);
@@ -1334,6 +1366,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             }
           }}
           onReportChange={setQaAuditReport}
+          onSceneUpdated={onSceneUpdated}
         />
 
         {/* Single-line Active Engine Summary */}

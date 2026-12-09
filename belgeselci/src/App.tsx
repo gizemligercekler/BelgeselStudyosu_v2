@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CameraMotionType,
+  ChapterPauseSec,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   DEFAULT_CHAPTER_TITLE_STYLE,
@@ -11,6 +12,7 @@ import {
   DEFAULT_SUBTITLE_STYLE,
   DEFAULT_ZOOM_SPEED_PER_SEC,
   DialogueSubtitleEntry,
+  DirectorAction,
   EditorSettings,
   formatActiveLlmLabel,
   GeneratedScenePlanItem,
@@ -97,6 +99,12 @@ import {
   WorkflowSetupModal,
 } from './components/WorkflowSetupModal';
 import { AutopilotModal } from './components/AutopilotModal';
+import {
+  DirectorAssistantModal,
+  DirectorUndoHandle,
+} from './components/DirectorAssistantModal';
+import { ScriptArchitectModal } from './components/ScriptArchitectModal';
+import { QualityAuditModal } from './components/QualityAuditModal';
 import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './utils/workflowGuide';
 
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
@@ -347,9 +355,27 @@ export default function App() {
   const [backupAiImagesBeforeReset, setBackupAiImagesBeforeReset] = useState(true);
   const [isResettingPlanMedia, setIsResettingPlanMedia] = useState(false);
   const [planMediaResetError, setPlanMediaResetError] = useState<string | null>(null);
-  const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>({
+  const [directorAssistantOpen, setDirectorAssistantOpen] = useState(false);
+  const [scriptArchitectOpen, setScriptArchitectOpen] = useState(false);
+  const [directorQaModalOpen, setDirectorQaModalOpen] = useState(false);
+  const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>(() => ({
     ...DEFAULT_STUDIO_DEFAULTS,
-  });
+    ...(typeof savedPrefs?.chapterPauseSec === 'number'
+      ? { chapterPauseSec: savedPrefs.chapterPauseSec }
+      : {}),
+    ...(savedPrefs?.atmosphereFxMode === 'off' ||
+    savedPrefs?.atmosphereFxMode === 'subtle' ||
+    savedPrefs?.atmosphereFxMode === 'vivid'
+      ? { atmosphereFxMode: savedPrefs.atmosphereFxMode }
+      : {}),
+    ...(savedPrefs?.brandIntroPlacement === 'start' ||
+    savedPrefs?.brandIntroPlacement === 'after_hook'
+      ? { brandIntroPlacement: savedPrefs.brandIntroPlacement }
+      : {}),
+    ...(typeof savedPrefs?.ambienceAudioEnabled === 'boolean'
+      ? { ambienceAudioEnabled: savedPrefs.ambienceAudioEnabled }
+      : {}),
+  }));
   const [playerVolume, setPlayerVolume] = useState<number>(() => {
     if (typeof savedPrefs?.playerVolume === 'number' && Number.isFinite(savedPrefs.playerVolume)) {
       return Math.max(0, Math.min(1, savedPrefs.playerVolume));
@@ -718,6 +744,17 @@ export default function App() {
         studioFlow,
         playerVolume,
         playerMuted,
+        chapterPauseSec:
+          studioDefaults.chapterPauseSec === 0 ||
+          studioDefaults.chapterPauseSec === 2 ||
+          studioDefaults.chapterPauseSec === 3 ||
+          studioDefaults.chapterPauseSec === 4 ||
+          studioDefaults.chapterPauseSec === 5
+            ? (studioDefaults.chapterPauseSec as ChapterPauseSec)
+            : 3,
+        atmosphereFxMode: studioDefaults.atmosphereFxMode ?? 'subtle',
+        brandIntroPlacement: studioDefaults.brandIntroPlacement ?? 'after_hook',
+        ambienceAudioEnabled: studioDefaults.ambienceAudioEnabled !== false,
       };
       window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefsPayload));
     } catch {
@@ -767,6 +804,10 @@ export default function App() {
     studioFlow,
     playerVolume,
     playerMuted,
+    studioDefaults.chapterPauseSec,
+    studioDefaults.atmosphereFxMode,
+    studioDefaults.brandIntroPlacement,
+    studioDefaults.ambienceAudioEnabled,
     scheduleSaveStudioDefaults,
   ]);
 
@@ -2064,6 +2105,180 @@ export default function App() {
     setActiveStep(2);
   };
 
+  // Global Ctrl+K / Cmd+K shortcut for Yönetmen Komut Asistanı
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setDirectorAssistantOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleQaSceneUpdated = useCallback(
+    (sceneIndex: number, updatedScene: Record<string, unknown>) => {
+      setScenes((prev) =>
+        prev.map((sc, idx) => {
+          if (idx !== sceneIndex) return sc;
+          const next: TimelineScene = { ...sc };
+          if (typeof updatedScene.filename === 'string') next.filename = updatedScene.filename;
+          if (typeof updatedScene.mediaType === 'string') {
+            next.mediaType = updatedScene.mediaType as TimelineScene['mediaType'];
+          }
+          if (typeof updatedScene.status === 'string') {
+            next.status = updatedScene.status as TimelineScene['status'];
+          }
+          if (Array.isArray(updatedScene.candidatesUsed)) {
+            next.candidatesUsed = updatedScene.candidatesUsed as TimelineScene['candidatesUsed'];
+          }
+          if (Array.isArray(updatedScene.videoClips)) {
+            next.videoClips = updatedScene.videoClips as TimelineScene['videoClips'];
+          } else if (
+            updatedScene.videoClips === undefined &&
+            updatedScene.mediaType !== 'stock_video'
+          ) {
+            delete next.videoClips;
+          }
+          if (updatedScene.motionSpec && typeof updatedScene.motionSpec === 'object') {
+            next.motionSpec = updatedScene.motionSpec as TimelineScene['motionSpec'];
+          }
+          return next;
+        })
+      );
+      setExternalMediaCacheBust(Date.now());
+    },
+    []
+  );
+
+  const handleExecuteDirectorActions = useCallback(
+    (
+      actions: DirectorAction[]
+    ): {
+      appliedSummaryTr: string;
+      undoHandle: DirectorUndoHandle | null;
+      autoCloseModal?: boolean;
+    } => {
+      const prevDefaultsSnapshot: Partial<StudioDefaults> = {
+        chapterPauseSec: studioDefaults.chapterPauseSec ?? 3,
+        atmosphereFxMode: studioDefaults.atmosphereFxMode ?? 'subtle',
+        brandIntroPlacement: studioDefaults.brandIntroPlacement ?? 'after_hook',
+        ambienceAudioEnabled: studioDefaults.ambienceAudioEnabled !== false,
+      };
+      const prevView = activeView;
+      const prevStep = activeStep;
+      const prevScriptOpen = scriptArchitectOpen;
+      const prevQaOpen = directorQaModalOpen;
+
+      const defaultsPatch: Partial<StudioDefaults> = {};
+      const summaries: string[] = [];
+      let shouldAutoClose = false;
+
+      for (const action of actions) {
+        switch (action.type) {
+          case 'set_chapter_pause':
+            defaultsPatch.chapterPauseSec = action.value;
+            summaries.push(
+              action.value === 0
+                ? 'Bölüm duraklaması kapatıldı (0 sn)'
+                : `Bölüm duraklaması ${action.value} sn yapıldı`
+            );
+            break;
+          case 'set_atmosphere_fx': {
+            defaultsPatch.atmosphereFxMode = action.value;
+            const fxLabel =
+              action.value === 'off' ? 'Kapalı' : action.value === 'subtle' ? 'Sade' : 'Belirgin';
+            summaries.push(`Atmosfer efekti "${fxLabel}" yapıldı`);
+            break;
+          }
+          case 'set_intro_placement':
+            defaultsPatch.brandIntroPlacement = action.value;
+            summaries.push(
+              action.value === 'after_hook'
+                ? 'Intro konumu "Kanca Sonrası" yapıldı'
+                : 'Intro konumu "Videonun Başında" yapıldı'
+            );
+            break;
+          case 'set_ambience_audio':
+            defaultsPatch.ambienceAudioEnabled = action.value;
+            summaries.push(action.value ? 'Lokal ortam sesi açıldı' : 'Lokal ortam sesi kapatıldı');
+            break;
+          case 'navigate_step': {
+            const allowed =
+              action.value === 1 ||
+              (action.value === 2 && canAccessStep2) ||
+              (action.value === 3 && canAccessStep3);
+            if (allowed) {
+              setActiveView('editor');
+              setActiveStep(action.value);
+              const label =
+                action.value === 1
+                  ? '1. Başlat'
+                  : action.value === 2
+                    ? '2. Stüdyo'
+                    : '3. Dışa Aktar';
+              summaries.push(`${label} ekranına geçildi`);
+            } else {
+              summaries.push(
+                `Adım ${action.value} için önce sahne planı oluşturulmalıdır (ekran değişmedi)`
+              );
+            }
+            break;
+          }
+          case 'open_modal':
+            if (action.value === 'script_architect') {
+              setScriptArchitectOpen(true);
+              summaries.push('Senaryo Mimarı açıldı');
+              shouldAutoClose = true;
+            } else if (action.value === 'quality_audit') {
+              setDirectorQaModalOpen(true);
+              summaries.push('QA Adli Müfettişi açıldı');
+              shouldAutoClose = true;
+            }
+            break;
+        }
+      }
+
+      if (Object.keys(defaultsPatch).length > 0) {
+        scheduleSaveStudioDefaults(defaultsPatch);
+      }
+
+      const appliedSummaryTr = summaries.join(' • ');
+      const undoHandle: DirectorUndoHandle = {
+        summaryTr: appliedSummaryTr,
+        restore: () => {
+          if (Object.keys(defaultsPatch).length > 0) {
+            scheduleSaveStudioDefaults(prevDefaultsSnapshot);
+          }
+          setActiveView(prevView);
+          setActiveStep(prevStep);
+          setScriptArchitectOpen(prevScriptOpen);
+          setDirectorQaModalOpen(prevQaOpen);
+        },
+      };
+
+      return {
+        appliedSummaryTr,
+        undoHandle,
+        autoCloseModal: shouldAutoClose,
+      };
+    },
+    [
+      activeStep,
+      activeView,
+      canAccessStep2,
+      canAccessStep3,
+      directorQaModalOpen,
+      scheduleSaveStudioDefaults,
+      scriptArchitectOpen,
+      studioDefaults.ambienceAudioEnabled,
+      studioDefaults.atmosphereFxMode,
+      studioDefaults.brandIntroPlacement,
+      studioDefaults.chapterPauseSec,
+    ]
+  );
+
   return (
     <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F1F5F9]">
       <TopBar
@@ -2078,6 +2293,7 @@ export default function App() {
         workflowAutopilotTaskCount={workflowEvaluation.autopilotTasks.length}
         workflowReadyForRender={workflowEvaluation.readyForFinalRender}
         onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
+        onOpenAssistant={() => setDirectorAssistantOpen(true)}
         onSelectStep={(step) => {
           setActiveView('editor');
           setActiveStep(step);
@@ -2212,6 +2428,7 @@ export default function App() {
             onCancelProcess={handleCancelProcess}
             onGoToExistingTimeline={() => setActiveStep(2)}
             onOpenTranscribeView={() => setActiveView('transcribe')}
+            onOpenScriptArchitect={() => setScriptArchitectOpen(true)}
           />
         )}
 
@@ -2337,6 +2554,7 @@ export default function App() {
                 nonce: Date.now(),
               });
             }}
+            onSceneUpdated={handleQaSceneUpdated}
           />
         )}
       </main>
@@ -2397,6 +2615,41 @@ export default function App() {
           setStudioFlow(nextStudioFlow);
         }}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* v4.3-B: Yönetmen Komut Asistanı (Ctrl+K) */}
+      <DirectorAssistantModal
+        open={directorAssistantOpen}
+        editorSettings={settings}
+        onClose={() => setDirectorAssistantOpen(false)}
+        onExecuteActions={handleExecuteDirectorActions}
+      />
+
+      {/* v4.3-A/B: Lifted Senaryo Mimarı Modal (accessible from Step 1 & Ctrl+K) */}
+      <ScriptArchitectModal
+        open={scriptArchitectOpen}
+        settings={settings}
+        onClose={() => setScriptArchitectOpen(false)}
+      />
+
+      {/* v4.3-B: Global QA Adli Müfettişi Modal (accessible from Ctrl+K on any step) */}
+      <QualityAuditModal
+        open={directorQaModalOpen}
+        projectSlug={projectSlug}
+        scenes={scenes}
+        editorSettings={settings}
+        onClose={() => setDirectorQaModalOpen(false)}
+        onJumpToScene={(sceneIndex, orderNumber) => {
+          const target = scenes[sceneIndex];
+          setActiveView('editor');
+          if (canAccessStep2) setActiveStep(2);
+          setFocusSceneRequest({
+            sceneId: target?.id,
+            orderNumber: orderNumber ?? target?.orderNumber ?? sceneIndex + 1,
+            nonce: Date.now(),
+          });
+        }}
+        onSceneUpdated={handleQaSceneUpdated}
       />
 
       {/* Safe "Plan & Medyayı Sıfırla" Confirmation Dialog */}

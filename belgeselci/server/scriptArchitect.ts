@@ -19,6 +19,7 @@ export const SCRIPT_WORDS_MIN = 1500;
 export const SCRIPT_WORDS_MAX = 6500;
 export const SCRIPT_WORDS_DEFAULT = 2500;
 export const SCRIPT_WPM_ESTIMATE = 135;
+export const SCRIPT_NOTES_MAX_CHARS = 4000;
 
 /**
  * Mandatory guardrail: Script Architect NEVER silently falls back to Flash models.
@@ -227,7 +228,7 @@ export function buildScriptArchitectPrompt(
 
   const targetWords = clampTargetWords(input.targetWords);
   const tone = normalizeScriptTone(input.tone);
-  const notes = String(input.notes || '').trim().slice(0, 2000);
+  const notes = String(input.notes || '').replace(/\r\n/g, '\n').trim().slice(0, SCRIPT_NOTES_MAX_CHARS);
   const nextVideoBridge = String(input.nextVideoBridge || '').replace(/\s+/g, ' ').trim().slice(0, 400);
 
   const harness = loadHarness('script_architect', undefined, {
@@ -248,7 +249,13 @@ export function buildScriptArchitectPrompt(
   ];
 
   if (notes) {
-    paramLines.push(`- Yönetmen Notu & Özel Vurgular: ${notes}`);
+    paramLines.push(`- Yönetmen Notu, Araştırma & Özel Vurgular:\n${notes}`);
+    paramLines.push(
+      '- Yönetmen Notu İşleme Kuralı 1 (Doğal Akış): Yönetmen Notu\'nda verilen her özel bilgi, kaynak, iddia veya popüler teori/komplo yama gibi durmadan belgeselin doğal hikâye akışına yedirilir.'
+    );
+    paramLines.push(
+      '- Yönetmen Notu İşleme Kuralı 2 (Adil & Kanıtlı Sınama): Popüler bir iddia, efsane veya komplo teorisi verildiyse bunu alay etmeden önce insanlara neden çekici geldiğini anlat, ardından güncel bilimsel/tarihsel kanıtlarla adil ve dürüst biçimde sına (çürüt veya belirsizliğini net belirt).'
+    );
   }
 
   if (nextVideoBridge) {

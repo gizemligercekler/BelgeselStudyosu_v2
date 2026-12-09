@@ -55,6 +55,7 @@ interface Step1UploadProps {
   onCancelProcess: () => void;
   onGoToExistingTimeline: () => void;
   onOpenTranscribeView?: () => void;
+  onOpenScriptArchitect?: () => void;
 }
 
 export const Step1Upload: React.FC<Step1UploadProps> = ({
@@ -93,6 +94,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   onCancelProcess,
   onGoToExistingTimeline,
   onOpenTranscribeView,
+  onOpenScriptArchitect,
 }) => {
   const audioInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -168,7 +170,9 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
           {!isProcessing && (
             <button
               type="button"
-              onClick={() => setScriptArchitectOpen(true)}
+              onClick={() =>
+                onOpenScriptArchitect ? onOpenScriptArchitect() : setScriptArchitectOpen(true)
+              }
               className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3.5 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/25"
             >
               <span aria-hidden="true">✍️</span>
@@ -786,11 +790,13 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
         )}
       </div>
 
-      <ScriptArchitectModal
-        open={scriptArchitectOpen}
-        settings={settings}
-        onClose={() => setScriptArchitectOpen(false)}
-      />
+      {!onOpenScriptArchitect && (
+        <ScriptArchitectModal
+          open={scriptArchitectOpen}
+          settings={settings}
+          onClose={() => setScriptArchitectOpen(false)}
+        />
+      )}
     </div>
   );
 };

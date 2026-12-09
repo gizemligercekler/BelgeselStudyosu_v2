@@ -41,6 +41,7 @@ interface TopBarProps {
   workflowAutopilotTaskCount?: number;
   workflowReadyForRender?: boolean;
   onOpenWorkflowGuide?: () => void;
+  onOpenAssistant?: () => void;
   onSelectStep: (step: WizardStep) => void;
   onSelectTranscribeView: () => void;
   onOpenSettings: () => void;
@@ -66,6 +67,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   workflowAutopilotTaskCount = 0,
   workflowReadyForRender = false,
   onOpenWorkflowGuide,
+  onOpenAssistant,
   onSelectStep,
   onSelectTranscribeView,
   onOpenSettings,
@@ -218,8 +220,24 @@ export const TopBar: React.FC<TopBarProps> = ({
             </nav>
           </div>
 
-          {/* Right: Strictly 4 Compact Items (Rehber, Bug, Sound, Menü) */}
+          {/* Right: Compact Controls (Asistan, Rehber, Bug, Sound, Menü) */}
           <div className="flex shrink-0 flex-nowrap items-center gap-2">
+            {/* ✨ Asistan (Ctrl+K) */}
+            {onOpenAssistant && (
+              <button
+                type="button"
+                onClick={onOpenAssistant}
+                title="Yönetmen Komut Asistanı (Ctrl+K)"
+                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/35 bg-[#D99B26]/10 px-2.5 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/60 hover:bg-[#D99B26]/20"
+              >
+                <span aria-hidden="true">✨</span>
+                <span>Asistan</span>
+                <kbd className="hidden rounded border border-[#D99B26]/30 bg-[#0B0F17]/70 px-1 py-0.5 font-mono text-[10px] leading-none text-[#FDE68A]/85 sm:inline-block">
+                  Ctrl+K
+                </kbd>
+              </button>
+            )}
+
             {/* 1. 🧭 Rehber */}
             {onOpenWorkflowGuide && (
               <button

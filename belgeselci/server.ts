@@ -87,12 +87,20 @@ import {
   cancelQualityAuditJob,
   ensureEraAnchorSheet,
   extractSceneAuditFrame,
+  fixSceneCustomHtmlWithAi,
   getQualityAuditProgress,
   patchQualityAuditIssueDismissed,
+  QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
+  QA_HTML_FIX_MAX_TOKENS,
+  QA_HTML_FIX_TIMEOUT_MS,
   readQualityAuditState,
+  revertQualityAuditSceneFix,
   runLocalPreChecks,
   runQualityAudit,
   startQualityAuditBackgroundJob,
+  suggestCleanMediaCandidates,
+  type QaIssueBrief,
+  type QaSceneMediaSnapshot,
   type QualityAuditLlmInvoker,
   type QualityAuditScope,
   type QualityAuditVisionInvoker,
@@ -106,6 +114,7 @@ import {
   NEON_HIGH_SUGGESTION,
   SCRIPT_COLAB_TIMEOUT_MS,
   SCRIPT_HYDROGEN_TIMEOUT_MS,
+  SCRIPT_NOTES_MAX_CHARS,
   type CompiledScriptPromptResult,
   type GenerateScriptResult,
   type ScriptArchitectLlmInvoker,
@@ -113,6 +122,14 @@ import {
   type ScriptHealthReport,
   type ScriptTone,
 } from './server/scriptArchitect.ts';
+import {
+  DIRECTOR_ASSISTANT_ALLOW_FLASH_FALLBACK,
+  DIRECTOR_ASSISTANT_MAX_TOKENS,
+  DIRECTOR_ASSISTANT_TIMEOUT_MS,
+  DIRECTOR_COMMAND_MAX_CHARS,
+  interpretDirectorCommand,
+  type DirectorAssistantLlmInvoker,
+} from './server/directorAssistant.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -25448,7 +25465,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         topic,
         targetWords: typeof body.targetWords === 'number' ? body.targetWords : Number(body.targetWords),
         tone: typeof body.tone === 'string' ? body.tone : 'auto',
-        notes: typeof body.notes === 'string' ? body.notes : '',
+        notes: typeof body.notes === 'string' ? body.notes.slice(0, SCRIPT_NOTES_MAX_CHARS) : '',
         nextVideoBridge: typeof body.nextVideoBridge === 'string' ? body.nextVideoBridge : '',
       });
       res.json({
@@ -25584,7 +25601,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           topic,
           targetWords: typeof body.targetWords === 'number' ? body.targetWords : Number(body.targetWords),
           tone: typeof body.tone === 'string' ? body.tone : 'auto',
-          notes: typeof body.notes === 'string' ? body.notes : '',
+          notes: typeof body.notes === 'string' ? body.notes.slice(0, SCRIPT_NOTES_MAX_CHARS) : '',
           nextVideoBridge: typeof body.nextVideoBridge === 'string' ? body.nextVideoBridge : '',
         },
         llmInvoker,
@@ -25609,6 +25626,499 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         error: msg,
         ...(code ? { code } : {}),
       });
+    }
+  });
+
+  // =========================================================================
+  // v4.3-B — Yönetmen Komut Asistanı (POST /api/assistant/interpret)
+  // =========================================================================
+  app.post('/api/assistant/interpret', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { command?: unknown };
+      const command =
+        typeof body.command === 'string'
+          ? body.command.trim().slice(0, DIRECTOR_COMMAND_MAX_CHARS)
+          : '';
+      if (!command) {
+        res.status(400).json({ error: 'Komut metni boş olamaz.' });
+        return;
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const reqCfg = resolveLlmConfigFromRequest(req);
+      let customBaseUrl = reqCfg.customBaseUrl;
+      let customModel = reqCfg.customModel;
+      if (!customBaseUrl || !customModel) {
+        try {
+          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+          if (!customBaseUrl && defaults.customLlmBaseUrl) {
+            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+          }
+          if (!customModel && defaults.customLlmModel) {
+            customModel = String(defaults.customLlmModel).trim();
+          }
+        } catch {
+          // ignore defaults read failure
+        }
+      }
+
+      const strictLlmConfig: ResolvedLlmRequestConfig = {
+        provider: 'gemini_with_custom_fallback',
+        customBaseUrl,
+        customModel: customModel || 'qwen4:latest',
+        customApiKey: reqCfg.customApiKey,
+        allowFlashFallback: DIRECTOR_ASSISTANT_ALLOW_FLASH_FALLBACK,
+      };
+
+      let llmInvoker: DirectorAssistantLlmInvoker | undefined;
+      if (hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+        llmInvoker = async ({
+          systemInstruction,
+          userPrompt,
+          maxTokens,
+          timeoutMs,
+          signal,
+        }) => {
+          const effectiveMax = Math.min(DIRECTOR_ASSISTANT_MAX_TOKENS, maxTokens || DIRECTOR_ASSISTANT_MAX_TOKENS);
+          const effectiveTimeout = Math.min(DIRECTOR_ASSISTANT_TIMEOUT_MS, timeoutMs || DIRECTOR_ASSISTANT_TIMEOUT_MS);
+          const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+            keyPool,
+            requestedModel: 'gemini-4-hydrogen',
+            contents: userPrompt as never,
+            label: 'director_assistant_interpret',
+            llmConfig: strictLlmConfig,
+            allowFlashFallback: DIRECTOR_ASSISTANT_ALLOW_FLASH_FALLBACK,
+            geminiTimeoutMs: effectiveTimeout,
+            customTimeoutMs: effectiveTimeout,
+            customMaxTokens: effectiveMax,
+            retryWaitRangeMs: [800, 1500],
+            signal,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              maxOutputTokens: effectiveMax,
+            },
+          });
+          return { text: response.text ?? '', modelUsed };
+        };
+      }
+
+      const result = await interpretDirectorCommand({ command, llmInvoker });
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Yönetmen komutu yorumlanamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // =========================================================================
+  // v4.3-B — QA Tek Tık Düzeltme, Geri Alma ve Temiz Medya Adayları (/api/qa/*)
+  // =========================================================================
+  app.post('/api/qa/fix-html', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: unknown;
+        sceneIndex?: unknown;
+        issue?: QaIssueBrief;
+      };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const sceneIndex = Number(body.sceneIndex);
+      if (!Number.isInteger(sceneIndex) || sceneIndex < 0) {
+        res.status(400).json({ error: 'Geçersiz sahne indeksi (sceneIndex).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const reqCfg = resolveLlmConfigFromRequest(req);
+      let customBaseUrl = reqCfg.customBaseUrl;
+      let customModel = reqCfg.customModel;
+      if (!customBaseUrl || !customModel) {
+        try {
+          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+          if (!customBaseUrl && defaults.customLlmBaseUrl) {
+            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+          }
+          if (!customModel && defaults.customLlmModel) {
+            customModel = String(defaults.customLlmModel).trim();
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const strictLlmConfig: ResolvedLlmRequestConfig = {
+        provider: 'gemini_with_custom_fallback',
+        customBaseUrl,
+        customModel: customModel || 'qwen4:latest',
+        customApiKey: reqCfg.customApiKey,
+        allowFlashFallback: QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
+      };
+
+      if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+        res.status(503).json({
+          error:
+            'Aktif Hydrogen veya Colab LLM bağlantısı bulunamadı. Ayarlar üzerinden LLM yapılandırın.',
+          code: 'LLM_BACKEND_UNAVAILABLE',
+        });
+        return;
+      }
+
+      const htmlLlmInvoker: QualityAuditLlmInvoker = async ({
+        prompt,
+        systemInstruction,
+        label,
+        maxTokens,
+        hydrogenTimeoutMs,
+        colabTimeoutMs,
+        signal,
+      }) => {
+        const effectiveMax = maxTokens ?? QA_HTML_FIX_MAX_TOKENS;
+        const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: 'gemini-4-hydrogen',
+          contents: prompt as never,
+          label,
+          llmConfig: strictLlmConfig,
+          allowFlashFallback: QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
+          geminiTimeoutMs: hydrogenTimeoutMs ?? QA_HTML_FIX_TIMEOUT_MS,
+          customTimeoutMs: colabTimeoutMs ?? QA_HTML_FIX_TIMEOUT_MS,
+          customMaxTokens: effectiveMax,
+          retryWaitRangeMs: [1200, 2000],
+          signal,
+          config: {
+            systemInstruction,
+            maxOutputTokens: effectiveMax,
+          },
+        });
+        return { text: response.text ?? '', modelUsed };
+      };
+
+      const fixed = await fixSceneCustomHtmlWithAi({
+        projectDir,
+        projectSlug: rawSlug,
+        sceneIndex,
+        issue: body.issue && typeof body.issue === 'object' ? body.issue : undefined,
+        llmInvoker: htmlLlmInvoker,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction(
+        'QA Düzelt',
+        `Sahne #${fixed.orderNumber} custom_html YZ ile yamalandı (${fixed.modelUsed || 'LLM'})`,
+        { projectSlug: rawSlug, sceneIndex, needsRerender: fixed.needsRerender }
+      );
+
+      res.json({
+        ok: true,
+        ...fixed,
+      });
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      const status = code === 'FLASH_APPROVAL_REQUIRED' ? 503 : 500;
+      const msg = err instanceof Error ? err.message : 'HTML düzeltme başarısız oldu.';
+      res.status(status).json({ error: msg, ...(code ? { code } : {}) });
+    }
+  });
+
+  app.post('/api/qa/revert-scene', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: unknown;
+        sceneIndex?: unknown;
+        revertType?: unknown;
+        previousHtml?: unknown;
+        previousCustomHtmlPath?: unknown;
+        previousInlineHtml?: unknown;
+        previousRenderedPath?: unknown;
+        previousMedia?: QaSceneMediaSnapshot;
+      };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const sceneIndex = Number(body.sceneIndex);
+      if (!Number.isInteger(sceneIndex) || sceneIndex < 0) {
+        res.status(400).json({ error: 'Geçersiz sahne indeksi (sceneIndex).' });
+        return;
+      }
+
+      const revertType = body.revertType === 'html' || body.revertType === 'media' ? body.revertType : null;
+      if (!revertType) {
+        res.status(400).json({ error: 'revertType alanı "html" veya "media" olmalıdır.' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const reverted = await revertQualityAuditSceneFix({
+        projectDir,
+        projectSlug: rawSlug,
+        sceneIndex,
+        revertType,
+        previousHtml: typeof body.previousHtml === 'string' ? body.previousHtml : undefined,
+        previousCustomHtmlPath:
+          typeof body.previousCustomHtmlPath === 'string' ? body.previousCustomHtmlPath : null,
+        previousInlineHtml:
+          typeof body.previousInlineHtml === 'string' ? body.previousInlineHtml : null,
+        previousRenderedPath:
+          typeof body.previousRenderedPath === 'string' ? body.previousRenderedPath : null,
+        previousMedia:
+          body.previousMedia && typeof body.previousMedia === 'object'
+            ? body.previousMedia
+            : undefined,
+      });
+
+      res.json(reverted);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sahne eski hâline geri alınamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/qa/suggest-media', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: unknown;
+        sceneIndex?: unknown;
+        issue?: QaIssueBrief;
+      };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const sceneIndex = Number(body.sceneIndex);
+      if (!Number.isInteger(sceneIndex) || sceneIndex < 0) {
+        res.status(400).json({ error: 'Geçersiz sahne indeksi (sceneIndex).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const { items } = readActiveLocalLibrary();
+      const usedMap = collectProjectUsedMediaMap({ projectSlug: rawSlug });
+
+      const result = await suggestCleanMediaCandidates({
+        projectDir,
+        projectSlug: rawSlug,
+        sceneIndex,
+        issue: body.issue && typeof body.issue === 'object' ? body.issue : undefined,
+        localLibraryItems: items,
+        isDuplicateFn: (item) =>
+          Boolean(
+            findDuplicateMediaUsage(usedMap, {
+              id: item.id,
+              source: 'local',
+              downloadUrl: `local://${item.id}`,
+              filePath: item.filePath,
+              filename: item.filename,
+              cleanName: item.cleanName,
+            })
+          ),
+      });
+
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Temiz medya adayları hesaplanamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/qa/apply-media', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: unknown;
+        sceneIndex?: unknown;
+        candidateId?: unknown;
+      };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const sceneIndex = Number(body.sceneIndex);
+      if (!Number.isInteger(sceneIndex) || sceneIndex < 0) {
+        res.status(400).json({ error: 'Geçersiz sahne indeksi (sceneIndex).' });
+        return;
+      }
+
+      const candidateId = String(body.candidateId || '').trim();
+      if (!candidateId || candidateId.length > 200 || /[\r\n\0]/.test(candidateId)) {
+        res.status(400).json({ error: 'Geçersiz medya aday kimliği (candidateId).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath || !fs.existsSync(timelinePath)) {
+        res.status(404).json({ error: 'Proje için timeline.json bulunamadı.' });
+        return;
+      }
+
+      const { items } = readActiveLocalLibrary();
+      const candidate = items.find((it) => it.id === candidateId);
+      if (!candidate) {
+        res.status(404).json({ error: 'Seçilen medya adayı yerel kütüphanede bulunamadı.' });
+        return;
+      }
+
+      const preTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+      const preScenes = Array.isArray(preTimeline.scenes)
+        ? (preTimeline.scenes as Array<Record<string, unknown>>)
+        : [];
+      const preScene = preScenes[sceneIndex];
+      if (!preScene) {
+        res.status(404).json({ error: `Sahne #${sceneIndex + 1} timeline.json içinde bulunamadı.` });
+        return;
+      }
+      const orderNumber =
+        typeof preScene.orderNumber === 'number' ? preScene.orderNumber : sceneIndex + 1;
+
+      // Enforce 100% project-wide Zero-Duplicate Media Shield (HTTP 409)
+      const dupCheck = checkProjectDuplicateMediaForDownload({
+        projectSlug: rawSlug,
+        downloadUrl: `local://${candidate.id}`,
+        source: 'local',
+        candidateId: candidate.id,
+        filename: candidate.filename,
+        filePath: candidate.filePath,
+        cleanName: candidate.cleanName,
+        excludeSceneId: typeof preScene.id === 'string' || typeof preScene.id === 'number' ? preScene.id : undefined,
+        sceneOrderNumber: orderNumber,
+        localLibraryItemsOverride: items,
+      });
+
+      if (dupCheck.duplicate) {
+        res.status(409).json({
+          error: dupCheck.error || 'DUPLICATE_MEDIA_IN_PROJECT',
+          message:
+            dupCheck.message ||
+            'Bu medya projede başka bir sahnede zaten kullanılıyor. Duble gösterim engellendi.',
+          usedInSceneNumber: dupCheck.usedInSceneNumber,
+          usedInSceneId: dupCheck.usedInSceneId,
+        });
+        return;
+      }
+
+      const downloaded = await downloadStockMediaToProject({
+        projectSlug: rawSlug,
+        downloadUrl: `local://${candidate.id}`,
+        mediaKind: candidate.mediaKind === 'video' ? 'video' : 'image',
+        sceneOrderNumber: orderNumber,
+        source: 'local',
+        suffix: `qa_${Date.now().toString(36).slice(-4)}`,
+      });
+
+      const appliedResult = await withProjectTimelineLock(rawSlug, async () => {
+        const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+        const freshScenes = Array.isArray(freshTimeline.scenes)
+          ? (freshTimeline.scenes as Array<Record<string, unknown>>)
+          : [];
+        const targetScene = freshScenes[sceneIndex];
+        if (!targetScene) {
+          throw new Error(`Sahne #${orderNumber} bulunamadı.`);
+        }
+
+        const previousMedia: QaSceneMediaSnapshot = {
+          filename: typeof targetScene.filename === 'string' ? targetScene.filename : undefined,
+          mediaType: typeof targetScene.mediaType === 'string' ? targetScene.mediaType : undefined,
+          source: typeof targetScene.source === 'string' ? targetScene.source : undefined,
+          stockSource: typeof targetScene.stockSource === 'string' ? targetScene.stockSource : undefined,
+          stockId: typeof targetScene.stockId === 'string' ? targetScene.stockId : undefined,
+          sourceFile: typeof targetScene.sourceFile === 'string' ? targetScene.sourceFile : undefined,
+          previewUrl: typeof targetScene.previewUrl === 'string' ? targetScene.previewUrl : undefined,
+          videoClips: Array.isArray(targetScene.videoClips)
+            ? (targetScene.videoClips as Array<{ path?: string; durationSec?: number }>)
+            : undefined,
+        };
+
+        targetScene.filename = downloaded.relativePath;
+        targetScene.previewUrl = downloaded.previewUrl;
+        targetScene.source = 'local';
+        targetScene.stockSource = 'local';
+        targetScene.stockId = candidate.id;
+        targetScene.sourceFile = candidate.filename;
+        if (candidate.mediaKind === 'video') {
+          targetScene.mediaType = 'stock_video';
+          targetScene.videoClips = [
+            {
+              path: downloaded.relativePath,
+              durationSec: candidate.durationSec || 6,
+            },
+          ];
+        } else {
+          targetScene.mediaType =
+            targetScene.mediaType === 'stock_video' || targetScene.mediaType === 'ai_video'
+              ? 'stock_photo'
+              : targetScene.mediaType || 'stock_photo';
+          delete targetScene.videoClips;
+        }
+
+        await writeJsonFileAtomic(timelinePath, freshTimeline);
+        return {
+          previousMedia,
+          updatedScene: targetScene,
+        };
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction(
+        'QA Düzelt',
+        `Sahne #${orderNumber} temiz yerel kütüphane görseliyle güncellendi (${candidate.filename})`,
+        { projectSlug: rawSlug, sceneIndex, candidateId: candidate.id }
+      );
+
+      res.json({
+        ok: true,
+        sceneIndex,
+        orderNumber,
+        previousMedia: appliedResult.previousMedia,
+        appliedMedia: {
+          candidateId: candidate.id,
+          filename: candidate.filename,
+          relativePath: downloaded.relativePath,
+          previewUrl: downloaded.previewUrl,
+          titleTr: candidate.titleTr || candidate.cleanName || candidate.filename,
+        },
+        updatedScene: appliedResult.updatedScene,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Temiz medya sahneye atanamadı.';
+      res.status(500).json({ error: msg });
     }
   });
 
