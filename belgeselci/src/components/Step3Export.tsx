@@ -45,6 +45,7 @@ import {
   EditorSettings,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
+  PacingRadarReport,
   QualityAuditReport,
   RealSfxConfig,
   SfxEvent,
@@ -76,6 +77,7 @@ import {
 } from '../utils/timelineMath';
 import { matchRealSfxForScenes, summarizeRealSfxEvents } from '../utils/sfxMatcher';
 import {
+  analyzePacingRadarApi,
   deleteBrandMusic,
   fetchAmbienceStatus,
   fetchBrandStatus,
@@ -326,6 +328,49 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         .map((p) => p.labelTr),
     [ambienceStatus]
   );
+
+  // v4.3-D: Micro-SFX Transition Sounds (0 synthesis, real local files X/4)
+  const [localMicroSfxEnabled, setLocalMicroSfxEnabled] = useState<boolean>(
+    studioDefaults?.enableMicroSfx !== false
+  );
+  const enableMicroSfx =
+    typeof studioDefaults?.enableMicroSfx === 'boolean'
+      ? studioDefaults.enableMicroSfx
+      : localMicroSfxEnabled;
+
+  const handleToggleMicroSfx = () => {
+    const next = !enableMicroSfx;
+    setLocalMicroSfxEnabled(next);
+    onPatchStudioDefaults?.({ enableMicroSfx: next });
+  };
+
+  const microSfxStatus = ambienceStatus?.microSfx ?? null;
+  const microSfxReadyCount = microSfxStatus?.readyCount ?? 0;
+  const microSfxTotalCategories = microSfxStatus?.totalCategories ?? 4;
+
+  // v4.3-D: 2026 YouTube Visual Pacing / Monotony Radar (0 quota, read-only)
+  const [pacingReport, setPacingReport] = useState<PacingRadarReport | null>(null);
+  const [pacingAlertsOpen, setPacingAlertsOpen] = useState(false);
+
+  useEffect(() => {
+    if (!scenes || scenes.length === 0) {
+      setPacingReport(null);
+      return;
+    }
+    let cancelled = false;
+    void analyzePacingRadarApi(scenes)
+      .then((report) => {
+        if (!cancelled) {
+          setPacingReport(report);
+        }
+      })
+      .catch(() => {
+        // Non-blocking proactive radar
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scenes]);
 
   // Real Local Cinematic SFX Library (sfx-library/)
   const [sfxLibraryStatus, setSfxLibraryStatus] = useState<SfxLibraryStatusResponse | null>(null);
@@ -1134,7 +1179,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         effectiveRealSfxConfig,
         youtubeCtaEnabled,
         atmosphereFxMode,
-        ambienceAudioEnabled
+        ambienceAudioEnabled,
+        enableMicroSfx
       );
 
       const startedRes = await startFinalProjectRender(slug, {
@@ -1146,6 +1192,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         chapterPauseSec: effectiveChapterPauseSec,
         atmosphereFxMode,
         ambienceAudioEnabled,
+        enableMicroSfx,
         cpu: false,
         noSfx: true,
         noAiAudio: true,
@@ -1317,6 +1364,86 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 </div>
               );
             })()}
+
+            {/* v4.3-D: 1-line 2026 Visual Pacing / Monotony Radar badge (0 quota, proactive) */}
+            {pacingReport && (
+              <div className="relative flex flex-col items-stretch lg:items-end">
+                {pacingReport.status === 'optimal' ? (
+                  <div
+                    className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-950/30 px-2.5 py-1 text-[11px] text-emerald-200"
+                    title={pacingReport.summaryTr}
+                  >
+                    <span className="truncate font-medium">
+                      ⚡ Görsel Ritim: {pacingReport.score}/100 · Optimal
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPacingAlertsOpen((prev) => !prev)}
+                      className="flex items-center justify-between gap-2 rounded-md border border-amber-400/45 bg-amber-950/35 px-2.5 py-1 text-[11px] text-amber-200 transition-colors hover:border-amber-300/65 hover:bg-amber-950/50"
+                      title={pacingReport.summaryTr}
+                    >
+                      <span className="truncate font-medium">
+                        ⚡ Görsel Ritim: {pacingReport.score}/100 · {pacingReport.alerts.length} uyarı
+                      </span>
+                      {pacingAlertsOpen ? (
+                        <ChevronUp className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                      )}
+                    </button>
+                    {pacingAlertsOpen && (
+                      <div className="mt-1.5 w-full max-w-md space-y-1.5 rounded-lg border border-amber-400/35 bg-[#0B0F17]/95 p-2.5 text-left text-[11px] shadow-xl">
+                        <div className="flex items-center justify-between border-b border-white/[0.08] pb-1 text-[10.5px] text-amber-200/90">
+                          <span>2026 Monotonluk Radarı (0 kota)</span>
+                          <span className="font-mono text-[#94A3B8]">
+                            Kanca geçişi: {pacingReport.metrics.hookTransitions} · Maks statik: {pacingReport.metrics.maxStaticSec}s
+                          </span>
+                        </div>
+                        {pacingReport.alerts.map((alert, idx) => {
+                          const firstOrder = alert.sceneNumbers[0];
+                          const targetIdx =
+                            typeof firstOrder === 'number'
+                              ? scenes.findIndex((s) => s.orderNumber === firstOrder)
+                              : -1;
+                          return (
+                            <div
+                              key={`${alert.code}-${idx}`}
+                              className="flex items-start justify-between gap-2 rounded border border-white/[0.06] bg-[#131924]/80 px-2 py-1.5"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="font-semibold text-amber-100">{alert.titleTr}</div>
+                                <div className="text-[10.5px] leading-snug text-[#94A3B8]">
+                                  {alert.detailTr}
+                                </div>
+                                <div className="font-mono text-[10px] text-[#64748B]">
+                                  {formatMMSS(alert.startSec)} · {alert.durationSec} sn · Sahne{' '}
+                                  {alert.sceneNumbers.map((n) => `#${n}`).join(', ')}
+                                </div>
+                              </div>
+                              {onJumpToScene && targetIdx >= 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPacingAlertsOpen(false);
+                                    onJumpToScene(targetIdx, firstOrder);
+                                  }}
+                                  className="shrink-0 rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                                >
+                                  Sahneye Git
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-end gap-2.5">
               {hasReadyLocalOutput && (
@@ -3023,6 +3150,44 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             }`}
           >
             {ambienceAudioEnabled ? 'Açık' : 'Kapalı'}
+          </button>
+        </div>
+
+        {/* Row 7 (Compact): Geçiş SFX / Micro-SFX (Lokal — v4.3-D) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 px-4 py-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Sparkles
+              className={`h-3.5 w-3.5 shrink-0 ${
+                enableMicroSfx && microSfxReadyCount > 0 ? 'text-[#D99B26]' : 'text-[#64748B]'
+              }`}
+            />
+            <span className="text-xs font-semibold text-[#F1F5F9]">
+              Geçiş SFX ({microSfxReadyCount}/{microSfxTotalCategories} hazır)
+            </span>
+            <span
+              className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                microSfxReadyCount > 0
+                  ? 'border-[#D99B26]/40 bg-[#D99B26]/15 text-[#FDE68A]'
+                  : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
+              }`}
+            >
+              Bölüm · İnfografik · CTA · Intro
+            </span>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={enableMicroSfx}
+            disabled={isLocalRenderRunning}
+            onClick={handleToggleMicroSfx}
+            className={`shrink-0 rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
+              enableMicroSfx
+                ? 'border-[#D99B26]/60 bg-[#D99B26]/20 text-[#FDE68A]'
+                : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
+          >
+            {enableMicroSfx ? 'Açık' : 'Kapalı'}
           </button>
         </div>
       </section>

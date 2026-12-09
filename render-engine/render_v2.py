@@ -45,6 +45,7 @@ _RENDER_ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _RENDER_ENGINE_DIR not in sys.path:
     sys.path.insert(0, _RENDER_ENGINE_DIR)
 import atmosphere_fx  # noqa: E402
+import micro_sfx  # noqa: E402
 
 LOSSLESS_AUDIO_EXTS = {".wav", ".aif", ".aiff", ".flac"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
@@ -5358,6 +5359,16 @@ def main() -> None:
         default="",
         help="Atmosfer FX onbellek klasoru (varsayilan: brand-assets/fx-cache).",
     )
+    parser.add_argument(
+        "--enable-micro-sfx",
+        action="store_true",
+        help="Lokal Micro-SFX gecis seslerini etkinlestir (varsayilan acik).",
+    )
+    parser.add_argument(
+        "--disable-micro-sfx",
+        action="store_true",
+        help="Lokal Micro-SFX gecis seslerini devre disi birak.",
+    )
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
@@ -5993,6 +6004,65 @@ def main() -> None:
             elif not found_local_cta_sfx:
                 cta_sfx_silent_notice_needed = True
 
+    # v4.3-D: Local Micro-SFX Transition Sounds (0 synthesis, 0 LLM, 0.0000s drift, >=3.5s cooldown)
+    if args.disable_micro_sfx:
+        micro_sfx_enabled = False
+    elif args.enable_micro_sfx:
+        micro_sfx_enabled = True
+    elif isinstance(data.get("enableMicroSfx"), bool):
+        micro_sfx_enabled = bool(data.get("enableMicroSfx"))
+    elif isinstance(studio_flow.get("enableMicroSfx"), bool):
+        micro_sfx_enabled = bool(studio_flow.get("enableMicroSfx"))
+    else:
+        micro_sfx_enabled = True
+
+    raw_micro_sfx_lib = micro_sfx.discover_micro_sfx_library(effective_sfx_library_dir)
+    micro_sfx_library: dict[str, Path] = {
+        cat: fpath
+        for cat, fpath in raw_micro_sfx_lib.items()
+        if probe_has_audio_stream(ffprobe_bin, fpath)
+    }
+    micro_sfx_events: list[dict] = []
+    if micro_sfx_enabled and (not args.no_audio) and micro_sfx_library:
+        occupied_for_micro: list[float] = []
+        for ev in all_real_sfx_events:
+            g_ev = ev.get("globalStartSec")
+            if g_ev is None:
+                try:
+                    g_ev = timeline_mapper.map_narration(float(ev.get("startSec", 0.0)))
+                except (TypeError, ValueError):
+                    continue
+            try:
+                occupied_for_micro.append(float(g_ev))
+            except (TypeError, ValueError):
+                continue
+        for ev in valid_sfx_events:
+            try:
+                occupied_for_micro.append(timeline_mapper.map_narration(float(ev.get("atSec", 0.0))))
+            except (TypeError, ValueError):
+                continue
+        est_total_timeline_sec = (
+            actual_intro_sec
+            + (transition_plan["boundary_frames"][-1] / float(fps))
+            + actual_outro_sec
+        )
+        micro_sfx_events = micro_sfx.plan_micro_sfx_events(
+            sfx_library=micro_sfx_library,
+            timeline_mapper=timeline_mapper,
+            scenes=scenes,
+            raw_chapter_titles=raw_chapter_titles,
+            transitions=transition_plan["transitions"],
+            cta_overlays=resolved_cta_overlays or planned_cta_overlays,
+            is_after_hook_intro=is_after_hook_intro,
+            hook_end_orig_sec=hook_end_orig_sec,
+            hook_end_sec=hook_end_sec,
+            total_timeline_sec=est_total_timeline_sec,
+            occupied_global_times=occupied_for_micro,
+            probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
+        )
+        if micro_sfx_events:
+            all_real_sfx_events.extend(micro_sfx_events)
+
     print("=" * 72, flush=True)
     print("Belgesel Studyosu v2.0 - Hibrit Tek-Gecisli 16:9 1080p Render Motoru", flush=True)
     if audio_missing_notice:
@@ -6074,6 +6144,14 @@ def main() -> None:
     print(
         f"[ATMOSPHERE] fx={atmosphere_fx_mode} applied_scenes={atmo_fx_applied_scenes} "
         f"ambience_blocks={len(ambience_audio_blocks)} library_ready={len(ambience_library)}/7",
+        flush=True,
+    )
+    print(
+        micro_sfx.format_micro_sfx_log(
+            enabled=bool(micro_sfx_enabled),
+            ready_count=len(micro_sfx_library),
+            planned_count=len(micro_sfx_events),
+        ),
         flush=True,
     )
     if valid_music_tracks:
@@ -6873,6 +6951,8 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(transition_audio_bridges)} gecis ses koprusu")
             if cta_sfx_events:
                 mix_desc_parts.append(f"{len(cta_sfx_events)} CTA lokal SFX")
+            if micro_sfx_events:
+                mix_desc_parts.append(f"{len(micro_sfx_events)} Micro-SFX gecis ({micro_sfx.MICRO_SFX_DEFAULT_DB:.0f} dB)")
             if ambience_audio_blocks:
                 mix_desc_parts.append(f"{len(ambience_audio_blocks)} lokal ortam sesi blogu")
             if valid_sfx_events:

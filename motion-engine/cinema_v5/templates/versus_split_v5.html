@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="tr" data-cinema-v5="1">
+<head>
+<meta charset="UTF-8" />
+<title>İkili Karşılaştırma v5 — Sinema v5 Evrensel Şablon</title>
+<link rel="stylesheet" href="../cinema_v5_kit.css" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #080b11;
+  }
+
+  .vs-split-backdrop {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .vs-side-cool {
+    background:
+      radial-gradient(ellipse 84% 72% at 32% 44%, rgba(118, 154, 198, 0.20) 0%, rgba(18, 28, 42, 0.90) 58%, #090e16 100%),
+      linear-gradient(155deg, #131c2a 0%, #090d14 100%);
+  }
+
+  .vs-side-warm {
+    background:
+      radial-gradient(ellipse 84% 72% at 68% 44%, rgba(217, 160, 67, 0.20) 0%, rgba(34, 24, 15, 0.90) 58%, #0d0a08 100%),
+      linear-gradient(205deg, #201710 0%, #0b0908 100%);
+  }
+
+  .vs-svg-full {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .vs-safe-layout {
+    justify-content: space-between;
+    gap: 18px;
+  }
+
+  .vs-header {
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .vs-header .cv5-title {
+    font-size: 48px;
+    margin-top: 8px;
+  }
+
+  .vs-columns {
+    display: grid;
+    grid-template-columns: 1fr 54px 1fr;
+    gap: 16px;
+    align-items: stretch;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .vs-col-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 24px 28px;
+    background: rgba(10, 14, 22, 0.78);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+
+  .vs-col-left {
+    border: 1px solid rgba(154, 186, 224, 0.28);
+    border-top: 3px solid #9abae0;
+  }
+
+  .vs-col-right {
+    border: 1px solid rgba(217, 160, 67, 0.34);
+    border-top: 3px solid #f5cd78;
+  }
+
+  .vs-col-tag {
+    font-family: var(--cv5-font-mono);
+    font-size: 15px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+  }
+
+  .vs-col-left .vs-col-tag {
+    color: #b4d0f0;
+  }
+
+  .vs-col-right .vs-col-tag {
+    color: #f5cd78;
+  }
+
+  .vs-col-heading {
+    margin: 6px 0 0;
+    font-family: var(--cv5-font-serif);
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1.18;
+    color: var(--cv5-ink-primary);
+  }
+
+  .vs-item-list {
+    list-style: none;
+    margin: 4px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .vs-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding-top: 10px;
+    border-top: 1px solid rgba(244, 238, 225, 0.10);
+  }
+
+  .vs-item-index {
+    font-family: var(--cv5-font-mono);
+    font-size: 15px;
+    font-weight: 700;
+    padding-top: 3px;
+    flex-shrink: 0;
+  }
+
+  .vs-col-left .vs-item-index {
+    color: #9abae0;
+  }
+
+  .vs-col-right .vs-item-index {
+    color: #f5cd78;
+  }
+
+  .vs-item-title {
+    margin: 0;
+    font-family: var(--cv5-font-serif);
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.24;
+    color: var(--cv5-ink-primary);
+  }
+
+  .vs-item-desc {
+    margin: 3px 0 0;
+    font-size: 17px;
+    line-height: 1.38;
+    color: var(--cv5-ink-secondary);
+  }
+
+  .vs-axis-spacer {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vs-center-badge {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    border: 1.5px solid #f5cd78;
+    background: #0c1018;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--cv5-font-mono);
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #f5cd78;
+    box-shadow: 0 0 22px rgba(217, 160, 67, 0.36);
+  }
+
+  .vs-synthesis-wrap {
+    position: absolute;
+    left: 8%;
+    right: 8%;
+    bottom: 18%;
+    z-index: 22;
+    pointer-events: none;
+  }
+
+  .vs-synthesis-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 28px;
+    padding: 18px 26px;
+    background: rgba(9, 13, 21, 0.90);
+    border: 1px solid rgba(217, 160, 67, 0.45);
+    border-left: 4px solid #f5cd78;
+  }
+
+  .vs-synthesis-kicker {
+    flex-shrink: 0;
+    font-family: var(--cv5-font-mono);
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #f5cd78;
+  }
+
+  .vs-synthesis-text {
+    margin: 0;
+    font-family: var(--cv5-font-serif);
+    font-size: 22px;
+    line-height: 1.35;
+    color: var(--cv5-ink-primary);
+    flex: 1;
+  }
+
+  .vs-bottom-reserve {
+    height: 92px;
+    flex-shrink: 0;
+  }
+</style>
+</head>
+<body>
+  <div id="stage" class="cv5-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="52" data-cam-pan-y="14" data-cam-zoom="0.04">
+    <!-- Derinlik Katmanı 1 (0.15): Sol serin arduvaz-gümüş / sağ sıcak kehribar-altın 2.5D müze zemini -->
+    <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.0">
+      <div class="vs-split-backdrop">
+        <div class="vs-side-cool"></div>
+        <div class="vs-side-warm"></div>
+      </div>
+      <div class="cv5-texture-archive"></div>
+      <svg class="vs-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="none">
+        <line x1="960" y1="60" x2="960" y2="960" stroke="rgba(244,238,225,0.08)" stroke-width="1" stroke-dasharray="6 10" />
+        <circle cx="960" cy="490" r="360" fill="none" stroke="rgba(217,160,67,0.08)" stroke-width="1" />
+        <circle cx="960" cy="490" r="240" fill="none" stroke="rgba(154,186,224,0.08)" stroke-width="1" />
+      </svg>
+    </div>
+
+    <!-- Derinlik Katmanı 2 (0.50): Merkez altın denge ekseni & simetrik 3'er maddelik karşılaştırma sütunları -->
+    <div class="cv5-layer" data-depth="0.50">
+      <svg class="vs-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="none" style="pointer-events: none;">
+        <defs>
+          <linearGradient id="vsAxisGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#f5cd78" stop-opacity="0.15" />
+            <stop offset="50%" stop-color="#f5cd78" stop-opacity="0.95" />
+            <stop offset="100%" stop-color="#d9a043" stop-opacity="0.22" />
+          </linearGradient>
+        </defs>
+        <line
+          id="centerAxisLine"
+          x1="960"
+          y1="210"
+          x2="960"
+          y2="758"
+          stroke="url(#vsAxisGrad)"
+          stroke-width="2.6"
+          stroke-linecap="round"
+        />
+      </svg>
+
+      <div class="cv5-safe-area vs-safe-layout">
+        <header class="vs-header">
+          <div id="eyebrow" class="cv5-eyebrow">KARŞILAŞTIRMALI ANALİZ · İKİ PERSPEKTİF</div>
+          <h1 id="mainTitle" class="cv5-title">Arkeolojik Bulgular ve Yazılı Gelenek</h1>
+        </header>
+
+        <div class="vs-columns">
+          <section id="leftCol" class="vs-col-card vs-col-left cv5-contact-shadow">
+            <div>
+              <div id="leftTag" class="vs-col-tag">I. TEZ · MADDİ KANIT</div>
+              <h2 id="leftTitle" class="vs-col-heading">Saha ve Kazı Verileri</h2>
+            </div>
+            <ul id="leftList" class="vs-item-list"></ul>
+          </section>
+
+          <div class="vs-axis-spacer">
+            <div id="centerBadge" class="vs-center-badge">VS</div>
+          </div>
+
+          <section id="rightCol" class="vs-col-card vs-col-right cv5-contact-shadow">
+            <div>
+              <div id="rightTag" class="vs-col-tag">II. TEZ · KAYNAK AKTARIMI</div>
+              <h2 id="rightTitle" class="vs-col-heading">Yazılı ve Sözlü Anlatı</h2>
+            </div>
+            <ul id="rightList" class="vs-item-list"></ul>
+          </section>
+        </div>
+
+        <div class="vs-bottom-reserve" aria-hidden="true"></div>
+      </div>
+    </div>
+
+    <!-- Derinlik Katmanı 3 (0.85): Sahnenin ikinci yarısında rack-focus ile odaklanan alt sentez / kırılma özeti -->
+    <div class="cv5-layer" data-depth="0.85">
+      <div class="vs-synthesis-wrap">
+        <div
+          id="synthesisStrip"
+          class="vs-synthesis-strip cv5-contact-shadow cv5-rack-fg"
+          data-rack-focus="focus-at:0.78"
+          data-rack-max-blur="3.8"
+        >
+          <span id="synthesisKicker" class="vs-synthesis-kicker">SENTEZ · KIRILMA ÖZETİ</span>
+          <p id="synthesisText" class="vs-synthesis-text">
+            İki kaynak grubu birlikte okunduğunda yalnızca olayın tarihi değil, toplumların hafızayı nasıl kurduğu da ortaya çıkar.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & deterministik toz -->
+    <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
+      <div class="cv5-light-shaft"></div>
+      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="26"></canvas>
+    </div>
+
+    <div class="cv5-vignette"></div>
+    <div class="cv5-grain"></div>
+  </div>
+
+<script>
+(function () {
+  var DEFAULT_DATA = {
+    eyebrow: "KARŞILAŞTIRMALI ANALİZ · İKİ PERSPEKTİF",
+    title: "Arkeolojik Bulgular ve Yazılı Gelenek",
+    centerBadge: "VS",
+    leftTag: "I. TEZ · MADDİ KANIT",
+    leftTitle: "Saha ve Kazı Verileri",
+    leftItems: [
+      { title: "Katmanlı Tarihlendirme", desc: "Radyokarbon ve stratigrafi doğrudan zaman aralığı verir." },
+      { title: "Fiziksel İzler", desc: "Mimari kalıntı ve aletler günlük yaşamı somutlaştırır." },
+      { title: "Sınırlı Niyet Okuması", desc: "Sembollerin ardındaki inancı tek başına açıklamakta zorlanır." }
+    ],
+    rightTag: "II. TEZ · KAYNAK AKTARIMI",
+    rightTitle: "Yazılı ve Sözlü Anlatı",
+    rightItems: [
+      { title: "Kültürel Bağlam", desc: "Metinler dönemin kavramlarını ve zihniyetini aktarır." },
+      { title: "Kuşaklar Arası Hafıza", desc: "Efsaneler ve kronikler uzun erimli olayları taşır." },
+      { title: "Editoryal Yorum Payı", desc: "Sonraki dönemlerin politik bakışı metne yansıyabilir." }
+    ],
+    synthesisKicker: "SENTEZ · KIRILMA ÖZETİ",
+    synthesisText: "İki kaynak grubu birlikte okunduğunda yalnızca olayın tarihi değil, toplumların hafızayı nasıl kurduğu da ortaya çıkar."
+  };
+
+  var AXIS_LEN = 548;
+  var leftItemEls = [];
+  var rightItemEls = [];
+
+  function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+  function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+
+  function renderColumnItems(listId, items) {
+    var ul = document.getElementById(listId);
+    if (!ul) return [];
+    ul.innerHTML = "";
+    var out = [];
+    var safeItems = Array.isArray(items) && items.length > 0 ? items.slice(0, 3) : [];
+    for (var i = 0; i < safeItems.length; i++) {
+      var li = document.createElement("li");
+      li.className = "vs-item";
+      li.innerHTML =
+        '<span class="vs-item-index"></span>' +
+        '<div><h3 class="vs-item-title"></h3><p class="vs-item-desc"></p></div>';
+      li.querySelector(".vs-item-index").textContent = "0" + (i + 1);
+      li.querySelector(".vs-item-title").textContent = String(safeItems[i].title || "");
+      li.querySelector(".vs-item-desc").textContent = String(safeItems[i].desc || "");
+      ul.appendChild(li);
+      out.push(li);
+    }
+    return out;
+  }
+
+  function applyData(raw) {
+    var d = Object.assign({}, DEFAULT_DATA, raw || {});
+    var setText = function (id, txt) {
+      var el = document.getElementById(id);
+      if (el && txt) el.textContent = String(txt);
+    };
+    setText("eyebrow", d.eyebrow);
+    setText("mainTitle", d.title || d.headline);
+    setText("centerBadge", d.centerBadge);
+    setText("leftTag", d.leftTag);
+    setText("leftTitle", d.leftTitle);
+    setText("rightTag", d.rightTag);
+    setText("rightTitle", d.rightTitle);
+    setText("synthesisKicker", d.synthesisKicker);
+    setText("synthesisText", d.synthesisText);
+
+    leftItemEls = renderColumnItems(
+      "leftList",
+      Array.isArray(d.leftItems) && d.leftItems.length > 0 ? d.leftItems : DEFAULT_DATA.leftItems
+    );
+    rightItemEls = renderColumnItems(
+      "rightList",
+      Array.isArray(d.rightItems) && d.rightItems.length > 0 ? d.rightItems : DEFAULT_DATA.rightItems
+    );
+  }
+
+  window.initMotion = function (data) {
+    applyData(data || window.__MOTION_DATA__ || {});
+    window.setTime(0, Number((data && data.durationSec) || 6.0));
+  };
+
+  window.setTime = function (t, duration) {
+    var dur = Math.max(0.5, Number(duration) || 6.0);
+    var p = clamp01((Number(t) || 0) / dur);
+
+    // Merkez altın denge ekseni yukarıdan aşağıya pürüzsüz çizilir
+    var axisP = easeOutCubic(clamp01(p / 0.34));
+    var axisLine = document.getElementById("centerAxisLine");
+    if (axisLine) {
+      axisLine.style.strokeDasharray = String(AXIS_LEN);
+      axisLine.style.strokeDashoffset = (AXIS_LEN * (1 - axisP)).toFixed(2);
+    }
+
+    var badge = document.getElementById("centerBadge");
+    if (badge) {
+      var bP = easeOutCubic(clamp01((p - 0.12) / 0.22));
+      badge.style.opacity = bP.toFixed(3);
+      badge.style.transform = "scale(" + (0.78 + 0.22 * bP).toFixed(4) + ")";
+    }
+
+    // Sol ve sağ sütunlar merkezden iki yana simetrik açılır
+    var colP = easeOutCubic(clamp01((p - 0.08) / 0.28));
+    var leftCol = document.getElementById("leftCol");
+    var rightCol = document.getElementById("rightCol");
+    if (leftCol) {
+      leftCol.style.opacity = colP.toFixed(3);
+      leftCol.style.transform = "translate3d(" + (-(1 - colP) * 32).toFixed(2) + "px, 0, 0)";
+    }
+    if (rightCol) {
+      rightCol.style.opacity = colP.toFixed(3);
+      rightCol.style.transform = "translate3d(" + ((1 - colP) * 32).toFixed(2) + "px, 0, 0)";
+    }
+
+    // 3'er madde sırayla simetrik belirir
+    for (var i = 0; i < 3; i++) {
+      var itemStart = 0.16 + i * 0.12;
+      var itemP = easeOutCubic(clamp01((p - itemStart) / 0.18));
+      if (leftItemEls[i]) {
+        leftItemEls[i].style.opacity = itemP.toFixed(3);
+        leftItemEls[i].style.transform = "translate3d(" + (-(1 - itemP) * 18).toFixed(2) + "px, 0, 0)";
+      }
+      if (rightItemEls[i]) {
+        rightItemEls[i].style.opacity = itemP.toFixed(3);
+        rightItemEls[i].style.transform = "translate3d(" + ((1 - itemP) * 18).toFixed(2) + "px, 0, 0)";
+      }
+    }
+
+    // Sahnenin ikinci yarısında alt sentez / kırılma özeti şeridi odaklanır
+    var synthP = easeOutCubic(clamp01((p - 0.48) / 0.24));
+    var synth = document.getElementById("synthesisStrip");
+    if (synth) {
+      synth.style.opacity = (0.18 + 0.82 * synthP).toFixed(3);
+      synth.style.transform = "translate3d(0, " + ((1 - synthP) * 20).toFixed(2) + "px, 0)";
+    }
+
+    if (typeof window.__CINEMA_V5_TICK === "function") {
+      window.__CINEMA_V5_TICK(t, dur);
+    }
+  };
+
+  applyData(window.__MOTION_DATA__ || {});
+  window.setTime(0, 6.0);
+})();
+</script>
+<script src="../cinema_v5_runtime.js"></script>
+</body>
+</html>

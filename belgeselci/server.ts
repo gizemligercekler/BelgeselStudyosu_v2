@@ -48,6 +48,7 @@ import {
   type GroundingLlmInvoker,
   type VisionGroundingResult,
 } from './server/annotatedPhotoGrounding.ts';
+import { analyzePacingRadar } from './server/pacingRadar.ts';
 import {
   DEFAULT_STUDIO_DEFAULTS,
   mergeWithStudioDefaults,
@@ -6444,6 +6445,7 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
      * Optik derinlik için uygun arka/ön katmanlarda \`data-rack-focus="bg"\` / \`data-rack-focus="fg"\`, atmosfer için \`.cv5-vignette\`, \`.cv5-grain\`, \`.cv5-light-shaft\` ve deterministik \`window.__CINEMA_V5_TICK(t, duration)\` zaman kancasını destekle.
      * Koyu müze/belgesel paleti (obsidyen/arduvaz/sıcak parşömen + tek ana vurgu rengi: altın/kehribar/bakır/kızıl) ve yüksek kontrast kullan; tüm yazılar %100 Türkçe (\`İ/ı/I/i\`) olsun.
      * Figür veya manzara gerekiyorsa düz 2D çizim yerine **çok katmanlı gölgeli + \`rim-light\` (\`.cv5-rim-silhouette\`) ışıklı sisli ufuk silueti**, **gravür/taş kabartma estetiği**, **LEMMiNO/Vox tarzı harita/kronoloji/ölçüm cetveli (\`.cv5-ruler\`)** veya **yerel fotoğraf (\`.cv5-photo-backdrop\` + \`{{SCENE_IMAGE}}\`) üzerine 2.5D editoryal analiz katmanı** üret.
+      * **5 Evrensel Sinema v5 Arketipi (içeriğe en uygun olanı seç):** (1) *Kronoloji* (yatay ilerleyen altın zaman çizelgesi), (2) *Sisli Ufuk Silueti* (katmanlı atmosfer & rim-light ufuk), (3) *Fotoğraf-Üstü Büyüteç* (fotoğraf üzerine optik çağrı çizgisi & analiz), (4) *2.5D Topografik Harita* (eşyükselti konturları, altın rota yayı & optik pinler), (5) *İkili Karşılaştırma* (iki tez/dönem/kaynak/figür için kontrastlı bölünmüş sahne & merkez denge ekseni).
 10. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
 }
 
@@ -23891,6 +23893,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         chapterPauseSec?: number;
         atmosphereFxMode?: 'off' | 'subtle' | 'vivid';
         ambienceAudioEnabled?: boolean;
+        enableMicroSfx?: boolean;
         cpu?: boolean;
         noSfx?: boolean;
         noAiAudio?: boolean;
@@ -23908,11 +23911,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       };
       let studioDefaultsAtmosphereFx: 'off' | 'subtle' | 'vivid' = 'subtle';
       let studioDefaultsAmbienceEnabled = true;
+      let studioDefaultsMicroSfxEnabled = true;
       try {
         const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
         studioDefaultsAtmosphereFx = parseAtmosphereFxMode(defaults.atmosphereFxMode) ?? 'subtle';
         studioDefaultsAmbienceEnabled =
           typeof defaults.ambienceAudioEnabled === 'boolean' ? defaults.ambienceAudioEnabled : true;
+        studioDefaultsMicroSfxEnabled =
+          typeof defaults.enableMicroSfx === 'boolean' ? defaults.enableMicroSfx : true;
       } catch {
         // Fallback to safe UI defaults
       }
@@ -23927,6 +23933,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         typeof body.ambienceAudioEnabled === 'boolean'
           ? body.ambienceAudioEnabled
           : studioDefaultsAmbienceEnabled;
+      let resolvedMicroSfxEnabled: boolean =
+        typeof body.enableMicroSfx === 'boolean'
+          ? body.enableMicroSfx
+          : studioDefaultsMicroSfxEnabled;
 
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
@@ -24058,8 +24068,15 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ) {
           resolvedAmbienceAudioEnabled = timelineToSave.ambienceAudioEnabled;
         }
+        if (
+          typeof body.enableMicroSfx !== 'boolean' &&
+          typeof timelineToSave.enableMicroSfx === 'boolean'
+        ) {
+          resolvedMicroSfxEnabled = timelineToSave.enableMicroSfx;
+        }
         timelineToSave.atmosphereFxMode = resolvedAtmosphereFxMode;
         timelineToSave.ambienceAudioEnabled = resolvedAmbienceAudioEnabled;
+        timelineToSave.enableMicroSfx = resolvedMicroSfxEnabled;
 
         enrichTimelineSceneTransitionMeta(timelineToSave);
         await writeJsonFileAtomic(timelinePath, timelineToSave);
@@ -24132,6 +24149,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ) {
           resolvedAmbienceAudioEnabled = existingTimeline.ambienceAudioEnabled;
         }
+        if (
+          typeof body.enableMicroSfx !== 'boolean' &&
+          typeof existingTimeline.enableMicroSfx === 'boolean'
+        ) {
+          resolvedMicroSfxEnabled = existingTimeline.enableMicroSfx;
+        }
         enrichTimelineSceneTransitionMeta(existingTimeline);
         if (shouldPersistExisting || Array.isArray(existingTimeline.scenes)) {
           await writeJsonFileAtomic(timelinePath, existingTimeline);
@@ -24179,6 +24202,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         resolvedAtmosphereFxMode,
         '--ambience-audio',
         resolvedAmbienceAudioEnabled ? 'on' : 'off',
+        resolvedMicroSfxEnabled ? '--enable-micro-sfx' : '--disable-micro-sfx',
       ];
       if (body.cpu === true) pyArgs.push('--cpu');
       if (body.noSfx === true) pyArgs.push('--no-sfx');
@@ -27288,12 +27312,121 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     };
   }
 
+  const MICRO_SFX_AUDIO_EXTS = new Set(['.wav', '.mp3', '.ogg', '.flac']);
+  const MICRO_SFX_CATEGORY_SPECS: ReadonlyArray<{
+    id: 'chapter' | 'infographic' | 'cta' | 'reveal';
+    labelTr: string;
+    keywords: readonly string[];
+  }> = [
+    { id: 'chapter', labelTr: 'Bölüm Geçişi', keywords: ['impact', 'bell', 'chapter', 'boom', 'hit'] },
+    { id: 'infographic', labelTr: 'İnfografik / Motion', keywords: ['whoosh', 'swoosh', 'slide', 'transition'] },
+    { id: 'cta', labelTr: 'YouTube CTA', keywords: ['click', 'pop', 'cta', 'chime', 'notify'] },
+    { id: 'reveal', labelTr: 'Kanca Sonrası Intro', keywords: ['reveal', 'riser', 'intro', 'swell'] },
+  ];
+
+  async function scanMicroSfxStatus() {
+    const sfxSubDir = path.join(SFX_LIBRARY_DIR, 'sfx');
+    const subFiles = (await listAudioFilesRecursive(sfxSubDir, false)).filter((f) =>
+      MICRO_SFX_AUDIO_EXTS.has(path.extname(f).toLowerCase())
+    );
+    const rootFiles = (await listAudioFilesRecursive(SFX_LIBRARY_DIR, true)).filter(
+      (f) =>
+        MICRO_SFX_AUDIO_EXTS.has(path.extname(f).toLowerCase()) &&
+        !path.resolve(f).startsWith(path.resolve(sfxSubDir) + path.sep)
+    );
+    const orderedFiles = [...subFiles, ...rootFiles];
+
+    const matched = new Map<'chapter' | 'infographic' | 'cta' | 'reveal', string>();
+    for (const abs of orderedFiles) {
+      const stem = normalizeAmbienceToken(path.parse(abs).name);
+      const parentName =
+        path.resolve(path.dirname(abs)) !== path.resolve(SFX_LIBRARY_DIR) &&
+        path.basename(path.dirname(abs)).toLowerCase() !== 'sfx'
+          ? normalizeAmbienceToken(path.basename(path.dirname(abs)))
+          : '';
+      let matchedCat: (typeof MICRO_SFX_CATEGORY_SPECS)[number]['id'] | null = null;
+      for (const spec of MICRO_SFX_CATEGORY_SPECS) {
+        if (spec.keywords.some((kw) => stem.includes(kw))) {
+          matchedCat = spec.id;
+          break;
+        }
+      }
+      if (!matchedCat && parentName) {
+        for (const spec of MICRO_SFX_CATEGORY_SPECS) {
+          if (spec.keywords.some((kw) => parentName.includes(kw))) {
+            matchedCat = spec.id;
+            break;
+          }
+        }
+      }
+      if (matchedCat && !matched.has(matchedCat)) {
+        matched.set(matchedCat, path.relative(SFX_LIBRARY_DIR, abs).replace(/\\/g, '/'));
+      }
+    }
+
+    const categories: Record<
+      'chapter' | 'infographic' | 'cta' | 'reveal',
+      { ready: boolean; file: string | null; labelTr: string }
+    > = {
+      chapter: { ready: false, file: null, labelTr: 'Bölüm Geçişi' },
+      infographic: { ready: false, file: null, labelTr: 'İnfografik / Motion' },
+      cta: { ready: false, file: null, labelTr: 'YouTube CTA' },
+      reveal: { ready: false, file: null, labelTr: 'Kanca Sonrası Intro' },
+    };
+
+    let readyCount = 0;
+    for (const spec of MICRO_SFX_CATEGORY_SPECS) {
+      const file = matched.get(spec.id) ?? null;
+      const ready = file !== null;
+      if (ready) readyCount += 1;
+      categories[spec.id] = { ready, file, labelTr: spec.labelTr };
+    }
+
+    return {
+      readyCount,
+      totalCategories: MICRO_SFX_CATEGORY_SPECS.length,
+      categories,
+    };
+  }
+
   app.get('/api/sfx/ambience-status', async (_req: Request, res: Response) => {
     try {
-      const ambienceStatus = await scanAmbienceStatus();
-      res.json(ambienceStatus);
+      const [ambienceStatus, microSfx] = await Promise.all([
+        scanAmbienceStatus(),
+        scanMicroSfxStatus(),
+      ]);
+      res.json({ ...ambienceStatus, microSfx });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Ortam sesi durumu okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/sfx/status', async (_req: Request, res: Response) => {
+    try {
+      const [ambienceStatus, microSfx] = await Promise.all([
+        scanAmbienceStatus(),
+        scanMicroSfxStatus(),
+      ]);
+      res.json({ ...ambienceStatus, microSfx });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX kütüphane durumu okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.3-D: 2026 YouTube Algoritması Görsel Ritim / Monotonluk Radarı (0 kota · salt-okunur)
+  app.post('/api/pacing/analyze', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { scenes?: unknown };
+      if (!Array.isArray(body.scenes)) {
+        res.status(400).json({ error: 'Geçerli bir scenes dizisi gönderilmelidir.' });
+        return;
+      }
+      const report = analyzePacingRadar(body.scenes);
+      res.json(report);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Görsel ritim analizi yapılamadı.';
       res.status(500).json({ error: msg });
     }
   });

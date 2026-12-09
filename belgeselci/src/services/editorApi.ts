@@ -10,6 +10,7 @@ import {
   EditorSettings,
   EraAnchorSheet,
   GeneratedScenePlanItem,
+  PacingRadarReport,
   QualityAuditIssue,
   QualityAuditProgress,
   QualityAuditReport,
@@ -3283,6 +3284,7 @@ export async function startFinalProjectRender(
     chapterPauseSec?: number;
     atmosphereFxMode?: AtmosphereFxMode;
     ambienceAudioEnabled?: boolean;
+    enableMicroSfx?: boolean;
     cpu?: boolean;
     noSfx?: boolean;
     noAiAudio?: boolean;
@@ -3838,6 +3840,43 @@ export async function fetchAmbienceStatus(): Promise<AmbienceStatusResponse> {
     '/api/sfx/ambience-status',
     { method: 'GET' },
     'Lokal ortam sesleri durumu',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function analyzePacingRadarApi(
+  scenes: TimelineScene[]
+): Promise<PacingRadarReport> {
+  const compactScenes = scenes.map((sc) => ({
+    id: sc.id,
+    orderNumber: sc.orderNumber,
+    startSec: sc.startSec,
+    endSec: sc.endSec,
+    durationSec: sc.durationSec,
+    mediaType: sc.mediaType,
+    filename: sc.filename,
+    motionSpec: sc.motionSpec
+      ? {
+          template: sc.motionSpec.template,
+          customHtmlPath: sc.motionSpec.customHtmlPath,
+          inlineHtml: sc.motionSpec.inlineHtml ? '1' : undefined,
+        }
+      : undefined,
+    videoClips: Array.isArray(sc.videoClips) && sc.videoClips.length > 0 ? [1] : undefined,
+  }));
+  const result = await runSingleFetch<PacingRadarReport>(
+    '/api/pacing/analyze',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenes: compactScenes }),
+    },
+    'Görsel ritim analizi',
     undefined,
     { isBackgroundPoll: true }
   );

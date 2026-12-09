@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Belgesel Studyosu v2 — v4.3-D Micro-SFX Gecis Sesleri Motoru (micro_sfx.py)
+---------------------------------------------------------------------------
+%100 Evrensel · 0 Sentetik Ses · 0 LLM · 0.0000s Drift · Anti-Spam (>= 3.5s)
+
+Kurallar:
+  1. KESIN KURAL: ASLA yapay/sentetik ton veya gurultu uretmez.
+     Yalnizca `sfx-library/sfx/` ve `sfx-library/` klasorlerindeki gercek
+     lokal ses dosyalarini (`.wav`, `.mp3`, `.ogg`, `.flac`) kesfeder.
+  2. 4 Evrensel Gecis Kategorisi:
+     - `chapter`     : `impact`, `bell`, `chapter`, `boom`, `hit` (BOLUM 2+ girisleri)
+     - `infographic` : `whoosh`, `swoosh`, `slide`, `transition` (`custom_html` / motion infografik girisleri)
+     - `cta`         : `click`, `pop`, `cta`, `chime`, `notify` (YouTube CTA bindirmesi girisleri)
+     - `reveal`      : `reveal`, `riser`, `intro`, `swell` (`after_hook` kanca sonrasi intro gecisi)
+  3. Kulak Dostu Miksaj & Anti-Spam Kalkani:
+     - Tum zaman damgalari `TimelineOffsetMapper` uzerinden `0.0000s` drift ile hesaplanir
+       (`after_hook` + `chapter_pause_sec` dahil).
+     - Iki mikro SFX arasinda en az `3.5s` soguma suresi (*anti-spam*) zorunludur.
+     - Rafine dusuk seviye (`-22.0 dB` — anlaticiyi ASLA bastirmaz), yumusak fade-in/out ile
+       2-pass `-14.0 LUFS` + True-Peak limitleyici hattina beslenir.
+     - Kutuphanede dosya yoksa sifir hata ile sessizce atlar ve
+       `[MICRO_SFX] 0/4 local files ready -> skipped gracefully` loglar.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+import math
+import re
+
+MICRO_SFX_EXTENSIONS: frozenset[str] = frozenset({".wav", ".mp3", ".ogg", ".flac"})
+
+MICRO_SFX_CATEGORIES: tuple[str, ...] = ("chapter", "infographic", "cta", "reveal")
+
+MICRO_SFX_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "chapter": ("impact", "bell", "chapter", "boom", "hit"),
+    "infographic": ("whoosh", "swoosh", "slide", "transition"),
+    "cta": ("click", "pop", "cta", "chime", "notify"),
+    "reveal": ("reveal", "riser", "intro", "swell"),
+}
+
+MICRO_SFX_LABELS_TR: dict[str, str] = {
+    "chapter": "Bölüm Geçişi",
+    "infographic": "İnfografik / Motion",
+    "cta": "YouTube CTA",
+    "reveal": "Kanca Sonrası Intro",
+}
+
+MICRO_SFX_PRIORITY: dict[str, int] = {
+    "reveal": 0,
+    "chapter": 1,
+    "cta": 2,
+    "infographic": 3,
+}
+
+MICRO_SFX_COOLDOWN_SEC: float = 3.5
+MICRO_SFX_DEFAULT_DB: float = -22.0
+MICRO_SFX_FADE_IN_SEC: float = 0.015
+MICRO_SFX_FADE_OUT_SEC: float = 0.22
+MICRO_SFX_MAX_DURATION_SEC: float = 2.4
+
+_TR_FOLD_MAP = str.maketrans({
+    "ç": "c",
+    "ğ": "g",
+    "ı": "i",
+    "İ": "i",
+    "ö": "o",
+    "ş": "s",
+    "ü": "u",
+    "Ç": "c",
+    "Ğ": "g",
+    "Ö": "o",
+    "Ş": "s",
+    "Ü": "u",
+})
+
+
+def _fold_ascii_lower(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").translate(_TR_FOLD_MAP).lower()).strip()
+
+
+def _match_category_for_stem(stem: str) -> str | None:
+    """Deterministically matches a filename stem against the 4 Micro-SFX categories."""
+    raw = str(stem or "").translate(_TR_FOLD_MAP).lower()
+    if not raw:
+        return None
+    for category in MICRO_SFX_CATEGORIES:
+        for kw in MICRO_SFX_KEYWORDS[category]:
+            if kw in raw:
+                return category
+    return None
+
+
+def _iter_candidate_audio_files(sfx_root: Path) -> list[tuple[int, Path]]:
+    """
+    Yields real, non-empty local audio files inside `sfx-library/sfx/` (priority 0)
+    and `sfx-library/` (priority 1), explicitly skipping `ambience/`.
+    Sorted deterministically for 100% reproducible selection.
+    """
+    candidates: list[tuple[int, Path]] = []
+    if not sfx_root.exists() or not sfx_root.is_dir():
+        return candidates
+
+    sfx_sub = sfx_root / "sfx"
+    if sfx_sub.exists() and sfx_sub.is_dir():
+        for entry in sorted(sfx_sub.rglob("*"), key=lambda p: p.as_posix().lower()):
+            if not entry.is_file():
+                continue
+            if entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
+                continue
+            try:
+                if entry.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            candidates.append((0, entry))
+
+    for entry in sorted(sfx_root.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_dir():
+            name_low = entry.name.lower()
+            if name_low in ("ambience", "sfx"):
+                continue
+            # Also support shallow category subfolders like sfx-library/chapter/*.wav
+            for sub_entry in sorted(entry.iterdir(), key=lambda p: p.name.lower()):
+                if not sub_entry.is_file():
+                    continue
+                if sub_entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
+                    continue
+                try:
+                    if sub_entry.stat().st_size <= 0:
+                        continue
+                except OSError:
+                    continue
+                candidates.append((1, sub_entry))
+            continue
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
+            continue
+        try:
+            if entry.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        candidates.append((1, entry))
+
+    return candidates
+
+
+def discover_micro_sfx_library(sfx_root: Path | str) -> dict[str, Path]:
+    """
+    Discovers ONLY real existing non-empty local audio files in `sfx-library/` and
+    `sfx-library/sfx/` across the 4 universal categories (`chapter`, `infographic`,
+    `cta`, `reveal`). Never creates or synthesizes any audio file.
+    """
+    root = Path(sfx_root)
+    found: dict[str, Path] = {}
+    candidates = _iter_candidate_audio_files(root)
+
+    # First pass: exact stem/filename match in deterministic priority order
+    for _prio, fpath in candidates:
+        cat = _match_category_for_stem(fpath.stem)
+        if cat is None and fpath.parent != root and fpath.parent.name.lower() != "sfx":
+            cat = _match_category_for_stem(fpath.parent.name)
+        if cat is not None and cat not in found:
+            found[cat] = fpath
+            if len(found) == len(MICRO_SFX_CATEGORIES):
+                break
+
+    return found
+
+
+def inspect_micro_sfx_library(sfx_root: Path | str) -> dict[str, Any]:
+    """
+    Returns a JSON-serializable status report of the 4 Micro-SFX categories (`X/4`).
+    """
+    root = Path(sfx_root)
+    discovered = discover_micro_sfx_library(root)
+    categories: dict[str, dict[str, Any]] = {}
+    for cat in MICRO_SFX_CATEGORIES:
+        fpath = discovered.get(cat)
+        rel_file: str | None = None
+        if fpath is not None:
+            try:
+                rel_file = fpath.relative_to(root).as_posix()
+            except ValueError:
+                rel_file = fpath.name
+        categories[cat] = {
+            "ready": fpath is not None,
+            "file": rel_file,
+            "labelTr": MICRO_SFX_LABELS_TR[cat],
+            "keywords": list(MICRO_SFX_KEYWORDS[cat]),
+        }
+
+    return {
+        "readyCount": len(discovered),
+        "totalCategories": len(MICRO_SFX_CATEGORIES),
+        "categories": categories,
+    }
+
+
+def is_infographic_scene(scene: dict[str, Any]) -> bool:
+    """
+    Detects whether a scene is a custom_html / motion infographic scene (universal,
+    content-agnostic).
+    """
+    if not isinstance(scene, dict):
+        return False
+    media_type = str(scene.get("mediaType") or scene.get("media_type") or "").strip().lower()
+    if media_type == "motion_graphic":
+        return True
+    motion_spec = scene.get("motionSpec")
+    if isinstance(motion_spec, dict):
+        tpl = str(motion_spec.get("template") or "").strip().lower()
+        if tpl == "custom_html" or tpl:
+            return True
+        if str(motion_spec.get("customHtmlPath") or "").strip():
+            return True
+        if str(motion_spec.get("inlineHtml") or "").strip():
+            return True
+    for key in ("customHtmlPath", "inlineHtml", "motionTemplate"):
+        if str(scene.get(key) or "").strip():
+            return True
+    fname = str(scene.get("filename") or scene.get("file") or "").strip().lower()
+    if "motion" in fname and fname.endswith((".mp4", ".mov", ".webm")):
+        return True
+    return False
+
+
+def _extract_chapter_two_plus_times(
+    raw_chapter_titles: list[dict[str, Any]] | None,
+    transitions: list[dict[str, Any]] | None = None,
+) -> list[float]:
+    """
+    Extracts original narration start times for BÖLÜM 2+ chapter entrances
+    (ignoring opening title at t <= 0.5s).
+    """
+    times: list[float] = []
+    if isinstance(raw_chapter_titles, list):
+        for idx, ch in enumerate(raw_chapter_titles):
+            if not isinstance(ch, dict):
+                continue
+            try:
+                t_val = float(ch.get("startSec", ch.get("timeSec", ch.get("start", 0.0))))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(t_val):
+                continue
+            if idx == 0 and t_val <= 1.0:
+                continue
+            if t_val <= 0.5:
+                continue
+            if all(abs(t_val - existing) > 0.5 for existing in times):
+                times.append(t_val)
+
+    if isinstance(transitions, list):
+        for tr in transitions:
+            if not isinstance(tr, dict) or tr.get("reason") != "chapter_start":
+                continue
+            try:
+                t_val = float(tr.get("orig_start_sec", tr.get("start_sec", 0.0)))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(t_val) or t_val <= 0.5:
+                continue
+            if all(abs(t_val - existing) > 0.5 for existing in times):
+                times.append(t_val)
+
+    times.sort()
+    return times
+
+
+def _resolve_after_hook_intro_global_time(
+    timeline_mapper: Any,
+    is_after_hook_intro: bool,
+    hook_end_orig_sec: float,
+    hook_end_sec: float,
+) -> float | None:
+    """
+    Computes the exact 0.0000s-drift global timestamp where the `after_hook`
+    intro begins on the final rendered timeline.
+    """
+    if not is_after_hook_intro:
+        return None
+    if timeline_mapper is not None:
+        events = getattr(timeline_mapper, "events", None)
+        if isinstance(events, list):
+            for ev in events:
+                if isinstance(ev, dict) and ev.get("kind") == "intro":
+                    g_t = float(ev.get("global_start_sec", 0.0))
+                    if math.isfinite(g_t) and g_t > 0.0:
+                        return round(g_t, 4)
+    fallback = float(hook_end_sec or hook_end_orig_sec or 0.0)
+    return round(fallback, 4) if (math.isfinite(fallback) and fallback > 0.0) else None
+
+
+def plan_micro_sfx_events(
+    *,
+    sfx_library: dict[str, Path],
+    timeline_mapper: Any,
+    scenes: list[dict[str, Any]] | None = None,
+    raw_chapter_titles: list[dict[str, Any]] | None = None,
+    transitions: list[dict[str, Any]] | None = None,
+    cta_overlays: list[dict[str, Any]] | None = None,
+    is_after_hook_intro: bool = False,
+    hook_end_orig_sec: float = 0.0,
+    hook_end_sec: float = 0.0,
+    total_timeline_sec: float | None = None,
+    cooldown_sec: float = MICRO_SFX_COOLDOWN_SEC,
+    level_db: float = MICRO_SFX_DEFAULT_DB,
+    occupied_global_times: list[float] | None = None,
+    probe_duration_fn: Callable[[Path], float] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Plans deterministic, 0.0000s-drift, ear-friendly Micro-SFX events across the
+    4 categories (`chapter`, `infographic`, `cta`, `reveal`) with strict `>= 3.5s`
+    anti-spam cooldown filtering.
+    """
+    if not sfx_library:
+        return []
+
+    eff_cooldown = max(0.0, float(cooldown_sec))
+    eff_db = max(-30.0, min(-12.0, float(level_db)))
+    raw_candidates: list[dict[str, Any]] = []
+
+    # 1. `reveal` — after_hook intro entrance
+    if "reveal" in sfx_library:
+        reveal_t = _resolve_after_hook_intro_global_time(
+            timeline_mapper=timeline_mapper,
+            is_after_hook_intro=is_after_hook_intro,
+            hook_end_orig_sec=hook_end_orig_sec,
+            hook_end_sec=hook_end_sec,
+        )
+        if reveal_t is not None:
+            raw_candidates.append({
+                "category": "reveal",
+                "globalStartSec": reveal_t,
+                "path": sfx_library["reveal"],
+                "reason": "after_hook_intro_reveal",
+            })
+
+    # 2. `chapter` — BÖLÜM 2+ chapter title entrances via TimelineOffsetMapper.map_chapter_card
+    if "chapter" in sfx_library:
+        ch_times = _extract_chapter_two_plus_times(raw_chapter_titles, transitions)
+        for t_orig in ch_times:
+            if timeline_mapper is not None and hasattr(timeline_mapper, "map_chapter_card"):
+                g_t = float(timeline_mapper.map_chapter_card(t_orig)[0])
+            elif timeline_mapper is not None and hasattr(timeline_mapper, "map_narration"):
+                g_t = float(timeline_mapper.map_narration(t_orig))
+            else:
+                g_t = float(t_orig)
+            if math.isfinite(g_t) and g_t >= 0.0:
+                raw_candidates.append({
+                    "category": "chapter",
+                    "globalStartSec": round(g_t, 4),
+                    "path": sfx_library["chapter"],
+                    "reason": "chapter_entrance",
+                })
+
+    # 3. `cta` — YouTube CTA overlay entrances (already mapped to global timeline)
+    if "cta" in sfx_library and isinstance(cta_overlays, list):
+        for cta in cta_overlays:
+            if not isinstance(cta, dict):
+                continue
+            g_val = cta.get("globalStartSec", cta.get("global_start_sec", cta.get("start_sec")))
+            if g_val is None and cta.get("orig_start_sec") is not None and timeline_mapper is not None:
+                g_val = timeline_mapper.map_narration(float(cta["orig_start_sec"]))
+            try:
+                g_t = float(g_val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(g_t) and g_t >= 0.0:
+                raw_candidates.append({
+                    "category": "cta",
+                    "globalStartSec": round(g_t, 4),
+                    "path": sfx_library["cta"],
+                    "reason": f"cta_{str(cta.get('kind') or 'overlay')}",
+                })
+
+    # 4. `infographic` — custom_html / motion infographic scene entrances
+    if "infographic" in sfx_library and isinstance(scenes, list):
+        cur_orig = 0.0
+        for idx, sc in enumerate(scenes):
+            if not isinstance(sc, dict):
+                continue
+            try:
+                sc_start = float(sc.get("startTime", sc.get("startSec", cur_orig)))
+            except (TypeError, ValueError):
+                sc_start = cur_orig
+            try:
+                sc_dur = max(0.0, float(sc.get("durationSec", 0.0)))
+            except (TypeError, ValueError):
+                sc_dur = 0.0
+            cur_orig = sc_start + sc_dur
+
+            if not is_infographic_scene(sc):
+                continue
+            if timeline_mapper is not None and hasattr(timeline_mapper, "map_narration"):
+                g_t = float(timeline_mapper.map_narration(sc_start))
+            else:
+                g_t = float(sc_start)
+            # Avoid harsh impulse right at 0.000s when no intro precedes scene 0
+            if idx == 0 and g_t < 0.15:
+                continue
+            if math.isfinite(g_t) and g_t >= 0.0:
+                raw_candidates.append({
+                    "category": "infographic",
+                    "globalStartSec": round(g_t, 4),
+                    "path": sfx_library["infographic"],
+                    "reason": f"infographic_scene_{idx + 1}",
+                })
+
+    # Deterministic chronological sort; ties broken by editorial priority
+    raw_candidates.sort(
+        key=lambda item: (
+            round(float(item["globalStartSec"]), 4),
+            MICRO_SFX_PRIORITY.get(str(item["category"]), 99),
+        )
+    )
+
+    # Anti-spam cooldown shield (>= 3.5s between consecutive Micro-SFX events)
+    # Also avoids clashing within 0.75s of pre-existing explicit SFX events if provided.
+    external_occupied = [
+        float(t)
+        for t in (occupied_global_times or [])
+        if isinstance(t, (int, float)) and math.isfinite(float(t))
+    ]
+    duration_cache: dict[Path, float] = {}
+    planned: list[dict[str, Any]] = []
+    last_micro_t: float | None = None
+
+    for cand in raw_candidates:
+        g_t = float(cand["globalStartSec"])
+        if total_timeline_sec is not None and g_t >= max(0.0, float(total_timeline_sec) - 0.15):
+            continue
+        if last_micro_t is not None and (g_t - last_micro_t) < (eff_cooldown - 1e-6):
+            continue
+        if any(abs(g_t - ext_t) < 0.75 for ext_t in external_occupied):
+            continue
+
+        fpath: Path = cand["path"]
+        if fpath not in duration_cache:
+            probed = 0.0
+            if probe_duration_fn is not None:
+                try:
+                    probed = max(0.0, float(probe_duration_fn(fpath) or 0.0))
+                except Exception:
+                    probed = 0.0
+            duration_cache[fpath] = probed if probed > 0.05 else 1.2
+
+        probed_dur = duration_cache[fpath]
+        clip_dur = min(probed_dur, MICRO_SFX_MAX_DURATION_SEC)
+        if total_timeline_sec is not None:
+            remaining = max(0.0, float(total_timeline_sec) - g_t)
+            if remaining < 0.12:
+                continue
+            clip_dur = min(clip_dur, remaining)
+
+        fade_in = min(MICRO_SFX_FADE_IN_SEC, clip_dur * 0.25)
+        fade_out = min(MICRO_SFX_FADE_OUT_SEC, clip_dur * 0.45)
+
+        planned.append({
+            "path": fpath,
+            "category": cand["category"],
+            "reason": cand["reason"],
+            "source": "micro_sfx",
+            "startSec": round(g_t, 4),
+            "globalStartSec": round(g_t, 4),
+            "durationSec": round(clip_dur, 4),
+            "probedDurationSec": round(probed_dur, 4),
+            "fadeInSec": round(fade_in, 4),
+            "fadeOutSec": round(fade_out, 4),
+            "effectiveDb": round(eff_db, 2),
+        })
+        last_micro_t = g_t
+
+    return planned
+
+
+def format_micro_sfx_log(
+    *,
+    enabled: bool,
+    ready_count: int,
+    planned_count: int,
+    total_categories: int = len(MICRO_SFX_CATEGORIES),
+    cooldown_sec: float = MICRO_SFX_COOLDOWN_SEC,
+    level_db: float = MICRO_SFX_DEFAULT_DB,
+) -> str:
+    """Formats the standardized single-line [MICRO_SFX] telemetry log."""
+    if not enabled:
+        return f"[MICRO_SFX] disabled by flag ({ready_count}/{total_categories} local files ready)"
+    if ready_count <= 0:
+        return f"[MICRO_SFX] 0/{total_categories} local files ready -> skipped gracefully"
+    return (
+        f"[MICRO_SFX] {ready_count}/{total_categories} local files ready -> "
+        f"planned {planned_count} events (cooldown>={cooldown_sec:.1f}s, level={level_db:.1f}dB)"
+    )

@@ -375,6 +375,9 @@ export default function App() {
     ...(typeof savedPrefs?.ambienceAudioEnabled === 'boolean'
       ? { ambienceAudioEnabled: savedPrefs.ambienceAudioEnabled }
       : {}),
+    ...(typeof savedPrefs?.enableMicroSfx === 'boolean'
+      ? { enableMicroSfx: savedPrefs.enableMicroSfx }
+      : {}),
   }));
   const [playerVolume, setPlayerVolume] = useState<number>(() => {
     if (typeof savedPrefs?.playerVolume === 'number' && Number.isFinite(savedPrefs.playerVolume)) {
@@ -755,6 +758,7 @@ export default function App() {
         atmosphereFxMode: studioDefaults.atmosphereFxMode ?? 'subtle',
         brandIntroPlacement: studioDefaults.brandIntroPlacement ?? 'after_hook',
         ambienceAudioEnabled: studioDefaults.ambienceAudioEnabled !== false,
+        enableMicroSfx: studioDefaults.enableMicroSfx !== false,
       };
       window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefsPayload));
     } catch {
@@ -808,6 +812,7 @@ export default function App() {
     studioDefaults.atmosphereFxMode,
     studioDefaults.brandIntroPlacement,
     studioDefaults.ambienceAudioEnabled,
+    studioDefaults.enableMicroSfx,
     scheduleSaveStudioDefaults,
   ]);
 
@@ -2165,6 +2170,7 @@ export default function App() {
         atmosphereFxMode: studioDefaults.atmosphereFxMode ?? 'subtle',
         brandIntroPlacement: studioDefaults.brandIntroPlacement ?? 'after_hook',
         ambienceAudioEnabled: studioDefaults.ambienceAudioEnabled !== false,
+        enableMicroSfx: studioDefaults.enableMicroSfx !== false,
       };
       const prevView = activeView;
       const prevStep = activeStep;
@@ -2203,6 +2209,12 @@ export default function App() {
           case 'set_ambience_audio':
             defaultsPatch.ambienceAudioEnabled = action.value;
             summaries.push(action.value ? 'Lokal ortam sesi açıldı' : 'Lokal ortam sesi kapatıldı');
+            break;
+          case 'set_micro_sfx':
+            defaultsPatch.enableMicroSfx = action.value;
+            summaries.push(
+              action.value ? 'Geçiş Micro-SFX sesleri açıldı' : 'Geçiş Micro-SFX sesleri kapatıldı'
+            );
             break;
           case 'navigate_step': {
             const allowed =
@@ -2273,6 +2285,7 @@ export default function App() {
       scheduleSaveStudioDefaults,
       scriptArchitectOpen,
       studioDefaults.ambienceAudioEnabled,
+      studioDefaults.enableMicroSfx,
       studioDefaults.atmosphereFxMode,
       studioDefaults.brandIntroPlacement,
       studioDefaults.chapterPauseSec,

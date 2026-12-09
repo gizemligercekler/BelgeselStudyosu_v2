@@ -178,12 +178,27 @@ export interface AmbienceProfileStatus {
   source: 'ambience' | 'sfx-library' | null;
 }
 
+export type MicroSfxCategoryId = 'chapter' | 'infographic' | 'cta' | 'reveal';
+
+export interface MicroSfxCategoryStatus {
+  ready: boolean;
+  file: string | null;
+  labelTr: string;
+}
+
+export interface MicroSfxStatusResponse {
+  readyCount: number;
+  totalCategories: number;
+  categories: Record<MicroSfxCategoryId, MicroSfxCategoryStatus>;
+}
+
 export interface AmbienceStatusResponse {
   ok: boolean;
   ambienceDir: string;
   readyCount: number;
   totalProfiles: number;
   profiles: AmbienceProfileStatus[];
+  microSfx?: MicroSfxStatusResponse;
 }
 
 export interface RealSfxEvent {
@@ -277,6 +292,7 @@ export interface StudioDefaults {
   youtubeCtaEnabled: boolean;
   atmosphereFxMode?: AtmosphereFxMode;
   ambienceAudioEnabled?: boolean;
+  enableMicroSfx?: boolean;
   zoomRate: number; // percent per second (0.25 => 0.25%/sn <=> 0.0025 decimal/sn)
   playerVolume: number; // 0..1
   playerMuted: boolean;
@@ -313,6 +329,7 @@ export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   youtubeCtaEnabled: true,
   atmosphereFxMode: 'subtle',
   ambienceAudioEnabled: true,
+  enableMicroSfx: true,
   zoomRate: 0.25,
   playerVolume: 1.0,
   playerMuted: false,
@@ -709,6 +726,7 @@ export interface PersistedUserPreferences {
   atmosphereFxMode?: AtmosphereFxMode;
   brandIntroPlacement?: BrandIntroPlacement;
   ambienceAudioEnabled?: boolean;
+  enableMicroSfx?: boolean;
 }
 
 export interface PersistedSession {
@@ -845,8 +863,36 @@ export type DirectorAction =
   | { type: 'set_atmosphere_fx'; value: AtmosphereFxMode }
   | { type: 'set_intro_placement'; value: BrandIntroPlacement }
   | { type: 'set_ambience_audio'; value: boolean }
+  | { type: 'set_micro_sfx'; value: boolean }
   | { type: 'navigate_step'; value: WizardStep }
   | { type: 'open_modal'; value: 'script_architect' | 'quality_audit' };
+
+export type PacingRadarAlertCode = 'hook_slow' | 'long_static_scene' | 'monotone_streak';
+
+export interface PacingRadarAlert {
+  code: PacingRadarAlertCode;
+  severity: 'warn';
+  titleTr: string;
+  detailTr: string;
+  sceneNumbers: number[];
+  startSec: number;
+  durationSec: number;
+}
+
+export interface PacingRadarMetrics {
+  totalScenes: number;
+  hookTransitions: number;
+  maxStaticSec: number;
+  formatVarietyRatio: number;
+}
+
+export interface PacingRadarReport {
+  score: number;
+  status: 'optimal' | 'warn';
+  summaryTr: string;
+  metrics: PacingRadarMetrics;
+  alerts: PacingRadarAlert[];
+}
 
 export type DirectorInterpretSource = 'local' | 'llm' | 'blocked';
 

@@ -2,13 +2,15 @@
 /**
  * Belgesel Stüdyosu — Cinema v5 Local Demo MP4 Generator (v4.3-C)
  *
- * Renders one (or all 3) universal Cinema v5 reference templates into real
+ * Renders one (or all 5) universal Cinema v5 reference templates into real
  * 1920x1080 30fps 6-second MP4 video(s) using `motion-engine/render_motion.py`
  * with ZERO live LLM/API calls.
  *
  * Usage:
  *   node motion-engine/render_v5_demo.mjs
  *   node motion-engine/render_v5_demo.mjs --template horizon_silhouette_v5 --duration 6
+ *   node motion-engine/render_v5_demo.mjs --template editorial_map_v5 --duration 6
+ *   node motion-engine/render_v5_demo.mjs --template versus_split_v5 --duration 6
  *   node motion-engine/render_v5_demo.mjs --template all --out C:\Temp\v5_demos
  *   node motion-engine/render_v5_demo.mjs --template photo_callout_v5 --out C:\Temp\callout_demo.mp4
  */
@@ -25,6 +27,8 @@ export const V5_DEMO_TEMPLATES = [
   'editorial_timeline_v5',
   'horizon_silhouette_v5',
   'photo_callout_v5',
+  'editorial_map_v5',
+  'versus_split_v5',
 ];
 
 export const V5_TEMPLATES_DIR = path.join(__dirname, 'cinema_v5', 'templates');
@@ -153,7 +157,7 @@ if (isDirectRun) {
     console.log(
       [
         'Kullanım: node motion-engine/render_v5_demo.mjs [seçenekler]',
-        '  --template <ad|all>  editorial_timeline_v5 | horizon_silhouette_v5 | photo_callout_v5 | all',
+        '  --template <ad|all>  editorial_timeline_v5 | horizon_silhouette_v5 | photo_callout_v5 | editorial_map_v5 | versus_split_v5 | all',
         '  --duration <saniye>  Varsayılan: 6',
         '  --out <yol>          Hedef .mp4 dosyası veya klasör (varsayılan: os.tmpdir()/belgesel_cinema_v5_demo)',
         '  --data <json>        İsteğe bağlı özel veri JSON dosyası',

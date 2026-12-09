@@ -9,6 +9,7 @@ export type DirectorAction =
   | { type: 'set_atmosphere_fx'; value: AtmosphereFxValue }
   | { type: 'set_intro_placement'; value: IntroPlacementValue }
   | { type: 'set_ambience_audio'; value: boolean }
+  | { type: 'set_micro_sfx'; value: boolean }
   | { type: 'navigate_step'; value: NavigateStepValue }
   | { type: 'open_modal'; value: OpenModalValue };
 
@@ -199,6 +200,22 @@ function extractAmbienceAudio(clause: string): boolean | null {
   return null;
 }
 
+function extractMicroSfx(clause: string): boolean | null {
+  const mentionsMicroSfx =
+    /\b(gecis\s+ses\w*|gecis\s+sfx\w*|mikro\s*sfx\w*|micro\s*sfx\w*|micro\s+ses\w*|mikro\s+ses\w*)\b/.test(
+      clause,
+    );
+  if (!mentionsMicroSfx) return null;
+
+  if (/\b(kapat|kapali|sustur|devre\s+disi|olmasin|iptal|off|false|kes|kaldir)\b/.test(clause)) {
+    return false;
+  }
+  if (/\b(ac|acik|aktif|etkin|ekle|cal|on|true|etkinlestir)\b/.test(clause)) {
+    return true;
+  }
+  return null;
+}
+
 function extractOpenModal(clause: string): OpenModalValue | null {
   if (
     /\b(senaryo\s+mimar\w*|script\s*architect|senaryo\s+olustur\w*|senaryo\s+yaz\w*|senaryo\s+asistan\w*)\b/.test(
@@ -265,6 +282,10 @@ export function describeDirectorActionTr(action: DirectorAction): string {
       return action.value
         ? 'Lokal ortam sesleri açıldı'
         : 'Lokal ortam sesleri kapatıldı';
+    case 'set_micro_sfx':
+      return action.value
+        ? 'Geçiş Micro-SFX sesleri açıldı'
+        : 'Geçiş Micro-SFX sesleri kapatıldı';
     case 'navigate_step': {
       const stepName =
         action.value === 1 ? '1. Başlat' : action.value === 2 ? '2. Stüdyo' : '3. Dışa Aktar';
@@ -323,6 +344,11 @@ export function parseDirectorCommandLocal(command: string): DirectorInterpretRes
     const ambience = extractAmbienceAudio(clause);
     if (ambience !== null) {
       byType.set('set_ambience_audio', { type: 'set_ambience_audio', value: ambience });
+    }
+
+    const microSfx = extractMicroSfx(clause);
+    if (microSfx !== null) {
+      byType.set('set_micro_sfx', { type: 'set_micro_sfx', value: microSfx });
     }
 
     const modal = extractOpenModal(clause);
@@ -417,6 +443,18 @@ export function sanitizeDirectorActions(rawActions: unknown): {
       continue;
     }
 
+    if (type === 'set_micro_sfx') {
+      if (typeof rawVal === 'boolean') {
+        byType.set('set_micro_sfx', {
+          type: 'set_micro_sfx',
+          value: rawVal,
+        });
+      } else {
+        rejectedCount += 1;
+      }
+      continue;
+    }
+
     if (type === 'navigate_step') {
       const num = typeof rawVal === 'number' ? rawVal : Number(rawVal);
       if (Number.isInteger(num) && VALID_NAVIGATE_STEP.has(num)) {
@@ -489,15 +527,16 @@ export function buildDirectorAssistantLlmPrompt(command: string): {
 } {
   const systemInstruction = [
     'Sen Belgesel Stüdyosu v2 için güvenli Yönetmen Komut Çözücüsüsün.',
-    'Görevin: Kullanıcının Türkçe komutunu YALNIZCA aşağıdaki 6 güvenli aksiyona (JSON) çevirmek.',
+    'Görevin: Kullanıcının Türkçe komutunu YALNIZCA aşağıdaki 7 güvenli aksiyona (JSON) çevirmek.',
     'KESİN YASAK: Dosya silme, proje/plan sıfırlama, medya temizleme veya render başlatma aksiyonu ASLA üretme.',
     'İzin verilen aksiyon şeması (whitelist):',
     '1. {"type":"set_chapter_pause","value":0|2|3|4|5}',
     '2. {"type":"set_atmosphere_fx","value":"off"|"subtle"|"vivid"}',
     '3. {"type":"set_intro_placement","value":"start"|"after_hook"}',
     '4. {"type":"set_ambience_audio","value":true|false}',
-    '5. {"type":"navigate_step","value":1|2|3} (1=Başlat, 2=Stüdyo, 3=Dışa Aktar)',
-    '6. {"type":"open_modal","value":"script_architect"|"quality_audit"}',
+    '5. {"type":"set_micro_sfx","value":true|false}',
+    '6. {"type":"navigate_step","value":1|2|3} (1=Başlat, 2=Stüdyo, 3=Dışa Aktar)',
+    '7. {"type":"open_modal","value":"script_architect"|"quality_audit"}',
     'SADECE geçerli JSON döndür: {"actions":[...],"warningTr":"opsiyonel kısa Türkçe uyarı"}',
     'Uygun aksiyon yoksa {"actions":[],"warningTr":"kısa açıklama"} döndür.',
   ].join('\n');

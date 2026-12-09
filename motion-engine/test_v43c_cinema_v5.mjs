@@ -105,12 +105,18 @@ function makeMockElement(tagName, attrs = {}, className = '') {
       this.children.push(child);
       return child;
     },
+    getTotalLength() {
+      return 1000;
+    },
     querySelector(sel) {
       if (sel.startsWith('.')) {
         const cls = sel.slice(1);
         return this.children.find((c) => c.classList.contains(cls)) || makeMockElement('SPAN', {}, cls);
       }
       return null;
+    },
+    querySelectorAll() {
+      return [];
     },
     getContext(kind) {
       if (kind !== '2d') return null;
@@ -399,12 +405,25 @@ async function runTests() {
     }
 
     // -----------------------------------------------------------------------
-    // TEST 3: 3 Reference v5 Templates Structural & Offline Verification + Demo CLI
+    // TEST 3: All 5 Universal Reference v5 Templates Structural & Offline Verification + Demo CLI
     // -----------------------------------------------------------------------
     {
       const kitCss = fs.readFileSync(CINEMA_V5_KIT_CSS_PATH, 'utf-8');
       assert.ok(kitCss.includes('feTurbulence'), 'cinema_v5_kit.css must contain offline SVG feTurbulence film grain');
       assert.equal(/@import\s+url\s*\(\s*["']?https?:/i.test(kitCss), false, 'Kit CSS must not import remote fonts/CSS');
+
+      const expectedTemplates = [
+        'editorial_timeline_v5',
+        'horizon_silhouette_v5',
+        'photo_callout_v5',
+        'editorial_map_v5',
+        'versus_split_v5',
+      ];
+      assert.deepEqual(
+        [...V5_DEMO_TEMPLATES],
+        expectedTemplates,
+        `V5_DEMO_TEMPLATES must include all 5 universal templates: ${expectedTemplates.join(', ')}`
+      );
 
       const forbiddenEnglishRe = /\b(?:ARCHIVAL RECORD|TIMELINE|SCENE TIME|SAHNE ZAMANI|BELGESEL ANLATIMI)\b/i;
 
@@ -428,6 +447,16 @@ async function runTests() {
         assert.ok(/[ÇĞİÖŞÜçğıöşü]/.test(raw), `${tplName} must contain authentic Turkish characters`);
         assert.equal(forbiddenEnglishRe.test(raw), false, `${tplName} must not contain forbidden English/debug labels`);
 
+        // Specific v4.3-D checks for the 2 new universal templates
+        if (tplName === 'editorial_map_v5') {
+          assert.ok(/stroke-dashoffset|strokeDashoffset/.test(raw), 'editorial_map_v5 must animate route arc via stroke-dashoffset');
+          assert.ok(/__CINEMA_V5_TICK/.test(raw), 'editorial_map_v5 must hook into __CINEMA_V5_TICK');
+        }
+        if (tplName === 'versus_split_v5') {
+          assert.ok(/stroke-dashoffset|strokeDashoffset/.test(raw), 'versus_split_v5 must draw center balance axis deterministically');
+          assert.ok(/__CINEMA_V5_TICK/.test(raw), 'versus_split_v5 must hook into __CINEMA_V5_TICK');
+        }
+
         // Verify demo CLI arg builder points safely into tmpRoot
         const demoOut = path.join(tmpRoot, `${tplName}.mp4`);
         const cliArgs = buildRenderMotionArgs({ htmlPath, outPath: demoOut, durationSec: 6 });
@@ -436,7 +465,15 @@ async function runTests() {
         assert.ok(cliArgs.includes(path.resolve(demoOut)));
       }
 
-      console.log('PASS [3/5]: All 3 universal v5 templates verified (100% offline, Turkish, >=3 depth layers, cv5-safe-area, rack-focus, 0 Math.random, demo CLI ready)');
+      // Verify render_v5_demo.mjs --help lists both new templates
+      const helpProc = spawnSync(process.execPath, [path.join(__dirname, 'render_v5_demo.mjs'), '--help'], {
+        encoding: 'utf-8',
+      });
+      assert.equal(helpProc.status, 0, 'render_v5_demo.mjs --help must exit 0');
+      assert.ok(helpProc.stdout.includes('editorial_map_v5'), '--help must mention editorial_map_v5');
+      assert.ok(helpProc.stdout.includes('versus_split_v5'), '--help must mention versus_split_v5');
+
+      console.log('PASS [3/5]: All 5 universal v5 templates verified (100% offline, Turkish, >=3 depth layers, cv5-safe-area, rack-focus, 0 Math.random, demo CLI ready)');
     }
 
     // -----------------------------------------------------------------------
@@ -445,11 +482,6 @@ async function runTests() {
     {
       const probe = detectPlaywrightChromium();
       if (probe.available) {
-        const tplInfo = resolveDemoTemplatePath('editorial_timeline_v5');
-        const injected = injectCinemaV5(fs.readFileSync(tplInfo.htmlPath, 'utf-8'), { isCustomHtml: true }).html;
-        const tempHtml = path.join(tmpRoot, 'chromium_probe_v5.html');
-        fs.writeFileSync(tempHtml, injected, 'utf-8');
-
         const pyScript = `
 import hashlib, json, sys
 from pathlib import Path
@@ -489,22 +521,28 @@ with sync_playwright() as p:
 
 print(json.dumps({"consoleErrs": console_errs, "pageErrs": page_errs, "hashes": hashes, "overflows": overflows}))
 `;
-        const run = spawnSync(probe.pyBin, ['-c', pyScript, tempHtml, tmpRoot], {
-          encoding: 'utf-8',
-          timeout: 60_000,
-        });
-        assert.equal(run.status, 0, `Chromium frame render failed: ${run.stderr}`);
-        const report = JSON.parse(run.stdout.trim());
-        assert.equal(report.consoleErrs.length, 0, `Console errors: ${report.consoleErrs.join('; ')}`);
-        assert.equal(report.pageErrs.length, 0, `Page errors: ${report.pageErrs.join('; ')}`);
-        assert.equal(new Set(report.hashes).size, 3, 'All 3 frames (0.5s, 3.0s, 5.5s) must have distinct rendered pixels');
-        for (const ov of report.overflows) {
-          assert.equal(ov.ok, true, `Overflow detected in cv5-safe-area: ${JSON.stringify(ov)}`);
+        for (const tplName of V5_DEMO_TEMPLATES) {
+          const tplInfo = resolveDemoTemplatePath(tplName);
+          const injected = injectCinemaV5(fs.readFileSync(tplInfo.htmlPath, 'utf-8'), { isCustomHtml: true }).html;
+          const tempHtml = path.join(tmpRoot, `chromium_probe_${tplName}.html`);
+          fs.writeFileSync(tempHtml, injected, 'utf-8');
+          const run = spawnSync(probe.pyBin, ['-c', pyScript, tempHtml, tmpRoot], {
+            encoding: 'utf-8',
+            timeout: 60_000,
+          });
+          assert.equal(run.status, 0, `Chromium frame render failed (${tplName}): ${run.stderr}`);
+          const report = JSON.parse(run.stdout.trim());
+          assert.equal(report.consoleErrs.length, 0, `Console errors (${tplName}): ${report.consoleErrs.join('; ')}`);
+          assert.equal(report.pageErrs.length, 0, `Page errors (${tplName}): ${report.pageErrs.join('; ')}`);
+          assert.equal(new Set(report.hashes).size, 3, `${tplName}: all 3 frames (0.5s, 3.0s, 5.5s) must have distinct rendered pixels`);
+          for (const ov of report.overflows) {
+            assert.equal(ov.ok, true, `Overflow detected in cv5-safe-area (${tplName}): ${JSON.stringify(ov)}`);
+          }
         }
-        chromiumFrameCheckStatus = 'RAN_AND_PASSED (3x 1920x1080 frames verified: 0 errors, 0 overflow, 3 distinct parallax frames)';
+        chromiumFrameCheckStatus = `RAN_AND_PASSED (${V5_DEMO_TEMPLATES.length} templates x 3 1920x1080 frames verified: 0 errors, 0 overflow, distinct parallax frames)`;
         console.log(`PASS [4/5]: Chromium 1920x1080 3-frame test ${chromiumFrameCheckStatus}`);
       } else {
-        // Honest fallback: execute all 3 injected templates' inline scripts + Cinema v5 runtime in VM across t=0.5, 3.0, 5.5
+        // Honest fallback: execute all 5 injected templates' inline scripts + Cinema v5 runtime in VM across t=0.5, 3.0, 5.5
         for (const tplName of V5_DEMO_TEMPLATES) {
           const { htmlPath } = resolveDemoTemplatePath(tplName);
           const injected = injectCinemaV5(fs.readFileSync(htmlPath, 'utf-8'), { isCustomHtml: true }).html;
@@ -525,6 +563,9 @@ print(json.dumps({"consoleErrs": console_errs, "pageErrs": page_errs, "hashes": 
                 return byId.get(id);
               },
               createElement(tag) {
+                return makeMockElement(tag);
+              },
+              createElementNS(_ns, tag) {
                 return makeMockElement(tag);
               },
               querySelector(sel) {
@@ -553,7 +594,7 @@ print(json.dumps({"consoleErrs": console_errs, "pageErrs": page_errs, "hashes": 
           assert.equal(new Set(frames).size, 3, `${tplName} must produce 3 distinct deterministic states across t=0.5, 3.0, 5.5`);
           assert.ok(sb.window.__CINEMA_V5_VERSION === CINEMA_V5_VERSION);
         }
-        chromiumFrameCheckStatus = `SKIPPED_NO_CHROMIUM_IN_CLOUD (${probe.reason}); full DOM/JS VM simulation across all 3 templates PASSED`;
+        chromiumFrameCheckStatus = `SKIPPED_NO_CHROMIUM_IN_CLOUD (${probe.reason}); full DOM/JS VM simulation across all ${V5_DEMO_TEMPLATES.length} templates PASSED`;
         console.log(`PASS [4/5]: ${chromiumFrameCheckStatus}`);
       }
     }
@@ -578,12 +619,15 @@ print(json.dumps({"consoleErrs": console_errs, "pageErrs": page_errs, "hashes": 
       assert.match(serverTs, /cv5-stage/i, 'server.ts custom_html prompt must require cv5-stage');
       assert.match(serverTs, /cv5-safe-area/i, 'server.ts custom_html prompt must require cv5-safe-area');
       assert.match(serverTs, /data-depth="0\.15"/i, 'server.ts custom_html prompt must specify depth layers');
+      assert.match(serverTs, /5 Evrensel Sinema v5 Arketipi/i, 'server.ts custom_html prompt must list all 5 Cinema v5 archetypes');
+      assert.match(serverTs, /Topografik Harita/i, 'server.ts custom_html prompt must mention Topografik Harita archetype');
+      assert.match(serverTs, /İkili Karşılaştırma/i, 'server.ts custom_html prompt must mention İkili Karşılaştırma archetype');
 
       assert.match(qualityAuditorTs, /QA_HTML_FIX_ALLOW_FLASH_FALLBACK\s*=\s*false/, 'fixSceneCustomHtmlWithAi must enforce allowFlashFallback: false');
       assert.match(qualityAuditorTs, /cv5-stage/i, 'buildQaHtmlFixPrompt must preserve Cinema v5 structure');
       assert.match(qualityAuditorTs, /cv5-safe-area/i, 'buildQaHtmlFixPrompt must preserve 8% safe area');
 
-      console.log('PASS [5/5]: Prompt & harness constitution verified (2D sticker ban, cv5-stage, cv5-safe-area, allowFlashFallback: false)');
+      console.log('PASS [5/5]: Prompt & harness constitution verified (5 Cinema v5 archetypes, 2D sticker ban, cv5-stage, cv5-safe-area, allowFlashFallback: false)');
     }
 
     console.log('\n============================================================');

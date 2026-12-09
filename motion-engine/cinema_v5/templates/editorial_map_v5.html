@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="tr" data-cinema-v5="1">
+<head>
+<meta charset="UTF-8" />
+<title>2.5D Topografik Harita ve Rota Analizi v5 — Sinema v5 Evrensel Şablon</title>
+<link rel="stylesheet" href="../cinema_v5_kit.css" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #080b11;
+  }
+
+  .map-topo-backdrop {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 76% 66% at 38% 48%, rgba(44, 62, 88, 0.42) 0%, rgba(14, 20, 30, 0.86) 56%, #070a10 100%),
+      radial-gradient(ellipse 48% 44% at 72% 40%, rgba(217, 160, 67, 0.11) 0%, transparent 66%);
+  }
+
+  .map-svg-full {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .map-route-glow {
+    filter: drop-shadow(0 0 12px rgba(245, 205, 120, 0.55));
+  }
+
+  .map-safe-layout {
+    justify-content: space-between;
+    gap: 18px;
+  }
+
+  .map-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 32px;
+  }
+
+  .map-header-left {
+    max-width: 980px;
+  }
+
+  .map-coord-pill {
+    flex-shrink: 0;
+    padding: 10px 18px;
+    border: 1px solid var(--cv5-hairline);
+    background: rgba(10, 14, 22, 0.82);
+    font-family: var(--cv5-font-mono);
+    font-size: 16px;
+    letter-spacing: 0.14em;
+    color: var(--cv5-accent-bright);
+    text-align: right;
+  }
+
+  .map-body-row {
+    display: grid;
+    grid-template-columns: 1fr 560px;
+    gap: 36px;
+    align-items: end;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .map-pin-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-self: end;
+    padding-bottom: 6px;
+  }
+
+  .map-stop-chip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    background: rgba(10, 14, 22, 0.78);
+    border: 1px solid var(--cv5-hairline-subtle);
+    font-size: 17px;
+    color: var(--cv5-ink-secondary);
+    opacity: 0.35;
+  }
+
+  .map-stop-chip.is-reached {
+    border-color: var(--cv5-hairline);
+    color: var(--cv5-ink-primary);
+    opacity: 1;
+  }
+
+  .map-stop-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--cv5-accent);
+    box-shadow: 0 0 10px rgba(245, 205, 120, 0.7);
+    flex-shrink: 0;
+  }
+
+  .map-analysis-card {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .map-card-kicker {
+    font-family: var(--cv5-font-mono);
+    font-size: 15px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--cv5-accent-bright);
+  }
+
+  .map-card-title {
+    margin: 0;
+    font-family: var(--cv5-font-serif);
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1.2;
+    color: var(--cv5-ink-primary);
+  }
+
+  .map-card-desc {
+    margin: 0;
+    font-size: 19px;
+    line-height: 1.46;
+    color: var(--cv5-ink-secondary);
+  }
+
+  .map-metrics-row {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 16px;
+    padding-top: 6px;
+  }
+
+  .map-metric-box {
+    padding: 12px 14px;
+    background: rgba(8, 11, 18, 0.72);
+    border: 1px solid var(--cv5-hairline-subtle);
+    border-top: 2px solid var(--cv5-accent);
+  }
+
+  .map-metric-val {
+    font-family: var(--cv5-font-serif);
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--cv5-accent-bright);
+    line-height: 1.15;
+  }
+
+  .map-metric-lbl {
+    margin-top: 4px;
+    font-family: var(--cv5-font-mono);
+    font-size: 13px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--cv5-ink-muted);
+  }
+
+  .map-hud-footer {
+    margin-top: 4px;
+  }
+</style>
+</head>
+<body>
+  <div id="stage" class="cv5-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="62" data-cam-pan-y="16" data-cam-zoom="0.045">
+    <!-- Derinlik Katmanı 1 (0.15): 2.5D eşyükselti topografya çizgileri & enlem/boylam ızgarası (Rack-Focus BG) -->
+    <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.2">
+      <div class="map-topo-backdrop"></div>
+      <div class="cv5-texture-slate"></div>
+      <svg class="map-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <radialGradient id="mapSpotGlow" cx="42%" cy="50%" r="44%">
+            <stop offset="0%" stop-color="#d9a043" stop-opacity="0.14" />
+            <stop offset="55%" stop-color="#3a5274" stop-opacity="0.10" />
+            <stop offset="100%" stop-color="#080b11" stop-opacity="0" />
+          </radialGradient>
+        </defs>
+        <rect width="1920" height="1080" fill="url(#mapSpotGlow)" />
+        <!-- Enlem / boylam koordinat ızgarası -->
+        <g stroke="rgba(226,232,240,0.065)" stroke-width="1" fill="none">
+          <line x1="0" y1="220" x2="1920" y2="220" />
+          <line x1="0" y1="400" x2="1920" y2="400" />
+          <line x1="0" y1="580" x2="1920" y2="580" />
+          <line x1="0" y1="760" x2="1920" y2="760" />
+          <line x1="280" y1="0" x2="280" y2="1080" />
+          <line x1="600" y1="0" x2="600" y2="1080" />
+          <line x1="920" y1="0" x2="920" y2="1080" />
+          <line x1="1240" y1="0" x2="1240" y2="1080" />
+          <line x1="1560" y1="0" x2="1560" y2="1080" />
+        </g>
+        <!-- Eşyükselti (topografik kontur) halkaları -->
+        <g fill="none" stroke="rgba(164,192,226,0.14)" stroke-width="1.2">
+          <path d="M-80 650 C140 530 330 460 540 500 C760 540 940 390 1200 350 C1460 310 1690 420 1980 340" />
+          <path d="M-80 710 C170 595 360 520 580 555 C800 590 990 445 1250 410 C1510 375 1710 475 1980 415" />
+          <path d="M-80 775 C190 665 395 590 620 620 C845 650 1040 515 1300 480 C1550 445 1740 545 1980 495" />
+          <path d="M-80 845 C220 740 430 670 670 695 C900 720 1100 595 1360 560 C1610 525 1780 620 1980 575" />
+        </g>
+        <g fill="none" stroke="rgba(217,160,67,0.12)" stroke-width="1.1" stroke-dasharray="5 9">
+          <ellipse cx="420" cy="560" rx="220" ry="122" />
+          <ellipse cx="420" cy="560" rx="145" ry="78" />
+          <ellipse cx="950" cy="435" rx="260" ry="140" />
+          <ellipse cx="950" cy="435" rx="168" ry="88" />
+          <ellipse cx="1440" cy="485" rx="195" ry="108" />
+        </g>
+      </svg>
+    </div>
+
+    <!-- Derinlik Katmanı 2 (0.50): Altın rota yayılım yayı, optik pin halkaları ve ölçek cetveli -->
+    <div class="cv5-layer" data-depth="0.50">
+      <svg class="map-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <linearGradient id="mapRouteGold" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#c88930" />
+            <stop offset="55%" stop-color="#f5cd78" />
+            <stop offset="100%" stop-color="#fff0c6" />
+          </linearGradient>
+        </defs>
+
+        <!-- Silik rota kılavuz izi -->
+        <path
+          d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
+          fill="none"
+          stroke="rgba(245,205,120,0.16)"
+          stroke-width="2"
+          stroke-dasharray="8 10"
+        />
+
+        <!-- Deterministik stroke-dashoffset ile pürüzsüz çizilen ana altın rota -->
+        <path
+          id="routeArc"
+          class="map-route-glow"
+          d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
+          fill="none"
+          stroke="url(#mapRouteGold)"
+          stroke-width="4.5"
+          stroke-linecap="round"
+        />
+
+        <!-- Başlangıç Pin Halkası -->
+        <g id="pinStart" transform="translate(270, 618)">
+          <circle id="pinStartPulse" r="28" fill="none" stroke="rgba(245,205,120,0.45)" stroke-width="1.5" />
+          <circle r="15" fill="rgba(12,16,24,0.85)" stroke="#d9a043" stroke-width="2" />
+          <circle r="5.5" fill="#f5cd78" />
+          <text x="0" y="42" text-anchor="middle" fill="#f4eee1" font-family="Georgia, serif" font-size="21" font-weight="700" id="pinStartLabel">Başlangıç</text>
+        </g>
+
+        <!-- Ara Geçiş Pin Halkası -->
+        <g id="pinMid" transform="translate(708, 518)">
+          <circle id="pinMidPulse" r="28" fill="none" stroke="rgba(245,205,120,0.45)" stroke-width="1.5" />
+          <circle r="15" fill="rgba(12,16,24,0.85)" stroke="#d9a043" stroke-width="2" />
+          <circle r="5.5" fill="#f5cd78" />
+          <text x="0" y="42" text-anchor="middle" fill="#f4eee1" font-family="Georgia, serif" font-size="21" font-weight="700" id="pinMidLabel">Ara Merkez</text>
+        </g>
+
+        <!-- Varış Pin Halkası -->
+        <g id="pinEnd" transform="translate(1138, 396)">
+          <circle id="pinEndPulse" r="32" fill="none" stroke="rgba(245,205,120,0.58)" stroke-width="1.8" />
+          <circle r="16" fill="rgba(12,16,24,0.88)" stroke="#f5cd78" stroke-width="2.4" />
+          <circle r="6" fill="#fff2cc" />
+          <text x="0" y="-28" text-anchor="middle" fill="#f5cd78" font-family="Georgia, serif" font-size="22" font-weight="700" id="pinEndLabel">Varış Noktası</text>
+        </g>
+
+        <!-- Pusula ve harita ölçek çubuğu -->
+        <g transform="translate(178, 742)" stroke="rgba(217,160,67,0.48)" stroke-width="1.4" fill="none">
+          <line x1="0" y1="0" x2="220" y2="0" />
+          <line x1="0" y1="-8" x2="0" y2="8" />
+          <line x1="110" y1="-5" x2="110" y2="5" />
+          <line x1="220" y1="-8" x2="220" y2="8" />
+          <text x="0" y="-14" fill="#c4bba8" stroke="none" font-family="Consolas, monospace" font-size="14" letter-spacing="2">0 KM</text>
+          <text x="220" y="-14" text-anchor="end" fill="#f5cd78" stroke="none" font-family="Consolas, monospace" font-size="14" letter-spacing="2" id="scaleMaxLabel">1.200 KM</text>
+        </g>
+      </svg>
+    </div>
+
+    <!-- Derinlik Katmanı 3 (0.85): %8 Güvenli Çerçeve içinde rack-focus analiz kartı & HUD koordinat şeridi -->
+    <div class="cv5-layer" data-depth="0.85">
+      <div class="cv5-safe-area map-safe-layout">
+        <header class="map-header">
+          <div class="map-header-left">
+            <div id="eyebrow" class="cv5-eyebrow">COĞRAFİ ROTA ANALİZİ · 2.5D TOPOGRAFYA</div>
+            <h1 id="mainTitle" class="cv5-title">Bölgeler Arası Yayılım ve Geçiş Hattı</h1>
+          </div>
+          <div id="coordTag" class="map-coord-pill">37°13'K · 38°55'D</div>
+        </header>
+
+        <div class="map-body-row">
+          <div id="stopsLegend" class="map-pin-legend"></div>
+
+          <aside id="analysisCard" class="cv5-editorial-card cv5-contact-shadow map-analysis-card cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.4">
+            <div id="cardKicker" class="map-card-kicker">ROTA BULGUSU · STRATEJİK GEÇİT</div>
+            <h2 id="cardTitle" class="map-card-title">Doğal Vadiler Boyunca Kesintisiz Hat</h2>
+            <p id="cardDesc" class="map-card-desc">
+              Yükselti kuşakları ve su yolları, ticaret kervanları ile kültürel etkileşimin en verimli güzergâhını belirledi.
+            </p>
+            <div class="cv5-divider"></div>
+            <div class="map-metrics-row">
+              <div class="map-metric-box">
+                <div id="metricOneVal" class="map-metric-val">1.240 km</div>
+                <div id="metricOneLbl" class="map-metric-lbl">TOPLAM HAT UZUNLUĞU</div>
+              </div>
+              <div class="map-metric-box">
+                <div id="metricTwoVal" class="map-metric-val">3 Durak</div>
+                <div id="metricTwoLbl" class="map-metric-lbl">ANA DÜĞÜM NOKTASI</div>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <footer class="map-hud-footer">
+          <div id="hudRuler" class="cv5-ruler">
+            <span class="cv5-ruler-tick" id="hudTick1">ENLEM 37°K</span>
+            <span class="cv5-ruler-tick" id="hudTick2">BOYLAM 38°D</span>
+            <span class="cv5-ruler-tick" id="hudTick3">YÜKSELTİ KUŞAĞI · 2.5D</span>
+            <span class="cv5-ruler-tick" id="hudTick4">ROTA DOĞRULAMA</span>
+          </div>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & deterministik atmosferik toz -->
+    <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
+      <div class="cv5-light-shaft"></div>
+      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="28"></canvas>
+    </div>
+
+    <div class="cv5-vignette"></div>
+    <div class="cv5-grain"></div>
+  </div>
+
+<script>
+(function () {
+  var DEFAULT_DATA = {
+    eyebrow: "COĞRAFİ ROTA ANALİZİ · 2.5D TOPOGRAFYA",
+    title: "Bölgeler Arası Yayılım ve Geçiş Hattı",
+    coordTag: "37°13'K · 38°55'D",
+    scaleLabel: "1.200 KM",
+    cardKicker: "ROTA BULGUSU · STRATEJİK GEÇİT",
+    cardTitle: "Doğal Vadiler Boyunca Kesintisiz Hat",
+    cardDesc: "Yükselti kuşakları ve su yolları, ticaret kervanları ile kültürel etkileşimin en verimli güzergâhını belirledi.",
+    metricOneVal: "1.240 km",
+    metricOneLbl: "TOPLAM HAT UZUNLUĞU",
+    metricTwoVal: "3 Durak",
+    metricTwoLbl: "ANA DÜĞÜM NOKTASI",
+    stops: [
+      { label: "Başlangıç Havzası", detail: "İlk çıkış noktası" },
+      { label: "Geçiş Koridoru", detail: "Ticaret ve aktarım durağı" },
+      { label: "Kıyı Merkezi", detail: "Dış dünyaya açılan liman" }
+    ],
+    hudTicks: ["ENLEM 37°K", "BOYLAM 38°D", "YÜKSELTİ KUŞAĞI · 2.5D", "ROTA DOĞRULAMA"]
+  };
+
+  var ROUTE_TOTAL_LEN = 1040;
+  var stopChipEls = [];
+
+  function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+  function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutSine(x) { var t = clamp01(x); return -(Math.cos(Math.PI * t) - 1) * 0.5; }
+
+  function applyData(raw) {
+    var d = Object.assign({}, DEFAULT_DATA, raw || {});
+    var setText = function (id, txt) {
+      var el = document.getElementById(id);
+      if (el && txt) el.textContent = String(txt);
+    };
+    setText("eyebrow", d.eyebrow);
+    setText("mainTitle", d.title || d.headline);
+    setText("coordTag", d.coordTag || d.coordinates);
+    setText("scaleMaxLabel", d.scaleLabel);
+    setText("cardKicker", d.cardKicker);
+    setText("cardTitle", d.cardTitle);
+    setText("cardDesc", d.cardDesc || d.subtitle);
+    setText("metricOneVal", d.metricOneVal);
+    setText("metricOneLbl", d.metricOneLbl);
+    setText("metricTwoVal", d.metricTwoVal);
+    setText("metricTwoLbl", d.metricTwoLbl);
+
+    var stops = Array.isArray(d.stops) && d.stops.length >= 3 ? d.stops.slice(0, 3) : DEFAULT_DATA.stops;
+    setText("pinStartLabel", stops[0].label);
+    setText("pinMidLabel", stops[1].label);
+    setText("pinEndLabel", stops[2].label);
+
+    var legend = document.getElementById("stopsLegend");
+    if (legend) {
+      legend.innerHTML = "";
+      stopChipEls = [];
+      for (var i = 0; i < stops.length; i++) {
+        var chip = document.createElement("div");
+        chip.className = "map-stop-chip";
+        chip.innerHTML = '<span class="map-stop-dot"></span><span class="map-stop-text"></span>';
+        chip.querySelector(".map-stop-text").textContent = (i + 1) + ". " + String(stops[i].label || "");
+        legend.appendChild(chip);
+        stopChipEls.push(chip);
+      }
+    }
+
+    var ticks = Array.isArray(d.hudTicks) && d.hudTicks.length >= 4 ? d.hudTicks : DEFAULT_DATA.hudTicks;
+    setText("hudTick1", ticks[0]);
+    setText("hudTick2", ticks[1]);
+    setText("hudTick3", ticks[2]);
+    setText("hudTick4", ticks[3]);
+  }
+
+  window.initMotion = function (data) {
+    applyData(data || window.__MOTION_DATA__ || {});
+    window.setTime(0, Number((data && data.durationSec) || 6.0));
+  };
+
+  window.setTime = function (t, duration) {
+    var dur = Math.max(0.5, Number(duration) || 6.0);
+    var p = clamp01((Number(t) || 0) / dur);
+
+    // Rota stroke-dashoffset animasyonu (0.04 -> 0.78 arasında pürüzsüz tamamlanır)
+    var routeP = easeInOutSine(clamp01((p - 0.04) / 0.74));
+    var routeArc = document.getElementById("routeArc");
+    if (routeArc) {
+      routeArc.style.strokeDasharray = String(ROUTE_TOTAL_LEN);
+      routeArc.style.strokeDashoffset = (ROUTE_TOTAL_LEN * (1 - routeP)).toFixed(2);
+    }
+
+    // 3 optik pin halkası (deterministik büyüme + nabız)
+    var pinSpecs = [
+      { id: "pinStart", pulseId: "pinStartPulse", start: 0.02 },
+      { id: "pinMid", pulseId: "pinMidPulse", start: 0.36 },
+      { id: "pinEnd", pulseId: "pinEndPulse", start: 0.68 }
+    ];
+    for (var i = 0; i < pinSpecs.length; i++) {
+      var spec = pinSpecs[i];
+      var localP = easeOutCubic(clamp01((p - spec.start) / 0.16));
+      var pinEl = document.getElementById(spec.id);
+      if (pinEl) {
+        pinEl.style.opacity = localP.toFixed(3);
+      }
+      var pulseEl = document.getElementById(spec.pulseId);
+      if (pulseEl) {
+        var pulseWave = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin((p * 4.0 + i * 0.9) * Math.PI));
+        pulseEl.style.opacity = (localP * pulseWave).toFixed(3);
+      }
+      if (stopChipEls[i]) {
+        if (p >= spec.start) stopChipEls[i].classList.add("is-reached");
+        else stopChipEls[i].classList.remove("is-reached");
+        stopChipEls[i].style.opacity = (0.30 + 0.70 * localP).toFixed(3);
+      }
+    }
+
+    // Ön katman Türkçe analiz kartı
+    var cardP = easeOutCubic(clamp01((p - 0.16) / 0.28));
+    var card = document.getElementById("analysisCard");
+    if (card) {
+      card.style.opacity = cardP.toFixed(3);
+      card.style.transform = "translate3d(" + ((1 - cardP) * 26).toFixed(2) + "px, 0, 0)";
+    }
+
+    if (typeof window.__CINEMA_V5_TICK === "function") {
+      window.__CINEMA_V5_TICK(t, dur);
+    }
+  };
+
+  applyData(window.__MOTION_DATA__ || {});
+  window.setTime(0, 6.0);
+})();
+</script>
+<script src="../cinema_v5_runtime.js"></script>
+</body>
+</html>

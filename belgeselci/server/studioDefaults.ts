@@ -29,6 +29,7 @@ export interface StudioDefaults {
   youtubeCtaEnabled: boolean;
   atmosphereFxMode?: StudioAtmosphereFxMode;
   ambienceAudioEnabled?: boolean;
+  enableMicroSfx?: boolean;
   zoomRate: number; // percent per second, e.g. 0.25 => 0.25%/sn (0.0025 decimal/sn)
   playerVolume: number; // 0..1
   playerMuted: boolean;
@@ -66,6 +67,7 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   youtubeCtaEnabled: true,
   atmosphereFxMode: 'subtle',
   ambienceAudioEnabled: true,
+  enableMicroSfx: true,
   zoomRate: 0.25,
   playerVolume: 1.0,
   playerMuted: false,
@@ -166,6 +168,9 @@ export function sanitizeStudioDefaultsPatch(
   }
   if (typeof obj.ambienceAudioEnabled === 'boolean') {
     out.ambienceAudioEnabled = obj.ambienceAudioEnabled;
+  }
+  if (typeof obj.enableMicroSfx === 'boolean') {
+    out.enableMicroSfx = obj.enableMicroSfx;
   }
   if (obj.brandMusicDuckDb !== undefined) {
     const n = Number(obj.brandMusicDuckDb);
