@@ -33,14 +33,19 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import {
+  AmbienceStatusResponse,
+  AtmosphereFxMode,
   BrandMusicTrackInfo,
   BrandPackagingConfig,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   DEFAULT_BRAND_PACKAGING,
+  DEFAULT_EDITOR_SETTINGS,
   DialogueSubtitleEntry,
+  EditorSettings,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
+  QualityAuditReport,
   RealSfxConfig,
   SfxEvent,
   SfxLibraryStatusResponse,
@@ -72,8 +77,10 @@ import {
 import { matchRealSfxForScenes, summarizeRealSfxEvents } from '../utils/sfxMatcher';
 import {
   deleteBrandMusic,
+  fetchAmbienceStatus,
   fetchBrandStatus,
   fetchFinalRenderStatus,
+  fetchQualityAuditState,
   fetchSfxLibraryStatus,
   FinalRenderJobStatus,
   openProjectOutputFolder,
@@ -90,6 +97,7 @@ import {
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
 import { SfxLibraryModal } from './SfxLibraryModal';
+import { QualityAuditModal } from './QualityAuditModal';
 import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
 interface Step3ExportProps {
@@ -135,6 +143,8 @@ interface Step3ExportProps {
   onChangeRealSfxMasterDb?: (volumeDb: number) => void;
   onUploadCustomSelectiveSrt: (file: File) => void;
   onBackToTimeline: () => void;
+  editorSettings?: EditorSettings;
+  onJumpToScene?: (sceneIndex: number, orderNumber?: number) => void;
 }
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
@@ -173,6 +183,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onChangeRealSfxMasterDb,
   onUploadCustomSelectiveSrt,
   onBackToTimeline,
+  editorSettings = DEFAULT_EDITOR_SETTINGS,
+  onJumpToScene,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
@@ -211,6 +223,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     filename: string | null;
     sizeBytes: number;
   }>({ checked: false, exists: false, filename: null, sizeBytes: 0 });
+  const [qaAuditReport, setQaAuditReport] = useState<QualityAuditReport | null>(null);
+  const [qaAuditModalOpen, setQaAuditModalOpen] = useState(false);
 
   // Persistent Channel Brand Intro/Outro & Multi-Track Music
   const [brandHasLogo, setBrandHasLogo] = useState(false);
@@ -238,6 +252,47 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     setLocalYoutubeCtaEnabled(next);
     onPatchStudioDefaults?.({ youtubeCtaEnabled: next });
   };
+
+  // v4.2-E: Subtle Atmosphere FX & Local Dynamic Ambience Audio (UI defaults: subtle + true)
+  const [localAtmosphereFxMode, setLocalAtmosphereFxMode] = useState<AtmosphereFxMode>(
+    studioDefaults?.atmosphereFxMode ?? 'subtle'
+  );
+  const atmosphereFxMode: AtmosphereFxMode =
+    studioDefaults?.atmosphereFxMode === 'off' ||
+    studioDefaults?.atmosphereFxMode === 'subtle' ||
+    studioDefaults?.atmosphereFxMode === 'vivid'
+      ? studioDefaults.atmosphereFxMode
+      : localAtmosphereFxMode;
+
+  const handleChangeAtmosphereFxMode = (next: AtmosphereFxMode) => {
+    setLocalAtmosphereFxMode(next);
+    onPatchStudioDefaults?.({ atmosphereFxMode: next });
+  };
+
+  const [localAmbienceAudioEnabled, setLocalAmbienceAudioEnabled] = useState<boolean>(
+    studioDefaults?.ambienceAudioEnabled !== false
+  );
+  const ambienceAudioEnabled =
+    typeof studioDefaults?.ambienceAudioEnabled === 'boolean'
+      ? studioDefaults.ambienceAudioEnabled
+      : localAmbienceAudioEnabled;
+
+  const handleToggleAmbienceAudio = () => {
+    const next = !ambienceAudioEnabled;
+    setLocalAmbienceAudioEnabled(next);
+    onPatchStudioDefaults?.({ ambienceAudioEnabled: next });
+  };
+
+  const [ambienceStatus, setAmbienceStatus] = useState<AmbienceStatusResponse | null>(null);
+  const ambienceReadyCount = ambienceStatus?.readyCount ?? 0;
+  const ambienceTotalProfiles = ambienceStatus?.totalProfiles ?? 7;
+  const ambienceReadyLabels = useMemo(
+    () =>
+      (ambienceStatus?.profiles || [])
+        .filter((p) => p.ready)
+        .map((p) => p.labelTr),
+    [ambienceStatus]
+  );
 
   // Real Local Cinematic SFX Library (sfx-library/)
   const [sfxLibraryStatus, setSfxLibraryStatus] = useState<SfxLibraryStatusResponse | null>(null);
@@ -289,8 +344,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const handleRefreshAndAutoPlaceRealSfx = async () => {
     setIsRefreshingRealSfx(true);
     try {
-      const latest = await fetchSfxLibraryStatus();
+      const [latest, latestAmbience] = await Promise.all([
+        fetchSfxLibraryStatus(),
+        fetchAmbienceStatus().catch(() => null),
+      ]);
       setSfxLibraryStatus(latest);
+      if (latestAmbience) {
+        setAmbienceStatus(latestAmbience);
+      } else if (latest.ambienceStatus) {
+        setAmbienceStatus(latest.ambienceStatus);
+      }
       if (latest.readyCategories > 0) {
         handleToggleRealSfx(true);
         setShowRealSfxDetails(true);
@@ -378,7 +441,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     let active = true;
     void fetchSfxLibraryStatus()
       .then((status) => {
-        if (active) setSfxLibraryStatus(status);
+        if (!active) return;
+        setSfxLibraryStatus(status);
+        if (status.ambienceStatus) {
+          setAmbienceStatus(status.ambienceStatus);
+        }
+      })
+      .catch(() => undefined);
+    void fetchAmbienceStatus()
+      .then((amb) => {
+        if (active) setAmbienceStatus(amb);
       })
       .catch(() => undefined);
     void fetchBrandStatus()
@@ -393,6 +465,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             ...status.defaults,
             introPlacement:
               status.defaults.introPlacement === 'start' ? 'start' : 'after_hook',
+            chapterPauseSec:
+              typeof status.defaults.chapterPauseSec === 'number' &&
+              Number.isFinite(status.defaults.chapterPauseSec)
+                ? Math.round(Math.max(0, Math.min(5, status.defaults.chapterPauseSec)) * 10) / 10
+                : 3,
             musicTracks:
               Array.isArray(status.defaults.musicTracks) && status.defaults.musicTracks.length > 0
                 ? status.defaults.musicTracks
@@ -411,6 +488,14 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           }
         })
         .catch(() => undefined);
+      void fetchQualityAuditState(projectSlug)
+        .then((res) => {
+          if (!active) return;
+          setQaAuditReport(res.report);
+        })
+        .catch(() => undefined);
+    } else {
+      setQaAuditReport(null);
     }
     return () => {
       active = false;
@@ -479,6 +564,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       if (typeof patch.introSec === 'number') defaultsPatch.brandIntroSec = patch.introSec;
       if (patch.introPlacement === 'after_hook' || patch.introPlacement === 'start') {
         defaultsPatch.brandIntroPlacement = patch.introPlacement;
+      }
+      if (typeof patch.chapterPauseSec === 'number' && Number.isFinite(patch.chapterPauseSec)) {
+        defaultsPatch.chapterPauseSec =
+          Math.round(Math.max(0, Math.min(5, patch.chapterPauseSec)) * 10) / 10;
       }
       if (typeof patch.outroEnabled === 'boolean') defaultsPatch.brandOutroEnabled = patch.outroEnabled;
       if (typeof patch.outroSec === 'number') defaultsPatch.brandOutroSec = patch.outroSec;
@@ -654,6 +743,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const effectiveIntroPlacement: 'after_hook' | 'start' =
     brandConfig.introPlacement === 'start' ? 'start' : 'after_hook';
 
+  const effectiveChapterPauseSec: number =
+    typeof brandConfig.chapterPauseSec === 'number' && Number.isFinite(brandConfig.chapterPauseSec)
+      ? Math.round(Math.max(0, Math.min(5, brandConfig.chapterPauseSec)) * 10) / 10
+      : 3;
+
   const brandEnvelopeSummary = useMemo(() => {
     const parts: string[] = [];
     if (brandConfig.introEnabled) {
@@ -664,6 +758,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       }
     }
     parts.push(`Anlatım ${brandConfig.musicDuckDb} dB`);
+    if (effectiveChapterPauseSec > 0) {
+      parts.push(`Bölüm Nefesi ${effectiveChapterPauseSec}s`);
+    }
     if (brandConfig.outroEnabled) {
       parts.push(`Son ${brandConfig.outroSec}s Full Ses + Fade Out`);
     } else {
@@ -674,6 +771,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     brandConfig.introEnabled,
     brandConfig.introSec,
     effectiveIntroPlacement,
+    effectiveChapterPauseSec,
     brandConfig.musicDuckDb,
     brandConfig.outroEnabled,
     brandConfig.outroSec,
@@ -939,6 +1037,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           introEnabled: wantsIntro && Boolean(introVideoPath),
           introSec: brandConfig.introSec,
           introPlacement: effectiveIntroPlacement,
+          chapterPauseSec: effectiveChapterPauseSec,
           introVideoPath,
           outroEnabled: wantsOutro && Boolean(outroVideoPath),
           outroSec: brandConfig.outroSec,
@@ -1000,7 +1099,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         effectiveKineticSubtitles,
         effectiveBrandPackaging,
         effectiveRealSfxConfig,
-        youtubeCtaEnabled
+        youtubeCtaEnabled,
+        atmosphereFxMode,
+        ambienceAudioEnabled
       );
 
       const startedRes = await startFinalProjectRender(slug, {
@@ -1009,6 +1110,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         chaptersAss: effectiveBurnChapters ? chaptersAssStr : null,
         kineticSubtitlesAss: effectiveKineticSubtitles ? kineticAssStr : null,
         introPlacement: effectiveIntroPlacement,
+        chapterPauseSec: effectiveChapterPauseSec,
+        atmosphereFxMode,
+        ambienceAudioEnabled,
         cpu: false,
         noSfx: true,
         noAiAudio: true,
@@ -1145,38 +1249,90 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {hasReadyLocalOutput && (
-              <button
-                type="button"
-                onClick={() => void handleOpenOutputFolder()}
-                className="flex items-center gap-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/15 px-4 py-2.5 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25"
+          <div className="flex flex-col items-stretch gap-2 lg:items-end">
+            {/* Ultra-thin 1-line proactive QA status strip (never locks Final Render) */}
+            {(activeRenderSlug || projectSlug) && (
+              <div
+                className={`flex items-center justify-between gap-2.5 rounded-md border px-2.5 py-1 text-[11px] ${
+                  qaAuditReport && qaAuditReport.stats.criticalCount > 0
+                    ? 'border-rose-500/40 bg-rose-950/35 text-rose-200'
+                    : qaAuditReport
+                      ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-200'
+                      : 'border-white/[0.1] bg-[#0B0F17]/80 text-[#94A3B8]'
+                }`}
               >
-                <FolderOpen className="h-4 w-4 text-emerald-300" />
-                <span>📂 Çıktı Klasörünü Aç</span>
-              </button>
+                <span className="truncate">
+                  {qaAuditReport && qaAuditReport.stats.criticalCount > 0
+                    ? `⚠️ Son Kontrol: ${qaAuditReport.stats.criticalCount} kritik uyarı var`
+                    : qaAuditReport
+                      ? `✅ YZ Son Kontrol Temiz${qaAuditReport.stats.warningCount > 0 ? ` (${qaAuditReport.stats.warningCount} uyarı)` : ''}`
+                      : '🕵️ Final öncesi YZ Son Kontrol yapılmadı'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQaAuditModalOpen(true)}
+                  className={`shrink-0 font-semibold underline-offset-2 hover:underline ${
+                    qaAuditReport && qaAuditReport.stats.criticalCount > 0
+                      ? 'text-amber-200'
+                      : qaAuditReport
+                        ? 'text-emerald-300'
+                        : 'text-[#FDE68A]'
+                  }`}
+                >
+                  {qaAuditReport ? 'İncele' : 'Çalıştır'}
+                </button>
+              </div>
             )}
 
-            <button
-              type="button"
-              disabled={isLocalRenderRunning || scenes.length === 0}
-              onClick={() => void handleStartLocalFinalRender()}
-              className="flex items-center gap-2 rounded-md bg-[#D99B26] px-5 py-2.5 text-sm font-bold text-[#0B0F17] shadow-md shadow-[#D99B26]/20 transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-55"
-            >
-              {isLocalRenderRunning ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Render Devam Ediyor...</span>
-                </>
-              ) : (
-                <>
-                  <Rocket className="h-4 w-4" />
-                  <span>🎬 Final Belgeseli Şimdi Render Et</span>
-                </>
+            <div className="flex flex-wrap items-center justify-end gap-2.5">
+              {hasReadyLocalOutput && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOutputFolder()}
+                  className="flex items-center gap-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/15 px-4 py-2.5 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25"
+                >
+                  <FolderOpen className="h-4 w-4 text-emerald-300" />
+                  <span>📂 Çıktı Klasörünü Aç</span>
+                </button>
               )}
-            </button>
+
+              <button
+                type="button"
+                disabled={isLocalRenderRunning || scenes.length === 0}
+                onClick={() => void handleStartLocalFinalRender()}
+                className="flex items-center gap-2 rounded-md bg-[#D99B26] px-5 py-2.5 text-sm font-bold text-[#0B0F17] shadow-md shadow-[#D99B26]/20 transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {isLocalRenderRunning ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Render Devam Ediyor...</span>
+                  </>
+                ) : (
+                  <>
+                    <Rocket className="h-4 w-4" />
+                    <span>🎬 Final Belgeseli Şimdi Render Et</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
+
+        <QualityAuditModal
+          open={qaAuditModalOpen}
+          projectSlug={activeRenderSlug || projectSlug}
+          scenes={scenes}
+          editorSettings={editorSettings}
+          onClose={() => setQaAuditModalOpen(false)}
+          onJumpToScene={(sceneIndex, orderNumber) => {
+            if (onJumpToScene) {
+              onJumpToScene(sceneIndex, orderNumber);
+            } else {
+              onBackToTimeline();
+            }
+          }}
+          onReportChange={setQaAuditReport}
+        />
 
         {/* Single-line Active Engine Summary */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-3 text-[11px] text-[#94A3B8]">
@@ -1759,6 +1915,36 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     />
                   </div>
                 )}
+              </div>
+
+              {/* Chapter Breathing Pause (Musical Swell) — single-row compact selector */}
+              <div className="space-y-1.5 rounded-md border border-white/[0.06] bg-[#131924]/70 px-3 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-[#E2E8F0]">
+                    Bölüm Öncesi Nefes (Müzik Yükselişi)
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {([0, 2, 3, 4, 5] as const).map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        disabled={isLocalRenderRunning}
+                        onClick={() => updateBrandConfig({ chapterPauseSec: sec })}
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                          effectiveChapterPauseSec === sec
+                            ? 'border-[#D99B26] bg-[#D99B26]/20 text-[#FDE68A]'
+                            : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9]'
+                        }`}
+                      >
+                        {sec === 0 ? 'Kapalı (0s)' : `${sec} sn`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="text-[10.5px] leading-snug text-[#94A3B8]">
+                  Her yeni bölümden önce anlatıcı kısa nefes verir, fon müziği sinematik biçimde
+                  yükselip konuşma başlayınca geri çekilir.
+                </p>
               </div>
             </div>
 
@@ -2703,13 +2889,119 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             </div>
           )}
         </div>
+
+        {/* Row 5: Atmosfer Efektleri (v4.2-E) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Sparkles
+              className={`h-4 w-4 shrink-0 ${
+                atmosphereFxMode !== 'off' ? 'text-[#D99B26]' : 'text-[#64748B]'
+              }`}
+            />
+            <div className="min-w-0">
+              <span className="text-xs font-semibold text-[#F1F5F9]">Atmosfer Efektleri</span>
+              <p className="text-[10.5px] text-[#94A3B8]">
+                Ateş, ışık hüzmesi, yağmur, rüzgâr ve su sahnelerine göz yormayan sinematik doku ekler; infografiklere dokunmaz.
+              </p>
+            </div>
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label="Atmosfer Efektleri"
+            className="flex shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-[#131924] p-0.5"
+          >
+            {(
+              [
+                { value: 'off', label: 'Kapalı' },
+                { value: 'subtle', label: 'Sade (Önerilen)' },
+                { value: 'vivid', label: 'Belirgin' },
+              ] as const
+            ).map((opt) => {
+              const active = atmosphereFxMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={isLocalRenderRunning}
+                  onClick={() => handleChangeAtmosphereFxMode(opt.value)}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    active
+                      ? opt.value === 'off'
+                        ? 'bg-white/[0.1] text-[#F1F5F9]'
+                        : 'bg-[#D99B26]/25 text-[#FDE68A]'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Row 6: Dinamik Ortam Sesleri (Lokal — v4.2-E) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Volume2
+              className={`h-4 w-4 shrink-0 ${
+                ambienceAudioEnabled && ambienceReadyCount > 0
+                  ? 'text-emerald-400'
+                  : 'text-[#64748B]'
+              }`}
+            />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-[#F1F5F9]">
+                  Dinamik Ortam Sesleri (Lokal)
+                </span>
+                <span
+                  className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                    ambienceReadyCount > 0
+                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                      : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
+                  }`}
+                >
+                  {ambienceReadyCount}/{ambienceTotalProfiles} hazır
+                </span>
+              </div>
+              <p className="text-[10.5px] text-[#94A3B8]">
+                {ambienceReadyCount === 0
+                  ? 'sfx-library/ambience/ klasörüne fire.mp3, sea.mp3, river.mp3, wind.mp3, rain.mp3, temple.mp3, crowd.mp3 eklendiğinde otomatik mikslenir.'
+                  : `Hazır profiller: ${ambienceReadyLabels.join(', ')} — eşleşen sahnelere yumuşak fade ile otomatik mikslenir.`}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={ambienceAudioEnabled}
+            disabled={isLocalRenderRunning}
+            onClick={handleToggleAmbienceAudio}
+            className={`shrink-0 rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
+              ambienceAudioEnabled
+                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
+          >
+            {ambienceAudioEnabled ? 'Açık' : 'Kapalı'}
+          </button>
+        </div>
       </section>
 
       <SfxLibraryModal
         open={sfxLibraryModalOpen}
         status={sfxLibraryStatus}
         onClose={() => setSfxLibraryModalOpen(false)}
-        onStatusChange={(next) => setSfxLibraryStatus(next)}
+        onStatusChange={(next) => {
+          setSfxLibraryStatus(next);
+          if (next.ambienceStatus) {
+            setAmbienceStatus(next.ambienceStatus);
+          }
+        }}
       />
     </div>
   );

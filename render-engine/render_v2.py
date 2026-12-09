@@ -40,6 +40,11 @@ import sys
 import threading
 import time
 
+_RENDER_ENGINE_DIR = str(Path(__file__).resolve().parent)
+if _RENDER_ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _RENDER_ENGINE_DIR)
+import atmosphere_fx  # noqa: E402
+
 LOSSLESS_AUDIO_EXTS = {".wav", ".aif", ".aiff", ".flac"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 IMAGE_MEDIA_TYPES = {"ai_image", "stock_image"}
@@ -120,8 +125,10 @@ BGM_DEFAULT_LEGACY_DUCK_DB = -24.0
 BGM_USER_TRIM_MIN_DB = -8.0
 BGM_USER_TRIM_MAX_DB = 6.0
 BGM_CHAPTER_SWELL_DB = 4.5
+BGM_CHAPTER_PAUSE_SWELL_DB = 5.0
 BGM_CHAPTER_SWELL_PRE_SEC = 0.5
 BGM_CHAPTER_SWELL_POST_SEC = 1.4
+CHAPTER_PAUSE_MAX_SEC = 6.0
 BGM_VOCAL_EQ_FREQ_HZ = 1800
 BGM_VOCAL_EQ_Q = 0.9
 BGM_VOCAL_EQ_GAIN_DB = -4.0
@@ -138,6 +145,7 @@ VIDEO_GENTLE_SLOWMO_MIN_SPEED = 0.88
 VIDEO_GENTLE_SLOWMO_MAX_GAP_SEC = 1.0
 VIDEO_TAIL_TRIM_SAFE_SEC = 0.12
 VIDEO_KEN_BURNS_TAIL_ZOOM = 1.08
+VIDEO_CHAPTER_LEAD_IN_ZOOM = 1.04
 
 # v4.1-B: Viral Red-White YouTube RGBA Engagement Overlays & Local SFX Sync
 CTA_VARIANT_DURATIONS: dict[str, float] = {
@@ -157,6 +165,11 @@ CTA_SFX_COLLISION_WINDOW_SEC = TRANSITION_SFX_COLLISION_WINDOW_SEC
 CTA_SFX_SILENT_NOTICE = (
     "[CTA-SFX] sfx-library/ içinde lokal UI/click/bell dosyası bulunamadı — sessiz CTA overlay uygulandı"
 )
+
+# v4.2-E: Smart Subtle Atmosphere Visual FX & Dynamic Local Ambience Audio
+AMBIENCE_AUDIO_BASE_DB = -25.0
+AMBIENCE_AUDIO_FADE_SEC = 0.65
+AMBIENCE_PAUSE_BREATH_DB = 2.0
 
 
 def _extract_scene_template(scene: dict | None) -> str:
@@ -450,15 +463,178 @@ def map_narration_time_to_global(
     return t + d
 
 
+class TimelineOffsetMapper:
+    """
+    v4.2-C Unified deterministic piecewise-monotonic timeline offset mapper.
+    Combines brand intro placement (`start` or `after_hook`) and all chapter breathing
+    pauses (`chapter_pause_events`) into a single source of truth for:
+      - Narration / Subtitles (.srt, kinetic .ass) / CTA / SFX timestamps (`map_narration`)
+      - Chapter title cards (`chapters.ass`) & YouTube `chapters.txt` (`map_chapter_card`)
+      - Sample-exact 48kHz voiceover split insertions (`voice_split_insertions`)
+      - Global BGM Chapter Swell breathing windows (`chapter_pause_windows`)
+    """
+
+    def __init__(
+        self,
+        intro_sec: float = 0.0,
+        intro_placement: str = "start",
+        hook_end_orig_sec: float = 0.0,
+        chapter_pause_events: list[dict] | None = None,
+    ) -> None:
+        self.intro_sec = max(0.0, float(intro_sec or 0.0))
+        req_place = str(intro_placement or "start").strip().lower()
+        self.hook_end_orig_sec = max(0.0, float(hook_end_orig_sec or 0.0))
+        self.intro_placement = (
+            "after_hook"
+            if (req_place == "after_hook" and self.intro_sec > 1e-6 and self.hook_end_orig_sec > 1e-4)
+            else "start"
+        )
+
+        raw_events: list[dict] = []
+        if self.intro_sec > 1e-6:
+            intro_orig_t = self.hook_end_orig_sec if self.intro_placement == "after_hook" else 0.0
+            raw_events.append({
+                "kind": "intro",
+                "orig_t": intro_orig_t,
+                "dur": self.intro_sec,
+                "scene_index": -1,
+                "chapter_title": "",
+            })
+
+        for ev in (chapter_pause_events or []):
+            if not isinstance(ev, dict):
+                continue
+            try:
+                ev_t = float(ev.get("orig_start_sec", ev.get("orig_t", 0.0)))
+                ev_d = float(ev.get("pause_sec", ev.get("dur", 0.0)))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(ev_t) and math.isfinite(ev_d)):
+                continue
+            if ev_t <= 1.0 or ev_d <= 1e-6:
+                continue
+            raw_events.append({
+                "kind": "chapter_pause",
+                "orig_t": ev_t,
+                "dur": ev_d,
+                "scene_index": int(ev.get("scene_index", -1)),
+                "chapter_title": str(ev.get("chapter_title") or ""),
+            })
+
+        # Deterministic chronological order: at identical orig_t, brand intro plays first,
+        # immediately followed by the chapter breathing pause.
+        raw_events.sort(key=lambda item: (round(item["orig_t"], 6), 0 if item["kind"] == "intro" else 1))
+
+        self.events: list[dict] = []
+        cum_added = 0.0
+        for ev in raw_events:
+            g_start = ev["orig_t"] + cum_added
+            g_end = g_start + ev["dur"]
+            enriched = {
+                **ev,
+                "global_start_sec": g_start,
+                "global_end_sec": g_end,
+                "cum_before_sec": cum_added,
+                "cum_after_sec": cum_added + ev["dur"],
+            }
+            self.events.append(enriched)
+            cum_added += ev["dur"]
+
+        self.total_added_sec = cum_added
+        self.chapter_events: list[dict] = [ev for ev in self.events if ev["kind"] == "chapter_pause"]
+
+    def map_narration(self, t_orig: float) -> float:
+        """Maps an original narration timestamp to global video time (includes intro + all pauses <= t_orig)."""
+        t = max(0.0, float(t_orig))
+        shift = 0.0
+        for ev in self.events:
+            if ev["kind"] == "intro" and ev["orig_t"] <= 1e-6:
+                shift += ev["dur"]
+            elif t >= ev["orig_t"] - 1e-4:
+                shift += ev["dur"]
+        return t + shift
+
+    def map_narration_interval(self, s_orig: float, e_orig: float) -> tuple[float, float]:
+        """
+        Maps a narration/subtitle interval `[s_orig, e_orig]` to global time while clamping `e_orig`
+        before any insertion boundary strictly after `s_orig` so text never bleeds into an intro
+        or chapter breathing pause.
+        """
+        s = max(0.0, float(s_orig))
+        e = max(s, float(e_orig))
+        g_s = self.map_narration(s)
+        clamped_e = e
+        for ev in self.events:
+            ev_t = ev["orig_t"]
+            if ev_t > 1e-6 and (s + 1e-4) < ev_t < (clamped_e - 1e-4):
+                clamped_e = ev_t
+                break
+        g_e = g_s + max(0.0, clamped_e - s)
+        return (g_s, g_e)
+
+    def map_chapter_card(self, t_orig: float, match_tol_sec: float = 0.55) -> tuple[float, float]:
+        """
+        Maps a chapter title start timestamp to `(global_start_sec, own_pause_sec)`:
+          - If `t_orig` corresponds to a chapter pause event (`t_orig > 0.8s` within `±match_tol_sec`),
+            starts at the EXACT beginning of its breathing window (all prior additions included,
+            excluding its own `+P`), returning `own_pause_sec = P`.
+          - Otherwise (e.g. Chapter 1 at `00:00` or when `chapter_pause_sec == 0`), maps identically
+            to `map_narration(t_orig)` with `own_pause_sec = 0.0`.
+        """
+        t = max(0.0, float(t_orig))
+        if t > 0.8 and self.chapter_events:
+            best_ev: dict | None = None
+            best_dist = float("inf")
+            for ev in self.chapter_events:
+                dist = abs(ev["orig_t"] - t)
+                if dist <= match_tol_sec and dist < best_dist:
+                    best_dist = dist
+                    best_ev = ev
+            if best_ev is not None:
+                return (float(best_ev["global_start_sec"]), float(best_ev["dur"]))
+        return (self.map_narration(t), 0.0)
+
+    def next_chapter_global_start(self, after_global_sec: float) -> float | None:
+        """Returns the earliest chapter pause global_start_sec strictly after `after_global_sec`."""
+        for ev in self.chapter_events:
+            if ev["global_start_sec"] > after_global_sec + 0.15:
+                return float(ev["global_start_sec"])
+        return None
+
+    def chapter_pause_windows(self) -> list[tuple[float, float]]:
+        """Returns global `(start_sec, end_sec)` tuples for every chapter breathing pause window."""
+        return [(float(ev["global_start_sec"]), float(ev["global_end_sec"])) for ev in self.chapter_events]
+
+    def voice_split_insertions(self) -> tuple[float, list[tuple[float, float]]]:
+        """
+        Coalesces all voiceover silence insertions at identical `orig_t` (e.g. `after_hook` intro
+        immediately followed by Chapter 2 breathing pause at the same narration timestamp).
+        Returns `(leading_silence_sec, [(orig_t_sec, silence_dur_sec), ...])`.
+        """
+        leading = 0.0
+        merged: list[list[float]] = []
+        for ev in self.events:
+            if ev["orig_t"] <= 1e-6:
+                leading += ev["dur"]
+            else:
+                if merged and abs(merged[-1][0] - ev["orig_t"]) <= 1e-3:
+                    merged[-1][1] += ev["dur"]
+                else:
+                    merged.append([float(ev["orig_t"]), float(ev["dur"])])
+        return (leading, [(item[0], item[1]) for item in merged])
+
+
 def format_youtube_chapters_txt(
     chapter_titles: list[dict] | None,
     intro_sec: float = 0.0,
     intro_placement: str = "start",
     hook_end_sec: float = 0.0,
+    timeline_mapper: TimelineOffsetMapper | None = None,
 ) -> str:
     """
     Formats YouTube-ready `chapters.txt` lines (`MM:SS Title` or `H:MM:SS Title`) with exact
-    intro-placement synchronization (`+0.0s` before `hook_end_sec`, `+intro_sec` at/after `hook_end_sec`).
+    intro-placement & v4.2-C chapter-pause synchronization (chapter timestamps land at the exact
+    start of each chapter's breathing window).
     """
     if not isinstance(chapter_titles, list) or not chapter_titles:
         return ""
@@ -480,12 +656,15 @@ def format_youtube_chapters_txt(
 
     lines: list[str] = []
     for raw_start, title in valid:
-        g_sec = map_narration_time_to_global(
-            raw_start,
-            intro_sec=intro_sec,
-            intro_placement=intro_placement,
-            hook_end_sec=hook_end_sec,
-        )
+        if timeline_mapper is not None:
+            g_sec, _ = timeline_mapper.map_chapter_card(raw_start)
+        else:
+            g_sec = map_narration_time_to_global(
+                raw_start,
+                intro_sec=intro_sec,
+                intro_placement=intro_placement,
+                hook_end_sec=hook_end_sec,
+            )
         lines.append(f"{fmt_time(g_sec)} {title}")
     return "\n".join(lines) + "\n"
 
@@ -498,34 +677,99 @@ def compute_zero_drift_transition_plan(
     outro_frames: int = 0,
     brand_transition_sec: float = BRAND_TRANSITION_SEC,
     intro_placement: str = "start",
+    chapter_pause_sec: float = 0.0,
 ) -> dict:
     """
     Computes a frame-accurate, zero-drift timeline and transition plan across N scenes
     (including optional brand intro/outro smooth 0.45s fades in either `start` or
-    YouTube-friendly `after_hook` placement).
+    YouTube-friendly `after_hook` placement, plus optional v4.2-C chapter breathing pauses).
 
     Zero-Drift Guarantee:
       For every scene i -> i+1 transition of `tf` frames, scene i is extended by `tail_f = tf`
       frames (via clone/extra frames, never looping) while scene i+1 starts its body at frame
-      `head_f = tf`. The emitted segment frame sum telescopes identically to:
-          intro_frames + boundary_frames[-1] + outro_frames
-      producing 0 frames (0.000s) cumulative drift at any length (60-150+ scenes).
+      `head_f = tf`. Each eligible chapter-start scene (chapter_index >= 1, orig_start > 1.0s)
+      is extended cleanly by exact `pause_frames` (`int(round(P * fps))`).
+      The emitted segment frame sum telescopes identically to:
+          intro_frames + orig_doc_frames + total_pause_frames + outro_frames
+      producing 0 frames (0.0000s) cumulative drift at any length (60-150+ scenes).
     """
     n = len(scenes)
     safe_fps = max(1, int(fps))
     safe_intro_f = max(0, int(intro_frames))
     safe_outro_f = max(0, int(outro_frames))
+    try:
+        raw_pause_f = float(chapter_pause_sec or 0.0)
+        if not math.isfinite(raw_pause_f):
+            raw_pause_f = 0.0
+    except (TypeError, ValueError):
+        raw_pause_f = 0.0
+    clamped_pause_sec = max(0.0, min(CHAPTER_PAUSE_MAX_SEC, raw_pause_f))
+    pause_frames = int(round(clamped_pause_sec * safe_fps)) if clamped_pause_sec >= 0.05 else 0
+    actual_pause_sec = pause_frames / float(safe_fps)
+
     enriched_scenes = resolve_scene_chapter_flags(scenes, chapter_titles)
 
-    boundary_frames = [0]
+    orig_boundary_frames = [0]
     cum_sec = 0.0
     for sc in enriched_scenes:
         dur_sec = max(0.1, _extract_scene_duration(sc, default_sec=0.1))
         cum_sec += dur_sec
-        b = max(boundary_frames[-1] + 2, int(round(cum_sec * safe_fps)))
-        boundary_frames.append(b)
+        b = max(orig_boundary_frames[-1] + 2, int(round(cum_sec * safe_fps)))
+        orig_boundary_frames.append(b)
 
-    timeline_frames = [boundary_frames[i + 1] - boundary_frames[i] for i in range(n)]
+    orig_timeline_frames = [orig_boundary_frames[i + 1] - orig_boundary_frames[i] for i in range(n)]
+
+    # v4.2-C: Identify eligible chapter pause scene indices (NEVER Chapter 1 / index 0 / t <= 1.0s).
+    chapter_pause_scene_indices: set[int] = set()
+    if pause_frames > 0 and n > 1:
+        if isinstance(chapter_titles, list) and chapter_titles:
+            valid_ch: list[tuple[float, str]] = []
+            for ch in chapter_titles:
+                if not isinstance(ch, dict):
+                    continue
+                title = str(ch.get("title") or "").strip()
+                if not title:
+                    continue
+                try:
+                    ch_start = max(0.0, float(ch.get("startSec", 0.0)))
+                except (TypeError, ValueError):
+                    ch_start = 0.0
+                valid_ch.append((ch_start, title))
+            valid_ch.sort(key=lambda item: item[0])
+
+            scene_bounds = [
+                (orig_boundary_frames[k] / float(safe_fps), orig_boundary_frames[k + 1] / float(safe_fps))
+                for k in range(n)
+            ]
+            for c_idx, (ch_start, _title) in enumerate(valid_ch):
+                # BÖLÜM 1 (chapter_index == 0) is strictly excluded
+                if c_idx == 0:
+                    continue
+                target_idx = -1
+                for k, (s_start, s_end) in enumerate(scene_bounds):
+                    if (s_start - 0.05) <= ch_start < s_end:
+                        if k + 1 < n and (s_end - ch_start) <= 1.0 and (ch_start - s_start) > 2.0:
+                            target_idx = k + 1
+                        else:
+                            target_idx = k
+                        break
+                if target_idx < 0:
+                    target_idx = min(range(n), key=lambda k: abs(scene_bounds[k][0] - ch_start))
+                if target_idx > 0 and (orig_boundary_frames[target_idx] / float(safe_fps)) > 1.0:
+                    chapter_pause_scene_indices.add(target_idx)
+                    enriched_scenes[target_idx]["is_chapter_start"] = True
+        else:
+            for i in range(1, n):
+                if bool(enriched_scenes[i].get("is_chapter_start", False)):
+                    if (orig_boundary_frames[i] / float(safe_fps)) > 1.0:
+                        chapter_pause_scene_indices.add(i)
+
+    scene_pause_frames = [pause_frames if i in chapter_pause_scene_indices else 0 for i in range(n)]
+    timeline_frames = [orig_timeline_frames[i] + scene_pause_frames[i] for i in range(n)]
+
+    boundary_frames = [0]
+    for i in range(n):
+        boundary_frames.append(boundary_frames[-1] + timeline_frames[i])
 
     transitions: list[dict] = []
     counts = {"fadeblack": 0, "smoothleft": 0, "fade": 0, "cut": 0}
@@ -559,6 +803,7 @@ def compute_zero_drift_transition_plan(
             "frames": tf,
             "start_frame": start_f,
             "start_sec": start_f / float(safe_fps),
+            "orig_start_sec": orig_boundary_frames[i + 1] / float(safe_fps),
             "mid_sec": (start_f + (tf / 2.0)) / float(safe_fps),
             "reason": reason,
             "chapter_title": str(enriched_scenes[i + 1].get("_resolved_chapter_title") or ""),
@@ -569,14 +814,21 @@ def compute_zero_drift_transition_plan(
     use_after_hook = bool(req_placement == "after_hook" and safe_intro_f > 0 and n >= 2)
 
     hook_scene_index = -1
-    hook_end_frame = 0
-    hook_end_sec = 0.0
+    hook_end_orig_frame = 0
+    hook_end_orig_sec = 0.0
+    hook_end_global_frame = 0
+    hook_end_global_sec = 0.0
     intro_in_xf_frames = 0
     intro_out_xf_frames = 0
     intro_xf_frames = 0
 
     if use_after_hook:
-        hook_scene_index, hook_end_frame, hook_end_sec = select_after_hook_boundary(boundary_frames, safe_fps)
+        # Always select hook boundary on ORIGINAL unpaused narration boundaries so hook choice is stable
+        hook_scene_index, hook_end_orig_frame, hook_end_orig_sec = select_after_hook_boundary(
+            orig_boundary_frames, safe_fps
+        )
+        hook_end_global_frame = boundary_frames[hook_scene_index + 1]
+        hook_end_global_sec = hook_end_global_frame / float(safe_fps)
         # Replace direct transition between hook_scene_index and hook_scene_index + 1 with brand_intro
         orig_tr = transitions[hook_scene_index]
         orig_type = str(orig_tr.get("transition") or "cut")
@@ -665,6 +917,11 @@ def compute_zero_drift_transition_plan(
             "scene_num": i + 1,
             "start_frame": boundary_frames[i],
             "start_sec": boundary_frames[i] / float(safe_fps),
+            "orig_start_frame": orig_boundary_frames[i],
+            "orig_start_sec": orig_boundary_frames[i] / float(safe_fps),
+            "orig_timeline_f": orig_timeline_frames[i],
+            "chapter_pause_frames": scene_pause_frames[i],
+            "chapter_pause_sec": scene_pause_frames[i] / float(safe_fps),
             "timeline_f": timeline_frames[i],
             "head_f": head_f,
             "tail_f": tail_f,
@@ -684,23 +941,57 @@ def compute_zero_drift_transition_plan(
     drift_frames = emitted_frames - expected_total_frames
     effective_placement = "after_hook" if use_after_hook else "start"
 
+    raw_pause_events: list[dict] = []
+    for i in sorted(chapter_pause_scene_indices):
+        raw_pause_events.append({
+            "scene_index": i,
+            "scene_num": i + 1,
+            "orig_start_frame": orig_boundary_frames[i],
+            "orig_start_sec": orig_boundary_frames[i] / float(safe_fps),
+            "pause_frames": scene_pause_frames[i],
+            "pause_sec": scene_pause_frames[i] / float(safe_fps),
+            "chapter_title": str(enriched_scenes[i].get("_resolved_chapter_title") or ""),
+        })
+
+    timeline_mapper = TimelineOffsetMapper(
+        intro_sec=safe_intro_f / float(safe_fps),
+        intro_placement=effective_placement,
+        hook_end_orig_sec=hook_end_orig_sec,
+        chapter_pause_events=raw_pause_events,
+    )
+    chapter_pause_events = list(timeline_mapper.chapter_events)
+    total_pause_frames = sum(scene_pause_frames)
+
     return {
         "fps": safe_fps,
         "enriched_scenes": enriched_scenes,
+        "orig_boundary_frames": orig_boundary_frames,
+        "orig_timeline_frames": orig_timeline_frames,
+        "orig_doc_frames": orig_boundary_frames[-1],
+        "orig_doc_sec": orig_boundary_frames[-1] / float(safe_fps),
         "boundary_frames": boundary_frames,
         "timeline_frames": timeline_frames,
         "transitions": transitions,
         "scene_plans": scene_plans,
         "intro_placement": effective_placement,
         "hook_scene_index": hook_scene_index,
-        "hook_end_frame": hook_end_frame,
-        "hook_end_sec": hook_end_sec,
+        "hook_end_frame": hook_end_global_frame,
+        "hook_end_sec": hook_end_global_sec,
+        "hook_end_orig_frame": hook_end_orig_frame,
+        "hook_end_orig_sec": hook_end_orig_sec,
         "intro_xf_frames": intro_xf_frames,
         "intro_in_xf_frames": intro_in_xf_frames,
         "intro_out_xf_frames": intro_out_xf_frames,
         "intro_net_frames": safe_intro_f,
         "intro_net_sec": safe_intro_f / float(safe_fps),
         "outro_xf_frames": outro_xf_frames,
+        "chapter_pause_sec": actual_pause_sec,
+        "chapter_pause_frames": pause_frames,
+        "chapter_pause_count": len(chapter_pause_events),
+        "chapter_pause_total_frames": total_pause_frames,
+        "chapter_pause_total_sec": total_pause_frames / float(safe_fps),
+        "chapter_pause_events": chapter_pause_events,
+        "timeline_mapper": timeline_mapper,
         "expected_doc_frames": expected_doc_frames,
         "expected_doc_sec": expected_doc_frames / float(safe_fps),
         "expected_total_frames": expected_total_frames,
@@ -977,6 +1268,7 @@ def plan_youtube_cta_overlays(
     durations: dict[str, float] | None = None,
     intro_placement: str = "start",
     hook_end_sec: float = 0.0,
+    timeline_mapper: TimelineOffsetMapper | None = None,
 ) -> list[dict]:
     """
     Plans up to 3 high-impact universal YouTube RGBA engagement overlays for any documentary:
@@ -988,7 +1280,7 @@ def plan_youtube_cta_overlays(
          the final `[narration_dur - 9.8, narration_dur - 0.8]` window right before Brand Outro.
 
     All returned intervals are strictly inside `[0, narration_dur]` (zero duration overflow) and
-    carry both narration-relative (`narrationStartSec`) and global (`globalStartSec = +intro_sec`) times.
+    carry both narration-relative (`narrationStartSec`) and global (`globalStartSec`) times.
     """
     if not enabled:
         return []
@@ -999,6 +1291,11 @@ def plan_youtube_cta_overlays(
         return []
     if not math.isfinite(nar_dur) or nar_dur < 45.0:
         return []
+
+    def _map_global(t_nar: float) -> float:
+        if timeline_mapper is not None:
+            return timeline_mapper.map_narration(t_nar)
+        return map_narration_time_to_global(t_nar, safe_intro, intro_placement, hook_end_sec)
 
     dur_map = dict(CTA_VARIANT_DURATIONS)
     if isinstance(durations, dict):
@@ -1021,9 +1318,7 @@ def plan_youtube_cta_overlays(
     closing_end = closing_start + closing_dur
     if closing_end <= nar_dur - 0.1:
         placed_intervals.append((closing_start, closing_end))
-        g_closing_start = map_narration_time_to_global(
-            closing_start, safe_intro, intro_placement, hook_end_sec
-        )
+        g_closing_start = _map_global(closing_start)
         plans.append({
             "variant": "closing_farewell",
             "durationSec": round(closing_dur, 3),
@@ -1057,9 +1352,7 @@ def plan_youtube_cta_overlays(
             if en <= nar_dur:
                 early_end_ref = en
                 placed_intervals.append((st, en))
-                g_early_start = map_narration_time_to_global(
-                    st, safe_intro, intro_placement, hook_end_sec
-                )
+                g_early_start = _map_global(st)
                 plans.append({
                     "variant": "early_like",
                     "durationSec": round(early_dur, 3),
@@ -1091,9 +1384,7 @@ def plan_youtube_cta_overlays(
             en = round(st + mid_dur, 3)
             if en <= nar_dur:
                 placed_intervals.append((st, en))
-                g_mid_start = map_narration_time_to_global(
-                    st, safe_intro, intro_placement, hook_end_sec
-                )
+                g_mid_start = _map_global(st)
                 plans.append({
                     "variant": "mid_subscribe",
                     "durationSec": round(mid_dur, 3),
@@ -1455,21 +1746,32 @@ def _format_srt_ms(total_ms: int, sep: str = ",") -> str:
 
 def shift_ass_timestamps(
     ass_content: str,
-    offset_sec: float,
+    offset_sec: float = 0.0,
     shift_after_sec: float | None = None,
+    timeline_mapper: TimelineOffsetMapper | None = None,
+    mode: str = "narration",
 ) -> str:
     """
-    Shifts Dialogue Start/End timestamps in an ASS document by +offset_sec
-    with integer centisecond precision (0.00s drift). Preserves hour zero-padding.
-    When `shift_after_sec` is set (v4.2-A `after_hook` placement):
-      - Dialogues starting BEFORE `shift_after_sec` stay at +0.0s (clamping end <= shift_after_sec
-        so pre-hook text never bleeds visually into the brand intro).
-      - Dialogues starting AT/AFTER `shift_after_sec` shift by exact `+offset_sec`.
+    Shifts Dialogue Start/End timestamps in an ASS document with integer centisecond
+    precision (0.00s drift). Preserves hour zero-padding.
+    When `timeline_mapper` is supplied (v4.2-C):
+      - `mode="narration"` (kinetic subtitles): shifts by intro + every chapter pause <= start,
+        clamping end before any subsequent insertion boundary.
+      - `mode="chapter_card"` (`chapters.ass`): starts each chapter card at the EXACT beginning
+        of its breathing window (all prior additions included, excluding its own `+P`) and keeps
+        the card gracefully visible across the full breathing window `P`.
+    When `timeline_mapper` is None, falls back to legacy `(offset_sec, shift_after_sec)`.
     """
-    offset_cs = int(round(float(offset_sec) * 100.0))
-    if offset_cs == 0:
-        return ass_content
-    thresh_cs = int(round(float(shift_after_sec) * 100.0)) if shift_after_sec is not None else None
+    if timeline_mapper is None:
+        offset_cs = int(round(float(offset_sec) * 100.0))
+        if offset_cs == 0:
+            return ass_content
+        thresh_cs = int(round(float(shift_after_sec) * 100.0)) if shift_after_sec is not None else None
+    else:
+        if timeline_mapper.total_added_sec <= 1e-6:
+            return ass_content
+        offset_cs = 0
+        thresh_cs = None
 
     dlg_re = re.compile(
         r"^(Dialogue:\s*[^,]+,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(\s*,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(,)",
@@ -1481,12 +1783,32 @@ def shift_ass_timestamps(
         e_h_raw = m.group(7)
         raw_s_cs = (int(s_h_raw) * 3600 + int(m.group(3)) * 60 + int(m.group(4))) * 100 + int(m.group(5))
         raw_e_cs = (int(e_h_raw) * 3600 + int(m.group(8)) * 60 + int(m.group(9))) * 100 + int(m.group(10))
-        if thresh_cs is not None and raw_s_cs < thresh_cs:
-            s_cs = raw_s_cs
-            e_cs = min(raw_e_cs, thresh_cs) if raw_e_cs > thresh_cs else raw_e_cs
+        if timeline_mapper is not None:
+            raw_s_sec = raw_s_cs / 100.0
+            raw_e_sec = raw_e_cs / 100.0
+            if mode == "chapter_card":
+                g_s, own_pause = timeline_mapper.map_chapter_card(raw_s_sec)
+                orig_dur = max(0.1, raw_e_sec - raw_s_sec)
+                if own_pause > 0.0:
+                    target_dur = max(orig_dur, own_pause + min(orig_dur, 2.0))
+                    g_e = g_s + target_dur
+                    next_ch = timeline_mapper.next_chapter_global_start(g_s)
+                    if next_ch is not None and g_e > next_ch - 0.1:
+                        g_e = max(g_s + 0.5, next_ch - 0.1)
+                else:
+                    _, g_e_clamped = timeline_mapper.map_narration_interval(raw_s_sec, raw_e_sec)
+                    g_e = max(g_s + 0.1, g_e_clamped)
+            else:
+                g_s, g_e = timeline_mapper.map_narration_interval(raw_s_sec, raw_e_sec)
+            s_cs = int(round(g_s * 100.0))
+            e_cs = int(round(g_e * 100.0))
         else:
-            s_cs = raw_s_cs + offset_cs
-            e_cs = raw_e_cs + offset_cs
+            if thresh_cs is not None and raw_s_cs < thresh_cs:
+                s_cs = raw_s_cs
+                e_cs = min(raw_e_cs, thresh_cs) if raw_e_cs > thresh_cs else raw_e_cs
+            else:
+                s_cs = raw_s_cs + offset_cs
+                e_cs = raw_e_cs + offset_cs
         s_str = _format_ass_cs(s_cs, hour_digits=len(s_h_raw))
         e_str = _format_ass_cs(e_cs, hour_digits=len(e_h_raw))
         return f"{m.group(1)}{s_str}{m.group(6)}{e_str}{m.group(11)}"
@@ -1496,18 +1818,25 @@ def shift_ass_timestamps(
 
 def shift_srt_timestamps(
     srt_content: str,
-    offset_sec: float,
+    offset_sec: float = 0.0,
     shift_after_sec: float | None = None,
+    timeline_mapper: TimelineOffsetMapper | None = None,
 ) -> str:
     """
-    Shifts SRT cue timestamps (`HH:MM:SS,mmm --> HH:MM:SS,mmm`) by +offset_sec
-    with integer millisecond precision (0.000s drift). Supports optional `shift_after_sec`
-    for v4.2-A `after_hook` placement.
+    Shifts SRT cue timestamps (`HH:MM:SS,mmm --> HH:MM:SS,mmm`) with integer millisecond
+    precision (0.000s drift). Supports unified v4.2-C `timeline_mapper` as well as legacy
+    `(offset_sec, shift_after_sec)` for v4.2-A `after_hook` placement.
     """
-    offset_ms = int(round(float(offset_sec) * 1000.0))
-    if offset_ms == 0:
-        return srt_content
-    thresh_ms = int(round(float(shift_after_sec) * 1000.0)) if shift_after_sec is not None else None
+    if timeline_mapper is None:
+        offset_ms = int(round(float(offset_sec) * 1000.0))
+        if offset_ms == 0:
+            return srt_content
+        thresh_ms = int(round(float(shift_after_sec) * 1000.0)) if shift_after_sec is not None else None
+    else:
+        if timeline_mapper.total_added_sec <= 1e-6:
+            return srt_content
+        offset_ms = 0
+        thresh_ms = None
 
     ts_re = re.compile(
         r"(\d{1,2}):(\d{2}):(\d{2})([,.])(\d{3})(\s*-->\s*)(\d{1,2}):(\d{2}):(\d{2})([,.])(\d{3})"
@@ -1516,12 +1845,17 @@ def shift_srt_timestamps(
     def _repl(m: re.Match[str]) -> str:
         raw_s_ms = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))) * 1000 + int(m.group(5))
         raw_e_ms = (int(m.group(7)) * 3600 + int(m.group(8)) * 60 + int(m.group(9))) * 1000 + int(m.group(11))
-        if thresh_ms is not None and raw_s_ms < thresh_ms:
-            s_ms = raw_s_ms
-            e_ms = min(raw_e_ms, thresh_ms) if raw_e_ms > thresh_ms else raw_e_ms
+        if timeline_mapper is not None:
+            g_s, g_e = timeline_mapper.map_narration_interval(raw_s_ms / 1000.0, raw_e_ms / 1000.0)
+            s_ms = int(round(g_s * 1000.0))
+            e_ms = int(round(g_e * 1000.0))
         else:
-            s_ms = raw_s_ms + offset_ms
-            e_ms = raw_e_ms + offset_ms
+            if thresh_ms is not None and raw_s_ms < thresh_ms:
+                s_ms = raw_s_ms
+                e_ms = min(raw_e_ms, thresh_ms) if raw_e_ms > thresh_ms else raw_e_ms
+            else:
+                s_ms = raw_s_ms + offset_ms
+                e_ms = raw_e_ms + offset_ms
         return f"{_format_srt_ms(s_ms, m.group(4))}{m.group(6)}{_format_srt_ms(e_ms, m.group(10))}"
 
     return ts_re.sub(_repl, srt_content)
@@ -1530,11 +1864,19 @@ def shift_srt_timestamps(
 def shift_ass_file(
     src_path: Path,
     dst_path: Path,
-    offset_sec: float,
+    offset_sec: float = 0.0,
     shift_after_sec: float | None = None,
+    timeline_mapper: TimelineOffsetMapper | None = None,
+    mode: str = "narration",
 ) -> None:
     content = src_path.read_text(encoding="utf-8-sig", errors="replace")
-    shifted = shift_ass_timestamps(content, offset_sec, shift_after_sec=shift_after_sec)
+    shifted = shift_ass_timestamps(
+        content,
+        offset_sec,
+        shift_after_sec=shift_after_sec,
+        timeline_mapper=timeline_mapper,
+        mode=mode,
+    )
     dst_path.write_text(shifted, encoding="utf-8")
 
 
@@ -1554,6 +1896,7 @@ def convert_srt_to_1080p_ass(
     style_cfg: dict | None,
     offset_sec: float = 0.0,
     shift_after_sec: float | None = None,
+    timeline_mapper: TimelineOffsetMapper | None = None,
 ) -> list[tuple[float, float]]:
     """
     Converts a UTF-8 .SRT file into a true 1920x1080 ASS file (PlayResX=1920, PlayResY=1080)
@@ -1645,13 +1988,16 @@ def convert_srt_to_1080p_ass(
             continue
         raw_s_sec = _srt_ts_to_sec(match.group(1), match.group(2), match.group(3), match.group(4))
         raw_e_sec = _srt_ts_to_sec(match.group(5), match.group(6), match.group(7), match.group(8))
-        safe_off = max(0.0, float(offset_sec))
-        if shift_after_sec is not None and raw_s_sec < (float(shift_after_sec) - 1e-4):
-            s_sec = raw_s_sec
-            e_sec = min(raw_e_sec, float(shift_after_sec)) if raw_e_sec > float(shift_after_sec) else raw_e_sec
+        if timeline_mapper is not None:
+            s_sec, e_sec = timeline_mapper.map_narration_interval(raw_s_sec, raw_e_sec)
         else:
-            s_sec = raw_s_sec + safe_off
-            e_sec = raw_e_sec + safe_off
+            safe_off = max(0.0, float(offset_sec))
+            if shift_after_sec is not None and raw_s_sec < (float(shift_after_sec) - 1e-4):
+                s_sec = raw_s_sec
+                e_sec = min(raw_e_sec, float(shift_after_sec)) if raw_e_sec > float(shift_after_sec) else raw_e_sec
+            else:
+                s_sec = raw_s_sec + safe_off
+                e_sec = raw_e_sec + safe_off
         start_ass = _format_ass_cs(int(round(s_sec * 100.0)), hour_digits=1)
         end_ass = _format_ass_cs(int(round(e_sec * 100.0)), hour_digits=1)
         text_lines = [_escape_srt_line_to_ass(ln) for ln in lines[ts_idx + 1 :]]
@@ -2024,10 +2370,15 @@ def prepare_video_scene(
     Standardizes and fits a video/motion scene (1 or more clips) into an exact frame-count
     1920x1080 @ 30fps CFR yuv420p mezzanine clip so downstream Body & Dissolve segments
     combine video <-> image <-> motion with zero frame drift.
+    v4.2-C: If `chapter_pause_frames > 0`, prepends a silky `1.00 -> 1.04` Ken Burns zoom-in
+    lead-in from the clip's very first frame for exact `chapter_pause_frames` (zero black frame),
+    then launches the original MP4 clip frame-synced at `t = P` right as narration enters!
     """
     clips: list[dict] = scene_meta["video_clips"]
     target_frames: int = scene_meta["l_frames"]
-    target_sec: float = target_frames / float(fps)
+    lead_in_frames: int = max(0, min(target_frames - 1, int(scene_meta.get("chapter_pause_frames") or 0)))
+    content_target_frames: int = max(1, target_frames - lead_in_frames)
+    content_target_sec: float = content_target_frames / float(fps)
     fit_mode: str = scene_meta["video_fit_mode"]
     prep_out: Path = scene_meta["prepared_video_path"]
 
@@ -2056,9 +2407,9 @@ def prepare_video_scene(
         source_dur += eff_out_dur
 
     source_dur = max(0.05, source_dur)
-    ratio = target_sec / source_dur
-    gap_sec = max(0.0, target_sec - source_dur)
-    natural_speed_ratio = source_dur / max(0.05, target_sec)
+    ratio = content_target_sec / source_dur
+    gap_sec = max(0.0, content_target_sec - source_dur)
+    natural_speed_ratio = source_dur / max(0.05, content_target_sec)
     media_type = str(scene_meta.get("media_type") or "").strip().lower()
 
     # v4.0-A Smooth Video Policy (0-Loop & 0-Judder):
@@ -2069,7 +2420,7 @@ def prepare_video_scene(
     #     (play_dur = max(0.5, clip_dur - 0.12) avoiding corrupt/black final frame), then
     #     seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 Ken Burns zoom
     #     for exact remaining frames (0.000s cumulative drift!).
-    if source_dur >= target_sec - 0.02:
+    if source_dur >= content_target_sec - 0.02:
         strategy = "trim"
     elif media_type == "motion_graphic":
         strategy = "motion_tpad"
@@ -2107,35 +2458,60 @@ def prepare_video_scene(
     else:
         filter_parts.append(f"{''.join(stream_labels)}concat=n={len(stream_labels)}:v=1:a=0[vcat]")
 
-    # Apply duration fit to [vcat] -> [vfinal]
+    # v4.2-C: If this MP4/motion clip opens a chapter with a breathing pause, split frame 0
+    # into a smooth 1.00 -> 1.04 Ken Burns lead-in of exact `lead_in_frames`!
+    content_in_lbl = "vcat"
+    content_out_lbl = "vfinal"
+    if lead_in_frames > 0:
+        content_in_lbl = "vcontent_in"
+        content_out_lbl = "vcontent_raw"
+        filter_parts.append("[vcat]split=2[vlead_src][vcontent_in]")
+        lead_zoom_delta = max(0.01, VIDEO_CHAPTER_LEAD_IN_ZOOM - 1.0)
+        lead_denom = max(1, lead_in_frames - 1)
+        lead_z_expr = f"(1.000000+({lead_zoom_delta:.6f})*min(in/{lead_denom},1))"
+        lx0 = f"(W-W/{lead_z_expr})/2"
+        lx1 = f"(W+W/{lead_z_expr})/2"
+        ly0 = f"(H-H/{lead_z_expr})/2"
+        ly2 = f"(H+H/{lead_z_expr})/2"
+        filter_parts.append(
+            f"[vlead_src]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS,"
+            f"loop=loop={max(0, lead_in_frames - 1)}:size=1:start=0,"
+            f"setpts=N/({fps}*TB),"
+            f"perspective=x0='{lx0}':y0='{ly0}':x1='{lx1}':y1='{ly0}':"
+            f"x2='{lx0}':y2='{ly2}':x3='{lx1}':y3='{ly2}':"
+            f"interpolation=linear:sense=source:eval=frame,"
+            f"setsar=1,format=yuv420p[vlead]"
+        )
+
+    # Apply duration fit to `[content_in_lbl]` -> `[content_out_lbl]`
     effective_slow_factor = 1.0
-    effective_active_dur = min(target_sec, source_dur)
+    effective_active_dur = min(content_target_sec, source_dur)
     tail_frames_used = 0
 
     if strategy == "gentle_slow_mo":
         max_gentle_pts = 1.0 / VIDEO_GENTLE_SLOWMO_MIN_SPEED
         slow_factor = min(max_gentle_pts, max(1.0, ratio))
         effective_slow_factor = slow_factor
-        effective_active_dur = min(target_sec, source_dur * slow_factor)
+        effective_active_dur = min(content_target_sec, source_dur * slow_factor)
         filter_parts.append(
-            f"[vcat]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
-            f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
+            f"[{content_in_lbl}]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
+            f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
         )
     elif strategy == "motion_tpad":
         # Zero-judder clean last-frame hold for HTML motion_graphic clips
-        src_frames = max(1, min(target_frames, int(round(source_dur * fps))))
-        tail_frames_used = max(0, target_frames - src_frames)
+        src_frames = max(1, min(content_target_frames, int(round(source_dur * fps))))
+        tail_frames_used = max(0, content_target_frames - src_frames)
         pad_frames = max(fps, tail_frames_used + fps)
-        effective_active_dur = min(target_sec, source_dur)
+        effective_active_dur = min(content_target_sec, source_dur)
         filter_parts.append(
-            f"[vcat]tpad=stop_mode=clone:stop={pad_frames},setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
+            f"[{content_in_lbl}]tpad=stop_mode=clone:stop={pad_frames},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
         )
     elif strategy == "natural_ken_burns_tail":
         # Play video at 1.0x natural fluid speed (trimming final 0.12s guard against corrupt/black frame),
         # then seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 Ken Burns zoom!
         play_dur = min(source_dur, max(0.5, source_dur - VIDEO_TAIL_TRIM_SAFE_SEC))
-        play_frames = max(1, min(target_frames - 1, int(round(play_dur * fps))))
-        tail_frames = max(1, target_frames - play_frames)
+        play_frames = max(1, min(content_target_frames - 1, int(round(play_dur * fps))))
+        tail_frames = max(1, content_target_frames - play_frames)
         tail_frames_used = tail_frames
         effective_slow_factor = 1.0
         effective_active_dur = play_frames / float(fps)
@@ -2150,7 +2526,7 @@ def prepare_video_scene(
 
         # Safety tpad before trimming ensures play_frames is always available even with slight VFR/header rounding
         filter_parts.append(
-            f"[vcat]tpad=stop_mode=clone:stop={fps},trim=end_frame={play_frames},"
+            f"[{content_in_lbl}]tpad=stop_mode=clone:stop={fps},trim=end_frame={play_frames},"
             f"setpts=N/({fps}*TB),split=2[vplay][vtail_src]"
         )
         filter_parts.append(
@@ -2164,14 +2540,43 @@ def prepare_video_scene(
             f"setsar=1,format=yuv420p[vtail]"
         )
         filter_parts.append(
-            f"[vplay][vtail]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
+            f"[vplay][vtail]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
         )
     else:
         # trim: add 1s clone safety pad in case source rounding is 1 frame shy
-        effective_active_dur = target_sec
+        effective_active_dur = content_target_sec
         filter_parts.append(
-            f"[vcat]tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
+            f"[{content_in_lbl}]tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
         )
+
+    if lead_in_frames > 0:
+        filter_parts.append(
+            f"[{content_out_lbl}]trim=end_frame={content_target_frames},"
+            f"setpts=N/({fps}*TB),setsar=1,format=yuv420p[vcontent_fit]"
+        )
+        filter_parts.append(
+            f"[vlead][vcontent_fit]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
+        )
+
+    vout_map_label = "[vfinal]"
+    atmo_fx_path = scene_meta.get("atmosphere_fx_path")
+    atmo_fx_op = float(scene_meta.get("atmosphere_fx_opacity") or 0.0)
+    if atmo_fx_path is not None and atmo_fx_op > 0.001:
+        fx_in_idx = in_idx
+        input_args.extend(["-stream_loop", "-1", "-i", str(atmo_fx_path)])
+        in_idx += 1
+        filter_parts.append(f"[vfinal]settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vbase_yuv]")
+        filter_parts.append(
+            f"[{fx_in_idx}:v]trim=start_frame=0:end_frame={target_frames},"
+            f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[vatmo_yuv]"
+        )
+        filter_parts.append(
+            f"[vbase_yuv][vatmo_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_op:.3f}:"
+            f"c1_mode=grainmerge:c1_opacity={atmo_fx_op:.3f}:"
+            f"c2_mode=grainmerge:c2_opacity={atmo_fx_op:.3f}:shortest=1,"
+            f"setsar=1,fps={fps},format=yuv420p[vatmo_out]"
+        )
+        vout_map_label = "[vatmo_out]"
 
     fc = ";".join(filter_parts)
     cmd = [
@@ -2182,7 +2587,7 @@ def prepare_video_scene(
         "-threads", str(threads_per_worker),
         *input_args,
         "-filter_complex", fc,
-        "-map", "[vfinal]",
+        "-map", vout_map_label,
         "-frames:v", str(target_frames),
         "-r", str(fps),
         "-vsync", "cfr",
@@ -2195,8 +2600,10 @@ def prepare_video_scene(
         "-an",
         str(prep_out),
     ]
-    run_cmd(cmd, f"Video hazirlama (Sahne {scene_meta['scene_num']}: {strategy})")
-    scene_meta["fit_strategy_used"] = strategy
+    strategy_tag = f"lead_in+{strategy}" if lead_in_frames > 0 else strategy
+    run_cmd(cmd, f"Video hazirlama (Sahne {scene_meta['scene_num']}: {strategy_tag})")
+    scene_meta["fit_strategy_used"] = strategy_tag
+    scene_meta["chapter_lead_in_frames"] = lead_in_frames
     scene_meta["effective_video_speed"] = 1.0 / max(0.5, effective_slow_factor)
     scene_meta["effective_active_video_dur"] = effective_active_dur
     scene_meta["ken_burns_tail_frames"] = tail_frames_used
@@ -2240,26 +2647,60 @@ def render_segment_job(
             )
             src_a = job["a_img_path"]
 
-        vf = (
-            f"{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
-            f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
-        )
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-threads", str(threads_per_worker),
-            "-i", str(src_a),
-            "-vf", vf,
-            "-frames:v", str(seg_frames),
-            "-r", str(fps),
-            "-vsync", "cfr",
-            *enc_args,
-            "-video_track_timescale", "30000",
-            "-an",
-            str(out_path),
-        ]
+        a_fx_path = None if job["a_is_video"] else job.get("a_atmo_fx_path")
+        a_fx_op = float(job.get("a_atmo_fx_opacity") or 0.0)
+        if a_fx_path is not None and a_fx_op > 0.001:
+            phase_a = int(job.get("a_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
+            fx_end_a = phase_a + seg_frames + 1
+            fc = (
+                f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[va_yuv];"
+                f"[1:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
+                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxa_yuv];"
+                f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
+                f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
+                f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1"
+                f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
+            )
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-threads", str(threads_per_worker),
+                "-i", str(src_a),
+                "-stream_loop", "-1",
+                "-i", str(a_fx_path),
+                "-filter_complex", fc,
+                "-map", "[vout]",
+                "-frames:v", str(seg_frames),
+                "-r", str(fps),
+                "-vsync", "cfr",
+                *enc_args,
+                "-video_track_timescale", "30000",
+                "-an",
+                str(out_path),
+            ]
+        else:
+            vf = (
+                f"{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
+                f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
+            )
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-threads", str(threads_per_worker),
+                "-i", str(src_a),
+                "-vf", vf,
+                "-frames:v", str(seg_frames),
+                "-r", str(fps),
+                "-vsync", "cfr",
+                *enc_args,
+                "-video_track_timescale", "30000",
+                "-an",
+                str(out_path),
+            ]
         run_cmd(cmd, f"Sahne {job['scene_num']}: {job['label']}", cwd=base_dir)
     else:
         if job["a_is_video"]:
@@ -2296,14 +2737,66 @@ def render_segment_job(
         if trans_type not in ALLOWED_XFADE_TRANSITIONS or trans_type == "cut":
             trans_type = "fade"
         trans_dur = seg_frames / float(fps)
-        # +1 safety clone frame on both inputs prevents FFmpeg xfade/fps EOF rounding from dropping
-        # the final boundary frame (which previously accumulated -1 frame/transition drift).
-        fc = (
-            f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[va];"
-            f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[vb];"
+
+        extra_fx_inputs: list[str] = []
+        next_in = 2
+        fc_parts: list[str] = []
+
+        a_fx_path = None if job["a_is_video"] else job.get("a_atmo_fx_path")
+        a_fx_op = float(job.get("a_atmo_fx_opacity") or 0.0)
+        if a_fx_path is not None and a_fx_op > 0.001:
+            phase_a = int(job.get("a_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
+            fx_end_a = phase_a + seg_frames + 1
+            extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(a_fx_path)])
+            fc_parts.append(
+                f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[va_yuv]"
+            )
+            fc_parts.append(
+                f"[{next_in}:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
+                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxa_yuv]"
+            )
+            fc_parts.append(
+                f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
+                f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
+                f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1,"
+                f"settb=1/30000,fps={fps},format=yuv420p[va]"
+            )
+            next_in += 1
+        else:
+            fc_parts.append(
+                f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[va]"
+            )
+
+        b_fx_path = None if job["b_is_video"] else job.get("b_atmo_fx_path")
+        b_fx_op = float(job.get("b_atmo_fx_opacity") or 0.0)
+        if b_fx_path is not None and b_fx_op > 0.001:
+            phase_b = int(job.get("b_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
+            fx_end_b = phase_b + seg_frames + 1
+            extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(b_fx_path)])
+            fc_parts.append(
+                f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vb_yuv]"
+            )
+            fc_parts.append(
+                f"[{next_in}:v]trim=start_frame={phase_b}:end_frame={fx_end_b},"
+                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxb_yuv]"
+            )
+            fc_parts.append(
+                f"[vb_yuv][fxb_yuv]blend=c0_mode=screen:c0_opacity={b_fx_op:.3f}:"
+                f"c1_mode=grainmerge:c1_opacity={b_fx_op:.3f}:"
+                f"c2_mode=grainmerge:c2_opacity={b_fx_op:.3f}:shortest=1,"
+                f"settb=1/30000,fps={fps},format=yuv420p[vb]"
+            )
+            next_in += 1
+        else:
+            fc_parts.append(
+                f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[vb]"
+            )
+
+        fc_parts.append(
             f"[va][vb]xfade=transition={trans_type}:duration={trans_dur:.6f}:offset=0"
             f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
         )
+        fc = ";".join(fc_parts)
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -2312,6 +2805,7 @@ def render_segment_job(
             "-threads", str(threads_per_worker),
             "-i", str(src_a),
             "-i", str(src_b),
+            *extra_fx_inputs,
             "-filter_complex", fc,
             "-map", "[vout]",
             "-frames:v", str(seg_frames),
@@ -2869,26 +3363,56 @@ def build_chapter_swell_volume_expr(
     post_sec: float = BGM_CHAPTER_SWELL_POST_SEC,
     min_active_sec: float = 0.0,
     max_active_sec: float | None = None,
+    chapter_pause_windows: list[tuple[float, float]] | None = None,
+    pause_swell_db: float = BGM_CHAPTER_PAUSE_SWELL_DB,
 ) -> str | None:
     """
-    v4.0-A: Builds a smooth raised-cosine bell-curve FFmpeg `volume` expression (`eval=frame`)
-    adding a cinematic +4.5 dB BGM swell across each chapter transition window `[t_ch - 0.5s, t_ch + 1.4s]`.
+    v4.0-A + v4.2-C: Builds a smooth raised-cosine bell-curve FFmpeg `volume` expression (`eval=frame`):
+      - For v4.2-C `chapter_pause_windows` `[(w_start, w_end), ...]`: smooth ramp-up -> `+5.0 dB` peak
+        -> smooth ramp-down across the full `P`-second breathing pause window right before speech enters.
+      - For standard chapter boundaries without pause (`chapter_swell_times`): `+4.5 dB` bell-curve
+        over `[t_ch - 0.5s, t_ch + 1.4s]`.
     Zero duration change / 0ms sync drift; never modifies narration audio!
     """
-    if not chapter_swell_times or swell_db <= 0.05:
+    has_pause_wins = bool(chapter_pause_windows)
+    has_point_swells = bool(chapter_swell_times)
+    if (not has_pause_wins and not has_point_swells) or (swell_db <= 0.05 and pause_swell_db <= 0.05):
         return None
     safe_pre = max(0.05, float(pre_sec))
     safe_post = max(0.10, float(post_sec))
-    span = safe_pre + safe_post
     safe_db = min(8.0, max(0.1, float(swell_db)))
+    safe_pause_db = min(8.0, max(0.1, float(pause_swell_db)))
     lo_guard = max(0.0, float(min_active_sec))
     hi_guard = float(max_active_sec) if (max_active_sec is not None and math.isfinite(max_active_sec)) else None
 
     terms: list[str] = []
+    covered_pause_windows: list[tuple[float, float]] = []
+
+    for win in (chapter_pause_windows or []):
+        try:
+            ws = max(0.0, float(win[0]))
+            we = float(win[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (math.isfinite(ws) and math.isfinite(we)):
+            continue
+        if hi_guard is not None:
+            we = min(hi_guard, we)
+        if we - ws < 0.25:
+            continue
+        actual_span = max(0.25, we - ws)
+        covered_pause_windows.append((ws, we))
+        terms.append(
+            f"between(t,{ws:.4f},{we:.4f})*{safe_pause_db:.3f}*0.5*"
+            f"(1-cos(2*PI*(t-{ws:.4f})/{actual_span:.4f}))"
+        )
+
     seen_sorted = sorted(
-        {round(float(t), 3) for t in chapter_swell_times if isinstance(t, (int, float)) and math.isfinite(float(t))}
+        {round(float(t), 3) for t in (chapter_swell_times or []) if isinstance(t, (int, float)) and math.isfinite(float(t))}
     )
     for t_ch in seen_sorted:
+        if any((ws - 0.6) <= t_ch <= (we + 0.6) for ws, we in covered_pause_windows):
+            continue
         win_start = max(lo_guard, t_ch - safe_pre)
         win_end = t_ch + safe_post
         if hi_guard is not None:
@@ -2902,7 +3426,8 @@ def build_chapter_swell_volume_expr(
         )
     if not terms:
         return None
-    db_sum = terms[0] if len(terms) == 1 else f"min({safe_db:.3f},{'+'.join(terms)})"
+    cap_db = max(safe_db, safe_pause_db) if covered_pause_windows else safe_db
+    db_sum = terms[0] if len(terms) == 1 else f"min({cap_db:.3f},{'+'.join(terms)})"
     return f"pow(10,({db_sum})/20)"
 
 
@@ -3045,6 +3570,33 @@ def prepare_brand_clip_segment(
     return out_path
 
 
+def _subtract_time_windows(
+    base_spans: list[tuple[float, float]],
+    cutouts: list[tuple[float, float]],
+    min_span_sec: float = 0.05,
+) -> list[tuple[float, float]]:
+    """Subtracts sorted/unsorted cutout intervals from base spans (used for Vocal EQ Pocket gating)."""
+    spans = [(max(0.0, float(s)), max(0.0, float(e))) for s, e in base_spans if float(e) - float(s) > min_span_sec]
+    if not cutouts or not spans:
+        return spans
+    valid_cuts = sorted(
+        [(max(0.0, float(cs)), max(0.0, float(ce))) for cs, ce in cutouts if float(ce) - float(cs) > 1e-4],
+        key=lambda x: x[0],
+    )
+    for cs, ce in valid_cuts:
+        next_spans: list[tuple[float, float]] = []
+        for s, e in spans:
+            if ce <= s or cs >= e:
+                next_spans.append((s, e))
+            else:
+                if cs - s > min_span_sec:
+                    next_spans.append((s, cs))
+                if e - ce > min_span_sec:
+                    next_spans.append((ce, e))
+        spans = next_spans
+    return spans
+
+
 def _build_broadcast_audio_filtergraph(
     ffmpeg_bin: str,
     audio_path: Path | None,
@@ -3071,24 +3623,29 @@ def _build_broadcast_audio_filtergraph(
     intro_placement: str = "start",
     hook_end_sec: float = 0.0,
     intro_stinger_path: Path | None = None,
+    timeline_mapper: TimelineOffsetMapper | None = None,
+    chapter_pause_windows: list[tuple[float, float]] | None = None,
+    ambience_blocks: list[dict] | None = None,
 ) -> tuple[list[str], list[str], dict]:
     """
-    Constructs input arguments and filter_complex stages for the v3.9-B 4-stage
+    Constructs input arguments and filter_complex stages for the v3.9-B + v4.2-C 4-stage
     broadcast audio mixing pipeline:
       1) Narration prep (ZERO duration change — no silenceremove):
          highpass=75Hz + linear gain to -15.5 LUFS (clamped [-12, +14] dB) +
-         transparent safety alimiter (-1.2 dB, level=false) + exact +introSec adelay.
+         transparent safety alimiter (-1.2 dB, level=false) + sample-exact 48kHz multi-split
+         for after_hook intro & chapter breathing pauses (15ms anti-click fade-out/in + anullsrc).
       2) BGM auto-normalization to -15.5 LUFS per track (keeping 00:00.0 leading
-         silenceremove & multi-track acrossfade) + Intro/Outro/Breathing-Floor (-13.5 dB)
-         cosine envelope + Narration Vocal EQ Pocket (1800 Hz, Q=0.9, -4.0 dB) +
-         anti-pumping breathing sidechaincompress (threshold=0.025, ratio=4.5,
-         attack=90ms, release=950ms, knee=4.0) + 2.5s tail fade-out.
-      3) AI ambient audio, synthetic SFX, and real/v3.8-B transition SFX bridges
-         with +introSec sync, folded cleanly with amix=normalize=0.
+         silenceremove & multi-track acrossfade) + Intro/Outro/Breathing-Floor (-16.0 dB)
+         cosine envelope + Chapter Breathing Swell (+5.0 dB bell curve) + Narration Vocal EQ
+         Pocket (1800 Hz, Q=0.9, -4.0 dB, excluded during intro/outro/pauses) +
+         anti-pumping breathing sidechaincompress + 2.5s tail fade-out.
+      3) AI ambient audio, synthetic SFX, and real/transition SFX bridges synced via
+         TimelineOffsetMapper, folded cleanly with amix=normalize=0.
       4) Bus sum into `[aout]` (float32 headroom for 2-pass linear -14.0 LUFS master).
     """
     ambient_list = list(ai_audio_events or [])
     real_sfx_list = list(real_sfx_events or [])
+    ambience_block_list = list(ambience_blocks or [])
     music_list = list(music_tracks or [])
     safe_intro_sec = max(0.0, float(intro_offset_sec or 0.0))
     safe_outro_sec = max(0.0, float(outro_sec or 0.0))
@@ -3105,6 +3662,16 @@ def _build_broadcast_audio_filtergraph(
         if doc_end_sec is not None
         else max(safe_intro_sec, safe_total_sec - safe_outro_sec)
     )
+    eff_pause_windows: list[tuple[float, float]] = (
+        list(chapter_pause_windows)
+        if chapter_pause_windows is not None
+        else (timeline_mapper.chapter_pause_windows() if timeline_mapper is not None else [])
+    )
+
+    def _map_narr_to_global(t_orig: float) -> float:
+        if timeline_mapper is not None:
+            return timeline_mapper.map_narration(t_orig)
+        return map_narration_time_to_global(t_orig, safe_intro_sec, eff_placement, safe_hook_end_sec)
 
     input_args: list[str] = []
     filter_parts: list[str] = []
@@ -3156,6 +3723,14 @@ def _build_broadcast_audio_filtergraph(
 
     use_sidechain = bool(music_list and audio_path is not None)
 
+    # Determine unified voiceover split points (after_hook intro + all chapter breathing pauses)
+    if timeline_mapper is not None:
+        leading_silence_sec, internal_splits = timeline_mapper.voice_split_insertions()
+    elif after_hook_active:
+        leading_silence_sec, internal_splits = (0.0, [(safe_hook_end_sec, safe_intro_sec)])
+    else:
+        leading_silence_sec, internal_splits = (safe_intro_sec, [])
+
     # Stage 1: Narrator voice prep (ZERO duration change: never silenceremove!)
     narr_chains: list[str] = []
     narr_sc_chains: list[str] = []
@@ -3167,59 +3742,95 @@ def _build_broadcast_audio_filtergraph(
             f"alimiter=limit={VOICE_LIMITER_DB:.1f}dB:attack=5:release=50:level=false",
             "asetpts=PTS-STARTPTS",
         ])
-        if after_hook_active:
-            # v4.2-A sample-accurate zero-drift voiceover split at hook_end_sec:
-            #   [0 .. hook_end_sec] (15ms anti-click fade-out)
-            # + [D sec digital silence]
-            # + [hook_end_sec .. end] (15ms anti-click fade-in)
+        if internal_splits:
+            # v4.2-A + v4.2-C sample-accurate 48kHz multi-split voiceover:
+            #   [optional leading silence]
+            # + [chunk_0 (15ms fade-out)] + [gap_0] + [chunk_1 (15ms fade-in/out)] + [gap_1] + ... + [tail (15ms fade-in)]
             # Independent `-i audio_path` inputs avoid any `asplit` libavfilter diamond deadlock.
-            h_samples = max(1, int(round(safe_hook_end_sec * 48000.0)))
-            d_samples = max(1, int(round(safe_intro_sec * 48000.0)))
-            total_samples = max(h_samples + d_samples + 1, int(round(safe_total_sec * 48000.0)))
-            fade_s = min(0.015, max(0.002, safe_hook_end_sec * 0.25))
-            fade_out_st = max(0.0, (h_samples / 48000.0) - fade_s)
+            total_samples = max(1, int(round(safe_total_sec * 48000.0)))
+            lead_samples = int(round(leading_silence_sec * 48000.0)) if leading_silence_sec > 1e-4 else 0
 
-            def _append_after_hook_voice(out_label: str, tag_prefix: str) -> list[str]:
+            def _append_multisplit_voice(out_label: str, tag_prefix: str) -> list[str]:
                 nonlocal next_in_idx
-                input_args.extend(["-i", str(audio_path)])
-                p1_idx = next_in_idx
-                next_in_idx += 1
-                input_args.extend(["-i", str(audio_path)])
-                p2_idx = next_in_idx
-                next_in_idx += 1
-                return [
-                    (
-                        f"[{p1_idx}:a]{base_voice_prep},"
-                        f"apad=whole_len={h_samples},atrim=start_sample=0:end_sample={h_samples},"
-                        f"asetpts=PTS-STARTPTS,afade=t=out:st={fade_out_st:.6f}:d={fade_s:.6f}[{tag_prefix}_p1]"
-                    ),
-                    (
+                chains: list[str] = []
+                concat_labels: list[str] = []
+
+                if lead_samples > 0:
+                    lead_lbl = f"{tag_prefix}_lead"
+                    chains.append(
                         f"anullsrc=r=48000:cl=stereo,"
                         f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                        f"atrim=start_sample=0:end_sample={d_samples},asetpts=PTS-STARTPTS[{tag_prefix}_gap]"
-                    ),
-                    (
-                        f"[{p2_idx}:a]{base_voice_prep},"
-                        f"apad=whole_len={h_samples + 2400},atrim=start_sample={h_samples},"
-                        f"asetpts=PTS-STARTPTS,afade=t=in:st=0:d={fade_s:.6f}[{tag_prefix}_p2]"
-                    ),
-                    (
-                        f"[{tag_prefix}_p1][{tag_prefix}_gap][{tag_prefix}_p2]concat=n=3:v=0:a=1,"
-                        f"apad=whole_len={total_samples},atrim=start_sample=0:end_sample={total_samples},"
-                        f"asetpts=PTS-STARTPTS[{out_label}]"
-                    ),
-                ]
+                        f"atrim=start_sample=0:end_sample={lead_samples},asetpts=PTS-STARTPTS[{lead_lbl}]"
+                    )
+                    concat_labels.append(f"[{lead_lbl}]")
 
-            narr_chains = _append_after_hook_voice("narr_mix", "nmix")
+                prev_sample = 0
+                for sp_idx, (split_orig_t, gap_dur_sec) in enumerate(internal_splits):
+                    split_sample = max(prev_sample + 1, int(round(float(split_orig_t) * 48000.0)))
+                    chunk_samples = split_sample - prev_sample
+                    chunk_dur = chunk_samples / 48000.0
+                    gap_samples = max(1, int(round(float(gap_dur_sec) * 48000.0)))
+                    fade_out_s = min(0.015, max(0.002, chunk_dur * 0.25))
+                    fade_out_st = max(0.0, chunk_dur - fade_out_s)
+
+                    input_args.extend(["-i", str(audio_path)])
+                    ch_in_idx = next_in_idx
+                    next_in_idx += 1
+
+                    chunk_steps = [
+                        base_voice_prep,
+                        f"apad=whole_len={split_sample}",
+                        f"atrim=start_sample={prev_sample}:end_sample={split_sample}",
+                        "asetpts=PTS-STARTPTS",
+                    ]
+                    if prev_sample > 0:
+                        fade_in_s = min(0.015, max(0.002, chunk_dur * 0.25))
+                        chunk_steps.append(f"afade=t=in:st=0:d={fade_in_s:.6f}")
+                    chunk_steps.append(f"afade=t=out:st={fade_out_st:.6f}:d={fade_out_s:.6f}")
+
+                    ch_lbl = f"{tag_prefix}_c{sp_idx}"
+                    chains.append(f"[{ch_in_idx}:a]{','.join(chunk_steps)}[{ch_lbl}]")
+                    concat_labels.append(f"[{ch_lbl}]")
+
+                    gap_lbl = f"{tag_prefix}_g{sp_idx}"
+                    chains.append(
+                        f"anullsrc=r=48000:cl=stereo,"
+                        f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                        f"atrim=start_sample=0:end_sample={gap_samples},asetpts=PTS-STARTPTS[{gap_lbl}]"
+                    )
+                    concat_labels.append(f"[{gap_lbl}]")
+                    prev_sample = split_sample
+
+                # Final tail chunk after last insertion point
+                input_args.extend(["-i", str(audio_path)])
+                tail_in_idx = next_in_idx
+                next_in_idx += 1
+                tail_lbl = f"{tag_prefix}_tail"
+                chains.append(
+                    f"[{tail_in_idx}:a]{base_voice_prep},"
+                    f"apad=whole_len={prev_sample + 2400},atrim=start_sample={prev_sample},"
+                    f"asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.015000[{tail_lbl}]"
+                )
+                concat_labels.append(f"[{tail_lbl}]")
+
+                chains.append(
+                    f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1,"
+                    f"apad=whole_len={total_samples},atrim=start_sample=0:end_sample={total_samples},"
+                    f"asetpts=PTS-STARTPTS,"
+                    f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{out_label}]"
+                )
+                return chains
+
+            narr_chains = _append_multisplit_voice("narr_mix", "nmix")
             if use_sidechain:
-                narr_sc_chains = _append_after_hook_voice("narr_sc", "nsc")
+                narr_sc_chains = _append_multisplit_voice("narr_sc", "nsc")
         else:
             input_args.extend(["-i", str(audio_path)])
             narr_in_idx = next_in_idx
             next_in_idx += 1
             narr_steps = [base_voice_prep]
-            if safe_intro_sec > 0.001:
-                intro_ms = int(round(safe_intro_sec * 1000.0))
+            if leading_silence_sec > 0.001:
+                intro_ms = int(round(leading_silence_sec * 1000.0))
                 narr_steps.append(f"adelay={intro_ms}|{intro_ms}")
                 narr_steps.append("asetpts=PTS-STARTPTS")
             narr_steps.append(f"apad=whole_dur={safe_total_sec:.4f}")
@@ -3268,10 +3879,11 @@ def _build_broadcast_audio_filtergraph(
         active_out_dur = max(0.2, float(ev.get("activeOutDur") or 1.0))
         hold_pad_sec = max(0.0, float(ev.get("holdPadSec") or 0.0))
         raw_trim_dur = max(0.1, float(ev.get("rawTrimDur") or (active_out_dur * tempo)))
-        raw_amb_sec = max(0.0, float(ev.get("atSec") or 0.0))
-        mapped_amb_sec = map_narration_time_to_global(
-            raw_amb_sec, safe_intro_sec, eff_placement, safe_hook_end_sec
-        )
+        if ev.get("globalStartSec") is not None:
+            mapped_amb_sec = max(0.0, float(ev["globalStartSec"]))
+        else:
+            raw_amb_sec = max(0.0, float(ev.get("atSec") or 0.0))
+            mapped_amb_sec = _map_narr_to_global(raw_amb_sec)
         delay_ms = max(0, int(round(mapped_amb_sec * 1000.0)))
         vol_db = float(ev.get("volumeDb", -22.0))
 
@@ -3309,10 +3921,11 @@ def _build_broadcast_audio_filtergraph(
     sfx_labels: list[str] = []
     for idx, ev in enumerate(sfx_events):
         input_args.extend(["-i", str(ev["path"])])
-        raw_sfx_sec = max(0.0, float(ev["atSec"]))
-        mapped_sfx_sec = map_narration_time_to_global(
-            raw_sfx_sec, safe_intro_sec, eff_placement, safe_hook_end_sec
-        )
+        if ev.get("globalStartSec") is not None:
+            mapped_sfx_sec = max(0.0, float(ev["globalStartSec"]))
+        else:
+            raw_sfx_sec = max(0.0, float(ev["atSec"]))
+            mapped_sfx_sec = _map_narr_to_global(raw_sfx_sec)
         delay_ms = max(0, int(round(mapped_sfx_sec * 1000.0)))
         vol_db = float(ev["volumeDb"])
         lbl = f"sfx{idx}"
@@ -3328,10 +3941,11 @@ def _build_broadcast_audio_filtergraph(
     real_sfx_labels: list[str] = []
     for idx, ev in enumerate(real_sfx_list):
         input_args.extend(["-i", str(ev["path"])])
-        raw_start = max(0.0, float(ev.get("startSec") or 0.0))
-        mapped_start = map_narration_time_to_global(
-            raw_start, safe_intro_sec, eff_placement, safe_hook_end_sec
-        )
+        if ev.get("globalStartSec") is not None:
+            mapped_start = max(0.0, float(ev["globalStartSec"]))
+        else:
+            raw_start = max(0.0, float(ev.get("startSec") or 0.0))
+            mapped_start = _map_narr_to_global(raw_start)
         delay_ms = max(0, int(round(mapped_start * 1000.0)))
         max_dur = max(0.3, float(ev.get("durationSec") or 5.0))
         probed_dur = float(ev.get("probedDurationSec") or 0.0)
@@ -3351,6 +3965,35 @@ def _build_broadcast_audio_filtergraph(
             f"adelay={delay_ms}|{delay_ms},asetpts=PTS-STARTPTS[{lbl}]"
         )
         real_sfx_labels.append(f"[{lbl}]")
+        next_in_idx += 1
+
+    # Stage 1C: v4.2-E Dynamic Local Ambience Audio Blocks (sfx-library/ambience/ -> [atmo_ambience_bus])
+    atmo_amb_labels: list[str] = []
+    for idx, blk in enumerate(ambience_block_list):
+        blk_path = Path(blk["path"])
+        g_start = max(0.0, float(blk.get("globalStartSec") or 0.0))
+        blk_dur = max(0.25, float(blk.get("durationSec") or 0.0))
+        if g_start >= safe_total_sec - 0.05:
+            continue
+        blk_dur = min(blk_dur, max(0.25, safe_total_sec - g_start))
+        delay_ms = max(0, int(round(g_start * 1000.0)))
+        fade_in = min(AMBIENCE_AUDIO_FADE_SEC, blk_dur * 0.40)
+        fade_out = min(AMBIENCE_AUDIO_FADE_SEC, blk_dur * 0.40)
+        fade_out_st = max(0.0, blk_dur - fade_out)
+        base_db = float(blk.get("volumeDb", AMBIENCE_AUDIO_BASE_DB))
+        input_args.extend(["-stream_loop", "-1", "-i", str(blk_path)])
+        lbl = f"atmoa{idx}"
+        filter_parts.append(
+            f"[{next_in_idx}:a]"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"highpass=f=45,"
+            f"atrim=0:{blk_dur:.4f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={fade_in:.3f},"
+            f"afade=t=out:st={fade_out_st:.4f}:d={fade_out:.3f},"
+            f"volume={base_db:.2f}dB,"
+            f"adelay={delay_ms}|{delay_ms},asetpts=PTS-STARTPTS[{lbl}]"
+        )
+        atmo_amb_labels.append(f"[{lbl}]")
         next_in_idx += 1
 
     # Stage 2: Background Music Auto-LUFS (-15.5 LUFS) + Vocal EQ Pocket + Breathing Sidechain Ducking
@@ -3432,13 +4075,14 @@ def _build_broadcast_audio_filtergraph(
             f"afade=t=in:st=0:d={head_fade_in:.3f}",
             f"volume='{duck_expr}':eval=frame",
         ]
-        # v4.0-A: Cinematic Chapter Music Swell (+4.5 dB smooth bell-curve at each chapter transition, 0ms drift)
+        # v4.0-A + v4.2-C: Cinematic Chapter Music Swell (+5.0 dB full breathing window bell-curve
+        # when chapter pauses are active; +4.5 dB point swell otherwise; 0ms drift)
         swell_min_sec = (
             0.0
             if after_hook_active
             else ((safe_intro_sec + max(0.2, float(music_fade_down_sec))) if safe_intro_sec > 0.05 else 0.0)
         )
-        swell_max_sec = max(swell_min_sec, min(safe_total_sec, effective_doc_end - 0.15))
+        swell_max_sec = max(swell_min_sec, min(safe_total_sec, effective_doc_end - 0.10))
         filtered_swell_times = (
             [
                 t_sw for t_sw in (chapter_swell_times or [])
@@ -3454,33 +4098,37 @@ def _build_broadcast_audio_filtergraph(
             post_sec=BGM_CHAPTER_SWELL_POST_SEC,
             min_active_sec=swell_min_sec,
             max_active_sec=swell_max_sec,
+            chapter_pause_windows=eff_pause_windows,
+            pause_swell_db=BGM_CHAPTER_PAUSE_SWELL_DB,
         )
         if chapter_swell_expr:
             music_pre_steps.append(f"volume='{chapter_swell_expr}':eval=frame")
 
-        # Vocal Clarity EQ Pocket (800 Hz - 3.2 kHz) ONLY over the narration span(s)
+        # Vocal Clarity EQ Pocket (800 Hz - 3.2 kHz) ONLY over active narration spans
+        # (excluded during intro, outro, and chapter breathing pauses so music breathes warm & full)
         if use_sidechain:
             if after_hook_active:
                 post_eq_start = min(safe_total_sec, safe_hook_end_sec + safe_intro_sec)
                 post_eq_end = max(post_eq_start, min(safe_total_sec, effective_doc_end))
-                eq_enable = (
-                    f"between(t,0,{safe_hook_end_sec:.4f})"
-                    f"+between(t,{post_eq_start:.4f},{post_eq_end:.4f})"
-                )
+                base_eq_spans = [
+                    (0.0, safe_hook_end_sec),
+                    (post_eq_start, post_eq_end),
+                ]
+            else:
+                eq_start = max(0.0, safe_intro_sec)
+                eq_end = max(eq_start, min(safe_total_sec, effective_doc_end))
+                base_eq_spans = [(eq_start, eq_end)]
+
+            active_eq_spans = _subtract_time_windows(base_eq_spans, eff_pause_windows)
+            if active_eq_spans:
+                eq_enable = "+".join(f"between(t,{s:.4f},{e:.4f})" for s, e in active_eq_spans)
                 music_pre_steps.append(
                     f"equalizer=f={BGM_VOCAL_EQ_FREQ_HZ}:width_type=q:width={BGM_VOCAL_EQ_Q:.2f}:"
                     f"g={BGM_VOCAL_EQ_GAIN_DB:.1f}:enable='{eq_enable}'"
                 )
-            else:
-                eq_start = max(0.0, safe_intro_sec)
-                eq_end = max(eq_start, min(safe_total_sec, effective_doc_end))
-                if (eq_end - eq_start) > 0.05:
-                    music_pre_steps.append(
-                        f"equalizer=f={BGM_VOCAL_EQ_FREQ_HZ}:width_type=q:width={BGM_VOCAL_EQ_Q:.2f}:"
-                        f"g={BGM_VOCAL_EQ_GAIN_DB:.1f}:enable='between(t,{eq_start:.4f},{eq_end:.4f})'"
-                    )
 
         if use_sidechain:
+            music_pre_steps.append("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo")
             filter_parts.append(f"{stitched_lbl}{','.join(music_pre_steps)}[music_pre]")
             # Emit independent narrator mix & sidechain key chains before sidechaincompress consumes [narr_sc]
             filter_parts.extend(narr_chains)
@@ -3517,6 +4165,26 @@ def _build_broadcast_audio_filtergraph(
     if real_sfx_labels:
         _fold_audio_bus(real_sfx_labels, "real_sfx_bus", "rsfx", filter_parts)
         stage2_inputs.append("[real_sfx_bus]")
+    if atmo_amb_labels:
+        _fold_audio_bus(atmo_amb_labels, "atmo_amb_raw", "atmoa", filter_parts)
+        atmo_post_steps = [
+            f"apad=whole_dur={safe_total_sec:.4f}",
+            f"atrim=0:{safe_total_sec:.4f}",
+            "asetpts=PTS-STARTPTS",
+        ]
+        # Subtle vocal clarity notch under speech & natural +2.0 dB breathing swell during chapter pauses
+        if eff_pause_windows:
+            atmo_breath_expr = build_chapter_swell_volume_expr(
+                chapter_swell_times=[],
+                chapter_pause_windows=eff_pause_windows,
+                pause_swell_db=AMBIENCE_PAUSE_BREATH_DB,
+            )
+            if atmo_breath_expr:
+                atmo_post_steps.append(f"volume='{atmo_breath_expr}':eval=frame")
+        if audio_path is not None:
+            atmo_post_steps.append("equalizer=f=1800:width_type=q:width=1.0:g=-2.5")
+        filter_parts.append(f"[atmo_amb_raw]{','.join(atmo_post_steps)}[atmo_ambience_bus]")
+        stage2_inputs.append("[atmo_ambience_bus]")
     if has_music_bus:
         stage2_inputs.append("[music_bus]")
 
@@ -3544,6 +4212,8 @@ def _build_broadcast_audio_filtergraph(
         "use_sidechain": use_sidechain,
         "has_music_bus": has_music_bus,
         "total_sec": safe_total_sec,
+        "chapter_pause_windows": eff_pause_windows,
+        "voice_split_count": len(internal_splits),
     }
     return input_args, filter_parts, meta
 
@@ -3574,6 +4244,9 @@ def build_broadcast_audio_mix_command(
     intro_placement: str = "start",
     hook_end_sec: float = 0.0,
     intro_stinger_path: Path | None = None,
+    timeline_mapper: TimelineOffsetMapper | None = None,
+    chapter_pause_windows: list[tuple[float, float]] | None = None,
+    ambience_blocks: list[dict] | None = None,
 ) -> tuple[list[str], dict]:
     """
     Builds an audio-only FFmpeg command rendering the 4-stage broadcast mix into a
@@ -3607,6 +4280,9 @@ def build_broadcast_audio_mix_command(
         intro_placement=intro_placement,
         hook_end_sec=hook_end_sec,
         intro_stinger_path=intro_stinger_path,
+        timeline_mapper=timeline_mapper,
+        chapter_pause_windows=chapter_pause_windows,
+        ambience_blocks=ambience_blocks,
     )
 
     cmd: list[str] = [
@@ -3839,13 +4515,16 @@ def run_broadcast_audio_pipeline(
     intro_placement: str = "start",
     hook_end_sec: float = 0.0,
     intro_stinger_path: Path | None = None,
+    timeline_mapper: TimelineOffsetMapper | None = None,
+    chapter_pause_windows: list[tuple[float, float]] | None = None,
+    ambience_blocks: list[dict] | None = None,
 ) -> dict:
     """
-    Executes the full v3.9-B + v4.0-A 4-stage broadcast audio mastering pipeline:
+    Executes the full v3.9-B + v4.0-A + v4.2-C 4-stage broadcast audio mastering pipeline:
       1) Source narration LUFS measurement + proactive health check (`[AUDIO-WARN]`)
-      2) Multi-bus broadcast mix (Voice -15.5 LUFS + Auto-Norm BGM -15.5 LUFS +
-         -16.0 dB breathing floor + +4.5 dB Chapter Music Swell + Vocal EQ 1800Hz/-4dB +
-         Breathing Sidechain + SFX/Bridges) -> `mixed_audio.wav`
+      2) Multi-bus broadcast mix (Voice -15.5 LUFS + sample-exact 48kHz splits + Auto-Norm BGM
+         -15.5 LUFS + -16.0 dB breathing floor + +5.0 dB Chapter Pause Swell + Vocal EQ 1800Hz/-4dB
+         + Breathing Sidechain + SFX/Bridges) -> `mixed_audio.wav`
       3) True 2-pass linear YouTube Broadcast Master (-14.0 LUFS / TP=-2.0 + -1.8dB safety alimiter
          for guaranteed post-AAC True Peak <= -1.0 dBTP) -> `mastered_audio.wav`
       4) Returns mastered path, loudness stats, warnings, and `[AUDIO-MASTER]` summary line.
@@ -3862,13 +4541,33 @@ def run_broadcast_audio_pipeline(
         else []
     )
 
+    # Pre-decode compressed narration once to 48kHz PCM WAV when multi-split reads it multiple times
+    mix_audio_path = audio_path
+    if audio_path is not None and timeline_mapper is not None:
+        _, split_list = timeline_mapper.voice_split_insertions()
+        if len(split_list) >= 2 and audio_path.suffix.lower() != ".wav":
+            pcm_voice_wav = tmp_dir / "voice_48k_src.wav"
+            decode_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-i", str(audio_path),
+                "-c:a", "pcm_f32le",
+                "-ar", "48000",
+                "-ac", "2",
+                str(pcm_voice_wav),
+            ]
+            run_cmd(decode_cmd, "Anlatici sesi 48kHz PCM on-cozumleme")
+            mix_audio_path = pcm_voice_wav
+
     mixed_wav = tmp_dir / "mixed_audio.wav"
     mastered_wav = tmp_dir / "mastered_audio.wav"
     filter_script_path = tmp_dir / "broadcast_audio_filtergraph.txt"
 
     mix_cmd, mix_meta = build_broadcast_audio_mix_command(
         ffmpeg_bin=ffmpeg_bin,
-        audio_path=audio_path,
+        audio_path=mix_audio_path,
         sfx_events=sfx_events,
         total_video_sec=total_video_sec,
         out_wav_path=mixed_wav,
@@ -3891,6 +4590,9 @@ def run_broadcast_audio_pipeline(
         intro_placement=intro_placement,
         hook_end_sec=hook_end_sec,
         intro_stinger_path=intro_stinger_path,
+        timeline_mapper=timeline_mapper,
+        chapter_pause_windows=chapter_pause_windows,
+        ambience_blocks=ambience_blocks,
     )
     run_cmd(mix_cmd, "Broadcast 4-asamali ses miksaji")
 
@@ -4272,6 +4974,42 @@ def main() -> None:
         default="",
         help="Marka intro yerlesimi: after_hook (kanca sonrasi, varsayilan) veya start (00:00).",
     )
+    parser.add_argument(
+        "--chapter-pause-sec",
+        type=float,
+        default=None,
+        help="Bolum basliklari oncesi nefes duraklamasi (saniye, 0=kapali, aralik 0..6, varsayilan 0).",
+    )
+    parser.add_argument(
+        "--atmosphere-fx",
+        type=str,
+        choices=["off", "subtle", "vivid"],
+        default=None,
+        help="Akilli sade atmosfer gorsel katmanlari: off (CLI varsayilan), subtle, vivid.",
+    )
+    parser.add_argument(
+        "--ambience-audio",
+        type=str,
+        choices=["on", "off"],
+        default=None,
+        help="Dinamik lokal ortam sesleri (sfx-library/ambience/): on (varsayilan) veya off.",
+    )
+    parser.add_argument(
+        "--ambience-sfx",
+        action="store_true",
+        help="Dinamik lokal ortam seslerini etkinlestir (--ambience-audio on esdegeri).",
+    )
+    parser.add_argument(
+        "--no-ambience-sfx",
+        action="store_true",
+        help="Dinamik lokal ortam seslerini devre disi birak (--ambience-audio off esdegeri).",
+    )
+    parser.add_argument(
+        "--fx-cache-dir",
+        type=str,
+        default="",
+        help="Atmosfer FX onbellek klasoru (varsayilan: brand-assets/fx-cache).",
+    )
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
@@ -4514,6 +5252,23 @@ def main() -> None:
     else:
         requested_intro_placement = "after_hook"
 
+    raw_chapter_pause: float = 0.0
+    if args.chapter_pause_sec is not None:
+        raw_chapter_pause = float(args.chapter_pause_sec)
+    elif brand_cfg.get("chapterPauseSec") is not None:
+        try:
+            raw_chapter_pause = float(brand_cfg.get("chapterPauseSec"))
+        except (TypeError, ValueError):
+            raw_chapter_pause = 0.0
+    elif data.get("chapterPauseSec") is not None:
+        try:
+            raw_chapter_pause = float(data.get("chapterPauseSec"))
+        except (TypeError, ValueError):
+            raw_chapter_pause = 0.0
+    if not math.isfinite(raw_chapter_pause):
+        raw_chapter_pause = 0.0
+    requested_chapter_pause_sec = max(0.0, min(CHAPTER_PAUSE_MAX_SEC, raw_chapter_pause))
+
     intro_stinger_path: Path | None = None
     if intro_video_path is not None and intro_frames > 0:
         if probe_has_audio_stream(ffprobe_bin, intro_video_path):
@@ -4666,7 +5421,7 @@ def main() -> None:
     total_dur = float(data.get("totalAudioDuration", sum(float(s["durationSec"]) for s in scenes)))
     eta_interval_min = max(0.0, float(args.eta_interval))
 
-    # v3.8-B + v4.2-A: Compute zero-drift smart transition plan (supporting start & after_hook intro placement)
+    # v3.8-B + v4.2-A + v4.2-C: Compute zero-drift smart transition plan (start/after_hook intro + chapter breathing pauses)
     raw_chapter_titles = data.get("chapterTitles") if isinstance(data.get("chapterTitles"), list) else None
     transition_plan = compute_zero_drift_transition_plan(
         scenes=scenes,
@@ -4676,20 +5431,28 @@ def main() -> None:
         outro_frames=outro_frames if outro_video_path is not None else 0,
         brand_transition_sec=BRAND_TRANSITION_SEC,
         intro_placement=requested_intro_placement,
+        chapter_pause_sec=requested_chapter_pause_sec,
     )
     effective_intro_placement: str = transition_plan["intro_placement"]
     hook_scene_index: int = int(transition_plan["hook_scene_index"])
     hook_end_frame: int = int(transition_plan["hook_end_frame"])
     hook_end_sec: float = float(transition_plan["hook_end_sec"])
+    hook_end_orig_sec: float = float(transition_plan["hook_end_orig_sec"])
     intro_in_xf_frames: int = int(transition_plan["intro_in_xf_frames"])
     intro_out_xf_frames: int = int(transition_plan["intro_out_xf_frames"])
+    timeline_mapper: TimelineOffsetMapper = transition_plan["timeline_mapper"]
+    chapter_pause_events: list[dict] = transition_plan["chapter_pause_events"]
+    chapter_pause_windows: list[tuple[float, float]] = timeline_mapper.chapter_pause_windows()
+    actual_chapter_pause_sec: float = float(transition_plan["chapter_pause_sec"])
+    chapter_pause_count: int = int(transition_plan["chapter_pause_count"])
+    chapter_pause_total_sec: float = float(transition_plan["chapter_pause_total_sec"])
     is_after_hook_intro = bool(
         intro_video_path is not None
         and intro_frames > 0
         and effective_intro_placement == "after_hook"
         and hook_scene_index >= 0
     )
-    shift_threshold_sec: float | None = hook_end_sec if is_after_hook_intro else None
+    shift_threshold_sec: float | None = hook_end_orig_sec if is_after_hook_intro else None
     trans_counts = transition_plan["counts"]
     # v4.1-B: Deterministic 2-phase camera choreography across photo scenes (no consecutive repeats, ~50% compound on >=7s photos)
     camera_choreo_stats = assign_photo_camera_motions(
@@ -4702,20 +5465,121 @@ def main() -> None:
         if raw_sfx_lib_override
         else repo_sfx_library_dir
     )
+
+    # v4.2-E: Smart Subtle Atmosphere Visual FX & Dynamic Local Ambience Audio
+    raw_atmo_fx_mode = (
+        args.atmosphere_fx
+        or data.get("atmosphereFxMode")
+        or studio_flow.get("atmosphereFxMode")
+        or "off"
+    )
+    atmosphere_fx_mode = atmosphere_fx.normalize_fx_intensity(str(raw_atmo_fx_mode))
+
+    if args.no_ambience_sfx:
+        ambience_audio_enabled = False
+    elif args.ambience_sfx:
+        ambience_audio_enabled = True
+    elif args.ambience_audio in ("on", "off"):
+        ambience_audio_enabled = args.ambience_audio == "on"
+    elif isinstance(data.get("ambienceAudioEnabled"), bool):
+        ambience_audio_enabled = bool(data.get("ambienceAudioEnabled"))
+    elif isinstance(studio_flow.get("ambienceAudioEnabled"), bool):
+        ambience_audio_enabled = bool(studio_flow.get("ambienceAudioEnabled"))
+    else:
+        ambience_audio_enabled = True
+
+    raw_fx_cache_override = str(args.fx_cache_dir or data.get("fxCacheDir") or "").strip()
+    effective_fx_cache_dir = (
+        resolve_asset_path(raw_fx_cache_override, base_dir)
+        if raw_fx_cache_override
+        else (repo_brand_dir / "fx-cache")
+    )
+
+    # Classify every scene once (0 LLM, 100% deterministic; infographics/custom_html always -> 'none')
+    scene_atmosphere_profiles: list[str] = []
+    atmo_fx_clip_cache: dict[str, Path] = {}
+    atmo_fx_applied_scenes = 0
+    for ps in parsed_scenes:
+        prof = atmosphere_fx.classify_scene_atmosphere(ps)
+        ps["atmosphere_profile"] = prof
+        scene_atmosphere_profiles.append(prof)
+        if atmosphere_fx_mode != "off" and prof in atmosphere_fx.VISUAL_FX_PROFILES:
+            if prof not in atmo_fx_clip_cache:
+                fx_p = atmosphere_fx.ensure_atmosphere_fx_clip(
+                    profile=prof,
+                    intensity=atmosphere_fx_mode,
+                    cache_dir=effective_fx_cache_dir,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                if fx_p is not None:
+                    atmo_fx_clip_cache[prof] = fx_p
+            if prof in atmo_fx_clip_cache:
+                ps["atmosphere_fx_path"] = atmo_fx_clip_cache[prof]
+                ps["atmosphere_fx_opacity"] = atmosphere_fx.get_profile_opacity(prof, atmosphere_fx_mode)
+                atmo_fx_applied_scenes += 1
+            else:
+                ps["atmosphere_fx_path"] = None
+                ps["atmosphere_fx_opacity"] = 0.0
+        else:
+            ps["atmosphere_fx_path"] = None
+            ps["atmosphere_fx_opacity"] = 0.0
+
+    # Discover ONLY real local ambience files (0 synthesis) and validate audio streams
+    raw_ambience_lib = atmosphere_fx.discover_ambience_library(effective_sfx_library_dir)
+    ambience_library: dict[str, Path] = {
+        prof: fpath
+        for prof, fpath in raw_ambience_lib.items()
+        if probe_has_audio_stream(ffprobe_bin, fpath)
+    }
+
+    ambience_audio_blocks: list[dict] = []
+    if ambience_audio_enabled and not args.no_audio and ambience_library:
+        scene_global_profiles: list[dict] = []
+        plan_bframes: list[int] = transition_plan["boundary_frames"]
+        for i_sc, prof in enumerate(scene_atmosphere_profiles):
+            if prof == "none":
+                continue
+            is_pre_hook_sc = is_after_hook_intro and (i_sc <= hook_scene_index)
+            sc_intro_off = 0.0 if is_pre_hook_sc else actual_intro_sec
+            g_start = sc_intro_off + (plan_bframes[i_sc] / float(fps))
+            g_end = sc_intro_off + (plan_bframes[i_sc + 1] / float(fps))
+            scene_global_profiles.append({
+                "scene_num": i_sc + 1,
+                "profile": prof,
+                "global_start_sec": g_start,
+                "global_end_sec": g_end,
+            })
+        ambience_audio_blocks = atmosphere_fx.plan_merged_ambience_blocks(
+            scene_profiles=scene_global_profiles,
+            ambience_library=ambience_library,
+        )
+
     enable_transition_sfx = (not args.no_sfx) and bool(studio_flow.get("enableTransitionSfx", True))
     existing_sfx_times = [float(ev["atSec"]) for ev in valid_sfx_events] + [
         float(ev["startSec"]) for ev in valid_real_sfx_events
+    ]
+    existing_sfx_times_for_bridges = [
+        max(
+            0.0,
+            timeline_mapper.map_narration(t_orig)
+            - (0.0 if (is_after_hook_intro and t_orig < hook_end_orig_sec - 1e-4) else actual_intro_sec),
+        )
+        for t_orig in existing_sfx_times
     ]
     transition_audio_bridges: list[dict] = (
         plan_transition_audio_bridges(
             transitions=transition_plan["transitions"],
             sfx_library_dir=effective_sfx_library_dir,
-            existing_sfx_times=existing_sfx_times,
+            existing_sfx_times=existing_sfx_times_for_bridges,
             ffprobe_bin=ffprobe_bin,
         )
         if enable_transition_sfx
         else []
     )
+    for br in transition_audio_bridges:
+        br_idx = int(br.get("sceneIndex", 0))
+        br_intro_off = 0.0 if (is_after_hook_intro and br_idx <= hook_scene_index) else actual_intro_sec
+        br["globalStartSec"] = round(max(0.0, float(br.get("startSec", 0.0)) + br_intro_off), 4)
     all_real_sfx_events = [*valid_real_sfx_events, *transition_audio_bridges]
 
     # v4.0-B: Universal Prestige YouTube RGBA Engagement Overlays & Local SFX Sync
@@ -4729,18 +5593,19 @@ def main() -> None:
     cta_chapter_times: list[float] = _normalize_chapter_times(raw_chapter_titles)
     for tr in transition_plan["transitions"]:
         if tr.get("reason") == "chapter_start":
-            ch_t = float(tr.get("start_sec", 0.0))
+            ch_t = float(tr.get("orig_start_sec", tr.get("start_sec", 0.0)))
             if all(abs(ch_t - existing) > 0.5 for existing in cta_chapter_times):
                 cta_chapter_times.append(ch_t)
     cta_chapter_times.sort()
 
     planned_cta_overlays = plan_youtube_cta_overlays(
-        narration_dur_sec=float(transition_plan["expected_doc_sec"]),
+        narration_dur_sec=float(transition_plan["orig_doc_sec"]),
         intro_sec=actual_intro_sec,
         chapter_times_sec=cta_chapter_times,
         enabled=youtube_cta_enabled,
         intro_placement=effective_intro_placement,
-        hook_end_sec=hook_end_sec,
+        hook_end_sec=hook_end_orig_sec,
+        timeline_mapper=timeline_mapper,
     )
     resolved_cta_overlays: list[dict] = []
     cta_sfx_events: list[dict] = []
@@ -4785,7 +5650,7 @@ def main() -> None:
         )
     if audio_name:
         total_sfx_display = len(valid_sfx_events) + len(all_real_sfx_events)
-        if args.raw_audio_copy and total_sfx_display == 0 and not valid_music_tracks and actual_intro_sec <= 0.0 and actual_outro_sec <= 0.0:
+        if args.raw_audio_copy and total_sfx_display == 0 and not valid_music_tracks and actual_intro_sec <= 0.0 and actual_outro_sec <= 0.0 and chapter_pause_total_sec <= 0.0:
             audio_mode = "Dokunulmadan -c:a copy (--raw-audio-copy)"
         else:
             sfx_note = f"{total_sfx_display} efekt + " if total_sfx_display > 0 else ""
@@ -4842,12 +5707,27 @@ def main() -> None:
                 f"drift={transition_plan['drift_sec']:.4f}s",
                 flush=True,
             )
+    print(
+        f"[CHAPTER_PAUSE] sec={actual_chapter_pause_sec:.2f} count={chapter_pause_count} "
+        f"total_added={chapter_pause_total_sec:.2f}s drift={transition_plan['drift_sec']:.4f}s",
+        flush=True,
+    )
+    print(
+        f"[ATMOSPHERE] fx={atmosphere_fx_mode} applied_scenes={atmo_fx_applied_scenes} "
+        f"ambience_blocks={len(ambience_audio_blocks)} library_ready={len(ambience_library)}/7",
+        flush=True,
+    )
     if valid_music_tracks:
         eff_breathing_floor = compute_bgm_breathing_floor_db(music_duck_db, music_volume_offset_db)
+        swell_lbl = (
+            f"Chapter Pause Swell +{BGM_CHAPTER_PAUSE_SWELL_DB:.1f} dB"
+            if chapter_pause_windows
+            else f"Chapter Swell +{BGM_CHAPTER_SWELL_DB:.1f} dB"
+        )
         print(
             f"Fon Muzigi   : {len(valid_music_tracks)} parca (Oto -15.5 LUFS) | "
             f"Intro/Outro {music_intro_full_db:.1f} dB -> Nefes {eff_breathing_floor:.1f} dB / "
-            f"Sidechain -25..-26 dB (Vocal EQ 1.8kHz -4dB + Chapter Swell +{BGM_CHAPTER_SWELL_DB:.1f} dB) -> Fade-Out {music_outro_fade_out_sec:.1f}s",
+            f"Sidechain -25..-26 dB (Vocal EQ 1.8kHz -4dB + {swell_lbl}) -> Fade-Out {music_outro_fade_out_sec:.1f}s",
             flush=True,
         )
     if valid_real_sfx_events:
@@ -4883,7 +5763,7 @@ def main() -> None:
 
     try:
         # 1) Altyazi ve bolum basliklarini 1080p ASS olarak bir kez hazirla
-        #    (`start` -> tum zamanlar +actual_intro_sec; `after_hook` -> <hook_end_sec +0.0s, >=hook_end_sec +actual_intro_sec)
+        #    (Birlesik TimelineOffsetMapper: intro placement + tum bolum nefes duraklamalari)
         sub_intervals: list[tuple[float, float]] = []
         rel_sub_ass: str | None = None
         if burn_subtitles:
@@ -4894,6 +5774,7 @@ def main() -> None:
                 data.get("subtitleStyle"),
                 offset_sec=actual_intro_sec,
                 shift_after_sec=shift_threshold_sec,
+                timeline_mapper=timeline_mapper,
             )
             if sub_intervals:
                 rel_sub_ass = sub_ass_path.relative_to(base_dir).as_posix()
@@ -4907,6 +5788,8 @@ def main() -> None:
                 chap_copy_path,
                 actual_intro_sec,
                 shift_after_sec=shift_threshold_sec,
+                timeline_mapper=timeline_mapper,
+                mode="chapter_card",
             )
             chap_intervals = extract_ass_intervals(chap_copy_path)
             if chap_intervals:
@@ -4921,6 +5804,8 @@ def main() -> None:
                 kinetic_copy_path,
                 actual_intro_sec,
                 shift_after_sec=shift_threshold_sec,
+                timeline_mapper=timeline_mapper,
+                mode="narration",
             )
             kinetic_intervals = extract_ass_intervals(kinetic_copy_path)
             if kinetic_intervals:
@@ -4961,10 +5846,17 @@ def main() -> None:
                 "head_f": head_f,
                 "tail_f": tail_f,
                 "start_sec": sp["start_sec"],
+                "orig_start_sec": sp["orig_start_sec"],
                 "timeline_f": sp["timeline_f"],
+                "orig_timeline_f": sp["orig_timeline_f"],
+                "chapter_pause_frames": sp["chapter_pause_frames"],
+                "chapter_pause_sec": sp["chapter_pause_sec"],
                 "l_frames": l_frames,
                 "pose_start": pose_start,
                 "pose_end": pose_end,
+                "atmosphere_profile": ps.get("atmosphere_profile", "none"),
+                "atmosphere_fx_path": ps.get("atmosphere_fx_path"),
+                "atmosphere_fx_opacity": float(ps.get("atmosphere_fx_opacity") or 0.0),
             }
             scene_meta.append(meta)
             if ps["is_video"]:
@@ -5055,8 +5947,8 @@ def main() -> None:
                 if active_dur_remaining < 0.25:
                     continue
                 global_speed = float(sm.get("effective_video_speed") or 1.0)
-                cursor_sec = float(sm.get("start_sec") or 0.0)
-                scene_slot_dur = float(sm.get("timeline_f") or 0) / float(fps)
+                cursor_sec = float(sm.get("orig_start_sec", sm.get("start_sec") or 0.0))
+                scene_slot_dur = float(sm.get("orig_timeline_f", sm.get("timeline_f") or 0)) / float(fps)
                 scene_events_start_idx = len(valid_ai_audio_events)
                 total_played_in_scene = 0.0
                 for ci in clip_infos:
@@ -5146,6 +6038,8 @@ def main() -> None:
                 "b_camera_motion": sm0["camera_motion"],
                 "b_pose0": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], 0),
                 "b_pose1": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], intro_xf_frames - 1),
+                "b_atmo_fx_path": sm0.get("atmosphere_fx_path"),
+                "b_atmo_fx_opacity": sm0.get("atmosphere_fx_opacity", 0.0),
                 "frames": intro_xf_frames,
                 "work_weight": float(intro_xf_frames) * 1.85,
                 "t0_sec": xf0_t0,
@@ -5184,6 +6078,8 @@ def main() -> None:
                     "a_camera_motion": sm["camera_motion"],
                     "a_pose0": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["head_f"]),
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"] - 1),
+                    "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
+                    "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
                     "frames": body_f,
                     "work_weight": float(body_f),
                     "t0_sec": t0_sec,
@@ -5213,6 +6109,8 @@ def main() -> None:
                             "a_camera_motion": sm["camera_motion"],
                             "a_pose0": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"]),
                             "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
+                            "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
+                            "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
                             "b_is_video": True,
                             "b_img_path": None,
                             "b_video_path": prep_intro_path,
@@ -5275,6 +6173,8 @@ def main() -> None:
                             "b_camera_motion": sm_post["camera_motion"],
                             "b_pose0": lerp_camera_pose(sm_post["pose_start"], sm_post["pose_end"], sm_post["l_frames"], 0),
                             "b_pose1": lerp_camera_pose(sm_post["pose_start"], sm_post["pose_end"], sm_post["l_frames"], intro_out_xf_frames - 1),
+                            "b_atmo_fx_path": sm_post.get("atmosphere_fx_path"),
+                            "b_atmo_fx_opacity": sm_post.get("atmosphere_fx_opacity", 0.0),
                             "frames": intro_out_xf_frames,
                             "work_weight": float(intro_out_xf_frames) * 1.85,
                             "t0_sec": xf_post_t0,
@@ -5309,6 +6209,8 @@ def main() -> None:
                     "a_camera_motion": sm["camera_motion"],
                     "a_pose0": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"]),
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
+                    "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
+                    "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
                     "b_is_video": sm_next["is_video"],
                     "b_img_path": sm_next["img_path"],
                     "b_video_path": sm_next["prepared_video_path"],
@@ -5317,6 +6219,8 @@ def main() -> None:
                     "b_camera_motion": sm_next["camera_motion"],
                     "b_pose0": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], 0),
                     "b_pose1": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], tf - 1),
+                    "b_atmo_fx_path": sm_next.get("atmosphere_fx_path"),
+                    "b_atmo_fx_opacity": sm_next.get("atmosphere_fx_opacity", 0.0),
                     "frames": tf,
                     "work_weight": float(tf) * 1.85,
                     "t0_sec": t0_sec,
@@ -5350,6 +6254,8 @@ def main() -> None:
                 "a_camera_motion": last_sm["camera_motion"],
                 "a_pose0": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["timeline_f"]),
                 "a_pose1": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["l_frames"] - 1),
+                "a_atmo_fx_path": last_sm.get("atmosphere_fx_path"),
+                "a_atmo_fx_opacity": last_sm.get("atmosphere_fx_opacity", 0.0),
                 "b_is_video": True,
                 "b_img_path": None,
                 "b_video_path": prep_outro_path,
@@ -5563,10 +6469,12 @@ def main() -> None:
         needs_audio_mix = bool(
             valid_sfx_events
             or all_real_sfx_events
+            or ambience_audio_blocks
             or valid_ai_audio_events
             or valid_music_tracks
             or actual_intro_sec > 0.0
             or actual_outro_sec > 0.0
+            or chapter_pause_total_sec > 0.0
         )
         use_broadcast_master = bool(
             (audio_path is not None or needs_audio_mix)
@@ -5588,6 +6496,10 @@ def main() -> None:
             mix_desc_parts = ["2-pass -14.0 LUFS Broadcast Master"]
             if actual_intro_sec > 0.0:
                 mix_desc_parts.append(f"+{actual_intro_sec:.1f}s Intro gecikmesi")
+            if chapter_pause_total_sec > 0.0:
+                mix_desc_parts.append(
+                    f"+{chapter_pause_total_sec:.1f}s Bolum Nefesi ({chapter_pause_count}x{actual_chapter_pause_sec:.1f}s)"
+                )
             if actual_outro_sec > 0.0:
                 mix_desc_parts.append(f"+{actual_outro_sec:.1f}s Outro")
             if valid_music_tracks:
@@ -5602,22 +6514,25 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(transition_audio_bridges)} gecis ses koprusu")
             if cta_sfx_events:
                 mix_desc_parts.append(f"{len(cta_sfx_events)} CTA lokal SFX")
+            if ambience_audio_blocks:
+                mix_desc_parts.append(f"{len(ambience_audio_blocks)} lokal ortam sesi blogu")
             if valid_sfx_events:
                 mix_desc_parts.append(f"{len(valid_sfx_events)} sentetik SFX")
             chapter_swell_times = [
                 round(
-                    map_narration_time_to_global(
-                        float(tr["start_sec"]),
-                        actual_intro_sec,
-                        effective_intro_placement,
-                        hook_end_sec,
-                    ),
+                    timeline_mapper.map_chapter_card(
+                        float(tr.get("orig_start_sec", tr["start_sec"]))
+                    )[0],
                     4,
                 )
                 for tr in planned_transitions
                 if tr.get("reason") == "chapter_start"
             ]
-            if chapter_swell_times and valid_music_tracks:
+            if chapter_pause_windows and valid_music_tracks:
+                mix_desc_parts.append(
+                    f"{len(chapter_pause_windows)} bolum nefes muzik yukselisi (+{BGM_CHAPTER_PAUSE_SWELL_DB:.1f} dB)"
+                )
+            elif chapter_swell_times and valid_music_tracks:
                 mix_desc_parts.append(f"{len(chapter_swell_times)} bolum basi muzik dalgasi (+{BGM_CHAPTER_SWELL_DB:.1f} dB)")
             video_mode_label = (
                 f"{len(resolved_cta_overlays)} YouTube RGBA CTA katmani ile 0.000s senkron kompozitleniyor"
@@ -5652,6 +6567,9 @@ def main() -> None:
                 intro_placement=effective_intro_placement,
                 hook_end_sec=hook_end_sec,
                 intro_stinger_path=intro_stinger_path,
+                timeline_mapper=timeline_mapper,
+                chapter_pause_windows=chapter_pause_windows,
+                ambience_blocks=ambience_audio_blocks,
             )
             if resolved_cta_overlays:
                 mux_cmd = build_cta_overlay_composite_command(
@@ -5849,13 +6767,14 @@ def main() -> None:
                 )
                 print(final_report_line, flush=True)
 
-        # v4.2-A: Export YouTube-ready chapters.txt synced with intro placement (+0.0s before hook, +D after hook)
+        # v4.2-A + v4.2-C: Export YouTube-ready chapters.txt synced with intro placement & chapter pause starts
         if raw_chapter_titles:
             yt_chapters_txt = format_youtube_chapters_txt(
                 raw_chapter_titles,
                 intro_sec=actual_intro_sec,
                 intro_placement=effective_intro_placement,
-                hook_end_sec=hook_end_sec,
+                hook_end_sec=hook_end_orig_sec,
+                timeline_mapper=timeline_mapper,
             )
             if yt_chapters_txt.strip():
                 yt_chapters_out = final_output.parent / "chapters.txt"

@@ -1,0 +1,681 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  EditorSettings,
+  EraAnchorSheet,
+  QualityAuditCategory,
+  QualityAuditIssue,
+  QualityAuditProgress,
+  QualityAuditReport,
+  QualityAuditScope,
+  TimelineScene,
+} from '../types/editor';
+import {
+  cancelQualityAudit,
+  fetchQualityAuditState,
+  startQualityAudit,
+  toggleQualityAuditIssueDismissed,
+} from '../services/editorApi';
+
+interface QualityAuditModalProps {
+  open: boolean;
+  projectSlug: string;
+  scenes: TimelineScene[];
+  editorSettings: EditorSettings;
+  onClose: () => void;
+  onJumpToScene: (sceneIndex: number, orderNumber?: number) => void;
+  onReportChange?: (report: QualityAuditReport | null) => void;
+}
+
+const CATEGORY_META: Record<
+  QualityAuditCategory,
+  { label: string; badgeClass: string }
+> = {
+  anachronism: {
+    label: 'Anakronizm',
+    badgeClass: 'border-rose-400/40 bg-rose-500/15 text-rose-200',
+  },
+  iconography: {
+    label: 'İkonografi',
+    badgeClass: 'border-fuchsia-400/40 bg-fuchsia-500/15 text-fuchsia-200',
+  },
+  turkish_text: {
+    label: 'Türkçe/Metin',
+    badgeClass: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
+  },
+  visual_defect: {
+    label: 'Görsel Kusur',
+    badgeClass: 'border-orange-400/40 bg-orange-500/15 text-orange-200',
+  },
+  weak_match: {
+    label: 'Zayıf Eşleşme',
+    badgeClass: 'border-sky-400/40 bg-sky-500/15 text-sky-200',
+  },
+  missing_media: {
+    label: 'Eksik Medya',
+    badgeClass: 'border-red-500/45 bg-red-500/20 text-red-200',
+  },
+};
+
+function formatEtaLabel(etaSec: number | null | undefined): string {
+  if (typeof etaSec !== 'number' || !Number.isFinite(etaSec) || etaSec <= 0) return '';
+  if (etaSec < 60) return `~${Math.round(etaSec)} sn`;
+  const mins = Math.floor(etaSec / 60);
+  const secs = Math.round(etaSec % 60);
+  return secs > 0 ? `~${mins} dk ${secs} sn` : `~${mins} dk`;
+}
+
+export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
+  open,
+  projectSlug,
+  scenes,
+  editorSettings,
+  onClose,
+  onJumpToScene,
+  onReportChange,
+}) => {
+  const [report, setReport] = useState<QualityAuditReport | null>(null);
+  const [eraAnchor, setEraAnchor] = useState<EraAnchorSheet | null>(null);
+  const [progress, setProgress] = useState<QualityAuditProgress | null>(null);
+  const [isLoadingState, setIsLoadingState] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [scope, setScope] = useState<QualityAuditScope>('all');
+  const [forceRefreshAnchor, setForceRefreshAnchor] = useState(false);
+  const [anchorExpanded, setAnchorExpanded] = useState(false);
+  const [showDismissed, setShowDismissed] = useState(false);
+  const [togglingIssueIds, setTogglingIssueIds] = useState<Record<string, boolean>>({});
+
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    const slug = projectSlug.trim();
+    if (!slug) return;
+    try {
+      const state = await fetchQualityAuditState(slug);
+      setReport(state.report);
+      setEraAnchor(state.eraAnchor || state.report?.eraAnchor || null);
+      setProgress(state.progress);
+      onReportChange?.(state.report);
+      if (!state.progress.running) {
+        stopPolling();
+        setIsCancelling(false);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Denetim durumu okunamadı.');
+    }
+  }, [projectSlug, onReportChange, stopPolling]);
+
+  const startPolling = useCallback(() => {
+    stopPolling();
+    pollTimerRef.current = window.setInterval(() => {
+      void refreshState();
+    }, 1500);
+  }, [refreshState, stopPolling]);
+
+  useEffect(() => {
+    if (!open) {
+      stopPolling();
+      return;
+    }
+    setActionError(null);
+    if (!projectSlug.trim()) return;
+
+    let active = true;
+    setIsLoadingState(true);
+    void fetchQualityAuditState(projectSlug.trim())
+      .then((state) => {
+        if (!active) return;
+        setReport(state.report);
+        setEraAnchor(state.eraAnchor || state.report?.eraAnchor || null);
+        setProgress(state.progress);
+        onReportChange?.(state.report);
+        if (state.progress.running) {
+          startPolling();
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setActionError(err instanceof Error ? err.message : 'QA durumu alınamadı.');
+      })
+      .finally(() => {
+        if (active) setIsLoadingState(false);
+      });
+
+    return () => {
+      active = false;
+      stopPolling();
+    };
+  }, [open, projectSlug, onReportChange, startPolling, stopPolling]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const isRunning = Boolean(progress?.running);
+
+  const handleStart = async (localOnly: boolean) => {
+    const slug = projectSlug.trim();
+    if (!slug) {
+      setActionError('Önce projeyi kaydedin (proje klasörü gerekli).');
+      return;
+    }
+    setActionError(null);
+    setIsStarting(true);
+    try {
+      const res = await startQualityAudit(slug, editorSettings, {
+        scope,
+        forceRefreshAnchor: localOnly ? false : forceRefreshAnchor,
+        localOnly,
+      });
+      setProgress(res.progress);
+      if (res.report !== undefined) {
+        setReport(res.report);
+        onReportChange?.(res.report);
+      }
+      if (res.eraAnchor) {
+        setEraAnchor(res.eraAnchor);
+      }
+      if (res.progress?.running) {
+        startPolling();
+      } else {
+        await refreshState();
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Denetim başlatılamadı.');
+    } finally {
+      setIsStarting(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    const slug = projectSlug.trim();
+    if (!slug) return;
+    setIsCancelling(true);
+    try {
+      const res = await cancelQualityAudit(slug);
+      setProgress(res.progress);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'İptal komutu gönderilemedi.');
+      setIsCancelling(false);
+    }
+  };
+
+  const handleToggleDismissed = async (issue: QualityAuditIssue) => {
+    const slug = projectSlug.trim();
+    if (!slug) return;
+    const nextDismissed = !issue.dismissed;
+    setTogglingIssueIds((prev) => ({ ...prev, [issue.id]: true }));
+    try {
+      const res = await toggleQualityAuditIssueDismissed(slug, issue.id, nextDismissed);
+      setReport(res.report);
+      onReportChange?.(res.report);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Bulgu durumu güncellenemedi.');
+    } finally {
+      setTogglingIssueIds((prev) => {
+        const copy = { ...prev };
+        delete copy[issue.id];
+        return copy;
+      });
+    }
+  };
+
+  const sortedIssues = useMemo(() => {
+    const all = report?.issues || [];
+    const filtered = showDismissed ? all : all.filter((item) => !item.dismissed);
+    return [...filtered].sort((a, b) => {
+      if (Boolean(a.dismissed) !== Boolean(b.dismissed)) {
+        return a.dismissed ? 1 : -1;
+      }
+      if (a.severity !== b.severity) {
+        return a.severity === 'critical' ? -1 : 1;
+      }
+      return a.sceneIndex - b.sceneIndex;
+    });
+  }, [report, showDismissed]);
+
+  const progressPct = useMemo(() => {
+    if (!progress || !progress.total) return 0;
+    return Math.min(100, Math.max(0, Math.round((progress.checked / progress.total) * 100)));
+  }, [progress]);
+
+  if (!open) return null;
+
+  const activeCritical = report?.stats?.criticalCount ?? 0;
+  const activeWarning = report?.stats?.warningCount ?? 0;
+  const dismissedCount = report?.stats?.dismissedCount ?? 0;
+  const skippedCount = report?.skippedScenes?.length ?? report?.stats?.skippedScenes ?? 0;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-5 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-label="YZ Adli Son Kontrol Denetimi"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-white/[0.1] bg-[#0F1520] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-[#131924] px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-400/35 bg-amber-500/12 text-amber-300">
+              <ShieldAlert className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="truncate font-display text-base font-semibold text-[#F1F5F9]">
+                🕵️ YZ Adli Son Kontrol Müfettişi
+              </h2>
+              <p className="truncate text-xs text-[#94A3B8]">
+                Dönem anakronizmi, ikonografi, İngilizce arşiv etiketi ve boş/bozuk kareleri final öncesi yakalar.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Pencereyi kapat"
+            className="shrink-0 rounded-lg border border-white/[0.08] p-1.5 text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Collapsible Era Anchor Sheet Summary */}
+        <div className="border-b border-white/[0.08] bg-[#0B0F17]/80 px-5 py-2.5">
+          <button
+            type="button"
+            onClick={() => setAnchorExpanded((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 text-left text-xs"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="font-semibold text-[#FDE68A]">🧭 Dönem &amp; Alan Çıpa Kartı:</span>
+              {eraAnchor ? (
+                <span className="truncate text-[#CBD5E1]">
+                  <strong className="text-white">{eraAnchor.genre}</strong>
+                  {' · '}
+                  {eraAnchor.era}
+                  {eraAnchor.region ? ` · ${eraAnchor.region}` : ''}
+                  {eraAnchor.forbiddenAnachronisms.length > 0 && (
+                    <span className="text-rose-300/90">
+                      {' · Yasaklı: '}
+                      {eraAnchor.forbiddenAnachronisms.slice(0, 3).join(', ')}
+                      {eraAnchor.forbiddenAnachronisms.length > 3 ? '…' : ''}
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span className="text-[#64748B]">
+                  Henüz oluşturulmadı — ilk Tam YZ Denetimi çalıştığında otomatik üretilip önbelleklenir.
+                </span>
+              )}
+            </div>
+            {anchorExpanded ? (
+              <ChevronUp className="h-4 w-4 shrink-0 text-[#94A3B8]" />
+            ) : (
+              <ChevronDown className="h-4 w-4 shrink-0 text-[#94A3B8]" />
+            )}
+          </button>
+
+          {anchorExpanded && eraAnchor && (
+            <div className="mt-2.5 grid grid-cols-1 gap-2 rounded-lg border border-white/[0.07] bg-[#131924] p-3 text-[11px] text-[#CBD5E1] sm:grid-cols-2">
+              <div>
+                <div className="font-semibold text-emerald-300">İzinli Kıyafet &amp; Yapı</div>
+                <p className="mt-0.5 text-[#94A3B8]">
+                  {[...eraAnchor.allowedGarments, ...eraAnchor.allowedArchitecture].join(', ') || '—'}
+                </p>
+              </div>
+              <div>
+                <div className="font-semibold text-rose-300">Yasaklı Anakronizmler</div>
+                <p className="mt-0.5 text-rose-200/85">
+                  {eraAnchor.forbiddenAnachronisms.join(', ') || '—'}
+                </p>
+              </div>
+              {eraAnchor.iconographyRules.length > 0 && (
+                <div className="sm:col-span-2">
+                  <div className="font-semibold text-fuchsia-300">İkonografi Kuralları</div>
+                  <p className="mt-0.5 text-[#94A3B8]">
+                    {eraAnchor.iconographyRules.join(' · ')}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Action Controls Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] bg-[#111722] px-5 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isRunning || isStarting || !projectSlug.trim() || scenes.length === 0}
+              onClick={() => void handleStart(false)}
+              className="flex items-center gap-1.5 rounded-lg bg-[#D99B26] px-3.5 py-2 text-xs font-bold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isRunning || isStarting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              <span>🕵️ Tam YZ + Lokal Denetim</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isRunning || isStarting || !projectSlug.trim() || scenes.length === 0}
+              onClick={() => void handleStart(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Zap className="h-3.5 w-3.5 text-emerald-300" />
+              <span>⚡ Hızlı Lokal Ön-Tarama (0 Kota)</span>
+            </button>
+
+            {isRunning && (
+              <button
+                type="button"
+                disabled={isCancelling}
+                onClick={() => void handleCancel()}
+                className="flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                <span>{isCancelling ? 'İptal Ediliyor...' : 'İptal'}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#94A3B8]">
+            <select
+              aria-label="Denetim kapsamı"
+              value={scope}
+              disabled={isRunning}
+              onChange={(e) => setScope(e.target.value as QualityAuditScope)}
+              className="rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 text-[11px] text-[#E2E8F0] focus:border-[#D99B26] focus:outline-none"
+            >
+              <option value="all">Tüm Sahneler ({scenes.length})</option>
+              <option value="custom_and_ai">Sadece YZ &amp; Animasyonlar</option>
+            </select>
+
+            {eraAnchor && (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2 py-1.5 text-[11px] text-[#CBD5E1]">
+                <input
+                  type="checkbox"
+                  checked={forceRefreshAnchor}
+                  disabled={isRunning}
+                  onChange={(e) => setForceRefreshAnchor(e.target.checked)}
+                  className="accent-[#D99B26]"
+                />
+                <RefreshCw className="h-3 w-3 text-[#94A3B8]" />
+                <span>Çıpayı yenile</span>
+              </label>
+            )}
+          </div>
+        </div>
+
+        {/* Live Progress Strip */}
+        {isRunning && progress && (
+          <div className="space-y-2 border-b border-amber-400/20 bg-amber-950/20 px-5 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex min-w-0 items-center gap-2 text-amber-100">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#D99B26]" />
+                <span className="truncate font-medium">
+                  {progress.stage || 'Adli denetim sürüyor...'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5 font-mono text-[11px] text-amber-200">
+                <span>
+                  {progress.checked}/{progress.total || scenes.length} sahne
+                </span>
+                <span>%{progressPct}</span>
+                {formatEtaLabel(progress.etaSec) && (
+                  <span className="text-amber-300/80">{formatEtaLabel(progress.etaSec)}</span>
+                )}
+              </div>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className="h-full rounded-full bg-[#D99B26] transition-all duration-300"
+                style={{ width: `${Math.max(4, progressPct)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Error / Partial / Flash Guard Banners */}
+        {(actionError || progress?.error || report?.stoppedReason) && (
+          <div className="border-b border-rose-500/25 bg-rose-950/25 px-5 py-2.5 text-xs text-rose-200">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <div className="min-w-0 space-y-0.5">
+                <div>{actionError || progress?.error || report?.stoppedReason}</div>
+                {report?.errorCode === 'FLASH_APPROVAL_REQUIRED' && (
+                  <div className="text-[11px] text-amber-200/90">
+                    Güvenlik kalkanı aktif: Kullanıcı onayı olmadan Flash modeline düşülmedi.
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Body: Report Stats & Issue Cards */}
+        <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {isLoadingState ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#94A3B8]">
+              <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
+              <span>Son kontrol raporu yükleniyor...</span>
+            </div>
+          ) : !report ? (
+            <div className="rounded-xl border border-white/[0.08] bg-[#131924] p-8 text-center">
+              <Eye className="mx-auto mb-3 h-7 w-7 text-[#D99B26]/80" />
+              <h3 className="text-sm font-semibold text-[#F1F5F9]">
+                Henüz Adli Son Kontrol Yapılmadı
+              </h3>
+              <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-[#94A3B8]">
+                Final render öncesinde 0 kotalı <strong>Hızlı Lokal Ön-Tarama</strong> ile eksik medya, İngilizce etiket ve boş kareleri anında bulabilir veya{' '}
+                <strong>Tam YZ + Lokal Denetim</strong> ile dönem anakronizmlerini kare kare tarayabilirsiniz.
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Stats Summary Row */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#131924] px-4 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {activeCritical > 0 ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-200">
+                      <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+                      {activeCritical} Kritik
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-200">
+                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                      0 Kritik
+                    </span>
+                  )}
+
+                  <span className="inline-flex items-center gap-1 rounded border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-amber-200">
+                    {activeWarning} Uyarı
+                  </span>
+
+                  {dismissedCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded border border-white/[0.1] bg-[#0B0F17] px-2 py-0.5 text-[#94A3B8]">
+                      <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                      {dismissedCount} Çözüldü
+                    </span>
+                  )}
+
+                  {skippedCount > 0 && (
+                    <span className="rounded border border-white/[0.08] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#94A3B8]">
+                      {skippedCount} atlandı
+                    </span>
+                  )}
+
+                  <span className="text-[11px] text-[#64748B]">
+                    {report.localOnly ? 'Lokal Ön-Tarama' : 'Tam YZ + Lokal'}
+                    {' · '}
+                    {new Date(report.auditedAt).toLocaleString('tr-TR')}
+                  </span>
+                </div>
+
+                {dismissedCount > 0 && (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#94A3B8]">
+                    <input
+                      type="checkbox"
+                      checked={showDismissed}
+                      onChange={(e) => setShowDismissed(e.target.checked)}
+                      className="accent-[#D99B26]"
+                    />
+                    <span>Çözülenleri göster ({dismissedCount})</span>
+                  </label>
+                )}
+              </div>
+
+              {/* Clean state */}
+              {sortedIssues.length === 0 ? (
+                <div className="flex flex-col items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-950/15 p-8 text-center">
+                  <CheckCircle2 className="mb-2.5 h-8 w-8 text-emerald-400" />
+                  <h3 className="text-sm font-semibold text-emerald-100">
+                    YZ Son Kontrol Temiz
+                  </h3>
+                  <p className="mt-1 text-xs text-emerald-200/75">
+                    {dismissedCount > 0
+                      ? 'Aktif açık uyarı bulunmuyor (tüm bulgular çözüldü olarak işaretlendi).'
+                      : 'Taranan sahnelerde anakronizm, ikonografi, metin veya kare kusuru tespit edilmedi.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {sortedIssues.map((issue) => {
+                    const cat = CATEGORY_META[issue.category] || CATEGORY_META.visual_defect;
+                    const scene = scenes[issue.sceneIndex];
+                    const orderNum = issue.orderNumber ?? scene?.orderNumber ?? issue.sceneIndex + 1;
+                    const sceneTitle =
+                      issue.sceneTitle || scene?.cleanTitle || `Sahne #${orderNum}`;
+                    const isCritical = issue.severity === 'critical';
+                    const isBusy = Boolean(togglingIssueIds[issue.id]);
+
+                    return (
+                      <article
+                        key={issue.id}
+                        className={`rounded-xl border p-4 transition-colors ${
+                          issue.dismissed
+                            ? 'border-white/[0.06] bg-[#0B0F17]/60 opacity-65'
+                            : isCritical
+                              ? 'border-rose-500/35 bg-[#16131C]'
+                              : 'border-amber-400/30 bg-[#15171F]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <span
+                              className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
+                                isCritical
+                                  ? 'bg-rose-500/20 text-rose-200'
+                                  : 'bg-amber-500/20 text-amber-200'
+                              }`}
+                            >
+                              Sahne #{orderNum}
+                            </span>
+
+                            <span
+                              className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${cat.badgeClass}`}
+                            >
+                              {cat.label}
+                            </span>
+
+                            <span className="rounded border border-white/[0.08] bg-[#0B0F17] px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                              {issue.source === 'vision' ? 'YZ Vision' : 'Lokal'}
+                            </span>
+
+                            <span className="truncate text-xs font-medium text-[#E2E8F0]">
+                              {sceneTitle}
+                            </span>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onJumpToScene(issue.sceneIndex, orderNum);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#D99B26]/40 bg-[#D99B26]/12 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22"
+                            >
+                              <span>Sahneye Git</span>
+                              <ArrowRight className="h-3 w-3" />
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleDismissed(issue)}
+                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                                issue.dismissed
+                                  ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                                  : 'border-white/[0.12] bg-[#0B0F17] text-[#CBD5E1] hover:border-emerald-400/45 hover:text-emerald-200'
+                              }`}
+                            >
+                              <Check className="h-3 w-3" />
+                              <span>{issue.dismissed ? 'Çözüldü' : 'Çözüldü'}</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="mt-3 space-y-1.5 text-xs leading-relaxed">
+                          <div className="text-[#E2E8F0]">
+                            <span className="font-semibold text-[#FDE68A]">YZ Ne Gördü? </span>
+                            <span>{issue.visualObservation}</span>
+                          </div>
+                          <div className="text-[#CBD5E1]">
+                            <span className="font-semibold text-[#94A3B8]">Kanıt: </span>
+                            <span>{issue.evidence}</span>
+                          </div>
+                          <div className="text-emerald-200/90">
+                            <span className="font-semibold text-emerald-300">Düzeltme Önerisi: </span>
+                            <span>{issue.fixHint}</span>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

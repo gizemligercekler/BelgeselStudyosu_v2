@@ -1,4 +1,6 @@
 import {
+  AmbienceStatusResponse,
+  AtmosphereFxMode,
   BrandMusicTrackInfo,
   BrandPackagingConfig,
   CameraMotionType,
@@ -6,7 +8,13 @@ import {
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
+  EraAnchorSheet,
   GeneratedScenePlanItem,
+  QualityAuditIssue,
+  QualityAuditProgress,
+  QualityAuditReport,
+  QualityAuditScope,
+  QualityAuditStateResponse,
   SceneMediaType,
   SceneMotionSpec,
   SceneVideoClip,
@@ -337,9 +345,11 @@ const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
   /\/aistudiobot-status(?:$|\?)/,
   /\/autopilot-progress(?:$|\?)/,
   /\/api\/sfx\/list(?:$|\?)/,
+  /\/api\/sfx\/ambience-status(?:$|\?)/,
   /\/api\/sfx-library\/status(?:$|\?)/,
   /\/api\/local-library\/status(?:$|\?)/,
   /\/load-timeline(?:$|\?)/,
+  /\/qa-audit(?:$|\?)/,
 ];
 
 function isBackgroundPollUrl(url: string): boolean {
@@ -3270,6 +3280,9 @@ export async function startFinalProjectRender(
     chaptersAss?: string | null;
     kineticSubtitlesAss?: string | null;
     introPlacement?: 'start' | 'after_hook';
+    chapterPauseSec?: number;
+    atmosphereFxMode?: AtmosphereFxMode;
+    ambienceAudioEnabled?: boolean;
     cpu?: boolean;
     noSfx?: boolean;
     noAiAudio?: boolean;
@@ -3820,6 +3833,20 @@ export async function fetchSfxLibraryStatus(): Promise<SfxLibraryStatusResponse>
   return result.data;
 }
 
+export async function fetchAmbienceStatus(): Promise<AmbienceStatusResponse> {
+  const result = await runSingleFetch<AmbienceStatusResponse>(
+    '/api/sfx/ambience-status',
+    { method: 'GET' },
+    'Lokal ortam sesleri durumu',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 export async function uploadRealSfxFile(
   categoryId: string,
   file: File
@@ -3857,3 +3884,122 @@ export async function deleteRealSfxFile(
   }
   return result.data;
 }
+
+// ---------------------------------------------------------------------------
+// v4.2-D: AI Forensic Quality Auditor API
+// ---------------------------------------------------------------------------
+export async function fetchQualityAuditState(
+  projectSlug: string
+): Promise<QualityAuditStateResponse> {
+  const result = await runSingleFetch<QualityAuditStateResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/qa-audit`,
+    { method: 'GET' },
+    'YZ Son Kontrol durumu',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface StartQualityAuditResponse {
+  ok: boolean;
+  projectSlug: string;
+  started?: boolean;
+  alreadyRunning?: boolean;
+  completed?: boolean;
+  report?: QualityAuditReport | null;
+  eraAnchor?: EraAnchorSheet | null;
+  progress: QualityAuditProgress;
+}
+
+export async function startQualityAudit(
+  projectSlug: string,
+  settings: EditorSettings,
+  options?: {
+    scope?: QualityAuditScope;
+    sceneIndices?: number[];
+    forceRefreshAnchor?: boolean;
+    localOnly?: boolean;
+  }
+): Promise<StartQualityAuditResponse> {
+  // Never passes allowFlashFallback: true — strict Hydrogen -> Colab guardrail
+  const headers = buildLlmJsonHeaders(settings);
+  const result = await runSingleFetch<StartQualityAuditResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/qa-audit/start`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        scope: options?.scope || 'all',
+        ...(Array.isArray(options?.sceneIndices) ? { sceneIndices: options.sceneIndices } : {}),
+        forceRefreshAnchor: options?.forceRefreshAnchor === true,
+        localOnly: options?.localOnly === true,
+      }),
+    },
+    'YZ Son Kontrol başlatma'
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+    });
+  }
+  return result.data;
+}
+
+export async function cancelQualityAudit(projectSlug: string): Promise<{
+  ok: boolean;
+  projectSlug: string;
+  cancelled: boolean;
+  progress: QualityAuditProgress;
+}> {
+  const result = await runSingleFetch<{
+    ok: boolean;
+    projectSlug: string;
+    cancelled: boolean;
+    progress: QualityAuditProgress;
+  }>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/qa-audit/cancel`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+    'YZ Son Kontrol iptal'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function toggleQualityAuditIssueDismissed(
+  projectSlug: string,
+  issueId: string,
+  dismissed: boolean
+): Promise<{
+  ok: boolean;
+  projectSlug: string;
+  issue: QualityAuditIssue;
+  report: QualityAuditReport;
+}> {
+  const result = await runSingleFetch<{
+    ok: boolean;
+    projectSlug: string;
+    issue: QualityAuditIssue;
+    report: QualityAuditReport;
+  }>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/qa-audit/issues/${encodeURIComponent(issueId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dismissed }),
+    },
+    'QA bulgu güncelleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+

@@ -2277,6 +2277,16 @@ export default function App() {
             onChangeRealSfxMasterDb={handleChangeRealSfxMasterDb}
             onUploadCustomSelectiveSrt={(file) => void handleUploadCustomSelectiveSrt(file)}
             onBackToTimeline={() => setActiveStep(2)}
+            editorSettings={settings}
+            onJumpToScene={(sceneIndex, orderNumber) => {
+              const target = scenes[sceneIndex];
+              setActiveStep(2);
+              setFocusSceneRequest({
+                sceneId: target?.id,
+                orderNumber: orderNumber ?? target?.orderNumber ?? sceneIndex + 1,
+                nonce: Date.now(),
+              });
+            }}
           />
         )}
       </main>

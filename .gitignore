@@ -7,6 +7,7 @@ api_keys.txt
 
 # Dependencies & Build Artifacts
 **/node_modules/
+bun.lock
 **/.venv/
 **/venv/
 **/__pycache__/

@@ -74,6 +74,29 @@ import {
   type IntakeVisionInvoker,
   type PendingIntakeScanResult,
 } from './server/services/mediaIntakeClassifier.ts';
+import {
+  clearHarnessCache,
+  getHarnessStats,
+  HARNESS_FILES,
+  loadHarness,
+  type HarnessId,
+  type HarnessStatEntry,
+  type HarnessStatsSummary,
+} from './server/harnessLoader.ts';
+import {
+  cancelQualityAuditJob,
+  ensureEraAnchorSheet,
+  extractSceneAuditFrame,
+  getQualityAuditProgress,
+  patchQualityAuditIssueDismissed,
+  readQualityAuditState,
+  runLocalPreChecks,
+  runQualityAudit,
+  startQualityAuditBackgroundJob,
+  type QualityAuditLlmInvoker,
+  type QualityAuditScope,
+  type QualityAuditVisionInvoker,
+} from './server/qualityAuditor.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -87,8 +110,13 @@ export {
   buildAnnotatedPhotoGroundingPrompt,
   clampCalloutCoords,
   classifyAndOrganizeIntake,
+  ensureEraAnchorSheet,
   extractEnglishEraTag,
+  extractSceneAuditFrame,
   filterSceneActorsForContext,
+  patchQualityAuditIssueDismissed,
+  runLocalPreChecks,
+  runQualityAudit,
   groundAnnotatedPhotoCallouts,
   inferGuideEnabledFromNarration,
   isBrokenSentenceFragment,
@@ -123,11 +151,19 @@ export {
   type GroundingLlmInvoker,
   type StudioDefaults,
   type VisionGroundingResult,
+  clearHarnessCache,
+  getHarnessStats,
+  HARNESS_FILES,
+  loadHarness,
+  type HarnessId,
+  type HarnessStatEntry,
+  type HarnessStatsSummary,
 };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || (process.platform === 'win32' ? '127.0.0.1' : '0.0.0.0');
 const WORKSPACE_ROOT = path.resolve(__dirname, '..');
 const PROJECTS_ROOT = path.resolve(WORKSPACE_ROOT, 'projects');
 const MOTION_ENGINE_SCRIPT = path.resolve(WORKSPACE_ROOT, 'motion-engine', 'render_motion.py');
@@ -137,6 +173,7 @@ const CHROME_CDP_URL = 'http://127.0.0.1:9222/json/version';
 const CHROME_BOT_PROFILE_DIR = path.join(os.homedir(), 'ChromeAIBotProfile');
 const SFX_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets', 'sfx');
 const SFX_LIBRARY_DIR = path.resolve(WORKSPACE_ROOT, 'sfx-library');
+const SFX_AMBIENCE_DIR = path.resolve(SFX_LIBRARY_DIR, 'ambience');
 const SFX_LIBRARY_CATALOG_FILE = path.resolve(SFX_LIBRARY_DIR, 'catalog.json');
 const BRAND_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'brand-assets');
 const BRAND_MUSIC_DIR = path.resolve(BRAND_ASSETS_DIR, 'music');
@@ -6255,14 +6292,7 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 export function buildStrictCuratorRejectionRulesPrompt(
   minScore: number = AI_MEDIA_CURATOR_MIN_SCORE
 ): string {
-  return `ZORUNLU RED KURALLARI (0 PUAN — TEK BİR İHLALDE KESİNLİKLE "NONE" DÖNDÜR):
-1. MECAZ / METAFOR TUZAĞI YASAĞI (0 PUAN): Bu belgesel %100 tarihî ve bilimseldir. Anlatımdaki edebî mecazlar ("taş devler", "tanrıların evi", "devasa eller", "ateşin dansı", "ölümün gölgesi" vb.) ASLA kelimesi kelimesine yorumlanamaz. Fantastik CGI devler, taş golemler, canavarlar, büyücüler, bilim-kurgu/oyun (RPG) karakterleri veya yapay çizgi/fantastik sahneler KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR! (Örn. Göbeklitepe bağlamında "taş devler" yalnızca gerçek arkeolojik T-şekilli taş dikilitaşlar/megalitlerdir.)
-2. İNGİLİZCE METİN / ARŞİV BELGESİ / MÜZE ETİKETİ YASAĞI (0 PUAN / KESİN RED): Görselin üzerinde İngilizce metin, başlık, diyagram, eski arşiv damgası veya müze etiketi ("ARCHIVAL RECORD", "Fig. 1", "museum plaque", İngilizce gazete/kitap sayfası/harita yazısı/afiş/filigran) varsa KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
-3. DÖNEM, MESLEK & KIYAFET TUTARLILIĞI — UYGARLIK / MODERN / AVRUPA / ANACHRONISM 0-PUAN YASAĞI (KESİN): Sahnede anlatılan kişilerin mesleği ve belgeselin ana tarihsel dönemi/uygarlığı, görseldeki insanların giysisi, mimari ve nesnelerle %100 uyumlu olmalıdır.
-   - Dönem/uygarlık uyumsuzluğu: Neolitik/Mezopotamya/Göbeklitepe sahnesine Mısır/Babil boğa-başlı Minotaur heykeli, Antik Roma/Yunan togalı ritüel, Yunan/Roma amfitiyatrosu veya alakasız uygarlık (Hitit/Asur/Babil/Mısır/Bizans/Ortaçağ şövalyesi/rahip/papaz yakalı din adamı/müze vitrini) görselleri — sahne açıkça o dönemi karşılaştırmıyorsa — KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
-   - Modern şehir/sokak/kıyafet yasağı: Modern atölyede kitap ciltçisi/marangoz, modern kıyafetli/gözlüklü yaşlı usta, kot pantolon, takım elbise, modern şehir/sokak, Vespa/motosiklet/çamaşır asılı modern İtalyan/Avrupa sokağı, modern asfalt/araba/tabela veya modern kıyafetli turist/insanlar içeren görseller tarihî sahnelerde fotoğrafta taş, kafatası veya kitap bulunsa bile KESİNLİKLE 0 PUAN ALIR VE REDDEDİLİR ("NONE")!
-4. ANLAŞILIR & AYDINLIK MİMARİ / KONU KURALI (< 6/10 RED): "İbadethane, tapınak, şehir, yapı" gibi açılış veya tanıtım sahnelerinde aşırı karanlık, siluetten ibaret ne olduğu belirsiz harabeler yerine konusu ilk bakışta tanınabilir (örn. ibadethane -> net cami, kilise, sinagog veya tarihi tapınak mimarisi/iç mekânı) görseller seçilir; belirsiz karanlık siluetler KESİNLİKLE < 6/10 puan alır ve reddedilir.
-5. SIKI EŞİK (>= ${minScore}/10): Yalnızca bağlam, dönem, meslek ve görsel kalite açısından gerçekten >= ${minScore}/10 olan adayları kabul et. Emin değilsen veya tek bir kusur/şüphe varsa KESİNLİKLE "selectedId": "NONE" döndür ki sistem zorlama stok/arşiv klibi yerine temiz YZ görseli (ai_image / living_photo) üretsin.`;
+  return loadHarness('curator', { MIN_SCORE: String(minScore) });
 }
 
 export function buildArchiveCuratorSystemInstruction(
@@ -12475,7 +12505,37 @@ export function extractDialogueSubtitlesOffline(
   return entries.sort((a, b) => a.startSec - b.startSec);
 }
 
+async function ensureAmbienceDirectoryReady(): Promise<void> {
+  try {
+    await fsp.mkdir(SFX_AMBIENCE_DIR, { recursive: true });
+    const readmePath = path.join(SFX_AMBIENCE_DIR, 'README.txt');
+    if (!fs.existsSync(readmePath)) {
+      const guide = [
+        'Belgesel Studyosu v4.2-E — Dinamik Ortam Sesleri (Lokal Ambience)',
+        '===================================================================',
+        'Bu klasore gercek ortam sesi (.mp3, .wav, .ogg, .m4a, .flac) dosyalarinizi',
+        'eklediginizde render motoru sahneleri otomatik siniflandirip miksler.',
+        'Sentetik ses ASLA uretilmez; dosya yoksa o profil sessizce atlanir.',
+        '',
+        'Desteklenen 7 evrensel profil ve ornek dosya adlari:',
+        '  1. fire   -> fire.mp3   (veya ates*, flame*, torch*)',
+        '  2. sea    -> sea.mp3    (veya ocean*, waves*, deniz*, seagull*, marti*)',
+        '  3. river  -> river.mp3  (veya water*, stream*, nehir*)',
+        '  4. storm  -> rain.mp3   (veya storm*, thunder*, firtina*, yagmur*)',
+        '  5. wind   -> wind.mp3   (veya desert*, steppe*, ruzgar*)',
+        '  6. temple -> temple.mp3 (veya sanctuary*, room_tone*, tapinak*)',
+        '  7. crowd  -> crowd.mp3  (veya city*, market*, bazaar*, kalabalik*, sehir*)',
+        '',
+      ].join('\n');
+      await fsp.writeFile(readmePath, guide, 'utf-8');
+    }
+  } catch {
+    // Non-fatal if workspace is read-only
+  }
+}
+
 async function startServer() {
+  await ensureAmbienceDirectoryReady();
   const startupKeyPool = resolveGeminiKeyPool();
   if (startupKeyPool.length > 0) {
     studioLogger.apiOk(
@@ -12504,6 +12564,7 @@ async function startServer() {
     if (reqPath === '/api/local-library/status') return true;
     if (reqPath.startsWith('/api/local-library/file/')) return true;
     if (reqPath === '/api/sfx/list' || reqPath.startsWith('/api/sfx/file/')) return true;
+    if (reqPath === '/api/sfx/ambience-status') return true;
     if (reqPath === '/api/sfx-library/status' || reqPath.startsWith('/api/sfx-library/file/')) return true;
     if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
     if (/^\/api\/projects\/[^/]+\/(render-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
@@ -14118,10 +14179,8 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    Sahnenin transkriptindeki mekân, doğa, dönem ve atmosfere birebir uyan yatay (landscape) 2–3 temiz İNGİLİZCE bağlamsal arama sorgusu yaz (ör. ["anatolian steppe sunset wind", "megalithic limestone pillars archaeology", "mesopotamian river valley aerial"]).
    ${STOCK_QUERY_METAPHOR_TRANSLATION_RULE}
 4. "imagePrompt":
-   - "ai_image" için: Yukarıdaki tüm Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).${allowAiVideoInPlan ? '\n   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz (ör. "Slow cinematic dolly shot of 4th-century CE scribes copying aged parchment scrolls by flickering clay olive oil lamp light in Alexandria..."). Yüzyıl/dönem mutlaka metnin içinde olsun; olumsuz "no..." ifadeleri kullanma; Hz. Muhammed sahnesinde mutlaka "from behind" uygula.' : ''}
-   - EKRANDA İNGİLİZCE YAZI / BELGE / TİPOGRAFİ YASAĞI (KESİN): Görsel promptlarda ASLA "archival record", "museum plaque", "labeled diagram", "document page", "newspaper", "book page with text", "poster", "infographic", "caption", "title", "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper headline", "words appearing on screen", "kinetic typography" gibi görsel içine yazı/İngilizce metin doğuran ifadeler ÜRETME! Her YZ görseli${allowAiVideoInPlan ? ' ve YZ Video' : ''} %100 yazısız, tam kare (full-frame) saf sinematik tarihsel/atmosferik fotoğraf/sahne olmalıdır; yazılı vurgu, alıntı, başlık veya belge vurgusu gereken yerlerde mutlaka Türkçe metinli "motion_graphic" (Animasyon) seç!
-   - TÜRKÇE KARAKTER & RAKAMLA SAYI KURALI (KESİN): Belgesel dili Türkçe olduğu için "motion_graphic" animasyonlarındaki tüm görünür metin, başlık ve etiketler **%100 eksiksiz Türkçe karakterli (ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü)** yazılmalıdır (harf düşmesi veya ASCII kırpma KESİNLİKLE YASAK!). Başlık ve infografiklerdeki sayılar mutlaka **rakamla (43, 12, 300.000, 160, 5 Metrelik)** yazılır. "Belgesel Kapanışı ve Teşekkür" gibi meta başlıklar ASLA ekrana basılmaz; yakın plan kabartma/taş/heykel, cami/kilise/tapınak içi veya kapanış sahnelerinde "vultures"/"bird_flock" aktörü ASLA seçilmez; gerçek insanlı fotoğraf sahnelerinde küçük gri vektörel piyon/çöp-adam figürleri çizilmez!
-   - ${RELIGIOUS_HISTORICAL_ICONOGRAPHY_PROMPT_RULE}
+   - "ai_image" için: Yukarıdaki Nano Banana fotoğraf kurallarına %100 uy (sinema/film/çözünürlük kelimesi yok, yüzyıl/dönem metnin içinde, "full-frame edge-to-edge photograph" ile bitsin).${allowAiVideoInPlan ? '\n   - "ai_video" için: Kamera hareketi içeren, döneme sadık akıcı İNGİLİZCE video promptu yaz; yüzyıl/dönem metnin içinde olsun, olumsuz "no..." kullanma, Hz. Muhammed sahnesinde "from behind" uygula.' : ''}
+   - Görsel promptlar %100 yazısız saf fotoğraf/sahne olmalıdır; yazılı vurgu/alıntı/infografik gereken sahnelerde Türkçe "motion_graphic" seç ve Master Harness'taki Türkçe karakter, rakamla sayı, ikonografi ve aktör kurallarına uy.
    - Diğer tiplerde de yedek olarak kısa, döneme sadık İngilizce betimleme yaz.
 5. "motionSpec" (mediaType === "motion_graphic" için ZORUNLU — 9 şablondan içeriğe %100 uyanı seç; sahneye özel zengin %100 TÜRKÇE veri doldur; KESİNLİKLE yarım/kesik cümle veya uydurma durak yazma!):
    - "living_photo" ("Canlanan Fotoğraf"): GERÇEKÇİ 2K GÖRSEL + CANLI SİNEMATİK HAREKET (gökyüzünde süzülen iri akbabalar/kuşlar, bozkırda koşan ceylan/geyik sürüsü, rüzgârda dalgalanan & düşen altın buğday başakları, ufukta yürüyen kervan, dalgada yüzen gemi, uçak rotası, koşan hayvan sürüsü, yanan meşale/ateş közleri, yükselen antik yapı, güneş hüzmesi/sis/su parıltısı) GEREKEN SAHNELERDE BİRİNCİL SEÇİM! data = { era: "M.Ö. 9600 · GÖBEKLİTEPE (TR)", title: "Kısa sahne başlığı (TR)", subtitle: "1 kısa cümle not (TR)", badgePosition: "bottom_left" | "bottom_right", lightingTone: "golden" | "warm" | "cool" | "neutral", waterShimmer: false, visualPrompt: "Arka plan 2K fotoğrafı için İngilizce tarihsel belgesel fotoğraf promptu", actors: [1–3 adet aktör: { type: "deer" | "wheat" | "vultures" | "bird_flock" | "walking_caravan" | "sailing_ship" | "aircraft_route" | "running_animals" | "torch_fire" | "monument_rise" | "atmosphere", ...parametreler (ör. { type: "deer", count: 5, y: 0.81 }, { type: "wheat", count: 34 }, { type: "vultures", count: 5, y: 0.24 }, { type: "bird_flock", count: 6, y: 0.22, soaring: true }, { type: "torch_fire", x: 0.85, y: 0.82, style: "torch" }, { type: "walking_caravan", count: 6, y: 0.84, direction: 1 }, { type: "sailing_ship", style: "ancient_galley", y: 0.74 }, { type: "running_animals", species: "gazelle", count: 5, y: 0.8 }, { type: "monument_rise", style: "pillars", y: 0.88 }, { type: "atmosphere", mode: "god_rays" | "clouds" | "mist" | "water_shimmer" | "starfall" }) }] } — Ayrıca bu sahne için güçlü İngilizce "stockQueries" ve "imagePrompt" da doldur!
@@ -14144,17 +14203,19 @@ EDİTORYAL AKIŞ KURALLARI (KESİN):
 - ANTİK / TARİHÎ BELGESEL STOK KURALI: "stock_video" ve "stock_image" tiplerini YALNIZCA zamansız doğa, gökyüzü, dağ, bozkır, ateş, su, nehir, bulutlar, yıldızlı gece veya gerçek bilinen coğrafya/arkeoloji sahnelerine ata; antik insan, topluluk veya ritüel canlandırmalarını ASLA stok yapma — bunları mutlaka ${allowAiVideoInPlan ? '"ai_video", "ai_image" veya "motion_graphic"' : '"ai_image" veya "motion_graphic"'} olarak planla!`
         : '';
 
+      const scenePlannerMasterHarness = loadHarness('scene_planner');
+
       const systemInstruction = `Sen ödüllü bir belgesel yönetmeni, tarih danışmanı ve Nano Banana / Gemini görsel prompt uzmanısın.
-Görevin, sana verilen zaman damgalı Türkçe belgesel transkriptinden, hem her sahnenin ekranda kalacağı kesin saniye aralığını hem de her sahne için tarihsel olarak %100 doğru, Nano Banana / Gemini görsel üretim araçlarına optimize edilmiş İngilizce görsel promptlarını (imagePrompt) oluşturmaktır.
+Görevin, zaman damgalı Türkçe belgesel transkriptinden her sahnenin kesin [SEG #N] aralığını ve Nano Banana / Gemini için %100 dönem-sadık İngilizce görsel promptlarını (imagePrompt) üretmektir.
 
-GÖRSEL PROMPT ÜRETİM KURALLARI (NANO BANANA / GEMINI OPTİMİZASYONU — KESİNLİKLE UYULACAK):
+${scenePlannerMasterHarness}
 
-1. KESİN YASAKLI KELİMELER (Siyah şerit / sinema bandı ve teknik çakışma engeli):
-"imagePrompt" içinde aşağıdaki kelimeleri ve türevlerini ASLA kullanma:
-- Sinema / çerçeve tetikleyicileri: "film", "film still", "film frame", "movie", "cinema", "cinematic", "cinematography", "anamorphic", "widescreen", "letterbox", "black bars", "borders", "vignette", "screenshot"
-- Teknik boyut ve çözünürlük ifadeleri: "16:9", "aspect ratio", "1K", "2K", "4K", "8K", "resolution", "HD", "UHD"
-- Yazı / İngilizce belge / tipografi tetikleyicileri (KESİN YASAK): ASLA "archival record", "museum plaque", "labeled diagram", "document page", "newspaper", "book page with text", "poster", "infographic", "caption", "title", "bold text animation", "title reveal", "text overlay", "archival document with text", "newspaper text", "words appearing on screen", "kinetic typography", "on-screen text" gibi görsel içine yazı/İngilizce metin doğuran ifadeler üretme! Her YZ görseli %100 yazısız, tam kare (full-frame) saf sinematik fotoğraf/sahne olmalıdır; yazılı vurgu gereken sahneler yalnızca Türkçe metinli "motion_graphic" olarak planlanır.
-(En-boy oranı ve çözünürlük arayüzden ayarlanır; prompt içine kesinlikle yazılmaz.)
+GÖRSEL PROMPT ÜRETİM KURALLARI (NANO BANANA / GEMINI — KESİN):
+
+1. YASAKLI KELİMELER ("imagePrompt" içinde ASLA kullanma):
+- Sinema/çerçeve: "film", "film still", "film frame", "movie", "cinema", "cinematic", "cinematography", "anamorphic", "widescreen", "letterbox", "black bars", "borders", "vignette", "screenshot"
+- Çözünürlük/oran: "16:9", "aspect ratio", "1K", "2K", "4K", "8K", "resolution", "HD", "UHD"
+- Yazı/belge tetikleyicileri: "archival record", "museum plaque", "labeled diagram", "document page", "newspaper", "book page with text", "poster", "infographic", "caption", "title", "bold text animation", "title reveal", "text overlay", "words appearing on screen", "kinetic typography", "on-screen text" (her YZ görseli %100 yazısız tam kare fotoğraf olmalıdır).
 
 2. YERİNE KULLANILACAK BELGESEL FOTOĞRAFÇILIK DİLİ:
 Sinema/film dili yerine her zaman belgesel fotoğrafçılık dili kullan:
@@ -23655,15 +23716,45 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         chaptersAss?: string | null;
         kineticSubtitlesAss?: string | null;
         introPlacement?: 'start' | 'after_hook';
+        chapterPauseSec?: number;
+        atmosphereFxMode?: 'off' | 'subtle' | 'vivid';
+        ambienceAudioEnabled?: boolean;
         cpu?: boolean;
         noSfx?: boolean;
         noAiAudio?: boolean;
         workers?: number;
       };
+      const parseClampedChapterPause = (raw: unknown): number | null => {
+        if (raw === undefined || raw === null || raw === '') return null;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return null;
+        return Math.round(Math.max(0, Math.min(5, n)) * 10) / 10;
+      };
+      const parseAtmosphereFxMode = (raw: unknown): 'off' | 'subtle' | 'vivid' | null => {
+        if (raw === 'off' || raw === 'subtle' || raw === 'vivid') return raw;
+        return null;
+      };
+      let studioDefaultsAtmosphereFx: 'off' | 'subtle' | 'vivid' = 'subtle';
+      let studioDefaultsAmbienceEnabled = true;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        studioDefaultsAtmosphereFx = parseAtmosphereFxMode(defaults.atmosphereFxMode) ?? 'subtle';
+        studioDefaultsAmbienceEnabled =
+          typeof defaults.ambienceAudioEnabled === 'boolean' ? defaults.ambienceAudioEnabled : true;
+      } catch {
+        // Fallback to safe UI defaults
+      }
       let resolvedIntroPlacement: 'start' | 'after_hook' =
         body.introPlacement === 'start' || body.introPlacement === 'after_hook'
           ? body.introPlacement
           : 'after_hook';
+      let resolvedChapterPauseSec: number = parseClampedChapterPause(body.chapterPauseSec) ?? 0;
+      let resolvedAtmosphereFxMode: 'off' | 'subtle' | 'vivid' =
+        parseAtmosphereFxMode(body.atmosphereFxMode) ?? studioDefaultsAtmosphereFx;
+      let resolvedAmbienceAudioEnabled: boolean =
+        typeof body.ambienceAudioEnabled === 'boolean'
+          ? body.ambienceAudioEnabled
+          : studioDefaultsAmbienceEnabled;
 
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
@@ -23716,6 +23807,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             resolvedIntroPlacement = bp.introPlacement;
           }
           bp.introPlacement = resolvedIntroPlacement;
+          const bodyPause = parseClampedChapterPause(body.chapterPauseSec);
+          const bpPause = parseClampedChapterPause(bp.chapterPauseSec);
+          const tlPause = parseClampedChapterPause(timelineToSave.chapterPauseSec);
+          if (bodyPause !== null) {
+            resolvedChapterPauseSec = bodyPause;
+          } else if (bpPause !== null) {
+            resolvedChapterPauseSec = bpPause;
+          } else if (tlPause !== null) {
+            resolvedChapterPauseSec = tlPause;
+          }
+          bp.chapterPauseSec = resolvedChapterPauseSec;
           if (Array.isArray(bp.musicTracks)) {
             bp.musicTracks = bp.musicTracks
               .map((entry) => {
@@ -23774,6 +23876,19 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           timelineToSave.realSfxConfig = rsc;
         }
 
+        const tlAtmoFx = parseAtmosphereFxMode(timelineToSave.atmosphereFxMode);
+        if (parseAtmosphereFxMode(body.atmosphereFxMode) === null && tlAtmoFx !== null) {
+          resolvedAtmosphereFxMode = tlAtmoFx;
+        }
+        if (
+          typeof body.ambienceAudioEnabled !== 'boolean' &&
+          typeof timelineToSave.ambienceAudioEnabled === 'boolean'
+        ) {
+          resolvedAmbienceAudioEnabled = timelineToSave.ambienceAudioEnabled;
+        }
+        timelineToSave.atmosphereFxMode = resolvedAtmosphereFxMode;
+        timelineToSave.ambienceAudioEnabled = resolvedAmbienceAudioEnabled;
+
         enrichTimelineSceneTransitionMeta(timelineToSave);
         await writeJsonFileAtomic(timelinePath, timelineToSave);
       } else {
@@ -23825,6 +23940,26 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ) {
           resolvedIntroPlacement = existingBp.introPlacement;
         }
+        if (parseClampedChapterPause(body.chapterPauseSec) === null) {
+          const existingPause =
+            parseClampedChapterPause(existingBp?.chapterPauseSec) ??
+            parseClampedChapterPause(existingTimeline.chapterPauseSec);
+          if (existingPause !== null) {
+            resolvedChapterPauseSec = existingPause;
+          }
+        }
+        if (parseAtmosphereFxMode(body.atmosphereFxMode) === null) {
+          const existingAtmoFx = parseAtmosphereFxMode(existingTimeline.atmosphereFxMode);
+          if (existingAtmoFx !== null) {
+            resolvedAtmosphereFxMode = existingAtmoFx;
+          }
+        }
+        if (
+          typeof body.ambienceAudioEnabled !== 'boolean' &&
+          typeof existingTimeline.ambienceAudioEnabled === 'boolean'
+        ) {
+          resolvedAmbienceAudioEnabled = existingTimeline.ambienceAudioEnabled;
+        }
         enrichTimelineSceneTransitionMeta(existingTimeline);
         if (shouldPersistExisting || Array.isArray(existingTimeline.scenes)) {
           await writeJsonFileAtomic(timelinePath, existingTimeline);
@@ -23861,7 +23996,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      const pyArgs: string[] = ['--timeline', timelinePath, '--intro-placement', resolvedIntroPlacement];
+      const pyArgs: string[] = [
+        '--timeline',
+        timelinePath,
+        '--intro-placement',
+        resolvedIntroPlacement,
+        '--chapter-pause-sec',
+        String(resolvedChapterPauseSec),
+        '--atmosphere-fx',
+        resolvedAtmosphereFxMode,
+        '--ambience-audio',
+        resolvedAmbienceAudioEnabled ? 'on' : 'off',
+      ];
       if (body.cpu === true) pyArgs.push('--cpu');
       if (body.noSfx === true) pyArgs.push('--no-sfx');
       if (body.noAiAudio === true) pyArgs.push('--no-ai-audio');
@@ -24798,6 +24944,315 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // v4.2-D: AI Forensic Quality Auditor (GET / start / cancel / PATCH issue)
+  // ---------------------------------------------------------------------------
+  const buildStrictQualityAuditInvokers = async (
+    req: Request
+  ): Promise<{
+    llmInvoker?: QualityAuditLlmInvoker;
+    visionInvoker?: QualityAuditVisionInvoker;
+  }> => {
+    const keyPool = resolveGeminiKeyPool(req);
+    const reqCfg = resolveLlmConfigFromRequest(req);
+    let customBaseUrl = reqCfg.customBaseUrl;
+    let customModel = reqCfg.customModel;
+    if (!customBaseUrl || !customModel) {
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+        }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+      } catch {
+        // ignore defaults read failure
+      }
+    }
+
+    // Strict guardrail: ALWAYS route gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false
+    const strictLlmConfig: ResolvedLlmRequestConfig = {
+      provider: 'gemini_with_custom_fallback',
+      customBaseUrl,
+      customModel: customModel || 'qwen4:latest',
+      customApiKey: reqCfg.customApiKey,
+      allowFlashFallback: false,
+    };
+
+    if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+      return {};
+    }
+
+    const llmInvoker: QualityAuditLlmInvoker = async ({
+      prompt,
+      systemInstruction,
+      label,
+      signal,
+    }) => {
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: 'gemini-4-hydrogen',
+        contents: prompt as never,
+        label,
+        llmConfig: strictLlmConfig,
+        allowFlashFallback: false,
+        propagateContextLengthError: true,
+        retryWaitRangeMs: [1200, 2000],
+        signal,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+        },
+      });
+      return { text: response.text ?? '', modelUsed };
+    };
+
+    const visionInvoker: QualityAuditVisionInvoker = async ({
+      prompt,
+      systemInstruction,
+      imageBase64,
+      imageMimeType,
+      label,
+      signal,
+    }) => {
+      const parts: Array<Record<string, unknown>> = [
+        { text: prompt },
+        {
+          inlineData: {
+            mimeType: imageMimeType,
+            data: imageBase64,
+          },
+        },
+      ];
+      const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+        keyPool,
+        requestedModel: 'gemini-4-hydrogen',
+        contents: [{ role: 'user', parts }] as never,
+        label,
+        llmConfig: strictLlmConfig,
+        allowFlashFallback: false,
+        propagateContextLengthError: true,
+        retryWaitRangeMs: [1200, 2000],
+        signal,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+        },
+      });
+      return { text: response.text ?? '', modelUsed };
+    };
+
+    return { llmInvoker, visionInvoker };
+  };
+
+  app.get('/api/projects/:slug/qa-audit', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const { report, eraAnchor } = await readQualityAuditState(projectDir);
+      const progress = getQualityAuditProgress(rawSlug);
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        report,
+        eraAnchor,
+        progress,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'QA denetim durumu okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/qa-audit/start', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath || !fs.existsSync(timelinePath)) {
+        res.status(404).json({ error: 'Proje için timeline.json bulunamadı. Önce projeyi kaydedin.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        scope?: unknown;
+        sceneIndices?: unknown;
+        forceRefreshAnchor?: unknown;
+        localOnly?: unknown;
+      };
+
+      const rawScope = String(body.scope || 'all').trim();
+      const scope: QualityAuditScope =
+        rawScope === 'custom_and_ai' || rawScope === 'selected' ? rawScope : 'all';
+      const sceneIndices = Array.isArray(body.sceneIndices)
+        ? body.sceneIndices
+            .map((v) => Number(v))
+            .filter((n) => Number.isInteger(n) && n >= 0)
+        : undefined;
+      const forceRefreshAnchor = body.forceRefreshAnchor === true;
+      const localOnly = body.localOnly === true;
+
+      const parserHooks = {
+        parseJsonObject: parseJsonFromLlmResponse,
+        parseJsonArray: <T = Record<string, unknown>>(rawText: string) =>
+          parseJsonArrayFromLlmResponse<T>(rawText, { minRescuedObjects: 1 }),
+      };
+
+      if (localOnly) {
+        const report = await runQualityAudit({
+          projectDir,
+          projectSlug: rawSlug,
+          scope,
+          sceneIndices,
+          forceRefreshAnchor: false,
+          localOnly: true,
+          parserHooks,
+        });
+        res.json({
+          ok: true,
+          started: true,
+          completed: true,
+          projectSlug: rawSlug,
+          report,
+          eraAnchor: report.eraAnchor,
+          progress: getQualityAuditProgress(rawSlug),
+        });
+        return;
+      }
+
+      const { llmInvoker, visionInvoker } = await buildStrictQualityAuditInvokers(req);
+      if (!llmInvoker || !visionInvoker) {
+        res.status(503).json({
+          error:
+            'Aktif Hydrogen veya Colab LLM bağlantısı bulunamadı. 0 kotalı Hızlı Lokal Ön-Tarama kullanabilir veya Ayarlar üzerinden LLM yapılandırabilirsiniz.',
+          code: 'LLM_BACKEND_UNAVAILABLE',
+        });
+        return;
+      }
+
+      const started = startQualityAuditBackgroundJob({
+        projectDir,
+        projectSlug: rawSlug,
+        scope,
+        sceneIndices,
+        forceRefreshAnchor,
+        localOnly: false,
+        llmInvoker,
+        visionInvoker,
+        parserHooks,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction('QA Denetim', `YZ Adli Son Kontrol başlatıldı (${scope})`, {
+        projectSlug: rawSlug,
+        scope,
+        forceRefreshAnchor,
+      });
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        ...started,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'QA denetimi başlatılamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/qa-audit/cancel', (req: Request, res: Response) => {
+    const rawSlug = String(req.params.slug || '').trim();
+    if (!isValidProjectSlug(rawSlug)) {
+      res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+      return;
+    }
+
+    const result = cancelQualityAuditJob(rawSlug);
+    res.locals.__studioLogged = true;
+    studioLogger.uiAction('QA Denetim', 'Kullanıcı tarafından iptal edildi', {
+      projectSlug: rawSlug,
+      cancelled: result.cancelled,
+    });
+
+    res.json({
+      ok: true,
+      projectSlug: rawSlug,
+      cancelled: result.cancelled,
+      progress: getQualityAuditProgress(rawSlug),
+    });
+  });
+
+  app.patch('/api/projects/:slug/qa-audit/issues/:issueId', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const issueId = String(req.params.issueId || '').trim();
+      if (!issueId || issueId.length > 120 || /[\r\n\0]/.test(issueId)) {
+        res.status(400).json({ error: 'Geçersiz bulgu kimliği (issueId).' });
+        return;
+      }
+
+      const body = (req.body || {}) as { dismissed?: unknown };
+      if (typeof body.dismissed !== 'boolean') {
+        res.status(400).json({ error: 'dismissed alanı boolean olmalıdır.' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const updated = await patchQualityAuditIssueDismissed({
+        projectDir,
+        projectSlug: rawSlug,
+        issueId,
+        dismissed: body.dismissed,
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'QA raporu veya ilgili bulgu bulunamadı.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        issue: updated.issue,
+        report: updated.report,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bulgu durumu güncellenemedi.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   app.get('/api/projects/:slug/aistudiobot-status', async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
@@ -24898,6 +25353,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     introEnabled: boolean;
     introSec: number;
     introPlacement: 'after_hook' | 'start';
+    chapterPauseSec: number;
     outroEnabled: boolean;
     outroSec: number;
     outroTitle: string;
@@ -24915,6 +25371,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     introEnabled: true,
     introSec: 5,
     introPlacement: 'after_hook',
+    chapterPauseSec: 3,
     outroEnabled: true,
     outroSec: 10,
     outroTitle: 'İzlediğiniz için teşekkürler',
@@ -24943,6 +25400,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ...(parsed && typeof parsed === 'object' ? parsed : {}),
         introSec: Math.max(3, Math.min(8, Number(parsed?.introSec ?? 5) || 5)),
         introPlacement: parsed?.introPlacement === 'start' ? 'start' : 'after_hook',
+        chapterPauseSec:
+          parsed?.chapterPauseSec !== undefined && Number.isFinite(Number(parsed.chapterPauseSec))
+            ? Math.round(Math.max(0, Math.min(5, Number(parsed.chapterPauseSec))) * 10) / 10
+            : 3,
         outroSec: Math.max(5, Math.min(15, Number(parsed?.outroSec ?? 10) || 10)),
         musicDuckDb: Math.max(-30, Math.min(-18, Number(parsed?.musicDuckDb ?? -24) || -24)),
         musicIntroFullDb: Math.max(-12, Math.min(0, Number(parsed?.musicIntroFullDb ?? -1.5))),
@@ -25102,6 +25563,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             sdOverrides.brandIntroPlacement === 'after_hook'
               ? sdOverrides.brandIntroPlacement
               : config.introPlacement,
+          chapterPauseSec:
+            typeof sdOverrides.chapterPauseSec === 'number' &&
+            Number.isFinite(sdOverrides.chapterPauseSec)
+              ? Math.round(Math.max(0, Math.min(5, sdOverrides.chapterPauseSec)) * 10) / 10
+              : brandConfigExists
+                ? config.chapterPauseSec
+                : (sd.chapterPauseSec ?? 3),
           outroEnabled: Boolean(logo) ? prefOutro : false,
           outroSec:
             typeof sdOverrides.brandOutroSec === 'number'
@@ -25387,6 +25855,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'
           ? { introPlacement: body.introPlacement }
           : {}),
+        ...(typeof body.chapterPauseSec === 'number' && Number.isFinite(body.chapterPauseSec)
+          ? {
+              chapterPauseSec:
+                Math.round(Math.max(0, Math.min(5, body.chapterPauseSec)) * 10) / 10,
+            }
+          : {}),
         ...(typeof body.outroEnabled === 'boolean' ? { outroEnabled: body.outroEnabled } : {}),
         ...(typeof body.outroSec === 'number' && Number.isFinite(body.outroSec)
           ? { outroSec: Math.max(5, Math.min(15, Math.round(body.outroSec * 10) / 10)) }
@@ -25424,6 +25898,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ...(typeof body.introSec === 'number' ? { brandIntroSec: next.introSec } : {}),
         ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'
           ? { brandIntroPlacement: next.introPlacement }
+          : {}),
+        ...(typeof body.chapterPauseSec === 'number' && Number.isFinite(body.chapterPauseSec)
+          ? { chapterPauseSec: next.chapterPauseSec }
           : {}),
         ...(typeof body.outroEnabled === 'boolean' ? { brandOutroEnabled: next.outroEnabled } : {}),
         ...(typeof body.outroSec === 'number' ? { brandOutroSec: next.outroSec } : {}),
@@ -25789,15 +26266,175 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     };
   }
 
+  const AMBIENCE_AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
+  const AMBIENCE_PROFILE_SPECS: ReadonlyArray<{
+    id: 'fire' | 'sea' | 'river' | 'storm' | 'wind' | 'temple' | 'crowd';
+    labelTr: string;
+    exampleFilename: string;
+    prefixes: readonly string[];
+  }> = [
+    { id: 'fire', labelTr: 'Ateş', exampleFilename: 'fire.mp3', prefixes: ['fire', 'ates', 'flame', 'torch'] },
+    { id: 'sea', labelTr: 'Deniz', exampleFilename: 'sea.mp3', prefixes: ['sea', 'ocean', 'waves', 'deniz', 'seagull', 'marti'] },
+    { id: 'river', labelTr: 'Nehir', exampleFilename: 'river.mp3', prefixes: ['river', 'water', 'stream', 'nehir'] },
+    { id: 'storm', labelTr: 'Fırtına / Yağmur', exampleFilename: 'rain.mp3', prefixes: ['storm', 'rain', 'thunder', 'firtina', 'yagmur'] },
+    { id: 'wind', labelTr: 'Rüzgâr', exampleFilename: 'wind.mp3', prefixes: ['wind', 'desert', 'steppe', 'ruzgar'] },
+    { id: 'temple', labelTr: 'Tapınak / İç Mekân', exampleFilename: 'temple.mp3', prefixes: ['temple', 'sanctuary', 'room_tone', 'tapinak'] },
+    { id: 'crowd', labelTr: 'Kalabalık / Şehir', exampleFilename: 'crowd.mp3', prefixes: ['crowd', 'city', 'market', 'bazaar', 'kalabalik', 'sehir'] },
+  ];
+
+  const normalizeAmbienceToken = (raw: string): string =>
+    raw
+      .replace(/İ/g, 'i')
+      .replace(/I/g, 'i')
+      .replace(/ı/g, 'i')
+      .replace(/[Şş]/g, 's')
+      .replace(/[Ğğ]/g, 'g')
+      .replace(/[Üü]/g, 'u')
+      .replace(/[Öö]/g, 'o')
+      .replace(/[Çç]/g, 'c')
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+  const matchAmbienceProfileForFile = (
+    filePath: string,
+    rootDir: string
+  ): (typeof AMBIENCE_PROFILE_SPECS)[number]['id'] | null => {
+    const stem = normalizeAmbienceToken(path.parse(filePath).name);
+    const parentName =
+      path.resolve(path.dirname(filePath)) !== path.resolve(rootDir)
+        ? normalizeAmbienceToken(path.basename(path.dirname(filePath)))
+        : '';
+    for (const spec of AMBIENCE_PROFILE_SPECS) {
+      for (const prefix of spec.prefixes) {
+        if (stem.startsWith(prefix)) return spec.id;
+      }
+    }
+    if (parentName) {
+      for (const spec of AMBIENCE_PROFILE_SPECS) {
+        for (const prefix of spec.prefixes) {
+          if (parentName.startsWith(prefix)) return spec.id;
+        }
+      }
+    }
+    return null;
+  };
+
+  async function listAudioFilesRecursive(rootDir: string, skipAmbienceSubdir: boolean): Promise<string[]> {
+    const results: string[] = [];
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (depth > 3) return;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (skipAmbienceSubdir && depth === 0 && entry.name.toLowerCase() === 'ambience') continue;
+          await walk(abs, depth + 1);
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!AMBIENCE_AUDIO_EXTS.has(ext)) continue;
+          try {
+            const st = await fsp.stat(abs);
+            if (st.size > 0) results.push(abs);
+          } catch {
+            // ignore unreadable file
+          }
+        }
+      }
+    };
+    await walk(rootDir, 0);
+    return results;
+  }
+
+  async function scanAmbienceStatus() {
+    const foundByProfile = new Map<
+      (typeof AMBIENCE_PROFILE_SPECS)[number]['id'],
+      Array<{ file: string; source: 'ambience' | 'sfx-library' }>
+    >();
+    for (const spec of AMBIENCE_PROFILE_SPECS) {
+      foundByProfile.set(spec.id, []);
+    }
+
+    const ambienceFiles = await listAudioFilesRecursive(SFX_AMBIENCE_DIR, false);
+    for (const abs of ambienceFiles) {
+      const profileId = matchAmbienceProfileForFile(abs, SFX_AMBIENCE_DIR);
+      if (profileId) {
+        foundByProfile.get(profileId)?.push({
+          file: path.relative(SFX_LIBRARY_DIR, abs).replace(/\\/g, '/'),
+          source: 'ambience',
+        });
+      }
+    }
+
+    const fallbackFiles = await listAudioFilesRecursive(SFX_LIBRARY_DIR, true);
+    for (const abs of fallbackFiles) {
+      const profileId = matchAmbienceProfileForFile(abs, SFX_LIBRARY_DIR);
+      if (profileId) {
+        const list = foundByProfile.get(profileId);
+        if (list && list.length === 0) {
+          list.push({
+            file: path.relative(SFX_LIBRARY_DIR, abs).replace(/\\/g, '/'),
+            source: 'sfx-library',
+          });
+        }
+      }
+    }
+
+    let readyCount = 0;
+    const profiles = AMBIENCE_PROFILE_SPECS.map((spec) => {
+      const matches = foundByProfile.get(spec.id) || [];
+      const ready = matches.length > 0;
+      if (ready) readyCount += 1;
+      return {
+        id: spec.id,
+        labelTr: spec.labelTr,
+        exampleFilename: spec.exampleFilename,
+        ready,
+        fileCount: matches.length,
+        primaryFile: matches[0]?.file ?? null,
+        source: matches[0]?.source ?? null,
+      };
+    });
+
+    return {
+      ok: true,
+      ambienceDir: 'sfx-library/ambience/',
+      readyCount,
+      totalProfiles: AMBIENCE_PROFILE_SPECS.length,
+      profiles,
+    };
+  }
+
+  app.get('/api/sfx/ambience-status', async (_req: Request, res: Response) => {
+    try {
+      const ambienceStatus = await scanAmbienceStatus();
+      res.json(ambienceStatus);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ortam sesi durumu okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   app.get('/api/sfx-library/status', async (_req: Request, res: Response) => {
     try {
-      const status = await scanSfxLibraryStatus();
+      const [status, ambienceStatus] = await Promise.all([
+        scanSfxLibraryStatus(),
+        scanAmbienceStatus(),
+      ]);
       res.json({
         ok: status.ok,
         totalCategories: status.totalCategories,
         readyCategories: status.readyCategories,
         totalFiles: status.totalFiles,
         categories: status.categories,
+        ambienceStatus,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'SFX kütüphanesi durumu okunamadı.';
@@ -26039,7 +26676,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      root: __dirname,
+      configFile: path.resolve(__dirname, 'vite.config.ts'),
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -26051,10 +26693,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     });
   }
 
-  const server = app.listen(PORT, '127.0.0.1', () => {
+  const server = app.listen(PORT, HOST, () => {
     studioLogger.apiOk(
       'server',
-      `Belgesel Kurgu Asistanı hazır → http://127.0.0.1:${PORT} (log: ${studioLogger.getTodayLogFileRelative()})`
+      `Belgesel Kurgu Asistanı hazır → http://${HOST}:${PORT} (log: ${studioLogger.getTodayLogFileRelative()})`
     );
   });
   server.on('error', (err: NodeJS.ErrnoException) => {

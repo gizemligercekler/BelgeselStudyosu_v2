@@ -4,6 +4,7 @@ import path from 'node:path';
 
 export type StudioKineticSubtitleMode = 'off' | 'highlights' | 'all';
 export type StudioBrandIntroPlacement = 'after_hook' | 'start';
+export type StudioAtmosphereFxMode = 'off' | 'subtle' | 'vivid';
 export type StudioLlmProviderMode =
   | 'gemini'
   | 'custom_openai'
@@ -20,11 +21,14 @@ export interface StudioDefaults {
   brandIntroEnabled: boolean;
   brandIntroSec: number;
   brandIntroPlacement?: StudioBrandIntroPlacement;
+  chapterPauseSec?: number;
   brandOutroEnabled: boolean;
   brandOutroSec: number;
   brandMusicEnabled: boolean;
   brandMusicDuckDb: number;
   youtubeCtaEnabled: boolean;
+  atmosphereFxMode?: StudioAtmosphereFxMode;
+  ambienceAudioEnabled?: boolean;
   zoomRate: number; // percent per second, e.g. 0.25 => 0.25%/sn (0.0025 decimal/sn)
   playerVolume: number; // 0..1
   playerMuted: boolean;
@@ -54,11 +58,14 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   brandIntroEnabled: true,
   brandIntroSec: 5,
   brandIntroPlacement: 'after_hook',
+  chapterPauseSec: 3,
   brandOutroEnabled: true,
   brandOutroSec: 10,
   brandMusicEnabled: true,
   brandMusicDuckDb: -24,
   youtubeCtaEnabled: true,
+  atmosphereFxMode: 'subtle',
+  ambienceAudioEnabled: true,
   zoomRate: 0.25,
   playerVolume: 1.0,
   playerMuted: false,
@@ -129,6 +136,12 @@ export function sanitizeStudioDefaultsPatch(
   if (obj.brandIntroPlacement === 'after_hook' || obj.brandIntroPlacement === 'start') {
     out.brandIntroPlacement = obj.brandIntroPlacement;
   }
+  if (obj.chapterPauseSec !== undefined) {
+    const n = Number(obj.chapterPauseSec);
+    if (Number.isFinite(n)) {
+      out.chapterPauseSec = Math.round(Math.max(0, Math.min(5, n)) * 10) / 10;
+    }
+  }
   if (typeof obj.brandOutroEnabled === 'boolean') {
     out.brandOutroEnabled = obj.brandOutroEnabled;
   }
@@ -143,6 +156,16 @@ export function sanitizeStudioDefaultsPatch(
   }
   if (typeof obj.youtubeCtaEnabled === 'boolean') {
     out.youtubeCtaEnabled = obj.youtubeCtaEnabled;
+  }
+  if (
+    obj.atmosphereFxMode === 'off' ||
+    obj.atmosphereFxMode === 'subtle' ||
+    obj.atmosphereFxMode === 'vivid'
+  ) {
+    out.atmosphereFxMode = obj.atmosphereFxMode;
+  }
+  if (typeof obj.ambienceAudioEnabled === 'boolean') {
+    out.ambienceAudioEnabled = obj.ambienceAudioEnabled;
   }
   if (obj.brandMusicDuckDb !== undefined) {
     const n = Number(obj.brandMusicDuckDb);
@@ -231,6 +254,10 @@ export function mergeWithStudioDefaults(
   merged.brandIntroSec =
     Math.round(clampNumber(merged.brandIntroSec, 3, 8, DEFAULT_STUDIO_DEFAULTS.brandIntroSec) * 10) /
     10;
+  merged.chapterPauseSec =
+    Math.round(
+      clampNumber(merged.chapterPauseSec, 0, 5, DEFAULT_STUDIO_DEFAULTS.chapterPauseSec ?? 3) * 10
+    ) / 10;
   merged.brandOutroSec =
     Math.round(
       clampNumber(merged.brandOutroSec, 5, 15, DEFAULT_STUDIO_DEFAULTS.brandOutroSec) * 10

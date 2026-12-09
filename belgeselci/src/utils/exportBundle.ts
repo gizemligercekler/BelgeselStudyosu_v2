@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import {
+  AtmosphereFxMode,
   BrandPackagingConfig,
   BuiltinMotionTemplate,
   CameraMotionType,
@@ -66,6 +67,8 @@ export interface ExportTimelinePayload {
   realSfxConfig?: RealSfxConfig;
   brandPackaging?: BrandPackagingConfig;
   youtubeCtaEnabled?: boolean;
+  atmosphereFxMode?: AtmosphereFxMode;
+  ambienceAudioEnabled?: boolean;
   scenes: Array<{
     id?: string;
     orderNumber: number;
@@ -303,7 +306,9 @@ export function buildTimelineJson(
   hasKineticSubtitles = false,
   brandPackaging?: BrandPackagingConfig,
   realSfxConfig?: RealSfxConfig,
-  youtubeCtaEnabled = true
+  youtubeCtaEnabled = true,
+  atmosphereFxMode: AtmosphereFxMode = 'subtle',
+  ambienceAudioEnabled = true
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -489,6 +494,8 @@ export function buildTimelineJson(
       ? { brandPackaging }
       : {}),
     youtubeCtaEnabled: youtubeCtaEnabled !== false,
+    atmosphereFxMode,
+    ambienceAudioEnabled: ambienceAudioEnabled !== false,
     scenes: scenes.map((sc, idx) => {
       const chMeta = sceneChapterMetaList[idx];
       const motionTemplate = sc.motionSpec?.template?.trim() || undefined;

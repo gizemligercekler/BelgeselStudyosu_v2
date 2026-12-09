@@ -154,6 +154,36 @@ export interface SfxLibraryStatusResponse {
   readyCategories: number;
   totalFiles: number;
   categories: SfxLibraryCategoryStatus[];
+  ambienceStatus?: AmbienceStatusResponse;
+}
+
+export type AtmosphereFxMode = 'off' | 'subtle' | 'vivid';
+
+export type AmbienceProfileId =
+  | 'fire'
+  | 'sea'
+  | 'river'
+  | 'storm'
+  | 'wind'
+  | 'temple'
+  | 'crowd';
+
+export interface AmbienceProfileStatus {
+  id: AmbienceProfileId;
+  labelTr: string;
+  exampleFilename: string;
+  ready: boolean;
+  fileCount: number;
+  primaryFile: string | null;
+  source: 'ambience' | 'sfx-library' | null;
+}
+
+export interface AmbienceStatusResponse {
+  ok: boolean;
+  ambienceDir: string;
+  readyCount: number;
+  totalProfiles: number;
+  profiles: AmbienceProfileStatus[];
 }
 
 export interface RealSfxEvent {
@@ -186,11 +216,13 @@ export interface BrandMusicTrackInfo {
 }
 
 export type BrandIntroPlacement = 'after_hook' | 'start';
+export type ChapterPauseSec = 0 | 2 | 3 | 4 | 5;
 
 export interface BrandPackagingConfig {
   introEnabled: boolean;
   introSec: number;
   introPlacement?: BrandIntroPlacement;
+  chapterPauseSec?: number;
   introVideoPath?: string | null;
   outroEnabled: boolean;
   outroSec: number;
@@ -211,6 +243,7 @@ export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
   introEnabled: false,
   introSec: 5,
   introPlacement: 'after_hook',
+  chapterPauseSec: 3,
   introVideoPath: null,
   outroEnabled: false,
   outroSec: 10,
@@ -236,11 +269,14 @@ export interface StudioDefaults {
   brandIntroEnabled: boolean;
   brandIntroSec: number;
   brandIntroPlacement?: BrandIntroPlacement;
+  chapterPauseSec?: number;
   brandOutroEnabled: boolean;
   brandOutroSec: number;
   brandMusicEnabled: boolean;
   brandMusicDuckDb: number;
   youtubeCtaEnabled: boolean;
+  atmosphereFxMode?: AtmosphereFxMode;
+  ambienceAudioEnabled?: boolean;
   zoomRate: number; // percent per second (0.25 => 0.25%/sn <=> 0.0025 decimal/sn)
   playerVolume: number; // 0..1
   playerMuted: boolean;
@@ -269,11 +305,14 @@ export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   brandIntroEnabled: true,
   brandIntroSec: 5,
   brandIntroPlacement: 'after_hook',
+  chapterPauseSec: 3,
   brandOutroEnabled: true,
   brandOutroSec: 10,
   brandMusicEnabled: true,
   brandMusicDuckDb: -24,
   youtubeCtaEnabled: true,
+  atmosphereFxMode: 'subtle',
+  ambienceAudioEnabled: true,
   zoomRate: 0.25,
   playerVolume: 1.0,
   playerMuted: false,
@@ -568,6 +607,8 @@ export interface TimelineScene {
   kineticSubtitleOverride?: KineticSubtitleSceneOverride;
   /** Provenance of stock/local candidates assigned to this scene (v4.1-A project-wide duplicate shield) */
   candidatesUsed?: SceneUsedCandidateMeta[];
+  /** Optional explicit atmosphere tag override (fire|sea|river|storm|wind|temple|crowd|none) */
+  atmosphereTag?: string;
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';
@@ -688,3 +729,98 @@ export interface PersistedSession {
   sfxTrack?: SfxEvent[];
   settings: EditorSettings;
 }
+
+// ---------------------------------------------------------------------------
+// v4.2-D: AI Forensic Quality Auditor Types
+// ---------------------------------------------------------------------------
+export type QualityAuditSeverity = 'critical' | 'warning';
+
+export type QualityAuditCategory =
+  | 'anachronism'
+  | 'iconography'
+  | 'turkish_text'
+  | 'visual_defect'
+  | 'weak_match'
+  | 'missing_media';
+
+export type QualityAuditScope = 'all' | 'custom_and_ai' | 'selected';
+
+export interface EraAnchorSheet {
+  genre: string;
+  era: string;
+  region: string;
+  allowedGarments: string[];
+  allowedArchitecture: string[];
+  allowedProps: string[];
+  forbiddenAnachronisms: string[];
+  iconographyRules: string[];
+  ambientPalette: string[];
+  generatedAt?: string;
+  modelUsed?: string;
+}
+
+export interface QualityAuditIssue {
+  id: string;
+  sceneIndex: number;
+  orderNumber?: number;
+  sceneTitle?: string;
+  severity: QualityAuditSeverity;
+  category: QualityAuditCategory;
+  visualObservation: string;
+  evidence: string;
+  fixHint: string;
+  source: 'local' | 'vision';
+  dismissed?: boolean;
+}
+
+export interface QualityAuditSkippedScene {
+  sceneIndex: number;
+  orderNumber?: number;
+  reason: string;
+}
+
+export interface QualityAuditStats {
+  totalScenes: number;
+  auditedScenes: number;
+  skippedScenes: number;
+  criticalCount: number;
+  warningCount: number;
+  dismissedCount: number;
+}
+
+export interface QualityAuditReport {
+  auditedAt: string;
+  scope: QualityAuditScope;
+  localOnly?: boolean;
+  eraAnchor: EraAnchorSheet | null;
+  stats: QualityAuditStats;
+  skippedScenes: QualityAuditSkippedScene[];
+  issues: QualityAuditIssue[];
+  partial?: boolean;
+  stoppedReason?: string;
+  errorCode?: string;
+  modelUsed?: string;
+}
+
+export interface QualityAuditProgress {
+  running: boolean;
+  checked: number;
+  total: number;
+  currentScene: number | null;
+  currentSceneTitle?: string;
+  stage?: string;
+  startedAt: number | null;
+  etaSec: number | null;
+  error: string | null;
+  errorCode: string | null;
+  cancelled: boolean;
+}
+
+export interface QualityAuditStateResponse {
+  ok: boolean;
+  projectSlug: string;
+  report: QualityAuditReport | null;
+  eraAnchor: EraAnchorSheet | null;
+  progress: QualityAuditProgress;
+}
+

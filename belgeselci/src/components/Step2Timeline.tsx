@@ -57,6 +57,7 @@ import {
   SceneMotionSpec,
   SfxEvent,
   StockMediaCandidate,
+  QualityAuditReport,
   StudioFlowSettings,
   SubtitleStyleConfig,
   TimelineScene,
@@ -112,6 +113,7 @@ import {
   AutoClassifyMediaIntakeResponse,
   autoFillProjectStock,
   fetchAiStudioBotStatus,
+  fetchQualityAuditState,
   fillMissingAiScenesFromArchive,
   fillShortVideoMultiClips,
   loadProjectTimeline,
@@ -142,6 +144,7 @@ import {
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 import { MotionEditorDrawer } from './MotionEditorDrawer';
 import { RetouchModalTab, VisualTextRetouchModal } from './VisualTextRetouchModal';
+import { QualityAuditModal } from './QualityAuditModal';
 import {
   notifyError,
   notifySuccess,
@@ -574,13 +577,34 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
   }, [externalMediaCacheBust]);
 
-  // Clean Studio Modals: 🎨 Görsel & Metin Rötuşları + 🧰 Gelişmiş Araçlar
+  // Clean Studio Modals: 🎨 Görsel & Metin Rötuşları + 🧰 Gelişmiş Araçlar + 🕵️ YZ Son Kontrol
   const [retouchModalOpen, setRetouchModalOpen] = useState(false);
   const [retouchInitialTab, setRetouchInitialTab] = useState<RetouchModalTab>('ai_images');
   const [advancedToolsOpen, setAdvancedToolsOpen] = useState(false);
   const [advancedToolsTab, setAdvancedToolsTab] = useState<
     'all' | 'media' | 'aibot' | 'motion_sfx' | 'timing_audio'
   >('all');
+  const [forensicAuditOpen, setForensicAuditOpen] = useState(false);
+  const [forensicAuditReport, setForensicAuditReport] = useState<QualityAuditReport | null>(null);
+
+  useEffect(() => {
+    const slug = projectSlug.trim();
+    if (!slug) {
+      setForensicAuditReport(null);
+      return;
+    }
+    let active = true;
+    void fetchQualityAuditState(slug)
+      .then((res) => {
+        if (active) setForensicAuditReport(res.report);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [projectSlug]);
+
+  const forensicCriticalCount = forensicAuditReport?.stats?.criticalCount ?? 0;
 
   const [isAutoFilling, setIsAutoFilling] = useState(false);
   const [isFillingMultiClips, setIsFillingMultiClips] = useState(false);
@@ -3064,15 +3088,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               )}
               <span className="truncate">Gelişmiş Araçlar</span>
             </span>
-            {(isAutoFilling ||
-              isFillingMultiClips ||
-              isRenderingAllMotion ||
-              isAiBotActive ||
-              isFillingAiFromArchive) && (
+            {isAutoFilling ||
+            isFillingMultiClips ||
+            isRenderingAllMotion ||
+            isAiBotActive ||
+            isFillingAiFromArchive ? (
               <span className="shrink-0 rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-semibold text-cyan-200">
                 Çalışıyor
               </span>
-            )}
+            ) : forensicCriticalCount > 0 ? (
+              <span className="shrink-0 rounded-full bg-rose-500/25 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                {forensicCriticalCount} kritik
+              </span>
+            ) : null}
           </button>
 
           {/* 4. 🎬 Dışa Aktar → */}
@@ -4550,6 +4578,23 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         onReattachLocalImages={() => reattachImagesInputRef.current?.click()}
       />
 
+      {/* 🕵️ YZ Adli Son Kontrol Denetimi Modalı (v4.2-D) */}
+      <QualityAuditModal
+        open={forensicAuditOpen}
+        projectSlug={projectSlug}
+        scenes={scenes}
+        editorSettings={editorSettings}
+        onClose={() => setForensicAuditOpen(false)}
+        onJumpToScene={(sceneIndex, orderNumber) => {
+          const target = scenes[sceneIndex];
+          jumpToTimelineScene({
+            sceneId: target?.id,
+            orderNumber: orderNumber ?? target?.orderNumber ?? sceneIndex + 1,
+          });
+        }}
+        onReportChange={setForensicAuditReport}
+      />
+
       {/* 🧰 Gelişmiş Araçlar Modalı (Kategorili Teknik Araçlar) */}
       {advancedToolsOpen && (
         <div
@@ -4731,6 +4776,23 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         YZ Görsel Editörü
                         {readyNaturalScenesCount > 0 ? ` (${readyNaturalScenesCount})` : ''}
                       </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={scenes.length === 0 || !projectSlug.trim()}
+                      onClick={() => {
+                        setAdvancedToolsOpen(false);
+                        setForensicAuditOpen(true);
+                      }}
+                      className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <span>🕵️ YZ Son Kontrol Denetimi</span>
+                      {forensicCriticalCount > 0 && (
+                        <span className="rounded-full bg-rose-500/30 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-100">
+                          {forensicCriticalCount}
+                        </span>
+                      )}
                     </button>
                   </div>
 
