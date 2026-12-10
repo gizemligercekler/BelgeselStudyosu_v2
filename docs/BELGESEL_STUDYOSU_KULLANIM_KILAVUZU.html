@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.4-C)</title>
+  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.5)</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -510,7 +510,7 @@
         <div class="brand-mark" aria-hidden="true">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu v2</h1>
-          <p>Bilge Kullanım Kılavuzu · v4.4-C</p>
+          <p>Bilge Kullanım Kılavuzu · v4.5</p>
         </div>
       </div>
 
@@ -558,7 +558,7 @@
 
       <!-- Hero -->
       <header class="hero">
-        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.4-C Yönetmen Rehberi</div>
+        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.5 Sıfır-Gürültü Yönetmen Rehberi</div>
         <h2>Sıfırdan Milyonluk YouTube Belgeseline: Kaybolmadan İlerleyen Bilge Rehber</h2>
         <p>
           Bu kılavuz, tek başınıza sinematik kalitede, dönemine sadık, yayın standardında (<code>-14.0 LUFS</code>,
@@ -690,6 +690,23 @@
               konuya kilitli değildir. Proje başında oluşan <code>EraAnchorSheet</code> tüm küratör, video ve QA
               motorlarına "hangi kıyafet/mimari serbest, hangisi yasak" anayasasını verir.
             </p>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-top:14px;">
+          <div class="card searchable">
+            <h3>✨ v4.4-D Yenilikleri: Akıllı Bölüm Hizalama &amp; Anında Atomik Kayıt</h3>
+            <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
+              <li><strong>Deepgram <code>transcript.json</code> Otomatik Türkçe Bölüm Hizalama:</strong> <code>render_v2.py</code> her bölüm başlığını cümleyi bölmeden önceki doğal nefes boşluğuna oturtur ve tam <strong>4 sn Chapter Swell</strong> müzik nefesini açar.</li>
+              <li><strong><code>02 Zaman Çizelgesi</code> Anında Atomik Kayıt:</strong> <code>YZ Resim</code> sahnelerinde <strong>🔍 Adayları Gör / Değiştir</strong> ile seçilen yeni görsel anında <code>timeline.json</code> içine atomik kaydedilir ve yeşil <strong>✓ Kaydedildi</strong> teyidi verir (F5 sonrası kaybolmaz).</li>
+            </ul>
+          </div>
+          <div class="card searchable">
+            <h3>🕵️ v4.5 Yenilikleri: Sıfır-Gürültü Adli Müfettiş &amp; UI Cilaları</h3>
+            <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
+              <li><strong>4 Sistemik Yanlış Alarm Kalkanı:</strong> Sahne Dönemi Egemenliği (<code>sceneEffectiveEra</code>), Belgesel B-Roll &amp; Soyut Metafor Kalkanı, Vision tek-harf <code>İ/I/Ö</code> &amp; No-Op (<code>'X' -&gt; 'X'</code>) yasağı + <strong>0-Kota Deterministik HTML Metin Denetçisi</strong> (<code>Lokal HTML</code>).</li>
+              <li><strong>Yeni Kontroller:</strong> <code>03 Dışa Aktar</code> üst sağında tam yüzeyi tıklanır belirgin <strong>🕵️ YZ Son Kontrolü Aç</strong> aksiyon butonu + rapor üstünde <strong>🗑️ Raporu Temizle</strong> (diskten kalıcı temizler).</li>
+            </ul>
           </div>
         </div>
 
@@ -1052,14 +1069,29 @@
             </thead>
             <tbody>
               <tr>
+                <td><strong>🕵️ YZ Son Kontrolü Aç / İncele →</strong></td>
+                <td>03 Dışa Aktar (Sağ Üst)</td>
+                <td>Tam yüzeyi tıklanır ana kontrol butonudur: rapor yoksa nötr/altın, temizse yeşil (<code>✅ Temiz</code>), bulgu varsa kırmızı/amber rozetle tek bakışta durum gösterir.</td>
+              </tr>
+              <tr>
                 <td><strong>🔍 Hızlı Lokal Ön-Tarama (0 Kota)</strong></td>
                 <td>Adli Son Kontrol Penceresi</td>
-                <td>Her düzenlemeden sonra sınırsız basın. Eksik medya, bayat HTML, ses, ritim ve MP4 sağlığını sıfır maliyetle ölçer.</td>
+                <td>Her düzenlemeden sonra sınırsız basın. Eksik medya, <strong>HTML yer tutucu/mojibake/İ-I bozuklukları (<code>Lokal HTML</code>)</strong>, bayat animasyon, ses, ritim ve MP4 sağlığını 0 maliyetle ölçer.</td>
               </tr>
               <tr>
                 <td><strong>✨ Tam YZ + Lokal Denetim</strong></td>
                 <td>Adli Son Kontrol Penceresi</td>
-                <td>Tüm görsel ve videolar yerleştiğinde, final render'dan hemen önce 1 kez çalıştırın.</td>
+                <td>Tüm görsel ve videolar yerleştiğinde, final render'dan hemen önce 1 kez çalıştırın. v4.5 Sıfır-Gürültü kalibrasyonu çok-dönemli sahneleri kendi dönemine göre yargılar ve B-Roll metaforlarını korur.</td>
+              </tr>
+              <tr>
+                <td><strong>☐ 🔄 Çıpayı yenile</strong></td>
+                <td>Adli Son Kontrol Penceresi</td>
+                <td>Rutin taramalarda <strong>kapalı</strong> bırakın (kayıtlı <code>era_anchor.json</code> 0 tokenle kullanılır). Yalnızca projenin dönem/kapsam yapısı değiştiyse işaretleyip Çıpa Kartını yeniden ürettirin.</td>
+              </tr>
+              <tr>
+                <td><strong>🗑️ Raporu Temizle</strong></td>
+                <td>Adli Son Kontrol · Rapor Üstü</td>
+                <td>Kayıtlı <code>qa_audit_report.json</code> dosyasını diskten kalıcı olarak siler ve <code>03 Dışa Aktar</code> butonunu nötr duruma döndürür (F5 yenilemede eski rapor geri gelmez).</td>
               </tr>
               <tr>
                 <td><strong>🤖 Güvenli Olanları Otomatik Düzelt</strong></td>
@@ -1122,7 +1154,7 @@
               <tr><td>01</td><td><code>01_era_anchor.md</code></td><td>Dinamik Dönem &amp; Alan Çıpa Kartı (<code>EraAnchorSheet</code>)</td></tr>
               <tr><td>02</td><td><code>02_scene_planner.md</code></td><td>İlk Sahne Planlaması &amp; Sinema v5 Master Kuralları</td></tr>
               <tr><td>03</td><td><code>03_curator.md</code></td><td>Medya Küratörü, Eleme Matrisi &amp; <code>Nano Banana 3</code> Yönlendirmesi</td></tr>
-              <tr><td>04</td><td><code>04_qa_auditor.md</code></td><td>8-Boyutlu Adli Son Kontrol (düşük alaka + 2-kare video + tipografi)</td></tr>
+              <tr><td>04</td><td><code>04_qa_auditor.md</code></td><td>8-Boyutlu Sıfır-Gürültü Adli Son Kontrol (v4.5: <code>sceneEffectiveEra</code>, B-Roll Kalkanı, Vision <code>İ/I</code> &amp; No-Op Yasağı)</td></tr>
               <tr><td>05</td><td><code>05_script_architect.md</code></td><td>Evrensel Belgesel Senaryo Mimarı</td></tr>
               <tr><td>06</td><td><code>06_youtube_packager.md</code></td><td>YouTube Yayın &amp; CTR Paketi (Saygılı Merak · 0 Hashtag)</td></tr>
               <tr><td>07</td><td><code>07_video_director.md</code></td><td><code>Gemini Omni 1.2 Flash</code> 16:9 Altın Sahne Video Promptu</td></tr>
@@ -1142,11 +1174,11 @@
           </div>
 
           <div class="card searchable">
-            <h3>🔊 <code>sfx-library/</code> Ses Düzeni (3 Katman)</h3>
+            <h3>🔊 <code>sfx-library/</code> Lokal Ses Kütüphanesi (3 Katman · 0 Sentetik Ses)</h3>
             <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
-              <li><code>sfx-library/ambience/</code>: <strong>7 ortam yatağı</strong> (rüzgar, çöl, taş mağara, yağmur, kalabalık, su, ateş/gece).</li>
-              <li><code>sfx-library/</code> (kök): <strong>4 Micro-SFX</strong> (geçiş whoosh, zarif chime, daktilo/tick, yumuşak riser).</li>
-              <li><code>sfx-library/events/</code>: Anlatımdaki özel olaylara (gök gürültüsü, kılıç, kalabalık vb.) otomatik oturan olay sesleri.</li>
+              <li><code>sfx-library/ambience/</code> (<strong>7/7</strong>): Temel ortam yatakları (<code>fire</code>, <code>sea</code>, <code>river</code>, <code>storm</code>, <code>wind</code>, <code>temple</code>, <code>crowd</code>).</li>
+              <li><code>sfx-library/</code> kök veya <code>sfx/</code> (<strong>4/4 Micro-SFX</strong>): <code>impact</code> (bölüm), <code>whoosh</code> (infografik), <code>click</code> (CTA), <code>reveal</code> (kanca sonrası intro).</li>
+              <li><code>sfx-library/events/</code> (<strong>Olay Sesleri</strong>): Örn. <code>vulture.mp3</code> / akbaba, <code>ezan.mp3</code>, <code>church_bell.mp3</code>, <code>horse.mp3</code>, <code>sword.mp3</code>. Öncelik <code>events/</code> klasöründedir; geriye dönük <code>vulture_hawk/</code>, <code>horses_caravan/</code>, <code>battle_clash/</code> alt klasörleri de yedek olarak tanınır (olumsuz bağlam kalkanı + 45 sn bekleme korunur).</li>
             </ul>
           </div>
         </div>
@@ -1165,16 +1197,29 @@
         </div>
 
         <div class="colab-alert searchable">
-          <h3 style="margin:0 0 8px;color:#fde68a;">⚡ Colab L4 (<code>qwen4:latest</code>) Kredi Tasarruf Rehberi</h3>
+          <h3 style="margin:0 0 8px;color:#fde68a;">⚡ Colab GPU (<code>qwen4:latest</code>) Pratik Rehberi &amp; Kredi Tasarrufu</h3>
           <p style="margin:0 0 8px;color:#fef3c7;">
             Ana LLM rotanız <code>gemini-4-hydrogen</code> → <code>Colab qwen4:latest</code> şeklindedir. Hydrogen yoğun
-            olduğunda Stüdyo otomatik olarak 90 saniyelik devre kesiciyle Colab L4 GPU'ya geçer.
+            olduğunda Stüdyo 90 saniyelik devre kesiciyle otomatik Colab'a geçer.
           </p>
+          <ul style="margin:0 0 10px 18px;padding:0;color:#fef3c7;font-size:13.5px;">
+            <li><strong>Neden <code>L4 (24 GB VRAM)</code> şarttır?</strong> <code>qwen4:latest</code> görsel+metin ağırlıkları <strong>~22 GB VRAM</strong> kullanır; <code>T4 (16 GB)</code> yetersiz kalır ve model CPU'ya taşarak çok yavaşlar veya bellek hatası verir.</li>
+            <li><strong>Colab yoğun saatte T4'e düşürürse pratik çözümler:</strong> 1) Üst menüden <code>Runtime → Change runtime type → L4 GPU</code> seçip tekrar bağlanın; 2) L4 doluysa geçici olarak <code>A100 → L4</code> geçişini deneyin; 3) <code>Runtime → Manage sessions</code> ekranından açık kalmış eski/boşta oturumları sonlandırın; 4) Türkiye saatiyle sabah erken veya gece saatlerinde L4 kota erişimi çok daha rahattır.</li>
+          </ul>
           <p style="margin:0;color:#ffe4e6;font-weight:700;">
-            🛑 İŞİNİZ BİTİNCE ASLA UNUTMAYIN: Google Colab üst menüsünden
+            🛑 İŞİNİZ BİTİNCE ALTIN KURAL: Google Colab üst menüsünden
             <code>Runtime → Disconnect and delete runtime</code> seçeneğine tıklayın! Tarayıcı sekmesini kapatmak GPU
             sayacını durdurmaz — bu tek tık kredilerinizi korur.
           </p>
+        </div>
+
+        <div class="card searchable">
+          <h3>🗺️ Sürüm Durumu &amp; Sıradaki Üretim Hedefleri (v4.5)</h3>
+          <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
+            <li><strong>Tamamlanan (v4.4-D + v4.5):</strong> Deepgram otomatik Türkçe bölüm hizalama (4 sn Chapter Swell), <code>YZ Resim</code> anında atomik kayıt, Sıfır-Gürültü QA kalibrasyonu + 0-Kota HTML metin denetçisi, <code>🗑️ Raporu Temizle</code>, kolay tıklanır <code>YZ Son Kontrol</code> aksiyon butonu ve <code>sfx-library/events/</code> + <code>vulture_hawk/</code> uyumu.</li>
+            <li><strong>Sıradaki Adım 1:</strong> Göbeklitepe Altın Final Render + <strong>📦 Yayın Paketi</strong>.</li>
+            <li><strong>Sıradaki Adım 2:</strong> Sıfırdan yeni belgesel — <em>«Baal kimdir, Baal'e nasıl iman edilirdi?»</em> (<code>v4.5</code> tam otonom akışıyla).</li>
+          </ul>
         </div>
       </section>
 
@@ -1342,10 +1387,13 @@
         </details>
 
         <details class="faq-item searchable">
-          <summary>14. Colab GPU kredim hızla tükeniyor — neyi unutuyorum?</summary>
+          <summary>14. Colab GPU kredim hızla tükeniyor veya Colab beni T4 (16 GB) GPU'ya düşürdüyse ne yapmalıyım?</summary>
           <div class="faq-body">
-            Sekmeyi kapatmak Colab L4 GPU'yu kapatmaz! Her çalışma sonunda mutlaka Colab üst menüsünden
-            <strong><code>Runtime → Disconnect and delete runtime</code></strong> tıklayın.
+            <code>qwen4:latest</code> yaklaşık <strong>22 GB VRAM</strong> gerektirir; <code>T4 (16 GB)</code> yetersizdir.
+            T4'e düştüyseniz <code>Runtime → Manage sessions</code> ile eski oturumları kapatıp
+            <code>Runtime → Change runtime type → L4 GPU</code> (veya geçici olarak A100 → L4) seçin; sakin sabah/gece
+            saatlerinde L4 daha kolay bulunur. İşiniz bitince sekmeyi kapatmak yetmez — mutlaka
+            <strong><code>Runtime → Disconnect and delete runtime</code></strong> tıklayın!
           </div>
         </details>
       </section>

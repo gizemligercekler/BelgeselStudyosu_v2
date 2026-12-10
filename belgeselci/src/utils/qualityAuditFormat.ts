@@ -189,7 +189,12 @@ export function formatQualityAuditReportForClipboard(params: {
       const title = issue.sceneTitle || scene?.cleanTitle || scene?.title || `Sahne #${orderNum}`;
       const sevLabel = issue.severity === 'critical' ? 'KRİTİK' : 'UYARI';
       const catLabel = CATEGORY_LABEL_TR[issue.category] || issue.category;
-      const srcLabel = issue.source === 'vision' ? 'YZ Vision' : 'Lokal';
+      const srcLabel =
+        issue.source === 'vision'
+          ? 'YZ Vision'
+          : issue.source === 'local_html'
+            ? 'Lokal HTML'
+            : 'Lokal';
       lines.push('');
       lines.push(`### Sahne #${orderNum} — ${title} [${sevLabel} · ${catLabel} · ${srcLabel}]`);
       lines.push(`- **YZ Ne Gördü?** ${issue.visualObservation}`);

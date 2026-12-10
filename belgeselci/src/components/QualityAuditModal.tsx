@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Trash2,
   Wrench,
   X,
   Zap,
@@ -39,6 +40,7 @@ import {
   auditRenderedOutputMp4Api,
   autoFixSafeQaApi,
   cancelQualityAudit,
+  clearQualityAuditReport,
   fetchQualityAuditState,
   fixQaSceneHtmlApi,
   revertQaBatchFixApi,
@@ -171,6 +173,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   const [showDismissed, setShowDismissed] = useState(false);
   const [togglingIssueIds, setTogglingIssueIds] = useState<Record<string, boolean>>({});
   const [copiedReport, setCopiedReport] = useState(false);
+  const [isClearingReport, setIsClearingReport] = useState(false);
   const [fixingIssueIds, setFixingIssueIds] = useState<Record<string, boolean>>({});
   const [revertingIssueIds, setRevertingIssueIds] = useState<Record<string, boolean>>({});
   const [applyingMediaKey, setApplyingMediaKey] = useState<string | null>(null);
@@ -550,6 +553,31 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
     if (!progress || !progress.total) return 0;
     return Math.min(100, Math.max(0, Math.round((progress.checked / progress.total) * 100)));
   }, [progress]);
+
+  const handleClearReport = async () => {
+    const slug = projectSlug.trim();
+    if (!slug || isClearingReport || isRunning) return;
+    setIsClearingReport(true);
+    setActionError(null);
+    try {
+      const res = await clearQualityAuditReport(slug);
+      setReport(null);
+      setProgress(res.progress || null);
+      if (res.eraAnchor) setEraAnchor(res.eraAnchor);
+      setCopiedReport(false);
+      setAutoFixResult(null);
+      setBatchRevertedMsg(null);
+      setManualMp4Audit(null);
+      setIssueFixRecords({});
+      setIssueMediaSuggestions({});
+      setIssueInlineErrors({});
+      onReportChange?.(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Rapor temizlenemedi.');
+    } finally {
+      setIsClearingReport(false);
+    }
+  };
 
   const handleCopyReport = async () => {
     if (!report) return;
@@ -987,6 +1015,21 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                       </>
                     )}
                   </button>
+
+                  <button
+                    type="button"
+                    disabled={isClearingReport || isRunning}
+                    onClick={() => void handleClearReport()}
+                    title="Kayıtlı son kontrol raporunu diskten temizle"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/30 bg-[#0B0F17] px-2.5 py-1 text-[11px] font-semibold text-rose-200/90 transition-colors hover:border-rose-400/55 hover:bg-rose-950/35 hover:text-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isClearingReport ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-rose-300" />
+                    ) : (
+                      <Trash2 className="h-3 w-3 text-rose-300" />
+                    )}
+                    <span>{isClearingReport ? 'Temizleniyor...' : '🗑️ Raporu Temizle'}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1230,8 +1273,18 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                               {cat.label}
                             </span>
 
-                            <span className="rounded border border-white/[0.08] bg-[#0B0F17] px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
-                              {issue.source === 'vision' ? 'YZ Vision' : 'Lokal'}
+                            <span
+                              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                issue.source === 'local_html'
+                                  ? 'border-sky-400/35 bg-sky-500/15 text-sky-200'
+                                  : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8]'
+                              }`}
+                            >
+                              {issue.source === 'vision'
+                                ? 'YZ Vision'
+                                : issue.source === 'local_html'
+                                  ? 'Lokal HTML (0 Kota)'
+                                  : 'Lokal'}
                             </span>
 
                             <span className="truncate text-xs font-medium text-[#E2E8F0]">

@@ -809,7 +809,8 @@ export interface QualityAuditIssue {
   visualObservation: string;
   evidence: string;
   fixHint: string;
-  source: 'local' | 'vision';
+  source: 'local' | 'local_html' | 'vision';
+  sceneEffectiveEra?: string;
   dismissed?: boolean;
 }
 

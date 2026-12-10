@@ -4027,6 +4027,34 @@ export async function cancelQualityAudit(projectSlug: string): Promise<{
   return result.data;
 }
 
+export async function clearQualityAuditReport(projectSlug: string): Promise<{
+  ok: boolean;
+  projectSlug: string;
+  cleared: boolean;
+  existed: boolean;
+  report: null;
+  eraAnchor: EraAnchorSheet | null;
+  progress: QualityAuditProgress;
+}> {
+  const result = await runSingleFetch<{
+    ok: boolean;
+    projectSlug: string;
+    cleared: boolean;
+    existed: boolean;
+    report: null;
+    eraAnchor: EraAnchorSheet | null;
+    progress: QualityAuditProgress;
+  }>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/qa-audit`,
+    { method: 'DELETE' },
+    'YZ Son Kontrol raporunu temizleme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 export async function toggleQualityAuditIssueDismissed(
   projectSlug: string,
   issueId: string,

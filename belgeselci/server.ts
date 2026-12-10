@@ -88,6 +88,7 @@ import {
   auditRenderedOutputMp4,
   autoFixSafeQualityAuditIssues,
   cancelQualityAuditJob,
+  clearQualityAuditReport,
   ensureEraAnchorSheet,
   extractSceneAuditFrame,
   extractSceneAuditFrames,
@@ -25455,6 +25456,44 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       res.status(500).json({ error: msg });
     }
   });
+
+  const handleClearQaAuditReport = async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const result = await clearQualityAuditReport({
+        projectDir,
+        projectSlug: rawSlug,
+      });
+      const { eraAnchor } = await readQualityAuditState(projectDir);
+      const progress = getQualityAuditProgress(rawSlug);
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        cleared: result.cleared,
+        existed: result.existed,
+        report: null,
+        eraAnchor,
+        progress,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'QA denetim raporu temizlenemedi.';
+      res.status(500).json({ error: msg });
+    }
+  };
+
+  app.delete('/api/projects/:slug/qa-audit', handleClearQaAuditReport);
+  app.post('/api/projects/:slug/qa-audit/clear', handleClearQaAuditReport);
 
   app.post('/api/projects/:slug/qa-audit/start', async (req: Request, res: Response) => {
     try {

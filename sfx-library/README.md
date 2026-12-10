@@ -12,7 +12,10 @@ Bu klasör, Belgesel Stüdyosu v2 için **gerçek `.mp3` / `.wav` / `.ogg` / `.m
 ## Nasıl Eklenir?
 
 1. **Arayüzden (Önerilen):** `03 Dışa Aktar` → **🔊 Gerçek Sinematik SFX** → **📂 SFX Kütüphanesi (X/16 hazır)** penceresini açıp istediğiniz kategoriye tek tıkla `.mp3/.wav` yükleyebilir, dinleyebilir ve silebilirsiniz.
-2. **Manuel Klasörden:** İndirdiğiniz gerçek SFX dosyalarını doğrudan aşağıdaki kategori klasörlerine kopyalayın.
+2. **Manuel Klasörden:** İndirdiğiniz gerçek SFX dosyalarını doğrudan ilgili klasörlere kopyalayın:
+   - `sfx-library/ambience/` → 7 temel ortam katmanı (`fire`, `sea`, `river`, `storm`, `wind`, `temple`, `crowd`).
+   - `sfx-library/` (kök) veya `sfx-library/sfx/` → 4 evrensel Micro-SFX (`impact` bölüm geçişi, `whoosh` infografik, `click` CTA, `reveal` kanca sonrası intro).
+   - `sfx-library/events/` → Özel kültürel & doğa olay sesleri (örn. `vulture.mp3` / `akbaba.wav`, `ezan.mp3`, `church_bell.mp3`, `horse.mp3`, `sword.mp3`). Öncelik daima `events/` klasöründedir; geriye dönük uyumluluk için `vulture_hawk/`, `horses_caravan/`, `battle_clash/` gibi önceden hazırlanmış alt klasörler de yedek olarak taranır (olumsuz bağlam kalkanı + 45 sn bekleme + 0 sentetik ses korunur).
 
 ## 16 Standart Kategori
 

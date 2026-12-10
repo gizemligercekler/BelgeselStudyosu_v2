@@ -656,38 +656,100 @@ def _resolve_event_entry_for_file(fpath: Path) -> dict[str, Any] | None:
     }
 
 
+_LEGACY_EVENT_SUBFOLDER_CONCEPTS: tuple[tuple[str, str], ...] = (
+    ("vulture_hawk", "vulture"),
+    ("horses_caravan", "horse"),
+    ("battle_clash", "sword"),
+    ("thunder_storm", "thunder"),
+    ("bells_chimes", "church_bell"),
+    ("drums_percussion", "war_drum"),
+)
+
+
+def _build_catalog_entry_for_concept(concept: str, fpath: Path) -> dict[str, Any] | None:
+    for item in EVENT_SFX_CATALOG:
+        if item["concept"] == concept:
+            return {
+                "concept": item["concept"],
+                "path": fpath,
+                "terms": tuple(
+                    _fold_ascii_lower(t) for t in item["text_terms"] if _fold_ascii_lower(t)
+                ),
+            }
+    return None
+
+
 def discover_event_sfx_library(sfx_root: Path | str) -> list[dict[str, Any]]:
     """
-    Discovers ONLY real existing non-empty local audio files inside `sfx-library/events/`.
+    Discovers ONLY real existing non-empty local audio files for cultural & nature
+    Event SFX with strict priority:
+      1) `sfx-library/events/` (primary canonical folder)
+      2) Backward-compatible legacy event subfolders (e.g. `sfx-library/vulture_hawk/`,
+         `horses_caravan/`, `battle_clash/`) ONLY for concepts not already covered by `events/`.
     Zero synthesis, zero randomness, deterministic alphabetical ordering.
-    Returns empty list cleanly if `events/` does not exist or has 0 audio files.
+    Returns empty list cleanly if no matching real audio files exist.
     """
-    events_dir = Path(sfx_root) / "events"
-    if not events_dir.exists() or not events_dir.is_dir():
+    root = Path(sfx_root)
+    if not root.exists() or not root.is_dir():
         return []
 
     discovered: list[dict[str, Any]] = []
     seen_concepts: set[str] = set()
 
-    for entry in sorted(events_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
-        if not entry.is_file():
-            continue
-        if entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
-            continue
-        try:
-            if entry.stat().st_size <= 0:
+    # Pass 1 (Highest priority): sfx-library/events/
+    events_dir = root / "events"
+    if events_dir.exists() and events_dir.is_dir():
+        for entry in sorted(events_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
+            if not entry.is_file():
                 continue
-        except OSError:
-            continue
+            if entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
+                continue
+            try:
+                if entry.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
 
-        resolved = _resolve_event_entry_for_file(entry)
-        if resolved is None:
+            resolved = _resolve_event_entry_for_file(entry)
+            if resolved is None:
+                continue
+            concept = str(resolved["concept"])
+            if concept in seen_concepts:
+                continue
+            seen_concepts.add(concept)
+            discovered.append(resolved)
+
+    # Pass 2 (Backward-compatible fallback): legacy event subfolders such as vulture_hawk/
+    for folder_name, fallback_concept in _LEGACY_EVENT_SUBFOLDER_CONCEPTS:
+        if fallback_concept in seen_concepts:
             continue
-        concept = str(resolved["concept"])
-        if concept in seen_concepts:
+        legacy_dir = root / folder_name
+        if not legacy_dir.exists() or not legacy_dir.is_dir():
             continue
-        seen_concepts.add(concept)
-        discovered.append(resolved)
+        for entry in sorted(legacy_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
+            if not entry.is_file():
+                continue
+            if entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
+                continue
+            try:
+                if entry.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+
+            resolved = _resolve_event_entry_for_file(entry)
+            if resolved is None or str(resolved["concept"]) not in {
+                c["concept"] for c in EVENT_SFX_CATALOG
+            }:
+                resolved = _build_catalog_entry_for_concept(fallback_concept, entry)
+            if resolved is None:
+                continue
+            concept = str(resolved["concept"])
+            if concept in seen_concepts:
+                continue
+            seen_concepts.add(concept)
+            discovered.append(resolved)
+            break
 
     return discovered
 

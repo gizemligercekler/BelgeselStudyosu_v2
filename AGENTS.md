@@ -1,4 +1,4 @@
-# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.4-B)
+# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.5)
 
 Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (AI Studio Apps Neon) için bağlayıcı tek kaynaktır.
 
@@ -10,18 +10,18 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 - `harnesses/`: Belgesel YZ pipeline'ı için 8 token-optimum evrensel harness (`01_era_anchor.md` .. `08_music_director.md`) — yükleyici: `belgeselci/server/harnessLoader.ts`.
 - `studyoyu_baslat.bat`: Windows tek-tık yerel başlatıcı (`belgeselci/` içinde `npm run dev` + `http://localhost:3000`).
 
-### Evrensel Harness Envanteri (v4.4-B · `getHarnessStats()`)
+### Evrensel Harness Envanteri (v4.5 · `getHarnessStats()`)
 | # | Dosya | Görev | Tahmini Token |
 |---|-------|-------|---------------|
 | 01 | `harnesses/01_era_anchor.md` | Dinamik Dönem & Alan Çıpa Kartı (`EraAnchorSheet`) | ~637 |
 | 02 | `harnesses/02_scene_planner.md` | İlk Sahne Planlaması & Sinema v5 Master Kuralları | ~575 |
 | 03 | `harnesses/03_curator.md` | Medya Küratörü, Eleme Matrisi & `Nano Banana 3` Yönlendirmesi | ~509 |
-| 04 | `harnesses/04_qa_auditor.md` | 2 Aşamalı Adli Son Kontrol (Forensic QA) | ~916 |
+| 04 | `harnesses/04_qa_auditor.md` | 8-Boyutlu Sıfır-Gürültü Adli Son Kontrol (`sceneEffectiveEra` · B-Roll Kalkanı · `İ/I` & No-Op Yasağı) | ~1.137 |
 | 05 | `harnesses/05_script_architect.md` | Evrensel Belgesel Senaryo Mimarı (`ScriptArchitect`) | ~1.345 |
 | 06 | `harnesses/06_youtube_packager.md` | YouTube Yayın & CTR Paketleme Mimarı (Saygılı Merak · 0 Hashtag · `Nano Banana 3`) | ~953 |
 | 07 | `harnesses/07_video_director.md` | Evrensel Video Yönetmeni & `Gemini Omni 1.2 Flash` 16:9 Altın Sahne Promptu | ~587 |
 | 08 | `harnesses/08_music_director.md` | Evrensel Belgesel Müziği Yönetmeni (Lyria / Suno / Udio · 200Hz–4kHz Koruma) | ~619 |
-| — | **Toplam (01–08)** | **Tüm pipeline harness'ları** | **~6.141** |
+| — | **Toplam (01–08)** | **Tüm pipeline harness'ları** | **~6.362** |
 
 ## 2. Kırmızı Çizgiler (İstisnasız)
 - **Gerçek Veri Dokunulmazlığı:** `projects/gobeklitepe_belgeseli/` ve `media-library/` içindeki gerçek proje/medya dosyalarına ASLA dokunma, değiştirme veya silme.
@@ -41,3 +41,7 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 3. `projects/` ve `media-library/` dokunulmazlığı doğrulanır.
 4. Git erişimi varsa: `git status` → `git add -A` → `git commit -m "<özet>"` → `git push origin main` + yeni commit hash raporu.
 5. Bulut AI Studio ortamında `git push` yetkisi yoksa bunu açıkça bildir; değişen/eklenen dosyaların tam listesini ve doğrulama sonuçlarını sun (kullanıcı UI GitHub Sync ile staging repoya senkronlar).
+
+## 4. Sürüm & Yol Haritası Özeti (`v4.5`)
+- **Tamamlanan (`v4.4-D` + `v4.5`):** Deepgram `transcript.json` otomatik Türkçe bölüm hizalama (4 sn Chapter Swell), `YZ Resim` anında atomik kayıt (`✓ Kaydedildi`), Sıfır-Gürültü QA kalibrasyonu (`04_qa_auditor.md` + `postFilterVisionIssues` + 0-kota `local_html` HTML metin denetçisi), `DELETE /api/projects/:slug/qa-audit` + `🗑️ Raporu Temizle`, kolay tıklanır `YZ Son Kontrol` aksiyon butonu, `sfx-library/events/` + `vulture_hawk/` uyumu ve `v4.5` çevrimdışı resimli kılavuz.
+- **Sıradaki Adımlar:** (1) Göbeklitepe Altın Final Render + `📦 Yayın Paketi`, (2) Sıfırdan yeni belgesel: **"Baal kimdir, Baal'e nasıl iman edilirdi?"** (`v4.5` tam otonom akışıyla).

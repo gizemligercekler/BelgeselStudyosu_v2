@@ -72,7 +72,8 @@ export interface QualityAuditIssue {
   visualObservation: string;
   evidence: string;
   fixHint: string;
-  source: 'local' | 'vision';
+  source: 'local' | 'local_html' | 'vision';
+  sceneEffectiveEra?: string;
   dismissed?: boolean;
 }
 
@@ -495,7 +496,7 @@ function normalizeForKey(value: string): string {
 export function buildQualityIssueId(params: {
   sceneIndex: number;
   category: QualityAuditCategory;
-  source: 'local' | 'vision';
+  source: 'local' | 'local_html' | 'vision';
   evidence: string;
 }): string {
   const digest = crypto
@@ -564,13 +565,14 @@ function dedupeAndSortIssues(
       continue;
     }
 
-    // Prefer critical over warning, and vision over local when both report the same evidence
+    // Prefer critical over warning, and deterministic local_html / vision over generic local
     const severityRank = (s: QualityAuditSeverity) => (s === 'critical' ? 2 : 1);
+    const sourceRank = (src: QualityAuditIssue['source']) =>
+      src === 'local_html' ? 3 : src === 'vision' ? 2 : 1;
     const shouldReplace =
       severityRank(candidate.severity) > severityRank(existing.severity) ||
       (severityRank(candidate.severity) === severityRank(existing.severity) &&
-        candidate.source === 'vision' &&
-        existing.source === 'local');
+        sourceRank(candidate.source) > sourceRank(existing.source));
 
     if (shouldReplace) {
       byKey.set(key, {
@@ -1166,14 +1168,142 @@ export async function ensureEraAnchorSheet(params: {
 // 2. Zero-Quota Local Deterministic Pre-Checks (`runLocalPreChecks`)
 // ---------------------------------------------------------------------------
 
-function extractVisibleTextFromHtml(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<[^>]+>/g, ' ')
+function decodeBasicHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>');
+}
+
+export function extractVisibleTextFromHtml(html: string): string {
+  return decodeBasicHtmlEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  )
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const HTML_ENGLISH_PLACEHOLDER_PATTERNS: Array<{ label: string; re: RegExp }> = [
+  { label: 'Lorem ipsum', re: /\bLorem\s+ipsum\b/i },
+  { label: 'Placeholder', re: /\bPlaceholder\b/i },
+  { label: 'Insert text', re: /\bInsert\s+text(?:\s+here)?\b/i },
+  { label: 'Subtitle here', re: /\bSubtitle\s+here\b/i },
+  { label: 'Your title here', re: /\bYour\s+title(?:\s+here)?\b/i },
+  { label: 'Sample text', re: /\bSample\s+text\b/i },
+  { label: 'Add caption', re: /\bAdd\s+caption\b/i },
+  { label: 'Chapter Title', re: /\bChapter\s+Title\b/i },
+  { label: 'Scene Title', re: /\bScene\s+Title\b/i },
+  { label: 'Step N', re: /\bStep\s+[1-9]\b/ },
+  { label: 'Slide N', re: /\bSlide\s+[1-9]\b/ },
+  { label: 'Coming soon', re: /\bComing\s+soon\b/i },
+];
+
+const HTML_MOJIBAKE_REGEX =
+  /(?:Ã§|Ã‡|ÄŸ|Äž|ÅŸ|Åž|Ã¼|Ãœ|Ã¶|Ã–|Ä±|Ä°|Ã¢|Ã®|Ã»|â€™|â€œ|â€\x9d|â€”|ï¿½|\uFFFD)/g;
+
+// Zero-false-positive patterns for broken JS toUpperCase()/ASCII-I Turkish corruptions.
+// Explicitly avoids valid dotless-I words (Irak, Irmak, Işık, Isı, Ilıca, Iğdır, Isparta, Irk).
+const HTML_BROKEN_TURKISH_I_REGEX =
+  /\b(?:I(?:erleşik\p{L}*|erleşim\p{L}*|badet(?:hane\p{L}*)?|nanç\p{L}*|nsan\p{L}*|lk\p{L}*|çin|kinci\p{L}*|lahi\p{L}*|şaret\p{L}*|sim\p{L}*|slam\p{L}*|mparator\p{L}*|konografi\p{L}*|nşa\p{L}*|letişim\p{L}*|ktidar\p{L}*|htimal\p{L}*|leri\p{L}*|çeri\p{L}*|zmir\p{L}*|stanbul\p{L}*|skender\p{L}*)|i[A-ZÇĞÖŞÜ]{2,})\b/gu;
+
+export function auditHtmlVisibleTextDeterministic(params: {
+  htmlContent: string;
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+}): QualityAuditIssue[] {
+  const visibleText = extractVisibleTextFromHtml(params.htmlContent);
+  if (!visibleText) return [];
+
+  const found: QualityAuditIssue[] = [];
+
+  // 1) English placeholder / template leftovers
+  const placeholderMatches: string[] = [];
+  for (const pat of HTML_ENGLISH_PLACEHOLDER_PATTERNS) {
+    const m = visibleText.match(pat.re);
+    if (m) placeholderMatches.push(m[0]);
+  }
+  if (placeholderMatches.length > 0) {
+    const uniq = Array.from(new Set(placeholderMatches)).slice(0, 4);
+    const evidence = `HTML görünür metninde İngilizce yer tutucu / şablon artığı tespit edildi: ${uniq.join(', ')}`;
+    found.push({
+      id: buildQualityIssueId({
+        sceneIndex: params.sceneIndex,
+        category: 'turkish_text',
+        source: 'local_html',
+        evidence,
+      }),
+      sceneIndex: params.sceneIndex,
+      orderNumber: params.orderNumber,
+      sceneTitle: params.sceneTitle,
+      severity: 'critical',
+      category: 'turkish_text',
+      visualObservation: `HTML animasyonunda çevrilmemiş İngilizce şablon metni var (${uniq.join(', ')}).`,
+      evidence,
+      fixHint:
+        'HTML kaynağındaki İngilizce yer tutucu metinleri sahneye uygun Türkçe başlık/etiketlerle değiştirin.',
+      source: 'local_html',
+    });
+  }
+
+  // 2) Turkish UTF-8 mojibake / encoding corruption
+  const mojibakeMatches = visibleText.match(HTML_MOJIBAKE_REGEX);
+  if (mojibakeMatches && mojibakeMatches.length > 0) {
+    const uniq = Array.from(new Set(mojibakeMatches)).slice(0, 5);
+    const evidence = `HTML görünür metninde Türkçe karakter kodlama bozulması (mojibake) tespit edildi: ${uniq.join(', ')}`;
+    found.push({
+      id: buildQualityIssueId({
+        sceneIndex: params.sceneIndex,
+        category: 'turkish_text',
+        source: 'local_html',
+        evidence,
+      }),
+      sceneIndex: params.sceneIndex,
+      orderNumber: params.orderNumber,
+      sceneTitle: params.sceneTitle,
+      severity: 'critical',
+      category: 'turkish_text',
+      visualObservation: `Animasyon metninde bozuk Türkçe karakter dizileri görünüyor (${uniq.join(', ')}).`,
+      evidence,
+      fixHint:
+        'HTML dosyasını UTF-8 olarak kaydedip bozuk karakterleri (ç, ğ, ş, ü, ö, ı, İ) düzeltin.',
+      source: 'local_html',
+    });
+  }
+
+  // 3) Obvious broken Turkish I/i casing from ASCII toUpperCase() bugs
+  const brokenIMatches = visibleText.match(HTML_BROKEN_TURKISH_I_REGEX);
+  if (brokenIMatches && brokenIMatches.length > 0) {
+    const uniq = Array.from(new Set(brokenIMatches)).slice(0, 4);
+    const evidence = `HTML görünür metninde hatalı Türkçe İ/I harf dönüşümü tespit edildi: ${uniq.join(', ')}`;
+    found.push({
+      id: buildQualityIssueId({
+        sceneIndex: params.sceneIndex,
+        category: 'turkish_text',
+        source: 'local_html',
+        evidence,
+      }),
+      sceneIndex: params.sceneIndex,
+      orderNumber: params.orderNumber,
+      sceneTitle: params.sceneTitle,
+      severity: 'critical',
+      category: 'turkish_text',
+      visualObservation: `Animasyon metninde Türkçe İ/I dönüşüm hatası var (${uniq.join(', ')}).`,
+      evidence,
+      fixHint:
+        'Bozuk Türkçe kelimeleri doğru İ/I harfleriyle düzeltin ve JavaScript tarafında toLocaleUpperCase("tr-TR") kullanın.',
+      source: 'local_html',
+    });
+  }
+
+  return found;
 }
 
 const CSS_CIRCLE_RADIUS_REGEX = /border-radius\s*:\s*(?:50%|100%|999\d*px)(?![0-9a-zA-Z%])/i;
@@ -1341,7 +1471,18 @@ export async function runLocalPreChecks(params: {
     if (htmlContent) {
       const visibleText = extractVisibleTextFromHtml(htmlContent);
 
-      // Check 1: English archival labels (ARCHIVAL RECORD, Fig. 1, Figure, Museum plaque)
+      // Check 1a: 0-Quota Deterministic HTML Text Auditor (placeholders, mojibake, broken Turkish I/i)
+      const deterministicHtmlTextIssues = auditHtmlVisibleTextDeterministic({
+        htmlContent,
+        sceneIndex,
+        orderNumber,
+        sceneTitle,
+      });
+      if (deterministicHtmlTextIssues.length > 0) {
+        issues.push(...deterministicHtmlTextIssues);
+      }
+
+      // Check 1b: English archival labels (ARCHIVAL RECORD, Fig. 1, Figure, Museum plaque)
       const matchedLabels: string[] = [];
       for (const pat of ENGLISH_ARCHIVE_LABEL_PATTERNS) {
         const m = visibleText.match(pat.re) || htmlContent.match(pat.re);
@@ -1356,7 +1497,7 @@ export async function runLocalPreChecks(params: {
           id: buildQualityIssueId({
             sceneIndex,
             category: 'turkish_text',
-            source: 'local',
+            source: 'local_html',
             evidence,
           }),
           sceneIndex,
@@ -1368,7 +1509,7 @@ export async function runLocalPreChecks(params: {
           evidence,
           fixHint:
             'custom_html içindeki İngilizce etiketleri Türkçe karşılıklarıyla değiştirin veya tamamen kaldırın.',
-          source: 'local',
+          source: 'local_html',
         });
       }
 
@@ -2194,12 +2335,42 @@ export async function runDeterministicPreAudit(params: {
       ? 'warn'
       : 'ok';
 
-  // 4) Ambience (X/7) & Micro-SFX (X/4) & Events Forecast
+  // 4) Ambience (X/7) & Micro-SFX (X/4) & Events Forecast (events/ priority + legacy subfolder fallback)
   const defaultSfxDir = path.resolve(process.cwd(), '..', 'sfx-library');
   const effectiveSfxDir = params.sfxLibraryDir || (fs.existsSync(defaultSfxDir) ? defaultSfxDir : '');
   const ambienceFiles = effectiveSfxDir ? scanAudioFilesInDir(path.join(effectiveSfxDir, 'ambience')) : [];
   const rootMicroSfxFiles = effectiveSfxDir ? scanAudioFilesInDir(effectiveSfxDir) : [];
   const eventFiles = effectiveSfxDir ? scanAudioFilesInDir(path.join(effectiveSfxDir, 'events')) : [];
+
+  const LEGACY_EVENT_SUBFOLDER_CONCEPTS: Array<{ dir: string; concept: string; aliases: string[] }> = [
+    { dir: 'vulture_hawk', concept: 'vulture', aliases: ['vulture', 'akbaba', 'hawk'] },
+    { dir: 'horses_caravan', concept: 'horse', aliases: ['horse', 'horses', 'gallop', 'at_nal', 'suvari'] },
+    { dir: 'battle_clash', concept: 'sword', aliases: ['sword', 'swords', 'kilic', 'blade'] },
+    { dir: 'thunder_storm', concept: 'thunder', aliases: ['thunder', 'gokgurultusu', 'simsek', 'lightning'] },
+    { dir: 'bells_chimes', concept: 'church_bell', aliases: ['church_bell', 'church', 'kilise', 'bell', 'can'] },
+    { dir: 'drums_percussion', concept: 'war_drum', aliases: ['war_drum', 'davul', 'drum', 'drums', 'mehter'] },
+  ];
+
+  const coveredEventConcepts = new Set<string>();
+  for (const fname of eventFiles) {
+    const lower = fname.toLowerCase();
+    for (const item of LEGACY_EVENT_SUBFOLDER_CONCEPTS) {
+      if (item.aliases.some((alias) => lower.includes(alias))) {
+        coveredEventConcepts.add(item.concept);
+      }
+    }
+  }
+  let legacyFallbackEventCount = 0;
+  if (effectiveSfxDir) {
+    for (const item of LEGACY_EVENT_SUBFOLDER_CONCEPTS) {
+      if (coveredEventConcepts.has(item.concept)) continue;
+      const legacyFiles = scanAudioFilesInDir(path.join(effectiveSfxDir, item.dir));
+      if (legacyFiles.length > 0) {
+        coveredEventConcepts.add(item.concept);
+        legacyFallbackEventCount += 1;
+      }
+    }
+  }
 
   const matchedAmbienceSlots = new Set<string>();
   for (const fname of ambienceFiles) {
@@ -2209,7 +2380,7 @@ export async function runDeterministicPreAudit(params: {
   }
   const ambienceCount = Math.min(7, matchedAmbienceSlots.size || ambienceFiles.length);
   const microSfxCount = Math.min(4, rootMicroSfxFiles.length);
-  const eventsCount = eventFiles.length;
+  const eventsCount = eventFiles.length + legacyFallbackEventCount;
   const sfxStatus: 'ok' | 'warn' = ambienceCount >= 4 && microSfxCount >= 2 ? 'ok' : 'warn';
 
   // 5) Visual Pacing Radar (35+ sn static scene / run warning)
@@ -2455,6 +2626,11 @@ function normalizeVisionIssue(
   const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
   const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
 
+  const sceneEffectiveEra =
+    typeof raw.sceneEffectiveEra === 'string' && raw.sceneEffectiveEra.trim().length > 0
+      ? raw.sceneEffectiveEra.trim().slice(0, 80)
+      : undefined;
+
   return {
     id: buildQualityIssueId({
       sceneIndex,
@@ -2471,7 +2647,294 @@ function normalizeVisionIssue(
     evidence: evidence || visualObservation,
     fixHint,
     source: 'vision',
+    ...(sceneEffectiveEra ? { sceneEffectiveEra } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 4b. v4.5 Zero-Noise Vision Post-Filter (`postFilterVisionIssues`)
+// ---------------------------------------------------------------------------
+
+interface ExtractedCorrectionPair {
+  left: string;
+  right: string;
+}
+
+const TURKISH_CASE_SUFFIX_RE =
+  /['’](?:yi|yı|yu|yü|ni|nı|nu|nü|i|ı|u|ü|de|da|te|ta|den|dan|ten|tan|ye|ya|e|a|in|ın|un|ün|nin|nın|nun|nün)$/i;
+
+function normalizeCorrectionToken(raw: string): string {
+  return raw
+    .normalize('NFC')
+    .replace(/^[\s"'`«»„“”‘’()[\].,;:!?]+|[\s"'`«»„“”‘’()[\].,;:!?]+$/g, '')
+    .replace(TURKISH_CASE_SUFFIX_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractCorrectionPairsFromText(text: string): ExtractedCorrectionPair[] {
+  const pairs: ExtractedCorrectionPair[] = [];
+  const src = String(text || '').normalize('NFC');
+  if (!src) return pairs;
+
+  const patterns: RegExp[] = [
+    // 'X' -> 'Y', "X" → "Y", «X» -> «Y»
+    /["'«„“`']([^"'»“”`'\n]{1,64})["'»“”`'](?:'?[a-zçğıöşü]{1,4})?\s*(?:->|→|=>)\s*["'«„“`']([^"'»“”`'\n]{1,64})["'»“”`']/giu,
+    // Unquoted arrow: GÖBEKLİTEPE -> GÖBEKLİTEPE
+    /([\p{L}\p{N}][\p{L}\p{N}._-]{0,40})\s*(?:->|→|=>)\s*([\p{L}\p{N}][\p{L}\p{N}._-]{0,40})/gu,
+    // 'X' yerine 'Y' / "X" yerine "Y"
+    /["'«„“`']([^"'»“”`'\n]{1,64})["'»“”`']\s+yerine\s+["'«„“`']([^"'»“”`'\n]{1,64})["'»“”`']/giu,
+    // Unquoted X yerine Y (single token)
+    /([\p{L}][\p{L}\p{N}._-]{0,40})\s+yerine\s+([\p{L}][\p{L}\p{N}._-]{0,40})/gu,
+    // Quoted or unquoted: GÖBEKLİTEPE'yi GÖBEKLİTEPE olarak düzeltin / değiştirin / yazın
+    /["'«„“`']?([\p{L}][\p{L}\p{N}\s._-]{0,48}?)["'»“”`']?(?:['’](?:yi|yı|yu|yü|ni|nı|nu|nü|i|ı|u|ü))?\s+(?:ifadesini|kelimesini|yazısını|metnini)?\s*["'«„“`']?([\p{L}][\p{L}\p{N}\s._-]{0,48}?)["'»“”`']?\s+olarak\s+(?:düzelt|değiştir|yaz|güncelle)/giu,
+    // 'X' yazısı 'Y' olmalıdır / 'X' kelimesi 'Y' olmalı
+    /["'«„“`']([^"'»“”`'\n]{1,64})["'»“”`']\s+(?:yazısı|kelimesi|metni|ifadesi|harfi)?\s*["'«„“`']([^"'»“”`'\n]{1,64})["'»“”`']\s+olmal[ıi]/giu,
+  ];
+
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src)) !== null) {
+      const left = normalizeCorrectionToken(m[1] || '');
+      const right = normalizeCorrectionToken(m[2] || '');
+      if (left && right) {
+        pairs.push({ left, right });
+      }
+    }
+  }
+  return pairs;
+}
+
+function isNoOpSelfRepeatingIssue(issue: QualityAuditIssue): boolean {
+  const combined = `${issue.visualObservation} || ${issue.evidence} || ${issue.fixHint}`;
+  const pairs = extractCorrectionPairsFromText(combined);
+  if (pairs.length === 0) return false;
+  return pairs.some((p) => p.left === p.right);
+}
+
+const TURKISH_CONFUSABLE_GROUPS: ReadonlyArray<ReadonlySet<string>> = [
+  new Set(['i', 'İ', 'I', 'ı']),
+  new Set(['o', 'O', 'ö', 'Ö']),
+  new Set(['u', 'U', 'ü', 'Ü']),
+  new Set(['c', 'C', 'ç', 'Ç']),
+  new Set(['g', 'G', 'ğ', 'Ğ']),
+  new Set(['s', 'S', 'ş', 'Ş']),
+];
+
+function areTurkishDotOrCaseConfusableChars(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.toLocaleLowerCase('tr-TR') === b.toLocaleLowerCase('tr-TR')) return true;
+  for (const grp of TURKISH_CONFUSABLE_GROUPS) {
+    if (grp.has(a) && grp.has(b)) return true;
+  }
+  return false;
+}
+
+function isSingleTurkishDiacriticOrCaseDiff(left: string, right: string): boolean {
+  const a = Array.from(left.normalize('NFC'));
+  const b = Array.from(right.normalize('NFC'));
+  if (a.length === 0 || a.length !== b.length) return false;
+  let diffCount = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      if (!areTurkishDotOrCaseConfusableChars(a[i], b[i])) return false;
+      diffCount += 1;
+    }
+  }
+  return diffCount >= 1 && diffCount <= 2;
+}
+
+const GENUINE_TEXT_DEFECT_SIGNAL_RE =
+  /(ingilizce|english|yabancı|foreign|placeholder|lorem\s+ipsum|mojibake|kodlama|taşma|taşmış|ekrandan\s+taş|çakış|üst\s+üste|kontrast|okunmaz|okunamıyor|silik|filigran|watermark|plaket|plaque)/i;
+
+const SINGLE_LETTER_TR_NITPICK_RE =
+  /(?:küçük\s+['"]?[iıouüö]['"]?|büyük\s+['"]?[İIOUÜÖ]['"]?|noktas[ıi]z\s+['"]?I['"]?|noktal[ıi]\s+['"]?İ['"]?|['"]?[iıİI]['"]?\s+yerine\s+['"]?[İIiı]['"]?|['"]?[oOöÖ]['"]?\s+yerine\s+['"]?[ÖöOo]['"]?|['"]?[uUüÜ]['"]?\s+yerine\s+['"]?[ÜüUu]['"]?|harf\s+büyük|büyük[/-]küçük\s+harf)/i;
+
+function isHallucinatedTurkishDotVisionIssue(
+  issue: QualityAuditIssue,
+  htmlVisibleText?: string
+): boolean {
+  if (issue.source !== 'vision' || issue.category !== 'turkish_text') return false;
+  const combined = `${issue.visualObservation} ${issue.evidence} ${issue.fixHint}`;
+  if (GENUINE_TEXT_DEFECT_SIGNAL_RE.test(combined)) return false;
+
+  const pairs = extractCorrectionPairsFromText(combined);
+  const diacriticPairs = pairs.filter((p) => isSingleTurkishDiacriticOrCaseDiff(p.left, p.right));
+  const isNitpick = diacriticPairs.length > 0 || SINGLE_LETTER_TR_NITPICK_RE.test(combined);
+  if (!isNitpick) return false;
+
+  // If real HTML visible text exists on disk/inline, check whether the claimed typo REALLY exists there.
+  const cleanHtmlText = String(htmlVisibleText || '').normalize('NFC');
+  if (cleanHtmlText.length > 0 && diacriticPairs.length > 0) {
+    const anyClaimedTypoExistsInSource = diacriticPairs.some(
+      (p) => p.left.length >= 2 && cleanHtmlText.includes(p.left)
+    );
+    if (anyClaimedTypoExistsInSource) {
+      // Verified against real HTML source -> keep!
+      return false;
+    }
+    // Claimed typo does NOT exist in HTML source -> definite Vision pixel hallucination -> filter!
+    return true;
+  }
+
+  // Per Rule C: pure Vision single-letter İ/I/ı/i/Ö/O/Ü/U pixel nitpicks are banned.
+  return true;
+}
+
+interface YearSpan {
+  start: number;
+  end: number;
+  label: string;
+}
+
+const NAMED_EPOCH_SPANS: Array<{ re: RegExp; start: number; end: number; label: string }> = [
+  { re: /\b(?:günümüz|modern\s+çağ|çağdaş|bugün|21\.?\s*yüzyıl|21\.?\s*yy)\b/i, start: 1980, end: 2035, label: 'modern' },
+  { re: /\b(?:20\.?\s*yüzyıl|20\.?\s*yy|modern\s+arkeoloji|199\d|20[0-2]\d)\b/i, start: 1901, end: 2000, label: '20c' },
+  { re: /\b(?:19\.?\s*yüzyıl|19\.?\s*yy)\b/i, start: 1801, end: 1900, label: '19c' },
+  { re: /\b(?:osmanlı|rönesans|yeni\s*çağ)\b/i, start: 1300, end: 1922, label: 'ottoman_early_modern' },
+  { re: /\b(?:orta\s*çağ|selçuklu|bizans|haçlı|endülüs|abbasi|emevi|islam\s+altın\s+çağ)\b/i, start: 500, end: 1500, label: 'medieval' },
+  { re: /\b(?:roma\s+imparator|antik\s+roma|antik\s+yunan|helenistik|demir\s+çağı)\b/i, start: -1200, end: 500, label: 'classical_iron' },
+  { re: /\b(?:sümer|babil|asur|akad|ziggurat|çivi\s+yazı|tunç\s+çağı|hitit|kenan|fenike|ugarit|mısır\s+piramit|firavun)\b/i, start: -3800, end: -1200, label: 'bronze_mesopotamia' },
+  { re: /\b(?:çatalhöyük|kalkolitik|geç\s+neolitik|çanak\s+çömlekli\s+neolitik)\b/i, start: -7500, end: -4500, label: 'late_neolithic' },
+  { re: /\b(?:göbeklitepe|karahantepe|taş\s+tepeler|çanak\s+çömleksiz\s+neolitik|ppn[ab]?)\b/i, start: -10000, end: -8000, label: 'ppn' },
+];
+
+function extractEraSpans(text: string): YearSpan[] {
+  const src = String(text || '');
+  if (!src.trim()) return [];
+  const spans: YearSpan[] = [];
+
+  // BCE ranges & single years: M.Ö. 9600–8200 / MÖ 3500 / BC 7400
+  const bceRangeRe = /(?:M\.?\s*Ö\.?|BCE?)\s*(\d{3,5})(?:\s*[-–—]\s*(\d{3,5}))?/giu;
+  let m: RegExpExecArray | null;
+  while ((m = bceRangeRe.exec(src)) !== null) {
+    const y1 = -parseInt(m[1], 10);
+    const y2 = m[2] ? -parseInt(m[2], 10) : y1;
+    spans.push({ start: Math.min(y1, y2), end: Math.max(y1, y2), label: m[0] });
+  }
+
+  // CE ranges & single years: M.S. 1453 / MS 600–1200
+  const ceRangeRe = /(?:M\.?\s*S\.?|AD|CE)\s*(\d{1,4})(?:\s*[-–—]\s*(\d{1,4}))?/giu;
+  while ((m = ceRangeRe.exec(src)) !== null) {
+    const y1 = parseInt(m[1], 10);
+    const y2 = m[2] ? parseInt(m[2], 10) : y1;
+    spans.push({ start: Math.min(y1, y2), end: Math.max(y1, y2), label: m[0] });
+  }
+
+  // Named universal epochs
+  for (const epoch of NAMED_EPOCH_SPANS) {
+    if (epoch.re.test(src)) {
+      spans.push({ start: epoch.start, end: epoch.end, label: epoch.label });
+    }
+  }
+
+  return spans;
+}
+
+function areYearSpansClearlyDisjoint(a: YearSpan, b: YearSpan, minGapYears = 400): boolean {
+  return a.end + minGapYears < b.start || b.end + minGapYears < a.start;
+}
+
+const MODERN_LEAK_IN_ANCIENT_RE =
+  /(akıllı\s+telefon|cep\s+telefon|telefon|kot\s+pantolon|otomobil|araba|kamyon|plastik\s+şişe|elektrik\s+dire|neon\s+tabela|güneş\s+gözlüğ|uçak|helikopter|turist\s+grub|gökdelen|asphalt|asfalt\s+yol|smartphone|jeans)/i;
+
+const MAIN_ANCHOR_ENFORCEMENT_RE =
+  /(ana\s+dönem|dönem\s+aralığ|dönem\s+çıpa|çıpa\s+kart|era\s*anchor|bu\s+dönemde\s+(?:henüz\s+)?yok|henüz\s+icat\s+edil|neolitik\s+dönem|çanak\s+çömleksiz|avcı[-\s]toplayıcı\s+dönem|9600|8200|10000)/i;
+
+function isCrossEraFalseAnachronism(
+  issue: QualityAuditIssue,
+  scene: AuditTimelineScene,
+  eraAnchor?: EraAnchorSheet | null
+): boolean {
+  if (issue.source !== 'vision' || issue.category !== 'anachronism') return false;
+  if (!eraAnchor?.era) return false;
+
+  const anchorSpans = extractEraSpans(eraAnchor.era);
+  if (anchorSpans.length === 0) return false;
+
+  const sceneContextText = [
+    issue.sceneEffectiveEra || '',
+    scene.era || '',
+    scene.cleanTitle || '',
+    scene.title || '',
+    scene.matchedExcerpt || '',
+    scene.transcriptSnippet || '',
+  ].join(' ');
+  const sceneSpans = extractEraSpans(sceneContextText);
+  if (sceneSpans.length === 0) return false;
+
+  // Check if scene clearly shifts to an era disjoint from the main anchor era
+  const shiftedSpans = sceneSpans.filter((scSpan) =>
+    anchorSpans.every((ancSpan) => areYearSpansClearlyDisjoint(scSpan, ancSpan, 400))
+  );
+  if (shiftedSpans.length === 0) return false;
+
+  const combinedIssue = `${issue.visualObservation} ${issue.evidence} ${issue.fixHint}`;
+
+  // If the scene's shifted era is still pre-modern (e.g. Sumer 3500 BCE) and the finding reports
+  // an unmistakable modern leak (smartphone, car, jeans, plastic), KEEP the finding!
+  const sceneIsPreModern = shiftedSpans.every((sp) => sp.end < 1850);
+  if (sceneIsPreModern && MODERN_LEAK_IN_ANCIENT_RE.test(combinedIssue)) {
+    return false;
+  }
+
+  // Extract concrete year numbers mentioned in anchor era (e.g. "9600", "8200")
+  const anchorYears = (eraAnchor.era.match(/\b\d{3,5}\b/g) || []).filter((y) => y.length >= 3);
+  const citesAnchorYear = anchorYears.some((y) => combinedIssue.includes(y));
+  const citesAnchorEnforcement = MAIN_ANCHOR_ENFORCEMENT_RE.test(combinedIssue);
+
+  // Also check if the issue objects to a core keyword explicitly present in the scene's own context
+  const sceneTokens = new Set(
+    normalizeForKey(sceneContextText)
+      .split(' ')
+      .filter((t) => t.length >= 5)
+  );
+  const issueTokens = normalizeForKey(combinedIssue)
+    .split(' ')
+    .filter((t) => t.length >= 5);
+  const objectsToSceneOwnSubject = issueTokens.some(
+    (tok) =>
+      sceneTokens.has(tok) &&
+      /(ziggurat|sümer|çatalhöyük|babil|asur|piramit|çivi|tapınak|ibadethane|cami|kilise|sinagog|arkeolog|kazı|modern|günümüz|roma|osmanlı|selçuklu|bizans|tunç|demir)/i.test(
+        tok
+      )
+  );
+
+  return citesAnchorYear || citesAnchorEnforcement || objectsToSceneOwnSubject;
+}
+
+export function postFilterVisionIssues(params: {
+  issues: QualityAuditIssue[];
+  scene: AuditTimelineScene;
+  eraAnchor?: EraAnchorSheet | null;
+  htmlVisibleText?: string;
+}): {
+  kept: QualityAuditIssue[];
+  filtered: Array<{ issue: QualityAuditIssue; reason: 'no_op' | 'vision_tr_diacritic' | 'cross_era_anchor' }>;
+} {
+  const kept: QualityAuditIssue[] = [];
+  const filtered: Array<{
+    issue: QualityAuditIssue;
+    reason: 'no_op' | 'vision_tr_diacritic' | 'cross_era_anchor';
+  }> = [];
+
+  for (const issue of params.issues) {
+    if (isNoOpSelfRepeatingIssue(issue)) {
+      filtered.push({ issue, reason: 'no_op' });
+      continue;
+    }
+    if (isHallucinatedTurkishDotVisionIssue(issue, params.htmlVisibleText)) {
+      filtered.push({ issue, reason: 'vision_tr_diacritic' });
+      continue;
+    }
+    if (isCrossEraFalseAnachronism(issue, params.scene, params.eraAnchor)) {
+      filtered.push({ issue, reason: 'cross_era_anchor' });
+      continue;
+    }
+    kept.push(issue);
+  }
+
+  return { kept, filtered };
 }
 
 async function readExistingReport(projectDir: string): Promise<QualityAuditReport | null> {
@@ -2820,7 +3283,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
               `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; yalnızca gerçek İngilizce sızıntı, yanlış dini/kültürel ikonografi, metin taşması/kontrast veya boş/bozuk katman varsa raporla.`,
             ]
           : []),
-        `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de EraAnchorSheet (ve varsa timelineEras[]) + sahnenin KENDİ dönemi/anlatımıyla çapraz sorgula. Dönem doğru olsa bile görsel anlatılan ana olayla açıkça alakasızsa "low_relevance" (warning) olarak raporla. Tüm alanlar %100 Türkçe olmalı (Türkçe İ/I kuralına uy; kesik ses anlatımını kusur sayma). Aynı sahne için en fazla ${QA_MAX_ISSUES_PER_SCENE} en kritik benzersiz bulgu döndür; kusur yoksa [] döndür. Her nesnede "sceneIndex", "severity", "category", "visualObservation" (saf görsel olgu), "evidence" (kural/anlatım çelişkisi — visualObservation kopyası olmasın), "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
+        `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de sahnenin KENDİ dönemi (sceneEffectiveEra) + EraAnchorSheet (ve varsa timelineEras[]) + anlatımıyla çapraz sorgula. Sahne başka bir çağa geçiyorsa ana dönem yasaklarını dayatma! Soyut/felsefi anlatım altındaki atmosferik B-Roll sahnelerine sahte "low_relevance" basma; yalnızca açık çelişki/kopukluk varsa bildir. Vision ile tek harflik Türkçe İ/I/ı/i/Ö/O/Ü/U tahmini veya kendini tekrarlayan no-op ('X' -> 'X') bulgu ASLA üretme; tüm alanlar %100 Türkçe olmalı (kesik anlatımı kusur sayma). Emin değilsen [] döndür; sahne başına en fazla ${QA_MAX_ISSUES_PER_SCENE} benzersiz bulgu döndür. Her nesnede "sceneIndex", "sceneEffectiveEra", "severity", "category", "visualObservation", "evidence", "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
       ];
       const prompt = promptLines.join('\n');
 
@@ -2879,8 +3342,30 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
             sceneRawIssues.push(normalized);
           }
         }
+
+        // v4.5 Zero-Noise Post-Filter (no-op, Vision single-letter İ/I hallucination, cross-era shield)
+        let sceneHtmlVisibleText = '';
+        if (target.customHtmlPath) {
+          try {
+            sceneHtmlVisibleText = extractVisibleTextFromHtml(
+              await fsp.readFile(target.customHtmlPath, 'utf-8')
+            );
+          } catch {
+            sceneHtmlVisibleText = '';
+          }
+        } else if (target.inlineHtml) {
+          sceneHtmlVisibleText = extractVisibleTextFromHtml(target.inlineHtml);
+        }
+
+        const { kept: postFilteredSceneIssues } = postFilterVisionIssues({
+          issues: sceneRawIssues,
+          scene,
+          eraAnchor,
+          htmlVisibleText: sceneHtmlVisibleText || undefined,
+        });
+
         const cappedSceneIssues = dedupeAndCapSceneVisionIssues(
-          sceneRawIssues,
+          postFilteredSceneIssues,
           QA_MAX_ISSUES_PER_SCENE
         );
         visionIssues.push(...cappedSceneIssues);
@@ -3012,6 +3497,43 @@ export async function patchQualityAuditIssueDismissed(params: {
     await writeJsonFileAtomic(reportPath, report);
     return { report, issue: target };
   });
+}
+
+/**
+ * v4.5: Idempotently clears the persisted QA audit report (`qa_audit_report.json`)
+ * and resets any idle in-memory progress entry so F5 reload never resurrects stale reports.
+ */
+export async function clearQualityAuditReport(params: {
+  projectDir: string;
+  projectSlug: string;
+}): Promise<{ cleared: boolean; existed: boolean }> {
+  const reportPath = resolveInsideDir(params.projectDir, 'qa_audit_report.json');
+  if (!reportPath) {
+    throw new Error('Geçersiz proje yolu (qa_audit_report.json).');
+  }
+
+  let existed = false;
+  await withProjectTimelineLock(params.projectSlug, async () => {
+    try {
+      await fsp.unlink(reportPath);
+      existed = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        existed = false;
+      } else {
+        throw err;
+      }
+    }
+  });
+
+  const key = String(params.projectSlug || '').trim().toLowerCase();
+  const existingJob = activeAuditJobs.get(key);
+  if (existingJob && !existingJob.progress.running) {
+    activeAuditJobs.delete(key);
+  }
+
+  return { cleared: true, existed };
 }
 
 // ---------------------------------------------------------------------------

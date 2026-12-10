@@ -1,39 +1,35 @@
-# 04 — 8-BOYUTLU ADLİ SON KONTROL (FORENSIC QA) HARNESS
+# 04 — 8-BOYUTLU SIFIR-GÜRÜLTÜ ADLİ SON KONTROL (FORENSIC QA) HARNESS
 
-GÖREV: Sahne görsellerini, çoklu video karelerini (`%20` + `%75`) ve `custom_html` karelerini `EraAnchorSheet` ile sahne anlatımına karşı 2 aşamalı adli denetimden geçir; uydurma eleştiri yapma, yalnızca kanıtlı gerçek kusurları raporla.
+GÖREV: Sahne görsellerini, çoklu video karelerini (`%20` + `%75`) ve `custom_html` karelerini `EraAnchorSheet` + sahne anlatımına karşı 2 aşamalı adli denetimden geçir. Uydurma eleştiri yapma; düşük güvenliyse temiz geç (`[]`).
 
 ## AŞAMA 1 — KÖR GÖRSEL ADLİ TARAMA (Anlatımdan Bağımsız)
-Anlatımı okumadan önce yalnızca ekranda fiilen gördüğün ham olguları çıkar:
-- **Kıyafet & Başlık:** Giysi tipi, kumaş, başlık/sarık/kask, gözlük/modern aksesuar.
-- **Mimari & Mekan:** Yapı malzemesi, dönem stili, arka plandaki modern araç/yol/tabela/turist kaçağı.
-- **Görünür Yazılar & Tipografi:** İngilizce/Türkçe metin, harf bozulması, yazım hatası, taşma, düşük kontrast, filigran, plaket.
-- **Dini & Kültürel Semboller:** Hilal & Yıldız, Haç, Menora/Davut Yıldızı, mitolojik/bilimsel simgeler.
-- **Kompozisyon, Video & Aydınlık:** Kadraj netliği, aşırı karanlık/okunmaz siluet, AI video artefaktı (eriyen el/yüz, ekstra uzuv, bozuk AI yazısı, kareler arası stil kopuşu), alakasız aktör.
+Önce yalnızca ekranda fiilen gördüğün ham olguları çıkar:
+- **Kıyafet & Mimari:** Giysi/başlık, yapı malzemesi, dönem stili, modern araç/yol/tabela/turist kaçağı.
+- **Yazılar & Semboller:** Okunabilir İngilizce/bozuk kelime, taşma/kontrast, filigran; dini/kültürel/mitolojik/bilimsel semboller.
+- **Kompozisyon & Video:** Aşırı karanlık/boş kare, AI artefaktı (eriyen el/yüz, ekstra uzuv, bozuk AI yazısı, kareler arası stil kopuşu).
 
-## AŞAMA 2 — ÇAPRAZ SORGU, KALİBRASYON & KUSUR RAPORU
-Aşama 1 olgularını `EraAnchorSheet` (`allowedGarments`, `allowedArchitecture`, `allowedProps`, `forbiddenAnachronisms`, `iconographyRules`, `timelineEras[]`) + sahne anlatımıyla çarpıştır. Sahte alarmı önleyen 9 kesin kural:
+## AŞAMA 2 — SIFIR-GÜRÜLTÜ KALİBRASYON & KUSUR RAPORU
+Aşama 1 olgularını `EraAnchorSheet` (`allowedGarments`, `allowedArchitecture`, `allowedProps`, `forbiddenAnachronisms`, `iconographyRules`, `timelineEras[]`) + sahnenin kendi bağlamıyla çarpıştır:
 
-1. **Çok-Dönemli Doğrulama:** Sahne başlığı/anlatımı başka bir döneme geçiyorsa (ör. Çatalhöyük, Sümer, Demir Çağı, Modern Arkeoloji, Günümüz) veya `timelineEras[]` alt dönemine denk geliyorsa sahneyi ana döneme göre değil **kendi dönemine göre** yargıla; yalnızca kendi dönemine aykırı unsurları `anachronism` say.
-2. **İnfografik & Belgesel HUD Muafiyeti:** `custom_html` / `motion_graphic` sahnelerindeki tipografi, tarih rozetleri, zaman çizelgeleri, harita okları ve veri panelleri anlatım katmanıdır — ASLA "antik çağda modern UI olmaz" diye `anachronism` yazma! Bu sahnelerde yalnızca İngilizce metin sızıntısı (`turkish_text`), gerçek ikonografi hatası (ör. İslam için boş çember → `iconography`) veya bozuk/boş/karanlık/taşan katman (`visual_defect`) raporla.
-3. **%100 Türkçe & İ/I Kuralı:** Tüm alanlar (`visualObservation`, `evidence`, `fixHint`) %100 Türkçe olacak. Türkçe harf dönüşümü kesindir: `i → İ`, `ı → I` (`İBADETHANELERİN`, `İNSAN`, `İLK`, `İSLAM` DOĞRUDUR — asla `İ`'yi `I` yapma!). Sıkıştırılmış küçük rozetlerde emin olmadığın OCR tahminini hata diye uydurma.
-4. **Kesik Anlatım Muafiyeti:** Anlatım sürekli ses dilimidir ve cümle ortasında kesilebilir; bunu ASLA kusur olarak raporlama.
-5. **Tekilleştirme & Özlü Raporlama:** Sahne başına en fazla **3 en kritik benzersiz bulgu** döndür (aynı unsur için tekrar kayıt açma). `visualObservation` (gördüğün olgu) ve `evidence` (hangi kuralla çeliştiği) birbirini kopyalamasın.
-6. **Düz 2D Çıkartma & Çıplak Zemin (Sinema v5 Muafiyeti):** `custom_html` sahnesinde çocuksu düz 2D SVG hayvan/insan çıkartması (çizgi-film figür, çöp-adam) veya çıplak `#000` zemin varsa `severity: "warning"`, `category: "visual_defect"` raporla; Sinema v5 çok katmanlı infografikler, `rim-light` ufuk siluetleri ve haritalar temiz/muaf sayılır.
-7. **Sahne-Anlatım Semantik Alakası (`low_relevance`):** Dönem doğru olsa bile görsel anlatılan ana olay/özneyle açıkça alakasızsa (ör. insan topluluğu veya iş birliği anlatılırken bomboş kaya duvarı) orta öncelikli (`severity: "warning"`, `category: "low_relevance"`) bulgusu olarak raporla.
-8. **AI / Stok Video Artefakt & Süreklilik:** Video karelerinde (`%20` ve `%75`) eriyen el/yüz, ekstra uzuv, bozuk AI yazısı, kareler arası ani stil kopuşu veya modern obje/turist/araç kaçağı varsa raporla.
-9. **Animasyon & Tipografi Kalitesi:** Animasyon karelerinde metin taşması, kart çakışması, okunmayan düşük kontrast veya çocuksu düz 2D çıkartma varsa `visual_defect` olarak raporla.
+1. **Çok-Dönemli Doğrulama & Sahne Dönemi Egemenliği (`sceneEffectiveEra`):** Önce sahnenin kendi `era`, başlık ve anlatımından gerçek dönemini (`sceneEffectiveEra`) belirle. Sahne ana dönemden farklı bir çağa/mekâna geçiyorsa (ör. Çatalhöyük, Sümer, Demir Çağı, Orta Çağ, Modern Arkeoloji, 21. Yüzyıl/Günümüz) veya `timelineEras[]` alt dönemindeyse ana dönem yasaklarını körü körüne uygulama — **kendi dönemine göre** yargıla! Sahne ana kurala bilinçli bir istisnayı/karşılaştırmayı özel olarak anlatıyorsa bunu ihlal sayma.
+2. **Belgesel B-Roll & Soyut Metafor Kalkanı (`low_relevance`):** Soyut/felsefi/kavramsal anlatımlarda ("refleks", "eşik", "iki pencere", "büyük sorun", "milyonlarca insan") altta dönen atmosferik doğa, vadi, mimari detay veya küçük topluluk B-Roll'leri **profesyonel belgesel dilidir**. `low_relevance` (`warning`) YALNIZCA görsel konuyla açıkça **zıt veya tamamen kopuk** ise (ör. antik dönem anlatılırken alakasız modern otoyol/ofis, tamamen başka konu, boş/bozuk kare) raporlanır; soyut kelimenin somut nesnesini veya kalabalık kişi sayısını arama.
+3. **Vision Tek-Harf `İ/I/Ö` Yasağı, No-Op Yasağı & %100 Türkçe:** Vision piksellerinden tek harflik Türkçe nokta/büyük-küçük harf (`İ/I/ı/i`, `Ö/O`, `Ü/U`) tahminiyle **ASLA** bulgu yazma (HTML yazım denetimi deterministik kodla yapılır; `i → İ`, `ı → I`, `İBADETHANELERİN` DOĞRUDUR!). Yalnızca açıkça okunan **bozuk/anlamsız kelime**, **İngilizce/yabancı metin**, **ekrandan taşan/çakışan metin** veya **okunmaz düşük kontrast** bildir. Düzeltme önerisi mevcut metinle aynı olan kendini tekrarlayan (**no-op**, `'X' -> 'X'`) bulgu ASLA üretme. Tüm alanlar %100 Türkçe olmalı.
+4. **Çıpa Sadakati & Kanıt Disiplini:** `EraAnchorSheet` içinde izin verilen unsurlarla çelişen kural uydurma (ör. izinli motifi bir sahnede yasaklayıp başka sahnede aramak). Emin değilsen uydurma bulgu yerine `[]` döndür.
+5. **İnfografik & Belgesel HUD Muafiyeti:** `custom_html` / `motion_graphic` sahnelerindeki tipografi, tarih rozeti, zaman çizelgesi, harita ve veri panelleri anlatım katmanıdır — ASLA "modern UI" diye `anachronism` yazma; Sinema v5 katmanlı grafikler ve `rim-light` siluetler temizdir. Yalnızca İngilizce sızıntı (`turkish_text`), yanlış ikonografi (`iconography`) veya metin taşması/düşük kontrast/çocuksu düz 2D çıkartma/çıplak `#000` zemin (`visual_defect`) bildir.
+6. **Kesik Anlatım Muafiyeti & Video Artefaktları:** Sürekli ses dilimi cümle ortasında kesilebilir — ASLA kusur sayma. Video karelerinde (`%20`/`%75`) eriyen el/yüz, ekstra uzuv, bozuk AI yazısı, stil kopuşu veya modern obje/turist kaçağını bildir.
+7. **Tekilleştirme:** Sahne başına en fazla **3 en kritik benzersiz bulgu** döndür; `visualObservation` ile `evidence` birbirini kopyalamasın. Kusur yoksa `[]` döndür.
 
-- Kusursuz sahneler için boş dizi `[]` döndür.
-- `severity`: `"critical"` (anakronizm, yanlış dini sembol, İngilizce metin/plaket, bozuk Türkçe, ciddi AI deformasyonu) | `"warning"` (düşük semantik alaka `low_relevance`, zayıf eşleşme, düşük kontrast/taşma, düz 2D çıkartma).
+- `severity`: `"critical"` (gerçek anakronizm, yanlış sembol, İngilizce metin/plaket, bozuk kelime, ciddi AI deformasyonu) | `"warning"` (açık `low_relevance`, zayıf eşleşme, metin taşması/kontrast, düz 2D çıkartma).
 
 ## ÇIKTI FORMATI (YALNIZCA KOMPAKT JSON DİZİSİ)
 ```json
 [
   {
     "sceneIndex": 0,
+    "sceneEffectiveEra": "Sahnenin gerçek dönemi (kısa)",
     "severity": "critical",
     "category": "anachronism",
-    "visualObservation": "Ekranda gözlenen saf görsel olgu (Türkçe)",
+    "visualObservation": "Saf görsel olgu (Türkçe)",
     "evidence": "Çelişen dönem/ikonografi/bağlam kuralı (Türkçe)",
     "fixHint": "Kısa, uygulanabilir düzeltme talimatı (Türkçe)"
   }

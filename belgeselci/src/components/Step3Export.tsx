@@ -1551,38 +1551,41 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           </div>
 
           <div className="flex flex-col items-stretch gap-2 lg:items-end">
-            {/* Ultra-thin 1-line proactive QA status strip (never locks Final Render) */}
+            {/* v4.5: Prominent, full-surface clickable YZ Son Kontrol action button (never locks Final Render) */}
             {(activeRenderSlug || projectSlug) && (() => {
               const qaStatus = getQualityAuditStatusSummary(qaAuditReport);
-              const stripClass =
-                qaStatus.kind === 'critical' || qaStatus.kind === 'incomplete'
-                  ? 'border-rose-500/40 bg-rose-950/35 text-rose-200'
-                  : qaStatus.kind === 'partial'
-                    ? 'border-amber-400/40 bg-amber-950/30 text-amber-200'
-                    : qaStatus.kind === 'clean'
-                      ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-200'
-                      : 'border-white/[0.1] bg-[#0B0F17]/80 text-[#94A3B8]';
-              const btnClass =
-                qaStatus.kind === 'critical' ||
-                qaStatus.kind === 'incomplete' ||
-                qaStatus.kind === 'partial'
-                  ? 'text-amber-200'
-                  : qaStatus.kind === 'clean'
-                    ? 'text-emerald-300'
-                    : 'text-[#FDE68A]';
+              const hasIssues = qaStatus.criticalCount > 0 || qaStatus.warningCount > 0;
+              const isClean = Boolean(qaAuditReport) && qaStatus.kind === 'clean' && !hasIssues;
+              const isCriticalOrIncomplete =
+                qaStatus.kind === 'critical' || qaStatus.kind === 'incomplete' || qaStatus.criticalCount > 0;
+              const isWarningOrPartial =
+                !isCriticalOrIncomplete && (qaStatus.kind === 'partial' || qaStatus.warningCount > 0);
+
+              const buttonClass = isCriticalOrIncomplete
+                ? 'border-rose-400/55 bg-rose-950/45 text-rose-100 shadow-sm shadow-rose-950/40 hover:border-rose-300/75 hover:bg-rose-900/50'
+                : isWarningOrPartial
+                  ? 'border-amber-400/55 bg-amber-950/40 text-amber-100 shadow-sm shadow-amber-950/40 hover:border-amber-300/75 hover:bg-amber-900/45'
+                  : isClean
+                    ? 'border-emerald-400/50 bg-emerald-950/40 text-emerald-100 shadow-sm shadow-emerald-950/40 hover:border-emerald-300/75 hover:bg-emerald-900/45'
+                    : 'border-[#D99B26]/45 bg-[#151A24] text-[#FDE68A] shadow-sm shadow-black/30 hover:border-[#D99B26]/80 hover:bg-[#1C2332]';
+
+              const buttonLabel = !qaAuditReport
+                ? '🕵️ YZ Son Kontrolü Aç'
+                : isClean
+                  ? '✅ YZ Son Kontrol Temiz · İncele →'
+                  : hasIssues
+                    ? `⚠️ YZ Son Kontrol (${qaStatus.criticalCount} Kritik · ${qaStatus.warningCount} Uyarı) · İncele →`
+                    : `⚠️ ${qaStatus.label} · İncele →`;
+
               return (
-                <div
-                  className={`flex items-center justify-between gap-2.5 rounded-md border px-2.5 py-1 text-[11px] ${stripClass}`}
+                <button
+                  type="button"
+                  onClick={() => setQaAuditModalOpen(true)}
+                  title={qaStatus.detail}
+                  className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-semibold transition-all duration-150 hover:-translate-y-[1px] active:scale-[0.98] ${buttonClass}`}
                 >
-                  <span className="truncate">{qaStatus.label}</span>
-                  <button
-                    type="button"
-                    onClick={() => setQaAuditModalOpen(true)}
-                    className={`shrink-0 font-semibold underline-offset-2 hover:underline ${btnClass}`}
-                  >
-                    {qaAuditReport ? 'İncele' : 'Çalıştır'}
-                  </button>
-                </div>
+                  <span className="truncate">{buttonLabel}</span>
+                </button>
               );
             })()}
 
