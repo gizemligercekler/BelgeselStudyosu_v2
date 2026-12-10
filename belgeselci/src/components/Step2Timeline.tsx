@@ -117,6 +117,7 @@ import {
   fillMissingAiScenesFromArchive,
   fillShortVideoMultiClips,
   loadProjectTimeline,
+  OmniVideoJobSpec,
   PendingMediaIntakeResponse,
   renderProjectMotionGraphics,
   RetryNotice,
@@ -145,6 +146,7 @@ import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
 import { MotionEditorDrawer } from './MotionEditorDrawer';
 import { RetouchModalTab, VisualTextRetouchModal } from './VisualTextRetouchModal';
 import { QualityAuditModal } from './QualityAuditModal';
+import { OmniVideoDirectorModal } from './OmniVideoDirectorModal';
 import {
   notifyError,
   notifySuccess,
@@ -2335,6 +2337,41 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       setAiBotError(
         err instanceof Error ? err.message : 'AIStudioBot otopilot başlatılamadı.'
       );
+    } finally {
+      setIsStartingAiBot(false);
+    }
+  };
+
+  // v4.3-F: Omni 1.2 Flash (5-10 Altın Sahne) Video Modu modalı & başlatıcı
+  const [omniVideoModalOpen, setOmniVideoModalOpen] = useState(false);
+
+  const handleStartOmniVideoBot = async (videoJobs: OmniVideoJobSpec[]) => {
+    if (isAiBotActive || scenes.length === 0) return;
+    setIsStartingAiBot(true);
+    setAiBotError(null);
+    setAiSyncBanner(null);
+
+    try {
+      const slug = projectSlug || (await onEnsureProjectSlug());
+      setActiveAiBotSlug(slug);
+      lastLiveSyncedCountRef.current = 0;
+      const timelinePayload = buildCurrentTimelinePayload();
+      const res = await runProjectAiStudioBot(slug, {
+        task: 'videos',
+        mode: 'video',
+        imagePlatform: 'aistudio',
+        videoModel: 'omni',
+        autoCloseChrome: aiBotAutoCloseChrome,
+        videoJobs,
+        timeline: timelinePayload,
+      });
+      setAiBotJob(res.job);
+      startAiBotPolling(slug);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'AIStudioBot Omni Video modu başlatılamadı.';
+      setAiBotError(msg);
+      throw err;
     } finally {
       setIsStartingAiBot(false);
     }
@@ -5016,9 +5053,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   </div>
 
                   {totalAiScenesCount === 0 ? (
-                    <p className="text-xs text-[#94A3B8]">
-                      Bu projede YZ Resim / YZ Video tipinde sahne bulunmuyor.
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs text-[#94A3B8]">
+                        Bu projede YZ Resim / YZ Video tipinde sahne bulunmuyor.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={scenes.length === 0}
+                        onClick={() => setOmniVideoModalOpen(true)}
+                        className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Film className="h-3.5 w-3.5 text-violet-300" />
+                        <span>🎞️ Omni Video (5–10 Sahne)</span>
+                      </button>
+                    </div>
                   ) : (
                     <>
                       <div className="flex flex-wrap items-center gap-2">
@@ -5064,6 +5112,16 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                               ? 'YZ Resimleri Üret'
                               : 'Hepsini Otomatik Üret'}
                           </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={scenes.length === 0}
+                          onClick={() => setOmniVideoModalOpen(true)}
+                          className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Film className="h-3.5 w-3.5 text-violet-300" />
+                          <span>🎞️ Omni Video (5–10 Sahne)</span>
                         </button>
 
                         {isAiBotActive && (
@@ -5746,6 +5804,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           </div>
         </div>
       )}
+
+      <OmniVideoDirectorModal
+        open={omniVideoModalOpen}
+        onClose={() => setOmniVideoModalOpen(false)}
+        projectSlug={projectSlug}
+        projectTitle={
+          projectSlug || audioFileName.replace(/\.[^.]+$/, '') || 'Belgesel Projesi'
+        }
+        scenes={scenes}
+        editorSettings={editorSettings ?? ({} as EditorSettings)}
+        isAiBotActive={isAiBotActive}
+        onEnsureProjectSlug={onEnsureProjectSlug}
+        onStartOmniVideoBot={handleStartOmniVideoBot}
+      />
     </div>
   );
 };

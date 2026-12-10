@@ -381,6 +381,7 @@ def timeline_sahne_guncelle(
                 ms_data["imagePath"] = temiz_yol
                 ms_data["needsAiBackdrop"] = False
             elif tip == "ai_video":
+                sc["mediaType"] = "ai_video"
                 sc["filename"] = temiz_yol
                 klip: Dict[str, Any] = {
                     "path": temiz_yol,

@@ -178,6 +178,41 @@ AMBIENCE_AUDIO_BASE_DB = -25.0
 AMBIENCE_AUDIO_FADE_SEC = 0.65
 AMBIENCE_PAUSE_BREATH_DB = 2.0
 
+# v4.3-F: Scene MP4 Native Audio Isolation (Gemini Omni 1.2 Flash native audio MUST NEVER leak into narration/music mix)
+SCENE_MP4_STRIP_NATIVE_AUDIO_DEFAULT = True
+
+
+def should_extract_ai_video_audio(
+    scene_meta: dict,
+    clip_path: Path | str,
+    enable_ai_video_audio: bool,
+) -> bool:
+    """
+    v4.3-F Audio Isolation Guard:
+    Guarantees that scene `.mp4` clips produced by Gemini Omni 1.2 Flash (or any AI video
+    without explicit opt-in) NEVER leak native audio into the documentary narration/music mix.
+    Visual streams in `prepare_video_scene` always map strictly `[i:v]` with `-an`.
+    """
+    if not enable_ai_video_audio:
+        return False
+    if str(scene_meta.get("media_type") or "").strip().lower() != "ai_video":
+        return False
+    raw = scene_meta.get("raw") if isinstance(scene_meta.get("raw"), dict) else {}
+    if scene_meta.get("mute_native_audio") is True or raw.get("muteNativeAudio") is True:
+        return False
+    source_model = str(
+        scene_meta.get("source_model")
+        or raw.get("videoModel")
+        or raw.get("sourceModel")
+        or ""
+    ).lower()
+    if "omni" in source_model:
+        return False
+    clip_name = Path(str(clip_path)).name.lower()
+    if "_omni" in clip_name or "omni_" in clip_name or "gemini-omni" in clip_name:
+        return False
+    return True
+
 
 def _extract_scene_template(scene: dict | None) -> str:
     """Extracts normalized motion/visual template name from a scene dict (raw or parsed)."""
@@ -5451,7 +5486,10 @@ def main() -> None:
     # Resolve SFX events (synthetic SFX is disabled by default unless explicitly enabled in studioFlow)
     enable_sfx_cfg = studio_flow.get("enableSfx", False)
     default_sfx_db = float(studio_flow.get("sfxVolumeDb", studio_flow.get("sfx_volume", -20.0)))
-    enable_ai_video_audio = (not args.no_ai_audio) and bool(studio_flow.get("enableAiVideoAudio", True))
+    # v4.3-F: Default False so Omni 1.2 Flash / AI scene MP4 native audio NEVER leaks into narration/BGM mix
+    enable_ai_video_audio = (not args.no_ai_audio) and bool(
+        studio_flow.get("enableAiVideoAudio", not SCENE_MP4_STRIP_NATIVE_AUDIO_DEFAULT)
+    )
     ai_video_audio_db = max(-40.0, min(0.0, float(studio_flow.get("aiVideoAudioVolumeDb", -22.0))))
     raw_sfx_track = [] if (args.no_sfx or enable_sfx_cfg is False) else (data.get("sfxTrack") or [])
     valid_sfx_events: list[dict] = []
@@ -6393,7 +6431,11 @@ def main() -> None:
                         break
                     cl_path: Path = ci["path"]
                     clip_out_dur = min(active_dur_remaining, float(ci["eff_out_dur"]) / max(0.25, global_speed))
-                    if clip_out_dur >= 0.25 and probe_has_audio_stream(ffprobe_bin, cl_path):
+                    if (
+                        clip_out_dur >= 0.25
+                        and should_extract_ai_video_audio(sm, cl_path, enable_ai_video_audio)
+                        and probe_has_audio_stream(ffprobe_bin, cl_path)
+                    ):
                         eff_tempo = max(0.25, min(4.0, float(ci["speed"]) * global_speed))
                         raw_trim_dur = min(float(ci["eff_in_dur"]), clip_out_dur * eff_tempo)
                         valid_ai_audio_events.append({

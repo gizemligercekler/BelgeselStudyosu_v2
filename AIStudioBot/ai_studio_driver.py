@@ -6,6 +6,7 @@ from typing import Optional, Set, Tuple
 
 from playwright.sync_api import Browser, Page, Playwright, sync_playwright
 
+import config
 from fallback_policy import (
     AI_STUDIO_FALLBACK_MODEL,
     AI_STUDIO_FALLBACK_MODEL_ID,
@@ -28,6 +29,15 @@ class AIStudioDriver:
         {"label": AI_STUDIO_FALLBACK_MODEL, "id": AI_STUDIO_FALLBACK_MODEL_ID},
     )
 
+    # Gemini Omni 1.2 Flash video modu sabitleri (v4.3-F)
+    OMNI_VIDEO_MODEL_LABEL = config.OMNI_VIDEO_MODEL_LABEL
+    OMNI_VIDEO_MODEL_ID = config.OMNI_VIDEO_MODEL_ID
+    OMNI_VIDEO_ASPECT_RATIO = config.OMNI_VIDEO_ASPECT_RATIO
+    OMNI_VIDEO_RESOLUTION = config.OMNI_VIDEO_RESOLUTION
+    OMNI_VIDEO_FALLBACK_RESOLUTION = config.OMNI_VIDEO_FALLBACK_RESOLUTION
+    OMNI_VIDEO_DURATION_SEC = config.OMNI_VIDEO_DURATION_SEC
+    OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS = config.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS
+
     KOTA_IFADELERI = list(RATE_LIMIT_PATTERNS)
 
     def __init__(self, debug_url: str = "http://127.0.0.1:9222"):
@@ -39,7 +49,7 @@ class AIStudioDriver:
         self.aktif_model: str = self.PRIMARY_MODEL_LABEL
         self.aktif_model_id: str = self.PRIMARY_MODEL_ID
 
-    def baglan(self) -> None:
+    def baglan(self, hedef_mod: str = "image") -> None:
         if self.pw is not None:
             self.kapat(sekmeyi_kapat=False)
         self.pw = sync_playwright().start()
@@ -70,7 +80,10 @@ class AIStudioDriver:
             self.page.set_default_navigation_timeout(20000)
             self.page.bring_to_front()
             try:
-                self.hedef_modeli_dogrula_veya_yedekle()
+                if (hedef_mod or "image").strip().lower() == "video":
+                    self.omni_video_modeli_sec()
+                else:
+                    self.hedef_modeli_dogrula_veya_yedekle()
             except Exception:
                 pass
         except Exception:
@@ -293,7 +306,7 @@ class AIStudioDriver:
         assert self.page is not None
         adaylar = [
             self.page.locator("button, mat-select, [role='combobox']").filter(
-                has_text=re.compile(r"Nano\s*Banana|gemini-nano-banana", re.I)
+                has_text=re.compile(r"Nano\s*Banana|gemini-nano-banana|Gemini\s*Omni|gemini-omni", re.I)
             ),
             self.page.locator(
                 "xpath=//*[normalize-space()='Model']/following::*[self::button or self::mat-select or @role='combobox'][1]"
@@ -760,3 +773,482 @@ class AIStudioDriver:
             except Exception:
                 continue
         return None
+
+    # =========================================================================
+    # v4.3-F: Gemini Omni 1.2 Flash (16:9 1080p) Video Otomasyonu
+    # =========================================================================
+
+    def omni_video_modeli_sec(self) -> bool:
+        """
+        AI Studio Playground'da `Gemini Omni 1.2 Flash` (`gemini-omni-1.2-flash`)
+        modelini secer (zaten seciliyse dokunmadan True doner).
+        """
+        if self.page is None:
+            return False
+        secildi = self._model_sec(self.OMNI_VIDEO_MODEL_LABEL, self.OMNI_VIDEO_MODEL_ID)
+        if secildi:
+            self.aktif_model = self.OMNI_VIDEO_MODEL_LABEL
+            self.aktif_model_id = self.OMNI_VIDEO_MODEL_ID
+        return secildi
+
+    def _video_cozunurluk_sec(
+        self,
+        hedef: str = config.OMNI_VIDEO_RESOLUTION,
+        yedek: str = config.OMNI_VIDEO_FALLBACK_RESOLUTION,
+    ) -> str:
+        """
+        Run settings sag panelinde Video Resolution ayarini 1080p (bulunamazsa 720p) yapar.
+        """
+        assert self.page is not None
+        istenen = (hedef or config.OMNI_VIDEO_RESOLUTION).strip().lower()
+        yedek_temiz = (yedek or config.OMNI_VIDEO_FALLBACK_RESOLUTION).strip().lower()
+
+        secici = self.page.locator("mat-select, [role='combobox']").filter(
+            has_text=re.compile(r"^\s*(480p|720p|1080p|4K)\s*$", re.I)
+        )
+        if secici.count() == 0:
+            secici = self.page.locator(
+                "xpath=//*[normalize-space()='Resolution' or normalize-space()='Video resolution']/following::*[@role='combobox' or self::mat-select][1]"
+            )
+        if secici.count() == 0:
+            return istenen
+
+        try:
+            mevcut = secici.first.inner_text(timeout=5000).strip().lower()
+            if mevcut == istenen:
+                return istenen
+        except Exception:
+            pass
+
+        secici.first.click(timeout=6000)
+        time.sleep(0.4)
+
+        for aday in (istenen, yedek_temiz):
+            if not aday:
+                continue
+            secenek = self.page.get_by_role("option", name=re.compile(rf"^\s*{re.escape(aday)}\s*$", re.I))
+            if secenek.count() == 0:
+                secenek = self.page.locator("mat-option, [role='option']").filter(
+                    has_text=re.compile(rf"^\s*{re.escape(aday)}\s*$", re.I)
+                )
+            try:
+                if secenek.count() > 0 and secenek.first.is_visible():
+                    secenek.first.click(timeout=5000)
+                    time.sleep(0.35)
+                    return aday
+            except Exception:
+                continue
+
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return yedek_temiz
+
+    def _video_suresi_ayarla(self, sure_sn: int = config.OMNI_VIDEO_DURATION_SEC) -> int:
+        """
+        Run settings sag panelinde Video duration degerini [5, 15] saniye araliginda ayarlar.
+        """
+        assert self.page is not None
+        clamped = max(
+            config.OMNI_VIDEO_MIN_DURATION_SEC,
+            min(config.OMNI_VIDEO_MAX_DURATION_SEC, int(round(float(sure_sn)))),
+        )
+
+        # 1) Sayisal input (spinbutton / input[type=number])
+        sayisal_adaylar = [
+            self.page.locator(
+                "xpath=//*[contains(translate(normalize-space(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'video duration') or normalize-space()='Duration']/following::input[@type='number' or @role='spinbutton'][1]"
+            ),
+            self.page.locator("input[aria-label*='duration' i], input[aria-label*='Video duration' i]"),
+        ]
+        for loc in sayisal_adaylar:
+            try:
+                if loc.count() > 0 and loc.first.is_visible():
+                    loc.first.click(timeout=4000)
+                    loc.first.fill(str(clamped), timeout=4000)
+                    loc.first.press("Enter")
+                    time.sleep(0.3)
+                    return clamped
+            except Exception:
+                continue
+
+        # 2) Combobox / mat-select (orn. "8s" / "8 seconds")
+        secici = self.page.locator(
+            "xpath=//*[contains(translate(normalize-space(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'video duration') or normalize-space()='Duration']/following::*[@role='combobox' or self::mat-select][1]"
+        )
+        try:
+            if secici.count() > 0 and secici.first.is_visible():
+                mevcut = secici.first.inner_text(timeout=4000).strip()
+                if not re.search(rf"(?<!\d){clamped}(?!\d)", mevcut):
+                    secici.first.click(timeout=5000)
+                    time.sleep(0.35)
+                    desen = re.compile(rf"(?<!\d){clamped}\s*(?:s|sec|seconds)?\b", re.I)
+                    secenek = self.page.locator("mat-option, [role='option']").filter(has_text=desen)
+                    if secenek.count() > 0 and secenek.first.is_visible():
+                        secenek.first.click(timeout=5000)
+                        time.sleep(0.3)
+                    else:
+                        self.page.keyboard.press("Escape")
+                return clamped
+        except Exception:
+            pass
+
+        # 3) Range slider (input[type=range])
+        slider = self.page.locator(
+            "xpath=//*[contains(translate(normalize-space(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'video duration')]/following::input[@type='range'][1]"
+        )
+        try:
+            if slider.count() > 0 and slider.first.is_visible():
+                slider.first.evaluate(
+                    """(el, val) => {
+                        el.value = String(val);
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }""",
+                    clamped,
+                )
+                time.sleep(0.25)
+        except Exception:
+            pass
+
+        return clamped
+
+    def _video_promptunu_hazirla(self, prompt: str) -> str:
+        """
+        Omni 1.2 Flash video promptunu temizler ve zorunlu sessiz/anakronizmsiz kapanisi garanti eder.
+        """
+        temiz = re.sub(r"\s+", " ", str(prompt or "").strip())
+        if not temiz:
+            raise ValueError("Video promptu bos olamaz.")
+        kucuk = temiz.lower()
+        if "no speech" not in kucuk or "no music" not in kucuk:
+            temiz = f"{temiz.rstrip(' ,.;')}, {config.OMNI_VIDEO_SILENT_SUFFIX}"
+        return temiz
+
+    def _referans_gorsel_yukle(self, gorsel_yolu: Path) -> bool:
+        """
+        Image-to-Video icin alt prompt barindaki `+` / dosya ekleme mekanizmasiyla
+        yerel onayli sahne gorselini yukler.
+        """
+        assert self.page is not None
+        yol = Path(gorsel_yolu).resolve()
+        if not yol.is_file():
+            raise FileNotFoundError(f"Referans gorsel bulunamadi: {yol}")
+
+        self._durum(f"🖼️ Image-to-Video referans görseli yükleniyor: {yol.name}")
+
+        # 1) Dogrudan mevcut <input type="file"> elemanina set_input_files
+        file_inputs = self.page.locator('input[type="file"]')
+        try:
+            if file_inputs.count() > 0:
+                file_inputs.last.set_input_files(str(yol), timeout=8000)
+                time.sleep(1.2)
+                return True
+        except Exception:
+            pass
+
+        # 2) Alt bardaki '+' / Insert / Add / Upload butonu uzerinden file chooser yakala
+        ekle_butonlari = [
+            self.page.locator(
+                'button[aria-label*="Insert" i], button[aria-label*="Add" i], '
+                'button[aria-label*="Upload" i], button[mattooltip*="Insert" i], '
+                'button[mattooltip*="Add" i], button[mattooltip*="Upload" i]'
+            ),
+            self.page.locator("button").filter(has_text=re.compile(r"^\s*\+\s*$")),
+        ]
+        for btn_loc in ekle_butonlari:
+            try:
+                if btn_loc.count() == 0 or not btn_loc.last.is_visible():
+                    continue
+                btn_loc.last.click(timeout=5000)
+                time.sleep(0.45)
+
+                # Acilan menude "Upload File" / "My computer" varsa file chooser ile tikla
+                upload_menu = self.page.locator(
+                    '[role="menuitem"], button, .mat-mdc-menu-item'
+                ).filter(has_text=re.compile(r"Upload\s*File|Upload|My\s*computer|Dosya", re.I))
+                if upload_menu.count() > 0 and upload_menu.first.is_visible():
+                    with self.page.expect_file_chooser(timeout=8000) as fc_info:
+                        upload_menu.first.click(timeout=5000)
+                    fc_info.value.set_files(str(yol))
+                    time.sleep(1.5)
+                    return True
+
+                # Menu acildiktan sonra gizli <input type="file"> belirdiyse kullan
+                file_inputs_after = self.page.locator('input[type="file"]')
+                if file_inputs_after.count() > 0:
+                    file_inputs_after.last.set_input_files(str(yol), timeout=8000)
+                    time.sleep(1.5)
+                    return True
+            except Exception:
+                continue
+
+        raise RuntimeError(f"AI Studio dosya yukleme / '+' mekanizmasi bulunamadi ({yol.name}).")
+
+    def video_sayfasini_hazirla(
+        self,
+        en_boy_orani: str = config.OMNI_VIDEO_ASPECT_RATIO,
+        cozunurluk: str = config.OMNI_VIDEO_RESOLUTION,
+        sure_sn: int = config.OMNI_VIDEO_DURATION_SEC,
+        hazirlik_zaman_asimi_sn: float = 30.0,
+    ) -> dict:
+        """
+        AI Studio Playground'i `Gemini Omni 1.2 Flash` 16:9 video uretimine hazirlar.
+        KRITIK: `OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS = False` oldugu icin
+        System instructions kutusu ASLA aranmaz veya doldurulmaz.
+        """
+        assert self.page is not None
+        assert self.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS is False
+        baslangic = time.monotonic()
+
+        def _sure_kontrol(adim: str) -> float:
+            kalan = hazirlik_zaman_asimi_sn - (time.monotonic() - baslangic)
+            if kalan <= 0:
+                raise TimeoutError(
+                    f"AI Studio Omni video hazırlık süresi ({int(hazirlik_zaman_asimi_sn)} sn) aşıldı ({adim})."
+                )
+            return kalan
+
+        self._durum("🔄 Yeni Omni 1.2 Flash video sohbeti hazırlanıyor...")
+        self.page.bring_to_front()
+        self._playground_temizle()
+        kalan_sn = _sure_kontrol("yeni sohbet")
+
+        self.page.get_by_placeholder("Start typing a prompt", exact=False).wait_for(
+            state="visible",
+            timeout=int(max(4.0, min(15.0, kalan_sn)) * 1000),
+        )
+        time.sleep(0.5)
+        _sure_kontrol("prompt kutusu")
+
+        self.omni_video_modeli_sec()
+        _sure_kontrol("omni model secimi")
+
+        self._en_boy_orani_sec(en_boy_orani)
+        _sure_kontrol("en-boy orani")
+
+        secilen_coz = self._video_cozunurluk_sec(
+            hedef=cozunurluk,
+            yedek=self.OMNI_VIDEO_FALLBACK_RESOLUTION,
+        )
+        _sure_kontrol("video cozunurluk")
+
+        secilen_sure = self._video_suresi_ayarla(sure_sn)
+        _sure_kontrol("video suresi")
+
+        self._durum(
+            f"⚙️ Omni Video hazır: {self.OMNI_VIDEO_MODEL_LABEL} | {en_boy_orani} | {secilen_coz} | {secilen_sure}s (System instructions: kapalı)"
+        )
+        return {
+            "model": self.OMNI_VIDEO_MODEL_LABEL,
+            "model_id": self.OMNI_VIDEO_MODEL_ID,
+            "aspect_ratio": en_boy_orani,
+            "resolution": secilen_coz,
+            "duration_sec": secilen_sure,
+            "system_instructions_touched": False,
+        }
+
+    def _mevcut_video_srclerini_al(self) -> Set[str]:
+        assert self.page is not None
+        return set(
+            self.page.evaluate(
+                """() => {
+                    const out = [];
+                    document.querySelectorAll('video').forEach(v => {
+                        const s = v.currentSrc || v.src || '';
+                        if (s) out.push(s);
+                        v.querySelectorAll('source').forEach(srcEl => {
+                            if (srcEl.src) out.push(srcEl.src);
+                        });
+                    });
+                    return out;
+                }"""
+            )
+        )
+
+    def video_prompt_gonder_ve_bekle(
+        self,
+        prompt: str,
+        gorsel_yolu: Optional[Path] = None,
+        zaman_asimi_sn: int = config.OMNI_VIDEO_TIMEOUT_SEC,
+    ) -> Tuple[str, str]:
+        """
+        Opsiyonel referans gorsel (Image-to-Video) yukler, video promptunu yazar,
+        Run (Ctrl+Enter) tetikler ve yeni <video> sonucunu bekler.
+        Donus: ("BASARILI" | "KOTA_DOLDU" | "HATA", mesaj)
+        """
+        assert self.page is not None
+        hazir_prompt = self._video_promptunu_hazirla(prompt)
+
+        if gorsel_yolu is not None:
+            self._referans_gorsel_yukle(Path(gorsel_yolu))
+
+        onceki_videolar = self._mevcut_video_srclerini_al()
+        self._durum("📝 Omni video promptu yazılıyor ve çalıştırılıyor...")
+        kutu = self._prompt_kutusunu_bul()
+        kutu.click(timeout=8000)
+        kutu.fill(hazir_prompt, timeout=10000)
+        time.sleep(0.35)
+
+        run_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Run\b", re.I))
+        if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
+            run_btn.last.click(timeout=8000)
+        else:
+            kota_erken = self.kota_hatasi_kontrol()
+            if kota_erken:
+                return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_erken}"
+            self.page.keyboard.press("Control+Enter")
+
+        baslangic = time.monotonic()
+        son_nabiz = baslangic
+        uretim_basladi = False
+        bitti_sayaci = 0
+
+        while time.monotonic() - baslangic < zaman_asimi_sn:
+            time.sleep(2.0)
+            gecen = time.monotonic() - baslangic
+            if time.monotonic() - son_nabiz >= 20.0:
+                self._durum(f"⏳ Gemini Omni 1.2 Flash video bekleniyor... ({int(gecen)}s / {int(zaman_asimi_sn)}s)")
+                son_nabiz = time.monotonic()
+
+            kota_mesaji = self.kota_hatasi_kontrol()
+            if kota_mesaji:
+                return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
+
+            if self._uretim_devam_ediyor_mu():
+                uretim_basladi = True
+                bitti_sayaci = 0
+                continue
+
+            try:
+                yeni_video = self.page.evaluate(
+                    """(oncekiler) => {
+                        const oncekiSet = new Set(oncekiler);
+                        const vids = Array.from(document.querySelectorAll('video'));
+                        for (let i = vids.length - 1; i >= 0; i--) {
+                            const v = vids[i];
+                            const src = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
+                            if (!src || oncekiSet.has(src)) continue;
+                            if (v.readyState >= 1 || src.startsWith('blob:') || src.startsWith('https://')) {
+                                return {
+                                    src,
+                                    width: v.videoWidth || 0,
+                                    height: v.videoHeight || 0,
+                                    duration: Number.isFinite(v.duration) ? v.duration : 0
+                                };
+                            }
+                        }
+                        return null;
+                    }""",
+                    list(onceki_videolar),
+                )
+            except Exception:
+                yeni_video = None
+
+            if yeni_video:
+                time.sleep(1.0)
+                return (
+                    "BASARILI",
+                    f"Video olustu ({yeni_video.get('width', 0)}x{yeni_video.get('height', 0)}, {yeni_video.get('duration', 0):.1f}s)",
+                )
+
+            if uretim_basladi:
+                bitti_sayaci += 1
+                if bitti_sayaci >= 4:
+                    kota_mesaji = self.kota_hatasi_kontrol()
+                    if kota_mesaji:
+                        return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
+                    return "HATA", "Omni 1.2 Flash yaniti bitirdi ama <video> olusmadi."
+
+        return "HATA", f"{zaman_asimi_sn} saniye icinde Omni video olusmadi."
+
+    def _son_video_locator(self):
+        assert self.page is not None
+        vids = self.page.locator("video")
+        sayi = vids.count()
+        for i in range(sayi - 1, -1, -1):
+            loc = vids.nth(i)
+            try:
+                if loc.is_visible():
+                    return loc
+            except Exception:
+                continue
+        return None
+
+    def son_videoyu_kaydet(self, hedef_mp4_yolu: Path) -> Tuple[Path, str]:
+        """
+        AI Studio'da uretilen son <video> ciktisini .mp4 olarak indirir
+        (once Download butonu, yedek olarak dogrudan blob/src fetch).
+        """
+        assert self.page is not None
+        kayit_yolu = Path(hedef_mp4_yolu)
+        if kayit_yolu.suffix.lower() != ".mp4":
+            kayit_yolu = kayit_yolu.with_suffix(".mp4")
+        kayit_yolu.parent.mkdir(parents=True, exist_ok=True)
+        self._durum(f"💾 Üretilen Omni video indiriliyor: {kayit_yolu.name}")
+
+        # 1. YONTEM: Video uzerine gelip Download butonuna tikla
+        try:
+            son_vid = self._son_video_locator()
+            if son_vid is not None:
+                son_vid.scroll_into_view_if_needed(timeout=5000)
+                son_vid.hover(timeout=5000)
+                time.sleep(0.5)
+
+            dl_btn = self.page.locator(
+                'button[aria-label*="Download" i], '
+                'button[mattooltip*="Download" i], '
+                'a[download]'
+            ).last
+
+            if dl_btn.count() > 0 and dl_btn.is_visible():
+                with self.page.expect_download(timeout=30000) as dl_info:
+                    dl_btn.click(timeout=8000)
+                download = dl_info.value
+                download.save_as(str(kayit_yolu))
+                if kayit_yolu.is_file() and kayit_yolu.stat().st_size > 1000:
+                    return kayit_yolu, "Download butonu"
+        except Exception:
+            pass
+
+        # 2. YONTEM (Yedek): <video> blob/src verisini tarayici icinden cek
+        veri = self.page.evaluate(
+            """async () => {
+                const vids = Array.from(document.querySelectorAll('video'));
+                if (vids.length === 0) return null;
+                const v = vids[vids.length - 1];
+                const src = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
+                if (!src) return null;
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 30000);
+                try {
+                    const res = await fetch(src, { signal: ctrl.signal });
+                    const blob = await res.blob();
+                    const reader = new FileReader();
+                    const dataUrl = await new Promise((resolve, reject) => {
+                        reader.onloadend = () => resolve(reader.result);
+                        reader.onerror = reject;
+                        reader.readAsDataURL(blob);
+                    });
+                    return {
+                        dataUrl,
+                        size: blob.size || 0,
+                        mime: blob.type || 'video/mp4'
+                    };
+                } finally {
+                    clearTimeout(timer);
+                }
+            }"""
+        )
+
+        if not veri or not veri.get("dataUrl"):
+            raise RuntimeError("Kaydedilecek <video> verisi sayfada bulunamadi!")
+
+        _, b64_data = veri["dataUrl"].split(",", 1)
+        ham_bayt = base64.b64decode(b64_data)
+        if len(ham_bayt) < 1000:
+            raise RuntimeError(f"Indirilen video verisi gecersiz/cok kucuk ({len(ham_bayt)} bayt).")
+
+        kayit_yolu.write_bytes(ham_bayt)
+        return kayit_yolu, f"Dogrudan blob/src kaydi ({len(ham_bayt)} bayt)"

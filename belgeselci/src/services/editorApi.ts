@@ -3390,9 +3390,11 @@ export async function runProjectAiStudioBot(
   projectSlug: string,
   payload: {
     task: AiStudioBotTask;
+    mode?: 'image' | 'video';
     imagePlatform?: AiStudioBotImagePlatform;
     videoModel?: AiStudioBotVideoModel;
     autoCloseChrome?: boolean;
+    videoJobs?: OmniVideoJobSpec[];
     timeline?: ExportTimelinePayload;
     subtitlesSrt?: string | null;
     chaptersAss?: string | null;
@@ -4420,6 +4422,140 @@ export async function generateYoutubePackageApi(
       body: JSON.stringify(payload),
     },
     'YouTube Yayın Paketi Üretimi',
+    signal
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+    });
+  }
+  return result.data;
+}
+
+// =========================================================================
+// v4.3-F — Omni 1.2 Flash Altın Sahne Video Yönetmeni API Client
+// =========================================================================
+
+export interface GoldenVideoSceneDto {
+  sceneIndex: number;
+  sceneId: string;
+  title: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  score: number;
+  reasons: string[];
+  reasonSummary: string;
+  generationType: 'image_to_video' | 'text_to_video';
+  imagePath?: string;
+  suggestedDurationSec: number;
+  outputFilename: string;
+  text: string;
+  imagePrompt: string;
+  era: string;
+}
+
+export interface OmniVideoJobSpec {
+  sceneIndex: number;
+  sceneId?: string;
+  title: string;
+  prompt: string;
+  imagePath?: string;
+  durationSec: number;
+  outputFilename: string;
+}
+
+export interface VideoDirectorClientPayload {
+  projectSlug?: string;
+  projectTitle?: string;
+  scenes: Array<Record<string, unknown>>;
+  maxClips?: number;
+  defaultDurationSec?: number;
+  focusNote?: string;
+}
+
+export interface VideoDirectorSelectResponse {
+  ok: boolean;
+  selectedScenes: GoldenVideoSceneDto[];
+  totalScenes: number;
+  maxClips: number;
+}
+
+export interface VideoDirectorPromptResponse {
+  ok: boolean;
+  prompt: string;
+  estimatedPromptTokens: number;
+  projectTitle: string;
+  selectedScenes: GoldenVideoSceneDto[];
+  eligibleCount: number;
+  skippedCount: number;
+}
+
+export interface VideoDirectorGenerateJobsResponse {
+  ok: boolean;
+  jobs: OmniVideoJobSpec[];
+  modelUsed: string;
+  projectTitle: string;
+  selectedScenes: GoldenVideoSceneDto[];
+  savedPath?: string;
+}
+
+export async function selectGoldenVideoScenesApi(
+  payload: VideoDirectorClientPayload,
+  signal?: AbortSignal
+): Promise<VideoDirectorSelectResponse> {
+  const result = await runSingleFetch<VideoDirectorSelectResponse>(
+    '/api/video-director/select',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Altın Sahne Seçimi (0 Kota)',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function compileVideoDirectorPromptApi(
+  payload: VideoDirectorClientPayload & { projectTitle: string },
+  signal?: AbortSignal
+): Promise<VideoDirectorPromptResponse> {
+  const result = await runSingleFetch<VideoDirectorPromptResponse>(
+    '/api/video-director/prompt',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Omni Video Yönetmeni Promptu',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function generateVideoJobsApi(
+  payload: VideoDirectorClientPayload & { projectTitle: string },
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<VideoDirectorGenerateJobsResponse> {
+  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const result = await runSingleFetch<VideoDirectorGenerateJobsResponse>(
+    '/api/video-director/generate-jobs',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    'Omni video_jobs.json Üretimi',
     signal
   );
   if (!result.ok) {

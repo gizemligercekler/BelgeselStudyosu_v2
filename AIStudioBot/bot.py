@@ -1714,10 +1714,358 @@ def _timeline_v2_akisi(
     }
 
 
+# =========================================================================
+# v4.3-F: AI Studio Gemini Omni 1.2 Flash (16:9 1080p) Video Modu
+# =========================================================================
+
+
+def _guvenli_mp4_dosya_adi(ham_ad: str, scene_index: int) -> str:
+    """Path traversal engelleyerek guvenli .mp4 cikti dosya adi uretir."""
+    temiz = Path(str(ham_ad or "").replace("\\", "/")).name.strip()
+    temiz = re.sub(r"[^A-Za-z0-9._-]", "_", temiz)
+    temiz = re.sub(r"_+", "_", temiz).strip("._")
+    if not temiz:
+        temiz = f"scene_{int(scene_index):03d}_omni"
+    if not temiz.lower().endswith(".mp4"):
+        temiz = f"{Path(temiz).stem}.mp4"
+    return temiz
+
+
+def _guvenli_referans_gorsel_coz(raw_path: Optional[str], base_dir: Path) -> Optional[Path]:
+    """
+    Referans gorsel yolunu (goreli veya mutlak) cozer.
+    Goreli yollarda base_dir disina path traversal (..) cikisina izin vermez.
+    """
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    temiz = raw_path.strip()
+    if not temiz:
+        return None
+    aday = Path(temiz)
+    if aday.is_absolute():
+        return aday.resolve()
+    kok = base_dir.resolve()
+    cozulen = (kok / temiz.lstrip("/\\")).resolve()
+    try:
+        cozulen.relative_to(kok)
+    except ValueError as exc:
+        raise ValueError(f"Gecersiz referans gorsel yolu (base_dir disinda): {raw_path!r}") from exc
+    return cozulen
+
+
+def video_islerini_yukle_ve_dogrula(
+    jobs_path: Path,
+    base_dir: Optional[Path] = None,
+    default_duration_sec: int = config.OMNI_VIDEO_DURATION_SEC,
+) -> List[Dict[str, Any]]:
+    """
+    `video_jobs.json` dosyasini okur ve her isi dogrular:
+    `[{ sceneIndex, title, prompt, imagePath?, durationSec, outputFilename }]`
+    Top-level dizi veya `{"jobs": [...]}` formatini kabul eder.
+    """
+    yol = Path(jobs_path).resolve()
+    if not yol.is_file():
+        raise FileNotFoundError(f"video_jobs.json bulunamadi: {yol}")
+
+    ham = json.loads(yol.read_text(encoding="utf-8-sig"))
+    if isinstance(ham, dict) and isinstance(ham.get("jobs"), list):
+        ham_liste = ham["jobs"]
+    elif isinstance(ham, list):
+        ham_liste = ham
+    else:
+        raise ValueError("video_jobs.json bir JSON dizisi veya {'jobs': [...]} nesnesi olmalidir.")
+
+    kok_dizin = Path(base_dir).resolve() if base_dir is not None else yol.parent
+    min_d = int(getattr(config, "OMNI_VIDEO_MIN_DURATION_SEC", 5))
+    max_d = int(getattr(config, "OMNI_VIDEO_MAX_DURATION_SEC", 15))
+    varsayilan_sure = max(min_d, min(max_d, int(default_duration_sec)))
+
+    dogrulanmis: List[Dict[str, Any]] = []
+    gorulen_ciktilar: set[str] = set()
+    for i, item in enumerate(ham_liste):
+        if not isinstance(item, dict):
+            raise ValueError(f"video_jobs[{i}] nesne (object) olmalidir.")
+
+        raw_scene_idx = item.get("sceneIndex", item.get("orderNumber", i + 1))
+        try:
+            scene_index = int(raw_scene_idx)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"video_jobs[{i}].sceneIndex gecerli tamsayi olmalidir.") from exc
+        if scene_index < 0:
+            raise ValueError(f"video_jobs[{i}].sceneIndex negatif olamaz: {scene_index}")
+
+        title = str(item.get("title") or f"Sahne {scene_index}").strip()
+        prompt = str(item.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError(f"video_jobs[{i}] (Sahne {scene_index}) icin 'prompt' zorunludur.")
+
+        raw_dur = item.get("durationSec", varsayilan_sure)
+        try:
+            dur_sec = int(round(float(raw_dur)))
+        except (TypeError, ValueError):
+            dur_sec = varsayilan_sure
+        dur_sec = max(min_d, min(max_d, dur_sec))
+
+        raw_out = str(item.get("outputFilename") or f"{scene_index:03d}_omni.mp4").strip()
+        out_name = _guvenli_mp4_dosya_adi(raw_out, scene_index)
+        if out_name in gorulen_ciktilar:
+            out_name = f"{Path(out_name).stem}_{i + 1}.mp4"
+        gorulen_ciktilar.add(out_name)
+
+        raw_img = item.get("imagePath")
+        cozulen_img = _guvenli_referans_gorsel_coz(raw_img, kok_dizin) if raw_img else None
+        gorsel_var = bool(cozulen_img and cozulen_img.is_file())
+
+        dogrulanmis.append(
+            {
+                "sceneIndex": scene_index,
+                "sceneId": str(item.get("sceneId") or ""),
+                "title": title,
+                "prompt": prompt,
+                "imagePath": str(raw_img).strip() if isinstance(raw_img, str) and raw_img.strip() else None,
+                "resolvedImagePath": cozulen_img if gorsel_var else None,
+                "generationType": "image_to_video" if gorsel_var else "text_to_video",
+                "durationSec": dur_sec,
+                "outputFilename": out_name,
+            }
+        )
+
+    return dogrulanmis
+
+
+def _video_dosyasi_gecerli_mi(mp4_yolu: Path) -> bool:
+    min_bayt = int(getattr(config, "OMNI_VIDEO_MIN_VALID_BYTES", MIN_GECERLI_MEDYA_BAYT))
+    try:
+        return mp4_yolu.is_file() and mp4_yolu.stat().st_size >= min_bayt
+    except OSError:
+        return False
+
+
+def omni_video_akisi(
+    video_jobs_yolu: Path,
+    cikti_klasoru: Optional[Path] = None,
+    timeline_yolu: Optional[Path] = None,
+    dry_run: bool = False,
+    skip_existing: bool = True,
+    default_duration_sec: int = config.OMNI_VIDEO_DURATION_SEC,
+    driver: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    AI Studio `Gemini Omni 1.2 Flash` (`gemini-omni-1.2-flash`) 16:9 1080p video otomasyon akisi.
+    - Idempotent (`skip_existing=True`): hedef .mp4 gecerli boyutta zaten varsa atlar.
+    - `--dry-run`: tarayici/CDP/API cagirmadan yalnizca job dogrulamasi ve plan ozeti doner.
+    - `OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS = False`: System instructions kutusuna ASLA dokunmaz.
+    """
+    jobs_path = Path(video_jobs_yolu).resolve()
+    tl_path = Path(timeline_yolu).resolve() if timeline_yolu is not None else None
+    if tl_path is None and (jobs_path.parent / "timeline.json").is_file():
+        tl_path = jobs_path.parent / "timeline.json"
+    project_dir = tl_path.parent if tl_path is not None else jobs_path.parent
+
+    if cikti_klasoru is not None:
+        out_dir = Path(cikti_klasoru).resolve()
+    else:
+        out_dir = (project_dir / "media" / "ai_video").resolve()
+
+    jobs = video_islerini_yukle_ve_dogrula(
+        jobs_path,
+        base_dir=project_dir,
+        default_duration_sec=default_duration_sec,
+    )
+
+    planlanan: List[Dict[str, Any]] = []
+    skipped_existing: List[str] = []
+    for job in jobs:
+        hedef_mp4 = out_dir / job["outputFilename"]
+        zaten_var = skip_existing and _video_dosyasi_gecerli_mi(hedef_mp4)
+        if zaten_var:
+            skipped_existing.append(job["outputFilename"])
+        planlanan.append({**job, "targetPath": hedef_mp4, "skip": zaten_var})
+
+    bekleyenler = [j for j in planlanan if not j["skip"]]
+    _canli_log(
+        f"[AIStudioBot] [Omni Video] Model: {config.OMNI_VIDEO_MODEL_LABEL} ({config.OMNI_VIDEO_MODEL_ID}) | "
+        f"{config.OMNI_VIDEO_ASPECT_RATIO} {config.OMNI_VIDEO_RESOLUTION} | "
+        f"System instructions: {'kapalı' if not config.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS else 'açık'} | "
+        f"Toplam: {len(jobs)} · Bekleyen: {len(bekleyenler)} · Hazır/Atlanan: {len(skipped_existing)}"
+    )
+
+    if dry_run:
+        for idx, job in enumerate(planlanan, start=1):
+            durum_etk = "SKIP(hazır)" if job["skip"] else f"QUEUE({job['generationType']})"
+            _canli_log(
+                f"  [DRY-RUN {idx}/{len(planlanan)}] Sahne #{job['sceneIndex']} · {job['title']} -> "
+                f"{job['outputFilename']} ({job['durationSec']}s) [{durum_etk}]"
+            )
+        return {
+            "mode": "video",
+            "dry_run": True,
+            "model": config.OMNI_VIDEO_MODEL_LABEL,
+            "model_id": config.OMNI_VIDEO_MODEL_ID,
+            "aspect_ratio": config.OMNI_VIDEO_ASPECT_RATIO,
+            "resolution": config.OMNI_VIDEO_RESOLUTION,
+            "fallback_resolution": config.OMNI_VIDEO_FALLBACK_RESOLUTION,
+            "supports_system_instructions": config.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS,
+            "output_dir": str(out_dir),
+            "total_jobs": len(jobs),
+            "pending_jobs": len(bekleyenler),
+            "skipped_existing": skipped_existing,
+            "generated_videos": 0,
+            "failed_jobs": [],
+            "jobs": [
+                {
+                    "sceneIndex": j["sceneIndex"],
+                    "title": j["title"],
+                    "outputFilename": j["outputFilename"],
+                    "durationSec": j["durationSec"],
+                    "generationType": j["generationType"],
+                    "imagePath": j["imagePath"],
+                    "skip": j["skip"],
+                }
+                for j in planlanan
+            ],
+        }
+
+    if not bekleyenler:
+        _canli_log(f"[AIStudioBot] Özet: {len(jobs)}/{len(jobs)} hazır · 0 eksik (Omni Video)")
+        return {
+            "mode": "video",
+            "dry_run": False,
+            "model": config.OMNI_VIDEO_MODEL_LABEL,
+            "model_id": config.OMNI_VIDEO_MODEL_ID,
+            "aspect_ratio": config.OMNI_VIDEO_ASPECT_RATIO,
+            "resolution": config.OMNI_VIDEO_RESOLUTION,
+            "supports_system_instructions": config.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS,
+            "output_dir": str(out_dir),
+            "total_jobs": len(jobs),
+            "pending_jobs": 0,
+            "skipped_existing": skipped_existing,
+            "generated_videos": 0,
+            "failed_jobs": [],
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    aktif_driver = driver if driver is not None else AIStudioDriver(config.CHROME_DEBUG_URL)
+    baglan_fn = getattr(aktif_driver, "baglan", None)
+    if callable(baglan_fn):
+        try:
+            sig = inspect.signature(baglan_fn)
+            if "hedef_mod" in sig.parameters:
+                baglan_fn(hedef_mod="video")
+            else:
+                baglan_fn()
+        except (TypeError, ValueError):
+            baglan_fn()
+
+    uretildi = 0
+    basarisizlar: List[str] = []
+    quota_hit = False
+    video_timeout = int(getattr(config, "OMNI_VIDEO_TIMEOUT_SEC", VIDEO_URETIM_ZAMAN_ASIMI_SN))
+
+    try:
+        for sira, job in enumerate(bekleyenler, start=1):
+            _canli_log(
+                f"🎬 [Omni Video {sira}/{len(bekleyenler)}] Sahne #{job['sceneIndex']}: {job['title']} "
+                f"({job['generationType']} · {job['durationSec']}s -> {job['outputFilename']})"
+            )
+            durum, mesaj = "HATA", "Bilinmeyen hata"
+            kayit_ok = False
+            for deneme in (1, 2):
+                try:
+                    aktif_driver.video_sayfasini_hazirla(
+                        en_boy_orani=config.OMNI_VIDEO_ASPECT_RATIO,
+                        cozunurluk=config.OMNI_VIDEO_RESOLUTION,
+                        sure_sn=job["durationSec"],
+                        hazirlik_zaman_asimi_sn=max(30.0, HAZIRLIK_ZAMAN_ASIMI_SN),
+                    )
+                    durum, mesaj = aktif_driver.video_prompt_gonder_ve_bekle(
+                        prompt=job["prompt"],
+                        gorsel_yolu=job["resolvedImagePath"],
+                        zaman_asimi_sn=video_timeout,
+                    )
+                except Exception as exc:
+                    durum, mesaj = "HATA", str(exc)
+
+                if durum == "KOTA_DOLDU":
+                    quota_hit = True
+                    break
+
+                if durum == "BASARILI":
+                    try:
+                        kayit_yolu, yontem = aktif_driver.son_videoyu_kaydet(job["targetPath"])
+                        uretildi += 1
+                        kayit_ok = True
+                        _canli_log(
+                            f"💾 [Omni Video] Kaydedildi ({uretildi}/{len(bekleyenler)}): "
+                            f"{kayit_yolu.name} ({yontem})"
+                        )
+                        if tl_path is not None and tl_path.is_file():
+                            try:
+                                goreli = kayit_yolu.resolve().relative_to(project_dir.resolve()).as_posix()
+                                target_id = job["sceneId"] or str(job["sceneIndex"])
+                                timeline_sahne_guncelle(
+                                    timeline_yolu=tl_path,
+                                    scene_id=target_id,
+                                    goreli_yol=goreli,
+                                    media_type="ai_video",
+                                    sure_sn=float(job["durationSec"]),
+                                )
+                            except Exception as tl_err:
+                                _canli_log(f"⚠️ timeline.json güncelleme uyarısı: {tl_err}")
+                        break
+                    except Exception as save_err:
+                        durum, mesaj = "HATA", f"Video indirme hatasi: {save_err}"
+
+                if deneme == 1:
+                    _canli_log(
+                        f"⚠️ Sahne #{job['sceneIndex']} Omni video başarısız ({mesaj}) — yenilenip 1 kez tekrar deneniyor..."
+                    )
+                    try:
+                        aktif_driver.sayfayi_zorla_yenile()
+                    except Exception:
+                        pass
+                    time.sleep(2.0)
+
+            if quota_hit:
+                _canli_log(f"🛑 [Omni Video] Kota/limit tespit edildi: {mesaj}")
+                basarisizlar.append(job["outputFilename"])
+                break
+
+            if not kayit_ok:
+                basarisizlar.append(job["outputFilename"])
+                _canli_log(f"⚠️ [Omni Video] Sahne #{job['sceneIndex']} tamamlanamadı: {mesaj}")
+            elif sira < len(bekleyenler):
+                time.sleep(OTOMATIK_BEKLEME_SN)
+    finally:
+        _surucuyu_temiz_kapat(aktif_driver, sekmeyi_kapat=True)
+
+    hazir_toplam = len(skipped_existing) + uretildi
+    eksik_toplam = max(0, len(jobs) - hazir_toplam)
+    _canli_log(f"[AIStudioBot] Özet: {hazir_toplam}/{len(jobs)} hazır · {eksik_toplam} eksik (Omni Video)")
+    _canli_log(f"Indirilen YZ video: {uretildi}")
+
+    return {
+        "mode": "video",
+        "dry_run": False,
+        "model": config.OMNI_VIDEO_MODEL_LABEL,
+        "model_id": config.OMNI_VIDEO_MODEL_ID,
+        "aspect_ratio": config.OMNI_VIDEO_ASPECT_RATIO,
+        "resolution": config.OMNI_VIDEO_RESOLUTION,
+        "supports_system_instructions": config.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS,
+        "output_dir": str(out_dir),
+        "total_jobs": len(jobs),
+        "pending_jobs": len(bekleyenler),
+        "skipped_existing": skipped_existing,
+        "generated_videos": uretildi,
+        "failed_jobs": basarisizlar,
+        "quota_hit": quota_hit,
+    }
+
+
 def argumanlari_coz(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="bot.py",
-        description="BelgeselStudyosu AIStudioBot v2 — AI Studio, Gemini Web & Google Flow Gorsel/Video Uretim Botu",
+        description="BelgeselStudyosu AIStudioBot v2 — AI Studio (Nano Banana 3 & Omni 1.2 Flash), Gemini Web & Google Flow Botu",
     )
     ap.add_argument(
         "--timeline",
@@ -1741,13 +2089,41 @@ def argumanlari_coz(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--video-model",
         choices=["omni", "veo"],
         default="omni",
-        help="Google Flow YZ video modeli: omni (Omni Flash 1.2) veya veo (Veo 3.1 Lite).",
+        help="Video modeli: omni (Gemini Omni 1.2 Flash) veya veo (Veo 3.1 Lite).",
     )
     ap.add_argument(
         "--mode",
-        choices=["auto", "manual"],
-        default="manual",
-        help="Calisma modu: auto (tam otomatik) veya manual (sahne basi onay).",
+        choices=["image", "video", "auto", "manual"],
+        default="image",
+        help="Calisma modu: image (varsayilan NB3 gorsel akisi), video (AI Studio Omni 1.2 Flash video modu), auto veya manual.",
+    )
+    ap.add_argument(
+        "--video-jobs",
+        type=str,
+        default=None,
+        help="Omni 1.2 Flash video modu icin video_jobs.json dosya yolu.",
+    )
+    ap.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Video modunda .mp4 ciktilarinin kaydedilecegi klasor (varsayilan: <proje>/media/ai_video).",
+    )
+    ap.add_argument(
+        "--duration",
+        type=int,
+        default=config.OMNI_VIDEO_DURATION_SEC,
+        help="Omni 1.2 Flash varsayilan video suresi (5-15 sn, varsayilan: 8).",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Tarayici/API cagirmadan yalnizca video_jobs.json dogrulamasi ve plan ozeti calistirir.",
+    )
+    ap.add_argument(
+        "--no-skip-existing",
+        action="store_true",
+        help="Hedef .mp4 zaten varsa atlamak yerine yeniden uretir.",
     )
     return ap.parse_args(argv)
 
@@ -1755,17 +2131,42 @@ def argumanlari_coz(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None):
     args = argumanlari_coz(argv)
 
-    console.print("[bold cyan]=== BelgeselStudyosu AIStudioBot v2 (AI Studio, Gemini Web & Google Flow) ===[/bold cyan]\n")
+    console.print("[bold cyan]=== BelgeselStudyosu AIStudioBot v2 (Nano Banana 3 & Omni 1.2 Flash) ===[/bold cyan]\n")
 
-    # CLI'dan --timeline verildiyse dogrudan timeline v2 modunda calis
+    # v4.3-F: AI Studio Gemini Omni 1.2 Flash Video Modu (--mode video veya --video-jobs)
+    if args.mode == "video" or args.video_jobs:
+        jobs_yolu: Optional[Path] = Path(args.video_jobs) if args.video_jobs else None
+        if jobs_yolu is None and args.timeline:
+            aday = Path(args.timeline).resolve().parent / "video_jobs.json"
+            if aday.is_file():
+                jobs_yolu = aday
+        if jobs_yolu is None:
+            console.print(
+                "[bold red]HATA:[/bold red] Video modu icin `--video-jobs <video_jobs.json>` "
+                "(veya proje klasorunde `video_jobs.json` bulunan `--timeline`) gereklidir."
+            )
+            sys.exit(1)
+
+        omni_video_akisi(
+            video_jobs_yolu=jobs_yolu,
+            cikti_klasoru=Path(args.output_dir) if args.output_dir else None,
+            timeline_yolu=Path(args.timeline) if args.timeline else None,
+            dry_run=bool(args.dry_run),
+            skip_existing=not bool(args.no_skip_existing),
+            default_duration_sec=args.duration,
+        )
+        return
+
+    # CLI'dan --timeline verildiyse dogrudan timeline v2 modunda calis (100% geriye uyumlu)
     if args.timeline:
+        tl_mode = "auto" if args.mode == "auto" else "manual"
         _timeline_v2_akisi(
             timeline_yolu=Path(args.timeline),
             gorev=args.task,
             image_platform=args.image_platform,
             video_model=args.video_model,
-            mode=args.mode,
-            etkilesimli=(args.mode == "manual"),
+            mode=tl_mode,
+            etkilesimli=(tl_mode == "manual"),
         )
         return
 

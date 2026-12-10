@@ -1,7 +1,9 @@
+import importlib.util
 import io
 import json
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -11,6 +13,56 @@ from unittest import mock
 BOT_DIR = Path(__file__).resolve().parent
 if str(BOT_DIR) not in sys.path:
     sys.path.insert(0, str(BOT_DIR))
+
+
+def _ensure_optional_test_stubs() -> None:
+    """Provide minimal stdlib stubs when rich/playwright are absent in headless CI."""
+    if importlib.util.find_spec("rich") is None:
+        rich_mod = types.ModuleType("rich")
+        console_mod = types.ModuleType("rich.console")
+        panel_mod = types.ModuleType("rich.panel")
+        prompt_mod = types.ModuleType("rich.prompt")
+
+        class _StubConsole:
+            def print(self, *args, **kwargs):
+                pass
+
+        class _StubPanel:
+            def __init__(self, renderable="", **kwargs):
+                self.renderable = renderable
+
+        class _StubPrompt:
+            @staticmethod
+            def ask(prompt="", default=""):
+                return default
+
+        console_mod.Console = _StubConsole
+        panel_mod.Panel = _StubPanel
+        prompt_mod.Prompt = _StubPrompt
+        sys.modules.setdefault("rich", rich_mod)
+        sys.modules.setdefault("rich.console", console_mod)
+        sys.modules.setdefault("rich.panel", panel_mod)
+        sys.modules.setdefault("rich.prompt", prompt_mod)
+
+    if importlib.util.find_spec("playwright") is None:
+        pw_mod = types.ModuleType("playwright")
+        sync_mod = types.ModuleType("playwright.sync_api")
+
+        class _StubType:
+            pass
+
+        def _stub_sync_playwright():
+            raise RuntimeError("playwright is not installed in this headless test environment")
+
+        sync_mod.Browser = _StubType
+        sync_mod.Page = _StubType
+        sync_mod.Playwright = _StubType
+        sync_mod.sync_playwright = _stub_sync_playwright
+        sys.modules.setdefault("playwright", pw_mod)
+        sys.modules.setdefault("playwright.sync_api", sync_mod)
+
+
+_ensure_optional_test_stubs()
 
 import bot
 import config
@@ -672,5 +724,256 @@ class TestChromeTabHygieneAndRestoreFlags(unittest.TestCase):
             self.assertIn("Nano Banana 2.1 limiti tespit edildi → gemini.google.com yedeğine geçiliyor", out)
 
 
+class TestOmniVideoMode(unittest.TestCase):
+    def test_omni_video_constants_and_system_instructions_guard(self):
+        self.assertEqual(config.OMNI_VIDEO_MODEL_LABEL, "Gemini Omni 1.2 Flash")
+        self.assertEqual(config.OMNI_VIDEO_MODEL_ID, "gemini-omni-1.2-flash")
+        self.assertEqual(config.OMNI_VIDEO_ASPECT_RATIO, "16:9")
+        self.assertEqual(config.OMNI_VIDEO_RESOLUTION, "1080p")
+        self.assertEqual(config.OMNI_VIDEO_FALLBACK_RESOLUTION, "720p")
+        self.assertEqual(config.OMNI_VIDEO_DURATION_SEC, 8)
+        self.assertFalse(config.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS)
+
+        # AIStudioDriver mirrors config constants
+        self.assertEqual(AIStudioDriver.OMNI_VIDEO_MODEL_LABEL, "Gemini Omni 1.2 Flash")
+        self.assertEqual(AIStudioDriver.OMNI_VIDEO_MODEL_ID, "gemini-omni-1.2-flash")
+        self.assertEqual(AIStudioDriver.OMNI_VIDEO_ASPECT_RATIO, "16:9")
+        self.assertEqual(AIStudioDriver.OMNI_VIDEO_RESOLUTION, "1080p")
+        self.assertFalse(AIStudioDriver.OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS)
+
+        # Ensure video_sayfasini_hazirla never calls/searches System instructions
+        drv = AIStudioDriver()
+        drv.page = mock.MagicMock()
+        drv.page.url = "https://aistudio.google.com/prompts/new_chat"
+        drv.page.locator.return_value.count.return_value = 0
+        drv._prompt_kutusu_hazir_mi = mock.MagicMock(return_value=True)
+        drv.omni_video_modeli_sec = mock.MagicMock(return_value=True)
+        drv._en_boy_orani_sec = mock.MagicMock(return_value=True)
+        drv._video_cozunurluk_sec = mock.MagicMock(return_value="1080p")
+        drv._video_suresi_ayarla = mock.MagicMock(return_value=8)
+        drv._yeni_sohbet_butonu_bul = mock.MagicMock(return_value=None)
+
+        with mock.patch("ai_studio_driver.time.sleep"):
+            info = drv.video_sayfasini_hazirla(en_boy_orani="16:9", cozunurluk="1080p", sure_sn=8)
+
+        self.assertEqual(info["model"], "Gemini Omni 1.2 Flash")
+        self.assertEqual(info["aspect_ratio"], "16:9")
+        self.assertEqual(info["resolution"], "1080p")
+        self.assertEqual(info["duration_sec"], 8)
+        self.assertFalse(info["system_instructions_touched"])
+        drv.omni_video_modeli_sec.assert_called_once()
+        drv._en_boy_orani_sec.assert_called_once_with("16:9")
+        drv._video_cozunurluk_sec.assert_called_once_with(hedef="1080p", yedek="720p")
+        drv._video_suresi_ayarla.assert_called_once_with(8)
+
+    def test_cli_backward_compatible_image_default_and_video_flags(self):
+        default_args = bot.argumanlari_coz([])
+        self.assertEqual(default_args.mode, "image")
+        self.assertIsNone(default_args.video_jobs)
+        self.assertFalse(default_args.dry_run)
+        self.assertEqual(default_args.duration, 8)
+
+        video_args = bot.argumanlari_coz(
+            ["--mode", "video", "--video-jobs", "video_jobs.json", "--duration", "10", "--dry-run"]
+        )
+        self.assertEqual(video_args.mode, "video")
+        self.assertEqual(video_args.video_jobs, "video_jobs.json")
+        self.assertEqual(video_args.duration, 10)
+        self.assertTrue(video_args.dry_run)
+
+    def test_video_mode_dry_run_validates_jobs_skip_existing_and_blocks_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp)
+            images_dir = project_dir / "media" / "images"
+            videos_dir = project_dir / "media" / "ai_video"
+            images_dir.mkdir(parents=True, exist_ok=True)
+            videos_dir.mkdir(parents=True, exist_ok=True)
+
+            # Existing approved still for Image-to-Video
+            still_path = images_dir / "001_opening.jpg"
+            still_path.write_bytes(FAKE_JPEG_BYTES)
+
+            # Pre-existing valid MP4 (>= OMNI_VIDEO_MIN_VALID_BYTES) -> must be skipped idempotently
+            existing_mp4 = videos_dir / "002_already_done_omni.mp4"
+            existing_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + (b"A" * 60_000))
+
+            # Corrupt/tiny MP4 -> must NOT be skipped
+            corrupt_mp4 = videos_dir / "003_corrupt_omni.mp4"
+            corrupt_mp4.write_bytes(b"tiny")
+
+            jobs_payload = [
+                {
+                    "sceneIndex": 1,
+                    "title": "Cold Open Establishing",
+                    "prompt": "Slow orbital push-in across mountain ruins at dawn, silent ambient motion, no speech, no dialogue, no music, no text overlay, no modern objects",
+                    "imagePath": "media/images/001_opening.jpg",
+                    "durationSec": 8,
+                    "outputFilename": "001_opening_omni.mp4",
+                },
+                {
+                    "sceneIndex": 2,
+                    "title": "Already Done Scene",
+                    "prompt": "Gentle drifting mist over valley, silent ambient motion, no speech, no dialogue, no music, no text overlay, no modern objects",
+                    "durationSec": 10,
+                    "outputFilename": "002_already_done_omni.mp4",
+                },
+                {
+                    "sceneIndex": 3,
+                    "title": "Text to Video Scene",
+                    "prompt": "Slow aerial crane over ocean storm horizon, silent ambient motion, no speech, no dialogue, no music, no text overlay, no modern objects",
+                    "durationSec": 25,  # Should clamp to 15
+                    "outputFilename": "003_corrupt_omni.mp4",
+                },
+            ]
+            jobs_file = project_dir / "video_jobs.json"
+            jobs_file.write_text(json.dumps(jobs_payload, indent=2), encoding="utf-8")
+
+            # Dry-run MUST NOT instantiate AIStudioDriver or touch Playwright
+            buf = io.StringIO()
+            with (
+                mock.patch.object(bot, "AIStudioDriver", side_effect=AssertionError("Driver must not run in dry-run!")),
+                redirect_stdout(buf),
+            ):
+                summary = bot.omni_video_akisi(
+                    video_jobs_yolu=jobs_file,
+                    dry_run=True,
+                    skip_existing=True,
+                )
+
+            self.assertEqual(summary["mode"], "video")
+            self.assertTrue(summary["dry_run"])
+            self.assertEqual(summary["model"], "Gemini Omni 1.2 Flash")
+            self.assertEqual(summary["model_id"], "gemini-omni-1.2-flash")
+            self.assertEqual(summary["aspect_ratio"], "16:9")
+            self.assertEqual(summary["resolution"], "1080p")
+            self.assertFalse(summary["supports_system_instructions"])
+            self.assertEqual(summary["total_jobs"], 3)
+            self.assertEqual(summary["pending_jobs"], 2)
+            self.assertEqual(summary["skipped_existing"], ["002_already_done_omni.mp4"])
+            self.assertEqual(summary["jobs"][0]["generationType"], "image_to_video")
+            self.assertEqual(summary["jobs"][2]["generationType"], "text_to_video")
+            self.assertEqual(summary["jobs"][2]["durationSec"], 15)
+            self.assertFalse(summary["jobs"][2]["skip"])
+
+            # Path traversal in imagePath MUST be rejected
+            bad_jobs_file = project_dir / "bad_video_jobs.json"
+            bad_jobs_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "sceneIndex": 1,
+                            "title": "Traversal Test",
+                            "prompt": "Test prompt",
+                            "imagePath": "../../outside_secret.jpg",
+                            "durationSec": 8,
+                            "outputFilename": "001_bad.mp4",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                bot.video_islerini_yukle_ve_dogrula(bad_jobs_file, base_dir=project_dir)
+
+    def test_omni_video_workflow_runs_image_to_video_and_updates_timeline(self):
+        class FakeOmniDriver:
+            def __init__(self):
+                self.connected_mode = None
+                self.prepared_calls = []
+                self.prompt_calls = []
+                self.closed = False
+
+            def baglan(self, hedef_mod: str = "image"):
+                self.connected_mode = hedef_mod
+
+            def video_sayfasini_hazirla(self, en_boy_orani="16:9", cozunurluk="1080p", sure_sn=8, **kwargs):
+                self.prepared_calls.append((en_boy_orani, cozunurluk, sure_sn))
+                return {"system_instructions_touched": False}
+
+            def video_prompt_gonder_ve_bekle(self, prompt, gorsel_yolu=None, zaman_asimi_sn=240):
+                self.prompt_calls.append((prompt, gorsel_yolu))
+                return "BASARILI", "Omni ok"
+
+            def son_videoyu_kaydet(self, hedef_mp4_yolu: Path):
+                hedef_mp4_yolu.parent.mkdir(parents=True, exist_ok=True)
+                hedef_mp4_yolu.write_bytes(b"\x00\x00\x00\x18ftypmp42" + (b"V" * 60_000))
+                return hedef_mp4_yolu, "mock_omni_blob"
+
+            def kapat(self, **kwargs):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp)
+            images_dir = project_dir / "media" / "images"
+            images_dir.mkdir(parents=True, exist_ok=True)
+            still = images_dir / "001_hero.jpg"
+            still.write_bytes(FAKE_JPEG_BYTES)
+
+            timeline_path = project_dir / "timeline.json"
+            timeline_path.write_text(
+                json.dumps(
+                    {
+                        "scenes": [
+                            {
+                                "id": "scene_1",
+                                "orderNumber": 1,
+                                "title": "Hero Opening",
+                                "mediaType": "ai_image",
+                                "filename": "media/images/001_hero.jpg",
+                                "status": "ready",
+                            }
+                        ]
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            jobs_file = project_dir / "video_jobs.json"
+            jobs_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "sceneIndex": 1,
+                            "sceneId": "scene_1",
+                            "title": "Hero Opening",
+                            "prompt": "Slow push-in across ancient hall, silent ambient motion, no speech, no dialogue, no music, no text overlay, no modern objects",
+                            "imagePath": "media/images/001_hero.jpg",
+                            "durationSec": 8,
+                            "outputFilename": "001_Hero_Opening_omni.mp4",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            fake_drv = FakeOmniDriver()
+            buf = io.StringIO()
+            with mock.patch.object(bot.time, "sleep"), redirect_stdout(buf):
+                summary = bot.omni_video_akisi(
+                    video_jobs_yolu=jobs_file,
+                    timeline_yolu=timeline_path,
+                    dry_run=False,
+                    skip_existing=True,
+                    driver=fake_drv,
+                )
+
+            self.assertEqual(fake_drv.connected_mode, "video")
+            self.assertEqual(fake_drv.prepared_calls, [("16:9", "1080p", 8)])
+            self.assertEqual(len(fake_drv.prompt_calls), 1)
+            self.assertEqual(fake_drv.prompt_calls[0][1], still.resolve())
+            self.assertTrue(fake_drv.closed)
+            self.assertEqual(summary["generated_videos"], 1)
+            self.assertEqual(summary["failed_jobs"], [])
+
+            out_mp4 = project_dir / "media" / "ai_video" / "001_Hero_Opening_omni.mp4"
+            self.assertTrue(out_mp4.is_file())
+
+            tl_updated = json.loads(timeline_path.read_text(encoding="utf-8"))
+            self.assertEqual(tl_updated["scenes"][0]["mediaType"], "ai_video")
+            self.assertEqual(tl_updated["scenes"][0]["filename"], "media/ai_video/001_Hero_Opening_omni.mp4")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

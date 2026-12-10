@@ -8,7 +8,8 @@ export type HarnessId =
   | 'curator'
   | 'qa_auditor'
   | 'script_architect'
-  | 'youtube_packager';
+  | 'youtube_packager'
+  | 'video_director';
 
 export interface HarnessStatEntry {
   id: HarnessId;
@@ -35,6 +36,7 @@ export const HARNESS_FILES: Record<HarnessId, string> = {
   qa_auditor: '04_qa_auditor.md',
   script_architect: '05_script_architect.md',
   youtube_packager: '06_youtube_packager.md',
+  video_director: '07_video_director.md',
 };
 
 const HARNESS_ORDER: HarnessId[] = [
@@ -44,6 +46,7 @@ const HARNESS_ORDER: HarnessId[] = [
   'qa_auditor',
   'script_architect',
   'youtube_packager',
+  'video_director',
 ];
 
 interface HarnessCacheEntry {

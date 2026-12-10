@@ -144,6 +144,24 @@ import {
   type YoutubePackagerLlmInvoker,
   type YoutubePackagerSceneInput,
 } from './server/youtubePackager.ts';
+import {
+  buildVideoDirectorPrompt,
+  generateVideoJobsWithAi,
+  saveVideoJobsFile,
+  selectGoldenVideoScenes,
+  VIDEO_DIRECTOR_ALLOW_FLASH_FALLBACK,
+  VIDEO_DIRECTOR_COLAB_TIMEOUT_MS,
+  VIDEO_DIRECTOR_DEFAULT_DURATION_SEC,
+  VIDEO_DIRECTOR_DEFAULT_MAX_CLIPS,
+  VIDEO_DIRECTOR_HYDROGEN_TIMEOUT_MS,
+  VIDEO_DIRECTOR_MAX_CLIPS,
+  VIDEO_DIRECTOR_NEON_HIGH_SUGGESTION,
+  VIDEO_DIRECTOR_NOTES_MAX_CHARS,
+  type VideoDirectorEraAnchorInput,
+  type VideoDirectorLlmInvoker,
+  type VideoDirectorSceneInput,
+  type VideoJobSpec,
+} from './server/videoDirector.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -24716,17 +24734,24 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
       const body = (req.body || {}) as {
         task?: string;
+        mode?: string;
         imagePlatform?: string;
         videoModel?: string;
         autoCloseChrome?: boolean;
+        videoJobs?: VideoJobSpec[];
         timeline?: Record<string, unknown>;
         subtitlesSrt?: string | null;
         chaptersAss?: string | null;
         kineticSubtitlesAss?: string | null;
       };
 
+      const botMode: 'image' | 'video' = body.mode === 'video' ? 'video' : 'image';
       const task: AiStudioBotTaskServer =
-        body.task === 'images' || body.task === 'videos' ? body.task : 'all';
+        botMode === 'video'
+          ? 'videos'
+          : body.task === 'images' || body.task === 'videos'
+            ? body.task
+            : 'all';
       const imagePlatform: AiStudioBotImagePlatformServer =
         body.imagePlatform === 'gemini' ? 'gemini' : 'aistudio';
       const videoModel: AiStudioBotVideoModelServer =
@@ -24735,9 +24760,25 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
-      if (!timelinePath) {
+      const videoJobsPath = resolveSafePathWithin(projectDir, 'video_jobs.json');
+      if (!timelinePath || !videoJobsPath) {
         res.status(403).json({ error: 'Güvenli olmayan proje yolu.' });
         return;
+      }
+
+      if (botMode === 'video') {
+        if (Array.isArray(body.videoJobs) && body.videoJobs.length > 0) {
+          await saveVideoJobsFile(projectDir, body.videoJobs);
+        } else {
+          try {
+            await fsp.access(videoJobsPath);
+          } catch {
+            res.status(400).json({
+              error: `projects/${rawSlug}/video_jobs.json bulunamadı. Önce Omni Video iş listesini üretin.`,
+            });
+            return;
+          }
+        }
       }
 
       if (body.timeline && typeof body.timeline === 'object') {
@@ -24867,15 +24908,19 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             }
 
             const startupUrls: string[] = [];
-            if (task === 'images' || task === 'all') {
-              startupUrls.push(
-                imagePlatform === 'gemini'
-                  ? 'https://gemini.google.com/app'
-                  : 'https://aistudio.google.com/prompts/new_chat'
-              );
-            }
-            if (task === 'videos' || task === 'all') {
-              startupUrls.push('https://labs.google/fx/tools/flow');
+            if (botMode === 'video') {
+              startupUrls.push('https://aistudio.google.com/prompts/new_chat');
+            } else {
+              if (task === 'images' || task === 'all') {
+                startupUrls.push(
+                  imagePlatform === 'gemini'
+                    ? 'https://gemini.google.com/app'
+                    : 'https://aistudio.google.com/prompts/new_chat'
+                );
+              }
+              if (task === 'videos' || task === 'all') {
+                startupUrls.push('https://labs.google/fx/tools/flow');
+              }
             }
 
             await fsp.mkdir(CHROME_BOT_PROFILE_DIR, { recursive: true });
@@ -24944,18 +24989,28 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           job.status = 'running';
           job.currentStage = 'AIStudioBot çalışıyor...';
 
-          const pyArgs = [
-            '--timeline',
-            timelinePath,
-            '--task',
-            task,
-            '--image-platform',
-            imagePlatform,
-            '--video-model',
-            videoModel,
-            '--mode',
-            'auto',
-          ];
+          const pyArgs =
+            botMode === 'video'
+              ? [
+                  '--mode',
+                  'video',
+                  '--video-jobs',
+                  videoJobsPath,
+                  '--timeline',
+                  timelinePath,
+                ]
+              : [
+                  '--timeline',
+                  timelinePath,
+                  '--task',
+                  task,
+                  '--image-platform',
+                  imagePlatform,
+                  '--video-model',
+                  videoModel,
+                  '--mode',
+                  'auto',
+                ];
 
           const candidates: Array<{ cmd: string; fullArgs: string[] }> =
             process.platform === 'win32'
@@ -25889,6 +25944,243 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const msg = rawMsg.includes('Neon High')
         ? rawMsg
         : `${rawMsg} ${YOUTUBE_PACKAGER_NEON_HIGH_SUGGESTION}`;
+      res.status(status).json({
+        error: msg,
+        ...(code ? { code } : {}),
+      });
+    }
+  });
+
+  // =========================================================================
+  // v4.3-F — Evrensel Video Yönetmeni & Gemini Omni 1.2 Flash Altın Sahne API
+  // =========================================================================
+  const parseVideoDirectorBody = (raw: unknown) => {
+    const body = (raw && typeof raw === 'object' ? raw : {}) as {
+      projectSlug?: unknown;
+      projectTitle?: unknown;
+      scenes?: unknown;
+      maxClips?: unknown;
+      defaultDurationSec?: unknown;
+      eraAnchor?: unknown;
+      focusNote?: unknown;
+    };
+    const projectSlug =
+      typeof body.projectSlug === 'string' && isValidProjectSlug(body.projectSlug.trim())
+        ? body.projectSlug.trim()
+        : '';
+    const projectTitle =
+      typeof body.projectTitle === 'string'
+        ? body.projectTitle.replace(/\s+/g, ' ').trim().slice(0, 260)
+        : '';
+    const scenes: VideoDirectorSceneInput[] = Array.isArray(body.scenes)
+      ? (body.scenes as VideoDirectorSceneInput[])
+      : [];
+    const parsedMax = Number(body.maxClips);
+    const maxClips =
+      Number.isFinite(parsedMax) && parsedMax > 0
+        ? Math.max(1, Math.min(VIDEO_DIRECTOR_MAX_CLIPS, Math.round(parsedMax)))
+        : VIDEO_DIRECTOR_DEFAULT_MAX_CLIPS;
+    const parsedDur = Number(body.defaultDurationSec);
+    const defaultDurationSec =
+      Number.isFinite(parsedDur) && parsedDur > 0
+        ? Math.max(5, Math.min(15, Math.round(parsedDur)))
+        : VIDEO_DIRECTOR_DEFAULT_DURATION_SEC;
+    const eraAnchor =
+      body.eraAnchor && typeof body.eraAnchor === 'object'
+        ? (body.eraAnchor as VideoDirectorEraAnchorInput)
+        : null;
+    const focusNote =
+      typeof body.focusNote === 'string'
+        ? body.focusNote.slice(0, VIDEO_DIRECTOR_NOTES_MAX_CHARS)
+        : '';
+    return {
+      projectSlug,
+      projectTitle,
+      scenes,
+      maxClips,
+      defaultDurationSec,
+      eraAnchor,
+      focusNote,
+    };
+  };
+
+  app.post('/api/video-director/select', (req: Request, res: Response) => {
+    try {
+      const parsed = parseVideoDirectorBody(req.body);
+      const selectedScenes = selectGoldenVideoScenes(
+        parsed.scenes,
+        parsed.maxClips,
+        parsed.defaultDurationSec
+      );
+      res.json({
+        ok: true,
+        selectedScenes,
+        totalScenes: parsed.scenes.length,
+        maxClips: parsed.maxClips,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Altın sahneler seçilemedi.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/video-director/prompt', async (req: Request, res: Response) => {
+    try {
+      const parsed = parseVideoDirectorBody(req.body);
+      if (!parsed.projectTitle) {
+        res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
+        return;
+      }
+
+      let eraAnchor = parsed.eraAnchor;
+      if (!eraAnchor && parsed.projectSlug) {
+        try {
+          const { projectDir } = await ensureProjectStructure(parsed.projectSlug);
+          const qaState = await readQualityAuditState(projectDir);
+          if (qaState?.eraAnchor) {
+            eraAnchor = qaState.eraAnchor as VideoDirectorEraAnchorInput;
+          }
+        } catch {
+          // optional era anchor
+        }
+      }
+
+      const compiled = buildVideoDirectorPrompt({
+        projectTitle: parsed.projectTitle,
+        scenes: parsed.scenes,
+        maxClips: parsed.maxClips,
+        defaultDurationSec: parsed.defaultDurationSec,
+        eraAnchor,
+        focusNote: parsed.focusNote,
+      });
+      res.json({
+        ok: true,
+        ...compiled,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Omni video yönetmeni promptu oluşturulamadı.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/video-director/generate-jobs', async (req: Request, res: Response) => {
+    try {
+      const parsed = parseVideoDirectorBody(req.body);
+      if (!parsed.projectTitle) {
+        res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
+        return;
+      }
+
+      let projectDir: string | undefined;
+      let eraAnchor = parsed.eraAnchor;
+      if (parsed.projectSlug) {
+        const ensured = await ensureProjectStructure(parsed.projectSlug);
+        projectDir = ensured.projectDir;
+        if (!eraAnchor) {
+          try {
+            const qaState = await readQualityAuditState(projectDir);
+            if (qaState?.eraAnchor) {
+              eraAnchor = qaState.eraAnchor as VideoDirectorEraAnchorInput;
+            }
+          } catch {
+            // optional era anchor
+          }
+        }
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const reqCfg = resolveLlmConfigFromRequest(req);
+      let customBaseUrl = reqCfg.customBaseUrl;
+      let customModel = reqCfg.customModel;
+      if (!customBaseUrl || !customModel) {
+        try {
+          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+          if (!customBaseUrl && defaults.customLlmBaseUrl) {
+            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+          }
+          if (!customModel && defaults.customLlmModel) {
+            customModel = String(defaults.customLlmModel).trim();
+          }
+        } catch {
+          // ignore defaults read failure
+        }
+      }
+
+      // Strict v4.3-F guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      const strictLlmConfig: ResolvedLlmRequestConfig = {
+        provider: 'gemini_with_custom_fallback',
+        customBaseUrl,
+        customModel: customModel || 'qwen4:latest',
+        customApiKey: reqCfg.customApiKey,
+        allowFlashFallback: VIDEO_DIRECTOR_ALLOW_FLASH_FALLBACK,
+      };
+
+      if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+        res.status(400).json({
+          error: `Aktif Gemini Hydrogen anahtarı veya Colab sunucusu yapılandırılmamış. ${VIDEO_DIRECTOR_NEON_HIGH_SUGGESTION}`,
+        });
+        return;
+      }
+
+      const llmInvoker: VideoDirectorLlmInvoker = async ({
+        systemInstruction,
+        prompt,
+        label,
+        maxTokens,
+        hydrogenTimeoutMs,
+        colabTimeoutMs,
+        signal,
+      }) => {
+        const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: 'gemini-4-hydrogen',
+          contents: prompt as never,
+          label,
+          llmConfig: strictLlmConfig,
+          allowFlashFallback: VIDEO_DIRECTOR_ALLOW_FLASH_FALLBACK,
+          geminiTimeoutMs: hydrogenTimeoutMs ?? VIDEO_DIRECTOR_HYDROGEN_TIMEOUT_MS,
+          customTimeoutMs: colabTimeoutMs ?? VIDEO_DIRECTOR_COLAB_TIMEOUT_MS,
+          customMaxTokens: maxTokens,
+          retryWaitRangeMs: [1500, 2500],
+          signal,
+          config: {
+            systemInstruction,
+            maxOutputTokens: maxTokens,
+          },
+        });
+        return { text: response.text ?? '', modelUsed };
+      };
+
+      const result = await generateVideoJobsWithAi({
+        input: {
+          projectTitle: parsed.projectTitle,
+          scenes: parsed.scenes,
+          maxClips: parsed.maxClips,
+          defaultDurationSec: parsed.defaultDurationSec,
+          eraAnchor,
+          focusNote: parsed.focusNote,
+        },
+        llmInvoker,
+        projectDir,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.apiOk(
+        'POST /api/video-director/generate-jobs',
+        `Omni video_jobs.json üretildi (${result.jobs.length} altın sahne · ${result.modelUsed})`
+      );
+
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      const status = code === 'FLASH_APPROVAL_REQUIRED' ? 503 : 500;
+      const rawMsg = err instanceof Error ? err.message : 'Omni video iş listesi üretilemedi.';
+      const msg = rawMsg.includes('Neon High')
+        ? rawMsg
+        : `${rawMsg} ${VIDEO_DIRECTOR_NEON_HIGH_SUGGESTION}`;
       res.status(status).json({
         error: msg,
         ...(code ? { code } : {}),

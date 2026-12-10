@@ -43,6 +43,24 @@ AI_STUDIO_MODEL_PRIORITY = (
 )
 GEMINI_WEB_FALLBACK_URL = "https://gemini.google.com/app"
 
+# AI Studio Gemini Omni 1.2 Flash 16:9 video uretim sabitleri (v4.3-F)
+# NOT: AI Studio UI'da Omni 1.2 Flash icin "System instructions" desteklenmez ("Not supported for this model").
+# Bot bu kutuyu ASLA aramaz veya doldurmaz; tum talimatlar dogrudan ana prompta yazilir.
+OMNI_VIDEO_MODEL_LABEL = "Gemini Omni 1.2 Flash"
+OMNI_VIDEO_MODEL_ID = "gemini-omni-1.2-flash"
+OMNI_VIDEO_ASPECT_RATIO = "16:9"
+OMNI_VIDEO_RESOLUTION = "1080p"
+OMNI_VIDEO_FALLBACK_RESOLUTION = "720p"
+OMNI_VIDEO_DURATION_SEC = 8
+OMNI_VIDEO_MIN_DURATION_SEC = 5
+OMNI_VIDEO_MAX_DURATION_SEC = 15
+OMNI_VIDEO_SUPPORTS_SYSTEM_INSTRUCTIONS = False
+OMNI_VIDEO_TIMEOUT_SEC = 240
+OMNI_VIDEO_MIN_VALID_BYTES = 50_000
+OMNI_VIDEO_SILENT_SUFFIX = (
+    "silent ambient motion, no speech, no dialogue, no music, no text overlay, no modern objects"
+)
+
 # Ingilizce promptta tam kelime olarak aranacak 2K ipuclari
 IKI_K_IPUCU_EN = [
     # Parsomen, kitap, el yazmasi, tomar

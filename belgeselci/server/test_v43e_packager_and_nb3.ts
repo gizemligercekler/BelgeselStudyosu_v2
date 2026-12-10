@@ -273,7 +273,7 @@ async function main() {
     // =========================================================================
     {
       const stats = getHarnessStats();
-      assert.equal(stats.harnesses.length, 6, 'All 6 harnesses (01..06) must be registered');
+      assert.ok(stats.harnesses.length >= 6, 'All 6 core harnesses (01..06) must be registered');
 
       const h01 = loadHarness('era_anchor');
       const h02 = loadHarness('scene_planner');
