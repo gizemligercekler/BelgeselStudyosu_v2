@@ -166,6 +166,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               onClick={() => onSelectStep(canAccessStep2 ? 2 : 1)}
+              title={canAccessStep2 ? 'Stüdyo ekranına dön' : 'Başlangıç ekranına dön'}
               className="flex shrink-0 items-center gap-2 rounded-md text-left focus:outline-none"
             >
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#D99B26]/30 bg-[#D99B26]/10 text-[#D99B26]">
@@ -182,13 +183,21 @@ export const TopBar: React.FC<TopBarProps> = ({
               {STEPS.map((item, idx) => {
                 const active = activeView === 'editor' && activeStep === item.step;
                 const enabled = isStepClickable(item.step);
+                const stepTitle = !enabled
+                  ? `${item.num} ${item.label} — Önce bir sahne planı oluşturun`
+                  : item.step === 1
+                    ? '01 Başlat — Ses yükleme, Senaryo Mimarı ve ön hazırlık'
+                    : item.step === 2
+                      ? '02 Stüdyo — Zaman çizelgesi, medya ve animasyon düzenleme'
+                      : '03 Dışa Aktar — Final 1080p render, ses miksajı ve yayın paketi';
                 return (
                   <React.Fragment key={item.step}>
                     <button
                       type="button"
                       disabled={!enabled}
+                      title={stepTitle}
                       onClick={() => enabled && onSelectStep(item.step)}
-                      className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-sm transition-colors ${
+                      className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm transition-colors ${
                         active
                           ? 'bg-[#1A2230] font-medium text-[#F1F5F9] ring-1 ring-white/[0.08]'
                           : enabled
@@ -221,7 +230,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
 
           {/* Right: Compact Controls (Asistan, Rehber, Bug, Sound, Menü) */}
-          <div className="flex shrink-0 flex-nowrap items-center gap-2">
+          <div className="flex shrink-0 flex-nowrap items-center gap-1.5 sm:gap-2">
             {/* ✨ Asistan (Ctrl+K) */}
             {onOpenAssistant && (
               <button
@@ -250,9 +259,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                       ? `Üretim Rehberi — ${workflowAutopilotTaskCount} otomatik otopilot görevi bekliyor`
                       : workflowReadyForRender
                         ? 'Üretim Rehberi — Proje Final Render için tamamen hazır!'
-                        : 'Üretim Rehberi ve Sihirbazı Aç'
+                        : 'Akıllı Üretim Rehberini Aç'
                 }
-                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors ${
                   workflowCriticalCount > 0
                     ? 'border-rose-500/40 bg-rose-500/10 text-rose-100 hover:border-rose-400/60 hover:bg-rose-500/20'
                     : workflowAutopilotTaskCount > 0
@@ -347,6 +356,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
+                title="Ayarlar, Transkript & Plan ve Proje Sıfırlama Menüsü"
                 onClick={() => setMenuOpen((v) => !v)}
                 className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors ${
                   menuOpen || isTranscribeActive

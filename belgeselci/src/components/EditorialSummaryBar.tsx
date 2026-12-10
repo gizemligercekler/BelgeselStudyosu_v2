@@ -22,7 +22,6 @@ export const EditorialSummaryBar: React.FC<EditorialSummaryBarProps> = ({
   hideZeroAiVideo = false,
   qualityAudit,
   onJumpToScene,
-  onOpenWorkflowGuide,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [showIgnoreDetails, setShowIgnoreDetails] = useState(false);
@@ -155,16 +154,6 @@ export const EditorialSummaryBar: React.FC<EditorialSummaryBarProps> = ({
             })}
           </div>
         </div>
-
-        {onOpenWorkflowGuide && (
-          <button
-            type="button"
-            onClick={onOpenWorkflowGuide}
-            className="inline-flex items-center gap-1 rounded border border-[#D99B26]/30 bg-[#D99B26]/10 px-2 py-0.5 text-[11px] font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/20"
-          >
-            <span>🧭 Rehber</span>
-          </button>
-        )}
       </div>
 
       {/* Expanded 3-Level Quality Breakdown */}

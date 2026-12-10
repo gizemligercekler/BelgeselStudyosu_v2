@@ -2746,6 +2746,7 @@ export interface PendingMediaIntakeResponse {
   pendingCount: number;
   aiArchiveCount: number;
   manualCount: number;
+  pendingSignature?: string;
   existingCategories?: string[];
   samples: PendingMediaIntakeSample[];
 }
@@ -2771,6 +2772,7 @@ export interface AutoClassifyMediaIntakeResponse {
   deduplicated: number;
   manualReviewNeeded: number;
   skippedManualReview?: number;
+  failedCount?: number;
   pendingCount: number;
   deferredLlmOffline: boolean;
   modelUsed: string;
@@ -2781,7 +2783,14 @@ export interface AutoClassifyMediaIntakeResponse {
 export async function fetchPendingMediaIntake(): Promise<PendingMediaIntakeResponse> {
   const result = await runSingleFetch<PendingMediaIntakeResponse>(
     '/api/media/pending-intake',
-    { method: 'GET' },
+    {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+      },
+    },
     'Bekleyen medya intake taraması'
   );
   if (!result.ok) {

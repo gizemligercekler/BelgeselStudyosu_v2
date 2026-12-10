@@ -2904,8 +2904,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           </button>
         </div>
 
-        {/* Row 4: Gerçek Lokal SFX (sfx-library/) */}
+        {/* Row 4: Gerçek Lokal SFX, Atmosfer Ortam Sesleri & Geçiş Micro-SFX */}
         <div className="rounded-lg border border-white/[0.07] bg-[#0B0F17]/75">
+          {/* 4a. Gerçek Lokal SFX (sfx-library/) */}
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
             <div className="flex min-w-0 items-center gap-2.5">
               <Volume2
@@ -3063,6 +3064,97 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               )}
             </div>
           )}
+
+          {/* 4b. Atmosfer Ortam Sesleri (sfx-library/ambience/): X/7 hazır */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] px-4 py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Volume2
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  ambienceAudioEnabled && ambienceReadyCount > 0
+                    ? 'text-emerald-400'
+                    : 'text-[#64748B]'
+                }`}
+              />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-[#E2E8F0]">
+                    Atmosfer Ortam Sesleri (
+                    <span className="font-mono text-[#CBD5E1]">sfx-library/ambience/</span>):
+                  </span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                      ambienceReadyCount > 0
+                        ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                        : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
+                    }`}
+                  >
+                    {ambienceReadyCount}/{ambienceTotalProfiles} hazır
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-[#94A3B8]">
+                  {ambienceReadyCount === 0
+                    ? 'fire.mp3, sea.mp3, river.mp3, wind.mp3, rain.mp3, temple.mp3, crowd.mp3 eklendiğinde otomatik mikslenir.'
+                    : `Hazır profiller: ${ambienceReadyLabels.join(', ')} — eşleşen sahnelere yumuşak fade ile otomatik mikslenir.`}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={ambienceAudioEnabled}
+              disabled={isLocalRenderRunning}
+              onClick={handleToggleAmbienceAudio}
+              className={`shrink-0 rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
+                ambienceAudioEnabled
+                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                  : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              {ambienceAudioEnabled ? 'Açık' : 'Kapalı'}
+            </button>
+          </div>
+
+          {/* 4c. Geçiş Micro-SFX (sfx-library/): X/4 hazır */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] px-4 py-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Sparkles
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  enableMicroSfx && microSfxReadyCount > 0 ? 'text-[#D99B26]' : 'text-[#64748B]'
+                }`}
+              />
+              <span className="text-xs font-medium text-[#E2E8F0]">
+                Geçiş Micro-SFX (<span className="font-mono text-[#CBD5E1]">sfx-library/</span>):
+              </span>
+              <span
+                className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                  microSfxReadyCount > 0
+                    ? 'border-[#D99B26]/40 bg-[#D99B26]/15 text-[#FDE68A]'
+                    : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
+                }`}
+              >
+                {microSfxReadyCount}/{microSfxTotalCategories} hazır
+              </span>
+              <span className="text-[10.5px] text-[#64748B]">
+                Bölüm · İnfografik · CTA · Intro
+              </span>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enableMicroSfx}
+              disabled={isLocalRenderRunning}
+              onClick={handleToggleMicroSfx}
+              className={`shrink-0 rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
+                enableMicroSfx
+                  ? 'border-[#D99B26]/60 bg-[#D99B26]/20 text-[#FDE68A]'
+                  : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              {enableMicroSfx ? 'Açık' : 'Kapalı'}
+            </button>
+          </div>
         </div>
 
         {/* Row 5: Atmosfer Efektleri (v4.2-E) */}
@@ -3115,93 +3207,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               );
             })}
           </div>
-        </div>
-
-        {/* Row 6: Dinamik Ortam Sesleri (Lokal — v4.2-E) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 px-4 py-2.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <Volume2
-              className={`h-4 w-4 shrink-0 ${
-                ambienceAudioEnabled && ambienceReadyCount > 0
-                  ? 'text-emerald-400'
-                  : 'text-[#64748B]'
-              }`}
-            />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-[#F1F5F9]">
-                  Dinamik Ortam Sesleri (Lokal)
-                </span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
-                    ambienceReadyCount > 0
-                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
-                      : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
-                  }`}
-                >
-                  {ambienceReadyCount}/{ambienceTotalProfiles} hazır
-                </span>
-              </div>
-              <p className="text-[10.5px] text-[#94A3B8]">
-                {ambienceReadyCount === 0
-                  ? 'sfx-library/ambience/ klasörüne fire.mp3, sea.mp3, river.mp3, wind.mp3, rain.mp3, temple.mp3, crowd.mp3 eklendiğinde otomatik mikslenir.'
-                  : `Hazır profiller: ${ambienceReadyLabels.join(', ')} — eşleşen sahnelere yumuşak fade ile otomatik mikslenir.`}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            role="switch"
-            aria-checked={ambienceAudioEnabled}
-            disabled={isLocalRenderRunning}
-            onClick={handleToggleAmbienceAudio}
-            className={`shrink-0 rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
-              ambienceAudioEnabled
-                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
-                : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
-            }`}
-          >
-            {ambienceAudioEnabled ? 'Açık' : 'Kapalı'}
-          </button>
-        </div>
-
-        {/* Row 7 (Compact): Geçiş SFX / Micro-SFX (Lokal — v4.3-D) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 px-4 py-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <Sparkles
-              className={`h-3.5 w-3.5 shrink-0 ${
-                enableMicroSfx && microSfxReadyCount > 0 ? 'text-[#D99B26]' : 'text-[#64748B]'
-              }`}
-            />
-            <span className="text-xs font-semibold text-[#F1F5F9]">
-              Geçiş SFX ({microSfxReadyCount}/{microSfxTotalCategories} hazır)
-            </span>
-            <span
-              className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
-                microSfxReadyCount > 0
-                  ? 'border-[#D99B26]/40 bg-[#D99B26]/15 text-[#FDE68A]'
-                  : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
-              }`}
-            >
-              Bölüm · İnfografik · CTA · Intro
-            </span>
-          </div>
-
-          <button
-            type="button"
-            role="switch"
-            aria-checked={enableMicroSfx}
-            disabled={isLocalRenderRunning}
-            onClick={handleToggleMicroSfx}
-            className={`shrink-0 rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
-              enableMicroSfx
-                ? 'border-[#D99B26]/60 bg-[#D99B26]/20 text-[#FDE68A]'
-                : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
-            }`}
-          >
-            {enableMicroSfx ? 'Açık' : 'Kapalı'}
-          </button>
         </div>
       </section>
 

@@ -145,10 +145,13 @@ function loadPersistedPreferences(): Partial<PersistedUserPreferences> | null {
   }
 }
 
-const DISMISSED_PENDING_INTAKE_SIG_KEY = 'dismissedPendingIntakeSig';
+const DISMISSED_PENDING_INTAKE_SIG_KEY = 'belgesel_dismissed_pending_intake_sig_v2';
 
 function buildPendingIntakeSignature(status: PendingMediaIntakeResponse | null): string {
   if (!status || status.pendingCount <= 0) return '';
+  if (typeof status.pendingSignature === 'string' && status.pendingSignature.trim()) {
+    return status.pendingSignature.trim();
+  }
   const sampleKeys = Array.isArray(status.samples)
     ? status.samples
         .map((s) => `${s.source}:${s.relativePath || s.filename}`)
@@ -334,6 +337,10 @@ export default function App() {
   const [isClassifyingMediaIntake, setIsClassifyingMediaIntake] = useState(false);
   const [lastMediaIntakeResult, setLastMediaIntakeResult] =
     useState<AutoClassifyMediaIntakeResponse | null>(null);
+  const [intakeBannerNotice, setIntakeBannerNotice] = useState<{
+    kind: 'success' | 'warning';
+    message: string;
+  } | null>(null);
   const [dismissedPendingIntakeSig, setDismissedPendingIntakeSig] = useState<string>(() =>
     loadDismissedPendingIntakeSig()
   );
@@ -1539,39 +1546,80 @@ export default function App() {
     }
   };
 
-  // v4.0-D: in-flight + 10s throttle so renders/timeline updates can never spam GET /api/media/pending-intake.
-  // Only startup, reset and manual classification pass `force` (still blocked while a request is in flight).
-  const pendingIntakeInFlightRef = useRef(false);
+  // v4.3-G: in-flight + 10s throttle for background polls, while `force: true` ALWAYS runs a fresh no-store query
+  // (waiting for any previous in-flight poll to settle rather than silently dropping the post-classification rescan).
+  const pendingIntakeInFlightPromiseRef = useRef<Promise<PendingMediaIntakeResponse | null> | null>(null);
   const pendingIntakeLastAtRef = useRef(0);
-  const refreshPendingMediaIntake = useCallback(async (opts?: { force?: boolean }) => {
-    if (pendingIntakeInFlightRef.current) return;
-    const now = Date.now();
-    if (!opts?.force && now - pendingIntakeLastAtRef.current < 10_000) return;
-    pendingIntakeInFlightRef.current = true;
-    pendingIntakeLastAtRef.current = now;
-    try {
-      const status = await fetchPendingMediaIntake();
-      setPendingMediaIntake(status);
-      if (status.pendingCount === 0) {
-        setDismissedPendingIntakeSig('');
-        try {
-          window.localStorage.removeItem(DISMISSED_PENDING_INTAKE_SIG_KEY);
-        } catch {
-          // ignore
-        }
-      }
-    } catch {
-      // ignore background poll errors when server is offline
-    } finally {
-      pendingIntakeInFlightRef.current = false;
+  const intakeNoticeTimerRef = useRef<number | null>(null);
+
+  const scheduleClearIntakeSuccessNotice = useCallback(() => {
+    if (intakeNoticeTimerRef.current !== null) {
+      window.clearTimeout(intakeNoticeTimerRef.current);
+      intakeNoticeTimerRef.current = null;
     }
+    intakeNoticeTimerRef.current = window.setTimeout(() => {
+      intakeNoticeTimerRef.current = null;
+      setIntakeBannerNotice((prev) => (prev?.kind === 'success' ? null : prev));
+    }, 6500);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (intakeNoticeTimerRef.current !== null) {
+        window.clearTimeout(intakeNoticeTimerRef.current);
+        intakeNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const refreshPendingMediaIntake = useCallback(
+    async (opts?: { force?: boolean }): Promise<PendingMediaIntakeResponse | null> => {
+      if (pendingIntakeInFlightPromiseRef.current) {
+        if (!opts?.force) {
+          return pendingIntakeInFlightPromiseRef.current;
+        }
+        await pendingIntakeInFlightPromiseRef.current.catch(() => null);
+      }
+
+      const now = Date.now();
+      if (!opts?.force && now - pendingIntakeLastAtRef.current < 10_000) {
+        return null;
+      }
+      pendingIntakeLastAtRef.current = now;
+
+      const reqPromise = (async (): Promise<PendingMediaIntakeResponse | null> => {
+        try {
+          const status = await fetchPendingMediaIntake();
+          setPendingMediaIntake(status);
+          if (status.pendingCount === 0) {
+            setDismissedPendingIntakeSig('');
+            try {
+              window.localStorage.removeItem(DISMISSED_PENDING_INTAKE_SIG_KEY);
+            } catch {
+              // ignore
+            }
+          }
+          return status;
+        } catch {
+          // ignore background poll errors when server is offline
+          return null;
+        } finally {
+          pendingIntakeInFlightPromiseRef.current = null;
+        }
+      })();
+
+      pendingIntakeInFlightPromiseRef.current = reqPromise;
+      return reqPromise;
+    },
+    []
+  );
 
   const currentPendingIntakeSig = buildPendingIntakeSignature(pendingMediaIntake);
   const isIntakeBannerDismissed =
     Boolean(currentPendingIntakeSig) && dismissedPendingIntakeSig === currentPendingIntakeSig;
 
   const handleDismissPendingIntakeBanner = useCallback(() => {
+    setIntakeBannerNotice(null);
     const sig = buildPendingIntakeSignature(pendingMediaIntake);
     if (!sig) return;
     setDismissedPendingIntakeSig(sig);
@@ -1590,47 +1638,101 @@ export default function App() {
   const handleRunAutoClassifyMediaIntake = useCallback(async () => {
     if (isClassifyingMediaIntake) return;
     setIsClassifyingMediaIntake(true);
+    setIntakeBannerNotice(null);
     logAction('Medya Tasnifi', 'Otonom medya tasnifi başlatıldı (Hydrogen / Colab qwen4)', {
       pendingCount: pendingMediaIntake?.pendingCount ?? 0,
     });
     try {
       const res = await autoClassifyMediaIntake(settings);
       setLastMediaIntakeResult(res);
-      await refreshPendingMediaIntake({ force: true });
+      // Always force a fresh uncached backend scan after classification finishes
+      const freshStatus = await refreshPendingMediaIntake({ force: true });
+      const remainingCount =
+        freshStatus !== null ? freshStatus.pendingCount : Math.max(0, res.pendingCount ?? 0);
 
-      if (res.deferredLlmOffline) {
-        notifyError(
-          'Tasnif beklemede (Hydrogen/Colab kapalı)',
-          res.warningMessage ||
-            'Hydrogen ve Colab şu an açık olmadığından dosyalar güvenle yeni_kategoriler/ içinde bırakıldı (izinsiz Flash kullanılmadı).'
-        );
-      } else if (res.manualReviewNeeded > 0) {
-        const summaryParts: string[] = [
-          `${res.moved} dosya otomatik tasnif edildi`,
-          ...(res.deduplicated > 0 ? [`${res.deduplicated} duplikat temizlendi`] : []),
-          `${res.manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`,
-        ];
-        notifySuccess('Otonom medya tasnifi tamamlandı', summaryParts.join(' · '));
-      } else if (res.moved > 0 || res.deduplicated > 0) {
-        const parts: string[] = [];
-        if (res.moved > 0) {
-          parts.push(`✅ ${res.moved} dosya otomatik tasnif edildi`);
+      if (remainingCount === 0) {
+        // Ensure banner vanishes immediately even if freshStatus was momentarily unavailable
+        if (!freshStatus) {
+          setPendingMediaIntake((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pendingCount: 0,
+                  aiArchiveCount: 0,
+                  manualCount: 0,
+                  pendingSignature: '',
+                  samples: [],
+                }
+              : prev
+          );
         }
-        if (res.deduplicated > 0) {
-          parts.push(`${res.deduplicated} duplikat temizlendi`);
+        const totalHandled = res.moved + res.deduplicated + res.manualReviewNeeded;
+        if (res.manualReviewNeeded > 0) {
+          const summaryParts: string[] = [
+            ...(res.moved > 0 ? [`${res.moved} dosya tasnif edildi`] : []),
+            ...(res.deduplicated > 0 ? [`${res.deduplicated} duplikat temizlendi`] : []),
+            `${res.manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`,
+          ];
+          const text = summaryParts.join(' · ');
+          setIntakeBannerNotice({ kind: 'success', message: `✓ ${text}` });
+          scheduleClearIntakeSuccessNotice();
+          notifySuccess('Otonom medya tasnifi tamamlandı', text);
+        } else if (res.moved > 0 || res.deduplicated > 0) {
+          const parts: string[] = [];
+          if (res.moved > 0) parts.push(`${res.moved} dosya tasnif edildi`);
+          if (res.deduplicated > 0) parts.push(`${res.deduplicated} duplikat temizlendi`);
+          const text = parts.join(' · ');
+          setIntakeBannerNotice({ kind: 'success', message: `✓ ${text}` });
+          scheduleClearIntakeSuccessNotice();
+          notifySuccess('Otonom medya tasnifi tamamlandı', `✓ ${text}.`);
+        } else if (totalHandled === 0) {
+          setIntakeBannerNotice({
+            kind: 'success',
+            message: '✓ Bekleyen dosya kalmadı.',
+          });
+          scheduleClearIntakeSuccessNotice();
+          notifySuccess('Bekleyen medya yok', 'yeni_kategoriler/ klasöründe tasnif bekleyen dosya bulunmuyor.');
         }
-        notifySuccess('Otonom medya tasnifi tamamlandı', `${parts.join(' · ')}.`);
       } else {
-        notifySuccess('Bekleyen medya yok', 'yeni_kategoriler/ klasöründe tasnif bekleyen dosya bulunmuyor.');
+        // Some files remain — always show a crisp 1-line reason instead of silently staying on "X dosya var"
+        const firstErrorDetail = res.details.find((d) => d.action === 'error' && d.reason)?.reason;
+        const reasonText = res.deferredLlmOffline
+          ? res.warningMessage ||
+            'Hydrogen/Colab şu an meşgul veya kapalı (izinsiz Flash kullanılmadı).'
+          : res.warningMessage ||
+            firstErrorDetail ||
+            'Desteklenmeyen uzantı, hedef çakışması veya geçici LLM hatası.';
+        const oneLineSummary =
+          res.moved > 0
+            ? `${res.moved} taşındı, ${remainingCount} dosya şu sebeple kaldı: ${reasonText}`
+            : `${remainingCount} dosya şu sebeple kaldı: ${reasonText}`;
+        setIntakeBannerNotice({ kind: 'warning', message: oneLineSummary });
+        notifyError(
+          res.deferredLlmOffline
+            ? 'Tasnif beklemede (Hydrogen/Colab kapalı)'
+            : 'Bazı dosyalar tasnif edilemedi',
+          oneLineSummary
+        );
       }
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Otonom medya tasnifi sırasında beklenmeyen hata oluştu.';
+      await refreshPendingMediaIntake({ force: true });
+      setIntakeBannerNotice({
+        kind: 'warning',
+        message: `Tasnif tamamlanamadı: ${msg}`,
+      });
       notifyError('Medya tasnifi başarısız', msg);
     } finally {
       setIsClassifyingMediaIntake(false);
     }
-  }, [isClassifyingMediaIntake, pendingMediaIntake?.pendingCount, refreshPendingMediaIntake, settings]);
+  }, [
+    isClassifyingMediaIntake,
+    pendingMediaIntake?.pendingCount,
+    refreshPendingMediaIntake,
+    scheduleClearIntakeSuccessNotice,
+    settings,
+  ]);
 
   const handlePerformPlanMediaReset = async () => {
     if (isResettingPlanMedia) return;
@@ -2345,8 +2447,31 @@ export default function App() {
         </div>
       )}
 
+      {/* v4.3-G: Pending media intake strip ONLY on Step 1 (01 Başlat) — NEVER on Step 2 (Stüdyo) or Step 3 (Dışa Aktar) */}
       {serverOnline &&
-        !(activeView === 'editor' && activeStep === 3) &&
+        activeView === 'editor' &&
+        activeStep === 1 &&
+        intakeBannerNotice?.kind === 'success' &&
+        (!pendingMediaIntake || pendingMediaIntake.pendingCount === 0) && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-b border-emerald-500/30 bg-emerald-500/[0.1] px-4 py-1.5 text-xs text-emerald-100"
+          >
+            <span className="font-medium">{intakeBannerNotice.message}</span>
+            <button
+              type="button"
+              onClick={() => setIntakeBannerNotice(null)}
+              aria-label="Başarı bildirimini kapat"
+              className="rounded px-1.5 py-0.5 text-[11px] text-emerald-200/80 transition-colors hover:bg-white/10 hover:text-emerald-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+      {serverOnline &&
+        activeView === 'editor' &&
+        activeStep === 1 &&
         pendingMediaIntake &&
         pendingMediaIntake.pendingCount > 0 &&
         !isIntakeBannerDismissed && (
@@ -2354,17 +2479,30 @@ export default function App() {
             role="status"
             className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-b border-amber-400/25 bg-amber-500/[0.08] px-4 py-1.5 text-xs text-amber-100"
           >
-            <span>
-              📦{' '}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono text-[11px] text-amber-200">
-                yeni_kategoriler/
-              </code>{' '}
-              klasöründe tasnif bekleyen{' '}
-              <strong>{pendingMediaIntake.pendingCount}</strong> dosya var
-              {pendingMediaIntake.aiArchiveCount > 0
-                ? ` (${pendingMediaIntake.aiArchiveCount} YZ arşivi)`
-                : ''}
-            </span>
+            {isClassifyingMediaIntake ? (
+              <span className="inline-flex items-center gap-1.5 font-medium text-amber-100">
+                <span aria-hidden="true">⏳</span>
+                <span>
+                  Tasnif ediliyor... ({pendingMediaIntake.pendingCount} dosya işleniyor)
+                </span>
+              </span>
+            ) : intakeBannerNotice?.kind === 'warning' ? (
+              <span className="max-w-3xl truncate text-amber-100" title={intakeBannerNotice.message}>
+                ⚠️ {intakeBannerNotice.message}
+              </span>
+            ) : (
+              <span>
+                📦{' '}
+                <code className="rounded bg-black/30 px-1 py-0.5 font-mono text-[11px] text-amber-200">
+                  yeni_kategoriler/
+                </code>{' '}
+                klasöründe tasnif bekleyen{' '}
+                <strong>{pendingMediaIntake.pendingCount}</strong> dosya var
+                {pendingMediaIntake.aiArchiveCount > 0
+                  ? ` (${pendingMediaIntake.aiArchiveCount} YZ arşivi)`
+                  : ''}
+              </span>
+            )}
             <button
               type="button"
               disabled={isClassifyingMediaIntake}
@@ -2372,16 +2510,19 @@ export default function App() {
               className="inline-flex items-center gap-1 rounded-md border border-amber-400/45 bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 disabled:opacity-55"
             >
               {isClassifyingMediaIntake
-                ? '⏳ Tasnif Ediliyor...'
-                : '🗂️ Otomatik Tasnif Et (Hydrogen/Qwen)'}
+                ? 'Tasnif ediliyor...'
+                : intakeBannerNotice?.kind === 'warning'
+                  ? '🔄 Tekrar Dene'
+                  : '🗂️ Otomatik Tasnif Et (Hydrogen/Qwen)'}
             </button>
             <button
               type="button"
               onClick={handleDismissPendingIntakeBanner}
-              aria-label="Tasnif bildirimini gizle"
-              className="rounded px-1.5 py-0.5 text-[11px] text-amber-200/70 transition-colors hover:bg-white/10 hover:text-amber-100"
+              aria-label="Tasnif bildirimini kapat"
+              title="Yeni dosya eklenmedikçe tekrar gösterme"
+              className="rounded px-1.5 py-0.5 text-[11px] text-amber-200/80 transition-colors hover:bg-white/10 hover:text-amber-100"
             >
-              ✕
+              {intakeBannerNotice?.kind === 'warning' ? '✕ Kapat' : '✕'}
             </button>
           </div>
         )}

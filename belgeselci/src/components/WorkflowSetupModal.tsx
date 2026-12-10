@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
-  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -27,37 +26,54 @@ import {
 } from '../utils/workflowGuide';
 import { logAction } from '../utils/clientLogger';
 
-export const WORKFLOW_GUIDE_PREFS_KEY = 'belgesel_workflow_guide_prefs_v1';
+export const WORKFLOW_GUIDE_PREFS_KEY = 'belgesel_workflow_guide_prefs_v2';
+export const DEFAULT_WORKFLOW_GUIDE_AUTO_OPEN = false;
 
 interface WorkflowGuidePrefs {
   autoOpenGlobal: boolean;
+  enabledProjectSlugs: Record<string, boolean>;
   disabledProjectSlugs: Record<string, boolean>;
 }
 
 function loadWorkflowGuidePrefs(): WorkflowGuidePrefs {
   try {
     const raw = window.localStorage.getItem(WORKFLOW_GUIDE_PREFS_KEY);
-    if (!raw) return { autoOpenGlobal: true, disabledProjectSlugs: {} };
+    if (!raw) {
+      return {
+        autoOpenGlobal: DEFAULT_WORKFLOW_GUIDE_AUTO_OPEN,
+        enabledProjectSlugs: {},
+        disabledProjectSlugs: {},
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<WorkflowGuidePrefs>;
     return {
-      autoOpenGlobal: parsed.autoOpenGlobal !== false,
+      autoOpenGlobal: parsed.autoOpenGlobal === true,
+      enabledProjectSlugs:
+        parsed.enabledProjectSlugs && typeof parsed.enabledProjectSlugs === 'object'
+          ? parsed.enabledProjectSlugs
+          : {},
       disabledProjectSlugs:
         parsed.disabledProjectSlugs && typeof parsed.disabledProjectSlugs === 'object'
           ? parsed.disabledProjectSlugs
           : {},
     };
   } catch {
-    return { autoOpenGlobal: true, disabledProjectSlugs: {} };
+    return {
+      autoOpenGlobal: DEFAULT_WORKFLOW_GUIDE_AUTO_OPEN,
+      enabledProjectSlugs: {},
+      disabledProjectSlugs: {},
+    };
   }
 }
 
 export function shouldAutoOpenWorkflowGuide(projectSlug?: string): boolean {
   const prefs = loadWorkflowGuidePrefs();
   const slug = (projectSlug || '').trim();
-  if (slug && prefs.disabledProjectSlugs[slug] === true) {
-    return false;
+  if (slug) {
+    if (prefs.enabledProjectSlugs[slug] === true) return true;
+    if (prefs.disabledProjectSlugs[slug] === true) return false;
   }
-  return prefs.autoOpenGlobal;
+  return prefs.autoOpenGlobal === true;
 }
 
 export function setAutoOpenWorkflowGuidePref(enabled: boolean, projectSlug?: string): void {
@@ -65,9 +81,10 @@ export function setAutoOpenWorkflowGuidePref(enabled: boolean, projectSlug?: str
   const slug = (projectSlug || '').trim();
   if (slug) {
     if (enabled) {
+      prefs.enabledProjectSlugs[slug] = true;
       delete prefs.disabledProjectSlugs[slug];
-      prefs.autoOpenGlobal = true;
     } else {
+      delete prefs.enabledProjectSlugs[slug];
       prefs.disabledProjectSlugs[slug] = true;
     }
   } else {
@@ -268,27 +285,6 @@ export const WorkflowSetupModal: React.FC<WorkflowSetupModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setWarningGuideOpen((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                warningGuideOpen
-                  ? 'border-[#D99B26]/50 bg-[#D99B26]/15 text-[#FDE68A]'
-                  : 'border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1] hover:border-white/[0.2] hover:text-white'
-              }`}
-            >
-              <BookOpen className="h-3.5 w-3.5" />
-              <span>Uyarı Kılavuzu</span>
-              <span className="ml-0.5 flex items-center gap-1 font-mono text-[10px]">
-                <span className={audit.counts.critical > 0 ? 'text-rose-300 font-bold' : 'text-[#64748B]'}>
-                  🔴{audit.counts.critical}
-                </span>
-                <span className={effectiveOptionalCount > 0 ? 'text-amber-300' : 'text-[#64748B]'}>
-                  🟡{effectiveOptionalCount}
-                </span>
-                <span className="text-emerald-300/80">🟢{audit.counts.ignore}</span>
-              </span>
-            </button>
             <button
               type="button"
               onClick={onClose}

@@ -18055,6 +18055,8 @@ KURALLAR:
 
   app.get('/api/media/pending-intake', async (_req: Request, res: Response) => {
     try {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
       const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
       const scan = await scanPendingIntake(libraryRoot, { extraIntakeDirs });
       res.json({
@@ -18062,6 +18064,7 @@ KURALLAR:
         pendingCount: scan.pendingCount,
         aiArchiveCount: scan.aiArchiveCount,
         manualCount: scan.manualCount,
+        pendingSignature: scan.pendingSignature,
         existingCategories: scan.existingCategories,
         samples: scan.samples,
       });

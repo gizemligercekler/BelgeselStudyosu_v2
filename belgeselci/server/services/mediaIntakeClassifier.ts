@@ -18,7 +18,55 @@ const EXCLUDED_INTAKE_DIR_NAMES = new Set([
   '_quarantine_duplicates',
   '__pycache__',
   'node_modules',
+  '$recycle.bin',
+  'system volume information',
+  '@eadir',
+  '.spotlight-v100',
+  '.trashes',
+  '.fseventsd',
 ]);
+
+const IGNORED_SYSTEM_FILENAMES = new Set([
+  'desktop.ini',
+  'thumbs.db',
+  'ehthumbs.db',
+  'ehthumbs_vista.db',
+  '.ds_store',
+  'icon\r',
+  'ntuser.dat',
+  'pagefile.sys',
+]);
+
+const IGNORED_TEMP_EXTENSIONS = new Set([
+  '.tmp',
+  '.temp',
+  '.part',
+  '.partial',
+  '.crdownload',
+  '.download',
+  '.bak',
+  '.swp',
+  '.swo',
+  '.lck',
+  '.lock',
+]);
+
+/**
+ * Returns true if an entry name is a hidden/system/ghost/temp file that must NEVER
+ * be counted as pending media inside `yeni_kategoriler/` or `_yz_arsiv/`.
+ */
+export function isIgnoredIntakeEntryName(name: string): boolean {
+  const raw = String(name || '');
+  if (raw.toLowerCase() === 'icon\r') return true;
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('.') || trimmed.startsWith('~$')) return true;
+  const lower = trimmed.toLowerCase();
+  if (IGNORED_SYSTEM_FILENAMES.has(lower)) return true;
+  const ext = path.extname(lower);
+  if (ext && IGNORED_TEMP_EXTENSIONS.has(ext)) return true;
+  return false;
+}
 
 const EXCLUDED_CATEGORY_DIR_NAMES = new Set([
   'yeni_kategoriler',
@@ -82,6 +130,7 @@ export interface PendingIntakeScanResult {
   pendingCount: number;
   aiArchiveCount: number;
   manualCount: number;
+  pendingSignature: string;
   existingCategories: string[];
   files: PendingIntakeFile[];
   samples: PendingIntakeSample[];
@@ -176,6 +225,7 @@ export interface ClassifyAndOrganizeIntakeResult {
   deduplicated: number;
   manualReviewNeeded: number;
   skippedManualReview: number;
+  failedCount?: number;
   pendingCount: number;
   deferredLlmOffline: boolean;
   modelUsed: string;
@@ -524,7 +574,7 @@ export async function scanPendingIntake(
 
     for (const entry of entries) {
       const name = entry.name;
-      if (!name || name.startsWith('.')) continue;
+      if (isIgnoredIntakeEntryName(name)) continue;
       const lowerName = name.toLowerCase();
       if (lowerName === PENDING_META_FILENAME) continue;
 
@@ -616,11 +666,26 @@ export async function scanPendingIntake(
     ...(f.meta?.projectSlug ? { projectSlug: f.meta.projectSlug } : {}),
   }));
 
+  const pendingSignature =
+    files.length === 0
+      ? ''
+      : `${files.length}:${crypto
+          .createHash('sha256')
+          .update(
+            files
+              .map((f) => `${f.source}|${f.relativeIntakePath}|${f.sizeBytes}`)
+              .sort()
+              .join('\n')
+          )
+          .digest('hex')
+          .slice(0, 16)}`;
+
   return {
     mediaLibraryRoot: resolvedRoot,
     pendingCount: files.length,
     aiArchiveCount,
     manualCount,
+    pendingSignature,
     existingCategories,
     files,
     samples,
@@ -1126,6 +1191,8 @@ export async function classifyAndOrganizeIntake(
   let moved = 0;
   let deduplicated = 0;
   let manualReviewNeeded = 0;
+  let failedCount = 0;
+  let firstErrorReason = '';
   let modelUsed = '';
 
   // Step A: Zero-LLM SHA-256 deduplication against existing library + intra-batch duplicates
@@ -1156,13 +1223,16 @@ export async function classifyAndOrganizeIntake(
           reason: 'Aynı SHA-256 içeriği kütüphanede zaten kayıtlı; mükerrer intake kopyası temizlendi.',
         });
       } catch (err) {
+        const errReason = err instanceof Error ? err.message : 'Duplikat temizlenemedi.';
+        failedCount += 1;
+        if (!firstErrorReason) firstErrorReason = errReason;
         details.push({
           originalPath: file.filePath,
           filename: file.filename,
           sha256: file.sha256,
           source: file.source,
           action: 'error',
-          reason: err instanceof Error ? err.message : 'Duplikat temizlenemedi.',
+          reason: errReason,
         });
       }
     } else {
@@ -1416,15 +1486,17 @@ export async function classifyAndOrganizeIntake(
           reason,
         });
       } catch (moveErr) {
-        manualReviewNeeded += 1;
+        const errMsg = moveErr instanceof Error ? moveErr.message : String(moveErr);
+        failedCount += 1;
+        if (!firstErrorReason) firstErrorReason = `_manuel_inceleme taşınamadı: ${errMsg}`;
         details.push({
           originalPath: file.filePath,
           filename: file.filename,
           sha256: file.sha256,
           source: file.source,
-          action: 'manual_review',
+          action: 'error',
           confidence,
-          reason: `${reason} (_manuel_inceleme taşınamadı: ${moveErr instanceof Error ? moveErr.message : String(moveErr)})`,
+          reason: `${reason} (_manuel_inceleme taşınamadı: ${errMsg})`,
         });
       }
     };
@@ -1581,6 +1653,9 @@ export async function classifyAndOrganizeIntake(
           `${targetCategory} kategorisine ${classifiedByVision ? 'Vision ile ' : ''}tasnif edildi.`,
       });
     } catch (moveErr) {
+      const errReason = moveErr instanceof Error ? moveErr.message : 'Dosya taşınamadı.';
+      failedCount += 1;
+      if (!firstErrorReason) firstErrorReason = errReason;
       details.push({
         originalPath: file.filePath,
         filename: file.filename,
@@ -1588,7 +1663,7 @@ export async function classifyAndOrganizeIntake(
         source: file.source,
         action: 'error',
         category: targetCategory,
-        reason: moveErr instanceof Error ? moveErr.message : 'Dosya taşınamadı.',
+        reason: errReason,
       });
     }
   };
@@ -1735,7 +1810,12 @@ export async function classifyAndOrganizeIntake(
       : 'completed';
 
   let warningMessage = offlineWarning || undefined;
-  if (!warningMessage && manualReviewNeeded > 0) {
+  if (!warningMessage && postScan.pendingCount > 0) {
+    const reasonSuffix = firstErrorReason
+      ? firstErrorReason
+      : 'dosya kilitli, çakışmalı veya desteklenmeyen durumda';
+    warningMessage = `${moved} dosya taşındı, ${postScan.pendingCount} dosya şu sebeple kaldı: ${reasonSuffix}`;
+  } else if (!warningMessage && manualReviewNeeded > 0) {
     warningMessage = `${moved} dosya otomatik tasnif edildi · ${manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`;
   }
 
@@ -1746,6 +1826,7 @@ export async function classifyAndOrganizeIntake(
     deduplicated,
     manualReviewNeeded,
     skippedManualReview: manualReviewNeeded,
+    ...(failedCount > 0 ? { failedCount } : {}),
     pendingCount: postScan.pendingCount,
     deferredLlmOffline,
     modelUsed,

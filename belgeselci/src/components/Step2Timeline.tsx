@@ -3458,7 +3458,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           report={editorialReport}
           qualityAudit={qualityAudit}
           onJumpToScene={handleQualityIssueJump}
-          onOpenWorkflowGuide={onOpenWorkflowGuide}
           compact
           hideZeroAiVideo={isAiVideoDisabled}
         />
