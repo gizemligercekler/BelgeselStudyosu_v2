@@ -121,7 +121,7 @@ def _iter_candidate_audio_files(sfx_root: Path) -> list[tuple[int, Path]]:
     for entry in sorted(sfx_root.iterdir(), key=lambda p: p.name.lower()):
         if entry.is_dir():
             name_low = entry.name.lower()
-            if name_low in ("ambience", "sfx"):
+            if name_low in ("ambience", "sfx", "events"):
                 continue
             # Also support shallow category subfolders like sfx-library/chapter/*.wav
             for sub_entry in sorted(entry.iterdir(), key=lambda p: p.name.lower()):
@@ -498,3 +498,423 @@ def format_micro_sfx_log(
         f"[MICRO_SFX] {ready_count}/{total_categories} local files ready -> "
         f"planned {planned_count} events (cooldown>={cooldown_sec:.1f}s, level={level_db:.1f}dB)"
     )
+
+
+# =============================================================================
+# v4.4-B — `sfx-library/events/` Ozel Kulturel & Doga Olay Sesleri Motoru
+# 0 Sentetik Ses · 0 LLM · Negatif Baglam Kalkani · Maks 1/Sahne · >=45s · -27dB
+# =============================================================================
+
+EVENT_SFX_COOLDOWN_SEC: float = 45.0
+EVENT_SFX_DEFAULT_DB: float = -27.0
+EVENT_SFX_FADE_IN_SEC: float = 0.25
+EVENT_SFX_FADE_OUT_SEC: float = 0.65
+EVENT_SFX_MAX_DURATION_SEC: float = 5.5
+
+# Curated universal cultural & nature event catalog (file-stem aliases -> concrete TR/EN text cues)
+EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "concept": "vulture",
+        "file_aliases": ("vulture", "akbaba"),
+        "text_terms": ("akbaba", "akbabalar", "akbabanin", "akbabasi", "akbabayi", "vulture", "vultures"),
+    },
+    {
+        "concept": "ezan",
+        "file_aliases": ("ezan", "adhan", "azan", "mosque", "cami"),
+        "text_terms": ("ezan", "ezani", "ezanin", "adhan", "azan", "cami", "camii", "camisi", "camide", "camiden", "camiler", "camileri", "minare", "minareden", "mosque", "mosques"),
+    },
+    {
+        "concept": "church_bell",
+        "file_aliases": ("church_bell", "church", "kilise", "can", "bell", "cathedral", "katedral"),
+        "text_terms": ("kilise", "kilisesi", "kilisede", "kiliseden", "kiliseler", "kiliseleri", "katedral", "katedrali", "kilise cani", "can sesi", "canlar", "canlari", "church bell", "church bells", "church", "churches", "cathedral"),
+    },
+    {
+        "concept": "synagogue",
+        "file_aliases": ("synagogue", "shofar", "sinagog", "havra"),
+        "text_terms": ("sinagog", "sinagogu", "sinagogda", "sinagogdan", "sinagoglar", "havra", "havrasi", "havrada", "shofar", "sofar", "synagogue", "synagogues"),
+    },
+    {
+        "concept": "horse",
+        "file_aliases": ("horse", "horses", "gallop", "at_nal", "at_sesi", "at_kisneme", "suvari", "cavalry", "at"),
+        "text_terms": ("atlar", "atlarin", "atli", "atlilar", "at nali", "at kisneme", "kisneme", "kisnedi", "dortnala", "suvari", "suvariler", "horse", "horses", "cavalry", "gallop", "galloping"),
+    },
+    {
+        "concept": "sword",
+        "file_aliases": ("sword", "swords", "kilic", "blade"),
+        "text_terms": ("kilic", "kilici", "kilicini", "kiliclar", "kiliclari", "kiliclarin", "sword", "swords"),
+    },
+    {
+        "concept": "thunder",
+        "file_aliases": ("thunder", "gokgurultusu", "simsek", "yildirim", "lightning"),
+        "text_terms": ("gokgurultusu", "gok gurultusu", "gok gurledi", "yildirim", "yildirimlar", "simsek", "simsekler", "thunder", "thunderbolt", "lightning"),
+    },
+    {
+        "concept": "eagle",
+        "file_aliases": ("eagle", "kartal"),
+        "text_terms": ("kartal", "kartallar", "kartalin", "eagle", "eagles"),
+    },
+    {
+        "concept": "crow",
+        "file_aliases": ("crow", "raven", "karga", "kuzgun"),
+        "text_terms": ("karga", "kargalar", "kuzgun", "kuzgunlar", "crow", "crows", "raven", "ravens"),
+    },
+    {
+        "concept": "wolf",
+        "file_aliases": ("wolf", "wolves", "kurt", "howl"),
+        "text_terms": ("kurt ulumasi", "kurt uludu", "kurtlar", "bozkurt", "wolf", "wolves"),
+    },
+    {
+        "concept": "war_drum",
+        "file_aliases": ("war_drum", "davul", "drum", "drums", "mehter"),
+        "text_terms": ("savas davulu", "davullar", "davul sesi", "mehter", "war drum", "war drums"),
+    },
+    {
+        "concept": "cannon",
+        "file_aliases": ("cannon", "top_atisi", "artillery"),
+        "text_terms": ("top atisi", "top atislari", "top sesleri", "cannon", "cannons", "artillery"),
+    },
+)
+
+_EVENT_GENERIC_TOKENS: frozenset[str] = frozenset({
+    "sfx", "sound", "audio", "event", "events", "effect", "clip", "track",
+    "loop", "ambient", "ambience", "mono", "stereo", "final", "master", "clean",
+})
+
+_CONTRAST_SPLIT_RE = re.compile(
+    r"\b(?:ama|fakat|ancak|lakin|oysa|oysaki|but|however|whereas)\b"
+)
+
+_NEG_BEFORE_RE = re.compile(
+    r"\b(?:ne|hic|hicbir|henuz|olmayan|olmadan|no|not|without|neither|nor|never|absence\s+of|no\s+longer)\b"
+)
+
+_NEG_AFTER_RE = re.compile(
+    r"\b(?:"
+    r"yok|yoktu|yoktur|yokmus|yokken|"
+    r"degil|degildi|degildir|degilken|"
+    r"olmayan|olmadigi|olmadan|olmamis|olmamisti|olmadi|"
+    r"bulunmaz|bulunmuyor|bulunmuyordu|bulunmadi|bulunmamis|bulunmamistir|"
+    r"gorulmedi|gorulmez|gorulmemis|duyulmadi|duyulmaz|duyulmamis|"
+    r"calinmadi|okunmadi|yasanmadi|kalmadi|kalmamis|"
+    r"insa\s+edilmemis|kurulmamis|ortaya\s+cikmamis|dogmamis|"
+    r"var\s+degil|mevcut\s+degil|"
+    r"does\s+not\s+exist|did\s+not\s+exist|do\s+not\s+exist|never\s+existed|"
+    r"was\s+not|were\s+not|is\s+not|are\s+not|not\s+yet|absent"
+    r")\b"
+)
+
+_PRIVATIVE_SUFFIX_RE = re.compile(r"(?:siz|suz|sizi|suzu)$")
+
+
+def _extract_event_stem_tokens(stem: str) -> list[str]:
+    folded = _fold_ascii_lower(stem)
+    if not folded:
+        return []
+    return [tok for tok in folded.split() if tok and not tok.isdigit()]
+
+
+def _resolve_event_entry_for_file(fpath: Path) -> dict[str, Any] | None:
+    """Maps a real audio file in `sfx-library/events/` to its exact match terms."""
+    folded_stem = _fold_ascii_lower(fpath.stem)
+    stem_tokens = set(_extract_event_stem_tokens(fpath.stem))
+    if not folded_stem or not stem_tokens:
+        return None
+
+    for item in EVENT_SFX_CATALOG:
+        aliases: tuple[str, ...] = item["file_aliases"]
+        for alias in aliases:
+            alias_folded = _fold_ascii_lower(alias)
+            if not alias_folded:
+                continue
+            if " " in alias_folded:
+                if alias_folded in folded_stem:
+                    return {
+                        "concept": item["concept"],
+                        "path": fpath,
+                        "terms": tuple(_fold_ascii_lower(t) for t in item["text_terms"] if _fold_ascii_lower(t)),
+                    }
+            else:
+                if alias_folded in stem_tokens or folded_stem == alias_folded:
+                    return {
+                        "concept": item["concept"],
+                        "path": fpath,
+                        "terms": tuple(_fold_ascii_lower(t) for t in item["text_terms"] if _fold_ascii_lower(t)),
+                    }
+
+    # Universal fallback for custom user event files (e.g., volcano.wav, camel.mp3)
+    custom_terms = tuple(
+        tok
+        for tok in _extract_event_stem_tokens(fpath.stem)
+        if len(tok) >= 4 and tok not in _EVENT_GENERIC_TOKENS
+    )
+    if not custom_terms:
+        return None
+    return {
+        "concept": custom_terms[0],
+        "path": fpath,
+        "terms": custom_terms,
+    }
+
+
+def discover_event_sfx_library(sfx_root: Path | str) -> list[dict[str, Any]]:
+    """
+    Discovers ONLY real existing non-empty local audio files inside `sfx-library/events/`.
+    Zero synthesis, zero randomness, deterministic alphabetical ordering.
+    Returns empty list cleanly if `events/` does not exist or has 0 audio files.
+    """
+    events_dir = Path(sfx_root) / "events"
+    if not events_dir.exists() or not events_dir.is_dir():
+        return []
+
+    discovered: list[dict[str, Any]] = []
+    seen_concepts: set[str] = set()
+
+    for entry in sorted(events_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
+            continue
+        try:
+            if entry.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+
+        resolved = _resolve_event_entry_for_file(entry)
+        if resolved is None:
+            continue
+        concept = str(resolved["concept"])
+        if concept in seen_concepts:
+            continue
+        seen_concepts.add(concept)
+        discovered.append(resolved)
+
+    return discovered
+
+
+def _is_match_negated_in_sentence(sentence_folded: str, match_start: int, match_end: int) -> bool:
+    """
+    Negative-context shield (TR + EN):
+    Blocks event SFX when the concept appears in negated/absent context such as:
+    - 'cami yok', 'kilise yok', 'sinagog yok'
+    - 'ne bir cami var ne bir kilise'
+    - 'kilisesiz', 'camisiz', 'henuz cami olmayan'
+    - 'no mosque', 'without a church', 'neither sword nor horse'
+    Respects contrasting conjunctions ('ama/fakat/ancak/but') so positive clauses still pass.
+    """
+    # Check full matched token for Turkish privative suffix (-siz/-sız/-suz/-süz)
+    token_end = match_end
+    while token_end < len(sentence_folded) and sentence_folded[token_end].isalnum():
+        token_end += 1
+    full_token = sentence_folded[match_start:token_end]
+    if len(full_token) >= 6 and _PRIVATIVE_SUFFIX_RE.search(full_token):
+        return True
+
+    before_raw = sentence_folded[max(0, match_start - 48):match_start]
+    # Keep only text after the last contrasting conjunction before the match
+    before_parts = _CONTRAST_SPLIT_RE.split(before_raw)
+    before_seg = before_parts[-1] if before_parts else before_raw
+
+    after_raw = sentence_folded[match_end:min(len(sentence_folded), match_end + 68)]
+    # Stop post-match negation scan at the first contrasting conjunction
+    after_parts = _CONTRAST_SPLIT_RE.split(after_raw)
+    after_seg = after_parts[0] if after_parts else after_raw
+
+    # Check immediate pre-match negation markers (e.g., 'ne bir cami', 'hic akbaba', 'no mosque')
+    if _NEG_BEFORE_RE.search(before_seg):
+        return True
+
+    # Check post-match negation predicates within the same clause/sentence (e.g., 'cami yok', 'kilise bulunmaz')
+    if _NEG_AFTER_RE.search(after_seg):
+        return True
+
+    return False
+
+
+def match_event_in_text(text: str, terms: tuple[str, ...]) -> tuple[bool, int | None, str | None]:
+    """
+    Checks whether any concrete term in `terms` appears verbatim (word-boundary exact)
+    in `text` OUTSIDE of negative context.
+    Returns `(matched, char_pos, matched_term)`.
+    """
+    raw = str(text or "").strip()
+    if not raw or not terms:
+        return (False, None, None)
+
+    sentences = re.split(r"[.!?;:\n]+", raw)
+    running_offset = 0
+    best_pos: int | None = None
+    best_term: str | None = None
+
+    for sent in sentences:
+        sent_folded = _fold_ascii_lower(sent)
+        if sent_folded:
+            for term in terms:
+                if not term:
+                    continue
+                pattern = re.compile(rf"\b{re.escape(term)}\b")
+                for m in pattern.finditer(sent_folded):
+                    if _is_match_negated_in_sentence(sent_folded, m.start(), m.end()):
+                        continue
+                    abs_pos = running_offset + m.start()
+                    if best_pos is None or abs_pos < best_pos:
+                        best_pos = abs_pos
+                        best_term = term
+        running_offset += len(sent_folded) + 1
+
+    if best_pos is not None:
+        return (True, best_pos, best_term)
+    return (False, None, None)
+
+
+def _extract_scene_event_text(scene: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in (
+        "cleanTitle",
+        "title",
+        "text",
+        "narration",
+        "narrationText",
+        "matchedExcerpt",
+        "transcriptSnippet",
+    ):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    return ". ".join(parts)
+
+
+def plan_event_sfx_events(
+    *,
+    event_library: list[dict[str, Any]],
+    timeline_mapper: Any,
+    scenes: list[dict[str, Any]] | None = None,
+    total_timeline_sec: float | None = None,
+    cooldown_sec: float = EVENT_SFX_COOLDOWN_SEC,
+    level_db: float = EVENT_SFX_DEFAULT_DB,
+    probe_duration_fn: Callable[[Path], float] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Plans deterministic, 0.0000s-drift cultural & nature Event SFX from `sfx-library/events/`.
+    Rules:
+      - Exact concrete concept match in scene title or narration text ONLY.
+      - Strict negative-context shield (never triggers on 'cami yok', 'ne bir cami var ne bir kilise', etc.).
+      - Max 1 event per scene.
+      - Minimum `45.0s` cooldown between consecutive event SFX (anti-spam).
+      - Subtle `-27.0 dB` level with smooth fades.
+      - Exact `0.0000s` drift via `TimelineOffsetMapper.map_narration`.
+    """
+    if not event_library or not isinstance(scenes, list) or not scenes:
+        return []
+
+    eff_cooldown = max(0.0, float(cooldown_sec))
+    eff_db = max(-30.0, min(-18.0, float(level_db)))
+    duration_cache: dict[Path, float] = {}
+    planned: list[dict[str, Any]] = []
+    last_event_t: float | None = None
+    cur_orig = 0.0
+
+    for idx, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        try:
+            sc_start = float(sc.get("startTime", sc.get("startSec", cur_orig)))
+        except (TypeError, ValueError):
+            sc_start = cur_orig
+        try:
+            sc_dur = max(0.0, float(sc.get("durationSec", 0.0)))
+        except (TypeError, ValueError):
+            sc_dur = 0.0
+        cur_orig = sc_start + sc_dur
+
+        scene_text = _extract_scene_event_text(sc)
+        if not scene_text:
+            continue
+
+        # Find earliest concrete non-negated matching event concept in this scene (max 1 per scene)
+        best_match: tuple[int, dict[str, Any], str] | None = None
+        for entry in event_library:
+            matched, char_pos, matched_term = match_event_in_text(scene_text, tuple(entry.get("terms") or ()))
+            if matched and char_pos is not None and matched_term is not None:
+                if best_match is None or char_pos < best_match[0]:
+                    best_match = (char_pos, entry, matched_term)
+
+        if best_match is None:
+            continue
+
+        _, chosen_entry, matched_term = best_match
+
+        if timeline_mapper is not None and hasattr(timeline_mapper, "map_narration"):
+            g_t = float(timeline_mapper.map_narration(sc_start))
+        else:
+            g_t = float(sc_start)
+
+        if not math.isfinite(g_t) or g_t < 0.0:
+            continue
+        if total_timeline_sec is not None and g_t >= max(0.0, float(total_timeline_sec) - 0.25):
+            continue
+        if last_event_t is not None and (g_t - last_event_t) < (eff_cooldown - 1e-6):
+            continue
+
+        fpath = Path(chosen_entry["path"])
+        if fpath not in duration_cache:
+            probed = 0.0
+            if probe_duration_fn is not None:
+                try:
+                    probed = max(0.0, float(probe_duration_fn(fpath) or 0.0))
+                except Exception:
+                    probed = 0.0
+            duration_cache[fpath] = probed if probed > 0.1 else 2.5
+
+        probed_dur = duration_cache[fpath]
+        max_clip = min(probed_dur, EVENT_SFX_MAX_DURATION_SEC)
+        if sc_dur > 0.5:
+            max_clip = min(max_clip, sc_dur)
+        if total_timeline_sec is not None:
+            remaining = max(0.0, float(total_timeline_sec) - g_t)
+            if remaining < 0.25:
+                continue
+            max_clip = min(max_clip, remaining)
+
+        clip_dur = max(0.3, max_clip)
+        fade_in = min(EVENT_SFX_FADE_IN_SEC, clip_dur * 0.25)
+        fade_out = min(EVENT_SFX_FADE_OUT_SEC, clip_dur * 0.40)
+
+        planned.append({
+            "path": fpath,
+            "concept": str(chosen_entry["concept"]),
+            "matchedTerm": matched_term,
+            "sceneIndex": idx,
+            "reason": f"event_{chosen_entry['concept']}_scene_{idx + 1}",
+            "source": "event_sfx",
+            "startSec": round(g_t, 4),
+            "globalStartSec": round(g_t, 4),
+            "durationSec": round(clip_dur, 4),
+            "probedDurationSec": round(probed_dur, 4),
+            "fadeInSec": round(fade_in, 4),
+            "fadeOutSec": round(fade_out, 4),
+            "effectiveDb": round(eff_db, 2),
+        })
+        last_event_t = g_t
+
+    return planned
+
+
+def format_event_sfx_log(
+    *,
+    enabled: bool,
+    ready_count: int,
+    planned_count: int,
+    cooldown_sec: float = EVENT_SFX_COOLDOWN_SEC,
+    level_db: float = EVENT_SFX_DEFAULT_DB,
+) -> str:
+    """Formats the standardized single-line [EVENT_SFX] telemetry log."""
+    if not enabled:
+        return f"[EVENT_SFX] disabled by flag ({ready_count} local event files ready)"
+    if ready_count <= 0:
+        return "[EVENT_SFX] 0 local event files -> skipped gracefully"
+    return (
+        f"[EVENT_SFX] {ready_count} local event files ready -> "
+        f"planned {planned_count} events (cooldown>={cooldown_sec:.1f}s, level={level_db:.1f}dB)"
+    )
+

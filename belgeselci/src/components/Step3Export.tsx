@@ -31,6 +31,8 @@ import {
   Film,
   ThumbsUp,
   SlidersHorizontal,
+  Copy,
+  X,
 } from 'lucide-react';
 import {
   AmbienceStatusResponse,
@@ -92,6 +94,8 @@ import {
   startFinalProjectRender,
   uploadBrandLogo,
   uploadBrandMusic,
+  compileMusicDirectorPromptApi,
+  generateMusicPromptApi,
 } from '../services/editorApi';
 import { SubtitleStyleEditor } from './SubtitleStyleEditor';
 import {
@@ -232,6 +236,155 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   }>({ checked: false, exists: false, filename: null, sizeBytes: 0 });
   const [qaAuditReport, setQaAuditReport] = useState<QualityAuditReport | null>(null);
   const [qaAuditModalOpen, setQaAuditModalOpen] = useState(false);
+
+  // v4.4-B Compact Documentary Music Prompt Modal (Card 2)
+  const [musicPromptModalOpen, setMusicPromptModalOpen] = useState(false);
+  const [musicTopicInput, setMusicTopicInput] = useState('');
+  const [musicEraNoteInput, setMusicEraNoteInput] = useState('');
+  const [musicPromptCopying, setMusicPromptCopying] = useState(false);
+  const [musicPromptCopiedMsg, setMusicPromptCopiedMsg] = useState<string | null>(null);
+  const [musicPromptGenerating, setMusicPromptGenerating] = useState(false);
+  const [musicPromptResult, setMusicPromptResult] = useState('');
+  const [musicPromptModelUsed, setMusicPromptModelUsed] = useState<string | null>(null);
+  const [musicPromptError, setMusicPromptError] = useState<string | null>(null);
+  const [musicResultCopied, setMusicResultCopied] = useState(false);
+  const musicPromptAbortRef = useRef<AbortController | null>(null);
+
+  const defaultMusicTopic = useMemo(() => {
+    const cleanedSlug = String(projectSlug || '')
+      .replace(/[_-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleanedSlug) {
+      return cleanedSlug
+        .split(' ')
+        .map((w) => (w ? w[0].toLocaleUpperCase('tr-TR') + w.slice(1) : ''))
+        .join(' ');
+    }
+    if (chapterTitles.length > 0 && chapterTitles[0]?.title) {
+      return chapterTitles[0].title;
+    }
+    return '';
+  }, [projectSlug, chapterTitles]);
+
+  const openMusicPromptModal = () => {
+    setMusicTopicInput((prev) => (prev.trim() ? prev : defaultMusicTopic));
+    setMusicPromptError(null);
+    setMusicPromptCopiedMsg(null);
+    setMusicPromptModalOpen(true);
+  };
+
+  const closeMusicPromptModal = () => {
+    musicPromptAbortRef.current?.abort();
+    musicPromptAbortRef.current = null;
+    setMusicPromptGenerating(false);
+    setMusicPromptModalOpen(false);
+  };
+
+  const copyMusicText = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // fall back to textarea copy
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const buildMusicDirectorPayload = () => {
+    const topic = (musicTopicInput.trim() || defaultMusicTopic).trim();
+    const coldOpenSummary = scenes
+      .slice(0, 3)
+      .map((s) => s.matchedExcerpt || s.transcriptSnippet || s.cleanTitle || '')
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 420);
+    return {
+      ...(projectSlug ? { projectSlug } : {}),
+      projectTitle: topic,
+      ...(musicEraNoteInput.trim() ? { eraEthnicityNote: musicEraNoteInput.trim() } : {}),
+      ...(coldOpenSummary ? { coldOpenSummary } : {}),
+      ...(chapterTitles.length > 0
+        ? { chapterTitles: chapterTitles.slice(0, 10).map((c) => c.title).filter(Boolean) }
+        : {}),
+    };
+  };
+
+  const handleCopyMusicMasterPrompt = async () => {
+    const payload = buildMusicDirectorPayload();
+    if (!payload.projectTitle) {
+      setMusicPromptError('Lütfen belgesel başlığını / konusunu girin.');
+      return;
+    }
+    setMusicPromptCopying(true);
+    setMusicPromptError(null);
+    setMusicPromptCopiedMsg(null);
+    try {
+      const res = await compileMusicDirectorPromptApi(payload);
+      const copied = await copyMusicText(res.prompt);
+      if (copied) {
+        setMusicPromptCopiedMsg(`Kopyalandı (~${res.estimatedPromptTokens} token · 0 Kota)`);
+        notifySuccess('Müzik Promptu Kopyalandı', `~${res.estimatedPromptTokens} token · 0 Kota`);
+        logAction('music_director_prompt_copied', `tokens=${res.estimatedPromptTokens}`);
+      } else {
+        setMusicPromptResult(res.prompt);
+        setMusicPromptError('Panoya erişilemedi; prompt aşağıdaki alana yerleştirildi.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Müzik promptu derlenemedi.';
+      setMusicPromptError(msg);
+      notifyError('Müzik Promptu Hatası', msg);
+    } finally {
+      setMusicPromptCopying(false);
+    }
+  };
+
+  const handleGenerateMusicPromptInStudio = async () => {
+    const payload = buildMusicDirectorPayload();
+    if (!payload.projectTitle) {
+      setMusicPromptError('Lütfen belgesel başlığını / konusunu girin.');
+      return;
+    }
+    musicPromptAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    musicPromptAbortRef.current = ctrl;
+    setMusicPromptGenerating(true);
+    setMusicPromptError(null);
+    setMusicPromptCopiedMsg(null);
+    setMusicResultCopied(false);
+    try {
+      const res = await generateMusicPromptApi(payload, editorSettings, ctrl.signal);
+      setMusicPromptResult(res.musicPromptText);
+      setMusicPromptModelUsed(res.modelUsed);
+      notifySuccess('Müzik Promptu Üretildi', res.modelUsed);
+      logAction('music_director_generated', `model=${res.modelUsed}`);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : 'Stüdyo içi müzik promptu üretilemedi.';
+      setMusicPromptError(msg);
+      notifyError('Müzik Promptu Üretim Hatası', msg);
+    } finally {
+      if (musicPromptAbortRef.current === ctrl) {
+        musicPromptAbortRef.current = null;
+      }
+      setMusicPromptGenerating(false);
+    }
+  };
 
   // Persistent Channel Brand Intro/Outro & Multi-Track Music
   const [brandHasLogo, setBrandHasLogo] = useState(false);
@@ -1908,7 +2061,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   <p className="text-xs font-semibold text-[#F1F5F9]">Fon Müziği</p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={isUploadingBrandMusic || isLocalRenderRunning}
@@ -1921,6 +2074,17 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                       <Plus className="h-3.5 w-3.5" />
                     )}
                     <span>Müzik Ekle</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isLocalRenderRunning}
+                    onClick={openMusicPromptModal}
+                    title="Lyria / Suno / Udio için belgesele özel enstrümantal fon müziği promptu üret"
+                    className="flex items-center gap-1 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-2.5 py-1 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22 disabled:opacity-50"
+                  >
+                    <span aria-hidden="true">🎼</span>
+                    <span>Müzik Promptu</span>
                   </button>
 
                   <button
@@ -3221,6 +3385,153 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           }
         }}
       />
+
+      {musicPromptModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeMusicPromptModal();
+          }}
+        >
+          <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-white/[0.12] bg-[#0E131D] shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-3.5">
+              <div className="flex items-center gap-2.5">
+                <span className="text-base" aria-hidden="true">🎼</span>
+                <div>
+                  <h3 className="text-sm font-semibold text-[#F1F5F9]">
+                    Belgesel Fon Müziği Promptu (Lyria / Suno / Udio)
+                  </h3>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Sözsüz · 200Hz–4kHz anlatıcı korumalı · -24 dB &amp; Chapter Swell (+5 dB) uyumlu 2 tema
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeMusicPromptModal}
+                aria-label="Kapat"
+                className="rounded-md p-1.5 text-[#94A3B8] transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 overflow-y-auto px-5 py-4">
+              <label className="block space-y-1">
+                <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                  Belgesel Başlığı / Konu
+                </span>
+                <input
+                  type="text"
+                  value={musicTopicInput}
+                  onChange={(e) => setMusicTopicInput(e.target.value)}
+                  placeholder="Örn: Antik Mezopotamya ve Kayıp Bronz Çağı"
+                  className="w-full rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-2 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#D99B26]/60 focus:outline-none"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                  Dönem / Coğrafya / Etnisite Notu <span className="text-[#64748B]">(Opsiyonel)</span>
+                </span>
+                <input
+                  type="text"
+                  value={musicEraNoteInput}
+                  onChange={(e) => setMusicEraNoteInput(e.target.value)}
+                  placeholder="Örn: Antik Kenan / Mezopotamya (lir, ney, bendir, çello) veya Modern Uzay (analog synth, piyano)"
+                  className="w-full rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-2 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#D99B26]/60 focus:outline-none"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={musicPromptCopying || musicPromptGenerating}
+                  onClick={() => void handleCopyMusicMasterPrompt()}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#D99B26]/60 bg-[#D99B26]/20 px-3 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/30 disabled:opacity-50"
+                >
+                  {musicPromptCopying ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>📋 Neon High İçin Müzik Promptu Kopyala (0 Kota)</span>
+                </button>
+
+                {musicPromptGenerating ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      musicPromptAbortRef.current?.abort();
+                      setMusicPromptGenerating(false);
+                    }}
+                    className="flex items-center gap-1.5 rounded-md border border-rose-400/50 bg-rose-500/15 px-3 py-2 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/25"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    <span>Durdur</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={musicPromptCopying}
+                    onClick={() => void handleGenerateMusicPromptInStudio()}
+                    className="flex items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>✨ Stüdyo İçi Üret</span>
+                  </button>
+                )}
+              </div>
+
+              {musicPromptCopiedMsg && (
+                <div className="flex items-center gap-2 rounded-md border border-emerald-500/35 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200">
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                  <span>{musicPromptCopiedMsg}</span>
+                </div>
+              )}
+
+              {musicPromptError && (
+                <div className="flex items-start gap-2 rounded-md border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{musicPromptError}</span>
+                </div>
+              )}
+
+              {musicPromptResult && (
+                <div className="space-y-2 rounded-lg border border-white/[0.1] bg-[#0B0F17] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[#CBD5E1]">
+                      Üretilen Müzik Promptları
+                      {musicPromptModelUsed ? (
+                        <span className="ml-2 font-mono text-[10px] text-[#94A3B8]">
+                          ({musicPromptModelUsed})
+                        </span>
+                      ) : null}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyMusicText(musicPromptResult);
+                        if (ok) {
+                          setMusicResultCopied(true);
+                          window.setTimeout(() => setMusicResultCopied(false), 2000);
+                        }
+                      }}
+                      className="flex items-center gap-1 rounded border border-white/[0.12] bg-[#131924] px-2 py-1 text-[11px] font-medium text-[#E2E8F0] hover:border-emerald-400/50 hover:text-emerald-200"
+                    >
+                      {musicResultCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span>{musicResultCopied ? 'Kopyalandı' : 'Kopyala'}</span>
+                    </button>
+                  </div>
+                  <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[#E2E8F0]">
+                    {musicPromptResult}
+                  </pre>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

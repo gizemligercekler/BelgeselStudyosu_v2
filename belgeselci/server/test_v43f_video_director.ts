@@ -246,7 +246,7 @@ async function run() {
       assert.ok(content.includes(OMNI_VIDEO_SILENT_SUFFIX), 'Must mandate exact silent suffix');
 
       const stats = getHarnessStats();
-      assert.equal(stats.harnesses.length, 7, 'Expected 7 registered harnesses (01..07)');
+      assert.ok(stats.harnesses.length >= 7, 'Expected at least 7 registered harnesses (01..07+)');
       const vd = stats.harnesses.find((h) => h.id === 'video_director');
       assert.ok(vd, 'video_director must be present in getHarnessStats()');
       assert.equal(vd.file, '07_video_director.md');

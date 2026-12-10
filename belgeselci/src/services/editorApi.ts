@@ -4576,3 +4576,79 @@ export async function generateVideoJobsApi(
   }
   return result.data;
 }
+
+// =========================================================================
+// v4.4-B — Evrensel Belgesel Müziği Yönetmeni (Lyria / Suno / Udio) API Client
+// =========================================================================
+
+export interface MusicDirectorClientPayload {
+  projectSlug?: string;
+  projectTitle: string;
+  eraEthnicityNote?: string;
+  coldOpenSummary?: string;
+  chapterTitles?: string[];
+  focusNote?: string;
+}
+
+export interface MusicDirectorPromptResponse {
+  ok: boolean;
+  prompt: string;
+  estimatedPromptTokens: number;
+  projectTitle: string;
+  eraEthnicityNote: string;
+}
+
+export interface MusicDirectorGenerateResponse {
+  ok: boolean;
+  musicPromptText: string;
+  modelUsed: string;
+  projectTitle: string;
+  eraEthnicityNote: string;
+}
+
+export async function compileMusicDirectorPromptApi(
+  payload: MusicDirectorClientPayload,
+  signal?: AbortSignal
+): Promise<MusicDirectorPromptResponse> {
+  const result = await runSingleFetch<MusicDirectorPromptResponse>(
+    '/api/music/prompt',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Belgesel Müziği Promptu (0 Kota)',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function generateMusicPromptApi(
+  payload: MusicDirectorClientPayload,
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<MusicDirectorGenerateResponse> {
+  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const result = await runSingleFetch<MusicDirectorGenerateResponse>(
+    '/api/music/generate',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    'Belgesel Müziği Promptu Üretimi',
+    signal
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+    });
+  }
+  return result.data;
+}
+

@@ -1,4 +1,4 @@
-# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.3-F)
+# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.4-B)
 
 Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (AI Studio Apps Neon) için bağlayıcı tek kaynaktır.
 
@@ -7,10 +7,10 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 - `motion-engine/`: 1080p 30fps deterministik HTML/JS şablonları (`templates/*.html`, `render_motion.py`, Sinema v5).
 - `render-engine/render_v2.py`: FFmpeg (QSV/H.264) 0-drift final video ve broadcast ses motoru.
 - `AIStudioBot/`: Chrome CDP tabanlı otomatik YZ görsel/video üretim botu (`bot.py`, `chrome_baslat.bat`) — **Görsel Motor Önceliği:** `Nano Banana 3` (`gemini-nano-banana-3`, öncelikli) → `Nano Banana 2.1` (güvenli yedek) → `gemini.google.com/app`; **Video Modu (`--mode video` / `--video-jobs`):** AI Studio **`Gemini Omni 1.2 Flash`** (`gemini-omni-1.2-flash`, `16:9`, `1080p`, `8` sn, Image-to-Video öncelikli, System instructions kapalı).
-- `harnesses/`: Belgesel YZ pipeline'ı için 7 token-optimum evrensel harness (`01_era_anchor.md` .. `07_video_director.md`) — yükleyici: `belgeselci/server/harnessLoader.ts`.
+- `harnesses/`: Belgesel YZ pipeline'ı için 8 token-optimum evrensel harness (`01_era_anchor.md` .. `08_music_director.md`) — yükleyici: `belgeselci/server/harnessLoader.ts`.
 - `studyoyu_baslat.bat`: Windows tek-tık yerel başlatıcı (`belgeselci/` içinde `npm run dev` + `http://localhost:3000`).
 
-### Evrensel Harness Envanteri (v4.3-F · `getHarnessStats()`)
+### Evrensel Harness Envanteri (v4.4-B · `getHarnessStats()`)
 | # | Dosya | Görev | Tahmini Token |
 |---|-------|-------|---------------|
 | 01 | `harnesses/01_era_anchor.md` | Dinamik Dönem & Alan Çıpa Kartı (`EraAnchorSheet`) | ~637 |
@@ -18,9 +18,10 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 | 03 | `harnesses/03_curator.md` | Medya Küratörü, Eleme Matrisi & `Nano Banana 3` Yönlendirmesi | ~509 |
 | 04 | `harnesses/04_qa_auditor.md` | 2 Aşamalı Adli Son Kontrol (Forensic QA) | ~916 |
 | 05 | `harnesses/05_script_architect.md` | Evrensel Belgesel Senaryo Mimarı (`ScriptArchitect`) | ~1.345 |
-| 06 | `harnesses/06_youtube_packager.md` | YouTube Yayın & CTR Paketleme Mimarı (`Nano Banana 3` Thumbnail) | ~839 |
+| 06 | `harnesses/06_youtube_packager.md` | YouTube Yayın & CTR Paketleme Mimarı (Saygılı Merak · 0 Hashtag · `Nano Banana 3`) | ~953 |
 | 07 | `harnesses/07_video_director.md` | Evrensel Video Yönetmeni & `Gemini Omni 1.2 Flash` 16:9 Altın Sahne Promptu | ~587 |
-| — | **Toplam (01–07)** | **Tüm pipeline harness'ları** | **~5.408** |
+| 08 | `harnesses/08_music_director.md` | Evrensel Belgesel Müziği Yönetmeni (Lyria / Suno / Udio · 200Hz–4kHz Koruma) | ~619 |
+| — | **Toplam (01–08)** | **Tüm pipeline harness'ları** | **~6.141** |
 
 ## 2. Kırmızı Çizgiler (İstisnasız)
 - **Gerçek Veri Dokunulmazlığı:** `projects/gobeklitepe_belgeseli/` ve `media-library/` içindeki gerçek proje/medya dosyalarına ASLA dokunma, değiştirme veya silme.

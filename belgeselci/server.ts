@@ -162,6 +162,17 @@ import {
   type VideoDirectorSceneInput,
   type VideoJobSpec,
 } from './server/videoDirector.ts';
+import {
+  buildMusicDirectorPrompt,
+  generateMusicPromptWithAi,
+  MUSIC_DIRECTOR_ALLOW_FLASH_FALLBACK,
+  MUSIC_DIRECTOR_COLAB_TIMEOUT_MS,
+  MUSIC_DIRECTOR_HYDROGEN_TIMEOUT_MS,
+  MUSIC_DIRECTOR_NEON_HIGH_SUGGESTION,
+  MUSIC_DIRECTOR_NOTES_MAX_CHARS,
+  type MusicDirectorEraAnchorInput,
+  type MusicDirectorLlmInvoker,
+} from './server/musicDirector.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -26184,6 +26195,227 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const msg = rawMsg.includes('Neon High')
         ? rawMsg
         : `${rawMsg} ${VIDEO_DIRECTOR_NEON_HIGH_SUGGESTION}`;
+      res.status(status).json({
+        error: msg,
+        ...(code ? { code } : {}),
+      });
+    }
+  });
+
+  // =========================================================================
+  // v4.4-B — Evrensel Belgesel Müziği Yönetmeni (Lyria / Suno / Udio) API
+  // =========================================================================
+  const parseMusicDirectorBody = (raw: unknown) => {
+    const body = (raw && typeof raw === 'object' ? raw : {}) as {
+      projectSlug?: unknown;
+      projectTitle?: unknown;
+      eraEthnicityNote?: unknown;
+      coldOpenSummary?: unknown;
+      chapterTitles?: unknown;
+      eraAnchor?: unknown;
+      focusNote?: unknown;
+    };
+    const projectSlug =
+      typeof body.projectSlug === 'string' && isValidProjectSlug(body.projectSlug.trim())
+        ? body.projectSlug.trim()
+        : '';
+    const projectTitle =
+      typeof body.projectTitle === 'string'
+        ? body.projectTitle.replace(/\s+/g, ' ').trim().slice(0, 260)
+        : '';
+    const eraEthnicityNote =
+      typeof body.eraEthnicityNote === 'string'
+        ? body.eraEthnicityNote.replace(/\s+/g, ' ').trim().slice(0, 600)
+        : '';
+    const coldOpenSummary =
+      typeof body.coldOpenSummary === 'string'
+        ? body.coldOpenSummary.replace(/\s+/g, ' ').trim().slice(0, 500)
+        : '';
+    const chapterTitles = Array.isArray(body.chapterTitles)
+      ? body.chapterTitles
+          .map((item) =>
+            typeof item === 'string'
+              ? item
+              : item && typeof item === 'object' && typeof (item as { title?: unknown }).title === 'string'
+                ? String((item as { title: string }).title)
+                : ''
+          )
+          .map((t) => t.replace(/\s+/g, ' ').trim())
+          .filter(Boolean)
+          .slice(0, 12)
+      : [];
+    const eraAnchor =
+      body.eraAnchor && typeof body.eraAnchor === 'object'
+        ? (body.eraAnchor as MusicDirectorEraAnchorInput)
+        : null;
+    const focusNote =
+      typeof body.focusNote === 'string'
+        ? body.focusNote.slice(0, MUSIC_DIRECTOR_NOTES_MAX_CHARS)
+        : '';
+    return {
+      projectSlug,
+      projectTitle,
+      eraEthnicityNote,
+      coldOpenSummary,
+      chapterTitles,
+      eraAnchor,
+      focusNote,
+    };
+  };
+
+  app.post('/api/music/prompt', async (req: Request, res: Response) => {
+    try {
+      const parsed = parseMusicDirectorBody(req.body);
+      if (!parsed.projectTitle) {
+        res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
+        return;
+      }
+
+      let eraAnchor = parsed.eraAnchor;
+      if (!eraAnchor && parsed.projectSlug) {
+        try {
+          const { projectDir } = await ensureProjectStructure(parsed.projectSlug);
+          const qaState = await readQualityAuditState(projectDir);
+          if (qaState?.eraAnchor) {
+            eraAnchor = qaState.eraAnchor as MusicDirectorEraAnchorInput;
+          }
+        } catch {
+          // optional era anchor
+        }
+      }
+
+      const compiled = buildMusicDirectorPrompt({
+        projectTitle: parsed.projectTitle,
+        eraEthnicityNote: parsed.eraEthnicityNote,
+        coldOpenSummary: parsed.coldOpenSummary,
+        chapterTitles: parsed.chapterTitles,
+        eraAnchor,
+        focusNote: parsed.focusNote,
+      });
+
+      res.json({
+        ok: true,
+        ...compiled,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Belgesel müziği promptu oluşturulamadı.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/music/generate', async (req: Request, res: Response) => {
+    try {
+      const parsed = parseMusicDirectorBody(req.body);
+      if (!parsed.projectTitle) {
+        res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
+        return;
+      }
+
+      let eraAnchor = parsed.eraAnchor;
+      if (!eraAnchor && parsed.projectSlug) {
+        try {
+          const { projectDir } = await ensureProjectStructure(parsed.projectSlug);
+          const qaState = await readQualityAuditState(projectDir);
+          if (qaState?.eraAnchor) {
+            eraAnchor = qaState.eraAnchor as MusicDirectorEraAnchorInput;
+          }
+        } catch {
+          // optional era anchor
+        }
+      }
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const reqCfg = resolveLlmConfigFromRequest(req);
+      let customBaseUrl = reqCfg.customBaseUrl;
+      let customModel = reqCfg.customModel;
+      if (!customBaseUrl || !customModel) {
+        try {
+          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+          if (!customBaseUrl && defaults.customLlmBaseUrl) {
+            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
+          }
+          if (!customModel && defaults.customLlmModel) {
+            customModel = String(defaults.customLlmModel).trim();
+          }
+        } catch {
+          // ignore defaults read failure
+        }
+      }
+
+      // Strict v4.4-B guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      const strictLlmConfig: ResolvedLlmRequestConfig = {
+        provider: 'gemini_with_custom_fallback',
+        customBaseUrl,
+        customModel: customModel || 'qwen4:latest',
+        customApiKey: reqCfg.customApiKey,
+        allowFlashFallback: MUSIC_DIRECTOR_ALLOW_FLASH_FALLBACK,
+      };
+
+      if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
+        res.status(400).json({
+          error: `Aktif Gemini Hydrogen anahtarı veya Colab sunucusu yapılandırılmamış. ${MUSIC_DIRECTOR_NEON_HIGH_SUGGESTION}`,
+        });
+        return;
+      }
+
+      const llmInvoker: MusicDirectorLlmInvoker = async ({
+        systemInstruction,
+        prompt,
+        label,
+        maxTokens,
+        hydrogenTimeoutMs,
+        colabTimeoutMs,
+        signal,
+      }) => {
+        const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+          keyPool,
+          requestedModel: 'gemini-4-hydrogen',
+          contents: prompt as never,
+          label,
+          llmConfig: strictLlmConfig,
+          allowFlashFallback: MUSIC_DIRECTOR_ALLOW_FLASH_FALLBACK,
+          geminiTimeoutMs: hydrogenTimeoutMs ?? MUSIC_DIRECTOR_HYDROGEN_TIMEOUT_MS,
+          customTimeoutMs: colabTimeoutMs ?? MUSIC_DIRECTOR_COLAB_TIMEOUT_MS,
+          customMaxTokens: maxTokens,
+          retryWaitRangeMs: [1500, 2500],
+          signal,
+          config: {
+            systemInstruction,
+            maxOutputTokens: maxTokens,
+          },
+        });
+        return { text: response.text ?? '', modelUsed };
+      };
+
+      const result = await generateMusicPromptWithAi({
+        input: {
+          projectTitle: parsed.projectTitle,
+          eraEthnicityNote: parsed.eraEthnicityNote,
+          coldOpenSummary: parsed.coldOpenSummary,
+          chapterTitles: parsed.chapterTitles,
+          eraAnchor,
+          focusNote: parsed.focusNote,
+        },
+        llmInvoker,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.apiOk(
+        'POST /api/music/generate',
+        `Belgesel müziği promptu üretildi (${result.modelUsed})`
+      );
+
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      const status = code === 'FLASH_APPROVAL_REQUIRED' ? 503 : 500;
+      const rawMsg = err instanceof Error ? err.message : 'Belgesel müziği promptu üretilemedi.';
+      const msg = rawMsg.includes('Neon High')
+        ? rawMsg
+        : `${rawMsg} ${MUSIC_DIRECTOR_NEON_HIGH_SUGGESTION}`;
       res.status(status).json({
         error: msg,
         ...(code ? { code } : {}),

@@ -643,7 +643,7 @@ export function buildYoutubePackagerPrompt(
 
   paramLines.push(
     '',
-    'TESLİM TALİMATI: Yukarıdaki kesin 00:00 bölüm zaman damgalarını tek saniye bile değiştirmeden açıklamaya yerleştir; 5 farklı psikolojik açıda (50–65 karakter) Türkçe başlık, 3 adet doğrudan Nano Banana 3\'e yapıştırılabilir yüksek kontrastlı 16:9 İngilizce thumbnail promptu (+ maks 2–3 kelimelik Türkçe kapak metni ve kontrast notu), SEO açıklaması, 15 etiket ve 2026 YouTube Studio "Değiştirilmiş veya sentetik içerik" kontrol hatırlatmasını eksiksiz üret.'
+    'TESLİM TALİMATI: Saygı & Merak Altın Çizgisine uyarak (hakaret/karikatür/provokasyon YASAK; tarihsel çelişki, belge/tablet, keşif ve entelektüel soru odaklı) 5 başlık (50–65 karakter), 3 adet sade tek-odaklı Nano Banana 3 16:9 İngilizce thumbnail promptu (+ maks 2–3 kelimelik mobil-okunur Türkçe kapak metni + net font stili ve ekrandaki tam yerleştirme konumu), 0 HASHTAG içeren kompakt açıklama (en fazla 2–3 giriş cümlesi + yukarıdaki kesin 00:00 bölüm zaman damgaları tek saniye değiştirilmeden + tek parça 5–7 güvenilir akademik/tarihsel kaynak + 2 satırlık yasal & YZ şeffaflık notu), 15 etiket (# işaretsiz) ve 2026 YouTube Studio "Değiştirilmiş veya sentetik içerik" kontrol notunu eksiksiz üret.'
   );
 
   const prompt = `${harness}\n\n${paramLines.join('\n')}`.trim();

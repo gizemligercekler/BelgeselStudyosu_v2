@@ -7339,6 +7339,38 @@ def main() -> None:
         if micro_sfx_events:
             all_real_sfx_events.extend(micro_sfx_events)
 
+    # v4.4-B: Local Cultural & Nature Event SFX (`sfx-library/events/`)
+    # 0 synthesis, 0 LLM, negative-context guard, max 1/scene, >=45.0s cooldown, -27.0 dB, 0.0000s drift
+    if isinstance(data.get("enableEventSfx"), bool):
+        event_sfx_enabled = bool(data.get("enableEventSfx"))
+    elif isinstance(studio_flow.get("enableEventSfx"), bool):
+        event_sfx_enabled = bool(studio_flow.get("enableEventSfx"))
+    else:
+        event_sfx_enabled = True
+
+    raw_event_sfx_lib = micro_sfx.discover_event_sfx_library(effective_sfx_library_dir)
+    event_sfx_library: list[dict] = [
+        entry
+        for entry in raw_event_sfx_lib
+        if probe_has_audio_stream(ffprobe_bin, Path(entry["path"]))
+    ]
+    event_sfx_events: list[dict] = []
+    if event_sfx_enabled and (not args.no_audio) and event_sfx_library:
+        est_total_timeline_sec_for_events = (
+            actual_intro_sec
+            + (transition_plan["boundary_frames"][-1] / float(fps))
+            + actual_outro_sec
+        )
+        event_sfx_events = micro_sfx.plan_event_sfx_events(
+            event_library=event_sfx_library,
+            timeline_mapper=timeline_mapper,
+            scenes=scenes,
+            total_timeline_sec=est_total_timeline_sec_for_events,
+            probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
+        )
+        if event_sfx_events:
+            all_real_sfx_events.extend(event_sfx_events)
+
     print("=" * 72, flush=True)
     print("Belgesel Studyosu v2.0 - Hibrit Tek-Gecisli 16:9 1080p Render Motoru", flush=True)
     if audio_missing_notice:
@@ -7435,6 +7467,14 @@ def main() -> None:
             enabled=bool(micro_sfx_enabled),
             ready_count=len(micro_sfx_library),
             planned_count=len(micro_sfx_events),
+        ),
+        flush=True,
+    )
+    print(
+        micro_sfx.format_event_sfx_log(
+            enabled=bool(event_sfx_enabled),
+            ready_count=len(event_sfx_library),
+            planned_count=len(event_sfx_events),
         ),
         flush=True,
     )
@@ -8241,6 +8281,8 @@ def main() -> None:
                 mix_desc_parts.append(f"{len(cta_sfx_events)} CTA lokal SFX")
             if micro_sfx_events:
                 mix_desc_parts.append(f"{len(micro_sfx_events)} Micro-SFX gecis ({micro_sfx.MICRO_SFX_DEFAULT_DB:.0f} dB)")
+            if event_sfx_events:
+                mix_desc_parts.append(f"{len(event_sfx_events)} Olay SFX ({micro_sfx.EVENT_SFX_DEFAULT_DB:.0f} dB)")
             if ambience_audio_blocks:
                 mix_desc_parts.append(f"{len(ambience_audio_blocks)} lokal ortam sesi blogu")
             if valid_sfx_events:
