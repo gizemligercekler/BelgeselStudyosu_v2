@@ -18,7 +18,7 @@ Kurallar:
      - Tum zaman damgalari `TimelineOffsetMapper` uzerinden `0.0000s` drift ile hesaplanir
        (`after_hook` + `chapter_pause_sec` dahil).
      - Iki mikro SFX arasinda en az `3.5s` soguma suresi (*anti-spam*) zorunludur.
-     - Rafine dusuk seviye (`-22.0 dB` — anlaticiyi ASLA bastirmaz), yumusak fade-in/out ile
+     - Rafine dusuk seviye (`-26.0 dB` — anlaticiyi ASLA bastirmaz), yumusak fade-in/out ile
        2-pass `-14.0 LUFS` + True-Peak limitleyici hattina beslenir.
      - Kutuphanede dosya yoksa sifir hata ile sessizce atlar ve
        `[MICRO_SFX] 0/4 local files ready -> skipped gracefully` loglar.
@@ -57,7 +57,7 @@ MICRO_SFX_PRIORITY: dict[str, int] = {
 }
 
 MICRO_SFX_COOLDOWN_SEC: float = 3.5
-MICRO_SFX_DEFAULT_DB: float = -22.0
+MICRO_SFX_DEFAULT_DB: float = -26.0
 MICRO_SFX_FADE_IN_SEC: float = 0.015
 MICRO_SFX_FADE_OUT_SEC: float = 0.22
 MICRO_SFX_MAX_DURATION_SEC: float = 2.4

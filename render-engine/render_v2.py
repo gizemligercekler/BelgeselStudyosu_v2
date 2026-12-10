@@ -173,10 +173,18 @@ CTA_SFX_SILENT_NOTICE = (
     "[CTA-SFX] sfx-library/ içinde lokal UI/click/bell dosyası bulunamadı — sessiz CTA overlay uygulandı"
 )
 
-# v4.2-E: Smart Subtle Atmosphere Visual FX & Dynamic Local Ambience Audio
-AMBIENCE_AUDIO_BASE_DB = -25.0
+# v4.2-E + v4.4-A: Smart Subtle Atmosphere Visual FX & Dynamic Local Ambience Audio
+AMBIENCE_AUDIO_BASE_DB = atmosphere_fx.AMBIENCE_DEFAULT_DB  # -30.0 dB
 AMBIENCE_AUDIO_FADE_SEC = 0.65
 AMBIENCE_PAUSE_BREATH_DB = 2.0
+
+# v4.4-A: Spoken-Heading Chapter Pause Alignment & Sub-Pixel Camera Constants
+CHAPTER_HEADING_SEARCH_BACK_SEC = 3.0
+CHAPTER_HEADING_SEARCH_AHEAD_SEC = 22.0
+CHAPTER_VALLEY_PRE_WINDOW_SEC = 1.60
+CHAPTER_VALLEY_POST_WINDOW_SEC = 0.10
+SUBPIXEL_FFMPEG_FALLBACK_W = 3840
+SUBPIXEL_FFMPEG_FALLBACK_H = 2160
 
 # v4.3-F: Scene MP4 Native Audio Isolation (Gemini Omni 1.2 Flash native audio MUST NEVER leak into narration/music mix)
 SCENE_MP4_STRIP_NATIVE_AUDIO_DEFAULT = True
@@ -512,15 +520,19 @@ def snap_split_to_silence_valley(
     min_t: float = 0.5,
     max_t: float | None = None,
     ffmpeg_bin: str | None = None,
+    center_in_valley: bool = False,
+    prefer_before_target: bool = False,
 ) -> dict:
     """
-    v4.2-G Zero-Syllable-Cut Silence Valley Catcher:
+    v4.2-G / v4.4-A Zero-Syllable-Cut Silence Valley Catcher:
       - Reads ONLY `[max(0, target_t - window_sec), target_t + window_sec]` (clamped to `[min_t, max_t]`)
         via FFmpeg hybrid fast-seek at 48kHz mono PCM f32le (never decodes the full file).
       - Computes 20ms sliding-window (10ms hop) short-time RMS energy profile (dBFS).
-      - If `target_t` is already inside deep silence (`< -42 dBFS`), avoids unnecessary shifting.
-      - If `target_t` sits on speech (`> -32 dBFS`) or a quieter valley exists, snaps to the exact
-        midpoint of the lowest-energy silence valley block (breaking ties toward `target_t`).
+      - Default (`center_in_valley=False`): if `target_t` is already inside deep silence (`< -42 dBFS`),
+        avoids unnecessary shifting (exact v4.2-G compatibility).
+      - Chapter-heading mode (`center_in_valley=True`, `prefer_before_target=True`): always locates
+        the lowest-energy silence valley immediately preceding `target_t` (e.g. `[spoken_start - 1.6s,
+        spoken_start + 0.10s]`) and locks onto its exact midpoint (even inside 2-3s natural TTS pauses).
     """
     safe_target = max(0.0, float(target_t))
     unchanged = {
@@ -619,8 +631,8 @@ def snap_split_to_silence_valley(
     target_idx = min(range(m), key=lambda idx: abs(t_centers[idx] - safe_target))
     rms_before_db = rms_db[target_idx]
 
-    # Already inside deep silence (< -42 dBFS): keep exact target_t without unnecessary shift
-    if rms_before_db < SILENCE_SNAP_DEEP_DBFS:
+    # Already inside deep silence (< -42 dBFS): keep exact target_t in default mode
+    if not center_in_valley and rms_before_db < SILENCE_SNAP_DEEP_DBFS:
         return {
             "target_t": safe_target,
             "snapped_t": safe_target,
@@ -632,20 +644,32 @@ def snap_split_to_silence_valley(
 
     min_rms_db = min(rms_db)
 
-    # Between -42 and -32 dBFS: only snap if a clear deep silence valley exists
-    if rms_before_db <= SILENCE_SNAP_SPEECH_DBFS:
-        if min_rms_db >= SILENCE_SNAP_DEEP_DBFS or (rms_before_db - min_rms_db) < 6.0:
-            return {
-                "target_t": safe_target,
-                "snapped_t": safe_target,
-                "delta_sec": 0.0,
-                "rms_before_db": rms_before_db,
-                "rms_after_db": rms_before_db,
-                "snapped": False,
-            }
+    if not center_in_valley:
+        # Between -42 and -32 dBFS: only snap if a clear deep silence valley exists
+        if rms_before_db <= SILENCE_SNAP_SPEECH_DBFS:
+            if min_rms_db >= SILENCE_SNAP_DEEP_DBFS or (rms_before_db - min_rms_db) < 6.0:
+                return {
+                    "target_t": safe_target,
+                    "snapped_t": safe_target,
+                    "delta_sec": 0.0,
+                    "rms_before_db": rms_before_db,
+                    "rms_after_db": rms_before_db,
+                    "snapped": False,
+                }
+        else:
+            # Target sits on loud speech (> -32 dBFS): if entire window is flat continuous tone, no valley exists
+            if min_rms_db > -35.0 and (rms_before_db - min_rms_db) < 4.0:
+                return {
+                    "target_t": safe_target,
+                    "snapped_t": safe_target,
+                    "delta_sec": 0.0,
+                    "rms_before_db": rms_before_db,
+                    "rms_after_db": rms_before_db,
+                    "snapped": False,
+                }
     else:
-        # Target sits on loud speech (> -32 dBFS): if entire window is flat continuous tone, no valley exists
-        if min_rms_db > -35.0 and (rms_before_db - min_rms_db) < 4.0:
+        # In spoken-heading pre-valley centering mode, bail only if entire window is uniform loud speech
+        if min_rms_db > -34.0 and (rms_before_db - min_rms_db) < 3.0:
             return {
                 "target_t": safe_target,
                 "snapped_t": safe_target,
@@ -690,11 +714,23 @@ def snap_split_to_silence_valley(
     multi_blocks = [blk for blk in blocks if (blk[1] - blk[0]) >= 1]
     cand_blocks = multi_blocks if multi_blocks else blocks
 
+    if prefer_before_target:
+        before_blocks = [
+            blk for blk in cand_blocks
+            if 0.5 * (t_centers[blk[0]] + t_centers[blk[1]]) <= (safe_target + 0.02)
+        ]
+        if before_blocks:
+            cand_blocks = before_blocks
+
     def _block_rank(blk: tuple[int, int]) -> tuple[int, float, int]:
         s_i, e_i = blk
         mid_t = 0.5 * (t_centers[s_i] + t_centers[e_i])
         floor_db = max(-48.0, min(rms_db[s_i : e_i + 1]))
         energy_tier = int(round(floor_db / 3.0))
+        if prefer_before_target:
+            # Prefer the silence valley immediately preceding spoken_start (smallest gap to target_t)
+            end_gap = max(0.0, safe_target - t_centers[e_i])
+            return (energy_tier, end_gap, -(e_i - s_i))
         return (energy_tier, abs(mid_t - safe_target), -(e_i - s_i))
 
     best_s, best_e = min(cand_blocks, key=_block_rank)
@@ -702,7 +738,7 @@ def snap_split_to_silence_valley(
     snapped_idx = min(range(m), key=lambda idx: abs(t_centers[idx] - snapped_t))
     rms_after_db = rms_db[snapped_idx]
 
-    if rms_after_db >= rms_before_db - 1.5:
+    if not center_in_valley and rms_after_db >= rms_before_db - 1.5:
         return {
             "target_t": safe_target,
             "snapped_t": safe_target,
@@ -719,6 +755,371 @@ def snap_split_to_silence_valley(
         "rms_before_db": rms_before_db,
         "rms_after_db": rms_after_db,
         "snapped": abs(snapped_t - safe_target) >= 0.005,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v4.4-A: Spoken-Heading Chapter Pause Alignment (Universal, 0 LLM)
+# ---------------------------------------------------------------------------
+
+_TR_HEADING_STOPWORDS: frozenset[str] = frozenset({
+    "ve", "ile", "bir", "de", "da", "ki", "mi", "mu", "bu", "su", "o",
+    "ne", "ya", "veya", "icin", "gibi", "ama", "fakat", "en", "cok",
+    "daha", "ise", "her", "tum", "bolum", "chapter", "part", "kisim",
+    "the", "of", "and", "in", "to", "a", "an", "for", "on",
+})
+
+
+def _extract_heading_keywords(title: str, max_words: int = 3) -> list[str]:
+    """
+    Extracts the first 2-3 meaningful normalized Turkish/English words from a chapter heading.
+    Strips leading chapter prefixes (`BÖLÜM 3:`, `3.`, `III -`, etc.) and punctuation.
+    """
+    norm = atmosphere_fx.normalize_tr_ascii(str(title or ""))
+    if not norm:
+        return []
+    cleaned = re.sub(
+        r"^\s*(?:bolum|chapter|part|kisim)\s*(?:\d+|[ivxlcdm]+)?\s*[:.\-–—]*\s*",
+        "",
+        norm,
+    )
+    cleaned = re.sub(r"^\s*(?:\d+|[ivxlcdm]+)\s*[:.\-–—]+\s*", "", cleaned)
+    raw_tokens = re.findall(r"[a-z]+", cleaned)
+    if not raw_tokens:
+        raw_tokens = re.findall(r"[a-z]+", norm)
+    meaningful = [tok for tok in raw_tokens if len(tok) >= 2 and tok not in _TR_HEADING_STOPWORDS]
+    if len(meaningful) >= 2:
+        return meaningful[:max_words]
+    fallback = [tok for tok in raw_tokens if len(tok) >= 2]
+    return fallback[:max_words]
+
+
+def _words_match_turkish(heading_tok: str, transcript_tok: str) -> bool:
+    """
+    Deterministic Turkish/English token matcher supporting exact matches and Turkish
+    agglutinative suffix variations (e.g. `tapinak` <-> `tapinaklarin`, `kesfi` <-> `kesif`).
+    """
+    if not heading_tok or not transcript_tok:
+        return False
+    if heading_tok == transcript_tok:
+        return True
+    short, long_w = (
+        (heading_tok, transcript_tok)
+        if len(heading_tok) <= len(transcript_tok)
+        else (transcript_tok, heading_tok)
+    )
+    if len(short) >= 4 and long_w.startswith(short):
+        return True
+    # Turkish vowel-drop / consonant softening stems (e.g. kesif/kesfi, kayip/kaybi, kitab/kitap)
+    if len(short) >= 4 and len(long_w) >= 4:
+        if short[:4] == long_w[:4] and abs(len(short) - len(long_w)) <= 3:
+            return True
+        if len(short) >= 5 and short[:3] == long_w[:3] and abs(len(short) - len(long_w)) <= 1:
+            # Allow 1-character substitution/transposition in stem (e.g. kesif vs kesfi)
+            diffs = sum(1 for a, b in zip(short, long_w) if a != b) + abs(len(short) - len(long_w))
+            if diffs <= 2:
+                return True
+    return False
+
+
+def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict]:
+    """
+    Normalizes word-level `words[]`, segment-level `segments[]`, or a transcript dict
+    (`{"words": [...], "segments": [...]}`) into a chronologically ordered list of
+    `{"word": str, "start": float, "end": float}`.
+    """
+    if transcript_words_or_segments is None:
+        return []
+
+    raw_words: list = []
+    raw_segments: list = []
+
+    if isinstance(transcript_words_or_segments, dict):
+        if isinstance(transcript_words_or_segments.get("words"), list):
+            raw_words = transcript_words_or_segments["words"]
+        if isinstance(transcript_words_or_segments.get("segments"), list):
+            raw_segments = transcript_words_or_segments["segments"]
+    elif isinstance(transcript_words_or_segments, list):
+        # Auto-detect whether elements are word objects or segment objects
+        for item in transcript_words_or_segments:
+            if not isinstance(item, dict):
+                continue
+            if "word" in item or "token" in item:
+                raw_words.append(item)
+            elif "words" in item and isinstance(item["words"], list) and item["words"]:
+                raw_words.extend(item["words"])
+            elif "text" in item:
+                raw_segments.append(item)
+
+    out: list[dict] = []
+
+    if raw_words:
+        for w_item in raw_words:
+            if not isinstance(w_item, dict):
+                continue
+            raw_txt = str(w_item.get("word") or w_item.get("text") or w_item.get("token") or "")
+            try:
+                w_start = float(w_item.get("start", w_item.get("startSec", w_item.get("t", -1.0))))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(w_start) or w_start < 0.0:
+                continue
+            try:
+                w_end = float(w_item.get("end", w_item.get("endSec", w_start + 0.15)))
+            except (TypeError, ValueError):
+                w_end = w_start + 0.15
+            if not math.isfinite(w_end) or w_end < w_start:
+                w_end = w_start + 0.15
+            norm = atmosphere_fx.normalize_tr_ascii(raw_txt)
+            toks = re.findall(r"[a-z]+", norm)
+            if not toks:
+                continue
+            if len(toks) == 1:
+                out.append({"word": toks[0], "start": w_start, "end": w_end})
+            else:
+                step = max(0.02, (w_end - w_start) / float(len(toks)))
+                for idx_t, tok in enumerate(toks):
+                    out.append({
+                        "word": tok,
+                        "start": w_start + idx_t * step,
+                        "end": w_start + (idx_t + 1) * step,
+                    })
+
+    if not out and raw_segments:
+        for seg in raw_segments:
+            if not isinstance(seg, dict):
+                continue
+            nested_words = seg.get("words")
+            if isinstance(nested_words, list) and nested_words:
+                out.extend(_flatten_transcript_words(nested_words))
+                continue
+            raw_txt = str(seg.get("text") or "")
+            try:
+                s_start = float(seg.get("start", seg.get("startSec", -1.0)))
+                s_end = float(seg.get("end", seg.get("endSec", s_start + 0.5)))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(s_start) and math.isfinite(s_end)) or s_start < 0.0:
+                continue
+            s_end = max(s_start + 0.1, s_end)
+            norm = atmosphere_fx.normalize_tr_ascii(raw_txt)
+            matches = list(re.finditer(r"[a-z]+", norm))
+            if not matches:
+                continue
+            total_chars = max(1, len(norm))
+            span = s_end - s_start
+            for m_tok in matches:
+                tok_s = s_start + span * (m_tok.start() / float(total_chars))
+                tok_e = s_start + span * (m_tok.end() / float(total_chars))
+                out.append({"word": m_tok.group(0), "start": tok_s, "end": max(tok_s + 0.02, tok_e)})
+
+    out.sort(key=lambda item: item["start"])
+    return out
+
+
+def _parse_srt_to_segments(srt_path: Path) -> list[dict]:
+    """Lightweight SRT parser producing segment dicts (`start`, `end`, `text`) for heading alignment fallback."""
+    if not srt_path or not srt_path.is_file():
+        return []
+    try:
+        content = srt_path.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    except OSError:
+        return []
+    ts_re = re.compile(
+        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+    )
+    segs: list[dict] = []
+    for block in re.split(r"\n\s*\n", content.strip()):
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        ts_idx = -1
+        m_ts = None
+        for idx_l, ln in enumerate(lines[:3]):
+            m = ts_re.search(ln)
+            if m:
+                ts_idx = idx_l
+                m_ts = m
+                break
+        if m_ts is None:
+            continue
+        s_sec = int(m_ts.group(1)) * 3600.0 + int(m_ts.group(2)) * 60.0 + int(m_ts.group(3)) + int(m_ts.group(4)) / 1000.0
+        e_sec = int(m_ts.group(5)) * 3600.0 + int(m_ts.group(6)) * 60.0 + int(m_ts.group(7)) + int(m_ts.group(8)) / 1000.0
+        txt = " ".join(re.sub(r"<[^>]+>", "", ln) for ln in lines[ts_idx + 1 :]).strip()
+        if txt:
+            segs.append({"start": s_sec, "end": max(s_sec + 0.1, e_sec), "text": txt})
+    return segs
+
+
+def _load_project_transcript_for_alignment(
+    data: dict,
+    base_dir: Path,
+    subtitle_path: Path | None = None,
+) -> object | None:
+    """
+    Loads word-level or segment-level transcript data for spoken chapter-heading alignment
+    (checks inline `timeline.json` fields -> `transcript.json` on disk -> `.srt` fallback).
+    """
+    if isinstance(data, dict):
+        for key in ("transcript", "transcriptData"):
+            val = data.get(key)
+            if isinstance(val, (dict, list)) and val:
+                return val
+        if isinstance(data.get("words"), list) and data["words"]:
+            return {"words": data["words"]}
+        if isinstance(data.get("transcriptWords"), list) and data["transcriptWords"]:
+            return {"words": data["transcriptWords"]}
+        if isinstance(data.get("segments"), list) and data["segments"]:
+            return {"segments": data["segments"]}
+        if isinstance(data.get("transcriptSegments"), list) and data["transcriptSegments"]:
+            return {"segments": data["transcriptSegments"]}
+
+        raw_tr_file = str(data.get("transcriptFile") or "").strip()
+        cand_files: list[Path] = []
+        if raw_tr_file:
+            cand_files.append(resolve_asset_path(raw_tr_file, base_dir))
+        cand_files.append(base_dir / "transcript.json")
+        for cf in cand_files:
+            if cf.is_file() and cf.stat().st_size > 2:
+                try:
+                    loaded = json.loads(cf.read_text(encoding="utf-8-sig", errors="replace"))
+                    if isinstance(loaded, (dict, list)) and loaded:
+                        return loaded
+                except Exception:
+                    pass
+
+    if subtitle_path is not None and subtitle_path.is_file():
+        srt_segs = _parse_srt_to_segments(subtitle_path)
+        if srt_segs:
+            return {"segments": srt_segs}
+    return None
+
+
+def align_chapter_split_to_spoken_heading(
+    chapter: dict,
+    transcript_words_or_segments: object,
+    audio_path: Path | str | None,
+    ffmpeg_bin: str | None = None,
+    min_t: float = 1.05,
+    max_t: float | None = None,
+    chapter_num: int | None = None,
+) -> dict:
+    """
+    v4.4-A Root Fix for Early Chapter Pause Triggering:
+      1. Extracts the first 2-3 meaningful Turkish/English words from `chapter['title']`.
+      2. Searches `[chapter.start - 3.0s, chapter.start + 22.0s]` in word-level `words[]`
+         or `segments[]` to find the EXACT timestamp (`spoken_start`) when the narrator
+         actually begins speaking the chapter heading.
+      3. Runs `snap_split_to_silence_valley` in the narrow pre-heading window
+         `[spoken_start - 1.60s, spoken_start + 0.10s]` with `center_in_valley=True` and
+         `prefer_before_target=True`, selecting the midpoint of the silence valley immediately
+         preceding the spoken heading (never firing a sentence early!).
+      4. Emits structured alignment telemetry ready for:
+         `[CHAPTER_ALIGN] ch#N raw=..s -> spoken=..s -> valley=..s`
+    """
+    try:
+        raw_start = max(0.0, float(chapter.get("start", chapter.get("startSec", chapter.get("timeSec", 0.0)))))
+    except (TypeError, ValueError):
+        raw_start = 0.0
+    raw_title = str(chapter.get("title") or chapter.get("label") or "").strip()
+    ch_num = int(chapter_num if chapter_num is not None else chapter.get("chapterNum", chapter.get("index", 0)))
+
+    heading_words = _extract_heading_keywords(raw_title, max_words=3)
+    flat_words = _flatten_transcript_words(transcript_words_or_segments)
+
+    spoken_start: float | None = None
+    matched_words: list[str] = []
+
+    if heading_words and flat_words:
+        win_lo = max(0.0, raw_start - CHAPTER_HEADING_SEARCH_BACK_SEC)
+        win_hi = raw_start + CHAPTER_HEADING_SEARCH_AHEAD_SEC
+        win_words = [w for w in flat_words if win_lo <= w["start"] <= win_hi]
+
+        n_h = len(heading_words)
+        required_matches = min(2, n_h)
+        best_score: tuple[int, int, float] | None = None
+        best_start: float | None = None
+        best_matched: list[str] = []
+
+        for i_w, w0 in enumerate(win_words):
+            if not _words_match_turkish(heading_words[0], w0["word"]):
+                continue
+            matched = [w0["word"]]
+            last_idx = i_w
+            last_t = w0["start"]
+            exact_first = 1 if heading_words[0] == w0["word"] else 0
+
+            for h_idx in range(1, n_h):
+                found_next = False
+                # Allow up to 2 intermediate filler/chapter words within 2.8s
+                for look in range(last_idx + 1, min(len(win_words), last_idx + 4)):
+                    cand = win_words[look]
+                    if (cand["start"] - last_t) > 2.8:
+                        break
+                    if _words_match_turkish(heading_words[h_idx], cand["word"]):
+                        matched.append(cand["word"])
+                        last_idx = look
+                        last_t = cand["start"]
+                        found_next = True
+                        break
+                if not found_next:
+                    break
+
+            if len(matched) >= required_matches:
+                # Prefer more matched heading words, exact first word, then closest to raw_start
+                cand_rank = (len(matched), exact_first, -abs(w0["start"] - raw_start))
+                if best_score is None or cand_rank > best_score:
+                    best_score = cand_rank
+                    best_start = float(w0["start"])
+                    best_matched = matched
+
+        if best_start is not None:
+            spoken_start = best_start
+            matched_words = best_matched
+
+    if spoken_start is not None:
+        valley_lo = max(float(min_t), spoken_start - CHAPTER_VALLEY_PRE_WINDOW_SEC)
+        valley_hi = spoken_start + CHAPTER_VALLEY_POST_WINDOW_SEC
+        if max_t is not None and math.isfinite(float(max_t)):
+            valley_hi = min(valley_hi, float(max_t))
+        if valley_hi <= valley_lo + 0.04:
+            valley_lo = max(0.0, valley_hi - 0.5)
+
+        snap_res = snap_split_to_silence_valley(
+            audio_path=audio_path,
+            target_t=spoken_start,
+            window_sec=CHAPTER_VALLEY_PRE_WINDOW_SEC + 0.05,
+            min_t=valley_lo,
+            max_t=valley_hi,
+            ffmpeg_bin=ffmpeg_bin,
+            center_in_valley=True,
+            prefer_before_target=True,
+        )
+        valley_t = float(snap_res["snapped_t"])
+        if audio_path is None:
+            valley_t = max(float(min_t), spoken_start - 0.15)
+    else:
+        snap_res = snap_split_to_silence_valley(
+            audio_path=audio_path,
+            target_t=raw_start,
+            window_sec=SILENCE_SNAP_WINDOW_SEC,
+            min_t=float(min_t),
+            max_t=max_t,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        valley_t = float(snap_res["snapped_t"])
+
+    return {
+        "chapter_num": ch_num,
+        "title": raw_title,
+        "raw_start": raw_start,
+        "spoken_start": spoken_start,
+        "valley_t": valley_t,
+        "found_spoken": spoken_start is not None,
+        "snapped": bool(snap_res.get("snapped", False)),
+        "rms_before_db": float(snap_res.get("rms_before_db", -120.0)),
+        "rms_after_db": float(snap_res.get("rms_after_db", -120.0)),
+        "matched_words": matched_words,
     }
 
 
@@ -779,10 +1180,27 @@ class TimelineOffsetMapper:
                     raw_orig_t = ev_t
             except (TypeError, ValueError):
                 raw_orig_t = ev_t
+            raw_ch_start_val = ev.get("raw_chapter_start_sec", ev.get("raw_chapter_start"))
+            try:
+                raw_ch_start = float(raw_ch_start_val) if raw_ch_start_val is not None else None
+                if raw_ch_start is not None and not math.isfinite(raw_ch_start):
+                    raw_ch_start = None
+            except (TypeError, ValueError):
+                raw_ch_start = None
+            spoken_val = ev.get("spoken_orig_t", ev.get("spoken_start"))
+            try:
+                spoken_orig_t = float(spoken_val) if spoken_val is not None else None
+                if spoken_orig_t is not None and not math.isfinite(spoken_orig_t):
+                    spoken_orig_t = None
+            except (TypeError, ValueError):
+                spoken_orig_t = None
             raw_events.append({
                 "kind": "chapter_pause",
                 "orig_t": ev_t,
                 "raw_orig_t": raw_orig_t,
+                "raw_chapter_start": raw_ch_start,
+                "spoken_orig_t": spoken_orig_t,
+                "spoken_aligned": bool(ev.get("spoken_aligned", False)),
                 "dur": ev_d,
                 "scene_index": int(ev.get("scene_index", -1)),
                 "chapter_title": str(ev.get("chapter_title") or ""),
@@ -839,29 +1257,41 @@ class TimelineOffsetMapper:
         g_e = g_s + max(0.0, clamped_e - s)
         return (g_s, g_e)
 
+    def _find_matching_chapter_event(self, t_orig: float, match_tol_sec: float = 0.55) -> dict | None:
+        t = max(0.0, float(t_orig))
+        if t <= 0.8 or not self.chapter_events:
+            return None
+        best_ev: dict | None = None
+        best_dist = float("inf")
+        for ev in self.chapter_events:
+            anchors = [ev["orig_t"], float(ev.get("raw_orig_t", ev["orig_t"]))]
+            if ev.get("raw_chapter_start") is not None:
+                anchors.append(float(ev["raw_chapter_start"]))
+            if ev.get("spoken_orig_t") is not None:
+                anchors.append(float(ev["spoken_orig_t"]))
+            dist = min(abs(a - t) for a in anchors)
+            if dist <= match_tol_sec and dist < best_dist:
+                best_dist = dist
+                best_ev = ev
+        return best_ev
+
     def map_chapter_card(self, t_orig: float, match_tol_sec: float = 0.55) -> tuple[float, float]:
         """
         Maps a chapter title start timestamp to `(global_start_sec, own_pause_sec)`:
-          - If `t_orig` corresponds to a chapter pause event (`t_orig > 0.8s` within `±match_tol_sec`),
-            starts at the EXACT beginning of its breathing window (all prior additions included,
-            excluding its own `+P`), returning `own_pause_sec = P`.
+          - v4.4-A spoken-aligned chapter pause (`spoken_aligned=True`): opens the chapter title
+            card at the EXACT end of the breathing pause (`global_end_sec`, right as the narrator
+            reads the chapter heading!), returning `(global_end_sec, own_pause_sec)`.
+          - Legacy unaligned chapter pause (`spoken_aligned=False`): starts at the beginning of its
+            breathing window (`global_start_sec`), returning `(global_start_sec, own_pause_sec)`.
           - Otherwise (e.g. Chapter 1 at `00:00` or when `chapter_pause_sec == 0`), maps identically
             to `map_narration(t_orig)` with `own_pause_sec = 0.0`.
         """
         t = max(0.0, float(t_orig))
-        if t > 0.8 and self.chapter_events:
-            best_ev: dict | None = None
-            best_dist = float("inf")
-            for ev in self.chapter_events:
-                dist = min(
-                    abs(ev["orig_t"] - t),
-                    abs(float(ev.get("raw_orig_t", ev["orig_t"])) - t),
-                )
-                if dist <= match_tol_sec and dist < best_dist:
-                    best_dist = dist
-                    best_ev = ev
-            if best_ev is not None:
-                return (float(best_ev["global_start_sec"]), float(best_ev["dur"]))
+        best_ev = self._find_matching_chapter_event(t, match_tol_sec=match_tol_sec)
+        if best_ev is not None:
+            if best_ev.get("spoken_aligned"):
+                return (float(best_ev["global_end_sec"]), float(best_ev["dur"]))
+            return (float(best_ev["global_start_sec"]), float(best_ev["dur"]))
         return (self.map_narration(t), 0.0)
 
     def next_chapter_global_start(self, after_global_sec: float) -> float | None:
@@ -951,11 +1381,13 @@ def compute_zero_drift_transition_plan(
     audio_path: Path | str | None = None,
     ffmpeg_bin: str | None = None,
     silence_snap_window_sec: float = SILENCE_SNAP_WINDOW_SEC,
+    transcript_words_or_segments: object | None = None,
 ) -> dict:
     """
     Computes a frame-accurate, zero-drift timeline and transition plan across N scenes
     (including optional brand intro/outro smooth 0.45s fades in either `start` or
-    YouTube-friendly `after_hook` placement, plus optional v4.2-C chapter breathing pauses).
+    YouTube-friendly `after_hook` placement, plus optional v4.2-C chapter breathing pauses
+    and v4.4-A spoken-heading chapter pause alignment).
 
     Zero-Drift Guarantee:
       For every scene i -> i+1 transition of `tf` frames, scene i is extended by `tail_f = tf`
@@ -991,12 +1423,20 @@ def compute_zero_drift_transition_plan(
         orig_boundary_frames.append(b)
 
     orig_timeline_frames = [orig_boundary_frames[i + 1] - orig_boundary_frames[i] for i in range(n)]
+    raw_orig_t_by_boundary: dict[int, float] = {
+        k: orig_boundary_frames[k] / float(safe_fps) for k in range(len(orig_boundary_frames))
+    }
 
-    # v4.2-C: Identify eligible chapter pause scene indices (NEVER Chapter 1 / index 0 / t <= 1.0s).
+    # v4.2-C + v4.4-A: Identify eligible chapter pause scene indices (NEVER Chapter 1 / index 0 / t <= 1.0s)
+    # and align each BÖLÜM 2+ split to the actual spoken chapter heading + pre-heading silence valley.
     chapter_pause_scene_indices: set[int] = set()
+    chapter_align_events: list[dict] = []
+    aligned_chapter_meta_by_boundary: dict[int, dict] = {}
+    aligned_chapter_boundaries: set[int] = set()
+
     if pause_frames > 0 and n > 1:
         if isinstance(chapter_titles, list) and chapter_titles:
-            valid_ch: list[tuple[float, str]] = []
+            valid_ch: list[tuple[float, str, dict]] = []
             for ch in chapter_titles:
                 if not isinstance(ch, dict):
                     continue
@@ -1004,33 +1444,117 @@ def compute_zero_drift_transition_plan(
                 if not title:
                     continue
                 try:
-                    ch_start = max(0.0, float(ch.get("startSec", 0.0)))
+                    ch_start = max(0.0, float(ch.get("startSec", ch.get("start", 0.0))))
                 except (TypeError, ValueError):
                     ch_start = 0.0
-                valid_ch.append((ch_start, title))
+                valid_ch.append((ch_start, title, ch))
             valid_ch.sort(key=lambda item: item[0])
 
-            scene_bounds = [
-                (orig_boundary_frames[k] / float(safe_fps), orig_boundary_frames[k + 1] / float(safe_fps))
-                for k in range(n)
-            ]
-            for c_idx, (ch_start, _title) in enumerate(valid_ch):
+            total_orig_sec = orig_boundary_frames[-1] / float(safe_fps)
+            for c_idx, (ch_start, ch_title, ch_dict) in enumerate(valid_ch):
                 # BÖLÜM 1 (chapter_index == 0) is strictly excluded
                 if c_idx == 0:
                     continue
+
+                align_info: dict | None = None
+                effective_ch_t = ch_start
+                if transcript_words_or_segments is not None:
+                    align_info = align_chapter_split_to_spoken_heading(
+                        chapter={"start": ch_start, "title": ch_title, **ch_dict},
+                        transcript_words_or_segments=transcript_words_or_segments,
+                        audio_path=audio_path,
+                        ffmpeg_bin=ffmpeg_bin,
+                        min_t=1.05,
+                        max_t=max(1.1, total_orig_sec - 0.5),
+                        chapter_num=c_idx + 1,
+                    )
+                    if align_info.get("found_spoken"):
+                        effective_ch_t = float(align_info["valley_t"])
+
+                scene_bounds = [
+                    (orig_boundary_frames[k] / float(safe_fps), orig_boundary_frames[k + 1] / float(safe_fps))
+                    for k in range(n)
+                ]
                 target_idx = -1
-                for k, (s_start, s_end) in enumerate(scene_bounds):
-                    if (s_start - 0.05) <= ch_start < s_end:
-                        if k + 1 < n and (s_end - ch_start) <= 1.0 and (ch_start - s_start) > 2.0:
-                            target_idx = k + 1
-                        else:
-                            target_idx = k
-                        break
-                if target_idx < 0:
-                    target_idx = min(range(n), key=lambda k: abs(scene_bounds[k][0] - ch_start))
+                if align_info is not None and align_info.get("found_spoken"):
+                    # Pick the interior scene boundary whose enclosing neighbors cleanly span valley_t
+                    valley_f = int(round(effective_ch_t * safe_fps))
+                    best_cand = -1
+                    best_dist_f = float("inf")
+                    for b_cand in range(1, n):
+                        if b_cand in chapter_pause_scene_indices:
+                            continue
+                        prev_b = orig_boundary_frames[b_cand - 1]
+                        next_b = orig_boundary_frames[b_cand + 1]
+                        min_sc_f = max(2, min(int(round(0.5 * safe_fps)), (next_b - prev_b) // 4))
+                        lo_f = max(prev_b + min_sc_f, int(math.ceil(1.05 * safe_fps)))
+                        hi_f = next_b - min_sc_f
+                        if lo_f <= valley_f <= hi_f:
+                            d_f = abs(orig_boundary_frames[b_cand] - valley_f)
+                            if d_f < best_dist_f:
+                                best_dist_f = d_f
+                                best_cand = b_cand
+                    if best_cand > 0:
+                        target_idx = best_cand
+                    else:
+                        target_idx = min(
+                            (k for k in range(1, n) if k not in chapter_pause_scene_indices),
+                            key=lambda k: abs(scene_bounds[k][0] - effective_ch_t),
+                            default=-1,
+                        )
+
+                    if target_idx > 0:
+                        prev_b = orig_boundary_frames[target_idx - 1]
+                        next_b = orig_boundary_frames[target_idx + 1]
+                        min_sc_f = max(2, min(int(round(0.5 * safe_fps)), (next_b - prev_b) // 4))
+                        lo_f = max(prev_b + min_sc_f, int(math.ceil(1.05 * safe_fps)))
+                        hi_f = next_b - min_sc_f
+                        if hi_f >= lo_f:
+                            clamped_f = max(lo_f, min(hi_f, valley_f))
+                            orig_boundary_frames[target_idx] = clamped_f
+                            orig_timeline_frames[target_idx - 1] = (
+                                orig_boundary_frames[target_idx] - orig_boundary_frames[target_idx - 1]
+                            )
+                            orig_timeline_frames[target_idx] = (
+                                orig_boundary_frames[target_idx + 1] - orig_boundary_frames[target_idx]
+                            )
+                            actual_valley_t = clamped_f / float(safe_fps)
+                            aligned_chapter_boundaries.add(target_idx)
+                            aligned_chapter_meta_by_boundary[target_idx] = {
+                                "chapter_num": c_idx + 1,
+                                "title": ch_title,
+                                "raw_chapter_start": ch_start,
+                                "spoken_start": align_info["spoken_start"],
+                                "valley_t": actual_valley_t,
+                                "spoken_aligned": True,
+                            }
+                            chapter_align_events.append({
+                                **align_info,
+                                "valley_t": actual_valley_t,
+                                "boundary_index": target_idx,
+                                "scene_num": target_idx + 1,
+                            })
+                else:
+                    for k, (s_start, s_end) in enumerate(scene_bounds):
+                        if (s_start - 0.05) <= ch_start < s_end:
+                            if k + 1 < n and (s_end - ch_start) <= 1.0 and (ch_start - s_start) > 2.0:
+                                target_idx = k + 1
+                            else:
+                                target_idx = k
+                            break
+                    if target_idx < 0:
+                        target_idx = min(range(n), key=lambda k: abs(scene_bounds[k][0] - ch_start))
+                    if align_info is not None:
+                        chapter_align_events.append({
+                            **align_info,
+                            "boundary_index": target_idx,
+                            "scene_num": target_idx + 1,
+                        })
+
                 if target_idx > 0 and (orig_boundary_frames[target_idx] / float(safe_fps)) > 1.0:
                     chapter_pause_scene_indices.add(target_idx)
                     enriched_scenes[target_idx]["is_chapter_start"] = True
+                    enriched_scenes[target_idx]["_resolved_chapter_title"] = ch_title
         else:
             for i in range(1, n):
                 if bool(enriched_scenes[i].get("is_chapter_start", False)):
@@ -1059,9 +1583,6 @@ def compute_zero_drift_transition_plan(
     # v4.2-G: Zero-Syllable-Cut Silence Valley Snapping for both after_hook & chapter_pause splits.
     # Gently adjusts the shared boundary frame between scene (b_idx - 1) and scene b_idx so video cuts,
     # TimelineOffsetMapper thresholds, and 48kHz narrator audio splits stay locked with 0.0000s Zero-Drift!
-    raw_orig_t_by_boundary: dict[int, float] = {
-        k: orig_boundary_frames[k] / float(safe_fps) for k in range(len(orig_boundary_frames))
-    }
     silence_snap_events: list[dict] = []
     if audio_path is not None and n >= 2:
         split_roles: dict[int, list[str]] = {}
@@ -1072,6 +1593,8 @@ def compute_zero_drift_transition_plan(
                 split_roles.setdefault(ch_idx, []).append("chapter_pause")
 
         for b_idx in sorted(split_roles.keys()):
+            if b_idx in aligned_chapter_boundaries:
+                continue
             roles = split_roles[b_idx]
             old_f = orig_boundary_frames[b_idx]
             target_t = old_f / float(safe_fps)
@@ -1279,15 +1802,19 @@ def compute_zero_drift_transition_plan(
 
     raw_pause_events: list[dict] = []
     for i in sorted(chapter_pause_scene_indices):
+        al_meta = aligned_chapter_meta_by_boundary.get(i) or {}
         raw_pause_events.append({
             "scene_index": i,
             "scene_num": i + 1,
             "orig_start_frame": orig_boundary_frames[i],
             "orig_start_sec": orig_boundary_frames[i] / float(safe_fps),
             "raw_orig_start_sec": raw_orig_t_by_boundary.get(i, orig_boundary_frames[i] / float(safe_fps)),
+            "raw_chapter_start_sec": al_meta.get("raw_chapter_start"),
+            "spoken_orig_t": al_meta.get("spoken_start"),
+            "spoken_aligned": bool(al_meta.get("spoken_aligned", False)),
             "pause_frames": scene_pause_frames[i],
             "pause_sec": scene_pause_frames[i] / float(safe_fps),
-            "chapter_title": str(enriched_scenes[i].get("_resolved_chapter_title") or ""),
+            "chapter_title": str(al_meta.get("title") or enriched_scenes[i].get("_resolved_chapter_title") or ""),
         })
 
     timeline_mapper = TimelineOffsetMapper(
@@ -1328,6 +1855,7 @@ def compute_zero_drift_transition_plan(
         "chapter_pause_total_frames": total_pause_frames,
         "chapter_pause_total_sec": total_pause_frames / float(safe_fps),
         "chapter_pause_events": chapter_pause_events,
+        "chapter_align_events": chapter_align_events,
         "silence_snap_events": silence_snap_events,
         "timeline_mapper": timeline_mapper,
         "expected_doc_frames": expected_doc_frames,
@@ -1993,8 +2521,29 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
             ["-c:v", "h264_videotoolbox", "-q:v", "65", "-profile:v", "high", "-pix_fmt", "yuv420p"],
         ),
         (
-            "Intel GPU (h264_qsv Q20)",
-            ["-c:v", "h264_qsv", "-global_quality", "20", "-preset", "faster", "-profile:v", "high", "-pix_fmt", "yuv420p"],
+            "Intel GPU (h264_qsv Q19 LA 14M)",
+            [
+                "-c:v", "h264_qsv",
+                "-global_quality", "19",
+                "-look_ahead", "1",
+                "-maxrate", "14M",
+                "-bufsize", "28M",
+                "-preset", "medium",
+                "-profile:v", "high",
+                "-pix_fmt", "yuv420p",
+            ],
+        ),
+        (
+            "Intel GPU (h264_qsv Q19 14M)",
+            [
+                "-c:v", "h264_qsv",
+                "-global_quality", "19",
+                "-maxrate", "14M",
+                "-bufsize", "28M",
+                "-preset", "faster",
+                "-profile:v", "high",
+                "-pix_fmt", "yuv420p",
+            ],
         ),
         (
             "AMD GPU (h264_amf CQP 19)",
@@ -2125,9 +2674,16 @@ def shift_ass_timestamps(
             raw_s_sec = raw_s_cs / 100.0
             raw_e_sec = raw_e_cs / 100.0
             if mode == "chapter_card":
+                matched_ch_ev = timeline_mapper._find_matching_chapter_event(raw_s_sec)
                 g_s, own_pause = timeline_mapper.map_chapter_card(raw_s_sec)
                 orig_dur = max(0.1, raw_e_sec - raw_s_sec)
-                if own_pause > 0.0:
+                if matched_ch_ev is not None and matched_ch_ev.get("spoken_aligned"):
+                    # v4.4-A: Spoken-aligned chapter title card opens right as pause finishes (heading read)
+                    g_e = g_s + orig_dur
+                    next_ch = timeline_mapper.next_chapter_global_start(g_s)
+                    if next_ch is not None and g_e > next_ch - 0.1:
+                        g_e = max(g_s + 0.5, next_ch - 0.1)
+                elif own_pause > 0.0:
                     target_dur = max(orig_dur, own_pause + min(orig_dur, 2.0))
                     g_e = g_s + target_dur
                     next_ch = timeline_mapper.next_chapter_global_start(g_s)
@@ -2672,10 +3228,14 @@ def build_photo_camera_chain(
     fps: int,
     start_frame: int = 0,
     total_frames: int | None = None,
+    supersample_w: int = COMPOUND_ZOOMPAN_SUPERSAMPLE_W,
+    supersample_h: int = COMPOUND_ZOOMPAN_SUPERSAMPLE_H,
 ) -> str:
     """
     Dispatches both 2-phase compound motions and all 7 single-axis moves through the unified
-    2560x1440 Lanczos supersampled `zoompan` -> 1920x1080 Lanczos zero-micro-jitter pipeline.
+    Lanczos supersampled `zoompan` -> 1920x1080 Lanczos zero-micro-jitter pipeline.
+    Default supersample canvas is 2560x1440 (preserving v4.2-G contract); callers such as the
+    v4.4-A `ffmpeg_supersample` fallback can elevate to 3840x2160 (4K).
     """
     if motion in COMPOUND_CAMERA_MOTIONS:
         return build_compound_zoompan_chain(
@@ -2684,13 +3244,471 @@ def build_photo_camera_chain(
             seg_frames=seg_frames,
             total_frames=total_frames if (total_frames and total_frames > 1) else max(2, start_frame + seg_frames),
             fps=fps,
+            supersample_w=supersample_w,
+            supersample_h=supersample_h,
         )
     return build_single_axis_zoompan_chain(
         seg_frames=seg_frames,
         pose0=pose0,
         pose1=pose1,
         fps=fps,
+        supersample_w=supersample_w,
+        supersample_h=supersample_h,
     )
+
+
+# ---------------------------------------------------------------------------
+# v4.4-A: True Floating-Point Sub-Pixel Camera Engine (cv2 -> PIL -> 4K FFmpeg)
+# ---------------------------------------------------------------------------
+
+_CACHED_SUBPIXEL_BACKEND: str | None = None
+
+
+def detect_subpixel_camera_backend(force_refresh: bool = False) -> str:
+    """
+    Auto-selects the highest-precision floating-point sub-pixel camera backend available:
+      1. `'cv2'` (OpenCV `cv2.warpAffine(..., INTER_CUBIC | WARP_INVERSE_MAP, BORDER_REPLICATE)`)
+      2. `'pil'` (Pillow `Image.transform(..., Image.AFFINE, ..., resample=Image.BICUBIC)`)
+      3. `'ffmpeg_supersample'` (Safe 3840x2160 4K Lanczos -> 1920x1080 Lanczos FFmpeg fallback)
+    """
+    global _CACHED_SUBPIXEL_BACKEND
+    if not force_refresh and _CACHED_SUBPIXEL_BACKEND is not None:
+        return _CACHED_SUBPIXEL_BACKEND
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+        _ = (cv2.INTER_CUBIC, np.float32)
+        _CACHED_SUBPIXEL_BACKEND = "cv2"
+        return _CACHED_SUBPIXEL_BACKEND
+    except Exception:
+        pass
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+        _ = Image.BICUBIC
+        _CACHED_SUBPIXEL_BACKEND = "pil"
+        return _CACHED_SUBPIXEL_BACKEND
+    except Exception:
+        pass
+    _CACHED_SUBPIXEL_BACKEND = "ffmpeg_supersample"
+    return _CACHED_SUBPIXEL_BACKEND
+
+
+def evaluate_camera_pose_at_frame(
+    motion: str,
+    frame_idx: int,
+    seg_frames: int,
+    pose0: tuple[float, float, float],
+    pose1: tuple[float, float, float],
+    start_frame: int = 0,
+    total_frames: int | None = None,
+    pose_fn=None,
+) -> tuple[float, float, float]:
+    """
+    Evaluates exact 64-bit floating-point `(zoom, cx, cy)` for frame `frame_idx` across all
+    7 single-axis motions, all 4 compound 2-phase C1 cosine motions, or custom `pose_fn`.
+    """
+    if pose_fn is not None:
+        z_v, cx_v, cy_v = pose_fn(frame_idx)
+        return (max(1.0, float(z_v)), float(cx_v), float(cy_v))
+
+    if motion in COMPOUND_CAMERA_MOTIONS:
+        safe_total = max(
+            2,
+            int(total_frames) if (total_frames and int(total_frames) > 1) else max(2, int(start_frame) + max(1, int(seg_frames))),
+        )
+        u = max(0.0, min(1.0, (int(frame_idx) + max(0, int(start_frame))) / float(safe_total - 1)))
+
+        def _cos_p(s_u: float, span_u: float) -> float:
+            prog = max(0.0, min(1.0, (u - s_u) / span_u))
+            return 0.5 - 0.5 * math.cos(math.pi * prog)
+
+        if motion == "zoom_then_pan_right":
+            p1 = _cos_p(0.0, 0.50)
+            p2 = _cos_p(0.50, 0.50)
+            z = 1.0005 + 0.1495 * p1 + 0.0200 * p2
+            fx = 0.5000 + 0.4400 * p2
+            fy = 0.5000
+        elif motion == "pan_left_then_zoom_in":
+            p1 = _cos_p(0.0, 0.50)
+            p2 = _cos_p(0.50, 0.50)
+            z = 1.1200 + 0.0900 * p2
+            fx = 0.9400 - 0.4400 * p1
+            fy = 0.5000
+        elif motion == "zoom_out_then_pan_left":
+            p1 = _cos_p(0.0, 0.52)
+            p2 = _cos_p(0.52, 0.48)
+            z = 1.2000 - 0.1100 * p1
+            fx = 0.5000 - 0.4400 * p2
+            fy = 0.5000
+        elif motion == "tilt_up_then_zoom":
+            p1 = _cos_p(0.0, 0.55)
+            p2 = _cos_p(0.55, 0.45)
+            z = 1.1400 + 0.0600 * p2
+            fx = 0.5000
+            fy = 0.9400 - 0.8400 * p1
+        else:
+            p1 = _cos_p(0.0, 0.50)
+            p2 = _cos_p(0.50, 0.50)
+            z = 1.0005 + 0.1495 * p1 + 0.0200 * p2
+            fx = 0.5000 + 0.4400 * p2
+            fy = 0.5000
+
+        z = max(1.0005, z)
+        cx = (1.0 - 1.0 / z) * fx + 0.5 / z
+        cy = (1.0 - 1.0 / z) * fy + 0.5 / z
+        return (z, cx, cy)
+
+    safe_seg = max(1, int(seg_frames))
+    t = 0.0 if safe_seg <= 1 else max(0.0, min(1.0, int(frame_idx) / float(safe_seg - 1)))
+    z = max(1.0, float(pose0[0]) + (float(pose1[0]) - float(pose0[0])) * t)
+    cx = float(pose0[1]) + (float(pose1[1]) - float(pose0[1])) * t
+    cy = float(pose0[2]) + (float(pose1[2]) - float(pose0[2])) * t
+    return (z, cx, cy)
+
+
+def _compute_subpixel_crop_rect(
+    src_w: float,
+    src_h: float,
+    zoom: float,
+    cx: float,
+    cy: float,
+) -> tuple[float, float, float, float]:
+    """Returns exact 64-bit float `(x0, y0, crop_w, crop_h)` clamped strictly inside source bounds."""
+    safe_z = max(1.0, float(zoom))
+    crop_w = src_w / safe_z
+    crop_h = src_h / safe_z
+    x0 = max(0.0, min(src_w - crop_w, src_w * float(cx) - crop_w * 0.5))
+    y0 = max(0.0, min(src_h - crop_h, src_h * float(cy) - crop_h * 0.5))
+    return (x0, y0, crop_w, crop_h)
+
+
+def render_subpixel_camera_clip(
+    img_path: Path | str,
+    out_path: Path | str,
+    motion: str,
+    seg_frames: int,
+    pose0: tuple[float, float, float],
+    pose1: tuple[float, float, float],
+    fps: int = 30,
+    start_frame: int = 0,
+    total_frames: int | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+    enc_args: list[str] | None = None,
+    threads: int = 2,
+    out_w: int = 1920,
+    out_h: int = 1080,
+    overlay_suffix: str = "",
+    atmo_fx_path: Path | None = None,
+    atmo_fx_opacity: float = 0.0,
+    cwd: Path | None = None,
+    backend: str | None = None,
+    pose_fn=None,
+) -> dict:
+    """
+    v4.4-A Floating-Point Sub-Pixel Camera Renderer (Zero Integer-Step Micro-Jitter):
+      - Auto-selects `'cv2'` (`cv2.warpAffine(..., INTER_CUBIC, BORDER_REPLICATE)`)
+        -> `'pil'` (`PIL.Image.transform((1920, 1080), Image.AFFINE, ..., Image.BICUBIC)`)
+        -> `'ffmpeg_supersample'` (safe 3840x2160 4K Lanczos -> 1920x1080 Lanczos fallback).
+      - Streams exact 0.001px floating-point affine frames directly to FFmpeg `rawvideo` pipe
+        when `cv2` or `pil` is active, applying optional atmosphere FX and ASS overlays in a
+        single pass with zero cumulative drift.
+    """
+    src_p = Path(img_path)
+    out_p = Path(out_path)
+    safe_frames = max(1, int(seg_frames))
+    safe_fps = max(1, int(fps))
+    safe_w = max(64, int(out_w))
+    safe_h = max(64, int(out_h))
+    eff_enc = list(enc_args) if enc_args else [
+        "-c:v", "libx264",
+        "-crf", "18",
+        "-preset", "veryfast",
+        "-profile:v", "high",
+        "-level", "4.1",
+        "-pix_fmt", "yuv420p",
+    ]
+    chosen_backend = str(backend or detect_subpixel_camera_backend()).strip().lower()
+
+    def _build_rawpipe_ffmpeg_cmd(pix_fmt: str) -> list[str]:
+        if atmo_fx_path is not None and atmo_fx_opacity > 0.001:
+            phase_a = max(0, int(start_frame)) % atmosphere_fx.FX_TOTAL_FRAMES
+            fx_end_a = phase_a + safe_frames + 1
+            fc = (
+                f"[0:v]settb=1/30000,setpts=N/({safe_fps}*TB),format=yuv420p[va_yuv];"
+                f"[1:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
+                f"settb=1/30000,setpts=N/({safe_fps}*TB),scale={safe_w}:{safe_h}:flags=bilinear,format=yuv420p[fxa_yuv];"
+                f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_opacity:.3f}:"
+                f"c1_mode=grainmerge:c1_opacity={atmo_fx_opacity:.3f}:"
+                f"c2_mode=grainmerge:c2_opacity={atmo_fx_opacity:.3f}:shortest=1"
+                f"{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
+            )
+            return [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-threads", str(max(1, int(threads))),
+                "-f", "rawvideo",
+                "-pix_fmt", pix_fmt,
+                "-s", f"{safe_w}x{safe_h}",
+                "-r", str(safe_fps),
+                "-i", "pipe:0",
+                "-stream_loop", "-1",
+                "-i", str(atmo_fx_path),
+                "-filter_complex", fc,
+                "-map", "[vout]",
+                "-frames:v", str(safe_frames),
+                "-r", str(safe_fps),
+                "-vsync", "cfr",
+                *eff_enc,
+                "-video_track_timescale", "30000",
+                "-an",
+                str(out_p),
+            ]
+        vf = f"setpts=N/({safe_fps}*TB){overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
+        return [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(max(1, int(threads))),
+            "-f", "rawvideo",
+            "-pix_fmt", pix_fmt,
+            "-s", f"{safe_w}x{safe_h}",
+            "-r", str(safe_fps),
+            "-i", "pipe:0",
+            "-vf", vf,
+            "-frames:v", str(safe_frames),
+            "-r", str(safe_fps),
+            "-vsync", "cfr",
+            *eff_enc,
+            "-video_track_timescale", "30000",
+            "-an",
+            str(out_p),
+        ]
+
+    if chosen_backend == "cv2":
+        try:
+            import cv2  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
+
+            raw_bytes = np.fromfile(str(src_p), dtype=np.uint8)
+            img = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                raise RuntimeError(f"cv2.imdecode failed for {src_p}")
+
+            ih, iw = img.shape[:2]
+            target_ar = safe_w / float(safe_h)
+            src_ar = iw / float(max(1, ih))
+            if src_ar > target_ar + 1e-4:
+                new_w = max(1, int(round(ih * target_ar)))
+                off_x = max(0, (iw - new_w) // 2)
+                img = img[:, off_x : off_x + new_w]
+            elif src_ar < target_ar - 1e-4:
+                new_h = max(1, int(round(iw / target_ar)))
+                off_y = max(0, (ih - new_h) // 2)
+                img = img[off_y : off_y + new_h, :]
+
+            sh, sw = img.shape[:2]
+            if sw < safe_w or sh < safe_h:
+                img = cv2.resize(img, (safe_w, safe_h), interpolation=cv2.INTER_LANCZOS4)
+                sh, sw = img.shape[:2]
+
+            cmd = _build_rawpipe_ffmpeg_cmd("bgr24")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(cwd) if cwd else None,
+            )
+            stderr_b = b""
+            try:
+                assert proc.stdin is not None
+                for f_idx in range(safe_frames):
+                    z, cx, cy = evaluate_camera_pose_at_frame(
+                        motion=motion,
+                        frame_idx=f_idx,
+                        seg_frames=safe_frames,
+                        pose0=pose0,
+                        pose1=pose1,
+                        start_frame=start_frame,
+                        total_frames=total_frames,
+                        pose_fn=pose_fn,
+                    )
+                    x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
+                    mat = np.array(
+                        [
+                            [crop_w / float(safe_w), 0.0, x0],
+                            [0.0, crop_h / float(safe_h), y0],
+                        ],
+                        dtype=np.float32,
+                    )
+                    warped = cv2.warpAffine(
+                        img,
+                        mat,
+                        (safe_w, safe_h),
+                        flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                        borderMode=cv2.BORDER_REPLICATE,
+                    )
+                    proc.stdin.write(warped.tobytes())
+                proc.stdin.close()
+                proc.stdin = None
+                _, stderr_b = proc.communicate(timeout=600)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                raise
+            if proc.returncode != 0:
+                err_txt = stderr_b.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"cv2 rawvideo pipe encode failed: {err_txt}")
+            return {"backend": "cv2", "frames": safe_frames, "out_path": out_p}
+        except Exception:
+            chosen_backend = "pil"
+
+    if chosen_backend == "pil":
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+
+            affine_mode = Image.Transform.AFFINE if hasattr(Image, "Transform") else Image.AFFINE
+            bicubic_mode = Image.Resampling.BICUBIC if hasattr(Image, "Resampling") else Image.BICUBIC
+            lanczos_mode = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+
+            with Image.open(src_p) as raw_im:
+                im = raw_im.convert("RGB")
+            iw, ih = im.size
+            target_ar = safe_w / float(safe_h)
+            src_ar = iw / float(max(1, ih))
+            if src_ar > target_ar + 1e-4:
+                new_w = max(1, int(round(ih * target_ar)))
+                off_x = max(0, (iw - new_w) // 2)
+                im = im.crop((off_x, 0, off_x + new_w, ih))
+            elif src_ar < target_ar - 1e-4:
+                new_h = max(1, int(round(iw / target_ar)))
+                off_y = max(0, (ih - new_h) // 2)
+                im = im.crop((0, off_y, iw, off_y + new_h))
+
+            sw, sh = im.size
+            if sw < safe_w or sh < safe_h:
+                im = im.resize((safe_w, safe_h), resample=lanczos_mode)
+                sw, sh = im.size
+
+            cmd = _build_rawpipe_ffmpeg_cmd("rgb24")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(cwd) if cwd else None,
+            )
+            stderr_b = b""
+            try:
+                assert proc.stdin is not None
+                for f_idx in range(safe_frames):
+                    z, cx, cy = evaluate_camera_pose_at_frame(
+                        motion=motion,
+                        frame_idx=f_idx,
+                        seg_frames=safe_frames,
+                        pose0=pose0,
+                        pose1=pose1,
+                        start_frame=start_frame,
+                        total_frames=total_frames,
+                        pose_fn=pose_fn,
+                    )
+                    x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
+                    warped = im.transform(
+                        (safe_w, safe_h),
+                        affine_mode,
+                        (crop_w / float(safe_w), 0.0, x0, 0.0, crop_h / float(safe_h), y0),
+                        resample=bicubic_mode,
+                    )
+                    proc.stdin.write(warped.tobytes())
+                proc.stdin.close()
+                proc.stdin = None
+                _, stderr_b = proc.communicate(timeout=600)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                raise
+            if proc.returncode != 0:
+                err_txt = stderr_b.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"PIL rawvideo pipe encode failed: {err_txt}")
+            return {"backend": "pil", "frames": safe_frames, "out_path": out_p}
+        except Exception:
+            chosen_backend = "ffmpeg_supersample"
+
+    # Safe high-supersample FFmpeg fallback (3840x2160 4K Lanczos -> 1920x1080 Lanczos)
+    chain = build_photo_camera_chain(
+        motion=motion,
+        seg_frames=safe_frames,
+        pose0=pose0,
+        pose1=pose1,
+        fps=safe_fps,
+        start_frame=start_frame,
+        total_frames=total_frames,
+        supersample_w=SUBPIXEL_FFMPEG_FALLBACK_W,
+        supersample_h=SUBPIXEL_FFMPEG_FALLBACK_H,
+    )
+    if safe_w != 1920 or safe_h != 1080:
+        chain = chain.replace("scale=1920:1080:flags=lanczos", f"scale={safe_w}:{safe_h}:flags=lanczos")
+
+    if atmo_fx_path is not None and atmo_fx_opacity > 0.001:
+        phase_a = max(0, int(start_frame)) % atmosphere_fx.FX_TOTAL_FRAMES
+        fx_end_a = phase_a + safe_frames + 1
+        fc = (
+            f"[0:v]{chain},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({safe_fps}*TB),format=yuv420p[va_yuv];"
+            f"[1:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
+            f"settb=1/30000,setpts=N/({safe_fps}*TB),scale={safe_w}:{safe_h}:flags=bilinear,format=yuv420p[fxa_yuv];"
+            f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_opacity:.3f}:"
+            f"c1_mode=grainmerge:c1_opacity={atmo_fx_opacity:.3f}:"
+            f"c2_mode=grainmerge:c2_opacity={atmo_fx_opacity:.3f}:shortest=1"
+            f"{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
+        )
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(max(1, int(threads))),
+            "-i", str(src_p),
+            "-stream_loop", "-1",
+            "-i", str(atmo_fx_path),
+            "-filter_complex", fc,
+            "-map", "[vout]",
+            "-frames:v", str(safe_frames),
+            "-r", str(safe_fps),
+            "-vsync", "cfr",
+            *eff_enc,
+            "-video_track_timescale", "30000",
+            "-an",
+            str(out_p),
+        ]
+    else:
+        vf = f"{chain},tpad=stop_mode=clone:stop=1,setpts=N/({safe_fps}*TB){overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(max(1, int(threads))),
+            "-i", str(src_p),
+            "-vf", vf,
+            "-frames:v", str(safe_frames),
+            "-r", str(safe_fps),
+            "-vsync", "cfr",
+            *eff_enc,
+            "-video_track_timescale", "30000",
+            "-an",
+            str(out_p),
+        ]
+    run_cmd(cmd, f"Sub-pixel kamera fallback ({motion})", cwd=cwd)
+    return {"backend": "ffmpeg_supersample", "frames": safe_frames, "out_path": out_p}
 
 
 def build_mp4_lead_in_zoom_expr(
@@ -2847,145 +3865,268 @@ def prepare_video_scene(
     else:
         filter_parts.append(f"{''.join(stream_labels)}concat=n={len(stream_labels)}:v=1:a=0[vcat]")
 
-    # v4.2-G: If this MP4/motion clip opens a chapter with a breathing pause, split frame 0
-    # into a seamless 1.04 -> 1.00 ease-out Ken Burns lead-in (2560x1440 Lanczos supersampled)
-    # of exact `lead_in_frames`, landing at exact 1.000x at t = P so there is zero 1-frame jump!
-    content_in_lbl = "vcat"
-    content_out_lbl = "vfinal"
-    if lead_in_frames > 0:
-        content_in_lbl = "vcontent_in"
-        content_out_lbl = "vcontent_raw"
-        filter_parts.append("[vcat]split=2[vlead_src][vcontent_in]")
-        lead_z_expr = build_mp4_lead_in_zoom_expr(lead_in_frames, VIDEO_CHAPTER_LEAD_IN_ZOOM)
-        ss_w = COMPOUND_ZOOMPAN_SUPERSAMPLE_W
-        ss_h = COMPOUND_ZOOMPAN_SUPERSAMPLE_H
-        filter_parts.append(
-            f"[vlead_src]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS,"
-            f"scale={ss_w}:{ss_h}:flags=lanczos,setsar=1,"
-            f"zoompan=z='{lead_z_expr}':"
-            f"x='clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)':"
-            f"y='clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)':"
-            f"d={lead_in_frames}:s={ss_w}x{ss_h}:fps={fps},"
-            f"scale=1920:1080:flags=lanczos,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vlead]"
-        )
-
-    # Apply duration fit to `[content_in_lbl]` -> `[content_out_lbl]`
-    effective_slow_factor = 1.0
-    effective_active_dur = min(content_target_sec, source_dur)
-    tail_frames_used = 0
-
-    if strategy == "gentle_slow_mo":
-        max_gentle_pts = 1.0 / VIDEO_GENTLE_SLOWMO_MIN_SPEED
-        slow_factor = min(max_gentle_pts, max(1.0, ratio))
-        effective_slow_factor = slow_factor
-        effective_active_dur = min(content_target_sec, source_dur * slow_factor)
-        filter_parts.append(
-            f"[{content_in_lbl}]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
-            f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
-        )
-    elif strategy == "motion_tpad":
-        # Zero-judder clean last-frame hold for HTML motion_graphic clips
-        src_frames = max(1, min(content_target_frames, int(round(source_dur * fps))))
-        tail_frames_used = max(0, content_target_frames - src_frames)
-        pad_frames = max(fps, tail_frames_used + fps)
-        effective_active_dur = min(content_target_sec, source_dur)
-        filter_parts.append(
-            f"[{content_in_lbl}]tpad=stop_mode=clone:stop={pad_frames},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
-        )
-    elif strategy == "natural_ken_burns_tail":
-        # Play video at 1.0x natural fluid speed (trimming final 0.12s guard against corrupt/black frame),
-        # then seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 2560x1440 Lanczos Ken Burns zoom!
-        play_dur = min(source_dur, max(0.5, source_dur - VIDEO_TAIL_TRIM_SAFE_SEC))
-        play_frames = max(1, min(content_target_frames - 1, int(round(play_dur * fps))))
-        tail_frames = max(1, content_target_frames - play_frames)
-        tail_frames_used = tail_frames
-        effective_slow_factor = 1.0
-        effective_active_dur = play_frames / float(fps)
-
-        zoom_delta = max(0.02, VIDEO_KEN_BURNS_TAIL_ZOOM - 1.0)
-        denom = max(1, tail_frames - 1)
-        z_expr = f"(1.000000+({zoom_delta:.6f})*clip(on/{denom},0,1))"
-        ss_w = COMPOUND_ZOOMPAN_SUPERSAMPLE_W
-        ss_h = COMPOUND_ZOOMPAN_SUPERSAMPLE_H
-
-        # Safety tpad before trimming ensures play_frames is always available even with slight VFR/header rounding
-        filter_parts.append(
-            f"[{content_in_lbl}]tpad=stop_mode=clone:stop={fps},trim=end_frame={play_frames},"
-            f"setpts=N/({fps}*TB),split=2[vplay][vtail_src]"
-        )
-        filter_parts.append(
-            f"[vtail_src]trim=start_frame={play_frames - 1}:end_frame={play_frames},"
-            f"setpts=PTS-STARTPTS,"
-            f"scale={ss_w}:{ss_h}:flags=lanczos,setsar=1,"
-            f"zoompan=z='{z_expr}':"
-            f"x='clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)':"
-            f"y='clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)':"
-            f"d={tail_frames}:s={ss_w}x{ss_h}:fps={fps},"
-            f"scale=1920:1080:flags=lanczos,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vtail]"
-        )
-        filter_parts.append(
-            f"[vplay][vtail]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
-        )
-    else:
-        # trim: add 1s clone safety pad in case source rounding is 1 frame shy
-        effective_active_dur = content_target_sec
-        filter_parts.append(
-            f"[{content_in_lbl}]tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
-        )
-
-    if lead_in_frames > 0:
-        filter_parts.append(
-            f"[{content_out_lbl}]trim=end_frame={content_target_frames},"
-            f"setpts=N/({fps}*TB),setsar=1,format=yuv420p[vcontent_fit]"
-        )
-        filter_parts.append(
-            f"[vlead][vcontent_fit]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
-        )
-
-    vout_map_label = "[vfinal]"
-    atmo_fx_path = scene_meta.get("atmosphere_fx_path")
-    atmo_fx_op = float(scene_meta.get("atmosphere_fx_opacity") or 0.0)
-    if atmo_fx_path is not None and atmo_fx_op > 0.001:
-        fx_in_idx = in_idx
-        input_args.extend(["-stream_loop", "-1", "-i", str(atmo_fx_path)])
-        in_idx += 1
-        filter_parts.append(f"[vfinal]settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vbase_yuv]")
-        filter_parts.append(
-            f"[{fx_in_idx}:v]trim=start_frame=0:end_frame={target_frames},"
-            f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[vatmo_yuv]"
-        )
-        filter_parts.append(
-            f"[vbase_yuv][vatmo_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_op:.3f}:"
-            f"c1_mode=grainmerge:c1_opacity={atmo_fx_op:.3f}:"
-            f"c2_mode=grainmerge:c2_opacity={atmo_fx_op:.3f}:shortest=1,"
-            f"setsar=1,fps={fps},format=yuv420p[vatmo_out]"
-        )
-        vout_map_label = "[vatmo_out]"
-
-    fc = ";".join(filter_parts)
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-loglevel", "error",
-        "-threads", str(threads_per_worker),
-        *input_args,
-        "-filter_complex", fc,
-        "-map", vout_map_label,
-        "-frames:v", str(target_frames),
-        "-r", str(fps),
-        "-vsync", "cfr",
+    # v4.4-A: When cv2 or PIL is available, render MP4 lead-in & Ken Burns tail with true
+    # 0.001px floating-point sub-pixel warpAffine/Image.AFFINE (zero integer-step jitter).
+    subpixel_backend = detect_subpixel_camera_backend()
+    use_raw_subpixel_mp4 = subpixel_backend in ("cv2", "pil")
+    temp_subpx_files: list[Path] = []
+    intermediate_enc = [
         "-c:v", "libx264",
         "-crf", "12",
         "-preset", "ultrafast",
         "-tune", "fastdecode",
         "-pix_fmt", "yuv420p",
-        "-video_track_timescale", "30000",
-        "-an",
-        str(prep_out),
     ]
-    strategy_tag = f"lead_in+{strategy}" if lead_in_frames > 0 else strategy
-    run_cmd(cmd, f"Video hazirlama (Sahne {scene_meta['scene_num']}: {strategy_tag})")
+
+    try:
+        # v4.2-G / v4.4-A: If this MP4/motion clip opens a chapter with a breathing pause,
+        # turn frame 0 into a seamless 1.04 -> 1.00 ease-out Ken Burns lead-in of exact
+        # `lead_in_frames`, landing at exact 1.000x at t = P so there is zero 1-frame jump!
+        content_in_lbl = "vcat"
+        content_out_lbl = "vfinal"
+        if lead_in_frames > 0:
+            content_in_lbl = "vcontent_in"
+            content_out_lbl = "vcontent_raw"
+            if use_raw_subpixel_mp4 and clip_infos:
+                lead_png = prep_out.with_suffix(".lead0.png")
+                lead_mp4 = prep_out.with_suffix(".lead_subpx.mp4")
+                temp_subpx_files.extend([lead_png, lead_mp4])
+                first_ci = clip_infos[0]
+                ext_cmd = [
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                ]
+                if first_ci["trim_start"] > 0.001:
+                    ext_cmd.extend(["-ss", f"{first_ci['trim_start']:.4f}"])
+                ext_cmd.extend([
+                    "-i", str(first_ci["path"]),
+                    "-vf", f"scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1",
+                    "-frames:v", "1",
+                    str(lead_png),
+                ])
+                run_cmd(ext_cmd, f"Sub-pixel lead-in kare cikarma (Sahne {scene_meta['scene_num']})")
+                lead_delta = max(0.005, float(VIDEO_CHAPTER_LEAD_IN_ZOOM) - 1.0)
+                lead_denom = max(1, int(lead_in_frames) - 1)
+
+                def _lead_pose_fn(f_idx: int, _d=lead_delta, _den=lead_denom) -> tuple[float, float, float]:
+                    rem = max(0.0, min(1.0, 1.0 - (f_idx / float(_den))))
+                    return (1.0 + _d * rem * rem, 0.5, 0.5)
+
+                render_subpixel_camera_clip(
+                    img_path=lead_png,
+                    out_path=lead_mp4,
+                    motion="zoom_out",
+                    seg_frames=lead_in_frames,
+                    pose0=(float(VIDEO_CHAPTER_LEAD_IN_ZOOM), 0.5, 0.5),
+                    pose1=(1.0, 0.5, 0.5),
+                    fps=fps,
+                    ffmpeg_bin=ffmpeg_bin,
+                    enc_args=intermediate_enc,
+                    threads=threads_per_worker,
+                    backend=subpixel_backend,
+                    pose_fn=_lead_pose_fn,
+                )
+                lead_in_idx = in_idx
+                input_args.extend(["-i", str(lead_mp4)])
+                in_idx += 1
+                filter_parts.append("[vcat]null[vcontent_in]")
+                filter_parts.append(f"[{lead_in_idx}:v]setpts=N/({fps}*TB),setsar=1,format=yuv420p[vlead]")
+            else:
+                filter_parts.append("[vcat]split=2[vlead_src][vcontent_in]")
+                lead_z_expr = build_mp4_lead_in_zoom_expr(lead_in_frames, VIDEO_CHAPTER_LEAD_IN_ZOOM)
+                ss_w = COMPOUND_ZOOMPAN_SUPERSAMPLE_W
+                ss_h = COMPOUND_ZOOMPAN_SUPERSAMPLE_H
+                filter_parts.append(
+                    f"[vlead_src]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS,"
+                    f"scale={ss_w}:{ss_h}:flags=lanczos,setsar=1,"
+                    f"zoompan=z='{lead_z_expr}':"
+                    f"x='clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)':"
+                    f"y='clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)':"
+                    f"d={lead_in_frames}:s={ss_w}x{ss_h}:fps={fps},"
+                    f"scale=1920:1080:flags=lanczos,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vlead]"
+                )
+
+        # Apply duration fit to `[content_in_lbl]` -> `[content_out_lbl]`
+        effective_slow_factor = 1.0
+        effective_active_dur = min(content_target_sec, source_dur)
+        tail_frames_used = 0
+
+        if strategy == "gentle_slow_mo":
+            max_gentle_pts = 1.0 / VIDEO_GENTLE_SLOWMO_MIN_SPEED
+            slow_factor = min(max_gentle_pts, max(1.0, ratio))
+            effective_slow_factor = slow_factor
+            effective_active_dur = min(content_target_sec, source_dur * slow_factor)
+            filter_parts.append(
+                f"[{content_in_lbl}]setpts=({slow_factor:.6f})*PTS,fps={fps},setpts=N/({fps}*TB),"
+                f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
+            )
+        elif strategy == "motion_tpad":
+            # Zero-judder clean last-frame hold for HTML motion_graphic clips
+            src_frames = max(1, min(content_target_frames, int(round(source_dur * fps))))
+            tail_frames_used = max(0, content_target_frames - src_frames)
+            pad_frames = max(fps, tail_frames_used + fps)
+            effective_active_dur = min(content_target_sec, source_dur)
+            filter_parts.append(
+                f"[{content_in_lbl}]tpad=stop_mode=clone:stop={pad_frames},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
+            )
+        elif strategy == "natural_ken_burns_tail":
+            # Play video at 1.0x natural fluid speed (trimming final 0.12s guard against corrupt/black frame),
+            # then seamlessly continue the last clean frame with a gentle 1.00 -> 1.08 sub-pixel Ken Burns zoom!
+            play_dur = min(source_dur, max(0.5, source_dur - VIDEO_TAIL_TRIM_SAFE_SEC))
+            play_frames = max(1, min(content_target_frames - 1, int(round(play_dur * fps))))
+            tail_frames = max(1, content_target_frames - play_frames)
+            tail_frames_used = tail_frames
+            effective_slow_factor = 1.0
+            effective_active_dur = play_frames / float(fps)
+
+            if use_raw_subpixel_mp4 and clip_infos:
+                tail_png = prep_out.with_suffix(".tail0.png")
+                tail_mp4 = prep_out.with_suffix(".tail_subpx.mp4")
+                temp_subpx_files.extend([tail_png, tail_mp4])
+                # Extract the exact last clean frame of the concatenated clip sequence
+                tail_in_args: list[str] = []
+                tail_fc_parts: list[str] = []
+                tail_lbls: list[str] = []
+                for t_idx, ci in enumerate(clip_infos):
+                    if ci["trim_start"] > 0.001:
+                        tail_in_args.extend(["-ss", f"{ci['trim_start']:.4f}"])
+                    tail_in_args.extend(["-t", f"{ci['eff_in_dur']:.4f}", "-i", str(ci["path"])])
+                    t_spd = f"setpts=(PTS-STARTPTS)/{ci['speed']:.6f}," if abs(ci["speed"] - 1.0) > 1e-4 else ""
+                    tail_fc_parts.append(f"[{t_idx}:v]{t_spd}{std_norm}[tc{t_idx}]")
+                    tail_lbls.append(f"[tc{t_idx}]")
+                if len(tail_lbls) == 1:
+                    tail_fc_parts.append(f"{tail_lbls[0]}null[tcat]")
+                else:
+                    tail_fc_parts.append(f"{''.join(tail_lbls)}concat=n={len(tail_lbls)}:v=1:a=0[tcat]")
+                tail_fc_parts.append(
+                    f"[tcat]tpad=stop_mode=clone:stop={fps},"
+                    f"trim=start_frame={play_frames - 1}:end_frame={play_frames},setpts=PTS-STARTPTS[tframe]"
+                )
+                ext_tail_cmd = [
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    *tail_in_args,
+                    "-filter_complex", ";".join(tail_fc_parts),
+                    "-map", "[tframe]",
+                    "-frames:v", "1",
+                    str(tail_png),
+                ]
+                run_cmd(ext_tail_cmd, f"Sub-pixel kuyruk kare cikarma (Sahne {scene_meta['scene_num']})")
+                render_subpixel_camera_clip(
+                    img_path=tail_png,
+                    out_path=tail_mp4,
+                    motion="zoom_in",
+                    seg_frames=tail_frames,
+                    pose0=(1.0, 0.5, 0.5),
+                    pose1=(float(VIDEO_KEN_BURNS_TAIL_ZOOM), 0.5, 0.5),
+                    fps=fps,
+                    ffmpeg_bin=ffmpeg_bin,
+                    enc_args=intermediate_enc,
+                    threads=threads_per_worker,
+                    backend=subpixel_backend,
+                )
+                tail_in_idx = in_idx
+                input_args.extend(["-i", str(tail_mp4)])
+                in_idx += 1
+                filter_parts.append(
+                    f"[{content_in_lbl}]tpad=stop_mode=clone:stop={fps},trim=end_frame={play_frames},"
+                    f"setpts=N/({fps}*TB)[vplay]"
+                )
+                filter_parts.append(f"[{tail_in_idx}:v]setpts=N/({fps}*TB),setsar=1,format=yuv420p[vtail]")
+                filter_parts.append(
+                    f"[vplay][vtail]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
+                )
+            else:
+                zoom_delta = max(0.02, VIDEO_KEN_BURNS_TAIL_ZOOM - 1.0)
+                denom = max(1, tail_frames - 1)
+                z_expr = f"(1.000000+({zoom_delta:.6f})*clip(on/{denom},0,1))"
+                ss_w = COMPOUND_ZOOMPAN_SUPERSAMPLE_W
+                ss_h = COMPOUND_ZOOMPAN_SUPERSAMPLE_H
+
+                # Safety tpad before trimming ensures play_frames is always available even with slight VFR/header rounding
+                filter_parts.append(
+                    f"[{content_in_lbl}]tpad=stop_mode=clone:stop={fps},trim=end_frame={play_frames},"
+                    f"setpts=N/({fps}*TB),split=2[vplay][vtail_src]"
+                )
+                filter_parts.append(
+                    f"[vtail_src]trim=start_frame={play_frames - 1}:end_frame={play_frames},"
+                    f"setpts=PTS-STARTPTS,"
+                    f"scale={ss_w}:{ss_h}:flags=lanczos,setsar=1,"
+                    f"zoompan=z='{z_expr}':"
+                    f"x='clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)':"
+                    f"y='clip((ih-ih/zoom)*0.5000,0,ih-ih/zoom)':"
+                    f"d={tail_frames}:s={ss_w}x{ss_h}:fps={fps},"
+                    f"scale=1920:1080:flags=lanczos,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vtail]"
+                )
+                filter_parts.append(
+                    f"[vplay][vtail]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
+                )
+        else:
+            # trim: add 1s clone safety pad in case source rounding is 1 frame shy
+            effective_active_dur = content_target_sec
+            filter_parts.append(
+                f"[{content_in_lbl}]tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
+            )
+
+        if lead_in_frames > 0:
+            filter_parts.append(
+                f"[{content_out_lbl}]trim=end_frame={content_target_frames},"
+                f"setpts=N/({fps}*TB),setsar=1,format=yuv420p[vcontent_fit]"
+            )
+            filter_parts.append(
+                f"[vlead][vcontent_fit]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
+            )
+
+        vout_map_label = "[vfinal]"
+        atmo_fx_path = scene_meta.get("atmosphere_fx_path")
+        atmo_fx_op = float(scene_meta.get("atmosphere_fx_opacity") or 0.0)
+        if atmo_fx_path is not None and atmo_fx_op > 0.001:
+            fx_in_idx = in_idx
+            input_args.extend(["-stream_loop", "-1", "-i", str(atmo_fx_path)])
+            in_idx += 1
+            filter_parts.append(f"[vfinal]settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vbase_yuv]")
+            filter_parts.append(
+                f"[{fx_in_idx}:v]trim=start_frame=0:end_frame={target_frames},"
+                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[vatmo_yuv]"
+            )
+            filter_parts.append(
+                f"[vbase_yuv][vatmo_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_op:.3f}:"
+                f"c1_mode=grainmerge:c1_opacity={atmo_fx_op:.3f}:"
+                f"c2_mode=grainmerge:c2_opacity={atmo_fx_op:.3f}:shortest=1,"
+                f"setsar=1,fps={fps},format=yuv420p[vatmo_out]"
+            )
+            vout_map_label = "[vatmo_out]"
+
+        fc = ";".join(filter_parts)
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(threads_per_worker),
+            *input_args,
+            "-filter_complex", fc,
+            "-map", vout_map_label,
+            "-frames:v", str(target_frames),
+            "-r", str(fps),
+            "-vsync", "cfr",
+            "-c:v", "libx264",
+            "-crf", "12",
+            "-preset", "ultrafast",
+            "-tune", "fastdecode",
+            "-pix_fmt", "yuv420p",
+            "-video_track_timescale", "30000",
+            "-an",
+            str(prep_out),
+        ]
+        strategy_tag = f"lead_in+{strategy}" if lead_in_frames > 0 else strategy
+        run_cmd(cmd, f"Video hazirlama (Sahne {scene_meta['scene_num']}: {strategy_tag})")
+    finally:
+        for tmp_f in temp_subpx_files:
+            try:
+                if tmp_f.exists():
+                    tmp_f.unlink()
+            except OSError:
+                pass
+
     scene_meta["fit_strategy_used"] = strategy_tag
     scene_meta["chapter_lead_in_frames"] = lead_in_frames
     scene_meta["effective_video_speed"] = 1.0 / max(0.5, effective_slow_factor)
@@ -3014,8 +4155,32 @@ def render_segment_job(
         job["rel_chap_ass"],
         job.get("rel_kinetic_ass"),
     )
+    subpixel_backend = detect_subpixel_camera_backend()
+    use_raw_subpixel = subpixel_backend in ("cv2", "pil")
 
     if kind == "body":
+        if not job["a_is_video"] and use_raw_subpixel:
+            render_subpixel_camera_clip(
+                img_path=job["a_img_path"],
+                out_path=out_path,
+                motion=str(job.get("a_camera_motion") or job.get("camera_motion") or "zoom_in"),
+                seg_frames=seg_frames,
+                pose0=job["a_pose0"],
+                pose1=job["a_pose1"],
+                fps=fps,
+                start_frame=int(job.get("a_start_f", 0)),
+                total_frames=int(job.get("a_total_frames") or seg_frames),
+                ffmpeg_bin=ffmpeg_bin,
+                enc_args=enc_args,
+                threads=threads_per_worker,
+                overlay_suffix=overlay_suffix,
+                atmo_fx_path=job.get("a_atmo_fx_path"),
+                atmo_fx_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
+                cwd=base_dir,
+                backend=subpixel_backend,
+            )
+            return job
+
         if job["a_is_video"]:
             chain_a = build_video_slice_chain(job["a_start_f"], seg_frames, fps)
             src_a = job["a_video_path"]
@@ -3087,120 +4252,180 @@ def render_segment_job(
             ]
         run_cmd(cmd, f"Sahne {job['scene_num']}: {job['label']}", cwd=base_dir)
     else:
-        if job["a_is_video"]:
-            chain_a = build_video_slice_chain(job["a_start_f"], seg_frames, fps)
-            src_a = job["a_video_path"]
-        else:
-            chain_a = build_photo_camera_chain(
-                motion=str(job.get("a_camera_motion") or "zoom_in"),
-                seg_frames=seg_frames,
-                pose0=job["a_pose0"],
-                pose1=job["a_pose1"],
-                fps=fps,
-                start_frame=int(job.get("a_start_f", 0)),
-                total_frames=int(job.get("a_total_frames") or seg_frames),
-            )
-            src_a = job["a_img_path"]
+        tmp_subpixel_slices: list[Path] = []
+        mezz_enc = ["-c:v", "libx264", "-crf", "12", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+        try:
+            a_is_pre_rendered_subpixel = False
+            if job["a_is_video"]:
+                chain_a = build_video_slice_chain(job["a_start_f"], seg_frames, fps)
+                src_a = job["a_video_path"]
+            elif use_raw_subpixel:
+                slice_a_p = out_path.parent / f".{out_path.stem}_subpx_a.mp4"
+                tmp_subpixel_slices.append(slice_a_p)
+                render_subpixel_camera_clip(
+                    img_path=job["a_img_path"],
+                    out_path=slice_a_p,
+                    motion=str(job.get("a_camera_motion") or "zoom_in"),
+                    seg_frames=seg_frames,
+                    pose0=job["a_pose0"],
+                    pose1=job["a_pose1"],
+                    fps=fps,
+                    start_frame=int(job.get("a_start_f", 0)),
+                    total_frames=int(job.get("a_total_frames") or seg_frames),
+                    ffmpeg_bin=ffmpeg_bin,
+                    enc_args=mezz_enc,
+                    threads=threads_per_worker,
+                    atmo_fx_path=job.get("a_atmo_fx_path"),
+                    atmo_fx_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
+                    cwd=base_dir,
+                    backend=subpixel_backend,
+                )
+                chain_a = build_video_slice_chain(0, seg_frames, fps)
+                src_a = slice_a_p
+                a_is_pre_rendered_subpixel = True
+            else:
+                chain_a = build_photo_camera_chain(
+                    motion=str(job.get("a_camera_motion") or "zoom_in"),
+                    seg_frames=seg_frames,
+                    pose0=job["a_pose0"],
+                    pose1=job["a_pose1"],
+                    fps=fps,
+                    start_frame=int(job.get("a_start_f", 0)),
+                    total_frames=int(job.get("a_total_frames") or seg_frames),
+                )
+                src_a = job["a_img_path"]
 
-        if job["b_is_video"]:
-            chain_b = build_video_slice_chain(job["b_start_f"], seg_frames, fps)
-            src_b = job["b_video_path"]
-        else:
-            chain_b = build_photo_camera_chain(
-                motion=str(job.get("b_camera_motion") or "zoom_in"),
-                seg_frames=seg_frames,
-                pose0=job["b_pose0"],
-                pose1=job["b_pose1"],
-                fps=fps,
-                start_frame=int(job.get("b_start_f", 0)),
-                total_frames=int(job.get("b_total_frames") or seg_frames),
-            )
-            src_b = job["b_img_path"]
+            b_is_pre_rendered_subpixel = False
+            if job["b_is_video"]:
+                chain_b = build_video_slice_chain(job["b_start_f"], seg_frames, fps)
+                src_b = job["b_video_path"]
+            elif use_raw_subpixel:
+                slice_b_p = out_path.parent / f".{out_path.stem}_subpx_b.mp4"
+                tmp_subpixel_slices.append(slice_b_p)
+                render_subpixel_camera_clip(
+                    img_path=job["b_img_path"],
+                    out_path=slice_b_p,
+                    motion=str(job.get("b_camera_motion") or "zoom_in"),
+                    seg_frames=seg_frames,
+                    pose0=job["b_pose0"],
+                    pose1=job["b_pose1"],
+                    fps=fps,
+                    start_frame=int(job.get("b_start_f", 0)),
+                    total_frames=int(job.get("b_total_frames") or seg_frames),
+                    ffmpeg_bin=ffmpeg_bin,
+                    enc_args=mezz_enc,
+                    threads=threads_per_worker,
+                    atmo_fx_path=job.get("b_atmo_fx_path"),
+                    atmo_fx_opacity=float(job.get("b_atmo_fx_opacity") or 0.0),
+                    cwd=base_dir,
+                    backend=subpixel_backend,
+                )
+                chain_b = build_video_slice_chain(0, seg_frames, fps)
+                src_b = slice_b_p
+                b_is_pre_rendered_subpixel = True
+            else:
+                chain_b = build_photo_camera_chain(
+                    motion=str(job.get("b_camera_motion") or "zoom_in"),
+                    seg_frames=seg_frames,
+                    pose0=job["b_pose0"],
+                    pose1=job["b_pose1"],
+                    fps=fps,
+                    start_frame=int(job.get("b_start_f", 0)),
+                    total_frames=int(job.get("b_total_frames") or seg_frames),
+                )
+                src_b = job["b_img_path"]
 
-        trans_type = str(job.get("transition") or "fade").strip().lower()
-        if trans_type not in ALLOWED_XFADE_TRANSITIONS or trans_type == "cut":
-            trans_type = "fade"
-        trans_dur = seg_frames / float(fps)
+            trans_type = str(job.get("transition") or "fade").strip().lower()
+            if trans_type not in ALLOWED_XFADE_TRANSITIONS or trans_type == "cut":
+                trans_type = "fade"
+            trans_dur = seg_frames / float(fps)
 
-        extra_fx_inputs: list[str] = []
-        next_in = 2
-        fc_parts: list[str] = []
+            extra_fx_inputs: list[str] = []
+            next_in = 2
+            fc_parts: list[str] = []
 
-        a_fx_path = None if job["a_is_video"] else job.get("a_atmo_fx_path")
-        a_fx_op = float(job.get("a_atmo_fx_opacity") or 0.0)
-        if a_fx_path is not None and a_fx_op > 0.001:
-            phase_a = int(job.get("a_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
-            fx_end_a = phase_a + seg_frames + 1
-            extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(a_fx_path)])
-            fc_parts.append(
-                f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[va_yuv]"
-            )
-            fc_parts.append(
-                f"[{next_in}:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
-                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxa_yuv]"
-            )
-            fc_parts.append(
-                f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
-                f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
-                f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1,"
-                f"settb=1/30000,fps={fps},format=yuv420p[va]"
-            )
-            next_in += 1
-        else:
-            fc_parts.append(
-                f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[va]"
-            )
+            a_fx_path = None if (job["a_is_video"] or a_is_pre_rendered_subpixel) else job.get("a_atmo_fx_path")
+            a_fx_op = float(job.get("a_atmo_fx_opacity") or 0.0)
+            if a_fx_path is not None and a_fx_op > 0.001:
+                phase_a = int(job.get("a_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
+                fx_end_a = phase_a + seg_frames + 1
+                extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(a_fx_path)])
+                fc_parts.append(
+                    f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[va_yuv]"
+                )
+                fc_parts.append(
+                    f"[{next_in}:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
+                    f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxa_yuv]"
+                )
+                fc_parts.append(
+                    f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
+                    f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
+                    f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1,"
+                    f"settb=1/30000,fps={fps},format=yuv420p[va]"
+                )
+                next_in += 1
+            else:
+                fc_parts.append(
+                    f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[va]"
+                )
 
-        b_fx_path = None if job["b_is_video"] else job.get("b_atmo_fx_path")
-        b_fx_op = float(job.get("b_atmo_fx_opacity") or 0.0)
-        if b_fx_path is not None and b_fx_op > 0.001:
-            phase_b = int(job.get("b_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
-            fx_end_b = phase_b + seg_frames + 1
-            extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(b_fx_path)])
-            fc_parts.append(
-                f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vb_yuv]"
-            )
-            fc_parts.append(
-                f"[{next_in}:v]trim=start_frame={phase_b}:end_frame={fx_end_b},"
-                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxb_yuv]"
-            )
-            fc_parts.append(
-                f"[vb_yuv][fxb_yuv]blend=c0_mode=screen:c0_opacity={b_fx_op:.3f}:"
-                f"c1_mode=grainmerge:c1_opacity={b_fx_op:.3f}:"
-                f"c2_mode=grainmerge:c2_opacity={b_fx_op:.3f}:shortest=1,"
-                f"settb=1/30000,fps={fps},format=yuv420p[vb]"
-            )
-            next_in += 1
-        else:
-            fc_parts.append(
-                f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[vb]"
-            )
+            b_fx_path = None if (job["b_is_video"] or b_is_pre_rendered_subpixel) else job.get("b_atmo_fx_path")
+            b_fx_op = float(job.get("b_atmo_fx_opacity") or 0.0)
+            if b_fx_path is not None and b_fx_op > 0.001:
+                phase_b = int(job.get("b_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
+                fx_end_b = phase_b + seg_frames + 1
+                extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(b_fx_path)])
+                fc_parts.append(
+                    f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vb_yuv]"
+                )
+                fc_parts.append(
+                    f"[{next_in}:v]trim=start_frame={phase_b}:end_frame={fx_end_b},"
+                    f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxb_yuv]"
+                )
+                fc_parts.append(
+                    f"[vb_yuv][fxb_yuv]blend=c0_mode=screen:c0_opacity={b_fx_op:.3f}:"
+                    f"c1_mode=grainmerge:c1_opacity={b_fx_op:.3f}:"
+                    f"c2_mode=grainmerge:c2_opacity={b_fx_op:.3f}:shortest=1,"
+                    f"settb=1/30000,fps={fps},format=yuv420p[vb]"
+                )
+                next_in += 1
+            else:
+                fc_parts.append(
+                    f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[vb]"
+                )
 
-        fc_parts.append(
-            f"[va][vb]xfade=transition={trans_type}:duration={trans_dur:.6f}:offset=0"
-            f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
-        )
-        fc = ";".join(fc_parts)
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-threads", str(threads_per_worker),
-            "-i", str(src_a),
-            "-i", str(src_b),
-            *extra_fx_inputs,
-            "-filter_complex", fc,
-            "-map", "[vout]",
-            "-frames:v", str(seg_frames),
-            "-r", str(fps),
-            "-vsync", "cfr",
-            *enc_args,
-            "-video_track_timescale", "30000",
-            "-an",
-            str(out_path),
-        ]
-        run_cmd(cmd, f"Gecis {job['label']}", cwd=base_dir)
+            fc_parts.append(
+                f"[va][vb]xfade=transition={trans_type}:duration={trans_dur:.6f}:offset=0"
+                f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
+            )
+            fc = ";".join(fc_parts)
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-threads", str(threads_per_worker),
+                "-i", str(src_a),
+                "-i", str(src_b),
+                *extra_fx_inputs,
+                "-filter_complex", fc,
+                "-map", "[vout]",
+                "-frames:v", str(seg_frames),
+                "-r", str(fps),
+                "-vsync", "cfr",
+                *enc_args,
+                "-video_track_timescale", "30000",
+                "-an",
+                str(out_path),
+            ]
+            run_cmd(cmd, f"Gecis {job['label']}", cwd=base_dir)
+        finally:
+            for sp_tmp in tmp_subpixel_slices:
+                try:
+                    if sp_tmp.exists():
+                        sp_tmp.unlink()
+                except OSError:
+                    pass
 
     return job
 
@@ -5818,9 +7043,14 @@ def main() -> None:
     total_dur = float(data.get("totalAudioDuration", sum(float(s["durationSec"]) for s in scenes)))
     eta_interval_min = max(0.0, float(args.eta_interval))
 
-    # v3.8-B + v4.2-A + v4.2-C + v4.2-G: Compute zero-drift smart transition plan
-    # (start/after_hook intro + chapter breathing pauses + silence-valley audio split snapping)
+    # v3.8-B + v4.2-A + v4.2-C + v4.2-G + v4.4-A: Compute zero-drift smart transition plan
+    # (start/after_hook intro + spoken-heading chapter pause alignment + silence-valley audio split snapping)
     raw_chapter_titles = data.get("chapterTitles") if isinstance(data.get("chapterTitles"), list) else None
+    project_transcript_for_align = _load_project_transcript_for_alignment(
+        data=data,
+        base_dir=base_dir,
+        subtitle_path=subtitle_path if subtitle_path.exists() else None,
+    )
     transition_plan = compute_zero_drift_transition_plan(
         scenes=scenes,
         fps=fps,
@@ -5832,7 +7062,9 @@ def main() -> None:
         chapter_pause_sec=requested_chapter_pause_sec,
         audio_path=audio_path if (not args.no_audio) else None,
         ffmpeg_bin=ffmpeg_bin,
+        transcript_words_or_segments=project_transcript_for_align,
     )
+    chapter_align_events: list[dict] = transition_plan.get("chapter_align_events") or []
     silence_snap_events: list[dict] = transition_plan.get("silence_snap_events") or []
     effective_intro_placement: str = transition_plan["intro_placement"]
     hook_scene_index: int = int(transition_plan["hook_scene_index"])
@@ -5950,9 +7182,15 @@ def main() -> None:
                 "global_start_sec": g_start,
                 "global_end_sec": g_end,
             })
+        ambience_total_timeline_sec = (
+            actual_intro_sec
+            + (plan_bframes[-1] / float(fps))
+            + actual_outro_sec
+        )
         ambience_audio_blocks = atmosphere_fx.plan_merged_ambience_blocks(
             scene_profiles=scene_global_profiles,
             ambience_library=ambience_library,
+            total_timeline_sec=ambience_total_timeline_sec,
         )
 
     enable_transition_sfx = (not args.no_sfx) and bool(studio_flow.get("enableTransitionSfx", True))
@@ -6172,6 +7410,13 @@ def main() -> None:
         f"total_added={chapter_pause_total_sec:.2f}s drift={transition_plan['drift_sec']:.4f}s",
         flush=True,
     )
+    for align_ev in chapter_align_events:
+        spoken_lbl = f"{align_ev['spoken_start']:.2f}s" if align_ev.get("spoken_start") is not None else "n/a"
+        print(
+            f"[CHAPTER_ALIGN] ch#{align_ev['chapter_num']} raw={align_ev['raw_start']:.2f}s "
+            f"-> spoken={spoken_lbl} -> valley={align_ev['valley_t']:.2f}s",
+            flush=True,
+        )
     for snap_ev in silence_snap_events:
         print(
             f"[SILENCE_SNAP] target={snap_ev['target_t']:.2f}s -> snapped={snap_ev['snapped_t']:.2f}s "
@@ -6179,6 +7424,7 @@ def main() -> None:
             f"rms_after={snap_ev['rms_after_db']:.1f}dB",
             flush=True,
         )
+    print(f"[SUBPIXEL_CAM] backend={detect_subpixel_camera_backend()}", flush=True)
     print(
         f"[ATMOSPHERE] fx={atmosphere_fx_mode} applied_scenes={atmo_fx_applied_scenes} "
         f"ambience_blocks={len(ambience_audio_blocks)} library_ready={len(ambience_library)}/7",

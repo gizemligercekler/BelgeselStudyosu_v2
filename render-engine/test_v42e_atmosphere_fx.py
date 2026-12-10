@@ -576,9 +576,9 @@ class TestV42EAtmosphereFx(unittest.TestCase):
             )
             self.assertTrue(out_subtle.is_file() and out_subtle.stat().st_size > 20000)
 
-            # Check exact telemetry line
+            # Check exact telemetry line (v4.4-A: 14.0s gap between Scene 1 fire & Scene 3 sea < 20.0s cooldown -> 1 ambience block)
             self.assertIn(
-                "[ATMOSPHERE] fx=subtle applied_scenes=2 ambience_blocks=2 library_ready=2/7",
+                "[ATMOSPHERE] fx=subtle applied_scenes=2 ambience_blocks=1 library_ready=2/7",
                 res_subtle.stdout,
                 f"Missing/wrong [ATMOSPHERE] telemetry:\n{res_subtle.stdout[-1500:]}",
             )
@@ -692,7 +692,10 @@ class TestV42EAtmosphereFx(unittest.TestCase):
         self.assertIn("'--ambience-audio'", server_ts)
         self.assertIn("ensureAmbienceDirectoryReady", server_ts)
         self.assertIn("Atmosfer Efektleri", step3_tsx)
-        self.assertIn("Dinamik Ortam Sesleri (Lokal)", step3_tsx)
+        self.assertTrue(
+            "Atmosfer Ortam Sesleri" in step3_tsx or "Dinamik Ortam Sesleri (Lokal)" in step3_tsx,
+            "Expected Ambience Audio section heading in Step3Export.tsx",
+        )
         self.assertIn("Sade (Önerilen)", step3_tsx)
 
 

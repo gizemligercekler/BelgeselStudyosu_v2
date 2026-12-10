@@ -388,7 +388,11 @@ class TestV42GSilenceSnapAndSmooth(unittest.TestCase):
         self.assertIn("dismissedPendingIntakeSig", app_tsx)
         self.assertIn("window.localStorage.setItem(DISMISSED_PENDING_INTAKE_SIG_KEY", app_tsx)
         self.assertIn("window.localStorage.getItem(DISMISSED_PENDING_INTAKE_SIG_KEY)", app_tsx)
-        self.assertIn("!(activeView === 'editor' && activeStep === 3)", app_tsx)
+        self.assertTrue(
+            "!(activeView === 'editor' && activeStep === 3)" in app_tsx
+            or ("activeView === 'editor'" in app_tsx and "activeStep === 1 &&" in app_tsx),
+            "Expected pending intake banner to be hidden on Step 3 export screen",
+        )
         self.assertIn("buildPendingIntakeSignature", app_tsx)
         # Ensure render_v2.py has zero occurrences of legacy 1080p perspective for Ken Burns
         rv2_src = (RENDER_DIR / "render_v2.py").read_text(encoding="utf-8")

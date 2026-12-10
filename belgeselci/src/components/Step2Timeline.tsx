@@ -2649,6 +2649,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         ? [...scene.candidatesUsed, usedCandidateEntry]
         : [usedCandidateEntry];
 
+    let patch: Partial<TimelineScene>;
     if (candidate.mediaKind === 'video') {
       const newClip = {
         path: downloaded.relativePath,
@@ -2662,19 +2663,32 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         mode === 'append_clip' && scene.videoClips && scene.videoClips.length > 0
           ? [...scene.videoClips, newClip]
           : [newClip];
-      onUpdateScene(sceneIdx, {
+      patch = {
         filename: nextClips[0].path,
         videoClips: nextClips,
         candidatesUsed: nextCandidatesUsed,
         status: 'ready',
-      });
+      };
     } else {
-      onUpdateScene(sceneIdx, {
+      patch = {
         filename: downloaded.relativePath,
         candidatesUsed: nextCandidatesUsed,
         status: 'ready',
+      };
+    }
+    onUpdateScene(sceneIdx, patch);
+
+    // v4.4-A: Atomically persist timeline.json on disk so replaced stock / ai_image media survives immediately
+    if (projectSlug) {
+      const nextScenes = scenes.map((sc, i) =>
+        i === sceneIdx ? { ...sc, ...patch } : sc
+      );
+      const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+      void saveProjectTimeline(projectSlug, { timeline: timelinePayload }).catch((err) => {
+        console.warn('[Step2Timeline] Medya degisimi timeline.json kaydi atlandi:', err);
       });
     }
+
     setMediaCacheBust(Date.now());
     logAction(
       'Medya',
@@ -4161,6 +4175,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             const isStatic = isStaticSceneMediaType(mediaType);
             const cameraMotion = resolveSceneCameraMotion(scene);
             const isStockScene = mediaType === 'stock_video' || mediaType === 'stock_image';
+            const canOpenMediaPicker = isStockScene || mediaType === 'ai_image';
             const isMotionScene = mediaType === 'motion_graphic';
             const isPickerOpen = openStockPickerSceneId === scene.id;
             const isMotionEditorOpen = openMotionEditorSceneId === scene.id;
@@ -4331,7 +4346,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         if (
                           openStockPickerSceneId === scene.id &&
                           nextMt !== 'stock_video' &&
-                          nextMt !== 'stock_image'
+                          nextMt !== 'stock_image' &&
+                          nextMt !== 'ai_image'
                         ) {
                           setOpenStockPickerSceneId(null);
                         }
@@ -4366,14 +4382,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       </select>
                     )}
 
-                    {/* Stock Media Candidate Picker Drawer Toggle */}
-                    {isStockScene && (
+                    {/* Stock & AI Image Candidate Picker / Local Upload Drawer Toggle */}
+                    {canOpenMediaPicker && (
                       <button
                         type="button"
                         onClick={() =>
                           setOpenStockPickerSceneId((prev) =>
                             prev === scene.id ? null : scene.id
                           )
+                        }
+                        title={
+                          mediaType === 'ai_image'
+                            ? 'YZ görselini arşivden veya bilgisayardan değiştir'
+                            : 'Stok / arşiv adaylarını gör veya bilgisayardan değiştir'
                         }
                         className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                           isPickerOpen
@@ -4524,8 +4545,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   </div>
                 </div>
 
-                {/* Expandable Stock Media Picker Drawer */}
-                {isStockScene && isPickerOpen && (
+                {/* Expandable Stock / AI Image Media Picker & Local Upload Drawer */}
+                {canOpenMediaPicker && isPickerOpen && (
                   <StockMediaPickerDrawer
                     scene={scene}
                     mediaKind={mediaType === 'stock_video' ? 'video' : 'image'}

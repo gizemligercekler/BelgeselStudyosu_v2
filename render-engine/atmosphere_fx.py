@@ -72,6 +72,26 @@ PROFILE_OPACITY: dict[str, dict[str, float]] = {
     "river": {"subtle": 0.09, "vivid": 0.15},
 }
 
+# v4.4-A Refined, non-fatiguing ambience levels & breathing-room policy
+AMBIENCE_DEFAULT_DB: float = -30.0
+AMBIENCE_PROFILE_DB: dict[str, float] = {
+    "fire": -31.0,
+    "crowd": -34.0,
+    "sea": -30.0,
+    "river": -30.0,
+    "storm": -30.0,
+    "wind": -30.0,
+    "temple": -30.0,
+}
+AMBIENCE_COOLDOWN_SEC: float = 20.0
+AMBIENCE_MAX_COVERAGE_RATIO: float = 0.40
+
+
+def get_ambience_profile_db(profile: str) -> float:
+    """Returns the refined v4.4-A default ambience volume (dB) for a given profile."""
+    return float(AMBIENCE_PROFILE_DB.get(str(profile or "").strip().lower(), AMBIENCE_DEFAULT_DB))
+
+
 # Local ambience filename/folder prefixes (ASCII-normalized lowercase stems)
 AMBIENCE_PROFILE_PREFIXES: dict[str, tuple[str, ...]] = {
     "fire": ("fire", "ates", "flame", "torch"),
@@ -95,14 +115,16 @@ _PROFILE_TIE_PRIORITY: dict[str, int] = {
 }
 
 # Turkish + English ASCII-folded regex patterns (pattern, weight)
+# v4.4-A: Concrete, high-precision visual cues only (bare "ocak" removed so "ocak izleri" never false-triggers fire)
 _CLASSIFIER_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
     "fire": (
         (re.compile(r"\bsunak\s+ates\w*\b"), 4),
         (re.compile(r"\baltar\s+fire\w*\b"), 4),
-        (re.compile(r"\b(campfire|bonfire|wildfire|torch(?:es|light)?|flame\w*|ember\w*)\b"), 3),
-        (re.compile(r"\b(ates\w*|mesale\w*|alev\w*|yangin\w*)\b"), 3),
-        (re.compile(r"\b(ocak(?:ta|tan|lar|bas\w*)?|ocag\w*)\b(?!\s*(?:ay|20\d\d|19\d\d))"), 2),
-        (re.compile(r"\b(kor(?:lar\w*|un|u|da|dan|a)?|koz(?:ler\w*|de|u)?)\b"), 2),
+        (re.compile(r"\b(yanan\s+ocak\w*|ates\s+ocag\w*|ocak\s+ates\w*|ates\s+basi\w*|yanan\s+ates\w*)\b"), 4),
+        (re.compile(r"\b(campfire|bonfire|wildfire|hearth\s+fire|firepit|blazing\s+fire)\b"), 4),
+        (re.compile(r"\b(torch(?:es|light)?|flame\w*|ember\w*)\b"), 3),
+        (re.compile(r"\b(ates(?:i|in|e|te|ten|ler\w*|li)?|mesale\w*|alev\w*|yangin\w*)\b"), 3),
+        (re.compile(r"\b(yanan\s+kor\w*|kor\s+alev\w*|koz(?:ler\w*|de|u)?)\b"), 3),
     ),
     "storm": (
         (re.compile(r"\bgok\s+gurultu\w*\b"), 4),
@@ -145,6 +167,26 @@ _CLASSIFIER_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
         (re.compile(r"\bkum(?:u|da|dan|lar\w*|sal\w*|firtina\w*)?\b"), 2),
     ),
 }
+
+# v4.4-A Negative Context Shield: explicitly blocks false-positive ambience on extinguished/dry/metaphor contexts
+_NEGATIVE_CONTEXT_RULES: dict[str, re.Pattern[str]] = {
+    "fire": re.compile(
+        r"\b("
+        r"sonmus\w*|ocak\s+iz\w*|eski\s+ocak\w*|soguk\s+ocak\w*|kalinti\s+ocak\w*|"
+        r"kul(?:u|un|ler\w*|de|den|e)?|ates\s+yok\w*|alev\s+yok\w*|mesale\s+yok\w*|"
+        r"no\s+fire|no\s+flame|extinguished|cold\s+hearth|hearth\s+traces?|ash(?:es)?|"
+        r"metafor\w*|mecaz\w*|yazi\s+yok\w*"
+        r")\b"
+    ),
+    "storm": re.compile(
+        r"\b("
+        r"yagmur\s+yok\w*|firtina\s+yok\w*|kuru(?:mus\w*|luk\w*)?|kurak\w*|"
+        r"no\s+rain|no\s+storm|dry\s+(?:climate|land|earth|stone|air|weather)|"
+        r"metafor\w*|mecaz\w*|yazi\s+yok\w*"
+        r")\b"
+    ),
+}
+_GENERAL_METAPHOR_RE = re.compile(r"\b(metafor\w*|mecaz\w*|simgesel\w*|yazi\s+yok\w*)\b")
 
 _SEA_WATER_HINT_RE = re.compile(
     r"\b(deniz\w*|okyanus\w*|sahil\w*|liman\w*|marti\w*|dalga\w*|akdeniz\w*|karadeniz\w*|ege|"
@@ -238,19 +280,47 @@ def is_excluded_atmosphere_scene(scene: dict | None) -> bool:
     return False
 
 
+def _normalize_filename_tokens(raw_name: str) -> str:
+    """Extracts human-readable tokens from a relative filename/label (e.g. `media/04_night_torch.png`)."""
+    s = str(raw_name or "").strip()
+    if not s:
+        return ""
+    stem = Path(s).stem
+    cleaned = re.sub(r"[^A-Za-z0-9\u00C0-\u024F\u0100-\u017F]+", " ", stem).strip()
+    return cleaned
+
+
 def _collect_scene_text_buckets(scene: dict | None) -> tuple[str, str]:
     """
     Collects `(visual_text, narration_text)` from both parsed and raw scene dicts.
-    Visual/prompt/title cues carry higher specificity weight than general narration.
+    Visual/prompt/title/filename cues take strict precedence over narration text.
     """
     visual_parts: list[str] = []
     narration_parts: list[str] = []
 
     for d in _iter_scene_dicts(scene):
-        for k in ("visualPrompt", "visual_prompt", "imagePrompt", "image_prompt", "stockQuery", "stock_query", "title", "cleanTitle", "clean_title"):
+        for k in (
+            "visualPrompt",
+            "visual_prompt",
+            "imagePrompt",
+            "image_prompt",
+            "visualDescription",
+            "visual_description",
+            "stockQuery",
+            "stock_query",
+            "title",
+            "cleanTitle",
+            "clean_title",
+        ):
             v = d.get(k)
             if isinstance(v, str) and v.strip():
                 visual_parts.append(v.strip())
+        for fk in ("filename", "file", "label"):
+            fv = d.get(fk)
+            if isinstance(fv, str) and fv.strip():
+                tok = _normalize_filename_tokens(fv)
+                if tok:
+                    visual_parts.append(tok)
         sq = d.get("stockQueries")
         if isinstance(sq, list):
             for item in sq:
@@ -269,8 +339,21 @@ def _collect_scene_text_buckets(scene: dict | None) -> tuple[str, str]:
 
 def classify_scene_atmosphere(scene: dict | None) -> str:
     """
-    Universal 0-LLM deterministic atmosphere classifier.
+    Universal 0-LLM deterministic atmosphere classifier (v4.4-A strict visual-first + negative shield).
     Returns one of: `'fire' | 'sea' | 'river' | 'storm' | 'wind' | 'temple' | 'crowd' | 'none'`.
+
+    Strict precision rules:
+      1. Infographics / custom_html / brand clips ALWAYS return `'none'`.
+      2. Explicit `atmosphereTag` is honored (except excluded templates).
+      3. Negative Context Shield blocks `fire`/`storm` in extinguished/ash/dry/metaphor contexts
+         (e.g. `"sönmüş"`, `"ocak izleri"`, `"kül"`, `"ateş yok"`, `"yağmur yok"`, `"kuru"`, `"yazı yok"`, `"metafor"`).
+      4. Visual-first gating:
+         - A profile qualifies immediately when visual description / prompt / filename / title
+           contains a concrete visual cue (`visual_hits >= 1` and `visual_score >= 3`).
+         - Otherwise (if no visual text describes a concrete atmosphere), narration alone can ONLY
+           trigger when there is NO contradicting non-empty visual description AND narration contains
+           at least 2 independent strong cues (`narration_hits >= 2` and `narration_score >= 6`)
+           without metaphor/absence markers.
     """
     if not isinstance(scene, dict):
         return "none"
@@ -301,16 +384,59 @@ def classify_scene_atmosphere(scene: dict | None) -> str:
     if not combined_text:
         return "none"
 
-    # 2) Deterministic weighted keyword scoring across visual prompts & narration
-    scores: dict[str, int] = {p: 0 for p in ALL_AMBIENCE_PROFILES}
+    # Determine if scene actually carries descriptive visual text (beyond bare scene_01 tokens)
+    visual_alpha_words = [
+        w for w in re.findall(r"[a-z]{3,}", visual_text)
+        if w not in {"scene", "sahne", "media", "img", "image", "photo", "video", "clip", "frame"}
+    ]
+    has_visual_description = len(visual_alpha_words) > 0
+    has_general_metaphor = bool(_GENERAL_METAPHOR_RE.search(combined_text))
+
+    # 2) Strict visual-first weighted keyword scoring with negative-context shield
+    visual_scores: dict[str, int] = {p: 0 for p in ALL_AMBIENCE_PROFILES}
+    visual_hits: dict[str, int] = {p: 0 for p in ALL_AMBIENCE_PROFILES}
+    narration_scores: dict[str, int] = {p: 0 for p in ALL_AMBIENCE_PROFILES}
+    narration_hits: dict[str, int] = {p: 0 for p in ALL_AMBIENCE_PROFILES}
+
     for profile, rules in _CLASSIFIER_RULES.items():
-        total = 0
+        neg_re = _NEGATIVE_CONTEXT_RULES.get(profile)
+        if neg_re is not None and neg_re.search(combined_text):
+            continue
+
+        v_sc = 0
+        v_ht = 0
+        n_sc = 0
+        n_ht = 0
         for pat, weight in rules:
             if visual_text and pat.search(visual_text):
-                total += weight * 2
+                v_sc += weight
+                v_ht += 1
             if narration_text and pat.search(narration_text):
-                total += weight
-        scores[profile] = total
+                n_sc += weight
+                n_ht += 1
+
+        visual_scores[profile] = v_sc
+        visual_hits[profile] = v_ht
+        narration_scores[profile] = n_sc
+        narration_hits[profile] = n_ht
+
+    # Compute eligible final scores
+    scores: dict[str, int] = {p: 0 for p in ALL_AMBIENCE_PROFILES}
+    any_visual_match = any(visual_hits[p] >= 1 and visual_scores[p] >= 3 for p in ALL_AMBIENCE_PROFILES)
+
+    for profile in ALL_AMBIENCE_PROFILES:
+        if visual_hits[profile] >= 1 and visual_scores[profile] >= 3:
+            # Concrete visual cue confirmed: visual carries double weight + corroborating narration
+            scores[profile] = visual_scores[profile] * 2 + narration_scores[profile]
+        elif (
+            not any_visual_match
+            and not has_visual_description
+            and not has_general_metaphor
+            and narration_hits[profile] >= 2
+            and narration_scores[profile] >= 6
+        ):
+            # No visual text at all: allow narration ONLY when >= 2 independent strong cues agree
+            scores[profile] = narration_scores[profile]
 
     # Guard: inland river scenes mentioning "kiyi" ("Firat nehri kiyisi") never false-trigger sea
     if scores["river"] >= 3 and not _SEA_WATER_HINT_RE.search(combined_text):
@@ -939,46 +1065,114 @@ def plan_merged_ambience_blocks(
     scene_profiles: list[dict],
     ambience_library: dict[str, Path],
     merge_gap_tol_sec: float = 0.15,
+    cooldown_sec: float = AMBIENCE_COOLDOWN_SEC,
+    max_coverage_ratio: float = AMBIENCE_MAX_COVERAGE_RATIO,
+    total_timeline_sec: float | None = None,
 ) -> list[dict]:
     """
     Merges consecutive scenes sharing the same ambience profile into continuous
-    global-timeline audio blocks (never bridging across brand intro gaps).
+    global-timeline audio blocks (never bridging across brand intro gaps), then applies
+    v4.4-A ear-rest pacing rules:
+      - Unbroken same-profile continuation merges freely within `merge_gap_tol_sec`.
+      - After an ambience block closes, enforces a silent breathing cooldown of at least
+        `cooldown_sec` (default `20.0s`) before the next distinct ambience block can start.
+      - Caps total ambience duration across the documentary to `max_coverage_ratio`
+        (default `0.40`, ~35-40% of total timeline) so ears never fatigue.
+      - Attaches refined per-profile `volumeDb` (`-30.0 dB` general, `-31.0 dB` fire, `-34.0 dB` crowd).
 
     Each input entry in `scene_profiles` must have:
       `{"scene_num": int, "profile": str, "global_start_sec": float, "global_end_sec": float}`
     Returns list of:
-      `{"profile": str, "path": Path, "globalStartSec": float, "globalEndSec": float, "durationSec": float, "sceneNums": list[int]}`
+      `{"profile": str, "path": Path, "globalStartSec": float, "globalEndSec": float, "durationSec": float, "volumeDb": float, "sceneNums": list[int]}`
     """
     if not scene_profiles or not ambience_library:
         return []
 
-    blocks: list[dict] = []
+    raw_blocks: list[dict] = []
+    max_observed_end = 0.0
     for item in scene_profiles:
+        g_start = max(0.0, float(item.get("global_start_sec", 0.0)))
+        g_end = max(g_start, float(item.get("global_end_sec", g_start)))
+        if g_end > max_observed_end:
+            max_observed_end = g_end
         prof = str(item.get("profile") or "none").strip().lower()
         if prof == "none" or prof not in ambience_library:
             continue
-        g_start = max(0.0, float(item.get("global_start_sec", 0.0)))
-        g_end = max(g_start, float(item.get("global_end_sec", g_start)))
         if g_end - g_start < 0.25:
             continue
         scene_num = int(item.get("scene_num", 0))
 
         if (
-            blocks
-            and blocks[-1]["profile"] == prof
-            and abs(g_start - blocks[-1]["globalEndSec"]) <= merge_gap_tol_sec
+            raw_blocks
+            and raw_blocks[-1]["profile"] == prof
+            and abs(g_start - raw_blocks[-1]["globalEndSec"]) <= merge_gap_tol_sec
         ):
-            blocks[-1]["globalEndSec"] = max(blocks[-1]["globalEndSec"], g_end)
-            blocks[-1]["durationSec"] = round(blocks[-1]["globalEndSec"] - blocks[-1]["globalStartSec"], 4)
-            blocks[-1]["sceneNums"].append(scene_num)
+            raw_blocks[-1]["globalEndSec"] = round(max(raw_blocks[-1]["globalEndSec"], g_end), 4)
+            raw_blocks[-1]["durationSec"] = round(
+                raw_blocks[-1]["globalEndSec"] - raw_blocks[-1]["globalStartSec"], 4
+            )
+            raw_blocks[-1]["sceneNums"].append(scene_num)
         else:
-            blocks.append({
+            raw_blocks.append({
                 "profile": prof,
                 "path": ambience_library[prof],
                 "globalStartSec": round(g_start, 4),
                 "globalEndSec": round(g_end, 4),
                 "durationSec": round(g_end - g_start, 4),
+                "volumeDb": get_ambience_profile_db(prof),
                 "sceneNums": [scene_num],
             })
 
-    return blocks
+    if not raw_blocks:
+        return []
+
+    eff_cooldown = max(0.0, float(cooldown_sec))
+    eff_max_ratio = max(0.0, min(1.0, float(max_coverage_ratio)))
+    eff_total_span = (
+        float(total_timeline_sec)
+        if (total_timeline_sec is not None and float(total_timeline_sec) > 0.0)
+        else max_observed_end
+    )
+    max_total_ambience_sec = (
+        eff_total_span * eff_max_ratio
+        if (eff_total_span > 0.0 and eff_max_ratio < 1.0)
+        else float("inf")
+    )
+
+    accepted: list[dict] = []
+    used_ambience_sec = 0.0
+
+    for blk in raw_blocks:
+        b_start = float(blk["globalStartSec"])
+        b_end = float(blk["globalEndSec"])
+        b_dur = b_end - b_start
+        if b_dur < 0.25:
+            continue
+
+        # Enforce mandatory silent ear-rest gap after previous ambience block closed
+        if accepted and eff_cooldown > 0.0:
+            prev_end = float(accepted[-1]["globalEndSec"])
+            if (b_start - prev_end) < (eff_cooldown - 1e-6):
+                continue
+
+        # Enforce total documentary ambience density budget (~35-40% max)
+        remaining_budget = max_total_ambience_sec - used_ambience_sec
+        if remaining_budget <= 0.25:
+            break
+        if b_dur > remaining_budget + 1e-4:
+            if remaining_budget < 2.5 and accepted:
+                continue
+            b_end = round(b_start + remaining_budget, 4)
+            b_dur = round(b_end - b_start, 4)
+            if b_dur < 0.25:
+                continue
+            blk = {
+                **blk,
+                "globalEndSec": b_end,
+                "durationSec": b_dur,
+            }
+
+        accepted.append(blk)
+        used_ambience_sec += float(blk["durationSec"])
+
+    return accepted
