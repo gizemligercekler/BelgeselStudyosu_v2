@@ -23,6 +23,7 @@ import {
 import {
   EditorSettings,
   EraAnchorSheet,
+  QaAutoFixSafeResponse,
   QaCleanMediaCandidate,
   QaSceneMediaSnapshot,
   QualityAuditCategory,
@@ -30,13 +31,17 @@ import {
   QualityAuditProgress,
   QualityAuditReport,
   QualityAuditScope,
+  RenderedOutputMp4Audit,
   TimelineScene,
 } from '../types/editor';
 import {
   applyQaCleanMediaApi,
+  auditRenderedOutputMp4Api,
+  autoFixSafeQaApi,
   cancelQualityAudit,
   fetchQualityAuditState,
   fixQaSceneHtmlApi,
+  revertQaBatchFixApi,
   revertQaSceneFixApi,
   startQualityAudit,
   suggestQaCleanMediaApi,
@@ -111,11 +116,29 @@ const CATEGORY_META: Record<
     label: 'Zayıf Eşleşme',
     badgeClass: 'border-sky-400/40 bg-sky-500/15 text-sky-200',
   },
+  low_relevance: {
+    label: 'Düşük Alaka',
+    badgeClass: 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200',
+  },
+  stale_animation: {
+    label: 'Bayat Animasyon',
+    badgeClass: 'border-violet-400/40 bg-violet-500/15 text-violet-200',
+  },
   missing_media: {
     label: 'Eksik Medya',
     badgeClass: 'border-red-500/45 bg-red-500/20 text-red-200',
   },
 };
+
+const SAFE_AUTOFIX_CATEGORIES = new Set<QualityAuditCategory>([
+  'turkish_text',
+  'iconography',
+  'visual_defect',
+  'low_relevance',
+  'anachronism',
+  'weak_match',
+  'stale_animation',
+]);
 
 function formatEtaLabel(etaSec: number | null | undefined): string {
   if (typeof etaSec !== 'number' || !Number.isFinite(etaSec) || etaSec <= 0) return '';
@@ -156,6 +179,12 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
     Record<string, IssueMediaSuggestState>
   >({});
   const [issueInlineErrors, setIssueInlineErrors] = useState<Record<string, string>>({});
+  const [isAutoFixingSafe, setIsAutoFixingSafe] = useState(false);
+  const [isRevertingBatch, setIsRevertingBatch] = useState(false);
+  const [autoFixResult, setAutoFixResult] = useState<QaAutoFixSafeResponse | null>(null);
+  const [batchRevertedMsg, setBatchRevertedMsg] = useState<string | null>(null);
+  const [isCheckingMp4, setIsCheckingMp4] = useState(false);
+  const [manualMp4Audit, setManualMp4Audit] = useState<RenderedOutputMp4Audit | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
@@ -547,6 +576,78 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
 
   const statusSummary = useMemo(() => getQualityAuditStatusSummary(report), [report]);
 
+  const safeFixableCount = useMemo(() => {
+    if (!report || !Array.isArray(report.issues)) return 0;
+    const seenScenes = new Set<number>();
+    for (const iss of report.issues) {
+      if (!iss || iss.dismissed) continue;
+      if (SAFE_AUTOFIX_CATEGORIES.has(iss.category)) {
+        seenScenes.add(iss.sceneIndex);
+      }
+    }
+    return seenScenes.size;
+  }, [report]);
+
+  const handleRunSafeAutoFix = async () => {
+    if (!projectSlug.trim() || isAutoFixingSafe) return;
+    setIsAutoFixingSafe(true);
+    setActionError(null);
+    setBatchRevertedMsg(null);
+    try {
+      const res = await autoFixSafeQaApi({ projectSlug }, editorSettings);
+      setAutoFixResult(res);
+      if (res.fixedCount > 0) {
+        const refreshed = await fetchQualityAuditState(projectSlug).catch(() => null);
+        if (refreshed?.report) {
+          setReport(refreshed.report);
+          onReportChange?.(refreshed.report);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Güvenli otomatik düzeltme çalıştırılamadı.';
+      setActionError(msg);
+    } finally {
+      setIsAutoFixingSafe(false);
+    }
+  };
+
+  const handleRevertBatchFix = async () => {
+    if (!projectSlug.trim() || !autoFixResult?.batchId || isRevertingBatch) return;
+    setIsRevertingBatch(true);
+    setActionError(null);
+    try {
+      const res = await revertQaBatchFixApi({
+        projectSlug,
+        batchId: autoFixResult.batchId,
+        previousSnapshots: autoFixResult.previousSnapshots,
+      });
+      setBatchRevertedMsg(
+        `↩️ ${res.revertedCount} sahne toplu düzeltme öncesi hâline birebir geri alındı.`
+      );
+      setAutoFixResult(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Toplu düzeltmeler geri alınamadı.';
+      setActionError(msg);
+    } finally {
+      setIsRevertingBatch(false);
+    }
+  };
+
+  const handleAuditRenderedMp4 = async () => {
+    if (!projectSlug.trim() || isCheckingMp4) return;
+    setIsCheckingMp4(true);
+    setActionError(null);
+    try {
+      const res = await auditRenderedOutputMp4Api({ projectSlug });
+      setManualMp4Audit(res.renderedMp4);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Final MP4 denetimi yapılamadı.';
+      setActionError(msg);
+    } finally {
+      setIsCheckingMp4(false);
+    }
+  };
+
   if (!open) return null;
 
   const activeCritical = statusSummary.criticalCount;
@@ -888,6 +989,165 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* v4.4-C: Compact 0-Quota Production & Audio Health Strip */}
+              {report.productionAudit && (
+                <div className="rounded-lg border border-white/[0.08] bg-[#111722] px-4 py-2.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#FDE68A]">
+                      🎬 Üretim &amp; Ses Sağlığı (0 Kota)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isCheckingMp4}
+                      onClick={() => void handleAuditRenderedMp4()}
+                      className="inline-flex items-center gap-1 rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[10px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#FDE68A] disabled:opacity-50"
+                    >
+                      {isCheckingMp4 ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3 w-3 text-[#D99B26]" />
+                      )}
+                      <span>Final MP4 Ölç</span>
+                    </button>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded border px-2 py-0.5 ${
+                        report.productionAudit.audioHealth.status === 'ok'
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                          : report.productionAudit.audioHealth.status === 'fail'
+                            ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                            : 'border-amber-400/35 bg-amber-500/10 text-amber-200'
+                      }`}
+                    >
+                      🎙️ Ses: {report.productionAudit.audioHealth.hasNarrationAudio ? 'OK' : 'Eksik'}
+                      {' · '}
+                      🎵 BGM:{' '}
+                      {report.productionAudit.audioHealth.hasSelectedMusic
+                        ? report.productionAudit.audioHealth.selectedMusicName || 'Seçili'
+                        : 'Yok'}
+                      {report.productionAudit.audioHealth.chapterTwoPlusCount > 0
+                        ? ` · Bölüm 2+ Hiza: ${report.productionAudit.audioHealth.alignedChapterTwoPlusCount}/${report.productionAudit.audioHealth.chapterTwoPlusCount}`
+                        : ''}
+                    </span>
+
+                    <span
+                      className={`rounded border px-2 py-0.5 ${
+                        report.productionAudit.sfxForecast.status === 'ok'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                          : 'border-amber-400/30 bg-amber-500/10 text-amber-200'
+                      }`}
+                    >
+                      🌿 {report.productionAudit.sfxForecast.detailTr}
+                    </span>
+
+                    <span
+                      className={`rounded border px-2 py-0.5 ${
+                        report.productionAudit.pacingHealth.status === 'ok'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                          : 'border-amber-400/35 bg-amber-500/12 text-amber-200'
+                      }`}
+                    >
+                      ⏱️ {report.productionAudit.pacingHealth.summaryTr}
+                    </span>
+
+                    {report.productionAudit.staleAnimations.count > 0 && (
+                      <span className="rounded border border-violet-400/40 bg-violet-500/15 px-2 py-0.5 text-violet-200">
+                        🎞️ {report.productionAudit.staleAnimations.count} bayat HTML animasyonu
+                      </span>
+                    )}
+
+                    {(() => {
+                      const mp4Info = manualMp4Audit || report.productionAudit?.renderedMp4;
+                      if (!mp4Info) return null;
+                      const badgeCls =
+                        mp4Info.status === 'ok'
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                          : mp4Info.status === 'fail'
+                            ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                            : mp4Info.status === 'warn'
+                              ? 'border-amber-400/35 bg-amber-500/10 text-amber-200'
+                              : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8]';
+                      return (
+                        <span className={`rounded border px-2 py-0.5 ${badgeCls}`}>
+                          📼 Final MP4: {mp4Info.summaryTr}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                </div>
+              )}
+
+              {/* v4.4-C: Safe Auto-Fix Autopilot Bar (Shown only when safe-fixable issues exist or a batch summary is active) */}
+              {(safeFixableCount > 0 || autoFixResult || batchRevertedMsg) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-950/15 px-4 py-2.5 text-xs">
+                  <div className="min-w-0 space-y-0.5">
+                    {autoFixResult ? (
+                      <>
+                        <div className="font-semibold text-emerald-200">
+                          🤖 {autoFixResult.summaryTr}
+                        </div>
+                        {autoFixResult.needsHumanReview.length > 0 && (
+                          <div className="text-[11px] text-amber-200/85">
+                            İnsan onayı bekleyen sahneler:{' '}
+                            {autoFixResult.needsHumanReview
+                              .slice(0, 4)
+                              .map((it) => `#${it.orderNumber}`)
+                              .join(', ')}
+                            {autoFixResult.needsHumanReview.length > 4 ? '…' : ''}
+                          </div>
+                        )}
+                      </>
+                    ) : batchRevertedMsg ? (
+                      <div className="font-medium text-sky-200">{batchRevertedMsg}</div>
+                    ) : (
+                      <div className="text-[#CBD5E1]">
+                        Yalnızca <strong className="text-emerald-200">%100 güvenli &amp; geri alınabilir</strong>{' '}
+                        bulgular (HTML yama + %75+ güvenli temiz arşiv adayı) otomatik düzeltilir.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {safeFixableCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={isAutoFixingSafe || isRunning}
+                        onClick={() => void handleRunSafeAutoFix()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isAutoFixingSafe ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wrench className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isAutoFixingSafe
+                            ? 'Güvenli Otopilot Çalışıyor...'
+                            : `🤖 Güvenli Olanları Otomatik Düzelt (${safeFixableCount})`}
+                        </span>
+                      </button>
+                    )}
+
+                    {autoFixResult && autoFixResult.previousSnapshots.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isRevertingBatch}
+                        onClick={() => void handleRevertBatchFix()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:opacity-50"
+                      >
+                        {isRevertingBatch ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        )}
+                        <span>↩️ Tüm Toplu Düzeltmeleri Geri Al</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Honest empty-issues state */}
               {sortedIssues.length === 0 ? (

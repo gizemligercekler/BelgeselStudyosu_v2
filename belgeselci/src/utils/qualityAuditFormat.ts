@@ -22,6 +22,8 @@ const CATEGORY_LABEL_TR: Record<QualityAuditCategory, string> = {
   turkish_text: 'Türkçe/Metin',
   visual_defect: 'Görsel Kusur',
   weak_match: 'Zayıf Eşleşme',
+  low_relevance: 'Düşük Alaka',
+  stale_animation: 'Bayat Animasyon',
   missing_media: 'Eksik Medya',
 };
 

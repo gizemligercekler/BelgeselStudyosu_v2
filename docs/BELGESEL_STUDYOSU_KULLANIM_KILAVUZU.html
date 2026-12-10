@@ -1,0 +1,1467 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.4-C)</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-soft: #111826;
+      --card: #141c2b;
+      --card-2: #182235;
+      --border: rgba(217, 155, 38, 0.22);
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --gold: #d99b26;
+      --gold-bright: #fde68a;
+      --gold-dim: rgba(217, 155, 38, 0.14);
+      --text: #eef2f8;
+      --muted: #94a3b8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #fb7185;
+      --sky: #38bdf8;
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(1200px 600px at 82% -10%, rgba(217, 155, 38, 0.12), transparent 60%),
+        radial-gradient(900px 500px at 10% 15%, rgba(56, 189, 248, 0.06), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.65;
+      font-size: 15px;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 270px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    /* Sticky Left Sidebar TOC */
+    aside.sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: rgba(11, 15, 23, 0.94);
+      border-right: 1px solid var(--border-subtle);
+      padding: 22px 16px 28px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 8px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+      margin-bottom: 14px;
+    }
+
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(217, 155, 38, 0.3), rgba(217, 155, 38, 0.08));
+      border: 1px solid rgba(217, 155, 38, 0.5);
+      display: grid;
+      place-items: center;
+      font-size: 18px;
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--gold-bright);
+      letter-spacing: 0.01em;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .toc-group-label {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: #64748b;
+      margin: 16px 10px 6px;
+    }
+
+    nav.toc a {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      margin: 2px 0;
+      border-radius: 9px;
+      color: #cbd5e1;
+      text-decoration: none;
+      font-size: 13px;
+      border: 1px solid transparent;
+      transition: background 0.16s, border-color 0.16s, color 0.16s;
+    }
+    nav.toc a:hover,
+    nav.toc a.active {
+      background: var(--gold-dim);
+      border-color: var(--border);
+      color: var(--gold-bright);
+    }
+
+    .offline-pill {
+      margin-top: 18px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(52, 211, 153, 0.08);
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      font-size: 11.5px;
+      color: #a7f3d0;
+    }
+
+    /* Main Content */
+    main.content {
+      max-width: 1080px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 26px 34px 80px;
+    }
+
+    .topbar-search {
+      position: sticky;
+      top: 12px;
+      z-index: 25;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      background: rgba(17, 24, 38, 0.94);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      margin-bottom: 24px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+    }
+
+    .topbar-search input {
+      flex: 1 1 260px;
+      background: #0b0f17;
+      border: 1px solid var(--border-subtle);
+      color: var(--text);
+      padding: 9px 13px;
+      border-radius: 9px;
+      font-size: 14px;
+      outline: none;
+    }
+    .topbar-search input:focus {
+      border-color: var(--gold);
+      box-shadow: 0 0 0 2px rgba(217, 155, 38, 0.2);
+    }
+
+    .search-meta {
+      font-size: 12px;
+      color: var(--gold-bright);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--gold-dim);
+      color: var(--gold-bright);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      transition: background 0.15s;
+    }
+    .btn:hover { background: rgba(217, 155, 38, 0.25); }
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--border-subtle);
+      color: var(--muted);
+    }
+    .btn-ghost:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+
+    /* Hero */
+    .hero {
+      background: linear-gradient(145deg, #141c2c, #0f1522);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px 30px;
+      margin-bottom: 28px;
+      position: relative;
+      overflow: hidden;
+    }
+    .hero-kicker {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.16em;
+      color: var(--gold);
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .hero h2 {
+      margin: 0 0 10px;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 30px;
+      line-height: 1.2;
+      color: #fff8e7;
+    }
+    .hero p {
+      margin: 0;
+      color: #cbd5e1;
+      max-width: 780px;
+      font-size: 15px;
+    }
+
+    .wise-note {
+      margin-top: 16px;
+      padding: 13px 16px;
+      border-left: 3px solid var(--gold);
+      background: rgba(217, 155, 38, 0.09);
+      border-radius: 0 10px 10px 0;
+      color: #fef3c7;
+      font-size: 13.5px;
+    }
+
+    section.chapter {
+      margin-top: 38px;
+      padding-top: 12px;
+    }
+    .chapter-head {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 10px;
+      margin-bottom: 18px;
+    }
+    .chapter-badge {
+      background: var(--gold-dim);
+      border: 1px solid var(--border);
+      color: var(--gold-bright);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 7px;
+    }
+    .chapter-head h2 {
+      margin: 0;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 24px;
+      color: #f8fafc;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      margin-bottom: 18px;
+    }
+    .card h3 {
+      margin: 0 0 10px;
+      font-size: 17px;
+      color: var(--gold-bright);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card p { margin: 0 0 10px; color: #d5dfec; }
+    .card p:last-child { margin-bottom: 0; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    /* SVG Diagram Container */
+    .diagram-box {
+      background: #0c121e;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin: 18px 0 22px;
+    }
+    .diagram-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--gold-bright);
+      margin-bottom: 10px;
+    }
+    .diagram-box svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 10px;
+    }
+    .diagram-legend {
+      margin-top: 12px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 8px;
+      font-size: 12.5px;
+      color: #cbd5e1;
+    }
+    .legend-item {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 8px;
+      padding: 7px 10px;
+    }
+    .legend-item strong { color: var(--gold-bright); }
+
+    /* Red Danger / Green Safe Boxes */
+    .danger-box {
+      background: rgba(244, 63, 94, 0.09);
+      border: 1px solid rgba(251, 113, 133, 0.42);
+      border-left: 4px solid #f43f5e;
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin: 16px 0;
+    }
+    .danger-box h4 {
+      margin: 0 0 8px;
+      color: #fda4af;
+      font-size: 15px;
+    }
+
+    .safe-box {
+      background: rgba(16, 185, 129, 0.09);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      border-left: 4px solid #10b981;
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin: 16px 0;
+    }
+    .safe-box h4 {
+      margin: 0 0 8px;
+      color: #6ee7b7;
+      font-size: 15px;
+    }
+
+    .colab-alert {
+      background: linear-gradient(135deg, rgba(217, 155, 38, 0.16), rgba(244, 63, 94, 0.12));
+      border: 1px solid rgba(251, 191, 36, 0.5);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin: 16px 0;
+    }
+
+    /* Checklist */
+    .checklist-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .progress-track {
+      height: 9px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      margin-bottom: 14px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #d99b26, #34d399);
+      transition: width 0.25s ease;
+    }
+    .checklist-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 8px;
+    }
+    .check-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 12px;
+      background: #0d1320;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .check-item:hover { border-color: var(--border); }
+    .check-item.done {
+      border-color: rgba(52, 211, 153, 0.4);
+      background: rgba(16, 185, 129, 0.08);
+    }
+    .check-item input {
+      margin-top: 3px;
+      accent-color: #d99b26;
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+    }
+    .check-item.done span {
+      text-decoration: line-through;
+      color: #94a3b8;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      margin: 10px 0;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+    th {
+      color: var(--gold-bright);
+      background: rgba(217, 155, 38, 0.08);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    code {
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      color: #fde68a;
+    }
+
+    /* FAQ Accordion */
+    details.faq-item {
+      background: var(--card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      margin-bottom: 10px;
+      overflow: hidden;
+    }
+    details.faq-item[open] {
+      border-color: var(--border);
+    }
+    details.faq-item summary {
+      cursor: pointer;
+      padding: 13px 16px;
+      font-weight: 600;
+      color: #f8fafc;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    details.faq-item summary::after {
+      content: "+";
+      color: var(--gold);
+      font-size: 18px;
+      font-weight: 700;
+    }
+    details.faq-item[open] summary::after { content: "−"; }
+    .faq-body {
+      padding: 0 16px 14px;
+      color: #cbd5e1;
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+      padding-top: 12px;
+      font-size: 14px;
+    }
+
+    .searchable.is-hidden { display: none !important; }
+
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.sidebar {
+        position: static;
+        height: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+      }
+      main.content { padding: 18px 16px 60px; }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <!-- Left Sticky TOC -->
+    <aside class="sidebar" aria-label="İçindekiler">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">🎬</div>
+        <div>
+          <h1>Belgesel Stüdyosu v2</h1>
+          <p>Bilge Kullanım Kılavuzu · v4.4-C</p>
+        </div>
+      </div>
+
+      <div class="toc-group-label">Ana Bölümler</div>
+      <nav class="toc" id="tocNav">
+        <a href="#bolum-a">🧭 A. 8 Adımlı Altın Yol Haritası</a>
+        <a href="#kontrol-listesi">✅ İnteraktif Proje Kontrol Listesi</a>
+        <a href="#bolum-b">🎛️ B. Ekran &amp; Düğme Sözlüğü</a>
+        <a href="#asla-basilmaz">🛑 Ne Zaman ASLA Basılmaz!</a>
+        <a href="#bolum-c">⚙️ C. Harness, Bot, SFX &amp; Colab</a>
+        <a href="#bolum-d">📈 D. 2026 YouTube &amp; Saygılı Merak</a>
+        <a href="#bolum-e">🩺 E. Bilge İlk Yardım (14 Çözüm)</a>
+      </nav>
+
+      <div class="toc-group-label">7 Ekran Diyagramı</div>
+      <nav class="toc">
+        <a href="#diyagram-1">① 8 Adımlı Boru Hattı</a>
+        <a href="#diyagram-2">② 01 Başlat &amp; Senaryo Mimarı</a>
+        <a href="#diyagram-3">③ 02 Stüdyo, Omni &amp; Sinema v5</a>
+        <a href="#diyagram-4">④ 03 Dışa Aktar &amp; 3-Fazlı ETA</a>
+        <a href="#diyagram-5">⑤ Yönetmen Asistanı (Ctrl+K)</a>
+        <a href="#diyagram-6">⑥ 8-Boyutlu QA &amp; Otopilot</a>
+        <a href="#diyagram-7">⑦ YouTube Yayın &amp; CTR Paketi</a>
+      </nav>
+
+      <div class="offline-pill">
+        <strong>%100 Çevrimdışı &amp; Güvenli</strong><br />
+        Dış CDN veya internet bağlantısı gerektirmez. Proje kontrol listeniz tarayıcınızda saklanır.
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="content">
+      <!-- Live Turkish Search Bar -->
+      <div class="topbar-search" role="search">
+        <input
+          id="guideSearch"
+          type="search"
+          placeholder="Kılavuzda anında ara... (ör. Omni, Colab, 409, nefes, LUFS, otopilot, kilitlenme)"
+          aria-label="Kullanım kılavuzunda ara"
+        />
+        <span class="search-meta" id="searchCount">Tüm bölümler görünür</span>
+        <button type="button" class="btn btn-ghost" id="clearSearchBtn">Temizle</button>
+      </div>
+
+      <!-- Hero -->
+      <header class="hero">
+        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.4-C Yönetmen Rehberi</div>
+        <h2>Sıfırdan Milyonluk YouTube Belgeseline: Kaybolmadan İlerleyen Bilge Rehber</h2>
+        <p>
+          Bu kılavuz, tek başınıza sinematik kalitede, dönemine sadık, yayın standardında (<code>-14.0 LUFS</code>,
+          <code>0.000s</code> senkron) belgeseller üretmeniz için hazırlandı. Her ekranın ne işe yaradığını, hangi düğmeye
+          ne zaman basmanız — ve <strong>ne zaman asla basmamanız</strong> — gerektiğini adım adım anlatır.
+        </p>
+        <div class="wise-note">
+          <strong>💡 Bilge Yönetmenin Altın Kuralı:</strong> Acele etmeyin; Stüdyo ağır işleri sizin yerinize otopilotla
+          yapar. Sizin göreviniz <em>hikâyenin ruhunu, dönem doğruluğunu ve final kalite onayını</em> korumaktır. Her
+          kritik adım geri alınabilir şekilde tasarlanmıştır.
+        </div>
+      </header>
+
+      <!-- =================================================================== -->
+      <!-- BÖLÜM A: 8 ADIMLI ALTIN YOL HARİTASI                                -->
+      <!-- =================================================================== -->
+      <section class="chapter" id="bolum-a">
+        <div class="chapter-head">
+          <span class="chapter-badge">BÖLÜM A</span>
+          <h2>Fikirden YouTube Yayınına 8 Adımlı Altın Yol Haritası</h2>
+        </div>
+
+        <!-- DIAGRAM 1: 8-Step Golden Pipeline -->
+        <div class="diagram-box searchable" id="diyagram-1">
+          <div class="diagram-title">
+            <span>Diyagram 1 — Fikirden YouTube Yayınına 8 Adımlı Altın Boru Hattı Haritası</span>
+            <span>Sıfır Kaybolma Akışı</span>
+          </div>
+          <svg viewBox="0 0 960 270" role="img" aria-label="8 Adımlı Belgesel Üretim Boru Hattı">
+            <defs>
+              <linearGradient id="gGold1" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#D99B26" stop-opacity="0.32" />
+                <stop offset="100%" stop-color="#1E293B" stop-opacity="0.95" />
+              </linearGradient>
+              <linearGradient id="gCard1" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#172234" />
+                <stop offset="100%" stop-color="#101826" />
+              </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="960" height="270" rx="12" fill="#0B0F17" />
+            <!-- Connecting Flow Lines -->
+            <path d="M 195 72 L 245 72 M 425 72 L 475 72 M 655 72 L 705 72" stroke="#D99B26" stroke-width="2.5" stroke-dasharray="5 4" />
+            <path d="M 800 112 L 800 135 L 115 135 L 115 156" fill="none" stroke="#D99B26" stroke-width="2.2" stroke-dasharray="5 4" />
+            <path d="M 195 202 L 245 202 M 425 202 L 475 202 M 655 202 L 705 202" stroke="#34D399" stroke-width="2.5" stroke-dasharray="5 4" />
+
+            <!-- Row 1: Steps 1-4 -->
+            <g>
+              <rect x="25" y="28" width="175" height="84" rx="10" fill="url(#gCard1)" stroke="#D99B26" stroke-opacity="0.6" />
+              <circle cx="44" cy="46" r="12" fill="#D99B26" /><text x="44" y="51" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">1</text>
+              <text x="64" y="50" fill="#FDE68A" font-size="12.5" font-weight="700">Senaryo Mimarı</text>
+              <text x="36" y="72" fill="#CBD5E1" font-size="11">4000 krk not + Kanca</text>
+              <text x="36" y="88" fill="#94A3B8" font-size="10.5">0-kota Neon High prompt</text>
+            </g>
+            <g>
+              <rect x="250" y="28" width="175" height="84" rx="10" fill="url(#gCard1)" stroke="#D99B26" stroke-opacity="0.6" />
+              <circle cx="269" cy="46" r="12" fill="#D99B26" /><text x="269" y="51" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">2</text>
+              <text x="289" y="50" fill="#FDE68A" font-size="12.5" font-weight="700">Seslendirme (TTS)</text>
+              <text x="261" y="72" fill="#CBD5E1" font-size="11">Bölüm öncesi 2.5-3sn</text>
+              <text x="261" y="88" fill="#6EE7B7" font-size="10.5">nefes boşluğu bırak!</text>
+            </g>
+            <g>
+              <rect x="480" y="28" width="175" height="84" rx="10" fill="url(#gCard1)" stroke="#D99B26" stroke-opacity="0.6" />
+              <circle cx="499" cy="46" r="12" fill="#D99B26" /><text x="499" y="51" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">3</text>
+              <text x="519" y="50" fill="#FDE68A" font-size="12.5" font-weight="700">01 Başlat &amp; Plan</text>
+              <text x="491" y="72" fill="#CBD5E1" font-size="11">input.mp3 + Deepgram</text>
+              <text x="491" y="88" fill="#94A3B8" font-size="10.5">Sahne Planı + Çıpa Kartı</text>
+            </g>
+            <g>
+              <rect x="710" y="28" width="225" height="84" rx="10" fill="url(#gCard1)" stroke="#D99B26" stroke-opacity="0.6" />
+              <circle cx="729" cy="46" r="12" fill="#D99B26" /><text x="729" y="51" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">4</text>
+              <text x="749" y="50" fill="#FDE68A" font-size="12.5" font-weight="700">02 Stüdyo &amp; Medya</text>
+              <text x="721" y="72" fill="#CBD5E1" font-size="11">Küratör + Nano Banana 3 Bot</text>
+              <text x="721" y="88" fill="#94A3B8" font-size="10.5">HTTP 409 Sıfır Duble Kalkanı</text>
+            </g>
+
+            <!-- Row 2: Steps 5-8 -->
+            <g>
+              <rect x="25" y="158" width="175" height="84" rx="10" fill="url(#gCard1)" stroke="#38BDF8" stroke-opacity="0.6" />
+              <circle cx="44" cy="176" r="12" fill="#38BDF8" /><text x="44" y="181" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">5</text>
+              <text x="64" y="180" fill="#BAE6FD" font-size="12.5" font-weight="700">Sinema v5 &amp; Omni</text>
+              <text x="36" y="202" fill="#CBD5E1" font-size="11">5'li HTML Arketipleri</text>
+              <text x="36" y="218" fill="#94A3B8" font-size="10.5">Omni 1.2 Flash 8sn Video</text>
+            </g>
+            <g>
+              <rect x="250" y="158" width="175" height="84" rx="10" fill="url(#gCard1)" stroke="#34D399" stroke-opacity="0.65" />
+              <circle cx="269" cy="176" r="12" fill="#34D399" /><text x="269" y="181" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">6</text>
+              <text x="289" y="180" fill="#A7F3D0" font-size="12.5" font-weight="700">8-Boyutlu Adli QA</text>
+              <text x="261" y="202" fill="#CBD5E1" font-size="11">Güvenli Otopilot Düzelt</text>
+              <text x="261" y="218" fill="#94A3B8" font-size="10.5">1 Tık Toplu Geri Al</text>
+            </g>
+            <g>
+              <rect x="480" y="158" width="175" height="84" rx="10" fill="url(#gCard1)" stroke="#34D399" stroke-opacity="0.65" />
+              <circle cx="499" cy="176" r="12" fill="#34D399" /><text x="499" y="181" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">7</text>
+              <text x="519" y="180" fill="#A7F3D0" font-size="12.5" font-weight="700">03 Dışa Aktar</text>
+              <text x="491" y="202" fill="#CBD5E1" font-size="11">3-Fazlı Dürüst Render</text>
+              <text x="491" y="218" fill="#94A3B8" font-size="10.5">-14 LUFS + Ambience/SFX</text>
+            </g>
+            <g>
+              <rect x="710" y="158" width="225" height="84" rx="10" fill="url(#gGold1)" stroke="#FDE68A" stroke-opacity="0.8" />
+              <circle cx="729" cy="176" r="12" fill="#FDE68A" /><text x="729" y="181" text-anchor="middle" fill="#0B0F17" font-size="12" font-weight="700">8</text>
+              <text x="749" y="180" fill="#FFFBEB" font-size="12.5" font-weight="700">YouTube Paketi &amp; Yayın</text>
+              <text x="721" y="202" fill="#FEF3C7" font-size="11">5 Saygılı Başlık + 3 Kapak</text>
+              <text x="721" y="218" fill="#FDE68A" font-size="10.5">00:00 Damgalar · 0 Hashtag</text>
+            </g>
+          </svg>
+          <div class="diagram-legend">
+            <div class="legend-item"><strong>①–④ Hazırlık &amp; Görselleştirme:</strong> Senaryo, nefesli seslendirme, transkript ve sıfır-duble medya kurulumu.</div>
+            <div class="legend-item"><strong>⑤–⑥ Sinema &amp; Müfettişlik:</strong> Sinema v5 animasyonlar, Omni 1.2 altın videolar ve 8-boyutlu adli son kontrol.</div>
+            <div class="legend-item"><strong>⑦–⑧ Yayın &amp; CTR:</strong> Donmasız 3-fazlı broadcast render, 0-kota final MP4 ölçümü ve YouTube paketi.</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card searchable">
+            <h3>🎙️ Altın TTS Sırrı: Bölüm Öncesi 2.5–3 Saniye Nefes!</h3>
+            <p>
+              Senaryoyu dış seslendirme aracına (ElevenLabs, Google TTS vb.) verirken her <strong>BÖLÜM 2, BÖLÜM 3...</strong>
+              başlığından hemen önce <strong>2.5–3 saniyelik sessizlik/nefes</strong> bırakın.
+            </p>
+            <p>
+              Neden? <code>render_v2.py</code> sessizlik vadisini otomatik yakalayıp bölüm kartını tam kelimenin bittiği
+              nefes boşluğuna yerleştirir ve fon müziğini o boşlukta <code>+3.5 dB</code> sinematik nefesle yükseltir.
+            </p>
+          </div>
+          <div class="card searchable">
+            <h3>🧭 Dönem Çıpa Kartı Neden Bu Kadar Önemli?</h3>
+            <p>
+              Stüdyo evrenseldir: Göbeklitepe, Baal mitolojisi, Osmanlı, kuantum fiziği veya güncel siyaset — tek bir
+              konuya kilitli değildir. Proje başında oluşan <code>EraAnchorSheet</code> tüm küratör, video ve QA
+              motorlarına "hangi kıyafet/mimari serbest, hangisi yasak" anayasasını verir.
+            </p>
+          </div>
+        </div>
+
+        <!-- Interactive LocalStorage Checklist -->
+        <div class="card searchable" id="kontrol-listesi">
+          <div class="checklist-header">
+            <h3 style="margin:0;">✅ İnteraktif Belgesel Üretim Kontrol Listesi (Tarayıcıda Saklanır)</h3>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="search-meta" id="checklistStatus">0 / 12 tamamlandı</span>
+              <button type="button" class="btn btn-ghost" id="resetChecklistBtn">Listeyi Sıfırla</button>
+            </div>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="checklistBar"></div></div>
+          <div class="checklist-list" id="checklistContainer">
+            <label class="check-item"><input type="checkbox" data-check="c1" /><span>1. Senaryo Mimarı'nda konu + en fazla 4000 karakter araştırma notumu girdim.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c2" /><span>2. TTS Sağlık Şeridi onaylandı; her bölüm başı öncesi 2.5–3 sn nefes bıraktım.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c3" /><span>3. <code>input.mp3</code> yüklendi, Deepgram transkript + Sahne Planı oluşturuldu.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c4" /><span>4. Kişisel medya arşivim + <code>AIStudioBot</code> (<code>Nano Banana 3</code>) eksik görselleri tamamladı.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c5" /><span>5. En güçlü 3–6 sahne için <code>🎞️ Omni 1.2 Video</code> (16:9, 8 sn) üretildi.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c6" /><span>6. Özel <code>custom_html</code> Sinema v5 animasyonlarının tamamı MP4'e render edildi (0 bayat animasyon).</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c7" /><span>7. <strong>🔍 8-Boyutlu Adli Son Kontrol</strong> çalıştırıldı; Üretim &amp; Ses Sağlığı şeridi yeşil.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c8" /><span>8. Güvenli Otopilot çalıştırıldı ve insan onayı bekleyen sahneler gözden geçirildi.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c9" /><span>9. <code>03 Dışa Aktar</code>'da fon müziği + Intro/Outro + Atmosfer FX ayarları doğrulandı.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c10" /><span>10. Final 1080p render tamamlandı; 0-kota <strong>Final MP4 Ölç</strong> (-14 LUFS &amp; 0-drift) geçti.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c11" /><span>11. <strong>📦 YouTube Paketi</strong> ile 00:00 damgalar, 5 Saygılı Merak başlık ve 3 kapak üretildi.</span></label>
+            <label class="check-item"><input type="checkbox" data-check="c12" /><span>12. Colab L4 kullandıysam <code>Runtime → Disconnect and delete runtime</code> ile kapattım!</span></label>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- BÖLÜM B: EKRAN EKRAN & DÜĞME DÜĞME SÖZLÜK                           -->
+      <!-- =================================================================== -->
+      <section class="chapter" id="bolum-b">
+        <div class="chapter-head">
+          <span class="chapter-badge">BÖLÜM B</span>
+          <h2>Ekran Ekran &amp; Düğme Düğme Sözlük + Koruma Kalkanı</h2>
+        </div>
+
+        <!-- DIAGRAM 2: 01 Başlat + Senaryo Mimarı -->
+        <div class="diagram-box searchable" id="diyagram-2">
+          <div class="diagram-title">
+            <span>Diyagram 2 — 01 Başlat &amp; ✍️ Senaryo Mimarı Ekranı</span>
+            <span>İlk Adım Masası</span>
+          </div>
+          <svg viewBox="0 0 960 295" role="img" aria-label="01 Başlat ve Senaryo Mimarı Arayüz Diyagramı">
+            <rect x="0" y="0" width="960" height="295" rx="12" fill="#0B0F17" />
+            <!-- Top Nav Mock -->
+            <rect x="16" y="14" width="928" height="36" rx="8" fill="#131924" stroke="#334155" stroke-opacity="0.6" />
+            <rect x="28" y="21" width="94" height="22" rx="6" fill="#D99B26" fill-opacity="0.22" stroke="#D99B26" />
+            <text x="75" y="36" text-anchor="middle" fill="#FDE68A" font-size="11.5" font-weight="700">01 Başlat</text>
+            <text x="165" y="36" fill="#94A3B8" font-size="11.5">02 Stüdyo</text>
+            <text x="255" y="36" fill="#94A3B8" font-size="11.5">03 Dışa Aktar</text>
+            <rect x="795" y="21" width="136" height="22" rx="6" fill="#1E293B" stroke="#475569" />
+            <text x="863" y="36" text-anchor="middle" fill="#CBD5E1" font-size="11">⚙️ Menü ▾ · 📖 Kılavuz</text>
+
+            <!-- Left Panel: Senaryo Mimarı -->
+            <rect x="16" y="62" width="540" height="218" rx="10" fill="#141C2B" stroke="#D99B26" stroke-opacity="0.45" />
+            <text x="32" y="86" fill="#FDE68A" font-size="13.5" font-weight="700">✍️ Evrensel Belgesel Senaryo Mimarı</text>
+            <!-- Callout 1: 4000 krk notes -->
+            <rect x="32" y="98" width="508" height="58" rx="8" fill="#0B0F17" stroke="#334155" />
+            <text x="44" y="117" fill="#94A3B8" font-size="11">Araştırma / Tarihsel Bilgi / Alternatif Teori &amp; Komplo Notları (maks 4000 krk)</text>
+            <text x="44" y="136" fill="#CBD5E1" font-size="11">"Göbeklitepe T-dikilitaşları, astronomik hizalanma, akademik kaynaklar..."</text>
+            <circle cx="524" cy="112" r="11" fill="#D99B26" /><text x="524" y="116" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">1</text>
+
+            <!-- Callout 2: 0-quota Neon High Prompt -->
+            <rect x="32" y="166" width="246" height="36" rx="8" fill="#D99B26" />
+            <text x="155" y="188" text-anchor="middle" fill="#0B0F17" font-size="11.5" font-weight="700">📋 0-Kota Neon High Prompt Kopyala</text>
+            <circle cx="266" cy="172" r="11" fill="#FDE68A" stroke="#0B0F17" /><text x="266" y="176" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">2</text>
+
+            <rect x="290" y="166" width="250" height="36" rx="8" fill="#1E293B" stroke="#D99B26" stroke-opacity="0.5" />
+            <text x="415" y="188" text-anchor="middle" fill="#FDE68A" font-size="11.5" font-weight="600">✨ Stüdyo İçi Üret (Hydrogen → Colab)</text>
+
+            <!-- Callout 3: TTS Health Strip -->
+            <rect x="32" y="214" width="508" height="52" rx="8" fill="#064E3B" fill-opacity="0.32" stroke="#34D399" stroke-opacity="0.5" />
+            <text x="44" y="234" fill="#6EE7B7" font-size="11.5" font-weight="700">🎙️ TTS Sağlık Şeridi: 1.980 kelime · ~14.5 dk · 5 Bölüm · Temiz TTS Kopyala</text>
+            <text x="44" y="253" fill="#A7F3D0" font-size="10.5">İpucu: Seslendirmede her BÖLÜM öncesi 2.5–3 sn nefes boşluğu bırakın.</text>
+            <circle cx="524" cy="230" r="11" fill="#34D399" /><text x="524" y="234" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">3</text>
+
+            <!-- Right Panel: Upload & Advanced Drawer -->
+            <rect x="572" y="62" width="372" height="218" rx="10" fill="#141C2B" stroke="#334155" />
+            <text x="588" y="86" fill="#F1F5F9" font-size="13.5" font-weight="700">🎧 Ses Yükle &amp; Hızlı Başlat</text>
+            <rect x="588" y="100" width="340" height="62" rx="8" fill="#0B0F17" stroke="#D99B26" stroke-dasharray="5 4" />
+            <text x="758" y="127" text-anchor="middle" fill="#FDE68A" font-size="12" font-weight="700">input.mp3 / .wav Sürükle &amp; Bırak</text>
+            <text x="758" y="146" text-anchor="middle" fill="#94A3B8" font-size="10.5">Deepgram Nova-3 transkript + otomatik bölüm algılama</text>
+
+            <rect x="588" y="176" width="340" height="40" rx="8" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.45" />
+            <text x="604" y="200" fill="#BAE6FD" font-size="11.5" font-weight="600">▾ Gelişmiş Ayarlar Çekmecesi (Varsayılan Kapalı)</text>
+            <circle cx="912" cy="196" r="11" fill="#38BDF8" /><text x="912" y="200" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">4</text>
+
+            <text x="588" y="238" fill="#94A3B8" font-size="11">• Kişisel medya klasörü &amp; proje slug seçimi</text>
+            <text x="588" y="256" fill="#94A3B8" font-size="11">• Akıllı yeniden başlatma (mevcut sahneyi korur)</text>
+          </svg>
+          <div class="diagram-legend">
+            <div class="legend-item"><strong>① 4000 Karakter Not Alanı:</strong> Akademik kaynaklar, tartışmalı teoriler ve özel vurgu notlarınız burada birleşir.</div>
+            <div class="legend-item"><strong>② 0-Kota Neon High Prompt:</strong> API harcamadan kopyalayıp AI Studio'da en güçlü modelle senaryo üretebilirsiniz.</div>
+            <div class="legend-item"><strong>③ TTS Sağlık Şeridi:</strong> Kelime sayısı, tahmini süre ve seslendirmeye hazır temiz metni tek tıkla verir.</div>
+            <div class="legend-item"><strong>④ Gelişmiş Çekmece:</strong> Günlük akışı sade tutmak için kapalı başlar; gerekirse proje ayarları buradan açılır.</div>
+          </div>
+        </div>
+
+        <!-- DIAGRAM 3: 02 Stüdyo + Omni 1.2 + YZ Resim Değiştir + Sinema v5 -->
+        <div class="diagram-box searchable" id="diyagram-3">
+          <div class="diagram-title">
+            <span>Diyagram 3 — 02 Stüdyo, 🎞️ Omni 1.2 Video, YZ Resim Değiştir &amp; 5'li Sinema v5</span>
+            <span>Yönetmen Kurgu Masası</span>
+          </div>
+          <svg viewBox="0 0 960 315" role="img" aria-label="02 Stüdyo, Omni 1.2 Video ve 5li Sinema v5 Diyagramı">
+            <rect x="0" y="0" width="960" height="315" rx="12" fill="#0B0F17" />
+            <!-- Top Toolbar -->
+            <rect x="16" y="14" width="928" height="44" rx="8" fill="#131924" stroke="#334155" />
+            <rect x="28" y="23" width="142" height="26" rx="6" fill="#D99B26" fill-opacity="0.2" stroke="#D99B26" />
+            <text x="99" y="40" text-anchor="middle" fill="#FDE68A" font-size="11.5" font-weight="700">✨ Yönetmen (Ctrl+K)</text>
+            <rect x="180" y="23" width="154" height="26" rx="6" fill="#0EA5E9" fill-opacity="0.18" stroke="#38BDF8" />
+            <text x="257" y="40" text-anchor="middle" fill="#BAE6FD" font-size="11.5" font-weight="700">🎞️ Omni 1.2 Video</text>
+            <circle cx="326" cy="24" r="10" fill="#38BDF8" /><text x="326" y="28" text-anchor="middle" fill="#0B0F17" font-size="10.5" font-weight="700">3</text>
+            <rect x="346" y="23" width="166" height="26" rx="6" fill="#10B981" fill-opacity="0.18" stroke="#34D399" />
+            <text x="429" y="40" text-anchor="middle" fill="#A7F3D0" font-size="11.5" font-weight="700">🕵️ Adli Son Kontrol</text>
+            <rect x="524" y="23" width="180" height="26" rx="6" fill="#1E293B" stroke="#475569" />
+            <text x="614" y="40" text-anchor="middle" fill="#CBD5E1" font-size="11">📊 Ritim Radarı: 0 Uzun Blok</text>
+            <circle cx="696" cy="24" r="10" fill="#D99B26" /><text x="696" y="28" text-anchor="middle" fill="#0B0F17" font-size="10.5" font-weight="700">1</text>
+
+            <!-- Scene Cards Row -->
+            <rect x="16" y="72" width="300" height="142" rx="10" fill="#141C2B" stroke="#D99B26" stroke-opacity="0.55" />
+            <text x="30" y="94" fill="#FDE68A" font-size="12" font-weight="700">Sahne #04 · ai_image (11.2 sn)</text>
+            <rect x="30" y="102" width="272" height="58" rx="6" fill="#0B0F17" stroke="#334155" />
+            <text x="166" y="135" text-anchor="middle" fill="#94A3B8" font-size="11">[16:9 Nano Banana 3 Görsel Önizleme]</text>
+            <rect x="30" y="170" width="142" height="30" rx="6" fill="#D99B26" fill-opacity="0.22" stroke="#D99B26" />
+            <text x="101" y="189" text-anchor="middle" fill="#FDE68A" font-size="11" font-weight="700">🔄 YZ Resim Değiştir</text>
+            <circle cx="164" cy="172" r="10" fill="#D99B26" /><text x="164" y="176" text-anchor="middle" fill="#0B0F17" font-size="10.5" font-weight="700">2</text>
+            <rect x="180" y="170" width="122" height="30" rx="6" fill="#1E293B" stroke="#475569" />
+            <text x="241" y="189" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Arşivden Seç (0 Duble)</text>
+
+            <rect x="330" y="72" width="300" height="142" rx="10" fill="#141C2B" stroke="#38BDF8" stroke-opacity="0.55" />
+            <text x="344" y="94" fill="#BAE6FD" font-size="12" font-weight="700">Sahne #05 · ai_video (8.0 sn Omni 1.2)</text>
+            <rect x="344" y="102" width="272" height="58" rx="6" fill="#082F49" fill-opacity="0.45" stroke="#38BDF8" stroke-opacity="0.4" />
+            <text x="480" y="128" text-anchor="middle" fill="#E0F2FE" font-size="11" font-weight="600">Image-to-Video · 1080p · 16:9 · 8 sn</text>
+            <text x="480" y="146" text-anchor="middle" fill="#7DD3FC" font-size="10">System Instructions KAPALI · 0-Loop</text>
+            <text x="344" y="189" fill="#94A3B8" font-size="11">Altın sahne seçici en güçlü kanca anlarını önerir</text>
+
+            <rect x="644" y="72" width="300" height="142" rx="10" fill="#141C2B" stroke="#A78BFA" stroke-opacity="0.6" />
+            <text x="658" y="94" fill="#DDD6FE" font-size="12" font-weight="700">Sahne #06 · custom_html (Sinema v5)</text>
+            <rect x="658" y="102" width="272" height="58" rx="6" fill="#1E1B4B" fill-opacity="0.5" stroke="#A78BFA" stroke-opacity="0.45" />
+            <text x="794" y="128" text-anchor="middle" fill="#EDE9FE" font-size="11" font-weight="600">1080p 30fps Deterministik window.setTime(t)</text>
+            <text x="794" y="146" text-anchor="middle" fill="#C4B5FD" font-size="10">0 Math.random() · %8 Güvenli Çerçeve</text>
+            <text x="658" y="189" fill="#94A3B8" font-size="11">Düz 2D çıkartma yok · Müze/Editoryal derinlik</text>
+
+            <!-- Bottom Strip: 5 Cinema v5 Archetypes -->
+            <rect x="16" y="228" width="928" height="72" rx="10" fill="#111827" stroke="#A78BFA" stroke-opacity="0.4" />
+            <circle cx="38" cy="249" r="11" fill="#A78BFA" /><text x="38" y="253" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">4</text>
+            <text x="58" y="253" fill="#EDE9FE" font-size="12.5" font-weight="700">5'li Sinema v5 Animasyon Arketipleri (Her Tür Belgesele Evrensel):</text>
+            <rect x="30" y="264" width="170" height="24" rx="6" fill="#1E293B" /><text x="115" y="280" text-anchor="middle" fill="#FDE68A" font-size="11">1. Kronoloji / Zaman Tüneli</text>
+            <rect x="210" y="264" width="170" height="24" rx="6" fill="#1E293B" /><text x="295" y="280" text-anchor="middle" fill="#FDE68A" font-size="11">2. Coğrafi / Rota Haritası</text>
+            <rect x="390" y="264" width="170" height="24" rx="6" fill="#1E293B" /><text x="475" y="280" text-anchor="middle" fill="#FDE68A" font-size="11">3. Karşılaştırma &amp; Ölçek</text>
+            <rect x="570" y="264" width="175" height="24" rx="6" fill="#1E293B" /><text x="657" y="280" text-anchor="middle" fill="#FDE68A" font-size="11">4. Arşiv / Belge Vurgusu</text>
+            <rect x="755" y="264" width="175" height="24" rx="6" fill="#1E293B" /><text x="842" y="280" text-anchor="middle" fill="#FDE68A" font-size="11">5. Atmosferik Siluet HUD</text>
+          </svg>
+          <div class="diagram-legend">
+            <div class="legend-item"><strong>① Ritim Radarı:</strong> 35 saniyeden uzun kesintisiz statik fotoğraf bloğu oluştuğunda sizi uyarır.</div>
+            <div class="legend-item"><strong>② YZ Resim Değiştir:</strong> Tek bir sahnenin görselini <code>Nano Banana 3</code> ile dönem uyumlu yeniden üretir.</div>
+            <div class="legend-item"><strong>③ 🎞️ Omni 1.2 Video:</strong> En kritik sahneleri 8 sn 1080p sinematik videoya (Image-to-Video) dönüştürür.</div>
+            <div class="legend-item"><strong>④ 5'li Sinema v5 Arketipleri:</strong> Çizgi-film 2D çıkartma olmadan katmanlı müze estetiğinde hareketli grafikler üretir.</div>
+          </div>
+        </div>
+
+        <!-- DIAGRAM 4: 03 Dışa Aktar + 3-Fazlı İlerleme + Müzik Promptu -->
+        <div class="diagram-box searchable" id="diyagram-4">
+          <div class="diagram-title">
+            <span>Diyagram 4 — 03 Dışa Aktar (3 Kartlı Sinema Masası + Dürüst 3-Fazlı ETA + 🎼 Müzik Promptu)</span>
+            <span>Broadcast Final Masası</span>
+          </div>
+          <svg viewBox="0 0 960 300" role="img" aria-label="03 Dışa Aktar 3 Kartlı Masa ve 3 Fazlı ETA Diyagramı">
+            <rect x="0" y="0" width="960" height="300" rx="12" fill="#0B0F17" />
+            <!-- Card 1: Render + 3-Phase ETA -->
+            <rect x="16" y="18" width="928" height="132" rx="10" fill="#141C2B" stroke="#D99B26" stroke-opacity="0.65" />
+            <circle cx="38" cy="40" r="11" fill="#D99B26" /><text x="38" y="44" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">1</text>
+            <text x="58" y="44" fill="#FDE68A" font-size="13.5" font-weight="700">KART 1 — Tek Tık 1080p Final Render (Windows Donma Korumalı)</text>
+            <rect x="755" y="26" width="174" height="28" rx="7" fill="#D99B26" />
+            <text x="842" y="44" text-anchor="middle" fill="#0B0F17" font-size="11.5" font-weight="700">▶ Final Render Başlat</text>
+
+            <!-- 3-Phase Progress Bar -->
+            <rect x="30" y="64" width="900" height="72" rx="8" fill="#090D14" stroke="#334155" />
+            <text x="44" y="84" fill="#F1F5F9" font-size="11.5" font-weight="600">Faz 1/3 — Sahne Render (93/102)  ·  [Faz 1/3]</text>
+            <text x="916" y="84" text-anchor="end" fill="#FDE68A" font-size="11.5" font-weight="700">Kalan ~04:12 · Tahmini bitiş 15:48  |  %68.4</text>
+            <!-- Track with 3 phase zones -->
+            <rect x="44" y="96" width="648" height="12" rx="6" fill="#1E293B" />
+            <rect x="44" y="96" width="590" height="12" rx="6" fill="#D99B26" />
+            <rect x="696" y="96" width="112" height="12" rx="6" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.4" />
+            <rect x="812" y="96" width="104" height="12" rx="6" fill="#1E293B" stroke="#34D399" stroke-opacity="0.4" />
+            <text x="44" y="124" fill="#FDE68A" font-size="10">Faz 1: Sahne Render (0% → 75%)</text>
+            <text x="696" y="124" fill="#7DD3FC" font-size="10">Faz 2: Birleştirme (75→88%)</text>
+            <text x="812" y="124" fill="#6EE7B7" font-size="10">Faz 3: Ses/Mux (88→100%)</text>
+
+            <!-- Card 2 & Card 3 -->
+            <rect x="16" y="164" width="456" height="120" rx="10" fill="#141C2B" stroke="#D99B26" stroke-opacity="0.4" />
+            <circle cx="38" cy="186" r="11" fill="#38BDF8" /><text x="38" y="190" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">2</text>
+            <text x="58" y="190" fill="#FDE68A" font-size="13" font-weight="700">KART 2 — Kanal Intro/Outro &amp; 🎵 Fon Müziği</text>
+            <text x="32" y="214" fill="#CBD5E1" font-size="11.5">• Intro Yerleşimi: Başlangıçta veya Kanca Sonrası (After-Hook)</text>
+            <text x="32" y="233" fill="#CBD5E1" font-size="11.5">• -14 LUFS Broadcast + Anlatıcıda otomatik müzik kısma (Sidechain)</text>
+            <rect x="32" y="246" width="236" height="26" rx="6" fill="#D99B26" fill-opacity="0.2" stroke="#D99B26" />
+            <text x="150" y="263" text-anchor="middle" fill="#FDE68A" font-size="11" font-weight="700">🎼 Müzik Promptu (Lyria / Suno / Udio)</text>
+
+            <rect x="488" y="164" width="456" height="120" rx="10" fill="#141C2B" stroke="#34D399" stroke-opacity="0.4" />
+            <circle cx="510" cy="186" r="11" fill="#34D399" /><text x="510" y="190" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">3</text>
+            <text x="530" y="190" fill="#A7F3D0" font-size="13" font-weight="700">KART 3 — Altyazı, Bölüm Kartı &amp; Atmosfer Ses</text>
+            <text x="504" y="214" fill="#CBD5E1" font-size="11.5">• Kinetik Altyazı + Bölüm Nefesi (2.5s / 3.0s) + Atmosfer FX</text>
+            <text x="504" y="233" fill="#CBD5E1" font-size="11.5">• Ambience (7) + Micro-SFX (4) + Olay SFX otomatik yerleşimi</text>
+            <rect x="504" y="246" width="220" height="26" rx="6" fill="#064E3B" fill-opacity="0.45" stroke="#34D399" />
+            <text x="614" y="263" text-anchor="middle" fill="#A7F3D0" font-size="11" font-weight="700">📂 Çıktı Klasörünü Aç (0-Drift MP4)</text>
+            <circle cx="716" cy="249" r="10" fill="#FDE68A" /><text x="716" y="253" text-anchor="middle" fill="#0B0F17" font-size="10.5" font-weight="700">4</text>
+          </svg>
+          <div class="diagram-legend">
+            <div class="legend-item"><strong>① Dürüst 3-Fazlı ETA:</strong> 93/102 sahnede %68.4 gösterir (sahte %99 yok!); bitiş saati asla geçmişte kalmaz.</div>
+            <div class="legend-item"><strong>② 🎼 Müzik Promptu:</strong> 200Hz–4kHz insan sesini boğmayan enstrümantal Lyria/Suno/Udio promptu üretir.</div>
+            <div class="legend-item"><strong>③ Atmosfer &amp; Broadcast Ses:</strong> Tüm ortam, geçiş ve olay seslerini -14.0 LUFS standardında harmanlar.</div>
+            <div class="legend-item"><strong>④ Doğrulanmış %100:</strong> Çubuk ancak final MP4 diske yazılıp doğrulandığında %100 olur.</div>
+          </div>
+        </div>
+
+        <!-- DIAGRAM 5: Yönetmen Komut Asistanı (Ctrl+K) -->
+        <div class="diagram-box searchable" id="diyagram-5">
+          <div class="diagram-title">
+            <span>Diyagram 5 — ✨ Yönetmen Komut Asistanı (Ctrl+K)</span>
+            <span>0-Kota Doğal Türkçe Kumanda</span>
+          </div>
+          <svg viewBox="0 0 960 220" role="img" aria-label="Yönetmen Komut Asistanı Ctrl+K Diyagramı">
+            <rect x="0" y="0" width="960" height="220" rx="12" fill="#0B0F17" />
+            <rect x="110" y="18" width="740" height="184" rx="12" fill="#141C2B" stroke="#D99B26" stroke-opacity="0.65" />
+            <!-- Search Input -->
+            <rect x="130" y="34" width="700" height="42" rx="9" fill="#0B0F17" stroke="#D99B26" />
+            <circle cx="152" cy="55" r="11" fill="#D99B26" /><text x="152" y="59" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">1</text>
+            <text x="174" y="59" fill="#F8FAFC" font-size="13">"Bölüm nefesini 2.5 sn yap, atmosferi sinematik aç ve sahne 12'ye git"</text>
+            <!-- Action Chips -->
+            <rect x="130" y="90" width="222" height="50" rx="8" fill="#111827" stroke="#34D399" stroke-opacity="0.45" />
+            <circle cx="148" cy="108" r="10" fill="#34D399" /><text x="148" y="112" text-anchor="middle" fill="#0B0F17" font-size="10.5" font-weight="700">2</text>
+            <text x="166" y="112" fill="#A7F3D0" font-size="11.5" font-weight="700">0-Kota Anında Eylem</text>
+            <text x="142" y="130" fill="#94A3B8" font-size="10.5">Bölüm nefesi · FX · Intro · Sahne atla</text>
+
+            <rect x="368" y="90" width="222" height="50" rx="8" fill="#111827" stroke="#38BDF8" stroke-opacity="0.45" />
+            <circle cx="386" cy="108" r="10" fill="#38BDF8" /><text x="386" y="112" text-anchor="middle" fill="#0B0F17" font-size="10.5" font-weight="700">3</text>
+            <text x="404" y="112" fill="#BAE6FD" font-size="11.5" font-weight="700">Şeffaf Önizleme</text>
+            <text x="380" y="130" fill="#94A3B8" font-size="10.5">Hangi ayar değişecek anında görünür</text>
+
+            <rect x="606" y="90" width="224" height="50" rx="8" fill="#111827" stroke="#FDE68A" stroke-opacity="0.45" />
+            <circle cx="624" cy="108" r="10" fill="#FDE68A" /><text x="624" y="112" text-anchor="middle" fill="#0B0F17" font-size="10.5" font-weight="700">4</text>
+            <text x="642" y="112" fill="#FDE68A" font-size="11.5" font-weight="700">↩️ 1 Tık Geri Al</text>
+            <text x="618" y="130" fill="#94A3B8" font-size="10.5">Beğenmezseniz anında eski hâline döner</text>
+
+            <text x="130" y="176" fill="#94A3B8" font-size="11.5">Kısayol: Herhangi bir ekranda <tspan fill="#FDE68A" font-weight="700">Ctrl+K</tspan> tuşlarına basın — menülerde ayar aramakla vakit kaybetmeyin.</text>
+          </svg>
+          <div class="diagram-legend">
+            <div class="legend-item"><strong>① Türkçe Komut Kutusu:</strong> Günlük Türkçe ile komut yazın; karmaşık ayar ekranlarını gezmeye gerek yok.</div>
+            <div class="legend-item"><strong>② 0-Kota Deterministik İşlem:</strong> Standart komutlar API kullanmadan milisaniyeler içinde uygulanır.</div>
+            <div class="legend-item"><strong>③–④ Önizleme &amp; Geri Al:</strong> Her eylem neyi değiştirdiğini gösterir ve tek tıkla geri alınabilir.</div>
+          </div>
+        </div>
+
+        <!-- DIAGRAM 6: 8-Boyutlu Adli Son Kontrol & Güvenli Otopilot -->
+        <div class="diagram-box searchable" id="diyagram-6">
+          <div class="diagram-title">
+            <span>Diyagram 6 — 🔍 8-Boyutlu Adli Son Kontrol &amp; 🤖 Güvenli Otomatik Düzeltme Otopilotu</span>
+            <span>2 Katmanlı Güven Kalkanı</span>
+          </div>
+          <svg viewBox="0 0 960 310" role="img" aria-label="8-Boyutlu Adli Son Kontrol ve Güvenli Otopilot Diyagramı">
+            <rect x="0" y="0" width="960" height="310" rx="12" fill="#0B0F17" />
+            <!-- Strip 1: Production & Audio Health -->
+            <rect x="16" y="16" width="928" height="68" rx="10" fill="#131924" stroke="#D99B26" stroke-opacity="0.55" />
+            <circle cx="38" cy="38" r="11" fill="#D99B26" /><text x="38" y="42" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">1</text>
+            <text x="58" y="42" fill="#FDE68A" font-size="12.5" font-weight="700">🎬 Üretim &amp; Ses Sağlığı (0 Kota)</text>
+            <rect x="30" y="54" width="175" height="22" rx="5" fill="#064E3B" fill-opacity="0.5" /><text x="117" y="69" text-anchor="middle" fill="#6EE7B7" font-size="10.5">🎙️ Ses: OK · 🎵 BGM: OK</text>
+            <rect x="215" y="54" width="215" height="22" rx="5" fill="#064E3B" fill-opacity="0.5" /><text x="322" y="69" text-anchor="middle" fill="#6EE7B7" font-size="10.5">🌿 Ambience 7/7 · Micro 4/4</text>
+            <rect x="440" y="54" width="180" height="22" rx="5" fill="#78350F" fill-opacity="0.5" /><text x="530" y="69" text-anchor="middle" fill="#FDE68A" font-size="10.5">⏱️ Ritim: 35s+ Uyarı Yok</text>
+            <rect x="630" y="54" width="300" height="22" rx="5" fill="#1E293B" stroke="#34D399" stroke-opacity="0.4" /><text x="780" y="69" text-anchor="middle" fill="#A7F3D0" font-size="10.5">📼 Final MP4: Drift 0.01s · -14.1 LUFS · 0 Siyah</text>
+
+            <!-- Strip 2: 2-Frame Vision Inspection -->
+            <rect x="16" y="98" width="928" height="62" rx="10" fill="#141C2B" stroke="#38BDF8" stroke-opacity="0.45" />
+            <circle cx="38" cy="129" r="11" fill="#38BDF8" /><text x="38" y="133" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">2</text>
+            <text x="58" y="122" fill="#BAE6FD" font-size="12.5" font-weight="700">8 Boyutlu Adli Tarama (Hydrogen → Colab qwen4:latest · Flash KESİN YASAK)</text>
+            <text x="58" y="143" fill="#CBD5E1" font-size="11">Anakronizm · İkonografi · Türkçe/İ-I · Düşük Alaka (low_relevance) · Video 2 Kare (%20+%75) · Bayat HTML · Ses · Final MP4</text>
+
+            <!-- Strip 3: 2-Tier Safety Shield -->
+            <rect x="16" y="174" width="452" height="118" rx="10" fill="#064E3B" fill-opacity="0.26" stroke="#34D399" stroke-opacity="0.6" />
+            <circle cx="38" cy="196" r="11" fill="#34D399" /><text x="38" y="200" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">3</text>
+            <text x="58" y="200" fill="#6EE7B7" font-size="13" font-weight="700">🟢 Güvenli Otomatik Düzeltme (Safe Tier)</text>
+            <text x="32" y="224" fill="#D1FAE5" font-size="11.5">✓ custom_html yama + katı HTML bütünlük doğrulaması</text>
+            <text x="32" y="244" fill="#D1FAE5" font-size="11.5">✓ Yalnızca güven ≥ %75, dönem-uyumlu, kullanılmamış aday</text>
+            <text x="32" y="264" fill="#D1FAE5" font-size="11.5">✓ Bayat HTML'ler 0-kota yeniden render listesine alınır</text>
+
+            <rect x="484" y="174" width="460" height="118" rx="10" fill="#78350F" fill-opacity="0.22" stroke="#FBBF24" stroke-opacity="0.6" />
+            <circle cx="506" cy="196" r="11" fill="#FBBF24" /><text x="506" y="200" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">4</text>
+            <text x="526" y="200" fill="#FDE68A" font-size="13" font-weight="700">🟡 İnsan Onayı + ↩️ Atomik Toplu Geri Al</text>
+            <text x="500" y="224" fill="#FEF3C7" font-size="11.5">• Güven &lt; %75 görseller ASLA rastgele değiştirilmez</text>
+            <text x="500" y="244" fill="#FEF3C7" font-size="11.5">• Anlatım sesi, fon müziği ve proje sıfırlamaya dokunulmaz</text>
+            <rect x="500" y="256" width="256" height="24" rx="6" fill="#0284C7" fill-opacity="0.3" stroke="#38BDF8" />
+            <text x="628" y="272" text-anchor="middle" fill="#BAE6FD" font-size="11" font-weight="700">↩️ Tüm Toplu Düzeltmeleri Geri Al (1 Tık)</text>
+          </svg>
+          <div class="diagram-legend">
+            <div class="legend-item"><strong>① Üretim Sağlığı (0 Kota):</strong> Tek bakışta ses, BGM, Ambience/Micro-SFX, ritim ve final MP4 ölçümünü gösterir.</div>
+            <div class="legend-item"><strong>② Çift Kare Video Denetimi:</strong> Video sahnelerinden hem %20 hem %75 karesi alınarak AI deformasyonu yakalanır.</div>
+            <div class="legend-item"><strong>③ Safe Tier Otopilot:</strong> Yalnızca %75+ güvenli temiz adayları ve doğrulanan HTML yamalarını uygular.</div>
+            <div class="legend-item"><strong>④ 1 Tık Toplu Geri Al:</strong> Otopilotun dokunduğu tüm sahneler <code>batchId</code> ile birebir eski hâline döner.</div>
+          </div>
+        </div>
+
+        <!-- DIAGRAM 7: YouTube Yayın & CTR Paketi -->
+        <div class="diagram-box searchable" id="diyagram-7">
+          <div class="diagram-title">
+            <span>Diyagram 7 — 📦 YouTube Yayın &amp; CTR Paketi</span>
+            <span>Saygılı Merak · 0 Hashtag</span>
+          </div>
+          <svg viewBox="0 0 960 245" role="img" aria-label="YouTube Yayın ve CTR Paketi Diyagramı">
+            <rect x="0" y="0" width="960" height="245" rx="12" fill="#0B0F17" />
+            <rect x="16" y="16" width="222" height="212" rx="10" fill="#141C2B" stroke="#D99B26" stroke-opacity="0.55" />
+            <circle cx="38" cy="38" r="11" fill="#D99B26" /><text x="38" y="42" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">1</text>
+            <text x="58" y="42" fill="#FDE68A" font-size="12.5" font-weight="700">00:00 Bölüm Damgaları</text>
+            <text x="30" y="72" fill="#A7F3D0" font-size="11" font-family="monospace">00:00 Giriş ve Kanca</text>
+            <text x="30" y="92" fill="#CBD5E1" font-size="11" font-family="monospace">02:14 İlk Kazı İzleri</text>
+            <text x="30" y="112" fill="#CBD5E1" font-size="11" font-family="monospace">06:48 Taş Çemberler</text>
+            <text x="30" y="132" fill="#CBD5E1" font-size="11" font-family="monospace">11:20 Bilimsel Bulgular</text>
+            <text x="30" y="168" fill="#94A3B8" font-size="10.5">Intro &amp; bölüm nefesine</text>
+            <text x="30" y="184" fill="#94A3B8" font-size="10.5">0.000s tam hizalı!</text>
+
+            <rect x="252" y="16" width="222" height="212" rx="10" fill="#141C2B" stroke="#38BDF8" stroke-opacity="0.55" />
+            <circle cx="274" cy="38" r="11" fill="#38BDF8" /><text x="274" y="42" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">2</text>
+            <text x="294" y="42" fill="#BAE6FD" font-size="12.5" font-weight="700">5 Saygılı Merak Başlığı</text>
+            <text x="266" y="74" fill="#CBD5E1" font-size="11">• A/B testine hazır 5 seçenek</text>
+            <text x="266" y="96" fill="#CBD5E1" font-size="11">• 50–65 karakter mobil uyum</text>
+            <text x="266" y="118" fill="#6EE7B7" font-size="11">• Sıfır sansasyon / clickbait</text>
+            <text x="266" y="140" fill="#6EE7B7" font-size="11">• Demonetizasyon kalkanı</text>
+            <text x="266" y="184" fill="#94A3B8" font-size="10.5">Bilimsel &amp; onurlu merak dili</text>
+
+            <rect x="488" y="16" width="222" height="212" rx="10" fill="#141C2B" stroke="#FBBF24" stroke-opacity="0.55" />
+            <circle cx="510" cy="38" r="11" fill="#FBBF24" /><text x="510" y="42" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">3</text>
+            <text x="530" y="42" fill="#FDE68A" font-size="12.5" font-weight="700">3 Nano Banana 3 Kapak</text>
+            <text x="502" y="74" fill="#CBD5E1" font-size="11">• 16:9 yüksek kontrast kadraj</text>
+            <text x="502" y="96" fill="#CBD5E1" font-size="11">• En fazla 2–4 kelime metin</text>
+            <text x="502" y="118" fill="#CBD5E1" font-size="11">• Yüz/odak + derin ışık</text>
+            <text x="502" y="140" fill="#FDE68A" font-size="11">• Doğrudan AIStudioBot hazır</text>
+
+            <rect x="724" y="16" width="220" height="212" rx="10" fill="#141C2B" stroke="#34D399" stroke-opacity="0.55" />
+            <circle cx="746" cy="38" r="11" fill="#34D399" /><text x="746" y="42" text-anchor="middle" fill="#0B0F17" font-size="11" font-weight="700">4</text>
+            <text x="766" y="42" fill="#A7F3D0" font-size="12.5" font-weight="700">0 Hashtag + Kaynakça</text>
+            <text x="738" y="74" fill="#CBD5E1" font-size="11">• İlk 2 satır SEO kancası</text>
+            <text x="738" y="96" fill="#FDA4AF" font-size="11" font-weight="700">• 0 Hashtag (#) yasağı</text>
+            <text x="738" y="118" fill="#CBD5E1" font-size="11">• 5–7 gerçek akademik kaynak</text>
+            <text x="738" y="140" fill="#6EE7B7" font-size="11">• Sabitlenmiş yorum sorusu</text>
+          </svg>
+        </div>
+
+        <!-- Button Dictionary Table -->
+        <div class="card searchable">
+          <h3>🔘 Temel Düğme Sözlüğü</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Düğme / Özellik</th>
+                <th>Konum</th>
+                <th>Ne Zaman Basılır?</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>🔍 Hızlı Lokal Ön-Tarama (0 Kota)</strong></td>
+                <td>Adli Son Kontrol Penceresi</td>
+                <td>Her düzenlemeden sonra sınırsız basın. Eksik medya, bayat HTML, ses, ritim ve MP4 sağlığını sıfır maliyetle ölçer.</td>
+              </tr>
+              <tr>
+                <td><strong>✨ Tam YZ + Lokal Denetim</strong></td>
+                <td>Adli Son Kontrol Penceresi</td>
+                <td>Tüm görsel ve videolar yerleştiğinde, final render'dan hemen önce 1 kez çalıştırın.</td>
+              </tr>
+              <tr>
+                <td><strong>🤖 Güvenli Olanları Otomatik Düzelt</strong></td>
+                <td>Adli Son Kontrol Penceresi</td>
+                <td>QA raporunda yeşil güvenli bulgu çıktığında basın; yalnızca HTML yamaları ve %75+ güvenli arşiv adayları atanır.</td>
+              </tr>
+              <tr>
+                <td><strong>↩️ Tüm Toplu Düzeltmeleri Geri Al</strong></td>
+                <td>Adli Son Kontrol Penceresi</td>
+                <td>Otopilotun yaptığı değişikliği beğenmediyseniz tek tıkla tüm sahneleri eski hâline döndürün.</td>
+              </tr>
+              <tr>
+                <td><strong>🎞️ Omni 1.2 Video</strong></td>
+                <td>02 Stüdyo</td>
+                <td>Belgeselin en çarpıcı 3–6 sahnesini 8 sn sinematik videoya yükseltmek için kullanın.</td>
+              </tr>
+              <tr>
+                <td><strong>🎼 Müzik Promptu</strong></td>
+                <td>03 Dışa Aktar · Kart 2</td>
+                <td>Anlatıcı sesini (200Hz–4kHz) boğmayan özel enstrümantal fon müziği üretmek için kullanın.</td>
+              </tr>
+              <tr>
+                <td><strong>▶ Final Render Başlat</strong></td>
+                <td>03 Dışa Aktar · Kart 1</td>
+                <td>QA temizlenip ses/müzik seçildikten sonra son 1080p MP4 çıktısı için basın.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- RED PROTECTION BOXES -->
+        <div class="danger-box searchable" id="asla-basilmaz">
+          <h4>🛑 Ne Zaman ASLA Basılmaz! (Kırmızı Koruma Kutusu)</h4>
+          <ul style="margin:6px 0 0 18px;padding:0;color:#ffe4e6;">
+            <li><strong>«Plan &amp; Medyayı Sıfırla» / «Her Şeyi Temizle» (⚙️ Menü):</strong> Emek verdiğiniz bir projede yalnızca sahne görseli değiştirmek istiyorsanız <strong>ASLA basmayın!</strong> Tek sahne için <code>YZ Resim Değiştir</code> veya <code>Temiz Aday Öner</code> kullanın.</li>
+            <li><strong>Final Render Çalışırken Bilgisayarı Uykuya Almayın:</strong> v4.4-C Windows kilitlenme koruması sayesinde arayüzünüz akıcı kalır, normal işlerinize devam edebilirsiniz; ancak bilgisayarı uykuya almak FFmpeg sürecini keser.</li>
+            <li><strong>Yasaklı Flash Modeline Geçmeyin:</strong> Stüdyo <code>allowFlashFallback: false</code> korumasını varsayılan tutar. Hydrogen yoğun olduğunda ucuz Flash modeline geçmek yerine Colab L4 (<code>qwen4:latest</code>) yedeğini kullanın.</li>
+            <li><strong><code>projects/</code> ve <code>media-library/</code> Klasörlerini Render Sırasında Elle Taşımayın:</strong> Arşiv bütünlüğü ve sıfır-duble kaydı bu klasör yollarına bağlıdır.</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- BÖLÜM C: 8'Lİ HARNESS, BOT, SFX, OPENCV & COLAB TASARRUF            -->
+      <!-- =================================================================== -->
+      <section class="chapter" id="bolum-c">
+        <div class="chapter-head">
+          <span class="chapter-badge">BÖLÜM C</span>
+          <h2>8'li Harness, AIStudioBot, SFX Kütüphanesi, OpenCV &amp; Colab L4 Rehberi</h2>
+        </div>
+
+        <div class="card searchable">
+          <h3>🧠 8'li Evrensel Harness Envanteri (<code>harnesses/</code>)</h3>
+          <p>Her aşama kendi dar ve keskin anayasasıyla çalışır; token israfı olmaz ve kalite standart kalır:</p>
+          <table>
+            <thead>
+              <tr><th>#</th><th>Dosya</th><th>Görevi</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>01</td><td><code>01_era_anchor.md</code></td><td>Dinamik Dönem &amp; Alan Çıpa Kartı (<code>EraAnchorSheet</code>)</td></tr>
+              <tr><td>02</td><td><code>02_scene_planner.md</code></td><td>İlk Sahne Planlaması &amp; Sinema v5 Master Kuralları</td></tr>
+              <tr><td>03</td><td><code>03_curator.md</code></td><td>Medya Küratörü, Eleme Matrisi &amp; <code>Nano Banana 3</code> Yönlendirmesi</td></tr>
+              <tr><td>04</td><td><code>04_qa_auditor.md</code></td><td>8-Boyutlu Adli Son Kontrol (düşük alaka + 2-kare video + tipografi)</td></tr>
+              <tr><td>05</td><td><code>05_script_architect.md</code></td><td>Evrensel Belgesel Senaryo Mimarı</td></tr>
+              <tr><td>06</td><td><code>06_youtube_packager.md</code></td><td>YouTube Yayın &amp; CTR Paketi (Saygılı Merak · 0 Hashtag)</td></tr>
+              <tr><td>07</td><td><code>07_video_director.md</code></td><td><code>Gemini Omni 1.2 Flash</code> 16:9 Altın Sahne Video Promptu</td></tr>
+              <tr><td>08</td><td><code>08_music_director.md</code></td><td>Belgesel Müziği Yönetmeni (Lyria/Suno/Udio · 200Hz–4kHz Koruma)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-2">
+          <div class="card searchable">
+            <h3>🤖 AIStudioBot Motor Sırası (<code>AIStudioBot/</code>)</h3>
+            <p>Chrome CDP (<code>127.0.0.1:9222</code>) üzerinden çalışır. Önce <code>chrome_baslat.bat</code> açılır:</p>
+            <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
+              <li><strong>Görsel Önceliği:</strong> 1) <code>Nano Banana 3</code> → 2) <code>Nano Banana 2.1</code> → 3) <code>gemini.google.com/app</code>.</li>
+              <li><strong>Video Modu (<code>--mode video</code>):</strong> <code>Gemini Omni 1.2 Flash</code>, <code>16:9</code>, <code>1080p</code>, <code>8 sn</code>, Image-to-Video öncelikli, <strong>System instructions kapalı</strong>.</li>
+            </ul>
+          </div>
+
+          <div class="card searchable">
+            <h3>🔊 <code>sfx-library/</code> Ses Düzeni (3 Katman)</h3>
+            <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
+              <li><code>sfx-library/ambience/</code>: <strong>7 ortam yatağı</strong> (rüzgar, çöl, taş mağara, yağmur, kalabalık, su, ateş/gece).</li>
+              <li><code>sfx-library/</code> (kök): <strong>4 Micro-SFX</strong> (geçiş whoosh, zarif chime, daktilo/tick, yumuşak riser).</li>
+              <li><code>sfx-library/events/</code>: Anlatımdaki özel olaylara (gök gürültüsü, kılıç, kalabalık vb.) otomatik oturan olay sesleri.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card searchable">
+          <h3>🎞️ <code>opencv-python</code> &amp; Windows Kilitlenme Koruması (v4.4-C)</h3>
+          <p>
+            Fotoğraflardaki yumuşak Ken Burns kamera hareketleri <code>opencv-python</code> (<code>cv2</code>) ile alt-piksel
+            hassasiyetinde hesaplanır (kurulum: <code>pip install opencv-python numpy</code>). v4.4-C itibarıyla
+            <code>render_v2.py</code> başlarken <code>OMP_NUM_THREADS=1</code>, <code>OPENBLAS_NUM_THREADS=1</code>,
+            <code>cv2.setNumThreads(1)</code> ve <code>cv2.ocl.setUseOpenCL(False)</code> kilitlerini otomatik uygular;
+            worker sayısını güvenli tavanda tutar ve Windows'ta alt FFmpeg süreçlerini
+            <code>BELOW_NORMAL_PRIORITY_CLASS</code> önceliğinde çalıştırır. Böylece render sürerken bilgisayarınız
+            <strong>asla kilitlenmez!</strong>
+          </p>
+        </div>
+
+        <div class="colab-alert searchable">
+          <h3 style="margin:0 0 8px;color:#fde68a;">⚡ Colab L4 (<code>qwen4:latest</code>) Kredi Tasarruf Rehberi</h3>
+          <p style="margin:0 0 8px;color:#fef3c7;">
+            Ana LLM rotanız <code>gemini-4-hydrogen</code> → <code>Colab qwen4:latest</code> şeklindedir. Hydrogen yoğun
+            olduğunda Stüdyo otomatik olarak 90 saniyelik devre kesiciyle Colab L4 GPU'ya geçer.
+          </p>
+          <p style="margin:0;color:#ffe4e6;font-weight:700;">
+            🛑 İŞİNİZ BİTİNCE ASLA UNUTMAYIN: Google Colab üst menüsünden
+            <code>Runtime → Disconnect and delete runtime</code> seçeneğine tıklayın! Tarayıcı sekmesini kapatmak GPU
+            sayacını durdurmaz — bu tek tık kredilerinizi korur.
+          </p>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- BÖLÜM D: 2026 YOUTUBE ALGORİTMASI & SAYGILI MERAK KALKANI           -->
+      <!-- =================================================================== -->
+      <section class="chapter" id="bolum-d">
+        <div class="chapter-head">
+          <span class="chapter-badge">BÖLÜM D</span>
+          <h2>2026 YouTube Algoritması &amp; Saygılı Merak / Demonetizasyon Kalkanı</h2>
+        </div>
+
+        <div class="grid-2">
+          <div class="card searchable">
+            <h3>🎯 İlk 30 Saniye &amp; Görsel Ritim</h3>
+            <p>
+              2026 YouTube algoritması tıklama oranından (CTR) çok <strong>izleme memnuniyetine (AVD + geri dönüş)</strong>
+              ödül verir. İlk 30 saniyede doğrudan gizemi/soruyu açın, introyu <em>Kanca Sonrası (After-Hook)</em> moduna
+              alın ve Ritim Radarı'nın <code>35+ sn</code> statik blok uyarısına mutlaka kulak verin.
+            </p>
+          </div>
+          <div class="card searchable">
+            <h3>🛡️ Saygılı Merak &amp; 0 Hashtag Kuralı</h3>
+            <p>
+              Başlıklarda bağıran büyük harf, yalan vaat ve korku/şiddet tetikleyicisi kullanmayın — bunlar sarı dolar
+              (sınırlı reklam) riskini büyütür. Açıklama kutusunda <strong>0 hashtag (<code>#</code>)</strong>, temiz
+              <code>00:00</code> bölüm damgaları ve <strong>5–7 gerçek kaynak</strong> otorite sinyali verir.
+            </p>
+          </div>
+        </div>
+
+        <div class="safe-box searchable">
+          <h4>✅ Yayın Öncesi 4 Broadcast Altın Standardı (0-Kota Otomatik Ölçüm)</h4>
+          <p style="margin:0;color:#d1fae5;">
+            1) Ses-Video kayması <code>≤ 0.05 sn</code> · 2) Yayın yüksekliği <code>-14.0 ± 1.5 LUFS</code> ·
+            3) True Peak <code>≤ -1.0 dBTP</code> (telefonda/TV'de cızırtı yok) · 4) İntro/outro dışında
+            <code>0</code> beklenmedik siyah kare. <strong>Final MP4 Ölç</strong> düğmesi dördünü birden 0 kotayla doğrular.
+          </p>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- BÖLÜM E: BİR ŞEY TERS GİDERSE? BİLGE İLK YARDIM REHBERİ (14 ÇÖZÜM)  -->
+      <!-- =================================================================== -->
+      <section class="chapter" id="bolum-e">
+        <div class="chapter-head">
+          <span class="chapter-badge">BÖLÜM E</span>
+          <h2>"Bir Şey Ters Giderse?" Bilge İlk Yardım Rehberi (14 Gerçek Sorun → Anında Çözüm)</h2>
+        </div>
+
+        <details class="faq-item searchable" open>
+          <summary>1. Final render sırasında Windows ağırlaşıyor veya donuyor gibi oluyorsa ne yapmalıyım?</summary>
+          <div class="faq-body">
+            v4.4-C ile <code>render_v2.py</code> artık OpenCV'yi tek iş parçacığına (<code>cv2.setNumThreads(1)</code>) kilitler,
+            sub-pixel modda worker sayısını en fazla 2'de tutar ve alt FFmpeg süreçlerini <code>BELOW_NORMAL_PRIORITY_CLASS</code>
+            ile çalıştırır. Yine de 8 GB RAM'li eski bir cihazdaysanız arka plandaki fazla Chrome sekmelerini kapatın veya
+            render'ı <code>--workers 1</code> ile çalıştırın.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>2. Render ilerleme çubuğu %68'de yavaş ilerliyor veya 20 saniyedir yeni log gelmiyorsa?</summary>
+          <div class="faq-body">
+            Bu normal ve dürüsttür! Faz 1 (Sahne Render) toplam çubuğun <code>0%–75%</code> dilimini kapsar (ör. 93/102
+            sahnede <code>%68.4</code>). Ağır bir video veya broadcast ses mastering aşamasında 20 saniyeden fazla yeni satır
+            gelmezse arayüz geçmişte kalmış sahte bir bitiş saati göstermek yerine dürüstçe
+            <strong>"Aktif aşama işleniyor · Geçen MM:SS"</strong> bilgisini gösterir.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>3. Hydrogen 503 / 429 hatası verdi ve «Flash Onayı Gerekiyor» uyarısı çıktı.</summary>
+          <div class="faq-body">
+            Stüdyo sizi koruduğu için izniniz olmadan düşük kaliteli Flash modeline düşmedi. Çözüm: Colab L4 not defterinizi
+            açıp tünel URL'sini Ayarlar'a girin (otomatik <code>qwen4:latest</code> yedeğine geçer) veya 2–3 dakika bekleyip
+            denetimi kaldığı yerden tekrar başlatın.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>4. «HTTP 409 — Bu medya projede zaten kullanılıyor» uyarısı alıyorum.</summary>
+          <div class="faq-body">
+            Bu bir hata değil, <strong>Sıfır Duble Kalkanı</strong>dır! İzleyici aynı fotoğrafı iki farklı sahnede görünce
+            videodan çıkar. Çözüm: <code>🖼️ Temiz Aday Öner</code> düğmesi yalnızca projede hiç kullanılmamış adayları
+            listeler; oradan seçin ya da <code>YZ Resim Değiştir</code> ile yeni kare üretin.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>5. Güvenli Otomatik Düzeltme Otopilotu bazı sahneleri neden değiştirmedi?</summary>
+          <div class="faq-body">
+            Otopilotun 2 katmanlı kalkanı vardır: Bir görsel adayının güven skoru <strong>%75 altındaysa</strong> asla
+            rastgele görsel atamaz; o sahneyi <code>İnsan Onayı Bekleyenler</code> listesine ayırır. Böylece belgeseliniz
+            asla alakasız fotoğraflarla bozulmaz.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>6. Otopilotun yaptığı toplu düzeltmeyi beğenmedim, eski hâline nasıl dönerim?</summary>
+          <div class="faq-body">
+            Adli Son Kontrol penceresindeki <strong>↩️ Tüm Toplu Düzeltmeleri Geri Al</strong> düğmesine tek tıkla basın.
+            Hem <code>timeline.json</code> hem de yamalanmış <code>custom_html</code> dosyaları atomik yedekten birebir eski
+            hâline geri yüklenir.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>7. «Bayat Animasyon (stale_animation)» uyarısı ne demek?</summary>
+          <div class="faq-body">
+            Bir sahnenin <code>custom_html</code> kodu güncellenmiş (örneğin İngilizce etiket Türkçeye çevrilmiş), ancak
+            <code>motion-engine</code> ile yeni MP4 önizlemesi henüz üretilmemiş demektir. O sahnede 0 LLM kotasıyla
+            animasyonu yeniden render etmeniz yeterlidir.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>8. İslam / dinî içerikli animasyonda «boş çember» kritik uyarısı çıktı.</summary>
+          <div class="faq-body">
+            Bazı HTML şablonları Hilal &amp; Yıldız yerine yanlışlıkla içi boş <code>&lt;circle&gt;</code> çizebilir.
+            Adli Müfettiş bunu 0 kotayla anında yakalar; <strong>🔧 YZ ile HTML Düzelt</strong> veya
+            <strong>🤖 Güvenli Otopilot</strong> tek tıkla gerçek vektörel Hilal &amp; Yıldız SVG'sine dönüştürür.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>9. AI video klibinde eriyen el/yüz veya stil kopuşu çıktı.</summary>
+          <div class="faq-body">
+            v4.4-C video sahnelerinden hem <code>%20</code> hem <code>%75</code> karesini alıp kontrol eder. Sorunlu
+            video sahnesini <code>02 Stüdyo</code>'da temiz bir <code>Nano Banana 3</code> fotoğrafına döndürebilir veya
+            <code>Omni 1.2 Flash</code> ile başlangıç karesi (Image-to-Video) vererek yeniden üretebilirsiniz.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>10. «BÖLÜM 2+ başlık hizalama uyarısı» görüyorum.</summary>
+          <div class="faq-body">
+            Bölüm başlık metninizle ses kaydındaki okunan kelimeler tam eşleşmiyor veya başlangıç saniyesi kaymış olabilir.
+            <code>03 Dışa Aktar → Kart 3 → Bölüm Başlıkları</code> listesinden ilgili bölümün saniyesini sesin nefes
+            boşluğuna kaydırın.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>11. Final MP4 ölçümünde ses yüksekliği -14 LUFS dışında veya siyah kare çıktı.</summary>
+          <div class="faq-body">
+            <code>03 Dışa Aktar</code>'da raw ses kopyalama kapalıyken (varsayılan Broadcast Master açık) tekrar render
+            alın. Siyah kare varsa raporun gösterdiği saniyedeki sahneye gidip bozuk/0-byte medyayı değiştirin.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>12. AIStudioBot Chrome'a bağlanamıyor (port 9222 hatası).</summary>
+          <div class="faq-body">
+            Tüm açık Chrome pencerelerini kapatın, ardından <code>AIStudioBot/chrome_baslat.bat</code> dosyasına çift
+            tıklayın. Özel bot profili <code>127.0.0.1:9222</code> portunda açıldığında bot otomatik bağlanacaktır.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>13. «opencv-python bulunamadı» uyarısı veya fotoğraflarda mikro titreşim varsa?</summary>
+          <div class="faq-body">
+            Komut satırında <code>pip install opencv-python numpy</code> çalıştırın. Kurulumdan sonra <code>render_v2.py</code>
+            otomatik olarak kayan-nokta (floating-point) alt-piksel kamera motoruna geçer ve tüm mikro titremeler biter.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>14. Colab GPU kredim hızla tükeniyor — neyi unutuyorum?</summary>
+          <div class="faq-body">
+            Sekmeyi kapatmak Colab L4 GPU'yu kapatmaz! Her çalışma sonunda mutlaka Colab üst menüsünden
+            <strong><code>Runtime → Disconnect and delete runtime</code></strong> tıklayın.
+          </div>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      // 1) Turkish-aware live search & filter
+      const searchInput = document.getElementById('guideSearch');
+      const clearBtn = document.getElementById('clearSearchBtn');
+      const searchCount = document.getElementById('searchCount');
+      const searchables = Array.from(document.querySelectorAll('.searchable'));
+
+      function foldTr(text) {
+        return String(text || '')
+          .toLocaleLowerCase('tr-TR')
+          .replace(/ı/g, 'i')
+          .replace(/ğ/g, 'g')
+          .replace(/ü/g, 'u')
+          .replace(/ş/g, 's')
+          .replace(/ö/g, 'o')
+          .replace(/ç/g, 'c')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+
+      function applySearch() {
+        const q = foldTr(searchInput.value);
+        if (!q) {
+          searchables.forEach((el) => el.classList.remove('is-hidden'));
+          searchCount.textContent = 'Tüm bölümler görünür';
+          return;
+        }
+        const terms = q.split(' ').filter(Boolean);
+        let visible = 0;
+        searchables.forEach((el) => {
+          const hay = foldTr(el.textContent);
+          const matched = terms.every((t) => hay.includes(t));
+          el.classList.toggle('is-hidden', !matched);
+          if (matched) {
+            visible += 1;
+            if (el.tagName === 'DETAILS') el.open = true;
+          }
+        });
+        searchCount.textContent = visible + ' / ' + searchables.length + ' eşleşme';
+      }
+
+      searchInput.addEventListener('input', applySearch);
+      clearBtn.addEventListener('click', function () {
+        searchInput.value = '';
+        applySearch();
+        searchInput.focus();
+      });
+
+      // 2) Persistent localStorage Interactive Project Checklist
+      const STORAGE_KEY = 'belgesel_studyosu_v44c_checklist';
+      const checkboxes = Array.from(document.querySelectorAll('#checklistContainer input[type="checkbox"]'));
+      const statusEl = document.getElementById('checklistStatus');
+      const barEl = document.getElementById('checklistBar');
+      const resetBtn = document.getElementById('resetChecklistBtn');
+
+      function loadChecklist() {
+        let saved = {};
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) saved = JSON.parse(raw) || {};
+        } catch (e) {
+          saved = {};
+        }
+        checkboxes.forEach((cb) => {
+          const id = cb.getAttribute('data-check');
+          cb.checked = Boolean(id && saved[id]);
+          cb.closest('.check-item').classList.toggle('done', cb.checked);
+        });
+        updateChecklistUi();
+      }
+
+      function saveChecklist() {
+        const data = {};
+        checkboxes.forEach((cb) => {
+          const id = cb.getAttribute('data-check');
+          if (id) data[id] = cb.checked;
+          cb.closest('.check-item').classList.toggle('done', cb.checked);
+        });
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        } catch (e) {
+          // ignore storage quota errors
+        }
+        updateChecklistUi();
+      }
+
+      function updateChecklistUi() {
+        const total = checkboxes.length;
+        const done = checkboxes.filter((cb) => cb.checked).length;
+        const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+        statusEl.textContent = done + ' / ' + total + ' tamamlandı (%' + pct + ')';
+        barEl.style.width = pct + '%';
+      }
+
+      checkboxes.forEach((cb) => cb.addEventListener('change', saveChecklist));
+      resetBtn.addEventListener('click', function () {
+        checkboxes.forEach((cb) => {
+          cb.checked = false;
+        });
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+        } catch (e) {
+          // ignore
+        }
+        saveChecklist();
+      });
+
+      loadChecklist();
+    })();
+  </script>
+</body>
+</html>

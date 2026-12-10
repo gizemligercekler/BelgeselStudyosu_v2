@@ -763,6 +763,8 @@ export type QualityAuditCategory =
   | 'turkish_text'
   | 'visual_defect'
   | 'weak_match'
+  | 'low_relevance'
+  | 'stale_animation'
   | 'missing_media';
 
 export type QualityAuditScope = 'all' | 'custom_and_ai' | 'selected';
@@ -819,6 +821,121 @@ export interface QualityAuditStats {
   dismissedCount: number;
 }
 
+export interface RenderedOutputMp4CheckItem {
+  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames';
+  labelTr: string;
+  status: 'ok' | 'warn' | 'fail' | 'skipped';
+  detailTr: string;
+}
+
+export interface RenderedOutputMp4Audit {
+  status: 'ok' | 'warn' | 'fail' | 'skipped';
+  reason?: string;
+  filePath?: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  videoDurationSec?: number;
+  audioDurationSec?: number;
+  avDriftSec?: number;
+  integratedLufs?: number | null;
+  truePeakDbtp?: number | null;
+  blackSegments?: Array<{ startSec: number; endSec: number; durationSec: number }>;
+  checks: RenderedOutputMp4CheckItem[];
+  summaryTr: string;
+}
+
+export interface ProductionAuditStaleAnimationEntry {
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+  reason: 'needs_rerender' | 'html_newer_than_mp4' | 'unrendered_mp4';
+  detailTr: string;
+}
+
+export interface ProductionAuditSummary {
+  checkedAt: string;
+  audioHealth: {
+    status: 'ok' | 'warn' | 'fail';
+    hasNarrationAudio: boolean;
+    narrationFile?: string;
+    hasSelectedMusic: boolean;
+    selectedMusicName?: string;
+    chapterCount: number;
+    chapterTwoPlusCount: number;
+    alignedChapterTwoPlusCount: number;
+    chapterAlignmentStatus: 'ok' | 'warn' | 'not_applicable';
+    warnings: string[];
+  };
+  sfxForecast: {
+    ambienceCount: number;
+    ambienceTotal: number;
+    microSfxCount: number;
+    microSfxTotal: number;
+    eventsCount: number;
+    status: 'ok' | 'warn';
+    detailTr: string;
+  };
+  pacingHealth: {
+    status: 'ok' | 'warn';
+    maxStaticRunSec: number;
+    longStaticSceneIndices: number[];
+    summaryTr: string;
+  };
+  staleAnimations: {
+    count: number;
+    scenes: ProductionAuditStaleAnimationEntry[];
+  };
+  renderedMp4?: RenderedOutputMp4Audit;
+}
+
+export interface SafeAutoFixBatchSnapshot {
+  sceneIndex: number;
+  orderNumber: number;
+  fixKind: 'html' | 'media';
+  previousHtml?: string;
+  previousCustomHtmlPath?: string | null;
+  previousInlineHtml?: string | null;
+  previousRenderedPath?: string | null;
+  previousMedia?: QaSceneMediaSnapshot;
+  appliedDescriptionTr: string;
+}
+
+export interface QaAutoFixSafeResponse {
+  ok: boolean;
+  projectSlug: string;
+  batchId: string;
+  fixedCount: number;
+  fixedScenes: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    fixKind: 'html' | 'media';
+    category: string;
+    confidence?: number;
+    detailTr: string;
+  }>;
+  needsHumanReview: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    category: string;
+    reasonTr: string;
+  }>;
+  staleScenesToRender: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    detailTr: string;
+  }>;
+  previousSnapshots: SafeAutoFixBatchSnapshot[];
+  summaryTr: string;
+}
+
+export interface QaRevertBatchResponse {
+  ok: true;
+  projectSlug: string;
+  batchId: string;
+  revertedCount: number;
+  revertedScenes: number[];
+}
+
 export interface QualityAuditReport {
   auditedAt: string;
   scope: QualityAuditScope;
@@ -827,6 +944,7 @@ export interface QualityAuditReport {
   stats: QualityAuditStats;
   skippedScenes: QualityAuditSkippedScene[];
   issues: QualityAuditIssue[];
+  productionAudit?: ProductionAuditSummary;
   partial?: boolean;
   stoppedReason?: string;
   errorCode?: string;

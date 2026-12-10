@@ -85,9 +85,12 @@ import {
   type HarnessStatsSummary,
 } from './server/harnessLoader.ts';
 import {
+  auditRenderedOutputMp4,
+  autoFixSafeQualityAuditIssues,
   cancelQualityAuditJob,
   ensureEraAnchorSheet,
   extractSceneAuditFrame,
+  extractSceneAuditFrames,
   fixSceneCustomHtmlWithAi,
   getQualityAuditProgress,
   patchQualityAuditIssueDismissed,
@@ -95,9 +98,12 @@ import {
   QA_HTML_FIX_MAX_TOKENS,
   QA_HTML_FIX_TIMEOUT_MS,
   readQualityAuditState,
+  revertQualityAuditBatchFix,
   revertQualityAuditSceneFix,
+  runDeterministicPreAudit,
   runLocalPreChecks,
   runQualityAudit,
+  SAFE_AUTOFIX_CONFIDENCE_THRESHOLD,
   startQualityAuditBackgroundJob,
   suggestCleanMediaCandidates,
   type QaIssueBrief,
@@ -105,7 +111,9 @@ import {
   type QualityAuditLlmInvoker,
   type QualityAuditScope,
   type QualityAuditVisionInvoker,
+  type SafeAutoFixBatchSnapshot,
 } from './server/qualityAuditor.ts';
+import { parseRenderProgressLine } from './server/renderProgress.ts';
 import {
   analyzeScriptHealth,
   buildScriptArchitectPrompt,
@@ -267,6 +275,8 @@ const BRAND_MUSIC_DIR = path.resolve(BRAND_ASSETS_DIR, 'music');
 const BRAND_CACHE_DIR = path.resolve(BRAND_ASSETS_DIR, 'cache');
 const BRAND_CONFIG_FILE = path.resolve(BRAND_ASSETS_DIR, 'brand_config.json');
 const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
+const DOCS_DIR = path.resolve(WORKSPACE_ROOT, 'docs');
+const USER_GUIDE_HTML_FILE = path.resolve(DOCS_DIR, 'BELGESEL_STUDYOSU_KULLANIM_KILAVUZU.html');
 const PEXELS_BROWSER_SCRIPT = path.resolve(__dirname, 'scripts', 'pexels_browser.py');
 const LOCAL_LIBRARY_JSON = path.resolve(WORKSPACE_ROOT, 'media-library', 'local_library.json');
 const STUDIO_DEFAULTS_FILE = path.resolve(__dirname, 'studio-defaults.json');
@@ -23117,6 +23127,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     startedAt: string | null;
     finishedAt: string | null;
     progressPct: number;
+    phase: 1 | 2 | 3 | null;
+    phaseLabel: string | null;
+    etaSec: number | null;
+    lastLogAt: number | null;
     etaText: string;
     currentStage: string;
     logs: string[];
@@ -24256,12 +24270,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         pyArgs.push('--workers', String(Math.min(12, Math.max(1, Math.floor(body.workers)))));
       }
 
+      const nowMs = Date.now();
       const job: FinalRenderJobState = {
         projectSlug: rawSlug,
         status: 'running',
-        startedAt: new Date().toISOString(),
+        startedAt: new Date(nowMs).toISOString(),
         finishedAt: null,
         progressPct: 0,
+        phase: 1,
+        phaseLabel: 'Faz 1/3 — Hazırlanıyor',
+        etaSec: null,
+        lastLogAt: nowMs,
         etaText: 'Hazırlanıyor...',
         currentStage: 'Render motoru başlatılıyor...',
         logs: ['Render motoru (render_v2.py) başlatılıyor...'],
@@ -24273,24 +24292,48 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       };
       finalRenderJobs.set(rawSlug, job);
 
+      let seenStructuredProgress = false;
+
       const appendLogLine = (rawLine: string) => {
         const line = rawLine.replace(/\r/g, '').trimEnd();
         if (!line.trim()) return;
+        job.lastLogAt = Date.now();
         job.logs.push(line);
         if (job.logs.length > MAX_FINAL_RENDER_LOG_LINES) {
           job.logs = job.logs.slice(-MAX_FINAL_RENDER_LOG_LINES);
         }
 
-        const pctMatch = line.match(/%\s*(\d+(?:\.\d+)?)/);
-        if (pctMatch) {
-          const parsed = Number(pctMatch[1]);
-          if (Number.isFinite(parsed)) {
-            job.progressPct = Math.max(job.progressPct, Math.min(99, Math.round(parsed * 10) / 10));
+        const structured = parseRenderProgressLine(line);
+        if (structured) {
+          seenStructuredProgress = true;
+          job.phase = structured.phase;
+          job.phaseLabel = structured.label || `Faz ${structured.phase}/3`;
+          job.currentStage = structured.label || job.currentStage;
+          job.progressPct = Math.max(job.progressPct, Math.min(100, structured.pct));
+          job.etaSec = structured.etaSec;
+          if (structured.etaSec !== null && structured.etaSec >= 0) {
+            const mins = Math.floor(structured.etaSec / 60);
+            const secs = structured.etaSec % 60;
+            job.etaText =
+              structured.etaSec === 0
+                ? 'Tamamlandı'
+                : `~${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
           }
+          return;
         }
-        const etaMatch = line.match(/TOPLAM KALAN(?:\s+SURE)?\s*:\s*(.+)$/i);
-        if (etaMatch) {
-          job.etaText = etaMatch[1].trim();
+
+        if (!seenStructuredProgress) {
+          const pctMatch = line.match(/%\s*(\d+(?:\.\d+)?)/);
+          if (pctMatch) {
+            const parsed = Number(pctMatch[1]);
+            if (Number.isFinite(parsed)) {
+              job.progressPct = Math.max(job.progressPct, Math.min(99, Math.round(parsed * 10) / 10));
+            }
+          }
+          const etaMatch = line.match(/TOPLAM KALAN(?:\s+SURE)?\s*:\s*(.+)$/i);
+          if (etaMatch) {
+            job.etaText = etaMatch[1].trim();
+          }
         }
         const doneFileMatch = line.match(/TAMAMLANDI!\s*Cikti dosyasi\s*:\s*(.+)$/i);
         if (doneFileMatch) {
@@ -24299,10 +24342,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         if (/Video & animasyon sahneleri/i.test(line)) {
           job.currentStage = 'Video & animasyon sahneleri hazırlanıyor...';
         } else if (/Tek gecisli paralel render basliyor/i.test(line)) {
-          job.currentStage = '1080p paralel sahne render çalışıyor...';
+          job.currentStage = 'Faz 1/3 — 1080p paralel sahne render çalışıyor...';
         } else if (/Tum dilimler kayipsiz/i.test(line)) {
-          job.currentStage = 'Final video ve ses birleştiriliyor...';
-          job.progressPct = Math.max(job.progressPct, 96);
+          job.currentStage = 'Faz 3/3 — Final video ve ses birleştiriliyor...';
         }
       };
 
@@ -24462,6 +24504,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           startedAt: null,
           finishedAt: null,
           progressPct: foundOutput ? 100 : 0,
+          phase: foundOutput ? 3 : null,
+          phaseLabel: foundOutput ? 'Tamamlandı' : null,
+          etaSec: foundOutput ? 0 : null,
+          lastLogAt: null,
           etaText: foundOutput ? 'Önceki çıktı mevcut' : '',
           currentStage: foundOutput ? 'Önceki final video mevcut' : 'Bekliyor',
           logs: [],
@@ -25299,6 +25345,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       systemInstruction,
       imageBase64,
       imageMimeType,
+      additionalImages,
       label,
       maxTokens,
       hydrogenTimeoutMs,
@@ -25316,6 +25363,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           },
         },
       ];
+      if (Array.isArray(additionalImages)) {
+        for (const extra of additionalImages) {
+          if (extra && extra.base64) {
+            parts.push({
+              inlineData: {
+                mimeType: extra.mimeType || 'image/jpeg',
+                data: extra.base64,
+              },
+            });
+          }
+        }
+      }
       const { response, modelUsed, fallbackFrom, fallbackReason, hydrogenFailedStatus } =
         await generateContentWithKeyAndModelFailover({
           keyPool,
@@ -25430,6 +25489,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           sceneIndices,
           forceRefreshAnchor: false,
           localOnly: true,
+          sfxLibraryDir: SFX_LIBRARY_DIR,
+          brandMusicDir: BRAND_MUSIC_DIR,
           parserHooks,
         });
         res.json({
@@ -25461,6 +25522,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         sceneIndices,
         forceRefreshAnchor,
         localOnly: false,
+        sfxLibraryDir: SFX_LIBRARY_DIR,
+        brandMusicDir: BRAND_MUSIC_DIR,
         llmInvoker,
         visionInvoker,
         parserHooks,
@@ -26913,6 +26976,205 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Temiz medya sahneye atanamadı.';
       res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.4-C: 0-Quota Final MP4 Broadcast & Sync Inspector
+  app.post('/api/qa/audit-output', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { projectSlug?: unknown; mp4RelPath?: unknown };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const mp4RelPath =
+        typeof body.mp4RelPath === 'string' && body.mp4RelPath.trim()
+          ? body.mp4RelPath.trim()
+          : undefined;
+
+      const audit = await auditRenderedOutputMp4({
+        projectDir,
+        ...(mp4RelPath ? { mp4Path: mp4RelPath } : {}),
+      });
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        renderedMp4: audit,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Final MP4 yayın denetimi yapılamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.4-C: Safe Auto-Fix Autopilot (2-Tier Shield: HTML + High-Confidence >=0.75 Clean Media + Stale List)
+  app.post('/api/qa/auto-fix-safe', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: unknown;
+        confidenceThreshold?: unknown;
+      };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath || !fs.existsSync(timelinePath)) {
+        res.status(404).json({ error: 'Proje için timeline.json bulunamadı.' });
+        return;
+      }
+
+      const { items } = readActiveLocalLibrary();
+      const { llmInvoker } = await buildStrictQualityAuditInvokers(req);
+
+      const requestedThreshold = Number(body.confidenceThreshold);
+      const confidenceThreshold =
+        Number.isFinite(requestedThreshold) && requestedThreshold >= 0.5 && requestedThreshold <= 1
+          ? requestedThreshold
+          : SAFE_AUTOFIX_CONFIDENCE_THRESHOLD;
+
+      const result = await autoFixSafeQualityAuditIssues({
+        projectDir,
+        projectSlug: rawSlug,
+        localLibraryItems: items,
+        isDuplicateFn: (cand) => {
+          const dup = checkProjectDuplicateMediaForDownload({
+            projectSlug: rawSlug,
+            downloadUrl: `local://${cand.id}`,
+            source: 'local',
+            candidateId: cand.id,
+            filename: cand.filename,
+            filePath: cand.filePath,
+            cleanName: cand.cleanName,
+            localLibraryItemsOverride: items,
+          });
+          return dup.duplicate;
+        },
+        llmInvoker,
+        applyCandidateFn: async (candidate, sceneIdx) => {
+          const downloaded = await downloadStockMediaToProject({
+            projectSlug: rawSlug,
+            downloadUrl: `local://${candidate.id}`,
+            mediaKind: candidate.mediaKind === 'video' ? 'video' : 'image',
+            sceneOrderNumber: sceneIdx + 1,
+            source: 'local',
+            suffix: `qa_auto_${Date.now().toString(36).slice(-4)}`,
+          });
+          return {
+            relativePath: downloaded.relativePath,
+            previewUrl: downloaded.previewUrl,
+          };
+        },
+        confidenceThreshold,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction('QA Otopilot', `Güvenli otomatik düzeltme: ${result.summaryTr}`, {
+        projectSlug: rawSlug,
+        batchId: result.batchId,
+        fixedCount: result.fixedCount,
+        needsHumanReview: result.needsHumanReview.length,
+        staleCount: result.staleScenesToRender.length,
+      });
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        ...result,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Güvenli otomatik düzeltme çalıştırılamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.4-C: 1-Click Atomic Batch Revert for Safe Auto-Fix Autopilot
+  app.post('/api/qa/revert-batch', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: unknown;
+        batchId?: unknown;
+        previousSnapshots?: unknown;
+      };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const batchId = String(body.batchId || '').trim();
+      if (!batchId || batchId.length > 160 || /[\r\n\0]/.test(batchId)) {
+        res.status(400).json({ error: 'Geçersiz batchId değeri.' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const previousSnapshots = Array.isArray(body.previousSnapshots)
+        ? (body.previousSnapshots as SafeAutoFixBatchSnapshot[])
+        : undefined;
+
+      const reverted = await revertQualityAuditBatchFix({
+        projectDir,
+        projectSlug: rawSlug,
+        batchId,
+        previousSnapshots,
+      });
+
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction(
+        'QA Otopilot Geri Al',
+        `${reverted.revertedCount} sahne toplu düzeltme öncesi hâline döndürüldü (${batchId})`,
+        { projectSlug: rawSlug, batchId, revertedCount: reverted.revertedCount }
+      );
+
+      res.json({
+        ...reverted,
+        projectSlug: rawSlug,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Toplu düzeltme geri alınamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.4-C: Offline Illustrated Wise Turkish User Guide route
+  app.get('/docs/kullanim-kilavuzu', async (_req: Request, res: Response) => {
+    try {
+      const safeGuidePath = resolveSafePathWithin(DOCS_DIR, 'BELGESEL_STUDYOSU_KULLANIM_KILAVUZU.html');
+      if (!safeGuidePath || !fs.existsSync(safeGuidePath)) {
+        res.status(404).type('text/plain; charset=utf-8').send('Kullanım kılavuzu dosyası bulunamadı.');
+        return;
+      }
+      const html = await fsp.readFile(safeGuidePath, 'utf-8');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.status(200).send(html);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Kullanım kılavuzu okunamadı.';
+      res.status(500).type('text/plain; charset=utf-8').send(msg);
     }
   });
 

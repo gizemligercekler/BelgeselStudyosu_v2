@@ -3266,6 +3266,10 @@ export interface FinalRenderJobStatus {
   startedAt: string | null;
   finishedAt: string | null;
   progressPct: number;
+  phase?: 1 | 2 | 3 | null;
+  phaseLabel?: string | null;
+  etaSec?: number | null;
+  lastLogAt?: number | null;
   etaText: string;
   currentStage: string;
   logs: string[];
@@ -4346,6 +4350,78 @@ export async function applyQaCleanMediaApi(payload: {
     if (result.status === 409 || result.code === 'DUPLICATE_MEDIA_IN_PROJECT') {
       throw new StockDuplicateMediaError(result.errorMessage, result.usedInSceneNumber);
     }
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function auditRenderedOutputMp4Api(payload: {
+  projectSlug: string;
+  mp4RelPath?: string;
+}): Promise<{ ok: boolean; projectSlug: string; renderedMp4: import('../types/editor').RenderedOutputMp4Audit }> {
+  const result = await runSingleFetch<{
+    ok: boolean;
+    projectSlug: string;
+    renderedMp4: import('../types/editor').RenderedOutputMp4Audit;
+  }>(
+    '/api/qa/audit-output',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Final MP4 Yayın & Senkron Denetimi'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function autoFixSafeQaApi(
+  payload: {
+    projectSlug: string;
+    confidenceThreshold?: number;
+  },
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<import('../types/editor').QaAutoFixSafeResponse> {
+  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const result = await runSingleFetch<import('../types/editor').QaAutoFixSafeResponse>(
+    '/api/qa/auto-fix-safe',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    'Güvenli Otomatik Düzeltme Otopilotu',
+    signal
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+    });
+  }
+  return result.data;
+}
+
+export async function revertQaBatchFixApi(payload: {
+  projectSlug: string;
+  batchId: string;
+  previousSnapshots?: import('../types/editor').SafeAutoFixBatchSnapshot[];
+}): Promise<import('../types/editor').QaRevertBatchResponse> {
+  const result = await runSingleFetch<import('../types/editor').QaRevertBatchResponse>(
+    '/api/qa/revert-batch',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Toplu QA Düzeltmelerini Geri Alma'
+  );
+  if (!result.ok) {
     throw new Error(result.errorMessage);
   }
   return result.data;

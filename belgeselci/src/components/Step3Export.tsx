@@ -225,9 +225,64 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [isPreparingFinalRender, setIsPreparingFinalRender] = useState(false);
   const [finalRenderPrepStep, setFinalRenderPrepStep] = useState<string>('');
   const [finalRenderJob, setFinalRenderJob] = useState<FinalRenderJobStatus | null>(null);
+  const [renderClockNowMs, setRenderClockNowMs] = useState<number>(() => Date.now());
   const [finalRenderError, setFinalRenderError] = useState<string | null>(null);
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
   const [openingFolderMsg, setOpeningFolderMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (finalRenderJob?.status !== 'running') return;
+    setRenderClockNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setRenderClockNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [finalRenderJob?.status]);
+
+  const liveRenderEtaText = useMemo(() => {
+    if (!finalRenderJob) return '';
+    if (finalRenderJob.status !== 'running') {
+      return finalRenderJob.etaText || '';
+    }
+    const nowMs = renderClockNowMs;
+    const startedMs = finalRenderJob.startedAt ? Date.parse(finalRenderJob.startedAt) : nowMs;
+    const safeStartedMs = Number.isFinite(startedMs) ? startedMs : nowMs;
+    const elapsedSec = Math.max(0, Math.floor((nowMs - safeStartedMs) / 1000));
+    const fmtMmSs = (sec: number) => {
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    };
+    const lastLogMs =
+      typeof finalRenderJob.lastLogAt === 'number' && Number.isFinite(finalRenderJob.lastLogAt)
+        ? finalRenderJob.lastLogAt
+        : null;
+    const staleSec = lastLogMs !== null ? Math.max(0, (nowMs - lastLogMs) / 1000) : 0;
+
+    if (staleSec > 20) {
+      return `Aktif aşama işleniyor · Geçen ${fmtMmSs(elapsedSec)}`;
+    }
+
+    if (
+      typeof finalRenderJob.etaSec === 'number' &&
+      Number.isFinite(finalRenderJob.etaSec) &&
+      finalRenderJob.etaSec >= 0
+    ) {
+      const remainingSec = Math.max(
+        finalRenderJob.etaSec === 0 ? 0 : 1,
+        Math.round(finalRenderJob.etaSec - Math.min(finalRenderJob.etaSec, staleSec))
+      );
+      if (remainingSec <= 0) {
+        return 'Son doğrulama yapılıyor...';
+      }
+      const finishDate = new Date(nowMs + remainingSec * 1000);
+      const hh = String(finishDate.getHours()).padStart(2, '0');
+      const mm = String(finishDate.getMinutes()).padStart(2, '0');
+      return `Kalan ~${fmtMmSs(remainingSec)} · Tahmini bitiş ${hh}:${mm}`;
+    }
+
+    return `Süre hesaplanıyor · Geçen ${fmtMmSs(elapsedSec)}`;
+  }, [finalRenderJob, renderClockNowMs]);
   const [diskAudioProbe, setDiskAudioProbe] = useState<{
     checked: boolean;
     exists: boolean;
@@ -1716,18 +1771,23 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     <Terminal className="h-4 w-4 text-[#94A3B8]" />
                   )}
                   <span className="font-medium text-[#F1F5F9]">
-                    {finalRenderJob.currentStage}
+                    {finalRenderJob.phaseLabel || finalRenderJob.currentStage}
                   </span>
+                  {finalRenderJob.phase && finalRenderJob.status === 'running' && (
+                    <span className="rounded border border-[#D99B26]/35 bg-[#D99B26]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FDE68A]">
+                      Faz {finalRenderJob.phase}/3
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
-                  {finalRenderJob.etaText && (
+                  {liveRenderEtaText && (
                     <span className="rounded bg-white/[0.05] px-2 py-0.5 text-[#FDE68A]">
-                      {finalRenderJob.etaText}
+                      {liveRenderEtaText}
                     </span>
                   )}
                   <span className="tabular-nums font-semibold text-[#D99B26]">
-                    %{Math.round(finalRenderJob.progressPct)}
+                    %{Number(finalRenderJob.progressPct || 0).toFixed(1)}
                   </span>
                 </div>
               </div>

@@ -419,6 +419,25 @@ export const TopBar: React.FC<TopBarProps> = ({
                     )}
                   </button>
 
+                  <a
+                    href="/docs/kullanim-kilavuzu"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    role="menuitem"
+                    onClick={() => setMenuOpen(false)}
+                    className="mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.06] hover:text-[#FDE68A]"
+                  >
+                    <span className="text-sm leading-none" aria-hidden="true">
+                      📖
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p>Görsel Kullanım Kılavuzu</p>
+                      <p className="text-[10px] font-normal text-[#64748B]">
+                        Resimli, çevrimdışı 8 adımlı rehber
+                      </p>
+                    </div>
+                  </a>
+
                   <div className="my-1.5 border-t border-white/[0.07]" />
 
                   <button

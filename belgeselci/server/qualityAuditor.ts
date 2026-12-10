@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { loadHarness } from './harnessLoader.ts';
+import { analyzePacingRadar } from './pacingRadar.ts';
 import {
   readJsonWithRetry,
   renameWithRetry,
@@ -32,6 +33,8 @@ export type QualityAuditCategory =
   | 'turkish_text'
   | 'visual_defect'
   | 'weak_match'
+  | 'low_relevance'
+  | 'stale_animation'
   | 'missing_media';
 
 export type QualityAuditScope = 'all' | 'custom_and_ai' | 'selected';
@@ -88,6 +91,73 @@ export interface QualityAuditStats {
   dismissedCount: number;
 }
 
+export interface RenderedOutputMp4CheckItem {
+  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames';
+  labelTr: string;
+  status: 'ok' | 'warn' | 'fail' | 'skipped';
+  detailTr: string;
+}
+
+export interface RenderedOutputMp4Audit {
+  status: 'ok' | 'warn' | 'fail' | 'skipped';
+  reason?: string;
+  filePath?: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  videoDurationSec?: number;
+  audioDurationSec?: number;
+  avDriftSec?: number;
+  integratedLufs?: number | null;
+  truePeakDbtp?: number | null;
+  blackSegments?: Array<{ startSec: number; endSec: number; durationSec: number }>;
+  checks: RenderedOutputMp4CheckItem[];
+  summaryTr: string;
+}
+
+export interface ProductionAuditStaleAnimationEntry {
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+  reason: 'needs_rerender' | 'html_newer_than_mp4' | 'unrendered_mp4';
+  detailTr: string;
+}
+
+export interface ProductionAuditSummary {
+  checkedAt: string;
+  audioHealth: {
+    status: 'ok' | 'warn' | 'fail';
+    hasNarrationAudio: boolean;
+    narrationFile?: string;
+    hasSelectedMusic: boolean;
+    selectedMusicName?: string;
+    chapterCount: number;
+    chapterTwoPlusCount: number;
+    alignedChapterTwoPlusCount: number;
+    chapterAlignmentStatus: 'ok' | 'warn' | 'not_applicable';
+    warnings: string[];
+  };
+  sfxForecast: {
+    ambienceCount: number;
+    ambienceTotal: number;
+    microSfxCount: number;
+    microSfxTotal: number;
+    eventsCount: number;
+    status: 'ok' | 'warn';
+    detailTr: string;
+  };
+  pacingHealth: {
+    status: 'ok' | 'warn';
+    maxStaticRunSec: number;
+    longStaticSceneIndices: number[];
+    summaryTr: string;
+  };
+  staleAnimations: {
+    count: number;
+    scenes: ProductionAuditStaleAnimationEntry[];
+  };
+  renderedMp4?: RenderedOutputMp4Audit;
+}
+
 export interface QualityAuditReport {
   auditedAt: string;
   scope: QualityAuditScope;
@@ -96,6 +166,7 @@ export interface QualityAuditReport {
   stats: QualityAuditStats;
   skippedScenes: QualityAuditSkippedScene[];
   issues: QualityAuditIssue[];
+  productionAudit?: ProductionAuditSummary;
   partial?: boolean;
   stoppedReason?: string;
   errorCode?: string;
@@ -125,6 +196,15 @@ export interface AuditTimelineScene {
   era?: string;
   mediaType?: string;
   visualType?: string;
+  durationSec?: number;
+  startSec?: number;
+  endSec?: number;
+  cameraMotion?: string;
+  source?: string;
+  stockSource?: string;
+  stockId?: string;
+  sourceFile?: string;
+  previewUrl?: string;
   customHtmlPath?: string;
   matchedExcerpt?: string;
   transcriptSnippet?: string;
@@ -135,6 +215,7 @@ export interface AuditTimelineScene {
     renderedPath?: string;
     customHtmlPath?: string;
     inlineHtml?: string;
+    needsRerender?: boolean;
     data?: Record<string, unknown>;
   };
 }
@@ -143,6 +224,11 @@ export interface AuditTimelineDocument {
   projectTitle?: string;
   projectSlug?: string;
   title?: string;
+  audioFile?: string;
+  selectedMusic?: string;
+  musicTrack?: string;
+  musicTracks?: Array<{ path?: string; filename?: string; name?: string } | string>;
+  renderSettings?: Record<string, unknown>;
   scenes?: AuditTimelineScene[];
   chapterTitles?: Array<{ title?: string; eyebrow?: string; startSec?: number }>;
   transcriptSegments?: Array<{ text?: string; startSec?: number; endSec?: number }>;
@@ -153,6 +239,8 @@ export const QA_HYDROGEN_TIMEOUT_MS = 35_000;
 export const QA_COLAB_TIMEOUT_MS = 90_000;
 export const QA_HYDROGEN_CIRCUIT_COOLDOWN_MS = 90_000;
 export const QA_MAX_ISSUES_PER_SCENE = 3;
+export const SAFE_AUTOFIX_CONFIDENCE_THRESHOLD = 0.75;
+export const QA_VIDEO_SAMPLE_FRACTIONS: readonly number[] = [0.2, 0.75];
 
 export interface QualityAuditLlmCallParams {
   prompt: string;
@@ -165,11 +253,19 @@ export interface QualityAuditLlmCallParams {
   signal?: AbortSignal;
 }
 
+export interface QualityAuditVisionImagePart {
+  base64: string;
+  mimeType: 'image/jpeg';
+  label?: string;
+  sampledAtSec?: number;
+}
+
 export interface QualityAuditVisionCallParams {
   prompt: string;
   systemInstruction: string;
   imageBase64: string;
   imageMimeType: 'image/jpeg';
+  additionalImages?: QualityAuditVisionImagePart[];
   label: string;
   allowFlashFallback: false;
   maxTokens?: number;
@@ -209,6 +305,7 @@ export interface ExtractedAuditFrame {
   mediaKind: 'image' | 'video';
   sourcePath: string;
   sampledAtSec?: number;
+  sampleFraction?: number;
 }
 
 export interface RunQualityAuditOptions {
@@ -223,6 +320,9 @@ export interface RunQualityAuditOptions {
   visionInvoker?: QualityAuditVisionInvoker;
   parserHooks?: QualityAuditParserHooks;
   harnessesDir?: string;
+  sfxLibraryDir?: string;
+  brandMusicDir?: string;
+  checkRenderedOutputMp4?: boolean;
   tempDir?: string;
   hydrogenCircuitCooldownMs?: number;
   nowFn?: () => number;
@@ -239,6 +339,8 @@ const VALID_CATEGORIES: ReadonlySet<QualityAuditCategory> = new Set([
   'turkish_text',
   'visual_defect',
   'weak_match',
+  'low_relevance',
+  'stale_animation',
   'missing_media',
 ]);
 
@@ -1401,6 +1503,7 @@ export async function extractSceneAuditFrame(params: {
   filePath: string;
   mediaKind?: 'image' | 'video';
   tempDir?: string;
+  sampleFraction?: number;
 }): Promise<ExtractedAuditFrame | null> {
   const absPath = path.resolve(params.filePath);
   if (!fs.existsSync(absPath)) return null;
@@ -1419,6 +1522,13 @@ export async function extractSceneAuditFrame(params: {
   );
 
   let sampledAtSec: number | undefined;
+  const targetFraction =
+    typeof params.sampleFraction === 'number' &&
+    Number.isFinite(params.sampleFraction) &&
+    params.sampleFraction >= 0.02 &&
+    params.sampleFraction <= 0.98
+      ? params.sampleFraction
+      : 0.55;
 
   try {
     const runExtract = async (seekSec?: number): Promise<boolean> => {
@@ -1447,7 +1557,7 @@ export async function extractSceneAuditFrame(params: {
     if (mediaKind === 'video') {
       const duration = await probeMediaDurationSec(absPath);
       if (duration && duration > 0.2) {
-        sampledAtSec = Number((duration * 0.55).toFixed(3));
+        sampledAtSec = Number((duration * targetFraction).toFixed(3));
         ok = await runExtract(sampledAtSec);
       }
       if (!ok) {
@@ -1476,10 +1586,733 @@ export async function extractSceneAuditFrame(params: {
       mediaKind,
       sourcePath: absPath,
       ...(typeof sampledAtSec === 'number' ? { sampledAtSec } : {}),
+      ...(mediaKind === 'video' ? { sampleFraction: targetFraction } : {}),
     };
   } finally {
     await fsp.unlink(tmpJpegPath).catch(() => undefined);
   }
+}
+
+/**
+ * v4.4-C: Extracts multiple representative frames for video scenes (`20%` and `75%` by default)
+ * to inspect AI/stock video continuity, melting limbs/hands, and style drift.
+ * For static images or rendered motion graphics, returns a single frame.
+ */
+export async function extractSceneAuditFrames(params: {
+  filePath: string;
+  mediaKind?: 'image' | 'video';
+  tempDir?: string;
+  sampleFractions?: readonly number[];
+}): Promise<ExtractedAuditFrame[]> {
+  const absPath = path.resolve(params.filePath);
+  const ext = path.extname(absPath).toLowerCase();
+  const mediaKind: 'image' | 'video' =
+    params.mediaKind || (VIDEO_EXTENSIONS.has(ext) ? 'video' : 'image');
+
+  if (mediaKind !== 'video') {
+    const single = await extractSceneAuditFrame({
+      filePath: absPath,
+      mediaKind: 'image',
+      tempDir: params.tempDir,
+    });
+    return single ? [single] : [];
+  }
+
+  const fractions =
+    params.sampleFractions && params.sampleFractions.length > 0
+      ? params.sampleFractions
+      : QA_VIDEO_SAMPLE_FRACTIONS;
+
+  const frames: ExtractedAuditFrame[] = [];
+  for (const frac of fractions) {
+    const frame = await extractSceneAuditFrame({
+      filePath: absPath,
+      mediaKind: 'video',
+      tempDir: params.tempDir,
+      sampleFraction: frac,
+    });
+    if (frame) {
+      frames.push(frame);
+    }
+  }
+  return frames;
+}
+
+// ---------------------------------------------------------------------------
+// 3b. v4.4-C: 0-Quota Final MP4 Broadcast & Sync Inspector + Deterministic Pre-Audit
+// ---------------------------------------------------------------------------
+
+const AUDIO_FILE_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac']);
+const AMBIENCE_SLOT_KEYS = [
+  'wind',
+  'desert',
+  'stone',
+  'rain',
+  'crowd',
+  'water',
+  'fire',
+  'night',
+  'forest',
+] as const;
+
+function findLatestOutputMp4(projectDir: string): string | null {
+  const outputDir = resolveInsideDir(projectDir, 'output');
+  if (!outputDir || !fs.existsSync(outputDir)) return null;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(outputDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const mp4Candidates: Array<{ absPath: string; mtimeMs: number }> = [];
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    if (!ent.name.toLowerCase().endsWith('.mp4')) continue;
+    const absPath = resolveInsideDir(outputDir, ent.name);
+    if (!absPath) continue;
+    try {
+      const st = fs.statSync(absPath);
+      if (st.size > 0) {
+        mp4Candidates.push({ absPath, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // ignore unreadable candidate
+    }
+  }
+  mp4Candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return mp4Candidates[0]?.absPath || null;
+}
+
+/**
+ * v4.4-C: 0-Quota Broadcast & Sync Inspector for the project's rendered final `.mp4`.
+ * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true` and `blackdetect=d=0.6:pix_th=0.10`).
+ * Never throws if MP4 or ffmpeg/ffprobe is missing — returns `status: 'skipped'`.
+ */
+export async function auditRenderedOutputMp4(params: {
+  projectDir?: string;
+  mp4Path?: string;
+}): Promise<RenderedOutputMp4Audit> {
+  let targetPath: string | null = null;
+  if (params.mp4Path) {
+    if (params.projectDir) {
+      const resolved = resolveInsideDir(params.projectDir, params.mp4Path);
+      targetPath = resolved && fs.existsSync(resolved) ? resolved : null;
+    } else {
+      const abs = path.resolve(params.mp4Path);
+      targetPath = fs.existsSync(abs) ? abs : null;
+    }
+  } else if (params.projectDir) {
+    targetPath = findLatestOutputMp4(params.projectDir);
+  }
+
+  if (!targetPath) {
+    return {
+      status: 'skipped',
+      reason: 'Henüz render edilmiş final .mp4 dosyası bulunamadı.',
+      checks: [],
+      summaryTr: 'Final MP4 henüz oluşturulmamış (0 kota atlandı).',
+    };
+  }
+
+  const stat = await fsp.stat(targetPath).catch(() => null);
+  if (!stat || !stat.isFile() || stat.size === 0) {
+    return {
+      status: 'skipped',
+      reason: 'Final .mp4 dosyası boş veya okunamıyor.',
+      filePath: targetPath,
+      fileName: path.basename(targetPath),
+      checks: [],
+      summaryTr: 'Final MP4 okunamadı (atlandı).',
+    };
+  }
+
+  // 1) ffprobe: video/audio stream durations & A/V sync drift
+  const probeRes = await spawnCollectBuffer(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-show_entries',
+      'stream=codec_type,duration',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'json',
+      targetPath,
+    ],
+    20_000
+  );
+
+  if (probeRes.code !== 0) {
+    return {
+      status: 'skipped',
+      reason: 'ffprobe bu ortamda kullanılamıyor veya MP4 okunamadı.',
+      filePath: targetPath,
+      fileName: path.basename(targetPath),
+      fileSizeBytes: stat.size,
+      checks: [],
+      summaryTr: 'ffprobe erişilemediği için final MP4 denetimi atlandı.',
+    };
+  }
+
+  let videoDurationSec: number | undefined;
+  let audioDurationSec: number | undefined;
+  let formatDurationSec: number | undefined;
+  try {
+    const parsed = JSON.parse(probeRes.stdout.toString('utf8')) as {
+      streams?: Array<{ codec_type?: string; duration?: string | number }>;
+      format?: { duration?: string | number };
+    };
+    const fmtDur = Number(parsed?.format?.duration);
+    if (Number.isFinite(fmtDur) && fmtDur > 0) formatDurationSec = fmtDur;
+    for (const s of parsed?.streams || []) {
+      const d = Number(s?.duration);
+      if (s?.codec_type === 'video' && Number.isFinite(d) && d > 0) {
+        videoDurationSec = d;
+      } else if (s?.codec_type === 'audio' && Number.isFinite(d) && d > 0) {
+        audioDurationSec = d;
+      }
+    }
+  } catch {
+    return {
+      status: 'skipped',
+      reason: 'ffprobe JSON çıktısı çözümlenemedi.',
+      filePath: targetPath,
+      fileName: path.basename(targetPath),
+      fileSizeBytes: stat.size,
+      checks: [],
+      summaryTr: 'MP4 akış bilgisi okunamadı (atlandı).',
+    };
+  }
+
+  const totalDurSec = videoDurationSec ?? formatDurationSec ?? audioDurationSec ?? 0;
+  const avDriftSec =
+    typeof videoDurationSec === 'number' && typeof audioDurationSec === 'number'
+      ? Number(Math.abs(videoDurationSec - audioDurationSec).toFixed(4))
+      : undefined;
+
+  const checks: RenderedOutputMp4CheckItem[] = [];
+
+  if (typeof avDriftSec === 'number') {
+    const driftStatus: 'ok' | 'warn' | 'fail' =
+      avDriftSec <= 0.05 ? 'ok' : avDriftSec <= 0.15 ? 'warn' : 'fail';
+    checks.push({
+      id: 'av_sync',
+      labelTr: 'Ses-Video Senkron (A/V Drift)',
+      status: driftStatus,
+      detailTr:
+        driftStatus === 'ok'
+          ? `0-drift uyumlu (${avDriftSec.toFixed(3)}s <= 0.05s)`
+          : `Ses-video farkı: ${avDriftSec.toFixed(3)}s (hedef <= 0.05s)`,
+    });
+  } else {
+    checks.push({
+      id: 'av_sync',
+      labelTr: 'Ses-Video Senkron (A/V Drift)',
+      status: 'skipped',
+      detailTr: 'Video veya ses akışı tekil; A/V kayması ölçülemedi.',
+    });
+  }
+
+  // 2) ffmpeg: ebur128 (LUFS + True Peak) if audio exists
+  let integratedLufs: number | null = null;
+  let truePeakDbtp: number | null = null;
+  if (typeof audioDurationSec === 'number' && audioDurationSec > 0.05) {
+    const loudRes = await spawnCollectBuffer(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-nostats',
+        '-i',
+        targetPath,
+        '-map',
+        '0:a:0',
+        '-af',
+        'ebur128=peak=true',
+        '-f',
+        'null',
+        '-',
+      ],
+      60_000
+    );
+    if (loudRes.code === 0) {
+      const stderrText = String(loudRes.stderr || '');
+      const summaryIdx = stderrText.lastIndexOf('Summary:');
+      const searchBlock = summaryIdx >= 0 ? stderrText.slice(summaryIdx) : stderrText;
+      const iMatch = searchBlock.match(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/i);
+      const peakMatch = searchBlock.match(/Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/i);
+      if (iMatch) integratedLufs = Number(parseFloat(iMatch[1]).toFixed(2));
+      if (peakMatch) truePeakDbtp = Number(parseFloat(peakMatch[1]).toFixed(2));
+    }
+  }
+
+  if (integratedLufs !== null) {
+    const lufsDelta = Math.abs(integratedLufs - -14.0);
+    const lufsStatus: 'ok' | 'warn' | 'fail' =
+      lufsDelta <= 1.5 ? 'ok' : lufsDelta <= 3.0 ? 'warn' : 'fail';
+    checks.push({
+      id: 'loudness_lufs',
+      labelTr: 'Broadcast Ses Yüksekliği (-14 LUFS)',
+      status: lufsStatus,
+      detailTr: `${integratedLufs.toFixed(1)} LUFS (hedef: -14.0 ± 1.5 LUFS)`,
+    });
+  } else {
+    checks.push({
+      id: 'loudness_lufs',
+      labelTr: 'Broadcast Ses Yüksekliği (-14 LUFS)',
+      status: 'skipped',
+      detailTr: 'Ses kanalı ölçülemedi.',
+    });
+  }
+
+  if (truePeakDbtp !== null) {
+    const tpStatus: 'ok' | 'warn' | 'fail' =
+      truePeakDbtp <= -1.0 ? 'ok' : truePeakDbtp <= -0.2 ? 'warn' : 'fail';
+    checks.push({
+      id: 'true_peak',
+      labelTr: 'True Peak Sınırı (<= -1.0 dBTP)',
+      status: tpStatus,
+      detailTr: `${truePeakDbtp.toFixed(1)} dBTP (hedef <= -1.0 dBTP)`,
+    });
+  } else {
+    checks.push({
+      id: 'true_peak',
+      labelTr: 'True Peak Sınırı (<= -1.0 dBTP)',
+      status: 'skipped',
+      detailTr: 'True Peak ölçülemedi.',
+    });
+  }
+
+  // 3) ffmpeg: blackdetect (> 0.6s excluding intro/outro 1.5s edges)
+  const blackSegments: Array<{ startSec: number; endSec: number; durationSec: number }> = [];
+  const blackRes = await spawnCollectBuffer(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-nostats',
+      '-i',
+      targetPath,
+      '-vf',
+      'blackdetect=d=0.6:pix_th=0.10',
+      '-an',
+      '-f',
+      'null',
+      '-',
+    ],
+    60_000
+  );
+  if (blackRes.code === 0) {
+    const stderrText = String(blackRes.stderr || '');
+    const blackRegex =
+      /black_start:(\d+(?:\.\d+)?)\s+black_end:(\d+(?:\.\d+)?)\s+black_duration:(\d+(?:\.\d+)?)/g;
+    let m: RegExpExecArray | null;
+    while ((m = blackRegex.exec(stderrText)) !== null) {
+      const startSec = Number(parseFloat(m[1]).toFixed(2));
+      const endSec = Number(parseFloat(m[2]).toFixed(2));
+      const durationSec = Number(parseFloat(m[3]).toFixed(2));
+      const isIntroEdge = startSec < 1.5;
+      const isOutroEdge = totalDurSec > 3.0 && endSec > totalDurSec - 1.5;
+      if (!isIntroEdge && !isOutroEdge && durationSec > 0.6) {
+        blackSegments.push({ startSec, endSec, durationSec });
+      }
+    }
+    checks.push({
+      id: 'black_frames',
+      labelTr: 'Beklenmedik Siyah Kare (> 0.6s)',
+      status: blackSegments.length === 0 ? 'ok' : 'fail',
+      detailTr:
+        blackSegments.length === 0
+          ? 'İntro/outro dışında beklenmedik siyah kare yok.'
+          : `${blackSegments.length} adet beklenmedik siyah boşluk tespit edildi (${blackSegments
+              .slice(0, 3)
+              .map((b) => `${b.startSec}s-${b.endSec}s`)
+              .join(', ')}).`,
+    });
+  } else {
+    checks.push({
+      id: 'black_frames',
+      labelTr: 'Beklenmedik Siyah Kare (> 0.6s)',
+      status: 'skipped',
+      detailTr: 'ffmpeg blackdetect çalıştırılamadı.',
+    });
+  }
+
+  const hasFail = checks.some((c) => c.status === 'fail');
+  const hasWarn = checks.some((c) => c.status === 'warn');
+  const hasOk = checks.some((c) => c.status === 'ok');
+  const status: 'ok' | 'warn' | 'fail' | 'skipped' = hasFail
+    ? 'fail'
+    : hasWarn
+      ? 'warn'
+      : hasOk
+        ? 'ok'
+        : 'skipped';
+
+  const summaryParts: string[] = [];
+  if (typeof avDriftSec === 'number') summaryParts.push(`Drift ${avDriftSec.toFixed(3)}s`);
+  if (integratedLufs !== null) summaryParts.push(`${integratedLufs.toFixed(1)} LUFS`);
+  if (truePeakDbtp !== null) summaryParts.push(`TP ${truePeakDbtp.toFixed(1)} dB`);
+  summaryParts.push(
+    blackSegments.length === 0 ? '0 siyah kare' : `${blackSegments.length} siyah boşluk`
+  );
+
+  return {
+    status,
+    filePath: targetPath,
+    fileName: path.basename(targetPath),
+    fileSizeBytes: stat.size,
+    ...(typeof videoDurationSec === 'number' ? { videoDurationSec: Number(videoDurationSec.toFixed(3)) } : {}),
+    ...(typeof audioDurationSec === 'number' ? { audioDurationSec: Number(audioDurationSec.toFixed(3)) } : {}),
+    ...(typeof avDriftSec === 'number' ? { avDriftSec } : {}),
+    integratedLufs,
+    truePeakDbtp,
+    blackSegments,
+    checks,
+    summaryTr: summaryParts.join(' · '),
+  };
+}
+
+function scanAudioFilesInDir(dirPath: string): string[] {
+  if (!dirPath || !fs.existsSync(dirPath)) return [];
+  try {
+    return fs
+      .readdirSync(dirPath, { withFileTypes: true })
+      .filter((ent) => ent.isFile() && AUDIO_FILE_EXTS.has(path.extname(ent.name).toLowerCase()))
+      .map((ent) => ent.name);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * v4.4-C: Comprehensive 0-Quota Deterministic Pre-Audit (`runDeterministicPreAudit`).
+ * Preserves 100% of `runLocalPreChecks` and adds:
+ *  - Stale / unrendered `custom_html` animations (`stale_animation`)
+ *  - Narration audio (`input.mp3`), selected BGM, and Chapter 2+ transcript alignment
+ *  - Ambience (X/7), Micro-SFX (X/4), and Events SFX forecast
+ *  - Visual pacing radar (`35+ sn` static scene warning)
+ *  - Optional 0-quota final `.mp4` Broadcast & Sync audit
+ */
+export async function runDeterministicPreAudit(params: {
+  projectDir: string;
+  timeline: AuditTimelineDocument;
+  targetIndices?: number[];
+  sfxLibraryDir?: string;
+  brandMusicDir?: string;
+  checkRenderedOutputMp4?: boolean;
+}): Promise<{
+  issues: QualityAuditIssue[];
+  productionAudit: ProductionAuditSummary;
+}> {
+  const { projectDir, timeline } = params;
+  const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
+  const targetIndices = params.targetIndices ?? scenes.map((_, i) => i);
+
+  // 1) Existing deterministic local scene checks (100% preserved)
+  const localIssues = await runLocalPreChecks({
+    projectDir,
+    scenes,
+    targetIndices,
+  });
+
+  const extraIssues: QualityAuditIssue[] = [];
+
+  // 2) Stale / unrendered custom_html animations
+  const staleEntries: ProductionAuditStaleAnimationEntry[] = [];
+  for (const sceneIndex of targetIndices) {
+    const scene = scenes[sceneIndex];
+    if (!scene) continue;
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+    const relHtml = String(scene.motionSpec?.customHtmlPath || scene.customHtmlPath || '').trim();
+    const isCustomHtml = Boolean(
+      relHtml ||
+        scene.motionSpec?.inlineHtml ||
+        scene.motionSpec?.template === 'custom_html'
+    );
+    if (!isCustomHtml) continue;
+
+    const absHtml = relHtml ? resolveInsideDir(projectDir, relHtml) : null;
+    const htmlStat = absHtml && fs.existsSync(absHtml) ? await fsp.stat(absHtml).catch(() => null) : null;
+
+    const relRendered = String(scene.motionSpec?.renderedPath || '').trim();
+    let absRendered: string | null = null;
+    if (relRendered) {
+      const candidate = resolveInsideDir(projectDir, relRendered);
+      if (candidate && fs.existsSync(candidate)) absRendered = candidate;
+    }
+    if (!absRendered && typeof scene.filename === 'string' && scene.filename.toLowerCase().endsWith('.mp4')) {
+      const candidate = resolveInsideDir(projectDir, scene.filename);
+      if (candidate && fs.existsSync(candidate)) absRendered = candidate;
+    }
+    const mp4Stat = absRendered ? await fsp.stat(absRendered).catch(() => null) : null;
+
+    let staleReason: ProductionAuditStaleAnimationEntry['reason'] | null = null;
+    let detailTr = '';
+    if (scene.motionSpec?.needsRerender === true) {
+      staleReason = 'needs_rerender';
+      detailTr = `Sahne #${orderNumber} custom_html kodu güncellendi ancak MP4 henüz yeniden render edilmedi (needsRerender=true).`;
+    } else if (htmlStat && mp4Stat && htmlStat.mtimeMs > mp4Stat.mtimeMs + 500) {
+      staleReason = 'html_newer_than_mp4';
+      detailTr = `Sahne #${orderNumber} HTML dosyası mevcut MP4 önizlemesinden daha yeni (bayat animasyon).`;
+    } else if (htmlStat && !mp4Stat && Boolean(relRendered)) {
+      staleReason = 'unrendered_mp4';
+      detailTr = `Sahne #${orderNumber} custom_html için tanımlı MP4 çıktısı (${relRendered}) diskte bulunamadı.`;
+    }
+
+    if (staleReason) {
+      staleEntries.push({
+        sceneIndex,
+        orderNumber,
+        sceneTitle,
+        reason: staleReason,
+        detailTr,
+      });
+      extraIssues.push({
+        id: buildQualityIssueId({
+          sceneIndex,
+          category: 'stale_animation',
+          source: 'local',
+          evidence: detailTr,
+        }),
+        sceneIndex,
+        orderNumber,
+        sceneTitle,
+        severity: 'warning',
+        category: 'stale_animation',
+        visualObservation: 'custom_html animasyonu bayat veya henüz MP4 olarak render edilmemiş.',
+        evidence: detailTr,
+        fixHint: 'Sahne animasyonunu 0 LLM kotasıyla yeniden render edin (Motion Engine).',
+        source: 'local',
+      });
+    }
+  }
+
+  // 3) Audio / Music / Chapter 2+ Transcript Alignment Health
+  const audioWarnings: string[] = [];
+  const narrationCandidates = [
+    typeof timeline.audioFile === 'string' ? timeline.audioFile.trim() : '',
+    'input.mp3',
+    'input.wav',
+    'input.m4a',
+  ].filter(Boolean);
+  let foundNarrationFile: string | undefined;
+  for (const rel of narrationCandidates) {
+    const abs = resolveInsideDir(projectDir, rel);
+    if (abs && fs.existsSync(abs)) {
+      const st = await fsp.stat(abs).catch(() => null);
+      if (st && st.isFile() && st.size > 0) {
+        foundNarrationFile = rel;
+        break;
+      }
+    }
+  }
+  const hasNarrationAudio = Boolean(foundNarrationFile);
+  if (!hasNarrationAudio) {
+    audioWarnings.push('Anlatım sesi (input.mp3) proje klasöründe bulunamadı.');
+  }
+
+  const rawSelectedMusic = String(
+    timeline.selectedMusic ||
+      timeline.musicTrack ||
+      (timeline.renderSettings && typeof timeline.renderSettings.selectedMusic === 'string'
+        ? timeline.renderSettings.selectedMusic
+        : '') ||
+      (timeline.renderSettings && typeof timeline.renderSettings.musicTrack === 'string'
+        ? timeline.renderSettings.musicTrack
+        : '') ||
+      (Array.isArray(timeline.musicTracks) && timeline.musicTracks.length > 0
+        ? typeof timeline.musicTracks[0] === 'string'
+          ? timeline.musicTracks[0]
+          : timeline.musicTracks[0]?.filename || timeline.musicTracks[0]?.path || ''
+        : '')
+  ).trim();
+
+  let hasSelectedMusic = false;
+  let selectedMusicName: string | undefined;
+  if (rawSelectedMusic && rawSelectedMusic.toLowerCase() !== 'none') {
+    selectedMusicName = path.basename(rawSelectedMusic);
+    const inProj = resolveInsideDir(projectDir, rawSelectedMusic);
+    const inBrand = params.brandMusicDir
+      ? resolveInsideDir(params.brandMusicDir, path.basename(rawSelectedMusic))
+      : null;
+    if (
+      (inProj && fs.existsSync(inProj)) ||
+      (inBrand && fs.existsSync(inBrand)) ||
+      (!params.brandMusicDir && rawSelectedMusic.length > 0)
+    ) {
+      hasSelectedMusic = true;
+    } else {
+      audioWarnings.push(`Seçili fon müziği diskte bulunamadı: ${selectedMusicName}`);
+    }
+  } else {
+    audioWarnings.push('Fon müziği seçilmemiş (isteğe bağlı: Müzik Yönetmeni ile eklenebilir).');
+  }
+
+  const chapters = Array.isArray(timeline.chapterTitles) ? timeline.chapterTitles : [];
+  const chapterTwoPlus = chapters.slice(1);
+  let alignedChapterTwoPlusCount = 0;
+  let transcriptCorpus = '';
+  if (Array.isArray(timeline.transcriptSegments) && timeline.transcriptSegments.length > 0) {
+    transcriptCorpus = timeline.transcriptSegments.map((s) => s?.text || '').join(' ');
+  } else {
+    const srtPath = resolveInsideDir(projectDir, 'subtitles.srt');
+    if (srtPath && fs.existsSync(srtPath)) {
+      transcriptCorpus = await fsp.readFile(srtPath, 'utf8').catch(() => '');
+    }
+  }
+  if (!transcriptCorpus.trim()) {
+    transcriptCorpus = scenes
+      .map((s) => `${s?.matchedExcerpt || ''} ${s?.transcriptSnippet || ''}`)
+      .join(' ');
+  }
+  const transcriptTokens = new Set(normalizeSearchTokens(transcriptCorpus));
+
+  for (const ch of chapterTwoPlus) {
+    const chTokens = normalizeSearchTokens(String(ch?.title || ''));
+    const hasStartSec = typeof ch?.startSec === 'number' && Number.isFinite(ch.startSec) && ch.startSec > 0;
+    const matchedWord = chTokens.some((tok) => transcriptTokens.has(tok));
+    if (hasStartSec && (chTokens.length === 0 || matchedWord)) {
+      alignedChapterTwoPlusCount += 1;
+    }
+  }
+  const chapterAlignmentStatus: 'ok' | 'warn' | 'not_applicable' =
+    chapterTwoPlus.length === 0
+      ? 'not_applicable'
+      : alignedChapterTwoPlusCount === chapterTwoPlus.length
+        ? 'ok'
+        : 'warn';
+  if (chapterAlignmentStatus === 'warn') {
+    audioWarnings.push(
+      `BÖLÜM 2+ başlık hizalama uyarısı: ${alignedChapterTwoPlusCount}/${chapterTwoPlus.length} bölüm transkriptte eşleşti.`
+    );
+  }
+
+  const audioStatus: 'ok' | 'warn' | 'fail' = !hasNarrationAudio
+    ? 'fail'
+    : audioWarnings.length > 0
+      ? 'warn'
+      : 'ok';
+
+  // 4) Ambience (X/7) & Micro-SFX (X/4) & Events Forecast
+  const defaultSfxDir = path.resolve(process.cwd(), '..', 'sfx-library');
+  const effectiveSfxDir = params.sfxLibraryDir || (fs.existsSync(defaultSfxDir) ? defaultSfxDir : '');
+  const ambienceFiles = effectiveSfxDir ? scanAudioFilesInDir(path.join(effectiveSfxDir, 'ambience')) : [];
+  const rootMicroSfxFiles = effectiveSfxDir ? scanAudioFilesInDir(effectiveSfxDir) : [];
+  const eventFiles = effectiveSfxDir ? scanAudioFilesInDir(path.join(effectiveSfxDir, 'events')) : [];
+
+  const matchedAmbienceSlots = new Set<string>();
+  for (const fname of ambienceFiles) {
+    const lower = fname.toLowerCase();
+    const matched = AMBIENCE_SLOT_KEYS.find((k) => lower.includes(k));
+    matchedAmbienceSlots.add(matched || lower);
+  }
+  const ambienceCount = Math.min(7, matchedAmbienceSlots.size || ambienceFiles.length);
+  const microSfxCount = Math.min(4, rootMicroSfxFiles.length);
+  const eventsCount = eventFiles.length;
+  const sfxStatus: 'ok' | 'warn' = ambienceCount >= 4 && microSfxCount >= 2 ? 'ok' : 'warn';
+
+  // 5) Visual Pacing Radar (35+ sn static scene / run warning)
+  const pacingInput = scenes.map((sc, idx) => ({
+    index: idx,
+    orderNumber: typeof sc?.orderNumber === 'number' ? sc.orderNumber : idx + 1,
+    durationSec: typeof sc?.durationSec === 'number' && Number.isFinite(sc.durationSec) ? sc.durationSec : 8,
+    mediaType: sc?.mediaType,
+    filename: sc?.filename,
+    cameraMotion: sc?.cameraMotion,
+    motionSpec: sc?.motionSpec,
+  }));
+  const pacingReport = analyzePacingRadar(pacingInput);
+  const longStaticSceneIndices: number[] = [];
+  let maxStaticRunSec = 0;
+  let currentStaticRunSec = 0;
+  let currentStaticIndices: number[] = [];
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const dur = typeof sc?.durationSec === 'number' && Number.isFinite(sc.durationSec) ? sc.durationSec : 8;
+    const mt = String(sc?.mediaType || 'ai_image');
+    const isDynamic =
+      mt === 'ai_video' ||
+      mt === 'stock_video' ||
+      mt === 'motion_graphic' ||
+      Boolean(sc?.motionSpec?.customHtmlPath || sc?.motionSpec?.template);
+    if (isDynamic) {
+      if (currentStaticRunSec >= 35) {
+        for (const idx of currentStaticIndices) {
+          if (!longStaticSceneIndices.includes(idx)) longStaticSceneIndices.push(idx);
+        }
+      }
+      currentStaticRunSec = 0;
+      currentStaticIndices = [];
+    } else {
+      currentStaticRunSec += dur;
+      currentStaticIndices.push(i);
+      if (currentStaticRunSec > maxStaticRunSec) maxStaticRunSec = currentStaticRunSec;
+      if (dur >= 35 && !longStaticSceneIndices.includes(i)) {
+        longStaticSceneIndices.push(i);
+      }
+    }
+  }
+  if (currentStaticRunSec >= 35) {
+    for (const idx of currentStaticIndices) {
+      if (!longStaticSceneIndices.includes(idx)) longStaticSceneIndices.push(idx);
+    }
+  }
+  const roundedMaxStatic = Number(maxStaticRunSec.toFixed(1));
+  const pacingStatus: 'ok' | 'warn' =
+    roundedMaxStatic >= 35 || pacingReport.status === 'warn' || pacingReport.alerts.length > 0 ? 'warn' : 'ok';
+  const pacingSummaryTr =
+    roundedMaxStatic >= 35
+      ? `35+ sn statik blok uyarısı (en uzun kesintisiz statik süre: ${roundedMaxStatic}s, ${longStaticSceneIndices.length} sahne)`
+      : `Görsel ritim dengeli (maks. statik seri: ${roundedMaxStatic}s)`;
+
+  // 6) Optional 0-quota final MP4 audit (gracefully skipped if no MP4 exists)
+  const renderedMp4 =
+    params.checkRenderedOutputMp4 !== false
+      ? await auditRenderedOutputMp4({ projectDir })
+      : undefined;
+
+  const productionAudit: ProductionAuditSummary = {
+    checkedAt: new Date().toISOString(),
+    audioHealth: {
+      status: audioStatus,
+      hasNarrationAudio,
+      ...(foundNarrationFile ? { narrationFile: foundNarrationFile } : {}),
+      hasSelectedMusic,
+      ...(selectedMusicName ? { selectedMusicName } : {}),
+      chapterCount: chapters.length,
+      chapterTwoPlusCount: chapterTwoPlus.length,
+      alignedChapterTwoPlusCount,
+      chapterAlignmentStatus,
+      warnings: audioWarnings,
+    },
+    sfxForecast: {
+      ambienceCount,
+      ambienceTotal: 7,
+      microSfxCount,
+      microSfxTotal: 4,
+      eventsCount,
+      status: sfxStatus,
+      detailTr: `Ambience ${ambienceCount}/7 · Micro-SFX ${microSfxCount}/4 · Events ${eventsCount}`,
+    },
+    pacingHealth: {
+      status: pacingStatus,
+      maxStaticRunSec: roundedMaxStatic,
+      longStaticSceneIndices,
+      summaryTr: pacingSummaryTr,
+    },
+    staleAnimations: {
+      count: staleEntries.length,
+      scenes: staleEntries,
+    },
+    ...(renderedMp4 ? { renderedMp4 } : {}),
+  };
+
+  return {
+    issues: [...localIssues, ...extraIssues],
+    productionAudit,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1738,17 +2571,20 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     }
   }
 
-  // Step 1: Zero-quota deterministic local pre-checks
+  // Step 1: Zero-quota deterministic pre-audit (local checks + production & audio health)
   emitProgress({
     checked: 0,
     total: targetIndices.length,
-    stage: 'Lokal deterministik ön-tarama yapılıyor...',
+    stage: 'Lokal deterministik ön-tarama ve üretim sağlığı kontrol ediliyor...',
   });
 
-  const localIssues = await runLocalPreChecks({
+  const { issues: localIssues, productionAudit } = await runDeterministicPreAudit({
     projectDir,
-    scenes,
+    timeline,
     targetIndices,
+    sfxLibraryDir: options.sfxLibraryDir,
+    brandMusicDir: options.brandMusicDir,
+    checkRenderedOutputMp4: options.checkRenderedOutputMp4,
   });
 
   if (localOnly) {
@@ -1767,6 +2603,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
       }),
       skippedScenes: [],
       issues: mergedIssues,
+      productionAudit,
     };
 
     const reportPath = resolveInsideDir(projectDir, 'qa_audit_report.json');
@@ -1919,11 +2756,35 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
         continue;
       }
 
-      const frame = await extractSceneAuditFrame({
-        filePath: target.absPath,
-        mediaKind: target.mediaKind,
-        tempDir,
-      });
+      const isVideoMedia =
+        target.mediaKind === 'video' &&
+        (scene.mediaType === 'ai_video' || scene.mediaType === 'stock_video' || !target.isCustomHtml);
+
+      const extractedFrames = isVideoMedia
+        ? await extractSceneAuditFrames({
+            filePath: target.absPath,
+            mediaKind: 'video',
+            tempDir,
+            sampleFractions: QA_VIDEO_SAMPLE_FRACTIONS,
+          })
+        : await (async () => {
+            const single = await extractSceneAuditFrame({
+              filePath: target.absPath!,
+              mediaKind: target.mediaKind as 'image' | 'video',
+              tempDir,
+            });
+            return single ? [single] : [];
+          })();
+
+      const frame = extractedFrames[0] || null;
+      const additionalImages: QualityAuditVisionImagePart[] = extractedFrames
+        .slice(1)
+        .map((extra, extraIdx) => ({
+          base64: extra.base64,
+          mimeType: 'image/jpeg',
+          label: `Video karesi #${extraIdx + 2} (%${Math.round((extra.sampleFraction ?? 0.75) * 100)})`,
+          ...(typeof extra.sampledAtSec === 'number' ? { sampledAtSec: extra.sampledAtSec } : {}),
+        }));
 
       if (!frame) {
         skippedScenes.push({
@@ -1949,12 +2810,17 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
         `ERA_ANCHOR_SHEET: ${anchorJsonCompact}`,
         `SAHNE_BILGISI: sceneIndex=${sceneIndex}, orderNumber=${orderNumber}, title="${sceneTitle}", era="${scene.era || ''}", mediaType="${scene.mediaType || 'ai_image'}", visualType="${visualType}"`,
         `SAHNE_ANLATIMI: "${narration}"`,
-        ...(isInfographicOrHud
+        ...(additionalImages.length > 0
           ? [
-              `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; yalnızca gerçek İngilizce sızıntı, yanlış dini/kültürel ikonografi veya boş/bozuk katman varsa raporla.`,
+              `COKLU_VIDEO_KARESI: Bu video sahnesinden 2 temsili kare (%20 ve %75) gönderildi. Her iki karede AI deformasyonu (eriyen el/yüz, ekstra uzuv, bozuk yazı), kareler arası stil kopuşu ve modern obje/turist kaçağını denetle.`,
             ]
           : []),
-        `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de EraAnchorSheet (ve varsa timelineEras[]) + sahnenin KENDİ dönemi/anlatımıyla çapraz sorgula. Tüm alanlar %100 Türkçe olmalı (Türkçe İ/I kuralına uy; kesik ses anlatımını kusur sayma). Aynı sahne için en fazla ${QA_MAX_ISSUES_PER_SCENE} en kritik benzersiz bulgu döndür; kusur yoksa [] döndür. Her nesnede "sceneIndex", "severity", "category", "visualObservation" (saf görsel olgu), "evidence" (kural/anlatım çelişkisi — visualObservation kopyası olmasın), "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
+        ...(isInfographicOrHud
+          ? [
+              `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; yalnızca gerçek İngilizce sızıntı, yanlış dini/kültürel ikonografi, metin taşması/kontrast veya boş/bozuk katman varsa raporla.`,
+            ]
+          : []),
+        `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de EraAnchorSheet (ve varsa timelineEras[]) + sahnenin KENDİ dönemi/anlatımıyla çapraz sorgula. Dönem doğru olsa bile görsel anlatılan ana olayla açıkça alakasızsa "low_relevance" (warning) olarak raporla. Tüm alanlar %100 Türkçe olmalı (Türkçe İ/I kuralına uy; kesik ses anlatımını kusur sayma). Aynı sahne için en fazla ${QA_MAX_ISSUES_PER_SCENE} en kritik benzersiz bulgu döndür; kusur yoksa [] döndür. Her nesnede "sceneIndex", "severity", "category", "visualObservation" (saf görsel olgu), "evidence" (kural/anlatım çelişkisi — visualObservation kopyası olmasın), "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
       ];
       const prompt = promptLines.join('\n');
 
@@ -1966,6 +2832,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           systemInstruction: qaSystemInstruction,
           imageBase64: frame.base64,
           imageMimeType: 'image/jpeg',
+          ...(additionalImages.length > 0 ? { additionalImages } : {}),
           label: `qa_vision:${projectSlug}:s${orderNumber}`,
           allowFlashFallback: false,
           maxTokens: QA_VISION_MAX_TOKENS,
@@ -2078,6 +2945,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     }),
     skippedScenes,
     issues: mergedIssues,
+    productionAudit,
     ...(partial ? { partial: true } : {}),
     ...(stoppedReason ? { stoppedReason } : {}),
     ...(errorCode ? { errorCode } : {}),
@@ -2359,6 +3227,8 @@ export interface CleanMediaSuggestion {
   width: number;
   height: number;
   score: number;
+  confidence: number;
+  eraCompatible: boolean;
   reasonTr: string;
 }
 
@@ -3041,6 +3911,25 @@ export async function suggestCleanMediaCandidates(params: {
     if (item.qualityDecision === 'keep') score += 2;
     if (item.mediaKind === preferredKind) score += 1.5;
 
+    // v4.4-C: Calibrated confidence score (0..1) for Safe Auto-Fix threshold (>= 0.75)
+    const qualityBonus =
+      (item.orientation === 'landscape' ? 0.08 : 0) +
+      (item.qualityDecision === 'keep' ? 0.07 : 0) +
+      (item.mediaKind === preferredKind ? 0.05 : 0);
+    let confidence = 0.2;
+    if (matchedNarration.length === 0 && matchedEra.length === 0) {
+      confidence = Math.min(0.45, 0.2 + qualityBonus);
+    } else if (matchedNarration.length === 0 && matchedEra.length > 0) {
+      const eraStrength = Math.min(1, matchedEra.length / 1.5);
+      confidence = Math.min(0.68, 0.35 + eraStrength * 0.2 + qualityBonus);
+    } else {
+      const narrationStrength = Math.min(1, matchedNarration.length / 2.5);
+      const eraStrength = Math.min(1, matchedEra.length / 1.5);
+      confidence = Math.min(0.99, 0.42 + narrationStrength * 0.3 + eraStrength * 0.16 + qualityBonus);
+    }
+    confidence = Number(confidence.toFixed(2));
+    const eraCompatible = forbiddenHits === 0;
+
     const reasonParts: string[] = [];
     if (matchedNarration.length > 0) {
       reasonParts.push(`Anlatım uyumu (${matchedNarration.slice(0, 3).join(', ')})`);
@@ -3073,11 +3962,13 @@ export async function suggestCleanMediaCandidates(params: {
       width: Number(item.width) || 0,
       height: Number(item.height) || 0,
       score: Number(score.toFixed(2)),
+      confidence,
+      eraCompatible,
       reasonTr: reasonParts.join(' • '),
     });
   }
 
-  scored.sort((a, b) => b.score - a.score || a.filename.localeCompare(b.filename));
+  scored.sort((a, b) => b.score - a.score || b.confidence - a.confidence || a.filename.localeCompare(b.filename));
   const candidates = scored.slice(0, maxCandidates);
 
   const cleanSearchTerms = [
@@ -3113,4 +4004,533 @@ export async function suggestCleanMediaCandidates(params: {
     ...(emptyReasonTr ? { emptyReasonTr } : {}),
   };
 }
+
+// ---------------------------------------------------------------------------
+// 9. v4.4-C — Safe Automatic Fix Autopilot & Atomic 1-Click Batch Revert
+// ---------------------------------------------------------------------------
+
+export interface SafeAutoFixBatchSnapshot {
+  sceneIndex: number;
+  orderNumber: number;
+  fixKind: 'html' | 'media';
+  previousHtml?: string;
+  previousCustomHtmlPath?: string | null;
+  previousInlineHtml?: string | null;
+  previousRenderedPath?: string | null;
+  previousMedia?: QaSceneMediaSnapshot;
+  appliedDescriptionTr: string;
+}
+
+export interface SafeAutoFixAppliedScene {
+  sceneIndex: number;
+  orderNumber: number;
+  fixKind: 'html' | 'media';
+  category: string;
+  confidence?: number;
+  detailTr: string;
+}
+
+export interface SafeAutoFixHumanReviewItem {
+  sceneIndex: number;
+  orderNumber: number;
+  category: string;
+  reasonTr: string;
+}
+
+export interface SafeAutoFixStaleSceneItem {
+  sceneIndex: number;
+  orderNumber: number;
+  detailTr: string;
+}
+
+export interface SafeAutoFixResult {
+  batchId: string;
+  fixedCount: number;
+  fixedScenes: SafeAutoFixAppliedScene[];
+  needsHumanReview: SafeAutoFixHumanReviewItem[];
+  staleScenesToRender: SafeAutoFixStaleSceneItem[];
+  previousSnapshots: SafeAutoFixBatchSnapshot[];
+  summaryTr: string;
+}
+
+export interface SafeAutoFixApplyCandidateResult {
+  relativePath: string;
+  previewUrl: string;
+  durationSec?: number;
+}
+
+export interface AutoFixSafeQualityAuditParams {
+  projectDir: string;
+  projectSlug: string;
+  issues?: QualityAuditIssue[];
+  localLibraryItems?: QaLibraryItemLike[];
+  isDuplicateFn?: (item: QaLibraryItemLike) => boolean;
+  llmInvoker?: QualityAuditLlmInvoker;
+  applyCandidateFn?: (
+    candidate: CleanMediaSuggestion,
+    sceneIndex: number
+  ) => Promise<SafeAutoFixApplyCandidateResult>;
+  confidenceThreshold?: number;
+  signal?: AbortSignal;
+}
+
+export interface RevertQualityAuditBatchFixParams {
+  projectDir: string;
+  projectSlug: string;
+  batchId: string;
+  previousSnapshots?: SafeAutoFixBatchSnapshot[];
+}
+
+export interface RevertQualityAuditBatchFixResult {
+  ok: true;
+  batchId: string;
+  revertedCount: number;
+  revertedScenes: number[];
+}
+
+const SAFE_HTML_FIXABLE_CATEGORIES = new Set<string>([
+  'turkish_text',
+  'english_text',
+  'iconography',
+  'empty_islam_circle',
+  'visual_defect',
+]);
+
+const SAFE_VISUAL_FIXABLE_CATEGORIES = new Set<string>([
+  'low_relevance',
+  'anachronism',
+  'modern_leak',
+  'dark_blank',
+  'weak_match',
+  'visual_defect',
+]);
+
+interface StoredQaBatchRecord {
+  batchId: string;
+  createdAt: string;
+  previousSnapshots: SafeAutoFixBatchSnapshot[];
+}
+
+/**
+ * v4.4-C: 2-Tier Safe Auto-Fix Autopilot.
+ * Only executes 100% safe, reversible fixes:
+ *  - Safe HTML issues -> `fixSceneCustomHtmlWithAi` (`allowFlashFallback: false`) + strict integrity check
+ *  - Safe Visual issues -> `suggestCleanMediaCandidates` (100% zero-duplicate) ONLY if `confidence >= 0.75`
+ *  - `stale_animation` -> collected into `staleScenesToRender[]` (0 LLM quota)
+ * Everything else (low-confidence visuals, audio/BGM, missing media requiring bot gen) goes to `needsHumanReview[]`.
+ */
+export async function autoFixSafeQualityAuditIssues(
+  params: AutoFixSafeQualityAuditParams
+): Promise<SafeAutoFixResult> {
+  const {
+    projectDir,
+    projectSlug,
+    localLibraryItems = [],
+    isDuplicateFn,
+    llmInvoker,
+    applyCandidateFn,
+    signal,
+  } = params;
+  const threshold =
+    typeof params.confidenceThreshold === 'number' &&
+    params.confidenceThreshold > 0 &&
+    params.confidenceThreshold <= 1
+      ? params.confidenceThreshold
+      : SAFE_AUTOFIX_CONFIDENCE_THRESHOLD;
+
+  const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+  if (!timelinePath || !fs.existsSync(timelinePath)) {
+    throw new Error(`Proje timeline.json dosyası bulunamadı (${projectSlug}).`);
+  }
+
+  let activeIssues: QualityAuditIssue[] = Array.isArray(params.issues) ? params.issues : [];
+  if (activeIssues.length === 0) {
+    const existingReport = await readExistingReport(projectDir);
+    activeIssues = existingReport?.issues || [];
+  }
+  activeIssues = activeIssues.filter((iss) => iss && !iss.dismissed);
+
+  const eraAnchor = await readExistingEraAnchor(projectDir);
+  const timelineInitial = await readJsonWithRetry<AuditTimelineDocument>(timelinePath);
+  const scenesInitial = Array.isArray(timelineInitial.scenes) ? timelineInitial.scenes : [];
+
+  const batchId = `qa_batch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const fixedScenes: SafeAutoFixAppliedScene[] = [];
+  const needsHumanReview: SafeAutoFixHumanReviewItem[] = [];
+  const staleScenesToRender: SafeAutoFixStaleSceneItem[] = [];
+  const previousSnapshots: SafeAutoFixBatchSnapshot[] = [];
+
+  // Track scenes already handled and candidates already assigned during this batch (Zero-Duplicate Shield)
+  const handledSceneIndices = new Set<number>();
+  const batchAssignedIds = new Set<string>();
+  const batchAssignedFilenames = new Set<string>();
+
+  // Group active issues by sceneIndex
+  const issuesByScene = new Map<number, QualityAuditIssue[]>();
+  for (const iss of activeIssues) {
+    if (!Number.isInteger(iss.sceneIndex) || iss.sceneIndex < 0 || iss.sceneIndex >= scenesInitial.length) {
+      continue;
+    }
+    const list = issuesByScene.get(iss.sceneIndex) || [];
+    list.push(iss);
+    issuesByScene.set(iss.sceneIndex, list);
+  }
+
+  for (const [sceneIndex, sceneIssues] of issuesByScene.entries()) {
+    if (signal?.aborted) break;
+    const scene = scenesInitial[sceneIndex];
+    if (!scene) continue;
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+
+    // 1) Collect stale_animation findings (0 LLM quota)
+    const staleIssues = sceneIssues.filter((i) => i.category === 'stale_animation');
+    if (staleIssues.length > 0) {
+      staleScenesToRender.push({
+        sceneIndex,
+        orderNumber,
+        detailTr: staleIssues[0].evidence || `Sahne #${orderNumber} animasyonu yeniden render edilmeli.`,
+      });
+    }
+
+    const nonStaleIssues = sceneIssues.filter((i) => i.category !== 'stale_animation');
+    if (nonStaleIssues.length === 0) continue;
+
+    // Pick highest-priority issue for this scene (critical before warning)
+    const primaryIssue = [...nonStaleIssues].sort((a, b) =>
+      a.severity === b.severity ? 0 : a.severity === 'critical' ? -1 : 1
+    )[0];
+
+    const isCustomHtmlScene = Boolean(
+      scene.motionSpec?.customHtmlPath ||
+        scene.motionSpec?.inlineHtml ||
+        scene.customHtmlPath ||
+        scene.motionSpec?.template === 'custom_html'
+    );
+
+    // 2) Safe Tier A: custom_html repair via AI with integrity check
+    if (isCustomHtmlScene && SAFE_HTML_FIXABLE_CATEGORIES.has(primaryIssue.category)) {
+      if (!llmInvoker) {
+        needsHumanReview.push({
+          sceneIndex,
+          orderNumber,
+          category: primaryIssue.category,
+          reasonTr: 'HTML otomatik düzeltme için aktif Hydrogen/Colab LLM bağlantısı gerekli.',
+        });
+        continue;
+      }
+
+      try {
+        const htmlFix = await fixSceneCustomHtmlWithAi({
+          projectDir,
+          projectSlug,
+          sceneIndex,
+          issue: {
+            category: primaryIssue.category,
+            severity: primaryIssue.severity,
+            visualObservation: primaryIssue.visualObservation,
+            evidence: primaryIssue.evidence,
+            fixHint: primaryIssue.fixHint,
+          },
+          llmInvoker,
+          signal,
+        });
+
+        previousSnapshots.push({
+          sceneIndex,
+          orderNumber,
+          fixKind: 'html',
+          previousHtml: htmlFix.previousHtml,
+          previousCustomHtmlPath: htmlFix.previousCustomHtmlPath,
+          previousInlineHtml: htmlFix.previousInlineHtml,
+          previousRenderedPath: htmlFix.previousRenderedPath,
+          appliedDescriptionTr: `custom_html otomatik düzeltildi (${primaryIssue.category})`,
+        });
+        fixedScenes.push({
+          sceneIndex,
+          orderNumber,
+          fixKind: 'html',
+          category: primaryIssue.category,
+          detailTr: `custom_html güvenli yama ile onarıldı (${primaryIssue.category}).`,
+        });
+        staleScenesToRender.push({
+          sceneIndex,
+          orderNumber,
+          detailTr: `Sahne #${orderNumber} HTML yamalandı; MP4 yeniden render edilmeli.`,
+        });
+        handledSceneIndices.add(sceneIndex);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'HTML doğrulama/yama hatası';
+        needsHumanReview.push({
+          sceneIndex,
+          orderNumber,
+          category: primaryIssue.category,
+          reasonTr: `HTML güvenli yama atlandı (bozuk kod yazılmadı): ${msg}`,
+        });
+      }
+      continue;
+    }
+
+    // 3) Safe Tier B: Visual replacement ONLY if high-confidence (>= 0.75) unused era-compatible candidate exists
+    if (!isCustomHtmlScene && SAFE_VISUAL_FIXABLE_CATEGORIES.has(primaryIssue.category)) {
+      const freshTimeline = await readJsonWithRetry<AuditTimelineDocument>(timelinePath);
+      const suggestions = await suggestCleanMediaCandidates({
+        projectDir,
+        projectSlug,
+        sceneIndex,
+        issue: {
+          category: primaryIssue.category,
+          severity: primaryIssue.severity,
+          visualObservation: primaryIssue.visualObservation,
+          evidence: primaryIssue.evidence,
+          fixHint: primaryIssue.fixHint,
+        },
+        timeline: freshTimeline,
+        eraAnchor,
+        localLibraryItems,
+        isDuplicateFn: (item) => {
+          if (isDuplicateFn && isDuplicateFn(item)) return true;
+          if (batchAssignedIds.has(item.id.toLowerCase())) return true;
+          if (batchAssignedFilenames.has(item.filename.toLowerCase())) return true;
+          return false;
+        },
+        maxCandidates: 4,
+      });
+
+      const best = suggestions.candidates.find(
+        (cand) => cand.confidence >= threshold && cand.eraCompatible
+      );
+
+      if (!best) {
+        const topConf = suggestions.candidates[0]?.confidence;
+        needsHumanReview.push({
+          sceneIndex,
+          orderNumber,
+          category: primaryIssue.category,
+          reasonTr:
+            typeof topConf === 'number'
+              ? `En iyi aday güven skoru %${Math.round(topConf * 100)} (eşik %${Math.round(
+                  threshold * 100
+                )}); rastgele görsel atanmadı, insan onayı bekleniyor.`
+              : 'Yüksek güvenli (%75+) kullanılmamış temiz aday bulunamadı; insan onayı bekleniyor.',
+        });
+        continue;
+      }
+
+      try {
+        let appliedMedia: SafeAutoFixApplyCandidateResult;
+        if (applyCandidateFn) {
+          appliedMedia = await applyCandidateFn(best, sceneIndex);
+        } else {
+          // Direct local copy into projectDir/media/images or media/stock
+          const srcAbs = path.resolve(best.filePath);
+          if (!fs.existsSync(srcAbs)) {
+            throw new Error(`Aday dosya diskte bulunamadı: ${best.filename}`);
+          }
+          const subDir = best.mediaKind === 'video' ? 'media/stock' : 'media/images';
+          const destDir = resolveInsideDir(projectDir, subDir);
+          if (!destDir) throw new Error('Hedef medya klasörü güvenli değil.');
+          await fsp.mkdir(destDir, { recursive: true });
+          const safeBase = path.basename(best.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+          const destName = `qa_autofix_s${orderNumber}_${safeBase}`;
+          const destAbs = resolveInsideDir(destDir, destName);
+          if (!destAbs) throw new Error('Hedef dosya adı güvenli değil.');
+          await fsp.copyFile(srcAbs, destAbs);
+          const relPath = `${subDir}/${destName}`;
+          appliedMedia = {
+            relativePath: relPath,
+            previewUrl: `/api/projects/${encodeURIComponent(projectSlug)}/media/${relPath}`,
+          };
+        }
+
+        const prevMedia = await withProjectTimelineLock(projectSlug, async () => {
+          const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+          const docScenes = Array.isArray(doc.scenes)
+            ? (doc.scenes as Array<Record<string, unknown>>)
+            : [];
+          const targetScene = docScenes[sceneIndex];
+          if (!targetScene) {
+            throw new Error(`Sahne #${orderNumber} bulunamadı.`);
+          }
+
+          const snapshot: QaSceneMediaSnapshot = {
+            filename: typeof targetScene.filename === 'string' ? targetScene.filename : undefined,
+            mediaType: typeof targetScene.mediaType === 'string' ? targetScene.mediaType : undefined,
+            source: typeof targetScene.source === 'string' ? targetScene.source : undefined,
+            stockSource: typeof targetScene.stockSource === 'string' ? targetScene.stockSource : undefined,
+            stockId: typeof targetScene.stockId === 'string' ? targetScene.stockId : undefined,
+            sourceFile: typeof targetScene.sourceFile === 'string' ? targetScene.sourceFile : undefined,
+            previewUrl: typeof targetScene.previewUrl === 'string' ? targetScene.previewUrl : undefined,
+            videoClips: Array.isArray(targetScene.videoClips)
+              ? (targetScene.videoClips as Array<{ path?: string; durationSec?: number }>)
+              : undefined,
+          };
+
+          targetScene.filename = appliedMedia.relativePath;
+          targetScene.previewUrl = appliedMedia.previewUrl;
+          targetScene.source = 'local';
+          targetScene.stockSource = 'local';
+          targetScene.stockId = best.id;
+          targetScene.sourceFile = best.filename;
+          if (best.mediaKind === 'video') {
+            targetScene.mediaType = 'stock_video';
+            targetScene.videoClips = [
+              {
+                path: appliedMedia.relativePath,
+                durationSec: appliedMedia.durationSec || 6,
+              },
+            ];
+          } else {
+            targetScene.mediaType =
+              targetScene.mediaType === 'stock_video' || targetScene.mediaType === 'ai_video'
+                ? 'stock_photo'
+                : targetScene.mediaType || 'stock_photo';
+            delete targetScene.videoClips;
+          }
+
+          await writeJsonFileAtomic(timelinePath, doc);
+          return snapshot;
+        });
+
+        batchAssignedIds.add(best.id.toLowerCase());
+        batchAssignedFilenames.add(best.filename.toLowerCase());
+        previousSnapshots.push({
+          sceneIndex,
+          orderNumber,
+          fixKind: 'media',
+          previousMedia: prevMedia,
+          appliedDescriptionTr: `${best.filename} (%${Math.round(best.confidence * 100)} güven)`,
+        });
+        fixedScenes.push({
+          sceneIndex,
+          orderNumber,
+          fixKind: 'media',
+          category: primaryIssue.category,
+          confidence: best.confidence,
+          detailTr: `Temiz arşiv görseli atandı: ${best.filename} (%${Math.round(best.confidence * 100)} güven).`,
+        });
+        handledSceneIndices.add(sceneIndex);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Medya atama hatası';
+        needsHumanReview.push({
+          sceneIndex,
+          orderNumber,
+          category: primaryIssue.category,
+          reasonTr: `Otomatik medya ataması yapılamadı: ${msg}`,
+        });
+      }
+      continue;
+    }
+
+    // 4) Untouchable / Human-Review-Only categories (e.g. missing_media requiring bot gen, audio, unknown)
+    if (!handledSceneIndices.has(sceneIndex)) {
+      needsHumanReview.push({
+        sceneIndex,
+        orderNumber,
+        category: primaryIssue.category,
+        reasonTr:
+          primaryIssue.category === 'missing_media'
+            ? 'Eksik medya için yeni üretim veya manuel seçim gerekiyor (otomatik dokunulmadı).'
+            : `Bu bulgu türü (${primaryIssue.category}) güvenli otopilot kapsamı dışındadır; insan onayı bekleniyor.`,
+      });
+    }
+  }
+
+  // Persist batch snapshot history atomically for reliable 1-click revert
+  if (previousSnapshots.length > 0) {
+    const historyPath = resolveInsideDir(projectDir, 'qa_batch_history.json');
+    if (historyPath) {
+      await withProjectTimelineLock(projectSlug, async () => {
+        let records: StoredQaBatchRecord[] = [];
+        if (fs.existsSync(historyPath)) {
+          const parsed = await readJsonWithRetry<StoredQaBatchRecord[]>(historyPath).catch(() => []);
+          if (Array.isArray(parsed)) records = parsed;
+        }
+        records.push({
+          batchId,
+          createdAt: new Date().toISOString(),
+          previousSnapshots,
+        });
+        // Keep last 10 batches
+        if (records.length > 10) records = records.slice(-10);
+        await writeJsonFileAtomic(historyPath, records);
+      });
+    }
+  }
+
+  const uniqueStale: SafeAutoFixStaleSceneItem[] = [];
+  const seenStaleIdx = new Set<number>();
+  for (const st of staleScenesToRender) {
+    if (!seenStaleIdx.has(st.sceneIndex)) {
+      seenStaleIdx.add(st.sceneIndex);
+      uniqueStale.push(st);
+    }
+  }
+
+  const summaryTr = `${fixedScenes.length} sahne düzeltildi · ${needsHumanReview.length} sahne insan onayı bekliyor${
+    uniqueStale.length > 0 ? ` · ${uniqueStale.length} sahne yeniden render bekliyor` : ''
+  }`;
+
+  return {
+    batchId,
+    fixedCount: fixedScenes.length,
+    fixedScenes,
+    needsHumanReview,
+    staleScenesToRender: uniqueStale,
+    previousSnapshots,
+    summaryTr,
+  };
+}
+
+/**
+ * v4.4-C: 1-Click Atomic Batch Undo (`revertQualityAuditBatchFix`).
+ * Restores every HTML file and timeline scene snapshot from a Safe Auto-Fix batch verbatim.
+ */
+export async function revertQualityAuditBatchFix(
+  params: RevertQualityAuditBatchFixParams
+): Promise<RevertQualityAuditBatchFixResult> {
+  const { projectDir, projectSlug, batchId } = params;
+  if (!batchId || !String(batchId).trim()) {
+    throw new Error('Geri alınacak batchId belirtilmedi.');
+  }
+
+  let snapshots = Array.isArray(params.previousSnapshots) ? params.previousSnapshots : [];
+  if (snapshots.length === 0) {
+    const historyPath = resolveInsideDir(projectDir, 'qa_batch_history.json');
+    if (historyPath && fs.existsSync(historyPath)) {
+      const records = await readJsonWithRetry<StoredQaBatchRecord[]>(historyPath).catch(() => []);
+      const found = Array.isArray(records) ? records.find((r) => r.batchId === batchId) : undefined;
+      if (found && Array.isArray(found.previousSnapshots)) {
+        snapshots = found.previousSnapshots;
+      }
+    }
+  }
+
+  if (snapshots.length === 0) {
+    throw new Error(`Geri alınacak toplu düzeltme kaydı bulunamadı (${batchId}).`);
+  }
+
+  const revertedScenes: number[] = [];
+  for (const snap of snapshots) {
+    await revertQualityAuditSceneFix({
+      projectDir,
+      projectSlug,
+      sceneIndex: snap.sceneIndex,
+      revertType: snap.fixKind,
+      previousHtml: snap.previousHtml,
+      previousCustomHtmlPath: snap.previousCustomHtmlPath,
+      previousInlineHtml: snap.previousInlineHtml,
+      previousRenderedPath: snap.previousRenderedPath,
+      previousMedia: snap.previousMedia,
+    });
+    revertedScenes.push(snap.sceneIndex);
+  }
+
+  return {
+    ok: true,
+    batchId,
+    revertedCount: revertedScenes.length,
+    revertedScenes,
+  };
+}
+
 

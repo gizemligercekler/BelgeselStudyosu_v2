@@ -41,6 +41,177 @@ import sys
 import threading
 import time
 
+# v4.4-C: Windows CPU Freeze / OpenCV & BLAS Thread-Storm Protection
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["OPENCV_FOR_THREADS_NUM"] = "1"
+
+WINDOWS_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+def get_subprocess_priority_kwargs(platform_name: str | None = None) -> dict[str, int]:
+    """Returns BELOW_NORMAL_PRIORITY_CLASS creationflags on Windows so UI stays 100% responsive."""
+    plat = platform_name if platform_name is not None else os.name
+    if plat == "nt":
+        return {"creationflags": WINDOWS_BELOW_NORMAL_PRIORITY_CLASS}
+    return {}
+
+
+def configure_opencv_single_thread(cv2_mod) -> dict[str, bool | int]:
+    """Locks OpenCV to single-threaded CPU execution and disables OpenCL to prevent thread-storms."""
+    threads_set = False
+    opencl_disabled = False
+    try:
+        if hasattr(cv2_mod, "setNumThreads"):
+            cv2_mod.setNumThreads(1)
+            threads_set = True
+    except Exception:
+        pass
+    try:
+        ocl = getattr(cv2_mod, "ocl", None)
+        if ocl is not None and hasattr(ocl, "setUseOpenCL"):
+            ocl.setUseOpenCL(False)
+            opencl_disabled = True
+    except Exception:
+        pass
+    return {"threads": 1 if threads_set else 0, "opencl_disabled": opencl_disabled}
+
+
+def compute_safe_render_workers(
+    cpu_cores: int,
+    requested_workers: int = 0,
+    subpixel_backend: str = "ffmpeg_supersample",
+    is_gpu: bool = False,
+) -> tuple[int, int]:
+    """
+    Computes safe (workers, threads_per_worker) preventing CPU lockups when sub-pixel
+    cv2/pil rendering is active.
+    """
+    safe_cores = max(1, int(cpu_cores or 4))
+    subpixel_active = subpixel_backend in ("cv2", "pil")
+    if subpixel_active:
+        auto_cap = min(2, max(1, safe_cores // 4))
+        if requested_workers > 0:
+            workers = max(1, min(3, int(requested_workers)))
+        else:
+            workers = auto_cap
+        threads_per_worker = 2
+        return workers, threads_per_worker
+
+    if requested_workers > 0:
+        workers = max(1, min(12, int(requested_workers)))
+    elif is_gpu:
+        workers = min(3, max(2, safe_cores // 2))
+    else:
+        workers = 1 if safe_cores <= 2 else max(2, min(4, safe_cores // 2))
+    threads_per_worker = max(2, min(4, safe_cores // workers))
+    return workers, threads_per_worker
+
+
+def format_progress_line(
+    phase: int,
+    pct: float,
+    eta_sec: float | int | None,
+    label: str,
+) -> str:
+    """Formats standard v4.4-C telemetry line parsed by server.ts and Step3Export.tsx."""
+    safe_phase = 3 if phase >= 3 else (2 if phase == 2 else 1)
+    safe_pct = max(0.0, min(100.0, round(float(pct), 1)))
+    if eta_sec is None or not math.isfinite(float(eta_sec)) or float(eta_sec) < 0:
+        safe_eta = -1
+    else:
+        safe_eta = max(0, int(round(float(eta_sec))))
+    safe_label = str(label or "").replace('"', "'").replace("\n", " ").replace("\r", " ").strip()
+    return f'[PROGRESS] phase={safe_phase} pct={safe_pct:.1f} eta_sec={safe_eta} label="{safe_label}"'
+
+
+class ThreePhaseProgressTracker:
+    """
+    v4.4-C Honest 3-Phase Progress & 8-Scene EMA ETA Tracker:
+      - Phase 1 (0% -> 75%): Scene rendering (`round(75 * done / total, 1)`)
+      - Phase 2 (75% -> 88%): Concatenation, transitions & overlays
+      - Phase 3 (88% -> 100%): Broadcast Audio Master (-14 LUFS) & Final Mux
+      - 100% is ONLY reached after the final output file is verified on disk.
+    """
+
+    def __init__(
+        self,
+        total_scenes: int,
+        total_video_sec: float = 0.0,
+        ema_window: int = 8,
+    ) -> None:
+        self.total_scenes = max(1, int(total_scenes))
+        self.total_video_sec = max(0.0, float(total_video_sec))
+        self.ema_window = max(2, int(ema_window))
+        self.ema_alpha = 2.0 / float(self.ema_window + 1)
+        self.recent_scene_secs: list[float] = []
+        self.ema_sec_per_scene: float | None = None
+        self.phase2_buffer_sec = max(8.0, min(45.0, self.total_scenes * 0.15))
+        self.phase3_buffer_sec = max(12.0, min(90.0, self.total_video_sec * 0.04))
+        self.last_done = 0
+
+    def compute_phase1_pct(self, done: int, total: int | None = None) -> float:
+        t = max(1, int(total if total is not None else self.total_scenes))
+        d = max(0, min(t, int(done)))
+        return round(75.0 * float(d) / float(t), 1)
+
+    def record_scene_completion(self, scene_interval_sec: float, done: int) -> tuple[float, int | None]:
+        interval = max(0.05, float(scene_interval_sec))
+        self.recent_scene_secs.append(interval)
+        if len(self.recent_scene_secs) > self.ema_window:
+            self.recent_scene_secs = self.recent_scene_secs[-self.ema_window :]
+        if self.ema_sec_per_scene is None:
+            self.ema_sec_per_scene = interval
+        else:
+            self.ema_sec_per_scene = (
+                self.ema_alpha * interval + (1.0 - self.ema_alpha) * self.ema_sec_per_scene
+            )
+        self.last_done = max(self.last_done, int(done))
+        pct = self.compute_phase1_pct(self.last_done, self.total_scenes)
+        remaining_scenes = max(0, self.total_scenes - self.last_done)
+        eta_sec = int(
+            round(
+                remaining_scenes * self.ema_sec_per_scene
+                + self.phase2_buffer_sec
+                + self.phase3_buffer_sec
+            )
+        )
+        return pct, max(1, eta_sec)
+
+    def format_phase1(self, done: int, label: str = "Faz 1/3 — Sahne Render") -> str:
+        pct = self.compute_phase1_pct(done, self.total_scenes)
+        if self.ema_sec_per_scene is None:
+            eta: int | None = None
+        else:
+            rem = max(0, self.total_scenes - max(0, int(done)))
+            eta = max(
+                1,
+                int(round(rem * self.ema_sec_per_scene + self.phase2_buffer_sec + self.phase3_buffer_sec)),
+            )
+        return format_progress_line(1, pct, eta, f"{label} ({done}/{self.total_scenes})")
+
+    def format_phase2(self, progress_in_phase: float = 0.0, label: str = "Faz 2/3 — Birleştirme, Geçişler & Bindirmeler") -> str:
+        frac = max(0.0, min(1.0, float(progress_in_phase)))
+        pct = round(75.0 + 13.0 * frac, 1)
+        eta = max(1, int(round(self.phase2_buffer_sec * (1.0 - frac) + self.phase3_buffer_sec)))
+        return format_progress_line(2, pct, eta, label)
+
+    def format_phase3(self, progress_in_phase: float = 0.0, label: str = "Faz 3/3 — Broadcast Ses Master (-14 LUFS) & Final Mux") -> str:
+        # Clamp below 99.5% until verified complete
+        frac = max(0.0, min(0.95, float(progress_in_phase)))
+        pct = round(88.0 + 11.5 * frac, 1)
+        eta = max(1, int(round(self.phase3_buffer_sec * (1.0 - frac))))
+        return format_progress_line(3, pct, eta, label)
+
+    def format_verified_complete(self, final_output_path: Path, label: str = "Faz 3/3 — Tamamlandı ve Doğrulandı") -> str | None:
+        """Only emits 100.0% after the final rendered file exists and is non-empty on disk."""
+        if final_output_path.exists() and final_output_path.is_file() and final_output_path.stat().st_size > 0:
+            return format_progress_line(3, 100.0, 0, label)
+        return None
+
+
 _RENDER_ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _RENDER_ENGINE_DIR not in sys.path:
     sys.path.insert(0, _RENDER_ENGINE_DIR)
@@ -2429,6 +2600,7 @@ def run_cmd(cmd: list[str], label: str, cwd: Path | None = None) -> None:
         encoding="utf-8",
         errors="replace",
         cwd=str(cwd) if cwd else None,
+        **get_subprocess_priority_kwargs(),
     )
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-25:])
@@ -3277,6 +3449,7 @@ def detect_subpixel_camera_backend(force_refresh: bool = False) -> str:
     try:
         import cv2  # type: ignore[import-not-found]
         import numpy as np  # type: ignore[import-not-found]
+        configure_opencv_single_thread(cv2)
         _ = (cv2.INTER_CUBIC, np.float32)
         _CACHED_SUBPIXEL_BACKEND = "cv2"
         return _CACHED_SUBPIXEL_BACKEND
@@ -3491,6 +3664,7 @@ def render_subpixel_camera_clip(
         try:
             import cv2  # type: ignore[import-not-found]
             import numpy as np  # type: ignore[import-not-found]
+            configure_opencv_single_thread(cv2)
 
             raw_bytes = np.fromfile(str(src_p), dtype=np.uint8)
             img = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
@@ -3521,6 +3695,7 @@ def render_subpixel_camera_clip(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=str(cwd) if cwd else None,
+                **get_subprocess_priority_kwargs(),
             )
             stderr_b = b""
             try:
@@ -3603,6 +3778,7 @@ def render_subpixel_camera_clip(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=str(cwd) if cwd else None,
+                **get_subprocess_priority_kwargs(),
             )
             stderr_b = b""
             try:
@@ -7031,13 +7207,13 @@ def main() -> None:
 
     enc_label, enc_args, is_gpu = detect_video_encoder(ffmpeg_bin, force_cpu=args.cpu)
     cpu_cores = os.cpu_count() or 4
-    if args.workers > 0:
-        workers = max(1, min(12, args.workers))
-    elif is_gpu:
-        workers = min(3, max(2, cpu_cores // 2))
-    else:
-        workers = 1 if cpu_cores <= 2 else max(2, min(4, cpu_cores // 2))
-    threads_per_worker = max(2, cpu_cores // workers)
+    active_subpixel_backend = detect_subpixel_camera_backend()
+    workers, threads_per_worker = compute_safe_render_workers(
+        cpu_cores=cpu_cores,
+        requested_workers=args.workers,
+        subpixel_backend=active_subpixel_backend,
+        is_gpu=is_gpu,
+    )
 
     total_scenes = len(parsed_scenes)
     total_dur = float(data.get("totalAudioDuration", sum(float(s["durationSec"]) for s in scenes)))
@@ -8059,28 +8235,33 @@ def main() -> None:
         total_work_weight = sum(j["work_weight"] for j in jobs)
         total_bodies = sum(1 for j in jobs if j["kind"] == "body" and not j.get("is_brand"))
 
+        progress_tracker = ThreePhaseProgressTracker(
+            total_scenes=max(1, total_bodies),
+            total_video_sec=total_video_sec,
+            ema_window=8,
+        )
         progress_lock = threading.Lock()
         done_weight = 0.0
         done_frames = 0
         done_bodies = 0
+        last_body_ts = time.time()
         last_done_elapsed = 0.0
         stop_heartbeat = threading.Event()
 
+        print(progress_tracker.format_phase1(0, "Faz 1/3 — Sahne Render Başlıyor"), flush=True)
+
         def format_eta_snapshot() -> tuple[float, float, float | None, str]:
             elapsed = max(0.001, time.time() - started_at)
-            pct = (done_weight / total_work_weight * 100.0) if total_work_weight > 0 else 0.0
-            if done_weight <= 0.0 or last_done_elapsed <= 0.0:
+            pct = progress_tracker.compute_phase1_pct(done_bodies, max(1, total_bodies))
+            if progress_tracker.ema_sec_per_scene is None or done_bodies <= 0:
                 return (pct, elapsed, None, "--:--")
-            remaining_weight = max(0.0, total_work_weight - done_weight)
-            if remaining_weight <= 0.0:
-                eta_sec = 4.0
-            else:
-                base_eta = (last_done_elapsed / done_weight) * remaining_weight
-                since_last = max(0.0, elapsed - last_done_elapsed)
-                eta_sec = base_eta - since_last
-                if eta_sec < 5.0:
-                    eta_sec = max(5.0, (elapsed / done_weight) * remaining_weight)
-                eta_sec += 4.0
+            remaining_scenes = max(0, total_bodies - done_bodies)
+            eta_sec = max(
+                1.0,
+                remaining_scenes * progress_tracker.ema_sec_per_scene
+                + progress_tracker.phase2_buffer_sec
+                + progress_tracker.phase3_buffer_sec,
+            )
             finish_clock = (datetime.now() + timedelta(seconds=eta_sec)).strftime("%H:%M")
             return (pct, elapsed, eta_sec, finish_clock)
 
@@ -8099,6 +8280,10 @@ def main() -> None:
                         f"~{fmt_time(eta_sec)} (Tahmini bitis: {finish_clock})"
                         if eta_sec is not None
                         else "Hesaplaniyor (ilk sahneler isleniyor)..."
+                    )
+                    print(
+                        progress_tracker.format_phase1(cur_bodies, "Faz 1/3 — Sahne Render"),
+                        flush=True,
                     )
                     print(
                         f"\n{'=' * 72}\n"
@@ -8137,16 +8322,25 @@ def main() -> None:
                 for fut in as_completed(future_to_job):
                     finished = fut.result()
                     with progress_lock:
+                        now_ts = time.time()
                         done_weight += finished["work_weight"]
                         if not finished.get("is_brand"):
                             done_frames += finished["frames"]
-                        last_done_elapsed = max(0.001, time.time() - started_at)
+                        last_done_elapsed = max(0.001, now_ts - started_at)
                         if finished["kind"] == "body" and not finished.get("is_brand"):
                             done_bodies += 1
-                            pct, elapsed, eta_sec, finish_clock = format_eta_snapshot()
+                            scene_dt = max(0.05, now_ts - last_body_ts)
+                            last_body_ts = now_ts
+                            pct, eta_int = progress_tracker.record_scene_completion(scene_dt, done_bodies)
+                            elapsed = last_done_elapsed
+                            finish_clock = (
+                                (datetime.now() + timedelta(seconds=eta_int)).strftime("%H:%M")
+                                if eta_int is not None
+                                else "--:--"
+                            )
                             eta_txt = (
-                                f"TOPLAM KALAN: ~{fmt_time(eta_sec)} (Bitis ~{finish_clock})"
-                                if eta_sec is not None
+                                f"TOPLAM KALAN: ~{fmt_time(eta_int)} (Bitis ~{finish_clock})"
+                                if eta_int is not None
                                 else "TOPLAM KALAN: Hesaplaniyor..."
                             )
                             if finished["a_is_video"]:
@@ -8164,6 +8358,15 @@ def main() -> None:
                                 ov_tags.append("Baslik")
                             ov_str = f" [{'+'.join(ov_tags)}]" if ov_tags else ""
                             print(
+                                format_progress_line(
+                                    1,
+                                    pct,
+                                    eta_int,
+                                    f"Faz 1/3 — Sahne Render ({done_bodies}/{total_bodies})",
+                                ),
+                                flush=True,
+                            )
+                            print(
                                 f"[Sahne {done_bodies:03d}/{total_bodies:03d} | %{pct:5.1f}] "
                                 f"{finished['label']} ({tag_txt}{ov_str}) | "
                                 f"Gecen: {fmt_time(elapsed)} | {eta_txt}",
@@ -8173,6 +8376,11 @@ def main() -> None:
             stop_heartbeat.set()
             if heartbeat_thread is not None:
                 heartbeat_thread.join(timeout=2.0)
+
+        print(
+            progress_tracker.format_phase2(0.0, "Faz 2/3 — Birleştirme, Geçişler & Bindirmeler"),
+            flush=True,
+        )
 
         # 3.5) Marka Intro & Outro kliplerini siralama listesine ekle (mezzanine+fade yoksa dogrudan hazirla)
         final_ordered_segments: list[Path] = []
@@ -8224,11 +8432,19 @@ def main() -> None:
         final_total_sec = final_total_frames / float(fps)
 
         # 4) Final birlestirme (100+ sahnede bloklu/chunked -c:v copy) + ses miksaji
+        print(
+            progress_tracker.format_phase2(0.45, "Faz 2/3 — Video Dilimleri Birleştiriliyor"),
+            flush=True,
+        )
         concat_list_path = build_chunked_concat_list(
             segments=final_ordered_segments,
             tmp_dir=tmp_dir,
             ffmpeg_bin=ffmpeg_bin,
             chunk_size=CONCAT_CHUNK_SEGMENTS,
+        )
+        print(
+            progress_tracker.format_phase2(1.0, "Faz 2/3 — Birleştirme Tamamlandı"),
+            flush=True,
         )
 
         needs_audio_mix = bool(
@@ -8307,6 +8523,13 @@ def main() -> None:
                 f"{len(resolved_cta_overlays)} YouTube RGBA CTA katmani ile 0.000s senkron kompozitleniyor"
                 if resolved_cta_overlays
                 else "kayipsiz (-c:v copy) birlestiriliyor"
+            )
+            print(
+                progress_tracker.format_phase3(
+                    0.05,
+                    "Faz 3/3 — Broadcast Ses Master (-14 LUFS 2-Pass + Ambience + SFX)",
+                ),
+                flush=True,
             )
             print(
                 f"\nTum dilimler {video_mode_label} ve {' + '.join(mix_desc_parts)} "
@@ -8479,6 +8702,10 @@ def main() -> None:
                     str(final_output),
                 ]
 
+        print(
+            progress_tracker.format_phase3(0.55, "Faz 3/3 — Final Video & Ses Mux Yazılıyor"),
+            flush=True,
+        )
         try:
             run_cmd(mux_cmd, "Final video ve ses birlestirme")
         except RuntimeError as gpu_comp_err:
@@ -8509,6 +8736,10 @@ def main() -> None:
             else:
                 raise
 
+        print(
+            progress_tracker.format_phase3(0.85, "Faz 3/3 — Çıktı Ses & Yayın Doğrulaması"),
+            flush=True,
+        )
         # Anlatici sesi beklenen renderlarda volumedetect & final LUFS broadcast raporu ile otomatik dogrula
         if audio_path is not None or valid_music_tracks:
             mean_db, max_db = verify_output_audio_level(ffmpeg_bin, final_output, min_mean_db=-45.0)
@@ -8548,6 +8779,13 @@ def main() -> None:
             if yt_chapters_txt.strip():
                 yt_chapters_out = final_output.parent / "chapters.txt"
                 yt_chapters_out.write_text(yt_chapters_txt, encoding="utf-8")
+
+        verified_done_line = progress_tracker.format_verified_complete(
+            final_output,
+            "Faz 3/3 — Tamamlandı ve Doğrulandı",
+        )
+        if verified_done_line:
+            print(verified_done_line, flush=True)
 
         total_elapsed = time.time() - started_at
         speed_x = final_total_sec / max(0.1, total_elapsed)
