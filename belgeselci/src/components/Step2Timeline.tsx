@@ -152,6 +152,11 @@ import {
   notifySuccess,
   notifyWarning,
 } from '../utils/soundNotifier';
+import {
+  applySceneMediaReplacement,
+  createSerializedTimelineSaver,
+  type SceneSaveFeedbackState,
+} from '../utils/sceneMediaReplace';
 
 interface Step2TimelineProps {
   projectSlug: string;
@@ -647,6 +652,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     kind: 'success' | 'error';
     message: string;
   } | null>(null);
+  const mediaSaveQueueRef = useRef(createSerializedTimelineSaver());
+  const [sceneSaveStatus, setSceneSaveStatus] = useState<
+    Record<string, SceneSaveFeedbackState>
+  >({});
 
   const [isSyncingAiBot, setIsSyncingAiBot] = useState(false);
   const [aiSyncBanner, setAiSyncBanner] = useState<{
@@ -2002,6 +2011,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   }): Promise<number> => {
     const silent = Boolean(options?.silent);
     if (isSyncingAiBotRef.current || scenes.length === 0) return 0;
+    // v4.4-D: Never let a background disk read race against an in-flight media replacement save
+    if (silent && mediaSaveQueueRef.current.isPending()) return 0;
     isSyncingAiBotRef.current = true;
     setIsSyncingAiBot(true);
     if (!silent) {
@@ -2089,13 +2100,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           }
 
           if (mt === 'ai_image' || mt === 'stock_image') {
-            const nextPath = match.imagePath || match.filename;
+            const nextPath = match.filename || match.imagePath;
             if (nextPath && (sc.filename !== nextPath || sc.status !== 'ready')) {
               newlyImportedCount += 1;
             }
             return {
               ...sc,
               filename: nextPath || sc.filename,
+              ...(nextPath ? { imagePath: nextPath } : {}),
               status: 'ready',
             };
           }
@@ -2626,81 +2638,84 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
   };
 
-  const handleStockCandidateSelected = (
+  const handleStockCandidateSelected = async (
     sceneIdx: number,
     scene: TimelineScene,
     downloaded: StockDownloadResponse,
     candidate: StockMediaCandidate,
     mode: 'replace' | 'append_clip'
-  ) => {
-    const resolvedSourceId = downloaded.sourceId || candidate.id;
-    const resolvedSourceFile = downloaded.sourceFile || candidate.filename;
-    const usedCandidateEntry = {
-      id: resolvedSourceId,
-      source: candidate.source,
-      title: candidate.title,
-      author: candidate.author,
-      license: candidate.license,
-      ...(resolvedSourceFile ? { filename: resolvedSourceFile } : {}),
-      ...(candidate.downloadUrl ? { downloadUrl: candidate.downloadUrl } : {}),
-    };
-    const nextCandidatesUsed =
-      mode === 'append_clip' && scene.candidatesUsed && scene.candidatesUsed.length > 0
-        ? [...scene.candidatesUsed, usedCandidateEntry]
-        : [usedCandidateEntry];
+  ): Promise<void> => {
+    const { patch, nextScenes: updatedScenes, resolvedIndex } = applySceneMediaReplacement(
+      latestScenesForMotionRef.current,
+      sceneIdx,
+      scene,
+      downloaded,
+      candidate,
+      mode
+    );
 
-    let patch: Partial<TimelineScene>;
-    if (candidate.mediaKind === 'video') {
-      const newClip = {
-        path: downloaded.relativePath,
-        durationSec: candidate.durationSec,
-        source: candidate.source,
-        sourceId: resolvedSourceId,
-        ...(resolvedSourceFile ? { sourceFile: resolvedSourceFile } : {}),
-        ...(candidate.downloadUrl ? { downloadUrl: candidate.downloadUrl } : {}),
-      };
-      const nextClips =
-        mode === 'append_clip' && scene.videoClips && scene.videoClips.length > 0
-          ? [...scene.videoClips, newClip]
-          : [newClip];
-      patch = {
-        filename: nextClips[0].path,
-        videoClips: nextClips,
-        candidatesUsed: nextCandidatesUsed,
-        status: 'ready',
-      };
-    } else {
-      patch = {
-        filename: downloaded.relativePath,
-        candidatesUsed: nextCandidatesUsed,
-        status: 'ready',
-      };
-    }
-    onUpdateScene(sceneIdx, patch);
-
-    // v4.4-A: Atomically persist timeline.json on disk so replaced stock / ai_image media survives immediately
-    if (projectSlug) {
-      const nextScenes = scenes.map((sc, i) =>
-        i === sceneIdx ? { ...sc, ...patch } : sc
-      );
-      const timelinePayload = buildCurrentTimelinePayload(nextScenes);
-      void saveProjectTimeline(projectSlug, { timeline: timelinePayload }).catch((err) => {
-        console.warn('[Step2Timeline] Medya degisimi timeline.json kaydi atlandi:', err);
-      });
-    }
-
+    // Sync ref immediately BEFORE React re-renders so rapid consecutive edits never use stale state
+    latestScenesForMotionRef.current = updatedScenes;
+    onUpdateScene(resolvedIndex, patch);
     setMediaCacheBust(Date.now());
+
+    setSceneSaveStatus((prev) => ({
+      ...prev,
+      [scene.id]: { state: 'saving', at: Date.now() },
+    }));
+
     logAction(
       'Medya',
       mode === 'append_clip'
         ? `Sahneye ek video klip eklendi (${candidate.source})`
         : `Sahne medyası güncellendi (${candidate.source})`,
       {
-        projectSlug: projectSlug || undefined,
+        projectSlug: downloaded.projectSlug || projectSlug || undefined,
         sceneNumber: scene.orderNumber,
         sceneId: scene.id,
       }
     );
+
+    // v4.4-D: Immediate, serialized atomic disk write to timeline.json with race-condition protection
+    try {
+      await mediaSaveQueueRef.current.enqueue(async () => {
+        const activeSlug =
+          (downloaded.projectSlug || '').trim() ||
+          projectSlug.trim() ||
+          (await onEnsureProjectSlug());
+        if (!activeSlug) {
+          throw new Error('Aktif proje klasörü (projectSlug) bulunamadı.');
+        }
+        const nextScenes = latestScenesForMotionRef.current;
+        const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+        if (activeSlug === projectSlug) {
+          await saveProjectTimeline(projectSlug, { timeline: timelinePayload });
+        } else {
+          await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+        }
+      });
+
+      setSceneSaveStatus((prev) => ({
+        ...prev,
+        [scene.id]: { state: 'saved', at: Date.now() },
+      }));
+      setSaveTimelineBanner((prev) => (prev?.kind === 'error' ? null : prev));
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Medya değişikliği timeline.json dosyasına yazılamadı.';
+      setSceneSaveStatus((prev) => ({
+        ...prev,
+        [scene.id]: { state: 'error', message: errMsg, at: Date.now() },
+      }));
+      setSaveTimelineBanner({
+        kind: 'error',
+        message: `Sahne #${scene.orderNumber} medya değişikliği diske kaydedilemedi: ${errMsg}`,
+      });
+      notifyError('Medya diske kaydedilemedi', errMsg);
+      throw err;
+    }
   };
 
   const handleRemoveSubClip = (sceneIdx: number, scene: TimelineScene, clipIdx: number) => {
@@ -4272,6 +4287,28 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         <span className="font-mono text-xs tabular-nums text-[#94A3B8]">
                           {formatMMSS(scene.startSec)} — {formatMMSS(scene.endSec)}
                         </span>
+                        {sceneSaveStatus[scene.id]?.state === 'saving' && (
+                          <span className="inline-flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            Kaydediliyor...
+                          </span>
+                        )}
+                        {sceneSaveStatus[scene.id]?.state === 'saved' && (
+                          <span
+                            data-testid={`scene-saved-badge-${scene.id}`}
+                            className="inline-flex items-center gap-1 rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300"
+                          >
+                            ✓ Kaydedildi
+                          </span>
+                        )}
+                        {sceneSaveStatus[scene.id]?.state === 'error' && (
+                          <span
+                            title={sceneSaveStatus[scene.id]?.message || 'Diske kaydedilemedi'}
+                            className="inline-flex items-center gap-1 rounded border border-rose-400/50 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200"
+                          >
+                            ! Kayıt Hatası
+                          </span>
+                        )}
                       </div>
 
                       <p

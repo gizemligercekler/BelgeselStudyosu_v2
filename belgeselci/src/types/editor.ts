@@ -626,6 +626,13 @@ export interface TimelineScene {
   candidatesUsed?: SceneUsedCandidateMeta[];
   /** Optional explicit atmosphere tag override (fire|sea|river|storm|wind|temple|crowd|none) */
   atmosphereTag?: string;
+  /** Canonical image path synced with `filename` for ai_image / stock_image scenes */
+  imagePath?: string;
+  /** Legacy/secondary path aliases explicitly cleared on media replacement to prevent ghost images */
+  aiImagePath?: string;
+  localPath?: string;
+  mediaPath?: string;
+  assetPath?: string;
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';

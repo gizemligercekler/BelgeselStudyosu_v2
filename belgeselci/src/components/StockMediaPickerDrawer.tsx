@@ -38,7 +38,7 @@ interface StockMediaPickerDrawerProps {
     downloaded: StockDownloadResponse,
     candidate: StockMediaCandidate,
     mode: 'replace' | 'append_clip'
-  ) => void;
+  ) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -249,8 +249,8 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         author: 'Yerel Yükleme',
         license: 'Kişisel Dosya',
       };
-      onSelectDownloaded(uploaded, syntheticCandidate, 'replace');
-      setLastSuccessMsg(`Yüklendi ve sahneye atandı: ${uploaded.relativePath}`);
+      await onSelectDownloaded(uploaded, syntheticCandidate, 'replace');
+      setLastSuccessMsg(`✓ Kaydedildi ve sahneye atandı: ${uploaded.relativePath}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Yerel medya yüklenemedi.');
     } finally {
@@ -360,8 +360,8 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           ? { usedMediaKeys: projectUsedMediaKeys }
           : {}),
       });
-      onSelectDownloaded(downloaded, candidate, mode);
-      setLastSuccessMsg(`İndirildi: ${downloaded.relativePath}`);
+      await onSelectDownloaded(downloaded, candidate, mode);
+      setLastSuccessMsg(`✓ Kaydedildi: ${downloaded.relativePath}`);
     } catch (err) {
       if (err instanceof StockDuplicateMediaError) {
         setDuplicateWarning(err.message);

@@ -17820,6 +17820,25 @@ KURALLAR:
               savedFiles.push(`media/motion/${htmlFilename}`);
             }
           }
+
+          // v4.4-D: Canonicalize static image scene paths so stale ghost aliases never survive on disk
+          const mtNorm = String(sc?.mediaType || 'ai_image').trim().toLowerCase();
+          if (mtNorm === 'ai_image' || mtNorm === 'stock_image') {
+            const canonicalImg = String(sc?.filename || sc?.imagePath || '')
+              .trim()
+              .replace(/\\/g, '/');
+            if (canonicalImg) {
+              sc.filename = canonicalImg;
+              sc.imagePath = canonicalImg;
+            }
+            delete sc.aiImagePath;
+            delete sc.localPath;
+            delete sc.mediaPath;
+            delete sc.assetPath;
+            if (Array.isArray(sc.videoClips) && sc.videoClips.length === 0) {
+              delete sc.videoClips;
+            }
+          }
         }
       }
 
@@ -23371,7 +23390,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const orderNumber = Number(sc.orderNumber) || i + 1;
         const mediaType = String(sc.mediaType || 'ai_image').trim().toLowerCase();
 
-        let resolvedFilename = String(sc.imagePath || sc.filename || '')
+        let resolvedFilename = String(sc.filename || sc.imagePath || '')
           .trim()
           .replace(/\\/g, '/');
         let resolvedClips = Array.isArray(sc.videoClips)
@@ -23406,7 +23425,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           }
           if (existsOnDisk) readyAiVideoCount += 1;
         } else if (mediaType === 'ai_image') {
-          const candidates = [sc.imagePath, sc.filename]
+          const candidates = [sc.filename, sc.imagePath]
             .map((v) => String(v || '').trim().replace(/\\/g, '/'))
             .filter(Boolean);
           for (const cand of candidates) {

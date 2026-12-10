@@ -350,8 +350,8 @@ AMBIENCE_AUDIO_FADE_SEC = 0.65
 AMBIENCE_PAUSE_BREATH_DB = 2.0
 
 # v4.4-A: Spoken-Heading Chapter Pause Alignment & Sub-Pixel Camera Constants
-CHAPTER_HEADING_SEARCH_BACK_SEC = 3.0
-CHAPTER_HEADING_SEARCH_AHEAD_SEC = 22.0
+CHAPTER_HEADING_SEARCH_BACK_SEC = 12.0
+CHAPTER_HEADING_SEARCH_AHEAD_SEC = 35.0
 CHAPTER_VALLEY_PRE_WINDOW_SEC = 1.60
 CHAPTER_VALLEY_POST_WINDOW_SEC = 0.10
 SUBPIXEL_FFMPEG_FALLBACK_W = 3840
@@ -930,45 +930,125 @@ def snap_split_to_silence_valley(
 
 
 # ---------------------------------------------------------------------------
-# v4.4-A: Spoken-Heading Chapter Pause Alignment (Universal, 0 LLM)
+# v4.4-A / v4.4-D: Spoken-Heading Chapter Pause Alignment (Universal, 0 LLM)
 # ---------------------------------------------------------------------------
 
 _TR_HEADING_STOPWORDS: frozenset[str] = frozenset({
-    "ve", "ile", "bir", "de", "da", "ki", "mi", "mu", "bu", "su", "o",
-    "ne", "ya", "veya", "icin", "gibi", "ama", "fakat", "en", "cok",
+    "ve", "ile", "bir", "bu", "da", "de", "ki", "icin", "mi", "mu", "ne",
+    "su", "o", "ya", "veya", "gibi", "ama", "fakat", "en", "cok",
     "daha", "ise", "her", "tum", "bolum", "chapter", "part", "kisim",
     "the", "of", "and", "in", "to", "a", "an", "for", "on",
 })
 
+_TR_CHAPTER_NUM_TOKENS: dict[int, frozenset[str]] = {
+    1: frozenset({"1", "i", "bir", "birinci", "ilk"}),
+    2: frozenset({"2", "ii", "iki", "ikinci"}),
+    3: frozenset({"3", "iii", "uc", "ucuncu"}),
+    4: frozenset({"4", "iv", "dort", "dorduncu"}),
+    5: frozenset({"5", "v", "bes", "besinci"}),
+    6: frozenset({"6", "vi", "alti", "altinci"}),
+    7: frozenset({"7", "vii", "yedi", "yedinci"}),
+    8: frozenset({"8", "viii", "sekiz", "sekizinci"}),
+    9: frozenset({"9", "ix", "dokuz", "dokuzuncu"}),
+    10: frozenset({"10", "x", "on", "onuncu"}),
+    11: frozenset({"11", "xi", "onbir", "onbirinci"}),
+    12: frozenset({"12", "xii", "oniki", "onikinci"}),
+    13: frozenset({"13", "xiii", "onuc", "onucuncu"}),
+    14: frozenset({"14", "xiv", "ondort", "ondorduncu"}),
+    15: frozenset({"15", "xv", "onbes", "onbesinci"}),
+}
+_ALL_ORDINAL_PREFIX_WORDS: frozenset[str] = frozenset(
+    tok for toks in _TR_CHAPTER_NUM_TOKENS.values() for tok in toks
+)
+_CHAPTER_MARKER_WORDS: frozenset[str] = frozenset({"bolum", "kisim", "chapter", "part"})
+_TR_SOFTENING_PAIRS: frozenset[frozenset[str]] = frozenset({
+    frozenset({"k", "g"}),
+    frozenset({"p", "b"}),
+    frozenset({"t", "d"}),
+    frozenset({"c", "j"}),
+})
+_TR_ASCII_VOWELS: frozenset[str] = frozenset({"a", "e", "i", "o", "u"})
 
-def _extract_heading_keywords(title: str, max_words: int = 3) -> list[str]:
+
+def _normalize_tr_lower(text: str) -> str:
+    """Turkish-aware lowercase (`İ -> i`, `I -> ı`) without losing distinction before ASCII-folding."""
+    if not text:
+        return ""
+    return text.replace("\u0130", "i").replace("I", "\u0131").lower()
+
+
+def _fold_tr_ascii(text: str) -> str:
+    """Turkish-aware lowercase followed by deterministic ASCII folding and punctuation cleanup."""
+    if not text:
+        return ""
+    s = _normalize_tr_lower(str(text))
+    s = (
+        s.replace("\u0131", "i")
+        .replace("\u011f", "g")
+        .replace("\u00fc", "u")
+        .replace("\u015f", "s")
+        .replace("\u00f6", "o")
+        .replace("\u00e7", "c")
+        .replace("\u00e2", "a")
+        .replace("\u00ee", "i")
+        .replace("\u00fb", "u")
+    )
+    return atmosphere_fx.normalize_tr_ascii(s)
+
+
+def _extract_heading_keywords(title: str, max_words: int = 6) -> list[str]:
     """
-    Extracts the first 2-3 meaningful normalized Turkish/English words from a chapter heading.
-    Strips leading chapter prefixes (`BÖLÜM 3:`, `3.`, `III -`, etc.) and punctuation.
+    Extracts meaningful normalized Turkish/English content words from a chapter heading.
+    Strips structural prefixes (`Bölüm 3:`, `3. Bölüm`, `III.`, `Üçüncü Bölüm:`, `Kısım 4`, etc.)
+    and Turkish/English stopwords (`ve, ile, bir, bu, da, de, ki, için, mi/mı/mu/mü, ne`, ...).
     """
-    norm = atmosphere_fx.normalize_tr_ascii(str(title or ""))
+    norm = _fold_tr_ascii(str(title or ""))
     if not norm:
         return []
+    cleaned = norm
+    # Strip leading "Bölüm 3:", "Kısım 4 -", "Chapter II:"
     cleaned = re.sub(
         r"^\s*(?:bolum|chapter|part|kisim)\s*(?:\d+|[ivxlcdm]+)?\s*[:.\-–—]*\s*",
         "",
-        norm,
+        cleaned,
     )
+    # Strip leading "3. Bölüm:", "III. Kısım -", "Üçüncü Bölüm:"
+    cleaned = re.sub(
+        r"^\s*(?:\d+|[ivxlcdm]+|birinci|ikinci|ucuncu|dorduncu|besinci|altinci|yedinci|sekizinci|dokuzuncu|onuncu)\s*\.?\s*(?:bolum|chapter|part|kisim)\s*[:.\-–—]*\s*",
+        "",
+        cleaned,
+    )
+    # Strip bare leading index "3.", "3:", "III -"
     cleaned = re.sub(r"^\s*(?:\d+|[ivxlcdm]+)\s*[:.\-–—]+\s*", "", cleaned)
+
     raw_tokens = re.findall(r"[a-z]+", cleaned)
     if not raw_tokens:
         raw_tokens = re.findall(r"[a-z]+", norm)
     meaningful = [tok for tok in raw_tokens if len(tok) >= 2 and tok not in _TR_HEADING_STOPWORDS]
-    if len(meaningful) >= 2:
+    if meaningful:
         return meaningful[:max_words]
     fallback = [tok for tok in raw_tokens if len(tok) >= 2]
     return fallback[:max_words]
 
 
+def _turkish_vowel_drop_forms(tok: str) -> set[str]:
+    """Generates stem forms accounting for Turkish vowel drop (e.g. `devir` -> `devr`, `kesif` -> `kesf`)."""
+    forms = {tok}
+    if len(tok) >= 4:
+        # Common 2-syllable vowel drop before last consonant (index len-2)
+        if tok[-2] in _TR_ASCII_VOWELS and tok[-1] not in _TR_ASCII_VOWELS:
+            forms.add(tok[:-2] + tok[-1])
+        # Or vowel at index 3 in longer inflected tokens (e.g. `devir...` -> `devr...`)
+        if len(tok) >= 5 and tok[3] in _TR_ASCII_VOWELS:
+            forms.add(tok[:3] + tok[4:])
+    return forms
+
+
 def _words_match_turkish(heading_tok: str, transcript_tok: str) -> bool:
     """
-    Deterministic Turkish/English token matcher supporting exact matches and Turkish
-    agglutinative suffix variations (e.g. `tapinak` <-> `tapinaklarin`, `kesfi` <-> `kesif`).
+    Deterministic Turkish/English token matcher supporting exact matches, agglutinative
+    suffixes, consonant softening (`k/ğ`, `p/b`, `t/d`, `ç/c`), and vowel-drop stems
+    (e.g. `devri` <-> `devrinin`, `tapinagi` <-> `tapinaklari`, `kesfi` <-> `kesif`).
     """
     if not heading_tok or not transcript_tok:
         return False
@@ -981,54 +1061,179 @@ def _words_match_turkish(heading_tok: str, transcript_tok: str) -> bool:
     )
     if len(short) >= 4 and long_w.startswith(short):
         return True
-    # Turkish vowel-drop / consonant softening stems (e.g. kesif/kesfi, kayip/kaybi, kitab/kitap)
-    if len(short) >= 4 and len(long_w) >= 4:
-        if short[:4] == long_w[:4] and abs(len(short) - len(long_w)) <= 3:
+    # 5+ char shared Turkish stem (tolerates arbitrary agglutinative suffixes)
+    if len(short) >= 5 and len(long_w) >= 5:
+        if short[:5] == long_w[:5]:
             return True
+        # Consonant softening at 5th char (e.g. kitap/kitabinin, kapak/kapagi, tapinagi/tapinaklari)
+        if short[:4] == long_w[:4] and frozenset({short[4], long_w[4]}) in _TR_SOFTENING_PAIRS:
+            return True
+    # 4-char shared Turkish stem (e.g. kaya/kayalar, kazi/kazilari, ocak/ocagin)
+    if len(short) >= 4 and len(long_w) >= 4:
+        if short[:4] == long_w[:4] and (len(short) <= 5 or abs(len(short) - len(long_w)) <= 5):
+            return True
+        if (
+            short[:3] == long_w[:3]
+            and frozenset({short[3], long_w[3]}) in _TR_SOFTENING_PAIRS
+            and abs(len(short) - len(long_w)) <= 5
+        ):
+            return True
+    # Turkish vowel-drop stems (e.g. devir/devrinin, sehir/sehrinin, kesif/kesfi, kayip/kaybi)
+    if len(short) >= 4 and len(long_w) >= 4 and short[:2] == long_w[:2]:
+        for fa in _turkish_vowel_drop_forms(short):
+            if len(fa) < 4:
+                continue
+            for fb in _turkish_vowel_drop_forms(long_w):
+                if len(fb) < 4:
+                    continue
+                if fb.startswith(fa) or fa.startswith(fb):
+                    return True
+                if len(fa) >= 4 and len(fb) >= 4 and fa[:3] == fb[:3]:
+                    if frozenset({fa[3], fb[3]}) in _TR_SOFTENING_PAIRS:
+                        return True
+        # Minor 1-2 char STT transposition/typo in >=5-char stem of same length
         if len(short) >= 5 and short[:3] == long_w[:3] and abs(len(short) - len(long_w)) <= 1:
-            # Allow 1-character substitution/transposition in stem (e.g. kesif vs kesfi)
             diffs = sum(1 for a, b in zip(short, long_w) if a != b) + abs(len(short) - len(long_w))
             if diffs <= 2:
                 return True
     return False
 
 
-def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict]:
+def _extract_raw_words_and_segments(obj: object) -> tuple[list[dict], list[dict], str]:
     """
-    Normalizes word-level `words[]`, segment-level `segments[]`, or a transcript dict
-    (`{"words": [...], "segments": [...]}`) into a chronologically ordered list of
-    `{"word": str, "start": float, "end": float}`.
+    Extracts word-level entries and segment-level entries from ANY supported transcript shape:
+      - Deepgram `results.channels[0].alternatives[0].words` (or `channels[0].alternatives[0].words`)
+      - Direct `words` list (`{"words": [...]}` or `[{"word": ..., "start": ..., "end": ...}]`)
+      - `segments[].words` / `transcriptSegments[].words`
+      - Scene-embedded `scenes[].words`
+      - Segment text fallback (`segments[]`, `transcriptSegments[]`, Deepgram paragraphs)
+    Returns `(raw_words, raw_segments, detected_source_hint)`.
     """
-    if transcript_words_or_segments is None:
-        return []
+    raw_words: list[dict] = []
+    raw_segments: list[dict] = []
+    source_hint = ""
 
-    raw_words: list = []
-    raw_segments: list = []
+    if obj is None:
+        return (raw_words, raw_segments, source_hint)
 
-    if isinstance(transcript_words_or_segments, dict):
-        if isinstance(transcript_words_or_segments.get("words"), list):
-            raw_words = transcript_words_or_segments["words"]
-        if isinstance(transcript_words_or_segments.get("segments"), list):
-            raw_segments = transcript_words_or_segments["segments"]
-    elif isinstance(transcript_words_or_segments, list):
-        # Auto-detect whether elements are word objects or segment objects
-        for item in transcript_words_or_segments:
+    if isinstance(obj, dict):
+        src_val = obj.get("source") or obj.get("_source")
+        if isinstance(src_val, str) and src_val.strip():
+            source_hint = src_val.strip()
+
+        # 1. Deepgram JSON: results.channels[].alternatives[].words (and paragraphs fallback)
+        dg_channels = None
+        results_obj = obj.get("results")
+        if isinstance(results_obj, dict) and isinstance(results_obj.get("channels"), list):
+            dg_channels = results_obj["channels"]
+        elif isinstance(obj.get("channels"), list):
+            dg_channels = obj["channels"]
+
+        if isinstance(dg_channels, list) and dg_channels:
+            for ch in dg_channels:
+                if not isinstance(ch, dict):
+                    continue
+                alts = ch.get("alternatives")
+                if not isinstance(alts, list) or not alts:
+                    continue
+                alt0 = alts[0]
+                if not isinstance(alt0, dict):
+                    continue
+                alt_words = alt0.get("words")
+                if isinstance(alt_words, list) and alt_words:
+                    raw_words.extend(w for w in alt_words if isinstance(w, dict))
+                paras = alt0.get("paragraphs")
+                if isinstance(paras, dict) and isinstance(paras.get("paragraphs"), list):
+                    for para in paras["paragraphs"]:
+                        if not isinstance(para, dict):
+                            continue
+                        sents = para.get("sentences")
+                        if isinstance(sents, list):
+                            for sent in sents:
+                                if isinstance(sent, dict) and sent.get("text"):
+                                    raw_segments.append(sent)
+
+        # 2. Direct word lists
+        if not raw_words:
+            for wkey in ("words", "transcriptWords"):
+                wval = obj.get(wkey)
+                if isinstance(wval, list) and wval:
+                    raw_words.extend(w for w in wval if isinstance(w, dict))
+                    break
+
+        # 3. Segments (may contain nested words[] or text)
+        for skey in ("segments", "transcriptSegments"):
+            sval = obj.get(skey)
+            if isinstance(sval, list) and sval:
+                for seg in sval:
+                    if not isinstance(seg, dict):
+                        continue
+                    nested_w = seg.get("words")
+                    if isinstance(nested_w, list) and nested_w:
+                        raw_words.extend(w for w in nested_w if isinstance(w, dict))
+                    else:
+                        raw_segments.append(seg)
+
+        # 4. Scene-embedded words[] (e.g. timeline.json scenes[].words)
+        if not raw_words and isinstance(obj.get("scenes"), list):
+            for sc in obj["scenes"]:
+                if not isinstance(sc, dict):
+                    continue
+                sc_words = sc.get("words")
+                if isinstance(sc_words, list) and sc_words:
+                    raw_words.extend(w for w in sc_words if isinstance(w, dict))
+
+        # 5. Nested wrapper keys (`transcript`, `transcriptData`)
+        if not raw_words and not raw_segments:
+            for nkey in ("transcript", "transcriptData"):
+                nval = obj.get(nkey)
+                if isinstance(nval, (dict, list)) and nval:
+                    nw, ns, nh = _extract_raw_words_and_segments(nval)
+                    raw_words.extend(nw)
+                    raw_segments.extend(ns)
+                    if not source_hint and nh:
+                        source_hint = nh
+                    if raw_words or raw_segments:
+                        break
+
+    elif isinstance(obj, list):
+        for item in obj:
             if not isinstance(item, dict):
                 continue
-            if "word" in item or "token" in item:
+            if "word" in item or "punctuated_word" in item or "token" in item:
                 raw_words.append(item)
             elif "words" in item and isinstance(item["words"], list) and item["words"]:
-                raw_words.extend(item["words"])
+                raw_words.extend(w for w in item["words"] if isinstance(w, dict))
             elif "text" in item:
                 raw_segments.append(item)
 
+    return (raw_words, raw_segments, source_hint)
+
+
+def _flatten_transcript_words_with_meta(
+    transcript_words_or_segments: object,
+) -> tuple[list[dict], bool, str]:
+    """
+    Normalizes any supported transcript object into chronologically ordered
+    `[{"word": folded_ascii_tok, "raw": orig_txt, "start": float, "end": float}]`.
+    Returns `(words, is_word_level, source_hint)`.
+    """
+    raw_words, raw_segments, source_hint = _extract_raw_words_and_segments(transcript_words_or_segments)
     out: list[dict] = []
+    is_word_level = False
 
     if raw_words:
+        is_word_level = True
         for w_item in raw_words:
-            if not isinstance(w_item, dict):
+            raw_txt = str(
+                w_item.get("punctuated_word")
+                or w_item.get("word")
+                or w_item.get("text")
+                or w_item.get("token")
+                or ""
+            ).strip()
+            if not raw_txt:
                 continue
-            raw_txt = str(w_item.get("word") or w_item.get("text") or w_item.get("token") or "")
             try:
                 w_start = float(w_item.get("start", w_item.get("startSec", w_item.get("t", -1.0))))
             except (TypeError, ValueError):
@@ -1041,17 +1246,18 @@ def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict
                 w_end = w_start + 0.15
             if not math.isfinite(w_end) or w_end < w_start:
                 w_end = w_start + 0.15
-            norm = atmosphere_fx.normalize_tr_ascii(raw_txt)
-            toks = re.findall(r"[a-z]+", norm)
+            norm = _fold_tr_ascii(raw_txt)
+            toks = re.findall(r"[a-z0-9]+", norm)
             if not toks:
                 continue
             if len(toks) == 1:
-                out.append({"word": toks[0], "start": w_start, "end": w_end})
+                out.append({"word": toks[0], "raw": raw_txt, "start": w_start, "end": w_end})
             else:
                 step = max(0.02, (w_end - w_start) / float(len(toks)))
                 for idx_t, tok in enumerate(toks):
                     out.append({
                         "word": tok,
+                        "raw": raw_txt,
                         "start": w_start + idx_t * step,
                         "end": w_start + (idx_t + 1) * step,
                     })
@@ -1062,8 +1268,12 @@ def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict
                 continue
             nested_words = seg.get("words")
             if isinstance(nested_words, list) and nested_words:
-                out.extend(_flatten_transcript_words(nested_words))
-                continue
+                sub_w, sub_wl, _ = _flatten_transcript_words_with_meta(nested_words)
+                if sub_w:
+                    out.extend(sub_w)
+                    if sub_wl:
+                        is_word_level = True
+                    continue
             raw_txt = str(seg.get("text") or "")
             try:
                 s_start = float(seg.get("start", seg.get("startSec", -1.0)))
@@ -1073,8 +1283,8 @@ def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict
             if not (math.isfinite(s_start) and math.isfinite(s_end)) or s_start < 0.0:
                 continue
             s_end = max(s_start + 0.1, s_end)
-            norm = atmosphere_fx.normalize_tr_ascii(raw_txt)
-            matches = list(re.finditer(r"[a-z]+", norm))
+            norm = _fold_tr_ascii(raw_txt)
+            matches = list(re.finditer(r"[a-z0-9]+", norm))
             if not matches:
                 continue
             total_chars = max(1, len(norm))
@@ -1082,10 +1292,25 @@ def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict
             for m_tok in matches:
                 tok_s = s_start + span * (m_tok.start() / float(total_chars))
                 tok_e = s_start + span * (m_tok.end() / float(total_chars))
-                out.append({"word": m_tok.group(0), "start": tok_s, "end": max(tok_s + 0.02, tok_e)})
+                out.append({
+                    "word": m_tok.group(0),
+                    "raw": m_tok.group(0),
+                    "start": tok_s,
+                    "end": max(tok_s + 0.02, tok_e),
+                })
 
-    out.sort(key=lambda item: item["start"])
-    return out
+    out.sort(key=lambda item: (item["start"], item["end"]))
+    return (out, is_word_level, source_hint)
+
+
+def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict]:
+    """
+    Normalizes word-level `words[]`, Deepgram `results.channels[0].alternatives[0].words`,
+    `segments[].words`, scene-embedded `scenes[].words`, or segment-level `segments[]`
+    into a chronologically ordered list of `{"word": str, "start": float, "end": float}`.
+    """
+    words, _, _ = _flatten_transcript_words_with_meta(transcript_words_or_segments)
+    return words
 
 
 def _parse_srt_to_segments(srt_path: Path) -> list[dict]:
@@ -1122,48 +1347,199 @@ def _parse_srt_to_segments(srt_path: Path) -> list[dict]:
     return segs
 
 
-def _load_project_transcript_for_alignment(
-    data: dict,
-    base_dir: Path,
-    subtitle_path: Path | None = None,
-) -> object | None:
-    """
-    Loads word-level or segment-level transcript data for spoken chapter-heading alignment
-    (checks inline `timeline.json` fields -> `transcript.json` on disk -> `.srt` fallback).
-    """
-    if isinstance(data, dict):
-        for key in ("transcript", "transcriptData"):
-            val = data.get(key)
-            if isinstance(val, (dict, list)) and val:
-                return val
-        if isinstance(data.get("words"), list) and data["words"]:
-            return {"words": data["words"]}
-        if isinstance(data.get("transcriptWords"), list) and data["transcriptWords"]:
-            return {"words": data["transcriptWords"]}
-        if isinstance(data.get("segments"), list) and data["segments"]:
-            return {"segments": data["segments"]}
-        if isinstance(data.get("transcriptSegments"), list) and data["transcriptSegments"]:
-            return {"segments": data["transcriptSegments"]}
+def _merge_word_lists(primary: list[dict], secondary: list[dict]) -> list[dict]:
+    """Merges secondary words into primary only where timestamps don't overlap within 0.08s."""
+    if not secondary:
+        return primary
+    if not primary:
+        return secondary
+    merged = list(primary)
+    primary_starts = [w["start"] for w in primary]
+    import bisect
 
+    for w in secondary:
+        pos = bisect.bisect_left(primary_starts, w["start"])
+        near = False
+        for check_i in (pos - 1, pos):
+            if 0 <= check_i < len(primary_starts) and abs(primary_starts[check_i] - w["start"]) <= 0.08:
+                near = True
+                break
+        if not near:
+            merged.append(w)
+    merged.sort(key=lambda item: (item["start"], item["end"]))
+    return merged
+
+
+def _discover_transcript_json_paths(data: dict | None, base_dir: Path | None) -> list[Path]:
+    """Returns deduplicated candidate paths for `transcript.json` around the project directory."""
+    cand_files: list[Path] = []
+    if base_dir is None:
+        return cand_files
+    if isinstance(data, dict):
         raw_tr_file = str(data.get("transcriptFile") or "").strip()
-        cand_files: list[Path] = []
         if raw_tr_file:
             cand_files.append(resolve_asset_path(raw_tr_file, base_dir))
-        cand_files.append(base_dir / "transcript.json")
-        for cf in cand_files:
-            if cf.is_file() and cf.stat().st_size > 2:
-                try:
-                    loaded = json.loads(cf.read_text(encoding="utf-8-sig", errors="replace"))
-                    if isinstance(loaded, (dict, list)) and loaded:
-                        return loaded
-                except Exception:
-                    pass
+    cand_files.extend([
+        base_dir / "transcript.json",
+        base_dir / "transcript" / "transcript.json",
+        base_dir / "audio" / "transcript.json",
+        base_dir.parent / "transcript.json",
+    ])
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for p in cand_files:
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return unique
+
+
+def _load_project_transcript_for_alignment(
+    data: dict | None,
+    base_dir: Path | None,
+    subtitle_path: Path | None = None,
+) -> dict | None:
+    """
+    v4.4-D: Automatically discovers and merges word-level transcript timing from:
+      1. Inline `timeline.json` (`transcript`, `transcriptData`, `words`, `transcriptWords`,
+         `scenes[].words`, `segments`, `transcriptSegments`).
+      2. Project `transcript.json` on disk (Deepgram `results.channels[0].alternatives[0].words`,
+         direct `words`, `segments[].words`, etc.) in `base_dir`, `base_dir/transcript/`,
+         `base_dir/audio/`, or `base_dir.parent/`.
+      3. `.srt` subtitle fallback if neither yields words.
+    Always checks `transcript.json` on disk even when inline `timeline.json` has partial/coarse
+    data, preferring/merging the more complete word-level source.
+    """
+    inline_words: list[dict] = []
+    inline_is_word_level = False
+    if isinstance(data, dict):
+        inline_words, inline_is_word_level, _ = _flatten_transcript_words_with_meta(data)
+
+    disk_words: list[dict] = []
+    disk_is_word_level = False
+    disk_source_name = ""
+    for cf in _discover_transcript_json_paths(data, base_dir):
+        if cf.is_file() and cf.stat().st_size > 2:
+            try:
+                loaded = json.loads(cf.read_text(encoding="utf-8-sig", errors="replace"))
+            except Exception:
+                continue
+            cand_w, cand_wl, _ = _flatten_transcript_words_with_meta(loaded)
+            if not cand_w:
+                continue
+            # Prefer true word-level timing, then more complete word count
+            if (
+                not disk_words
+                or (cand_wl and not disk_is_word_level)
+                or (cand_wl == disk_is_word_level and len(cand_w) > len(disk_words))
+            ):
+                disk_words = cand_w
+                disk_is_word_level = cand_wl
+                disk_source_name = cf.name
+
+    if disk_words and inline_words:
+        if disk_is_word_level and not inline_is_word_level:
+            return {"words": disk_words, "source": disk_source_name or "transcript.json"}
+        if inline_is_word_level and not disk_is_word_level:
+            return {"words": inline_words, "source": "timeline.json"}
+        # Both are same granularity: prefer the more complete one and merge non-overlapping gaps
+        if len(disk_words) >= len(inline_words):
+            merged = _merge_word_lists(disk_words, inline_words)
+            src = (
+                f"{disk_source_name}+timeline.json"
+                if len(merged) > len(disk_words)
+                else (disk_source_name or "transcript.json")
+            )
+            return {"words": merged, "source": src}
+        merged = _merge_word_lists(inline_words, disk_words)
+        src = (
+            f"timeline.json+{disk_source_name}"
+            if len(merged) > len(inline_words)
+            else "timeline.json"
+        )
+        return {"words": merged, "source": src}
+
+    if disk_words:
+        return {"words": disk_words, "source": disk_source_name or "transcript.json"}
+    if inline_words:
+        return {"words": inline_words, "source": "timeline.json"}
 
     if subtitle_path is not None and subtitle_path.is_file():
         srt_segs = _parse_srt_to_segments(subtitle_path)
         if srt_segs:
-            return {"segments": srt_segs}
+            srt_words, _, _ = _flatten_transcript_words_with_meta({"segments": srt_segs})
+            if srt_words:
+                return {"words": srt_words, "source": subtitle_path.name}
     return None
+
+
+def _is_chapter_num_token(tok: str, ch_num: int) -> bool:
+    if ch_num > 0 and ch_num in _TR_CHAPTER_NUM_TOKENS:
+        return tok in _TR_CHAPTER_NUM_TOKENS[ch_num]
+    return tok in _ALL_ORDINAL_PREFIX_WORDS
+
+
+def _find_preceding_chapter_announcement_idx(
+    flat_words: list[dict],
+    match_g_idx: int,
+    ch_num: int,
+) -> int:
+    """
+    Checks if 1–3 words immediately before `match_g_idx` (within 2.2s) form a spoken
+    chapter announcement such as `Üçüncü bölüm`, `Bölüm 3`, or `3. bölüm`.
+    Returns the earliest index of the announcement, or `match_g_idx` if none found.
+    """
+    if match_g_idx <= 0:
+        return match_g_idx
+    anchor_t = flat_words[match_g_idx]["start"]
+    lo_idx = max(0, match_g_idx - 3)
+    for idx in range(lo_idx, match_g_idx):
+        w = flat_words[idx]
+        if (anchor_t - w["start"]) > 2.2:
+            continue
+        tok = w["word"]
+        # Pattern 1: "<ordinal/num> bölüm" (e.g. "ucuncu bolum", "3 bolum")
+        if _is_chapter_num_token(tok, ch_num) and (idx + 1) < match_g_idx:
+            if flat_words[idx + 1]["word"] in _CHAPTER_MARKER_WORDS:
+                return idx
+        # Pattern 2: "bölüm <num/ordinal>" (e.g. "bolum 3", "bolum uc")
+        if tok in _CHAPTER_MARKER_WORDS:
+            if (idx + 1) < match_g_idx and _is_chapter_num_token(flat_words[idx + 1]["word"], ch_num):
+                return idx
+            # Single trailing "bölüm" immediately before heading
+            if idx == match_g_idx - 1 and (anchor_t - w["end"]) <= 0.8:
+                return idx
+    return match_g_idx
+
+
+def _find_spoken_announcement_spans(
+    flat_words: list[dict],
+    win_indices: list[int],
+    ch_num: int,
+) -> list[tuple[int, int]]:
+    """
+    Finds `(start_g_idx, end_g_idx)` spans for spoken chapter announcements (`bölüm 3`, `üçüncü bölüm`, etc.)
+    inside `win_indices`.
+    """
+    spans: list[tuple[int, int]] = []
+    win_set = set(win_indices)
+    for g_idx in win_indices:
+        tok = flat_words[g_idx]["word"]
+        nxt = g_idx + 1
+        if nxt not in win_set:
+            continue
+        nxt_tok = flat_words[nxt]["word"]
+        if (flat_words[nxt]["start"] - flat_words[g_idx]["start"]) > 1.6:
+            continue
+        if tok in _CHAPTER_MARKER_WORDS and _is_chapter_num_token(nxt_tok, ch_num):
+            spans.append((g_idx, nxt))
+        elif _is_chapter_num_token(tok, ch_num) and nxt_tok in _CHAPTER_MARKER_WORDS:
+            spans.append((g_idx, nxt))
+    return spans
 
 
 def align_chapter_split_to_spoken_heading(
@@ -1174,19 +1550,23 @@ def align_chapter_split_to_spoken_heading(
     min_t: float = 1.05,
     max_t: float | None = None,
     chapter_num: int | None = None,
+    base_dir: Path | str | None = None,
+    timeline_path: Path | str | None = None,
 ) -> dict:
     """
-    v4.4-A Root Fix for Early Chapter Pause Triggering:
-      1. Extracts the first 2-3 meaningful Turkish/English words from `chapter['title']`.
-      2. Searches `[chapter.start - 3.0s, chapter.start + 22.0s]` in word-level `words[]`
-         or `segments[]` to find the EXACT timestamp (`spoken_start`) when the narrator
-         actually begins speaking the chapter heading.
-      3. Runs `snap_split_to_silence_valley` in the narrow pre-heading window
-         `[spoken_start - 1.60s, spoken_start + 0.10s]` with `center_in_valley=True` and
-         `prefer_before_target=True`, selecting the midpoint of the silence valley immediately
-         preceding the spoken heading (never firing a sentence early!).
-      4. Emits structured alignment telemetry ready for:
-         `[CHAPTER_ALIGN] ch#N raw=..s -> spoken=..s -> valley=..s`
+    v4.4-D Universal Root Fix for Spoken Chapter-Heading Pause Alignment:
+      1. Auto-discovers `transcript.json` (Deepgram, direct words, segments[].words) if
+         `transcript_words_or_segments` is missing/sparse and `base_dir`/`timeline_path` is available.
+      2. Turkish-aware normalization (`İ->i, I->ı`) + ASCII fold + structural prefix & stopword strip.
+      3. Asymmetric expanded window `[raw_start - 12.0s, raw_start + 35.0s]`.
+      4. Tiered matching:
+         - Tier A: Flexible 2+ meaningful heading words in order (Turkish stem/suffix/softening tolerant,
+           <= 3 intermediate words & <= 3.0s gap).
+         - Tier B: Spoken chapter announcement (`bölüm <n>` / `<ordinal> bölüm`) + >= 1 heading stem,
+           or single-word heading with >= 0.30s preceding pause.
+         - Tier C: Longest distinctive heading word (>= 5 chars) with >= 0.35s preceding pause.
+      5. Locks safely into the natural silence gap strictly AFTER the preceding word's `end`
+         and strictly BEFORE the spoken heading's first syllable (never cuts previous sentence!).
     """
     try:
         raw_start = max(0.0, float(chapter.get("start", chapter.get("startSec", chapter.get("timeSec", 0.0)))))
@@ -1195,80 +1575,273 @@ def align_chapter_split_to_spoken_heading(
     raw_title = str(chapter.get("title") or chapter.get("label") or "").strip()
     ch_num = int(chapter_num if chapter_num is not None else chapter.get("chapterNum", chapter.get("index", 0)))
 
-    heading_words = _extract_heading_keywords(raw_title, max_words=3)
-    flat_words = _flatten_transcript_words(transcript_words_or_segments)
+    resolved_base: Path | None = None
+    if timeline_path is not None:
+        resolved_base = Path(timeline_path).resolve().parent
+    elif base_dir is not None:
+        resolved_base = Path(base_dir).resolve()
+
+    effective_transcript = transcript_words_or_segments
+    if resolved_base is not None:
+        inline_dict = effective_transcript if isinstance(effective_transcript, dict) else (
+            {"words": effective_transcript} if isinstance(effective_transcript, list) else None
+        )
+        discovered = _load_project_transcript_for_alignment(inline_dict, resolved_base)
+        if discovered is not None:
+            effective_transcript = discovered
+
+    heading_words = _extract_heading_keywords(raw_title, max_words=6)
+    flat_words, _, detected_source = _flatten_transcript_words_with_meta(effective_transcript)
+    source_label = detected_source or ("inline" if flat_words else "none")
 
     spoken_start: float | None = None
     matched_words: list[str] = []
+    matched_raw_words: list[str] = []
+    matched_tier: str = "fallback"
+    matched_g_idx: int | None = None
+    fallback_reason: str = ""
 
-    if heading_words and flat_words:
+    if not heading_words:
+        fallback_reason = "empty_heading_keywords"
+    elif not flat_words:
+        fallback_reason = "no_transcript_words"
+    else:
         win_lo = max(0.0, raw_start - CHAPTER_HEADING_SEARCH_BACK_SEC)
         win_hi = raw_start + CHAPTER_HEADING_SEARCH_AHEAD_SEC
-        win_words = [w for w in flat_words if win_lo <= w["start"] <= win_hi]
+        win_indices = [
+            g_idx for g_idx, w in enumerate(flat_words)
+            if win_lo <= w["start"] <= win_hi
+        ]
 
-        n_h = len(heading_words)
-        required_matches = min(2, n_h)
-        best_score: tuple[int, int, float] | None = None
-        best_start: float | None = None
-        best_matched: list[str] = []
+        if not win_indices:
+            fallback_reason = f"no_words_in_window[{win_lo:.1f}..{win_hi:.1f}s]"
+        else:
+            def _pre_pause_at(g_i: int) -> float:
+                if g_i <= 0:
+                    return 1.0
+                return float(flat_words[g_i]["start"]) - float(flat_words[g_i - 1]["end"])
 
-        for i_w, w0 in enumerate(win_words):
-            if not _words_match_turkish(heading_words[0], w0["word"]):
-                continue
-            matched = [w0["word"]]
-            last_idx = i_w
-            last_t = w0["start"]
-            exact_first = 1 if heading_words[0] == w0["word"] else 0
+            n_h = len(heading_words)
 
-            for h_idx in range(1, n_h):
-                found_next = False
-                # Allow up to 2 intermediate filler/chapter words within 2.8s
-                for look in range(last_idx + 1, min(len(win_words), last_idx + 4)):
-                    cand = win_words[look]
-                    if (cand["start"] - last_t) > 2.8:
-                        break
-                    if _words_match_turkish(heading_words[h_idx], cand["word"]):
-                        matched.append(cand["word"])
-                        last_idx = look
-                        last_t = cand["start"]
-                        found_next = True
-                        break
-                if not found_next:
-                    break
+            # --- TIER A: Flexible 2+ meaningful heading words in chronological order ---
+            if n_h >= 2:
+                best_a_rank: tuple[int, int, int, int, float] | None = None
+                best_a_choice: tuple[int, list[str], list[str]] | None = None
 
-            if len(matched) >= required_matches:
-                # Prefer more matched heading words, exact first word, then closest to raw_start
-                cand_rank = (len(matched), exact_first, -abs(w0["start"] - raw_start))
-                if best_score is None or cand_rank > best_score:
-                    best_score = cand_rank
-                    best_start = float(w0["start"])
-                    best_matched = matched
+                win_pos_by_g = {g_i: pos for pos, g_i in enumerate(win_indices)}
+                for pos0, g0 in enumerate(win_indices):
+                    w0 = flat_words[g0]
+                    for h_start in range(n_h - 1):
+                        if not _words_match_turkish(heading_words[h_start], w0["word"]):
+                            continue
+                        matched = [w0["word"]]
+                        matched_raw = [w0.get("raw") or w0["word"]]
+                        exact_cnt = 1 if heading_words[h_start] == w0["word"] else 0
+                        last_pos = pos0
+                        last_t = w0["start"]
+                        last_h = h_start
 
-        if best_start is not None:
-            spoken_start = best_start
-            matched_words = best_matched
+                        for h_next in range(h_start + 1, n_h):
+                            # Up to 3 intermediate words (gap of 4 positions) and <= 3.0s
+                            for look_pos in range(last_pos + 1, min(len(win_indices), last_pos + 5)):
+                                cand_g = win_indices[look_pos]
+                                cand = flat_words[cand_g]
+                                if (cand["start"] - last_t) > 3.0:
+                                    break
+                                if _words_match_turkish(heading_words[h_next], cand["word"]):
+                                    matched.append(cand["word"])
+                                    matched_raw.append(cand.get("raw") or cand["word"])
+                                    if heading_words[h_next] == cand["word"]:
+                                        exact_cnt += 1
+                                    last_pos = look_pos
+                                    last_t = cand["start"]
+                                    last_h = h_next
+                                    break
+
+                        if len(matched) >= 2:
+                            eff_g = _find_preceding_chapter_announcement_idx(flat_words, g0, ch_num)
+                            pre_p = _pre_pause_at(eff_g)
+                            has_natural_pause = 1 if pre_p >= 0.25 else 0
+                            starts_at_first = 1 if h_start == 0 else 0
+                            eff_t = float(flat_words[eff_g]["start"])
+                            cand_rank = (
+                                len(matched),
+                                has_natural_pause,
+                                starts_at_first,
+                                exact_cnt,
+                                -abs(eff_t - raw_start),
+                            )
+                            if best_a_rank is None or cand_rank > best_a_rank:
+                                best_a_rank = cand_rank
+                                prefix_raw = [
+                                    flat_words[k].get("raw") or flat_words[k]["word"]
+                                    for k in range(eff_g, g0)
+                                ]
+                                best_a_choice = (eff_g, matched, prefix_raw + matched_raw)
+
+                if best_a_choice is not None:
+                    matched_g_idx, matched_words, matched_raw_words = best_a_choice
+                    spoken_start = float(flat_words[matched_g_idx]["start"])
+                    matched_tier = "A"
+
+            # --- TIER B: Spoken chapter announcement + >= 1 heading stem, OR single-word heading + pause ---
+            if spoken_start is None:
+                best_b_rank: tuple[int, int, float] | None = None
+                best_b_choice: tuple[int, list[str], list[str]] | None = None
+
+                ann_spans = _find_spoken_announcement_spans(flat_words, win_indices, ch_num)
+                for ann_start_g, ann_end_g in ann_spans:
+                    ann_end_t = float(flat_words[ann_end_g]["start"])
+                    found_h_words: list[str] = []
+                    found_h_raw: list[str] = []
+                    for look_g in range(ann_end_g + 1, min(len(flat_words), ann_end_g + 6)):
+                        cand = flat_words[look_g]
+                        if (cand["start"] - ann_end_t) > 3.0:
+                            break
+                        if any(_words_match_turkish(hw, cand["word"]) for hw in heading_words):
+                            found_h_words.append(cand["word"])
+                            found_h_raw.append(cand.get("raw") or cand["word"])
+                    if found_h_words:
+                        pre_p = _pre_pause_at(ann_start_g)
+                        eff_t = float(flat_words[ann_start_g]["start"])
+                        rank = (len(found_h_words), 1 if pre_p >= 0.25 else 0, -abs(eff_t - raw_start))
+                        if best_b_rank is None or rank > best_b_rank:
+                            best_b_rank = rank
+                            ann_raw = [
+                                flat_words[k].get("raw") or flat_words[k]["word"]
+                                for k in range(ann_start_g, ann_end_g + 1)
+                            ]
+                            best_b_choice = (ann_start_g, found_h_words, ann_raw + found_h_raw)
+
+                # Single meaningful heading word with natural pause >= 0.30s
+                if best_b_choice is None and n_h == 1:
+                    hw0 = heading_words[0]
+                    for g_i in win_indices:
+                        cand = flat_words[g_i]
+                        if not _words_match_turkish(hw0, cand["word"]):
+                            continue
+                        eff_g = _find_preceding_chapter_announcement_idx(flat_words, g_i, ch_num)
+                        pre_p = _pre_pause_at(eff_g)
+                        if pre_p < 0.30:
+                            continue
+                        eff_t = float(flat_words[eff_g]["start"])
+                        rank = (1, 1 if pre_p >= 0.40 else 0, -abs(eff_t - raw_start))
+                        if best_b_rank is None or rank > best_b_rank:
+                            best_b_rank = rank
+                            prefix_raw = [
+                                flat_words[k].get("raw") or flat_words[k]["word"]
+                                for k in range(eff_g, g_i)
+                            ]
+                            best_b_choice = (
+                                eff_g,
+                                [cand["word"]],
+                                prefix_raw + [cand.get("raw") or cand["word"]],
+                            )
+
+                if best_b_choice is not None:
+                    matched_g_idx, matched_words, matched_raw_words = best_b_choice
+                    spoken_start = float(flat_words[matched_g_idx]["start"])
+                    matched_tier = "B"
+
+            # --- TIER C: Single longest distinctive heading stem (>= 5 chars) + >= 0.35s natural pause ---
+            if spoken_start is None:
+                distinctive = sorted(
+                    [hw for hw in heading_words if len(hw) >= 5],
+                    key=lambda w: len(w),
+                    reverse=True,
+                )
+                best_c_rank: tuple[int, int, float] | None = None
+                best_c_choice: tuple[int, list[str], list[str]] | None = None
+                for hw in distinctive:
+                    for g_i in win_indices:
+                        cand = flat_words[g_i]
+                        if not _words_match_turkish(hw, cand["word"]):
+                            continue
+                        eff_g = _find_preceding_chapter_announcement_idx(flat_words, g_i, ch_num)
+                        pre_p = _pre_pause_at(eff_g)
+                        if pre_p < 0.35:
+                            continue
+                        eff_t = float(flat_words[eff_g]["start"])
+                        rank = (len(hw), 1 if pre_p >= 0.45 else 0, -abs(eff_t - raw_start))
+                        if best_c_rank is None or rank > best_c_rank:
+                            best_c_rank = rank
+                            prefix_raw = [
+                                flat_words[k].get("raw") or flat_words[k]["word"]
+                                for k in range(eff_g, g_i)
+                            ]
+                            best_c_choice = (
+                                eff_g,
+                                [cand["word"]],
+                                prefix_raw + [cand.get("raw") or cand["word"]],
+                            )
+                if best_c_choice is not None:
+                    matched_g_idx, matched_words, matched_raw_words = best_c_choice
+                    spoken_start = float(flat_words[matched_g_idx]["start"])
+                    matched_tier = "C"
+
+            if spoken_start is None:
+                fallback_reason = f"no_tier_match_for[{','.join(heading_words[:4])}]"
+
+    prev_word_end: float | None = None
+    if spoken_start is not None and matched_g_idx is not None and matched_g_idx > 0:
+        prev_word_end = float(flat_words[matched_g_idx - 1]["end"])
 
     if spoken_start is not None:
-        valley_lo = max(float(min_t), spoken_start - CHAPTER_VALLEY_PRE_WINDOW_SEC)
-        valley_hi = spoken_start + CHAPTER_VALLEY_POST_WINDOW_SEC
-        if max_t is not None and math.isfinite(float(max_t)):
-            valley_hi = min(valley_hi, float(max_t))
-        if valley_hi <= valley_lo + 0.04:
-            valley_lo = max(0.0, valley_hi - 0.5)
+        gap = (spoken_start - prev_word_end) if prev_word_end is not None else None
+        # Compute strict zero-cut safety bounds [safe_lo, safe_hi] between prev_word_end and spoken_start
+        if prev_word_end is not None and gap is not None:
+            if gap > 0.08:
+                safe_lo = max(float(min_t), prev_word_end + 0.04)
+                safe_hi = spoken_start - 0.03
+            elif gap > 0.0:
+                safe_lo = max(float(min_t), prev_word_end + gap * 0.4)
+                safe_hi = max(safe_lo, spoken_start - 0.01)
+            else:
+                safe_lo = max(float(min_t), prev_word_end, spoken_start)
+                safe_hi = safe_lo
+        else:
+            safe_lo = max(float(min_t), spoken_start - CHAPTER_VALLEY_PRE_WINDOW_SEC)
+            safe_hi = spoken_start + CHAPTER_VALLEY_POST_WINDOW_SEC
 
-        snap_res = snap_split_to_silence_valley(
-            audio_path=audio_path,
-            target_t=spoken_start,
-            window_sec=CHAPTER_VALLEY_PRE_WINDOW_SEC + 0.05,
-            min_t=valley_lo,
-            max_t=valley_hi,
-            ffmpeg_bin=ffmpeg_bin,
-            center_in_valley=True,
-            prefer_before_target=True,
-        )
-        valley_t = float(snap_res["snapped_t"])
-        if audio_path is None:
-            valley_t = max(float(min_t), spoken_start - 0.15)
+        if max_t is not None and math.isfinite(float(max_t)):
+            safe_hi = min(safe_hi, float(max_t))
+            safe_lo = min(safe_lo, safe_hi)
+
+        # Deterministic transcript-gap lock (never cuts prev_word_end, never eats spoken_start)
+        if prev_word_end is not None and gap is not None and gap > 0.0:
+            transcript_lock_t = prev_word_end + min(0.15, gap * 0.4)
+        else:
+            transcript_lock_t = max(float(min_t), spoken_start - 0.12)
+        if safe_hi >= safe_lo:
+            transcript_lock_t = max(safe_lo, min(safe_hi, transcript_lock_t))
+
+        if audio_path is not None and safe_hi > safe_lo + 0.03:
+            valley_lo = max(float(min_t), safe_lo, spoken_start - CHAPTER_VALLEY_PRE_WINDOW_SEC)
+            valley_hi = min(safe_hi, spoken_start + CHAPTER_VALLEY_POST_WINDOW_SEC)
+            if valley_hi <= valley_lo + 0.02:
+                valley_lo = safe_lo
+                valley_hi = safe_hi
+            snap_res = snap_split_to_silence_valley(
+                audio_path=audio_path,
+                target_t=spoken_start,
+                window_sec=CHAPTER_VALLEY_PRE_WINDOW_SEC + 0.05,
+                min_t=valley_lo,
+                max_t=valley_hi,
+                ffmpeg_bin=ffmpeg_bin,
+                center_in_valley=True,
+                prefer_before_target=True,
+            )
+            if snap_res.get("snapped"):
+                valley_t = max(safe_lo, min(safe_hi, float(snap_res["snapped_t"])))
+            else:
+                valley_t = transcript_lock_t
+        else:
+            snap_res = {
+                "snapped": True,
+                "rms_before_db": -120.0,
+                "rms_after_db": -120.0,
+            }
+            valley_t = transcript_lock_t
     else:
         snap_res = snap_split_to_silence_valley(
             audio_path=audio_path,
@@ -1280,12 +1853,19 @@ def align_chapter_split_to_spoken_heading(
         )
         valley_t = float(snap_res["snapped_t"])
 
+    matched_text = " ".join(matched_raw_words).strip()
     return {
         "chapter_num": ch_num,
         "title": raw_title,
         "raw_start": raw_start,
         "spoken_start": spoken_start,
         "valley_t": valley_t,
+        "delta_sec": valley_t - raw_start,
+        "tier": matched_tier,
+        "matched_text": matched_text,
+        "source": source_label,
+        "fallback_reason": fallback_reason,
+        "prev_word_end": prev_word_end,
         "found_spoken": spoken_start is not None,
         "snapped": bool(snap_res.get("snapped", False)),
         "rms_before_db": float(snap_res.get("rms_before_db", -120.0)),
@@ -1553,6 +2133,7 @@ def compute_zero_drift_transition_plan(
     ffmpeg_bin: str | None = None,
     silence_snap_window_sec: float = SILENCE_SNAP_WINDOW_SEC,
     transcript_words_or_segments: object | None = None,
+    base_dir: Path | str | None = None,
 ) -> dict:
     """
     Computes a frame-accurate, zero-drift timeline and transition plan across N scenes
@@ -1629,7 +2210,7 @@ def compute_zero_drift_transition_plan(
 
                 align_info: dict | None = None
                 effective_ch_t = ch_start
-                if transcript_words_or_segments is not None:
+                if transcript_words_or_segments is not None or base_dir is not None:
                     align_info = align_chapter_split_to_spoken_heading(
                         chapter={"start": ch_start, "title": ch_title, **ch_dict},
                         transcript_words_or_segments=transcript_words_or_segments,
@@ -1638,6 +2219,7 @@ def compute_zero_drift_transition_plan(
                         min_t=1.05,
                         max_t=max(1.1, total_orig_sec - 0.5),
                         chapter_num=c_idx + 1,
+                        base_dir=base_dir,
                     )
                     if align_info.get("found_spoken"):
                         effective_ch_t = float(align_info["valley_t"])
@@ -1702,6 +2284,7 @@ def compute_zero_drift_transition_plan(
                             chapter_align_events.append({
                                 **align_info,
                                 "valley_t": actual_valley_t,
+                                "delta_sec": actual_valley_t - ch_start,
                                 "boundary_index": target_idx,
                                 "scene_num": target_idx + 1,
                             })
@@ -7131,7 +7714,15 @@ def main() -> None:
 
     for idx_sc, sc in enumerate(scenes):
         raw_media_type = str(sc.get("mediaType") or "").strip().lower()
-        filename = str(sc.get("filename") or "").strip()
+        # v4.4-D: Canonical `filename` always takes top priority over legacy/secondary image path aliases
+        filename = str(
+            sc.get("filename")
+            or sc.get("imagePath")
+            or sc.get("mediaPath")
+            or sc.get("localPath")
+            or sc.get("assetPath")
+            or ""
+        ).strip()
         motion_spec = sc.get("motionSpec") if isinstance(sc.get("motionSpec"), dict) else None
         raw_clips = sc.get("videoClips") if isinstance(sc.get("videoClips"), list) else []
 
@@ -7619,10 +8210,19 @@ def main() -> None:
         flush=True,
     )
     for align_ev in chapter_align_events:
-        spoken_lbl = f"{align_ev['spoken_start']:.2f}s" if align_ev.get("spoken_start") is not None else "n/a"
+        tier_lbl = str(align_ev.get("tier") or ("A" if align_ev.get("found_spoken") else "fallback"))
+        src_lbl = str(align_ev.get("source") or "inline")
+        matched_lbl = str(align_ev.get("matched_text") or " ".join(align_ev.get("matched_words") or []))
+        delta_val = float(align_ev.get("delta_sec", float(align_ev["valley_t"]) - float(align_ev["raw_start"])))
+        reason_suffix = (
+            f", reason={align_ev['fallback_reason']}"
+            if not align_ev.get("found_spoken") and align_ev.get("fallback_reason")
+            else ""
+        )
         print(
-            f"[CHAPTER_ALIGN] ch#{align_ev['chapter_num']} raw={align_ev['raw_start']:.2f}s "
-            f"-> spoken={spoken_lbl} -> valley={align_ev['valley_t']:.2f}s",
+            f'[CHAPTER_ALIGN] Bölüm {align_ev["chapter_num"]} ("{align_ev.get("title", "")}") '
+            f'raw={align_ev["raw_start"]:.2f}s -> aligned={align_ev["valley_t"]:.2f}s '
+            f'(delta={delta_val:+.2f}s, tier={tier_lbl}, matched="{matched_lbl}", source={src_lbl}{reason_suffix})',
             flush=True,
         )
     for snap_ev in silence_snap_events:

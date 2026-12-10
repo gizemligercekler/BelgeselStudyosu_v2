@@ -74,6 +74,7 @@ export interface ExportTimelinePayload {
     id?: string;
     orderNumber: number;
     filename: string;
+    imagePath?: string;
     cleanTitle: string;
     startSec: number;
     endSec: number;
@@ -502,10 +503,15 @@ export function buildTimelineJson(
     scenes: scenes.map((sc, idx) => {
       const chMeta = sceneChapterMetaList[idx];
       const motionTemplate = sc.motionSpec?.template?.trim() || undefined;
+      const resolvedMediaType = resolveSceneMediaType(sc);
+      const isStaticImageScene =
+        resolvedMediaType === 'ai_image' || resolvedMediaType === 'stock_image';
+      const canonicalFilename = (sc.filename || sc.imagePath || '').trim();
       return {
         id: sc.id,
         orderNumber: sc.orderNumber,
-        filename: sc.filename,
+        filename: canonicalFilename,
+        ...(isStaticImageScene && canonicalFilename ? { imagePath: canonicalFilename } : {}),
         cleanTitle: sc.cleanTitle,
         startSec: sc.startSec,
         endSec: sc.endSec,
@@ -515,7 +521,7 @@ export function buildTimelineJson(
         startScale: sc.startScale,
         endScale: sc.endScale,
         matchedExcerpt: sc.matchedExcerpt,
-        mediaType: resolveSceneMediaType(sc),
+        mediaType: resolvedMediaType,
         cameraMotion: resolveSceneCameraMotion(sc),
         ...(motionTemplate ? { motionTemplate } : {}),
         ...(chMeta
@@ -525,7 +531,9 @@ export function buildTimelineJson(
               is_chapter_start: chMeta.is_chapter_start,
             }
           : {}),
-        ...(sc.videoClips && sc.videoClips.length > 0 ? { videoClips: sc.videoClips } : {}),
+        ...(!isStaticImageScene && sc.videoClips && sc.videoClips.length > 0
+          ? { videoClips: sc.videoClips }
+          : {}),
         ...(sc.candidatesUsed && sc.candidatesUsed.length > 0
           ? { candidatesUsed: sc.candidatesUsed }
           : {}),
