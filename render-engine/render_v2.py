@@ -39,6 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -51,13 +52,17 @@ os.environ["NUMEXPR_NUM_THREADS"] = "1"
 os.environ["OPENCV_FOR_THREADS_NUM"] = "1"
 
 WINDOWS_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+DEFAULT_RUN_CMD_TIMEOUT_SEC = 600.0
+DEFAULT_FFPROBE_TIMEOUT_SEC = 60.0
+DEFAULT_LOUDNORM_TIMEOUT_SEC = 600.0
 
 
 def get_subprocess_priority_kwargs(platform_name: str | None = None) -> dict[str, int]:
-    """Returns BELOW_NORMAL_PRIORITY_CLASS creationflags on Windows so UI stays 100% responsive."""
+    """Returns BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW creationflags on Windows."""
     plat = platform_name if platform_name is not None else os.name
     if plat == "nt":
-        return {"creationflags": WINDOWS_BELOW_NORMAL_PRIORITY_CLASS}
+        return {"creationflags": WINDOWS_BELOW_NORMAL_PRIORITY_CLASS | WINDOWS_CREATE_NO_WINDOW}
     return {}
 
 
@@ -131,8 +136,9 @@ def format_progress_line(
 
 class ThreePhaseProgressTracker:
     """
-    v4.4-C Honest 3-Phase Progress & 8-Scene EMA ETA Tracker:
-      - Phase 1 (0% -> 75%): Scene rendering (`round(75 * done / total, 1)`)
+    v4.4-C / v4.5.2 Honest 3-Phase Progress & 8-Scene EMA ETA Tracker:
+      - Phase 1 Prep (optional, 0.5% -> prep_end_pct): Video/Animation 1080p/30fps prep
+      - Phase 1 Scenes (prep_end_pct -> 75%): Scene rendering
       - Phase 2 (75% -> 88%): Concatenation, transitions & overlays
       - Phase 3 (88% -> 100%): Broadcast Audio Master (-14 LUFS) & Final Mux
       - 100% is ONLY reached after the final output file is verified on disk.
@@ -143,6 +149,7 @@ class ThreePhaseProgressTracker:
         total_scenes: int,
         total_video_sec: float = 0.0,
         ema_window: int = 8,
+        prep_end_pct: float = 0.0,
     ) -> None:
         self.total_scenes = max(1, int(total_scenes))
         self.total_video_sec = max(0.0, float(total_video_sec))
@@ -153,11 +160,35 @@ class ThreePhaseProgressTracker:
         self.phase2_buffer_sec = max(8.0, min(45.0, self.total_scenes * 0.15))
         self.phase3_buffer_sec = max(12.0, min(90.0, self.total_video_sec * 0.04))
         self.last_done = 0
+        self.prep_start_pct = 0.5
+        self.prep_end_pct = max(0.0, min(20.0, float(prep_end_pct)))
+
+    def compute_prep_pct(self, done: int, total: int) -> float:
+        if self.prep_end_pct <= 0.0:
+            return 0.0
+        t = max(1, int(total))
+        d = max(0, min(t, int(done)))
+        span = max(0.0, self.prep_end_pct - self.prep_start_pct)
+        return round(self.prep_start_pct + span * float(d) / float(t), 1)
+
+    def format_phase1_prep(
+        self,
+        done: int,
+        total: int,
+        label: str = "Faz 1/3 — Video & Animasyon Hazırlık",
+        eta_sec: float | int | None = None,
+    ) -> str:
+        t = max(1, int(total))
+        d = max(0, min(t, int(done)))
+        pct = self.compute_prep_pct(d, t)
+        return format_progress_line(1, pct, eta_sec, f"{label} ({d}/{t})")
 
     def compute_phase1_pct(self, done: int, total: int | None = None) -> float:
         t = max(1, int(total if total is not None else self.total_scenes))
         d = max(0, min(t, int(done)))
-        return round(75.0 * float(d) / float(t), 1)
+        base = self.prep_end_pct
+        span = 75.0 - base
+        return round(base + span * float(d) / float(t), 1)
 
     def record_scene_completion(self, scene_interval_sec: float, done: int) -> tuple[float, int | None]:
         interval = max(0.05, float(scene_interval_sec))
@@ -760,8 +791,10 @@ def snap_split_to_silence_valley(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             check=False,
+            timeout=DEFAULT_FFPROBE_TIMEOUT_SEC,
+            **get_subprocess_priority_kwargs(),
         )
     except Exception:
         return unchanged
@@ -3202,26 +3235,27 @@ def run_cmd(
     timeout_sec: float | None = None,
 ) -> None:
     safe_cmd = ensure_ffmpeg_nostdin(cmd)
-    try:
-        proc = subprocess.run(
-            safe_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=str(cwd) if cwd else None,
-            timeout=timeout_sec,
-            **get_subprocess_priority_kwargs(),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"ZAMAN ASIMI ({label}): Komut {timeout_sec} sn icinde tamamlanamadi."
-        ) from exc
-    if proc.returncode != 0:
-        tail = "\n".join(proc.stderr.strip().splitlines()[-25:])
-        raise RuntimeError(f"HATA ({label}): FFmpeg cikis kodu {proc.returncode}\n{tail}")
+    effective_timeout = DEFAULT_RUN_CMD_TIMEOUT_SEC if timeout_sec is None else timeout_sec
+    with tempfile.TemporaryFile(mode="w+b") as err_file:
+        try:
+            proc = subprocess.run(
+                safe_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                cwd=str(cwd) if cwd else None,
+                timeout=effective_timeout,
+                **get_subprocess_priority_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"ZAMAN ASIMI ({label}): Komut {effective_timeout} sn icinde tamamlanamadi."
+            ) from exc
+        if proc.returncode != 0:
+            err_file.seek(0)
+            err_text = err_file.read().decode("utf-8", errors="replace")
+            tail = "\n".join(err_text.strip().splitlines()[-25:])
+            raise RuntimeError(f"HATA ({label}): FFmpeg cikis kodu {proc.returncode}\n{tail}")
 
 
 def probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
@@ -3233,15 +3267,20 @@ def probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
         "-of", "default=noprint_wrappers=1:nokey=1",
         str(media_path),
     ]
-    proc = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=DEFAULT_FFPROBE_TIMEOUT_SEC,
+            **get_subprocess_priority_kwargs(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ZAMAN ASIMI: Video suresi okunamadi: {media_path}") from exc
     if proc.returncode == 0:
         raw = proc.stdout.strip()
         try:
@@ -3260,15 +3299,20 @@ def probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
         "-of", "default=noprint_wrappers=1:nokey=1",
         str(media_path),
     ]
-    proc2 = subprocess.run(
-        cmd_stream,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        proc2 = subprocess.run(
+            cmd_stream,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=DEFAULT_FFPROBE_TIMEOUT_SEC,
+            **get_subprocess_priority_kwargs(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ZAMAN ASIMI: Video suresi okunamadi: {media_path}") from exc
     if proc2.returncode == 0:
         raw2 = proc2.stdout.strip()
         try:
@@ -3363,6 +3407,7 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=12,
+                **get_subprocess_priority_kwargs(),
             )
             if res.returncode == 0:
                 return (label, enc_args, True)
@@ -4315,57 +4360,64 @@ def render_subpixel_camera_clip(
                 sh, sw = img.shape[:2]
 
             cmd = _build_rawpipe_ffmpeg_cmd("bgr24")
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(cwd) if cwd else None,
-                **get_subprocess_priority_kwargs(),
-            )
-            stderr_b = b""
-            try:
-                assert proc.stdin is not None
-                for f_idx in range(safe_frames):
-                    z, cx, cy = evaluate_camera_pose_at_frame(
-                        motion=motion,
-                        frame_idx=f_idx,
-                        seg_frames=safe_frames,
-                        pose0=pose0,
-                        pose1=pose1,
-                        start_frame=start_frame,
-                        total_frames=total_frames,
-                        pose_fn=pose_fn,
-                    )
-                    x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
-                    mat = np.array(
-                        [
-                            [crop_w / float(safe_w), 0.0, x0],
-                            [0.0, crop_h / float(safe_h), y0],
-                        ],
-                        dtype=np.float32,
-                    )
-                    warped = cv2.warpAffine(
-                        img,
-                        mat,
-                        (safe_w, safe_h),
-                        flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                        borderMode=cv2.BORDER_REPLICATE,
-                    )
-                    proc.stdin.write(warped.tobytes())
-                proc.stdin.close()
-                proc.stdin = None
-                _, stderr_b = proc.communicate(timeout=600)
-            except Exception:
+            with tempfile.TemporaryFile(mode="w+b") as err_file:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    cwd=str(cwd) if cwd else None,
+                    **get_subprocess_priority_kwargs(),
+                )
                 try:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    assert proc.stdin is not None
+                    for f_idx in range(safe_frames):
+                        z, cx, cy = evaluate_camera_pose_at_frame(
+                            motion=motion,
+                            frame_idx=f_idx,
+                            seg_frames=safe_frames,
+                            pose0=pose0,
+                            pose1=pose1,
+                            start_frame=start_frame,
+                            total_frames=total_frames,
+                            pose_fn=pose_fn,
+                        )
+                        x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
+                        mat = np.array(
+                            [
+                                [crop_w / float(safe_w), 0.0, x0],
+                                [0.0, crop_h / float(safe_h), y0],
+                            ],
+                            dtype=np.float32,
+                        )
+                        warped = cv2.warpAffine(
+                            img,
+                            mat,
+                            (safe_w, safe_h),
+                            flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                            borderMode=cv2.BORDER_REPLICATE,
+                        )
+                        proc.stdin.write(warped.tobytes())
+                    proc.stdin.close()
+                    proc.stdin = None
+                    proc.wait(timeout=DEFAULT_RUN_CMD_TIMEOUT_SEC)
                 except Exception:
-                    pass
-                raise
-            if proc.returncode != 0:
-                err_txt = stderr_b.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"cv2 rawvideo pipe encode failed: {err_txt}")
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                            proc.stdin = None
+                    except Exception:
+                        pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise
+                if proc.returncode != 0:
+                    err_file.seek(0)
+                    err_txt = err_file.read().decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"cv2 rawvideo pipe encode failed: {err_txt}")
             return {"backend": "cv2", "frames": safe_frames, "out_path": out_p}
         except Exception:
             chosen_backend = "pil"
@@ -4398,49 +4450,56 @@ def render_subpixel_camera_clip(
                 sw, sh = im.size
 
             cmd = _build_rawpipe_ffmpeg_cmd("rgb24")
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(cwd) if cwd else None,
-                **get_subprocess_priority_kwargs(),
-            )
-            stderr_b = b""
-            try:
-                assert proc.stdin is not None
-                for f_idx in range(safe_frames):
-                    z, cx, cy = evaluate_camera_pose_at_frame(
-                        motion=motion,
-                        frame_idx=f_idx,
-                        seg_frames=safe_frames,
-                        pose0=pose0,
-                        pose1=pose1,
-                        start_frame=start_frame,
-                        total_frames=total_frames,
-                        pose_fn=pose_fn,
-                    )
-                    x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
-                    warped = im.transform(
-                        (safe_w, safe_h),
-                        affine_mode,
-                        (crop_w / float(safe_w), 0.0, x0, 0.0, crop_h / float(safe_h), y0),
-                        resample=bicubic_mode,
-                    )
-                    proc.stdin.write(warped.tobytes())
-                proc.stdin.close()
-                proc.stdin = None
-                _, stderr_b = proc.communicate(timeout=600)
-            except Exception:
+            with tempfile.TemporaryFile(mode="w+b") as err_file:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    cwd=str(cwd) if cwd else None,
+                    **get_subprocess_priority_kwargs(),
+                )
                 try:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    assert proc.stdin is not None
+                    for f_idx in range(safe_frames):
+                        z, cx, cy = evaluate_camera_pose_at_frame(
+                            motion=motion,
+                            frame_idx=f_idx,
+                            seg_frames=safe_frames,
+                            pose0=pose0,
+                            pose1=pose1,
+                            start_frame=start_frame,
+                            total_frames=total_frames,
+                            pose_fn=pose_fn,
+                        )
+                        x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
+                        warped = im.transform(
+                            (safe_w, safe_h),
+                            affine_mode,
+                            (crop_w / float(safe_w), 0.0, x0, 0.0, crop_h / float(safe_h), y0),
+                            resample=bicubic_mode,
+                        )
+                        proc.stdin.write(warped.tobytes())
+                    proc.stdin.close()
+                    proc.stdin = None
+                    proc.wait(timeout=DEFAULT_RUN_CMD_TIMEOUT_SEC)
                 except Exception:
-                    pass
-                raise
-            if proc.returncode != 0:
-                err_txt = stderr_b.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"PIL rawvideo pipe encode failed: {err_txt}")
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                            proc.stdin = None
+                    except Exception:
+                        pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise
+                if proc.returncode != 0:
+                    err_file.seek(0)
+                    err_txt = err_file.read().decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"PIL rawvideo pipe encode failed: {err_txt}")
             return {"backend": "pil", "frames": safe_frames, "out_path": out_p}
         except Exception:
             chosen_backend = "ffmpeg_supersample"
@@ -5375,19 +5434,20 @@ def measure_audio_loudness(
         "-",
     ]
     try:
-        res = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        with tempfile.TemporaryFile(mode="w+b") as err_file:
+            subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                timeout=DEFAULT_LOUDNORM_TIMEOUT_SEC,
+                **get_subprocess_priority_kwargs(),
+            )
+            err_file.seek(0)
+            combined = err_file.read().decode("utf-8", errors="replace")
     except Exception:
         return fallback
 
-    combined = f"{res.stderr or ''}\n{res.stdout or ''}"
     parsed = parse_loudnorm_json(combined)
     return parsed
 
@@ -5515,15 +5575,17 @@ def verify_output_audio_level(
         "-f", "null",
         "-",
     ]
-    res = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+    with tempfile.TemporaryFile(mode="w+b") as err_file:
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_file,
+            timeout=DEFAULT_LOUDNORM_TIMEOUT_SEC,
+            **get_subprocess_priority_kwargs(),
+        )
+        err_file.seek(0)
+        combined = err_file.read().decode("utf-8", errors="replace")
     mean_m = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", combined)
     max_m = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", combined)
     if not mean_m:
@@ -5565,9 +5627,10 @@ def detect_aac_encoder(ffmpeg_bin: str) -> str:
             res = subprocess.run(
                 probe,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 timeout=5,
+                **get_subprocess_priority_kwargs(),
             )
             if res.returncode == 0:
                 return "aac_mf"
@@ -5589,11 +5652,13 @@ def probe_has_audio_stream(ffprobe_bin: str, media_path: Path) -> bool:
                 str(media_path),
             ],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=DEFAULT_FFPROBE_TIMEOUT_SEC,
+            **get_subprocess_priority_kwargs(),
         )
         return res.returncode == 0 and "audio" in (res.stdout or "").lower()
     except Exception:
@@ -7142,20 +7207,25 @@ def master_audio_broadcast_2pass(
             "-ac", "2",
             str(output_wav),
         ]
-        proc_p2 = subprocess.run(
-            cmd_p2,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if proc_p2.returncode == 0 and output_wav.is_file() and output_wav.stat().st_size > 0:
-            p2_info = parse_loudnorm_json(f"{proc_p2.stderr or ''}\n{proc_p2.stdout or ''}")
-            if p2_info.get("normalization_type") == "linear":
-                used_linear_loudnorm = True
-                mode = "linear_2pass"
+        try:
+            with tempfile.TemporaryFile(mode="w+b") as err_file:
+                proc_p2 = subprocess.run(
+                    cmd_p2,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    timeout=DEFAULT_LOUDNORM_TIMEOUT_SEC,
+                    **get_subprocess_priority_kwargs(),
+                )
+                err_file.seek(0)
+                p2_err_txt = err_file.read().decode("utf-8", errors="replace")
+            if proc_p2.returncode == 0 and output_wav.is_file() and output_wav.stat().st_size > 0:
+                p2_info = parse_loudnorm_json(p2_err_txt)
+                if p2_info.get("normalization_type") == "linear":
+                    used_linear_loudnorm = True
+                    mode = "linear_2pass"
+        except subprocess.TimeoutExpired:
+            used_linear_loudnorm = False
 
     if not used_linear_loudnorm:
         # Constant measured linear gain + transparent lookahead true-peak safety limiter (zero pumping!)
@@ -8777,6 +8847,7 @@ def main() -> None:
                 video_prep_list.append(meta)
 
         # 2.5) Video / Motion sahnelerini paralel olarak 1080p 30fps CFR standardina hazirla
+        prep_pct_end = 0.0
         if video_prep_list:
             prep_to_run: list[dict] = []
             prep_reused_count = 0
@@ -8810,8 +8881,25 @@ def main() -> None:
                 )
 
             if prep_to_run:
+                prep_pct_end = 12.0
+                prep_progress_tracker = ThreePhaseProgressTracker(
+                    total_scenes=max(1, len(scene_meta)),
+                    total_video_sec=total_video_sec,
+                    ema_window=8,
+                    prep_end_pct=prep_pct_end,
+                )
+                prep_total_count = len(video_prep_list)
+                prep_done_count = prep_reused_count
                 print(
                     f"\nVideo & animasyon sahneleri 1080p/30fps standardina hazirlaniyor ({len(prep_to_run)} sahne)...",
+                    flush=True,
+                )
+                print(
+                    prep_progress_tracker.format_phase1_prep(
+                        prep_done_count,
+                        prep_total_count,
+                        "Faz 1/3 — Video & Animasyon Hazırlık",
+                    ),
                     flush=True,
                 )
                 with ThreadPoolExecutor(max_workers=workers) as prep_pool:
@@ -8838,6 +8926,15 @@ def main() -> None:
                                     "size": int(done_prep_p.stat().st_size),
                                 }
                                 save_resume_manifest_atomic(tmp_dir, resume_manifest)
+                        prep_done_count += 1
+                        print(
+                            prep_progress_tracker.format_phase1_prep(
+                                prep_done_count,
+                                prep_total_count,
+                                "Faz 1/3 — Video & Animasyon Hazırlık",
+                            ),
+                            flush=True,
+                        )
                         print(
                             f"  [Hazir] Sahne {done_sm['scene_num']:03d}: {done_sm['label']} "
                             f"({done_sm['media_type']} | {done_sm['fit_strategy_used']} | {done_sm['l_frames']} kare)",
@@ -9260,6 +9357,7 @@ def main() -> None:
             total_scenes=max(1, total_bodies),
             total_video_sec=total_video_sec,
             ema_window=8,
+            prep_end_pct=prep_pct_end,
         )
         progress_lock = threading.Lock()
         done_weight = 0.0

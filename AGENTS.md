@@ -1,4 +1,4 @@
-# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.5.1)
+# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.5.2)
 
 Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (AI Studio Apps Neon) için bağlayıcı tek kaynaktır.
 
@@ -42,8 +42,9 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 4. Git erişimi varsa: `git status` → `git add -A` → `git commit -m "<özet>"` → `git push origin main` + yeni commit hash raporu.
 5. Bulut AI Studio ortamında `git push` yetkisi yoksa bunu açıkça bildir; değişen/eklenen dosyaların tam listesini ve doğrulama sonuçlarını sun (kullanıcı UI GitHub Sync ile staging repoya senkronlar).
 
-## 4. Sürüm & Yol Haritası Özeti (`v4.5.1`)
-- **Tamamlanan (`v4.4-D` + `v4.5` + `v4.5.1`):**
+## 4. Sürüm & Yol Haritası Özeti (`v4.5.2`)
+- **Tamamlanan (`v4.4-D` + `v4.5` + `v4.5.1` + `v4.5.2`):**
   - `v4.4-D` & `v4.5`: Deepgram `transcript.json` otomatik Türkçe bölüm hizalama (4 sn Chapter Swell), `YZ Resim` anında atomik kayıt (`✓ Kaydedildi`), Sıfır-Gürültü QA kalibrasyonu (`04_qa_auditor.md` + `postFilterVisionIssues` + 0-kota `local_html` HTML metin denetçisi), `DELETE /api/projects/:slug/qa-audit` + `🗑️ Raporu Temizle`, kolay tıklanır `YZ Son Kontrol` aksiyon butonu, `sfx-library/events/` + `vulture_hawk/` uyumu.
   - `v4.5.1`: FFmpeg `-nostdin` + `stdin=DEVNULL` / `stdio: ['ignore', 'pipe', 'pipe']` `%80.8` sıfır-kilitlenme kalkanı & canlı Faz 2/3 blok ilerlemesi (`timeout_sec=300`), atomik `_belgesel_render_tmp/resume_manifest.json` checkpoint (`--resume`), `POST /api/projects/:slug/render-pause` & `render-cancel` & `GET /api/render/active`, `⏸️ Duraklat / ▶️ Kaldığı Yerden Devam Et / ⏹️ İptal Et` + sayfalar arası serbest gezinme ve global üst çubuk canlı render göstergesi, Canvas 2D (`ctx.arc`/`bezierCurveTo`/`lineTo`/`drawPeopleSilhouettes`) & `<svg>` çocuksu 2D çizim yasağı, QA `"düzeltme gerekmez"` süzgeci, tutarlı lokal `BGM: OK` algılama ve `v4.5.1` çevrimdışı görsel kılavuz.
-- **Sıradaki Adımlar:** (1) Göbeklitepe Altın Final Render + `📦 Yayın Paketi`, (2) Sıfırdan yeni belgesel: **"Baal kimdir, Baal'e nasıl iman edilirdi?"** (`v4.5.1` tam otonom akışıyla).
+  - `v4.5.2`: Windows çoklu-iş-parçacıklı (`ThreadPoolExecutor`) FFmpeg `subprocess.PIPE` / `conhost.exe` EOF kilitlenmesinin kökten çözümü — `get_subprocess_priority_kwargs()` artık `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW` döndürür; `run_cmd`, `render_subpixel_camera_clip` (`Popen`) ve `loudnorm`/`volumedetect` çağrıları `stdout=DEVNULL` + gerçek `tempfile.TemporaryFile` stderr tanıtıcısı ve varsayılan watchdog zaman aşımı (`600s`, `ffprobe` için `60s`) kullanır; video/animasyon ön hazırlığı (`prep_to_run`) boyunca monoton Faz 1 ilerleme çubuğu (`%0.5 → %12.0` → sahne renderı `%12.0 → %75.0`) canlı yayınlanır.
+- **Sıradaki Adımlar:** (1) Göbeklitepe Altın Final Render + `📦 Yayın Paketi`, (2) Sıfırdan yeni belgesel: **"Baal kimdir, Baal'e nasıl iman edilirdi?"** (`v4.5.2` tam otonom akışıyla).

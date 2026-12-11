@@ -510,13 +510,13 @@
         <div class="brand-mark" aria-hidden="true">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu v2</h1>
-          <p>Bilge Kullanım Kılavuzu · v4.5.1</p>
+          <p>Bilge Kullanım Kılavuzu · v4.5.2</p>
         </div>
       </div>
 
       <div class="toc-group-label">Ana Bölümler</div>
       <nav class="toc" id="tocNav">
-        <a href="#v451-yenilikler">🛡️ v4.5.1 Yenilikleri &amp; Checkpoint</a>
+        <a href="#v451-yenilikler">🛡️ v4.5.2 Yenilikleri &amp; Checkpoint</a>
         <a href="#bolum-a">🧭 A. 8 Adımlı Altın Yol Haritası</a>
         <a href="#kontrol-listesi">✅ İnteraktif Proje Kontrol Listesi</a>
         <a href="#bolum-b">🎛️ B. Ekran &amp; Düğme Sözlüğü</a>
@@ -559,7 +559,7 @@
 
       <!-- Hero -->
       <header class="hero">
-        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.5.1 Sıfır-Kilitlenme &amp; Sıfır-Gürültü Yönetmen Rehberi</div>
+        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.5.2 Sıfır-Kilitlenme &amp; Sıfır-Gürültü Yönetmen Rehberi</div>
         <h2>Sıfırdan Milyonluk YouTube Belgeseline: Kaybolmadan İlerleyen Bilge Rehber</h2>
         <p>
           Bu kılavuz, tek başınıza sinematik kalitede, dönemine sadık, yayın standardında (<code>-14.0 LUFS</code>,
@@ -573,21 +573,25 @@
         </div>
       </header>
 
-      <!-- v4.5.1 Yenilikleri -->
+      <!-- v4.5.1 / v4.5.2 Yenilikleri -->
       <section class="chapter searchable" id="v451-yenilikler">
         <div class="chapter-head">
-          <span class="chapter-badge">v4.5.1</span>
+          <span class="chapter-badge">v4.5.2</span>
           <h2>Sıfır-Kilitlenme Render Kalkanı, Checkpoint Devam Et &amp; Serbest Gezinme</h2>
         </div>
         <div class="grid-2">
           <div class="card">
-            <h3>🛡️ FFmpeg <code>-nostdin</code> &amp; <code>stdin=ignore</code> Sıfır-Kilitlenme Kalkanı</h3>
+            <h3>🛡️ v4.5.2 Windows <code>TemporaryFile</code> + <code>CREATE_NO_WINDOW</code> &amp; <code>-nostdin</code> Kalkanı</h3>
             <p>
-              <code>render_v2.py</code> içindeki tüm <code>ffmpeg</code>/<code>ffprobe</code> komutları artık otomatik
-              <code>-nostdin</code> ve <code>stdin=DEVNULL</code> ile çalışır; Node.js sunucusu ise Python render
-              sürecini <code>stdio: ['ignore', 'pipe', 'pipe']</code> ile izole eder. Faz 2/3 blok birleştirme adımı
-              (<code>%80.8</code>) artık asla stdin beklemesine takılmaz; her blok <code>(4/7)</code> canlı ilerleme
-              raporlar ve 300 sn güvenlik zaman aşımı taşır.
+              <code>render_v2.py</code> içindeki tüm <code>ffmpeg</code>/<code>ffprobe</code> süreçleri
+              <code>-nostdin</code> ve <code>stdin=DEVNULL</code> ile izole edilir; Windows'ta ayrıca
+              <code>BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW</code> bayrağıyla sıfır <code>conhost.exe</code>
+              bağlantısıyla çalışır. <code>run_cmd</code>, <code>render_subpixel_camera_clip</code> (<code>Popen</code>)
+              ve <code>loudnorm</code>/<code>volumedetect</code> adımları OS pipe yerine gerçek
+              <code>TemporaryFile</code> hata akışı + <code>stdout=DEVNULL</code> ve varsayılan 600 sn watchdog zaman
+              aşımı (<code>ffprobe</code> için 60 sn) kullanır — çoklu iş parçacığında pipe EOF donması fiziksel olarak
+              imkânsızdır. Video/animasyon ön hazırlığı da (<code>%0.5 → %12.0</code> → sahne renderı
+              <code>%12.0 → %75.0</code>) monoton ilerleme çubuğuyla canlı izlenir.
             </p>
           </div>
           <div class="card">

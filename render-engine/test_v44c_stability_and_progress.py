@@ -68,12 +68,14 @@ def main() -> None:
     assert res["threads"] == 1 and res["opencl_disabled"] is True
     print("✅ Test 2 PASS — configure_opencv_single_thread enforces setNumThreads(1) + OpenCL=False.")
 
-    # 3. Windows BELOW_NORMAL_PRIORITY_CLASS
+    # 3. Windows BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW (v4.5.2)
     win_kwargs = render_v2.get_subprocess_priority_kwargs("nt")
     posix_kwargs = render_v2.get_subprocess_priority_kwargs("posix")
-    assert win_kwargs == {"creationflags": 0x00004000}, f"Unexpected Windows kwargs: {win_kwargs}"
+    win_flags = win_kwargs.get("creationflags", 0)
+    assert (win_flags & 0x00004000) == 0x00004000, f"Missing BELOW_NORMAL_PRIORITY_CLASS: {win_kwargs}"
+    assert (win_flags & 0x08000000) == 0x08000000, f"Missing CREATE_NO_WINDOW: {win_kwargs}"
     assert posix_kwargs == {}, f"Unexpected POSIX kwargs: {posix_kwargs}"
-    print("✅ Test 3 PASS — Windows BELOW_NORMAL_PRIORITY_CLASS (0x00004000) verified.")
+    print("✅ Test 3 PASS — Windows BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW (0x08004000) verified.")
 
     # 4. Safe worker caps for cv2/pil sub-pixel backends
     w_cv2_auto, t_cv2_auto = render_v2.compute_safe_render_workers(16, 0, "cv2", is_gpu=False)
