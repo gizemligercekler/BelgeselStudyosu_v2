@@ -30,6 +30,7 @@ import argparse
 import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
+import hashlib
 import json
 import math
 import os
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Callable
 
 # v4.4-C: Windows CPU Freeze / OpenCV & BLAS Thread-Storm Protection
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -740,6 +742,7 @@ def snap_split_to_silence_valley(
     read_dur = max(0.04, hi_t - lo_t)
     cmd = [
         eff_ffmpeg,
+        "-nostdin",
         "-hide_banner",
         "-loglevel", "error",
         "-ss", f"{pre_seek:.6f}",
@@ -753,7 +756,13 @@ def snap_split_to_silence_valley(
         "-",
     ]
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
     except Exception:
         return unchanged
     if proc.returncode != 0 or not proc.stdout:
@@ -3174,17 +3183,42 @@ def check_ffmpeg() -> tuple[str, str]:
     return ffmpeg_bin, ffprobe_bin
 
 
-def run_cmd(cmd: list[str], label: str, cwd: Path | None = None) -> None:
-    proc = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=str(cwd) if cwd else None,
-        **get_subprocess_priority_kwargs(),
-    )
+def ensure_ffmpeg_nostdin(cmd: list[str]) -> list[str]:
+    """Ensures every ffmpeg CLI command carries `-nostdin` to prevent TTY/pipe stalls."""
+    out = list(cmd)
+    if not out:
+        return out
+    exe_stem = Path(str(out[0]).replace("\\", "/")).stem.lower()
+    if exe_stem == "ffmpeg" or exe_stem.startswith("ffmpeg"):
+        if "-nostdin" not in out:
+            out[1:1] = ["-nostdin"]
+    return out
+
+
+def run_cmd(
+    cmd: list[str],
+    label: str,
+    cwd: Path | None = None,
+    timeout_sec: float | None = None,
+) -> None:
+    safe_cmd = ensure_ffmpeg_nostdin(cmd)
+    try:
+        proc = subprocess.run(
+            safe_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd) if cwd else None,
+            timeout=timeout_sec,
+            **get_subprocess_priority_kwargs(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"ZAMAN ASIMI ({label}): Komut {timeout_sec} sn icinde tamamlanamadi."
+        ) from exc
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-25:])
         raise RuntimeError(f"HATA ({label}): FFmpeg cikis kodu {proc.returncode}\n{tail}")
@@ -3201,6 +3235,7 @@ def probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
     ]
     proc = subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -3227,6 +3262,7 @@ def probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
     ]
     proc2 = subprocess.run(
         cmd_stream,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -3309,6 +3345,7 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
     for label, enc_args in gpu_candidates:
         probe_cmd = [
             ffmpeg_bin,
+            "-nostdin",
             "-y",
             "-hide_banner",
             "-loglevel", "error",
@@ -3320,7 +3357,13 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
             "-",
         ]
         try:
-            res = subprocess.run(probe_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+            res = subprocess.run(
+                probe_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=12,
+            )
             if res.returncode == 0:
                 return (label, enc_args, True)
         except Exception:
@@ -5322,6 +5365,7 @@ def measure_audio_loudness(
     af = f"loudnorm=I={target_i:.1f}:TP={target_tp:.1f}:LRA={target_lra:.1f}:print_format=json"
     cmd = [
         ffmpeg_bin,
+        "-nostdin",
         "-hide_banner",
         "-nostats",
         "-i", str(p),
@@ -5333,6 +5377,7 @@ def measure_audio_loudness(
     try:
         res = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -5462,6 +5507,7 @@ def verify_output_audio_level(
     """
     cmd = [
         ffmpeg_bin,
+        "-nostdin",
         "-hide_banner",
         "-i", str(media_path),
         "-vn",
@@ -5469,7 +5515,14 @@ def verify_output_audio_level(
         "-f", "null",
         "-",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     combined = f"{res.stdout or ''}\n{res.stderr or ''}"
     mean_m = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", combined)
     max_m = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", combined)
@@ -5495,6 +5548,7 @@ def detect_aac_encoder(ffmpeg_bin: str) -> str:
     if os.name == "nt":
         probe = [
             ffmpeg_bin,
+            "-nostdin",
             "-y",
             "-hide_banner",
             "-loglevel", "error",
@@ -5508,7 +5562,13 @@ def detect_aac_encoder(ffmpeg_bin: str) -> str:
             "-",
         ]
         try:
-            res = subprocess.run(probe, capture_output=True, text=True, timeout=5)
+            res = subprocess.run(
+                probe,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
             if res.returncode == 0:
                 return "aac_mf"
         except Exception:
@@ -5528,6 +5588,7 @@ def probe_has_audio_stream(ffprobe_bin: str, media_path: Path) -> bool:
                 "-of", "default=noprint_wrappers=1:nokey=1",
                 str(media_path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -5843,16 +5904,281 @@ def prepare_brand_mezzanine(
     return out_path
 
 
+RESUME_MANIFEST_FILENAME = "resume_manifest.json"
+RESUME_CLIP_MIN_BYTES = 1024
+
+
+def _file_stat_sig(path_val: Path | str | None) -> dict | None:
+    """Returns deterministic file metadata signature (resolved path, size, mtime_ns)."""
+    if not path_val:
+        return None
+    try:
+        p = Path(path_val)
+        if not p.is_file():
+            return None
+        st = p.stat()
+        return {
+            "path": str(p.resolve()),
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+        }
+    except OSError:
+        return None
+
+
+def _file_content_sha256(path_val: Path | str | None) -> str | None:
+    """Computes content SHA-256 for small generated overlay files (ASS subtitles/chapters)."""
+    if not path_val:
+        return None
+    try:
+        p = Path(path_val)
+        if not p.is_file():
+            return None
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def is_valid_cached_clip(clip_path: Path | str, min_bytes: int = RESUME_CLIP_MIN_BYTES) -> bool:
+    """Verifies an intermediate MP4 clip exists and is strictly larger than `min_bytes`."""
+    try:
+        p = Path(clip_path)
+        return p.is_file() and p.stat().st_size > int(min_bytes)
+    except OSError:
+        return False
+
+
+def compute_prep_video_fingerprint(sm: dict, fps: int, zoom_speed: float) -> str:
+    """Computes deterministic SHA-256 fingerprint for a prepared 1080p video/motion scene."""
+    clips_sig = []
+    for cl in sm.get("video_clips") or []:
+        if isinstance(cl, dict):
+            clips_sig.append(
+                {
+                    "file": _file_stat_sig(cl.get("path")),
+                    "trim_start": round(float(cl.get("trim_start") or 0.0), 4),
+                    "trim_end": round(float(cl.get("trim_end") or 0.0), 4)
+                    if cl.get("trim_end") is not None
+                    else None,
+                    "speed": round(float(cl.get("speed") or 1.0), 4),
+                }
+            )
+    payload = {
+        "scene_num": int(sm.get("scene_num") or 0),
+        "media_type": str(sm.get("media_type") or ""),
+        "video_fit_mode": str(sm.get("video_fit_mode") or ""),
+        "l_frames": int(sm.get("l_frames") or 0),
+        "fps": int(fps),
+        "zoom_speed": round(float(zoom_speed), 6),
+        "clips": clips_sig,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def compute_segment_job_fingerprint(
+    job: dict,
+    fps: int,
+    enc_args: list[str],
+    base_dir: Path | None = None,
+) -> str:
+    """
+    Computes a deterministic SHA-256 fingerprint for a single render_segment_job entry
+    covering source files (path + size + mtime_ns), duration/frame bounds, camera poses,
+    transition type, atmosphere overlays, subtitle/chapter overlays, and encoder args.
+    """
+    def _overlay_digest(rel_path: str | None) -> str | None:
+        if not rel_path:
+            return None
+        cand = (base_dir / rel_path) if base_dir is not None else Path(rel_path)
+        return _file_content_sha256(cand) or str(rel_path)
+
+    def _round_pose(pose) -> list[float] | None:
+        if pose is None:
+            return None
+        if isinstance(pose, (list, tuple)):
+            return [round(float(x), 6) for x in pose]
+        if isinstance(pose, dict):
+            return [round(float(pose[k]), 6) for k in sorted(pose.keys())]
+        return None
+
+    payload = {
+        "kind": str(job.get("kind") or ""),
+        "out_name": Path(job["out_path"]).name if job.get("out_path") else "",
+        "is_brand": bool(job.get("is_brand", False)),
+        "scene_num": int(job.get("scene_num") or 0),
+        "transition": str(job.get("transition") or ""),
+        "frames": int(job.get("frames") or 0),
+        "t0_sec": round(float(job.get("t0_sec") or 0.0), 4),
+        "fps": int(fps),
+        "enc_args": [str(a) for a in (enc_args or [])],
+        "camera_motion": str(job.get("camera_motion") or ""),
+        "a_is_video": bool(job.get("a_is_video", False)),
+        "a_start_f": int(job.get("a_start_f") or 0),
+        "a_total_frames": int(job.get("a_total_frames") or 0),
+        "a_camera_motion": str(job.get("a_camera_motion") or ""),
+        "a_pose0": _round_pose(job.get("a_pose0")),
+        "a_pose1": _round_pose(job.get("a_pose1")),
+        "a_src": (
+            _file_stat_sig(job.get("a_video_path"))
+            if job.get("a_is_video")
+            else _file_stat_sig(job.get("a_img_path"))
+        ),
+        "a_atmo": _file_stat_sig(job.get("a_atmo_fx_path")),
+        "a_atmo_op": round(float(job.get("a_atmo_fx_opacity") or 0.0), 4),
+        "b_is_video": bool(job.get("b_is_video", False)),
+        "b_start_f": int(job.get("b_start_f") or 0),
+        "b_total_frames": int(job.get("b_total_frames") or 0),
+        "b_camera_motion": str(job.get("b_camera_motion") or ""),
+        "b_pose0": _round_pose(job.get("b_pose0")),
+        "b_pose1": _round_pose(job.get("b_pose1")),
+        "b_src": (
+            _file_stat_sig(job.get("b_video_path"))
+            if job.get("b_is_video")
+            else _file_stat_sig(job.get("b_img_path"))
+        ),
+        "b_atmo": _file_stat_sig(job.get("b_atmo_fx_path")),
+        "b_atmo_op": round(float(job.get("b_atmo_fx_opacity") or 0.0), 4),
+        "sub_ass": _overlay_digest(job.get("rel_sub_ass")),
+        "kinetic_ass": _overlay_digest(job.get("rel_kinetic_ass")),
+        "chap_ass": _overlay_digest(job.get("rel_chap_ass")),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def load_resume_manifest(tmp_dir: Path) -> dict:
+    """Loads `_belgesel_render_tmp/resume_manifest.json` safely, returning a clean default on miss/error."""
+    default_manifest = {
+        "version": 1,
+        "segments": {},
+        "prep_scenes": {},
+        "total_body_scenes": 0,
+        "completed_body_scenes": 0,
+    }
+    manifest_path = tmp_dir / RESUME_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return default_manifest
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return default_manifest
+        if not isinstance(loaded.get("segments"), dict):
+            loaded["segments"] = {}
+        if not isinstance(loaded.get("prep_scenes"), dict):
+            loaded["prep_scenes"] = {}
+        return loaded
+    except Exception:
+        return default_manifest
+
+
+def save_resume_manifest_atomic(tmp_dir: Path, manifest: dict) -> Path:
+    """Atomically writes `resume_manifest.json` inside `tmp_dir` via temp file + os.replace."""
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = tmp_dir / RESUME_MANIFEST_FILENAME
+    tmp_file = tmp_dir / f".{RESUME_MANIFEST_FILENAME}.{os.getpid()}.{threading.get_ident()}.tmp"
+    manifest["updated_at"] = datetime.now().isoformat()
+    tmp_file.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(tmp_file, manifest_path)
+    return manifest_path
+
+
+def select_resumable_jobs(
+    jobs: list[dict],
+    manifest: dict,
+    fps: int,
+    enc_args: list[str],
+    base_dir: Path | None = None,
+    min_bytes: int = RESUME_CLIP_MIN_BYTES,
+) -> tuple[list[dict], list[dict], dict[str, str]]:
+    """
+    Splits `jobs` into `(reused_jobs, pending_jobs, fingerprints_by_name)` by comparing each job's
+    deterministic fingerprint against `resume_manifest.json` AND validating the cached clip on disk.
+    """
+    reused: list[dict] = []
+    pending: list[dict] = []
+    fingerprints: dict[str, str] = {}
+    seg_map = manifest.get("segments") if isinstance(manifest.get("segments"), dict) else {}
+
+    for job in jobs:
+        out_path = Path(job["out_path"])
+        key = out_path.name
+        fp = compute_segment_job_fingerprint(job, fps=fps, enc_args=enc_args, base_dir=base_dir)
+        fingerprints[key] = fp
+        entry = seg_map.get(key)
+        if (
+            isinstance(entry, dict)
+            and entry.get("fingerprint") == fp
+            and is_valid_cached_clip(out_path, min_bytes=min_bytes)
+        ):
+            reused.append(job)
+        else:
+            pending.append(job)
+
+    return reused, pending, fingerprints
+
+
+def record_completed_segment_in_manifest(
+    tmp_dir: Path,
+    manifest: dict,
+    job: dict,
+    fingerprint: str,
+    lock: threading.Lock | None = None,
+    min_bytes: int = RESUME_CLIP_MIN_BYTES,
+) -> bool:
+    """Records a verified rendered segment into `resume_manifest.json` atomically."""
+    out_path = Path(job["out_path"])
+    if not is_valid_cached_clip(out_path, min_bytes=min_bytes):
+        return False
+    size_bytes = int(out_path.stat().st_size)
+
+    def _update() -> None:
+        segs = manifest.setdefault("segments", {})
+        segs[out_path.name] = {
+            "clip": out_path.name,
+            "fingerprint": fingerprint,
+            "scene_num": int(job.get("scene_num") or 0),
+            "kind": str(job.get("kind") or ""),
+            "is_brand": bool(job.get("is_brand", False)),
+            "size": size_bytes,
+            "completed_at": datetime.now().isoformat(),
+        }
+        completed_bodies = sum(
+            1
+            for item in segs.values()
+            if isinstance(item, dict)
+            and item.get("kind") == "body"
+            and not item.get("is_brand")
+        )
+        manifest["completed_body_scenes"] = completed_bodies
+        save_resume_manifest_atomic(tmp_dir, manifest)
+
+    if lock is not None:
+        with lock:
+            _update()
+    else:
+        _update()
+    return True
+
+
 def build_chunked_concat_list(
     segments: list[Path],
     tmp_dir: Path,
     ffmpeg_bin: str,
     chunk_size: int = CONCAT_CHUNK_SEGMENTS,
+    progress_tracker: ThreePhaseProgressTracker | None = None,
+    on_chunk_progress: Callable[[int, int, str], None] | None = None,
+    chunk_timeout_sec: float = 300.0,
 ) -> Path:
     """
     Scalable lossless (-c:v copy) chunked concatenation for 100-300+ scene documentaries.
     When segment count exceeds `chunk_size` (default 32 = 16 scenes), stitches lossless
     intermediate chunks first so final muxing stays O(1) memory & immune to OS handle limits.
+    Emits live Phase 2 `[PROGRESS]` lines (0.45 -> 0.95) and protects every FFmpeg concat call
+    with `-nostdin` and a finite `timeout_sec`.
     """
     safe_chunk = max(4, int(chunk_size))
     master_list = tmp_dir / "concat_list.txt"
@@ -5863,13 +6189,31 @@ def build_chunked_concat_list(
         )
         return master_list
 
+    total_chunks = (len(segments) + safe_chunk - 1) // safe_chunk
     chunk_outputs: list[Path] = []
     for c_idx in range(0, len(segments), safe_chunk):
         block = segments[c_idx : c_idx + safe_chunk]
+        chunk_num = c_idx // safe_chunk
+        chunk_idx = chunk_num + 1
+        start_frac = 0.45 + 0.50 * (float(chunk_num) / float(max(1, total_chunks)))
+        stage_label = f"Faz 2/3 — Video Dilimleri Birleştiriliyor ({chunk_idx}/{total_chunks})"
+
+        if progress_tracker is not None:
+            print(progress_tracker.format_phase2(start_frac, stage_label), flush=True)
+        else:
+            pct = round(75.0 + 13.0 * start_frac, 1)
+            print(format_progress_line(2, pct, None, stage_label), flush=True)
+        print(
+            f"  [Concat Blok {chunk_idx}/{total_chunks}] {len(block)} dilim kayipsiz birlestiriliyor...",
+            flush=True,
+        )
+        if on_chunk_progress is not None:
+            on_chunk_progress(chunk_idx, total_chunks, stage_label)
+
         if len(block) == 1:
             chunk_outputs.append(block[0])
             continue
-        chunk_num = c_idx // safe_chunk
+
         chunk_list_path = tmp_dir / f"concat_chunk_{chunk_num:03d}.txt"
         chunk_mp4 = tmp_dir / f"concat_chunk_{chunk_num:03d}.mp4"
         chunk_list_path.write_text(
@@ -5878,6 +6222,7 @@ def build_chunked_concat_list(
         )
         cmd = [
             ffmpeg_bin,
+            "-nostdin",
             "-y",
             "-hide_banner",
             "-loglevel", "error",
@@ -5888,8 +6233,19 @@ def build_chunked_concat_list(
             "-an",
             str(chunk_mp4),
         ]
-        run_cmd(cmd, f"Blok birlestirme (#{chunk_num + 1}, {len(block)} dilim)")
+        run_cmd(
+            cmd,
+            f"Blok birlestirme ({chunk_idx}/{total_chunks}, {len(block)} dilim)",
+            timeout_sec=chunk_timeout_sec,
+        )
         chunk_outputs.append(chunk_mp4)
+
+        done_frac = 0.45 + 0.50 * (float(chunk_idx) / float(max(1, total_chunks)))
+        if progress_tracker is not None:
+            print(progress_tracker.format_phase2(done_frac, stage_label), flush=True)
+        else:
+            pct_done = round(75.0 + 13.0 * done_frac, 1)
+            print(format_progress_line(2, pct_done, None, stage_label), flush=True)
 
     master_list.write_text(
         "\n".join(f"file '{p.name}'" for p in chunk_outputs) + "\n",
@@ -6775,6 +7131,7 @@ def master_audio_broadcast_2pass(
         )
         cmd_p2 = [
             ffmpeg_bin,
+            "-nostdin",
             "-y",
             "-hide_banner",
             "-nostats",
@@ -6787,6 +7144,7 @@ def master_audio_broadcast_2pass(
         ]
         proc_p2 = subprocess.run(
             cmd_p2,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -7387,6 +7745,11 @@ def main() -> None:
         "--disable-micro-sfx",
         action="store_true",
         help="Lokal Micro-SFX gecis seslerini devre disi birak.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Onceki _belgesel_render_tmp/resume_manifest.json checkpoint'inden kaldigi yerden devam et.",
     )
     args = parser.parse_args()
 
@@ -8291,10 +8654,24 @@ def main() -> None:
         print("YouTube CTA  : KAPALI", flush=True)
     print("=" * 72, flush=True)
 
+    resume_mode = bool(args.resume)
     tmp_dir = base_dir / "_belgesel_render_tmp"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
+    if tmp_dir.exists() and not resume_mode:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    resume_manifest = (
+        load_resume_manifest(tmp_dir)
+        if resume_mode
+        else {
+            "version": 1,
+            "segments": {},
+            "prep_scenes": {},
+            "total_body_scenes": 0,
+            "completed_body_scenes": 0,
+        }
+    )
+    manifest_lock = threading.Lock()
+    render_succeeded = False
 
     started_at = time.time()
 
@@ -8401,27 +8778,71 @@ def main() -> None:
 
         # 2.5) Video / Motion sahnelerini paralel olarak 1080p 30fps CFR standardina hazirla
         if video_prep_list:
-            print(f"\nVideo & animasyon sahneleri 1080p/30fps standardina hazirlaniyor ({len(video_prep_list)} sahne)...", flush=True)
-            with ThreadPoolExecutor(max_workers=workers) as prep_pool:
-                prep_futs = [
-                    prep_pool.submit(
-                        prepare_video_scene,
-                        sm,
-                        ffmpeg_bin,
-                        ffprobe_bin,
-                        fps,
-                        zoom_speed,
-                        threads_per_worker,
+            prep_to_run: list[dict] = []
+            prep_reused_count = 0
+            prep_fps_map: dict[str, str] = {}
+            prep_manifest_entries = resume_manifest.setdefault("prep_scenes", {})
+            for sm in video_prep_list:
+                prep_p = sm.get("prepared_video_path")
+                prep_key = prep_p.name if prep_p is not None else f"prep_scene_{sm['scene_num']:04d}.mp4"
+                prep_fp = compute_prep_video_fingerprint(sm, fps=fps, zoom_speed=zoom_speed)
+                prep_fps_map[prep_key] = prep_fp
+                can_reuse_prep = (
+                    resume_mode
+                    and prep_p is not None
+                    and not (enable_ai_video_audio and sm.get("media_type") == "ai_video")
+                    and isinstance(prep_manifest_entries.get(prep_key), dict)
+                    and prep_manifest_entries[prep_key].get("fingerprint") == prep_fp
+                    and is_valid_cached_clip(prep_p)
+                )
+                if can_reuse_prep:
+                    sm["fit_strategy_used"] = str(
+                        prep_manifest_entries[prep_key].get("fit_strategy_used") or "resume_cache"
                     )
-                    for sm in video_prep_list
-                ]
-                for fut in as_completed(prep_futs):
-                    done_sm = fut.result()
-                    print(
-                        f"  [Hazir] Sahne {done_sm['scene_num']:03d}: {done_sm['label']} "
-                        f"({done_sm['media_type']} | {done_sm['fit_strategy_used']} | {done_sm['l_frames']} kare)",
-                        flush=True,
-                    )
+                    prep_reused_count += 1
+                else:
+                    prep_to_run.append(sm)
+
+            if prep_reused_count > 0:
+                print(
+                    f"\n[RESUME] {prep_reused_count}/{len(video_prep_list)} video/animasyon sahnesi hazirlik onbelleginden geri yuklendi.",
+                    flush=True,
+                )
+
+            if prep_to_run:
+                print(
+                    f"\nVideo & animasyon sahneleri 1080p/30fps standardina hazirlaniyor ({len(prep_to_run)} sahne)...",
+                    flush=True,
+                )
+                with ThreadPoolExecutor(max_workers=workers) as prep_pool:
+                    prep_futs = [
+                        prep_pool.submit(
+                            prepare_video_scene,
+                            sm,
+                            ffmpeg_bin,
+                            ffprobe_bin,
+                            fps,
+                            zoom_speed,
+                            threads_per_worker,
+                        )
+                        for sm in prep_to_run
+                    ]
+                    for fut in as_completed(prep_futs):
+                        done_sm = fut.result()
+                        done_prep_p = done_sm.get("prepared_video_path")
+                        if done_prep_p is not None and is_valid_cached_clip(done_prep_p):
+                            with manifest_lock:
+                                resume_manifest.setdefault("prep_scenes", {})[done_prep_p.name] = {
+                                    "fingerprint": prep_fps_map.get(done_prep_p.name, ""),
+                                    "fit_strategy_used": done_sm.get("fit_strategy_used", ""),
+                                    "size": int(done_prep_p.stat().st_size),
+                                }
+                                save_resume_manifest_atomic(tmp_dir, resume_manifest)
+                        print(
+                            f"  [Hazir] Sahne {done_sm['scene_num']:03d}: {done_sm['label']} "
+                            f"({done_sm['media_type']} | {done_sm['fit_strategy_used']} | {done_sm['l_frames']} kare)",
+                            flush=True,
+                        )
 
         # 2.55) Yumusak Intro ve SonSahne->Outro gecisleri icin marka mezzanine kliplerini hazirla
         prep_intro_path: Path | None = None
@@ -8898,80 +9319,131 @@ def main() -> None:
                 if stop_heartbeat.wait(interval_sec):
                     break
 
+        resume_manifest["total_body_scenes"] = total_bodies
+        resume_manifest["total_segments"] = len(jobs)
+        if resume_mode:
+            reused_jobs, pending_jobs, job_fingerprints = select_resumable_jobs(
+                jobs,
+                resume_manifest,
+                fps=fps,
+                enc_args=enc_args,
+                base_dir=base_dir,
+            )
+        else:
+            reused_jobs = []
+            pending_jobs = list(jobs)
+            job_fingerprints = {
+                Path(j["out_path"]).name: compute_segment_job_fingerprint(
+                    j, fps=fps, enc_args=enc_args, base_dir=base_dir
+                )
+                for j in jobs
+            }
+            save_resume_manifest_atomic(tmp_dir, resume_manifest)
+
+        if reused_jobs:
+            reused_bodies = sum(1 for j in reused_jobs if j["kind"] == "body" and not j.get("is_brand"))
+            remaining_bodies = max(0, total_bodies - reused_bodies)
+            done_bodies = reused_bodies
+            done_weight = sum(j["work_weight"] for j in reused_jobs)
+            done_frames = sum(j["frames"] for j in reused_jobs if not j.get("is_brand"))
+            progress_tracker.last_done = done_bodies
+            print(
+                f"[RESUME] {reused_bodies}/{total_bodies} sahne checkpoint'ten geri yüklendi, "
+                f"kalan {remaining_bodies} sahne işleniyor... "
+                f"({len(reused_jobs)}/{len(jobs)} dilim önbellekten)",
+                flush=True,
+            )
+            print(
+                progress_tracker.format_phase1(done_bodies, "Faz 1/3 — Checkpoint'ten Devam Ediliyor"),
+                flush=True,
+            )
+
         heartbeat_thread: threading.Thread | None = None
-        if eta_interval_min > 0:
+        if eta_interval_min > 0 and pending_jobs:
             heartbeat_thread = threading.Thread(target=heartbeat_loop, daemon=True)
             heartbeat_thread.start()
 
-        print(f"\nTek gecisli paralel render basliyor ({len(jobs)} dilim, {workers} isci)...", flush=True)
+        print(
+            f"\nTek gecisli paralel render basliyor ({len(pending_jobs)}/{len(jobs)} dilim islenecek, {workers} isci)...",
+            flush=True,
+        )
 
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                future_to_job = {
-                    pool.submit(
-                        render_segment_job,
-                        job,
-                        ffmpeg_bin,
-                        base_dir,
-                        fps,
-                        enc_args,
-                        threads_per_worker,
-                    ): job
-                    for job in jobs
-                }
-                for fut in as_completed(future_to_job):
-                    finished = fut.result()
-                    with progress_lock:
-                        now_ts = time.time()
-                        done_weight += finished["work_weight"]
-                        if not finished.get("is_brand"):
-                            done_frames += finished["frames"]
-                        last_done_elapsed = max(0.001, now_ts - started_at)
-                        if finished["kind"] == "body" and not finished.get("is_brand"):
-                            done_bodies += 1
-                            scene_dt = max(0.05, now_ts - last_body_ts)
-                            last_body_ts = now_ts
-                            pct, eta_int = progress_tracker.record_scene_completion(scene_dt, done_bodies)
-                            elapsed = last_done_elapsed
-                            finish_clock = (
-                                (datetime.now() + timedelta(seconds=eta_int)).strftime("%H:%M")
-                                if eta_int is not None
-                                else "--:--"
-                            )
-                            eta_txt = (
-                                f"TOPLAM KALAN: ~{fmt_time(eta_int)} (Bitis ~{finish_clock})"
-                                if eta_int is not None
-                                else "TOPLAM KALAN: Hesaplaniyor..."
-                            )
-                            if finished["a_is_video"]:
-                                tag_txt = f"{finished['media_type']}/{finished['fit_strategy'] or 'video'}"
-                            else:
-                                tag_txt = CAMERA_MOTION_LABELS.get(
-                                    finished["camera_motion"], finished["camera_motion"]
+            if pending_jobs:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    future_to_job = {
+                        pool.submit(
+                            render_segment_job,
+                            job,
+                            ffmpeg_bin,
+                            base_dir,
+                            fps,
+                            enc_args,
+                            threads_per_worker,
+                        ): job
+                        for job in pending_jobs
+                    }
+                    for fut in as_completed(future_to_job):
+                        finished = fut.result()
+                        out_name = Path(finished["out_path"]).name
+                        record_completed_segment_in_manifest(
+                            tmp_dir,
+                            resume_manifest,
+                            finished,
+                            job_fingerprints.get(out_name, ""),
+                            lock=manifest_lock,
+                        )
+                        with progress_lock:
+                            now_ts = time.time()
+                            done_weight += finished["work_weight"]
+                            if not finished.get("is_brand"):
+                                done_frames += finished["frames"]
+                            last_done_elapsed = max(0.001, now_ts - started_at)
+                            if finished["kind"] == "body" and not finished.get("is_brand"):
+                                done_bodies += 1
+                                scene_dt = max(0.05, now_ts - last_body_ts)
+                                last_body_ts = now_ts
+                                pct, eta_int = progress_tracker.record_scene_completion(scene_dt, done_bodies)
+                                elapsed = last_done_elapsed
+                                finish_clock = (
+                                    (datetime.now() + timedelta(seconds=eta_int)).strftime("%H:%M")
+                                    if eta_int is not None
+                                    else "--:--"
                                 )
-                            ov_tags = []
-                            if finished["rel_sub_ass"]:
-                                ov_tags.append("Altyazi")
-                            if finished.get("rel_kinetic_ass"):
-                                ov_tags.append("Kinetik")
-                            if finished["rel_chap_ass"]:
-                                ov_tags.append("Baslik")
-                            ov_str = f" [{'+'.join(ov_tags)}]" if ov_tags else ""
-                            print(
-                                format_progress_line(
-                                    1,
-                                    pct,
-                                    eta_int,
-                                    f"Faz 1/3 — Sahne Render ({done_bodies}/{total_bodies})",
-                                ),
-                                flush=True,
-                            )
-                            print(
-                                f"[Sahne {done_bodies:03d}/{total_bodies:03d} | %{pct:5.1f}] "
-                                f"{finished['label']} ({tag_txt}{ov_str}) | "
-                                f"Gecen: {fmt_time(elapsed)} | {eta_txt}",
-                                flush=True,
-                            )
+                                eta_txt = (
+                                    f"TOPLAM KALAN: ~{fmt_time(eta_int)} (Bitis ~{finish_clock})"
+                                    if eta_int is not None
+                                    else "TOPLAM KALAN: Hesaplaniyor..."
+                                )
+                                if finished["a_is_video"]:
+                                    tag_txt = f"{finished['media_type']}/{finished['fit_strategy'] or 'video'}"
+                                else:
+                                    tag_txt = CAMERA_MOTION_LABELS.get(
+                                        finished["camera_motion"], finished["camera_motion"]
+                                    )
+                                ov_tags = []
+                                if finished["rel_sub_ass"]:
+                                    ov_tags.append("Altyazi")
+                                if finished.get("rel_kinetic_ass"):
+                                    ov_tags.append("Kinetik")
+                                if finished["rel_chap_ass"]:
+                                    ov_tags.append("Baslik")
+                                ov_str = f" [{'+'.join(ov_tags)}]" if ov_tags else ""
+                                print(
+                                    format_progress_line(
+                                        1,
+                                        pct,
+                                        eta_int,
+                                        f"Faz 1/3 — Sahne Render ({done_bodies}/{total_bodies})",
+                                    ),
+                                    flush=True,
+                                )
+                                print(
+                                    f"[Sahne {done_bodies:03d}/{total_bodies:03d} | %{pct:5.1f}] "
+                                    f"{finished['label']} ({tag_txt}{ov_str}) | "
+                                    f"Gecen: {fmt_time(elapsed)} | {eta_txt}",
+                                    flush=True,
+                                )
         finally:
             stop_heartbeat.set()
             if heartbeat_thread is not None:
@@ -9041,6 +9513,8 @@ def main() -> None:
             tmp_dir=tmp_dir,
             ffmpeg_bin=ffmpeg_bin,
             chunk_size=CONCAT_CHUNK_SEGMENTS,
+            progress_tracker=progress_tracker,
+            chunk_timeout_sec=300.0,
         )
         print(
             progress_tracker.format_phase2(1.0, "Faz 2/3 — Birleştirme Tamamlandı"),
@@ -9385,6 +9859,7 @@ def main() -> None:
             "Faz 3/3 — Tamamlandı ve Doğrulandı",
         )
         if verified_done_line:
+            render_succeeded = True
             print(verified_done_line, flush=True)
 
         total_elapsed = time.time() - started_at
@@ -9400,7 +9875,7 @@ def main() -> None:
         print(f"\n{exc}", flush=True)
         sys.exit(1)
     finally:
-        if tmp_dir.exists():
+        if render_succeeded and tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

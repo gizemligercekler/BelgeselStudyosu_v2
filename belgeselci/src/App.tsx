@@ -72,10 +72,12 @@ import {
   AutoClassifyMediaIntakeResponse,
   buildProjectAudioUrl,
   clearTranscriptionCache,
+  fetchActiveFinalRender,
   fetchBrandStatus,
   fetchPendingMediaIntake,
   fetchServerHealth,
   fetchStudioDefaults,
+  FinalRenderJobStatus,
   initProjectFolder,
   loadProjectTimeline,
   PendingMediaIntakeResponse,
@@ -559,6 +561,9 @@ export default function App() {
   const [realignError, setRealignError] = useState<string | null>(null);
   const autoInitSlugAttemptedRef = useRef(false);
 
+  // Global active/paused final render status (visible in TopBar across every view & step)
+  const [globalRenderJob, setGlobalRenderJob] = useState<FinalRenderJobStatus | null>(null);
+
   // Single-step Undo snapshot for Ripple Time Shift (±sn)
   const [lastTimeShiftUndo, setLastTimeShiftUndo] = useState<{
     scenes: TimelineScene[];
@@ -569,6 +574,39 @@ export default function App() {
     totalAudioDuration: number;
     summaryLabel: string;
   } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const syncActiveRender = () => {
+      void fetchActiveFinalRender(projectSlug || undefined)
+        .then((res) => {
+          if (!active) return;
+          const job = res.activeJob;
+          if (job && (job.status === 'running' || job.status === 'paused')) {
+            setGlobalRenderJob(job);
+          } else {
+            setGlobalRenderJob(null);
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    syncActiveRender();
+    const onFocus = () => syncActiveRender();
+    window.addEventListener('focus', onFocus);
+
+    let timer: number | null = null;
+    if (globalRenderJob?.status === 'running') {
+      timer = window.setInterval(syncActiveRender, 3000);
+    }
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onFocus);
+      if (timer !== null) {
+        window.clearInterval(timer);
+      }
+    };
+  }, [projectSlug, globalRenderJob?.status]);
 
   // Check server health once on mount & hydrate persistent server studio-defaults + brand status
   useEffect(() => {
@@ -2416,6 +2454,11 @@ export default function App() {
         workflowCriticalCount={workflowEvaluation.audit.counts.critical}
         workflowAutopilotTaskCount={workflowEvaluation.autopilotTasks.length}
         workflowReadyForRender={workflowEvaluation.readyForFinalRender}
+        activeRenderJob={globalRenderJob}
+        onJumpToRender={() => {
+          setActiveView('editor');
+          setActiveStep(3);
+        }}
         onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
         onOpenAssistant={() => setDirectorAssistantOpen(true)}
         onSelectStep={(step) => {
@@ -2719,6 +2762,13 @@ export default function App() {
             }}
             onSceneUpdated={handleQaSceneUpdated}
             onOpenYoutubePackager={() => setYoutubePackagerOpen(true)}
+            onRenderJobStateChange={(job) => {
+              if (job && (job.status === 'running' || job.status === 'paused')) {
+                setGlobalRenderJob(job);
+              } else {
+                setGlobalRenderJob(null);
+              }
+            }}
           />
         )}
       </main>

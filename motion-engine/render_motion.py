@@ -17,6 +17,11 @@ v3 Additions:
     `split_compare` (in addition to all 5 classic templates).
   - `custom_html` `{{SCENE_IMAGE}}` injection + automatic fallback to
     `parallax_stage` on JS errors or uniform blank/solid-color frames.
+  - v4.5.1 Visual Standard (YASAK): Neither `<svg>` nor HTML5 `<canvas>`
+    (`ctx.arc`, `ctx.bezierCurveTo`, `ctx.lineTo`, `drawPeopleSilhouettes`) may
+    draw primitive/childish 2D human silhouettes, stick figures, cartoon deer/animals,
+    trees, or plants; use real/AI `backdrop`/`imagePath`, 2.5D parallax, cinematic
+    typography, volumetric light shafts, 35mm film grain, vignette, and editorial data cards.
 
 CLI Modes:
   1) Single mode:

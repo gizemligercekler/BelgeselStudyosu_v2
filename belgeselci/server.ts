@@ -6493,11 +6493,13 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
    - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
 9. ZORUNLU SİNEMA v5 STANDARDI & DÜZ 2D ÇIKARTMA YASAĞI (VOX / LEMMiNO / JOHNNY HARRIS / FERN EDİTORYAL KALİTE):
    - **KESİN YASAK (DÜZ 2D ÇIKARTMA & ÇIPLAK ZEMİN):** Düz tek renkli 2D SVG hayvan/insan çıkartmaları (çizgi-film geyik, kuş, çöp-adam), neon gökkuşağı kutular, çıplak düz \`#000\` zeminler, metin taşmaları ve İngilizce etiketler KESİNLİKLE YASAKTIR!
+   - **CANVAS 2D & SVG ÇOCUKSU ÇİZİM YASAĞI (MUTLAK):** Ne \`<svg>\` ne de HTML5 \`<canvas>\` (\`ctx.arc\`, \`ctx.bezierCurveTo\`, \`ctx.lineTo\`, \`drawPeopleSilhouettes\` vb.) ile çocuksu/ilkel 2D insan silueti, çöp adam, karikatür geyik/hayvan, ağaç veya bitki çizimi ASLA üretme!
+   - **ZORUNLU GÖRSEL SAHNELEME:** Gerçek/YZ arka plan fotoğrafını (\`backdrop\` / \`imagePath\` / \`{{SCENE_IMAGE}}\`), 2.5D derinlik paralaksı, sinematik tipografi, hacimsel ışık hüzmesi, 35mm film greni, vinyet ve ince editoryal geometrik çizgiler/veri kartları kullan.
    - **ZORUNLU KATMAN MİMARİSİ (\`cinema_v5\` kiti render sırasında offline otomatik enjekte edilir):**
      * Kök sahne kabı mutlaka \`<div class="cv5-stage">\` olmalı ve en az **3 derinlik katmanı** (\`class="cv5-layer" data-depth="0.15"\`, \`data-depth="0.50"\`, \`data-depth="0.85"\`) + **%8 güvenli çerçeve (\`class="cv5-safe-area"\`)** içermelidir (sıfır metin taşması!).
      * Optik derinlik için uygun arka/ön katmanlarda \`data-rack-focus="bg"\` / \`data-rack-focus="fg"\`, atmosfer için \`.cv5-vignette\`, \`.cv5-grain\`, \`.cv5-light-shaft\` ve deterministik \`window.__CINEMA_V5_TICK(t, duration)\` zaman kancasını destekle.
      * Koyu müze/belgesel paleti (obsidyen/arduvaz/sıcak parşömen + tek ana vurgu rengi: altın/kehribar/bakır/kızıl) ve yüksek kontrast kullan; tüm yazılar %100 Türkçe (\`İ/ı/I/i\`) olsun.
-     * Figür veya manzara gerekiyorsa düz 2D çizim yerine **çok katmanlı gölgeli + \`rim-light\` (\`.cv5-rim-silhouette\`) ışıklı sisli ufuk silueti**, **gravür/taş kabartma estetiği**, **LEMMiNO/Vox tarzı harita/kronoloji/ölçüm cetveli (\`.cv5-ruler\`)** veya **yerel fotoğraf (\`.cv5-photo-backdrop\` + \`{{SCENE_IMAGE}}\`) üzerine 2.5D editoryal analiz katmanı** üret.
+     * Figür veya manzara gerekiyorsa düz 2D çizim yerine **yerel fotoğraf (\`.cv5-photo-backdrop\` + \`{{SCENE_IMAGE}}\`) üzerine 2.5D editoryal analiz katmanı**, **LEMMiNO/Vox tarzı harita/kronoloji/ölçüm cetveli (\`.cv5-ruler\`)**, **gravür/taş kabartma fotoğraf katmanı** veya **hacimsel ışık hüzmeli tipografik sahne** üret.
       * **5 Evrensel Sinema v5 Arketipi (içeriğe en uygun olanı seç):** (1) *Kronoloji* (yatay ilerleyen altın zaman çizelgesi), (2) *Sisli Ufuk Silueti* (katmanlı atmosfer & rim-light ufuk), (3) *Fotoğraf-Üstü Büyüteç* (fotoğraf üzerine optik çağrı çizgisi & analiz), (4) *2.5D Topografik Harita* (eşyükselti konturları, altın rota yayı & optik pinler), (5) *İkili Karşılaştırma* (iki tez/dönem/kaynak/figür için kontrastlı bölünmüş sahne & merkez denge ekseni).
 10. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
 }
@@ -12794,6 +12796,7 @@ async function startServer() {
     if (reqPath === '/api/sfx/ambience-status') return true;
     if (reqPath === '/api/sfx-library/status' || reqPath.startsWith('/api/sfx-library/file/')) return true;
     if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
+    if (reqPath === '/api/render/active') return true;
     if (/^\/api\/projects\/[^/]+\/(render-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
     if (method === 'GET' && /^\/api\/projects\/[^/]+\/custom-motion-html\//.test(reqPath)) return true;
     return false;
@@ -13904,7 +13907,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` %8 güvenli çerçeve, \`rack-focus\` / vinyet / gren atmosferi), \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: Düz tek renkli 2D SVG hayvan/insan çıkartmaları, neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
+Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` %8 güvenli çerçeve, \`rack-focus\` / vinyet / gren atmosferi), \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: Ne \`<svg>\` ne de HTML5 \`<canvas>\` (\`ctx.arc\`, \`ctx.bezierCurveTo\`, \`ctx.lineTo\`, \`drawPeopleSilhouettes\` vb.) ile çocuksu/ilkel 2D insan silueti, çöp adam, karikatür geyik/hayvan, ağaç veya bitki çizimi ASLA üretme! Gerçek/YZ arka plan fotoğrafı, 2.5D derinlik paralaksı, sinematik tipografi, hacimsel ışık hüzmesi, 35mm film greni, vinyet ve ince editoryal geometrik veri kartları kullan; neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
 
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
@@ -23143,7 +23146,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
   interface FinalRenderJobState {
     projectSlug: string;
-    status: 'idle' | 'running' | 'done' | 'error';
+    status: 'idle' | 'running' | 'paused' | 'cancelled' | 'done' | 'error';
     startedAt: string | null;
     finishedAt: string | null;
     progressPct: number;
@@ -23159,16 +23162,213 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     outputSizeBytes: number | null;
     error: string | null;
     exitCode: number | null;
+    canResume?: boolean;
+    resumableScenesCount?: number;
+    resumableTotalScenes?: number;
   }
 
   const MAX_FINAL_RENDER_LOG_LINES = 40;
+  const RENDER_TMP_DIR_NAME = '_belgesel_render_tmp';
+  const RESUME_MANIFEST_FILENAME = 'resume_manifest.json';
+  const RESUME_CLIP_MIN_BYTES = 1024;
   const finalRenderJobs = new Map<string, FinalRenderJobState>();
+  const finalRenderProcesses = new Map<string, ChildProcess>();
 
   function getRunningFinalRenderSlug(): string | null {
     for (const [slug, job] of finalRenderJobs.entries()) {
       if (job.status === 'running') return slug;
     }
     return null;
+  }
+
+  async function killFinalRenderProcessTree(child: ChildProcess | undefined): Promise<void> {
+    if (!child) return;
+    const pid = child.pid;
+    if (process.platform === 'win32' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        try {
+          const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          const fallbackTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            done();
+          }, 4000);
+          killer.on('error', () => {
+            clearTimeout(fallbackTimer);
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            done();
+          });
+          killer.on('close', () => {
+            clearTimeout(fallbackTimer);
+            done();
+          });
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          done();
+        }
+      });
+      return;
+    }
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function inspectProjectResumeCheckpoint(projectDir: string): Promise<{
+    canResume: boolean;
+    resumableScenesCount: number;
+    resumableTotalScenes: number;
+    tmpDirExists: boolean;
+    manifestUpdatedAt: string | null;
+  }> {
+    const empty = {
+      canResume: false,
+      resumableScenesCount: 0,
+      resumableTotalScenes: 0,
+      tmpDirExists: false,
+      manifestUpdatedAt: null,
+    };
+    const tmpDir = resolveSafePathWithin(projectDir, RENDER_TMP_DIR_NAME);
+    if (!tmpDir) return empty;
+    try {
+      const tmpStat = await fsp.stat(tmpDir);
+      if (!tmpStat.isDirectory()) return empty;
+    } catch {
+      return empty;
+    }
+
+    const manifestPath = resolveSafePathWithin(tmpDir, RESUME_MANIFEST_FILENAME);
+    if (!manifestPath) return { ...empty, tmpDirExists: true };
+
+    let parsed: {
+      updated_at?: string;
+      total_segments?: number;
+      total_body_scenes?: number;
+      segments?: Record<string, { clip?: string; fingerprint?: string; kind?: string; is_brand?: boolean }>;
+      prep_scenes?: Record<string, { clip?: string; fingerprint?: string }>;
+      prep_videos?: Record<string, { clip?: string; fingerprint?: string }>;
+    } | null = null;
+    try {
+      const raw = await fsp.readFile(manifestPath, 'utf-8');
+      parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    } catch {
+      return { ...empty, tmpDirExists: true };
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      return { ...empty, tmpDirExists: true };
+    }
+
+    const segments = parsed.segments && typeof parsed.segments === 'object' ? parsed.segments : {};
+    const prepScenes =
+      parsed.prep_scenes && typeof parsed.prep_scenes === 'object'
+        ? parsed.prep_scenes
+        : parsed.prep_videos && typeof parsed.prep_videos === 'object'
+          ? parsed.prep_videos
+          : {};
+
+    let validBodySegmentCount = 0;
+    let validAnySegmentCount = 0;
+    for (const [segKey, entry] of Object.entries(segments)) {
+      const rawName = typeof entry?.clip === 'string' && entry.clip.trim() ? entry.clip.trim() : segKey;
+      const clipName = path.basename(rawName);
+      if (!clipName) continue;
+      const clipPath = resolveSafePathWithin(tmpDir, clipName);
+      if (!clipPath) continue;
+      try {
+        const st = await fsp.stat(clipPath);
+        if (st.isFile() && st.size > RESUME_CLIP_MIN_BYTES) {
+          validAnySegmentCount += 1;
+          if (entry?.kind === 'body' && !entry?.is_brand) {
+            validBodySegmentCount += 1;
+          }
+        }
+      } catch {
+        // missing clip
+      }
+    }
+
+    let validPrepCount = 0;
+    for (const [prepKey, entry] of Object.entries(prepScenes)) {
+      const rawName = typeof entry?.clip === 'string' && entry.clip.trim() ? entry.clip.trim() : prepKey;
+      const clipName = path.basename(rawName);
+      if (!clipName) continue;
+      const clipPath = resolveSafePathWithin(tmpDir, clipName);
+      if (!clipPath) continue;
+      try {
+        const st = await fsp.stat(clipPath);
+        if (st.isFile() && st.size > RESUME_CLIP_MIN_BYTES) {
+          validPrepCount += 1;
+        }
+      } catch {
+        // missing clip
+      }
+    }
+
+    const resumableScenesCount =
+      validBodySegmentCount > 0
+        ? validBodySegmentCount
+        : validAnySegmentCount > 0
+          ? validAnySegmentCount
+          : validPrepCount;
+    const rawTotal =
+      typeof parsed.total_body_scenes === 'number' &&
+      Number.isFinite(parsed.total_body_scenes) &&
+      parsed.total_body_scenes > 0
+        ? Math.floor(parsed.total_body_scenes)
+        : typeof parsed.total_segments === 'number' &&
+            Number.isFinite(parsed.total_segments) &&
+            parsed.total_segments > 0
+          ? Math.floor(parsed.total_segments)
+          : 0;
+    let resumableTotalScenes = rawTotal;
+    if (resumableTotalScenes <= 0) {
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (timelinePath) {
+        try {
+          const tlRaw = await fsp.readFile(timelinePath, 'utf-8');
+          const tlParsed = JSON.parse(tlRaw.replace(/^\uFEFF/, '')) as { scenes?: unknown[] };
+          if (Array.isArray(tlParsed?.scenes) && tlParsed.scenes.length > 0) {
+            resumableTotalScenes = tlParsed.scenes.length;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return {
+      canResume: resumableScenesCount > 0,
+      resumableScenesCount,
+      resumableTotalScenes: Math.max(resumableTotalScenes, resumableScenesCount),
+      tmpDirExists: true,
+      manifestUpdatedAt: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
+    };
   }
 
   function buildMediaPreviewUrlForRelPath(projectSlug: string, relPath: string): string | null {
@@ -23977,6 +24177,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         noSfx?: boolean;
         noAiAudio?: boolean;
         workers?: number;
+        resume?: boolean;
       };
       const parseClampedChapterPause = (raw: unknown): number | null => {
         if (raw === undefined || raw === null || raw === '') return null;
@@ -24286,6 +24487,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       if (body.cpu === true) pyArgs.push('--cpu');
       if (body.noSfx === true) pyArgs.push('--no-sfx');
       if (body.noAiAudio === true) pyArgs.push('--no-ai-audio');
+      if (body.resume === true) pyArgs.push('--resume');
       if (typeof body.workers === 'number' && Number.isFinite(body.workers) && body.workers > 0) {
         pyArgs.push('--workers', String(Math.min(12, Math.max(1, Math.floor(body.workers)))));
       }
@@ -24298,17 +24500,25 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         finishedAt: null,
         progressPct: 0,
         phase: 1,
-        phaseLabel: 'Faz 1/3 — Hazırlanıyor',
+        phaseLabel: body.resume === true ? 'Faz 1/3 — Checkpoint geri yükleniyor' : 'Faz 1/3 — Hazırlanıyor',
         etaSec: null,
         lastLogAt: nowMs,
-        etaText: 'Hazırlanıyor...',
-        currentStage: 'Render motoru başlatılıyor...',
-        logs: ['Render motoru (render_v2.py) başlatılıyor...'],
+        etaText: body.resume === true ? 'Kaldığı yerden devam ediliyor...' : 'Hazırlanıyor...',
+        currentStage:
+          body.resume === true
+            ? 'Checkpoint üzerinden render devam ettiriliyor...'
+            : 'Render motoru başlatılıyor...',
+        logs: [
+          body.resume === true
+            ? 'Render motoru (render_v2.py --resume) kaldığı yerden başlatılıyor...'
+            : 'Render motoru (render_v2.py) başlatılıyor...',
+        ],
         outputFile: null,
         outputPath: null,
         outputSizeBytes: null,
         error: null,
         exitCode: null,
+        canResume: false,
       };
       finalRenderJobs.set(rawSlug, job);
 
@@ -24387,6 +24597,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         try {
           child = spawn(cmd, fullArgs, {
             cwd: projectDir,
+            stdio: ['ignore', 'pipe', 'pipe'],
             env: {
               ...process.env,
               PYTHONIOENCODING: 'utf-8',
@@ -24408,6 +24619,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           return;
         }
 
+        finalRenderProcesses.set(rawSlug, child);
+
         const feedBuffer = (chunk: Buffer, isStderr: boolean) => {
           const text = chunk.toString('utf-8');
           if (isStderr) {
@@ -24427,6 +24640,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         child.stderr?.on('data', (chunk: Buffer) => feedBuffer(chunk, true));
 
         child.on('error', (err: NodeJS.ErrnoException) => {
+          if (finalRenderProcesses.get(rawSlug) === child) {
+            finalRenderProcesses.delete(rawSlug);
+          }
+          if (job.status === 'paused' || job.status === 'cancelled') {
+            return;
+          }
           if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
             launchCandidate(idx + 1);
             return;
@@ -24438,11 +24657,28 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         });
 
         child.on('close', (code) => {
+          if (finalRenderProcesses.get(rawSlug) === child) {
+            finalRenderProcesses.delete(rawSlug);
+          }
           if (stdoutBuf.trim()) appendLogLine(stdoutBuf);
           if (stderrBuf.trim()) appendLogLine(stderrBuf);
 
           job.exitCode = typeof code === 'number' ? code : 1;
           job.finishedAt = new Date().toISOString();
+
+          // Do NOT overwrite intentional pause/cancel state with error
+          if (job.status === 'paused' || job.status === 'cancelled') {
+            if (job.status === 'paused') {
+              void inspectProjectResumeCheckpoint(projectDir).then((cp) => {
+                if (job.status === 'paused') {
+                  job.canResume = true;
+                  job.resumableScenesCount = cp.resumableScenesCount;
+                  job.resumableTotalScenes = cp.resumableTotalScenes;
+                }
+              });
+            }
+            return;
+          }
 
           if (job.exitCode === 0) {
             void findExistingFinalRenderOutput(projectDir).then((found) => {
@@ -24455,6 +24691,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               job.etaText = 'Tamamlandı';
               job.currentStage = 'Final 1080p belgesel hazır!';
               job.status = 'done';
+              job.canResume = false;
+              job.resumableScenesCount = 0;
               const elapsedMs = job.startedAt ? Date.now() - Date.parse(job.startedAt) : undefined;
               studioLogger.apiOk(
                 'render-final',
@@ -24465,12 +24703,19 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             });
           } else {
             const lastErrLine =
-              [...job.logs].reverse().find((l) => /HATA|Error|Traceback/i.test(l)) ||
+              [...job.logs].reverse().find((l) => /HATA|Error|Traceback|ZAMAN ASIMI/i.test(l)) ||
               job.logs[job.logs.length - 1] ||
               `render_v2.py hata kodu ile çıktı (${job.exitCode}).`;
             job.error = lastErrLine;
             job.currentStage = 'Render hata ile durdu';
             job.status = 'error';
+            void inspectProjectResumeCheckpoint(projectDir).then((cp) => {
+              if (job.status === 'error') {
+                job.canResume = cp.canResume;
+                job.resumableScenesCount = cp.resumableScenesCount;
+                job.resumableTotalScenes = cp.resumableTotalScenes;
+              }
+            });
             studioLogger.error('render-final', `Final render hata ile durdu (kod ${job.exitCode}): ${lastErrLine}`, undefined, {
               projectSlug: rawSlug,
             });
@@ -24495,6 +24740,184 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
+  app.post('/api/projects/:slug/render-pause', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+
+      const activeChild = finalRenderProcesses.get(rawSlug);
+      const existingJob = finalRenderJobs.get(rawSlug);
+
+      const job: FinalRenderJobState = existingJob ?? {
+        projectSlug: rawSlug,
+        status: 'paused',
+        startedAt: null,
+        finishedAt: new Date().toISOString(),
+        progressPct: 0,
+        phase: 1,
+        phaseLabel: 'Duraklatıldı',
+        etaSec: null,
+        lastLogAt: Date.now(),
+        etaText: 'Duraklatıldı',
+        currentStage: 'Render duraklatıldı (kaldığı yerden devam edilebilir)',
+        logs: [],
+        outputFile: null,
+        outputPath: null,
+        outputSizeBytes: null,
+        error: null,
+        exitCode: null,
+        canResume: true,
+      };
+
+      // Mark paused BEFORE terminating process tree so child.on('close') never overwrites it with 'error'
+      job.status = 'paused';
+      job.currentStage = 'Render duraklatıldı (kaldığı yerden devam edilebilir)';
+      job.phaseLabel = 'Duraklatıldı';
+      job.etaText = 'Duraklatıldı';
+      job.etaSec = null;
+      job.error = null;
+      job.canResume = true;
+      job.finishedAt = new Date().toISOString();
+      job.lastLogAt = Date.now();
+      job.logs.push('⏸️ Render kullanıcı tarafından duraklatıldı (checkpoint dosyaları korundu).');
+      if (job.logs.length > MAX_FINAL_RENDER_LOG_LINES) {
+        job.logs = job.logs.slice(-MAX_FINAL_RENDER_LOG_LINES);
+      }
+      finalRenderJobs.set(rawSlug, job);
+
+      if (activeChild) {
+        finalRenderProcesses.delete(rawSlug);
+        await killFinalRenderProcessTree(activeChild);
+      }
+
+      const cp = await inspectProjectResumeCheckpoint(projectDir);
+      job.resumableScenesCount = cp.resumableScenesCount;
+      job.resumableTotalScenes = cp.resumableTotalScenes;
+      job.canResume = true;
+
+      studioLogger.apiOk(
+        'render-pause',
+        `Render duraklatıldı (${cp.resumableScenesCount}/${cp.resumableTotalScenes || '?'} checkpoint sahnesi korundu)`,
+        undefined,
+        { projectSlug: rawSlug }
+      );
+
+      res.json({
+        ok: true,
+        paused: true,
+        job,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Render duraklatılamadı.';
+      console.error('[/api/projects/:slug/render-pause] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/render-cancel', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+
+      const activeChild = finalRenderProcesses.get(rawSlug);
+      const existingJob = finalRenderJobs.get(rawSlug);
+
+      const job: FinalRenderJobState = existingJob ?? {
+        projectSlug: rawSlug,
+        status: 'cancelled',
+        startedAt: null,
+        finishedAt: new Date().toISOString(),
+        progressPct: 0,
+        phase: null,
+        phaseLabel: null,
+        etaSec: null,
+        lastLogAt: Date.now(),
+        etaText: 'İptal edildi',
+        currentStage: 'Render iptal edildi',
+        logs: [],
+        outputFile: null,
+        outputPath: null,
+        outputSizeBytes: null,
+        error: null,
+        exitCode: null,
+        canResume: false,
+        resumableScenesCount: 0,
+        resumableTotalScenes: 0,
+      };
+
+      // Mark cancelled BEFORE killing process tree so child.on('close') never overwrites it with 'error'
+      job.status = 'cancelled';
+      job.progressPct = 0;
+      job.phase = null;
+      job.phaseLabel = null;
+      job.etaSec = null;
+      job.etaText = 'İptal edildi';
+      job.currentStage = 'Render iptal edildi';
+      job.error = null;
+      job.canResume = false;
+      job.resumableScenesCount = 0;
+      job.resumableTotalScenes = 0;
+      job.finishedAt = new Date().toISOString();
+      job.lastLogAt = Date.now();
+      job.logs.push('⏹️ Render iptal edildi ve geçici checkpoint klasörü temizlendi.');
+      if (job.logs.length > MAX_FINAL_RENDER_LOG_LINES) {
+        job.logs = job.logs.slice(-MAX_FINAL_RENDER_LOG_LINES);
+      }
+      finalRenderJobs.set(rawSlug, job);
+
+      if (activeChild) {
+        finalRenderProcesses.delete(rawSlug);
+        await killFinalRenderProcessTree(activeChild);
+      }
+
+      // Safely remove temporary render checkpoint folder (retry briefly on Windows file lock)
+      const tmpDir = resolveSafePathWithin(projectDir, RENDER_TMP_DIR_NAME);
+      if (tmpDir) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await fsp.rm(tmpDir, { recursive: true, force: true });
+            break;
+          } catch {
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          }
+        }
+      }
+
+      studioLogger.apiOk('render-cancel', 'Render iptal edildi ve checkpoint temizlendi', undefined, {
+        projectSlug: rawSlug,
+      });
+
+      res.json({
+        ok: true,
+        cancelled: true,
+        job,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Render iptal edilemedi.';
+      console.error('[/api/projects/:slug/render-cancel] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
 
   app.get('/api/projects/:slug/render-status', async (req: Request, res: Response) => {
     try {
@@ -24504,8 +24927,15 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
       const existingJob = finalRenderJobs.get(rawSlug);
       if (existingJob) {
+        if (projectDir && existingJob.status !== 'running' && existingJob.status !== 'done') {
+          const cp = await inspectProjectResumeCheckpoint(projectDir);
+          existingJob.resumableScenesCount = cp.resumableScenesCount;
+          existingJob.resumableTotalScenes = cp.resumableTotalScenes;
+          existingJob.canResume = existingJob.status === 'paused' ? true : cp.canResume;
+        }
         res.json({
           ok: true,
           job: existingJob,
@@ -24513,34 +24943,128 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
       const foundOutput = projectDir ? await findExistingFinalRenderOutput(projectDir) : null;
+      const cp = projectDir
+        ? await inspectProjectResumeCheckpoint(projectDir)
+        : {
+            canResume: false,
+            resumableScenesCount: 0,
+            resumableTotalScenes: 0,
+            tmpDirExists: false,
+            manifestUpdatedAt: null,
+          };
+
+      const estimatedResumePct =
+        cp.canResume && cp.resumableTotalScenes > 0
+          ? Math.max(
+              1,
+              Math.min(80, Math.round((cp.resumableScenesCount / cp.resumableTotalScenes) * 800) / 10)
+            )
+          : cp.canResume
+            ? 5
+            : 0;
 
       res.json({
         ok: true,
         job: {
           projectSlug: rawSlug,
-          status: 'idle',
+          status: cp.canResume ? 'paused' : 'idle',
           startedAt: null,
-          finishedAt: null,
-          progressPct: foundOutput ? 100 : 0,
-          phase: foundOutput ? 3 : null,
-          phaseLabel: foundOutput ? 'Tamamlandı' : null,
-          etaSec: foundOutput ? 0 : null,
+          finishedAt: cp.manifestUpdatedAt,
+          progressPct: cp.canResume ? estimatedResumePct : foundOutput ? 100 : 0,
+          phase: cp.canResume ? 1 : foundOutput ? 3 : null,
+          phaseLabel: cp.canResume ? 'Duraklatıldı (Checkpoint hazır)' : foundOutput ? 'Tamamlandı' : null,
+          etaSec: cp.canResume ? null : foundOutput ? 0 : null,
           lastLogAt: null,
-          etaText: foundOutput ? 'Önceki çıktı mevcut' : '',
-          currentStage: foundOutput ? 'Önceki final video mevcut' : 'Bekliyor',
+          etaText: cp.canResume ? 'Duraklatıldı' : foundOutput ? 'Önceki çıktı mevcut' : '',
+          currentStage: cp.canResume
+            ? `Önceki render checkpoint'i bulundu (${cp.resumableScenesCount}/${cp.resumableTotalScenes} sahne hazır)`
+            : foundOutput
+              ? 'Önceki final video mevcut'
+              : 'Bekliyor',
           logs: [],
           outputFile: foundOutput?.outputFile || null,
           outputPath: foundOutput?.outputPath || null,
           outputSizeBytes: foundOutput?.outputSizeBytes || null,
           error: null,
           exitCode: null,
+          canResume: cp.canResume,
+          resumableScenesCount: cp.resumableScenesCount,
+          resumableTotalScenes: cp.resumableTotalScenes,
         } satisfies FinalRenderJobState,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Render durumu alınamadı.';
       console.error('[/api/projects/:slug/render-status] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/render/active', async (req: Request, res: Response) => {
+    try {
+      let activeJob: FinalRenderJobState | null = null;
+      for (const job of finalRenderJobs.values()) {
+        if (job.status === 'running') {
+          activeJob = job;
+          break;
+        }
+      }
+      if (!activeJob) {
+        for (const job of finalRenderJobs.values()) {
+          if (job.status === 'paused') {
+            activeJob = job;
+            break;
+          }
+        }
+      }
+
+      if (!activeJob) {
+        const rawSlug = typeof req.query.projectSlug === 'string' ? req.query.projectSlug.trim() : '';
+        if (rawSlug && isValidProjectSlug(rawSlug)) {
+          const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+          if (projectDir) {
+            const cp = await inspectProjectResumeCheckpoint(projectDir);
+            if (cp.canResume) {
+              const estPct =
+                cp.resumableTotalScenes > 0
+                  ? Math.max(
+                      1,
+                      Math.min(80, Math.round((cp.resumableScenesCount / cp.resumableTotalScenes) * 800) / 10)
+                    )
+                  : 5;
+              activeJob = {
+                projectSlug: rawSlug,
+                status: 'paused',
+                startedAt: null,
+                finishedAt: cp.manifestUpdatedAt,
+                progressPct: estPct,
+                phase: 1,
+                phaseLabel: 'Duraklatıldı (Checkpoint hazır)',
+                etaSec: null,
+                lastLogAt: null,
+                etaText: 'Duraklatıldı',
+                currentStage: `Duraklatılmış render (${cp.resumableScenesCount}/${cp.resumableTotalScenes} sahne)`,
+                logs: [],
+                outputFile: null,
+                outputPath: null,
+                outputSizeBytes: null,
+                error: null,
+                exitCode: null,
+                canResume: true,
+                resumableScenesCount: cp.resumableScenesCount,
+                resumableTotalScenes: cp.resumableTotalScenes,
+              };
+            }
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        activeJob,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Aktif render durumu alınamadı.';
       res.status(500).json({ error: msg });
     }
   });

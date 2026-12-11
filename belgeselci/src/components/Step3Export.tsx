@@ -15,6 +15,7 @@ import {
   Trash2,
   Volume2,
   Play,
+  Pause,
   Square,
   Sparkles,
   Rocket,
@@ -80,6 +81,7 @@ import {
 import { matchRealSfxForScenes, summarizeRealSfxEvents } from '../utils/sfxMatcher';
 import {
   analyzePacingRadarApi,
+  cancelFinalProjectRender,
   deleteBrandMusic,
   fetchAmbienceStatus,
   fetchBrandStatus,
@@ -88,6 +90,7 @@ import {
   fetchSfxLibraryStatus,
   FinalRenderJobStatus,
   openProjectOutputFolder,
+  pauseFinalProjectRender,
   renderBrandClips,
   saveBrandConfig,
   saveProjectAudio,
@@ -154,6 +157,7 @@ interface Step3ExportProps {
   onJumpToScene?: (sceneIndex: number, orderNumber?: number) => void;
   onSceneUpdated?: (sceneIndex: number, updatedScene: Record<string, unknown>) => void;
   onOpenYoutubePackager?: () => void;
+  onRenderJobStateChange?: (job: FinalRenderJobStatus | null) => void;
 }
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
@@ -196,6 +200,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onJumpToScene,
   onSceneUpdated,
   onOpenYoutubePackager,
+  onRenderJobStateChange,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
@@ -225,6 +230,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [isPreparingFinalRender, setIsPreparingFinalRender] = useState(false);
   const [finalRenderPrepStep, setFinalRenderPrepStep] = useState<string>('');
   const [finalRenderJob, setFinalRenderJob] = useState<FinalRenderJobStatus | null>(null);
+  const [isPausingRender, setIsPausingRender] = useState(false);
+  const [isCancellingRender, setIsCancellingRender] = useState(false);
   const [renderClockNowMs, setRenderClockNowMs] = useState<number>(() => Date.now());
   const [finalRenderError, setFinalRenderError] = useState<string | null>(null);
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
@@ -687,29 +694,41 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
   };
 
+  const updateFinalRenderJob = (nextJob: FinalRenderJobStatus | null) => {
+    setFinalRenderJob(nextJob);
+    onRenderJobStateChange?.(nextJob);
+  };
+
   const startRenderPolling = (slug: string) => {
     stopRenderPolling();
     const pollOnce = async () => {
       try {
         const res = await fetchFinalRenderStatus(slug);
-        setFinalRenderJob(res.job);
-        if (res.job.status === 'done' || res.job.status === 'error') {
+        updateFinalRenderJob(res.job);
+        if (
+          res.job.status === 'done' ||
+          res.job.status === 'error' ||
+          res.job.status === 'paused' ||
+          res.job.status === 'cancelled'
+        ) {
           stopRenderPolling();
-          const sig = `${res.job.projectSlug}:${res.job.status}:${res.job.finishedAt || ''}`;
-          if (lastNotifiedRenderSigRef.current !== sig) {
-            lastNotifiedRenderSigRef.current = sig;
-            if (res.job.status === 'done') {
-              notifySuccess(
-                'Final Render tamamlandı!',
-                res.job.outputFile
-                  ? `Çıktı hazır: ${res.job.outputFile}`
-                  : 'Belgesel videonuz başarıyla dışa aktarıldı.'
-              );
-            } else {
-              notifyError(
-                'Final Render hatası',
-                res.job.error || 'Render işlemi hata ile sonlandı.'
-              );
+          if (res.job.status === 'done' || res.job.status === 'error') {
+            const sig = `${res.job.projectSlug}:${res.job.status}:${res.job.finishedAt || ''}`;
+            if (lastNotifiedRenderSigRef.current !== sig) {
+              lastNotifiedRenderSigRef.current = sig;
+              if (res.job.status === 'done') {
+                notifySuccess(
+                  'Final Render tamamlandı!',
+                  res.job.outputFile
+                    ? `Çıktı hazır: ${res.job.outputFile}`
+                    : 'Belgesel videonuz başarıyla dışa aktarıldı.'
+                );
+              } else {
+                notifyError(
+                  'Final Render hatası',
+                  res.job.error || 'Render işlemi hata ile sonlandı.'
+                );
+              }
             }
           }
           if (res.job.status === 'error' && res.job.error) {
@@ -770,7 +789,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       void fetchFinalRenderStatus(projectSlug)
         .then((res) => {
           if (!active) return;
-          setFinalRenderJob(res.job);
+          updateFinalRenderJob(res.job);
           if (res.job.status === 'running') {
             startRenderPolling(projectSlug);
           }
@@ -1246,20 +1265,34 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
 
   const isLocalRenderRunning =
     isPreparingFinalRender || finalRenderJob?.status === 'running';
+  const isLocalRenderPaused = finalRenderJob?.status === 'paused';
+  const canResumeLocalRender = Boolean(
+    !isLocalRenderRunning &&
+      finalRenderJob &&
+      (finalRenderJob.status === 'paused' || finalRenderJob.canResume === true)
+  );
   const hasReadyLocalOutput = Boolean(
     finalRenderJob &&
       (finalRenderJob.status === 'done' || finalRenderJob.outputFile)
   );
 
-  const handleStartLocalFinalRender = async () => {
+  const handleStartLocalFinalRender = async (options?: { resume?: boolean }) => {
+    const resumeMode = options?.resume === true;
     if (isLocalRenderRunning || scenes.length === 0) return;
     setIsPreparingFinalRender(true);
     setFinalRenderError(null);
     setOpeningFolderMsg(null);
-    logAction('FinalRender', `Final 1080p belgesel render başlatıldı (${scenes.length} sahne)`, {
-      projectSlug: activeRenderSlug.trim() || projectSlug.trim() || undefined,
-      sceneCount: scenes.length,
-    });
+    logAction(
+      'FinalRender',
+      resumeMode
+        ? `Final 1080p belgesel render checkpoint üzerinden devam ettirildi (${scenes.length} sahne)`
+        : `Final 1080p belgesel render başlatıldı (${scenes.length} sahne)`,
+      {
+        projectSlug: activeRenderSlug.trim() || projectSlug.trim() || undefined,
+        sceneCount: scenes.length,
+        resume: resumeMode,
+      }
+    );
 
     try {
       setFinalRenderPrepStep('Proje klasörü hazırlanıyor...');
@@ -1406,9 +1439,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         cpu: false,
         noSfx: true,
         noAiAudio: true,
+        resume: resumeMode,
       });
 
-      setFinalRenderJob(startedRes.job);
+      updateFinalRenderJob(startedRes.job);
       startRenderPolling(slug);
     } catch (err) {
       const msg =
@@ -1418,6 +1452,46 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     } finally {
       setIsPreparingFinalRender(false);
       setFinalRenderPrepStep('');
+    }
+  };
+
+  const handlePauseLocalFinalRender = async () => {
+    const slug = (activeRenderSlug || projectSlug || '').trim();
+    if (!slug || isPausingRender) return;
+    setIsPausingRender(true);
+    setFinalRenderError(null);
+    try {
+      stopRenderPolling();
+      const res = await pauseFinalProjectRender(slug);
+      updateFinalRenderJob(res.job);
+      logAction('FinalRender', 'Final render duraklatıldı (checkpoint korundu)', {
+        projectSlug: slug,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Render duraklatılamadı.';
+      setFinalRenderError(msg);
+    } finally {
+      setIsPausingRender(false);
+    }
+  };
+
+  const handleCancelLocalFinalRender = async () => {
+    const slug = (activeRenderSlug || projectSlug || '').trim();
+    if (!slug || isCancellingRender) return;
+    setIsCancellingRender(true);
+    setFinalRenderError(null);
+    try {
+      stopRenderPolling();
+      const res = await cancelFinalProjectRender(slug);
+      updateFinalRenderJob(res.job);
+      logAction('FinalRender', 'Final render iptal edildi ve checkpoint temizlendi', {
+        projectSlug: slug,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Render iptal edilemedi.';
+      setFinalRenderError(msg);
+    } finally {
+      setIsCancellingRender(false);
     }
   };
 
@@ -1681,10 +1755,74 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 </button>
               )}
 
+              {finalRenderJob?.status === 'running' ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={isPausingRender || isCancellingRender}
+                    onClick={() => void handlePauseLocalFinalRender()}
+                    title="Render sürecini güvenle duraklat; tamamlanan sahneler checkpoint olarak saklanır"
+                    className="flex items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 px-4 py-2.5 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    {isPausingRender ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Pause className="h-3.5 w-3.5 text-amber-300" />
+                    )}
+                    <span>⏸️ Duraklat</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isCancellingRender || isPausingRender}
+                    onClick={() => void handleCancelLocalFinalRender()}
+                    title="Render sürecini durdur ve geçici checkpoint klasörünü temizle"
+                    className="flex items-center gap-1.5 rounded-md border border-rose-500/50 bg-rose-500/15 px-4 py-2.5 text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    {isCancellingRender ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Square className="h-3.5 w-3.5 text-rose-300" />
+                    )}
+                    <span>⏹️ İptal Et</span>
+                  </button>
+                </>
+              ) : canResumeLocalRender ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={isCancellingRender || isPreparingFinalRender}
+                    onClick={() => void handleCancelLocalFinalRender()}
+                    title="Kaydedilmiş checkpoint klasörünü sil ve sıfırdan başlamaya hazırla"
+                    className="flex items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.04] px-3.5 py-2.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-100 disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    {isCancellingRender ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5 text-[#94A3B8]" />
+                    )}
+                    <span>🗑️ Sıfırdan Başlat / Temizle</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLocalRenderRunning || scenes.length === 0}
+                    onClick={() => void handleStartLocalFinalRender({ resume: true })}
+                    className="flex items-center gap-2 rounded-md bg-gradient-to-r from-emerald-500 to-[#D99B26] px-5 py-2.5 text-sm font-bold text-[#0B0F17] shadow-md shadow-emerald-500/20 transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    <Play className="h-4 w-4 fill-current" />
+                    <span>
+                      ▶️ Kaldığı Yerden Devam Et
+                      {finalRenderJob?.resumableScenesCount && finalRenderJob.resumableScenesCount > 0
+                        ? ` (${finalRenderJob.resumableScenesCount}/${finalRenderJob.resumableTotalScenes || scenes.length})`
+                        : ''}
+                    </span>
+                  </button>
+                </>
+              ) : null}
+
               <button
                 type="button"
                 disabled={isLocalRenderRunning || scenes.length === 0}
-                onClick={() => void handleStartLocalFinalRender()}
+                onClick={() => void handleStartLocalFinalRender({ resume: false })}
                 className="flex items-center gap-2 rounded-md bg-[#D99B26] px-5 py-2.5 text-sm font-bold text-[#0B0F17] shadow-md shadow-[#D99B26]/20 transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-55"
               >
                 {isLocalRenderRunning ? (
@@ -1695,7 +1833,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 ) : (
                   <>
                     <Rocket className="h-4 w-4" />
-                    <span>🎬 Final Belgeseli Şimdi Render Et</span>
+                    <span>
+                      {canResumeLocalRender
+                        ? '🔄 Sıfırdan Yeni Render Başlat'
+                        : '🎬 Final Belgeseli Şimdi Render Et'}
+                    </span>
                   </>
                 )}
               </button>
@@ -1758,14 +1900,25 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         {/* Live Progress Bar & Terminal Log Viewer */}
         {finalRenderJob &&
           (finalRenderJob.status === 'running' ||
+            finalRenderJob.status === 'paused' ||
+            finalRenderJob.status === 'cancelled' ||
             finalRenderJob.status === 'done' ||
             finalRenderJob.status === 'error' ||
+            finalRenderJob.canResume ||
             finalRenderJob.outputFile) && (
-            <div className="space-y-3 rounded-lg border border-white/[0.08] bg-[#090D14] p-4">
+            <div
+              className={`space-y-3 rounded-lg border bg-[#090D14] p-4 ${
+                isLocalRenderPaused
+                  ? 'border-amber-400/35'
+                  : 'border-white/[0.08]'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2">
                   {finalRenderJob.status === 'running' ? (
                     <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
+                  ) : finalRenderJob.status === 'paused' ? (
+                    <Pause className="h-4 w-4 text-amber-400" />
                   ) : finalRenderJob.status === 'done' ? (
                     <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                   ) : finalRenderJob.status === 'error' ? (
@@ -1774,11 +1927,18 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     <Terminal className="h-4 w-4 text-[#94A3B8]" />
                   )}
                   <span className="font-medium text-[#F1F5F9]">
-                    {finalRenderJob.phaseLabel || finalRenderJob.currentStage}
+                    {finalRenderJob.status === 'paused'
+                      ? finalRenderJob.currentStage
+                      : finalRenderJob.phaseLabel || finalRenderJob.currentStage}
                   </span>
                   {finalRenderJob.phase && finalRenderJob.status === 'running' && (
                     <span className="rounded border border-[#D99B26]/35 bg-[#D99B26]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FDE68A]">
                       Faz {finalRenderJob.phase}/3
+                    </span>
+                  )}
+                  {finalRenderJob.status === 'paused' && (
+                    <span className="rounded border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+                      Checkpoint Hazır
                     </span>
                   )}
                 </div>
@@ -1802,7 +1962,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                       ? 'bg-emerald-400'
                       : finalRenderJob.status === 'error'
                         ? 'bg-rose-500'
-                        : 'bg-gradient-to-r from-[#D99B26] to-[#F59E0B]'
+                        : finalRenderJob.status === 'paused'
+                          ? 'bg-amber-400'
+                          : 'bg-gradient-to-r from-[#D99B26] to-[#F59E0B]'
                   }`}
                   style={{
                     width: `${Math.max(

@@ -343,6 +343,7 @@ interface SingleAttemptFail {
 
 const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
   /\/render-status(?:$|\?)/,
+  /\/api\/render\/active(?:$|\?)/,
   /\/aistudiobot-status(?:$|\?)/,
   /\/autopilot-progress(?:$|\?)/,
   /\/api\/sfx\/list(?:$|\?)/,
@@ -3262,7 +3263,7 @@ export async function saveProjectAudio(
 
 export interface FinalRenderJobStatus {
   projectSlug: string;
-  status: 'idle' | 'running' | 'done' | 'error';
+  status: 'idle' | 'running' | 'paused' | 'cancelled' | 'done' | 'error';
   startedAt: string | null;
   finishedAt: string | null;
   progressPct: number;
@@ -3278,12 +3279,22 @@ export interface FinalRenderJobStatus {
   outputSizeBytes: number | null;
   error: string | null;
   exitCode: number | null;
+  canResume?: boolean;
+  resumableScenesCount?: number;
+  resumableTotalScenes?: number;
 }
 
 export interface FinalRenderStatusResponse {
   ok: boolean;
   started?: boolean;
+  paused?: boolean;
+  cancelled?: boolean;
   job: FinalRenderJobStatus;
+}
+
+export interface ActiveFinalRenderResponse {
+  ok: boolean;
+  activeJob: FinalRenderJobStatus | null;
 }
 
 export async function startFinalProjectRender(
@@ -3302,6 +3313,7 @@ export async function startFinalProjectRender(
     noSfx?: boolean;
     noAiAudio?: boolean;
     workers?: number;
+    resume?: boolean;
   }
 ): Promise<FinalRenderStatusResponse> {
   const result = await runSingleFetch<FinalRenderStatusResponse>(
@@ -3311,7 +3323,35 @@ export async function startFinalProjectRender(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     },
-    'Final 1080p render başlatma'
+    payload.resume ? 'Final 1080p render devam ettirme' : 'Final 1080p render başlatma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function pauseFinalProjectRender(
+  projectSlug: string
+): Promise<FinalRenderStatusResponse> {
+  const result = await runSingleFetch<FinalRenderStatusResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/render-pause`,
+    { method: 'POST' },
+    'Render duraklatma'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function cancelFinalProjectRender(
+  projectSlug: string
+): Promise<FinalRenderStatusResponse> {
+  const result = await runSingleFetch<FinalRenderStatusResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/render-cancel`,
+    { method: 'POST' },
+    'Render iptal etme'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);
@@ -3326,6 +3366,24 @@ export async function fetchFinalRenderStatus(
     `/api/projects/${encodeURIComponent(projectSlug)}/render-status`,
     { method: 'GET' },
     'Render durum sorgulama'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function fetchActiveFinalRender(
+  projectSlug?: string
+): Promise<ActiveFinalRenderResponse> {
+  const qs =
+    projectSlug && projectSlug.trim()
+      ? `?projectSlug=${encodeURIComponent(projectSlug.trim())}`
+      : '';
+  const result = await runSingleFetch<ActiveFinalRenderResponse>(
+    `/api/render/active${qs}`,
+    { method: 'GET' },
+    'Aktif render durumu'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);

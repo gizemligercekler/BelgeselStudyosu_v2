@@ -510,19 +510,20 @@
         <div class="brand-mark" aria-hidden="true">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu v2</h1>
-          <p>Bilge Kullanım Kılavuzu · v4.5</p>
+          <p>Bilge Kullanım Kılavuzu · v4.5.1</p>
         </div>
       </div>
 
       <div class="toc-group-label">Ana Bölümler</div>
       <nav class="toc" id="tocNav">
+        <a href="#v451-yenilikler">🛡️ v4.5.1 Yenilikleri &amp; Checkpoint</a>
         <a href="#bolum-a">🧭 A. 8 Adımlı Altın Yol Haritası</a>
         <a href="#kontrol-listesi">✅ İnteraktif Proje Kontrol Listesi</a>
         <a href="#bolum-b">🎛️ B. Ekran &amp; Düğme Sözlüğü</a>
         <a href="#asla-basilmaz">🛑 Ne Zaman ASLA Basılmaz!</a>
         <a href="#bolum-c">⚙️ C. Harness, Bot, SFX &amp; Colab</a>
         <a href="#bolum-d">📈 D. 2026 YouTube &amp; Saygılı Merak</a>
-        <a href="#bolum-e">🩺 E. Bilge İlk Yardım (14 Çözüm)</a>
+        <a href="#bolum-e">🩺 E. Bilge İlk Yardım (15 Çözüm)</a>
       </nav>
 
       <div class="toc-group-label">7 Ekran Diyagramı</div>
@@ -558,7 +559,7 @@
 
       <!-- Hero -->
       <header class="hero">
-        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.5 Sıfır-Gürültü Yönetmen Rehberi</div>
+        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.5.1 Sıfır-Kilitlenme &amp; Sıfır-Gürültü Yönetmen Rehberi</div>
         <h2>Sıfırdan Milyonluk YouTube Belgeseline: Kaybolmadan İlerleyen Bilge Rehber</h2>
         <p>
           Bu kılavuz, tek başınıza sinematik kalitede, dönemine sadık, yayın standardında (<code>-14.0 LUFS</code>,
@@ -571,6 +572,57 @@
           kritik adım geri alınabilir şekilde tasarlanmıştır.
         </div>
       </header>
+
+      <!-- v4.5.1 Yenilikleri -->
+      <section class="chapter searchable" id="v451-yenilikler">
+        <div class="chapter-head">
+          <span class="chapter-badge">v4.5.1</span>
+          <h2>Sıfır-Kilitlenme Render Kalkanı, Checkpoint Devam Et &amp; Serbest Gezinme</h2>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>🛡️ FFmpeg <code>-nostdin</code> &amp; <code>stdin=ignore</code> Sıfır-Kilitlenme Kalkanı</h3>
+            <p>
+              <code>render_v2.py</code> içindeki tüm <code>ffmpeg</code>/<code>ffprobe</code> komutları artık otomatik
+              <code>-nostdin</code> ve <code>stdin=DEVNULL</code> ile çalışır; Node.js sunucusu ise Python render
+              sürecini <code>stdio: ['ignore', 'pipe', 'pipe']</code> ile izole eder. Faz 2/3 blok birleştirme adımı
+              (<code>%80.8</code>) artık asla stdin beklemesine takılmaz; her blok <code>(4/7)</code> canlı ilerleme
+              raporlar ve 300 sn güvenlik zaman aşımı taşır.
+            </p>
+          </div>
+          <div class="card">
+            <h3>⏸️ Duraklat · ▶️ Kaldığı Yerden Devam Et · ⏹️ İptal Et</h3>
+            <p>
+              Render sırasında <strong>⏸️ Duraklat</strong> düğmesi süreç ağacını güvenle durdurur ancak
+              <code>_belgesel_render_tmp/resume_manifest.json</code> checkpoint kayıtlarını korur. Stüdyoyu kapatıp
+              açsanız bile <strong>▶️ Kaldığı Yerden Devam Et</strong> (<code>--resume</code>) tamamlanmış sahneleri
+              parmak iziyle doğrulayıp yeniden render etmeden devam eder. <strong>⏹️ İptal Et</strong> veya
+              <strong>🗑️ Sıfırdan Başlat / Temizle</strong> tüm geçici dosyaları temizler.
+            </p>
+          </div>
+          <div class="card">
+            <h3>🧭 Sayfalar Arası Serbest Gezinme &amp; Üst Çubuk Canlı Göstergesi</h3>
+            <p>
+              Final render sunucuda arka planda çalışırken <strong>01 Başlat</strong>, <strong>02 Stüdyo</strong>,
+              <strong>Transkript &amp; Plan</strong>, <strong>Ayarlar</strong> ve <strong>Kılavuz</strong> ekranları
+              arasında özgürce gezebilirsiniz — sayfa değiştirmek renderı asla iptal etmez. Üst çubuktaki
+              <code>🎬 Render %XX</code> veya <code>⏸️ Render Duraklatıldı (%XX)</code> göstergesine tek tıkla
+              doğrudan <strong>03 Dışa Aktar</strong> ekranına dönersiniz.
+            </p>
+          </div>
+          <div class="card">
+            <h3>🎨 Canvas 2D &amp; SVG Çocuksu Çizim Yasağı + QA &amp; BGM Cila</h3>
+            <p>
+              Tüm <code>custom_html</code> / <code>motion_graphic</code> üretimlerinde hem <code>&lt;svg&gt;</code> hem
+              HTML5 <code>&lt;canvas&gt;</code> (<code>ctx.arc</code>, <code>ctx.bezierCurveTo</code>,
+              <code>ctx.lineTo</code>, <code>drawPeopleSilhouettes</code>) ile ilkel 2D insan/hayvan/ağaç çizimi kesin
+              yasaktır; yalnızca gerçek/YZ fotoğraf arka planı, 2.5D paralaks, sinematik tipografi ve editoryal veri
+              kartları kullanılır. QA son kontrolü artık kendiyle çelişen <em>"düzeltme gerekmez"</em> bulgularını eler
+              ve aktif kanal/proje fon müziğini doğru <code>BGM: OK</code> olarak algılar.
+            </p>
+          </div>
+        </div>
+      </section>
 
       <!-- =================================================================== -->
       <!-- BÖLÜM A: 8 ADIMLI ALTIN YOL HARİTASI                                -->
@@ -1394,6 +1446,18 @@
             <code>Runtime → Change runtime type → L4 GPU</code> (veya geçici olarak A100 → L4) seçin; sakin sabah/gece
             saatlerinde L4 daha kolay bulunur. İşiniz bitince sekmeyi kapatmak yetmez — mutlaka
             <strong><code>Runtime → Disconnect and delete runtime</code></strong> tıklayın!
+          </div>
+        </details>
+
+        <details class="faq searchable">
+          <summary>15. Final render sırasında başka sekmeye geçsem veya bilgisayarı yeniden başlatmam gerekse ne olur? (v4.5.1)</summary>
+          <div class="faq-body">
+            Stüdyo içinde <strong>01 Başlat</strong>, <strong>02 Stüdyo</strong> veya <strong>Ayarlar</strong>
+            ekranlarına geçmeniz renderı <strong>kesinlikle durdurmaz</strong>; üst çubuktaki canlı
+            <code>🎬 Render %XX</code> göstergesi ilerlemeyi takip eder ve tek tıkla <strong>03 Dışa Aktar</strong>'a
+            döndürür. Renderı bilinçli durdurmanız gerekirse <strong>⏸️ Duraklat</strong> düğmesine basın; tamamlanan
+            sahneler <code>_belgesel_render_tmp/resume_manifest.json</code> checkpoint dosyasında saklanır ve daha sonra
+            <strong>▶️ Kaldığı Yerden Devam Et</strong> (<code>--resume</code>) ile sıfırdan beklemeden devam edersiniz.
           </div>
         </details>
       </section>

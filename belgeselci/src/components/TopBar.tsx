@@ -4,6 +4,7 @@ import {
   ChevronDown,
   FileText,
   Film,
+  Loader2,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -12,6 +13,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { WizardStep } from '../types/editor';
+import type { FinalRenderJobStatus } from '../services/editorApi';
 import {
   isSoundNotificationsEnabled,
   playSuccessChime,
@@ -40,6 +42,8 @@ interface TopBarProps {
   workflowCriticalCount?: number;
   workflowAutopilotTaskCount?: number;
   workflowReadyForRender?: boolean;
+  activeRenderJob?: FinalRenderJobStatus | null;
+  onJumpToRender?: () => void;
   onOpenWorkflowGuide?: () => void;
   onOpenAssistant?: () => void;
   onSelectStep: (step: WizardStep) => void;
@@ -66,6 +70,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   workflowCriticalCount = 0,
   workflowAutopilotTaskCount = 0,
   workflowReadyForRender = false,
+  activeRenderJob = null,
+  onJumpToRender,
   onOpenWorkflowGuide,
   onOpenAssistant,
   onSelectStep,
@@ -229,8 +235,40 @@ export const TopBar: React.FC<TopBarProps> = ({
             </nav>
           </div>
 
-          {/* Right: Compact Controls (Asistan, Rehber, Bug, Sound, Menü) */}
+          {/* Right: Compact Controls (Canlı Render, Asistan, Rehber, Bug, Sound, Menü) */}
           <div className="flex shrink-0 flex-nowrap items-center gap-1.5 sm:gap-2">
+            {/* 🎬 Live Global Render Indicator (Running or Paused — visible on every page) */}
+            {activeRenderJob &&
+              (activeRenderJob.status === 'running' || activeRenderJob.status === 'paused') && (
+                <button
+                  type="button"
+                  onClick={() => (onJumpToRender ? onJumpToRender() : onSelectStep(3))}
+                  title={
+                    activeRenderJob.status === 'running'
+                      ? `${activeRenderJob.phaseLabel || activeRenderJob.currentStage} — 03 Dışa Aktar ekranına dönmek için tıklayın`
+                      : `${activeRenderJob.currentStage} — Kaldığı yerden devam etmek için 03 Dışa Aktar ekranına gidin`
+                  }
+                  className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-semibold transition-colors ${
+                    activeRenderJob.status === 'running'
+                      ? 'border-[#D99B26]/55 bg-[#D99B26]/18 text-[#FDE68A] hover:border-[#D99B26]/80 hover:bg-[#D99B26]/28'
+                      : 'border-amber-400/45 bg-amber-500/12 text-amber-200 hover:border-amber-300/70 hover:bg-amber-500/20'
+                  }`}
+                >
+                  {activeRenderJob.status === 'running' ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                      <span className="font-mono tabular-nums">
+                        🎬 Render %{Math.round(Number(activeRenderJob.progressPct || 0))}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="font-mono tabular-nums">
+                      ⏸️ Render Duraklatıldı (%{Math.round(Number(activeRenderJob.progressPct || 0))})
+                    </span>
+                  )}
+                </button>
+              )}
+
             {/* ✨ Asistan (Ctrl+K) */}
             {onOpenAssistant && (
               <button

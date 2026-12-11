@@ -229,6 +229,10 @@ export interface AuditTimelineDocument {
   selectedMusic?: string;
   musicTrack?: string;
   musicTracks?: Array<{ path?: string; filename?: string; name?: string } | string>;
+  brandPackaging?: {
+    musicEnabled?: boolean;
+    musicTracks?: Array<{ path?: string; filename?: string; name?: string } | string>;
+  };
   renderSettings?: Record<string, unknown>;
   scenes?: AuditTimelineScene[];
   chapterTitles?: Array<{ title?: string; eyebrow?: string; startSec?: number }>;
@@ -2253,6 +2257,47 @@ export async function runDeterministicPreAudit(params: {
     audioWarnings.push('Anlatım sesi (input.mp3) proje klasöründe bulunamadı.');
   }
 
+  const BGM_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus']);
+  const extractTrackRef = (entry: unknown): string => {
+    if (typeof entry === 'string') return entry.trim();
+    if (entry && typeof entry === 'object') {
+      const obj = entry as { path?: unknown; filename?: unknown; name?: unknown };
+      const cand = obj.path || obj.filename || obj.name;
+      if (typeof cand === 'string') return cand.trim();
+    }
+    return '';
+  };
+  const resolveMusicTrackExists = (rawRef: string): boolean => {
+    const clean = rawRef.trim();
+    if (!clean || clean.toLowerCase() === 'none') return false;
+    const inProj = resolveInsideDir(projectDir, clean);
+    if (inProj && fs.existsSync(inProj)) return true;
+    const inProjMusic = resolveInsideDir(projectDir, path.join('music', path.basename(clean)));
+    if (inProjMusic && fs.existsSync(inProjMusic)) return true;
+    const inBrand = params.brandMusicDir
+      ? resolveInsideDir(params.brandMusicDir, path.basename(clean))
+      : null;
+    if (inBrand && fs.existsSync(inBrand)) return true;
+    if (path.isAbsolute(clean)) {
+      const resolvedAbs = path.resolve(clean);
+      const allowedRoots = [path.resolve(projectDir)];
+      if (params.brandMusicDir) allowedRoots.push(path.resolve(params.brandMusicDir));
+      const withinAllowed = allowedRoots.some(
+        (root) => resolvedAbs === root || resolvedAbs.startsWith(root + path.sep)
+      );
+      if (withinAllowed && fs.existsSync(resolvedAbs)) return true;
+    }
+    return false;
+  };
+
+  const brandPackagingMusicDisabled = timeline.brandPackaging?.musicEnabled === false;
+  const brandPackagingFirstTrack =
+    !brandPackagingMusicDisabled &&
+    Array.isArray(timeline.brandPackaging?.musicTracks) &&
+    timeline.brandPackaging.musicTracks.length > 0
+      ? extractTrackRef(timeline.brandPackaging.musicTracks[0])
+      : '';
+
   const rawSelectedMusic = String(
     timeline.selectedMusic ||
       timeline.musicTrack ||
@@ -2263,31 +2308,92 @@ export async function runDeterministicPreAudit(params: {
         ? timeline.renderSettings.musicTrack
         : '') ||
       (Array.isArray(timeline.musicTracks) && timeline.musicTracks.length > 0
-        ? typeof timeline.musicTracks[0] === 'string'
-          ? timeline.musicTracks[0]
-          : timeline.musicTracks[0]?.filename || timeline.musicTracks[0]?.path || ''
-        : '')
+        ? extractTrackRef(timeline.musicTracks[0])
+        : '') ||
+      brandPackagingFirstTrack
   ).trim();
 
   let hasSelectedMusic = false;
   let selectedMusicName: string | undefined;
   if (rawSelectedMusic && rawSelectedMusic.toLowerCase() !== 'none') {
     selectedMusicName = path.basename(rawSelectedMusic);
-    const inProj = resolveInsideDir(projectDir, rawSelectedMusic);
-    const inBrand = params.brandMusicDir
-      ? resolveInsideDir(params.brandMusicDir, path.basename(rawSelectedMusic))
-      : null;
     if (
-      (inProj && fs.existsSync(inProj)) ||
-      (inBrand && fs.existsSync(inBrand)) ||
+      resolveMusicTrackExists(rawSelectedMusic) ||
       (!params.brandMusicDir && rawSelectedMusic.length > 0)
     ) {
       hasSelectedMusic = true;
     } else {
       audioWarnings.push(`Seçili fon müziği diskte bulunamadı: ${selectedMusicName}`);
     }
+  } else if (!brandPackagingMusicDisabled) {
+    // Fallback 1: Mirror Step3Export & /api/brand/status — active brand-assets/brand_config.json + brand-assets/music/
+    if (params.brandMusicDir && fs.existsSync(params.brandMusicDir)) {
+      let brandConfigMusicEnabled = true;
+      let brandConfigTracks: string[] = [];
+      const brandConfigPath = path.join(path.dirname(params.brandMusicDir), 'brand_config.json');
+      if (fs.existsSync(brandConfigPath)) {
+        try {
+          const parsedCfg = JSON.parse(
+            (await fsp.readFile(brandConfigPath, 'utf8')).replace(/^\uFEFF/, '')
+          ) as { musicEnabled?: unknown; musicTracks?: unknown[] };
+          if (parsedCfg.musicEnabled === false) {
+            brandConfigMusicEnabled = false;
+          }
+          if (Array.isArray(parsedCfg.musicTracks)) {
+            brandConfigTracks = parsedCfg.musicTracks.map(extractTrackRef).filter(Boolean);
+          }
+        } catch {
+          // ignore malformed brand_config.json
+        }
+      }
+
+      if (brandConfigMusicEnabled) {
+        for (const cand of brandConfigTracks) {
+          if (resolveMusicTrackExists(cand)) {
+            hasSelectedMusic = true;
+            selectedMusicName = path.basename(cand);
+            break;
+          }
+        }
+        if (!hasSelectedMusic) {
+          const entries = await fsp
+            .readdir(params.brandMusicDir, { withFileTypes: true })
+            .catch(() => []);
+          const firstAudio = entries
+            .filter((e) => e.isFile() && BGM_AUDIO_EXTS.has(path.extname(e.name).toLowerCase()))
+            .map((e) => e.name)
+            .sort()[0];
+          if (firstAudio) {
+            hasSelectedMusic = true;
+            selectedMusicName = firstAudio;
+          }
+        }
+      }
+    }
+
+    // Fallback 2: Project-local music/ or media/music/ folder
+    if (!hasSelectedMusic) {
+      for (const relMusicDir of ['music', path.join('media', 'music')]) {
+        const absMusicDir = resolveInsideDir(projectDir, relMusicDir);
+        if (!absMusicDir || !fs.existsSync(absMusicDir)) continue;
+        const entries = await fsp.readdir(absMusicDir, { withFileTypes: true }).catch(() => []);
+        const firstProjAudio = entries
+          .filter((e) => e.isFile() && BGM_AUDIO_EXTS.has(path.extname(e.name).toLowerCase()))
+          .map((e) => e.name)
+          .sort()[0];
+        if (firstProjAudio) {
+          hasSelectedMusic = true;
+          selectedMusicName = firstProjAudio;
+          break;
+        }
+      }
+    }
+
+    if (!hasSelectedMusic) {
+      audioWarnings.push('Fon müziği seçilmemiş (isteğe bağlı: Müzik Yönetmeni ile eklenebilir).');
+    }
   } else {
-    audioWarnings.push('Fon müziği seçilmemiş (isteğe bağlı: Müzik Yönetmeni ile eklenebilir).');
+    audioWarnings.push('Fon müziği kapalı (isteğe bağlı: Müzik Yönetmeni ile açılabilir).');
   }
 
   const chapters = Array.isArray(timeline.chapterTitles) ? timeline.chapterTitles : [];
@@ -2712,6 +2818,15 @@ function isNoOpSelfRepeatingIssue(issue: QualityAuditIssue): boolean {
   return pairs.some((p) => p.left === p.right);
 }
 
+const SELF_CONTRADICTORY_NO_FIX_RE =
+  /(?:d[üu]zeltme\s+gerekmemektedir|d[üu]zeltme\s+gerekmez|kural[ıi]na\s+uygundur|ihlal\s+de[ğg]ildir|no\s+fix\s+needed)/i;
+
+function isSelfContradictoryNoFixIssue(issue: QualityAuditIssue): boolean {
+  const maybeSuggestion = (issue as QualityAuditIssue & { suggestion?: string }).suggestion || '';
+  const combined = `${issue.fixHint || ''} || ${maybeSuggestion} || ${issue.evidence || ''}`.normalize('NFC');
+  return SELF_CONTRADICTORY_NO_FIX_RE.test(combined);
+}
+
 const TURKISH_CONFUSABLE_GROUPS: ReadonlyArray<ReadonlySet<string>> = [
   new Set(['i', 'İ', 'I', 'ı']),
   new Set(['o', 'O', 'ö', 'Ö']),
@@ -2910,15 +3025,22 @@ export function postFilterVisionIssues(params: {
   htmlVisibleText?: string;
 }): {
   kept: QualityAuditIssue[];
-  filtered: Array<{ issue: QualityAuditIssue; reason: 'no_op' | 'vision_tr_diacritic' | 'cross_era_anchor' }>;
+  filtered: Array<{
+    issue: QualityAuditIssue;
+    reason: 'no_op' | 'no_fix_needed' | 'vision_tr_diacritic' | 'cross_era_anchor';
+  }>;
 } {
   const kept: QualityAuditIssue[] = [];
   const filtered: Array<{
     issue: QualityAuditIssue;
-    reason: 'no_op' | 'vision_tr_diacritic' | 'cross_era_anchor';
+    reason: 'no_op' | 'no_fix_needed' | 'vision_tr_diacritic' | 'cross_era_anchor';
   }> = [];
 
   for (const issue of params.issues) {
+    if (isSelfContradictoryNoFixIssue(issue)) {
+      filtered.push({ issue, reason: 'no_fix_needed' });
+      continue;
+    }
     if (isNoOpSelfRepeatingIssue(issue)) {
       filtered.push({ issue, reason: 'no_op' });
       continue;
@@ -3859,7 +3981,8 @@ function buildQaHtmlFixPrompt(params: {
     '2. İngilizce etiket/metin bulgusu varsa %100 doğal Türkçeye çevir (Türkçe İ/ı/Ş/ş/Ğ/ğ/Ü/ü/Ö/ö/Ç/ç karakterlerini doğru kullan).',
     '3. İkonografi / boş çember bulgusu varsa içi boş daireyi sahneye uygun temiz, eksiksiz vektörel SVG path/polygon simgesiyle (ör. Hilal & Yıldız) değiştir.',
     '4. Kontrast, küçük yazı, çıplak düz #000 zemin veya düz 2D çıkartma bulgusu varsa okunaklı boyut (>=20px), yüksek kontrast, %8 güvenli çerçeve (sıfır metin taşması) ve çok katmanlı koyu müze/editoryal Sinema v5 derinliği sağla.',
-    '5. SADECE geçerli, eksiksiz ham HTML belgesi döndür; açıklama metni veya markdown kod bloğu ekleme.',
+    '5. YASAK: Ne <svg> ne de HTML5 <canvas> (ctx.arc, ctx.bezierCurveTo, ctx.lineTo, drawPeopleSilhouettes vb.) ile çocuksu/ilkel 2D insan silueti, çöp adam, karikatür geyik/hayvan, ağaç veya bitki çizimi ASLA üretme! ZORUNLU: Gerçek/YZ arka plan fotoğrafını (backdrop / imagePath), 2.5D derinlik paralaksı, sinematik tipografi, hacimsel ışık hüzmesi, 35mm film greni, vinyet ve ince editoryal geometrik çizgiler/veri kartları kullan.',
+    '6. SADECE geçerli, eksiksiz ham HTML belgesi döndür; açıklama metni veya markdown kod bloğu ekleme.',
   ].join('\n');
 
   const prompt = [
