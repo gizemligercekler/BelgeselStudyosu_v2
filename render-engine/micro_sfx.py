@@ -75,6 +75,12 @@ _TR_FOLD_MAP = str.maketrans({
     "Ö": "o",
     "Ş": "s",
     "Ü": "u",
+    "â": "a",
+    "î": "i",
+    "û": "u",
+    "Â": "a",
+    "Î": "i",
+    "Û": "u",
 })
 
 
@@ -605,6 +611,91 @@ _NEG_AFTER_RE = re.compile(
 
 _PRIVATIVE_SUFFIX_RE = re.compile(r"(?:siz|suz|sizi|suzu)$")
 
+# v4.5.3: Universal TR + EN depiction / relief / sculpture / motif negative-context shield.
+# Prevents live-creature / physical-event SFX (e.g. vulture, eagle, lion, bull, wolf, thunder, sword)
+# from firing when the narration refers to a stone relief, carving, statue, painting, or symbol.
+DEPICTION_CONTEXT_TERMS_TR: tuple[str, ...] = (
+    "kabartma", "rölyef", "rolyef", "motif", "tasvir", "heykel", "heykelcik",
+    "figür", "figur", "figürin", "figurin", "oyma", "taş oyma", "gravür", "gravur",
+    "fresk", "mozaik", "ikon", "ikonografi", "sembol", "simge", "amblem", "arma",
+    "mühür", "muhur", "stel", "stela", "dikilitaş", "dikilitas", "duvar resmi",
+    "çizim", "cizim", "minyatür", "minyatur", "süsleme", "susleme", "işleme", "isleme",
+    "büst", "bust", "maske", "totem", "röprodüksiyon", "tablo",
+)
+
+DEPICTION_CONTEXT_TERMS_EN: tuple[str, ...] = (
+    "relief", "bas-relief", "carving", "carved", "engraving", "engraved", "etched",
+    "sculpture", "sculpted", "statue", "statuette", "figurine", "motif",
+    "depiction", "depicted", "representation", "symbol", "symbolic", "emblem",
+    "icon", "iconography", "fresco", "mosaic", "mural", "painting", "painted",
+    "drawing", "illustration", "seal", "stele", "totem", "pillar", "monolith",
+    "artifact", "bust",
+)
+
+_DEPICTION_CONTEXT_WINDOW_CHARS: int = 60
+_DEPICTION_CONTEXT_WINDOW_WORDS: int = 7
+_SENTENCE_BOUNDARY_CHARS: frozenset[str] = frozenset({".", "!", "?", ";", ":", "\n"})
+
+_DEPICTION_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    # Multi-word phrases first so full expressions are matched cleanly
+    r"bas\s+reliefs?|"
+    r"tas\s+oyma\w*|"
+    r"duvar\s+res(?:mi|im)\w*|"
+    r"dikili\s+tas\w*|"
+    # Turkish depiction / stonework / iconography roots (ASCII-folded, agglutinative-safe)
+    r"kabartma\w*|"
+    r"rolyef\w*|"
+    r"motif\w*|"
+    r"tasvir\w*|"
+    r"heykel\w*|"
+    r"figur\w*|"
+    r"oyma(?:si|sinin|sina|sinda|sindan|lar|lari|larin|larinin|lara|larda|lardan|yi|ya|da|dan|li|ci|ciligi)?|"
+    r"gravur\w*|"
+    r"fresk\w*|"
+    r"mozai[kg]\w*|"
+    r"ikon\w*|"
+    r"sembol\w*|"
+    r"simge\w*|"
+    r"amblem\w*|"
+    r"arma(?:si|sinin|sina|sinda|sindan|lar|lari|larin|larinin|yi|ya|da|dan)?|"
+    r"muhu?r\w*|"
+    r"stel(?:a|ae|e|es|i|in|ine|inde|inden|ler|leri|lerin|s)?|"
+    r"dikilitas\w*|"
+    r"cizim\w*|"
+    r"minyatur\w*|"
+    r"susleme\w*|"
+    r"isleme(?:si|sinin|sine|sinde|sinden|ler|leri|lerin|lerinin|lere|lerde|lerden|li|yi|ye|de|den)?|"
+    r"bust(?:u|un|une|unde|unden|ler|leri|lerin|s)?|"
+    r"maske\w*|"
+    r"totem\w*|"
+    r"roproduksiyon\w*|"
+    r"tablo(?:su|sunun|suna|sunda|sundan|lar|lari|larin|larinin|lara|larda|lardan|yu|ya|da|dan)?|"
+    # English depiction / relief / sculpture / iconography terms
+    r"reliefs?|"
+    r"carvings?|carved|"
+    r"engravings?|engraved|"
+    r"etched|etchings?|"
+    r"sculptures?|sculpted|"
+    r"statues?|statuettes?|"
+    r"depictions?|depicted|"
+    r"representations?|"
+    r"symbols?|symbolic|"
+    r"emblems?|"
+    r"icons?|iconograph\w*|"
+    r"fresco(?:es|s)?|"
+    r"mosaics?|"
+    r"murals?|"
+    r"paintings?|painted|"
+    r"drawings?|"
+    r"illustrations?|"
+    r"seals?|"
+    r"pillars?|"
+    r"monoliths?|"
+    r"art[ie]facts?"
+    r")\b"
+)
+
 
 def _extract_event_stem_tokens(stem: str) -> list[str]:
     folded = _fold_ascii_lower(stem)
@@ -754,6 +845,125 @@ def discover_event_sfx_library(sfx_root: Path | str) -> list[dict[str, Any]]:
     return discovered
 
 
+def _tail_context_window(clause: str, max_chars: int, max_words: int) -> str:
+    """Returns up to `max_words` trailing words within `max_chars` without slicing words."""
+    if not clause:
+        return ""
+    words = clause.split()
+    if not words:
+        return ""
+    picked: list[str] = []
+    char_len = 0
+    for tok in reversed(words):
+        extra = len(tok) + (1 if picked else 0)
+        if picked and (len(picked) >= max_words or (char_len + extra) > max_chars):
+            break
+        picked.append(tok)
+        char_len += extra
+    picked.reverse()
+    return " ".join(picked)
+
+
+def _head_context_window(clause: str, max_chars: int, max_words: int) -> str:
+    """Returns up to `max_words` leading words within `max_chars` without slicing words."""
+    if not clause:
+        return ""
+    words = clause.split()
+    if not words:
+        return ""
+    picked: list[str] = []
+    char_len = 0
+    for tok in words:
+        extra = len(tok) + (1 if picked else 0)
+        if picked and (len(picked) >= max_words or (char_len + extra) > max_chars):
+            break
+        picked.append(tok)
+        char_len += extra
+    return " ".join(picked)
+
+
+def find_depiction_or_motif_context(
+    text: str,
+    match_start: int | None = None,
+    match_end: int | None = None,
+    *,
+    max_chars: int = _DEPICTION_CONTEXT_WINDOW_CHARS,
+    max_words: int = _DEPICTION_CONTEXT_WINDOW_WORDS,
+) -> str | None:
+    """
+    v4.5.3 Universal Depiction / Relief / Sculpture / Motif Negative-Context Shield (TR + EN).
+    Checks ONLY within the same sentence and a tight local window (±60 chars / ±7 words,
+    respecting contrasting conjunctions) around `[match_start, match_end]` so live scenes
+    in separate sentences or clauses are never suppressed.
+    Returns the nearest matched depiction/motif token if found, else `None`.
+    """
+    raw = str(text or "")
+    if not raw:
+        return None
+
+    if match_start is None or match_end is None:
+        folded_all = _fold_ascii_lower(raw)
+        m_any = _DEPICTION_CONTEXT_RE.search(folded_all)
+        return m_any.group(0) if m_any else None
+
+    s_pos = max(0, min(len(raw), int(match_start)))
+    e_pos = max(s_pos, min(len(raw), int(match_end)))
+
+    # Restrict strictly to the enclosing sentence so distant sentences never leak context
+    sent_start = s_pos
+    while sent_start > 0 and raw[sent_start - 1] not in _SENTENCE_BOUNDARY_CHARS:
+        sent_start -= 1
+    sent_end = e_pos
+    while sent_end < len(raw) and raw[sent_end] not in _SENTENCE_BOUNDARY_CHARS:
+        sent_end += 1
+
+    sent = raw[sent_start:sent_end]
+    rel_start = s_pos - sent_start
+    rel_end = e_pos - sent_start
+
+    before_folded = _fold_ascii_lower(sent[:rel_start])
+    after_folded = _fold_ascii_lower(sent[rel_end:])
+
+    # Respect contrasting conjunctions ('ama/fakat/ancak/oysa/but/however/whereas')
+    before_parts = _CONTRAST_SPLIT_RE.split(before_folded)
+    before_clause = (before_parts[-1] if before_parts else before_folded).strip()
+    after_parts = _CONTRAST_SPLIT_RE.split(after_folded)
+    after_clause = (after_parts[0] if after_parts else after_folded).strip()
+
+    before_win = _tail_context_window(before_clause, max_chars=max_chars, max_words=max_words)
+    after_win = _head_context_window(after_clause, max_chars=max_chars, max_words=max_words)
+
+    best_hit: str | None = None
+    best_dist: int | None = None
+
+    if before_win:
+        last_before: re.Match[str] | None = None
+        for m_b in _DEPICTION_CONTEXT_RE.finditer(before_win):
+            last_before = m_b
+        if last_before is not None:
+            best_hit = last_before.group(0)
+            best_dist = len(before_win) - last_before.end()
+
+    if after_win:
+        first_after = _DEPICTION_CONTEXT_RE.search(after_win)
+        if first_after is not None:
+            after_dist = first_after.start()
+            if best_dist is None or after_dist < best_dist:
+                best_hit = first_after.group(0)
+                best_dist = after_dist
+
+    return best_hit
+
+
+def is_depiction_or_motif_context(
+    text: str,
+    match_start: int | None = None,
+    match_end: int | None = None,
+) -> bool:
+    """Returns True if `[match_start, match_end]` lies in an art/relief/motif/statue depiction context."""
+    return find_depiction_or_motif_context(text, match_start, match_end) is not None
+
+
 def _is_match_negated_in_sentence(sentence_folded: str, match_start: int, match_end: int) -> bool:
     """
     Negative-context shield (TR + EN):
@@ -793,10 +1003,15 @@ def _is_match_negated_in_sentence(sentence_folded: str, match_start: int, match_
     return False
 
 
-def match_event_in_text(text: str, terms: tuple[str, ...]) -> tuple[bool, int | None, str | None]:
+def match_event_in_text(
+    text: str,
+    terms: tuple[str, ...],
+    *,
+    event_id: str | None = None,
+) -> tuple[bool, int | None, str | None]:
     """
     Checks whether any concrete term in `terms` appears verbatim (word-boundary exact)
-    in `text` OUTSIDE of negative context.
+    in `text` OUTSIDE of negative or depiction/relief/motif context.
     Returns `(matched, char_pos, matched_term)`.
     """
     raw = str(text or "").strip()
@@ -807,6 +1022,7 @@ def match_event_in_text(text: str, terms: tuple[str, ...]) -> tuple[bool, int | 
     running_offset = 0
     best_pos: int | None = None
     best_term: str | None = None
+    logged_depiction_blocks: set[tuple[str, str]] = set()
 
     for sent in sentences:
         sent_folded = _fold_ascii_lower(sent)
@@ -817,6 +1033,18 @@ def match_event_in_text(text: str, terms: tuple[str, ...]) -> tuple[bool, int | 
                 pattern = re.compile(rf"\b{re.escape(term)}\b")
                 for m in pattern.finditer(sent_folded):
                     if _is_match_negated_in_sentence(sent_folded, m.start(), m.end()):
+                        continue
+                    depiction_hit = find_depiction_or_motif_context(sent_folded, m.start(), m.end())
+                    if depiction_hit is not None:
+                        label = str(event_id or term)
+                        log_key = (label, depiction_hit)
+                        if log_key not in logged_depiction_blocks:
+                            logged_depiction_blocks.add(log_key)
+                            print(
+                                f"[micro_sfx] Event '{label}' engellendi "
+                                f"(tasvir/kabartma bağlamı: '{depiction_hit}')",
+                                flush=True,
+                            )
                         continue
                     abs_pos = running_offset + m.start()
                     if best_pos is None or abs_pos < best_pos:
@@ -861,6 +1089,7 @@ def plan_event_sfx_events(
     Rules:
       - Exact concrete concept match in scene title or narration text ONLY.
       - Strict negative-context shield (never triggers on 'cami yok', 'ne bir cami var ne bir kilise', etc.).
+      - Strict depiction/relief/motif shield (never triggers on 'akbaba kabartması', 'aslan heykeli', 'carved eagle relief', etc.).
       - Max 1 event per scene.
       - Minimum `45.0s` cooldown between consecutive event SFX (anti-spam).
       - Subtle `-27.0 dB` level with smooth fades.
@@ -896,7 +1125,11 @@ def plan_event_sfx_events(
         # Find earliest concrete non-negated matching event concept in this scene (max 1 per scene)
         best_match: tuple[int, dict[str, Any], str] | None = None
         for entry in event_library:
-            matched, char_pos, matched_term = match_event_in_text(scene_text, tuple(entry.get("terms") or ()))
+            matched, char_pos, matched_term = match_event_in_text(
+                scene_text,
+                tuple(entry.get("terms") or ()),
+                event_id=str(entry.get("concept") or ""),
+            )
             if matched and char_pos is not None and matched_term is not None:
                 if best_match is None or char_pos < best_match[0]:
                     best_match = (char_pos, entry, matched_term)

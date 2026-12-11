@@ -1355,6 +1355,286 @@ def _flatten_transcript_words(transcript_words_or_segments: object) -> list[dict
     return words
 
 
+_SUBTITLE_WORD_TOKEN_RE = re.compile(r"[0-9A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]+")
+_ASS_TIMESTAMP_RE = re.compile(r"^\s*(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*$")
+_ASS_OVERRIDE_BLOCK_RE = re.compile(r"(\{[^}]*\})")
+_ASS_KARAOKE_TAG_RE = re.compile(r"\\(?:kf|ko|k|K)(\d+(?:\.\d+)?)")
+_ASS_DRAWING_TAG_RE = re.compile(r"\\p[1-9]\d*")
+_SRT_TIMESTAMP_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+)
+_SKIP_ASS_FALLBACK_STEMS: frozenset[str] = frozenset({
+    "chapters",
+    "chapter_titles",
+    "chapter_cards",
+    "chapters_1080p",
+})
+
+
+def _emit_folded_tokens_in_span(raw_text: str, start_sec: float, end_sec: float) -> list[dict]:
+    """
+    Tokenizes `raw_text` using Turkish-aware ASCII folding (`İ/I/ı/i/Ş/ş/Ğ/ğ/Ü/ü/Ö/ö/Ç/ç`)
+    and distributes `[start_sec, end_sec]` proportionally across the resulting words.
+    Output shape is 100% compatible with `_flatten_transcript_words_with_meta` and
+    `align_chapter_split_to_spoken_heading`.
+    """
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        return []
+    safe_start = max(0.0, float(start_sec))
+    safe_end = max(safe_start + 0.02, float(end_sec))
+    matches = list(_SUBTITLE_WORD_TOKEN_RE.finditer(cleaned))
+    if not matches:
+        return []
+
+    raw_items: list[tuple[str, str, int, int]] = []
+    for m in matches:
+        raw_tok = m.group(0)
+        folded = _fold_tr_ascii(raw_tok)
+        tok_clean = re.sub(r"[^a-z0-9]+", "", folded)
+        if tok_clean:
+            raw_items.append((tok_clean, raw_tok, m.start(), m.end()))
+    if not raw_items:
+        return []
+
+    if len(raw_items) == 1:
+        tok_clean, raw_tok, _, _ = raw_items[0]
+        return [{
+            "word": tok_clean,
+            "raw": raw_tok,
+            "punctuated_word": raw_tok,
+            "start": round(safe_start, 4),
+            "end": round(safe_end, 4),
+        }]
+
+    first_char = raw_items[0][2]
+    last_char = raw_items[-1][3]
+    char_span = max(1, last_char - first_char)
+    time_span = safe_end - safe_start
+    out: list[dict] = []
+    for tok_clean, raw_tok, c_start, c_end in raw_items:
+        w_start = safe_start + time_span * ((c_start - first_char) / float(char_span))
+        w_end = safe_start + time_span * ((c_end - first_char) / float(char_span))
+        w_end = max(w_start + 0.02, min(safe_end, w_end)) if w_start < safe_end else w_start + 0.02
+        out.append({
+            "word": tok_clean,
+            "raw": raw_tok,
+            "punctuated_word": raw_tok,
+            "start": round(w_start, 4),
+            "end": round(w_end, 4),
+        })
+    return out
+
+
+def _parse_ass_timestamp(ts: str) -> float | None:
+    """Converts ASS `H:MM:SS.cs` (or `.ccc`) timestamp to seconds."""
+    m = _ASS_TIMESTAMP_RE.match(str(ts or ""))
+    if not m:
+        return None
+    hours = int(m.group(1))
+    minutes = int(m.group(2))
+    seconds = int(m.group(3))
+    frac_str = m.group(4)
+    frac_val = int(frac_str) / float(10 ** len(frac_str))
+    return hours * 3600.0 + minutes * 60.0 + seconds + frac_val
+
+
+def _parse_ass_karaoke_dialogue(raw_text: str, start_sec: float, end_sec: float) -> list[dict]:
+    """
+    Parses a single ASS `Dialogue:` text containing karaoke tags (`\\k`, `\\kf`, `\\ko`, `\\K`)
+    into word-level timestamps, cleanly merging split syllables and splitting multi-word chunks.
+    """
+    parts = _ASS_OVERRIDE_BLOCK_RE.split(raw_text)
+    cur_t = float(start_sec)
+    pending_dur = 0.0
+    pieces: list[tuple[str, float, float]] = []
+
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("{") and part.endswith("}"):
+            k_matches = list(_ASS_KARAOKE_TAG_RE.finditer(part))
+            if k_matches:
+                # Flush silent lead-in karaoke tag if previous tag had no following text
+                if pending_dur > 0.0:
+                    cur_t += pending_dur
+                    pending_dur = 0.0
+                for km in k_matches:
+                    try:
+                        pending_dur += max(0.0, float(km.group(1)) / 100.0)
+                    except (TypeError, ValueError):
+                        continue
+            continue
+
+        norm_chunk = part.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+        if pending_dur > 0.0:
+            p_start = cur_t
+            p_end = cur_t + pending_dur
+            cur_t = p_end
+            pending_dur = 0.0
+        else:
+            p_start = cur_t
+            p_end = min(end_sec, cur_t + 0.12) if end_sec > cur_t else cur_t + 0.12
+        pieces.append((norm_chunk, p_start, max(p_start + 0.02, p_end)))
+
+    out: list[dict] = []
+    word_buf_chars: list[str] = []
+    word_buf_start: float | None = None
+    word_buf_end: float | None = None
+
+    def _flush_word_buf() -> None:
+        nonlocal word_buf_chars, word_buf_start, word_buf_end
+        if word_buf_chars and word_buf_start is not None and word_buf_end is not None:
+            joined = "".join(word_buf_chars).strip()
+            if joined:
+                out.extend(_emit_folded_tokens_in_span(joined, word_buf_start, word_buf_end))
+        word_buf_chars = []
+        word_buf_start = None
+        word_buf_end = None
+
+    for chunk_text, p_start, p_end in pieces:
+        if not chunk_text:
+            continue
+        if chunk_text.isspace():
+            _flush_word_buf()
+            continue
+
+        starts_ws = chunk_text[0].isspace()
+        ends_ws = chunk_text[-1].isspace()
+        if starts_ws:
+            _flush_word_buf()
+
+        non_ws_runs = list(re.finditer(r"\S+", chunk_text))
+        if not non_ws_runs:
+            _flush_word_buf()
+            continue
+
+        if len(non_ws_runs) == 1:
+            run_txt = non_ws_runs[0].group(0)
+            if word_buf_start is None:
+                word_buf_start = p_start
+            word_buf_end = max(word_buf_end or p_end, p_end)
+            word_buf_chars.append(run_txt)
+        else:
+            first_idx = non_ws_runs[0].start()
+            last_idx = non_ws_runs[-1].end()
+            c_span = max(1, last_idx - first_idx)
+            t_span = max(0.02, p_end - p_start)
+            for idx_r, rm in enumerate(non_ws_runs):
+                if idx_r > 0:
+                    _flush_word_buf()
+                r_start = p_start + t_span * ((rm.start() - first_idx) / float(c_span))
+                r_end = p_start + t_span * ((rm.end() - first_idx) / float(c_span))
+                if word_buf_start is None:
+                    word_buf_start = r_start
+                word_buf_end = max(word_buf_end or r_end, r_end)
+                word_buf_chars.append(rm.group(0))
+
+        if ends_ws:
+            _flush_word_buf()
+
+    _flush_word_buf()
+    return out
+
+
+def parse_ass_word_timestamps(ass_path: Path | str) -> list[dict]:
+    """
+    v4.5.3: Pure-stdlib ASS subtitle word-timestamp parser for chapter-heading alignment fallback.
+    Supports:
+      1. Belgesel Stüdyosu 3-layer `KineticTextActive` word-level ASS (`kinetic_subtitles.ass`),
+      2. Karaoke ASS (`{\\k...}`, `{\\kf...}`, `{\\ko...}`, `{\\K...}`),
+      3. Plain/styled `Dialogue:` ASS lines (proportional word timestamps across `[start, end]`).
+    Skips ASS vector drawings (`\\p1+`) and deduplicates identical layered text events.
+    Never raises on malformed or unreadable files (returns `[]`).
+    """
+    try:
+        p = Path(ass_path)
+        if not p.is_file() or p.stat().st_size <= 0:
+            return []
+        content = p.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    except Exception:
+        return []
+
+    start_idx = 1
+    end_idx = 2
+    style_idx = 3
+    text_idx = 9
+    in_events = False
+
+    parsed_rows: list[tuple[float, float, str, str]] = []
+    has_kinetic_active = False
+
+    for raw_line in content.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if line.startswith("[") and line.endswith("]"):
+            in_events = low == "[events]"
+            continue
+        if in_events and low.startswith("format:"):
+            cols = [c.strip().lower() for c in line.split(":", 1)[1].split(",")]
+            if "start" in cols and "end" in cols and "text" in cols:
+                start_idx = cols.index("start")
+                end_idx = cols.index("end")
+                text_idx = cols.index("text")
+                style_idx = cols.index("style") if "style" in cols else -1
+            continue
+        if not low.startswith("dialogue:"):
+            continue
+
+        body = line.split(":", 1)[1].lstrip()
+        fields = body.split(",", text_idx)
+        if len(fields) <= text_idx:
+            continue
+
+        s_sec = _parse_ass_timestamp(fields[start_idx])
+        e_sec = _parse_ass_timestamp(fields[end_idx])
+        if s_sec is None or e_sec is None:
+            continue
+        if not (math.isfinite(s_sec) and math.isfinite(e_sec)) or s_sec < 0.0:
+            continue
+        e_sec = max(s_sec + 0.02, e_sec)
+
+        style_name = fields[style_idx].strip().lower() if 0 <= style_idx < len(fields) else ""
+        raw_txt = fields[text_idx]
+        # Skip vector shape drawing commands (e.g. \p1 rounded capsules / pills)
+        if _ASS_DRAWING_TAG_RE.search(raw_txt):
+            continue
+        if style_name == "kinetictextactive":
+            has_kinetic_active = True
+        parsed_rows.append((s_sec, e_sec, style_name, raw_txt))
+
+    if not parsed_rows:
+        return []
+
+    # When 3-layer Belgesel Stüdyosu kinetic ASS is present, `KineticTextActive` carries the
+    # exact active spoken word per slice while `KineticTextBase` repeats inactive neighbor words.
+    if has_kinetic_active:
+        parsed_rows = [row for row in parsed_rows if row[2] == "kinetictextactive"]
+
+    words: list[dict] = []
+    seen_plain: set[tuple[int, int, str]] = set()
+    for s_sec, e_sec, _style_name, raw_txt in parsed_rows:
+        if _ASS_KARAOKE_TAG_RE.search(raw_txt):
+            words.extend(_parse_ass_karaoke_dialogue(raw_txt, s_sec, e_sec))
+            continue
+
+        plain = _ASS_OVERRIDE_BLOCK_RE.sub("", raw_txt)
+        plain = plain.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+        plain = re.sub(r"\s+", " ", plain).strip()
+        if not plain:
+            continue
+        dedup_key = (int(round(s_sec * 100)), int(round(e_sec * 100)), plain)
+        if dedup_key in seen_plain:
+            continue
+        seen_plain.add(dedup_key)
+        words.extend(_emit_folded_tokens_in_span(plain, s_sec, e_sec))
+
+    words.sort(key=lambda item: (item["start"], item["end"]))
+    return words
+
+
 def _parse_srt_to_segments(srt_path: Path) -> list[dict]:
     """Lightweight SRT parser producing segment dicts (`start`, `end`, `text`) for heading alignment fallback."""
     if not srt_path or not srt_path.is_file():
@@ -1363,9 +1643,6 @@ def _parse_srt_to_segments(srt_path: Path) -> list[dict]:
         content = srt_path.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     except OSError:
         return []
-    ts_re = re.compile(
-        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
-    )
     segs: list[dict] = []
     for block in re.split(r"\n\s*\n", content.strip()):
         lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
@@ -1374,7 +1651,7 @@ def _parse_srt_to_segments(srt_path: Path) -> list[dict]:
         ts_idx = -1
         m_ts = None
         for idx_l, ln in enumerate(lines[:3]):
-            m = ts_re.search(ln)
+            m = _SRT_TIMESTAMP_RE.search(ln)
             if m:
                 ts_idx = idx_l
                 m_ts = m
@@ -1383,10 +1660,39 @@ def _parse_srt_to_segments(srt_path: Path) -> list[dict]:
             continue
         s_sec = int(m_ts.group(1)) * 3600.0 + int(m_ts.group(2)) * 60.0 + int(m_ts.group(3)) + int(m_ts.group(4)) / 1000.0
         e_sec = int(m_ts.group(5)) * 3600.0 + int(m_ts.group(6)) * 60.0 + int(m_ts.group(7)) + int(m_ts.group(8)) / 1000.0
-        txt = " ".join(re.sub(r"<[^>]+>", "", ln) for ln in lines[ts_idx + 1 :]).strip()
+        cleaned_lines: list[str] = []
+        for ln in lines[ts_idx + 1 :]:
+            ln_clean = re.sub(r"<[^>]+>", "", ln)
+            ln_clean = _ASS_OVERRIDE_BLOCK_RE.sub("", ln_clean)
+            ln_clean = ln_clean.replace("\\N", " ").replace("\\n", " ").strip()
+            if ln_clean:
+                cleaned_lines.append(ln_clean)
+        txt = re.sub(r"\s+", " ", " ".join(cleaned_lines)).strip()
         if txt:
             segs.append({"start": s_sec, "end": max(s_sec + 0.1, e_sec), "text": txt})
     return segs
+
+
+def parse_srt_word_timestamps(srt_path: Path | str) -> list[dict]:
+    """
+    v4.5.3: Pure-stdlib SRT subtitle word-timestamp parser for chapter-heading alignment fallback.
+    Cleans HTML/style tags (`<i>`, `<b>`, `{...}`), folds Turkish characters, and distributes
+    proportional `start`/`end` word timestamps across each subtitle block.
+    Never raises on malformed or unreadable files (returns `[]`).
+    """
+    try:
+        p = Path(srt_path)
+        segs = _parse_srt_to_segments(p)
+    except Exception:
+        return []
+    if not segs:
+        return []
+
+    words: list[dict] = []
+    for seg in segs:
+        words.extend(_emit_folded_tokens_in_span(seg["text"], seg["start"], seg["end"]))
+    words.sort(key=lambda item: (item["start"], item["end"]))
+    return words
 
 
 def _merge_word_lists(primary: list[dict], secondary: list[dict]) -> list[dict]:
@@ -1440,21 +1746,105 @@ def _discover_transcript_json_paths(data: dict | None, base_dir: Path | None) ->
     return unique
 
 
+def _discover_subtitle_fallback_paths(
+    data: dict | None,
+    base_dir: Path | None,
+    *,
+    ext: str,
+    preferred_names: tuple[str, ...],
+    output_dir: Path | None = None,
+    explicit_paths: tuple[Path | None, ...] = (),
+    skip_stems: frozenset[str] = frozenset(),
+) -> list[Path]:
+    """
+    Returns deduplicated, priority-ordered subtitle fallback candidates (`*.ass` or `*.srt`)
+    across explicit paths, project/`timeline.json` directory, output directory, and common
+    subtitle subdirectories.
+    """
+    ext_low = ext.lower()
+    cand_files: list[Path] = []
+
+    for exp in explicit_paths:
+        if exp is not None and exp.suffix.lower() == ext_low:
+            cand_files.append(exp)
+
+    if isinstance(data, dict) and base_dir is not None:
+        keys = ("kineticSubtitlesFile", "subtitleFile") if ext_low == ".ass" else ("subtitleFile",)
+        for key in keys:
+            raw_name = str(data.get(key) or "").strip()
+            if raw_name and Path(raw_name).suffix.lower() == ext_low:
+                cand_files.append(resolve_asset_path(raw_name, base_dir))
+
+    search_dirs: list[Path] = []
+    if base_dir is not None:
+        search_dirs.extend([
+            base_dir,
+            base_dir / "subtitles",
+            base_dir / "output",
+        ])
+    if output_dir is not None:
+        search_dirs.append(output_dir)
+
+    seen_dirs: set[str] = set()
+    unique_dirs: list[Path] = []
+    for d in search_dirs:
+        try:
+            d_key = str(d.resolve())
+        except OSError:
+            d_key = str(d)
+        if d_key not in seen_dirs:
+            seen_dirs.add(d_key)
+            unique_dirs.append(d)
+
+    # First pass: exact preferred filenames (e.g. kinetic_subtitles.ass, subtitles.srt)
+    for d in unique_dirs:
+        for pref in preferred_names:
+            cand_files.append(d / pref)
+
+    # Second pass: any other matching `*.ass` / `*.srt` in those directories (deterministic order)
+    for d in unique_dirs:
+        if not d.exists() or not d.is_dir():
+            continue
+        try:
+            entries = sorted(d.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file() or entry.suffix.lower() != ext_low:
+                continue
+            if entry.stem.lower() in skip_stems:
+                continue
+            cand_files.append(entry)
+
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for p in cand_files:
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return unique
+
+
 def _load_project_transcript_for_alignment(
     data: dict | None,
     base_dir: Path | None,
     subtitle_path: Path | None = None,
+    kinetic_path: Path | None = None,
+    output_dir: Path | None = None,
 ) -> dict | None:
     """
-    v4.4-D: Automatically discovers and merges word-level transcript timing from:
-      1. Inline `timeline.json` (`transcript`, `transcriptData`, `words`, `transcriptWords`,
-         `scenes[].words`, `segments`, `transcriptSegments`).
-      2. Project `transcript.json` on disk (Deepgram `results.channels[0].alternatives[0].words`,
-         direct `words`, `segments[].words`, etc.) in `base_dir`, `base_dir/transcript/`,
-         `base_dir/audio/`, or `base_dir.parent/`.
-      3. `.srt` subtitle fallback if neither yields words.
-    Always checks `transcript.json` on disk even when inline `timeline.json` has partial/coarse
-    data, preferring/merging the more complete word-level source.
+    v4.4-D + v4.5.3: 3-tier automatic word-timestamp discovery chain for spoken chapter alignment:
+      1. Priority 1 (Primary): Inline `timeline.json` words & project `transcript.json` on disk
+         (Deepgram `results.channels[0].alternatives[0].words`, direct `words`, `segments[].words`).
+      2. Priority 2 (Fallback A): `kinetic_subtitles.ass` (or other `*.ass` in project/output dir),
+         supporting Belgesel Stüdyosu `KineticTextActive`, karaoke (`\\k/\\kf/\\ko/\\K`), and plain ASS.
+      3. Priority 3 (Fallback B): `subtitles.srt` (or other `*.srt` in project/output dir).
+    Always preserves Priority 1 (`transcript.json`) whenever available and never crashes on
+    missing/corrupted fallback subtitle files.
     """
     inline_words: list[dict] = []
     inline_is_word_level = False
@@ -1510,12 +1900,55 @@ def _load_project_transcript_for_alignment(
     if inline_words:
         return {"words": inline_words, "source": "timeline.json"}
 
-    if subtitle_path is not None and subtitle_path.is_file():
-        srt_segs = _parse_srt_to_segments(subtitle_path)
-        if srt_segs:
-            srt_words, _, _ = _flatten_transcript_words_with_meta({"segments": srt_segs})
-            if srt_words:
-                return {"words": srt_words, "source": subtitle_path.name}
+    # Priority 2 (Fallback A): `kinetic_subtitles.ass` or other `*.ass` subtitle file
+    ass_candidates = _discover_subtitle_fallback_paths(
+        data=data,
+        base_dir=base_dir,
+        ext=".ass",
+        preferred_names=("kinetic_subtitles.ass",),
+        output_dir=output_dir,
+        explicit_paths=(kinetic_path, subtitle_path),
+        skip_stems=_SKIP_ASS_FALLBACK_STEMS,
+    )
+    for ass_cand in ass_candidates:
+        try:
+            if not ass_cand.is_file() or ass_cand.stat().st_size <= 0:
+                continue
+            ass_words = parse_ass_word_timestamps(ass_cand)
+        except Exception:
+            continue
+        if ass_words:
+            print(
+                f"[ChapterAlign] transcript.json yok; yedek altyazıdan kelime zamanları yüklendi: "
+                f"{ass_cand.name} ({len(ass_words)} kelime)",
+                flush=True,
+            )
+            return {"words": ass_words, "source": ass_cand.name}
+
+    # Priority 3 (Fallback B): `subtitles.srt` or other `*.srt` subtitle file
+    srt_candidates = _discover_subtitle_fallback_paths(
+        data=data,
+        base_dir=base_dir,
+        ext=".srt",
+        preferred_names=("subtitles.srt",),
+        output_dir=output_dir,
+        explicit_paths=(subtitle_path,),
+    )
+    for srt_cand in srt_candidates:
+        try:
+            if not srt_cand.is_file() or srt_cand.stat().st_size <= 0:
+                continue
+            srt_words = parse_srt_word_timestamps(srt_cand)
+        except Exception:
+            continue
+        if srt_words:
+            print(
+                f"[ChapterAlign] transcript.json yok; yedek altyazıdan kelime zamanları yüklendi: "
+                f"{srt_cand.name} ({len(srt_words)} kelime)",
+                flush=True,
+            )
+            return {"words": srt_words, "source": srt_cand.name}
+
     return None
 
 
@@ -1594,11 +2027,12 @@ def align_chapter_split_to_spoken_heading(
     chapter_num: int | None = None,
     base_dir: Path | str | None = None,
     timeline_path: Path | str | None = None,
+    output_dir: Path | str | None = None,
 ) -> dict:
     """
-    v4.4-D Universal Root Fix for Spoken Chapter-Heading Pause Alignment:
-      1. Auto-discovers `transcript.json` (Deepgram, direct words, segments[].words) if
-         `transcript_words_or_segments` is missing/sparse and `base_dir`/`timeline_path` is available.
+    v4.4-D + v4.5.3 Universal Root Fix for Spoken Chapter-Heading Pause Alignment:
+      1. Auto-discovers word timestamps in 3 tiers (`transcript.json` -> `kinetic_subtitles.ass`/
+         `*.ass` -> `subtitles.srt`/`*.srt`) when `base_dir`/`timeline_path`/`output_dir` is available.
       2. Turkish-aware normalization (`İ->i, I->ı`) + ASCII fold + structural prefix & stopword strip.
       3. Asymmetric expanded window `[raw_start - 12.0s, raw_start + 35.0s]`.
       4. Tiered matching:
@@ -1622,13 +2056,18 @@ def align_chapter_split_to_spoken_heading(
         resolved_base = Path(timeline_path).resolve().parent
     elif base_dir is not None:
         resolved_base = Path(base_dir).resolve()
+    resolved_out_dir: Path | None = Path(output_dir).resolve() if output_dir is not None else None
 
     effective_transcript = transcript_words_or_segments
-    if resolved_base is not None:
+    if resolved_base is not None or resolved_out_dir is not None:
         inline_dict = effective_transcript if isinstance(effective_transcript, dict) else (
             {"words": effective_transcript} if isinstance(effective_transcript, list) else None
         )
-        discovered = _load_project_transcript_for_alignment(inline_dict, resolved_base)
+        discovered = _load_project_transcript_for_alignment(
+            inline_dict,
+            resolved_base,
+            output_dir=resolved_out_dir,
+        )
         if discovered is not None:
             effective_transcript = discovered
 
@@ -8246,10 +8685,13 @@ def main() -> None:
     # v3.8-B + v4.2-A + v4.2-C + v4.2-G + v4.4-A: Compute zero-drift smart transition plan
     # (start/after_hook intro + spoken-heading chapter pause alignment + silence-valley audio split snapping)
     raw_chapter_titles = data.get("chapterTitles") if isinstance(data.get("chapterTitles"), list) else None
+    align_output_dir = Path(args.output).resolve().parent if args.output else None
     project_transcript_for_align = _load_project_transcript_for_alignment(
         data=data,
         base_dir=base_dir,
         subtitle_path=subtitle_path if subtitle_path.exists() else None,
+        kinetic_path=kinetic_path if (kinetic_path is not None and kinetic_path.exists()) else None,
+        output_dir=align_output_dir,
     )
     transition_plan = compute_zero_drift_transition_plan(
         scenes=scenes,
@@ -8884,7 +9326,7 @@ def main() -> None:
                 prep_pct_end = 12.0
                 prep_progress_tracker = ThreePhaseProgressTracker(
                     total_scenes=max(1, len(scene_meta)),
-                    total_video_sec=sum(float(sm.get('timeline_f') or 0) for sm in scene_meta) / float(fps),
+                    total_video_sec=total_video_sec,
                     ema_window=8,
                     prep_end_pct=prep_pct_end,
                 )
