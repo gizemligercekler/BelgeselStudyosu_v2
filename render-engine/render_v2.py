@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -53,6 +54,9 @@ os.environ["OPENCV_FOR_THREADS_NUM"] = "1"
 
 WINDOWS_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_AWAYMODE_REQUIRED = 0x00000040
 DEFAULT_RUN_CMD_TIMEOUT_SEC = 600.0
 DEFAULT_FFPROBE_TIMEOUT_SEC = 60.0
 DEFAULT_LOUDNORM_TIMEOUT_SEC = 600.0
@@ -64,6 +68,141 @@ def get_subprocess_priority_kwargs(platform_name: str | None = None) -> dict[str
     if plat == "nt":
         return {"creationflags": WINDOWS_BELOW_NORMAL_PRIORITY_CLASS | WINDOWS_CREATE_NO_WINDOW}
     return {}
+
+
+class WindowsRenderAwakeGuard:
+    """
+    v4.5.4 Windows Uyku & Modern Standby Suspend Kalkani (Saf stdlib ctypes).
+
+    Uzun sureli penceresiz (CREATE_NO_WINDOW) final render sirasinda Windows 11
+    Modern Standby / Desktop Activity Moderator (DAM) tarafindan python.exe
+    surecinin WaitReason=Suspended durumuna dondurulmasını engeller.
+    Ekranin dinlenmesine izin verir; yalnizca sistemi ve render surecini uyanik tutar.
+    """
+
+    ES_CONTINUOUS = ES_CONTINUOUS
+    ES_SYSTEM_REQUIRED = ES_SYSTEM_REQUIRED
+    ES_AWAYMODE_REQUIRED = ES_AWAYMODE_REQUIRED
+
+    def __init__(
+        self,
+        platform_name: str | None = None,
+        set_state_fn: Callable[[int], int] | None = None,
+        heartbeat_interval_sec: float = 45.0,
+    ) -> None:
+        self._platform = platform_name if platform_name is not None else sys.platform
+        self._set_state_fn = set_state_fn
+        self._heartbeat_interval_sec = max(0.001, float(heartbeat_interval_sec))
+        self._resolved_fn: Callable[[int], int] | None = None
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active = False
+        self._mode_label = ""
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def thread(self) -> threading.Thread | None:
+        return self._thread
+
+    def _resolve_set_state_fn(self) -> Callable[[int], int]:
+        if self._set_state_fn is not None:
+            return self._set_state_fn
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        fn = kernel32.SetThreadExecutionState
+        try:
+            fn.argtypes = [ctypes.c_uint]
+            fn.restype = ctypes.c_uint
+        except Exception:
+            pass
+        return fn
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.wait(self._heartbeat_interval_sec):
+            fn = self._resolved_fn
+            if fn is None:
+                break
+            try:
+                fn(self.ES_SYSTEM_REQUIRED)
+            except Exception:
+                pass
+
+    def __enter__(self) -> "WindowsRenderAwakeGuard":
+        self._active = False
+        self._mode_label = ""
+        self._resolved_fn = None
+        self._thread = None
+        self._stop_event.clear()
+
+        if self._platform != "win32":
+            return self
+
+        try:
+            fn = self._resolve_set_state_fn()
+            self._resolved_fn = fn
+            primary_flags = (
+                self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED | self.ES_AWAYMODE_REQUIRED
+            )
+            res = fn(primary_flags)
+            if res:
+                self._active = True
+                self._mode_label = "ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED"
+            else:
+                fallback_flags = self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED
+                fallback_res = fn(fallback_flags)
+                if fallback_res:
+                    self._active = True
+                    self._mode_label = "ES_SYSTEM_REQUIRED"
+                else:
+                    print(
+                        "[POWER] Uyarı: Windows uyku/suspend kalkanı etkinleştirilemedi "
+                        "(SetThreadExecutionState=0); render devam ediyor.",
+                        flush=True,
+                    )
+                    return self
+
+            self._thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="WindowsRenderAwakeGuard",
+                daemon=True,
+            )
+            self._thread.start()
+            print(
+                f"[POWER] Windows uyku/suspend kalkanı aktif ({self._mode_label})",
+                flush=True,
+            )
+        except Exception as exc:
+            self._active = False
+            self._resolved_fn = None
+            print(
+                f"[POWER] Uyarı: Windows uyku/suspend kalkanı başlatılamadı ({exc}); "
+                "render devam ediyor.",
+                flush=True,
+            )
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self._stop_event.set()
+        if self._thread is not None:
+            try:
+                self._thread.join(timeout=2.0)
+            except Exception:
+                pass
+
+        if self._active and self._resolved_fn is not None:
+            try:
+                self._resolved_fn(self.ES_CONTINUOUS)
+                print("[POWER] Windows güç yönetimi normale döndürüldü.", flush=True)
+            except Exception as exc:
+                print(
+                    f"[POWER] Uyarı: Windows güç yönetimi normale döndürülemedi ({exc}).",
+                    flush=True,
+                )
+            finally:
+                self._active = False
+        return False
 
 
 def configure_opencv_single_thread(cv2_mod) -> dict[str, bool | int]:
@@ -8272,7 +8411,11 @@ def main() -> None:
         help="Onceki _belgesel_render_tmp/resume_manifest.json checkpoint'inden kaldigi yerden devam et.",
     )
     args = parser.parse_args()
+    with WindowsRenderAwakeGuard():
+        _run_render_main(args)
 
+
+def _run_render_main(args: argparse.Namespace) -> None:
     script_dir = Path(__file__).resolve().parent
     repo_root_dir = script_dir.parent
     repo_sfx_dir = repo_root_dir / "assets" / "sfx"
