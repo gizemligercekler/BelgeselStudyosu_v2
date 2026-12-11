@@ -8884,7 +8884,7 @@ def main() -> None:
                 prep_pct_end = 12.0
                 prep_progress_tracker = ThreePhaseProgressTracker(
                     total_scenes=max(1, len(scene_meta)),
-                    total_video_sec=total_video_sec,
+                    total_video_sec=sum(float(sm.get('timeline_f') or 0) for sm in scene_meta) / float(fps),
                     ema_window=8,
                     prep_end_pct=prep_pct_end,
                 )
