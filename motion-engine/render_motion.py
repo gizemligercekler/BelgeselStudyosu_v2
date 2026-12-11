@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import ctypes
 import errno
 import hashlib
 import json
@@ -47,10 +48,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Ensure ASCII/UTF-8 safe console output on Windows (cp1254/cp1252 safe)
 if hasattr(sys.stdout, "reconfigure"):
@@ -71,6 +73,145 @@ FPS = 30
 JPEG_QUALITY = 88
 MIN_VALID_MP4_BYTES = 10_000
 MAX_EMBED_IMAGE_BYTES = 35 * 1024 * 1024  # 35 MB guard for huge raw files
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_AWAYMODE_REQUIRED = 0x00000040
+
+
+class WindowsRenderAwakeGuard:
+    """
+    v4.6.1 Windows Uyku & Modern Standby Suspend Kalkani (Saf stdlib ctypes).
+
+    Uzun sureli penceresiz animasyon renderi sirasinda Windows 11 Modern Standby /
+    Desktop Activity Moderator (DAM) tarafindan surecin suspend edilmesini engeller.
+    Ekranin dinlenmesine izin verir (ES_DISPLAY_REQUIRED eklenmez); yalnizca sistemi
+    ve render surecini uyanik tutar.
+    """
+
+    ES_CONTINUOUS = ES_CONTINUOUS
+    ES_SYSTEM_REQUIRED = ES_SYSTEM_REQUIRED
+    ES_AWAYMODE_REQUIRED = ES_AWAYMODE_REQUIRED
+
+    def __init__(
+        self,
+        platform_name: str | None = None,
+        set_state_fn: Callable[[int], int] | None = None,
+        heartbeat_interval_sec: float = 45.0,
+    ) -> None:
+        self._platform = platform_name if platform_name is not None else sys.platform
+        self._set_state_fn = set_state_fn
+        self._heartbeat_interval_sec = max(0.001, float(heartbeat_interval_sec))
+        self._resolved_fn: Callable[[int], int] | None = None
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active = False
+        self._mode_label = ""
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def thread(self) -> threading.Thread | None:
+        return self._thread
+
+    def _resolve_set_state_fn(self) -> Callable[[int], int]:
+        if self._set_state_fn is not None:
+            return self._set_state_fn
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        fn = kernel32.SetThreadExecutionState
+        try:
+            fn.argtypes = [ctypes.c_uint]
+            fn.restype = ctypes.c_uint
+        except Exception:
+            pass
+        return fn
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.wait(self._heartbeat_interval_sec):
+            fn = self._resolved_fn
+            if fn is None:
+                break
+            try:
+                fn(self.ES_SYSTEM_REQUIRED)
+            except Exception:
+                pass
+
+    def __enter__(self) -> "WindowsRenderAwakeGuard":
+        self._active = False
+        self._mode_label = ""
+        self._resolved_fn = None
+        self._thread = None
+        self._stop_event.clear()
+
+        if self._platform != "win32":
+            return self
+
+        try:
+            fn = self._resolve_set_state_fn()
+            self._resolved_fn = fn
+            primary_flags = (
+                self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED | self.ES_AWAYMODE_REQUIRED
+            )
+            res = fn(primary_flags)
+            if res:
+                self._active = True
+                self._mode_label = "ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED"
+            else:
+                fallback_flags = self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED
+                fallback_res = fn(fallback_flags)
+                if fallback_res:
+                    self._active = True
+                    self._mode_label = "ES_SYSTEM_REQUIRED"
+                else:
+                    print(
+                        "[POWER] Uyarı: Windows uyku/suspend kalkanı etkinleştirilemedi "
+                        "(SetThreadExecutionState=0); animasyon render devam ediyor.",
+                        flush=True,
+                    )
+                    return self
+
+            self._thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="WindowsRenderAwakeGuard",
+                daemon=True,
+            )
+            self._thread.start()
+            print(
+                f"[POWER] Windows uyku/suspend kalkanı aktif ({self._mode_label})",
+                flush=True,
+            )
+        except Exception as exc:
+            self._active = False
+            self._resolved_fn = None
+            print(
+                f"[POWER] Uyarı: Windows uyku/suspend kalkanı başlatılamadı ({exc}); "
+                "animasyon render devam ediyor.",
+                flush=True,
+            )
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self._stop_event.set()
+        if self._thread is not None:
+            try:
+                self._thread.join(timeout=2.0)
+            except Exception:
+                pass
+
+        if self._active and self._resolved_fn is not None:
+            try:
+                self._resolved_fn(self.ES_CONTINUOUS)
+                print("[POWER] Windows güç yönetimi normale döndürüldü.", flush=True)
+            except Exception as exc:
+                print(
+                    f"[POWER] Uyarı: Windows güç yönetimi normale döndürülemedi ({exc}).",
+                    flush=True,
+                )
+            finally:
+                self._active = False
+        return False
 
 ENGINE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ENGINE_DIR.parent
@@ -2168,13 +2309,15 @@ def main() -> int:
 
     try:
         if args.timeline:
-            return run_batch_mode(args)
+            with WindowsRenderAwakeGuard():
+                return run_batch_mode(args)
 
         if not args.out or args.duration is None or (not args.template and not args.custom_html):
             parser.error(
                 "Provide either --timeline <timeline.json> OR (--template/--custom-html + --duration + --out)."
             )
-        return run_single_mode(args)
+        with WindowsRenderAwakeGuard():
+            return run_single_mode(args)
     except Exception as exc:
         safe_log("ERR", f"{exc.__class__.__name__}: {exc}")
         return 1

@@ -143,10 +143,12 @@ export const TopBar: React.FC<TopBarProps> = ({
     }
   }, []);
 
+  const hasProjectActions = Boolean(onSwitchProject || onStartNewProject);
+
   useEffect(() => {
-    if (!onSwitchProject && !onStartNewProject) return;
+    if (!hasProjectActions) return;
     void refreshProjectsList({ silent: true });
-  }, [projectSlug, projectsRefreshNonce, onSwitchProject, onStartNewProject, refreshProjectsList]);
+  }, [projectSlug, projectsRefreshNonce, hasProjectActions, refreshProjectsList]);
 
   useEffect(() => {
     if (!projectsMenuOpen) return;

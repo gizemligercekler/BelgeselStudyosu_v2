@@ -12973,6 +12973,997 @@ async function ensureAmbienceDirectoryReady(): Promise<void> {
   }
 }
 
+export interface MotionBatchRenderedScene {
+  id?: string;
+  orderNumber: number;
+  template: string;
+  renderedPath: string;
+  previewUrl: string;
+  videoClips: Array<{ path: string; durationSec?: number }>;
+  status: 'ready' | 'pending' | 'error';
+}
+
+export interface MotionBatchFailedItem {
+  sceneId?: string;
+  orderNumber: number;
+  label: string;
+  error: string;
+}
+
+export interface MotionBatchJobState {
+  projectSlug: string;
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'error';
+  total: number;
+  alreadyReadyCount: number;
+  pendingTotal: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  concurrency: number;
+  percent: number;
+  etaSeconds: number | null;
+  activeLabels: string[];
+  lastCompletedLabel: string | null;
+  counterLabel: string;
+  renderedScenes: MotionBatchRenderedScene[];
+  failedItems: MotionBatchFailedItem[];
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface MotionBatchSceneTask {
+  id: string;
+  orderNumber: number;
+  label: string;
+  template: string;
+  sceneKey: string;
+}
+
+export interface MotionBatchWorkerOutput {
+  renderedScenes: Array<{
+    id?: string;
+    orderNumber: number;
+    template: string;
+    renderedPath: string;
+    videoClips: Array<{ path: string; durationSec?: number }>;
+    status: 'ready' | 'pending' | 'error';
+  }>;
+  visionGroundedPatches?: Map<string, { callouts: unknown[]; guideEnabled: boolean }>;
+}
+
+export interface MotionBatchWorkerContext {
+  keyPool?: string[];
+  llmConfig?: ResolvedLlmRequestConfig;
+  prioritizeFirstKey?: boolean;
+}
+
+export type MotionBatchSceneWorker = (params: {
+  projectSlug: string;
+  projectDir: string;
+  timelinePath: string;
+  task: MotionBatchSceneTask;
+  force: boolean;
+  signal: AbortSignal;
+  workerContext?: MotionBatchWorkerContext;
+}) => Promise<MotionBatchWorkerOutput>;
+
+export interface CreateMotionBatchManagerOptions {
+  projectsRootOverride?: string;
+  concurrency?: number;
+  worker?: MotionBatchSceneWorker;
+  ensureMotionEngineScript?: () => Promise<void>;
+  resolveProjectImageAbsPath?: (projectDir: string, rawPath: unknown) => string | null;
+  loadLocalImageForVision?: (
+    absPath: string
+  ) => Promise<{ mimeType: string; data: string } | null>;
+}
+
+const MOTION_BATCH_MIN_VALID_MP4_BYTES = 10_000;
+const DEFAULT_MOTION_BATCH_CONCURRENCY = 3;
+
+function sanitizeMotionBatchFilenameToken(raw: string): string {
+  return (
+    String(raw || 'motion')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .toLowerCase()
+      .slice(0, 48) || 'motion'
+  );
+}
+
+function formatMotionBatchCounterLabel(
+  completed: number,
+  total: number,
+  concurrency: number
+): string {
+  const safeTotal = Math.max(0, Math.round(total));
+  const safeCompleted = Math.max(
+    0,
+    Math.min(safeTotal || Math.round(completed), Math.round(completed))
+  );
+  const pct =
+    safeTotal === 0
+      ? 100
+      : Math.min(100, Math.max(0, Math.round((safeCompleted / safeTotal) * 100)));
+  const safeConc = Math.max(1, Math.round(concurrency));
+  return `${safeCompleted} / ${safeTotal} · %${pct} · ${safeConc} paralel`;
+}
+
+function buildMotionBatchPreviewUrl(projectSlug: string, renderedPath: string): string {
+  const norm = renderedPath.replace(/\\/g, '/');
+  const relFromMedia = norm.startsWith('media/') ? norm.slice('media/'.length) : norm;
+  const encodedSub = relFromMedia
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `/api/projects/${encodeURIComponent(projectSlug)}/media/${encodedSub}`;
+}
+
+function createIdleMotionBatchJob(projectSlug: string): MotionBatchJobState {
+  return {
+    projectSlug,
+    status: 'idle',
+    total: 0,
+    alreadyReadyCount: 0,
+    pendingTotal: 0,
+    completed: 0,
+    succeeded: 0,
+    failed: 0,
+    concurrency: DEFAULT_MOTION_BATCH_CONCURRENCY,
+    percent: 0,
+    etaSeconds: null,
+    activeLabels: [],
+    lastCompletedLabel: null,
+    counterLabel: formatMotionBatchCounterLabel(0, 0, DEFAULT_MOTION_BATCH_CONCURRENCY),
+    renderedScenes: [],
+    failedItems: [],
+    error: null,
+    startedAt: null,
+    finishedAt: null,
+  };
+}
+
+function cloneMotionBatchJob(job: MotionBatchJobState): MotionBatchJobState {
+  return {
+    ...job,
+    activeLabels: [...job.activeLabels],
+    renderedScenes: job.renderedScenes.map((r) => ({
+      ...r,
+      videoClips: Array.isArray(r.videoClips) ? r.videoClips.map((c) => ({ ...c })) : [],
+    })),
+    failedItems: job.failedItems.map((f) => ({ ...f })),
+  };
+}
+
+async function materializeInlineMotionHtmlInTimeline(
+  projectDir: string,
+  timelineObj: Record<string, unknown>
+): Promise<void> {
+  if (!Array.isArray(timelineObj.scenes)) return;
+  for (let idx = 0; idx < timelineObj.scenes.length; idx++) {
+    const sc = timelineObj.scenes[idx] as Record<string, unknown> | null;
+    if (!sc || typeof sc !== 'object') continue;
+    const ms = sc.motionSpec as Record<string, unknown> | undefined;
+    if (ms && typeof ms === 'object' && typeof ms.inlineHtml === 'string' && ms.inlineHtml.trim()) {
+      const rawToken = String(sc.id ?? sc.orderNumber ?? idx + 1).trim();
+      const safeId =
+        rawToken
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 48) || `scene_${idx + 1}`;
+      const htmlFilename = `custom_${safeId}.html`;
+      const htmlTarget = resolveSafePathWithin(projectDir, 'media/motion', htmlFilename);
+      if (htmlTarget) {
+        await fsp.mkdir(path.dirname(htmlTarget), { recursive: true });
+        await fsp.writeFile(htmlTarget, sanitizeCustomMotionHtml(ms.inlineHtml), 'utf-8');
+        ms.template = 'custom_html';
+        ms.customHtmlPath = `media/motion/${htmlFilename}`;
+        delete ms.inlineHtml;
+      }
+    }
+  }
+}
+
+async function findExistingReadyMotionMp4OnDisk(
+  projectDir: string,
+  scene: Record<string, unknown>,
+  orderNumber: number
+): Promise<string | null> {
+  const ms = (
+    scene.motionSpec && typeof scene.motionSpec === 'object' && !Array.isArray(scene.motionSpec)
+      ? scene.motionSpec
+      : {}
+  ) as Record<string, unknown>;
+  const candidates: string[] = [];
+
+  const pushIfMp4 = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const cleaned = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleaned || !cleaned.toLowerCase().endsWith('.mp4')) return;
+    candidates.push(cleaned.startsWith('media/') ? cleaned : `media/${cleaned}`);
+  };
+
+  pushIfMp4(ms.renderedPath);
+  pushIfMp4(scene.filename);
+  if (Array.isArray(scene.videoClips)) {
+    for (const clip of scene.videoClips) {
+      if (clip && typeof clip === 'object') {
+        pushIfMp4((clip as { path?: unknown }).path);
+      }
+    }
+  }
+
+  const customHtmlPath = typeof ms.customHtmlPath === 'string' ? ms.customHtmlPath.trim() : '';
+  const templateName = String(ms.template || 'highlighter_doc').trim() || 'highlighter_doc';
+  const token = sanitizeMotionBatchFilenameToken(
+    customHtmlPath ? path.parse(customHtmlPath).name : templateName
+  );
+  candidates.push(`media/motion/${String(orderNumber).padStart(2, '0')}_${token}.mp4`);
+
+  const seen = new Set<string>();
+  for (const relPath of candidates) {
+    if (seen.has(relPath)) continue;
+    seen.add(relPath);
+    const absPath = resolveSafePathWithin(projectDir, relPath);
+    if (!absPath) continue;
+    try {
+      const stat = await fsp.stat(absPath);
+      if (stat.isFile() && stat.size > MOTION_BATCH_MIN_VALID_MP4_BYTES) {
+        return relPath;
+      }
+    } catch {
+      // ignore missing file
+    }
+  }
+  return null;
+}
+
+export function createMotionBatchManager(options?: CreateMotionBatchManagerOptions) {
+  const projectsRoot = path.resolve(options?.projectsRootOverride || PROJECTS_ROOT);
+  const maxConcurrency = Math.max(
+    1,
+    Math.round(options?.concurrency ?? DEFAULT_MOTION_BATCH_CONCURRENCY)
+  );
+  const jobs = new Map<string, MotionBatchJobState>();
+  const abortControllers = new Map<string, AbortController>();
+  const runningPromises = new Map<string, Promise<MotionBatchJobState>>();
+
+  const defaultSceneWorker: MotionBatchSceneWorker = async ({
+    projectSlug,
+    projectDir,
+    timelinePath,
+    task,
+    force,
+    signal,
+    workerContext,
+  }) => {
+    if (signal.aborted) {
+      const abortErr = new Error('Toplu animasyon render iptal edildi.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    let isolatedTmpDir: string | null = null;
+    try {
+      const snapshotTimelineObj = await withProjectTimelineLock(projectSlug, async () => {
+        return await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+      });
+
+      const safeReqToken =
+        task.sceneKey
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 40) || `scene_${task.orderNumber}`;
+      isolatedTmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), `motion_batch_${safeReqToken}_`));
+      const snapshotTimelinePath = path.join(isolatedTmpDir, 'timeline_snapshot.json');
+      const resultJsonPath = path.join(isolatedTmpDir, 'render_result.json');
+
+      const visionGroundedPatches = new Map<
+        string,
+        { callouts: unknown[]; guideEnabled: boolean }
+      >();
+
+      if (
+        workerContext &&
+        options?.resolveProjectImageAbsPath &&
+        options?.loadLocalImageForVision &&
+        Array.isArray(workerContext.keyPool) &&
+        hasActiveLlmBackend(workerContext.keyPool, workerContext.llmConfig)
+      ) {
+        try {
+          const resolvedWorkerLlmConfig =
+            workerContext.llmConfig || resolveLlmConfigFromRequest();
+          const preScenes = Array.isArray(snapshotTimelineObj.scenes)
+            ? (snapshotTimelineObj.scenes as Array<Record<string, unknown>>)
+            : [];
+          const llmInvoker = createDefaultCuratorLlmInvoker({
+            keyPool: workerContext.keyPool,
+            requestedModel: 'gemini-4-hydrogen',
+            llmConfig: resolvedWorkerLlmConfig,
+            prioritizeFirstKey: Boolean(workerContext.prioritizeFirstKey),
+            allowVisionGeminiFallback: true,
+          });
+
+          for (let i = 0; i < preScenes.length; i++) {
+            if (signal.aborted) break;
+            const sc = preScenes[i];
+            if (!sc || sc.mediaType !== 'motion_graphic') continue;
+            const orderNumber = Number(sc.orderNumber) || i + 1;
+            const matches =
+              String(sc.id || '').trim() === task.sceneKey ||
+              String(orderNumber) === task.sceneKey ||
+              `scene_${orderNumber}` === task.sceneKey;
+            if (!matches) continue;
+
+            const ms = sc.motionSpec as Record<string, unknown> | undefined;
+            if (!ms || String(ms.template || '').trim().toLowerCase() !== 'annotated_photo') {
+              continue;
+            }
+            const msData = (
+              ms.data && typeof ms.data === 'object' && !Array.isArray(ms.data) ? ms.data : {}
+            ) as Record<string, unknown>;
+            if (msData.visionGrounded === true) continue;
+
+            const candidateImagePaths = [
+              msData.imagePath,
+              msData.backgroundImage,
+              ms.imagePath,
+              ms.backgroundImage,
+              typeof sc.filename === 'string' && /\.(?:jpg|jpeg|png|webp)$/i.test(sc.filename)
+                ? sc.filename
+                : '',
+            ];
+            let absImgPath: string | null = null;
+            for (const cand of candidateImagePaths) {
+              absImgPath = options.resolveProjectImageAbsPath(projectDir, cand);
+              if (absImgPath) break;
+            }
+            if (!absImgPath) continue;
+
+            try {
+              const imgPayload = await options.loadLocalImageForVision(absImgPath);
+              if (!imgPayload || signal.aborted) continue;
+              const narration = String(
+                sc.matchedExcerpt || sc.transcriptSnippet || sc.cleanTitle || sc.title || ''
+              ).trim();
+              const grounded = await groundAnnotatedPhotoCallouts({
+                imageBase64: imgPayload.data,
+                imageMimeType: imgPayload.mimeType,
+                narration,
+                title: String(msData.title || sc.cleanTitle || sc.title || '').trim(),
+                era: String(msData.badge || sc.era || '').trim(),
+                existingCallouts: Array.isArray(msData.callouts)
+                  ? (msData.callouts as Array<{ label?: string; detail?: string }>)
+                  : undefined,
+                llmInvoker,
+                sceneLabel: `scene-${orderNumber}`,
+              });
+              if (grounded.visionGrounded && grounded.callouts.length > 0) {
+                msData.callouts = grounded.callouts;
+                msData.visionGrounded = true;
+                if (typeof msData.guideEnabled !== 'boolean') {
+                  msData.guideEnabled = grounded.guideEnabled;
+                }
+                ms.data = msData;
+                visionGroundedPatches.set(String(sc.id || orderNumber), {
+                  callouts: grounded.callouts,
+                  guideEnabled: Boolean(msData.guideEnabled),
+                });
+              }
+            } catch (groundErr) {
+              console.warn(
+                `[Motion-Batch Vision-Ground] Sahne #${orderNumber} atlandı:`,
+                groundErr instanceof Error ? groundErr.message : String(groundErr)
+              );
+            }
+          }
+        } catch (preGroundErr) {
+          console.warn(
+            '[Motion-Batch Vision-Ground] Render öncesi koordinat taraması atlandı:',
+            preGroundErr instanceof Error ? preGroundErr.message : String(preGroundErr)
+          );
+        }
+      }
+
+      if (signal.aborted) {
+        const abortErr = new Error('Toplu animasyon render iptal edildi.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      await fsp.writeFile(
+        snapshotTimelinePath,
+        JSON.stringify(snapshotTimelineObj, null, 2),
+        'utf-8'
+      );
+
+      const pyArgs: string[] = [
+        '--timeline',
+        snapshotTimelinePath,
+        '--project-dir',
+        projectDir,
+        '--no-timeline-write',
+        '--result-json',
+        resultJsonPath,
+        '--scene-id',
+        task.sceneKey,
+      ];
+      if (force) {
+        pyArgs.push('--force');
+      }
+
+      const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs, 1_800_000, {
+        signal,
+      });
+      if (pyResult.code !== 0) {
+        const errDetail = (pyResult.stderr || pyResult.stdout || 'Bilinmeyen render hatası').trim();
+        throw new Error(
+          `Animasyon render motoru hata verdi (kod ${pyResult.code}): ${errDetail.slice(-600)}`
+        );
+      }
+
+      let workerRenderedList: MotionBatchWorkerOutput['renderedScenes'] = [];
+      try {
+        const resRaw = await fsp.readFile(resultJsonPath, 'utf-8');
+        const parsedRes = JSON.parse(resRaw) as {
+          renderedScenes?: MotionBatchWorkerOutput['renderedScenes'];
+        };
+        if (Array.isArray(parsedRes.renderedScenes)) {
+          workerRenderedList = parsedRes.renderedScenes;
+        }
+      } catch {
+        workerRenderedList = [];
+      }
+
+      return {
+        renderedScenes: workerRenderedList,
+        visionGroundedPatches,
+      };
+    } finally {
+      if (isolatedTmpDir) {
+        await fsp.rm(isolatedTmpDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  };
+
+  const activeWorker = options?.worker || defaultSceneWorker;
+
+  async function ensureProjectDirForBatch(rawSlug: string): Promise<{
+    projectDir: string;
+    timelinePath: string;
+  }> {
+    if (!isValidProjectSlug(rawSlug)) {
+      throw Object.assign(
+        new Error('Geçersiz proje slug değeri (path traversal engellendi).'),
+        { httpStatus: 400 }
+      );
+    }
+    const projectDir = resolveSafePathWithin(projectsRoot, rawSlug);
+    if (!projectDir) {
+      throw Object.assign(new Error('Güvenli olmayan proje klasör yolu.'), { httpStatus: 403 });
+    }
+    await fsp.mkdir(projectDir, { recursive: true });
+    for (const sub of PROJECT_MEDIA_SUBDIRS) {
+      const subPath = resolveSafePathWithin(projectDir, sub);
+      if (subPath) {
+        await fsp.mkdir(subPath, { recursive: true });
+      }
+    }
+    const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+    if (!timelinePath) {
+      throw Object.assign(new Error('Güvenli olmayan timeline.json yolu.'), { httpStatus: 403 });
+    }
+    return { projectDir, timelinePath };
+  }
+
+  async function startBatch(params: {
+    projectSlug: string;
+    timeline?: Record<string, unknown>;
+    force?: boolean;
+    sceneIds?: string[];
+    workerContext?: MotionBatchWorkerContext;
+  }): Promise<{ ok: true; alreadyRunning: boolean; job: MotionBatchJobState }> {
+    const rawSlug = String(params.projectSlug || '').trim();
+    const { projectDir, timelinePath } = await ensureProjectDirForBatch(rawSlug);
+
+    const existing = jobs.get(rawSlug);
+    if (existing && existing.status === 'running') {
+      return {
+        ok: true,
+        alreadyRunning: true,
+        job: cloneMotionBatchJob(existing),
+      };
+    }
+
+    const force = params.force === true;
+    const filterSet =
+      Array.isArray(params.sceneIds) && params.sceneIds.length > 0
+        ? new Set(params.sceneIds.map((v) => String(v || '').trim()).filter(Boolean))
+        : null;
+
+    // 1) Atomic timeline write (with inlineHtml materialization) or read under project lock
+    const snapshotTimelineObj = await withProjectTimelineLock(rawSlug, async () => {
+      if (params.timeline !== undefined) {
+        if (
+          !params.timeline ||
+          typeof params.timeline !== 'object' ||
+          Array.isArray(params.timeline)
+        ) {
+          throw Object.assign(new Error('Geçerli bir timeline JSON nesnesi gönderilmelidir.'), {
+            httpStatus: 400,
+          });
+        }
+        const timelineToRender = JSON.parse(JSON.stringify(params.timeline)) as Record<
+          string,
+          unknown
+        >;
+        await materializeInlineMotionHtmlInTimeline(projectDir, timelineToRender);
+        await writeJsonFileAtomic(timelinePath, timelineToRender);
+        return timelineToRender;
+      }
+
+      try {
+        return await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+      } catch {
+        throw Object.assign(
+          new Error(
+            'Proje klasöründe timeline.json bulunamadı; lütfen önce timeline gönderin veya kaydedin.'
+          ),
+          { httpStatus: 400 }
+        );
+      }
+    });
+
+    if (options?.ensureMotionEngineScript) {
+      await options.ensureMotionEngineScript();
+    } else if (!options?.worker) {
+      try {
+        await fsp.access(MOTION_ENGINE_SCRIPT);
+      } catch {
+        throw Object.assign(
+          new Error(`Motion graphic motoru bulunamadı: ${MOTION_ENGINE_SCRIPT}`),
+          { httpStatus: 500 }
+        );
+      }
+    }
+
+    const allScenes = Array.isArray(snapshotTimelineObj.scenes)
+      ? (snapshotTimelineObj.scenes as Array<Record<string, unknown>>)
+      : [];
+
+    const pendingTasks: MotionBatchSceneTask[] = [];
+    const initialRenderedScenes: MotionBatchRenderedScene[] = [];
+    let totalMotion = 0;
+    let alreadyReadyCount = 0;
+
+    for (let idx = 0; idx < allScenes.length; idx++) {
+      const sc = allScenes[idx];
+      if (!sc || typeof sc !== 'object' || sc.mediaType !== 'motion_graphic') continue;
+
+      const orderNumber = Number(sc.orderNumber) || idx + 1;
+      const scId = String(sc.id || '').trim();
+      const sceneKey = scId || String(orderNumber);
+
+      if (filterSet) {
+        const matchesFilter =
+          (scId && filterSet.has(scId)) ||
+          filterSet.has(String(orderNumber)) ||
+          filterSet.has(`scene_${orderNumber}`);
+        if (!matchesFilter) continue;
+      }
+
+      totalMotion += 1;
+      const ms = (
+        sc.motionSpec && typeof sc.motionSpec === 'object' && !Array.isArray(sc.motionSpec)
+          ? sc.motionSpec
+          : {}
+      ) as Record<string, unknown>;
+      const template = String(ms.template || 'highlighter_doc').trim() || 'highlighter_doc';
+      const titleClean = String(sc.cleanTitle || sc.title || 'Animasyon').trim();
+      const label = `#${orderNumber} ${titleClean}`;
+
+      if (!force) {
+        const existingMp4Rel = await findExistingReadyMotionMp4OnDisk(projectDir, sc, orderNumber);
+        if (existingMp4Rel) {
+          alreadyReadyCount += 1;
+          const durSec = Number(sc.renderDurationSec ?? sc.durationSec) || undefined;
+          initialRenderedScenes.push({
+            ...(scId ? { id: scId } : {}),
+            orderNumber,
+            template,
+            renderedPath: existingMp4Rel,
+            previewUrl: buildMotionBatchPreviewUrl(rawSlug, existingMp4Rel),
+            videoClips:
+              Array.isArray(sc.videoClips) && sc.videoClips.length > 0
+                ? (sc.videoClips as Array<{ path: string; durationSec?: number }>)
+                : [{ path: existingMp4Rel, ...(durSec ? { durationSec: durSec } : {}) }],
+            status: 'ready',
+          });
+          continue;
+        }
+      }
+
+      pendingTasks.push({
+        id: scId || `scene_${orderNumber}`,
+        orderNumber,
+        label,
+        template,
+        sceneKey,
+      });
+    }
+
+    const poolConcurrency =
+      pendingTasks.length > 0 ? Math.max(1, Math.min(maxConcurrency, pendingTasks.length)) : 1;
+    const nowIso = new Date().toISOString();
+
+    const job: MotionBatchJobState = {
+      projectSlug: rawSlug,
+      status: pendingTasks.length === 0 ? 'completed' : 'running',
+      total: totalMotion,
+      alreadyReadyCount,
+      pendingTotal: pendingTasks.length,
+      completed: alreadyReadyCount,
+      succeeded: 0,
+      failed: 0,
+      concurrency: poolConcurrency,
+      percent:
+        totalMotion === 0
+          ? 100
+          : Math.min(100, Math.max(0, Math.round((alreadyReadyCount / totalMotion) * 100))),
+      etaSeconds: pendingTasks.length === 0 ? 0 : null,
+      activeLabels: [],
+      lastCompletedLabel: null,
+      counterLabel: formatMotionBatchCounterLabel(alreadyReadyCount, totalMotion, poolConcurrency),
+      renderedScenes: initialRenderedScenes,
+      failedItems: [],
+      error: null,
+      startedAt: nowIso,
+      finishedAt: pendingTasks.length === 0 ? nowIso : null,
+    };
+
+    jobs.set(rawSlug, job);
+
+    if (pendingTasks.length === 0) {
+      return {
+        ok: true,
+        alreadyRunning: false,
+        job: cloneMotionBatchJob(job),
+      };
+    }
+
+    const abortCtrl = new AbortController();
+    abortControllers.set(rawSlug, abortCtrl);
+
+    const runPoolPromise = (async (): Promise<MotionBatchJobState> => {
+      let nextIdx = 0;
+      const activeLabelMap = new Map<number, string>();
+      const poolStartMs = Date.now();
+      let lastCompletionMs = poolStartMs;
+      let emaMsPerItem: number | null = null;
+      let pendingProcessed = 0;
+
+      const updateProgressMetrics = (lastLabel?: string) => {
+        job.completed = job.alreadyReadyCount + job.succeeded + job.failed;
+        job.percent =
+          job.total === 0
+            ? 100
+            : Math.min(100, Math.max(0, Math.round((job.completed / job.total) * 100)));
+        job.counterLabel = formatMotionBatchCounterLabel(
+          job.completed,
+          job.total,
+          job.concurrency
+        );
+        if (lastLabel) {
+          job.lastCompletedLabel = lastLabel;
+        }
+        if (job.status === 'running') {
+          const remainingPending = Math.max(0, job.pendingTotal - pendingProcessed);
+          if (remainingPending === 0) {
+            job.etaSeconds = 0;
+          } else if (emaMsPerItem !== null && Number.isFinite(emaMsPerItem)) {
+            job.etaSeconds = Math.max(1, Math.round((emaMsPerItem * remainingPending) / 1000));
+          }
+        }
+      };
+
+      const mergeSceneResultIntoTimeline = async (workerOut: MotionBatchWorkerOutput) => {
+        const renderedList = Array.isArray(workerOut.renderedScenes)
+          ? workerOut.renderedScenes
+          : [];
+        const visionPatches = workerOut.visionGroundedPatches;
+        if (renderedList.length === 0 && (!visionPatches || visionPatches.size === 0)) {
+          return [] as MotionBatchRenderedScene[];
+        }
+
+        await withProjectTimelineLock(rawSlug, async () => {
+          let liveTimeline: { scenes?: Array<Record<string, unknown>> } = {};
+          try {
+            liveTimeline = (await readJsonWithRetry<any>(timelinePath)) as {
+              scenes?: Array<Record<string, unknown>>;
+            };
+          } catch {
+            return;
+          }
+          const liveScenes = Array.isArray(liveTimeline.scenes) ? liveTimeline.scenes : [];
+          let changed = false;
+
+          for (let i = 0; i < liveScenes.length; i++) {
+            const sc = liveScenes[i];
+            if (!sc || sc.mediaType !== 'motion_graphic') continue;
+            const orderNum = Number(sc.orderNumber) || i + 1;
+            const scIdStr = String(sc.id || '').trim();
+
+            if (visionPatches && visionPatches.size > 0) {
+              const visionPatch =
+                visionPatches.get(scIdStr) || visionPatches.get(String(orderNum));
+              if (visionPatch) {
+                const ms = (
+                  sc.motionSpec && typeof sc.motionSpec === 'object' ? sc.motionSpec : {}
+                ) as Record<string, unknown>;
+                const msData = (
+                  ms.data && typeof ms.data === 'object' ? ms.data : {}
+                ) as Record<string, unknown>;
+                msData.callouts = visionPatch.callouts;
+                msData.visionGrounded = true;
+                msData.guideEnabled = visionPatch.guideEnabled;
+                ms.data = msData;
+                sc.motionSpec = ms;
+                changed = true;
+              }
+            }
+
+            const renderedMatch = renderedList.find(
+              (r) => (r.id && String(r.id) === scIdStr) || r.orderNumber === orderNum
+            );
+            if (renderedMatch && renderedMatch.renderedPath) {
+              const ms = (
+                sc.motionSpec && typeof sc.motionSpec === 'object'
+                  ? sc.motionSpec
+                  : { template: renderedMatch.template }
+              ) as Record<string, unknown>;
+              ms.renderedPath = renderedMatch.renderedPath;
+              sc.motionSpec = ms;
+              sc.filename = renderedMatch.renderedPath;
+              sc.videoClips = renderedMatch.videoClips;
+              sc.status = renderedMatch.status;
+              changed = true;
+            }
+          }
+
+          if (changed) {
+            await writeJsonFileAtomic(timelinePath, liveTimeline);
+          }
+        });
+
+        return renderedList
+          .filter((r) => String(r.renderedPath || '').replace(/\\/g, '/').startsWith('media/'))
+          .map((r) => {
+            const renderedPath = String(r.renderedPath).replace(/\\/g, '/');
+            return {
+              ...(r.id ? { id: r.id } : {}),
+              orderNumber: r.orderNumber,
+              template: String(r.template || 'highlighter_doc'),
+              renderedPath,
+              previewUrl: buildMotionBatchPreviewUrl(rawSlug, renderedPath),
+              videoClips:
+                Array.isArray(r.videoClips) && r.videoClips.length > 0
+                  ? r.videoClips
+                  : [{ path: renderedPath }],
+              status:
+                r.status === 'ready'
+                  ? ('ready' as const)
+                  : r.status === 'error'
+                    ? ('error' as const)
+                    : ('pending' as const),
+            };
+          });
+      };
+
+      const isJobCancelled = (): boolean =>
+        abortCtrl.signal.aborted || job.status === 'cancelled';
+
+      const runWorkerLoop = async () => {
+        while (true) {
+          if (isJobCancelled()) {
+            return;
+          }
+          const taskIdx = nextIdx;
+          if (taskIdx >= pendingTasks.length) {
+            return;
+          }
+          nextIdx += 1;
+
+          const task = pendingTasks[taskIdx];
+          activeLabelMap.set(taskIdx, task.label);
+          job.activeLabels = Array.from(activeLabelMap.values());
+
+          try {
+            const workerOut = await activeWorker({
+              projectSlug: rawSlug,
+              projectDir,
+              timelinePath,
+              task,
+              force,
+              signal: abortCtrl.signal,
+              workerContext: params.workerContext,
+            });
+
+            const mappedRendered = await mergeSceneResultIntoTimeline(workerOut);
+            if (mappedRendered.length === 0) {
+              throw new Error('Render çıktı dosyası eşleştirilemedi.');
+            }
+
+            for (const item of mappedRendered) {
+              const existIdx = job.renderedScenes.findIndex(
+                (r) =>
+                  (item.id && r.id === item.id) || r.orderNumber === item.orderNumber
+              );
+              if (existIdx >= 0) {
+                job.renderedScenes[existIdx] = item;
+              } else {
+                job.renderedScenes.push(item);
+              }
+            }
+
+            job.succeeded += 1;
+            pendingProcessed += 1;
+            const nowWall = Date.now();
+            if (pendingProcessed <= job.concurrency) {
+              emaMsPerItem = Math.max(100, (nowWall - poolStartMs) / pendingProcessed);
+            } else {
+              const wallDeltaMs = Math.max(100, nowWall - lastCompletionMs);
+              emaMsPerItem =
+                emaMsPerItem === null
+                  ? wallDeltaMs
+                  : emaMsPerItem * 0.68 + wallDeltaMs * 0.32;
+            }
+            lastCompletionMs = nowWall;
+            updateProgressMetrics(task.label);
+          } catch (err) {
+            const isAbort =
+              isJobCancelled() ||
+              (err instanceof Error && err.name === 'AbortError');
+            if (isAbort) {
+              return;
+            }
+            const errMsg =
+              err instanceof Error ? err.message : 'Bilinmeyen animasyon render hatası';
+            job.failed += 1;
+            pendingProcessed += 1;
+            job.failedItems.push({
+              sceneId: task.id,
+              orderNumber: task.orderNumber,
+              label: task.label,
+              error: errMsg,
+            });
+            const nowWall = Date.now();
+            if (pendingProcessed <= job.concurrency) {
+              emaMsPerItem = Math.max(100, (nowWall - poolStartMs) / pendingProcessed);
+            } else {
+              const wallDeltaMs = Math.max(100, nowWall - lastCompletionMs);
+              emaMsPerItem =
+                emaMsPerItem === null
+                  ? wallDeltaMs
+                  : emaMsPerItem * 0.68 + wallDeltaMs * 0.32;
+            }
+            lastCompletionMs = nowWall;
+            updateProgressMetrics(task.label);
+          } finally {
+            activeLabelMap.delete(taskIdx);
+            job.activeLabels = Array.from(activeLabelMap.values());
+          }
+        }
+      };
+
+      try {
+        const workers: Array<Promise<void>> = [];
+        for (let w = 0; w < job.concurrency; w++) {
+          workers.push(runWorkerLoop());
+        }
+        await Promise.all(workers);
+      } catch (fatalErr) {
+        if (job.status !== 'cancelled' && !abortCtrl.signal.aborted) {
+          job.status = 'error';
+          job.error =
+            fatalErr instanceof Error
+              ? fatalErr.message
+              : 'Toplu animasyon havuzu beklenmeyen bir hata ile durdu.';
+        }
+      } finally {
+        abortControllers.delete(rawSlug);
+        runningPromises.delete(rawSlug);
+        job.activeLabels = [];
+        if (job.status === 'cancelled' || abortCtrl.signal.aborted) {
+          job.status = 'cancelled';
+          job.etaSeconds = null;
+          job.finishedAt = job.finishedAt || new Date().toISOString();
+        } else if (job.status === 'error') {
+          job.etaSeconds = null;
+          job.finishedAt = new Date().toISOString();
+        } else if (job.succeeded === 0 && job.alreadyReadyCount === 0 && job.failed > 0) {
+          job.status = 'error';
+          job.error = job.failedItems[0]?.error || 'Animasyon render başarısız oldu.';
+          job.etaSeconds = 0;
+          job.finishedAt = new Date().toISOString();
+        } else {
+          job.status = 'completed';
+          job.etaSeconds = 0;
+          job.finishedAt = new Date().toISOString();
+        }
+        updateProgressMetrics();
+      }
+
+      return cloneMotionBatchJob(job);
+    })();
+
+    runningPromises.set(rawSlug, runPoolPromise);
+
+    return {
+      ok: true,
+      alreadyRunning: false,
+      job: cloneMotionBatchJob(job),
+    };
+  }
+
+  function getStatus(projectSlug: string): MotionBatchJobState {
+    const rawSlug = String(projectSlug || '').trim();
+    const existing = jobs.get(rawSlug);
+    return cloneMotionBatchJob(existing || createIdleMotionBatchJob(rawSlug));
+  }
+
+  function cancelBatch(projectSlug: string): {
+    ok: true;
+    cancelled: boolean;
+    job: MotionBatchJobState;
+  } {
+    const rawSlug = String(projectSlug || '').trim();
+    const existing = jobs.get(rawSlug);
+    const ctrl = abortControllers.get(rawSlug);
+
+    if (existing && existing.status === 'running') {
+      existing.status = 'cancelled';
+      existing.activeLabels = [];
+      existing.etaSeconds = null;
+      existing.finishedAt = new Date().toISOString();
+      if (ctrl && !ctrl.signal.aborted) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        ok: true,
+        cancelled: true,
+        job: cloneMotionBatchJob(existing),
+      };
+    }
+
+    return {
+      ok: true,
+      cancelled: false,
+      job: cloneMotionBatchJob(existing || createIdleMotionBatchJob(rawSlug)),
+    };
+  }
+
+  async function waitForJob(projectSlug: string): Promise<MotionBatchJobState> {
+    const rawSlug = String(projectSlug || '').trim();
+    const pending = runningPromises.get(rawSlug);
+    if (pending) {
+      return await pending;
+    }
+    return getStatus(rawSlug);
+  }
+
+  return {
+    startBatch,
+    getStatus,
+    cancelBatch,
+    waitForJob,
+  };
+}
+
 async function startServer() {
   await ensureAmbienceDirectoryReady();
   const startupKeyPool = resolveGeminiKeyPool();
@@ -13007,7 +13998,7 @@ async function startServer() {
     if (reqPath === '/api/sfx-library/status' || reqPath.startsWith('/api/sfx-library/file/')) return true;
     if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
     if (reqPath === '/api/render/active') return true;
-    if (/^\/api\/projects\/[^/]+\/(render-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
+    if (/^\/api\/projects\/[^/]+\/(render-status|motion-batch-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
     if (method === 'GET' && /^\/api\/projects\/[^/]+\/custom-motion-html\//.test(reqPath)) return true;
     return false;
   };
@@ -23222,6 +24213,108 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         await fsp.rm(isolatedTmpDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }
+  });
+
+  // v4.6.1: Server-side uninterrupted 3x parallel motion batch render job manager
+  // Decoupled from browser HTTP connection (never aborted on res.on('close'); only explicit cancel).
+  const motionBatchManager = createMotionBatchManager({
+    resolveProjectImageAbsPath,
+    loadLocalImageForVision,
+  });
+
+  app.post('/api/projects/:slug/render-motion-batch', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        timeline?: Record<string, unknown>;
+        force?: boolean;
+        sceneIds?: Array<string | number>;
+      };
+
+      if (body.sceneIds !== undefined && !Array.isArray(body.sceneIds)) {
+        res.status(400).json({ error: 'sceneIds alanı dizi olmalıdır.' });
+        return;
+      }
+
+      const normalizedSceneIds = Array.isArray(body.sceneIds)
+        ? body.sceneIds.map((id) => String(id ?? '').trim()).filter(Boolean)
+        : undefined;
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const llmConfig = resolveLlmConfigFromRequest(req);
+      const prioritizeFirstKey = Boolean(req.header('x-gemini-api-key')?.trim());
+
+      const result = await motionBatchManager.startBatch({
+        projectSlug: rawSlug,
+        timeline: body.timeline,
+        force: body.force === true,
+        sceneIds: normalizedSceneIds,
+        workerContext: {
+          keyPool,
+          llmConfig,
+          prioritizeFirstKey,
+        },
+      });
+
+      if (!result.alreadyRunning) {
+        studioLogger.apiOk(
+          'render-motion-batch',
+          `Toplu animasyon render başlatıldı (${result.job.pendingTotal} bekleyen / ${result.job.total} toplam · ${result.job.concurrency} paralel)`,
+          undefined,
+          { projectSlug: rawSlug }
+        );
+      }
+
+      res.json(result);
+    } catch (err) {
+      const httpStatus = (err as { httpStatus?: number })?.httpStatus;
+      const msg =
+        err instanceof Error ? err.message : 'Toplu animasyon render işi başlatılamadı.';
+      if (httpStatus && httpStatus >= 400 && httpStatus < 500) {
+        res.status(httpStatus).json({ error: msg });
+        return;
+      }
+      res.locals.__studioLogged = true;
+      studioLogger.error('POST /api/projects/:slug/render-motion-batch', msg, err, {
+        projectSlug: String(req.params.slug || '').trim(),
+      });
+      res.status(httpStatus || 500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/projects/:slug/motion-batch-status', (req: Request, res: Response) => {
+    const rawSlug = String(req.params.slug || '').trim();
+    if (!isValidProjectSlug(rawSlug)) {
+      res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+      return;
+    }
+    res.json({
+      ok: true,
+      job: motionBatchManager.getStatus(rawSlug),
+    });
+  });
+
+  app.post('/api/projects/:slug/motion-batch-cancel', (req: Request, res: Response) => {
+    const rawSlug = String(req.params.slug || '').trim();
+    if (!isValidProjectSlug(rawSlug)) {
+      res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+      return;
+    }
+    const result = motionBatchManager.cancelBatch(rawSlug);
+    if (result.cancelled) {
+      studioLogger.apiOk(
+        'motion-batch-cancel',
+        `Toplu animasyon render iptal edildi (${result.job.completed}/${result.job.total} korundu)`,
+        undefined,
+        { projectSlug: rawSlug }
+      );
+    }
+    res.json(result);
   });
 
 

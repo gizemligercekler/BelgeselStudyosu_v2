@@ -92,7 +92,6 @@ import { formatEtaLabel } from '../utils/autopilotProgress';
 import {
   DEFAULT_MOTION_RENDER_CONCURRENCY,
   formatParallelRenderCounter,
-  runParallelWorkerPool,
 } from '../utils/parallelPool';
 import {
   ALL_CAMERA_MOTIONS,
@@ -112,11 +111,14 @@ import {
   AiStudioBotVideoModel,
   AutoClassifyMediaIntakeResponse,
   autoFillProjectStock,
+  cancelMotionBatchRender,
   fetchAiStudioBotStatus,
   fetchQualityAuditState,
   fillMissingAiScenesFromArchive,
   fillShortVideoMultiClips,
+  getMotionBatchStatus,
   loadProjectTimeline,
+  MotionBatchJobStatus,
   OmniVideoJobSpec,
   PendingMediaIntakeResponse,
   renderProjectMotionGraphics,
@@ -124,6 +126,7 @@ import {
   runProjectAiStudioBot,
   runVisionAuditNatural,
   saveProjectTimeline,
+  startMotionBatchRender,
   StockDownloadResponse,
   stopProjectAiStudioBot,
   VisionAuditItem,
@@ -633,7 +636,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     etaSeconds: number | null;
     counterLabel: string;
   } | null>(null);
-  const motionRenderAbortRef = useRef<AbortController | null>(null);
+  const motionBatchPollTimerRef = useRef<number | null>(null);
+  const motionBatchPollInFlightRef = useRef(false);
+  const motionBatchActiveSlugRef = useRef<string | null>(null);
+  const appliedMotionBatchKeysRef = useRef<Set<string>>(new Set());
+  const motionBatchFinalizedRunRef = useRef<string | null>(null);
   const latestScenesForMotionRef = useRef<TimelineScene[]>(scenes);
   latestScenesForMotionRef.current = scenes;
   const [renderingMotionSceneId, setRenderingMotionSceneId] = useState<string | null>(null);
@@ -1591,23 +1598,298 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     return ass.trim().length > 0 ? ass : null;
   };
 
-  const handleStopAllMotionRender = () => {
+  const clearMotionBatchPolling = useCallback(() => {
+    if (motionBatchPollTimerRef.current !== null) {
+      window.clearInterval(motionBatchPollTimerRef.current);
+      motionBatchPollTimerRef.current = null;
+    }
+    motionBatchPollInFlightRef.current = false;
+  }, []);
+
+  const applyRenderedScenesFromBatchJob = useCallback(
+    (job: MotionBatchJobStatus, opts?: { forceUpdateAll?: boolean }) => {
+      if (!Array.isArray(job.renderedScenes) || job.renderedScenes.length === 0) return false;
+      const runStamp = job.startedAt || 'run';
+      const byId = new Map<string, (typeof job.renderedScenes)[number]>();
+      const byOrder = new Map<number, (typeof job.renderedScenes)[number]>();
+      let hasNewScene = false;
+
+      for (const item of job.renderedScenes) {
+        if (!item.renderedPath || !item.renderedPath.startsWith('media/')) continue;
+        if (item.id) byId.set(String(item.id), item);
+        byOrder.set(item.orderNumber, item);
+        const key = `${runStamp}:${item.id || item.orderNumber}:${item.renderedPath}`;
+        if (opts?.forceUpdateAll || !appliedMotionBatchKeysRef.current.has(key)) {
+          hasNewScene = true;
+        }
+      }
+
+      if (!hasNewScene) return false;
+
+      let changed = false;
+      const updatedScenes = latestScenesForMotionRef.current.map((sc) => {
+        if (resolveSceneMediaType(sc) !== 'motion_graphic') return sc;
+        const match = byId.get(sc.id) || byOrder.get(sc.orderNumber);
+        if (!match) return sc;
+        const key = `${runStamp}:${match.id || match.orderNumber}:${match.renderedPath}`;
+        const alreadyApplied = !opts?.forceUpdateAll && appliedMotionBatchKeysRef.current.has(key);
+        if (
+          alreadyApplied &&
+          sc.status === match.status &&
+          sc.filename === match.renderedPath &&
+          sc.motionSpec?.renderedPath === match.renderedPath
+        ) {
+          return sc;
+        }
+        appliedMotionBatchKeysRef.current.add(key);
+        changed = true;
+        return {
+          ...sc,
+          filename: match.renderedPath,
+          videoClips:
+            Array.isArray(match.videoClips) && match.videoClips.length > 0
+              ? match.videoClips
+              : [{ path: match.renderedPath }],
+          motionSpec: {
+            template: sc.motionSpec?.template || match.template,
+            ...(sc.motionSpec?.customHtmlPath
+              ? { customHtmlPath: sc.motionSpec.customHtmlPath }
+              : {}),
+            ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
+            renderedPath: match.renderedPath,
+          },
+          status: match.status,
+        };
+      });
+
+      if (changed) {
+        latestScenesForMotionRef.current = updatedScenes;
+        onBatchUpdateScenes(() => updatedScenes);
+        setMediaCacheBust(Date.now());
+      }
+      return changed;
+    },
+    [onBatchUpdateScenes]
+  );
+
+  const syncMotionBatchProgressUi = useCallback((job: MotionBatchJobStatus) => {
+    const activeTitle =
+      job.activeLabels.length > 0
+        ? job.activeLabels.join(' · ')
+        : job.lastCompletedLabel || `${job.concurrency} paralel worker çalışıyor...`;
+    setMotionRenderProgress({
+      current: job.completed,
+      total: job.total,
+      sceneTitle: activeTitle,
+      completed: job.alreadyReadyCount + job.succeeded,
+      failed: job.failed,
+      concurrency: job.concurrency,
+      etaSeconds: job.etaSeconds,
+      counterLabel:
+        job.counterLabel ||
+        formatParallelRenderCounter(job.completed, job.total, job.concurrency),
+    });
+  }, []);
+
+  const finalizeMotionBatchJobUi = useCallback(
+    (job: MotionBatchJobStatus, opts?: { notify?: boolean }) => {
+      clearMotionBatchPolling();
+      applyRenderedScenesFromBatchJob(job);
+      motionBatchActiveSlugRef.current = null;
+      setIsRenderingAllMotion(false);
+      setIsStoppingAllMotion(false);
+      setMotionRenderProgress(null);
+
+      const finishKey = `${job.projectSlug}:${job.startedAt || ''}:${job.finishedAt || ''}:${job.status}`;
+      if (motionBatchFinalizedRunRef.current === finishKey) {
+        return;
+      }
+      motionBatchFinalizedRunRef.current = finishKey;
+
+      const totalReady = job.alreadyReadyCount + job.succeeded;
+      const shouldNotify = opts?.notify !== false;
+
+      if (job.status === 'cancelled') {
+        const msg = `⏹️ Animasyon render durduruldu — ${totalReady} / ${job.total} hazır animasyon (${job.succeeded} yeni) timeline.json içine kaydedildi.`;
+        setMotionBanner({ kind: 'warning', message: msg });
+        if (shouldNotify) {
+          notifyWarning(
+            'Animasyon render durduruldu',
+            `${totalReady}/${job.total} hazır, ilerleme kaydedildi.`
+          );
+        }
+      } else if (job.status === 'error') {
+        const firstErr = job.failedItems[0];
+        const msg = firstErr
+          ? `Animasyon render başarısız oldu (${firstErr.label}: ${firstErr.error}).`
+          : job.error || 'Animasyon render başarısız oldu.';
+        setMotionBanner({ kind: 'error', message: msg });
+        if (shouldNotify) {
+          notifyError('Animasyon render hatası', msg);
+        }
+      } else if (job.status === 'completed') {
+        if (job.failed === 0) {
+          const msg = `${totalReady} / ${job.total} animasyon sahnesi 1080p 30fps olarak (${job.concurrency} paralel) hazırlandı ve canlı önizlemeye bağlandı${job.alreadyReadyCount > 0 ? ` (${job.alreadyReadyCount} hazır atlandı, ${job.succeeded} işlendi)` : ''}.`;
+          setMotionBanner({ kind: 'success', message: msg });
+          if (shouldNotify) {
+            notifySuccess('Animasyon render tamamlandı', msg);
+          }
+        } else {
+          const failedPreview = job.failedItems
+            .slice(0, 3)
+            .map((f) => f.label)
+            .join(', ');
+          const msg = `${totalReady} / ${job.total} animasyon hazırlandı, ${job.failed} sahne hata verdi (${failedPreview}${job.failedItems.length > 3 ? '...' : ''}). Tekrar "Tüm Animasyonları Render Et" butonuna basarak yalnızca eksikleri yeniden deneyebilirsiniz.`;
+          setMotionBanner({ kind: 'warning', message: msg });
+          if (shouldNotify) {
+            notifyWarning(
+              'Animasyon render kısmen tamamlandı',
+              `${totalReady}/${job.total} hazır, ${job.failed} hatalı.`
+            );
+          }
+        }
+      }
+    },
+    [applyRenderedScenesFromBatchJob, clearMotionBatchPolling]
+  );
+
+  const startMotionBatchPolling = useCallback(
+    (slug: string) => {
+      clearMotionBatchPolling();
+      motionBatchActiveSlugRef.current = slug;
+      setIsRenderingAllMotion(true);
+      let consecutivePollErrors = 0;
+
+      const pollOnce = async () => {
+        if (motionBatchPollInFlightRef.current) return;
+        motionBatchPollInFlightRef.current = true;
+        try {
+          const res = await getMotionBatchStatus(slug);
+          consecutivePollErrors = 0;
+          const job = res.job;
+          applyRenderedScenesFromBatchJob(job);
+
+          if (job.status === 'running') {
+            syncMotionBatchProgressUi(job);
+          } else if (
+            job.status === 'completed' ||
+            job.status === 'cancelled' ||
+            job.status === 'error'
+          ) {
+            finalizeMotionBatchJobUi(job, { notify: true });
+          } else {
+            clearMotionBatchPolling();
+            motionBatchActiveSlugRef.current = null;
+            setIsRenderingAllMotion(false);
+            setIsStoppingAllMotion(false);
+            setMotionRenderProgress(null);
+          }
+        } catch {
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors >= 20) {
+            clearMotionBatchPolling();
+            setIsRenderingAllMotion(false);
+            setIsStoppingAllMotion(false);
+            setMotionRenderProgress(null);
+            setMotionBanner({
+              kind: 'warning',
+              message:
+                'Sunucu durum sorgulaması geçici olarak kesildi. Sunucu arka planda render etmeye devam ediyor; sayfayı yenileyerek canlı durumu tekrar takip edebilirsiniz.',
+            });
+          }
+        } finally {
+          motionBatchPollInFlightRef.current = false;
+        }
+      };
+
+      motionBatchPollTimerRef.current = window.setInterval(() => {
+        void pollOnce();
+      }, 1500);
+    },
+    [
+      applyRenderedScenesFromBatchJob,
+      clearMotionBatchPolling,
+      finalizeMotionBatchJobUi,
+      syncMotionBatchProgressUi,
+    ]
+  );
+
+  // v4.6.1 Re-hydration: resume live polling if a server-side motion batch job is still running
+  // after page reload or tab switch (never cancels server job on unmount).
+  useEffect(() => {
+    clearMotionBatchPolling();
+    motionBatchActiveSlugRef.current = null;
+    if (!projectSlug) {
+      setIsRenderingAllMotion(false);
+      setIsStoppingAllMotion(false);
+      setMotionRenderProgress(null);
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await getMotionBatchStatus(projectSlug);
+        if (cancelled) return;
+        const job = res.job;
+        if (job.status === 'running') {
+          applyRenderedScenesFromBatchJob(job);
+          syncMotionBatchProgressUi(job);
+          startMotionBatchPolling(projectSlug);
+        } else {
+          setIsRenderingAllMotion(false);
+          setIsStoppingAllMotion(false);
+          setMotionRenderProgress(null);
+          if (
+            (job.status === 'completed' || job.status === 'cancelled') &&
+            job.renderedScenes.length > 0
+          ) {
+            applyRenderedScenesFromBatchJob(job);
+          }
+        }
+      } catch {
+        // Non-fatal on mount
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      clearMotionBatchPolling();
+    };
+  }, [
+    projectSlug,
+    applyRenderedScenesFromBatchJob,
+    clearMotionBatchPolling,
+    startMotionBatchPolling,
+    syncMotionBatchProgressUi,
+  ]);
+
+  const handleStopAllMotionRender = async () => {
     if (!isRenderingAllMotion || isStoppingAllMotion) return;
+    const activeSlug = motionBatchActiveSlugRef.current || projectSlug;
+    if (!activeSlug) return;
     setIsStoppingAllMotion(true);
-    motionRenderAbortRef.current?.abort();
+    try {
+      const res = await cancelMotionBatchRender(activeSlug);
+      if (res.job.status === 'cancelled') {
+        finalizeMotionBatchJobUi(res.job, { notify: true });
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Toplu animasyon render iptal edilemedi.';
+      setMotionBanner({ kind: 'error', message: msg });
+      setIsStoppingAllMotion(false);
+    }
   };
 
-  // Faz 3B + Cerrahi Paket B: Render missing motion_graphic scenes with 3x parallel worker pool,
-  // wall-clock EMA ETA, instant abort/cancel, and automatic timeline.json checkpoints every 5 scenes.
+  // v4.6.1: Server-side uninterrupted 3x parallel bulk motion graphic render + 1.5s polling
   const handleRenderAllMotionGraphics = async () => {
     if (isRenderingAllMotion || renderingMotionSceneId || motionScenesStats.totalMotion === 0) return;
-    const abortCtrl = new AbortController();
-    motionRenderAbortRef.current = abortCtrl;
     setIsRenderingAllMotion(true);
     setIsStoppingAllMotion(false);
     setMotionRenderProgress(null);
     setMotionBanner(null);
-    logAction('Animasyon', `Toplu animasyon render başlatıldı (${motionScenesStats.totalMotion} sahne · 3 paralel)`, {
+    logAction('Animasyon', `Toplu animasyon render başlatıldı (${motionScenesStats.totalMotion} sahne · 3 paralel · sunucu işi)`, {
       projectSlug: projectSlug || undefined,
       sceneCount: scenes.length,
     });
@@ -1615,11 +1897,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
       const timelinePayload = buildCurrentTimelinePayload();
+      const kineticSubtitlesAss = buildCurrentKineticAss();
 
-      // 1) Persist latest timeline.json once before parallel render pool
-      await saveProjectTimeline(slug, { timeline: timelinePayload });
+      // 1) Persist latest timeline.json (+ optional ASS) once before checking disk readiness
+      await saveProjectTimeline(slug, { timeline: timelinePayload, kineticSubtitlesAss });
 
-      // 2) Quickly sync any already-rendered MP4s on disk via load-timeline so completed scenes are skipped immediately
+      // 2) Quickly sync any already-rendered MP4s on disk via load-timeline
       const syncedReadyById = new Map<
         string,
         { filename: string; videoClips: Array<{ path: string; durationSec?: number }> }
@@ -1678,13 +1961,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           }
         }
       } catch {
-        // Non-fatal: render_motion.py also checks >10KB MP4s on disk per scene
+        // Non-fatal: server batch manager also checks >10KB MP4s on disk per scene
       }
 
       const allMotionScenes = latestScenesForMotionRef.current.filter(
         (sc) => resolveSceneMediaType(sc) === 'motion_graphic'
       );
-      let pendingMotionScenes = allMotionScenes.filter((sc) => {
+      const pendingMotionScenes = allMotionScenes.filter((sc) => {
         const syncedMatch = syncedReadyById.get(sc.id) || syncedReadyByOrder.get(sc.orderNumber);
         if (syncedMatch) return false;
         const alreadyReady = Boolean(
@@ -1696,7 +1979,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       });
 
       const totalMotion = allMotionScenes.length;
-      let alreadyReadyCount = totalMotion - pendingMotionScenes.length;
+      const alreadyReadyCount = totalMotion - pendingMotionScenes.length;
       let forceAll = false;
 
       if (pendingMotionScenes.length === 0) {
@@ -1710,162 +1993,57 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             kind: 'success',
             message: `Tüm animasyon sahneleri (${totalMotion} / ${totalMotion}) zaten hazır ve 16:9 oynatıcıya bağlı.`,
           });
+          setIsRenderingAllMotion(false);
+          setMotionRenderProgress(null);
           return;
         }
         forceAll = true;
-        pendingMotionScenes = allMotionScenes;
-        alreadyReadyCount = 0;
         logAction('Animasyon', `Tüm animasyonlar force:true ile yeniden render ediliyor (${totalMotion})`, {
-          projectSlug: projectSlug || undefined,
+          projectSlug: slug,
         });
       }
 
-      const poolConcurrency = Math.min(
+      const initialConcurrency = Math.min(
         DEFAULT_MOTION_RENDER_CONCURRENCY,
-        pendingMotionScenes.length
+        Math.max(1, forceAll ? totalMotion : pendingMotionScenes.length)
       );
-      let completedCount = alreadyReadyCount;
-      let renderedInRun = 0;
-      const failedItems: Array<{ label: string; error: string }> = [];
-
-      const persistMotionCheckpoint = async () => {
-        try {
-          const snapshotPayload = buildCurrentTimelinePayload(latestScenesForMotionRef.current);
-          const kineticSubtitlesAss = buildCurrentKineticAss(latestScenesForMotionRef.current);
-          await saveProjectTimeline(slug, {
-            timeline: snapshotPayload,
-            kineticSubtitlesAss,
-          });
-        } catch {
-          // Non-fatal checkpoint error
-        }
-      };
-
       setMotionRenderProgress({
-        current: alreadyReadyCount,
+        current: forceAll ? 0 : alreadyReadyCount,
         total: totalMotion,
-        sceneTitle: `${poolConcurrency} paralel worker başlatılıyor...`,
-        completed: alreadyReadyCount,
+        sceneTitle: `${initialConcurrency} paralel sunucu işçisi başlatılıyor...`,
+        completed: forceAll ? 0 : alreadyReadyCount,
         failed: 0,
-        concurrency: poolConcurrency,
+        concurrency: initialConcurrency,
         etaSeconds: null,
-        counterLabel: formatParallelRenderCounter(alreadyReadyCount, totalMotion, poolConcurrency),
+        counterLabel: formatParallelRenderCounter(
+          forceAll ? 0 : alreadyReadyCount,
+          totalMotion,
+          initialConcurrency
+        ),
       });
 
-      // 3) Run 3 parallel workers with live EMA ETA, instant abort, and periodic checkpoint saves
-      const poolResult = await runParallelWorkerPool({
-        items: pendingMotionScenes,
-        concurrency: poolConcurrency,
-        checkpointInterval: 5,
-        abortSignal: abortCtrl.signal,
-        getLabel: (scene) => `#${scene.orderNumber} ${scene.cleanTitle || 'Animasyon'}`,
-        worker: async (scene, _idx, workerSignal) => {
-          const res = await renderProjectMotionGraphics(
-            slug,
-            {
-              sceneId: scene.id,
-              force: forceAll,
-            },
-            editorSettings,
-            { signal: workerSignal }
-          );
-
-          const match =
-            res.renderedScenes.find(
-              (r) => r.id === scene.id || r.orderNumber === scene.orderNumber
-            ) || res.renderedScenes[0];
-
-          if (!match) {
-            throw new Error('Render çıktı dosyası eşleştirilemedi.');
-          }
-
-          const updatedScenes = latestScenesForMotionRef.current.map((sc) => {
-            if (sc.id !== scene.id && sc.orderNumber !== scene.orderNumber) return sc;
-            return {
-              ...sc,
-              filename: match.renderedPath,
-              videoClips: match.videoClips,
-              motionSpec: {
-                template: sc.motionSpec?.template || match.template,
-                ...(sc.motionSpec?.customHtmlPath
-                  ? { customHtmlPath: sc.motionSpec.customHtmlPath }
-                  : {}),
-                ...(sc.motionSpec?.data ? { data: sc.motionSpec.data } : {}),
-                renderedPath: match.renderedPath,
-              },
-              status: match.status,
-            };
-          });
-          latestScenesForMotionRef.current = updatedScenes;
-          onBatchUpdateScenes(() => updatedScenes);
-          setMediaCacheBust(Date.now());
-          return match;
+      const freshPayload = buildCurrentTimelinePayload(latestScenesForMotionRef.current);
+      const res = await startMotionBatchRender(
+        slug,
+        {
+          timeline: freshPayload,
+          force: forceAll,
         },
-        onItemComplete: (outcome) => {
-          const scene = outcome.item;
-          const sceneTitle = scene.cleanTitle || `Sahne #${scene.orderNumber}`;
-          if (outcome.status === 'fulfilled') {
-            completedCount += 1;
-            renderedInRun += 1;
-          } else if (outcome.status === 'rejected') {
-            const errMsg =
-              outcome.error instanceof Error ? outcome.error.message : 'Bilinmeyen render hatası';
-            failedItems.push({
-              label: `#${scene.orderNumber} ${sceneTitle}`,
-              error: errMsg,
-            });
-          }
-        },
-        onProgress: (prog) => {
-          const totalDoneNow = alreadyReadyCount + prog.succeeded;
-          const totalProcessedNow = alreadyReadyCount + prog.completed;
-          const activeTitle =
-            prog.activeLabels.length > 0
-              ? prog.activeLabels.join(' · ')
-              : prog.lastCompletedLabel || 'Tamamlanıyor...';
-          setMotionRenderProgress({
-            current: totalProcessedNow,
-            total: totalMotion,
-            sceneTitle: activeTitle,
-            completed: totalDoneNow,
-            failed: prog.failed,
-            concurrency: prog.concurrency,
-            etaSeconds: prog.etaSeconds,
-            counterLabel: formatParallelRenderCounter(
-              totalProcessedNow,
-              totalMotion,
-              prog.concurrency
-            ),
-          });
-        },
-        onCheckpoint: async () => {
-          await persistMotionCheckpoint();
-        },
-      });
+        editorSettings
+      );
 
-      // Always persist final timeline.json snapshot after finish or stop
-      await persistMotionCheckpoint();
+      if (!res.alreadyRunning) {
+        appliedMotionBatchKeysRef.current.clear();
+        motionBatchFinalizedRunRef.current = null;
+      }
 
-      if (poolResult.cancelled) {
-        const msg = `⏹️ Animasyon render durduruldu — ${completedCount} / ${totalMotion} hazır animasyon (${renderedInRun} yeni) timeline.json içine kaydedildi.`;
-        setMotionBanner({ kind: 'warning', message: msg });
-        notifyWarning('Animasyon render durduruldu', `${completedCount}/${totalMotion} hazır, ilerleme kaydedildi.`);
-      } else if (failedItems.length === 0) {
-        const msg = `${completedCount} / ${totalMotion} animasyon sahnesi 1080p 30fps olarak (${poolConcurrency} paralel) hazırlandı ve canlı önizlemeye bağlandı${alreadyReadyCount > 0 ? ` (${alreadyReadyCount} hazır atlandı, ${renderedInRun} işlendi)` : ''}.`;
-        setMotionBanner({ kind: 'success', message: msg });
-        notifySuccess('Animasyon render tamamlandı', msg);
-      } else if (renderedInRun > 0 || alreadyReadyCount > 0) {
-        const failedPreview = failedItems
-          .slice(0, 3)
-          .map((f) => f.label)
-          .join(', ');
-        const msg = `${completedCount} / ${totalMotion} animasyon hazırlandı, ${failedItems.length} sahne hata verdi (${failedPreview}${failedItems.length > 3 ? '...' : ''}). Tekrar "Tüm Animasyonları Render Et" butonuna basarak yalnızca eksikleri yeniden deneyebilirsiniz.`;
-        setMotionBanner({ kind: 'warning', message: msg });
-        notifyWarning('Animasyon render kısmen tamamlandı', `${completedCount}/${totalMotion} hazır, ${failedItems.length} hatalı.`);
+      applyRenderedScenesFromBatchJob(res.job);
+
+      if (res.job.status === 'running') {
+        syncMotionBatchProgressUi(res.job);
+        startMotionBatchPolling(slug);
       } else {
-        const msg = `Animasyon render başarısız oldu (${failedItems[0]?.label}: ${failedItems[0]?.error || 'Bilinmeyen hata'}).`;
-        setMotionBanner({ kind: 'error', message: msg });
-        notifyError('Animasyon render hatası', msg);
+        finalizeMotionBatchJobUi(res.job, { notify: true });
       }
     } catch (err) {
       const msg =
@@ -1874,8 +2052,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           : 'Animasyonlar render edilirken bir hata oluştu.';
       setMotionBanner({ kind: 'error', message: msg });
       notifyError('Animasyon render hatası', msg);
-    } finally {
-      motionRenderAbortRef.current = null;
+      clearMotionBatchPolling();
+      motionBatchActiveSlugRef.current = null;
       setIsRenderingAllMotion(false);
       setIsStoppingAllMotion(false);
       setMotionRenderProgress(null);

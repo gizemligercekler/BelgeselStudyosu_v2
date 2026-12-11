@@ -343,6 +343,7 @@ interface SingleAttemptFail {
 
 const BACKGROUND_POLL_ENDPOINT_PATTERNS = [
   /\/render-status(?:$|\?)/,
+  /\/motion-batch-status(?:$|\?)/,
   /\/api\/render\/active(?:$|\?)/,
   /\/aistudiobot-status(?:$|\?)/,
   /\/autopilot-progress(?:$|\?)/,
@@ -2992,6 +2993,108 @@ export async function renderProjectMotionGraphics(
       details: result.details,
       partialResults: result.partialResults,
     });
+  }
+  return result.data;
+}
+
+export interface MotionBatchFailedItem {
+  sceneId?: string;
+  orderNumber: number;
+  label: string;
+  error: string;
+}
+
+export interface MotionBatchJobStatus {
+  projectSlug: string;
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'error';
+  total: number;
+  alreadyReadyCount: number;
+  pendingTotal: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  concurrency: number;
+  percent: number;
+  etaSeconds: number | null;
+  activeLabels: string[];
+  lastCompletedLabel: string | null;
+  counterLabel: string;
+  renderedScenes: RenderedMotionSceneInfo[];
+  failedItems: MotionBatchFailedItem[];
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface MotionBatchResponse {
+  ok: boolean;
+  alreadyRunning?: boolean;
+  cancelled?: boolean;
+  job: MotionBatchJobStatus;
+}
+
+export async function startMotionBatchRender(
+  projectSlug: string,
+  payload: {
+    timeline?: ExportTimelinePayload;
+    force?: boolean;
+    sceneIds?: string[];
+  },
+  settings?: EditorSettings,
+  options?: { allowFlashFallback?: boolean }
+): Promise<MotionBatchResponse> {
+  const headers = settings
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    : {
+        'Content-Type': 'application/json',
+        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+      };
+  const result = await runSingleFetch<MotionBatchResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/render-motion-batch`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    'Toplu animasyon render başlatma'
+  );
+  if (!result.ok) {
+    throw new LlmApiError(result.errorMessage, {
+      code: result.code,
+      status: result.status,
+      details: result.details,
+      partialResults: result.partialResults,
+    });
+  }
+  return result.data;
+}
+
+export async function getMotionBatchStatus(
+  projectSlug: string
+): Promise<MotionBatchResponse> {
+  const result = await runSingleFetch<MotionBatchResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/motion-batch-status`,
+    { method: 'GET' },
+    'Toplu animasyon durum sorgulama',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function cancelMotionBatchRender(
+  projectSlug: string
+): Promise<MotionBatchResponse> {
+  const result = await runSingleFetch<MotionBatchResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/motion-batch-cancel`,
+    { method: 'POST' },
+    'Toplu animasyon render iptali'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
   }
   return result.data;
 }
