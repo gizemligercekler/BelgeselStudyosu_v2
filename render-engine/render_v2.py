@@ -1837,12 +1837,13 @@ def _load_project_transcript_for_alignment(
     output_dir: Path | None = None,
 ) -> dict | None:
     """
-    v4.4-D + v4.5.3: 3-tier automatic word-timestamp discovery chain for spoken chapter alignment:
+    v4.4-D + v4.5.3: Automatic word-timestamp discovery chain for spoken chapter alignment:
       1. Priority 1 (Primary): Inline `timeline.json` words & project `transcript.json` on disk
          (Deepgram `results.channels[0].alternatives[0].words`, direct `words`, `segments[].words`).
-      2. Priority 2 (Fallback A): `kinetic_subtitles.ass` (or other `*.ass` in project/output dir),
-         supporting Belgesel Stüdyosu `KineticTextActive`, karaoke (`\\k/\\kf/\\ko/\\K`), and plain ASS.
-      3. Priority 3 (Fallback B): `subtitles.srt` (or other `*.srt` in project/output dir).
+      2. Priority 2 (Fallback): Evaluates all `*.srt` (`subtitles.srt`, etc.) and `*.ass`
+         (`kinetic_subtitles.ass`, etc.) candidates in the project/output dir and picks the
+         source with the most spoken words (ties prefer `.srt`), so a sparse `highlights`-mode
+         `.ass` never overrides a full-transcript `.srt`, while `.ass`-only projects still work.
     Always preserves Priority 1 (`transcript.json`) whenever available and never crashes on
     missing/corrupted fallback subtitle files.
     """
@@ -1900,7 +1901,28 @@ def _load_project_transcript_for_alignment(
     if inline_words:
         return {"words": inline_words, "source": "timeline.json"}
 
-    # Priority 2 (Fallback A): `kinetic_subtitles.ass` or other `*.ass` subtitle file
+    # Priority 2 (Fallback): Evaluate all `.srt` and `.ass` subtitle candidates and choose the
+    # richest (most spoken words) source — preferring `.srt` on ties so sparse `highlights` ASS
+    # never overshadows a full-narration `subtitles.srt`.
+    srt_candidates = _discover_subtitle_fallback_paths(
+        data=data,
+        base_dir=base_dir,
+        ext=".srt",
+        preferred_names=("subtitles.srt",),
+        output_dir=output_dir,
+        explicit_paths=(subtitle_path,),
+    )
+    best_srt: tuple[Path, list[dict]] | None = None
+    for srt_cand in srt_candidates:
+        try:
+            if not srt_cand.is_file() or srt_cand.stat().st_size <= 0:
+                continue
+            srt_words = parse_srt_word_timestamps(srt_cand)
+        except Exception:
+            continue
+        if srt_words and (best_srt is None or len(srt_words) > len(best_srt[1])):
+            best_srt = (srt_cand, srt_words)
+
     ass_candidates = _discover_subtitle_fallback_paths(
         data=data,
         base_dir=base_dir,
@@ -1910,6 +1932,7 @@ def _load_project_transcript_for_alignment(
         explicit_paths=(kinetic_path, subtitle_path),
         skip_stems=_SKIP_ASS_FALLBACK_STEMS,
     )
+    best_ass: tuple[Path, list[dict]] | None = None
     for ass_cand in ass_candidates:
         try:
             if not ass_cand.is_file() or ass_cand.stat().st_size <= 0:
@@ -1917,37 +1940,25 @@ def _load_project_transcript_for_alignment(
             ass_words = parse_ass_word_timestamps(ass_cand)
         except Exception:
             continue
-        if ass_words:
-            print(
-                f"[ChapterAlign] transcript.json yok; yedek altyazıdan kelime zamanları yüklendi: "
-                f"{ass_cand.name} ({len(ass_words)} kelime)",
-                flush=True,
-            )
-            return {"words": ass_words, "source": ass_cand.name}
+        if ass_words and (best_ass is None or len(ass_words) > len(best_ass[1])):
+            best_ass = (ass_cand, ass_words)
 
-    # Priority 3 (Fallback B): `subtitles.srt` or other `*.srt` subtitle file
-    srt_candidates = _discover_subtitle_fallback_paths(
-        data=data,
-        base_dir=base_dir,
-        ext=".srt",
-        preferred_names=("subtitles.srt",),
-        output_dir=output_dir,
-        explicit_paths=(subtitle_path,),
-    )
-    for srt_cand in srt_candidates:
-        try:
-            if not srt_cand.is_file() or srt_cand.stat().st_size <= 0:
-                continue
-            srt_words = parse_srt_word_timestamps(srt_cand)
-        except Exception:
-            continue
-        if srt_words:
-            print(
-                f"[ChapterAlign] transcript.json yok; yedek altyazıdan kelime zamanları yüklendi: "
-                f"{srt_cand.name} ({len(srt_words)} kelime)",
-                flush=True,
-            )
-            return {"words": srt_words, "source": srt_cand.name}
+    chosen: tuple[Path, list[dict]] | None = None
+    if best_srt is not None and best_ass is not None:
+        chosen = best_srt if len(best_srt[1]) >= len(best_ass[1]) else best_ass
+    elif best_srt is not None:
+        chosen = best_srt
+    elif best_ass is not None:
+        chosen = best_ass
+
+    if chosen is not None:
+        chosen_path, chosen_words = chosen
+        print(
+            f"[ChapterAlign] transcript.json yok; yedek altyazıdan kelime zamanları yüklendi: "
+            f"{chosen_path.name} ({len(chosen_words)} kelime)",
+            flush=True,
+        )
+        return {"words": chosen_words, "source": chosen_path.name}
 
     return None
 
@@ -2031,8 +2042,8 @@ def align_chapter_split_to_spoken_heading(
 ) -> dict:
     """
     v4.4-D + v4.5.3 Universal Root Fix for Spoken Chapter-Heading Pause Alignment:
-      1. Auto-discovers word timestamps in 3 tiers (`transcript.json` -> `kinetic_subtitles.ass`/
-         `*.ass` -> `subtitles.srt`/`*.srt`) when `base_dir`/`timeline_path`/`output_dir` is available.
+      1. Auto-discovers word timestamps (`transcript.json` -> richest `*.srt`/`*.ass` fallback
+         by spoken word count, preferring `.srt` on ties) when `base_dir`/`timeline_path`/`output_dir` is available.
       2. Turkish-aware normalization (`İ->i, I->ı`) + ASCII fold + structural prefix & stopword strip.
       3. Asymmetric expanded window `[raw_start - 12.0s, raw_start + 35.0s]`.
       4. Tiered matching:
@@ -9289,6 +9300,20 @@ def main() -> None:
                 video_prep_list.append(meta)
 
         # 2.5) Video / Motion sahnelerini paralel olarak 1080p 30fps CFR standardina hazirla
+        # Faz 1 hazirlik ilerleme takipcisi icin total_video_sec on hesaplamasi (sifir/None korumali);
+        # dilim plani tamamlandiginda boundary_frames[-1] ile kesin degerle guncellenir.
+        _pre_boundary_frames = boundary_frames[-1] if boundary_frames else 0
+        if _pre_boundary_frames and _pre_boundary_frames > 0:
+            total_video_sec = float(_pre_boundary_frames) / float(max(1, fps))
+        else:
+            _scene_meta_sec = sum(
+                float(sm.get("timeline_f") or 0) / float(max(1, fps))
+                for sm in scene_meta
+            )
+            total_video_sec = float(_scene_meta_sec if _scene_meta_sec > 0.0 else (total_dur or 0.0))
+        if not math.isfinite(total_video_sec) or total_video_sec < 0.0:
+            total_video_sec = 0.0
+
         prep_pct_end = 0.0
         if video_prep_list:
             prep_to_run: list[dict] = []
