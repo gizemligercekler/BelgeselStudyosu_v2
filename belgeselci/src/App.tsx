@@ -84,6 +84,7 @@ import {
   resetProjectPlanMedia,
   RetryNotice,
   saveStudioDefaults,
+  SyncedTimelineSceneInfo,
   TranscribeProgress,
   transcribeAudioInChunks,
 } from './services/editorApi';
@@ -113,6 +114,8 @@ import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './ut
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
 const PREFS_STORAGE_KEY = 'belgesel_kurgu_prefs_v1';
 const VIEW_STORAGE_KEY = 'belgesel_kurgu_view_v1';
+const PROJECT_SNAPSHOT_PREFIX = 'belgesel_project_v1::';
+const PROJECT_PREPROD_PREFIX = 'belgesel_preprod_v1::';
 
 // Module-level session guard so React StrictMode double-mount or '' -> slug hydration
 // can NEVER auto-open the workflow wizard more than once per browser session.
@@ -135,6 +138,287 @@ function loadPersistedSession(): Partial<PersistedSession> | null {
   } catch {
     return null;
   }
+}
+
+function saveProjectLocalSnapshot(
+  slug: string,
+  sessionPayload: PersistedSession | null,
+  preprodPayload?: string | null
+): void {
+  const cleanSlug = slug.trim();
+  if (!cleanSlug) return;
+  try {
+    if (sessionPayload) {
+      window.localStorage.setItem(
+        `${PROJECT_SNAPSHOT_PREFIX}${cleanSlug}`,
+        JSON.stringify(sessionPayload)
+      );
+    }
+    if (preprodPayload !== undefined) {
+      if (preprodPayload === null) {
+        window.localStorage.removeItem(`${PROJECT_PREPROD_PREFIX}${cleanSlug}`);
+      } else {
+        window.localStorage.setItem(`${PROJECT_PREPROD_PREFIX}${cleanSlug}`, preprodPayload);
+      }
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadProjectLocalSnapshot(slug: string): {
+  session: Partial<PersistedSession> | null;
+  preprodRaw: string | null;
+} {
+  const cleanSlug = slug.trim();
+  if (!cleanSlug) return { session: null, preprodRaw: null };
+  let session: Partial<PersistedSession> | null = null;
+  let preprodRaw: string | null = null;
+  try {
+    const rawSess = window.localStorage.getItem(`${PROJECT_SNAPSHOT_PREFIX}${cleanSlug}`);
+    if (rawSess) {
+      session = JSON.parse(rawSess) as Partial<PersistedSession>;
+    }
+  } catch {
+    session = null;
+  }
+  try {
+    preprodRaw = window.localStorage.getItem(`${PROJECT_PREPROD_PREFIX}${cleanSlug}`);
+  } catch {
+    preprodRaw = null;
+  }
+  return { session, preprodRaw };
+}
+
+function normalizeSceneMediaTypeFromDisk(raw: unknown): SceneMediaType | undefined {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase();
+  if (
+    s === 'motion_graphic' ||
+    s === 'ai_video' ||
+    s === 'stock_video' ||
+    s === 'ai_image' ||
+    s === 'stock_image'
+  ) {
+    return s;
+  }
+  return undefined;
+}
+
+function hydrateTimelineScenesFromDisk(
+  timelineObj: Record<string, unknown> | null,
+  syncedScenes: SyncedTimelineSceneInfo[],
+  fallbackScenes: TimelineScene[],
+  zoomSpeedPerSec: number
+): TimelineScene[] {
+  const byId = new Map<string, SyncedTimelineSceneInfo>();
+  const byOrder = new Map<number, SyncedTimelineSceneInfo>();
+  for (const item of syncedScenes) {
+    if (item.id) byId.set(String(item.id), item);
+    byOrder.set(item.orderNumber, item);
+  }
+
+  const rawTimelineScenes =
+    timelineObj && Array.isArray(timelineObj.scenes) ? timelineObj.scenes : [];
+
+  if (rawTimelineScenes.length > 0) {
+    let cursorSec = 0;
+    const mapped: TimelineScene[] = [];
+
+    for (let idx = 0; idx < rawTimelineScenes.length; idx++) {
+      const entry = rawTimelineScenes[idx];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const raw = entry as Record<string, unknown>;
+      const orderNumber = Number(raw.orderNumber) || idx + 1;
+      const rawId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+      const match = (rawId ? byId.get(rawId) : undefined) || byOrder.get(orderNumber);
+      const id = rawId || match?.id || `scene-${orderNumber}`;
+
+      const startSec = Number.isFinite(Number(raw.startSec))
+        ? Math.max(0, Number(raw.startSec))
+        : cursorSec;
+      const rawDur = Number(raw.durationSec);
+      const endSec =
+        Number.isFinite(Number(raw.endSec)) && Number(raw.endSec) > startSec
+          ? Number(raw.endSec)
+          : startSec + (Number.isFinite(rawDur) && rawDur > 0.5 ? rawDur : 8);
+      cursorSec = endSec;
+      const durationSec = Math.max(0.5, Number((endSec - startSec).toFixed(2)));
+
+      const mediaType =
+        normalizeSceneMediaTypeFromDisk(raw.mediaType) ||
+        normalizeSceneMediaTypeFromDisk(match?.mediaType) ||
+        'ai_image';
+
+      const zoomDirection =
+        raw.zoomDirection === 'uzaklas' || raw.zoomDirection === 'yakinlas'
+          ? raw.zoomDirection
+          : idx % 2 === 0
+            ? 'yakinlas'
+            : 'uzaklas';
+
+      const baseFilename = String(raw.filename || raw.imagePath || '').trim();
+      const resolvedFilename =
+        match?.existsOnDisk && match.filename ? match.filename : baseFilename || match?.filename || '';
+
+      const rawClips = Array.isArray(raw.videoClips)
+        ? (raw.videoClips as TimelineScene['videoClips'])
+        : undefined;
+      const resolvedClips =
+        match?.existsOnDisk && Array.isArray(match.videoClips) && match.videoClips.length > 0
+          ? match.videoClips
+          : rawClips && rawClips.length > 0
+            ? rawClips
+            : undefined;
+
+      const rawMsObj =
+        raw.motionSpec && typeof raw.motionSpec === 'object' && !Array.isArray(raw.motionSpec)
+          ? (raw.motionSpec as Record<string, unknown>)
+          : null;
+      const rawMotionSpec: TimelineScene['motionSpec'] = rawMsObj
+        ? {
+            template:
+              typeof rawMsObj.template === 'string' && rawMsObj.template.trim()
+                ? rawMsObj.template.trim()
+                : 'highlighter_doc',
+            ...(typeof rawMsObj.renderedPath === 'string'
+              ? { renderedPath: rawMsObj.renderedPath }
+              : {}),
+            ...(typeof rawMsObj.customHtmlPath === 'string'
+              ? { customHtmlPath: rawMsObj.customHtmlPath }
+              : {}),
+            ...(typeof rawMsObj.inlineHtml === 'string'
+              ? { inlineHtml: rawMsObj.inlineHtml }
+              : {}),
+            ...(rawMsObj.data && typeof rawMsObj.data === 'object' && !Array.isArray(rawMsObj.data)
+              ? { data: { ...(rawMsObj.data as Record<string, unknown>) } }
+              : {}),
+          }
+        : undefined;
+      let resolvedMotionSpec = rawMotionSpec;
+      if (mediaType === 'motion_graphic') {
+        const prevSpec = resolvedMotionSpec || { template: 'highlighter_doc' };
+        const prevData =
+          prevSpec.data && typeof prevSpec.data === 'object' && !Array.isArray(prevSpec.data)
+            ? ({ ...(prevSpec.data as Record<string, unknown>) } as Record<string, unknown>)
+            : undefined;
+        const nextRenderedPath =
+          match?.existsOnDisk && match.filename && match.filename.startsWith('media/')
+            ? match.filename
+            : prevSpec.renderedPath;
+        const nextData = match?.motionBackdropImagePath
+          ? {
+              ...(prevData || {}),
+              imagePath: match.motionBackdropImagePath,
+              needsAiBackdrop: false,
+            }
+          : prevData;
+        resolvedMotionSpec = {
+          ...prevSpec,
+          ...(nextRenderedPath ? { renderedPath: nextRenderedPath } : {}),
+          ...(nextData ? { data: nextData } : {}),
+        };
+      }
+
+      const resolvedImagePath =
+        mediaType === 'ai_image' || mediaType === 'stock_image'
+          ? match?.imagePath ||
+            (match?.existsOnDisk && match.filename ? match.filename : undefined) ||
+            (typeof raw.imagePath === 'string' && raw.imagePath.trim()
+              ? raw.imagePath.trim()
+              : resolvedFilename || undefined)
+          : undefined;
+
+      const resolvedStatus: TimelineScene['status'] = match
+        ? match.status
+        : raw.status === 'ready' || raw.status === 'pending' || raw.status === 'error'
+          ? raw.status
+          : undefined;
+
+      mapped.push({
+        id,
+        orderNumber,
+        filename: resolvedFilename,
+        ...(resolvedImagePath ? { imagePath: resolvedImagePath } : {}),
+        cleanTitle: String(raw.cleanTitle || raw.title || `Sahne ${orderNumber}`).trim(),
+        startSec: Number(startSec.toFixed(2)),
+        endSec: Number(endSec.toFixed(2)),
+        durationSec,
+        renderDurationSec: Number.isFinite(Number(raw.renderDurationSec))
+          ? Number(raw.renderDurationSec)
+          : durationSec,
+        zoomDirection,
+        startScale: Number.isFinite(Number(raw.startScale)) ? Number(raw.startScale) : 1.0,
+        endScale: Number.isFinite(Number(raw.endScale)) ? Number(raw.endScale) : 1.0,
+        matchedExcerpt: String(raw.matchedExcerpt || raw.transcriptSnippet || '').trim(),
+        mediaType,
+        ...(typeof raw.cameraMotion === 'string' && raw.cameraMotion
+          ? { cameraMotion: raw.cameraMotion as CameraMotionType }
+          : {}),
+        ...(resolvedClips ? { videoClips: resolvedClips } : {}),
+        ...(raw.videoFitMode === 'trim' ||
+        raw.videoFitMode === 'slow_mo' ||
+        raw.videoFitMode === 'loop' ||
+        raw.videoFitMode === 'hold_zoom'
+          ? { videoFitMode: raw.videoFitMode }
+          : {}),
+        ...(resolvedMotionSpec ? { motionSpec: resolvedMotionSpec } : {}),
+        ...(Array.isArray(raw.stockQueries)
+          ? { stockQueries: raw.stockQueries.map((q) => String(q)) }
+          : {}),
+        ...(resolvedStatus ? { status: resolvedStatus } : {}),
+        ...(typeof raw.era === 'string' && raw.era.trim() ? { era: raw.era.trim() } : {}),
+        ...(typeof raw.imagePrompt === 'string' && raw.imagePrompt.trim()
+          ? { imagePrompt: raw.imagePrompt.trim() }
+          : {}),
+        ...(typeof raw.startSegIdx === 'number' ? { startSegIdx: raw.startSegIdx } : {}),
+        ...(typeof raw.endSegIdx === 'number' ? { endSegIdx: raw.endSegIdx } : {}),
+        ...(typeof raw.transcriptSnippet === 'string' && raw.transcriptSnippet.trim()
+          ? { transcriptSnippet: raw.transcriptSnippet.trim() }
+          : {}),
+        ...(raw.clipBudgetChecked === true ? { clipBudgetChecked: true } : {}),
+        ...(raw.kineticSubtitleOverride === 'auto' ||
+        raw.kineticSubtitleOverride === 'force_on' ||
+        raw.kineticSubtitleOverride === 'force_off'
+          ? { kineticSubtitleOverride: raw.kineticSubtitleOverride }
+          : {}),
+        ...(Array.isArray(raw.candidatesUsed)
+          ? { candidatesUsed: raw.candidatesUsed as TimelineScene['candidatesUsed'] }
+          : {}),
+        ...(typeof raw.atmosphereTag === 'string' && raw.atmosphereTag.trim()
+          ? { atmosphereTag: raw.atmosphereTag.trim() }
+          : {}),
+        previewUrl: match?.previewUrl ?? null,
+        clipPreviewUrls: Array.isArray(match?.clipPreviewUrls) ? match.clipPreviewUrls : [],
+        existsOnDisk: Boolean(match?.existsOnDisk),
+      });
+    }
+
+    return recalculateAllScenes(mapped, zoomSpeedPerSec);
+  }
+
+  if (fallbackScenes.length > 0) {
+    const hydratedFallback = fallbackScenes.map((sc) => {
+      const match = byId.get(sc.id) || byOrder.get(sc.orderNumber);
+      if (!match) return sc;
+      return {
+        ...sc,
+        ...(match.existsOnDisk && match.filename ? { filename: match.filename } : {}),
+        ...(match.existsOnDisk && match.imagePath ? { imagePath: match.imagePath } : {}),
+        ...(match.existsOnDisk && match.videoClips && match.videoClips.length > 0
+          ? { videoClips: match.videoClips }
+          : {}),
+        status: match.status,
+        previewUrl: match.previewUrl,
+        clipPreviewUrls: match.clipPreviewUrls,
+        existsOnDisk: match.existsOnDisk,
+      };
+    });
+    return recalculateAllScenes(hydratedFallback, zoomSpeedPerSec);
+  }
+
+  return [];
 }
 
 function loadPersistedPreferences(): Partial<PersistedUserPreferences> | null {
@@ -192,6 +476,10 @@ export default function App() {
   const [hasPreprodData, setHasPreprodData] = useState<boolean>(false);
   const [resetNonce, setResetNonce] = useState<number>(0);
   const [planResetNonce, setPlanResetNonce] = useState<number>(0);
+  const [projectSwitchNonce, setProjectSwitchNonce] = useState<number>(0);
+  const [isSwitchingProject, setIsSwitchingProject] = useState<boolean>(false);
+  const [projectsRefreshNonce, setProjectsRefreshNonce] = useState<number>(0);
+  const switchRequestIdRef = useRef<number>(0);
 
   useEffect(() => {
     try {
@@ -889,6 +1177,9 @@ export default function App() {
         settings,
       };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      if (projectSlug.trim()) {
+        saveProjectLocalSnapshot(projectSlug.trim(), payload);
+      }
     } catch {
       // Ignore storage quota errors
     }
@@ -1581,6 +1872,316 @@ export default function App() {
       window.localStorage.removeItem(PREPROD_STORAGE_KEY);
     } catch {
       // ignore
+    }
+  };
+
+  const buildCurrentSessionSnapshot = (): PersistedSession => ({
+    projectSlug,
+    audioFileName,
+    totalAudioDuration,
+    zoomSpeedPerSec,
+    burnSubtitles,
+    kineticSubtitleMode,
+    kineticHighlightSelection,
+    subtitleSourceMode,
+    subtitleStyle,
+    selectiveSubtitles,
+    selectiveSrtFileName,
+    burnChapterTitles,
+    chapterTitleStyle,
+    chapterTitles,
+    chapterTitlesFileName,
+    alignmentModelUsed,
+    transcriptSegments,
+    scenes,
+    sfxTrack,
+    settings,
+  });
+
+  const persistCurrentProjectBeforeSwitch = () => {
+    const activeSlug = projectSlug.trim();
+    if (!activeSlug) return;
+    let preprodRaw: string | null = null;
+    try {
+      preprodRaw = window.localStorage.getItem(PREPROD_STORAGE_KEY);
+    } catch {
+      preprodRaw = null;
+    }
+    saveProjectLocalSnapshot(activeSlug, buildCurrentSessionSnapshot(), preprodRaw);
+  };
+
+  const handleSwitchProject = async (rawTargetSlug: string) => {
+    const targetSlug = rawTargetSlug.trim();
+    if (!targetSlug || targetSlug === projectSlug.trim()) return;
+
+    const reqId = ++switchRequestIdRef.current;
+    setIsSwitchingProject(true);
+
+    // 1) Snapshot current project locally BEFORE switching so zero work is ever lost
+    persistCurrentProjectBeforeSwitch();
+
+    // 2) Cancel only active editor preview/processing requests (NEVER cancel background globalRenderJob!)
+    abortControllerRef.current?.abort();
+
+    try {
+      const snap = loadProjectLocalSnapshot(targetSlug);
+      const diskRes = await loadProjectTimeline(targetSlug);
+      if (switchRequestIdRef.current !== reqId) return;
+
+      // 3) Revoke temporary blob URLs from previous project
+      clearTranscriptionCache();
+      revokeBlobUrlIfNeeded(audioObjectUrl);
+      for (const img of images) {
+        if (img.objectUrl) URL.revokeObjectURL(img.objectUrl);
+      }
+
+      const tl =
+        diskRes.timeline && typeof diskRes.timeline === 'object' && !Array.isArray(diskRes.timeline)
+          ? (diskRes.timeline as Record<string, unknown>)
+          : null;
+
+      // 4) Hydrate scenes from authoritative disk timeline + syncedScenes preview metadata
+      const fallbackScenes = Array.isArray(snap.session?.scenes) ? snap.session.scenes : [];
+      const hydratedScenes = hydrateTimelineScenesFromDisk(
+        tl,
+        Array.isArray(diskRes.syncedScenes) ? diskRes.syncedScenes : [],
+        fallbackScenes,
+        zoomSpeedPerSec
+      );
+
+      // 5) Hydrate SFX, chapter titles, selective subtitles, transcript & kinetic highlights
+      const rawTlSfx = Array.isArray(tl?.sfxTrack) ? tl.sfxTrack : [];
+      const hydratedSfx: SfxEvent[] =
+        rawTlSfx.length > 0
+          ? rawTlSfx
+              .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+              .map((e, idx) => ({
+                id: String(e.id || `sfx-${idx + 1}`),
+                atSec: Number.isFinite(Number(e.atSec)) ? Math.max(0, Number(e.atSec)) : 0,
+                file: String(e.file || ''),
+                volumeDb: Number.isFinite(Number(e.volumeDb)) ? Number(e.volumeDb) : -20,
+                ...(typeof e.label === 'string' && e.label.trim() ? { label: e.label.trim() } : {}),
+              }))
+              .filter((e) => Boolean(e.file))
+          : Array.isArray(snap.session?.sfxTrack)
+            ? snap.session.sfxTrack
+            : [];
+
+      const rawTlChapters = Array.isArray(tl?.chapterTitles) ? tl.chapterTitles : [];
+      const hydratedChapters: ChapterTitleEntry[] =
+        rawTlChapters.length > 0
+          ? rawTlChapters
+              .filter((ch): ch is Record<string, unknown> => Boolean(ch && typeof ch === 'object'))
+              .map((ch, idx) => ({
+                id: String(ch.id || `ch-${idx + 1}`),
+                startSec: Number.isFinite(Number(ch.startSec)) ? Math.max(0, Number(ch.startSec)) : 0,
+                durationSec:
+                  Number.isFinite(Number(ch.durationSec)) && Number(ch.durationSec) > 0
+                    ? Number(ch.durationSec)
+                    : chapterTitleStyle.defaultDurationSec || 7,
+                title: String(ch.title || '').trim(),
+                ...(typeof ch.eyebrow === 'string' && ch.eyebrow.trim()
+                  ? { eyebrow: ch.eyebrow.trim() }
+                  : {}),
+              }))
+              .filter((ch) => ch.title.length > 0)
+          : Array.isArray(snap.session?.chapterTitles)
+            ? snap.session.chapterTitles
+            : [];
+
+      const hydratedSelective: DialogueSubtitleEntry[] =
+        Array.isArray(tl?.selectiveSubtitles) && tl.selectiveSubtitles.length > 0
+          ? (tl.selectiveSubtitles as DialogueSubtitleEntry[])
+          : Array.isArray(snap.session?.selectiveSubtitles)
+            ? snap.session.selectiveSubtitles
+            : [];
+
+      const hydratedTranscript: TranscriptSegment[] =
+        Array.isArray(tl?.transcriptSegments) && tl.transcriptSegments.length > 0
+          ? (tl.transcriptSegments as TranscriptSegment[])
+          : Array.isArray(snap.session?.transcriptSegments)
+            ? snap.session.transcriptSegments
+            : [];
+
+      const hydratedKineticSelection: KineticHighlightSelectionMap =
+        tl?.kineticHighlightSelection &&
+        typeof tl.kineticHighlightSelection === 'object' &&
+        !Array.isArray(tl.kineticHighlightSelection)
+          ? { ...(tl.kineticHighlightSelection as KineticHighlightSelectionMap) }
+          : snap.session?.kineticHighlightSelection &&
+              typeof snap.session.kineticHighlightSelection === 'object'
+            ? { ...snap.session.kineticHighlightSelection }
+            : {};
+
+      const detectedAudio =
+        diskRes.detectedAudioFile ||
+        (typeof tl?.audioFile === 'string' ? tl.audioFile.trim() : '') ||
+        snap.session?.audioFileName ||
+        '';
+      const nextAudioUrl = diskRes.detectedAudioFile
+        ? diskRes.audioStreamUrl || buildProjectAudioUrl(targetSlug, Date.now())
+        : null;
+
+      const declaredTotalDur = Number(tl?.totalAudioDuration);
+      const maxSceneEnd = hydratedScenes.reduce((m, sc) => Math.max(m, sc.endSec), 0);
+      const snapDur = Number(snap.session?.totalAudioDuration);
+      const nextTotalDuration =
+        Number.isFinite(declaredTotalDur) && declaredTotalDur > 0
+          ? Number(declaredTotalDur.toFixed(2))
+          : maxSceneEnd > 0
+            ? Number(maxSceneEnd.toFixed(2))
+            : Number.isFinite(snapDur) && snapDur > 0
+              ? Number(snapDur.toFixed(2))
+              : 0;
+
+      // 6) Restore target project's pre-production snapshot into PREPROD_STORAGE_KEY before remounting StandaloneTranscriber
+      try {
+        if (snap.preprodRaw) {
+          window.localStorage.setItem(PREPROD_STORAGE_KEY, snap.preprodRaw);
+        } else {
+          window.localStorage.removeItem(PREPROD_STORAGE_KEY);
+        }
+      } catch {
+        // ignore
+      }
+
+      // 7) Commit target project state atomically (PREFS_STORAGE_KEY stays shared across all projects!)
+      setAudioFile(null);
+      setAudioObjectUrl(nextAudioUrl);
+      setAudioFileName(detectedAudio);
+      setProjectAudioStatus(diskRes.detectedAudioFile ? 'found' : 'missing');
+      setTotalAudioDuration(nextTotalDuration);
+      setImages([]);
+      setSrtFileName('');
+      setSrtSegments([]);
+      setTimingPlanFileName('');
+      setTimingPlanEntries([]);
+      setTranscriptSegments(hydratedTranscript);
+      setKineticHighlightSelection(hydratedKineticSelection);
+      setSelectiveSubtitles(hydratedSelective);
+      setSelectiveSrtFileName(snap.session?.selectiveSrtFileName || '');
+      setChapterTitles(hydratedChapters);
+      setChapterTitlesFileName(snap.session?.chapterTitlesFileName || '');
+      setAlignmentModelUsed(snap.session?.alignmentModelUsed || '');
+      setScenes(hydratedScenes);
+      setSfxTrack(hydratedSfx);
+      setLastTimeShiftUndo(null);
+      setIsProcessing(false);
+      setProgress(null);
+      setRetryNotice(null);
+      setErrorMessage(null);
+      setRealignError(null);
+      autoInitSlugAttemptedRef.current = false;
+      setProjectSlug(targetSlug);
+      setExternalMediaCacheBust(Date.now());
+      setProjectSwitchNonce((n) => n + 1);
+      setProjectsRefreshNonce((n) => n + 1);
+      setActiveView('editor');
+      setActiveStep(hydratedScenes.length > 0 ? 2 : 1);
+
+      logAction('Proje', `Projeye geçildi: ${targetSlug}`, {
+        projectSlug: targetSlug,
+        sceneCount: hydratedScenes.length,
+      });
+    } catch (err) {
+      if (switchRequestIdRef.current !== reqId) return;
+      const msg = err instanceof Error ? err.message : 'Proje yüklenirken hata oluştu.';
+      notifyError('Proje geçişi başarısız', msg);
+      logError('Proje', `Proje geçişi başarısız (${targetSlug}): ${msg}`, err);
+    } finally {
+      if (switchRequestIdRef.current === reqId) {
+        setIsSwitchingProject(false);
+      }
+    }
+  };
+
+  const handleStartNewProject = async (optionalTitle?: string) => {
+    const reqId = ++switchRequestIdRef.current;
+    setIsSwitchingProject(true);
+
+    // 1) Snapshot current project locally BEFORE starting a new one (NEVER delete or modify old project on disk!)
+    persistCurrentProjectBeforeSwitch();
+
+    // 2) Cancel only active editor preview/processing requests (NEVER touch background globalRenderJob!)
+    abortControllerRef.current?.abort();
+
+    try {
+      let initializedSlug = '';
+      const trimmedTitle = (optionalTitle || '').trim();
+      if (trimmedTitle) {
+        const initRes = await initProjectFolder(trimmedTitle);
+        if (switchRequestIdRef.current !== reqId) return;
+        initializedSlug = initRes.projectSlug;
+      }
+
+      clearTranscriptionCache();
+      revokeBlobUrlIfNeeded(audioObjectUrl);
+      for (const img of images) {
+        if (img.objectUrl) URL.revokeObjectURL(img.objectUrl);
+      }
+
+      try {
+        window.localStorage.removeItem(STORAGE_KEY);
+        window.localStorage.removeItem(PREPROD_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+
+      setAudioFile(null);
+      setAudioObjectUrl(null);
+      setAudioFileName('');
+      setProjectAudioStatus('idle');
+      setTotalAudioDuration(0);
+      setImages([]);
+      setSrtFileName('');
+      setSrtSegments([]);
+      setTimingPlanFileName('');
+      setTimingPlanEntries([]);
+      setTranscriptSegments([]);
+      setKineticHighlightSelection({});
+      setSelectiveSubtitles([]);
+      setSelectiveSrtFileName('');
+      setChapterTitles([]);
+      setChapterTitlesFileName('');
+      setAlignmentModelUsed('');
+      setScenes([]);
+      setSfxTrack([]);
+      setLastTimeShiftUndo(null);
+      setIsProcessing(false);
+      setProgress(null);
+      setRetryNotice(null);
+      setErrorMessage(null);
+      setRealignError(null);
+      autoInitSlugAttemptedRef.current = false;
+      setProjectSlug(initializedSlug);
+      setExternalMediaCacheBust(Date.now());
+      setProjectSwitchNonce((n) => n + 1);
+      setProjectsRefreshNonce((n) => n + 1);
+      setActiveView('editor');
+      setActiveStep(1);
+
+      logAction(
+        'Proje',
+        initializedSlug
+          ? `Yeni proje başlatıldı: ${initializedSlug}`
+          : 'Yeni boş proje çalışma alanı başlatıldı',
+        { projectSlug: initializedSlug || undefined, sceneCount: 0 }
+      );
+      if (initializedSlug) {
+        notifySuccess(
+          'Yeni proje oluşturuldu',
+          `projects/${initializedSlug}/ klasörü hazır. Önceki projeleriniz güvenle korundu.`
+        );
+      }
+    } catch (err) {
+      if (switchRequestIdRef.current !== reqId) return;
+      const msg = err instanceof Error ? err.message : 'Yeni proje başlatılamadı.';
+      notifyError('Yeni proje başlatılamadı', msg);
+      logError('Proje', `Yeni proje başlatılamadı: ${msg}`, err);
+    } finally {
+      if (switchRequestIdRef.current === reqId) {
+        setIsSwitchingProject(false);
+      }
     }
   };
 
@@ -2451,10 +3052,14 @@ export default function App() {
         hasAnyData={hasAnyData}
         projectSlug={projectSlug}
         sceneCount={scenes.length}
+        isSwitchingProject={isSwitchingProject}
+        projectsRefreshNonce={projectsRefreshNonce}
         workflowCriticalCount={workflowEvaluation.audit.counts.critical}
         workflowAutopilotTaskCount={workflowEvaluation.autopilotTasks.length}
         workflowReadyForRender={workflowEvaluation.readyForFinalRender}
         activeRenderJob={globalRenderJob}
+        onSwitchProject={(slug) => void handleSwitchProject(slug)}
+        onStartNewProject={(title) => void handleStartNewProject(title)}
         onJumpToRender={() => {
           setActiveView('editor');
           setActiveStep(3);
@@ -2573,6 +3178,7 @@ export default function App() {
       <main className="flex-1 pb-12">
         <div className={activeView === 'transcribe' ? 'block' : 'hidden'}>
           <StandaloneTranscriber
+            key={`preprod-${projectSwitchNonce}`}
             settings={settings}
             studioFlow={studioFlow}
             hasDeepgramKey={hasDeepgramKey}
@@ -2640,6 +3246,7 @@ export default function App() {
 
         {activeView === 'editor' && activeStep === 2 && (
           <Step2Timeline
+            key={`step2-${projectSwitchNonce}`}
             projectSlug={projectSlug}
             audioFileName={audioFileName}
             audioObjectUrl={audioObjectUrl}
@@ -2708,6 +3315,7 @@ export default function App() {
 
         {activeView === 'editor' && activeStep === 3 && (
           <Step3Export
+            key={`step3-${projectSwitchNonce}`}
             projectSlug={projectSlug}
             audioFile={audioFile}
             audioFileName={audioFileName}

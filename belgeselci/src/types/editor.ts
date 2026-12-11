@@ -633,6 +633,10 @@ export interface TimelineScene {
   localPath?: string;
   mediaPath?: string;
   assetPath?: string;
+  /** Hydrated disk-sync preview metadata from /api/projects/:slug/load-timeline */
+  previewUrl?: string | null;
+  clipPreviewUrls?: string[];
+  existsOnDisk?: boolean;
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';

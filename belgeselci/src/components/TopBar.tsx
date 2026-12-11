@@ -1,10 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
   FileText,
   Film,
+  FolderOpen,
   Loader2,
+  Plus,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -13,7 +15,12 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { WizardStep } from '../types/editor';
-import type { FinalRenderJobStatus } from '../services/editorApi';
+import {
+  listProjects,
+  type FinalRenderJobStatus,
+  type ProjectSummaryItem,
+} from '../services/editorApi';
+import { formatMMSS } from '../utils/timelineMath';
 import {
   isSoundNotificationsEnabled,
   playSuccessChime,
@@ -39,10 +46,14 @@ interface TopBarProps {
   hasAnyData: boolean;
   projectSlug?: string;
   sceneCount?: number;
+  isSwitchingProject?: boolean;
+  projectsRefreshNonce?: number;
   workflowCriticalCount?: number;
   workflowAutopilotTaskCount?: number;
   workflowReadyForRender?: boolean;
   activeRenderJob?: FinalRenderJobStatus | null;
+  onSwitchProject?: (targetSlug: string) => void;
+  onStartNewProject?: (optionalTitle?: string) => void;
   onJumpToRender?: () => void;
   onOpenWorkflowGuide?: () => void;
   onOpenAssistant?: () => void;
@@ -51,6 +62,16 @@ interface TopBarProps {
   onOpenSettings: () => void;
   onResetPlanAndMedia: () => void;
   onResetSession: () => void;
+}
+
+function formatSlugFallbackName(slug?: string): string {
+  const clean = (slug || '').trim();
+  if (!clean) return 'Proje Seç';
+  const words = clean
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toLocaleUpperCase('tr-TR') + part.slice(1));
+  return words.length > 0 ? words.join(' ') : clean;
 }
 
 const STEPS: Array<{ step: WizardStep; num: string; label: string }> = [
@@ -67,10 +88,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   hasAnyData,
   projectSlug,
   sceneCount,
+  isSwitchingProject = false,
+  projectsRefreshNonce = 0,
   workflowCriticalCount = 0,
   workflowAutopilotTaskCount = 0,
   workflowReadyForRender = false,
   activeRenderJob = null,
+  onSwitchProject,
+  onStartNewProject,
   onJumpToRender,
   onOpenWorkflowGuide,
   onOpenAssistant,
@@ -92,6 +117,70 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [bugCopyState, setBugCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
   const [menuOpen, setMenuOpen] = useState(false);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [projectsMenuOpen, setProjectsMenuOpen] = useState(false);
+  const [projectsList, setProjectsList] = useState<ProjectSummaryItem[]>([]);
+  const [isLoadingProjects, setIsLoadingProjects] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [newProjectTitle, setNewProjectTitle] = useState('');
+  const projectsContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const refreshProjectsList = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) {
+      setIsLoadingProjects(true);
+      setProjectsError(null);
+    }
+    try {
+      const items = await listProjects();
+      setProjectsList(items);
+      if (!opts?.silent) setProjectsError(null);
+    } catch (err) {
+      if (!opts?.silent) {
+        setProjectsError(err instanceof Error ? err.message : 'Projeler listelenemedi.');
+      }
+    } finally {
+      if (!opts?.silent) setIsLoadingProjects(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!onSwitchProject && !onStartNewProject) return;
+    void refreshProjectsList({ silent: true });
+  }, [projectSlug, projectsRefreshNonce, onSwitchProject, onStartNewProject, refreshProjectsList]);
+
+  useEffect(() => {
+    if (!projectsMenuOpen) return;
+    void refreshProjectsList();
+    const onPointerDown = (e: MouseEvent) => {
+      if (projectsContainerRef.current && !projectsContainerRef.current.contains(e.target as Node)) {
+        setProjectsMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProjectsMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [projectsMenuOpen, refreshProjectsList]);
+
+  const activeProjectDisplayName = useMemo(() => {
+    const clean = (projectSlug || '').trim();
+    if (!clean) return 'Proje Seç';
+    const found = projectsList.find((p) => p.projectSlug === clean);
+    return found?.displayName || formatSlugFallbackName(clean);
+  }, [projectSlug, projectsList]);
+
+  const handleSubmitNewProject = () => {
+    if (!onStartNewProject || isSwitchingProject) return;
+    const trimmed = newProjectTitle.trim();
+    setNewProjectTitle('');
+    setProjectsMenuOpen(false);
+    onStartNewProject(trimmed || undefined);
+  };
 
   useEffect(() => {
     return subscribeNotificationPrefs(() => {
@@ -233,6 +322,188 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </span>
               )}
             </nav>
+
+            {/* Compact Multi-Project Switcher Pill */}
+            {(onSwitchProject || onStartNewProject) && (
+              <>
+                <span className="hidden h-4 w-px shrink-0 bg-white/[0.1] sm:inline-block" aria-hidden="true" />
+                <div ref={projectsContainerRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded={projectsMenuOpen}
+                    disabled={isSwitchingProject}
+                    title={
+                      projectSlug
+                        ? `Aktif proje: ${activeProjectDisplayName} (${projectSlug}) — Proje değiştirmek veya yeni proje başlatmak için tıklayın`
+                        : 'Proje seç veya yeni proje başlat'
+                    }
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setProjectsMenuOpen((v) => !v);
+                    }}
+                    className={`flex h-8 max-w-[175px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:max-w-[220px] ${
+                      projectsMenuOpen
+                        ? 'border-[#D99B26]/55 bg-[#1A2230] text-[#FDE68A]'
+                        : projectSlug
+                          ? 'border-white/[0.12] bg-[#131924] text-[#E2E8F0] hover:border-[#D99B26]/40 hover:bg-[#1A2230] hover:text-[#F1F5F9]'
+                          : 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#FDE68A] hover:border-[#D99B26]/60 hover:bg-[#D99B26]/18'
+                    } disabled:cursor-wait disabled:opacity-70`}
+                  >
+                    {isSwitchingProject ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#D99B26]" />
+                    ) : (
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#D99B26]" />
+                    )}
+                    <span className="truncate">
+                      {isSwitchingProject ? 'Yükleniyor...' : activeProjectDisplayName}
+                    </span>
+                    <ChevronDown
+                      className={`h-3 w-3 shrink-0 text-[#64748B] transition-transform ${
+                        projectsMenuOpen ? 'rotate-180 text-[#D99B26]' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {projectsMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Projeler"
+                      className="absolute left-0 mt-2 w-80 origin-top-left overflow-hidden rounded-xl border border-white/[0.1] bg-[#111722] p-2 shadow-2xl shadow-black/70 ring-1 ring-black/40"
+                    >
+                      {/* Top Action: + Yeni Proje Başlat */}
+                      {onStartNewProject && (
+                        <div className="space-y-1.5 pb-2">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={isSwitchingProject}
+                            onClick={handleSubmitNewProject}
+                            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/25 disabled:opacity-50"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>Yeni Proje Başlat</span>
+                          </button>
+                          <input
+                            type="text"
+                            value={newProjectTitle}
+                            onChange={(e) => setNewProjectTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleSubmitNewProject();
+                              }
+                            }}
+                            placeholder="Opsiyonel proje adı (boş bırakılabilir)"
+                            className="w-full rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1.5 text-[11px] text-[#E2E8F0] placeholder-[#64748B] focus:border-[#D99B26]/50 focus:outline-none"
+                          />
+                        </div>
+                      )}
+
+                      <div className="border-t border-white/[0.07] pt-2">
+                        <div className="mb-1.5 flex items-center justify-between px-1.5">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+                            Diskteki Projeler ({projectsList.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void refreshProjectsList()}
+                            disabled={isLoadingProjects}
+                            title="Proje listesini yenile"
+                            className="rounded p-1 text-[#64748B] transition-colors hover:bg-white/[0.06] hover:text-[#CBD5E1] disabled:opacity-40"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${isLoadingProjects ? 'animate-spin text-[#D99B26]' : ''}`}
+                            />
+                          </button>
+                        </div>
+
+                        {isLoadingProjects && projectsList.length === 0 ? (
+                          <div className="flex items-center justify-center gap-2 py-6 text-xs text-[#94A3B8]">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                            <span>Projeler taranıyor...</span>
+                          </div>
+                        ) : projectsError ? (
+                          <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+                            {projectsError}
+                          </div>
+                        ) : projectsList.length === 0 ? (
+                          <div className="px-2 py-4 text-center text-xs text-[#64748B]">
+                            Henüz kayıtlı proje bulunmuyor.
+                          </div>
+                        ) : (
+                          <div className="max-h-72 space-y-1 overflow-y-auto pr-0.5">
+                            {projectsList.map((item) => {
+                              const isActive = item.projectSlug === (projectSlug || '').trim();
+                              return (
+                                <button
+                                  key={item.projectSlug}
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={isSwitchingProject}
+                                  onClick={() => {
+                                    setProjectsMenuOpen(false);
+                                    if (!isActive && onSwitchProject) {
+                                      onSwitchProject(item.projectSlug);
+                                    }
+                                  }}
+                                  className={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                                    isActive
+                                      ? 'border-[#D99B26]/40 bg-[#D99B26]/12 text-[#F1F5F9]'
+                                      : 'border-transparent bg-transparent text-[#CBD5E1] hover:border-white/[0.08] hover:bg-white/[0.05] hover:text-[#F1F5F9]'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span
+                                      className="truncate text-xs font-medium"
+                                      title={item.displayName}
+                                    >
+                                      {item.displayName}
+                                    </span>
+                                    {isActive && (
+                                      <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#D99B26]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#FDE68A]">
+                                        <Check className="h-2.5 w-2.5" />
+                                        Aktif
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                                    <span className="truncate font-mono text-[#64748B]">
+                                      {item.projectSlug}
+                                    </span>
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      <span className="font-mono tabular-nums text-[#94A3B8]">
+                                        {item.sceneCount} sahne
+                                        {item.totalDurationSec > 0
+                                          ? ` · ${formatMMSS(item.totalDurationSec)}`
+                                          : ''}
+                                      </span>
+                                      {item.hasFinalVideo ? (
+                                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-300">
+                                          ✓ Final MP4
+                                        </span>
+                                      ) : item.detectedAudioFile ? (
+                                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-medium text-sky-300">
+                                          ✓ Ses
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <p className="mt-2 border-t border-white/[0.06] px-1.5 pt-1.5 text-[10px] text-[#64748B]">
+                        Geçişte mevcut proje yerel olarak korunur; diskteki projeler silinmez.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           {/* Right: Compact Controls (Canlı Render, Asistan, Rehber, Bug, Sound, Menü) */}
@@ -524,7 +795,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                         className="mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/12"
                       >
                         <RotateCcw className="h-3.5 w-3.5 shrink-0 text-rose-300" />
-                        <span>Her Şeyi Temizle</span>
+                        <div className="min-w-0 flex-1">
+                          <p>Her Şeyi Temizle</p>
+                          <p className="text-[10px] font-normal text-[#64748B]">
+                            Yalnızca açık oturumu sıfırlar, diskteki projeleri silmez
+                          </p>
+                        </div>
                       </button>
                     </>
                   )}

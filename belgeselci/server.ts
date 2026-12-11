@@ -531,6 +531,216 @@ async function ensureProjectStructure(projectSlug: string): Promise<{
   return { projectDir, created };
 }
 
+export interface ProjectSummaryItem {
+  projectSlug: string;
+  displayName: string;
+  sceneCount: number;
+  totalDurationSec: number;
+  detectedAudioFile: string | null;
+  hasTimeline: boolean;
+  hasFinalVideo: boolean;
+  updatedAt: string;
+}
+
+const PROJECT_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg']);
+const PROJECT_VIDEO_OUTPUT_EXTS = new Set(['.mp4', '.mov']);
+
+function formatProjectSlugDisplayName(slug: string): string {
+  const words = slug
+    .split(/[-_]+/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toLocaleUpperCase('tr-TR') + part.slice(1));
+  return words.length > 0 ? words.join(' ') : slug;
+}
+
+export async function findExistingProjectAudioFile(projectDir: string): Promise<string | null> {
+  const candidates = ['input.mp3', 'input.wav', 'input.m4a', 'input.flac', 'input.aac', 'input.ogg'];
+  for (const name of candidates) {
+    const full = resolveSafePathWithin(projectDir, name);
+    if (!full) continue;
+    try {
+      const st = await fsp.stat(full);
+      if (st.isFile() && st.size > 0) return name;
+    } catch {
+      // continue
+    }
+  }
+  // Fallback: detect any other non-empty audio file placed directly in the project folder
+  try {
+    const entries = await fsp.readdir(projectDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!PROJECT_AUDIO_EXTS.has(ext)) continue;
+      const full = resolveSafePathWithin(projectDir, entry.name);
+      if (!full) continue;
+      try {
+        const st = await fsp.stat(full);
+        if (st.isFile() && st.size > 0) return entry.name;
+      } catch {
+        // continue
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function hasProjectFinalVideoOnDisk(projectDir: string): Promise<boolean> {
+  // 1) Check output/ directory for any non-empty .mp4/.mov file
+  const outputDir = resolveSafePathWithin(projectDir, 'output');
+  if (outputDir) {
+    try {
+      const outEntries = await fsp.readdir(outputDir, { withFileTypes: true });
+      for (const entry of outEntries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!PROJECT_VIDEO_OUTPUT_EXTS.has(ext)) continue;
+        const full = resolveSafePathWithin(outputDir, entry.name);
+        if (!full) continue;
+        try {
+          const st = await fsp.stat(full);
+          if (st.isFile() && st.size > 0) return true;
+        } catch {
+          // continue
+        }
+      }
+    } catch {
+      // output/ may not exist yet
+    }
+  }
+
+  // 2) Also check standard render_v2 root output files (belgesel_1080p.mp4 / .mov)
+  for (const fname of ['belgesel_1080p.mp4', 'belgesel_1080p.mov']) {
+    const full = resolveSafePathWithin(projectDir, fname);
+    if (!full) continue;
+    try {
+      const st = await fsp.stat(full);
+      if (st.isFile() && st.size > 0) return true;
+    } catch {
+      // continue
+    }
+  }
+
+  return false;
+}
+
+export async function listProjectsOnDisk(
+  projectsRootOverride?: string
+): Promise<ProjectSummaryItem[]> {
+  const projectsRoot = path.resolve(projectsRootOverride || PROJECTS_ROOT);
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(projectsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const summaries: Array<{ item: ProjectSummaryItem; sortMs: number }> = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const slug = entry.name;
+    if (!slug || slug.startsWith('.') || slug.startsWith('_')) continue;
+    if (!isValidProjectSlug(slug)) continue;
+
+    const projectDir = resolveSafePathWithin(projectsRoot, slug);
+    if (!projectDir) continue;
+
+    let dirMtimeMs = 0;
+    try {
+      const dirStat = await fsp.stat(projectDir);
+      if (!dirStat.isDirectory()) continue;
+      dirMtimeMs = dirStat.mtimeMs;
+    } catch {
+      continue;
+    }
+
+    const [detectedAudioFile, hasFinalVideo] = await Promise.all([
+      findExistingProjectAudioFile(projectDir),
+      hasProjectFinalVideoOnDisk(projectDir),
+    ]);
+
+    let hasTimeline = false;
+    let sceneCount = 0;
+    let totalDurationSec = 0;
+    let displayName = formatProjectSlugDisplayName(slug);
+    let updatedMs = dirMtimeMs;
+
+    const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+    if (timelinePath) {
+      try {
+        const tlStat = await fsp.stat(timelinePath);
+        if (tlStat.isFile()) {
+          hasTimeline = true;
+          updatedMs = Math.max(updatedMs, tlStat.mtimeMs);
+          if (tlStat.size > 0 && tlStat.size <= 15 * 1024 * 1024) {
+            const rawText = (await fsp.readFile(timelinePath, 'utf-8')).replace(/^\uFEFF/, '');
+            const parsed = JSON.parse(rawText) as Record<string, unknown>;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              const titleCandidate = [
+                parsed.projectTitle,
+                parsed.title,
+                parsed.documentaryTitle,
+                parsed.name,
+              ].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+              if (titleCandidate) {
+                displayName = titleCandidate.trim();
+              }
+
+              const rawScenes = Array.isArray(parsed.scenes) ? parsed.scenes : [];
+              sceneCount = rawScenes.length;
+
+              const declaredDuration = Number(parsed.totalAudioDuration);
+              if (Number.isFinite(declaredDuration) && declaredDuration > 0) {
+                totalDurationSec = Number(declaredDuration.toFixed(2));
+              } else if (rawScenes.length > 0) {
+                let maxEnd = 0;
+                let sumDur = 0;
+                for (const sc of rawScenes) {
+                  if (!sc || typeof sc !== 'object') continue;
+                  const rec = sc as Record<string, unknown>;
+                  const e = Number(rec.endSec);
+                  const d = Number(rec.durationSec);
+                  if (Number.isFinite(e) && e > maxEnd) maxEnd = e;
+                  if (Number.isFinite(d) && d > 0) sumDur += d;
+                }
+                const derived = maxEnd > 0 ? maxEnd : sumDur;
+                totalDurationSec = Number(Math.max(0, derived).toFixed(2));
+              }
+            }
+          }
+        }
+      } catch {
+        // Keep safe defaults if timeline.json is missing or unreadable
+      }
+    }
+
+    summaries.push({
+      sortMs: updatedMs,
+      item: {
+        projectSlug: slug,
+        displayName,
+        sceneCount,
+        totalDurationSec,
+        detectedAudioFile,
+        hasTimeline,
+        hasFinalVideo,
+        updatedAt: new Date(updatedMs || Date.now()).toISOString(),
+      },
+    });
+  }
+
+  summaries.sort((a, b) => {
+    if (b.sortMs !== a.sortMs) return b.sortMs - a.sortMs;
+    return a.item.projectSlug.localeCompare(b.item.projectSlug);
+  });
+
+  return summaries.map((s) => s.item);
+}
+
 export async function resetProjectPlanAndMediaOnDisk(
   rawSlug: string,
   projectsRootOverride?: string,
@@ -17602,6 +17812,19 @@ KURALLAR:
   });
 
   // 5. Project Folder Management & Local Media Service (BelgeselStudyosu_v2/projects/<slug>/)
+  app.get('/api/projects', async (_req: Request, res: Response) => {
+    try {
+      const projects = await listProjectsOnDisk(PROJECTS_ROOT);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, projects });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Projeler listelenemedi.';
+      res.locals.__studioLogged = true;
+      studioLogger.error('GET /api/projects', msg, err);
+      res.status(500).json({ ok: false, error: msg, projects: [] });
+    }
+  });
+
   app.post('/api/projects/init', async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as { name?: string; slug?: string };
@@ -23386,40 +23609,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     return `/api/projects/${encodeURIComponent(projectSlug)}/media/${encodedSub}`;
   }
 
-  async function findExistingProjectAudioFile(projectDir: string): Promise<string | null> {
-    const candidates = ['input.mp3', 'input.wav', 'input.m4a', 'input.flac', 'input.aac', 'input.ogg'];
-    for (const name of candidates) {
-      const full = resolveSafePathWithin(projectDir, name);
-      if (!full) continue;
-      try {
-        const st = await fsp.stat(full);
-        if (st.isFile() && st.size > 0) return name;
-      } catch {
-        // continue
-      }
-    }
-    // Fallback: detect any other non-empty audio file placed directly in the project folder
-    try {
-      const entries = await fsp.readdir(projectDir, { withFileTypes: true });
-      const audioExts = new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg']);
-      for (const entry of entries) {
-        if (!entry.isFile()) continue;
-        const ext = path.extname(entry.name).toLowerCase();
-        if (!audioExts.has(ext)) continue;
-        const full = resolveSafePathWithin(projectDir, entry.name);
-        if (!full) continue;
-        try {
-          const st = await fsp.stat(full);
-          if (st.isFile() && st.size > 0) return entry.name;
-        } catch {
-          // continue
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  }
+  // findExistingProjectAudioFile is hoisted to module scope for reuse by listProjectsOnDisk()
 
   async function findExistingFinalRenderOutput(projectDir: string): Promise<{
     outputFile: string;

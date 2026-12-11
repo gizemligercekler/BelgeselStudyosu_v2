@@ -2267,6 +2267,38 @@ export async function regenerateSceneRangeWithServer(
 // Faz 2: Project Folder Management & Natural Stock Video/Image APIs
 // ---------------------------------------------------------------------------
 
+export interface ProjectSummaryItem {
+  projectSlug: string;
+  displayName: string;
+  sceneCount: number;
+  totalDurationSec: number;
+  detectedAudioFile: string | null;
+  hasTimeline: boolean;
+  hasFinalVideo: boolean;
+  updatedAt: string;
+}
+
+export async function listProjects(): Promise<ProjectSummaryItem[]> {
+  const result = await runSingleFetch<{ ok?: boolean; projects?: ProjectSummaryItem[] }>(
+    '/api/projects',
+    {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+      },
+    },
+    'Projeleri listeleme',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return Array.isArray(result.data?.projects) ? result.data.projects : [];
+}
+
 export interface ProjectInitResponse {
   ok: boolean;
   projectSlug: string;
