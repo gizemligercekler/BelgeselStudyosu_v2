@@ -1,16 +1,21 @@
 /**
- * v4.7.1: 0-Quota SHA-256 Content-Fingerprint Duplicate Media Shield
+ * v4.7.1 + v4.7.2: 0-Quota SHA-256 Content-Fingerprint & Cross-Format dHash Duplicate Media Shield
  *
- * Computes deterministic, cached content fingerprints (`<size>:<sha256>`) for local media files:
+ * Computes deterministic, cached content fingerprints (`<size>:<sha256>`) and 64-bit visual
+ * perceptual hashes (`dHash`, 9x8 grayscale via ffmpeg) for local media files:
  *  - Files <= 32 MB (all images and short clips): full-file SHA-256 (`size:sha256(allBytes)`).
  *  - Files > 32 MB (large videos): constant-cost sampled SHA-256
  *    (`size:sha256(first 2MB + middle 2MB + last 2MB)`).
- *  - In-memory `Map<absPath, { mtimeMs, size, fingerprint }>` cache avoids redundant disk reads
- *    whenever `mtimeMs` and `size` are unchanged.
+ *  - Cross-format visual `dHash` (JPG <-> MP4 / PNG <-> JPG): 64-bit horizontal gradient hash
+ *    cached by `(absPath, mtimeMs, size)` with low-contrast / uniform-frame rejection.
+ *  - Universal scene media reference extractor (`extractSceneMediaRefs`) covering top-level media
+ *    fields, `motionSpec.data` image keys (`imagePath`, `backdropPath`, `images[]`, etc.), and
+ *    `videoClips[].path` with within-scene deduplication.
  *  - Safe local URL/path resolver (`resolveLocalMediaPath`) handles `/api/projects/:slug/media/...`,
  *    `/api/local-library/file/:id`, `local://<id>`, relative project paths, `media/`,
  *    `media-library/`, and existing absolute local paths without ever throwing or fetching remote URLs.
  */
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -77,6 +82,7 @@ export function clearMediaFingerprintCache(): void {
   fingerprintCache.clear();
   cacheHits = 0;
   cacheMisses = 0;
+  clearDHashCache();
 }
 
 export function getMediaFingerprintCacheStats(): {
@@ -443,4 +449,461 @@ export function computeMediaRefFingerprint(
   const fingerprint = computeMediaFileFingerprint(absPath);
   if (!fingerprint) return null;
   return { absPath, fingerprint };
+}
+
+// ---------------------------------------------------------------------------
+// v4.7.2: Universal Scene Media Reference Extractor (including motionSpec.data)
+// ---------------------------------------------------------------------------
+
+export const MOTION_DATA_IMAGE_KEYS = [
+  'imagePath',
+  'backdropPath',
+  'backgroundImage',
+  'photoPath',
+  'sourceImage',
+  'imageUrl',
+  'leftImagePath',
+  'rightImagePath',
+  'sourceFile',
+  'localPath',
+] as const;
+
+export interface SceneMediaRefItem {
+  raw: string;
+  sourceField: string;
+}
+
+const INLINE_NON_FILE_URI_RE = /^(?:data|blob|javascript|mailto):/i;
+const LOCAL_PREVIEW_URL_RE = /^(?:\/api\/projects\/[^/]+\/media\/|\/api\/local-library\/file\/|local:\/\/)/i;
+
+function normalizeSceneRefDedupeKey(raw: string): string {
+  return raw
+    .trim()
+    .split('#')[0]
+    .split('?')[0]
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/\/{2,}/g, '/')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Extracts all media path references from a scene object (deduplicated within the same scene):
+ *  - `scene.filename`, `scene.imagePath`, `scene.videoPath`
+ *  - Local `scene.previewUrl` (`/api/projects/.../media/...`, `/api/local-library/file/...`, `local://...`)
+ *  - `scene.motionSpec?.renderedPath`
+ *  - `scene.motionSpec?.data` string paths (`imagePath`, `backdropPath`, `backgroundImage`,
+ *    `photoPath`, `sourceImage`, `imageUrl`, `leftImagePath`, `rightImagePath`, `sourceFile`, `localPath`)
+ *  - `scene.motionSpec?.data?.images[]` string paths (or object entries with `path`/`imagePath`/`src`/`url`)
+ *  - `scene.videoClips[].path` (plus `videoPath`, `filename`)
+ */
+export function extractSceneMediaRefs(scene: unknown): SceneMediaRefItem[] {
+  if (!scene || typeof scene !== 'object') return [];
+  const sc = scene as Record<string, unknown>;
+  const results: SceneMediaRefItem[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushRef = (raw: unknown, sourceField: string) => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('\0')) return;
+    if (INLINE_NON_FILE_URI_RE.test(trimmed)) return;
+    const key = normalizeSceneRefDedupeKey(trimmed);
+    if (!key || seenKeys.has(key)) return;
+    seenKeys.add(key);
+    results.push({ raw: trimmed, sourceField });
+  };
+
+  pushRef(sc.filename, 'filename');
+  pushRef(sc.imagePath, 'imagePath');
+  pushRef(sc.videoPath, 'videoPath');
+
+  if (typeof sc.previewUrl === 'string' && LOCAL_PREVIEW_URL_RE.test(sc.previewUrl.trim())) {
+    pushRef(sc.previewUrl, 'previewUrl');
+  }
+
+  const ms = sc.motionSpec && typeof sc.motionSpec === 'object' ? (sc.motionSpec as Record<string, unknown>) : null;
+  if (ms) {
+    pushRef(ms.renderedPath, 'motionSpec.renderedPath');
+    const msData = ms.data && typeof ms.data === 'object' ? (ms.data as Record<string, unknown>) : null;
+    if (msData) {
+      for (const key of MOTION_DATA_IMAGE_KEYS) {
+        pushRef(msData[key], `motionSpec.data.${key}`);
+      }
+      if (Array.isArray(msData.images)) {
+        for (let i = 0; i < msData.images.length; i += 1) {
+          const entry = msData.images[i];
+          if (typeof entry === 'string') {
+            pushRef(entry, `motionSpec.data.images[${i}]`);
+          } else if (entry && typeof entry === 'object') {
+            const obj = entry as Record<string, unknown>;
+            pushRef(obj.path, `motionSpec.data.images[${i}].path`);
+            pushRef(obj.imagePath, `motionSpec.data.images[${i}].imagePath`);
+            pushRef(obj.src, `motionSpec.data.images[${i}].src`);
+            pushRef(obj.url, `motionSpec.data.images[${i}].url`);
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(sc.videoClips)) {
+    for (let i = 0; i < sc.videoClips.length; i += 1) {
+      const clip = sc.videoClips[i];
+      if (typeof clip === 'string') {
+        pushRef(clip, `videoClips[${i}]`);
+      } else if (clip && typeof clip === 'object') {
+        const cl = clip as Record<string, unknown>;
+        pushRef(cl.path, `videoClips[${i}].path`);
+        pushRef(cl.videoPath, `videoClips[${i}].videoPath`);
+        pushRef(cl.filename, `videoClips[${i}].filename`);
+      }
+    }
+  }
+
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// v4.7.2: 0-Quota Cross-Format 64-Bit Perceptual Hash (dHash via ffmpeg)
+// ---------------------------------------------------------------------------
+
+export const DHASH_MAX_HAMMING_DISTANCE = 4;
+export const DHASH_MIN_GRAY_STDDEV = 10;
+export const DHASH_MIN_ACTIVE_BITS = 4; // Reject <= 3 ones or >= 61 ones (near-constant gradients)
+export const DHASH_DEFAULT_TIMEOUT_MS = 8_000;
+export const DHASH_DEFAULT_CONCURRENCY = 6;
+const DHASH_VIDEO_SEEK_SEC = 0.4;
+const DHASH_HEX_RE = /^[0-9a-f]{16}$/i;
+
+const DHASH_IMAGE_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.avif',
+]);
+
+const DHASH_VIDEO_EXTENSIONS = new Set([
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.m4v',
+  '.avi',
+  '.wmv',
+  '.ts',
+  '.mts',
+]);
+
+interface DHashCacheEntry {
+  mtimeMs: number;
+  size: number;
+  dhash: string | null;
+}
+
+const dHashCache = new Map<string, DHashCacheEntry>();
+let dHashCacheHits = 0;
+let dHashCacheMisses = 0;
+let ffmpegMissingForDHash = false;
+
+function setCachedDHash(absPath: string, entry: DHashCacheEntry): void {
+  if (dHashCache.size >= FINGERPRINT_CACHE_MAX_ENTRIES && !dHashCache.has(absPath)) {
+    const oldestKey = dHashCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      dHashCache.delete(oldestKey);
+    }
+  }
+  dHashCache.set(absPath, entry);
+}
+
+export function clearDHashCache(): void {
+  dHashCache.clear();
+  dHashCacheHits = 0;
+  dHashCacheMisses = 0;
+  ffmpegMissingForDHash = false;
+}
+
+export function getDHashCacheStats(): {
+  size: number;
+  hits: number;
+  misses: number;
+} {
+  return {
+    size: dHashCache.size,
+    hits: dHashCacheHits,
+    misses: dHashCacheMisses,
+  };
+}
+
+export function isVisualMediaFilePath(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  return DHASH_IMAGE_EXTENSIONS.has(ext) || DHASH_VIDEO_EXTENSIONS.has(ext);
+}
+
+/**
+ * Computes a 64-bit horizontal difference hash (dHash) from a 9x8 (72-byte) 8-bit grayscale frame.
+ *
+ * False-positive shield:
+ *  - Returns `null` if grayscale pixel standard deviation < `DHASH_MIN_GRAY_STDDEV` (10)
+ *    (black fade-ins, solid-color slates, ultra-low-contrast frames).
+ *  - Returns `null` if the resulting 64-bit hash has <= 3 or >= 61 set bits (near-monotonic ramp).
+ */
+export function computeDHashFromGray9x8(pixels: Uint8Array | Buffer): string | null {
+  if (!pixels || pixels.length < 72) return null;
+
+  let sum = 0;
+  for (let i = 0; i < 72; i += 1) {
+    sum += pixels[i];
+  }
+  const mean = sum / 72;
+
+  let varianceSum = 0;
+  for (let i = 0; i < 72; i += 1) {
+    const diff = pixels[i] - mean;
+    varianceSum += diff * diff;
+  }
+  const stdDev = Math.sqrt(varianceSum / 72);
+  if (!Number.isFinite(stdDev) || stdDev < DHASH_MIN_GRAY_STDDEV) {
+    return null;
+  }
+
+  let hash = 0n;
+  let onesCount = 0;
+  for (let row = 0; row < 8; row += 1) {
+    const rowOffset = row * 9;
+    for (let col = 0; col < 8; col += 1) {
+      const bit = pixels[rowOffset + col] > pixels[rowOffset + col + 1] ? 1n : 0n;
+      hash = (hash << 1n) | bit;
+      if (bit === 1n) onesCount += 1;
+    }
+  }
+
+  if (onesCount < DHASH_MIN_ACTIVE_BITS || onesCount > 64 - DHASH_MIN_ACTIVE_BITS) {
+    return null;
+  }
+
+  return hash.toString(16).padStart(16, '0');
+}
+
+/**
+ * Computes the Hamming distance (0..64) between two 16-char hex 64-bit dHash strings.
+ * Returns `64` if either hash is invalid.
+ */
+export function dHashHammingDistance(hashA: string, hashB: string): number {
+  if (typeof hashA !== 'string' || typeof hashB !== 'string') return 64;
+  const a = hashA.trim();
+  const b = hashB.trim();
+  if (!DHASH_HEX_RE.test(a) || !DHASH_HEX_RE.test(b)) return 64;
+  let xor = BigInt(`0x${a}`) ^ BigInt(`0x${b}`);
+  let dist = 0;
+  while (xor !== 0n) {
+    xor &= xor - 1n;
+    dist += 1;
+  }
+  return dist;
+}
+
+function extractGray9x8ViaFfmpeg(
+  absPath: string,
+  seekSec: number | null,
+  timeoutMs: number
+): Promise<{ pixels: Buffer | null; enoent?: boolean }> {
+  return new Promise((resolve) => {
+    const args: string[] = ['-nostdin', '-hide_banner', '-loglevel', 'error'];
+    if (seekSec !== null && seekSec > 0) {
+      args.push('-ss', String(seekSec));
+    }
+    args.push(
+      '-i',
+      absPath,
+      '-frames:v',
+      '1',
+      '-an',
+      '-sn',
+      '-dn',
+      '-vf',
+      'scale=9:8:flags=area,format=gray',
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'gray',
+      'pipe:1'
+    );
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn('ffmpeg', args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
+        windowsHide: true,
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      resolve({ pixels: null, enoent: code === 'ENOENT' });
+      return;
+    }
+
+    let settled = false;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const MAX_STDOUT_BYTES = 4096;
+
+    const finish = (result: { pixels: Buffer | null; enoent?: boolean }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore kill error
+      }
+      finish({ pixels: null });
+    }, Math.max(1000, timeoutMs));
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (totalBytes >= MAX_STDOUT_BYTES) return;
+      chunks.push(chunk);
+      totalBytes += chunk.length;
+    });
+
+    // Drain stderr so child process can never block on full stderr buffer
+    child.stderr?.on('data', () => {
+      // intentionally drained
+    });
+
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      finish({ pixels: null, enoent: err?.code === 'ENOENT' });
+    });
+
+    child.on('close', (code) => {
+      if (code === 0 && totalBytes >= 72) {
+        const merged = Buffer.concat(chunks, totalBytes);
+        finish({ pixels: merged.subarray(0, 72) });
+      } else {
+        finish({ pixels: null });
+      }
+    });
+  });
+}
+
+/**
+ * Computes a cached 64-bit visual perceptual hash (`dHash`) for a local image or video file
+ * using `ffmpeg` (0 LLM quota).
+ *
+ * - Cached by `(absPath, mtimeMs, size)`.
+ * - Videos seek to `0.4s` first (to bypass black fade-ins), falling back to `0s` if frame extraction fails.
+ * - Never throws; silently returns `null` if `ffmpeg` is missing, file is unreadable, or frame is low-contrast.
+ */
+export async function computeMediaFileDHash(
+  filePath: string,
+  options?: { timeoutMs?: number }
+): Promise<string | null> {
+  if (typeof filePath !== 'string') return null;
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+
+  const absPath = path.resolve(trimmed);
+  if (!isVisualMediaFilePath(absPath)) return null;
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(absPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size <= 0) return null;
+
+  const cached = dHashCache.get(absPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    dHashCacheHits += 1;
+    return cached.dhash;
+  }
+
+  if (ffmpegMissingForDHash) {
+    return null;
+  }
+
+  dHashCacheMisses += 1;
+  const timeoutMs = options?.timeoutMs ?? DHASH_DEFAULT_TIMEOUT_MS;
+  const ext = path.extname(absPath).toLowerCase();
+  const isVideo = DHASH_VIDEO_EXTENSIONS.has(ext);
+
+  let pixels: Buffer | null = null;
+  if (isVideo) {
+    const firstTry = await extractGray9x8ViaFfmpeg(absPath, DHASH_VIDEO_SEEK_SEC, timeoutMs);
+    if (firstTry.enoent) {
+      ffmpegMissingForDHash = true;
+      return null;
+    }
+    pixels = firstTry.pixels;
+    if (!pixels) {
+      const fallbackTry = await extractGray9x8ViaFfmpeg(absPath, 0, timeoutMs);
+      if (fallbackTry.enoent) {
+        ffmpegMissingForDHash = true;
+        return null;
+      }
+      pixels = fallbackTry.pixels;
+    }
+  } else {
+    const imgTry = await extractGray9x8ViaFfmpeg(absPath, null, timeoutMs);
+    if (imgTry.enoent) {
+      ffmpegMissingForDHash = true;
+      return null;
+    }
+    pixels = imgTry.pixels;
+  }
+
+  const dhash = pixels ? computeDHashFromGray9x8(pixels) : null;
+  setCachedDHash(absPath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    dhash,
+  });
+  return dhash;
+}
+
+/**
+ * Computes `dHash` values for a list of local media paths with bounded concurrency.
+ * Returns a `Map<resolvedAbsPath, string | null>`. Never throws.
+ */
+export async function computeMediaFilesDHashBatch(
+  filePaths: string[],
+  options?: { concurrency?: number; timeoutMs?: number }
+): Promise<Map<string, string | null>> {
+  const uniquePaths = Array.from(
+    new Set(
+      filePaths
+        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0 && !p.includes('\0'))
+        .map((p) => path.resolve(p.trim()))
+    )
+  );
+  const results = new Map<string, string | null>();
+  if (uniquePaths.length === 0) return results;
+
+  const concurrency = Math.max(1, Math.min(16, Math.floor(options?.concurrency ?? DHASH_DEFAULT_CONCURRENCY)));
+  let nextIdx = 0;
+
+  const worker = async () => {
+    while (nextIdx < uniquePaths.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      const absPath = uniquePaths[idx];
+      const dhash = await computeMediaFileDHash(absPath, { timeoutMs: options?.timeoutMs });
+      results.set(absPath, dhash);
+    }
+  };
+
+  const workerCount = Math.min(concurrency, uniquePaths.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
 }

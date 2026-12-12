@@ -26,7 +26,11 @@ import {
 } from './timelineIo.ts';
 import {
   computeMediaFileFingerprint,
+  computeMediaFilesDHashBatch,
   computeMediaRefFingerprint,
+  DHASH_MAX_HAMMING_DISTANCE,
+  dHashHammingDistance,
+  extractSceneMediaRefs,
   fingerprintToMediaKey,
   resolveLocalMediaPath,
   shortFingerprint,
@@ -203,6 +207,7 @@ export interface AuditTimelineScene {
   orderNumber?: number;
   filename?: string;
   imagePath?: string;
+  videoPath?: string;
   cleanTitle?: string;
   title?: string;
   era?: string;
@@ -1417,18 +1422,8 @@ interface NormalizedSceneMediaRef {
   displayPath: string;
   pathKeys: string[];
   baseName: string;
+  absPath: string | null;
   fingerprint: string | null;
-}
-
-function isAnimationSceneForDuplicateFingerprint(scene: AuditTimelineScene): boolean {
-  const mediaType = String(scene.mediaType || '').trim().toLowerCase();
-  const visualType = String(scene.visualType || '').trim().toLowerCase();
-  return (
-    mediaType === 'motion_graphic' ||
-    visualType === 'custom_html' ||
-    Boolean(scene.customHtmlPath || scene.motionSpec?.customHtmlPath || scene.motionSpec?.inlineHtml) ||
-    Boolean(scene.motionSpec?.template)
-  );
 }
 
 function isFingerprintableMediaPath(absPath: string): boolean {
@@ -1480,54 +1475,44 @@ function collectUniqueSceneMediaRefs(
   scene: AuditTimelineScene,
   projectDir: string
 ): NormalizedSceneMediaRef[] {
-  const isAnimationScene = isAnimationSceneForDuplicateFingerprint(scene);
-  const rawCandidates: Array<unknown> = [
-    scene.filename,
-    scene.imagePath,
-    scene.customHtmlPath,
-    scene.motionSpec?.customHtmlPath,
-    scene.motionSpec?.renderedPath,
-  ];
-  if (Array.isArray(scene.videoClips)) {
-    for (const clip of scene.videoClips) {
-      rawCandidates.push(clip?.path);
-    }
-  }
-  if (
-    typeof scene.previewUrl === 'string' &&
-    /^\/api\/projects\/[^/]+\/media\//i.test(scene.previewUrl.trim())
-  ) {
-    rawCandidates.push(scene.previewUrl);
-  }
+  const rawCandidates: Array<unknown> = extractSceneMediaRefs(scene).map((item) => item.raw);
+  if (scene.customHtmlPath) rawCandidates.push(scene.customHtmlPath);
+  if (scene.motionSpec?.customHtmlPath) rawCandidates.push(scene.motionSpec.customHtmlPath);
 
   const uniqueRefs: NormalizedSceneMediaRef[] = [];
   const byPathKey = new Map<string, NormalizedSceneMediaRef>();
   const byBaseName = new Map<string, NormalizedSceneMediaRef>();
+  const byAbsPath = new Map<string, NormalizedSceneMediaRef>();
   const byFingerprint = new Map<string, NormalizedSceneMediaRef>();
 
   for (const raw of rawCandidates) {
     const norm = normalizeSceneMediaPathForDuplicateCheck(raw, projectDir);
     if (!norm) continue;
 
+    let absPath: string | null = null;
     let fingerprint: string | null = null;
-    if (!isAnimationScene) {
-      const absPath = resolveLocalMediaPath(raw, { projectDir });
-      if (absPath && isFingerprintableMediaPath(absPath)) {
-        fingerprint = computeMediaFileFingerprint(absPath);
-      }
+    const resolved = resolveLocalMediaPath(raw, { projectDir });
+    if (resolved && isFingerprintableMediaPath(resolved)) {
+      absPath = resolved;
+      fingerprint = computeMediaFileFingerprint(resolved);
     }
 
-    // Deduplicate within the SAME scene so filename + imagePath + renderedPath + previewUrl never self-collide
+    // Deduplicate within the SAME scene so filename + imagePath + motionSpec fields + previewUrl never self-collide
     const existing =
       byPathKey.get(norm.pathKey) ||
       (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(norm.baseName)
         ? byBaseName.get(norm.baseName)
         : undefined) ||
+      (absPath ? byAbsPath.get(absPath) : undefined) ||
       (fingerprint ? byFingerprint.get(fingerprint) : undefined);
 
     if (existing) {
       if (!existing.pathKeys.includes(norm.pathKey)) {
         existing.pathKeys.push(norm.pathKey);
+      }
+      if (!existing.absPath && absPath) {
+        existing.absPath = absPath;
+        byAbsPath.set(absPath, existing);
       }
       if (!existing.fingerprint && fingerprint) {
         existing.fingerprint = fingerprint;
@@ -1548,12 +1533,16 @@ function collectUniqueSceneMediaRefs(
       displayPath: norm.displayPath,
       pathKeys: [norm.pathKey],
       baseName: norm.baseName,
+      absPath,
       fingerprint,
     };
     uniqueRefs.push(entry);
     byPathKey.set(norm.pathKey, entry);
     if (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(norm.baseName)) {
       byBaseName.set(norm.baseName, entry);
+    }
+    if (absPath) {
+      byAbsPath.set(absPath, entry);
     }
     if (fingerprint) {
       byFingerprint.set(fingerprint, entry);
@@ -1563,16 +1552,25 @@ function collectUniqueSceneMediaRefs(
   return uniqueRefs;
 }
 
-function detectDuplicateMediaIssues(params: {
+async function detectDuplicateMediaIssues(params: {
   projectDir: string;
   scenes: AuditTimelineScene[];
   targetIndexSet: Set<number>;
-}): QualityAuditIssue[] {
+}): Promise<QualityAuditIssue[]> {
   const duplicateIssues: QualityAuditIssue[] = [];
   type DuplicateOwnerRecord = { sceneIndex: number; orderNumber: number; displayPath: string };
   const firstSeenByPath = new Map<string, DuplicateOwnerRecord>();
   const firstSeenByBase = new Map<string, DuplicateOwnerRecord>();
   const firstSeenByFingerprint = new Map<string, DuplicateOwnerRecord>();
+  const reportedScenePairs = new Set<string>();
+  const makePairKey = (a: number, b: number): string => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+  const perSceneCollected: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    sceneTitle: string;
+    refs: NormalizedSceneMediaRef[];
+  }> = [];
 
   for (let sceneIndex = 0; sceneIndex < params.scenes.length; sceneIndex += 1) {
     const scene = params.scenes[sceneIndex];
@@ -1581,6 +1579,7 @@ function detectDuplicateMediaIssues(params: {
     const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
     const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
     const sceneRefs = collectUniqueSceneMediaRefs(scene, params.projectDir);
+    perSceneCollected.push({ sceneIndex, orderNumber, sceneTitle, refs: sceneRefs });
     const reportedCollisionKeysForScene = new Set<string>();
     const reportedOwnerPairsForScene = new Set<string>();
 
@@ -1596,8 +1595,9 @@ function detectDuplicateMediaIssues(params: {
 
       const fpOwner = ref.fingerprint ? firstSeenByFingerprint.get(ref.fingerprint) : undefined;
 
-      // 1) Existing path/filename-based collision (deduplicated against content-fingerprint collision)
+      // 1) Existing path/filename-based collision (deduplicated against content-fingerprint & dHash)
       if (nameOwner && nameOwner.sceneIndex !== sceneIndex) {
+        reportedScenePairs.add(makePairKey(nameOwner.sceneIndex, sceneIndex));
         const collisionKey = `${nameOwner.sceneIndex}|${
           DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName) ? ref.pathKeys[0] : ref.baseName
         }`;
@@ -1636,9 +1636,10 @@ function detectDuplicateMediaIssues(params: {
         continue;
       }
 
-      // 2) v4.7.1: 0-Quota SHA-256 content-fingerprint collision across differently named files
-      // (e.g. `media/images/30_local.jpg` vs `media/images/73_local.jpg`)
+      // 2) v4.7.1 + v4.7.2: 0-Quota SHA-256 content-fingerprint collision across differently named files
+      // (including motion_graphic / living_photo `motionSpec.data.imagePath` & `videoClips[].path`)
       if (fpOwner && fpOwner.sceneIndex !== sceneIndex && ref.fingerprint) {
+        reportedScenePairs.add(makePairKey(fpOwner.sceneIndex, sceneIndex));
         const fpCollisionKey = `${fpOwner.sceneIndex}|fp:${ref.fingerprint}`;
         if (
           params.targetIndexSet.has(sceneIndex) &&
@@ -1693,6 +1694,80 @@ function detectDuplicateMediaIssues(params: {
     }
   }
 
+  // 3) v4.7.2: 0-Quota Cross-Format Visual Perceptual Hash (dHash) pass for unmatched scene pairs
+  // Catches JPG <-> MP4 (Omni Image-to-Video / living_photo) and re-compressed PNG <-> JPG duplicates.
+  const allAbsPathsForDHash: string[] = [];
+  for (const item of perSceneCollected) {
+    for (const ref of item.refs) {
+      if (ref.absPath) {
+        allAbsPathsForDHash.push(ref.absPath);
+      }
+    }
+  }
+
+  if (allAbsPathsForDHash.length >= 2) {
+    const dHashByPath = await computeMediaFilesDHashBatch(allAbsPathsForDHash);
+    const seenDHashRefs: Array<{
+      sceneIndex: number;
+      orderNumber: number;
+      displayPath: string;
+      dhash: string;
+    }> = [];
+
+    for (const item of perSceneCollected) {
+      const currentSceneHashes: Array<{ displayPath: string; dhash: string }> = [];
+      for (const ref of item.refs) {
+        if (!ref.absPath) continue;
+        const dhash = dHashByPath.get(path.resolve(ref.absPath));
+        if (!dhash) continue;
+        currentSceneHashes.push({ displayPath: ref.displayPath, dhash });
+
+        for (const prev of seenDHashRefs) {
+          if (prev.sceneIndex === item.sceneIndex) continue;
+          const pairKey = makePairKey(prev.sceneIndex, item.sceneIndex);
+          if (reportedScenePairs.has(pairKey)) continue;
+
+          const dist = dHashHammingDistance(dhash, prev.dhash);
+          if (dist <= DHASH_MAX_HAMMING_DISTANCE) {
+            reportedScenePairs.add(pairKey);
+            if (params.targetIndexSet.has(item.sceneIndex)) {
+              const message = `Sahne #${item.orderNumber} (${ref.displayPath}) ile Sahne #${prev.orderNumber} (${prev.displayPath}) görsel olarak aynı kareyi/kaynağı kullanıyor (görsel benzerlik parmak izi (dHash — çapraz format / video eşleşmesi), Hamming mesafesi: ${dist}/64).`;
+              duplicateIssues.push({
+                id: buildQualityIssueId({
+                  sceneIndex: item.sceneIndex,
+                  category: 'duplicate_media',
+                  source: 'deterministic',
+                  evidence: message,
+                }),
+                sceneIndex: item.sceneIndex,
+                orderNumber: item.orderNumber,
+                sceneTitle: item.sceneTitle,
+                severity: 'high',
+                category: 'duplicate_media',
+                message,
+                description: message,
+                visualObservation: message,
+                evidence: message,
+                fixHint: `Görsel benzerlik parmak izi (dHash) Sahne #${prev.orderNumber} (${prev.displayPath}) ile çakışan medyayı (${ref.displayPath}) farklı, benzersiz bir görsel, video veya animasyon ile değiştirin.`,
+                source: 'deterministic',
+              });
+            }
+            break;
+          }
+        }
+      }
+
+      for (const h of currentSceneHashes) {
+        seenDHashRefs.push({
+          sceneIndex: item.sceneIndex,
+          orderNumber: item.orderNumber,
+          displayPath: h.displayPath,
+          dhash: h.dhash,
+        });
+      }
+    }
+  }
+
   return duplicateIssues;
 }
 
@@ -1709,7 +1784,7 @@ export async function runLocalPreChecks(params: {
   const targetIndexSet = new Set<number>(indices);
 
   // 2.0 Zero-quota deterministic duplicate media detector across ALL scenes
-  const duplicateMediaIssues = detectDuplicateMediaIssues({
+  const duplicateMediaIssues = await detectDuplicateMediaIssues({
     projectDir: params.projectDir,
     scenes: params.scenes,
     targetIndexSet,
@@ -2116,29 +2191,59 @@ const AMBIENCE_SLOT_KEYS = [
 ] as const;
 
 function findLatestOutputMp4(projectDir: string): string | null {
-  const outputDir = resolveInsideDir(projectDir, 'output');
-  if (!outputDir || !fs.existsSync(outputDir)) return null;
-  let entries: fs.Dirent[] = [];
-  try {
-    entries = fs.readdirSync(outputDir, { withFileTypes: true });
-  } catch {
-    return null;
-  }
   const mp4Candidates: Array<{ absPath: string; mtimeMs: number }> = [];
-  for (const ent of entries) {
-    if (!ent.isFile()) continue;
-    if (!ent.name.toLowerCase().endsWith('.mp4')) continue;
-    const absPath = resolveInsideDir(outputDir, ent.name);
-    if (!absPath) continue;
+  const seenPaths = new Set<string>();
+  const addCandidate = (absPath: string | null, minBytes = 1) => {
+    if (!absPath) return;
+    const resolved = path.resolve(absPath);
+    if (seenPaths.has(resolved)) return;
     try {
-      const st = fs.statSync(absPath);
-      if (st.size > 0) {
-        mp4Candidates.push({ absPath, mtimeMs: st.mtimeMs });
+      const st = fs.statSync(resolved);
+      if (st.isFile() && st.size >= minBytes) {
+        seenPaths.add(resolved);
+        mp4Candidates.push({ absPath: resolved, mtimeMs: st.mtimeMs });
       }
     } catch {
       // ignore unreadable candidate
     }
+  };
+
+  // 1) output/*.mp4 and output/*.mov (same convention as GET /api/projects)
+  const outputDir = resolveInsideDir(projectDir, 'output');
+  if (outputDir && fs.existsSync(outputDir)) {
+    try {
+      const entries = fs.readdirSync(outputDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isFile()) continue;
+        const lower = ent.name.toLowerCase();
+        if (lower.startsWith('.') || lower.endsWith('.tmp.mp4')) continue;
+        if (!lower.endsWith('.mp4') && !lower.endsWith('.mov')) continue;
+        addCandidate(resolveInsideDir(outputDir, ent.name), 1);
+      }
+    } catch {
+      // ignore unreadable output dir
+    }
   }
+
+  // 2) Project root canonical render outputs (`belgesel_1080p.mp4` / `belgesel_1080p.mov`)
+  for (const name of ['belgesel_1080p.mp4', 'belgesel_1080p.mov']) {
+    addCandidate(resolveInsideDir(projectDir, name), 1);
+  }
+
+  // 3) Any other substantial rendered `.mp4` directly in project root (> 100 KB, matching GET /api/projects)
+  try {
+    const rootEntries = fs.readdirSync(projectDir, { withFileTypes: true });
+    for (const ent of rootEntries) {
+      if (!ent.isFile()) continue;
+      const lower = ent.name.toLowerCase();
+      if (lower.startsWith('.') || lower.endsWith('.tmp.mp4')) continue;
+      if (!lower.endsWith('.mp4')) continue;
+      addCandidate(resolveInsideDir(projectDir, ent.name), 100 * 1024 + 1);
+    }
+  } catch {
+    // ignore unreadable project dir
+  }
+
   mp4Candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return mp4Candidates[0]?.absPath || null;
 }
@@ -4657,7 +4762,10 @@ function collectUsedMediaKeysFromScenes(
     addKey(sc.localId);
     addFingerprint(sc.filename);
     addFingerprint(sc.imagePath);
-    addFingerprint(sc.previewUrl);
+    for (const ref of extractSceneMediaRefs(rawScene)) {
+      addKey(ref.raw);
+      addFingerprint(ref.raw);
+    }
     if (Array.isArray(sc.videoClips)) {
       for (const clip of sc.videoClips) {
         if (clip && typeof clip === 'object') {
@@ -4679,14 +4787,6 @@ function collectUsedMediaKeysFromScenes(
           addKey(obj.filePath);
           addFingerprint(obj.filePath);
         }
-      }
-    }
-    const ms = sc.motionSpec as Record<string, unknown> | undefined;
-    if (ms && typeof ms === 'object') {
-      const data = ms.data as Record<string, unknown> | undefined;
-      if (data && typeof data === 'object') {
-        addKey(data.imagePath);
-        addFingerprint(data.imagePath);
       }
     }
   }

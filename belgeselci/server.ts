@@ -33,6 +33,7 @@ import {
   computeBufferFingerprint,
   computeMediaFileFingerprint,
   computeMediaRefFingerprint,
+  extractSceneMediaRefs,
   fingerprintToMediaKey,
   type LocalMediaPathResolveContext,
 } from './server/mediaFingerprint.ts';
@@ -2084,18 +2085,18 @@ export function collectProjectUsedMediaMap(params: {
     const ms = sc.motionSpec && typeof sc.motionSpec === 'object' ? (sc.motionSpec as Record<string, unknown>) : null;
     const msData = ms && ms.data && typeof ms.data === 'object' ? (ms.data as Record<string, unknown>) : null;
     if (msData) {
-      for (const k of ['imagePath', 'backgroundImage', 'leftImagePath', 'rightImagePath', 'sourceFile', 'localPath']) {
-        const v = strField(msData, k);
-        if (v) {
-          registerKeys({ relativePath: v, filePath: v }, entry);
-          registerFingerprint(v, entry);
-        }
-      }
       const msSourceId = strField(msData, 'sourceId');
       const msSource = strField(msData, 'source');
       const msUrl = strField(msData, 'downloadUrl');
       if (msSourceId) registerKeys({ id: msSourceId, source: msSource || undefined }, entry);
       if (msUrl) registerKeys({ downloadUrl: msUrl, source: msSource || undefined }, entry);
+    }
+
+    // v4.7.2: Cover all local scene media refs (videoPath, motionSpec.data.imagePath / backdropPath /
+    // backgroundImage / photoPath / sourceImage / imageUrl / images[], videoClips[].path, etc.)
+    for (const ref of extractSceneMediaRefs(sc)) {
+      registerKeys({ relativePath: ref.raw, filePath: ref.raw, filename: ref.raw }, entry);
+      registerFingerprint(ref.raw, entry);
     }
   }
 
@@ -22238,18 +22239,58 @@ KURALLAR:
       const localItemById = new Map(activeLocalItems.map((it) => [it.id, it]));
       const activeLocalVideos = activeLocalItems.filter((it) => it.mediaKind === 'video');
 
-      // Detect archive video IDs & visual clusters already copied into this project (by exact byte size match) to prevent duplicates
+      // Detect archive video/image IDs, SHA-256 fingerprints & visual clusters already used in this project
       const usedLocalArchiveIds = new Set<string>();
+      const multiClipUsedMediaKeys = new Set<string>();
+      const existingMultiClipTimelinePath = path.join(projectDir, 'timeline.json');
+      if (fs.existsSync(existingMultiClipTimelinePath)) {
+        try {
+          const parsedTl = JSON.parse(
+            fs.readFileSync(existingMultiClipTimelinePath, 'utf-8').replace(/^\uFEFF/, '')
+          ) as { scenes?: Array<Record<string, unknown>> };
+          if (Array.isArray(parsedTl?.scenes)) {
+            seedUsedMediaKeysFromScenes(multiClipUsedMediaKeys, parsedTl.scenes, {
+              projectDir,
+              projectSlug: rawSlug,
+            });
+          }
+        } catch {
+          // Non-fatal if timeline.json is unreadable
+        }
+      }
+      seedUsedMediaKeysFromScenes(
+        multiClipUsedMediaKeys,
+        scenesInput as unknown as Array<Record<string, unknown>>,
+        { projectDir, projectSlug: rawSlug }
+      );
+
       const multiClipClusterTracker = createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
       const isMultiClipArchiveAvailable = (id: string): boolean => {
         if (usedLocalArchiveIds.has(id)) return false;
         const rec = localItemById.get(id);
-        return rec ? !multiClipClusterTracker.isBlocked(rec) : true;
+        if (!rec) return true;
+        if (multiClipClusterTracker.isBlocked(rec)) return false;
+        return !isMediaAlreadyUsed(multiClipUsedMediaKeys, {
+          id: rec.id,
+          source: 'local',
+          filePath: rec.filePath,
+          filename: rec.filename,
+          cleanName: rec.cleanName,
+        });
       };
       const markMultiClipArchiveUsed = (id: string) => {
         usedLocalArchiveIds.add(id);
         const rec = localItemById.get(id);
-        if (rec) multiClipClusterTracker.markUsed(rec);
+        if (rec) {
+          multiClipClusterTracker.markUsed(rec);
+          markMediaAsUsed(multiClipUsedMediaKeys, {
+            id: rec.id,
+            source: 'local',
+            filePath: rec.filePath,
+            filename: rec.filename,
+            cleanName: rec.cleanName,
+          });
+        }
       };
       const archiveVideosBySize = new Map<number, string[]>();
       for (const item of activeLocalVideos) {
@@ -22430,6 +22471,7 @@ KURALLAR:
           scenes: curatorInputs,
           archiveItems: activeLocalVideos,
           usedArchiveIds: usedLocalArchiveIds,
+          usedMediaKeys: multiClipUsedMediaKeys,
           clusterTracker: multiClipClusterTracker,
           llmInvoker: curatorLlmInvoker,
           projectContext,
@@ -22509,6 +22551,7 @@ KURALLAR:
             matchedExcerpt: item.excerpt,
             imagePrompt: item.imagePrompt,
             excludeIds: usedLocalArchiveIds,
+            usedMediaKeys: multiClipUsedMediaKeys,
             clusterTracker: multiClipClusterTracker,
             limit: 8,
           });
@@ -22581,6 +22624,7 @@ KURALLAR:
             matchedExcerpt: item.excerpt,
             imagePrompt: item.imagePrompt,
             excludeIds: usedLocalArchiveIds,
+            usedMediaKeys: multiClipUsedMediaKeys,
             clusterTracker: multiClipClusterTracker,
             limit: 4,
           });
@@ -23058,16 +23102,56 @@ KURALLAR:
       const { projectDir } = await ensureProjectStructure(rawSlug);
       const libItemById = new Map(libItems.map((it) => [it.id, it]));
       const usedLocalIds = new Set<string>();
+      const missingAiUsedMediaKeys = new Set<string>();
+      const existingMissingAiTimelinePath = path.join(projectDir, 'timeline.json');
+      if (fs.existsSync(existingMissingAiTimelinePath)) {
+        try {
+          const parsedTl = JSON.parse(
+            fs.readFileSync(existingMissingAiTimelinePath, 'utf-8').replace(/^\uFEFF/, '')
+          ) as { scenes?: Array<Record<string, unknown>> };
+          if (Array.isArray(parsedTl?.scenes)) {
+            seedUsedMediaKeysFromScenes(missingAiUsedMediaKeys, parsedTl.scenes, {
+              projectDir,
+              projectSlug: rawSlug,
+            });
+          }
+        } catch {
+          // Non-fatal if timeline.json is unreadable
+        }
+      }
+      seedUsedMediaKeysFromScenes(
+        missingAiUsedMediaKeys,
+        scenesInput as unknown as Array<Record<string, unknown>>,
+        { projectDir, projectSlug: rawSlug }
+      );
+
       const missingAiClusterTracker = createArchiveClusterTracker(ARCHIVE_CLUSTER_MAX_USES_PER_DOC);
       const isMissingAiArchiveAvailable = (id: string): boolean => {
         if (usedLocalIds.has(id)) return false;
         const rec = libItemById.get(id);
-        return rec ? !missingAiClusterTracker.isBlocked(rec) : true;
+        if (!rec) return true;
+        if (missingAiClusterTracker.isBlocked(rec)) return false;
+        return !isMediaAlreadyUsed(missingAiUsedMediaKeys, {
+          id: rec.id,
+          source: 'local',
+          filePath: rec.filePath,
+          filename: rec.filename,
+          cleanName: rec.cleanName,
+        });
       };
       const markMissingAiArchiveUsed = (id: string) => {
         usedLocalIds.add(id);
         const rec = libItemById.get(id);
-        if (rec) missingAiClusterTracker.markUsed(rec);
+        if (rec) {
+          missingAiClusterTracker.markUsed(rec);
+          markMediaAsUsed(missingAiUsedMediaKeys, {
+            id: rec.id,
+            source: 'local',
+            filePath: rec.filePath,
+            filename: rec.filename,
+            cleanName: rec.cleanName,
+          });
+        }
       };
       const warnings: string[] = [];
 
@@ -23199,6 +23283,7 @@ KURALLAR:
           scenes: curatorInputs,
           archiveItems: libItems,
           usedArchiveIds: usedLocalIds,
+          usedMediaKeys: missingAiUsedMediaKeys,
           clusterTracker: missingAiClusterTracker,
           llmInvoker: curatorLlmInvoker,
           projectContext,
