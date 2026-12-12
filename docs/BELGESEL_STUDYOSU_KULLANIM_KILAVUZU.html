@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.5)</title>
+  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.7.0)</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -510,20 +510,23 @@
         <div class="brand-mark" aria-hidden="true">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu v2</h1>
-          <p>Bilge Kullanım Kılavuzu · v4.5.2</p>
+          <p>Bilge Kullanım Kılavuzu · v4.7.0</p>
         </div>
       </div>
 
       <div class="toc-group-label">Ana Bölümler</div>
       <nav class="toc" id="tocNav">
-        <a href="#v451-yenilikler">🛡️ v4.5.2 Yenilikleri &amp; Checkpoint</a>
+        <a href="#v470-yenilikler">✨ v4.7.0 Yenilikleri &amp; Sade Arayüz</a>
+        <a href="#v470-ses-senkron">🎯 0-Kota Akıllı Ses Senkronizasyonu</a>
+        <a href="#v470-coklu-proje">📁 Çoklu Proje &amp; Anti-Suspend Zırhı</a>
+        <a href="#v470-arayuz-haritasi">🧭 Sadeleştirilmiş Arayüz Haritası</a>
         <a href="#bolum-a">🧭 A. 8 Adımlı Altın Yol Haritası</a>
         <a href="#kontrol-listesi">✅ İnteraktif Proje Kontrol Listesi</a>
         <a href="#bolum-b">🎛️ B. Ekran &amp; Düğme Sözlüğü</a>
         <a href="#asla-basilmaz">🛑 Ne Zaman ASLA Basılmaz!</a>
         <a href="#bolum-c">⚙️ C. Harness, Bot, SFX &amp; Colab</a>
         <a href="#bolum-d">📈 D. 2026 YouTube &amp; Saygılı Merak</a>
-        <a href="#bolum-e">🩺 E. Bilge İlk Yardım (15 Çözüm)</a>
+        <a href="#bolum-e">🩺 E. Bilge İlk Yardım (17 Çözüm)</a>
       </nav>
 
       <div class="toc-group-label">7 Ekran Diyagramı</div>
@@ -538,7 +541,7 @@
       </nav>
 
       <div class="offline-pill">
-        <strong>%100 Çevrimdışı &amp; Güvenli</strong><br />
+        <strong>%100 Çevrimdışı &amp; Güvenli · v4.7.0</strong><br />
         Dış CDN veya internet bağlantısı gerektirmez. Proje kontrol listeniz tarayıcınızda saklanır.
       </div>
     </aside>
@@ -550,7 +553,7 @@
         <input
           id="guideSearch"
           type="search"
-          placeholder="Kılavuzda anında ara... (ör. Omni, Colab, 409, nefes, LUFS, otopilot, kilitlenme)"
+          placeholder="Kılavuzda anında ara... (ör. ses değiştir, çapa, projeler, EcoQoS, duble medya, Araçlar, LUFS)"
           aria-label="Kullanım kılavuzunda ara"
         />
         <span class="search-meta" id="searchCount">Tüm bölümler görünür</span>
@@ -559,7 +562,7 @@
 
       <!-- Hero -->
       <header class="hero">
-        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.5.2 Sıfır-Kilitlenme &amp; Sıfır-Gürültü Yönetmen Rehberi</div>
+        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.7.0 "İmkânsızı İste" Yönetmen Rehberi</div>
         <h2>Sıfırdan Milyonluk YouTube Belgeseline: Kaybolmadan İlerleyen Bilge Rehber</h2>
         <p>
           Bu kılavuz, tek başınıza sinematik kalitede, dönemine sadık, yayın standardında (<code>-14.0 LUFS</code>,
@@ -573,56 +576,161 @@
         </div>
       </header>
 
-      <!-- v4.5.1 / v4.5.2 Yenilikleri -->
-      <section class="chapter searchable" id="v451-yenilikler">
+      <!-- v4.7.0 Yenilikleri — İmkânsızı İste -->
+      <section class="chapter searchable" id="v470-yenilikler">
         <div class="chapter-head">
-          <span class="chapter-badge">v4.5.2</span>
-          <h2>Sıfır-Kilitlenme Render Kalkanı, Checkpoint Devam Et &amp; Serbest Gezinme</h2>
+          <span class="chapter-badge">v4.7.0</span>
+          <h2>"İmkânsızı İste" Sürümü: Sade Arayüz, 0-Kota Akıllı Ses Senkronizasyonu &amp; Zırhlı Render</h2>
         </div>
+
+        <div class="grid-2" id="v470-coklu-proje">
+          <div class="card searchable">
+            <h3>📁 1. Çoklu Proje Stüdyosu (<code>v4.6.0</code>)</h3>
+            <p>
+              Üst çubuktaki <strong>📁 Projeler</strong> açılır seçicisiyle bilgisayarınızdaki tüm belgesel projelerini
+              tek ekrandan yönetebilirsiniz. <strong>+ Yeni Proje Başlat</strong> akışıyla sıfırdan yeni belgesele
+              geçebilir, projeler arasında <strong>sıfır veri kaybıyla</strong> anında geçiş yapabilirsiniz.
+            </p>
+            <p>
+              Proje kök klasöründe hazır <code>belgesel_1080p.mp4</code> dosyası bulunan projeler listede otomatik olarak
+              yeşil <strong>✓ Final MP4</strong> rozetiyle işaretlenir; böylece hangi belgeselin yayına hazır olduğunu
+              tek bakışta görürsünüz.
+            </p>
+          </div>
+
+          <div class="card searchable">
+            <h3>🛡️ 2. Kesintisiz Render &amp; 3 Katmanlı Windows Anti-Suspend Zırhı (<code>v4.6.1</code>–<code>v4.6.2</code>)</h3>
+            <p>
+              <strong>Sunucu-Tarafı 3× Paralel Toplu Animasyon:</strong> HTML animasyonları tarayıcı sekmesine bağımlı
+              kalmadan doğrudan sunucuda 3 paralel işçiyle render edilir — F5 yenileme veya sekme değişimi renderı
+              asla kesmez.
+            </p>
+            <p>
+              <strong>3 Katmanlı Windows Anti-Suspend Kalkanı:</strong> <code>PowerRequestExecutionRequired</code> +
+              <strong>EcoQoS-OFF</strong> + <code>server.ts</code> içindeki <strong>35 sn otomatik
+              <code>NtResumeProcess</code> bekçisi</strong>, Windows'un arka plandaki render süreçlerini uyutmasını
+              engeller. Ayrıca <code>h264_qsv Q22</code> donanım kodlaması YouTube 1080p için ideal bit hızını ve
+              <strong>~1.5–1.8 GB</strong> optimize dosya boyutunu sunar.
+            </p>
+          </div>
+
+          <div class="card searchable">
+            <h3>🎙️ 3. Akıllı Ses, Bölüm Hizalama &amp; 0-Kota Kalite Kalkanları (<code>v4.5.3</code>–<code>v4.6.3</code>)</h3>
+            <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
+              <li><strong>Otomatik <code>transcript.json</code> + <code>subtitles.srt</code> Kaydı:</strong> Deepgram transkripti diske kalıcı yazılır; <code>render_v2.py</code> bölüm başlıklarını milimetrik nefes boşluklarına oturtup <strong>4 sn müzik nefesi (Chapter Swell)</strong> açar.</li>
+              <li><strong>Taş / Kabartma / Anıt / İnfografik Event-SFX Kalkanı:</strong> Taş kabartma, dikilitaş, heykel veya veri kartı sahnelerinde yanlışlıkla canlı hayvan/kalabalık/savaş sesi tetiklenmesi engellenir.</li>
+              <li><strong>0-Kota <code>duplicate_media</code> Dedektörü:</strong> <code>YZ Son Kontrol</code>, projede aynı fotoğraf veya video klibi iki farklı sahnede kullanıldıysa 0 LLM kotasıyla anında yakalar.</li>
+              <li><strong>Süreye Göre Ölçeklenen YouTube CTA:</strong> Belgeselin toplam süresine göre otomatik olarak <strong>3 / 4 / 5</strong> zarif YouTube etkileşim animasyonu dengeli aralıklarla yerleştirilir.</li>
+            </ul>
+          </div>
+
+          <div class="card searchable">
+            <h3>⏸️ Checkpoint Devam Et, <code>TemporaryFile</code> &amp; Serbest Gezinme (<code>v4.5.1</code>–<code>v4.5.2</code>)</h3>
+            <p>
+              Tüm <code>ffmpeg</code>/<code>ffprobe</code> çağrıları <code>-nostdin</code>, <code>stdin=DEVNULL</code>,
+              <code>CREATE_NO_WINDOW</code> ve <code>TemporaryFile</code> stderr akışıyla sıfır-kilitlenme çalışır.
+              <strong>⏸️ Duraklat</strong> tamamlanan sahneleri <code>resume_manifest.json</code> checkpoint dosyasında
+              korur; <strong>▶️ Kaldığı Yerden Devam Et</strong> (<code>--resume</code>) kaldığınız sahneden devam eder.
+              Render sürerken üst çubuktaki canlı <code>🎬 Render %XX</code> rozetiyle tüm ekranlarda özgürce gezebilirsiniz.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- GÖREV 1 ÖZEL BÖLÜM: 0-Kota Akıllı Ses Değiştirme & Yeniden Senkronizasyon -->
+      <section class="chapter searchable" id="v470-ses-senkron">
+        <div class="chapter-head">
+          <span class="chapter-badge">v4.7.0 · 0 KOTA</span>
+          <h2>4. Akıllı Ses Değiştirme &amp; 0-Kota Yeniden Senkronizasyon Motoru</h2>
+        </div>
+
+        <div class="card searchable">
+          <h3>🎯 Emek Verdiğiniz Görselleri, AI Videoları &amp; HTML Animasyonları %95–100 Koruyun</h3>
+          <p>
+            Seslendirme kaydını biraz hızlandırdınız, yavaşlattınız veya anlatımda %5–10 kelime düzeltmesi yapıp yeni
+            bir <code>.mp3</code> / <code>.wav</code> aldınız mı? Artık projeyi baştan kurmanız veya LLM kotası harcamanız
+            gerekmiyor. <code>02 Stüdyo</code> üst çubuğunda <strong>🧰 Araçlar ▾ → 🎵 Sesi Değiştir</strong> seçeneğiyle
+            yeni sesi seçtiğinizde yeni dosya proje klasörüne kaydedilir, eski durumunuz anlık yedeklenir ve üst şeritte
+            üç net seçenek açılır:
+          </p>
+          <div class="grid-2" style="margin-top:12px;">
+            <div class="safe-box" style="margin:0;">
+              <h4>🎯 Akıllı Senkronize Et (Deepgram · 0 YZ Kotası)</h4>
+              <p style="margin:0;color:#d1fae5;font-size:13.5px;">
+                Yeni sesi Deepgram <code>nova-3</code> üzerinden kelime zamanlarıyla çözümler ve <strong>Monoton Fuzzy Çapa
+                Hizalama</strong> algoritmasını çalıştırır (tam Türkçe <code>İ/I/ı/i/Ş/Ğ/Ü/Ö/Ç</code> normalizasyonu).
+                Yüksek güvenli eşleşen sahneler (<code>skor ≥ 0.42</code>) yeni konuşma saniyesine milimetrik çapa olarak
+                kilitlenir; aradaki hafif değişmiş sahneler eski süre oranlarına göre pürüzsüz dağıtılır ve şüpheli
+                sahneler (<code>skor &lt; 0.25</code>) gözden geçirmeniz için listelenir. Hiçbir görsel, video veya
+                animasyon silinmez; <code>chapterTitles</code>, altyazılar, <code>sfxTrack</code>, <code>transcript.json</code>
+                ve <code>subtitles.srt</code> otomatik güncellenir!
+              </p>
+            </div>
+            <div class="card" style="margin:0;border-color:rgba(56,189,248,0.35);background:rgba(14,165,233,0.08);">
+              <h3 style="color:#bae6fd;">⚡ Hızlı Orantılı Ölçekle (Anında · 0 Deepgram)</h3>
+              <p style="font-size:13.5px;">
+                Aynı ses kaydı yalnızca hızlandırılıp veya yavaşlatıldıysa Deepgram dahi beklemeden tüm sahne sınırlarını,
+                bölüm başlıklarını, altyazıları ve SFX zamanlarını tek tıkla <code>0.00 → yeni süre</code> aralığına
+                boşluksuz ve taşmasız ölçekler.
+              </p>
+              <p style="font-size:13px;color:#fde68a;margin-top:8px;">
+                <strong>↩️ 1-Tık Geri Al &amp; Bayat Animasyon Tazeleme:</strong> Sonucu beğenmezseniz
+                <strong>↩️ Eski Sese / Zamanlamaya Geri Al</strong> ile tek tıkla önceki ses ve zaman çizelgenize
+                dönersiniz. Süresi <code>&gt; 0.35 sn</code> değişen HTML animasyonlar otomatik tespit edilip
+                <strong>«Değişen N animasyonu yeniden render et»</strong> tek-tık düğmesiyle tazelenir.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- GÖREV 2 ÖZEL BÖLÜM: Sadeleştirilmiş Arayüz Haritası -->
+      <section class="chapter searchable" id="v470-arayuz-haritasi">
+        <div class="chapter-head">
+          <span class="chapter-badge">v4.7.0 · SADE ARAYÜZ</span>
+          <h2>5. Sadeleştirilmiş Arayüz Haritası (Sıfır Özellik Kaybı, Maksimum Huzur)</h2>
+        </div>
+
         <div class="grid-2">
-          <div class="card">
-            <h3>🛡️ v4.5.2 Windows <code>TemporaryFile</code> + <code>CREATE_NO_WINDOW</code> &amp; <code>-nostdin</code> Kalkanı</h3>
+          <div class="card searchable">
+            <h3>🎬 Adım 2 (02 Stüdyo) — 4 Kahraman Eylem + <code>🧰 Araçlar ▾</code></h3>
             <p>
-              <code>render_v2.py</code> içindeki tüm <code>ffmpeg</code>/<code>ffprobe</code> süreçleri
-              <code>-nostdin</code> ve <code>stdin=DEVNULL</code> ile izole edilir; Windows'ta ayrıca
-              <code>BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW</code> bayrağıyla sıfır <code>conhost.exe</code>
-              bağlantısıyla çalışır. <code>run_cmd</code>, <code>render_subpixel_camera_clip</code> (<code>Popen</code>)
-              ve <code>loudnorm</code>/<code>volumedetect</code> adımları OS pipe yerine gerçek
-              <code>TemporaryFile</code> hata akışı + <code>stdout=DEVNULL</code> ve varsayılan 600 sn watchdog zaman
-              aşımı (<code>ffprobe</code> için 60 sn) kullanır — çoklu iş parçacığında pipe EOF donması fiziksel olarak
-              imkânsızdır. Video/animasyon ön hazırlığı da (<code>%0.5 → %12.0</code> → sahne renderı
-              <code>%12.0 → %75.0</code>) monoton ilerleme çubuğuyla canlı izlenir.
+              Üst araç çubuğundaki görsel kalabalık kaldırıldı; gözünüz yalnızca en sık kullanılan <strong>4 ana eyleme</strong>
+              odaklanır:
             </p>
-          </div>
-          <div class="card">
-            <h3>⏸️ Duraklat · ▶️ Kaldığı Yerden Devam Et · ⏹️ İptal Et</h3>
-            <p>
-              Render sırasında <strong>⏸️ Duraklat</strong> düğmesi süreç ağacını güvenle durdurur ancak
-              <code>_belgesel_render_tmp/resume_manifest.json</code> checkpoint kayıtlarını korur. Stüdyoyu kapatıp
-              açsanız bile <strong>▶️ Kaldığı Yerden Devam Et</strong> (<code>--resume</code>) tamamlanmış sahneleri
-              parmak iziyle doğrulayıp yeniden render etmeden devam eder. <strong>⏹️ İptal Et</strong> veya
-              <strong>🗑️ Sıfırdan Başlat / Temizle</strong> tüm geçici dosyaları temizler.
+            <ol style="margin:6px 0 10px 18px;padding:0;color:#cbd5e1;">
+              <li><strong>✨ Otopilot</strong> (çalışırken <strong>Durdur</strong>) — eksik medyaları tek akışta tamamlar.</li>
+              <li><strong>🎬 Animasyonları Render Et</strong> — eksik/bayat animasyon varsa altın vurgulu, hepsi hazırsa sakin yeşil <code>✓ Animasyonlar Hazır</code> görünümüyle.</li>
+              <li><strong>🕵️ YZ Son Kontrol</strong> — Adım 2'den çıkmadan 8-boyutlu adli kontrolü ve 0-kota duble medya taramasını açar.</li>
+              <li><strong>Dışa Aktar →</strong> — doğrudan final render masasına taşır.</li>
+            </ol>
+            <p style="font-size:13px;color:#94a3b8;">
+              Tüm teknik ve yardımcı araçlar tek bir kategorili <strong>🧰 Araçlar ▾</strong> menüsünde toplanır (dışarı
+              tıklayınca veya <code>Esc</code> ile kapanır):
             </p>
+            <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;font-size:13px;">
+              <li><strong>Ses &amp; Zamanlama:</strong> <code>🎵 Sesi Değiştir (0-Kota Akıllı Senkron)</code>, <code>🔄 Yeniden Hizala</code>, <code>⏱️ Zaman Kaydır</code>, <code>📄 Transkript &amp; Metin</code></li>
+              <li><strong>Medya &amp; Ses Efektleri:</strong> <code>🔊 SFX Yerleştir</code>, <code>🎞️ Omni 1.2 Video</code>, <code>🤖 AIStudioBot</code>, <code>🖼️ Resimleri Yeniden Bağla</code></li>
+              <li><strong>Kayıt &amp; Dışa Aktarım:</strong> <code>💾 Projeyi Kaydet</code>, <code>📥 SRT İndir</code>, <code>📂 Proje Klasörü</code></li>
+            </ul>
           </div>
-          <div class="card">
-            <h3>🧭 Sayfalar Arası Serbest Gezinme &amp; Üst Çubuk Canlı Göstergesi</h3>
+
+          <div class="card searchable">
+            <h3>🚀 Adım 3 (03 Dışa Aktar) — Doğrudan Final Render Odağı</h3>
             <p>
-              Final render sunucuda arka planda çalışırken <strong>01 Başlat</strong>, <strong>02 Stüdyo</strong>,
-              <strong>Transkript &amp; Plan</strong>, <strong>Ayarlar</strong> ve <strong>Kılavuz</strong> ekranları
-              arasında özgürce gezebilirsiniz — sayfa değiştirmek renderı asla iptal etmez. Üst çubuktaki
-              <code>🎬 Render %XX</code> veya <code>⏸️ Render Duraklatıldı (%XX)</code> göstergesine tek tıkla
-              doğrudan <strong>03 Dışa Aktar</strong> ekranına dönersiniz.
+              Dışa Aktar ekranı açıldığında gözünüz hiçbir kalabalığa takılmadan doğrudan en üstteki
+              <strong>🚀 Final Belgeseli Şimdi Render Et</strong> kartına odaklanır (render çalışırken
+              <strong>⏸️ Duraklat</strong> ve <strong>⏹️ İptal Et</strong> düğmeleri yerini alır).
             </p>
-          </div>
-          <div class="card">
-            <h3>🎨 Canvas 2D &amp; SVG Çocuksu Çizim Yasağı + QA &amp; BGM Cila</h3>
             <p>
-              Tüm <code>custom_html</code> / <code>motion_graphic</code> üretimlerinde hem <code>&lt;svg&gt;</code> hem
-              HTML5 <code>&lt;canvas&gt;</code> (<code>ctx.arc</code>, <code>ctx.bezierCurveTo</code>,
-              <code>ctx.lineTo</code>, <code>drawPeopleSilhouettes</code>) ile ilkel 2D insan/hayvan/ağaç çizimi kesin
-              yasaktır; yalnızca gerçek/YZ fotoğraf arka planı, 2.5D paralaks, sinematik tipografi ve editoryal veri
-              kartları kullanılır. QA son kontrolü artık kendiyle çelişen <em>"düzeltme gerekmez"</em> bulgularını eler
-              ve aktif kanal/proje fon müziğini doğru <code>BGM: OK</code> olarak algılar.
+              Hemen yanında <strong>🕵️ YZ Son Kontrol</strong>, üst başlıkta <strong>📦 Yayın Paketi</strong> ve
+              <strong>← Zaman Çizelgesine Dön</strong> yer alır.
+            </p>
+            <p>
+              <strong>Akıllı Kompakt Marka &amp; Müzik Kartı (Kart 2):</strong> Kanal logonuz ve fon müziğiniz zaten
+              kuruluysa <em>«🏛️ Kanal Intro / Outro &amp; 🎵 Fon Müziği · ✓ Hazır · Intro 6s · Outro 15s · 🎵 1 Parça · Düzenle ▾»</em>
+              şeklinde tek satırlık sakin bir özet barı olarak açılır; tek tıkla genişletilip düzenlenebilir. Eksik logo
+              veya müzik varsa sizi uyarmak için otomatik açık gelir!
             </p>
           </div>
         </div>
@@ -1125,19 +1233,29 @@
             </thead>
             <tbody>
               <tr>
+                <td><strong>📁 Projeler ▾ / + Yeni Proje Başlat</strong></td>
+                <td>Üst Çubuk (Her Ekran)</td>
+                <td>Belgeseller arasında sıfır veri kaybıyla geçiş yapın veya yeni proje açın; bitmiş belgesellerde <code>✓ Final MP4</code> rozeti görünür.</td>
+              </tr>
+              <tr>
+                <td><strong>🧰 Araçlar ▾ → 🎵 Sesi Değiştir</strong></td>
+                <td>02 Stüdyo (Üst Çubuk)</td>
+                <td>Seslendirme hızlandıysa veya kelimeler kısmen değiştiyse medyalarınızı %95–100 koruyarak <strong>⚡ Hızlı Orantılı Ölçekle</strong> veya <strong>🎯 Akıllı Senkronize Et (Deepgram · 0 YZ Kotası)</strong> ile hizalayın; <strong>↩️ Geri Al</strong> ile anında dönebilirsiniz.</td>
+              </tr>
+              <tr>
                 <td><strong>🕵️ YZ Son Kontrolü Aç / İncele →</strong></td>
-                <td>03 Dışa Aktar (Sağ Üst)</td>
-                <td>Tam yüzeyi tıklanır ana kontrol butonudur: rapor yoksa nötr/altın, temizse yeşil (<code>✅ Temiz</code>), bulgu varsa kırmızı/amber rozetle tek bakışta durum gösterir.</td>
+                <td>02 Stüdyo &amp; 03 Dışa Aktar</td>
+                <td>Tam yüzeyi tıklanır ana kontrol butonudur: rapor yoksa nötr/altın, temizse yeşil (<code>✅ Temiz</code>), bulgu varsa kırmızı/amber rozetle tek bakışta durum gösterir; 0-kota <code>duplicate_media</code> (duble medya) dedektörünü de içerir.</td>
               </tr>
               <tr>
                 <td><strong>🔍 Hızlı Lokal Ön-Tarama (0 Kota)</strong></td>
                 <td>Adli Son Kontrol Penceresi</td>
-                <td>Her düzenlemeden sonra sınırsız basın. Eksik medya, <strong>HTML yer tutucu/mojibake/İ-I bozuklukları (<code>Lokal HTML</code>)</strong>, bayat animasyon, ses, ritim ve MP4 sağlığını 0 maliyetle ölçer.</td>
+                <td>Her düzenlemeden sonra sınırsız basın. Eksik medya, <strong>duble medya (<code>duplicate_media</code>)</strong>, <strong>HTML yer tutucu/mojibake/İ-I bozuklukları (<code>Lokal HTML</code>)</strong>, bayat animasyon, ses, ritim ve MP4 sağlığını 0 maliyetle ölçer.</td>
               </tr>
               <tr>
                 <td><strong>✨ Tam YZ + Lokal Denetim</strong></td>
                 <td>Adli Son Kontrol Penceresi</td>
-                <td>Tüm görsel ve videolar yerleştiğinde, final render'dan hemen önce 1 kez çalıştırın. v4.5 Sıfır-Gürültü kalibrasyonu çok-dönemli sahneleri kendi dönemine göre yargılar ve B-Roll metaforlarını korur.</td>
+                <td>Tüm görsel ve videolar yerleştiğinde, final render'dan hemen önce 1 kez çalıştırın. Sıfır-Gürültü kalibrasyonu çok-dönemli sahneleri kendi dönemine göre yargılar ve B-Roll metaforlarını korur.</td>
               </tr>
               <tr>
                 <td><strong>☐ 🔄 Çıpayı yenile</strong></td>
@@ -1161,18 +1279,18 @@
               </tr>
               <tr>
                 <td><strong>🎞️ Omni 1.2 Video</strong></td>
-                <td>02 Stüdyo</td>
+                <td>02 Stüdyo · 🧰 Araçlar ▾</td>
                 <td>Belgeselin en çarpıcı 3–6 sahnesini 8 sn sinematik videoya yükseltmek için kullanın.</td>
               </tr>
               <tr>
                 <td><strong>🎼 Müzik Promptu</strong></td>
-                <td>03 Dışa Aktar · Kart 2</td>
+                <td>03 Dışa Aktar · Kart 2 (Düzenle ▾)</td>
                 <td>Anlatıcı sesini (200Hz–4kHz) boğmayan özel enstrümantal fon müziği üretmek için kullanın.</td>
               </tr>
               <tr>
-                <td><strong>▶ Final Render Başlat</strong></td>
+                <td><strong>🚀 Final Belgeseli Şimdi Render Et</strong></td>
                 <td>03 Dışa Aktar · Kart 1</td>
-                <td>QA temizlenip ses/müzik seçildikten sonra son 1080p MP4 çıktısı için basın.</td>
+                <td>QA temizlenip ses/müzik doğrulandıktan sonra 3 katmanlı Windows Anti-Suspend zırhı ve <code>h264_qsv Q22</code> ile son 1080p MP4 çıktısı için basın.</td>
               </tr>
             </tbody>
           </table>
@@ -1270,11 +1388,11 @@
         </div>
 
         <div class="card searchable">
-          <h3>🗺️ Sürüm Durumu &amp; Sıradaki Üretim Hedefleri (v4.5)</h3>
+          <h3>🗺️ Sürüm Durumu &amp; Sıradaki Üretim Hedefleri (v4.7.0)</h3>
           <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
-            <li><strong>Tamamlanan (v4.4-D + v4.5):</strong> Deepgram otomatik Türkçe bölüm hizalama (4 sn Chapter Swell), <code>YZ Resim</code> anında atomik kayıt, Sıfır-Gürültü QA kalibrasyonu + 0-Kota HTML metin denetçisi, <code>🗑️ Raporu Temizle</code>, kolay tıklanır <code>YZ Son Kontrol</code> aksiyon butonu ve <code>sfx-library/events/</code> + <code>vulture_hawk/</code> uyumu.</li>
+            <li><strong>Tamamlanan (v4.5 → v4.7.0):</strong> Çoklu Proje Stüdyosu (<code>📁 Projeler</code> + <code>✓ Final MP4</code>), sunucu-tarafı 3× paralel toplu animasyon, 3 katmanlı Windows Anti-Suspend zırhı (<code>PowerRequestExecutionRequired</code> + <code>EcoQoS-OFF</code> + 35 sn <code>NtResumeProcess</code>), <code>h264_qsv Q22</code> ideal YouTube bit hızı, 0-kota <code>duplicate_media</code> dedektörü, Taş/Kabartma/Anıt/İnfografik Event-SFX kalkanı, süreye göre 3/4/5 YouTube CTA, <strong>0-Kota Akıllı Ses Değiştirme &amp; Yeniden Senkronizasyon Motoru</strong> ve <strong>Sadeleştirilmiş 4 Kahraman Eylemli Stüdyo Arayüzü</strong>.</li>
             <li><strong>Sıradaki Adım 1:</strong> Göbeklitepe Altın Final Render + <strong>📦 Yayın Paketi</strong>.</li>
-            <li><strong>Sıradaki Adım 2:</strong> Sıfırdan yeni belgesel — <em>«Baal kimdir, Baal'e nasıl iman edilirdi?»</em> (<code>v4.5</code> tam otonom akışıyla).</li>
+            <li><strong>Sıradaki Adım 2:</strong> Sıfırdan yeni belgesel — <em>«Baal kimdir, Baal'e nasıl iman edilirdi?»</em> (<code>v4.7.0</code> tam otonom akışıyla).</li>
           </ul>
         </div>
       </section>
@@ -1318,12 +1436,12 @@
       </section>
 
       <!-- =================================================================== -->
-      <!-- BÖLÜM E: BİR ŞEY TERS GİDERSE? BİLGE İLK YARDIM REHBERİ (14 ÇÖZÜM)  -->
+      <!-- BÖLÜM E: BİR ŞEY TERS GİDERSE? BİLGE İLK YARDIM REHBERİ (17 ÇÖZÜM)  -->
       <!-- =================================================================== -->
       <section class="chapter" id="bolum-e">
         <div class="chapter-head">
           <span class="chapter-badge">BÖLÜM E</span>
-          <h2>"Bir Şey Ters Giderse?" Bilge İlk Yardım Rehberi (14 Gerçek Sorun → Anında Çözüm)</h2>
+          <h2>"Bir Şey Ters Giderse?" Bilge İlk Yardım Rehberi (17 Gerçek Sorun → Anında Çözüm)</h2>
         </div>
 
         <details class="faq-item searchable" open>
@@ -1453,8 +1571,8 @@
           </div>
         </details>
 
-        <details class="faq searchable">
-          <summary>15. Final render sırasında başka sekmeye geçsem veya bilgisayarı yeniden başlatmam gerekse ne olur? (v4.5.1)</summary>
+        <details class="faq-item searchable">
+          <summary>15. Final render sırasında başka sekmeye geçsem veya bilgisayarı yeniden başlatmam gerekse ne olur? (v4.5.1+)</summary>
           <div class="faq-body">
             Stüdyo içinde <strong>01 Başlat</strong>, <strong>02 Stüdyo</strong> veya <strong>Ayarlar</strong>
             ekranlarına geçmeniz renderı <strong>kesinlikle durdurmaz</strong>; üst çubuktaki canlı
@@ -1464,7 +1582,34 @@
             <strong>▶️ Kaldığı Yerden Devam Et</strong> (<code>--resume</code>) ile sıfırdan beklemeden devam edersiniz.
           </div>
         </details>
+
+        <details class="faq-item searchable">
+          <summary>16. Ses kaydını hızlandırdım ya da birkaç cümleyi değiştirdim — tüm resimleri ve animasyonları baştan mı yapacağım? (v4.7.0)</summary>
+          <div class="faq-body">
+            <strong>Kesinlikle hayır!</strong> <code>02 Stüdyo</code>'da <strong>🧰 Araçlar ▾ → 🎵 Sesi Değiştir</strong>
+            ile yeni ses dosyanızı seçin. Yalnızca hız değiştiyse <strong>⚡ Hızlı Orantılı Ölçekle</strong> ile anında,
+            kelime değişiklikleri varsa <strong>🎯 Akıllı Senkronize Et (Deepgram · 0 YZ Kotası)</strong> ile tüm
+            görsellerinizi, AI videolarınızı ve HTML animasyonlarınızı %95–100 koruyarak milimetrik hizalayın. Süresi
+            <code>&gt; 0.35 sn</code> değişen HTML animasyonlar üst şeritten tek tıkla yeniden render edilir; beğenmezseniz
+            <strong>↩️ Eski Sese / Zamanlamaya Geri Al</strong> her şeyi eski hâline döndürür.
+          </div>
+        </details>
+
+        <details class="faq-item searchable">
+          <summary>17. Windows 11 arka planda render sürecini uyutur mu veya final MP4 gereksiz devasa çıkar mı? (v4.6.2)</summary>
+          <div class="faq-body">
+            Hayır: Stüdyo artık <strong>3 Katmanlı Windows Anti-Suspend Zırhı</strong> (<code>PowerRequestExecutionRequired</code>
+            + <strong>EcoQoS-OFF</strong> + <code>server.ts</code> 35 sn otomatik <code>NtResumeProcess</code> bekçisi)
+            ile çalışır; arka planda çalışan FFmpeg/Python süreçleri uyutulmaz. Video kodlaması da
+            <code>h264_qsv Q22</code> profiliyle YouTube 1080p için ideal netlikte (~<strong>1.5–1.8 GB</strong>) çıktı verir.
+          </div>
+        </details>
       </section>
+
+      <footer style="margin-top:44px;padding-top:18px;border-top:1px solid var(--border-subtle);display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--muted);">
+        <span>🎬 Belgesel Stüdyosu v2 · <strong>v4.7.0</strong> "İmkânsızı İste" Sürümü</span>
+        <span>%100 Çevrimdışı Rehber · 0 Harici CDN · Broadcast -14.0 LUFS &amp; 0.000s Zero-Drift</span>
+      </footer>
     </main>
   </div>
 

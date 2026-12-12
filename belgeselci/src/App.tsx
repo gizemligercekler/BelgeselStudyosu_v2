@@ -85,12 +85,18 @@ import {
   PendingMediaIntakeResponse,
   resetProjectPlanMedia,
   RetryNotice,
+  saveProjectAudio,
   saveProjectTimeline,
   saveStudioDefaults,
   SyncedTimelineSceneInfo,
   TranscribeProgress,
   transcribeAudioInChunks,
 } from './services/editorApi';
+import {
+  rescaleTimelineProportionally,
+  resyncTimelineToTranscript,
+  ResyncTimelineResult,
+} from './utils/audioResync';
 import { AppView, TopBar } from './components/TopBar';
 import { SettingsModal } from './components/SettingsModal';
 import { Step1Upload } from './components/Step1Upload';
@@ -863,6 +869,21 @@ export default function App() {
     chapterTitles: ChapterTitleEntry[];
     sfxTrack: SfxEvent[];
     totalAudioDuration: number;
+    summaryLabel: string;
+  } | null>(null);
+
+  // Single-step Undo snapshot for Replace Audio & 0-Quota Audio Resync (v4.7.0)
+  const [audioReplaceUndo, setAudioReplaceUndo] = useState<{
+    audioFile: File | null;
+    audioObjectUrl: string | null;
+    audioFileName: string;
+    projectAudioStatus: 'idle' | 'checking' | 'found' | 'missing';
+    totalAudioDuration: number;
+    scenes: TimelineScene[];
+    transcriptSegments: TranscriptSegment[];
+    selectiveSubtitles: DialogueSubtitleEntry[];
+    chapterTitles: ChapterTitleEntry[];
+    sfxTrack: SfxEvent[];
     summaryLabel: string;
   } | null>(null);
 
@@ -1810,16 +1831,42 @@ export default function App() {
   };
 
   /**
-   * Replaces the audio file directly from Step 2 WITHOUT altering existing scenes,
-   * subtitles, chapter titles, SFX events, or assigned media files.
+   * v4.7.0: Replaces the audio file directly from Step 2 WITHOUT altering existing scenes,
+   * persists the new audio file to the project folder, and stores a full 1-click Undo snapshot
+   * so the user can run 0-quota Smart Resync (Deepgram) or Instant Proportional Rescale safely.
    */
   const handleReplaceAudioPreservingTimeline = async (
     file: File
-  ): Promise<{ fileName: string; durationSec: number; prevDurationSec: number }> => {
+  ): Promise<{
+    fileName: string;
+    durationSec: number;
+    prevDurationSec: number;
+    savedToDisk: boolean;
+  }> => {
     const prevDurationSec = totalAudioDuration;
     const { durationSec, objectUrl } = await readAudioDuration(file);
-    revokeBlobUrlIfNeeded(audioObjectUrl);
     const cleanDuration = Number(durationSec.toFixed(2));
+
+    // Preserve previous state (including previous audioObjectUrl) for 1-click Undo
+    if (audioReplaceUndo?.audioObjectUrl && audioReplaceUndo.audioObjectUrl !== audioObjectUrl) {
+      revokeBlobUrlIfNeeded(audioReplaceUndo.audioObjectUrl);
+    }
+    setAudioReplaceUndo({
+      audioFile,
+      audioObjectUrl,
+      audioFileName,
+      projectAudioStatus,
+      totalAudioDuration: prevDurationSec,
+      scenes: scenes.map((sc) => ({ ...sc })),
+      transcriptSegments: transcriptSegments.map((t) => ({ ...t })),
+      selectiveSubtitles: selectiveSubtitles.map((d) => ({ ...d })),
+      chapterTitles: chapterTitles.map((c) => ({ ...c })),
+      sfxTrack: sfxTrack.map((s) => ({ ...s })),
+      summaryLabel: audioFileName
+        ? `${audioFileName} (${formatMMSS(prevDurationSec)})`
+        : formatMMSS(prevDurationSec),
+    });
+
     setAudioFile(file);
     setAudioObjectUrl(objectUrl);
     setAudioFileName(file.name);
@@ -1827,11 +1874,253 @@ export default function App() {
     if (cleanDuration > 0) {
       setTotalAudioDuration(cleanDuration);
     }
+
+    let savedToDisk = false;
+    const activeSlug = projectSlug.trim();
+    if (activeSlug) {
+      try {
+        await saveProjectAudio(activeSlug, file);
+        savedToDisk = true;
+      } catch {
+        // Non-fatal: browser preview & resync still work even if server disk save fails
+      }
+    }
+
+    logAction('Ses Değiştir', `Yeni ses bağlandı: ${file.name} (${formatMMSS(cleanDuration)})`, {
+      projectSlug: activeSlug || undefined,
+      sceneCount: scenes.length,
+    });
+
     return {
       fileName: file.name,
       durationSec: cleanDuration,
       prevDurationSec,
+      savedToDisk,
     };
+  };
+
+  /**
+   * v4.7.0 Mode A (0 Deepgram, 0 LLM — Instant):
+   * Proportionally rescales timeline scenes, chapters, subtitles, and SFX to the new audio duration
+   * and saves updated timeline.json to disk.
+   */
+  const handleProportionalResyncAudio = async (
+    prevDurationSec: number,
+    newDurationSec: number
+  ): Promise<ResyncTimelineResult> => {
+    const baseScenes = audioReplaceUndo?.scenes?.length ? audioReplaceUndo.scenes : scenes;
+    const baseChapters = audioReplaceUndo ? audioReplaceUndo.chapterTitles : chapterTitles;
+    const baseSubtitles = audioReplaceUndo
+      ? audioReplaceUndo.selectiveSubtitles
+      : selectiveSubtitles;
+    const baseSfx = audioReplaceUndo ? audioReplaceUndo.sfxTrack : sfxTrack;
+    const basePrevDur =
+      audioReplaceUndo && audioReplaceUndo.totalAudioDuration > 0
+        ? audioReplaceUndo.totalAudioDuration
+        : prevDurationSec;
+
+    const result = rescaleTimelineProportionally({
+      scenes: baseScenes,
+      prevDurationSec: basePrevDur,
+      newDurationSec,
+      zoomSpeedPerSec,
+      transitionDurationSec: studioFlow.transitionDurationSec,
+      chapterTitles: baseChapters,
+      selectiveSubtitles: baseSubtitles,
+      sfxTrack: baseSfx,
+    });
+
+    setScenes(result.scenes);
+    setChapterTitles(result.chapterTitles);
+    setSelectiveSubtitles(result.selectiveSubtitles);
+    setSfxTrack(result.sfxTrack);
+    if (result.newTotalDurationSec > 0) {
+      setTotalAudioDuration(result.newTotalDurationSec);
+    }
+
+    const activeSlug = projectSlug.trim();
+    if (activeSlug && result.scenes.length > 0) {
+      try {
+        const timelinePayload = buildTimelineJson(
+          audioFileName || audioFile?.name || 'anlatim.mp3',
+          result.newTotalDurationSec,
+          zoomSpeedPerSec,
+          result.scenes,
+          burnSubtitles && transcriptSegments.length > 0,
+          subtitleStyle,
+          burnChapterTitles && result.chapterTitles.length > 0,
+          result.chapterTitles,
+          chapterTitleStyle,
+          result.sfxTrack,
+          studioFlow,
+          kineticSubtitleMode,
+          kineticSubtitleMode !== 'off'
+        );
+        await saveProjectTimeline(activeSlug, {
+          timeline: timelinePayload,
+          ...(transcriptSegments.length > 0
+            ? {
+                transcriptJson: { segments: transcriptSegments },
+                subtitlesSrt: segmentsToSrt(transcriptSegments),
+              }
+            : {}),
+        });
+      } catch {
+        // Non-fatal disk sync warning; UI state is already updated
+      }
+    }
+
+    logAction('Ses Senkron', result.summaryTr, {
+      projectSlug: activeSlug || undefined,
+      sceneCount: result.scenes.length,
+    });
+
+    return result;
+  };
+
+  /**
+   * v4.7.0 Mode B (0 LLM Quota — Deepgram Nova-3 + Monotonic Fuzzy Anchor Alignment):
+   * Transcribes the newly selected audio with Deepgram, locks matching scenes as anchors,
+   * interpolates changed scenes smoothly, preserves 100% of media, and writes
+   * transcript.json + subtitles.srt + timeline.json to disk.
+   */
+  const handleSmartResyncAudioWithDeepgram = async (
+    prevDurationSec: number,
+    newDurationSec: number,
+    callbacks?: {
+      signal?: AbortSignal;
+      onProgress?: (p: TranscribeProgress) => void;
+      onRetryWait?: (notice: RetryNotice | null) => void;
+    }
+  ): Promise<ResyncTimelineResult> => {
+    if (!audioFile) {
+      throw new Error(
+        'Akıllı Deepgram senkronizasyonu için yeni ses dosyası bellekte hazır değil. Lütfen "🎵 Sesi Değiştir" ile dosyayı tekrar seçin.'
+      );
+    }
+
+    const freshTranscript = await transcribeAudioInChunks(audioFile, settings, {
+      signal: callbacks?.signal,
+      onProgress: callbacks?.onProgress,
+      onRetryWait: callbacks?.onRetryWait,
+    });
+
+    const baseScenes = audioReplaceUndo?.scenes?.length ? audioReplaceUndo.scenes : scenes;
+    const baseChapters = audioReplaceUndo ? audioReplaceUndo.chapterTitles : chapterTitles;
+    const baseSubtitles = audioReplaceUndo
+      ? audioReplaceUndo.selectiveSubtitles
+      : selectiveSubtitles;
+    const baseSfx = audioReplaceUndo ? audioReplaceUndo.sfxTrack : sfxTrack;
+    const basePrevDur =
+      audioReplaceUndo && audioReplaceUndo.totalAudioDuration > 0
+        ? audioReplaceUndo.totalAudioDuration
+        : prevDurationSec;
+
+    const result = resyncTimelineToTranscript({
+      scenes: baseScenes,
+      newTranscriptSegments: freshTranscript,
+      newDurationSec,
+      prevDurationSec: basePrevDur,
+      zoomSpeedPerSec,
+      transitionDurationSec: studioFlow.transitionDurationSec,
+      chapterTitles: baseChapters,
+      selectiveSubtitles: baseSubtitles,
+      sfxTrack: baseSfx,
+    });
+
+    setTranscriptSegments(freshTranscript);
+    setScenes(result.scenes);
+    setChapterTitles(result.chapterTitles);
+    setSelectiveSubtitles(result.selectiveSubtitles);
+    setSfxTrack(result.sfxTrack);
+    if (result.newTotalDurationSec > 0) {
+      setTotalAudioDuration(result.newTotalDurationSec);
+    }
+
+    const activeSlug = projectSlug.trim();
+    if (activeSlug && result.scenes.length > 0) {
+      const timelinePayload = buildTimelineJson(
+        audioFileName || audioFile.name || 'anlatim.mp3',
+        result.newTotalDurationSec,
+        zoomSpeedPerSec,
+        result.scenes,
+        burnSubtitles && freshTranscript.length > 0,
+        subtitleStyle,
+        burnChapterTitles && result.chapterTitles.length > 0,
+        result.chapterTitles,
+        chapterTitleStyle,
+        result.sfxTrack,
+        studioFlow,
+        kineticSubtitleMode,
+        kineticSubtitleMode !== 'off'
+      );
+      await saveProjectTimeline(activeSlug, {
+        timeline: timelinePayload,
+        transcriptJson: { segments: freshTranscript },
+        subtitlesSrt: segmentsToSrt(freshTranscript),
+      });
+    }
+
+    logAction('Akıllı Ses Senkron', result.summaryTr, {
+      projectSlug: activeSlug || undefined,
+      sceneCount: result.scenes.length,
+    });
+
+    return result;
+  };
+
+  const handleUndoAudioReplace = async (): Promise<void> => {
+    if (!audioReplaceUndo) return;
+    const snap = audioReplaceUndo;
+    if (audioObjectUrl && audioObjectUrl !== snap.audioObjectUrl) {
+      revokeBlobUrlIfNeeded(audioObjectUrl);
+    }
+    setAudioFile(snap.audioFile);
+    setAudioObjectUrl(snap.audioObjectUrl);
+    setAudioFileName(snap.audioFileName);
+    setProjectAudioStatus(snap.projectAudioStatus);
+    setTotalAudioDuration(snap.totalAudioDuration);
+    setScenes(snap.scenes);
+    setTranscriptSegments(snap.transcriptSegments);
+    setSelectiveSubtitles(snap.selectiveSubtitles);
+    setChapterTitles(snap.chapterTitles);
+    setSfxTrack(snap.sfxTrack);
+    setAudioReplaceUndo(null);
+
+    const activeSlug = projectSlug.trim();
+    if (activeSlug && snap.scenes.length > 0) {
+      try {
+        if (snap.audioFile) {
+          await saveProjectAudio(activeSlug, snap.audioFile);
+        }
+        const timelinePayload = buildTimelineJson(
+          snap.audioFileName || 'anlatim.mp3',
+          snap.totalAudioDuration,
+          zoomSpeedPerSec,
+          snap.scenes,
+          burnSubtitles && snap.transcriptSegments.length > 0,
+          subtitleStyle,
+          burnChapterTitles && snap.chapterTitles.length > 0,
+          snap.chapterTitles,
+          chapterTitleStyle,
+          snap.sfxTrack,
+          studioFlow,
+          kineticSubtitleMode,
+          kineticSubtitleMode !== 'off'
+        );
+        await saveProjectTimeline(activeSlug, {
+          timeline: timelinePayload,
+          ...(snap.transcriptSegments.length > 0
+            ? {
+                transcriptJson: { segments: snap.transcriptSegments },
+                subtitlesSrt: segmentsToSrt(snap.transcriptSegments),
+              }
+            : {}),
+        });
+      } catch {
+        // Non-fatal disk sync error on undo
+      }
+    }
   };
 
   const handleShiftTimelineFrom = (
@@ -1905,6 +2194,7 @@ export default function App() {
     setScenes([]);
     setSfxTrack([]);
     setLastTimeShiftUndo(null);
+    setAudioReplaceUndo(null);
     setProjectSlug('');
     autoInitSlugAttemptedRef.current = false;
     setAlignmentModelUsed('');
@@ -3385,6 +3675,10 @@ export default function App() {
             onReattachAudio={handleReattachAudio}
             onProjectAudioDetected={handleProjectAudioDetected}
             onReplaceAudio={handleReplaceAudioPreservingTimeline}
+            canUndoAudioReplace={Boolean(audioReplaceUndo)}
+            onProportionalResyncAudio={handleProportionalResyncAudio}
+            onSmartResyncAudioWithDeepgram={handleSmartResyncAudioWithDeepgram}
+            onUndoAudioReplace={handleUndoAudioReplace}
             onShiftTimelineFrom={handleShiftTimelineFrom}
             onUndoLastTimelineShift={handleUndoLastTimelineShift}
             onReattachImages={handleAddImages}

@@ -212,8 +212,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const renderLogEndRef = useRef<HTMLDivElement | null>(null);
   const uploadedAudioSigRef = useRef<{ sig: string; savedFilename: string } | null>(null);
   const lastNotifiedRenderSigRef = useRef<string>('');
+  const brandAutoInitDoneRef = useRef<boolean>(false);
 
   // Compact panel expansion toggles (Card 2 & Card 3)
+  const [brandSectionOpen, setBrandSectionOpen] = useState(false);
   const [showMusicFineTrim, setShowMusicFineTrim] = useState(false);
   const [showSubtitlePanel, setShowSubtitlePanel] = useState(false);
   const [showStyleEditor, setShowStyleEditor] = useState(false);
@@ -766,6 +768,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         setBrandHasLogo(status.hasLogo);
         setBrandLogoUrl(status.logoUrl);
         setBrandMusicPool(status.musicTracks || []);
+        const resolvedTracks =
+          Array.isArray(status.defaults?.musicTracks) && status.defaults.musicTracks.length > 0
+            ? status.defaults.musicTracks
+            : (status.musicTracks || []).map((t) => t.filename);
         if (status.defaults) {
           setBrandConfig((prev) => ({
             ...prev,
@@ -777,11 +783,17 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               Number.isFinite(status.defaults.chapterPauseSec)
                 ? Math.round(Math.max(0, Math.min(5, status.defaults.chapterPauseSec)) * 10) / 10
                 : 3,
-            musicTracks:
-              Array.isArray(status.defaults.musicTracks) && status.defaults.musicTracks.length > 0
-                ? status.defaults.musicTracks
-                : (status.musicTracks || []).map((t) => t.filename),
+            musicTracks: resolvedTracks,
           }));
+        }
+        if (!brandAutoInitDoneRef.current) {
+          brandAutoInitDoneRef.current = true;
+          const introOn = status.defaults?.introEnabled ?? true;
+          const outroOn = status.defaults?.outroEnabled ?? true;
+          const musicOn = status.defaults?.musicEnabled ?? true;
+          const logoReady = !(introOn || outroOn) || status.hasLogo;
+          const musicReady = !musicOn || resolvedTracks.length > 0;
+          setBrandSectionOpen(!(logoReady && musicReady));
         }
       })
       .catch(() => undefined);
@@ -1836,7 +1848,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     <span>
                       {canResumeLocalRender
                         ? '🔄 Sıfırdan Yeni Render Başlat'
-                        : '🎬 Final Belgeseli Şimdi Render Et'}
+                        : '🚀 Final Belgeseli Şimdi Render Et'}
                     </span>
                   </>
                 )}
@@ -2027,9 +2039,24 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       </section>
 
       {/* =====================================================================
-          CARD 2: 🏛️ Kanal Intro / Outro & 🎵 Fon Müziği
+          CARD 2: 🏛️ Kanal Intro / Outro & 🎵 Fon Müziği (Compact when ready)
          ===================================================================== */}
-      <section className="space-y-4 rounded-xl border border-amber-500/25 bg-[#121824] p-6 shadow-md shadow-black/20">
+      {(() => {
+        const needsBrandLogo =
+          (brandConfig.introEnabled || brandConfig.outroEnabled) && !brandHasLogo;
+        const needsBrandMusic =
+          brandConfig.musicEnabled && activeBrandMusicNames.length === 0;
+        const isBrandReadySummary = !needsBrandLogo && !needsBrandMusic;
+        return (
+      <section
+        className={`rounded-xl border bg-[#121824] shadow-md shadow-black/20 transition-colors ${
+          brandSectionOpen
+            ? 'space-y-4 border-amber-500/25 p-6'
+            : isBrandReadySummary
+              ? 'border-white/[0.08] px-5 py-3.5 hover:border-amber-500/30'
+              : 'border-amber-500/35 px-5 py-3.5'
+        }`}
+      >
         <input
           ref={brandLogoInputRef}
           type="file"
@@ -2055,10 +2082,30 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           }}
         />
 
-        <div className="flex flex-col justify-between gap-2 border-b border-white/[0.08] pb-3.5 sm:flex-row sm:items-center">
-          <h2 className="font-display text-lg font-semibold tracking-tight text-[#F8FAFC]">
-            🏛️ Kanal Intro / Outro &amp; 🎵 Fon Müziği
-          </h2>
+        <button
+          type="button"
+          onClick={() => setBrandSectionOpen((v) => !v)}
+          aria-expanded={brandSectionOpen}
+          className={`flex w-full flex-col justify-between gap-2 text-left sm:flex-row sm:items-center ${
+            brandSectionOpen ? 'border-b border-white/[0.08] pb-3.5' : ''
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-display text-base font-semibold tracking-tight text-[#F8FAFC] sm:text-lg">
+              🏛️ Kanal Intro / Outro &amp; 🎵 Fon Müziği
+            </h2>
+            {isBrandReadySummary ? (
+              <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-950/35 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-300">
+                <Check className="h-3 w-3" />
+                Hazır
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded border border-amber-400/40 bg-amber-950/35 px-2 py-0.5 text-[10.5px] font-semibold text-amber-200">
+                <AlertCircle className="h-3 w-3" />
+                {needsBrandLogo ? 'Logo Eksik' : 'Müzik Eksik'}
+              </span>
+            )}
+          </div>
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
             {brandConfig.introEnabled && (
               <span className="rounded-full border border-[#D99B26]/40 bg-[#D99B26]/15 px-2.5 py-0.5 font-medium text-[#FDE68A]">
@@ -2075,16 +2122,25 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 🎵 {activeBrandMusicNames.length} Parça
               </span>
             )}
+            <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1]">
+              <span>{brandSectionOpen ? 'Kapat' : 'Düzenle'}</span>
+              {brandSectionOpen ? (
+                <ChevronUp className="h-3.5 w-3.5 text-[#94A3B8]" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-[#94A3B8]" />
+              )}
+            </span>
           </div>
-        </div>
+        </button>
 
         {brandActionError && (
-          <div className="flex items-start gap-2 rounded-md border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+          <div className="mt-3 flex items-start gap-2 rounded-md border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
             <span>{brandActionError}</span>
           </div>
         )}
 
+        {brandSectionOpen && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {/* Left Column: Persistent Logo + Intro / Outro */}
           <div className="space-y-3.5 rounded-lg border border-white/[0.07] bg-[#0B0F17]/75 p-4">
@@ -2518,7 +2574,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             </div>
           </div>
         </div>
+        )}
       </section>
+        );
+      })()}
 
       {/* =====================================================================
           CARD 3: ✨ Altyazı, Bölüm Başlıkları, Etkileşim & Lokal SFX
