@@ -766,7 +766,7 @@ export interface PersistedSession {
 // ---------------------------------------------------------------------------
 // v4.2-D: AI Forensic Quality Auditor Types
 // ---------------------------------------------------------------------------
-export type QualityAuditSeverity = 'critical' | 'warning';
+export type QualityAuditSeverity = 'critical' | 'high' | 'warning';
 
 export type QualityAuditCategory =
   | 'anachronism'
@@ -776,7 +776,8 @@ export type QualityAuditCategory =
   | 'weak_match'
   | 'low_relevance'
   | 'stale_animation'
-  | 'missing_media';
+  | 'missing_media'
+  | 'duplicate_media';
 
 export type QualityAuditScope = 'all' | 'custom_and_ai' | 'selected';
 
@@ -810,10 +811,12 @@ export interface QualityAuditIssue {
   sceneTitle?: string;
   severity: QualityAuditSeverity;
   category: QualityAuditCategory;
+  message?: string;
+  description?: string;
   visualObservation: string;
   evidence: string;
   fixHint: string;
-  source: 'local' | 'local_html' | 'vision';
+  source: 'local' | 'local_html' | 'deterministic' | 'vision';
   sceneEffectiveEra?: string;
   dismissed?: boolean;
 }

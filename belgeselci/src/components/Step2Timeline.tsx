@@ -1397,7 +1397,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           const subtitlesSrt =
             !isKineticActive && burnSubtitles && activeSubtitleSegments.length > 0
               ? segmentsToSrt(activeSubtitleSegments)
-              : null;
+              : transcriptSegments.length > 0
+                ? segmentsToSrt(transcriptSegments)
+                : null;
           const chaptersAss =
             burnChapterTitles && chapterTitles.length > 0
               ? generateChaptersAss(chapterTitles, chapterTitleStyle)
@@ -1408,6 +1410,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             subtitlesSrt,
             chaptersAss,
             kineticSubtitlesAss,
+            ...(transcriptSegments.length > 0
+              ? { transcriptJson: { segments: transcriptSegments } }
+              : {}),
           });
         } catch {
           // timeline save failure should not block UI update
@@ -1525,7 +1530,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         if (!res.timelineSaved && res.updatedCount > 0) {
           try {
             const timelinePayload = buildCurrentTimelinePayload(nextScenes);
-            await saveProjectTimeline(slug, { timeline: timelinePayload });
+            await saveProjectTimeline(slug, {
+              timeline: timelinePayload,
+              ...(transcriptSegments.length > 0
+                ? {
+                    transcriptJson: { segments: transcriptSegments },
+                    subtitlesSrt: segmentsToSrt(transcriptSegments),
+                  }
+                : {}),
+            });
           } catch {
             // non-fatal
           }
@@ -1899,8 +1912,17 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const timelinePayload = buildCurrentTimelinePayload();
       const kineticSubtitlesAss = buildCurrentKineticAss();
 
-      // 1) Persist latest timeline.json (+ optional ASS) once before checking disk readiness
-      await saveProjectTimeline(slug, { timeline: timelinePayload, kineticSubtitlesAss });
+      // 1) Persist latest timeline.json (+ optional ASS & transcript.json) once before checking disk readiness
+      await saveProjectTimeline(slug, {
+        timeline: timelinePayload,
+        kineticSubtitlesAss,
+        ...(transcriptSegments.length > 0
+          ? {
+              transcriptJson: { segments: transcriptSegments },
+              subtitlesSrt: segmentsToSrt(transcriptSegments),
+            }
+          : {}),
+      });
 
       // 2) Quickly sync any already-rendered MP4s on disk via load-timeline
       const syncedReadyById = new Map<
@@ -2149,7 +2171,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const subtitlesSrt =
         !isKineticActive && burnSubtitles && activeSubtitleSegments.length > 0
           ? segmentsToSrt(activeSubtitleSegments)
-          : null;
+          : transcriptSegments.length > 0
+            ? segmentsToSrt(transcriptSegments)
+            : null;
       const chaptersAss =
         burnChapterTitles && chapterTitles.length > 0
           ? generateChaptersAss(chapterTitles, chapterTitleStyle)
@@ -2161,6 +2185,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         subtitlesSrt,
         chaptersAss,
         kineticSubtitlesAss,
+        ...(transcriptSegments.length > 0
+          ? { transcriptJson: { segments: transcriptSegments } }
+          : {}),
       });
 
       setSaveTimelineBanner({
@@ -2638,7 +2665,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           const subtitlesSrt =
             !isKineticActive && burnSubtitles && activeSubtitleSegments.length > 0
               ? segmentsToSrt(activeSubtitleSegments)
-              : null;
+              : transcriptSegments.length > 0
+                ? segmentsToSrt(transcriptSegments)
+                : null;
           const chaptersAss =
             burnChapterTitles && chapterTitles.length > 0
               ? generateChaptersAss(chapterTitles, chapterTitleStyle)
@@ -2649,6 +2678,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             subtitlesSrt,
             chaptersAss,
             kineticSubtitlesAss,
+            ...(transcriptSegments.length > 0
+              ? { transcriptJson: { segments: transcriptSegments } }
+              : {}),
           });
         } catch {
           // timeline save failure should not block UI update
@@ -2866,10 +2898,17 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         }
         const nextScenes = latestScenesForMotionRef.current;
         const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+        const transcriptExtras =
+          transcriptSegments.length > 0
+            ? {
+                transcriptJson: { segments: transcriptSegments },
+                subtitlesSrt: segmentsToSrt(transcriptSegments),
+              }
+            : {};
         if (activeSlug === projectSlug) {
-          await saveProjectTimeline(projectSlug, { timeline: timelinePayload });
+          await saveProjectTimeline(projectSlug, { timeline: timelinePayload, ...transcriptExtras });
         } else {
-          await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+          await saveProjectTimeline(activeSlug, { timeline: timelinePayload, ...transcriptExtras });
         }
       });
 

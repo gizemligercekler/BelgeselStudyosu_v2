@@ -19498,6 +19498,20 @@ KURALLAR:
         subtitlesSrt?: string | null;
         chaptersAss?: string | null;
         kineticSubtitlesAss?: string | null;
+        transcriptJson?: unknown;
+        transcriptSegments?: Array<{
+          startSec?: number;
+          endSec?: number;
+          start?: number;
+          end?: number;
+          text?: string;
+          words?: Array<{
+            word?: string;
+            punctuated_word?: string;
+            start?: number;
+            end?: number;
+          }>;
+        }> | null;
       };
 
       if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
@@ -19560,21 +19574,120 @@ KURALLAR:
 
       enrichTimelineSceneTransitionMeta(timelineToSave);
 
+      const hasTranscriptContent = (val: unknown): boolean => {
+        if (!val) return false;
+        if (Array.isArray(val)) return val.length > 0;
+        if (typeof val === 'object') {
+          const obj = val as Record<string, unknown>;
+          if (Array.isArray(obj.segments) && obj.segments.length > 0) return true;
+          if (Array.isArray(obj.transcriptSegments) && obj.transcriptSegments.length > 0) return true;
+          if (Array.isArray(obj.words) && obj.words.length > 0) return true;
+          if (obj.results && typeof obj.results === 'object') return true;
+          if (Array.isArray(obj.channels) && obj.channels.length > 0) return true;
+        }
+        return false;
+      };
+
+      const extractTranscriptSegmentsList = (val: unknown): Array<Record<string, unknown>> => {
+        if (!val) return [];
+        if (Array.isArray(val)) {
+          return val.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'));
+        }
+        if (typeof val === 'object') {
+          const obj = val as Record<string, unknown>;
+          if (Array.isArray(obj.segments)) {
+            return obj.segments.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'));
+          }
+          if (Array.isArray(obj.transcriptSegments)) {
+            return obj.transcriptSegments.filter((s): s is Record<string, unknown> =>
+              Boolean(s && typeof s === 'object')
+            );
+          }
+        }
+        return [];
+      };
+
+      const formatSrtTime = (sec: number): string => {
+        const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
+        const totalMs = Math.round(clamped * 1000);
+        const ms = totalMs % 1000;
+        const totalSec = Math.floor(totalMs / 1000);
+        const s = totalSec % 60;
+        const totalMin = Math.floor(totalSec / 60);
+        const m = totalMin % 60;
+        const h = Math.floor(totalMin / 60);
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+      };
+
+      const buildAutoSrtFromSegments = (segs: Array<Record<string, unknown>>): string => {
+        const blocks: string[] = [];
+        let idx = 1;
+        for (const seg of segs) {
+          const text = String(seg.text || '').trim();
+          const startRaw = Number(seg.startSec ?? seg.start);
+          const endRaw = Number(seg.endSec ?? seg.end);
+          if (!text || !Number.isFinite(startRaw) || startRaw < 0) continue;
+          const safeStart = Math.max(0, startRaw);
+          const safeEnd = Number.isFinite(endRaw) && endRaw > safeStart ? endRaw : safeStart + 0.5;
+          blocks.push(`${idx}\n${formatSrtTime(safeStart)} --> ${formatSrtTime(safeEnd)}\n${text}`);
+          idx += 1;
+        }
+        return blocks.length > 0 ? `${blocks.join('\n\n')}\n` : '';
+      };
+
+      let transcriptPayloadToWrite: unknown = null;
+      if (hasTranscriptContent(body.transcriptJson)) {
+        transcriptPayloadToWrite = body.transcriptJson;
+      } else if (Array.isArray(body.transcriptSegments) && body.transcriptSegments.length > 0) {
+        transcriptPayloadToWrite = { segments: body.transcriptSegments };
+      } else if (hasTranscriptContent(timelineToSave.transcript)) {
+        transcriptPayloadToWrite = timelineToSave.transcript;
+      } else if (
+        Array.isArray(timelineToSave.transcriptSegments) &&
+        timelineToSave.transcriptSegments.length > 0
+      ) {
+        transcriptPayloadToWrite = { segments: timelineToSave.transcriptSegments };
+      }
+
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
       if (!timelinePath) {
         res.status(403).json({ error: 'Güvenli olmayan hedef dosya yolu.' });
         return;
       }
-      // v4.0-D: serialise per project + atomic temp->rename (never leaves a gap for concurrent render-motion readers)
+      const transcriptPath = transcriptPayloadToWrite
+        ? resolveSafePathWithin(projectDir, 'transcript.json')
+        : null;
+
+      // v4.0-D + v4.6.3: serialise per project + atomic temp->rename for both timeline.json & transcript.json
       await withProjectTimelineLock(rawSlug, async () => {
         await writeJsonFileAtomic(timelinePath, timelineToSave);
+        if (transcriptPayloadToWrite && transcriptPath) {
+          await writeJsonFileAtomic(transcriptPath, transcriptPayloadToWrite);
+        }
       });
       savedFiles.push('timeline.json');
+      if (transcriptPayloadToWrite && transcriptPath) {
+        savedFiles.push('transcript.json');
+      }
 
-      if (typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0) {
+      let srtToWrite =
+        typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0
+          ? body.subtitlesSrt
+          : '';
+      if (!srtToWrite) {
+        const fallbackSegments =
+          extractTranscriptSegmentsList(body.transcriptSegments).length > 0
+            ? extractTranscriptSegmentsList(body.transcriptSegments)
+            : extractTranscriptSegmentsList(transcriptPayloadToWrite);
+        if (fallbackSegments.length > 0) {
+          srtToWrite = buildAutoSrtFromSegments(fallbackSegments);
+        }
+      }
+
+      if (srtToWrite.trim().length > 0) {
         const srtPath = resolveSafePathWithin(projectDir, 'subtitles.srt');
         if (srtPath) {
-          await fsp.writeFile(srtPath, body.subtitlesSrt, 'utf-8');
+          await fsp.writeFile(srtPath, srtToWrite, 'utf-8');
           savedFiles.push('subtitles.srt');
         }
       }

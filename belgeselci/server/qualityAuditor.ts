@@ -25,7 +25,7 @@ import {
   writeJsonFileAtomic,
 } from './timelineIo.ts';
 
-export type QualityAuditSeverity = 'critical' | 'warning';
+export type QualityAuditSeverity = 'critical' | 'high' | 'warning';
 
 export type QualityAuditCategory =
   | 'anachronism'
@@ -35,7 +35,8 @@ export type QualityAuditCategory =
   | 'weak_match'
   | 'low_relevance'
   | 'stale_animation'
-  | 'missing_media';
+  | 'missing_media'
+  | 'duplicate_media';
 
 export type QualityAuditScope = 'all' | 'custom_and_ai' | 'selected';
 
@@ -69,10 +70,12 @@ export interface QualityAuditIssue {
   sceneTitle?: string;
   severity: QualityAuditSeverity;
   category: QualityAuditCategory;
+  message?: string;
+  description?: string;
   visualObservation: string;
   evidence: string;
   fixHint: string;
-  source: 'local' | 'local_html' | 'vision';
+  source: 'local' | 'local_html' | 'deterministic' | 'vision';
   sceneEffectiveEra?: string;
   dismissed?: boolean;
 }
@@ -192,6 +195,7 @@ export interface AuditTimelineScene {
   id?: string;
   orderNumber?: number;
   filename?: string;
+  imagePath?: string;
   cleanTitle?: string;
   title?: string;
   era?: string;
@@ -347,6 +351,7 @@ const VALID_CATEGORIES: ReadonlySet<QualityAuditCategory> = new Set([
   'low_relevance',
   'stale_animation',
   'missing_media',
+  'duplicate_media',
 ]);
 
 const ENGLISH_ARCHIVE_LABEL_PATTERNS: Array<{ re: RegExp; label: string }> = [
@@ -500,7 +505,7 @@ function normalizeForKey(value: string): string {
 export function buildQualityIssueId(params: {
   sceneIndex: number;
   category: QualityAuditCategory;
-  source: 'local' | 'local_html' | 'vision';
+  source: 'local' | 'local_html' | 'deterministic' | 'vision';
   evidence: string;
 }): string {
   const digest = crypto
@@ -528,7 +533,7 @@ export function computeQualityAuditStats(params: {
       dismissedCount += 1;
       continue;
     }
-    if (issue.severity === 'critical') {
+    if (issue.severity === 'critical' || issue.severity === 'high') {
       criticalCount += 1;
     } else {
       warningCount += 1;
@@ -569,10 +574,11 @@ function dedupeAndSortIssues(
       continue;
     }
 
-    // Prefer critical over warning, and deterministic local_html / vision over generic local
-    const severityRank = (s: QualityAuditSeverity) => (s === 'critical' ? 2 : 1);
+    // Prefer critical > high > warning, and deterministic / local_html / vision over generic local
+    const severityRank = (s: QualityAuditSeverity) =>
+      s === 'critical' ? 3 : s === 'high' ? 2 : 1;
     const sourceRank = (src: QualityAuditIssue['source']) =>
-      src === 'local_html' ? 3 : src === 'vision' ? 2 : 1;
+      src === 'deterministic' ? 4 : src === 'local_html' ? 3 : src === 'vision' ? 2 : 1;
     const shouldReplace =
       severityRank(candidate.severity) > severityRank(existing.severity) ||
       (severityRank(candidate.severity) === severityRank(existing.severity) &&
@@ -588,7 +594,8 @@ function dedupeAndSortIssues(
     }
   }
 
-  const severityOrder = (s: QualityAuditSeverity) => (s === 'critical' ? 0 : 1);
+  const severityOrder = (s: QualityAuditSeverity) =>
+    s === 'critical' ? 0 : s === 'high' ? 1 : 2;
   return Array.from(byKey.values()).sort((a, b) => {
     const sevDiff = severityOrder(a.severity) - severityOrder(b.severity);
     if (sevDiff !== 0) return sevDiff;
@@ -1392,6 +1399,201 @@ function detectIslamicEmptyCircleInHtml(
   return { detected: false, kind: null };
 }
 
+const DUPLICATE_MEDIA_GENERIC_BASENAMES = new Set([
+  'index.html',
+  'index.htm',
+  'main.html',
+  'scene.html',
+]);
+
+interface NormalizedSceneMediaRef {
+  displayPath: string;
+  pathKeys: string[];
+  baseName: string;
+}
+
+function normalizeSceneMediaPathForDuplicateCheck(
+  raw: unknown,
+  projectDir: string
+): { displayPath: string; pathKey: string; baseName: string } | null {
+  if (typeof raw !== 'string') return null;
+  let cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (/^data:/i.test(cleaned)) return null;
+
+  // Strip query string / URL hash if present
+  cleaned = cleaned.split('#')[0].split('?')[0].trim();
+  if (!cleaned) return null;
+
+  // If absolute path inside projectDir, relativize it
+  if (projectDir && path.isAbsolute(cleaned)) {
+    const rel = path.relative(path.resolve(projectDir), path.resolve(cleaned));
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      cleaned = rel;
+    }
+  }
+
+  const normalized = cleaned
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/{2,}/g, '/')
+    .trim();
+  if (!normalized) return null;
+
+  const baseName = path.posix.basename(normalized).toLowerCase();
+  const ext = path.posix.extname(baseName);
+  if (!baseName || !ext) return null;
+
+  return {
+    displayPath: normalized,
+    pathKey: normalized.toLowerCase(),
+    baseName,
+  };
+}
+
+function collectUniqueSceneMediaRefs(
+  scene: AuditTimelineScene,
+  projectDir: string
+): NormalizedSceneMediaRef[] {
+  const rawCandidates: Array<unknown> = [
+    scene.filename,
+    scene.imagePath,
+    scene.customHtmlPath,
+    scene.motionSpec?.customHtmlPath,
+    scene.motionSpec?.renderedPath,
+  ];
+  if (Array.isArray(scene.videoClips)) {
+    for (const clip of scene.videoClips) {
+      rawCandidates.push(clip?.path);
+    }
+  }
+
+  const uniqueRefs: NormalizedSceneMediaRef[] = [];
+  const byPathKey = new Map<string, NormalizedSceneMediaRef>();
+  const byBaseName = new Map<string, NormalizedSceneMediaRef>();
+
+  for (const raw of rawCandidates) {
+    const norm = normalizeSceneMediaPathForDuplicateCheck(raw, projectDir);
+    if (!norm) continue;
+
+    // Deduplicate within the SAME scene so filename + imagePath + renderedPath never self-collide
+    const existing =
+      byPathKey.get(norm.pathKey) ||
+      (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(norm.baseName)
+        ? byBaseName.get(norm.baseName)
+        : undefined);
+
+    if (existing) {
+      if (!existing.pathKeys.includes(norm.pathKey)) {
+        existing.pathKeys.push(norm.pathKey);
+      }
+      if (norm.displayPath.length > existing.displayPath.length) {
+        existing.displayPath = norm.displayPath;
+      }
+      byPathKey.set(norm.pathKey, existing);
+      continue;
+    }
+
+    const entry: NormalizedSceneMediaRef = {
+      displayPath: norm.displayPath,
+      pathKeys: [norm.pathKey],
+      baseName: norm.baseName,
+    };
+    uniqueRefs.push(entry);
+    byPathKey.set(norm.pathKey, entry);
+    if (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(norm.baseName)) {
+      byBaseName.set(norm.baseName, entry);
+    }
+  }
+
+  return uniqueRefs;
+}
+
+function detectDuplicateMediaIssues(params: {
+  projectDir: string;
+  scenes: AuditTimelineScene[];
+  targetIndexSet: Set<number>;
+}): QualityAuditIssue[] {
+  const duplicateIssues: QualityAuditIssue[] = [];
+  const firstSeenByPath = new Map<
+    string,
+    { sceneIndex: number; orderNumber: number; displayPath: string }
+  >();
+  const firstSeenByBase = new Map<
+    string,
+    { sceneIndex: number; orderNumber: number; displayPath: string }
+  >();
+
+  for (let sceneIndex = 0; sceneIndex < params.scenes.length; sceneIndex += 1) {
+    const scene = params.scenes[sceneIndex];
+    if (!scene) continue;
+
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+    const sceneRefs = collectUniqueSceneMediaRefs(scene, params.projectDir);
+    const reportedCollisionKeysForScene = new Set<string>();
+
+    for (const ref of sceneRefs) {
+      let firstOwner: { sceneIndex: number; orderNumber: number; displayPath: string } | undefined;
+      for (const pKey of ref.pathKeys) {
+        firstOwner = firstSeenByPath.get(pKey);
+        if (firstOwner) break;
+      }
+      if (!firstOwner && !DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName)) {
+        firstOwner = firstSeenByBase.get(ref.baseName);
+      }
+
+      if (firstOwner && firstOwner.sceneIndex !== sceneIndex) {
+        const collisionKey = `${firstOwner.sceneIndex}|${
+          DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName) ? ref.pathKeys[0] : ref.baseName
+        }`;
+        if (
+          params.targetIndexSet.has(sceneIndex) &&
+          !reportedCollisionKeysForScene.has(collisionKey)
+        ) {
+          reportedCollisionKeysForScene.add(collisionKey);
+          const message = `Sahne #${firstOwner.orderNumber} ile aynı medya dosyası kullanılıyor: ${ref.displayPath}`;
+          duplicateIssues.push({
+            id: buildQualityIssueId({
+              sceneIndex,
+              category: 'duplicate_media',
+              source: 'deterministic',
+              evidence: message,
+            }),
+            sceneIndex,
+            orderNumber,
+            sceneTitle,
+            severity: 'high',
+            category: 'duplicate_media',
+            message,
+            description: message,
+            visualObservation: message,
+            evidence: message,
+            fixHint: `Tekrarlanan medya dosyasını (${ref.displayPath}) farklı, benzersiz bir görsel, video veya animasyon ile değiştirin.`,
+            source: 'deterministic',
+          });
+        }
+        continue;
+      }
+
+      if (!firstOwner) {
+        const ownerRecord = { sceneIndex, orderNumber, displayPath: ref.displayPath };
+        for (const pKey of ref.pathKeys) {
+          if (!firstSeenByPath.has(pKey)) {
+            firstSeenByPath.set(pKey, ownerRecord);
+          }
+        }
+        if (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName) && !firstSeenByBase.has(ref.baseName)) {
+          firstSeenByBase.set(ref.baseName, ownerRecord);
+        }
+      }
+    }
+  }
+
+  return duplicateIssues;
+}
+
 export async function runLocalPreChecks(params: {
   projectDir: string;
   scenes: AuditTimelineScene[];
@@ -1402,6 +1604,17 @@ export async function runLocalPreChecks(params: {
     params.targetIndices && params.targetIndices.length > 0
       ? params.targetIndices
       : params.scenes.map((_, idx) => idx);
+  const targetIndexSet = new Set<number>(indices);
+
+  // 2.0 Zero-quota deterministic duplicate media detector across ALL scenes
+  const duplicateMediaIssues = detectDuplicateMediaIssues({
+    projectDir: params.projectDir,
+    scenes: params.scenes,
+    targetIndexSet,
+  });
+  if (duplicateMediaIssues.length > 0) {
+    issues.push(...duplicateMediaIssues);
+  }
 
   for (const sceneIndex of indices) {
     const scene = params.scenes[sceneIndex];
@@ -2686,7 +2899,8 @@ export function dedupeAndCapSceneVisionIssues(
   maxPerScene = QA_MAX_ISSUES_PER_SCENE
 ): QualityAuditIssue[] {
   const unique: QualityAuditIssue[] = [];
-  const severityRank = (s: QualityAuditSeverity) => (s === 'critical' ? 2 : 1);
+  const severityRank = (s: QualityAuditSeverity) =>
+    s === 'critical' ? 3 : s === 'high' ? 2 : 1;
 
   for (const candidate of issues) {
     const existingIdx = unique.findIndex((item) => areSimilarSceneIssues(item, candidate));
@@ -2716,7 +2930,8 @@ function normalizeVisionIssue(
   const rawCat = String(raw.category || '').trim().toLowerCase() as QualityAuditCategory;
   const category: QualityAuditCategory = VALID_CATEGORIES.has(rawCat) ? rawCat : 'visual_defect';
   const rawSev = String(raw.severity || '').trim().toLowerCase();
-  const severity: QualityAuditSeverity = rawSev === 'critical' ? 'critical' : 'warning';
+  const severity: QualityAuditSeverity =
+    rawSev === 'critical' ? 'critical' : rawSev === 'high' ? 'high' : 'warning';
 
   const evidence = String(raw.evidence || raw.visualObservation || '').trim();
   const visualObservation = String(raw.visualObservation || raw.observation || evidence).trim();

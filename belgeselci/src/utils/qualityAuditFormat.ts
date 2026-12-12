@@ -25,6 +25,7 @@ const CATEGORY_LABEL_TR: Record<QualityAuditCategory, string> = {
   low_relevance: 'Düşük Alaka',
   stale_animation: 'Bayat Animasyon',
   missing_media: 'Eksik Medya',
+  duplicate_media: 'Duble Medya',
 };
 
 /**
@@ -136,9 +137,9 @@ export function formatQualityAuditReportForClipboard(params: {
   const activeIssues = (report.issues || [])
     .filter((item) => !item.dismissed)
     .sort((a, b) => {
-      if (a.severity !== b.severity) {
-        return a.severity === 'critical' ? -1 : 1;
-      }
+      const rank = (s: string) => (s === 'critical' ? 0 : s === 'high' ? 1 : 2);
+      const sevDiff = rank(a.severity) - rank(b.severity);
+      if (sevDiff !== 0) return sevDiff;
       return a.sceneIndex - b.sceneIndex;
     });
 
@@ -187,14 +188,21 @@ export function formatQualityAuditReportForClipboard(params: {
       const scene = scenes[issue.sceneIndex];
       const orderNum = issue.orderNumber ?? scene?.orderNumber ?? issue.sceneIndex + 1;
       const title = issue.sceneTitle || scene?.cleanTitle || scene?.title || `Sahne #${orderNum}`;
-      const sevLabel = issue.severity === 'critical' ? 'KRİTİK' : 'UYARI';
+      const sevLabel =
+        issue.severity === 'critical'
+          ? 'KRİTİK'
+          : issue.severity === 'high'
+            ? 'YÜKSEK'
+            : 'UYARI';
       const catLabel = CATEGORY_LABEL_TR[issue.category] || issue.category;
       const srcLabel =
         issue.source === 'vision'
           ? 'YZ Vision'
-          : issue.source === 'local_html'
-            ? 'Lokal HTML'
-            : 'Lokal';
+          : issue.source === 'deterministic'
+            ? 'Deterministik'
+            : issue.source === 'local_html'
+              ? 'Lokal HTML'
+              : 'Lokal';
       lines.push('');
       lines.push(`### Sahne #${orderNum} — ${title} [${sevLabel} · ${catLabel} · ${srcLabel}]`);
       lines.push(`- **YZ Ne Gördü?** ${issue.visualObservation}`);

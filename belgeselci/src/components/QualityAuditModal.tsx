@@ -130,6 +130,10 @@ const CATEGORY_META: Record<
     label: 'Eksik Medya',
     badgeClass: 'border-red-500/45 bg-red-500/20 text-red-200',
   },
+  duplicate_media: {
+    label: 'Duble Medya',
+    badgeClass: 'border-rose-500/45 bg-rose-500/20 text-rose-200',
+  },
 };
 
 const SAFE_AUTOFIX_CATEGORIES = new Set<QualityAuditCategory>([
@@ -542,9 +546,9 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
       if (Boolean(a.dismissed) !== Boolean(b.dismissed)) {
         return a.dismissed ? 1 : -1;
       }
-      if (a.severity !== b.severity) {
-        return a.severity === 'critical' ? -1 : 1;
-      }
+      const rank = (s: string) => (s === 'critical' ? 0 : s === 'high' ? 1 : 2);
+      const sevDiff = rank(a.severity) - rank(b.severity);
+      if (sevDiff !== 0) return sevDiff;
       return a.sceneIndex - b.sceneIndex;
     });
   }, [report, showDismissed]);
@@ -1235,7 +1239,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                     const orderNum = issue.orderNumber ?? scene?.orderNumber ?? issue.sceneIndex + 1;
                     const sceneTitle =
                       issue.sceneTitle || scene?.cleanTitle || `Sahne #${orderNum}`;
-                    const isCritical = issue.severity === 'critical';
+                    const isCritical = issue.severity === 'critical' || issue.severity === 'high';
                     const isBusy = Boolean(togglingIssueIds[issue.id]);
                     const isHtmlScene = isCustomHtmlScene(scene);
                     const isFixingHtml = Boolean(fixingIssueIds[issue.id]);
@@ -1275,16 +1279,18 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
 
                             <span
                               className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                                issue.source === 'local_html'
+                                issue.source === 'local_html' || issue.source === 'deterministic'
                                   ? 'border-sky-400/35 bg-sky-500/15 text-sky-200'
                                   : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8]'
                               }`}
                             >
                               {issue.source === 'vision'
                                 ? 'YZ Vision'
-                                : issue.source === 'local_html'
-                                  ? 'Lokal HTML (0 Kota)'
-                                  : 'Lokal'}
+                                : issue.source === 'deterministic'
+                                  ? 'Deterministik (0 Kota)'
+                                  : issue.source === 'local_html'
+                                    ? 'Lokal HTML (0 Kota)'
+                                    : 'Lokal'}
                             </span>
 
                             <span className="truncate text-xs font-medium text-[#E2E8F0]">

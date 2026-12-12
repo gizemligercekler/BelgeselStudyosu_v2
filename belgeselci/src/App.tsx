@@ -40,8 +40,10 @@ import {
   parseSrtToSegments,
   parseTimingPlanTxt,
   readAudioDuration,
+  segmentsToSrt,
   sortAndParseImages,
 } from './utils/mediaUtils';
+import { buildTimelineJson } from './utils/exportBundle';
 import {
   adjustSceneDurationAdjacentOnly,
   buildTimelineFromTimingPlan,
@@ -83,6 +85,7 @@ import {
   PendingMediaIntakeResponse,
   resetProjectPlanMedia,
   RetryNotice,
+  saveProjectTimeline,
   saveStudioDefaults,
   SyncedTimelineSceneInfo,
   TranscribeProgress,
@@ -1529,6 +1532,51 @@ export default function App() {
         timingPlanEntries.length > 0 ? `${modelUsed} + .txt` : modelUsed
       );
       setActiveStep(2);
+
+      // v4.6.3: Persist transcript.json (+ subtitles.srt) automatically when a project slug is ready
+      if (finalTranscript.length > 0 && alignedScenes.length > 0) {
+        const activeSlug = projectSlug.trim();
+        const saveInitialTranscript = async (slugToUse: string) => {
+          const timelinePayload = buildTimelineJson(
+            audioFileName || audioFile?.name || 'anlatim.mp3',
+            effectiveDuration,
+            zoomSpeedPerSec,
+            alignedScenes,
+            burnSubtitles && finalTranscript.length > 0,
+            subtitleStyle,
+            burnChapterTitles && chapterTitles.length > 0,
+            chapterTitles,
+            chapterTitleStyle,
+            sfxTrack,
+            studioFlow,
+            kineticSubtitleMode,
+            kineticSubtitleMode !== 'off'
+          );
+          await saveProjectTimeline(slugToUse, {
+            timeline: timelinePayload,
+            transcriptJson: { segments: finalTranscript },
+            subtitlesSrt: segmentsToSrt(finalTranscript),
+          });
+        };
+        if (activeSlug) {
+          void saveInitialTranscript(activeSlug).catch(() => {
+            // non-fatal background persistence
+          });
+        } else {
+          const defaultSlug = sanitizeSlugClient(
+            audioFile?.name || audioFileName || srtFileName || 'belgesel_projesi'
+          );
+          void initProjectFolder(defaultSlug)
+            .then((res) => {
+              setProjectSlug(res.projectSlug);
+              return saveInitialTranscript(res.projectSlug);
+            })
+            .catch(() => {
+              // non-fatal background persistence
+            });
+        }
+      }
+
       notifySuccess(
         'Transkript ve zaman çizelgesi hazır',
         `${alignedScenes.length} sahne eşleştirildi (${modelUsed}).`
@@ -2845,8 +2893,39 @@ export default function App() {
     const defaultSlugName = sanitizeSlugClient(
       sourceAudioFile?.name || sourceSrtName || 'belgesel_projesi'
     );
+    const effectiveChaptersForSave =
+      extractedChapters && extractedChapters.length > 0 ? extractedChapters : chapterTitles;
+    const effectiveAudioForSave =
+      sourceAudioFile?.name ||
+      audioFileName ||
+      `${sourceSrtName.replace(/\.[^.]+$/, '') || 'belgesel'}.mp3`;
     void initProjectFolder(defaultSlugName)
-      .then((res) => setProjectSlug(res.projectSlug))
+      .then((res) => {
+        setProjectSlug(res.projectSlug);
+        if (extractedSegments.length > 0 && hybridScenes.length > 0) {
+          const timelinePayload = buildTimelineJson(
+            effectiveAudioForSave,
+            effectiveDur,
+            zoomSpeedPerSec,
+            hybridScenes,
+            burnSubtitles,
+            subtitleStyle,
+            effectiveChaptersForSave.length > 0,
+            effectiveChaptersForSave,
+            chapterTitleStyle,
+            sfxTrack,
+            studioFlow,
+            kineticSubtitleMode,
+            kineticSubtitleMode !== 'off'
+          );
+          return saveProjectTimeline(res.projectSlug, {
+            timeline: timelinePayload,
+            transcriptJson: { segments: extractedSegments },
+            subtitlesSrt: segmentsToSrt(extractedSegments),
+          }).catch(() => undefined);
+        }
+        return undefined;
+      })
       .catch(() => setProjectSlug((prev) => prev || defaultSlugName));
 
     setActiveView('editor');

@@ -1621,16 +1621,17 @@ def _extract_raw_words_and_segments(obj: object) -> tuple[list[dict], list[dict]
                 alt_words = alt0.get("words")
                 if isinstance(alt_words, list) and alt_words:
                     raw_words.extend(w for w in alt_words if isinstance(w, dict))
-                paras = alt0.get("paragraphs")
-                if isinstance(paras, dict) and isinstance(paras.get("paragraphs"), list):
-                    for para in paras["paragraphs"]:
-                        if not isinstance(para, dict):
-                            continue
-                        sents = para.get("sentences")
-                        if isinstance(sents, list):
-                            for sent in sents:
-                                if isinstance(sent, dict) and sent.get("text"):
-                                    raw_segments.append(sent)
+                else:
+                    paras = alt0.get("paragraphs")
+                    if isinstance(paras, dict) and isinstance(paras.get("paragraphs"), list):
+                        for para in paras["paragraphs"]:
+                            if not isinstance(para, dict):
+                                continue
+                            sents = para.get("sentences")
+                            if isinstance(sents, list):
+                                for sent in sents:
+                                    if isinstance(sent, dict) and sent.get("text"):
+                                        raw_segments.append(sent)
 
         # 2. Direct word lists
         if not raw_words:
@@ -1741,7 +1742,8 @@ def _flatten_transcript_words_with_meta(
                         "end": w_start + (idx_t + 1) * step,
                     })
 
-    if not out and raw_segments:
+    seg_out: list[dict] = []
+    if raw_segments:
         for seg in raw_segments:
             if not isinstance(seg, dict):
                 continue
@@ -1749,11 +1751,13 @@ def _flatten_transcript_words_with_meta(
             if isinstance(nested_words, list) and nested_words:
                 sub_w, sub_wl, _ = _flatten_transcript_words_with_meta(nested_words)
                 if sub_w:
-                    out.extend(sub_w)
+                    seg_out.extend(sub_w)
                     if sub_wl:
                         is_word_level = True
                     continue
-            raw_txt = str(seg.get("text") or "")
+            raw_txt = str(seg.get("text") or "").strip()
+            if not raw_txt:
+                continue
             try:
                 s_start = float(seg.get("start", seg.get("startSec", -1.0)))
                 s_end = float(seg.get("end", seg.get("endSec", s_start + 0.5)))
@@ -1762,21 +1766,12 @@ def _flatten_transcript_words_with_meta(
             if not (math.isfinite(s_start) and math.isfinite(s_end)) or s_start < 0.0:
                 continue
             s_end = max(s_start + 0.1, s_end)
-            norm = _fold_tr_ascii(raw_txt)
-            matches = list(re.finditer(r"[a-z0-9]+", norm))
-            if not matches:
-                continue
-            total_chars = max(1, len(norm))
-            span = s_end - s_start
-            for m_tok in matches:
-                tok_s = s_start + span * (m_tok.start() / float(total_chars))
-                tok_e = s_start + span * (m_tok.end() / float(total_chars))
-                out.append({
-                    "word": m_tok.group(0),
-                    "raw": m_tok.group(0),
-                    "start": tok_s,
-                    "end": max(tok_s + 0.02, tok_e),
-                })
+            seg_out.extend(_emit_folded_tokens_in_span(raw_txt, s_start, s_end))
+
+    if out and seg_out:
+        out = _merge_word_lists(out, seg_out)
+    elif seg_out:
+        out = seg_out
 
     out.sort(key=lambda item: (item["start"], item["end"]))
     return (out, is_word_level, source_hint)
@@ -2272,12 +2267,18 @@ def _load_project_transcript_for_alignment(
     subtitle_path: Path | None = None,
     kinetic_path: Path | None = None,
     output_dir: Path | None = None,
+    timeline_path: Path | None = None,
 ) -> dict | None:
     """
-    v4.4-D + v4.5.3: Automatic word-timestamp discovery chain for spoken chapter alignment:
-      1. Priority 1 (Primary): Inline `timeline.json` words & project `transcript.json` on disk
-         (Deepgram `results.channels[0].alternatives[0].words`, direct `words`, `segments[].words`).
-      2. Priority 2 (Fallback): Evaluates all `*.srt` (`subtitles.srt`, etc.) and `*.ass`
+    v4.4-D + v4.5.3 + v4.6.3: Automatic word-timestamp discovery chain for spoken chapter alignment:
+      1. Priority 1 (Primary): External `transcript.json` on disk (Deepgram
+         `results.channels[0].alternatives[0].words`, direct `words[]`, or segment-based
+         `segments[]` with nested `words[]` or proportional `[startSec, endSec]` text distribution).
+      2. Priority 2 (Embedded Timeline): `timeline.json` embedded `transcript` / `transcriptSegments`
+         / `segments` / `words` (either passed in `data` or auto-loaded from `timeline_path` /
+         `base_dir/timeline.json` on disk — using `words[]` directly when present or distributing
+         segment text proportionally over `[startSec, endSec]`).
+      3. Priority 3 (Subtitle Fallback): Evaluates all `*.srt` (`subtitles.srt`, etc.) and `*.ass`
          (`kinetic_subtitles.ass`, etc.) candidates in the project/output dir and picks the
          source with the most spoken words (ties prefer `.srt`), so a sparse `highlights`-mode
          `.ass` never overrides a full-transcript `.srt`, while `.ass`-only projects still work.
@@ -2288,6 +2289,28 @@ def _load_project_transcript_for_alignment(
     inline_is_word_level = False
     if isinstance(data, dict):
         inline_words, inline_is_word_level, _ = _flatten_transcript_words_with_meta(data)
+
+    # Also inspect timeline.json on disk for embedded `transcript` / `transcriptSegments`
+    # when `data` did not carry them directly (e.g., called via timeline_path / base_dir).
+    if not inline_words:
+        tl_candidates: list[Path] = []
+        if timeline_path is not None:
+            tl_candidates.append(Path(timeline_path))
+        if base_dir is not None:
+            tl_candidates.append(Path(base_dir) / "timeline.json")
+        for tl_cand in tl_candidates:
+            try:
+                if not tl_cand.is_file() or tl_cand.stat().st_size <= 2:
+                    continue
+                tl_loaded = json.loads(tl_cand.read_text(encoding="utf-8-sig", errors="replace"))
+            except Exception:
+                continue
+            if isinstance(tl_loaded, dict):
+                tl_w, tl_wl, _ = _flatten_transcript_words_with_meta(tl_loaded)
+                if tl_w:
+                    inline_words = tl_w
+                    inline_is_word_level = tl_wl
+                    break
 
     disk_words: list[dict] = []
     disk_is_word_level = False
@@ -2506,8 +2529,9 @@ def align_chapter_split_to_spoken_heading(
         resolved_base = Path(base_dir).resolve()
     resolved_out_dir: Path | None = Path(output_dir).resolve() if output_dir is not None else None
 
+    resolved_tl_path: Path | None = Path(timeline_path).resolve() if timeline_path is not None else None
     effective_transcript = transcript_words_or_segments
-    if resolved_base is not None or resolved_out_dir is not None:
+    if resolved_base is not None or resolved_out_dir is not None or resolved_tl_path is not None:
         inline_dict = effective_transcript if isinstance(effective_transcript, dict) else (
             {"words": effective_transcript} if isinstance(effective_transcript, list) else None
         )
@@ -2515,6 +2539,7 @@ def align_chapter_split_to_spoken_heading(
             inline_dict,
             resolved_base,
             output_dir=resolved_out_dir,
+            timeline_path=resolved_tl_path,
         )
         if discovered is not None:
             effective_transcript = discovered
@@ -3754,21 +3779,24 @@ def _find_clean_cta_slot(
     chapter_times: list[float],
     avoid_sec: float,
     placed_intervals: list[tuple[float, float]],
+    min_gap_sec: float = 2.0,
 ) -> tuple[float, bool] | None:
     """
     Finds the closest narration timestamp inside `[min_t, max_t]` that stays at least
-    `avoid_sec` away from every chapter boundary (`±avoid_sec`) and never overlaps placed CTAs.
+    `avoid_sec` away from every chapter boundary (`±avoid_sec`) and maintains at least
+    `min_gap_sec` clearance from every already-placed CTA interval.
     """
     if max_t < min_t:
         return None
 
     clamped_target = max(min_t, min(max_t, float(target_t)))
     safe_avoid = max(0.0, float(avoid_sec))
+    safe_gap = max(2.0, float(min_gap_sec))
 
     def _overlaps_placed(cand: float) -> bool:
         c_end = cand + dur
         for p_start, p_end in placed_intervals:
-            if cand < (p_end + 2.0) and c_end > (p_start - 2.0):
+            if cand < (p_end + safe_gap) and c_end > (p_start - safe_gap):
                 return True
         return False
 
@@ -3820,16 +3848,23 @@ def plan_youtube_cta_overlays(
     timeline_mapper: TimelineOffsetMapper | None = None,
 ) -> list[dict]:
     """
-    Plans up to 3 high-impact universal YouTube RGBA engagement overlays for any documentary:
-      1. `early_like` (7.0s, bottom-right): enabled when `narration_dur >= 180s`, targeted at ~9%
-         clamped to [45s, 110s] narration time, shifted away from any chapter boundary by ±8s.
-      2. `mid_subscribe` (8.5s, bottom-right): enabled when `narration_dur >= 300s`, targeted at
-         ~50% narration midpoint, shifted away from any chapter boundary by ±8s.
-      3. `closing_farewell` (9.0s, bottom-center): enabled when `narration_dur >= 45s`, placed in
-         the final `[narration_dur - 9.8, narration_dur - 0.8]` window right before Brand Outro.
+    v4.6.3 Duration-scaled YouTube RGBA engagement overlay scheduler (reuses the 3 cached
+    RGBA variants `early_like`, `mid_subscribe`, `closing_farewell` -> 0 extra Playwright cost):
+      - `nar_dur < 720s` (< 12 min): up to 3 layers (`early_like`, `mid_subscribe`, `closing_farewell`).
+      - `720s <= nar_dur < 1680s` (12–28 min): 4 layers:
+          1. `early_like` (~8%, clamped [40s, 105s], bottom_right)
+          2. `mid_subscribe` (~36%, bottom_right)
+          3. `early_like` (~68%, bottom_right)
+          4. `closing_farewell` (final window, bottom_center)
+      - `nar_dur >= 1680s` (28+ min): 5 layers:
+          1. `early_like` (~7%, bottom_right)
+          2. `mid_subscribe` (~28%, bottom_right)
+          3. `early_like` (~52%, bottom_right)
+          4. `mid_subscribe` (~76%, bottom_right)
+          5. `closing_farewell` (final window, bottom_center)
 
-    All returned intervals are strictly inside `[0, narration_dur]` (zero duration overflow) and
-    carry both narration-relative (`narrationStartSec`) and global (`globalStartSec`) times.
+    All middle slots stay `±8s` clear of chapter boundaries and at least `25s` apart from one
+    another with zero overlap and zero duration overflow (`[0, narration_dur]`).
     """
     if not enabled:
         return []
@@ -3860,8 +3895,7 @@ def plan_youtube_cta_overlays(
     plans: list[dict] = []
     placed_intervals: list[tuple[float, float]] = []
 
-    # 3) Reserve closing_farewell window first so earlier CTAs never collide with it
-    #    Window: [nar_dur - (closing_dur + 0.8), nar_dur - 0.8] -> [nar_dur - 9.8, nar_dur - 0.8] for 9.0s
+    # Reserve closing_farewell window first so earlier CTAs never collide with it
     closing_dur = dur_map["closing_farewell"]
     closing_start = max(0.0, nar_dur - (closing_dur + CTA_CLOSING_TAIL_MARGIN_SEC))
     closing_end = closing_start + closing_dur
@@ -3879,73 +3913,134 @@ def plan_youtube_cta_overlays(
             "position": "bottom_center",
         })
 
-    # 1) early_like (>= 180s narration)
-    early_end_ref = 0.0
-    if nar_dur >= 180.0:
-        early_dur = dur_map["early_like"]
-        early_target = max(45.0, min(110.0, nar_dur * 0.09))
-        early_min = 30.0
-        early_max = min(145.0, nar_dur - early_dur - 15.0)
+    def _place_middle_slot(
+        variant: str,
+        target_t: float,
+        min_t: float,
+        max_t: float,
+        position: str = "bottom_right",
+        min_gap_sec: float = 25.0,
+    ) -> float:
+        dur = dur_map[variant]
+        eff_max = min(max_t, nar_dur - dur - 15.0)
+        if closing_start > 0.0:
+            eff_max = min(eff_max, closing_start - dur - min_gap_sec)
         slot = _find_clean_cta_slot(
-            target_t=early_target,
-            dur=early_dur,
-            min_t=early_min,
-            max_t=early_max,
+            target_t=target_t,
+            dur=dur,
+            min_t=min_t,
+            max_t=eff_max,
             chapter_times=chapters,
             avoid_sec=chapter_avoid_sec,
             placed_intervals=placed_intervals,
+            min_gap_sec=min_gap_sec,
         )
-        if slot is not None:
-            st, shifted = slot
-            en = round(st + early_dur, 3)
-            if en <= nar_dur:
-                early_end_ref = en
-                placed_intervals.append((st, en))
-                g_early_start = _map_global(st)
-                plans.append({
-                    "variant": "early_like",
-                    "durationSec": round(early_dur, 3),
-                    "narrationStartSec": st,
-                    "narrationEndSec": en,
-                    "globalStartSec": round(g_early_start, 3),
-                    "globalEndSec": round(g_early_start + early_dur, 3),
-                    "shiftedFromChapter": shifted,
-                    "position": "bottom_right",
-                })
+        if slot is None:
+            return 0.0
+        st, shifted = slot
+        en = round(st + dur, 3)
+        if en > nar_dur:
+            return 0.0
+        placed_intervals.append((st, en))
+        g_start = _map_global(st)
+        plans.append({
+            "variant": variant,
+            "durationSec": round(dur, 3),
+            "narrationStartSec": st,
+            "narrationEndSec": en,
+            "globalStartSec": round(g_start, 3),
+            "globalEndSec": round(g_start + dur, 3),
+            "shiftedFromChapter": shifted,
+            "position": position,
+        })
+        return en
 
-    # 2) mid_subscribe (>= 300s narration)
-    if nar_dur >= 300.0:
-        mid_dur = dur_map["mid_subscribe"]
-        mid_target = nar_dur * 0.50
-        mid_min = max(nar_dur * 0.32, early_end_ref + 25.0 if early_end_ref > 0 else 60.0)
-        mid_max = min(nar_dur * 0.72, nar_dur - mid_dur - 15.0)
-        slot = _find_clean_cta_slot(
-            target_t=mid_target,
-            dur=mid_dur,
-            min_t=mid_min,
-            max_t=mid_max,
-            chapter_times=chapters,
-            avoid_sec=chapter_avoid_sec,
-            placed_intervals=placed_intervals,
+    if nar_dur >= 1680.0:
+        # 28+ min -> 5 layers: ~7% early_like, ~28% mid_subscribe, ~52% early_like, ~76% mid_subscribe, closing_farewell
+        end_1 = _place_middle_slot(
+            variant="early_like",
+            target_t=max(40.0, min(210.0, nar_dur * 0.07)),
+            min_t=30.0,
+            max_t=nar_dur * 0.16,
+            position="bottom_right",
+            min_gap_sec=25.0,
         )
-        if slot is not None:
-            st, shifted = slot
-            en = round(st + mid_dur, 3)
-            if en <= nar_dur:
-                placed_intervals.append((st, en))
-                g_mid_start = _map_global(st)
-                plans.append({
-                    "variant": "mid_subscribe",
-                    "durationSec": round(mid_dur, 3),
-                    "narrationStartSec": st,
-                    "narrationEndSec": en,
-                    "globalStartSec": round(g_mid_start, 3),
-                    "globalEndSec": round(g_mid_start + mid_dur, 3),
-                    "shiftedFromChapter": shifted,
-                    "position": "bottom_right",
-                })
+        end_2 = _place_middle_slot(
+            variant="mid_subscribe",
+            target_t=nar_dur * 0.28,
+            min_t=max(nar_dur * 0.18, end_1 + 25.0 if end_1 > 0 else 80.0),
+            max_t=nar_dur * 0.40,
+            position="bottom_right",
+            min_gap_sec=25.0,
+        )
+        end_3 = _place_middle_slot(
+            variant="early_like",
+            target_t=nar_dur * 0.52,
+            min_t=max(nar_dur * 0.42, end_2 + 25.0 if end_2 > 0 else 160.0),
+            max_t=nar_dur * 0.64,
+            position="bottom_right",
+            min_gap_sec=25.0,
+        )
+        _place_middle_slot(
+            variant="mid_subscribe",
+            target_t=nar_dur * 0.76,
+            min_t=max(nar_dur * 0.66, end_3 + 25.0 if end_3 > 0 else 240.0),
+            max_t=nar_dur * 0.88,
+            position="bottom_right",
+            min_gap_sec=25.0,
+        )
+    elif nar_dur >= 720.0:
+        # 12–28 min -> 4 layers: ~8% [40s,105s] early_like, ~36% mid_subscribe, ~68% early_like, closing_farewell
+        end_1 = _place_middle_slot(
+            variant="early_like",
+            target_t=max(40.0, min(105.0, nar_dur * 0.08)),
+            min_t=30.0,
+            max_t=min(135.0, nar_dur * 0.22),
+            position="bottom_right",
+            min_gap_sec=25.0,
+        )
+        end_2 = _place_middle_slot(
+            variant="mid_subscribe",
+            target_t=nar_dur * 0.36,
+            min_t=max(nar_dur * 0.24, end_1 + 25.0 if end_1 > 0 else 75.0),
+            max_t=nar_dur * 0.50,
+            position="bottom_right",
+            min_gap_sec=25.0,
+        )
+        _place_middle_slot(
+            variant="early_like",
+            target_t=nar_dur * 0.68,
+            min_t=max(nar_dur * 0.54, end_2 + 25.0 if end_2 > 0 else 150.0),
+            max_t=nar_dur * 0.84,
+            position="bottom_right",
+            min_gap_sec=25.0,
+        )
+    else:
+        # < 12 min -> existing 1–3 layer schedule
+        early_end_ref = 0.0
+        if nar_dur >= 180.0:
+            early_end_ref = _place_middle_slot(
+                variant="early_like",
+                target_t=max(45.0, min(110.0, nar_dur * 0.09)),
+                min_t=30.0,
+                max_t=145.0,
+                position="bottom_right",
+                min_gap_sec=25.0 if nar_dur >= 300.0 else 2.0,
+            )
+        if nar_dur >= 300.0:
+            _place_middle_slot(
+                variant="mid_subscribe",
+                target_t=nar_dur * 0.50,
+                min_t=max(nar_dur * 0.32, early_end_ref + 25.0 if early_end_ref > 0 else 60.0),
+                max_t=nar_dur * 0.72,
+                position="bottom_right",
+                min_gap_sec=25.0,
+            )
 
     plans.sort(key=lambda item: float(item["narrationStartSec"]))
+    for slot_idx, item in enumerate(plans):
+        item["slotIndex"] = slot_idx
+        item["instanceId"] = f"{item['variant']}_{slot_idx}"
     return plans
 
 
@@ -8492,7 +8587,7 @@ def _prepare_cached_cta_overlay_files(
         print(f"[CTA-UYARI] render_cta_overlays modulu yuklenemedi ({exc}) — CTA overlay atlandi.", flush=True)
         return []
 
-    needed_variants = [str(p["variant"]) for p in cta_plans if p.get("variant")]
+    needed_variants = list(dict.fromkeys(str(p["variant"]) for p in cta_plans if p.get("variant")))
     try:
         rendered_map = render_cta_overlays.ensure_cta_overlays(
             variants=needed_variants,

@@ -2338,6 +2338,8 @@ export async function saveProjectTimeline(
     subtitlesSrt?: string | null;
     chaptersAss?: string | null;
     kineticSubtitlesAss?: string | null;
+    transcriptJson?: { segments: TranscriptSegment[] } | Record<string, unknown> | null;
+    transcriptSegments?: TranscriptSegment[] | null;
   }
 ): Promise<SaveTimelineResponse> {
   const result = await runSingleFetch<SaveTimelineResponse>(

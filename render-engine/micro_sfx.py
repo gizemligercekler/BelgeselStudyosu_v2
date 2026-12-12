@@ -522,7 +522,11 @@ EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "concept": "vulture",
         "file_aliases": ("vulture", "akbaba"),
-        "text_terms": ("akbaba", "akbabalar", "akbabanin", "akbabasi", "akbabayi", "vulture", "vultures"),
+        "text_terms": (
+            "akbaba", "akbabalar", "akbabalara", "akbabalari", "akbabalarin",
+            "akbabalarda", "akbabalardan", "akbabanin", "akbabasi", "akbabayi",
+            "akbabaya", "akbabada", "akbabadan", "vulture", "vultures",
+        ),
     },
     {
         "concept": "ezan",
@@ -611,9 +615,10 @@ _NEG_AFTER_RE = re.compile(
 
 _PRIVATIVE_SUFFIX_RE = re.compile(r"(?:siz|suz|sizi|suzu)$")
 
-# v4.5.3: Universal TR + EN depiction / relief / sculpture / motif negative-context shield.
-# Prevents live-creature / physical-event SFX (e.g. vulture, eagle, lion, bull, wolf, thunder, sword)
-# from firing when the narration refers to a stone relief, carving, statue, painting, or symbol.
+# v4.5.3 + v4.6.3: Universal TR + EN depiction / relief / sculpture / stone / monument / infographic
+# negative-context shield. Prevents live-creature / physical-event SFX (e.g. vulture, eagle, lion,
+# bull, wolf, thunder, sword) from firing when the narration or title refers to a stone relief,
+# stele, monument, inscription, altar, diagram, infographic, statue, painting, or symbol.
 DEPICTION_CONTEXT_TERMS_TR: tuple[str, ...] = (
     "kabartma", "rölyef", "rolyef", "motif", "tasvir", "heykel", "heykelcik",
     "figür", "figur", "figürin", "figurin", "oyma", "taş oyma", "gravür", "gravur",
@@ -621,6 +626,9 @@ DEPICTION_CONTEXT_TERMS_TR: tuple[str, ...] = (
     "mühür", "muhur", "stel", "stela", "dikilitaş", "dikilitas", "duvar resmi",
     "çizim", "cizim", "minyatür", "minyatur", "süsleme", "susleme", "işleme", "isleme",
     "büst", "bust", "maske", "totem", "röprodüksiyon", "tablo",
+    "taş", "tas", "taşı", "tasi", "anıt", "anit", "anıtı", "aniti",
+    "yazıt", "yazit", "yazıtı", "yaziti", "tablet", "sunak", "kült", "kult",
+    "şema", "sema", "diyagram", "harita", "infografik", "abide", "kitabe",
 )
 
 DEPICTION_CONTEXT_TERMS_EN: tuple[str, ...] = (
@@ -628,8 +636,9 @@ DEPICTION_CONTEXT_TERMS_EN: tuple[str, ...] = (
     "sculpture", "sculpted", "statue", "statuette", "figurine", "motif",
     "depiction", "depicted", "representation", "symbol", "symbolic", "emblem",
     "icon", "iconography", "fresco", "mosaic", "mural", "painting", "painted",
-    "drawing", "illustration", "seal", "stele", "totem", "pillar", "monolith",
-    "artifact", "bust",
+    "drawing", "illustration", "seal", "stele", "stela", "totem", "pillar", "monolith",
+    "artifact", "bust", "stone", "obelisk", "column", "inscription", "tablet",
+    "altar", "diagram", "infographic", "chart", "map", "monument",
 )
 
 _DEPICTION_CONTEXT_WINDOW_CHARS: int = 60
@@ -643,7 +652,7 @@ _DEPICTION_CONTEXT_RE = re.compile(
     r"tas\s+oyma\w*|"
     r"duvar\s+res(?:mi|im)\w*|"
     r"dikili\s+tas\w*|"
-    # Turkish depiction / stonework / iconography roots (ASCII-folded, agglutinative-safe)
+    # Turkish depiction / stonework / monument / infographic roots (ASCII-folded, agglutinative-safe)
     r"kabartma\w*|"
     r"rolyef\w*|"
     r"motif\w*|"
@@ -662,6 +671,18 @@ _DEPICTION_CONTEXT_RE = re.compile(
     r"muhu?r\w*|"
     r"stel(?:a|ae|e|es|i|in|ine|inde|inden|ler|leri|lerin|s)?|"
     r"dikilitas\w*|"
+    r"tas(?:i|ini|ina|inda|indan|ta|tan)?|"
+    r"anit(?:i|ini|ina|inda|indan|ta|tan|lar\w*)?|"
+    r"yazit\w*|"
+    r"tablet\w*|"
+    r"suna[kg]\w*|"
+    r"kult(?:u|un|une|unde|unden|ler\w*)?|"
+    r"sema(?:si|sinin|sina|sinda|sindan|lar\w*|yi|ya|da|dan)?|"
+    r"diyagram\w*|"
+    r"harita\w*|"
+    r"infografi[kg]\w*|"
+    r"abide\w*|"
+    r"kitabe\w*|"
     r"cizim\w*|"
     r"minyatur\w*|"
     r"susleme\w*|"
@@ -671,7 +692,7 @@ _DEPICTION_CONTEXT_RE = re.compile(
     r"totem\w*|"
     r"roproduksiyon\w*|"
     r"tablo(?:su|sunun|suna|sunda|sundan|lar|lari|larin|larinin|lara|larda|lardan|yu|ya|da|dan)?|"
-    # English depiction / relief / sculpture / iconography terms
+    # English depiction / relief / sculpture / monument / infographic terms
     r"reliefs?|"
     r"carvings?|carved|"
     r"engravings?|engraved|"
@@ -690,9 +711,31 @@ _DEPICTION_CONTEXT_RE = re.compile(
     r"drawings?|"
     r"illustrations?|"
     r"seals?|"
+    r"stones?|"
+    r"obelisks?|"
     r"pillars?|"
+    r"columns?|"
     r"monoliths?|"
+    r"monuments?|"
+    r"inscriptions?|"
+    r"altars?|"
+    r"diagrams?|"
+    r"infographics?|"
+    r"charts?|"
+    r"maps?|"
     r"art[ie]facts?"
+    r")\b"
+)
+
+# Explicit live-action cues so genuine living nature/cultural scenes in body narration
+# (e.g., "gökyüzünde bir akbaba kanatlarını açtı", "ölülerinin etlerini akbabalara bırakarak")
+# are never silenced solely by a decorative title while stone/monument scenes stay blocked.
+_LIVE_ACTION_OVERRIDE_RE = re.compile(
+    r"\b(?:"
+    r"gokyuz\w*|kanat\w*|suzul\w*|ucuyor\w*|uctu\w*|ucan|"
+    r"oluler\w*|etlerin\w*|les\w*|ceset\w*|avlan\w*|ciglik\w*|otuyor\w*|ottu\w*|"
+    r"dortnala|kisne\w*|kosuyor\w*|saldir\w*|yankilan\w*|"
+    r"soaring|flying|wings|flapping|in\s+the\s+sky|carcass|flesh|prey|screech\w*|galloping"
     r")\b"
 )
 
@@ -1057,6 +1100,28 @@ def match_event_in_text(
     return (False, None, None)
 
 
+def _extract_scene_title_and_body_text(scene: dict[str, Any]) -> tuple[str, str]:
+    title_parts: list[str] = []
+    for key in ("cleanTitle", "title"):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            title_parts.append(val.strip())
+
+    body_parts: list[str] = []
+    for key in ("text", "narration", "narrationText", "matchedExcerpt", "transcriptSnippet"):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            body_parts.append(val.strip())
+
+    title_str = ". ".join(title_parts)
+    body_str = ". ".join(body_parts)
+    if not title_str and body_str:
+        # When no explicit title field is provided, inspect the first sentence as heading/lead-in
+        first_sent = re.split(r"[.!?;:\n]+", body_str, maxsplit=1)[0].strip()
+        title_str = first_sent
+    return (title_str, body_str)
+
+
 def _extract_scene_event_text(scene: dict[str, Any]) -> str:
     parts: list[str] = []
     for key in (
@@ -1089,7 +1154,8 @@ def plan_event_sfx_events(
     Rules:
       - Exact concrete concept match in scene title or narration text ONLY.
       - Strict negative-context shield (never triggers on 'cami yok', 'ne bir cami var ne bir kilise', etc.).
-      - Strict depiction/relief/motif shield (never triggers on 'akbaba kabartması', 'aslan heykeli', 'carved eagle relief', etc.).
+      - Strict depiction/relief/stone/monument/infographic shield (never triggers on 'akbaba kabartması',
+        'Akbaba Tasi', 'dikilitaş', 'carved eagle relief', or motion_graphic diagram/monument scenes).
       - Max 1 event per scene.
       - Minimum `45.0s` cooldown between consecutive event SFX (anti-spam).
       - Subtle `-27.0 dB` level with smooth fades.
@@ -1122,11 +1188,46 @@ def plan_event_sfx_events(
         if not scene_text:
             continue
 
+        title_text, body_text = _extract_scene_title_and_body_text(sc)
+        media_type = str(sc.get("mediaType") or sc.get("media_type") or "").strip().lower()
+        is_mg = media_type == "motion_graphic" or is_infographic_scene(sc)
+
+        # v4.6.3 Rule A: For motion_graphic / infographic scenes, any depiction/monument/infographic
+        # term anywhere in the scene text blocks live nature/event SFX completely.
+        if is_mg:
+            mg_dep_hit = find_depiction_or_motif_context(scene_text)
+            if mg_dep_hit is not None:
+                print(
+                    f"[micro_sfx] Sahne #{idx + 1} Event-SFX engellendi "
+                    f"(motion_graphic tasvir/anıt/infografik bağlamı: '{mg_dep_hit}')",
+                    flush=True,
+                )
+                continue
+
+        # v4.6.3 Rule B: When the scene title / opening sentence contains a stone/monument/depiction/
+        # infographic term, block the scene UNLESS the body narration explicitly describes a live
+        # nature/action event with zero monument/depiction terms of its own.
+        text_to_scan = scene_text
+        title_dep_hit = find_depiction_or_motif_context(title_text) if title_text else None
+        if title_dep_hit is not None:
+            body_folded = _fold_ascii_lower(body_text)
+            body_has_dep = bool(body_folded and _DEPICTION_CONTEXT_RE.search(body_folded))
+            body_has_live = bool(body_folded and _LIVE_ACTION_OVERRIDE_RE.search(body_folded))
+            if (not body_folded) or body_has_dep or (not body_has_live):
+                print(
+                    f"[micro_sfx] Sahne #{idx + 1} Event-SFX engellendi "
+                    f"(başlık/anıt tasvir bağlamı: '{title_dep_hit}')",
+                    flush=True,
+                )
+                continue
+            # Genuine live body narration exists without any monument/depiction words: scan body only
+            text_to_scan = body_text
+
         # Find earliest concrete non-negated matching event concept in this scene (max 1 per scene)
         best_match: tuple[int, dict[str, Any], str] | None = None
         for entry in event_library:
             matched, char_pos, matched_term = match_event_in_text(
-                scene_text,
+                text_to_scan,
                 tuple(entry.get("terms") or ()),
                 event_id=str(entry.get("concept") or ""),
             )
