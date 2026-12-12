@@ -836,6 +836,25 @@ export interface QualityAuditStats {
   dismissedCount: number;
 }
 
+export interface RenderedOutputMp4TransitionBoundary {
+  timeSec: number;
+  label: string;
+  fromSceneNum?: number;
+  toSceneNum?: number;
+  isIntroBoundary?: boolean;
+  isChapterBoundary?: boolean;
+}
+
+export interface RenderedOutputMp4BlackSegment {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  kind?: 'transition_black_dip' | 'severe_midclip_blackout';
+  timecodeMmSs?: string;
+  boundaryLabel?: string;
+  nearestBoundarySec?: number;
+}
+
 export interface RenderedOutputMp4CheckItem {
   id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'pause_budget';
   labelTr: string;
@@ -854,7 +873,10 @@ export interface RenderedOutputMp4Audit {
   avDriftSec?: number;
   integratedLufs?: number | null;
   truePeakDbtp?: number | null;
-  blackSegments?: Array<{ startSec: number; endSec: number; durationSec: number }>;
+  blackSegments?: RenderedOutputMp4BlackSegment[];
+  transitionBlackDips?: RenderedOutputMp4BlackSegment[];
+  severeMidClipBlackouts?: RenderedOutputMp4BlackSegment[];
+  transitionBoundariesSec?: RenderedOutputMp4TransitionBoundary[];
   sourceAudioFile?: string;
   sourceAudioDurationSec?: number;
   expectedIntroPauseSec?: number;

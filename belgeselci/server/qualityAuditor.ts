@@ -106,6 +106,25 @@ export interface QualityAuditStats {
   dismissedCount: number;
 }
 
+export interface RenderedOutputMp4TransitionBoundary {
+  timeSec: number;
+  label: string;
+  fromSceneNum?: number;
+  toSceneNum?: number;
+  isIntroBoundary?: boolean;
+  isChapterBoundary?: boolean;
+}
+
+export interface RenderedOutputMp4BlackSegment {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  kind?: 'transition_black_dip' | 'severe_midclip_blackout';
+  timecodeMmSs?: string;
+  boundaryLabel?: string;
+  nearestBoundarySec?: number;
+}
+
 export interface RenderedOutputMp4CheckItem {
   id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'pause_budget';
   labelTr: string;
@@ -124,7 +143,10 @@ export interface RenderedOutputMp4Audit {
   avDriftSec?: number;
   integratedLufs?: number | null;
   truePeakDbtp?: number | null;
-  blackSegments?: Array<{ startSec: number; endSec: number; durationSec: number }>;
+  blackSegments?: RenderedOutputMp4BlackSegment[];
+  transitionBlackDips?: RenderedOutputMp4BlackSegment[];
+  severeMidClipBlackouts?: RenderedOutputMp4BlackSegment[];
+  transitionBoundariesSec?: RenderedOutputMp4TransitionBoundary[];
   sourceAudioFile?: string;
   sourceAudioDurationSec?: number;
   expectedIntroPauseSec?: number;
@@ -2610,10 +2632,254 @@ export async function computeExpectedPauseBudget(params: {
   };
 }
 
+const TRANSITION_BLACK_BOUNDARY_TOLERANCE_SEC = 2.0;
+const SEVERE_MIDCLIP_BLACKOUT_MIN_SEC = 1.0;
+
+function formatMmSs(totalSec: number): string {
+  const safe = Math.max(0, Math.round(totalSec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 /**
- * v4.4-C + v4.7.3: 0-Quota Broadcast, Sync & Pause-Budget Inspector for the project's rendered final `.mp4`.
- * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true`, `blackdetect=d=0.6:pix_th=0.10`, and
- * Intro + Chapter 2+ Swell + Outro pause budget verification against raw narration audio).
+ * v4.7.5: Computes all scene & intro/outro transition boundary timestamps in Final MP4
+ * global coordinates by combining `timeline.json` scene durations with intro placement
+ * (`start` vs `after_hook`) and Chapter 2+ breathing pauses.
+ */
+export function computeRenderedTransitionBoundaries(params: {
+  timeline?: AuditTimelineDocument | null;
+  pauseBudget?: ExpectedPauseBudget | null;
+}): RenderedOutputMp4TransitionBoundary[] {
+  const timeline = params.timeline;
+  const scenes = Array.isArray(timeline?.scenes) ? timeline.scenes : [];
+  const n = scenes.length;
+  if (n === 0) return [];
+
+  const origDurs: number[] = [];
+  const origBounds: number[] = [0];
+  for (let i = 0; i < n; i += 1) {
+    const sc = scenes[i];
+    let dur = firstPositiveNumber(sc?.durationSec);
+    if (dur === null) {
+      const s = firstFiniteNumber(sc?.startSec);
+      const e = firstFiniteNumber(sc?.endSec);
+      if (s !== null && e !== null && e > s) {
+        dur = e - s;
+      }
+    }
+    const safeDur = Math.max(0.1, dur ?? 0.1);
+    origDurs.push(safeDur);
+    origBounds.push(origBounds[i] + safeDur);
+  }
+
+  const pauseBudget = params.pauseBudget;
+  const introSec = Math.max(0, pauseBudget?.expectedIntroPauseSec ?? 0);
+  const outroSec = Math.max(0, pauseBudget?.expectedOutroPauseSec ?? 0);
+  const perChapterPauseSec = Math.max(0, pauseBudget?.perChapterPauseSec ?? 0);
+
+  // Identify Chapter 2+ pause scene indices (mirrors render_v2.py)
+  const chapterPauseIndices = new Set<number>();
+  if (perChapterPauseSec >= 0.05 && n > 1) {
+    const rawChapters = Array.isArray(timeline?.chapterTitles) ? timeline.chapterTitles : [];
+    if (rawChapters.length > 0) {
+      const validCh: Array<{ startSec: number; title: string }> = [];
+      for (const ch of rawChapters) {
+        if (!ch || typeof ch !== 'object') continue;
+        const title = String(ch.title || ch.label || '').trim();
+        if (!title) continue;
+        const rawStart = firstFiniteNumber(ch.startSec, ch.start, ch.timeSec) ?? 0;
+        validCh.push({ startSec: Math.max(0, rawStart), title });
+      }
+      validCh.sort((a, b) => a.startSec - b.startSec);
+
+      for (let cIdx = 1; cIdx < validCh.length; cIdx += 1) {
+        const chStart = validCh[cIdx].startSec;
+        let targetIdx = -1;
+        for (let k = 0; k < n; k += 1) {
+          const sStart = origBounds[k];
+          const sEnd = origBounds[k + 1];
+          if (sStart - 0.05 <= chStart && chStart < sEnd) {
+            if (k + 1 < n && sEnd - chStart <= 1.0 && chStart - sStart > 2.0) {
+              targetIdx = k + 1;
+            } else {
+              targetIdx = k;
+            }
+            break;
+          }
+        }
+        if (targetIdx < 0) {
+          let bestK = 0;
+          let bestDist = Infinity;
+          for (let k = 0; k < n; k += 1) {
+            const d = Math.abs(origBounds[k] - chStart);
+            if (d < bestDist) {
+              bestDist = d;
+              bestK = k;
+            }
+          }
+          targetIdx = bestK;
+        }
+        if (targetIdx > 0 && origBounds[targetIdx] > 1.0) {
+          chapterPauseIndices.add(targetIdx);
+        }
+      }
+    } else {
+      let prevKey = '';
+      for (let i = 0; i < n; i += 1) {
+        const sc = scenes[i];
+        const explicitKey = String(sc?.chapterTitle || sc?.chapter || '').trim();
+        const explicitFlag =
+          typeof sc?.is_chapter_start === 'boolean'
+            ? sc.is_chapter_start
+            : typeof sc?.isChapterStart === 'boolean'
+              ? sc.isChapterStart
+              : null;
+        const isStart =
+          i > 0 &&
+          (explicitFlag !== null
+            ? explicitFlag
+            : Boolean(explicitKey && explicitKey !== prevKey));
+        if (isStart && origBounds[i] > 1.0) {
+          chapterPauseIndices.add(i);
+        }
+        if (explicitKey) prevKey = explicitKey;
+      }
+    }
+  }
+
+  const docBounds: number[] = [0];
+  for (let i = 0; i < n; i += 1) {
+    const pauseAdd = chapterPauseIndices.has(i) ? perChapterPauseSec : 0;
+    docBounds.push(docBounds[i] + origDurs[i] + pauseAdd);
+  }
+
+  const bp = timeline?.brandPackaging;
+  const rs = (timeline?.renderSettings ?? {}) as Record<string, unknown>;
+  const rawPlacement = String(
+    bp?.introPlacement ?? (typeof rs.introPlacement === 'string' ? rs.introPlacement : '') ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  const effectivePlacement = rawPlacement === 'start' ? 'start' : 'after_hook';
+  const useAfterHook = effectivePlacement === 'after_hook' && introSec > 0.05 && n >= 2;
+
+  let hookSceneIndex = -1;
+  if (useAfterHook) {
+    if (origBounds[1] >= 14.0) {
+      hookSceneIndex = 0;
+    } else {
+      let picked = -1;
+      for (let k = 0; k < n - 1; k += 1) {
+        if (origBounds[k + 1] >= 14.0 && origBounds[k + 1] <= 35.0) {
+          picked = k;
+          break;
+        }
+      }
+      if (picked >= 0) {
+        hookSceneIndex = picked;
+      } else {
+        let bestK = 0;
+        let bestDiff = Infinity;
+        for (let k = 0; k < n - 1; k += 1) {
+          const diff = Math.abs(origBounds[k + 1] - 20.0);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestK = k;
+          }
+        }
+        hookSceneIndex = bestK;
+      }
+    }
+  }
+
+  const round2 = (v: number) => Number(v.toFixed(2));
+  const boundaries: RenderedOutputMp4TransitionBoundary[] = [];
+
+  if (introSec > 0.05 && !useAfterHook) {
+    boundaries.push({
+      timeSec: round2(introSec),
+      label: 'Intro→#1',
+      toSceneNum: 1,
+      isIntroBoundary: true,
+    });
+    for (let i = 0; i < n - 1; i += 1) {
+      boundaries.push({
+        timeSec: round2(introSec + docBounds[i + 1]),
+        label: `#${i + 1}→#${i + 2}`,
+        fromSceneNum: i + 1,
+        toSceneNum: i + 2,
+        ...(chapterPauseIndices.has(i + 1) ? { isChapterBoundary: true } : {}),
+      });
+    }
+  } else if (introSec > 0.05 && useAfterHook) {
+    for (let i = 0; i < n - 1; i += 1) {
+      if (i < hookSceneIndex) {
+        boundaries.push({
+          timeSec: round2(docBounds[i + 1]),
+          label: `#${i + 1}→#${i + 2}`,
+          fromSceneNum: i + 1,
+          toSceneNum: i + 2,
+          ...(chapterPauseIndices.has(i + 1) ? { isChapterBoundary: true } : {}),
+        });
+      } else if (i === hookSceneIndex) {
+        boundaries.push({
+          timeSec: round2(docBounds[i + 1]),
+          label: `#${i + 1}→Intro`,
+          fromSceneNum: i + 1,
+          isIntroBoundary: true,
+        });
+        boundaries.push({
+          timeSec: round2(docBounds[i + 1] + introSec),
+          label: `Intro→#${i + 2}`,
+          toSceneNum: i + 2,
+          isIntroBoundary: true,
+          ...(chapterPauseIndices.has(i + 1) ? { isChapterBoundary: true } : {}),
+        });
+      } else {
+        boundaries.push({
+          timeSec: round2(introSec + docBounds[i + 1]),
+          label: `#${i + 1}→#${i + 2}`,
+          fromSceneNum: i + 1,
+          toSceneNum: i + 2,
+          ...(chapterPauseIndices.has(i + 1) ? { isChapterBoundary: true } : {}),
+        });
+      }
+    }
+  } else {
+    for (let i = 0; i < n - 1; i += 1) {
+      boundaries.push({
+        timeSec: round2(docBounds[i + 1]),
+        label: `#${i + 1}→#${i + 2}`,
+        fromSceneNum: i + 1,
+        toSceneNum: i + 2,
+        ...(chapterPauseIndices.has(i + 1) ? { isChapterBoundary: true } : {}),
+      });
+    }
+  }
+
+  if (outroSec > 0.05) {
+    boundaries.push({
+      timeSec: round2(introSec + docBounds[n]),
+      label: `#${n}→Outro`,
+      fromSceneNum: n,
+      isIntroBoundary: true,
+    });
+  }
+
+  return boundaries;
+}
+
+/**
+ * v4.4-C + v4.7.3 + v4.7.5: 0-Quota Broadcast, Sync, Pause-Budget & Transition-Boundary Black Dip
+ * Inspector for the project's rendered final `.mp4`.
+ * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true`, `blackdetect=d=0.12:pix_th=0.15` scoped
+ * strictly to scene/intro transition boundaries within ±2.0s while ignoring <1.0s mid-clip dark
+ * moments, and Intro + Chapter 2+ Swell + Outro pause budget verification against raw narration).
  * Never throws if MP4 or ffmpeg/ffprobe is missing — returns `status: 'skipped'`.
  */
 export async function auditRenderedOutputMp4(params: {
@@ -2812,8 +3078,30 @@ export async function auditRenderedOutputMp4(params: {
     });
   }
 
-  // 3) ffmpeg: blackdetect (> 0.6s excluding intro/outro 1.5s edges)
-  const blackSegments: Array<{ startSec: number; endSec: number; durationSec: number }> = [];
+  // Resolve timeline & pause budget up front so transition boundaries can be mapped accurately
+  let effectiveTimeline: AuditTimelineDocument | null = params.timeline ?? null;
+  if (!effectiveTimeline && params.projectDir) {
+    const tlPath = resolveInsideDir(params.projectDir, 'timeline.json');
+    effectiveTimeline = readJsonFileQuiet(tlPath) as AuditTimelineDocument | null;
+  }
+
+  let pauseBudget: ExpectedPauseBudget | null = null;
+  if (params.projectDir || effectiveTimeline) {
+    pauseBudget = await computeExpectedPauseBudget({
+      projectDir: params.projectDir || path.dirname(targetPath),
+      timeline: effectiveTimeline,
+    });
+  }
+
+  const transitionBoundariesSec = computeRenderedTransitionBoundaries({
+    timeline: effectiveTimeline,
+    pauseBudget,
+  });
+
+  // 3) v4.7.5: ffmpeg transition-boundary-focused blackdetect (d=0.12, pix_th=0.15, excluding first/last 1.5s)
+  const blackSegments: RenderedOutputMp4BlackSegment[] = [];
+  const transitionBlackDips: RenderedOutputMp4BlackSegment[] = [];
+  const severeMidClipBlackouts: RenderedOutputMp4BlackSegment[] = [];
   const blackRes = await spawnCollectBuffer(
     'ffmpeg',
     [
@@ -2822,7 +3110,7 @@ export async function auditRenderedOutputMp4(params: {
       '-i',
       targetPath,
       '-vf',
-      'blackdetect=d=0.6:pix_th=0.10',
+      'blackdetect=d=0.12:pix_th=0.15',
       '-an',
       '-f',
       'null',
@@ -2841,26 +3129,89 @@ export async function auditRenderedOutputMp4(params: {
       const durationSec = Number(parseFloat(m[3]).toFixed(2));
       const isIntroEdge = startSec < 1.5;
       const isOutroEdge = totalDurSec > 3.0 && endSec > totalDurSec - 1.5;
-      if (!isIntroEdge && !isOutroEdge && durationSec > 0.6) {
-        blackSegments.push({ startSec, endSec, durationSec });
+      if (isIntroEdge || isOutroEdge || durationSec < 0.115) {
+        continue;
       }
+
+      const midSec = (startSec + endSec) / 2;
+      let nearestBoundary: RenderedOutputMp4TransitionBoundary | null = null;
+      let nearestDist = Infinity;
+      for (const b of transitionBoundariesSec) {
+        const dist = Math.abs(midSec - b.timeSec);
+        if (dist < nearestDist) {
+          nearestDist = dist;
+          nearestBoundary = b;
+        }
+      }
+
+      if (nearestBoundary && nearestDist <= TRANSITION_BLACK_BOUNDARY_TOLERANCE_SEC) {
+        const entry: RenderedOutputMp4BlackSegment = {
+          startSec,
+          endSec,
+          durationSec,
+          kind: 'transition_black_dip',
+          timecodeMmSs: formatMmSs(startSec),
+          boundaryLabel: nearestBoundary.label,
+          nearestBoundarySec: nearestBoundary.timeSec,
+        };
+        transitionBlackDips.push(entry);
+        blackSegments.push(entry);
+      } else if (durationSec >= SEVERE_MIDCLIP_BLACKOUT_MIN_SEC) {
+        const entry: RenderedOutputMp4BlackSegment = {
+          startSec,
+          endSec,
+          durationSec,
+          kind: 'severe_midclip_blackout',
+          timecodeMmSs: formatMmSs(startSec),
+        };
+        severeMidClipBlackouts.push(entry);
+        blackSegments.push(entry);
+      }
+      // Mid-clip dark scenes (< 1.0s, away from all transition boundaries) are intentionally ignored (0 false positives).
     }
+
+    const blackCheckStatus: 'ok' | 'warn' | 'fail' =
+      transitionBlackDips.length > 0
+        ? 'fail'
+        : severeMidClipBlackouts.length > 0
+          ? 'warn'
+          : 'ok';
+
+    const detailParts: string[] = [];
+    if (transitionBlackDips.length > 0) {
+      const shownDips = transitionBlackDips
+        .slice(0, 6)
+        .map((b) => `${b.timecodeMmSs} (${b.boundaryLabel})`)
+        .join(', ');
+      const extraDips =
+        transitionBlackDips.length > 6 ? ` +${transitionBlackDips.length - 6}` : '';
+      detailParts.push(
+        `${transitionBlackDips.length} geçiş kararması tespit edildi: ${shownDips}${extraDips}.`
+      );
+    }
+    if (severeMidClipBlackouts.length > 0) {
+      const shownSev = severeMidClipBlackouts
+        .slice(0, 4)
+        .map((b) => `${b.timecodeMmSs} (${b.durationSec.toFixed(2)}s)`)
+        .join(', ');
+      detailParts.push(
+        `${severeMidClipBlackouts.length} adet uzun kopukluk (>= 1.0s) uyarısı: ${shownSev}.`
+      );
+    }
+
     checks.push({
       id: 'black_frames',
-      labelTr: 'Beklenmedik Siyah Kare (> 0.6s)',
-      status: blackSegments.length === 0 ? 'ok' : 'fail',
+      labelTr: 'Geçiş Kararması (Sahne/Intro Birleşimi)',
+      status: blackCheckStatus,
       detailTr:
-        blackSegments.length === 0
-          ? 'İntro/outro dışında beklenmedik siyah kare yok.'
-          : `${blackSegments.length} adet beklenmedik siyah boşluk tespit edildi (${blackSegments
-              .slice(0, 3)
-              .map((b) => `${b.startSec}s-${b.endSec}s`)
-              .join(', ')}).`,
+        detailParts.length === 0
+          ? 'Sahne ve intro birleşimlerinde 0 geçiş kararması (kliplerin kendi içindeki karanlık sahneler korundu).'
+          : detailParts.join(' '),
     });
   } else {
     checks.push({
       id: 'black_frames',
-      labelTr: 'Beklenmedik Siyah Kare (> 0.6s)',
+      labelTr: 'Geçiş Kararması (Sahne/Intro Birleşimi)',
       status: 'skipped',
       detailTr: 'ffmpeg blackdetect çalıştırılamadı.',
     });
@@ -2869,23 +3220,11 @@ export async function auditRenderedOutputMp4(params: {
   // 4) v4.7.3: 0-Quota Pause Budget Verification (Intro + Chapter 2+ Swell + Outro vs raw narration audio)
   let sourceAudioFile: string | undefined;
   let sourceAudioDurationSec: number | undefined;
-  let pauseBudget: ExpectedPauseBudget | null = null;
   let actualAddedSec: number | undefined;
   let pauseDeltaSec: number | undefined;
   let pauseSummaryChip: string | null = null;
 
-  if (params.projectDir && totalDurSec > 0) {
-    let effectiveTimeline: AuditTimelineDocument | null = params.timeline ?? null;
-    if (!effectiveTimeline) {
-      const tlPath = resolveInsideDir(params.projectDir, 'timeline.json');
-      effectiveTimeline = readJsonFileQuiet(tlPath) as AuditTimelineDocument | null;
-    }
-
-    pauseBudget = await computeExpectedPauseBudget({
-      projectDir: params.projectDir,
-      timeline: effectiveTimeline,
-    });
-
+  if (params.projectDir && totalDurSec > 0 && pauseBudget) {
     const sourceAudio = findProjectSourceNarrationAudio(params.projectDir, effectiveTimeline);
     if (sourceAudio) {
       sourceAudioFile = sourceAudio.relPath;
@@ -2960,9 +3299,20 @@ export async function auditRenderedOutputMp4(params: {
   if (typeof avDriftSec === 'number') summaryParts.push(`Drift ${avDriftSec.toFixed(3)}s`);
   if (integratedLufs !== null) summaryParts.push(`${integratedLufs.toFixed(1)} LUFS`);
   if (truePeakDbtp !== null) summaryParts.push(`TP ${truePeakDbtp.toFixed(1)} dB`);
-  summaryParts.push(
-    blackSegments.length === 0 ? '0 siyah kare' : `${blackSegments.length} siyah boşluk`
-  );
+  if (transitionBlackDips.length === 0) {
+    summaryParts.push('0 geçiş kararması');
+  } else {
+    const shownTimes = transitionBlackDips
+      .slice(0, 4)
+      .map((b) => b.timecodeMmSs || formatMmSs(b.startSec));
+    const extraCount = transitionBlackDips.length - shownTimes.length;
+    const timeListStr =
+      extraCount > 0 ? `${shownTimes.join(', ')} +${extraCount}` : shownTimes.join(', ');
+    summaryParts.push(`${transitionBlackDips.length} geçiş kararması (${timeListStr})`);
+  }
+  if (severeMidClipBlackouts.length > 0) {
+    summaryParts.push(`${severeMidClipBlackouts.length} uzun kopukluk`);
+  }
   if (pauseSummaryChip) summaryParts.push(pauseSummaryChip);
 
   return {
@@ -2976,6 +3326,9 @@ export async function auditRenderedOutputMp4(params: {
     integratedLufs,
     truePeakDbtp,
     blackSegments,
+    transitionBlackDips,
+    severeMidClipBlackouts,
+    transitionBoundariesSec,
     ...(sourceAudioFile ? { sourceAudioFile } : {}),
     ...(typeof sourceAudioDurationSec === 'number' ? { sourceAudioDurationSec } : {}),
     ...(pauseBudget

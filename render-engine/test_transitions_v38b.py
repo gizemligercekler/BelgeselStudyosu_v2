@@ -20,19 +20,21 @@ import render_v2  # noqa: E402
 
 
 class TestTransitionDirectorV38B(unittest.TestCase):
-    def test_chapter_start_returns_fadeblack_070(self) -> None:
+    def test_chapter_start_returns_fade_075(self) -> None:
         prev_sc = {"durationSec": 5.0, "mediaType": "ai_image", "chapter": "BÖLÜM 1"}
         next_sc = {"durationSec": 5.0, "mediaType": "ai_image", "is_chapter_start": True}
         res = render_v2.select_scene_transition(prev_sc, next_sc)
-        self.assertEqual(res["transition"], "fadeblack")
-        self.assertAlmostEqual(res["duration"], 0.70, places=2)
+        self.assertEqual(res["transition"], "fade")
+        self.assertEqual(res["reason"], "chapter_start")
+        self.assertAlmostEqual(res["duration"], 0.75, places=2)
 
-    def test_chapter_change_without_explicit_flag_returns_fadeblack(self) -> None:
+    def test_chapter_change_without_explicit_flag_returns_fade_chapter_start(self) -> None:
         prev_sc = {"durationSec": 6.0, "chapterTitle": "Giriş"}
         next_sc = {"durationSec": 6.0, "chapterTitle": "Keşif"}
         res = render_v2.select_scene_transition(prev_sc, next_sc)
-        self.assertEqual(res["transition"], "fadeblack")
-        self.assertAlmostEqual(res["duration"], 0.70, places=2)
+        self.assertEqual(res["transition"], "fade")
+        self.assertEqual(res["reason"], "chapter_start")
+        self.assertAlmostEqual(res["duration"], 0.75, places=2)
 
     def test_editorial_panel_templates_return_smoothleft_040(self) -> None:
         prev_sc = {"durationSec": 4.5, "mediaType": "stock_video"}
@@ -51,8 +53,9 @@ class TestTransitionDirectorV38B(unittest.TestCase):
             "is_chapter_start": True,
         }
         res = render_v2.select_scene_transition(prev_sc, next_sc)
-        self.assertEqual(res["transition"], "fadeblack")
-        self.assertAlmostEqual(res["duration"], 0.70, places=2)
+        self.assertEqual(res["transition"], "fade")
+        self.assertEqual(res["reason"], "chapter_start")
+        self.assertAlmostEqual(res["duration"], 0.75, places=2)
 
     def test_standard_scenes_return_fade_055(self) -> None:
         prev_sc = {"durationSec": 5.0, "mediaType": "ai_image"}
@@ -120,21 +123,26 @@ class TestTransitionDirectorV38B(unittest.TestCase):
                 5.0 + sum(s["durationSec"] for s in scenes) + 10.0,
                 delta=0.05,
             )
-            self.assertGreater(plan["counts"]["fadeblack"], 0)
+            self.assertEqual(plan["counts"]["fadeblack"], 0)
+            self.assertGreater(
+                sum(1 for tr in plan["transitions"] if tr.get("reason") == "chapter_start"),
+                0,
+            )
             self.assertGreater(plan["counts"]["smoothleft"], 0)
             self.assertGreater(plan["counts"]["fade"], 0)
             for tr in plan["transitions"]:
                 self.assertIn(tr["transition"], render_v2.ALLOWED_XFADE_TRANSITIONS)
+                self.assertNotEqual(tr["transition"], "fadeblack")
 
     def test_tactile_audio_bridges_and_collision_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sfx_root = Path(td)
             # Empty library -> silently skips
             transitions = [
-                {"index": 0, "transition": "smoothleft", "frames": 12, "start_sec": 4.5, "mid_sec": 4.7},
-                {"index": 2, "transition": "fadeblack", "frames": 21, "start_sec": 11.0, "mid_sec": 11.35},
-                {"index": 3, "transition": "smoothleft", "frames": 12, "start_sec": 16.0, "mid_sec": 16.2},
-                {"index": 4, "transition": "fade", "frames": 16, "start_sec": 20.0, "mid_sec": 20.27},
+                {"index": 0, "transition": "smoothleft", "reason": "editorial_panel", "frames": 12, "start_sec": 4.5, "mid_sec": 4.7},
+                {"index": 2, "transition": "fade", "reason": "chapter_start", "frames": 23, "start_sec": 11.0, "mid_sec": 11.38},
+                {"index": 3, "transition": "smoothleft", "reason": "editorial_panel", "frames": 12, "start_sec": 16.0, "mid_sec": 16.2},
+                {"index": 4, "transition": "fade", "reason": "standard_dissolve", "frames": 16, "start_sec": 20.0, "mid_sec": 20.27},
             ]
             empty_bridges = render_v2.plan_transition_audio_bridges(
                 transitions=transitions,
@@ -152,20 +160,20 @@ class TestTransitionDirectorV38B(unittest.TestCase):
             (whoosh_dir / "whoosh_01.wav").write_bytes(b"RIFF....WAVEfmt ")
             (page_dir / "paper_01.wav").write_bytes(b"RIFF....WAVEfmt ")
 
-            # Existing scene SFX at 12.35s is 1.0s away from fadeblack midpoint (11.35s) -> MUST be skipped!
+            # Existing scene SFX at 12.38s is 1.0s away from chapter_start midpoint (11.38s) -> MUST be skipped!
             bridges = render_v2.plan_transition_audio_bridges(
                 transitions=transitions,
                 sfx_library_dir=sfx_root,
-                existing_sfx_times=[12.35],
+                existing_sfx_times=[12.38],
                 ffprobe_bin=None,
             )
-            # Should keep the two smoothleft bridges (4.7s and 16.2s) and skip fadeblack (11.35s) + standard fade
+            # Should keep the two smoothleft bridges (4.7s and 16.2s) and skip chapter_start (11.38s) + standard fade
             self.assertEqual(len(bridges), 2)
             self.assertTrue(all(b["transitionType"] == "smoothleft" for b in bridges))
             self.assertTrue(all(b["categoryId"] == "page_turn" for b in bridges))
             self.assertTrue(all(b["effectiveDb"] == -21.0 for b in bridges))
 
-            # Without collision, fadeblack gets whoosh_reveal at -18 dB
+            # Without collision, chapter_start (fade) gets whoosh_reveal at -18 dB
             bridges_no_coll = render_v2.plan_transition_audio_bridges(
                 transitions=transitions,
                 sfx_library_dir=sfx_root,
@@ -173,10 +181,11 @@ class TestTransitionDirectorV38B(unittest.TestCase):
                 ffprobe_bin=None,
             )
             self.assertEqual(len(bridges_no_coll), 3)
-            fb_bridge = [b for b in bridges_no_coll if b["transitionType"] == "fadeblack"][0]
-            self.assertEqual(fb_bridge["categoryId"], "whoosh_reveal")
-            self.assertEqual(fb_bridge["effectiveDb"], -18.0)
-            self.assertAlmostEqual(fb_bridge["startSec"], 11.35, places=3)
+            ch_bridge = [b for b in bridges_no_coll if b.get("transitionReason") == "chapter_start"][0]
+            self.assertEqual(ch_bridge["transitionType"], "fade")
+            self.assertEqual(ch_bridge["categoryId"], "whoosh_reveal")
+            self.assertEqual(ch_bridge["effectiveDb"], -18.0)
+            self.assertAlmostEqual(ch_bridge["startSec"], 11.38, places=3)
 
 
 if __name__ == "__main__":

@@ -795,6 +795,17 @@ VIDEO_TAIL_TRIM_SAFE_SEC = 0.12
 VIDEO_KEN_BURNS_TAIL_ZOOM = 1.08
 VIDEO_CHAPTER_LEAD_IN_ZOOM = 1.04
 
+# v4.7.5: Automatic Black Edge Trimmer for External Video Clips (head/tail only, NEVER mid-clip dark scenes)
+VIDEO_BLACK_EDGE_SCAN_SEC = 0.75
+VIDEO_BLACK_EDGE_MIN_DUR_SEC = 0.04
+VIDEO_BLACK_EDGE_PIX_TH = 0.12
+VIDEO_BLACK_EDGE_ATTACH_TOL_SEC = 0.05
+VIDEO_BLACK_EDGE_MAX_TRIM_SEC = 0.65
+VIDEO_BLACK_EDGE_SAFETY_PAD_SEC = 0.04
+VIDEO_BLACK_EDGE_MIN_CLEAN_DUR_SEC = 1.50
+VIDEO_BLACK_EDGE_TIMEOUT_SEC = 15.0
+VIDEO_BLACK_EDGE_EXTS = frozenset({".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"})
+
 # v4.1-B: Viral Red-White YouTube RGBA Engagement Overlays & Local SFX Sync
 CTA_VARIANT_DURATIONS: dict[str, float] = {
     "early_like": 7.0,
@@ -962,8 +973,8 @@ def select_scene_transition(prev_scene: dict, next_scene: dict) -> dict:
     Pure cinematic transition director between two consecutive scenes (prev_scene -> next_scene).
     Returns {"transition": str, "duration": float, "reason": str}.
 
-    Rules (Johnny Harris / LEMMiNO / Vox documentary pacing):
-      1. Chapter start -> `fadeblack`, 0.70s (cinematic breathing curtain)
+    Rules (v4.7.5 Zero-Transition-Black documentary pacing):
+      1. Chapter start -> long silky cross-dissolve `fade`, 0.75s (zero black dip; `reason="chapter_start"`)
       2. Editorial panel template (`route_map`, `timeline_bar`, `data_chart`,
          `highlighter_doc`, `split_compare`) -> `smoothleft`, 0.40s
       3. Standard scene (archival photo/video/cinematic/living_photo/etc.) -> `fade`, 0.55s
@@ -971,8 +982,8 @@ def select_scene_transition(prev_scene: dict, next_scene: dict) -> dict:
          `min(dur, round(min_dur * 0.22, 2))`; if < 0.15s, emit crisp `cut` (0.0s).
     """
     if _is_chapter_start_scene(prev_scene, next_scene):
-        trans_type = "fadeblack"
-        dur = 0.70
+        trans_type = "fade"
+        dur = 0.75
         reason = "chapter_start"
     elif _extract_scene_template(next_scene) in EDITORIAL_PANEL_TEMPLATES:
         trans_type = "smoothleft"
@@ -3156,6 +3167,14 @@ def compute_zero_drift_transition_plan(
                 valid_ch.append((ch_start, title, ch))
             valid_ch.sort(key=lambda item: item[0])
 
+            # v4.7.5: Clear stale resolve_scene_chapter_flags marks on scenes 1..n-1 before
+            # spoken-heading alignment so shifting a chapter to a neighbor scene never leaves
+            # BOTH the old and new scenes marked is_chapter_start=True.
+            if len(valid_ch) > 1:
+                for i_clear in range(1, n):
+                    enriched_scenes[i_clear]["is_chapter_start"] = False
+                    enriched_scenes[i_clear]["_resolved_chapter_title"] = ""
+
             total_orig_sec = orig_boundary_frames[-1] / float(safe_fps)
             for c_idx, (ch_start, ch_title, ch_dict) in enumerate(valid_ch):
                 # BÖLÜM 1 (chapter_index == 0) is strictly excluded
@@ -3643,8 +3662,9 @@ def plan_transition_audio_bridges(
     collision_window_sec: float = TRANSITION_SFX_COLLISION_WINDOW_SEC,
 ) -> list[dict]:
     """
-    Plans tactile local SFX bridges from `sfx-library/` for `fadeblack` (-18 dB) and
-    `smoothleft` (-21 dB) transitions centered at `transition_mid` (+introSec added by muxer).
+    Plans tactile local SFX bridges from `sfx-library/` for chapter-start transitions
+    (`reason == "chapter_start"` or legacy `transition == "fadeblack"`, -18 dB) and
+    editorial `smoothleft` (-21 dB) transitions centered at `transition_mid` (+introSec added by muxer).
 
     - Uses ONLY real existing local audio files from `sfx_library_dir` (zero synthesis).
     - Skips silently if no matching local file exists.
@@ -3667,11 +3687,11 @@ def plan_transition_audio_bridges(
     cat_cache: dict[str, tuple[str, list[Path]]] = {}
     probe_cache: dict[Path, tuple[bool, float]] = {}
 
-    def _get_category_files(trans_type: str) -> tuple[str, list[Path]]:
-        if trans_type not in cat_cache:
-            prio = CHAPTER_BRIDGE_CATEGORIES if trans_type == "fadeblack" else EDITORIAL_BRIDGE_CATEGORIES
-            cat_cache[trans_type] = discover_sfx_library_category_files(sfx_library_dir, prio)
-        return cat_cache[trans_type]
+    def _get_category_files(bridge_kind: str) -> tuple[str, list[Path]]:
+        if bridge_kind not in cat_cache:
+            prio = CHAPTER_BRIDGE_CATEGORIES if bridge_kind == "chapter" else EDITORIAL_BRIDGE_CATEGORIES
+            cat_cache[bridge_kind] = discover_sfx_library_category_files(sfx_library_dir, prio)
+        return cat_cache[bridge_kind]
 
     def _validate_and_probe(audio_file: Path) -> tuple[bool, float]:
         if audio_file in probe_cache:
@@ -3690,12 +3710,15 @@ def plan_transition_audio_bridges(
         return probe_cache[audio_file]
 
     bridges: list[dict] = []
-    pick_counters = {"fadeblack": 0, "smoothleft": 0}
+    pick_counters = {"chapter": 0, "editorial": 0}
     win = max(0.0, float(collision_window_sec))
 
     for tr in transitions:
         t_type = str(tr.get("transition") or "")
-        if t_type not in ("fadeblack", "smoothleft"):
+        tr_reason = str(tr.get("reason") or "")
+        is_chapter_bridge = (tr_reason == "chapter_start") or (t_type == "fadeblack")
+        is_editorial_bridge = (not is_chapter_bridge) and (t_type == "smoothleft")
+        if not is_chapter_bridge and not is_editorial_bridge:
             continue
         if int(tr.get("frames") or 0) <= 0:
             continue
@@ -3704,13 +3727,14 @@ def plan_transition_audio_bridges(
         if any(abs(existing_t - mid_sec) <= win for existing_t in occupied_times):
             continue
 
-        cat_name, candidate_files = _get_category_files(t_type)
+        bridge_kind = "chapter" if is_chapter_bridge else "editorial"
+        cat_name, candidate_files = _get_category_files(bridge_kind)
         if not candidate_files:
             continue
 
         chosen_path: Path | None = None
         probed_dur = 1.5
-        start_offset = pick_counters[t_type] % len(candidate_files)
+        start_offset = pick_counters[bridge_kind] % len(candidate_files)
         for shift in range(len(candidate_files)):
             cand = candidate_files[(start_offset + shift) % len(candidate_files)]
             ok, dur = _validate_and_probe(cand)
@@ -3722,10 +3746,10 @@ def plan_transition_audio_bridges(
         if chosen_path is None:
             continue
 
-        pick_counters[t_type] += 1
+        pick_counters[bridge_kind] += 1
         occupied_times.append(mid_sec)
 
-        if t_type == "fadeblack":
+        if is_chapter_bridge:
             eff_db = CHAPTER_BRIDGE_DB
             max_dur = 2.2
             fade_in = 0.06
@@ -3748,7 +3772,9 @@ def plan_transition_audio_bridges(
             "effectiveDb": eff_db,
             "isTransitionBridge": True,
             "transitionType": t_type,
-            "reasonTr": f"Gecis ses koprusu ({t_type} -> {cat_name})",
+            "transitionReason": tr_reason or ("chapter_start" if is_chapter_bridge else "editorial_panel"),
+            "bridgeRole": bridge_kind,
+            "reasonTr": f"Gecis ses koprusu ({'bolum/' + t_type if is_chapter_bridge else t_type} -> {cat_name})",
         })
 
     return bridges
@@ -5607,6 +5633,144 @@ def build_overlay_suffix(
     return "," + ",".join(parts)
 
 
+_BLACKDETECT_EDGE_RE = re.compile(
+    r"black_start:(?P<start>\d+(?:\.\d+)?)\s+black_end:(?P<end>\d+(?:\.\d+)?)\s+black_duration:(?P<dur>\d+(?:\.\d+)?)"
+)
+
+
+def _run_blackdetect_edge_probe(
+    cmd: list[str],
+    timeout_sec: float = VIDEO_BLACK_EDGE_TIMEOUT_SEC,
+) -> str:
+    """
+    Runs a fast, timeout-protected FFmpeg blackdetect command using TemporaryFile stderr
+    and stdin=DEVNULL / stdout=DEVNULL (v4.5.2 zero-pipe-deadlock pattern).
+    Returns decoded stderr text on success, else empty string.
+    """
+    safe_cmd = ensure_ffmpeg_nostdin(cmd)
+    with tempfile.TemporaryFile(mode="w+b") as err_file:
+        try:
+            proc = subprocess.run(
+                safe_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                timeout=max(1.0, float(timeout_sec)),
+                **get_subprocess_priority_kwargs(),
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return ""
+        if proc.returncode != 0:
+            return ""
+        err_file.seek(0)
+        return err_file.read().decode("utf-8", errors="replace")
+
+
+def detect_video_black_edges(
+    video_path: Path | str,
+    ffmpeg_bin: str,
+    ffprobe_bin: str | None = None,
+    clip_duration_sec: float | None = None,
+    scan_window_sec: float = VIDEO_BLACK_EDGE_SCAN_SEC,
+    min_clean_dur_sec: float = VIDEO_BLACK_EDGE_MIN_CLEAN_DUR_SEC,
+    max_trim_sec: float = VIDEO_BLACK_EDGE_MAX_TRIM_SEC,
+    safety_pad_sec: float = VIDEO_BLACK_EDGE_SAFETY_PAD_SEC,
+    timeout_sec: float = VIDEO_BLACK_EDGE_TIMEOUT_SEC,
+) -> tuple[float, float]:
+    """
+    v4.7.5: Automatic Black Head/Tail Edge Detector for External Video Clips.
+    Scans ONLY the first `0.75s` and last `0.75s` using `blackdetect=d=0.04:pix_th=0.12`.
+    - Trims ONLY black intervals attached to the very beginning (`black_start <= 0.05s`,
+      `dur <= 0.65s`) or very end (`black_end >= tail_dur - 0.05s`, `dur <= 0.65s`),
+      with `+0.04s` safety pad (capped at `0.65s`).
+    - NEVER touches dark scenes in the middle of a clip.
+    - Requires clean remaining clip duration `>= 1.5s`; otherwise returns `(0.0, 0.0)`.
+    - On probe error or clean edges, silently returns `(0.0, 0.0)`.
+    """
+    try:
+        p = Path(video_path)
+        if not p.is_file() or p.suffix.lower() not in VIDEO_BLACK_EDGE_EXTS:
+            return (0.0, 0.0)
+    except (TypeError, OSError):
+        return (0.0, 0.0)
+
+    dur = clip_duration_sec
+    if dur is None:
+        if not ffprobe_bin:
+            return (0.0, 0.0)
+        try:
+            dur = probe_media_duration(ffprobe_bin, p)
+        except Exception:
+            return (0.0, 0.0)
+
+    try:
+        dur_f = float(dur)
+    except (TypeError, ValueError):
+        return (0.0, 0.0)
+
+    if not math.isfinite(dur_f) or dur_f <= float(min_clean_dur_sec) + 0.08:
+        return (0.0, 0.0)
+
+    win = max(0.10, min(float(scan_window_sec), dur_f * 0.45))
+    vf_detect = (
+        f"setpts=PTS-STARTPTS,"
+        f"blackdetect=d={VIDEO_BLACK_EDGE_MIN_DUR_SEC:.2f}:pix_th={VIDEO_BLACK_EDGE_PIX_TH:.2f}"
+    )
+
+    head_trim = 0.0
+    head_cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-i", str(p),
+        "-t", f"{win:.3f}",
+        "-vf", vf_detect,
+        "-an",
+        "-f", "null",
+        "-",
+    ]
+    head_err = _run_blackdetect_edge_probe(head_cmd, timeout_sec=timeout_sec)
+    if head_err:
+        for m in _BLACKDETECT_EDGE_RE.finditer(head_err):
+            b_start = float(m.group("start"))
+            b_end = float(m.group("end"))
+            b_dur = float(m.group("dur"))
+            if b_start <= VIDEO_BLACK_EDGE_ATTACH_TOL_SEC and b_dur <= float(max_trim_sec):
+                head_trim = min(float(max_trim_sec), max(head_trim, b_end + float(safety_pad_sec)))
+
+    tail_trim = 0.0
+    tail_seek = max(0.0, dur_f - win)
+    tail_dur = max(0.05, dur_f - tail_seek)
+    tail_cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-ss", f"{tail_seek:.3f}",
+        "-i", str(p),
+        "-vf", vf_detect,
+        "-an",
+        "-f", "null",
+        "-",
+    ]
+    tail_err = _run_blackdetect_edge_probe(tail_cmd, timeout_sec=timeout_sec)
+    if tail_err:
+        for m in _BLACKDETECT_EDGE_RE.finditer(tail_err):
+            b_start = float(m.group("start"))
+            b_end = float(m.group("end"))
+            b_dur = float(m.group("dur"))
+            if b_end >= (tail_dur - VIDEO_BLACK_EDGE_ATTACH_TOL_SEC) and b_dur <= float(max_trim_sec):
+                tail_span = max(b_dur, tail_dur - b_start)
+                tail_trim = min(float(max_trim_sec), max(tail_trim, tail_span + float(safety_pad_sec)))
+
+    if head_trim <= 0.0 and tail_trim <= 0.0:
+        return (0.0, 0.0)
+
+    if (dur_f - head_trim - tail_trim) < float(min_clean_dur_sec):
+        return (0.0, 0.0)
+
+    return (round(head_trim, 4), round(tail_trim, 4))
+
+
 def prepare_video_scene(
     scene_meta: dict,
     ffmpeg_bin: str,
@@ -5623,6 +5787,9 @@ def prepare_video_scene(
     2560x1440 Lanczos-supersampled Ken Burns lead-in from the clip's very first frame for exact
     `chapter_pause_frames` (landing at exact `1.000x` at `t = P` with zero 1-frame jump),
     then launches the original MP4 clip frame-synced at `t = P` right as narration enters!
+    v4.7.5: Automatically detects & trims brief black head/tail edges on external video clips
+    (`stock_video`, `ai_video`, etc.) while NEVER touching mid-clip dark scenes and preserving
+    exact `target_frames` (`0.0000s` Zero-Drift).
     """
     clips: list[dict] = scene_meta["video_clips"]
     target_frames: int = scene_meta["l_frames"]
@@ -5631,6 +5798,8 @@ def prepare_video_scene(
     content_target_sec: float = content_target_frames / float(fps)
     fit_mode: str = scene_meta["video_fit_mode"]
     prep_out: Path = scene_meta["prepared_video_path"]
+    media_type = str(scene_meta.get("media_type") or "").strip().lower()
+    should_trim_black_edges = media_type != "motion_graphic"
 
     # Measure effective duration of each sub-clip
     clip_infos: list[dict] = []
@@ -5644,6 +5813,31 @@ def prepare_video_scene(
         avail = max(0.05, raw_dur - trim_start)
         req_dur = cl.get("durationSec")
         eff_in_dur = min(avail, float(req_dur)) if (req_dur is not None and float(req_dur) > 0.05) else avail
+
+        edge_head_trim = 0.0
+        edge_tail_trim = 0.0
+        if should_trim_black_edges and cl_path.suffix.lower() in VIDEO_BLACK_EDGE_EXTS:
+            h_trim, t_trim = detect_video_black_edges(
+                video_path=cl_path,
+                ffmpeg_bin=ffmpeg_bin,
+                ffprobe_bin=ffprobe_bin,
+                clip_duration_sec=raw_dur,
+            )
+            if h_trim > 0.0 and trim_start < h_trim:
+                extra_head = h_trim - trim_start
+                if eff_in_dur - extra_head >= VIDEO_BLACK_EDGE_MIN_CLEAN_DUR_SEC:
+                    trim_start = h_trim
+                    eff_in_dur = max(0.05, eff_in_dur - extra_head)
+                    edge_head_trim = h_trim
+            if t_trim > 0.0:
+                clip_end_pos = trim_start + eff_in_dur
+                clean_end_cap = max(0.0, raw_dur - t_trim)
+                if clip_end_pos > clean_end_cap:
+                    extra_tail = clip_end_pos - clean_end_cap
+                    if eff_in_dur - extra_tail >= VIDEO_BLACK_EDGE_MIN_CLEAN_DUR_SEC:
+                        eff_in_dur = max(0.05, eff_in_dur - extra_tail)
+                        edge_tail_trim = t_trim
+
         speed = float(cl.get("speed") or 1.0)
         speed = max(0.25, min(4.0, speed))
         eff_out_dur = eff_in_dur / speed
@@ -5653,6 +5847,8 @@ def prepare_video_scene(
             "eff_in_dur": eff_in_dur,
             "speed": speed,
             "eff_out_dur": eff_out_dur,
+            "black_edge_head_trim": edge_head_trim,
+            "black_edge_tail_trim": edge_tail_trim,
         })
         source_dur += eff_out_dur
 
@@ -5660,7 +5856,6 @@ def prepare_video_scene(
     ratio = content_target_sec / source_dur
     gap_sec = max(0.0, content_target_sec - source_dur)
     natural_speed_ratio = source_dur / max(0.05, content_target_sec)
-    media_type = str(scene_meta.get("media_type") or "").strip().lower()
 
     # v4.0-A Smooth Video Policy (0-Loop & 0-Judder):
     # - motion_graphic MP4 clips NEVER get slow_mo (clean last-frame tpad if slightly short).
@@ -7017,6 +7212,7 @@ def compute_prep_video_fingerprint(sm: dict, fps: int, zoom_speed: float) -> str
         "l_frames": int(sm.get("l_frames") or 0),
         "fps": int(fps),
         "zoom_speed": round(float(zoom_speed), 6),
+        "black_edge_trimmer": "v4.7.5",
         "clips": clips_sig,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -9587,18 +9783,27 @@ def _run_render_main(args: argparse.Namespace) -> None:
         flush=True,
     )
     print(f"Kodlayici    : {enc_label} | Paralel Isci: {workers} ({threads_per_worker} thread/isci)", flush=True)
+    ch_fade_cnt = sum(
+        1 for tr in transition_plan["transitions"] if tr.get("reason") == "chapter_start" and tr.get("frames", 0) > 0
+    )
     print(
         f"Hareket/Gecis: %{zoom_speed * 100:.2f}/sn (11 Kamera Hareketi | 2-Fazli={camera_choreo_stats['compound_count']}/{camera_choreo_stats['photo_total']} foto) | "
-        f"Akilli Gecis: fadeblack={trans_counts['fadeblack']}, smoothleft={trans_counts['smoothleft']}, "
-        f"fade={trans_counts['fade']}, cut={trans_counts['cut']} (sapma={transition_plan['drift_sec']:.3f}s)",
+        f"Akilli Gecis: fade={trans_counts['fade']} (bolum={ch_fade_cnt}), smoothleft={trans_counts['smoothleft']}, "
+        f"fadeblack={trans_counts['fadeblack']}, cut={trans_counts['cut']} (sapma={transition_plan['drift_sec']:.3f}s)",
         flush=True,
     )
     if transition_audio_bridges:
-        fb_br = sum(1 for b in transition_audio_bridges if b.get("transitionType") == "fadeblack")
+        ch_br = sum(
+            1
+            for b in transition_audio_bridges
+            if b.get("bridgeRole") == "chapter"
+            or b.get("transitionReason") == "chapter_start"
+            or b.get("transitionType") == "fadeblack"
+        )
         sl_br = sum(1 for b in transition_audio_bridges if b.get("transitionType") == "smoothleft")
         print(
             f"Ses Koprusu  : {len(transition_audio_bridges)} gecis SFX "
-            f"(fadeblack={fb_br} @ {CHAPTER_BRIDGE_DB:.0f} dB, smoothleft={sl_br} @ {EDITORIAL_BRIDGE_DB:.0f} dB)",
+            f"(bolum={ch_br} @ {CHAPTER_BRIDGE_DB:.0f} dB, smoothleft={sl_br} @ {EDITORIAL_BRIDGE_DB:.0f} dB)",
             flush=True,
         )
     else:
