@@ -1116,8 +1116,18 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                             : mp4Info.status === 'warn'
                               ? 'border-amber-400/35 bg-amber-500/10 text-amber-200'
                               : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8]';
+                      const checkTooltip =
+                        Array.isArray(mp4Info.checks) && mp4Info.checks.length > 0
+                          ? mp4Info.checks
+                              .filter((c) => c.status !== 'skipped')
+                              .map((c) => `${c.labelTr}: ${c.detailTr}`)
+                              .join('\n')
+                          : mp4Info.reason || undefined;
                       return (
-                        <span className={`rounded border px-2 py-0.5 ${badgeCls}`}>
+                        <span
+                          className={`rounded border px-2 py-0.5 ${badgeCls}`}
+                          title={checkTooltip}
+                        >
                           📼 Final MP4: {mp4Info.summaryTr}
                         </span>
                       );

@@ -837,7 +837,7 @@ export interface QualityAuditStats {
 }
 
 export interface RenderedOutputMp4CheckItem {
-  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames';
+  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'pause_budget';
   labelTr: string;
   status: 'ok' | 'warn' | 'fail' | 'skipped';
   detailTr: string;
@@ -855,6 +855,15 @@ export interface RenderedOutputMp4Audit {
   integratedLufs?: number | null;
   truePeakDbtp?: number | null;
   blackSegments?: Array<{ startSec: number; endSec: number; durationSec: number }>;
+  sourceAudioFile?: string;
+  sourceAudioDurationSec?: number;
+  expectedIntroPauseSec?: number;
+  expectedChapterPauseSec?: number;
+  expectedOutroPauseSec?: number;
+  expectedPauseCount?: number;
+  expectedPauseTotalSec?: number;
+  actualAddedSec?: number;
+  pauseDeltaSec?: number;
   checks: RenderedOutputMp4CheckItem[];
   summaryTr: string;
 }

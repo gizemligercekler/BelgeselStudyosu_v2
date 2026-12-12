@@ -107,7 +107,7 @@ export interface QualityAuditStats {
 }
 
 export interface RenderedOutputMp4CheckItem {
-  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames';
+  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'pause_budget';
   labelTr: string;
   status: 'ok' | 'warn' | 'fail' | 'skipped';
   detailTr: string;
@@ -125,6 +125,15 @@ export interface RenderedOutputMp4Audit {
   integratedLufs?: number | null;
   truePeakDbtp?: number | null;
   blackSegments?: Array<{ startSec: number; endSec: number; durationSec: number }>;
+  sourceAudioFile?: string;
+  sourceAudioDurationSec?: number;
+  expectedIntroPauseSec?: number;
+  expectedChapterPauseSec?: number;
+  expectedOutroPauseSec?: number;
+  expectedPauseCount?: number;
+  expectedPauseTotalSec?: number;
+  actualAddedSec?: number;
+  pauseDeltaSec?: number;
   checks: RenderedOutputMp4CheckItem[];
   summaryTr: string;
 }
@@ -227,6 +236,10 @@ export interface AuditTimelineScene {
   transcriptSnippet?: string;
   imagePrompt?: string;
   videoClips?: Array<{ path?: string; durationSec?: number }>;
+  is_chapter_start?: boolean;
+  isChapterStart?: boolean;
+  chapter?: string;
+  chapterTitle?: string;
   motionSpec?: {
     template?: string;
     renderedPath?: string;
@@ -242,16 +255,41 @@ export interface AuditTimelineDocument {
   projectSlug?: string;
   title?: string;
   audioFile?: string;
+  audioFilename?: string;
   selectedMusic?: string;
   musicTrack?: string;
   musicTracks?: Array<{ path?: string; filename?: string; name?: string } | string>;
+  chapterPauseSec?: number;
+  introEnabled?: boolean;
+  introSec?: number;
+  introDurationSec?: number;
+  outroEnabled?: boolean;
+  outroSec?: number;
+  outroDurationSec?: number;
   brandPackaging?: {
+    introEnabled?: boolean;
+    introSec?: number;
+    introDurationSec?: number;
+    introPlacement?: 'start' | 'after_hook' | string;
+    introVideoPath?: string;
+    chapterPauseSec?: number;
+    outroEnabled?: boolean;
+    outroSec?: number;
+    outroDurationSec?: number;
+    outroVideoPath?: string;
     musicEnabled?: boolean;
     musicTracks?: Array<{ path?: string; filename?: string; name?: string } | string>;
   };
   renderSettings?: Record<string, unknown>;
   scenes?: AuditTimelineScene[];
-  chapterTitles?: Array<{ title?: string; eyebrow?: string; startSec?: number }>;
+  chapterTitles?: Array<{
+    title?: string;
+    label?: string;
+    eyebrow?: string;
+    startSec?: number;
+    start?: number;
+    timeSec?: number;
+  }>;
   transcriptSegments?: Array<{ text?: string; startSec?: number; endSec?: number }>;
 }
 
@@ -2248,14 +2286,340 @@ function findLatestOutputMp4(projectDir: string): string | null {
   return mp4Candidates[0]?.absPath || null;
 }
 
+const RENDER_V2_CHAPTER_PAUSE_MAX_SEC = 6.0;
+const PAUSE_BUDGET_TOLERANCE_SEC = 2.0;
+
+export interface ExpectedPauseBudget {
+  expectedIntroPauseSec: number;
+  expectedChapterPauseSec: number;
+  expectedOutroPauseSec: number;
+  perChapterPauseSec: number;
+  expectedPauseCount: number;
+  expectedPauseTotalSec: number;
+}
+
+function firstFiniteNumber(...values: unknown[]): number | null {
+  for (const val of values) {
+    if (val === undefined || val === null || val === '') continue;
+    const n = Number(val);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function firstPositiveNumber(...values: unknown[]): number | null {
+  for (const val of values) {
+    if (val === undefined || val === null || val === '') continue;
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0.1) return n;
+  }
+  return null;
+}
+
+async function probeSingleMediaDurationSec(
+  absPath: string,
+  preferCodec: 'audio' | 'video' = 'audio'
+): Promise<number | null> {
+  if (!absPath || !fs.existsSync(absPath)) return null;
+  const probeRes = await spawnCollectBuffer(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-show_entries',
+      'stream=codec_type,duration',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'json',
+      absPath,
+    ],
+    15_000
+  );
+  if (probeRes.code !== 0) return null;
+  try {
+    const parsed = JSON.parse(probeRes.stdout.toString('utf8')) as {
+      streams?: Array<{ codec_type?: string; duration?: string | number }>;
+      format?: { duration?: string | number };
+    };
+    let preferredDur: number | undefined;
+    let fallbackStreamDur: number | undefined;
+    for (const s of parsed?.streams || []) {
+      const d = Number(s?.duration);
+      if (!Number.isFinite(d) || d <= 0) continue;
+      if (s?.codec_type === preferCodec && preferredDur === undefined) {
+        preferredDur = d;
+      } else if (fallbackStreamDur === undefined) {
+        fallbackStreamDur = d;
+      }
+    }
+    const fmtDur = Number(parsed?.format?.duration);
+    const validFmt = Number.isFinite(fmtDur) && fmtDur > 0 ? fmtDur : undefined;
+    return preferredDur ?? validFmt ?? fallbackStreamDur ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readJsonFileQuiet(absPath: string | null): Record<string, unknown> | null {
+  if (!absPath || !fs.existsSync(absPath)) return null;
+  try {
+    const raw = fs.readFileSync(absPath, 'utf-8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function findProjectSourceNarrationAudio(
+  projectDir: string,
+  timeline?: AuditTimelineDocument | null
+): { relPath: string; absPath: string } | null {
+  const candidates: string[] = [];
+  const pushCand = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const clean = raw.trim();
+    if (!clean || clean.includes('\0') || /^https?:/i.test(clean)) return;
+    if (!candidates.includes(clean)) candidates.push(clean);
+  };
+
+  pushCand(timeline?.audioFile);
+  pushCand(timeline?.audioFilename);
+  for (const fallback of [
+    'input.mp3',
+    'input.wav',
+    'input.m4a',
+    'input.flac',
+    'input.aac',
+    'input.ogg',
+    'narration.mp3',
+    'narration.wav',
+    'narration.m4a',
+    'audio/input.mp3',
+    'audio/input.wav',
+    'audio/input.m4a',
+  ]) {
+    pushCand(fallback);
+  }
+
+  for (const rel of candidates) {
+    const abs = resolveInsideDir(projectDir, rel);
+    if (!abs) continue;
+    try {
+      const st = fs.statSync(abs);
+      if (st.isFile() && st.size > 0) {
+        return { relPath: rel, absPath: abs };
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  }
+  return null;
+}
+
 /**
- * v4.4-C: 0-Quota Broadcast & Sync Inspector for the project's rendered final `.mp4`.
- * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true` and `blackdetect=d=0.6:pix_th=0.10`).
+ * v4.7.3: Computes the exact expected added pause/packaging duration matching `render-engine/render_v2.py`:
+ *   expected_total_frames = intro_frames + orig_doc_frames + total_chapter_pause_frames + outro_frames
+ * (Crossfade transitions telescope with 0.0000s net duration delta.)
+ */
+export async function computeExpectedPauseBudget(params: {
+  projectDir?: string;
+  timeline?: AuditTimelineDocument | null;
+}): Promise<ExpectedPauseBudget> {
+  const projectDir = params.projectDir;
+  let timeline = params.timeline ?? null;
+  if (!timeline && projectDir) {
+    const tlPath = resolveInsideDir(projectDir, 'timeline.json');
+    timeline = readJsonFileQuiet(tlPath) as AuditTimelineDocument | null;
+  }
+
+  if (!timeline || typeof timeline !== 'object') {
+    return {
+      expectedIntroPauseSec: 0,
+      expectedChapterPauseSec: 0,
+      expectedOutroPauseSec: 0,
+      perChapterPauseSec: 0,
+      expectedPauseCount: 0,
+      expectedPauseTotalSec: 0,
+    };
+  }
+
+  const rs =
+    timeline.renderSettings && typeof timeline.renderSettings === 'object'
+      ? (timeline.renderSettings as Record<string, unknown>)
+      : {};
+  const rawFps = firstPositiveNumber(rs.fps);
+  const safeFps = rawFps && rawFps >= 10 && rawFps <= 120 ? Math.round(rawFps) : 30;
+
+  let bp: Record<string, unknown> | null =
+    timeline.brandPackaging && typeof timeline.brandPackaging === 'object'
+      ? (timeline.brandPackaging as Record<string, unknown>)
+      : null;
+
+  // Fallback to project-local brand_config.json / render_config.json only when timeline.brandPackaging is absent
+  if (!bp && projectDir) {
+    bp =
+      readJsonFileQuiet(resolveInsideDir(projectDir, 'brand_config.json')) ||
+      readJsonFileQuiet(resolveInsideDir(projectDir, 'render_config.json'));
+  }
+
+  const resolveOptionalBrandVideo = (rawVideoPath: unknown): string | null => {
+    if (typeof rawVideoPath !== 'string' || !rawVideoPath.trim() || rawVideoPath.includes('\0')) {
+      return null;
+    }
+    const clean = rawVideoPath.trim();
+    if (projectDir) {
+      const inside = resolveInsideDir(projectDir, clean);
+      if (inside && fs.existsSync(inside)) return inside;
+    }
+    if (path.isAbsolute(clean) && fs.existsSync(clean)) {
+      try {
+        if (fs.statSync(clean).isFile()) return clean;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  };
+
+  // 1) Intro pause duration (mirrors render_v2.py lines 9007–9027 & 9045)
+  const introEnabled =
+    bp?.introEnabled === true ||
+    (bp?.introEnabled === undefined && (timeline.introEnabled === true || rs.introEnabled === true));
+  let expectedIntroPauseSec = 0;
+  if (introEnabled) {
+    let reqIntroSec =
+      firstPositiveNumber(
+        bp?.introSec,
+        bp?.introDurationSec,
+        timeline.introSec,
+        timeline.introDurationSec,
+        rs.introSec,
+        rs.introDurationSec
+      ) ?? 0;
+    if (reqIntroSec <= 0.1) {
+      const introAbs = resolveOptionalBrandVideo(bp?.introVideoPath);
+      if (introAbs) {
+        reqIntroSec = (await probeSingleMediaDurationSec(introAbs, 'video')) ?? 0;
+      }
+    }
+    if (reqIntroSec > 0.1) {
+      const introFrames = Math.max(1, Math.round(Math.max(0.5, reqIntroSec) * safeFps));
+      expectedIntroPauseSec = Number((introFrames / safeFps).toFixed(3));
+    }
+  }
+
+  // 2) Outro duration (mirrors render_v2.py lines 9028–9046)
+  const outroEnabled =
+    bp?.outroEnabled === true ||
+    (bp?.outroEnabled === undefined && (timeline.outroEnabled === true || rs.outroEnabled === true));
+  let expectedOutroPauseSec = 0;
+  if (outroEnabled) {
+    let reqOutroSec =
+      firstPositiveNumber(
+        bp?.outroSec,
+        bp?.outroDurationSec,
+        timeline.outroSec,
+        timeline.outroDurationSec,
+        rs.outroSec,
+        rs.outroDurationSec
+      ) ?? 0;
+    if (reqOutroSec <= 0.1) {
+      const outroAbs = resolveOptionalBrandVideo(bp?.outroVideoPath);
+      if (outroAbs) {
+        reqOutroSec = (await probeSingleMediaDurationSec(outroAbs, 'video')) ?? 0;
+      }
+    }
+    if (reqOutroSec > 0.1) {
+      const outroFrames = Math.max(1, Math.round(Math.max(0.5, reqOutroSec) * safeFps));
+      expectedOutroPauseSec = Number((outroFrames / safeFps).toFixed(3));
+    }
+  }
+
+  // 3) Chapter 2+ breathing pauses (mirrors render_v2.py lines 3111–3271 & 9055–9070)
+  const rawChapterPause =
+    firstFiniteNumber(bp?.chapterPauseSec, timeline.chapterPauseSec, rs.chapterPauseSec) ?? 0;
+  const clampedChapterPause = Math.max(0, Math.min(RENDER_V2_CHAPTER_PAUSE_MAX_SEC, rawChapterPause));
+  const pauseFrames = clampedChapterPause >= 0.05 ? Math.round(clampedChapterPause * safeFps) : 0;
+  const perChapterPauseSec = Number((pauseFrames / safeFps).toFixed(3));
+
+  let expectedPauseCount = 0;
+  const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
+  const rawChapters = Array.isArray(timeline.chapterTitles) ? timeline.chapterTitles : [];
+
+  if (pauseFrames > 0) {
+    if (rawChapters.length > 0) {
+      const validCh: Array<{ startSec: number; title: string }> = [];
+      for (const ch of rawChapters) {
+        if (!ch || typeof ch !== 'object') continue;
+        const title = String(ch.title || ch.label || '').trim();
+        if (!title) continue;
+        const rawStart = firstFiniteNumber(ch.startSec, ch.start, ch.timeSec) ?? 0;
+        validCh.push({ startSec: Math.max(0, rawStart), title });
+      }
+      validCh.sort((a, b) => a.startSec - b.startSec);
+
+      // Chapter 1 (index 0) is strictly excluded; count eligible Chapter 2+ entries (startSec > 1.0s)
+      const eligibleTwoPlus = validCh.slice(1).filter((ch) => ch.startSec > 1.0);
+      expectedPauseCount =
+        scenes.length > 1
+          ? Math.min(eligibleTwoPlus.length, scenes.length - 1)
+          : eligibleTwoPlus.length;
+    } else if (scenes.length > 1) {
+      let cumSec = 0;
+      let prevKey = '';
+      for (let i = 0; i < scenes.length; i += 1) {
+        const sc = scenes[i];
+        const explicitKey = String(sc?.chapterTitle || sc?.chapter || '').trim();
+        const explicitFlag =
+          typeof sc?.is_chapter_start === 'boolean'
+            ? sc.is_chapter_start
+            : typeof sc?.isChapterStart === 'boolean'
+              ? sc.isChapterStart
+              : null;
+        const isStart =
+          i > 0 &&
+          (explicitFlag !== null
+            ? explicitFlag
+            : Boolean(explicitKey && explicitKey !== prevKey));
+        if (isStart && cumSec > 1.0) {
+          expectedPauseCount += 1;
+        }
+        if (explicitKey) prevKey = explicitKey;
+        const dur = firstFiniteNumber(sc?.durationSec) ?? 0.1;
+        cumSec += Math.max(0.1, dur);
+      }
+    }
+  }
+
+  const expectedChapterPauseSec = Number((expectedPauseCount * perChapterPauseSec).toFixed(3));
+  const expectedPauseTotalSec = Number(
+    (expectedIntroPauseSec + expectedChapterPauseSec + expectedOutroPauseSec).toFixed(3)
+  );
+
+  return {
+    expectedIntroPauseSec,
+    expectedChapterPauseSec,
+    expectedOutroPauseSec,
+    perChapterPauseSec,
+    expectedPauseCount,
+    expectedPauseTotalSec,
+  };
+}
+
+/**
+ * v4.4-C + v4.7.3: 0-Quota Broadcast, Sync & Pause-Budget Inspector for the project's rendered final `.mp4`.
+ * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true`, `blackdetect=d=0.6:pix_th=0.10`, and
+ * Intro + Chapter 2+ Swell + Outro pause budget verification against raw narration audio).
  * Never throws if MP4 or ffmpeg/ffprobe is missing — returns `status: 'skipped'`.
  */
 export async function auditRenderedOutputMp4(params: {
   projectDir?: string;
   mp4Path?: string;
+  timeline?: AuditTimelineDocument;
 }): Promise<RenderedOutputMp4Audit> {
   let targetPath: string | null = null;
   if (params.mp4Path) {
@@ -2502,6 +2866,85 @@ export async function auditRenderedOutputMp4(params: {
     });
   }
 
+  // 4) v4.7.3: 0-Quota Pause Budget Verification (Intro + Chapter 2+ Swell + Outro vs raw narration audio)
+  let sourceAudioFile: string | undefined;
+  let sourceAudioDurationSec: number | undefined;
+  let pauseBudget: ExpectedPauseBudget | null = null;
+  let actualAddedSec: number | undefined;
+  let pauseDeltaSec: number | undefined;
+  let pauseSummaryChip: string | null = null;
+
+  if (params.projectDir && totalDurSec > 0) {
+    let effectiveTimeline: AuditTimelineDocument | null = params.timeline ?? null;
+    if (!effectiveTimeline) {
+      const tlPath = resolveInsideDir(params.projectDir, 'timeline.json');
+      effectiveTimeline = readJsonFileQuiet(tlPath) as AuditTimelineDocument | null;
+    }
+
+    pauseBudget = await computeExpectedPauseBudget({
+      projectDir: params.projectDir,
+      timeline: effectiveTimeline,
+    });
+
+    const sourceAudio = findProjectSourceNarrationAudio(params.projectDir, effectiveTimeline);
+    if (sourceAudio) {
+      sourceAudioFile = sourceAudio.relPath;
+      const probedAudioDur = await probeSingleMediaDurationSec(sourceAudio.absPath, 'audio');
+      if (probedAudioDur !== null && probedAudioDur > 0) {
+        sourceAudioDurationSec = Number(probedAudioDur.toFixed(3));
+      }
+    }
+
+    if (
+      pauseBudget.expectedPauseTotalSec > 0.05 &&
+      typeof sourceAudioDurationSec === 'number' &&
+      sourceAudioDurationSec > 0
+    ) {
+      actualAddedSec = Number((totalDurSec - sourceAudioDurationSec).toFixed(2));
+      pauseDeltaSec = Number((actualAddedSec - pauseBudget.expectedPauseTotalSec).toFixed(2));
+      const absDelta = Math.abs(pauseDeltaSec);
+
+      const breakdownParts: string[] = [];
+      if (pauseBudget.expectedIntroPauseSec > 0) {
+        breakdownParts.push(`intro ${pauseBudget.expectedIntroPauseSec.toFixed(1)}s`);
+      }
+      if (pauseBudget.expectedChapterPauseSec > 0 && pauseBudget.expectedPauseCount > 0) {
+        breakdownParts.push(
+          `${pauseBudget.expectedPauseCount} bölüm × ${pauseBudget.perChapterPauseSec.toFixed(1)}s`
+        );
+      }
+      if (pauseBudget.expectedOutroPauseSec > 0) {
+        breakdownParts.push(`outro ${pauseBudget.expectedOutroPauseSec.toFixed(1)}s`);
+      }
+      const breakdownStr = breakdownParts.join(' + ');
+      const signedActual = `${actualAddedSec >= 0 ? '+' : ''}${actualAddedSec.toFixed(1)}s`;
+      const signedDelta = `${pauseDeltaSec >= 0 ? '+' : ''}${pauseDeltaSec.toFixed(1)}s`;
+
+      if (absDelta <= PAUSE_BUDGET_TOLERANCE_SEC) {
+        checks.push({
+          id: 'pause_budget',
+          labelTr: 'Duraklama Bütçesi (Intro + Bölüm Nefesi)',
+          status: 'ok',
+          detailTr: `Duraklama OK (${signedActual}; beklenen +${pauseBudget.expectedPauseTotalSec.toFixed(1)}s: ${breakdownStr}, fark ${signedDelta} <= ${PAUSE_BUDGET_TOLERANCE_SEC.toFixed(1)}s).`,
+        });
+        pauseSummaryChip = `Duraklama OK (${signedActual})`;
+      } else {
+        const pauseStatus: 'warn' | 'fail' = absDelta >= 4.0 ? 'fail' : 'warn';
+        const reasonTail =
+          pauseDeltaSec < 0
+            ? `${pauseDeltaSec.toFixed(1)}s eksik — duraklamalar uygulanmamış olabilir`
+            : `+${pauseDeltaSec.toFixed(1)}s fazla — ek sessizlik veya farklı kaynak ses kullanılmış olabilir`;
+        checks.push({
+          id: 'pause_budget',
+          labelTr: 'Duraklama Bütçesi (Intro + Bölüm Nefesi)',
+          status: pauseStatus,
+          detailTr: `Beklenen duraklama +${pauseBudget.expectedPauseTotalSec.toFixed(1)}s (${breakdownStr}), ancak Final MP4 ham sesten yalnızca ${signedActual} uzun (${reasonTail}).`,
+        });
+        pauseSummaryChip = `Duraklama ${signedDelta}`;
+      }
+    }
+  }
+
   const hasFail = checks.some((c) => c.status === 'fail');
   const hasWarn = checks.some((c) => c.status === 'warn');
   const hasOk = checks.some((c) => c.status === 'ok');
@@ -2520,6 +2963,7 @@ export async function auditRenderedOutputMp4(params: {
   summaryParts.push(
     blackSegments.length === 0 ? '0 siyah kare' : `${blackSegments.length} siyah boşluk`
   );
+  if (pauseSummaryChip) summaryParts.push(pauseSummaryChip);
 
   return {
     status,
@@ -2532,6 +2976,19 @@ export async function auditRenderedOutputMp4(params: {
     integratedLufs,
     truePeakDbtp,
     blackSegments,
+    ...(sourceAudioFile ? { sourceAudioFile } : {}),
+    ...(typeof sourceAudioDurationSec === 'number' ? { sourceAudioDurationSec } : {}),
+    ...(pauseBudget
+      ? {
+          expectedIntroPauseSec: pauseBudget.expectedIntroPauseSec,
+          expectedChapterPauseSec: pauseBudget.expectedChapterPauseSec,
+          expectedOutroPauseSec: pauseBudget.expectedOutroPauseSec,
+          expectedPauseCount: pauseBudget.expectedPauseCount,
+          expectedPauseTotalSec: pauseBudget.expectedPauseTotalSec,
+        }
+      : {}),
+    ...(typeof actualAddedSec === 'number' ? { actualAddedSec } : {}),
+    ...(typeof pauseDeltaSec === 'number' ? { pauseDeltaSec } : {}),
     checks,
     summaryTr: summaryParts.join(' · '),
   };
@@ -2967,7 +3424,7 @@ export async function runDeterministicPreAudit(params: {
   // 6) Optional 0-quota final MP4 audit (gracefully skipped if no MP4 exists)
   const renderedMp4 =
     params.checkRenderedOutputMp4 !== false
-      ? await auditRenderedOutputMp4({ projectDir })
+      ? await auditRenderedOutputMp4({ projectDir, timeline })
       : undefined;
 
   const productionAudit: ProductionAuditSummary = {
