@@ -29992,8 +29992,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
-  // v4.4-C: 0-Quota Final MP4 Broadcast & Sync Inspector
+  // v4.4-C + v4.7.6: 0-Quota Final MP4 Broadcast & Sync Inspector (long-documentary safe timeout)
   app.post('/api/qa/audit-output', async (req: Request, res: Response) => {
+    req.setTimeout(15 * 60 * 1000);
+    res.setTimeout(15 * 60 * 1000);
     try {
       const body = (req.body || {}) as { projectSlug?: unknown; mp4RelPath?: unknown };
       const rawSlug = String(body.projectSlug || '').trim();
