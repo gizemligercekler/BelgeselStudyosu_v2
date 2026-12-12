@@ -30,6 +30,13 @@ import {
 import { isShipActorType, isShipAllowedForText } from './server/shipActorGuard.ts';
 import { readJsonWithRetry, withProjectTimelineLock, writeJsonFileAtomic } from './server/timelineIo.ts';
 import {
+  computeBufferFingerprint,
+  computeMediaFileFingerprint,
+  computeMediaRefFingerprint,
+  fingerprintToMediaKey,
+  type LocalMediaPathResolveContext,
+} from './server/mediaFingerprint.ts';
+import {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
   CALLOUT_MIN_SEPARATION_PCT,
   CALLOUT_X_MAX,
@@ -1687,6 +1694,7 @@ export function extractMediaUniquenessKeys(input: {
   filename?: string;
   relativePath?: string;
   cleanName?: string;
+  contentFingerprint?: string;
 }): string[] {
   const keys = new Set<string>();
   const rawId = String(input.id || '').trim();
@@ -1695,6 +1703,11 @@ export function extractMediaUniquenessKeys(input: {
   const rawPath = String(input.filePath || input.relativePath || '').trim();
   const rawFilename = String(input.filename || '').trim();
   const rawCleanName = String(input.cleanName || '').trim();
+  const rawFingerprint = String(input.contentFingerprint || '').trim();
+
+  if (rawFingerprint) {
+    keys.add(fingerprintToMediaKey(rawFingerprint));
+  }
 
   if (rawId) {
     if (rawSource) keys.add(`id:${rawSource}:${rawId.toLowerCase()}`);
@@ -1776,7 +1789,12 @@ export function isMediaAlreadyUsed(
 ): boolean {
   if (!usedMediaKeys || usedMediaKeys.size === 0) return false;
   const keys = extractMediaUniquenessKeys(input);
-  return keys.some((k) => usedMediaKeys.has(k));
+  if (keys.some((k) => usedMediaKeys.has(k))) return true;
+  if (!input.contentFingerprint && input.filePath) {
+    const fp = computeMediaFileFingerprint(input.filePath);
+    if (fp && usedMediaKeys.has(fingerprintToMediaKey(fp))) return true;
+  }
+  return false;
 }
 
 export function markMediaAsUsed(
@@ -1784,6 +1802,12 @@ export function markMediaAsUsed(
   input: Parameters<typeof extractMediaUniquenessKeys>[0]
 ): string[] {
   const keys = extractMediaUniquenessKeys(input);
+  if (!input.contentFingerprint && input.filePath) {
+    const fp = computeMediaFileFingerprint(input.filePath);
+    if (fp) {
+      keys.push(fingerprintToMediaKey(fp));
+    }
+  }
   for (const k of keys) {
     usedMediaKeys.add(k);
   }
@@ -1792,10 +1816,22 @@ export function markMediaAsUsed(
 
 export function seedUsedMediaKeysFromScenes(
   usedMediaKeys: Set<string>,
-  scenes: Array<Record<string, unknown>>
+  scenes: Array<Record<string, unknown>>,
+  options?: {
+    projectDir?: string;
+    projectSlug?: string;
+    projectsRoot?: string;
+    mediaLibraryDir?: string;
+  }
 ): void {
   if (!Array.isArray(scenes)) return;
-  const map = collectProjectUsedMediaMap({ scenesOverride: scenes });
+  const map = collectProjectUsedMediaMap({
+    scenesOverride: scenes,
+    projectDirOverride: options?.projectDir,
+    projectSlug: options?.projectSlug,
+    projectsRootOverride: options?.projectsRoot,
+    mediaLibraryDirOverride: options?.mediaLibraryDir,
+  });
   for (const k of map.usedKeys) {
     usedMediaKeys.add(k);
   }
@@ -1805,11 +1841,13 @@ export interface ProjectUsedMediaEntry {
   sceneId: string;
   sceneNumber: number;
   sceneTitle?: string;
+  matchedByFingerprint?: boolean;
 }
 
 export interface ProjectUsedMediaMap {
   keyToScene: Map<string, ProjectUsedMediaEntry>;
   usedKeys: Set<string>;
+  fingerprints: Map<string, ProjectUsedMediaEntry>;
 }
 
 /**
@@ -1821,6 +1859,8 @@ export function collectProjectUsedMediaMap(params: {
   projectSlug?: string;
   timelinePathOverride?: string;
   projectsRootOverride?: string;
+  projectDirOverride?: string;
+  mediaLibraryDirOverride?: string;
   scenesOverride?: Array<Record<string, unknown>>;
   excludeSceneId?: string | number;
   excludeSceneOrderNumber?: number;
@@ -1828,6 +1868,7 @@ export function collectProjectUsedMediaMap(params: {
 }): ProjectUsedMediaMap {
   const keyToScene = new Map<string, ProjectUsedMediaEntry>();
   const usedKeys = new Set<string>();
+  const fingerprints = new Map<string, ProjectUsedMediaEntry>();
 
   const registerKeys = (
     input: Parameters<typeof extractMediaUniquenessKeys>[0],
@@ -1843,28 +1884,62 @@ export function collectProjectUsedMediaMap(params: {
   };
 
   let scenes: Array<Record<string, unknown>> = [];
+  let resolvedTimelinePath: string | null = null;
+  if (params.timelinePathOverride) {
+    resolvedTimelinePath = params.timelinePathOverride;
+  } else if (params.projectSlug && isValidProjectSlug(params.projectSlug)) {
+    const rootDir = params.projectsRootOverride || PROJECTS_ROOT;
+    resolvedTimelinePath = resolveSafePathWithin(rootDir, params.projectSlug, 'timeline.json');
+  }
+
   if (Array.isArray(params.scenesOverride)) {
     scenes = params.scenesOverride;
-  } else {
-    let tlPath: string | null = null;
-    if (params.timelinePathOverride) {
-      tlPath = params.timelinePathOverride;
-    } else if (params.projectSlug && isValidProjectSlug(params.projectSlug)) {
-      const rootDir = params.projectsRootOverride || PROJECTS_ROOT;
-      tlPath = resolveSafePathWithin(rootDir, params.projectSlug, 'timeline.json');
-    }
-    if (tlPath && fs.existsSync(tlPath)) {
-      try {
-        const raw = fs.readFileSync(tlPath, 'utf-8').replace(/^\uFEFF/, '');
-        const parsed = JSON.parse(raw) as { scenes?: unknown };
-        if (Array.isArray(parsed?.scenes)) {
-          scenes = parsed.scenes as Array<Record<string, unknown>>;
-        }
-      } catch {
-        // Non-fatal: ignore unreadable timeline.json
+  } else if (resolvedTimelinePath && fs.existsSync(resolvedTimelinePath)) {
+    try {
+      const raw = fs.readFileSync(resolvedTimelinePath, 'utf-8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw) as { scenes?: unknown };
+      if (Array.isArray(parsed?.scenes)) {
+        scenes = parsed.scenes as Array<Record<string, unknown>>;
       }
+    } catch {
+      // Non-fatal: ignore unreadable timeline.json
     }
   }
+
+  const effectiveProjectDir =
+    params.projectDirOverride
+      ? path.resolve(params.projectDirOverride)
+      : resolvedTimelinePath
+        ? path.dirname(path.resolve(resolvedTimelinePath))
+        : params.projectSlug && isValidProjectSlug(params.projectSlug)
+          ? resolveSafePathWithin(params.projectsRootOverride || PROJECTS_ROOT, params.projectSlug)
+          : null;
+
+  const resolveCtx: LocalMediaPathResolveContext = {
+    projectDir: effectiveProjectDir || undefined,
+    projectSlug: params.projectSlug,
+    projectsRoot: params.projectsRootOverride || PROJECTS_ROOT,
+    mediaLibraryDir: params.mediaLibraryDirOverride || path.dirname(LOCAL_LIBRARY_JSON),
+  };
+
+  const registerFingerprint = (rawRef: unknown, entry: ProjectUsedMediaEntry) => {
+    if (typeof rawRef !== 'string' || !rawRef.trim()) return;
+    const hit = computeMediaRefFingerprint(rawRef, resolveCtx);
+    if (!hit) return;
+    const ext = path.extname(hit.absPath).toLowerCase();
+    if (ext === '.html' || ext === '.htm' || ext === '.json') return;
+    const fpKey = fingerprintToMediaKey(hit.fingerprint);
+    usedKeys.add(fpKey);
+    if (!keyToScene.has(fpKey) || (keyToScene.get(fpKey)!.sceneNumber === 0 && entry.sceneNumber > 0)) {
+      keyToScene.set(fpKey, entry);
+    }
+    if (
+      !fingerprints.has(hit.fingerprint) ||
+      (fingerprints.get(hit.fingerprint)!.sceneNumber === 0 && entry.sceneNumber > 0)
+    ) {
+      fingerprints.set(hit.fingerprint, entry);
+    }
+  };
 
   const excludeIdNorm =
     params.excludeSceneId !== undefined && params.excludeSceneId !== null
@@ -1906,6 +1981,8 @@ export function collectProjectUsedMediaMap(params: {
       typeof obj[key] === 'string' ? (obj[key] as string).trim() : '';
 
     const filename = strField(sc, 'filename');
+    const imagePath = strField(sc, 'imagePath');
+    const previewUrl = strField(sc, 'previewUrl');
     const sourceFile = strField(sc, 'sourceFile');
     const localPath = strField(sc, 'localPath');
     const filePath = strField(sc, 'filePath');
@@ -1915,10 +1992,29 @@ export function collectProjectUsedMediaMap(params: {
       strField(sc, 'source') ||
       (strField(sc, 'pexelsId') ? 'pexels' : strField(sc, 'pixabayId') ? 'pixabay' : '');
 
-    if (filename) registerKeys({ relativePath: filename, filename }, entry);
-    if (sourceFile) registerKeys({ filePath: sourceFile, filename: sourceFile }, entry);
-    if (localPath) registerKeys({ filePath: localPath, filename: localPath }, entry);
-    if (filePath) registerKeys({ filePath, filename: filePath }, entry);
+    if (filename) {
+      registerKeys({ relativePath: filename, filename }, entry);
+      registerFingerprint(filename, entry);
+    }
+    if (imagePath) {
+      registerKeys({ relativePath: imagePath, filename: imagePath }, entry);
+      registerFingerprint(imagePath, entry);
+    }
+    if (previewUrl) {
+      registerFingerprint(previewUrl, entry);
+    }
+    if (sourceFile) {
+      registerKeys({ filePath: sourceFile, filename: sourceFile }, entry);
+      registerFingerprint(sourceFile, entry);
+    }
+    if (localPath) {
+      registerKeys({ filePath: localPath, filename: localPath }, entry);
+      registerFingerprint(localPath, entry);
+    }
+    if (filePath) {
+      registerKeys({ filePath, filename: filePath }, entry);
+      registerFingerprint(filePath, entry);
+    }
     if (downloadUrl) registerKeys({ downloadUrl, source: source || undefined }, entry);
     if (sourceId) registerKeys({ id: sourceId, source: source || undefined }, entry);
 
@@ -1941,11 +2037,26 @@ export function collectProjectUsedMediaMap(params: {
         strField(clObj, 'source') ||
         (strField(clObj, 'pexelsId') ? 'pexels' : strField(clObj, 'pixabayId') ? 'pixabay' : '');
 
-      if (clPath) registerKeys({ relativePath: clPath }, entry);
-      if (clFilename) registerKeys({ filename: clFilename }, entry);
-      if (clSourceFile) registerKeys({ filePath: clSourceFile, filename: clSourceFile }, entry);
-      if (clLocalPath) registerKeys({ filePath: clLocalPath, filename: clLocalPath }, entry);
-      if (clFilePath) registerKeys({ filePath: clFilePath }, entry);
+      if (clPath) {
+        registerKeys({ relativePath: clPath }, entry);
+        registerFingerprint(clPath, entry);
+      }
+      if (clFilename) {
+        registerKeys({ filename: clFilename }, entry);
+        registerFingerprint(clFilename, entry);
+      }
+      if (clSourceFile) {
+        registerKeys({ filePath: clSourceFile, filename: clSourceFile }, entry);
+        registerFingerprint(clSourceFile, entry);
+      }
+      if (clLocalPath) {
+        registerKeys({ filePath: clLocalPath, filename: clLocalPath }, entry);
+        registerFingerprint(clLocalPath, entry);
+      }
+      if (clFilePath) {
+        registerKeys({ filePath: clFilePath }, entry);
+        registerFingerprint(clFilePath, entry);
+      }
       if (clUrl) registerKeys({ downloadUrl: clUrl, source: clSource || undefined }, entry);
       if (clSourceId) registerKeys({ id: clSourceId, source: clSource || undefined }, entry);
     }
@@ -1954,17 +2065,20 @@ export function collectProjectUsedMediaMap(params: {
     for (const cu of candsUsed) {
       if (!cu || typeof cu !== 'object') continue;
       const cuObj = cu as Record<string, unknown>;
+      const cuPath =
+        strField(cuObj, 'filePath') || strField(cuObj, 'localPath') || strField(cuObj, 'sourceFile');
       registerKeys(
         {
           id: strField(cuObj, 'id') || strField(cuObj, 'sourceId') || undefined,
           source: strField(cuObj, 'source') || undefined,
           downloadUrl: strField(cuObj, 'downloadUrl') || strField(cuObj, 'sourceUrl') || undefined,
-          filePath: strField(cuObj, 'filePath') || strField(cuObj, 'localPath') || strField(cuObj, 'sourceFile') || undefined,
+          filePath: cuPath || undefined,
           filename: strField(cuObj, 'filename') || strField(cuObj, 'sourceFile') || undefined,
           cleanName: strField(cuObj, 'cleanName') || undefined,
         },
         entry
       );
+      if (cuPath) registerFingerprint(cuPath, entry);
     }
 
     const ms = sc.motionSpec && typeof sc.motionSpec === 'object' ? (sc.motionSpec as Record<string, unknown>) : null;
@@ -1972,7 +2086,10 @@ export function collectProjectUsedMediaMap(params: {
     if (msData) {
       for (const k of ['imagePath', 'backgroundImage', 'leftImagePath', 'rightImagePath', 'sourceFile', 'localPath']) {
         const v = strField(msData, k);
-        if (v) registerKeys({ relativePath: v, filePath: v }, entry);
+        if (v) {
+          registerKeys({ relativePath: v, filePath: v }, entry);
+          registerFingerprint(v, entry);
+        }
       }
       const msSourceId = strField(msData, 'sourceId');
       const msSource = strField(msData, 'source');
@@ -1992,6 +2109,12 @@ export function collectProjectUsedMediaMap(params: {
       if (!keyToScene.has(lower)) {
         keyToScene.set(lower, fallbackEntry);
       }
+      if (lower.startsWith('fp:')) {
+        const rawFp = lower.slice(3);
+        if (rawFp && !fingerprints.has(rawFp)) {
+          fingerprints.set(rawFp, fallbackEntry);
+        }
+      }
       registerKeys(
         {
           id: k,
@@ -2004,23 +2127,56 @@ export function collectProjectUsedMediaMap(params: {
     }
   }
 
-  return { keyToScene, usedKeys };
+  return { keyToScene, usedKeys, fingerprints };
 }
 
 export function findDuplicateMediaUsage(
   usedMap: ProjectUsedMediaMap,
-  input: Parameters<typeof extractMediaUniquenessKeys>[0]
+  input: Parameters<typeof extractMediaUniquenessKeys>[0],
+  resolveCtx?: LocalMediaPathResolveContext
 ): ProjectUsedMediaEntry | null {
   if (!usedMap || usedMap.usedKeys.size === 0) return null;
   const keys = extractMediaUniquenessKeys(input);
   for (const k of keys) {
     if (usedMap.keyToScene.has(k)) {
-      return usedMap.keyToScene.get(k)!;
+      const hit = usedMap.keyToScene.get(k)!;
+      return k.startsWith('fp:') ? { ...hit, matchedByFingerprint: true } : hit;
     }
     if (usedMap.usedKeys.has(k)) {
-      return { sceneId: '', sceneNumber: 0 };
+      return k.startsWith('fp:')
+        ? { sceneId: '', sceneNumber: 0, matchedByFingerprint: true }
+        : { sceneId: '', sceneNumber: 0 };
     }
   }
+
+  if (usedMap.fingerprints && usedMap.fingerprints.size > 0) {
+    let candidateFingerprint = String(input.contentFingerprint || '').trim() || null;
+    if (!candidateFingerprint) {
+      const pathProbes = [input.filePath, input.relativePath, input.downloadUrl, input.filename];
+      for (const probe of pathProbes) {
+        if (!probe) continue;
+        const resolved = computeMediaRefFingerprint(probe, resolveCtx);
+        if (resolved) {
+          candidateFingerprint = resolved.fingerprint;
+          break;
+        }
+      }
+    }
+    if (candidateFingerprint) {
+      const fpHit = usedMap.fingerprints.get(candidateFingerprint);
+      if (fpHit) {
+        return { ...fpHit, matchedByFingerprint: true };
+      }
+      const fpKey = fingerprintToMediaKey(candidateFingerprint);
+      if (usedMap.keyToScene.has(fpKey)) {
+        return { ...usedMap.keyToScene.get(fpKey)!, matchedByFingerprint: true };
+      }
+      if (usedMap.usedKeys.has(fpKey)) {
+        return { sceneId: '', sceneNumber: 0, matchedByFingerprint: true };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -2030,6 +2186,7 @@ export interface DuplicateMediaCheckResult {
   message?: string;
   usedInSceneNumber?: number;
   usedInSceneId?: string;
+  matchedByFingerprint?: boolean;
 }
 
 export function checkProjectDuplicateMediaForDownload(params: {
@@ -2040,22 +2197,31 @@ export function checkProjectDuplicateMediaForDownload(params: {
   filename?: string;
   filePath?: string;
   cleanName?: string;
+  contentFingerprint?: string;
   excludeSceneId?: string | number;
   sceneOrderNumber?: number;
   usedMediaKeys?: string[];
   timelinePathOverride?: string;
   projectsRootOverride?: string;
+  projectDirOverride?: string;
+  mediaLibraryDirOverride?: string;
   scenesOverride?: Array<Record<string, unknown>>;
   localLibraryItemsOverride?: LocalLibraryRecord[];
 }): DuplicateMediaCheckResult {
+  const hasExcludeSceneId =
+    params.excludeSceneId !== undefined &&
+    params.excludeSceneId !== null &&
+    String(params.excludeSceneId).trim() !== '';
+
   const usedMap = collectProjectUsedMediaMap({
     projectSlug: params.projectSlug,
     timelinePathOverride: params.timelinePathOverride,
     projectsRootOverride: params.projectsRootOverride,
+    projectDirOverride: params.projectDirOverride,
+    mediaLibraryDirOverride: params.mediaLibraryDirOverride,
     scenesOverride: params.scenesOverride,
-    excludeSceneId: params.excludeSceneId,
-    excludeSceneOrderNumber:
-      params.excludeSceneId === undefined ? params.sceneOrderNumber : undefined,
+    excludeSceneId: hasExcludeSceneId ? params.excludeSceneId : undefined,
+    excludeSceneOrderNumber: hasExcludeSceneId ? undefined : params.sceneOrderNumber,
     usedMediaKeys: params.usedMediaKeys,
   });
 
@@ -2070,10 +2236,18 @@ export function checkProjectDuplicateMediaForDownload(params: {
   const downloadUrl = String(params.downloadUrl || '').trim();
   const source = String(params.source || '').trim().toLowerCase();
 
+  let cachedLocalItems: LocalLibraryRecord[] | null = params.localLibraryItemsOverride ?? null;
+  const getLocalItems = (): LocalLibraryRecord[] => {
+    if (!cachedLocalItems) {
+      cachedLocalItems = readActiveLocalLibrary().items;
+    }
+    return cachedLocalItems;
+  };
+
   if (source === 'local' || /^local:\/\//i.test(downloadUrl)) {
     const localToken = downloadUrl.replace(/^local:\/\//i, '').trim() || resolvedId || resolvedFilename;
     if (localToken) {
-      const items = params.localLibraryItemsOverride ?? readActiveLocalLibrary().items;
+      const items = getLocalItems();
       const match = items.find(
         (it) =>
           it.id === localToken ||
@@ -2089,22 +2263,56 @@ export function checkProjectDuplicateMediaForDownload(params: {
     }
   }
 
-  const hit = findDuplicateMediaUsage(usedMap, {
-    id: resolvedId || undefined,
-    source: source || undefined,
-    downloadUrl: downloadUrl || undefined,
-    filePath: resolvedFilePath || undefined,
-    filename: resolvedFilename || undefined,
-    cleanName: resolvedCleanName || undefined,
-  });
+  const effectiveProjectDir =
+    params.projectDirOverride
+      ? path.resolve(params.projectDirOverride)
+      : params.timelinePathOverride
+        ? path.dirname(path.resolve(params.timelinePathOverride))
+        : params.projectSlug && isValidProjectSlug(params.projectSlug)
+          ? resolveSafePathWithin(params.projectsRootOverride || PROJECTS_ROOT, params.projectSlug)
+          : null;
+
+  const resolveCtx: LocalMediaPathResolveContext = {
+    projectDir: effectiveProjectDir || undefined,
+    projectSlug: params.projectSlug,
+    projectsRoot: params.projectsRootOverride || PROJECTS_ROOT,
+    mediaLibraryDir: params.mediaLibraryDirOverride || path.dirname(LOCAL_LIBRARY_JSON),
+    localLibraryLookup: (token: string) => {
+      const items = getLocalItems();
+      const hitItem = items.find(
+        (it) =>
+          it.id === token ||
+          it.filename.toLowerCase() === token.toLowerCase() ||
+          path.basename(it.filePath).toLowerCase() === token.toLowerCase()
+      );
+      return hitItem?.filePath || null;
+    },
+  };
+
+  const hit = findDuplicateMediaUsage(
+    usedMap,
+    {
+      id: resolvedId || undefined,
+      source: source || undefined,
+      downloadUrl: downloadUrl || undefined,
+      filePath: resolvedFilePath || undefined,
+      filename: resolvedFilename || undefined,
+      cleanName: resolvedCleanName || undefined,
+      contentFingerprint: params.contentFingerprint || undefined,
+    },
+    resolveCtx
+  );
 
   if (!hit) {
     return { duplicate: false };
   }
 
   const sceneNum = hit.sceneNumber > 0 ? hit.sceneNumber : 0;
-  const message =
-    sceneNum > 0
+  const message = hit.matchedByFingerprint
+    ? sceneNum > 0
+      ? `Bu medya dosyası farklı isimde olsa da birebir aynı içeriğe sahip (SHA-256 içerik parmak izi eşleşmesi) ve zaten Sahne #${sceneNum} içinde kullanılıyor. Aynı belgeselde duble gösterim engellendi.`
+      : 'Bu medya dosyası farklı isimde olsa da birebir aynı içeriğe sahip (SHA-256 içerik parmak izi eşleşmesi) ve aynı belgeselde başka bir sahnede zaten kullanılıyor. Duble gösterim engellendi.'
+    : sceneNum > 0
       ? `Bu medya zaten Sahne #${sceneNum} içinde kullanılıyor. Aynı belgeselde duble gösterim engellendi.`
       : 'Bu medya aynı belgeselde başka bir sahnede zaten kullanılıyor. Aynı belgeselde duble gösterim engellendi.';
 
@@ -2114,6 +2322,7 @@ export function checkProjectDuplicateMediaForDownload(params: {
     message,
     usedInSceneNumber: sceneNum,
     usedInSceneId: hit.sceneId || undefined,
+    ...(hit.matchedByFingerprint ? { matchedByFingerprint: true } : {}),
   };
 }
 
@@ -3160,6 +3369,8 @@ export async function searchStockCandidatesWithDedupAndPagination(params: {
   }>;
   timelinePathOverride?: string;
   projectsRootOverride?: string;
+  projectDirOverride?: string;
+  mediaLibraryDirOverride?: string;
   scenesOverride?: Array<Record<string, unknown>>;
 }): Promise<PaginatedStockSearchResult> {
   const {
@@ -3178,6 +3389,8 @@ export async function searchStockCandidatesWithDedupAndPagination(params: {
     remoteFetcherOverride,
     timelinePathOverride,
     projectsRootOverride,
+    projectDirOverride,
+    mediaLibraryDirOverride,
     scenesOverride,
   } = params;
 
@@ -3187,17 +3400,35 @@ export async function searchStockCandidatesWithDedupAndPagination(params: {
   const effectiveExcludeSceneId =
     excludeSceneId !== undefined && excludeSceneId !== null && String(excludeSceneId).trim() !== ''
       ? excludeSceneId
-      : sceneId;
+      : sceneId !== undefined && sceneId !== null && String(sceneId).trim() !== ''
+        ? sceneId
+        : undefined;
 
   const usedMap = collectProjectUsedMediaMap({
     projectSlug,
     timelinePathOverride,
     projectsRootOverride,
+    projectDirOverride,
+    mediaLibraryDirOverride,
     scenesOverride,
     excludeSceneId: effectiveExcludeSceneId,
     excludeSceneOrderNumber: effectiveExcludeSceneId === undefined ? sceneOrderNumber : undefined,
     usedMediaKeys,
   });
+
+  const searchResolveCtx: LocalMediaPathResolveContext = {
+    projectDir:
+      projectDirOverride
+        ? path.resolve(projectDirOverride)
+        : timelinePathOverride
+          ? path.dirname(path.resolve(timelinePathOverride))
+          : projectSlug && isValidProjectSlug(projectSlug)
+            ? resolveSafePathWithin(projectsRootOverride || PROJECTS_ROOT, projectSlug) || undefined
+            : undefined,
+    projectSlug,
+    projectsRoot: projectsRootOverride || PROJECTS_ROOT,
+    mediaLibraryDir: mediaLibraryDirOverride || path.dirname(LOCAL_LIBRARY_JSON),
+  };
 
   const excludedIdSet = new Set(
     (Array.isArray(excludeCandidateIds) ? excludeCandidateIds : [])
@@ -3205,7 +3436,7 @@ export async function searchStockCandidatesWithDedupAndPagination(params: {
       .filter(Boolean)
   );
 
-  // 1) Local archive ranking + automatic project-wide duplicate filtering
+  // 1) Local archive ranking + automatic project-wide duplicate filtering (name/ID + SHA-256 content fingerprint)
   let filteredLocalCount = 0;
   const freshLocalCandidates: StockMediaCandidate[] = [];
   if (includeLocalLibrary) {
@@ -3216,14 +3447,18 @@ export async function searchStockCandidatesWithDedupAndPagination(params: {
       itemsOverride: localItemsOverride,
     });
     for (const { item } of rankedLocal) {
-      const dup = findDuplicateMediaUsage(usedMap, {
-        id: item.id,
-        source: 'local',
-        downloadUrl: `local://${item.id}`,
-        filePath: item.filePath,
-        filename: item.filename,
-        cleanName: item.cleanName,
-      });
+      const dup = findDuplicateMediaUsage(
+        usedMap,
+        {
+          id: item.id,
+          source: 'local',
+          downloadUrl: `local://${item.id}`,
+          filePath: item.filePath,
+          filename: item.filename,
+          cleanName: item.cleanName,
+        },
+        searchResolveCtx
+      );
       if (dup) {
         filteredLocalCount += 1;
         continue;
@@ -20325,6 +20560,7 @@ KURALLAR:
         excludeSceneId?: string | number;
         candidateId?: string;
         filename?: string;
+        filePath?: string;
         source?: StockSource;
         suffix?: string;
         usedMediaKeys?: string[];
@@ -20343,13 +20579,14 @@ KURALLAR:
         return;
       }
 
-      // v4.1-A: Strict project-wide duplicate shield (409 Conflict)
+      // v4.1-A + v4.7.1: Strict project-wide duplicate shield (name/ID + SHA-256 content fingerprint, HTTP 409 Conflict)
       const duplicateCheck = checkProjectDuplicateMediaForDownload({
         projectSlug,
         downloadUrl,
         source: body.source,
         candidateId: body.candidateId,
         filename: body.filename,
+        filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
         excludeSceneId: body.excludeSceneId ?? body.sceneId,
         sceneOrderNumber: body.sceneOrderNumber,
         usedMediaKeys: Array.isArray(body.usedMediaKeys) ? body.usedMediaKeys : undefined,
@@ -20518,13 +20755,20 @@ KURALLAR:
             scenes?: Array<Record<string, unknown>>;
           };
           if (Array.isArray(parsedTl?.scenes)) {
-            seedUsedMediaKeysFromScenes(usedMediaKeys, parsedTl.scenes);
+            seedUsedMediaKeysFromScenes(usedMediaKeys, parsedTl.scenes, {
+              projectDir: autoFillProjectDir,
+              projectSlug: rawSlug,
+            });
           }
         } catch {
           // Non-fatal if timeline.json doesn't exist yet or is malformed
         }
       }
-      seedUsedMediaKeysFromScenes(usedMediaKeys, scenesInput as unknown as Array<Record<string, unknown>>);
+      seedUsedMediaKeysFromScenes(
+        usedMediaKeys,
+        scenesInput as unknown as Array<Record<string, unknown>>,
+        { projectDir: autoFillProjectDir, projectSlug: rawSlug }
+      );
 
       const isLocalArchiveAvailable = (id: string): boolean => {
         if (usedLocalArchiveIds.has(id)) return false;
@@ -25933,9 +26177,37 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const orderNumRaw = Number(
           req.header('x-scene-order') || req.query.sceneOrderNumber || 0
         );
+        const sceneOrderNumber =
+          Number.isFinite(orderNumRaw) && orderNumRaw > 0 ? Math.floor(orderNumRaw) : undefined;
+        const rawSceneId = String(
+          req.header('x-scene-id') || req.query.sceneId || ''
+        ).trim();
+
+        // v4.7.1: 0-Quota SHA-256 content-fingerprint duplicate shield on direct uploads (HTTP 409; allows self-update)
+        const uploadFingerprint = computeBufferFingerprint(req.body);
+        if (uploadFingerprint) {
+          const uploadDupCheck = checkProjectDuplicateMediaForDownload({
+            projectSlug: rawSlug,
+            filename: decodedName || undefined,
+            contentFingerprint: uploadFingerprint,
+            excludeSceneId: rawSceneId || undefined,
+            sceneOrderNumber,
+          });
+          if (uploadDupCheck.duplicate) {
+            res.status(409).json({
+              ok: false,
+              error: 'DUPLICATE_MEDIA_IN_PROJECT',
+              code: 'DUPLICATE_MEDIA_IN_PROJECT',
+              message: uploadDupCheck.message,
+              usedInSceneNumber: uploadDupCheck.usedInSceneNumber ?? 0,
+            });
+            return;
+          }
+        }
+
         const orderPrefix =
-          Number.isFinite(orderNumRaw) && orderNumRaw > 0
-            ? String(Math.floor(orderNumRaw)).padStart(2, '0')
+          sceneOrderNumber !== undefined
+            ? String(sceneOrderNumber).padStart(2, '0')
             : '00';
         const rawSuffix = String(
           req.header('x-clip-suffix') || req.query.suffix || ''

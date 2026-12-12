@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.7.0)</title>
+  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.7.1)</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -510,13 +510,13 @@
         <div class="brand-mark" aria-hidden="true">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu v2</h1>
-          <p>Bilge Kullanım Kılavuzu · v4.7.0</p>
+          <p>Bilge Kullanım Kılavuzu · v4.7.1</p>
         </div>
       </div>
 
       <div class="toc-group-label">Ana Bölümler</div>
       <nav class="toc" id="tocNav">
-        <a href="#v470-yenilikler">✨ v4.7.0 Yenilikleri &amp; Sade Arayüz</a>
+        <a href="#v470-yenilikler">✨ v4.7.1 Yenilikleri &amp; Sade Arayüz</a>
         <a href="#v470-ses-senkron">🎯 0-Kota Akıllı Ses Senkronizasyonu</a>
         <a href="#v470-coklu-proje">📁 Çoklu Proje &amp; Anti-Suspend Zırhı</a>
         <a href="#v470-arayuz-haritasi">🧭 Sadeleştirilmiş Arayüz Haritası</a>
@@ -541,7 +541,7 @@
       </nav>
 
       <div class="offline-pill">
-        <strong>%100 Çevrimdışı &amp; Güvenli · v4.7.0</strong><br />
+        <strong>%100 Çevrimdışı &amp; Güvenli · v4.7.1</strong><br />
         Dış CDN veya internet bağlantısı gerektirmez. Proje kontrol listeniz tarayıcınızda saklanır.
       </div>
     </aside>
@@ -553,7 +553,7 @@
         <input
           id="guideSearch"
           type="search"
-          placeholder="Kılavuzda anında ara... (ör. ses değiştir, çapa, projeler, EcoQoS, duble medya, Araçlar, LUFS)"
+          placeholder="Kılavuzda anında ara... (ör. ses değiştir, çapa, projeler, EcoQoS, duble medya, SHA-256, Araçlar, LUFS)"
           aria-label="Kullanım kılavuzunda ara"
         />
         <span class="search-meta" id="searchCount">Tüm bölümler görünür</span>
@@ -562,7 +562,7 @@
 
       <!-- Hero -->
       <header class="hero">
-        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.7.0 "İmkânsızı İste" Yönetmen Rehberi</div>
+        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.7.1 "İmkânsızı İste" Yönetmen Rehberi</div>
         <h2>Sıfırdan Milyonluk YouTube Belgeseline: Kaybolmadan İlerleyen Bilge Rehber</h2>
         <p>
           Bu kılavuz, tek başınıza sinematik kalitede, dönemine sadık, yayın standardında (<code>-14.0 LUFS</code>,
@@ -576,11 +576,11 @@
         </div>
       </header>
 
-      <!-- v4.7.0 Yenilikleri — İmkânsızı İste -->
+      <!-- v4.7.1 Yenilikleri — İmkânsızı İste -->
       <section class="chapter searchable" id="v470-yenilikler">
         <div class="chapter-head">
-          <span class="chapter-badge">v4.7.0</span>
-          <h2>"İmkânsızı İste" Sürümü: Sade Arayüz, 0-Kota Akıllı Ses Senkronizasyonu &amp; Zırhlı Render</h2>
+          <span class="chapter-badge">v4.7.1</span>
+          <h2>"İmkânsızı İste" Sürümü: Sade Arayüz, 0-Kota Akıllı Ses Senkronizasyonu, SHA-256 Duble Kalkanı &amp; Zırhlı Render</h2>
         </div>
 
         <div class="grid-2" id="v470-coklu-proje">
@@ -615,11 +615,11 @@
           </div>
 
           <div class="card searchable">
-            <h3>🎙️ 3. Akıllı Ses, Bölüm Hizalama &amp; 0-Kota Kalite Kalkanları (<code>v4.5.3</code>–<code>v4.6.3</code>)</h3>
+            <h3>🎙️ 3. Akıllı Ses, Bölüm Hizalama &amp; 0-Kota Kalite Kalkanları (<code>v4.5.3</code>–<code>v4.7.1</code>)</h3>
             <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
               <li><strong>Otomatik <code>transcript.json</code> + <code>subtitles.srt</code> Kaydı:</strong> Deepgram transkripti diske kalıcı yazılır; <code>render_v2.py</code> bölüm başlıklarını milimetrik nefes boşluklarına oturtup <strong>4 sn müzik nefesi (Chapter Swell)</strong> açar.</li>
               <li><strong>Taş / Kabartma / Anıt / İnfografik Event-SFX Kalkanı:</strong> Taş kabartma, dikilitaş, heykel veya veri kartı sahnelerinde yanlışlıkla canlı hayvan/kalabalık/savaş sesi tetiklenmesi engellenir.</li>
-              <li><strong>0-Kota <code>duplicate_media</code> Dedektörü:</strong> <code>YZ Son Kontrol</code>, projede aynı fotoğraf veya video klibi iki farklı sahnede kullanıldıysa 0 LLM kotasıyla anında yakalar.</li>
+              <li><strong>0-Kota SHA-256 İçerik-Parmak İzi Duble Medya Kalkanı (<code>v4.7.1</code>):</strong> Hem <code>YZ Son Kontrol</code> (<code>duplicate_media</code>) hem de medya seçici ve <code>HTTP 409</code> duble kilidi, artık yalnızca dosya adına değil dosyanın gerçek <strong>SHA-256 içerik parmak izine</strong> de bakar. Böylece farklı sahne önekleriyle kopyalanmış birebir aynı dosyalar (ör. <code>30_local.jpg</code> ve <code>73_local.jpg</code>) 0 LLM kotasıyla anında yakalanır; aynı sahnenin kendini güncellemesine ise güvenle izin verilir.</li>
               <li><strong>Süreye Göre Ölçeklenen YouTube CTA:</strong> Belgeselin toplam süresine göre otomatik olarak <strong>3 / 4 / 5</strong> zarif YouTube etkileşim animasyonu dengeli aralıklarla yerleştirilir.</li>
             </ul>
           </div>
@@ -1250,7 +1250,7 @@
               <tr>
                 <td><strong>🔍 Hızlı Lokal Ön-Tarama (0 Kota)</strong></td>
                 <td>Adli Son Kontrol Penceresi</td>
-                <td>Her düzenlemeden sonra sınırsız basın. Eksik medya, <strong>duble medya (<code>duplicate_media</code>)</strong>, <strong>HTML yer tutucu/mojibake/İ-I bozuklukları (<code>Lokal HTML</code>)</strong>, bayat animasyon, ses, ritim ve MP4 sağlığını 0 maliyetle ölçer.</td>
+                <td>Her düzenlemeden sonra sınırsız basın. Eksik medya, <strong>isim + SHA-256 içerik parmak izi tabanlı duble medya (<code>duplicate_media</code>)</strong>, <strong>HTML yer tutucu/mojibake/İ-I bozuklukları (<code>Lokal HTML</code>)</strong>, bayat animasyon, ses, ritim ve MP4 sağlığını 0 maliyetle ölçer.</td>
               </tr>
               <tr>
                 <td><strong>✨ Tam YZ + Lokal Denetim</strong></td>
@@ -1388,11 +1388,11 @@
         </div>
 
         <div class="card searchable">
-          <h3>🗺️ Sürüm Durumu &amp; Sıradaki Üretim Hedefleri (v4.7.0)</h3>
+          <h3>🗺️ Sürüm Durumu &amp; Sıradaki Üretim Hedefleri (v4.7.1)</h3>
           <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
-            <li><strong>Tamamlanan (v4.5 → v4.7.0):</strong> Çoklu Proje Stüdyosu (<code>📁 Projeler</code> + <code>✓ Final MP4</code>), sunucu-tarafı 3× paralel toplu animasyon, 3 katmanlı Windows Anti-Suspend zırhı (<code>PowerRequestExecutionRequired</code> + <code>EcoQoS-OFF</code> + 35 sn <code>NtResumeProcess</code>), <code>h264_qsv Q22</code> ideal YouTube bit hızı, 0-kota <code>duplicate_media</code> dedektörü, Taş/Kabartma/Anıt/İnfografik Event-SFX kalkanı, süreye göre 3/4/5 YouTube CTA, <strong>0-Kota Akıllı Ses Değiştirme &amp; Yeniden Senkronizasyon Motoru</strong> ve <strong>Sadeleştirilmiş 4 Kahraman Eylemli Stüdyo Arayüzü</strong>.</li>
+            <li><strong>Tamamlanan (v4.5 → v4.7.1):</strong> Çoklu Proje Stüdyosu (<code>📁 Projeler</code> + <code>✓ Final MP4</code>), sunucu-tarafı 3× paralel toplu animasyon, 3 katmanlı Windows Anti-Suspend zırhı (<code>PowerRequestExecutionRequired</code> + <code>EcoQoS-OFF</code> + 35 sn <code>NtResumeProcess</code>), <code>h264_qsv Q22</code> ideal YouTube bit hızı, <strong>0-Kota SHA-256 İçerik-Parmak İzi Duble Medya Kalkanı</strong> (<code>duplicate_media</code> + arama filtresi + <code>HTTP 409</code>), Taş/Kabartma/Anıt/İnfografik Event-SFX kalkanı, süreye göre 3/4/5 YouTube CTA, <strong>0-Kota Akıllı Ses Değiştirme &amp; Yeniden Senkronizasyon Motoru</strong> ve <strong>Sadeleştirilmiş 4 Kahraman Eylemli Stüdyo Arayüzü</strong>.</li>
             <li><strong>Sıradaki Adım 1:</strong> Göbeklitepe Altın Final Render + <strong>📦 Yayın Paketi</strong>.</li>
-            <li><strong>Sıradaki Adım 2:</strong> Sıfırdan yeni belgesel — <em>«Baal kimdir, Baal'e nasıl iman edilirdi?»</em> (<code>v4.7.0</code> tam otonom akışıyla).</li>
+            <li><strong>Sıradaki Adım 2:</strong> Sıfırdan yeni belgesel — <em>«Baal kimdir, Baal'e nasıl iman edilirdi?»</em> (<code>v4.7.1</code> tam otonom akışıyla).</li>
           </ul>
         </div>
       </section>
@@ -1476,9 +1476,10 @@
         <details class="faq-item searchable">
           <summary>4. «HTTP 409 — Bu medya projede zaten kullanılıyor» uyarısı alıyorum.</summary>
           <div class="faq-body">
-            Bu bir hata değil, <strong>Sıfır Duble Kalkanı</strong>dır! İzleyici aynı fotoğrafı iki farklı sahnede görünce
-            videodan çıkar. Çözüm: <code>🖼️ Temiz Aday Öner</code> düğmesi yalnızca projede hiç kullanılmamış adayları
-            listeler; oradan seçin ya da <code>YZ Resim Değiştir</code> ile yeni kare üretin.
+            Bu bir hata değil, <strong>Sıfır Duble Kalkanı (v4.7.1 SHA-256 içerik parmak izi korumalı)</strong>dır! Aynı fotoğraf
+            farklı bir dosya adıyla kopyalanmış olsa bile (ör. <code>30_local.jpg</code> vs <code>73_local.jpg</code>) içerik parmak
+            izinden yakalanır; yalnızca aynı sahnenin kendini güncellemesine izin verilir. Çözüm: <code>🖼️ Temiz Aday Öner</code>
+            düğmesi yalnızca projede hiç kullanılmamış adayları listeler; oradan seçin ya da <code>YZ Resim Değiştir</code> ile yeni kare üretin.
           </div>
         </details>
 
@@ -1607,7 +1608,7 @@
       </section>
 
       <footer style="margin-top:44px;padding-top:18px;border-top:1px solid var(--border-subtle);display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--muted);">
-        <span>🎬 Belgesel Stüdyosu v2 · <strong>v4.7.0</strong> "İmkânsızı İste" Sürümü</span>
+        <span>🎬 Belgesel Stüdyosu v2 · <strong>v4.7.1</strong> "İmkânsızı İste" Sürümü</span>
         <span>%100 Çevrimdışı Rehber · 0 Harici CDN · Broadcast -14.0 LUFS &amp; 0.000s Zero-Drift</span>
       </footer>
     </main>

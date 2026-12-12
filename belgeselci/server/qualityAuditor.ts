@@ -24,6 +24,13 @@ import {
   withProjectTimelineLock,
   writeJsonFileAtomic,
 } from './timelineIo.ts';
+import {
+  computeMediaFileFingerprint,
+  computeMediaRefFingerprint,
+  fingerprintToMediaKey,
+  resolveLocalMediaPath,
+  shortFingerprint,
+} from './mediaFingerprint.ts';
 
 export type QualityAuditSeverity = 'critical' | 'high' | 'warning';
 
@@ -1410,6 +1417,23 @@ interface NormalizedSceneMediaRef {
   displayPath: string;
   pathKeys: string[];
   baseName: string;
+  fingerprint: string | null;
+}
+
+function isAnimationSceneForDuplicateFingerprint(scene: AuditTimelineScene): boolean {
+  const mediaType = String(scene.mediaType || '').trim().toLowerCase();
+  const visualType = String(scene.visualType || '').trim().toLowerCase();
+  return (
+    mediaType === 'motion_graphic' ||
+    visualType === 'custom_html' ||
+    Boolean(scene.customHtmlPath || scene.motionSpec?.customHtmlPath || scene.motionSpec?.inlineHtml) ||
+    Boolean(scene.motionSpec?.template)
+  );
+}
+
+function isFingerprintableMediaPath(absPath: string): boolean {
+  const ext = path.extname(absPath).toLowerCase();
+  return IMAGE_EXTENSIONS.has(ext) || VIDEO_EXTENSIONS.has(ext);
 }
 
 function normalizeSceneMediaPathForDuplicateCheck(
@@ -1456,6 +1480,7 @@ function collectUniqueSceneMediaRefs(
   scene: AuditTimelineScene,
   projectDir: string
 ): NormalizedSceneMediaRef[] {
+  const isAnimationScene = isAnimationSceneForDuplicateFingerprint(scene);
   const rawCandidates: Array<unknown> = [
     scene.filename,
     scene.imagePath,
@@ -1468,27 +1493,51 @@ function collectUniqueSceneMediaRefs(
       rawCandidates.push(clip?.path);
     }
   }
+  if (
+    typeof scene.previewUrl === 'string' &&
+    /^\/api\/projects\/[^/]+\/media\//i.test(scene.previewUrl.trim())
+  ) {
+    rawCandidates.push(scene.previewUrl);
+  }
 
   const uniqueRefs: NormalizedSceneMediaRef[] = [];
   const byPathKey = new Map<string, NormalizedSceneMediaRef>();
   const byBaseName = new Map<string, NormalizedSceneMediaRef>();
+  const byFingerprint = new Map<string, NormalizedSceneMediaRef>();
 
   for (const raw of rawCandidates) {
     const norm = normalizeSceneMediaPathForDuplicateCheck(raw, projectDir);
     if (!norm) continue;
 
-    // Deduplicate within the SAME scene so filename + imagePath + renderedPath never self-collide
+    let fingerprint: string | null = null;
+    if (!isAnimationScene) {
+      const absPath = resolveLocalMediaPath(raw, { projectDir });
+      if (absPath && isFingerprintableMediaPath(absPath)) {
+        fingerprint = computeMediaFileFingerprint(absPath);
+      }
+    }
+
+    // Deduplicate within the SAME scene so filename + imagePath + renderedPath + previewUrl never self-collide
     const existing =
       byPathKey.get(norm.pathKey) ||
       (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(norm.baseName)
         ? byBaseName.get(norm.baseName)
-        : undefined);
+        : undefined) ||
+      (fingerprint ? byFingerprint.get(fingerprint) : undefined);
 
     if (existing) {
       if (!existing.pathKeys.includes(norm.pathKey)) {
         existing.pathKeys.push(norm.pathKey);
       }
-      if (norm.displayPath.length > existing.displayPath.length) {
+      if (!existing.fingerprint && fingerprint) {
+        existing.fingerprint = fingerprint;
+        byFingerprint.set(fingerprint, existing);
+      }
+      if (
+        !/^api\/projects\//i.test(norm.displayPath) &&
+        (/^api\/projects\//i.test(existing.displayPath) ||
+          norm.displayPath.length > existing.displayPath.length)
+      ) {
         existing.displayPath = norm.displayPath;
       }
       byPathKey.set(norm.pathKey, existing);
@@ -1499,11 +1548,15 @@ function collectUniqueSceneMediaRefs(
       displayPath: norm.displayPath,
       pathKeys: [norm.pathKey],
       baseName: norm.baseName,
+      fingerprint,
     };
     uniqueRefs.push(entry);
     byPathKey.set(norm.pathKey, entry);
     if (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(norm.baseName)) {
       byBaseName.set(norm.baseName, entry);
+    }
+    if (fingerprint) {
+      byFingerprint.set(fingerprint, entry);
     }
   }
 
@@ -1516,14 +1569,10 @@ function detectDuplicateMediaIssues(params: {
   targetIndexSet: Set<number>;
 }): QualityAuditIssue[] {
   const duplicateIssues: QualityAuditIssue[] = [];
-  const firstSeenByPath = new Map<
-    string,
-    { sceneIndex: number; orderNumber: number; displayPath: string }
-  >();
-  const firstSeenByBase = new Map<
-    string,
-    { sceneIndex: number; orderNumber: number; displayPath: string }
-  >();
+  type DuplicateOwnerRecord = { sceneIndex: number; orderNumber: number; displayPath: string };
+  const firstSeenByPath = new Map<string, DuplicateOwnerRecord>();
+  const firstSeenByBase = new Map<string, DuplicateOwnerRecord>();
+  const firstSeenByFingerprint = new Map<string, DuplicateOwnerRecord>();
 
   for (let sceneIndex = 0; sceneIndex < params.scenes.length; sceneIndex += 1) {
     const scene = params.scenes[sceneIndex];
@@ -1533,27 +1582,37 @@ function detectDuplicateMediaIssues(params: {
     const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
     const sceneRefs = collectUniqueSceneMediaRefs(scene, params.projectDir);
     const reportedCollisionKeysForScene = new Set<string>();
+    const reportedOwnerPairsForScene = new Set<string>();
 
     for (const ref of sceneRefs) {
-      let firstOwner: { sceneIndex: number; orderNumber: number; displayPath: string } | undefined;
+      let nameOwner: DuplicateOwnerRecord | undefined;
       for (const pKey of ref.pathKeys) {
-        firstOwner = firstSeenByPath.get(pKey);
-        if (firstOwner) break;
+        nameOwner = firstSeenByPath.get(pKey);
+        if (nameOwner) break;
       }
-      if (!firstOwner && !DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName)) {
-        firstOwner = firstSeenByBase.get(ref.baseName);
+      if (!nameOwner && !DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName)) {
+        nameOwner = firstSeenByBase.get(ref.baseName);
       }
 
-      if (firstOwner && firstOwner.sceneIndex !== sceneIndex) {
-        const collisionKey = `${firstOwner.sceneIndex}|${
+      const fpOwner = ref.fingerprint ? firstSeenByFingerprint.get(ref.fingerprint) : undefined;
+
+      // 1) Existing path/filename-based collision (deduplicated against content-fingerprint collision)
+      if (nameOwner && nameOwner.sceneIndex !== sceneIndex) {
+        const collisionKey = `${nameOwner.sceneIndex}|${
           DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName) ? ref.pathKeys[0] : ref.baseName
         }`;
+        if (ref.fingerprint) {
+          reportedOwnerPairsForScene.add(`${nameOwner.sceneIndex}|fp:${ref.fingerprint}`);
+          if (!firstSeenByFingerprint.has(ref.fingerprint)) {
+            firstSeenByFingerprint.set(ref.fingerprint, nameOwner);
+          }
+        }
         if (
           params.targetIndexSet.has(sceneIndex) &&
           !reportedCollisionKeysForScene.has(collisionKey)
         ) {
           reportedCollisionKeysForScene.add(collisionKey);
-          const message = `Sahne #${firstOwner.orderNumber} ile aynı medya dosyası kullanılıyor: ${ref.displayPath}`;
+          const message = `Sahne #${nameOwner.orderNumber} ile aynı medya dosyası kullanılıyor: ${ref.displayPath}`;
           duplicateIssues.push({
             id: buildQualityIssueId({
               sceneIndex,
@@ -1577,8 +1636,48 @@ function detectDuplicateMediaIssues(params: {
         continue;
       }
 
-      if (!firstOwner) {
-        const ownerRecord = { sceneIndex, orderNumber, displayPath: ref.displayPath };
+      // 2) v4.7.1: 0-Quota SHA-256 content-fingerprint collision across differently named files
+      // (e.g. `media/images/30_local.jpg` vs `media/images/73_local.jpg`)
+      if (fpOwner && fpOwner.sceneIndex !== sceneIndex && ref.fingerprint) {
+        const fpCollisionKey = `${fpOwner.sceneIndex}|fp:${ref.fingerprint}`;
+        if (
+          params.targetIndexSet.has(sceneIndex) &&
+          !reportedCollisionKeysForScene.has(fpCollisionKey) &&
+          !reportedOwnerPairsForScene.has(fpCollisionKey)
+        ) {
+          reportedCollisionKeysForScene.add(fpCollisionKey);
+          reportedOwnerPairsForScene.add(fpCollisionKey);
+          const shortFp = shortFingerprint(ref.fingerprint);
+          const message = `Sahne #${orderNumber} (${ref.displayPath}) ile Sahne #${fpOwner.orderNumber} (${fpOwner.displayPath}) farklı dosya adlarına rağmen birebir aynı medya içeriğine sahip (içerik parmak izi ${shortFp} eşleşmesi).`;
+          duplicateIssues.push({
+            id: buildQualityIssueId({
+              sceneIndex,
+              category: 'duplicate_media',
+              source: 'deterministic',
+              evidence: message,
+            }),
+            sceneIndex,
+            orderNumber,
+            sceneTitle,
+            severity: 'high',
+            category: 'duplicate_media',
+            message,
+            description: message,
+            visualObservation: message,
+            evidence: message,
+            fixHint: `İçerik parmak izi (${shortFp}) çakışan kopya medyayı (${ref.displayPath}) Sahne #${fpOwner.orderNumber} (${fpOwner.displayPath}) dosyasından farklı, benzersiz bir görsel, video veya animasyon ile değiştirin.`,
+            source: 'deterministic',
+          });
+        }
+        continue;
+      }
+
+      const ownerRecord: DuplicateOwnerRecord = {
+        sceneIndex,
+        orderNumber,
+        displayPath: ref.displayPath,
+      };
+      if (!nameOwner) {
         for (const pKey of ref.pathKeys) {
           if (!firstSeenByPath.has(pKey)) {
             firstSeenByPath.set(pKey, ownerRecord);
@@ -1587,6 +1686,9 @@ function detectDuplicateMediaIssues(params: {
         if (!DUPLICATE_MEDIA_GENERIC_BASENAMES.has(ref.baseName) && !firstSeenByBase.has(ref.baseName)) {
           firstSeenByBase.set(ref.baseName, ownerRecord);
         }
+      }
+      if (ref.fingerprint && !firstSeenByFingerprint.has(ref.fingerprint)) {
+        firstSeenByFingerprint.set(ref.fingerprint, ownerRecord);
       }
     }
   }
@@ -4520,7 +4622,10 @@ function normalizeSearchTokens(text: string): string[] {
   return Array.from(new Set(out));
 }
 
-function collectUsedMediaKeysFromScenes(scenes: AuditTimelineScene[]): Set<string> {
+function collectUsedMediaKeysFromScenes(
+  scenes: AuditTimelineScene[],
+  projectDir?: string
+): Set<string> {
   const used = new Set<string>();
   const addKey = (raw: unknown) => {
     const str = String(raw || '').trim();
@@ -4534,6 +4639,13 @@ function collectUsedMediaKeysFromScenes(scenes: AuditTimelineScene[]): Set<strin
       if (stem.length >= 3) used.add(stem);
     }
   };
+  const addFingerprint = (raw: unknown) => {
+    if (!projectDir) return;
+    const fp = computeMediaRefFingerprint(raw, { projectDir });
+    if (fp && isFingerprintableMediaPath(fp.absPath)) {
+      used.add(fingerprintToMediaKey(fp.fingerprint));
+    }
+  };
 
   for (const rawScene of scenes) {
     const sc = rawScene as unknown as Record<string, unknown>;
@@ -4543,6 +4655,9 @@ function collectUsedMediaKeysFromScenes(scenes: AuditTimelineScene[]): Set<strin
     addKey(sc.stockId);
     addKey(sc.mediaId);
     addKey(sc.localId);
+    addFingerprint(sc.filename);
+    addFingerprint(sc.imagePath);
+    addFingerprint(sc.previewUrl);
     if (Array.isArray(sc.videoClips)) {
       for (const clip of sc.videoClips) {
         if (clip && typeof clip === 'object') {
@@ -4550,6 +4665,7 @@ function collectUsedMediaKeysFromScenes(scenes: AuditTimelineScene[]): Set<strin
           addKey(c.path);
           addKey(c.sourceFile);
           addKey(c.stockId);
+          addFingerprint(c.path);
         }
       }
     }
@@ -4561,6 +4677,7 @@ function collectUsedMediaKeysFromScenes(scenes: AuditTimelineScene[]): Set<strin
           addKey(obj.id);
           addKey(obj.filename);
           addKey(obj.filePath);
+          addFingerprint(obj.filePath);
         }
       }
     }
@@ -4569,6 +4686,7 @@ function collectUsedMediaKeysFromScenes(scenes: AuditTimelineScene[]): Set<strin
       const data = ms.data as Record<string, unknown> | undefined;
       if (data && typeof data === 'object') {
         addKey(data.imagePath);
+        addFingerprint(data.imagePath);
       }
     }
   }
@@ -4596,6 +4714,12 @@ function isLibraryItemUsedInProject(
     if (base && usedKeys.has(base)) return true;
     const stem = base.replace(/\.[a-z0-9]{2,5}$/i, '');
     if (stem.length >= 3 && usedKeys.has(stem)) return true;
+  }
+  if (item.filePath) {
+    const fp = computeMediaFileFingerprint(item.filePath);
+    if (fp && usedKeys.has(fingerprintToMediaKey(fp))) {
+      return true;
+    }
   }
   return false;
 }
@@ -4640,7 +4764,7 @@ export async function suggestCleanMediaCandidates(params: {
   const eraAnchor = params.eraAnchor ?? (await readExistingEraAnchor(projectDir));
 
   // Build project-wide zero-duplicate exclusion set (ALL scenes including current scene)
-  const usedKeys = collectUsedMediaKeysFromScenes(scenes);
+  const usedKeys = collectUsedMediaKeysFromScenes(scenes, projectDir);
 
   // Positive semantic tokens from narration + scene + era anchor
   const narrationTokens = new Set(
