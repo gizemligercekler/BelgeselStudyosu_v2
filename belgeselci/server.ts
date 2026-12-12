@@ -327,7 +327,12 @@ function runPythonScript(
   scriptPath: string,
   args: string[],
   timeoutMs = 10 * 60 * 1000,
-  options?: { signal?: AbortSignal }
+  options?: {
+    signal?: AbortSignal;
+    onSpawn?: (child: ChildProcess) => void;
+    onActivity?: () => void;
+    onExit?: (child: ChildProcess) => void;
+  }
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const candidates: Array<{ cmd: string; fullArgs: string[] }> =
     process.platform === 'win32'
@@ -351,7 +356,7 @@ function runPythonScript(
         return;
       }
       const { cmd, fullArgs } = candidates[idx];
-      let child;
+      let child: ChildProcess;
       try {
         child = spawn(cmd, fullArgs, {
           cwd: path.dirname(scriptPath),
@@ -371,9 +376,26 @@ function runPythonScript(
         return;
       }
 
+      try {
+        options?.onSpawn?.(child);
+      } catch {
+        // ignore callback errors
+      }
+
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let settled = false;
+      let exitNotified = false;
+
+      const notifyExit = () => {
+        if (exitNotified) return;
+        exitNotified = true;
+        try {
+          options?.onExit?.(child);
+        } catch {
+          // ignore callback errors
+        }
+      };
 
       const killChildTree = () => {
         try {
@@ -399,6 +421,7 @@ function runPythonScript(
         settled = true;
         clearTimeout(timer);
         killChildTree();
+        notifyExit();
         const abortErr = new Error('Python betiği iptal edildi.');
         abortErr.name = 'AbortError';
         reject(abortErr);
@@ -420,15 +443,31 @@ function runPythonScript(
         settled = true;
         cleanupListeners();
         killChildTree();
+        notifyExit();
         reject(new Error(`Python betiği zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn).`));
       }, timeoutMs);
 
-      child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+        try {
+          options?.onActivity?.();
+        } catch {
+          // ignore
+        }
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+        try {
+          options?.onActivity?.();
+        } catch {
+          // ignore
+        }
+      });
 
       child.on('error', (err: NodeJS.ErrnoException) => {
         if (settled) return;
         cleanupListeners();
+        notifyExit();
         if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
           settled = true;
           void attempt(idx + 1).then(resolve, reject);
@@ -442,6 +481,7 @@ function runPythonScript(
         if (settled) return;
         settled = true;
         cleanupListeners();
+        notifyExit();
         resolve({
           code: typeof code === 'number' ? code : 1,
           stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
@@ -588,7 +628,9 @@ export async function findExistingProjectAudioFile(projectDir: string): Promise<
   return null;
 }
 
-async function hasProjectFinalVideoOnDisk(projectDir: string): Promise<boolean> {
+const MIN_ROOT_FINAL_MP4_BYTES = 100 * 1024;
+
+export async function hasProjectFinalVideoOnDisk(projectDir: string): Promise<boolean> {
   // 1) Check output/ directory for any non-empty .mp4/.mov file
   const outputDir = resolveSafePathWithin(projectDir, 'output');
   if (outputDir) {
@@ -612,7 +654,7 @@ async function hasProjectFinalVideoOnDisk(projectDir: string): Promise<boolean> 
     }
   }
 
-  // 2) Also check standard render_v2 root output files (belgesel_1080p.mp4 / .mov)
+  // 2) Check standard render_v2 root output files (belgesel_1080p.mp4 / .mov)
   for (const fname of ['belgesel_1080p.mp4', 'belgesel_1080p.mov']) {
     const full = resolveSafePathWithin(projectDir, fname);
     if (!full) continue;
@@ -622,6 +664,26 @@ async function hasProjectFinalVideoOnDisk(projectDir: string): Promise<boolean> 
     } catch {
       // continue
     }
+  }
+
+  // 3) Check any other root *.mp4 > 100KB (excluding hidden/temp files)
+  try {
+    const rootEntries = await fsp.readdir(projectDir, { withFileTypes: true });
+    for (const entry of rootEntries) {
+      if (!entry.isFile()) continue;
+      if (entry.name.startsWith('.') || /\.tmp\.mp4$/i.test(entry.name)) continue;
+      if (path.extname(entry.name).toLowerCase() !== '.mp4') continue;
+      const full = resolveSafePathWithin(projectDir, entry.name);
+      if (!full) continue;
+      try {
+        const st = await fsp.stat(full);
+        if (st.isFile() && st.size > MIN_ROOT_FINAL_MP4_BYTES) return true;
+      } catch {
+        // continue
+      }
+    }
+  } catch {
+    // ignore unreadable project root
   }
 
   return false;
@@ -13228,6 +13290,33 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
   const jobs = new Map<string, MotionBatchJobState>();
   const abortControllers = new Map<string, AbortController>();
   const runningPromises = new Map<string, Promise<MotionBatchJobState>>();
+  const activeChildPids = new Map<string, Set<number>>();
+  const lastActivityAtBySlug = new Map<string, number>();
+
+  const registerMotionChildPid = (slug: string, pid: number | undefined) => {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
+    let set = activeChildPids.get(slug);
+    if (!set) {
+      set = new Set<number>();
+      activeChildPids.set(slug, set);
+    }
+    set.add(pid);
+    lastActivityAtBySlug.set(slug, Date.now());
+  };
+
+  const unregisterMotionChildPid = (slug: string, pid: number | undefined) => {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
+    const set = activeChildPids.get(slug);
+    if (!set) return;
+    set.delete(pid);
+    if (set.size === 0) {
+      activeChildPids.delete(slug);
+    }
+  };
+
+  const touchMotionActivity = (slug: string) => {
+    lastActivityAtBySlug.set(slug, Date.now());
+  };
 
   const defaultSceneWorker: MotionBatchSceneWorker = async ({
     projectSlug,
@@ -13395,6 +13484,9 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
 
       const pyResult = await runPythonScript(MOTION_ENGINE_SCRIPT, pyArgs, 1_800_000, {
         signal,
+        onSpawn: (child) => registerMotionChildPid(projectSlug, child.pid),
+        onActivity: () => touchMotionActivity(projectSlug),
+        onExit: (child) => unregisterMotionChildPid(projectSlug, child.pid),
       });
       if (pyResult.code !== 0) {
         const errDetail = (pyResult.stderr || pyResult.stdout || 'Bilinmeyen render hatası').trim();
@@ -13634,6 +13726,8 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
 
     const abortCtrl = new AbortController();
     abortControllers.set(rawSlug, abortCtrl);
+    activeChildPids.set(rawSlug, new Set<number>());
+    lastActivityAtBySlug.set(rawSlug, Date.now());
 
     const runPoolPromise = (async (): Promise<MotionBatchJobState> => {
       let nextIdx = 0;
@@ -13819,6 +13913,7 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
                   : emaMsPerItem * 0.68 + wallDeltaMs * 0.32;
             }
             lastCompletionMs = nowWall;
+            lastActivityAtBySlug.set(rawSlug, nowWall);
             updateProgressMetrics(task.label);
           } catch (err) {
             const isAbort =
@@ -13848,6 +13943,7 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
                   : emaMsPerItem * 0.68 + wallDeltaMs * 0.32;
             }
             lastCompletionMs = nowWall;
+            lastActivityAtBySlug.set(rawSlug, nowWall);
             updateProgressMetrics(task.label);
           } finally {
             activeLabelMap.delete(taskIdx);
@@ -13873,6 +13969,7 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
       } finally {
         abortControllers.delete(rawSlug);
         runningPromises.delete(rawSlug);
+        activeChildPids.delete(rawSlug);
         job.activeLabels = [];
         if (job.status === 'cancelled' || abortCtrl.signal.aborted) {
           job.status = 'cancelled';
@@ -13926,6 +14023,7 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
       existing.activeLabels = [];
       existing.etaSeconds = null;
       existing.finishedAt = new Date().toISOString();
+      activeChildPids.delete(rawSlug);
       if (ctrl && !ctrl.signal.aborted) {
         try {
           ctrl.abort();
@@ -13956,11 +14054,411 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
     return getStatus(rawSlug);
   }
 
+  function getActiveWatchdogTargets(): WindowsResumeWatchdogTarget[] {
+    const targets: WindowsResumeWatchdogTarget[] = [];
+    for (const [slug, job] of jobs.entries()) {
+      if (job.status !== 'running') continue;
+      const pids = sanitizeWatchdogPids(Array.from(activeChildPids.get(slug) || []));
+      targets.push({
+        key: `motion_batch:${slug}`,
+        kind: 'motion_batch',
+        projectSlug: slug,
+        status: job.status,
+        pids,
+        lastActivityAt: lastActivityAtBySlug.get(slug) ?? null,
+      });
+    }
+    return targets;
+  }
+
   return {
     startBatch,
     getStatus,
     cancelBatch,
     waitForJob,
+    getActiveWatchdogTargets,
+    touchActivity: touchMotionActivity,
+  };
+}
+
+// v4.6.2: Windows Anti-Suspend NtResumeProcess Watchdog (Pure Decision Helpers + Non-Blocking Runner)
+export const WINDOWS_RESUME_WATCHDOG_INTERVAL_MS = 15_000;
+export const WINDOWS_RESUME_WATCHDOG_STALE_MS = 35_000;
+export const WINDOWS_RESUME_WATCHDOG_COOLDOWN_MS = 30_000;
+
+export interface WindowsResumeWatchdogTarget {
+  key: string;
+  kind: 'final_render' | 'motion_batch';
+  projectSlug: string;
+  status: string;
+  pids: number[];
+  lastActivityAt: number | null;
+}
+
+export interface WindowsResumeCheckInput {
+  platform: string;
+  status: string;
+  pids: readonly number[];
+  lastActivityAt: number | null;
+  nowMs: number;
+  lastResumeAt?: number | null;
+  inFlight?: boolean;
+  staleThresholdMs?: number;
+  cooldownMs?: number;
+}
+
+export interface WindowsSuspendedResumeResult {
+  ok: boolean;
+  checkedPids: number[];
+  suspendedPids: number[];
+  resumedPids: number[];
+  errors: string[];
+}
+
+export function sanitizeWatchdogPids(pids: readonly unknown[]): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const raw of pids) {
+    const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
+    if (Number.isInteger(num) && num > 0 && num <= 0x7fffffff && !seen.has(num)) {
+      seen.add(num);
+      out.push(num);
+    }
+  }
+  return out;
+}
+
+export function shouldRunWindowsResumeCheck(input: WindowsResumeCheckInput): boolean {
+  if (input.platform !== 'win32') return false;
+  if (input.inFlight === true) return false;
+  if (input.status !== 'running') return false;
+  const validPids = sanitizeWatchdogPids(input.pids);
+  if (validPids.length === 0) return false;
+  if (typeof input.lastActivityAt !== 'number' || !Number.isFinite(input.lastActivityAt)) {
+    return false;
+  }
+  const staleThresholdMs =
+    typeof input.staleThresholdMs === 'number' && Number.isFinite(input.staleThresholdMs)
+      ? Math.max(0, input.staleThresholdMs)
+      : WINDOWS_RESUME_WATCHDOG_STALE_MS;
+  if (input.nowMs - input.lastActivityAt < staleThresholdMs) {
+    return false;
+  }
+  const cooldownMs =
+    typeof input.cooldownMs === 'number' && Number.isFinite(input.cooldownMs)
+      ? Math.max(0, input.cooldownMs)
+      : WINDOWS_RESUME_WATCHDOG_COOLDOWN_MS;
+  if (
+    typeof input.lastResumeAt === 'number' &&
+    Number.isFinite(input.lastResumeAt) &&
+    input.nowMs - input.lastResumeAt < cooldownMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function parseSuspendedResumeResult(rawStdout: string): WindowsSuspendedResumeResult {
+  const emptyFail = (errMsg: string): WindowsSuspendedResumeResult => ({
+    ok: false,
+    checkedPids: [],
+    suspendedPids: [],
+    resumedPids: [],
+    errors: errMsg ? [errMsg] : [],
+  });
+
+  if (typeof rawStdout !== 'string') {
+    return emptyFail('Geçersiz watchdog çıktısı.');
+  }
+
+  const cleaned = rawStdout
+    .replace(/^\uFEFF/, '')
+    .replace(/\x1B\[[0-9;]*[A-Za-z]/g, '')
+    .trim();
+  if (!cleaned) {
+    return emptyFail('Boş watchdog çıktısı.');
+  }
+
+  const normalizePidField = (val: unknown): number[] => {
+    if (Array.isArray(val)) return sanitizeWatchdogPids(val);
+    if (typeof val === 'number' || typeof val === 'string') return sanitizeWatchdogPids([val]);
+    return [];
+  };
+
+  const normalizeStringField = (val: unknown): string[] => {
+    if (Array.isArray(val)) {
+      return val.map((v) => String(v ?? '').trim()).filter(Boolean);
+    }
+    if (typeof val === 'string' && val.trim()) {
+      return [val.trim()];
+    }
+    return [];
+  };
+
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch {
+        return emptyFail('Watchdog JSON çıktısı ayrıştırılamadı.');
+      }
+    } else {
+      return emptyFail('Watchdog JSON çıktısı bulunamadı.');
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return emptyFail('Watchdog çıktısı JSON nesnesi değil.');
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  return {
+    ok: obj.ok !== false,
+    checkedPids: normalizePidField(obj.checkedPids),
+    suspendedPids: normalizePidField(obj.suspendedPids),
+    resumedPids: normalizePidField(obj.resumedPids),
+    errors: normalizeStringField(obj.errors),
+  };
+}
+
+export function buildWindowsSuspendResumePowerShellScript(targetPids: readonly number[]): string {
+  const safePids = sanitizeWatchdogPids(targetPids);
+  if (safePids.length === 0) {
+    return '{"ok":true,"checkedPids":[],"suspendedPids":[],"resumedPids":[],"errors":[]}';
+  }
+  const pidListExpr = safePids.join(',');
+  const csharpNativeDef =
+    'using System; using System.Runtime.InteropServices; public static class BelgeselNtResumeNative { [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId); [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr hObject); [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr ProcessHandle); }';
+
+  return [
+    "$ErrorActionPreference='SilentlyContinue'",
+    `$rootPids=@(${pidListExpr})`,
+    "$pidSet=New-Object 'System.Collections.Generic.HashSet[int]'",
+    'foreach($p in $rootPids){[void]$pidSet.Add([int]$p)}',
+    "try{$allProcs=Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name;$allowed=@('python.exe','ffmpeg.exe');$added=$true;$depth=0;while($added -and $depth -lt 2){$added=$false;$depth++;foreach($wp in $allProcs){if($wp -and $pidSet.Contains([int]$wp.ParentProcessId)){$n=([string]$wp.Name).ToLowerInvariant();if($allowed -contains $n){if($pidSet.Add([int]$wp.ProcessId)){$added=$true}}}}}}catch{}",
+    "$checkedPids=New-Object 'System.Collections.Generic.List[int]'",
+    "$suspendedPids=New-Object 'System.Collections.Generic.List[int]'",
+    "$resumedPids=New-Object 'System.Collections.Generic.List[int]'",
+    "$errors=New-Object 'System.Collections.Generic.List[string]'",
+    'foreach($tpid in $pidSet){try{$proc=[System.Diagnostics.Process]::GetProcessById($tpid);if($proc -and -not $proc.HasExited){$checkedPids.Add($tpid);$hasSusp=$false;foreach($th in $proc.Threads){try{if($th.ThreadState -eq [System.Diagnostics.ThreadState]::Wait -and $th.WaitReason -eq [System.Diagnostics.ThreadWaitReason]::Suspended){$hasSusp=$true;break}}catch{}}if($hasSusp){$suspendedPids.Add($tpid)}}}catch{}}',
+    `if($suspendedPids.Count -gt 0){try{if(-not ('BelgeselNtResumeNative' -as [type])){Add-Type -TypeDefinition '${csharpNativeDef}' -ErrorAction Stop};foreach($spid in $suspendedPids){$h=[IntPtr]::Zero;try{$h=[BelgeselNtResumeNative]::OpenProcess([uint32]0x0800,$false,[int]$spid);if($h -ne [IntPtr]::Zero){$st=[BelgeselNtResumeNative]::NtResumeProcess($h);if($st -eq 0){$resumedPids.Add($spid)}else{$errors.Add('PID '+$spid+': NtResumeProcess status='+$st)}}else{$we=[System.Runtime.InteropServices.Marshal]::GetLastWin32Error();$errors.Add('PID '+$spid+': OpenProcess err='+$we)}}catch{$errors.Add('PID '+$spid+': '+$_.Exception.Message)}finally{if($h -ne [IntPtr]::Zero){[void][BelgeselNtResumeNative]::CloseHandle($h)}}}}catch{$errors.Add('Add-Type: '+$_.Exception.Message)}}`,
+    '[PSCustomObject]@{ok=$true;checkedPids=@($checkedPids);suspendedPids=@($suspendedPids);resumedPids=@($resumedPids);errors=@($errors)}|ConvertTo-Json -Compress',
+  ].join('; ');
+}
+
+export function runWindowsSuspendedProcessResume(
+  targetPids: readonly number[],
+  timeoutMs = 12_000
+): Promise<WindowsSuspendedResumeResult> {
+  const safePids = sanitizeWatchdogPids(targetPids);
+  if (process.platform !== 'win32' || safePids.length === 0) {
+    return Promise.resolve({
+      ok: true,
+      checkedPids: [],
+      suspendedPids: [],
+      resumedPids: [],
+      errors: [],
+    });
+  }
+
+  const psScript = buildWindowsSuspendResumePowerShellScript(safePids);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: WindowsSuspendedResumeResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    let child: ChildProcess;
+    try {
+      child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      finish({
+        ok: false,
+        checkedPids: [],
+        suspendedPids: [],
+        resumedPids: [],
+        errors: [err instanceof Error ? err.message : String(err)],
+      });
+      return;
+    }
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish({
+        ok: false,
+        checkedPids: [],
+        suspendedPids: [],
+        resumedPids: [],
+        errors: ['PowerShell watchdog zaman aşımı.'],
+      });
+    }, Math.max(1_000, timeoutMs));
+    timer.unref?.();
+
+    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      finish({
+        ok: false,
+        checkedPids: [],
+        suspendedPids: [],
+        resumedPids: [],
+        errors: [err.message || 'PowerShell başlatılamadı.'],
+      });
+    });
+
+    child.on('close', () => {
+      clearTimeout(timer);
+      const stdoutText = Buffer.concat(stdoutChunks).toString('utf-8');
+      const parsed = parseSuspendedResumeResult(stdoutText);
+      if (!parsed.ok && parsed.errors.length === 0) {
+        const stderrText = Buffer.concat(stderrChunks).toString('utf-8').trim();
+        if (stderrText) {
+          parsed.errors.push(stderrText.slice(0, 300));
+        }
+      }
+      finish(parsed);
+    });
+  });
+}
+
+export function createWindowsAntiSuspendWatchdog(deps: {
+  platform?: string;
+  intervalMs?: number;
+  staleThresholdMs?: number;
+  cooldownMs?: number;
+  nowFn?: () => number;
+  getTargets: () => WindowsResumeWatchdogTarget[];
+  isTargetStillRunning: (target: WindowsResumeWatchdogTarget) => boolean;
+  onResumed: (target: WindowsResumeWatchdogTarget, resumedPids: number[], message: string) => void;
+  resumeRunner?: (targetPids: readonly number[]) => Promise<WindowsSuspendedResumeResult>;
+}) {
+  const platform = deps.platform ?? process.platform;
+  const intervalMs = deps.intervalMs ?? WINDOWS_RESUME_WATCHDOG_INTERVAL_MS;
+  const staleThresholdMs = deps.staleThresholdMs ?? WINDOWS_RESUME_WATCHDOG_STALE_MS;
+  const cooldownMs = deps.cooldownMs ?? WINDOWS_RESUME_WATCHDOG_COOLDOWN_MS;
+  const nowFn = deps.nowFn ?? (() => Date.now());
+  const resumeRunner = deps.resumeRunner ?? runWindowsSuspendedProcessResume;
+
+  let inFlight = false;
+  let stopped = false;
+  const lastResumeAtByPid = new Map<number, number>();
+
+  const isPidOnCooldown = (pid: number, nowMs: number): boolean => {
+    const lastAt = lastResumeAtByPid.get(pid);
+    return typeof lastAt === 'number' && Number.isFinite(lastAt) && nowMs - lastAt < cooldownMs;
+  };
+
+  const pruneCooldownMap = (nowMs: number): void => {
+    if (lastResumeAtByPid.size <= 64) return;
+    const expireAfter = Math.max(cooldownMs * 2, 60_000);
+    for (const [pid, ts] of lastResumeAtByPid.entries()) {
+      if (nowMs - ts >= expireAfter) {
+        lastResumeAtByPid.delete(pid);
+      }
+    }
+  };
+
+  async function tick(): Promise<void> {
+    if (stopped || platform !== 'win32' || inFlight) return;
+
+    const nowMs = nowFn();
+    pruneCooldownMap(nowMs);
+    const rawTargets = deps.getTargets();
+    const eligibleEntries: Array<{ target: WindowsResumeWatchdogTarget; pids: number[] }> = [];
+
+    for (const target of rawTargets) {
+      const candidatePids = sanitizeWatchdogPids(target.pids).filter(
+        (pid) => !isPidOnCooldown(pid, nowMs)
+      );
+      if (
+        shouldRunWindowsResumeCheck({
+          platform,
+          status: target.status,
+          pids: candidatePids,
+          lastActivityAt: target.lastActivityAt,
+          nowMs,
+          lastResumeAt: null,
+          inFlight,
+          staleThresholdMs,
+          cooldownMs,
+        })
+      ) {
+        eligibleEntries.push({ target, pids: candidatePids });
+      }
+    }
+
+    if (eligibleEntries.length === 0) return;
+
+    inFlight = true;
+    try {
+      for (const { target, pids } of eligibleEntries) {
+        if (stopped || !deps.isTargetStillRunning(target)) continue;
+        const result = await resumeRunner(pids);
+        if (stopped || !deps.isTargetStillRunning(target)) continue;
+        if (result.resumedPids.length > 0) {
+          const resumedAt = nowFn();
+          const eligibleSet = new Set(pids);
+          let matchedRootPid = false;
+          for (const rpid of result.resumedPids) {
+            lastResumeAtByPid.set(rpid, resumedAt);
+            if (eligibleSet.has(rpid)) matchedRootPid = true;
+          }
+          // If only a child process (e.g. ffmpeg.exe) was resumed under a single root PID,
+          // apply cooldown to that root PID too so the same tree isn't re-probed immediately.
+          if (!matchedRootPid && pids.length === 1) {
+            lastResumeAtByPid.set(pids[0], resumedAt);
+          }
+          const pidText = result.resumedPids.join(', ');
+          const msg = `[WATCHDOG-RESUME] Windows tarafından askıya alınan süreç otomatik uyandırıldı (PID: ${pidText})`;
+          deps.onResumed(target, result.resumedPids, msg);
+        }
+      }
+    } catch {
+      // Watchdog must never crash server
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  let timer: ReturnType<typeof setInterval> | null = null;
+  if (platform === 'win32') {
+    timer = setInterval(() => {
+      void tick();
+    }, intervalMs);
+    timer.unref?.();
+  }
+
+  function stop(): void {
+    stopped = true;
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    tick,
+    stop,
+    isInFlight: () => inFlight,
   };
 }
 
@@ -30592,11 +31090,63 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     });
   }
 
+  // v4.6.2: Windows Anti-Suspend NtResumeProcess Bekçisi (Yalnızca win32 & status === 'running')
+  const windowsAntiSuspendWatchdog = createWindowsAntiSuspendWatchdog({
+    getTargets: () => {
+      const targets: WindowsResumeWatchdogTarget[] = [];
+      for (const [slug, job] of finalRenderJobs.entries()) {
+        if (job.status !== 'running') continue;
+        const pid = finalRenderProcesses.get(slug)?.pid;
+        if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+          targets.push({
+            key: `final_render:${slug}`,
+            kind: 'final_render',
+            projectSlug: slug,
+            status: job.status,
+            pids: [pid],
+            lastActivityAt: job.lastLogAt,
+          });
+        }
+      }
+      targets.push(...motionBatchManager.getActiveWatchdogTargets());
+      return targets;
+    },
+    isTargetStillRunning: (target) => {
+      if (target.kind === 'final_render') {
+        const job = finalRenderJobs.get(target.projectSlug);
+        return Boolean(job && job.status === 'running');
+      }
+      return motionBatchManager.getStatus(target.projectSlug).status === 'running';
+    },
+    onResumed: (target, resumedPids, message) => {
+      if (target.kind === 'final_render') {
+        const job = finalRenderJobs.get(target.projectSlug);
+        if (job && job.status === 'running') {
+          job.lastLogAt = Date.now();
+          job.logs.push(message);
+          if (job.logs.length > MAX_FINAL_RENDER_LOG_LINES) {
+            job.logs = job.logs.slice(-MAX_FINAL_RENDER_LOG_LINES);
+          }
+        }
+      } else if (target.kind === 'motion_batch') {
+        motionBatchManager.touchActivity(target.projectSlug);
+      }
+      studioLogger.warn('watchdog-resume', message, {
+        projectSlug: target.projectSlug,
+        kind: target.kind,
+        resumedPids,
+      });
+    },
+  });
+
   const server = app.listen(PORT, HOST, () => {
     studioLogger.apiOk(
       'server',
       `Belgesel Kurgu Asistanı hazır → http://${HOST}:${PORT} (log: ${studioLogger.getTodayLogFileRelative()})`
     );
+  });
+  server.on('close', () => {
+    windowsAntiSuspendWatchdog.stop();
   });
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err?.code === 'EADDRINUSE') {

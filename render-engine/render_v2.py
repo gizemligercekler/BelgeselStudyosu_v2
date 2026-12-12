@@ -57,9 +57,50 @@ WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_AWAYMODE_REQUIRED = 0x00000040
+POWER_REQUEST_CONTEXT_VERSION = 0
+POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x1
+POWER_REQUEST_SYSTEM_REQUIRED = 1
+POWER_REQUEST_EXECUTION_REQUIRED = 3
+PROCESS_POWER_THROTTLING_INFO_CLASS = 4
+PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+_INVALID_HANDLE_VALUES = frozenset({None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF})
 DEFAULT_RUN_CMD_TIMEOUT_SEC = 600.0
 DEFAULT_FFPROBE_TIMEOUT_SEC = 60.0
 DEFAULT_LOUDNORM_TIMEOUT_SEC = 600.0
+
+
+class _ReasonContextDetailed(ctypes.Structure):
+    _fields_ = [
+        ("LocalizedReasonModule", ctypes.c_void_p),
+        ("LocalizedReasonId", ctypes.c_uint32),
+        ("ReasonStringCount", ctypes.c_uint32),
+        ("ReasonStrings", ctypes.c_void_p),
+    ]
+
+
+class _ReasonContextUnion(ctypes.Union):
+    _fields_ = [
+        ("Detailed", _ReasonContextDetailed),
+        ("SimpleReasonString", ctypes.c_wchar_p),
+    ]
+
+
+class REASON_CONTEXT(ctypes.Structure):
+    _anonymous_ = ("Reason",)
+    _fields_ = [
+        ("Version", ctypes.c_uint32),
+        ("Flags", ctypes.c_uint32),
+        ("Reason", _ReasonContextUnion),
+    ]
+
+
+class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", ctypes.c_uint32),
+        ("ControlMask", ctypes.c_uint32),
+        ("StateMask", ctypes.c_uint32),
+    ]
 
 
 def get_subprocess_priority_kwargs(platform_name: str | None = None) -> dict[str, int]:
@@ -72,31 +113,59 @@ def get_subprocess_priority_kwargs(platform_name: str | None = None) -> dict[str
 
 class WindowsRenderAwakeGuard:
     """
-    v4.5.4 Windows Uyku & Modern Standby Suspend Kalkani (Saf stdlib ctypes).
+    v4.6.2 3-Katmanli Windows Uyku & Modern Standby Anti-Suspend Kalkani (Saf stdlib ctypes).
 
-    Uzun sureli penceresiz (CREATE_NO_WINDOW) final render sirasinda Windows 11
-    Modern Standby / Desktop Activity Moderator (DAM) tarafindan python.exe
-    surecinin WaitReason=Suspended durumuna dondurulmasını engeller.
-    Ekranin dinlenmesine izin verir; yalnizca sistemi ve render surecini uyanik tutar.
+    Katman A: SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+              + 45 sn heartbeat.
+    Katman B: PowerCreateRequest + PowerSetRequest(PowerRequestExecutionRequired=3,
+              PowerRequestSystemRequired=1) — Windows 11 DAM/Modern Standby surec dondurmasini engeller.
+    Katman C: SetProcessInformation(ProcessPowerThrottling=4, ControlMask=1, StateMask=0)
+              — EcoQoS / Efficiency Mode kisitlamasini devre disi birakir.
     """
 
     ES_CONTINUOUS = ES_CONTINUOUS
     ES_SYSTEM_REQUIRED = ES_SYSTEM_REQUIRED
     ES_AWAYMODE_REQUIRED = ES_AWAYMODE_REQUIRED
+    POWER_REQUEST_CONTEXT_VERSION = POWER_REQUEST_CONTEXT_VERSION
+    POWER_REQUEST_CONTEXT_SIMPLE_STRING = POWER_REQUEST_CONTEXT_SIMPLE_STRING
+    POWER_REQUEST_SYSTEM_REQUIRED = POWER_REQUEST_SYSTEM_REQUIRED
+    POWER_REQUEST_EXECUTION_REQUIRED = POWER_REQUEST_EXECUTION_REQUIRED
+    PROCESS_POWER_THROTTLING_INFO_CLASS = PROCESS_POWER_THROTTLING_INFO_CLASS
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION = PROCESS_POWER_THROTTLING_CURRENT_VERSION
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
 
     def __init__(
         self,
         platform_name: str | None = None,
         set_state_fn: Callable[[int], int] | None = None,
         heartbeat_interval_sec: float = 45.0,
+        power_api: object | None = None,
+        throttling_api: object | None = None,
+        reason_text: str = "Belgesel Studyosu Active Render",
     ) -> None:
         self._platform = platform_name if platform_name is not None else sys.platform
         self._set_state_fn = set_state_fn
         self._heartbeat_interval_sec = max(0.001, float(heartbeat_interval_sec))
+        self._power_api = power_api
+        self._throttling_api = throttling_api
+        self._reason_text = str(reason_text or "Belgesel Studyosu Active Render")
         self._resolved_fn: Callable[[int], int] | None = None
+        self._resolved_power_api: tuple[
+            Callable[..., object],
+            Callable[..., object],
+            Callable[..., object] | None,
+            Callable[..., object] | None,
+        ] | None = None
+        self._power_request_handle: object | None = None
+        self._active_power_request_types: list[int] = []
+        self._reason_ctx_ref: REASON_CONTEXT | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._active = False
+        self._execution_state_active = False
+        self._power_request_active = False
+        self._eco_qos_disabled = False
+        self._active_layers: tuple[str, ...] = ()
         self._mode_label = ""
 
     @property
@@ -104,8 +173,40 @@ class WindowsRenderAwakeGuard:
         return self._active
 
     @property
+    def execution_state_active(self) -> bool:
+        return self._execution_state_active
+
+    @property
+    def power_request_active(self) -> bool:
+        return self._power_request_active
+
+    @property
+    def eco_qos_disabled(self) -> bool:
+        return self._eco_qos_disabled
+
+    @property
+    def active_layers(self) -> tuple[str, ...]:
+        return self._active_layers
+
+    @property
     def thread(self) -> threading.Thread | None:
         return self._thread
+
+    @staticmethod
+    def _lookup_api_member(api_obj: object, *names: str):
+        for name in names:
+            if isinstance(api_obj, dict):
+                val = api_obj.get(name)
+            else:
+                val = getattr(api_obj, name, None)
+            if callable(val):
+                return val
+        return None
+
+    @staticmethod
+    def _is_valid_handle(handle: object) -> bool:
+        raw = handle.value if isinstance(handle, ctypes.c_void_p) else handle
+        return raw not in _INVALID_HANDLE_VALUES
 
     def _resolve_set_state_fn(self) -> Callable[[int], int]:
         if self._set_state_fn is not None:
@@ -119,6 +220,97 @@ class WindowsRenderAwakeGuard:
             pass
         return fn
 
+    def _resolve_power_api(
+        self,
+    ) -> tuple[
+        Callable[..., object],
+        Callable[..., object],
+        Callable[..., object] | None,
+        Callable[..., object] | None,
+    ] | None:
+        if self._power_api is not None:
+            create_fn = self._lookup_api_member(
+                self._power_api, "PowerCreateRequest", "create_request"
+            )
+            set_fn = self._lookup_api_member(
+                self._power_api, "PowerSetRequest", "set_request"
+            )
+            clear_fn = self._lookup_api_member(
+                self._power_api, "PowerClearRequest", "clear_request"
+            )
+            close_fn = self._lookup_api_member(
+                self._power_api, "CloseHandle", "close_handle"
+            )
+            if create_fn is None or set_fn is None:
+                return None
+            return (create_fn, set_fn, clear_fn, close_fn)
+
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            create_fn = getattr(kernel32, "PowerCreateRequest", None)
+            set_fn = getattr(kernel32, "PowerSetRequest", None)
+            clear_fn = getattr(kernel32, "PowerClearRequest", None)
+            close_fn = getattr(kernel32, "CloseHandle", None)
+            if create_fn is None or set_fn is None:
+                return None
+            try:
+                create_fn.argtypes = [ctypes.POINTER(REASON_CONTEXT)]
+                create_fn.restype = ctypes.c_void_p
+                set_fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                set_fn.restype = ctypes.c_int
+                if clear_fn is not None:
+                    clear_fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                    clear_fn.restype = ctypes.c_int
+                if close_fn is not None:
+                    close_fn.argtypes = [ctypes.c_void_p]
+                    close_fn.restype = ctypes.c_int
+            except Exception:
+                pass
+            return (create_fn, set_fn, clear_fn, close_fn)
+        except Exception:
+            return None
+
+    def _resolve_throttling_api(
+        self,
+    ) -> tuple[Callable[[], object], Callable[..., object]] | None:
+        if self._throttling_api is not None:
+            if callable(self._throttling_api):
+                return (lambda: -1, self._throttling_api)
+            set_info_fn = self._lookup_api_member(
+                self._throttling_api, "SetProcessInformation", "set_process_information"
+            )
+            if set_info_fn is None:
+                return None
+            get_proc_fn = (
+                self._lookup_api_member(
+                    self._throttling_api, "GetCurrentProcess", "get_current_process"
+                )
+                or (lambda: -1)
+            )
+            return (get_proc_fn, set_info_fn)
+
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            get_proc_fn = getattr(kernel32, "GetCurrentProcess", None)
+            set_info_fn = getattr(kernel32, "SetProcessInformation", None)
+            if get_proc_fn is None or set_info_fn is None:
+                return None
+            try:
+                get_proc_fn.argtypes = []
+                get_proc_fn.restype = ctypes.c_void_p
+                set_info_fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                ]
+                set_info_fn.restype = ctypes.c_int
+            except Exception:
+                pass
+            return (get_proc_fn, set_info_fn)
+        except Exception:
+            return None
+
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.wait(self._heartbeat_interval_sec):
             fn = self._resolved_fn
@@ -131,14 +323,23 @@ class WindowsRenderAwakeGuard:
 
     def __enter__(self) -> "WindowsRenderAwakeGuard":
         self._active = False
+        self._execution_state_active = False
+        self._power_request_active = False
+        self._eco_qos_disabled = False
+        self._active_layers = ()
         self._mode_label = ""
         self._resolved_fn = None
+        self._resolved_power_api = None
+        self._power_request_handle = None
+        self._active_power_request_types = []
+        self._reason_ctx_ref = None
         self._thread = None
         self._stop_event.clear()
 
         if self._platform != "win32":
             return self
 
+        # Katman A: SetThreadExecutionState + 45 sn heartbeat
         try:
             fn = self._resolve_set_state_fn()
             self._resolved_fn = fn
@@ -147,37 +348,102 @@ class WindowsRenderAwakeGuard:
             )
             res = fn(primary_flags)
             if res:
-                self._active = True
+                self._execution_state_active = True
                 self._mode_label = "ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED"
             else:
                 fallback_flags = self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED
                 fallback_res = fn(fallback_flags)
                 if fallback_res:
-                    self._active = True
+                    self._execution_state_active = True
                     self._mode_label = "ES_SYSTEM_REQUIRED"
-                else:
-                    print(
-                        "[POWER] Uyarı: Windows uyku/suspend kalkanı etkinleştirilemedi "
-                        "(SetThreadExecutionState=0); render devam ediyor.",
-                        flush=True,
-                    )
-                    return self
+            if self._execution_state_active:
+                self._thread = threading.Thread(
+                    target=self._heartbeat_loop,
+                    name="WindowsRenderAwakeGuard",
+                    daemon=True,
+                )
+                self._thread.start()
+        except Exception:
+            self._execution_state_active = False
+            self._resolved_fn = None
 
-            self._thread = threading.Thread(
-                target=self._heartbeat_loop,
-                name="WindowsRenderAwakeGuard",
-                daemon=True,
-            )
-            self._thread.start()
+        # Katman B: PowerCreateRequest + PowerSetRequest (ExecutionRequired & SystemRequired)
+        try:
+            power_fns = self._resolve_power_api()
+            if power_fns is not None:
+                create_fn, set_fn, _clear_fn, close_fn = power_fns
+                self._resolved_power_api = power_fns
+                ctx = REASON_CONTEXT()
+                ctx.Version = self.POWER_REQUEST_CONTEXT_VERSION
+                ctx.Flags = self.POWER_REQUEST_CONTEXT_SIMPLE_STRING
+                ctx.SimpleReasonString = ctypes.c_wchar_p(self._reason_text)
+                self._reason_ctx_ref = ctx
+                handle = create_fn(ctypes.byref(ctx))
+                if self._is_valid_handle(handle):
+                    applied_types: list[int] = []
+                    for req_type in (
+                        self.POWER_REQUEST_EXECUTION_REQUIRED,
+                        self.POWER_REQUEST_SYSTEM_REQUIRED,
+                    ):
+                        try:
+                            if set_fn(handle, req_type):
+                                applied_types.append(req_type)
+                        except Exception:
+                            pass
+                    if applied_types:
+                        self._power_request_handle = handle
+                        self._active_power_request_types = applied_types
+                        self._power_request_active = True
+                    elif close_fn is not None:
+                        try:
+                            close_fn(handle)
+                        except Exception:
+                            pass
+        except Exception:
+            self._power_request_active = False
+
+        # Katman C: SetProcessInformation (ProcessPowerThrottling EcoQoS-OFF)
+        try:
+            throttling_fns = self._resolve_throttling_api()
+            if throttling_fns is not None:
+                get_proc_fn, set_info_fn = throttling_fns
+                proc_handle = get_proc_fn()
+                state = PROCESS_POWER_THROTTLING_STATE(
+                    Version=self.PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask=self.PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    StateMask=0,
+                )
+                if set_info_fn(
+                    proc_handle,
+                    self.PROCESS_POWER_THROTTLING_INFO_CLASS,
+                    ctypes.byref(state),
+                    ctypes.sizeof(state),
+                ):
+                    self._eco_qos_disabled = True
+        except Exception:
+            self._eco_qos_disabled = False
+
+        layers: list[str] = []
+        if self._execution_state_active:
+            layers.append("ExecutionState")
+        if self._power_request_active:
+            if self.POWER_REQUEST_EXECUTION_REQUIRED in self._active_power_request_types:
+                layers.append("PowerRequestExecutionRequired")
+            if self.POWER_REQUEST_SYSTEM_REQUIRED in self._active_power_request_types:
+                layers.append("PowerRequestSystemRequired")
+        if self._eco_qos_disabled:
+            layers.append("EcoQoS-OFF")
+
+        self._active_layers = tuple(layers)
+        self._active = len(layers) > 0
+        if self._active:
             print(
-                f"[POWER] Windows uyku/suspend kalkanı aktif ({self._mode_label})",
+                f"[POWER] Windows anti-suspend kalkanı aktif ({' + '.join(layers)})",
                 flush=True,
             )
-        except Exception as exc:
-            self._active = False
-            self._resolved_fn = None
+        else:
             print(
-                f"[POWER] Uyarı: Windows uyku/suspend kalkanı başlatılamadı ({exc}); "
+                "[POWER] Uyarı: Windows anti-suspend kalkanı etkinleştirilemedi; "
                 "render devam ediyor.",
                 flush=True,
             )
@@ -190,18 +456,50 @@ class WindowsRenderAwakeGuard:
                 self._thread.join(timeout=2.0)
             except Exception:
                 pass
+            self._thread = None
 
-        if self._active and self._resolved_fn is not None:
+        cleaned_any = False
+
+        # Katman B temizligi: PowerClearRequest + CloseHandle (istisna/iptal durumunda bile)
+        if self._power_request_handle is not None and self._resolved_power_api is not None:
+            _create_fn, _set_fn, clear_fn, close_fn = self._resolved_power_api
+            handle = self._power_request_handle
+            req_types = list(self._active_power_request_types)
+            self._power_request_handle = None
+            self._active_power_request_types = []
+            self._power_request_active = False
+            if clear_fn is not None:
+                for req_type in reversed(req_types):
+                    try:
+                        clear_fn(handle, req_type)
+                    except Exception:
+                        pass
+            if close_fn is not None:
+                try:
+                    close_fn(handle)
+                except Exception:
+                    pass
+            cleaned_any = True
+
+        # Katman A temizligi: SetThreadExecutionState(ES_CONTINUOUS)
+        if self._execution_state_active and self._resolved_fn is not None:
             try:
                 self._resolved_fn(self.ES_CONTINUOUS)
-                print("[POWER] Windows güç yönetimi normale döndürüldü.", flush=True)
+                cleaned_any = True
             except Exception as exc:
                 print(
                     f"[POWER] Uyarı: Windows güç yönetimi normale döndürülemedi ({exc}).",
                     flush=True,
                 )
             finally:
-                self._active = False
+                self._execution_state_active = False
+
+        if cleaned_any:
+            print("[POWER] Windows güç yönetimi normale döndürüldü.", flush=True)
+
+        self._active = False
+        self._eco_qos_disabled = False
+        self._reason_ctx_ref = None
         return False
 
 
@@ -3945,10 +4243,10 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
             ["-c:v", "h264_videotoolbox", "-q:v", "65", "-profile:v", "high", "-pix_fmt", "yuv420p"],
         ),
         (
-            "Intel GPU (h264_qsv Q19 LA 14M)",
+            "Intel GPU (h264_qsv Q22 LA 14M)",
             [
                 "-c:v", "h264_qsv",
-                "-global_quality", "19",
+                "-global_quality", "22",
                 "-look_ahead", "1",
                 "-maxrate", "14M",
                 "-bufsize", "28M",
@@ -3958,10 +4256,10 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
             ],
         ),
         (
-            "Intel GPU (h264_qsv Q19 14M)",
+            "Intel GPU (h264_qsv Q22 14M)",
             [
                 "-c:v", "h264_qsv",
-                "-global_quality", "19",
+                "-global_quality", "22",
                 "-maxrate", "14M",
                 "-bufsize", "28M",
                 "-preset", "faster",
