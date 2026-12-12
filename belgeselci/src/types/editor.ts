@@ -1157,6 +1157,7 @@ export interface YoutubePackagerPromptResponse {
   estimatedPromptTokens: number;
   projectTitle: string;
   coldOpenSummary: string;
+  contentBrief?: string;
   chaptersResult: Omit<YoutubeChaptersResponse, 'ok'>;
 }
 

@@ -4651,6 +4651,7 @@ export async function revertQaBatchFixApi(payload: {
 }
 
 export interface YoutubePackagerClientPayload {
+  projectSlug?: string;
   projectTitle?: string;
   scenes: Array<{
     id?: string | number;
@@ -4659,6 +4660,11 @@ export interface YoutubePackagerClientPayload {
     durationSec?: number;
     text?: string;
     title?: string;
+    cleanTitle?: string;
+    matchedExcerpt?: string;
+    transcriptSnippet?: string;
+    era?: string;
+    chapter?: string | number;
     isChapterStart?: boolean;
     chapterTitle?: string;
   }>;
@@ -4674,6 +4680,18 @@ export interface YoutubePackagerClientPayload {
   }>;
   coldOpenSummary?: string;
   focusNote?: string;
+  transcriptSegments?: Array<{
+    start?: number;
+    end?: number;
+    text?: string;
+  }>;
+  scriptText?: string;
+  eraAnchor?: {
+    genre?: string;
+    era?: string;
+    region?: string;
+    timelineEras?: Array<{ label?: string; era?: string; region?: string }>;
+  } | null;
 }
 
 export async function computeYoutubeChaptersApi(

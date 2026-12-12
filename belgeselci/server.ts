@@ -158,9 +158,12 @@ import {
   YOUTUBE_PACKAGER_NEON_HIGH_SUGGESTION,
   YOUTUBE_PACKAGER_NOTES_MAX_CHARS,
   type ComputeYoutubeChaptersOptions,
+  type YoutubePackagerEraAnchorInput,
   type YoutubePackagerLlmInvoker,
   type YoutubePackagerSceneInput,
+  type YoutubePackagerTranscriptSegment,
 } from './server/youtubePackager.ts';
+import { createOfflineManualHandler } from './server/manualRoute.ts';
 import {
   buildVideoDirectorPrompt,
   generateVideoJobsWithAi,
@@ -28643,6 +28646,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   // =========================================================================
   const parseYoutubePackagerBody = (rawBody: unknown) => {
     const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as {
+      projectSlug?: unknown;
       projectTitle?: unknown;
       scenes?: unknown;
       introEnabled?: unknown;
@@ -28653,7 +28657,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       coldOpenLabel?: unknown;
       coldOpenSummary?: unknown;
       focusNote?: unknown;
+      transcript?: unknown;
+      transcriptSegments?: unknown;
+      scriptText?: unknown;
+      eraAnchor?: unknown;
     };
+
+    const rawSlug = typeof body.projectSlug === 'string' ? body.projectSlug.trim() : '';
+    const projectSlug = rawSlug && isValidProjectSlug(rawSlug) ? rawSlug : '';
 
     const scenes: YoutubePackagerSceneInput[] = Array.isArray(body.scenes)
       ? body.scenes
@@ -28666,6 +28677,21 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             durationSec: typeof item.durationSec === 'number' ? item.durationSec : undefined,
             text: typeof item.text === 'string' ? item.text.slice(0, 1500) : undefined,
             title: typeof item.title === 'string' ? item.title.slice(0, 200) : undefined,
+            cleanTitle:
+              typeof item.cleanTitle === 'string' ? item.cleanTitle.slice(0, 200) : undefined,
+            matchedExcerpt:
+              typeof item.matchedExcerpt === 'string'
+                ? item.matchedExcerpt.slice(0, 1500)
+                : undefined,
+            transcriptSnippet:
+              typeof item.transcriptSnippet === 'string'
+                ? item.transcriptSnippet.slice(0, 1500)
+                : undefined,
+            era: typeof item.era === 'string' ? item.era.slice(0, 160) : undefined,
+            chapter:
+              typeof item.chapter === 'string' || typeof item.chapter === 'number'
+                ? item.chapter
+                : undefined,
             isChapterStart: Boolean(item.isChapterStart ?? item.is_chapter_start),
             chapterTitle:
               typeof item.chapterTitle === 'string'
@@ -28690,6 +28716,65 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .filter((item) => Number.isFinite(item.startSec))
       : undefined;
 
+    const rawTranscriptArr: unknown[] = Array.isArray(body.transcriptSegments)
+      ? body.transcriptSegments
+      : Array.isArray(body.transcript)
+        ? body.transcript
+        : body.transcript &&
+            typeof body.transcript === 'object' &&
+            Array.isArray((body.transcript as { segments?: unknown[] }).segments)
+          ? (body.transcript as { segments: unknown[] }).segments
+          : [];
+
+    const transcriptSegments: YoutubePackagerTranscriptSegment[] = rawTranscriptArr
+      .slice(0, 6000)
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => ({
+        start:
+          typeof item.start === 'number' && Number.isFinite(item.start)
+            ? item.start
+            : typeof item.startSec === 'number' && Number.isFinite(item.startSec)
+              ? item.startSec
+              : undefined,
+        end:
+          typeof item.end === 'number' && Number.isFinite(item.end)
+            ? item.end
+            : typeof item.endSec === 'number' && Number.isFinite(item.endSec)
+              ? item.endSec
+              : undefined,
+        text: typeof item.text === 'string' ? item.text.slice(0, 1000) : undefined,
+      }))
+      .filter((item) => Boolean(item.text && item.text.trim()));
+
+    const scriptText =
+      typeof body.scriptText === 'string'
+        ? body.scriptText.slice(0, 60_000)
+        : typeof body.transcript === 'string'
+          ? body.transcript.slice(0, 60_000)
+          : '';
+
+    const rawEra =
+      body.eraAnchor && typeof body.eraAnchor === 'object'
+        ? (body.eraAnchor as Record<string, unknown>)
+        : null;
+    const eraAnchor: YoutubePackagerEraAnchorInput | null = rawEra
+      ? {
+          genre: typeof rawEra.genre === 'string' ? rawEra.genre.slice(0, 140) : undefined,
+          era: typeof rawEra.era === 'string' ? rawEra.era.slice(0, 180) : undefined,
+          region: typeof rawEra.region === 'string' ? rawEra.region.slice(0, 160) : undefined,
+          timelineEras: Array.isArray(rawEra.timelineEras)
+            ? rawEra.timelineEras
+                .slice(0, 12)
+                .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+                .map((t) => ({
+                  label: typeof t.label === 'string' ? t.label.slice(0, 100) : undefined,
+                  era: typeof t.era === 'string' ? t.era.slice(0, 120) : undefined,
+                  region: typeof t.region === 'string' ? t.region.slice(0, 100) : undefined,
+                }))
+            : undefined,
+        }
+      : null;
+
     const chapterOptions: ComputeYoutubeChaptersOptions = {
       introEnabled: body.introEnabled !== false,
       introPlacement: typeof body.introPlacement === 'string' ? body.introPlacement : 'start',
@@ -28706,6 +28791,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     };
 
     return {
+      projectSlug,
       projectTitle: typeof body.projectTitle === 'string' ? body.projectTitle.trim().slice(0, 260) : '',
       scenes,
       chapterOptions,
@@ -28714,7 +28800,93 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         typeof body.focusNote === 'string'
           ? body.focusNote.slice(0, YOUTUBE_PACKAGER_NOTES_MAX_CHARS)
           : '',
+      transcriptSegments,
+      scriptText,
+      eraAnchor,
     };
+  };
+
+  const enrichYoutubePackagerFromProjectDisk = async (
+    parsed: ReturnType<typeof parseYoutubePackagerBody>
+  ): Promise<{
+    transcriptSegments: YoutubePackagerTranscriptSegment[];
+    eraAnchor: YoutubePackagerEraAnchorInput | null;
+  }> => {
+    let transcriptSegments = parsed.transcriptSegments;
+    let eraAnchor = parsed.eraAnchor;
+
+    if (!parsed.projectSlug || !isValidProjectSlug(parsed.projectSlug)) {
+      return { transcriptSegments, eraAnchor };
+    }
+    const projectDir = resolveSafePathWithin(PROJECTS_ROOT, parsed.projectSlug);
+    if (!projectDir) {
+      return { transcriptSegments, eraAnchor };
+    }
+
+    if (!eraAnchor) {
+      const anchorPath = resolveSafePathWithin(projectDir, 'era_anchor.json');
+      if (anchorPath && fs.existsSync(anchorPath)) {
+        try {
+          const raw = JSON.parse(await fsp.readFile(anchorPath, 'utf-8')) as Record<string, unknown>;
+          if (raw && typeof raw === 'object') {
+            eraAnchor = {
+              genre: typeof raw.genre === 'string' ? raw.genre.slice(0, 140) : undefined,
+              era: typeof raw.era === 'string' ? raw.era.slice(0, 180) : undefined,
+              region: typeof raw.region === 'string' ? raw.region.slice(0, 160) : undefined,
+              timelineEras: Array.isArray(raw.timelineEras)
+                ? raw.timelineEras
+                    .slice(0, 12)
+                    .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+                    .map((t) => ({
+                      label: typeof t.label === 'string' ? t.label.slice(0, 100) : undefined,
+                      era: typeof t.era === 'string' ? t.era.slice(0, 120) : undefined,
+                      region: typeof t.region === 'string' ? t.region.slice(0, 100) : undefined,
+                    }))
+                : undefined,
+            };
+          }
+        } catch {
+          // ignore unreadable era_anchor.json
+        }
+      }
+    }
+
+    if (transcriptSegments.length === 0) {
+      const transcriptPath = resolveSafePathWithin(projectDir, 'transcript.json');
+      if (transcriptPath && fs.existsSync(transcriptPath)) {
+        try {
+          const raw = JSON.parse(await fsp.readFile(transcriptPath, 'utf-8')) as unknown;
+          const rawArr: unknown[] = Array.isArray(raw)
+            ? raw
+            : raw && typeof raw === 'object' && Array.isArray((raw as { segments?: unknown[] }).segments)
+              ? (raw as { segments: unknown[] }).segments
+              : [];
+          transcriptSegments = rawArr
+            .slice(0, 6000)
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+              start:
+                typeof item.start === 'number' && Number.isFinite(item.start)
+                  ? item.start
+                  : typeof item.startSec === 'number' && Number.isFinite(item.startSec)
+                    ? item.startSec
+                    : undefined,
+              end:
+                typeof item.end === 'number' && Number.isFinite(item.end)
+                  ? item.end
+                  : typeof item.endSec === 'number' && Number.isFinite(item.endSec)
+                    ? item.endSec
+                    : undefined,
+              text: typeof item.text === 'string' ? item.text.slice(0, 1000) : undefined,
+            }))
+            .filter((item) => Boolean(item.text && item.text.trim()));
+        } catch {
+          // ignore unreadable transcript.json
+        }
+      }
+    }
+
+    return { transcriptSegments, eraAnchor };
   };
 
   app.post('/api/publish/chapters', (req: Request, res: Response) => {
@@ -28731,19 +28903,23 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
-  app.post('/api/publish/prompt', (req: Request, res: Response) => {
+  app.post('/api/publish/prompt', async (req: Request, res: Response) => {
     try {
       const parsed = parseYoutubePackagerBody(req.body);
       if (!parsed.projectTitle) {
         res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
         return;
       }
+      const enriched = await enrichYoutubePackagerFromProjectDisk(parsed);
       const compiled = buildYoutubePackagerPrompt({
         projectTitle: parsed.projectTitle,
         scenes: parsed.scenes,
         chapterOptions: parsed.chapterOptions,
         coldOpenSummary: parsed.coldOpenSummary,
         focusNote: parsed.focusNote,
+        transcriptSegments: enriched.transcriptSegments,
+        scriptText: parsed.scriptText,
+        eraAnchor: enriched.eraAnchor,
       });
       res.json({
         ok: true,
@@ -28762,6 +28938,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
         return;
       }
+      const enriched = await enrichYoutubePackagerFromProjectDisk(parsed);
 
       const keyPool = resolveGeminiKeyPool(req);
       const reqCfg = resolveLlmConfigFromRequest(req);
@@ -28833,6 +29010,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           chapterOptions: parsed.chapterOptions,
           coldOpenSummary: parsed.coldOpenSummary,
           focusNote: parsed.focusNote,
+          transcriptSegments: enriched.transcriptSegments,
+          scriptText: parsed.scriptText,
+          eraAnchor: enriched.eraAnchor,
         },
         llmInvoker,
       });
@@ -29992,24 +30172,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
-  // v4.4-C: Offline Illustrated Wise Turkish User Guide route
-  app.get('/docs/kullanim-kilavuzu', async (_req: Request, res: Response) => {
-    try {
-      const safeGuidePath = resolveSafePathWithin(DOCS_DIR, 'BELGESEL_STUDYOSU_KULLANIM_KILAVUZU.html');
-      if (!safeGuidePath || !fs.existsSync(safeGuidePath)) {
-        res.status(404).type('text/plain; charset=utf-8').send('Kullanım kılavuzu dosyası bulunamadı.');
-        return;
-      }
-      const html = await fsp.readFile(safeGuidePath, 'utf-8');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.status(200).send(html);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Kullanım kılavuzu okunamadı.';
-      res.status(500).type('text/plain; charset=utf-8').send(msg);
-    }
-  });
+  // v4.7.4: In-app Offline Illustrated User Manual API route (fixed file, path-traversal safe, no-store)
+  const offlineManualHandler = createOfflineManualHandler(DOCS_DIR);
+  app.get('/api/manual', offlineManualHandler);
+
+  // v4.4-C: Legacy Offline Illustrated Wise Turkish User Guide route
+  app.get('/docs/kullanim-kilavuzu', offlineManualHandler);
 
   app.get('/api/projects/:slug/aistudiobot-status', async (req: Request, res: Response) => {
     try {

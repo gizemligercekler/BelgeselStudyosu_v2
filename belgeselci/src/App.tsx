@@ -118,6 +118,7 @@ import {
 import { ScriptArchitectModal } from './components/ScriptArchitectModal';
 import { QualityAuditModal } from './components/QualityAuditModal';
 import { YoutubePackagerModal } from './components/YoutubePackagerModal';
+import { ManualModal } from './components/ManualModal';
 import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './utils/workflowGuide';
 
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
@@ -666,6 +667,7 @@ export default function App() {
   const [scriptArchitectOpen, setScriptArchitectOpen] = useState(false);
   const [directorQaModalOpen, setDirectorQaModalOpen] = useState(false);
   const [youtubePackagerOpen, setYoutubePackagerOpen] = useState(false);
+  const [manualModalOpen, setManualModalOpen] = useState(false);
   const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>(() => ({
     ...DEFAULT_STUDIO_DEFAULTS,
     ...(typeof savedPrefs?.chapterPauseSec === 'number'
@@ -3434,6 +3436,7 @@ export default function App() {
           setActiveStep(3);
         }}
         onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
+        onOpenManual={() => setManualModalOpen(true)}
         onOpenAssistant={() => setDirectorAssistantOpen(true)}
         onSelectStep={(step) => {
           setActiveView('editor');
@@ -3852,6 +3855,7 @@ export default function App() {
         open={youtubePackagerOpen}
         projectSlug={projectSlug}
         scenes={scenes}
+        transcriptSegments={transcriptSegments}
         chapterTitles={chapterTitles}
         introEnabled={studioDefaults.brandIntroEnabled !== false}
         introPlacement={studioDefaults.brandIntroPlacement ?? 'after_hook'}
@@ -3859,6 +3863,12 @@ export default function App() {
         chapterPauseSec={studioDefaults.chapterPauseSec ?? DEFAULT_STUDIO_DEFAULTS.chapterPauseSec ?? 3}
         settings={settings}
         onClose={() => setYoutubePackagerOpen(false)}
+      />
+
+      {/* v4.7.4: In-App Offline User Manual Modal (accessible from TopBar on every step) */}
+      <ManualModal
+        open={manualModalOpen}
+        onClose={() => setManualModalOpen(false)}
       />
 
       {/* Safe "Plan & Medyayı Sıfırla" Confirmation Dialog */}

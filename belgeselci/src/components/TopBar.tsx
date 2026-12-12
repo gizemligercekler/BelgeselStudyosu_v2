@@ -56,6 +56,7 @@ interface TopBarProps {
   onStartNewProject?: (optionalTitle?: string) => void;
   onJumpToRender?: () => void;
   onOpenWorkflowGuide?: () => void;
+  onOpenManual?: () => void;
   onOpenAssistant?: () => void;
   onSelectStep: (step: WizardStep) => void;
   onSelectTranscribeView: () => void;
@@ -98,6 +99,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onStartNewProject,
   onJumpToRender,
   onOpenWorkflowGuide,
+  onOpenManual,
   onOpenAssistant,
   onSelectStep,
   onSelectTranscribeView,
@@ -506,6 +508,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </div>
               </>
             )}
+
+            {/* v4.7.4: Compact In-App Offline User Manual Trigger (accessible from every step) */}
+            {onOpenManual && (
+              <button
+                type="button"
+                onClick={onOpenManual}
+                title="Çevrimdışı Kullanım Kılavuzunu Aç"
+                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#131924] px-2.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/45 hover:bg-[#1A2230] hover:text-[#FDE68A]"
+              >
+                <span aria-hidden="true">📖</span>
+                <span>Kılavuz</span>
+              </button>
+            )}
           </div>
 
           {/* Right: Compact Controls (Canlı Render, Asistan, Rehber, Bug, Sound, Menü) */}
@@ -730,24 +745,46 @@ export const TopBar: React.FC<TopBarProps> = ({
                     )}
                   </button>
 
-                  <a
-                    href="/docs/kullanim-kilavuzu"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    role="menuitem"
-                    onClick={() => setMenuOpen(false)}
-                    className="mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.06] hover:text-[#FDE68A]"
-                  >
-                    <span className="text-sm leading-none" aria-hidden="true">
-                      📖
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p>Görsel Kullanım Kılavuzu</p>
-                      <p className="text-[10px] font-normal text-[#64748B]">
-                        Resimli, çevrimdışı 8 adımlı rehber
-                      </p>
-                    </div>
-                  </a>
+                  {onOpenManual ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenManual();
+                      }}
+                      className="mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.06] hover:text-[#FDE68A]"
+                    >
+                      <span className="text-sm leading-none" aria-hidden="true">
+                        📖
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p>Görsel Kullanım Kılavuzu</p>
+                        <p className="text-[10px] font-normal text-[#64748B]">
+                          Resimli, çevrimdışı 8 adımlı rehber
+                        </p>
+                      </div>
+                    </button>
+                  ) : (
+                    <a
+                      href="/api/manual"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      role="menuitem"
+                      onClick={() => setMenuOpen(false)}
+                      className="mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.06] hover:text-[#FDE68A]"
+                    >
+                      <span className="text-sm leading-none" aria-hidden="true">
+                        📖
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p>Görsel Kullanım Kılavuzu</p>
+                        <p className="text-[10px] font-normal text-[#64748B]">
+                          Resimli, çevrimdışı 8 adımlı rehber
+                        </p>
+                      </div>
+                    </a>
+                  )}
 
                   <div className="my-1.5 border-t border-white/[0.07]" />
 

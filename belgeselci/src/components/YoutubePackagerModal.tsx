@@ -15,6 +15,7 @@ import {
   ChapterTitleEntry,
   EditorSettings,
   TimelineScene,
+  TranscriptSegment,
   YoutubeChaptersResponse,
 } from '../types/editor';
 import {
@@ -29,6 +30,7 @@ interface YoutubePackagerModalProps {
   open: boolean;
   projectSlug?: string;
   scenes: TimelineScene[];
+  transcriptSegments?: TranscriptSegment[];
   chapterTitles: ChapterTitleEntry[];
   introEnabled: boolean;
   introPlacement: BrandIntroPlacement;
@@ -99,6 +101,7 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
   open,
   projectSlug = '',
   scenes,
+  transcriptSegments = [],
   chapterTitles,
   introEnabled,
   introPlacement,
@@ -139,17 +142,28 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
 
   const basePayload = useMemo<YoutubePackagerClientPayload>(
     () => ({
+      projectSlug: projectSlug.trim() || undefined,
       projectTitle: projectTitle.trim() || defaultTitle || 'Belgesel Projesi',
       scenes: scenes.map((s) => ({
         id: s.id,
         title: s.cleanTitle,
+        cleanTitle: s.cleanTitle,
         startSec: s.startSec,
         endSec: s.endSec,
         durationSec: s.durationSec,
         text: s.matchedExcerpt || s.transcriptSnippet || '',
         matchedExcerpt: s.matchedExcerpt,
         transcriptSnippet: s.transcriptSnippet,
+        era: s.era,
       })),
+      transcriptSegments:
+        Array.isArray(transcriptSegments) && transcriptSegments.length > 0
+          ? transcriptSegments.map((seg) => ({
+              start: seg.startSec,
+              end: seg.endSec,
+              text: seg.text,
+            }))
+          : undefined,
       introEnabled,
       introPlacement,
       introDurationSec,
@@ -164,9 +178,11 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
       focusNote: focusNote.trim() || undefined,
     }),
     [
+      projectSlug,
       projectTitle,
       defaultTitle,
       scenes,
+      transcriptSegments,
       introEnabled,
       introPlacement,
       introDurationSec,
