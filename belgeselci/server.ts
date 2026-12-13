@@ -30924,6 +30924,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         hashTemplatePrefix(outroTemplateFile),
       ]);
 
+      const BRAND_INTRO_CACHE_VERSION = 'v4.8.2';
       let introVideoPath: string | null = null;
       let introCached = false;
       if (introEnabled) {
@@ -30931,7 +30932,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           .createHash('sha256')
           .update(
             JSON.stringify({
-              v: 'v4.2-A',
+              v: BRAND_INTRO_CACHE_VERSION,
               logoHash,
               introSec,
               tplHash: introTplHash,
@@ -30946,8 +30947,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         let metaValid = false;
         if (existingMetaRaw) {
           try {
-            const parsedMeta = JSON.parse(existingMetaRaw) as { tplHash?: string; logoHash?: string; introSec?: number };
+            const parsedMeta = JSON.parse(existingMetaRaw) as {
+              v?: string;
+              tplHash?: string;
+              logoHash?: string;
+              introSec?: number;
+            };
             metaValid =
+              parsedMeta.v === BRAND_INTRO_CACHE_VERSION &&
               parsedMeta.tplHash === introTplHash &&
               parsedMeta.logoHash === logoHash &&
               Number(parsedMeta.introSec) === introSec;
@@ -30989,7 +30996,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           await fsp
             .writeFile(
               introMetaPath,
-              JSON.stringify({ v: 'v4.2-A', tplHash: introTplHash, logoHash, introSec }, null, 2),
+              JSON.stringify(
+                { v: BRAND_INTRO_CACHE_VERSION, tplHash: introTplHash, logoHash, introSec },
+                null,
+                2
+              ),
               'utf-8'
             )
             .catch(() => undefined);

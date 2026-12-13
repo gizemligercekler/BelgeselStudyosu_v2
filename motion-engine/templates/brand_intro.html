@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Brand Intro v4.2-A — Dynamic Living Medallion &amp; Liquid Gold — BelgeselStudyosu</title>
+<title>Brand Intro v4.8.2 — Dynamic Living Medallion &amp; Liquid Gold (Zero-Black Exit) — BelgeselStudyosu</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -442,7 +442,9 @@
     if (!ctx) return;
 
     const p = clamp01(t / Math.max(0.5, duration));
-    const reveal = easeOutCubic(clamp01(t / 1.15));
+    // v4.8.2: Keep warm obsidian-gold glow alive from t=0 through t=duration (no black-dip intro/exit;
+    // render_v2.py already applies smooth 0.45s fade cross-dissolves on both entry and exit).
+    const reveal = lerp(0.68, 1.0, easeOutCubic(clamp01(t / 1.15)));
 
     // 1. Deep warm obsidian-bronze textured backdrop
     ctx.drawImage(obsidianTex, 0, 0);
@@ -451,12 +453,12 @@
     ctx.save();
     ctx.globalCompositeOperation = "screen";
 
-    const bloomR = lerp(420, 760, easeOutCubic(p));
-    const bloomPulse = 0.86 + 0.14 * Math.sin(t * 1.45);
+    const bloomR = lerp(480, 780, easeOutCubic(p));
+    const bloomPulse = 0.88 + 0.12 * Math.sin(t * 1.45);
     const bloom = ctx.createRadialGradient(CX, CY, 30, CX, CY, bloomR);
-    bloom.addColorStop(0.0, `rgba(255, 220, 134, ${(0.28 * reveal * bloomPulse).toFixed(3)})`);
-    bloom.addColorStop(0.28, `rgba(226, 156, 48, ${(0.15 * reveal * bloomPulse).toFixed(3)})`);
-    bloom.addColorStop(0.62, `rgba(142, 78, 20, ${(0.055 * reveal).toFixed(3)})`);
+    bloom.addColorStop(0.0, `rgba(255, 220, 134, ${(0.34 * reveal * bloomPulse).toFixed(3)})`);
+    bloom.addColorStop(0.30, `rgba(226, 156, 48, ${(0.19 * reveal * bloomPulse).toFixed(3)})`);
+    bloom.addColorStop(0.62, `rgba(142, 78, 20, ${(0.065 * reveal).toFixed(3)})`);
     bloom.addColorStop(1.0, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = bloom;
     ctx.fillRect(0, 0, W, H);
@@ -513,7 +515,7 @@
     if (!ctx) return;
     ctx.clearRect(0, 0, W, H);
 
-    const reveal = easeOutCubic(clamp01(t / 0.85));
+    const reveal = lerp(0.45, 1.0, easeOutCubic(clamp01(t / 0.85)));
 
     ctx.save();
     ctx.globalCompositeOperation = "screen";
@@ -752,12 +754,11 @@
       }
     }
 
-    // Seamless cinematic fade-to-black curtain aligned with the zoom-dissolve exit (T-0.9s -> T)
+    // v4.8.2: Keep #fadeCurtain permanently transparent (opacity: 0) — no pure #000000 blackout
+    // at intro end (render_v2.py applies a smooth 0.45s fade cross-dissolve directly into the next scene).
     const curtain = document.getElementById("fadeCurtain");
     if (curtain) {
-      const curtainStart = Math.max(exitStart + exitDur * 0.18, dur - Math.min(0.75, exitDur));
-      const fadeOut = time > curtainStart ? smoothstep(curtainStart, dur, time) : 0;
-      curtain.style.opacity = clamp01(fadeOut).toFixed(4);
+      curtain.style.opacity = "0";
     }
   };
 
