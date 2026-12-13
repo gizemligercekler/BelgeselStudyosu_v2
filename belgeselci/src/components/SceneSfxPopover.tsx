@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Play, RotateCcw, Search, Square, VolumeX, X } from 'lucide-react';
+import { Check, Play, RotateCcw, Search, Square, Volume2, VolumeX, X } from 'lucide-react';
 import {
   AutoSfxPlanPreviewItem,
   SceneCustomSfxConfig,
@@ -7,6 +7,31 @@ import {
   TimelineScene,
 } from '../types/editor';
 import { getSfxPreviewUrl } from '../services/editorApi';
+
+export const SCENE_SFX_MIN_DB = -30;
+export const SCENE_SFX_MAX_DB = -4;
+export const SCENE_SFX_DEFAULT_CUSTOM_DB = -18;
+export const SCENE_SFX_DEFAULT_AUTO_DB = -14;
+
+export function clampSceneSfxDb(db: number): number {
+  if (!Number.isFinite(db)) return SCENE_SFX_DEFAULT_CUSTOM_DB;
+  return Math.max(SCENE_SFX_MIN_DB, Math.min(SCENE_SFX_MAX_DB, Math.round(db)));
+}
+
+/**
+ * Converts a scene SFX level (-30..-4 dB) to a perceptual HTMLAudioElement volume (0.05..1.0)
+ * so directors immediately hear the difference while dragging the slider during preview playback.
+ */
+export function dbToPreviewGain(db: number): number {
+  const clamped = clampSceneSfxDb(db);
+  const gain = Math.pow(10, (clamped - SCENE_SFX_MAX_DB) / 20);
+  return Math.max(0.05, Math.min(1.0, Number(gain.toFixed(4))));
+}
+
+export function dbToLevelPercent(db: number): number {
+  const clamped = clampSceneSfxDb(db);
+  return Math.round(((clamped - SCENE_SFX_MIN_DB) / (SCENE_SFX_MAX_DB - SCENE_SFX_MIN_DB)) * 100);
+}
 
 interface SceneSfxPopoverProps {
   scene: TimelineScene;
@@ -17,6 +42,7 @@ interface SceneSfxPopoverProps {
   onChangeSceneSfx: (patch: {
     muteAutoSfx?: boolean;
     customSfx?: SceneCustomSfxConfig | null;
+    sfxVolumeDb?: number | null;
   }) => void;
 }
 
@@ -39,6 +65,30 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
+  const hasCustom = Boolean(scene.customSfx && scene.customSfx.path);
+  const isMuted = scene.muteAutoSfx === true;
+  const hasAuto = Boolean(autoMatch && autoMatch.kind !== 'none');
+
+  const defaultVolDb = hasCustom ? SCENE_SFX_DEFAULT_CUSTOM_DB : SCENE_SFX_DEFAULT_AUTO_DB;
+  const hasExplicitVolume =
+    (typeof scene.customSfx?.volumeDb === 'number' && Number.isFinite(scene.customSfx.volumeDb)) ||
+    (typeof scene.sfxVolumeDb === 'number' && Number.isFinite(scene.sfxVolumeDb));
+
+  const currentVolDb = useMemo(() => {
+    if (hasCustom && typeof scene.customSfx?.volumeDb === 'number' && Number.isFinite(scene.customSfx.volumeDb)) {
+      return clampSceneSfxDb(scene.customSfx.volumeDb);
+    }
+    if (typeof scene.sfxVolumeDb === 'number' && Number.isFinite(scene.sfxVolumeDb)) {
+      return clampSceneSfxDb(scene.sfxVolumeDb);
+    }
+    return defaultVolDb;
+  }, [hasCustom, scene.customSfx?.volumeDb, scene.sfxVolumeDb, defaultVolDb]);
+
+  const currentVolPct = dbToLevelPercent(currentVolDb);
+  const currentPreviewGain = dbToPreviewGain(currentVolDb);
+
+  const hasOverride = hasCustom || isMuted || hasExplicitVolume;
+
   const stopPreview = () => {
     if (audioRef.current) {
       audioRef.current.pause();
@@ -47,6 +97,12 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     }
     setPlayingPath(null);
   };
+
+  useEffect(() => {
+    if (audioRef.current && playingPath) {
+      audioRef.current.volume = currentPreviewGain;
+    }
+  }, [currentPreviewGain, playingPath]);
 
   useEffect(() => {
     if (!open) {
@@ -95,11 +151,49 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     const el = audioRef.current;
     el.pause();
     el.src = getSfxPreviewUrl(relPath);
-    el.volume = 0.85;
+    el.volume = currentPreviewGain;
     setPlayingPath(relPath);
     el.play().catch(() => {
       setPlayingPath(null);
     });
+  };
+
+  const handleVolumeChange = (nextRawDb: number) => {
+    const nextDb = clampSceneSfxDb(nextRawDb);
+    if (audioRef.current && playingPath) {
+      audioRef.current.volume = dbToPreviewGain(nextDb);
+    }
+    if (hasCustom && scene.customSfx) {
+      onChangeSceneSfx({
+        muteAutoSfx: undefined,
+        sfxVolumeDb: nextDb,
+        customSfx: {
+          ...scene.customSfx,
+          volumeDb: nextDb,
+        },
+      });
+    } else {
+      onChangeSceneSfx({
+        sfxVolumeDb: nextDb,
+      });
+    }
+  };
+
+  const handleResetVolume = () => {
+    if (audioRef.current && playingPath) {
+      audioRef.current.volume = dbToPreviewGain(defaultVolDb);
+    }
+    if (hasCustom && scene.customSfx) {
+      const { volumeDb: _omit, ...restCustom } = scene.customSfx;
+      onChangeSceneSfx({
+        sfxVolumeDb: null,
+        customSfx: { ...restCustom },
+      });
+    } else {
+      onChangeSceneSfx({
+        sfxVolumeDb: null,
+      });
+    }
   };
 
   const filteredItems = useMemo(() => {
@@ -113,32 +207,29 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     );
   }, [libraryItems, query]);
 
-  const hasCustom = Boolean(scene.customSfx && scene.customSfx.path);
-  const isMuted = scene.muteAutoSfx === true;
-  const hasAuto = Boolean(autoMatch && autoMatch.kind !== 'none');
-  const hasOverride = hasCustom || isMuted;
-
   const customDisplayName = hasCustom
     ? scene.customSfx?.label || getBaseFilename(scene.customSfx?.path || '')
     : '';
   const autoDisplayLabel =
     autoMatch?.labelTr || autoMatch?.concept || autoMatch?.fileName || '';
 
+  const volumeSuffix = !isMuted && hasExplicitVolume ? ` (${currentVolDb} dB)` : '';
+
   const badgeText = hasCustom
-    ? `🔊 ${customDisplayName}`
+    ? `🔊 ${customDisplayName}${volumeSuffix}`
     : isMuted
       ? '🔇 SFX Kapalı'
       : hasAuto
-        ? `🔊 Oto: ${autoDisplayLabel}`
+        ? `🔊 Oto: ${autoDisplayLabel}${volumeSuffix}`
         : '+ 🔊 SFX';
 
   const badgeTitle = hasCustom
-    ? `Özel SFX: ${scene.customSfx?.path} — Değiştirmek veya sıfırlamak için tıklayın`
+    ? `Özel SFX: ${scene.customSfx?.path} (${currentVolDb} dB) — Değiştirmek veya ses seviyesini ayarlamak için tıklayın`
     : isMuted
       ? 'Bu sahnede otomatik SFX susturuldu — Düzenlemek için tıklayın'
       : hasAuto
-        ? `Otomatik SFX: ${autoDisplayLabel} (${autoMatch?.relPath || ''}) — Susturmak veya değiştirmek için tıklayın`
-        : 'Sahne için SFX görüntüle, sustur veya seç';
+        ? `Otomatik SFX: ${autoDisplayLabel} (${autoMatch?.relPath || ''}${hasExplicitVolume ? ` · ${currentVolDb} dB` : ''}) — Ses seviyesini ayarlamak, susturmak veya değiştirmek için tıklayın`
+        : 'Sahne için SFX görüntüle, ses seviyesini ayarla, sustur veya seç';
 
   const badgeClass = hasCustom
     ? 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A] hover:border-[#D99B26]/70 hover:bg-[#D99B26]/20'
@@ -148,10 +239,11 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
         ? 'border-sky-400/35 bg-sky-500/10 text-sky-200 hover:border-sky-400/60 hover:bg-sky-500/20'
         : 'border-white/[0.07] bg-transparent text-[#64748B] hover:border-white/[0.18] hover:text-[#CBD5E1]';
 
-  const currentVolDb =
-    typeof scene.customSfx?.volumeDb === 'number' && Number.isFinite(scene.customSfx.volumeDb)
-      ? Math.max(-30, Math.min(-4, Math.round(scene.customSfx.volumeDb)))
-      : -18;
+  const activePreviewPath = hasCustom
+    ? scene.customSfx?.path || null
+    : hasAuto && !isMuted
+      ? autoMatch?.relPath || null
+      : null;
 
   return (
     <div
@@ -169,7 +261,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`inline-flex max-w-[185px] items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-colors ${badgeClass}`}
+        className={`inline-flex max-w-[215px] items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-colors ${badgeClass}`}
       >
         <span className="truncate">{badgeText}</span>
       </button>
@@ -178,7 +270,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
         <div
           role="dialog"
           aria-label={`Sahne #${scene.orderNumber} SFX Kontrolü`}
-          className="absolute left-0 top-full z-40 mt-1.5 w-72 rounded-xl border border-white/[0.12] bg-[#111722] p-2.5 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40 sm:w-80"
+          className="absolute left-0 top-full z-40 mt-1.5 w-76 rounded-xl border border-white/[0.12] bg-[#111722] p-2.5 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40 sm:w-80"
         >
           {/* Compact Header */}
           <div className="flex items-center justify-between gap-2 pb-2">
@@ -209,13 +301,19 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                   <button
                     type="button"
                     onClick={() => handleTogglePlay(autoMatch.relPath!)}
-                    title="Otomatik eşleşen sesi dinle"
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded border border-sky-400/30 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                    title="Otomatik eşleşen sesi seçili seviyede dinle"
+                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-1.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20"
                   >
                     {playingPath === autoMatch.relPath ? (
-                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <>
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        <span>Dur</span>
+                      </>
                     ) : (
-                      <Play className="h-2.5 w-2.5 fill-current" />
+                      <>
+                        <Play className="h-2.5 w-2.5 fill-current" />
+                        <span>Dinle</span>
+                      </>
                     )}
                   </button>
                 )}
@@ -232,7 +330,116 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
             )}
           </div>
 
-          {/* 2. One-click Mute Auto SFX + Reset */}
+          {/* 2. Scene SFX Volume Slider (Custom SFX + Auto Event-SFX, Live Preview Gain) */}
+          <div
+            className={`mb-2 rounded-lg border px-2.5 py-2 text-[11px] transition-opacity ${
+              isMuted
+                ? 'border-white/[0.06] bg-[#0B0F17]/50 opacity-50'
+                : hasCustom
+                  ? 'border-[#D99B26]/25 bg-[#D99B26]/8'
+                  : hasAuto
+                    ? 'border-sky-400/25 bg-sky-500/8'
+                    : 'border-white/[0.08] bg-[#0B0F17]/70'
+            }`}
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Volume2
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    isMuted
+                      ? 'text-[#64748B]'
+                      : hasCustom
+                        ? 'text-[#FDE68A]'
+                        : hasAuto
+                          ? 'text-sky-300'
+                          : 'text-[#94A3B8]'
+                  }`}
+                />
+                <span className="font-medium text-[#F1F5F9]">Ses Seviyesi</span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span
+                  data-testid={`scene-sfx-volume-readout-${scene.id}`}
+                  className={`font-mono text-[10px] font-semibold tabular-nums ${
+                    isMuted
+                      ? 'text-[#64748B]'
+                      : hasCustom
+                        ? 'text-[#FDE68A]'
+                        : 'text-sky-200'
+                  }`}
+                >
+                  {currentVolDb} dB · %{currentVolPct}
+                </span>
+                {hasExplicitVolume && !isMuted && (
+                  <button
+                    type="button"
+                    onClick={handleResetVolume}
+                    title={`Varsayılan seviyeye dön (${defaultVolDb} dB)`}
+                    className="rounded border border-white/[0.1] bg-[#0B0F17] px-1.5 py-0.5 text-[9px] font-medium text-[#94A3B8] transition-colors hover:border-[#D99B26]/45 hover:text-[#FDE68A]"
+                  >
+                    ↺ Varsayılan
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                aria-label={`Sahne #${scene.orderNumber} Ses Seviyesi`}
+                min={SCENE_SFX_MIN_DB}
+                max={SCENE_SFX_MAX_DB}
+                step={1}
+                disabled={isMuted}
+                value={currentVolDb}
+                onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                className="h-1.5 flex-1 cursor-pointer accent-[#D99B26] disabled:cursor-not-allowed"
+              />
+              {activePreviewPath && !isMuted && (
+                <button
+                  type="button"
+                  onClick={() => handleTogglePlay(activePreviewPath)}
+                  title={
+                    playingPath === activePreviewPath
+                      ? 'Önizlemeyi durdur'
+                      : `Aktif SFX'i ${currentVolDb} dB seviyesinde dinle`
+                  }
+                  className={`inline-flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition-colors ${
+                    playingPath === activePreviewPath
+                      ? 'border-[#D99B26]/60 bg-[#D99B26]/20 text-[#FDE68A]'
+                      : 'border-white/[0.12] bg-[#0B0F17] text-[#CBD5E1] hover:border-[#D99B26]/45 hover:text-[#FDE68A]'
+                  }`}
+                >
+                  {playingPath === activePreviewPath ? (
+                    <>
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <span>Dur</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-2.5 w-2.5 fill-current" />
+                      <span>Dinle</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            <div className="mt-1 flex items-center justify-between text-[9px] text-[#64748B]">
+              <span>-30 dB (Çok Kısık)</span>
+              <span>
+                {isMuted
+                  ? 'Susturuldu (pasif)'
+                  : hasExplicitVolume
+                    ? 'Özel seviye aktif'
+                    : `Varsayılan (${defaultVolDb} dB)`}
+              </span>
+              <span>-4 dB (Güçlü)</span>
+            </div>
+          </div>
+
+          {/* 3. One-click Mute Auto SFX + Reset */}
           <div className="mb-2 flex items-center gap-1.5">
             <button
               type="button"
@@ -240,6 +447,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                 if (isMuted) {
                   onChangeSceneSfx({ muteAutoSfx: undefined });
                 } else {
+                  stopPreview();
                   onChangeSceneSfx({ muteAutoSfx: true, customSfx: null });
                 }
               }}
@@ -258,9 +466,13 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
             {hasOverride && (
               <button
                 type="button"
-                title="Varsayılana dön (özel SFX ve susturmayı temizle)"
+                title="Varsayılana dön (özel SFX, ses seviyesi ve susturmayı temizle)"
                 onClick={() => {
-                  onChangeSceneSfx({ muteAutoSfx: undefined, customSfx: null });
+                  onChangeSceneSfx({
+                    muteAutoSfx: undefined,
+                    customSfx: null,
+                    sfxVolumeDb: null,
+                  });
                 }}
                 className="flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.1] bg-[#0B0F17] px-2 py-1.5 text-[11px] text-[#94A3B8] transition-colors hover:border-[#D99B26]/45 hover:text-[#FDE68A]"
               >
@@ -270,35 +482,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
             )}
           </div>
 
-          {/* Optional Volume Control when Custom SFX is selected */}
-          {hasCustom && scene.customSfx && (
-            <div className="mb-2 flex items-center gap-2 rounded-lg border border-[#D99B26]/25 bg-[#D99B26]/8 px-2.5 py-1.5 text-[11px]">
-              <span className="shrink-0 text-[#FDE68A]">Seviye</span>
-              <input
-                type="range"
-                min={-30}
-                max={-4}
-                step={1}
-                value={currentVolDb}
-                onChange={(e) => {
-                  const nextDb = Math.max(-30, Math.min(-4, Number(e.target.value)));
-                  onChangeSceneSfx({
-                    muteAutoSfx: undefined,
-                    customSfx: {
-                      ...scene.customSfx!,
-                      volumeDb: nextDb,
-                    },
-                  });
-                }}
-                className="h-1 flex-1 cursor-pointer accent-[#D99B26]"
-              />
-              <span className="w-10 shrink-0 text-right font-mono text-[10px] tabular-nums text-[#FDE68A]">
-                {currentVolDb} dB
-              </span>
-            </div>
-          )}
-
-          {/* 3. Real sfx-library/ Filter + Inline Play & Select */}
+          {/* 4. Real sfx-library/ Filter + Inline Play & Select */}
           <div className="relative mb-1.5">
             <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[#64748B]" />
             <input
@@ -335,7 +519,11 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                     <button
                       type="button"
                       onClick={() => handleTogglePlay(item.relPath)}
-                      title={isPlaying ? 'Durdur' : `Dinle: ${item.relPath}`}
+                      title={
+                        isPlaying
+                          ? 'Durdur'
+                          : `Dinle (${currentVolDb} dB): ${item.relPath}`
+                      }
                       className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-colors ${
                         isPlaying
                           ? 'border-[#D99B26]/60 bg-[#D99B26]/20 text-[#FDE68A]'
@@ -364,12 +552,16 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        const targetDb = hasExplicitVolume
+                          ? currentVolDb
+                          : SCENE_SFX_DEFAULT_CUSTOM_DB;
                         onChangeSceneSfx({
                           muteAutoSfx: undefined,
+                          sfxVolumeDb: hasExplicitVolume ? currentVolDb : null,
                           customSfx: {
                             path: item.relPath,
                             label: item.name,
-                            volumeDb: currentVolDb,
+                            volumeDb: targetDb,
                           },
                         });
                       }}
@@ -399,7 +591,11 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  onChangeSceneSfx({ muteAutoSfx: undefined, customSfx: null });
+                  onChangeSceneSfx({
+                    muteAutoSfx: undefined,
+                    customSfx: null,
+                    sfxVolumeDb: null,
+                  });
                 }}
                 className="text-[10px] font-medium text-[#94A3B8] transition-colors hover:text-[#FDE68A]"
               >

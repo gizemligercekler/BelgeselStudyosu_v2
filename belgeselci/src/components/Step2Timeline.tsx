@@ -619,12 +619,37 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [openMotionEditorSceneId, setOpenMotionEditorSceneId] = useState<string | null>(null);
   const [mediaCacheBust, setMediaCacheBust] = useState<number>(0);
 
-  // v4.7.7: Per-scene real SFX library & 0-quota auto-match preview state
+  // v4.7.7 + v4.8.1: Per-scene real SFX library, 0-quota auto-match preview & 1-click SFX filter
   const [sfxLibraryItems, setSfxLibraryItems] = useState<SfxLibraryEntryItem[]>([]);
   const [isLoadingSfxLibrary, setIsLoadingSfxLibrary] = useState(false);
   const sfxLibraryLoadedRef = useRef(false);
   const [autoSfxPreviewMap, setAutoSfxPreviewMap] = useState<Record<string, AutoSfxPlanPreviewItem>>({});
+  const [onlySfxScenes, setOnlySfxScenes] = useState(false);
   const highlightTimerRef = useRef<number | null>(null);
+
+  const isSfxRelatedScene = useCallback(
+    (sc: TimelineScene) => {
+      if (sc.muteAutoSfx === true) return true;
+      if (sc.customSfx && typeof sc.customSfx.path === 'string' && sc.customSfx.path.trim()) {
+        return true;
+      }
+      const autoMatch =
+        autoSfxPreviewMap[sc.id] || autoSfxPreviewMap[`order:${sc.orderNumber}`] || null;
+      return Boolean(autoMatch && autoMatch.kind !== 'none');
+    },
+    [autoSfxPreviewMap]
+  );
+
+  const sfxRelatedScenesCount = useMemo(
+    () => scenes.filter((sc) => isSfxRelatedScene(sc)).length,
+    [scenes, isSfxRelatedScene]
+  );
+
+  const displayedSceneEntries = useMemo(() => {
+    const allEntries = scenes.map((scene, idx) => ({ scene, idx }));
+    if (!onlySfxScenes) return allEntries;
+    return allEntries.filter(({ scene }) => isSfxRelatedScene(scene));
+  }, [scenes, onlySfxScenes, isSfxRelatedScene]);
 
   const ensureSfxLibraryLoaded = useCallback(() => {
     if (sfxLibraryLoadedRef.current) return;
@@ -1117,12 +1142,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             (typeof target.orderNumber === 'number' && sc.orderNumber === target.orderNumber)
         ) || null;
       if (!matched) return;
+      if (onlySfxScenes && !isSfxRelatedScene(matched)) {
+        setOnlySfxScenes(false);
+      }
       seekTo(matched.startSec, false);
       window.setTimeout(() => {
         scrollToTimelineSceneCard(matched.id, 1800);
       }, 60);
     },
-    [scenes, seekTo, scrollToTimelineSceneCard]
+    [scenes, seekTo, scrollToTimelineSceneCard, onlySfxScenes, isSfxRelatedScene]
   );
 
   useEffect(() => {
@@ -1418,24 +1446,55 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [scenes, activeIdx, seekTo, isPlaying]
   );
 
-  // Keyboard shortcuts while in Full Screen
+  // v4.8.1: Studio ergonomic keyboard shortcuts (normal + fullscreen)
+  // Active whenever focus is NOT inside <input>, <textarea>, <select>, or contentEditable.
   useEffect(() => {
-    if (!isFullscreen) return;
+    const isEditableElement = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (target.isContentEditable) return true;
+      return Boolean(target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (isFullscreen && e.key === 'Escape') {
         e.preventDefault();
         void exitFullscreen();
-      } else if (e.key === ' ' || e.code === 'Space') {
+        return;
+      }
+
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
+        return;
+      }
+
+      if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         togglePlayPause();
-      } else if (e.key === 'ArrowLeft') {
+        return;
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
         e.preventDefault();
         handleStepScene(-1);
-      } else if (e.key === 'ArrowRight') {
+        return;
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleStepScene(1);
+        return;
+      }
+
+      if (isFullscreen && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleStepScene(-1);
+      } else if (isFullscreen && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'ArrowRight') {
         e.preventDefault();
         handleStepScene(1);
       }
     };
+
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isFullscreen, exitFullscreen, togglePlayPause, handleStepScene]);
@@ -3092,13 +3151,32 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     (
       sceneIdx: number,
       scene: TimelineScene,
-      patch: { muteAutoSfx?: boolean; customSfx?: SceneCustomSfxConfig | null }
+      patch: {
+        muteAutoSfx?: boolean;
+        customSfx?: SceneCustomSfxConfig | null;
+        sfxVolumeDb?: number | null;
+      }
     ) => {
+      const normalizedPatch: Partial<TimelineScene> = { ...patch };
+      if ('sfxVolumeDb' in patch) {
+        if (typeof patch.sfxVolumeDb === 'number' && Number.isFinite(patch.sfxVolumeDb)) {
+          normalizedPatch.sfxVolumeDb = Math.max(-30, Math.min(-4, Math.round(patch.sfxVolumeDb)));
+        } else {
+          normalizedPatch.sfxVolumeDb = null;
+        }
+      }
+      if (normalizedPatch.customSfx && typeof normalizedPatch.customSfx.volumeDb === 'number') {
+        normalizedPatch.customSfx = {
+          ...normalizedPatch.customSfx,
+          volumeDb: Math.max(-30, Math.min(-4, Math.round(normalizedPatch.customSfx.volumeDb))),
+        };
+      }
+
       const updatedScenes = latestScenesForMotionRef.current.map((sc, i) =>
-        i === sceneIdx || sc.id === scene.id ? { ...sc, ...patch } : sc
+        i === sceneIdx || sc.id === scene.id ? { ...sc, ...normalizedPatch } : sc
       );
       latestScenesForMotionRef.current = updatedScenes;
-      onUpdateScene(sceneIdx, patch);
+      onUpdateScene(sceneIdx, normalizedPatch);
 
       const activeSlug = projectSlug.trim();
       if (!activeSlug) return;
@@ -5080,6 +5158,24 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               Her sahnenin görsel tipini, kamera hareketini veya doğal video/resim adaylarını doğrudan düzenleyebilirsiniz.
             </p>
           </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="scene-sfx-filter-btn"
+              aria-pressed={onlySfxScenes}
+              onClick={() => setOnlySfxScenes((prev) => !prev)}
+              title="Otomatik, özel veya susturulmuş SFX içeren sahneleri tek tıkla süz"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                onlySfxScenes
+                  ? 'border-[#D99B26]/60 bg-[#D99B26]/18 text-[#FDE68A]'
+                  : 'border-white/[0.09] bg-[#0B0F17] text-[#CBD5E1] hover:border-sky-400/45 hover:text-sky-200'
+              }`}
+            >
+              <span>🔊 SFX&apos;li</span>
+              <span className="font-mono text-[10px] opacity-80">({sfxRelatedScenesCount})</span>
+            </button>
+          </div>
         </div>
 
         {/* Optional Re-alignment Status / Error Strip */}
@@ -5100,7 +5196,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         )}
 
         <div className="divide-y divide-white/[0.06]">
-          {scenes.map((scene, idx) => {
+          {onlySfxScenes && displayedSceneEntries.length === 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-6 text-xs text-[#94A3B8]">
+              <span>Şu anda otomatik, özel veya susturulmuş SFX içeren sahne bulunmuyor.</span>
+              <button
+                type="button"
+                onClick={() => setOnlySfxScenes(false)}
+                className="rounded border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1 text-[11px] font-medium text-[#FDE68A] hover:border-[#D99B26]/50"
+              >
+                Tüm Sahneleri Göster
+              </button>
+            </div>
+          )}
+          {displayedSceneEntries.map(({ scene, idx }) => {
             const isLast = idx === scenes.length - 1;
             const isActive = idx === activeIdx;
             const mediaType = resolveSceneMediaType(scene);

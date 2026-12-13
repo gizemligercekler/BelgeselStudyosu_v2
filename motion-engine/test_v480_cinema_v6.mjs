@@ -10,8 +10,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+function resolvePythonBin() {
+  const candidates =
+    process.platform === 'win32'
+      ? ['python', 'python3', 'py']
+      : ['python3', 'python'];
+  for (const bin of candidates) {
+    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8' });
+    if (!probe.error && probe.status === 0) {
+      return bin;
+    }
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
 
 import {
   CINEMA_V5_VERSION,
@@ -355,7 +369,8 @@ print(json.dumps({
   "kit_count": html2.count('data-cinema-v5-kit="1"')
 }))
 `;
-    const pyOut = execFileSync('python3', ['-c', pyScript], { encoding: 'utf8' }).trim();
+    const pythonBin = resolvePythonBin();
+    const pyOut = execFileSync(pythonBin, ['-c', pyScript], { encoding: 'utf8' }).trim();
     const pyRes = JSON.parse(pyOut);
     assert.equal(pyRes.v6, '6.0.0');
     assert.equal(pyRes.inj1, true);

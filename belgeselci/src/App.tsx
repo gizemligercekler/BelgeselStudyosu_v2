@@ -400,6 +400,14 @@ function hydrateTimelineScenesFromDisk(
           ? { atmosphereTag: raw.atmosphereTag.trim() }
           : {}),
         ...(raw.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
+        ...(typeof raw.sfxVolumeDb === 'number' && Number.isFinite(raw.sfxVolumeDb)
+          ? {
+              sfxVolumeDb: Math.max(
+                -30,
+                Math.min(-4, Math.round(Number(raw.sfxVolumeDb) * 10) / 10)
+              ),
+            }
+          : {}),
         ...(raw.customSfx &&
         typeof raw.customSfx === 'object' &&
         typeof (raw.customSfx as { path?: unknown }).path === 'string' &&

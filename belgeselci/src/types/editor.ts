@@ -641,6 +641,8 @@ export interface TimelineScene {
   muteAutoSfx?: boolean;
   /** v4.7.7: sfx-library/ içi göreli yol ile sahneye özel gerçek SFX ataması */
   customSfx?: SceneCustomSfxConfig | null;
+  /** v4.8.1: Sahne SFX ses seviyesi (-30..-4 dB; hem customSfx hem otomatik Event-SFX için) */
+  sfxVolumeDb?: number | null;
 }
 
 export interface SceneCustomSfxConfig {

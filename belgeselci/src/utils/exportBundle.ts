@@ -103,6 +103,7 @@ export interface ExportTimelinePayload {
     is_chapter_start?: boolean;
     muteAutoSfx?: boolean;
     customSfx?: SceneCustomSfxConfig | null;
+    sfxVolumeDb?: number | null;
   }>;
 }
 
@@ -551,8 +552,30 @@ export function buildTimelineJson(
           ? { kineticSubtitleOverride: sc.kineticSubtitleOverride }
           : {}),
         ...(sc.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
+        ...(typeof sc.sfxVolumeDb === 'number' && Number.isFinite(sc.sfxVolumeDb)
+          ? { sfxVolumeDb: Math.max(-30, Math.min(-4, Math.round(sc.sfxVolumeDb * 10) / 10)) }
+          : {}),
         ...(sc.customSfx && typeof sc.customSfx.path === 'string' && sc.customSfx.path.trim()
-          ? { customSfx: sc.customSfx }
+          ? {
+              customSfx: {
+                ...sc.customSfx,
+                ...(typeof sc.customSfx.volumeDb === 'number' && Number.isFinite(sc.customSfx.volumeDb)
+                  ? {
+                      volumeDb: Math.max(
+                        -30,
+                        Math.min(-4, Math.round(sc.customSfx.volumeDb * 10) / 10)
+                      ),
+                    }
+                  : typeof sc.sfxVolumeDb === 'number' && Number.isFinite(sc.sfxVolumeDb)
+                    ? {
+                        volumeDb: Math.max(
+                          -30,
+                          Math.min(-4, Math.round(sc.sfxVolumeDb * 10) / 10)
+                        ),
+                      }
+                    : {}),
+              },
+            }
           : {}),
       };
     }),

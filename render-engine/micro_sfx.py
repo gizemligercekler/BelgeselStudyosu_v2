@@ -1306,6 +1306,8 @@ def plan_event_sfx_events(
         clip_dur = max(0.3, max_clip)
         fade_in = min(EVENT_SFX_FADE_IN_SEC, clip_dur * 0.25)
         fade_out = min(EVENT_SFX_FADE_OUT_SEC, clip_dur * 0.40)
+        scene_override_db = extract_scene_sfx_volume_db(sc)
+        scene_eff_db = scene_override_db if scene_override_db is not None else eff_db
 
         planned.append({
             "path": fpath,
@@ -1320,7 +1322,7 @@ def plan_event_sfx_events(
             "probedDurationSec": round(probed_dur, 4),
             "fadeInSec": round(fade_in, 4),
             "fadeOutSec": round(fade_out, 4),
-            "effectiveDb": round(eff_db, 2),
+            "effectiveDb": round(scene_eff_db, 2),
         })
         last_event_t = g_t
 
@@ -1368,6 +1370,30 @@ def is_scene_auto_sfx_muted(scene: dict[str, Any] | None) -> bool:
     if isinstance(raw, dict) and raw.get("muteAutoSfx") is True:
         return True
     return False
+
+
+def extract_scene_sfx_volume_db(scene: dict[str, Any] | None) -> float | None:
+    """
+    v4.8.1: Extracts optional per-scene `sfxVolumeDb` (`-30.0..-4.0` dB clamped).
+    Applies to automatic Event-SFX and acts as fallback for `customSfx.volumeDb`.
+    Returns `None` when omitted, null, or invalid.
+    """
+    if not isinstance(scene, dict):
+        return None
+    raw_val = scene.get("sfxVolumeDb")
+    if raw_val is None:
+        raw = scene.get("raw")
+        if isinstance(raw, dict):
+            raw_val = raw.get("sfxVolumeDb")
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return round(max(CUSTOM_SFX_MIN_DB, min(CUSTOM_SFX_MAX_DB, val)), 2)
 
 
 def extract_scene_custom_sfx(scene: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1525,6 +1551,8 @@ def plan_scene_custom_sfx_events(
         fade_out = min(EVENT_SFX_FADE_OUT_SEC, clip_dur * 0.40)
 
         raw_db = custom_cfg.get("volumeDb")
+        if raw_db is None:
+            raw_db = extract_scene_sfx_volume_db(sc)
         try:
             eff_db = float(raw_db) if raw_db is not None else float(default_db)
             if not math.isfinite(eff_db):

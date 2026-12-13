@@ -9173,8 +9173,15 @@ def _run_render_main(args: argparse.Namespace) -> None:
             except (TypeError, ValueError):
                 ev_fade_out = 0.8
 
+            ev_scene_idx = ev.get("sceneIndex", idx_r)
+            scene_sfx_db_override = None
+            if isinstance(ev_scene_idx, int) and 0 <= ev_scene_idx < len(scenes):
+                scene_sfx_db_override = micro_sfx.extract_scene_sfx_volume_db(scenes[ev_scene_idx])
+
             raw_ev_db = ev.get("volumeDb")
-            if raw_ev_db is not None:
+            if scene_sfx_db_override is not None:
+                effective_db = scene_sfx_db_override
+            elif raw_ev_db is not None:
                 try:
                     ev_base_db = float(raw_ev_db)
                     effective_db = ev_base_db + real_sfx_master_offset
@@ -9185,7 +9192,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
             effective_db = max(-30.0, min(-4.0, effective_db))
 
             valid_real_sfx_events.append({
-                "sceneIndex": ev.get("sceneIndex", idx_r),
+                "sceneIndex": ev_scene_idx,
                 "categoryId": cat_id,
                 "path": rsfx_path,
                 "startSec": ev_start,

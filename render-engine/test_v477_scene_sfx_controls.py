@@ -248,10 +248,107 @@ def test_custom_sfx_timing_clamping_and_security() -> None:
     print("✓ [b] customSfx 0-drift timing + volumeDb clamp [-30..-4] + auto override + traversal confinement OK")
 
 
+def test_scene_sfx_volume_db_override_and_clamp() -> None:
+    with tempfile.TemporaryDirectory(prefix="v481_sfx_volume_db_") as tmp:
+        sfx_root = Path(tmp) / "sfx-library"
+        (sfx_root / "events").mkdir(parents=True, exist_ok=True)
+        (sfx_root / "vulture_hawk").mkdir(parents=True, exist_ok=True)
+
+        thunder_wav = sfx_root / "events" / "thunder.wav"
+        wolf_mp3 = sfx_root / "events" / "wolf.mp3"
+        vulture_mp3 = sfx_root / "vulture_hawk" / "vulture.mp3"
+        thunder_wav.write_bytes(b"RIFF-thunder-bytes")
+        wolf_mp3.write_bytes(b"ID3-wolf-bytes")
+        vulture_mp3.write_bytes(b"ID3-vulture-bytes")
+
+        mapper = _make_mapper()
+        scenes = [
+            {
+                # Scene 0: Automatic Event-SFX with explicit sfxVolumeDb = -10.0 (exact applied)
+                "id": "sc-auto-vol-exact",
+                "startTime": 5.0,
+                "durationSec": 10.0,
+                "title": "Fırtına Başlıyor",
+                "narration": "Gece gök gürültüsü vadiyi inletti.",
+                "sfxVolumeDb": -10.0,
+            },
+            {
+                # Scene 1: Automatic Event-SFX with out-of-range sfxVolumeDb = +3.0 -> clamped to -4.0
+                # (spaced >45s after scene 0 so cooldown passes)
+                "id": "sc-auto-vol-high",
+                "startTime": 65.0,
+                "durationSec": 10.0,
+                "title": "Bozkır Gecesi",
+                "narration": "Uzakta kurtlar uludu.",
+                "sfxVolumeDb": 3.0,
+            },
+            {
+                # Scene 2: Automatic Event-SFX with out-of-range sfxVolumeDb = -48.0 -> clamped to -30.0
+                "id": "sc-auto-vol-low",
+                "startTime": 125.0,
+                "durationSec": 10.0,
+                "title": "Yüksek Tepeler",
+                "narration": "Gökyüzünde akbabalar süzülüyor.",
+                "sfxVolumeDb": -48.0,
+            },
+            {
+                # Scene 3: customSfx without volumeDb falls back to scene sfxVolumeDb (-12.0)
+                "id": "sc-custom-fallback-vol",
+                "startTime": 140.0,
+                "durationSec": 8.0,
+                "title": "Özel Ses Fallback",
+                "narration": "Sakin anlatım.",
+                "sfxVolumeDb": -12.0,
+                "customSfx": {"path": "events/thunder.wav", "label": "thunder.wav"},
+            },
+        ]
+
+        # Direct helper checks
+        assert micro_sfx.extract_scene_sfx_volume_db({"sfxVolumeDb": -14}) == -14.0
+        assert micro_sfx.extract_scene_sfx_volume_db({"sfxVolumeDb": 5}) == -4.0
+        assert micro_sfx.extract_scene_sfx_volume_db({"sfxVolumeDb": -99}) == -30.0
+        assert micro_sfx.extract_scene_sfx_volume_db({"sfxVolumeDb": None}) is None
+        assert micro_sfx.extract_scene_sfx_volume_db({}) is None
+
+        planned_custom, overridden = micro_sfx.plan_scene_custom_sfx_events(
+            sfx_root=sfx_root,
+            timeline_mapper=mapper,
+            scenes=scenes,
+            total_timeline_sec=180.0,
+            probe_duration_fn=lambda _p: 2.0,
+            probe_has_audio_fn=lambda _p: True,
+        )
+        assert len(planned_custom) == 1
+        assert planned_custom[0]["sceneIndex"] == 3
+        assert planned_custom[0]["effectiveDb"] == -12.0, (
+            f"customSfx without volumeDb should fall back to sfxVolumeDb=-12.0, got {planned_custom[0]}"
+        )
+
+        ev_lib = micro_sfx.discover_event_sfx_library(sfx_root)
+        planned_events = micro_sfx.plan_event_sfx_events(
+            event_library=ev_lib,
+            timeline_mapper=mapper,
+            scenes=scenes,
+            total_timeline_sec=180.0,
+            overridden_scene_indices=overridden,
+            probe_duration_fn=lambda _p: 2.0,
+        )
+        by_scene = {ev["sceneIndex"]: ev for ev in planned_events}
+        assert set(by_scene.keys()) == {0, 1, 2}, f"Expected scenes 0,1,2 planned, got {planned_events}"
+        assert by_scene[0]["effectiveDb"] == -10.0, f"Expected exact -10.0 dB, got {by_scene[0]}"
+        assert by_scene[1]["effectiveDb"] == -4.0, f"Expected clamped -4.0 dB, got {by_scene[1]}"
+        assert by_scene[2]["effectiveDb"] == -30.0, f"Expected clamped -30.0 dB, got {by_scene[2]}"
+        # Exact 0.0000s drift check after chapter pause (t=65 -> 3 + 65 + 4 = 72.0s)
+        assert abs(by_scene[1]["globalStartSec"] - 72.0) < 1e-4
+
+    print("✓ [c] v4.8.1 sfxVolumeDb exact override + [-30..-4] dB clamp on auto Event-SFX & customSfx fallback OK")
+
+
 def main() -> None:
     test_mute_auto_sfx_suppresses_event_and_micro_sfx()
     test_custom_sfx_timing_clamping_and_security()
-    print("\n✅ ALL v4.7.7 Python render-engine SFX control tests PASSED (temp cleaned).")
+    test_scene_sfx_volume_db_override_and_clamp()
+    print("\n✅ ALL v4.7.7 + v4.8.1 Python render-engine SFX control tests PASSED (temp cleaned).")
 
 
 if __name__ == "__main__":
