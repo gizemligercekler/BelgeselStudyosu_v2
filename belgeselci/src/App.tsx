@@ -103,6 +103,7 @@ import { Step1Upload } from './components/Step1Upload';
 import { Step2Timeline } from './components/Step2Timeline';
 import { Step3Export } from './components/Step3Export';
 import {
+  IncomingTranscribeAudioHandoff,
   PREPROD_STORAGE_KEY,
   StandaloneTranscriber,
 } from './components/StandaloneTranscriber';
@@ -521,6 +522,8 @@ export default function App() {
   const [projectSwitchNonce, setProjectSwitchNonce] = useState<number>(0);
   const [isSwitchingProject, setIsSwitchingProject] = useState<boolean>(false);
   const [projectsRefreshNonce, setProjectsRefreshNonce] = useState<number>(0);
+  const [transcribeAudioHandoff, setTranscribeAudioHandoff] =
+    useState<IncomingTranscribeAudioHandoff | null>(null);
   const switchRequestIdRef = useRef<number>(0);
 
   useEffect(() => {
@@ -1477,8 +1480,8 @@ export default function App() {
     if (!audioFile && srtSegments.length === 0 && timingPlanEntries.length === 0) {
       setErrorMessage(
         audioFileName
-          ? `Sayfa yenilendiği için tarayıcı "${audioFileName}" dosyasını bellekte tutamadı. Lütfen sol kutudan ses dosyasını, bir .SRT veya .TXT süre planı seçin.`
-          : 'Lütfen sol kutudan bir ses dosyası (.mp3, .wav, .m4a), hazır .SRT transkripti veya .TXT süre planı yükleyin.'
+          ? `Sayfa yenilendiği için tarayıcı "${audioFileName}" dosyasını bellekte tutamadı. Lütfen ses dosyasını, bir .SRT veya .TXT süre planı seçin.`
+          : 'Lütfen bir ses dosyası (.mp3, .wav, .m4a), hazır .SRT transkripti veya .TXT süre planı yükleyin.'
       );
       return;
     }
@@ -1494,8 +1497,49 @@ export default function App() {
       setErrorMessage('Toplam süre okunamadı. Geçerli bir ses, .SRT veya .TXT dosyası seçin.');
       return;
     }
+
+    // v4.8.3: Modern 0-image autonomous start flow.
+    // When only an audio file is loaded (0 manual images, no manual .SRT/.TXT),
+    // NEVER block on legacy manual image validation — ensure the project folder exists
+    // and hand off the pre-attached audio directly to Transkript & Plan Stüdyosu.
+    if (
+      audioFile &&
+      images.length === 0 &&
+      srtSegments.length === 0 &&
+      timingPlanEntries.length === 0
+    ) {
+      setErrorMessage(null);
+      if (effectiveDuration !== totalAudioDuration) {
+        setTotalAudioDuration(Number(effectiveDuration.toFixed(2)));
+      }
+      try {
+        const ensuredSlug = await handleEnsureProjectSlug();
+        if (ensuredSlug) {
+          void saveProjectAudio(ensuredSlug, audioFile).catch(() => undefined);
+        }
+      } catch {
+        // Non-fatal: still transition to Transkript & Plan Stüdyosu with pre-attached audio
+      }
+      setTranscribeAudioHandoff({
+        file: audioFile,
+        fileName: audioFile.name || audioFileName,
+        durationSec: Number(effectiveDuration.toFixed(2)),
+        autoStartTranscribe: true,
+        nonce: Date.now(),
+      });
+      setActiveView('transcribe');
+      logAction(
+        'Proje',
+        `Adım 1 otonom 0-görsel akış: Transkript & Plan Stüdyosuna geçildi (${audioFile.name})`,
+        { projectSlug: projectSlug || undefined }
+      );
+      return;
+    }
+
     if (images.length === 0) {
-      setErrorMessage('Lütfen sağ kutudan en az 1 sıralı görsel yükleyin.');
+      setErrorMessage(
+        'Manuel .SRT / .TXT eşleştirmesi için Gelişmiş bölümünden en az 1 sıralı görsel ekleyin veya ses dosyanızla doğrudan Transkript & Plan Stüdyosunu kullanın.'
+      );
       return;
     }
 
@@ -1844,6 +1888,9 @@ export default function App() {
       sanitizeSlugClient(audioFileName || srtFileName || 'belgesel_projesi');
     const res = await initProjectFolder(candidate);
     setProjectSlug(res.projectSlug);
+    if (res.created) {
+      setProjectsRefreshNonce((n) => n + 1);
+    }
     logAction('Proje', res.created ? `Yeni proje klasörü oluşturuldu` : `Proje açıldı`, {
       projectSlug: res.projectSlug,
       sceneCount: scenes.length,
@@ -2229,6 +2276,7 @@ export default function App() {
     setSfxTrack([]);
     setLastTimeShiftUndo(null);
     setAudioReplaceUndo(null);
+    setTranscribeAudioHandoff(null);
     setProjectSlug('');
     autoInitSlugAttemptedRef.current = false;
     setAlignmentModelUsed('');
@@ -2438,6 +2486,8 @@ export default function App() {
       setScenes(hydratedScenes);
       setSfxTrack(hydratedSfx);
       setLastTimeShiftUndo(null);
+      setAudioReplaceUndo(null);
+      setTranscribeAudioHandoff(null);
       setIsProcessing(false);
       setProgress(null);
       setRetryNotice(null);
@@ -2467,7 +2517,12 @@ export default function App() {
     }
   };
 
-  const handleStartNewProject = async (optionalTitle?: string) => {
+  const handleStartNewProject = async (projectTitle: string) => {
+    const trimmedTitle = (projectTitle || '').trim();
+    if (!trimmedTitle) {
+      return;
+    }
+
     const reqId = ++switchRequestIdRef.current;
     setIsSwitchingProject(true);
 
@@ -2478,13 +2533,9 @@ export default function App() {
     abortControllerRef.current?.abort();
 
     try {
-      let initializedSlug = '';
-      const trimmedTitle = (optionalTitle || '').trim();
-      if (trimmedTitle) {
-        const initRes = await initProjectFolder(trimmedTitle);
-        if (switchRequestIdRef.current !== reqId) return;
-        initializedSlug = initRes.projectSlug;
-      }
+      const initRes = await initProjectFolder(trimmedTitle);
+      if (switchRequestIdRef.current !== reqId) return;
+      const initializedSlug = initRes.projectSlug;
 
       clearTranscriptionCache();
       revokeBlobUrlIfNeeded(audioObjectUrl);
@@ -2519,6 +2570,8 @@ export default function App() {
       setScenes([]);
       setSfxTrack([]);
       setLastTimeShiftUndo(null);
+      setAudioReplaceUndo(null);
+      setTranscribeAudioHandoff(null);
       setIsProcessing(false);
       setProgress(null);
       setRetryNotice(null);
@@ -2532,19 +2585,14 @@ export default function App() {
       setActiveView('editor');
       setActiveStep(1);
 
-      logAction(
-        'Proje',
-        initializedSlug
-          ? `Yeni proje başlatıldı: ${initializedSlug}`
-          : 'Yeni boş proje çalışma alanı başlatıldı',
-        { projectSlug: initializedSlug || undefined, sceneCount: 0 }
+      logAction('Proje', `Yeni proje başlatıldı: ${initializedSlug}`, {
+        projectSlug: initializedSlug,
+        sceneCount: 0,
+      });
+      notifySuccess(
+        'Yeni proje oluşturuldu',
+        `projects/${initializedSlug}/ klasörü hazır. Önceki projeleriniz güvenle korundu.`
       );
-      if (initializedSlug) {
-        notifySuccess(
-          'Yeni proje oluşturuldu',
-          `projects/${initializedSlug}/ klasörü hazır. Önceki projeleriniz güvenle korundu.`
-        );
-      }
     } catch (err) {
       if (switchRequestIdRef.current !== reqId) return;
       const msg = err instanceof Error ? err.message : 'Yeni proje başlatılamadı.';
@@ -3591,6 +3639,7 @@ export default function App() {
             planPrefs={planPrefs}
             resetNonce={resetNonce}
             planResetNonce={planResetNonce}
+            incomingAudioHandoff={transcribeAudioHandoff}
             onHasDataChange={setHasPreprodData}
             onRequestResetPlanMedia={() => {
               setPlanMediaResetError(null);
@@ -3643,7 +3692,18 @@ export default function App() {
             onStartProcess={handleStartProcess}
             onCancelProcess={handleCancelProcess}
             onGoToExistingTimeline={() => setActiveStep(2)}
-            onOpenTranscribeView={() => setActiveView('transcribe')}
+            onOpenTranscribeView={() => {
+              if (audioFile) {
+                setTranscribeAudioHandoff({
+                  file: audioFile,
+                  fileName: audioFile.name || audioFileName,
+                  durationSec: totalAudioDuration,
+                  autoStartTranscribe: false,
+                  nonce: Date.now(),
+                });
+              }
+              setActiveView('transcribe');
+            }}
             onOpenScriptArchitect={() => setScriptArchitectOpen(true)}
           />
         )}

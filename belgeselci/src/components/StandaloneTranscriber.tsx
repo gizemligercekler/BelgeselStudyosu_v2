@@ -132,6 +132,14 @@ function loadPreprodState(): PersistedPreprodState | null {
   }
 }
 
+export interface IncomingTranscribeAudioHandoff {
+  file: File;
+  fileName: string;
+  durationSec: number;
+  autoStartTranscribe?: boolean;
+  nonce: number;
+}
+
 interface StandaloneTranscriberProps {
   settings: EditorSettings;
   studioFlow: StudioFlowSettings;
@@ -141,6 +149,7 @@ interface StandaloneTranscriberProps {
   planPrefs: PlanPreferences;
   resetNonce: number;
   planResetNonce: number;
+  incomingAudioHandoff?: IncomingTranscribeAudioHandoff | null;
   onHasDataChange: (hasData: boolean) => void;
   onRequestResetPlanMedia: () => void;
   onRequestClearAll: () => void;
@@ -182,6 +191,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   planPrefs,
   resetNonce,
   planResetNonce,
+  incomingAudioHandoff = null,
   onHasDataChange,
   onRequestResetPlanMedia,
   onRequestClearAll,
@@ -514,8 +524,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     if (file) void handleSelectFile(file);
   };
 
-  const handleStartTranscribe = async () => {
-    if (!audioFile) {
+  const handleStartTranscribe = async (overrideFile?: File) => {
+    const targetFile = overrideFile ?? audioFile;
+    if (!targetFile) {
       setErrorMessage('Lütfen önce bir ses dosyası (.mp3, .wav, .m4a) seçin veya hazır .SRT yükleyin.');
       return;
     }
@@ -526,12 +537,12 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setIsTranscribing(true);
     setErrorMessage(null);
     setRetryNotice(null);
-    logAction('Transkript', `Deepgram transkript başlatıldı: ${audioFile.name}`, {
+    logAction('Transkript', `Deepgram transkript başlatıldı: ${targetFile.name}`, {
       model: settings.deepgramModel,
     });
 
     try {
-      const extracted = await transcribeAudioInChunks(audioFile, settings, {
+      const extracted = await transcribeAudioInChunks(targetFile, settings, {
         signal: controller.signal,
         onProgress: (p) => setProgress(p),
         onRetryWait: (notice) => setRetryNotice(notice),
@@ -563,6 +574,82 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       transcribeAbortRef.current = null;
     }
   };
+
+  // v4.8.3: Pre-attach Step 1 audio handoff so the director never has to select the audio file twice
+  const lastHandoffNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!incomingAudioHandoff || incomingAudioHandoff.nonce === lastHandoffNonceRef.current) {
+      return;
+    }
+    lastHandoffNonceRef.current = incomingAudioHandoff.nonce;
+    let cancelled = false;
+
+    const bindIncomingAudio = async () => {
+      const incomingFile = incomingAudioHandoff.file;
+      const isSameFile =
+        audioFile !== null &&
+        audioFile.name === incomingFile.name &&
+        audioFile.size === incomingFile.size &&
+        audioFile.lastModified === incomingFile.lastModified;
+
+      setErrorMessage(null);
+      setPlanError(null);
+      setSelectiveError(null);
+      setChapterError(null);
+
+      if (!isSameFile) {
+        try {
+          const { durationSec, objectUrl } = await readAudioDuration(incomingFile);
+          if (cancelled) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+          setAudioFile(incomingFile);
+          setAudioObjectUrl(objectUrl);
+          setAudioDuration(durationSec > 0 ? durationSec : incomingAudioHandoff.durationSec);
+          setSourceLabel(incomingAudioHandoff.fileName || incomingFile.name);
+        } catch {
+          if (cancelled) return;
+          const fallbackUrl = URL.createObjectURL(incomingFile);
+          if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+          setAudioFile(incomingFile);
+          setAudioObjectUrl(fallbackUrl);
+          setAudioDuration(incomingAudioHandoff.durationSec);
+          setSourceLabel(incomingAudioHandoff.fileName || incomingFile.name);
+        }
+        setSegments([]);
+        setScenePlan([]);
+        setPlanModelUsed('');
+        setSelectiveEntries([]);
+        setSelectiveModelUsed('');
+        setChapterEntries([]);
+        setChapterModelUsed('');
+        setSyncAuditReport(null);
+        setSyncAuditError(null);
+        setSyncAuditSnapNotice(null);
+        setSearchQuery('');
+        setPlanSearchQuery('');
+        setCurrentPlaySec(-1);
+        setActiveRightTab('transcript');
+      }
+
+      const canAutoTranscribe =
+        incomingAudioHandoff.autoStartTranscribe === true &&
+        !isTranscribing &&
+        (!isSameFile || segments.length === 0) &&
+        (hasDeepgramKey || Boolean(settings.deepgramApiKey.trim()));
+
+      if (!cancelled && canAutoTranscribe) {
+        void handleStartTranscribe(incomingFile);
+      }
+    };
+
+    void bindIncomingAudio();
+    return () => {
+      cancelled = true;
+    };
+  }, [incomingAudioHandoff]);
 
   const handleGenerateScenePlan = async () => {
     if (segments.length === 0 || isGeneratingPlan) return;
@@ -2257,7 +2344,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 <button
                   type="button"
                   disabled={isGeneratingPlan}
-                  onClick={handleStartTranscribe}
+                  onClick={() => void handleStartTranscribe()}
                   className={`flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
                     audioFile && segments.length === 0
                       ? 'cursor-pointer bg-[#D99B26] text-[#0B0F17] hover:bg-[#E5AA38]'

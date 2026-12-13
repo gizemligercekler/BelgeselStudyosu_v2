@@ -116,7 +116,14 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   const hasSourceReady =
     totalAudioDuration > 0 &&
     Boolean(audioFile || srtSegments.length > 0 || timingPlanEntries.length > 0);
-  const isReadyToProcess = hasSourceReady && images.length > 0;
+  const isAutonomousAudioOnlyMode =
+    Boolean(audioFile || audioFileName) &&
+    images.length === 0 &&
+    srtSegments.length === 0 &&
+    timingPlanEntries.length === 0;
+  const isReadyToProcess = isAutonomousAudioOnlyMode
+    ? totalAudioDuration > 0 && Boolean(audioFile)
+    : hasSourceReady && images.length > 0;
 
   const manualAttachedParts: string[] = [];
   if (srtSegments.length > 0) manualAttachedParts.push(`.SRT (${srtSegments.length})`);
@@ -124,8 +131,9 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   if (selectiveSubtitlesCount > 0) manualAttachedParts.push(`Seçme Altyazı (${selectiveSubtitlesCount})`);
   if (chapterTitlesCount > 0) manualAttachedParts.push(`Başlık (${chapterTitlesCount})`);
   if (images.length > 0) manualAttachedParts.push(`${images.length} görsel`);
-  const showManualActionFooter =
+  const showActionFooter =
     isProcessing ||
+    isAutonomousAudioOnlyMode ||
     showAdvancedManualImport ||
     images.length > 0 ||
     srtSegments.length > 0 ||
@@ -730,8 +738,8 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
         </div>
       )}
 
-      {/* Action Footer & Live Chunk Progress (shown during processing or when manual import drawer/files are active) */}
-      {showManualActionFooter && (
+      {/* Action Footer & Live Chunk Progress (shown for autonomous 0-image audio flow, processing, or manual import) */}
+      {showActionFooter && (
         <div className="rounded-lg border border-white/[0.08] bg-[#131924] p-5">
           {isProcessing ? (
             <div className="space-y-3">
@@ -768,6 +776,39 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                 Uzun belgesellerde zaman kaymasını önlemek için ses 5 dakikalık 16kHz mono WAV parçalarına
                 bölünür ve Deepgram ile sırayla çözümlenir (parçalar arası 1 sn bekleme).
               </p>
+            </div>
+          ) : isAutonomousAudioOnlyMode ? (
+            <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
+              <div className="space-y-0.5 text-xs text-[#94A3B8]">
+                <p className="font-medium text-[#CBD5E1]">
+                  {needsAudioReattach
+                    ? 'Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı hazırlığı'
+                    : `Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı hazırlığı · Ses: ${formatMMSS(totalAudioDuration)}`}
+                </p>
+                <p className="font-mono text-[11px] tabular-nums text-[#64748B]">
+                  {needsAudioReattach ? (
+                    <span className="text-[#D99B26]">
+                      Ses dosyasını tekrar seçin ({audioFileName})
+                    </span>
+                  ) : (
+                    `Ses hazır (${audioFileName}) · Görseller bir sonraki adımda YZ tarafından otomatik planlanır`
+                  )}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={onStartProcess}
+                className={`flex w-full items-center justify-center gap-2 rounded-md px-5 py-2.5 text-sm font-semibold transition-colors sm:w-auto ${
+                  isReadyToProcess
+                    ? 'cursor-pointer bg-[#D99B26] text-[#0B0F17] hover:bg-[#E5AA38]'
+                    : 'cursor-pointer border border-white/[0.12] bg-[#1E293B] text-[#CBD5E1] hover:border-[#D99B26]/40 hover:text-[#F1F5F9]'
+                }`}
+              >
+                <span>✨ Transkript Çıkar ve YZ Planına Geç</span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
             </div>
           ) : (
             <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">

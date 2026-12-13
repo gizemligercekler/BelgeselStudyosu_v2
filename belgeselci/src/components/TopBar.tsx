@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { WizardStep } from '../types/editor';
 import {
@@ -21,6 +22,7 @@ import {
   type ProjectSummaryItem,
 } from '../services/editorApi';
 import { formatMMSS } from '../utils/timelineMath';
+import { sanitizeSlugClient } from '../utils/sceneMediaMeta';
 import {
   isSoundNotificationsEnabled,
   playSuccessChime,
@@ -53,7 +55,7 @@ interface TopBarProps {
   workflowReadyForRender?: boolean;
   activeRenderJob?: FinalRenderJobStatus | null;
   onSwitchProject?: (targetSlug: string) => void;
-  onStartNewProject?: (optionalTitle?: string) => void;
+  onStartNewProject?: (projectTitle: string) => void;
   onJumpToRender?: () => void;
   onOpenWorkflowGuide?: () => void;
   onOpenManual?: () => void;
@@ -124,8 +126,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [projectsList, setProjectsList] = useState<ProjectSummaryItem[]>([]);
   const [isLoadingProjects, setIsLoadingProjects] = useState(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
   const [newProjectTitle, setNewProjectTitle] = useState('');
+  const [newProjectError, setNewProjectError] = useState<string | null>(null);
   const projectsContainerRef = useRef<HTMLDivElement | null>(null);
+  const newProjectInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshProjectsList = useCallback(async (opts?: { silent?: boolean }) => {
     if (!opts?.silent) {
@@ -178,12 +183,57 @@ export const TopBar: React.FC<TopBarProps> = ({
     return found?.displayName || formatSlugFallbackName(clean);
   }, [projectSlug, projectsList]);
 
-  const handleSubmitNewProject = () => {
-    if (!onStartNewProject || isSwitchingProject) return;
-    const trimmed = newProjectTitle.trim();
+  const trimmedNewProjectTitle = newProjectTitle.trim();
+  const previewNewProjectSlug = useMemo(
+    () => (trimmedNewProjectTitle ? sanitizeSlugClient(trimmedNewProjectTitle) : ''),
+    [trimmedNewProjectTitle]
+  );
+
+  const handleCloseNewProjectModal = useCallback(() => {
+    setNewProjectModalOpen(false);
     setNewProjectTitle('');
+    setNewProjectError(null);
+  }, []);
+
+  useEffect(() => {
+    if (!newProjectModalOpen) return;
+    const focusTimer = window.setTimeout(() => {
+      newProjectInputRef.current?.focus();
+    }, 0);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleCloseNewProjectModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [newProjectModalOpen, handleCloseNewProjectModal]);
+
+  const handleOpenNewProjectModal = () => {
+    if (!onStartNewProject || isSwitchingProject) return;
     setProjectsMenuOpen(false);
-    onStartNewProject(trimmed || undefined);
+    setNewProjectTitle('');
+    setNewProjectError(null);
+    setNewProjectModalOpen(true);
+  };
+
+  const handleSubmitNewProject = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!onStartNewProject || isSwitchingProject) return;
+    const cleanName = newProjectTitle.trim();
+    if (!cleanName) {
+      setNewProjectError('Lütfen yeni belgesel için bir proje adı girin (ör. baal_belgeseli).');
+      newProjectInputRef.current?.focus();
+      return;
+    }
+    setNewProjectError(null);
+    setNewProjectTitle('');
+    setNewProjectModalOpen(false);
+    onStartNewProject(cleanName);
   };
 
   useEffect(() => {
@@ -257,6 +307,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   return (
+    <>
     <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0B0F17]/95 backdrop-blur-md">
       <div className="mx-auto max-w-[1440px] px-4 sm:px-6">
         <div className="flex h-14 flex-nowrap items-center justify-between gap-2 lg:gap-3">
@@ -375,32 +426,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                       aria-label="Projeler"
                       className="absolute left-0 mt-2 w-80 origin-top-left overflow-hidden rounded-xl border border-white/[0.1] bg-[#111722] p-2 shadow-2xl shadow-black/70 ring-1 ring-black/40"
                     >
-                      {/* Top Action: + Yeni Proje Başlat */}
+                      {/* Top Action: + Yeni Proje Başlat (always prompts for a project name) */}
                       {onStartNewProject && (
-                        <div className="space-y-1.5 pb-2">
+                        <div className="pb-2">
                           <button
                             type="button"
                             role="menuitem"
                             disabled={isSwitchingProject}
-                            onClick={handleSubmitNewProject}
+                            onClick={handleOpenNewProjectModal}
                             className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/25 disabled:opacity-50"
                           >
                             <Plus className="h-3.5 w-3.5" />
                             <span>Yeni Proje Başlat</span>
                           </button>
-                          <input
-                            type="text"
-                            value={newProjectTitle}
-                            onChange={(e) => setNewProjectTitle(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                handleSubmitNewProject();
-                              }
-                            }}
-                            placeholder="Opsiyonel proje adı (boş bırakılabilir)"
-                            className="w-full rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1.5 text-[11px] text-[#E2E8F0] placeholder-[#64748B] focus:border-[#D99B26]/50 focus:outline-none"
-                          />
                         </div>
                       )}
 
@@ -884,5 +922,105 @@ export const TopBar: React.FC<TopBarProps> = ({
         </nav>
       </div>
     </header>
+
+    {/* v4.8.3: Compact New Project Name Prompt Modal (never opens an unnamed workspace) */}
+    {newProjectModalOpen && (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="new-project-modal-title"
+        onClick={handleCloseNewProjectModal}
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      >
+        <form
+          onSubmit={handleSubmitNewProject}
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-md rounded-xl border border-white/[0.12] bg-[#111722] p-5 shadow-2xl shadow-black/70 ring-1 ring-black/40"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2
+                id="new-project-modal-title"
+                className="font-display text-base font-medium text-[#F1F5F9]"
+              >
+                Yeni Belgesel Proje Adı
+              </h2>
+              <p className="mt-1 text-xs text-[#94A3B8]">
+                Proje klasörünüz otomatik oluşturulur; önceki projeleriniz güvenle korunur.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleCloseNewProjectModal}
+              aria-label="Kapat"
+              className="rounded-md p-1 text-[#64748B] transition-colors hover:bg-white/[0.06] hover:text-[#E2E8F0]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-4 space-y-2.5">
+            <label
+              htmlFor="new-project-name-input"
+              className="block text-xs font-medium text-[#CBD5E1]"
+            >
+              Yeni Belgesel Proje Adı
+            </label>
+            <input
+              ref={newProjectInputRef}
+              id="new-project-name-input"
+              type="text"
+              autoFocus
+              value={newProjectTitle}
+              onChange={(e) => {
+                setNewProjectTitle(e.target.value);
+                if (newProjectError) setNewProjectError(null);
+              }}
+              placeholder="ör. baal_belgeseli"
+              className={`w-full rounded-lg border bg-[#0B0F17] px-3 py-2.5 text-sm text-[#F1F5F9] placeholder-[#64748B] focus:outline-none ${
+                newProjectError
+                  ? 'border-amber-400/70 focus:border-amber-400'
+                  : 'border-white/[0.12] focus:border-[#D99B26]/65'
+              }`}
+            />
+
+            <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.07] bg-[#0B0F17]/80 px-3 py-2">
+              <span className="text-[11px] text-[#64748B]">Klasör önizlemesi</span>
+              <code className="truncate font-mono text-xs text-[#FDE68A]">
+                projects/{previewNewProjectSlug || '<slug>'}/
+              </code>
+            </div>
+
+            {newProjectError && (
+              <p
+                role="alert"
+                className="rounded-md border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+              >
+                {newProjectError}
+              </p>
+            )}
+          </div>
+
+          <div className="mt-5 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={handleCloseNewProjectModal}
+              className="rounded-md border border-white/[0.1] px-3.5 py-2 text-xs font-medium text-[#94A3B8] transition-colors hover:bg-white/[0.05] hover:text-[#F1F5F9]"
+            >
+              İptal
+            </button>
+            <button
+              type="submit"
+              disabled={isSwitchingProject}
+              className="flex items-center gap-1.5 rounded-md bg-[#D99B26] px-4 py-2 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:opacity-55"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Projeyi Oluştur ve Başlat</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    )}
+    </>
   );
 };
