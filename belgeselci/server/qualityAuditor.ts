@@ -18,6 +18,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { loadHarness } from './harnessLoader.ts';
 import { analyzePacingRadar } from './pacingRadar.ts';
+import { runWithBoundedConcurrency } from './customHtmlPool.ts';
 import {
   readJsonWithRetry,
   renameWithRetry,
@@ -176,6 +177,10 @@ export interface ProductionAuditSummary {
     narrationFile?: string;
     hasSelectedMusic: boolean;
     selectedMusicName?: string;
+    crossProjectMusicLeak?: {
+      path: string;
+      foreignProjectSlug?: string;
+    };
     chapterCount: number;
     chapterTwoPlusCount: number;
     alignedChapterTwoPlusCount: number;
@@ -353,6 +358,7 @@ export interface QualityAuditVisionCallParams {
   hydrogenTimeoutMs?: number;
   colabTimeoutMs?: number;
   preferColabDirect?: boolean;
+  keyStartOffset?: number;
   signal?: AbortSignal;
 }
 
@@ -406,6 +412,7 @@ export interface RunQualityAuditOptions {
   checkRenderedOutputMp4?: boolean;
   tempDir?: string;
   hydrogenCircuitCooldownMs?: number;
+  visionConcurrency?: number;
   nowFn?: () => number;
   signal?: AbortSignal;
   onProgress?: (progress: QualityAuditProgress) => void;
@@ -1484,6 +1491,85 @@ interface NormalizedSceneMediaRef {
   baseName: string;
   absPath: string | null;
   fingerprint: string | null;
+  isRenderedMotionOutput: boolean;
+  isEmbeddedMotionPhoto: boolean;
+}
+
+const EMBEDDED_MOTION_PHOTO_FIELD_RE = /^motionSpec\.data\./i;
+
+function isMotionGraphicSceneObj(scene: AuditTimelineScene): boolean {
+  const mt = String(scene.mediaType || '').trim().toLowerCase();
+  if (mt === 'motion_graphic') return true;
+  if (scene.motionSpec && typeof scene.motionSpec === 'object' && scene.motionSpec.template) {
+    return true;
+  }
+  return false;
+}
+
+function isRenderedMotionOutputRef(
+  scene: AuditTimelineScene,
+  sourceField: string,
+  normPathKey: string
+): boolean {
+  if (!isMotionGraphicSceneObj(scene)) return false;
+  if (EMBEDDED_MOTION_PHOTO_FIELD_RE.test(sourceField)) return false;
+  if (sourceField === 'motionSpec.renderedPath') return true;
+  if (normPathKey.includes('media/motion/') || normPathKey.startsWith('motion/')) return true;
+  if (
+    (sourceField === 'filename' || sourceField.startsWith('videoClips[')) &&
+    VIDEO_EXTENSIONS.has(path.posix.extname(normPathKey))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function computeMotionSceneContentSignature(scene: AuditTimelineScene): string {
+  if (!isMotionGraphicSceneObj(scene)) return '';
+  const tpl = String(scene.motionSpec?.template || '').trim().toLowerCase();
+  const title = String(scene.cleanTitle || scene.title || '').trim().toLocaleLowerCase('tr-TR');
+  const excerpt = String(scene.matchedExcerpt || scene.transcriptSnippet || '')
+    .trim()
+    .slice(0, 240)
+    .toLocaleLowerCase('tr-TR');
+  const customHtml = String(scene.customHtmlPath || scene.motionSpec?.customHtmlPath || '').trim();
+  const inlineHtmlHash = scene.motionSpec?.inlineHtml
+    ? crypto.createHash('sha1').update(String(scene.motionSpec.inlineHtml)).digest('hex').slice(0, 12)
+    : '';
+  const rawData =
+    scene.motionSpec?.data && typeof scene.motionSpec.data === 'object'
+      ? (scene.motionSpec.data as Record<string, unknown>)
+      : {};
+  const excludedDataKeys = new Set([
+    'imagePath',
+    'backdropPath',
+    'backgroundImage',
+    'photoPath',
+    'sourceImage',
+    'imageUrl',
+    'leftImagePath',
+    'rightImagePath',
+    'sourceFile',
+    'localPath',
+    'images',
+    'needsAiBackdrop',
+  ]);
+  const sortedEntries: Array<[string, unknown]> = [];
+  for (const k of Object.keys(rawData).sort()) {
+    if (excludedDataKeys.has(k)) continue;
+    const v = rawData[k];
+    if (v === undefined || v === null || v === '') continue;
+    sortedEntries.push([k, v]);
+  }
+  const payload = JSON.stringify({
+    tpl,
+    title,
+    excerpt,
+    customHtml,
+    inlineHtmlHash,
+    data: sortedEntries,
+  });
+  return crypto.createHash('sha1').update(payload).digest('hex');
 }
 
 function isFingerprintableMediaPath(absPath: string): boolean {
@@ -1535,9 +1621,18 @@ function collectUniqueSceneMediaRefs(
   scene: AuditTimelineScene,
   projectDir: string
 ): NormalizedSceneMediaRef[] {
-  const rawCandidates: Array<unknown> = extractSceneMediaRefs(scene).map((item) => item.raw);
-  if (scene.customHtmlPath) rawCandidates.push(scene.customHtmlPath);
-  if (scene.motionSpec?.customHtmlPath) rawCandidates.push(scene.motionSpec.customHtmlPath);
+  const rawCandidates: Array<{ raw: unknown; sourceField: string }> = extractSceneMediaRefs(
+    scene
+  ).map((item) => ({ raw: item.raw, sourceField: item.sourceField }));
+  if (scene.customHtmlPath) {
+    rawCandidates.push({ raw: scene.customHtmlPath, sourceField: 'customHtmlPath' });
+  }
+  if (scene.motionSpec?.customHtmlPath) {
+    rawCandidates.push({
+      raw: scene.motionSpec.customHtmlPath,
+      sourceField: 'motionSpec.customHtmlPath',
+    });
+  }
 
   const uniqueRefs: NormalizedSceneMediaRef[] = [];
   const byPathKey = new Map<string, NormalizedSceneMediaRef>();
@@ -1545,9 +1640,17 @@ function collectUniqueSceneMediaRefs(
   const byAbsPath = new Map<string, NormalizedSceneMediaRef>();
   const byFingerprint = new Map<string, NormalizedSceneMediaRef>();
 
-  for (const raw of rawCandidates) {
+  for (const cand of rawCandidates) {
+    const raw = cand.raw;
     const norm = normalizeSceneMediaPathForDuplicateCheck(raw, projectDir);
     if (!norm) continue;
+
+    const isEmbeddedMotionPhoto = EMBEDDED_MOTION_PHOTO_FIELD_RE.test(cand.sourceField);
+    const isRenderedMotionOutput = isRenderedMotionOutputRef(
+      scene,
+      cand.sourceField,
+      norm.pathKey
+    );
 
     let absPath: string | null = null;
     let fingerprint: string | null = null;
@@ -1569,6 +1672,10 @@ function collectUniqueSceneMediaRefs(
     if (existing) {
       if (!existing.pathKeys.includes(norm.pathKey)) {
         existing.pathKeys.push(norm.pathKey);
+      }
+      if (isEmbeddedMotionPhoto) {
+        existing.isEmbeddedMotionPhoto = true;
+        existing.isRenderedMotionOutput = false;
       }
       if (!existing.absPath && absPath) {
         existing.absPath = absPath;
@@ -1595,6 +1702,8 @@ function collectUniqueSceneMediaRefs(
       baseName: norm.baseName,
       absPath,
       fingerprint,
+      isRenderedMotionOutput,
+      isEmbeddedMotionPhoto,
     };
     uniqueRefs.push(entry);
     byPathKey.set(norm.pathKey, entry);
@@ -1629,6 +1738,9 @@ async function detectDuplicateMediaIssues(params: {
     sceneIndex: number;
     orderNumber: number;
     sceneTitle: string;
+    isMotionGraphic: boolean;
+    motionContentSignature: string;
+    embeddedPhotoKeys: Set<string>;
     refs: NormalizedSceneMediaRef[];
   }> = [];
 
@@ -1638,8 +1750,25 @@ async function detectDuplicateMediaIssues(params: {
 
     const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
     const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+    const isMotionGraphic = isMotionGraphicSceneObj(scene);
+    const motionContentSignature = isMotionGraphic ? computeMotionSceneContentSignature(scene) : '';
     const sceneRefs = collectUniqueSceneMediaRefs(scene, params.projectDir);
-    perSceneCollected.push({ sceneIndex, orderNumber, sceneTitle, refs: sceneRefs });
+    const embeddedPhotoKeys = new Set<string>();
+    for (const r of sceneRefs) {
+      if (r.isEmbeddedMotionPhoto) {
+        for (const pk of r.pathKeys) embeddedPhotoKeys.add(pk);
+        if (r.fingerprint) embeddedPhotoKeys.add(`fp:${r.fingerprint}`);
+      }
+    }
+    perSceneCollected.push({
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      isMotionGraphic,
+      motionContentSignature,
+      embeddedPhotoKeys,
+      refs: sceneRefs,
+    });
     const reportedCollisionKeysForScene = new Set<string>();
     const reportedOwnerPairsForScene = new Set<string>();
 
@@ -1772,20 +1901,59 @@ async function detectDuplicateMediaIssues(params: {
       orderNumber: number;
       displayPath: string;
       dhash: string;
+      isMotionGraphic: boolean;
+      isRenderedMotionOutput: boolean;
+      motionContentSignature: string;
+      embeddedPhotoKeys: Set<string>;
     }> = [];
 
+    const hasSharedEmbeddedPhoto = (a: Set<string>, b: Set<string>): boolean => {
+      if (a.size === 0 || b.size === 0) return false;
+      for (const k of a) {
+        if (b.has(k)) return true;
+      }
+      return false;
+    };
+
     for (const item of perSceneCollected) {
-      const currentSceneHashes: Array<{ displayPath: string; dhash: string }> = [];
+      const currentSceneHashes: Array<{
+        displayPath: string;
+        dhash: string;
+        isRenderedMotionOutput: boolean;
+      }> = [];
       for (const ref of item.refs) {
         if (!ref.absPath) continue;
         const dhash = dHashByPath.get(path.resolve(ref.absPath));
         if (!dhash) continue;
-        currentSceneHashes.push({ displayPath: ref.displayPath, dhash });
+        currentSceneHashes.push({
+          displayPath: ref.displayPath,
+          dhash,
+          isRenderedMotionOutput: ref.isRenderedMotionOutput,
+        });
 
         for (const prev of seenDHashRefs) {
           if (prev.sceneIndex === item.sceneIndex) continue;
           const pairKey = makePairKey(prev.sceneIndex, item.sceneIndex);
           if (reportedScenePairs.has(pairKey)) continue;
+
+          // v4.9.0 Zero False-Positive Shield:
+          // Pure typographic/infographic motion_graphic outputs (highlighter_doc, split_compare,
+          // quote_card, timeline_ribbon, stat_counter, etc.) share parchment/dark card backgrounds
+          // and can collide in 9x8 grayscale dHash (Hamming 0-1/64) despite distinct text/data.
+          // Never flag two distinct-content motion_graphic MP4s as duplicate_media unless they
+          // share an embedded photo (`motionSpec.data.imagePath` / `backgroundImage` — already checked!).
+          if (
+            item.isMotionGraphic &&
+            prev.isMotionGraphic &&
+            ref.isRenderedMotionOutput &&
+            prev.isRenderedMotionOutput &&
+            !hasSharedEmbeddedPhoto(item.embeddedPhotoKeys, prev.embeddedPhotoKeys) &&
+            item.motionContentSignature !== '' &&
+            prev.motionContentSignature !== '' &&
+            item.motionContentSignature !== prev.motionContentSignature
+          ) {
+            continue;
+          }
 
           const dist = dHashHammingDistance(dhash, prev.dhash);
           if (dist <= DHASH_MAX_HAMMING_DISTANCE) {
@@ -1823,6 +1991,10 @@ async function detectDuplicateMediaIssues(params: {
           orderNumber: item.orderNumber,
           displayPath: h.displayPath,
           dhash: h.dhash,
+          isMotionGraphic: item.isMotionGraphic,
+          isRenderedMotionOutput: h.isRenderedMotionOutput,
+          motionContentSignature: item.motionContentSignature,
+          embeddedPhotoKeys: item.embeddedPhotoKeys,
         });
       }
     }
@@ -3505,6 +3677,142 @@ function scanAudioFilesInDir(dirPath: string): string[] {
 }
 
 /**
+ * v4.9.0 Project Isolation & Cross-Project BGM Leak Detector:
+ * Detects when a music track path references another project folder (e.g. `projects/gobeklitepe_belgeseli/...`
+ * or an absolute path inside a sibling project directory) so a previous documentary's soundtrack
+ * can NEVER silently leak into another project's audit or render.
+ */
+export function detectCrossProjectMusicLeak(
+  rawRef: string,
+  projectDir: string,
+  projectSlug?: string
+): { isCrossProject: boolean; foreignProjectSlug?: string } {
+  const cleaned = String(rawRef || '').trim();
+  if (!cleaned) return { isCrossProject: false };
+
+  const currentSlug = String(projectSlug || path.basename(path.resolve(projectDir)) || '')
+    .trim()
+    .toLowerCase();
+  const normSlash = cleaned.replace(/\\/g, '/');
+
+  // 1) Relative or API path referencing `projects/<otherSlug>/...`
+  const projectsSegMatch = normSlash.match(/(?:^|\/)projects\/([^/]+)\//i);
+  if (projectsSegMatch) {
+    const referencedSlug = projectsSegMatch[1].trim();
+    if (referencedSlug && currentSlug && referencedSlug.toLowerCase() !== currentSlug) {
+      return { isCrossProject: true, foreignProjectSlug: referencedSlug };
+    }
+  }
+
+  // 2) Relative traversal `../<otherSlug>/...`
+  const traversalMatch = normSlash.match(/^\.\.\/([^/]+)\//);
+  if (traversalMatch) {
+    const referencedSlug = traversalMatch[1].trim();
+    if (referencedSlug && currentSlug && referencedSlug.toLowerCase() !== currentSlug) {
+      return { isCrossProject: true, foreignProjectSlug: referencedSlug };
+    }
+  }
+
+  // 3) Absolute path inside sibling project folder under `path.dirname(projectDir)`
+  if (path.isAbsolute(cleaned)) {
+    const resolvedAbs = path.resolve(cleaned);
+    const resolvedProj = path.resolve(projectDir);
+    const projectsParent = path.dirname(resolvedProj);
+    const relFromParent = path.relative(projectsParent, resolvedAbs);
+    if (
+      relFromParent &&
+      !relFromParent.startsWith('..') &&
+      !path.isAbsolute(relFromParent)
+    ) {
+      const firstSeg = relFromParent.split(path.sep)[0];
+      if (
+        firstSeg &&
+        firstSeg.toLowerCase() !== path.basename(resolvedProj).toLowerCase() &&
+        firstSeg.toLowerCase() !== 'brand-assets'
+      ) {
+        return { isCrossProject: true, foreignProjectSlug: firstSeg };
+      }
+    }
+  }
+
+  return { isCrossProject: false };
+}
+
+/**
+ * v4.9.0 Auto-Cleaner: Strips any cross-project BGM path references from a timeline document.
+ */
+export function sanitizeCrossProjectMusicFromTimeline<T extends AuditTimelineDocument>(
+  timeline: T,
+  projectDir: string,
+  projectSlug?: string
+): {
+  cleanedTimeline: T;
+  removedPaths: Array<{ field: string; path: string; foreignProjectSlug?: string }>;
+} {
+  const removedPaths: Array<{ field: string; path: string; foreignProjectSlug?: string }> = [];
+  const clone: Record<string, unknown> = { ...(timeline as Record<string, unknown>) };
+
+  const checkAndTrack = (field: string, raw: unknown): boolean => {
+    if (typeof raw !== 'string' || !raw.trim()) return false;
+    const leak = detectCrossProjectMusicLeak(raw, projectDir, projectSlug);
+    if (leak.isCrossProject) {
+      removedPaths.push({
+        field,
+        path: raw.trim(),
+        ...(leak.foreignProjectSlug ? { foreignProjectSlug: leak.foreignProjectSlug } : {}),
+      });
+      return true;
+    }
+    return false;
+  };
+
+  if (checkAndTrack('selectedMusic', clone.selectedMusic)) {
+    delete clone.selectedMusic;
+  }
+  if (checkAndTrack('musicTrack', clone.musicTrack)) {
+    delete clone.musicTrack;
+  }
+  if (Array.isArray(clone.musicTracks)) {
+    clone.musicTracks = clone.musicTracks.filter((entry) => {
+      const ref =
+        typeof entry === 'string'
+          ? entry
+          : entry && typeof entry === 'object'
+            ? String((entry as { path?: unknown; filename?: unknown }).path || (entry as { filename?: unknown }).filename || '')
+            : '';
+      return !checkAndTrack('musicTracks', ref);
+    });
+  }
+  if (clone.renderSettings && typeof clone.renderSettings === 'object' && !Array.isArray(clone.renderSettings)) {
+    const rs = { ...(clone.renderSettings as Record<string, unknown>) };
+    if (checkAndTrack('renderSettings.selectedMusic', rs.selectedMusic)) {
+      delete rs.selectedMusic;
+    }
+    if (checkAndTrack('renderSettings.musicTrack', rs.musicTrack)) {
+      delete rs.musicTrack;
+    }
+    clone.renderSettings = rs;
+  }
+  if (clone.brandPackaging && typeof clone.brandPackaging === 'object' && !Array.isArray(clone.brandPackaging)) {
+    const bp = { ...(clone.brandPackaging as Record<string, unknown>) };
+    if (Array.isArray(bp.musicTracks)) {
+      bp.musicTracks = bp.musicTracks.filter((entry) => {
+        const ref =
+          typeof entry === 'string'
+            ? entry
+            : entry && typeof entry === 'object'
+              ? String((entry as { path?: unknown; filename?: unknown }).path || (entry as { filename?: unknown }).filename || '')
+              : '';
+        return !checkAndTrack('brandPackaging.musicTracks', ref);
+      });
+    }
+    clone.brandPackaging = bp;
+  }
+
+  return { cleanedTimeline: clone as T, removedPaths };
+}
+
+/**
  * v4.4-C: Comprehensive 0-Quota Deterministic Pre-Audit (`runDeterministicPreAudit`).
  * Preserves 100% of `runLocalPreChecks` and adds:
  *  - Stale / unrendered `custom_html` animations (`stale_animation`)
@@ -3696,77 +4004,45 @@ export async function runDeterministicPreAudit(params: {
 
   let hasSelectedMusic = false;
   let selectedMusicName: string | undefined;
+  let crossProjectMusicLeak: { path: string; foreignProjectSlug?: string } | undefined;
+
   if (rawSelectedMusic && rawSelectedMusic.toLowerCase() !== 'none') {
-    selectedMusicName = path.basename(rawSelectedMusic);
-    if (
-      resolveMusicTrackExists(rawSelectedMusic) ||
-      (!params.brandMusicDir && rawSelectedMusic.length > 0)
-    ) {
-      hasSelectedMusic = true;
+    // v4.9.0 Project Isolation: detect & block cross-project BGM path leaks!
+    const leak = detectCrossProjectMusicLeak(rawSelectedMusic, projectDir, timeline.projectSlug);
+    if (leak.isCrossProject) {
+      crossProjectMusicLeak = {
+        path: rawSelectedMusic,
+        ...(leak.foreignProjectSlug ? { foreignProjectSlug: leak.foreignProjectSlug } : {}),
+      };
+      audioWarnings.push(
+        `⚠️ Başka projeye ait fon müziği yolu tespit edildi (${leak.foreignProjectSlug || 'harici proje'}: ${path.basename(rawSelectedMusic)}) — proje izolasyonu için yoksayıldı ve temizlenebilir.`
+      );
     } else {
-      audioWarnings.push(`Seçili fon müziği diskte bulunamadı: ${selectedMusicName}`);
+      selectedMusicName = path.basename(rawSelectedMusic);
+      if (
+        resolveMusicTrackExists(rawSelectedMusic) ||
+        (!params.brandMusicDir && rawSelectedMusic.length > 0)
+      ) {
+        hasSelectedMusic = true;
+      } else {
+        audioWarnings.push(`Seçili fon müziği diskte bulunamadı: ${selectedMusicName}`);
+      }
     }
   } else if (!brandPackagingMusicDisabled) {
-    // Fallback 1: Mirror Step3Export & /api/brand/status — active brand-assets/brand_config.json + brand-assets/music/
-    if (params.brandMusicDir && fs.existsSync(params.brandMusicDir)) {
-      let brandConfigMusicEnabled = true;
-      let brandConfigTracks: string[] = [];
-      const brandConfigPath = path.join(path.dirname(params.brandMusicDir), 'brand_config.json');
-      if (fs.existsSync(brandConfigPath)) {
-        try {
-          const parsedCfg = JSON.parse(
-            (await fsp.readFile(brandConfigPath, 'utf8')).replace(/^\uFEFF/, '')
-          ) as { musicEnabled?: unknown; musicTracks?: unknown[] };
-          if (parsedCfg.musicEnabled === false) {
-            brandConfigMusicEnabled = false;
-          }
-          if (Array.isArray(parsedCfg.musicTracks)) {
-            brandConfigTracks = parsedCfg.musicTracks.map(extractTrackRef).filter(Boolean);
-          }
-        } catch {
-          // ignore malformed brand_config.json
-        }
-      }
-
-      if (brandConfigMusicEnabled) {
-        for (const cand of brandConfigTracks) {
-          if (resolveMusicTrackExists(cand)) {
-            hasSelectedMusic = true;
-            selectedMusicName = path.basename(cand);
-            break;
-          }
-        }
-        if (!hasSelectedMusic) {
-          const entries = await fsp
-            .readdir(params.brandMusicDir, { withFileTypes: true })
-            .catch(() => []);
-          const firstAudio = entries
-            .filter((e) => e.isFile() && BGM_AUDIO_EXTS.has(path.extname(e.name).toLowerCase()))
-            .map((e) => e.name)
-            .sort()[0];
-          if (firstAudio) {
-            hasSelectedMusic = true;
-            selectedMusicName = firstAudio;
-          }
-        }
-      }
-    }
-
-    // Fallback 2: Project-local music/ or media/music/ folder
-    if (!hasSelectedMusic) {
-      for (const relMusicDir of ['music', path.join('media', 'music')]) {
-        const absMusicDir = resolveInsideDir(projectDir, relMusicDir);
-        if (!absMusicDir || !fs.existsSync(absMusicDir)) continue;
-        const entries = await fsp.readdir(absMusicDir, { withFileTypes: true }).catch(() => []);
-        const firstProjAudio = entries
-          .filter((e) => e.isFile() && BGM_AUDIO_EXTS.has(path.extname(e.name).toLowerCase()))
-          .map((e) => e.name)
-          .sort()[0];
-        if (firstProjAudio) {
-          hasSelectedMusic = true;
-          selectedMusicName = firstProjAudio;
-          break;
-        }
+    // v4.9.0 Project Isolation: ONLY scan THIS project's own music/ or media/music/ folder.
+    // NEVER auto-inherit another documentary's BGM from global brand-assets/brand_config.json!
+    for (const relMusicDir of ['music', path.join('media', 'music')]) {
+      const absMusicDir = resolveInsideDir(projectDir, relMusicDir);
+      if (!absMusicDir || !fs.existsSync(absMusicDir)) continue;
+      const entries = await fsp.readdir(absMusicDir, { withFileTypes: true }).catch(() => []);
+      const firstProjAudio = entries
+        .filter((e) => e.isFile() && BGM_AUDIO_EXTS.has(path.extname(e.name).toLowerCase()))
+        .map((e) => e.name)
+        .sort()[0];
+      if (firstProjAudio) {
+        hasSelectedMusic = true;
+        selectedMusicName = firstProjAudio;
+        break;
       }
     }
 
@@ -3944,6 +4220,7 @@ export async function runDeterministicPreAudit(params: {
       ...(foundNarrationFile ? { narrationFile: foundNarrationFile } : {}),
       hasSelectedMusic,
       ...(selectedMusicName ? { selectedMusicName } : {}),
+      ...(crossProjectMusicLeak ? { crossProjectMusicLeak } : {}),
       chapterCount: chapters.length,
       chapterTwoPlusCount: chapterTwoPlus.length,
       alignedChapterTwoPlusCount,
@@ -4682,40 +4959,75 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     }
   }
 
-  // Step 3: Two-Stage Forensic Vision Audit per scene (with 90s Hydrogen Circuit Breaker)
+  // Step 3: Two-Stage Forensic Vision Audit per scene (with 90s Hydrogen Circuit Breaker + v4.9.0 Bounded Gemini Concurrency / Strict Colab Concurrency=1)
   if (!stoppedReason && visionInvoker) {
     const qaSystemInstruction = loadHarness('qa_auditor', undefined, {
       baseDir: harnessesDir,
     });
     const parseArr = parserHooks?.parseJsonArray || fallbackParseJsonArray;
     const anchorJsonCompact = JSON.stringify(eraAnchor || {});
+    const requestedVisionConcurrency = Math.max(
+      1,
+      Math.min(3, Math.floor(Number(options.visionConcurrency) || 1))
+    );
     let avgSceneMs: number | null = null;
     let consecutiveHydrogenBusyFallback = 0;
     let hydrogenCooldownUntil = 0;
+    let completedVisionIdxCount = 0;
+    let stopAllWorkers = false;
+    let colabSerialTail: Promise<void> = Promise.resolve();
 
-    for (let i = 0; i < targetIndices.length; i++) {
+    const withColabSerialLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+      const prev = colabSerialTail;
+      let release!: () => void;
+      colabSerialTail = new Promise<void>((res) => {
+        release = res;
+      });
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    };
+
+    const runSingleSceneVision = async (sceneIndex: number, workerSlot: number): Promise<void> => {
+      if (stopAllWorkers) {
+        if (errorCode === 'FLASH_APPROVAL_REQUIRED') {
+          skippedScenes.push({
+            sceneIndex,
+            orderNumber: scenes[sceneIndex]?.orderNumber ?? sceneIndex + 1,
+            reason: 'FLASH_APPROVAL_REQUIRED nedeniyle durduruldu',
+          });
+        }
+        return;
+      }
       if (signal?.aborted) {
         partial = true;
         stoppedReason = 'Denetim kullanıcı tarafından iptal edildi.';
         errorCode = 'QA_AUDIT_CANCELLED';
-        break;
+        stopAllWorkers = true;
+        return;
       }
 
-      const sceneIndex = targetIndices[i];
       const scene = scenes[sceneIndex];
       const orderNumber = typeof scene?.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
       const sceneTitle = String(scene?.cleanTitle || scene?.title || `Sahne #${orderNumber}`).trim();
-      const remaining = targetIndices.length - i;
+      const remaining = Math.max(1, targetIndices.length - completedVisionIdxCount);
       const etaSec =
-        avgSceneMs !== null ? Math.max(1, Math.round((avgSceneMs * remaining) / 1000)) : null;
+        avgSceneMs !== null
+          ? Math.max(1, Math.round((avgSceneMs * remaining) / (1000 * requestedVisionConcurrency)))
+          : null;
 
       emitProgress({
-        checked: i,
+        checked: completedVisionIdxCount,
         total: targetIndices.length,
         currentScene: orderNumber,
         currentSceneTitle: sceneTitle,
         etaSec,
-        stage: `Sahne #${orderNumber} adli Vision taraması yapılıyor...`,
+        stage: `Sahne #${orderNumber} adli Vision taraması yapılıyor${
+          requestedVisionConcurrency > 1 ? ` (${requestedVisionConcurrency}x Gemini havuzu)` : ''
+        }...`,
       });
 
       const sceneStart = Date.now();
@@ -4726,7 +5038,8 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           orderNumber,
           reason: 'Görsel/video karesi bulunamadığı için Vision taraması atlandı.',
         });
-        continue;
+        completedVisionIdxCount += 1;
+        return;
       }
 
       const isVideoMedia =
@@ -4765,7 +5078,8 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           orderNumber,
           reason: 'FFmpeg ile kare çıkarılamadı.',
         });
-        continue;
+        completedVisionIdxCount += 1;
+        return;
       }
 
       const narration = String(
@@ -4790,7 +5104,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           : []),
         ...(isInfographicOrHud
           ? [
-              `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; yalnızca gerçek İngilizce sızıntı, yanlış dini/kültürel ikonografi, metin taşması/kontrast veya boş/bozuk katman varsa raporla.`,
+              `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; saf tipografik motion_graphic şablonlarını fotoğraf/duble gibi raporlama; yalnızca gerçek İngilizce sızıntı, yanlış dini/kültürel ikonografi, metin taşması/kontrast veya boş/bozuk katman varsa raporla.`,
             ]
           : []),
         `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de sahnenin KENDİ dönemi (sceneEffectiveEra) + EraAnchorSheet (ve varsa timelineEras[]) + anlatımıyla çapraz sorgula. Sahne başka bir çağa geçiyorsa ana dönem yasaklarını dayatma! Soyut/felsefi anlatım altındaki atmosferik B-Roll sahnelerine sahte "low_relevance" basma; yalnızca açık çelişki/kopukluk varsa bildir. Vision ile tek harflik Türkçe İ/I/ı/i/Ö/O/Ü/U tahmini veya kendini tekrarlayan no-op ('X' -> 'X') bulgu ASLA üretme; tüm alanlar %100 Türkçe olmalı (kesik anlatımı kusur sayma). Emin değilsen [] döndür; sahne başına en fazla ${QA_MAX_ISSUES_PER_SCENE} benzersiz bulgu döndür. Her nesnede "sceneIndex", "sceneEffectiveEra", "severity", "category", "visualObservation", "evidence", "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
@@ -4800,7 +5114,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
       const preferColabDirect = hydrogenCooldownUntil > nowFn();
 
       try {
-        const visionRes = await visionInvoker({
+        const invokePayload: QualityAuditVisionCallParams = {
           prompt,
           systemInstruction: qaSystemInstruction,
           imageBase64: frame.base64,
@@ -4812,8 +5126,14 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           hydrogenTimeoutMs: QA_HYDROGEN_TIMEOUT_MS,
           colabTimeoutMs: QA_COLAB_TIMEOUT_MS,
           preferColabDirect,
+          ...(requestedVisionConcurrency > 1 ? { keyStartOffset: workerSlot } : {}),
           signal,
-        });
+        };
+
+        // Strictly serialize if Colab failover is active so Colab VRAM never receives >1 concurrent request!
+        const visionRes = preferColabDirect
+          ? await withColabSerialLock(() => visionInvoker(invokePayload))
+          : await visionInvoker(invokePayload);
 
         if (visionRes.modelUsed) lastModelUsed = visionRes.modelUsed;
 
@@ -4885,7 +5205,8 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           partial = true;
           stoppedReason = 'Denetim kullanıcı tarafından iptal edildi.';
           errorCode = 'QA_AUDIT_CANCELLED';
-          break;
+          stopAllWorkers = true;
+          return;
         }
         if (isFlashApprovalRequiredError(err)) {
           partial = true;
@@ -4894,15 +5215,13 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
               ? err.message
               : 'Hydrogen ve Colab meşgul; kullanıcı onayı olmadan Flash kullanılmadı.';
           errorCode = 'FLASH_APPROVAL_REQUIRED';
-          for (let rest = i; rest < targetIndices.length; rest++) {
-            const rIdx = targetIndices[rest];
-            skippedScenes.push({
-              sceneIndex: rIdx,
-              orderNumber: scenes[rIdx]?.orderNumber ?? rIdx + 1,
-              reason: 'FLASH_APPROVAL_REQUIRED nedeniyle durduruldu',
-            });
-          }
-          break;
+          stopAllWorkers = true;
+          skippedScenes.push({
+            sceneIndex,
+            orderNumber,
+            reason: 'FLASH_APPROVAL_REQUIRED nedeniyle durduruldu',
+          });
+          return;
         }
 
         // Single-scene failure or CONTEXT_LENGTH_EXCEEDED: never crash the whole audit!
@@ -4917,11 +5236,22 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           orderNumber,
           reason,
         });
+      } finally {
+        completedVisionIdxCount += 1;
+        const elapsed = Math.max(200, Date.now() - sceneStart);
+        avgSceneMs = avgSceneMs === null ? elapsed : avgSceneMs * 0.6 + elapsed * 0.4;
       }
+    };
 
-      const elapsed = Math.max(200, Date.now() - sceneStart);
-      avgSceneMs = avgSceneMs === null ? elapsed : avgSceneMs * 0.6 + elapsed * 0.4;
-    }
+    await runWithBoundedConcurrency(
+      targetIndices,
+      requestedVisionConcurrency,
+      async (sceneIndex, _idx, workerSlot) => {
+        await runSingleSceneVision(sceneIndex, workerSlot);
+      },
+      { signal }
+    );
+    skippedScenes.sort((a, b) => a.sceneIndex - b.sceneIndex);
   } else if (!stoppedReason && !visionInvoker) {
     partial = true;
     stoppedReason = 'Aktif Vision LLM bağlantısı bulunamadığı için yalnızca lokal ön-tarama kaydedildi.';

@@ -97,6 +97,7 @@ export interface WorkflowStepEvaluation {
 }
 
 export type AutopilotTaskId =
+  | 'prepare_omni_video_jobs'
   | 'fix_timing'
   | 'fetch_missing_stock'
   | 'fill_short_video_clips'
@@ -106,7 +107,7 @@ export type AutopilotTaskId =
 
 export interface AutopilotTask {
   id: AutopilotTaskId;
-  order: 1 | 2 | 3 | 4 | 5 | 6;
+  order: 0 | 1 | 2 | 3 | 4 | 5 | 6;
   title: string;
   shortTitle: string;
   description: string;
@@ -116,6 +117,27 @@ export interface AutopilotTask {
   engineLabel: string;
   sceneIds: string[];
   sceneOrders: number[];
+}
+
+export function createPrepareOmniVideoJobsTask(
+  maxClips: number,
+  durationSec: number
+): AutopilotTask {
+  const safeMaxClips = Math.max(1, Math.min(10, Math.round(maxClips || 8)));
+  const safeDuration = Math.max(5, Math.min(15, Math.round(durationSec || 8)));
+  return {
+    id: 'prepare_omni_video_jobs',
+    order: 0,
+    title: 'Altın Sahneleri Seç & video_jobs.json Hazırla (LLM-İlk)',
+    shortTitle: 'Omni Prompt Hazırlığı (LLM)',
+    description: `Görsel indirme başlamadan önce en güçlü ${safeMaxClips} altın sahne seçilip video_jobs.json (~20 sn) üretilir; bitince Colab güvenle kapatılabilir.`,
+    count: safeMaxClips,
+    unitLabel: `${safeMaxClips} sahne (${safeDuration} sn)`,
+    needsLlm: true,
+    engineLabel: 'AI Video Yönetmeni (Colab / Gemini)',
+    sceneIds: [],
+    sceneOrders: [],
+  };
 }
 
 export function createOmniVideoAutopilotTask(
@@ -146,6 +168,76 @@ export function createOmniVideoAutopilotTask(
     engineLabel: 'AI Studio · Omni 1.2 Flash',
     sceneIds: [],
     sceneOrders: [],
+  };
+}
+
+/**
+ * v4.9.0 Zero-Waste LLM-First Autopilot Plan Builder:
+ * When Omni AI Video is enabled and `video_jobs.json` does not yet exist with pending jobs,
+ * inserts `prepare_omni_video_jobs` at Step 1 (index 0, BEFORE any image/media downloads)
+ * so Colab/Hydrogen finishes all LLM work in ~20s and can be shut down immediately,
+ * while `generate_omni_videos` runs at the end with 0-LLM (`needsLlm: false`).
+ */
+export function buildAutopilotPlanWithOmni(
+  basePlan: AutopilotPlan,
+  options: {
+    includeOmniVideo: boolean;
+    sceneCount: number;
+    maxClips: number;
+    durationSec: number;
+    hasReadyJobsFile?: boolean;
+    pendingExistingCount?: number;
+  }
+): AutopilotPlan {
+  if (!options.includeOmniVideo || options.sceneCount <= 0) {
+    return basePlan;
+  }
+
+  const hasReadyJobs = Boolean(
+    options.hasReadyJobsFile &&
+      typeof options.pendingExistingCount === 'number' &&
+      options.pendingExistingCount > 0
+  );
+
+  const alreadyHasPrepare = basePlan.tasks.some((t) => t.id === 'prepare_omni_video_jobs');
+  const alreadyHasOmni = basePlan.tasks.some((t) => t.id === 'generate_omni_videos');
+  const tasks: AutopilotTask[] = [...basePlan.tasks];
+
+  let addedItems = 0;
+
+  if (!hasReadyJobs && !alreadyHasPrepare) {
+    const prepTask = createPrepareOmniVideoJobsTask(options.maxClips, options.durationSec);
+    tasks.unshift(prepTask);
+    addedItems += prepTask.count;
+  }
+
+  if (!alreadyHasOmni) {
+    const omniTask = createOmniVideoAutopilotTask(options.maxClips, options.durationSec, {
+      hasReadyJobsFile: hasReadyJobs,
+      pendingExistingCount: options.pendingExistingCount,
+    });
+    // Because prepare_omni_video_jobs runs first (or video_jobs.json already exists),
+    // the video rendering step itself requires 0 LLM!
+    const zeroLlmOmniTask: AutopilotTask = {
+      ...omniTask,
+      needsLlm: false,
+    };
+    tasks.push(zeroLlmOmniTask);
+    addedItems += zeroLlmOmniTask.count;
+  }
+
+  const llmTaskTitles = tasks.filter((t) => t.needsLlm).map((t) => t.title);
+  return {
+    ...basePlan,
+    tasks,
+    totalTaskCount: tasks.length,
+    totalAffectedItems: basePlan.totalAffectedItems + addedItems,
+    needsLlm: llmTaskTitles.length > 0,
+    llmTaskTitles,
+    summaryHeadline:
+      basePlan.tasks.length > 0
+        ? `${basePlan.summaryHeadline} + Omni AI Video (LLM-İlk)`
+        : `${options.pendingExistingCount && hasReadyJobs ? options.pendingExistingCount : Math.max(1, Math.min(10, Math.round(options.maxClips || 8)))} altın sahne Omni 1.2 Flash AI videosuna çevrilecek`,
   };
 }
 

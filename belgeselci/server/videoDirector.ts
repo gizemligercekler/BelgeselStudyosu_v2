@@ -169,20 +169,20 @@ const CHAPTER_TEXT_RE = /\b(b[öo]l[üu]m\s*\d+|chapter\s*\d+|part\s*\d+)\b/iu;
 export const OMNI_MINOR_SAFETY_REASON = 'Güvenlik: T2V (referanssız)' as const;
 
 export const OMNI_MINOR_SAFETY_DIRECTIVE =
-  'GÜVENLİK KALKANI (ZORUNLU): Gemini Omni 1.2 Flash, içinde fotogerçekçi çocuk/bebek/reşit olmayan kişi bulunan referans görselleri ve promptları engeller. Hiçbir video promptunda çocuk, bebek, oğlan, kız, ergen veya reşit olmayan kişi (child, children, kid, boy, girl, infant, baby, toddler, teen, minor, youth, son, daughter) tasviri YER ALMAMALIDIR; bunun yerine mimari, antik kalıntı, doğa, ışık, atmosfer ve mekân/uzak yetişkin silüeti odaklı sinematik belgesel tasviri yazılmalıdır.';
+  'GÜVENLİK KALKANI (ZORUNLU): Gemini Omni 1.2 Flash, içinde fotogerçekçi çocuk/bebek/aile/ebeveyn/yetim/reşit olmayan kişi bulunan referans görselleri ve promptları engeller. Hiçbir video promptunda çocuk, bebek, oğlan, kız, ergen, aile, anne, baba, ebeveyn, yetim veya reşit olmayan kişi (child, children, kid, boy, girl, infant, baby, toddler, teen, minor, youth, son, daughter, family, families, mother, father, parent, parents, orphan) tasviri YER ALMAMALIDIR; bunun yerine mimari, antik kalıntı, doğa, ışık, atmosfer ve mekân odaklı sinematik belgesel tasviri yazılmalıdır.';
 
-// v4.8.6: 0-LLM TR/EN minor-subject detection patterns (Unicode word-boundary safe; avoids false positives like "kızıl", "boyut", "son bölüm")
+// v4.8.6 + v4.9.0: 0-LLM TR/EN minor & family subject detection patterns (Unicode word-boundary safe; avoids false positives like "kızıl", "boyut", "son bölüm", "Babil")
 const MINOR_EN_UNAMBIGUOUS_RE =
-  /(?<![\p{L}\p{N}_])(?:child(?:ren|hood)?|kids?|boys|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|teens?|teenagers?|minors?|youths?|sons|daughters?|newborns?|schoolboys?|schoolgirls?|preteens?|adolescents?|juveniles?)(?![\p{L}\p{N}_])/iu;
+  /(?<![\p{L}\p{N}_])(?:child(?:ren|hood)?|kids?|boys|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|teens?|teenagers?|minors?|youths?|sons|daughters?|newborns?|schoolboys?|schoolgirls?|preteens?|adolescents?|juveniles?|famil(?:y|ies)|mothers?|fathers?|parents?|orphans?)(?![\p{L}\p{N}_])/iu;
 
 const MINOR_EN_BOY_RE =
   /(?<!(?:orta|tam|uzun|k[ıi]sa)\s)(?<![\p{L}\p{N}_])boy(?![\p{L}\p{N}_])/iu;
 
 const MINOR_EN_SON_RE =
-  /(?<!\ben\s)(?<![\p{L}\p{N}_])son(?![\p{L}\p{N}_])(?!\s+(?:b[öo]l[üu]m|g[üu]n|y[ıi]l|d[öo]nem|kontrol|nefes|kez|defa|sahne|sava[şs]|an\b|s[öo]z|durak|nokta|derece|[çc]are|umut|[şs]ans|dakika|saniye|y[üu]zy[ıi]l|a[şs]ama|ad[ıi]m|s[üu]r[üu]m|karar|hamle|hal|hali|imparator|kral|sultan|kale|d[öo]n[üu][şs])\b)/iu;
+  /(?<!\ben\s)(?<![\p{L}\p{N}_])son(?![\p{L}\p{N}_])(?!\s+(?:b[öo]l[üu]m[\p{L}]*|g[üu]n[\p{L}]*|y[ıi]l[\p{L}]*|d[öo]nem[\p{L}]*|kontrol|nefes|kez|defa|sahne[\p{L}]*|sava[şs][\p{L}]*|an\b|s[öo]z|durak|nokta|derece|[çc]are|umut|[şs]ans|dakika|saniye|y[üu]zy[ıi]l[\p{L}]*|a[şs]ama|ad[ıi]m|s[üu]r[üu]m|karar|hamle|hal|hali|imparator|kral|sultan|kale|d[öo]n[üu][şs]))/iu;
 
 const MINOR_TR_RE =
-  /(?<![\p{L}\p{N}_])(?:[çc]ocu[kğg][\p{L}]*|bebe[kğg][\p{L}]*|o[ğg]lan[\p{L}]*|k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|k[üu][çc][üu]k\s+ya[şs][\p{L}]*)(?![\p{L}\p{N}_])/iu;
+  /(?<![\p{L}\p{N}_])(?:[çc]ocu[kğg][\p{L}]*|bebe[kğg][\p{L}]*|o[ğg]lan[\p{L}]*|k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|k[üu][çc][üu]k\s+ya[şs][\p{L}]*|aile(?:ler[iı]?|si|sin[\p{L}]*|ye|yi|de|den|m|n)?|yetim[\p{L}]*|ebeveyn[\p{L}]*|anne(?:ler[iı]?|si|sin[\p{L}]*)?|baba(?:lar[ıi]?|s[ıi][\p{L}]*)?)(?![\p{L}\p{N}_])/iu;
 
 function textContainsMinorCue(raw: string): boolean {
   const s = String(raw || '').trim();
@@ -220,10 +220,10 @@ export function containsMinorSubjectForOmniVideo(scene: VideoDirectorSceneInput 
 }
 
 const SANITIZE_MINOR_PHRASE_EN_RE =
-  /(?<![\p{L}\p{N}_])(?:photorealistic\s+)?(?:young\s+|little\s+|small\s+|newborn\s+|tiny\s+|innocent\s+|firstborn\s+)?(?:child(?:ren|hood)?|kids?|boys?|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|teens?|teenagers?|minors?|youths?|sons?|daughters?|newborns?|schoolboys?|schoolgirls?|preteens?|adolescents?|juveniles?)(?![\p{L}\p{N}_])/giu;
+  /(?<![\p{L}\p{N}_])(?:photorealistic\s+)?(?:young\s+|little\s+|small\s+|newborn\s+|tiny\s+|innocent\s+|firstborn\s+|farming\s+|ancient\s+|local\s+|village\s+)?(?:child(?:ren|hood)?|kids?|boys?|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|teens?|teenagers?|minors?|youths?|sons?|daughters?|newborns?|schoolboys?|schoolgirls?|preteens?|adolescents?|juveniles?|famil(?:y|ies)|mothers?|fathers?|parents?|orphans?)(?![\p{L}\p{N}_])/giu;
 
 const SANITIZE_MINOR_PHRASE_TR_RE =
-  /(?<![\p{L}\p{N}_])(?:[çc]ocu[kğg][\p{L}]*|bebe[kğg][\p{L}]*|o[ğg]lan[\p{L}]*|k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|k[üu][çc][üu]k\s+ya[şs][\p{L}]*)(?![\p{L}\p{N}_])/giu;
+  /(?<![\p{L}\p{N}_])(?:[çc]ocu[kğg][\p{L}]*|bebe[kğg][\p{L}]*|o[ğg]lan[\p{L}]*|k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|k[üu][çc][üu]k\s+ya[şs][\p{L}]*|aile(?:ler[iı]?|si|sin[\p{L}]*|ye|yi|de|den|m|n)?|yetim[\p{L}]*|ebeveyn[\p{L}]*|anne(?:ler[iı]?|si|sin[\p{L}]*)?|baba(?:lar[ıi]?|s[ıi][\p{L}]*)?)(?![\p{L}\p{N}_])/giu;
 
 /**
  * Pure 0-LLM local prompt sanitizer that removes TR/EN minor/child descriptors

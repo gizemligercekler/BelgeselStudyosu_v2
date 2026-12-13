@@ -128,8 +128,10 @@ import {
   runLocalPreChecks,
   runQualityAudit,
   SAFE_AUTOFIX_CONFIDENCE_THRESHOLD,
+  sanitizeCrossProjectMusicFromTimeline,
   startQualityAuditBackgroundJob,
   suggestCleanMediaCandidates,
+  detectCrossProjectMusicLeak,
   type QaIssueBrief,
   type QaSceneMediaSnapshot,
   type QualityAuditLlmInvoker,
@@ -26730,6 +26732,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               .map((entry) => {
                 const rawTrack = String(entry || '').trim();
                 if (!rawTrack) return '';
+                // v4.9.0 Project Isolation: never allow another project's BGM path to leak into render!
+                if (detectCrossProjectMusicLeak(rawTrack, projectDir, rawSlug).isCrossProject) {
+                  return '';
+                }
                 if (path.isAbsolute(rawTrack) && fs.existsSync(rawTrack)) {
                   return rawTrack;
                 }
@@ -27604,6 +27610,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     totalCount: number | null;
     missingCount: number | null;
     fallbackUsed: boolean;
+    quotaHit: boolean;
     logs: string[];
     error: string | null;
     exitCode: number | null;
@@ -27645,6 +27652,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     totalCount: null,
     missingCount: null,
     fallbackUsed: false,
+    quotaHit: false,
     logs: [],
     error: null,
     exitCode: null,
@@ -27882,6 +27890,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         totalCount: null,
         missingCount: null,
         fallbackUsed: false,
+        quotaHit: false,
         logs: [
           `[Otopilot] Görev başlatıldı: task=${task}, görsel=${imagePlatform}, video=${videoModel}, oto-kapat=${autoCloseChrome ? 'açık' : 'kapalı'}`,
         ],
@@ -27929,6 +27938,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           job.fallbackUsed = true;
           job.activeSceneLine = cleaned.trim().slice(0, 140);
           job.currentStage = job.activeSceneLine;
+        }
+        if (/\[KOTA_DOLDU\]|Omni Video g[üu]nl[üu]k kotas[ıi] doldu/i.test(cleaned)) {
+          job.quotaHit = true;
+          job.error =
+            cleaned.replace(/^\[AIStudioBot\]\s*\[KOTA_DOLDU\]\s*/i, '').trim() ||
+            'Günlük Omni Video kotası doldu — kota sıfırlanınca kaldığınız yerden güvenle devam edebilirsiniz.';
+          job.activeSceneLine = cleaned.trim().slice(0, 140);
+          job.currentStage = '⏳ Günlük Omni kotası doldu';
         }
         const summaryMatch = cleaned.match(
           /\[AIStudioBot\]\s*Özet:\s*(\d+)\s*\/\s*(\d+)\s*haz[ıi]r\s*·\s*(\d+)\s*eksik/i
@@ -28219,6 +28236,25 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
                 } else if (handle.stopRequested) {
                   job.status = 'stopped';
                   job.currentStage = 'Kullanıcı tarafından durduruldu';
+                } else if (job.quotaHit) {
+                  const readyLabel =
+                    typeof job.readyCount === 'number' ? job.readyCount : job.generatedVideosCount;
+                  const totalLabel =
+                    typeof job.totalCount === 'number'
+                      ? job.totalCount
+                      : readyLabel + (typeof job.missingCount === 'number' ? job.missingCount : 0);
+                  const pendingLabel =
+                    typeof job.missingCount === 'number'
+                      ? job.missingCount
+                      : Math.max(0, totalLabel - readyLabel);
+                  job.status = 'error';
+                  job.error =
+                    totalLabel > 0
+                      ? `Günlük Omni kotası doldu (${readyLabel}/${totalLabel} hazır, ${pendingLabel} video bekliyor — kota sıfırlanınca kaldığınız yerden güvenle devam edebilirsiniz).`
+                      : job.error ||
+                        'Günlük Omni Video kotası doldu — kota sıfırlanınca kaldığınız yerden güvenle devam edebilirsiniz.';
+                  job.currentStage = '⏳ Günlük Omni kotası doldu';
+                  appendLogLine(`[Otopilot] [KOTA_DOLDU] ${job.error}`);
                 } else if (job.exitCode === 0) {
                   job.status = 'done';
                   if (typeof job.missingCount === 'number' && job.missingCount > 0) {
@@ -28335,6 +28371,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   ): Promise<{
     llmInvoker?: QualityAuditLlmInvoker;
     visionInvoker?: QualityAuditVisionInvoker;
+    visionConcurrency: number;
   }> => {
     const keyPool = resolveGeminiKeyPool(req);
     const reqCfg = resolveLlmConfigFromRequest(req);
@@ -28354,17 +28391,28 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
     }
 
-    // Strict guardrail: ALWAYS route gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false
+    // Strict guardrail: ALWAYS enforce allowFlashFallback: false while honoring active Colab / Hydrogen preference!
+    const effectiveProvider: ResolvedLlmRequestConfig['provider'] =
+      (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
+      Boolean(customBaseUrl)
+        ? reqCfg.provider
+        : 'gemini_with_custom_fallback';
     const strictLlmConfig: ResolvedLlmRequestConfig = {
-      provider: 'gemini_with_custom_fallback',
+      provider: effectiveProvider,
       customBaseUrl,
       customModel: customModel || 'qwen4:latest',
       customApiKey: reqCfg.customApiKey,
       allowFlashFallback: false,
     };
 
+    const visionConcurrency = resolveCustomHtmlConcurrency({
+      provider: strictLlmConfig.provider,
+      availableGeminiKeyCount: keyPool.length,
+      maxConcurrency: CUSTOM_HTML_MAX_CONCURRENCY,
+    });
+
     if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
-      return {};
+      return { visionConcurrency: 1 };
     }
 
     const llmInvoker: QualityAuditLlmInvoker = async ({
@@ -28410,6 +28458,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       hydrogenTimeoutMs,
       colabTimeoutMs,
       preferColabDirect,
+      keyStartOffset,
       signal,
     }) => {
       const effectiveMaxTokens = maxTokens ?? 1200;
@@ -28446,6 +28495,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           customTimeoutMs: colabTimeoutMs ?? 90_000,
           customMaxTokens: effectiveMaxTokens,
           skipPrimaryGemini: Boolean(preferColabDirect && hasCustomLlmConfigured(strictLlmConfig)),
+          ...(typeof keyStartOffset === 'number' ? { keyStartOffset } : {}),
           propagateContextLengthError: true,
           retryWaitRangeMs: [1200, 2000],
           signal,
@@ -28464,7 +28514,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       };
     };
 
-    return { llmInvoker, visionInvoker };
+    return { llmInvoker, visionInvoker, visionConcurrency };
   };
 
   app.get('/api/projects/:slug/qa-audit', async (req: Request, res: Response) => {
@@ -28533,6 +28583,43 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
   app.delete('/api/projects/:slug/qa-audit', handleClearQaAuditReport);
   app.post('/api/projects/:slug/qa-audit/clear', handleClearQaAuditReport);
+
+  app.post('/api/projects/:slug/clean-cross-project-bgm', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      const timelinePath = projectDir ? resolveSafePathWithin(projectDir, 'timeline.json') : null;
+      if (!projectDir || !timelinePath || !fs.existsSync(timelinePath)) {
+        res.status(404).json({ error: `Proje timeline.json bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+      const rawText = await fsp.readFile(timelinePath, 'utf-8');
+      const parsed = JSON.parse(rawText.replace(/^\uFEFF/, '')) as Record<string, unknown>;
+      const { cleanedTimeline, removedPaths } = sanitizeCrossProjectMusicFromTimeline(
+        parsed,
+        projectDir,
+        rawSlug
+      );
+      if (removedPaths.length > 0) {
+        const tmpPath = `${timelinePath}.${process.pid}.tmp`;
+        await fsp.writeFile(tmpPath, JSON.stringify(cleanedTimeline, null, 2), 'utf-8');
+        await fsp.rename(tmpPath, timelinePath);
+      }
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        cleanedCount: removedPaths.length,
+        removedPaths,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cross-project BGM temizlenemedi.';
+      res.status(500).json({ error: msg });
+    }
+  });
 
   app.post('/api/projects/:slug/qa-audit/start', async (req: Request, res: Response) => {
     try {
@@ -28604,7 +28691,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
-      const { llmInvoker, visionInvoker } = await buildStrictQualityAuditInvokers(req);
+      const { llmInvoker, visionInvoker, visionConcurrency } =
+        await buildStrictQualityAuditInvokers(req);
       if (!llmInvoker || !visionInvoker) {
         res.status(503).json({
           error:
@@ -28623,6 +28711,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         localOnly: false,
         sfxLibraryDir: SFX_LIBRARY_DIR,
         brandMusicDir: BRAND_MUSIC_DIR,
+        visionConcurrency,
         llmInvoker,
         visionInvoker,
         parserHooks,
@@ -29221,9 +29310,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         }
       }
 
-      // Strict v4.3-E guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      // Strict v4.3-E + v4.9.0 guardrail: ALWAYS allowFlashFallback: false while honoring warm Colab/Hydrogen route!
+      const effectiveYtProvider: ResolvedLlmRequestConfig['provider'] =
+        (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
+        Boolean(customBaseUrl)
+          ? reqCfg.provider
+          : 'gemini_with_custom_fallback';
       const strictLlmConfig: ResolvedLlmRequestConfig = {
-        provider: 'gemini_with_custom_fallback',
+        provider: effectiveYtProvider,
         customBaseUrl,
         customModel: customModel || 'qwen4:latest',
         customApiKey: reqCfg.customApiKey,

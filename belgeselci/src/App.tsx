@@ -2503,6 +2503,7 @@ export default function App() {
       setRetryNotice(null);
       setErrorMessage(null);
       setRealignError(null);
+      setYoutubePackagerOpen(false);
       autoInitSlugAttemptedRef.current = false;
       setProjectSlug(targetSlug);
       setExternalMediaCacheBust(Date.now());
@@ -2587,6 +2588,7 @@ export default function App() {
       setRetryNotice(null);
       setErrorMessage(null);
       setRealignError(null);
+      setYoutubePackagerOpen(false);
       autoInitSlugAttemptedRef.current = false;
       setProjectSlug(initializedSlug);
       setExternalMediaCacheBust(Date.now());

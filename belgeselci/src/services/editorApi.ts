@@ -3614,6 +3614,7 @@ export interface AiStudioBotJobState {
   totalCount?: number | null;
   missingCount?: number | null;
   fallbackUsed?: boolean;
+  quotaHit?: boolean;
   logs: string[];
   error: string | null;
   exitCode: number | null;

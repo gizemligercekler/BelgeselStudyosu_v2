@@ -57,6 +57,7 @@ import {
   computeWeightedOverallProgress,
   estimateRemainingSecondsFromEma,
   evaluateAiStudioBotStepOutcome,
+  evaluateOmniVideoStepOutcome,
   formatBackendProgressCounter,
   formatElapsedClock,
   formatEtaLabel,
@@ -74,6 +75,7 @@ import {
   AutopilotPlan,
   AutopilotTask,
   AutopilotTaskId,
+  buildAutopilotPlanWithOmni,
   computeAutopilotPlan,
   computeWorkflowSteps,
   createOmniVideoAutopilotTask,
@@ -336,6 +338,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const [isTestingColabInput, setIsTestingColabInput] = useState<boolean>(false);
   const [isStopping, setIsStopping] = useState<boolean>(false);
   const [usedColabInRun, setUsedColabInRun] = useState<boolean>(false);
+  const [llmWorkCompletedNotice, setLlmWorkCompletedNotice] = useState<boolean>(false);
+  const [omniQuotaBanner, setOmniQuotaBanner] = useState<string | null>(null);
   const [geminiFallbackNotice, setGeminiFallbackNotice] = useState<boolean>(false);
   const [runSummary, setRunSummary] = useState<string>('');
   const [hadErrorsOrPartial, setHadErrorsOrPartial] = useState<boolean>(false);
@@ -713,6 +717,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       setIsStopping(false);
       setFlashApprovalState(null);
       setHadErrorsOrPartial(false);
+      setLlmWorkCompletedNotice(false);
+      setOmniQuotaBanner(null);
       setRunStartedAt(startedAtNow);
       setRunFinishedAt(null);
       setClockNowMs(startedAtNow);
@@ -758,8 +764,41 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       let anyPartialOrErr = false;
       let completedStepsCount = 0;
       let colabTouched = false;
+      let anyLlmTaskRan = false;
       let allowFlashForNextTask = resumeOptions?.allowFlashForFirstTask === true;
       const executedIds = new Set<AutopilotTaskId>();
+
+      const buildSerializedScenesForVideoDirector = () =>
+        latestScenesRef.current.map((sc, idx) => {
+          const extra = sc as unknown as {
+            title?: string;
+            imagePath?: string;
+            visualDescription?: string;
+            isChapterStart?: boolean;
+            chapterTitle?: string;
+          };
+          return {
+            id: sc.id,
+            orderNumber: sc.orderNumber ?? idx + 1,
+            title: extra.title || sc.cleanTitle,
+            cleanTitle: sc.cleanTitle,
+            text: sc.matchedExcerpt || sc.transcriptSnippet || '',
+            matchedExcerpt: sc.matchedExcerpt || sc.transcriptSnippet || '',
+            visualDescription: extra.visualDescription || '',
+            startSec: sc.startSec,
+            endSec: sc.endSec,
+            durationSec: sc.durationSec,
+            mediaType: sc.mediaType,
+            motionSpec: sc.motionSpec,
+            filename: sc.filename,
+            imagePath: extra.imagePath,
+            imagePrompt: sc.imagePrompt,
+            videoClips: sc.videoClips,
+            isChapterStart: extra.isChapterStart,
+            chapterTitle: extra.chapterTitle,
+            era: sc.era,
+          };
+        });
 
       // Maintain dynamic list of tasks so newly created living_photo animations can be picked up automatically
       const pendingTasks: AutopilotTask[] = [...initialPlan.tasks];
@@ -819,22 +858,27 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         allowFlashForNextTask = false;
         executedIds.add(task.id);
 
-        if (task.needsLlm && usesColabProvider(effectiveSettings)) {
-          colabTouched = true;
-          setUsedColabInRun(true);
+        if (task.needsLlm) {
+          anyLlmTaskRan = true;
+          if (usesColabProvider(effectiveSettings)) {
+            colabTouched = true;
+            setUsedColabInRun(true);
+          }
         }
 
         const stepStartedAt = Date.now();
         const initialCounterLabel =
-          task.id === 'fetch_missing_stock' || task.id === 'fill_short_video_clips'
-            ? formatBackendProgressCounter({ completed: 0, total: task.count })
-            : task.id === 'generate_missing_ai_images'
-              ? formatPerSceneProgressCounter(0, task.count, 'görsel')
-              : task.id === 'generate_omni_videos'
-                ? formatPerSceneProgressCounter(0, task.count, 'video')
-                : task.id === 'render_missing_animations'
-                  ? formatParallelRenderCounter(0, task.count, DEFAULT_MOTION_RENDER_CONCURRENCY)
-                  : `0 / ${Math.max(1, task.count)} · %0`;
+          task.id === 'prepare_omni_video_jobs'
+            ? `0 / ${Math.max(1, task.count)} sahne · %0`
+            : task.id === 'fetch_missing_stock' || task.id === 'fill_short_video_clips'
+              ? formatBackendProgressCounter({ completed: 0, total: task.count })
+              : task.id === 'generate_missing_ai_images'
+                ? formatPerSceneProgressCounter(0, task.count, 'görsel')
+                : task.id === 'generate_omni_videos'
+                  ? formatPerSceneProgressCounter(0, task.count, 'video')
+                  : task.id === 'render_missing_animations'
+                    ? formatParallelRenderCounter(0, task.count, DEFAULT_MOTION_RENDER_CONCURRENCY)
+                    : `0 / ${Math.max(1, task.count)} · %0`;
 
         updateStepState(
           task.id,
@@ -858,8 +902,129 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         });
 
         try {
+          // STEP 0 (v4.9.0 LLM-First): Prepare Omni video_jobs.json BEFORE image/media downloads so Colab can close in ~20s!
+          if (task.id === 'prepare_omni_video_jobs') {
+            if (!includeOmniVideoRef.current) {
+              updateStepState(
+                task.id,
+                'skipped',
+                'Omni AI video seçeneği kapatıldığı için prompt hazırlığı atlandı.'
+              );
+              continue;
+            }
+
+            const targetMaxClips = Math.max(
+              5,
+              Math.min(10, Math.round(omniMaxClipsRef.current || 8))
+            );
+            const targetDurationSec = Math.max(
+              5,
+              Math.min(15, Math.round(omniDurationSecRef.current || 8))
+            );
+            const existingOnDisk = await fetchProjectVideoJobs(slug);
+            if (runIdRef.current !== myRunId) return;
+
+            if (existingOnDisk?.exists && existingOnDisk.jobs.length > 0 && existingOnDisk.pendingCount > 0) {
+              setExistingVideoJobs(existingOnDisk);
+              existingVideoJobsRef.current = existingOnDisk;
+              updateStepState(
+                task.id,
+                'done',
+                `Mevcut video_jobs.json hazır (${existingOnDisk.pendingCount} bekleyen sahne) — tekrar LLM çağrılmadı.`
+              );
+              completedStepsCount += 1;
+              if (!pendingTasks.some((t) => t.needsLlm)) {
+                setLlmWorkCompletedNotice(true);
+              }
+            } else {
+              const serializedScenes = buildSerializedScenesForVideoDirector();
+              updateStepState(
+                task.id,
+                'running',
+                `En iyi ${targetMaxClips} altın sahne seçiliyor (0 Kota)...`,
+                {
+                  completed: 0,
+                  total: targetMaxClips,
+                  percent: 15,
+                  progressFraction: 0.15,
+                  phaseLabel: '1/2 Altın Sahne Seçimi',
+                  counterLabel: `0 / ${targetMaxClips} sahne · %15`,
+                  etaSeconds: 20,
+                  startedAt: stepStartedAt,
+                }
+              );
+
+              const selectRes = await selectVideoDirectorScenesApi({
+                projectSlug: slug,
+                scenes: serializedScenes,
+                maxClips: targetMaxClips,
+                defaultDurationSec: targetDurationSec,
+              });
+              if (runIdRef.current !== myRunId) return;
+
+              if (selectRes.selectedScenes.length === 0) {
+                updateStepState(
+                  task.id,
+                  'skipped',
+                  'Videoya çevrilebilecek uygun altın sahne bulunamadı.'
+                );
+                if (!pendingTasks.some((t) => t.needsLlm)) {
+                  setLlmWorkCompletedNotice(true);
+                }
+                continue;
+              }
+
+              updateStepState(
+                task.id,
+                'running',
+                `${selectRes.selectedScenes.length} altın sahne için video_jobs.json üretiliyor (~20 sn)...`,
+                {
+                  completed: 0,
+                  total: selectRes.selectedScenes.length,
+                  percent: 45,
+                  progressFraction: 0.45,
+                  phaseLabel: '2/2 video_jobs.json (LLM)',
+                  counterLabel: `${selectRes.selectedScenes.length} altın sahne · %45`,
+                  etaSeconds: 15,
+                  startedAt: stepStartedAt,
+                }
+              );
+
+              const genRes = await generateVideoJobsApi(
+                {
+                  projectSlug: slug,
+                  projectTitle: slug,
+                  scenes: serializedScenes,
+                  maxClips: targetMaxClips,
+                  defaultDurationSec: targetDurationSec,
+                },
+                effectiveSettings
+              );
+              if (runIdRef.current !== myRunId) return;
+
+              const refreshedDisk = await fetchProjectVideoJobs(slug);
+              if (runIdRef.current !== myRunId) return;
+              if (refreshedDisk) {
+                setExistingVideoJobs(refreshedDisk);
+                existingVideoJobsRef.current = refreshedDisk;
+              }
+
+              updateStepState(
+                task.id,
+                'done',
+                `${genRes.jobs.length} altın sahne için video_jobs.json üretildi (${genRes.modelUsed}) — görseller ve videolar 0-LLM ile devam edecek.`
+              );
+              completedStepsCount += 1;
+
+              // Immediately notify user that Colab can be safely closed if no more LLM tasks remain!
+              if (!pendingTasks.some((t) => t.needsLlm)) {
+                setLlmWorkCompletedNotice(true);
+              }
+            }
+          }
+
           // STEP 1: 0-AI Local Critical Timing Fix
-          if (task.id === 'fix_timing') {
+          else if (task.id === 'fix_timing') {
             const fixed = autoFixCriticalTiming(
               latestScenesRef.current,
               transcriptSegments,
@@ -1445,36 +1610,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               5,
               Math.min(15, Math.round(omniDurationSecRef.current || 8))
             );
-            const serializedScenes = latestScenesRef.current.map((sc, idx) => {
-              const extra = sc as unknown as {
-                title?: string;
-                imagePath?: string;
-                visualDescription?: string;
-                isChapterStart?: boolean;
-                chapterTitle?: string;
-              };
-              return {
-                id: sc.id,
-                orderNumber: sc.orderNumber ?? idx + 1,
-                title: extra.title || sc.cleanTitle,
-                cleanTitle: sc.cleanTitle,
-                text: sc.matchedExcerpt || sc.transcriptSnippet || '',
-                matchedExcerpt: sc.matchedExcerpt || sc.transcriptSnippet || '',
-                visualDescription: extra.visualDescription || '',
-                startSec: sc.startSec,
-                endSec: sc.endSec,
-                durationSec: sc.durationSec,
-                mediaType: sc.mediaType,
-                motionSpec: sc.motionSpec,
-                filename: sc.filename,
-                imagePath: extra.imagePath,
-                imagePrompt: sc.imagePrompt,
-                videoClips: sc.videoClips,
-                isChapterStart: extra.isChapterStart,
-                chapterTitle: extra.chapterTitle,
-                era: sc.era,
-              };
-            });
+            const serializedScenes = buildSerializedScenesForVideoDirector();
 
             // 1) Altın sahneleri 0-kota puanlayıcı ile seç
             updateStepState(
@@ -1617,6 +1753,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               let lastSyncedVideos = 0;
               let finalStatus: 'done' | 'error' | 'stopped' = 'done';
               let finalErr: string | null = null;
+              let finalQuotaHit = false;
 
               while (true) {
                 if (runIdRef.current !== myRunId) return;
@@ -1636,6 +1773,9 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 try {
                   const statusRes = await fetchAiStudioBotStatus(slug);
                   const job = statusRes.job;
+                  if (job.quotaHit) {
+                    finalQuotaHit = true;
+                  }
                   const produced = job.generatedVideosCount || 0;
                   const rawLiveLine =
                     job.activeSceneLine ||
@@ -1719,31 +1859,36 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               }
               await persistTimelineSnapshot(slug, latestScenesRef.current, 'Omni 1.2 Flash Video');
               const refreshedJobs = await fetchProjectVideoJobs(slug);
-              if (refreshedJobs) setExistingVideoJobs(refreshedJobs);
+              if (refreshedJobs) {
+                setExistingVideoJobs(refreshedJobs);
+                existingVideoJobsRef.current = refreshedJobs;
+              }
               const readyVideosCount = refreshedJobs?.readyCount ?? lastSyncedVideos;
+              const pendingVideosCount =
+                refreshedJobs?.pendingCount ?? Math.max(0, videoTotal - readyVideosCount);
+
+              const omniOutcome = evaluateOmniVideoStepOutcome({
+                finalStatus: stopRequestedRef.current ? 'stopped' : finalStatus,
+                finalError: finalErr,
+                quotaHit: finalQuotaHit,
+                readyCount: readyVideosCount,
+                totalCount: refreshedJobs?.totalCount ?? videoTotal,
+                pendingCount: pendingVideosCount,
+              });
+
+              if (omniOutcome.quotaBannerText) {
+                setOmniQuotaBanner(omniOutcome.quotaBannerText);
+              }
 
               if (finalStatus === 'stopped' || stopRequestedRef.current) {
                 anyPartialOrErr = true;
-                updateStepState(
-                  task.id,
-                  'partial',
-                  `Durduruldu — ${readyVideosCount}/${videoTotal} Omni AI videosu kaydedildi.`
-                );
+                updateStepState(task.id, omniOutcome.stepStatus, omniOutcome.detail);
                 break;
-              } else if (finalStatus === 'error') {
+              } else if (omniOutcome.isPartialOrError) {
                 anyPartialOrErr = true;
-                updateStepState(
-                  task.id,
-                  'partial',
-                  finalErr ||
-                    `Omni 1.2 Flash kısmi tamamlandı (${readyVideosCount}/${videoTotal} video).`
-                );
+                updateStepState(task.id, omniOutcome.stepStatus, omniOutcome.detail);
               } else {
-                updateStepState(
-                  task.id,
-                  'done',
-                  `${readyVideosCount}/${videoTotal} altın sahne Omni 1.2 Flash (1080p) AI videosuna dönüştürüldü ve zaman çizelgesine bağlandı.`
-                );
+                updateStepState(task.id, omniOutcome.stepStatus, omniOutcome.detail);
                 completedStepsCount += 1;
               }
             } finally {
@@ -1824,6 +1969,16 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           });
           // Save whatever progress exists so nothing is ever lost
           await persistTimelineSnapshot(slug, latestScenesRef.current, `Hata Sonrası Koruma (${task.id})`);
+        }
+
+        // v4.9.0: As soon as all LLM tasks finish while 0-LLM tasks remain, alert user that Colab can be safely closed!
+        if (
+          anyLlmTaskRan &&
+          !stopRequestedRef.current &&
+          pendingTasks.length > 0 &&
+          !pendingTasks.some((t) => t.needsLlm)
+        ) {
+          setLlmWorkCompletedNotice(true);
         }
 
         // If user enabled the Omni Video toggle while earlier steps were running, append it seamlessly right after
@@ -2004,35 +2159,14 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   }, [open, phase, activeBackendPollTask, updateStepProgress]);
 
   const attachOptionalOmniTask = useCallback((basePlan: AutopilotPlan): AutopilotPlan => {
-    if (
-      !includeOmniVideoRef.current ||
-      latestScenesRef.current.length === 0 ||
-      basePlan.tasks.some((t) => t.id === 'generate_omni_videos')
-    ) {
-      return basePlan;
-    }
-    const omniTask = createOmniVideoAutopilotTask(
-      omniMaxClipsRef.current,
-      omniDurationSecRef.current,
-      {
-        hasReadyJobsFile: Boolean(existingVideoJobsRef.current?.exists),
-        pendingExistingCount: existingVideoJobsRef.current?.pendingCount,
-      }
-    );
-    const tasks = [...basePlan.tasks, omniTask];
-    const llmTaskTitles = tasks.filter((t) => t.needsLlm).map((t) => t.title);
-    return {
-      ...basePlan,
-      tasks,
-      totalTaskCount: tasks.length,
-      totalAffectedItems: basePlan.totalAffectedItems + omniTask.count,
-      needsLlm: llmTaskTitles.length > 0,
-      llmTaskTitles,
-      summaryHeadline:
-        basePlan.tasks.length > 0
-          ? `${basePlan.summaryHeadline} + Omni AI Video`
-          : `${omniTask.count} altın sahne Omni 1.2 Flash AI videosuna çevrilecek`,
-    };
+    return buildAutopilotPlanWithOmni(basePlan, {
+      includeOmniVideo: includeOmniVideoRef.current,
+      sceneCount: latestScenesRef.current.length,
+      maxClips: omniMaxClipsRef.current,
+      durationSec: omniDurationSecRef.current,
+      hasReadyJobsFile: Boolean(existingVideoJobsRef.current?.exists),
+      pendingExistingCount: existingVideoJobsRef.current?.pendingCount,
+    });
   }, []);
 
   // Refresh existing video_jobs.json status whenever modal opens
@@ -2745,6 +2879,25 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             <div className="flex items-center gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-100">
               <Zap className="h-3.5 w-3.5 shrink-0 text-amber-300" />
               <span>Bu otopilot koşusu Colab olmadan Gemini API ile yürütülüyor (Colab ayarlarınız korunur).</span>
+            </div>
+          )}
+
+          {/* v4.9.0 Zero-Waste Colab Green Banner: shown the instant all LLM/Colab prompt work finishes */}
+          {llmWorkCompletedNotice && (phase === 'running' || phase === 'finished') && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-400/45 bg-emerald-950/35 px-3.5 py-2.5 text-xs leading-relaxed text-emerald-100">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" />
+              <span>
+                ✅ Tüm LLM/Colab prompt işleri tamamlandı — Colab kullanıyorsanız şu an güvenle
+                kapatabilirsiniz! Görseller ve videolar 0-LLM ile arkadan tamamlanacak.
+              </span>
+            </div>
+          )}
+
+          {/* v4.9.0 Honest Omni Daily Quota Banner (NEVER displays green done on quota limit!) */}
+          {omniQuotaBanner && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-400/55 bg-amber-950/35 px-3.5 py-3 text-xs leading-relaxed text-amber-100">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              <span className="font-medium">{omniQuotaBanner}</span>
             </div>
           )}
 

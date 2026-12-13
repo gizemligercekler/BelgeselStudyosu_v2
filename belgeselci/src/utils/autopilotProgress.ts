@@ -11,6 +11,7 @@ export interface WeightedAutopilotStepInput {
 }
 
 const TASK_BASE_WEIGHT: Record<AutopilotTaskId, number> = {
+  prepare_omni_video_jobs: 6,
   fix_timing: 4,
   fetch_missing_stock: 14,
   fill_short_video_clips: 12,
@@ -20,6 +21,7 @@ const TASK_BASE_WEIGHT: Record<AutopilotTaskId, number> = {
 };
 
 const TASK_PER_ITEM_WEIGHT: Record<AutopilotTaskId, number> = {
+  prepare_omni_video_jobs: 1.5,
   fix_timing: 0.4,
   fetch_missing_stock: 5,
   fill_short_video_clips: 4,
@@ -419,5 +421,84 @@ export function evaluateAiStudioBotStepOutcome(
     produced,
     total,
     missing: 0,
+  };
+}
+
+export interface OmniVideoStepOutcomeInput {
+  finalStatus: 'done' | 'error' | 'stopped';
+  finalError?: string | null;
+  quotaHit?: boolean;
+  readyCount: number;
+  totalCount: number;
+  pendingCount: number;
+}
+
+export interface OmniVideoStepOutcome {
+  stepStatus: 'done' | 'partial';
+  isPartialOrError: boolean;
+  isQuotaHit: boolean;
+  detail: string;
+  quotaBannerText: string | null;
+}
+
+/**
+ * v4.9.0 Honest Quota Shield for Omni 1.2 Flash Video Autopilot Step:
+ * NEVER marks the step as green 'done' when `quotaHit` is true or pending videos remain (> 0).
+ */
+export function evaluateOmniVideoStepOutcome(
+  input: OmniVideoStepOutcomeInput
+): OmniVideoStepOutcome {
+  const total = Math.max(1, Math.round(Number(input.totalCount) || 0));
+  const ready = Math.max(0, Math.min(total, Math.round(Number(input.readyCount) || 0)));
+  const pending = Math.max(
+    0,
+    Math.max(Math.round(Number(input.pendingCount) || 0), total - ready)
+  );
+  const quotaDetected = Boolean(
+    input.quotaHit ||
+      (input.finalError && /KOTA_DOLDU|günlük.*kota|kota.*doldu|daily.*quota/i.test(input.finalError))
+  );
+
+  if (input.finalStatus === 'stopped') {
+    return {
+      stepStatus: 'partial',
+      isPartialOrError: true,
+      isQuotaHit: false,
+      detail: `Durduruldu — ${ready}/${total} Omni AI videosu kaydedildi${pending > 0 ? ` (${pending} video bekliyor)` : ''}.`,
+      quotaBannerText: null,
+    };
+  }
+
+  if (quotaDetected) {
+    const quotaText = `⏳ Günlük Omni kotası doldu (${ready}/${total} hazır, ${pending} video bekliyor — kota sıfırlanınca kaldığınız yerden güvenle devam edebilirsiniz).`;
+    return {
+      stepStatus: 'partial',
+      isPartialOrError: true,
+      isQuotaHit: true,
+      detail: quotaText,
+      quotaBannerText: quotaText,
+    };
+  }
+
+  if (input.finalStatus === 'error' || pending > 0 || ready < total) {
+    const fallbackMsg =
+      pending > 0
+        ? `⏳ Omni 1.2 Flash kısmi tamamlandı (${ready}/${total} hazır, ${pending} video bekliyor${input.finalError ? ` — ${input.finalError}` : ''}).`
+        : input.finalError || `Omni 1.2 Flash hata ile durdu (${ready}/${total} video).`;
+    return {
+      stepStatus: 'partial',
+      isPartialOrError: true,
+      isQuotaHit: false,
+      detail: fallbackMsg,
+      quotaBannerText: null,
+    };
+  }
+
+  return {
+    stepStatus: 'done',
+    isPartialOrError: false,
+    isQuotaHit: false,
+    detail: `${ready}/${total} altın sahne Omni 1.2 Flash (1080p) AI videosuna dönüştürüldü ve zaman çizelgesine bağlandı.`,
+    quotaBannerText: null,
   };
 }

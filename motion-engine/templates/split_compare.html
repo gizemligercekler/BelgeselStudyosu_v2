@@ -47,6 +47,61 @@
       linear-gradient(155deg, #0D1E2E 0%, #060D15 100%);
   }
 
+  /* v4.9.0 Deterministic 5-Palette Split Editorial Variety (seeded by sceneIndex / title hash) */
+  .stage.sc-var-1 .half-left {
+    background:
+      radial-gradient(ellipse 85% 75% at 28% 58%, rgba(204, 112, 72, 0.22) 0%, rgba(30, 16, 12, 0.76) 55%, #0D0706 100%),
+      linear-gradient(142deg, #22120D 0%, #0D0706 100%);
+  }
+  .stage.sc-var-1 .half-right {
+    background:
+      radial-gradient(ellipse 85% 75% at 72% 36%, rgba(102, 138, 198, 0.22) 0%, rgba(14, 20, 34, 0.78) 55%, #070A12 100%),
+      linear-gradient(162deg, #111A2C 0%, #070A12 100%);
+  }
+  .stage.sc-var-1 .side-col-left .side-card { border-top-color: #DC7B4E; border-color: rgba(220, 123, 78, 0.42); }
+  .stage.sc-var-1 .side-col-right .side-card { border-top-color: #7AA2E3; border-color: rgba(122, 162, 227, 0.42); }
+
+  .stage.sc-var-2 .half-left {
+    background:
+      radial-gradient(ellipse 85% 75% at 36% 34%, rgba(212, 174, 78, 0.22) 0%, rgba(28, 24, 12, 0.76) 55%, #0B0A06 100%),
+      linear-gradient(150deg, #1D1A0E 0%, #0B0A06 100%);
+  }
+  .stage.sc-var-2 .half-right {
+    background:
+      radial-gradient(ellipse 85% 75% at 64% 62%, rgba(52, 192, 152, 0.20) 0%, rgba(10, 28, 24, 0.76) 55%, #050E0C 100%),
+      linear-gradient(158deg, #0C221D 0%, #050E0C 100%);
+  }
+  .stage.sc-var-2 .side-col-left .side-card { border-top-color: #E2BE5B; border-color: rgba(226, 190, 91, 0.42); }
+  .stage.sc-var-2 .side-col-right .side-card { border-top-color: #34D399; border-color: rgba(52, 211, 153, 0.42); }
+
+  .stage.sc-var-3 .half-left {
+    background:
+      radial-gradient(ellipse 85% 75% at 30% 48%, rgba(196, 146, 84, 0.22) 0%, rgba(26, 19, 13, 0.76) 55%, #0B0806 100%),
+      linear-gradient(135deg, #1F160E 0%, #0B0806 100%);
+  }
+  .stage.sc-var-3 .half-right {
+    background:
+      radial-gradient(ellipse 85% 75% at 70% 52%, rgba(142, 118, 214, 0.20) 0%, rgba(20, 15, 36, 0.78) 55%, #090712 100%),
+      linear-gradient(166deg, #17112B 0%, #090712 100%);
+  }
+  .stage.sc-var-3 .side-col-left .side-card { border-top-color: #D4A15E; border-color: rgba(212, 161, 94, 0.42); }
+  .stage.sc-var-3 .side-col-right .side-card { border-top-color: #A78BFA; border-color: rgba(167, 139, 250, 0.42); }
+
+  .stage.sc-var-4 .half-left {
+    background:
+      radial-gradient(ellipse 85% 75% at 38% 60%, rgba(186, 120, 62, 0.22) 0%, rgba(26, 18, 12, 0.76) 55%, #0B0806 100%),
+      linear-gradient(148deg, #21150D 0%, #0B0806 100%);
+  }
+  .stage.sc-var-4 .half-right {
+    background:
+      radial-gradient(ellipse 85% 75% at 62% 38%, rgba(86, 174, 196, 0.20) 0%, rgba(12, 26, 32, 0.76) 55%, #060D11 100%),
+      linear-gradient(160deg, #0E2129 0%, #060D11 100%);
+  }
+  .stage.sc-var-4 .side-col-left .side-card { border-top-color: #D08846; border-color: rgba(208, 136, 70, 0.42); }
+  .stage.sc-var-4 .side-col-right .side-card { border-top-color: #5EC2D8; border-color: rgba(94, 194, 216, 0.42); }
+  .stage.sc-var-1 .half-grid, .stage.sc-var-3 .half-grid { background-size: 88px 88px; }
+  .stage.sc-var-2 .half-grid, .stage.sc-var-4 .half-grid { background-size: 60px 60px; }
+
   .half-bg-img {
     position: absolute;
     inset: -30px;
@@ -536,9 +591,27 @@
     return clean;
   }
 
+  function deterministicVariantIndex(seedStr, modulo) {
+    let h = 2166136261 >>> 0;
+    const s = String(seedStr || "");
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h % Math.max(1, modulo);
+  }
+
   function initMotion(rawData) {
     const isStandaloneDemo = rawData == null;
     const data = isStandaloneDemo ? Object.assign({}, DEFAULT_DATA) : Object.assign({}, rawData);
+
+    const stageEl = document.querySelector(".stage");
+    if (stageEl) {
+      const variantSeed = `${data.sceneIndex ?? data.orderNumber ?? ""}|${data.title || ""}|${data.leftTitle || ""}|${data.rightTitle || ""}`;
+      const variantIdx = deterministicVariantIndex(variantSeed, 5);
+      stageEl.className = "stage sc-var-" + variantIdx;
+      stageEl.dataset.variant = String(variantIdx);
+    }
 
     bindOptionalImage(
       document.getElementById("leftImg"),

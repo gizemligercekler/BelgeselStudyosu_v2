@@ -89,6 +89,7 @@ import {
   fetchQualityAuditState,
   fetchSfxLibraryStatus,
   FinalRenderJobStatus,
+  loadProjectTimeline,
   openProjectOutputFolder,
   pauseFinalProjectRender,
   renderBrandClips,
@@ -107,6 +108,7 @@ import {
 } from './ChapterTitleStyleEditor';
 import { SfxLibraryModal } from './SfxLibraryModal';
 import { QualityAuditModal } from './QualityAuditModal';
+import { FinalAiBundleModal } from './FinalAiBundleModal';
 import { getQualityAuditStatusSummary } from '../utils/qualityAuditFormat';
 import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
@@ -300,6 +302,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   }>({ checked: false, exists: false, filename: null, sizeBytes: 0 });
   const [qaAuditReport, setQaAuditReport] = useState<QualityAuditReport | null>(null);
   const [qaAuditModalOpen, setQaAuditModalOpen] = useState(false);
+  const [finalAiBundleOpen, setFinalAiBundleOpen] = useState(false);
 
   // v4.4-B Compact Documentary Music Prompt Modal (Card 2)
   const [musicPromptModalOpen, setMusicPromptModalOpen] = useState(false);
@@ -762,16 +765,68 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         if (active) setAmbienceStatus(amb);
       })
       .catch(() => undefined);
-    void fetchBrandStatus()
-      .then((status) => {
-        if (!active) return;
+    // v4.9.0 Project Isolation: immediately reset previous project's BGM selection on project switch
+    setPlayingBrandMusicName(null);
+    setBrandConfig((prev) => ({ ...prev, musicTracks: [] }));
+
+    void Promise.all([
+      fetchBrandStatus().catch(() => null),
+      projectSlug ? loadProjectTimeline(projectSlug).catch(() => null) : Promise.resolve(null),
+    ]).then(([status, projTimelineRes]) => {
+      if (!active) return;
+
+      // Extract BGM tracks strictly from THIS project's own timeline.json (never inherit previous project's BGM!)
+      const extractProjectOwnedMusicTracks = (
+        tl: Record<string, unknown> | null | undefined,
+        slug: string
+      ): { tracks: string[]; explicitMusicEnabled?: boolean } => {
+        if (!tl || typeof tl !== 'object') return { tracks: [] };
+        const bp =
+          tl.brandPackaging && typeof tl.brandPackaging === 'object'
+            ? (tl.brandPackaging as Record<string, unknown>)
+            : null;
+        const explicitMusicEnabled =
+          typeof bp?.musicEnabled === 'boolean' ? bp.musicEnabled : undefined;
+        const rawCandidates: string[] = [];
+        if (bp && Array.isArray(bp.musicTracks)) {
+          for (const item of bp.musicTracks) {
+            if (typeof item === 'string' && item.trim()) rawCandidates.push(item.trim());
+          }
+        }
+        if (rawCandidates.length === 0) {
+          for (const key of ['selectedMusic', 'musicTrack'] as const) {
+            const val = tl[key];
+            if (typeof val === 'string' && val.trim() && val.trim().toLowerCase() !== 'none') {
+              rawCandidates.push(val.trim());
+            }
+          }
+        }
+        const safeTracks: string[] = [];
+        for (const raw of rawCandidates) {
+          const norm = raw.replace(/\\/g, '/');
+          // Reject cross-project path leaks like projects/<other_slug>/...
+          const projMatch = norm.match(/(?:^|\/)projects\/([^/]+)\//i);
+          if (projMatch && slug && projMatch[1].toLowerCase() !== slug.toLowerCase()) {
+            continue;
+          }
+          const base = norm.split('/').pop()?.trim() || '';
+          if (base && !safeTracks.includes(base)) {
+            safeTracks.push(base);
+          }
+        }
+        return { tracks: safeTracks, explicitMusicEnabled };
+      };
+
+      const projectTimeline = (projTimelineRes?.timeline ?? null) as Record<string, unknown> | null;
+      const { tracks: projectMusicTracks, explicitMusicEnabled } = extractProjectOwnedMusicTracks(
+        projectTimeline,
+        projectSlug
+      );
+
+      if (status) {
         setBrandHasLogo(status.hasLogo);
         setBrandLogoUrl(status.logoUrl);
         setBrandMusicPool(status.musicTracks || []);
-        const resolvedTracks =
-          Array.isArray(status.defaults?.musicTracks) && status.defaults.musicTracks.length > 0
-            ? status.defaults.musicTracks
-            : (status.musicTracks || []).map((t) => t.filename);
         if (status.defaults) {
           setBrandConfig((prev) => ({
             ...prev,
@@ -783,20 +838,28 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               Number.isFinite(status.defaults.chapterPauseSec)
                 ? Math.round(Math.max(0, Math.min(5, status.defaults.chapterPauseSec)) * 10) / 10
                 : 3,
-            musicTracks: resolvedTracks,
+            // Project-isolated BGM: only tracks explicitly selected on THIS project's timeline!
+            musicTracks: projectMusicTracks,
+            musicEnabled:
+              explicitMusicEnabled !== undefined
+                ? explicitMusicEnabled
+                : projectMusicTracks.length > 0,
           }));
         }
         if (!brandAutoInitDoneRef.current) {
           brandAutoInitDoneRef.current = true;
           const introOn = status.defaults?.introEnabled ?? true;
           const outroOn = status.defaults?.outroEnabled ?? true;
-          const musicOn = status.defaults?.musicEnabled ?? true;
+          const musicOn =
+            explicitMusicEnabled !== undefined
+              ? explicitMusicEnabled
+              : projectMusicTracks.length > 0;
           const logoReady = !(introOn || outroOn) || status.hasLogo;
-          const musicReady = !musicOn || resolvedTracks.length > 0;
+          const musicReady = !musicOn || projectMusicTracks.length > 0;
           setBrandSectionOpen(!(logoReady && musicReady));
         }
-      })
-      .catch(() => undefined);
+      }
+    });
     if (projectSlug) {
       void fetchFinalRenderStatus(projectSlug)
         .then((res) => {
@@ -874,7 +937,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const updateBrandConfig = (patch: Partial<BrandPackagingConfig>) => {
     setBrandConfig((prev) => {
       const next = { ...prev, ...patch };
-      void saveBrandConfig(next).catch(() => undefined);
+      // v4.9.0 Project Isolation: persist global brand packaging WITHOUT leaking project-specific musicTracks across documentaries!
+      const { musicTracks: _projectScopedTracks, ...globalSafePatch } = next;
+      void saveBrandConfig({ ...globalSafePatch, musicTracks: [] }).catch(() => undefined);
       return next;
     });
     if (onPatchStudioDefaults) {
@@ -992,7 +1057,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             musicEnabled: nextMusicEnabled,
             musicTracks: nextTracks,
           };
-          void saveBrandConfig(next).catch(() => undefined);
+          const { musicTracks: _projectOnlyTracks, ...globalSafe } = next;
+          void saveBrandConfig({ ...globalSafe, musicTracks: [] }).catch(() => undefined);
           return next;
         });
         onPatchStudioDefaults?.({ brandMusicEnabled: nextMusicEnabled });
@@ -1547,6 +1613,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {(activeRenderSlug || projectSlug) && (
+            <button
+              type="button"
+              onClick={() => setFinalAiBundleOpen(true)}
+              title="Tek Colab oturumunda önce Tam YZ Son Kontrol, ardından YouTube Yayın Paketi üretir"
+              className="flex shrink-0 items-center gap-1.5 rounded-md border border-violet-400/50 bg-violet-500/20 px-3.5 py-2 text-xs font-semibold text-violet-100 shadow-sm transition-colors hover:border-violet-300/75 hover:bg-violet-500/30 hover:text-white"
+            >
+              <span>⚡ Final YZ Paketi (Son Kontrol + Yayın Paketi)</span>
+            </button>
+          )}
           {onOpenYoutubePackager && (
             <button
               type="button"
@@ -1872,6 +1948,23 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           }}
           onReportChange={setQaAuditReport}
           onSceneUpdated={onSceneUpdated}
+        />
+
+        <FinalAiBundleModal
+          open={finalAiBundleOpen}
+          projectSlug={activeRenderSlug || projectSlug}
+          scenes={scenes}
+          transcriptSegments={transcriptSegments}
+          chapterTitles={chapterTitles}
+          introEnabled={brandConfig.introEnabled}
+          introPlacement={brandConfig.introPlacement ?? 'after_hook'}
+          introDurationSec={brandConfig.introSec}
+          chapterPauseSec={brandConfig.chapterPauseSec ?? 3}
+          editorSettings={editorSettings}
+          onQaReportChange={setQaAuditReport}
+          onOpenQaModal={() => setQaAuditModalOpen(true)}
+          onOpenYoutubePackager={onOpenYoutubePackager}
+          onClose={() => setFinalAiBundleOpen(false)}
         />
 
         {/* Single-line Active Engine Summary */}

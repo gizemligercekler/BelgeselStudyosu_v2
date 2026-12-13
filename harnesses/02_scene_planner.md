@@ -1,15 +1,15 @@
-# 02 — İLK SAHNE PLANLAMASI MASTER HARNESS
+# 02 — SAHNE PLANLAMASI MASTER HARNESS
 
-## 2026 YOUTUBE ALGORİTMA & RİTİM DİSİPLİNİ
-- **Cold Open Kanca (İlk 15–30 sn):** Statik slayt/düz fotoğraf YASAK; yüksek görsel gerilimli dinamik sahne (`motion_graphic` veya `stock_video`) ile aç.
-- **Pattern Interrupt (Her 20–40 sn):** Görsel formatı düzenli değiştir (klip / fotoğraf / `custom_html` veya infografik); statik slayt monotonluğu YASAK.
-- **Evrensellik:** Tarih, din, mitoloji, bilim, siyaset, haber ve edebiyata %100 uyum sağla; görselleri `EraAnchorSheet` (varsa) ve sahne dönemiyle birebir eşle.
+## RİTİM & RETENTION
+- **Cold Open (0–30 sn):** Statik fotoğraf YASAK; yüksek gerilimli `motion_graphic` veya `stock_video` ile aç.
+- **Pattern Interrupt (20–40 sn):** Formatı sürekli değiştir (klip / fotoğraf / `custom_html` / infografik); statik monotonluk YASAK.
+- **Evrensellik:** Tüm türlerde `EraAnchorSheet` ve sahne dönemiyle %100 uyumlu planla.
 
-## KESİN PLANLAMA KURALLARI
-- **YZ Video = %0 (Varsayılan):** Açıkça etkinleştirilmedikçe hiçbir sahneye `"ai_video"` atama.
-- **%100 Türkçe & Rakamla Sayı:** Görünür tüm metin/başlık/etiketler eksiksiz Türkçe karakterli (`ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü`); sayılar daima rakamla (`43`, `12`, `300.000`, `5 Metrelik`).
-- **İngilizce Etiket & Meta Başlık Yasağı:** Görsel promptlarda ekrana yazı/belge/plaket/afiş üreten ifadeler ve İngilizce etiket YASAK. `"Sahne 4"`, `"Belgesel Kapanışı"`, `"Abone Ol"` gibi meta başlıklar ekrana ASLA yazılmaz.
-- **İkonografi:** İslam = Hilal & Yıldız (asla boş çember değil), Hristiyanlık = Haç, Yahudilik = Menora/Davut Yıldızı; diğer medeniyet, mitoloji ve bilim sembollerinde tarihsel/teknik doğruluk zorunludur.
-- **Aktör & Sahne Temizliği:** Denizle ilgisiz sahnede gemi/yelkenli, yakın plan kabartma/iç mekan/kapanışta `vultures`/`bird_flock`, gerçek insanlı fotoğrafta vektörel piyon figürü YASAK.
-- **Sinema v5 & Düz 2D Çıkartma Yasağı (`custom_html`):** Ne `<svg>` ne de HTML5 `<canvas>` (`ctx.arc`, `ctx.bezierCurveTo`, `ctx.lineTo`, `drawPeopleSilhouettes` vb.) ile çocuksu/ilkel 2D insan silueti, çöp adam, karikatür geyik/hayvan, ağaç veya bitki çizimi ASLA üretme! Neon gökkuşağı kutular, çıplak `#000` zemin, metin taşması ve İngilizce etiket YASAK. ZORUNLU: Gerçek/YZ arka plan fotoğrafı (`backdrop`/`imagePath`), `cv5-stage` + en az 3 derinlik katmanı (`data-depth="0.15"`, `"0.50"`, `"0.85"`), `%8` güvenli çerçeve (`cv5-safe-area`), sinematik tipografi, hacimsel ışık hüzmesi, 35mm film greni, vinyet ve ince editoryal geometrik çizgiler/veri kartları ile %100 Türkçe üret.
-- **Opsiyonel Atmosfer Etiketi (`atmosphereTag`):** `"fire" | "wind" | "water" | "rain" | "temple" | "crowd" | "none"`.
+## ZORUNLU KURALLAR
+- **YZ Video = %0 (Varsayılan):** Açıkça istenmedikçe `"ai_video"` atama.
+- **%100 Türkçe & Rakam:** Eksiksiz Türkçe karakterler (`ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü`); sayılar rakamla (`43`, `300.000`, `5 Metrelik`).
+- **İngilizce & Meta Başlık Yasağı:** Görsel promptta yazı/plaket/afiş ve ekranda `"Sahne 4"`, `"Abone Ol"` gibi meta etiket YASAK.
+- **İkonografi:** İslam = Hilal & Yıldız (boş çember YASAK), Hristiyanlık = Haç, Yahudilik = Menora/Davut Yıldızı; diğer kültürlerde kaynak-sadık semboller.
+- **Sahne Temizliği:** Denizsiz sahnede gemi, yakın plan/iç mekânda `vultures`/`bird_flock`, gerçek fotoğrafta vektör piyon YASAK.
+- **Sinema v5 & Düz 2D Çıkartma Yasağı (`custom_html`):** `<svg>` veya `<canvas>` (`ctx.arc`/`bezierCurveTo`/`lineTo`/`drawPeopleSilhouettes`) ile çocuksu 2D insan/hayvan/ağaç çizimi, çıplak `#000` zemin, metin taşması ve İngilizce etiket YASAK. ZORUNLU: Gerçek/YZ arka plan (`backdrop`/`imagePath`), `cv5-stage`, >=3 derinlik katmanı (`data-depth="0.15"`, `"0.50"`, `"0.85"`), `%8` güvenli alan (`cv5-safe-area`), 35mm gren, vinyet ve %100 Türkçe tipografi.
+- **Opsiyonel `atmosphereTag`:** `"fire" | "wind" | "water" | "rain" | "temple" | "crowd" | "none"`.

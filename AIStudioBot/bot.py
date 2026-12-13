@@ -962,6 +962,12 @@ def _timeline_v2_akisi(
 
     bekleyen_resimler = [s for s in bekleyen_sahneler if s["mediaType"] == "ai_image" or s.get("isMotionBackdrop")]
     bekleyen_videolar = [s for s in bekleyen_sahneler if s["mediaType"] == "ai_video"]
+    altin_oncelikli_resim_sayisi = sum(1 for s in bekleyen_resimler if s.get("isGoldenI2vPriority"))
+    if altin_oncelikli_resim_sayisi > 0:
+        _canli_log(
+            f"[AIStudioBot] ⭐ Altın I2V önceliği: video_jobs.json içindeki {altin_oncelikli_resim_sayisi} sahne "
+            "görsel kuyruğunun en başına alındı."
+        )
     gerekli_resim = len(bekleyen_resimler) > 0
     gerekli_video = len(bekleyen_videolar) > 0
 
@@ -1871,7 +1877,32 @@ def video_islerini_yukle_ve_dogrula(
         gorulen_ciktilar.add(out_name)
 
         raw_img = item.get("imagePath")
+        explicitly_null_img = ("imagePath" in item and raw_img is None)
         cozulen_img = _guvenli_referans_gorsel_coz(raw_img, kok_dizin) if raw_img else None
+        # v4.9.0: video_jobs.json LLM-ilk asamasinda gorseller inmeden uretildiyse ve minor-kisitli (null) degilse,
+        # diskteki timeline.json'dan yeni inen sahne gorselini otomatik I2V referansi olarak bagla.
+        if not cozulen_img and not explicitly_null_img:
+            tl_aday = kok_dizin / "timeline.json"
+            if tl_aday.is_file():
+                try:
+                    tl_veri = timeline_yukle(tl_aday)
+                    for sc in (tl_veri.get("scenes") or []):
+                        if not isinstance(sc, dict):
+                            continue
+                        sc_ord = sc.get("orderNumber")
+                        sc_id = str(sc.get("id") or "")
+                        if (sc_ord is not None and int(sc_ord) == scene_index) or (
+                            item.get("sceneId") and sc_id == str(item.get("sceneId"))
+                        ):
+                            cand_ref = sc.get("imagePath") or sc.get("filename")
+                            if isinstance(cand_ref, str) and cand_ref.strip() and not cand_ref.lower().endswith(".mp4"):
+                                cozulen_cand = _guvenli_referans_gorsel_coz(cand_ref, kok_dizin)
+                                if cozulen_cand and cozulen_cand.is_file():
+                                    raw_img = cand_ref.strip()
+                                    cozulen_img = cozulen_cand
+                            break
+                except Exception:
+                    pass
         gorsel_var = bool(cozulen_img and cozulen_img.is_file())
 
         dogrulanmis.append(
@@ -1900,10 +1931,11 @@ def _video_dosyasi_gecerli_mi(mp4_yolu: Path) -> bool:
 
 
 _OMNI_MINOR_PERSON_EN_RE = re.compile(
-    r"\b(?:photorealistic\s+)?(?:young\s+|little\s+|small\s+|newborn\s+|tiny\s+|innocent\s+|firstborn\s+)?"
+    r"\b(?:photorealistic\s+)?(?:young\s+|little\s+|small\s+|newborn\s+|tiny\s+|innocent\s+|firstborn\s+|farming\s+|ancient\s+|local\s+|village\s+)?"
     r"(?:child(?:ren|hood)?|kids?|boys?|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|"
     r"teens?|teenagers?|minors?|youths?|sons?|daughters?|newborns?|schoolboys?|schoolgirls?|"
-    r"preteens?|adolescents?|juveniles?|people|persons?|humans?|crowd\s+of\s+people|faces?|portraits?)\b",
+    r"preteens?|adolescents?|juveniles?|famil(?:y|ies)|mothers?|fathers?|parents?|orphans?|"
+    r"people|persons?|humans?|crowd\s+of\s+people|faces?|portraits?)\b",
     re.IGNORECASE,
 )
 
@@ -1911,7 +1943,10 @@ _OMNI_MINOR_PERSON_TR_RE = re.compile(
     r"(?<!\w)(?:[çc]ocu[kğg]\w*|bebe[kğg]\w*|o[ğg]lan\w*|"
     r"k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|"
     r"yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|"
-    r"ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|insan(?:lar[ıi]?)?|ki[şs]i(?:ler[ıi]?)?|y[üu]z[üu]?)(?!\w)",
+    r"ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|"
+    r"aile(?:ler[iı]?|si|sin\w*|ye|yi|de|den|m|n)?|yetim\w*|ebeveyn\w*|"
+    r"anne(?:ler[iı]?|si|sin\w*)?|baba(?:lar[ıi]?|s[ıi]\w*)?|"
+    r"insan(?:lar[ıi]?)?|ki[şs]i(?:ler[ıi]?)?|y[üu]z[üu]?)(?!\w)",
     re.IGNORECASE,
 )
 
@@ -2174,7 +2209,12 @@ def omni_video_akisi(
                     _nabizli_bekle(2.0, f"Omni yeniden deneme #{job['sceneIndex']}")
 
             if quota_hit:
-                _canli_log(f"🛑 [Omni Video] Kota/limit tespit edildi: {mesaj}")
+                hazir_anlik = len(skipped_existing) + uretildi
+                kalan_anlik = max(0, len(jobs) - hazir_anlik)
+                _canli_log(
+                    f"[AIStudioBot] [KOTA_DOLDU] Omni Video günlük kotası doldu "
+                    f"({hazir_anlik}/{len(jobs)} hazır, {kalan_anlik} bekliyor) · {mesaj}"
+                )
                 basarisizlar.append(job["outputFilename"])
                 break
 
@@ -2203,6 +2243,8 @@ def omni_video_akisi(
         "output_dir": str(out_dir),
         "total_jobs": len(jobs),
         "pending_jobs": len(bekleyenler),
+        "ready_jobs": hazir_toplam,
+        "remaining_jobs": eksik_toplam,
         "skipped_existing": skipped_existing,
         "generated_videos": uretildi,
         "failed_jobs": basarisizlar,

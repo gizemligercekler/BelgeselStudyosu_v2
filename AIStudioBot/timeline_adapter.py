@@ -2,7 +2,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from parser import TR_MAP
 
@@ -327,10 +327,91 @@ def timeline_sahnelerini_getir(
                 "mevcut_dosya": mevcut_dosya,
                 "hazir": mevcut_dosya is not None,
                 "timeline_senkron_gerekli": senkron_gerekli,
+                "isGoldenI2vPriority": False,
             }
         )
 
+    if gorev_temiz in {"images", "all"} and project_dir is not None and sonuc:
+        sonuc, _ = altin_i2v_sahnelerini_onceliklendir(sonuc, project_dir)
+
     return sonuc
+
+
+def video_jobs_altin_sahnelerini_oku(project_dir: Path) -> Tuple[Set[int], Set[str]]:
+    """
+    v4.9.0: Proje klasorunde `video_jobs.json` varsa, minor-kisitli (`imagePath: null`) olmayan
+    altin I2V sahnelerinin `sceneIndex` ve `sceneId` kumelerini dondurur.
+    """
+    altin_indeksler: Set[int] = set()
+    altin_idler: Set[str] = set()
+    jobs_yolu = Path(project_dir) / "video_jobs.json"
+    if not jobs_yolu.is_file():
+        return altin_indeksler, altin_idler
+    try:
+        ham = json.loads(jobs_yolu.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return altin_indeksler, altin_idler
+
+    if isinstance(ham, dict) and isinstance(ham.get("jobs"), list):
+        liste = ham["jobs"]
+    elif isinstance(ham, list):
+        liste = ham
+    else:
+        return altin_indeksler, altin_idler
+
+    for item in liste:
+        if not isinstance(item, dict):
+            continue
+        # Acikca imagePath: null (cocuk/guvenlik T2V zorunlu) olanlari I2V onceligine alma
+        if "imagePath" in item and item.get("imagePath") is None:
+            continue
+        raw_idx = item.get("sceneIndex", item.get("orderNumber"))
+        if raw_idx is not None:
+            try:
+                idx_int = int(raw_idx)
+                if idx_int > 0:
+                    altin_indeksler.add(idx_int)
+            except (TypeError, ValueError):
+                pass
+        raw_sid = str(item.get("sceneId") or "").strip()
+        if raw_sid:
+            altin_idler.add(raw_sid)
+
+    return altin_indeksler, altin_idler
+
+
+def altin_i2v_sahnelerini_onceliklendir(
+    sahneler: List[Dict[str, Any]],
+    project_dir: Optional[Path],
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    v4.9.0: `--task images` fazinda proje klasorunde `video_jobs.json` varsa,
+    altin I2V sahnelerinin gorsellerini kuyrugun EN BASINA alir (kendi ic sirasini korur).
+    """
+    if not sahneler or project_dir is None:
+        return sahneler, 0
+
+    altin_indeksler, altin_idler = video_jobs_altin_sahnelerini_oku(Path(project_dir))
+    if not altin_indeksler and not altin_idler:
+        return sahneler, 0
+
+    oncelikliler: List[Dict[str, Any]] = []
+    digerleri: List[Dict[str, Any]] = []
+    for s in sahneler:
+        is_image_like = s.get("mediaType") == "ai_image" or bool(s.get("isMotionBackdrop"))
+        eslesti = is_image_like and (
+            int(s.get("orderNumber") or 0) in altin_indeksler
+            or str(s.get("id") or "").strip() in altin_idler
+        )
+        if eslesti:
+            s["isGoldenI2vPriority"] = True
+            oncelikliler.append(s)
+        else:
+            digerleri.append(s)
+
+    if not oncelikliler:
+        return sahneler, 0
+    return oncelikliler + digerleri, len(oncelikliler)
 
 
 def timeline_sahne_guncelle(
