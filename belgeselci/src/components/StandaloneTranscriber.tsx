@@ -82,10 +82,12 @@ import {
   findCriticalAutoRepairRanges,
   findProblematicSceneRanges,
   generateScenePlanWithHydrogen,
+  getScenePlanProgress,
   ProblematicSceneRange,
   regenerateSceneRangeWithServer,
   resolveSegmentRangeForWindow,
   RetryNotice,
+  ScenePlanLiveProgressSnapshot,
   ScenePlanProgress,
   spliceRegeneratedSceneRange,
   SyncAuditIssueCode,
@@ -98,10 +100,16 @@ import {
   ChapterTitleStyleEditor,
   getChapterFadeTiming,
 } from './ChapterTitleStyleEditor';
+import { formatElapsedClock } from '../utils/autopilotProgress';
 import {
-  formatElapsedClock,
-  formatEtaLabel,
-} from '../utils/autopilotProgress';
+  clampPercent,
+  cleanStatusLogLine,
+  computeProgressPercent,
+  estimateEtaSecondsFromEma,
+  formatEtaTurkish,
+  formatStepCounterLabel,
+  updateEmaDurationMs,
+} from '../utils/progressEta';
 import {
   notifyError,
   notifySuccess,
@@ -286,6 +294,9 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const silenceThresholdLabel = effectiveChapterSilenceThresholdSec.toFixed(2);
   const [isGeneratingPlan, setIsGeneratingPlan] = useState(false);
   const [planProgress, setPlanProgress] = useState<ScenePlanProgress | null>(null);
+  const [planLiveSubProgress, setPlanLiveSubProgress] =
+    useState<ScenePlanLiveProgressSnapshot | null>(null);
+  const planJobIdRef = useRef<string | null>(null);
   const [planStartedAt, setPlanStartedAt] = useState<number | null>(null);
   const [planNowMs, setPlanNowMs] = useState<number>(() => Date.now());
   const [planRetryNotice, setPlanRetryNotice] = useState<RetryNotice | null>(null);
@@ -337,6 +348,17 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const [syncAuditSnapNotice, setSyncAuditSnapNotice] = useState<string | null>(null);
   const [isRegeneratingRanges, setIsRegeneratingRanges] = useState(false);
   const [regenRangesProgress, setRegenRangesProgress] = useState<string | null>(null);
+  const [regenProgressState, setRegenProgressState] = useState<{
+    completed: number;
+    total: number;
+    percent: number;
+    etaSeconds: number | null;
+    startedAt: number;
+    isAutoRepair: boolean;
+    currentLabel: string;
+    statusLine: string;
+  } | null>(null);
+  const [regenNowMs, setRegenNowMs] = useState<number>(() => Date.now());
   const regenRangesAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -408,13 +430,36 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     onHasDataChange,
   ]);
 
-  // Live 1-second timer while scene plan is generating
+  // Live 1-second timer + Pass 5 server progress poll while scene plan is generating
   useEffect(() => {
     if (!isGeneratingPlan) return;
     setPlanNowMs(Date.now());
-    const id = window.setInterval(() => setPlanNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    let active = true;
+    const clockId = window.setInterval(() => setPlanNowMs(Date.now()), 1000);
+    const pollId = window.setInterval(() => {
+      const jobId = planJobIdRef.current;
+      if (!jobId) return;
+      void getScenePlanProgress(jobId).then((snap) => {
+        if (!active || !snap) return;
+        if (snap.active) {
+          setPlanLiveSubProgress(snap);
+        }
+      });
+    }, 1200);
+    return () => {
+      active = false;
+      window.clearInterval(clockId);
+      window.clearInterval(pollId);
+    };
   }, [isGeneratingPlan]);
+
+  // Live 1-second timer while auto-sync / range repair is running
+  useEffect(() => {
+    if (!isRegeneratingRanges) return;
+    setRegenNowMs(Date.now());
+    const id = window.setInterval(() => setRegenNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isRegeneratingRanges]);
 
   // Listen to global "Her Şeyi Temizle" reset trigger from TopBar
   const lastResetNonceRef = useRef(resetNonce);
@@ -686,7 +731,10 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     planAbortRef.current = controller;
 
     const startNow = Date.now();
+    const nextPlanJobId = `plan_${startNow}_${Math.random().toString(36).slice(2, 8)}`;
+    planJobIdRef.current = nextPlanJobId;
     setIsGeneratingPlan(true);
+    setPlanLiveSubProgress(null);
     setPlanStartedAt(startNow);
     setPlanNowMs(startNow);
     setPlanError(null);
@@ -712,12 +760,19 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         effectiveDur,
         settings,
         {
+          planJobId: nextPlanJobId,
           signal: controller.signal,
           styleDirection,
           targetTotalScenes: targetScenesChoice,
           maxSceneDurationSec: maxSceneSec,
           studioFlow,
-          onProgress: (p) => setPlanProgress(p),
+          onProgress: (p) => {
+            setPlanProgress(p);
+            // Reset stale sub-progress snapshot when advancing to a new block
+            setPlanLiveSubProgress((prev) =>
+              prev && prev.blockIndex !== p.currentBlock ? null : prev
+            );
+          },
           onRetryWait: (notice) => setPlanRetryNotice(notice),
           onPartialScenes: (partial) => setScenePlan(partial),
         }
@@ -787,8 +842,10 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     } finally {
       setIsGeneratingPlan(false);
       setPlanProgress(null);
+      setPlanLiveSubProgress(null);
       setPlanStartedAt(null);
       setPlanRetryNotice(null);
+      planJobIdRef.current = null;
       planAbortRef.current = null;
     }
   };
@@ -1177,14 +1234,18 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     const controller = new AbortController();
     regenRangesAbortRef.current = controller;
 
+    const repairStartedAt = Date.now();
     setIsRegeneratingRanges(true);
+    setRegenNowMs(repairStartedAt);
     setSyncAuditError(null);
     setSyncAuditSnapNotice(null);
 
     try {
       let workingPlan = [...sourceScenes];
       const rangesToFix = [...rangesInput].sort((a, b) => a.startSceneIdx - b.startSceneIdx);
+      const totalRanges = rangesToFix.length;
       const fixedLabels: string[] = [];
+      let rangeEmaMs: number | null = null;
       const docContext = segments
         .slice(0, 6)
         .map((s) => s.text)
@@ -1192,18 +1253,32 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         .slice(0, 420);
 
       // Process ranges from last to first so splicing never shifts earlier range indices
-      for (let step = 0; step < rangesToFix.length; step++) {
-        const range = rangesToFix[rangesToFix.length - 1 - step];
+      for (let step = 0; step < totalRanges; step++) {
+        const range = rangesToFix[totalRanges - 1 - step];
         const label =
           range.firstOrderNumber === range.lastOrderNumber
             ? `#${range.firstOrderNumber}`
             : `#${range.firstOrderNumber}–#${range.lastOrderNumber}`;
-        const prefixLabel = isAutoRepair ? 'Otomatik kritik onarım (1/1 tur)' : 'Yeniden planlanıyor';
-        setRegenRangesProgress(
-          rangesToFix.length === 1
-            ? `${prefixLabel}: ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
-            : `${prefixLabel} (${step + 1}/${rangesToFix.length}): ${label} (${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)})...`
+        const timeSpanLabel = `${formatMMSS(range.rangeStartSec)}–${formatMMSS(range.rangeEndSec)}`;
+        const prefixLabel = isAutoRepair ? 'Otomatik kritik onarım' : 'Aralık yenileme';
+        const stepStatusLine = cleanStatusLogLine(
+          `${prefixLabel}: ${label} (${timeSpanLabel}) hazırlanıyor...`
         );
+        const startPercent = computeProgressPercent(step, totalRanges, 5);
+        const startEtaSec = estimateEtaSecondsFromEma(rangeEmaMs, totalRanges - step);
+        setRegenRangesProgress(
+          `${formatStepCounterLabel('Onarım', step, totalRanges, 'aralık')} · ${stepStatusLine}`
+        );
+        setRegenProgressState({
+          completed: step,
+          total: totalRanges,
+          percent: startPercent,
+          etaSeconds: startEtaSec,
+          startedAt: repairStartedAt,
+          isAutoRepair,
+          currentLabel: `${label} (${timeSpanLabel})`,
+          statusLine: stepStatusLine,
+        });
 
         let prevStaticStreak = 0;
         for (let k = range.startSceneIdx - 1; k >= 0; k--) {
@@ -1218,6 +1293,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           ? `Önceki sahne #${prevScene.orderNumber}: "${prevScene.title}" (${prevScene.era || 'belirtilmemiş'}, ${formatMMSS(prevScene.startSec)}–${formatMMSS(prevScene.endSec)})`
           : '';
 
+        const stepStartedAt = Date.now();
         const { scenes: regenerated, modelUsed } = await regenerateSceneRangeWithServer(
           {
             segments,
@@ -1249,6 +1325,34 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         if (modelUsed) {
           setPlanModelUsed(modelUsed);
         }
+
+        const stepElapsedMs = Math.max(500, Date.now() - stepStartedAt);
+        rangeEmaMs = updateEmaDurationMs(rangeEmaMs, stepElapsedMs, 0.45);
+        const completedAfter = step + 1;
+        const remainingAfter = totalRanges - completedAfter;
+        const donePercent = computeProgressPercent(completedAfter, totalRanges);
+        const doneEtaSec =
+          remainingAfter <= 0
+            ? 0
+            : estimateEtaSecondsFromEma(rangeEmaMs, remainingAfter);
+        const doneStatusLine = cleanStatusLogLine(
+          remainingAfter > 0
+            ? `${label} yenilendi (${regenerated.length} sahne) · Sıradaki aralığa geçiliyor...`
+            : `${label} yenilendi · Senkron kontrolü güncelleniyor...`
+        );
+        setRegenRangesProgress(
+          `${formatStepCounterLabel('Onarım', completedAfter, totalRanges, 'aralık')} · ${doneStatusLine}`
+        );
+        setRegenProgressState({
+          completed: completedAfter,
+          total: totalRanges,
+          percent: donePercent,
+          etaSeconds: doneEtaSec,
+          startedAt: repairStartedAt,
+          isAutoRepair,
+          currentLabel: `${label} (${timeSpanLabel})`,
+          statusLine: doneStatusLine,
+        });
       }
 
       if (controller.signal.aborted) return;
@@ -1276,6 +1380,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       }
       setIsRegeneratingRanges(false);
       setRegenRangesProgress(null);
+      setRegenProgressState(null);
       regenRangesAbortRef.current = null;
 
       await handleRunSyncAudit('offline', workingPlan, true);
@@ -1290,6 +1395,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     } finally {
       setIsRegeneratingRanges(false);
       setRegenRangesProgress(null);
+      setRegenProgressState(null);
       regenRangesAbortRef.current = null;
     }
   };
@@ -1617,11 +1723,22 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     );
     const basePct =
       typeof planProgress.percent === 'number' && Number.isFinite(planProgress.percent)
-        ? Math.max(0, Math.min(100, Math.round(planProgress.percent)))
-        : Math.round((completed / total) * 100);
+        ? clampPercent(planProgress.percent)
+        : computeProgressPercent(completed, total);
     if (completed >= total) return 100;
-    // Gentle intra-block ramp up to 80% of the active block so the bar visibly breathes without overshooting
     const blockSlice = 100 / total;
+    // If live Pass 5 sub-progress is reported for the current block, map it cleanly into [55%..95%] of the block slice
+    if (
+      planLiveSubProgress?.active &&
+      typeof planLiveSubProgress.total === 'number' &&
+      planLiveSubProgress.total > 0 &&
+      typeof planLiveSubProgress.completed === 'number'
+    ) {
+      const subRatio = Math.max(0, Math.min(1, planLiveSubProgress.completed / planLiveSubProgress.total));
+      const subPct = blockSlice * (0.55 + subRatio * 0.4);
+      return clampPercent(Math.min(99, Math.max(basePct, Math.round(basePct + subPct))));
+    }
+    // Gentle intra-block ramp up to 80% of the active block so the bar visibly breathes without overshooting
     const approxBlockSec = Math.max(25, completed > 0 ? planElapsedMs / 1000 / completed : 45);
     const activeBlockElapsedSec =
       completed > 0
@@ -1631,16 +1748,81 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       blockSlice * 0.8,
       blockSlice * 0.8 * (1 - Math.exp(-activeBlockElapsedSec / Math.max(20, approxBlockSec)))
     );
-    return Math.min(99, Math.max(basePct, Math.round(basePct + intraPct)));
-  }, [planProgress, isGeneratingPlan, planElapsedMs]);
+    return clampPercent(Math.min(99, Math.max(basePct, Math.round(basePct + intraPct))));
+  }, [planProgress, planLiveSubProgress, isGeneratingPlan, planElapsedMs]);
 
   const planEtaText = useMemo(() => {
     if (!isGeneratingPlan) return '';
-    if (typeof planProgress?.etaSeconds === 'number' && Number.isFinite(planProgress.etaSeconds)) {
-      return formatEtaLabel(planProgress.etaSeconds);
-    }
-    return 'Hesaplanıyor...';
+    return formatEtaTurkish(planProgress?.etaSeconds ?? null);
   }, [isGeneratingPlan, planProgress?.etaSeconds]);
+
+  const planCounterLabel = useMemo(() => {
+    if (
+      planLiveSubProgress?.active &&
+      typeof planLiveSubProgress.total === 'number' &&
+      planLiveSubProgress.total > 0
+    ) {
+      return formatStepCounterLabel(
+        planLiveSubProgress.phaseLabel || 'Pass 5',
+        planLiveSubProgress.completed ?? 0,
+        planLiveSubProgress.total,
+        planLiveSubProgress.unitLabel || 'özel animasyon'
+      );
+    }
+    if (planProgress && planProgress.totalBlocks > 0) {
+      return formatStepCounterLabel(
+        'Bölüm',
+        planProgress.currentBlock,
+        planProgress.totalBlocks,
+        ''
+      );
+    }
+    return '';
+  }, [planLiveSubProgress, planProgress]);
+
+  const planCleanStatusLine = useMemo(() => {
+    if (planLiveSubProgress?.active && planLiveSubProgress.message) {
+      return cleanStatusLogLine(planLiveSubProgress.message);
+    }
+    if (planProgress?.message) {
+      return cleanStatusLogLine(planProgress.message);
+    }
+    return '';
+  }, [planLiveSubProgress, planProgress?.message]);
+
+  const regenElapsedMs =
+    isRegeneratingRanges && regenProgressState
+      ? Math.max(0, regenNowMs - regenProgressState.startedAt)
+      : 0;
+
+  const regenDisplayPercent = useMemo(() => {
+    if (!isRegeneratingRanges || !regenProgressState) return 0;
+    const { completed, total, percent } = regenProgressState;
+    if (total <= 0) return clampPercent(percent);
+    if (completed >= total) return 100;
+    const slice = 100 / total;
+    const activeElapsedSec = Math.max(
+      0,
+      regenElapsedMs / 1000 - completed * Math.max(8, completed > 0 ? regenElapsedMs / 1000 / completed : 18)
+    );
+    const intra = slice * 0.78 * (1 - Math.exp(-activeElapsedSec / 18));
+    return clampPercent(Math.min(99, Math.max(percent, Math.round(percent + intra))));
+  }, [isRegeneratingRanges, regenProgressState, regenElapsedMs]);
+
+  const regenEtaText = useMemo(() => {
+    if (!isRegeneratingRanges || !regenProgressState) return '';
+    return formatEtaTurkish(regenProgressState.etaSeconds);
+  }, [isRegeneratingRanges, regenProgressState]);
+
+  const regenCounterLabel = useMemo(() => {
+    if (!regenProgressState || regenProgressState.total <= 0) return '';
+    return formatStepCounterLabel(
+      'Onarım',
+      regenProgressState.completed,
+      regenProgressState.total,
+      'aralık'
+    );
+  }, [regenProgressState]);
 
   const selectivePercent =
     selectiveProgress && selectiveProgress.totalBlocks > 0
@@ -1709,20 +1891,57 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       );
     }
 
-    if (!syncAuditReport) {
-      if (isRegeneratingRanges || syncAuditSnapNotice) {
-        return (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#D99B26]/35 bg-[#D99B26]/10 px-3.5 py-2.5 text-xs text-[#FDE68A]">
-            <div className="flex items-center gap-2">
-              {isRegeneratingRanges ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
-                  <span>{regenRangesProgress || 'Seçili sahne aralığı AI ile yenileniyor...'}</span>
-                </>
-              ) : (
-                <span className="text-emerald-300">✅ {syncAuditSnapNotice}</span>
-              )}
+    const renderLiveRepairProgressBlock = () => {
+      if (!isRegeneratingRanges) return null;
+      const pct = regenDisplayPercent;
+      const statusText = cleanStatusLogLine(
+        regenProgressState?.statusLine ||
+          regenRangesProgress ||
+          'Seçili sahne aralığı yenileniyor...'
+      );
+      return (
+        <div className="space-y-2 rounded-md border border-[#D99B26]/35 bg-[#0B0F17]/80 px-3.5 py-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#D99B26]" />
+              <span className="truncate font-medium text-[#F1F5F9]">{statusText}</span>
             </div>
+            <button
+              type="button"
+              onClick={() => regenRangesAbortRef.current?.abort()}
+              className="shrink-0 rounded border border-white/[0.1] px-2 py-0.5 text-[11px] font-medium text-[#94A3B8] hover:border-rose-400/40 hover:text-rose-300"
+            >
+              İptal Et
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+            <span className="font-semibold text-[#FDE68A]">
+              %{pct}
+              {regenCounterLabel ? ` · ${regenCounterLabel}` : ''}
+            </span>
+            <div className="flex items-center gap-2.5 text-[#CBD5E1]">
+              <span>⏱️ {formatElapsedClock(regenElapsedMs)}</span>
+              <span className="text-amber-200">⏳ {regenEtaText || 'Hesaplanıyor...'}</span>
+            </div>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+            <div
+              className="h-full bg-gradient-to-r from-[#D99B26] to-[#F5C451] transition-all duration-300"
+              style={{ width: `${Math.max(4, pct)}%` }}
+            />
+          </div>
+        </div>
+      );
+    };
+
+    if (!syncAuditReport) {
+      if (isRegeneratingRanges) {
+        return renderLiveRepairProgressBlock();
+      }
+      if (syncAuditSnapNotice) {
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-950/25 px-3.5 py-2.5 text-xs text-emerald-300">
+            <span>✅ {syncAuditSnapNotice}</span>
           </div>
         );
       }
@@ -1922,9 +2141,13 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 );
               })}
             </div>
-            {isRegeneratingRanges && regenRangesProgress && (
-              <p className="text-[11px] text-rose-200/90">{regenRangesProgress}</p>
-            )}
+            {isRegeneratingRanges && renderLiveRepairProgressBlock()}
+          </div>
+        )}
+
+        {isRegeneratingRanges && problematicSceneRanges.length === 0 && (
+          <div className="border-t border-white/[0.08] pt-2">
+            {renderLiveRepairProgressBlock()}
           </div>
         )}
 
@@ -2484,7 +2707,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   <div className="flex min-w-0 items-center gap-2">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#D99B26]" />
                     <span className="truncate text-xs font-medium text-[#F1F5F9]">
-                      {planProgress?.message || `${activeLlmUi.primaryEngineName} sahne planını hazırlıyor...`}
+                      {planCleanStatusLine || `${activeLlmUi.primaryEngineName} sahne planını hazırlıyor...`}
                     </span>
                   </div>
                   <button
@@ -2498,16 +2721,14 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
                 {planRetryNotice !== null && (
                   <p className="font-mono text-xs tabular-nums text-[#D99B26]">
-                    {planRetryNotice.reason} — {planRetryNotice.secondsLeft} sn sonra yeniden denenecek...
+                    {cleanStatusLogLine(planRetryNotice.reason)} — {planRetryNotice.secondsLeft} sn sonra yeniden denenecek...
                   </p>
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
                   <span className="font-semibold text-[#FDE68A]">
                     %{planPercent}
-                    {planProgress && planProgress.totalBlocks > 0
-                      ? ` · Bölüm ${planProgress.currentBlock}/${planProgress.totalBlocks}`
-                      : ''}
+                    {planCounterLabel ? ` · ${planCounterLabel}` : ''}
                   </span>
                   <div className="flex items-center gap-2.5 text-[#CBD5E1]">
                     <span>⏱️ {formatElapsedClock(planElapsedMs)}</span>
@@ -2521,6 +2742,12 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     style={{ width: `${Math.max(4, planPercent)}%` }}
                   />
                 </div>
+
+                {planLiveSubProgress?.active && planLiveSubProgress.currentItem && (
+                  <p className="truncate text-[11px] text-[#94A3B8]">
+                    {cleanStatusLogLine(planLiveSubProgress.currentItem)}
+                  </p>
+                )}
 
                 {scenePlan.length > 0 && (
                   <p className="font-mono text-[11px] tabular-nums text-[#64748B]">
@@ -3024,13 +3251,14 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   </div>
                   <h2 className="text-sm font-medium text-[#E2E8F0]">
                     {isGeneratingPlan
-                      ? planProgress?.message || `${activeLlmUi.primaryEngineName} sahne planını yazıyor...`
+                      ? planCleanStatusLine || `${activeLlmUi.primaryEngineName} sahne planını yazıyor...`
                       : 'Sahne planı ve belgesel fotoğraf promptları burada görünecek'}
                   </h2>
                   {isGeneratingPlan && (
                     <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2.5 font-mono text-xs tabular-nums">
                       <span className="rounded-full border border-[#D99B26]/40 bg-[#D99B26]/15 px-2.5 py-0.5 font-semibold text-[#FDE68A]">
                         %{planPercent}
+                        {planCounterLabel ? ` · ${planCounterLabel}` : ''}
                       </span>
                       <span className="rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-0.5 text-[#E2E8F0]">
                         ⏱️ {formatElapsedClock(planElapsedMs)}

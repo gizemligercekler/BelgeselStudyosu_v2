@@ -28,6 +28,7 @@ import {
   TranscriptSegment,
 } from '../types/editor';
 import {
+  AiStudioBotImagePlatform,
   autoFillProjectStock,
   AutoFillStockResultItem,
   cancelProjectAutopilot,
@@ -307,7 +308,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [activeBackendPollTask, setActiveBackendPollTask] = useState<BackendPolledTaskId | null>(null);
   const [flashApprovalState, setFlashApprovalState] = useState<FlashApprovalPauseState | null>(null);
+  const [selectedImagePlatform, setSelectedImagePlatform] =
+    useState<AiStudioBotImagePlatform>('aistudio');
 
+  const selectedImagePlatformRef = useRef<AiStudioBotImagePlatform>('aistudio');
+  selectedImagePlatformRef.current = selectedImagePlatform;
   const latestScenesRef = useRef<TimelineScene[]>(scenes);
   latestScenesRef.current = scenes;
   const activeSlugRef = useRef<string>(projectSlug);
@@ -978,9 +983,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
               isAiBotRunningRef.current = true;
               try {
+                const chosenImagePlatform = selectedImagePlatformRef.current;
                 await runProjectAiStudioBot(slug, {
                   task: 'images',
-                  imagePlatform: 'aistudio',
+                  imagePlatform: chosenImagePlatform,
                   videoModel: 'omni',
                   autoCloseChrome: true,
                   timeline: timelinePayload,
@@ -1889,6 +1895,10 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       ? Math.max(0, (runFinishedAt ?? clockNowMs) - runStartedAt)
       : 0;
   const activeRunningStep = liveSteps.find((s) => s.status === 'running') || null;
+  const hasAiImageTask =
+    liveSteps.some((s) => s.task.id === 'generate_missing_ai_images') ||
+    currentEvaluation.autopilotTasks.some((t) => t.id === 'generate_missing_ai_images');
+  const isImagePlatformLocked = phase === 'running' || phase === 'checking_colab';
 
   return (
     <div
@@ -1963,6 +1973,51 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {/* Compact Single-Row Starting Image Engine Selector (only when missing AI images exist) */}
+          {hasAiImageTask && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#131924] px-3 py-2">
+              <span className="text-[11px] font-medium text-[#CBD5E1]">
+                Görsel Başlangıç Motoru
+              </span>
+              <div
+                className={`inline-flex items-center rounded-md border border-white/[0.1] bg-[#0B0F17] p-0.5 ${
+                  isImagePlatformLocked ? 'opacity-70' : ''
+                }`}
+                role="radiogroup"
+                aria-label="Görsel başlangıç motoru seçimi"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={selectedImagePlatform === 'aistudio'}
+                  disabled={isImagePlatformLocked}
+                  onClick={() => setSelectedImagePlatform('aistudio')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed ${
+                    selectedImagePlatform === 'aistudio'
+                      ? 'bg-[#D99B26]/20 text-[#FDE68A] ring-1 ring-inset ring-[#D99B26]/45'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                  }`}
+                >
+                  AI Studio (Oto Yedekli)
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={selectedImagePlatform === 'gemini'}
+                  disabled={isImagePlatformLocked}
+                  onClick={() => setSelectedImagePlatform('gemini')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed ${
+                    selectedImagePlatform === 'gemini'
+                      ? 'bg-sky-500/20 text-sky-200 ring-1 ring-inset ring-sky-400/45'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                  }`}
+                >
+                  Gemini Web (Doğrudan)
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Silent Colab Check Spinner */}
           {phase === 'checking_colab' && (
             <div className="flex items-center gap-3 rounded-xl border border-violet-400/30 bg-violet-500/[0.08] p-4">

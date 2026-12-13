@@ -53,6 +53,34 @@ _ceviri_ardisik_hata = 0
 def _canli_log(mesaj: str) -> None:
     print(mesaj, flush=True)
 
+
+def _nabiz_yaz(etiket: str = "") -> None:
+    temiz = str(etiket or "").strip()
+    if temiz:
+        _canli_log(f"[AIStudioBot] ♥ Nabız · {temiz}")
+    else:
+        _canli_log("[AIStudioBot] ♥ Nabız")
+
+
+def _nabizli_bekle(saniye: float, etiket: str = "", aralik_sn: float = 15.0) -> None:
+    """
+    Kısa beklemelerde tek time.sleep çağrısı yapar; uzun beklemelerde
+    donma/sessizlik watchdog'una düzenli nabız satırı gönderir.
+    """
+    kalan = max(0.0, float(saniye))
+    if kalan <= 0.0:
+        return
+    adim = max(5.0, float(aralik_sn))
+    if kalan <= adim:
+        time.sleep(kalan)
+        return
+    while kalan > 0.0:
+        parca = min(adim, kalan)
+        time.sleep(parca)
+        kalan -= parca
+        if kalan > 0.0:
+            _nabiz_yaz(etiket or "bekleniyor")
+
 try:
     ceviri_onbellegi = (
         json.loads(CACHE_DOSYASI.read_text(encoding="utf-8"))
@@ -1086,10 +1114,12 @@ def _timeline_v2_akisi(
                     _canli_log(
                         f"🎬 Flow prompt gönderildi ({video_model_adi}), video bekleniyor (maks {VIDEO_URETIM_ZAMAN_ASIMI_SN}s)..."
                     )
+                    _nabiz_yaz(f"Flow video #{sahne['orderNumber']}")
                     durum, mesaj = video_driver.prompt_gonder_ve_bekle(
                         prompt_metni,
                         zaman_asimi_sn=VIDEO_URETIM_ZAMAN_ASIMI_SN,
                     )
+                    _nabiz_yaz(f"Flow yanıtı #{sahne['orderNumber']} ({durum})")
                 except Exception as e:
                     durum, mesaj = "HATA", f"Video üretim/hazırlık hatası: {e}"
 
@@ -1128,7 +1158,7 @@ def _timeline_v2_akisi(
                         video_driver.sayfayi_zorla_yenile()
                     except Exception as reload_err:
                         _canli_log(f"⚠️ Flow yenileme uyarısı: {reload_err}")
-                    time.sleep(2.0)
+                    _nabizli_bekle(2.0, f"Flow yeniden deneme #{sahne['orderNumber']}")
                     continue
 
                 _canli_log(
@@ -1146,10 +1176,12 @@ def _timeline_v2_akisi(
                     _canli_log(
                         f"🎨 Prompt gönderildi ({secili_coz}), görsel bekleniyor (maks {GORSEL_URETIM_ZAMAN_ASIMI_SN}s)..."
                     )
+                    _nabiz_yaz(f"Görsel #{sahne['orderNumber']} ({secili_coz})")
                     durum, mesaj = img_driver.prompt_gonder_ve_bekle(
                         prompt_metni,
                         zaman_asimi_sn=GORSEL_URETIM_ZAMAN_ASIMI_SN,
                     )
+                    _nabiz_yaz(f"Görsel yanıtı #{sahne['orderNumber']} ({durum})")
                 except Exception as e:
                     durum, mesaj = "HATA", f"Görsel üretim/hazırlık hatası: {e}"
 
@@ -1319,7 +1351,8 @@ def _timeline_v2_akisi(
                         idx += 1
                         if idx < len(faz_sahneleri):
                             _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
-                            time.sleep(OTOMATIK_BEKLEME_SN)
+                            _nabizli_bekle(OTOMATIK_BEKLEME_SN, f"Sahne geçişi ({idx}/{len(faz_sahneleri)})")
+                            _nabiz_yaz(f"Sahne geçişi ({idx}/{len(faz_sahneleri)})")
                         continue
 
                     # Nano Banana 3 -> Nano Banana 2.1 -> gemini.google.com otomatik yedek zinciri
@@ -1397,7 +1430,8 @@ def _timeline_v2_akisi(
                     idx += 1
                     if idx < len(faz_sahneleri):
                         _canli_log(f"⏳ Sıradaki sahne için {OTOMATIK_BEKLEME_SN} sn bekleniyor...")
-                        time.sleep(OTOMATIK_BEKLEME_SN)
+                        _nabizli_bekle(OTOMATIK_BEKLEME_SN, f"Sonraki sahne ({idx}/{len(faz_sahneleri)})")
+                        _nabiz_yaz(f"Sonraki sahne ({idx}/{len(faz_sahneleri)})")
                     continue
 
                 # ==================== MANUEL MOD ====================
@@ -1978,11 +2012,13 @@ def omni_video_akisi(
                         sure_sn=job["durationSec"],
                         hazirlik_zaman_asimi_sn=max(30.0, HAZIRLIK_ZAMAN_ASIMI_SN),
                     )
+                    _nabiz_yaz(f"Omni video #{job['sceneIndex']} ({sira}/{len(bekleyenler)})")
                     durum, mesaj = aktif_driver.video_prompt_gonder_ve_bekle(
                         prompt=job["prompt"],
                         gorsel_yolu=job["resolvedImagePath"],
                         zaman_asimi_sn=video_timeout,
                     )
+                    _nabiz_yaz(f"Omni yanıtı #{job['sceneIndex']} ({durum})")
                 except Exception as exc:
                     durum, mesaj = "HATA", str(exc)
 
@@ -2024,7 +2060,7 @@ def omni_video_akisi(
                         aktif_driver.sayfayi_zorla_yenile()
                     except Exception:
                         pass
-                    time.sleep(2.0)
+                    _nabizli_bekle(2.0, f"Omni yeniden deneme #{job['sceneIndex']}")
 
             if quota_hit:
                 _canli_log(f"🛑 [Omni Video] Kota/limit tespit edildi: {mesaj}")
@@ -2035,7 +2071,8 @@ def omni_video_akisi(
                 basarisizlar.append(job["outputFilename"])
                 _canli_log(f"⚠️ [Omni Video] Sahne #{job['sceneIndex']} tamamlanamadı: {mesaj}")
             elif sira < len(bekleyenler):
-                time.sleep(OTOMATIK_BEKLEME_SN)
+                _nabizli_bekle(OTOMATIK_BEKLEME_SN, f"Omni geçiş ({sira}/{len(bekleyenler)})")
+                _nabiz_yaz(f"Omni geçiş ({sira}/{len(bekleyenler)})")
     finally:
         _surucuyu_temiz_kapat(aktif_driver, sekmeyi_kapat=True)
 

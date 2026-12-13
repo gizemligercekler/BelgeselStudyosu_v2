@@ -43,6 +43,12 @@ import {
   reportServerReachability,
   syncServerErrorCount,
 } from '../utils/clientLogger';
+import {
+  clampPercent,
+  cleanStatusLogLine,
+  estimateEtaSecondsFromEma,
+  updateEmaDurationMs,
+} from '../utils/progressEta';
 
 export interface ServerHealth {
   ok: boolean;
@@ -829,6 +835,45 @@ export interface ScenePlanProgress {
   modelUsed?: string;
   generatedCount: number;
   message: string;
+  phaseLabel?: string;
+  subCompleted?: number;
+  subTotal?: number;
+  subUnitLabel?: string;
+  subItemLabel?: string;
+}
+
+export interface ScenePlanLiveProgressSnapshot {
+  ok: boolean;
+  active: boolean;
+  jobId?: string;
+  blockIndex?: number;
+  totalBlocks?: number;
+  phaseLabel?: string;
+  completed?: number;
+  total?: number;
+  unitLabel?: string;
+  currentItem?: string;
+  concurrency?: number;
+  message?: string;
+  updatedAt?: number;
+}
+
+export async function getScenePlanProgress(
+  planJobId: string
+): Promise<ScenePlanLiveProgressSnapshot | null> {
+  const cleanId = String(planJobId || '').trim();
+  if (!cleanId) return null;
+  try {
+    const res = await fetch(
+      `/api/scene-plan-progress?jobId=${encodeURIComponent(cleanId)}`,
+      { method: 'GET' }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as ScenePlanLiveProgressSnapshot;
+    return data && data.ok ? data : null;
+  } catch {
+    return null;
+  }
 }
 
 const SCENE_PLAN_SINGLE_CALL_MAX_SEC = 720; // <= 12 minutes -> 1 single Hydrogen call
@@ -845,6 +890,7 @@ export async function generateScenePlanWithHydrogen(
   totalDurationSec: number,
   settings: EditorSettings,
   options?: ApiCallOptions & {
+    planJobId?: string;
     styleDirection?: string;
     targetTotalScenes?: number; // 0 = auto (Hydrogen decides based on transcript)
     maxSceneDurationSec?: number; // default 60s hard ceiling per image
@@ -1012,11 +1058,8 @@ export async function generateScenePlanWithHydrogen(
 
     const activeEngineLabel = formatActiveLlmEngineLabel(settings);
     const blockStartAt = Date.now();
-    const startPct = Math.round((bIdx / Math.max(1, windows.length)) * 100);
-    const startEtaSec =
-      avgBlockMs !== null
-        ? Math.max(1, Math.round((avgBlockMs * (windows.length - bIdx)) / 1000))
-        : null;
+    const startPct = clampPercent((bIdx / Math.max(1, windows.length)) * 100);
+    const startEtaSec = estimateEtaSecondsFromEma(avgBlockMs, windows.length - bIdx);
     options?.onProgress?.({
       currentBlock: bIdx + 1,
       totalBlocks: windows.length,
@@ -1026,10 +1069,11 @@ export async function generateScenePlanWithHydrogen(
       startedAt: planStartedAt,
       modelUsed: lastModelUsed,
       generatedCount: allScenes.length,
-      message:
+      message: cleanStatusLogLine(
         windows.length === 1
-          ? `${activeEngineLabel} ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn) ve promptlar yazılıyor...`
-          : `${activeEngineLabel} ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn): Bölüm ${bIdx + 1}/${windows.length}...`,
+          ? `${activeEngineLabel} ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn) hazırlanıyor...`
+          : `${activeEngineLabel} ile ${studioFlowPayload ? 'hibrit v2 ' : ''}sahne planı (maks. ${maxSec} sn): Bölüm ${bIdx + 1}/${windows.length}...`
+      ),
     });
 
     const startOrderNumber = allScenes.length + 1;
@@ -1044,6 +1088,7 @@ export async function generateScenePlanWithHydrogen(
         method: 'POST',
         headers,
         body: JSON.stringify({
+          ...(options?.planJobId ? { planJobId: options.planJobId } : {}),
           windowSegments: effectiveWindowSegs,
           blockStartSegIdx: win.blockStartSegIdx,
           blockEndSegIdx: win.blockEndSegIdx,
@@ -1071,8 +1116,7 @@ export async function generateScenePlanWithHydrogen(
 
     lastModelUsed = data.modelUsed || preferredModel;
     const blockDurationMs = Math.max(500, Date.now() - blockStartAt);
-    avgBlockMs =
-      avgBlockMs === null ? blockDurationMs : avgBlockMs * 0.55 + blockDurationMs * 0.45;
+    avgBlockMs = updateEmaDurationMs(avgBlockMs, blockDurationMs, 0.45);
 
     const blockScenes = Array.isArray(data.scenes) ? data.scenes : [];
     for (const sc of blockScenes) {
@@ -1105,14 +1149,12 @@ export async function generateScenePlanWithHydrogen(
     options?.onPartialScenes?.([...allScenes]);
 
     const completedAfter = bIdx + 1;
-    const donePct = Math.round((completedAfter / Math.max(1, windows.length)) * 100);
+    const donePct = clampPercent((completedAfter / Math.max(1, windows.length)) * 100);
     const remainingBlocks = windows.length - completedAfter;
     const doneEtaSec =
       remainingBlocks <= 0
         ? 0
-        : avgBlockMs !== null
-          ? Math.max(1, Math.round((avgBlockMs * remainingBlocks) / 1000))
-          : null;
+        : estimateEtaSecondsFromEma(avgBlockMs, remainingBlocks);
     options?.onProgress?.({
       currentBlock: Math.min(windows.length, completedAfter + (remainingBlocks > 0 ? 1 : 0)),
       totalBlocks: windows.length,
@@ -1122,10 +1164,11 @@ export async function generateScenePlanWithHydrogen(
       startedAt: planStartedAt,
       modelUsed: lastModelUsed,
       generatedCount: allScenes.length,
-      message:
+      message: cleanStatusLogLine(
         remainingBlocks > 0
           ? `Bölüm ${completedAfter}/${windows.length} tamamlandı (${allScenes.length} sahne) · Sıradaki bölüm hazırlanıyor...`
-          : `Tüm ${windows.length} bölüm tamamlandı (${allScenes.length} sahne)!`,
+          : `Tüm ${windows.length} bölüm tamamlandı (${allScenes.length} sahne)!`
+      ),
     });
 
     if (bIdx < windows.length - 1) {
@@ -3562,6 +3605,7 @@ export interface AiStudioBotJobState {
   weLaunchedChrome: boolean;
   startedAt: string | null;
   finishedAt: string | null;
+  lastActivityAt?: number | null;
   currentStage: string;
   activeSceneLine: string;
   generatedImagesCount: number;

@@ -96,6 +96,18 @@ import {
   type HarnessStatsSummary,
 } from './server/harnessLoader.ts';
 import {
+  CUSTOM_HTML_MAX_CONCURRENCY,
+  GEMINI_KEY_COOLDOWN_MS,
+  resolveCustomHtmlConcurrency,
+  runWithBoundedConcurrency,
+} from './server/customHtmlPool.ts';
+import {
+  AISTUDIOBOT_STALL_ERROR_MESSAGE,
+  AISTUDIOBOT_STALL_TIMEOUT_MS,
+  AISTUDIOBOT_WATCHDOG_CHECK_INTERVAL_MS,
+  createBotStallWatchdog,
+} from './server/botWatchdog.ts';
+import {
   auditRenderedOutputMp4,
   autoFixSafeQualityAuditIssues,
   cancelQualityAuditJob,
@@ -5905,6 +5917,7 @@ interface GeminiFailoverCallParams {
   label?: string;
   retryWaitRangeMs?: [number, number];
   prioritizeFirstKey?: boolean;
+  keyStartOffset?: number;
   llmConfig?: ResolvedLlmRequestConfig;
   allowFlashFallback?: boolean;
   geminiTimeoutMs?: number;
@@ -5924,7 +5937,7 @@ interface GeminiFailoverCallParams {
   };
 }
 
-const GEMINI_KEY_COOLDOWN_MS = 60_000; // 60s temporary cooldown when a key hits 429
+export { GEMINI_KEY_COOLDOWN_MS };
 const geminiKeyCooldownUntil = new Map<string, number>();
 let geminiKeyRoundRobinCursor = 0;
 
@@ -5949,32 +5962,38 @@ export function resetGeminiKeyPoolStateForTests(): void {
 }
 
 /**
- * Orders the key pool using round-robin cursor while deprioritizing keys currently on 60s cooldown.
+ * Orders the key pool using round-robin cursor (or explicit worker slot offset for parallel pools)
+ * while deprioritizing keys currently on 60s cooldown.
  * Ready (non-cooling) keys are always tried first so a 429 key rests for 60s without blocking calls.
  */
 export function buildRoundRobinKeyOrder(
   keyPool: string[],
   prioritizeFirstKey = false,
-  now = Date.now()
+  now = Date.now(),
+  preferredOffset?: number
 ): Array<{ apiKey: string; origIdx: number; onCooldown: boolean; cooldownRemainingMs: number }> {
   const len = keyPool.length;
   if (len === 0) return [];
 
-  const startOffset = len > 0 ? geminiKeyRoundRobinCursor % len : 0;
+  const hasExplicitOffset =
+    typeof preferredOffset === 'number' && Number.isFinite(preferredOffset);
+  const baseOffset = hasExplicitOffset
+    ? ((Math.floor(preferredOffset!) % len) + len) % len
+    : geminiKeyRoundRobinCursor % len;
   const rawOrder: number[] = [];
 
   if (prioritizeFirstKey) {
     rawOrder.push(0);
     const restCount = len - 1;
     if (restCount > 0) {
-      const restStart = geminiKeyRoundRobinCursor % restCount;
+      const restStart = (hasExplicitOffset ? Math.floor(preferredOffset!) : geminiKeyRoundRobinCursor) % restCount;
       for (let i = 0; i < restCount; i++) {
-        rawOrder.push(1 + ((restStart + i) % restCount));
+        rawOrder.push(1 + (((restStart + i) % restCount + restCount) % restCount));
       }
     }
   } else {
     for (let i = 0; i < len; i++) {
-      rawOrder.push((startOffset + i) % len);
+      rawOrder.push((baseOffset + i) % len);
     }
   }
 
@@ -6027,6 +6046,7 @@ export async function generateContentWithKeyAndModelFailover(
     label = 'gemini',
     retryWaitRangeMs = [2500, 5000],
     prioritizeFirstKey = false,
+    keyStartOffset,
     llmConfig,
     geminiTimeoutMs,
     customTimeoutMs,
@@ -6271,19 +6291,46 @@ export async function generateContentWithKeyAndModelFailover(
       throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
     }
     const currentModel = modelChain[mIdx];
-    const orderedKeys = buildRoundRobinKeyOrder(keyPool, prioritizeFirstKey);
-    // Prefer only ready keys when at least one ready key exists; otherwise try up to 2 cooling keys
+    const orderedKeys = buildRoundRobinKeyOrder(
+      keyPool,
+      prioritizeFirstKey,
+      Date.now(),
+      keyStartOffset
+    );
+    // Prefer only ready keys when at least one ready key exists; otherwise:
+    // - If Colab fallback is active on primary Hydrogen, skip hammering cooling keys and jump straight to Colab!
+    // - Otherwise try up to 2 cooling keys.
     const readyKeys = orderedKeys.filter((k) => !k.onCooldown && !invalidKeyIndices.has(k.origIdx));
+    const allKeysOnCooldown = readyKeys.length === 0 && orderedKeys.some((k) => k.onCooldown);
     const baseKeysToTry =
       readyKeys.length > 0
         ? readyKeys
-        : orderedKeys.filter((k) => !invalidKeyIndices.has(k.origIdx)).slice(0, Math.min(2, orderedKeys.length));
-    // In `gemini_with_custom_fallback` mode on primary Hydrogen (mIdx === 0), try at most 2 keys
-    // before jumping directly to Colab GPU instead of waiting across all keys or dropping to flash-lite.
+        : allKeysOnCooldown && useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried
+          ? []
+          : orderedKeys.filter((k) => !invalidKeyIndices.has(k.origIdx)).slice(0, Math.min(2, orderedKeys.length));
+    // In `gemini_with_custom_fallback` mode on primary Hydrogen (mIdx === 0), try up to 3 ready keys
+    // (0ms wait on 429 cooldown switch) before jumping directly to Colab GPU — never silently dropping to Flash.
     const keysToTry =
       useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried
-        ? baseKeysToTry.slice(0, Math.min(2, baseKeysToTry.length))
+        ? baseKeysToTry.slice(0, Math.min(3, baseKeysToTry.length))
         : baseKeysToTry;
+    if (allKeysOnCooldown && keysToTry.length === 0) {
+      hadRetryableOrBusyFailure = true;
+      fallbackFrom = fallbackFrom || currentModel;
+      fallbackReason = 'tüm Gemini anahtarları 60sn 429 soğumasında';
+      studioLogger.llm(
+        label,
+        `${currentModel} tüm anahtarlar 60sn 429 soğumasında → Colab (${llmConfig!.customModel}) yedeğine geçiliyor`,
+        {
+          context: {
+            provider: 'custom_openai',
+            model: llmConfig!.customModel,
+            fallbackFrom,
+            fallbackReason,
+          },
+        }
+      );
+    }
 
     let primaryRetryableFailures = 0;
 
@@ -6463,7 +6510,8 @@ export async function generateContentWithKeyAndModelFailover(
             hydrogenFailedStatus = parsed.upstreamStatus;
           }
           const hasAnotherKeyTry = kStep + 1 < keysToTry.length;
-          if (primaryRetryableFailures >= 2 || !hasAnotherKeyTry) {
+          const maxPrimaryTries = Math.min(3, Math.max(2, keysToTry.length));
+          if (primaryRetryableFailures >= maxPrimaryTries || !hasAnotherKeyTry) {
             const reasonParts = [
               parsed.upstreamStatus ? String(parsed.upstreamStatus) : isNetworkError ? 'timeout/ağ hatası' : 'ağ hatası',
               parsed.code || '',
@@ -14657,7 +14705,7 @@ async function startServer() {
       return true;
     }
     if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
-    if (reqPath === '/api/render/active') return true;
+    if (reqPath === '/api/render/active' || reqPath === '/api/scene-plan-progress') return true;
     if (/^\/api\/projects\/[^/]+\/(render-status|motion-batch-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
     if (method === 'GET' && /^\/api\/projects\/[^/]+\/custom-motion-html\//.test(reqPath)) return true;
     return false;
@@ -15756,6 +15804,8 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     durationSec?: number;
     visualPrompt?: string;
     hasSceneImage?: boolean;
+    prioritizeFirstKey?: boolean;
+    keyStartOffset?: number;
     label: string;
   }): Promise<{ html: string; modelUsed: string; usesSceneImage: boolean }> => {
     const dur = Math.max(2, Math.min(60, Number(params.durationSec) || 8));
@@ -15770,13 +15820,22 @@ ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(pa
 
 Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5/v6 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` %8 güvenli çerçeve, \`window.CinemaV6\` 3D \`camera3D\` + \`beat\`/\`springOut\`/\`countUp\`/\`drawSvgPath\`/\`renderAtmosphere\` ve zorunlu 3-Perdeli Koreografi: \`0–25%\` açılış → \`25–72%\` kamera kayışı & ikinci kanıt/karşılaştırma → \`72–100%\` zirve odak & nefes), \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: Ne \`<svg>\` ne de HTML5 \`<canvas>\` (\`ctx.arc\`, \`ctx.bezierCurveTo\`, \`ctx.lineTo\`, \`drawPeopleSilhouettes\` vb.) ile çocuksu/ilkel 2D insan silueti, çöp adam, karikatür geyik/hayvan, ağaç veya bitki çizimi ASLA üretme! Gerçek/YZ arka plan fotoğrafı, 3D kamera derinliği, sinematik tipografi, hacimsel ışık hüzmesi, 35mm film greni, vinyet ve ince editoryal geometrik veri kartları kullan; 0 \`Math.random()\`, neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
 
+    const effectivePrioritizeFirst =
+      typeof params.prioritizeFirstKey === 'boolean'
+        ? params.prioritizeFirstKey
+        : Boolean(params.req.header('x-gemini-api-key')?.trim());
+
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
       requestedModel: params.requestedModel,
       contents: prompt,
       label: params.label,
-      prioritizeFirstKey: Boolean(params.req.header('x-gemini-api-key')?.trim()),
-      llmConfig: params.llmConfig,
+      prioritizeFirstKey: effectivePrioritizeFirst,
+      ...(typeof params.keyStartOffset === 'number'
+        ? { keyStartOffset: params.keyStartOffset }
+        : {}),
+      llmConfig: { ...params.llmConfig, allowFlashFallback: false },
+      allowFlashFallback: false,
       config: {
         systemInstruction,
       },
@@ -15813,6 +15872,52 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
     studioFlow?: StudioFlowRequestInput;
   }
 
+  interface ScenePlanLiveProgressRecord {
+    active: boolean;
+    jobId: string;
+    blockIndex: number;
+    totalBlocks: number;
+    phaseLabel: string;
+    completed: number;
+    total: number;
+    unitLabel: string;
+    currentItem?: string;
+    concurrency?: number;
+    message: string;
+    updatedAt: number;
+  }
+
+  const scenePlanLiveProgressMap = new Map<string, ScenePlanLiveProgressRecord>();
+  const setScenePlanLiveProgress = (
+    jobId: string | null | undefined,
+    patch: Omit<ScenePlanLiveProgressRecord, 'jobId' | 'updatedAt'>
+  ) => {
+    const cleanId = String(jobId || '').trim();
+    if (!cleanId) return;
+    const now = Date.now();
+    scenePlanLiveProgressMap.set(cleanId, {
+      ...patch,
+      jobId: cleanId,
+      updatedAt: now,
+    });
+    // Prune stale entries older than 20 minutes
+    for (const [key, val] of scenePlanLiveProgressMap.entries()) {
+      if (now - val.updatedAt > 20 * 60_000) {
+        scenePlanLiveProgressMap.delete(key);
+      }
+    }
+  };
+
+  app.get('/api/scene-plan-progress', (req: Request, res: Response) => {
+    const jobId = String(req.query.jobId || '').trim();
+    const rec = jobId ? scenePlanLiveProgressMap.get(jobId) : undefined;
+    if (!rec) {
+      res.json({ ok: true, active: false });
+      return;
+    }
+    res.json({ ok: true, ...rec });
+  });
+
   const runAnchoredScenePlanWindow = async (
     req: Request,
     keyPool: string[],
@@ -15821,6 +15926,13 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
       allowMegaSceneReplan?: boolean;
       allowMinorSplitCalls?: boolean;
       logLabel?: string;
+      onPass5Progress?: (info: {
+        completed: number;
+        total: number;
+        title: string;
+        concurrency: number;
+        ok: boolean;
+      }) => void;
     }
   ) => {
       const allowMegaSceneReplan = engineOpts?.allowMegaSceneReplan !== false;
@@ -17940,8 +18052,31 @@ ${enrichPayloadText}`;
               })
               .slice(0, desiredCustomCount);
 
-            for (const { sc } of pickedForCustom) {
-              try {
+            const pass5Concurrency = resolveCustomHtmlConcurrency({
+              provider: llmConfig.provider,
+              availableGeminiKeyCount: keyPool.length,
+              maxConcurrency: CUSTOM_HTML_MAX_CONCURRENCY,
+            });
+            const pass5Total = pickedForCustom.length;
+            const pass5ModeTag =
+              pass5Concurrency > 1
+                ? `${pass5Concurrency}x paralel Gemini havuzu`
+                : '1x sıralı (tek anahtar / Colab VRAM koruması)';
+            console.log(
+              `[/${logLabel}] Pass 5 başlatılıyor: ${pass5Total} özel animasyon (${pass5ModeTag})`
+            );
+            engineOpts?.onPass5Progress?.({
+              completed: 0,
+              total: pass5Total,
+              title: pickedForCustom[0]?.sc.title || '',
+              concurrency: pass5Concurrency,
+              ok: true,
+            });
+
+            const pass5Outcomes = await runWithBoundedConcurrency(
+              pickedForCustom,
+              pass5Concurrency,
+              async ({ sc }, _itemIdx, workerSlot) => {
                 const segText = getSceneSegText(sc) || sc.transcriptSnippet || sc.title;
                 const generated = await generateCustomMotionHtmlWithLlm({
                   req,
@@ -17956,28 +18091,56 @@ ${enrichPayloadText}`;
                     (typeof sc.motionSpec?.data?.visualPrompt === 'string'
                       ? sc.motionSpec.data.visualPrompt
                       : sc.imagePrompt) || undefined,
+                  prioritizeFirstKey:
+                    pass5Concurrency === 1 && Boolean(req.header('x-gemini-api-key')?.trim()),
+                  keyStartOffset: pass5Concurrency > 1 ? workerSlot : undefined,
                   label: `${logLabel}:custom-html`,
                 });
-                const prevData = (sc.motionSpec?.data || {}) as Record<string, unknown>;
-                sc.motionSpec = {
-                  template: 'custom_html',
-                  inlineHtml: sanitizeCustomMotionHtml(generated.html),
-                  data: {
-                    ...prevData,
-                    title: sanitizeMotionTitle(sc.title, 72),
-                    era: sanitizeMotionTitle(sc.era || '', 48),
-                    subtitle: sanitizeMotionSubtitle(segText, 180),
-                    ...(generated.usesSceneImage ? { usesSceneImage: true } : {}),
-                  },
-                };
-                if (!sc.stockQueries || sc.stockQueries.length === 0) {
-                  sc.stockQueries = sanitizeStockQueries(sc.stockQueries, sc.title, sc.era);
-                }
-              } catch (customErr) {
+                return { generated, segText };
+              },
+              {
+                onItemComplete: ({ item, completed, total, ok }) => {
+                  console.log(
+                    `[/${logLabel}] Pass 5 · ${completed}/${total} özel animasyon (${pass5Concurrency}x) · "${item.sc.title}" ${ok ? 'hazır' : 'atlandı'}`
+                  );
+                  engineOpts?.onPass5Progress?.({
+                    completed,
+                    total,
+                    title: item.sc.title,
+                    concurrency: pass5Concurrency,
+                    ok,
+                  });
+                },
+              }
+            );
+
+            // Apply mutations deterministically in original pickedForCustom order (zero race conditions)
+            for (let i = 0; i < pickedForCustom.length; i++) {
+              const outcome = pass5Outcomes[i];
+              const { sc } = pickedForCustom[i];
+              if (!outcome || !outcome.ok) {
+                const customErr = outcome && !outcome.ok ? outcome.error : 'Bilinmeyen hata';
                 console.warn(
                   `[/${logLabel}] custom_html auto-generation skipped for "${sc.title}" (built-in template retained):`,
                   customErr instanceof Error ? customErr.message : customErr
                 );
+                continue;
+              }
+              const { generated, segText } = outcome.value;
+              const prevData = (sc.motionSpec?.data || {}) as Record<string, unknown>;
+              sc.motionSpec = {
+                template: 'custom_html',
+                inlineHtml: sanitizeCustomMotionHtml(generated.html),
+                data: {
+                  ...prevData,
+                  title: sanitizeMotionTitle(sc.title, 72),
+                  era: sanitizeMotionTitle(sc.era || '', 48),
+                  subtitle: sanitizeMotionSubtitle(segText, 180),
+                  ...(generated.usesSceneImage ? { usesSceneImage: true } : {}),
+                },
+              };
+              if (!sc.stockQueries || sc.stockQueries.length === 0) {
+                sc.stockQueries = sanitizeStockQueries(sc.stockQueries, sc.title, sc.era);
               }
             }
           }
@@ -18031,9 +18194,11 @@ ${enrichPayloadText}`;
         blockIndex?: unknown;
         totalBlocks?: unknown;
         planStartedAt?: unknown;
+        planJobId?: unknown;
       };
       const blockIndex = Math.max(1, Math.round(Number(bodyMeta.blockIndex) || 1));
       const totalBlocks = Math.max(blockIndex, Math.round(Number(bodyMeta.totalBlocks) || 1));
+      const planJobId = typeof bodyMeta.planJobId === 'string' ? bodyMeta.planJobId.trim() : '';
       const planStartedAt =
         typeof bodyMeta.planStartedAt === 'number' && Number.isFinite(bodyMeta.planStartedAt) && bodyMeta.planStartedAt > 0
           ? bodyMeta.planStartedAt
@@ -18069,6 +18234,21 @@ ${enrichPayloadText}`;
       console.log(
         `[PLAN] %${startPct} (${blockIndex}/${totalBlocks} bölüm başladı) · Geçen: ${formatPlanClock(startElapsedMs)} · Kalan: ${formatPlanEta(startEtaSec)} · Aktif: ${activeEngineDesc}`
       );
+      if (planJobId) {
+        setScenePlanLiveProgress(planJobId, {
+          active: true,
+          blockIndex,
+          totalBlocks,
+          phaseLabel: 'Sahne Planı',
+          completed: blockIndex - 1,
+          total: totalBlocks,
+          unitLabel: 'bölüm',
+          message:
+            totalBlocks > 1
+              ? `Bölüm ${blockIndex}/${totalBlocks} planlanıyor...`
+              : 'Sahne planı ve görsel akış hazırlanıyor...',
+        });
+      }
 
       const result = await runAnchoredScenePlanWindow(
         req,
@@ -18078,6 +18258,22 @@ ${enrichPayloadText}`;
           allowMegaSceneReplan: true,
           allowMinorSplitCalls: true,
           logLabel: 'generate-scene-plan',
+          onPass5Progress: ({ completed, total, title, concurrency }) => {
+            if (!planJobId) return;
+            const speedNote = concurrency > 1 ? ` (${concurrency}x paralel)` : '';
+            setScenePlanLiveProgress(planJobId, {
+              active: true,
+              blockIndex,
+              totalBlocks,
+              phaseLabel: 'Pass 5',
+              completed,
+              total,
+              unitLabel: 'özel animasyon',
+              currentItem: title,
+              concurrency,
+              message: `Pass 5 · ${completed}/${total} özel animasyon${speedNote}${title ? ` — ${title}` : ''}`,
+            });
+          },
         }
       );
 
@@ -18091,6 +18287,21 @@ ${enrichPayloadText}`;
       console.log(
         `[PLAN] %${donePct} (${blockIndex}/${totalBlocks} bölüm) · Geçen: ${formatPlanClock(doneElapsedMs)} · Kalan: ${formatPlanEta(doneEtaSec)} · Aktif: ${result.modelUsed || activeEngineDesc}`
       );
+      if (planJobId) {
+        setScenePlanLiveProgress(planJobId, {
+          active: remainingBlocks > 0,
+          blockIndex,
+          totalBlocks,
+          phaseLabel: 'Sahne Planı',
+          completed: blockIndex,
+          total: totalBlocks,
+          unitLabel: 'bölüm',
+          message:
+            remainingBlocks > 0
+              ? `Bölüm ${blockIndex}/${totalBlocks} tamamlandı, sıradaki bölüme geçiliyor...`
+              : `Tüm ${totalBlocks} bölüm tamamlandı!`,
+        });
+      }
 
       res.json({
         scenes: result.scenes,
@@ -18101,6 +18312,13 @@ ${enrichPayloadText}`;
           : {}),
       });
     } catch (err) {
+      const failedPlanJobId =
+        typeof (req.body as { planJobId?: unknown } | undefined)?.planJobId === 'string'
+          ? String((req.body as { planJobId?: string }).planJobId).trim()
+          : '';
+      if (failedPlanJobId) {
+        scenePlanLiveProgressMap.delete(failedPlanJobId);
+      }
       const parsedErr = parseErrorStatus(err);
       res.locals.__studioLogged = true;
       studioLogger.error('POST /api/generate-scene-plan', parsedErr.message, err, {
@@ -27377,6 +27595,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     weLaunchedChrome: boolean;
     startedAt: string | null;
     finishedAt: string | null;
+    lastActivityAt: number | null;
     currentStage: string;
     activeSceneLine: string;
     generatedImagesCount: number;
@@ -27395,6 +27614,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     chromeChild: ChildProcess | null;
     stopRequested: boolean;
     chromeClosed: boolean;
+    lastActivityAt: number;
+    stallTriggered: boolean;
+    stopWatchdog: (() => void) | null;
   }
 
   const MAX_AIBOT_LOG_LINES = 60;
@@ -27414,6 +27636,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     weLaunchedChrome: false,
     startedAt: null,
     finishedAt: null,
+    lastActivityAt: null,
     currentStage: 'Bekliyor',
     activeSceneLine: '',
     generatedImagesCount: 0,
@@ -27638,6 +27861,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         if (kineticAssPath) await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
       }
 
+      const startedNowMs = Date.now();
       const job: AiStudioBotJobState = {
         projectSlug: rawSlug,
         status: 'launching_chrome',
@@ -27646,8 +27870,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         videoModel,
         autoCloseChrome,
         weLaunchedChrome: false,
-        startedAt: new Date().toISOString(),
+        startedAt: new Date(startedNowMs).toISOString(),
         finishedAt: null,
+        lastActivityAt: startedNowMs,
         currentStage: 'Chrome CDP (9222) kontrol ediliyor...',
         activeSceneLine: '',
         generatedImagesCount: 0,
@@ -27667,13 +27892,29 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         chromeChild: null,
         stopRequested: false,
         chromeClosed: false,
+        lastActivityAt: startedNowMs,
+        stallTriggered: false,
+        stopWatchdog: null,
       };
       aiBotJobs.set(rawSlug, job);
       aiBotHandles.set(rawSlug, handle);
 
+      const touchBotActivity = () => {
+        const nowTs = Date.now();
+        job.lastActivityAt = nowTs;
+        handle.lastActivityAt = nowTs;
+      };
+
       const appendLogLine = (rawLine: string) => {
+        touchBotActivity();
         const cleaned = stripAnsiCodes(rawLine).trimEnd();
         if (!cleaned.trim()) return;
+
+        // Heartbeat lines refresh stall watchdog without cluttering activeSceneLine or log buffer
+        if (/^\[AIStudioBot\]\s*♥\s*Nab[ıi]z/i.test(cleaned.trim())) {
+          return;
+        }
+
         job.logs.push(cleaned);
         if (job.logs.length > MAX_AIBOT_LOG_LINES) {
           job.logs = job.logs.slice(-MAX_AIBOT_LOG_LINES);
@@ -27818,6 +28059,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           }
 
           job.status = 'running';
+          touchBotActivity();
           job.currentStage = 'AIStudioBot çalışıyor...';
 
           const pyArgs =
@@ -27877,6 +28119,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
                 launchBotCandidate(idx + 1);
                 return;
               }
+              handle.stopWatchdog?.();
+              handle.stopWatchdog = null;
               job.status = 'error';
               job.finishedAt = new Date().toISOString();
               job.error =
@@ -27887,8 +28131,35 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             }
 
             handle.botChild = botChild;
+            touchBotActivity();
+
+            // v4.8.4 Faz 2: 5-minute freeze/stall watchdog
+            handle.stopWatchdog?.();
+            const watchdog = createBotStallWatchdog({
+              getStatus: () => job.status,
+              getLastActivityAt: () => handle.lastActivityAt,
+              stallTimeoutMs: AISTUDIOBOT_STALL_TIMEOUT_MS,
+              checkIntervalMs: AISTUDIOBOT_WATCHDOG_CHECK_INTERVAL_MS,
+              onStall: async () => {
+                if (handle.stopRequested || handle.stallTriggered) return;
+                handle.stallTriggered = true;
+                job.status = 'error';
+                job.error = AISTUDIOBOT_STALL_ERROR_MESSAGE;
+                job.currentStage = 'Donma koruması devrede (5 dk sessizlik)';
+                job.finishedAt = new Date().toISOString();
+                appendLogLine(`[Watchdog] ${AISTUDIOBOT_STALL_ERROR_MESSAGE}`);
+                const stalledChild = handle.botChild;
+                handle.botChild = null;
+                if (stalledChild) {
+                  await killProcessTree(stalledChild);
+                }
+                await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
+              },
+            });
+            handle.stopWatchdog = watchdog.stop;
 
             const feedBuffer = (chunk: Buffer, isStderr: boolean) => {
+              touchBotActivity();
               const text = chunk.toString('utf-8');
               if (isStderr) {
                 stderrBuf += text;
@@ -27908,9 +28179,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
             botChild.on('error', (err: NodeJS.ErrnoException) => {
               if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
+                handle.stopWatchdog?.();
+                handle.stopWatchdog = null;
                 launchBotCandidate(idx + 1);
                 return;
               }
+              handle.stopWatchdog?.();
+              handle.stopWatchdog = null;
+              if (handle.stallTriggered) return;
               job.status = 'error';
               job.finishedAt = new Date().toISOString();
               job.error = `AIStudioBot çalıştırılamadı: ${err.message}`;
@@ -27919,6 +28195,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             });
 
             botChild.on('close', (code) => {
+              handle.stopWatchdog?.();
+              handle.stopWatchdog = null;
               if (stdoutBuf.trim()) appendLogLine(stdoutBuf);
               if (stderrBuf.trim()) appendLogLine(stderrBuf);
               handle.botChild = null;
@@ -27930,7 +28208,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
                   await new Promise((r) => setTimeout(r, 800));
                   await closeLaunchedBotChromeIfNeeded(job, handle, appendLogLine);
                 }
-                if (handle.stopRequested) {
+                if (handle.stallTriggered) {
+                  job.status = 'error';
+                  job.error = AISTUDIOBOT_STALL_ERROR_MESSAGE;
+                  job.currentStage = 'Donma koruması devrede (5 dk sessizlik)';
+                } else if (handle.stopRequested) {
                   job.status = 'stopped';
                   job.currentStage = 'Kullanıcı tarafından durduruldu';
                 } else if (job.exitCode === 0) {
@@ -28019,6 +28301,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     const botHandle = aiBotHandles.get(rawSlug);
     if (botJob && botHandle && (botJob.status === 'launching_chrome' || botJob.status === 'running')) {
       botHandle.stopRequested = true;
+      botHandle.stopWatchdog?.();
+      botHandle.stopWatchdog = null;
       if (botHandle.botChild) {
         void killProcessTree(botHandle.botChild).catch(() => undefined);
         botHandle.botChild = null;
@@ -30198,6 +30482,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
 
       handle.stopRequested = true;
+      handle.stopWatchdog?.();
+      handle.stopWatchdog = null;
       const appendLogLine = (line: string) => {
         job.logs.push(line);
         if (job.logs.length > MAX_AIBOT_LOG_LINES) {
