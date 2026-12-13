@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Clock,
   Copy,
   Download,
   Loader2,
   Package,
+  ShieldCheck,
   Sparkles,
   Square,
   X,
@@ -25,6 +28,7 @@ import {
   YoutubePackagerClientPayload,
 } from '../services/editorApi';
 import { downloadTextFile } from '../utils/exportBundle';
+import { auditYoutubePackage } from '../utils/packagerAudit';
 
 interface YoutubePackagerModalProps {
   open: boolean;
@@ -545,6 +549,47 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
                 </button>
               </div>
             </div>
+
+            {packageText.trim().length > 0 && (() => {
+              const audit = auditYoutubePackage(packageText);
+              return (
+                <div
+                  aria-label="0-LLM Yayın Paketi Öz-Denetçi"
+                  className="flex flex-wrap items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0B0F17]/90 px-3 py-2"
+                >
+                  <span
+                    className={`mr-1 inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                      audit.allPassed
+                        ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-200'
+                        : 'border-amber-400/40 bg-amber-500/12 text-amber-200'
+                    }`}
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>
+                      Öz-Denetim {audit.passedCount}/{audit.totalCount}
+                    </span>
+                  </span>
+                  {audit.checks.map((item) => (
+                    <span
+                      key={item.id}
+                      title={item.detail}
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium ${
+                        item.passed
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                          : 'border-amber-400/40 bg-amber-500/12 text-amber-200'
+                      }`}
+                    >
+                      {item.passed ? (
+                        <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                      ) : (
+                        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" />
+                      )}
+                      <span>{item.label}</span>
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
 
             <textarea
               value={packageText}

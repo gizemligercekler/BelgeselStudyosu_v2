@@ -58,6 +58,8 @@ import {
 } from './server/annotatedPhotoGrounding.ts';
 import { analyzePacingRadar } from './server/pacingRadar.ts';
 import {
+  clampChapterSilenceThresholdSec,
+  DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC,
   DEFAULT_STUDIO_DEFAULTS,
   mergeWithStudioDefaults,
   readRawStudioDefaultsFile,
@@ -66,6 +68,7 @@ import {
   updateStudioDefaults,
   type StudioDefaults,
 } from './server/studioDefaults.ts';
+import { extractSelectiveSubtitlesOffline } from './src/utils/selectiveSubtitleExtractor.ts';
 import {
   backupProjectAiImagesToLibrary,
   resolvePersonalMediaLibraryInfo,
@@ -11038,7 +11041,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
 }
 
 // ---------------------------------------------------------------------------
-// 1.75s TTS Chapter Silence Anchor Detection, Outro Guard & Magnetic Snap
+// Configurable TTS Chapter Silence Anchor Detection (default 2.20s), Outro Guard & Magnetic Snap
 // ---------------------------------------------------------------------------
 
 export interface ChapterSilenceAnchor {
@@ -11273,13 +11276,14 @@ export function isPlausibleChapterHeading(
  */
 export function detectChapterSilenceAnchors(
   segments: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>,
-  minGapSec = 1.3,
+  minGapSec = DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC,
   totalDurationSec?: number
 ): ChapterSilenceAnchor[] {
   if (!Array.isArray(segments) || segments.length === 0) return [];
-  const rule1Threshold = Number.isFinite(minGapSec) && minGapSec > 0 ? minGapSec : 1.3;
-  const SANDWICH_MIN_BEFORE_SEC = 0.85;
+  const rule1Threshold = clampChapterSilenceThresholdSec(minGapSec);
+  const SANDWICH_MIN_BEFORE_SEC = Math.max(0.85, Number((rule1Threshold * 0.8).toFixed(2)));
   const SANDWICH_MIN_AFTER_SEC = 0.75;
+  const SANDWICH_MIN_TOTAL_SEC = Number((rule1Threshold + 0.6).toFixed(2));
   const MIN_CONSECUTIVE_ANCHOR_GAP_SEC = 20.0;
 
   const resolveIdx = (s: { segIdx?: number; idx?: number }, fallback: number): number =>
@@ -11422,6 +11426,7 @@ export function detectChapterSilenceAnchors(
     });
 
     if (!span.isSandwich) continue;
+    if (gapBefore + span.gapAfterSec < SANDWICH_MIN_TOTAL_SEC - 1e-6) continue;
 
     const mergedText = span.mergedText || String(segments[i].text || '').replace(/\s+/g, ' ').trim();
     if (!isPlausibleChapterHeading(mergedText, true)) {
@@ -11459,13 +11464,14 @@ export function snapChapterToSilenceAnchor(
   chapterSegIdx: number,
   anchors: ChapterSilenceAnchor[],
   toleranceSec = 4.5,
-  minGapSec = 1.3
+  minGapSec = DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC
 ): ChapterSilenceSnapResult {
+  const safeMinGap = clampChapterSilenceThresholdSec(minGapSec);
   const safeStart = Number(Math.max(0, Number(chapterStartSec) || 0).toFixed(2));
   const eligible = anchors.filter(
     (a) =>
       !a.isOutro &&
-      (a.gapSec >= minGapSec - 1e-6 || a.detectionRule === 'sandwich') &&
+      (a.gapSec >= safeMinGap - 1e-6 || a.detectionRule === 'sandwich') &&
       Math.abs(a.startSec - safeStart) <= toleranceSec + 1e-6
   );
 
@@ -11686,7 +11692,7 @@ export function extractChapterTitlesOffline(
   const lastEnd = ordered[ordered.length - 1].endSec;
   const safeTotal = Math.max(Number(options?.totalDurationSec) || 0, lastEnd);
   const safeVisDur = Math.max(3, Math.min(15, Number(options?.defaultDurationSec) || 7));
-  const minSilenceGapSec = options?.minSilenceGapSec ?? 1.3;
+  const minSilenceGapSec = clampChapterSilenceThresholdSec(options?.minSilenceGapSec);
 
   const allAnchors = detectChapterSilenceAnchors(ordered, minSilenceGapSec, safeTotal);
   const skippedOutroAnchors = allAnchors.filter((a) => a.isOutro).length;
@@ -12338,10 +12344,11 @@ export function runMathematicalSyncAudit(params: {
     scenes = [],
     chapterTitles = [],
     totalDurationSec = 0,
-    minSilenceGapSec = 1.3,
+    minSilenceGapSec: rawMinSilenceGapSec = DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC,
     lockToleranceSec = 0.35,
     suggestToleranceSec = 10.0,
   } = params;
+  const minSilenceGapSec = clampChapterSilenceThresholdSec(rawMinSilenceGapSec);
 
   const lastSegEnd = segments.reduce((m, s) => Math.max(m, Number(s.endSec) || 0), 0);
   const lastSceneEnd = scenes.reduce((m, sc) => Math.max(m, Number(sc.endSec) || 0), 0);
@@ -12511,7 +12518,7 @@ export function runMathematicalSyncAudit(params: {
         startSec: chStart,
         status: 'no_anchor',
         lockedToSilence: false,
-        reason: `±${suggestToleranceSec} sn içinde >= ${minSilenceGapSec} sn bölüm sessizliği bulunamadı.`,
+        reason: `±${suggestToleranceSec} sn içinde >= ${minSilenceGapSec.toFixed(2)} sn bölüm sessizliği bulunamadı.`,
       });
     }
   }
@@ -13084,7 +13091,7 @@ export function runOfflineSemanticSyncAudit(
 }
 
 // ---------------------------------------------------------------------------
-// 0-AI Regex Selective Dialogue, Scripture & Quote Extractor
+// 0-AI Regex Selective Dialogue, Scripture & Quote Extractor (Shared Pure Module)
 // ---------------------------------------------------------------------------
 
 export interface OfflineDialogueSubtitleItem {
@@ -13095,171 +13102,52 @@ export interface OfflineDialogueSubtitleItem {
   kind: 'diyalog' | 'ayet' | 'alinti';
 }
 
-const DIRECT_QUOTE_EXTRACT_RE = /"([^"]{6,})"|“([^”]{6,})”|«([^»]{6,})»/;
-
-const SCRIPTURE_MARKER_RE =
-  /(?:\bayet(?:i|in|inde|te|ler|lerde)?\b|\bsure(?:si|sinde|sine|sinin)?\b|\bkur['’]?an(?:-ı\s*kerim)?(?:'da|da|'ında)?\b|\btevrat(?:'ta|ta)?\b|\bincil(?:'de|de)?\b|\bzebur(?:'da|da)?\b|\bmezmur(?:lar)?\b|\bşöyle\s+buyur(?:ur|du|uyor|ulur|muştur)\b|\bbuyurur\b|\bbuyurulur\b|\bbuyurdu\b)/iu;
-
-const INSCRIPTION_QUOTE_MARKER_RE =
-  /(?:\bhadis(?:te|inde|i)?\b|\bkitabe(?:de|sinde|si)?\b|\byazıt(?:ta|ında|ı)?\b|\btablet(?:te|inde|lerde)?\b|\bşöyle\s+yazar\b|\bşöyle\s+yazıyor\b|\bşöyle\s+yazılmıştır\b|\bferman(?:da|ında)\b|\bmektub(?:unda|da)\b|\bsözleriyle\b|\bifadesiyle\b)/iu;
-
-const DIALOGUE_MARKER_RE =
-  /(?:\bdedi\s+ki\b|\bşöyle\s+dedi\b|\bşöyle\s+seslendi\b|\bşöyle\s+haykırdı\b|\bşöyle\s+sordu\b|\bşöyle\s+cevap\s+verdi\b|\bşöyle\s+dua\s+etti\b|\bşöyle\s+karşılık\s+verdi\b|\bdiye\s+(?:sordu|seslendi|haykırdı|bağırdı|fısıldadı|cevap\s+verdi|uyardı|yemin\s+etti|buyurdu|emretti|ekledi)\b|\b(?:kral|peygamber|rahip|başrahip|firavun|elçi|komutan|vezir|sultan|padişah|imparator|bilgin|hükümdar|şeyh|imam|hz\.?\s*\p{L}+)[^.!?]{2,95}\bdedi\b)/iu;
-
-const LEAD_IN_SPLIT_RE =
-  /(?:dedi\s+ki|şöyle\s+dedi|şöyle\s+buyurdu|şöyle\s+buyurur|şöyle\s+buyurulur|şöyle\s+yazar|şöyle\s+yazıyor|şöyle\s+seslendi|şöyle\s+haykırdı|şöyle\s+sordu|şöyle\s+cevap\s+verdi|buyurur|buyurulur|sözleriyle|ifadesiyle)\s*[:,-–—]?\s*/iu;
-
-const SPECIFIC_CITATION_RE =
-  /\b(bakara|âl-i\s*imrân|ali\s*imran|nisa|maide|en['’]?am|araf|enfal|tevbe|yunus|hud|yusuf|ra['’]?d|ibrahim|hicr|nahl|isra|kehf|meryem|taha|enbiya|hac|müminun|nur|furkan|şuara|neml|kasas|ankebut|rum|lokman|secde|ahzab|sebe|fatır|yasin|saffat|sad|zümer|mümin|fussilet|şura|zuhruf|duhan|casiye|ahkaf|muhammed|fetih|hucurat|kaf|zariyat|tur|necm|kamer|rahman|vakıa|hadid|mücadele|haşr|mümtehine|saf|cuma|münafikun|teğabün|talak|tahrim|mülk|kalem|hakka|mearic|nuh|cin|müzzemmil|müddessir|kıyamet|insan|mürselat|nebe|naziat|abese|tekvir|infitar|mutaffifin|inşikak|buruc|tarık|ala|ğaşiye|fecr|beled|şems|leyl|duha|inşirah|tin|alak|kadir|beyyine|zilzal|adiyat|karia|tekasür|asr|hümeze|fil|kureyş|maun|kevser|kafirun|nasr|tebbet|ihlas|felak|nas|yaratılış|çıkış|levililer|çölde\s+sayım|tesniye|mezmurlar|yeşaya|yeremya|daniel|hezekiel|matta|markos|luka|yuhanna)\s*(?:suresi(?:nde|nin)?|bölümü?)?\s*(?:[:.,]?\s*(\d{1,3}(?:\s*[:\-]\s*\d{1,3})?))?/iu;
-
-const SPEAKER_MATCH_RE =
-  /\b(hz\.?\s*(?:muhammed|musa|isa|ibrahim|yusuf|süleyman|davud|davut|nuh|adem|yahya|harun|ismail|yakup|ömer|ebubekir|ali|osman)|kral(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)?|firavun|başrahip|rahip|peygamber|sultan(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)?|padişah|imparator(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)?|komutan|vezir|elçi|hükümdar|bilgin|kâhin|kahin)\b/iu;
-
-const INSCRIPTION_SOURCE_RE =
-  /\b(kiros\s+silindiri|hammurabi\s+kanunları|orhun\s+kitabeleri|rosetta\s+taşı|behis[tu]+n|herodot|buhari|müslim|tirmizi|ibn\s+haldun|ibn\s+işak|taberi)\b/iu;
-
-function wrapCleanDoubleQuotes(raw: string): string {
-  const stripped = String(raw || '')
-    .replace(/\s+/g, ' ')
-    .replace(/^["“”'«»\s:,-]+/, '')
-    .replace(/["“”'«»\s]+$/, '')
-    .trim();
-  if (!stripped) return '';
-  return `"${stripped}"`;
-}
-
 /**
- * 0-AI Traditional Regex Selective Dialogue, Scripture & Quote Extractor:
- * Detects quoted speech ("...", “...”, «...») and Turkish dialogue/scripture/inscription markers
- * while skipping normal third-person documentary narration and YouTube closing CTAs.
+ * 0-AI Deterministic Selective Dialogue, Scripture & Quote Extractor:
+ * Delegates to the shared pure module `src/utils/selectiveSubtitleExtractor.ts`
+ * so server & UI produce identical millisecond-accurate results with 0 LLM calls.
  */
 export function extractDialogueSubtitlesOffline(
   segments: Array<{ startSec: number; endSec: number; text: string }>
 ): OfflineDialogueSubtitleItem[] {
-  if (!Array.isArray(segments) || segments.length === 0) return [];
+  return extractSelectiveSubtitlesOffline(segments);
+}
 
-  const ordered = segments.map((s) => ({
-    startSec: Number(Math.max(0, Number(s.startSec) || 0).toFixed(2)),
-    endSec: Number(Math.max(0.05, Number(s.endSec) || 0).toFixed(2)),
-    text: String(s.text || '').replace(/\s+/g, ' ').trim(),
-  }));
-
-  const entries: OfflineDialogueSubtitleItem[] = [];
-  const consumed = new Set<number>();
-
-  for (let i = 0; i < ordered.length; i++) {
-    if (consumed.has(i)) continue;
-    const seg = ordered[i];
-    if (!seg.text || seg.text.length < 6) continue;
-    if (OUTRO_CTA_RE.test(seg.text)) continue;
-
-    const quoteMatch = seg.text.match(DIRECT_QUOTE_EXTRACT_RE);
-    const hasScripture = SCRIPTURE_MARKER_RE.test(seg.text);
-    const hasInscription = INSCRIPTION_QUOTE_MARKER_RE.test(seg.text);
-    const hasDialogue = DIALOGUE_MARKER_RE.test(seg.text);
-
-    if (!quoteMatch && !hasScripture && !hasInscription && !hasDialogue) {
-      continue;
-    }
-
-    const kind: 'diyalog' | 'ayet' | 'alinti' = hasScripture
-      ? 'ayet'
-      : hasInscription
-        ? 'alinti'
-        : 'diyalog';
-
-    let startSec = seg.startSec;
-    let endSec = seg.endSec;
-    let extractedText = '';
-
-    if (quoteMatch) {
-      extractedText = (quoteMatch[1] || quoteMatch[2] || quoteMatch[3] || '').trim();
-    } else {
-      const leadMatch = seg.text.match(LEAD_IN_SPLIT_RE);
-      if (leadMatch && typeof leadMatch.index === 'number') {
-        const afterLead = seg.text.slice(leadMatch.index + leadMatch[0].length).trim();
-        if (afterLead.length >= 12) {
-          extractedText = afterLead;
-          // Interpolate startSec proportionally when narrator lead-in occupies the first part of segment
-          const segDur = endSec - startSec;
-          if (segDur > 3.0 && leadMatch.index + leadMatch[0].length > 8 && seg.text.length > 0) {
-            const ratio = Math.min(0.75, (leadMatch.index + leadMatch[0].length) / seg.text.length);
-            startSec = Number(Math.min(endSec - 0.8, startSec + segDur * ratio).toFixed(2));
-          }
-        } else if (i + 1 < ordered.length) {
-          // Lead-in sits at the end of segment i -> actual quote begins in segment i+1!
-          const nextSeg = ordered[i + 1];
-          const gap = nextSeg.startSec - seg.endSec;
-          if (nextSeg.text && gap < 1.35 && !OUTRO_CTA_RE.test(nextSeg.text)) {
-            consumed.add(i + 1);
-            startSec = nextSeg.startSec;
-            endSec = nextSeg.endSec;
-            extractedText = nextSeg.text;
-          }
-        }
-      }
-
-      if (!extractedText) {
-        // Handle trailing Turkish speech framing ("... dedi." / "... diye sordu.")
-        const cleaned = seg.text
-          .replace(/\s+(?:diye\s+(?:sordu|seslendi|haykırdı|bağırdı|fısıldadı|cevap\s+verdi|uyardı|yemin\s+etti|buyurdu|emretti|ekledi)|dedi)\s*[.!?…]*$/iu, '')
-          .trim();
-        extractedText = cleaned.length >= 8 ? cleaned : seg.text;
-      }
-    }
-
-    const quoted = wrapCleanDoubleQuotes(extractedText);
-    if (!quoted || quoted.length < 6) continue;
-
-    // Resolve source label cleanly
-    let source = '';
-    if (kind === 'ayet') {
-      const cit = seg.text.match(SPECIFIC_CITATION_RE);
-      if (cit && cit[1] && cit[2]) {
-        const book = toTurkishTitleWord(cit[1].trim(), true);
-        const num = cit[2].replace(/\s+/g, '');
-        source = `${book}: ${num}`;
-      }
-    } else if (kind === 'alinti') {
-      const ins = seg.text.match(INSCRIPTION_SOURCE_RE);
-      if (ins && ins[1]) {
-        source = ins[1]
-          .split(/\s+/)
-          .map((w, idx) => toTurkishTitleWord(w, idx === 0))
-          .join(' ');
-      } else if (/\bhadis(?:te|inde|i)?\b/iu.test(seg.text)) {
-        source = 'Hadis';
-      } else if (/\bkitabe(?:de|sinde|si)?\b|\byazıt(?:ta|ında|ı)?\b/iu.test(seg.text)) {
-        source = 'Tarihi Kitabe';
-      } else if (/\btablet(?:te|inde|lerde)?\b/iu.test(seg.text)) {
-        source = 'Antik Tablet';
-      }
-    } else {
-      const spk = seg.text.match(SPEAKER_MATCH_RE);
-      if (spk && spk[1]) {
-        source = spk[1]
-          .split(/\s+/)
-          .map((w, idx) => (/^hz\.?$/i.test(w) ? 'Hz.' : toTurkishTitleWord(w, idx === 0)))
-          .join(' ');
-      } else {
-        source = 'Konuşmacı';
-      }
-    }
-
-    if (endSec <= startSec + 0.4) {
-      endSec = Number((startSec + 1.5).toFixed(2));
-    }
-
-    entries.push({
-      startSec,
-      endSec,
-      source,
-      text: quoted,
-      kind,
-    });
+/**
+ * v4.8.4: 0-LLM Stale Motion Backdrop Detector.
+ * Returns `stale: true` when both the backdrop image and rendered motion `.mp4` exist inside
+ * `projectDir` AND `backdropMtimeMs > motionMp4MtimeMs + thresholdMs` (default 1000 ms).
+ */
+export async function detectStaleMotionBackdropOnDisk(
+  projectDir: string,
+  backdropRelPath: string | undefined | null,
+  motionMp4RelPath: string | undefined | null,
+  thresholdMs = 1000
+): Promise<{ stale: boolean; backdropMtimeMs?: number; motionMp4MtimeMs?: number }> {
+  const cleanBackdrop = String(backdropRelPath || '').trim().replace(/\\/g, '/');
+  const cleanMp4 = String(motionMp4RelPath || '').trim().replace(/\\/g, '/');
+  if (!projectDir || !cleanBackdrop || !cleanMp4) {
+    return { stale: false };
   }
-
-  return entries.sort((a, b) => a.startSec - b.startSec);
+  const absBackdrop = resolveSafePathWithin(projectDir, cleanBackdrop);
+  const absMp4 = resolveSafePathWithin(projectDir, cleanMp4);
+  if (!absBackdrop || !absMp4) {
+    return { stale: false };
+  }
+  try {
+    const [bgStat, mp4Stat] = await Promise.all([fsp.stat(absBackdrop), fsp.stat(absMp4)]);
+    if (!bgStat.isFile() || bgStat.size <= 0 || !mp4Stat.isFile() || mp4Stat.size <= 0) {
+      return { stale: false };
+    }
+    const stale = bgStat.mtimeMs > mp4Stat.mtimeMs + thresholdMs;
+    return {
+      stale,
+      backdropMtimeMs: bgStat.mtimeMs,
+      motionMp4MtimeMs: mp4Stat.mtimeMs,
+    };
+  } catch {
+    return { stale: false };
+  }
 }
 
 async function ensureAmbienceDirectoryReady(): Promise<void> {
@@ -13914,21 +13802,31 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
       if (!force) {
         const existingMp4Rel = await findExistingReadyMotionMp4OnDisk(projectDir, sc, orderNumber);
         if (existingMp4Rel) {
-          alreadyReadyCount += 1;
-          const durSec = Number(sc.renderDurationSec ?? sc.durationSec) || undefined;
-          initialRenderedScenes.push({
-            ...(scId ? { id: scId } : {}),
-            orderNumber,
-            template,
-            renderedPath: existingMp4Rel,
-            previewUrl: buildMotionBatchPreviewUrl(rawSlug, existingMp4Rel),
-            videoClips:
-              Array.isArray(sc.videoClips) && sc.videoClips.length > 0
-                ? (sc.videoClips as Array<{ path: string; durationSec?: number }>)
-                : [{ path: existingMp4Rel, ...(durSec ? { durationSec: durSec } : {}) }],
-            status: 'ready',
-          });
-          continue;
+          const msData =
+            ms.data && typeof ms.data === 'object' && !Array.isArray(ms.data)
+              ? (ms.data as Record<string, unknown>)
+              : {};
+          const explicitBackdrop = String(msData.imagePath || msData.backgroundImage || '').trim();
+          const staleCheck = explicitBackdrop
+            ? await detectStaleMotionBackdropOnDisk(projectDir, explicitBackdrop, existingMp4Rel, 1000)
+            : { stale: false };
+          if (!staleCheck.stale) {
+            alreadyReadyCount += 1;
+            const durSec = Number(sc.renderDurationSec ?? sc.durationSec) || undefined;
+            initialRenderedScenes.push({
+              ...(scId ? { id: scId } : {}),
+              orderNumber,
+              template,
+              renderedPath: existingMp4Rel,
+              previewUrl: buildMotionBatchPreviewUrl(rawSlug, existingMp4Rel),
+              videoClips:
+                Array.isArray(sc.videoClips) && sc.videoClips.length > 0
+                  ? (sc.videoClips as Array<{ path: string; durationSec?: number }>)
+                  : [{ path: existingMp4Rel, ...(durSec ? { durationSec: durSec } : {}) }],
+              status: 'ready',
+            });
+            continue;
+          }
         }
       }
 
@@ -18803,6 +18701,8 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         segments: rawSegments = [],
         totalDurationSec = 0,
         defaultDurationSec = 7,
+        chapterSilenceThresholdSec,
+        minSilenceGapSec: rawMinSilenceGapSec,
         model = 'gemini-4-hydrogen',
         mode = 'offline',
         ttsCleanedScript,
@@ -18811,10 +18711,20 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         segments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
         totalDurationSec?: number;
         defaultDurationSec?: number;
+        chapterSilenceThresholdSec?: number;
+        minSilenceGapSec?: number;
         model?: string;
         mode?: 'offline' | 'ai';
         ttsCleanedScript?: string;
       };
+
+      const persistedDefaults = await readStudioDefaults(STUDIO_DEFAULTS_FILE).catch(() => null);
+      const effectiveSilenceThresholdSec = clampChapterSilenceThresholdSec(
+        chapterSilenceThresholdSec ??
+          rawMinSilenceGapSec ??
+          persistedDefaults?.defaults?.chapterSilenceThresholdSec ??
+          DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC
+      );
 
       const inputSegs =
         Array.isArray(indexedSegments) && indexedSegments.length > 0
@@ -18869,6 +18779,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
           chapters: scriptMatch.chapters,
           modelUsed: `script_tts_cleaned.txt (%100 Kesin · ${scriptMatch.matchedCount}/${scriptMatch.totalHeadings})`,
           modeUsed: 'offline',
+          chapterSilenceThresholdSec: effectiveSilenceThresholdSec,
           matchedHeadingsCount: scriptMatch.matchedCount,
           totalScriptHeadingsCount: scriptMatch.totalHeadings,
           unmatchedHeadings: scriptMatch.unmatchedHeadings,
@@ -18883,12 +18794,13 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
           totalDurationSec: safeDur,
           defaultDurationSec: safeDefaultVisDur,
-          minSilenceGapSec: 1.3,
+          minSilenceGapSec: effectiveSilenceThresholdSec,
         });
         res.json({
           chapters: offlineRes.chapters,
           modelUsed: '0-AI Sessizlik Motoru',
           modeUsed: 'offline',
+          chapterSilenceThresholdSec: effectiveSilenceThresholdSec,
           detectedSilenceAnchors: offlineRes.detectedSilenceAnchors,
           skippedOutroAnchors: offlineRes.skippedOutroAnchors,
         });
@@ -18901,13 +18813,14 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
           totalDurationSec: safeDur,
           defaultDurationSec: safeDefaultVisDur,
-          minSilenceGapSec: 1.3,
+          minSilenceGapSec: effectiveSilenceThresholdSec,
         });
         res.json({
           chapters: offlineRes.chapters,
           modelUsed: '0-AI Sessizlik Motoru (AI Yedek)',
           modeUsed: 'offline',
           fallbackFromAi: true,
+          chapterSilenceThresholdSec: effectiveSilenceThresholdSec,
           detectedSilenceAnchors: offlineRes.detectedSilenceAnchors,
           skippedOutroAnchors: offlineRes.skippedOutroAnchors,
         });
@@ -18922,13 +18835,19 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
       const minSegIdx = orderedChapterSegs[0].segIdx;
       const maxSegIdx = orderedChapterSegs[orderedChapterSegs.length - 1].segIdx;
 
-      // Detect definitive chapter silence anchors (Rule 1 >=1.30s + Rule 2 Double-Silence Sandwich + Outro Guard)
-      const silenceAnchors = detectChapterSilenceAnchors(orderedChapterSegs, 1.3, safeDur);
+      // Detect definitive chapter silence anchors (Rule 1 >= effectiveSilenceThresholdSec + Rule 2 Double-Silence Sandwich + Outro Guard)
+      const silenceAnchors = detectChapterSilenceAnchors(
+        orderedChapterSegs,
+        effectiveSilenceThresholdSec,
+        safeDur
+      );
       const outroAnchors = silenceAnchors.filter((a) => a.isOutro);
       const earliestOutroSec =
         outroAnchors.length > 0 ? Math.min(...outroAnchors.map((a) => a.startSec)) : Infinity;
       const silenceGapAnchors = silenceAnchors.filter(
-        (a) => !a.isOutro && (a.detectionRule === 'sandwich' || a.gapSec >= 1.3)
+        (a) =>
+          !a.isOutro &&
+          (a.detectionRule === 'sandwich' || a.gapSec >= effectiveSilenceThresholdSec - 1e-6)
       );
       const silenceBySegIdx = new Map<number, ChapterSilenceAnchor>();
       for (const anchor of silenceGapAnchors) {
@@ -18953,7 +18872,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
 
       const silenceSummaryBlock =
         silenceGapAnchors.length > 0
-          ? `\nTESPİT EDİLEN KESİN BÖLÜM SESSİZLİĞİ ÇAPALARI (>= 1.35 sn TTS bölüm geçiş boşlukları — ÖNCELİKLİ KİLİT NOKTALARI):\n` +
+          ? `\nTESPİT EDİLEN KESİN BÖLÜM SESSİZLİĞİ ÇAPALARI (>= ${effectiveSilenceThresholdSec.toFixed(2)} sn TTS bölüm geçiş boşlukları — ÖNCELİKLİ KİLİT NOKTALARI):\n` +
             `- [AÇILIŞ -> SEG #${minSegIdx} | ${formatMMSSTenth(orderedChapterSegs[0].startSec)}] ${extractTranscriptSnippet(orderedChapterSegs[0].text, 70)}\n` +
             silenceGapAnchors
               .map(
@@ -18973,7 +18892,7 @@ Görevin, numaralı ve zaman damgalı belgesel transkriptini baştan sona incele
 KURALLAR:
 1. BÖLÜM SAYISI: Toplam süreye (${formatMMSS(safeDur)}) uygun olarak yalnızca ${minChapters} ile ${maxChapters} arasında ANA bölüm geçişi belirle. Her küçük cümle veya paragraf için bölüm uydurma; sadece izleyiciye "şimdi yeni bir bölüme / döneme / olaya geçiyoruz" hissi veren gerçek dönüm noktalarını seç!
 2. BÖLÜM SESSİZLİĞİ ÇAPALARI & KAPANIŞ (OUTRO) KORUMASI (EN KRİTİK KURAL — SIFIR KAYMA):
-   - TTS seslendirmede her yeni bölüm başından önce ~1.75 sn sessizlik bırakılmıştır; bu noktalar transkriptte "[BÖLÜM SESSİZLİĞİ: X.XX sn boşluk sonrası -> SEG #k | MM:SS.t]" olarak işaretlenmiştir.
+   - TTS seslendirmede her yeni bölüm başından önce >= ${effectiveSilenceThresholdSec.toFixed(2)} sn sessizlik bırakılmıştır; bu noktalar transkriptte "[BÖLÜM SESSİZLİĞİ: X.XX sn boşluk sonrası -> SEG #k | MM:SS.t]" olarak işaretlenmiştir.
    - Bölüm başlıklarını ÖNCELİKLE bu kesin "[BÖLÜM SESSİZLİĞİ -> SEG #k]" noktalarına ve açılış segmentine (SEG #${minSegIdx}) kilitle!
    - "[KAPANIŞ/OUTRO — BÖLÜM BAŞLIĞI EKLEME]" olarak işaretli veya abone ol / beğen / yorum / sonraki video içeren kapanış kısmına ASLA bölüm başlığı ekleme!
    - Saniye tahmin etme! Her bölüm başlığını mutlaka yeni bölüm cümlesinin başladığı TAM [SEG #N] numarasına (startSegIdx: ${minSegIdx}..${maxSegIdx}) çapala.
@@ -19047,13 +18966,14 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         const offlineRes = extractChapterTitlesOffline(orderedChapterSegs, {
           totalDurationSec: safeDur,
           defaultDurationSec: safeDefaultVisDur,
-          minSilenceGapSec: 1.35,
+          minSilenceGapSec: effectiveSilenceThresholdSec,
         });
         res.json({
           chapters: offlineRes.chapters,
           modelUsed: '0-AI Sessizlik Motoru (AI Yedek)',
           modeUsed: 'offline',
           fallbackFromAi: true,
+          chapterSilenceThresholdSec: effectiveSilenceThresholdSec,
           detectedSilenceAnchors: offlineRes.detectedSilenceAnchors,
           skippedOutroAnchors: offlineRes.skippedOutroAnchors,
         });
@@ -19154,7 +19074,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           anchored.startSegIdx,
           silenceAnchors,
           4.5,
-          1.3
+          effectiveSilenceThresholdSec
         );
 
         const eyebrow = String(item?.eyebrow || '')
@@ -19186,6 +19106,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         chapters: deduped,
         modelUsed,
         modeUsed: 'ai',
+        chapterSilenceThresholdSec: effectiveSilenceThresholdSec,
         detectedSilenceAnchors: silenceGapAnchors.length,
         skippedOutroAnchors: outroAnchors.length,
       });
@@ -19218,6 +19139,8 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         scenes = [],
         chapterTitles = [],
         totalDurationSec = 0,
+        chapterSilenceThresholdSec,
+        minSilenceGapSec: rawAuditSilenceGapSec,
         maxSceneSec,
         maxVisualDuration,
         model = 'gemini-4-hydrogen',
@@ -19246,12 +19169,22 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           title?: string;
         }>;
         totalDurationSec?: number;
+        chapterSilenceThresholdSec?: number;
+        minSilenceGapSec?: number;
         maxSceneSec?: number;
         maxVisualDuration?: number;
         model?: string;
         mode?: 'offline' | 'ai';
         skipAi?: boolean;
       };
+
+      const auditPersistedDefaults = await readStudioDefaults(STUDIO_DEFAULTS_FILE).catch(() => null);
+      const effectiveAuditSilenceThresholdSec = clampChapterSilenceThresholdSec(
+        chapterSilenceThresholdSec ??
+          rawAuditSilenceGapSec ??
+          auditPersistedDefaults?.defaults?.chapterSilenceThresholdSec ??
+          DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC
+      );
 
       const effectiveAuditMaxSceneSec = Math.max(
         8,
@@ -19306,6 +19239,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         scenes: normalizedScenes,
         chapterTitles: normalizedChapters,
         totalDurationSec: Number(totalDurationSec) || 0,
+        minSilenceGapSec: effectiveAuditSilenceThresholdSec,
       });
 
       const requestedMode: 'offline' | 'ai' = skipAi || mode !== 'ai' ? 'offline' : 'ai';
@@ -19332,6 +19266,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
           modelUsed: '0-AI Hızlı Denetim',
           aiAuditPerformed: false,
           giantThresholdSec,
+          chapterSilenceThresholdSec: effectiveAuditSilenceThresholdSec,
           summary: {
             totalScenes: sceneAudits.length,
             okScenes,
@@ -19526,6 +19461,7 @@ KURALLAR:
         modelUsed: modelUsed || '0-AI Hızlı Denetim',
         aiAuditPerformed,
         giantThresholdSec,
+        chapterSilenceThresholdSec: effectiveAuditSilenceThresholdSec,
         ...(aiAuditNote ? { aiAuditNote } : {}),
         summary: {
           totalScenes: sceneAudits.length,
@@ -25830,6 +25766,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         previewUrl: string | null;
         clipPreviewUrls: string[];
         existsOnDisk: boolean;
+        staleMotionBackdrop?: boolean;
         status: 'ready' | 'pending' | 'error';
       }> = [];
 
@@ -25852,6 +25789,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           : [];
         let existsOnDisk = false;
         let motionBackdropImagePath: string | undefined;
+        let staleMotionBackdrop = false;
 
         if (mediaType === 'ai_video') {
           const clipCandidate = resolvedClips[0]?.path || resolvedFilename;
@@ -25942,6 +25880,15 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               readyAiImageCount += 1;
             }
           }
+          if (existsOnDisk && motionBackdropImagePath && resolvedFilename) {
+            const staleRes = await detectStaleMotionBackdropOnDisk(
+              projectDir,
+              motionBackdropImagePath,
+              resolvedFilename,
+              1000
+            );
+            staleMotionBackdrop = staleRes.stale;
+          }
         } else if (mediaType === 'stock_video') {
           const validClips: typeof resolvedClips = [];
           for (const c of resolvedClips) {
@@ -25983,6 +25930,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           previewUrl,
           clipPreviewUrls,
           existsOnDisk,
+          ...(staleMotionBackdrop ? { staleMotionBackdrop: true } : {}),
           status: existsOnDisk ? 'ready' : sc.status === 'error' ? 'error' : 'pending',
         });
       }

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Belgesel Stüdyosu v2 — Resimli Yönetmen Kılavuzu (v4.8.3)</title>
+  <title>Belgesel Stüdyosu v2 — Resimli Yönetmen Kılavuzu (v4.8.4)</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -657,9 +657,14 @@
         <div class="brand-mark">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu</h1>
-          <p>Yönetmen El Kitabı · v4.8.3</p>
+          <p>Yönetmen El Kitabı · v4.8.4</p>
         </div>
       </div>
+
+      <div class="toc-group">Hızlı Başlangıç</div>
+      <nav class="toc" id="sidebarTocQuick">
+        <a href="#sec-quickstart"><span>🚀</span> Pratik Başlangıç &amp; Colab L4</a>
+      </nav>
 
       <div class="toc-group">Stüdyo Görsel Haritası</div>
       <nav class="toc" id="sidebarToc">
@@ -703,6 +708,7 @@
           </div>
         </div>
         <div class="quick-pills">
+          <a href="#sec-quickstart">🚀 Pratik Akış</a>
           <a href="#sec-topbar">Üst Çubuk</a>
           <a href="#sec-step1">Adım 1</a>
           <a href="#sec-step2-sfx">🔊 SFX &amp; Ses</a>
@@ -714,48 +720,211 @@
 
       <!-- HERO -->
       <header class="hero">
-        <span class="hero-eyebrow">🎬 Belgesel Stüdyosu v2 · v4.8.3 Resimli Yönetmen Kılavuzu</span>
+        <span class="hero-eyebrow">🎬 Belgesel Stüdyosu v2 · v4.8.4 Resimli Yönetmen Kılavuzu</span>
         <h2>Her Düğme Tek Bakışta Net. Sıfır Jargon, Tam Hakimiyet.</h2>
         <p>
           Bu rehber bir belgesel yönetmeninin <strong>sesi yüklemekten YouTube yayın paketini çıkarmaya kadar</strong>
-          stüdyodaki her düğmenin ne işe yaradığını, basınca ne açıldığını ve hangi kalkanların arka planda sizi
-          koruduğunu resimli haritalarla anlatır.
+          stüdyodaki her düğmenin ne işe yaradığını, tek oturumluk <strong>Colab L4 (qwen4:latest)</strong> üretim sırasını
+          ve arka plandaki koruma kalkanlarını resimli haritalarla anlatır.
         </p>
         <div class="hero-stats">
           <div class="stat-box">
-            <strong>8 Detaylı Arayüz Haritası</strong>
-            <span>Numaralı pinlerle her düğme ve açılır pencere yakın planda.</span>
+            <strong>9 Dahili Görsel Harita</strong>
+            <span>Baştan sona üretim akışı + numaralı pinlerle her düğme yakın planda.</span>
           </div>
           <div class="stat-box">
-            <strong>Yeni · v4.8.3 0-Görsel Başlangıç</strong>
-            <span>Yalnızca sesle <strong>Transkript Çıkar ve YZ Planına Geç</strong> + otomatik proje adı sorma.</span>
+            <strong>Yeni · v4.8.4 0-LLM Motorlar</strong>
+            <span>2.20 sn ayarlanabilir bölüm eşiği, tırnaksız Seçme Altyazı, Bayat Animasyon &amp; Yayın Öz-Denetçi.</span>
           </div>
           <div class="stat-box">
-            <strong>v4.8.1 SFX &amp; Klavye Kısayolları</strong>
-            <span>Sahne bazında -30 dB ↔ -4 dB ses ayarı, 🔊 SFX'li filtre, Space &amp; Alt+←/→.</span>
+            <strong>Tek Oturumluk Colab L4 Akışı</strong>
+            <span>YZ adımlarını tek blokta bitirip hemen Colab'ı kapatarak GPU maliyetini sıfıra indirin.</span>
           </div>
           <div class="stat-box">
             <strong>%100 Çevrimdışı &amp; Hızlı</strong>
-            <span>İnternet gerekmez; yukarıdaki kutudan anında düğme arayabilirsiniz.</span>
+            <span>İnternet gerekmez; yukarıdaki kutudan anında düğme veya kavram arayabilirsiniz.</span>
           </div>
         </div>
       </header>
 
       <div id="noSearchResults" class="no-results">
-        Aramanızla eşleşen bölüm bulunamadı. Farklı bir düğme adı deneyin (ör. <strong>SFX</strong>, <strong>Render</strong>, <strong>Motion</strong>, <strong>Yayın Paketi</strong>).
+        Aramanızla eşleşen bölüm bulunamadı. Farklı bir düğme adı deneyin (ör. <strong>Colab L4</strong>, <strong>Seçme Altyazı</strong>, <strong>2.20</strong>, <strong>SFX</strong>, <strong>Render</strong>, <strong>Yayın Paketi</strong>).
       </div>
+
+      <!-- ===================================================================== -->
+      <!-- SECTION 0 (TOP): PRACTICAL QUICKSTART & COLAB L4 WORKFLOW             -->
+      <!-- ===================================================================== -->
+      <section class="guide-section" id="sec-quickstart" data-keywords="pratik başlangıç colab l4 qwen4 latest tek oturum yeni proje başlat adım 1 transkript çıkar bölüm başlıkları 2.20 2.75 sessizlik çapası seçme altyazı 0-ai hızlı ayıkla derin ayıkla sahne planı otopilot motion engine v6 bayat animasyon video yönetmeni omni 1.2 flash yz son kontrol yayın paketi öz-denetçi disconnect runtime sfx -30 dB -4 dB final render mp4 ölç">
+        <div class="section-head">
+          <h3><span class="section-num">🚀</span> Pratik Başlangıç &amp; Tek Oturumluk Colab L4 (qwen4:latest) Üretim Akışı</h3>
+          <span class="section-tag">Adım Adım Yol Haritası · v4.8.4</span>
+        </div>
+        <p class="lead">
+          Yeni bir belgeseli baştan sona en az YZ maliyeti ve en yüksek sinema kalitesiyle bitirmek için aşağıdaki
+          <strong>9 sade adımı</strong> sırayla izleyin. Tüm teknik ayarlar ve koruma kalkanları bu bölümün altındaki
+          ekran haritalarında yer alır.
+        </p>
+
+        <!-- SVG 0: 9-STEP END-TO-END PRACTICAL WORKFLOW DIAGRAM -->
+        <div class="diagram-frame">
+          <svg viewBox="0 0 960 360" role="img" aria-label="Pratik Başlangıç ve Tek Oturumluk Colab L4 Üretim Akışı Diyagramı">
+            <rect x="0" y="0" width="960" height="360" rx="12" fill="#0b0f17" />
+
+            <!-- Phase Header Bands -->
+            <rect x="20" y="14" width="298" height="24" rx="6" fill="#182336" stroke="#38bdf8" stroke-opacity="0.4" />
+            <text x="169" y="30" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">FAZ A · 0-GÖRSEL KURULUM (ADIM 1)</text>
+
+            <rect x="331" y="14" width="298" height="24" rx="6" fill="#1f1b10" stroke="#d99b26" stroke-opacity="0.55" />
+            <text x="480" y="30" text-anchor="middle" fill="#fde68a" font-size="11" font-weight="700">FAZ B · PLAN &amp; OTOPİLOT (COLAB L4 #1)</text>
+
+            <rect x="642" y="14" width="298" height="24" rx="6" fill="#0d2621" stroke="#34d399" stroke-opacity="0.5" />
+            <text x="791" y="30" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">FAZ C · KISA FİNAL YZ &amp; 0-YZ RENDER</text>
+
+            <!-- Row 1: Steps 1, 2, 3 -->
+            <rect x="20" y="52" width="298" height="78" rx="10" fill="#141d2d" stroke="#38bdf8" stroke-opacity="0.45" />
+            <circle cx="42" cy="74" r="11" fill="#38bdf8" />
+            <text x="42" y="78" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">1</text>
+            <text x="62" y="78" fill="#f1f5f9" font-size="12.5" font-weight="700">+ Yeni Proje Başlat</text>
+            <text x="34" y="100" fill="#cbd5e1" font-size="11">Tam izole proje klasörü (projects/&lt;slug&gt;/)</text>
+            <text x="34" y="116" fill="#94a3b8" font-size="10.5">Eski projelere asla karışmaz, temiz başlangıç.</text>
+
+            <rect x="20" y="146" width="298" height="82" rx="10" fill="#141d2d" stroke="#38bdf8" stroke-opacity="0.45" />
+            <circle cx="42" cy="168" r="11" fill="#38bdf8" />
+            <text x="42" y="172" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">2</text>
+            <text x="62" y="172" fill="#f1f5f9" font-size="12.5" font-weight="700">Adım 1 · 0-Görsel Başlangıç</text>
+            <text x="34" y="194" fill="#fde68a" font-size="11" font-weight="600">Ses yükle → ✨ Transkript Çıkar &amp; YZ Planına Geç</text>
+            <text x="34" y="212" fill="#94a3b8" font-size="10.5">Deepgram kelime zaman damgaları saniyeler içinde hazır.</text>
+
+            <rect x="20" y="244" width="298" height="84" rx="10" fill="#141d2d" stroke="#38bdf8" stroke-opacity="0.45" />
+            <circle cx="42" cy="266" r="11" fill="#38bdf8" />
+            <text x="42" y="270" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">3</text>
+            <text x="62" y="270" fill="#f1f5f9" font-size="12.5" font-weight="700">4. Bölüm Başlıkları (2.20 sn)</text>
+            <text x="34" y="292" fill="#cbd5e1" font-size="11">Ayarlanabilir sessizlik çapası: 2.20 sn (1.00–4.00)</text>
+            <text x="34" y="310" fill="#94a3b8" font-size="10.5">2.75 sn TTS bölüm duraklamalarını nokta atışı yakalar.</text>
+
+            <!-- Connector A -> B -->
+            <path d="M 318 186 L 330 186" stroke="#d99b26" stroke-width="2" />
+
+            <!-- Col 2: Steps 4, 5, 6 -->
+            <rect x="331" y="52" width="298" height="78" rx="10" fill="#141d2d" stroke="#d99b26" stroke-opacity="0.5" />
+            <circle cx="353" cy="74" r="11" fill="#d99b26" />
+            <text x="353" y="78" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">4</text>
+            <text x="373" y="78" fill="#fde68a" font-size="12.5" font-weight="700">3. Seçme Altyazı (0-AI / Derin)</text>
+            <text x="345" y="100" fill="#cbd5e1" font-size="11">0-AI Hızlı Ayıkla veya AI ile Derin Ayıkla</text>
+            <text x="345" y="116" fill="#94a3b8" font-size="10.5">Tırnaklı + tırnaksız Türkçe aktarım &amp; ayet destekli.</text>
+
+            <rect x="331" y="146" width="298" height="82" rx="10" fill="#141d2d" stroke="#d99b26" stroke-opacity="0.5" />
+            <circle cx="353" cy="168" r="11" fill="#d99b26" />
+            <text x="353" y="172" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">5</text>
+            <text x="373" y="172" fill="#fde68a" font-size="12.5" font-weight="700">2. Sahne Planı (Tek Oturum)</text>
+            <text x="345" y="194" fill="#cbd5e1" font-size="11">Gemini / Colab L4 qwen4:latest ile tam plan</text>
+            <text x="345" y="212" fill="#94a3b8" font-size="10.5">Dönem Çıpa Kartı + sinema sahneleri tek seferde üretilir.</text>
+
+            <rect x="331" y="244" width="298" height="84" rx="10" fill="#141d2d" stroke="#d99b26" stroke-opacity="0.5" />
+            <circle cx="353" cy="266" r="11" fill="#d99b26" />
+            <text x="353" y="270" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">6</text>
+            <text x="373" y="270" fill="#fde68a" font-size="12.5" font-weight="700">Adım 2 Otopilot + Bayat Tazeleme</text>
+            <text x="345" y="292" fill="#cbd5e1" font-size="11">Doğal Medya + AIStudioBot 3 kademe + 3x Motion v6</text>
+            <text x="345" y="310" fill="#94a3b8" font-size="10.5">Arka planı yenilenen bayat animasyonları tek tık tazeler.</text>
+
+            <!-- Connector B -> C -->
+            <path d="M 629 186 L 641 186" stroke="#34d399" stroke-width="2" />
+
+            <!-- Col 3: Steps 7, 8, 9 -->
+            <rect x="642" y="52" width="298" height="78" rx="10" fill="#141d2d" stroke="#a78bfa" stroke-opacity="0.55" />
+            <circle cx="664" cy="74" r="11" fill="#a78bfa" />
+            <text x="664" y="78" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">7</text>
+            <text x="684" y="78" fill="#ddd6fe" font-size="12.5" font-weight="700">YZ Video Yönetmeni (Omni 1.2)</text>
+            <text x="656" y="100" fill="#cbd5e1" font-size="11">Araçlar ▾ → 07 · Omni 1.2 Flash</text>
+            <text x="656" y="116" fill="#94a3b8" font-size="10.5">5–10 epik sahneyi 8 sn 1080p AI videosuna çevir.</text>
+
+            <rect x="642" y="146" width="298" height="82" rx="10" fill="#141d2d" stroke="#fbbf24" stroke-opacity="0.6" />
+            <circle cx="664" cy="168" r="11" fill="#fbbf24" />
+            <text x="664" y="172" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">8</text>
+            <text x="684" y="172" fill="#fde68a" font-size="12.5" font-weight="700">Kısa Colab L4 Final Oturumu</text>
+            <text x="656" y="194" fill="#cbd5e1" font-size="11">🕵️ YZ Son Kontrol + 📦 Yayın Paketi (Öz-Denetçi)</text>
+            <text x="656" y="212" fill="#fca5a5" font-size="10.5" font-weight="600">→ Hemen Runtime → Disconnect and delete runtime!</text>
+
+            <rect x="642" y="244" width="298" height="84" rx="10" fill="#141d2d" stroke="#34d399" stroke-opacity="0.6" />
+            <circle cx="664" cy="266" r="11" fill="#34d399" />
+            <text x="664" y="270" text-anchor="middle" fill="#0b0f17" font-size="11" font-weight="800">9</text>
+            <text x="684" y="270" fill="#a7f3d0" font-size="12.5" font-weight="700">0-YZ Final Render &amp; MP4 Ölç</text>
+            <text x="656" y="292" fill="#cbd5e1" font-size="11">🔊 SFX'li (-30↔-4 dB) + BGM → 1080p Final Render</text>
+            <text x="656" y="310" fill="#a7f3d0" font-size="10.5">🔄 Final MP4 Ölç 5/5 Broadcast Müfettişi yeşil!</text>
+
+            <!-- Footer Strip -->
+            <rect x="20" y="336" width="920" height="18" rx="4" fill="#111826" />
+            <text x="480" y="349" text-anchor="middle" fill="#94a3b8" font-size="10.5">
+              Altın Kural: Adım 1–4 ve Adım 9 sıfır GPU/LLM ile yerel çalışır · Colab L4 yalnızca Adım 5 ve Adım 8'de kısa süreli açılır.
+            </text>
+          </svg>
+          <div class="diagram-caption">
+            <span>Şekil 0 · Sıfırdan YouTube yayınına 9 adımlı, tek oturumluk Colab L4 (qwen4:latest) üretim haritası.</span>
+            <span>0-Jargon · Minimum GPU Süresi</span>
+          </div>
+        </div>
+
+        <div class="action-grid">
+          <div class="action-card">
+            <div class="action-title"><span class="pin">1</span> + Yeni Proje Başlat</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> Üst bardaki proje seçiciden <strong>+ Yeni Proje Başlat</strong>'a basın ve belgesel adını yazın.</div>
+            <div class="qa-row"><span class="qa-label open">Sonuç:</span> Tam izole <code>projects/&lt;slug&gt;/</code> klasörü açılır; diğer projelerdeki görsel veya seslere asla dokunulmaz.</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">2</span> Adım 1 · 0-Görsel Otonom Başlangıç</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> Sadece seslendirme dosyanızı yükleyin ve <strong>"✨ Transkript Çıkar ve YZ Planına Geç →"</strong> düğmesine basın.</div>
+            <div class="qa-row"><span class="qa-label open">Sonuç:</span> Önceden görsel yükleme zorunluluğu olmadan Deepgram kelime hizalaması ve plan stüdyosu açılır.</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">3</span> 4. Bölüm Başlıkları (2.20 sn Çapa)</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> Ayarlanabilir <strong>2.20 sn</strong> sessizlik eşiğiyle (1.00–4.00 sn aralığında) bölüm geçişlerini çıkarın.</div>
+            <div class="qa-row"><span class="qa-label open">Sonuç:</span> 2.75 sn TTS bölüm duraklamalarını nokta atışı yakalar; ister Ayarlar'dan ister anlık kutudan değiştirebilirsiniz.</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">4</span> 3. Seçme Altyazı (Tırnaksız Destekli)</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> <strong>0-AI Hızlı Ayıkla</strong> (anında, ücretsiz) veya gerekirse <strong>"AI ile Derin Ayıkla"</strong> düğmesini çalıştırın.</div>
+            <div class="qa-row"><span class="qa-label open">Sonuç:</span> Tırnaklı alıntıların yanında <em>"şöyle der / buyurur ki / tablette şöyle / yazıtında şöyle"</em> gibi tırnaksız Türkçe aktarımları da milisaniye hassasiyetiyle çıkarır.</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">5</span> 2. Sahne Planı (Colab L4 Tek Oturum)</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> Gemini veya <strong>Colab L4 (qwen4:latest)</strong> bağlantısıyla belgeselin tüm sahne planını tek oturumda üretin.</div>
+            <div class="qa-row"><span class="qa-label open">Sonuç:</span> Dönem &amp; Alan Çıpa Kartı ve tüm sahne promptları hazırlanıp Adım 2 Kurgu zaman çizelgesine aktarılır.</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">6</span> Adım 2 Otopilot &amp; Bayat Tazeleme</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> <strong>🚀 Otopilot</strong> ile Doğal Medya, 3 kademeli AIStudioBot görsel üretimi ve <strong>3x paralel Motion Engine v6</strong> renderını başlatın.</div>
+            <div class="qa-row"><span class="qa-label open">Sonuç:</span> Bir animasyon sahnesinin arka plan görseli sonradan yenilenirse sistem <strong>Bayat Animasyon</strong> rozetiyle yalnızca o sahneyi otomatik tazeler.</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">7</span> YZ Video Yönetmeni (07 · Omni 1.2 Flash)</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> Adım 2'de <strong>Araçlar ▾ → YZ Video Yönetmeni (07 · Omni 1.2 Flash)</strong> aracını açın.</div>
+            <div class="qa-row"><span class="qa-label open">Sonuç:</span> Seçtiğiniz <strong>5–10 epik sahneyi</strong> 8 saniyelik 1080p sinematik AI videosuna dönüştürür.</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">8</span> Tek Kısa Colab L4 Final Oturumu</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> Peş peşe <strong>"🕵️ YZ Son Kontrol (Tam YZ + Lokal)"</strong> ve <strong>"Adım 3 → 📦 Yayın Paketi"</strong> (5'li 0-LLM Öz-Denetçi rozetli) adımlarını çalıştırın.</div>
+            <div class="qa-row"><span class="qa-label open">Hemen Kapatın:</span> İş bitince saniye kaybetmeden Colab'da <strong>"Runtime → Disconnect and delete runtime"</strong> ile oturumu kapatın!</div>
+          </div>
+          <div class="action-card">
+            <div class="action-title"><span class="pin">9</span> 0-YZ Final Render &amp; 5'li MP4 Ölç</div>
+            <div class="qa-row"><span class="qa-label">Ne yapılır?</span> <strong>"🔊 SFX'li"</strong> filtresiyle sahne bazlı <strong>-30 dB ↔ -4 dB</strong> ses dengesini ve Fon Müziğini ayarlayıp 1080p Final Render'ı başlatın.</div>
+            <div class="qa-row"><span class="qa-label open">Final Onayı:</span> Render bitince <strong>"🔄 Final MP4 Ölç"</strong> 5'li Broadcast Müfettişinde tüm göstergelerin yeşil olduğunu doğrulayın.</div>
+          </div>
+        </div>
+      </section>
 
       <!-- ===================================================================== -->
       <!-- SECTION 1: TOPBAR VISUAL MAP                                          -->
       <!-- ===================================================================== -->
-      <section class="guide-section" id="sec-topbar" data-keywords="üst çubuk topbar proje seçici kılavuz adım 1 2 3 canlı render rozeti asistan rehber menü">
+      <section class="guide-section" id="sec-topbar" data-keywords="üst çubuk topbar proje seçici kılavuz adım 1 2 3 canlı render rozeti asistan ayarlar menü">
         <div class="section-head">
           <h3><span class="section-num">1</span> Üst Çubuk (TopBar) Görsel Haritası</h3>
           <span class="section-tag">Her Ekranda Sabit</span>
         </div>
         <p class="lead">
-          Stüdyonun tepesindeki ince çubuk, belgeselin hangi aşamasında olursanız olun projeyi değiştirmenizi,
+          Stüdyonun tepesindeki sadeleştirilmiş ince çubuk, belgeselin hangi aşamasında olursanız olun projeyi değiştirmenizi,
           <strong>📖 Kılavuz</strong> el kitabını açmanızı ve arka planda süren final renderı canlı izlemenizi sağlar.
+          <em>(v4.8.4 ile üst bardaki kalabalık "Rehber" düğmesi kaldırıldı; Otopilot hesaplama motoru arka planda %100 çalışmaya devam eder.)</em>
         </p>
 
         <!-- SVG 1: TOPBAR ILLUSTRATION -->
@@ -1703,20 +1872,21 @@
       <!-- ===================================================================== -->
       <!-- COMPACT VERSION HISTORY & PROTECTION SHIELDS                          -->
       <!-- ===================================================================== -->
-      <section class="guide-section" id="sec-versions" data-keywords="sürüm geçmişi v4.8.3 v4.8.2 v4.8.1 v4.8.0 v4.7.7 v4.7.6 v4.7.5 v4.7.4 v4.7.3 v4.7.2 v4.7.1 v4.5.1 v4.5 sha-256 dhash nostdin brand_intro">
+      <section class="guide-section" id="sec-versions" data-keywords="sürüm geçmişi v4.8.4 v4.8.3 v4.8.2 v4.8.1 v4.8.0 v4.7.7 v4.7.6 v4.7.5 v4.7.4 v4.7.3 v4.7.2 v4.7.1 v4.5.1 v4.5 sha-256 dhash nostdin brand_intro 2.20 seçme altyazı bayat animasyon öz-denetçi">
         <div class="section-head">
           <h3><span class="section-num">📜</span> Sürüm Geçmişi &amp; Arka Plan Koruma Kalkanları</h3>
-          <span class="section-tag">v4.5 → v4.8.3</span>
+          <span class="section-tag">v4.5 → v4.8.4</span>
         </div>
         <p class="lead">
           Stüdyo arka planda pek çok koruma kalkanını sessizce işletir. Merak edenler için sürüm özeti aşağıdadır:
         </p>
 
         <details class="version-log" open>
-          <summary>▾ Tüm Sürüm Yenilikleri (v4.8.3 → v4.5)</summary>
+          <summary>▾ Tüm Sürüm Yenilikleri (v4.8.4 → v4.5)</summary>
           <ul>
-            <li><strong>v4.8.3 (Güncel):</strong> <strong>Adım 1 0-Görsel Otonom Başlangıç Akışı</strong> — yalnızca ses yüklenince manuel görsel engeli olmadan <strong>✨ Transkript Çıkar ve YZ Planına Geç</strong> düğmesiyle ses dosyası önceden bağlı biçimde Transkript &amp; Plan Stüdyosu açılır (<em>Gelişmiş</em> çekmecesi varsayılan kapalı); <strong>+ Yeni Proje Başlat</strong> artık isimsiz boş alan açmak yerine canlı <code>projects/&lt;slug&gt;/</code> önizlemeli otomatik proje adı penceresi sunar.</li>
-            <li><strong>v4.8.2:</strong> <code>brand_intro</code> şablonunun bitiş siyah perdesi kaldırıldı — marka girişinden ilk sahneye <strong>0 geçiş kararması</strong> ile pürüzsüz sinematik geçiş.</li>
+            <li><strong>v4.8.4 (Güncel):</strong> <strong>Üst Bar Sadeleştirme</strong> (kalabalık Rehber düğmesi kaldırıldı, 📖 Kılavuz ve arka plan Otopilot motoru korundu), <strong>Ayarlanabilir Bölüm Sessizlik Eşiği</strong> (varsayılan <code>2.20 sn</code>, aralık <code>1.00–4.00 sn</code> — 2.75 sn TTS duraklamaları için ideal), <strong>3 Kollu 0-LLM Motor Güçlendirmesi</strong> (tırnaksız Türkçe aktarım/ayet destekli Seçme Altyazı motoru, arka planı yenilenen <em>Bayat Animasyon</em> otomatik algılama &amp; seçici 3x paralel tazeleme, YouTube Yayın Paketi 5'li 0-LLM Öz-Denetçi rozet şeridi) ve <strong>Pratik Başlangıç &amp; Tek Oturumluk Colab L4 (qwen4:latest)</strong> resimli üretim kılavuzu.</li>
+            <li><strong>v4.8.3:</strong> <strong>Adım 1 0-Görsel Otonom Başlangıç Akışı</strong> — yalnızca ses yüklenince manuel görsel engeli olmadan <strong>✨ Transkript Çıkar ve YZ Planına Geç</strong> düğmesiyle ses dosyası önceden bağlı biçimde Transkript &amp; Plan Stüdyosu açılır (<em>Gelişmiş</em> çekmecesi varsayılan kapalı); <strong>+ Yeni Proje Başlat</strong> artık isimsiz boş alan açmak yerine canlı <code>projects/&lt;slug&gt;/</code> önizlemeli otomatik proje adı penceresi sunar.</li>
+            <li><strong>v4.8.2:</strong> <code>brand_intro</code> şablonunun bitiş siyah perdesi kaldırıldı — marka girişinden ilk sahneye <strong>(00:23)</strong> <strong>0 geçiş kararması</strong> ile pürüzsüz sinematik geçiş.</li>
             <li><strong>v4.8.1:</strong> Sahne bazlı <strong>🔊 SFX Ses Seviyesi Kaydırıcısı</strong> (<code>-30 dB</code> ↔ <code>-4 dB</code>, hem özel SFX hem otomatik Event-SFX, canlı <code>▶ Dinle</code> ses ayarı), tek tık <strong>🔊 SFX'li</strong> sahne filtresi, global Adım 2 klavye kısayolları (<kbd>Space</kbd>, <kbd>Alt+←/→</kbd>) ve 8 dahili resimli tam çevrimdışı yönetmen el kitabı.</li>
             <li><strong>v4.8.0:</strong> <strong>Motion Engine v6</strong> (<code>CinemaV6</code>): <strong>3D Kamera Rigi</strong>, 3-perdeli koreografi, deterministik atmosfer/ışık motoru ve 11 yükseltilmiş sinema şablonu.</li>
             <li><strong>v4.7.7:</strong> Üst çubuk çakışma kalkanı, çift yönlü <strong>Önizleme↔Sahne</strong> kaydırma, sahne içi <strong>🔊 SFX</strong> popover kontrolü ve tutarlı <code>Duraklama OK</code> denetimi.</li>
@@ -1838,7 +2008,7 @@
       }
 
       // 3. Active TOC Highlight on Scroll
-      var tocLinks = Array.prototype.slice.call(document.querySelectorAll('#sidebarToc a'));
+      var tocLinks = Array.prototype.slice.call(document.querySelectorAll('#sidebarTocQuick a, #sidebarToc a'));
       function updateActiveToc() {
         var scrollY = window.scrollY + 120;
         var currentId = '';

@@ -220,6 +220,14 @@ function mergeSyncedScenesFromDisk(
           changed = true;
         }
       }
+      const nextStale = Boolean(match.staleMotionBackdrop);
+      if (Boolean(updated.staleMotionBackdrop) !== nextStale) {
+        updated = {
+          ...updated,
+          staleMotionBackdrop: nextStale,
+        };
+        changed = true;
+      }
       if (changed) importedCount += 1;
       return updated;
     }
@@ -1161,7 +1169,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               const alreadyReady = Boolean(
                 sc.status === 'ready' &&
                   sc.motionSpec?.renderedPath &&
-                  sc.motionSpec.renderedPath.startsWith('media/')
+                  sc.motionSpec.renderedPath.startsWith('media/') &&
+                  sc.staleMotionBackdrop !== true
               );
               return !alreadyReady;
             });
@@ -1211,7 +1220,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                       motionSpec: scene.motionSpec,
                     });
                     return `#${scene.orderNumber} ${scene.cleanTitle || 'Animasyon'}${
-                      missingBackdrop ? ' (yedek)' : ''
+                      scene.staleMotionBackdrop
+                        ? ' (tazeleme)'
+                        : missingBackdrop
+                          ? ' (yedek)'
+                          : ''
                     }`;
                   },
                   worker: async (scene, _idx, workerSignal) => {
@@ -1220,7 +1233,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                       slug,
                       {
                         sceneId: scene.id,
-                        force: false,
+                        force: Boolean(scene.staleMotionBackdrop),
                       },
                       effectiveSettings,
                       {
@@ -1255,6 +1268,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                           renderedPath: match.renderedPath,
                         },
                         status: match.status,
+                        staleMotionBackdrop: false,
                       };
                     });
                     commitScenes(nextScenes);

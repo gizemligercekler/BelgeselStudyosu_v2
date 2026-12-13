@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   ALL_SCENE_MEDIA_TYPES,
+  clampChapterSilenceThresholdSec,
   DEFAULT_STUDIO_FLOW_SETTINGS,
   DeepgramModel,
   EditorSettings,
@@ -274,6 +275,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [transitionDurationSec, setTransitionDurationSec] = useState<number>(
     mergedFlow.transitionDurationSec
   );
+  const [chapterSilenceThresholdSec, setChapterSilenceThresholdSec] = useState<number>(
+    clampChapterSilenceThresholdSec(mergedFlow.chapterSilenceThresholdSec)
+  );
   const [enableSfx, setEnableSfx] = useState<boolean>(mergedFlow.enableSfx);
   const [sfxVolumeDb, setSfxVolumeDb] = useState<number>(mergedFlow.sfxVolumeDb);
   const [enableAiVideoAudio, setEnableAiVideoAudio] = useState<boolean>(
@@ -328,6 +332,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setMaxStaticImageSec(nextFlow.maxStaticImageSec);
       setMaxConsecutiveStatic(nextFlow.maxConsecutiveStatic);
       setTransitionDurationSec(nextFlow.transitionDurationSec);
+      setChapterSilenceThresholdSec(
+        clampChapterSilenceThresholdSec(nextFlow.chapterSilenceThresholdSec)
+      );
       setEnableSfx(Boolean(nextFlow.enableSfx));
       setSfxVolumeDb(nextFlow.sfxVolumeDb);
       setEnableAiVideoAudio(nextFlow.enableAiVideoAudio !== false);
@@ -431,6 +438,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         0,
         Math.min(3, Math.round((Number(transitionDurationSec) || 0) * 10) / 10)
       ),
+      chapterSilenceThresholdSec: clampChapterSilenceThresholdSec(chapterSilenceThresholdSec),
       enableSfx,
       sfxVolumeDb: Math.max(-40, Math.min(0, Math.round(Number(sfxVolumeDb) || -20))),
       enableAiVideoAudio,
@@ -1297,6 +1305,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                       <span className="font-mono text-[11px] text-[#64748B]">sn</span>
                     </div>
+                  </div>
+                </div>
+
+                {/* v4.8.4: Configurable Chapter Silence Threshold (1.00–4.00s, default 2.20s) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.06] bg-[#0B0F17]/80 px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <label
+                      htmlFor="chapter-silence-threshold-sec"
+                      className="block text-xs font-medium text-[#E2E8F0]"
+                    >
+                      Bölüm Sessizlik Eşiği (sn)
+                    </label>
+                    <p className="text-[11px] text-[#64748B]">
+                      TTS bölüm arası duraklamalarını yakalama eşiği; 2.75 sn duraklama için 2.20 sn
+                      idealdir.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="chapter-silence-threshold-sec"
+                      type="number"
+                      min={1.0}
+                      max={4.0}
+                      step={0.05}
+                      value={chapterSilenceThresholdSec}
+                      onChange={(e) => {
+                        const rawVal = Number(e.target.value);
+                        if (Number.isFinite(rawVal)) {
+                          setChapterSilenceThresholdSec(rawVal);
+                        }
+                      }}
+                      onBlur={() =>
+                        setChapterSilenceThresholdSec((prev) =>
+                          clampChapterSilenceThresholdSec(prev)
+                        )
+                      }
+                      className="w-20 rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-right font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                    />
+                    <span className="font-mono text-[11px] text-[#64748B]">sn</span>
                   </div>
                 </div>
 

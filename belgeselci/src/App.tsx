@@ -4,6 +4,7 @@ import {
   ChapterPauseSec,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  clampChapterSilenceThresholdSec,
   DEFAULT_CHAPTER_TITLE_STYLE,
   DEFAULT_EDITOR_SETTINGS,
   DEFAULT_PLAN_PREFERENCES,
@@ -435,6 +436,7 @@ function hydrateTimelineScenesFromDisk(
         previewUrl: match?.previewUrl ?? null,
         clipPreviewUrls: Array.isArray(match?.clipPreviewUrls) ? match.clipPreviewUrls : [],
         existsOnDisk: Boolean(match?.existsOnDisk),
+        ...(match?.staleMotionBackdrop === true ? { staleMotionBackdrop: true } : {}),
       });
     }
 
@@ -456,6 +458,7 @@ function hydrateTimelineScenesFromDisk(
         previewUrl: match.previewUrl,
         clipPreviewUrls: match.clipPreviewUrls,
         existsOnDisk: match.existsOnDisk,
+        staleMotionBackdrop: Boolean(match.staleMotionBackdrop),
       };
     });
     return recalculateAllScenes(hydratedFallback, zoomSpeedPerSec);
@@ -617,6 +620,7 @@ export default function App() {
         typeof raw?.transitionDurationSec === 'number' && raw.transitionDurationSec >= 0
           ? raw.transitionDurationSec
           : DEFAULT_STUDIO_FLOW_SETTINGS.transitionDurationSec,
+      chapterSilenceThresholdSec: clampChapterSilenceThresholdSec(raw?.chapterSilenceThresholdSec),
       enableSfx:
         typeof raw?.enableSfx === 'boolean'
           ? raw.enableSfx
@@ -1018,6 +1022,9 @@ export default function App() {
             : {}),
           enableRealSfx: mergedDefaults.realSfxEnabled,
           realSfxMasterDb: mergedDefaults.realSfxMasterDb,
+          chapterSilenceThresholdSec: clampChapterSilenceThresholdSec(
+            mergedDefaults.chapterSilenceThresholdSec
+          ),
         }));
         if (
           mergedDefaults.llmProvider ||
@@ -1172,6 +1179,9 @@ export default function App() {
       realSfxEnabled: studioFlow.enableRealSfx !== false,
       realSfxMasterDb:
         typeof studioFlow.realSfxMasterDb === 'number' ? studioFlow.realSfxMasterDb : -14,
+      chapterSilenceThresholdSec: clampChapterSilenceThresholdSec(
+        studioFlow.chapterSilenceThresholdSec
+      ),
       zoomRate: Number((zoomSpeedPerSec * 100).toFixed(4)),
       playerVolume: Number(playerVolume.toFixed(3)),
       playerMuted,
@@ -3505,9 +3515,6 @@ export default function App() {
         sceneCount={scenes.length}
         isSwitchingProject={isSwitchingProject}
         projectsRefreshNonce={projectsRefreshNonce}
-        workflowCriticalCount={workflowEvaluation.audit.counts.critical}
-        workflowAutopilotTaskCount={workflowEvaluation.autopilotTasks.length}
-        workflowReadyForRender={workflowEvaluation.readyForFinalRender}
         activeRenderJob={globalRenderJob}
         onSwitchProject={(slug) => void handleSwitchProject(slug)}
         onStartNewProject={(title) => void handleStartNewProject(title)}
@@ -3515,7 +3522,6 @@ export default function App() {
           setActiveView('editor');
           setActiveStep(3);
         }}
-        onOpenWorkflowGuide={handleOpenWorkflowGuideManual}
         onOpenManual={() => setManualModalOpen(true)}
         onOpenAssistant={() => setDirectorAssistantOpen(true)}
         onSelectStep={(step) => {
@@ -3650,6 +3656,12 @@ export default function App() {
             onChangeSubtitleStyle={setSubtitleStyle}
             onChangeChapterTitleStyle={setChapterTitleStyle}
             onChangePlanPrefs={setPlanPrefs}
+            onChangeChapterSilenceThresholdSec={(nextSec) =>
+              setStudioFlow((prev) => ({
+                ...prev,
+                chapterSilenceThresholdSec: clampChapterSilenceThresholdSec(nextSec),
+              }))
+            }
             onOpenSettings={() => setSettingsOpen(true)}
             onUseTranscriptInEditor={handleUseStandaloneTranscriptInEditor}
             onTransferHybridPlanToTimeline={handleTransferHybridPlanToTimeline}

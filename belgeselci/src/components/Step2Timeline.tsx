@@ -1884,6 +1884,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             renderedPath: match.renderedPath,
           },
           status: match.status,
+          staleMotionBackdrop: false,
         };
       });
 
@@ -2341,6 +2342,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           renderedPath: match.renderedPath,
         },
         status: 'ready',
+        staleMotionBackdrop: false,
       });
       setMediaCacheBust(Date.now());
       seekTo(scene.startSec, false);
@@ -2469,28 +2471,38 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           if (!match) return sc;
 
           const mt = resolveSceneMediaType(sc);
-          // Sync AIStudioBot-produced backdrop image for motion_graphic scenes (needsAiBackdrop -> imagePath)
-          if (mt === 'motion_graphic' && match.motionBackdropImagePath) {
-            const prevSpec = sc.motionSpec || { template: 'parallax_stage', data: {} };
-            const prevData = (prevSpec.data || {}) as Record<string, unknown>;
-            const prevBackdrop = getMotionBackdropImagePath(prevSpec);
-            const changed =
-              prevBackdrop !== match.motionBackdropImagePath || prevData.needsAiBackdrop === true;
-            if (changed) {
-              newlyImportedCount += 1;
-            }
-            totalMatchedOnDisk += 1;
-            return {
-              ...sc,
-              motionSpec: {
-                ...prevSpec,
-                data: {
-                  ...prevData,
-                  imagePath: match.motionBackdropImagePath,
-                  needsAiBackdrop: false,
+          // Sync AIStudioBot-produced backdrop image & stale status for motion_graphic scenes
+          if (mt === 'motion_graphic') {
+            let nextScene = sc;
+            if (match.motionBackdropImagePath) {
+              const prevSpec = sc.motionSpec || { template: 'parallax_stage', data: {} };
+              const prevData = (prevSpec.data || {}) as Record<string, unknown>;
+              const prevBackdrop = getMotionBackdropImagePath(prevSpec);
+              const changed =
+                prevBackdrop !== match.motionBackdropImagePath || prevData.needsAiBackdrop === true;
+              if (changed) {
+                newlyImportedCount += 1;
+              }
+              totalMatchedOnDisk += 1;
+              nextScene = {
+                ...nextScene,
+                motionSpec: {
+                  ...prevSpec,
+                  data: {
+                    ...prevData,
+                    imagePath: match.motionBackdropImagePath,
+                    needsAiBackdrop: false,
+                  },
                 },
-              },
-            };
+              };
+            }
+            const nextStale = Boolean(match.staleMotionBackdrop);
+            if (Boolean(nextScene.staleMotionBackdrop) !== nextStale) {
+              nextScene = { ...nextScene, staleMotionBackdrop: nextStale };
+            }
+            if (match.motionBackdropImagePath || nextScene !== sc) {
+              return nextScene;
+            }
           }
 
           if (!match.existsOnDisk) return sc;
@@ -5529,6 +5541,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                                   : '🖼️ Animasyon Görseli'}
                             </span>
                           </button>
+
+                          {scene.staleMotionBackdrop === true && (
+                            <span
+                              title="Bu animasyonun arka plan görseli MP4'ten daha yeni; Otopilot yalnızca bayat animasyonları otomatik tazeler."
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-400/45 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-200"
+                            >
+                              <span>🔄 Arka plan yenilendi — animasyon tazelenecek</span>
+                            </span>
+                          )}
 
                           <button
                             type="button"

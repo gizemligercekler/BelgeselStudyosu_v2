@@ -274,6 +274,20 @@ export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
   musicOutroFadeOutSec: 2.5,
 };
 
+export const DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC = 2.2;
+
+export function clampChapterSilenceThresholdSec(val: unknown): number {
+  if (val === null || val === undefined || typeof val === 'boolean') {
+    return DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC;
+  }
+  if (typeof val === 'string' && val.trim() === '') {
+    return DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC;
+  }
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC;
+  return Number(Math.max(1.0, Math.min(4.0, n)).toFixed(2));
+}
+
 export interface StudioDefaults {
   kineticSubtitleMode: KineticSubtitleMode;
   chaptersEnabled: boolean;
@@ -285,6 +299,7 @@ export interface StudioDefaults {
   brandIntroSec: number;
   brandIntroPlacement?: BrandIntroPlacement;
   chapterPauseSec?: number;
+  chapterSilenceThresholdSec?: number;
   brandOutroEnabled: boolean;
   brandOutroSec: number;
   brandMusicEnabled: boolean;
@@ -322,6 +337,7 @@ export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   brandIntroSec: 5,
   brandIntroPlacement: 'after_hook',
   chapterPauseSec: 3,
+  chapterSilenceThresholdSec: DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC,
   brandOutroEnabled: true,
   brandOutroSec: 10,
   brandMusicEnabled: true,
@@ -348,6 +364,8 @@ export interface StudioFlowSettings {
   maxStaticImageSec: number;
   maxConsecutiveStatic: number;
   transitionDurationSec: number;
+  /** v4.8.4: Bölüm arası sessizlik çapası algılama eşiği (1.00–4.00 sn, varsayılan 2.20) */
+  chapterSilenceThresholdSec?: number;
   enableSfx: boolean;
   sfxVolumeDb: number;
   enableRealSfx?: boolean;
@@ -375,6 +393,7 @@ export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
   maxStaticImageSec: 18,
   maxConsecutiveStatic: 1,
   transitionDurationSec: 1.0,
+  chapterSilenceThresholdSec: DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC,
   enableSfx: false,
   sfxVolumeDb: -20,
   enableRealSfx: true,
@@ -643,6 +662,8 @@ export interface TimelineScene {
   customSfx?: SceneCustomSfxConfig | null;
   /** v4.8.1: Sahne SFX ses seviyesi (-30..-4 dB; hem customSfx hem otomatik Event-SFX için) */
   sfxVolumeDb?: number | null;
+  /** v4.8.4: Motion arka plan görseli diskteki animasyon MP4'ten en az 1 sn daha yeniyse true */
+  staleMotionBackdrop?: boolean;
 }
 
 export interface SceneCustomSfxConfig {

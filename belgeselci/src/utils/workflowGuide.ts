@@ -380,9 +380,27 @@ export function auditProjectQuality(snapshot: WorkflowProjectSnapshot): QualityA
       if (isMotionSceneMissingAiBackdrop(sc)) {
         stats.missingMotionBackdropCount += 1;
       }
-      if (isMotionSceneRendered(sc)) {
+      if (isMotionSceneRendered(sc) && sc.staleMotionBackdrop !== true) {
         stats.renderedMotionScenes += 1;
         stats.readyMediaScenes += 1;
+      } else if (isMotionSceneRendered(sc) && sc.staleMotionBackdrop === true) {
+        stats.renderedMotionScenes += 1;
+        stats.unrenderedMotionScenes += 1;
+        stats.readyMediaScenes += 1;
+        issues.push({
+          id: `stale_motion_${sc.id || orderNum}`,
+          severity: 'optional',
+          category: 'unrendered_motion',
+          sceneIndex: i,
+          orderNumber: orderNum,
+          sceneId: sc.id,
+          title: `Sahne #${orderNum} — Arka plan yenilendi — animasyon tazelenecek`,
+          explanation:
+            'Bu animasyon sahnesinin arka plan görseli diskteki animasyon MP4 dosyasından daha yeni; güncel görselin görünmesi için yalnızca bu animasyon yeniden render edilecektir.',
+          actionHint:
+            "Otopilotta 'Animasyonları Render Et / Tazele' adımı yalnızca eksik veya bayat animasyonları 3x paralel tazeler.",
+          canSkip: false,
+        });
       } else {
         stats.unrenderedMotionScenes += 1;
         stats.missingMediaScenes += 1;
@@ -783,6 +801,7 @@ export function computeAutopilotPlan(
   const missingAiImageOrders: number[] = [];
   const unrenderedMotionIds: string[] = [];
   const unrenderedMotionOrders: number[] = [];
+  let staleMotionCount = 0;
   let totalStockCount = 0;
   let totalStockVideoCount = 0;
   let totalAiImageOrBackdropCount = 0;
@@ -828,9 +847,14 @@ export function computeAutopilotPlan(
         missingAiImageIds.push(sid);
         missingAiImageOrders.push(orderNum);
       }
-      if (!isMotionSceneRendered(sc)) {
+      const isRendered = isMotionSceneRendered(sc);
+      const isStale = sc.staleMotionBackdrop === true;
+      if (!isRendered || isStale) {
         unrenderedMotionIds.push(sid);
         unrenderedMotionOrders.push(orderNum);
+        if (isRendered && isStale) {
+          staleMotionCount += 1;
+        }
       }
     }
   }
@@ -895,15 +919,23 @@ export function computeAutopilotPlan(
     alreadyDoneSummaries.push('YZ görselleri eksiksiz hazır');
   }
 
-  // 5. render_missing_animations
+  // 5. render_missing_animations (missing OR stale backdrop motion scenes only)
   if (unrenderedMotionIds.length > 0) {
+    const motionTaskTitle =
+      staleMotionCount > 0 && staleMotionCount === unrenderedMotionIds.length
+        ? `Animasyonları Render Et / Tazele (${staleMotionCount} bayat sahne)`
+        : staleMotionCount > 0
+          ? `Animasyonları Render Et / Tazele (${unrenderedMotionIds.length} sahne · ${staleMotionCount} bayat)`
+          : `Animasyonları Render Et / Tazele (${unrenderedMotionIds.length} sahne)`;
     tasks.push({
       id: 'render_missing_animations',
       order: 5,
-      title: `Eksik animasyonları render et (${unrenderedMotionIds.length} sahne)`,
-      shortTitle: 'Animasyon Render',
+      title: motionTaskTitle,
+      shortTitle: 'Animasyonları Render Et / Tazele',
       description:
-        'Render edilmemiş animasyon (motion_graphic) sahnelerini bilgisayarınızda 1080p 30fps MP4 olarak sırayla üretir.',
+        staleMotionCount > 0
+          ? 'Eksik veya arka plan görseli yenilenmiş (bayat) animasyon sahnelerini 3x paralel 1080p MP4 olarak üretir; güncel animasyonlara dokunmaz.'
+          : 'Render edilmemiş animasyon (motion_graphic) sahnelerini bilgisayarınızda 3x paralel 1080p 30fps MP4 olarak üretir.',
       count: unrenderedMotionIds.length,
       unitLabel: `${unrenderedMotionIds.length} animasyon`,
       needsLlm: false,
@@ -912,7 +944,7 @@ export function computeAutopilotPlan(
       sceneOrders: unrenderedMotionOrders,
     });
   } else if (totalMotionCount > 0) {
-    alreadyDoneSummaries.push(`Tüm animasyonlar render edildi (${totalMotionCount}/${totalMotionCount})`);
+    alreadyDoneSummaries.push(`Tüm animasyonlar güncel ve hazır (${totalMotionCount}/${totalMotionCount})`);
   }
 
   const totalAffectedItems = tasks.reduce((sum, t) => sum + t.count, 0);

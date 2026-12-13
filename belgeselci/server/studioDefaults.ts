@@ -11,6 +11,20 @@ export type StudioLlmProviderMode =
   | 'custom_with_gemini_fallback'
   | 'gemini_with_custom_fallback';
 
+export const DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC = 2.2;
+
+export function clampChapterSilenceThresholdSec(val: unknown): number {
+  if (val === null || val === undefined || typeof val === 'boolean') {
+    return DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC;
+  }
+  if (typeof val === 'string' && val.trim() === '') {
+    return DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC;
+  }
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC;
+  return Number(Math.max(1.0, Math.min(4.0, n)).toFixed(2));
+}
+
 export interface StudioDefaults {
   kineticSubtitleMode: StudioKineticSubtitleMode;
   chaptersEnabled: boolean;
@@ -22,6 +36,7 @@ export interface StudioDefaults {
   brandIntroSec: number;
   brandIntroPlacement?: StudioBrandIntroPlacement;
   chapterPauseSec?: number;
+  chapterSilenceThresholdSec?: number;
   brandOutroEnabled: boolean;
   brandOutroSec: number;
   brandMusicEnabled: boolean;
@@ -60,6 +75,7 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   brandIntroSec: 5,
   brandIntroPlacement: 'after_hook',
   chapterPauseSec: 3,
+  chapterSilenceThresholdSec: DEFAULT_CHAPTER_SILENCE_THRESHOLD_SEC,
   brandOutroEnabled: true,
   brandOutroSec: 10,
   brandMusicEnabled: true,
@@ -142,6 +158,12 @@ export function sanitizeStudioDefaultsPatch(
     const n = Number(obj.chapterPauseSec);
     if (Number.isFinite(n)) {
       out.chapterPauseSec = Math.round(Math.max(0, Math.min(5, n)) * 10) / 10;
+    }
+  }
+  if (obj.chapterSilenceThresholdSec !== undefined) {
+    const n = Number(obj.chapterSilenceThresholdSec);
+    if (Number.isFinite(n)) {
+      out.chapterSilenceThresholdSec = clampChapterSilenceThresholdSec(n);
     }
   }
   if (typeof obj.brandOutroEnabled === 'boolean') {
@@ -263,6 +285,9 @@ export function mergeWithStudioDefaults(
     Math.round(
       clampNumber(merged.chapterPauseSec, 0, 5, DEFAULT_STUDIO_DEFAULTS.chapterPauseSec ?? 3) * 10
     ) / 10;
+  merged.chapterSilenceThresholdSec = clampChapterSilenceThresholdSec(
+    merged.chapterSilenceThresholdSec
+  );
   merged.brandOutroSec =
     Math.round(
       clampNumber(merged.brandOutroSec, 5, 15, DEFAULT_STUDIO_DEFAULTS.brandOutroSec) * 10

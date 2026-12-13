@@ -33,6 +33,7 @@ import {
   CameraMotionType,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  clampChapterSilenceThresholdSec,
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
@@ -156,6 +157,7 @@ interface StandaloneTranscriberProps {
   onChangeSubtitleStyle: (next: SubtitleStyleConfig) => void;
   onChangeChapterTitleStyle: (next: ChapterTitleStyleConfig) => void;
   onChangePlanPrefs: (next: PlanPreferences) => void;
+  onChangeChapterSilenceThresholdSec?: (nextSec: number) => void;
   onOpenSettings: () => void;
   onUseTranscriptInEditor: (
     segments: TranscriptSegment[],
@@ -198,6 +200,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   onChangeSubtitleStyle,
   onChangeChapterTitleStyle,
   onChangePlanPrefs,
+  onChangeChapterSilenceThresholdSec,
   onOpenSettings,
   onUseTranscriptInEditor,
   onTransferHybridPlanToTimeline,
@@ -256,6 +259,31 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const setTargetScenesChoice = (val: number) =>
     onChangePlanPrefs({ ...planPrefs, targetScenesChoice: val });
   const setMaxSceneSec = (val: number) => onChangePlanPrefs({ ...planPrefs, maxSceneSec: val });
+  const [chapterSilenceThresholdSec, setChapterSilenceThresholdSec] = useState<number>(() =>
+    clampChapterSilenceThresholdSec(studioFlow.chapterSilenceThresholdSec)
+  );
+  useEffect(() => {
+    setChapterSilenceThresholdSec(
+      clampChapterSilenceThresholdSec(studioFlow.chapterSilenceThresholdSec)
+    );
+  }, [studioFlow.chapterSilenceThresholdSec]);
+  const handleChapterSilenceThresholdInput = (rawValue: string) => {
+    const parsed = Number(rawValue);
+    if (!Number.isFinite(parsed)) return;
+    setChapterSilenceThresholdSec(parsed);
+    if (parsed >= 1.0 && parsed <= 4.0) {
+      onChangeChapterSilenceThresholdSec?.(clampChapterSilenceThresholdSec(parsed));
+    }
+  };
+  const handleChapterSilenceThresholdBlur = () => {
+    const clamped = clampChapterSilenceThresholdSec(chapterSilenceThresholdSec);
+    setChapterSilenceThresholdSec(clamped);
+    onChangeChapterSilenceThresholdSec?.(clamped);
+  };
+  const effectiveChapterSilenceThresholdSec = clampChapterSilenceThresholdSec(
+    chapterSilenceThresholdSec
+  );
+  const silenceThresholdLabel = effectiveChapterSilenceThresholdSec.toFixed(2);
   const [isGeneratingPlan, setIsGeneratingPlan] = useState(false);
   const [planProgress, setPlanProgress] = useState<ScenePlanProgress | null>(null);
   const [planStartedAt, setPlanStartedAt] = useState<number | null>(null);
@@ -915,6 +943,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
         {
           mode,
           defaultDurationSec: chapterTitleStyle.defaultDurationSec,
+          chapterSilenceThresholdSec: effectiveChapterSilenceThresholdSec,
           ...(ttsCleanedScript ? { ttsCleanedScript } : {}),
           signal: controller.signal,
           onProgress: (p) => setChapterProgress(p),
@@ -1089,6 +1118,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           scenes: activeScenes,
           chapterTitles: chapterEntries,
           totalDurationSec: effectiveDur,
+          chapterSilenceThresholdSec: effectiveChapterSilenceThresholdSec,
           maxSceneSec,
           mode,
         },
@@ -1354,7 +1384,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             status: 'locked' as const,
             lockedToSilence: true,
             deltaSec: 0,
-            reason: `${(c.silenceGapSec ?? 1.75).toFixed(2)} sn bölüm sessizliğine hizalandı.`,
+            reason: `${(c.silenceGapSec ?? effectiveChapterSilenceThresholdSec).toFixed(2)} sn bölüm sessizliğine hizalandı.`,
           };
         }
         return c;
@@ -1373,7 +1403,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     });
 
     setSyncAuditSnapNotice(
-      `${alignedCount || driftedItems.length} bölüm başlığı 1.75 sn sessizlik çapasına milisaniye hassasiyetiyle hizalandı.`
+      `${alignedCount || driftedItems.length} bölüm başlığı ${silenceThresholdLabel} sn sessizlik çapasına milisaniye hassasiyetiyle hizalandı.`
     );
   };
 
@@ -1801,7 +1831,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     summary.driftedChapters > 0 ? 'text-amber-300' : 'text-emerald-300'
                   }
                 >
-                  Başlıklar: {summary.lockedChapters}/{summary.totalChapters} 1.75sn sessizliğe kilitli
+                  Başlıklar: {summary.lockedChapters}/{summary.totalChapters} {silenceThresholdLabel} sn sessizliğe kilitli
                 </span>
               </>
             )}
@@ -1835,7 +1865,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 onClick={handleSnapDriftedChaptersToSilence}
                 className="flex items-center gap-1 whitespace-nowrap rounded-md bg-[#D99B26] px-2.5 py-1 text-[11px] font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38]"
               >
-                <span>🧲 Başlıkları 1.75sn Sessizliğe Hizala</span>
+                <span>🧲 Başlıkları {silenceThresholdLabel} sn Sessizliğe Hizala</span>
               </button>
             )}
             <button
@@ -2607,18 +2637,40 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             )}
           </div>
 
-          {/* Stage 4: Documentary Chapter Titles (0-AI 1.75s Silence Default + Optional AI) */}
+          {/* Stage 4: Documentary Chapter Titles (0-AI Configurable Silence Threshold + Optional AI) */}
           <div className="space-y-3.5 border-t border-white/[0.08] pt-5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-medium text-[#F1F5F9]">
                 <Bookmark className="h-4 w-4 text-[#D99B26]" />
                 <span>4. Bölüm Başlıkları (Sol Alt Title)</span>
               </div>
-              <span className="font-mono text-[11px] text-[#64748B]">.ASS · 0-AI</span>
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="stage4-silence-threshold"
+                  title="Bölüm sessizlik eşiği (1.00–4.00 sn; 2.75 sn TTS duraklaması için 2.20 sn idealdir)"
+                  className="flex items-center gap-1 rounded border border-white/[0.08] bg-[#0B0F17] px-1.5 py-0.5 text-[11px] text-[#94A3B8]"
+                >
+                  <span>Eşik</span>
+                  <input
+                    id="stage4-silence-threshold"
+                    type="number"
+                    min={1.0}
+                    max={4.0}
+                    step={0.05}
+                    aria-label="Bölüm sessizlik eşiği (saniye)"
+                    value={chapterSilenceThresholdSec}
+                    onChange={(e) => handleChapterSilenceThresholdInput(e.target.value)}
+                    onBlur={handleChapterSilenceThresholdBlur}
+                    className="w-12 bg-transparent text-right font-mono text-[11px] tabular-nums text-[#F1F5F9] focus:outline-none"
+                  />
+                  <span className="font-mono text-[10px] text-[#64748B]">sn</span>
+                </label>
+                <span className="font-mono text-[11px] text-[#64748B]">.ASS · 0-AI</span>
+              </div>
             </div>
 
             <p className="text-xs leading-relaxed text-[#94A3B8]">
-              TTS&apos;nin bıraktığı <span className="text-[#CBD5E1]">1.75 sn bölüm sessizliklerinden</span> kapanışı
+              TTS&apos;nin bıraktığı <span className="text-[#CBD5E1]">{silenceThresholdLabel} sn bölüm sessizliklerinden</span> kapanışı
               (outro) otomatik eleyerek 0-AI ile anında başlık çıkarır; sol alt köşede{' '}
               <span className="text-[#CBD5E1]">1 saniyeden kısa</span> sürede belirip kaybolur.
             </p>
@@ -2682,7 +2734,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                         : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
                     }`}
                   >
-                    <span>⚡ 1.75sn Sessizlikten Anında Bul (0-AI)</span>
+                    <span>⚡ {silenceThresholdLabel} sn Sessizlikten Anında Bul (0-AI)</span>
                   </button>
                   <button
                     type="button"
@@ -3776,12 +3828,32 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <label
+                    htmlFor="chapter-bar-silence-threshold"
+                    title="Anlık bölüm sessizlik eşiği (1.00–4.00 sn)"
+                    className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#94A3B8]"
+                  >
+                    <span>Eşik:</span>
+                    <input
+                      id="chapter-bar-silence-threshold"
+                      type="number"
+                      min={1.0}
+                      max={4.0}
+                      step={0.05}
+                      aria-label="Hizalama sessizlik eşiği (saniye)"
+                      value={chapterSilenceThresholdSec}
+                      onChange={(e) => handleChapterSilenceThresholdInput(e.target.value)}
+                      onBlur={handleChapterSilenceThresholdBlur}
+                      className="w-12 bg-transparent text-right font-mono text-[11px] tabular-nums text-[#F1F5F9] focus:outline-none"
+                    />
+                    <span className="font-mono text-[10px] text-[#64748B]">sn</span>
+                  </label>
                   {chapterEntries.length > 0 && segments.length > 0 && (
                     <button
                       type="button"
                       disabled={isAuditingSync || busy}
                       onClick={() => void handleRunSyncAudit('offline')}
-                      title="Bölüm başlıklarının 1.75 sn sessizlik çapasına kilitli olup olmadığını 0-AI ile anında denetle"
+                      title={`Bölüm başlıklarının ${silenceThresholdLabel} sn sessizlik çapasına kilitli olup olmadığını 0-AI ile anında denetle`}
                       className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {isAuditingSync ? (

@@ -5,6 +5,7 @@ import {
   BrandPackagingConfig,
   CameraMotionType,
   ChapterTitleEntry,
+  clampChapterSilenceThresholdSec,
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
@@ -35,6 +36,7 @@ import {
 } from '../types/editor';
 import { sliceAudioIntoWavChunks } from '../utils/mediaUtils';
 import { buildValidatedTimeline, isStaticSceneMediaType, round2 } from '../utils/timelineMath';
+import { extractSelectiveSubtitlesOffline } from '../utils/selectiveSubtitleExtractor';
 import type { ExportTimelinePayload } from '../utils/exportBundle';
 import {
   logNetworkError,
@@ -1225,7 +1227,7 @@ export async function extractDialogueSubtitlesWithHydrogen(
   const maxSegEnd = transcriptSegments.reduce((m, s) => Math.max(m, s.endSec), 0);
   const effectiveTotal = round2(Math.max(2, totalDurationSec || maxSegEnd));
 
-  // Fast 0-AI mode: single instant server call with full transcript (0 quota, <50ms)
+  // Fast 0-AI mode: instant pure local regex engine (0 quota, millisecond precision, <10ms)
   if (mode === 'offline') {
     options?.onProgress?.({
       currentBlock: 1,
@@ -1234,35 +1236,12 @@ export async function extractDialogueSubtitlesWithHydrogen(
       message: '0-AI Regex Motoru ile diyalog, ayet ve alıntılar anında ayıklanıyor...',
     });
 
-    const indexedSegments = transcriptSegments.map((seg, idx) => ({ idx, ...seg }));
-    const data = await sendSingleServerManagedPost<{
-      entries: Array<{
-        startSec: number;
-        endSec: number;
-        source: string;
-        text: string;
-        kind: DialogueSubtitleKind;
-      }>;
-      modelUsed?: string;
-      modeUsed?: 'offline' | 'ai';
-    }>(
-      '/api/extract-dialogue-subtitles',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          indexedSegments,
-          mode: 'offline',
-        }),
-      },
-      'Seçme altyazı (0-AI)',
-      options
-    );
-
-    const entries: DialogueSubtitleEntry[] = (Array.isArray(data.entries) ? data.entries : [])
+    const extracted = extractSelectiveSubtitlesOffline(transcriptSegments);
+    const entries: DialogueSubtitleEntry[] = extracted
       .map((item, idx) => {
-        const startSec = round2(Math.max(0, Number(item.startSec) || 0));
-        const endSec = round2(Math.max(startSec + 0.8, Number(item.endSec) || startSec + 3));
+        const startSec = Math.round(Math.max(0, Number(item.startSec) || 0) * 1000) / 1000;
+        const rawEnd = Math.round(Math.max(0, Number(item.endSec) || 0) * 1000) / 1000;
+        const endSec = rawEnd > startSec + 0.35 ? rawEnd : Math.round((startSec + 1.5) * 1000) / 1000;
         const text = String(item.text || '').trim();
         const kind: DialogueSubtitleKind =
           item.kind === 'ayet' || item.kind === 'alinti' ? item.kind : 'diyalog';
@@ -1282,8 +1261,8 @@ export async function extractDialogueSubtitlesWithHydrogen(
     options?.onPartialEntries?.(entries);
     return {
       entries,
-      modelUsed: data.modelUsed || '0-AI Regex Motoru',
-      modeUsed: data.modeUsed || 'offline',
+      modelUsed: '0-AI Regex Motoru',
+      modeUsed: 'offline',
     };
   }
 
@@ -1431,7 +1410,7 @@ export interface ChapterTitleProgress {
 
 /**
  * Detects major documentary chapter transitions:
- * - Defaults to instant 0-AI 1.75s silence anchor engine with YouTube outro protection (`mode: 'offline'`).
+ * - Defaults to instant 0-AI configurable silence anchor engine (default 2.20s) with YouTube outro protection (`mode: 'offline'`).
  * - Optionally supports AI chapter titling (`mode: 'ai'`) with server-managed rotation and automatic offline fallback.
  */
 export async function extractChapterTitlesWithHydrogen(
@@ -1441,6 +1420,7 @@ export async function extractChapterTitlesWithHydrogen(
   options?: ApiCallOptions & {
     mode?: 'offline' | 'ai';
     defaultDurationSec?: number;
+    chapterSilenceThresholdSec?: number;
     ttsCleanedScript?: string;
     onProgress?: (progress: ChapterTitleProgress) => void;
   }
@@ -1454,13 +1434,14 @@ export async function extractChapterTitlesWithHydrogen(
   const maxSegEnd = transcriptSegments.reduce((m, s) => Math.max(m, s.endSec), 0);
   const effectiveTotal = round2(Math.max(2, totalDurationSec || maxSegEnd));
   const defaultDurationSec = Math.max(3, Math.min(15, options?.defaultDurationSec ?? 7));
+  const thresholdSec = clampChapterSilenceThresholdSec(options?.chapterSilenceThresholdSec);
 
   options?.onProgress?.({
     message: hasTtsScript
       ? 'script_tts_cleaned.txt [BÖLÜM BAŞI] başlıkları transkriptle birebir eşleştiriliyor...'
       : mode === 'ai'
         ? 'AI ile belgeseldeki ana bölüm geçişleri ve başlıklar üretiliyor...'
-        : '1.75 sn sessizlik çapalarından bölüm başlıkları anında çıkarılıyor (0-AI)...',
+        : `${thresholdSec.toFixed(2)} sn sessizlik çapalarından bölüm başlıkları anında çıkarılıyor (0-AI)...`,
   });
 
   const indexedSegments = transcriptSegments.map((seg, idx) => ({
@@ -1491,6 +1472,7 @@ export async function extractChapterTitlesWithHydrogen(
         indexedSegments,
         totalDurationSec: effectiveTotal,
         defaultDurationSec,
+        chapterSilenceThresholdSec: thresholdSec,
         mode,
         model: 'gemini-4-hydrogen',
         ...(hasTtsScript ? { ttsCleanedScript: options?.ttsCleanedScript } : {}),
@@ -1590,6 +1572,7 @@ export interface SyncAuditResponse {
   aiAuditPerformed: boolean;
   aiAuditNote?: string;
   giantThresholdSec?: number;
+  chapterSilenceThresholdSec?: number;
   summary: SyncAuditSummary;
   mathIssues: SyncMathIssue[];
   sceneAudits: SyncSceneAuditItem[];
@@ -1607,6 +1590,7 @@ export async function auditSyncWithServer(
     scenes: GeneratedScenePlanItem[];
     chapterTitles?: ChapterTitleEntry[];
     totalDurationSec?: number;
+    chapterSilenceThresholdSec?: number;
     maxSceneSec?: number;
     mode?: 'offline' | 'ai';
     skipAi?: boolean;
@@ -1619,6 +1603,7 @@ export async function auditSyncWithServer(
   }
 
   const mode: 'offline' | 'ai' = params.skipAi ? 'offline' : params.mode === 'ai' ? 'ai' : 'offline';
+  const thresholdSec = clampChapterSilenceThresholdSec(params.chapterSilenceThresholdSec);
 
   const headers = mode === 'ai' ? buildLlmJsonHeaders(settings) : { 'Content-Type': 'application/json' };
 
@@ -1650,6 +1635,7 @@ export async function auditSyncWithServer(
           title: ch.title,
         })),
         totalDurationSec: params.totalDurationSec ?? 0,
+        chapterSilenceThresholdSec: thresholdSec,
         ...(typeof params.maxSceneSec === 'number' && Number.isFinite(params.maxSceneSec)
           ? { maxSceneSec: params.maxSceneSec }
           : {}),
@@ -3337,6 +3323,7 @@ export interface SyncedTimelineSceneInfo {
   previewUrl: string | null;
   clipPreviewUrls: string[];
   existsOnDisk: boolean;
+  staleMotionBackdrop?: boolean;
   status: 'ready' | 'pending' | 'error';
 }
 

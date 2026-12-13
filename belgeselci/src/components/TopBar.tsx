@@ -50,14 +50,10 @@ interface TopBarProps {
   sceneCount?: number;
   isSwitchingProject?: boolean;
   projectsRefreshNonce?: number;
-  workflowCriticalCount?: number;
-  workflowAutopilotTaskCount?: number;
-  workflowReadyForRender?: boolean;
   activeRenderJob?: FinalRenderJobStatus | null;
   onSwitchProject?: (targetSlug: string) => void;
   onStartNewProject?: (projectTitle: string) => void;
   onJumpToRender?: () => void;
-  onOpenWorkflowGuide?: () => void;
   onOpenManual?: () => void;
   onOpenAssistant?: () => void;
   onSelectStep: (step: WizardStep) => void;
@@ -93,14 +89,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   sceneCount,
   isSwitchingProject = false,
   projectsRefreshNonce = 0,
-  workflowCriticalCount = 0,
-  workflowAutopilotTaskCount = 0,
-  workflowReadyForRender = false,
   activeRenderJob = null,
   onSwitchProject,
   onStartNewProject,
   onJumpToRender,
-  onOpenWorkflowGuide,
   onOpenManual,
   onOpenAssistant,
   onSelectStep,
@@ -562,7 +554,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             )}
           </div>
 
-          {/* Right: Compact Controls (Canlı Render, Asistan, Rehber, Bug, Sound, Menü) */}
+          {/* Right: Compact Controls (Canlı Render, Asistan, Bug, Sound, Menü) */}
           <div className="flex shrink-0 flex-nowrap items-center gap-1.5 lg:gap-2">
             {/* 🎬 Live Global Render Indicator (Running or Paused — visible on every page) */}
             {activeRenderJob &&
@@ -614,51 +606,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               </button>
             )}
 
-            {/* 1. 🧭 Rehber */}
-            {onOpenWorkflowGuide && (
-              <button
-                type="button"
-                onClick={onOpenWorkflowGuide}
-                title={
-                  workflowCriticalCount > 0
-                    ? `Üretim Rehberi — ${workflowCriticalCount} kritik eksik var`
-                    : workflowAutopilotTaskCount > 0
-                      ? `Üretim Rehberi — ${workflowAutopilotTaskCount} otomatik otopilot görevi bekliyor`
-                      : workflowReadyForRender
-                        ? 'Üretim Rehberi — Proje Final Render için tamamen hazır!'
-                        : 'Akıllı Üretim Rehberini Aç'
-                }
-                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors ${
-                  workflowCriticalCount > 0
-                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-100 hover:border-rose-400/60 hover:bg-rose-500/20'
-                    : workflowAutopilotTaskCount > 0
-                      ? 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A] hover:border-[#D99B26]/65 hover:bg-[#D99B26]/20'
-                      : workflowReadyForRender
-                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400/55 hover:bg-emerald-500/20'
-                        : 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#FDE68A] hover:border-[#D99B26]/55 hover:bg-[#D99B26]/20'
-                }`}
-              >
-                <span aria-hidden="true">🧭</span>
-                <span>Rehber</span>
-                {workflowCriticalCount > 0 ? (
-                  <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-rose-500 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white">
-                    {workflowCriticalCount > 99 ? '99+' : workflowCriticalCount}
-                  </span>
-                ) : workflowAutopilotTaskCount > 0 ? (
-                  <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-[#D99B26] px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-[#0B0F17]">
-                    {workflowAutopilotTaskCount}
-                  </span>
-                ) : (
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      workflowReadyForRender ? 'bg-emerald-400' : 'bg-sky-400'
-                    }`}
-                  />
-                )}
-              </button>
-            )}
-
-            {/* 2. 🐞 Bug Report (compact icon + optional small red badge) */}
+            {/* 1. 🐞 Bug Report (compact icon + optional small red badge) */}
             <button
               type="button"
               onClick={() => void handleCopyBugReport()}
