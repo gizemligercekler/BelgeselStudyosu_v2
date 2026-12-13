@@ -6141,12 +6141,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         </select>
                       </label>
 
-                      {!isAiVideoDisabled && (
-                        <span className="flex items-center gap-1 rounded border border-violet-400/25 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-200">
-                          Video: Omni 1.2 Flash
-                        </span>
-                      )}
-
                       <label className="flex cursor-pointer items-center gap-1.5 rounded border border-white/[0.08] bg-[#131924]/80 px-2 py-0.5 text-[11px] text-[#CBD5E1]">
                         <input
                           type="checkbox"
@@ -6169,39 +6163,16 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         type="button"
                         disabled={scenes.length === 0}
                         onClick={() => setOmniVideoModalOpen(true)}
-                        className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                        title="Gemini Omni 1.2 Flash (5–10 Altın Sahne)"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-300/90 underline-offset-4 transition-colors hover:text-violet-200 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        <Film className="h-3.5 w-3.5 text-violet-300" />
-                        <span>🎞️ Omni Video (5–10 Sahne)</span>
+                        <Film className="h-3.5 w-3.5" />
+                        <span>Omni Video (Omni 1.2 Flash)</span>
                       </button>
                     </div>
                   ) : (
                     <>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {!isAiVideoDisabled && (
-                          <button
-                            type="button"
-                            disabled={isAiBotActive || scenes.length === 0}
-                            onClick={() => void handleStartAiBotAutopilot('images')}
-                            className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
-                            <span>YZ Resimleri Üret</span>
-                          </button>
-                        )}
-
-                        {!isAiVideoDisabled && (
-                          <button
-                            type="button"
-                            disabled={isAiBotActive || scenes.length === 0}
-                            onClick={() => void handleStartAiBotAutopilot('videos')}
-                            className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            <Film className="h-3.5 w-3.5 text-violet-300" />
-                            <span>Omni Videoları Üret</span>
-                          </button>
-                        )}
-
+                      <div className="flex flex-wrap items-center gap-2.5">
                         <button
                           type="button"
                           disabled={isAiBotActive || scenes.length === 0}
@@ -6222,14 +6193,27 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           </span>
                         </button>
 
+                        {!isAiVideoDisabled && (
+                          <button
+                            type="button"
+                            disabled={isAiBotActive || scenes.length === 0}
+                            onClick={() => void handleStartAiBotAutopilot('images')}
+                            className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#131924] px-3 py-1.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#D99B26]/45 hover:text-[#FDE68A] disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <ImageIcon className="h-3.5 w-3.5 text-[#D99B26]" />
+                            <span>Sadece YZ Resimleri Üret</span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           disabled={scenes.length === 0}
                           onClick={() => setOmniVideoModalOpen(true)}
-                          className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                          title="Gemini Omni 1.2 Flash (5–10 Altın Sahne)"
+                          className="inline-flex items-center gap-1.5 px-1.5 py-1 text-xs font-medium text-violet-300/90 underline-offset-4 transition-colors hover:text-violet-200 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          <Film className="h-3.5 w-3.5 text-violet-300" />
-                          <span>🎞️ Omni Video (5–10 Sahne)</span>
+                          <Film className="h-3.5 w-3.5" />
+                          <span>Omni Video (Omni 1.2 Flash)</span>
                         </button>
 
                         {isAiBotActive && (

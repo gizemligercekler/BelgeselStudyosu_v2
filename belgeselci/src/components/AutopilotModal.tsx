@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  Film,
   Link2,
   Loader2,
   Palette,
@@ -172,6 +171,18 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function formatCompactActiveLine(raw: string | null | undefined): string {
+  const base = cleanAutopilotStatusLine(raw);
+  if (!base) return '';
+  return base
+    .replace(/^\[AIStudioBot\]\s*/i, '')
+    .replace(/^(?:🎬|🎞️|⏳|💾|🔄|🛡️|⚠️)\s*/gu, '')
+    .replace(/^\[Omni\s+Video(?:\s+\d+\/\d+)?\]\s*/i, '')
+    .replace(/\s*\((?:image_to_video|text_to_video)\s*·[^)]*\)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function mergeSyncedScenesFromDisk(
   currentScenes: TimelineScene[],
   syncedScenes: SyncedTimelineSceneInfo[]
@@ -336,6 +347,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const [selectedImagePlatform, setSelectedImagePlatform] =
     useState<AiStudioBotImagePlatform>('aistudio');
   const [includeOmniVideo, setIncludeOmniVideo] = useState<boolean>(false);
+  const [showOmniSettings, setShowOmniSettings] = useState<boolean>(false);
   const [omniMaxClips, setOmniMaxClips] = useState<number>(8);
   const [omniDurationSec, setOmniDurationSec] = useState<number>(8);
   const [existingVideoJobs, setExistingVideoJobs] =
@@ -1437,6 +1449,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               const extra = sc as unknown as {
                 title?: string;
                 imagePath?: string;
+                visualDescription?: string;
                 isChapterStart?: boolean;
                 chapterTitle?: string;
               };
@@ -1446,6 +1459,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 title: extra.title || sc.cleanTitle,
                 cleanTitle: sc.cleanTitle,
                 text: sc.matchedExcerpt || sc.transcriptSnippet || '',
+                matchedExcerpt: sc.matchedExcerpt || sc.transcriptSnippet || '',
+                visualDescription: extra.visualDescription || '',
                 startSec: sc.startSec,
                 endSec: sc.endSec,
                 durationSec: sc.durationSec,
@@ -2461,56 +2476,76 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             </div>
           )}
 
-          {/* Compact Single-Row Optional Omni 1.2 Flash AI Video Toggle */}
+          {/* Apple-Clean Single-Row Optional Omni 1.2 Flash AI Video Toggle */}
           {scenes.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-400/20 bg-[#131924] px-3 py-2">
-              <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-[#E2E8F0]">
-                <input
-                  type="checkbox"
-                  checked={includeOmniVideo}
-                  disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
-                  onChange={(e) => setIncludeOmniVideo(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-white/20 accent-violet-400"
-                />
-                <Film className="h-3.5 w-3.5 shrink-0 text-violet-300" />
-                <span>🎞️ Altın Sahneleri AI Videosuna Çevir (Omni 1.2 Flash · 1080p)</span>
-              </label>
-
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                {existingVideoJobs?.exists && (
-                  <span className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
-                    {existingVideoJobs.pendingCount > 0
-                      ? `${existingVideoJobs.pendingCount} bekleyen iş`
-                      : `${existingVideoJobs.readyCount}/${existingVideoJobs.totalCount} hazır`}
+            <div className="rounded-lg border border-white/[0.09] bg-[#131924] px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex min-w-0 cursor-pointer items-center gap-2 text-[11.5px] text-[#E2E8F0]">
+                  <input
+                    type="checkbox"
+                    checked={includeOmniVideo}
+                    disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
+                    onChange={(e) => setIncludeOmniVideo(e.target.checked)}
+                    className="h-3.5 w-3.5 shrink-0 rounded border-white/20 accent-violet-400"
+                  />
+                  <span className="truncate font-medium">
+                    🎬 Altın Sahneleri AI Videosuna Çevir
                   </span>
-                )}
-                <select
-                  aria-label="Omni altın sahne sayısı"
-                  disabled={!includeOmniVideo || activeRunningStep?.task.id === 'generate_omni_videos'}
-                  value={omniMaxClips}
-                  onChange={(e) => setOmniMaxClips(Number(e.target.value))}
-                  className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
+                  <span className="shrink-0 text-[11px] font-normal text-[#94A3B8]">
+                    ({omniMaxClips} × {omniDurationSec} sn · 1080p
+                    {existingVideoJobs?.exists && existingVideoJobs.pendingCount > 0
+                      ? ` · ${existingVideoJobs.pendingCount} bekliyor`
+                      : ''}
+                    )
+                  </span>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
+                  onClick={() => setShowOmniSettings((prev) => !prev)}
+                  className="shrink-0 text-[11px] font-medium text-[#94A3B8] transition-colors hover:text-[#E2E8F0] disabled:opacity-45"
                 >
-                  {[5, 6, 7, 8, 9, 10].map((n) => (
-                    <option key={n} value={n}>
-                      {n} Sahne
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Omni klip süresi"
-                  disabled={!includeOmniVideo || activeRunningStep?.task.id === 'generate_omni_videos'}
-                  value={omniDurationSec}
-                  onChange={(e) => setOmniDurationSec(Number(e.target.value))}
-                  className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
-                >
-                  {[5, 6, 8, 10, 12, 15].map((d) => (
-                    <option key={d} value={d}>
-                      {d} sn
-                    </option>
-                  ))}
-                </select>
+                  {showOmniSettings ? 'Gizle' : 'Ayarla'}
+                </button>
               </div>
+
+              {showOmniSettings && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2 pl-5 text-[11px] text-[#94A3B8]">
+                  <label className="flex items-center gap-1.5">
+                    <span>Sahne:</span>
+                    <select
+                      aria-label="Omni altın sahne sayısı"
+                      disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
+                      value={omniMaxClips}
+                      onChange={(e) => setOmniMaxClips(Number(e.target.value))}
+                      className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
+                    >
+                      {[5, 6, 7, 8, 9, 10].map((n) => (
+                        <option key={n} value={n}>
+                          {n} Sahne
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span>Süre:</span>
+                    <select
+                      aria-label="Omni klip süresi"
+                      disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
+                      value={omniDurationSec}
+                      onChange={(e) => setOmniDurationSec(Number(e.target.value))}
+                      className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
+                    >
+                      {[5, 6, 8, 10, 12, 15].map((d) => (
+                        <option key={d} value={d}>
+                          {d} sn
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
             </div>
           )}
 
@@ -2713,8 +2748,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             </div>
           )}
 
-          {/* Overall Live Progress Bar (Running / Finished / Stopped) */}
-          {liveSteps.length > 0 && (phase === 'running' || phase === 'finished' || phase === 'stopped') && (
+          {/* Overall Live Progress Bar (only shown for multi-step runs to avoid duplicate single-step bars) */}
+          {liveSteps.length > 1 && (phase === 'running' || phase === 'finished' || phase === 'stopped') && (
             <div className="rounded-xl border border-white/[0.09] bg-[#131924] p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
@@ -2744,7 +2779,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 )}
               </div>
 
-              <div className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
+              <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/[0.07]">
                 <div
                   className={`h-full rounded-full transition-all duration-500 ease-out ${
                     phase === 'finished'
@@ -2756,22 +2791,6 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   style={{ width: `${Math.max(phase === 'running' ? 2 : 0, overallProgress.percent)}%` }}
                 />
               </div>
-
-              {phase === 'running' && activeRunningStep && (
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
-                  <span className="truncate">
-                    Aktif adım: <strong className="text-[#E2E8F0]">{activeRunningStep.task.shortTitle}</strong>
-                    {activeRunningStep.progress?.phaseLabel
-                      ? ` · ${activeRunningStep.progress.phaseLabel}`
-                      : ''}
-                  </span>
-                  {activeRunningStep.progress && (
-                    <span className="font-mono text-[10.5px] text-cyan-200">
-                      {activeRunningStep.progress.counterLabel}
-                    </span>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
@@ -2903,35 +2922,29 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                           <span>{statusBadge.label}</span>
                         </span>
                       </div>
-                      <p className="mt-1.5 pl-7 text-[11px] leading-relaxed text-[#CBD5E1]/90">
-                        {step.detail}
-                      </p>
+                      {!(step.status === 'running' && step.progress) && (
+                        <p className="mt-1.5 pl-7 text-[11px] leading-relaxed text-[#CBD5E1]/90">
+                          {step.detail}
+                        </p>
+                      )}
 
                       {step.status === 'running' && step.progress && (
-                        <div className="mt-2.5 pl-7 space-y-1.5">
+                        <div className="mt-2.5 pl-7 space-y-2">
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                              {step.progress.phaseLabel && (
-                                <span className="rounded border border-cyan-400/30 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
-                                  {step.progress.phaseLabel}
-                                </span>
-                              )}
-                              <span className="font-mono text-[11px] font-semibold text-cyan-100">
-                                {step.progress.counterLabel}
-                              </span>
-                            </div>
+                            <span className="font-mono text-[11px] font-semibold text-cyan-100">
+                              {step.progress.counterLabel}
+                              {typeof step.progress.etaSeconds === 'number' &&
+                              Number.isFinite(step.progress.etaSeconds) &&
+                              step.progress.etaSeconds > 0
+                                ? ` · ${formatEtaLabel(step.progress.etaSeconds)}`
+                                : ''}
+                            </span>
 
-                            <div className="flex flex-wrap items-center gap-2.5 font-mono text-[10.5px] text-[#CBD5E1]">
-                              <span className="text-slate-300">
-                                ⏱️{' '}
-                                {formatElapsedClock(
-                                  Math.max(0, clockNowMs - step.progress.startedAt)
-                                )}
-                              </span>
-                              <span className="text-amber-200">
-                                ⏳ {formatEtaLabel(step.progress.etaSeconds)}
-                              </span>
-                            </div>
+                            <span className="font-mono text-[10.5px] text-[#94A3B8]">
+                              {formatElapsedClock(
+                                Math.max(0, clockNowMs - step.progress.startedAt)
+                              )}
+                            </span>
                           </div>
 
                           <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
@@ -2945,14 +2958,9 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                             />
                           </div>
 
-                          {step.progress.currentItem && (
-                            <p className="truncate text-[10.5px] text-[#94A3B8]">
-                              İşlenen:{' '}
-                              <span className="text-[#CBD5E1]">
-                                {cleanAutopilotStatusLine(step.progress.currentItem)}
-                              </span>
-                            </p>
-                          )}
+                          <p className="truncate text-[11px] text-[#CBD5E1]">
+                            {formatCompactActiveLine(step.progress.currentItem || step.detail)}
+                          </p>
                         </div>
                       )}
                     </div>
@@ -3028,19 +3036,6 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               </button>
 
               <div className="flex flex-wrap items-center gap-2">
-                {includeOmniVideo &&
-                  !liveSteps.some(
-                    (s) => s.task.id === 'generate_omni_videos' && s.status === 'done'
-                  ) && (
-                    <button
-                      type="button"
-                      onClick={() => void startAutopilotFlow()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/50 bg-violet-500/20 px-3.5 py-2 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30"
-                    >
-                      <Film className="h-3.5 w-3.5 text-violet-300" />
-                      <span>🚀 Omni AI Videolarını Üret</span>
-                    </button>
-                  )}
                 {hadErrorsOrPartial && currentEvaluation.autopilotTasks.length > 0 && (
                   <button
                     type="button"
@@ -3051,17 +3046,30 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     <span>Kalanları Tekrar Dene</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onProceedToFinalRender();
-                  }}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#D99B26] px-4 py-2 text-xs font-bold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E8AF3C]"
-                >
-                  <span>🎬 1080p Final Render’a Git</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
+                {includeOmniVideo &&
+                !liveSteps.some(
+                  (s) => s.task.id === 'generate_omni_videos' && s.status === 'done'
+                ) ? (
+                  <button
+                    type="button"
+                    onClick={() => void startAutopilotFlow()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-violet-500 px-4 py-2 text-xs font-bold text-white shadow-sm transition-colors hover:bg-violet-400"
+                  >
+                    <span>🎬 AI Videolarını Başlat →</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onProceedToFinalRender();
+                    }}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#D99B26] px-4 py-2 text-xs font-bold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E8AF3C]"
+                  >
+                    <span>🎬 1080p Final Render’a Git</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             </>
           ) : phase === 'stopped' ? (

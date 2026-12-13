@@ -40,6 +40,17 @@ class AIStudioDriver:
 
     KOTA_IFADELERI = list(RATE_LIMIT_PATTERNS)
 
+    # v4.8.6: AI Studio Omni 1.2 Flash referans gorsel / cocuk guvenlik engeli kaliplari
+    REFERANS_ENGEL_IFADELERI = (
+        "photorealistic children",
+        "input blocked",
+        "remove the reference",
+        "can't create videos from inputs",
+        "cannot create videos from inputs",
+        "safety policy",
+        "violates",
+    )
+
     def __init__(self, debug_url: str = "http://127.0.0.1:9222"):
         self.debug_url = debug_url
         self.pw: Optional[Playwright] = None
@@ -657,6 +668,69 @@ class AIStudioDriver:
 
         return kota_hatasi_tespit_et(metinler, ekstra_ifadeler=self.KOTA_IFADELERI)
 
+    def referans_engeli_kontrol(self) -> Optional[str]:
+        """
+        v4.8.6: AI Studio DOM'undaki hata / uyari / model yaniti bloklarinda Omni 1.2 Flash
+        referans gorsel veya cocuk/guvenlik engeli mesaji olup olmadigini tarar.
+        Eslesirse kisa hata metnini doner (240 sn beklemeden aninda T2V kurtarma icin).
+        """
+        if self.page is None:
+            return None
+        try:
+            metinler = self.page.evaluate(
+                """() => {
+                    const seciciler = [
+                        '[role="alert"]',
+                        '[role="status"]',
+                        'mat-snack-bar-container',
+                        '.mat-mdc-snack-bar-container',
+                        '.cdk-overlay-container',
+                        '.mat-mdc-dialog-container',
+                        'mat-dialog-container',
+                        '[class*="error" i]',
+                        '[class*="toast" i]',
+                        '[class*="banner" i]',
+                        '[class*="warning" i]',
+                        '[class*="block" i]',
+                        '[data-turn-role="Model"]',
+                        '.model-prompt-container',
+                        '.turn-content'
+                    ];
+                    const sonuc = [];
+                    const gorulen = new Set();
+                    for (const s of seciciler) {
+                        document.querySelectorAll(s).forEach(el => {
+                            if (el.closest('textarea, [contenteditable="true"], [data-turn-role="User"]')) {
+                                return;
+                            }
+                            const t = (el.innerText || '').trim();
+                            if (t && t.length < 1500 && !gorulen.has(t)) {
+                                gorulen.add(t);
+                                sonuc.push(t);
+                            }
+                        });
+                    }
+                    return sonuc;
+                }"""
+            )
+        except Exception:
+            return None
+
+        if not isinstance(metinler, (list, tuple)):
+            return None
+
+        for ham in metinler:
+            if not isinstance(ham, str):
+                continue
+            temiz = re.sub(r"\s+", " ", ham).strip()
+            if not temiz:
+                continue
+            kucuk = temiz.lower()
+            for desen in self.REFERANS_ENGEL_IFADELERI:
+                if desen in kucuk:
+                    return temiz[:320]
+        return None
+
     def _run_butonu_kilitli_mi(self) -> bool:
         assert self.page is not None
         try:
@@ -1202,7 +1276,7 @@ class AIStudioDriver:
         Opsiyonel referans gorsel (Image-to-Video) yukler, video promptunu yazar,
         `Run` butonunun aktiflesmesini (maks 15 sn) bekleyip tiklar (son care Ctrl+Enter)
         ve yeni <video> sonucunu nabizla bekler.
-        Donus: ("BASARILI" | "KOTA_DOLDU" | "HATA", mesaj)
+        Donus: ("BASARILI" | "KOTA_DOLDU" | "REFERANS_ENGELLENDI" | "HATA", mesaj)
         """
         assert self.page is not None
         hazir_prompt = self._video_promptunu_hazirla(prompt)
@@ -1225,6 +1299,10 @@ class AIStudioDriver:
             if kota_erken:
                 return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_erken}"
 
+            ref_engeli_erken = self.referans_engeli_kontrol()
+            if ref_engeli_erken:
+                return "REFERANS_ENGELLENDI", ref_engeli_erken
+
             try:
                 run_btn = self._run_butonunu_bul()
                 if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
@@ -1242,6 +1320,9 @@ class AIStudioDriver:
             kota_erken = self.kota_hatasi_kontrol()
             if kota_erken:
                 return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_erken}"
+            ref_engeli_erken = self.referans_engeli_kontrol()
+            if ref_engeli_erken:
+                return "REFERANS_ENGELLENDI", ref_engeli_erken
             self._durum("⚠️ Run butonu 15 sn içinde aktifleşmedi — son çare Control+Enter deneniyor...")
             self.page.keyboard.press("Control+Enter")
 
@@ -1265,6 +1346,10 @@ class AIStudioDriver:
             kota_mesaji = self.kota_hatasi_kontrol()
             if kota_mesaji:
                 return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
+
+            ref_engeli = self.referans_engeli_kontrol()
+            if ref_engeli:
+                return "REFERANS_ENGELLENDI", ref_engeli
 
             if self._video_uretim_basladi_mi():
                 uretim_basladi = True
@@ -1321,8 +1406,14 @@ class AIStudioDriver:
                     kota_mesaji = self.kota_hatasi_kontrol()
                     if kota_mesaji:
                         return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
+                    ref_engeli_son = self.referans_engeli_kontrol()
+                    if ref_engeli_son:
+                        return "REFERANS_ENGELLENDI", ref_engeli_son
                     return "HATA", "Omni 1.2 Flash yaniti bitirdi ama <video> olusmadi."
 
+        ref_engeli_timeout = self.referans_engeli_kontrol()
+        if ref_engeli_timeout:
+            return "REFERANS_ENGELLENDI", ref_engeli_timeout
         return "HATA", f"{zaman_asimi_sn} saniye icinde Omni video olusmadi."
 
     def _son_video_locator(self):

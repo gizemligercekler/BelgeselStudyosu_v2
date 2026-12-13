@@ -1899,6 +1899,68 @@ def _video_dosyasi_gecerli_mi(mp4_yolu: Path) -> bool:
         return False
 
 
+_OMNI_MINOR_PERSON_EN_RE = re.compile(
+    r"\b(?:photorealistic\s+)?(?:young\s+|little\s+|small\s+|newborn\s+|tiny\s+|innocent\s+|firstborn\s+)?"
+    r"(?:child(?:ren|hood)?|kids?|boys?|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|"
+    r"teens?|teenagers?|minors?|youths?|sons?|daughters?|newborns?|schoolboys?|schoolgirls?|"
+    r"preteens?|adolescents?|juveniles?|people|persons?|humans?|crowd\s+of\s+people|faces?|portraits?)\b",
+    re.IGNORECASE,
+)
+
+_OMNI_MINOR_PERSON_TR_RE = re.compile(
+    r"(?<!\w)(?:[çc]ocu[kğg]\w*|bebe[kğg]\w*|o[ğg]lan\w*|"
+    r"k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|"
+    r"yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|"
+    r"ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|insan(?:lar[ıi]?)?|ki[şs]i(?:ler[ıi]?)?|y[üu]z[üu]?)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _omni_t2v_guvenli_prompt(prompt: str) -> str:
+    """
+    v4.8.6: I2V referans gorseli guvenlik/cocuk filtresine takildiginda,
+    promptu cocuk/kisi ifadelerinden arindirip mimari, doga ve atmosfer odakli
+    guvenli bir Text-to-Video (T2V) sinematik promptuna donusturur.
+    """
+    ham = re.sub(r"\s+", " ", str(prompt or "").strip())
+    if not ham:
+        return (
+            "Slow cinematic documentary orbital push-in across ancient weathered stone architecture "
+            "and atmospheric natural landscape with soft volumetric light rays, "
+            f"{config.OMNI_VIDEO_SILENT_SUFFIX}"
+        )
+
+    temiz = _OMNI_MINOR_PERSON_EN_RE.sub("ancient weathered stone architecture", ham)
+    temiz = _OMNI_MINOR_PERSON_TR_RE.sub("ancient weathered stone architecture", temiz)
+    temiz = re.sub(
+        r"\b(?:a|an|the|his|her|their)\s+ancient weathered stone architecture\b",
+        "the ancient weathered stone architecture",
+        temiz,
+        flags=re.IGNORECASE,
+    )
+    temiz = re.sub(
+        r"(?:ancient weathered stone architecture[\s,]*){2,}",
+        "ancient weathered stone architecture ",
+        temiz,
+        flags=re.IGNORECASE,
+    )
+    temiz = re.sub(r"\s*,\s*(?:,\s*)+", ", ", temiz)
+    temiz = re.sub(r"\s{2,}", " ", temiz).strip(" ,.;")
+
+    if len(temiz) < 24:
+        temiz = (
+            "Slow cinematic documentary camera glide across ancient weathered stone architecture, "
+            "drifting mist, natural volumetric light and quiet historical atmosphere"
+        )
+    elif "architecture" not in temiz.lower() and "landscape" not in temiz.lower() and "atmosphere" not in temiz.lower():
+        temiz = f"{temiz}, focusing purely on empty historic architecture, weathered stone textures and quiet natural atmosphere"
+
+    kucuk = temiz.lower()
+    if "no speech" not in kucuk or "no music" not in kucuk:
+        temiz = f"{temiz.rstrip(' ,.;')}, {config.OMNI_VIDEO_SILENT_SUFFIX}"
+    return temiz
+
+
 def omni_video_akisi(
     video_jobs_yolu: Path,
     cikti_klasoru: Optional[Path] = None,
@@ -2017,6 +2079,7 @@ def omni_video_akisi(
 
     uretildi = 0
     basarisizlar: List[str] = []
+    t2v_kurtarilanlar: List[str] = []
     quota_hit = False
     video_timeout = int(getattr(config, "OMNI_VIDEO_TIMEOUT_SEC", VIDEO_URETIM_ZAMAN_ASIMI_SN))
 
@@ -2028,6 +2091,10 @@ def omni_video_akisi(
             )
             durum, mesaj = "HATA", "Bilinmeyen hata"
             kayit_ok = False
+            aktif_prompt = job["prompt"]
+            aktif_gorsel: Optional[Path] = job["resolvedImagePath"]
+            t2v_kurtarma_modu = False
+
             for deneme in (1, 2):
                 try:
                     aktif_driver.video_sayfasini_hazirla(
@@ -2038,8 +2105,8 @@ def omni_video_akisi(
                     )
                     _nabiz_yaz(f"Omni video #{job['sceneIndex']} ({sira}/{len(bekleyenler)})")
                     durum, mesaj = aktif_driver.video_prompt_gonder_ve_bekle(
-                        prompt=job["prompt"],
-                        gorsel_yolu=job["resolvedImagePath"],
+                        prompt=aktif_prompt,
+                        gorsel_yolu=aktif_gorsel,
                         zaman_asimi_sn=video_timeout,
                     )
                     _nabiz_yaz(f"Omni yanıtı #{job['sceneIndex']} ({durum})")
@@ -2055,6 +2122,8 @@ def omni_video_akisi(
                         kayit_yolu, yontem = aktif_driver.son_videoyu_kaydet(job["targetPath"])
                         uretildi += 1
                         kayit_ok = True
+                        if t2v_kurtarma_modu:
+                            t2v_kurtarilanlar.append(job["outputFilename"])
                         _canli_log(
                             f"💾 [Omni Video] Kaydedildi ({uretildi}/{len(bekleyenler)}): "
                             f"{kayit_yolu.name} ({yontem})"
@@ -2075,6 +2144,24 @@ def omni_video_akisi(
                         break
                     except Exception as save_err:
                         durum, mesaj = "HATA", f"Video indirme hatasi: {save_err}"
+
+                # v4.8.6: Aninda I2V -> T2V kurtarma (ayni referans gorselle 2. kez ASLA deneme!)
+                if durum == "REFERANS_ENGELLENDI":
+                    if aktif_gorsel is not None and not t2v_kurtarma_modu and deneme == 1:
+                        t2v_kurtarma_modu = True
+                        aktif_gorsel = None
+                        aktif_prompt = _omni_t2v_guvenli_prompt(aktif_prompt)
+                        _canli_log(
+                            f"🛡️ Sahne #{job['sceneIndex']} referans görsel güvenlik engeline takıldı "
+                            f"({mesaj}) — referanssız Text-to-Video (T2V) ile 1 kez yeniden deneniyor..."
+                        )
+                        try:
+                            aktif_driver.sayfayi_zorla_yenile()
+                        except Exception:
+                            pass
+                        _nabizli_bekle(1.5, f"Omni T2V kurtarma #{job['sceneIndex']}")
+                        continue
+                    break
 
                 if deneme == 1:
                     _canli_log(
@@ -2119,6 +2206,7 @@ def omni_video_akisi(
         "skipped_existing": skipped_existing,
         "generated_videos": uretildi,
         "failed_jobs": basarisizlar,
+        "t2v_recovered_jobs": t2v_kurtarilanlar,
         "quota_hit": quota_hit,
     }
 

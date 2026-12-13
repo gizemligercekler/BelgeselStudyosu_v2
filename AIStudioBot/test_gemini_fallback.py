@@ -1247,7 +1247,212 @@ class TestOmniRealDomV485(unittest.TestCase):
         self.assertIn("Quota", msg)
 
 
+class TestOmniMinorSafetyV486(unittest.TestCase):
+    """v4.8.6: AI Studio Omni referans/cocuk guvenlik engeli algilama ve aninda I2V->T2V kurtarma testleri."""
+
+    def test_referans_engeli_kontrol_detects_photorealistic_children_and_input_blocked(self):
+        drv = AIStudioDriver()
+        drv.page = mock.MagicMock()
+
+        # 1) Exact real AI Studio photorealistic children block message
+        drv.page.evaluate = mock.MagicMock(
+            return_value=[
+                "Input blocked: Sorry, we can't create videos from inputs containing photorealistic children. Please remove the reference and try again."
+            ]
+        )
+        detected = drv.referans_engeli_kontrol()
+        self.assertIsNotNone(detected)
+        self.assertIn("photorealistic children", detected.lower())
+
+        # 2) Generic safety policy / violates message
+        drv.page.evaluate = mock.MagicMock(
+            return_value=["Request failed: This media violates our safety policy."]
+        )
+        detected2 = drv.referans_engeli_kontrol()
+        self.assertIsNotNone(detected2)
+        self.assertIn("safety policy", detected2.lower())
+
+        # 3) Clean DOM or non-list return -> None
+        drv.page.evaluate = mock.MagicMock(return_value=["Model ready", "16:9 1080p"])
+        self.assertIsNone(drv.referans_engeli_kontrol())
+        drv.page.evaluate = mock.MagicMock(return_value={"src": "blob:video"})
+        self.assertIsNone(drv.referans_engeli_kontrol())
+
+    def test_video_prompt_returns_referans_engellendi_immediately_without_waiting_240s(self):
+        class EnabledRunButton:
+            @property
+            def first(self):
+                return self
+
+            @property
+            def last(self):
+                return self
+
+            def count(self):
+                return 1
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def is_enabled(self, timeout=None):
+                return True
+
+            def click(self, timeout=None, force=False):
+                return None
+
+        drv = AIStudioDriver()
+        drv.page = mock.MagicMock()
+        drv._mevcut_video_srclerini_al = mock.MagicMock(return_value=set())
+        drv._prompt_kutusunu_bul = mock.MagicMock(return_value=mock.MagicMock())
+        drv._referans_gorsel_yukle = mock.MagicMock(return_value=True)
+        drv._run_butonunu_bul = mock.MagicMock(return_value=EnabledRunButton())
+        drv.kota_hatasi_kontrol = mock.MagicMock(return_value=None)
+        drv._video_uretim_basladi_mi = mock.MagicMock(return_value=False)
+
+        # No error during Run click, then immediate Input blocked on 1st wait poll
+        drv.referans_engeli_kontrol = mock.MagicMock(
+            side_effect=[
+                None,
+                "Input blocked: Sorry, we can't create videos from inputs containing photorealistic children. Please remove the reference and try again.",
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_img = Path(tmp) / "001_child_ref.jpg"
+            ref_img.write_bytes(FAKE_JPEG_BYTES)
+            with mock.patch("ai_studio_driver.time.sleep") as sleep_mock:
+                status, msg = drv.video_prompt_gonder_ve_bekle(
+                    "Slow cinematic push-in across ancient courtyard",
+                    gorsel_yolu=ref_img,
+                    zaman_asimi_sn=240,
+                )
+
+        self.assertEqual(status, "REFERANS_ENGELLENDI")
+        self.assertIn("photorealistic children", msg.lower())
+        # Must exit immediately on first poll (<= 3 sleep calls, never looping 240s)
+        self.assertLessEqual(sleep_mock.call_count, 3)
+
+    def test_omni_t2v_guvenli_prompt_strips_minor_and_person_terms(self):
+        cleaned = bot._omni_t2v_guvenli_prompt(
+            "Slow dolly toward a photorealistic young boy and little girl with people in temple courtyard"
+        )
+        lowered = cleaned.lower()
+        for forbidden in ("boy", "girl", "child", "people"):
+            self.assertNotIn(forbidden, lowered)
+        self.assertIn("no speech", lowered)
+        self.assertIn("no music", lowered)
+
+    def test_omni_video_akisi_recovers_i2v_reference_block_immediately_with_single_t2v_retry(self):
+        class FakeRecoveryDriver:
+            def __init__(self):
+                self.prompt_calls = []
+                self.refresh_count = 0
+                self.closed = False
+
+            def baglan(self, hedef_mod: str = "image"):
+                return None
+
+            def video_sayfasini_hazirla(self, **kwargs):
+                return {"system_instructions_touched": False}
+
+            def sayfayi_zorla_yenile(self):
+                self.refresh_count += 1
+
+            def video_prompt_gonder_ve_bekle(self, prompt, gorsel_yolu=None, zaman_asimi_sn=240):
+                self.prompt_calls.append((prompt, gorsel_yolu))
+                if len(self.prompt_calls) == 1:
+                    # 1st attempt (I2V with reference image) is blocked by child safety policy
+                    return (
+                        "REFERANS_ENGELLENDI",
+                        "Input blocked: Sorry, we can't create videos from inputs containing photorealistic children. Please remove the reference and try again.",
+                    )
+                # 2nd attempt MUST be reference-free T2V (gorsel_yolu is None)
+                return "BASARILI", "Video olustu (1920x1080, 8.0s)"
+
+            def son_videoyu_kaydet(self, hedef_mp4_yolu: Path):
+                hedef_mp4_yolu.parent.mkdir(parents=True, exist_ok=True)
+                hedef_mp4_yolu.write_bytes(b"\x00\x00\x00\x18ftypmp42" + (b"R" * 60_000))
+                return hedef_mp4_yolu, "mock_t2v_recovery"
+
+            def kapat(self, **kwargs):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp)
+            images_dir = project_dir / "media" / "images"
+            images_dir.mkdir(parents=True, exist_ok=True)
+            ref_img = images_dir / "012_temple_child.jpg"
+            ref_img.write_bytes(FAKE_JPEG_BYTES)
+
+            timeline_path = project_dir / "timeline.json"
+            timeline_path.write_text(
+                json.dumps(
+                    {
+                        "scenes": [
+                            {
+                                "id": "scene_12",
+                                "orderNumber": 12,
+                                "title": "Tapinak Sunagi",
+                                "mediaType": "ai_image",
+                                "filename": "media/images/012_temple_child.jpg",
+                                "status": "ready",
+                            }
+                        ]
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            jobs_file = project_dir / "video_jobs.json"
+            jobs_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "sceneIndex": 12,
+                            "sceneId": "scene_12",
+                            "title": "Tapinak Sunagi",
+                            "prompt": "Slow orbital push-in toward a young boy near ancient stone sanctuary at dusk, silent ambient motion, no speech, no dialogue, no music, no text overlay, no modern objects",
+                            "imagePath": "media/images/012_temple_child.jpg",
+                            "durationSec": 8,
+                            "outputFilename": "012_Tapinak_Sunagi_omni.mp4",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            fake_drv = FakeRecoveryDriver()
+            buf = io.StringIO()
+            with mock.patch.object(bot.time, "sleep"), redirect_stdout(buf):
+                summary = bot.omni_video_akisi(
+                    video_jobs_yolu=jobs_file,
+                    timeline_yolu=timeline_path,
+                    dry_run=False,
+                    skip_existing=True,
+                    driver=fake_drv,
+                )
+
+            # Exactly 2 calls: 1st I2V (with still), 2nd T2V (gorsel_yolu=None, sanitized prompt)
+            self.assertEqual(len(fake_drv.prompt_calls), 2)
+            self.assertEqual(fake_drv.prompt_calls[0][1], ref_img.resolve())
+            self.assertIsNone(fake_drv.prompt_calls[1][1])
+            self.assertNotIn("boy", fake_drv.prompt_calls[1][0].lower())
+            self.assertTrue(fake_drv.closed)
+            self.assertEqual(summary["generated_videos"], 1)
+            self.assertEqual(summary["failed_jobs"], [])
+            self.assertEqual(summary["t2v_recovered_jobs"], ["012_Tapinak_Sunagi_omni.mp4"])
+
+            out_mp4 = project_dir / "media" / "ai_video" / "012_Tapinak_Sunagi_omni.mp4"
+            self.assertTrue(out_mp4.is_file())
+
+            tl_updated = json.loads(timeline_path.read_text(encoding="utf-8"))
+            self.assertEqual(tl_updated["scenes"][0]["mediaType"], "ai_video")
+            self.assertEqual(tl_updated["scenes"][0]["filename"], "media/ai_video/012_Tapinak_Sunagi_omni.mp4")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
 

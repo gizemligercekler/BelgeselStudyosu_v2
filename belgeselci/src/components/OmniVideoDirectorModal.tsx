@@ -71,6 +71,7 @@ export const OmniVideoDirectorModal: React.FC<OmniVideoDirectorModalProps> = ({
         const extra = sc as unknown as {
           title?: string;
           imagePath?: string;
+          visualDescription?: string;
           isChapterStart?: boolean;
           chapterTitle?: string;
         };
@@ -80,6 +81,8 @@ export const OmniVideoDirectorModal: React.FC<OmniVideoDirectorModalProps> = ({
           title: extra.title || sc.cleanTitle,
           cleanTitle: sc.cleanTitle,
           text: sc.matchedExcerpt || sc.transcriptSnippet || '',
+          matchedExcerpt: sc.matchedExcerpt || sc.transcriptSnippet || '',
+          visualDescription: extra.visualDescription || '',
           startSec: sc.startSec,
           endSec: sc.endSec,
           durationSec: sc.durationSec,

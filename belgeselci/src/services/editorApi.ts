@@ -4874,7 +4874,8 @@ export interface GoldenVideoSceneDto {
   reasons: string[];
   reasonSummary: string;
   generationType: 'image_to_video' | 'text_to_video';
-  imagePath?: string;
+  imagePath?: string | null;
+  minorSafetyEnforced?: boolean;
   suggestedDurationSec: number;
   outputFilename: string;
   text: string;
@@ -4887,7 +4888,7 @@ export interface OmniVideoJobSpec {
   sceneId?: string;
   title: string;
   prompt: string;
-  imagePath?: string;
+  imagePath?: string | null;
   durationSec: number;
   outputFilename: string;
 }

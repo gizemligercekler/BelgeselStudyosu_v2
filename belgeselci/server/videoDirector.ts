@@ -49,6 +49,7 @@ export interface VideoDirectorSceneInput {
   imagePath?: string;
   imagePrompt?: string;
   videoPrompt?: string;
+  visualDescription?: string;
   videoClips?: Array<{ path?: string; durationSec?: number }>;
   isChapterStart?: boolean;
   is_chapter_start?: boolean;
@@ -77,7 +78,8 @@ export interface GoldenVideoScene {
   reasons: string[];
   reasonSummary: string;
   generationType: 'image_to_video' | 'text_to_video';
-  imagePath?: string;
+  imagePath?: string | null;
+  minorSafetyEnforced?: boolean;
   suggestedDurationSec: number;
   outputFilename: string;
   text: string;
@@ -90,7 +92,7 @@ export interface VideoJobSpec {
   sceneId?: string;
   title: string;
   prompt: string;
-  imagePath?: string;
+  imagePath?: string | null;
   durationSec: number;
   outputFilename: string;
 }
@@ -163,6 +165,99 @@ const DISTORTION_RISK_RE =
   /\b(extreme\s+close[- ]?up|macro\s+shot|manuscript|parchment|inscription|calligraphy|handwriting|newspaper|document\s+page|book\s+page|spreadsheet|infographic|diagram|chart|el\s+yazmas[ıi]|par[şs][öo]men|yaz[ıi]t|gazete|belge\s+sayfas[ıi]|grafik|tablo|harita)\b/iu;
 
 const CHAPTER_TEXT_RE = /\b(b[öo]l[üu]m\s*\d+|chapter\s*\d+|part\s*\d+)\b/iu;
+
+export const OMNI_MINOR_SAFETY_REASON = 'Güvenlik: T2V (referanssız)' as const;
+
+export const OMNI_MINOR_SAFETY_DIRECTIVE =
+  'GÜVENLİK KALKANI (ZORUNLU): Gemini Omni 1.2 Flash, içinde fotogerçekçi çocuk/bebek/reşit olmayan kişi bulunan referans görselleri ve promptları engeller. Hiçbir video promptunda çocuk, bebek, oğlan, kız, ergen veya reşit olmayan kişi (child, children, kid, boy, girl, infant, baby, toddler, teen, minor, youth, son, daughter) tasviri YER ALMAMALIDIR; bunun yerine mimari, antik kalıntı, doğa, ışık, atmosfer ve mekân/uzak yetişkin silüeti odaklı sinematik belgesel tasviri yazılmalıdır.';
+
+// v4.8.6: 0-LLM TR/EN minor-subject detection patterns (Unicode word-boundary safe; avoids false positives like "kızıl", "boyut", "son bölüm")
+const MINOR_EN_UNAMBIGUOUS_RE =
+  /(?<![\p{L}\p{N}_])(?:child(?:ren|hood)?|kids?|boys|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|teens?|teenagers?|minors?|youths?|sons|daughters?|newborns?|schoolboys?|schoolgirls?|preteens?|adolescents?|juveniles?)(?![\p{L}\p{N}_])/iu;
+
+const MINOR_EN_BOY_RE =
+  /(?<!(?:orta|tam|uzun|k[ıi]sa)\s)(?<![\p{L}\p{N}_])boy(?![\p{L}\p{N}_])/iu;
+
+const MINOR_EN_SON_RE =
+  /(?<!\ben\s)(?<![\p{L}\p{N}_])son(?![\p{L}\p{N}_])(?!\s+(?:b[öo]l[üu]m|g[üu]n|y[ıi]l|d[öo]nem|kontrol|nefes|kez|defa|sahne|sava[şs]|an\b|s[öo]z|durak|nokta|derece|[çc]are|umut|[şs]ans|dakika|saniye|y[üu]zy[ıi]l|a[şs]ama|ad[ıi]m|s[üu]r[üu]m|karar|hamle|hal|hali|imparator|kral|sultan|kale|d[öo]n[üu][şs])\b)/iu;
+
+const MINOR_TR_RE =
+  /(?<![\p{L}\p{N}_])(?:[çc]ocu[kğg][\p{L}]*|bebe[kğg][\p{L}]*|o[ğg]lan[\p{L}]*|k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|k[üu][çc][üu]k\s+ya[şs][\p{L}]*)(?![\p{L}\p{N}_])/iu;
+
+function textContainsMinorCue(raw: string): boolean {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  return (
+    MINOR_EN_UNAMBIGUOUS_RE.test(s) ||
+    MINOR_EN_BOY_RE.test(s) ||
+    MINOR_EN_SON_RE.test(s) ||
+    MINOR_TR_RE.test(s)
+  );
+}
+
+/**
+ * Pure 0-LLM safety detector for AI Studio Gemini Omni 1.2 Flash video generation.
+ * Scans TR/EN minor/child cues across title, imagePrompt, matchedExcerpt, text, era, and visualDescription.
+ */
+export function containsMinorSubjectForOmniVideo(scene: VideoDirectorSceneInput | null | undefined): boolean {
+  if (!scene || typeof scene !== 'object') return false;
+  const fields = [
+    scene.title,
+    scene.cleanTitle,
+    scene.imagePrompt,
+    scene.videoPrompt,
+    scene.matchedExcerpt,
+    scene.text,
+    scene.era,
+    scene.visualDescription,
+  ];
+  for (const field of fields) {
+    if (typeof field === 'string' && textContainsMinorCue(field)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SANITIZE_MINOR_PHRASE_EN_RE =
+  /(?<![\p{L}\p{N}_])(?:photorealistic\s+)?(?:young\s+|little\s+|small\s+|newborn\s+|tiny\s+|innocent\s+|firstborn\s+)?(?:child(?:ren|hood)?|kids?|boys?|girls?|girlhood|boyhood|infants?|bab(?:y|ies)|toddlers?|teens?|teenagers?|minors?|youths?|sons?|daughters?|newborns?|schoolboys?|schoolgirls?|preteens?|adolescents?|juveniles?)(?![\p{L}\p{N}_])/giu;
+
+const SANITIZE_MINOR_PHRASE_TR_RE =
+  /(?<![\p{L}\p{N}_])(?:[çc]ocu[kğg][\p{L}]*|bebe[kğg][\p{L}]*|o[ğg]lan[\p{L}]*|k[ıi]z(?:lar[ıi]?[mn]?[aıi]?|lar[ıi]n[aıi]?|lar|c[ıi][ğg][ıi]?|[çc]a[ğg][ıi]z|[ıi]m|[ıi]n|[ıi]na|[ıi]n[ıi]|[ıi]yla|[ıi]|a|e|da|de|dan|den|l[ıi]k)?|yavru(?:lar[ıi]?|su|sun[auıi]?|m|n|[ıi]n|ya|yu|da|dan|ca[ğg][ıi]z)?|ergen(?:ler|lik|li[ğg]i?)?|re[şs]it\s+olmayan|k[üu][çc][üu]k\s+ya[şs][\p{L}]*)(?![\p{L}\p{N}_])/giu;
+
+/**
+ * Pure 0-LLM local prompt sanitizer that removes TR/EN minor/child descriptors
+ * and steers Omni 1.2 Flash toward safe architectural, landscape, and atmospheric imagery.
+ */
+export function sanitizeOmniVideoPromptForSafety(prompt: string): string {
+  const raw = String(prompt || '').replace(/\s+/g, ' ').trim();
+  if (!raw) {
+    return `Slow cinematic documentary push-in across weathered historic architecture and quiet atmospheric landscape with soft natural light, ${OMNI_VIDEO_SILENT_SUFFIX}`;
+  }
+  if (!textContainsMinorCue(raw)) {
+    return raw;
+  }
+
+  let cleaned = raw
+    .replace(SANITIZE_MINOR_PHRASE_EN_RE, 'historic stone sanctuary')
+    .replace(SANITIZE_MINOR_PHRASE_TR_RE, 'historic stone sanctuary');
+
+  cleaned = cleaned
+    .replace(/\b(a|an|the|his|her|their)\s+historic stone sanctuary\b/gi, 'the historic stone sanctuary')
+    .replace(/(?:historic stone sanctuary[\s,]*){2,}/gi, 'historic stone sanctuary ')
+    .replace(/\s*,\s*(?:,\s*)+/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (cleaned.length < 28 || textContainsMinorCue(cleaned)) {
+    cleaned =
+      'Slow cinematic documentary camera glide across ancient weathered architecture, dramatic natural light rays, drifting dust and quiet landscape atmosphere';
+  } else if (!/architecture|landscape|atmosphere|sanctuary|ruins|environment/i.test(cleaned)) {
+    cleaned = `${cleaned.replace(/[\s,.;]+$/, '')}, focusing solely on architecture, weathered stone details and quiet natural atmosphere`;
+  }
+
+  return cleaned;
+}
 
 const TR_CHAR_MAP: Record<string, string> = {
   ç: 'c',
@@ -302,6 +397,7 @@ export function selectGoldenVideoScenes(
     isColdOpen: boolean;
     isChapterStart: boolean;
     hasRisk: boolean;
+    hasMinorSubject: boolean;
   }
 
   const candidates: ScoredCandidate[] = [];
@@ -336,10 +432,12 @@ export function selectGoldenVideoScenes(
     const title = String(sc.cleanTitle || sc.title || `Sahne ${sceneIndex}`).replace(/\s+/g, ' ').trim();
     const text = String(sc.text || sc.matchedExcerpt || '').replace(/\s+/g, ' ').trim();
     const imagePrompt = String(sc.imagePrompt || sc.videoPrompt || '').replace(/\s+/g, ' ').trim();
+    const visualDescription = String(sc.visualDescription || '').replace(/\s+/g, ' ').trim();
     const era = String(sc.era || '').replace(/\s+/g, ' ').trim();
-    const imagePath = resolveApprovedImagePath(sc);
+    const approvedImagePath = resolveApprovedImagePath(sc);
+    const hasMinorSubject = containsMinorSubjectForOmniVideo(sc);
 
-    const combinedText = `${title} ${text} ${imagePrompt}`;
+    const combinedText = `${title} ${text} ${imagePrompt} ${visualDescription}`;
     const isColdOpen = rawStart < 30.0;
     const isChapterStart = Boolean(
       sc.isChapterStart ||
@@ -363,7 +461,7 @@ export function selectGoldenVideoScenes(
       score += 50;
       reasons.push('Bölüm açılışı');
     }
-    if (imagePath) {
+    if (approvedImagePath && !hasMinorSubject) {
       score += 25;
       reasons.push('Image-to-Video hazır');
     }
@@ -382,6 +480,12 @@ export function selectGoldenVideoScenes(
     if (hasRisk) {
       score -= 35;
     }
+    if (hasMinorSubject) {
+      // Heavy penalty so child-free atmospheric scenes always win I2V selection;
+      // if selected as fallback, strictly force Text-to-Video with imagePath: null.
+      score -= 120;
+      reasons.push(OMNI_MINOR_SAFETY_REASON);
+    }
 
     if (reasons.length === 0) {
       reasons.push('Sinematik akış vurgusu');
@@ -394,11 +498,15 @@ export function selectGoldenVideoScenes(
       safeDefaultDur
     );
 
+    const generationType: 'image_to_video' | 'text_to_video' =
+      hasMinorSubject || !approvedImagePath ? 'text_to_video' : 'image_to_video';
+
     candidates.push({
       arrayIdx: i,
       isColdOpen,
       isChapterStart,
       hasRisk,
+      hasMinorSubject,
       item: {
         sceneIndex,
         sceneId,
@@ -409,8 +517,12 @@ export function selectGoldenVideoScenes(
         score,
         reasons,
         reasonSummary: reasons.join(' · '),
-        generationType: imagePath ? 'image_to_video' : 'text_to_video',
-        ...(imagePath ? { imagePath } : {}),
+        generationType,
+        ...(hasMinorSubject
+          ? { imagePath: null, minorSafetyEnforced: true }
+          : approvedImagePath
+            ? { imagePath: approvedImagePath }
+            : {}),
         suggestedDurationSec,
         outputFilename: buildSafeOmniOutputFilename(sceneIndex, title),
         text: text.slice(0, 320),
@@ -426,8 +538,9 @@ export function selectGoldenVideoScenes(
       .sort((a, b) => a.startSec - b.startSec || a.sceneIndex - b.sceneIndex);
   }
 
-  // Sort by score descending, deterministic tie-breaking by earlier timeline position
+  // Sort by score descending (non-minor always outranks minor), deterministic tie-breaking by earlier timeline position
   const sorted = [...candidates].sort((a, b) => {
+    if (a.hasMinorSubject !== b.hasMinorSubject) return a.hasMinorSubject ? 1 : -1;
     if (b.item.score !== a.item.score) return b.item.score - a.item.score;
     return a.arrayIdx - b.arrayIdx;
   });
@@ -449,28 +562,37 @@ export function selectGoldenVideoScenes(
     return true;
   };
 
-  // Pass 1: Guarantee top Cold Open hook if eligible
-  const bestColdOpen = sorted.find((c) => c.isColdOpen && !c.hasRisk) || sorted.find((c) => c.isColdOpen);
+  // Pass 1: Guarantee top non-minor Cold Open hook if eligible
+  const bestColdOpen =
+    sorted.find((c) => c.isColdOpen && !c.hasRisk && !c.hasMinorSubject) ||
+    sorted.find((c) => c.isColdOpen && !c.hasMinorSubject);
   if (bestColdOpen) {
     tryPick(bestColdOpen, 0);
   }
 
-  // Pass 2: Pick chapter starts & top non-risky shots with minimum spacing
+  // Pass 2: Pick chapter starts & top non-risky, non-minor shots with minimum spacing
   const spacingGap = safeScenes.length >= targetCount * 3 ? 2 : 1;
   for (const cand of sorted) {
     if (picked.length >= targetCount) break;
-    if (cand.hasRisk) continue;
+    if (cand.hasRisk || cand.hasMinorSubject) continue;
     tryPick(cand, spacingGap);
   }
 
-  // Pass 3: Relax spacing if still below targetCount (preferring non-risky first)
+  // Pass 3: Relax spacing if still below targetCount (preferring non-risky, non-minor first)
   for (const cand of sorted) {
     if (picked.length >= targetCount) break;
-    if (cand.hasRisk) continue;
+    if (cand.hasRisk || cand.hasMinorSubject) continue;
     tryPick(cand, 0);
   }
 
-  // Pass 4: Only if documentary has very few non-risky eligible scenes, fill remaining
+  // Pass 4: Only if documentary has very few non-risky eligible scenes, fill remaining non-minor scenes
+  for (const cand of sorted) {
+    if (picked.length >= targetCount) break;
+    if (cand.hasMinorSubject) continue;
+    tryPick(cand, 0);
+  }
+
+  // Pass 5: Absolute last resort if fewer than targetCount non-minor scenes exist (already forced to T2V + imagePath: null)
   for (const cand of sorted) {
     if (picked.length >= targetCount) break;
     tryPick(cand, 0);
@@ -567,7 +689,9 @@ export function buildVideoDirectorPrompt(
 
   paramLines.push(
     '',
-    `TESLİM TALİMATI: Yukarıdaki ${selectedScenes.length} altın sahnenin her biri için AIStudioBot \`video_jobs.json\` formatında geçerli JSON dizisi üret: \`[{ "sceneIndex", "title", "prompt", "imagePath"?, "durationSec", "outputFilename" }]\`. Her \`prompt\` İngilizce, tek ağır belgesel kamera planı (45–80 kelime) olmalı ve daima "${OMNI_VIDEO_SILENT_SUFFIX}" ile bitmelidir.`
+    `### ${OMNI_MINOR_SAFETY_DIRECTIVE}`,
+    '',
+    `TESLİM TALİMATI: Yukarıdaki ${selectedScenes.length} altın sahnenin her biri için AIStudioBot \`video_jobs.json\` formatında geçerli JSON dizisi üret: \`[{ "sceneIndex", "title", "prompt", "imagePath"?, "durationSec", "outputFilename" }]\`. Her \`prompt\` İngilizce, tek ağır belgesel kamera planı (45–80 kelime), fotogerçekçi çocuk/bebek/reşit olmayan kişi tasviri İÇERMEYEN (mimari, doğa, kalıntı ve atmosfer odaklı) bir sahne tanımı olmalı ve daima "${OMNI_VIDEO_SILENT_SUFFIX}" ile bitmelidir. Referanssız (Text-to-Video) işaretlenen sahnelere \`imagePath\` EKLEME.`
   );
 
   const prompt = `${harness}\n\n${paramLines.join('\n')}`.trim();
@@ -648,9 +772,21 @@ function normalizeVideoJobs(
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 140);
-    const prompt = ensureSilentVideoSuffix(
-      String(rec.prompt || matched?.imagePrompt || `${title}, documentary atmosphere`)
+    const rawPromptStr = String(rec.prompt || matched?.imagePrompt || `${title}, documentary atmosphere`);
+    const minorRestricted = Boolean(
+      matched?.minorSafetyEnforced ||
+        matched?.imagePath === null ||
+        (matched &&
+          containsMinorSubjectForOmniVideo({
+            title: matched.title,
+            text: matched.text,
+            imagePrompt: matched.imagePrompt,
+            era: matched.era,
+          })) ||
+        containsMinorSubjectForOmniVideo({ title, imagePrompt: rawPromptStr })
     );
+
+    const prompt = ensureSilentVideoSuffix(sanitizeOmniVideoPromptForSafety(rawPromptStr));
     const durationSec = clampDurationSec(
       rec.durationSec ?? matched?.suggestedDurationSec ?? defaultDurationSec,
       defaultDurationSec
@@ -666,16 +802,20 @@ function normalizeVideoJobs(
     }
     usedFilenames.add(outputFilename);
 
-    const rawImg = typeof rec.imagePath === 'string' && rec.imagePath.trim()
-      ? rec.imagePath.trim()
-      : matched?.imagePath;
+    const rawImg = minorRestricted
+      ? null
+      : typeof rec.imagePath === 'string' && rec.imagePath.trim()
+        ? rec.imagePath.trim()
+        : typeof matched?.imagePath === 'string' && matched.imagePath.trim()
+          ? matched.imagePath.trim()
+          : undefined;
 
     jobs.push({
       sceneIndex,
       ...(matched?.sceneId ? { sceneId: matched.sceneId } : {}),
       title,
       prompt,
-      ...(rawImg ? { imagePath: rawImg } : {}),
+      ...(rawImg === null ? { imagePath: null } : rawImg ? { imagePath: rawImg } : {}),
       durationSec,
       outputFilename,
     });
@@ -731,9 +871,9 @@ export async function generateVideoJobsWithAi(params: {
     );
   }
 
-  const harnessSystemInstruction = loadHarness('video_director', undefined, {
+  const harnessSystemInstruction = `${loadHarness('video_director', undefined, {
     ...(params.harnessesDir ? { baseDir: params.harnessesDir } : {}),
-  });
+  })}\n\n${OMNI_MINOR_SAFETY_DIRECTIVE}`;
 
   const marker = '## OMNI 1.2 FLASH VİDEO YÖNETMENİ SİPARİŞİ';
   const markerIdx = compiled.prompt.indexOf(marker);

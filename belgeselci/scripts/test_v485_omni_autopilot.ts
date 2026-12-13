@@ -42,7 +42,7 @@ function runTests() {
         'AutopilotModal.tsx must execute generate_omni_videos task'
       );
       assert.ok(
-        autopilotSrc.includes('Altın Sahneleri AI Videosuna Çevir (Omni 1.2 Flash · 1080p)'),
+        autopilotSrc.includes('Altın Sahneleri AI Videosuna Çevir'),
         'AutopilotModal.tsx must render the compact Omni 1.2 Flash video toggle'
       );
       assert.ok(
