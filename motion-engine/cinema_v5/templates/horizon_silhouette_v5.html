@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr" data-cinema-v5="1">
+<html lang="tr" data-cinema-v5="1" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Sisli Ufuk ve Rim-Light Siluet v5 — Sinema v5 Evrensel Şablon</title>
+<title>Sisli Ufuk ve Rim-Light Mimari Siluet v6 — Sinema v6 Evrensel Şablon</title>
 <link rel="stylesheet" href="../cinema_v5_kit.css" />
+<script src="../cinema_v5_runtime.js"></script>
 <style>
   html, body {
     margin: 0;
@@ -14,11 +15,18 @@
     background: #080b11;
   }
 
+  .hz-3d-rig {
+    position: absolute;
+    inset: 0;
+    transform-style: preserve-3d;
+    will-change: transform;
+  }
+
   .hz-sky {
     position: absolute;
     inset: 0;
     background:
-      radial-gradient(ellipse 64% 52% at 62% 58%, rgba(217, 152, 62, 0.24) 0%, rgba(124, 76, 36, 0.10) 42%, transparent 72%),
+      radial-gradient(ellipse 64% 52% at 62% 58%, rgba(217, 152, 62, 0.26) 0%, rgba(124, 76, 36, 0.12) 42%, transparent 72%),
       linear-gradient(180deg, #070b14 0%, #101928 42%, #1d1a1b 74%, #0b0a0c 100%);
   }
 
@@ -40,10 +48,11 @@
     background: linear-gradient(
       180deg,
       rgba(222, 192, 148, 0) 0%,
-      rgba(218, 178, 122, 0.12) 48%,
+      rgba(218, 178, 122, 0.14) 48%,
       rgba(16, 18, 26, 0.56) 100%
     );
     filter: blur(22px);
+    will-change: transform;
   }
 
   .hz-editorial-layout {
@@ -53,11 +62,13 @@
 
   .hz-top-block {
     max-width: 960px;
+    will-change: transform, opacity;
   }
 
   .hz-quote-box {
     max-width: 820px;
     margin-top: auto;
+    will-change: transform, opacity;
   }
 
   .hz-quote-text {
@@ -90,73 +101,76 @@
 </style>
 </head>
 <body>
-  <div id="stage" class="cv5-stage" data-palette="parchment" data-duration="6" data-cam-pan-x="74" data-cam-pan-y="20" data-cam-zoom="0.05">
-    <!-- Derinlik Katmanı 1 (0.15): Uzak gökyüzü, ufuk parıltısı ve sisli dağ silsilesi (Rack-Focus BG) -->
-    <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.8">
-      <div class="hz-sky"></div>
-      <div class="cv5-texture-parchment"></div>
-      <svg class="hz-svg-layer" viewBox="0 0 1920 1080" preserveAspectRatio="none">
-        <defs>
-          <radialGradient id="hzSunHalo" cx="64%" cy="56%" r="36%">
-            <stop offset="0%" stop-color="#f5cd78" stop-opacity="0.34" />
-            <stop offset="48%" stop-color="#c87b36" stop-opacity="0.12" />
-            <stop offset="100%" stop-color="#0b0e16" stop-opacity="0" />
-          </radialGradient>
-          <linearGradient id="hzFarRidge" x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stop-color="#2a2832" stop-opacity="0.90" />
-            <stop offset="100%" stop-color="#11131b" stop-opacity="1" />
-          </linearGradient>
-        </defs>
-        <rect width="1920" height="1080" fill="url(#hzSunHalo)" />
-        <path d="M0 700 L210 618 L430 652 L690 568 L980 626 L1280 540 L1560 604 L1790 558 L1920 592 L1920 1080 L0 1080 Z" fill="url(#hzFarRidge)" />
-      </svg>
+  <div id="stage" class="cv5-stage cv6-3d-stage" data-palette="parchment" data-duration="6" data-cam-pan-x="74" data-cam-pan-y="20" data-cam-zoom="0.05">
+    <div id="horizon3dRig" class="hz-3d-rig">
+      <!-- Derinlik Katmanı 1 (0.15): Uzak gökyüzü, ufuk parıltısı ve sisli dağ silsilesi (Rack-Focus BG) -->
+      <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.8">
+        <div class="hz-sky"></div>
+        <div class="cv5-texture-parchment"></div>
+        <svg class="hz-svg-layer" viewBox="0 0 1920 1080" preserveAspectRatio="none">
+          <defs>
+            <radialGradient id="hzSunHalo" cx="64%" cy="56%" r="36%">
+              <stop offset="0%" stop-color="#f5cd78" stop-opacity="0.36" />
+              <stop offset="48%" stop-color="#c87b36" stop-opacity="0.14" />
+              <stop offset="100%" stop-color="#0b0e16" stop-opacity="0" />
+            </radialGradient>
+            <linearGradient id="hzFarRidge" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#2a2832" stop-opacity="0.90" />
+              <stop offset="100%" stop-color="#11131b" stop-opacity="1" />
+            </linearGradient>
+          </defs>
+          <rect width="1920" height="1080" fill="url(#hzSunHalo)" />
+          <path d="M0 700 L210 618 L430 652 L690 568 L980 626 L1280 540 L1560 604 L1790 558 L1920 592 L1920 1080 L0 1080 Z" fill="url(#hzFarRidge)" />
+        </svg>
+      </div>
+
+      <!-- Derinlik Katmanı 2 (0.45): Orta plan sis perdesi + gölgeli rim-light anıtsal mimari siluet -->
+      <div class="cv5-layer" data-depth="0.45">
+        <div id="hzMistBand" class="hz-mist-band"></div>
+        <svg class="hz-svg-layer cv5-rim-silhouette" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMax slice">
+          <defs>
+            <linearGradient id="hzMidStone" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#221e20" />
+              <stop offset="55%" stop-color="#121218" />
+              <stop offset="100%" stop-color="#090a0e" />
+            </linearGradient>
+            <linearGradient id="hzRimGold" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#f5cd78" stop-opacity="0.86" />
+              <stop offset="45%" stop-color="#d9a043" stop-opacity="0.36" />
+              <stop offset="100%" stop-color="#d9a043" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <!-- Orta plan yükselmiş arazi ve taş teras -->
+          <path d="M0 770 Q420 712 860 756 T1920 716 L1920 1080 L0 1080 Z" fill="url(#hzMidStone)" />
+          <!-- Sağ odak: Gölgeli çok katmanlı kemerli anıtsal mimari siluet + altın kenar ışığı -->
+          <g id="monumentGroup" transform="translate(1140, 290)">
+            <path d="M60 470 L60 190 L124 190 L124 470 Z" fill="#0d0e14" stroke="url(#hzRimGold)" stroke-width="2" />
+            <path d="M180 470 L180 120 L256 120 L256 470 Z" fill="#101118" stroke="url(#hzRimGold)" stroke-width="2.2" />
+            <path d="M312 470 L312 162 L380 162 L380 470 Z" fill="#0d0e14" stroke="url(#hzRimGold)" stroke-width="2" />
+            <path d="M432 470 L432 224 L490 224 L490 470 Z" fill="#0b0c12" stroke="url(#hzRimGold)" stroke-width="1.6" />
+            <!-- Üst taş arşitrav + ince rim-light -->
+            <rect x="42" y="102" width="466" height="24" fill="#14151e" stroke="url(#hzRimGold)" stroke-width="1.8" />
+            <path d="M124 310 Q152 248 180 310" fill="none" stroke="rgba(245,205,120,0.48)" stroke-width="2" />
+            <path d="M256 290 Q284 226 312 290" fill="none" stroke="rgba(245,205,120,0.48)" stroke-width="2" />
+            <!-- Temas gölgesi -->
+            <ellipse cx="275" cy="472" rx="280" ry="26" fill="rgba(0,0,0,0.72)" />
+          </g>
+        </svg>
+      </div>
     </div>
 
-    <!-- Derinlik Katmanı 2 (0.45): Orta plan sis perdesi + gölgeli rim-light anıtsal mimari siluet -->
-    <div class="cv5-layer" data-depth="0.45">
-      <div class="hz-mist-band"></div>
-      <svg class="hz-svg-layer cv5-rim-silhouette" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMax slice">
-        <defs>
-          <linearGradient id="hzMidStone" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stop-color="#221e20" />
-            <stop offset="55%" stop-color="#121218" />
-            <stop offset="100%" stop-color="#090a0e" />
-          </linearGradient>
-          <linearGradient id="hzRimGold" x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stop-color="#f5cd78" stop-opacity="0.82" />
-            <stop offset="45%" stop-color="#d9a043" stop-opacity="0.34" />
-            <stop offset="100%" stop-color="#d9a043" stop-opacity="0" />
-          </linearGradient>
-        </defs>
-        <!-- Orta plan yükselmiş arazi ve taş teras -->
-        <path d="M0 770 Q420 712 860 756 T1920 716 L1920 1080 L0 1080 Z" fill="url(#hzMidStone)" />
-        <!-- Sağ odak: Gölgeli çok katmanlı kemerli anıtsal yapı silueti + altın kenar ışığı -->
-        <g transform="translate(1140, 290)">
-          <path d="M60 470 L60 190 L124 190 L124 470 Z" fill="#0d0e14" stroke="url(#hzRimGold)" stroke-width="2" />
-          <path d="M180 470 L180 120 L256 120 L256 470 Z" fill="#101118" stroke="url(#hzRimGold)" stroke-width="2.2" />
-          <path d="M312 470 L312 162 L380 162 L380 470 Z" fill="#0d0e14" stroke="url(#hzRimGold)" stroke-width="2" />
-          <path d="M432 470 L432 224 L490 224 L490 470 Z" fill="#0b0c12" stroke="url(#hzRimGold)" stroke-width="1.6" />
-          <!-- Üst taş arşitrav + ince rim-light -->
-          <rect x="42" y="102" width="466" height="24" fill="#14151e" stroke="url(#hzRimGold)" stroke-width="1.8" />
-          <path d="M124 310 Q152 248 180 310" fill="none" stroke="rgba(245,205,120,0.45)" stroke-width="2" />
-          <path d="M256 290 Q284 226 312 290" fill="none" stroke="rgba(245,205,120,0.45)" stroke-width="2" />
-          <!-- Temas gölgesi -->
-          <ellipse cx="275" cy="472" rx="280" ry="26" fill="rgba(0,0,0,0.72)" />
-        </g>
-      </svg>
-    </div>
-
-    <!-- Derinlik Katmanı 3 (0.80): Ön-orta plan ufuk siluetleri ve %8 güvenli çerçeve tipografi -->
+    <!-- Derinlik Katmanı 3 (0.80): Ön-orta plan mimari taş stel/teras silueti ve %8 güvenli çerçeve tipografi -->
     <div class="cv5-layer" data-depth="0.80">
       <svg class="hz-svg-layer" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMax slice">
         <!-- Yakın koyu kayalık zemin konturu -->
         <path d="M0 910 Q340 854 760 896 T1600 864 L1920 892 L1920 1080 L0 1080 Z" fill="#07080c" />
-        <!-- Uzak gözlemci silueti (gerçekçi pelerin/gölge katmanlı, düz çıkartma değil) -->
-        <g transform="translate(1320, 728)" class="cv5-rim-silhouette">
-          <ellipse cx="26" cy="136" rx="46" ry="9" fill="rgba(0,0,0,0.78)" />
-          <path d="M24 22 C31 22 36 27 36 34 C36 41 31 46 24 46 C17 46 13 41 13 34 C13 27 17 22 24 22 Z" fill="#0d0e14" stroke="rgba(245,205,120,0.62)" stroke-width="1.2" />
-          <path d="M12 49 C20 46 34 48 41 58 L52 132 L4 134 L8 68 Z" fill="#0b0c12" stroke="rgba(245,205,120,0.48)" stroke-width="1.3" />
-          <line x1="48" y1="36" x2="56" y2="136" stroke="rgba(245,205,120,0.52)" stroke-width="2" />
+        <!-- Ön plan geometrik kademeli taş kaide & anıtsal stel silueti (0 insan/hayvan çizimi!) -->
+        <g transform="translate(1310, 720)" class="cv5-rim-silhouette">
+          <ellipse cx="44" cy="146" rx="74" ry="11" fill="rgba(0,0,0,0.78)" />
+          <rect x="0" y="124" width="88" height="22" fill="#0a0b10" stroke="rgba(245,205,120,0.34)" stroke-width="1.2" />
+          <rect x="12" y="106" width="64" height="18" fill="#0c0d14" stroke="rgba(245,205,120,0.42)" stroke-width="1.2" />
+          <polygon points="24,106 30,20 58,20 64,106" fill="#0d0e15" stroke="rgba(245,205,120,0.58)" stroke-width="1.4" />
+          <line x1="44" y1="32" x2="44" y2="96" stroke="rgba(245,205,120,0.28)" stroke-width="1.2" stroke-dasharray="4 6" />
         </g>
       </svg>
 
@@ -169,7 +183,7 @@
           </p>
         </header>
 
-        <blockquote id="quoteBox" class="cv5-editorial-card cv5-contact-shadow hz-quote-box cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.4">
+        <blockquote id="quoteBox" class="cv5-editorial-card cv5-contact-shadow cv6-specular hz-quote-box cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.4">
           <p id="quoteText" class="hz-quote-text">
             "Taşa kazınan her çizgi, zamanın unutkanlığına karşı bırakılmış sessiz bir tanıklıktır."
           </p>
@@ -178,14 +192,16 @@
       </div>
     </div>
 
-    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & deterministik atmosferik toz -->
+    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & Sinema v6 deterministik atmosferik toz -->
     <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
       <div class="cv5-light-shaft"></div>
-      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="36"></canvas>
+      <canvas id="hzAtmoCanvas" class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="36" data-cv6-mood="golden"></canvas>
     </div>
 
+    <div class="cv6-anamorphic-streak"></div>
     <div class="cv5-vignette"></div>
     <div class="cv5-grain"></div>
+    <div class="cv6-gate-breathe"></div>
   </div>
 
 <script>
@@ -197,6 +213,8 @@
     quote: "\"Taşa kazınan her çizgi, zamanın unutkanlığına karşı bırakılmış sessiz bir tanıklıktır.\"",
     source: "ARŞİV NOTU · İNSANLIK MİRASI"
   };
+
+  var activeMood = "golden";
 
   function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
   function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -212,6 +230,10 @@
     setText("subTitle", d.subtitle || d.caption);
     setText("quoteText", d.quote || d.text);
     setText("quoteSource", d.source || d.sourceLabel);
+
+    activeMood = (window.CinemaV6 && typeof window.CinemaV6.resolveMood === "function")
+      ? window.CinemaV6.resolveMood(d.mood || d.lightingTone || "golden")
+      : "golden";
   }
 
   window.initMotion = function (data) {
@@ -220,22 +242,45 @@
   };
 
   window.setTime = function (t, duration) {
+    var v6 = window.CinemaV6;
     var dur = Math.max(0.5, Number(duration) || 6.0);
     var p = clamp01((Number(t) || 0) / dur);
 
-    var titleP = easeOutCubic(clamp01(p / 0.24));
-    var quoteP = easeOutCubic(clamp01((p - 0.14) / 0.28));
+    // 3D kamera rigi (dramatic_reveal) — ufuk ve anıtsal mimari sürekli nefes alır
+    var rig = document.getElementById("horizon3dRig");
+    if (v6 && typeof v6.camera3D === "function" && rig) {
+      v6.camera3D(rig, t, "dramatic_reveal", 0.78, dur);
+    }
+
+    // Sis bandı deterministik yatay süzülme
+    var mist = document.getElementById("hzMistBand");
+    if (mist) {
+      var mistShift = Math.sin(p * Math.PI * 1.5) * 48;
+      mist.style.transform = "translate3d(" + mistShift.toFixed(2) + "px, 0, 0)";
+    }
+
+    // 3-Perdeli Koreografi: Perde 1 (0–26%) başlık açılışı, Perde 2 (20–56%) alıntı kartı yay fizikli açılış, Perde 3 (56–100%) zirve odak nefesi
+    var titleP = v6 ? v6.beat(p, 0.0, 0.26, v6.easeOutExpo) : easeOutCubic(clamp01(p / 0.24));
+    var quoteP = v6 ? v6.beat(p, 0.18, 0.50, v6.springOut) : easeOutCubic(clamp01((p - 0.14) / 0.28));
 
     var topBlock = document.getElementById("topBlock");
     if (topBlock) {
-      topBlock.style.opacity = titleP.toFixed(3);
-      topBlock.style.transform = "translate3d(0, " + ((1 - titleP) * 22).toFixed(2) + "px, 0)";
+      topBlock.style.opacity = clamp01(titleP).toFixed(3);
+      topBlock.style.transform = "translate3d(0, " + ((1 - titleP) * 24).toFixed(2) + "px, 0)";
     }
 
     var quoteBox = document.getElementById("quoteBox");
     if (quoteBox) {
-      quoteBox.style.opacity = quoteP.toFixed(3);
-      quoteBox.style.transform = "translate3d(0, " + ((1 - quoteP) * 24).toFixed(2) + "px, 0)";
+      var breatheY = Math.sin(p * Math.PI * 2) * 3.0;
+      quoteBox.style.opacity = clamp01(quoteP).toFixed(3);
+      quoteBox.style.transform =
+        "perspective(1200px) translate3d(0, " + (((1 - quoteP) * 26) + breatheY).toFixed(2) + "px, 0) " +
+        "rotateX(" + (0.6 * Math.sin(p * Math.PI * 2)).toFixed(3) + "deg)";
+    }
+
+    var atmoCanvas = document.getElementById("hzAtmoCanvas");
+    if (v6 && typeof v6.renderAtmosphere === "function" && atmoCanvas) {
+      v6.renderAtmosphere(atmoCanvas, t, activeMood, { duration: dur, intensity: 0.85 });
     }
 
     if (typeof window.__CINEMA_V5_TICK === "function") {
@@ -247,6 +292,5 @@
   window.setTime(0, 6.0);
 })();
 </script>
-<script src="../cinema_v5_runtime.js"></script>
 </body>
 </html>

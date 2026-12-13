@@ -1,8 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Timeline Bar — BelgeselStudyosu v2</title>
+<title>Timeline Bar v6 — BelgeselStudyosu v2</title>
+<link rel="stylesheet" href="../cinema_v5/cinema_v5_kit.css" />
+<script src="../cinema_v5/cinema_v5_runtime.js"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -321,6 +323,8 @@
       <div id="eventsLayer"></div>
     </div>
 
+    <canvas id="v6AtmosphereCanvas" class="cv6-atmosphere-canvas" width="1920" height="1080"></canvas>
+    <div class="cv6-gate-breathe"></div>
     <div class="vignette"></div>
   </div>
 
@@ -454,6 +458,7 @@
       labelEl.className = "card-label";
       labelEl.textContent = ev.label;
 
+      card.classList.add("cv6-specular");
       card.appendChild(yearEl);
       card.appendChild(labelEl);
       node.appendChild(stem);
@@ -462,11 +467,21 @@
       node.appendChild(ring);
       layer.appendChild(node);
 
+      const yearMatch = String(ev.year || "").match(/^(.*?)(\d{1,5})(.*)$/);
+      const yearNum = yearMatch ? Number(yearMatch[2]) : null;
+      const yearPrefix = yearMatch ? yearMatch[1] : "";
+      const yearSuffix = yearMatch ? yearMatch[3] : "";
+
       renderedNodes.push({
         frac,
         xPx,
         isAbove,
         highlight: ev.highlight,
+        rawYear: ev.year,
+        yearNum,
+        yearPrefix,
+        yearSuffix,
+        yearEl,
         node,
         pulse,
         ring,
@@ -479,24 +494,34 @@
   }
 
   function setTime(t, duration) {
+    const time = Number(t) || 0;
     const dur = Math.max(0.5, Number(duration) || 5.0);
-    const p = clamp01(t / dur);
+    const p = clamp01(time / dur);
+    const v6 = window.CinemaV6;
+
+    // Subtle CinemaV6 archival atmosphere (purely deterministic)
+    const atmoCanvas = document.getElementById("v6AtmosphereCanvas");
+    if (atmoCanvas && v6 && typeof v6.renderAtmosphere === "function") {
+      v6.renderAtmosphere(atmoCanvas, time, "golden", { intensity: 0.58 });
+    }
 
     const bgPhoto = document.getElementById("bgPhoto");
     if (bgPhoto && bgPhoto.classList.contains("is-ready")) {
       bgPhoto.style.transform = `translate3d(${(-10 + 20 * p).toFixed(2)}px, 0, 0) scale(${(1.04 + 0.05 * p).toFixed(4)})`;
     }
 
-    // Header entrance
-    const hdrP = easeOutCubic(clamp01(t / Math.min(0.6, dur * 0.2)));
+    // Act 1 (0-25%): Header spring entrance
+    const hdrP = v6 ? v6.beat(time, 0, Math.min(0.65, dur * 0.20), "spring") : easeOutCubic(clamp01(time / Math.min(0.6, dur * 0.2)));
     const hdr = document.getElementById("header");
-    hdr.style.opacity = hdrP.toFixed(4);
-    hdr.style.transform = `translate3d(0, ${((1 - hdrP) * 18).toFixed(2)}px, 0)`;
+    hdr.style.opacity = clamp01(hdrP).toFixed(4);
+    hdr.style.transform = `translate3d(0, ${((1 - hdrP) * 20).toFixed(2)}px, 0)`;
 
-    // Axis progress beam from 12% -> 78% of duration (aligned with virtual camera phases)
+    // Act 2 (12%-78%): Axis progress beam
     const beamStart = dur * 0.12;
     const beamEnd = dur * 0.78;
-    const beamP = easeInOutCubic(clamp01((t - beamStart) / Math.max(0.35, beamEnd - beamStart)));
+    const beamP = v6
+      ? v6.beat(time, beamStart, Math.max(beamStart + 0.35, beamEnd), "cubic")
+      : easeInOutCubic(clamp01((time - beamStart) / Math.max(0.35, beamEnd - beamStart)));
 
     const beamW = AXIS_WIDTH * beamP;
     document.getElementById("axisBeam").style.width = `${beamW.toFixed(2)}px`;
@@ -505,7 +530,7 @@
     head.style.left = `${headX.toFixed(2)}px`;
     head.style.opacity = clamp01(beamP * 8).toFixed(4);
 
-    // Reveal each event node right as the beam arrives at its X fraction
+    // Reveal each event node with CinemaV6 springOut + numeric year countUp
     const revealSpan = 0.14;
     let reachedNodes = 0;
     let activeFocusIdx = 0;
@@ -515,8 +540,8 @@
         reachedNodes += 1;
         activeFocusIdx = idx;
       }
-      const eased = easeOutCubic(localP);
-      const spring = easeOutBack(localP);
+      const eased = v6 ? v6.easeOutExpo(localP) : easeOutCubic(localP);
+      const spring = v6 ? v6.springOut(localP) : easeOutBack(localP);
 
       rn.ring.style.opacity = clamp01(eased * 1.8).toFixed(4);
       const ringScale = 0.35 + 0.65 * spring;
@@ -525,24 +550,31 @@
       // Expanding golden pulse ring on milestone arrival
       const pulseP = clamp01((beamP - rn.frac + 0.01) / 0.22);
       if (pulseP > 0 && pulseP < 1) {
-        rn.pulse.style.opacity = ((1 - pulseP) * 0.85).toFixed(4);
-        rn.pulse.style.transform = `scale(${(1 + 2.4 * easeOutCubic(pulseP)).toFixed(4)})`;
+        rn.pulse.style.opacity = ((1 - pulseP) * 0.88).toFixed(4);
+        rn.pulse.style.transform = `scale(${(1 + 2.6 * (v6 ? v6.easeOutExpo(pulseP) : easeOutCubic(pulseP))).toFixed(4)})`;
       } else {
         rn.pulse.style.opacity = "0";
       }
 
-      rn.stem.style.opacity = eased.toFixed(4);
-      rn.stem.style.transform = `scaleY(${eased.toFixed(4)})`;
+      rn.stem.style.opacity = clamp01(eased).toFixed(4);
+      rn.stem.style.transform = `scaleY(${clamp01(eased).toFixed(4)})`;
 
       const dir = rn.isAbove ? 1 : -1;
-      const offsetY = (1 - eased) * 26 * dir;
+      const offsetY = (1 - spring) * 28 * dir;
       const baseScale = rn.highlight ? 1.07 : 1.0;
       const cardScale = (0.90 + 0.10 * spring) * (rn.highlight ? (1.0 + 0.07 * eased) : 1.0);
-      rn.card.style.opacity = eased.toFixed(4);
-      rn.card.style.transform = `translate3d(0, ${offsetY.toFixed(2)}px, 0) scale(${Math.min(baseScale, cardScale).toFixed(4)})`;
+      rn.card.style.opacity = clamp01(eased).toFixed(4);
+      rn.card.style.transform = `translate3d(0, ${offsetY.toFixed(2)}px, 0) scale(${Math.min(baseScale * 1.04, cardScale).toFixed(4)})`;
+
+      // Smooth countUp on numeric year label when milestone unlocks
+      if (rn.yearEl && rn.yearNum !== null && v6 && typeof v6.countUp === "function") {
+        const startYear = Math.max(0, Math.round(rn.yearNum * 0.72));
+        const animatedNum = v6.countUp(localP, 0.05, 0.92, startYear, rn.yearNum, "int");
+        rn.yearEl.textContent = localP >= 0.95 ? rn.rawYear : `${rn.yearPrefix}${animatedNum}${rn.yearSuffix}`;
+      }
     });
 
-    // Dynamic Chronology Virtual Camera (scale 1.0 -> 1.22 -> 1.0) smoothly focusing on active milestone card
+    // Dynamic 3D Chronology Virtual Camera + continuous gentle breathing
     const firstNode = renderedNodes[0] || { xPx: 960, isAbove: true };
     const lastNode = renderedNodes[renderedNodes.length - 1] || firstNode;
     const focusedNode = renderedNodes[activeFocusIdx] || firstNode;
@@ -562,28 +594,30 @@
     let targetYOffset = 0;
 
     if (p < 0.14) {
-      const zIn = easeInOutCubic(p / 0.14);
-      camScale = 1.0 + 0.22 * zIn;
+      const zIn = v6 ? v6.easeInOutCubic(p / 0.14) : easeInOutCubic(p / 0.14);
+      camScale = 1.01 + 0.21 * zIn;
       targetX = 960 + (firstNode.xPx - 960) * zIn;
       targetYOffset = (firstNode.isAbove ? 34 : -34) * zIn;
     } else if (p <= 0.78) {
-      camScale = 1.22;
-      // Blend smoothly between beam head & currently active milestone for silky tracking
+      camScale = 1.22 + Math.sin(time * 0.55) * 0.008;
       const trackX = headX * 0.72 + focusedNode.xPx * 0.28;
       targetX = trackX;
       targetYOffset = focusedNode.isAbove ? 32 : -32;
     } else {
-      const zOut = easeInOutCubic((p - 0.78) / 0.22);
-      camScale = 1.22 - 0.22 * zOut; // smoothly returns to 1.00 full overview
+      const zOut = v6 ? v6.easeInOutCubic((p - 0.78) / 0.22) : easeInOutCubic((p - 0.78) / 0.22);
+      camScale = 1.22 - 0.19 * zOut;
       targetX = lastNode.xPx + (960 - lastNode.xPx) * zOut;
       targetYOffset = (lastNode.isAbove ? 32 : -32) * (1 - zOut);
     }
 
-    const panX = Math.max(-290, Math.min(290, (960 - targetX) * 0.42 * ((camScale - 1.0) / 0.22)));
-    const panY = targetYOffset * ((camScale - 1.0) / 0.22);
+    const panX = Math.max(-290, Math.min(290, (960 - targetX) * 0.42 * ((camScale - 1.0) / 0.22))) + Math.sin(time * 0.4) * 3.5;
+    const panY = targetYOffset * ((camScale - 1.0) / 0.22) + Math.cos(time * 0.35) * 2.5;
+    const rotY = Math.sin(p * Math.PI * 1.4) * 1.35;
+    const rotX = Math.cos(p * Math.PI) * 0.85;
     const tlCanvas = document.getElementById("timelineCanvas");
     if (tlCanvas) {
-      tlCanvas.style.transform = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${camScale.toFixed(5)})`;
+      tlCanvas.style.transform =
+        `perspective(1400px) translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) rotateX(${rotX.toFixed(3)}deg) rotateY(${rotY.toFixed(3)}deg) scale(${camScale.toFixed(5)})`;
     }
 
     const badge = document.getElementById("spanBadge");

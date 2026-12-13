@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr" data-cinema-v5="1">
+<html lang="tr" data-cinema-v5="1" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>İkili Karşılaştırma v5 — Sinema v5 Evrensel Şablon</title>
+<title>İkili Karşılaştırma v6 — Sinema v6 Evrensel Şablon</title>
 <link rel="stylesheet" href="../cinema_v5_kit.css" />
+<script src="../cinema_v5_runtime.js"></script>
 <style>
   html, body {
     margin: 0;
@@ -12,6 +13,17 @@
     height: 1080px;
     overflow: hidden;
     background: #080b11;
+  }
+
+  .vs-3d-rig {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 18px;
+    transform-style: preserve-3d;
+    will-change: transform;
   }
 
   .vs-split-backdrop {
@@ -23,13 +35,13 @@
 
   .vs-side-cool {
     background:
-      radial-gradient(ellipse 84% 72% at 32% 44%, rgba(118, 154, 198, 0.20) 0%, rgba(18, 28, 42, 0.90) 58%, #090e16 100%),
+      radial-gradient(ellipse 84% 72% at 32% 44%, rgba(118, 154, 198, 0.22) 0%, rgba(18, 28, 42, 0.90) 58%, #090e16 100%),
       linear-gradient(155deg, #131c2a 0%, #090d14 100%);
   }
 
   .vs-side-warm {
     background:
-      radial-gradient(ellipse 84% 72% at 68% 44%, rgba(217, 160, 67, 0.20) 0%, rgba(34, 24, 15, 0.90) 58%, #0d0a08 100%),
+      radial-gradient(ellipse 84% 72% at 68% 44%, rgba(217, 160, 67, 0.22) 0%, rgba(34, 24, 15, 0.90) 58%, #0d0a08 100%),
       linear-gradient(205deg, #201710 0%, #0b0908 100%);
   }
 
@@ -51,6 +63,7 @@
     display: flex;
     flex-direction: column;
     align-items: center;
+    will-change: transform, opacity;
   }
 
   .vs-header .cv5-title {
@@ -73,18 +86,19 @@
     justify-content: space-between;
     gap: 14px;
     padding: 24px 28px;
-    background: rgba(10, 14, 22, 0.78);
+    background: rgba(10, 14, 22, 0.80);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
+    will-change: transform, opacity;
   }
 
   .vs-col-left {
-    border: 1px solid rgba(154, 186, 224, 0.28);
+    border: 1px solid rgba(154, 186, 224, 0.30);
     border-top: 3px solid #9abae0;
   }
 
   .vs-col-right {
-    border: 1px solid rgba(217, 160, 67, 0.34);
+    border: 1px solid rgba(217, 160, 67, 0.36);
     border-top: 3px solid #f5cd78;
   }
 
@@ -127,6 +141,7 @@
     gap: 12px;
     padding-top: 10px;
     border-top: 1px solid rgba(244, 238, 225, 0.10);
+    will-change: transform, opacity;
   }
 
   .vs-item-index {
@@ -182,7 +197,8 @@
     font-weight: 700;
     letter-spacing: 0.08em;
     color: #f5cd78;
-    box-shadow: 0 0 22px rgba(217, 160, 67, 0.36);
+    box-shadow: 0 0 24px rgba(217, 160, 67, 0.42);
+    will-change: transform, opacity;
   }
 
   .vs-synthesis-wrap {
@@ -200,9 +216,10 @@
     justify-content: space-between;
     gap: 28px;
     padding: 18px 26px;
-    background: rgba(9, 13, 21, 0.90);
-    border: 1px solid rgba(217, 160, 67, 0.45);
+    background: rgba(9, 13, 21, 0.92);
+    border: 1px solid rgba(217, 160, 67, 0.46);
     border-left: 4px solid #f5cd78;
+    will-change: transform, opacity;
   }
 
   .vs-synthesis-kicker {
@@ -231,7 +248,7 @@
 </style>
 </head>
 <body>
-  <div id="stage" class="cv5-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="52" data-cam-pan-y="14" data-cam-zoom="0.04">
+  <div id="stage" class="cv5-stage cv6-3d-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="52" data-cam-pan-y="14" data-cam-zoom="0.04">
     <!-- Derinlik Katmanı 1 (0.15): Sol serin arduvaz-gümüş / sağ sıcak kehribar-altın 2.5D müze zemini -->
     <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.0">
       <div class="vs-split-backdrop">
@@ -256,47 +273,48 @@
             <stop offset="100%" stop-color="#d9a043" stop-opacity="0.22" />
           </linearGradient>
         </defs>
-        <line
+        <path
           id="centerAxisLine"
-          x1="960"
-          y1="210"
-          x2="960"
-          y2="758"
+          d="M960 210 L960 758"
+          fill="none"
           stroke="url(#vsAxisGrad)"
           stroke-width="2.6"
           stroke-linecap="round"
         />
+        <circle id="centerAxisTip" cx="960" cy="210" r="5" fill="#fff4d2" opacity="0" />
       </svg>
 
       <div class="cv5-safe-area vs-safe-layout">
-        <header class="vs-header">
-          <div id="eyebrow" class="cv5-eyebrow">KARŞILAŞTIRMALI ANALİZ · İKİ PERSPEKTİF</div>
-          <h1 id="mainTitle" class="cv5-title">Arkeolojik Bulgular ve Yazılı Gelenek</h1>
-        </header>
+        <div id="vs3dRig" class="vs-3d-rig">
+          <header id="vsHeader" class="vs-header">
+            <div id="eyebrow" class="cv5-eyebrow">KARŞILAŞTIRMALI ANALİZ · İKİ PERSPEKTİF</div>
+            <h1 id="mainTitle" class="cv5-title">Arkeolojik Bulgular ve Yazılı Gelenek</h1>
+          </header>
 
-        <div class="vs-columns">
-          <section id="leftCol" class="vs-col-card vs-col-left cv5-contact-shadow">
-            <div>
-              <div id="leftTag" class="vs-col-tag">I. TEZ · MADDİ KANIT</div>
-              <h2 id="leftTitle" class="vs-col-heading">Saha ve Kazı Verileri</h2>
+          <div class="vs-columns">
+            <section id="leftCol" class="vs-col-card vs-col-left cv5-contact-shadow cv6-specular">
+              <div>
+                <div id="leftTag" class="vs-col-tag">I. TEZ · MADDİ KANIT</div>
+                <h2 id="leftTitle" class="vs-col-heading">Saha ve Kazı Verileri</h2>
+              </div>
+              <ul id="leftList" class="vs-item-list"></ul>
+            </section>
+
+            <div class="vs-axis-spacer">
+              <div id="centerBadge" class="vs-center-badge">VS</div>
             </div>
-            <ul id="leftList" class="vs-item-list"></ul>
-          </section>
 
-          <div class="vs-axis-spacer">
-            <div id="centerBadge" class="vs-center-badge">VS</div>
+            <section id="rightCol" class="vs-col-card vs-col-right cv5-contact-shadow cv6-specular">
+              <div>
+                <div id="rightTag" class="vs-col-tag">II. TEZ · KAYNAK AKTARIMI</div>
+                <h2 id="rightTitle" class="vs-col-heading">Yazılı ve Sözlü Anlatı</h2>
+              </div>
+              <ul id="rightList" class="vs-item-list"></ul>
+            </section>
           </div>
 
-          <section id="rightCol" class="vs-col-card vs-col-right cv5-contact-shadow">
-            <div>
-              <div id="rightTag" class="vs-col-tag">II. TEZ · KAYNAK AKTARIMI</div>
-              <h2 id="rightTitle" class="vs-col-heading">Yazılı ve Sözlü Anlatı</h2>
-            </div>
-            <ul id="rightList" class="vs-item-list"></ul>
-          </section>
+          <div class="vs-bottom-reserve" aria-hidden="true"></div>
         </div>
-
-        <div class="vs-bottom-reserve" aria-hidden="true"></div>
       </div>
     </div>
 
@@ -305,7 +323,7 @@
       <div class="vs-synthesis-wrap">
         <div
           id="synthesisStrip"
-          class="vs-synthesis-strip cv5-contact-shadow cv5-rack-fg"
+          class="vs-synthesis-strip cv5-contact-shadow cv6-specular cv5-rack-fg"
           data-rack-focus="focus-at:0.78"
           data-rack-max-blur="3.8"
         >
@@ -317,14 +335,16 @@
       </div>
     </div>
 
-    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & deterministik toz -->
+    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & Sinema v6 deterministik toz -->
     <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
       <div class="cv5-light-shaft"></div>
-      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="26"></canvas>
+      <canvas id="vsAtmoCanvas" class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="26" data-cv6-mood="archival"></canvas>
     </div>
 
+    <div class="cv6-anamorphic-streak"></div>
     <div class="cv5-vignette"></div>
     <div class="cv5-grain"></div>
+    <div class="cv6-gate-breathe"></div>
   </div>
 
 <script>
@@ -354,6 +374,7 @@
   var AXIS_LEN = 548;
   var leftItemEls = [];
   var rightItemEls = [];
+  var activeMood = "archival";
 
   function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
   function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -395,6 +416,10 @@
     setText("synthesisKicker", d.synthesisKicker);
     setText("synthesisText", d.synthesisText);
 
+    activeMood = (window.CinemaV6 && typeof window.CinemaV6.resolveMood === "function")
+      ? window.CinemaV6.resolveMood(d.mood || d.lightingTone || "archival")
+      : "archival";
+
     leftItemEls = renderColumnItems(
       "leftList",
       Array.isArray(d.leftItems) && d.leftItems.length > 0 ? d.leftItems : DEFAULT_DATA.leftItems
@@ -411,57 +436,87 @@
   };
 
   window.setTime = function (t, duration) {
+    var v6 = window.CinemaV6;
     var dur = Math.max(0.5, Number(duration) || 6.0);
     var p = clamp01((Number(t) || 0) / dur);
 
-    // Merkez altın denge ekseni yukarıdan aşağıya pürüzsüz çizilir
-    var axisP = easeOutCubic(clamp01(p / 0.34));
+    // 3D kamera nefesi
+    var rig = document.getElementById("vs3dRig");
+    if (v6 && typeof v6.camera3D === "function" && rig) {
+      v6.camera3D(rig, t, "orbital_drift", 0.50, dur);
+    }
+
+    // Perde 1 (0–25%): Başlık + merkez altın denge ekseni çizimi
+    var headP = v6 ? v6.beat(p, 0.0, 0.22, v6.easeOutExpo) : easeOutCubic(clamp01(p / 0.22));
+    var headerEl = document.getElementById("vsHeader");
+    if (headerEl) {
+      headerEl.style.opacity = (0.15 + 0.85 * headP).toFixed(3);
+      headerEl.style.transform = "translate3d(0, " + ((1 - headP) * -14).toFixed(2) + "px, 0)";
+    }
+
+    var axisP = v6 ? v6.beat(p, 0.02, 0.34, v6.easeOutExpo) : easeOutCubic(clamp01(p / 0.34));
     var axisLine = document.getElementById("centerAxisLine");
-    if (axisLine) {
+    var axisTip = document.getElementById("centerAxisTip");
+    if (v6 && typeof v6.drawSvgPath === "function" && axisLine) {
+      v6.drawSvgPath(axisLine, axisP, { fallbackLength: AXIS_LEN, tipEl: axisTip });
+      if (axisTip) {
+        axisTip.style.opacity = (axisP > 0.02 && axisP < 0.98 ? 0.92 : 0).toFixed(3);
+      }
+    } else if (axisLine) {
       axisLine.style.strokeDasharray = String(AXIS_LEN);
       axisLine.style.strokeDashoffset = (AXIS_LEN * (1 - axisP)).toFixed(2);
     }
 
     var badge = document.getElementById("centerBadge");
     if (badge) {
-      var bP = easeOutCubic(clamp01((p - 0.12) / 0.22));
-      badge.style.opacity = bP.toFixed(3);
-      badge.style.transform = "scale(" + (0.78 + 0.22 * bP).toFixed(4) + ")";
+      var bP = v6 ? v6.beat(p, 0.12, 0.34, v6.springOut) : easeOutCubic(clamp01((p - 0.12) / 0.22));
+      var badgePulse = 1 + 0.025 * Math.sin(p * Math.PI * 3);
+      badge.style.opacity = clamp01(bP).toFixed(3);
+      badge.style.transform = "scale(" + ((0.76 + 0.24 * bP) * badgePulse).toFixed(4) + ")";
     }
 
-    // Sol ve sağ sütunlar merkezden iki yana simetrik açılır
-    var colP = easeOutCubic(clamp01((p - 0.08) / 0.28));
+    // Perde 1–2: Sol ve sağ sütunlar yay fizikli simetrik açılış + 3D iç eğim
+    var colP = v6 ? v6.beat(p, 0.08, 0.36, v6.springOut) : easeOutCubic(clamp01((p - 0.08) / 0.28));
     var leftCol = document.getElementById("leftCol");
     var rightCol = document.getElementById("rightCol");
+    var driftTilt = 0.55 * Math.sin(p * Math.PI * 2);
     if (leftCol) {
-      leftCol.style.opacity = colP.toFixed(3);
-      leftCol.style.transform = "translate3d(" + (-(1 - colP) * 32).toFixed(2) + "px, 0, 0)";
+      leftCol.style.opacity = clamp01(colP).toFixed(3);
+      leftCol.style.transform =
+        "perspective(1200px) translate3d(" + (-(1 - colP) * 34).toFixed(2) + "px, 0, 0) rotateY(" + (1.2 + driftTilt).toFixed(3) + "deg)";
     }
     if (rightCol) {
-      rightCol.style.opacity = colP.toFixed(3);
-      rightCol.style.transform = "translate3d(" + ((1 - colP) * 32).toFixed(2) + "px, 0, 0)";
+      rightCol.style.opacity = clamp01(colP).toFixed(3);
+      rightCol.style.transform =
+        "perspective(1200px) translate3d(" + ((1 - colP) * 34).toFixed(2) + "px, 0, 0) rotateY(" + (-1.2 - driftTilt).toFixed(3) + "deg)";
     }
 
-    // 3'er madde sırayla simetrik belirir
+    // Perde 2 (25–72%): 3'er madde yay fizikli simetrik kademeli belirme
     for (var i = 0; i < 3; i++) {
-      var itemStart = 0.16 + i * 0.12;
-      var itemP = easeOutCubic(clamp01((p - itemStart) / 0.18));
+      var itemStart = 0.18 + i * 0.13;
+      var itemP = v6 ? v6.beat(p, itemStart, itemStart + 0.20, v6.springOut) : easeOutCubic(clamp01((p - itemStart) / 0.18));
+      var alpha = clamp01(itemP).toFixed(3);
       if (leftItemEls[i]) {
-        leftItemEls[i].style.opacity = itemP.toFixed(3);
-        leftItemEls[i].style.transform = "translate3d(" + (-(1 - itemP) * 18).toFixed(2) + "px, 0, 0)";
+        leftItemEls[i].style.opacity = alpha;
+        leftItemEls[i].style.transform = "translate3d(" + (-(1 - itemP) * 20).toFixed(2) + "px, 0, 0)";
       }
       if (rightItemEls[i]) {
-        rightItemEls[i].style.opacity = itemP.toFixed(3);
-        rightItemEls[i].style.transform = "translate3d(" + ((1 - itemP) * 18).toFixed(2) + "px, 0, 0)";
+        rightItemEls[i].style.opacity = alpha;
+        rightItemEls[i].style.transform = "translate3d(" + ((1 - itemP) * 20).toFixed(2) + "px, 0, 0)";
       }
     }
 
-    // Sahnenin ikinci yarısında alt sentez / kırılma özeti şeridi odaklanır
-    var synthP = easeOutCubic(clamp01((p - 0.48) / 0.24));
+    // Perde 3 (52–100%): Alt sentez şeridi yay fizikli zirve odak
+    var synthP = v6 ? v6.beat(p, 0.50, 0.76, v6.springOut) : easeOutCubic(clamp01((p - 0.48) / 0.24));
     var synth = document.getElementById("synthesisStrip");
     if (synth) {
-      synth.style.opacity = (0.18 + 0.82 * synthP).toFixed(3);
-      synth.style.transform = "translate3d(0, " + ((1 - synthP) * 20).toFixed(2) + "px, 0)";
+      synth.style.opacity = (0.16 + 0.84 * clamp01(synthP)).toFixed(3);
+      synth.style.transform = "translate3d(0, " + ((1 - synthP) * 22).toFixed(2) + "px, 0)";
+    }
+
+    var atmoCanvas = document.getElementById("vsAtmoCanvas");
+    if (v6 && typeof v6.renderAtmosphere === "function" && atmoCanvas) {
+      v6.renderAtmosphere(atmoCanvas, t, activeMood, { duration: dur, intensity: 0.72 });
     }
 
     if (typeof window.__CINEMA_V5_TICK === "function") {
@@ -473,6 +528,5 @@
   window.setTime(0, 6.0);
 })();
 </script>
-<script src="../cinema_v5_runtime.js"></script>
 </body>
 </html>

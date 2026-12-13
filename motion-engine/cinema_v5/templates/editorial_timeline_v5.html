@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr" data-cinema-v5="1">
+<html lang="tr" data-cinema-v5="1" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Editoryal Kronoloji v5 — Sinema v5 Evrensel Şablon</title>
+<title>Editoryal Kronoloji v6 — Sinema v6 Evrensel Şablon</title>
 <link rel="stylesheet" href="../cinema_v5_kit.css" />
+<script src="../cinema_v5_runtime.js"></script>
 <style>
   html, body {
     margin: 0;
@@ -14,19 +15,29 @@
     background: #080b11;
   }
 
+  .tl-3d-rig {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transform-style: preserve-3d;
+    will-change: transform;
+  }
+
   .tl-bg-grid {
     position: absolute;
     inset: 0;
     background:
-      radial-gradient(ellipse 70% 62% at 24% 32%, rgba(217, 160, 67, 0.12) 0%, transparent 64%),
-      radial-gradient(ellipse 68% 64% at 78% 64%, rgba(62, 92, 134, 0.16) 0%, transparent 66%);
+      radial-gradient(ellipse 70% 62% at 24% 32%, rgba(217, 160, 67, 0.14) 0%, transparent 64%),
+      radial-gradient(ellipse 68% 64% at 78% 64%, rgba(62, 92, 134, 0.18) 0%, transparent 66%);
   }
 
   .tl-arch-svg {
     width: 100%;
     height: 100%;
     display: block;
-    opacity: 0.42;
+    opacity: 0.44;
   }
 
   .tl-header {
@@ -34,6 +45,7 @@
     justify-content: space-between;
     align-items: flex-end;
     gap: 40px;
+    will-change: transform, opacity;
   }
 
   .tl-header-meta {
@@ -45,7 +57,7 @@
     display: inline-block;
     padding: 8px 16px;
     border: 1px solid var(--cv5-hairline);
-    background: rgba(12, 16, 24, 0.72);
+    background: rgba(12, 16, 24, 0.76);
     font-family: var(--cv5-font-mono);
     font-size: 17px;
     letter-spacing: 0.16em;
@@ -54,8 +66,8 @@
 
   .tl-track-section {
     position: relative;
-    margin: 28px 0 24px;
-    padding: 24px 0 18px;
+    margin: 26px 0 22px;
+    padding: 22px 0 16px;
   }
 
   .tl-axis-wrap {
@@ -80,7 +92,21 @@
     height: 4px;
     width: 0%;
     background: linear-gradient(90deg, rgba(217, 160, 67, 0.35) 0%, #f5cd78 88%, #fff3d2 100%);
-    box-shadow: 0 0 18px rgba(245, 205, 120, 0.56);
+    box-shadow: 0 0 18px rgba(245, 205, 120, 0.62);
+  }
+
+  .tl-axis-head-glow {
+    position: absolute;
+    top: 68px;
+    left: 0%;
+    width: 18px;
+    height: 18px;
+    margin-left: -9px;
+    border-radius: 50%;
+    background: radial-gradient(circle, #fff8de 0%, #f5cd78 45%, rgba(217, 160, 67, 0) 75%);
+    box-shadow: 0 0 18px rgba(245, 205, 120, 0.9);
+    pointer-events: none;
+    z-index: 5;
   }
 
   .tl-nodes {
@@ -95,6 +121,7 @@
     position: relative;
     padding-top: 98px;
     opacity: 0.36;
+    will-change: transform, opacity;
   }
 
   .tl-node.is-active {
@@ -114,7 +141,7 @@
 
   .tl-node.is-active .tl-node-dot {
     background: var(--cv5-accent-bright);
-    box-shadow: 0 0 0 8px rgba(217, 160, 67, 0.20), 0 0 24px rgba(245, 205, 120, 0.65);
+    box-shadow: 0 0 0 8px rgba(217, 160, 67, 0.22), 0 0 26px rgba(245, 205, 120, 0.72);
   }
 
   .tl-node-year {
@@ -126,6 +153,7 @@
     font-weight: 700;
     letter-spacing: 0.10em;
     color: var(--cv5-accent-bright);
+    font-variant-numeric: tabular-nums;
   }
 
   .tl-node-title {
@@ -149,6 +177,7 @@
     grid-template-columns: 1.45fr 0.85fr;
     gap: 28px;
     align-items: stretch;
+    will-change: transform, opacity;
   }
 
   .tl-spotlight-card {
@@ -193,6 +222,10 @@
     padding: 26px 30px;
   }
 
+  .tl-metric-card .cv5-stat-value {
+    font-variant-numeric: tabular-nums;
+  }
+
   .tl-metric-note {
     font-size: 18px;
     line-height: 1.42;
@@ -202,7 +235,7 @@
 </style>
 </head>
 <body>
-  <div id="stage" class="cv5-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="68" data-cam-pan-y="16" data-cam-zoom="0.042">
+  <div id="stage" class="cv5-stage cv6-3d-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="68" data-cam-pan-y="16" data-cam-zoom="0.042">
     <!-- Derinlik Katmanı 1 (0.15): Arşivsel koordinat ve derinlik arka planı (Rack-Focus BG) -->
     <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.5">
       <div class="tl-bg-grid"></div>
@@ -234,63 +267,68 @@
       </svg>
     </div>
 
-    <!-- Derinlik Katmanı 3 (0.80): Editoryal Kronoloji ve %8 Güvenli Çerçeve -->
+    <!-- Derinlik Katmanı 3 (0.80): Editoryal Kronoloji ve %8 Güvenli Çerçeve + 3D Kamera Nefesi -->
     <div class="cv5-layer" data-depth="0.80">
       <div class="cv5-safe-area">
-        <header class="tl-header">
-          <div>
-            <div id="eyebrow" class="cv5-eyebrow">KRONOLOJİK İNCELEME · DÖNÜM NOKTALARI</div>
-            <h1 id="mainTitle" class="cv5-title">İnsanlık Hafızasını Değiştiren Kırılmalar</h1>
-          </div>
-          <div class="tl-header-meta">
-            <span id="eraTag" class="tl-era-tag">M.Ö. 3200 — 1969</span>
-          </div>
-        </header>
+        <div id="tl3dRig" class="tl-3d-rig">
+          <header id="tlHeader" class="tl-header">
+            <div>
+              <div id="eyebrow" class="cv5-eyebrow">KRONOLOJİK İNCELEME · DÖNÜM NOKTALARI</div>
+              <h1 id="mainTitle" class="cv5-title">İnsanlık Hafızasını Değiştiren Kırılmalar</h1>
+            </div>
+            <div class="tl-header-meta">
+              <span id="eraTag" class="tl-era-tag cv6-specular">M.Ö. 3200 — 1969</span>
+            </div>
+          </header>
 
-        <section class="tl-track-section">
-          <div class="cv5-ruler" id="rulerBar">
-            <span class="cv5-ruler-tick">I. EVRE</span>
-            <span class="cv5-ruler-tick">II. EVRE</span>
-            <span class="cv5-ruler-tick">III. EVRE</span>
-            <span class="cv5-ruler-tick">IV. EVRE</span>
-          </div>
+          <section class="tl-track-section">
+            <div class="cv5-ruler" id="rulerBar">
+              <span class="cv5-ruler-tick">I. EVRE</span>
+              <span class="cv5-ruler-tick">II. EVRE</span>
+              <span class="cv5-ruler-tick">III. EVRE</span>
+              <span class="cv5-ruler-tick">IV. EVRE</span>
+            </div>
 
-          <div class="tl-axis-wrap">
-            <div class="tl-axis-line-bg"></div>
-            <div id="axisFill" class="tl-axis-line-fill"></div>
-            <div id="nodesGrid" class="tl-nodes"></div>
-          </div>
-        </section>
+            <div class="tl-axis-wrap">
+              <div class="tl-axis-line-bg"></div>
+              <div id="axisFill" class="tl-axis-line-fill"></div>
+              <div id="axisHeadGlow" class="tl-axis-head-glow"></div>
+              <div id="nodesGrid" class="tl-nodes"></div>
+            </div>
+          </section>
 
-        <!-- Derinlik Katmanı 4 (1.0): Ön plan Rack-Focus vurgu kartı -->
-        <section class="tl-spotlight-grid cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.6">
-          <article class="cv5-editorial-card cv5-contact-shadow tl-spotlight-card">
-            <div id="spotlightKicker" class="tl-spotlight-kicker">ODAK DÖNÜM NOKTASI</div>
-            <h2 id="spotlightHeadline" class="tl-spotlight-headline">Bilginin Kalıcı Hale Gelmesi</h2>
-            <p id="spotlightBody" class="tl-spotlight-body">
-              Sözlü geleneğin ötesine geçen kayıt teknikleri, kuşaklar arası hafızayı ve bilimsel birikimi hızlandırdı.
-            </p>
-          </article>
-          <aside class="tl-metric-card cv5-contact-shadow">
-            <div id="metricLabel" class="cv5-stat-label">KAPSAYICI DÖNEM</div>
-            <div id="metricValue" class="cv5-stat-value">5.169 Yıl</div>
-            <div class="cv5-divider"></div>
-            <p id="metricNote" class="tl-metric-note">
-              Kil tabletten küresel ağa uzanan kesintisiz bilgi aktarımı.
-            </p>
-          </aside>
-        </section>
+          <!-- Derinlik Katmanı 4 (1.0): Ön plan Rack-Focus vurgu kartı -->
+          <section id="tlSpotlightGrid" class="tl-spotlight-grid cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.6">
+            <article class="cv5-editorial-card cv5-contact-shadow cv6-specular tl-spotlight-card">
+              <div id="spotlightKicker" class="tl-spotlight-kicker">ODAK DÖNÜM NOKTASI</div>
+              <h2 id="spotlightHeadline" class="tl-spotlight-headline">Bilginin Kalıcı Hale Gelmesi</h2>
+              <p id="spotlightBody" class="tl-spotlight-body">
+                Sözlü geleneğin ötesine geçen kayıt teknikleri, kuşaklar arası hafızayı ve bilimsel birikimi hızlandırdı.
+              </p>
+            </article>
+            <aside class="tl-metric-card cv5-contact-shadow cv6-specular">
+              <div id="metricLabel" class="cv5-stat-label">KAPSAYICI DÖNEM</div>
+              <div id="metricValue" class="cv5-stat-value">5.169 Yıl</div>
+              <div class="cv5-divider"></div>
+              <p id="metricNote" class="tl-metric-note">
+                Kil tabletten küresel ağa uzanan kesintisiz bilgi aktarımı.
+              </p>
+            </aside>
+          </section>
+        </div>
       </div>
     </div>
 
-    <!-- Derinlik Katmanı 4 (1.0): Ön plan atmosferik ışık hüzmesi & deterministik toz zerreleri -->
+    <!-- Derinlik Katmanı 4 (1.0): Ön plan atmosferik ışık hüzmesi & Sinema v6 deterministik toz -->
     <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
       <div class="cv5-light-shaft"></div>
-      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="28"></canvas>
+      <canvas id="tlAtmoCanvas" class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="28" data-cv6-mood="golden"></canvas>
     </div>
 
+    <div class="cv6-anamorphic-streak"></div>
     <div class="cv5-vignette"></div>
     <div class="cv5-grain"></div>
+    <div class="cv6-gate-breathe"></div>
   </div>
 
 <script>
@@ -336,9 +374,30 @@
 
   var activeData = DEFAULT_DATA;
   var nodeEls = [];
+  var nodeYearMeta = [];
+  var metricMeta = null;
+  var activeMood = "golden";
 
   function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
   function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+
+  function parseNumericToken(rawStr) {
+    var s = String(rawStr || "");
+    var m = s.match(/^(.*?)(\d{1,3}(?:\.\d{3})+|\d+)(.*)$/);
+    if (!m) return null;
+    var tok = m[2];
+    var hasDot = /\d\.\d{3}/.test(tok);
+    var num = parseInt(tok.replace(/\./g, ""), 10);
+    if (!isFinite(num) || num <= 0) return null;
+    return { prefix: m[1] || "", suffix: m[3] || "", target: num, hasDot: hasDot, original: s };
+  }
+
+  function formatNumeric(meta, val) {
+    var rounded = Math.round(val);
+    var out = String(rounded);
+    if (meta.hasDot) out = out.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+    return meta.prefix + out + meta.suffix;
+  }
 
   function renderDom(data) {
     activeData = Object.assign({}, DEFAULT_DATA, data || {});
@@ -358,10 +417,16 @@
     setText("metricValue", activeData.metricValue);
     setText("metricNote", activeData.metricNote);
 
+    metricMeta = parseNumericToken(activeData.metricValue);
+    activeMood = (window.CinemaV6 && typeof window.CinemaV6.resolveMood === "function")
+      ? window.CinemaV6.resolveMood(activeData.mood || activeData.lightingTone || "golden")
+      : "golden";
+
     var grid = document.getElementById("nodesGrid");
     if (!grid) return;
     grid.innerHTML = "";
     nodeEls = [];
+    nodeYearMeta = [];
 
     for (var i = 0; i < activeData.events.length; i++) {
       var ev = activeData.events[i];
@@ -372,11 +437,13 @@
         '<div class="tl-node-dot"></div>' +
         '<h3 class="tl-node-title"></h3>' +
         '<p class="tl-node-desc"></p>';
-      node.querySelector(".tl-node-year").textContent = String(ev.year || "");
+      var yearEl = node.querySelector(".tl-node-year");
+      yearEl.textContent = String(ev.year || "");
       node.querySelector(".tl-node-title").textContent = String(ev.title || "");
       node.querySelector(".tl-node-desc").textContent = String(ev.desc || "");
       grid.appendChild(node);
       nodeEls.push(node);
+      nodeYearMeta.push({ el: yearEl, parsed: parseNumericToken(ev.year) });
     }
   }
 
@@ -386,24 +453,65 @@
   };
 
   window.setTime = function (t, duration) {
+    var v6 = window.CinemaV6;
     var dur = Math.max(0.5, Number(duration) || 6.0);
     var p = clamp01((Number(t) || 0) / dur);
-    var fill = document.getElementById("axisFill");
-    if (fill) {
-      var fillPct = easeOutCubic(clamp01(p / 0.88)) * 100;
-      fill.style.width = fillPct.toFixed(2) + "%";
+
+    // 3D yumuşak kamera nefesi (ekran asla donuk kalmaz)
+    var rig = document.getElementById("tl3dRig");
+    if (v6 && typeof v6.camera3D === "function" && rig) {
+      v6.camera3D(rig, t, "orbital_drift", 0.55, dur);
     }
 
+    // Perde 1 (0–25%): Başlık açılışı
+    var headP = v6 ? v6.beat(p, 0.0, 0.22, v6.easeOutExpo) : easeOutCubic(clamp01(p / 0.22));
+    var headerEl = document.getElementById("tlHeader");
+    if (headerEl) {
+      headerEl.style.opacity = (0.15 + 0.85 * headP).toFixed(3);
+      headerEl.style.transform = "translate3d(0, " + ((1 - headP) * -14).toFixed(2) + "px, 0)";
+    }
+
+    // Perde 2 (8–82%): Altın zaman ekseni ilerleyişi + parlayan öncü nokta
+    var fillP = v6 ? v6.beat(p, 0.04, 0.86, v6.easeInOutCubic) : easeOutCubic(clamp01(p / 0.88));
+    var fillPct = fillP * 100;
+    var fill = document.getElementById("axisFill");
+    if (fill) {
+      fill.style.width = fillPct.toFixed(2) + "%";
+    }
+    var headGlow = document.getElementById("axisHeadGlow");
+    if (headGlow) {
+      headGlow.style.left = fillPct.toFixed(2) + "%";
+      headGlow.style.opacity = (fillP > 0.01 ? 0.92 : 0).toFixed(3);
+    }
+
+    // Yay fizikli (springOut) kademeli dönüm noktası açılışı + countUp tarihler
     var count = Math.max(1, nodeEls.length);
     var activeIdx = Math.min(count - 1, Math.floor(p * count * 1.05));
     for (var i = 0; i < nodeEls.length; i++) {
-      var revealStart = (i / count) * 0.72;
-      var localP = easeOutCubic(clamp01((p - revealStart) / 0.18));
+      var revealStart = 0.06 + (i / count) * 0.68;
+      var localSpring = v6 ? v6.beat(p, revealStart, revealStart + 0.20, v6.springOut) : easeOutCubic(clamp01((p - revealStart) / 0.18));
+      var localAlpha = clamp01(localSpring);
       var node = nodeEls[i];
       if (i <= activeIdx) node.classList.add("is-active");
       else node.classList.remove("is-active");
-      node.style.opacity = (0.28 + 0.72 * localP).toFixed(3);
-      node.style.transform = "translate3d(0, " + ((1 - localP) * 18).toFixed(2) + "px, 0)";
+      node.style.opacity = (0.28 + 0.72 * localAlpha).toFixed(3);
+      node.style.transform = "translate3d(0, " + ((1 - localSpring) * 20).toFixed(2) + "px, 0)";
+
+      var ym = nodeYearMeta[i];
+      if (v6 && typeof v6.countUp === "function" && ym && ym.el && ym.parsed) {
+        var fromYear = Math.max(0, Math.round(ym.parsed.target * 0.82));
+        ym.el.textContent = v6.countUp(p, revealStart, revealStart + 0.18, fromYear, ym.parsed.target, function (val) {
+          return formatNumeric(ym.parsed, val);
+        });
+      }
+    }
+
+    // Perde 2–3: Alt odak kartı ve büyük metrikte countUp
+    var spotP = v6 ? v6.beat(p, 0.18, 0.42, v6.springOut) : easeOutCubic(clamp01((p - 0.18) / 0.24));
+    var spotGrid = document.getElementById("tlSpotlightGrid");
+    if (spotGrid) {
+      spotGrid.style.opacity = (0.25 + 0.75 * clamp01(spotP)).toFixed(3);
+      spotGrid.style.transform = "translate3d(0, " + ((1 - spotP) * 18).toFixed(2) + "px, 0)";
     }
 
     var currentEv = activeData.events[activeIdx] || activeData.events[0];
@@ -416,6 +524,20 @@
       if (body) body.textContent = String(currentEv.spotlightBody || currentEv.desc || "");
     }
 
+    if (v6 && typeof v6.countUp === "function" && metricMeta) {
+      var mv = document.getElementById("metricValue");
+      if (mv) {
+        mv.textContent = v6.countUp(p, 0.22, 0.78, 0, metricMeta.target, function (val) {
+          return formatNumeric(metricMeta, val);
+        });
+      }
+    }
+
+    var atmoCanvas = document.getElementById("tlAtmoCanvas");
+    if (v6 && typeof v6.renderAtmosphere === "function" && atmoCanvas) {
+      v6.renderAtmosphere(atmoCanvas, t, activeMood, { duration: dur, intensity: 0.76 });
+    }
+
     if (typeof window.__CINEMA_V5_TICK === "function") {
       window.__CINEMA_V5_TICK(t, dur);
     }
@@ -425,6 +547,5 @@
   window.setTime(0, 6.0);
 })();
 </script>
-<script src="../cinema_v5_runtime.js"></script>
 </body>
 </html>

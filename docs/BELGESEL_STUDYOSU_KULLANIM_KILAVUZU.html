@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.7.7)</title>
+  <title>Belgesel Stüdyosu v2 — Resimli &amp; İnteraktif Bilge Kullanım Kılavuzu (v4.8.0)</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -510,13 +510,13 @@
         <div class="brand-mark" aria-hidden="true">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu v2</h1>
-          <p>Bilge Kullanım Kılavuzu · v4.7.7</p>
+          <p>Bilge Kullanım Kılavuzu · v4.8.0</p>
         </div>
       </div>
 
       <div class="toc-group-label">Ana Bölümler</div>
       <nav class="toc" id="tocNav">
-        <a href="#v470-yenilikler">✨ v4.7.7 Yenilikleri &amp; Sade Arayüz</a>
+        <a href="#v470-yenilikler">✨ v4.8.0 Motion Engine v6 &amp; Yenilikler</a>
         <a href="#v470-ses-senkron">🎯 0-Kota Akıllı Ses Senkronizasyonu</a>
         <a href="#v470-coklu-proje">📁 Çoklu Proje &amp; Anti-Suspend Zırhı</a>
         <a href="#v470-arayuz-haritasi">🧭 Sadeleştirilmiş Arayüz Haritası</a>
@@ -541,7 +541,7 @@
       </nav>
 
       <div class="offline-pill">
-        <strong>%100 Çevrimdışı &amp; Güvenli · v4.7.7</strong><br />
+        <strong>%100 Çevrimdışı &amp; Güvenli · v4.8.0</strong><br />
         Dış CDN veya internet bağlantısı gerektirmez. Ana uygulamada üst çubuktaki <strong>📖 Kılavuz</strong> düğmesiyle tek tıkla açılır.
       </div>
     </aside>
@@ -562,7 +562,7 @@
 
       <!-- Hero -->
       <header class="hero">
-        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.7.7 "İmkânsızı İste" Yönetmen Rehberi</div>
+        <div class="hero-kicker">Belgesel Stüdyosu v2 · v4.8.0 Motion Engine v6 Yönetmen Rehberi</div>
         <h2>Sıfırdan Milyonluk YouTube Belgeseline: Kaybolmadan İlerleyen Bilge Rehber</h2>
         <p>
           Bu kılavuz, tek başınıza sinematik kalitede, dönemine sadık, yayın standardında (<code>-14.0 LUFS</code>,
@@ -576,11 +576,22 @@
         </div>
       </header>
 
-      <!-- v4.7.7 Yenilikleri — İmkânsızı İste -->
+      <!-- v4.8.0 Yenilikleri — Motion Engine v6 -->
       <section class="chapter searchable" id="v470-yenilikler">
         <div class="chapter-head">
-          <span class="chapter-badge">v4.7.7</span>
-          <h2>"İmkânsızı İste" Sürümü: Çift Yönlü Önizleme↔Sahne Kaydırma, Sahne Bazlı 🔊 SFX Kontrolü, Sıfır-Kararmalı Geçişler &amp; Zırhlı Render</h2>
+          <span class="chapter-badge">v4.8.0</span>
+          <h2>Motion Engine v6: 3D Kamera Rigi, Çok-Vuruşlu Koreografi, Atmosfer Motoru &amp; Zırhlı Render</h2>
+        </div>
+
+        <div class="card searchable" style="margin-bottom:18px;border-color:rgba(217,155,38,0.45);background:linear-gradient(145deg,rgba(24,34,53,0.96),rgba(17,24,38,0.94));">
+          <h3>🎬 0. Motion Engine v6 &amp; <code>CinemaV6</code> Çekirdeği (<code>v4.8.0</code>)</h3>
+          <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
+            <li><strong>3D Kamera Rigi (<code>CinemaV6.camera3D</code>):</strong> <code>perspective(1400px)</code> üzerinde pürüzsüz kosinüs eğrili 5 evrensel sinema hareketi (<code>dolly_push</code>, <code>orbital_drift</code>, <code>aerial_tilt</code>, <code>doc_sweep</code>, <code>dramatic_reveal</code>) ile hiçbir sahne donuk kalmaz.</li>
+            <li><strong>Çok-Vuruşlu 3-Perdeli Koreografi &amp; Yay Fiziği:</strong> <code>easeOutExpo</code>, <code>easeInOutCubic</code>, <code>springOut</code>, <code>beat(p, start, end)</code> ve sayısal tarih/istatistiklerde akıcı <code>countUp</code> ile <code>0–25%</code> açılış → <code>25–72%</code> kamera kayışı &amp; ikinci kanıt → <code>72–100%</code> zirve odak akışı.</li>
+            <li><strong>%100 Deterministik Atmosfer &amp; Hacimsel Işık Motoru (<code>renderAtmosphere</code>):</strong> <code>0 Math.random()</code> ile 5 sinematik atmosfer (<code>golden</code> altın toz, <code>ember</code> yükselen kıvılcım, <code>storm</code> hareketli sis, <code>archival</code> müze spot ışığı, <code>cosmos</code> paralaks yıldız alanı) dönem/ışık tonuna göre otomatik eşlenir.</li>
+            <li><strong>3D Belge, Rota &amp; Editoryal Şablon Yükseltmesi:</strong> <code>living_photo</code>, <code>parallax_stage</code>, 3D eğimli fosforlu-kalem + spot ışıklı <code>highlighter_doc</code>, parlayan uçlu &amp; konsantrik varış halkalı <code>route_map</code> / <code>editorial_map_v5</code>, <code>timeline_bar</code> / <code>editorial_timeline_v5</code>, <code>split_compare</code> / <code>versus_split_v5</code>, <code>photo_callout_v5</code> ve <code>horizon_silhouette_v5</code> %100 geriye dönük uyumlu biçimde Sinema v6'ya yükseltildi.</li>
+            <li><strong><code>CinemaV6</code> Destekli <code>custom_html</code> Yönetmeni:</strong> <code>cinema_v5_injector.mjs</code> ve <code>render_motion.py</code> tüm <code>custom_html</code> sahnelerine <code>window.CinemaV6</code> çekirdeğini çevrimdışı otomatik enjekte eder (0 CDN, 0 ilkel 2D insan/hayvan çizimi).</li>
+          </ul>
         </div>
 
         <div class="grid-2" id="v470-coklu-proje">
@@ -1392,11 +1403,11 @@
         </div>
 
         <div class="card searchable">
-          <h3>🗺️ Sürüm Durumu &amp; Sıradaki Üretim Hedefleri (v4.7.7)</h3>
+          <h3>🗺️ Sürüm Durumu &amp; Sıradaki Üretim Hedefleri (v4.8.0)</h3>
           <ul style="margin:6px 0 0 18px;padding:0;color:#cbd5e1;">
-            <li><strong>Tamamlanan (v4.5 → v4.7.7):</strong> <strong>Çift Yönlü Önizleme↔Sahne Kaydırma, Çakışmasız <code>TopBar</code> &amp; Kompakt Sahne Bazlı <code>🔊 SFX</code> Kontrolü</strong> (önizleme <code>#Sahne</code> rozeti → sahne kartına altın odakla kaydırma; sahne <code>▶</code> → önizlemeye kaydırma; sahne kartı üzerinden otomatik SFX görme, <code>🔇</code> susturma ve <code>sfx-library/</code> ön-dinlemeli ses değiştirme; <code>⚡ Hızlı Lokal Ön-Tarama</code> <code>Duraklama OK</code> eşitliği), <strong>Sıfır-Kararmalı Sahne Geçişleri &amp; Uzun Belgesel Geçiş Müfettişi</strong> (<code>fadeblack → fade 0.75s</code> + çift <code>is_chapter_start</code> düzeltmesi + dış video siyah baş/son uç kırpıcısı + 15–60 dk için <code>scale=160:90</code> &amp; dinamik zaman aşımı + dürüst <code>geçiş taraması atlandı</code> kalkanı), Çoklu Proje Stüdyosu (<code>📁 Projeler</code> + <code>✓ Final MP4</code>), ana uygulama içi tek tık <strong>📖 Kılavuz</strong> görüntüleyici (<code>/api/manual</code>), <strong>0-Kota Otomatik İçerik &amp; Kanıt Özeti Beslemeli Evrensel Yayın Paketi</strong> (<code>06_youtube_packager.md</code> v4.7.4 · Kutuplaşma Kalkanı · <strong>💬 Sabitlenecek İlk Yorum</strong>), sunucu-tarafı 3× paralel toplu animasyon, 3 katmanlı Windows Anti-Suspend zırhı (<code>PowerRequestExecutionRequired</code> + <code>EcoQoS-OFF</code> + 35 sn <code>NtResumeProcess</code>), <code>h264_qsv Q22</code> ideal YouTube bit hızı, <strong>0-Kota SHA-256 + <code>living_photo</code> + Çapraz-Format <code>dHash</code> (JPG↔MP4) Duble Medya Kalkanı</strong> (<code>duplicate_media</code> + arama filtresi + <code>HTTP 409</code>), proje kökü <code>belgesel_1080p.mp4</code> QA yol hizalaması &amp; <strong>0-Kota Final MP4 Duraklama Bütçesi (Intro + Bölüm Nefesi) Doğrulaması</strong>, Taş/Kabartma/Anıt/İnfografik Event-SFX kalkanı, süreye göre 3/4/5 YouTube CTA, <strong>0-Kota Akıllı Ses Değiştirme &amp; Yeniden Senkronizasyon Motoru</strong> ve <strong>Sadeleştirilmiş 4 Kahraman Eylemli Stüdyo Arayüzü</strong>.</li>
+            <li><strong>Tamamlanan (v4.5 → v4.8.0):</strong> <strong>Motion Engine v6 (<code>v4.8.0</code>)</strong> (<code>window.CinemaV6</code> 3D kamera rigi, çok-vuruşlu 3-perdeli koreografi + <code>springOut</code>/<code>countUp</code>, 5 modlu <code>0 Math.random()</code> atmosfer/hacimsel ışık motoru, 3D eğimli spot ışıklı <code>highlighter_doc</code>, parlayan uçlu &amp; konsantrik halkalı <code>route_map</code>/<code>editorial_map_v5</code>, 11 çekirdek/editoryal şablon yükseltmesi ve <code>CinemaV6</code> destekli <code>custom_html</code> yönetmeni), <strong>Çift Yönlü Önizleme↔Sahne Kaydırma, Çakışmasız <code>TopBar</code> &amp; Kompakt Sahne Bazlı <code>🔊 SFX</code> Kontrolü (<code>v4.7.7</code>)</strong> (önizleme <code>#Sahne</code> rozeti → sahne kartına altın odakla kaydırma; sahne <code>▶</code> → önizlemeye kaydırma; sahne kartı üzerinden otomatik SFX görme, <code>🔇</code> susturma ve <code>sfx-library/</code> ön-dinlemeli ses değiştirme; <code>⚡ Hızlı Lokal Ön-Tarama</code> <code>Duraklama OK</code> eşitliği), <strong>Sıfır-Kararmalı Sahne Geçişleri &amp; Uzun Belgesel Geçiş Müfettişi</strong> (<code>fadeblack → fade 0.75s</code> + çift <code>is_chapter_start</code> düzeltmesi + dış video siyah baş/son uç kırpıcısı + 15–60 dk için <code>scale=160:90</code> &amp; dinamik zaman aşımı + dürüst <code>geçiş taraması atlandı</code> kalkanı), Çoklu Proje Stüdyosu (<code>📁 Projeler</code> + <code>✓ Final MP4</code>), ana uygulama içi tek tık <strong>📖 Kılavuz</strong> görüntüleyici (<code>/api/manual</code>), <strong>0-Kota Otomatik İçerik &amp; Kanıt Özeti Beslemeli Evrensel Yayın Paketi</strong> (<code>06_youtube_packager.md</code> v4.7.4 · Kutuplaşma Kalkanı · <strong>💬 Sabitlenecek İlk Yorum</strong>), sunucu-tarafı 3× paralel toplu animasyon, 3 katmanlı Windows Anti-Suspend zırhı (<code>PowerRequestExecutionRequired</code> + <code>EcoQoS-OFF</code> + 35 sn <code>NtResumeProcess</code>), <code>h264_qsv Q22</code> ideal YouTube bit hızı, <strong>0-Kota SHA-256 + <code>living_photo</code> + Çapraz-Format <code>dHash</code> (JPG↔MP4) Duble Medya Kalkanı</strong> (<code>duplicate_media</code> + arama filtresi + <code>HTTP 409</code>), proje kökü <code>belgesel_1080p.mp4</code> QA yol hizalaması &amp; <strong>0-Kota Final MP4 Duraklama Bütçesi (Intro + Bölüm Nefesi) Doğrulaması</strong>, Taş/Kabartma/Anıt/İnfografik Event-SFX kalkanı, süreye göre 3/4/5 YouTube CTA, <strong>0-Kota Akıllı Ses Değiştirme &amp; Yeniden Senkronizasyon Motoru</strong> ve <strong>Sadeleştirilmiş 4 Kahraman Eylemli Stüdyo Arayüzü</strong>.</li>
             <li><strong>Sıradaki Adım 1:</strong> Göbeklitepe Altın Final Render + <strong>📦 Yayın Paketi</strong>.</li>
-            <li><strong>Sıradaki Adım 2:</strong> Sıfırdan yeni belgesel — <em>«Baal kimdir, Baal'e nasıl iman edilirdi?»</em> (<code>v4.7.7</code> tam otonom akışıyla).</li>
+            <li><strong>Sıradaki Adım 2:</strong> Sıfırdan yeni belgesel — <em>«Baal kimdir, Baal'e nasıl iman edilirdi?»</em> (<code>v4.8.0</code> Motion Engine v6 tam otonom akışıyla).</li>
           </ul>
         </div>
       </section>
@@ -1612,7 +1623,7 @@
       </section>
 
       <footer style="margin-top:44px;padding-top:18px;border-top:1px solid var(--border-subtle);display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--muted);">
-        <span>🎬 Belgesel Stüdyosu v2 · <strong>v4.7.7</strong> "İmkânsızı İste" Sürümü</span>
+        <span>🎬 Belgesel Stüdyosu v2 · <strong>v4.8.0</strong> Motion Engine v6 Sürümü</span>
         <span>%100 Çevrimdışı Rehber · 0 Harici CDN · Broadcast -14.0 LUFS &amp; 0.000s Zero-Drift</span>
       </footer>
     </main>

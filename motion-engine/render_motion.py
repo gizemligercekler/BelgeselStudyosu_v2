@@ -534,6 +534,7 @@ CINEMA_V5_KIT_CSS_PATH = CINEMA_V5_DIR / "cinema_v5_kit.css"
 CINEMA_V5_RUNTIME_JS_PATH = CINEMA_V5_DIR / "cinema_v5_runtime.js"
 CINEMA_V5_TEMPLATES_DIR = CINEMA_V5_DIR / "templates"
 CINEMA_V5_VERSION = "5.0.0"
+CINEMA_V6_VERSION = "6.0.0"
 
 PROTECTED_BRAND_TEMPLATES = frozenset({
     "brand_intro",
@@ -555,11 +556,14 @@ PROTECTED_BRAND_HTML_RES = (
 CINEMA_V5_HTML_RES = (
     re.compile(r'class=["\'][^"\']*\bcv5-stage\b', flags=re.IGNORECASE),
     re.compile(r'\bdata-cinema-v5=["\']1["\']', flags=re.IGNORECASE),
+    re.compile(r'\bdata-cinema-v6=["\']1["\']', flags=re.IGNORECASE),
     re.compile(r'\bdata-depth=["\'][0-9.]+["\']', flags=re.IGNORECASE),
     re.compile(r"\bdata-rack-focus=", flags=re.IGNORECASE),
     re.compile(r'class=["\'][^"\']*\bcv5-safe-area\b', flags=re.IGNORECASE),
     re.compile(r"cinema_v5_kit\.css", flags=re.IGNORECASE),
+    re.compile(r"cinema_v5_runtime\.js", flags=re.IGNORECASE),
     re.compile(r"__CINEMA_V5_TICK"),
+    re.compile(r"\bCinemaV6\b"),
 )
 
 IMAGE_FIELD_KEYS = (
@@ -1621,8 +1625,8 @@ def inject_cinema_v5_inline(
 
     safe_css = css.replace("</style>", "<\\/style>")
     safe_js = js.replace("</script>", "<\\/script>")
-    style_tag = f'<style data-cinema-v5-kit="1" data-cinema-v5-version="{CINEMA_V5_VERSION}">\n{safe_css}\n</style>'
-    script_tag = f'<script data-cinema-v5-runtime="1" data-cinema-v5-version="{CINEMA_V5_VERSION}">\n{safe_js}\n</script>'
+    style_tag = f'<style data-cinema-v5-kit="1" data-cinema-v5-version="{CINEMA_V5_VERSION}" data-cinema-v6-version="{CINEMA_V6_VERSION}">\n{safe_css}\n</style>'
+    script_tag = f'<script data-cinema-v5-runtime="1" data-cinema-v5-version="{CINEMA_V5_VERSION}" data-cinema-v6-version="{CINEMA_V6_VERSION}">\n{safe_js}\n</script>'
 
     out = raw_html
 
@@ -1658,11 +1662,15 @@ def inject_cinema_v5_inline(
         if ext_js_re.search(out):
             out = ext_js_re.sub(lambda _m: script_tag, out, count=1)
         else:
-            body_close = re.search(r"</body\s*>", out, flags=re.IGNORECASE)
-            if body_close:
-                out = out[: body_close.start()] + script_tag + "\n" + out[body_close.start() :]
+            first_script = re.search(r"<script\b", out, flags=re.IGNORECASE)
+            if first_script:
+                out = out[: first_script.start()] + script_tag + "\n" + out[first_script.start() :]
             else:
-                out = out + "\n" + script_tag
+                body_close = re.search(r"</body\s*>", out, flags=re.IGNORECASE)
+                if body_close:
+                    out = out[: body_close.start()] + script_tag + "\n" + out[body_close.start() :]
+                else:
+                    out = out + "\n" + script_tag
 
     if is_v5 and re.search(r"<html\b(?![^>]*data-cinema-v5=)", out, flags=re.IGNORECASE):
         out = re.sub(r"<html\b", '<html data-cinema-v5="1"', out, count=1, flags=re.IGNORECASE)
@@ -1854,6 +1862,11 @@ def _render_html_to_mp4_core(
         loaded_via_content = False
         inline_actor_templates = {
             "living_photo.html",
+            "parallax_stage.html",
+            "highlighter_doc.html",
+            "route_map.html",
+            "timeline_bar.html",
+            "split_compare.html",
             "annotated_photo.html",
             "cinematic_scene.html",
             "brand_intro.html",

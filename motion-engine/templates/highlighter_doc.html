@@ -1,8 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Highlighter Document v2 — BelgeselStudyosu v2</title>
+<title>Highlighter Document v6 — BelgeselStudyosu v2</title>
+<link rel="stylesheet" href="../cinema_v5/cinema_v5_kit.css" />
+<script src="../cinema_v5/cinema_v5_runtime.js"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -290,60 +292,104 @@
     will-change: transform, opacity, filter;
   }
 
-  /* Continuous single-stroke hand-brushed felt-tip highlighter ribbon (no inter-word gaps) */
+  /* Continuous single-stroke hand-brushed felt-tip highlighter ribbon (scaleX + glowing leading tip) */
   .hl-phrase {
     --hl-p: 0;
+    --hl-tip-op: 0;
+    position: relative;
     display: inline;
-    padding: 2px 9px 4px 9px;
+    padding: 2px 10px 4px 10px;
     margin: 0 -6px;
     border-radius: 9px 4px 10px 5px;
     -webkit-box-decoration-break: clone;
     box-decoration-break: clone;
     background-repeat: no-repeat;
     background-position: left 72%;
-    background-size: calc(var(--hl-p) * 100%) 76%;
+    background-size: calc(var(--hl-p) * 100%) 78%;
   }
 
   .theme-parchment_dark .hl-phrase {
     background-image:
       linear-gradient(
         103deg,
-        rgba(255, 220, 102, 0.16) 0%,
-        rgba(244, 190, 52, 0.18) 54%,
-        rgba(217, 155, 38, 0.22) 100%
+        rgba(255, 224, 108, 0.22) 0%,
+        rgba(244, 190, 52, 0.26) 54%,
+        rgba(217, 155, 38, 0.28) 100%
       ),
       linear-gradient(
         180deg,
-        rgba(246, 196, 62, 0.34) 0%,
-        rgba(236, 176, 44, 0.56) 56%,
-        rgba(216, 152, 30, 0.46) 100%
+        rgba(248, 200, 72, 0.40) 0%,
+        rgba(236, 176, 44, 0.62) 56%,
+        rgba(216, 152, 30, 0.50) 100%
       );
   }
 
   .theme-parchment_dark .hl-phrase.hl-lit .kw-in-hl {
-    color: #FFF9E6;
-    text-shadow: 0 1px 12px rgba(0, 0, 0, 0.62);
+    color: #FFFDF2;
+    text-shadow: 0 0 18px rgba(255, 222, 128, 0.42), 0 1px 12px rgba(0, 0, 0, 0.68);
   }
 
   .theme-archive_light .hl-phrase {
     background-image:
       linear-gradient(
         103deg,
-        rgba(255, 224, 96, 0.24) 0%,
-        rgba(250, 204, 54, 0.20) 52%,
-        rgba(232, 168, 22, 0.26) 100%
+        rgba(255, 226, 98, 0.28) 0%,
+        rgba(250, 204, 54, 0.26) 52%,
+        rgba(232, 168, 22, 0.30) 100%
       ),
       linear-gradient(
         180deg,
-        rgba(253, 219, 86, 0.48) 0%,
-        rgba(250, 204, 52, 0.78) 56%,
-        rgba(238, 180, 32, 0.68) 90%,
-        rgba(218, 152, 18, 0.42) 100%
+        rgba(253, 219, 86, 0.54) 0%,
+        rgba(250, 204, 52, 0.84) 56%,
+        rgba(238, 180, 32, 0.72) 90%,
+        rgba(218, 152, 18, 0.46) 100%
       );
   }
 
   .theme-archive_light .hl-phrase.hl-lit .kw-in-hl {
-    color: #130C05;
+    color: #110A04;
+    text-shadow: 0 1px 10px rgba(255, 232, 148, 0.46);
+  }
+
+  /* Moving amber felt-tip glowing pen nib spark inside active highlight phrase */
+  .hl-tip-glow {
+    position: absolute;
+    top: 52%;
+    left: calc(var(--hl-p) * 100%);
+    width: 24px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+    border-radius: 50%;
+    pointer-events: none;
+    opacity: var(--hl-tip-op);
+    background: radial-gradient(circle, rgba(255, 246, 192, 0.95) 0%, rgba(248, 198, 66, 0.55) 45%, transparent 74%);
+    filter: blur(3px);
+    mix-blend-mode: screen;
+  }
+
+  /* Dynamic document spotlight beam over highlighted passage */
+  .doc-spotlight {
+    position: absolute;
+    inset: -12%;
+    z-index: 3;
+    pointer-events: none;
+    opacity: 0;
+    background: radial-gradient(
+      ellipse 52% 36% at var(--spot-x, 50%) var(--spot-y, 56%),
+      rgba(255, 234, 174, 0.22) 0%,
+      rgba(244, 198, 96, 0.08) 44%,
+      rgba(8, 6, 4, 0.24) 76%,
+      rgba(6, 5, 4, 0.46) 100%
+    );
+  }
+  .theme-archive_light .doc-spotlight {
+    background: radial-gradient(
+      ellipse 54% 38% at var(--spot-x, 50%) var(--spot-y, 56%),
+      rgba(255, 248, 224, 0.30) 0%,
+      rgba(255, 240, 196, 0.08) 44%,
+      rgba(68, 48, 22, 0.14) 78%,
+      rgba(48, 32, 14, 0.26) 100%
+    );
   }
 
   .kw-space {
@@ -365,11 +411,12 @@
 
     <canvas id="grainCanvas" width="1920" height="1080"></canvas>
 
-    <div id="docCamera" class="doc-camera">
-      <article class="doc-card">
+    <div id="docCamera" class="doc-camera cv6-3d-stage">
+      <article class="doc-card cv6-specular">
         <canvas id="paperTextureCanvas" width="1460" height="820"></canvas>
         <div class="doc-paper-fibers"></div>
         <div class="doc-inner-border"></div>
+        <div id="docSpotlight" class="doc-spotlight"></div>
 
         <header id="docHeader" class="doc-header">
           <div class="source-row">
@@ -386,6 +433,7 @@
       </article>
     </div>
 
+    <div class="cv6-gate-breathe"></div>
     <div class="vignette"></div>
   </div>
 
@@ -871,6 +919,10 @@
       hlSpan.setAttribute("data-hl-group", String(g));
       const grp = { el: hlSpan, words: [], maxWordIndex: 0 };
       appendSegmentTokens(text.slice(r.start, r.end), hlSpan, true, grp);
+      const tipGlow = document.createElement("span");
+      tipGlow.className = "hl-tip-glow";
+      tipGlow.setAttribute("aria-hidden", "true");
+      hlSpan.appendChild(tipGlow);
       excerptEl.appendChild(hlSpan);
       if (grp.words.length > 0) {
         hlGroups.push(grp);
@@ -1013,43 +1065,58 @@
   }
 
   function setTime(t, duration) {
+    const time = Number(t) || 0;
     const dur = Math.max(0.5, Number(duration) || 5.0);
-    const p = clamp01(t / dur);
+    const p = clamp01(time / dur);
+    const v6 = window.CinemaV6;
 
-    // Deterministic atmospheric dust, optional bg drift & breathing light pool
-    renderDust(t);
+    // 1. CinemaV6 Archival Atmosphere (museum spotlight + fine dust, purely deterministic)
+    const dustCanvas = document.getElementById("dustCanvas");
+    if (dustCanvas && v6 && typeof v6.renderAtmosphere === "function") {
+      v6.renderAtmosphere(dustCanvas, time, "archival", { intensity: isLightTheme ? 0.85 : 1.0 });
+    } else {
+      renderDust(time);
+    }
+
     const bgPhoto = document.getElementById("bgPhoto");
     if (bgPhoto && bgPhoto.classList.contains("is-ready")) {
       bgPhoto.style.transform = `translate3d(${(-12 + 24 * p).toFixed(2)}px, ${(6 - 12 * p).toFixed(2)}px, 0) scale(${(1.04 + 0.06 * p).toFixed(4)})`;
     }
     const glow = document.getElementById("ambientGlow");
     if (glow) {
-      const gx = Math.sin(p * Math.PI * 1.2) * 44;
-      const gy = Math.cos(p * Math.PI * 0.9) * 26;
-      glow.style.transform = `translate3d(${gx.toFixed(2)}px, ${gy.toFixed(2)}px, 0) scale(${(1 + 0.08 * p).toFixed(4)})`;
+      const gx = Math.sin(p * Math.PI * 1.2) * 52;
+      const gy = Math.cos(p * Math.PI * 0.9) * 28;
+      glow.style.transform = `translate3d(${gx.toFixed(2)}px, ${gy.toFixed(2)}px, 0) scale(${(1 + 0.09 * p).toFixed(4)})`;
     }
 
-    // Smooth cinematic micro-zoom (1.00 -> 1.04) & gentle organic drift
-    const entryP = easeOutCubic(clamp01(t / Math.min(0.60, dur * 0.15)));
-    const camScale = 1.0 + 0.04 * easeInOutCubic(p);
-    const camY = (1 - entryP) * 18 - 6 * p;
-    const camRot = -0.22 + 0.30 * p;
+    // 2. CinemaV6 3D Document Camera Sweep (perspective(1400px) + tilted archival parchment sweep)
+    const entryP = v6 ? v6.beat(time, 0, Math.min(0.65, dur * 0.16), "expo") : easeOutCubic(clamp01(time / Math.min(0.60, dur * 0.15)));
     const camEl = document.getElementById("docCamera");
     camEl.style.opacity = entryP.toFixed(4);
-    camEl.style.transform = `translate3d(0, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(5)}) rotate(${camRot.toFixed(3)}deg)`;
+    if (v6 && typeof v6.camera3D === "function") {
+      const cam = v6.camera3D(null, time, "doc_sweep", 0.88, dur);
+      const liftY = (1 - entryP) * 24;
+      camEl.style.transform =
+        `perspective(1400px) translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + liftY).toFixed(2)}px, ${cam.tz.toFixed(2)}px) ` +
+        `rotateX(${cam.rx.toFixed(3)}deg) rotateY(${cam.ry.toFixed(3)}deg) rotateZ(${cam.rz.toFixed(3)}deg) ` +
+        `scale(${(cam.scale * 0.96).toFixed(5)})`;
+    } else {
+      const camScale = 1.0 + 0.04 * easeInOutCubic(p);
+      camEl.style.transform = `perspective(1400px) translate3d(0, ${((1 - entryP) * 18 - 6 * p).toFixed(2)}px, 0) rotateX(4deg) rotateY(-2deg) scale(${camScale.toFixed(5)})`;
+    }
 
-    // Source label & golden rule reveal
+    // 3. Source label & golden rule reveal (Act 1)
     const headerEl = document.getElementById("docHeader");
     if (!headerEl.classList.contains("is-empty")) {
-      const headerP = easeOutCubic(clamp01((t - 0.05) / Math.min(0.55, dur * 0.14)));
-      headerEl.style.opacity = headerP.toFixed(4);
-      headerEl.style.transform = `translate3d(0, ${((1 - headerP) * 12).toFixed(2)}px, 0)`;
+      const headerP = v6 ? v6.beat(time, 0.05, Math.min(0.62, dur * 0.16), "spring") : easeOutCubic(clamp01((time - 0.05) / Math.min(0.55, dur * 0.14)));
+      headerEl.style.opacity = clamp01(headerP).toFixed(4);
+      headerEl.style.transform = `translate3d(0, ${((1 - headerP) * 14).toFixed(2)}px, 0)`;
 
-      const ruleP = easeInOutCubic(clamp01((t - 0.10) / Math.min(0.7, dur * 0.20)));
+      const ruleP = v6 ? v6.beat(time, 0.10, Math.min(0.82, dur * 0.22), "cubic") : easeInOutCubic(clamp01((time - 0.10) / Math.min(0.7, dur * 0.20)));
       document.getElementById("headerRule").style.transform = `scaleX(${ruleP.toFixed(4)})`;
     }
 
-    // Word-by-word kinetic reveal across first 55% of total duration
+    // 4. Word-by-word kinetic reveal across first 55% of total duration
     const totalWords = wordItems.length;
     const revealStart = Math.min(0.18, dur * 0.05);
     const revealEnd = Math.max(revealStart + 0.45, dur * 0.55);
@@ -1063,37 +1130,74 @@
       const wIdx = item.wordIndex;
       const frac = nonPunctTotal > 1 ? wIdx / (nonPunctTotal - 1) : 0;
       const wStart = revealStart + frac * Math.max(0.05, revealSpan - wordAnimDur * 0.55);
-      const wp = easeOutCubic(clamp01((t - wStart) / wordAnimDur));
-      const el = item.el;
-      if (item.isPunct) {
-        el.style.opacity = wp.toFixed(4);
-      } else {
-        const dy = (1 - wp) * 14;
-        const blurPx = (1 - wp) * 2.6;
-        el.style.opacity = wp.toFixed(4);
-        el.style.transform = wp >= 0.999 ? "none" : `translate3d(0, ${dy.toFixed(2)}px, 0)`;
-        el.style.filter = blurPx > 0.08 ? `blur(${blurPx.toFixed(2)}px)` : "none";
-      }
+      const wp = v6 ? v6.easeOutExpo(clamp01((time - wStart) / wordAnimDur)) : easeOutCubic(clamp01((time - wStart) / wordAnimDur));
+      item._wp = wp;
       wordFinishTimes[wIdx] = wStart + wordAnimDur * 0.78;
     }
 
-    // Continuous single-stroke left-to-right amber highlighter sweep right after each phrase arrives
+    // 5. Continuous amber/gold felt-tip highlighter sweep + glowing leading pen nib + dynamic spotlight
     const gCount = hlGroups.length;
+    let maxHighlightEngagement = 0;
+    let activeSpotX = 50;
+    let activeSpotY = 56;
+    const highlightedSet = new Set();
+
     for (let g = 0; g < gCount; g++) {
       const grp = hlGroups[g];
+      for (let w = 0; w < grp.words.length; w++) highlightedSet.add(grp.words[w].el);
+
       const anchorReady = wordFinishTimes[grp.maxWordIndex] !== undefined
         ? wordFinishTimes[grp.maxWordIndex]
         : revealEnd * 0.6;
-      const hlStart = Math.min(dur * 0.78, Math.max(anchorReady + 0.08, dur * (0.28 + g * 0.16)));
+      const hlStart = Math.min(dur * 0.78, Math.max(anchorReady + 0.06, dur * (0.26 + g * 0.16)));
       const hlDur = Math.max(0.38, Math.min(1.05, (dur * 0.88 - hlStart) / Math.max(1, gCount - g) + 0.25));
-      const groupP = easeInOutCubic(clamp01((t - hlStart) / hlDur));
+      const groupP = v6 ? v6.beat(time, hlStart, hlStart + hlDur, "cubic") : easeInOutCubic(clamp01((time - hlStart) / hlDur));
 
       grp.el.style.setProperty("--hl-p", groupP.toFixed(4));
-      if (groupP > 0.18) {
+      // Glowing pen nib shines brightly while actively sweeping, fades gracefully at completion
+      const tipOp = groupP > 0.01 && groupP < 0.99 ? Math.sin(groupP * Math.PI) * 0.95 : 0;
+      grp.el.style.setProperty("--hl-tip-op", tipOp.toFixed(4));
+
+      if (groupP > 0.16) {
         grp.el.classList.add("hl-lit");
       } else {
         grp.el.classList.remove("hl-lit");
       }
+
+      if (groupP > maxHighlightEngagement) {
+        maxHighlightEngagement = groupP;
+      }
+      if (groupP > 0.02) {
+        activeSpotX = 24 + groupP * 54;
+        activeSpotY = 44 + (g / Math.max(1, gCount)) * 22;
+      }
+    }
+
+    // Apply kinetic word opacity + gentle spotlight dimming on non-highlighted passages once highlight sweeps in
+    const nonHlDimFactor = gCount > 0 ? (1 - 0.36 * maxHighlightEngagement) : 1;
+    for (let i = 0; i < totalWords; i++) {
+      const item = wordItems[i];
+      const wp = item._wp || 0;
+      const el = item.el;
+      const isHighlightedWord = highlightedSet.has(el);
+      const finalOp = wp * (isHighlightedWord ? 1 : nonHlDimFactor);
+      if (item.isPunct) {
+        el.style.opacity = finalOp.toFixed(4);
+      } else {
+        const dy = (1 - wp) * 14;
+        const blurPx = (1 - wp) * 2.6;
+        el.style.opacity = finalOp.toFixed(4);
+        el.style.transform = wp >= 0.999 ? "none" : `translate3d(0, ${dy.toFixed(2)}px, 0)`;
+        el.style.filter = blurPx > 0.08 ? `blur(${blurPx.toFixed(2)}px)` : "none";
+      }
+    }
+
+    // Dynamic spotlight layer illuminates the active highlighted region
+    const spotEl = document.getElementById("docSpotlight");
+    if (spotEl) {
+      spotEl.style.opacity = (maxHighlightEngagement * 0.92).toFixed(4);
+      spotEl.style.setProperty("--spot-x", activeSpotX.toFixed(1) + "%");
+      spotEl.style.setProperty("--spot-y", activeSpotY.toFixed(1) + "%");
     }
   }
 

@@ -1,8 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Split Compare v3 — BelgeselStudyosu</title>
+<title>Split Compare v6 — BelgeselStudyosu</title>
+<link rel="stylesheet" href="../cinema_v5/cinema_v5_kit.css" />
+<script src="../cinema_v5/cinema_v5_runtime.js"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -354,46 +356,51 @@
 </head>
 <body>
   <div class="stage">
-    <div class="half half-left">
-      <img id="leftImg" class="half-bg-img" alt="" />
-      <div class="half-tint"></div>
-      <div class="half-grid"></div>
+    <div id="splitCameraRig" class="cv6-3d-stage" style="position:absolute;inset:0;width:1920px;height:1080px;">
+      <div class="half half-left">
+        <img id="leftImg" class="half-bg-img" alt="" />
+        <div class="half-tint"></div>
+        <div class="half-grid"></div>
+      </div>
+
+      <div class="half half-right">
+        <img id="rightImg" class="half-bg-img" alt="" />
+        <div class="half-tint"></div>
+        <div class="half-grid"></div>
+      </div>
+
+      <div id="dividerBeam" class="divider-beam"></div>
+      <div id="vsBadge" class="vs-badge">VS</div>
+
+      <header id="topHeader" class="top-header">
+        <div id="headerPill" class="header-pill">KARŞILAŞTIRMALI ANALİZ</div>
+        <h1 id="mainTitle" class="main-title"></h1>
+      </header>
+
+      <section class="side-col side-col-left">
+        <div id="leftCard" class="side-card cv6-specular">
+          <div id="leftSubtitle" class="side-subtitle"></div>
+          <h2 id="leftTitle" class="side-title"></h2>
+          <ul id="leftPoints" class="points-list"></ul>
+        </div>
+      </section>
+
+      <section class="side-col side-col-right">
+        <div id="rightCard" class="side-card cv6-specular">
+          <div id="rightSubtitle" class="side-subtitle"></div>
+          <h2 id="rightTitle" class="side-title"></h2>
+          <ul id="rightPoints" class="points-list"></ul>
+        </div>
+      </section>
+
+      <footer id="verdictBar" class="verdict-bar cv6-specular">
+        <span class="verdict-tag">SONUÇ</span>
+        <p id="verdictText" class="verdict-text"></p>
+      </footer>
     </div>
 
-    <div class="half half-right">
-      <img id="rightImg" class="half-bg-img" alt="" />
-      <div class="half-tint"></div>
-      <div class="half-grid"></div>
-    </div>
-
-    <div id="dividerBeam" class="divider-beam"></div>
-    <div id="vsBadge" class="vs-badge">VS</div>
-
-    <header id="topHeader" class="top-header">
-      <div id="headerPill" class="header-pill">KARŞILAŞTIRMALI ANALİZ</div>
-      <h1 id="mainTitle" class="main-title"></h1>
-    </header>
-
-    <section class="side-col side-col-left">
-      <div id="leftCard" class="side-card">
-        <div id="leftSubtitle" class="side-subtitle"></div>
-        <h2 id="leftTitle" class="side-title"></h2>
-        <ul id="leftPoints" class="points-list"></ul>
-      </div>
-    </section>
-
-    <section class="side-col side-col-right">
-      <div id="rightCard" class="side-card">
-        <div id="rightSubtitle" class="side-subtitle"></div>
-        <h2 id="rightTitle" class="side-title"></h2>
-        <ul id="rightPoints" class="points-list"></ul>
-      </div>
-    </section>
-
-    <footer id="verdictBar" class="verdict-bar">
-      <span class="verdict-tag">SONUÇ</span>
-      <p id="verdictText" class="verdict-text"></p>
-    </footer>
+    <canvas id="v6AtmosphereCanvas" class="cv6-atmosphere-canvas" width="1920" height="1080"></canvas>
+    <div class="cv6-gate-breathe"></div>
 
     <svg class="grain" width="1920" height="1080" xmlns="http://www.w3.org/2000/svg">
       <filter id="scGrain">
@@ -430,6 +437,17 @@
 
   let leftPointEls = [];
   let rightPointEls = [];
+  let leftSubMeta = null;
+  let rightSubMeta = null;
+
+  function parseNumericLabel(raw) {
+    const str = String(raw || "");
+    const m = str.match(/^(.*?)(\d[\d.]*)(.*)$/);
+    if (!m) return null;
+    const digits = Number(m[2].replace(/\./g, ""));
+    if (!Number.isFinite(digits) || digits <= 0) return null;
+    return { raw: str, prefix: m[1], target: digits, suffix: m[3], hasDots: m[2].includes(".") };
+  }
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function easeOutCubic(x) { const t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -552,11 +570,13 @@
     const lSubStr = sanitizeCleanTitle(data.leftSubtitle !== undefined ? data.leftSubtitle : (isStandaloneDemo ? DEFAULT_DATA.leftSubtitle : ""));
     lSub.textContent = lSubStr;
     lSub.className = "side-subtitle" + (lSubStr ? "" : " is-empty");
+    leftSubMeta = parseNumericLabel(lSubStr);
 
     const rSub = document.getElementById("rightSubtitle");
     const rSubStr = sanitizeCleanTitle(data.rightSubtitle !== undefined ? data.rightSubtitle : (isStandaloneDemo ? DEFAULT_DATA.rightSubtitle : ""));
     rSub.textContent = rSubStr;
     rSub.className = "side-subtitle" + (rSubStr ? "" : " is-empty");
+    rightSubMeta = parseNumericLabel(rSubStr);
 
     leftPointEls = populatePoints(document.getElementById("leftPoints"), data.leftPoints, DEFAULT_DATA.leftPoints);
     rightPointEls = populatePoints(document.getElementById("rightPoints"), data.rightPoints, DEFAULT_DATA.rightPoints);
@@ -577,8 +597,23 @@
   }
 
   function setTime(t, duration) {
+    const time = Number(t) || 0;
     const dur = Math.max(0.5, Number(duration) || 5.0);
-    const p = clamp01(t / dur);
+    const p = clamp01(time / dur);
+    const v6 = window.CinemaV6;
+
+    // Continuous subtle CinemaV6 3D orbital camera breathing + archival dust atmosphere
+    const rigEl = document.getElementById("splitCameraRig");
+    if (rigEl && v6 && typeof v6.camera3D === "function") {
+      const cam = v6.camera3D(null, time, "orbital_drift", 0.34, dur);
+      rigEl.style.transform =
+        `perspective(1400px) translate3d(${(cam.tx * 0.45).toFixed(2)}px, ${(cam.ty * 0.45).toFixed(2)}px, 0) ` +
+        `rotateX(${(cam.rx * 0.45).toFixed(3)}deg) rotateY(${(cam.ry * 0.55).toFixed(3)}deg) scale(${(1.0 + (cam.scale - 1) * 0.45).toFixed(5)})`;
+    }
+    const atmoCanvas = document.getElementById("v6AtmosphereCanvas");
+    if (atmoCanvas && v6 && typeof v6.renderAtmosphere === "function") {
+      v6.renderAtmosphere(atmoCanvas, time, "archival", { intensity: 0.62 });
+    }
 
     // Subtle slow Ken Burns drift on optional split backdrop images
     const imgScale = 1.04 + 0.06 * p;
@@ -591,61 +626,71 @@
       rightImg.style.transform = `translate3d(${(10 - 20 * p).toFixed(2)}px, 0, 0) scale(${imgScale.toFixed(4)})`;
     }
 
-    // 1. Top Header entrance
-    const hdrP = easeOutCubic(clamp01(t / Math.min(0.50, dur * 0.15)));
+    // Act 1 (0-25%): Top Header, Center Glowing Divider Beam & VS Spring Pop
+    const hdrP = v6 ? v6.beat(time, 0, Math.min(0.55, dur * 0.16), "spring") : easeOutCubic(clamp01(time / Math.min(0.50, dur * 0.15)));
     const hdr = document.getElementById("topHeader");
-    hdr.style.opacity = hdrP.toFixed(4);
+    hdr.style.opacity = clamp01(hdrP).toFixed(4);
     hdr.style.transform = `translate3d(0, ${((1 - hdrP) * -22).toFixed(2)}px, 0)`;
 
-    // 2. Center Glowing Divider Beam + VS emblem
-    const divP = easeInOutCubic(clamp01((t - 0.08) / Math.min(0.65, dur * 0.20)));
+    const divP = v6 ? v6.beat(time, 0.08, Math.min(0.75, dur * 0.22), "cubic") : easeInOutCubic(clamp01((time - 0.08) / Math.min(0.65, dur * 0.20)));
     document.getElementById("dividerBeam").style.transform = `scaleY(${divP.toFixed(4)})`;
 
-    const vsP = easeOutBack(clamp01((t - 0.22) / Math.min(0.45, dur * 0.16)));
-    const vsAlpha = easeOutCubic(clamp01((t - 0.22) / Math.min(0.38, dur * 0.14)));
+    const vsP = v6 ? v6.beat(time, 0.20, Math.min(0.70, dur * 0.22), "spring") : easeOutBack(clamp01((time - 0.22) / Math.min(0.45, dur * 0.16)));
+    const vsAlpha = v6 ? v6.beat(time, 0.20, Math.min(0.56, dur * 0.18), "expo") : easeOutCubic(clamp01((time - 0.22) / Math.min(0.38, dur * 0.14)));
     const vsBadge = document.getElementById("vsBadge");
-    vsBadge.style.opacity = vsAlpha.toFixed(4);
+    vsBadge.style.opacity = clamp01(vsAlpha).toFixed(4);
     vsBadge.style.transform = `scale(${(0.55 + 0.45 * vsP).toFixed(4)})`;
 
-    // 3. Left & Right Cards glide inward
-    const cardP = easeOutCubic(clamp01((t - 0.14) / Math.min(0.58, dur * 0.18)));
+    // Left & Right Cards glide inward with spring physics + numeric subtitle countUp
+    const cardP = v6 ? v6.beat(time, 0.14, Math.min(0.76, dur * 0.24), "spring") : easeOutCubic(clamp01((time - 0.14) / Math.min(0.58, dur * 0.18)));
     const leftCard = document.getElementById("leftCard");
     const rightCard = document.getElementById("rightCard");
-    leftCard.style.opacity = cardP.toFixed(4);
-    leftCard.style.transform = `translate3d(${((1 - cardP) * -36).toFixed(2)}px, 0, 0)`;
-    rightCard.style.opacity = cardP.toFixed(4);
-    rightCard.style.transform = `translate3d(${((1 - cardP) * 36).toFixed(2)}px, 0, 0)`;
+    leftCard.style.opacity = clamp01(cardP).toFixed(4);
+    leftCard.style.transform = `translate3d(${((1 - cardP) * -38).toFixed(2)}px, 0, 0)`;
+    rightCard.style.opacity = clamp01(cardP).toFixed(4);
+    rightCard.style.transform = `translate3d(${((1 - cardP) * 38).toFixed(2)}px, 0, 0)`;
 
-    // 4. Staggered comparison bullet points (paired left + right)
+    if (v6 && typeof v6.countUp === "function") {
+      if (leftSubMeta) {
+        const lVal = v6.countUp(time, 0.18, Math.min(1.4, dur * 0.36), Math.round(leftSubMeta.target * 0.55), leftSubMeta.target, leftSubMeta.hasDots ? "tr" : "int");
+        document.getElementById("leftSubtitle").textContent = `${leftSubMeta.prefix}${lVal}${leftSubMeta.suffix}`;
+      }
+      if (rightSubMeta) {
+        const rVal = v6.countUp(time, 0.24, Math.min(1.5, dur * 0.40), Math.round(rightSubMeta.target * 0.55), rightSubMeta.target, rightSubMeta.hasDots ? "tr" : "int");
+        document.getElementById("rightSubtitle").textContent = `${rightSubMeta.prefix}${rVal}${rightSubMeta.suffix}`;
+      }
+    }
+
+    // Act 2 (25-72%): Staggered comparison bullet points with springOut
     const maxPts = Math.max(leftPointEls.length, rightPointEls.length, 1);
-    const ptsStart = Math.min(0.42, dur * 0.18);
-    const ptsEnd = Math.max(ptsStart + 0.5, dur * 0.68);
+    const ptsStart = Math.min(0.42, dur * 0.22);
+    const ptsEnd = Math.max(ptsStart + 0.5, dur * 0.70);
     const ptsSpan = ptsEnd - ptsStart;
-    const itemDur = Math.max(0.28, Math.min(0.48, ptsSpan / maxPts * 1.1));
+    const itemDur = Math.max(0.28, Math.min(0.52, ptsSpan / maxPts * 1.15));
 
     for (let i = 0; i < maxPts; i++) {
       const frac = maxPts > 1 ? i / (maxPts - 1) : 0;
       const baseStart = ptsStart + frac * Math.max(0.05, ptsSpan - itemDur);
 
       if (leftPointEls[i]) {
-        const lp = easeOutCubic(clamp01((t - baseStart) / itemDur));
-        leftPointEls[i].style.opacity = lp.toFixed(4);
-        leftPointEls[i].style.transform = `translate3d(${((1 - lp) * -24).toFixed(2)}px, 0, 0)`;
+        const lp = v6 ? v6.beat(time, baseStart, baseStart + itemDur, "spring") : easeOutCubic(clamp01((time - baseStart) / itemDur));
+        leftPointEls[i].style.opacity = clamp01(lp).toFixed(4);
+        leftPointEls[i].style.transform = `translate3d(${((1 - lp) * -28).toFixed(2)}px, 0, 0)`;
       }
       if (rightPointEls[i]) {
-        const rp = easeOutCubic(clamp01((t - (baseStart + 0.08)) / itemDur));
-        rightPointEls[i].style.opacity = rp.toFixed(4);
-        rightPointEls[i].style.transform = `translate3d(${((1 - rp) * 24).toFixed(2)}px, 0, 0)`;
+        const rp = v6 ? v6.beat(time, baseStart + 0.08, baseStart + 0.08 + itemDur, "spring") : easeOutCubic(clamp01((time - (baseStart + 0.08)) / itemDur));
+        rightPointEls[i].style.opacity = clamp01(rp).toFixed(4);
+        rightPointEls[i].style.transform = `translate3d(${((1 - rp) * 28).toFixed(2)}px, 0, 0)`;
       }
     }
 
-    // 5. Bottom Verdict synthesis strip
+    // Act 3 (72-100%): Bottom Verdict synthesis strip
     const verdictBar = document.getElementById("verdictBar");
     if (!verdictBar.classList.contains("is-empty")) {
-      const vStart = Math.min(dur * 0.62, Math.max(ptsEnd - 0.15, dur * 0.54));
-      const vP = easeOutCubic(clamp01((t - vStart) / Math.min(0.55, dur * 0.18)));
-      verdictBar.style.opacity = vP.toFixed(4);
-      verdictBar.style.transform = `translate3d(0, ${((1 - vP) * 24).toFixed(2)}px, 0)`;
+      const vStart = Math.min(dur * 0.66, Math.max(ptsEnd - 0.12, dur * 0.56));
+      const vP = v6 ? v6.beat(time, vStart, Math.min(dur * 0.92, vStart + 0.62), "spring") : easeOutCubic(clamp01((time - vStart) / Math.min(0.55, dur * 0.18)));
+      verdictBar.style.opacity = clamp01(vP).toFixed(4);
+      verdictBar.style.transform = `translate3d(0, ${((1 - vP) * 26).toFixed(2)}px, 0)`;
     }
   }
 

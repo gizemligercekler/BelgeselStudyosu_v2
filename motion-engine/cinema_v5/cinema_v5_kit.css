@@ -463,3 +463,131 @@
     rgba(3, 5, 9, 0.34) 100%
   );
 }
+
+/* ---------------------------------------------------------------------------
+ * 8. CinemaV6 Layers — 3D Depth Stage, Specular Glass Border, Film-Gate Breath,
+ *    Anamorphic Light Streak & Enhanced Editorial Typographic Hierarchy
+ * --------------------------------------------------------------------------- */
+.cv6-3d-stage {
+  perspective: 1400px;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.cv6-atmosphere-canvas {
+  position: absolute;
+  inset: 0;
+  width: 1920px;
+  height: 1080px;
+  z-index: 15;
+  pointer-events: none;
+}
+
+/* Specular glass edge highlight (thin luminous chamfer + grounded contact shadow) */
+.cv6-specular {
+  position: relative;
+  border: 1px solid rgba(245, 214, 152, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 240, 206, 0.34),
+    inset 1px 0 0 rgba(255, 240, 206, 0.14),
+    0 18px 48px rgba(0, 0, 0, 0.62);
+}
+
+.cv6-specular::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    125deg,
+    rgba(255, 242, 210, 0.14) 0%,
+    rgba(255, 242, 210, 0.03) 26%,
+    transparent 52%,
+    rgba(217, 160, 67, 0.05) 100%
+  );
+}
+
+/* Subtle cinema film-gate breathing vignette frame */
+.cv6-gate-breathe {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1px rgba(245, 214, 152, 0.10),
+    inset 0 0 110px rgba(2, 4, 9, 0.56);
+}
+
+/* Anamorphic horizontal cinema flare streak */
+.cv6-anamorphic-streak {
+  position: absolute;
+  left: -10%;
+  right: -10%;
+  height: 4px;
+  top: 22%;
+  z-index: 16;
+  pointer-events: none;
+  mix-blend-mode: screen;
+  opacity: 0.42;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(217, 160, 67, 0.08) 18%,
+    rgba(255, 232, 178, 0.46) 50%,
+    rgba(217, 160, 67, 0.08) 82%,
+    transparent 100%
+  );
+  filter: blur(5px);
+}
+
+/* 3D depth glass editorial card */
+.cv6-depth-card {
+  position: relative;
+  background: linear-gradient(160deg, rgba(16, 21, 31, 0.88), rgba(8, 11, 18, 0.84));
+  border: 1px solid rgba(217, 160, 67, 0.32);
+  border-top: 1px solid rgba(255, 236, 192, 0.44);
+  border-radius: 12px;
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.66),
+    inset 0 1px 0 rgba(255, 240, 206, 0.24);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Enhanced Editorial Typographic Hierarchy (100% Offline System Stacks) */
+.cv6-type-kicker {
+  font-family: var(--cv5-font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  color: var(--cv5-accent-bright);
+}
+
+.cv6-type-hero {
+  font-family: var(--cv5-font-serif);
+  font-size: 62px;
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.02em;
+  color: var(--cv5-ink-primary);
+  text-shadow: 0 8px 28px rgba(0, 0, 0, 0.78);
+}
+
+.cv6-type-stat {
+  font-family: var(--cv5-font-serif);
+  font-size: 56px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--cv5-accent-bright);
+  text-shadow: 0 4px 20px rgba(217, 160, 67, 0.28);
+}
+
+/* Archival Document Spotlight Dimming Helper */
+.cv6-spotlight-dim {
+  transition: none;
+  color: rgba(42, 34, 24, 0.52);
+}
+

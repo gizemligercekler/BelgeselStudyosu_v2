@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr" data-cinema-v5="1">
+<html lang="tr" data-cinema-v5="1" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>2.5D Topografik Harita ve Rota Analizi v5 — Sinema v5 Evrensel Şablon</title>
+<title>2.5D Topografik Harita ve Rota Analizi v6 — Sinema v6 Evrensel Şablon</title>
 <link rel="stylesheet" href="../cinema_v5_kit.css" />
+<script src="../cinema_v5_runtime.js"></script>
 <style>
   html, body {
     margin: 0;
@@ -14,12 +15,20 @@
     background: #080b11;
   }
 
+  .map-3d-viewport {
+    position: absolute;
+    inset: 0;
+    transform-style: preserve-3d;
+    transform-origin: 50% 50%;
+    will-change: transform;
+  }
+
   .map-topo-backdrop {
     position: absolute;
     inset: 0;
     background:
-      radial-gradient(ellipse 76% 66% at 38% 48%, rgba(44, 62, 88, 0.42) 0%, rgba(14, 20, 30, 0.86) 56%, #070a10 100%),
-      radial-gradient(ellipse 48% 44% at 72% 40%, rgba(217, 160, 67, 0.11) 0%, transparent 66%);
+      radial-gradient(ellipse 76% 66% at 38% 48%, rgba(44, 62, 88, 0.44) 0%, rgba(14, 20, 30, 0.86) 56%, #070a10 100%),
+      radial-gradient(ellipse 48% 44% at 72% 40%, rgba(217, 160, 67, 0.13) 0%, transparent 66%);
   }
 
   .map-svg-full {
@@ -31,7 +40,11 @@
   }
 
   .map-route-glow {
-    filter: drop-shadow(0 0 12px rgba(245, 205, 120, 0.55));
+    filter: drop-shadow(0 0 12px rgba(245, 205, 120, 0.58));
+  }
+
+  .map-route-tip {
+    filter: drop-shadow(0 0 14px rgba(255, 240, 198, 0.92));
   }
 
   .map-safe-layout {
@@ -54,7 +67,7 @@
     flex-shrink: 0;
     padding: 10px 18px;
     border: 1px solid var(--cv5-hairline);
-    background: rgba(10, 14, 22, 0.82);
+    background: rgba(10, 14, 22, 0.84);
     font-family: var(--cv5-font-mono);
     font-size: 16px;
     letter-spacing: 0.14em;
@@ -84,17 +97,19 @@
     align-items: center;
     gap: 10px;
     padding: 10px 16px;
-    background: rgba(10, 14, 22, 0.78);
+    background: rgba(10, 14, 22, 0.80);
     border: 1px solid var(--cv5-hairline-subtle);
     font-size: 17px;
     color: var(--cv5-ink-secondary);
     opacity: 0.35;
+    will-change: transform, opacity;
   }
 
   .map-stop-chip.is-reached {
     border-color: var(--cv5-hairline);
     color: var(--cv5-ink-primary);
     opacity: 1;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
   }
 
   .map-stop-dot {
@@ -102,7 +117,7 @@
     height: 10px;
     border-radius: 50%;
     background: var(--cv5-accent);
-    box-shadow: 0 0 10px rgba(245, 205, 120, 0.7);
+    box-shadow: 0 0 10px rgba(245, 205, 120, 0.72);
     flex-shrink: 0;
   }
 
@@ -110,6 +125,7 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    will-change: transform, opacity;
   }
 
   .map-card-kicker {
@@ -145,7 +161,7 @@
 
   .map-metric-box {
     padding: 12px 14px;
-    background: rgba(8, 11, 18, 0.72);
+    background: rgba(8, 11, 18, 0.76);
     border: 1px solid var(--cv5-hairline-subtle);
     border-top: 2px solid var(--cv5-accent);
   }
@@ -156,6 +172,7 @@
     font-weight: 700;
     color: var(--cv5-accent-bright);
     line-height: 1.15;
+    font-variant-numeric: tabular-nums;
   }
 
   .map-metric-lbl {
@@ -173,131 +190,167 @@
 </style>
 </head>
 <body>
-  <div id="stage" class="cv5-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="62" data-cam-pan-y="16" data-cam-zoom="0.045">
-    <!-- Derinlik Katmanı 1 (0.15): 2.5D eşyükselti topografya çizgileri & enlem/boylam ızgarası (Rack-Focus BG) -->
-    <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.2">
-      <div class="map-topo-backdrop"></div>
-      <div class="cv5-texture-slate"></div>
-      <svg class="map-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
-        <defs>
-          <radialGradient id="mapSpotGlow" cx="42%" cy="50%" r="44%">
-            <stop offset="0%" stop-color="#d9a043" stop-opacity="0.14" />
-            <stop offset="55%" stop-color="#3a5274" stop-opacity="0.10" />
-            <stop offset="100%" stop-color="#080b11" stop-opacity="0" />
-          </radialGradient>
-        </defs>
-        <rect width="1920" height="1080" fill="url(#mapSpotGlow)" />
-        <!-- Enlem / boylam koordinat ızgarası -->
-        <g stroke="rgba(226,232,240,0.065)" stroke-width="1" fill="none">
-          <line x1="0" y1="220" x2="1920" y2="220" />
-          <line x1="0" y1="400" x2="1920" y2="400" />
-          <line x1="0" y1="580" x2="1920" y2="580" />
-          <line x1="0" y1="760" x2="1920" y2="760" />
-          <line x1="280" y1="0" x2="280" y2="1080" />
-          <line x1="600" y1="0" x2="600" y2="1080" />
-          <line x1="920" y1="0" x2="920" y2="1080" />
-          <line x1="1240" y1="0" x2="1240" y2="1080" />
-          <line x1="1560" y1="0" x2="1560" y2="1080" />
-        </g>
-        <!-- Eşyükselti (topografik kontur) halkaları -->
-        <g fill="none" stroke="rgba(164,192,226,0.14)" stroke-width="1.2">
-          <path d="M-80 650 C140 530 330 460 540 500 C760 540 940 390 1200 350 C1460 310 1690 420 1980 340" />
-          <path d="M-80 710 C170 595 360 520 580 555 C800 590 990 445 1250 410 C1510 375 1710 475 1980 415" />
-          <path d="M-80 775 C190 665 395 590 620 620 C845 650 1040 515 1300 480 C1550 445 1740 545 1980 495" />
-          <path d="M-80 845 C220 740 430 670 670 695 C900 720 1100 595 1360 560 C1610 525 1780 620 1980 575" />
-        </g>
-        <g fill="none" stroke="rgba(217,160,67,0.12)" stroke-width="1.1" stroke-dasharray="5 9">
-          <ellipse cx="420" cy="560" rx="220" ry="122" />
-          <ellipse cx="420" cy="560" rx="145" ry="78" />
-          <ellipse cx="950" cy="435" rx="260" ry="140" />
-          <ellipse cx="950" cy="435" rx="168" ry="88" />
-          <ellipse cx="1440" cy="485" rx="195" ry="108" />
-        </g>
-      </svg>
-    </div>
+  <div id="stage" class="cv5-stage cv6-3d-stage" data-palette="obsidian" data-duration="6" data-cam-pan-x="62" data-cam-pan-y="16" data-cam-zoom="0.045">
+    <!-- Sinema v6: Rota boyunca yumuşak dinamik 3D takip kamerası -->
+    <div id="mapCameraRig" class="map-3d-viewport">
+      <!-- Derinlik Katmanı 1 (0.15): 2.5D eşyükselti topografya çizgileri & enlem/boylam ızgarası (Rack-Focus BG) -->
+      <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.2">
+        <div class="map-topo-backdrop"></div>
+        <div class="cv5-texture-slate"></div>
+        <svg class="map-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <radialGradient id="mapSpotGlow" cx="42%" cy="50%" r="44%">
+              <stop offset="0%" stop-color="#d9a043" stop-opacity="0.15" />
+              <stop offset="55%" stop-color="#3a5274" stop-opacity="0.11" />
+              <stop offset="100%" stop-color="#080b11" stop-opacity="0" />
+            </radialGradient>
+          </defs>
+          <rect width="1920" height="1080" fill="url(#mapSpotGlow)" />
+          <!-- Enlem / boylam koordinat ızgarası -->
+          <g stroke="rgba(226,232,240,0.065)" stroke-width="1" fill="none">
+            <line x1="0" y1="220" x2="1920" y2="220" />
+            <line x1="0" y1="400" x2="1920" y2="400" />
+            <line x1="0" y1="580" x2="1920" y2="580" />
+            <line x1="0" y1="760" x2="1920" y2="760" />
+            <line x1="280" y1="0" x2="280" y2="1080" />
+            <line x1="600" y1="0" x2="600" y2="1080" />
+            <line x1="920" y1="0" x2="920" y2="1080" />
+            <line x1="1240" y1="0" x2="1240" y2="1080" />
+            <line x1="1560" y1="0" x2="1560" y2="1080" />
+          </g>
+          <!-- Eşyükselti (topografik kontur) halkaları -->
+          <g fill="none" stroke="rgba(164,192,226,0.14)" stroke-width="1.2">
+            <path d="M-80 650 C140 530 330 460 540 500 C760 540 940 390 1200 350 C1460 310 1690 420 1980 340" />
+            <path d="M-80 710 C170 595 360 520 580 555 C800 590 990 445 1250 410 C1510 375 1710 475 1980 415" />
+            <path d="M-80 775 C190 665 395 590 620 620 C845 650 1040 515 1300 480 C1550 445 1740 545 1980 495" />
+            <path d="M-80 845 C220 740 430 670 670 695 C900 720 1100 595 1360 560 C1610 525 1780 620 1980 575" />
+          </g>
+          <g fill="none" stroke="rgba(217,160,67,0.13)" stroke-width="1.1" stroke-dasharray="5 9">
+            <ellipse cx="420" cy="560" rx="220" ry="122" />
+            <ellipse cx="420" cy="560" rx="145" ry="78" />
+            <ellipse cx="950" cy="435" rx="260" ry="140" />
+            <ellipse cx="950" cy="435" rx="168" ry="88" />
+            <ellipse cx="1440" cy="485" rx="195" ry="108" />
+          </g>
+        </svg>
+      </div>
 
-    <!-- Derinlik Katmanı 2 (0.50): Altın rota yayılım yayı, optik pin halkaları ve ölçek cetveli -->
-    <div class="cv5-layer" data-depth="0.50">
-      <svg class="map-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
-        <defs>
-          <linearGradient id="mapRouteGold" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stop-color="#c88930" />
-            <stop offset="55%" stop-color="#f5cd78" />
-            <stop offset="100%" stop-color="#fff0c6" />
-          </linearGradient>
-        </defs>
+      <!-- Derinlik Katmanı 2 (0.50): Altın kesikli rota, uç ışık işaretçisi, konsantrik varış halkaları ve ölçek cetveli -->
+      <div class="cv5-layer" data-depth="0.50">
+        <svg class="map-svg-full" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <linearGradient id="mapRouteGold" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#c88930" />
+              <stop offset="55%" stop-color="#f5cd78" />
+              <stop offset="100%" stop-color="#fff0c6" />
+            </linearGradient>
+            <radialGradient id="mapTipGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#fff7dc" stop-opacity="1" />
+              <stop offset="45%" stop-color="#f5cd78" stop-opacity="0.65" />
+              <stop offset="100%" stop-color="#d9a043" stop-opacity="0" />
+            </radialGradient>
+            <mask id="routeRevealMask">
+              <path
+                id="routeMaskPath"
+                d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
+                fill="none"
+                stroke="#ffffff"
+                stroke-width="18"
+                stroke-linecap="round"
+              />
+            </mask>
+          </defs>
 
-        <!-- Silik rota kılavuz izi -->
-        <path
-          d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
-          fill="none"
-          stroke="rgba(245,205,120,0.16)"
-          stroke-width="2"
-          stroke-dasharray="8 10"
-        />
+          <!-- Silik rota kılavuz izi -->
+          <path
+            d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
+            fill="none"
+            stroke="rgba(245,205,120,0.16)"
+            stroke-width="2"
+            stroke-dasharray="8 10"
+          />
 
-        <!-- Deterministik stroke-dashoffset ile pürüzsüz çizilen ana altın rota -->
-        <path
-          id="routeArc"
-          class="map-route-glow"
-          d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
-          fill="none"
-          stroke="url(#mapRouteGold)"
-          stroke-width="4.5"
-          stroke-linecap="round"
-        />
+          <!-- Kendini çizen kesikli altın rota şeridi (maskelenmiş) -->
+          <path
+            id="routeArcDashed"
+            d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
+            fill="none"
+            stroke="rgba(255,244,210,0.45)"
+            stroke-width="7.5"
+            stroke-dasharray="14 12"
+            mask="url(#routeRevealMask)"
+          />
 
-        <!-- Başlangıç Pin Halkası -->
-        <g id="pinStart" transform="translate(270, 618)">
-          <circle id="pinStartPulse" r="28" fill="none" stroke="rgba(245,205,120,0.45)" stroke-width="1.5" />
-          <circle r="15" fill="rgba(12,16,24,0.85)" stroke="#d9a043" stroke-width="2" />
-          <circle r="5.5" fill="#f5cd78" />
-          <text x="0" y="42" text-anchor="middle" fill="#f4eee1" font-family="Georgia, serif" font-size="21" font-weight="700" id="pinStartLabel">Başlangıç</text>
-        </g>
+          <!-- Deterministik stroke-dashoffset / CinemaV6.drawSvgPath ile pürüzsüz çizilen ana altın rota -->
+          <path
+            id="routeArc"
+            class="map-route-glow"
+            d="M270 618 C430 490 565 488 708 518 C855 548 975 410 1138 396"
+            fill="none"
+            stroke="url(#mapRouteGold)"
+            stroke-width="4.5"
+            stroke-linecap="round"
+          />
 
-        <!-- Ara Geçiş Pin Halkası -->
-        <g id="pinMid" transform="translate(708, 518)">
-          <circle id="pinMidPulse" r="28" fill="none" stroke="rgba(245,205,120,0.45)" stroke-width="1.5" />
-          <circle r="15" fill="rgba(12,16,24,0.85)" stroke="#d9a043" stroke-width="2" />
-          <circle r="5.5" fill="#f5cd78" />
-          <text x="0" y="42" text-anchor="middle" fill="#f4eee1" font-family="Georgia, serif" font-size="21" font-weight="700" id="pinMidLabel">Ara Merkez</text>
-        </g>
+          <!-- Rota ucunda hareket eden parlayan ışık işaretçisi -->
+          <circle id="routeTipHalo" cx="270" cy="618" r="24" fill="url(#mapTipGlow)" opacity="0" />
+          <circle id="routeTip" class="map-route-tip" cx="270" cy="618" r="6.5" fill="#fff8e2" stroke="#d9a043" stroke-width="2" opacity="0" />
 
-        <!-- Varış Pin Halkası -->
-        <g id="pinEnd" transform="translate(1138, 396)">
-          <circle id="pinEndPulse" r="32" fill="none" stroke="rgba(245,205,120,0.58)" stroke-width="1.8" />
-          <circle r="16" fill="rgba(12,16,24,0.88)" stroke="#f5cd78" stroke-width="2.4" />
-          <circle r="6" fill="#fff2cc" />
-          <text x="0" y="-28" text-anchor="middle" fill="#f5cd78" font-family="Georgia, serif" font-size="22" font-weight="700" id="pinEndLabel">Varış Noktası</text>
-        </g>
+          <!-- Başlangıç Pin Halkası + Çift Konsantrik Dalga -->
+          <g id="pinStart" transform="translate(270, 618)">
+            <circle id="pinStartRipple2" r="22" fill="none" stroke="rgba(245,205,120,0.52)" stroke-width="1.3" opacity="0" />
+            <circle id="pinStartPulse" r="28" fill="none" stroke="rgba(245,205,120,0.48)" stroke-width="1.5" />
+            <circle r="15" fill="rgba(12,16,24,0.88)" stroke="#d9a043" stroke-width="2" />
+            <circle r="5.5" fill="#f5cd78" />
+            <text x="0" y="42" text-anchor="middle" fill="#f4eee1" font-family="Georgia, serif" font-size="21" font-weight="700" id="pinStartLabel">Başlangıç</text>
+          </g>
 
-        <!-- Pusula ve harita ölçek çubuğu -->
-        <g transform="translate(178, 742)" stroke="rgba(217,160,67,0.48)" stroke-width="1.4" fill="none">
-          <line x1="0" y1="0" x2="220" y2="0" />
-          <line x1="0" y1="-8" x2="0" y2="8" />
-          <line x1="110" y1="-5" x2="110" y2="5" />
-          <line x1="220" y1="-8" x2="220" y2="8" />
-          <text x="0" y="-14" fill="#c4bba8" stroke="none" font-family="Consolas, monospace" font-size="14" letter-spacing="2">0 KM</text>
-          <text x="220" y="-14" text-anchor="end" fill="#f5cd78" stroke="none" font-family="Consolas, monospace" font-size="14" letter-spacing="2" id="scaleMaxLabel">1.200 KM</text>
-        </g>
-      </svg>
+          <!-- Ara Geçiş Pin Halkası + Çift Konsantrik Dalga -->
+          <g id="pinMid" transform="translate(708, 518)">
+            <circle id="pinMidRipple2" r="22" fill="none" stroke="rgba(245,205,120,0.52)" stroke-width="1.3" opacity="0" />
+            <circle id="pinMidPulse" r="28" fill="none" stroke="rgba(245,205,120,0.48)" stroke-width="1.5" />
+            <circle r="15" fill="rgba(12,16,24,0.88)" stroke="#d9a043" stroke-width="2" />
+            <circle r="5.5" fill="#f5cd78" />
+            <text x="0" y="42" text-anchor="middle" fill="#f4eee1" font-family="Georgia, serif" font-size="21" font-weight="700" id="pinMidLabel">Ara Merkez</text>
+          </g>
+
+          <!-- Varış Pin Halkası + Çift Konsantrik Dalga -->
+          <g id="pinEnd" transform="translate(1138, 396)">
+            <circle id="pinEndRipple2" r="24" fill="none" stroke="rgba(255,236,184,0.58)" stroke-width="1.5" opacity="0" />
+            <circle id="pinEndPulse" r="32" fill="none" stroke="rgba(245,205,120,0.58)" stroke-width="1.8" />
+            <circle r="16" fill="rgba(12,16,24,0.90)" stroke="#f5cd78" stroke-width="2.4" />
+            <circle r="6" fill="#fff2cc" />
+            <text x="0" y="-28" text-anchor="middle" fill="#f5cd78" font-family="Georgia, serif" font-size="22" font-weight="700" id="pinEndLabel">Varış Noktası</text>
+          </g>
+
+          <!-- Pusula ve harita ölçek çubuğu -->
+          <g transform="translate(178, 742)" stroke="rgba(217,160,67,0.48)" stroke-width="1.4" fill="none">
+            <line x1="0" y1="0" x2="220" y2="0" />
+            <line x1="0" y1="-8" x2="0" y2="8" />
+            <line x1="110" y1="-5" x2="110" y2="5" />
+            <line x1="220" y1="-8" x2="220" y2="8" />
+            <text x="0" y="-14" fill="#c4bba8" stroke="none" font-family="Consolas, monospace" font-size="14" letter-spacing="2">0 KM</text>
+            <text x="220" y="-14" text-anchor="end" fill="#f5cd78" stroke="none" font-family="Consolas, monospace" font-size="14" letter-spacing="2" id="scaleMaxLabel">1.200 KM</text>
+          </g>
+        </svg>
+      </div>
     </div>
 
     <!-- Derinlik Katmanı 3 (0.85): %8 Güvenli Çerçeve içinde rack-focus analiz kartı & HUD koordinat şeridi -->
     <div class="cv5-layer" data-depth="0.85">
       <div class="cv5-safe-area map-safe-layout">
-        <header class="map-header">
+        <header id="mapHeader" class="map-header">
           <div class="map-header-left">
             <div id="eyebrow" class="cv5-eyebrow">COĞRAFİ ROTA ANALİZİ · 2.5D TOPOGRAFYA</div>
             <h1 id="mainTitle" class="cv5-title">Bölgeler Arası Yayılım ve Geçiş Hattı</h1>
           </div>
-          <div id="coordTag" class="map-coord-pill">37°13'K · 38°55'D</div>
+          <div id="coordTag" class="map-coord-pill cv6-specular">37°13'K · 38°55'D</div>
         </header>
 
         <div class="map-body-row">
           <div id="stopsLegend" class="map-pin-legend"></div>
 
-          <aside id="analysisCard" class="cv5-editorial-card cv5-contact-shadow map-analysis-card cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.4">
+          <aside id="analysisCard" class="cv5-editorial-card cv5-contact-shadow cv6-specular map-analysis-card cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.4">
             <div id="cardKicker" class="map-card-kicker">ROTA BULGUSU · STRATEJİK GEÇİT</div>
             <h2 id="cardTitle" class="map-card-title">Doğal Vadiler Boyunca Kesintisiz Hat</h2>
             <p id="cardDesc" class="map-card-desc">
@@ -328,14 +381,16 @@
       </div>
     </div>
 
-    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & deterministik atmosferik toz -->
+    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık hüzmesi & Sinema v6 deterministik atmosferik toz -->
     <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
       <div class="cv5-light-shaft"></div>
-      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="28"></canvas>
+      <canvas id="mapAtmoCanvas" class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="28" data-cv6-mood="archival"></canvas>
     </div>
 
+    <div class="cv6-anamorphic-streak"></div>
     <div class="cv5-vignette"></div>
     <div class="cv5-grain"></div>
+    <div class="cv6-gate-breathe"></div>
   </div>
 
 <script>
@@ -362,10 +417,39 @@
 
   var ROUTE_TOTAL_LEN = 1040;
   var stopChipEls = [];
+  var parsedMetricOne = null;
+  var parsedMetricTwo = null;
+  var activeMood = "archival";
 
   function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
   function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
   function easeInOutSine(x) { var t = clamp01(x); return -(Math.cos(Math.PI * t) - 1) * 0.5; }
+
+  function parseNumericLabel(rawStr) {
+    var s = String(rawStr || "");
+    var m = s.match(/^(.*?)(\d{1,3}(?:\.\d{3})+|\d+(?:,\d+)?)(.*)$/);
+    if (!m) return null;
+    var numToken = m[2];
+    var hasDotThousands = /\d\.\d{3}/.test(numToken);
+    var cleaned = hasDotThousands ? numToken.replace(/\./g, "") : numToken.replace(",", ".");
+    var val = parseFloat(cleaned);
+    if (!isFinite(val) || val <= 0) return null;
+    return {
+      prefix: m[1] || "",
+      suffix: m[3] || "",
+      target: val,
+      hasDotThousands: hasDotThousands
+    };
+  }
+
+  function formatMetric(meta, val) {
+    var rounded = Math.round(val);
+    var str = String(rounded);
+    if (meta.hasDotThousands) {
+      str = str.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+    }
+    return meta.prefix + str + meta.suffix;
+  }
 
   function applyData(raw) {
     var d = Object.assign({}, DEFAULT_DATA, raw || {});
@@ -384,6 +468,12 @@
     setText("metricOneLbl", d.metricOneLbl);
     setText("metricTwoVal", d.metricTwoVal);
     setText("metricTwoLbl", d.metricTwoLbl);
+
+    parsedMetricOne = parseNumericLabel(d.metricOneVal);
+    parsedMetricTwo = parseNumericLabel(d.metricTwoVal);
+    activeMood = (window.CinemaV6 && typeof window.CinemaV6.resolveMood === "function")
+      ? window.CinemaV6.resolveMood(d.mood || d.lightingTone || "archival")
+      : "archival";
 
     var stops = Array.isArray(d.stops) && d.stops.length >= 3 ? d.stops.slice(0, 3) : DEFAULT_DATA.stops;
     setText("pinStartLabel", stops[0].label);
@@ -417,48 +507,133 @@
   };
 
   window.setTime = function (t, duration) {
+    var v6 = window.CinemaV6;
     var dur = Math.max(0.5, Number(duration) || 6.0);
     var p = clamp01((Number(t) || 0) / dur);
 
-    // Rota stroke-dashoffset animasyonu (0.04 -> 0.78 arasında pürüzsüz tamamlanır)
-    var routeP = easeInOutSine(clamp01((p - 0.04) / 0.74));
+    // 3-Perdeli Koreografi: Perde 1 (0–25%) açılış, Perde 2 (25–72%) rota çizimi & takip, Perde 3 (72–100%) zirve odak
+    var headerP = v6 ? v6.beat(p, 0.0, 0.22, v6.easeOutExpo) : easeOutCubic(clamp01(p / 0.22));
+    var routeP = v6 ? v6.beat(p, 0.06, 0.78, v6.easeInOutCubic) : easeInOutSine(clamp01((p - 0.06) / 0.72));
+
+    var headerEl = document.getElementById("mapHeader");
+    if (headerEl) {
+      headerEl.style.opacity = (0.15 + 0.85 * headerP).toFixed(3);
+      headerEl.style.transform = "translate3d(0, " + ((1 - headerP) * -14).toFixed(2) + "px, 0)";
+    }
+
+    // Dinamik 3D rota takip kamerası (pan + zoom + yumuşak 3D nefes)
+    var mapRig = document.getElementById("mapCameraRig");
+    if (mapRig) {
+      var trackX = (0.5 - routeP) * 44;
+      var trackY = (routeP - 0.35) * 26;
+      var trackScale = 1.03 + 0.055 * routeP + 0.008 * Math.sin(p * Math.PI * 2);
+      var rotX = 1.8 - 1.1 * routeP + 0.35 * Math.sin(p * Math.PI * 2);
+      var rotY = -2.2 + 3.4 * routeP;
+      mapRig.style.transform =
+        "perspective(1400px) translate3d(" + trackX.toFixed(2) + "px, " + trackY.toFixed(2) + "px, 0) " +
+        "rotateX(" + rotX.toFixed(3) + "deg) rotateY(" + rotY.toFixed(3) + "deg) scale(" + trackScale.toFixed(4) + ")";
+    }
+
+    // Rota çizimi (CinemaV6.drawSvgPath + parlayan uç işaretçisi + maskeli kesikli altın şerit)
     var routeArc = document.getElementById("routeArc");
-    if (routeArc) {
+    var routeMaskPath = document.getElementById("routeMaskPath");
+    var tipEl = document.getElementById("routeTip");
+    var tipHaloEl = document.getElementById("routeTipHalo");
+    if (v6 && typeof v6.drawSvgPath === "function" && routeArc) {
+      v6.drawSvgPath(routeArc, routeP, {
+        fallbackLength: ROUTE_TOTAL_LEN,
+        tipEl: tipEl,
+        haloEl: tipHaloEl
+      });
+      if (routeMaskPath) {
+        v6.drawSvgPath(routeMaskPath, routeP, { fallbackLength: ROUTE_TOTAL_LEN });
+      }
+      if (tipEl) {
+        var tipVis = routeP > 0.01 && routeP < 0.995 ? 1 : 0.35;
+        tipEl.style.opacity = tipVis.toFixed(3);
+      }
+      if (tipHaloEl) {
+        var haloPulse = 0.55 + 0.40 * (0.5 + 0.5 * Math.sin(p * Math.PI * 8));
+        tipHaloEl.style.opacity = (routeP > 0.01 ? haloPulse : 0).toFixed(3);
+      }
+    } else if (routeArc) {
       routeArc.style.strokeDasharray = String(ROUTE_TOTAL_LEN);
       routeArc.style.strokeDashoffset = (ROUTE_TOTAL_LEN * (1 - routeP)).toFixed(2);
     }
 
-    // 3 optik pin halkası (deterministik büyüme + nabız)
+    // 3 optik pin halkası (varışta genişleyen çift konsantrik dalga + yay fizikli çipler)
     var pinSpecs = [
-      { id: "pinStart", pulseId: "pinStartPulse", start: 0.02 },
-      { id: "pinMid", pulseId: "pinMidPulse", start: 0.36 },
-      { id: "pinEnd", pulseId: "pinEndPulse", start: 0.68 }
+      { id: "pinStart", pulseId: "pinStartPulse", ripple2Id: "pinStartRipple2", start: 0.04 },
+      { id: "pinMid", pulseId: "pinMidPulse", ripple2Id: "pinMidRipple2", start: 0.40 },
+      { id: "pinEnd", pulseId: "pinEndPulse", ripple2Id: "pinEndRipple2", start: 0.72 }
     ];
     for (var i = 0; i < pinSpecs.length; i++) {
       var spec = pinSpecs[i];
-      var localP = easeOutCubic(clamp01((p - spec.start) / 0.16));
+      var localP = v6 ? v6.beat(p, spec.start, spec.start + 0.16, v6.springOut) : easeOutCubic(clamp01((p - spec.start) / 0.16));
+      var localClamped = clamp01(localP);
       var pinEl = document.getElementById(spec.id);
       if (pinEl) {
-        pinEl.style.opacity = localP.toFixed(3);
+        pinEl.style.opacity = localClamped.toFixed(3);
       }
       var pulseEl = document.getElementById(spec.pulseId);
       if (pulseEl) {
-        var pulseWave = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin((p * 4.0 + i * 0.9) * Math.PI));
-        pulseEl.style.opacity = (localP * pulseWave).toFixed(3);
+        var sinceArrive = Math.max(0, p - spec.start);
+        var ringCycle = (sinceArrive * 2.2) % 1;
+        var ringRadius = 18 + ringCycle * 34;
+        if (typeof pulseEl.setAttribute === "function") {
+          pulseEl.setAttribute("r", ringRadius.toFixed(1));
+        }
+        pulseEl.style.opacity = (localClamped * (1 - ringCycle) * 0.85).toFixed(3);
+      }
+      var ripple2 = document.getElementById(spec.ripple2Id);
+      if (ripple2) {
+        var since2 = Math.max(0, p - spec.start - 0.04);
+        var cycle2 = (since2 * 2.2) % 1;
+        var radius2 = 16 + cycle2 * 44;
+        if (typeof ripple2.setAttribute === "function") {
+          ripple2.setAttribute("r", radius2.toFixed(1));
+        }
+        ripple2.style.opacity = (p > spec.start + 0.04 ? (1 - cycle2) * 0.62 : 0).toFixed(3);
       }
       if (stopChipEls[i]) {
         if (p >= spec.start) stopChipEls[i].classList.add("is-reached");
         else stopChipEls[i].classList.remove("is-reached");
-        stopChipEls[i].style.opacity = (0.30 + 0.70 * localP).toFixed(3);
+        stopChipEls[i].style.opacity = (0.30 + 0.70 * localClamped).toFixed(3);
+        stopChipEls[i].style.transform = "translate3d(0, " + ((1 - localP) * 14).toFixed(2) + "px, 0)";
       }
     }
 
-    // Ön katman Türkçe analiz kartı
-    var cardP = easeOutCubic(clamp01((p - 0.16) / 0.28));
+    // Ön katman Türkçe analiz kartı (Perde 2–3 geçişi + yay fiziği + nazik 3D nefes)
+    var cardP = v6 ? v6.beat(p, 0.18, 0.44, v6.springOut) : easeOutCubic(clamp01((p - 0.18) / 0.26));
     var card = document.getElementById("analysisCard");
     if (card) {
-      card.style.opacity = cardP.toFixed(3);
-      card.style.transform = "translate3d(" + ((1 - cardP) * 26).toFixed(2) + "px, 0, 0)";
+      var breatheY = Math.sin(p * Math.PI * 2) * 3.5;
+      card.style.opacity = clamp01(cardP).toFixed(3);
+      card.style.transform =
+        "perspective(1200px) translate3d(" + ((1 - cardP) * 28).toFixed(2) + "px, " + breatheY.toFixed(2) + "px, 0) " +
+        "rotateY(" + (-1.2 + 0.6 * Math.sin(p * Math.PI * 2)).toFixed(3) + "deg)";
+    }
+
+    // Sayısal metriklerde CinemaV6.countUp animasyonu
+    if (v6 && typeof v6.countUp === "function") {
+      var m1El = document.getElementById("metricOneVal");
+      if (m1El && parsedMetricOne) {
+        m1El.textContent = v6.countUp(p, 0.24, 0.78, 0, parsedMetricOne.target, function (val) {
+          return formatMetric(parsedMetricOne, val);
+        });
+      }
+      var m2El = document.getElementById("metricTwoVal");
+      if (m2El && parsedMetricTwo) {
+        m2El.textContent = v6.countUp(p, 0.28, 0.76, 0, parsedMetricTwo.target, function (val) {
+          return formatMetric(parsedMetricTwo, val);
+        });
+      }
+    }
+
+    // Sinema v6 atmosfer katmanı
+    var atmoCanvas = document.getElementById("mapAtmoCanvas");
+    if (v6 && typeof v6.renderAtmosphere === "function" && atmoCanvas) {
+      v6.renderAtmosphere(atmoCanvas, t, activeMood, { duration: dur, intensity: 0.78 });
     }
 
     if (typeof window.__CINEMA_V5_TICK === "function") {
@@ -470,6 +645,5 @@
   window.setTime(0, 6.0);
 })();
 </script>
-<script src="../cinema_v5_runtime.js"></script>
 </body>
 </html>

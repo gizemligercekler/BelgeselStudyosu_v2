@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const CINEMA_V5_VERSION = '5.0.0';
+export const CINEMA_V6_VERSION = '6.0.0';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,11 +43,14 @@ const PROTECTED_HTML_MARKERS = [
 const V5_HTML_MARKERS = [
   /class=["'][^"']*\bcv5-stage\b/i,
   /\bdata-cinema-v5=["']1["']/i,
+  /\bdata-cinema-v6=["']1["']/i,
   /\bdata-depth=["'][0-9.]+["']/i,
   /\bdata-rack-focus=/i,
   /class=["'][^"']*\bcv5-safe-area\b/i,
   /cinema_v5_kit\.css/i,
+  /cinema_v5_runtime\.js/i,
   /__CINEMA_V5_TICK/,
+  /\bCinemaV6\b/,
 ];
 
 let cachedAssets = null;
@@ -57,7 +61,7 @@ export function loadCinemaV5Assets() {
   const js = fs.readFileSync(CINEMA_V5_RUNTIME_JS_PATH, 'utf-8');
   const cssSha256 = crypto.createHash('sha256').update(css, 'utf-8').digest('hex').slice(0, 16);
   const jsSha256 = crypto.createHash('sha256').update(js, 'utf-8').digest('hex').slice(0, 16);
-  cachedAssets = { css, js, cssSha256, jsSha256, version: CINEMA_V5_VERSION };
+  cachedAssets = { css, js, cssSha256, jsSha256, version: CINEMA_V5_VERSION, v6Version: CINEMA_V6_VERSION };
   return cachedAssets;
 }
 
@@ -79,7 +83,8 @@ export function isCinemaV5Html(html = '') {
 }
 
 /**
- * Safely injects `cinema_v5_kit.css` and `cinema_v5_runtime.js` into an HTML document.
+ * Safely injects `cinema_v5_kit.css` and `cinema_v5_runtime.js` (with `window.CinemaV6`)
+ * into an HTML document (idempotent: zero double injection).
  *
  * @param {string} rawHtml
  * @param {object} [options]
@@ -110,8 +115,8 @@ export function injectCinemaV5(rawHtml, options = {}) {
   const { css, js } = loadCinemaV5Assets();
   const safeCss = css.replace(/<\/style>/gi, '<\\/style>');
   const safeJs = js.replace(/<\/script>/gi, '<\\/script>');
-  const styleTag = `<style data-cinema-v5-kit="1" data-cinema-v5-version="${CINEMA_V5_VERSION}">\n${safeCss}\n</style>`;
-  const scriptTag = `<script data-cinema-v5-runtime="1" data-cinema-v5-version="${CINEMA_V5_VERSION}">\n${safeJs}\n</script>`;
+  const styleTag = `<style data-cinema-v5-kit="1" data-cinema-v5-version="${CINEMA_V5_VERSION}" data-cinema-v6-version="${CINEMA_V6_VERSION}">\n${safeCss}\n</style>`;
+  const scriptTag = `<script data-cinema-v5-runtime="1" data-cinema-v5-version="${CINEMA_V5_VERSION}" data-cinema-v6-version="${CINEMA_V6_VERSION}">\n${safeJs}\n</script>`;
 
   let out = source;
   let injectedSomething = false;
@@ -149,12 +154,15 @@ export function injectCinemaV5(rawHtml, options = {}) {
     injectedSomething = true;
   }
 
-  // 3. Inject or replace Runtime JS (placed before </body> so it wraps scene window.setTime)
+  // 3. Inject or replace Runtime JS (with window.CinemaV6 available BEFORE inline scene <script> tags,
+  //    while the runtime's setTime property hook still wraps subsequent window.setTime assignments!)
   const hasInlineRuntime = /data-cinema-v5-runtime=["']1["']/i.test(out);
   if (!hasInlineRuntime) {
     const extJsRe = /<script\b[^>]*\bsrc=["'][^"']*cinema_v5_runtime\.js["'][^>]*>\s*<\/script>/i;
     if (extJsRe.test(out)) {
       out = out.replace(extJsRe, () => scriptTag);
+    } else if (/<script\b/i.test(out)) {
+      out = out.replace(/<script\b/i, (m) => `${scriptTag}\n${m}`);
     } else if (/<\/body\s*>/i.test(out)) {
       out = out.replace(/<\/body\s*>/i, (m) => `${scriptTag}\n${m}`);
     } else {
@@ -163,7 +171,7 @@ export function injectCinemaV5(rawHtml, options = {}) {
     injectedSomething = true;
   }
 
-  // 4. Mark <html> tag with data-cinema-v5="1" for v5 documents
+  // 4. Mark <html> tag with data-cinema-v5="1" for v5/v6 documents
   if (isV5 && /<html\b(?![^>]*data-cinema-v5=)/i.test(out)) {
     out = out.replace(/<html\b/i, '<html data-cinema-v5="1"');
   }

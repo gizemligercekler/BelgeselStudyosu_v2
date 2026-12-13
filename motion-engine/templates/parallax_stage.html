@@ -1,8 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Parallax Stage 2.5D v3 — BelgeselStudyosu</title>
+<title>Parallax Stage 2.5D v6 — BelgeselStudyosu</title>
+<link rel="stylesheet" href="../cinema_v5/cinema_v5_kit.css" />
+<script src="../cinema_v5/cinema_v5_runtime.js"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -321,6 +323,7 @@
 
     <canvas id="grainCanvas" width="1920" height="1080"></canvas>
 
+    <div class="cv6-gate-breathe"></div>
     <div class="fg-vignette"></div>
     <div class="cinema-frame"></div>
   </div>
@@ -338,11 +341,25 @@
   };
 
   let activeAtmos = "dust_rays";
+  let activeV6Mood = "golden";
+  let activeCameraPreset = "aerial_tilt";
   let activePalette = "golden_dawn";
   let isLeftLayout = false;
   let grainBuilt = false;
   let hasEraBadgeContent = false;
   let hasCaptionPanelContent = false;
+
+  function resolveV6MoodFromData(atmos, tone, eraText, paletteName) {
+    if (atmos === "embers") return "ember";
+    if (atmos === "mist") return "storm";
+    if (atmos === "stars") return "cosmos";
+    if (paletteName === "ivory_parchment") return "archival";
+    const combined = `${tone || ""} ${eraText || ""}`;
+    if (window.CinemaV6 && typeof window.CinemaV6.resolveMood === "function" && combined.trim()) {
+      return window.CinemaV6.resolveMood(combined);
+    }
+    return "golden";
+  }
 
   // Seeded deterministic PRNG (zero Math.random!)
   function createRng(seed) {
@@ -694,6 +711,20 @@
     } else {
       activePalette = "golden_dawn";
     }
+    activeV6Mood = resolveV6MoodFromData(
+      activeAtmos,
+      data.lightingTone || data.mood || "",
+      `${data.era || ""} ${data.eraLabel || ""} ${data.title || ""}`,
+      activePalette
+    );
+    const rawPreset = String(data.cameraPreset || "").trim().toLowerCase();
+    activeCameraPreset = ["dolly_push", "orbital_drift", "aerial_tilt", "doc_sweep", "dramatic_reveal"].includes(rawPreset)
+      ? rawPreset
+      : activeV6Mood === "cosmos"
+        ? "orbital_drift"
+        : activeV6Mood === "storm"
+          ? "dramatic_reveal"
+          : "aerial_tilt";
 
     // v4.0-A: Large title overlay box is OFF by default so photographs breathe cleanly and never collide with BÖLÜM cards!
     const allowLegacyTitleCard = data.showTitleCard === true;
@@ -802,39 +833,60 @@
   }
 
   function setTime(t, duration) {
+    const time = Number(t) || 0;
     const dur = Math.max(0.5, Number(duration) || 5.0);
-    const p = clamp01(t / dur);
-    const ep = easeInOutCubic(p);
+    const p = clamp01(time / dur);
+    const v6 = window.CinemaV6;
+    const ep = v6 ? v6.easeInOutCubic(p) : easeInOutCubic(p);
 
-    // 1. 2.5D CSS 3D Perspective Parallax Rig
-    const scale = 1.07 + 0.085 * ep;
-    const rotY = -2.2 + 4.4 * ep;
-    const rotX = 1.1 - 2.0 * ep;
-    const tx = -24 + 48 * ep;
-    const ty = 12 - 22 * ep;
-    document.getElementById("depthRig").style.transform =
-      `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg) scale(${scale.toFixed(5)})`;
+    // 3-Act Choreography: opening focus (0-25%) -> mid drift (25-72%) -> final push-in (72-100%)
+    const act1 = v6 ? v6.beat(time, 0, dur * 0.25, "expo") : easeOutCubic(clamp01(p / 0.25));
+    const act2 = v6 ? v6.beat(time, dur * 0.25, dur * 0.72, "cubic") : easeInOutCubic(clamp01((p - 0.25) / 0.47));
+    const act3 = v6 ? v6.beat(time, dur * 0.72, dur, "sine") : easeInOutCubic(clamp01((p - 0.72) / 0.28));
+
+    // 1. CinemaV6 3D Camera Rig (perspective(1400px) + smooth C1 cosine perspective & push-in)
+    const depthRig = document.getElementById("depthRig");
+    if (depthRig) {
+      if (v6 && typeof v6.camera3D === "function") {
+        const cam = v6.camera3D(null, time, activeCameraPreset, 0.96, dur);
+        const stageScale = cam.scale * (1 + 0.015 * act1 + 0.022 * act3);
+        const actShiftY = (1 - act1) * 10 - act2 * 6;
+        depthRig.style.transform =
+          `perspective(1400px) translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + actShiftY).toFixed(2)}px, ${cam.tz.toFixed(2)}px) ` +
+          `rotateX(${cam.rx.toFixed(3)}deg) rotateY(${cam.ry.toFixed(3)}deg) rotateZ(${cam.rz.toFixed(3)}deg) ` +
+          `scale(${stageScale.toFixed(5)})`;
+      } else {
+        const scale = 1.07 + 0.085 * ep;
+        depthRig.style.transform =
+          `perspective(1400px) translate3d(${(-24 + 48 * ep).toFixed(2)}px, ${(12 - 22 * ep).toFixed(2)}px, 0) scale(${scale.toFixed(5)})`;
+      }
+    }
 
     // Mid-plane light flare moves faster for stereo parallax depth
-    const flareX = (ep - 0.5) * 110;
-    const flareY = Math.sin(p * Math.PI) * -28;
+    const flareX = (ep - 0.5) * 124;
+    const flareY = Math.sin(p * Math.PI) * -32;
     document.getElementById("parallaxFlare").style.transform =
-      `translate3d(${flareX.toFixed(2)}px, ${flareY.toFixed(2)}px, 0) scale(${(1 + 0.06 * ep).toFixed(4)})`;
+      `translate3d(${flareX.toFixed(2)}px, ${flareY.toFixed(2)}px, 0) scale(${(1 + 0.07 * ep + 0.02 * act3).toFixed(4)})`;
 
-    // 2. Deterministic Canvas 2D Atmosphere
-    renderAtmosphere(t, p);
+    // 2. CinemaV6 Deterministic Volumetric Light & Atmosphere Engine (purely seeded)
+    const atmoCanvas = document.getElementById("atmosphereCanvas");
+    if (atmoCanvas && v6 && typeof v6.renderAtmosphere === "function") {
+      v6.renderAtmosphere(atmoCanvas, time, activeV6Mood, { intensity: 0.92 });
+    } else {
+      renderAtmosphere(time, p);
+    }
 
-    // 3. Minimal top-right era/location tag (0.4s fade-in -> hold -> smooth fade-out after 3.5s)
+    // 3. Minimal top-right era/location tag (spring-physics fade-in -> hold -> smooth fade-out after 3.5s)
     if (hasEraBadgeContent) {
       const eraBadgeTopEl = document.getElementById("eraLocationBadge");
       if (eraBadgeTopEl) {
-        const inP = easeOutCubic(clamp01(t / 0.4));
+        const inP = v6 ? v6.beat(time, 0, 0.45, "spring") : easeOutCubic(clamp01(time / 0.4));
         const fadeOutStart = Math.min(3.5, Math.max(0.8, dur - 0.7));
         const fadeOutDur = 0.55;
-        const outP = t <= fadeOutStart ? 1 : 1 - easeInOutCubic(clamp01((t - fadeOutStart) / fadeOutDur));
-        const op = Math.min(inP, outP);
+        const outP = time <= fadeOutStart ? 1 : 1 - easeInOutCubic(clamp01((time - fadeOutStart) / fadeOutDur));
+        const op = Math.min(clamp01(inP), outP);
         eraBadgeTopEl.style.opacity = op.toFixed(4);
-        eraBadgeTopEl.style.transform = `translate3d(0, ${((1 - inP) * -8).toFixed(2)}px, 0)`;
+        eraBadgeTopEl.style.transform = `translate3d(0, ${((1 - inP) * -10).toFixed(2)}px, 0)`;
       }
     }
 
@@ -843,27 +895,27 @@
     // 4. Era eyebrow slide-in (legacy explicit showTitleCard only)
     const eraRow = document.getElementById("eraRow");
     if (!eraRow.classList.contains("is-empty")) {
-      const eraP = easeOutCubic(clamp01((t - 0.08) / Math.min(0.52, dur * 0.16)));
-      eraRow.style.opacity = eraP.toFixed(4);
-      eraRow.style.transform = `translate3d(${((1 - eraP) * -24).toFixed(2)}px, 0, 0)`;
+      const eraP = v6 ? v6.beat(time, 0.08, Math.min(0.60, dur * 0.20), "spring") : easeOutCubic(clamp01((time - 0.08) / Math.min(0.52, dur * 0.16)));
+      eraRow.style.opacity = clamp01(eraP).toFixed(4);
+      eraRow.style.transform = `translate3d(${((1 - eraP) * -26).toFixed(2)}px, 0, 0)`;
     }
 
-    // 4. Title cinematic clip-path mask reveal
-    const titleP = easeOutCubic(clamp01((t - 0.16) / Math.min(0.75, dur * 0.24)));
+    // 5. Title cinematic clip-path mask reveal
+    const titleP = v6 ? v6.beat(time, 0.16, Math.min(0.92, dur * 0.28), "expo") : easeOutCubic(clamp01((time - 0.16) / Math.min(0.75, dur * 0.24)));
     const titleEl = document.getElementById("titleEl");
     const clipBottom = (1 - titleP) * 100;
     titleEl.style.clipPath = `inset(0% 0% ${clipBottom.toFixed(2)}% 0%)`;
     titleEl.style.transform = `translate3d(0, ${((1 - titleP) * 44).toFixed(2)}px, 0)`;
     titleEl.style.opacity = clamp01(titleP * 1.8).toFixed(4);
 
-    // 5. Golden rule wipe
-    const ruleP = easeInOutCubic(clamp01((t - Math.min(0.45, dur * 0.18)) / Math.min(0.65, dur * 0.22)));
+    // 6. Golden rule wipe
+    const ruleP = v6 ? v6.beat(time, Math.min(0.42, dur * 0.16), Math.min(1.05, dur * 0.36), "cubic") : easeInOutCubic(clamp01((time - Math.min(0.45, dur * 0.18)) / Math.min(0.65, dur * 0.22)));
     document.getElementById("titleRule").style.transform = `scaleX(${ruleP.toFixed(4)})`;
 
-    // 6. Subtitle glide-in
+    // 7. Subtitle glide-in
     const subEl = document.getElementById("subtitleEl");
     if (!subEl.classList.contains("is-empty")) {
-      const subP = easeOutCubic(clamp01((t - Math.min(0.58, dur * 0.24)) / Math.min(0.65, dur * 0.22)));
+      const subP = v6 ? v6.beat(time, Math.min(0.56, dur * 0.22), Math.min(1.22, dur * 0.42), "expo") : easeOutCubic(clamp01((time - Math.min(0.58, dur * 0.24)) / Math.min(0.65, dur * 0.22)));
       subEl.style.opacity = subP.toFixed(4);
       subEl.style.transform = `translate3d(0, ${((1 - subP) * 20).toFixed(2)}px, 0)`;
     }

@@ -1,8 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Route Map v2 — BelgeselStudyosu v2</title>
+<title>Route Map v6 — BelgeselStudyosu v2</title>
+<link rel="stylesheet" href="../cinema_v5/cinema_v5_kit.css" />
+<script src="../cinema_v5/cinema_v5_runtime.js"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -326,6 +328,8 @@
       <text x="9" y="84" fill="rgba(226,232,240,0.62)" font-family="Georgia, serif" font-size="12" text-anchor="middle">B</text>
     </svg>
 
+    <canvas id="v6AtmosphereCanvas" class="cv6-atmosphere-canvas" width="1920" height="1080"></canvas>
+    <div class="cv6-gate-breathe"></div>
     <div class="vignette"></div>
   </div>
 
@@ -345,6 +349,7 @@
 
   let state = {
     routePath: null,
+    routeDashPath: null,
     routeLen: 0,
     leadDot: null,
     leadHalo: null,
@@ -711,7 +716,7 @@
       "stroke-dasharray": "9 10"
     }));
 
-    // Main animated glowing golden route path
+    // Main animated glowing golden route path + dashed archival overlay
     const routePath = svgEl("path", {
       d: routeD,
       fill: "none",
@@ -723,7 +728,19 @@
     });
     svg.appendChild(routePath);
 
+    const routeDashPath = svgEl("path", {
+      d: routeD,
+      fill: "none",
+      stroke: "rgba(255, 246, 206, 0.72)",
+      "stroke-width": "2.2",
+      "stroke-linecap": "round",
+      "stroke-dasharray": "10 12",
+      opacity: "0.85"
+    });
+    svg.appendChild(routeDashPath);
+
     const routeLen = routePath.getTotalLength ? routePath.getTotalLength() : 1200;
+    routePath.setAttribute("data-path-length", String(routeLen));
     routePath.setAttribute("stroke-dasharray", String(routeLen));
     routePath.setAttribute("stroke-dashoffset", String(routeLen));
 
@@ -840,6 +857,7 @@
 
     state = {
       routePath,
+      routeDashPath,
       routeLen,
       leadDot,
       leadHalo,
@@ -852,74 +870,89 @@
   }
 
   function setTime(t, duration) {
+    const time = Number(t) || 0;
     const dur = Math.max(0.5, Number(duration) || 5.0);
-    const p = clamp01(t / dur);
+    const p = clamp01(time / dur);
+    const v6 = window.CinemaV6;
 
-    // Cartouche entrance
-    const cartP = easeOutCubic(clamp01(t / Math.min(0.60, dur * 0.18)));
+    // Subtle CinemaV6 archival dust & museum light over cartography
+    const atmoCanvas = document.getElementById("v6AtmosphereCanvas");
+    if (atmoCanvas && v6 && typeof v6.renderAtmosphere === "function") {
+      v6.renderAtmosphere(atmoCanvas, time, "archival", { intensity: 0.65 });
+    }
+
+    // Act 1 (0-25%): Cartouche spring-physics entrance
+    const cartP = v6 ? v6.beat(time, 0, Math.min(0.68, dur * 0.20), "spring") : easeOutCubic(clamp01(time / Math.min(0.60, dur * 0.18)));
     const cart = document.getElementById("cartouche");
-    cart.style.opacity = cartP.toFixed(4);
-    cart.style.transform = `translate3d(${((1 - cartP) * -24).toFixed(2)}px, 0, 0)`;
+    cart.style.opacity = clamp01(cartP).toFixed(4);
+    cart.style.transform = `translate3d(${((1 - cartP) * -28).toFixed(2)}px, 0, 0)`;
 
-    // Route drawing progress across middle 60% of duration (15% -> 75%) so camera smoothly
-    // zooms in during 0..15%, tracks Stop 1 -> Stop N during 15..75%, and pulls back during 75..100%!
+    // Route drawing progress across Act 2 (15% -> 75%) via CinemaV6.drawSvgPath
     const routeStart = dur * 0.15;
     const routeEnd = dur * 0.75;
-    const routeP = easeInOutCubic(clamp01((t - routeStart) / Math.max(0.25, routeEnd - routeStart)));
+    const routeP = v6
+      ? v6.beat(time, routeStart, Math.max(routeStart + 0.25, routeEnd), "cubic")
+      : easeInOutCubic(clamp01((time - routeStart) / Math.max(0.25, routeEnd - routeStart)));
 
     const firstPt = state.pts[0] || { x: 960, y: 540 };
     const lastPt = state.pts[state.pts.length - 1] || firstPt;
     let activePt = firstPt;
     if (state.routePath) {
-      state.routePath.setAttribute("stroke-dashoffset", (state.routeLen * (1 - routeP)).toFixed(2));
-      if (state.routePath.getPointAtLength) {
-        activePt = state.routePath.getPointAtLength(state.routeLen * routeP);
-        if (state.leadDot && state.leadHalo) {
-          state.leadDot.setAttribute("cx", activePt.x.toFixed(2));
-          state.leadDot.setAttribute("cy", activePt.y.toFixed(2));
-          state.leadHalo.setAttribute("cx", activePt.x.toFixed(2));
-          state.leadHalo.setAttribute("cy", activePt.y.toFixed(2));
-          const leadVis = routeP > 0.005 && routeP < 0.995 ? 1 : 0;
-          state.leadDot.setAttribute("opacity", String(leadVis));
-          state.leadHalo.setAttribute("opacity", (leadVis * (0.65 + 0.35 * Math.sin(t * 7))).toFixed(3));
+      if (v6 && typeof v6.drawSvgPath === "function") {
+        const res = v6.drawSvgPath(state.routePath, routeP, {
+          length: state.routeLen,
+          tipEl: state.leadDot,
+          haloEl: state.leadHalo,
+          keepTipAtEnd: false
+        });
+        if (res.point) activePt = res.point;
+        if (state.leadHalo && routeP > 0.005 && routeP < 0.995) {
+          state.leadHalo.style.opacity = (0.65 + 0.35 * Math.sin(time * 7)).toFixed(3);
         }
+      } else {
+        state.routePath.setAttribute("stroke-dashoffset", (state.routeLen * (1 - routeP)).toFixed(2));
+        if (state.routePath.getPointAtLength) {
+          activePt = state.routePath.getPointAtLength(state.routeLen * routeP);
+        }
+      }
+      if (state.routeDashPath) {
+        // Clip dashed sheen cleanly behind the active golden route head
+        state.routeDashPath.style.opacity = (0.65 * clamp01(routeP * 4)).toFixed(3);
+        state.routeDashPath.setAttribute("stroke-dashoffset", (-time * 26).toFixed(2));
       }
     }
 
-    // LEMMiNO & Johnny Harris 3-Phase Deterministic 2.5D Virtual Camera:
-    // - Phase 1 (0% -> 15%): Smooth zoom-in 1.00 -> 1.55 onto Stop 1
-    // - Phase 2 (15% -> 75%): Glide smoothly tracking active route head (Stop 1 -> Stop N) at 1.55x
-    // - Phase 3 (75% -> 100%): Majestic zoom-out 1.55 -> 1.04 back to full geography overview
+    // LEMMiNO & Johnny Harris 3-Act Deterministic 3D Virtual Camera + continuous gentle breathing
     let camScale = 1.0;
     let camFocusX = 960;
     let camFocusY = 540;
     let camTiltX = 0;
 
     if (p < 0.15) {
-      const zIn = easeInOutCubic(p / 0.15);
-      camScale = 1.0 + 0.55 * zIn;
+      const zIn = v6 ? v6.easeInOutCubic(p / 0.15) : easeInOutCubic(p / 0.15);
+      camScale = 1.02 + 0.53 * zIn;
       camFocusX = 960 + (firstPt.x - 960) * zIn;
       camFocusY = 540 + (firstPt.y - 540) * zIn;
-      camTiltX = 4.2 * zIn;
+      camTiltX = 4.6 * zIn;
     } else if (p <= 0.75) {
       const trackPhase = (p - 0.15) / 0.60;
-      camScale = 1.55 + Math.sin(trackPhase * Math.PI) * 0.04;
+      camScale = 1.55 + Math.sin(trackPhase * Math.PI) * 0.05;
       camFocusX = activePt.x;
       camFocusY = activePt.y;
-      camTiltX = 4.2 + Math.sin(trackPhase * Math.PI) * 1.4;
+      camTiltX = 4.6 + Math.sin(trackPhase * Math.PI) * 1.5;
     } else {
-      const zOut = easeInOutCubic((p - 0.75) / 0.25);
-      camScale = 1.55 - 0.51 * zOut; // 1.55 -> 1.04
+      const zOut = v6 ? v6.easeInOutCubic((p - 0.75) / 0.25) : easeInOutCubic((p - 0.75) / 0.25);
+      camScale = 1.55 - 0.49 * zOut;
       camFocusX = lastPt.x + (960 - lastPt.x) * zOut;
       camFocusY = lastPt.y + (540 - lastPt.y) * zOut;
-      camTiltX = 4.2 * (1 - zOut);
+      camTiltX = 4.6 * (1 - zOut) + 1.2 * zOut;
     }
 
-    // Pan so camFocus sits near viewport center, scaled safely to avoid off-map voids
-    const panX = Math.max(-520, Math.min(520, (960 - camFocusX) * camScale * 0.68));
-    const panY = Math.max(-300, Math.min(300, (540 - camFocusY) * camScale * 0.68));
+    const panX = Math.max(-520, Math.min(520, (960 - camFocusX) * camScale * 0.68)) + Math.sin(time * 0.45) * 4;
+    const panY = Math.max(-300, Math.min(300, (540 - camFocusY) * camScale * 0.68)) + Math.cos(time * 0.36) * 3;
+    const camRotY = Math.sin(p * Math.PI) * 1.6 + Math.sin(time * 0.4) * 0.25;
     document.getElementById("mapCamera").style.transform =
-      `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) rotateX(${camTiltX.toFixed(3)}deg) scale(${camScale.toFixed(5)})`;
+      `perspective(1400px) translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) rotateX(${camTiltX.toFixed(3)}deg) rotateY(${camRotY.toFixed(3)}deg) scale(${camScale.toFixed(5)})`;
 
     let reachedCount = 0;
     let latestStopIdx = 0;
@@ -930,42 +963,45 @@
         latestStopIdx = idx;
       }
 
-      const appear = easeOutCubic(clamp01((triggerP + 0.02) / 0.12));
-      sn.pinOuter.setAttribute("opacity", appear.toFixed(4));
-      sn.pinOuter.setAttribute("r", (6 + 7.5 * appear).toFixed(2));
-      sn.pinCore.setAttribute("opacity", appear.toFixed(4));
-      sn.stem.setAttribute("opacity", appear.toFixed(4));
+      const rawAppear = clamp01((triggerP + 0.02) / 0.12);
+      const appear = v6 ? v6.easeOutExpo(rawAppear) : easeOutCubic(rawAppear);
+      const pop = v6 ? v6.springOut(rawAppear) : appear;
+      sn.pinOuter.setAttribute("opacity", clamp01(appear).toFixed(4));
+      sn.pinOuter.setAttribute("r", (6 + 7.5 * pop).toFixed(2));
+      sn.pinCore.setAttribute("opacity", clamp01(appear).toFixed(4));
+      sn.stem.setAttribute("opacity", clamp01(appear).toFixed(4));
 
-      const cardDy = (1 - appear) * (sn.placeBelow ? 12 : -12);
-      sn.labelAnchor.style.opacity = appear.toFixed(4);
-      sn.labelAnchor.style.transform = `translate3d(0, ${cardDy.toFixed(2)}px, 0) scale(${(0.95 + 0.05 * appear).toFixed(4)})`;
+      const cardDy = (1 - pop) * (sn.placeBelow ? 16 : -16);
+      sn.labelAnchor.style.opacity = clamp01(appear).toFixed(4);
+      sn.labelAnchor.style.transform = `translate3d(0, ${cardDy.toFixed(2)}px, 0) scale(${(0.92 + 0.08 * pop).toFixed(4)})`;
 
-      // Expanding luminous ripple rings upon arrival
+      // Expanding concentric luminous pulse ripples upon arrival
       const r1P = clamp01((triggerP + 0.01) / 0.26);
       const r2P = clamp01((triggerP - 0.06) / 0.30);
       if (r1P > 0 && r1P < 1) {
-        sn.ripple1.setAttribute("r", (12 + 52 * easeOutCubic(r1P)).toFixed(2));
-        sn.ripple1.setAttribute("opacity", ((1 - r1P) * 0.88).toFixed(4));
+        sn.ripple1.setAttribute("r", (12 + 58 * (v6 ? v6.easeOutExpo(r1P) : easeOutCubic(r1P))).toFixed(2));
+        sn.ripple1.setAttribute("opacity", ((1 - r1P) * 0.90).toFixed(4));
       } else {
         sn.ripple1.setAttribute("opacity", "0");
       }
       if (r2P > 0 && r2P < 1) {
-        sn.ripple2.setAttribute("r", (12 + 78 * easeOutCubic(r2P)).toFixed(2));
-        sn.ripple2.setAttribute("opacity", ((1 - r2P) * 0.68).toFixed(4));
+        sn.ripple2.setAttribute("r", (12 + 86 * (v6 ? v6.easeOutExpo(r2P) : easeOutCubic(r2P))).toFixed(2));
+        sn.ripple2.setAttribute("opacity", ((1 - r2P) * 0.72).toFixed(4));
       } else {
         sn.ripple2.setAttribute("opacity", "0");
       }
     });
 
     const counter = document.getElementById("stopCounter");
-    counter.textContent = `DURAKLAR: ${reachedCount} / ${state.totalStops}`;
+    const pctText = v6 ? v6.countUp(time, routeStart, routeEnd, 0, 100, (val) => `%${Math.round(val)}`) : `%${Math.round(routeP * 100)}`;
+    counter.textContent = `DURAKLAR: ${reachedCount} / ${state.totalStops} · ${pctText}`;
 
-    // v3: Update bottom-center active stop mini info card
+    // Update bottom-center active stop mini info card
     const activeCard = document.getElementById("activeStopCard");
     const activePtInfo = state.pts[latestStopIdx];
     if (activeCard && activePtInfo) {
-      const cardFade = easeOutCubic(clamp01((t - 0.18) / Math.min(0.45, dur * 0.14)));
-      activeCard.style.opacity = cardFade.toFixed(4);
+      const cardFade = v6 ? v6.beat(time, 0.18, Math.min(0.68, dur * 0.18), "spring") : easeOutCubic(clamp01((time - 0.18) / Math.min(0.45, dur * 0.14)));
+      activeCard.style.opacity = clamp01(cardFade).toFixed(4);
       document.getElementById("activeStopName").textContent = activePtInfo.name;
       const yrEl = document.getElementById("activeStopYear");
       if (activePtInfo.year) {

@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr" data-cinema-v5="1">
+<html lang="tr" data-cinema-v5="1" data-cinema-v6="1">
 <head>
 <meta charset="UTF-8" />
-<title>Fotoğraf Üstü 2.5D Editoryal Analiz v5 — Sinema v5 Evrensel Şablon</title>
+<title>Fotoğraf Üstü 2.5D Editoryal Analiz v6 — Sinema v6 Evrensel Şablon</title>
 <link rel="stylesheet" href="../cinema_v5_kit.css" />
+<script src="../cinema_v5_runtime.js"></script>
 <style>
   html, body {
     margin: 0;
@@ -14,11 +15,18 @@
     background: #080b11;
   }
 
+  .pc-3d-photo-rig {
+    position: absolute;
+    inset: 0;
+    transform-style: preserve-3d;
+    will-change: transform;
+  }
+
   .pc-procedural-fallback {
     position: absolute;
     inset: 0;
     background:
-      radial-gradient(ellipse 68% 62% at 38% 46%, rgba(196, 146, 78, 0.22) 0%, rgba(30, 36, 48, 0.65) 48%, #090c13 100%);
+      radial-gradient(ellipse 68% 62% at 38% 46%, rgba(196, 146, 78, 0.24) 0%, rgba(30, 36, 48, 0.65) 48%, #090c13 100%);
   }
 
   .pc-fallback-svg {
@@ -48,6 +56,7 @@
     top: 332px;
     width: 268px;
     height: 268px;
+    will-change: transform, opacity;
   }
 
   .pc-magnifier-cross {
@@ -80,6 +89,7 @@
     display: flex;
     flex-direction: column;
     gap: 20px;
+    will-change: transform, opacity;
   }
 
   .pc-fact-list {
@@ -99,6 +109,7 @@
     padding-bottom: 10px;
     border-bottom: 1px solid var(--cv5-hairline-subtle);
     font-size: 20px;
+    will-change: transform, opacity;
   }
 
   .pc-fact-key {
@@ -115,6 +126,7 @@
     font-weight: 700;
     color: var(--cv5-ink-primary);
     text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   .pc-bottom-ruler {
@@ -123,29 +135,31 @@
 </style>
 </head>
 <body>
-  <div id="stage" class="cv5-stage" data-palette="slate" data-duration="6" data-cam-pan-x="56" data-cam-pan-y="14" data-cam-zoom="0.046">
-    <!-- Derinlik Katmanı 1 (0.15): Sinematik renk derecelendirilmiş fotoğraf + offline arşiv fallback (Rack-Focus BG) -->
+  <div id="stage" class="cv5-stage cv6-3d-stage" data-palette="slate" data-duration="6" data-cam-pan-x="56" data-cam-pan-y="14" data-cam-zoom="0.046">
+    <!-- Derinlik Katmanı 1 (0.15): Sinematik renk derecelendirilmiş fotoğraf + 3D kamera rigi (Rack-Focus BG) -->
     <div class="cv5-layer cv5-rack-bg" data-depth="0.15" data-rack-focus="bg" data-rack-max-blur="4.2" data-base-filter="contrast(1.06) saturate(0.84)">
-      <div class="cv5-photo-backdrop">
-        <div id="proceduralFallback" class="pc-procedural-fallback">
-          <div class="cv5-texture-slate"></div>
-          <svg class="pc-fallback-svg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
-            <g fill="none" stroke="rgba(217,160,67,0.22)" stroke-width="1.2">
-              <ellipse cx="620" cy="466" rx="410" ry="260" />
-              <ellipse cx="620" cy="466" rx="310" ry="190" stroke-dasharray="8 10" />
-              <ellipse cx="620" cy="466" rx="205" ry="126" />
-              <path d="M180 760 C380 610 520 670 720 520 C910 380 1160 460 1440 310" stroke="rgba(245,205,120,0.30)" stroke-width="2" />
-              <path d="M140 830 C410 690 590 740 820 590 C1020 460 1250 520 1560 390" stroke="rgba(176,196,226,0.20)" stroke-width="1.4" />
-            </g>
-            <!-- Topografik/arkeolojik referans karelajı -->
-            <g stroke="rgba(244,238,225,0.06)" stroke-width="1">
-              <line x1="620" y1="80" x2="620" y2="980" />
-              <line x1="120" y1="466" x2="1120" y2="466" />
-            </g>
-          </svg>
+      <div id="photo3dRig" class="pc-3d-photo-rig">
+        <div class="cv5-photo-backdrop">
+          <div id="proceduralFallback" class="pc-procedural-fallback">
+            <div class="cv5-texture-slate"></div>
+            <svg class="pc-fallback-svg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+              <g fill="none" stroke="rgba(217,160,67,0.22)" stroke-width="1.2">
+                <ellipse cx="620" cy="466" rx="410" ry="260" />
+                <ellipse cx="620" cy="466" rx="310" ry="190" stroke-dasharray="8 10" />
+                <ellipse cx="620" cy="466" rx="205" ry="126" />
+                <path d="M180 760 C380 610 520 670 720 520 C910 380 1160 460 1440 310" stroke="rgba(245,205,120,0.30)" stroke-width="2" />
+                <path d="M140 830 C410 690 590 740 820 590 C1020 460 1250 520 1560 390" stroke="rgba(176,196,226,0.20)" stroke-width="1.4" />
+              </g>
+              <!-- Topografik/arkeolojik referans karelajı -->
+              <g stroke="rgba(244,238,225,0.06)" stroke-width="1">
+                <line x1="620" y1="80" x2="620" y2="980" />
+                <line x1="120" y1="466" x2="1120" y2="466" />
+              </g>
+            </svg>
+          </div>
+          <img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />
+          <div class="cv5-photo-scrim"></div>
         </div>
-        <img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />
-        <div class="cv5-photo-scrim"></div>
       </div>
     </div>
 
@@ -156,7 +170,16 @@
           <div class="pc-magnifier-cross"></div>
         </div>
         <svg class="pc-leader-svg" viewBox="0 0 1920 1080">
+          <defs>
+            <radialGradient id="pcTipGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#fff7de" stop-opacity="1" />
+              <stop offset="50%" stop-color="#f5cd78" stop-opacity="0.55" />
+              <stop offset="100%" stop-color="#d9a043" stop-opacity="0" />
+            </radialGradient>
+          </defs>
           <path id="leaderPath" d="M754 466 L936 466 L1012 418 L1120 418" fill="none" stroke="#f5cd78" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+          <circle id="leaderTipHalo" cx="754" cy="466" r="16" fill="url(#pcTipGlow)" opacity="0" />
+          <circle id="leaderTip" cx="754" cy="466" r="4.8" fill="#fff7dc" opacity="0" />
           <circle id="leaderAnchor" cx="754" cy="466" r="5" fill="#f5cd78" />
           <circle id="leaderEnd" cx="1120" cy="418" r="5" fill="#f5cd78" />
         </svg>
@@ -166,14 +189,14 @@
     <!-- Derinlik Katmanı 3 (0.80): %8 Güvenli Çerçeve içinde Türkçe Editoryal Analiz Kartı & Ölçüm Cetveli -->
     <div class="cv5-layer" data-depth="0.80">
       <div class="cv5-safe-area">
-        <header>
+        <header id="pcHeader">
           <div id="eyebrow" class="cv5-eyebrow">GÖRSEL ANALİZ · 2.5D EDİTORYAL İNCELEME</div>
           <h1 id="mainTitle" class="cv5-title">Yüzey Katmanlarının Teknik Çözümlemesi</h1>
         </header>
 
         <div class="pc-grid">
           <div></div>
-          <aside id="analysisCard" class="cv5-editorial-card cv5-contact-shadow pc-analysis-panel cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.2">
+          <aside id="analysisCard" class="cv5-editorial-card cv5-contact-shadow cv6-specular pc-analysis-panel cv5-rack-fg" data-rack-focus="fg" data-rack-max-blur="3.2">
             <div>
               <div id="cardTag" class="cv5-stat-label">ODAK BÖLGESİ · ÖLÇÜM KAYDI</div>
               <h2 id="cardHeading" style="margin:10px 0 10px; font-family:var(--cv5-font-serif); font-size:32px; line-height:1.2; color:var(--cv5-ink-primary);">
@@ -199,14 +222,16 @@
       </div>
     </div>
 
-    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık ve deterministik toz -->
+    <!-- Derinlik Katmanı 4 (1.0): Hacimsel ışık ve Sinema v6 deterministik toz -->
     <div class="cv5-layer" data-depth="1.0" style="pointer-events: none;">
       <div class="cv5-light-shaft"></div>
-      <canvas class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="24"></canvas>
+      <canvas id="pcAtmoCanvas" class="cv5-dust-canvas" width="1920" height="1080" data-dust-count="24" data-cv6-mood="archival"></canvas>
     </div>
 
+    <div class="cv6-anamorphic-streak"></div>
     <div class="cv5-vignette"></div>
     <div class="cv5-grain"></div>
+    <div class="cv6-gate-breathe"></div>
   </div>
 
 <script>
@@ -224,6 +249,9 @@
       { key: "BULGU TÜRÜ", value: "Yüzey & Oran Analizi" }
     ]
   };
+
+  var factEls = [];
+  var activeMood = "archival";
 
   function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
   function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -271,8 +299,13 @@
     setText("cardHeading", d.cardHeading);
     setText("cardBody", d.cardBody || d.subtitle);
 
+    activeMood = (window.CinemaV6 && typeof window.CinemaV6.resolveMood === "function")
+      ? window.CinemaV6.resolveMood(d.mood || d.lightingTone || "archival")
+      : "archival";
+
     var list = document.getElementById("factList");
     var facts = Array.isArray(d.facts) && d.facts.length > 0 ? d.facts.slice(0, 4) : DEFAULT_DATA.facts;
+    factEls = [];
     if (list) {
       list.innerHTML = "";
       for (var i = 0; i < facts.length; i++) {
@@ -282,6 +315,7 @@
         li.querySelector(".pc-fact-key").textContent = String(facts[i].key || "");
         li.querySelector(".pc-fact-val").textContent = String(facts[i].value || "");
         list.appendChild(li);
+        factEls.push(li);
       }
     }
 
@@ -296,22 +330,43 @@
   };
 
   window.setTime = function (t, duration) {
+    var v6 = window.CinemaV6;
     var dur = Math.max(0.5, Number(duration) || 6.0);
     var p = clamp01((Number(t) || 0) / dur);
 
-    var ringP = easeOutCubic(clamp01(p / 0.28));
-    var leaderP = easeOutCubic(clamp01((p - 0.12) / 0.30));
-    var cardP = easeOutCubic(clamp01((p - 0.20) / 0.28));
+    // 3D yavaş kamera hareketi (dolly_push) — arka plan hiçbir an donuk kalmaz
+    var photoRig = document.getElementById("photo3dRig");
+    if (v6 && typeof v6.camera3D === "function" && photoRig) {
+      v6.camera3D(photoRig, t, "dolly_push", 0.72, dur);
+    }
+
+    // 3-Perdeli Koreografi: Perde 1 (0–26%) başlık & büyüteç, Perde 2 (14–68%) çağrı çizgisi & analiz kartı, Perde 3 (68–100%) zirve odak nefesi
+    var headP = v6 ? v6.beat(p, 0.0, 0.22, v6.easeOutExpo) : easeOutCubic(clamp01(p / 0.22));
+    var ringP = v6 ? v6.beat(p, 0.02, 0.30, v6.springOut) : easeOutCubic(clamp01(p / 0.28));
+    var leaderP = v6 ? v6.beat(p, 0.14, 0.44, v6.easeInOutCubic) : easeOutCubic(clamp01((p - 0.12) / 0.30));
+    var cardP = v6 ? v6.beat(p, 0.22, 0.50, v6.springOut) : easeOutCubic(clamp01((p - 0.20) / 0.28));
+
+    var headerEl = document.getElementById("pcHeader");
+    if (headerEl) {
+      headerEl.style.opacity = (0.15 + 0.85 * headP).toFixed(3);
+      headerEl.style.transform = "translate3d(0, " + ((1 - headP) * -14).toFixed(2) + "px, 0)";
+    }
 
     var ring = document.getElementById("magnifierRing");
     if (ring) {
-      var scale = 0.86 + 0.14 * ringP + 0.025 * Math.sin(p * Math.PI);
-      ring.style.opacity = ringP.toFixed(3);
-      ring.style.transform = "scale(" + scale.toFixed(4) + ")";
+      var scale = 0.84 + 0.16 * ringP + 0.024 * Math.sin(p * Math.PI * 2);
+      ring.style.opacity = clamp01(ringP).toFixed(3);
+      ring.style.transform = "scale(" + scale.toFixed(4) + ") rotate(" + (Math.sin(p * Math.PI) * 3.5).toFixed(2) + "deg)";
     }
 
     var leader = document.getElementById("leaderPath");
-    if (leader) {
+    var tipEl = document.getElementById("leaderTip");
+    var haloEl = document.getElementById("leaderTipHalo");
+    if (v6 && typeof v6.drawSvgPath === "function" && leader) {
+      v6.drawSvgPath(leader, leaderP, { fallbackLength: 430, tipEl: tipEl, haloEl: haloEl });
+      if (tipEl) tipEl.style.opacity = (leaderP > 0.02 && leaderP < 0.99 ? 0.95 : 0).toFixed(3);
+      if (haloEl) haloEl.style.opacity = (leaderP > 0.02 && leaderP < 0.99 ? 0.72 : 0).toFixed(3);
+    } else if (leader) {
       var totalLen = 430;
       leader.style.strokeDasharray = String(totalLen);
       leader.style.strokeDashoffset = (totalLen * (1 - leaderP)).toFixed(2);
@@ -319,8 +374,24 @@
 
     var card = document.getElementById("analysisCard");
     if (card) {
-      card.style.opacity = cardP.toFixed(3);
-      card.style.transform = "translate3d(" + ((1 - cardP) * 28).toFixed(2) + "px, 0, 0)";
+      var breatheY = Math.sin(p * Math.PI * 2) * 3.5;
+      var tiltY = -1.4 + 0.7 * Math.sin(p * Math.PI * 2);
+      card.style.opacity = clamp01(cardP).toFixed(3);
+      card.style.transform =
+        "perspective(1200px) translate3d(" + ((1 - cardP) * 30).toFixed(2) + "px, " + breatheY.toFixed(2) + "px, 0) " +
+        "rotateY(" + tiltY.toFixed(3) + "deg)";
+    }
+
+    for (var i = 0; i < factEls.length; i++) {
+      var fStart = 0.34 + i * 0.10;
+      var fP = v6 ? v6.beat(p, fStart, fStart + 0.18, v6.springOut) : easeOutCubic(clamp01((p - fStart) / 0.18));
+      factEls[i].style.opacity = clamp01(fP).toFixed(3);
+      factEls[i].style.transform = "translate3d(" + ((1 - fP) * 16).toFixed(2) + "px, 0, 0)";
+    }
+
+    var atmoCanvas = document.getElementById("pcAtmoCanvas");
+    if (v6 && typeof v6.renderAtmosphere === "function" && atmoCanvas) {
+      v6.renderAtmosphere(atmoCanvas, t, activeMood, { duration: dur, intensity: 0.74 });
     }
 
     if (typeof window.__CINEMA_V5_TICK === "function") {
@@ -332,6 +403,5 @@
   window.setTime(0, 6.0);
 })();
 </script>
-<script src="../cinema_v5_runtime.js"></script>
 </body>
 </html>
