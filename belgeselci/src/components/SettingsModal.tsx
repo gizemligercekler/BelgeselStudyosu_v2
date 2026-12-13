@@ -89,7 +89,7 @@ const MEDIA_RATIO_FIELDS: Array<{
   {
     key: 'ai_video',
     label: 'YZ Video',
-    hint: 'Google Flow Omni Flash / Veo klipleri',
+    hint: 'AI Studio Omni 1.2 Flash 1080p klipleri',
     barColor: 'bg-violet-400',
   },
   {
@@ -1090,7 +1090,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   {(Number(sceneRatios.ai_video) || 0) === 0 && (
                     <p className="rounded border border-emerald-500/25 bg-emerald-950/20 px-2.5 py-1.5 text-[11px] text-emerald-200/90">
-                      YZ Video %0 seçili: Sahne planlayıcı hiçbir sahneye <span className="font-mono">ai_video</span> atamaz ve Adım 2&apos;de gereksiz Google Flow uyarıları gizlenir.
+                      YZ Video %0 seçili: Sahne planlayıcı hiçbir sahneye <span className="font-mono">ai_video</span> atamaz; isterseniz Otopilot veya Omni Video penceresinden yalnızca 5–10 altın sahneyi AI videosuna çevirebilirsiniz.
                     </p>
                   )}
                 </div>
@@ -1347,7 +1347,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* AI Video Natural Ambient Audio Controls (Google Flow) */}
+                {/* AI Video Natural Ambient Audio Controls (Omni 1.2 Flash) */}
                 <div className="space-y-2 rounded-md border border-emerald-500/25 bg-emerald-950/15 px-3 py-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
@@ -1356,10 +1356,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                       <div>
                         <p className="text-xs font-medium text-[#E2E8F0]">
-                          🎬 AI Video Ortam Sesleri (Flow Ateş / Rüzgâr / Doğa)
+                          🎬 AI Video Ortam Sesleri (Omni 1.2 Flash Ateş / Rüzgâr / Doğa)
                         </p>
                         <p className="text-[11px] text-[#94A3B8]">
-                          Google Flow kliplerinin kendi doğal ortam sesini yumuşak fade-in/out ile anlatıcının altına miksler.
+                          AI Studio Omni 1.2 Flash kliplerinin kendi doğal ortam sesini yumuşak fade-in/out ile anlatıcının altına miksler.
                         </p>
                       </div>
                     </div>

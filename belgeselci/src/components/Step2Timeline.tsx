@@ -2604,7 +2604,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   // Cila 3A: One-Click AIStudioBot Autopilot (Auto Chrome CDP launch/close + live log polling + auto sync)
   const [aiBotImagePlatform, setAiBotImagePlatform] =
     useState<AiStudioBotImagePlatform>('aistudio');
-  const [aiBotVideoModel, setAiBotVideoModel] = useState<AiStudioBotVideoModel>('omni');
+  const aiBotVideoModel: AiStudioBotVideoModel = 'omni';
   const [aiBotAutoCloseChrome, setAiBotAutoCloseChrome] = useState<boolean>(true);
   const [aiBotJob, setAiBotJob] = useState<AiStudioBotJobState | null>(null);
   const [aiBotError, setAiBotError] = useState<string | null>(null);
@@ -6142,20 +6142,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       </label>
 
                       {!isAiVideoDisabled && (
-                        <label className="flex items-center gap-1 text-[#94A3B8]">
-                          <span>Video:</span>
-                          <select
-                            disabled={isAiBotActive}
-                            value={aiBotVideoModel}
-                            onChange={(e) =>
-                              setAiBotVideoModel(e.target.value === 'veo' ? 'veo' : 'omni')
-                            }
-                            className="rounded border border-white/[0.12] bg-[#131924] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
-                          >
-                            <option value="omni">Omni Flash 1.2</option>
-                            <option value="veo">Veo 3.1 Lite</option>
-                          </select>
-                        </label>
+                        <span className="flex items-center gap-1 rounded border border-violet-400/25 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-200">
+                          Video: Omni 1.2 Flash
+                        </span>
                       )}
 
                       <label className="flex cursor-pointer items-center gap-1.5 rounded border border-white/[0.08] bg-[#131924]/80 px-2 py-0.5 text-[11px] text-[#CBD5E1]">
@@ -6209,7 +6198,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Film className="h-3.5 w-3.5 text-violet-300" />
-                            <span>Flow Videoları Üret</span>
+                            <span>Omni Videoları Üret</span>
                           </button>
                         )}
 

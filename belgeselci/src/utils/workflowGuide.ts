@@ -101,11 +101,12 @@ export type AutopilotTaskId =
   | 'fetch_missing_stock'
   | 'fill_short_video_clips'
   | 'generate_missing_ai_images'
-  | 'render_missing_animations';
+  | 'render_missing_animations'
+  | 'generate_omni_videos';
 
 export interface AutopilotTask {
   id: AutopilotTaskId;
-  order: 1 | 2 | 3 | 4 | 5;
+  order: 1 | 2 | 3 | 4 | 5 | 6;
   title: string;
   shortTitle: string;
   description: string;
@@ -115,6 +116,37 @@ export interface AutopilotTask {
   engineLabel: string;
   sceneIds: string[];
   sceneOrders: number[];
+}
+
+export function createOmniVideoAutopilotTask(
+  maxClips: number,
+  durationSec: number,
+  options?: { pendingExistingCount?: number; hasReadyJobsFile?: boolean }
+): AutopilotTask {
+  const safeMaxClips = Math.max(1, Math.min(10, Math.round(maxClips || 8)));
+  const safeDuration = Math.max(5, Math.min(15, Math.round(durationSec || 8)));
+  const pendingExisting =
+    typeof options?.pendingExistingCount === 'number' && options.pendingExistingCount > 0
+      ? options.pendingExistingCount
+      : null;
+  const count = pendingExisting ?? safeMaxClips;
+  const hasReadyJobs = Boolean(options?.hasReadyJobsFile && pendingExisting !== null);
+
+  return {
+    id: 'generate_omni_videos',
+    order: 6,
+    title: 'Altın Sahneleri AI Videosuna Çevir (Omni 1.2 Flash)',
+    shortTitle: 'Omni AI Videoları',
+    description: hasReadyJobs
+      ? `Mevcut video_jobs.json içindeki ${count} bekleyen sahne AI Studio Gemini Omni 1.2 Flash (1080p · ${safeDuration} sn) ile üretilecek.`
+      : `En güçlü ${safeMaxClips} altın sahne seçilip AI Studio Gemini Omni 1.2 Flash (1080p · ${safeDuration} sn) ile AI videosuna dönüştürülecek.`,
+    count,
+    unitLabel: `${count} video (${safeDuration} sn · 1080p)`,
+    needsLlm: !hasReadyJobs,
+    engineLabel: 'AI Studio · Omni 1.2 Flash',
+    sceneIds: [],
+    sceneOrders: [],
+  };
 }
 
 export interface AutopilotPlan {

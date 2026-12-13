@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Film,
   Link2,
   Loader2,
   Palette,
@@ -34,15 +35,20 @@ import {
   cancelProjectAutopilot,
   checkColabHealth,
   fetchAiStudioBotStatus,
+  fetchProjectVideoJobs,
   fetchSfxLibraryStatus,
   FillMultiClipsResultItem,
   fillShortVideoMultiClips,
+  generateVideoJobsApi,
   getAutopilotProgress,
   isFlashApprovalRequiredClientError,
   loadProjectTimeline,
+  OmniVideoJobSpec,
+  ProjectVideoJobsStatusResponse,
   renderProjectMotionGraphics,
   runProjectAiStudioBot,
   saveProjectTimeline,
+  selectVideoDirectorScenesApi,
   stopProjectAiStudioBot,
   SyncedTimelineSceneInfo,
 } from '../services/editorApi';
@@ -71,6 +77,7 @@ import {
   AutopilotTaskId,
   computeAutopilotPlan,
   computeWorkflowSteps,
+  createOmniVideoAutopilotTask,
 } from '../utils/workflowGuide';
 import {
   autoFixCriticalTiming,
@@ -235,7 +242,25 @@ function mergeSyncedScenesFromDisk(
 
     if (!match.existsOnDisk) return sc;
 
-    if (mt === 'ai_image' && match.filename && match.filename.startsWith('media/')) {
+    const isDiskAiVideo =
+      match.mediaType === 'ai_video' ||
+      Boolean(match.filename && match.filename.startsWith('media/ai_video/'));
+
+    if (isDiskAiVideo && match.filename && match.filename.startsWith('media/')) {
+      if (mt !== 'ai_video' || sc.status !== 'ready' || sc.filename !== match.filename) {
+        importedCount += 1;
+        return {
+          ...sc,
+          mediaType: 'ai_video' as const,
+          filename: match.filename,
+          videoClips:
+            Array.isArray(match.videoClips) && match.videoClips.length > 0
+              ? match.videoClips
+              : [{ path: match.filename }],
+          status: 'ready' as const,
+        };
+      }
+    } else if (mt === 'ai_image' && match.filename && match.filename.startsWith('media/')) {
       if (sc.status !== 'ready' || sc.filename !== match.filename) {
         importedCount += 1;
         return {
@@ -310,9 +335,22 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const [flashApprovalState, setFlashApprovalState] = useState<FlashApprovalPauseState | null>(null);
   const [selectedImagePlatform, setSelectedImagePlatform] =
     useState<AiStudioBotImagePlatform>('aistudio');
+  const [includeOmniVideo, setIncludeOmniVideo] = useState<boolean>(false);
+  const [omniMaxClips, setOmniMaxClips] = useState<number>(8);
+  const [omniDurationSec, setOmniDurationSec] = useState<number>(8);
+  const [existingVideoJobs, setExistingVideoJobs] =
+    useState<ProjectVideoJobsStatusResponse | null>(null);
 
   const selectedImagePlatformRef = useRef<AiStudioBotImagePlatform>('aistudio');
   selectedImagePlatformRef.current = selectedImagePlatform;
+  const includeOmniVideoRef = useRef<boolean>(false);
+  includeOmniVideoRef.current = includeOmniVideo;
+  const omniMaxClipsRef = useRef<number>(8);
+  omniMaxClipsRef.current = omniMaxClips;
+  const omniDurationSecRef = useRef<number>(8);
+  omniDurationSecRef.current = omniDurationSec;
+  const existingVideoJobsRef = useRef<ProjectVideoJobsStatusResponse | null>(null);
+  existingVideoJobsRef.current = existingVideoJobs;
   const latestScenesRef = useRef<TimelineScene[]>(scenes);
   latestScenesRef.current = scenes;
   const activeSlugRef = useRef<string>(projectSlug);
@@ -728,15 +766,24 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           const existingIdx = pendingTasks.findIndex((t) => t.id === fid);
           const refreshedTask = refreshedPlan.tasks.find((t) => t.id === fid);
           if (refreshedTask && existingIdx === -1) {
-            pendingTasks.push(refreshedTask);
-            setLiveSteps((prev) => [
-              ...prev,
-              {
+            const omniIdx = pendingTasks.findIndex((t) => t.id === 'generate_omni_videos');
+            if (omniIdx >= 0) {
+              pendingTasks.splice(omniIdx, 0, refreshedTask);
+            } else {
+              pendingTasks.push(refreshedTask);
+            }
+            setLiveSteps((prev) => {
+              const newEntry: LiveAutopilotStep = {
                 task: refreshedTask,
                 status: 'pending',
                 detail: `Dönüşüm sonrası eklendi · ${refreshedTask.unitLabel}`,
-              },
-            ]);
+              };
+              const prevOmniIdx = prev.findIndex((st) => st.task.id === 'generate_omni_videos');
+              if (prevOmniIdx >= 0) {
+                return [...prev.slice(0, prevOmniIdx), newEntry, ...prev.slice(prevOmniIdx)];
+              }
+              return [...prev, newEntry];
+            });
           } else if (refreshedTask && existingIdx >= 0) {
             pendingTasks[existingIdx] = refreshedTask;
             setLiveSteps((prev) =>
@@ -771,9 +818,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             ? formatBackendProgressCounter({ completed: 0, total: task.count })
             : task.id === 'generate_missing_ai_images'
               ? formatPerSceneProgressCounter(0, task.count, 'görsel')
-              : task.id === 'render_missing_animations'
-                ? formatParallelRenderCounter(0, task.count, DEFAULT_MOTION_RENDER_CONCURRENCY)
-                : `0 / ${Math.max(1, task.count)} · %0`;
+              : task.id === 'generate_omni_videos'
+                ? formatPerSceneProgressCounter(0, task.count, 'video')
+                : task.id === 'render_missing_animations'
+                  ? formatParallelRenderCounter(0, task.count, DEFAULT_MOTION_RENDER_CONCURRENCY)
+                  : `0 / ${Math.max(1, task.count)} · %0`;
 
         updateStepState(
           task.id,
@@ -1369,6 +1418,322 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 completedStepsCount += 1;
               }
             }
+          } else if (task.id === 'generate_omni_videos') {
+            if (!includeOmniVideoRef.current) {
+              updateStepState(
+                task.id,
+                'skipped',
+                'Omni AI video seçeneği kapatıldığı için bu adım atlandı.'
+              );
+              continue;
+            }
+
+            const targetMaxClips = Math.max(5, Math.min(10, Math.round(omniMaxClipsRef.current || 8)));
+            const targetDurationSec = Math.max(
+              5,
+              Math.min(15, Math.round(omniDurationSecRef.current || 8))
+            );
+            const serializedScenes = latestScenesRef.current.map((sc, idx) => {
+              const extra = sc as unknown as {
+                title?: string;
+                imagePath?: string;
+                isChapterStart?: boolean;
+                chapterTitle?: string;
+              };
+              return {
+                id: sc.id,
+                orderNumber: sc.orderNumber ?? idx + 1,
+                title: extra.title || sc.cleanTitle,
+                cleanTitle: sc.cleanTitle,
+                text: sc.matchedExcerpt || sc.transcriptSnippet || '',
+                startSec: sc.startSec,
+                endSec: sc.endSec,
+                durationSec: sc.durationSec,
+                mediaType: sc.mediaType,
+                motionSpec: sc.motionSpec,
+                filename: sc.filename,
+                imagePath: extra.imagePath,
+                imagePrompt: sc.imagePrompt,
+                videoClips: sc.videoClips,
+                isChapterStart: extra.isChapterStart,
+                chapterTitle: extra.chapterTitle,
+                era: sc.era,
+              };
+            });
+
+            // 1) Altın sahneleri 0-kota puanlayıcı ile seç
+            updateStepState(
+              task.id,
+              'running',
+              `En iyi ${targetMaxClips} altın sahne seçiliyor (0 Kota)...`,
+              {
+                completed: 0,
+                total: targetMaxClips,
+                percent: 0,
+                progressFraction: 0.03,
+                phaseLabel: '1/3 Altın Sahne Seçimi',
+                counterLabel: formatPerSceneProgressCounter(0, targetMaxClips, 'video'),
+                etaSeconds: null,
+                startedAt: stepStartedAt,
+              }
+            );
+
+            const selectRes = await selectVideoDirectorScenesApi({
+              projectSlug: slug,
+              scenes: serializedScenes,
+              maxClips: targetMaxClips,
+              defaultDurationSec: targetDurationSec,
+            });
+            if (runIdRef.current !== myRunId) return;
+
+            // 2) Diskte bekleyen video_jobs.json varsa yeniden kullan, yoksa aktif LLM rotasıyla üret
+            let jobsToRun: OmniVideoJobSpec[] = [];
+            let savedJobsPath = `projects/${slug}/video_jobs.json`;
+            const diskJobs = await fetchProjectVideoJobs(slug);
+            if (runIdRef.current !== myRunId) return;
+
+            if (diskJobs?.exists && diskJobs.jobs.length > 0 && diskJobs.pendingCount > 0) {
+              jobsToRun = diskJobs.jobs;
+              savedJobsPath = diskJobs.savedPath || savedJobsPath;
+              setExistingVideoJobs(diskJobs);
+            } else {
+              if (selectRes.selectedScenes.length === 0) {
+                updateStepState(
+                  task.id,
+                  'skipped',
+                  'Videoya çevrilebilecek uygun altın sahne bulunamadı (tüm sahneler zaten video veya infografik).'
+                );
+                continue;
+              }
+              updateStepState(
+                task.id,
+                'running',
+                `${selectRes.selectedScenes.length} altın sahne için Omni 1.2 Flash promptları üretiliyor...`,
+                {
+                  completed: 0,
+                  total: selectRes.selectedScenes.length,
+                  percent: 5,
+                  progressFraction: 0.08,
+                  phaseLabel: '2/3 video_jobs.json Üretimi',
+                  counterLabel: formatPerSceneProgressCounter(
+                    0,
+                    selectRes.selectedScenes.length,
+                    'video'
+                  ),
+                  etaSeconds: null,
+                  startedAt: stepStartedAt,
+                }
+              );
+              if (usesColabProvider(effectiveSettings)) {
+                colabTouched = true;
+                setUsedColabInRun(true);
+              }
+              const genRes = await generateVideoJobsApi(
+                {
+                  projectSlug: slug,
+                  projectTitle: slug,
+                  scenes: serializedScenes,
+                  maxClips: targetMaxClips,
+                  defaultDurationSec: targetDurationSec,
+                },
+                effectiveSettings
+              );
+              if (runIdRef.current !== myRunId) return;
+              jobsToRun = genRes.jobs;
+              savedJobsPath = genRes.savedPath || savedJobsPath;
+            }
+
+            if (jobsToRun.length === 0) {
+              updateStepState(
+                task.id,
+                'skipped',
+                'Omni 1.2 Flash için işlenecek video görevi bulunamadı.'
+              );
+              continue;
+            }
+
+            // 3) timeline.json kaydet ve AIStudioBot'u Omni Video modunda başlat
+            await persistTimelineSnapshot(slug, latestScenesRef.current, 'Omni Video Öncesi Kayıt');
+            const timelinePayload = buildCurrentTimelinePayload(latestScenesRef.current);
+            const subtitlesSrt =
+              burnSubtitles && activeSubtitleSegments.length > 0
+                ? segmentsToSrt(activeSubtitleSegments)
+                : null;
+            const chaptersAss =
+              burnChapterTitles && chapterTitles.length > 0
+                ? generateChaptersAss(chapterTitles, chapterTitleStyle)
+                : null;
+
+            const videoTotal = Math.max(1, jobsToRun.length);
+            const omniStartedAt = Date.now();
+            let omniVideoEmaMs: number | null = null;
+            let lastVideoProducedAt = omniStartedAt;
+
+            updateStepState(
+              task.id,
+              'running',
+              `AIStudioBot (Gemini Omni 1.2 Flash · 1080p) başlatılıyor (${videoTotal} video)...`,
+              {
+                completed: 0,
+                total: videoTotal,
+                percent: 8,
+                progressFraction: 0.1,
+                phaseLabel: '3/3 Omni 1.2 Flash Video',
+                counterLabel: formatPerSceneProgressCounter(0, videoTotal, 'video'),
+                etaSeconds: null,
+                startedAt: stepStartedAt,
+              }
+            );
+
+            isAiBotRunningRef.current = true;
+            try {
+              await runProjectAiStudioBot(slug, {
+                task: 'videos',
+                mode: 'video',
+                videoModel: 'omni',
+                autoCloseChrome: true,
+                videoJobs: jobsToRun,
+                videoJobsPath: savedJobsPath,
+                timeline: timelinePayload,
+                subtitlesSrt,
+                chaptersAss,
+              });
+
+              let lastSyncedVideos = 0;
+              let finalStatus: 'done' | 'error' | 'stopped' = 'done';
+              let finalErr: string | null = null;
+
+              while (true) {
+                if (runIdRef.current !== myRunId) return;
+                if (stopRequestedRef.current) {
+                  try {
+                    await stopProjectAiStudioBot(slug);
+                  } catch {
+                    // ignore
+                  }
+                  finalStatus = 'stopped';
+                  break;
+                }
+
+                await sleep(2500);
+                if (runIdRef.current !== myRunId) return;
+
+                try {
+                  const statusRes = await fetchAiStudioBotStatus(slug);
+                  const job = statusRes.job;
+                  const produced = job.generatedVideosCount || 0;
+                  const rawLiveLine =
+                    job.activeSceneLine ||
+                    job.currentStage ||
+                    `Omni 1.2 Flash çalışıyor (${produced}/${videoTotal} video)...`;
+                  const liveLine = cleanAutopilotStatusLine(rawLiveLine);
+
+                  if (produced > lastSyncedVideos) {
+                    const nowTs = Date.now();
+                    const delta = produced - lastSyncedVideos;
+                    const sampleMs = Math.max(1000, (nowTs - lastVideoProducedAt) / delta);
+                    omniVideoEmaMs = updateEmaMs(omniVideoEmaMs, sampleMs);
+                    lastVideoProducedAt = nowTs;
+                  }
+
+                  const clampedProduced = Math.min(videoTotal, produced);
+                  const pct = computeStepPercent(clampedProduced, videoTotal);
+                  const etaSeconds = estimateRemainingSecondsFromEma(
+                    omniVideoEmaMs,
+                    Math.max(0, videoTotal - clampedProduced)
+                  );
+
+                  updateStepState(task.id, 'running', liveLine, {
+                    completed: clampedProduced,
+                    total: videoTotal,
+                    percent: pct,
+                    progressFraction: videoTotal > 0 ? clampedProduced / videoTotal : 0,
+                    phaseLabel: '3/3 Omni 1.2 Flash Video',
+                    counterLabel: formatPerSceneProgressCounter(
+                      clampedProduced,
+                      videoTotal,
+                      'video'
+                    ),
+                    currentItem: liveLine,
+                    etaSeconds,
+                    startedAt: stepStartedAt,
+                  });
+
+                  if (produced > lastSyncedVideos) {
+                    lastSyncedVideos = produced;
+                    try {
+                      const synced = await loadProjectTimeline(slug);
+                      if (synced.exists && synced.syncedScenes.length > 0) {
+                        const { nextScenes, importedCount } = mergeSyncedScenesFromDisk(
+                          latestScenesRef.current,
+                          synced.syncedScenes
+                        );
+                        if (importedCount > 0) {
+                          commitScenes(nextScenes);
+                        }
+                      }
+                    } catch {
+                      // non-fatal live sync error
+                    }
+                  }
+
+                  if (job.status === 'done' || job.status === 'error' || job.status === 'stopped') {
+                    finalStatus = job.status;
+                    finalErr = job.error;
+                    break;
+                  }
+                } catch {
+                  // transient polling hiccup
+                }
+              }
+
+              // Final disk sync & timeline save
+              try {
+                const finalDisk = await loadProjectTimeline(slug);
+                if (finalDisk.exists && finalDisk.syncedScenes.length > 0) {
+                  const { nextScenes, importedCount } = mergeSyncedScenesFromDisk(
+                    latestScenesRef.current,
+                    finalDisk.syncedScenes
+                  );
+                  if (importedCount > 0) {
+                    commitScenes(nextScenes);
+                  }
+                }
+              } catch {
+                // ignore
+              }
+              await persistTimelineSnapshot(slug, latestScenesRef.current, 'Omni 1.2 Flash Video');
+              const refreshedJobs = await fetchProjectVideoJobs(slug);
+              if (refreshedJobs) setExistingVideoJobs(refreshedJobs);
+              const readyVideosCount = refreshedJobs?.readyCount ?? lastSyncedVideos;
+
+              if (finalStatus === 'stopped' || stopRequestedRef.current) {
+                anyPartialOrErr = true;
+                updateStepState(
+                  task.id,
+                  'partial',
+                  `Durduruldu — ${readyVideosCount}/${videoTotal} Omni AI videosu kaydedildi.`
+                );
+                break;
+              } else if (finalStatus === 'error') {
+                anyPartialOrErr = true;
+                updateStepState(
+                  task.id,
+                  'partial',
+                  finalErr ||
+                    `Omni 1.2 Flash kısmi tamamlandı (${readyVideosCount}/${videoTotal} video).`
+                );
+              } else {
+                updateStepState(
+                  task.id,
+                  'done',
+                  `${readyVideosCount}/${videoTotal} altın sahne Omni 1.2 Flash (1080p) AI videosuna dönüştürüldü ve zaman çizelgesine bağlandı.`
+                );
+                completedStepsCount += 1;
+              }
+            } finally {
+              isAiBotRunningRef.current = false;
+            }
           }
         } catch (err) {
           if (stopAbortTimerRef.current !== null) {
@@ -1444,6 +1809,37 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           });
           // Save whatever progress exists so nothing is ever lost
           await persistTimelineSnapshot(slug, latestScenesRef.current, `Hata Sonrası Koruma (${task.id})`);
+        }
+
+        // If user enabled the Omni Video toggle while earlier steps were running, append it seamlessly right after
+        if (
+          pendingTasks.length === 0 &&
+          !stopRequestedRef.current &&
+          includeOmniVideoRef.current &&
+          !executedIds.has('generate_omni_videos') &&
+          latestScenesRef.current.length > 0
+        ) {
+          const dynamicOmniTask = createOmniVideoAutopilotTask(
+            omniMaxClipsRef.current,
+            omniDurationSecRef.current,
+            {
+              hasReadyJobsFile: Boolean(existingVideoJobsRef.current?.exists),
+              pendingExistingCount: existingVideoJobsRef.current?.pendingCount,
+            }
+          );
+          pendingTasks.push(dynamicOmniTask);
+          setLiveSteps((prev) =>
+            prev.some((st) => st.task.id === 'generate_omni_videos')
+              ? prev
+              : [
+                  ...prev,
+                  {
+                    task: dynamicOmniTask,
+                    status: 'pending',
+                    detail: `${dynamicOmniTask.unitLabel} · ${dynamicOmniTask.engineLabel}`,
+                  },
+                ]
+          );
         }
       }
 
@@ -1592,11 +1988,58 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     };
   }, [open, phase, activeBackendPollTask, updateStepProgress]);
 
+  const attachOptionalOmniTask = useCallback((basePlan: AutopilotPlan): AutopilotPlan => {
+    if (
+      !includeOmniVideoRef.current ||
+      latestScenesRef.current.length === 0 ||
+      basePlan.tasks.some((t) => t.id === 'generate_omni_videos')
+    ) {
+      return basePlan;
+    }
+    const omniTask = createOmniVideoAutopilotTask(
+      omniMaxClipsRef.current,
+      omniDurationSecRef.current,
+      {
+        hasReadyJobsFile: Boolean(existingVideoJobsRef.current?.exists),
+        pendingExistingCount: existingVideoJobsRef.current?.pendingCount,
+      }
+    );
+    const tasks = [...basePlan.tasks, omniTask];
+    const llmTaskTitles = tasks.filter((t) => t.needsLlm).map((t) => t.title);
+    return {
+      ...basePlan,
+      tasks,
+      totalTaskCount: tasks.length,
+      totalAffectedItems: basePlan.totalAffectedItems + omniTask.count,
+      needsLlm: llmTaskTitles.length > 0,
+      llmTaskTitles,
+      summaryHeadline:
+        basePlan.tasks.length > 0
+          ? `${basePlan.summaryHeadline} + Omni AI Video`
+          : `${omniTask.count} altın sahne Omni 1.2 Flash AI videosuna çevrilecek`,
+    };
+  }, []);
+
+  // Refresh existing video_jobs.json status whenever modal opens
+  useEffect(() => {
+    if (!open || !projectSlug) return;
+    let cancelled = false;
+    void fetchProjectVideoJobs(projectSlug).then((info) => {
+      if (!cancelled) {
+        setExistingVideoJobs(info);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, projectSlug]);
+
   // Entry flow whenever modal opens
   const startAutopilotFlow = useCallback(
     async (settingsOverride?: EditorSettings) => {
       const activeSettings = settingsOverride ?? editorSettings;
-      const plan = computeAutopilotPlan(buildSnapshot(latestScenesRef.current));
+      const basePlan = computeAutopilotPlan(buildSnapshot(latestScenesRef.current));
+      const plan = attachOptionalOmniTask(basePlan);
       setAlreadyDoneSummaries(plan.alreadyDoneSummaries);
       setColabError(null);
       setGeminiFallbackNotice(false);
@@ -1660,7 +2103,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       // No LLM steps needed OR user is on Gemini API -> start immediately without touching Colab!
       void runAutopilotPipeline(activeSettings, plan);
     },
-    [buildSnapshot, editorSettings, onUpdateSettings, runAutopilotPipeline]
+    [attachOptionalOmniTask, buildSnapshot, editorSettings, onUpdateSettings, runAutopilotPipeline]
   );
 
   useEffect(() => {
@@ -1725,7 +2168,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         model: check.model || nextSettings.customLlmModel || undefined,
       });
 
-      const plan = computeAutopilotPlan(buildSnapshot(latestScenesRef.current));
+      const plan = attachOptionalOmniTask(computeAutopilotPlan(buildSnapshot(latestScenesRef.current)));
       void runAutopilotPipeline(nextSettings, plan);
     } finally {
       setIsTestingColabInput(false);
@@ -1742,7 +2185,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     logAction('Otopilot', 'Colab olmadan Gemini API ile Otopilot başlatıldı', {
       projectSlug: activeSlugRef.current || undefined,
     });
-    const plan = computeAutopilotPlan(buildSnapshot(latestScenesRef.current));
+    const plan = attachOptionalOmniTask(computeAutopilotPlan(buildSnapshot(latestScenesRef.current)));
     void runAutopilotPipeline(tempGeminiSettings, plan);
   };
 
@@ -2014,6 +2457,59 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 >
                   Gemini Web (Doğrudan)
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* Compact Single-Row Optional Omni 1.2 Flash AI Video Toggle */}
+          {scenes.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-400/20 bg-[#131924] px-3 py-2">
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-[#E2E8F0]">
+                <input
+                  type="checkbox"
+                  checked={includeOmniVideo}
+                  disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
+                  onChange={(e) => setIncludeOmniVideo(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-white/20 accent-violet-400"
+                />
+                <Film className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                <span>🎞️ Altın Sahneleri AI Videosuna Çevir (Omni 1.2 Flash · 1080p)</span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {existingVideoJobs?.exists && (
+                  <span className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
+                    {existingVideoJobs.pendingCount > 0
+                      ? `${existingVideoJobs.pendingCount} bekleyen iş`
+                      : `${existingVideoJobs.readyCount}/${existingVideoJobs.totalCount} hazır`}
+                  </span>
+                )}
+                <select
+                  aria-label="Omni altın sahne sayısı"
+                  disabled={!includeOmniVideo || activeRunningStep?.task.id === 'generate_omni_videos'}
+                  value={omniMaxClips}
+                  onChange={(e) => setOmniMaxClips(Number(e.target.value))}
+                  className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
+                >
+                  {[5, 6, 7, 8, 9, 10].map((n) => (
+                    <option key={n} value={n}>
+                      {n} Sahne
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Omni klip süresi"
+                  disabled={!includeOmniVideo || activeRunningStep?.task.id === 'generate_omni_videos'}
+                  value={omniDurationSec}
+                  onChange={(e) => setOmniDurationSec(Number(e.target.value))}
+                  className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
+                >
+                  {[5, 6, 8, 10, 12, 15].map((d) => (
+                    <option key={d} value={d}>
+                      {d} sn
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           )}
@@ -2532,6 +3028,19 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               </button>
 
               <div className="flex flex-wrap items-center gap-2">
+                {includeOmniVideo &&
+                  !liveSteps.some(
+                    (s) => s.task.id === 'generate_omni_videos' && s.status === 'done'
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={() => void startAutopilotFlow()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/50 bg-violet-500/20 px-3.5 py-2 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30"
+                    >
+                      <Film className="h-3.5 w-3.5 text-violet-300" />
+                      <span>🚀 Omni AI Videolarını Üret</span>
+                    </button>
+                  )}
                 {hadErrorsOrPartial && currentEvaluation.autopilotTasks.length > 0 && (
                   <button
                     type="button"

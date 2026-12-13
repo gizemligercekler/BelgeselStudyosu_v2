@@ -16402,7 +16402,7 @@ EDİTORYAL AKIŞ KURALLARI (KESİN):
 - ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (${dynamicTypesLabel}) seç.` : 'İlk giriş penceresi esnek.'}
 - ARDIŞIK STATİK SINIRI: En fazla ${flowCfg.maxConsecutiveStatic} statik sahne (ai_image / stock_image) art arda gelebilir; hemen ardından mutlaka dinamik bir sahne (${dynamicTypesLabel}) koy.
 - STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR (18.5 sn üstü ASLA statik olamaz)!
-- SÜRE-UYUMLU TİP DAĞILIMI: Kısa sahnelerde (<= 11.5 sn) "stock_video" (ve açıksa "ai_video") ile statik görselleri, orta sahnelerde (11.5–16.5 sn) statik görsel / animasyon / stok videoyu, uzun sahnelerde (> 16.5 sn) ise öncelikle "motion_graphic" (living_photo, annotated_photo, parallax_stage, split_compare, route_map, timeline_bar) seç!${allowAiVideoInPlan ? '\n- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): Google Flow AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn\'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!' : '\n- YZ VİDEO KAPALI (%0): Hiçbir sahneye "ai_video" atama; dinamik sahneleri yalnızca "motion_graphic" ve "stock_video" olarak planla!'}
+- SÜRE-UYUMLU TİP DAĞILIMI: Kısa sahnelerde (<= 11.5 sn) "stock_video" (ve açıksa "ai_video") ile statik görselleri, orta sahnelerde (11.5–16.5 sn) statik görsel / animasyon / stok videoyu, uzun sahnelerde (> 16.5 sn) ise öncelikle "motion_graphic" (living_photo, annotated_photo, parallax_stage, split_compare, route_map, timeline_bar) seç!${allowAiVideoInPlan ? '\n- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): AI Studio Gemini Omni 1.2 Flash AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn\'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!' : '\n- YZ VİDEO KAPALI (%0): Hiçbir sahneye "ai_video" atama; dinamik sahneleri yalnızca "motion_graphic" ve "stock_video" olarak planla!'}
 - ANTİK / TARİHÎ BELGESEL STOK KURALI: "stock_video" ve "stock_image" tiplerini YALNIZCA zamansız doğa, gökyüzü, dağ, bozkır, ateş, su, nehir, bulutlar, yıldızlı gece veya gerçek bilinen coğrafya/arkeoloji sahnelerine ata; antik insan, topluluk veya ritüel canlandırmalarını ASLA stok yapma — bunları mutlaka ${allowAiVideoInPlan ? '"ai_video", "ai_image" veya "motion_graphic"' : '"ai_image" veya "motion_graphic"'} olarak planla!`
         : '';
 
@@ -27793,6 +27793,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         videoModel?: string;
         autoCloseChrome?: boolean;
         videoJobs?: VideoJobSpec[];
+        videoJobsPath?: string;
         timeline?: Record<string, unknown>;
         subtitlesSrt?: string | null;
         chaptersAss?: string | null;
@@ -27808,8 +27809,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             : 'all';
       const imagePlatform: AiStudioBotImagePlatformServer =
         body.imagePlatform === 'gemini' ? 'gemini' : 'aistudio';
-      const videoModel: AiStudioBotVideoModelServer =
-        body.videoModel === 'veo' ? 'veo' : 'omni';
+      // v4.8.5: Google Flow tamamen emekli edildi — video üretimi yalnızca AI Studio Gemini Omni 1.2 Flash
+      const videoModel: AiStudioBotVideoModelServer = 'omni';
       const autoCloseChrome = body.autoCloseChrome !== false;
 
       const { projectDir } = await ensureProjectStructure(rawSlug);
@@ -27991,7 +27992,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
                 );
               }
               if (task === 'videos' || task === 'all') {
-                startupUrls.push('https://labs.google/fx/tools/flow');
+                const aiStudioUrl = 'https://aistudio.google.com/prompts/new_chat';
+                if (!startupUrls.includes(aiStudioUrl)) {
+                  startupUrls.push(aiStudioUrl);
+                }
               }
             }
 
@@ -29533,6 +29537,110 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       res.status(status).json({
         error: msg,
         ...(code ? { code } : {}),
+      });
+    }
+  });
+
+  // v4.8.5: Projede mevcut video_jobs.json durumunu (hazır / bekleyen MP4 sayısı) salt-okunur sorgula
+  app.get('/api/projects/:slug/video-jobs', async (req, res) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje klasörü adı (slug).' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje yolu.' });
+        return;
+      }
+
+      const videoJobsPath = resolveSafePathWithin(projectDir, 'video_jobs.json');
+      if (!videoJobsPath) {
+        res.status(403).json({ error: 'Güvenli olmayan video_jobs yolu.' });
+        return;
+      }
+
+      let rawText = '';
+      try {
+        rawText = await fsp.readFile(videoJobsPath, 'utf-8');
+      } catch {
+        res.json({
+          ok: true,
+          exists: false,
+          jobs: [],
+          totalCount: 0,
+          readyCount: 0,
+          pendingCount: 0,
+          savedPath: `projects/${rawSlug}/video_jobs.json`,
+        });
+        return;
+      }
+
+      const parsedJson = JSON.parse(rawText) as unknown;
+      const rawList = Array.isArray(parsedJson)
+        ? parsedJson
+        : parsedJson &&
+            typeof parsedJson === 'object' &&
+            Array.isArray((parsedJson as { jobs?: unknown }).jobs)
+          ? (parsedJson as { jobs: unknown[] }).jobs
+          : [];
+
+      const jobs: VideoJobSpec[] = [];
+      let readyCount = 0;
+      const aiVideoDir = resolveSafePathWithin(projectDir, path.join('media', 'ai_video'));
+
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const sceneIndex = Number(rec.sceneIndex);
+        const promptText = String(rec.prompt || '').trim();
+        const outputFilename = path.basename(String(rec.outputFilename || '').trim());
+        if (!Number.isFinite(sceneIndex) || !promptText || !outputFilename) continue;
+        const durationSec = Math.max(4, Math.min(15, Math.round(Number(rec.durationSec) || 8)));
+        const spec: VideoJobSpec = {
+          sceneIndex,
+          ...(typeof rec.sceneId === 'string' && rec.sceneId.trim()
+            ? { sceneId: rec.sceneId.trim() }
+            : {}),
+          title: String(rec.title || `Sahne ${sceneIndex}`).trim(),
+          prompt: promptText,
+          ...(typeof rec.imagePath === 'string' && rec.imagePath.trim()
+            ? { imagePath: rec.imagePath.trim() }
+            : {}),
+          durationSec,
+          outputFilename,
+        };
+        jobs.push(spec);
+
+        if (aiVideoDir) {
+          const outAbs = resolveSafePathWithin(aiVideoDir, outputFilename);
+          if (outAbs) {
+            try {
+              const st = await fsp.stat(outAbs);
+              if (st.isFile() && st.size > 10_000) {
+                readyCount += 1;
+              }
+            } catch {
+              // not rendered yet
+            }
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        exists: jobs.length > 0,
+        jobs,
+        totalCount: jobs.length,
+        readyCount,
+        pendingCount: Math.max(0, jobs.length - readyCount),
+        savedPath: `projects/${rawSlug}/video_jobs.json`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'video_jobs.json okunamadı.',
       });
     }
   });

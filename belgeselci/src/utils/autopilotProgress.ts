@@ -16,6 +16,7 @@ const TASK_BASE_WEIGHT: Record<AutopilotTaskId, number> = {
   fill_short_video_clips: 12,
   generate_missing_ai_images: 18,
   render_missing_animations: 16,
+  generate_omni_videos: 20,
 };
 
 const TASK_PER_ITEM_WEIGHT: Record<AutopilotTaskId, number> = {
@@ -24,6 +25,7 @@ const TASK_PER_ITEM_WEIGHT: Record<AutopilotTaskId, number> = {
   fill_short_video_clips: 4,
   generate_missing_ai_images: 10,
   render_missing_animations: 8,
+  generate_omni_videos: 14,
 };
 
 function clamp01(val: number): number {
@@ -244,7 +246,7 @@ export function formatBackendProgressCounter(params: {
 export function formatPerSceneProgressCounter(
   completed: number,
   total: number,
-  unit: 'animasyon' | 'görsel'
+  unit: 'animasyon' | 'görsel' | 'video'
 ): string {
   const safeTotal = Math.max(0, Math.round(total));
   const safeCompleted = Math.max(0, Math.min(safeTotal || Math.round(completed), Math.round(completed)));

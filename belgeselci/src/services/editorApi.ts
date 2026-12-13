@@ -3636,6 +3636,7 @@ export async function runProjectAiStudioBot(
     videoModel?: AiStudioBotVideoModel;
     autoCloseChrome?: boolean;
     videoJobs?: OmniVideoJobSpec[];
+    videoJobsPath?: string;
     timeline?: ExportTimelinePayload;
     subtitlesSrt?: string | null;
     chaptersAss?: string | null;
@@ -4944,6 +4945,39 @@ export async function selectGoldenVideoScenesApi(
     throw new Error(result.errorMessage);
   }
   return result.data;
+}
+
+export const selectVideoDirectorScenesApi = selectGoldenVideoScenesApi;
+
+export interface ProjectVideoJobsStatusResponse {
+  ok: boolean;
+  exists: boolean;
+  jobs: OmniVideoJobSpec[];
+  totalCount: number;
+  readyCount: number;
+  pendingCount: number;
+  savedPath: string;
+}
+
+export async function fetchProjectVideoJobs(
+  projectSlug: string,
+  signal?: AbortSignal
+): Promise<ProjectVideoJobsStatusResponse | null> {
+  const cleanSlug = String(projectSlug || '').trim();
+  if (!cleanSlug) return null;
+  try {
+    const result = await runSingleFetch<ProjectVideoJobsStatusResponse>(
+      `/api/projects/${encodeURIComponent(cleanSlug)}/video-jobs`,
+      { method: 'GET' },
+      'Mevcut Omni video_jobs.json sorgusu',
+      signal,
+      { isBackgroundPoll: true }
+    );
+    if (!result.ok) return null;
+    return result.data;
+  } catch {
+    return null;
+  }
 }
 
 export async function compileVideoDirectorPromptApi(

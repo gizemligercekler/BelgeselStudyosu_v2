@@ -974,6 +974,280 @@ class TestOmniVideoMode(unittest.TestCase):
             self.assertEqual(tl_updated["scenes"][0]["filename"], "media/ai_video/001_Hero_Opening_omni.mp4")
 
 
+class TestOmniRealDomV485(unittest.TestCase):
+    """v4.8.5: Gerçek AI Studio DOM yapısına (Video sekmesi, aria-label, Run aktif bekleme) mock'lu birim testleri."""
+
+    def test_model_sec_clicks_video_category_and_selects_omni_option(self):
+        events = []
+        state = {"active_model": "Nano Banana 3 (gemini-nano-banana-3)", "category": "Images"}
+
+        class FakeLocator:
+            def __init__(self, key: str, items=None):
+                self.key = key
+                self._items = items if items is not None else [self]
+
+            @property
+            def first(self):
+                return self._items[0] if self._items else FakeLocator(f"{self.key}:empty", [])
+
+            def count(self):
+                return len(self._items)
+
+            def nth(self, idx):
+                return self._items[idx]
+
+            def is_visible(self, timeout=None):
+                if self.key == "omni_option":
+                    return state["category"] in ("Video", "All")
+                return len(self._items) > 0
+
+            def inner_text(self, timeout=None):
+                if self.key == "selector_card":
+                    return state["active_model"]
+                if self.key == "video_tab":
+                    return "Video"
+                if self.key == "omni_option":
+                    return "Gemini Omni 1.2 Flash\ngemini-omni-1.2-flash"
+                return ""
+
+            def click(self, timeout=None, force=False):
+                events.append(("click", self.key))
+                if self.key == "video_tab":
+                    state["category"] = "Video"
+                elif self.key == "omni_option":
+                    state["active_model"] = "Gemini Omni 1.2 Flash (gemini-omni-1.2-flash)"
+
+            def filter(self, has_text=None):
+                txt = getattr(has_text, "pattern", str(has_text or ""))
+                if self.key == "categories" and "Video" in txt:
+                    return FakeLocator("video_tab")
+                if self.key == "options" and ("Omni" in txt or "omni" in txt):
+                    if state["category"] in ("Video", "All"):
+                        return FakeLocator("omni_option")
+                    return FakeLocator("omni_option_hidden", [])
+                return FakeLocator("empty", [])
+
+            def locator(self, css: str):
+                if ".model-options-container" in self.key or self.key == "options":
+                    return FakeLocator("options")
+                return FakeLocator("empty", [])
+
+        class FakePage:
+            def locator(self, sel: str):
+                if sel == ".model-selector-card":
+                    return FakeLocator("selector_card")
+                if sel.startswith(".model-categories-container"):
+                    return FakeLocator("categories")
+                if sel.startswith(".model-options-container"):
+                    return FakeLocator("options")
+                return FakeLocator("empty", [])
+
+            def get_by_role(self, role, name=None):
+                return FakeLocator("empty", [])
+
+            def get_by_text(self, text):
+                return FakeLocator("empty", [])
+
+        drv = AIStudioDriver()
+        drv.page = FakePage()
+        with mock.patch("ai_studio_driver.time.sleep"):
+            ok = drv.omni_video_modeli_sec()
+
+        self.assertTrue(ok)
+        self.assertIn(("click", "selector_card"), events)
+        self.assertIn(("click", "video_tab"), events)
+        self.assertIn(("click", "omni_option"), events)
+        self.assertLess(events.index(("click", "video_tab")), events.index(("click", "omni_option")))
+
+    def test_video_sayfasini_hazirla_raises_when_omni_model_not_verified(self):
+        drv = AIStudioDriver()
+        drv.page = mock.MagicMock()
+        drv.yeni_sohbet_ac = mock.MagicMock()
+        drv._playground_temizle = mock.MagicMock()
+        drv.omni_video_modeli_sec = mock.MagicMock(return_value=False)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            drv.video_sayfasini_hazirla()
+
+        self.assertIn("Gemini Omni 1.2 Flash", str(ctx.exception))
+        self.assertIn("Video sekmesi", str(ctx.exception))
+
+    def test_aria_label_controls_prioritized_for_aspect_resolution_and_duration(self):
+        clicked_selectors = []
+        filled_values = []
+
+        class FakeControl:
+            def __init__(self, sel: str, text_val: str = ""):
+                self.sel = sel
+                self.text_val = text_val
+
+            @property
+            def first(self):
+                return self
+
+            @property
+            def last(self):
+                return self
+
+            def count(self):
+                return 1
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def inner_text(self, timeout=None):
+                return self.text_val
+
+            def click(self, timeout=None, force=False):
+                clicked_selectors.append(self.sel)
+
+            def fill(self, value: str, timeout=None):
+                filled_values.append((self.sel, value))
+
+            def press(self, key: str, timeout=None):
+                clicked_selectors.append(f"press:{key}")
+
+            def filter(self, has_text=None):
+                pat = getattr(has_text, "pattern", str(has_text or ""))
+                return FakeControl(f"{self.sel}[{pat}]", pat)
+
+        class FakePage:
+            def locator(self, sel: str):
+                if sel == 'mat-select[aria-label="Aspect ratio"]':
+                    return FakeControl(sel, "Auto")
+                if sel == 'mat-select[aria-label="Video Resolution"]':
+                    return FakeControl(sel, "360p")
+                if sel == 'input[aria-label="Video duration in seconds"]:not([type="range"])':
+                    return FakeControl(sel, "")
+                if sel == "mat-option":
+                    return FakeControl(sel, "")
+                return mock.MagicMock(count=lambda: 0)
+
+            def get_by_role(self, role, name=None):
+                pat = getattr(name, "pattern", str(name or ""))
+                return FakeControl(f"role:{role}:{pat}", pat)
+
+        drv = AIStudioDriver()
+        drv.page = FakePage()
+        with mock.patch("ai_studio_driver.time.sleep"):
+            drv._en_boy_orani_sec("16:9")
+            res_val = drv._video_cozunurluk_sec("1080p")
+            dur_val = drv._video_suresi_ayarla(8)
+
+        self.assertEqual(res_val, "1080p")
+        self.assertEqual(dur_val, 8)
+        self.assertIn('mat-select[aria-label="Aspect ratio"]', clicked_selectors)
+        self.assertTrue(any("16:9" in s for s in clicked_selectors))
+        self.assertIn('mat-select[aria-label="Video Resolution"]', clicked_selectors)
+        self.assertIn(
+            ('input[aria-label="Video duration in seconds"]:not([type="range"])', "8"),
+            filled_values,
+        )
+
+    def test_video_prompt_waits_for_disabled_run_button_then_clicks_and_succeeds(self):
+        run_checks = {"calls": 0, "clicked": False}
+
+        class FakeRunButton:
+            @property
+            def first(self):
+                return self
+
+            @property
+            def last(self):
+                return self
+
+            def count(self):
+                return 1
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def is_enabled(self, timeout=None):
+                run_checks["calls"] += 1
+                # First 2 polls disabled while reference image uploads, 3rd poll enabled
+                return run_checks["calls"] >= 3
+
+            def click(self, timeout=None, force=False):
+                run_checks["clicked"] = True
+
+        class FakePromptBox:
+            def click(self, timeout=None):
+                return None
+
+            def fill(self, text: str, timeout=None):
+                return None
+
+        drv = AIStudioDriver()
+        drv.page = mock.MagicMock()
+        drv.page.evaluate = mock.MagicMock(
+            return_value={"src": "blob:https://aistudio.google.com/abc", "width": 1920, "height": 1080, "duration": 8.0}
+        )
+        drv._mevcut_video_srclerini_al = mock.MagicMock(return_value=set())
+        drv._prompt_kutusunu_bul = mock.MagicMock(return_value=FakePromptBox())
+        drv._referans_gorsel_yukle = mock.MagicMock(return_value=True)
+        drv._run_butonunu_bul = mock.MagicMock(return_value=FakeRunButton())
+        drv._video_uretim_basladi_mi = mock.MagicMock(side_effect=[True, False])
+        drv.kota_hatasi_kontrol = mock.MagicMock(return_value=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_img = Path(tmp) / "ref.jpg"
+            ref_img.write_bytes(FAKE_JPEG_BYTES)
+            with mock.patch("ai_studio_driver.time.sleep"):
+                status, msg = drv.video_prompt_gonder_ve_bekle(
+                    "Slow cinematic push-in",
+                    gorsel_yolu=ref_img,
+                    zaman_asimi_sn=30,
+                    run_hazir_bekleme_sn=15.0,
+                )
+
+        self.assertEqual(status, "BASARILI")
+        self.assertIn("1920x1080", msg)
+        self.assertGreaterEqual(run_checks["calls"], 3)
+        self.assertTrue(run_checks["clicked"])
+        drv.page.keyboard.press.assert_not_called()
+
+    def test_video_prompt_catches_quota_while_waiting_for_run_button(self):
+        class AlwaysDisabledRun:
+            @property
+            def first(self):
+                return self
+
+            @property
+            def last(self):
+                return self
+
+            def count(self):
+                return 1
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def is_enabled(self, timeout=None):
+                return False
+
+        drv = AIStudioDriver()
+        drv.page = mock.MagicMock()
+        drv._mevcut_video_srclerini_al = mock.MagicMock(return_value=set())
+        drv._prompt_kutusunu_bul = mock.MagicMock(return_value=mock.MagicMock())
+        drv._run_butonunu_bul = mock.MagicMock(return_value=AlwaysDisabledRun())
+        drv.kota_hatasi_kontrol = mock.MagicMock(return_value="Quota exceeded")
+
+        with mock.patch("ai_studio_driver.time.sleep"):
+            status, msg = drv.video_prompt_gonder_ve_bekle(
+                "Slow push-in",
+                gorsel_yolu=None,
+                zaman_asimi_sn=30,
+                run_hazir_bekleme_sn=5.0,
+            )
+
+        self.assertEqual(status, "KOTA_DOLDU")
+        self.assertIn("Quota", msg)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

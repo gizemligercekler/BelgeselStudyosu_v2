@@ -305,6 +305,7 @@ class AIStudioDriver:
     def _model_secicisini_bul(self):
         assert self.page is not None
         adaylar = [
+            self.page.locator(".model-selector-card"),
             self.page.locator("button, mat-select, [role='combobox']").filter(
                 has_text=re.compile(r"Nano\s*Banana|gemini-nano-banana|Gemini\s*Omni|gemini-omni", re.I)
             ),
@@ -312,7 +313,7 @@ class AIStudioDriver:
                 "xpath=//*[normalize-space()='Model']/following::*[self::button or self::mat-select or @role='combobox'][1]"
             ),
             self.page.locator(
-                "button[aria-label*='model' i], [data-testid*='model-selector' i], .model-selector-card"
+                "button[aria-label*='model' i], [data-testid*='model-selector' i]"
             ),
         ]
         for loc in adaylar:
@@ -323,10 +324,47 @@ class AIStudioDriver:
                 continue
         return None
 
-    def _model_sec(self, model_etiketi: str, model_id: str = "") -> bool:
+    def _model_kategorisi_sec(self, kategori: str) -> bool:
         """
-        AI Studio model secicisinden hedef modeli (once Nano Banana 3, yedek Nano Banana 2.1)
-        guvenle secmeye calisir. Secici DOM yapisi degismisse asla cokmez; False doner.
+        `.cdk-overlay-pane` sag model secim panelindeki `.model-categories-container`
+        icinde verilen kategori sekmesine (orn. 'Video' veya 'All') tiklar.
+        """
+        if self.page is None or not kategori:
+            return False
+        kat_desen = re.compile(rf"^\s*{re.escape(kategori.strip())}\s*$", re.I)
+        adaylar = [
+            self.page.locator(
+                ".model-categories-container button, "
+                ".model-categories-container [role='tab'], "
+                ".model-categories-container a, "
+                ".model-categories-container [class*='category' i]"
+            ).filter(has_text=kat_desen),
+            self.page.locator(".model-categories-container *").filter(has_text=kat_desen),
+            self.page.locator(".cdk-overlay-pane button, .cdk-overlay-pane [role='tab']").filter(
+                has_text=kat_desen
+            ),
+            self.page.get_by_role("tab", name=kat_desen),
+        ]
+        for loc in adaylar:
+            try:
+                if loc.count() > 0 and loc.first.is_visible():
+                    loc.first.click(timeout=5000)
+                    time.sleep(0.45)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _model_sec(
+        self,
+        model_etiketi: str,
+        model_id: str = "",
+        kategori: Optional[str] = None,
+    ) -> bool:
+        """
+        AI Studio model secicisinden hedef modeli (orn. Nano Banana 3/2.1 veya
+        Video kategorisi altindan Gemini Omni 1.2 Flash) guvenle secer ve dogrular.
+        Secici DOM yapisi degismisse veya hedef model secilemezse asla cokmez; False doner.
         """
         if self.page is None:
             return False
@@ -343,8 +381,8 @@ class AIStudioDriver:
             return False
 
         try:
-            mevcut_metin = (secici.inner_text(timeout=3000) or "").strip()
-            if hedef_desen.search(mevcut_metin):
+            mevcut_metin = secici.inner_text(timeout=3000)
+            if isinstance(mevcut_metin, str) and hedef_desen.search(mevcut_metin.strip()):
                 self.aktif_model = model_etiketi
                 if model_id:
                     self.aktif_model_id = model_id
@@ -352,11 +390,16 @@ class AIStudioDriver:
         except Exception:
             pass
 
-        try:
-            secici.click(timeout=5000)
-            time.sleep(0.45)
-
+        def _secenegi_tikla_ve_dogrula() -> bool:
+            assert self.page is not None
             secenek_adaylari = [
+                self.page.locator(
+                    ".model-options-container button, "
+                    ".model-options-container .model-option, "
+                    ".model-options-container [role='option'], "
+                    ".model-options-container [role='menuitem'], "
+                    ".model-options-container > *"
+                ).filter(has_text=hedef_desen),
                 self.page.get_by_role("option", name=hedef_desen),
                 self.page.get_by_role("menuitem", name=hedef_desen),
                 self.page.get_by_role("button", name=hedef_desen),
@@ -368,13 +411,47 @@ class AIStudioDriver:
                 try:
                     if secenek.count() > 0 and secenek.first.is_visible():
                         secenek.first.click(timeout=5000)
-                        time.sleep(0.4)
+                        time.sleep(0.45)
+
+                        # Model secici kartinda secimin gercekten guncellendigini dogrula
+                        hedef_omni = bool(re.search(r"omni", f"{model_etiketi} {model_id}", re.I))
+                        try:
+                            guncel_secici = self._model_secicisini_bul()
+                            if guncel_secici is not None:
+                                son_metin = guncel_secici.inner_text(timeout=2500)
+                                if isinstance(son_metin, str) and son_metin.strip():
+                                    if hedef_desen.search(son_metin):
+                                        self.aktif_model = model_etiketi
+                                        if model_id:
+                                            self.aktif_model_id = model_id
+                                        return True
+                                    # Omni hedeflenirken hala Nano Banana'da kaldiysa basarisiz say
+                                    if hedef_omni and re.search(r"nano\s*banana", son_metin, re.I):
+                                        continue
+                        except Exception:
+                            pass
+
                         self.aktif_model = model_etiketi
                         if model_id:
                             self.aktif_model_id = model_id
                         return True
                 except Exception:
                     continue
+            return False
+
+        try:
+            secici.click(timeout=5000)
+            time.sleep(0.45)
+
+            if kategori:
+                if self._model_kategorisi_sec(kategori) and _secenegi_tikla_ve_dogrula():
+                    return True
+                if kategori.strip().lower() != "all":
+                    if self._model_kategorisi_sec("All") and _secenegi_tikla_ve_dogrula():
+                        return True
+            else:
+                if _secenegi_tikla_ve_dogrula():
+                    return True
 
             try:
                 self.page.keyboard.press("Escape")
@@ -441,9 +518,12 @@ class AIStudioDriver:
     def _en_boy_orani_sec(self, hedef: str = "16:9") -> None:
         assert self.page is not None
 
-        secici = self.page.locator(
-            "xpath=//*[normalize-space()='Aspect ratio']/following::*[@role='combobox' or self::mat-select][1]"
-        )
+        secici = self.page.locator('mat-select[aria-label="Aspect ratio"]')
+
+        if secici.count() == 0:
+            secici = self.page.locator(
+                "xpath=//*[normalize-space()='Aspect ratio']/following::*[@role='combobox' or self::mat-select][1]"
+            )
 
         if secici.count() == 0:
             secici = self.page.locator("mat-select, [role='combobox']").filter(
@@ -781,11 +861,15 @@ class AIStudioDriver:
     def omni_video_modeli_sec(self) -> bool:
         """
         AI Studio Playground'da `Gemini Omni 1.2 Flash` (`gemini-omni-1.2-flash`)
-        modelini secer (zaten seciliyse dokunmadan True doner).
+        modelini `Video` kategorisi altindan secer (zaten seciliyse dokunmadan True doner).
         """
         if self.page is None:
             return False
-        secildi = self._model_sec(self.OMNI_VIDEO_MODEL_LABEL, self.OMNI_VIDEO_MODEL_ID)
+        secildi = self._model_sec(
+            self.OMNI_VIDEO_MODEL_LABEL,
+            self.OMNI_VIDEO_MODEL_ID,
+            kategori="Video",
+        )
         if secildi:
             self.aktif_model = self.OMNI_VIDEO_MODEL_LABEL
             self.aktif_model_id = self.OMNI_VIDEO_MODEL_ID
@@ -798,17 +882,20 @@ class AIStudioDriver:
     ) -> str:
         """
         Run settings sag panelinde Video Resolution ayarini 1080p (bulunamazsa 720p) yapar.
+        Oncelikle `mat-select[aria-label="Video Resolution"]` secicisini kullanir.
         """
         assert self.page is not None
         istenen = (hedef or config.OMNI_VIDEO_RESOLUTION).strip().lower()
         yedek_temiz = (yedek or config.OMNI_VIDEO_FALLBACK_RESOLUTION).strip().lower()
 
-        secici = self.page.locator("mat-select, [role='combobox']").filter(
-            has_text=re.compile(r"^\s*(480p|720p|1080p|4K)\s*$", re.I)
-        )
+        secici = self.page.locator('mat-select[aria-label="Video Resolution"]')
+        if secici.count() == 0:
+            secici = self.page.locator("mat-select, [role='combobox']").filter(
+                has_text=re.compile(r"^\s*(360p|480p|720p|1080p|4K)\s*$", re.I)
+            )
         if secici.count() == 0:
             secici = self.page.locator(
-                "xpath=//*[normalize-space()='Resolution' or normalize-space()='Video resolution']/following::*[@role='combobox' or self::mat-select][1]"
+                "xpath=//*[normalize-space()='Resolution' or normalize-space()='Video resolution' or normalize-space()='Video Resolution']/following::*[@role='combobox' or self::mat-select][1]"
             )
         if secici.count() == 0:
             return istenen
@@ -848,6 +935,7 @@ class AIStudioDriver:
     def _video_suresi_ayarla(self, sure_sn: int = config.OMNI_VIDEO_DURATION_SEC) -> int:
         """
         Run settings sag panelinde Video duration degerini [5, 15] saniye araliginda ayarlar.
+        Oncelikle `input[aria-label="Video duration in seconds"]:not([type="range"])` hedeflenir.
         """
         assert self.page is not None
         clamped = max(
@@ -855,12 +943,15 @@ class AIStudioDriver:
             min(config.OMNI_VIDEO_MAX_DURATION_SEC, int(round(float(sure_sn)))),
         )
 
-        # 1) Sayisal input (spinbutton / input[type=number])
+        # 1) Sayisal input (once canli AI Studio DOM aria-label, sonra XPath yedekleri)
         sayisal_adaylar = [
+            self.page.locator('input[aria-label="Video duration in seconds"]:not([type="range"])'),
             self.page.locator(
                 "xpath=//*[contains(translate(normalize-space(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'video duration') or normalize-space()='Duration']/following::input[@type='number' or @role='spinbutton'][1]"
             ),
-            self.page.locator("input[aria-label*='duration' i], input[aria-label*='Video duration' i]"),
+            self.page.locator(
+                'input[aria-label*="duration" i]:not([type="range"]), input[aria-label*="Video duration" i]:not([type="range"])'
+            ),
         ]
         for loc in sayisal_adaylar:
             try:
@@ -895,9 +986,11 @@ class AIStudioDriver:
             pass
 
         # 3) Range slider (input[type=range])
-        slider = self.page.locator(
-            "xpath=//*[contains(translate(normalize-space(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'video duration')]/following::input[@type='range'][1]"
-        )
+        slider = self.page.locator('input[aria-label="Video duration in seconds"][type="range"]')
+        if slider.count() == 0:
+            slider = self.page.locator(
+                "xpath=//*[contains(translate(normalize-space(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'video duration')]/following::input[@type='range'][1]"
+            )
         try:
             if slider.count() > 0 and slider.first.is_visible():
                 slider.first.evaluate(
@@ -1022,7 +1115,11 @@ class AIStudioDriver:
         time.sleep(0.5)
         _sure_kontrol("prompt kutusu")
 
-        self.omni_video_modeli_sec()
+        omni_secildi = self.omni_video_modeli_sec()
+        if not omni_secildi:
+            raise RuntimeError(
+                "AI Studio'da Gemini Omni 1.2 Flash modeli seçilemedi; sağ panelde Video sekmesi altında doğrulanamadı."
+            )
         _sure_kontrol("omni model secimi")
 
         self._en_boy_orani_sec(en_boy_orani)
@@ -1067,15 +1164,44 @@ class AIStudioDriver:
             )
         )
 
+    def _video_uretim_basladi_mi(self) -> bool:
+        """
+        Run -> Stop donusumu veya yukleme/spinner gostergesi gorunuyorsa True doner.
+        """
+        assert self.page is not None
+        if self._uretim_devam_ediyor_mu():
+            return True
+        try:
+            spinner = self.page.locator(
+                "mat-progress-spinner, mat-spinner, [role='progressbar'], .loading-spinner"
+            )
+            if spinner.count() > 0 and spinner.first.is_visible():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _run_butonunu_bul(self):
+        assert self.page is not None
+        run_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Run\b", re.I))
+        try:
+            if run_btn.count() > 0:
+                return run_btn
+        except Exception:
+            pass
+        return self.page.locator("button").filter(has_text=re.compile(r"^\s*Run\b", re.I))
+
     def video_prompt_gonder_ve_bekle(
         self,
         prompt: str,
         gorsel_yolu: Optional[Path] = None,
         zaman_asimi_sn: int = config.OMNI_VIDEO_TIMEOUT_SEC,
+        run_hazir_bekleme_sn: float = 15.0,
     ) -> Tuple[str, str]:
         """
         Opsiyonel referans gorsel (Image-to-Video) yukler, video promptunu yazar,
-        Run (Ctrl+Enter) tetikler ve yeni <video> sonucunu bekler.
+        `Run` butonunun aktiflesmesini (maks 15 sn) bekleyip tiklar (son care Ctrl+Enter)
+        ve yeni <video> sonucunu nabizla bekler.
         Donus: ("BASARILI" | "KOTA_DOLDU" | "HATA", mesaj)
         """
         assert self.page is not None
@@ -1091,32 +1217,56 @@ class AIStudioDriver:
         kutu.fill(hazir_prompt, timeout=10000)
         time.sleep(0.35)
 
-        run_btn = self.page.get_by_role("button", name=re.compile(r"^\s*Run\b", re.I))
-        if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
-            run_btn.last.click(timeout=8000)
-        else:
+        # Gorsel upload tamamlanana kadar Run butonu kisa sure disabled kalabilir -> 15 sn bekle
+        run_tetiklendi = False
+        run_bekleme_baslangic = time.monotonic()
+        while True:
             kota_erken = self.kota_hatasi_kontrol()
             if kota_erken:
                 return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_erken}"
+
+            try:
+                run_btn = self._run_butonunu_bul()
+                if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
+                    run_btn.last.click(timeout=8000)
+                    run_tetiklendi = True
+                    break
+            except Exception:
+                pass
+
+            if time.monotonic() - run_bekleme_baslangic >= run_hazir_bekleme_sn:
+                break
+            time.sleep(0.5)
+
+        if not run_tetiklendi:
+            kota_erken = self.kota_hatasi_kontrol()
+            if kota_erken:
+                return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_erken}"
+            self._durum("⚠️ Run butonu 15 sn içinde aktifleşmedi — son çare Control+Enter deneniyor...")
             self.page.keyboard.press("Control+Enter")
 
         baslangic = time.monotonic()
         son_nabiz = baslangic
         uretim_basladi = False
         bitti_sayaci = 0
+        run_yeniden_denendi = False
 
         while time.monotonic() - baslangic < zaman_asimi_sn:
             time.sleep(2.0)
             gecen = time.monotonic() - baslangic
             if time.monotonic() - son_nabiz >= 20.0:
-                self._durum(f"⏳ Gemini Omni 1.2 Flash video bekleniyor... ({int(gecen)}s / {int(zaman_asimi_sn)}s)")
+                durum_etk = "üretiliyor" if uretim_basladi else "başlatılıyor"
+                self._durum(
+                    f"⏳ Gemini Omni 1.2 Flash video bekleniyor... ({int(gecen)}s / {int(zaman_asimi_sn)}s · {durum_etk})"
+                )
+                self._durum(f"[AIStudioBot] ♥ Nabız · Omni video bekleniyor ({int(gecen)}s)")
                 son_nabiz = time.monotonic()
 
             kota_mesaji = self.kota_hatasi_kontrol()
             if kota_mesaji:
                 return "KOTA_DOLDU", f"Kota / limit uyarisi algilandi: {kota_mesaji}"
 
-            if self._uretim_devam_ediyor_mu():
+            if self._video_uretim_basladi_mi():
                 uretim_basladi = True
                 bitti_sayaci = 0
                 continue
@@ -1147,11 +1297,23 @@ class AIStudioDriver:
                 yeni_video = None
 
             if yeni_video:
+                uretim_basladi = True
                 time.sleep(1.0)
                 return (
                     "BASARILI",
                     f"Video olustu ({yeni_video.get('width', 0)}x{yeni_video.get('height', 0)}, {yeni_video.get('duration', 0):.1f}s)",
                 )
+
+            # Ilk tiklama upload oturmadan bosa gittiyse ve Run tekrar aktifse 1 kez yeniden tetikle
+            if not uretim_basladi and not run_yeniden_denendi and gecen >= 25.0:
+                run_yeniden_denendi = True
+                try:
+                    run_btn = self._run_butonunu_bul()
+                    if run_btn.count() > 0 and run_btn.last.is_visible() and run_btn.last.is_enabled():
+                        self._durum("🔁 Omni video üretimi henüz başlamadı — Run butonu yeniden tıklanıyor...")
+                        run_btn.last.click(timeout=8000)
+                except Exception:
+                    pass
 
             if uretim_basladi:
                 bitti_sayaci += 1

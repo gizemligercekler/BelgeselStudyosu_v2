@@ -16,7 +16,6 @@ from rich.prompt import Prompt
 import config
 from ai_studio_driver import AIStudioDriver
 from fallback_policy import FallbackKararMotoru
-from flow_driver import GoogleFlowDriver
 from gemini_driver import GeminiDriver
 from parser import Sahne, prompt_dosyasini_oku
 from timeline_adapter import (
@@ -292,7 +291,7 @@ def timeline_sahne_bilgisini_yazdir(
         )
 
     if media_type == "ai_video":
-        tip_etiketi = "[bold white on blue] 🎬 YZ VIDEO (Flow) [/bold white on blue]"
+        tip_etiketi = "[bold white on blue] 🎬 YZ VIDEO (Omni 1.2 Flash) [/bold white on blue]"
     elif is_motion_backdrop:
         tip_etiketi = "[bold black on yellow] 🖼️ ANIMASYON ARKA PLANI [/bold black on yellow]"
     else:
@@ -952,11 +951,11 @@ def _timeline_v2_akisi(
         }
 
     img_driver = None
-    video_driver: Optional[GoogleFlowDriver] = None
+    video_driver: Optional[AIStudioDriver] = None
     img_platform_adi = "-"
     normal_coz = "1K"
     detay_coz = "2K"
-    video_model_adi = "Omni Flash 1.2" if video_model == "omni" else "Veo 3.1 Lite"
+    video_model_adi = config.OMNI_VIDEO_MODEL_LABEL
     fallback_motoru = FallbackKararMotoru(baslangic_platformu=image_platform)
     gemini_hedef_sayisi = 0
     gemini_uretim_sayaci = 0
@@ -972,12 +971,11 @@ def _timeline_v2_akisi(
             gemini_hedef_sayisi = len(bekleyen_resimler)
         console.print(f"🖼️ Resim platformu: [bold]{img_platform_adi}[/bold] (Normal: {normal_coz} | Detay: {detay_coz})")
     if gerekli_video:
-        video_driver = GoogleFlowDriver(
-            debug_url=config.CHROME_DEBUG_URL,
-            model_tercihi=video_model,
-            en_boy_orani="16:9",
+        video_driver = AIStudioDriver(debug_url=config.CHROME_DEBUG_URL)
+        console.print(
+            f"🎬 Video platformu: [bold]AI Studio ({video_model_adi} | "
+            f"{config.OMNI_VIDEO_ASPECT_RATIO} {config.OMNI_VIDEO_RESOLUTION})[/bold]"
         )
-        console.print(f"🎬 Video platformu: [bold]Google Flow ({video_model_adi} | 16:9)[/bold]")
 
     otomatik_mod = (mode.strip().lower() == "auto")
     otomatik_coz_modu = "A"
@@ -1104,22 +1102,31 @@ def _timeline_v2_akisi(
                     aday_seed = project_dir / str(sahne["seedImagePath"])
                     if aday_seed.is_file():
                         seed_path = aday_seed
+                hedef_sure_sn = max(
+                    config.OMNI_VIDEO_MIN_DURATION_SEC,
+                    min(
+                        config.OMNI_VIDEO_MAX_DURATION_SEC,
+                        int(round(float(sahne.get("durationSec") or config.OMNI_VIDEO_DURATION_SEC))),
+                    ),
+                )
+                omni_timeout = int(getattr(config, "OMNI_VIDEO_TIMEOUT_SEC", VIDEO_URETIM_ZAMAN_ASIMI_SN))
                 try:
-                    video_driver.sayfayi_yenile_ve_hazirla(
-                        en_boy_orani="16:9",
-                        model_tercihi=video_model,
-                        seed_image_path=seed_path,
-                        hazirlik_zaman_asimi_sn=max(35.0, HAZIRLIK_ZAMAN_ASIMI_SN),
+                    video_driver.video_sayfasini_hazirla(
+                        en_boy_orani=config.OMNI_VIDEO_ASPECT_RATIO,
+                        cozunurluk=config.OMNI_VIDEO_RESOLUTION,
+                        sure_sn=hedef_sure_sn,
+                        hazirlik_zaman_asimi_sn=max(30.0, HAZIRLIK_ZAMAN_ASIMI_SN),
                     )
                     _canli_log(
-                        f"🎬 Flow prompt gönderildi ({video_model_adi}), video bekleniyor (maks {VIDEO_URETIM_ZAMAN_ASIMI_SN}s)..."
+                        f"🎬 Omni 1.2 Flash video promptu gönderildi ({hedef_sure_sn}s), video bekleniyor (maks {omni_timeout}s)..."
                     )
-                    _nabiz_yaz(f"Flow video #{sahne['orderNumber']}")
-                    durum, mesaj = video_driver.prompt_gonder_ve_bekle(
-                        prompt_metni,
-                        zaman_asimi_sn=VIDEO_URETIM_ZAMAN_ASIMI_SN,
+                    _nabiz_yaz(f"Omni video #{sahne['orderNumber']}")
+                    durum, mesaj = video_driver.video_prompt_gonder_ve_bekle(
+                        prompt=prompt_metni,
+                        gorsel_yolu=seed_path,
+                        zaman_asimi_sn=omni_timeout,
                     )
-                    _nabiz_yaz(f"Flow yanıtı #{sahne['orderNumber']} ({durum})")
+                    _nabiz_yaz(f"Omni yanıtı #{sahne['orderNumber']} ({durum})")
                 except Exception as e:
                     durum, mesaj = "HATA", f"Video üretim/hazırlık hatası: {e}"
 
@@ -1129,11 +1136,9 @@ def _timeline_v2_akisi(
 
                 if durum == "BASARILI":
                     try:
-                        kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban)
+                        kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban.with_suffix(".mp4"))
                         goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
-                        sure_sn = video_driver.son_video_suresi or (
-                            sahne["durationSec"] if sahne["durationSec"] > 0 else None
-                        )
+                        sure_sn = float(hedef_sure_sn)
                         timeline_sahne_guncelle(
                             timeline_yolu=timeline_yolu,
                             scene_id=sahne["id"],
@@ -1152,13 +1157,13 @@ def _timeline_v2_akisi(
                 deneme_hatalari += 1
                 if deneme == 1:
                     _canli_log(
-                        f"⚠️ Sahne #{sahne['orderNumber']} takıldı/başarısız ({mesaj}) — Flow sayfası yenilenip 1 kez tekrar deneniyor..."
+                        f"⚠️ Sahne #{sahne['orderNumber']} takıldı/başarısız ({mesaj}) — AI Studio yenilenip 1 kez tekrar deneniyor..."
                     )
                     try:
                         video_driver.sayfayi_zorla_yenile()
                     except Exception as reload_err:
-                        _canli_log(f"⚠️ Flow yenileme uyarısı: {reload_err}")
-                    _nabizli_bekle(2.0, f"Flow yeniden deneme #{sahne['orderNumber']}")
+                        _canli_log(f"⚠️ AI Studio yenileme uyarısı: {reload_err}")
+                    _nabizli_bekle(2.0, f"Omni yeniden deneme #{sahne['orderNumber']}")
                     continue
 
                 _canli_log(
@@ -1254,8 +1259,8 @@ def _timeline_v2_akisi(
             baglanti_etiketi = img_platform_adi
         else:
             aktif_driver = video_driver
-            faz_baslik = f"YZ Videolar (Google Flow · {video_model_adi})"
-            baglanti_etiketi = f"Google Flow ({video_model_adi})"
+            faz_baslik = f"YZ Videolar (AI Studio · {video_model_adi})"
+            baglanti_etiketi = f"AI Studio ({video_model_adi})"
 
         assert aktif_driver is not None
 
@@ -1267,7 +1272,17 @@ def _timeline_v2_akisi(
 
         console.print(f"[yellow]Acik Chrome'daki {baglanti_etiketi} sekmesine baglaniliyor...[/yellow]")
         try:
-            aktif_driver.baglan()
+            if faz_tipi == "ai_video":
+                baglan_fn = aktif_driver.baglan
+                try:
+                    if "hedef_mod" in inspect.signature(baglan_fn).parameters:
+                        baglan_fn(hedef_mod="video")
+                    else:
+                        baglan_fn()
+                except (TypeError, ValueError):
+                    baglan_fn()
+            else:
+                aktif_driver.baglan()
         except Exception as e:
             console.print(f"[bold red]Baglanti Hatasi ({baglanti_etiketi}):[/bold red] {e}")
             aktif_driver.kapat()
@@ -1550,16 +1565,27 @@ def _timeline_v2_akisi(
                             aday_seed = project_dir / str(sahne["seedImagePath"])
                             if aday_seed.is_file():
                                 seed_path = aday_seed
+                        hedef_sure_sn = max(
+                            config.OMNI_VIDEO_MIN_DURATION_SEC,
+                            min(
+                                config.OMNI_VIDEO_MAX_DURATION_SEC,
+                                int(round(float(sahne.get("durationSec") or config.OMNI_VIDEO_DURATION_SEC))),
+                            ),
+                        )
+                        omni_timeout = int(getattr(config, "OMNI_VIDEO_TIMEOUT_SEC", VIDEO_URETIM_ZAMAN_ASIMI_SN))
                         try:
-                            video_driver.sayfayi_yenile_ve_hazirla(
-                                en_boy_orani="16:9",
-                                model_tercihi=video_model,
-                                seed_image_path=seed_path,
+                            video_driver.video_sayfasini_hazirla(
+                                en_boy_orani=config.OMNI_VIDEO_ASPECT_RATIO,
+                                cozunurluk=config.OMNI_VIDEO_RESOLUTION,
+                                sure_sn=hedef_sure_sn,
                             )
-                            console.print(f"[yellow]🎬 Flow prompt gonderildi ({video_model_adi}), video bekleniyor...[/yellow]")
-                            durum, mesaj = video_driver.prompt_gonder_ve_bekle(
-                                aktif_prompt,
-                                zaman_asimi_sn=VIDEO_URETIM_ZAMAN_ASIMI_SN,
+                            console.print(
+                                f"[yellow]🎬 Omni 1.2 Flash prompt gonderildi ({video_model_adi} · {hedef_sure_sn}s), video bekleniyor...[/yellow]"
+                            )
+                            durum, mesaj = video_driver.video_prompt_gonder_ve_bekle(
+                                prompt=aktif_prompt,
+                                gorsel_yolu=seed_path,
+                                zaman_asimi_sn=omni_timeout,
                             )
                         except Exception as e:
                             durum, mesaj = "HATA", f"Hata olustu: {e}"
@@ -1604,10 +1630,8 @@ def _timeline_v2_akisi(
                         try:
                             if media_type == "ai_video":
                                 assert video_driver is not None
-                                kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban)
-                                sure_sn = video_driver.son_video_suresi or (
-                                    sahne["durationSec"] if sahne["durationSec"] > 0 else None
-                                )
+                                kayit_yolu, yontem = video_driver.son_videoyu_kaydet(hedef_taban.with_suffix(".mp4"))
+                                sure_sn = float(sahne["durationSec"]) if float(sahne.get("durationSec") or 0) > 0 else float(config.OMNI_VIDEO_DURATION_SEC)
                                 goreli_yol = kayit_yolu.relative_to(project_dir).as_posix()
                                 timeline_sahne_guncelle(
                                     timeline_yolu=timeline_yolu,
@@ -2102,7 +2126,7 @@ def omni_video_akisi(
 def argumanlari_coz(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="bot.py",
-        description="BelgeselStudyosu AIStudioBot v2 — AI Studio (Nano Banana 3 & Omni 1.2 Flash), Gemini Web & Google Flow Botu",
+        description="BelgeselStudyosu AIStudioBot v2 — AI Studio (Nano Banana 3 & Gemini Omni 1.2 Flash) & Gemini Web Botu",
     )
     ap.add_argument(
         "--timeline",
@@ -2126,7 +2150,7 @@ def argumanlari_coz(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--video-model",
         choices=["omni", "veo"],
         default="omni",
-        help="Video modeli: omni (Gemini Omni 1.2 Flash) veya veo (Veo 3.1 Lite).",
+        help="Video modeli: omni (AI Studio Gemini Omni 1.2 Flash, varsayilan ve tek aktif video motoru).",
     )
     ap.add_argument(
         "--mode",
@@ -2236,11 +2260,9 @@ def main(argv: Optional[List[str]] = None):
 
         video_model = "omni"
         if gorev in ("all", "videos"):
-            v_sec = Prompt.ask(
-                "[bold]Google Flow Video modeli[/bold] ([cyan]1[/cyan]=Omni Flash 1.2, [magenta]2[/magenta]=Veo 3.1 Lite)",
-                default="1",
-            ).strip()
-            video_model = "veo" if v_sec == "2" else "omni"
+            console.print(
+                f"🎬 Video motoru: [bold]AI Studio {config.OMNI_VIDEO_MODEL_LABEL} (16:9 · 1080p)[/bold]"
+            )
 
         mod_sec = Prompt.ask(
             "[bold]Calisma modu[/bold] ([cyan]M[/cyan]=Manuel onayli, [green]O[/green]=Otomatik indir)",
