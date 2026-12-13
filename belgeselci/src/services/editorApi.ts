@@ -3919,6 +3919,8 @@ export async function runVisionAuditNatural(
 // ---------------------------------------------------------------------------
 export interface BrandStatusResponse {
   ok: boolean;
+  projectSlug?: string;
+  hasProjectBrandConfig?: boolean;
   hasLogo: boolean;
   logoUrl: string | null;
   logoFilename: string | null;
@@ -3937,6 +3939,7 @@ export interface BrandUploadLogoResponse {
 
 export interface BrandUploadMusicResponse {
   ok: boolean;
+  projectSlug?: string;
   track: BrandMusicTrackInfo;
   defaults?: Partial<BrandPackagingConfig>;
 }
@@ -3953,10 +3956,15 @@ export interface BrandRenderClipsResponse {
   outroSec: number;
 }
 
-export async function fetchBrandStatus(): Promise<BrandStatusResponse> {
+export async function fetchBrandStatus(projectSlug?: string): Promise<BrandStatusResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const qs = cleanSlug ? `?projectSlug=${encodeURIComponent(cleanSlug)}` : '';
   const result = await runSingleFetch<BrandStatusResponse>(
-    '/api/brand/status',
-    { method: 'GET' },
+    `/api/brand/status${qs}`,
+    {
+      method: 'GET',
+      ...(cleanSlug ? { headers: { 'x-project-slug': encodeURIComponent(cleanSlug) } } : {}),
+    },
     'Marka varlıkları durumu'
   );
   if (!result.ok) {
@@ -3965,14 +3973,20 @@ export async function fetchBrandStatus(): Promise<BrandStatusResponse> {
   return result.data;
 }
 
-export async function uploadBrandLogo(file: File): Promise<BrandUploadLogoResponse> {
+export async function uploadBrandLogo(
+  file: File,
+  projectSlug?: string
+): Promise<BrandUploadLogoResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const qs = cleanSlug ? `?projectSlug=${encodeURIComponent(cleanSlug)}` : '';
   const result = await runSingleFetch<BrandUploadLogoResponse>(
-    '/api/brand/upload-logo',
+    `/api/brand/upload-logo${qs}`,
     {
       method: 'POST',
       headers: {
         'Content-Type': file.type || 'application/octet-stream',
         'x-logo-filename': encodeURIComponent(file.name || 'channel_logo.png'),
+        ...(cleanSlug ? { 'x-project-slug': encodeURIComponent(cleanSlug) } : {}),
       },
       body: file,
     },
@@ -3984,14 +3998,22 @@ export async function uploadBrandLogo(file: File): Promise<BrandUploadLogoRespon
   return result.data;
 }
 
-export async function uploadBrandMusic(file: File): Promise<BrandUploadMusicResponse> {
+export async function uploadBrandMusic(
+  file: File,
+  projectSlug: string
+): Promise<BrandUploadMusicResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  if (!cleanSlug) {
+    throw new Error('Fon müziği yüklemek için aktif bir proje gereklidir.');
+  }
   const result = await runSingleFetch<BrandUploadMusicResponse>(
-    '/api/brand/upload-music',
+    `/api/brand/upload-music?projectSlug=${encodeURIComponent(cleanSlug)}`,
     {
       method: 'POST',
       headers: {
         'Content-Type': file.type || 'application/octet-stream',
         'x-music-filename': encodeURIComponent(file.name || 'music.mp3'),
+        'x-project-slug': encodeURIComponent(cleanSlug),
       },
       body: file,
     },
@@ -4003,10 +4025,24 @@ export async function uploadBrandMusic(file: File): Promise<BrandUploadMusicResp
   return result.data;
 }
 
-export async function deleteBrandMusic(filename: string): Promise<{ ok: boolean; deleted: string }> {
-  const result = await runSingleFetch<{ ok: boolean; deleted: string }>(
-    `/api/brand/music/${encodeURIComponent(filename)}`,
-    { method: 'DELETE' },
+export async function deleteBrandMusic(
+  filename: string,
+  projectSlug: string
+): Promise<{ ok: boolean; deleted: string; defaults?: Partial<BrandPackagingConfig> }> {
+  const cleanSlug = String(projectSlug || '').trim();
+  if (!cleanSlug) {
+    throw new Error('Fon müziği silmek için aktif bir proje gereklidir.');
+  }
+  const result = await runSingleFetch<{
+    ok: boolean;
+    deleted: string;
+    defaults?: Partial<BrandPackagingConfig>;
+  }>(
+    `/api/brand/music/${encodeURIComponent(filename)}?projectSlug=${encodeURIComponent(cleanSlug)}`,
+    {
+      method: 'DELETE',
+      headers: { 'x-project-slug': encodeURIComponent(cleanSlug) },
+    },
     'Fon müziği silme'
   );
   if (!result.ok) {
@@ -4016,14 +4052,27 @@ export async function deleteBrandMusic(filename: string): Promise<{ ok: boolean;
 }
 
 export async function saveBrandConfig(
-  config: Partial<BrandPackagingConfig>
-): Promise<{ ok: boolean; defaults: BrandPackagingConfig }> {
-  const result = await runSingleFetch<{ ok: boolean; defaults: BrandPackagingConfig }>(
-    '/api/brand/config',
+  config: Partial<BrandPackagingConfig>,
+  projectSlug?: string
+): Promise<{ ok: boolean; projectSlug?: string; defaults: BrandPackagingConfig }> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const qs = cleanSlug ? `?projectSlug=${encodeURIComponent(cleanSlug)}` : '';
+  const result = await runSingleFetch<{
+    ok: boolean;
+    projectSlug?: string;
+    defaults: BrandPackagingConfig;
+  }>(
+    `/api/brand/config${qs}`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
+      headers: {
+        'Content-Type': 'application/json',
+        ...(cleanSlug ? { 'x-project-slug': encodeURIComponent(cleanSlug) } : {}),
+      },
+      body: JSON.stringify({
+        ...config,
+        ...(cleanSlug ? { projectSlug: cleanSlug } : {}),
+      }),
     },
     'Marka ayarlarını kaydetme'
   );
@@ -4034,6 +4083,7 @@ export async function saveBrandConfig(
 }
 
 export async function renderBrandClips(payload: {
+  projectSlug?: string;
   introEnabled: boolean;
   introSec: number;
   outroEnabled: boolean;

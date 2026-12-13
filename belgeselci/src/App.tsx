@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BrandPackagingConfig,
   CameraMotionType,
   ChapterPauseSec,
   ChapterTitleEntry,
@@ -120,6 +121,7 @@ import {
 import { ScriptArchitectModal } from './components/ScriptArchitectModal';
 import { QualityAuditModal } from './components/QualityAuditModal';
 import { YoutubePackagerModal } from './components/YoutubePackagerModal';
+import { FinalAiBundleModal } from './components/FinalAiBundleModal';
 import { ManualModal } from './components/ManualModal';
 import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './utils/workflowGuide';
 
@@ -706,6 +708,10 @@ export default function App() {
   const [scriptArchitectOpen, setScriptArchitectOpen] = useState(false);
   const [directorQaModalOpen, setDirectorQaModalOpen] = useState(false);
   const [youtubePackagerOpen, setYoutubePackagerOpen] = useState(false);
+  const [finalAiBundleOpen, setFinalAiBundleOpen] = useState(false);
+  const [qaAuditRefreshNonce, setQaAuditRefreshNonce] = useState(0);
+  const [activeProjectBrandConfig, setActiveProjectBrandConfig] =
+    useState<BrandPackagingConfig | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>(() => ({
     ...DEFAULT_STUDIO_DEFAULTS,
@@ -960,6 +966,23 @@ export default function App() {
       }
     };
   }, [projectSlug, globalRenderJob?.status]);
+
+  // Hydrate project-isolated brand config whenever active projectSlug changes (v4.9.1)
+  useEffect(() => {
+    setActiveProjectBrandConfig(null);
+    if (!projectSlug.trim()) return;
+    let brandActive = true;
+    void fetchBrandStatus(projectSlug.trim())
+      .then((res) => {
+        if (brandActive && res?.defaults) {
+          setActiveProjectBrandConfig(res.defaults);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      brandActive = false;
+    };
+  }, [projectSlug]);
 
   // Check server health once on mount & hydrate persistent server studio-defaults + brand status
   useEffect(() => {
@@ -2504,6 +2527,7 @@ export default function App() {
       setErrorMessage(null);
       setRealignError(null);
       setYoutubePackagerOpen(false);
+      setFinalAiBundleOpen(false);
       autoInitSlugAttemptedRef.current = false;
       setProjectSlug(targetSlug);
       setExternalMediaCacheBust(Date.now());
@@ -2589,6 +2613,7 @@ export default function App() {
       setErrorMessage(null);
       setRealignError(null);
       setYoutubePackagerOpen(false);
+      setFinalAiBundleOpen(false);
       autoInitSlugAttemptedRef.current = false;
       setProjectSlug(initializedSlug);
       setExternalMediaCacheBust(Date.now());
@@ -3852,6 +3877,8 @@ export default function App() {
             }}
             onSceneUpdated={handleQaSceneUpdated}
             onOpenYoutubePackager={() => setYoutubePackagerOpen(true)}
+            qaAuditRefreshNonce={qaAuditRefreshNonce}
+            onProjectBrandConfigChange={setActiveProjectBrandConfig}
             onRenderJobStateChange={(job) => {
               if (job && (job.status === 'running' || job.status === 'paused')) {
                 setGlobalRenderJob(job);
@@ -3956,19 +3983,79 @@ export default function App() {
         onSceneUpdated={handleQaSceneUpdated}
       />
 
-      {/* v4.3-E: Global YouTube Yayın & CTR Paketi Modal (accessible from Step 3 & Ctrl+K) */}
+      {/* v4.3-E / v4.9.1: Unified YouTube Yayın & CTR Paketi Modal (accessible from Step 3 & Ctrl+K) */}
       <YoutubePackagerModal
         open={youtubePackagerOpen}
         projectSlug={projectSlug}
         scenes={scenes}
         transcriptSegments={transcriptSegments}
         chapterTitles={chapterTitles}
-        introEnabled={studioDefaults.brandIntroEnabled !== false}
-        introPlacement={studioDefaults.brandIntroPlacement ?? 'after_hook'}
-        introDurationSec={studioDefaults.brandIntroSec ?? DEFAULT_STUDIO_DEFAULTS.brandIntroSec}
-        chapterPauseSec={studioDefaults.chapterPauseSec ?? DEFAULT_STUDIO_DEFAULTS.chapterPauseSec ?? 3}
+        introEnabled={
+          activeProjectBrandConfig
+            ? activeProjectBrandConfig.introEnabled
+            : studioDefaults.brandIntroEnabled !== false
+        }
+        introPlacement={
+          activeProjectBrandConfig?.introPlacement ??
+          studioDefaults.brandIntroPlacement ??
+          'after_hook'
+        }
+        introDurationSec={
+          activeProjectBrandConfig?.introSec ??
+          studioDefaults.brandIntroSec ??
+          DEFAULT_STUDIO_DEFAULTS.brandIntroSec
+        }
+        chapterPauseSec={
+          activeProjectBrandConfig?.chapterPauseSec ??
+          studioDefaults.chapterPauseSec ??
+          DEFAULT_STUDIO_DEFAULTS.chapterPauseSec ??
+          3
+        }
         settings={settings}
+        onStartFinalAiBundle={
+          projectSlug.trim()
+            ? () => {
+                setYoutubePackagerOpen(false);
+                setFinalAiBundleOpen(true);
+              }
+            : undefined
+        }
         onClose={() => setYoutubePackagerOpen(false)}
+      />
+
+      {/* v4.9.0 / v4.9.1: Single-Session Colab Final AI Bundle (triggered inside Yayın Paketi) */}
+      <FinalAiBundleModal
+        open={finalAiBundleOpen}
+        projectSlug={projectSlug}
+        scenes={scenes}
+        transcriptSegments={transcriptSegments}
+        chapterTitles={chapterTitles}
+        introEnabled={
+          activeProjectBrandConfig
+            ? activeProjectBrandConfig.introEnabled
+            : studioDefaults.brandIntroEnabled !== false
+        }
+        introPlacement={
+          activeProjectBrandConfig?.introPlacement ??
+          studioDefaults.brandIntroPlacement ??
+          'after_hook'
+        }
+        introDurationSec={
+          activeProjectBrandConfig?.introSec ??
+          studioDefaults.brandIntroSec ??
+          DEFAULT_STUDIO_DEFAULTS.brandIntroSec
+        }
+        chapterPauseSec={
+          activeProjectBrandConfig?.chapterPauseSec ??
+          studioDefaults.chapterPauseSec ??
+          DEFAULT_STUDIO_DEFAULTS.chapterPauseSec ??
+          3
+        }
+        editorSettings={settings}
+        onQaReportChange={() => setQaAuditRefreshNonce((n) => n + 1)}
+        onOpenQaModal={() => setDirectorQaModalOpen(true)}
+        onOpenYoutubePackager={() => setYoutubePackagerOpen(true)}
+        onClose={() => setFinalAiBundleOpen(false)}
       />
 
       {/* v4.7.4: In-App Offline User Manual Modal (accessible from TopBar on every step) */}

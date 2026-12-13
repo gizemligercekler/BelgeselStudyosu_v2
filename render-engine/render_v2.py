@@ -9300,6 +9300,12 @@ def _run_render_main(args: argparse.Namespace) -> None:
     music_fade_up_sec = max(0.3, min(4.0, float(brand_cfg.get("musicFadeUpSec", 1.2))))
     music_outro_fade_out_sec = max(0.5, min(6.0, float(brand_cfg.get("musicOutroFadeOutSec", 2.5))))
 
+    proj_media_music_dir = base_dir / "media" / "music"
+    proj_legacy_music_dir = base_dir / "music"
+    allow_legacy_brand_music = "gobeklitepe" in base_dir.name.lower()
+    music_search_dirs = [proj_media_music_dir, proj_legacy_music_dir]
+    if allow_legacy_brand_music:
+        music_search_dirs.extend([repo_brand_music_dir, repo_brand_dir])
     valid_music_tracks: list[dict] = []
     if music_enabled:
         raw_music_tracks = brand_cfg.get("musicTracks") if isinstance(brand_cfg.get("musicTracks"), list) else []
@@ -9307,7 +9313,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
             m_str = str(raw_m or "").strip()
             if not m_str:
                 continue
-            m_path = resolve_asset_path(m_str, base_dir, [repo_brand_music_dir, repo_brand_dir, repo_root_dir])
+            m_path = resolve_asset_path(m_str, base_dir, music_search_dirs)
             if not m_path.is_file() or m_path.stat().st_size <= 0:
                 missing.append(f"Fon muzigi (#{idx_m + 1}): {m_str}")
                 continue

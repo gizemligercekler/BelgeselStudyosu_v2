@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Belgesel Stüdyosu v2 — Resimli Yönetmen Kılavuzu (v4.9.0)</title>
+  <title>Belgesel Stüdyosu v2 — Resimli Yönetmen Kılavuzu (v4.9.1)</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -657,7 +657,7 @@
         <div class="brand-mark">🎬</div>
         <div>
           <h1>Belgesel Stüdyosu</h1>
-          <p>Yönetmen El Kitabı · v4.9.0</p>
+          <p>Yönetmen El Kitabı · v4.9.1</p>
         </div>
       </div>
 
@@ -720,7 +720,7 @@
 
       <!-- HERO -->
       <header class="hero">
-        <span class="hero-eyebrow">🎬 Belgesel Stüdyosu v2 · v4.9.0 Resimli Yönetmen Kılavuzu</span>
+        <span class="hero-eyebrow">🎬 Belgesel Stüdyosu v2 · v4.9.1 Resimli Yönetmen Kılavuzu</span>
         <h2>Her Düğme Tek Bakışta Net. Sıfır Jargon, Tam Hakimiyet.</h2>
         <p>
           Bu rehber bir belgesel yönetmeninin <strong>sesi yüklemekten YouTube yayın paketini çıkarmaya kadar</strong>
@@ -733,8 +733,8 @@
             <span>Baştan sona üretim akışı + numaralı pinlerle her düğme yakın planda.</span>
           </div>
           <div class="stat-box">
-            <strong>Yeni · v4.9.0 Zero-Waste Colab &amp; Şiir Gibi Akış</strong>
-            <span>Otopilot LLM-İlk sırası (~20 sn sonra Colab'ı kapatın), Tek-Tık Final YZ Paketi, sıfır sahte-pozitif dHash kalkanı ve proje-izole BGM.</span>
+            <strong>Yeni · v4.9.1 Proje-İzole Müzik &amp; Sade Adım 3</strong>
+            <span>Her projenin fon müziği ve marka ayarları kendi klasöründe %100 izole (ortak kalan yalnızca kanal logosu); Adım 3'te tek sade 📦 Yayın Paketi kapısı.</span>
           </div>
           <div class="stat-box">
             <strong>Tek Oturumluk Colab L4 Akışı</strong>
@@ -1873,19 +1873,25 @@
       <!-- ===================================================================== -->
       <!-- COMPACT VERSION HISTORY & PROTECTION SHIELDS                          -->
       <!-- ===================================================================== -->
-      <section class="guide-section" id="sec-versions" data-keywords="sürüm geçmişi v4.9.0 v4.8.6 v4.8.5 v4.8.4 v4.8.3 v4.8.2 v4.8.1 v4.8.0 v4.7.7 v4.7.6 v4.7.5 v4.7.4 v4.7.3 v4.7.2 v4.7.1 v4.5.1 v4.5 zero-waste llm-ilk final yz paketi dhash highlighter_doc split_compare kota doldu family aile bgm izolasyon sha-256 nostdin brand_intro 2.20 seçme altyazı bayat animasyon öz-denetçi paralel animasyon 429 kalan süre donma koruması gemini web omni 1.2 flash otopilot video çocuk güvenlik referans kalkanı t2v kurtarma ayarla">
+      <section class="guide-section" id="sec-versions" data-keywords="sürüm geçmişi v4.9.1 v4.9.0 v4.8.6 v4.8.5 v4.8.4 v4.8.3 v4.8.2 v4.8.1 v4.8.0 v4.7.7 v4.7.6 v4.7.5 v4.7.4 v4.7.3 v4.7.2 v4.7.1 v4.5.1 v4.5 zero-waste llm-ilk final yz paketi dhash highlighter_doc split_compare kota doldu family aile bgm izolasyon proje izole brand_config sha-256 nostdin brand_intro 2.20 seçme altyazı bayat animasyon öz-denetçi paralel animasyon 429 kalan süre donma koruması gemini web omni 1.2 flash otopilot video çocuk güvenlik referans kalkanı t2v kurtarma ayarla">
         <div class="section-head">
           <h3><span class="section-num">📜</span> Sürüm Geçmişi &amp; Arka Plan Koruma Kalkanları</h3>
-          <span class="section-tag">v4.5 → v4.9.0</span>
+          <span class="section-tag">v4.5 → v4.9.1</span>
         </div>
         <p class="lead">
           Stüdyo arka planda pek çok koruma kalkanını sessizce işletir. Merak edenler için sürüm özeti aşağıdadır:
         </p>
 
         <details class="version-log" open>
-          <summary>▾ Tüm Sürüm Yenilikleri (v4.9.0 → v4.5)</summary>
+          <summary>▾ Tüm Sürüm Yenilikleri (v4.9.1 → v4.5)</summary>
           <ul>
-            <li><strong>v4.9.0 (Güncel):</strong> <strong>Zero-Waste Colab &amp; Şiir Gibi Uçtan Uca Otomasyon</strong>:
+            <li><strong>v4.9.1 (Güncel):</strong> <strong>%100 Proje-İzole Fon Müziği &amp; Brand Ayarları + Apple Sadeliğinde Adım 3</strong>:
+              <ul>
+                <li><strong>%100 Proje-İzole Müzik &amp; Marka Ayarları:</strong> Artık her projenin fon müzikleri yalnızca <code>projects/&lt;slug&gt;/media/music/</code> altında, intro/outro ve müzik tercihleri yalnızca <code>projects/&lt;slug&gt;/brand_config.json</code> içinde saklanır. Ortak kanal varlığı olarak yalnızca <code>brand-assets/channel_logo.png</code> ve render önbelleği (<code>brand-assets/cache</code>, <code>cta-cache</code>, <code>fx-cache</code>) paylaşılır; başka bir projeye ait müzik veya kapanış metni asla yeni projeye sızmaz.</li>
+                <li><strong>Adım 3 Apple Sadeliği — Tek 📦 Yayın Paketi Kapısı &amp; Temiz Render Düğmesi:</strong> Üst sağdaki çift düğme yerine yalnızca <strong>📦 Yayın Paketi</strong> ve <strong>← Zaman Çizelgesine Dön</strong> kaldı. <strong>📦 Yayın Paketi</strong> penceresinin içinde ister doğrudan <strong>📦 Yayın Paketi Üret</strong>, ister tek tıkla <strong>⚡ Önce YZ Son Kontrol + Yayın Paketi (Colab Tek Oturum)</strong> (Final YZ Paketi) başlatılır; render düğmesindeki çift roket ikonu temizlenerek tek sade <strong>🚀 Final Belgeseli Render Et</strong> biçimine getirildi.</li>
+              </ul>
+            </li>
+            <li><strong>v4.9.0:</strong> <strong>Zero-Waste Colab &amp; Şiir Gibi Uçtan Uca Otomasyon</strong>:
               <ul>
                 <li><strong>Otopilot LLM-İlk Sırası &amp; Altın I2V Önceliği:</strong> <em>🎬 Altın Sahneleri AI Videosuna Çevir</em> açıldığında ve projede henüz <code>video_jobs.json</code> yoksa, Otopilot görsel indirmeden <strong>önce (Adım 1, ~20 sn)</strong> <code>prepare_omni_video_jobs</code> ile promptları üretir ve <em>"✅ Tüm LLM/Colab prompt işleri tamamlandı — Colab kullanıyorsanız şu an güvenle kapatabilirsiniz!"</em> yeşil bildirimini gösterir; <code>AIStudioBot</code> ise görsel indirme kuyruğunun en başına altın I2V sahnelerini alır.</li>
                 <li><strong>Tek-Tık ⚡ Final YZ Paketi (Son Kontrol + Yayın Paketi):</strong> Adım 3 üst çubuğundaki tek düğmeyle aynı sıcak Colab L4 / Hydrogen oturumunda önce Tam YZ + Lokal Son Kontrol, ardından 0-LLM 5'li Öz-Denetçili YouTube Yayın Paketi arka arkaya üretilir ve bitişte net Colab kapatma uyarısı gösterilir.</li>

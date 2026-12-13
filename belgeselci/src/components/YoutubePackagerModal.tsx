@@ -9,9 +9,9 @@ import {
   Loader2,
   Package,
   ShieldCheck,
-  Sparkles,
   Square,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   BrandIntroPlacement,
@@ -41,6 +41,7 @@ interface YoutubePackagerModalProps {
   introDurationSec: number;
   chapterPauseSec: number;
   settings: EditorSettings;
+  onStartFinalAiBundle?: () => void;
   onClose: () => void;
 }
 
@@ -112,6 +113,7 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
   introDurationSec,
   chapterPauseSec,
   settings,
+  onStartFinalAiBundle,
   onClose,
 }) => {
   const defaultTitle = useMemo(
@@ -458,25 +460,11 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={copyingPrompt || isGenerating}
-                onClick={() => void handleCopyNeonHighPrompt()}
-                className="inline-flex flex-1 items-center justify-center gap-2 rounded-md bg-[#D99B26] px-4 py-2.5 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:opacity-50 sm:flex-none"
-              >
-                {copyingPrompt ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                <span>📋 Neon High İçin Paket Promptu Kopyala (0 Kota)</span>
-              </button>
-
               {isGenerating ? (
                 <button
                   type="button"
                   onClick={handleAbortGeneration}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs font-semibold text-rose-200 transition-colors hover:bg-rose-500/25"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-4 py-2.5 text-xs font-semibold text-rose-200 transition-colors hover:bg-rose-500/25"
                 >
                   <Square className="h-3.5 w-3.5" />
                   <span>Durdur</span>
@@ -486,12 +474,39 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
                   type="button"
                   disabled={copyingPrompt}
                   onClick={() => void handleGenerateInStudio()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.14] bg-[#1A2334] px-3.5 py-2.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#D99B26]/45 hover:bg-[#222D42] disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-2 rounded-md bg-[#D99B26] px-4 py-2.5 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:opacity-50"
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-[#F2BA49]" />
-                  <span>✨ Stüdyo İçi Üret</span>
+                  <span>📦 Yayın Paketi Üret</span>
                 </button>
               )}
+
+              {projectSlug.trim() && onStartFinalAiBundle && (
+                <button
+                  type="button"
+                  disabled={copyingPrompt || isGenerating}
+                  onClick={onStartFinalAiBundle}
+                  title="Aynı sıcak Colab / Hydrogen oturumunda önce Tam YZ Son Kontrol, ardından YouTube Yayın Paketi üretir"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-violet-400/50 bg-violet-500/20 px-3.5 py-2.5 text-xs font-semibold text-violet-100 transition-colors hover:border-violet-300/75 hover:bg-violet-500/30 hover:text-white disabled:opacity-50"
+                >
+                  <Zap className="h-3.5 w-3.5 text-violet-200" />
+                  <span>⚡ Önce YZ Son Kontrol + Yayın Paketi (Colab Tek Oturum)</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={copyingPrompt || isGenerating}
+                onClick={() => void handleCopyNeonHighPrompt()}
+                title="0 kota ile promptu panoya kopyalayıp AI Studio Neon High sohbetine yapıştırabilirsiniz"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-white/[0.14] bg-[#1A2334] px-3 py-2.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/45 hover:bg-[#222D42] hover:text-[#F8FAFC] disabled:opacity-50"
+              >
+                {copyingPrompt ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>📋 Neon High Promptu (0 Kota)</span>
+              </button>
 
               {modelUsed && (
                 <span className="ml-auto font-mono text-[10px] text-emerald-300/90">
@@ -595,7 +610,7 @@ export const YoutubePackagerModal: React.FC<YoutubePackagerModalProps> = ({
               value={packageText}
               onChange={(e) => setPackageText(e.target.value)}
               rows={11}
-              placeholder="Neon High çıktısını buraya yapıştırın veya '✨ Stüdyo İçi Üret' ile doğrudan oluşturun..."
+              placeholder="Doğrudan '📦 Yayın Paketi Üret' ile oluşturun, '⚡ Önce YZ Son Kontrol + Yayın Paketi' ile tek Colab oturumunda çalıştırın veya Neon High çıktısını yapıştırın..."
               className="w-full resize-y rounded-lg border border-white/[0.1] bg-[#0B0F17] p-3 font-mono text-xs leading-relaxed text-[#E2E8F0] placeholder-[#64748B] focus:border-[#D99B26]/60 focus:outline-none"
             />
           </section>

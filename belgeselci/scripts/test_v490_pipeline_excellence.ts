@@ -205,8 +205,12 @@ async function runTests() {
     });
 
     await test('Sütun 1B: Tek-Tık Final YZ Paketi (Son Kontrol + Yayın Paketi) + Colab kapatma uyarısı', () => {
-      const step3Src = fs.readFileSync(
-        path.join(BELGESELCI_ROOT, 'src', 'components', 'Step3Export.tsx'),
+      const packagerSrc = fs.readFileSync(
+        path.join(BELGESELCI_ROOT, 'src', 'components', 'YoutubePackagerModal.tsx'),
+        'utf-8'
+      );
+      const appSrc = fs.readFileSync(
+        path.join(BELGESELCI_ROOT, 'src', 'App.tsx'),
         'utf-8'
       );
       const bundleSrc = fs.readFileSync(
@@ -214,10 +218,10 @@ async function runTests() {
         'utf-8'
       );
       assert.ok(
-        step3Src.includes('⚡ Final YZ Paketi (Son Kontrol + Yayın Paketi)'),
-        'Step3Export must expose 1-click Final YZ Paketi trigger'
+        packagerSrc.includes('⚡ Önce YZ Son Kontrol + Yayın Paketi (Colab Tek Oturum)'),
+        'YoutubePackagerModal must expose unified 1-click Final YZ Paketi trigger'
       );
-      assert.ok(step3Src.includes('FinalAiBundleModal'), 'Step3Export must mount FinalAiBundleModal');
+      assert.ok(appSrc.includes('FinalAiBundleModal'), 'App must mount FinalAiBundleModal');
       assert.ok(
         bundleSrc.includes('startQualityAudit') &&
           bundleSrc.includes('generateYoutubePackageApi') &&

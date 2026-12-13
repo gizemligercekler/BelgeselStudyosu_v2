@@ -87,6 +87,28 @@ import {
   type PendingIntakeScanResult,
 } from './server/services/mediaIntakeClassifier.ts';
 import {
+  ALLOWED_BRAND_LOGO_EXTS,
+  BRAND_LOGO_EXT_BY_MIME,
+  BRAND_MUSIC_MIME_BY_EXT,
+  applyBrandConfigPatch,
+  deleteProjectMusicTrack,
+  ensureSharedBrandDirs,
+  findSharedBrandLogo,
+  getProjectBrandStatus,
+  isLegacyGobeklitepeSlug,
+  isSafeBrandProjectSlug,
+  patchProjectBrandConfig,
+  readGlobalBrandConfig,
+  readProjectBrandConfig,
+  resolveProjectMusicTrackPath,
+  resolveRenderMusicTracksForProject,
+  saveProjectMusicTrack,
+  writeGlobalBrandConfig,
+  writeProjectBrandConfig,
+  type BrandStoreContext,
+  type PersistedBrandConfig,
+} from './server/projectBrandStore.ts';
+import {
   clearHarnessCache,
   getHarnessStats,
   HARNESS_FILES,
@@ -308,6 +330,13 @@ const BRAND_ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'brand-assets');
 const BRAND_MUSIC_DIR = path.resolve(BRAND_ASSETS_DIR, 'music');
 const BRAND_CACHE_DIR = path.resolve(BRAND_ASSETS_DIR, 'cache');
 const BRAND_CONFIG_FILE = path.resolve(BRAND_ASSETS_DIR, 'brand_config.json');
+const BRAND_STORE_CTX: BrandStoreContext = {
+  projectsRootDir: PROJECTS_ROOT,
+  brandAssetsDir: BRAND_ASSETS_DIR,
+  brandMusicDir: BRAND_MUSIC_DIR,
+  brandCacheDir: BRAND_CACHE_DIR,
+  globalBrandConfigFile: BRAND_CONFIG_FILE,
+};
 const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
 const DOCS_DIR = path.resolve(WORKSPACE_ROOT, 'docs');
 const USER_GUIDE_HTML_FILE = path.resolve(DOCS_DIR, 'BELGESEL_STUDYOSU_KULLANIM_KILAVUZU.html');
@@ -331,6 +360,7 @@ const PROJECT_MEDIA_SUBDIRS = [
   'media/images',
   'media/ai_video',
   'media/motion',
+  'media/music',
   'output',
 ] as const;
 
@@ -26728,24 +26758,13 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           }
           bp.chapterPauseSec = resolvedChapterPauseSec;
           if (Array.isArray(bp.musicTracks)) {
-            bp.musicTracks = bp.musicTracks
-              .map((entry) => {
-                const rawTrack = String(entry || '').trim();
-                if (!rawTrack) return '';
-                // v4.9.0 Project Isolation: never allow another project's BGM path to leak into render!
-                if (detectCrossProjectMusicLeak(rawTrack, projectDir, rawSlug).isCrossProject) {
-                  return '';
-                }
-                if (path.isAbsolute(rawTrack) && fs.existsSync(rawTrack)) {
-                  return rawTrack;
-                }
-                const inBrandMusic = resolveSafePathWithin(BRAND_MUSIC_DIR, path.basename(rawTrack));
-                if (inBrandMusic && fs.existsSync(inBrandMusic)) {
-                  return inBrandMusic;
-                }
-                return rawTrack;
-              })
-              .filter(Boolean);
+            bp.musicTracks = resolveRenderMusicTracksForProject(
+              BRAND_STORE_CTX,
+              rawSlug,
+              projectDir,
+              bp.musicTracks,
+              detectCrossProjectMusicLeak
+            );
           }
           timelineToSave.brandPackaging = bp;
         }
@@ -26852,6 +26871,19 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           !Array.isArray(existingTimeline.brandPackaging)
             ? (existingTimeline.brandPackaging as Record<string, unknown>)
             : null;
+        if (existingBp && Array.isArray(existingBp.musicTracks)) {
+          const sanitizedExistingTracks = resolveRenderMusicTracksForProject(
+            BRAND_STORE_CTX,
+            rawSlug,
+            projectDir,
+            existingBp.musicTracks,
+            detectCrossProjectMusicLeak
+          );
+          if (JSON.stringify(sanitizedExistingTracks) !== JSON.stringify(existingBp.musicTracks)) {
+            existingBp.musicTracks = sanitizedExistingTracks;
+            shouldPersistExisting = true;
+          }
+        }
         if (
           body.introPlacement !== 'start' &&
           body.introPlacement !== 'after_hook' &&
@@ -28676,7 +28708,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           forceRefreshAnchor: false,
           localOnly: true,
           sfxLibraryDir: SFX_LIBRARY_DIR,
-          brandMusicDir: BRAND_MUSIC_DIR,
+          brandMusicDir: isLegacyGobeklitepeSlug(rawSlug) ? BRAND_MUSIC_DIR : undefined,
           parserHooks,
         });
         res.json({
@@ -28710,7 +28742,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         forceRefreshAnchor,
         localOnly: false,
         sfxLibraryDir: SFX_LIBRARY_DIR,
-        brandMusicDir: BRAND_MUSIC_DIR,
+        brandMusicDir: isLegacyGobeklitepeSlug(rawSlug) ? BRAND_MUSIC_DIR : undefined,
         visionConcurrency,
         llmInvoker,
         visionInvoker,
@@ -30719,261 +30751,39 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
 
   // ---------------------------------------------------------------------------
-  // Paket 3B: Persistent Channel Brand Assets (Logo, Intro/Outro Cache & Music)
+  // Paket 3B (v4.9.1): Project-Isolated Brand Config & Music + Shared Channel Logo/Cache
   // ---------------------------------------------------------------------------
-  const ALLOWED_BRAND_LOGO_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
-  const BRAND_LOGO_EXT_BY_MIME: Record<string, string> = {
-    'image/png': '.png',
-    'image/jpeg': '.jpg',
-    'image/jpg': '.jpg',
-    'image/webp': '.webp',
-  };
-  const ALLOWED_BRAND_MUSIC_EXTS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg']);
-  const BRAND_MUSIC_MIME_BY_EXT: Record<string, string> = {
-    '.mp3': 'audio/mpeg',
-    '.wav': 'audio/wav',
-    '.m4a': 'audio/mp4',
-    '.aac': 'audio/aac',
-    '.flac': 'audio/flac',
-    '.ogg': 'audio/ogg',
-  };
-  const brandMusicDurationCache = new Map<string, number>();
-
-  interface PersistedBrandConfig {
-    logoFilename?: string;
-    introEnabled: boolean;
-    introSec: number;
-    introPlacement: 'after_hook' | 'start';
-    chapterPauseSec: number;
-    outroEnabled: boolean;
-    outroSec: number;
-    outroTitle: string;
-    outroSubtitle: string;
-    musicEnabled: boolean;
-    musicTracks: string[];
-    musicDuckDb: number;
-    musicIntroFullDb: number;
-    musicFadeDownSec: number;
-    musicFadeUpSec: number;
-    musicOutroFadeOutSec: number;
-  }
-
-  const DEFAULT_PERSISTED_BRAND_CONFIG: PersistedBrandConfig = {
-    introEnabled: true,
-    introSec: 5,
-    introPlacement: 'after_hook',
-    chapterPauseSec: 3,
-    outroEnabled: true,
-    outroSec: 10,
-    outroTitle: 'İzlediğiniz için teşekkürler',
-    outroSubtitle: 'Yeni bölümler için abone olmayı unutmayın',
-    musicEnabled: true,
-    musicTracks: [],
-    musicDuckDb: -24,
-    musicIntroFullDb: -1.5,
-    musicFadeDownSec: 1.3,
-    musicFadeUpSec: 1.5,
-    musicOutroFadeOutSec: 2.5,
-  };
-
-  async function ensureBrandDirs(): Promise<void> {
-    await fsp.mkdir(BRAND_ASSETS_DIR, { recursive: true });
-    await fsp.mkdir(BRAND_MUSIC_DIR, { recursive: true });
-    await fsp.mkdir(BRAND_CACHE_DIR, { recursive: true });
-  }
-
-  async function readPersistedBrandConfig(): Promise<PersistedBrandConfig> {
-    try {
-      const raw = await fsp.readFile(BRAND_CONFIG_FILE, 'utf-8');
-      const parsed = JSON.parse(raw) as Partial<PersistedBrandConfig>;
-      return {
-        ...DEFAULT_PERSISTED_BRAND_CONFIG,
-        ...(parsed && typeof parsed === 'object' ? parsed : {}),
-        introSec: Math.max(3, Math.min(8, Number(parsed?.introSec ?? 5) || 5)),
-        introPlacement: parsed?.introPlacement === 'start' ? 'start' : 'after_hook',
-        chapterPauseSec:
-          parsed?.chapterPauseSec !== undefined && Number.isFinite(Number(parsed.chapterPauseSec))
-            ? Math.round(Math.max(0, Math.min(5, Number(parsed.chapterPauseSec))) * 10) / 10
-            : 3,
-        outroSec: Math.max(5, Math.min(15, Number(parsed?.outroSec ?? 10) || 10)),
-        musicDuckDb: Math.max(-30, Math.min(-18, Number(parsed?.musicDuckDb ?? -24) || -24)),
-        musicIntroFullDb: Math.max(-12, Math.min(0, Number(parsed?.musicIntroFullDb ?? -1.5))),
-        musicFadeDownSec: Math.max(0.4, Math.min(4, Number(parsed?.musicFadeDownSec ?? 1.3) || 1.3)),
-        musicFadeUpSec: Math.max(0.4, Math.min(4, Number(parsed?.musicFadeUpSec ?? 1.5) || 1.5)),
-        musicOutroFadeOutSec: Math.max(
-          0.5,
-          Math.min(6, Number(parsed?.musicOutroFadeOutSec ?? 2.5) || 2.5)
-        ),
-        musicTracks: Array.isArray(parsed?.musicTracks)
-          ? parsed.musicTracks.map((x) => String(x || '').trim()).filter(Boolean)
-          : [],
-      };
-    } catch {
-      return { ...DEFAULT_PERSISTED_BRAND_CONFIG };
-    }
-  }
-
-  async function writePersistedBrandConfig(next: PersistedBrandConfig): Promise<void> {
-    await ensureBrandDirs();
-    const tmpFile = `${BRAND_CONFIG_FILE}.tmp`;
-    await fsp.writeFile(tmpFile, JSON.stringify(next, null, 2), 'utf-8');
-    await fsp.rename(tmpFile, BRAND_CONFIG_FILE);
-  }
-
-  async function findPersistedBrandLogo(): Promise<{
-    absPath: string;
-    filename: string;
-    mtimeMs: number;
-    sizeBytes: number;
-  } | null> {
-    try {
-      const entries = await fsp.readdir(BRAND_ASSETS_DIR);
-      const preferredOrder = [
-        'channel_logo.png',
-        'channel_logo.webp',
-        'channel_logo.jpg',
-        'channel_logo.jpeg',
-      ];
-      for (const name of preferredOrder) {
-        if (entries.includes(name)) {
-          const full = path.join(BRAND_ASSETS_DIR, name);
-          const st = await fsp.stat(full);
-          if (st.isFile() && st.size > 0) {
-            return { absPath: full, filename: name, mtimeMs: st.mtimeMs, sizeBytes: st.size };
-          }
-        }
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
-  async function listPersistedBrandMusicTracks(): Promise<
-    Array<{
-      filename: string;
-      path: string;
-      durationSec: number;
-      sizeBytes: number;
-      url: string;
-    }>
-  > {
-    await ensureBrandDirs();
-    let entries: string[] = [];
-    try {
-      entries = await fsp.readdir(BRAND_MUSIC_DIR);
-    } catch {
-      return [];
-    }
-    const tracks: Array<{
-      filename: string;
-      path: string;
-      durationSec: number;
-      sizeBytes: number;
-      url: string;
-    }> = [];
-    for (const name of entries.sort((a, b) => a.localeCompare(b))) {
-      const ext = path.extname(name).toLowerCase();
-      if (!ALLOWED_BRAND_MUSIC_EXTS.has(ext)) continue;
-      const absPath = resolveSafePathWithin(BRAND_MUSIC_DIR, name);
-      if (!absPath) continue;
+  function extractBrandProjectSlug(req: Request): string {
+    const fromQuery = typeof req.query.projectSlug === 'string' ? req.query.projectSlug.trim() : '';
+    if (fromQuery) return fromQuery;
+    const rawHeader = String(req.header('x-project-slug') || '').trim();
+    if (rawHeader) {
       try {
-        const st = await fsp.stat(absPath);
-        if (!st.isFile() || st.size <= 0) continue;
-        const cacheKey = `${name}:${st.size}:${Math.round(st.mtimeMs)}`;
-        let durationSec = brandMusicDurationCache.get(cacheKey);
-        if (durationSec === undefined) {
-          durationSec = (await probeVideoDurationSec(absPath)) ?? 0;
-          brandMusicDurationCache.set(cacheKey, durationSec);
-        }
-        tracks.push({
-          filename: name,
-          path: absPath,
-          durationSec,
-          sizeBytes: st.size,
-          url: `/api/brand/music/${encodeURIComponent(name)}`,
-        });
+        return decodeURIComponent(rawHeader).trim();
       } catch {
-        continue;
+        return rawHeader;
       }
     }
-    return tracks;
+    if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+      const fromBody = String((req.body as { projectSlug?: unknown }).projectSlug || '').trim();
+      if (fromBody) return fromBody;
+    }
+    return '';
   }
 
-  app.get('/api/brand/status', async (_req: Request, res: Response) => {
+  app.get('/api/brand/status', async (req: Request, res: Response) => {
     try {
-      await ensureBrandDirs();
-      const [logo, musicTracks, config, studioDefaultsRes] = await Promise.all([
-        findPersistedBrandLogo(),
-        listPersistedBrandMusicTracks(),
-        readPersistedBrandConfig(),
-        readStudioDefaults(STUDIO_DEFAULTS_FILE),
-      ]);
-      const availableMusicNames = new Set(musicTracks.map((t) => t.filename));
-      const cleanSelectedTracks = config.musicTracks.filter((name) =>
-        availableMusicNames.has(path.basename(name))
-      );
-      const sd = studioDefaultsRes.defaults;
-      const sdOverrides = studioDefaultsRes.rawOverrides;
-      const brandConfigExists = fs.existsSync(BRAND_CONFIG_FILE);
-
-      const prefIntro =
-        typeof sdOverrides.brandIntroEnabled === 'boolean'
-          ? sdOverrides.brandIntroEnabled
-          : brandConfigExists
-            ? config.introEnabled
-            : sd.brandIntroEnabled;
-      const prefOutro =
-        typeof sdOverrides.brandOutroEnabled === 'boolean'
-          ? sdOverrides.brandOutroEnabled
-          : brandConfigExists
-            ? config.outroEnabled
-            : sd.brandOutroEnabled;
-      const prefMusic =
-        typeof sdOverrides.brandMusicEnabled === 'boolean'
-          ? sdOverrides.brandMusicEnabled
-          : brandConfigExists
-            ? config.musicEnabled
-            : sd.brandMusicEnabled;
-
-      res.json({
-        ok: true,
-        hasLogo: Boolean(logo),
-        logoUrl: logo ? `/api/brand/logo?v=${Math.round(logo.mtimeMs)}` : null,
-        logoFilename: logo?.filename || null,
-        musicTracks,
-        defaults: {
-          ...config,
-          introEnabled: Boolean(logo) ? prefIntro : false,
-          introSec:
-            typeof sdOverrides.brandIntroSec === 'number'
-              ? sdOverrides.brandIntroSec
-              : config.introSec,
-          introPlacement:
-            sdOverrides.brandIntroPlacement === 'start' ||
-            sdOverrides.brandIntroPlacement === 'after_hook'
-              ? sdOverrides.brandIntroPlacement
-              : config.introPlacement,
-          chapterPauseSec:
-            typeof sdOverrides.chapterPauseSec === 'number' &&
-            Number.isFinite(sdOverrides.chapterPauseSec)
-              ? Math.round(Math.max(0, Math.min(5, sdOverrides.chapterPauseSec)) * 10) / 10
-              : brandConfigExists
-                ? config.chapterPauseSec
-                : (sd.chapterPauseSec ?? 3),
-          outroEnabled: Boolean(logo) ? prefOutro : false,
-          outroSec:
-            typeof sdOverrides.brandOutroSec === 'number'
-              ? sdOverrides.brandOutroSec
-              : config.outroSec,
-          musicEnabled: musicTracks.length > 0 ? prefMusic : false,
-          musicDuckDb:
-            typeof sdOverrides.brandMusicDuckDb === 'number'
-              ? sdOverrides.brandMusicDuckDb
-              : config.musicDuckDb,
-          musicTracks: cleanSelectedTracks,
-        },
+      const projectSlug = extractBrandProjectSlug(req);
+      if (projectSlug && !isSafeBrandProjectSlug(projectSlug)) {
+        res.status(400).json({ error: 'Geçersiz projectSlug.' });
+        return;
+      }
+      const studioDefaultsRes = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+      const status = await getProjectBrandStatus(BRAND_STORE_CTX, projectSlug || undefined, {
+        studioDefaults: studioDefaultsRes,
+        probeDuration: probeVideoDurationSec,
       });
+      res.json(status);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Marka varlıkları durumu okunamadı.';
       res.status(500).json({ error: msg });
@@ -30982,7 +30792,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
   app.get('/api/brand/logo', async (_req: Request, res: Response) => {
     try {
-      const logo = await findPersistedBrandLogo();
+      const logo = await findSharedBrandLogo(BRAND_STORE_CTX);
       if (!logo) {
         res.status(404).json({ error: 'Henüz kalıcı kanal logosu yüklenmedi.' });
         return;
@@ -30999,14 +30809,19 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
   app.get('/api/brand/music/:filename', async (req: Request, res: Response) => {
     try {
+      const projectSlug = extractBrandProjectSlug(req);
+      if (!projectSlug || !isSafeBrandProjectSlug(projectSlug)) {
+        res.status(400).json({ error: 'Müzik dosyası için geçerli bir projectSlug parametresi gereklidir.' });
+        return;
+      }
       const rawName = path.basename(String(req.params.filename || '').trim());
       if (!rawName || rawName.includes('..') || rawName.includes('/') || rawName.includes('\\')) {
         res.status(400).json({ error: 'Geçersiz müzik dosya adı.' });
         return;
       }
-      const absPath = resolveSafePathWithin(BRAND_MUSIC_DIR, rawName);
+      const absPath = resolveProjectMusicTrackPath(BRAND_STORE_CTX, projectSlug, rawName);
       if (!absPath || !fs.existsSync(absPath)) {
-        res.status(404).json({ error: 'Müzik dosyası bulunamadı.' });
+        res.status(404).json({ error: 'Müzik dosyası bu projede bulunamadı.' });
         return;
       }
       const ext = path.extname(rawName).toLowerCase();
@@ -31028,7 +30843,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           res.status(400).json({ error: 'Boş logo dosyası gönderildi.' });
           return;
         }
-        await ensureBrandDirs();
+        await ensureSharedBrandDirs(BRAND_STORE_CTX);
+        const projectSlug = extractBrandProjectSlug(req);
+        if (projectSlug && !isSafeBrandProjectSlug(projectSlug)) {
+          res.status(400).json({ error: 'Geçersiz projectSlug.' });
+          return;
+        }
 
         const rawHeaderName = String(
           req.header('x-logo-filename') || req.query.filename || 'channel_logo.png'
@@ -31057,7 +30877,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           return;
         }
 
-        // Clean any previous channel_logo.* with another extension so only one canonical logo exists
+        // Clean any previous channel_logo.* with another extension so only one canonical shared logo exists
         for (const oldExt of ALLOWED_BRAND_LOGO_EXTS) {
           const oldPath = resolveSafePathWithin(BRAND_ASSETS_DIR, `channel_logo${oldExt}`);
           if (oldPath && oldExt !== chosenExt && fs.existsSync(oldPath)) {
@@ -31075,19 +30895,30 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         await fsp.writeFile(targetPath, req.body);
         const st = await fsp.stat(targetPath);
 
-        const [cfg, studioDefaultsRaw] = await Promise.all([
-          readPersistedBrandConfig(),
+        const [globalRes, studioDefaultsRaw] = await Promise.all([
+          readGlobalBrandConfig(BRAND_STORE_CTX),
           readRawStudioDefaultsFile(STUDIO_DEFAULTS_FILE),
         ]);
-        cfg.logoFilename = logoFilename;
-        // Auto-activate Intro & Outro when logo is uploaded unless user explicitly turned them off
-        if (studioDefaultsRaw.raw.brandIntroEnabled !== false) {
-          cfg.introEnabled = true;
+        const nextGlobalCfg: PersistedBrandConfig = {
+          ...globalRes.config,
+          logoFilename,
+          ...(studioDefaultsRaw.raw.brandIntroEnabled !== false ? { introEnabled: true } : {}),
+          ...(studioDefaultsRaw.raw.brandOutroEnabled !== false ? { outroEnabled: true } : {}),
+        };
+        await writeGlobalBrandConfig(BRAND_STORE_CTX, nextGlobalCfg);
+
+        let responseDefaults: PersistedBrandConfig = nextGlobalCfg;
+        if (projectSlug) {
+          const projRes = await readProjectBrandConfig(BRAND_STORE_CTX, projectSlug);
+          const nextProjCfg: PersistedBrandConfig = {
+            ...projRes.config,
+            logoFilename,
+            ...(studioDefaultsRaw.raw.brandIntroEnabled !== false ? { introEnabled: true } : {}),
+            ...(studioDefaultsRaw.raw.brandOutroEnabled !== false ? { outroEnabled: true } : {}),
+          };
+          await writeProjectBrandConfig(BRAND_STORE_CTX, projectSlug, nextProjCfg);
+          responseDefaults = nextProjCfg;
         }
-        if (studioDefaultsRaw.raw.brandOutroEnabled !== false) {
-          cfg.outroEnabled = true;
-        }
-        await writePersistedBrandConfig(cfg);
 
         res.json({
           ok: true,
@@ -31095,7 +30926,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           logoFilename,
           logoUrl: `/api/brand/logo?v=${Math.round(st.mtimeMs)}`,
           sizeBytes: req.body.length,
-          defaults: cfg,
+          defaults: responseDefaults,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Kanal logosu kaydedilemedi.';
@@ -31109,11 +30940,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     express.raw({ type: '*/*', limit: '150mb' }),
     async (req: Request, res: Response) => {
       try {
+        const projectSlug = extractBrandProjectSlug(req);
+        if (!projectSlug || !isSafeBrandProjectSlug(projectSlug)) {
+          res.status(400).json({
+            error:
+              'Fon müziği yüklemek için geçerli bir projectSlug gereklidir (müzikler yalnızca projects/<slug>/media/music/ klasörüne kaydedilir).',
+          });
+          return;
+        }
         if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
           res.status(400).json({ error: 'Boş müzik dosyası gönderildi.' });
           return;
         }
-        await ensureBrandDirs();
 
         const rawHeaderName = String(
           req.header('x-music-filename') || req.query.filename || 'theme.mp3'
@@ -31124,109 +30962,44 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         } catch {
           // keep raw
         }
-        const contentType = String(req.header('content-type') || '')
-          .split(';')[0]
-          .trim()
-          .toLowerCase();
-        const extFromName = path.extname(decodedName).toLowerCase();
-        const extFromMime = AUDIO_EXT_BY_MIME[contentType] || '';
-        const chosenExt = ALLOWED_BRAND_MUSIC_EXTS.has(extFromName)
-          ? extFromName
-          : ALLOWED_BRAND_MUSIC_EXTS.has(extFromMime)
-            ? extFromMime
-            : '';
-        if (!chosenExt) {
-          res.status(400).json({
-            error: 'Desteklenmeyen müzik formatı. Lütfen .mp3, .wav veya .m4a dosyası seçin.',
-          });
-          return;
-        }
-
-        const rawStem = path.basename(decodedName, extFromName || chosenExt);
-        const cleanStem =
-          rawStem
-            .split('')
-            .map((ch) => TR_CHAR_MAP[ch] ?? ch)
-            .join('')
-            .replace(/[^a-zA-Z0-9_-]+/g, '_')
-            .replace(/_+/g, '_')
-            .replace(/^[-_]+|[-_]+$/g, '')
-            .slice(0, 64) || `music_${Date.now().toString(36)}`;
-
-        let safeFilename = `${cleanStem}${chosenExt}`;
-        let targetPath = resolveSafePathWithin(BRAND_MUSIC_DIR, safeFilename);
-        if (!targetPath) {
-          res.status(403).json({ error: 'Güvenli olmayan müzik yolu.' });
-          return;
-        }
-        // Avoid accidental overwrite of an existing track with different content
-        if (fs.existsSync(targetPath)) {
-          safeFilename = `${cleanStem}_${Date.now().toString(36).slice(-4)}${chosenExt}`;
-          targetPath = resolveSafePathWithin(BRAND_MUSIC_DIR, safeFilename);
-          if (!targetPath) {
-            res.status(403).json({ error: 'Güvenli olmayan müzik yolu.' });
-            return;
-          }
-        }
-
-        await fsp.writeFile(targetPath, req.body);
-        const st = await fsp.stat(targetPath);
-        const durationSec = (await probeVideoDurationSec(targetPath)) ?? 0;
-        const cacheKey = `${safeFilename}:${st.size}:${Math.round(st.mtimeMs)}`;
-        brandMusicDurationCache.set(cacheKey, durationSec);
-
-        const [cfg, studioDefaultsRaw] = await Promise.all([
-          readPersistedBrandConfig(),
-          readRawStudioDefaultsFile(STUDIO_DEFAULTS_FILE),
-        ]);
-        const hadNoMusicBefore = cfg.musicTracks.length === 0;
-        if (!cfg.musicTracks.includes(safeFilename)) {
-          cfg.musicTracks = [...cfg.musicTracks, safeFilename];
-        }
-        // Auto-activate music on first upload unless user explicitly turned it off
-        if (studioDefaultsRaw.raw.brandMusicEnabled !== false || hadNoMusicBefore) {
-          cfg.musicEnabled = true;
-        }
-        await writePersistedBrandConfig(cfg);
+        const contentType = String(req.header('content-type') || '');
+        const saved = await saveProjectMusicTrack(BRAND_STORE_CTX, projectSlug, {
+          filename: decodedName,
+          contentType,
+          data: req.body,
+          probeDuration: probeVideoDurationSec,
+        });
 
         res.json({
           ok: true,
-          track: {
-            filename: safeFilename,
-            path: targetPath,
-            durationSec,
-            sizeBytes: st.size,
-            url: `/api/brand/music/${encodeURIComponent(safeFilename)}`,
-          },
-          defaults: cfg,
+          projectSlug,
+          track: saved.track,
+          defaults: saved.defaults,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Fon müziği yüklenemedi.';
-        res.status(500).json({ error: msg });
+        const status = /Desteklenmeyen müzik formatı|Boş müzik|Geçersiz/.test(msg) ? 400 : 500;
+        res.status(status).json({ error: msg });
       }
     }
   );
 
   app.delete('/api/brand/music/:filename', async (req: Request, res: Response) => {
     try {
+      const projectSlug = extractBrandProjectSlug(req);
+      if (!projectSlug || !isSafeBrandProjectSlug(projectSlug)) {
+        res.status(400).json({
+          error: 'Fon müziği silmek için geçerli bir projectSlug parametresi gereklidir.',
+        });
+        return;
+      }
       const rawName = path.basename(String(req.params.filename || '').trim());
       if (!rawName || rawName.includes('..') || rawName.includes('/') || rawName.includes('\\')) {
         res.status(400).json({ error: 'Geçersiz müzik dosya adı.' });
         return;
       }
-      const absPath = resolveSafePathWithin(BRAND_MUSIC_DIR, rawName);
-      if (!absPath) {
-        res.status(403).json({ error: 'Güvenli olmayan müzik yolu.' });
-        return;
-      }
-      if (fs.existsSync(absPath)) {
-        await fsp.unlink(absPath);
-      }
-      const cfg = await readPersistedBrandConfig();
-      cfg.musicTracks = cfg.musicTracks.filter((item) => path.basename(item) !== rawName);
-      await writePersistedBrandConfig(cfg);
-
-      res.json({ ok: true, deleted: rawName });
+      const deleted = await deleteProjectMusicTrack(BRAND_STORE_CTX, projectSlug, rawName);
+      res.json({ ok: true, projectSlug, deleted: deleted.deleted, defaults: deleted.defaults });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Fon müziği silinemedi.';
       res.status(500).json({ error: msg });
@@ -31235,55 +31008,26 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
   app.post('/api/brand/config', async (req: Request, res: Response) => {
     try {
-      const body = (req.body || {}) as Partial<PersistedBrandConfig>;
-      const prev = await readPersistedBrandConfig();
-      const next: PersistedBrandConfig = {
-        ...prev,
-        ...(typeof body.introEnabled === 'boolean' ? { introEnabled: body.introEnabled } : {}),
-        ...(typeof body.introSec === 'number' && Number.isFinite(body.introSec)
-          ? { introSec: Math.max(3, Math.min(8, Math.round(body.introSec * 10) / 10)) }
-          : {}),
-        ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'
-          ? { introPlacement: body.introPlacement }
-          : {}),
-        ...(typeof body.chapterPauseSec === 'number' && Number.isFinite(body.chapterPauseSec)
-          ? {
-              chapterPauseSec:
-                Math.round(Math.max(0, Math.min(5, body.chapterPauseSec)) * 10) / 10,
-            }
-          : {}),
-        ...(typeof body.outroEnabled === 'boolean' ? { outroEnabled: body.outroEnabled } : {}),
-        ...(typeof body.outroSec === 'number' && Number.isFinite(body.outroSec)
-          ? { outroSec: Math.max(5, Math.min(15, Math.round(body.outroSec * 10) / 10)) }
-          : {}),
-        ...(typeof body.outroTitle === 'string'
-          ? { outroTitle: body.outroTitle.trim().slice(0, 120) }
-          : {}),
-        ...(typeof body.outroSubtitle === 'string'
-          ? { outroSubtitle: body.outroSubtitle.trim().slice(0, 160) }
-          : {}),
-        ...(typeof body.musicEnabled === 'boolean' ? { musicEnabled: body.musicEnabled } : {}),
-        ...(Array.isArray(body.musicTracks)
-          ? { musicTracks: body.musicTracks.map((x) => path.basename(String(x || '').trim())).filter(Boolean) }
-          : {}),
-        ...(typeof body.musicDuckDb === 'number' && Number.isFinite(body.musicDuckDb)
-          ? { musicDuckDb: Math.max(-30, Math.min(-18, Math.round(body.musicDuckDb))) }
-          : {}),
-        ...(typeof body.musicIntroFullDb === 'number' && Number.isFinite(body.musicIntroFullDb)
-          ? { musicIntroFullDb: Math.max(-12, Math.min(0, body.musicIntroFullDb)) }
-          : {}),
-        ...(typeof body.musicFadeDownSec === 'number' && Number.isFinite(body.musicFadeDownSec)
-          ? { musicFadeDownSec: Math.max(0.4, Math.min(4, body.musicFadeDownSec)) }
-          : {}),
-        ...(typeof body.musicFadeUpSec === 'number' && Number.isFinite(body.musicFadeUpSec)
-          ? { musicFadeUpSec: Math.max(0.4, Math.min(4, body.musicFadeUpSec)) }
-          : {}),
-        ...(typeof body.musicOutroFadeOutSec === 'number' && Number.isFinite(body.musicOutroFadeOutSec)
-          ? { musicOutroFadeOutSec: Math.max(0.5, Math.min(6, body.musicOutroFadeOutSec)) }
-          : {}),
-      };
-      await writePersistedBrandConfig(next);
-      // Mirror brand channel settings into studio-defaults.json for unified persistence
+      const body = (req.body || {}) as Partial<PersistedBrandConfig> & { projectSlug?: string };
+      const projectSlug = extractBrandProjectSlug(req);
+      if (projectSlug) {
+        if (!isSafeBrandProjectSlug(projectSlug)) {
+          res.status(400).json({ error: 'Geçersiz projectSlug.' });
+          return;
+        }
+        const next = await patchProjectBrandConfig(BRAND_STORE_CTX, projectSlug, body);
+        res.json({ ok: true, projectSlug, defaults: next });
+        return;
+      }
+
+      // Global fallback (channel-level intro/outro defaults only — NEVER persists musicTracks globally!)
+      const prevRes = await readGlobalBrandConfig(BRAND_STORE_CTX);
+      const next = applyBrandConfigPatch(prevRes.config, {
+        ...body,
+        musicEnabled: false,
+        musicTracks: [],
+      });
+      await writeGlobalBrandConfig(BRAND_STORE_CTX, next);
       await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
         ...(typeof body.introEnabled === 'boolean' ? { brandIntroEnabled: next.introEnabled } : {}),
         ...(typeof body.introSec === 'number' ? { brandIntroSec: next.introSec } : {}),
@@ -31295,12 +31039,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           : {}),
         ...(typeof body.outroEnabled === 'boolean' ? { brandOutroEnabled: next.outroEnabled } : {}),
         ...(typeof body.outroSec === 'number' ? { brandOutroSec: next.outroSec } : {}),
-        ...(typeof body.musicEnabled === 'boolean' ? { brandMusicEnabled: next.musicEnabled } : {}),
         ...(typeof body.musicDuckDb === 'number' ? { brandMusicDuckDb: next.musicDuckDb } : {}),
-        ...(typeof body.outroTitle === 'string' ? { brandOutroTitle: next.outroTitle } : {}),
-        ...(typeof body.outroSubtitle === 'string'
-          ? { brandOutroSubtitle: next.outroSubtitle }
-          : {}),
       }).catch(() => undefined);
       res.json({ ok: true, defaults: next });
     } catch (err) {
@@ -31313,8 +31052,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     req.setTimeout(600_000);
     res.setTimeout(600_000);
     try {
-      await ensureBrandDirs();
+      await ensureSharedBrandDirs(BRAND_STORE_CTX);
       const body = (req.body || {}) as {
+        projectSlug?: string;
         introEnabled?: boolean;
         introSec?: number;
         outroEnabled?: boolean;
@@ -31323,22 +31063,40 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         outroSubtitle?: string;
         force?: boolean;
       };
+      const projectSlug = extractBrandProjectSlug(req);
+      let projectDefaults: PersistedBrandConfig | null = null;
+      if (projectSlug && isSafeBrandProjectSlug(projectSlug)) {
+        const projRes = await readProjectBrandConfig(BRAND_STORE_CTX, projectSlug);
+        projectDefaults = projRes.config;
+      }
 
-      const introEnabled = body.introEnabled !== false;
-      const outroEnabled = body.outroEnabled !== false;
-      const introSec = Math.max(3, Math.min(8, Number(body.introSec ?? 5) || 5));
-      const outroSec = Math.max(5, Math.min(15, Number(body.outroSec ?? 10) || 10));
+      const introEnabled =
+        typeof body.introEnabled === 'boolean'
+          ? body.introEnabled
+          : (projectDefaults?.introEnabled ?? true);
+      const outroEnabled =
+        typeof body.outroEnabled === 'boolean'
+          ? body.outroEnabled
+          : (projectDefaults?.outroEnabled ?? true);
+      const introSec = Math.max(
+        3,
+        Math.min(8, Number(body.introSec ?? projectDefaults?.introSec ?? 5) || 5)
+      );
+      const outroSec = Math.max(
+        5,
+        Math.min(15, Number(body.outroSec ?? projectDefaults?.outroSec ?? 10) || 10)
+      );
       const outroTitle =
         typeof body.outroTitle === 'string' && body.outroTitle.trim()
           ? body.outroTitle.trim().slice(0, 120)
-          : 'İzlediğiniz için teşekkürler';
+          : projectDefaults?.outroTitle || 'İzlediğiniz için teşekkürler';
       const outroSubtitle =
         typeof body.outroSubtitle === 'string'
           ? body.outroSubtitle.trim().slice(0, 160)
-          : 'Yeni bölümler için abone olmayı unutmayın';
+          : (projectDefaults?.outroSubtitle ?? 'Yeni bölümler için abone olmayı unutmayın');
       const force = body.force === true;
 
-      const logo = await findPersistedBrandLogo();
+      const logo = await findSharedBrandLogo(BRAND_STORE_CTX);
       let logoHash = 'no-logo';
       if (logo) {
         const logoBytes = await fsp.readFile(logo.absPath);

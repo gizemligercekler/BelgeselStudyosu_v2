@@ -18,7 +18,6 @@ import {
   Pause,
   Square,
   Sparkles,
-  Rocket,
   FolderOpen,
   Terminal,
   Loader2,
@@ -108,7 +107,6 @@ import {
 } from './ChapterTitleStyleEditor';
 import { SfxLibraryModal } from './SfxLibraryModal';
 import { QualityAuditModal } from './QualityAuditModal';
-import { FinalAiBundleModal } from './FinalAiBundleModal';
 import { getQualityAuditStatusSummary } from '../utils/qualityAuditFormat';
 import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
@@ -160,6 +158,8 @@ interface Step3ExportProps {
   onSceneUpdated?: (sceneIndex: number, updatedScene: Record<string, unknown>) => void;
   onOpenYoutubePackager?: () => void;
   onRenderJobStateChange?: (job: FinalRenderJobStatus | null) => void;
+  qaAuditRefreshNonce?: number;
+  onProjectBrandConfigChange?: (config: BrandPackagingConfig) => void;
 }
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
@@ -203,6 +203,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onSceneUpdated,
   onOpenYoutubePackager,
   onRenderJobStateChange,
+  qaAuditRefreshNonce = 0,
+  onProjectBrandConfigChange,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
@@ -302,7 +304,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   }>({ checked: false, exists: false, filename: null, sizeBytes: 0 });
   const [qaAuditReport, setQaAuditReport] = useState<QualityAuditReport | null>(null);
   const [qaAuditModalOpen, setQaAuditModalOpen] = useState(false);
-  const [finalAiBundleOpen, setFinalAiBundleOpen] = useState(false);
 
   // v4.4-B Compact Documentary Music Prompt Modal (Card 2)
   const [musicPromptModalOpen, setMusicPromptModalOpen] = useState(false);
@@ -453,43 +454,15 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
   };
 
-  // Persistent Channel Brand Intro/Outro & Multi-Track Music
+  // Project-Isolated Brand Config & Music + Shared Channel Logo (v4.9.1)
   const [brandHasLogo, setBrandHasLogo] = useState(false);
   const [brandLogoUrl, setBrandLogoUrl] = useState<string | null>(null);
   const [brandMusicPool, setBrandMusicPool] = useState<BrandMusicTrackInfo[]>([]);
   const [brandConfig, setBrandConfig] = useState<BrandPackagingConfig>({
     ...DEFAULT_BRAND_PACKAGING,
-    ...(studioDefaults?.brandIntroPlacement
-      ? { introPlacement: studioDefaults.brandIntroPlacement }
-      : {}),
-    ...(typeof studioDefaults?.chapterPauseSec === 'number'
-      ? { chapterPauseSec: studioDefaults.chapterPauseSec }
-      : {}),
+    musicEnabled: false,
+    musicTracks: [],
   });
-
-  useEffect(() => {
-    if (!studioDefaults) return;
-    setBrandConfig((prev) => {
-      const nextIntro =
-        studioDefaults.brandIntroPlacement === 'start' ||
-        studioDefaults.brandIntroPlacement === 'after_hook'
-          ? studioDefaults.brandIntroPlacement
-          : prev.introPlacement;
-      const nextPause =
-        typeof studioDefaults.chapterPauseSec === 'number' &&
-        Number.isFinite(studioDefaults.chapterPauseSec)
-          ? studioDefaults.chapterPauseSec
-          : prev.chapterPauseSec;
-      if (prev.introPlacement === nextIntro && prev.chapterPauseSec === nextPause) {
-        return prev;
-      }
-      return {
-        ...prev,
-        introPlacement: nextIntro,
-        chapterPauseSec: nextPause,
-      };
-    });
-  }, [studioDefaults?.brandIntroPlacement, studioDefaults?.chapterPauseSec]);
   const [isUploadingBrandLogo, setIsUploadingBrandLogo] = useState(false);
   const [isUploadingBrandMusic, setIsUploadingBrandMusic] = useState(false);
   const [brandActionError, setBrandActionError] = useState<string | null>(null);
@@ -765,20 +738,34 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         if (active) setAmbienceStatus(amb);
       })
       .catch(() => undefined);
-    // v4.9.0 Project Isolation: immediately reset previous project's BGM selection on project switch
+    // v4.9.1 Project Isolation: immediately reset ALL project-scoped brand & BGM state on project switch
+    if (brandMusicAudioRef.current) {
+      brandMusicAudioRef.current.pause();
+      brandMusicAudioRef.current = null;
+    }
     setPlayingBrandMusicName(null);
-    setBrandConfig((prev) => ({ ...prev, musicTracks: [] }));
+    setBrandActionError(null);
+    setBrandMusicPool([]);
+    setBrandConfig({
+      ...DEFAULT_BRAND_PACKAGING,
+      musicEnabled: false,
+      musicTracks: [],
+    });
+    brandAutoInitDoneRef.current = false;
+
+    const cleanSlug = (projectSlug || '').trim();
 
     void Promise.all([
-      fetchBrandStatus().catch(() => null),
-      projectSlug ? loadProjectTimeline(projectSlug).catch(() => null) : Promise.resolve(null),
+      fetchBrandStatus(cleanSlug || undefined).catch(() => null),
+      cleanSlug ? loadProjectTimeline(cleanSlug).catch(() => null) : Promise.resolve(null),
     ]).then(([status, projTimelineRes]) => {
       if (!active) return;
 
-      // Extract BGM tracks strictly from THIS project's own timeline.json (never inherit previous project's BGM!)
-      const extractProjectOwnedMusicTracks = (
+      // Legacy fallback: only when projects/<slug>/brand_config.json does not exist yet
+      const extractLegacyProjectTimelineMusic = (
         tl: Record<string, unknown> | null | undefined,
-        slug: string
+        slug: string,
+        allowedPoolNames: Set<string>
       ): { tracks: string[]; explicitMusicEnabled?: boolean } => {
         if (!tl || typeof tl !== 'object') return { tracks: [] };
         const bp =
@@ -804,32 +791,49 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         const safeTracks: string[] = [];
         for (const raw of rawCandidates) {
           const norm = raw.replace(/\\/g, '/');
-          // Reject cross-project path leaks like projects/<other_slug>/...
           const projMatch = norm.match(/(?:^|\/)projects\/([^/]+)\//i);
           if (projMatch && slug && projMatch[1].toLowerCase() !== slug.toLowerCase()) {
             continue;
           }
           const base = norm.split('/').pop()?.trim() || '';
-          if (base && !safeTracks.includes(base)) {
+          if (base && allowedPoolNames.has(base) && !safeTracks.includes(base)) {
             safeTracks.push(base);
           }
         }
         return { tracks: safeTracks, explicitMusicEnabled };
       };
 
-      const projectTimeline = (projTimelineRes?.timeline ?? null) as Record<string, unknown> | null;
-      const { tracks: projectMusicTracks, explicitMusicEnabled } = extractProjectOwnedMusicTracks(
-        projectTimeline,
-        projectSlug
-      );
-
       if (status) {
+        const poolTracks = status.musicTracks || [];
+        const poolNames = new Set(poolTracks.map((t) => t.filename));
         setBrandHasLogo(status.hasLogo);
         setBrandLogoUrl(status.logoUrl);
-        setBrandMusicPool(status.musicTracks || []);
+        setBrandMusicPool(poolTracks);
+
         if (status.defaults) {
-          setBrandConfig((prev) => ({
-            ...prev,
+          let resolvedMusicTracks = (status.defaults.musicTracks || []).filter((n) =>
+            poolNames.has(n)
+          );
+          let resolvedMusicEnabled =
+            poolTracks.length > 0 && resolvedMusicTracks.length > 0
+              ? Boolean(status.defaults.musicEnabled)
+              : false;
+
+          if (!status.hasProjectBrandConfig && resolvedMusicTracks.length === 0 && poolTracks.length > 0) {
+            const projectTimeline = (projTimelineRes?.timeline ?? null) as Record<
+              string,
+              unknown
+            > | null;
+            const legacy = extractLegacyProjectTimelineMusic(projectTimeline, cleanSlug, poolNames);
+            if (legacy.tracks.length > 0) {
+              resolvedMusicTracks = legacy.tracks;
+              resolvedMusicEnabled =
+                legacy.explicitMusicEnabled !== undefined ? legacy.explicitMusicEnabled : true;
+            }
+          }
+
+          const nextResolved: BrandPackagingConfig = {
+            ...DEFAULT_BRAND_PACKAGING,
             ...status.defaults,
             introPlacement:
               status.defaults.introPlacement === 'start' ? 'start' : 'after_hook',
@@ -838,25 +842,21 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               Number.isFinite(status.defaults.chapterPauseSec)
                 ? Math.round(Math.max(0, Math.min(5, status.defaults.chapterPauseSec)) * 10) / 10
                 : 3,
-            // Project-isolated BGM: only tracks explicitly selected on THIS project's timeline!
-            musicTracks: projectMusicTracks,
-            musicEnabled:
-              explicitMusicEnabled !== undefined
-                ? explicitMusicEnabled
-                : projectMusicTracks.length > 0,
-          }));
-        }
-        if (!brandAutoInitDoneRef.current) {
-          brandAutoInitDoneRef.current = true;
-          const introOn = status.defaults?.introEnabled ?? true;
-          const outroOn = status.defaults?.outroEnabled ?? true;
-          const musicOn =
-            explicitMusicEnabled !== undefined
-              ? explicitMusicEnabled
-              : projectMusicTracks.length > 0;
-          const logoReady = !(introOn || outroOn) || status.hasLogo;
-          const musicReady = !musicOn || projectMusicTracks.length > 0;
-          setBrandSectionOpen(!(logoReady && musicReady));
+            musicTracks: resolvedMusicTracks,
+            musicEnabled: resolvedMusicEnabled,
+          };
+          setBrandConfig(nextResolved);
+          onProjectBrandConfigChange?.(nextResolved);
+
+          if (!brandAutoInitDoneRef.current) {
+            brandAutoInitDoneRef.current = true;
+            const introOn = nextResolved.introEnabled;
+            const outroOn = nextResolved.outroEnabled;
+            const musicOn = nextResolved.musicEnabled;
+            const logoReady = !(introOn || outroOn) || status.hasLogo;
+            const musicReady = !musicOn || resolvedMusicTracks.length > 0;
+            setBrandSectionOpen(!(logoReady && musicReady));
+          }
         }
       }
     });
@@ -892,6 +892,21 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       }
     };
   }, [projectSlug]);
+
+  useEffect(() => {
+    if (!qaAuditRefreshNonce) return;
+    const slug = (activeRenderSlug || projectSlug || '').trim();
+    if (!slug) return;
+    let active = true;
+    void fetchQualityAuditState(slug)
+      .then((res) => {
+        if (active) setQaAuditReport(res.report);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [qaAuditRefreshNonce, activeRenderSlug, projectSlug]);
 
   useEffect(() => {
     const slug = (activeRenderSlug || projectSlug || '').trim();
@@ -933,36 +948,23 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
   }, [finalRenderJob?.logs?.length]);
 
-  // Brand Logo / Intro-Outro / Background Music handlers
+  // Brand Logo (shared) / Project-Isolated Intro-Outro & Background Music handlers (v4.9.1)
   const updateBrandConfig = (patch: Partial<BrandPackagingConfig>) => {
+    const slug = (activeRenderSlug || projectSlug || '').trim();
     setBrandConfig((prev) => {
       const next = { ...prev, ...patch };
-      // v4.9.0 Project Isolation: persist global brand packaging WITHOUT leaking project-specific musicTracks across documentaries!
-      const { musicTracks: _projectScopedTracks, ...globalSafePatch } = next;
-      void saveBrandConfig({ ...globalSafePatch, musicTracks: [] }).catch(() => undefined);
+      if (slug) {
+        // Persist 100% isolated inside projects/<slug>/brand_config.json (never leaks across projects!)
+        void saveBrandConfig(next, slug).catch(() => undefined);
+      } else {
+        const { musicTracks: _omitTracks, ...globalSafePatch } = next;
+        void saveBrandConfig({ ...globalSafePatch, musicEnabled: false, musicTracks: [] }).catch(
+          () => undefined
+        );
+      }
+      onProjectBrandConfigChange?.(next);
       return next;
     });
-    if (onPatchStudioDefaults) {
-      const defaultsPatch: Partial<StudioDefaults> = {};
-      if (typeof patch.introEnabled === 'boolean') defaultsPatch.brandIntroEnabled = patch.introEnabled;
-      if (typeof patch.introSec === 'number') defaultsPatch.brandIntroSec = patch.introSec;
-      if (patch.introPlacement === 'after_hook' || patch.introPlacement === 'start') {
-        defaultsPatch.brandIntroPlacement = patch.introPlacement;
-      }
-      if (typeof patch.chapterPauseSec === 'number' && Number.isFinite(patch.chapterPauseSec)) {
-        defaultsPatch.chapterPauseSec =
-          Math.round(Math.max(0, Math.min(5, patch.chapterPauseSec)) * 10) / 10;
-      }
-      if (typeof patch.outroEnabled === 'boolean') defaultsPatch.brandOutroEnabled = patch.outroEnabled;
-      if (typeof patch.outroSec === 'number') defaultsPatch.brandOutroSec = patch.outroSec;
-      if (typeof patch.musicEnabled === 'boolean') defaultsPatch.brandMusicEnabled = patch.musicEnabled;
-      if (typeof patch.musicDuckDb === 'number') defaultsPatch.brandMusicDuckDb = patch.musicDuckDb;
-      if (typeof patch.outroTitle === 'string') defaultsPatch.brandOutroTitle = patch.outroTitle;
-      if (typeof patch.outroSubtitle === 'string') defaultsPatch.brandOutroSubtitle = patch.outroSubtitle;
-      if (Object.keys(defaultsPatch).length > 0) {
-        onPatchStudioDefaults(defaultsPatch);
-      }
-    }
   };
 
   const orderedBrandMusicTracks = useMemo(() => {
@@ -994,26 +996,26 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     setBrandActionError(null);
     setIsUploadingBrandLogo(true);
     try {
-      const res = await uploadBrandLogo(file);
+      const slug = (activeRenderSlug || projectSlug || '').trim();
+      const res = await uploadBrandLogo(file, slug || undefined);
       setBrandHasLogo(res.hasLogo);
       setBrandLogoUrl(res.logoUrl);
       const autoIntro =
-        typeof res.defaults?.introEnabled === 'boolean'
-          ? res.defaults.introEnabled
-          : studioDefaults?.brandIntroEnabled !== false;
+        typeof res.defaults?.introEnabled === 'boolean' ? res.defaults.introEnabled : true;
       const autoOutro =
-        typeof res.defaults?.outroEnabled === 'boolean'
-          ? res.defaults.outroEnabled
-          : studioDefaults?.brandOutroEnabled !== false;
-      setBrandConfig((prev) => ({
-        ...prev,
-        ...(res.defaults || {}),
-        introEnabled: autoIntro,
-        outroEnabled: autoOutro,
-      }));
-      onPatchStudioDefaults?.({
-        brandIntroEnabled: autoIntro,
-        brandOutroEnabled: autoOutro,
+        typeof res.defaults?.outroEnabled === 'boolean' ? res.defaults.outroEnabled : true;
+      setBrandConfig((prev) => {
+        const next: BrandPackagingConfig = {
+          ...prev,
+          ...(res.defaults || {}),
+          introEnabled: autoIntro,
+          outroEnabled: autoOutro,
+          // Preserve this project's isolated music selection
+          musicTracks: prev.musicTracks,
+          musicEnabled: prev.musicEnabled,
+        };
+        onProjectBrandConfigChange?.(next);
+        return next;
       });
     } catch (err) {
       setBrandActionError(err instanceof Error ? err.message : 'Kanal logosu yüklenemedi.');
@@ -1028,11 +1030,19 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     setBrandActionError(null);
     setIsUploadingBrandMusic(true);
     try {
-      const hadNoMusicBefore = brandMusicPool.length === 0;
+      const slug =
+        (activeRenderSlug || projectSlug || '').trim() ||
+        (onEnsureProjectSlug ? (await onEnsureProjectSlug()).trim() : '');
+      if (!slug) {
+        throw new Error('Fon müziği yüklemek için önce bir proje oluşturulmalıdır.');
+      }
+      if (!activeRenderSlug) {
+        setActiveRenderSlug(slug);
+      }
       const addedTracks: BrandMusicTrackInfo[] = [];
       let latestDefaults: Partial<BrandPackagingConfig> | undefined;
       for (const f of list) {
-        const res = await uploadBrandMusic(f);
+        const res = await uploadBrandMusic(f, slug);
         addedTracks.push(res.track);
         if (res.defaults) latestDefaults = res.defaults;
       }
@@ -1041,10 +1051,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           const existing = new Set(prev.map((t) => t.filename));
           return [...prev, ...addedTracks.filter((t) => !existing.has(t.filename))];
         });
-        const nextMusicEnabled =
-          typeof latestDefaults?.musicEnabled === 'boolean'
-            ? latestDefaults.musicEnabled
-            : hadNoMusicBefore || studioDefaults?.brandMusicEnabled !== false;
         setBrandConfig((prev) => {
           const existingSelected = new Set(prev.musicTracks || []);
           const nextTracks = [
@@ -1054,14 +1060,13 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           const next: BrandPackagingConfig = {
             ...prev,
             ...(latestDefaults || {}),
-            musicEnabled: nextMusicEnabled,
+            musicEnabled: true,
             musicTracks: nextTracks,
           };
-          const { musicTracks: _projectOnlyTracks, ...globalSafe } = next;
-          void saveBrandConfig({ ...globalSafe, musicTracks: [] }).catch(() => undefined);
+          void saveBrandConfig(next, slug).catch(() => undefined);
+          onProjectBrandConfigChange?.(next);
           return next;
         });
-        onPatchStudioDefaults?.({ brandMusicEnabled: nextMusicEnabled });
       }
     } catch (err) {
       setBrandActionError(err instanceof Error ? err.message : 'Fon müziği yüklenemedi.');
@@ -1072,16 +1077,24 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
 
   const handleDeleteBrandMusicTrack = async (filename: string) => {
     setBrandActionError(null);
+    const slug = (activeRenderSlug || projectSlug || '').trim();
+    if (!slug) {
+      setBrandActionError('Fon müziği silmek için aktif proje bulunamadı.');
+      return;
+    }
     if (playingBrandMusicName === filename && brandMusicAudioRef.current) {
       brandMusicAudioRef.current.pause();
       brandMusicAudioRef.current = null;
       setPlayingBrandMusicName(null);
     }
     try {
-      await deleteBrandMusic(filename);
+      const res = await deleteBrandMusic(filename, slug);
       setBrandMusicPool((prev) => prev.filter((t) => t.filename !== filename));
+      const nextTracks = (brandConfig.musicTracks || []).filter((n) => n !== filename);
       updateBrandConfig({
-        musicTracks: (brandConfig.musicTracks || []).filter((n) => n !== filename),
+        ...(res.defaults || {}),
+        musicTracks: nextTracks,
+        ...(nextTracks.length === 0 ? { musicEnabled: false } : {}),
       });
     } catch (err) {
       setBrandActionError(err instanceof Error ? err.message : 'Fon müziği silinemedi.');
@@ -1416,6 +1429,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             'Kanal Intro / Outro animasyonları hazırlanıyor (önbellek kontrolü)...'
           );
           const clipsRes = await renderBrandClips({
+            projectSlug: slug,
             introEnabled: wantsIntro,
             introSec: brandConfig.introSec,
             outroEnabled: wantsOutro,
@@ -1613,16 +1627,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-          {(activeRenderSlug || projectSlug) && (
-            <button
-              type="button"
-              onClick={() => setFinalAiBundleOpen(true)}
-              title="Tek Colab oturumunda önce Tam YZ Son Kontrol, ardından YouTube Yayın Paketi üretir"
-              className="flex shrink-0 items-center gap-1.5 rounded-md border border-violet-400/50 bg-violet-500/20 px-3.5 py-2 text-xs font-semibold text-violet-100 shadow-sm transition-colors hover:border-violet-300/75 hover:bg-violet-500/30 hover:text-white"
-            >
-              <span>⚡ Final YZ Paketi (Son Kontrol + Yayın Paketi)</span>
-            </button>
-          )}
           {onOpenYoutubePackager && (
             <button
               type="button"
@@ -1919,14 +1923,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     <span>Render Devam Ediyor...</span>
                   </>
                 ) : (
-                  <>
-                    <Rocket className="h-4 w-4" />
-                    <span>
-                      {canResumeLocalRender
-                        ? '🔄 Sıfırdan Yeni Render Başlat'
-                        : '🚀 Final Belgeseli Şimdi Render Et'}
-                    </span>
-                  </>
+                  <span>
+                    {canResumeLocalRender
+                      ? '🔄 Sıfırdan Yeni Render Başlat'
+                      : '🚀 Final Belgeseli Render Et'}
+                  </span>
                 )}
               </button>
             </div>
@@ -1948,23 +1949,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           }}
           onReportChange={setQaAuditReport}
           onSceneUpdated={onSceneUpdated}
-        />
-
-        <FinalAiBundleModal
-          open={finalAiBundleOpen}
-          projectSlug={activeRenderSlug || projectSlug}
-          scenes={scenes}
-          transcriptSegments={transcriptSegments}
-          chapterTitles={chapterTitles}
-          introEnabled={brandConfig.introEnabled}
-          introPlacement={brandConfig.introPlacement ?? 'after_hook'}
-          introDurationSec={brandConfig.introSec}
-          chapterPauseSec={brandConfig.chapterPauseSec ?? 3}
-          editorSettings={editorSettings}
-          onQaReportChange={setQaAuditReport}
-          onOpenQaModal={() => setQaAuditModalOpen(true)}
-          onOpenYoutubePackager={onOpenYoutubePackager}
-          onClose={() => setFinalAiBundleOpen(false)}
         />
 
         {/* Single-line Active Engine Summary */}
@@ -2187,6 +2171,14 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             <h2 className="font-display text-base font-semibold tracking-tight text-[#F8FAFC] sm:text-lg">
               🏛️ Kanal Intro / Outro &amp; 🎵 Fon Müziği
             </h2>
+            {(activeRenderSlug || projectSlug) && (
+              <span
+                title="Intro/Outro ve Fon Müziği ayarları yalnızca bu projeye özel kaydedilir; Kanal Logosu tüm projelerde ortaktır."
+                className="rounded border border-white/[0.08] bg-[#0B0F17] px-2 py-0.5 font-mono text-[10.5px] text-[#94A3B8]"
+              >
+                {activeRenderSlug || projectSlug}
+              </span>
+            )}
             {isBrandReadySummary ? (
               <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-950/35 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-300">
                 <Check className="h-3 w-3" />
@@ -2252,9 +2244,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   )}
                 </div>
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[#F1F5F9]">Kanal Logosu (Kalıcı)</p>
+                  <p className="text-xs font-semibold text-[#F1F5F9]">Kanal Logosu (Ortak)</p>
                   <p className="mt-0.5 text-[11px] text-[#94A3B8]">
-                    {brandHasLogo ? 'Tüm projelerde otomatik hazır' : 'Bir kez yükleyin (.png / .jpg)'}
+                    {brandHasLogo ? 'Tüm projelerde ortak · otomatik hazır' : 'Tüm projelerde ortak · bir kez yükleyin (.png / .jpg)'}
                   </p>
                 </div>
               </div>

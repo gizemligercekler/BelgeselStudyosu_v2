@@ -3961,6 +3961,11 @@ export async function runDeterministicPreAudit(params: {
     if (!clean || clean.toLowerCase() === 'none') return false;
     const inProj = resolveInsideDir(projectDir, clean);
     if (inProj && fs.existsSync(inProj)) return true;
+    const inProjMediaMusic = resolveInsideDir(
+      projectDir,
+      path.join('media', 'music', path.basename(clean))
+    );
+    if (inProjMediaMusic && fs.existsSync(inProjMediaMusic)) return true;
     const inProjMusic = resolveInsideDir(projectDir, path.join('music', path.basename(clean)));
     if (inProjMusic && fs.existsSync(inProjMusic)) return true;
     const inBrand = params.brandMusicDir
