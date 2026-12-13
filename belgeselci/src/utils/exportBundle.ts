@@ -14,6 +14,7 @@ import {
   KineticSubtitleSceneOverride,
   RealSfxConfig,
   SceneAssetStatus,
+  SceneCustomSfxConfig,
   SceneMediaType,
   SceneMotionSpec,
   SceneUsedCandidateMeta,
@@ -100,6 +101,8 @@ export interface ExportTimelinePayload {
     chapter?: string;
     chapterTitle?: string;
     is_chapter_start?: boolean;
+    muteAutoSfx?: boolean;
+    customSfx?: SceneCustomSfxConfig | null;
   }>;
 }
 
@@ -546,6 +549,10 @@ export function buildTimelineJson(
         ...(sc.clipBudgetChecked === true ? { clipBudgetChecked: true } : {}),
         ...(sc.kineticSubtitleOverride && sc.kineticSubtitleOverride !== 'auto'
           ? { kineticSubtitleOverride: sc.kineticSubtitleOverride }
+          : {}),
+        ...(sc.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
+        ...(sc.customSfx && typeof sc.customSfx.path === 'string' && sc.customSfx.path.trim()
+          ? { customSfx: sc.customSfx }
           : {}),
       };
     }),

@@ -19,6 +19,8 @@ import {
   SceneMediaType,
   SceneMotionSpec,
   SceneVideoClip,
+  AutoSfxPlanPreviewItem,
+  SfxLibraryEntryItem,
   SfxLibraryFileItem,
   SfxLibraryStatusResponse,
   StockMediaCandidate,
@@ -4043,6 +4045,71 @@ export async function fetchSfxLibraryStatus(): Promise<SfxLibraryStatusResponse>
     throw new Error(result.errorMessage);
   }
   return result.data;
+}
+
+export interface SfxLibraryListResponse {
+  ok: boolean;
+  totalFiles: number;
+  categories: string[];
+  items: SfxLibraryEntryItem[];
+}
+
+export async function fetchSfxLibraryItems(): Promise<SfxLibraryListResponse> {
+  const result = await runSingleFetch<SfxLibraryListResponse>(
+    '/api/sfx-library',
+    { method: 'GET' },
+    'SFX kütüphanesi listesi',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export function getSfxPreviewUrl(relPath: string): string {
+  return `/api/sfx-preview?path=${encodeURIComponent(relPath)}`;
+}
+
+export async function fetchAutoSfxPlanPreview(
+  scenes: TimelineScene[]
+): Promise<AutoSfxPlanPreviewItem[]> {
+  const compactScenes = scenes.map((sc) => ({
+    id: sc.id,
+    orderNumber: sc.orderNumber,
+    startSec: sc.startSec,
+    durationSec: sc.durationSec,
+    cleanTitle: sc.cleanTitle,
+    matchedExcerpt: sc.matchedExcerpt,
+    transcriptSnippet: sc.transcriptSnippet,
+    mediaType: sc.mediaType,
+    filename: sc.filename,
+    muteAutoSfx: sc.muteAutoSfx === true,
+    customSfx: sc.customSfx ?? null,
+    motionSpec: sc.motionSpec
+      ? {
+          template: sc.motionSpec.template,
+          customHtmlPath: sc.motionSpec.customHtmlPath,
+          inlineHtml: sc.motionSpec.inlineHtml ? '1' : undefined,
+        }
+      : undefined,
+  }));
+  const result = await runSingleFetch<{ ok: boolean; scenes: AutoSfxPlanPreviewItem[] }>(
+    '/api/sfx-plan-preview',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenes: compactScenes }),
+    },
+    'Otomatik SFX eşleşme önizlemesi',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    return [];
+  }
+  return Array.isArray(result.data?.scenes) ? result.data.scenes : [];
 }
 
 export async function fetchAmbienceStatus(): Promise<AmbienceStatusResponse> {

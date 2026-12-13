@@ -348,10 +348,31 @@ def plan_micro_sfx_events(
                 "reason": "after_hook_intro_reveal",
             })
 
+    # v4.7.7: Identify scenes with explicit `muteAutoSfx: true` so scene-based Micro-SFX is skipped
+    muted_scene_starts: list[float] = []
+    if isinstance(scenes, list):
+        _m_cur = 0.0
+        for _sc in scenes:
+            if not isinstance(_sc, dict):
+                continue
+            try:
+                _s_start = float(_sc.get("startTime", _sc.get("startSec", _m_cur)))
+            except (TypeError, ValueError):
+                _s_start = _m_cur
+            try:
+                _s_dur = max(0.0, float(_sc.get("durationSec", 0.0)))
+            except (TypeError, ValueError):
+                _s_dur = 0.0
+            _m_cur = _s_start + _s_dur
+            if is_scene_auto_sfx_muted(_sc):
+                muted_scene_starts.append(_s_start)
+
     # 2. `chapter` — BÖLÜM 2+ chapter title entrances via TimelineOffsetMapper.map_chapter_card
     if "chapter" in sfx_library:
         ch_times = _extract_chapter_two_plus_times(raw_chapter_titles, transitions)
         for t_orig in ch_times:
+            if any(abs(t_orig - m_t) <= 0.5 for m_t in muted_scene_starts):
+                continue
             if timeline_mapper is not None and hasattr(timeline_mapper, "map_chapter_card"):
                 g_t = float(timeline_mapper.map_chapter_card(t_orig)[0])
             elif timeline_mapper is not None and hasattr(timeline_mapper, "map_narration"):
@@ -402,6 +423,8 @@ def plan_micro_sfx_events(
                 sc_dur = 0.0
             cur_orig = sc_start + sc_dur
 
+            if is_scene_auto_sfx_muted(sc):
+                continue
             if not is_infographic_scene(sc):
                 continue
             if timeline_mapper is not None and hasattr(timeline_mapper, "map_narration"):
@@ -1147,6 +1170,7 @@ def plan_event_sfx_events(
     total_timeline_sec: float | None = None,
     cooldown_sec: float = EVENT_SFX_COOLDOWN_SEC,
     level_db: float = EVENT_SFX_DEFAULT_DB,
+    overridden_scene_indices: set[int] | None = None,
     probe_duration_fn: Callable[[Path], float] | None = None,
 ) -> list[dict[str, Any]]:
     """
@@ -1156,6 +1180,7 @@ def plan_event_sfx_events(
       - Strict negative-context shield (never triggers on 'cami yok', 'ne bir cami var ne bir kilise', etc.).
       - Strict depiction/relief/stone/monument/infographic shield (never triggers on 'akbaba kabartması',
         'Akbaba Tasi', 'dikilitaş', 'carved eagle relief', or motion_graphic diagram/monument scenes).
+      - Per-scene `muteAutoSfx: true` or valid `customSfx` overrides skip automatic Event-SFX on that scene only.
       - Max 1 event per scene.
       - Minimum `45.0s` cooldown between consecutive event SFX (anti-spam).
       - Subtle `-27.0 dB` level with smooth fades.
@@ -1166,6 +1191,7 @@ def plan_event_sfx_events(
 
     eff_cooldown = max(0.0, float(cooldown_sec))
     eff_db = max(-30.0, min(-18.0, float(level_db)))
+    overridden_set = set(overridden_scene_indices or ())
     duration_cache: dict[Path, float] = {}
     planned: list[dict[str, Any]] = []
     last_event_t: float | None = None
@@ -1183,6 +1209,11 @@ def plan_event_sfx_events(
         except (TypeError, ValueError):
             sc_dur = 0.0
         cur_orig = sc_start + sc_dur
+
+        if is_scene_auto_sfx_muted(sc):
+            continue
+        if idx in overridden_set:
+            continue
 
         scene_text = _extract_scene_event_text(sc)
         if not scene_text:
@@ -1313,4 +1344,210 @@ def format_event_sfx_log(
         f"[EVENT_SFX] {ready_count} local event files ready -> "
         f"planned {planned_count} events (cooldown>={cooldown_sec:.1f}s, level={level_db:.1f}dB)"
     )
+
+
+# =============================================================================
+# v4.7.7 — Per-Scene `muteAutoSfx` & Safe `customSfx` Controls
+# =============================================================================
+
+CUSTOM_SFX_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac",
+})
+CUSTOM_SFX_DEFAULT_DB: float = -18.0
+CUSTOM_SFX_MIN_DB: float = -30.0
+CUSTOM_SFX_MAX_DB: float = -4.0
+
+
+def is_scene_auto_sfx_muted(scene: dict[str, Any] | None) -> bool:
+    """Returns True if the scene explicitly sets `muteAutoSfx: true`."""
+    if not isinstance(scene, dict):
+        return False
+    if scene.get("muteAutoSfx") is True:
+        return True
+    raw = scene.get("raw")
+    if isinstance(raw, dict) and raw.get("muteAutoSfx") is True:
+        return True
+    return False
+
+
+def extract_scene_custom_sfx(scene: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Extracts the optional per-scene `customSfx` dict (`{ path, label?, volumeDb? }`)."""
+    if not isinstance(scene, dict):
+        return None
+    cand = scene.get("customSfx")
+    if not isinstance(cand, dict):
+        raw = scene.get("raw")
+        cand = raw.get("customSfx") if isinstance(raw, dict) else None
+    if not isinstance(cand, dict):
+        return None
+    raw_path = cand.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    return cand
+
+
+def resolve_safe_sfx_library_path(sfx_root: Path | str, raw_rel_path: str) -> Path | None:
+    """
+    Resolves `raw_rel_path` strictly inside `sfx_root` (`sfx-library/`).
+    Blocks `..`, absolute paths, Windows drive letters, null bytes, non-audio extensions,
+    symlinks escaping `sfx_root`, and missing/empty files. Never raises.
+    """
+    if not isinstance(raw_rel_path, str):
+        return None
+    trimmed = raw_rel_path.strip()
+    if not trimmed or "\x00" in trimmed or len(trimmed) > 512:
+        return None
+    if re.match(r"^[a-zA-Z]:", trimmed) or re.match(r"^https?:", trimmed, re.IGNORECASE):
+        return None
+    if Path(trimmed).is_absolute() or trimmed.startswith(("/", "\\")):
+        return None
+
+    norm = trimmed.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") or p.startswith(".") for p in parts):
+        return None
+
+    try:
+        root_resolved = Path(sfx_root).resolve(strict=True)
+    except OSError:
+        return None
+    if not root_resolved.is_dir():
+        return None
+
+    try:
+        candidate = root_resolved.joinpath(*parts)
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if resolved == root_resolved:
+        return None
+
+    if resolved.suffix.lower() not in CUSTOM_SFX_EXTENSIONS:
+        return None
+    try:
+        if not resolved.is_file() or resolved.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+
+    return resolved
+
+
+def plan_scene_custom_sfx_events(
+    *,
+    sfx_root: Path | str,
+    timeline_mapper: Any,
+    scenes: list[dict[str, Any]] | None = None,
+    total_timeline_sec: float | None = None,
+    default_db: float = CUSTOM_SFX_DEFAULT_DB,
+    probe_duration_fn: Callable[[Path], float] | None = None,
+    probe_has_audio_fn: Callable[[Path], bool] | None = None,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """
+    Plans per-scene `customSfx` overrides strictly confined to `sfx-library/`.
+    Returns `(planned_events, overridden_scene_indices)`.
+    - Exact 0.0000s-drift global start via `timeline_mapper.map_narration`.
+    - `volumeDb` clamped to `[-30.0, -4.0]`.
+    - Invalid, missing, or out-of-bounds paths are silently ignored without crashing.
+    """
+    if not isinstance(scenes, list) or not scenes:
+        return ([], set())
+
+    planned: list[dict[str, Any]] = []
+    overridden: set[int] = set()
+    duration_cache: dict[Path, float] = {}
+    cur_orig = 0.0
+
+    for idx, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        try:
+            sc_start = float(sc.get("startTime", sc.get("startSec", cur_orig)))
+        except (TypeError, ValueError):
+            sc_start = cur_orig
+        try:
+            sc_dur = max(0.0, float(sc.get("durationSec", 0.0)))
+        except (TypeError, ValueError):
+            sc_dur = 0.0
+        cur_orig = sc_start + sc_dur
+
+        custom_cfg = extract_scene_custom_sfx(sc)
+        if custom_cfg is None:
+            continue
+
+        resolved_path = resolve_safe_sfx_library_path(sfx_root, str(custom_cfg.get("path") or ""))
+        if resolved_path is None:
+            continue
+
+        if probe_has_audio_fn is not None:
+            try:
+                if not probe_has_audio_fn(resolved_path):
+                    continue
+            except Exception:
+                continue
+
+        if timeline_mapper is not None and hasattr(timeline_mapper, "map_narration"):
+            g_t = float(timeline_mapper.map_narration(sc_start))
+        else:
+            g_t = float(sc_start)
+
+        if not math.isfinite(g_t) or g_t < 0.0:
+            continue
+        if total_timeline_sec is not None and g_t >= max(0.0, float(total_timeline_sec) - 0.15):
+            continue
+
+        if resolved_path not in duration_cache:
+            probed = 0.0
+            if probe_duration_fn is not None:
+                try:
+                    probed = max(0.0, float(probe_duration_fn(resolved_path) or 0.0))
+                except Exception:
+                    probed = 0.0
+            duration_cache[resolved_path] = probed if probed > 0.1 else 2.5
+
+        probed_dur = duration_cache[resolved_path]
+        max_clip = min(probed_dur, EVENT_SFX_MAX_DURATION_SEC)
+        if sc_dur > 0.5:
+            max_clip = min(max_clip, sc_dur)
+        if total_timeline_sec is not None:
+            remaining = max(0.0, float(total_timeline_sec) - g_t)
+            if remaining < 0.15:
+                continue
+            max_clip = min(max_clip, remaining)
+
+        clip_dur = max(0.25, max_clip)
+        fade_in = min(EVENT_SFX_FADE_IN_SEC, clip_dur * 0.25)
+        fade_out = min(EVENT_SFX_FADE_OUT_SEC, clip_dur * 0.40)
+
+        raw_db = custom_cfg.get("volumeDb")
+        try:
+            eff_db = float(raw_db) if raw_db is not None else float(default_db)
+            if not math.isfinite(eff_db):
+                eff_db = float(default_db)
+        except (TypeError, ValueError):
+            eff_db = float(default_db)
+        eff_db = max(CUSTOM_SFX_MIN_DB, min(CUSTOM_SFX_MAX_DB, eff_db))
+
+        planned.append({
+            "path": resolved_path,
+            "sceneIndex": idx,
+            "reason": f"custom_sfx_scene_{idx + 1}",
+            "source": "custom_scene_sfx",
+            "startSec": round(g_t, 4),
+            "globalStartSec": round(g_t, 4),
+            "durationSec": round(clip_dur, 4),
+            "probedDurationSec": round(probed_dur, 4),
+            "fadeInSec": round(fade_in, 4),
+            "fadeOutSec": round(fade_out, 4),
+            "effectiveDb": round(eff_db, 2),
+        })
+        overridden.add(idx)
+
+    return (planned, overridden)
+
 

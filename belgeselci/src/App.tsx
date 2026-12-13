@@ -399,6 +399,30 @@ function hydrateTimelineScenesFromDisk(
         ...(typeof raw.atmosphereTag === 'string' && raw.atmosphereTag.trim()
           ? { atmosphereTag: raw.atmosphereTag.trim() }
           : {}),
+        ...(raw.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
+        ...(raw.customSfx &&
+        typeof raw.customSfx === 'object' &&
+        typeof (raw.customSfx as { path?: unknown }).path === 'string' &&
+        String((raw.customSfx as { path?: unknown }).path).trim()
+          ? {
+              customSfx: {
+                path: String((raw.customSfx as { path?: unknown }).path).trim(),
+                ...(typeof (raw.customSfx as { label?: unknown }).label === 'string' &&
+                String((raw.customSfx as { label?: unknown }).label).trim()
+                  ? { label: String((raw.customSfx as { label?: unknown }).label).trim() }
+                  : {}),
+                ...(typeof (raw.customSfx as { volumeDb?: unknown }).volumeDb === 'number' &&
+                Number.isFinite((raw.customSfx as { volumeDb?: unknown }).volumeDb)
+                  ? {
+                      volumeDb: Math.max(
+                        -30,
+                        Math.min(-4, Number((raw.customSfx as { volumeDb?: unknown }).volumeDb))
+                      ),
+                    }
+                  : {}),
+              },
+            }
+          : {}),
         previewUrl: match?.previewUrl ?? null,
         clipPreviewUrls: Array.isArray(match?.clipPreviewUrls) ? match.clipPreviewUrls : [],
         existsOnDisk: Boolean(match?.existsOnDisk),

@@ -9677,6 +9677,26 @@ def _run_render_main(args: argparse.Namespace) -> None:
     else:
         micro_sfx_enabled = True
 
+    # v4.7.7: Per-scene explicit `customSfx` overrides (strictly confined to `sfx-library/`, 0.0000s drift)
+    est_total_timeline_sec_sfx = (
+        actual_intro_sec
+        + (transition_plan["boundary_frames"][-1] / float(fps))
+        + actual_outro_sec
+    )
+    custom_scene_sfx_events: list[dict] = []
+    custom_sfx_scene_indices: set[int] = set()
+    if not args.no_audio:
+        custom_scene_sfx_events, custom_sfx_scene_indices = micro_sfx.plan_scene_custom_sfx_events(
+            sfx_root=effective_sfx_library_dir,
+            timeline_mapper=timeline_mapper,
+            scenes=scenes,
+            total_timeline_sec=est_total_timeline_sec_sfx,
+            probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
+            probe_has_audio_fn=lambda p: probe_has_audio_stream(ffprobe_bin, p),
+        )
+        if custom_scene_sfx_events:
+            all_real_sfx_events.extend(custom_scene_sfx_events)
+
     raw_micro_sfx_lib = micro_sfx.discover_micro_sfx_library(effective_sfx_library_dir)
     micro_sfx_library: dict[str, Path] = {
         cat: fpath
@@ -9702,11 +9722,6 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 occupied_for_micro.append(timeline_mapper.map_narration(float(ev.get("atSec", 0.0))))
             except (TypeError, ValueError):
                 continue
-        est_total_timeline_sec = (
-            actual_intro_sec
-            + (transition_plan["boundary_frames"][-1] / float(fps))
-            + actual_outro_sec
-        )
         micro_sfx_events = micro_sfx.plan_micro_sfx_events(
             sfx_library=micro_sfx_library,
             timeline_mapper=timeline_mapper,
@@ -9717,15 +9732,15 @@ def _run_render_main(args: argparse.Namespace) -> None:
             is_after_hook_intro=is_after_hook_intro,
             hook_end_orig_sec=hook_end_orig_sec,
             hook_end_sec=hook_end_sec,
-            total_timeline_sec=est_total_timeline_sec,
+            total_timeline_sec=est_total_timeline_sec_sfx,
             occupied_global_times=occupied_for_micro,
             probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
         )
         if micro_sfx_events:
             all_real_sfx_events.extend(micro_sfx_events)
 
-    # v4.4-B: Local Cultural & Nature Event SFX (`sfx-library/events/`)
-    # 0 synthesis, 0 LLM, negative-context guard, max 1/scene, >=45.0s cooldown, -27.0 dB, 0.0000s drift
+    # v4.4-B + v4.7.7: Local Cultural & Nature Event SFX (`sfx-library/events/`)
+    # 0 synthesis, 0 LLM, negative-context guard, per-scene mute/custom override, max 1/scene, >=45.0s cooldown, -27.0 dB, 0.0000s drift
     if isinstance(data.get("enableEventSfx"), bool):
         event_sfx_enabled = bool(data.get("enableEventSfx"))
     elif isinstance(studio_flow.get("enableEventSfx"), bool):
@@ -9741,16 +9756,12 @@ def _run_render_main(args: argparse.Namespace) -> None:
     ]
     event_sfx_events: list[dict] = []
     if event_sfx_enabled and (not args.no_audio) and event_sfx_library:
-        est_total_timeline_sec_for_events = (
-            actual_intro_sec
-            + (transition_plan["boundary_frames"][-1] / float(fps))
-            + actual_outro_sec
-        )
         event_sfx_events = micro_sfx.plan_event_sfx_events(
             event_library=event_sfx_library,
             timeline_mapper=timeline_mapper,
             scenes=scenes,
-            total_timeline_sec=est_total_timeline_sec_for_events,
+            total_timeline_sec=est_total_timeline_sec_sfx,
+            overridden_scene_indices=custom_sfx_scene_indices,
             probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
         )
         if event_sfx_events:

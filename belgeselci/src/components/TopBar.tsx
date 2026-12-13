@@ -259,9 +259,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   return (
     <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0B0F17]/95 backdrop-blur-md">
       <div className="mx-auto max-w-[1440px] px-4 sm:px-6">
-        <div className="flex h-14 flex-nowrap items-center justify-between gap-3">
-          {/* Left: Compact Logo + 3 Core Step Tabs */}
-          <div className="flex min-w-0 flex-nowrap items-center gap-3">
+        <div className="flex h-14 flex-nowrap items-center justify-between gap-2 lg:gap-3">
+          {/* Left: Compact Logo + 3 Core Step Tabs + Truncating Project Switcher + 📖 Kılavuz */}
+          <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-2 lg:gap-2.5">
             <button
               type="button"
               onClick={() => onSelectStep(canAccessStep2 ? 2 : 1)}
@@ -278,7 +278,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
             <span className="hidden h-4 w-px shrink-0 bg-white/[0.1] md:inline-block" aria-hidden="true" />
 
-            <nav aria-label="Ana Gezinme" className="hidden flex-nowrap items-center gap-1 md:flex">
+            <nav aria-label="Ana Gezinme" className="hidden shrink-0 flex-nowrap items-center gap-1 md:flex">
               {STEPS.map((item, idx) => {
                 const active = activeView === 'editor' && activeStep === item.step;
                 const enabled = isStepClickable(item.step);
@@ -296,7 +296,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                       disabled={!enabled}
                       title={stepTitle}
                       onClick={() => enabled && onSelectStep(item.step)}
-                      className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm transition-colors ${
+                      className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-sm transition-colors lg:px-2.5 ${
                         active
                           ? 'bg-[#1A2230] font-medium text-[#F1F5F9] ring-1 ring-white/[0.08]'
                           : enabled
@@ -314,24 +314,24 @@ export const TopBar: React.FC<TopBarProps> = ({
                       <span>{item.label}</span>
                     </button>
                     {idx < STEPS.length - 1 && (
-                      <span className="mx-0.5 h-px w-2.5 shrink-0 bg-white/[0.08]" aria-hidden="true" />
+                      <span className="mx-0.5 h-px w-2 shrink-0 bg-white/[0.08]" aria-hidden="true" />
                     )}
                   </React.Fragment>
                 );
               })}
               {isTranscribeActive && (
-                <span className="ml-1.5 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[#D99B26]/35 bg-[#D99B26]/10 px-2 py-0.5 text-[11px] font-medium text-[#FDE68A]">
+                <span className="ml-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[#D99B26]/35 bg-[#D99B26]/10 px-2 py-0.5 text-[11px] font-medium text-[#FDE68A]">
                   <FileText className="h-3 w-3" />
                   Transkript &amp; Plan
                 </span>
               )}
             </nav>
 
-            {/* Compact Multi-Project Switcher Pill */}
+            {/* Compact Multi-Project Switcher Pill (min-w-0 + truncate so it never collides with right controls) */}
             {(onSwitchProject || onStartNewProject) && (
               <>
                 <span className="hidden h-4 w-px shrink-0 bg-white/[0.1] sm:inline-block" aria-hidden="true" />
-                <div ref={projectsContainerRef} className="relative shrink-0">
+                <div ref={projectsContainerRef} className="relative min-w-0 shrink">
                   <button
                     type="button"
                     aria-haspopup="menu"
@@ -346,7 +346,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                       setMenuOpen(false);
                       setProjectsMenuOpen((v) => !v);
                     }}
-                    className={`flex h-8 max-w-[175px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:max-w-[220px] ${
+                    className={`flex h-8 w-full max-w-[150px] min-w-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors lg:max-w-[210px] ${
                       projectsMenuOpen
                         ? 'border-[#D99B26]/55 bg-[#1A2230] text-[#FDE68A]'
                         : projectSlug
@@ -359,7 +359,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     ) : (
                       <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#D99B26]" />
                     )}
-                    <span className="truncate">
+                    <span className="min-w-0 truncate">
                       {isSwitchingProject ? 'Yükleniyor...' : activeProjectDisplayName}
                     </span>
                     <ChevronDown
@@ -509,22 +509,23 @@ export const TopBar: React.FC<TopBarProps> = ({
               </>
             )}
 
-            {/* v4.7.4: Compact In-App Offline User Manual Trigger (accessible from every step) */}
+            {/* v4.7.4 + v4.7.7: Compact In-App Offline User Manual Trigger (zero collision across 1280px–1920px) */}
             {onOpenManual && (
               <button
                 type="button"
                 onClick={onOpenManual}
-                title="Çevrimdışı Kullanım Kılavuzunu Aç"
-                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#131924] px-2.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/45 hover:bg-[#1A2230] hover:text-[#FDE68A]"
+                aria-label="Kullanım Kılavuzu"
+                title="Kullanım Kılavuzu"
+                className="flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-[#131924] px-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/45 hover:bg-[#1A2230] hover:text-[#FDE68A] 2xl:px-2.5"
               >
                 <span aria-hidden="true">📖</span>
-                <span>Kılavuz</span>
+                <span className="hidden 2xl:inline">Kılavuz</span>
               </button>
             )}
           </div>
 
           {/* Right: Compact Controls (Canlı Render, Asistan, Rehber, Bug, Sound, Menü) */}
-          <div className="flex shrink-0 flex-nowrap items-center gap-1.5 sm:gap-2">
+          <div className="flex shrink-0 flex-nowrap items-center gap-1.5 lg:gap-2">
             {/* 🎬 Live Global Render Indicator (Running or Paused — visible on every page) */}
             {activeRenderJob &&
               (activeRenderJob.status === 'running' || activeRenderJob.status === 'paused') && (
@@ -536,7 +537,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                       ? `${activeRenderJob.phaseLabel || activeRenderJob.currentStage} — 03 Dışa Aktar ekranına dönmek için tıklayın`
                       : `${activeRenderJob.currentStage} — Kaldığı yerden devam etmek için 03 Dışa Aktar ekranına gidin`
                   }
-                  className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-semibold transition-colors ${
+                  className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-xs font-semibold transition-colors lg:px-2.5 ${
                     activeRenderJob.status === 'running'
                       ? 'border-[#D99B26]/55 bg-[#D99B26]/18 text-[#FDE68A] hover:border-[#D99B26]/80 hover:bg-[#D99B26]/28'
                       : 'border-amber-400/45 bg-amber-500/12 text-amber-200 hover:border-amber-300/70 hover:bg-amber-500/20'
@@ -544,14 +545,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   {activeRenderJob.status === 'running' ? (
                     <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#D99B26]" />
                       <span className="font-mono tabular-nums">
                         🎬 Render %{Math.round(Number(activeRenderJob.progressPct || 0))}
                       </span>
                     </>
                   ) : (
                     <span className="font-mono tabular-nums">
-                      ⏸️ Render Duraklatıldı (%{Math.round(Number(activeRenderJob.progressPct || 0))})
+                      <span className="hidden xl:inline">⏸️ Render Duraklatıldı </span>
+                      <span className="xl:hidden">⏸️ </span>
+                      (%{Math.round(Number(activeRenderJob.progressPct || 0))})
                     </span>
                   )}
                 </button>
@@ -563,11 +566,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                 type="button"
                 onClick={onOpenAssistant}
                 title="Yönetmen Komut Asistanı (Ctrl+K)"
-                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/35 bg-[#D99B26]/10 px-2.5 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/60 hover:bg-[#D99B26]/20"
+                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/35 bg-[#D99B26]/10 px-2 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/60 hover:bg-[#D99B26]/20 lg:px-2.5"
               >
                 <span aria-hidden="true">✨</span>
                 <span>Asistan</span>
-                <kbd className="hidden rounded border border-[#D99B26]/30 bg-[#0B0F17]/70 px-1 py-0.5 font-mono text-[10px] leading-none text-[#FDE68A]/85 sm:inline-block">
+                <kbd className="hidden rounded border border-[#D99B26]/30 bg-[#0B0F17]/70 px-1 py-0.5 font-mono text-[10px] leading-none text-[#FDE68A]/85 xl:inline-block">
                   Ctrl+K
                 </kbd>
               </button>

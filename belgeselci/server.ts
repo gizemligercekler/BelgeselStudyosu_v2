@@ -124,6 +124,11 @@ import {
 } from './server/qualityAuditor.ts';
 import { parseRenderProgressLine } from './server/renderProgress.ts';
 import {
+  computeAutoSfxPlanPreview,
+  resolveSafeSfxPreviewPath,
+  scanSfxLibraryFiles,
+} from './server/sceneSfxLibrary.ts';
+import {
   analyzeScriptHealth,
   buildScriptArchitectPrompt,
   cleanScriptForTts,
@@ -14732,7 +14737,15 @@ async function startServer() {
     if (reqPath.startsWith('/api/local-library/file/')) return true;
     if (reqPath === '/api/sfx/list' || reqPath.startsWith('/api/sfx/file/')) return true;
     if (reqPath === '/api/sfx/ambience-status') return true;
-    if (reqPath === '/api/sfx-library/status' || reqPath.startsWith('/api/sfx-library/file/')) return true;
+    if (
+      reqPath === '/api/sfx-library' ||
+      reqPath === '/api/sfx-preview' ||
+      reqPath === '/api/sfx-plan-preview' ||
+      reqPath === '/api/sfx-library/status' ||
+      reqPath.startsWith('/api/sfx-library/file/')
+    ) {
+      return true;
+    }
     if (/^\/api\/projects\/[^/]+\/media\//.test(reqPath)) return true;
     if (reqPath === '/api/render/active') return true;
     if (/^\/api\/projects\/[^/]+\/(render-status|motion-batch-status|aistudiobot-status|autopilot-progress)$/.test(reqPath)) return true;
@@ -28318,6 +28331,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       };
 
       if (localOnly) {
+        req.setTimeout(15 * 60 * 1000);
+        res.setTimeout(15 * 60 * 1000);
         const report = await runQualityAudit({
           projectDir,
           projectSlug: rawSlug,
@@ -31455,6 +31470,108 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       res.json(report);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Görsel ritim analizi yapılamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.7.7: Real Local SFX Library Listing, Safe Preview Stream & 0-Quota Auto-Match Preview
+  app.get('/api/sfx-library', async (_req: Request, res: Response) => {
+    try {
+      const items = await scanSfxLibraryFiles(SFX_LIBRARY_DIR);
+      const categories = Array.from(new Set(items.map((it) => it.category))).sort((a, b) =>
+        a.localeCompare(b, 'en', { sensitivity: 'base' })
+      );
+      res.json({
+        ok: true,
+        totalFiles: items.length,
+        categories,
+        items,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX kütüphanesi taranamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/sfx-preview', async (req: Request, res: Response) => {
+    try {
+      const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
+      const resolved = await resolveSafeSfxPreviewPath(SFX_LIBRARY_DIR, rawPath);
+      if (!resolved.ok) {
+        res.status(resolved.status).json({ error: resolved.error });
+        return;
+      }
+
+      const { absPath, mimeType, sizeBytes } = resolved;
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'no-cache');
+
+      if (req.method === 'HEAD') {
+        res.setHeader('Content-Length', String(sizeBytes));
+        res.status(200).end();
+        return;
+      }
+
+      const rangeHeader = req.headers.range;
+      if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+        const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
+        const start = rawStart ? parseInt(rawStart, 10) : 0;
+        const end = rawEnd ? parseInt(rawEnd, 10) : sizeBytes - 1;
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          end >= sizeBytes ||
+          start > end
+        ) {
+          res.setHeader('Content-Range', `bytes */${sizeBytes}`);
+          res.status(416).end();
+          return;
+        }
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${sizeBytes}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        res.status(206);
+        const stream = fs.createReadStream(absPath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).json({ error: 'SFX dosyası okunamadı.' });
+          else res.end();
+        });
+        res.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(sizeBytes));
+      res.status(200);
+      const stream = fs.createReadStream(absPath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).json({ error: 'SFX dosyası okunamadı.' });
+        else res.end();
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SFX önizlemesi sunulamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/sfx-plan-preview', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { scenes?: unknown };
+      const rawScenes = Array.isArray(body.scenes) ? body.scenes.slice(0, 2000) : [];
+      const scenes = await computeAutoSfxPlanPreview({
+        sfxRootDir: SFX_LIBRARY_DIR,
+        scenes: rawScenes.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object')),
+      });
+      res.json({ ok: true, scenes });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Otomatik SFX eşleşme önizlemesi hesaplanamadı.';
       res.status(500).json({ error: msg });
     }
   });

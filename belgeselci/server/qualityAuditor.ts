@@ -2396,6 +2396,90 @@ function readJsonFileQuiet(absPath: string | null): Record<string, unknown> | nu
   }
 }
 
+function mergeTimelineWithDiskFallback(
+  projectDir: string | undefined,
+  timeline: AuditTimelineDocument | null | undefined
+): AuditTimelineDocument | null {
+  let diskTimeline: AuditTimelineDocument | null = null;
+  if (projectDir) {
+    const tlPath = resolveInsideDir(projectDir, 'timeline.json');
+    const raw = readJsonFileQuiet(tlPath);
+    if (raw && typeof raw === 'object') {
+      diskTimeline = raw as AuditTimelineDocument;
+    }
+  }
+  if (!timeline || typeof timeline !== 'object') {
+    return diskTimeline;
+  }
+  if (!diskTimeline) {
+    return timeline;
+  }
+
+  const diskBp =
+    diskTimeline.brandPackaging && typeof diskTimeline.brandPackaging === 'object'
+      ? (diskTimeline.brandPackaging as Record<string, unknown>)
+      : null;
+  const tlBp =
+    timeline.brandPackaging && typeof timeline.brandPackaging === 'object'
+      ? (timeline.brandPackaging as Record<string, unknown>)
+      : null;
+  const mergedBp =
+    diskBp && tlBp
+      ? ({ ...diskBp, ...tlBp } as AuditTimelineDocument['brandPackaging'])
+      : tlBp || diskBp || undefined;
+
+  const diskRs =
+    diskTimeline.renderSettings && typeof diskTimeline.renderSettings === 'object'
+      ? (diskTimeline.renderSettings as Record<string, unknown>)
+      : null;
+  const tlRs =
+    timeline.renderSettings && typeof timeline.renderSettings === 'object'
+      ? (timeline.renderSettings as Record<string, unknown>)
+      : null;
+  const mergedRs = diskRs && tlRs ? { ...diskRs, ...tlRs } : tlRs || diskRs || undefined;
+
+  return {
+    ...diskTimeline,
+    ...timeline,
+    audioFile:
+      typeof timeline.audioFile === 'string' && timeline.audioFile.trim()
+        ? timeline.audioFile
+        : diskTimeline.audioFile,
+    audioFilename:
+      typeof timeline.audioFilename === 'string' && timeline.audioFilename.trim()
+        ? timeline.audioFilename
+        : diskTimeline.audioFilename,
+    ...(mergedBp ? { brandPackaging: mergedBp } : {}),
+    ...(mergedRs ? { renderSettings: mergedRs } : {}),
+    chapterTitles:
+      Array.isArray(timeline.chapterTitles) && timeline.chapterTitles.length > 0
+        ? timeline.chapterTitles
+        : diskTimeline.chapterTitles,
+    scenes:
+      Array.isArray(timeline.scenes) && timeline.scenes.length > 0
+        ? timeline.scenes
+        : diskTimeline.scenes,
+    chapterPauseSec:
+      timeline.chapterPauseSec !== undefined
+        ? timeline.chapterPauseSec
+        : diskTimeline.chapterPauseSec,
+    introEnabled:
+      timeline.introEnabled !== undefined ? timeline.introEnabled : diskTimeline.introEnabled,
+    introSec: timeline.introSec !== undefined ? timeline.introSec : diskTimeline.introSec,
+    introDurationSec:
+      timeline.introDurationSec !== undefined
+        ? timeline.introDurationSec
+        : diskTimeline.introDurationSec,
+    outroEnabled:
+      timeline.outroEnabled !== undefined ? timeline.outroEnabled : diskTimeline.outroEnabled,
+    outroSec: timeline.outroSec !== undefined ? timeline.outroSec : diskTimeline.outroSec,
+    outroDurationSec:
+      timeline.outroDurationSec !== undefined
+        ? timeline.outroDurationSec
+        : diskTimeline.outroDurationSec,
+  };
+}
+
 function findProjectSourceNarrationAudio(
   projectDir: string,
   timeline?: AuditTimelineDocument | null
@@ -2410,6 +2494,7 @@ function findProjectSourceNarrationAudio(
 
   pushCand(timeline?.audioFile);
   pushCand(timeline?.audioFilename);
+  pushCand((timeline as Record<string, unknown> | null | undefined)?.sourceAudioFile);
   for (const fallback of [
     'input.mp3',
     'input.wav',
@@ -2439,6 +2524,32 @@ function findProjectSourceNarrationAudio(
       // ignore unreadable file
     }
   }
+
+  // Fallback: single non-music/non-sfx root audio file if narration has a custom filename
+  try {
+    const rootEntries = fs.readdirSync(projectDir, { withFileTypes: true });
+    const audioExts = new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg']);
+    const rootAudio = rootEntries
+      .filter((e) => {
+        if (!e.isFile()) return false;
+        const ext = path.extname(e.name).toLowerCase();
+        if (!audioExts.has(ext)) return false;
+        if (/(?:bgm|music|müzik|muzik|sfx|ambience|preview)/i.test(e.name)) return false;
+        return true;
+      })
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b));
+    for (const rel of rootAudio) {
+      const abs = resolveInsideDir(projectDir, rel);
+      if (!abs) continue;
+      const st = fs.statSync(abs);
+      if (st.isFile() && st.size > 0) {
+        return { relPath: rel, absPath: abs };
+      }
+    }
+  } catch {
+    // ignore unreadable directory
+  }
   return null;
 }
 
@@ -2452,11 +2563,7 @@ export async function computeExpectedPauseBudget(params: {
   timeline?: AuditTimelineDocument | null;
 }): Promise<ExpectedPauseBudget> {
   const projectDir = params.projectDir;
-  let timeline = params.timeline ?? null;
-  if (!timeline && projectDir) {
-    const tlPath = resolveInsideDir(projectDir, 'timeline.json');
-    timeline = readJsonFileQuiet(tlPath) as AuditTimelineDocument | null;
-  }
+  const timeline = mergeTimelineWithDiskFallback(projectDir, params.timeline);
 
   if (!timeline || typeof timeline !== 'object') {
     return {
@@ -3096,12 +3203,9 @@ export async function auditRenderedOutputMp4(params: {
     });
   }
 
-  // Resolve timeline & pause budget up front so transition boundaries can be mapped accurately
-  let effectiveTimeline: AuditTimelineDocument | null = params.timeline ?? null;
-  if (!effectiveTimeline && params.projectDir) {
-    const tlPath = resolveInsideDir(params.projectDir, 'timeline.json');
-    effectiveTimeline = readJsonFileQuiet(tlPath) as AuditTimelineDocument | null;
-  }
+  // Resolve timeline & pause budget up front (always merging disk timeline.json fallback so
+  // partial caller timelines match Final MP4 Ölç / Duraklama OK identically).
+  const effectiveTimeline = mergeTimelineWithDiskFallback(params.projectDir, params.timeline);
 
   let pauseBudget: ExpectedPauseBudget | null = null;
   if (params.projectDir || effectiveTimeline) {
@@ -3523,6 +3627,12 @@ export async function runDeterministicPreAudit(params: {
       }
     }
   }
+  if (!foundNarrationFile) {
+    const detectedNarration = findProjectSourceNarrationAudio(projectDir, timeline);
+    if (detectedNarration) {
+      foundNarrationFile = detectedNarration.relPath;
+    }
+  }
   const hasNarrationAudio = Boolean(foundNarrationFile);
   if (!hasNarrationAudio) {
     audioWarnings.push('Anlatım sesi (input.mp3) proje klasöründe bulunamadı.');
@@ -3816,9 +3926,14 @@ export async function runDeterministicPreAudit(params: {
       : `Görsel ritim dengeli (maks. statik seri: ${roundedMaxStatic}s)`;
 
   // 6) Optional 0-quota final MP4 audit (gracefully skipped if no MP4 exists)
+  // v4.7.7: Pass full merged timeline + detected narration audio so Duraklama OK matches Final MP4 Ölç 100%
+  const timelineForMp4Audit: AuditTimelineDocument = {
+    ...(mergeTimelineWithDiskFallback(projectDir, timeline) || timeline),
+    ...(foundNarrationFile && !timeline.audioFile ? { audioFile: foundNarrationFile } : {}),
+  };
   const renderedMp4 =
     params.checkRenderedOutputMp4 !== false
-      ? await auditRenderedOutputMp4({ projectDir, timeline })
+      ? await auditRenderedOutputMp4({ projectDir, timeline: timelineForMp4Audit })
       : undefined;
 
   const productionAudit: ProductionAuditSummary = {

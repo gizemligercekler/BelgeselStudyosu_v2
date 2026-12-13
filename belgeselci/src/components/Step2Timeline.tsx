@@ -59,9 +59,12 @@ import {
   FIXED_DISSOLVE_SEC,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
+  AutoSfxPlanPreviewItem,
+  SceneCustomSfxConfig,
   SceneMediaType,
   SceneMotionSpec,
   SfxEvent,
+  SfxLibraryEntryItem,
   StockMediaCandidate,
   QualityAuditReport,
   StudioFlowSettings,
@@ -119,7 +122,9 @@ import {
   autoFillProjectStock,
   cancelMotionBatchRender,
   fetchAiStudioBotStatus,
+  fetchAutoSfxPlanPreview,
   fetchQualityAuditState,
+  fetchSfxLibraryItems,
   fillMissingAiScenesFromArchive,
   fillShortVideoMultiClips,
   getMotionBatchStatus,
@@ -159,6 +164,7 @@ import { MotionEditorDrawer } from './MotionEditorDrawer';
 import { RetouchModalTab, VisualTextRetouchModal } from './VisualTextRetouchModal';
 import { QualityAuditModal } from './QualityAuditModal';
 import { OmniVideoDirectorModal } from './OmniVideoDirectorModal';
+import { SceneSfxPopover } from './SceneSfxPopover';
 import {
   notifyError,
   notifySuccess,
@@ -613,6 +619,71 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [openMotionEditorSceneId, setOpenMotionEditorSceneId] = useState<string | null>(null);
   const [mediaCacheBust, setMediaCacheBust] = useState<number>(0);
 
+  // v4.7.7: Per-scene real SFX library & 0-quota auto-match preview state
+  const [sfxLibraryItems, setSfxLibraryItems] = useState<SfxLibraryEntryItem[]>([]);
+  const [isLoadingSfxLibrary, setIsLoadingSfxLibrary] = useState(false);
+  const sfxLibraryLoadedRef = useRef(false);
+  const [autoSfxPreviewMap, setAutoSfxPreviewMap] = useState<Record<string, AutoSfxPlanPreviewItem>>({});
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const ensureSfxLibraryLoaded = useCallback(() => {
+    if (sfxLibraryLoadedRef.current) return;
+    sfxLibraryLoadedRef.current = true;
+    setIsLoadingSfxLibrary(true);
+    fetchSfxLibraryItems()
+      .then((res) => {
+        setSfxLibraryItems(Array.isArray(res.items) ? res.items : []);
+      })
+      .catch(() => {
+        sfxLibraryLoadedRef.current = false;
+      })
+      .finally(() => {
+        setIsLoadingSfxLibrary(false);
+      });
+  }, []);
+
+  const sfxPreviewSignature = useMemo(
+    () =>
+      scenes
+        .map(
+          (sc) =>
+            `${sc.id}:${sc.orderNumber}:${sc.startSec}:${sc.mediaType || ''}:${sc.cleanTitle || ''}:${(sc.matchedExcerpt || sc.transcriptSnippet || '').slice(0, 120)}:${sc.muteAutoSfx ? 'm' : ''}:${sc.customSfx?.path || ''}`
+        )
+        .join('|'),
+    [scenes]
+  );
+
+  useEffect(() => {
+    if (scenes.length === 0) {
+      setAutoSfxPreviewMap({});
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void fetchAutoSfxPlanPreview(scenes).then((items) => {
+        if (cancelled) return;
+        const map: Record<string, AutoSfxPlanPreviewItem> = {};
+        for (const it of items) {
+          if (it.sceneId) map[it.sceneId] = it;
+          map[`order:${it.orderNumber}`] = it;
+        }
+        setAutoSfxPreviewMap(map);
+      });
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [sfxPreviewSignature, scenes]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
   // Sync external cache-busting updates triggered by AutopilotModal
   useEffect(() => {
     if (externalMediaCacheBust > 0) {
@@ -1015,6 +1086,28 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [audioObjectUrl, totalAudioDuration]
   );
 
+  const scrollToTimelineSceneCard = useCallback((sceneId: string, highlightMs = 1800) => {
+    if (!sceneId) return;
+    setHighlightedSceneId(sceneId);
+    const el =
+      document.querySelector<HTMLElement>(`[data-scene-id="${CSS.escape ? CSS.escape(sceneId) : sceneId}"]`) ||
+      document.getElementById(`timeline-scene-card-${sceneId}`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedSceneId((curr) => (curr === sceneId ? null : curr));
+      highlightTimerRef.current = null;
+    }, highlightMs);
+  }, []);
+
+  const scrollToPreviewPlayer = useCallback(() => {
+    const playerEl = playerWrapperRef.current;
+    if (!playerEl) return;
+    playerEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
   const jumpToTimelineScene = useCallback(
     (target: { sceneId?: string; orderNumber?: number }) => {
       const matched =
@@ -1025,17 +1118,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         ) || null;
       if (!matched) return;
       seekTo(matched.startSec, false);
-      setHighlightedSceneId(matched.id);
       window.setTimeout(() => {
-        document
-          .getElementById(`timeline-scene-card-${matched.id}`)
-          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 80);
-      window.setTimeout(() => {
-        setHighlightedSceneId((curr) => (curr === matched.id ? null : curr));
-      }, 2800);
+        scrollToTimelineSceneCard(matched.id, 1800);
+      }, 60);
     },
-    [scenes, seekTo]
+    [scenes, seekTo, scrollToTimelineSceneCard]
   );
 
   useEffect(() => {
@@ -3001,6 +3088,33 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
   };
 
+  const handleChangeSceneSfx = useCallback(
+    (
+      sceneIdx: number,
+      scene: TimelineScene,
+      patch: { muteAutoSfx?: boolean; customSfx?: SceneCustomSfxConfig | null }
+    ) => {
+      const updatedScenes = latestScenesForMotionRef.current.map((sc, i) =>
+        i === sceneIdx || sc.id === scene.id ? { ...sc, ...patch } : sc
+      );
+      latestScenesForMotionRef.current = updatedScenes;
+      onUpdateScene(sceneIdx, patch);
+
+      const activeSlug = projectSlug.trim();
+      if (!activeSlug) return;
+      void mediaSaveQueueRef.current
+        .enqueue(async () => {
+          const nextScenes = latestScenesForMotionRef.current;
+          const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+          await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+        })
+        .catch(() => {
+          // Silent fallback; timeline state remains updated in memory
+        });
+    },
+    [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
+  );
+
   const handleRemoveSubClip = (sceneIdx: number, scene: TimelineScene, clipIdx: number) => {
     const existing = scene.videoClips || [];
     const nextClips = existing.filter((_, idx) => idx !== clipIdx);
@@ -4341,7 +4455,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         className={
           isFullscreen
             ? 'fixed inset-0 z-50 flex flex-col justify-between bg-black p-3 sm:p-5'
-            : 'overflow-hidden rounded-lg border border-white/[0.08] bg-[#131924]'
+            : 'scroll-mt-16 overflow-hidden rounded-lg border border-white/[0.08] bg-[#131924]'
         }
       >
         <div
@@ -4521,9 +4635,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* Subtle Top-Left Scene HUD */}
+              {/* v4.7.7: Clickable Top-Left Scene HUD -> smoothly scrolls to scene card with ~1.8s gold highlight */}
               {activeScene && (
-                <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-2 rounded bg-black/60 px-2.5 py-1 backdrop-blur-sm">
+                <button
+                  type="button"
+                  data-testid="preview-active-scene-badge"
+                  title="Sahne planında bu sahneye git"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    scrollToTimelineSceneCard(activeScene.id, 1800);
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  className="absolute left-3 top-3 flex cursor-pointer flex-wrap items-center gap-2 rounded bg-black/65 px-2.5 py-1 text-left backdrop-blur-sm transition-all hover:bg-black/85 hover:ring-1 hover:ring-[#D99B26]/65 focus:outline-none focus:ring-1 focus:ring-[#D99B26]/75"
+                >
                   <span className="font-mono text-[11px] font-semibold tabular-nums text-[#D99B26]">
                     #{activeScene.orderNumber}
                   </span>
@@ -4552,7 +4676,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   {isInDissolve && (
                     <span className="font-mono text-[11px] text-[#D99B26]">· Dissolve</span>
                   )}
-                </div>
+                </button>
               )}
 
               {/* Top-Right Quick Full Screen Button */}
@@ -5007,10 +5131,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               <div
                 key={scene.id}
                 id={`timeline-scene-card-${scene.id}`}
+                data-scene-id={scene.id}
                 onClick={() => seekTo(scene.startSec)}
-                className={`group px-4 py-3.5 transition-colors sm:px-5 ${
+                className={`group px-4 py-3.5 transition-all duration-300 sm:px-5 ${
                   highlightedSceneId === scene.id
-                    ? 'bg-[#D99B26]/15 ring-2 ring-inset ring-[#D99B26]/70'
+                    ? 'bg-[#D99B26]/15 ring-2 ring-inset ring-[#D99B26]/80 shadow-[0_0_0_1px_rgba(217,155,38,0.45)]'
                     : isActive
                       ? 'bg-[#1A2230]/80'
                       : 'hover:bg-white/[0.02]'
@@ -5024,8 +5149,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       onClick={(e) => {
                         e.stopPropagation();
                         seekTo(scene.startSec, true);
+                        scrollToPreviewPlayer();
                       }}
-                      title="Bu sahneden oynat"
+                      title="Bu sahneden oynat ve önizlemeye çık"
                       className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border transition-colors ${
                         isActive
                           ? 'border-[#D99B26]/50 bg-[#D99B26]/15 text-[#D99B26]'
@@ -5130,6 +5256,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         {scene.filename && scene.filename.startsWith('media/') && (
                           <span className="text-emerald-300/90">· {scene.filename}</span>
                         )}
+
+                        <SceneSfxPopover
+                          scene={scene}
+                          autoMatch={
+                            autoSfxPreviewMap[scene.id] ||
+                            autoSfxPreviewMap[`order:${scene.orderNumber}`] ||
+                            null
+                          }
+                          libraryItems={sfxLibraryItems}
+                          isLoadingLibrary={isLoadingSfxLibrary}
+                          onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
+                          onChangeSceneSfx={(patch) => handleChangeSceneSfx(idx, scene, patch)}
+                        />
 
                         {scene.videoClips && scene.videoClips.length > 0 && (
                           <div

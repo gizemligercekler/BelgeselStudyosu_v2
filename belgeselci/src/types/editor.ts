@@ -637,6 +637,37 @@ export interface TimelineScene {
   previewUrl?: string | null;
   clipPreviewUrls?: string[];
   existsOnDisk?: boolean;
+  /** v4.7.7: true ise bu sahnede otomatik Event-SFX / Micro-SFX çalınmaz */
+  muteAutoSfx?: boolean;
+  /** v4.7.7: sfx-library/ içi göreli yol ile sahneye özel gerçek SFX ataması */
+  customSfx?: SceneCustomSfxConfig | null;
+}
+
+export interface SceneCustomSfxConfig {
+  path: string;
+  label?: string;
+  volumeDb?: number;
+}
+
+export interface SfxLibraryEntryItem {
+  relPath: string;
+  name: string;
+  category: string;
+  sizeBytes?: number;
+}
+
+export interface AutoSfxPlanPreviewItem {
+  sceneIndex: number;
+  sceneId?: string;
+  orderNumber: number;
+  kind: 'event_sfx' | 'micro_sfx' | 'none';
+  concept?: string;
+  labelTr?: string;
+  relPath?: string;
+  fileName?: string;
+  matchedTerm?: string;
+  blockedByDepictionShield?: boolean;
+  blockedReason?: string;
 }
 
 export type DeepgramModel = 'nova-3' | 'nova-2';
