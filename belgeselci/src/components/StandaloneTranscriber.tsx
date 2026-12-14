@@ -79,6 +79,7 @@ import {
   DialogueSubtitleProgress,
   extractChapterTitlesWithHydrogen,
   extractDialogueSubtitlesWithHydrogen,
+  fetchProjectAudioAsFile,
   findCriticalAutoRepairRanges,
   findProblematicSceneRanges,
   generateScenePlanWithHydrogen,
@@ -142,7 +143,8 @@ function loadPreprodState(): PersistedPreprodState | null {
 }
 
 export interface IncomingTranscribeAudioHandoff {
-  file: File;
+  file: File | null;
+  serverAudioProjectSlug?: string;
   fileName: string;
   durationSec: number;
   autoStartTranscribe?: boolean;
@@ -658,7 +660,29 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     let cancelled = false;
 
     const bindIncomingAudio = async () => {
-      const incomingFile = incomingAudioHandoff.file;
+      let incomingFile: File | null = incomingAudioHandoff.file;
+      if (!incomingFile && incomingAudioHandoff.serverAudioProjectSlug) {
+        try {
+          setErrorMessage(null);
+          incomingFile = await fetchProjectAudioAsFile(
+            incomingAudioHandoff.serverAudioProjectSlug,
+            incomingAudioHandoff.fileName
+          );
+          if (cancelled) return;
+        } catch (err) {
+          if (cancelled) return;
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Sunucudaki proje sesi yüklenemedi.';
+          setErrorMessage(msg);
+          return;
+        }
+      }
+      if (!incomingFile) {
+        return;
+      }
+
       const isSameFile =
         audioFile !== null &&
         audioFile.name === incomingFile.name &&

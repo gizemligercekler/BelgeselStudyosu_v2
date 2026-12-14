@@ -55,11 +55,16 @@ import {
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   DialogueSubtitleEntry,
+  DEFAULT_MOTION_THEME_ID,
   EditorSettings,
   FIXED_DISSOLVE_SEC,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
+  MOTION_THEME_IDS,
+  MOTION_THEMES,
+  MotionThemeId,
   AutoSfxPlanPreviewItem,
+  resolveMotionTheme,
   SceneCustomSfxConfig,
   SceneMediaType,
   SceneMotionSpec,
@@ -69,6 +74,7 @@ import {
   QualityAuditReport,
   StudioFlowSettings,
   SubtitleStyleConfig,
+  suggestMotionThemeForProject,
   TimelineScene,
   TranscriptSegment,
   UploadedImage,
@@ -137,6 +143,7 @@ import {
   RetryNotice,
   runProjectAiStudioBot,
   runVisionAuditNatural,
+  saveProjectMotionThemeApi,
   saveProjectTimeline,
   startMotionBatchRender,
   StockDownloadResponse,
@@ -178,6 +185,9 @@ import {
 
 interface Step2TimelineProps {
   projectSlug: string;
+  motionThemeId?: MotionThemeId;
+  onChangeMotionThemeId?: (next: MotionThemeId) => void;
+  onChangeChapterTitles?: (next: ChapterTitleEntry[]) => void;
   audioFileName: string;
   audioObjectUrl: string | null;
   projectAudioStatus?: 'idle' | 'checking' | 'found' | 'missing';
@@ -455,6 +465,9 @@ function loadPlayerAudioPrefs(): { volume: number; muted: boolean } {
 
 export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   projectSlug,
+  motionThemeId,
+  onChangeMotionThemeId,
+  onChangeChapterTitles,
   audioFileName,
   audioObjectUrl,
   projectAudioStatus = 'idle',
@@ -804,16 +817,40 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
 
+  // v4.9.2: Project-isolated 5-Broadcast Theme Selector Pill
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [isSavingMotionTheme, setIsSavingMotionTheme] = useState(false);
+  const [themeRefreshBanner, setThemeRefreshBanner] = useState<{
+    themeName: string;
+    sceneIds: string[];
+  } | null>(null);
+
+  const suggestedMotionThemeId = useMemo<MotionThemeId>(
+    () => suggestMotionThemeForProject(projectSlug, audioFileName),
+    [projectSlug, audioFileName]
+  );
+  const effectiveMotionThemeId: MotionThemeId =
+    motionThemeId ?? suggestedMotionThemeId ?? DEFAULT_MOTION_THEME_ID;
+  const activeMotionTheme = useMemo(
+    () => resolveMotionTheme(effectiveMotionThemeId),
+    [effectiveMotionThemeId]
+  );
+
   useEffect(() => {
-    if (!toolsMenuOpen) return;
+    if (!toolsMenuOpen && !themeMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
-      if (toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
+      if (toolsMenuOpen && toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
         setToolsMenuOpen(false);
+      }
+      if (themeMenuOpen && themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setThemeMenuOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setToolsMenuOpen(false);
+        setThemeMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
@@ -822,7 +859,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [toolsMenuOpen]);
+  }, [toolsMenuOpen, themeMenuOpen]);
 
   // Ripple Time Shift (±sn) & Replace Audio + 0-Quota Resync feedback state (v4.7.0)
   const [timeShiftFromInput, setTimeShiftFromInput] = useState('00:00');
@@ -1804,8 +1841,74 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       sfxTrack,
       studioFlow,
       hasKinetic ? kineticSubtitleMode : 'off',
-      hasKinetic
+      hasKinetic,
+      undefined,
+      undefined,
+      true,
+      'subtle',
+      true,
+      true,
+      effectiveMotionThemeId
     );
+  };
+
+  const handleSelectMotionTheme = async (nextThemeId: MotionThemeId) => {
+    setThemeMenuOpen(false);
+    if (nextThemeId === effectiveMotionThemeId && !themeRefreshBanner) {
+      return;
+    }
+
+    onChangeMotionThemeId?.(nextThemeId);
+    const nextTheme = resolveMotionTheme(nextThemeId);
+
+    // 11 yerleşik şablon (custom_html hariç) motion_graphic sahnelerini tazelenmeli olarak işaretle
+    const templateMotionIds = scenes
+      .filter(
+        (sc) =>
+          resolveSceneMediaType(sc) === 'motion_graphic' &&
+          sc.motionSpec?.template !== 'custom_html'
+      )
+      .map((sc) => sc.id);
+
+    if (templateMotionIds.length > 0) {
+      const idSet = new Set(templateMotionIds);
+      onBatchUpdateScenes((prev) =>
+        prev.map((sc) =>
+          idSet.has(sc.id) ? { ...sc, staleMotionBackdrop: true } : sc
+        )
+      );
+      setThemeRefreshBanner({
+        themeName: nextTheme.nameTr,
+        sceneIds: templateMotionIds,
+      });
+    } else {
+      setThemeRefreshBanner(null);
+    }
+
+    setIsSavingMotionTheme(true);
+    try {
+      const activeSlug = projectSlug.trim() || (await onEnsureProjectSlug());
+      if (activeSlug) {
+        const res = await saveProjectMotionThemeApi(activeSlug, nextThemeId);
+        if (res.templateMotionSceneIds.length > 0 && templateMotionIds.length === 0) {
+          setThemeRefreshBanner({
+            themeName: nextTheme.nameTr,
+            sceneIds: res.templateMotionSceneIds,
+          });
+        }
+        notifySuccess(
+          'Broadcast teması güncellendi',
+          `${nextTheme.nameTr} yalnızca bu projeye kaydedildi.`
+        );
+      }
+    } catch (err) {
+      notifyError(
+        'Tema kaydedilemedi',
+        err instanceof Error ? err.message : 'Tema değişikliği diske yazılamadı.'
+      );
+    } finally {
+      setIsSavingMotionTheme(false);
+    }
   };
 
   const buildCurrentKineticAss = (scenesOverride?: TimelineScene[]): string | null => {
@@ -3668,13 +3771,112 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               {dissolveSec.toFixed(1)}s dissolve
             </span>
 
+            {/* v4.9.2: Tek-Tık Proje Bazlı 5-Broadcast Tema Seçici Pill */}
+            <div ref={themeMenuRef} className="relative">
+              <button
+                type="button"
+                aria-expanded={themeMenuOpen}
+                aria-haspopup="menu"
+                aria-label="Broadcast Tema Seçici"
+                disabled={isSavingMotionTheme}
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  setThemeMenuOpen((v) => !v);
+                }}
+                title={`Proje Broadcast Teması: ${activeMotionTheme.nameTr} (${activeMotionTheme.domainHintTr})`}
+                className={`flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-55 ${
+                  themeMenuOpen
+                    ? 'border-[#D99B26]/65 bg-[#D99B26]/15 text-[#FDE68A]'
+                    : 'border-white/[0.12] bg-[#0B0F17] text-[#E2E8F0] hover:border-white/[0.24] hover:bg-[#1A2230]'
+                }`}
+              >
+                {isSavingMotionTheme ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#D99B26]" />
+                ) : (
+                  <span
+                    className="inline-flex h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/25"
+                    style={{ backgroundColor: activeMotionTheme.accent }}
+                  />
+                )}
+                <span className="max-w-[128px] truncate">{activeMotionTheme.nameTr}</span>
+                <ChevronDown
+                  className={`h-3 w-3 text-[#94A3B8] transition-transform ${themeMenuOpen ? 'rotate-180' : ''}`}
+                />
+              </button>
+
+              {themeMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="5 Broadcast Tema Paleti"
+                  className="absolute right-0 z-40 mt-2 w-72 overflow-hidden rounded-xl border border-white/[0.12] bg-[#0F1522]/98 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-md"
+                >
+                  <div className="flex items-center justify-between px-2.5 pb-1.5 pt-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                      Broadcast Tema Paleti
+                    </span>
+                    <span className="font-mono text-[10px] text-[#64748B]">Proje İzole</span>
+                  </div>
+
+                  {MOTION_THEME_IDS.map((tid) => {
+                    const t = MOTION_THEMES[tid];
+                    const isActive = tid === effectiveMotionThemeId;
+                    const isSuggested = tid === suggestedMotionThemeId;
+                    return (
+                      <button
+                        key={tid}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isActive}
+                        onClick={() => void handleSelectMotionTheme(tid)}
+                        className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                          isActive
+                            ? 'bg-white/[0.09] text-[#F8FAFC]'
+                            : 'text-[#CBD5E1] hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span className="flex shrink-0 items-center -space-x-1">
+                            <span
+                              className="h-3.5 w-3.5 rounded-full border border-white/20"
+                              style={{ backgroundColor: t.bg }}
+                            />
+                            <span
+                              className="h-3.5 w-3.5 rounded-full border border-white/30"
+                              style={{ backgroundColor: t.accent }}
+                            />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-semibold">{t.nameTr}</span>
+                              {isSuggested && (
+                                <span className="rounded bg-[#D99B26]/20 px-1.5 py-0.2 text-[9px] font-semibold text-[#FDE68A]">
+                                  Önerilen
+                                </span>
+                              )}
+                            </div>
+                            <p className="truncate text-[10px] text-[#94A3B8]">
+                              {t.domainHintTr}
+                            </p>
+                          </div>
+                        </div>
+                        {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Single Categorized 🧰 Araçlar ▾ Dropdown Menu */}
             <div ref={toolsMenuRef} className="relative">
               <button
                 type="button"
                 aria-expanded={toolsMenuOpen}
                 aria-haspopup="menu"
-                onClick={() => setToolsMenuOpen((v) => !v)}
+                onClick={() => {
+                  setThemeMenuOpen(false);
+                  setToolsMenuOpen((v) => !v);
+                }}
                 className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
                   toolsMenuOpen
                     ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#FDE68A]'
@@ -4080,6 +4282,48 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <ArrowRight className="h-4 w-4" />
           </button>
         </div>
+
+        {/* v4.9.2: Tema Değişikliği Sonrası 1-Tık Animasyon Tazeleme Çubuğu */}
+        {themeRefreshBanner && themeRefreshBanner.sceneIds.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-400/35 bg-violet-950/25 px-3.5 py-2 text-xs text-violet-100">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className="inline-block h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/30"
+                style={{ backgroundColor: activeMotionTheme.accent }}
+              />
+              <span className="truncate">
+                Tema <strong className="text-white">{themeRefreshBanner.themeName}</strong> olarak
+                kaydedildi — {themeRefreshBanner.sceneIds.length} şablon animasyonu yeni temayla
+                güncellenebilir.
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                disabled={isRenderingAllMotion}
+                onClick={() => {
+                  const ids = themeRefreshBanner.sceneIds;
+                  setThemeRefreshBanner(null);
+                  void handleRenderStaleMotionScenes(ids);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-violet-400/55 bg-violet-500/25 px-3 py-1 text-[11px] font-bold text-violet-50 transition-colors hover:bg-violet-500/35 disabled:opacity-50"
+              >
+                {isRenderingAllMotion ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : null}
+                <span>🎨 Animasyonları Yeni Temayla Tazele (3x Paralel)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setThemeRefreshBanner(null)}
+                aria-label="Bildirimi kapat"
+                className="rounded p-1 text-violet-200/70 hover:bg-white/[0.06] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Compact Live AIStudioBot Activity Strip (visible only while running) */}
         {isAiBotActive && (
@@ -5771,6 +6015,38 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           }
           onUpdateScene(sceneIndex, nextPatch);
         }}
+        onChapterCutAligned={({ chapterTitles: nextChapters, updatedScenes }) => {
+          if (Array.isArray(nextChapters) && nextChapters.length > 0) {
+            onChangeChapterTitles?.(nextChapters);
+          }
+          if (Array.isArray(updatedScenes) && updatedScenes.length > 0) {
+            const byId = new Map<string, Record<string, unknown>>();
+            const byOrder = new Map<number, Record<string, unknown>>();
+            for (const u of updatedScenes) {
+              if (typeof u.id === 'string' && u.id) byId.set(u.id, u);
+              if (typeof u.orderNumber === 'number') byOrder.set(u.orderNumber, u);
+            }
+            onBatchUpdateScenes((prev) =>
+              prev.map((sc) => {
+                const match = byId.get(sc.id) || byOrder.get(sc.orderNumber);
+                if (!match) return sc;
+                const nextStart =
+                  typeof match.startSec === 'number' ? match.startSec : sc.startSec;
+                const nextEnd = typeof match.endSec === 'number' ? match.endSec : sc.endSec;
+                const nextDur =
+                  typeof match.durationSec === 'number'
+                    ? match.durationSec
+                    : Math.max(0.5, Number((nextEnd - nextStart).toFixed(2)));
+                return {
+                  ...sc,
+                  startSec: nextStart,
+                  endSec: nextEnd,
+                  durationSec: nextDur,
+                };
+              })
+            );
+          }
+        }}
       />
 
       {/* 🧰 Gelişmiş Araçlar Modalı (Kategorili Teknik Araçlar) */}
@@ -5954,23 +6230,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         YZ Görsel Editörü
                         {readyNaturalScenesCount > 0 ? ` (${readyNaturalScenesCount})` : ''}
                       </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={scenes.length === 0 || !projectSlug.trim()}
-                      onClick={() => {
-                        setAdvancedToolsOpen(false);
-                        setForensicAuditOpen(true);
-                      }}
-                      className="flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-                    >
-                      <span>🕵️ YZ Son Kontrol Denetimi</span>
-                      {forensicCriticalCount > 0 && (
-                        <span className="rounded-full bg-rose-500/30 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-100">
-                          {forensicCriticalCount}
-                        </span>
-                      )}
                     </button>
                   </div>
 
@@ -6325,19 +6584,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* GROUP 3: 🎬 Animasyon & SFX */}
+              {/* GROUP 3: 🎬 Animasyon Render (Toplu 3x Paralel) */}
               {(advancedToolsTab === 'all' || advancedToolsTab === 'motion_sfx') && (
                 <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#131924] p-4">
-                  <div>
-                    <h3 className="text-xs font-semibold uppercase tracking-wide text-violet-200">
-                      🎬 Animasyon, SFX &amp; Proje Kaydı
-                    </h3>
-                    <p className="text-[11px] text-[#94A3B8]">
-                      Motion graphic MP4 render, telifsiz SFX yerleşimi ve timeline.json disk kaydı.
-                    </p>
-                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-violet-200">
+                        🎬 Toplu Animasyon Render (3x Paralel)
+                      </h3>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Eksik veya tema değişen motion graphic sahnelerini MP4 olarak yeniden üretir. (SFX ve timeline.json kaydı üstteki Araçlar menüsündedir.)
+                      </p>
+                    </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={
@@ -6368,77 +6627,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         </>
                       )}
                     </button>
-
-                    <button
-                      type="button"
-                      disabled={scenes.length === 0}
-                      onClick={handleAutoPlaceSfx}
-                      className="flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:opacity-45"
-                    >
-                      <Volume2 className="h-3.5 w-3.5 text-sky-300" />
-                      <span>
-                        SFX Yerleştir{sfxTrack.length > 0 ? ` (${sfxTrack.length})` : ''}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isSavingTimeline || scenes.length === 0}
-                      onClick={() => void handleSaveTimelineToProject()}
-                      className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/50 bg-[#D99B26]/15 px-3 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-45"
-                    >
-                      {isSavingTimeline ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
-                          <span>Kaydediliyor...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Save className="h-3.5 w-3.5 text-[#D99B26]" />
-                          <span>timeline.json Kaydet</span>
-                        </>
-                      )}
-                    </button>
                   </div>
                 </div>
               )}
 
-              {/* GROUP 4: ⏱️ Zamanlama, Kamera & Ses */}
+              {/* GROUP 4: ⏱️ Zamanlama & Kamera Hızı */}
               {(advancedToolsTab === 'all' || advancedToolsTab === 'timing_audio') && (
                 <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#131924] p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-xs font-semibold uppercase tracking-wide text-[#FDE68A]">
-                        ⏱️ Zamanlama, Kamera &amp; Ses
-                      </h3>
-                      <p className="text-[11px] text-[#94A3B8]">
-                        Genel zoom hızı, ses dosyası değişimi, yeniden eşleştirme ve zincirleme zaman kaydırma.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => replaceAudioInputRef.current?.click()}
-                        className="flex items-center gap-1.5 rounded-md border border-indigo-400/45 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition-colors hover:bg-indigo-500/25"
-                      >
-                        <span>🎵 Sesi Değiştir</span>
-                      </button>
-                      {transcriptSegments.length > 0 && (
-                        <button
-                          type="button"
-                          disabled={isRealigning}
-                          onClick={onRealignWithHydrogen}
-                          className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
-                        >
-                          <RefreshCw
-                            className={`h-3.5 w-3.5 text-[#D99B26] ${isRealigning ? 'animate-spin' : ''}`}
-                          />
-                          <span>
-                            {isRealigning ? 'Eşleştiriliyor...' : 'Hydrogen ile Yeniden Eşleştir'}
-                          </span>
-                        </button>
-                      )}
-                    </div>
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-[#FDE68A]">
+                      ⏱️ Zamanlama &amp; Kamera Hızı
+                    </h3>
+                    <p className="text-[11px] text-[#94A3B8]">
+                      Genel zoom hızı ve zincirleme zaman kaydırma (Ses değiştirme ve yeniden hizalama üstteki Araçlar menüsündedir).
+                    </p>
                   </div>
 
                   {/* Global Camera / Zoom Speed Slider + 5 Presets */}

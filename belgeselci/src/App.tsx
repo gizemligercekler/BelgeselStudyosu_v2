@@ -18,8 +18,10 @@ import {
   EditorSettings,
   formatActiveLlmLabel,
   GeneratedScenePlanItem,
+  isValidMotionThemeId,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
+  MotionThemeId,
   PersistedSession,
   PersistedUserPreferences,
   PlanPreferences,
@@ -29,6 +31,7 @@ import {
   StudioFlowSettings,
   SubtitleSourceMode,
   SubtitleStyleConfig,
+  suggestMotionThemeForProject,
   TimelineScene,
   TimingPlanEntry,
   TranscriptSegment,
@@ -777,6 +780,13 @@ export default function App() {
   const [projectAudioStatus, setProjectAudioStatus] = useState<
     'idle' | 'checking' | 'found' | 'missing'
   >('idle');
+  const [hasServerAudio, setHasServerAudio] = useState<boolean>(false);
+  const [motionThemeId, setMotionThemeId] = useState<MotionThemeId>(() => {
+    if (isValidMotionThemeId(saved?.motionThemeId)) {
+      return saved.motionThemeId;
+    }
+    return suggestMotionThemeForProject(saved?.projectSlug || '', saved?.audioFileName || '');
+  });
   const [audioFileName, setAudioFileName] = useState<string>(
     hasSavedTimeline ? saved?.audioFileName || '' : ''
   );
@@ -1268,6 +1278,7 @@ export default function App() {
         transcriptSegments,
         scenes,
         sfxTrack,
+        motionThemeId,
         settings,
       };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -1297,6 +1308,7 @@ export default function App() {
     transcriptSegments,
     scenes,
     sfxTrack,
+    motionThemeId,
     settings,
   ]);
 
@@ -1343,13 +1355,18 @@ export default function App() {
     void loadProjectTimeline(slug)
       .then((res) => {
         if (cancelled) return;
-        if (res.detectedAudioFile) {
+        const diskHasAudio = Boolean(res.hasServerAudio || res.detectedAudioFile);
+        setHasServerAudio(diskHasAudio);
+        if (isValidMotionThemeId(res.motionThemeId)) {
+          setMotionThemeId(res.motionThemeId);
+        }
+        if (diskHasAudio) {
           const streamUrl = res.audioStreamUrl || buildProjectAudioUrl(slug);
           setAudioObjectUrl((prev) => {
             if (prev && prev.startsWith('blob:')) return prev;
             return streamUrl;
           });
-          setAudioFileName((prev) => prev || res.detectedAudioFile || '');
+          setAudioFileName((prev) => prev || res.detectedAudioFile || 'input.mp3');
           setProjectAudioStatus('found');
         } else {
           setProjectAudioStatus('missing');
@@ -1357,6 +1374,7 @@ export default function App() {
       })
       .catch(() => {
         if (!cancelled) {
+          setHasServerAudio(false);
           setProjectAudioStatus('missing');
         }
       });
@@ -1370,6 +1388,9 @@ export default function App() {
     detectedAudioFile: string | null,
     audioStreamUrl?: string | null
   ) => {
+    if (detectedAudioFile && projectSlug.trim()) {
+      setHasServerAudio(true);
+    }
     if (audioFile) {
       setProjectAudioStatus('found');
       return;
@@ -1409,6 +1430,7 @@ export default function App() {
     setAudioFile(null);
     setAudioObjectUrl(null);
     setAudioFileName('');
+    setHasServerAudio(false);
     setProjectAudioStatus('missing');
     const srtEnd = srtSegments.reduce((max, s) => Math.max(max, s.endSec), 0);
     const planEnd = timingPlanEntries.reduce((max, e) => Math.max(max, e.endSec), 0);
@@ -1510,10 +1532,11 @@ export default function App() {
   };
 
   const handleStartProcess = async () => {
-    if (!audioFile && srtSegments.length === 0 && timingPlanEntries.length === 0) {
+    const canUseServerAudio = Boolean(!audioFile && hasServerAudio && projectSlug.trim());
+    if (!audioFile && !canUseServerAudio && srtSegments.length === 0 && timingPlanEntries.length === 0) {
       setErrorMessage(
         audioFileName
-          ? `Sayfa yenilendiği için tarayıcı "${audioFileName}" dosyasını bellekte tutamadı. Lütfen ses dosyasını, bir .SRT veya .TXT süre planı seçin.`
+          ? `"${audioFileName}" ses dosyası sunucuda bulunamadı. Lütfen ses dosyasını, bir .SRT veya .TXT süre planı seçin.`
           : 'Lütfen bir ses dosyası (.mp3, .wav, .m4a), hazır .SRT transkripti veya .TXT süre planı yükleyin.'
       );
       return;
@@ -1526,53 +1549,64 @@ export default function App() {
         ? totalAudioDuration
         : Math.max(srtMaxEnd, planMaxEnd);
 
-    if (effectiveDuration <= 0) {
+    if (effectiveDuration <= 0 && !canUseServerAudio) {
       setErrorMessage('Toplam süre okunamadı. Geçerli bir ses, .SRT veya .TXT dosyası seçin.');
       return;
     }
 
-    // v4.8.3: Modern 0-image autonomous start flow.
-    // When only an audio file is loaded (0 manual images, no manual .SRT/.TXT),
-    // NEVER block on legacy manual image validation — ensure the project folder exists
-    // and hand off the pre-attached audio directly to Transkript & Plan Stüdyosu.
+    // v4.9.2: Modern 0-image autonomous start flow (supports both browser File AND server-stored project audio).
     if (
-      audioFile &&
+      (audioFile || canUseServerAudio) &&
       images.length === 0 &&
       srtSegments.length === 0 &&
       timingPlanEntries.length === 0
     ) {
       setErrorMessage(null);
-      if (effectiveDuration !== totalAudioDuration) {
+      if (effectiveDuration > 0 && effectiveDuration !== totalAudioDuration) {
         setTotalAudioDuration(Number(effectiveDuration.toFixed(2)));
       }
-      try {
-        const ensuredSlug = await handleEnsureProjectSlug();
-        if (ensuredSlug) {
-          void saveProjectAudio(ensuredSlug, audioFile).catch(() => undefined);
+      if (audioFile) {
+        try {
+          const ensuredSlug = await handleEnsureProjectSlug();
+          if (ensuredSlug) {
+            void saveProjectAudio(ensuredSlug, audioFile)
+              .then(() => setHasServerAudio(true))
+              .catch(() => undefined);
+          }
+        } catch {
+          // Non-fatal: still transition to Transkript & Plan Stüdyosu with pre-attached audio
         }
-      } catch {
-        // Non-fatal: still transition to Transkript & Plan Stüdyosu with pre-attached audio
       }
       setTranscribeAudioHandoff({
         file: audioFile,
-        fileName: audioFile.name || audioFileName,
-        durationSec: Number(effectiveDuration.toFixed(2)),
+        serverAudioProjectSlug: canUseServerAudio ? projectSlug.trim() : undefined,
+        fileName: audioFile?.name || audioFileName || 'input.mp3',
+        durationSec: effectiveDuration > 0 ? Number(effectiveDuration.toFixed(2)) : 0,
         autoStartTranscribe: true,
         nonce: Date.now(),
       });
       setActiveView('transcribe');
       logAction(
         'Proje',
-        `Adım 1 otonom 0-görsel akış: Transkript & Plan Stüdyosuna geçildi (${audioFile.name})`,
-        { projectSlug: projectSlug || undefined }
+        `Adım 1 otonom akış: Transkript & Plan Stüdyosuna geçildi (${audioFile?.name || audioFileName || 'input.mp3'})`,
+        { projectSlug: projectSlug || undefined, fromServerAudio: canUseServerAudio }
       );
       return;
     }
 
     if (images.length === 0) {
-      setErrorMessage(
-        'Manuel .SRT / .TXT eşleştirmesi için Gelişmiş bölümünden en az 1 sıralı görsel ekleyin veya ses dosyanızla doğrudan Transkript & Plan Stüdyosunu kullanın.'
-      );
+      // Manual .SRT / .TXT without legacy images: route cleanly to Transkript & Plan Stüdyosu
+      if (audioFile || canUseServerAudio) {
+        setTranscribeAudioHandoff({
+          file: audioFile,
+          serverAudioProjectSlug: canUseServerAudio ? projectSlug.trim() : undefined,
+          fileName: audioFile?.name || audioFileName || 'input.mp3',
+          durationSec: effectiveDuration > 0 ? Number(effectiveDuration.toFixed(2)) : 0,
+          autoStartTranscribe: false,
+          nonce: Date.now(),
+        });
+      }
+      setActiveView('transcribe');
       return;
     }
 
@@ -2499,10 +2533,20 @@ export default function App() {
       }
 
       // 7) Commit target project state atomically (PREFS_STORAGE_KEY stays shared across all projects!)
+      const diskHasAudio = Boolean(diskRes.hasServerAudio || diskRes.detectedAudioFile);
+      const nextThemeId: MotionThemeId = isValidMotionThemeId(diskRes.motionThemeId)
+        ? diskRes.motionThemeId
+        : isValidMotionThemeId(tl?.motionThemeId)
+          ? (tl?.motionThemeId as MotionThemeId)
+          : isValidMotionThemeId(snap.session?.motionThemeId)
+            ? snap.session.motionThemeId
+            : suggestMotionThemeForProject(targetSlug, detectedAudio);
       setAudioFile(null);
       setAudioObjectUrl(nextAudioUrl);
       setAudioFileName(detectedAudio);
-      setProjectAudioStatus(diskRes.detectedAudioFile ? 'found' : 'missing');
+      setHasServerAudio(diskHasAudio);
+      setProjectAudioStatus(diskHasAudio ? 'found' : 'missing');
+      setMotionThemeId(nextThemeId);
       setTotalAudioDuration(nextTotalDuration);
       setImages([]);
       setSrtFileName('');
@@ -2588,7 +2632,9 @@ export default function App() {
       setAudioFile(null);
       setAudioObjectUrl(null);
       setAudioFileName('');
+      setHasServerAudio(false);
       setProjectAudioStatus('idle');
+      setMotionThemeId(suggestMotionThemeForProject(trimmedTitle || initializedSlug));
       setTotalAudioDuration(0);
       setImages([]);
       setSrtFileName('');
@@ -3700,6 +3746,7 @@ export default function App() {
             settings={settings}
             audioFile={audioFile}
             audioFileName={audioFileName}
+            hasServerAudio={hasServerAudio}
             totalAudioDuration={totalAudioDuration}
             images={images}
             srtFileName={srtFileName}
@@ -3717,9 +3764,6 @@ export default function App() {
             hasExistingTimeline={scenes.length > 0}
             onSelectAudio={handleSelectAudio}
             onClearAudio={handleClearAudio}
-            onAddImages={handleAddImages}
-            onRemoveImage={handleRemoveImage}
-            onClearImages={handleClearImages}
             onUploadSrt={handleUploadSrt}
             onClearSrt={handleClearSrt}
             onUploadTimingPlan={handleUploadTimingPlan}
@@ -3732,10 +3776,11 @@ export default function App() {
             onCancelProcess={handleCancelProcess}
             onGoToExistingTimeline={() => setActiveStep(2)}
             onOpenTranscribeView={() => {
-              if (audioFile) {
+              if (audioFile || (hasServerAudio && projectSlug.trim())) {
                 setTranscribeAudioHandoff({
                   file: audioFile,
-                  fileName: audioFile.name || audioFileName,
+                  serverAudioProjectSlug: !audioFile && hasServerAudio ? projectSlug.trim() : undefined,
+                  fileName: audioFile?.name || audioFileName || 'input.mp3',
                   durationSec: totalAudioDuration,
                   autoStartTranscribe: false,
                   nonce: Date.now(),
@@ -3751,6 +3796,9 @@ export default function App() {
           <Step2Timeline
             key={`step2-${projectSwitchNonce}`}
             projectSlug={projectSlug}
+            motionThemeId={motionThemeId}
+            onChangeMotionThemeId={setMotionThemeId}
+            onChangeChapterTitles={setChapterTitles}
             audioFileName={audioFileName}
             audioObjectUrl={audioObjectUrl}
             projectAudioStatus={projectAudioStatus}

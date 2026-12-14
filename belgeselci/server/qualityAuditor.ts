@@ -89,6 +89,10 @@ export interface QualityAuditIssue {
   fixHint: string;
   source: 'local' | 'local_html' | 'deterministic' | 'vision';
   sceneEffectiveEra?: string;
+  issueCode?: string;
+  suggestedSec?: number;
+  currentCutSec?: number;
+  chapterTitle?: string;
   dismissed?: boolean;
 }
 
@@ -3107,6 +3111,10 @@ export async function auditChapterCutMidSpeechDeterministic(params: {
             ? `Bölüm başlangıç zamanını ${suggestedSec.toFixed(2)}s sessizlik vadisine kaydırın (render_v2.py v4.9.2 Chapter-Snap bu kesimi render sırasında otomatik olarak da sessizliğe çeker).`
             : 'Bölüm başlangıç zamanını anlatıcı cümle sonundaki sessizlik aralığına kaydırın.',
         source: 'deterministic',
+        issueCode: 'chapter_cut_mid_word',
+        currentCutSec: Number(cut.cutSec.toFixed(2)),
+        chapterTitle: cut.chapterTitle,
+        ...(suggestedSec !== null ? { suggestedSec: Number(suggestedSec.toFixed(2)) } : {}),
       });
     }
   }

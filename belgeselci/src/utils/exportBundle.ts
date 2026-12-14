@@ -71,6 +71,7 @@ export interface ExportTimelinePayload {
   atmosphereFxMode?: AtmosphereFxMode;
   ambienceAudioEnabled?: boolean;
   enableMicroSfx?: boolean;
+  motionThemeId?: string;
   scenes: Array<{
     id?: string;
     orderNumber: number;
@@ -315,7 +316,8 @@ export function buildTimelineJson(
   youtubeCtaEnabled = true,
   atmosphereFxMode: AtmosphereFxMode = 'subtle',
   ambienceAudioEnabled = true,
-  enableMicroSfx = true
+  enableMicroSfx = true,
+  motionThemeId?: string
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -458,6 +460,7 @@ export function buildTimelineJson(
 
   return {
     schemaVersion: '2.0',
+    ...(motionThemeId ? { motionThemeId } : {}),
     audioFile: audioFileName,
     totalAudioDuration,
     zoomSpeedPerSec,

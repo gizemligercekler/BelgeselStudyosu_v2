@@ -1,3 +1,14 @@
+import type { MotionThemeId, MotionThemePalette } from '../../server/motionThemes';
+export type { MotionThemeId, MotionThemePalette };
+export {
+  DEFAULT_MOTION_THEME_ID,
+  MOTION_THEMES,
+  MOTION_THEME_IDS,
+  isValidMotionThemeId,
+  resolveMotionTheme,
+  suggestMotionThemeForProject,
+} from '../../server/motionThemes';
+
 export type WizardStep = 1 | 2 | 3;
 export type ZoomDirection = 'uzaklas' | 'yakinlas';
 
@@ -252,6 +263,7 @@ export interface BrandPackagingConfig {
   musicFadeUpSec?: number;
   musicOutroFadeOutSec?: number;
   youtubeCtaEnabled?: boolean;
+  motionThemeId?: MotionThemeId;
 }
 
 export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
@@ -814,6 +826,7 @@ export interface PersistedSession {
   transcriptSegments: TranscriptSegment[];
   scenes: TimelineScene[];
   sfxTrack?: SfxEvent[];
+  motionThemeId?: MotionThemeId;
   settings: EditorSettings;
 }
 
@@ -872,6 +885,10 @@ export interface QualityAuditIssue {
   fixHint: string;
   source: 'local' | 'local_html' | 'deterministic' | 'vision';
   sceneEffectiveEra?: string;
+  issueCode?: string;
+  suggestedSec?: number;
+  currentCutSec?: number;
+  chapterTitle?: string;
   dismissed?: boolean;
 }
 

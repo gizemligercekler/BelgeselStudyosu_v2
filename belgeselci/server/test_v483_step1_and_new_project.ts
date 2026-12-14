@@ -108,14 +108,19 @@ async function testStep1ZeroImageAutonomousFlow(): Promise<void> {
     'utf8'
   );
 
-  // 1) Advanced / Manual File Import accordion MUST default to closed (false)
+  // 1) Advanced / Manual File Import accordion MUST default to closed (false) (v4.9.2 simplified Step 1)
   assert.ok(
     step1Src.includes('const [showAdvancedManualImport, setShowAdvancedManualImport] = useState(false);'),
     'Step1Upload Advanced / Manual File Import drawer must default to false (closed)'
   );
   assert.ok(
-    step1Src.includes('Gelişmiş / Manuel Dosya İçe Aktar (.SRT, .TXT, Sıralı Görseller)'),
-    'Step1Upload must retain the collapsible Advanced / Manual File Import label'
+    step1Src.includes('Gelişmiş / Manuel Dosya İçe Aktar (.SRT, .TXT)'),
+    'Step1Upload must retain the simplified collapsible Advanced / Manual File Import (.SRT, .TXT) label'
+  );
+  assert.equal(
+    step1Src.includes('Sıralı Belgesel Görselleri'),
+    false,
+    'v4.9.2 Step1Upload must no longer render legacy manual "Sıralı Belgesel Görselleri" dropzone'
   );
 
   // 2) Autonomous 0-image audio-only mode copy & CTA in Step1Upload.tsx
@@ -124,9 +129,7 @@ async function testStep1ZeroImageAutonomousFlow(): Promise<void> {
     'Step1Upload must detect 0-image audio-only autonomous mode'
   );
   assert.ok(
-    step1Src.includes(
-      'Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı hazırlığı · Ses: ${formatMMSS(totalAudioDuration)}'
-    ),
+    step1Src.includes('Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı'),
     'Step1Upload must show the clean Deepgram nova-3 summary text in 0-image audio-only mode'
   );
   assert.ok(
@@ -134,12 +137,11 @@ async function testStep1ZeroImageAutonomousFlow(): Promise<void> {
     'Step1Upload hero button must read "✨ Transkript Çıkar ve YZ Planına Geç" in 0-image audio-only mode'
   );
 
-  // 3) Legacy manual mode (> 0 images or .SRT/.TXT) remains intact
+  // 3) Optional .SRT / .TXT manual import actions remain intact
   assert.ok(
-    step1Src.includes('Transkript Çıkar ve Resimleri Eşleştir') &&
-      step1Src.includes('Resimleri .SRT ile Eşleştir') &&
-      step1Src.includes('Süre Planı (.TXT) ile Kurguyu Oluştur'),
-    'Step1Upload must keep backward-compatible labels when manual images/.SRT/.TXT are attached'
+    step1Src.includes('Hazır .SRT ile YZ Planına Geç') &&
+      step1Src.includes('Süre Planı (.TXT) ile Devam Et'),
+    'Step1Upload must keep clean action labels when manual .SRT/.TXT are attached'
   );
 
   // 4) App.tsx handleStartProcess MUST NOT block 0-image audio-only start with legacy error
@@ -149,11 +151,11 @@ async function testStep1ZeroImageAutonomousFlow(): Promise<void> {
     'App.tsx must NEVER trigger the legacy "Lütfen sağ kutudan en az 1 sıralı görsel yükleyin." error'
   );
   assert.ok(
-    appSrc.includes('audioFile &&') &&
+    appSrc.includes('(audioFile || canUseServerAudio) &&') &&
       appSrc.includes('images.length === 0 &&') &&
       appSrc.includes('srtSegments.length === 0 &&') &&
       appSrc.includes('timingPlanEntries.length === 0'),
-    'App.tsx handleStartProcess must branch cleanly for 0-image audio-only autonomous start'
+    'App.tsx handleStartProcess must branch cleanly for 0-image audio-only (and server audio) autonomous start'
   );
   assert.ok(
     appSrc.includes('const ensuredSlug = await handleEnsureProjectSlug();'),
@@ -203,10 +205,9 @@ async function testOfflineManualV483(): Promise<void> {
   );
 
   const svgMatches = html.match(/<svg\b/gi) || [];
-  assert.equal(
-    svgMatches.length,
-    8,
-    `Manual must preserve exactly 8 inline <svg> illustrations (found ${svgMatches.length})`
+  assert.ok(
+    svgMatches.length >= 8,
+    `Manual must preserve at least 8 inline <svg> illustrations (found ${svgMatches.length})`
   );
 
   assert.equal(

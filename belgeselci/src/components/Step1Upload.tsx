@@ -1,19 +1,18 @@
 import React, { useRef, useState } from 'react';
 import {
   FileAudio,
-  Images,
   Upload,
   FileText,
   ListOrdered,
   X,
   ArrowRight,
-  Trash2,
   Loader2,
   AlertCircle,
   MessageSquareQuote,
   Bookmark,
   ChevronRight,
   ChevronDown,
+  CheckCircle2,
 } from 'lucide-react';
 import { EditorSettings, TimingPlanEntry, TranscriptSegment, UploadedImage } from '../types/editor';
 import { formatMMSS } from '../utils/timelineMath';
@@ -24,8 +23,9 @@ interface Step1UploadProps {
   settings: EditorSettings;
   audioFile: File | null;
   audioFileName: string;
+  hasServerAudio?: boolean;
   totalAudioDuration: number;
-  images: UploadedImage[];
+  images?: UploadedImage[];
   srtFileName: string;
   srtSegments: TranscriptSegment[];
   timingPlanFileName: string;
@@ -41,9 +41,9 @@ interface Step1UploadProps {
   hasExistingTimeline: boolean;
   onSelectAudio: (file: File) => void;
   onClearAudio: () => void;
-  onAddImages: (files: File[]) => void;
-  onRemoveImage: (id: string) => void;
-  onClearImages: () => void;
+  onAddImages?: (files: File[]) => void;
+  onRemoveImage?: (id: string) => void;
+  onClearImages?: () => void;
   onUploadSrt: (file: File) => void;
   onClearSrt: () => void;
   onUploadTimingPlan: (file: File) => void;
@@ -63,8 +63,9 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   settings,
   audioFile,
   audioFileName,
+  hasServerAudio = false,
   totalAudioDuration,
-  images,
+  images = [],
   srtFileName,
   srtSegments,
   timingPlanFileName,
@@ -80,9 +81,6 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   hasExistingTimeline,
   onSelectAudio,
   onClearAudio,
-  onAddImages,
-  onRemoveImage,
-  onClearImages,
   onUploadSrt,
   onClearSrt,
   onUploadTimingPlan,
@@ -98,46 +96,43 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   onOpenScriptArchitect,
 }) => {
   const audioInputRef = useRef<HTMLInputElement>(null);
-  const imageInputRef = useRef<HTMLInputElement>(null);
   const srtInputRef = useRef<HTMLInputElement>(null);
   const txtInputRef = useRef<HTMLInputElement>(null);
   const selectiveSrtInputRef = useRef<HTMLInputElement>(null);
   const chaptersInputRef = useRef<HTMLInputElement>(null);
 
   const [audioDragOver, setAudioDragOver] = useState(false);
-  const [imagesDragOver, setImagesDragOver] = useState(false);
   const [scriptArchitectOpen, setScriptArchitectOpen] = useState(false);
   const [showAdvancedManualImport, setShowAdvancedManualImport] = useState(false);
 
   const planTotalSec = timingPlanEntries.reduce((max, e) => Math.max(max, e.endSec), 0);
+  const hasUsableAudio = Boolean(audioFile || hasServerAudio);
   const needsAudioReattach = Boolean(
-    audioFileName && !audioFile && srtSegments.length === 0 && timingPlanEntries.length === 0
+    audioFileName && !audioFile && !hasServerAudio && srtSegments.length === 0 && timingPlanEntries.length === 0
   );
   const hasSourceReady =
-    totalAudioDuration > 0 &&
-    Boolean(audioFile || srtSegments.length > 0 || timingPlanEntries.length > 0);
+    (totalAudioDuration > 0 || hasServerAudio) &&
+    Boolean(audioFile || hasServerAudio || srtSegments.length > 0 || timingPlanEntries.length > 0);
   const isAutonomousAudioOnlyMode =
-    Boolean(audioFile || audioFileName) &&
-    images.length === 0 &&
+    Boolean(audioFile || audioFileName || hasServerAudio) &&
     srtSegments.length === 0 &&
     timingPlanEntries.length === 0;
   const isReadyToProcess = isAutonomousAudioOnlyMode
-    ? totalAudioDuration > 0 && Boolean(audioFile)
-    : hasSourceReady && images.length > 0;
+    ? hasUsableAudio && (totalAudioDuration > 0 || hasServerAudio)
+    : hasSourceReady;
 
   const manualAttachedParts: string[] = [];
   if (srtSegments.length > 0) manualAttachedParts.push(`.SRT (${srtSegments.length})`);
   if (timingPlanEntries.length > 0) manualAttachedParts.push(`.TXT (${timingPlanEntries.length})`);
   if (selectiveSubtitlesCount > 0) manualAttachedParts.push(`Seçme Altyazı (${selectiveSubtitlesCount})`);
   if (chapterTitlesCount > 0) manualAttachedParts.push(`Başlık (${chapterTitlesCount})`);
-  if (images.length > 0) manualAttachedParts.push(`${images.length} görsel`);
   const showActionFooter =
     isProcessing ||
     isAutonomousAudioOnlyMode ||
     showAdvancedManualImport ||
-    images.length > 0 ||
     srtSegments.length > 0 ||
-    timingPlanEntries.length > 0;
+    timingPlanEntries.length > 0 ||
+    images.length > 0;
 
   const handleAudioOrSrtFile = (file: File) => {
     if (/\.txt$/i.test(file.name)) {
@@ -156,13 +151,6 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
     if (file) handleAudioOrSrtFile(file);
   };
 
-  const handleImagesDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setImagesDragOver(false);
-    const list = Array.from(e.dataTransfer.files || []);
-    if (list.length > 0) onAddImages(list);
-  };
-
   const progressPercent =
     progress && progress.phase === 'transcribing' && progress.totalChunks > 0
       ? Math.round(((progress.currentChunk - 0.5) / progress.totalChunks) * 85)
@@ -173,7 +161,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
           : 0;
 
   return (
-    <div className="mx-auto max-w-[1040px] space-y-6 px-4 py-8 sm:px-6">
+    <div className="mx-auto max-w-[960px] space-y-6 px-4 py-8 sm:px-6">
       {/* Calm Header */}
       <div className="flex flex-col justify-between gap-4 border-b border-white/[0.07] pb-6 sm:flex-row sm:items-end">
         <div className="space-y-1.5">
@@ -245,7 +233,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
           className={`group flex min-h-[184px] cursor-pointer flex-col items-center justify-center rounded-md border border-dashed p-6 text-center transition-colors ${
             audioDragOver
               ? 'border-[#D99B26] bg-[#D99B26]/[0.06]'
-              : audioFileName || srtSegments.length > 0 || timingPlanEntries.length > 0
+              : audioFileName || hasServerAudio || srtSegments.length > 0 || timingPlanEntries.length > 0
                 ? 'border-white/[0.14] bg-[#0B0F17]/70 hover:border-white/[0.24]'
                 : 'border-white/[0.12] bg-[#0B0F17]/50 hover:border-[#D99B26]/50 hover:bg-[#0B0F17]'
           }`}
@@ -262,21 +250,32 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
             }}
           />
 
-          {audioFileName ? (
+          {audioFileName || hasServerAudio ? (
             <div className="w-full space-y-3">
               <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-md border border-[#D99B26]/30 bg-[#D99B26]/10 text-[#D99B26]">
                 <FileAudio className="h-5 w-5" />
               </div>
-              <div className="space-y-1">
-                <p className="truncate px-2 text-sm font-medium text-[#F1F5F9]" title={audioFileName}>
-                  {audioFileName}
+              <div className="space-y-1.5">
+                <p
+                  className="truncate px-2 text-sm font-medium text-[#F1F5F9]"
+                  title={audioFileName || 'input.mp3'}
+                >
+                  {audioFileName || 'input.mp3'}
                 </p>
-                <p className="font-mono text-xs tabular-nums text-[#D99B26]">
-                  Toplam Süre: {formatMMSS(totalAudioDuration)} ({totalAudioDuration.toFixed(1)} sn)
-                </p>
-                {!audioFile && (
-                  <p className="mx-auto max-w-lg rounded border border-[#D99B26]/30 bg-[#D99B26]/10 px-2.5 py-1 text-[11px] font-medium text-[#E5AA38]">
-                    Sayfa yenilendi — transkript çıkarmak için bu ses dosyasını tıklayıp tekrar seçin.
+                {totalAudioDuration > 0 && (
+                  <p className="font-mono text-xs tabular-nums text-[#D99B26]">
+                    Toplam Süre: {formatMMSS(totalAudioDuration)} ({totalAudioDuration.toFixed(1)} sn)
+                  </p>
+                )}
+                {!audioFile && hasServerAudio && (
+                  <p className="mx-auto inline-flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <span>✓ Proje sesi sunucuda hazır</span>
+                  </p>
+                )}
+                {!audioFile && !hasServerAudio && (
+                  <p className="mx-auto max-w-lg rounded border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1]">
+                    Ses dosyası bu projede diskte bulunamadı — tıklayıp bilgisayarınızdan seçebilirsiniz.
                   </p>
                 )}
               </div>
@@ -308,7 +307,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                     : 'Belgesel ses dosyasını buraya bırakın veya tıklayıp seçin'}
                 </p>
                 <p className="text-xs text-[#64748B]">
-                  Yüklendikten sonra Transkript &amp; Plan Stüdyosu ile sahnelerinizi otomatik planlayabilirsiniz
+                  Görseller ve tüm medyalar Adım 02&apos;de YZ tarafından otonom üretilir
                 </p>
               </div>
             </div>
@@ -316,7 +315,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
         </div>
       </section>
 
-      {/* Collapsible Drawer: Advanced / Manual File Import (.SRT, .TXT, Sequential Images) */}
+      {/* Collapsible Drawer: Advanced / Manual File Import (.SRT, .TXT) — closed by default */}
       <section className="overflow-hidden rounded-lg border border-white/[0.08] bg-[#131924]">
         <button
           type="button"
@@ -331,7 +330,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
               <ChevronRight className="h-4 w-4 shrink-0 text-[#94A3B8]" />
             )}
             <span className="truncate">
-              Gelişmiş / Manuel Dosya İçe Aktar (.SRT, .TXT, Sıralı Görseller)
+              Gelişmiş / Manuel Dosya İçe Aktar (.SRT, .TXT)
             </span>
           </div>
 
@@ -343,33 +342,55 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
         </button>
 
         {showAdvancedManualImport && (
-          <div className="grid grid-cols-1 gap-6 border-t border-white/[0.07] p-5 lg:grid-cols-12">
-            {/* Left: Optional .SRT, .TXT Timing Plan, Selective .SRT, Chapter Titles */}
-            <div className="space-y-3 lg:col-span-5">
-              <input
-                ref={srtInputRef}
-                type="file"
-                accept=".srt,text/plain"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) onUploadSrt(file);
-                  e.target.value = '';
-                }}
-              />
+          <div className="grid grid-cols-1 gap-4 border-t border-white/[0.07] p-5 md:grid-cols-2">
+            {/* Hidden Inputs */}
+            <input
+              ref={srtInputRef}
+              type="file"
+              accept=".srt,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onUploadSrt(file);
+                e.target.value = '';
+              }}
+            />
+            <input
+              ref={txtInputRef}
+              type="file"
+              accept=".txt,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onUploadTimingPlan(file);
+                e.target.value = '';
+              }}
+            />
+            <input
+              ref={selectiveSrtInputRef}
+              type="file"
+              accept=".srt,.json,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onUploadSelectiveSrt(file);
+                e.target.value = '';
+              }}
+            />
+            <input
+              ref={chaptersInputRef}
+              type="file"
+              accept=".txt,.ass,.srt,.json,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onUploadChapterTitles(file);
+                e.target.value = '';
+              }}
+            />
 
-              <input
-                ref={txtInputRef}
-                type="file"
-                accept=".txt,text/plain"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) onUploadTimingPlan(file);
-                  e.target.value = '';
-                }}
-              />
-
+            {/* Column 1: .SRT & .TXT Timing Plan */}
+            <div className="space-y-3">
               {srtSegments.length > 0 ? (
                 <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-2">
                   <div className="flex min-w-0 items-center gap-2">
@@ -379,7 +400,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                         {srtFileName || 'Hazır Transkript (.srt)'}
                       </p>
                       <p className="font-mono text-[11px] tabular-nums text-[#64748B]">
-                        {srtSegments.length} zaman damgalı satır yüklendi · Ses transkripti atlanacak
+                        {srtSegments.length} zaman damgalı satır yüklendi
                       </p>
                     </div>
                   </div>
@@ -393,10 +414,8 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs text-[#64748B]">
-                    Ses yerine doğrudan hazır transkript yüklemek için:
-                  </span>
+                <div className="flex items-center justify-between gap-3 rounded-md border border-white/[0.06] bg-[#0B0F17]/50 px-3 py-2.5">
+                  <span className="text-xs text-[#94A3B8]">Hazır transkript (.srt):</span>
                   <button
                     type="button"
                     disabled={isProcessing}
@@ -409,320 +428,139 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                 </div>
               )}
 
-              {/* Optional .txt Scene Timing Plan */}
-              <div className="border-t border-white/[0.05] pt-3">
-                {timingPlanEntries.length > 0 ? (
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <ListOrdered className="h-4 w-4 shrink-0 text-[#D99B26]" />
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-medium text-[#E2E8F0]">
-                          {timingPlanFileName || 'Sahne Süre Planı (.txt)'}
-                        </p>
-                        <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
-                          {timingPlanEntries.length} sahne süresi · toplam {formatMMSS(planTotalSec)}
-                        </p>
-                      </div>
+              {timingPlanEntries.length > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <ListOrdered className="h-4 w-4 shrink-0 text-[#D99B26]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#E2E8F0]">
+                        {timingPlanFileName || 'Sahne Süre Planı (.txt)'}
+                      </p>
+                      <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
+                        {timingPlanEntries.length} sahne süresi · toplam {formatMMSS(planTotalSec)}
+                      </p>
                     </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onClearTimingPlan}
+                    title="Süre planı (.txt) dosyasını kaldır"
+                    className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-3 rounded-md border border-white/[0.06] bg-[#0B0F17]/50 px-3 py-2.5">
+                  <span className="text-xs text-[#94A3B8]">Sahne süre planı (.txt):</span>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => txtInputRef.current?.click()}
+                    className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
+                  >
+                    <ListOrdered className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <span>.TXT Yükle</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Column 2: Selective Dialogue .SRT & Chapter Titles */}
+            <div className="space-y-3">
+              {selectiveSubtitlesCount > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <MessageSquareQuote className="h-4 w-4 shrink-0 text-[#D99B26]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#E2E8F0]">
+                        {selectiveSrtFileName || 'Seçme Altyazı (Diyalog & Ayet)'}
+                      </p>
+                      <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
+                        {selectiveSubtitlesCount} diyalog / ayet satırı yüklendi
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
-                      onClick={onClearTimingPlan}
-                      title="Süre planı (.txt) dosyasını kaldır"
+                      disabled={isProcessing}
+                      onClick={() => selectiveSrtInputRef.current?.click()}
+                      title="Başka bir seçme .SRT dosyası yükle"
+                      className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
+                    >
+                      Değiştir
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearSelectiveSrt}
+                      title="Seçme altyazıyı kaldır"
                       className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-xs text-[#64748B]">
-                        Görsel sürelerini belirleyen sahne planı (.txt):
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isProcessing}
-                        onClick={() => txtInputRef.current?.click()}
-                        className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
-                      >
-                        <ListOrdered className="h-3.5 w-3.5 text-[#D99B26]" />
-                        <span>.TXT Yükle</span>
-                      </button>
-                    </div>
-                    <p className="font-mono text-[10px] text-[#475569]">
-                      Örn: 1. Başlık · Zaman: 00:00:00 - 00:00:17 (17 saniye)
-                    </p>
-                  </div>
-                )}
-              </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-3 rounded-md border border-white/[0.06] bg-[#0B0F17]/50 px-3 py-2.5">
+                  <span className="text-xs text-[#94A3B8]">Seçme diyalog &amp; ayet (.srt):</span>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => selectiveSrtInputRef.current?.click()}
+                    className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
+                  >
+                    <MessageSquareQuote className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <span>Seçme .SRT Yükle</span>
+                  </button>
+                </div>
+              )}
 
-              {/* Optional Selective Dialogue & Scripture Subtitles (.srt) */}
-              <input
-                ref={selectiveSrtInputRef}
-                type="file"
-                accept=".srt,.json,text/plain"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) onUploadSelectiveSrt(file);
-                  e.target.value = '';
-                }}
-              />
-              <div className="border-t border-white/[0.05] pt-3">
-                {selectiveSubtitlesCount > 0 ? (
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <MessageSquareQuote className="h-4 w-4 shrink-0 text-[#D99B26]" />
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-medium text-[#E2E8F0]">
-                          {selectiveSrtFileName || 'Seçme Altyazı (Diyalog & Ayet)'}
-                        </p>
-                        <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
-                          {selectiveSubtitlesCount} diyalog / ayet satırı yüklendi · Videoya gömülecek
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={isProcessing}
-                        onClick={() => selectiveSrtInputRef.current?.click()}
-                        title="Başka bir seçme .SRT dosyası yükle"
-                        className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
-                      >
-                        Değiştir
-                      </button>
-                      <button
-                        type="button"
-                        onClick={onClearSelectiveSrt}
-                        title="Seçme altyazıyı kaldır"
-                        className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
+              {chapterTitlesCount > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Bookmark className="h-4 w-4 shrink-0 text-[#D99B26]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#E2E8F0]">
+                        {chapterTitlesFileName || 'Bölüm Başlıkları (Sol Alt Title)'}
+                      </p>
+                      <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
+                        {chapterTitlesCount} bölüm başlığı yüklendi
+                      </p>
                     </div>
                   </div>
-                ) : (
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-[#64748B]">
-                      İndirdiğiniz seçme diyalog &amp; ayet altyazısı (.srt):
-                    </span>
+                  <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
                       disabled={isProcessing}
-                      onClick={() => selectiveSrtInputRef.current?.click()}
-                      className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
+                      onClick={() => chaptersInputRef.current?.click()}
+                      title="Başka bir bölüm başlığı dosyası yükle"
+                      className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
                     >
-                      <MessageSquareQuote className="h-3.5 w-3.5 text-[#D99B26]" />
-                      <span>Seçme .SRT Yükle</span>
+                      Değiştir
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearChapterTitles}
+                      title="Bölüm başlıklarını kaldır"
+                      className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
-                )}
-              </div>
-
-              {/* Optional Documentary Chapter Titles (.txt / .ass / .srt) */}
-              <input
-                ref={chaptersInputRef}
-                type="file"
-                accept=".txt,.ass,.srt,.json,text/plain"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) onUploadChapterTitles(file);
-                  e.target.value = '';
-                }}
-              />
-              <div className="border-t border-white/[0.05] pt-3">
-                {chapterTitlesCount > 0 ? (
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <Bookmark className="h-4 w-4 shrink-0 text-[#D99B26]" />
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-medium text-[#E2E8F0]">
-                          {chapterTitlesFileName || 'Bölüm Başlıkları (Sol Alt Title)'}
-                        </p>
-                        <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
-                          {chapterTitlesCount} bölüm başlığı yüklendi · Sol alt title hazır
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={isProcessing}
-                        onClick={() => chaptersInputRef.current?.click()}
-                        title="Başka bir bölüm başlığı dosyası yükle"
-                        className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
-                      >
-                        Değiştir
-                      </button>
-                      <button
-                        type="button"
-                        onClick={onClearChapterTitles}
-                        title="Bölüm başlıklarını kaldır"
-                        className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-xs text-[#64748B]">
-                        İndirdiğiniz bölüm başlıkları (.txt veya .ass):
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isProcessing}
-                        onClick={() => chaptersInputRef.current?.click()}
-                        className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
-                      >
-                        <Bookmark className="h-3.5 w-3.5 text-[#D99B26]" />
-                        <span>Başlık Yükle</span>
-                      </button>
-                    </div>
-                    <p className="font-mono text-[10px] text-[#475569]">
-                      Ön Hazırlık&apos;tan indirilen .TXT veya .ASS dosyaları doğrudan geri yüklenir
-                    </p>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Right: Multi-Image Natural Numeric Sort Dropzone */}
-            <div className="flex flex-col lg:col-span-7">
-              <div className="mb-3 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-xs font-medium text-[#F1F5F9]">
-                  <Images className="h-4 w-4 text-[#D99B26]" />
-                  <span>Sıralı Belgesel Görselleri</span>
-                  {images.length > 0 && (
-                    <span className="font-mono text-[11px] tabular-nums text-[#94A3B8]">
-                      · {images.length} görsel
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {images.length > 0 && !isProcessing && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => imageInputRef.current?.click()}
-                        className="rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#CBD5E1] transition-colors hover:border-white/[0.18] hover:text-[#F1F5F9]"
-                      >
-                        + Görsel Ekle
-                      </button>
-                      <button
-                        type="button"
-                        onClick={onClearImages}
-                        className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-[#64748B] transition-colors hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        <span>Temizle</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <input
-                ref={imageInputRef}
-                type="file"
-                multiple
-                accept="image/*,.png,.jpg,.jpeg,.webp"
-                className="hidden"
-                onChange={(e) => {
-                  const list = Array.from(e.target.files || []);
-                  if (list.length > 0) onAddImages(list);
-                  e.target.value = '';
-                }}
-              />
-
-              {images.length === 0 ? (
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setImagesDragOver(true);
-                  }}
-                  onDragLeave={() => setImagesDragOver(false)}
-                  onDrop={handleImagesDrop}
-                  onClick={() => !isProcessing && imageInputRef.current?.click()}
-                  className={`group flex flex-1 min-h-[210px] cursor-pointer flex-col items-center justify-center rounded-md border border-dashed p-6 text-center transition-colors ${
-                    imagesDragOver
-                      ? 'border-[#D99B26] bg-[#D99B26]/[0.06]'
-                      : 'border-white/[0.12] bg-[#0B0F17]/50 hover:border-[#D99B26]/50 hover:bg-[#0B0F17]'
-                  }`}
-                >
-                  <div className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-md border border-white/[0.08] bg-[#1A2230] text-[#94A3B8] group-hover:text-[#D99B26]">
-                    <Images className="h-5 w-5" />
-                  </div>
-                  <p className="text-xs font-medium text-[#E2E8F0]">
-                    Tüm numaralı görselleri toplu olarak buraya bırakın
-                  </p>
-                  <p className="mt-1 max-w-md text-[11px] leading-relaxed text-[#64748B]">
-                    Örnek: <span className="font-mono text-[#94A3B8]">1. giris.png</span>,{' '}
-                    <span className="font-mono text-[#94A3B8]">10. ilk parşömen.png</span>,{' '}
-                    <span className="font-mono text-[#94A3B8]">52. sana yazmalari.png</span>.
-                    Doğal sayısal sırayla (1, 2, ..., 10, ..., 52) dizilir.
-                  </p>
                 </div>
               ) : (
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setImagesDragOver(true);
-                  }}
-                  onDragLeave={() => setImagesDragOver(false)}
-                  onDrop={handleImagesDrop}
-                  className={`flex max-h-[300px] flex-col overflow-y-auto rounded-md border bg-[#0B0F17]/60 transition-colors ${
-                    imagesDragOver ? 'border-[#D99B26]' : 'border-white/[0.07]'
-                  }`}
-                >
-                  <div className="divide-y divide-white/[0.05]">
-                    {images.map((img, idx) => (
-                      <div
-                        key={img.id}
-                        className="flex items-center justify-between gap-3 px-3 py-2 transition-colors hover:bg-white/[0.02]"
-                      >
-                        <div className="flex min-w-0 items-center gap-3">
-                          <span className="w-8 shrink-0 font-mono text-xs tabular-nums text-[#D99B26]">
-                            #{img.orderNumber}
-                          </span>
-                          {img.objectUrl ? (
-                            <img
-                              src={img.objectUrl}
-                              alt={img.cleanTitle}
-                              className="h-9 w-16 shrink-0 rounded-sm border border-white/[0.08] object-cover"
-                            />
-                          ) : (
-                            <div className="flex h-9 w-16 shrink-0 items-center justify-center rounded-sm border border-white/[0.08] bg-[#131924] font-mono text-[10px] text-[#475569]">
-                              {idx + 1}
-                            </div>
-                          )}
-                          <div className="min-w-0">
-                            <p className="truncate text-xs font-medium text-[#E2E8F0]">
-                              {img.cleanTitle}
-                            </p>
-                            <p className="truncate font-mono text-[11px] text-[#64748B]" title={img.filename}>
-                              {img.filename}
-                            </p>
-                          </div>
-                        </div>
-
-                        {!isProcessing && (
-                          <button
-                            type="button"
-                            onClick={() => onRemoveImage(img.id)}
-                            title="Görseli kaldır"
-                            className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                <div className="flex items-center justify-between gap-3 rounded-md border border-white/[0.06] bg-[#0B0F17]/50 px-3 py-2.5">
+                  <span className="text-xs text-[#94A3B8]">Bölüm başlıkları (.txt / .ass):</span>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => chaptersInputRef.current?.click()}
+                    className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
+                  >
+                    <Bookmark className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <span>Başlık Yükle</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -738,7 +576,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
         </div>
       )}
 
-      {/* Action Footer & Live Chunk Progress (shown for autonomous 0-image audio flow, processing, or manual import) */}
+      {/* Action Footer & Live Chunk Progress */}
       {showActionFooter && (
         <div className="rounded-lg border border-white/[0.08] bg-[#131924] p-5">
           {isProcessing ? (
@@ -781,17 +619,21 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
             <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
               <div className="space-y-0.5 text-xs text-[#94A3B8]">
                 <p className="font-medium text-[#CBD5E1]">
-                  {needsAudioReattach
-                    ? 'Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı hazırlığı'
-                    : `Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı hazırlığı · Ses: ${formatMMSS(totalAudioDuration)}`}
+                  {totalAudioDuration > 0
+                    ? `Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı · Ses: ${formatMMSS(totalAudioDuration)}`
+                    : 'Deepgram nova-3 ile otomatik Türkçe transkript ve YZ sahne planı hazırlığı'}
                 </p>
                 <p className="font-mono text-[11px] tabular-nums text-[#64748B]">
                   {needsAudioReattach ? (
                     <span className="text-[#D99B26]">
-                      Ses dosyasını tekrar seçin ({audioFileName})
+                      Ses dosyasını seçin ({audioFileName})
+                    </span>
+                  ) : !audioFile && hasServerAudio ? (
+                    <span className="text-emerald-300">
+                      ✓ Proje sesi sunucuda hazır ({audioFileName || 'input.mp3'}) · Tek tıkla transkript çıkarabilirsiniz
                     </span>
                   ) : (
-                    `Ses hazır (${audioFileName}) · Görseller bir sonraki adımda YZ tarafından otomatik planlanır`
+                    `Ses hazır (${audioFileName || 'input.mp3'}) · Görseller bir sonraki adımda YZ tarafından otomatik planlanır`
                   )}
                 </p>
               </div>
@@ -815,25 +657,21 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
               <div className="space-y-0.5 text-xs text-[#94A3B8]">
                 <p className="font-medium text-[#CBD5E1]">
                   {timingPlanEntries.length > 0
-                    ? 'Sahne Süre Planı (.TXT) yüklü — görseller dosyadaki dakikalara göre yerleştirilecek.'
+                    ? 'Sahne Süre Planı (.TXT) yüklü — Transkript & Plan Stüdyosu üzerinden devam edebilirsiniz.'
                     : srtSegments.length > 0
-                      ? 'Hazır .SRT yüklü — doğrudan görseller zaman çizelgesine eşleştirilecek.'
-                      : '5 dakikalık 16kHz WAV ile Deepgram Türkçe transkript + sıralı görsel eşleştirme.'}
+                      ? 'Hazır .SRT yüklü — doğrudan YZ sahne planlamasına geçebilirsiniz.'
+                      : 'Ses kaydınızla otomatik transkript ve YZ sahne planlamasına geçin.'}
                 </p>
                 <p className="font-mono text-[11px] tabular-nums text-[#64748B]">
-                  {needsAudioReattach ? (
-                    <span className="text-[#D99B26]">
-                      Ses dosyasını tekrar seçin ({audioFileName}) · Görsel: {images.length} adet
-                    </span>
-                  ) : audioFileName ? (
-                    `Ses: ${formatMMSS(totalAudioDuration)}${timingPlanEntries.length > 0 ? ` · Plan: ${timingPlanEntries.length} sahne` : ''}${selectiveSubtitlesCount > 0 ? ` · Seçme Altyazı: ${selectiveSubtitlesCount}` : ''}${chapterTitlesCount > 0 ? ` · Başlık: ${chapterTitlesCount}` : ''} · Görsel: ${images.length} adet`
-                  ) : srtSegments.length > 0 ? (
-                    `SRT: ${formatMMSS(totalAudioDuration)} (${srtSegments.length} satır)${timingPlanEntries.length > 0 ? ` · Plan: ${timingPlanEntries.length} sahne` : ''}${selectiveSubtitlesCount > 0 ? ` · Seçme Altyazı: ${selectiveSubtitlesCount}` : ''}${chapterTitlesCount > 0 ? ` · Başlık: ${chapterTitlesCount}` : ''} · Görsel: ${images.length} adet`
-                  ) : timingPlanEntries.length > 0 ? (
-                    `Süre Planı (.TXT): ${timingPlanEntries.length} sahne (${formatMMSS(totalAudioDuration)})${selectiveSubtitlesCount > 0 ? ` · Seçme Altyazı: ${selectiveSubtitlesCount}` : ''}${chapterTitlesCount > 0 ? ` · Başlık: ${chapterTitlesCount}` : ''} · Görsel: ${images.length} adet`
-                  ) : (
-                    'Başlamak için ses, .SRT veya .TXT süre planı ve en az 1 görsel seçin.'
-                  )}
+                  {[
+                    audioFileName ? `Ses: ${audioFileName}` : null,
+                    srtSegments.length > 0 ? `.SRT: ${srtSegments.length} satır` : null,
+                    timingPlanEntries.length > 0 ? `.TXT: ${timingPlanEntries.length} sahne` : null,
+                    selectiveSubtitlesCount > 0 ? `Seçme Altyazı: ${selectiveSubtitlesCount}` : null,
+                    chapterTitlesCount > 0 ? `Başlık: ${chapterTitlesCount}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </p>
               </div>
 
@@ -843,16 +681,16 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                 onClick={onStartProcess}
                 className={`flex w-full items-center justify-center gap-2 rounded-md px-5 py-2.5 text-sm font-semibold transition-colors sm:w-auto ${
                   isReadyToProcess
-                    ? 'bg-[#D99B26] text-[#0B0F17] hover:bg-[#E5AA38] cursor-pointer'
-                    : 'border border-white/[0.12] bg-[#1E293B] text-[#CBD5E1] hover:border-[#D99B26]/40 hover:text-[#F1F5F9] cursor-pointer'
+                    ? 'cursor-pointer bg-[#D99B26] text-[#0B0F17] hover:bg-[#E5AA38]'
+                    : 'cursor-pointer border border-white/[0.12] bg-[#1E293B] text-[#CBD5E1] hover:border-[#D99B26]/40 hover:text-[#F1F5F9]'
                 }`}
               >
                 <span>
                   {timingPlanEntries.length > 0
-                    ? 'Süre Planı (.TXT) ile Kurguyu Oluştur'
+                    ? 'Süre Planı (.TXT) ile Devam Et'
                     : srtSegments.length > 0
-                      ? 'Resimleri .SRT ile Eşleştir'
-                      : 'Transkript Çıkar ve Resimleri Eşleştir'}
+                      ? 'Hazır .SRT ile YZ Planına Geç'
+                      : '✨ Transkript Çıkar ve YZ Planına Geç'}
                 </span>
                 <ArrowRight className="h-4 w-4" />
               </button>

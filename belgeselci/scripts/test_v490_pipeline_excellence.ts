@@ -195,7 +195,8 @@ async function runTests() {
         'print(json.dumps([s["orderNumber"] for s in scenes]))',
       ].join('\n');
 
-      const out = execFileSync('python', ['-c', pyScript], { encoding: 'utf-8', timeout: 15_000 }).trim();
+      const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+      const out = execFileSync(pyBin, ['-c', pyScript], { encoding: 'utf-8', timeout: 15_000 }).trim();
       const orderNums = JSON.parse(out) as number[];
       assert.deepEqual(
         orderNums,

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { isValidMotionThemeId, type MotionThemeId } from './motionThemes.ts';
 
 export const ALLOWED_BRAND_LOGO_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 export const BRAND_LOGO_EXT_BY_MIME: Record<string, string> = {
@@ -68,6 +69,7 @@ export interface PersistedBrandConfig {
   musicFadeDownSec: number;
   musicFadeUpSec: number;
   musicOutroFadeOutSec: number;
+  motionThemeId?: MotionThemeId;
 }
 
 export const DEFAULT_PERSISTED_BRAND_CONFIG: PersistedBrandConfig = {
@@ -237,6 +239,7 @@ export function normalizePersistedBrandConfig(
           )
         )
       : [],
+    ...(isValidMotionThemeId(src.motionThemeId) ? { motionThemeId: src.motionThemeId } : {}),
   };
 }
 
@@ -297,6 +300,7 @@ export function applyBrandConfigPatch(
     Number.isFinite(patch.musicOutroFadeOutSec)
       ? { musicOutroFadeOutSec: Math.max(0.5, Math.min(6, patch.musicOutroFadeOutSec)) }
       : {}),
+    ...(isValidMotionThemeId(patch.motionThemeId) ? { motionThemeId: patch.motionThemeId } : {}),
   };
   return normalizePersistedBrandConfig(next);
 }
@@ -335,6 +339,7 @@ export async function writeGlobalBrandConfig(
     musicEnabled: false,
     musicTracks: [],
   };
+  delete sanitized.motionThemeId;
   const tmpFile = `${ctx.globalBrandConfigFile}.tmp`;
   await fsp.writeFile(tmpFile, JSON.stringify(sanitized, null, 2), 'utf-8');
   await fsp.rename(tmpFile, ctx.globalBrandConfigFile);

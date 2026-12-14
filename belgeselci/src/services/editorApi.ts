@@ -11,6 +11,8 @@ import {
   EditorSettings,
   EraAnchorSheet,
   GeneratedScenePlanItem,
+  MotionThemeId,
+  MotionThemePalette,
   PacingRadarReport,
   QualityAuditIssue,
   QualityAuditProgress,
@@ -3379,12 +3381,39 @@ export interface LoadProjectTimelineResponse {
   readyAiImageCount: number;
   readyAiVideoCount: number;
   detectedAudioFile: string | null;
+  hasServerAudio?: boolean;
+  motionThemeId?: MotionThemeId;
   audioStreamUrl?: string | null;
 }
 
 export function buildProjectAudioUrl(projectSlug: string, cacheBust?: number | string): string {
   const base = `/api/projects/${encodeURIComponent(projectSlug)}/audio`;
   return cacheBust !== undefined ? `${base}?v=${encodeURIComponent(String(cacheBust))}` : base;
+}
+
+export async function fetchProjectAudioAsFile(
+  projectSlug: string,
+  preferredFileName?: string
+): Promise<File> {
+  const safeSlug = projectSlug.trim();
+  if (!safeSlug) {
+    throw new Error('Proje kimliği olmadan sunucu sesi alınamadı.');
+  }
+  const url = buildProjectAudioUrl(safeSlug, Date.now());
+  const resp = await fetch(url, { method: 'GET' });
+  if (!resp.ok) {
+    throw new Error(`Sunucudaki proje sesi indirilemedi (HTTP ${resp.status}).`);
+  }
+  const blob = await resp.blob();
+  const fallbackName = preferredFileName?.trim() || 'input.mp3';
+  const mime =
+    blob.type ||
+    (fallbackName.toLowerCase().endsWith('.wav')
+      ? 'audio/wav'
+      : fallbackName.toLowerCase().endsWith('.m4a')
+        ? 'audio/mp4'
+        : 'audio/mpeg');
+  return new File([blob], fallbackName, { type: mime });
 }
 
 export async function loadProjectTimeline(
@@ -3394,6 +3423,68 @@ export async function loadProjectTimeline(
     `/api/projects/${encodeURIComponent(projectSlug)}/load-timeline`,
     { method: 'GET' },
     'Proje medyalarını senkronize etme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface SaveProjectMotionThemeResponse {
+  ok: boolean;
+  projectSlug: string;
+  motionThemeId: MotionThemeId;
+  theme: MotionThemePalette;
+  updatedTimeline: boolean;
+  templateMotionSceneIds: string[];
+}
+
+export async function saveProjectMotionThemeApi(
+  projectSlug: string,
+  motionThemeId: MotionThemeId
+): Promise<SaveProjectMotionThemeResponse> {
+  const result = await runSingleFetch<SaveProjectMotionThemeResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/motion-theme`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ motionThemeId }),
+    },
+    'Proje broadcast temasını kaydetme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface AlignQaChapterCutResponse {
+  ok: boolean;
+  projectSlug: string;
+  sceneIndex: number;
+  orderNumber: number;
+  previousSec: number;
+  appliedSec: number;
+  chapterTitles: ChapterTitleEntry[];
+  updatedScenes: Array<Record<string, unknown>>;
+}
+
+export async function alignQaChapterCutApi(payload: {
+  projectSlug: string;
+  sceneIndex: number;
+  suggestedSec: number;
+  currentCutSec?: number;
+  chapterTitle?: string;
+  issueId?: string;
+}): Promise<AlignQaChapterCutResponse> {
+  const result = await runSingleFetch<AlignQaChapterCutResponse>(
+    '/api/qa/align-chapter-cut',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Bölüm kesimini sessizliğe hizalama'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);

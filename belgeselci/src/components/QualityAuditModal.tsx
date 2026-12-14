@@ -22,6 +22,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  ChapterTitleEntry,
   EditorSettings,
   EraAnchorSheet,
   QaAutoFixSafeResponse,
@@ -36,6 +37,7 @@ import {
   TimelineScene,
 } from '../types/editor';
 import {
+  alignQaChapterCutApi,
   applyQaCleanMediaApi,
   auditRenderedOutputMp4Api,
   autoFixSafeQaApi,
@@ -64,6 +66,12 @@ interface QualityAuditModalProps {
   onJumpToScene: (sceneIndex: number, orderNumber?: number) => void;
   onReportChange?: (report: QualityAuditReport | null) => void;
   onSceneUpdated?: (sceneIndex: number, updatedScene: Record<string, unknown>) => void;
+  onChapterCutAligned?: (payload: {
+    sceneIndex: number;
+    appliedSec: number;
+    chapterTitles?: ChapterTitleEntry[];
+    updatedScenes?: Array<Record<string, unknown>>;
+  }) => void;
 }
 
 interface IssueFixRecord {
@@ -92,6 +100,27 @@ function isCustomHtmlScene(scene?: TimelineScene): boolean {
   if (scene.motionSpec?.customHtmlPath || scene.motionSpec?.inlineHtml) return true;
   if (scene.mediaType === 'motion_graphic' && Boolean(scene.motionSpec?.customHtmlPath)) return true;
   return false;
+}
+
+function isChapterCutMidWordIssue(issue: QualityAuditIssue): boolean {
+  if (issue.issueCode === 'chapter_cut_mid_word') return true;
+  const hay = `${issue.visualObservation || ''} ${issue.evidence || ''}`;
+  return /bölüm\s+(başı\s+)?kesimi|konuşma\s+ortasında/i.test(hay);
+}
+
+function getChapterCutSuggestedSec(issue: QualityAuditIssue): number | null {
+  if (typeof issue.suggestedSec === 'number' && Number.isFinite(issue.suggestedSec) && issue.suggestedSec >= 0) {
+    return issue.suggestedSec;
+  }
+  const sources = [issue.evidence || '', issue.fixHint || ''];
+  for (const text of sources) {
+    const m = text.match(/sessizlik\s+saniyesi:\s*([0-9]+(?:\.[0-9]+)?)s/i);
+    if (m) {
+      const parsed = Number(m[1]);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+  }
+  return null;
 }
 
 const CATEGORY_META: Record<
@@ -163,6 +192,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   onJumpToScene,
   onReportChange,
   onSceneUpdated,
+  onChapterCutAligned,
 }) => {
   const [report, setReport] = useState<QualityAuditReport | null>(null);
   const [eraAnchor, setEraAnchor] = useState<EraAnchorSheet | null>(null);
@@ -180,6 +210,8 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   const [isClearingReport, setIsClearingReport] = useState(false);
   const [fixingIssueIds, setFixingIssueIds] = useState<Record<string, boolean>>({});
   const [revertingIssueIds, setRevertingIssueIds] = useState<Record<string, boolean>>({});
+  const [aligningChapterIssueIds, setAligningChapterIssueIds] = useState<Record<string, boolean>>({});
+  const [alignedChapterNotices, setAlignedChapterNotices] = useState<Record<string, string>>({});
   const [applyingMediaKey, setApplyingMediaKey] = useState<string | null>(null);
   const [issueFixRecords, setIssueFixRecords] = useState<Record<string, IssueFixRecord>>({});
   const [issueMediaSuggestions, setIssueMediaSuggestions] = useState<
@@ -677,6 +709,75 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
       setActionError(msg);
     } finally {
       setIsCheckingMp4(false);
+    }
+  };
+
+  const handleAlignChapterCutToSilence = async (
+    issue: QualityAuditIssue,
+    suggestedSec: number
+  ) => {
+    if (!projectSlug.trim() || aligningChapterIssueIds[issue.id]) return;
+    setAligningChapterIssueIds((prev) => ({ ...prev, [issue.id]: true }));
+    setIssueInlineErrors((prev) => {
+      const next = { ...prev };
+      delete next[issue.id];
+      return next;
+    });
+    try {
+      const res = await alignQaChapterCutApi({
+        projectSlug,
+        sceneIndex: issue.sceneIndex,
+        suggestedSec,
+        currentCutSec: issue.currentCutSec,
+        chapterTitle: issue.chapterTitle,
+        issueId: issue.id,
+      });
+
+      setAlignedChapterNotices((prev) => ({
+        ...prev,
+        [issue.id]: `🧲 Bölüm kesimi ${res.previousSec.toFixed(2)}s → ${res.appliedSec.toFixed(2)}s sessizlik vadisine hizalandı ve timeline.json kaydedildi.`,
+      }));
+
+      setReport((prev) => {
+        if (!prev) return prev;
+        const nextIssues = prev.issues.map((it) =>
+          it.id === issue.id ? { ...it, dismissed: true } : it
+        );
+        const active = nextIssues.filter((it) => !it.dismissed);
+        const nextReport: QualityAuditReport = {
+          ...prev,
+          issues: nextIssues,
+          stats: {
+            ...prev.stats,
+            criticalCount: active.filter(
+              (it) => it.severity === 'critical' || it.severity === 'high'
+            ).length,
+            warningCount: active.filter(
+              (it) => it.severity !== 'critical' && it.severity !== 'high'
+            ).length,
+            dismissedCount: nextIssues.filter((it) => Boolean(it.dismissed)).length,
+          },
+        };
+        onReportChange?.(nextReport);
+        return nextReport;
+      });
+
+      onChapterCutAligned?.({
+        sceneIndex: res.sceneIndex,
+        appliedSec: res.appliedSec,
+        chapterTitles: res.chapterTitles,
+        updatedScenes: res.updatedScenes,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Bölüm kesimi sessizliğe hizalanamadı.';
+      setIssueInlineErrors((prev) => ({ ...prev, [issue.id]: msg }));
+    } finally {
+      setAligningChapterIssueIds((prev) => {
+        const next = { ...prev };
+        delete next[issue.id];
+        return next;
+      });
     }
   };
 
@@ -1252,6 +1353,16 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                     const isCritical = issue.severity === 'critical' || issue.severity === 'high';
                     const isBusy = Boolean(togglingIssueIds[issue.id]);
                     const isHtmlScene = isCustomHtmlScene(scene);
+                    const isChapterCutIssue = isChapterCutMidWordIssue(issue);
+                    const chapterSuggestedSec = isChapterCutIssue
+                      ? getChapterCutSuggestedSec(issue)
+                      : null;
+                    const isAligningChapter = Boolean(aligningChapterIssueIds[issue.id]);
+                    const alignedNotice = alignedChapterNotices[issue.id];
+                    const isMediaLeakPriority =
+                      issue.category === 'anachronism' ||
+                      issue.category === 'duplicate_media' ||
+                      issue.category === 'missing_media';
                     const isFixingHtml = Boolean(fixingIssueIds[issue.id]);
                     const isReverting = Boolean(revertingIssueIds[issue.id]);
                     const fixRecord = issueFixRecords[issue.id];
@@ -1309,7 +1420,26 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                           </div>
 
                           <div className="flex flex-wrap shrink-0 items-center gap-1.5">
-                            {isHtmlScene ? (
+                            {isChapterCutIssue && chapterSuggestedSec !== null ? (
+                              <button
+                                type="button"
+                                disabled={isAligningChapter || !projectSlug.trim()}
+                                onClick={() =>
+                                  void handleAlignChapterCutToSilence(issue, chapterSuggestedSec)
+                                }
+                                title={`Bölüm başını ${chapterSuggestedSec.toFixed(2)}s sessizlik vadisine kaydır`}
+                                className="inline-flex items-center gap-1 rounded-md border border-emerald-400/60 bg-emerald-500/25 px-3 py-1 text-[11px] font-bold text-emerald-100 shadow-sm transition-colors hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {isAligningChapter ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : null}
+                                <span>
+                                  {isAligningChapter
+                                    ? 'Hizalanıyor...'
+                                    : '🧲 Sessizliğe Hizala (0 Kota)'}
+                                </span>
+                              </button>
+                            ) : isHtmlScene ? (
                               <button
                                 type="button"
                                 disabled={isFixingHtml || isReverting || !projectSlug.trim()}
@@ -1334,7 +1464,11 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                                   !projectSlug.trim()
                                 }
                                 onClick={() => void handleSuggestCleanMedia(issue)}
-                                className="inline-flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                  isMediaLeakPriority
+                                    ? 'border-emerald-400/65 bg-emerald-500/25 font-bold text-emerald-50 shadow-sm hover:bg-emerald-500/35'
+                                    : 'border-emerald-400/40 bg-emerald-500/15 font-semibold text-emerald-100 hover:bg-emerald-500/25'
+                                }`}
                               >
                                 {mediaSuggest?.loading ? (
                                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -1355,7 +1489,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                                 onClose();
                                 onJumpToScene(issue.sceneIndex, orderNum);
                               }}
-                              className="inline-flex items-center gap-1 rounded-md border border-[#D99B26]/40 bg-[#D99B26]/12 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22"
+                              className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#FDE68A]"
                             >
                               <span>Sahneye Git</span>
                               <ArrowRight className="h-3 w-3" />
@@ -1365,14 +1499,15 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleToggleDismissed(issue)}
-                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                              title={issue.dismissed ? 'Çözüldü işaretini kaldır' : 'Çözüldü olarak işaretle'}
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                                 issue.dismissed
                                   ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
-                                  : 'border-white/[0.12] bg-[#0B0F17] text-[#CBD5E1] hover:border-emerald-400/45 hover:text-emerald-200'
+                                  : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:border-emerald-400/45 hover:text-emerald-200'
                               }`}
                             >
                               <Check className="h-3 w-3" />
-                              <span>{issue.dismissed ? 'Çözüldü' : 'Çözüldü'}</span>
+                              <span>Çözüldü</span>
                             </button>
                           </div>
                         </div>
@@ -1397,6 +1532,14 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                           <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-[11px] text-rose-200">
                             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
                             <span>{inlineError}</span>
+                          </div>
+                        )}
+
+                        {/* One-Click Chapter Cut Alignment Success */}
+                        {alignedNotice && (
+                          <div className="mt-3 flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-100">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            <span>{alignedNotice}</span>
                           </div>
                         )}
 

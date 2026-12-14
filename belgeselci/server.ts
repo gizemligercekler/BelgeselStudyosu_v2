@@ -26067,6 +26067,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
 
       if (rawText === null) {
+        let projectBrandThemeId: MotionThemeId | undefined;
+        try {
+          const brandRes = await readProjectBrandConfig(BRAND_STORE_CTX, rawSlug);
+          if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
+            projectBrandThemeId = brandRes.config.motionThemeId;
+          }
+        } catch {
+          // ignore unreadable project brand config
+        }
+        const resolvedThemeId: MotionThemeId =
+          projectBrandThemeId ?? suggestMotionThemeForProject(rawSlug);
         res.json({
           ok: true,
           projectSlug: rawSlug,
@@ -26076,6 +26087,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           readyAiImageCount: 0,
           readyAiVideoCount: 0,
           detectedAudioFile,
+          hasServerAudio: Boolean(detectedAudioFile),
+          motionThemeId: resolvedThemeId,
           audioStreamUrl: detectedAudioFile
             ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
             : null,
@@ -26295,6 +26308,20 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         }
       }
 
+      let projectBrandThemeId: MotionThemeId | undefined;
+      try {
+        const brandRes = await readProjectBrandConfig(BRAND_STORE_CTX, rawSlug);
+        if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
+          projectBrandThemeId = brandRes.config.motionThemeId;
+        }
+      } catch {
+        // ignore unreadable project brand config
+      }
+      const tlRecord = timeline as Record<string, unknown>;
+      const resolvedThemeId: MotionThemeId = isValidMotionThemeId(tlRecord.motionThemeId)
+        ? tlRecord.motionThemeId
+        : projectBrandThemeId ?? resolveProjectMotionThemeId(tlRecord, rawSlug);
+
       res.json({
         ok: true,
         projectSlug: rawSlug,
@@ -26304,6 +26331,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         readyAiImageCount,
         readyAiVideoCount,
         detectedAudioFile: resolvedAudioFile,
+        hasServerAudio: Boolean(resolvedAudioFile),
+        motionThemeId: resolvedThemeId,
         audioStreamUrl: resolvedAudioFile
           ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
           : null,
@@ -26314,6 +26343,94 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       studioLogger.error('GET /api/projects/:slug/load-timeline', msg, err, {
         projectSlug: String(req.params.slug || '').trim(),
       });
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.9.2: Proje bazlı 5-Broadcast Tema Seçici (timeline.json + proje brand_config.json izole kayıt)
+  app.post('/api/projects/:slug/motion-theme', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as { motionThemeId?: unknown };
+      const rawThemeId = typeof body.motionThemeId === 'string' ? body.motionThemeId.trim() : '';
+      if (!isValidMotionThemeId(rawThemeId)) {
+        res.status(400).json({
+          error: `Geçersiz broadcast tema kimliği: '${rawThemeId || '(boş)'}'.`,
+        });
+        return;
+      }
+      const motionThemeId: MotionThemeId = rawThemeId;
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+      await fsp.mkdir(projectDir, { recursive: true });
+
+      // 1) Proje-izole brand_config.json içine yaz (global marka dosyasını ASLA etkilemez)
+      await patchProjectBrandConfig(BRAND_STORE_CTX, rawSlug, { motionThemeId });
+
+      // 2) Eğer timeline.json varsa atomik olarak motionThemeId kaydet ve 11 şablon sahne ID'lerini topla
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      let templateMotionSceneIds: string[] = [];
+      let updatedTimeline = false;
+
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        const result = await withProjectTimelineLock(rawSlug, async () => {
+          const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+          freshTimeline.motionThemeId = motionThemeId;
+          const scenesArr = Array.isArray(freshTimeline.scenes)
+            ? (freshTimeline.scenes as Array<Record<string, unknown>>)
+            : [];
+          const ids: string[] = [];
+          for (const sc of scenesArr) {
+            if (!sc || typeof sc !== 'object') continue;
+            if (String(sc.mediaType || '').toLowerCase() !== 'motion_graphic') continue;
+            const ms =
+              sc.motionSpec && typeof sc.motionSpec === 'object'
+                ? (sc.motionSpec as Record<string, unknown>)
+                : {};
+            const tpl = String(ms.template || '').trim().toLowerCase();
+            if (tpl === 'custom_html') continue;
+            if (typeof sc.id === 'string' && sc.id.trim()) {
+              ids.push(sc.id.trim());
+            }
+          }
+          await writeJsonFileAtomic(timelinePath, freshTimeline);
+          return ids;
+        });
+        templateMotionSceneIds = result;
+        updatedTimeline = true;
+      }
+
+      const theme = resolveMotionTheme(motionThemeId);
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction(
+        'Tema Seçici',
+        `Proje broadcast teması güncellendi: ${theme.nameTr} (${motionThemeId})`,
+        {
+          projectSlug: rawSlug,
+          motionThemeId,
+          templateMotionCount: templateMotionSceneIds.length,
+        }
+      );
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        motionThemeId,
+        theme,
+        updatedTimeline,
+        templateMotionSceneIds,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Proje broadcast teması kaydedilemedi.';
       res.status(500).json({ error: msg });
     }
   });
@@ -30583,6 +30700,198 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Temiz medya sahneye atanamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.9.2: Lokal Ön-Tarama Tek-Tık Bölüm Kesimi Sessizlik Hizalama (0 Kota)
+  app.post('/api/qa/align-chapter-cut', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        projectSlug?: unknown;
+        sceneIndex?: unknown;
+        suggestedSec?: unknown;
+        currentCutSec?: unknown;
+        chapterTitle?: unknown;
+        issueId?: unknown;
+      };
+      const rawSlug = String(body.projectSlug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const sceneIndex = Number(body.sceneIndex);
+      if (!Number.isInteger(sceneIndex) || sceneIndex < 0) {
+        res.status(400).json({ error: 'Geçersiz sahne indeksi (sceneIndex).' });
+        return;
+      }
+
+      const rawSuggestedSec = Number(body.suggestedSec);
+      if (!Number.isFinite(rawSuggestedSec) || rawSuggestedSec < 0) {
+        res.status(400).json({ error: 'Geçersiz önerilen sessizlik saniyesi (suggestedSec).' });
+        return;
+      }
+
+      const currentCutSec = Number.isFinite(Number(body.currentCutSec))
+        ? Number(body.currentCutSec)
+        : undefined;
+      const chapterTitleHint =
+        typeof body.chapterTitle === 'string' ? body.chapterTitle.trim().slice(0, 200) : '';
+      const issueId =
+        typeof body.issueId === 'string' && body.issueId.trim().length <= 120
+          ? body.issueId.trim()
+          : '';
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı: projects/${rawSlug}` });
+        return;
+      }
+
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath || !fs.existsSync(timelinePath)) {
+        res.status(404).json({ error: 'Proje için timeline.json bulunamadı.' });
+        return;
+      }
+
+      const alignResult = await withProjectTimelineLock(rawSlug, async () => {
+        const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+        const freshScenes = Array.isArray(freshTimeline.scenes)
+          ? (freshTimeline.scenes as Array<Record<string, unknown>>)
+          : [];
+        const targetScene = freshScenes[sceneIndex];
+        if (!targetScene) {
+          throw new Error(`Sahne #${sceneIndex + 1} timeline.json içinde bulunamadı.`);
+        }
+
+        const oldStartSec = Number(targetScene.startSec) || 0;
+        const targetEndSec = Number(targetScene.endSec) || oldStartSec + (Number(targetScene.durationSec) || 4);
+        const prevScene = sceneIndex > 0 ? freshScenes[sceneIndex - 1] : null;
+        const prevStartSec = prevScene ? Number(prevScene.startSec) || 0 : 0;
+
+        const minAllowed = prevScene ? prevStartSec + 0.5 : 0;
+        const maxAllowed = Math.max(minAllowed, targetEndSec - 0.5);
+        const appliedSec = Math.round(Math.max(minAllowed, Math.min(maxAllowed, rawSuggestedSec)) * 100) / 100;
+
+        const updatedScenes: Array<Record<string, unknown>> = [];
+        if (prevScene) {
+          prevScene.endSec = appliedSec;
+          const prevDur = Math.max(0.5, Math.round((appliedSec - prevStartSec) * 100) / 100);
+          prevScene.durationSec = prevDur;
+          if (typeof prevScene.renderDurationSec === 'number') {
+            prevScene.renderDurationSec = prevDur;
+          }
+          updatedScenes.push(prevScene);
+        }
+
+        targetScene.startSec = appliedSec;
+        const nextDur = Math.max(0.5, Math.round((targetEndSec - appliedSec) * 100) / 100);
+        targetScene.durationSec = nextDur;
+        if (typeof targetScene.renderDurationSec === 'number') {
+          targetScene.renderDurationSec = nextDur;
+        }
+        updatedScenes.push(targetScene);
+
+        const chaptersArr = Array.isArray(freshTimeline.chapterTitles)
+          ? (freshTimeline.chapterTitles as Array<Record<string, unknown>>)
+          : [];
+        if (chaptersArr.length > 0) {
+          const refSec = currentCutSec ?? oldStartSec;
+          let matchedIdx = -1;
+          if (chapterTitleHint) {
+            const normHint = chapterTitleHint.toLocaleLowerCase('tr-TR');
+            matchedIdx = chaptersArr.findIndex(
+              (ch) => String(ch?.title || '').trim().toLocaleLowerCase('tr-TR') === normHint
+            );
+          }
+          if (matchedIdx < 0) {
+            let bestDelta = Infinity;
+            for (let ci = 0; ci < chaptersArr.length; ci++) {
+              const chSec = Number(chaptersArr[ci]?.startSec);
+              if (!Number.isFinite(chSec)) continue;
+              const delta = Math.abs(chSec - refSec);
+              if (delta < bestDelta && delta <= 8.0) {
+                bestDelta = delta;
+                matchedIdx = ci;
+              }
+            }
+          }
+          if (matchedIdx >= 0 && chaptersArr[matchedIdx]) {
+            chaptersArr[matchedIdx].startSec = appliedSec;
+          }
+        }
+
+        await writeJsonFileAtomic(timelinePath, freshTimeline);
+        return {
+          appliedSec,
+          previousSec: oldStartSec,
+          orderNumber:
+            typeof targetScene.orderNumber === 'number' ? targetScene.orderNumber : sceneIndex + 1,
+          chapterTitles: chaptersArr,
+          updatedScenes,
+        };
+      });
+
+      // QA raporundaki ilgili bulguyu çözülmüş (dismissed) işaretle
+      if (issueId) {
+        const qaReportPath = resolveSafePathWithin(projectDir, 'qa_audit_report.json');
+        if (qaReportPath && fs.existsSync(qaReportPath)) {
+          try {
+            const report = await readJsonWithRetry<Record<string, unknown>>(qaReportPath);
+            const issues = Array.isArray(report.issues)
+              ? (report.issues as Array<Record<string, unknown>>)
+              : [];
+            let changed = false;
+            for (const it of issues) {
+              if (it && String(it.id || '') === issueId) {
+                it.dismissed = true;
+                changed = true;
+              }
+            }
+            if (changed) {
+              const active = issues.filter((it) => !it?.dismissed);
+              const prevStats =
+                report.stats && typeof report.stats === 'object'
+                  ? (report.stats as Record<string, unknown>)
+                  : {};
+              report.stats = {
+                ...prevStats,
+                criticalCount: active.filter(
+                  (it) => it?.severity === 'critical' || it?.severity === 'high'
+                ).length,
+                warningCount: active.filter(
+                  (it) => it?.severity !== 'critical' && it?.severity !== 'high'
+                ).length,
+                dismissedCount: issues.filter((it) => Boolean(it?.dismissed)).length,
+              };
+              await writeJsonFileAtomic(qaReportPath, report);
+            }
+          } catch {
+            // QA raporu güncellenemese bile timeline.json zaten atomik kaydedildi
+          }
+        }
+      }
+
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction(
+        'QA Sessizliğe Hizala',
+        `Sahne #${alignResult.orderNumber} bölüm kesimi ${alignResult.previousSec.toFixed(2)}s → ${alignResult.appliedSec.toFixed(2)}s sessizlik vadisine hizalandı`,
+        { projectSlug: rawSlug, sceneIndex, appliedSec: alignResult.appliedSec }
+      );
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        sceneIndex,
+        orderNumber: alignResult.orderNumber,
+        previousSec: alignResult.previousSec,
+        appliedSec: alignResult.appliedSec,
+        chapterTitles: alignResult.chapterTitles,
+        updatedScenes: alignResult.updatedScenes,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bölüm kesimi sessizliğe hizalanamadı.';
       res.status(500).json({ error: msg });
     }
   });
