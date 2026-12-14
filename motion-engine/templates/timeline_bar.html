@@ -11,8 +11,8 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #070B13;
-    color: #F1F5F9;
+    background: var(--theme-bg, #070B13);
+    color: var(--theme-ink, #F1F5F9);
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -23,8 +23,8 @@
     height: 1080px;
     overflow: hidden;
     background:
-      radial-gradient(ellipse 80% 52% at 50% 54%, rgba(217, 155, 38, 0.10) 0%, rgba(13, 20, 34, 0.55) 58%, #06090F 100%),
-      linear-gradient(160deg, #0D1422 0%, #060A12 100%);
+      radial-gradient(ellipse 80% 52% at 50% 54%, color-mix(in srgb, var(--theme-accent, #D9A043) 12%, transparent) 0%, color-mix(in srgb, var(--theme-surface, #121824) 60%, transparent) 58%, var(--theme-bg, #06090F) 100%),
+      linear-gradient(160deg, var(--theme-surface, #0D1422) 0%, var(--theme-bg, #060A12) 100%);
   }
 
   /* v3: Optional blurred atmospheric background photo */

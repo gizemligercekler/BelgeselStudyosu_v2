@@ -11,8 +11,8 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #06080E;
-    color: #F8FAFC;
+    background: var(--theme-bg, #06080E);
+    color: var(--theme-ink, #F8FAFC);
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -22,7 +22,7 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #06080E;
+    background: var(--theme-bg, #06080E);
     perspective: 1500px;
   }
 
@@ -103,16 +103,19 @@
   /* v4.0-A: Ultra-clean, minimal top-right date/location tag (clear of bottom-left BÖLÜM & bottom-center subtitles) */
   .era-location-badge {
     position: absolute;
-    top: 44px;
+    top: 48px;
     right: 56px;
+    max-width: 640px;
+    overflow-wrap: break-word;
+    word-wrap: break-word;
     z-index: 16;
     display: inline-flex;
     align-items: center;
     gap: 8px;
     padding: 7px 14px;
     border-radius: 999px;
-    background: rgba(6, 10, 18, 0.56);
-    border: 1px solid rgba(242, 200, 106, 0.34);
+    background: color-mix(in srgb, var(--theme-surface, #121824) 76%, transparent);
+    border: 1px solid color-mix(in srgb, var(--theme-accent-2, #F2C86A) 42%, transparent);
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
@@ -746,13 +749,10 @@
         const scale = 1.055 + 0.068 * ep;
         rigEl.style.transform = `perspective(1400px) translate3d(${(-22 + 44 * ep).toFixed(2)}px, ${(10 - 18 * ep).toFixed(2)}px, 0) scale(${scale.toFixed(5)})`;
       }
-      // Subtle opening optical focus settle (Act 1: 1.6px -> 0px crisp focus)
-      const focusBlur = (1 - act1) * 1.6;
+      // Motion Engine v6.1: Zero-blur razor-sharp broadcast opening from frame 0
       const imgEl = document.getElementById("scenePhoto");
       if (imgEl && imgEl.classList.contains("is-ready")) {
-        imgEl.style.filter = focusBlur > 0.05
-          ? `contrast(1.06) saturate(1.03) brightness(0.93) blur(${focusBlur.toFixed(2)}px)`
-          : "contrast(1.06) saturate(1.03) brightness(0.93)";
+        imgEl.style.filter = "contrast(1.06) saturate(1.03) brightness(0.93)";
       }
     }
 

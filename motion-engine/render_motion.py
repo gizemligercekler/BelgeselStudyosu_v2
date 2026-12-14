@@ -513,6 +513,16 @@ class WindowsRenderAwakeGuard:
 
 ENGINE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ENGINE_DIR.parent
+if str(ENGINE_DIR) not in sys.path:
+    sys.path.insert(0, str(ENGINE_DIR))
+from motion_themes import (  # noqa: E402
+    DEFAULT_MOTION_THEME_ID,
+    MOTION_THEMES,
+    build_motion_theme_css,
+    resolve_motion_theme,
+    suggest_motion_theme_for_project,
+)
+
 TEMPLATES_DIR = ENGINE_DIR / "templates"
 BUILTIN_TEMPLATES = {
     "highlighter_doc",
@@ -535,6 +545,7 @@ CINEMA_V5_RUNTIME_JS_PATH = CINEMA_V5_DIR / "cinema_v5_runtime.js"
 CINEMA_V5_TEMPLATES_DIR = CINEMA_V5_DIR / "templates"
 CINEMA_V5_VERSION = "5.0.0"
 CINEMA_V6_VERSION = "6.0.0"
+MOTION_ENGINE_RELEASE = "6.1.0"
 
 PROTECTED_BRAND_TEMPLATES = frozenset({
     "brand_intro",
@@ -1570,9 +1581,11 @@ def compute_cinema_v5_cache_hash(
     is_custom_html: bool = True,
     template_name: str = "",
     duration_sec: float = 6.0,
+    theme_id: str | None = None,
 ) -> tuple[str, bool]:
     src = str(raw_html or "")
     dur = f"{float(duration_sec or 0.0):.3f}"
+    resolved_theme_id = resolve_motion_theme(theme_id)["id"]
     is_v5 = (not is_protected_brand_template(src, template_name)) and is_custom_html and is_cinema_v5_html(src)
     if is_v5:
         css, js = load_cinema_v5_assets()
@@ -1581,6 +1594,8 @@ def compute_cinema_v5_cache_hash(
         payload_obj: dict[str, Any] = {
             "engine": "cinema_v5",
             "version": CINEMA_V5_VERSION,
+            "engineRelease": MOTION_ENGINE_RELEASE,
+            "themeId": resolved_theme_id,
             "cssSha256": css_hash,
             "jsSha256": js_hash,
             "durationSec": dur,
@@ -1589,6 +1604,8 @@ def compute_cinema_v5_cache_hash(
     else:
         payload_obj = {
             "engine": "legacy",
+            "engineRelease": MOTION_ENGINE_RELEASE,
+            "themeId": resolved_theme_id,
             "durationSec": dur,
             "html": src,
         }
@@ -1596,6 +1613,33 @@ def compute_cinema_v5_cache_hash(
         json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return digest, is_v5
+
+
+def inject_motion_theme_inline(
+    raw_html: str,
+    theme_id: str | None = None,
+    *,
+    template_name: str = "",
+) -> str:
+    """
+    Injects Motion Engine v6.1 broadcast theme CSS variables & safe-area overflow shield.
+    - Strictly skips brand_intro, brand_outro, and youtube_cta_overlay.
+    - Idempotent: never double-injects when data-motion-theme="1" exists.
+    """
+    if not raw_html or not isinstance(raw_html, str):
+        return raw_html
+    if is_protected_brand_template(raw_html, template_name):
+        return raw_html
+    if re.search(r'data-motion-theme=["\']1["\']', raw_html, flags=re.IGNORECASE):
+        return raw_html
+    style_block = build_motion_theme_css(theme_id)
+    head_close = re.search(r"</head\s*>", raw_html, flags=re.IGNORECASE)
+    if head_close:
+        return raw_html[: head_close.start()] + "\n" + style_block + "\n" + raw_html[head_close.start() :]
+    body_open = re.search(r"<body\b[^>]*>", raw_html, flags=re.IGNORECASE)
+    if body_open:
+        return raw_html[: body_open.start()] + "\n" + style_block + "\n" + raw_html[body_open.start() :]
+    return style_block + "\n" + raw_html
 
 
 def inject_cinema_v5_inline(
@@ -1800,6 +1844,7 @@ def _render_html_to_mp4_core(
     is_custom_html: bool = False,
     scene_id_hint: str | None = None,
     check_visual_richness: bool = False,
+    theme_id: str | None = None,
 ) -> dict[str, Any]:
     """Core Playwright -> FFmpeg renderer. Raises on JS error or blank frame when `is_custom_html=True`."""
     if duration_sec <= 0:
@@ -1864,6 +1909,7 @@ def _render_html_to_mp4_core(
             "living_photo.html",
             "parallax_stage.html",
             "highlighter_doc.html",
+            "data_chart.html",
             "route_map.html",
             "timeline_bar.html",
             "split_compare.html",
@@ -1874,6 +1920,7 @@ def _render_html_to_mp4_core(
         }
         is_v5_template_file = html_path.parent.resolve() == CINEMA_V5_TEMPLATES_DIR.resolve()
         needs_inline_actors = is_custom_html or is_v5_template_file or html_path.name.lower() in inline_actor_templates
+        effective_theme_id = theme_id or str(payload.get("motionThemeId") or payload.get("themeId") or "").strip() or DEFAULT_MOTION_THEME_ID
         if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")
             if "{{SCENE_IMAGE}}" in raw_html:
@@ -1892,6 +1939,11 @@ def _render_html_to_mp4_core(
                 template_name=html_path.name,
                 is_custom_html=is_custom_html or is_v5_template_file,
             )
+            injected_html = inject_motion_theme_inline(
+                injected_html,
+                theme_id=effective_theme_id,
+                template_name=html_path.name,
+            )
             page.set_content(injected_html, wait_until="load", timeout=30_000)
             loaded_via_content = True
 
@@ -1899,14 +1951,18 @@ def _render_html_to_mp4_core(
             file_url = html_path.resolve().as_uri()
             page.goto(file_url, wait_until="load", timeout=30_000)
 
-        # Call optional initMotion(data) hook
+        # Call optional initMotion(data) hook + apply CinemaV6 runtime theme (skipping protected brand templates)
+        is_protected = is_protected_brand_template(template_name=html_path.name)
         page.evaluate(
-            """(d) => {
+            """([d, skipTheme]) => {
+                if (!skipTheme && window.CinemaV6 && typeof window.CinemaV6.applyTheme === 'function') {
+                    try { window.CinemaV6.applyTheme(d && (d.motionThemeId || d.themeId)); } catch (_) {}
+                }
                 if (typeof window.initMotion === 'function') {
                     window.initMotion(d);
                 }
             }""",
-            payload,
+            [payload, is_protected],
         )
 
         # Wait strictly for document.fonts.ready + every active <img> decode before frame 0
@@ -2124,6 +2180,7 @@ def render_html_to_mp4(
     search_dirs: list[Path] | None = None,
     extra_spec: dict[str, Any] | None = None,
     scene_id_hint: str | None = None,
+    theme_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Render a deterministic 1920x1080 30fps CFR MP4 from an HTML template using virtual time.
@@ -2141,6 +2198,17 @@ def render_html_to_mp4(
         template_name=None if is_custom_html else html_path.stem,
     )
 
+    resolved_theme = resolve_motion_theme(
+        theme_id
+        or (extra_spec.get("themeId") if isinstance(extra_spec, dict) else None)
+        or payload.get("motionThemeId")
+        or payload.get("themeId")
+    )
+    resolved_theme_id = resolved_theme["id"]
+    if not is_protected_brand_template(template_name=html_path.name):
+        payload["motionThemeId"] = resolved_theme_id
+        payload["motionTheme"] = resolved_theme
+
     tpl_stem = html_path.stem.lower()
     should_probe_builtin = (not is_custom_html) and (tpl_stem in RICHNESS_PROBED_TEMPLATES)
 
@@ -2153,6 +2221,7 @@ def render_html_to_mp4(
             out_path,
             is_custom_html=False,
             scene_id_hint=scene_id_hint,
+            theme_id=resolved_theme_id,
         )
 
     if not is_custom_html and should_probe_builtin:
@@ -2166,6 +2235,7 @@ def render_html_to_mp4(
                 is_custom_html=False,
                 scene_id_hint=scene_id_hint,
                 check_visual_richness=True,
+                theme_id=resolved_theme_id,
             )
         except Exception as flat_err:
             # v4.0-A Recovery: never emit a blank/flat pastel gradient screen!
@@ -2201,6 +2271,7 @@ def render_html_to_mp4(
                 is_custom_html=False,
                 scene_id_hint=scene_id_hint,
                 check_visual_richness=False,
+                theme_id=resolved_theme_id,
             )
             result["fallbackTemplate"] = fallback_tpl
             result["fallbackReason"] = str(flat_err)
@@ -2215,6 +2286,7 @@ def render_html_to_mp4(
             out_path,
             is_custom_html=True,
             scene_id_hint=scene_id_hint,
+            theme_id=resolved_theme_id,
         )
     except Exception as custom_err:
         has_scene_img = bool(
@@ -2239,6 +2311,7 @@ def render_html_to_mp4(
             out_path,
             is_custom_html=False,
             scene_id_hint=scene_id_hint,
+            theme_id=resolved_theme_id,
         )
         result["fallbackTemplate"] = fallback_tpl
         result["fallbackReason"] = str(custom_err)
@@ -2272,6 +2345,7 @@ def run_single_mode(args: argparse.Namespace) -> int:
     html_path = resolve_template_html(args.template, args.custom_html)
     out_path = Path(args.out).resolve()
     duration_sec = float(args.duration)
+    cli_theme = getattr(args, "theme", None) or data.get("motionThemeId") or data.get("themeId")
 
     with sync_playwright() as p:
         browser = launch_browser(p)
@@ -2284,6 +2358,7 @@ def run_single_mode(args: argparse.Namespace) -> int:
                 out_path,
                 is_custom_html=is_custom,
                 search_dirs=search_dirs,
+                theme_id=cli_theme,
             )
         finally:
             browser.close()
@@ -2370,7 +2445,27 @@ def run_batch_mode(args: argparse.Namespace) -> int:
         safe_log("INFO", "No matching motion_graphic scenes found in timeline.json.")
         return 0
 
-    safe_log("INFO", f"Found {len(targets)} motion_graphic scene(s) to process in {project_dir.name}.")
+    brand_pkg = timeline.get("brandPackaging") if isinstance(timeline.get("brandPackaging"), dict) else {}
+    era_anchor = timeline.get("eraAnchor") if isinstance(timeline.get("eraAnchor"), dict) else {}
+    explicit_project_theme = (
+        getattr(args, "theme", None)
+        or timeline.get("motionThemeId")
+        or brand_pkg.get("motionThemeId")
+        or studio_flow.get("motionThemeId")
+    )
+    if explicit_project_theme and str(explicit_project_theme).strip().lower() in MOTION_THEMES:
+        project_theme_id = resolve_motion_theme(explicit_project_theme)["id"]
+    else:
+        project_theme_id = suggest_motion_theme_for_project(
+            str(timeline.get("projectTitle") or timeline.get("title") or project_dir.name or ""),
+            str(timeline.get("topic") or timeline.get("subtitle") or ""),
+            str(era_anchor.get("eraName") or era_anchor.get("period") or timeline.get("era") or ""),
+        )
+
+    safe_log(
+        "INFO",
+        f"Found {len(targets)} motion_graphic scene(s) to process in {project_dir.name} (theme={project_theme_id}).",
+    )
 
     rendered_count = 0
     skipped_count = 0
@@ -2391,6 +2486,12 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                 template_name = str(motion_spec.get("template") or "highlighter_doc").strip()
                 raw_data = motion_spec.get("data") if isinstance(motion_spec.get("data"), dict) else {}
                 data = dict(raw_data)
+                scene_theme_id = resolve_motion_theme(
+                    motion_spec.get("themeId")
+                    or data.get("motionThemeId")
+                    or data.get("themeId")
+                    or project_theme_id
+                )["id"]
                 # v4.0-A: Auto-recover scene's own real image if template expects an image and data.imagePath is empty
                 if not data.get("imagePath") and not data.get("backgroundImage"):
                     for img_cand_key in ("motionBackdropImagePath", "backdropImagePath", "imagePath", "filename"):
@@ -2437,6 +2538,7 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                             is_custom_html=True,
                             template_name=cand_html_path.name,
                             duration_sec=render_dur,
+                            theme_id=scene_theme_id,
                         )
                         if cand_is_v5 and v5_sidecar.read_text(encoding="utf-8").strip() != expected_hash:
                             v5_cache_stale = True
@@ -2503,7 +2605,7 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                         browser = launch_browser(p)
                     safe_log(
                         "INFO",
-                        f"Scene #{order_num:02d}: rendering {html_path.name} ({render_dur:.2f}s -> {rel_path})...",
+                        f"Scene #{order_num:02d}: rendering {html_path.name} ({render_dur:.2f}s -> {rel_path}, theme={scene_theme_id})...",
                     )
                     try:
                         render_res = render_html_to_mp4(
@@ -2516,6 +2618,7 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                             search_dirs=[project_dir, project_dir / "media"],
                             extra_spec=motion_spec,
                             scene_id_hint=str(sc.get("id") or f"scene_{order_num}"),
+                            theme_id=scene_theme_id,
                         )
                         actual_out = Path(str(render_res.get("outPath") or out_path)).resolve()
                         if actual_out.name != filename:
@@ -2529,6 +2632,7 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                                     is_custom_html=True,
                                     template_name=html_path.name,
                                     duration_sec=render_dur,
+                                    theme_id=scene_theme_id,
                                 )
                                 if rendered_is_v5:
                                     sidecar_out = actual_out.parent / f".{actual_out.stem}.cv5.sha256"
@@ -2610,6 +2714,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scene-id", type=str, default=None, help="Optional scene id or orderNumber filter (batch mode)")
     parser.add_argument("--no-timeline-write", action="store_true", help="Do not mutate --timeline on disk (parallel worker safe mode)")
     parser.add_argument("--result-json", type=str, default=None, help="Optional isolated JSON path to write rendered scene metadata")
+    parser.add_argument(
+        "--theme",
+        type=str,
+        default=None,
+        help="Motion Engine v6.1 broadcast theme ID (gold_obsidian, terracotta_sand, slate_silver, emerald_papyrus, royal_copper)",
+    )
     parser.add_argument("--force", action="store_true", help="Re-render existing motion MP4 files in batch mode")
     return parser
 

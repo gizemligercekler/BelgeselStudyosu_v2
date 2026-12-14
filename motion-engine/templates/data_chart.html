@@ -9,8 +9,8 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #070B13;
-    color: #F1F5F9;
+    background: var(--theme-bg, #070B13);
+    color: var(--theme-ink, #F1F5F9);
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -24,8 +24,8 @@
     flex-direction: column;
     justify-content: space-between;
     background:
-      radial-gradient(ellipse 72% 58% at 50% 42%, rgba(217, 155, 38, 0.09) 0%, rgba(12, 18, 30, 0.55) 55%, #06090F 100%),
-      linear-gradient(160deg, #0D1422 0%, #070B13 100%);
+      radial-gradient(ellipse 72% 58% at 50% 42%, color-mix(in srgb, var(--theme-accent, #D9A043) 12%, transparent) 0%, color-mix(in srgb, var(--theme-surface, #121824) 60%, transparent) 55%, var(--theme-bg, #06090F) 100%),
+      linear-gradient(160deg, var(--theme-surface, #0D1422) 0%, var(--theme-bg, #070B13) 100%);
     overflow: hidden;
   }
 
@@ -86,6 +86,8 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    max-width: 1320px;
+    overflow-wrap: break-word;
   }
 
   .eyebrow {
@@ -96,7 +98,7 @@
     font-weight: 700;
     letter-spacing: 0.2em;
     text-transform: uppercase;
-    color: #E3AA3B;
+    color: var(--theme-accent-2, #E3AA3B);
   }
   .eyebrow-bar {
     width: 34px;

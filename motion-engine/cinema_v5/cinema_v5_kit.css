@@ -6,16 +6,26 @@
  * ============================================================================ */
 
 :root {
-  --cv5-bg-obsidian: #080b11;
-  --cv5-bg-slate: #111824;
-  --cv5-bg-parchment: #1a1510;
-  --cv5-bg-surface: rgba(12, 16, 24, 0.78);
-  --cv5-bg-surface-strong: rgba(10, 13, 20, 0.88);
-  --cv5-ink-primary: #f4eee1;
-  --cv5-ink-secondary: #c4bba8;
-  --cv5-ink-muted: #8a8274;
-  --cv5-accent: #d9a043;
-  --cv5-accent-bright: #f5cd78;
+  /* Motion Engine v6.1 Broadcast Theme Variables (overridden per project theme) */
+  --theme-bg: #080B11;
+  --theme-surface: #121824;
+  --theme-accent: #D9A043;
+  --theme-accent-2: #F5CD78;
+  --theme-paper: #1A1510;
+  --theme-ink: #F4EEE1;
+  --theme-muted: #9E9484;
+  --theme-glow: #E8B85C;
+
+  --cv5-bg-obsidian: var(--theme-bg, #080B11);
+  --cv5-bg-slate: var(--theme-surface, #121824);
+  --cv5-bg-parchment: var(--theme-paper, #1A1510);
+  --cv5-bg-surface: rgba(12, 16, 24, 0.82);
+  --cv5-bg-surface-strong: rgba(10, 13, 20, 0.90);
+  --cv5-ink-primary: var(--theme-ink, #F4EEE1);
+  --cv5-ink-secondary: #C4BBA8;
+  --cv5-ink-muted: var(--theme-muted, #9E9484);
+  --cv5-accent: var(--theme-accent, #D9A043);
+  --cv5-accent-bright: var(--theme-accent-2, #F5CD78);
   --cv5-accent-copper: #c87643;
   --cv5-accent-crimson: #b83d3d;
   --cv5-hairline: rgba(217, 160, 67, 0.36);
@@ -29,7 +39,7 @@
   --cv5-cam-x: 0px;
   --cv5-cam-y: 0px;
   --cv5-cam-scale: 1;
-  --cv5-rack-bg-blur: 0.5px;
+  --cv5-rack-bg-blur: 0px;
   --cv5-rack-fg-blur: 0px;
   --cv5-light-x: 0px;
   --cv5-light-opacity: 0.22;
@@ -132,16 +142,16 @@
 }
 
 /* ---------------------------------------------------------------------------
- * 3. Optical Depth of Field (Rack-Focus)
+ * 3. Optical Depth of Field (v6.1: Crisp 0px Opening — Zero Foreground Blur)
  * --------------------------------------------------------------------------- */
 .cv5-rack-bg {
-  filter: blur(var(--cv5-rack-bg-blur, calc(var(--cv5-p, 0) * 4.2px)));
+  filter: blur(var(--cv5-rack-bg-blur, 0px));
   will-change: filter, transform;
 }
 
 .cv5-rack-fg {
-  filter: blur(var(--cv5-rack-fg-blur, calc((1 - var(--cv5-p, 0)) * 2.6px)));
-  will-change: filter, transform;
+  filter: none;
+  will-change: transform, opacity;
 }
 
 /* ---------------------------------------------------------------------------
@@ -314,6 +324,9 @@
   flex-direction: column;
   justify-content: space-between;
   overflow: hidden;
+  box-sizing: border-box;
+  max-width: calc(1920px - 96px);
+  max-height: calc(1080px - 96px);
 }
 
 .cv5-eyebrow {
@@ -326,6 +339,9 @@
   letter-spacing: 0.22em;
   text-transform: uppercase;
   color: var(--cv5-accent-bright);
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
 }
 
 .cv5-eyebrow::before {
@@ -345,6 +361,9 @@
   letter-spacing: -0.015em;
   color: var(--cv5-ink-primary);
   text-shadow: 0 6px 26px rgba(0, 0, 0, 0.72);
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
 }
 
 .cv5-subtitle {
@@ -354,7 +373,9 @@
   font-weight: 400;
   line-height: 1.44;
   color: var(--cv5-ink-secondary);
-  max-width: 920px;
+  max-width: min(920px, 100%);
+  overflow-wrap: break-word;
+  word-wrap: break-word;
 }
 
 .cv5-editorial-card {
@@ -365,6 +386,10 @@
   -webkit-backdrop-filter: blur(12px);
   padding: 26px 30px;
   color: var(--cv5-ink-primary);
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
 }
 
 .cv5-divider {

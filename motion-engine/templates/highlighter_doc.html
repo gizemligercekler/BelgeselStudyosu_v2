@@ -11,7 +11,8 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #060910;
+    background: var(--theme-bg, #060910);
+    color: var(--theme-ink, #F4EEE1);
     font-family: Georgia, "Times New Roman", "Palatino Linotype", serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -20,13 +21,14 @@
     position: relative;
     width: 1920px;
     height: 1080px;
+    padding: 48px;
     display: flex;
     align-items: center;
     justify-content: center;
     overflow: hidden;
     background:
-      radial-gradient(ellipse 72% 64% at 50% 46%, rgba(217, 155, 38, 0.13) 0%, rgba(15, 21, 33, 0.6) 52%, #05080E 100%),
-      linear-gradient(150deg, #0D131F 0%, #060910 100%);
+      radial-gradient(ellipse 72% 64% at 50% 46%, color-mix(in srgb, var(--theme-accent, #D9A043) 14%, transparent) 0%, color-mix(in srgb, var(--theme-surface, #121824) 64%, transparent) 52%, var(--theme-bg, #05080E) 100%),
+      linear-gradient(150deg, var(--theme-surface, #0D131F) 0%, var(--theme-bg, #060910) 100%);
   }
 
   .stage.theme-archive_light {
@@ -1287,10 +1289,9 @@
         el.style.opacity = finalOp.toFixed(4);
       } else {
         const dy = (1 - wp) * 14;
-        const blurPx = (1 - wp) * 2.6;
         el.style.opacity = finalOp.toFixed(4);
         el.style.transform = wp >= 0.999 ? "none" : `translate3d(0, ${dy.toFixed(2)}px, 0)`;
-        el.style.filter = blurPx > 0.08 ? `blur(${blurPx.toFixed(2)}px)` : "none";
+        el.style.filter = "none";
       }
     }
 

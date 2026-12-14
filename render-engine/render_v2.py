@@ -1419,6 +1419,206 @@ def snap_split_to_silence_valley(
     }
 
 
+_SILENCE_START_RE = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
+
+
+def snap_chapter_cut_to_silence_valley(
+    audio_path: Path | str | None,
+    target_sec: float,
+    window_sec: float = 2.5,
+    min_silence_dur: float = 0.25,
+    noise_db: float = -32.0,
+    *,
+    min_t: float = 0.0,
+    max_t: float | None = None,
+    safe_margin_sec: float = 0.12,
+    ffmpeg_bin: str | None = None,
+) -> dict:
+    """
+    v4.9.2 0-Kelime-Kesme Bölüm Nefesi Çapası (0-LLM, FFmpeg silencedetect).
+
+    Scans `[max(0, target_sec - window_sec), target_sec + window_sec]` (clamped to
+    `[min_t, max_t]`) with FFmpeg `silencedetect`:
+      - If `target_sec` is already safely inside a detected silence interval with at
+        least `safe_margin_sec` (default 0.12s) clearance on both sides, preserves it.
+      - If `target_sec` falls inside active speech / mid-word, snaps to the exact
+        midpoint (`silence_mid`) of the best (longest/closest) real silence valley in
+        the window and logs `[CHAPTER-SNAP] Kelime ortası kesim önlendi: ...`.
+      - If the audio file is inaccessible or no silence exists in the window, safely
+        returns `target_sec` unchanged (never crashes).
+    """
+    try:
+        raw_target = float(target_sec)
+        safe_target = max(0.0, raw_target) if math.isfinite(raw_target) else 0.0
+    except (TypeError, ValueError):
+        safe_target = 0.0
+
+    def _unchanged(reason: str, silences: list[tuple[float, float]] | None = None) -> dict:
+        return {
+            "target_sec": safe_target,
+            "snapped_sec": safe_target,
+            "target_t": safe_target,
+            "snapped_t": safe_target,
+            "delta_sec": 0.0,
+            "snapped": False,
+            "reason": reason,
+            "valley": None,
+            "silences": list(silences or []),
+        }
+
+    if audio_path is None:
+        return _unchanged("audio_unavailable")
+    try:
+        audio_p = Path(audio_path)
+        if not audio_p.is_file() or audio_p.stat().st_size <= 0:
+            return _unchanged("audio_unavailable")
+    except OSError:
+        return _unchanged("audio_unavailable")
+
+    safe_window = max(0.10, float(window_sec))
+    safe_min_dur = max(0.05, float(min_silence_dur))
+    safe_margin = max(0.0, float(safe_margin_sec))
+    safe_noise_db = float(noise_db)
+    lo_t = max(0.0, float(min_t) if min_t is not None else 0.0, safe_target - safe_window)
+    hi_t = safe_target + safe_window
+    if max_t is not None and math.isfinite(float(max_t)):
+        hi_t = min(hi_t, float(max_t))
+    if hi_t <= lo_t + 0.05:
+        return _unchanged("window_too_narrow")
+
+    eff_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not eff_ffmpeg:
+        try:
+            eff_ffmpeg, _ = check_ffmpeg()
+        except SystemExit:
+            return _unchanged("ffmpeg_unavailable")
+
+    pre_seek = max(0.0, lo_t - 0.5)
+    fine_seek = max(0.0, lo_t - pre_seek)
+    read_dur = max(0.05, hi_t - lo_t)
+    filter_chain = (
+        f"atrim=start={fine_seek:.6f}:duration={read_dur:.6f},"
+        f"asetpts=PTS-STARTPTS,"
+        f"silencedetect=noise={safe_noise_db:g}dB:d={safe_min_dur:g}"
+    )
+    cmd = [
+        eff_ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel", "info",
+        "-ss", f"{pre_seek:.6f}",
+        "-i", str(audio_p),
+        "-vn",
+        "-af", filter_chain,
+        "-f", "null",
+        "-",
+    ]
+
+    stderr_text = ""
+    try:
+        with tempfile.TemporaryFile(mode="w+b") as err_tmp:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_tmp,
+                check=False,
+                timeout=DEFAULT_FFPROBE_TIMEOUT_SEC,
+                **get_subprocess_priority_kwargs(),
+            )
+            err_tmp.seek(0)
+            stderr_text = err_tmp.read().decode("utf-8", errors="replace")
+            if proc.returncode != 0 and "silence_start" not in stderr_text:
+                return _unchanged("ffmpeg_error")
+    except Exception:
+        return _unchanged("ffmpeg_error")
+
+    intervals: list[tuple[float, float]] = []
+    cur_start: float | None = None
+    for line in stderr_text.splitlines():
+        m_start = _SILENCE_START_RE.search(line)
+        if m_start:
+            try:
+                cur_start = max(0.0, float(m_start.group(1)))
+            except ValueError:
+                cur_start = None
+            continue
+        m_end = _SILENCE_END_RE.search(line)
+        if m_end:
+            try:
+                end_local = min(read_dur, max(0.0, float(m_end.group(1))))
+            except ValueError:
+                continue
+            start_local = cur_start if cur_start is not None else 0.0
+            if end_local > start_local:
+                abs_s = max(lo_t, lo_t + start_local)
+                abs_e = min(hi_t, lo_t + end_local)
+                if (abs_e - abs_s) >= max(0.05, safe_min_dur - 0.02):
+                    intervals.append((abs_s, abs_e))
+            cur_start = None
+
+    if cur_start is not None:
+        abs_s = max(lo_t, lo_t + cur_start)
+        abs_e = hi_t
+        if (abs_e - abs_s) >= max(0.05, safe_min_dur - 0.02):
+            intervals.append((abs_s, abs_e))
+
+    if not intervals:
+        return _unchanged("no_silence_found")
+
+    # If target_sec is already safely inside a silence interval with >= safe_margin_sec clearance, keep it.
+    for s_start, s_end in intervals:
+        if (s_start + safe_margin) <= safe_target <= (s_end - safe_margin):
+            return {
+                "target_sec": safe_target,
+                "snapped_sec": safe_target,
+                "target_t": safe_target,
+                "snapped_t": safe_target,
+                "delta_sec": 0.0,
+                "snapped": False,
+                "reason": "already_in_silence",
+                "valley": (s_start, s_end),
+                "silences": intervals,
+            }
+
+    # Pick the best real silence valley: strongly rewards longer true pauses while staying near target_sec.
+    def _valley_score(iv: tuple[float, float]) -> tuple[float, float]:
+        s_start, s_end = iv
+        dur = max(0.0, s_end - s_start)
+        mid = 0.5 * (s_start + s_end)
+        dist = abs(mid - safe_target)
+        # Mild tie-break bonus for valleys immediately preceding target_sec (before new chapter speech)
+        before_bonus = 0.06 if mid <= safe_target else 0.0
+        score = min(dur, 2.5) * 1.5 - dist * 0.75 + before_bonus
+        return (score, -dist)
+
+    best_start, best_end = max(intervals, key=_valley_score)
+    best_dur = max(0.0, best_end - best_start)
+    snapped_sec = max(lo_t, min(hi_t, 0.5 * (best_start + best_end)))
+    did_snap = abs(snapped_sec - safe_target) >= 0.005
+
+    if did_snap:
+        print(
+            f"[CHAPTER-SNAP] Kelime ortası kesim önlendi: {safe_target:.2f}s -> {snapped_sec:.2f}s "
+            f"(vadi={best_start:.2f}s..{best_end:.2f}s, sure={best_dur:.2f}s)",
+            flush=True,
+        )
+
+    return {
+        "target_sec": safe_target,
+        "snapped_sec": snapped_sec,
+        "target_t": safe_target,
+        "snapped_t": snapped_sec,
+        "delta_sec": snapped_sec - safe_target,
+        "snapped": did_snap,
+        "reason": "snapped_to_valley" if did_snap else "already_in_silence",
+        "valley": (best_start, best_end),
+        "silences": intervals,
+    }
+
+
+
 # ---------------------------------------------------------------------------
 # v4.4-A / v4.4-D: Spoken-Heading Chapter Pause Alignment (Universal, 0 LLM)
 # ---------------------------------------------------------------------------
@@ -3320,9 +3520,10 @@ def compute_zero_drift_transition_plan(
                 split_roles.setdefault(ch_idx, []).append("chapter_pause")
 
         for b_idx in sorted(split_roles.keys()):
-            if b_idx in aligned_chapter_boundaries:
-                continue
             roles = split_roles[b_idx]
+            is_chapter_role = "chapter_pause" in roles
+            if (b_idx in aligned_chapter_boundaries) and (not is_chapter_role):
+                continue
             old_f = orig_boundary_frames[b_idx]
             target_t = old_f / float(safe_fps)
             prev_len_f = orig_boundary_frames[b_idx] - orig_boundary_frames[b_idx - 1]
@@ -3330,26 +3531,64 @@ def compute_zero_drift_transition_plan(
             min_scene_f = max(2, min(int(round(0.5 * safe_fps)), prev_len_f // 2, next_len_f // 2))
             min_f_bound = orig_boundary_frames[b_idx - 1] + min_scene_f
             max_f_bound = orig_boundary_frames[b_idx + 1] - min_scene_f
-            if "chapter_pause" in roles:
+            if is_chapter_role:
                 min_f_bound = max(min_f_bound, int(math.ceil(1.05 * safe_fps)))
             if max_f_bound <= min_f_bound + 2:
                 continue
 
-            snap_res = snap_split_to_silence_valley(
-                audio_path=audio_path,
-                target_t=target_t,
-                window_sec=silence_snap_window_sec,
-                min_t=max(0.5, min_f_bound / float(safe_fps)),
-                max_t=max_f_bound / float(safe_fps),
-                ffmpeg_bin=ffmpeg_bin,
-            )
-            snapped_raw_t = float(snap_res["snapped_t"])
+            min_bound_sec = max(0.5, min_f_bound / float(safe_fps))
+            max_bound_sec = max_f_bound / float(safe_fps)
+            rms_before_db = -120.0
+            rms_after_db = -120.0
+
+            if is_chapter_role:
+                # v4.9.2: FFmpeg silencedetect 0-Kelime-Kesme Bölüm Nefesi Çapası (±2.5s)
+                ch_snap = snap_chapter_cut_to_silence_valley(
+                    audio_path=audio_path,
+                    target_sec=target_t,
+                    window_sec=max(2.5, float(silence_snap_window_sec)),
+                    min_silence_dur=0.25,
+                    noise_db=-32.0,
+                    min_t=max(1.05, min_bound_sec),
+                    max_t=max_bound_sec,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                if ch_snap["snapped"] or ch_snap["reason"] == "already_in_silence" or b_idx in aligned_chapter_boundaries:
+                    snapped_raw_t = float(ch_snap["snapped_sec"])
+                else:
+                    # Fallback for sub-250ms inter-word dips when silencedetect finds no >=0.25s silence
+                    snap_res = snap_split_to_silence_valley(
+                        audio_path=audio_path,
+                        target_t=target_t,
+                        window_sec=silence_snap_window_sec,
+                        min_t=min_bound_sec,
+                        max_t=max_bound_sec,
+                        ffmpeg_bin=ffmpeg_bin,
+                    )
+                    snapped_raw_t = float(snap_res["snapped_t"])
+                    rms_before_db = float(snap_res["rms_before_db"])
+                    rms_after_db = float(snap_res["rms_after_db"])
+            else:
+                snap_res = snap_split_to_silence_valley(
+                    audio_path=audio_path,
+                    target_t=target_t,
+                    window_sec=silence_snap_window_sec,
+                    min_t=min_bound_sec,
+                    max_t=max_bound_sec,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                snapped_raw_t = float(snap_res["snapped_t"])
+                rms_before_db = float(snap_res["rms_before_db"])
+                rms_after_db = float(snap_res["rms_after_db"])
+
             new_f = max(min_f_bound, min(max_f_bound, int(round(snapped_raw_t * safe_fps))))
             snapped_frame_t = new_f / float(safe_fps)
             if new_f != old_f:
                 orig_boundary_frames[b_idx] = new_f
                 orig_timeline_frames[b_idx - 1] = orig_boundary_frames[b_idx] - orig_boundary_frames[b_idx - 1]
                 orig_timeline_frames[b_idx] = orig_boundary_frames[b_idx + 1] - orig_boundary_frames[b_idx]
+                if b_idx in aligned_chapter_meta_by_boundary:
+                    aligned_chapter_meta_by_boundary[b_idx]["valley_t"] = snapped_frame_t
 
             silence_snap_events.append({
                 "boundary_index": b_idx,
@@ -3358,8 +3597,8 @@ def compute_zero_drift_transition_plan(
                 "target_t": target_t,
                 "snapped_t": snapped_frame_t,
                 "delta_sec": snapped_frame_t - target_t,
-                "rms_before_db": float(snap_res["rms_before_db"]),
-                "rms_after_db": float(snap_res["rms_after_db"]),
+                "rms_before_db": rms_before_db,
+                "rms_after_db": rms_after_db,
                 "snapped": new_f != old_f,
             })
 

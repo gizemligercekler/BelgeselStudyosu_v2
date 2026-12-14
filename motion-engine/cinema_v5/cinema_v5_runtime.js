@@ -133,29 +133,51 @@
     return dec > 0 ? sign + intPart + "," + parts[1] : sign + intPart;
   }
 
-  /* Smooth editorial countUp helper for numeric years, distances, and statistics */
-  function countUp(t, start, end, fromVal, toVal, formatter) {
+  /* Smooth editorial countUp helper for numeric years, distances, and statistics.
+   * v6.1: Defaults to decimals = 0 (strict Math.round) so raw floating-point tails
+   * like "M.Ö. 1399.788843551976" are NEVER emitted — even when a custom formatter
+   * concatenates the value directly (e.g. (v) => "M.Ö. " + v).
+   */
+  function countUp(t, start, end, fromVal, toVal, formatter, decimals) {
     var fromN = parseNum(fromVal, 0);
     var toN = parseNum(toVal, 0);
     var k = beat(t, start, end, easeOutExpo);
-    var cur = lerp(fromN, toN, k);
-    if (typeof formatter === "function") {
-      return String(formatter(cur, k));
+    var rawCur = k >= 0.999 ? toN : lerp(fromN, toN, k);
+
+    var dec = 0;
+    var fmt = formatter;
+    if (typeof formatter === "number" && Number.isFinite(formatter)) {
+      dec = Math.max(0, Math.min(6, Math.floor(formatter)));
+      fmt = undefined;
+    } else if (typeof decimals === "number" && Number.isFinite(decimals)) {
+      dec = Math.max(0, Math.min(6, Math.floor(decimals)));
+    } else if (typeof formatter === "string") {
+      if (formatter === "tr-1" || formatter === "dec-1") dec = 1;
+      else if (formatter === "tr-2" || formatter === "dec-2") dec = 2;
     }
-    if (typeof formatter === "string" && formatter) {
-      if (formatter === "tr" || formatter === "tr-int") {
-        return formatNumber(Math.round(cur), 0);
-      }
-      if (formatter === "tr-1") {
-        return formatNumber(cur, 1);
-      }
-      if (formatter === "int") {
-        return String(Math.round(cur));
-      }
-      return formatNumber(Math.round(cur), 0) + formatter;
+
+    var safeCur = dec > 0 ? Number(rawCur.toFixed(dec)) : Math.round(rawCur);
+    if (safeCur === 0) safeCur = 0; // avoid -0
+
+    if (typeof fmt === "function") {
+      return String(fmt(safeCur, k));
     }
-    var bothInt = Math.floor(fromN) === fromN && Math.floor(toN) === toN;
-    return bothInt ? String(Math.round(cur)) : cur.toFixed(1);
+    if (typeof fmt === "string" && fmt) {
+      if (fmt === "tr" || fmt === "tr-int") {
+        return formatNumber(Math.round(rawCur), 0);
+      }
+      if (fmt === "tr-1") {
+        return formatNumber(rawCur, 1);
+      }
+      if (fmt === "tr-2") {
+        return formatNumber(rawCur, 2);
+      }
+      if (fmt === "int") {
+        return String(Math.round(rawCur));
+      }
+      return formatNumber(Math.round(rawCur), 0) + fmt;
+    }
+    return dec > 0 ? safeCur.toFixed(dec) : String(Math.round(safeCur));
   }
 
   /* --------------------------------------------------------------------------
@@ -555,11 +577,109 @@
   }
 
   /* --------------------------------------------------------------------------
-   * 5. Expose Global window.CinemaV6 API
+   * 5. Motion Engine v6.1 — 5 Broadcast Theme Palettes & Expose window.CinemaV6
    * -------------------------------------------------------------------------- */
+  var BROADCAST_THEMES = {
+    gold_obsidian: {
+      id: "gold_obsidian",
+      nameTr: "Antik Altın & Obsidyen",
+      bg: "#080B11",
+      surface: "#121824",
+      accent: "#D9A043",
+      accent2: "#F5CD78",
+      paper: "#1A1510",
+      ink: "#F4EEE1",
+      muted: "#9E9484",
+      glow: "#E8B85C",
+    },
+    terracotta_sand: {
+      id: "terracotta_sand",
+      nameTr: "Kızıl Terracotta & Kumtaşı",
+      bg: "#120B09",
+      surface: "#211511",
+      accent: "#C95D3A",
+      accent2: "#E9A678",
+      paper: "#261A14",
+      ink: "#F6ECE2",
+      muted: "#B29A8C",
+      glow: "#E07A52",
+    },
+    slate_silver: {
+      id: "slate_silver",
+      nameTr: "Soğuk Arduvaz & Gümüş",
+      bg: "#0A0F16",
+      surface: "#151E2B",
+      accent: "#8FA8C8",
+      accent2: "#C8D8EC",
+      paper: "#1A222E",
+      ink: "#EEF3F9",
+      muted: "#8E9CAE",
+      glow: "#A9C2E0",
+    },
+    emerald_papyrus: {
+      id: "emerald_papyrus",
+      nameTr: "Zümrüt & Papirüs",
+      bg: "#081210",
+      surface: "#11221E",
+      accent: "#2E9E7A",
+      accent2: "#7AD4B4",
+      paper: "#1B231D",
+      ink: "#EEF5F0",
+      muted: "#8FA89D",
+      glow: "#49BA94",
+    },
+    royal_copper: {
+      id: "royal_copper",
+      nameTr: "Kraliyet Laciverti & Bakır",
+      bg: "#0A0E1B",
+      surface: "#141B30",
+      accent: "#C87643",
+      accent2: "#E8A87C",
+      paper: "#1C1924",
+      ink: "#F4EFE6",
+      muted: "#9A98AC",
+      glow: "#DC8D59",
+    },
+  };
+
+  function getTheme(themeId) {
+    var key = String(themeId || "gold_obsidian").trim().toLowerCase();
+    return BROADCAST_THEMES[key] || BROADCAST_THEMES.gold_obsidian;
+  }
+
+  function applyTheme(themeIdOrObj) {
+    var pal =
+      themeIdOrObj && typeof themeIdOrObj === "object" && themeIdOrObj.bg
+        ? themeIdOrObj
+        : getTheme(themeIdOrObj);
+    if (typeof document !== "undefined" && document.documentElement && document.documentElement.style) {
+      var st = document.documentElement.style;
+      st.setProperty("--theme-bg", pal.bg);
+      st.setProperty("--theme-surface", pal.surface);
+      st.setProperty("--theme-accent", pal.accent);
+      st.setProperty("--theme-accent-2", pal.accent2);
+      st.setProperty("--theme-paper", pal.paper);
+      st.setProperty("--theme-ink", pal.ink);
+      st.setProperty("--theme-muted", pal.muted);
+      st.setProperty("--theme-glow", pal.glow);
+      st.setProperty("--cv5-bg-obsidian", pal.bg);
+      st.setProperty("--cv5-bg-slate", pal.surface);
+      st.setProperty("--cv5-bg-parchment", pal.paper);
+      st.setProperty("--cv5-accent", pal.accent);
+      st.setProperty("--cv5-accent-bright", pal.accent2);
+      st.setProperty("--cv5-ink-primary", pal.ink);
+      st.setProperty("--cv5-ink-muted", pal.muted);
+    }
+    return pal;
+  }
+
   var CinemaV6 = {
     version: "6.0.0",
+    engineRelease: "6.1.0",
     v5Version: "5.0.0",
+    themes: BROADCAST_THEMES,
+    getTheme: getTheme,
+    applyTheme: applyTheme,
     clamp01: clamp01,
     lerp: lerp,
     smoothstep: smoothstep,
@@ -580,26 +700,23 @@
   window.CinemaV6 = CinemaV6;
 
   /* --------------------------------------------------------------------------
-   * 6. Cinema v5 Optical, Parallax, Rack-Focus & Dust Frame Driver
+   * 6. Cinema v5/v6.1 Optical, Parallax & Dust Frame Driver
+   *    v6.1: Crisp 0px Broadcast Opening — ZERO heavy entrance blur on foreground
+   *    cards/text; subtle depth-of-field only on deep background after opening.
    * -------------------------------------------------------------------------- */
   function computeRackBlur(mode, p, maxBlur) {
     var m = String(mode || "").trim().toLowerCase();
-    var peak = Math.max(0.5, Math.min(18, parseNum(maxBlur, 4.6)));
+    var peak = Math.max(0, Math.min(2.2, parseNum(maxBlur, 2.0)));
 
+    if (m === "fg" || m === "in" || m.indexOf("focus-at:") === 0) {
+      // v6.1: Razor-sharp 0px foreground from frame 0 (no blurry opening!)
+      return 0;
+    }
     if (m === "bg" || m === "out") {
-      return lerp(0.4, peak, smoothstep(0.06, 0.78, p));
+      // Crisp 0px at opening (first ~25%), then gentle optical depth softening
+      return lerp(0, peak, smoothstep(0.25, 0.88, p));
     }
-    if (m === "fg" || m === "in") {
-      var pullIn = lerp(peak, 0, smoothstep(0.02, 0.42, p));
-      var tailSoft = p > 0.88 ? lerp(0, peak * 0.22, smoothstep(0.88, 1.0, p)) : 0;
-      return Math.max(0, pullIn + tailSoft);
-    }
-    if (m.indexOf("focus-at:") === 0) {
-      var targetP = clamp01(parseNum(m.slice(9), 0.5));
-      var dist = Math.abs(p - targetP);
-      return lerp(0, peak, smoothstep(0.04, 0.48, dist));
-    }
-    return lerp(0.25, peak * 0.72, easeInOutSine(p));
+    return 0;
   }
 
   function drawDeterministicDust(canvas, t, duration) {

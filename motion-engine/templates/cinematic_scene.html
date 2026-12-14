@@ -20,12 +20,12 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: #EFE6D4;
+    background: var(--theme-paper, #EFE6D4);
     perspective: 1450px;
   }
   .stage.theme-dark {
-    background: #162640;
-    color: #F6F2EA;
+    background: var(--theme-bg, #162640);
+    color: var(--theme-ink, #F6F2EA);
   }
 
   /* Optional atmospheric 2.5D photo backdrop */
@@ -1066,10 +1066,9 @@
       const wp = easeOutCubic(clamp01((t - start) / wordDur));
       const el = headlineWords[i];
       const dy = (1 - wp) * 22;
-      const blur = (1 - wp) * 2.8;
       el.style.opacity = wp.toFixed(4);
       el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
-      el.style.filter = blur > 0.08 ? `blur(${blur.toFixed(2)}px)` : "none";
+      el.style.filter = "none";
     }
 
     // 6. Gold center divider expansion (24% -> 46%)

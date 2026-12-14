@@ -28,6 +28,16 @@ import {
   toTurkishTitleWord as toTurkishTitleWordSafe,
 } from './server/motionTextSanitizer.ts';
 import { isShipActorType, isShipAllowedForText } from './server/shipActorGuard.ts';
+import {
+  DEFAULT_MOTION_THEME_ID,
+  MOTION_THEMES,
+  formatMotionThemePromptBlock,
+  isValidMotionThemeId,
+  resolveMotionTheme,
+  suggestMotionThemeForProject,
+  type MotionThemeId,
+  type MotionThemePalette,
+} from './server/motionThemes.ts';
 import { readJsonWithRetry, withProjectTimelineLock, writeJsonFileAtomic } from './server/timelineIo.ts';
 import {
   computeBufferFingerprint,
@@ -7039,19 +7049,60 @@ export const RELIGIOUS_HISTORICAL_ICONOGRAPHY_PROMPT_RULE = `DOĞRU SEMBOLLER & 
      * Yahudilik: Menora veya Davut Yıldızı (Star of David) SVG çiz.
      * Antik Mezopotamya / Sümer / Mısır / Yunan: Dönemin gerçek arkeolojik sembollerini (ziggurat silüeti, çivi yazısı, güneş diski, sütun başlığı vb.) çiz.`;
 
-export function buildCustomMotionHtmlSystemInstruction(durationSec = 8): string {
+export function resolveProjectMotionThemeId(
+  timelineObj: Record<string, unknown> | null | undefined,
+  fallbackSlug = ''
+): MotionThemeId {
+  const tl = timelineObj && typeof timelineObj === 'object' ? timelineObj : {};
+  const brandPkg =
+    tl.brandPackaging && typeof tl.brandPackaging === 'object'
+      ? (tl.brandPackaging as Record<string, unknown>)
+      : {};
+  const studioFlow =
+    tl.studioFlow && typeof tl.studioFlow === 'object'
+      ? (tl.studioFlow as Record<string, unknown>)
+      : {};
+  const explicit = tl.motionThemeId ?? brandPkg.motionThemeId ?? studioFlow.motionThemeId;
+  if (isValidMotionThemeId(explicit)) {
+    return explicit;
+  }
+  const eraAnchor =
+    tl.eraAnchor && typeof tl.eraAnchor === 'object'
+      ? (tl.eraAnchor as Record<string, unknown>)
+      : {};
+  const title = String(tl.projectTitle || tl.title || fallbackSlug || '').trim();
+  const topic = String(tl.topic || tl.subtitle || tl.documentaryContext || '').trim();
+  const era = String(eraAnchor.eraName || eraAnchor.period || tl.era || '').trim();
+  return suggestMotionThemeForProject(title, topic, era);
+}
+
+export function buildCustomMotionHtmlSystemInstruction(
+  durationSec = 8,
+  themeIdOrPalette?: MotionThemeId | MotionThemePalette | string
+): string {
   const dur = Math.max(2, Math.min(60, Number(durationSec) || 8));
+  const activeTheme: MotionThemePalette =
+    themeIdOrPalette && typeof themeIdOrPalette === 'object' && 'id' in themeIdOrPalette
+      ? resolveMotionTheme(themeIdOrPalette.id)
+      : resolveMotionTheme(themeIdOrPalette ?? DEFAULT_MOTION_THEME_ID);
+  const themePromptBlock = formatMotionThemePromptBlock(activeTheme);
   return `Sen ödüllü bir belgesel motion-graphics yönetmeni ve HTML/SVG/Canvas geliştiricisisin.
 Görevin: Verilen Türkçe belgesel sahnesi için TEK DOSYA, %100 OFFLINE, 1920x1080 piksel, deterministik 30fps sinematik belgesel animasyonu (HTML5 + CSS + inline SVG/Canvas + vanilla JS) üretmektir.
 
+${themePromptBlock}
+
 ZORUNLU TEKNİK SÖZLEŞME (KESİN):
 1. Dış kaynak YASAK: Harici font, CDN, script veya internet URL'si kullanma. Yalnızca yerel güvenli font yığını kullan (Georgia, "Times New Roman", "Segoe UI", Arial, Consolas).
-2. Sabit 1920x1080 sahne: html, body { width: 1920px; height: 1080px; margin: 0; overflow: hidden; background: #060910; }
+2. Sabit 1920x1080 sahne ve Broadcast Güvenli Alan:
+   - \`html, body { width: 1920px; height: 1080px; margin: 0; overflow: hidden; box-sizing: border-box; background: var(--theme-bg, ${activeTheme.bg}); color: var(--theme-ink, ${activeTheme.ink}); }\`
+   - 1920x1080 güvenli alan içinde kal (her kenardan en az \`48px\` güvenli boşluk, \`box-sizing: border-box\`, \`overflow: hidden\`, tüm kart/rozetlerde \`max-width\` ve \`overflow-wrap: break-word\`); hiçbir kart, başlık veya rozet sağ ya da alt kenardan taşmamalı!
 3. DETERMINİSTİK ZAMAN SÖZLEŞMESİ:
    - Mutlaka global \`window.setTime = function(t, duration) { ... }\` tanımla!
    - \`t\` (saniye, 0..duration) ve \`duration\` değerine göre TÜM görsel/CSS/SVG/Canvas durumunu saf fonksiyon olarak hesapla.
    - \`requestAnimationFrame\`, \`setInterval\`, \`setTimeout\`, \`Math.random()\` veya CSS \`@keyframes\` ASLA kullanma (ekstra parçacık gerekirse sabit seed'li deterministik LCG veya \`window.CinemaActors.createRng(seed)\` kullan).
    - Sayfa yüklendiğinde \`window.setTime(0, ${dur.toFixed(1)})\` çağır.
+   - **KESKİN BROADCAST AÇILIŞ (0px BLUR):** Sahne girişinde sahneyi kaplayan ağır CSS \`filter: blur()\` kullanma; tüm metin ve grafikler ilk kareden (\`t = 0\`) itibaren keskin ve okunaklı açılmalı (yumuşak 3D parallax, scale ve opacity koreografisi kullan).
+   - **SAYAÇ & TARİH TAM SAYI KURALI (0 HAM FLOAT):** Tarih ve sayaç animasyonlarında ASLA ham float (\`1399.788843551976\` gibi) yazdırma; mutlaka \`Math.round()\` veya \`toFixed(0)\` / \`toFixed(1)\` kullan!
 4. GÖRSEL YER TUTUCUSU (\`{{SCENE_IMAGE}}\`):
    - Arka plan fotoğrafı olarak \`<img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />\` ekle ve JS/CSS ile \`naturalWidth > 0\` değilse veya boşsa gizleyip şık prosedürel koyu belgesel manzara/arka plan göster; ASLA kırık resim ikonu çıkmasın!
    - Görsel varsa 2.5D yavaş Ken Burns / paralaks hareketi ve sinematik atmosferik ışık katmanı uygula.
@@ -7089,27 +7140,27 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
    - Ekrandaki TÜM görünür metin, başlık, etiket, açıklama ve diyagram yazıları **%100 eksiksiz Türkçe karakterli (\`ı, İ, ş, Ş, ğ, Ğ, ç, Ç, ö, Ö, ü, Ü\`)** ve eksiksiz hecelenmiş yazılır (\`SESİN ALALIR\` gibi harf düşmesi veya \`Kirk Uc\`, \`Tesekkur\` gibi Türkçe karakter atlaması KESİNLİKLE YASAK!).
    - Başlık, etiket ve infografiklerdeki tüm sayılar **rakamla (\`43\`, \`12\`, \`300.000\`, \`160\`)** yazılır; yazıyla sayı (\`Kırk Üç\`, \`On İki\`) kullanma!
    - Jenerik \`"Sahne 4"\` / \`"Scene 9"\` veya \`"Belgesel Kapanışı ve Teşekkür"\` gibi meta sahne başlıklarını ekrana ASLA yazma; başlık jenerikse yalnızca görsel/diyagram göster.
-   - Zengin görsel katmanlar (sıcak kehribar #D99B26 / altın #F6CB6E vurgular, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
-9. ZORUNLU SİNEMA v5 STANDARDI & DÜZ 2D ÇIKARTMA YASAĞI (VOX / LEMMiNO / JOHNNY HARRIS / FERN EDİTORYAL KALİTE):
+   - Zengin görsel katmanlar (aktif proje temasının ${activeTheme.accent} / ${activeTheme.accent2} vurguları, buzlu cam kartlar, ince vinyet) kur; metin kutuları merkez görseli ve aktörleri kapatmasın.
+9. ZORUNLU SİNEMA v5/v6.1 STANDARDI & DÜZ 2D ÇIKARTMA YASAĞI (VOX / LEMMiNO / JOHNNY HARRIS / FERN EDİTORYAL KALİTE):
    - **KESİN YASAK (DÜZ 2D ÇIKARTMA & ÇIPLAK ZEMİN):** Düz tek renkli 2D SVG hayvan/insan çıkartmaları (çizgi-film geyik, kuş, çöp-adam), neon gökkuşağı kutular, çıplak düz \`#000\` zeminler, metin taşmaları ve İngilizce etiketler KESİNLİKLE YASAKTIR!
    - **CANVAS 2D & SVG ÇOCUKSU ÇİZİM YASAĞI (MUTLAK):** Ne \`<svg>\` ne de HTML5 \`<canvas>\` (\`ctx.arc\`, \`ctx.bezierCurveTo\`, \`ctx.lineTo\`, \`drawPeopleSilhouettes\` vb.) ile çocuksu/ilkel 2D insan silueti, çöp adam, karikatür geyik/hayvan, ağaç veya bitki çizimi ASLA üretme!
    - **ZORUNLU GÖRSEL SAHNELEME:** Gerçek/YZ arka plan fotoğrafını (\`backdrop\` / \`imagePath\` / \`{{SCENE_IMAGE}}\`), 2.5D derinlik paralaksı, sinematik tipografi, hacimsel ışık hüzmesi, 35mm film greni, vinyet ve ince editoryal geometrik çizgiler/veri kartları kullan.
    - **ZORUNLU KATMAN MİMARİSİ (\`cinema_v5\` kiti render sırasında offline otomatik enjekte edilir):**
      * Kök sahne kabı mutlaka \`<div class="cv5-stage">\` olmalı ve en az **3 derinlik katmanı** (\`class="cv5-layer" data-depth="0.15"\`, \`data-depth="0.50"\`, \`data-depth="0.85"\`) + **%8 güvenli çerçeve (\`class="cv5-safe-area"\`)** içermelidir (sıfır metin taşması!).
-     * Optik derinlik için uygun arka/ön katmanlarda \`data-rack-focus="bg"\` / \`data-rack-focus="fg"\`, atmosfer için \`.cv5-vignette\`, \`.cv5-grain\`, \`.cv5-light-shaft\` ve deterministik \`window.__CINEMA_V5_TICK(t, duration)\` zaman kancasını destekle.
-     * Koyu müze/belgesel paleti (obsidyen/arduvaz/sıcak parşömen + tek ana vurgu rengi: altın/kehribar/bakır/kızıl) ve yüksek kontrast kullan; tüm yazılar %100 Türkçe (\`İ/ı/I/i\`) olsun.
+     * Girişte ön plan kartlarını veya başlıkları ASLA \`filter: blur()\` ile bulanıklaştırma; atmosfer için \`.cv5-vignette\`, \`.cv5-grain\`, \`.cv5-light-shaft\` ve deterministik \`window.__CINEMA_V5_TICK(t, duration)\` zaman kancasını destekle.
+     * Aktif tema paletini (\`--theme-bg: ${activeTheme.bg}\`, \`--theme-surface: ${activeTheme.surface}\`, \`--theme-accent: ${activeTheme.accent}\`, \`--theme-accent-2: ${activeTheme.accent2}\`, \`--theme-ink: ${activeTheme.ink}\`) ve yüksek kontrastı kullan; tüm yazılar %100 Türkçe (\`İ/ı/I/i\`) olsun.
      * Figür veya manzara gerekiyorsa düz 2D çizim yerine **yerel fotoğraf (\`.cv5-photo-backdrop\` + \`{{SCENE_IMAGE}}\`) üzerine 2.5D editoryal analiz katmanı**, **LEMMiNO/Vox tarzı harita/kronoloji/ölçüm cetveli (\`.cv5-ruler\`)**, **gravür/taş kabartma fotoğraf katmanı** veya **hacimsel ışık hüzmeli tipografik sahne** üret.
-      * **5 Evrensel Sinema v5 Arketipi (içeriğe en uygun olanı seç):** (1) *Kronoloji* (yatay ilerleyen altın zaman çizelgesi), (2) *Sisli Ufuk Silueti* (katmanlı atmosfer & rim-light ufuk), (3) *Fotoğraf-Üstü Büyüteç* (fotoğraf üzerine optik çağrı çizgisi & analiz), (4) *2.5D Topografik Harita* (eşyükselti konturları, altın rota yayı & optik pinler), (5) *İkili Karşılaştırma* (iki tez/dönem/kaynak/figür için kontrastlı bölünmüş sahne & merkez denge ekseni).
-10. HAZIR SİNEMA v6 MOTORU (\`window.CinemaV6\` — RENDER SIRASINDA %100 OFFLINE OTOMATİK ENJEKTE EDİLİR!):
+      * **5 Evrensel Sinema v5 Arketipi (içeriğe en uygun olanı seç):** (1) *Kronoloji* (yatay ilerleyen vurgu zaman çizelgesi), (2) *Sisli Ufuk Silueti* (katmanlı atmosfer & rim-light ufuk), (3) *Fotoğraf-Üstü Büyüteç* (fotoğraf üzerine optik çağrı çizgisi & analiz), (4) *2.5D Topografik Harita* (eşyükselti konturları, vurgu rota yayı & optik pinler), (5) *İkili Karşılaştırma* (iki tez/dönem/kaynak/figür için kontrastlı bölünmüş sahne & merkez denge ekseni).
+10. HAZIR SİNEMA v6.1 MOTORU (\`window.CinemaV6\` — RENDER SIRASINDA %100 OFFLINE OTOMATİK ENJEKTE EDİLİR!):
     - \`window.setTime(t, duration)\` içinde \`const v6 = window.CinemaV6;\` kontrolüyle hazır sinema primitiflerini kullan (sıfır \`Math.random()\`, sıfır donuk kare!):
       * \`v6.camera3D(el, t, preset, intensity, duration)\` — \`perspective(1400px)\` 3D kamera rigi (\`preset\`: \`'dolly_push'\` | \`'orbital_drift'\` | \`'aerial_tilt'\` | \`'doc_sweep'\` | \`'dramatic_reveal'\`).
       * \`v6.beat(p, start, end, easeFn)\` — \`p = t / duration\` üzerinde vuruş ilerlemesi (\`v6.easeOutExpo\`, \`v6.easeInOutCubic\`, \`v6.springOut\`).
-      * \`v6.countUp(p, start, end, fromVal, toVal, formatter)\` — Tarih, mesafe ve istatistiklerde akıcı sayısal sayaç.
+      * \`v6.countUp(p, start, end, fromVal, toVal, formatter, decimals = 0)\` — Tarih, mesafe ve istatistiklerde kesin tam sayılı/yuvarlanmış sayaç (ASLA ham float üretmez!).
       * \`v6.drawSvgPath(pathEl, progress, { tipEl, haloEl })\` — Rota, mimari kesit veya diyagram çizgilerini parlayan uç noktasıyla çizer.
       * \`v6.renderAtmosphere(canvasEl, t, mood, { duration })\` — Deterministik hacimsel ışık & parçacık (\`mood\`: \`'golden'\` | \`'ember'\` | \`'storm'\` | \`'archival'\` | \`'cosmos'\`).
     - **ZORUNLU 3-PERDELİ KOREOGRAFİ (TÜM \`custom_html\` SAHNELERİNDE):**
-      * **Perde 1 (\`0–25%\`):** Çerçeve, başlık ve ana görselin \`easeOutExpo\` / \`springOut\` ile açılışı.
-      * **Perde 2 (\`25–72%\`):** 3D kamera kayışı (\`camera3D\`), \`drawSvgPath\` çizimi veya ikinci kanıt / karşılaştırma katmanı + \`countUp\` vurgusu.
+      * **Perde 1 (\`0–25%\`):** Çerçeve, başlık ve ana görselin 0px keskin odakla \`easeOutExpo\` / \`springOut\` açılışı (bulanık giriş YOK!).
+      * **Perde 2 (\`25–72%\`):** 3D kamera kayışı (\`camera3D\`), \`drawSvgPath\` çizimi veya ikinci kanıt / karşılaştırma katmanı + tam sayılı \`countUp\` vurgusu.
       * **Perde 3 (\`72–100%\`):** Zirve odak, \`renderAtmosphere\` derinliği ve kesintisiz nefes (ekran hiçbir an statik slayt gibi donmaz!).
     - İlkel 2D \`<svg>\`/\`<canvas>\` insan veya hayvan çizimi KESİNLİKLE YASAK; yalnızca geometrik diyagram, harita/rota, mimari plan/kesit, zaman çizelgesi, veri grafiği, tipografi, atmosferik ışık/parçacık ve gerçek/YZ fotoğraf harmanlaması üret.
 11. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
@@ -13685,6 +13736,12 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
         throw abortErr;
       }
 
+      const activeBatchThemeId = resolveProjectMotionThemeId(
+        snapshotTimelineObj as Record<string, unknown>,
+        projectSlug
+      );
+      (snapshotTimelineObj as Record<string, unknown>).motionThemeId = activeBatchThemeId;
+
       await fsp.writeFile(
         snapshotTimelinePath,
         JSON.stringify(snapshotTimelineObj, null, 2),
@@ -13701,6 +13758,8 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
         resultJsonPath,
         '--scene-id',
         task.sceneKey,
+        '--theme',
+        activeBatchThemeId,
       ];
       if (force) {
         pyArgs.push('--force');
@@ -15836,21 +15895,27 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     durationSec?: number;
     visualPrompt?: string;
     hasSceneImage?: boolean;
+    motionThemeId?: MotionThemeId | string;
     prioritizeFirstKey?: boolean;
     keyStartOffset?: number;
     label: string;
-  }): Promise<{ html: string; modelUsed: string; usesSceneImage: boolean }> => {
+  }): Promise<{ html: string; modelUsed: string; usesSceneImage: boolean; motionThemeId: MotionThemeId }> => {
     const dur = Math.max(2, Math.min(60, Number(params.durationSec) || 8));
-    const systemInstruction = buildCustomMotionHtmlSystemInstruction(dur);
+    const resolvedThemeId: MotionThemeId = isValidMotionThemeId(params.motionThemeId)
+      ? params.motionThemeId
+      : suggestMotionThemeForProject(params.title, params.transcriptExcerpt, params.era);
+    const activeTheme = resolveMotionTheme(resolvedThemeId);
+    const systemInstruction = buildCustomMotionHtmlSystemInstruction(dur, activeTheme);
 
     const prompt = `SAHNE BİLGİLERİ:
 - Başlık: ${params.title}
 - Dönem / Bağlam: ${params.era || 'Tarihsel Belgesel'}
+- Aktif Proje Tema Paleti: ${activeTheme.nameTr} (${activeTheme.id} · bg ${activeTheme.bg}, surface ${activeTheme.surface}, accent ${activeTheme.accent}, accent-2 ${activeTheme.accent2}, ink ${activeTheme.ink})
 - Süre: ${dur.toFixed(1)} saniye
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5/v6 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` %8 güvenli çerçeve, \`window.CinemaV6\` 3D \`camera3D\` + \`beat\`/\`springOut\`/\`countUp\`/\`drawSvgPath\`/\`renderAtmosphere\` ve zorunlu 3-Perdeli Koreografi: \`0–25%\` açılış → \`25–72%\` kamera kayışı & ikinci kanıt/karşılaştırma → \`72–100%\` zirve odak & nefes), \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: Ne \`<svg>\` ne de HTML5 \`<canvas>\` (\`ctx.arc\`, \`ctx.bezierCurveTo\`, \`ctx.lineTo\`, \`drawPeopleSilhouettes\` vb.) ile çocuksu/ilkel 2D insan silueti, çöp adam, karikatür geyik/hayvan, ağaç veya bitki çizimi ASLA üretme! Gerçek/YZ arka plan fotoğrafı, 3D kamera derinliği, sinematik tipografi, hacimsel ışık hüzmesi, 35mm film greni, vinyet ve ince editoryal geometrik veri kartları kullan; 0 \`Math.random()\`, neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
+Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5/v6.1 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` >= 48px güvenli çerçeve, \`window.CinemaV6\` 3D \`camera3D\` + \`beat\`/\`springOut\`/\`countUp\`/\`drawSvgPath\`/\`renderAtmosphere\` ve zorunlu 3-Perdeli Koreografi: \`0–25%\` 0px keskin açılış → \`25–72%\` kamera kayışı & ikinci kanıt/karşılaştırma → \`72–100%\` zirve odak & nefes), \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: Sahne girişinde ağır \`filter: blur()\` KULLANMA; tarih/sayaçlarda ASLA ham float yazdırma — mutlaka \`Math.round()\` veya \`toFixed(0/1)\` kullan; hiçbir kart sağ/alt kenardan taşmasın; ne \`<svg>\` ne de HTML5 \`<canvas>\` ile çocuksu/ilkel 2D insan/hayvan/ağaç çizimi ASLA üretme; 0 \`Math.random()\`, neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
 
     const effectivePrioritizeFirst =
       typeof params.prioritizeFirstKey === 'boolean'
@@ -15882,6 +15947,7 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
       html,
       modelUsed,
       usesSceneImage: html.includes('{{SCENE_IMAGE}}'),
+      motionThemeId: resolvedThemeId,
     };
   };
 
@@ -18123,6 +18189,11 @@ ${enrichPayloadText}`;
                     (typeof sc.motionSpec?.data?.visualPrompt === 'string'
                       ? sc.motionSpec.data.visualPrompt
                       : sc.imagePrompt) || undefined,
+                  motionThemeId: suggestMotionThemeForProject(
+                    payload.documentaryContext || sc.title,
+                    segText,
+                    sc.era
+                  ),
                   prioritizeFirstKey:
                     pass5Concurrency === 1 && Boolean(req.header('x-gemini-api-key')?.trim()),
                   keyStartOffset: pass5Concurrency > 1 ? workerSlot : undefined,
@@ -19973,6 +20044,10 @@ KURALLAR:
       const savedFiles: string[] = [];
 
       const timelineToSave = body.timeline as Record<string, unknown>;
+      // v4.9.2: Persist or auto-suggest project Motion Engine v6.1 broadcast theme ID
+      if (!isValidMotionThemeId(timelineToSave.motionThemeId)) {
+        timelineToSave.motionThemeId = resolveProjectMotionThemeId(timelineToSave, rawSlug);
+      }
       // Materialize any AI-generated motionSpec.inlineHtml directly into media/motion/custom_<id>.html
       if (Array.isArray(timelineToSave.scenes)) {
         for (let i = 0; i < timelineToSave.scenes.length; i++) {
@@ -24339,7 +24414,25 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         imagePath?: string;
         visualPrompt?: string;
         model?: string;
+        motionThemeId?: string;
       };
+
+      const rawSlugPre = String(body.projectSlug || '').trim();
+      let projectThemeId: MotionThemeId | undefined = isValidMotionThemeId(body.motionThemeId)
+        ? body.motionThemeId
+        : undefined;
+      if (!projectThemeId && rawSlugPre && isValidProjectSlug(rawSlugPre)) {
+        try {
+          const pDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlugPre);
+          const tlPath = pDir ? resolveSafePathWithin(pDir, 'timeline.json') : null;
+          if (tlPath) {
+            const tlObj = await readJsonWithRetry<Record<string, unknown>>(tlPath);
+            projectThemeId = resolveProjectMotionThemeId(tlObj, rawSlugPre);
+          }
+        } catch {
+          projectThemeId = undefined;
+        }
+      }
 
       const title = String(body.title || '').trim() || `Sahne ${body.orderNumber || 1}`;
       const generated = await generateCustomMotionHtmlWithLlm({
@@ -24353,6 +24446,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         durationSec: Number(body.durationSec) || 8,
         visualPrompt: String(body.visualPrompt || '').trim() || undefined,
         hasSceneImage: Boolean(body.imagePath),
+        motionThemeId: projectThemeId,
         label: 'generate-custom-motion-html',
       });
 
@@ -25201,6 +25295,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         );
       }
 
+      const activeRenderThemeId = resolveProjectMotionThemeId(
+        snapshotTimelineObj as Record<string, unknown>,
+        rawSlug
+      );
+      (snapshotTimelineObj as Record<string, unknown>).motionThemeId = activeRenderThemeId;
+
       await fsp.writeFile(
         snapshotTimelinePath,
         JSON.stringify(snapshotTimelineObj, null, 2),
@@ -25216,6 +25316,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         '--no-timeline-write',
         '--result-json',
         resultJsonPath,
+        '--theme',
+        activeRenderThemeId,
       ];
       if (sceneIdStr) {
         pyArgs.push('--scene-id', sceneIdStr);

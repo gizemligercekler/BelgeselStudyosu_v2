@@ -317,7 +317,20 @@ export interface AuditTimelineDocument {
     start?: number;
     timeSec?: number;
   }>;
-  transcriptSegments?: Array<{ text?: string; startSec?: number; endSec?: number }>;
+  transcriptSegments?: Array<{
+    text?: string;
+    startSec?: number;
+    endSec?: number;
+    words?: Array<{
+      word?: string;
+      punctuated_word?: string;
+      start?: number;
+      end?: number;
+      startSec?: number;
+      endSec?: number;
+    }>;
+  }>;
+  eraAnchor?: EraAnchorSheet | null;
 }
 
 export const QA_VISION_MAX_TOKENS = 1200;
@@ -2220,6 +2233,17 @@ export async function runLocalPreChecks(params: {
           source: 'local',
         });
       }
+
+      // Check 4 (v4.9.2): Heavy entrance blur (>4px) & unrounded float date/counter hygiene
+      const htmlHygieneIssues = auditCustomHtmlHygieneDeterministic({
+        htmlContent,
+        sceneIndex,
+        orderNumber,
+        sceneTitle,
+      });
+      if (htmlHygieneIssues.length > 0) {
+        issues.push(...htmlHygieneIssues);
+      }
     }
 
     // 2c. Frame luminance / flat-black blank frame detection (images + MP4 videos)
@@ -2251,6 +2275,839 @@ export async function runLocalPreChecks(params: {
           source: 'local',
         });
       }
+    }
+  }
+
+  return issues;
+}
+
+// ---------------------------------------------------------------------------
+// 2d. v4.9.2 Deterministic 0-LLM Shields:
+//     (1) Custom HTML Float/Blur Hygiene Scanner
+//     (2) Cross-Era / Foreign-Project Archive Filename Leak Shield
+//     (3) Chapter-Cut Mid-Speech / Mid-Word Detector (Deepgram + FFmpeg silencedetect)
+// ---------------------------------------------------------------------------
+
+function foldTurkishToAscii(text: string): string {
+  return String(text || '')
+    .replace(/[Çç]/g, 'c')
+    .replace(/[Ğğ]/g, 'g')
+    .replace(/[İIıi]/g, 'i')
+    .replace(/[Öö]/g, 'o')
+    .replace(/[Şş]/g, 's')
+    .replace(/[Üü]/g, 'u')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasTokenBoundaryMatch(haystackAscii: string, tokenAscii: string): boolean {
+  if (!haystackAscii || !tokenAscii) return false;
+  const escaped = escapeRegExpLiteral(tokenAscii).replace(/[_-]+/g, '[\\s_\\-]+');
+  const rx = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
+  return rx.test(haystackAscii);
+}
+
+/**
+ * v4.9.2 Check #3 (0-LLM): Scans custom_html source for:
+ *  - Heavy entrance CSS/JS blur (> 4px) on stage/foreground elements (excluding backdrop-filter
+ *    and ambient background glows/light shafts).
+ *  - Unrounded floating-point date/year/counter text (e.g. "M.Ö. 1399.788843551976") or unrounded
+ *    interpolated counter assignments without Math.round / toFixed / Intl.NumberFormat.
+ */
+export function auditCustomHtmlHygieneDeterministic(params: {
+  htmlContent: string;
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+}): QualityAuditIssue[] {
+  const { htmlContent, sceneIndex, orderNumber, sceneTitle } = params;
+  if (!htmlContent || !htmlContent.trim()) return [];
+
+  const issues: QualityAuditIssue[] = [];
+
+  // (A) Heavy entrance blur (> 4px) scan — ignore backdrop-filter & benign ambient/bg blur layers
+  const BENIGN_BLUR_CONTEXT_RE =
+    /backdrop-filter|bg-photo|bg-layer|bg-blur|ambient|light-shaft|cv5-light-shaft|glow|halo|vignette|shadow|orb|nebula|mist|fog/i;
+
+  let detectedHeavyBlurDesc: string | null = null;
+  const lines = htmlContent.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!/blur\s*\(|data-rack-max-blur/i.test(line)) continue;
+    const prevContext = `${lines[Math.max(0, i - 2)] || ''} ${lines[Math.max(0, i - 1)] || ''} ${line}`;
+    if (BENIGN_BLUR_CONTEXT_RE.test(prevContext)) continue;
+
+    // 1. Static CSS/JS filter: blur(Npx) with N > 4
+    const staticBlurMatch = line.match(
+      /(?<!backdrop-)filter\s*[:=][^;\n]*?\bblur\(\s*(\d+(?:\.\d+)?)\s*px\s*\)/i
+    );
+    if (staticBlurMatch) {
+      const px = Number.parseFloat(staticBlurMatch[1]);
+      if (Number.isFinite(px) && px > 4) {
+        detectedHeavyBlurDesc = `filter: blur(${px}px)`;
+        break;
+      }
+    }
+
+    // 2. Dynamic JS entrance blur(${... * N}px) or blur(' + ... * N + 'px') with N > 4
+    const jsBlurMulMatch = line.match(
+      /blur\(\s*(?:\$\{[^}]*?\*\s*(\d+(?:\.\d+)?)[^}]*\}|['"]\s*\+[^+;\n]*?\*\s*(\d+(?:\.\d+)?)[^;\n]*?)\s*px/i
+    );
+    if (jsBlurMulMatch) {
+      const px = Number.parseFloat(jsBlurMulMatch[1] || jsBlurMulMatch[2] || '0');
+      if (Number.isFinite(px) && px > 4) {
+        detectedHeavyBlurDesc = `dinamik giriş blur(${px}px)`;
+        break;
+      }
+    }
+
+    // 3. Foreground data-rack-focus="fg" with data-rack-max-blur > 4
+    if (/data-rack-focus\s*=\s*["']fg["']/i.test(line)) {
+      const rackBlurMatch = line.match(/data-rack-max-blur\s*=\s*["'](\d+(?:\.\d+)?)["']/i);
+      const px = rackBlurMatch ? Number.parseFloat(rackBlurMatch[1]) : 0;
+      if (Number.isFinite(px) && px > 4) {
+        detectedHeavyBlurDesc = `data-rack-focus="fg" (${px}px blur)`;
+        break;
+      }
+    }
+  }
+
+  if (detectedHeavyBlurDesc) {
+    const evidence = `custom_html sahnesinde 4px üzeri ağır giriş bulanıklığı tespit edildi (${detectedHeavyBlurDesc}).`;
+    issues.push({
+      id: buildQualityIssueId({
+        sceneIndex,
+        category: 'visual_defect',
+        source: 'local_html',
+        evidence,
+      }),
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      severity: 'warning',
+      category: 'visual_defect',
+      visualObservation: `Animasyon girişinde ağır blur filtresi kullanılıyor (${detectedHeavyBlurDesc}); ilk saniyede keskin açılış bozulabilir.`,
+      evidence,
+      fixHint:
+        'Sahne girişindeki ağır filter: blur(>4px) animasyonunu kaldırın; ilk kareden itibaren 0px keskin opacity/scale/parallax açılış kullanın.',
+      source: 'local_html',
+    });
+  }
+
+  // (B) Unrounded floating-point date/counter scan
+  let detectedFloatDesc: string | null = null;
+
+  // B1. Visible HTML text (stripped of <style>/<script>/tags) containing unrounded float year/counter (e.g. 1399.7888435)
+  const visibleHtmlText = htmlContent
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ');
+  const visibleFloatMatch = visibleHtmlText.match(/\b(\d{3,4}\.\d{3,})\b/);
+  if (visibleFloatMatch) {
+    detectedFloatDesc = `görünür metinde ham ondalıklı sayı ("${visibleFloatMatch[1]}")`;
+  }
+
+  // B2. Inspect <script> blocks for literal float year strings or unrounded textContent/innerText interpolation
+  if (!detectedFloatDesc) {
+    const scriptMatches = htmlContent.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi);
+    for (const m of scriptMatches) {
+      const scriptBody = m[1] || '';
+      const literalDateFloat = scriptBody.match(
+        /(?:M\.?[ÖO]\.?|M\.?S\.?|BCE|CE|YIL|TAR[İI]H)[^\n"'`]{0,16}(\d{3,4}\.\d{3,})/i
+      );
+      if (literalDateFloat) {
+        detectedFloatDesc = `script içinde yuvarlanmamış tarih değeri ("${literalDateFloat[1]}")`;
+        break;
+      }
+
+      const scriptLines = scriptBody.split(/\r?\n/);
+      for (const sLine of scriptLines) {
+        if (!/(?:textContent|innerText)\s*=/.test(sLine)) continue;
+        // Skip if safe rounding/formatting is applied on the assignment
+        if (
+          /\b(?:Math\.(?:round|floor|ceil|trunc)|toFixed|toLocaleString|NumberFormat|parseInt|formatNumber)\b/.test(
+            sLine
+          )
+        ) {
+          continue;
+        }
+        // Flag unrounded linear interpolation / lerp / progress multiplication directly rendered as text
+        const hasInterpolationExpr =
+          /\blerp\s*\(/.test(sLine) ||
+          /\+\s*\([^)]*-\s*[^)]*\)\s*\*/.test(sLine) ||
+          /\b(?:startYear|fromYear|startVal|fromVal|minVal|yearStart)\b[^\n;]*\+[^\n;]*\*/.test(
+            sLine
+          );
+        if (hasInterpolationExpr) {
+          detectedFloatDesc = `yuvarlanmamış float sayaç/tarih ataması ("${sLine.trim().slice(0, 72)}")`;
+          break;
+        }
+      }
+      if (detectedFloatDesc) break;
+    }
+  }
+
+  if (detectedFloatDesc) {
+    const evidence = `custom_html içinde yuvarlanmamış ondalıklı tarih/sayaç riski tespit edildi: ${detectedFloatDesc}.`;
+    issues.push({
+      id: buildQualityIssueId({
+        sceneIndex,
+        category: 'visual_defect',
+        source: 'local_html',
+        evidence,
+      }),
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      severity: 'warning',
+      category: 'visual_defect',
+      visualObservation: `Animasyon tarih/sayaç değeri ham floating-point kuyruğu basabilir (${detectedFloatDesc}).`,
+      evidence,
+      fixHint:
+        'Tarih ve sayaç enterpolasyonlarında mutlaka Math.round() veya .toFixed(0) kullanın (CinemaV6.countUp varsayılan decimals=0 ile yuvarlar).',
+      source: 'local_html',
+    });
+  }
+
+  return issues;
+}
+
+interface CrossEraSiteSignature {
+  id: string;
+  labelTr: string;
+  tokens: string[];
+}
+
+const CROSS_ERA_SITE_SIGNATURES: readonly CrossEraSiteSignature[] = [
+  {
+    id: 'gobeklitepe',
+    labelTr: 'Göbeklitepe / Neolitik Taş Tepeler',
+    tokens: [
+      'gobeklitepe',
+      'gobekli_tepe',
+      'karahantepe',
+      'karahan_tepe',
+      'tas_tepeler',
+      't_pillar',
+      't_sutun',
+      't_dikilitas',
+    ],
+  },
+  {
+    id: 'baal_canaan',
+    labelTr: 'Baal / Kenan-Fenike',
+    tokens: ['baal', 'ugarit', 'kartaca', 'carthage', 'fenike', 'phoenicia', 'tophet', 'moloch'],
+  },
+  {
+    id: 'ancient_egypt',
+    labelTr: 'Antik Mısır',
+    tokens: ['giza', 'piramit', 'pyramid', 'pharaoh', 'firavun', 'sphinx', 'sfenks', 'tutankhamun', 'karnak', 'luxor'],
+  },
+  {
+    id: 'ancient_rome',
+    labelTr: 'Antik Roma',
+    tokens: ['colosseum', 'kolezyum', 'pompeii', 'pompei', 'gladiator', 'gladyator'],
+  },
+  {
+    id: 'stonehenge',
+    labelTr: 'Stonehenge',
+    tokens: ['stonehenge'],
+  },
+  {
+    id: 'inca_maya',
+    labelTr: 'İnka / Maya',
+    tokens: ['machu_picchu', 'machupicchu', 'chichen_itza'],
+  },
+  {
+    id: 'ancient_greece',
+    labelTr: 'Antik Yunan / Akropolis',
+    tokens: ['parthenon', 'acropolis', 'akropolis'],
+  },
+  {
+    id: 'angkor_wat',
+    labelTr: 'Angkor Wat',
+    tokens: ['angkor_wat', 'angkorwat'],
+  },
+  {
+    id: 'petra',
+    labelTr: 'Petra',
+    tokens: ['petra_jordan', 'al_khazneh'],
+  },
+  {
+    id: 'mesopotamia_sumer',
+    labelTr: 'Mezopotamya / Sümer-Babil',
+    tokens: ['ziggurat', 'babylon', 'babil', 'sumer', 'ninova', 'nineveh'],
+  },
+  {
+    id: 'ottoman_istanbul',
+    labelTr: 'Osmanlı / İstanbul',
+    tokens: ['ayasofya', 'hagia_sophia', 'topkapi', 'sultanahmet'],
+  },
+];
+
+/**
+ * v4.9.2 Check #2 (0-LLM): Detects foreign-project / cross-era iconic archaeological archive files
+ * accidentally linked into an unrelated documentary (e.g. `gobeklitepe_t_pillar.mp4` inside a
+ * `baal_belgeseli` project whose scene narration does not discuss Göbeklitepe).
+ */
+export function auditCrossEraMediaLeakDeterministic(params: {
+  projectSlug?: string;
+  projectTitle?: string;
+  timeline: AuditTimelineDocument;
+  scenes: AuditTimelineScene[];
+  targetIndices?: number[];
+  eraAnchor?: EraAnchorSheet | null;
+}): QualityAuditIssue[] {
+  const { timeline, scenes } = params;
+  const targetIndices = params.targetIndices ?? scenes.map((_, idx) => idx);
+  const eraAnchor = params.eraAnchor ?? timeline.eraAnchor ?? null;
+
+  const projectContextAscii = foldTurkishToAscii(
+    [
+      params.projectSlug || '',
+      timeline.projectSlug || '',
+      params.projectTitle || '',
+      timeline.projectTitle || '',
+      timeline.title || '',
+      eraAnchor?.genre || '',
+      eraAnchor?.era || '',
+      eraAnchor?.region || '',
+    ].join(' ')
+  );
+
+  // Determine which iconic signatures natively belong to THIS project
+  const nativeSignatureIds = new Set<string>();
+  for (const sig of CROSS_ERA_SITE_SIGNATURES) {
+    if (sig.tokens.some((tok) => hasTokenBoundaryMatch(projectContextAscii, tok))) {
+      nativeSignatureIds.add(sig.id);
+    }
+  }
+
+  const issues: QualityAuditIssue[] = [];
+
+  for (const sceneIndex of targetIndices) {
+    const scene = scenes[sceneIndex];
+    if (!scene) continue;
+    const orderNumber =
+      typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+
+    const sceneTextAscii = foldTurkishToAscii(
+      [
+        scene.title || '',
+        scene.cleanTitle || '',
+        scene.matchedExcerpt || '',
+        scene.transcriptSnippet || '',
+        scene.era || '',
+        scene.chapterTitle || '',
+        scene.chapter || '',
+      ].join(' ')
+    );
+
+    const mediaRefs: string[] = [];
+    const pushRef = (val: unknown) => {
+      if (typeof val === 'string' && val.trim()) mediaRefs.push(val.trim());
+    };
+    pushRef(scene.filename);
+    pushRef(scene.imagePath);
+    pushRef(scene.videoPath);
+    pushRef(scene.sourceFile);
+    if (Array.isArray(scene.videoClips)) {
+      for (const clip of scene.videoClips) pushRef(clip?.path);
+    }
+    if (scene.motionSpec?.data) {
+      pushRef(scene.motionSpec.data.imagePath);
+      pushRef(scene.motionSpec.data.backgroundImage);
+    }
+    if (mediaRefs.length === 0) continue;
+
+    const flaggedSignatureIds = new Set<string>();
+    for (const rawRef of mediaRefs) {
+      const refAscii = foldTurkishToAscii(rawRef);
+      for (const sig of CROSS_ERA_SITE_SIGNATURES) {
+        if (nativeSignatureIds.has(sig.id) || flaggedSignatureIds.has(sig.id)) continue;
+        const matchedToken = sig.tokens.find((tok) => hasTokenBoundaryMatch(refAscii, tok));
+        if (!matchedToken) continue;
+
+        // If this specific scene's own narration/title legitimately mentions the site, skip
+        const mentionedInScene = sig.tokens.some((tok) =>
+          hasTokenBoundaryMatch(sceneTextAscii, tok)
+        );
+        if (mentionedInScene) continue;
+
+        flaggedSignatureIds.add(sig.id);
+        const fileBase = path.basename(rawRef);
+        const evidence = `Bağlı medya dosyası ("${fileBase}") başka bir döneme/projeye ait ikonik imza taşıyor (${sig.labelTr} / "${matchedToken}"), ancak mevcut proje ve sahne metni bu alanı anlatmıyor.`;
+        issues.push({
+          id: buildQualityIssueId({
+            sceneIndex,
+            category: 'anachronism',
+            source: 'deterministic',
+            evidence,
+          }),
+          sceneIndex,
+          orderNumber,
+          sceneTitle,
+          severity: 'critical',
+          category: 'anachronism',
+          visualObservation: `Sahneye başka bir belgesel/döneme ait arşiv dosyası bağlı: ${fileBase} (${sig.labelTr}).`,
+          evidence,
+          fixHint:
+            'Bu sahnedeki yabancı dönem arşiv dosyasını kaldırıp belgeselin kendi dönemine/coğrafyasına uygun görsel veya video bağlayın.',
+          source: 'deterministic',
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
+interface TranscriptWordSpan {
+  word: string;
+  start: number;
+  end: number;
+}
+
+interface SilenceInterval {
+  start: number;
+  end: number;
+  dur: number;
+  mid: number;
+}
+
+function extractTranscriptWordsFromRaw(raw: unknown): TranscriptWordSpan[] {
+  const out: TranscriptWordSpan[] = [];
+  const pushWords = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const start =
+        typeof obj.start === 'number'
+          ? obj.start
+          : typeof obj.startSec === 'number'
+            ? obj.startSec
+            : NaN;
+      const end =
+        typeof obj.end === 'number'
+          ? obj.end
+          : typeof obj.endSec === 'number'
+            ? obj.endSec
+            : NaN;
+      const word = String(obj.punctuated_word || obj.word || obj.text || '').trim();
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+        out.push({ word, start, end });
+      }
+    }
+  };
+
+  if (!raw || typeof raw !== 'object') return out;
+  const root = raw as Record<string, unknown>;
+
+  // 1. Deepgram JSON format: results.channels[0].alternatives[0].words
+  const results = root.results as Record<string, unknown> | undefined;
+  const channels = Array.isArray(results?.channels) ? results.channels : [];
+  for (const ch of channels) {
+    const alts = Array.isArray((ch as Record<string, unknown>)?.alternatives)
+      ? ((ch as Record<string, unknown>).alternatives as unknown[])
+      : [];
+    for (const alt of alts) {
+      pushWords((alt as Record<string, unknown>)?.words);
+    }
+  }
+
+  // 2. Flat words array
+  pushWords(root.words);
+
+  // 3. Segments with nested words
+  const segs = Array.isArray(root.segments)
+    ? root.segments
+    : Array.isArray(root.transcriptSegments)
+      ? root.transcriptSegments
+      : [];
+  for (const seg of segs) {
+    if (seg && typeof seg === 'object') {
+      pushWords((seg as Record<string, unknown>).words);
+    }
+  }
+
+  out.sort((a, b) => a.start - b.start);
+  return out;
+}
+
+async function detectAudioSilenceValleysViaFfmpeg(params: {
+  audioPath: string;
+  targetSec: number;
+  windowSec: number;
+  minSilenceDur: number;
+  noiseDb: number;
+}): Promise<SilenceInterval[] | null> {
+  const { audioPath, targetSec, windowSec, minSilenceDur, noiseDb } = params;
+  if (!audioPath || !fs.existsSync(audioPath)) return null;
+
+  const winStart = Math.max(0, targetSec - windowSec);
+  const winDur = Math.max(0.5, targetSec + windowSec - winStart);
+
+  const res = await spawnCollectBuffer(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-hide_banner',
+      '-ss',
+      winStart.toFixed(3),
+      '-t',
+      winDur.toFixed(3),
+      '-i',
+      audioPath,
+      '-af',
+      `silencedetect=noise=${noiseDb}dB:d=${minSilenceDur.toFixed(2)}`,
+      '-f',
+      'null',
+      '-',
+    ],
+    15_000
+  );
+  if (res.code !== 0 && !res.stderr.includes('silence_')) {
+    return null;
+  }
+
+  const intervals: SilenceInterval[] = [];
+  let pendingStart: number | null = null;
+  const startRe = /silence_start:\s*(-?\d+(?:\.\d+)?)/;
+  const endRe = /silence_end:\s*(-?\d+(?:\.\d+)?)(?:\s*\|\s*silence_duration:\s*(-?\d+(?:\.\d+)?))?/;
+
+  for (const line of res.stderr.split(/\r?\n/)) {
+    const sm = line.match(startRe);
+    if (sm) {
+      pendingStart = Number.parseFloat(sm[1]);
+      continue;
+    }
+    const em = line.match(endRe);
+    if (em) {
+      const endRel = Number.parseFloat(em[1]);
+      const durVal = em[2] !== undefined ? Number.parseFloat(em[2]) : null;
+      const startRel =
+        pendingStart !== null
+          ? pendingStart
+          : durVal !== null
+            ? Math.max(0, endRel - durVal)
+            : endRel;
+      pendingStart = null;
+      const sAbs = winStart + Math.max(0, startRel);
+      const eAbs = winStart + Math.max(startRel, endRel);
+      const dur = Math.max(0, eAbs - sAbs);
+      if (dur >= minSilenceDur * 0.85) {
+        intervals.push({ start: sAbs, end: eAbs, dur, mid: (sAbs + eAbs) / 2 });
+      }
+    }
+  }
+  if (pendingStart !== null) {
+    const sAbs = winStart + Math.max(0, pendingStart);
+    const eAbs = winStart + winDur;
+    const dur = Math.max(0, eAbs - sAbs);
+    if (dur >= minSilenceDur * 0.85) {
+      intervals.push({ start: sAbs, end: eAbs, dur, mid: (sAbs + eAbs) / 2 });
+    }
+  }
+  return intervals;
+}
+
+/**
+ * v4.9.2 Check #1 (0-LLM): Detects Chapter 2+ start cuts (`chapterTitles` / `is_chapter_start`)
+ * that land directly inside a spoken word (Deepgram word timestamps) or non-silence speech
+ * (±0.6s FFmpeg `silencedetect`), reporting the nearest silence timestamp for 0-word-cut safety.
+ */
+export async function auditChapterCutMidSpeechDeterministic(params: {
+  projectDir: string;
+  timeline: AuditTimelineDocument;
+  scenes: AuditTimelineScene[];
+  targetIndices?: number[];
+  narrationFileAbs?: string | null;
+  windowSec?: number;
+  proximitySec?: number;
+  silenceMarginSec?: number;
+  minSilenceDur?: number;
+  noiseDb?: number;
+}): Promise<QualityAuditIssue[]> {
+  const { projectDir, timeline, scenes } = params;
+  const windowSec = params.windowSec ?? 2.5;
+  const proximitySec = params.proximitySec ?? 0.6;
+  const silenceMarginSec = params.silenceMarginSec ?? 0.12;
+  const minSilenceDur = params.minSilenceDur ?? 0.25;
+  const noiseDb = params.noiseDb ?? -32;
+  const targetSet = params.targetIndices ? new Set(params.targetIndices) : null;
+
+  // 1. Compute cumulative scene start times fallback
+  const sceneStartSecs: number[] = [];
+  let cursor = 0;
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const s =
+      typeof sc?.startSec === 'number' && Number.isFinite(sc.startSec) ? sc.startSec : cursor;
+    sceneStartSecs.push(s);
+    const dur =
+      typeof sc?.durationSec === 'number' && Number.isFinite(sc.durationSec) && sc.durationSec > 0
+        ? sc.durationSec
+        : 8;
+    cursor = s + dur;
+  }
+
+  // 2. Collect Chapter 2+ cut points from chapterTitles & scene is_chapter_start flags
+  interface ChapterCutCandidate {
+    cutSec: number;
+    chapterTitle: string;
+    sceneIndex: number;
+  }
+  const cuts: ChapterCutCandidate[] = [];
+  const pushCut = (cutSec: number, chapterTitle: string, sceneIndex: number) => {
+    if (!Number.isFinite(cutSec) || cutSec <= 1.0) return;
+    if (cuts.some((c) => Math.abs(c.cutSec - cutSec) < 0.35)) return;
+    cuts.push({ cutSec, chapterTitle, sceneIndex });
+  };
+
+  const findNearestSceneIndex = (sec: number): number => {
+    if (scenes.length === 0) return 0;
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < sceneStartSecs.length; i++) {
+      const diff = Math.abs(sceneStartSecs[i] - sec);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
+  const chapterTitles = Array.isArray(timeline.chapterTitles) ? timeline.chapterTitles : [];
+  for (let i = 0; i < chapterTitles.length; i++) {
+    const ch = chapterTitles[i];
+    const startSec =
+      typeof ch?.startSec === 'number'
+        ? ch.startSec
+        : typeof ch?.start === 'number'
+          ? ch.start
+          : typeof ch?.timeSec === 'number'
+            ? ch.timeSec
+            : NaN;
+    if (i === 0 && (!Number.isFinite(startSec) || startSec <= 2.0)) continue;
+    if (Number.isFinite(startSec) && startSec > 1.0) {
+      const label = String(ch?.title || ch?.label || `Bölüm ${i + 1}`).trim();
+      pushCut(startSec, label, findNearestSceneIndex(startSec));
+    }
+  }
+
+  for (let i = 1; i < scenes.length; i++) {
+    const sc = scenes[i];
+    if (sc?.is_chapter_start === true || sc?.isChapterStart === true) {
+      const startSec = sceneStartSecs[i];
+      const label = String(
+        sc.chapterTitle || sc.chapter || sc.cleanTitle || sc.title || `Sahne #${i + 1}`
+      ).trim();
+      pushCut(startSec, label, i);
+    }
+  }
+
+  if (cuts.length === 0) return [];
+
+  // 3. Load Deepgram / transcript word-level timestamps (0-FFmpeg)
+  let words: TranscriptWordSpan[] = extractTranscriptWordsFromRaw(timeline);
+  if (words.length === 0 && projectDir) {
+    const transcriptCandidates = ['transcript.json', 'deepgram_transcript.json'];
+    for (const rel of transcriptCandidates) {
+      const abs = resolveInsideDir(projectDir, rel);
+      if (abs && fs.existsSync(abs)) {
+        try {
+          const parsed = JSON.parse((await fsp.readFile(abs, 'utf8')).replace(/^\uFEFF/, ''));
+          words = extractTranscriptWordsFromRaw(parsed);
+          if (words.length > 0) break;
+        } catch {
+          // ignore malformed transcript json
+        }
+      }
+    }
+  }
+
+  // 4. Resolve narration audio file for FFmpeg silencedetect
+  let audioAbs: string | null = params.narrationFileAbs || null;
+  if (!audioAbs && projectDir) {
+    const audioCandidates = [
+      typeof timeline.audioFile === 'string' ? timeline.audioFile.trim() : '',
+      typeof timeline.audioFilename === 'string' ? timeline.audioFilename.trim() : '',
+      'input.mp3',
+      'input.wav',
+      'input.m4a',
+    ].filter(Boolean);
+    for (const rel of audioCandidates) {
+      const abs = resolveInsideDir(projectDir, rel);
+      if (abs && fs.existsSync(abs)) {
+        audioAbs = abs;
+        break;
+      }
+    }
+    if (!audioAbs) {
+      const detected = findProjectSourceNarrationAudio(projectDir, timeline);
+      if (detected) audioAbs = detected.absPath;
+    }
+  }
+
+  const issues: QualityAuditIssue[] = [];
+
+  for (const cut of cuts) {
+    if (targetSet && !targetSet.has(cut.sceneIndex)) continue;
+    const sc = scenes[cut.sceneIndex];
+    const orderNumber =
+      typeof sc?.orderNumber === 'number' ? sc.orderNumber : cut.sceneIndex + 1;
+    const sceneTitle = String(
+      sc?.cleanTitle || sc?.title || cut.chapterTitle || `Sahne #${orderNumber}`
+    ).trim();
+
+    let flagged = false;
+    let severity: QualityAuditSeverity = 'warning';
+    let visualObservation = '';
+    let evidence = '';
+    let suggestedSec: number | null = null;
+
+    // Signal A: Deepgram / Transcript word-level check
+    if (words.length > 0) {
+      const slicedWord = words.find(
+        (w) => cut.cutSec > w.start + 0.04 && cut.cutSec < w.end - 0.04
+      );
+
+      // Compute nearest inter-word silence gap (>= minSilenceDur) in [cut - windowSec, cut + windowSec]
+      let bestGapMid: number | null = null;
+      let bestGapScore = -Infinity;
+      let hasGapWithinProximity = false;
+      for (let wi = 0; wi < words.length - 1; wi++) {
+        const gStart = words[wi].end;
+        const gEnd = words[wi + 1].start;
+        const gDur = gEnd - gStart;
+        if (gDur < minSilenceDur) continue;
+        const gMid = (gStart + gEnd) / 2;
+        if (
+          Math.abs(gMid - cut.cutSec) <= proximitySec ||
+          (cut.cutSec >= gStart && cut.cutSec <= gEnd)
+        ) {
+          hasGapWithinProximity = true;
+        }
+        if (Math.abs(gMid - cut.cutSec) <= windowSec) {
+          const score = Math.min(gDur, 2.0) * 1.5 - Math.abs(gMid - cut.cutSec) * 0.4;
+          if (score > bestGapScore) {
+            bestGapScore = score;
+            bestGapMid = gMid;
+          }
+        }
+      }
+
+      if (slicedWord) {
+        flagged = true;
+        severity = 'critical';
+        suggestedSec = bestGapMid;
+        visualObservation = `Bölüm başı kesimi ("${cut.chapterTitle}") konuşulan "${slicedWord.word}" kelimesinin tam ortasına (${cut.cutSec.toFixed(2)}s) denk geliyor.`;
+        evidence = `Bölüm kesimi ${cut.cutSec.toFixed(2)}s noktasında "${slicedWord.word}" (${slicedWord.start.toFixed(2)}s–${slicedWord.end.toFixed(2)}s) kelimesini bölüyor.${
+          suggestedSec !== null
+            ? ` Önerilen en yakın sessizlik saniyesi: ${suggestedSec.toFixed(2)}s.`
+            : ''
+        }`;
+      } else {
+        const hasNearbySpeechBefore = words.some(
+          (w) => cut.cutSec - w.end >= 0 && cut.cutSec - w.end < 0.25
+        );
+        const hasNearbySpeechAfter = words.some(
+          (w) => w.start - cut.cutSec >= 0 && w.start - cut.cutSec < 0.25
+        );
+        if (hasNearbySpeechBefore && hasNearbySpeechAfter && !hasGapWithinProximity) {
+          flagged = true;
+          severity = 'warning';
+          suggestedSec = bestGapMid;
+          visualObservation = `Bölüm başı kesimi ("${cut.chapterTitle}") akıcı cümle ortasına (${cut.cutSec.toFixed(2)}s) denk geliyor; ±${proximitySec}s içinde sessizlik aralığı yok.`;
+          evidence = `Bölüm kesimi ${cut.cutSec.toFixed(2)}s noktasında ardışık kelimeler arasında yeterli sessizlik nefesi (<${minSilenceDur}s) olmadan kesim yapıyor.${
+            suggestedSec !== null
+              ? ` Önerilen en yakın sessizlik saniyesi: ${suggestedSec.toFixed(2)}s.`
+              : ''
+          }`;
+        }
+      }
+    }
+
+    // Signal B: FFmpeg acoustic silencedetect (runs when narration audio exists)
+    if (audioAbs && (!flagged || suggestedSec === null)) {
+      const valleys = await detectAudioSilenceValleysViaFfmpeg({
+        audioPath: audioAbs,
+        targetSec: cut.cutSec,
+        windowSec,
+        minSilenceDur,
+        noiseDb,
+      });
+      if (valleys !== null) {
+        const insideSafeSilence = valleys.some(
+          (v) =>
+            cut.cutSec >= v.start + silenceMarginSec && cut.cutSec <= v.end - silenceMarginSec
+        );
+        const insideProximitySilence = valleys.some(
+          (v) =>
+            (cut.cutSec >= v.start && cut.cutSec <= v.end) ||
+            Math.abs(v.mid - cut.cutSec) <= proximitySec
+        );
+
+        let bestAcousticMid: number | null = null;
+        let bestScore = -Infinity;
+        for (const v of valleys) {
+          const dist = Math.abs(v.mid - cut.cutSec);
+          const score = Math.min(v.dur, 2.0) * 1.5 - dist * 0.4;
+          if (score > bestScore) {
+            bestScore = score;
+            bestAcousticMid = v.mid;
+          }
+        }
+
+        if (flagged && suggestedSec === null && bestAcousticMid !== null) {
+          suggestedSec = bestAcousticMid;
+          evidence += ` Önerilen en yakın sessizlik saniyesi: ${bestAcousticMid.toFixed(2)}s.`;
+        } else if (!flagged && !insideSafeSilence) {
+          flagged = true;
+          severity = insideProximitySilence ? 'warning' : 'critical';
+          suggestedSec = bestAcousticMid;
+          visualObservation = insideProximitySilence
+            ? `Bölüm başı kesimi ("${cut.chapterTitle}") ses sessizlik kenarına çok yakın (${cut.cutSec.toFixed(2)}s).`
+            : `Bölüm başı kesimi ("${cut.chapterTitle}") aktif konuşma ortasına (${cut.cutSec.toFixed(2)}s) denk geliyor (±${proximitySec}s içinde sessizlik yok).`;
+          evidence = `FFmpeg silencedetect taramasında ${cut.cutSec.toFixed(2)}s noktasında güvenli sessizlik aralığı (≥${silenceMarginSec}s marj) bulunamadı.${
+            suggestedSec !== null
+              ? ` Önerilen en yakın sessizlik saniyesi: ${suggestedSec.toFixed(2)}s.`
+              : ` ±${windowSec}s penceresinde belirgin sessizlik vadisi tespit edilemedi.`
+          }`;
+        }
+      }
+    }
+
+    if (flagged) {
+      issues.push({
+        id: buildQualityIssueId({
+          sceneIndex: cut.sceneIndex,
+          category: 'visual_defect',
+          source: 'deterministic',
+          evidence,
+        }),
+        sceneIndex: cut.sceneIndex,
+        orderNumber,
+        sceneTitle,
+        severity,
+        category: 'visual_defect',
+        visualObservation,
+        evidence,
+        fixHint:
+          suggestedSec !== null
+            ? `Bölüm başlangıç zamanını ${suggestedSec.toFixed(2)}s sessizlik vadisine kaydırın (render_v2.py v4.9.2 Chapter-Snap bu kesimi render sırasında otomatik olarak da sessizliğe çeker).`
+            : 'Bölüm başlangıç zamanını anlatıcı cümle sonundaki sessizlik aralığına kaydırın.',
+        source: 'deterministic',
+      });
     }
   }
 
@@ -3944,6 +4801,37 @@ export async function runDeterministicPreAudit(params: {
   const hasNarrationAudio = Boolean(foundNarrationFile);
   if (!hasNarrationAudio) {
     audioWarnings.push('Anlatım sesi (input.mp3) proje klasöründe bulunamadı.');
+  }
+
+  // 3b (v4.9.2): Cross-era / foreign-project archive filename leak shield (0-LLM)
+  const crossEraLeakIssues = auditCrossEraMediaLeakDeterministic({
+    projectSlug: timeline.projectSlug || path.basename(projectDir),
+    projectTitle: timeline.projectTitle || timeline.title,
+    timeline,
+    scenes,
+    targetIndices,
+    eraAnchor: timeline.eraAnchor ?? null,
+  });
+  if (crossEraLeakIssues.length > 0) {
+    extraIssues.push(...crossEraLeakIssues);
+  }
+
+  // 3c (v4.9.2): Chapter-cut mid-speech / mid-word detector (0-LLM: Deepgram + FFmpeg silencedetect)
+  const foundNarrationAbs = foundNarrationFile
+    ? resolveInsideDir(projectDir, foundNarrationFile)
+    : null;
+  const chapterCutIssues = await auditChapterCutMidSpeechDeterministic({
+    projectDir,
+    timeline,
+    scenes,
+    targetIndices,
+    narrationFileAbs: foundNarrationAbs,
+  });
+  if (chapterCutIssues.length > 0) {
+    extraIssues.push(...chapterCutIssues);
+    audioWarnings.push(
+      `Bölüm başı konuşma-ortası kesim riski: ${chapterCutIssues.length} bölüm başlangıcı kelime/konuşma içine denk geliyor.`
+    );
   }
 
   const BGM_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus']);
