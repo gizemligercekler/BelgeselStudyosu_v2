@@ -375,3 +375,336 @@ export function formatMotionThemePromptBlock(
       * \`--theme-muted: ${palette.muted}\` (ikincil açıklama/etiket rengi)
       * \`--theme-glow: ${palette.glow}\` (ışık hüzmesi & optik hale rengi)`;
 }
+
+function hexToRgbTuple(hexColor: string): [number, number, number] {
+  let cleaned = String(hexColor || '').trim().replace(/^#/, '');
+  if (cleaned.length === 3) {
+    cleaned = cleaned
+      .split('')
+      .map((c) => c + c)
+      .join('');
+  }
+  if (!/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return [217, 160, 67];
+  }
+  return [
+    Number.parseInt(cleaned.slice(0, 2), 16),
+    Number.parseInt(cleaned.slice(2, 4), 16),
+    Number.parseInt(cleaned.slice(4, 6), 16),
+  ];
+}
+
+function hexToRgbCsv(hexColor: string): string {
+  const [r, g, b] = hexToRgbTuple(hexColor);
+  return `${r}, ${g}, ${b}`;
+}
+
+const PROTECTED_BRAND_TEMPLATE_NAMES = new Set([
+  'brand_intro',
+  'brand_intro.html',
+  'brand_outro',
+  'brand_outro.html',
+  'youtube_cta_overlay',
+  'youtube_cta_overlay.html',
+]);
+
+const PROTECTED_BRAND_HTML_PATTERNS: readonly RegExp[] = [
+  /data-cinema-v5-skip=["']1["']/i,
+  /<title>[^<]*Brand\s+(?:Intro|Outro)\b/i,
+  /youtube_cta_overlay/i,
+  /id=["']brandLogo["']/i,
+  /id=["']channelLogoImg["']/i,
+];
+
+const LEGACY_GOLD_ACCENT_HEXES: readonly string[] = [
+  '#d9a043',
+  '#d4af37',
+  '#c89b3c',
+  '#f59e0b',
+  '#b8860b',
+  '#d99b26',
+  '#c9982e',
+  '#c59b27',
+  '#b98a2f',
+  '#e0a838',
+  '#e6a825',
+  '#d49b35',
+];
+
+const LEGACY_GOLD_ACCENT2_HEXES: readonly string[] = [
+  '#e5b85e',
+  '#e2b857',
+  '#f5c451',
+  '#f5cd78',
+  '#e8b85c',
+  '#fbbf24',
+  '#facc15',
+  '#fcd34d',
+  '#f6d07a',
+  '#fde68a',
+];
+
+const LEGACY_DARK_BG_HEXES: readonly string[] = [
+  '#05080e',
+  '#060910',
+  '#080b11',
+  '#070a10',
+  '#04070d',
+  '#090d16',
+  '#0a0e17',
+  '#05070c',
+];
+
+const LEGACY_DARK_SURFACE_HEXES: readonly string[] = [
+  '#0d131f',
+  '#121824',
+  '#0f1521',
+  '#111827',
+  '#0e1420',
+  '#141b29',
+  '#131926',
+  '#161e2e',
+];
+
+const LEGACY_GOLD_ACCENT_RGB_KEYS: readonly string[] = [
+  '217,160,67',
+  '212,175,55',
+  '245,158,11',
+  '200,155,60',
+  '184,134,11',
+  '217,155,38',
+];
+
+const LEGACY_GOLD_GLOW_RGB_KEYS: readonly string[] = [
+  '245,205,120',
+  '232,184,92',
+  '229,184,94',
+  '226,184,87',
+  '245,196,81',
+  '251,191,36',
+];
+
+const LEGACY_DARK_BG_RGB_KEYS: readonly string[] = [
+  '5,8,14',
+  '6,9,16',
+  '8,11,17',
+];
+
+const LEGACY_DARK_SURFACE_RGB_KEYS: readonly string[] = [
+  '13,19,31',
+  '18,24,36',
+  '15,21,33',
+];
+
+const AMBIENT_BLUR_EXEMPT_RE =
+  /bg-photo|bg-layer|bg-blur|ambient|light-shaft|cv5-light-shaft|nebula|mist|fog|halo|orb/i;
+
+const EXISTING_THEME_STYLE_RE =
+  /<style\b[^>]*(?:id=["']cinema-theme-override["']|data-motion-theme=["']1["'])[^>]*>[\s\S]*?<\/style>\s*/gi;
+
+function isProtectedBrandHtml(htmlText: string, templateName = ''): boolean {
+  const base = String(templateName || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .pop()
+    ?.trim()
+    .toLowerCase();
+  if (base && PROTECTED_BRAND_TEMPLATE_NAMES.has(base)) {
+    return true;
+  }
+  return PROTECTED_BRAND_HTML_PATTERNS.some((re) => re.test(htmlText));
+}
+
+export function buildMotionThemeOverrideStyle(
+  themeId?: MotionThemeId | string | null
+): string {
+  const pal = resolveMotionTheme(themeId);
+  const accentRgb = hexToRgbCsv(pal.accent);
+  const glowRgb = hexToRgbCsv(pal.glow);
+  const bgRgb = hexToRgbCsv(pal.bg);
+  const surfaceRgb = hexToRgbCsv(pal.surface);
+  return [
+    `<style id="cinema-theme-override" data-motion-theme="1" data-theme-id="${pal.id}">`,
+    ':root {',
+    `  --theme-bg: ${pal.bg};`,
+    `  --theme-surface: ${pal.surface};`,
+    `  --theme-accent: ${pal.accent};`,
+    `  --theme-accent-2: ${pal.accent2};`,
+    `  --theme-paper: ${pal.paper};`,
+    `  --theme-ink: ${pal.ink};`,
+    `  --theme-muted: ${pal.muted};`,
+    `  --theme-glow: ${pal.glow};`,
+    `  --theme-accent-rgb: ${accentRgb};`,
+    `  --theme-glow-rgb: ${glowRgb};`,
+    `  --theme-bg-rgb: ${bgRgb};`,
+    `  --theme-surface-rgb: ${surfaceRgb};`,
+    `  --cv5-bg-obsidian: ${pal.bg};`,
+    `  --cv5-bg-slate: ${pal.surface};`,
+    `  --cv5-bg-parchment: ${pal.paper};`,
+    `  --cv5-accent: ${pal.accent};`,
+    `  --cv5-accent-bright: ${pal.accent2};`,
+    `  --cv5-ink-primary: ${pal.ink};`,
+    `  --cv5-ink-muted: ${pal.muted};`,
+    '}',
+    '/* Motion Engine v6.1 Broadcast Safe-Area & Right/Bottom Overflow Shield */',
+    'html, body { box-sizing: border-box; overflow: hidden !important; }',
+    '.cv5-stage, .stage, #stage { box-sizing: border-box; overflow: hidden !important; max-width: 1920px; max-height: 1080px; }',
+    '.cv5-editorial-card, .cv6-depth-card, .card, .callout-card, .info-card, aside {',
+    '  box-sizing: border-box;',
+    '  max-width: calc(1920px - 96px);',
+    '  overflow-wrap: break-word;',
+    '  word-wrap: break-word;',
+    '}',
+    '.cv5-rack-fg { filter: none !important; }',
+    '</style>',
+  ].join('\n');
+}
+
+function sharpenHeavyEntranceBlur(htmlText: string): string {
+  const lines = htmlText.split(/(\r?\n)/);
+  // lines contains alternating [lineText, lineBreak, lineText, ...]
+  const pureLines: string[] = [];
+  for (let i = 0; i < lines.length; i += 2) {
+    pureLines.push(lines[i] ?? '');
+  }
+
+  for (let idx = 0; idx < pureLines.length; idx++) {
+    const line = pureLines[idx];
+    if (!/blur\s*\(|data-rack-max-blur/i.test(line)) continue;
+    const prevCtx = `${pureLines[idx - 2] || ''} ${pureLines[idx - 1] || ''} ${line}`;
+    if (AMBIENT_BLUR_EXEMPT_RE.test(prevCtx)) continue;
+
+    let updated = line.replace(
+      /((?<!backdrop-)filter\s*[:=][^;\n]*?\bblur\(\s*)(\d+(?:\.\d+)?)(\s*px\s*\))/gi,
+      (full, prefix: string, numStr: string, suffix: string) => {
+        const px = Number.parseFloat(numStr);
+        return Number.isFinite(px) && px > 4 ? `${prefix}0${suffix}` : full;
+      }
+    );
+
+    updated = updated.replace(
+      /blur\(\s*\$\{[^}]*?\*\s*(\d+(?:\.\d+)?)[^}]*\}\s*px\s*\)/gi,
+      (full, numStr: string) => {
+        const px = Number.parseFloat(numStr);
+        return Number.isFinite(px) && px > 4 ? 'blur(0px)' : full;
+      }
+    );
+
+    updated = updated.replace(
+      /blur\(\s*['"]\s*\+[^+;\n]*?\*\s*(\d+(?:\.\d+)?)[^;\n]*?\+\s*['"]\s*px\s*\)/gi,
+      (full, numStr: string) => {
+        const px = Number.parseFloat(numStr);
+        return Number.isFinite(px) && px > 4 ? 'blur(0px)' : full;
+      }
+    );
+
+    if (/data-rack-focus\s*=\s*["']fg["']/i.test(updated)) {
+      updated = updated.replace(
+        /(data-rack-max-blur\s*=\s*["'])(\d+(?:\.\d+)?)(["'])/gi,
+        (full, pre: string, numStr: string, suf: string) => {
+          const px = Number.parseFloat(numStr);
+          return Number.isFinite(px) && px > 4 ? `${pre}0${suf}` : full;
+        }
+      );
+    }
+
+    lines[idx * 2] = updated;
+  }
+
+  return lines.join('');
+}
+
+/**
+ * Belgesel Stüdyosu v4.9.3 — 0-LLM deterministic Broadcast Theme + 0px Sharp-Opening converter
+ * for custom_html scenes (mirrors `motion-engine/motion_themes.py:retheme_and_sharpen_custom_html` 1:1).
+ */
+export function rethemeAndSharpenCustomHtml(
+  htmlText: string,
+  themeId?: MotionThemeId | string | null,
+  templateName = ''
+): string {
+  if (!htmlText || typeof htmlText !== 'string') return htmlText;
+  if (isProtectedBrandHtml(htmlText, templateName)) return htmlText;
+
+  const pal = resolveMotionTheme(themeId);
+  const targetId = pal.id;
+  const accentRgb = hexToRgbCsv(pal.accent);
+  const glowRgb = hexToRgbCsv(pal.glow);
+  const bgRgb = hexToRgbCsv(pal.bg);
+  const surfaceRgb = hexToRgbCsv(pal.surface);
+
+  let out = htmlText.replace(EXISTING_THEME_STYLE_RE, '');
+
+  const hexMap = new Map<string, string>();
+  const rgbMap = new Map<string, string>();
+
+  if (targetId !== DEFAULT_MOTION_THEME_ID) {
+    for (const h of LEGACY_GOLD_ACCENT_HEXES) hexMap.set(h.toLowerCase(), pal.accent);
+    for (const h of LEGACY_GOLD_ACCENT2_HEXES) hexMap.set(h.toLowerCase(), pal.accent2);
+    for (const h of LEGACY_DARK_BG_HEXES) hexMap.set(h.toLowerCase(), pal.bg);
+    for (const h of LEGACY_DARK_SURFACE_HEXES) hexMap.set(h.toLowerCase(), pal.surface);
+
+    for (const k of LEGACY_GOLD_ACCENT_RGB_KEYS) rgbMap.set(k, accentRgb);
+    for (const k of LEGACY_GOLD_GLOW_RGB_KEYS) rgbMap.set(k, glowRgb);
+    for (const k of LEGACY_DARK_BG_RGB_KEYS) rgbMap.set(k, bgRgb);
+    for (const k of LEGACY_DARK_SURFACE_RGB_KEYS) rgbMap.set(k, surfaceRgb);
+  }
+
+  for (const otherId of MOTION_THEME_IDS) {
+    if (otherId === targetId) continue;
+    const otherPal = MOTION_THEMES[otherId];
+    hexMap.set(otherPal.accent.toLowerCase(), pal.accent);
+    hexMap.set(otherPal.accent2.toLowerCase(), pal.accent2);
+    hexMap.set(otherPal.glow.toLowerCase(), pal.glow);
+    hexMap.set(otherPal.bg.toLowerCase(), pal.bg);
+    hexMap.set(otherPal.surface.toLowerCase(), pal.surface);
+    hexMap.set(otherPal.paper.toLowerCase(), pal.paper);
+
+    const toKey = (hex: string) => hexToRgbTuple(hex).join(',');
+    rgbMap.set(toKey(otherPal.accent), accentRgb);
+    rgbMap.set(toKey(otherPal.accent2), glowRgb);
+    rgbMap.set(toKey(otherPal.glow), glowRgb);
+    rgbMap.set(toKey(otherPal.bg), bgRgb);
+    rgbMap.set(toKey(otherPal.surface), surfaceRgb);
+  }
+
+  if (hexMap.size > 0) {
+    const escapedKeys = Array.from(hexMap.keys()).map((k) =>
+      k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    );
+    const hexRe = new RegExp(`(?<![0-9a-fA-F])(${escapedKeys.join('|')})(?![0-9a-fA-F])`, 'gi');
+    out = out.replace(hexRe, (match) => hexMap.get(match.toLowerCase()) ?? match);
+  }
+
+  if (rgbMap.size > 0) {
+    out = out.replace(
+      /(rgba?)\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(\s*,\s*[^)]+)?\)/gi,
+      (full, fnName: string, r: string, g: string, b: string, alpha?: string) => {
+        const key = `${Number.parseInt(r, 10)},${Number.parseInt(g, 10)},${Number.parseInt(b, 10)}`;
+        const mapped = rgbMap.get(key);
+        if (!mapped) return full;
+        return `${fnName}(${mapped}${alpha || ''})`;
+      }
+    );
+  }
+
+  out = sharpenHeavyEntranceBlur(out);
+
+  const overrideStyle = buildMotionThemeOverrideStyle(targetId);
+  const headCloseMatch = /<\/head\s*>/i.exec(out);
+  if (headCloseMatch) {
+    const idx = headCloseMatch.index;
+    out = `${out.slice(0, idx)}\n${overrideStyle}\n${out.slice(idx)}`;
+  } else {
+    const bodyOpenMatch = /<body\b[^>]*>/i.exec(out);
+    if (bodyOpenMatch) {
+      const idx = bodyOpenMatch.index;
+      out = `${out.slice(0, idx)}\n${overrideStyle}\n${out.slice(idx)}`;
+    } else {
+      out = `${overrideStyle}\n${out}`;
+    }
+  }
+
+  return out;
+}
+

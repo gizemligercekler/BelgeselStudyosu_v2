@@ -34,6 +34,7 @@ import {
   formatMotionThemePromptBlock,
   isValidMotionThemeId,
   resolveMotionTheme,
+  rethemeAndSharpenCustomHtml,
   suggestMotionThemeForProject,
   type MotionThemeId,
   type MotionThemePalette,
@@ -7076,6 +7077,211 @@ export function resolveProjectMotionThemeId(
   return suggestMotionThemeForProject(title, topic, era);
 }
 
+export interface DiskSelectiveSubtitleEntry {
+  id: string;
+  startSec: number;
+  endSec: number;
+  source: string;
+  text: string;
+  kind: 'ayet' | 'alinti' | 'diyalog';
+}
+
+function parseSrtTimestampSec(h: string, m: string, s: string, ms: string): number {
+  return (
+    Number.parseInt(h, 10) * 3600 +
+    Number.parseInt(m, 10) * 60 +
+    Number.parseInt(s, 10) +
+    Number.parseInt(ms.padEnd(3, '0').slice(0, 3), 10) / 1000
+  );
+}
+
+/**
+ * v4.9.3: Parses a project's `subtitles.srt` on disk into structured selective subtitle entries
+ * (preserving scripture/quote citations such as `Bakara: 15 — "..."` or `1. Krallar 18:21 — "..."`).
+ */
+export function parseDiskSubtitlesSrtToEntries(rawSrt: string): DiskSelectiveSubtitleEntry[] {
+  const normalized = String(rawSrt || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+  if (!normalized) return [];
+
+  const blocks = normalized.split(/\n\s*\n/);
+  const tsRe =
+    /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/;
+  const out: DiskSelectiveSubtitleEntry[] = [];
+
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const lines = blocks[bIdx]
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+
+    let tsIdx = -1;
+    let match: RegExpMatchArray | null = null;
+    for (let i = 0; i < Math.min(3, lines.length); i++) {
+      const m = lines[i].match(tsRe);
+      if (m) {
+        tsIdx = i;
+        match = m;
+        break;
+      }
+    }
+    if (!match || tsIdx < 0) continue;
+
+    const startSec = Number(
+      Math.max(0, parseSrtTimestampSec(match[1], match[2], match[3], match[4])).toFixed(2)
+    );
+    const rawEnd = parseSrtTimestampSec(match[5], match[6], match[7], match[8]);
+    const endSec = Number(Math.max(startSec + 0.35, rawEnd).toFixed(2));
+    const rawText = lines
+      .slice(tsIdx + 1)
+      .join(' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!rawText) continue;
+
+    let source = '';
+    let text = rawText;
+    let kind: DiskSelectiveSubtitleEntry['kind'] = 'diyalog';
+
+    const emDashMatch = rawText.match(/^([^"“”]{1,48}?)\s+[—–]\s+(.+)$/);
+    if (emDashMatch) {
+      source = emDashMatch[1].trim();
+      text = emDashMatch[2].trim();
+      kind = /\d/.test(source) ? 'ayet' : 'alinti';
+    } else {
+      const firstQuoteIdx = rawText.search(/["“]/);
+      const colonIdx = rawText.indexOf(':');
+      if (colonIdx > 0 && colonIdx <= 36 && (firstQuoteIdx < 0 || colonIdx < firstQuoteIdx)) {
+        source = rawText.slice(0, colonIdx).trim();
+        text = rawText.slice(colonIdx + 1).trim();
+        kind = /\d/.test(source) ? 'ayet' : 'diyalog';
+      } else {
+        source = '';
+        text = rawText;
+        kind = 'ayet';
+      }
+    }
+
+    out.push({
+      id: `disk_srt_${bIdx + 1}`,
+      startSec,
+      endSec,
+      source,
+      text,
+      kind,
+    });
+  }
+
+  return out.sort((a, b) => a.startSec - b.startSec);
+}
+
+export async function loadDiskSelectiveSubtitles(
+  projectDir: string
+): Promise<DiskSelectiveSubtitleEntry[]> {
+  const srtPath = resolveSafePathWithin(projectDir, 'subtitles.srt');
+  if (!srtPath) return [];
+  try {
+    const stat = await fsp.stat(srtPath);
+    if (!stat.isFile() || stat.size <= 0) return [];
+    const raw = await fsp.readFile(srtPath, 'utf-8');
+    if (!raw.trim()) return [];
+    return parseDiskSubtitlesSrtToEntries(raw);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * v4.9.3: Applies 0-LLM Broadcast Theme + 0px Sharp Opening deterministically to project custom_html
+ * files on disk (strictly confined inside `projectDir`; never touches brand_intro.html).
+ */
+export async function rethemeProjectCustomHtmlFilesOnDisk(
+  projectDir: string,
+  scenesArr: Array<Record<string, unknown>>,
+  motionThemeId: MotionThemeId,
+  targetSceneId?: string
+): Promise<number> {
+  if (!projectDir || !Array.isArray(scenesArr) || scenesArr.length === 0) return 0;
+  let updatedCount = 0;
+  const visited = new Set<string>();
+  const targetClean = String(targetSceneId || '').trim();
+
+  for (let i = 0; i < scenesArr.length; i++) {
+    const sc = scenesArr[i];
+    if (!sc || typeof sc !== 'object') continue;
+    if (String(sc.mediaType || '').trim().toLowerCase() !== 'motion_graphic') continue;
+
+    const orderNum = Number(sc.orderNumber) || i + 1;
+    const scId = String(sc.id || '').trim();
+    if (targetClean) {
+      const matches =
+        scId === targetClean ||
+        String(orderNum) === targetClean ||
+        `scene_${orderNum}` === targetClean;
+      if (!matches) continue;
+    }
+
+    const ms =
+      sc.motionSpec && typeof sc.motionSpec === 'object'
+        ? (sc.motionSpec as Record<string, unknown>)
+        : {};
+    const tpl = String(ms.template || '').trim().toLowerCase();
+    const rawRelPath = typeof ms.customHtmlPath === 'string' ? ms.customHtmlPath.trim() : '';
+    if (tpl !== 'custom_html' && !rawRelPath) continue;
+
+    const candidateRels: string[] = [];
+    if (rawRelPath) candidateRels.push(rawRelPath.replace(/\\/g, '/'));
+    if (scId) {
+      const safeToken = scId.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48);
+      if (safeToken) candidateRels.push(`media/motion/custom_${safeToken}.html`);
+    }
+    candidateRels.push(`media/motion/custom_scene_${orderNum}.html`);
+    candidateRels.push(`media/motion/custom_${orderNum}.html`);
+
+    let resolvedAbs: string | null = null;
+    for (const rel of candidateRels) {
+      if (!rel.toLowerCase().endsWith('.html')) continue;
+      const abs = resolveSafePathWithin(projectDir, rel);
+      if (!abs || visited.has(abs)) continue;
+      try {
+        const st = await fsp.stat(abs);
+        if (st.isFile() && st.size > 0) {
+          resolvedAbs = abs;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    if (!resolvedAbs) continue;
+    visited.add(resolvedAbs);
+
+    try {
+      const rawHtml = await fsp.readFile(resolvedAbs, 'utf-8');
+      const transformed = rethemeAndSharpenCustomHtml(
+        rawHtml,
+        motionThemeId,
+        path.basename(resolvedAbs)
+      );
+      if (transformed && transformed !== rawHtml) {
+        const tmpFile = `${resolvedAbs}.${process.pid}.${Date.now()}.tmp`;
+        await fsp.writeFile(tmpFile, transformed, 'utf-8');
+        await fsp.rename(tmpFile, resolvedAbs);
+        updatedCount += 1;
+      }
+    } catch {
+      // Never block theme save / render if an individual custom HTML file is temporarily locked
+    }
+  }
+
+  return updatedCount;
+}
+
 export function buildCustomMotionHtmlSystemInstruction(
   durationSec = 8,
   themeIdOrPalette?: MotionThemeId | MotionThemePalette | string
@@ -13742,6 +13948,16 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
       );
       (snapshotTimelineObj as Record<string, unknown>).motionThemeId = activeBatchThemeId;
 
+      const batchScenes = Array.isArray((snapshotTimelineObj as Record<string, unknown>).scenes)
+        ? ((snapshotTimelineObj as Record<string, unknown>).scenes as Array<Record<string, unknown>>)
+        : [];
+      await rethemeProjectCustomHtmlFilesOnDisk(
+        projectDir,
+        batchScenes,
+        activeBatchThemeId,
+        task.sceneKey
+      );
+
       await fsp.writeFile(
         snapshotTimelinePath,
         JSON.stringify(snapshotTimelineObj, null, 2),
@@ -20195,11 +20411,17 @@ KURALLAR:
         savedFiles.push('transcript.json');
       }
 
+      const srtPath = resolveSafePathWithin(projectDir, 'subtitles.srt');
       let srtToWrite =
         typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0
           ? body.subtitlesSrt
           : '';
-      if (!srtToWrite) {
+      // v4.9.3: Do NOT overwrite an existing project subtitles.srt (e.g. selective verse/quote .SRT)
+      // with full transcript fallback when body.subtitlesSrt was omitted.
+      const existingDiskSrtNonEmpty = Boolean(
+        srtPath && fs.existsSync(srtPath) && fs.statSync(srtPath).size > 0
+      );
+      if (!srtToWrite && !existingDiskSrtNonEmpty) {
         const fallbackSegments =
           extractTranscriptSegmentsList(body.transcriptSegments).length > 0
             ? extractTranscriptSegmentsList(body.transcriptSegments)
@@ -20209,12 +20431,9 @@ KURALLAR:
         }
       }
 
-      if (srtToWrite.trim().length > 0) {
-        const srtPath = resolveSafePathWithin(projectDir, 'subtitles.srt');
-        if (srtPath) {
-          await fsp.writeFile(srtPath, srtToWrite, 'utf-8');
-          savedFiles.push('subtitles.srt');
-        }
+      if (srtToWrite.trim().length > 0 && srtPath) {
+        await fsp.writeFile(srtPath, srtToWrite, 'utf-8');
+        savedFiles.push('subtitles.srt');
       }
 
       if (typeof body.chaptersAss === 'string' && body.chaptersAss.trim().length > 0) {
@@ -25301,6 +25520,16 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       );
       (snapshotTimelineObj as Record<string, unknown>).motionThemeId = activeRenderThemeId;
 
+      const renderScenesArr = Array.isArray((snapshotTimelineObj as Record<string, unknown>).scenes)
+        ? ((snapshotTimelineObj as Record<string, unknown>).scenes as Array<Record<string, unknown>>)
+        : [];
+      await rethemeProjectCustomHtmlFilesOnDisk(
+        projectDir,
+        renderScenesArr,
+        activeRenderThemeId,
+        sceneIdStr || undefined
+      );
+
       await fsp.writeFile(
         snapshotTimelinePath,
         JSON.stringify(snapshotTimelineObj, null, 2),
@@ -26059,6 +26288,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
 
       const detectedAudioFile = await findExistingProjectAudioFile(projectDir);
+      const diskSelectiveSubtitles = await loadDiskSelectiveSubtitles(projectDir);
       let rawText: string | null = null;
       try {
         rawText = await fsp.readFile(timelinePath, 'utf-8');
@@ -26089,6 +26319,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           detectedAudioFile,
           hasServerAudio: Boolean(detectedAudioFile),
           motionThemeId: resolvedThemeId,
+          selectiveSubtitles: diskSelectiveSubtitles,
+          dialogueSubtitles: diskSelectiveSubtitles,
+          hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
+          burnSubtitles: diskSelectiveSubtitles.length > 0,
           audioStreamUrl: detectedAudioFile
             ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
             : null,
@@ -26322,6 +26556,31 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ? tlRecord.motionThemeId
         : projectBrandThemeId ?? resolveProjectMotionThemeId(tlRecord, rawSlug);
 
+      // v4.9.3: Auto-hydrate selective subtitles from projects/<slug>/subtitles.srt on disk when timeline has none
+      const tlSelective = Array.isArray(tlRecord.selectiveSubtitles)
+        ? (tlRecord.selectiveSubtitles as unknown[])
+        : [];
+      const tlDialogue = Array.isArray(tlRecord.dialogueSubtitles)
+        ? (tlRecord.dialogueSubtitles as unknown[])
+        : [];
+      const resolvedSelectiveSubtitles =
+        tlSelective.length > 0
+          ? tlSelective
+          : tlDialogue.length > 0
+            ? tlDialogue
+            : diskSelectiveSubtitles;
+
+      if (resolvedSelectiveSubtitles.length > 0) {
+        if (tlSelective.length === 0) {
+          tlRecord.selectiveSubtitles = resolvedSelectiveSubtitles;
+        }
+        if (tlDialogue.length === 0) {
+          tlRecord.dialogueSubtitles = resolvedSelectiveSubtitles;
+        }
+      }
+      const resolvedBurnSubtitles =
+        resolvedSelectiveSubtitles.length > 0 ? true : Boolean(tlRecord.burnSubtitles);
+
       res.json({
         ok: true,
         projectSlug: rawSlug,
@@ -26333,6 +26592,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         detectedAudioFile: resolvedAudioFile,
         hasServerAudio: Boolean(resolvedAudioFile),
         motionThemeId: resolvedThemeId,
+        selectiveSubtitles: resolvedSelectiveSubtitles,
+        dialogueSubtitles: resolvedSelectiveSubtitles,
+        hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
+        burnSubtitles: resolvedBurnSubtitles,
         audioStreamUrl: resolvedAudioFile
           ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
           : null,
@@ -26347,7 +26610,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
-  // v4.9.2: Proje bazlı 5-Broadcast Tema Seçici (timeline.json + proje brand_config.json izole kayıt)
+  // v4.9.2 + v4.9.3: Proje bazlı 5-Broadcast Tema Seçici (custom_html dahil TÜM motion_graphic sahneleri 0-LLM dönüştürülür)
   app.post('/api/projects/:slug/motion-theme', async (req: Request, res: Response) => {
     try {
       const rawSlug = String(req.params.slug || '').trim();
@@ -26376,9 +26639,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       // 1) Proje-izole brand_config.json içine yaz (global marka dosyasını ASLA etkilemez)
       await patchProjectBrandConfig(BRAND_STORE_CTX, rawSlug, { motionThemeId });
 
-      // 2) Eğer timeline.json varsa atomik olarak motionThemeId kaydet ve 11 şablon sahne ID'lerini topla
+      // 2) Eğer timeline.json varsa atomik olarak motionThemeId kaydet, custom_html dahil TÜM motion_graphic
+      //    sahne ID'lerini topla ve diskteki custom_html dosyalarına 0-LLM tema + 0px keskin açılış uygula.
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
-      let templateMotionSceneIds: string[] = [];
+      let allMotionSceneIds: string[] = [];
+      let customHtmlRethemedCount = 0;
       let updatedTimeline = false;
 
       if (timelinePath && fs.existsSync(timelinePath)) {
@@ -26392,20 +26657,20 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           for (const sc of scenesArr) {
             if (!sc || typeof sc !== 'object') continue;
             if (String(sc.mediaType || '').toLowerCase() !== 'motion_graphic') continue;
-            const ms =
-              sc.motionSpec && typeof sc.motionSpec === 'object'
-                ? (sc.motionSpec as Record<string, unknown>)
-                : {};
-            const tpl = String(ms.template || '').trim().toLowerCase();
-            if (tpl === 'custom_html') continue;
             if (typeof sc.id === 'string' && sc.id.trim()) {
               ids.push(sc.id.trim());
             }
           }
+          const rethemedDiskCount = await rethemeProjectCustomHtmlFilesOnDisk(
+            projectDir,
+            scenesArr,
+            motionThemeId
+          );
           await writeJsonFileAtomic(timelinePath, freshTimeline);
-          return ids;
+          return { ids, rethemedDiskCount };
         });
-        templateMotionSceneIds = result;
+        allMotionSceneIds = result.ids;
+        customHtmlRethemedCount = result.rethemedDiskCount;
         updatedTimeline = true;
       }
 
@@ -26417,7 +26682,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         {
           projectSlug: rawSlug,
           motionThemeId,
-          templateMotionCount: templateMotionSceneIds.length,
+          templateMotionCount: allMotionSceneIds.length,
+          customHtmlRethemedCount,
         }
       );
 
@@ -26427,7 +26693,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         motionThemeId,
         theme,
         updatedTimeline,
-        templateMotionSceneIds,
+        templateMotionSceneIds: allMotionSceneIds,
+        allMotionSceneIds,
+        customHtmlRethemedCount,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Proje broadcast teması kaydedilemedi.';

@@ -200,10 +200,165 @@ def suggest_motion_theme_for_project(title: str = "", topic: str = "", era: str 
     return best_id if best_score > 0 else DEFAULT_MOTION_THEME_ID
 
 
-def build_motion_theme_css(theme_id: Any = None) -> str:
+def _hex_to_rgb_tuple(hex_color: str) -> tuple[int, int, int]:
+    cleaned = str(hex_color or "").strip().lstrip("#")
+    if len(cleaned) == 3:
+        cleaned = "".join(ch * 2 for ch in cleaned)
+    if len(cleaned) != 6 or not re.fullmatch(r"[0-9a-fA-F]{6}", cleaned):
+        return (217, 160, 67)
+    return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+
+
+def _hex_to_rgb_csv(hex_color: str) -> str:
+    r, g, b = _hex_to_rgb_tuple(hex_color)
+    return f"{r}, {g}, {b}"
+
+
+_PROTECTED_BRAND_NAMES = frozenset({
+    "brand_intro",
+    "brand_intro.html",
+    "brand_outro",
+    "brand_outro.html",
+    "youtube_cta_overlay",
+    "youtube_cta_overlay.html",
+})
+
+_PROTECTED_BRAND_HTML_RES = (
+    re.compile(r'data-cinema-v5-skip=["\']1["\']', flags=re.IGNORECASE),
+    re.compile(r"<title>[^<]*Brand\s+(?:Intro|Outro)\b", flags=re.IGNORECASE),
+    re.compile(r"youtube_cta_overlay", flags=re.IGNORECASE),
+    re.compile(r'id=["\']brandLogo["\']', flags=re.IGNORECASE),
+    re.compile(r'id=["\']channelLogoImg["\']', flags=re.IGNORECASE),
+)
+
+_LEGACY_GOLD_ACCENT_HEXES = (
+    "#d9a043",
+    "#d4af37",
+    "#c89b3c",
+    "#f59e0b",
+    "#b8860b",
+    "#d99b26",
+    "#c9982e",
+    "#c59b27",
+    "#b98a2f",
+    "#e0a838",
+    "#e6a825",
+    "#d49b35",
+)
+
+_LEGACY_GOLD_ACCENT2_HEXES = (
+    "#e5b85e",
+    "#e2b857",
+    "#f5c451",
+    "#f5cd78",
+    "#e8b85c",
+    "#fbbf24",
+    "#facc15",
+    "#fcd34d",
+    "#f6d07a",
+    "#fde68a",
+)
+
+_LEGACY_DARK_BG_HEXES = (
+    "#05080e",
+    "#060910",
+    "#080b11",
+    "#070a10",
+    "#04070d",
+    "#090d16",
+    "#0a0e17",
+    "#05070c",
+)
+
+_LEGACY_DARK_SURFACE_HEXES = (
+    "#0d131f",
+    "#121824",
+    "#0f1521",
+    "#111827",
+    "#0e1420",
+    "#141b29",
+    "#131926",
+    "#161e2e",
+)
+
+_LEGACY_GOLD_ACCENT_RGBS = (
+    (217, 160, 67),
+    (212, 175, 55),
+    (245, 158, 11),
+    (200, 155, 60),
+    (184, 134, 11),
+    (217, 155, 38),
+)
+
+_LEGACY_GOLD_GLOW_RGBS = (
+    (245, 205, 120),
+    (232, 184, 92),
+    (229, 184, 94),
+    (226, 184, 87),
+    (245, 196, 81),
+    (251, 191, 36),
+)
+
+_LEGACY_DARK_BG_RGBS = (
+    (5, 8, 14),
+    (6, 9, 16),
+    (8, 11, 17),
+)
+
+_LEGACY_DARK_SURFACE_RGBS = (
+    (13, 19, 31),
+    (18, 24, 36),
+    (15, 21, 33),
+)
+
+_AMBIENT_BLUR_EXEMPT_RE = re.compile(
+    r"bg-photo|bg-layer|bg-blur|ambient|light-shaft|cv5-light-shaft|nebula|mist|fog|halo|orb",
+    flags=re.IGNORECASE,
+)
+
+_RGB_CALL_RE = re.compile(
+    r"(rgba?)\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(\s*,\s*[^)]+)?\)",
+    flags=re.IGNORECASE,
+)
+
+_STATIC_FILTER_BLUR_RE = re.compile(
+    r"((?<!backdrop-)filter\s*[:=][^;\n]*?\bblur\(\s*)(\d+(?:\.\d+)?)(\s*px\s*\))",
+    flags=re.IGNORECASE,
+)
+
+_JS_TEMPLATE_BLUR_RE = re.compile(
+    r"blur\(\s*\$\{[^}]*?\*\s*(\d+(?:\.\d+)?)[^}]*\}\s*px\s*\)",
+    flags=re.IGNORECASE,
+)
+
+_JS_CONCAT_BLUR_RE = re.compile(
+    r"blur\(\s*['\"]\s*\+[^+;\n]*?\*\s*(\d+(?:\.\d+)?)[^;\n]*?\+\s*['\"]\s*px\s*\)",
+    flags=re.IGNORECASE,
+)
+
+_EXISTING_THEME_STYLE_RE = re.compile(
+    r"<style\b[^>]*(?:id=[\"']cinema-theme-override[\"']|data-motion-theme=[\"']1[\"'])[^>]*>[\s\S]*?</style>\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_protected_brand_html(html_text: str, template_name: str = "") -> bool:
+    base = str(template_name or "").replace("\\", "/").split("/")[-1].strip().lower()
+    if base and base in _PROTECTED_BRAND_NAMES:
+        return True
+    src = str(html_text or "")
+    return any(pat.search(src) for pat in _PROTECTED_BRAND_HTML_RES)
+
+
+def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None) -> str:
     pal = resolve_motion_theme(theme_id)
+    accent_rgb = _hex_to_rgb_csv(pal["accent"])
+    glow_rgb = _hex_to_rgb_csv(pal["glow"])
+    bg_rgb = _hex_to_rgb_csv(pal["bg"])
+    surface_rgb = _hex_to_rgb_csv(pal["surface"])
+    id_attr = f' id="{style_id}"' if style_id else ""
     return (
-        f'<style data-motion-theme="1" data-theme-id="{pal["id"]}">\n'
+        f'<style{id_attr} data-motion-theme="1" data-theme-id="{pal["id"]}">\n'
         ":root {\n"
         f'  --theme-bg: {pal["bg"]};\n'
         f'  --theme-surface: {pal["surface"]};\n'
@@ -213,6 +368,10 @@ def build_motion_theme_css(theme_id: Any = None) -> str:
         f'  --theme-ink: {pal["ink"]};\n'
         f'  --theme-muted: {pal["muted"]};\n'
         f'  --theme-glow: {pal["glow"]};\n'
+        f"  --theme-accent-rgb: {accent_rgb};\n"
+        f"  --theme-glow-rgb: {glow_rgb};\n"
+        f"  --theme-bg-rgb: {bg_rgb};\n"
+        f"  --theme-surface-rgb: {surface_rgb};\n"
         f'  --cv5-bg-obsidian: {pal["bg"]};\n'
         f'  --cv5-bg-slate: {pal["surface"]};\n'
         f'  --cv5-bg-parchment: {pal["paper"]};\n'
@@ -233,3 +392,173 @@ def build_motion_theme_css(theme_id: Any = None) -> str:
         ".cv5-rack-fg { filter: none !important; }\n"
         "</style>"
     )
+
+
+def _sharpen_heavy_entrance_blur(html_text: str) -> str:
+    """Reduces heavy foreground entrance blur(>4px) to 0px while preserving backdrop-filter & ambient layers."""
+    lines = html_text.splitlines(keepends=True)
+    out_lines: list[str] = []
+
+    for idx, line in enumerate(lines):
+        if not re.search(r"blur\s*\(|data-rack-max-blur", line, flags=re.IGNORECASE):
+            out_lines.append(line)
+            continue
+
+        prev_ctx = (
+            (lines[idx - 2] if idx >= 2 else "")
+            + " "
+            + (lines[idx - 1] if idx >= 1 else "")
+            + " "
+            + line
+        )
+        if _AMBIENT_BLUR_EXEMPT_RE.search(prev_ctx):
+            out_lines.append(line)
+            continue
+
+        updated = line
+
+        def _repl_static(m: re.Match[str]) -> str:
+            try:
+                px = float(m.group(2))
+            except ValueError:
+                return m.group(0)
+            return f"{m.group(1)}0{m.group(3)}" if px > 4.0 else m.group(0)
+
+        updated = _STATIC_FILTER_BLUR_RE.sub(_repl_static, updated)
+
+        def _repl_js_dynamic(m: re.Match[str]) -> str:
+            try:
+                px = float(m.group(1))
+            except ValueError:
+                return m.group(0)
+            return "blur(0px)" if px > 4.0 else m.group(0)
+
+        updated = _JS_TEMPLATE_BLUR_RE.sub(_repl_js_dynamic, updated)
+        updated = _JS_CONCAT_BLUR_RE.sub(_repl_js_dynamic, updated)
+
+        if re.search(r'data-rack-focus\s*=\s*["\']fg["\']', updated, flags=re.IGNORECASE):
+            def _repl_rack(m: re.Match[str]) -> str:
+                try:
+                    px = float(m.group(2))
+                except ValueError:
+                    return m.group(0)
+                return f'{m.group(1)}0{m.group(3)}' if px > 4.0 else m.group(0)
+
+            updated = re.sub(
+                r'(data-rack-max-blur\s*=\s*["\'])(\d+(?:\.\d+)?)(["\'])',
+                _repl_rack,
+                updated,
+                flags=re.IGNORECASE,
+            )
+
+        out_lines.append(updated)
+
+    return "".join(out_lines)
+
+
+def retheme_and_sharpen_custom_html(
+    html_text: str,
+    theme_id: Any = None,
+    *,
+    template_name: str = "",
+) -> str:
+    """
+    Belgesel Stüdyosu v4.9.3 — 0-LLM deterministic theme + 0px sharp-opening converter for custom_html scenes.
+    - Strictly leaves brand_intro.html / brand_outro.html / youtube_cta_overlay.html completely untouched.
+    - Remaps hardcoded legacy gold/amber & dark navy/obsidian hex + rgba() colors to the selected broadcast theme
+      (preserving readable light ink colors like #F4EEE1 / #F8FAFC and DOM structure).
+    - Supports clean round-trip switching across all 5 broadcast themes in a single pass.
+    - Sharpen heavy foreground entrance filter: blur(>4px) declarations and dynamic JS blur interpolations to 0px.
+    - Injects/replaces `<style id="cinema-theme-override" data-motion-theme="1" data-theme-id="...">`.
+    """
+    if not html_text or not isinstance(html_text, str):
+        return html_text
+    if _is_protected_brand_html(html_text, template_name):
+        return html_text
+
+    pal = resolve_motion_theme(theme_id)
+    target_id = pal["id"]
+    accent_rgb = _hex_to_rgb_csv(pal["accent"])
+    glow_rgb = _hex_to_rgb_csv(pal["glow"])
+    bg_rgb = _hex_to_rgb_csv(pal["bg"])
+    surface_rgb = _hex_to_rgb_csv(pal["surface"])
+
+    # Remove any previous injected override block before remapping so theme switches stay clean & idempotent
+    out = _EXISTING_THEME_STYLE_RE.sub("", html_text)
+
+    # Build single-pass hex & rgb lookup tables
+    hex_map: dict[str, str] = {}
+    rgb_map: dict[tuple[int, int, int], str] = {}
+
+    if target_id != DEFAULT_MOTION_THEME_ID:
+        for h in _LEGACY_GOLD_ACCENT_HEXES:
+            hex_map[h.lower()] = pal["accent"]
+        for h in _LEGACY_GOLD_ACCENT2_HEXES:
+            hex_map[h.lower()] = pal["accent2"]
+        for h in _LEGACY_DARK_BG_HEXES:
+            hex_map[h.lower()] = pal["bg"]
+        for h in _LEGACY_DARK_SURFACE_HEXES:
+            hex_map[h.lower()] = pal["surface"]
+
+        for tup in _LEGACY_GOLD_ACCENT_RGBS:
+            rgb_map[tup] = accent_rgb
+        for tup in _LEGACY_GOLD_GLOW_RGBS:
+            rgb_map[tup] = glow_rgb
+        for tup in _LEGACY_DARK_BG_RGBS:
+            rgb_map[tup] = bg_rgb
+        for tup in _LEGACY_DARK_SURFACE_RGBS:
+            rgb_map[tup] = surface_rgb
+
+    # Also allow switching cleanly from any other registered Broadcast theme -> target theme
+    for other_id, other_pal in MOTION_THEMES.items():
+        if other_id == target_id:
+            continue
+        hex_map[other_pal["accent"].lower()] = pal["accent"]
+        hex_map[other_pal["accent2"].lower()] = pal["accent2"]
+        hex_map[other_pal["glow"].lower()] = pal["glow"]
+        hex_map[other_pal["bg"].lower()] = pal["bg"]
+        hex_map[other_pal["surface"].lower()] = pal["surface"]
+        hex_map[other_pal["paper"].lower()] = pal["paper"]
+
+        rgb_map[_hex_to_rgb_tuple(other_pal["accent"])] = accent_rgb
+        rgb_map[_hex_to_rgb_tuple(other_pal["accent2"])] = glow_rgb
+        rgb_map[_hex_to_rgb_tuple(other_pal["glow"])] = glow_rgb
+        rgb_map[_hex_to_rgb_tuple(other_pal["bg"])] = bg_rgb
+        rgb_map[_hex_to_rgb_tuple(other_pal["surface"])] = surface_rgb
+
+    if hex_map:
+        hex_pattern = re.compile(
+            r"(?<![0-9a-fA-F])(" + "|".join(re.escape(k) for k in hex_map.keys()) + r")(?![0-9a-fA-F])",
+            flags=re.IGNORECASE,
+        )
+        out = hex_pattern.sub(lambda m: hex_map[m.group(1).lower()], out)
+
+    if rgb_map:
+        def _repl_rgb(m: re.Match[str]) -> str:
+            fn_name = m.group(1)
+            tup = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+            mapped = rgb_map.get(tup)
+            if not mapped:
+                return m.group(0)
+            alpha_part = m.group(5) or ""
+            return f"{fn_name}({mapped}{alpha_part})"
+
+        out = _RGB_CALL_RE.sub(_repl_rgb, out)
+
+    # Sharpen heavy entrance blur(>4px) -> 0px
+    out = _sharpen_heavy_entrance_blur(out)
+
+    # Inject `<style id="cinema-theme-override">` with full theme variables
+    override_style = build_motion_theme_css(target_id, style_id="cinema-theme-override")
+    head_close = re.search(r"</head\s*>", out, flags=re.IGNORECASE)
+    if head_close:
+        out = out[: head_close.start()] + "\n" + override_style + "\n" + out[head_close.start() :]
+    else:
+        body_open = re.search(r"<body\b[^>]*>", out, flags=re.IGNORECASE)
+        if body_open:
+            out = out[: body_open.start()] + "\n" + override_style + "\n" + out[body_open.start() :]
+        else:
+            out = override_style + "\n" + out
+
+    return out
+

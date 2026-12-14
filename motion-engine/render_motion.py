@@ -520,6 +520,7 @@ from motion_themes import (  # noqa: E402
     MOTION_THEMES,
     build_motion_theme_css,
     resolve_motion_theme,
+    retheme_and_sharpen_custom_html,
     suggest_motion_theme_for_project,
 )
 
@@ -1933,6 +1934,11 @@ def _render_html_to_mp4_core(
                 raw_html = raw_html.replace("{{SCENE_IMAGE}}", scene_img_uri)
             if is_custom_html:
                 raw_html = sanitize_custom_html_document(raw_html)
+                raw_html = retheme_and_sharpen_custom_html(
+                    raw_html,
+                    theme_id=effective_theme_id,
+                    template_name=html_path.name,
+                )
             injected_html = inject_cinema_actors_inline(raw_html)
             injected_html = inject_cinema_v5_inline(
                 injected_html,

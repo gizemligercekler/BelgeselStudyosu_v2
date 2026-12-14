@@ -3383,6 +3383,10 @@ export interface LoadProjectTimelineResponse {
   detectedAudioFile: string | null;
   hasServerAudio?: boolean;
   motionThemeId?: MotionThemeId;
+  selectiveSubtitles?: DialogueSubtitleEntry[];
+  dialogueSubtitles?: DialogueSubtitleEntry[];
+  hasDiskSubtitlesSrt?: boolean;
+  burnSubtitles?: boolean;
   audioStreamUrl?: string | null;
 }
 
@@ -3437,6 +3441,8 @@ export interface SaveProjectMotionThemeResponse {
   theme: MotionThemePalette;
   updatedTimeline: boolean;
   templateMotionSceneIds: string[];
+  allMotionSceneIds?: string[];
+  customHtmlRethemedCount?: number;
 }
 
 export async function saveProjectMotionThemeApi(

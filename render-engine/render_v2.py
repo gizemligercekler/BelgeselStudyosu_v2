@@ -5020,6 +5020,75 @@ def has_overlap(intervals: list[tuple[float, float]], t0: float, t1: float, pad:
     return False
 
 
+def suppress_overlapping_kinetic_ass_events(
+    ass_content: str,
+    selective_intervals: list[tuple[float, float]],
+    pad_sec: float = 0.15,
+) -> tuple[str, int, int]:
+    """
+    Belgesel Stüdyosu v4.9.3 — Conflict-free Dual Subtitles (Selective .SRT + Kinetic .ASS).
+    Drops any Kinetic ASS `Dialogue:` event whose [start, end] overlaps a Selective Subtitle
+    window (with `pad_sec` guard margin) so scripture/inscription selective subtitles ALWAYS
+    take priority with zero visual collision, while non-overlapping kinetic cues remain intact.
+    Returns `(filtered_ass_text, kept_count, suppressed_count)`.
+    """
+    if not ass_content or not selective_intervals:
+        dlg_count = len(re.findall(r"^Dialogue:", ass_content or "", flags=re.MULTILINE))
+        return ass_content, dlg_count, 0
+
+    dlg_ts_re = re.compile(
+        r"^Dialogue:\s*[^,]+,\s*(\d+):(\d{2}):(\d{2})\.(\d{2}),\s*(\d+):(\d{2}):(\d{2})\.(\d{2}),"
+    )
+    out_lines: list[str] = []
+    kept = 0
+    suppressed = 0
+    safe_pad = max(0.0, float(pad_sec))
+
+    for line in ass_content.splitlines(keepends=True):
+        m = dlg_ts_re.match(line)
+        if not m:
+            out_lines.append(line)
+            continue
+        k_start = (
+            int(m.group(1)) * 3600.0
+            + int(m.group(2)) * 60.0
+            + int(m.group(3))
+            + int(m.group(4)) / 100.0
+        )
+        k_end = (
+            int(m.group(5)) * 3600.0
+            + int(m.group(6)) * 60.0
+            + int(m.group(7))
+            + int(m.group(8)) / 100.0
+        )
+        collides = any(
+            k_end > (sel_s - safe_pad) and k_start < (sel_e + safe_pad)
+            for sel_s, sel_e in selective_intervals
+        )
+        if collides:
+            suppressed += 1
+        else:
+            out_lines.append(line)
+            kept += 1
+
+    return "".join(out_lines), kept, suppressed
+
+
+def filter_kinetic_ass_file_against_selective(
+    kinetic_ass_path: Path,
+    selective_intervals: list[tuple[float, float]],
+    pad_sec: float = 0.15,
+) -> tuple[int, int]:
+    """Filters an on-disk shifted kinetic ASS file in-place against selective subtitle intervals."""
+    content = kinetic_ass_path.read_text(encoding="utf-8-sig", errors="replace")
+    filtered, kept, suppressed = suppress_overlapping_kinetic_ass_events(
+        content, selective_intervals, pad_sec=pad_sec
+    )
+    if suppressed > 0:
+        kinetic_ass_path.write_text(filtered, encoding="utf-8")
+    return kept, suppressed
+
+
 def resolve_asset_path(raw_path: str, base_dir: Path, extra_search_dirs: list[Path] | None = None) -> Path:
     p = Path(raw_path)
     if p.is_absolute():
@@ -10248,6 +10317,17 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 timeline_mapper=timeline_mapper,
                 mode="narration",
             )
+            if sub_intervals:
+                kept_k, suppressed_k = filter_kinetic_ass_file_against_selective(
+                    kinetic_copy_path,
+                    sub_intervals,
+                    pad_sec=0.15,
+                )
+                print(
+                    f"[ALTYAZI-CIFT] Secme altyazi onceligi: {suppressed_k} cakisan kinetik satir "
+                    f"bastirildi, {kept_k} kinetik + {len(sub_intervals)} secme altyazi birlikte yakiliyor.",
+                    flush=True,
+                )
             kinetic_intervals = extract_ass_intervals(kinetic_copy_path)
             if kinetic_intervals:
                 rel_kinetic_ass = kinetic_copy_path.relative_to(base_dir).as_posix()

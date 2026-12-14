@@ -1238,7 +1238,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const hasKineticAvailable = kineticSourceSegments.length > 0;
   const effectiveKineticSubtitles =
     kineticSubtitleMode !== 'off' && kineticAssStr.trim().length > 0;
-  const effectiveBurnSubtitles = !effectiveKineticSubtitles && burnSubtitles && hasSubtitlesAvailable;
+  const effectiveBurnSubtitles = burnSubtitles && hasSubtitlesAvailable;
   const hasChaptersAvailable = chapterTitles.length > 0;
   const effectiveBurnChapters = burnChapterTitles && hasChaptersAvailable;
   const { fadeInMs: chFadeInMs, fadeOutMs: chFadeOutMs } = getChapterFadeTiming(chapterTitleStyle);
@@ -1602,13 +1602,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
   };
 
-  const subtitleStatusBadge = effectiveKineticSubtitles
-    ? kineticSubtitleMode === 'highlights'
-      ? `Kinetik Vurgu · ${kineticCueGroups.length} seçili`
-      : `Tam Kinetik · ${kineticCueGroups.length} grup`
-    : effectiveBurnSubtitles
-      ? `${isUsingSelective ? 'Seçme .SRT' : 'Tam .SRT'} · ${activeSubtitleSegments.length} satır`
-      : 'Kapalı';
+  const subtitleStatusBadge =
+    effectiveKineticSubtitles && effectiveBurnSubtitles
+      ? `${kineticSubtitleMode === 'highlights' ? 'Kinetik Vurgu' : 'Tam Kinetik'} (${kineticCueGroups.length}) + ${isUsingSelective ? 'Seçme .SRT' : '.SRT'} (${activeSubtitleSegments.length})`
+      : effectiveKineticSubtitles
+        ? kineticSubtitleMode === 'highlights'
+          ? `Kinetik Vurgu · ${kineticCueGroups.length} seçili`
+          : `Tam Kinetik · ${kineticCueGroups.length} grup`
+        : effectiveBurnSubtitles
+          ? `${isUsingSelective ? 'Seçme .SRT' : 'Tam .SRT'} · ${activeSubtitleSegments.length} satır`
+          : 'Kapalı';
 
   return (
     <div className="mx-auto max-w-[1100px] space-y-6 px-4 py-7 sm:px-6">
@@ -2826,12 +2829,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                       role="switch"
                       aria-checked={effectiveBurnSubtitles}
                       onClick={() => {
-                        if (effectiveBurnSubtitles) {
-                          onToggleSubtitles(false);
-                        } else {
-                          onChangeKineticSubtitleMode?.('off');
-                          onToggleSubtitles(true);
-                        }
+                        onToggleSubtitles(!burnSubtitles);
                       }}
                       className={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                         effectiveBurnSubtitles
@@ -2839,7 +2837,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                           : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
                       }`}
                     >
-                      {effectiveBurnSubtitles ? 'Klasik .SRT Açık' : 'Klasik .SRT'}
+                      {effectiveBurnSubtitles
+                        ? `${isUsingSelective ? 'Seçme Altyazılar (.SRT)' : 'Klasik .SRT'}: Açık (${activeSubtitleSegments.length})`
+                        : `${isUsingSelective ? 'Seçme Altyazılar (.SRT)' : 'Klasik .SRT'}: Kapalı`}
                     </button>
                   )}
                 </div>

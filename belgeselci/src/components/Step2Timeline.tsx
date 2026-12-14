@@ -1455,9 +1455,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   }, [isKineticActive, kineticCueGroups, playheadSec]);
 
   const activeSubtitleText = useMemo(() => {
-    if (isKineticActive || !burnSubtitles || activeSubtitleSegments.length === 0) return '';
+    if (!burnSubtitles || activeSubtitleSegments.length === 0) return '';
     return findSubtitleAtTime(activeSubtitleSegments, playheadSec);
-  }, [isKineticActive, burnSubtitles, activeSubtitleSegments, playheadSec]);
+  }, [burnSubtitles, activeSubtitleSegments, playheadSec]);
+
+  const hasActiveSelectiveSubtitleNow = Boolean(burnSubtitles && activeSubtitleText);
 
   const subtitlePresentation = useMemo(
     () => getSubtitlePreviewPresentation(subtitleStyle, isFullscreen ? 1.45 : 1.0),
@@ -1644,10 +1646,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         try {
           const timelinePayload = buildCurrentTimelinePayload(nextScenes);
           const subtitlesSrt =
-            !isKineticActive && burnSubtitles && activeSubtitleSegments.length > 0
+            burnSubtitles && activeSubtitleSegments.length > 0
               ? segmentsToSrt(activeSubtitleSegments)
-              : transcriptSegments.length > 0
-                ? segmentsToSrt(transcriptSegments)
+              : selectiveSubtitles.length > 0 && activeSubtitleSegments.length > 0
+                ? segmentsToSrt(activeSubtitleSegments)
                 : null;
           const chaptersAss =
             burnChapterTitles && chapterTitles.length > 0
@@ -1833,7 +1835,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       totalAudioDuration,
       zoomSpeedPerSec,
       nextScenes,
-      !hasKinetic && burnSubtitles && activeSubtitleSegments.length > 0,
+      burnSubtitles && activeSubtitleSegments.length > 0,
       subtitleStyle,
       burnChapterTitles && chapterTitles.length > 0,
       chapterTitles,
@@ -1861,17 +1863,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     onChangeMotionThemeId?.(nextThemeId);
     const nextTheme = resolveMotionTheme(nextThemeId);
 
-    // 11 yerleşik şablon (custom_html hariç) motion_graphic sahnelerini tazelenmeli olarak işaretle
-    const templateMotionIds = scenes
-      .filter(
-        (sc) =>
-          resolveSceneMediaType(sc) === 'motion_graphic' &&
-          sc.motionSpec?.template !== 'custom_html'
-      )
+    // v4.9.3: custom_html dahil TÜM motion_graphic sahnelerini yeni temayla tazelenebilir olarak işaretle
+    const allMotionIds = scenes
+      .filter((sc) => resolveSceneMediaType(sc) === 'motion_graphic')
       .map((sc) => sc.id);
 
-    if (templateMotionIds.length > 0) {
-      const idSet = new Set(templateMotionIds);
+    if (allMotionIds.length > 0) {
+      const idSet = new Set(allMotionIds);
       onBatchUpdateScenes((prev) =>
         prev.map((sc) =>
           idSet.has(sc.id) ? { ...sc, staleMotionBackdrop: true } : sc
@@ -1879,7 +1877,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       );
       setThemeRefreshBanner({
         themeName: nextTheme.nameTr,
-        sceneIds: templateMotionIds,
+        sceneIds: allMotionIds,
       });
     } else {
       setThemeRefreshBanner(null);
@@ -1890,10 +1888,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const activeSlug = projectSlug.trim() || (await onEnsureProjectSlug());
       if (activeSlug) {
         const res = await saveProjectMotionThemeApi(activeSlug, nextThemeId);
-        if (res.templateMotionSceneIds.length > 0 && templateMotionIds.length === 0) {
+        const serverIds =
+          Array.isArray(res.allMotionSceneIds) && res.allMotionSceneIds.length > 0
+            ? res.allMotionSceneIds
+            : res.templateMotionSceneIds;
+        if (serverIds.length > 0 && allMotionIds.length === 0) {
           setThemeRefreshBanner({
             themeName: nextTheme.nameTr,
-            sceneIds: res.templateMotionSceneIds,
+            sceneIds: serverIds,
           });
         }
         notifySuccess(
@@ -2486,10 +2488,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const timelinePayload = buildCurrentTimelinePayload();
 
       const subtitlesSrt =
-        !isKineticActive && burnSubtitles && activeSubtitleSegments.length > 0
+        burnSubtitles && activeSubtitleSegments.length > 0
           ? segmentsToSrt(activeSubtitleSegments)
-          : transcriptSegments.length > 0
-            ? segmentsToSrt(transcriptSegments)
+          : selectiveSubtitles.length > 0 && activeSubtitleSegments.length > 0
+            ? segmentsToSrt(activeSubtitleSegments)
             : null;
       const chaptersAss =
         burnChapterTitles && chapterTitles.length > 0
@@ -2856,7 +2858,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       await handleSyncAiBotMedia({ silent: true, slugOverride: slug });
       const timelinePayload = buildCurrentTimelinePayload();
       const subtitlesSrt =
-        !isKineticActive && burnSubtitles && activeSubtitleSegments.length > 0
+        burnSubtitles && activeSubtitleSegments.length > 0
           ? segmentsToSrt(activeSubtitleSegments)
           : null;
       const chaptersAss =
@@ -2990,10 +2992,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         try {
           const timelinePayload = buildCurrentTimelinePayload(nextScenes);
           const subtitlesSrt =
-            !isKineticActive && burnSubtitles && activeSubtitleSegments.length > 0
+            burnSubtitles && activeSubtitleSegments.length > 0
               ? segmentsToSrt(activeSubtitleSegments)
-              : transcriptSegments.length > 0
-                ? segmentsToSrt(transcriptSegments)
+              : selectiveSubtitles.length > 0 && activeSubtitleSegments.length > 0
+                ? segmentsToSrt(activeSubtitleSegments)
                 : null;
           const chaptersAss =
             burnChapterTitles && chapterTitles.length > 0
@@ -4293,7 +4295,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               />
               <span className="truncate">
                 Tema <strong className="text-white">{themeRefreshBanner.themeName}</strong> olarak
-                kaydedildi — {themeRefreshBanner.sceneIds.length} şablon animasyonu yeni temayla
+                kaydedildi — {themeRefreshBanner.sceneIds.length} animasyon yeni temayla
                 güncellenebilir.
               </span>
             </div>
@@ -5048,8 +5050,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* Live Single-Capsule Compact Kinetic Documentary Subtitles */}
-              {isKineticActive && activeKineticState && (
+              {/* Live Single-Capsule Compact Kinetic Documentary Subtitles (yields to Selective .SRT on collision seconds) */}
+              {isKineticActive && activeKineticState && !hasActiveSelectiveSubtitleNow && (
                 <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 flex justify-center sm:inset-x-10 sm:bottom-6">
                   <div
                     className={`inline-flex max-w-[92%] flex-wrap items-center justify-center rounded-xl border border-white/15 bg-black/70 shadow-[0_6px_22px_rgba(0,0,0,0.48)] backdrop-blur-md ${
@@ -5079,10 +5081,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* Optional Live Synchronized Classic/Custom .SRT Subtitles (hidden when kinetic mode is active) */}
-              {!isKineticActive && burnSubtitles && activeSubtitleText && (
+              {/* Live Synchronized Selective / Custom .SRT Subtitles (coexists with Kinetic; takes priority on matching seconds) */}
+              {hasActiveSelectiveSubtitleNow && (
                 <div
-                  className={`pointer-events-none absolute inset-x-4 sm:inset-x-10 ${subtitlePresentation.containerPositionClass}`}
+                  className={`pointer-events-none absolute inset-x-4 z-20 sm:inset-x-10 ${subtitlePresentation.containerPositionClass}`}
                 >
                   <p
                     className="max-w-[88%] whitespace-pre-line text-center"
@@ -5245,11 +5247,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     />
                     <span>
                       {kineticSubtitleMode === 'highlights'
-                        ? '✨ Kinetik: Vurgu Anları'
+                        ? burnSubtitles && activeSubtitleSegments.length > 0
+                          ? `✨ Kinetik + Seçme .SRT (${activeSubtitleSegments.length})`
+                          : '✨ Kinetik: Vurgu Anları'
                         : kineticSubtitleMode === 'all'
-                          ? '🎬 Kinetik: Tüm Video'
+                          ? burnSubtitles && activeSubtitleSegments.length > 0
+                            ? `🎬 Kinetik + Seçme .SRT (${activeSubtitleSegments.length})`
+                            : '🎬 Kinetik: Tüm Video'
                           : burnSubtitles
-                            ? `Altyazı: ${subtitleSourceLabel || 'Özel .SRT'}`
+                            ? `Altyazı: ${subtitleSourceLabel || 'Seçme .SRT'}`
                             : 'Altyazı: Kapalı'}
                     </span>
                     <ChevronUp
@@ -5260,7 +5266,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   </button>
 
                   {subtitleMenuOpen && (
-                    <div className="absolute bottom-full right-0 z-40 mb-2 w-64 rounded-lg border border-white/[0.12] bg-[#0F1521]/95 p-1.5 shadow-2xl backdrop-blur-md">
+                    <div className="absolute bottom-full right-0 z-40 mb-2 w-72 rounded-lg border border-white/[0.12] bg-[#0F1521]/95 p-1.5 shadow-2xl backdrop-blur-md">
                       <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
                         Altyazı Modu (Canlı + 1080p)
                       </p>
@@ -5288,7 +5294,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         type="button"
                         disabled={kineticSourceSegments.length === 0}
                         onClick={() => {
-                          onChangeKineticSubtitleMode?.('highlights');
+                          onChangeKineticSubtitleMode?.(
+                            kineticSubtitleMode === 'highlights' ? 'off' : 'highlights'
+                          );
                           setSubtitleMenuOpen(false);
                         }}
                         className={`mt-0.5 flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-40 ${
@@ -5317,7 +5325,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         type="button"
                         disabled={kineticSourceSegments.length === 0}
                         onClick={() => {
-                          onChangeKineticSubtitleMode?.('all');
+                          onChangeKineticSubtitleMode?.(
+                            kineticSubtitleMode === 'all' ? 'off' : 'all'
+                          );
                           setSubtitleMenuOpen(false);
                         }}
                         className={`mt-0.5 flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-40 ${
@@ -5342,27 +5352,31 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           <div className="my-1 border-t border-white/[0.07]" />
                           <button
                             type="button"
+                            role="switch"
+                            aria-checked={burnSubtitles}
                             onClick={() => {
-                              onChangeKineticSubtitleMode?.('off');
-                              onToggleSubtitles(true);
-                              setSubtitleMenuOpen(false);
+                              onToggleSubtitles(!burnSubtitles);
                             }}
                             className={`flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
-                              kineticSubtitleMode === 'off' && burnSubtitles
+                              burnSubtitles
                                 ? 'bg-[#D99B26]/15 font-semibold text-[#F1F5F9]'
                                 : 'text-[#CBD5E1] hover:bg-white/[0.05]'
                             }`}
                           >
                             <div>
-                              <div>
-                                📄 Klasik / Özel .SRT{' '}
-                                {subtitleSourceLabel ? `(${subtitleSourceLabel})` : ''}
+                              <div className="flex items-center gap-1.5">
+                                <span>
+                                  📄 Seçme Altyazılar (.SRT){' '}
+                                  {subtitleSourceLabel
+                                    ? `(${subtitleSourceLabel})`
+                                    : `(${activeSubtitleSegments.length})`}
+                                </span>
                               </div>
                               <p className="mt-0.5 text-[10px] font-normal text-[#94A3B8]">
-                                Mevcut klasik .SRT altyazı görünümünü kullan
+                                Kinetik ile çakışmasız birlikte çalışır (ayet/yazıt anında öncelikli)
                               </p>
                             </div>
-                            {kineticSubtitleMode === 'off' && burnSubtitles && (
+                            {burnSubtitles && (
                               <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D99B26]" />
                             )}
                           </button>

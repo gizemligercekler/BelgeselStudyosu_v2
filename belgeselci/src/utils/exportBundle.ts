@@ -321,7 +321,7 @@ export function buildTimelineJson(
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
-  const effectiveBurnClassicSubs = burnSubtitles && !includeKinetic;
+  const effectiveBurnClassicSubs = burnSubtitles;
   const dissolveDurationSec =
     typeof studioFlow?.transitionDurationSec === 'number' &&
     Number.isFinite(studioFlow.transitionDurationSec) &&
@@ -1493,18 +1493,21 @@ export function generateExportReadme(
   const isWav = Boolean(cleanAudio) && /\.(wav|aif|aiff|flac)$/i.test(cleanAudio);
   const outName = isWav ? 'belgesel_1080p.mov' : 'belgesel_1080p.mp4';
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
-  const includeClassicSubs = burnSubtitles && !includeKinetic;
+  const includeClassicSubs = burnSubtitles;
   const extraFiles: string[] = [];
   if (includeClassicSubs) extraFiles.push('`subtitles.srt`');
   if (includeKinetic) extraFiles.push('`kinetic_subtitles.ass`');
   if (burnChapterTitles) extraFiles.push('`chapters.ass`');
   const fileCount = 3 + extraFiles.length;
   const extraFilesList = extraFiles.length > 0 ? `, ${extraFiles.join(', ')}` : '';
-  const subtitleSummary = includeKinetic
-    ? `Kinetik Altyazı Açık (${kineticSubtitleMode === 'highlights' ? 'Akıllı Vurgu Anları' : 'Tüm Video'} — \`kinetic_subtitles.ass\` kelime-senkronize 1920×1080 ASS olarak işlenir)`
-    : includeClassicSubs
-      ? 'Açık (`subtitles.srt` dosyası 1920×1080 piksel-hassas ASS olarak işlenir)'
-      : 'Kapalı';
+  const subtitleSummary =
+    includeKinetic && includeClassicSubs
+      ? `Çift Katmanlı Çakışmasız (Seçme \`subtitles.srt\` öncelikli + Kinetik \`kinetic_subtitles.ass\` ${kineticSubtitleMode === 'highlights' ? 'Vurgu Anları' : 'Tüm Video'})`
+      : includeKinetic
+        ? `Kinetik Altyazı Açık (${kineticSubtitleMode === 'highlights' ? 'Akıllı Vurgu Anları' : 'Tüm Video'} — \`kinetic_subtitles.ass\` kelime-senkronize 1920×1080 ASS olarak işlenir)`
+        : includeClassicSubs
+          ? 'Açık (`subtitles.srt` dosyası 1920×1080 piksel-hassas ASS olarak işlenir)'
+          : 'Kapalı';
 
   return `# Belgesel Kurgu Asistanı — Hızlı Tek-Geçişli Render Paketi
 
@@ -1568,7 +1571,7 @@ export async function downloadKurguPaketiZip(
 ): Promise<void> {
   const zip = new JSZip();
   const includeKinetic = kineticSubtitleMode !== 'off' && kineticSubtitlesAss.trim().length > 0;
-  const includeSubs = !includeKinetic && burnSubtitles && transcriptSegments.length > 0;
+  const includeSubs = burnSubtitles && transcriptSegments.length > 0;
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
 
   const timelinePayload = buildTimelineJson(
