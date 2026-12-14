@@ -214,6 +214,113 @@ def _hex_to_rgb_csv(hex_color: str) -> str:
     return f"{r}, {g}, {b}"
 
 
+def _rgb_tuple_to_hex(rgb: tuple[int, int, int]) -> str:
+    r = max(0, min(255, int(round(rgb[0]))))
+    g = max(0, min(255, int(round(rgb[1]))))
+    b = max(0, min(255, int(round(rgb[2]))))
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _srgb_channel_linear(c255: int) -> float:
+    v = max(0.0, min(1.0, c255 / 255.0))
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _relative_luminance(r: int, g: int, b: int) -> float:
+    return (
+        0.2126 * _srgb_channel_linear(r)
+        + 0.7152 * _srgb_channel_linear(g)
+        + 0.0722 * _srgb_channel_linear(b)
+    )
+
+
+def _rgb_to_hsl(r: int, g: int, b: int) -> tuple[float, float, float]:
+    rf = r / 255.0
+    gf = g / 255.0
+    bf = b / 255.0
+    mx = max(rf, gf, bf)
+    mn = min(rf, gf, bf)
+    l = (mx + mn) * 0.5
+    d = mx - mn
+    if d <= 1e-9:
+        return (0.0, 0.0, l)
+    s = d / (2.0 - mx - mn) if l > 0.5 else d / (mx + mn)
+    if mx == rf:
+        h = ((gf - bf) / d + (6.0 if gf < bf else 0.0)) * 60.0
+    elif mx == gf:
+        h = ((bf - rf) / d + 2.0) * 60.0
+    else:
+        h = ((rf - gf) / d + 4.0) * 60.0
+    return (h % 360.0, s, l)
+
+
+def _algorithmic_remap_rgb(
+    r: int,
+    g: int,
+    b: int,
+    pal: dict[str, str],
+) -> tuple[int, int, int] | None:
+    """
+    v4.9.5 Algorithmic Color Normalizer (mirrors `motionThemes.ts` 1:1):
+    - Preserves pure black shadows (0,0,0) and readable light whites/creams (rel_lum > 0.72).
+    - Remaps dark cool/navy/slate & dark neutral backgrounds (rel_lum < 0.14) into the target
+      theme's bg/surface color space while preserving relative luminance & gradient depth.
+    - Remaps saturated warm gold/yellow accents (e.g. #f6cb6e, #ffd57a, #d4af37) to target
+      theme's accent / accent2 tones.
+    """
+    # Preserve pure black shadows (e.g. rgba(0, 0, 0, 0.5))
+    if r == 0 and g == 0 and b == 0:
+        return None
+
+    rel_lum = _relative_luminance(r, g, b)
+    # Preserve light readable whites / creams (e.g. #ece3d2, #f4eee1, #ffffff)
+    if rel_lum > 0.72:
+        return None
+
+    h, s, l = _rgb_to_hsl(r, g, b)
+    chroma = (max(r, g, b) - min(r, g, b)) / 255.0
+
+    # 1) Dark backgrounds (rel_lum < 0.14): cool navy/slate/blue/teal OR dark neutral/charcoal
+    if rel_lum < 0.14:
+        is_cool_dark = (b >= r and b >= g and (b - r) >= 2) or (175.0 <= h <= 265.0 and s >= 0.08)
+        is_neutral_dark = chroma < 0.08 or s < 0.35 or rel_lum < 0.035
+        if is_cool_dark or is_neutral_dark:
+            bg_r, bg_g, bg_b = _hex_to_rgb_tuple(pal["bg"])
+            sf_r, sf_g, sf_b = _hex_to_rgb_tuple(pal["surface"])
+            y_in = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+            y_bg = max(0.035, (0.2126 * bg_r + 0.7152 * bg_g + 0.0722 * bg_b) / 255.0)
+            y_sf = max(0.060, (0.2126 * sf_r + 0.7152 * sf_g + 0.0722 * sf_b) / 255.0)
+
+            if y_in <= 0.055:
+                scale = max(0.58, min(1.05, y_in / y_bg))
+                nr = int(round(bg_r * scale))
+                ng = int(round(bg_g * scale))
+                nb = int(round(bg_b * scale))
+            elif y_in <= 0.135:
+                t = max(0.0, min(1.0, (y_in - 0.055) / 0.080))
+                nr = int(round(bg_r + (sf_r - bg_r) * t))
+                ng = int(round(bg_g + (sf_g - bg_g) * t))
+                nb = int(round(bg_b + (sf_b - bg_b) * t))
+            else:
+                scale = max(1.05, min(2.20, y_in / y_sf))
+                nr = int(round(sf_r * scale))
+                ng = int(round(sf_g * scale))
+                nb = int(round(sf_b * scale))
+
+            return (
+                max(0, min(255, nr)),
+                max(0, min(255, ng)),
+                max(0, min(255, nb)),
+            )
+
+    # 2) Saturated warm gold / amber / yellow accents (#f6cb6e, #ffd57a, #d4af37, etc.)
+    if 28.0 <= h <= 64.0 and s >= 0.35 and chroma >= 0.24 and 0.28 <= l <= 0.82:
+        target_hex = pal["accent2"] if l >= 0.60 else pal["accent"]
+        return _hex_to_rgb_tuple(target_hex)
+
+    return None
+
+
 _PROTECTED_BRAND_NAMES = frozenset({
     "brand_intro",
     "brand_intro.html",
@@ -319,6 +426,10 @@ _AMBIENT_BLUR_EXEMPT_RE = re.compile(
 _RGB_CALL_RE = re.compile(
     r"(rgba?)\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(\s*,\s*[^)]+)?\)",
     flags=re.IGNORECASE,
+)
+
+_ANY_HEX_COLOR_RE = re.compile(
+    r"(?<=[:\s,(\['\"=])#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-zA-Z_-])"
 )
 
 _STATIC_FILTER_BLUR_RE = re.compile(
@@ -562,22 +673,47 @@ def retheme_and_sharpen_custom_html(
         rgb_map[_hex_to_rgb_tuple(other_pal["bg"])] = bg_rgb
         rgb_map[_hex_to_rgb_tuple(other_pal["surface"])] = surface_rgb
 
-    if hex_map:
-        hex_pattern = re.compile(
-            r"(?<![0-9a-fA-F])(" + "|".join(re.escape(k) for k in hex_map.keys()) + r")(?![0-9a-fA-F])",
-            flags=re.IGNORECASE,
-        )
-        out = hex_pattern.sub(lambda m: hex_map[m.group(1).lower()], out)
+    if hex_map or target_id != DEFAULT_MOTION_THEME_ID:
+        def _repl_any_hex(m: re.Match[str]) -> str:
+            raw_hex = m.group(0)
+            digits = m.group(1)
+            norm_full = (
+                "#" + "".join(ch * 2 for ch in digits)
+                if len(digits) == 3
+                else "#" + digits
+            ).lower()
+            exact = hex_map.get(norm_full)
+            if exact:
+                return exact
+            if target_id == DEFAULT_MOTION_THEME_ID:
+                return raw_hex
+            r, g, b = _hex_to_rgb_tuple(norm_full)
+            mapped_rgb = _algorithmic_remap_rgb(r, g, b, pal)
+            return _rgb_tuple_to_hex(mapped_rgb) if mapped_rgb is not None else raw_hex
 
-    if rgb_map:
+        out = _ANY_HEX_COLOR_RE.sub(_repl_any_hex, out)
+
+        if hex_map:
+            hex_pattern = re.compile(
+                r"(?<![0-9a-fA-F])(" + "|".join(re.escape(k) for k in hex_map.keys()) + r")(?![0-9a-fA-F])",
+                flags=re.IGNORECASE,
+            )
+            out = hex_pattern.sub(lambda m: hex_map[m.group(1).lower()], out)
+
+    if rgb_map or target_id != DEFAULT_MOTION_THEME_ID:
         def _repl_rgb(m: re.Match[str]) -> str:
             fn_name = m.group(1)
-            tup = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
-            mapped = rgb_map.get(tup)
-            if not mapped:
-                return m.group(0)
+            r, g, b = int(m.group(2)), int(m.group(3)), int(m.group(4))
             alpha_part = m.group(5) or ""
-            return f"{fn_name}({mapped}{alpha_part})"
+            mapped = rgb_map.get((r, g, b))
+            if mapped:
+                return f"{fn_name}({mapped}{alpha_part})"
+            if target_id == DEFAULT_MOTION_THEME_ID:
+                return m.group(0)
+            algo = _algorithmic_remap_rgb(r, g, b, pal)
+            if algo is None:
+                return m.group(0)
+            return f"{fn_name}({algo[0]}, {algo[1]}, {algo[2]}{alpha_part})"
 
         out = _RGB_CALL_RE.sub(_repl_rgb, out)
 

@@ -399,6 +399,118 @@ function hexToRgbCsv(hexColor: string): string {
   return `${r}, ${g}, ${b}`;
 }
 
+function rgbTupleToHex(rgb: [number, number, number]): string {
+  const toByte = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v)))
+      .toString(16)
+      .padStart(2, '0')
+      .toUpperCase();
+  return `#${toByte(rgb[0])}${toByte(rgb[1])}${toByte(rgb[2])}`;
+}
+
+function srgbChannelLinear(c255: number): number {
+  const v = Math.max(0, Math.min(1, c255 / 255));
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  return (
+    0.2126 * srgbChannelLinear(r) +
+    0.7152 * srgbChannelLinear(g) +
+    0.0722 * srgbChannelLinear(b)
+  );
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rf = r / 255;
+  const gf = g / 255;
+  const bf = b / 255;
+  const mx = Math.max(rf, gf, bf);
+  const mn = Math.min(rf, gf, bf);
+  const l = (mx + mn) * 0.5;
+  const d = mx - mn;
+  if (d <= 1e-9) return [0, 0, l];
+  const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+  let h = 0;
+  if (mx === rf) {
+    h = ((gf - bf) / d + (gf < bf ? 6 : 0)) * 60;
+  } else if (mx === gf) {
+    h = ((bf - rf) / d + 2) * 60;
+  } else {
+    h = ((rf - gf) / d + 4) * 60;
+  }
+  return [((h % 360) + 360) % 360, s, l];
+}
+
+/**
+ * v4.9.5 Algorithmic Color Normalizer (1:1 mirror of `motion-engine/motion_themes.py`):
+ * - Preserves pure black shadows (0,0,0) and readable light whites/creams (relLum > 0.72).
+ * - Remaps dark cool/navy/slate & dark neutral backgrounds (relLum < 0.14) into the target
+ *   theme's bg/surface color space while preserving relative luminance & gradient depth.
+ * - Remaps saturated warm gold/yellow accents (e.g. #f6cb6e, #ffd57a, #d4af37) to target
+ *   theme's accent / accent2 tones.
+ */
+function algorithmicRemapRgb(
+  r: number,
+  g: number,
+  b: number,
+  pal: MotionThemePalette
+): [number, number, number] | null {
+  if (r === 0 && g === 0 && b === 0) return null;
+
+  const relLum = relativeLuminance(r, g, b);
+  if (relLum > 0.72) return null;
+
+  const [h, s, l] = rgbToHsl(r, g, b);
+  const chroma = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+
+  if (relLum < 0.14) {
+    const isCoolDark =
+      (b >= r && b >= g && b - r >= 2) || (h >= 175 && h <= 265 && s >= 0.08);
+    const isNeutralDark = chroma < 0.08 || s < 0.35 || relLum < 0.035;
+    if (isCoolDark || isNeutralDark) {
+      const [bgR, bgG, bgB] = hexToRgbTuple(pal.bg);
+      const [sfR, sfG, sfB] = hexToRgbTuple(pal.surface);
+      const yIn = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      const yBg = Math.max(0.035, (0.2126 * bgR + 0.7152 * bgG + 0.0722 * bgB) / 255);
+      const ySf = Math.max(0.06, (0.2126 * sfR + 0.7152 * sfG + 0.0722 * sfB) / 255);
+
+      let nr: number;
+      let ng: number;
+      let nb: number;
+      if (yIn <= 0.055) {
+        const scale = Math.max(0.58, Math.min(1.05, yIn / yBg));
+        nr = Math.round(bgR * scale);
+        ng = Math.round(bgG * scale);
+        nb = Math.round(bgB * scale);
+      } else if (yIn <= 0.135) {
+        const t = Math.max(0, Math.min(1, (yIn - 0.055) / 0.08));
+        nr = Math.round(bgR + (sfR - bgR) * t);
+        ng = Math.round(bgG + (sfG - bgG) * t);
+        nb = Math.round(bgB + (sfB - bgB) * t);
+      } else {
+        const scale = Math.max(1.05, Math.min(2.2, yIn / ySf));
+        nr = Math.round(sfR * scale);
+        ng = Math.round(sfG * scale);
+        nb = Math.round(sfB * scale);
+      }
+
+      return [
+        Math.max(0, Math.min(255, nr)),
+        Math.max(0, Math.min(255, ng)),
+        Math.max(0, Math.min(255, nb)),
+      ];
+    }
+  }
+
+  if (h >= 28 && h <= 64 && s >= 0.35 && chroma >= 0.24 && l >= 0.28 && l <= 0.82) {
+    const targetHex = l >= 0.6 ? pal.accent2 : pal.accent;
+    return hexToRgbTuple(targetHex);
+  }
+
+  return null;
+}
+
 const PROTECTED_BRAND_TEMPLATE_NAMES = new Set([
   'brand_intro',
   'brand_intro.html',
@@ -699,22 +811,52 @@ export function rethemeAndSharpenCustomHtml(
     rgbMap.set(toKey(otherPal.surface), surfaceRgb);
   }
 
-  if (hexMap.size > 0) {
-    const escapedKeys = Array.from(hexMap.keys()).map((k) =>
-      k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (hexMap.size > 0 || targetId !== DEFAULT_MOTION_THEME_ID) {
+    out = out.replace(
+      /(?<=[:\s,(\['"=])#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-zA-Z_-])/g,
+      (rawHex: string, digits: string) => {
+        const normFull = (
+          digits.length === 3
+            ? `#${digits
+                .split('')
+                .map((c) => c + c)
+                .join('')}`
+            : `#${digits}`
+        ).toLowerCase();
+        const exact = hexMap.get(normFull);
+        if (exact) return exact;
+        if (targetId === DEFAULT_MOTION_THEME_ID) return rawHex;
+        const [r, g, b] = hexToRgbTuple(normFull);
+        const algo = algorithmicRemapRgb(r, g, b, pal);
+        return algo ? rgbTupleToHex(algo) : rawHex;
+      }
     );
-    const hexRe = new RegExp(`(?<![0-9a-fA-F])(${escapedKeys.join('|')})(?![0-9a-fA-F])`, 'gi');
-    out = out.replace(hexRe, (match) => hexMap.get(match.toLowerCase()) ?? match);
+
+    if (hexMap.size > 0) {
+      const escapedKeys = Array.from(hexMap.keys()).map((k) =>
+        k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      );
+      const hexRe = new RegExp(`(?<![0-9a-fA-F])(${escapedKeys.join('|')})(?![0-9a-fA-F])`, 'gi');
+      out = out.replace(hexRe, (match) => hexMap.get(match.toLowerCase()) ?? match);
+    }
   }
 
-  if (rgbMap.size > 0) {
+  if (rgbMap.size > 0 || targetId !== DEFAULT_MOTION_THEME_ID) {
     out = out.replace(
       /(rgba?)\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(\s*,\s*[^)]+)?\)/gi,
-      (full, fnName: string, r: string, g: string, b: string, alpha?: string) => {
-        const key = `${Number.parseInt(r, 10)},${Number.parseInt(g, 10)},${Number.parseInt(b, 10)}`;
+      (full, fnName: string, rStr: string, gStr: string, bStr: string, alpha?: string) => {
+        const r = Number.parseInt(rStr, 10);
+        const g = Number.parseInt(gStr, 10);
+        const b = Number.parseInt(bStr, 10);
+        const key = `${r},${g},${b}`;
         const mapped = rgbMap.get(key);
-        if (!mapped) return full;
-        return `${fnName}(${mapped}${alpha || ''})`;
+        if (mapped) {
+          return `${fnName}(${mapped}${alpha || ''})`;
+        }
+        if (targetId === DEFAULT_MOTION_THEME_ID) return full;
+        const algo = algorithmicRemapRgb(r, g, b, pal);
+        if (!algo) return full;
+        return `${fnName}(${algo[0]}, ${algo[1]}, ${algo[2]}${alpha || ''})`;
       }
     );
   }

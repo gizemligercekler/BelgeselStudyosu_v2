@@ -3,10 +3,13 @@ import {
   CameraMotionType,
   ChapterTitleEntry,
   DEFAULT_STUDIO_FLOW_SETTINGS,
+  DEFAULT_ZOOM_SPEED_PER_SEC,
   DialogueSubtitleEntry,
   EditorialRuleWarning,
   EditorialValidationReport,
   FIXED_DISSOLVE_SEC,
+  MAX_EFFECTIVE_ZOOM_SPEED_PER_SEC,
+  MIN_EFFECTIVE_ZOOM_SPEED_PER_SEC,
   MIN_SCENE_DURATION_SEC,
   SceneMediaType,
   SfxEvent,
@@ -55,7 +58,7 @@ export function defaultZoomDirectionForIndex(index: number): ZoomDirection {
   return index % 2 === 0 ? 'uzaklas' : 'yakinlas';
 }
 
-const VALID_CAMERA_MOTIONS: ReadonlySet<string> = new Set<CameraMotionType>([
+export const VALID_CAMERA_MOTIONS: ReadonlySet<string> = new Set<CameraMotionType>([
   'zoom_in',
   'zoom_out',
   'pan_left',
@@ -63,7 +66,23 @@ const VALID_CAMERA_MOTIONS: ReadonlySet<string> = new Set<CameraMotionType>([
   'tilt_up',
   'tilt_down',
   'pan_zoom_diag',
+  'zoom_breathe',
+  'orbit_drift',
+  'zoom_then_pan_right',
+  'pan_left_then_zoom_in',
+  'zoom_out_then_pan_left',
+  'tilt_up_then_zoom',
 ]);
+
+export function resolveEffectiveZoomSpeed(rawSpeed?: number | null): number {
+  if (typeof rawSpeed !== 'number' || !Number.isFinite(rawSpeed) || rawSpeed <= 0) {
+    return DEFAULT_ZOOM_SPEED_PER_SEC;
+  }
+  return Math.max(
+    MIN_EFFECTIVE_ZOOM_SPEED_PER_SEC,
+    Math.min(MAX_EFFECTIVE_ZOOM_SPEED_PER_SEC, rawSpeed)
+  );
+}
 
 const VALID_SCENE_MEDIA_TYPES: ReadonlySet<string> = new Set<SceneMediaType>(ALL_SCENE_MEDIA_TYPES);
 
@@ -136,7 +155,8 @@ export function computeClipZoomScales(
     ? round2(durationSec)
     : round2(durationSec + safeDissolve);
 
-  const zoomDelta = renderDurationSec * zoomSpeedPerSec;
+  const effSpeed = resolveEffectiveZoomSpeed(zoomSpeedPerSec);
+  const zoomDelta = renderDurationSec * effSpeed;
   const maxScale = round4(Math.min(1.0 + zoomDelta, 2.0));
 
   if (zoomDirection === 'yakinlas') {

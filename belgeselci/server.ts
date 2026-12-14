@@ -9704,7 +9704,13 @@ export type CameraMotionServer =
   | 'pan_right'
   | 'tilt_up'
   | 'tilt_down'
-  | 'pan_zoom_diag';
+  | 'pan_zoom_diag'
+  | 'zoom_breathe'
+  | 'orbit_drift'
+  | 'zoom_in_pan_right'
+  | 'zoom_in_pan_left'
+  | 'zoom_out_tilt_up'
+  | 'zoom_in_tilt_down';
 
 export type MotionTemplateServer =
   | 'highlighter_doc'
@@ -9794,12 +9800,18 @@ const STATIC_SCENE_MEDIA_TYPES_SERVER: readonly SceneMediaTypeServer[] = [
 
 const VALID_CAMERA_MOTIONS_SERVER: readonly CameraMotionServer[] = [
   'zoom_in',
+  'zoom_breathe',
+  'pan_right',
+  'orbit_drift',
   'zoom_out',
   'pan_left',
-  'pan_right',
+  'zoom_in_pan_right',
   'tilt_up',
-  'tilt_down',
+  'zoom_out_tilt_up',
   'pan_zoom_diag',
+  'zoom_in_pan_left',
+  'tilt_down',
+  'zoom_in_tilt_down',
 ] as const;
 
 function isStaticMediaTypeServer(mt?: string): boolean {
@@ -16127,7 +16139,13 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     | 'pan_right'
     | 'tilt_up'
     | 'tilt_down'
-    | 'pan_zoom_diag';
+    | 'pan_zoom_diag'
+    | 'zoom_breathe'
+    | 'orbit_drift'
+    | 'zoom_in_pan_right'
+    | 'zoom_in_pan_left'
+    | 'zoom_out_tilt_up'
+    | 'zoom_in_tilt_down';
   type MotionTemplateServer =
     | 'highlighter_doc'
     | 'data_chart'
@@ -16382,12 +16400,18 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
       ]);
       const VALID_CAMERA_MOTIONS: CameraMotionServer[] = [
         'zoom_in',
+        'zoom_breathe',
+        'pan_right',
+        'orbit_drift',
         'zoom_out',
         'pan_left',
-        'pan_right',
+        'zoom_in_pan_right',
         'tilt_up',
-        'tilt_down',
+        'zoom_out_tilt_up',
         'pan_zoom_diag',
+        'zoom_in_pan_left',
+        'tilt_down',
+        'zoom_in_tilt_down',
       ];
       const VALID_CAMERA_MOTION_SET = new Set<string>(VALID_CAMERA_MOTIONS);
       const VALID_MOTION_TEMPLATES = new Set<MotionTemplateServer>([

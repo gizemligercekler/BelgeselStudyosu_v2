@@ -57,6 +57,7 @@ import {
   isStaticSceneMediaType,
   matchImagesToTimingPlan,
   recalculateAllScenes,
+  resolveEffectiveZoomSpeed,
   shiftTimelineFromSec,
   ShiftTimelineFromSecResult,
   zoomDirectionToCameraMotion,
@@ -806,12 +807,13 @@ export default function App() {
   const [timingPlanEntries, setTimingPlanEntries] = useState<TimingPlanEntry[]>([]);
 
   // Core timeline, subtitle & transcript state (preferences always survive refresh & reset)
-  const initialZoomSpeed =
+  const initialZoomSpeed = resolveEffectiveZoomSpeed(
     typeof savedPrefs?.zoomSpeedPerSec === 'number' && savedPrefs.zoomSpeedPerSec >= 0.001
       ? savedPrefs.zoomSpeedPerSec
       : typeof saved?.zoomSpeedPerSec === 'number' && saved.zoomSpeedPerSec >= 0.001
         ? saved.zoomSpeedPerSec
-        : DEFAULT_ZOOM_SPEED_PER_SEC;
+        : DEFAULT_ZOOM_SPEED_PER_SEC
+  );
 
   const [zoomSpeedPerSec, setZoomSpeedPerSec] = useState<number>(initialZoomSpeed);
   const [burnSubtitles, setBurnSubtitles] = useState<boolean>(
@@ -1024,9 +1026,8 @@ export default function App() {
 
       // Apply server-persisted studio-defaults.json (or smart defaults when no local prefs exist)
       if (defaultsRes?.hasPersistedFile || !savedPrefs) {
-        const nextZoomSpeed = Math.max(
-          0.001,
-          Math.min(0.01, Number(((mergedDefaults.zoomRate || 0.25) / 100).toFixed(6)))
+        const nextZoomSpeed = resolveEffectiveZoomSpeed(
+          Number(((mergedDefaults.zoomRate || 0.65) / 100).toFixed(6))
         );
         setKineticSubtitleMode(mergedDefaults.kineticSubtitleMode);
         setBurnChapterTitles(mergedDefaults.chaptersEnabled);
@@ -1830,7 +1831,7 @@ export default function App() {
   };
 
   const handleChangeZoomSpeed = (nextSpeed: number) => {
-    const clamped = Math.max(0.001, Math.min(0.01, Number(nextSpeed)));
+    const clamped = resolveEffectiveZoomSpeed(Number(nextSpeed));
     setZoomSpeedPerSec(clamped);
     setScenes((prev) => recalculateAllScenes(prev, clamped, studioFlow.transitionDurationSec));
   };
@@ -3829,6 +3830,7 @@ export default function App() {
             projectAudioStatus={projectAudioStatus}
             totalAudioDuration={totalAudioDuration}
             zoomSpeedPerSec={zoomSpeedPerSec}
+            atmosphereFxMode={studioDefaults.atmosphereFxMode ?? 'subtle'}
             burnSubtitles={burnSubtitles}
             kineticSubtitleMode={kineticSubtitleMode}
             kineticHighlightSelection={kineticHighlightSelection}

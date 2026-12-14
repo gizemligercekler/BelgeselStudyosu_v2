@@ -51,6 +51,7 @@ import {
 } from 'lucide-react';
 import {
   ALL_SCENE_MEDIA_TYPES,
+  AtmosphereFxMode,
   CameraMotionType,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
@@ -199,6 +200,7 @@ interface Step2TimelineProps {
   kineticHighlightSelection?: KineticHighlightSelectionMap;
   subtitleStyle: SubtitleStyleConfig;
   subtitleSourceLabel?: string;
+  atmosphereFxMode?: AtmosphereFxMode;
   burnChapterTitles: boolean;
   chapterTitles: ChapterTitleEntry[];
   chapterTitleStyle: ChapterTitleStyleConfig;
@@ -313,12 +315,60 @@ interface ResolvedSceneVideoTarget {
   clipDurationSec: number;
 }
 
+const LIGHTNING_PREVIEW_PATTERN =
+  /(şimşek|simsek|yıldırım|yildirim|gök\s*gürültü|gok\s*gurultu|gürle|thunder|lightning|thunderbolt)/i;
+
+function isSceneLightningPreviewActive(
+  scene: TimelineScene | null,
+  atmosphereFxMode: AtmosphereFxMode
+): boolean {
+  if (!scene || atmosphereFxMode === 'off') return false;
+  const mt = resolveSceneMediaType(scene);
+  if (mt === 'motion_graphic') return false;
+  const tag = String(scene.atmosphereTag || '').trim().toLowerCase();
+  if (tag === 'lightning') return true;
+  if (tag && tag !== 'auto' && tag !== 'storm') return false;
+  const combined = `${scene.cleanTitle || ''} ${scene.matchedExcerpt || ''} ${scene.imagePrompt || ''}`;
+  return LIGHTNING_PREVIEW_PATTERN.test(combined);
+}
+
+function evalPreviewLightningOverlay(
+  elapsedSec: number,
+  sceneOrder: number,
+  mode: AtmosphereFxMode
+): { glowAlpha: number; boltAlpha: number; boltIndex: number } {
+  const cycleSec = 3.2;
+  const phaseOffset = ((Math.max(1, sceneOrder) * 0.73) % 1.4);
+  const t = ((Math.max(0, elapsedSec) + phaseOffset) % cycleSec + cycleSec) % cycleSec;
+  const cycleNum = Math.floor((Math.max(0, elapsedSec) + phaseOffset) / cycleSec);
+  const boltIndex = Math.abs(cycleNum + sceneOrder) % 3;
+
+  // Deterministic realistic double-flicker strike within [0.35s, 0.72s] of each 3.2s cycle
+  // Strictly capped below strobe levels: upper sky glow <= 0.30, crisp sky bolt <= 0.80
+  let pulse = 0;
+  if (t >= 0.35 && t <= 0.50) {
+    const p = (t - 0.35) / 0.15;
+    pulse = Math.sin(p * Math.PI);
+  } else if (t >= 0.54 && t <= 0.68) {
+    const p = (t - 0.54) / 0.14;
+    pulse = 0.68 * Math.sin(p * Math.PI);
+  }
+
+  const maxGlow = mode === 'vivid' ? 0.30 : 0.21;
+  const maxBolt = mode === 'vivid' ? 0.82 : 0.64;
+  return {
+    glowAlpha: Number((pulse * maxGlow).toFixed(3)),
+    boltAlpha: Number((pulse * maxBolt).toFixed(3)),
+    boltIndex,
+  };
+}
+
 function resolveSceneVideoTarget(
   scene: TimelineScene | null,
   elapsedInSceneSec: number,
   projectSlug: string,
   cacheBust: number,
-  zoomSpeedPerSec: number = 0.0025,
+  zoomSpeedPerSec: number = 0.0065,
   measuredDurations?: Record<string, number>
 ): ResolvedSceneVideoTarget | null {
   if (!scene) return null;
@@ -479,6 +529,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   kineticHighlightSelection,
   subtitleStyle,
   subtitleSourceLabel,
+  atmosphereFxMode = 'subtle',
   burnChapterTitles,
   chapterTitles,
   chapterTitleStyle,
@@ -1263,6 +1314,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         zoomSpeedPerSec
       )
     : { transform: 'scale(1)', scale: 1.0 };
+
+  const activeLightningEnabled = isSceneLightningPreviewActive(activeScene, atmosphereFxMode);
+  const activeLightningFx = activeLightningEnabled
+    ? evalPreviewLightningOverlay(activeElapsedSec, activeScene?.orderNumber ?? 1, atmosphereFxMode)
+    : null;
 
   const prevCameraMotion = prevScene ? resolveSceneCameraMotion(prevScene) : 'zoom_out';
   const prevProgress01 =
@@ -4985,6 +5041,111 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
+              {/* v4.9.5: Subtle deterministic sky lightning & upper cloud glow preview overlay */}
+              {activeLightningFx && (activeLightningFx.glowAlpha > 0.01 || activeLightningFx.boltAlpha > 0.01) && (
+                <div
+                  data-testid="preview-lightning-overlay"
+                  className="pointer-events-none absolute inset-0 overflow-hidden"
+                  style={{ mixBlendMode: 'screen' }}
+                >
+                  <div
+                    className="absolute inset-0"
+                    style={{
+                      opacity: activeLightningFx.glowAlpha,
+                      background:
+                        activeLightningFx.boltIndex === 0
+                          ? 'radial-gradient(ellipse 68% 42% at 68% 12%, rgba(210, 232, 255, 0.95) 0%, rgba(140, 185, 240, 0.38) 45%, rgba(0, 0, 0, 0) 78%)'
+                          : activeLightningFx.boltIndex === 1
+                            ? 'radial-gradient(ellipse 65% 40% at 30% 10%, rgba(215, 236, 255, 0.95) 0%, rgba(145, 190, 245, 0.36) 45%, rgba(0, 0, 0, 0) 78%)'
+                            : 'radial-gradient(ellipse 70% 44% at 52% 14%, rgba(205, 228, 255, 0.92) 0%, rgba(135, 180, 238, 0.35) 45%, rgba(0, 0, 0, 0) 78%)',
+                    }}
+                  />
+                  <svg
+                    viewBox="0 0 1600 900"
+                    className="absolute inset-0 h-full w-full"
+                    style={{ opacity: activeLightningFx.boltAlpha }}
+                    preserveAspectRatio="none"
+                  >
+                    <defs>
+                      <filter id="preview-lightning-glow" x="-20%" y="-20%" width="140%" height="140%">
+                        <feGaussianBlur stdDeviation="5" result="blur" />
+                        <feMerge>
+                          <feMergeNode in="blur" />
+                          <feMergeNode in="SourceGraphic" />
+                        </feMerge>
+                      </filter>
+                    </defs>
+                    {activeLightningFx.boltIndex === 0 && (
+                      <g filter="url(#preview-lightning-glow)" fill="none" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline
+                          points="1110,0 1074,78 1098,136 1046,225 1072,276 1018,378 1040,425"
+                          stroke="rgba(180, 218, 255, 0.55)"
+                          strokeWidth="7"
+                        />
+                        <polyline
+                          points="1110,0 1074,78 1098,136 1046,225 1072,276 1018,378 1040,425"
+                          stroke="rgba(242, 249, 255, 0.95)"
+                          strokeWidth="2.4"
+                        />
+                        <polyline
+                          points="1074,78 1138,148 1166,192"
+                          stroke="rgba(218, 238, 255, 0.72)"
+                          strokeWidth="1.6"
+                        />
+                        <polyline
+                          points="1046,225 990,286 968,326"
+                          stroke="rgba(218, 238, 255, 0.65)"
+                          strokeWidth="1.4"
+                        />
+                      </g>
+                    )}
+                    {activeLightningFx.boltIndex === 1 && (
+                      <g filter="url(#preview-lightning-glow)" fill="none" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline
+                          points="465,0 492,84 468,142 518,236 494,288 538,386"
+                          stroke="rgba(180, 218, 255, 0.55)"
+                          strokeWidth="7"
+                        />
+                        <polyline
+                          points="465,0 492,84 468,142 518,236 494,288 538,386"
+                          stroke="rgba(242, 249, 255, 0.95)"
+                          strokeWidth="2.4"
+                        />
+                        <polyline
+                          points="492,84 432,148 408,196"
+                          stroke="rgba(218, 238, 255, 0.70)"
+                          strokeWidth="1.5"
+                        />
+                        <polyline
+                          points="518,236 574,296 598,334"
+                          stroke="rgba(218, 238, 255, 0.62)"
+                          strokeWidth="1.3"
+                        />
+                      </g>
+                    )}
+                    {activeLightningFx.boltIndex === 2 && (
+                      <g filter="url(#preview-lightning-glow)" fill="none" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline
+                          points="825,0 798,74 824,132 778,214 806,272 764,358"
+                          stroke="rgba(180, 218, 255, 0.52)"
+                          strokeWidth="6.5"
+                        />
+                        <polyline
+                          points="825,0 798,74 824,132 778,214 806,272 764,358"
+                          stroke="rgba(242, 249, 255, 0.94)"
+                          strokeWidth="2.2"
+                        />
+                        <polyline
+                          points="798,74 744,132 722,170"
+                          stroke="rgba(218, 238, 255, 0.68)"
+                          strokeWidth="1.4"
+                        />
+                      </g>
+                    )}
+                  </svg>
+                </div>
+              )}
+
               {/* v4.7.7: Clickable Top-Left Scene HUD -> smoothly scrolls to scene card with ~1.8s gold highlight */}
               {activeScene && (
                 <button
@@ -6706,18 +6867,18 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       </div>
                     </div>
                     <div className="flex items-center gap-3">
-                      <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%0.10</span>
+                      <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%0.60</span>
                       <input
                         type="range"
                         aria-label="Genel Zoom Hızı (%/sn)"
-                        min={0.001}
-                        max={0.01}
+                        min={0.006}
+                        max={0.012}
                         step={0.0005}
-                        value={zoomSpeedPerSec}
+                        value={Math.max(0.006, Math.min(0.012, zoomSpeedPerSec))}
                         onChange={(e) => onChangeZoomSpeed(Number(e.target.value))}
                         className="studio-slider flex-1"
                       />
-                      <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%1.00</span>
+                      <span className="font-mono text-[11px] tabular-nums text-[#64748B]">%1.20</span>
                     </div>
                   </div>
 

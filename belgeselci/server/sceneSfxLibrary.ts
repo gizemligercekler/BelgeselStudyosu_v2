@@ -328,11 +328,18 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
   },
   {
     concept: 'thunder',
-    labelTr: 'Gök Gürültüsü',
-    fileAliases: ['thunder', 'gokgurultusu', 'simsek', 'yildirim', 'lightning'],
+    labelTr: 'Şimşek & Gök Gürültüsü',
+    fileAliases: [
+      'thunder', 'thunder_lightning', 'thunder_crack', 'thunder_rumble',
+      'gokgurultusu', 'simsek', 'yildirim', 'lightning',
+    ],
     textTerms: [
-      'gokgurultusu', 'gok gurultusu', 'gok gurledi', 'yildirim', 'yildirimlar',
-      'simsek', 'simsekler', 'thunder', 'thunderbolt', 'lightning',
+      'gokgurultusu', 'gok gurultusu', 'gok gurultu', 'gok gurultuleri',
+      'gok gurledi', 'gurle', 'gurledi', 'gurluyor', 'gurleyen', 'gurlemesi',
+      'yildirim', 'yildirimlar', 'yildirimi', 'yildirimlari',
+      'simsek', 'simsekler', 'simsegi', 'simsekleri',
+      'firtina', 'firtinasi', 'firtinalar', 'firtinada', 'firtinanin',
+      'thunder', 'thunderbolt', 'thunderstorm', 'lightning', 'storm', 'storms',
     ],
   },
   {
@@ -368,6 +375,7 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
 ];
 
 const LEGACY_EVENT_SUBFOLDER_CONCEPTS: readonly [string, string][] = [
+  ['thunder_lightning', 'thunder'],
   ['vulture_hawk', 'vulture'],
   ['horses_caravan', 'horse'],
   ['battle_clash', 'sword'],
@@ -411,7 +419,7 @@ const DEPICTION_CONTEXT_RE = new RegExp(
 );
 
 const LIVE_ACTION_OVERRIDE_RE =
-  /\b(?:gokyuz\w*|kanat\w*|suzul\w*|ucuyor\w*|uctu\w*|ucan|oluler\w*|etlerin\w*|les\w*|ceset\w*|avlan\w*|ciglik\w*|otuyor\w*|ottu\w*|dortnala|kisne\w*|kosuyor\w*|saldir\w*|yankilan\w*|soaring|flying|wings|flapping|in\s+the\s+sky|carcass|flesh|prey|screech\w*|galloping)\b/;
+  /\b(?:gokyuz\w*|kanat\w*|suzul\w*|ucuyor\w*|uctu\w*|ucan|oluler\w*|etlerin\w*|les\w*|ceset\w*|avlan\w*|ciglik\w*|otuyor\w*|ottu\w*|dortnala|kisne\w*|kosuyor\w*|saldir\w*|yankilan\w*|simsek\w*|yildirim\w*|firtina\w*|gurle\w*|thunder\w*|lightning\w*|storm\w*|soaring|flying|wings|flapping|in\s+the\s+sky|carcass|flesh|prey|screech\w*|galloping)\b/;
 
 const EVENT_SFX_COOLDOWN_SEC = 45.0;
 
@@ -699,7 +707,12 @@ function isInfographicSceneObj(sc: Record<string, unknown>): boolean {
   return false;
 }
 
-function extractSceneTitleAndBody(sc: Record<string, unknown>): { titleText: string; bodyText: string; sceneText: string } {
+function extractSceneTitleAndBody(sc: Record<string, unknown>): {
+  titleText: string;
+  bodyText: string;
+  sceneText: string;
+  promptText: string;
+} {
   const titleParts: string[] = [];
   for (const k of ['cleanTitle', 'title']) {
     const v = sc[k];
@@ -710,6 +723,11 @@ function extractSceneTitleAndBody(sc: Record<string, unknown>): { titleText: str
     const v = sc[k];
     if (typeof v === 'string' && v.trim()) bodyParts.push(v.trim());
   }
+  const promptParts: string[] = [];
+  for (const k of ['imagePrompt', 'visualPrompt', 'visualDescription']) {
+    const v = sc[k];
+    if (typeof v === 'string' && v.trim()) promptParts.push(v.trim());
+  }
   const titleText =
     titleParts.length > 0
       ? titleParts.join('. ')
@@ -718,7 +736,8 @@ function extractSceneTitleAndBody(sc: Record<string, unknown>): { titleText: str
         : '';
   const bodyText = bodyParts.join('. ');
   const sceneText = [...titleParts, ...bodyParts].join('. ');
-  return { titleText, bodyText, sceneText };
+  const promptText = promptParts.join('. ');
+  return { titleText, bodyText, sceneText, promptText };
 }
 
 /**
@@ -757,7 +776,7 @@ export async function computeAutoSfxPlanPreview(params: {
       customObj && typeof customObj === 'object' && typeof customObj.path === 'string' && customObj.path.trim()
     );
 
-    const { titleText, bodyText, sceneText } = extractSceneTitleAndBody(sc);
+    const { titleText, bodyText, sceneText, promptText } = extractSceneTitleAndBody(sc);
     const isMg = isInfographicSceneObj(sc);
 
     let item: AutoSfxPlanPreviewItem = {
@@ -767,12 +786,12 @@ export async function computeAutoSfxPlanPreview(params: {
       kind: 'none',
     };
 
-    if (eventRules.length > 0 && sceneText) {
+    if (eventRules.length > 0 && (sceneText || promptText)) {
       let blockedReason: string | null = null;
       let textToScan: string | null = sceneText;
 
       // Rule A: motion_graphic / infographic + depiction/monument/stone shield
-      if (isMg) {
+      if (isMg && sceneText) {
         const mgDep = findDepictionOrMotifContextTs(sceneText);
         if (mgDep !== null) {
           blockedReason = `Tasvir/anıt/infografik kalkanı ('${mgDep}')`;
@@ -804,17 +823,30 @@ export async function computeAutoSfxPlanPreview(params: {
         };
       } else {
         let bestMatch: { charPos: number; rule: DiscoveredEventRule; term: string } | null = null;
+        let thunderMatch: { charPos: number; rule: DiscoveredEventRule; term: string } | null = null;
         let firstDepBlock: string | null = null;
 
         for (const rule of eventRules) {
-          const res = matchEventInText(textToScan, rule.terms);
+          const candidateText =
+            rule.concept === 'thunder' && promptText
+              ? [textToScan, promptText].filter(Boolean).join('. ')
+              : textToScan;
+          const res = matchEventInText(candidateText, rule.terms);
           if (res.matched && res.charPos !== null && res.matchedTerm) {
+            if (rule.concept === 'thunder') {
+              thunderMatch = { charPos: res.charPos, rule, term: res.matchedTerm };
+            }
             if (!bestMatch || res.charPos < bestMatch.charPos) {
               bestMatch = { charPos: res.charPos, rule, term: res.matchedTerm };
             }
           } else if (res.blockedByDepiction && !firstDepBlock) {
             firstDepBlock = res.blockedByDepiction;
           }
+        }
+
+        // v4.9.5: Storm/lightning/thunder scenes automatically prioritize thunder_lightning
+        if (thunderMatch) {
+          bestMatch = thunderMatch;
         }
 
         if (bestMatch) {

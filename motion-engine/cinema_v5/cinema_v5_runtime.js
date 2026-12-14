@@ -279,18 +279,28 @@
 
   /* --------------------------------------------------------------------------
    * 3. Deterministic Atmosphere & Volumetric Light Engine (purely seeded)
-   *    Moods: golden | ember | storm | archival | cosmos
+   *    Moods: golden | ember | storm | lightning | archival | cosmos
    * -------------------------------------------------------------------------- */
   function resolveMood(hint) {
     var raw = String(hint || "").trim().toLowerCase();
     if (!raw) return "golden";
-    if (raw === "golden" || raw === "ember" || raw === "storm" || raw === "archival" || raw === "cosmos") {
+    if (
+      raw === "golden" ||
+      raw === "ember" ||
+      raw === "storm" ||
+      raw === "lightning" ||
+      raw === "archival" ||
+      raw === "cosmos"
+    ) {
       return raw;
+    }
+    if (/(lightning|thunder|thunderbolt|şimşek|simsek|yıldırım|yildirim|gök\s*gürültü|gok\s*gurultu)/i.test(raw)) {
+      return "lightning";
     }
     if (/(ember|fire|flame|torch|battle|war|lava|volcan|bronze|forge|alev|kıvılcım|yangın|ateş)/i.test(raw)) {
       return "ember";
     }
-    if (/(storm|rain|fog|mist|cold|frost|noir|night|thunder|shadow|fırtına|sis|gece|yağmur|soğuk)/i.test(raw)) {
+    if (/(storm|rain|fog|mist|cold|frost|noir|night|shadow|fırtına|sis|gece|yağmur|soğuk)/i.test(raw)) {
       return "storm";
     }
     if (/(archiv|museum|paper|parchment|manuscript|sepia|document|letter|arşiv|müze|belge|parşömen|yazıt)/i.test(raw)) {
@@ -441,6 +451,110 @@
         ctx.stroke();
       }
       particleCount += mistBands;
+    } else if (resolvedMood === "lightning") {
+      // v4.9.5: Dark storm atmosphere + deterministic ~3.2s beat()-timed branched natural sky lightning
+      // Strictly localized upper-sky glow (NEVER harsh strobe full-screen white flash!)
+      var lCycleSec = 3.2;
+      var lTimeShift = time + seedOffset * 0.65;
+      var lCycleIdx = Math.floor(lTimeShift / lCycleSec);
+      var lCycleT = posMod(lTimeShift, lCycleSec);
+      var primaryPulse =
+        beat(lCycleT, 0.30, 0.38, "expo") * (1 - beat(lCycleT, 0.40, 0.60, "sine"));
+      var restrikePulse =
+        beat(lCycleT, 0.52, 0.58, "expo") * (1 - beat(lCycleT, 0.60, 0.78, "sine")) * 0.64;
+      var lStrike = clamp01(Math.max(primaryPulse, restrikePulse));
+
+      // Subtle dark storm mist layers
+      var lMistBands = 8;
+      for (var lm = 0; lm < lMistBands; lm++) {
+        var lmn1 = detNoise(lm * 9.37 + 1.9 + seedOffset);
+        var lmn2 = detNoise(lm * 13.7 + 4.8 + seedOffset);
+        var lmx = posMod(lmn1 * (w + 600) + (34 + lmn2 * 40) * time, w + 600) - 300;
+        var lmy = h * (0.18 + lmn2 * 0.56) + Math.sin(time * 0.48 + lm) * 14;
+        var lmr = 220 + lmn1 * 230;
+        var lmAlpha = (0.042 + lmn2 * 0.04) * intensity;
+        safeRadialGlow(ctx, lmx, lmy, 12, lmr, [
+          [0, "rgba(138, 168, 212, " + lmAlpha.toFixed(4) + ")"],
+          [0.55, "rgba(96, 124, 168, " + (lmAlpha * 0.42).toFixed(4) + ")"],
+          [1, "rgba(62, 82, 118, 0)"],
+        ]);
+      }
+
+      // Deterministic upper-sky localized glow + natural branched lightning bolt
+      if (lStrike > 0.015) {
+        var boltSeed = lCycleIdx * 17.31 + seedOffset * 3.1;
+        var anchorX = w * (0.24 + detNoise(boltSeed + 1.1) * 0.52);
+        var glowAlpha = Math.min(0.28, 0.22 * lStrike * intensity);
+        safeRadialGlow(ctx, anchorX, h * 0.12, 16, w * 0.46, [
+          [0, "rgba(218, 236, 255, " + glowAlpha.toFixed(4) + ")"],
+          [0.42, "rgba(150, 192, 245, " + (glowAlpha * 0.45).toFixed(4) + ")"],
+          [1, "rgba(96, 134, 196, 0)"],
+        ]);
+
+        var pts = [{ x: anchorX, y: 0 }];
+        var curX = anchorX;
+        var curY = 0;
+        var segCount = 7;
+        var totalDrop = h * (0.36 + detNoise(boltSeed + 2.7) * 0.14);
+        for (var seg = 1; seg <= segCount; seg++) {
+          var jitter = (detNoise(boltSeed + seg * 5.13) - 0.5) * (w * 0.055);
+          curX += jitter;
+          curY = (totalDrop * seg) / segCount;
+          pts.push({ x: curX, y: curY });
+        }
+
+        // Soft outer lightning halo
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "rgba(168, 212, 255, " + Math.min(0.42, 0.36 * lStrike * intensity).toFixed(4) + ")";
+        ctx.lineWidth = 7.0;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (var pi = 1; pi < pts.length; pi++) ctx.lineTo(pts[pi].x, pts[pi].y);
+        ctx.stroke();
+
+        // Crisp pale silver-white bolt core
+        ctx.strokeStyle = "rgba(242, 249, 255, " + Math.min(0.90, 0.85 * lStrike * intensity).toFixed(4) + ")";
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (var pj = 1; pj < pts.length; pj++) ctx.lineTo(pts[pj].x, pts[pj].y);
+        ctx.stroke();
+
+        // Two natural secondary forks branching from upper/mid trunk
+        for (var fk = 0; fk < 2; fk++) {
+          var fkIdx = fk === 0 ? 2 : 4;
+          var origin = pts[fkIdx];
+          var dirSign = fk === 0 ? (detNoise(boltSeed + 31.4) > 0.5 ? 1 : -1) : (detNoise(boltSeed + 41.7) > 0.5 ? -1 : 1);
+          var fx1 = origin.x + dirSign * (28 + detNoise(boltSeed + fk * 9.3 + 5.1) * 38);
+          var fy1 = origin.y + 34 + detNoise(boltSeed + fk * 9.3 + 7.2) * 32;
+          var fx2 = fx1 + dirSign * (22 + detNoise(boltSeed + fk * 9.3 + 11.4) * 34);
+          var fy2 = fy1 + 30 + detNoise(boltSeed + fk * 9.3 + 13.8) * 30;
+          ctx.strokeStyle = "rgba(218, 238, 255, " + Math.min(0.68, 0.58 * lStrike * intensity).toFixed(4) + ")";
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(origin.x, origin.y);
+          ctx.lineTo(fx1, fy1);
+          ctx.lineTo(fx2, fy2);
+          ctx.stroke();
+        }
+      }
+
+      // Fine slanting storm rain streaks
+      particleCount = Math.max(28, Math.min(80, parseNum(opts.count, 44)));
+      ctx.strokeStyle = "rgba(182, 208, 238, " + (0.14 * intensity).toFixed(4) + ")";
+      ctx.lineWidth = 1.15;
+      for (var lst = 0; lst < particleCount; lst++) {
+        var lsn1 = detNoise(lst * 5.91 + 2.7 + seedOffset);
+        var lsn2 = detNoise(lst * 7.33 + 6.1 + seedOffset);
+        var lsx = posMod(lsn1 * w + time * (52 + lsn2 * 44), w);
+        var lsy = posMod(lsn2 * h + time * (165 + lsn1 * 105), h);
+        ctx.beginPath();
+        ctx.moveTo(lsx, lsy);
+        ctx.lineTo(lsx + 7, lsy + 18 + lsn2 * 11);
+        ctx.stroke();
+      }
+      particleCount += lMistBands;
     } else if (resolvedMood === "archival") {
       // Warm museum overhead spotlight + slow delicate archival dust
       var spotX = w * (0.5 + Math.sin(time * 0.22 + seedOffset) * 0.08);

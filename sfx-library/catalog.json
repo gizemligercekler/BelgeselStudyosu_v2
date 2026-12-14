@@ -1,8 +1,45 @@
 {
   "version": "1.0",
-  "description": "Belgesel Studyosu v2 — 16 Standart Gercek Sinematik SFX Kategorisi. Yalnizca diskte gercekten bulunan .mp3/.wav/.ogg/.m4a dosyalari kullanilir; bos kategoriler sessizce atlanir.",
+  "description": "Belgesel Studyosu v2 — 17 Standart Gercek Sinematik SFX Kategorisi. Yalnizca diskte gercekten bulunan .mp3/.wav/.ogg/.m4a dosyalari kullanilir; bos kategoriler sessizce atlanir.",
   "supportedExtensions": [".mp3", ".wav", ".ogg", ".m4a"],
   "categories": [
+    {
+      "id": "thunder_lightning",
+      "labelTr": "Şimşek & Gök Gürültüsü",
+      "descriptionTr": "Ani elektrik şimşek çakması ve 45–160 Hz derin sinematik gök gürültüsü yankısı.",
+      "files": ["thunder_crack_rumble.mp3"],
+      "keywordsTr": [
+        "şimşek",
+        "simsek",
+        "şimşekler",
+        "yıldırım",
+        "yildirim",
+        "yıldırımlar",
+        "gök gürültüsü",
+        "gök gürültü",
+        "gürle",
+        "gürledi",
+        "gök gürledi",
+        "fırtına",
+        "fırtınası",
+        "gök yarıldı"
+      ],
+      "keywordsEn": [
+        "thunder",
+        "lightning",
+        "thunderbolt",
+        "thunderstorm",
+        "storm",
+        "lightning strike",
+        "thunder crack",
+        "rumble"
+      ],
+      "actorTriggers": ["lightning", "thunder", "storm"],
+      "defaultDb": -14,
+      "maxDurationSec": 4.5,
+      "fadeInSec": 0.05,
+      "fadeOutSec": 0.8
+    },
     {
       "id": "vulture_hawk",
       "labelTr": "Akbaba / Yırtıcı Kuş",

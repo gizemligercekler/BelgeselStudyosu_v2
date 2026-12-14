@@ -22,7 +22,7 @@ import unicodedata
 # Public Constants & Configuration
 # ---------------------------------------------------------------------------
 
-FX_CACHE_VERSION = "v42e_r1"
+FX_CACHE_VERSION = "v495"
 FX_WIDTH = 960
 FX_HEIGHT = 540
 FX_FPS = 30
@@ -30,6 +30,7 @@ FX_DURATION_SEC = 6.0
 FX_TOTAL_FRAMES = int(round(FX_DURATION_SEC * FX_FPS))  # 180 frames seamless periodic loop
 
 ALL_AMBIENCE_PROFILES: tuple[str, ...] = (
+    "lightning",
     "fire",
     "sea",
     "river",
@@ -39,6 +40,7 @@ ALL_AMBIENCE_PROFILES: tuple[str, ...] = (
     "crowd",
 )
 VISUAL_FX_PROFILES: tuple[str, ...] = (
+    "lightning",
     "fire",
     "temple",
     "wind",
@@ -64,6 +66,7 @@ REAL_AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".f
 
 # Restrained, non-fatiguing screen-blend opacities per profile & intensity
 PROFILE_OPACITY: dict[str, dict[str, float]] = {
+    "lightning": {"subtle": 0.22, "vivid": 0.34},
     "fire": {"subtle": 0.16, "vivid": 0.26},
     "temple": {"subtle": 0.13, "vivid": 0.21},
     "wind": {"subtle": 0.11, "vivid": 0.18},
@@ -75,6 +78,7 @@ PROFILE_OPACITY: dict[str, dict[str, float]] = {
 # v4.4-A Refined, non-fatiguing ambience levels & breathing-room policy
 AMBIENCE_DEFAULT_DB: float = -30.0
 AMBIENCE_PROFILE_DB: dict[str, float] = {
+    "lightning": -29.0,
     "fire": -31.0,
     "crowd": -34.0,
     "sea": -30.0,
@@ -94,6 +98,7 @@ def get_ambience_profile_db(profile: str) -> float:
 
 # Local ambience filename/folder prefixes (ASCII-normalized lowercase stems)
 AMBIENCE_PROFILE_PREFIXES: dict[str, tuple[str, ...]] = {
+    "lightning": ("thunder", "lightning", "simsek", "yildirim", "storm"),
     "fire": ("fire", "ates", "flame", "torch"),
     "sea": ("sea", "ocean", "waves", "deniz", "seagull", "marti"),
     "river": ("river", "water", "stream", "nehir"),
@@ -105,6 +110,7 @@ AMBIENCE_PROFILE_PREFIXES: dict[str, tuple[str, ...]] = {
 
 # Tie-breaker specificity priority (higher specificity wins equal scores)
 _PROFILE_TIE_PRIORITY: dict[str, int] = {
+    "lightning": 8,
     "storm": 7,
     "fire": 6,
     "river": 5,
@@ -116,7 +122,14 @@ _PROFILE_TIE_PRIORITY: dict[str, int] = {
 
 # Turkish + English ASCII-folded regex patterns (pattern, weight)
 # v4.4-A: Concrete, high-precision visual cues only (bare "ocak" removed so "ocak izleri" never false-triggers fire)
+# v4.9.5: Dedicated `lightning` profile for explicit lightning / thunder scenes (0 LLM auto-detect)
 _CLASSIFIER_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
+    "lightning": (
+        (re.compile(r"\bgok\s+gurultu\w*\b"), 5),
+        (re.compile(r"\bgok\s+gurle\w*\b"), 5),
+        (re.compile(r"\b(simsek\w*|yildirim\w*)\b"), 5),
+        (re.compile(r"\b(lightning\w*|thunderbolt\w*|thunderstorm\w*|thunder\w*)\b"), 5),
+    ),
     "fire": (
         (re.compile(r"\bsunak\s+ates\w*\b"), 4),
         (re.compile(r"\baltar\s+fire\w*\b"), 4),
@@ -127,9 +140,8 @@ _CLASSIFIER_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
         (re.compile(r"\b(yanan\s+kor\w*|kor\s+alev\w*|koz(?:ler\w*|de|u)?)\b"), 3),
     ),
     "storm": (
-        (re.compile(r"\bgok\s+gurultu\w*\b"), 4),
-        (re.compile(r"\b(firtina\w*|yagmur\w*|simsek\w*|saganak\w*|yildirim\w*)\b"), 3),
-        (re.compile(r"\b(storm\w*|thunderstorm\w*|thunder\w*|lightning\w*|rain(?:ing|fall|drop\w*|y)?|tempest\w*|downpour\w*)\b"), 3),
+        (re.compile(r"\b(firtina\w*|yagmur\w*|saganak\w*)\b"), 3),
+        (re.compile(r"\b(storm\w*|rain(?:ing|fall|drop\w*|y)?|tempest\w*|downpour\w*)\b"), 3),
     ),
     "river": (
         (re.compile(r"\bvadi\s+suyu\w*\b"), 4),
@@ -170,6 +182,12 @@ _CLASSIFIER_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
 
 # v4.4-A Negative Context Shield: explicitly blocks false-positive ambience on extinguished/dry/metaphor contexts
 _NEGATIVE_CONTEXT_RULES: dict[str, re.Pattern[str]] = {
+    "lightning": re.compile(
+        r"\b("
+        r"simsek\s+yok\w*|yildirim\s+yok\w*|firtina\s+yok\w*|yagmur\s+yok\w*|"
+        r"no\s+lightning|no\s+thunder|no\s+storm|metafor\w*|mecaz\w*|yazi\s+yok\w*"
+        r")\b"
+    ),
     "fire": re.compile(
         r"\b("
         r"sonmus\w*|ocak\s+iz\w*|eski\s+ocak\w*|soguk\s+ocak\w*|kalinti\s+ocak\w*|"
@@ -429,6 +447,14 @@ def classify_scene_atmosphere(scene: dict | None) -> str:
             # Concrete visual cue confirmed: visual carries double weight + corroborating narration
             scores[profile] = visual_scores[profile] * 2 + narration_scores[profile]
         elif (
+            profile == "lightning"
+            and not has_general_metaphor
+            and narration_hits["lightning"] >= 1
+            and narration_scores["lightning"] >= 4
+        ):
+            # v4.9.5: Explicit şimşek/yıldırım/thunder/lightning cue auto-enables lightning FX (0 LLM)
+            scores["lightning"] = narration_scores["lightning"] * 2
+        elif (
             not any_visual_match
             and not has_visual_description
             and not has_general_metaphor
@@ -599,6 +625,97 @@ def _draw_soft_streak(
                 buf[off_r + 2] = min(255, buf[off_r + 2] + fb)
 
 
+def _draw_lightning_segment(
+    buf: bytearray,
+    width: int,
+    height: int,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    core_rgb: tuple[int, int, int],
+    halo_rgb: tuple[int, int, int],
+    alpha: float,
+    thick: bool = True,
+) -> None:
+    """Draws a crisp anti-aliased lightning bolt segment with soft blue-white halo (0 random)."""
+    if alpha <= 0.02:
+        return
+    dx = x1 - x0
+    dy = y1 - y0
+    dist = math.hypot(dx, dy)
+    steps = max(2, int(dist * 1.4))
+    cr, cg, cb = core_rgb
+    hr, hg, hb = halo_rgb
+    row_stride = width * 3
+    a = min(1.0, alpha)
+    inv_s = 1.0 / float(steps)
+    halo_offsets = ((-2, 0), (-1, 0), (1, 0), (2, 0), (0, -1), (0, 1)) if thick else ((-1, 0), (1, 0))
+    for s in range(steps + 1):
+        u = s * inv_s
+        px = int(round(x0 + dx * u))
+        py = int(round(y0 + dy * u))
+        if 2 <= px < width - 2 and 1 <= py < height - 1:
+            off = py * row_stride + px * 3
+            buf[off] = min(255, buf[off] + int(cr * a))
+            buf[off + 1] = min(255, buf[off + 1] + int(cg * a))
+            buf[off + 2] = min(255, buf[off + 2] + int(cb * a))
+            for ox, oy in halo_offsets:
+                w_h = 0.48 if (abs(ox) + abs(oy)) == 1 else 0.22
+                ho = (py + oy) * row_stride + (px + ox) * 3
+                buf[ho] = min(255, buf[ho] + int(hr * a * w_h))
+                buf[ho + 1] = min(255, buf[ho + 1] + int(hg * a * w_h))
+                buf[ho + 2] = min(255, buf[ho + 2] + int(hb * a * w_h))
+
+
+def _draw_branched_lightning_bolt(
+    buf: bytearray,
+    width: int,
+    height: int,
+    anchor_x: float,
+    alpha: float,
+    variant: int,
+) -> None:
+    """Draws a deterministic branched natural sky lightning bolt in the upper ~50% of the frame."""
+    if alpha <= 0.02:
+        return
+    core_rgb = (242, 249, 255)
+    halo_rgb = (158, 206, 255)
+    pts: list[tuple[float, float]] = [(anchor_x, 0.0)]
+    cx = anchor_x
+    drop_h = height * (0.44 if variant % 2 == 0 else 0.40)
+    segs = 7
+    for s in range(1, segs + 1):
+        jitter = (_qrand(variant * 19 + s * 7, 61.3) - 0.5) * (width * 0.055)
+        cx = max(width * 0.12, min(width * 0.88, cx + jitter))
+        cy = (drop_h * s) / float(segs)
+        pts.append((cx, cy))
+
+    for i in range(len(pts) - 1):
+        _draw_lightning_segment(
+            buf, width, height,
+            pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1],
+            core_rgb, halo_rgb, alpha, thick=True,
+        )
+
+    # Two natural secondary branches
+    for fk, idx in enumerate((2, 4)):
+        ox, oy = pts[idx]
+        sign = 1.0 if ((variant + fk) % 2 == 0) else -1.0
+        fx1 = ox + sign * (width * (0.032 + 0.018 * _qrand(variant * 11 + fk, 73.1)))
+        fy1 = oy + height * (0.065 + 0.03 * _qrand(variant * 11 + fk, 79.7))
+        fx2 = fx1 + sign * (width * (0.025 + 0.015 * _qrand(variant * 13 + fk, 83.9)))
+        fy2 = fy1 + height * (0.055 + 0.025 * _qrand(variant * 13 + fk, 89.3))
+        _draw_lightning_segment(
+            buf, width, height, ox, oy, fx1, fy1,
+            core_rgb, halo_rgb, alpha * 0.68, thick=False,
+        )
+        _draw_lightning_segment(
+            buf, width, height, fx1, fy1, fx2, fy2,
+            core_rgb, halo_rgb, alpha * 0.48, thick=False,
+        )
+
+
 def _build_smooth_field_filter(profile: str, intensity: str) -> str:
     """
     Returns an FFmpeg C-speed `geq` + `scale` + `gblur` filter chain that synthesizes a
@@ -653,6 +770,19 @@ def _build_smooth_field_filter(profile: str, intensity: str) -> str:
         r_expr = f"clip({132 * gain:.1f}*{haze},0,255)"
         g_expr = f"clip({114 * gain:.1f}*{haze},0,255)"
         b_expr = f"clip({86 * gain:.1f}*{haze},0,255)"
+        blur_sigma = 16
+    elif profile == "lightning":
+        # v4.9.5: Two localized upper-sky lightning cloud glow swells over 6.0s loop (at t=1.1s & t=4.2s)
+        # Strictly localized to upper ~46% of frame -> natural sky illumination, ZERO full-white strobe!
+        p1 = "pow(max(0,cos(PI*clip((T-1.10)/0.55,-0.5,0.5))),3.0)"
+        p2 = "pow(max(0,cos(PI*clip((T-4.20)/0.55,-0.5,0.5))),3.0)"
+        m1 = "pow(max(0,1.0-Y/H/0.46),1.7)*exp(-pow((X/W-0.68)/0.34,2))"
+        m2 = "pow(max(0,1.0-Y/H/0.44),1.7)*exp(-pow((X/W-0.30)/0.34,2))"
+        sky_base = "0.14*pow(max(0,1.0-Y/H/0.42),1.9)"
+        glow = f"({sky_base}+0.86*{m1}*{p1}+0.78*{m2}*{p2})"
+        r_expr = f"clip({172 * gain:.1f}*{glow},0,255)"
+        g_expr = f"clip({198 * gain:.1f}*{glow},0,255)"
+        b_expr = f"clip({236 * gain:.1f}*{glow},0,255)"
         blur_sigma = 16
     elif profile == "storm":
         # Very gentle, slow upper-cloud cool silver-blue luminance swell (NEVER harsh flash/strobe!)
@@ -796,6 +926,48 @@ def _generate_particle_frames(profile: str, intensity: str):
                     _draw_soft_streak(buf, w, h, px, py, 20.0, 2.0, 12, (225, 204, 168), amp * 0.75)
                 else:
                     _stamp_additive(buf, w, h, int(px), int(py), sprites[sp_idx], amp * 0.85)
+            yield buf
+
+    elif profile == "lightning":
+        count = 86 if vivid else 62
+        drops = [
+            (
+                _qrand(i, 51.1),
+                _qrand(i, 52.7),
+                3 + (i % 3),
+                26.0 + _qrand(i, 54.3) * 24.0,
+                0.34 + 0.38 * _qrand(i, 55.9),
+            )
+            for i in range(count)
+        ]
+        rain_col = (188, 212, 240)
+        # Two deterministic branched sky strikes over 6.0s loop (synced with smooth sky glow at t=1.1s & t=4.2s)
+        strikes = (
+            (1.10, w * 0.68, 0),
+            (4.20, w * 0.30, 1),
+        )
+        for f in range(n_frames):
+            u = f / float(n_frames)
+            t_sec = u * FX_DURATION_SEC
+            buf = bytearray(frame_bytes)
+            for x0, y0, cycles, length, amp in drops:
+                prog = (y0 + u * cycles) % 1.0
+                py = prog * (h + 60) - 30.0
+                px = ((x0 - prog * 0.16) % 1.0) * w
+                dx_s = -length * 0.26
+                dy_s = length
+                _draw_soft_streak(buf, w, h, px, py, dx_s, dy_s, int(length * 0.65), rain_col, amp)
+            for s_time, s_anchor_x, s_var in strikes:
+                dt = t_sec - s_time
+                pulse = 0.0
+                if -0.06 <= dt <= 0.14:
+                    p = (dt + 0.06) / 0.20
+                    pulse = math.sin(p * math.pi)
+                elif 0.18 <= dt <= 0.34:
+                    p = (dt - 0.18) / 0.16
+                    pulse = 0.65 * math.sin(p * math.pi)
+                if pulse > 0.04:
+                    _draw_branched_lightning_bolt(buf, w, h, s_anchor_x, pulse * (0.95 if vivid else 0.80), s_var)
             yield buf
 
     elif profile == "storm":

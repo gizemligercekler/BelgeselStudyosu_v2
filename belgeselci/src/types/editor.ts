@@ -39,7 +39,13 @@ export type CameraMotionType =
   | 'pan_right'
   | 'tilt_up'
   | 'tilt_down'
-  | 'pan_zoom_diag';
+  | 'pan_zoom_diag'
+  | 'zoom_breathe'
+  | 'orbit_drift'
+  | 'zoom_then_pan_right'
+  | 'pan_left_then_zoom_in'
+  | 'zoom_out_then_pan_left'
+  | 'tilt_up_then_zoom';
 
 export type VideoFitMode = 'trim' | 'slow_mo' | 'loop' | 'hold_zoom';
 export type SceneAssetStatus = 'pending' | 'ready' | 'error';
@@ -358,7 +364,7 @@ export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   atmosphereFxMode: 'subtle',
   ambienceAudioEnabled: true,
   enableMicroSfx: true,
-  zoomRate: 0.25,
+  zoomRate: 0.65,
   playerVolume: 1.0,
   playerMuted: false,
 };
@@ -752,14 +758,16 @@ export interface ZoomSpeedPreset {
 }
 
 export const ZOOM_SPEED_PRESETS: ZoomSpeedPreset[] = [
-  { id: 'very_slow', label: 'Çok Yavaş', speedPerSec: 0.0015, pctLabel: '%0.15/sn' },
-  { id: 'slow', label: 'Yavaş', speedPerSec: 0.0025, pctLabel: '%0.25/sn' },
-  { id: 'medium', label: 'Orta', speedPerSec: 0.0035, pctLabel: '%0.35/sn' },
-  { id: 'fast', label: 'Hızlı', speedPerSec: 0.005, pctLabel: '%0.50/sn' },
-  { id: 'very_fast', label: 'Çok Hızlı', speedPerSec: 0.0075, pctLabel: '%0.75/sn' },
+  { id: 'calm', label: 'Sakin Sinematik', speedPerSec: 0.006, pctLabel: '%0.60/sn' },
+  { id: 'cinematic', label: 'Sinematik', speedPerSec: 0.0065, pctLabel: '%0.65/sn' },
+  { id: 'lively', label: 'Canlı', speedPerSec: 0.008, pctLabel: '%0.80/sn' },
+  { id: 'dynamic', label: 'Dinamik', speedPerSec: 0.01, pctLabel: '%1.00/sn' },
+  { id: 'dramatic', label: 'Dramatik', speedPerSec: 0.012, pctLabel: '%1.20/sn' },
 ];
 
-export const DEFAULT_ZOOM_SPEED_PER_SEC = 0.0025; // Yavaş %0.25/sn
+export const DEFAULT_ZOOM_SPEED_PER_SEC = 0.0065; // v4.9.5 Sinematik %0.65/sn (10 sn'de %6.5)
+export const MIN_EFFECTIVE_ZOOM_SPEED_PER_SEC = 0.006;
+export const MAX_EFFECTIVE_ZOOM_SPEED_PER_SEC = 0.012;
 export const FIXED_DISSOLVE_SEC = 1.0;
 export const MIN_SCENE_DURATION_SEC = 2.0;
 

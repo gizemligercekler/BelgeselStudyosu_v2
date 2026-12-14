@@ -703,11 +703,16 @@ SINGLE_AXIS_CAMERA_MOTIONS: tuple[str, ...] = (
 )
 COMPOUND_CAMERA_MOTIONS: tuple[str, ...] = (
     "zoom_then_pan_right",
+    "zoom_breathe",
     "pan_left_then_zoom_in",
+    "orbit_drift",
     "zoom_out_then_pan_left",
     "tilt_up_then_zoom",
 )
-COMPOUND_CAMERA_MIN_DURATION_SEC = 7.0
+COMPOUND_CAMERA_MIN_DURATION_SEC = 5.0
+DEFAULT_ZOOM_SPEED_PER_SEC = 0.0065
+MIN_EFFECTIVE_ZOOM_SPEED_PER_SEC = 0.0060
+MAX_EFFECTIVE_ZOOM_SPEED_PER_SEC = 0.0120
 COMPOUND_ZOOMPAN_SUPERSAMPLE_W = 2560
 COMPOUND_ZOOMPAN_SUPERSAMPLE_H = 1440
 VALID_CAMERA_MOTIONS = set(SINGLE_AXIS_CAMERA_MOTIONS) | set(COMPOUND_CAMERA_MOTIONS)
@@ -723,6 +728,8 @@ CAMERA_MOTION_LABELS = {
     "pan_left_then_zoom_in": "Sola Tara + Odaklan",
     "zoom_out_then_pan_left": "Geri Cekil + Sola Kay",
     "tilt_up_then_zoom": "Yukari Tilt + Odaklan",
+    "zoom_breathe": "Nefes Alan Duble Zoom",
+    "orbit_drift": "Hafif Donen + Zoom",
 }
 
 # v3.8-B: Cinematic Transition Director, Zero-Drift Chunked Stitching & Tactile Audio Bridges
@@ -5539,6 +5546,20 @@ def resolve_camera_motion(sc: dict) -> str:
     return "zoom_in" if direction == "yakinlas" else "zoom_out"
 
 
+def resolve_effective_zoom_speed(raw_speed: float | int | str | None) -> float:
+    """
+    v4.9.5: Strengthens static-photo camera speed so 10s scenes always exhibit
+    lively, silky 6.0%-12.0% depth (even when legacy projects saved 0.0025).
+    """
+    try:
+        val = float(raw_speed) if raw_speed is not None else DEFAULT_ZOOM_SPEED_PER_SEC
+    except (TypeError, ValueError):
+        val = DEFAULT_ZOOM_SPEED_PER_SEC
+    if not math.isfinite(val) or val <= 0.0:
+        return DEFAULT_ZOOM_SPEED_PER_SEC
+    return max(MIN_EFFECTIVE_ZOOM_SPEED_PER_SEC, min(MAX_EFFECTIVE_ZOOM_SPEED_PER_SEC, val))
+
+
 def compute_camera_endpoints(
     motion: str,
     l_sec: float,
@@ -5546,10 +5567,11 @@ def compute_camera_endpoints(
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """
     Returns ((z_start, cx_start, cy_start), (z_end, cx_end, cy_end)) for a full scene clip
-    of duration l_sec. All 7 camera motions stay strictly inside [0, W] x [0, H] at every frame.
+    of duration l_sec. All camera motions stay strictly inside [0, W] x [0, H] at every frame.
     """
-    max_scale = min(1.0 + l_sec * zoom_speed, 2.0)
-    pan_scale = max(min(1.35, max_scale), min(1.18, 1.08 + l_sec * zoom_speed * 0.5))
+    eff_speed = resolve_effective_zoom_speed(zoom_speed)
+    max_scale = min(1.0 + l_sec * eff_speed, 2.0)
+    pan_scale = max(min(1.35, max_scale), min(1.22, 1.10 + l_sec * eff_speed * 0.55))
     pan_margin = (0.5 - 0.5 / pan_scale) * 0.85
 
     if motion == "zoom_in":
@@ -5565,8 +5587,8 @@ def compute_camera_endpoints(
     if motion == "tilt_down":
         return ((pan_scale, 0.5, 0.5 - pan_margin), (pan_scale, 0.5, 0.5 + pan_margin))
     if motion == "pan_zoom_diag":
-        z0 = 1.06
-        z1 = max(1.16, min(max_scale + 0.08, 2.0))
+        z0 = 1.07
+        z1 = max(1.18, min(max_scale + 0.09, 2.0))
         m0 = (0.5 - 0.5 / z0) * 0.75
         m1 = (0.5 - 0.5 / z1) * 0.75
         return ((z0, 0.5 - m0, 0.5 + m0), (z1, 0.5 + m1, 0.5 - m1))
@@ -5759,6 +5781,7 @@ def build_compound_zoompan_chain(
             return f"(0.5-0.5*cos(PI*clip({u}/{span_u:.4f},0,1)))"
         return f"(0.5-0.5*cos(PI*clip(({u}-{start_u:.4f})/{span_u:.4f},0,1)))"
 
+    extra_rotate_filter = ""
     if motion == "zoom_then_pan_right":
         # Phase 1 (0% -> 50%): center silky zoom 1.0005 -> 1.1500
         # Phase 2 (50% -> 100%): subtle zoom 1.1500 -> 1.1700 + smooth slider pan center -> right
@@ -5791,6 +5814,29 @@ def build_compound_zoompan_chain(
         z_expr = f"1.1400+0.0600*{p2}"
         x_expr = "clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)"
         y_expr = f"clip((ih-ih/zoom)*(0.9400-0.8400*{p1}),0,ih-ih/zoom)"
+    elif motion == "zoom_breathe":
+        # v4.9.5 Breathing Double Zoom:
+        # Phase 1 (0% -> 45%): gentle push-in 1.0005 -> 1.1150 with slight right/up drift
+        # Phase 2 (45% -> 78%): soft breathe-out 1.1150 -> 1.0450 while gliding left/down
+        # Phase 3 (78% -> 100%): subtle cinematic refocus 1.0450 -> 1.1050 back toward center
+        p1 = _cos_phase(0.0, 0.45)
+        p2 = _cos_phase(0.45, 0.33)
+        p3 = _cos_phase(0.78, 0.22)
+        z_expr = f"1.0005+0.1145*{p1}-0.0700*{p2}+0.0600*{p3}"
+        x_expr = f"clip((iw-iw/zoom)*(0.5000+0.1600*{p1}-0.2400*{p2}+0.1000*{p3}),0,iw-iw/zoom)"
+        y_expr = f"clip((ih-ih/zoom)*(0.5000-0.1200*{p1}+0.1600*{p2}-0.0600*{p3}),0,ih-ih/zoom)"
+    elif motion == "orbit_drift":
+        # v4.9.5 Subtle Rotating Drift + Zoom:
+        # Pre-zoomed 1.07 -> 1.16 diagonal drift + ultra-graceful +/-0.75 deg roll,
+        # followed by strict inscribed crop (1/1.032 => effective zoom 1.104 -> 1.197 >= 1.09,
+        # mathematically ZERO black corners!).
+        p1 = _cos_phase(0.0, 1.00)
+        z_expr = f"1.0700+0.0900*{p1}"
+        x_expr = f"clip((iw-iw/zoom)*(0.3600+0.2800*{p1}),0,iw-iw/zoom)"
+        y_expr = f"clip((ih-ih/zoom)*(0.6000-0.2000*{p1}),0,ih-ih/zoom)"
+        u_rot = f"clip((n+{sf})/{denom},0,1)"
+        rot_angle = f"(-0.75+1.50*(0.5-0.5*cos(PI*{u_rot})))*PI/180"
+        extra_rotate_filter = f"rotate=a='{rot_angle}':ow=iw:oh=ih:c=black,crop=iw/1.032:ih/1.032,"
     else:
         # Fallback to zoom_then_pan_right if ever called with unknown compound key
         p1 = _cos_phase(0.0, 0.50)
@@ -5803,6 +5849,7 @@ def build_compound_zoompan_chain(
         f"scale={ss_w}:{ss_h}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={ss_w}:{ss_h},setsar=1,trim=end_frame=1,"
         f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={safe_seg}:s={ss_w}x{ss_h}:fps={fps},"
+        f"{extra_rotate_filter}"
         "scale=1920:1080:flags=lanczos,setsar=1,format=yuv420p"
     )
 
@@ -5934,6 +5981,20 @@ def evaluate_camera_pose_at_frame(
             z = 1.1400 + 0.0600 * p2
             fx = 0.5000
             fy = 0.9400 - 0.8400 * p1
+        elif motion == "zoom_breathe":
+            p1 = _cos_p(0.0, 0.45)
+            p2 = _cos_p(0.45, 0.33)
+            p3 = _cos_p(0.78, 0.22)
+            z = 1.0005 + 0.1145 * p1 - 0.0700 * p2 + 0.0600 * p3
+            fx = 0.5000 + 0.1600 * p1 - 0.2400 * p2 + 0.1000 * p3
+            fy = 0.5000 - 0.1200 * p1 + 0.1600 * p2 - 0.0600 * p3
+        elif motion == "orbit_drift":
+            p1 = _cos_p(0.0, 1.00)
+            # Safe >= 1.10 pre-zoom with conservative center drift so +/-0.75 deg rotation
+            # keeps all 4 corners strictly inside [0, sw] x [0, sh] (zero black edges).
+            z = 1.1050 + 0.0920 * p1
+            fx = 0.3800 + 0.2400 * p1
+            fy = 0.5800 - 0.1600 * p1
         else:
             p1 = _cos_p(0.0, 0.50)
             p2 = _cos_p(0.50, 0.50)
@@ -5952,6 +6013,84 @@ def evaluate_camera_pose_at_frame(
     cx = float(pose0[1]) + (float(pose1[1]) - float(pose0[1])) * t
     cy = float(pose0[2]) + (float(pose1[2]) - float(pose0[2])) * t
     return (z, cx, cy)
+
+
+def evaluate_camera_angle_deg_at_frame(
+    motion: str,
+    frame_idx: int,
+    seg_frames: int,
+    start_frame: int = 0,
+    total_frames: int | None = None,
+) -> float:
+    """
+    v4.9.5: Evaluates optional subtle camera roll angle (degrees) for rotating modes.
+    Returns 0.0 for all standard motions and smooth C1 [-0.75, +0.75] deg for `orbit_drift`.
+    """
+    if motion != "orbit_drift":
+        return 0.0
+    safe_total = max(
+        2,
+        int(total_frames)
+        if (total_frames and int(total_frames) > 1)
+        else max(2, int(start_frame) + max(1, int(seg_frames))),
+    )
+    u = max(0.0, min(1.0, (int(frame_idx) + max(0, int(start_frame))) / float(safe_total - 1)))
+    p1 = 0.5 - 0.5 * math.cos(math.pi * u)
+    return -0.75 + 1.50 * p1
+
+
+def _compute_subpixel_affine_coeffs(
+    src_w: float,
+    src_h: float,
+    out_w: float,
+    out_h: float,
+    zoom: float,
+    cx: float,
+    cy: float,
+    angle_deg: float = 0.0,
+) -> tuple[float, float, float, float, float, float]:
+    """
+    Returns exact 64-bit inverse affine coefficients `(a, b, c, d, e, f)` mapping
+    `(x_dst, y_dst)` -> `(x_src, y_src)` for both OpenCV (`WARP_INVERSE_MAP`) and PIL (`AFFINE`),
+    clamping `(cx, cy)` so all 4 rotated corners remain strictly inside `[0, src_w] x [0, src_h]`.
+    """
+    safe_z = max(1.0, float(zoom))
+    if abs(angle_deg) < 1e-6:
+        crop_w = src_w / safe_z
+        crop_h = src_h / safe_z
+        x0 = max(0.0, min(src_w - crop_w, src_w * float(cx) - crop_w * 0.5))
+        y0 = max(0.0, min(src_h - crop_h, src_h * float(cy) - crop_h * 0.5))
+        return (crop_w / out_w, 0.0, x0, 0.0, crop_h / out_h, y0)
+
+    theta = -math.radians(float(angle_deg))
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    sx = (src_w / out_w) / safe_z
+    sy = (src_h / out_h) / safe_z
+
+    a = sx * cos_t
+    b = -sy * sin_t
+    d = sx * sin_t
+    e = sy * cos_t
+
+    half_x = abs(a) * (out_w * 0.5) + abs(b) * (out_h * 0.5)
+    half_y = abs(d) * (out_w * 0.5) + abs(e) * (out_h * 0.5)
+
+    # Defensive minimum zoom guard if caller ever requests rotation with tiny zoom
+    if half_x > src_w * 0.5 or half_y > src_h * 0.5:
+        need = max(half_x / max(1.0, src_w * 0.5), half_y / max(1.0, src_h * 0.5)) * 1.002
+        a /= need
+        b /= need
+        d /= need
+        e /= need
+        half_x /= need
+        half_y /= need
+
+    center_x = max(half_x, min(src_w - half_x, src_w * float(cx)))
+    center_y = max(half_y, min(src_h - half_y, src_h * float(cy)))
+    c = center_x - (out_w * 0.5) * a - (out_h * 0.5) * b
+    f = center_y - (out_w * 0.5) * d - (out_h * 0.5) * e
+    return (a, b, c, d, e, f)
 
 
 def _compute_subpixel_crop_rect(
@@ -6126,11 +6265,20 @@ def render_subpixel_camera_clip(
                             total_frames=total_frames,
                             pose_fn=pose_fn,
                         )
-                        x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
+                        ang_deg = evaluate_camera_angle_deg_at_frame(
+                            motion=motion,
+                            frame_idx=f_idx,
+                            seg_frames=safe_frames,
+                            start_frame=start_frame,
+                            total_frames=total_frames,
+                        )
+                        a_m, b_m, c_m, d_m, e_m, f_m = _compute_subpixel_affine_coeffs(
+                            float(sw), float(sh), float(safe_w), float(safe_h), z, cx, cy, ang_deg
+                        )
                         mat = np.array(
                             [
-                                [crop_w / float(safe_w), 0.0, x0],
-                                [0.0, crop_h / float(safe_h), y0],
+                                [a_m, b_m, c_m],
+                                [d_m, e_m, f_m],
                             ],
                             dtype=np.float32,
                         )
@@ -6216,11 +6364,20 @@ def render_subpixel_camera_clip(
                             total_frames=total_frames,
                             pose_fn=pose_fn,
                         )
-                        x0, y0, crop_w, crop_h = _compute_subpixel_crop_rect(float(sw), float(sh), z, cx, cy)
+                        ang_deg = evaluate_camera_angle_deg_at_frame(
+                            motion=motion,
+                            frame_idx=f_idx,
+                            seg_frames=safe_frames,
+                            start_frame=start_frame,
+                            total_frames=total_frames,
+                        )
+                        coeffs = _compute_subpixel_affine_coeffs(
+                            float(sw), float(sh), float(safe_w), float(safe_h), z, cx, cy, ang_deg
+                        )
                         warped = im.transform(
                             (safe_w, safe_h),
                             affine_mode,
-                            (crop_w / float(safe_w), 0.0, x0, 0.0, crop_h / float(safe_h), y0),
+                            coeffs,
                             resample=bicubic_mode,
                         )
                         proc.stdin.write(warped.tobytes())
@@ -9775,7 +9932,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
     dissolve_sec = float(
         data.get("dissolveDurationSec", studio_flow.get("transitionDurationSec", 1.0))
     )
-    zoom_speed = float(data.get("zoomSpeedPerSec", 0.0025))
+    zoom_speed = resolve_effective_zoom_speed(data.get("zoomSpeedPerSec", DEFAULT_ZOOM_SPEED_PER_SEC))
     burn_subtitles = bool(data.get("burnSubtitles", False))
     subtitle_name = str(data.get("subtitleFile") or "subtitles.srt")
     subtitle_path = resolve_asset_path(subtitle_name, base_dir)

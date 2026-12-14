@@ -12,6 +12,7 @@ import {
   getExcerptAtTimestamp,
   isStaticSceneMediaType,
   recalculateAllScenes,
+  resolveEffectiveZoomSpeed,
   resolveSceneCameraMotion,
   resolveSceneMediaType,
   round2,
@@ -88,6 +89,12 @@ export const ALL_CAMERA_MOTIONS: ReadonlyArray<{
   { value: 'tilt_up', label: 'Yukarı Kaydır (Tilt Up)', shortLabel: 'Yukarı Kaydır' },
   { value: 'tilt_down', label: 'Aşağı Kaydır (Tilt Down)', shortLabel: 'Aşağı Kaydır' },
   { value: 'pan_zoom_diag', label: 'Çapraz Zoom (Pan+Zoom)', shortLabel: 'Çapraz Zoom' },
+  { value: 'zoom_breathe', label: 'Nefes Alan Duble Zoom', shortLabel: 'Nefes Alan' },
+  { value: 'orbit_drift', label: 'Hafif Dönen + Zoom', shortLabel: 'Hafif Dönen' },
+  { value: 'zoom_then_pan_right', label: 'Yaklaş + Sağa Kay', shortLabel: 'Yaklaş+Sağa' },
+  { value: 'pan_left_then_zoom_in', label: 'Sola Tara + Odaklan', shortLabel: 'Sola+Odak' },
+  { value: 'zoom_out_then_pan_left', label: 'Geri Çekil + Sola Kay', shortLabel: 'Çekil+Sola' },
+  { value: 'tilt_up_then_zoom', label: 'Yukarı Tilt + Odaklan', shortLabel: 'Tilt+Odak' },
 ];
 
 export const CAMERA_MOTION_LABEL_MAP: Record<CameraMotionType, string> = {
@@ -98,7 +105,15 @@ export const CAMERA_MOTION_LABEL_MAP: Record<CameraMotionType, string> = {
   tilt_up: 'Yukarı Kaydır (Tilt Up)',
   tilt_down: 'Aşağı Kaydır (Tilt Down)',
   pan_zoom_diag: 'Çapraz Zoom',
+  zoom_breathe: 'Nefes Alan Duble Zoom',
+  orbit_drift: 'Hafif Dönen + Zoom',
+  zoom_then_pan_right: 'Yaklaş + Sağa Kay',
+  pan_left_then_zoom_in: 'Sola Tara + Odaklan',
+  zoom_out_then_pan_left: 'Geri Çekil + Sola Kay',
+  tilt_up_then_zoom: 'Yukarı Tilt + Odaklan',
 };
+
+export const CAMERA_MOTION_LABELS = CAMERA_MOTION_LABEL_MAP;
 
 export const MOTION_TEMPLATE_LABELS: Record<string, string> = {
   living_photo: 'Canlanan Fotoğraf (Aktörlü)',
@@ -195,21 +210,102 @@ export function isVideoPath(rawPath?: string): boolean {
 }
 
 /**
- * Mirrors render_v2.py's compute_camera_endpoints() for all 7 camera motions so
- * the browser 16:9 live preview matches the rendered 1080p output smoothly without black edges.
+ * Mirrors render_v2.py's compute_camera_endpoints() + compound choreography (incl. v4.9.5
+ * `zoom_breathe` & `orbit_drift`) so the browser 16:9 live preview matches the 1080p render
+ * smoothly with zero black edges.
  */
 export function evalCameraMotionCssTransform(
   motion: CameraMotionType,
   progress01: number,
   renderDurationSec: number,
   zoomSpeedPerSec: number
-): { transform: string; scale: number } {
+): { transform: string; scale: number; rotateDeg?: number } {
   const t = Math.max(0, Math.min(1, progress01));
   const lSec = Math.max(0.5, renderDurationSec);
-  const zSpeed = Math.max(0.001, zoomSpeedPerSec);
+  const zSpeed = resolveEffectiveZoomSpeed(zoomSpeedPerSec);
+
+  const cosPhase = (startU: number, spanU: number): number => {
+    const prog = Math.max(0, Math.min(1, (t - startU) / Math.max(0.0001, spanU)));
+    return 0.5 - 0.5 * Math.cos(Math.PI * prog);
+  };
+
+  // Compound & v4.9.5 multi-phase cinematic camera modes (exact 1:1 mirror of render_v2.py)
+  if (
+    motion === 'zoom_breathe' ||
+    motion === 'orbit_drift' ||
+    motion === 'zoom_then_pan_right' ||
+    motion === 'pan_left_then_zoom_in' ||
+    motion === 'zoom_out_then_pan_left' ||
+    motion === 'tilt_up_then_zoom'
+  ) {
+    let z = 1.0005;
+    let fx = 0.5;
+    let fy = 0.5;
+    let rotateDeg = 0;
+
+    if (motion === 'zoom_breathe') {
+      const p1 = cosPhase(0.0, 0.45);
+      const p2 = cosPhase(0.45, 0.33);
+      const p3 = cosPhase(0.78, 0.22);
+      z = 1.0005 + 0.1145 * p1 - 0.0700 * p2 + 0.0600 * p3;
+      fx = 0.5000 + 0.1600 * p1 - 0.2400 * p2 + 0.1000 * p3;
+      fy = 0.5000 - 0.1200 * p1 + 0.1600 * p2 - 0.0600 * p3;
+    } else if (motion === 'orbit_drift') {
+      const p1 = cosPhase(0.0, 1.0);
+      // Safe >= 1.105 pre-zoom with conservative center drift + graceful +/-0.75 deg tilt (0 black corners)
+      z = 1.1050 + 0.0920 * p1;
+      fx = 0.3800 + 0.2400 * p1;
+      fy = 0.5800 - 0.1600 * p1;
+      rotateDeg = -0.75 + 1.50 * p1;
+    } else if (motion === 'zoom_then_pan_right') {
+      const p1 = cosPhase(0.0, 0.5);
+      const p2 = cosPhase(0.5, 0.5);
+      z = 1.0005 + 0.1495 * p1 + 0.0200 * p2;
+      fx = 0.5000 + 0.4400 * p2;
+      fy = 0.5000;
+    } else if (motion === 'pan_left_then_zoom_in') {
+      const p1 = cosPhase(0.0, 0.5);
+      const p2 = cosPhase(0.5, 0.5);
+      z = 1.1200 + 0.0900 * p2;
+      fx = 0.9400 - 0.4400 * p1;
+      fy = 0.5000;
+    } else if (motion === 'zoom_out_then_pan_left') {
+      const p1 = cosPhase(0.0, 0.52);
+      const p2 = cosPhase(0.52, 0.48);
+      z = 1.2000 - 0.1100 * p1;
+      fx = 0.5000 - 0.4400 * p2;
+      fy = 0.5000;
+    } else {
+      // tilt_up_then_zoom
+      const p1 = cosPhase(0.0, 0.55);
+      const p2 = cosPhase(0.55, 0.45);
+      z = 1.1400 + 0.0600 * p2;
+      fx = 0.5000;
+      fy = 0.9400 - 0.8400 * p1;
+    }
+
+    z = Math.max(1.0005, z);
+    const cx = (1.0 - 1.0 / z) * fx + 0.5 / z;
+    const cy = (1.0 - 1.0 / z) * fy + 0.5 / z;
+    const txPct = (0.5 - cx) * 100;
+    const tyPct = (0.5 - cy) * 100;
+
+    if (Math.abs(rotateDeg) > 1e-4) {
+      return {
+        scale: z,
+        rotateDeg,
+        transform: `scale(${z.toFixed(5)}) translate3d(${txPct.toFixed(3)}%, ${tyPct.toFixed(3)}%, 0) rotate(${rotateDeg.toFixed(3)}deg)`,
+      };
+    }
+    return {
+      scale: z,
+      rotateDeg: 0,
+      transform: `scale(${z.toFixed(5)}) translate3d(${txPct.toFixed(3)}%, ${tyPct.toFixed(3)}%, 0)`,
+    };
+  }
 
   const maxScale = Math.min(1.0 + lSec * zSpeed, 2.0);
-  const panScale = Math.max(Math.min(1.35, maxScale), Math.min(1.18, 1.08 + lSec * zSpeed * 0.5));
+  const panScale = Math.max(Math.min(1.35, maxScale), Math.min(1.22, 1.10 + lSec * zSpeed * 0.55));
   const panMargin = (0.5 - 0.5 / panScale) * 0.85;
 
   let z0 = maxScale;
@@ -253,8 +349,8 @@ export function evalCameraMotionCssTransform(
       cy1 = 0.5 + panMargin;
       break;
     case 'pan_zoom_diag': {
-      z0 = 1.06;
-      z1 = Math.max(1.16, Math.min(maxScale + 0.08, 2.0));
+      z0 = 1.07;
+      z1 = Math.max(1.18, Math.min(maxScale + 0.09, 2.0));
       const m0 = (0.5 - 0.5 / z0) * 0.75;
       const m1 = (0.5 - 0.5 / z1) * 0.75;
       cx0 = 0.5 - m0;

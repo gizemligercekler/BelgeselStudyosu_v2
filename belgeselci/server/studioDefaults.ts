@@ -84,7 +84,7 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   atmosphereFxMode: 'subtle',
   ambienceAudioEnabled: true,
   enableMicroSfx: true,
-  zoomRate: 0.25,
+  zoomRate: 0.65,
   playerVolume: 1.0,
   playerMuted: false,
 });
@@ -98,9 +98,9 @@ function clampNumber(val: unknown, min: number, max: number, fallback: number): 
 function normalizeZoomRate(val: unknown, fallback: number): number {
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n) || n <= 0) return fallback;
-  // Support legacy decimal-per-second inputs (e.g. 0.0025 -> 0.25)
+  // Support legacy decimal-per-second inputs (e.g. 0.0065 -> 0.65)
   const asPct = n < 0.05 ? n * 100 : n;
-  return Number(Math.max(0.1, Math.min(1.0, asPct)).toFixed(4));
+  return Number(Math.max(0.1, Math.min(1.2, asPct)).toFixed(4));
 }
 
 function sanitizeOptionalString(val: unknown, maxLen: number): string | undefined {

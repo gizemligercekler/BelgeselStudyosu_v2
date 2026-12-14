@@ -578,8 +578,18 @@ EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "concept": "thunder",
-        "file_aliases": ("thunder", "gokgurultusu", "simsek", "yildirim", "lightning"),
-        "text_terms": ("gokgurultusu", "gok gurultusu", "gok gurledi", "yildirim", "yildirimlar", "simsek", "simsekler", "thunder", "thunderbolt", "lightning"),
+        "file_aliases": (
+            "thunder", "thunder_lightning", "thunder_crack", "thunder_rumble",
+            "gokgurultusu", "simsek", "yildirim", "lightning",
+        ),
+        "text_terms": (
+            "gokgurultusu", "gok gurultusu", "gok gurultu", "gok gurultuleri",
+            "gok gurledi", "gurle", "gurledi", "gurluyor", "gurleyen", "gurlemesi",
+            "yildirim", "yildirimlar", "yildirimi", "yildirimlari",
+            "simsek", "simsekler", "simsegi", "simsekleri",
+            "firtina", "firtinasi", "firtinalar", "firtinada", "firtinanin",
+            "thunder", "thunderbolt", "thunderstorm", "lightning", "storm", "storms",
+        ),
     },
     {
         "concept": "eagle",
@@ -758,6 +768,7 @@ _LIVE_ACTION_OVERRIDE_RE = re.compile(
     r"gokyuz\w*|kanat\w*|suzul\w*|ucuyor\w*|uctu\w*|ucan|"
     r"oluler\w*|etlerin\w*|les\w*|ceset\w*|avlan\w*|ciglik\w*|otuyor\w*|ottu\w*|"
     r"dortnala|kisne\w*|kosuyor\w*|saldir\w*|yankilan\w*|"
+    r"simsek\w*|yildirim\w*|firtina\w*|gurle\w*|thunder\w*|lightning\w*|storm\w*|"
     r"soaring|flying|wings|flapping|in\s+the\s+sky|carcass|flesh|prey|screech\w*|galloping"
     r")\b"
 )
@@ -814,6 +825,7 @@ def _resolve_event_entry_for_file(fpath: Path) -> dict[str, Any] | None:
 
 
 _LEGACY_EVENT_SUBFOLDER_CONCEPTS: tuple[tuple[str, str], ...] = (
+    ("thunder_lightning", "thunder"),
     ("vulture_hawk", "vulture"),
     ("horses_caravan", "horse"),
     ("battle_clash", "sword"),
@@ -1145,6 +1157,15 @@ def _extract_scene_title_and_body_text(scene: dict[str, Any]) -> tuple[str, str]
     return (title_str, body_str)
 
 
+def _extract_scene_prompt_text(scene: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("imagePrompt", "visualPrompt", "visualDescription", "image_prompt", "visual_prompt"):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    return ". ".join(parts)
+
+
 def _extract_scene_event_text(scene: dict[str, Any]) -> str:
     parts: list[str] = []
     for key in (
@@ -1216,7 +1237,8 @@ def plan_event_sfx_events(
             continue
 
         scene_text = _extract_scene_event_text(sc)
-        if not scene_text:
+        prompt_text = _extract_scene_prompt_text(sc)
+        if not scene_text and not prompt_text:
             continue
 
         title_text, body_text = _extract_scene_title_and_body_text(sc)
@@ -1225,7 +1247,7 @@ def plan_event_sfx_events(
 
         # v4.6.3 Rule A: For motion_graphic / infographic scenes, any depiction/monument/infographic
         # term anywhere in the scene text blocks live nature/event SFX completely.
-        if is_mg:
+        if is_mg and scene_text:
             mg_dep_hit = find_depiction_or_motif_context(scene_text)
             if mg_dep_hit is not None:
                 print(
@@ -1256,15 +1278,28 @@ def plan_event_sfx_events(
 
         # Find earliest concrete non-negated matching event concept in this scene (max 1 per scene)
         best_match: tuple[int, dict[str, Any], str] | None = None
+        thunder_match: tuple[int, dict[str, Any], str] | None = None
         for entry in event_library:
+            concept_id = str(entry.get("concept") or "")
+            candidate_text = (
+                ". ".join(p for p in (text_to_scan, prompt_text) if p)
+                if concept_id == "thunder" and prompt_text
+                else text_to_scan
+            )
             matched, char_pos, matched_term = match_event_in_text(
-                text_to_scan,
+                candidate_text,
                 tuple(entry.get("terms") or ()),
-                event_id=str(entry.get("concept") or ""),
+                event_id=concept_id,
             )
             if matched and char_pos is not None and matched_term is not None:
+                if concept_id == "thunder":
+                    thunder_match = (char_pos, entry, matched_term)
                 if best_match is None or char_pos < best_match[0]:
                     best_match = (char_pos, entry, matched_term)
+
+        # v4.9.5: Storm/lightning/thunder scenes automatically prioritize thunder_lightning
+        if thunder_match is not None:
+            best_match = thunder_match
 
         if best_match is None:
             continue
