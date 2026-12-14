@@ -5089,6 +5089,434 @@ def filter_kinetic_ass_file_against_selective(
     return kept, suppressed
 
 
+# Belgesel Stüdyosu v4.9.4 — 0-LLM Çift-Metin / Aynı-Alıntı Bastırma Kalkanı
+TEXT_FOCUSED_MOTION_TEMPLATES: frozenset[str] = frozenset({
+    "custom_html",
+    "highlighter_doc",
+    "quote_card",
+    "split_compare",
+    "versus_split",
+    "versus_split_v5",
+    "data_chart",
+    "timeline_bar",
+    "timeline_ribbon",
+    "editorial_timeline_v5",
+    "editorial_map_v5",
+    "photo_callout_v5",
+})
+
+_SUBTITLE_OVERLAP_IGNORED_DATA_KEYS: frozenset[str] = frozenset({
+    "imagepath", "backdrop", "backdropimage", "backgroundimage", "bgimage",
+    "photo", "photopath", "src", "url", "href", "renderedpath", "customhtmlpath",
+    "template", "theme", "themeid", "motionthemeid", "color", "bgcolor",
+    "accentcolor", "textcolor", "lightingtone", "badgeposition", "atmosphere",
+    "variant", "mode", "style", "type", "direction", "species", "id", "sceneid",
+    "cameramotion", "zoomdirection", "position", "align", "alignment",
+})
+
+_SUBTITLE_OVERLAP_STOPWORDS: frozenset[str] = frozenset({
+    "ve", "ile", "bir", "bu", "su", "da", "de", "ki", "mi", "mu",
+    "icin", "gibi", "ama", "fakat", "ancak", "daha", "cok", "hem",
+    "ise", "ya", "veya", "olan", "olarak", "kadar", "sonra", "once",
+    "uzere", "gore", "the", "and", "for", "with", "from", "that",
+    "this", "are", "was", "were",
+})
+
+_SUBTITLE_PATH_OR_COLOR_RE = re.compile(
+    r"^(?:#[0-9a-f]{3,8}|rgba?\([^)]*\)|https?://\S+|(?:media|projects|assets)/\S+|\S+\.(?:png|jpe?g|webp|mp4|mov|webm|html|svg|mp3|wav|srt|ass))$",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_html_to_visible_text(html_text: str) -> str:
+    if not html_text or not isinstance(html_text, str):
+        return ""
+    s = re.sub(r"<!--[\s\S]*?-->", " ", html_text)
+    s = re.sub(r"<style\b[^>]*>[\s\S]*?</style>", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<script\b[^>]*>[\s\S]*?</script>", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = (
+        s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", '"')
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+    )
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _strip_ass_tags_for_compare(text: str) -> str:
+    if not text or not isinstance(text, str):
+        return ""
+    s = re.sub(r"\{[^}]*\}", " ", text)
+    s = re.sub(r"\\[Nnh]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _normalize_tr_overlay_text(text: str) -> str:
+    if not text or not isinstance(text, str):
+        return ""
+    s = _strip_ass_tags_for_compare(text)
+    s = s.replace("\u0130", "i").replace("I", "i").lower()
+    s = (
+        s.replace("ı", "i")
+        .replace("ğ", "g")
+        .replace("ü", "u")
+        .replace("ş", "s")
+        .replace("ö", "o")
+        .replace("ç", "c")
+        .replace("â", "a")
+        .replace("î", "i")
+        .replace("û", "u")
+    )
+    s = re.sub(r"['’`´\"“”«»]", "", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _tokenize_meaningful_overlay_words(text: str) -> list[str]:
+    norm = _normalize_tr_overlay_text(text)
+    if not norm:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in norm.split(" "):
+        if len(tok) < 3:
+            continue
+        if tok in _SUBTITLE_OVERLAP_STOPWORDS:
+            continue
+        if tok.isdigit() and len(tok) < 3:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def _tokens_share_turkish_root(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    min_len = min(len(a), len(b))
+    if min_len < 5:
+        return False
+    if a.startswith(b) or b.startswith(a):
+        return True
+    prefix = 0
+    for ca, cb in zip(a, b):
+        if ca != cb:
+            break
+        prefix += 1
+    return prefix >= 5 and prefix >= int((min_len * 0.72) + 0.9999)
+
+
+def _has_meaningful_overlay_text_overlap(scene_text: str, subtitle_text: str) -> bool:
+    scene_tokens = _tokenize_meaningful_overlay_words(scene_text)
+    sub_tokens = _tokenize_meaningful_overlay_words(subtitle_text)
+    if not scene_tokens or not sub_tokens:
+        return False
+    shared = 0
+    shared_long = 0
+    for sub_tok in sub_tokens:
+        if any(_tokens_share_turkish_root(sub_tok, sc_tok) for sc_tok in scene_tokens):
+            shared += 1
+            if len(sub_tok) >= 4:
+                shared_long += 1
+    ratio = shared / float(len(sub_tokens))
+    return ratio >= 0.35 or shared_long >= 3
+
+
+def _extract_motion_spec_text(data: object) -> str:
+    chunks: list[str] = []
+
+    def _visit(val: object, key_hint: str = "", depth: int = 0) -> None:
+        if depth > 6 or val is None:
+            return
+        if isinstance(val, str):
+            trimmed = val.strip()
+            if len(trimmed) < 2:
+                return
+            if key_hint and key_hint.lower() in _SUBTITLE_OVERLAP_IGNORED_DATA_KEYS:
+                return
+            if _SUBTITLE_PATH_OR_COLOR_RE.match(trimmed):
+                return
+            chunks.append(trimmed)
+            return
+        if isinstance(val, list):
+            for item in val:
+                _visit(item, key_hint, depth + 1)
+            return
+        if isinstance(val, dict):
+            for k, v in val.items():
+                ks = str(k)
+                if ks.lower() in _SUBTITLE_OVERLAP_IGNORED_DATA_KEYS:
+                    continue
+                _visit(v, ks, depth + 1)
+
+    _visit(data, "", 0)
+    return " ".join(chunks).strip()
+
+
+def _format_srt_sec(sec: float) -> str:
+    total_ms = max(0, int(round(sec * 1000.0)))
+    h = total_ms // 3_600_000
+    m = (total_ms % 3_600_000) // 60_000
+    s = (total_ms % 60_000) // 1000
+    ms = total_ms % 1000
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _build_motion_suppression_windows(
+    timeline_scenes: list[dict] | None,
+    project_dir: Path | str | None,
+) -> list[dict]:
+    if not timeline_scenes:
+        return []
+    proj_path = Path(project_dir) if project_dir else None
+    windows: list[dict] = []
+
+    for sc in timeline_scenes:
+        if not isinstance(sc, dict):
+            continue
+        media_type = str(sc.get("mediaType") or "").strip().lower()
+        if media_type != "motion_graphic":
+            continue
+        try:
+            start_sec = float(sc.get("startSec", 0.0))
+            if sc.get("endSec") is not None:
+                end_sec = float(sc["endSec"])
+            else:
+                dur = float(sc.get("renderDurationSec") or sc.get("durationSec") or 0.0)
+                end_sec = start_sec + dur
+        except (TypeError, ValueError):
+            continue
+        if end_sec <= start_sec:
+            continue
+
+        motion_spec = sc.get("motionSpec") if isinstance(sc.get("motionSpec"), dict) else {}
+        template = str(motion_spec.get("template") or "").strip().lower()
+
+        text_parts: list[str] = []
+        spec_text = _extract_motion_spec_text(motion_spec.get("data"))
+        if spec_text:
+            text_parts.append(spec_text)
+
+        inline_html = motion_spec.get("inlineHtml")
+        if isinstance(inline_html, str) and inline_html.strip():
+            vis = _strip_html_to_visible_text(inline_html)
+            if vis:
+                text_parts.append(vis)
+
+        custom_html_rel = str(motion_spec.get("customHtmlPath") or "").strip()
+        if custom_html_rel and proj_path is not None:
+            candidate_html = resolve_asset_path(custom_html_rel, proj_path)
+            if candidate_html.exists() and candidate_html.is_file():
+                try:
+                    raw_html = candidate_html.read_text(encoding="utf-8", errors="replace")
+                    vis = _strip_html_to_visible_text(raw_html)
+                    if vis:
+                        text_parts.append(vis)
+                except OSError:
+                    pass
+
+        scene_text = " ".join(text_parts).strip()
+        if template in TEXT_FOCUSED_MOTION_TEMPLATES:
+            windows.append({
+                "start": start_sec,
+                "end": end_sec,
+                "mode": "always",
+                "template": template,
+                "text": scene_text,
+            })
+        elif scene_text:
+            windows.append({
+                "start": start_sec,
+                "end": end_sec,
+                "mode": "text_overlap",
+                "template": template or "motion_graphic",
+                "text": scene_text,
+            })
+
+    return windows
+
+
+def _cue_suppressed_by_motion_windows(
+    windows: list[dict],
+    cue_start: float,
+    cue_end: float,
+    plain_text: str,
+    pad_sec: float = 0.05,
+) -> bool:
+    if not windows or cue_end <= cue_start:
+        return False
+    pad = max(0.0, float(pad_sec))
+    cue_dur = max(0.01, cue_end - cue_start)
+    midpoint = (cue_start + cue_end) * 0.5
+
+    for win in windows:
+        w_s = float(win["start"])
+        w_e = float(win["end"])
+        ov_s = max(cue_start, w_s - pad)
+        ov_e = min(cue_end, w_e + pad)
+        if ov_e <= ov_s:
+            continue
+        ov_dur = ov_e - ov_s
+        mid_inside = (w_s - pad) <= midpoint <= (w_e + pad)
+        if win["mode"] == "always":
+            if (
+                mid_inside
+                or (ov_dur / cue_dur) >= 0.35
+                or (plain_text and win["text"] and _has_meaningful_overlay_text_overlap(win["text"], plain_text))
+            ):
+                return True
+        else:
+            if plain_text and _has_meaningful_overlay_text_overlap(win["text"], plain_text):
+                if mid_inside or ov_dur >= 0.25 or (ov_dur / cue_dur) >= 0.25:
+                    return True
+    return False
+
+
+def suppress_subtitles_on_text_motion_scenes(
+    srt_path: Path | str | None,
+    ass_path: Path | str | None,
+    timeline_scenes: list[dict] | None,
+    project_dir: Path | str | None = None,
+    *,
+    pad_sec: float = 0.05,
+) -> dict[str, int]:
+    """
+    Belgesel Stüdyosu v4.9.4 — 0-LLM Çift-Metin / Aynı-Alıntı Bastırma Kalkanı.
+
+    Suppresses both Selective (.SRT) and Kinetic (.ASS) subtitle events during:
+      1. High-text/reading-focused motion_graphic scenes (`custom_html`, `highlighter_doc`,
+         `quote_card`, `split_compare`, `versus_split`, `versus_split_v5`, `data_chart`,
+         `timeline_bar`, `timeline_ribbon`, `editorial_timeline_v5`, `editorial_map_v5`,
+         `photo_callout_v5`) across [scene.startSec, scene.endSec].
+      2. Lighter/visual motion_graphic scenes (`living_photo`, `parallax_stage`, `cinematic_scene`,
+         `horizon_silhouette_v5`, `route_map`, `annotated_photo`, etc.) ONLY when embedded
+         `motionSpec.data` / `customHtml` text meaningfully overlaps the subtitle text
+         (>= 35% shared Turkish roots/words OR >= 3 shared long words).
+
+    Non-motion scenes (`ai_image`, `stock_image`, `ai_video`, `stock_video`) are untouched.
+    Chapter titles (`chapters.ass`) are NEVER passed here and remain unaffected.
+    Modifies the provided `srt_path` and/or `ass_path` in-place (render pipeline passes temp copies)
+    and returns stats dict:
+      `{ "windows": int, "srt_kept": int, "srt_suppressed": int, "srt_trimmed": int, "ass_kept": int, "ass_suppressed": int }`.
+    """
+    windows = _build_motion_suppression_windows(timeline_scenes, project_dir)
+    stats: dict[str, int] = {
+        "windows": len(windows),
+        "srt_kept": 0,
+        "srt_suppressed": 0,
+        "srt_trimmed": 0,
+        "ass_kept": 0,
+        "ass_suppressed": 0,
+    }
+
+    pad = max(0.0, float(pad_sec))
+
+    # 1) Filter Selective .SRT
+    if srt_path is not None:
+        srt_p = Path(srt_path)
+        if srt_p.exists() and srt_p.is_file():
+            raw_srt = srt_p.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            ts_re = re.compile(
+                r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+            )
+            kept_blocks: list[str] = []
+            for block in re.split(r"\n\s*\n", raw_srt.strip()):
+                lines = [ln for ln in block.split("\n") if ln.strip()]
+                if not lines:
+                    continue
+                ts_idx = -1
+                m = None
+                for i_ln, ln in enumerate(lines[:3]):
+                    found = ts_re.search(ln)
+                    if found:
+                        ts_idx = i_ln
+                        m = found
+                        break
+                if m is None or ts_idx < 0:
+                    continue
+                c_start = _srt_ts_to_sec(m.group(1), m.group(2), m.group(3), m.group(4))
+                c_end = _srt_ts_to_sec(m.group(5), m.group(6), m.group(7), m.group(8))
+                text_lines = lines[ts_idx + 1 :]
+                plain_text = " ".join(text_lines)
+
+                if windows and _cue_suppressed_by_motion_windows(windows, c_start, c_end, plain_text, pad_sec=pad):
+                    stats["srt_suppressed"] += 1
+                    continue
+
+                was_trimmed = False
+                for win in windows:
+                    if win["mode"] != "always":
+                        continue
+                    w_s = float(win["start"])
+                    w_e = float(win["end"])
+                    if c_end > (w_s - pad) and c_start < w_s:
+                        c_end = max(c_start, w_s - pad)
+                        was_trimmed = True
+                    elif c_start < (w_e + pad) and c_end > w_e:
+                        c_start = min(c_end, w_e + pad)
+                        was_trimmed = True
+
+                if (c_end - c_start) < 0.6:
+                    stats["srt_suppressed"] += 1
+                    continue
+                if was_trimmed:
+                    stats["srt_trimmed"] += 1
+
+                cue_num = len(kept_blocks) + 1
+                kept_blocks.append(
+                    f"{cue_num}\n{_format_srt_sec(c_start)} --> {_format_srt_sec(c_end)}\n" + "\n".join(text_lines)
+                )
+
+            stats["srt_kept"] = len(kept_blocks)
+            if stats["srt_suppressed"] > 0 or stats["srt_trimmed"] > 0:
+                srt_out = ("\n\n".join(kept_blocks) + "\n") if kept_blocks else ""
+                srt_p.write_text(srt_out, encoding="utf-8")
+
+    # 2) Filter Kinetic .ASS
+    if ass_path is not None:
+        ass_p = Path(ass_path)
+        if ass_p.exists() and ass_p.is_file():
+            raw_ass = ass_p.read_text(encoding="utf-8-sig", errors="replace")
+            dlg_re = re.compile(
+                r"^Dialogue:\s*[^,]+,\s*(\d+):(\d{2}):(\d{2})\.(\d{2}),\s*(\d+):(\d{2}):(\d{2})\.(\d{2}),(?:[^,]*,){6}(.*)$"
+            )
+            out_lines: list[str] = []
+            for line in raw_ass.splitlines(keepends=True):
+                stripped_nl = line.rstrip("\r\n")
+                m = dlg_re.match(stripped_nl)
+                if not m:
+                    out_lines.append(line)
+                    continue
+                a_start = (
+                    int(m.group(1)) * 3600.0
+                    + int(m.group(2)) * 60.0
+                    + int(m.group(3))
+                    + int(m.group(4)) / 100.0
+                )
+                a_end = (
+                    int(m.group(5)) * 3600.0
+                    + int(m.group(6)) * 60.0
+                    + int(m.group(7))
+                    + int(m.group(8)) / 100.0
+                )
+                plain_text = _strip_ass_tags_for_compare(m.group(9) or "")
+                if windows and _cue_suppressed_by_motion_windows(windows, a_start, a_end, plain_text, pad_sec=pad):
+                    stats["ass_suppressed"] += 1
+                    continue
+                stats["ass_kept"] += 1
+                out_lines.append(line)
+
+            if stats["ass_suppressed"] > 0:
+                ass_p.write_text("".join(out_lines), encoding="utf-8")
+
+    return stats
+
+
 def resolve_asset_path(raw_path: str, base_dir: Path, extra_search_dirs: list[Path] | None = None) -> Path:
     p = Path(raw_path)
     if p.is_absolute():
@@ -10274,12 +10702,49 @@ def _run_render_main(args: argparse.Namespace) -> None:
     try:
         # 1) Altyazi ve bolum basliklarini 1080p ASS olarak bir kez hazirla
         #    (Birlesik TimelineOffsetMapper: intro placement + tum bolum nefes duraklamalari)
+        #    v4.9.4: Metin-odakli motion_graphic / custom_html sahnelerinde ve metin ortusen
+        #    motion sahnelerinde hem Secme (.SRT) hem Kinetik (.ASS) gecici kopyalar uzerinde
+        #    bastirilir (orijinal proje dosyalari ve Bolum Basliklari dokunulmaz).
+        effective_srt_src = subtitle_path
+        effective_kinetic_src = kinetic_path
+        if burn_subtitles or (burn_kinetic and kinetic_path is not None):
+            tmp_srt_copy: Path | None = None
+            tmp_kinetic_copy: Path | None = None
+            if burn_subtitles and subtitle_path.exists() and subtitle_path.is_file():
+                tmp_srt_copy = tmp_dir / "subtitles_motion_filtered.srt"
+                shutil.copy2(subtitle_path, tmp_srt_copy)
+                effective_srt_src = tmp_srt_copy
+            if burn_kinetic and kinetic_path is not None and kinetic_path.exists() and kinetic_path.is_file():
+                tmp_kinetic_copy = tmp_dir / "kinetic_motion_filtered.ass"
+                shutil.copy2(kinetic_path, tmp_kinetic_copy)
+                effective_kinetic_src = tmp_kinetic_copy
+
+            motion_sub_stats = suppress_subtitles_on_text_motion_scenes(
+                tmp_srt_copy,
+                tmp_kinetic_copy,
+                scenes,
+                base_dir,
+            )
+            if (
+                motion_sub_stats["srt_suppressed"] > 0
+                or motion_sub_stats["srt_trimmed"] > 0
+                or motion_sub_stats["ass_suppressed"] > 0
+            ):
+                print(
+                    f"[CIFT-METIN-KALKANI] {motion_sub_stats['windows']} metin/motion penceresi: "
+                    f"Secme SRT {motion_sub_stats['srt_suppressed']} bastirildi / "
+                    f"{motion_sub_stats['srt_trimmed']} kirpildi / {motion_sub_stats['srt_kept']} korundu | "
+                    f"Kinetik ASS {motion_sub_stats['ass_suppressed']} bastirildi / "
+                    f"{motion_sub_stats['ass_kept']} korundu.",
+                    flush=True,
+                )
+
         sub_intervals: list[tuple[float, float]] = []
         rel_sub_ass: str | None = None
         if burn_subtitles:
             sub_ass_path = tmp_dir / "subtitles_1080p.ass"
             sub_intervals = convert_srt_to_1080p_ass(
-                subtitle_path,
+                effective_srt_src,
                 sub_ass_path,
                 data.get("subtitleStyle"),
                 offset_sec=actual_intro_sec,
@@ -10307,10 +10772,10 @@ def _run_render_main(args: argparse.Namespace) -> None:
 
         kinetic_intervals: list[tuple[float, float]] = []
         rel_kinetic_ass: str | None = None
-        if burn_kinetic and kinetic_path is not None:
+        if burn_kinetic and effective_kinetic_src is not None:
             kinetic_copy_path = tmp_dir / "kinetic_burn.ass"
             shift_ass_file(
-                kinetic_path,
+                effective_kinetic_src,
                 kinetic_copy_path,
                 actual_intro_sec,
                 shift_after_sec=shift_threshold_sec,

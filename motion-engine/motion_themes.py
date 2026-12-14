@@ -380,18 +380,54 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
         f'  --cv5-ink-primary: {pal["ink"]};\n'
         f'  --cv5-ink-muted: {pal["muted"]};\n'
         "}\n"
-        "/* Motion Engine v6.1 Broadcast Safe-Area & Right/Bottom Overflow Shield */\n"
-        "html, body { box-sizing: border-box; overflow: hidden !important; }\n"
-        ".cv5-stage, .stage, #stage { box-sizing: border-box; overflow: hidden !important; max-width: 1920px; max-height: 1080px; }\n"
+        "/* Motion Engine v6.1 + v4.9.4 Broadcast Safe-Area & Right-Edge Overflow Shield */\n"
+        "*, *::before, *::after { box-sizing: border-box; }\n"
+        "html, body {\n"
+        "  max-width: 1920px;\n"
+        "  max-height: 1080px;\n"
+        "  overflow: hidden !important;\n"
+        "  box-sizing: border-box !important;\n"
+        "}\n"
+        'body > *:not(style):not(script):not(canvas):not(svg):not([class*="bg"]):not([class*="backdrop"]):not([class*="vignette"]):not([class*="grain"]):not([class*="light"]) {\n'
+        "  max-width: 100vw;\n"
+        "  box-sizing: border-box;\n"
+        "}\n"
+        '.stage, .cv5-stage, #stage, .scene, main, section, [class*="grid"], [class*="panel"], [class*="card"], [class*="col"] {\n'
+        "  min-width: 0;\n"
+        "  max-width: 100%;\n"
+        "  box-sizing: border-box;\n"
+        "  overflow-wrap: break-word;\n"
+        "  word-wrap: break-word;\n"
+        "}\n"
+        ".stage, .cv5-stage, #stage, .scene {\n"
+        "  overflow: hidden !important;\n"
+        "  max-width: 1920px;\n"
+        "  max-height: 1080px;\n"
+        "}\n"
+        '[class*="panel"] > *, [class*="card"] > *, [class*="col"] > * {\n'
+        "  min-width: 0;\n"
+        "  max-width: 100%;\n"
+        "  overflow-wrap: break-word;\n"
+        "}\n"
+        '[class*="right-panel"], [class*="panel-right"], [class*="side-panel"], [class*="sidebar"] {\n'
+        "  max-width: calc(100vw - 64px);\n"
+        "  padding-right: 28px;\n"
+        "}\n"
         ".cv5-editorial-card, .cv6-depth-card, .card, .callout-card, .info-card, aside {\n"
         "  box-sizing: border-box;\n"
-        "  max-width: calc(1920px - 96px);\n"
+        "  min-width: 0;\n"
+        "  max-width: calc(100vw - 64px);\n"
         "  overflow-wrap: break-word;\n"
         "  word-wrap: break-word;\n"
         "}\n"
         ".cv5-rack-fg { filter: none !important; }\n"
         "</style>"
     )
+
+
+def build_motion_theme_override_style(theme_id: Any = None) -> str:
+    """Returns `<style id="cinema-theme-override" ...>` with theme tokens + v4.9.4 right-edge overflow shield."""
+    return build_motion_theme_css(theme_id, style_id="cinema-theme-override")
 
 
 def _sharpen_heavy_entrance_blur(html_text: str) -> str:
@@ -548,8 +584,8 @@ def retheme_and_sharpen_custom_html(
     # Sharpen heavy entrance blur(>4px) -> 0px
     out = _sharpen_heavy_entrance_blur(out)
 
-    # Inject `<style id="cinema-theme-override">` with full theme variables
-    override_style = build_motion_theme_css(target_id, style_id="cinema-theme-override")
+    # Inject `<style id="cinema-theme-override">` with full theme variables + v4.9.4 overflow shield
+    override_style = build_motion_theme_override_style(target_id)
     head_close = re.search(r"</head\s*>", out, flags=re.IGNORECASE)
     if head_close:
         out = out[: head_close.start()] + "\n" + override_style + "\n" + out[head_close.start() :]

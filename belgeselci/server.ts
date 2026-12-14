@@ -39,6 +39,12 @@ import {
   type MotionThemeId,
   type MotionThemePalette,
 } from './server/motionThemes.ts';
+import {
+  buildSuppressedOverlayWindows,
+  filterAssContentAgainstMotionScenes,
+  filterSrtContentAgainstMotionScenes,
+  type SubtitleOverlapSceneLike,
+} from './src/utils/subtitleOverlapShield.ts';
 import { readJsonWithRetry, withProjectTimelineLock, writeJsonFileAtomic } from './server/timelineIo.ts';
 import {
   computeBufferFingerprint,
@@ -7280,6 +7286,67 @@ export async function rethemeProjectCustomHtmlFilesOnDisk(
   }
 
   return updatedCount;
+}
+
+/**
+ * v4.9.4: Reads custom_html files referenced by timeline scenes and evaluates
+ * how many Selective (.SRT) / Kinetic (.ASS) cues are suppressed on text-focused
+ * or text-overlapping motion_graphic scenes (0-LLM, non-destructive).
+ */
+export async function computeRenderSubtitleOverlapShieldSummary(
+  projectDir: string,
+  scenes: readonly SubtitleOverlapSceneLike[],
+  srtContent?: string | null,
+  assContent?: string | null
+): Promise<{
+  suppressedWindowCount: number;
+  srtKept: number;
+  srtSuppressed: number;
+  srtTrimmed: number;
+  assKept: number;
+  assSuppressed: number;
+}> {
+  const customHtmlByScene = new Map<string, string>();
+  for (const sc of scenes || []) {
+    const relPath =
+      sc && typeof sc === 'object' && sc.motionSpec && typeof sc.motionSpec.customHtmlPath === 'string'
+        ? sc.motionSpec.customHtmlPath.trim()
+        : '';
+    if (!relPath) continue;
+    const absPath = resolveSafePathWithin(projectDir, relPath);
+    if (!absPath) continue;
+    try {
+      const html = await fsp.readFile(absPath, 'utf-8');
+      if (html.trim()) {
+        customHtmlByScene.set(relPath, html);
+        if (sc.id) customHtmlByScene.set(String(sc.id), html);
+        if (typeof sc.orderNumber === 'number') {
+          customHtmlByScene.set(String(sc.orderNumber), html);
+        }
+      }
+    } catch {
+      // Ignore missing/unreadable custom_html files during preflight
+    }
+  }
+
+  const windows = buildSuppressedOverlayWindows(scenes || [], customHtmlByScene);
+  const srtRes =
+    typeof srtContent === 'string' && srtContent.trim().length > 0
+      ? filterSrtContentAgainstMotionScenes(srtContent, scenes || [], customHtmlByScene)
+      : { content: '', kept: 0, suppressed: 0, trimmed: 0 };
+  const assRes =
+    typeof assContent === 'string' && assContent.trim().length > 0
+      ? filterAssContentAgainstMotionScenes(assContent, scenes || [], customHtmlByScene)
+      : { content: '', kept: 0, suppressed: 0 };
+
+  return {
+    suppressedWindowCount: windows.length,
+    srtKept: srtRes.kept,
+    srtSuppressed: srtRes.suppressed,
+    srtTrimmed: srtRes.trimmed,
+    assKept: assRes.kept,
+    assSuppressed: assRes.suppressed,
+  };
 }
 
 export function buildCustomMotionHtmlSystemInstruction(
@@ -27189,6 +27256,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         return;
       }
 
+      let renderScenesForShield: SubtitleOverlapSceneLike[] = [];
+
       if (body.timeline !== undefined) {
         if (!body.timeline || typeof body.timeline !== 'object' || Array.isArray(body.timeline)) {
           res.status(400).json({ error: 'Geçerli bir timeline JSON nesnesi gönderilmelidir.' });
@@ -27316,6 +27385,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         timelineToSave.enableMicroSfx = resolvedMicroSfxEnabled;
 
         enrichTimelineSceneTransitionMeta(timelineToSave);
+        if (Array.isArray(timelineToSave.scenes)) {
+          renderScenesForShield = timelineToSave.scenes as SubtitleOverlapSceneLike[];
+        }
         await writeJsonFileAtomic(timelinePath, timelineToSave);
       } else {
         let existingTimeline: Record<string, unknown>;
@@ -27406,6 +27478,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           resolvedMicroSfxEnabled = existingTimeline.enableMicroSfx;
         }
         enrichTimelineSceneTransitionMeta(existingTimeline);
+        if (Array.isArray(existingTimeline.scenes)) {
+          renderScenesForShield = existingTimeline.scenes as SubtitleOverlapSceneLike[];
+        }
         if (shouldPersistExisting || Array.isArray(existingTimeline.scenes)) {
           await writeJsonFileAtomic(timelinePath, existingTimeline);
         }
@@ -27429,6 +27504,44 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const kineticAssPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
         if (kineticAssPath) {
           await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
+        }
+      }
+
+      // v4.9.4: Non-destructive preflight evaluation of Dual-Text / Same-Quote Suppression Shield
+      // (render_v2.py applies the identical rule on temp copies so master project SRT/ASS stay intact)
+      let subtitleOverlapPreflightLog = '';
+      if (renderScenesForShield.length > 0) {
+        try {
+          const srtPathForShield = resolveSafePathWithin(projectDir, 'subtitles.srt');
+          const assPathForShield = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
+          const srtForShield =
+            typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0
+              ? body.subtitlesSrt
+              : srtPathForShield && fs.existsSync(srtPathForShield)
+                ? await fsp.readFile(srtPathForShield, 'utf-8')
+                : '';
+          const assForShield =
+            typeof body.kineticSubtitlesAss === 'string' && body.kineticSubtitlesAss.trim().length > 0
+              ? body.kineticSubtitlesAss
+              : assPathForShield && fs.existsSync(assPathForShield)
+                ? await fsp.readFile(assPathForShield, 'utf-8')
+                : '';
+          const shieldSummary = await computeRenderSubtitleOverlapShieldSummary(
+            projectDir,
+            renderScenesForShield,
+            srtForShield,
+            assForShield
+          );
+          if (
+            shieldSummary.suppressedWindowCount > 0 &&
+            (shieldSummary.srtSuppressed > 0 ||
+              shieldSummary.srtTrimmed > 0 ||
+              shieldSummary.assSuppressed > 0)
+          ) {
+            subtitleOverlapPreflightLog = `[Çift-Metin Kalkanı v4.9.4] ${shieldSummary.suppressedWindowCount} metin/motion penceresi aktif (Seçme SRT: ${shieldSummary.srtSuppressed} bastırıldı, ${shieldSummary.srtTrimmed} kırpıldı | Kinetik ASS: ${shieldSummary.assSuppressed} bastırıldı).`;
+          }
+        } catch {
+          // Non-fatal preflight telemetry; render_v2.py still enforces suppression
         }
       }
 
@@ -27482,6 +27595,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           body.resume === true
             ? 'Render motoru (render_v2.py --resume) kaldığı yerden başlatılıyor...'
             : 'Render motoru (render_v2.py) başlatılıyor...',
+          ...(subtitleOverlapPreflightLog ? [subtitleOverlapPreflightLog] : []),
         ],
         outputFile: null,
         outputPath: null,

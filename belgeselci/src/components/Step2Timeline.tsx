@@ -103,6 +103,7 @@ import {
   findActiveKineticState,
   generateKineticAss,
 } from '../utils/kineticSubtitles';
+import { sceneSuppressesOverlaySubtitles } from '../utils/subtitleOverlapShield';
 import { formatEtaLabel } from '../utils/autopilotProgress';
 import {
   DEFAULT_MOTION_RENDER_CONCURRENCY,
@@ -1451,13 +1452,26 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
   const activeKineticState = useMemo(() => {
     if (!isKineticActive) return null;
-    return findActiveKineticState(kineticCueGroups, playheadSec);
-  }, [isKineticActive, kineticCueGroups, playheadSec]);
+    const candidate = findActiveKineticState(kineticCueGroups, playheadSec);
+    if (!candidate) return null;
+    if (activeScene) {
+      const kineticText = candidate.group.words.map((w) => w.text).join(' ');
+      if (sceneSuppressesOverlaySubtitles(activeScene, kineticText)) {
+        return null;
+      }
+    }
+    return candidate;
+  }, [isKineticActive, kineticCueGroups, playheadSec, activeScene]);
 
   const activeSubtitleText = useMemo(() => {
     if (!burnSubtitles || activeSubtitleSegments.length === 0) return '';
-    return findSubtitleAtTime(activeSubtitleSegments, playheadSec);
-  }, [burnSubtitles, activeSubtitleSegments, playheadSec]);
+    const candidate = findSubtitleAtTime(activeSubtitleSegments, playheadSec);
+    if (!candidate) return '';
+    if (activeScene && sceneSuppressesOverlaySubtitles(activeScene, candidate)) {
+      return '';
+    }
+    return candidate;
+  }, [burnSubtitles, activeSubtitleSegments, playheadSec, activeScene]);
 
   const hasActiveSelectiveSubtitleNow = Boolean(burnSubtitles && activeSubtitleText);
 

@@ -12,4 +12,5 @@
 - **İkonografi:** İslam = Hilal & Yıldız (boş çember YASAK), Hristiyanlık = Haç, Yahudilik = Menora/Davut Yıldızı; diğer kültürlerde kaynak-sadık semboller.
 - **Sahne Temizliği:** Denizsiz sahnede gemi, yakın plan/iç mekânda `vultures`/`bird_flock`, gerçek fotoğrafta vektör piyon YASAK.
 - **Sinema v5/v6.1 & 2D Çıkartma Yasağı (`custom_html`):** `<svg>`/`<canvas>` (`ctx.arc`/`bezierCurveTo`/`lineTo`/`drawPeopleSilhouettes`) ile çocuksu 2D çizim, `#000` zemin, girişte ağır `filter: blur()`, yuvarlanmamış float tarih, sağ/alt taşma ve İngilizce etiket YASAK. ZORUNLU: Gerçek/YZ arka plan (`backdrop`/`imagePath`), `cv5-stage`, >=3 katman (`data-depth="0.15"`, `"0.50"`, `"0.85"`), `>= 48px` güvenli alan (`cv5-safe-area`), 35mm gren, vinyet ve %100 Türkçe tipografi.
+- **Çift-Metin & Alıntı Tekrarı Yasağı:** Sahne Seçme Altyazı (alıntı/ayet) içeriyorsa aynı alıntıyı birebir kart olarak tekrarlayan `highlighter_doc`/`quote_card` yerine temiz görsel/video (`ai_image`/`stock_video`) tercih et; ekranda çift cümle basma.
 - **Opsiyonel `atmosphereTag`:** `"fire" | "wind" | "water" | "rain" | "temple" | "crowd" | "none"`.
