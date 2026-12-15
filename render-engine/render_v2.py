@@ -7004,6 +7004,140 @@ def detect_video_black_edges(
     return (round(head_trim, 4), round(tail_trim, 4))
 
 
+_SIGNALSTATS_PTS_RE = re.compile(r"pts_time:(-?\d+(?:\.\d+)?)")
+_SIGNALSTATS_KV_RE = re.compile(r"lavfi\.signalstats\.(YAVG|YMIN|YMAX|YLOW|YHIGH)=([0-9.]+)")
+
+
+def is_signalstats_frame_dead(
+    yavg: float,
+    ylow: float,
+    yhigh: float,
+    ymin: float,
+    ymax: float,
+) -> bool:
+    """
+    v4.9.8 Universal Dead/Blank Frame Detector (catches BOTH pure black AND uniform dark-brown/solid screens):
+    - Pure uniform/solid screen of any luminance: (yhigh - ylow) <= 3.0 and (ymax - ymin) <= 6.0
+    - Dark blank screen (black #000, dark obsidian #080b11, dark brown #140c08 / #211511 even with subtle vignette/grain):
+      yavg <= 56.0 and (yhigh - ylow) <= 10.0 and (ymax - ymin) <= 24.0
+    """
+    spread_10_90 = max(0.0, float(yhigh) - float(ylow))
+    spread_full = max(0.0, float(ymax) - float(ymin))
+    if spread_10_90 <= 3.0 and spread_full <= 6.0:
+        return True
+    if float(yavg) <= 56.0 and spread_10_90 <= 10.0 and spread_full <= 24.0:
+        return True
+    return False
+
+
+def _parse_signalstats_frames(stderr_text: str) -> list[dict[str, float | bool]]:
+    frames: list[dict[str, float | bool]] = []
+    cur: dict[str, float] | None = None
+
+    def _flush() -> None:
+        nonlocal cur
+        if cur is not None and "t" in cur and "YAVG" in cur:
+            yavg = cur.get("YAVG", 0.0)
+            ylow = cur.get("YLOW", yavg)
+            yhigh = cur.get("YHIGH", yavg)
+            ymin = cur.get("YMIN", ylow)
+            ymax = cur.get("YMAX", yhigh)
+            frames.append({
+                "t": cur["t"],
+                "yavg": yavg,
+                "spread": max(0.0, yhigh - ylow),
+                "dead": is_signalstats_frame_dead(yavg, ylow, yhigh, ymin, ymax),
+            })
+        cur = None
+
+    for line in (stderr_text or "").splitlines():
+        m_pts = _SIGNALSTATS_PTS_RE.search(line)
+        if m_pts:
+            _flush()
+            cur = {"t": float(m_pts.group(1))}
+            continue
+        if cur is not None:
+            m_kv = _SIGNALSTATS_KV_RE.search(line)
+            if m_kv:
+                cur[m_kv.group(1)] = float(m_kv.group(2))
+    _flush()
+    return frames
+
+
+def detect_video_dead_frame_bounds(
+    video_path: Path | str,
+    ffmpeg_bin: str,
+    clip_duration_sec: float,
+    *,
+    head_scan_sec: float = 4.0,
+    tail_scan_sec: float = 4.5,
+    timeout_sec: float = 12.0,
+) -> tuple[float, float]:
+    """
+    v4.9.8: Finds (first_alive_sec, last_alive_sec) via fast downscaled signalstats scan.
+    - Guarantees chapter_pause lead-ins NEVER freeze on an empty pre-reveal frame 0.
+    - Guarantees tpad=stop_mode=clone ALWAYS holds the last populated/full frame (never a
+      dark-brown or black faded-out tail).
+    - Uses TemporaryFile stderr + DEVNULL stdout/stdin (0 pipe-deadlock risk).
+    """
+    dur_f = float(clip_duration_sec or 0.0)
+    if not math.isfinite(dur_f) or dur_f < 0.8:
+        return (0.0, max(0.0, dur_f))
+
+    p = Path(video_path)
+    if not p.is_file():
+        return (0.0, dur_f)
+
+    first_alive_sec = 0.0
+    last_alive_sec = dur_f
+
+    # 1) Head scan (first ~4s at 4 fps) -> detect pre-reveal blank/dark-brown opening frames
+    h_win = max(0.5, min(float(head_scan_sec), dur_f * 0.45))
+    head_cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-i", str(p),
+        "-t", f"{h_win:.3f}",
+        "-vf", "fps=4,scale=160:90,signalstats,metadata=mode=print",
+        "-an",
+        "-f", "null",
+        "-",
+    ]
+    head_frames = _parse_signalstats_frames(_run_blackdetect_edge_probe(head_cmd, timeout_sec=timeout_sec))
+    if head_frames and bool(head_frames[0]["dead"]):
+        for fr in head_frames:
+            if not bool(fr["dead"]):
+                first_alive_sec = min(dur_f * 0.45, max(0.0, float(fr["t"])))
+                break
+
+    # 2) Tail scan (last ~4.5s at 4 fps) -> detect early fade-out / dead dark-brown tail frames
+    t_win = max(0.6, min(float(tail_scan_sec), dur_f * 0.48))
+    tail_seek = max(0.0, dur_f - t_win)
+    tail_cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-ss", f"{tail_seek:.3f}",
+        "-i", str(p),
+        "-vf", "fps=4,scale=160:90,signalstats,metadata=mode=print",
+        "-an",
+        "-f", "null",
+        "-",
+    ]
+    tail_frames = _parse_signalstats_frames(_run_blackdetect_edge_probe(tail_cmd, timeout_sec=timeout_sec))
+    if tail_frames and bool(tail_frames[-1]["dead"]):
+        for fr in reversed(tail_frames):
+            if not bool(fr["dead"]):
+                cand_end = tail_seek + float(fr["t"])
+                # Keep a small safety guard (0.08s earlier if still alive) and require >= 0.8s usable clip
+                if cand_end >= max(0.8, first_alive_sec + 0.5):
+                    last_alive_sec = min(dur_f, max(0.8, cand_end - 0.05))
+                break
+
+    return (round(first_alive_sec, 4), round(last_alive_sec, 4))
+
+
 def prepare_video_scene(
     scene_meta: dict,
     ffmpeg_bin: str,
@@ -7017,12 +7151,13 @@ def prepare_video_scene(
     1920x1080 @ 30fps CFR yuv420p mezzanine clip so downstream Body & Dissolve segments
     combine video <-> image <-> motion with zero frame drift.
     v4.2-G: If `chapter_pause_frames > 0`, prepends a seamless `1.04 -> 1.00` ease-out
-    2560x1440 Lanczos-supersampled Ken Burns lead-in from the clip's very first frame for exact
+    2560x1440 Lanczos-supersampled Ken Burns lead-in from the clip's first populated frame for exact
     `chapter_pause_frames` (landing at exact `1.000x` at `t = P` with zero 1-frame jump),
     then launches the original MP4 clip frame-synced at `t = P` right as narration enters!
-    v4.7.5: Automatically detects & trims brief black head/tail edges on external video clips
-    (`stock_video`, `ai_video`, etc.) while NEVER touching mid-clip dark scenes and preserving
-    exact `target_frames` (`0.0000s` Zero-Drift).
+    v4.7.5 + v4.9.8: Automatically detects & trims brief black/dark-brown dead head/tail edges on
+    external video AND motion_graphic clips so `chapter_pause` never freezes an empty screen and
+    `tpad=stop_mode=clone` always clones the last populated frame while preserving exact
+    `target_frames` (`0.0000s` Zero-Drift).
     """
     clips: list[dict] = scene_meta["video_clips"]
     target_frames: int = scene_meta["l_frames"]
@@ -7049,6 +7184,7 @@ def prepare_video_scene(
 
         edge_head_trim = 0.0
         edge_tail_trim = 0.0
+        first_alive_sec = trim_start
         if should_trim_black_edges and cl_path.suffix.lower() in VIDEO_BLACK_EDGE_EXTS:
             h_trim, t_trim = detect_video_black_edges(
                 video_path=cl_path,
@@ -7071,12 +7207,29 @@ def prepare_video_scene(
                         eff_in_dur = max(0.05, eff_in_dur - extra_tail)
                         edge_tail_trim = t_trim
 
+        # v4.9.8: Universal dead/solid dark-brown head & tail guard (covers BOTH video & motion_graphic)
+        if cl_path.suffix.lower() in VIDEO_BLACK_EDGE_EXTS and raw_dur >= 1.2:
+            alive_head, alive_tail = detect_video_dead_frame_bounds(
+                video_path=cl_path,
+                ffmpeg_bin=ffmpeg_bin,
+                clip_duration_sec=raw_dur,
+            )
+            first_alive_sec = max(trim_start, alive_head)
+            if alive_tail < raw_dur - 0.15:
+                clip_end_pos = trim_start + eff_in_dur
+                if clip_end_pos > alive_tail:
+                    extra_dead_tail = clip_end_pos - alive_tail
+                    if eff_in_dur - extra_dead_tail >= 0.8:
+                        eff_in_dur = max(0.8, eff_in_dur - extra_dead_tail)
+                        edge_tail_trim = max(edge_tail_trim, round(raw_dur - alive_tail, 4))
+
         speed = float(cl.get("speed") or 1.0)
         speed = max(0.25, min(4.0, speed))
         eff_out_dur = eff_in_dur / speed
         clip_infos.append({
             "path": cl_path,
             "trim_start": trim_start,
+            "first_alive_sec": first_alive_sec,
             "eff_in_dur": eff_in_dur,
             "speed": speed,
             "eff_out_dur": eff_out_dur,
@@ -7150,34 +7303,46 @@ def prepare_video_scene(
     ]
 
     try:
-        # v4.2-G / v4.4-A / v4.9.6:
-        # - For motion_graphic / custom_html scenes: NEVER apply extra 1.04x lead-in zoom
-        #   (which slices headers/cards off the top/edges); use a pure 1.000x static frame-0 hold.
-        # - For natural stock/AI videos: seamless 1.04 -> 1.00 ease-out Ken Burns lead-in.
+        # v4.2-G / v4.4-A / v4.9.6 / v4.9.8:
+        # - For motion_graphic / custom_html scenes: NEVER freeze an empty pre-reveal frame 0
+        #   during chapter_pause (19:53-19:56 fix!) — select the first populated/alive frame
+        #   (`lead_pick_frame`) at pure 1.000x scale so the viewer always sees rich visual content.
+        # - For natural stock/AI videos: seamless 1.04 -> 1.00 ease-out Ken Burns lead-in from
+        #   first populated/alive frame.
         content_in_lbl = "vcat"
         content_out_lbl = "vfinal"
         if lead_in_frames > 0:
             content_in_lbl = "vcontent_in"
             content_out_lbl = "vcontent_raw"
+            first_ci = clip_infos[0] if clip_infos else None
+            lead_offset_sec = 0.0
+            if first_ci is not None:
+                lead_offset_sec = max(
+                    0.0,
+                    float(first_ci.get("first_alive_sec", first_ci["trim_start"])) - float(first_ci["trim_start"]),
+                )
+            max_pick_frame = max(0, int(round(max(0.0, source_dur - 0.1) * fps)))
+            lead_pick_frame = max(0, min(max_pick_frame, int(round(lead_offset_sec * fps))))
+
             if media_type == "motion_graphic" or is_motion_or_custom_html_scene(scene_meta):
                 filter_parts.append("[vcat]split=2[vlead_src][vcontent_in]")
                 pad_lead = max(0, lead_in_frames - 1)
                 filter_parts.append(
-                    f"[vlead_src]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS,"
+                    f"[vlead_src]trim=start_frame={lead_pick_frame}:end_frame={lead_pick_frame + 1},setpts=PTS-STARTPTS,"
                     f"tpad=stop_mode=clone:stop={pad_lead},"
                     f"trim=start_frame=0:end_frame={lead_in_frames},"
                     f"setpts=N/({fps}*TB),setsar=1,format=yuv420p[vlead]"
                 )
-            elif use_raw_subpixel_mp4 and clip_infos:
+            elif use_raw_subpixel_mp4 and first_ci is not None:
                 lead_png = prep_out.with_suffix(".lead0.png")
                 lead_mp4 = prep_out.with_suffix(".lead_subpx.mp4")
                 temp_subpx_files.extend([lead_png, lead_mp4])
-                first_ci = clip_infos[0]
                 ext_cmd = [
                     ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                 ]
-                if first_ci["trim_start"] > 0.001:
-                    ext_cmd.extend(["-ss", f"{first_ci['trim_start']:.4f}"])
+                lead_seek_sec = max(float(first_ci["trim_start"]), float(first_ci.get("first_alive_sec", 0.0)))
+                if lead_seek_sec > 0.001:
+                    ext_cmd.extend(["-ss", f"{lead_seek_sec:.4f}"])
                 ext_cmd.extend([
                     "-i", str(first_ci["path"]),
                     "-vf", f"scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1",
@@ -7217,7 +7382,7 @@ def prepare_video_scene(
                 ss_w = COMPOUND_ZOOMPAN_SUPERSAMPLE_W
                 ss_h = COMPOUND_ZOOMPAN_SUPERSAMPLE_H
                 filter_parts.append(
-                    f"[vlead_src]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS,"
+                    f"[vlead_src]trim=start_frame={lead_pick_frame}:end_frame={lead_pick_frame + 1},setpts=PTS-STARTPTS,"
                     f"scale={ss_w}:{ss_h}:flags=lanczos,setsar=1,"
                     f"zoompan=z='{lead_z_expr}':"
                     f"x='clip((iw-iw/zoom)*0.5000,0,iw-iw/zoom)':"
@@ -7241,7 +7406,7 @@ def prepare_video_scene(
                 f"tpad=stop_mode=clone:stop={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p[{content_out_lbl}]"
             )
         elif strategy == "motion_tpad":
-            # Zero-judder clean last-frame hold for HTML motion_graphic clips
+            # v4.9.8: Zero-judder clean last POPULATED frame hold for HTML motion_graphic clips (dead tail already trimmed!)
             src_frames = max(1, min(content_target_frames, int(round(source_dur * fps))))
             tail_frames_used = max(0, content_target_frames - src_frames)
             pad_frames = max(fps, tail_frames_used + fps)

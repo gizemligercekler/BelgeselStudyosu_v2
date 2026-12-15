@@ -60,8 +60,6 @@
   overflow: hidden;
   box-sizing: border-box;
   isolation: isolate;
-  perspective: 1600px;
-  transform-style: preserve-3d;
   color: var(--cv5-ink-primary);
   font-family: var(--cv5-font-sans);
   -webkit-font-smoothing: antialiased;
@@ -145,8 +143,8 @@
  * 3. Optical Depth of Field (v6.1: Crisp 0px Opening — Zero Foreground Blur)
  * --------------------------------------------------------------------------- */
 .cv5-rack-bg {
-  filter: blur(var(--cv5-rack-bg-blur, 0px));
-  will-change: filter, transform;
+  filter: none;
+  will-change: transform;
 }
 
 .cv5-rack-fg {
@@ -494,8 +492,6 @@
  *    Anamorphic Light Streak & Enhanced Editorial Typographic Hierarchy
  * --------------------------------------------------------------------------- */
 .cv6-3d-stage {
-  perspective: 1400px;
-  transform-style: preserve-3d;
   will-change: transform;
 }
 

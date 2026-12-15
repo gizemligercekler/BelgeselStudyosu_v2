@@ -374,12 +374,10 @@
 
     var card = document.getElementById("analysisCard");
     if (card) {
-      var breatheY = Math.sin(p * Math.PI * 2) * 3.5;
-      var tiltY = -1.4 + 0.7 * Math.sin(p * Math.PI * 2);
+      var breatheY = Math.sin(p * Math.PI * 2) * 3.0;
       card.style.opacity = clamp01(cardP).toFixed(3);
       card.style.transform =
-        "perspective(1200px) translate3d(" + ((1 - cardP) * 30).toFixed(2) + "px, " + breatheY.toFixed(2) + "px, 0) " +
-        "rotateY(" + tiltY.toFixed(3) + "deg)";
+        "translate3d(" + ((1 - cardP) * 30).toFixed(2) + "px, " + breatheY.toFixed(2) + "px, 0px)";
     }
 
     for (var i = 0; i < factEls.length; i++) {

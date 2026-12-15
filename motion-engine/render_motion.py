@@ -1845,7 +1845,8 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
   const SAFE_W = SAFE_RIGHT - SAFE_LEFT;
   const SAFE_H = SAFE_BOTTOM - SAFE_TOP;
   const MIN_SIBLING_GAP = 6;
-  const BG_RE = /(?:backdrop|photo-bg|bg-layer|background|vignette|grain|noise|fog|smoke|mist|overlay-fx|particle|ambient|glow-bg|light-leak|ken-burns)/i;
+  const MIN_SAFE_SCALE = 0.90;
+  const BG_RE = /(?:^|[\s_-])(?:bg|backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background|vignette|grain|noise|fog|smoke|mist|overlay-fx|particle|ambient|glow-bg|light-leak|ken-burns|cv5-vignette|cv5-grain|cv5-light-shaft|cv5-photo-backdrop)(?:$|[\s_-])/i;
 
   function isIgnoredBgElement(el) {
     if (!el || el.nodeType !== 1) return true;
@@ -1856,15 +1857,56 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
     const cls = typeof el.className === 'string' ? el.className : '';
     const id = el.id || '';
     if (BG_RE.test(cls) || BG_RE.test(id)) return true;
+    if (tag === 'IMG' || tag === 'CANVAS' || tag === 'VIDEO') {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 1728 && r.height >= 972) return true;
+    }
+    return false;
+  }
+
+  function isFullViewportBackgroundHost(el) {
+    if (!el || el.nodeType !== 1) return true;
+    if (el === document.body || el === document.documentElement) return true;
+    if (isIgnoredBgElement(el)) return true;
+    const r = el.getBoundingClientRect();
+    const isFull = r.width >= 1728 && r.height >= 972;
+    if (!isFull) return false;
+    // Never shrink a full-viewport container that paints a background or directly wraps fullscreen bg media/layers
+    const st = window.getComputedStyle(el);
+    if (st) {
+      if (st.backgroundImage && st.backgroundImage !== 'none') return true;
+      const bg = String(st.backgroundColor || '').trim().toLowerCase();
+      if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') return true;
+    }
+    const children = el.children || [];
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
+      if (!ch) continue;
+      const chTag = (ch.tagName || '').toUpperCase();
+      const chCls = typeof ch.className === 'string' ? ch.className : '';
+      const chId = ch.id || '';
+      if (BG_RE.test(chCls) || BG_RE.test(chId)) return true;
+      if (chTag === 'IMG' || chTag === 'CANVAS' || chTag === 'VIDEO') {
+        const cr = ch.getBoundingClientRect();
+        if (cr.width >= 1728 && cr.height >= 972) return true;
+      }
+    }
     return false;
   }
 
   function isElementVisible(el) {
     if (!el || el.nodeType !== 1) return false;
-    const st = window.getComputedStyle(el);
-    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
-    const op = parseFloat(st.opacity || '1');
-    if (!Number.isFinite(op) || op < 0.04) return false;
+    let cur = el;
+    let effectiveOpacity = 1.0;
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+      const op = parseFloat(st.opacity || '1');
+      if (!Number.isFinite(op)) return false;
+      effectiveOpacity *= op;
+      if (effectiveOpacity <= 0.2) return false;
+      cur = cur.parentElement;
+    }
     const r = el.getBoundingClientRect();
     return r.width > 1 && r.height > 1;
   }
@@ -1988,27 +2030,54 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
   }
 
   function findPrimaryForegroundContainer() {
-    const candidates = [
+    // v4.9.8: ONLY pick a dedicated foreground layout wrapper — NEVER body or a fullscreen background stage!
+    const dedicatedSelectors = [
+      '.cv5-safe-area',
+      '.cv5-safe-box',
+      '.safe-frame',
+      '.layout-grid',
+      '.content-grid',
+      '.main-layout',
+      '.editorial-shell',
+      '.foreground',
+      '.fg-layer',
+      'main',
+    ];
+    for (const sel of dedicatedSelectors) {
+      const c = document.querySelector(sel);
+      if (c && !isFullViewportBackgroundHost(c) && (c.innerText || '').trim().length > 0) {
+        return c;
+      }
+    }
+    const stageRoots = [
       document.querySelector('.cv5-stage'),
       document.querySelector('.stage'),
       document.querySelector('#stage'),
       document.querySelector('.scene'),
-      document.querySelector('main'),
-      document.querySelector('.layout-grid'),
-      document.querySelector('.content-grid'),
-      document.querySelector('.editorial-shell'),
+      document.body,
     ].filter(Boolean);
-    for (const c of candidates) {
-      if (!isIgnoredBgElement(c) && (c.innerText || '').trim().length > 0) {
-        return c;
+    for (const root of stageRoots) {
+      const fgChildren = Array.from(root.children).filter((ch) => {
+        if (isFullViewportBackgroundHost(ch) || !isElementVisible(ch)) return false;
+        return (ch.innerText || '').trim().length > 0;
+      });
+      if (fgChildren.length === 1) {
+        return fgChildren[0];
       }
     }
-    const bodyChildren = Array.from(document.body ? document.body.children : []).filter((ch) => {
-      if (isIgnoredBgElement(ch) || !isElementVisible(ch)) return false;
-      return (ch.innerText || '').trim().length > 0;
-    });
-    if (bodyChildren.length === 1) return bodyChildren[0];
-    return document.body;
+    return null;
+  }
+
+  function isOffscreenEntranceRect(r) {
+    // Elements sliding in from outside the 1920x1080 canvas during entrance animation are NOT layout overflow
+    if (r.right <= 24 || r.left >= 1896 || r.bottom <= 24 || r.top >= 1056) return true;
+    const offL = Math.max(0, -r.left);
+    const offR = Math.max(0, r.right - 1920);
+    const offT = Math.max(0, -r.top);
+    const offB = Math.max(0, r.bottom - 1080);
+    const maxOff = Math.max(offL, offR, offT, offB);
+    if (maxOff > 260) return true;
+    return false;
   }
 
   function measureForegroundUnionRect() {
@@ -2033,7 +2102,9 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
       if (!txt) continue;
       const r = el.getBoundingClientRect();
       // Skip full-screen wrapper containers that just span 1920x1080
-      if (r.width >= 1910 && r.height >= 1070 && !hasDirectText(el)) continue;
+      if (r.width >= 1880 && r.height >= 1040 && !hasDirectText(el)) continue;
+      // v4.9.8: Skip offscreen entrance-animated elements so they never trigger false viewport shrink
+      if (isOffscreenEntranceRect(r)) continue;
       if (r.left < minL) minL = r.left;
       if (r.top < minT) minT = r.top;
       if (r.right > maxR) maxR = r.right;
@@ -2045,11 +2116,38 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
     return { left: minL, top: minT, right: maxR, bottom: maxB, width: maxR - minL, height: maxB - minT, count };
   }
 
-  window.enforceSafeViewportAndLabelSpacing = function enforceSafeViewportAndLabelSpacing() {
+  function enforceNoEarlyFadeOut(tSec, durationSec) {
+    if (typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) return 0;
+    if (typeof tSec !== 'number' || !Number.isFinite(tSec) || tSec < Math.max(0.5, durationSec * 0.72)) return 0;
+    let heldCount = 0;
+    const primarySel = [
+      '.cv5-stage', '.stage', '#stage', '.scene', 'main', 'section', 'article',
+      '.doc-card', '.card', '.cv5-editorial-card', '.cv6-depth-card',
+      '.callout-card', '.info-card', '.layout-grid', '.content-grid', '.main-layout', '.editorial-shell'
+    ].join(',');
+    const nodes = document.querySelectorAll(primarySel);
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (!el || isIgnoredBgElement(el)) continue;
+      const txt = (el.innerText || '').trim();
+      const hasVisual = txt.length > 0 || el.querySelector('svg, canvas, img');
+      if (!hasVisual) continue;
+      const inlineOp = parseFloat(el.style && el.style.opacity);
+      const compOp = parseFloat(window.getComputedStyle(el).opacity || '1');
+      if ((Number.isFinite(inlineOp) && inlineOp < 0.92) || (Number.isFinite(compOp) && compOp < 0.92)) {
+        el.style.opacity = '1';
+        heldCount += 1;
+      }
+    }
+    return heldCount;
+  }
+
+  window.enforceSafeViewportAndLabelSpacing = function enforceSafeViewportAndLabelSpacing(tSec, durationSec) {
+    const heldFadeOut = enforceNoEarlyFadeOut(Number(tSec), Number(durationSec));
     const separatedGroups = separateCollidingSiblingLabels();
     const container = findPrimaryForegroundContainer();
-    if (!container) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups };
+    if (!container || isFullViewportBackgroundHost(container)) {
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut };
     }
 
     // Reset only our own previous safe-fit adjustment before re-measuring (idempotent across setTime ticks)
@@ -2062,7 +2160,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
 
     const union = measureForegroundUnionRect();
     if (!union) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut };
     }
 
     const overflows =
@@ -2072,18 +2170,17 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
       union.bottom > SAFE_BOTTOM;
 
     if (!overflows) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, union };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, union };
     }
 
-    // Compute proportional scale from center (960, 540) to fit union cleanly inside [SAFE_LEFT..SAFE_RIGHT, SAFE_TOP..SAFE_BOTTOM]
+    // v4.9.8: Proportional scale clamped STRICTLY to >= 0.90 (never shrink frame into a small boxed inset!)
     const scaleX = union.width > SAFE_W ? SAFE_W / union.width : 1.0;
     const scaleY = union.height > SAFE_H ? SAFE_H / union.height : 1.0;
     let scale = Math.min(1.0, scaleX, scaleY);
     if (scale < 1.0) {
-      scale = Math.max(0.72, Math.floor(scale * 1000) / 1000);
+      scale = Math.max(MIN_SAFE_SCALE, Math.floor(scale * 1000) / 1000);
     }
 
-    // Predict scaled bounds around container center (960, 540) and compute minimal translation into safe box
     const cx = 960;
     const cy = 540;
     const sLeft = cx + (union.left - cx) * scale;
@@ -2097,21 +2194,9 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
     if (sRight + dx > SAFE_RIGHT) dx -= ((sRight + dx) - SAFE_RIGHT);
     if (sTop < SAFE_TOP) dy += (SAFE_TOP - sTop);
     if (sBottom + dy > SAFE_BOTTOM) dy -= ((sBottom + dy) - SAFE_BOTTOM);
-
-    // If still slightly exceeding after translation, shrink slightly more from center
-    if ((sLeft + dx < SAFE_LEFT) || (sRight + dx > SAFE_RIGHT) || (sTop + dy < SAFE_TOP) || (sBottom + dy > SAFE_BOTTOM)) {
-      scale = Math.max(0.70, Math.round((scale * 0.94) * 1000) / 1000);
-      const sL2 = cx + (union.left - cx) * scale;
-      const sR2 = cx + (union.right - cx) * scale;
-      const sT2 = cy + (union.top - cy) * scale;
-      const sB2 = cy + (union.bottom - cy) * scale;
-      dx = 0;
-      dy = 0;
-      if (sL2 < SAFE_LEFT) dx += (SAFE_LEFT - sL2);
-      if (sR2 + dx > SAFE_RIGHT) dx -= ((sR2 + dx) - SAFE_RIGHT);
-      if (sT2 < SAFE_TOP) dy += (SAFE_TOP - sT2);
-      if (sB2 + dy > SAFE_BOTTOM) dy -= ((sB2 + dy) - SAFE_BOTTOM);
-    }
+    // Clamp translation so content never gets shoved far off-center
+    dx = Math.max(-72, Math.min(72, dx));
+    dy = Math.max(-56, Math.min(56, dy));
 
     const baseTransform = container.style.transform || '';
     container.setAttribute('data-cv6-base-transform', baseTransform);
@@ -2126,6 +2211,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
       dx: Number(dx.toFixed(1)),
       dy: Number(dy.toFixed(1)),
       separatedGroups,
+      heldFadeOut,
       afterUnion: measureForegroundUnionRect(),
     };
   };
@@ -2368,7 +2454,10 @@ def _render_html_to_mp4_core(
                 if has_set_time:
                     page.evaluate("([t, d]) => window.setTime(t, d)", [probe_t, float(duration_sec)])
                 if apply_dom_shield:
-                    page.evaluate("() => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing()")
+                    page.evaluate(
+                        "([t, d]) => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing(t, d)",
+                        [probe_t, float(duration_sec)],
+                    )
                 if is_custom_html and page_errors:
                     raise RuntimeError(f"Custom HTML JS error during setTime({probe_t}): {page_errors[0]}")
                 probe_jpg = page.screenshot(type="jpeg", quality=75, animations="disabled")
@@ -2420,7 +2509,10 @@ def _render_html_to_mp4_core(
             if has_set_time:
                 page.evaluate("([t, d]) => window.setTime(t, d)", [t_sec, float(duration_sec)])
             if apply_dom_shield:
-                page.evaluate("() => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing()")
+                page.evaluate(
+                    "([t, d]) => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing(t, d)",
+                    [t_sec, float(duration_sec)],
+                )
             if is_custom_html and page_errors:
                 raise RuntimeError(f"Custom HTML JS error at frame {frame_idx}: {page_errors[0]}")
             jpg_bytes = page.screenshot(

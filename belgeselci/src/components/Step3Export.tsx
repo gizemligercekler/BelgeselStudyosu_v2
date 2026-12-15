@@ -105,6 +105,9 @@ import {
   uploadBrandMusic,
   compileMusicDirectorPromptApi,
   generateMusicPromptApi,
+  fetchSelectiveSubtitles,
+  saveSelectiveSubtitles,
+  type SelectiveSubtitleItem,
 } from '../services/editorApi';
 import { SubtitleStyleEditor } from './SubtitleStyleEditor';
 import {
@@ -158,6 +161,7 @@ interface Step3ExportProps {
   onToggleEnableRealSfx?: (enabled: boolean) => void;
   onChangeRealSfxMasterDb?: (volumeDb: number) => void;
   onUploadCustomSelectiveSrt: (file: File) => void;
+  onChangeSelectiveSubtitles?: (next: DialogueSubtitleEntry[]) => void;
   onBackToTimeline: () => void;
   editorSettings?: EditorSettings;
   onJumpToScene?: (sceneIndex: number, orderNumber?: number) => void;
@@ -205,6 +209,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onToggleEnableRealSfx,
   onChangeRealSfxMasterDb,
   onUploadCustomSelectiveSrt,
+  onChangeSelectiveSubtitles,
   onBackToTimeline,
   editorSettings = DEFAULT_EDITOR_SETTINGS,
   onJumpToScene,
@@ -235,6 +240,14 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [showStyleEditor, setShowStyleEditor] = useState(false);
   const [showKineticHighlightEditor, setShowKineticHighlightEditor] = useState(false);
   const [showAllShortCompleteSentences, setShowAllShortCompleteSentences] = useState(false);
+  const [showSelectiveSrtEditor, setShowSelectiveSrtEditor] = useState(false);
+  const [selectiveDrafts, setSelectiveDrafts] = useState<SelectiveSubtitleItem[]>([]);
+  const [selectiveLoading, setSelectiveLoading] = useState(false);
+  const [selectiveSaving, setSelectiveSaving] = useState(false);
+  const [selectiveDirty, setSelectiveDirty] = useState(false);
+  const [selectiveNotice, setSelectiveNotice] = useState<string | null>(null);
+  const [selectiveError, setSelectiveError] = useState<string | null>(null);
+  const selectiveLoadedSlugRef = useRef<string>('');
   const [showChapterPanel, setShowChapterPanel] = useState(false);
   const [showChapterListEditor, setShowChapterListEditor] = useState(false);
   const [showChapterStyleEditor, setShowChapterStyleEditor] = useState(false);
@@ -3192,6 +3205,343 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   )}
                 </div>
               )}
+
+              {/* v4.9.8: Compact Inline Selective Subtitles (subtitles.srt) Accordion Editor */}
+              <div className="rounded-md border border-white/[0.08] bg-[#101622]/90">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextOpen = !showSelectiveSrtEditor;
+                      setShowSelectiveSrtEditor(nextOpen);
+                      if (nextOpen) {
+                        setSelectiveError(null);
+                        setSelectiveNotice(null);
+                        const slugClean = String(projectSlug || '').trim();
+                        if (slugClean && selectiveLoadedSlugRef.current !== slugClean) {
+                          setSelectiveLoading(true);
+                          void fetchSelectiveSubtitles(slugClean)
+                            .then((res) => {
+                              selectiveLoadedSlugRef.current = slugClean;
+                              if (res.exists && Array.isArray(res.entries) && res.entries.length > 0) {
+                                setSelectiveDrafts(res.entries);
+                              } else {
+                                setSelectiveDrafts(
+                                  selectiveSubtitles.map((d, idx) => ({
+                                    id: d.id || `sub_${idx + 1}`,
+                                    startSec: Number(d.startSec.toFixed(2)),
+                                    endSec: Number(d.endSec.toFixed(2)),
+                                    text: d.source ? `${d.source}: ${d.text}` : d.text,
+                                  }))
+                                );
+                              }
+                              setSelectiveDirty(false);
+                            })
+                            .catch((err) => {
+                              setSelectiveDrafts(
+                                selectiveSubtitles.map((d, idx) => ({
+                                  id: d.id || `sub_${idx + 1}`,
+                                  startSec: Number(d.startSec.toFixed(2)),
+                                  endSec: Number(d.endSec.toFixed(2)),
+                                  text: d.source ? `${d.source}: ${d.text}` : d.text,
+                                }))
+                              );
+                              setSelectiveError(
+                                err instanceof Error ? err.message : 'subtitles.srt okunamadı.'
+                              );
+                            })
+                            .finally(() => setSelectiveLoading(false));
+                        } else if (!selectiveDirty) {
+                          setSelectiveDrafts(
+                            selectiveSubtitles.map((d, idx) => ({
+                              id: d.id || `sub_${idx + 1}`,
+                              startSec: Number(d.startSec.toFixed(2)),
+                              endSec: Number(d.endSec.toFixed(2)),
+                              text: d.source ? `${d.source}: ${d.text}` : d.text,
+                            }))
+                          );
+                        }
+                      }
+                    }}
+                    className="flex items-center gap-2 text-left text-xs font-semibold text-[#E2E8F0] hover:text-[#F5C451]"
+                  >
+                    <span>📝 Seçme Altyazılar (subtitles.srt)</span>
+                    <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-normal text-[#94A3B8]">
+                      {selectiveDirty ? selectiveDrafts.length : selectiveSubtitles.length} satır
+                    </span>
+                    {showSelectiveSrtEditor ? (
+                      <ChevronUp className="h-3.5 w-3.5 text-[#94A3B8]" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 text-[#94A3B8]" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextOpen = !showSelectiveSrtEditor;
+                      setShowSelectiveSrtEditor(nextOpen);
+                      if (nextOpen && !selectiveDirty) {
+                        const slugClean = String(projectSlug || '').trim();
+                        if (slugClean && selectiveLoadedSlugRef.current !== slugClean) {
+                          setSelectiveLoading(true);
+                          void fetchSelectiveSubtitles(slugClean)
+                            .then((res) => {
+                              selectiveLoadedSlugRef.current = slugClean;
+                              if (res.exists && Array.isArray(res.entries) && res.entries.length > 0) {
+                                setSelectiveDrafts(res.entries);
+                              } else {
+                                setSelectiveDrafts(
+                                  selectiveSubtitles.map((d, idx) => ({
+                                    id: d.id || `sub_${idx + 1}`,
+                                    startSec: Number(d.startSec.toFixed(2)),
+                                    endSec: Number(d.endSec.toFixed(2)),
+                                    text: d.source ? `${d.source}: ${d.text}` : d.text,
+                                  }))
+                                );
+                              }
+                            })
+                            .catch(() => {
+                              setSelectiveDrafts(
+                                selectiveSubtitles.map((d, idx) => ({
+                                  id: d.id || `sub_${idx + 1}`,
+                                  startSec: Number(d.startSec.toFixed(2)),
+                                  endSec: Number(d.endSec.toFixed(2)),
+                                  text: d.source ? `${d.source}: ${d.text}` : d.text,
+                                }))
+                              );
+                            })
+                            .finally(() => setSelectiveLoading(false));
+                        } else {
+                          setSelectiveDrafts(
+                            selectiveSubtitles.map((d, idx) => ({
+                              id: d.id || `sub_${idx + 1}`,
+                              startSec: Number(d.startSec.toFixed(2)),
+                              endSec: Number(d.endSec.toFixed(2)),
+                              text: d.source ? `${d.source}: ${d.text}` : d.text,
+                            }))
+                          );
+                        }
+                      }
+                    }}
+                    className="rounded border border-white/[0.12] bg-[#161F2E] px-2.5 py-0.5 text-[10px] font-semibold text-[#E2E8F0] hover:border-[#D99B26]/50 hover:text-[#FDE68A]"
+                  >
+                    {showSelectiveSrtEditor ? 'Gizle' : 'Düzenle'}
+                  </button>
+                </div>
+
+                {showSelectiveSrtEditor && (
+                  <div className="space-y-2.5 border-t border-white/[0.06] px-3 py-3">
+                    {selectiveLoading ? (
+                      <div className="flex items-center gap-2 py-2 text-[11px] text-[#94A3B8]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                        <span>subtitles.srt yükleniyor…</span>
+                      </div>
+                    ) : (
+                      <>
+                        {selectiveDrafts.length === 0 ? (
+                          <p className="rounded border border-white/[0.05] bg-[#0B0F17]/60 px-3 py-2 text-[11px] text-[#94A3B8]">
+                            Henüz seçme altyazı satırı yok. Aşağıdan yeni satır ekleyip kaydedebilirsiniz.
+                          </p>
+                        ) : (
+                          <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                            {selectiveDrafts.map((row, idx) => (
+                              <div
+                                key={row.id || `row_${idx}`}
+                                className="flex items-center gap-1.5 rounded border border-white/[0.07] bg-[#0B0F17]/75 px-2 py-1.5"
+                              >
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="0"
+                                  aria-label={`Satır ${idx + 1} başlangıç saniyesi`}
+                                  value={Number.isFinite(row.startSec) ? row.startSec : 0}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    setSelectiveDrafts((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, startSec: val } : item
+                                      )
+                                    );
+                                    setSelectiveDirty(true);
+                                    setSelectiveNotice(null);
+                                  }}
+                                  className="w-[64px] shrink-0 rounded border border-white/[0.1] bg-[#131924] px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-[#F5C451] focus:border-[#D99B26] focus:outline-none"
+                                  title="Başlangıç (saniye)"
+                                />
+                                <span className="text-[10px] text-[#64748B]">→</span>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="0.1"
+                                  aria-label={`Satır ${idx + 1} bitiş saniyesi`}
+                                  value={Number.isFinite(row.endSec) ? row.endSec : 0}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    setSelectiveDrafts((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, endSec: val } : item
+                                      )
+                                    );
+                                    setSelectiveDirty(true);
+                                    setSelectiveNotice(null);
+                                  }}
+                                  className="w-[64px] shrink-0 rounded border border-white/[0.1] bg-[#131924] px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-[#CBD5E1] focus:border-[#D99B26] focus:outline-none"
+                                  title="Bitiş (saniye)"
+                                />
+                                <input
+                                  type="text"
+                                  aria-label={`Satır ${idx + 1} altyazı metni`}
+                                  value={row.text}
+                                  onChange={(e) => {
+                                    const nextText = e.target.value;
+                                    setSelectiveDrafts((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, text: nextText } : item
+                                      )
+                                    );
+                                    setSelectiveDirty(true);
+                                    setSelectiveNotice(null);
+                                  }}
+                                  placeholder="Altyazı metni..."
+                                  className="min-w-0 flex-1 rounded border border-white/[0.08] bg-[#131924] px-2 py-1 text-[11px] text-[#F1F5F9] placeholder-[#64748B] focus:border-[#D99B26] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  aria-label="Satırı sil"
+                                  title="Satırı sil"
+                                  onClick={() => {
+                                    setSelectiveDrafts((prev) => prev.filter((_, i) => i !== idx));
+                                    setSelectiveDirty(true);
+                                    setSelectiveNotice(null);
+                                  }}
+                                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-white/[0.08] bg-[#161F2E] text-[#94A3B8] hover:border-rose-500/50 hover:text-rose-300"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {selectiveError && (
+                          <p className="text-[11px] text-rose-300">{selectiveError}</p>
+                        )}
+                        {selectiveNotice && (
+                          <p className="text-[11px] text-emerald-300">{selectiveNotice}</p>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const lastEnd =
+                                selectiveDrafts.length > 0
+                                  ? Math.max(...selectiveDrafts.map((r) => Number(r.endSec) || 0))
+                                  : 0;
+                              const nextStart = Number((lastEnd > 0 ? lastEnd + 0.5 : 5).toFixed(2));
+                              const maxDur =
+                                totalAudioDuration > 0 ? Math.max(nextStart + 1, totalAudioDuration) : nextStart + 3.5;
+                              const nextEnd = Number(Math.min(maxDur, nextStart + 3.5).toFixed(2));
+                              setSelectiveDrafts((prev) => [
+                                ...prev,
+                                {
+                                  id: `sub_${Date.now()}_${prev.length + 1}`,
+                                  startSec: nextStart,
+                                  endSec: nextEnd > nextStart ? nextEnd : Number((nextStart + 3).toFixed(2)),
+                                  text: '',
+                                },
+                              ]);
+                              setSelectiveDirty(true);
+                              setSelectiveNotice(null);
+                              setSelectiveError(null);
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-white/[0.12] bg-[#161F2E] px-2.5 py-1 text-[11px] font-medium text-[#E2E8F0] hover:border-[#D99B26]/50 hover:text-[#FDE68A]"
+                          >
+                            <Plus className="h-3 w-3 text-[#D99B26]" />
+                            <span>Satır Ekle</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={selectiveSaving}
+                            onClick={async () => {
+                              setSelectiveError(null);
+                              setSelectiveNotice(null);
+                              for (let i = 0; i < selectiveDrafts.length; i++) {
+                                const r = selectiveDrafts[i];
+                                if (!r.text.trim()) {
+                                  setSelectiveError(`${i + 1}. satırın metni boş bırakılamaz.`);
+                                  return;
+                                }
+                                if (!Number.isFinite(r.startSec) || r.startSec < 0) {
+                                  setSelectiveError(`${i + 1}. satırın başlangıç saniyesi geçersiz.`);
+                                  return;
+                                }
+                                if (!Number.isFinite(r.endSec) || r.endSec <= r.startSec) {
+                                  setSelectiveError(
+                                    `${i + 1}. satırın bitiş saniyesi başlangıçtan büyük olmalıdır.`
+                                  );
+                                  return;
+                                }
+                              }
+                              setSelectiveSaving(true);
+                              try {
+                                let targetSlug = String(projectSlug || '').trim();
+                                if (!targetSlug && onEnsureProjectSlug) {
+                                  targetSlug = await onEnsureProjectSlug();
+                                }
+                                const cleaned = selectiveDrafts.map((r, idx) => ({
+                                  id: r.id || `sub_${idx + 1}`,
+                                  startSec: Number(r.startSec.toFixed(2)),
+                                  endSec: Number(r.endSec.toFixed(2)),
+                                  text: r.text.trim(),
+                                }));
+                                let savedEntries = cleaned;
+                                if (targetSlug) {
+                                  const res = await saveSelectiveSubtitles(targetSlug, cleaned);
+                                  savedEntries = res.entries;
+                                  selectiveLoadedSlugRef.current = targetSlug;
+                                }
+                                setSelectiveDrafts(savedEntries);
+                                setSelectiveDirty(false);
+                                const dialogueSynced: DialogueSubtitleEntry[] = savedEntries.map((r) => ({
+                                  id: r.id,
+                                  startSec: r.startSec,
+                                  endSec: r.endSec,
+                                  source: '',
+                                  text: r.text,
+                                  kind: 'alinti',
+                                }));
+                                onChangeSelectiveSubtitles?.(dialogueSynced);
+                                setSelectiveNotice(
+                                  `✓ Kaydedildi (${savedEntries.length} satır · subtitles.srt)`
+                                );
+                              } catch (err) {
+                                setSelectiveError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'subtitles.srt kaydedilemedi.'
+                                );
+                              } finally {
+                                setSelectiveSaving(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded border border-[#D99B26]/60 bg-[#D99B26]/20 px-3 py-1 text-[11px] font-semibold text-[#FEF3C7] hover:bg-[#D99B26]/30 disabled:opacity-50"
+                          >
+                            {selectiveSaving ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Check className="h-3 w-3 text-[#F5C451]" />
+                            )}
+                            <span>{selectiveSaving ? 'Kaydediliyor…' : 'Kaydet'}</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* Classic SRT options if active */}
               {effectiveBurnSubtitles && (

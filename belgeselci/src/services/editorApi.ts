@@ -5414,4 +5414,70 @@ export async function exportApprovedProjectMediaToArchiveApi(
   return result.data;
 }
 
+// ---------------------------------------------------------------------------
+// v4.9.8: Seçme Altyazılar (subtitles.srt) Dahili Düzenleyici API
+// ---------------------------------------------------------------------------
+export interface SelectiveSubtitleItem {
+  id: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface SelectiveSubtitlesResponse {
+  ok: boolean;
+  projectSlug: string;
+  exists: boolean;
+  fileName: string;
+  entries: SelectiveSubtitleItem[];
+}
+
+export interface SaveSelectiveSubtitlesResponse {
+  ok: boolean;
+  projectSlug: string;
+  fileName: string;
+  count: number;
+  entries: SelectiveSubtitleItem[];
+}
+
+export async function fetchSelectiveSubtitles(
+  projectSlug: string,
+  signal?: AbortSignal
+): Promise<SelectiveSubtitlesResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const result = await runSingleFetch<SelectiveSubtitlesResponse>(
+    `/api/projects/${encodeURIComponent(cleanSlug)}/selective-subtitles`,
+    { method: 'GET' },
+    'Seçme altyazıları (subtitles.srt) okuma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function saveSelectiveSubtitles(
+  projectSlug: string,
+  entries: SelectiveSubtitleItem[],
+  signal?: AbortSignal
+): Promise<SaveSelectiveSubtitlesResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const result = await runSingleFetch<SaveSelectiveSubtitlesResponse>(
+    `/api/projects/${encodeURIComponent(cleanSlug)}/selective-subtitles`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries }),
+    },
+    'Seçme altyazıları (subtitles.srt) kaydetme',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+
 

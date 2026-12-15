@@ -3058,6 +3058,16 @@ export default function App() {
     setSelectiveSrtFileName('');
   };
 
+  const handleChangeSelectiveSubtitles = (next: DialogueSubtitleEntry[]) => {
+    setSelectiveSubtitles(next);
+    if (next.length > 0) {
+      setSelectiveSrtFileName('subtitles.srt');
+      setSubtitleSourceMode('selective');
+    } else {
+      setSelectiveSrtFileName('');
+    }
+  };
+
   const handleUploadChapterTitles = async (file: File) => {
     setErrorMessage(null);
     try {
@@ -3976,6 +3986,7 @@ export default function App() {
             onToggleEnableRealSfx={handleToggleEnableRealSfx}
             onChangeRealSfxMasterDb={handleChangeRealSfxMasterDb}
             onUploadCustomSelectiveSrt={(file) => void handleUploadCustomSelectiveSrt(file)}
+            onChangeSelectiveSubtitles={handleChangeSelectiveSubtitles}
             onBackToTimeline={() => setActiveStep(2)}
             editorSettings={settings}
             onJumpToScene={(sceneIndex, orderNumber) => {

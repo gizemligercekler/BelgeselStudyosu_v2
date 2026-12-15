@@ -23,16 +23,14 @@
     height: 1080px;
     overflow: hidden;
     background: var(--theme-bg, #06080E);
-    perspective: 1500px;
   }
 
-  /* 2.5D Living Photo Depth Rig */
+  /* Flat 2D Living Photo Camera Rig */
   .photo-rig {
     position: absolute;
     inset: -74px;
     width: 2068px;
     height: 1228px;
-    transform-style: preserve-3d;
     transform-origin: 50% 50%;
     will-change: transform;
     z-index: 1;
@@ -733,21 +731,20 @@
     const act2 = v6 ? v6.beat(time, dur * 0.25, dur * 0.72, "cubic") : easeInOutCubic(clamp01((p - 0.25) / 0.47));
     const act3 = v6 ? v6.beat(time, dur * 0.72, dur, "sine") : easeInOutCubic(clamp01((p - 0.72) / 0.28));
 
-    // 1. CinemaV6 3D Camera Rig (perspective(1400px) + C1 smooth 3-act perspective & push-in)
+    // 1. CinemaV6 Flat 2D Camera Rig (v4.9.8: 0deg flat 2D pan & push-in, zero warp)
     const rigEl = document.getElementById("photoRig");
     if (rigEl) {
       if (v6 && typeof v6.camera3D === "function") {
         const cam = v6.camera3D(null, time, activeCameraPreset, 0.92, dur);
-        const extraScale = 1 + 0.014 * act1 + 0.018 * act3;
-        const extraY = (1 - act1) * 8 - act2 * 6;
+        const extraScale = 1.03 + 0.014 * act1 + 0.018 * act3;
+        const extraY = (1 - act1) * 6 - act2 * 5;
         rigEl.style.transform =
-          `perspective(1400px) translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + extraY).toFixed(2)}px, ${cam.tz.toFixed(2)}px) ` +
-          `rotateX(${cam.rx.toFixed(3)}deg) rotateY(${cam.ry.toFixed(3)}deg) rotateZ(${cam.rz.toFixed(3)}deg) ` +
+          `translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + extraY).toFixed(2)}px, 0px) ` +
           `scale(${(cam.scale * extraScale).toFixed(5)})`;
       } else {
         const ep = easeInOutCubic(p);
-        const scale = 1.055 + 0.068 * ep;
-        rigEl.style.transform = `perspective(1400px) translate3d(${(-22 + 44 * ep).toFixed(2)}px, ${(10 - 18 * ep).toFixed(2)}px, 0) scale(${scale.toFixed(5)})`;
+        const scale = 1.04 + 0.045 * ep;
+        rigEl.style.transform = `translate3d(${(-18 + 36 * ep).toFixed(2)}px, ${(8 - 14 * ep).toFixed(2)}px, 0px) scale(${scale.toFixed(5)})`;
       }
       // Motion Engine v6.1: Zero-blur razor-sharp broadcast opening from frame 0
       const imgEl = document.getElementById("scenePhoto");

@@ -21,14 +21,13 @@
     height: 1080px;
     overflow: hidden;
     background: var(--theme-paper, #EFE6D4);
-    perspective: 1450px;
   }
   .stage.theme-dark {
     background: var(--theme-bg, #162640);
     color: var(--theme-ink, #F6F2EA);
   }
 
-  /* Optional atmospheric 2.5D photo backdrop */
+  /* Optional atmospheric 2D photo backdrop */
   .bg-photo-rig {
     position: absolute;
     inset: -60px;
@@ -36,7 +35,6 @@
     height: 1200px;
     z-index: 0;
     display: none;
-    transform-style: preserve-3d;
     will-change: transform;
   }
   .bg-photo-rig.has-photo {
@@ -1019,10 +1017,8 @@
     if (hasBgPhoto) {
       const ep = easeInOutCubic(p);
       const rigEl = document.getElementById("bgPhotoRig");
-      const bgScale = 1.05 + 0.08 * ep;
-      const rotY = -1.6 + 3.2 * ep;
-      const rotX = 0.8 - 1.5 * ep;
-      rigEl.style.transform = `translate3d(${(-16 + 32 * ep).toFixed(2)}px, ${(8 - 16 * ep).toFixed(2)}px, 0) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg) scale(${bgScale.toFixed(5)})`;
+      const bgScale = 1.03 + 0.04 * ep;
+      rigEl.style.transform = `translate3d(${(-14 + 28 * ep).toFixed(2)}px, ${(6 - 12 * ep).toFixed(2)}px, 0) scale(${bgScale.toFixed(5)})`;
     }
 
     // 2. Render CinemaActors with automatic high-contrast light/dark theme mode!

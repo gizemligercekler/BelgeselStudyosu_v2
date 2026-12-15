@@ -181,8 +181,9 @@
   }
 
   /* --------------------------------------------------------------------------
-   * 2. CinemaV6 3D Camera Rig (perspective(1400px), C1 smooth cosine/sine curves)
+   * 2. CinemaV6 Flat 2D Broadcast Camera Rig (v4.9.8: 0deg flat 2D, 0 warp/tilt)
    *    Presets: dolly_push | orbital_drift | aerial_tilt | doc_sweep | dramatic_reveal
+   *    Smooth micro-pan + subtle scale (1.000 -> 1.018), zero perspective/rotate/skew.
    * -------------------------------------------------------------------------- */
   function camera3D(el, t, preset, intensity, duration) {
     var time = Math.max(0, parseNum(t, 0));
@@ -190,14 +191,12 @@
     var p = clamp01(time / dur);
     var c1 = easeInOutSine(p);
     var cubic = easeInOutCubic(p);
-    var amp = Math.max(0, Math.min(2.5, parseNum(intensity, 1.0)));
+    var amp = Math.max(0, Math.min(1.5, parseNum(intensity, 1.0)));
     var mode = String(preset || "dolly_push").trim().toLowerCase();
 
-    // Continuous subtle micro-breathing so screen never appears frozen at any timestamp
-    var breatheX = Math.sin(time * 0.42) * 3.5 * amp;
-    var breatheY = Math.cos(time * 0.34) * 2.4 * amp;
-    var breatheRotY = Math.sin(time * 0.38) * 0.28 * amp;
-    var breatheRotX = Math.cos(time * 0.31) * 0.22 * amp;
+    // Subtle flat 2D micro-breathing (never freezes, never tilts or warps)
+    var breatheX = Math.sin(time * 0.42) * 1.8 * amp;
+    var breatheY = Math.cos(time * 0.34) * 1.2 * amp;
 
     var tx = 0;
     var ty = 0;
@@ -205,59 +204,38 @@
     var rx = 0;
     var ry = 0;
     var rz = 0;
-    var sc = 1.04;
+    var sc = 1.0;
 
     if (mode === "orbital_drift") {
-      tx = lerp(-28, 28, c1) * amp + breatheX;
-      ty = Math.sin(p * Math.PI) * -12 * amp + breatheY;
-      tz = lerp(0, 32, c1) * amp;
-      rx = (1.1 - 1.9 * c1) * amp + breatheRotX;
-      ry = lerp(-2.6, 2.6, c1) * amp + breatheRotY;
-      rz = Math.sin(p * Math.PI) * 0.45 * amp;
-      sc = 1.055 + 0.045 * c1 * amp;
+      tx = lerp(-10, 10, c1) * amp + breatheX;
+      ty = Math.sin(p * Math.PI) * -5 * amp + breatheY;
+      sc = 1.0 + Math.min(0.018, 0.014 * c1 * amp);
     } else if (mode === "aerial_tilt") {
-      tx = lerp(-20, 24, c1) * amp + breatheX;
-      ty = lerp(22, -20, cubic) * amp + breatheY;
-      tz = lerp(8, 44, c1) * amp;
-      rx = lerp(3.4, 0.7, cubic) * amp + breatheRotX;
-      ry = lerp(-1.4, 1.8, c1) * amp + breatheRotY;
-      rz = lerp(-0.35, 0.3, c1) * amp;
-      sc = 1.07 + 0.055 * c1 * amp;
+      tx = lerp(-8, 8, c1) * amp + breatheX;
+      ty = lerp(8, -8, cubic) * amp + breatheY;
+      sc = 1.0 + Math.min(0.018, 0.016 * c1 * amp);
     } else if (mode === "doc_sweep") {
-      tx = lerp(-34, 34, cubic) * amp + breatheX * 0.7;
-      ty = lerp(16, -24, c1) * amp + breatheY * 0.7;
-      tz = lerp(6, 36, c1) * amp;
-      rx = lerp(5.4, 2.8, c1) * amp + breatheRotX * 0.8;
-      ry = lerp(-3.6, 2.6, cubic) * amp + breatheRotY * 0.8;
-      rz = lerp(-0.85, 0.55, c1) * amp;
-      sc = 1.045 + 0.055 * c1 * amp;
+      tx = lerp(-8, 8, cubic) * amp + breatheX * 0.6;
+      ty = lerp(5, -6, c1) * amp + breatheY * 0.6;
+      sc = 1.0 + Math.min(0.018, 0.015 * c1 * amp);
     } else if (mode === "dramatic_reveal") {
       var act1 = easeOutExpo(clamp01(p / 0.34));
       var act3 = smoothstep(0.68, 1.0, p);
-      tx = lerp(26, -16, c1) * amp + breatheX;
-      ty = lerp(18, -10, act1) * amp + breatheY;
-      tz = (lerp(-24, 28, act1) + act3 * 22) * amp;
-      rx = lerp(2.8, 0.4, act1) * amp + breatheRotX;
-      ry = lerp(2.4, -1.5, c1) * amp + breatheRotY;
-      rz = lerp(0.55, -0.25, c1) * amp;
-      sc = 1.045 + (0.045 * act1 + 0.035 * act3) * amp;
+      tx = lerp(8, -6, c1) * amp + breatheX;
+      ty = lerp(6, -4, act1) * amp + breatheY;
+      sc = 1.0 + Math.min(0.018, (0.010 * act1 + 0.008 * act3) * amp);
     } else {
       // dolly_push (default)
-      tx = lerp(-16, 18, c1) * amp + breatheX;
-      ty = lerp(10, -10, c1) * amp + breatheY;
-      tz = lerp(0, 48, cubic) * amp;
-      rx = lerp(1.2, -0.5, c1) * amp + breatheRotX;
-      ry = lerp(-1.3, 1.4, c1) * amp + breatheRotY;
-      rz = lerp(-0.22, 0.24, c1) * amp;
-      sc = 1.04 + 0.068 * cubic * amp;
+      tx = lerp(-7, 7, c1) * amp + breatheX;
+      ty = lerp(4, -4, c1) * amp + breatheY;
+      sc = 1.0 + Math.min(0.018, 0.018 * cubic * amp);
     }
 
+    // Clamp scale strictly inside crisp broadcast range [1.000, 1.018]
+    sc = Math.max(1.0, Math.min(1.018, sc));
+
     var transform =
-      "perspective(1400px) " +
-      "translate3d(" + tx.toFixed(3) + "px, " + ty.toFixed(3) + "px, " + tz.toFixed(3) + "px) " +
-      "rotateX(" + rx.toFixed(3) + "deg) " +
-      "rotateY(" + ry.toFixed(3) + "deg) " +
-      "rotateZ(" + rz.toFixed(3) + "deg) " +
+      "translate3d(" + tx.toFixed(3) + "px, " + ty.toFixed(3) + "px, 0px) " +
       "scale(" + sc.toFixed(5) + ")";
 
     if (el && el.style) {
@@ -269,10 +247,10 @@
       transform: transform,
       tx: Number(tx.toFixed(3)),
       ty: Number(ty.toFixed(3)),
-      tz: Number(tz.toFixed(3)),
-      rx: Number(rx.toFixed(3)),
-      ry: Number(ry.toFixed(3)),
-      rz: Number(rz.toFixed(3)),
+      tz: 0,
+      rx: 0,
+      ry: 0,
+      rz: 0,
       scale: Number(sc.toFixed(5)),
     };
   }
@@ -815,21 +793,15 @@
 
   /* --------------------------------------------------------------------------
    * 6. Cinema v5/v6.1 Optical, Parallax & Dust Frame Driver
-   *    v6.1: Crisp 0px Broadcast Opening — ZERO heavy entrance blur on foreground
-   *    cards/text; subtle depth-of-field only on deep background after opening.
+   *    v4.9.8: Strictly 0px Razor-Sharp Broadcast Focus — ZERO blur on foreground,
+   *    text, cards, or graphics across all timestamps (`fg` and `all` = 0px).
    * -------------------------------------------------------------------------- */
   function computeRackBlur(mode, p, maxBlur) {
     var m = String(mode || "").trim().toLowerCase();
-    var peak = Math.max(0, Math.min(2.2, parseNum(maxBlur, 2.0)));
-
-    if (m === "fg" || m === "in" || m.indexOf("focus-at:") === 0) {
-      // v6.1: Razor-sharp 0px foreground from frame 0 (no blurry opening!)
+    if (m === "fg" || m === "all" || m === "in" || m.indexOf("focus-at:") === 0) {
       return 0;
     }
-    if (m === "bg" || m === "out") {
-      // Crisp 0px at opening (first ~25%), then gentle optical depth softening
-      return lerp(0, peak, smoothstep(0.25, 0.88, p));
-    }
+    // v4.9.8: Never blur cards/text/scene layers during playback
     return 0;
   }
 
@@ -963,8 +935,12 @@
         var maxBlur = rel.getAttribute("data-rack-max-blur");
         var blurPx = computeRackBlur(mode, p, maxBlur);
         var baseFilter = String(rel.getAttribute("data-base-filter") || "").trim();
-        var blurStr = "blur(" + blurPx.toFixed(3) + "px)";
-        rel.style.filter = baseFilter ? baseFilter + " " + blurStr : blurStr;
+        if (blurPx > 0.001) {
+          var blurStr = "blur(" + blurPx.toFixed(3) + "px)";
+          rel.style.filter = baseFilter ? baseFilter + " " + blurStr : blurStr;
+        } else {
+          rel.style.filter = baseFilter || "none";
+        }
       }
 
       // 3. Volumetric Light Shafts (.cv5-light-shaft)

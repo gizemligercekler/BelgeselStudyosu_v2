@@ -473,20 +473,19 @@
       badge.style.transform = "scale(" + ((0.76 + 0.24 * bP) * badgePulse).toFixed(4) + ")";
     }
 
-    // Perde 1–2: Sol ve sağ sütunlar yay fizikli simetrik açılış + 3D iç eğim
+    // Perde 1–2: Sol ve sağ sütunlar yay fizikli düz 2D simetrik açılış (0° eğim)
     var colP = v6 ? v6.beat(p, 0.08, 0.36, v6.springOut) : easeOutCubic(clamp01((p - 0.08) / 0.28));
     var leftCol = document.getElementById("leftCol");
     var rightCol = document.getElementById("rightCol");
-    var driftTilt = 0.55 * Math.sin(p * Math.PI * 2);
     if (leftCol) {
       leftCol.style.opacity = clamp01(colP).toFixed(3);
       leftCol.style.transform =
-        "perspective(1200px) translate3d(" + (-(1 - colP) * 34).toFixed(2) + "px, 0, 0) rotateY(" + (1.2 + driftTilt).toFixed(3) + "deg)";
+        "translate3d(" + (-(1 - colP) * 34).toFixed(2) + "px, 0px, 0px)";
     }
     if (rightCol) {
       rightCol.style.opacity = clamp01(colP).toFixed(3);
       rightCol.style.transform =
-        "perspective(1200px) translate3d(" + ((1 - colP) * 34).toFixed(2) + "px, 0, 0) rotateY(" + (-1.2 - driftTilt).toFixed(3) + "deg)";
+        "translate3d(" + ((1 - colP) * 34).toFixed(2) + "px, 0px, 0px)";
     }
 
     // Perde 2 (25–72%): 3'er madde yay fizikli simetrik kademeli belirme

@@ -38,6 +38,10 @@ import {
 } from './mediaFingerprint.ts';
 import { detectSceneSfxVisualMismatch } from '../src/utils/sfxMatcher.ts';
 import { checkStockArchiveAppropriateness } from './stockAppropriatenessShield.ts';
+import {
+  DEFAULT_MOTION_THEME_ID,
+  rethemeAndSharpenCustomHtml,
+} from './motionThemes.ts';
 
 export type QualityAuditSeverity = 'critical' | 'high' | 'warning';
 
@@ -2547,41 +2551,582 @@ export async function runLocalPreChecks(params: {
       if (htmlHygieneIssues.length > 0) {
         issues.push(...htmlHygieneIssues);
       }
+
+      // Check 5 (v4.9.8): 3D warp (perspective/rotateX/Y/Z/skew), text blur(>0px), or early opacity:0 exit
+      const htmlWarpBlurIssues = auditHtmlWarpOrBlurDeterministic({
+        htmlContent,
+        sceneIndex,
+        orderNumber,
+        sceneTitle,
+      });
+      if (htmlWarpBlurIssues.length > 0) {
+        issues.push(...htmlWarpBlurIssues);
+      }
+    }
+
+    // Check 6 (v4.9.8): Abnormally short flash-cut scene (< 2.0s)
+    const flashCutIssue = auditFlashCutDurationDeterministic({
+      scene,
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+    });
+    if (flashCutIssue) {
+      issues.push(flashCutIssue);
     }
 
     // 2c. Frame luminance / flat-black blank frame detection (images + MP4 videos)
     if (target.absPath && target.sizeBytes > 0 && target.mediaKind !== 'none') {
-      const luma = await analyzeFrameLumaStats(target.absPath, target.mediaKind);
-      if (luma && (luma.mean < 12 || luma.stdDev < 6)) {
-        const isBlack = luma.mean < 12;
-        const evidence = isBlack
-          ? `Medya karesi neredeyse tamamen siyah/karanlık (ortalama parlaklık: ${luma.mean}/255, std sapma: ${luma.stdDev}).`
-          : `Medya karesi tek renkli/boş görünüyor (ortalama parlaklık: ${luma.mean}/255, std sapma: ${luma.stdDev}).`;
-        issues.push({
-          id: buildQualityIssueId({
-            sceneIndex,
-            category: 'visual_defect',
-            source: 'local',
-            evidence,
-          }),
+      if (target.mediaKind === 'video') {
+        // v4.9.8: Multi-segment (start + mid + end/last 3s) FFmpeg signalstats dead-frame scanner
+        // Catches >= 0.6s pure black OR uniform dark-brown/solid dead screens as CRITICAL!
+        const deadFrameIssues = await auditVideoDeadFramesDeterministic({
+          videoPath: target.absPath,
           sceneIndex,
           orderNumber,
           sceneTitle,
-          severity: 'warning',
-          category: 'visual_defect',
-          visualObservation: isBlack
-            ? 'Sahne karesi tamamen siyah veya aşırı karanlık (görsel içerik seçilemiyor).'
-            : 'Sahne karesinde görsel detay yok, tek renk düz dolgu görünüyor.',
-          evidence,
-          fixHint:
-            'Klip/görsel dosyasını kontrol edin; bozuk veya siyah kare ise farklı bir görsel ya da yeniden render kullanın.',
-          source: 'local',
         });
+        if (deadFrameIssues.length > 0) {
+          issues.push(...deadFrameIssues);
+        }
+
+        // v4.9.8: Motion MP4 shrunk/boxed black-margin detector (cropdetect)
+        const isMotionMp4 =
+          scene.mediaType === 'motion_graphic' ||
+          target.isCustomHtml ||
+          Boolean(scene.motionSpec?.template);
+        if (isMotionMp4) {
+          const shrunkIssue = await auditMotionShrunkFrameDeterministic({
+            videoPath: target.absPath,
+            sceneIndex,
+            orderNumber,
+            sceneTitle,
+          });
+          if (shrunkIssue) {
+            issues.push(shrunkIssue);
+          }
+        }
+      } else {
+        const luma = await analyzeFrameLumaStats(target.absPath, target.mediaKind);
+        if (luma && (luma.mean < 12 || luma.stdDev < 6)) {
+          const isBlack = luma.mean < 12;
+          const evidence = isBlack
+            ? `Medya karesi neredeyse tamamen siyah/karanlık (ortalama parlaklık: ${luma.mean}/255, std sapma: ${luma.stdDev}).`
+            : `Medya karesi tek renkli/boş görünüyor (ortalama parlaklık: ${luma.mean}/255, std sapma: ${luma.stdDev}).`;
+          issues.push({
+            id: buildQualityIssueId({
+              sceneIndex,
+              category: 'visual_defect',
+              source: 'local',
+              evidence,
+            }),
+            sceneIndex,
+            orderNumber,
+            sceneTitle,
+            severity: 'warning',
+            category: 'visual_defect',
+            visualObservation: isBlack
+              ? 'Sahne karesi tamamen siyah veya aşırı karanlık (görsel içerik seçilemiyor).'
+              : 'Sahne karesinde görsel detay yok, tek renk düz dolgu görünüyor.',
+            evidence,
+            fixHint:
+              'Klip/görsel dosyasını kontrol edin; bozuk veya siyah kare ise farklı bir görsel ya da yeniden render kullanın.',
+            source: 'local',
+          });
+        }
       }
     }
   }
 
   return issues;
+}
+
+// ---------------------------------------------------------------------------
+// 2c-v498. Belgesel Stüdyosu v4.9.8 — 0-LLM Real Video Frame & HTML Flat-2D Auditors:
+//   1. `local_dead_frame` (FFmpeg signalstats black OR dark-brown/solid >= 0.6s)
+//   2. `local_html_warp_or_blur` (3D perspective/rotateX/Y/Z/skew, non-backdrop blur>0, early opacity:0 exit)
+//   3. `local_flash_cut` (scene duration < 2.0s)
+//   4. `local_motion_shrunk_frame` (FFmpeg cropdetect wide black borders / inset shrink)
+// ---------------------------------------------------------------------------
+
+interface SignalStatsFrameSample {
+  t: number;
+  yavg: number;
+  ylow: number;
+  yhigh: number;
+  ymin: number;
+  ymax: number;
+  dead: boolean;
+}
+
+export function isSignalStatsFrameDead(sample: {
+  yavg: number;
+  ylow: number;
+  yhigh: number;
+  ymin: number;
+  ymax: number;
+}): boolean {
+  const spread1090 = Math.max(0, sample.yhigh - sample.ylow);
+  const spreadFull = Math.max(0, sample.ymax - sample.ymin);
+  if (spread1090 <= 3.0 && spreadFull <= 6.0) return true;
+  if (sample.yavg <= 56.0 && spread1090 <= 10.0 && spreadFull <= 24.0) return true;
+  return false;
+}
+
+function parseSignalStatsStderr(stderrText: string): SignalStatsFrameSample[] {
+  const out: SignalStatsFrameSample[] = [];
+  let cur: Record<string, number> | null = null;
+  const flush = () => {
+    if (cur && typeof cur.t === 'number' && typeof cur.YAVG === 'number') {
+      const yavg = cur.YAVG;
+      const ylow = cur.YLOW ?? yavg;
+      const yhigh = cur.YHIGH ?? yavg;
+      const ymin = cur.YMIN ?? ylow;
+      const ymax = cur.YMAX ?? yhigh;
+      out.push({
+        t: cur.t,
+        yavg,
+        ylow,
+        yhigh,
+        ymin,
+        ymax,
+        dead: isSignalStatsFrameDead({ yavg, ylow, yhigh, ymin, ymax }),
+      });
+    }
+    cur = null;
+  };
+  for (const line of String(stderrText || '').split(/\r?\n/)) {
+    const ptsMatch = line.match(/pts_time:(-?\d+(?:\.\d+)?)/);
+    if (ptsMatch) {
+      flush();
+      cur = { t: Number.parseFloat(ptsMatch[1]) };
+      continue;
+    }
+    if (cur) {
+      const kv = line.match(/lavfi\.signalstats\.(YAVG|YMIN|YMAX|YLOW|YHIGH)=([0-9.]+)/);
+      if (kv) {
+        cur[kv[1]] = Number.parseFloat(kv[2]);
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
+function findLongestDeadRunSec(
+  samples: SignalStatsFrameSample[],
+  sampleStepSec = 0.25
+): { maxRunSec: number; startOffsetSec: number; meanYavg: number } {
+  let maxRunSec = 0;
+  let bestStart = 0;
+  let bestMeanY = 0;
+  let runStartIdx = -1;
+  for (let i = 0; i <= samples.length; i++) {
+    const isDead = i < samples.length && samples[i].dead;
+    if (isDead && runStartIdx === -1) {
+      runStartIdx = i;
+    } else if (!isDead && runStartIdx !== -1) {
+      const runEndIdx = i - 1;
+      const count = runEndIdx - runStartIdx + 1;
+      const span =
+        count > 1
+          ? Math.max(0, samples[runEndIdx].t - samples[runStartIdx].t) + sampleStepSec
+          : sampleStepSec;
+      if (span > maxRunSec) {
+        maxRunSec = span;
+        bestStart = samples[runStartIdx].t;
+        let sumY = 0;
+        for (let k = runStartIdx; k <= runEndIdx; k++) sumY += samples[k].yavg;
+        bestMeanY = sumY / Math.max(1, count);
+      }
+      runStartIdx = -1;
+    }
+  }
+  return {
+    maxRunSec: Number(maxRunSec.toFixed(2)),
+    startOffsetSec: Number(bestStart.toFixed(2)),
+    meanYavg: Number(bestMeanY.toFixed(1)),
+  };
+}
+
+export async function auditVideoDeadFramesDeterministic(params: {
+  videoPath: string;
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+  minDeadRunSec?: number;
+}): Promise<QualityAuditIssue[]> {
+  const { videoPath, sceneIndex, orderNumber, sceneTitle } = params;
+  const minDeadRunSec = typeof params.minDeadRunSec === 'number' ? params.minDeadRunSec : 0.6;
+  const absPath = path.resolve(videoPath);
+  if (!fs.existsSync(absPath)) return [];
+
+  const duration = await probeMediaDurationSec(absPath);
+  if (!duration || duration < 0.6) return [];
+
+  const sampleFps = 4;
+  const stepSec = 1 / sampleFps;
+
+  const segments: Array<{ labelTr: string; seekSec: number; winSec: number }> = [];
+  if (duration <= 6.5) {
+    segments.push({ labelTr: 'tüm klip', seekSec: 0, winSec: duration });
+  } else {
+    const headWin = Math.min(2.5, duration * 0.28);
+    const midWin = Math.min(2.0, duration * 0.25);
+    const tailWin = Math.min(3.5, duration * 0.38);
+    segments.push(
+      { labelTr: 'başlangıç', seekSec: 0, winSec: headWin },
+      { labelTr: 'orta bölüm', seekSec: Math.max(0, duration * 0.45), winSec: midWin },
+      { labelTr: 'son 3 sn', seekSec: Math.max(0, duration - tailWin), winSec: tailWin }
+    );
+  }
+
+  let worst: {
+    labelTr: string;
+    runSec: number;
+    absStartSec: number;
+    meanYavg: number;
+  } | null = null;
+
+  for (const seg of segments) {
+    const args: string[] = ['-hide_banner', '-nostats'];
+    if (seg.seekSec > 0.01) {
+      args.push('-ss', seg.seekSec.toFixed(3));
+    }
+    args.push(
+      '-i',
+      absPath,
+      '-t',
+      seg.winSec.toFixed(3),
+      '-vf',
+      `fps=${sampleFps},scale=160:90,signalstats,metadata=mode=print`,
+      '-an',
+      '-f',
+      'null',
+      '-'
+    );
+    const res = await spawnCollectBuffer('ffmpeg', args, 12_000);
+    if (res.code !== 0) continue;
+    const samples = parseSignalStatsStderr(res.stderr);
+    if (samples.length === 0) continue;
+    const run = findLongestDeadRunSec(samples, stepSec);
+    if (run.maxRunSec >= minDeadRunSec) {
+      if (!worst || run.maxRunSec > worst.runSec) {
+        worst = {
+          labelTr: seg.labelTr,
+          runSec: run.maxRunSec,
+          absStartSec: Number((seg.seekSec + run.startOffsetSec).toFixed(2)),
+          meanYavg: run.meanYavg,
+        };
+      }
+    }
+  }
+
+  if (!worst) return [];
+
+  const colorHint =
+    worst.meanYavg <= 19
+      ? 'siyah boş ekran'
+      : 'tek-renk koyu kahverengi/düz boş ekran';
+  const evidence = `Video/animasyon klibinin ${worst.labelTr} kısmında (t≈${worst.absStartSec}s) ${worst.runSec} sn süren ${colorHint} tespit edildi (YAVG=${worst.meanYavg}, düşük varyans).`;
+
+  return [
+    {
+      id: buildQualityIssueId({
+        sceneIndex,
+        category: 'visual_defect',
+        source: 'local',
+        evidence: `local_dead_frame:${worst.labelTr}:${worst.runSec}`,
+      }),
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      severity: 'critical',
+      category: 'visual_defect',
+      issueCode: 'local_dead_frame',
+      visualObservation: `Sahne videosunda ${worst.runSec} saniye boyunca ${colorHint} görünüyor (${worst.labelTr}).`,
+      evidence,
+      fixHint:
+        'Erken kapanan custom_html çıkış animasyonunu kaldırıp (0-kota düzeltme + yeniden render) veya klibin boş kuyruğunu keserek sahnenin son kareye kadar dolu kalmasını sağlayın.',
+      source: 'local',
+    },
+  ];
+}
+
+export function auditHtmlWarpOrBlurDeterministic(params: {
+  htmlContent: string;
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+}): QualityAuditIssue[] {
+  const { htmlContent, sceneIndex, orderNumber, sceneTitle } = params;
+  if (!htmlContent || !htmlContent.trim()) return [];
+
+  // Strip our own v4.9.8 flat-hold helper script and theme override style before inspecting user/AI HTML
+  const cleaned = htmlContent
+    .replace(/<script\b[^>]*id=["']cinema-v498-flat-hold["'][^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*id=["']cinema-theme-override["'][^>]*>[\s\S]*?<\/style>/gi, '');
+
+  const reasons: string[] = [];
+
+  // 1) 3D warp check: perspective(...), perspective: <non-none>, rotateX/Y/Z(<non-0>), skew(<non-0>)
+  const hasPerspectiveFn = /\bperspective\(\s*[^)]+\)/i.test(cleaned);
+  let hasPerspectiveProp = false;
+  for (const pm of cleaned.matchAll(/\bperspective\s*:\s*([^;}\n]+)/gi)) {
+    const val = String(pm[1] || '')
+      .replace(/!important/gi, '')
+      .trim()
+      .toLowerCase();
+    if (val && val !== 'none' && val !== '0' && val !== '0px') {
+      hasPerspectiveProp = true;
+      break;
+    }
+  }
+  const hasNonZeroRotate3d =
+    /\brotate(?:X|Y|Z)\(\s*(?!0(?:deg|rad|turn)?\s*\))[^)]+\)/i.test(cleaned) ||
+    /\brotate3d\(\s*(?!0\s*,\s*0\s*,\s*1\s*,\s*0(?:deg)?\s*\))[^)]+\)/i.test(cleaned);
+  const hasNonZeroSkew =
+    /\bskew(?:X|Y)?\(\s*(?!0(?:deg|rad|turn)?(?:\s*,\s*0(?:deg|rad|turn)?)?\s*\))[^)]+\)/i.test(
+      cleaned
+    );
+
+  if (hasPerspectiveFn || hasPerspectiveProp || hasNonZeroRotate3d || hasNonZeroSkew) {
+    const tags: string[] = [];
+    if (hasPerspectiveFn || hasPerspectiveProp) tags.push('perspective');
+    if (hasNonZeroRotate3d) tags.push('rotateX/Y/Z');
+    if (hasNonZeroSkew) tags.push('skew');
+    reasons.push(`3D yamulma (${tags.join(', ')})`);
+  }
+
+  // 2) Any non-backdrop filter: blur(>0px) or dynamic blur(${...}px)
+  let foundBlur = false;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    if (!/blur\s*\(/i.test(rawLine)) continue;
+    // Strip preserved glassmorphism backdrop-filter / backdropFilter declarations before checking filter: blur(...)
+    const line = rawLine
+      .replace(/(?:-webkit-)?backdrop-filter\s*:\s*[^;}\n]*/gi, '')
+      .replace(/\bbackdropFilter\s*=\s*[^;\n]*/gi, '');
+    if (!/blur\s*\(/i.test(line)) continue;
+
+    const staticMatches = line.matchAll(/\bblur\(\s*(\d+(?:\.\d+)?)\s*px\s*\)/gi);
+    for (const m of staticMatches) {
+      const px = Number.parseFloat(m[1]);
+      if (Number.isFinite(px) && px > 0) {
+        foundBlur = true;
+        break;
+      }
+    }
+    if (foundBlur) break;
+    if (/blur\(\s*(?:\$\{[^}]+\}|['"]\s*\+[^;\n]*?\+\s*['"])\s*px\s*\)/i.test(line)) {
+      foundBlur = true;
+      break;
+    }
+  }
+  if (foundBlur) {
+    reasons.push('ön-plan/metin filter: blur(>0px)');
+  }
+
+  // 3) Early opacity: 0 fade-out near end of scene (when not already protected by cinema-v498-flat-hold)
+  const hasV498Hold = /id=["']cinema-v498-flat-hold["']/i.test(htmlContent);
+  if (!hasV498Hold) {
+    const hasEarlyExitFade =
+      /(?:outroFade|exitFade|fadeOut|endFade)\b[^\n;]{0,120}(?:duration|dur|0\.[789])/i.test(
+        cleaned
+      ) ||
+      /(?:t\s*>=?\s*(?:duration|dur)\s*[-*]\s*(?:[1-4](?:\.\d+)?|0\.[789])[\s\S]{0,160}\.opacity\s*=\s*(?:['"]?0['"]?|Math\.max\(\s*0))/i.test(
+        cleaned
+      );
+    if (hasEarlyExitFade) {
+      reasons.push('bitiş öncesi erken opacity: 0 kapanış animasyonu');
+    }
+  }
+
+  if (reasons.length === 0) return [];
+
+  const evidence = `custom_html kaynağında düz 2D keskinlik ihlali tespit edildi: ${reasons.join(' + ')}.`;
+  return [
+    {
+      id: buildQualityIssueId({
+        sceneIndex,
+        category: 'visual_defect',
+        source: 'local_html',
+        evidence: `local_html_warp_or_blur:${reasons.join('|')}`,
+      }),
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      severity: hasPerspectiveFn || hasNonZeroRotate3d || hasNonZeroSkew ? 'critical' : 'warning',
+      category: 'visual_defect',
+      issueCode: 'local_html_warp_or_blur',
+      visualObservation: `Animasyon HTML kodunda ${reasons.join(', ')} bulundu; ekranda yamulma, bulanıklık veya erken kararma oluşturur.`,
+      evidence,
+      fixHint:
+        'Tek tık 0-kota düzeltme (rethemeAndSharpenCustomHtml) ile tüm 3D eğimleri 0deg, bulanıklıkları 0px yapın ve sahneyi son kareye kadar canlı tutun.',
+      source: 'local_html',
+    },
+  ];
+}
+
+export function auditFlashCutDurationDeterministic(params: {
+  scene: AuditTimelineScene;
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+  minDurationSec?: number;
+}): QualityAuditIssue | null {
+  const { scene, sceneIndex, orderNumber, sceneTitle } = params;
+  const minDur = typeof params.minDurationSec === 'number' ? params.minDurationSec : 2.0;
+
+  const tpl = String(scene.motionSpec?.template || '').toLowerCase();
+  if (tpl === 'brand_intro' || tpl === 'brand_outro' || tpl === 'youtube_cta_overlay') {
+    return null;
+  }
+
+  const start = Number((scene as Record<string, unknown>).startTime ?? (scene as Record<string, unknown>).startSec);
+  const end = Number((scene as Record<string, unknown>).endTime ?? (scene as Record<string, unknown>).endSec);
+  const rawDur = Number(
+    (scene as Record<string, unknown>).durationSec ?? (scene as Record<string, unknown>).duration
+  );
+
+  let durSec = Number.NaN;
+  if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+    durSec = end - start;
+  } else if (Number.isFinite(rawDur) && rawDur > 0) {
+    durSec = rawDur;
+  }
+
+  if (!Number.isFinite(durSec) || durSec <= 0 || durSec >= minDur) {
+    return null;
+  }
+
+  const rounded = Number(durSec.toFixed(2));
+  const evidence = `Sahne süresi ${rounded} sn (< ${minDur.toFixed(1)} sn); izleyici için rahatsız edici ani flaş kesim oluşturur.`;
+  return {
+    id: buildQualityIssueId({
+      sceneIndex,
+      category: 'visual_defect',
+      source: 'local',
+      evidence: `local_flash_cut:${rounded}`,
+    }),
+    sceneIndex,
+    orderNumber,
+    sceneTitle,
+    severity: 'warning',
+    category: 'visual_defect',
+    issueCode: 'local_flash_cut',
+    visualObservation: `Sahne yalnızca ${rounded} saniye sürüyor (anormal kısa 1-2 saniyelik flaş kesim).`,
+    evidence,
+    fixHint:
+      'Bu sahneyi en az 2.5–3.5 saniyeye uzatın veya komşu sahneyle birleştirerek flaş kesimi giderin.',
+    source: 'local',
+  };
+}
+
+export async function auditMotionShrunkFrameDeterministic(params: {
+  videoPath: string;
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+}): Promise<QualityAuditIssue | null> {
+  const { videoPath, sceneIndex, orderNumber, sceneTitle } = params;
+  const absPath = path.resolve(videoPath);
+  if (!fs.existsSync(absPath)) return null;
+
+  const duration = await probeMediaDurationSec(absPath);
+  if (!duration || duration < 0.4) return null;
+
+  // Probe nominal video resolution
+  const probeRes = await spawnCollectBuffer(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'stream=width,height',
+      '-of',
+      'csv=p=0:s=x',
+      absPath,
+    ],
+    8_000
+  );
+  const dimMatch = probeRes.stdout.toString('utf-8').trim().match(/^(\d+)x(\d+)/);
+  const fullW = dimMatch ? Number.parseInt(dimMatch[1], 10) : 1920;
+  const fullH = dimMatch ? Number.parseInt(dimMatch[2], 10) : 1080;
+  if (fullW < 320 || fullH < 180) return null;
+
+  const sampleFracs = [0.45, 0.72];
+  let detectedCrop: { w: number; h: number; x: number; y: number } | null = null;
+
+  for (const frac of sampleFracs) {
+    const seekSec = Math.max(0, duration * frac);
+    const args = [
+      '-hide_banner',
+      '-ss',
+      seekSec.toFixed(3),
+      '-i',
+      absPath,
+      '-frames:v',
+      '4',
+      '-vf',
+      'cropdetect=limit=24:round=2:reset=0',
+      '-an',
+      '-f',
+      'null',
+      '-',
+    ];
+    const res = await spawnCollectBuffer('ffmpeg', args, 10_000);
+    if (res.code !== 0) continue;
+    const matches = Array.from(
+      res.stderr.matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)
+    );
+    if (matches.length === 0) continue;
+    const last = matches[matches.length - 1];
+    const w = Number.parseInt(last[1], 10);
+    const h = Number.parseInt(last[2], 10);
+    const x = Number.parseInt(last[3], 10);
+    const y = Number.parseInt(last[4], 10);
+    if (w <= 0 || h <= 0) continue;
+    // Skip completely empty/dead frames (handled by local_dead_frame)
+    if (w < fullW * 0.25 && h < fullH * 0.25) continue;
+
+    const wRatio = w / fullW;
+    const hRatio = h / fullH;
+    const bothShrunk = wRatio < 0.90 && hRatio < 0.90 && x >= 40 && y >= 24;
+    const severeBorder =
+      (wRatio < 0.84 && x >= 60) || (hRatio < 0.84 && y >= 40);
+    if (bothShrunk || severeBorder) {
+      detectedCrop = { w, h, x, y };
+      break;
+    }
+  }
+
+  if (!detectedCrop) return null;
+
+  const wPct = Math.round((detectedCrop.w / fullW) * 100);
+  const hPct = Math.round((detectedCrop.h / fullH) * 100);
+  const evidence = `Animasyon karesi siyah kenarlarla küçülmüş (aktif alan: ${detectedCrop.w}x${detectedCrop.h} / ${fullW}x${fullH}, %${wPct}x%${hPct}, boşluk x=${detectedCrop.x}px, y=${detectedCrop.y}px).`;
+
+  return {
+    id: buildQualityIssueId({
+      sceneIndex,
+      category: 'visual_defect',
+      source: 'local',
+      evidence: `local_motion_shrunk_frame:${detectedCrop.w}x${detectedCrop.h}`,
+    }),
+    sceneIndex,
+    orderNumber,
+    sceneTitle,
+    severity: 'warning',
+    category: 'visual_defect',
+    issueCode: 'local_motion_shrunk_frame',
+    visualObservation: `Animasyon çerçevesi tam 16:9 dolgu yerine siyah kenarlı küçük bir kutuya daralmış (%${wPct}x%${hPct}).`,
+    evidence,
+    fixHint:
+      'Animasyonu v4.9.8 motoruyla yeniden render edin; arka plan katmanı 1920x1080 tam dolgu korunur ve ölçek alt sınırı >= 0.90 olarak uygulanır.',
+    source: 'local',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3567,6 +4112,127 @@ export async function extractSceneAuditFrames(params: {
     }
   }
   return frames;
+}
+
+/**
+ * v4.9.8: Composes a single compact horizontal 3x1 contact strip (Start 15% | Mid 50% | End 92%)
+ * for any video or rendered animation MP4 in `os.tmpdir()` (1440x270 JPEG, guaranteed cleanup).
+ * Sent identically to BOTH `gemini-4-hydrogen` AND `Colab (qwen4:latest)` Vision QA routes so
+ * both models inspect opening, middle, and ending frames simultaneously!
+ */
+export async function extractSceneAuditContactStrip3x1(params: {
+  filePath: string;
+  tempDir?: string;
+  sampleFractions?: readonly [number, number, number];
+}): Promise<ExtractedAuditFrame | null> {
+  const absPath = path.resolve(params.filePath);
+  if (!fs.existsSync(absPath)) return null;
+  const stat = await fsp.stat(absPath).catch(() => null);
+  if (!stat || !stat.isFile() || stat.size === 0) return null;
+
+  const duration = await probeMediaDurationSec(absPath);
+  if (!duration || duration <= 0.15) {
+    return extractSceneAuditFrame({
+      filePath: absPath,
+      mediaKind: 'video',
+      tempDir: params.tempDir,
+      sampleFraction: 0.5,
+    });
+  }
+
+  const fracs = params.sampleFractions || ([0.15, 0.5, 0.92] as const);
+  const workTempDir = params.tempDir ? path.resolve(params.tempDir) : os.tmpdir();
+  await fsp.mkdir(workTempDir, { recursive: true });
+  const token = `${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const framePaths = [
+    path.join(workTempDir, `belgeselci_qa_3x1_a_${token}.jpg`),
+    path.join(workTempDir, `belgeselci_qa_3x1_b_${token}.jpg`),
+    path.join(workTempDir, `belgeselci_qa_3x1_c_${token}.jpg`),
+  ];
+  const stripPath = path.join(workTempDir, `belgeselci_qa_3x1_strip_${token}.jpg`);
+
+  try {
+    const validPaths: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const seekSec = Math.max(0, Math.min(Math.max(0, duration - 0.06), duration * fracs[i]));
+      const args = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-ss',
+        seekSec.toFixed(3),
+        '-i',
+        absPath,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2:color=black',
+        '-q:v',
+        '4',
+        framePaths[i],
+      ];
+      const res = await spawnCollectBuffer('ffmpeg', args, 12_000);
+      if (res.code === 0) {
+        const st = await fsp.stat(framePaths[i]).catch(() => null);
+        if (st && st.isFile() && st.size > 100) {
+          validPaths.push(framePaths[i]);
+        }
+      }
+    }
+
+    if (validPaths.length === 0) {
+      return extractSceneAuditFrame({
+        filePath: absPath,
+        mediaKind: 'video',
+        tempDir: workTempDir,
+        sampleFraction: 0.5,
+      });
+    }
+
+    let finalPath = validPaths[0];
+    if (validPaths.length >= 2) {
+      const hstackArgs = ['-hide_banner', '-loglevel', 'error', '-y'];
+      for (const vp of validPaths) {
+        hstackArgs.push('-i', vp);
+      }
+      hstackArgs.push(
+        '-filter_complex',
+        `hstack=inputs=${validPaths.length}`,
+        '-q:v',
+        '4',
+        stripPath
+      );
+      const stackRes = await spawnCollectBuffer('ffmpeg', hstackArgs, 12_000);
+      const stripStat = stackRes.code === 0 ? await fsp.stat(stripPath).catch(() => null) : null;
+      if (stripStat && stripStat.isFile() && stripStat.size > 100) {
+        finalPath = stripPath;
+      }
+    }
+
+    const [jpegBuf, dims] = await Promise.all([
+      fsp.readFile(finalPath),
+      probeImageDimensions(finalPath),
+    ]);
+    if (jpegBuf.length === 0) return null;
+
+    return {
+      base64: jpegBuf.toString('base64'),
+      mimeType: 'image/jpeg',
+      width: dims.width,
+      height: dims.height,
+      bytes: jpegBuf.length,
+      mediaKind: 'video',
+      sourcePath: absPath,
+      sampledAtSec: Number((duration * 0.5).toFixed(3)),
+      sampleFraction: 0.5,
+    };
+  } finally {
+    await Promise.all([
+      ...framePaths.map((p) => fsp.unlink(p).catch(() => undefined)),
+      fsp.unlink(stripPath).catch(() => undefined),
+    ]);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -6242,35 +6908,22 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
         return;
       }
 
-      const isVideoMedia =
-        target.mediaKind === 'video' &&
-        (scene.mediaType === 'ai_video' || scene.mediaType === 'stock_video' || !target.isCustomHtml);
+      const isVideoOrMotionMp4 = target.mediaKind === 'video';
 
-      const extractedFrames = isVideoMedia
-        ? await extractSceneAuditFrames({
+      // v4.9.8: For BOTH rendered animation MP4s AND external videos, compose a single compact
+      // 3x1 horizontal contact strip (Start 15% | Mid 50% | End 92%) and send identically to
+      // BOTH `gemini-4-hydrogen` AND `Colab (qwen4:latest)` Vision QA routes!
+      const frame = isVideoOrMotionMp4
+        ? await extractSceneAuditContactStrip3x1({
             filePath: target.absPath,
-            mediaKind: 'video',
             tempDir,
-            sampleFractions: QA_VIDEO_SAMPLE_FRACTIONS,
           })
-        : await (async () => {
-            const single = await extractSceneAuditFrame({
-              filePath: target.absPath!,
-              mediaKind: target.mediaKind as 'image' | 'video',
-              tempDir,
-            });
-            return single ? [single] : [];
-          })();
-
-      const frame = extractedFrames[0] || null;
-      const additionalImages: QualityAuditVisionImagePart[] = extractedFrames
-        .slice(1)
-        .map((extra, extraIdx) => ({
-          base64: extra.base64,
-          mimeType: 'image/jpeg',
-          label: `Video karesi #${extraIdx + 2} (%${Math.round((extra.sampleFraction ?? 0.75) * 100)})`,
-          ...(typeof extra.sampledAtSec === 'number' ? { sampledAtSec: extra.sampledAtSec } : {}),
-        }));
+        : await extractSceneAuditFrame({
+            filePath: target.absPath,
+            mediaKind: 'image',
+            tempDir,
+          });
+      const additionalImages: QualityAuditVisionImagePart[] = [];
 
       if (!frame) {
         skippedScenes.push({
@@ -6304,14 +6957,14 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
         `SAHNE_BILGISI: sceneIndex=${sceneIndex}, orderNumber=${orderNumber}, title="${sceneTitle}", era="${scene.era || ''}", mediaType="${scene.mediaType || 'ai_image'}", visualType="${visualType}", atananSfx="${assignedSfxLabel}", atmosferFx="${atmoFxLabel}"`,
         `SAHNE_ANLATIMI: "${narration}"`,
         `SFX_GORSEL_UYUMU: Sahneye atanmış SFX (${assignedSfxLabel}) görselde gerçekten var olan fiziksel ortamla çelişiyorsa (örn. kuru/iç mekan/kayıkçı/heykel görselinde ateş veya yağmur sesi) bunu raporla ve kaldırılmasını öner.`,
-        ...(additionalImages.length > 0
+        ...(isVideoOrMotionMp4
           ? [
-              `COKLU_VIDEO_KARESI: Bu video sahnesinden 2 temsili kare (%20 ve %75) gönderildi. Her iki karede AI deformasyonu (eriyen el/yüz, ekstra uzuv, bozuk yazı), kareler arası stil kopuşu ve modern obje/turist kaçağını denetle.`,
+              `COKLU_KARE_SERIDI_3x1: Bu görüntü sahnenin yatay 3x1 temas şerididir [SOL: Başlangıç %15 | ORTA: Orta %50 | SAĞ: Bitiş %92]. ÜÇ KAREDE DE (özellikle SAĞ bitiş karesinde): boş/tek-renk siyah veya koyu kahverengi ölü ekran, kenarları siyah kalıp ortada küçülmüş animasyon çerçevesi, 3D eğilmiş/yamulmuş veya bulanık metin/kart, alıntı kartında kopuk/sağa fırlamış kelimeler, kesilen/çakışan etiketler, bozuk AI yazıları ve deformasyonları titizlikle denetle!`,
             ]
           : []),
         ...(isInfographicOrHud
           ? [
-              `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; saf tipografik motion_graphic şablonlarını fotoğraf/duble gibi raporlama; yalnızca gerçek İngilizce sızıntı, yanlış dini/kültürel ikonografi, metin taşması/kontrast veya boş/bozuk katman varsa raporla.`,
+              `INFOGRAFIK_MUAFIYETI: Bu sahne bir belgesel HUD/infografik katmanıdır (visualType="${visualType}"). Modern tipografi, başlık/tarih rozeti, harita veya zaman çizelgesini anakronizm sayma; saf tipografik motion_graphic şablonlarını fotoğraf/duble gibi raporlama; ancak boş/ölü ekran, küçülmüş siyah çerçeve, 3D yamulma/bulanıklık, kopuk alıntı kelimesi, kesik/çakışan başlık, İngilizce sızıntı veya yanlış ikonografi varsa mutlaka raporla.`,
             ]
           : []),
         `TALİMAT: Önce görseli Aşama 1 (Kör Adli Tarama) ile incele, sonra Aşama 2'de sahnenin KENDİ dönemi (sceneEffectiveEra) + EraAnchorSheet (ve varsa timelineEras[]) + anlatımıyla çapraz sorgula. Sahne başka bir çağa geçiyorsa ana dönem yasaklarını dayatma! Soyut/felsefi anlatım altındaki atmosferik B-Roll sahnelerine sahte "low_relevance" basma; yalnızca açık çelişki/kopukluk varsa bildir. Vision ile tek harflik Türkçe İ/I/ı/i/Ö/O/Ü/U tahmini veya kendini tekrarlayan no-op ('X' -> 'X') bulgu ASLA üretme; tüm alanlar %100 Türkçe olmalı (kesik anlatımı kusur sayma). Emin değilsen [] döndür; sahne başına en fazla ${QA_MAX_ISSUES_PER_SCENE} benzersiz bulgu döndür. Her nesnede "sceneIndex", "sceneEffectiveEra", "severity", "category", "visualObservation", "evidence", "fixHint" alanlarını doldur. Yalnızca geçerli JSON dizisi döndür.`,
@@ -6701,6 +7354,7 @@ export const QA_CLEAN_MEDIA_MAX_CANDIDATES = 4;
 
 export interface QaIssueBrief {
   id?: string;
+  issueCode?: string;
   category?: QualityAuditCategory | string;
   severity?: QualityAuditSeverity | string;
   visualObservation?: string;
@@ -6976,43 +7630,68 @@ export async function fixSceneCustomHtmlWithAi(
       ? scene.motionSpec.renderedPath.trim()
       : null;
 
-  const { systemInstruction, prompt } = buildQaHtmlFixPrompt({
-    scene,
-    orderNumber,
-    currentHtml,
-    issue,
-  });
+  const isZeroQuotaWarpOrBlurFix =
+    issue?.issueCode === 'local_html_warp_or_blur' ||
+    /3D yamulma|rethemeAndSharpenCustomHtml/i.test(
+      `${issue?.evidence || ''} ${issue?.fixHint || ''}`
+    );
 
-  const timeoutController = new AbortController();
-  const timer = setTimeout(() => timeoutController.abort(), QA_HTML_FIX_TIMEOUT_MS);
-  const onParentAbort = () => timeoutController.abort();
-  if (signal) {
-    if (signal.aborted) timeoutController.abort();
-    else signal.addEventListener('abort', onParentAbort, { once: true });
-  }
+  let patchedHtml = '';
+  let modelUsed: string | undefined;
 
-  let llmRes: { text: string; modelUsed?: string };
-  try {
-    llmRes = await llmInvoker({
-      prompt,
-      systemInstruction,
-      label: `qa_fix_html:${projectSlug}:s${orderNumber}`,
-      allowFlashFallback: QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
-      maxTokens: QA_HTML_FIX_MAX_TOKENS,
-      hydrogenTimeoutMs: QA_HTML_FIX_TIMEOUT_MS,
-      colabTimeoutMs: QA_HTML_FIX_TIMEOUT_MS,
-      signal: timeoutController.signal,
+  if (isZeroQuotaWarpOrBlurFix) {
+    const projectThemeId =
+      String(
+        (timeline as unknown as Record<string, unknown>).motionThemeId ||
+          (scene.motionSpec as Record<string, unknown> | undefined)?.motionThemeId ||
+          DEFAULT_MOTION_THEME_ID
+      ).trim() || DEFAULT_MOTION_THEME_ID;
+    patchedHtml = rethemeAndSharpenCustomHtml(
+      currentHtml,
+      projectThemeId,
+      previousCustomHtmlPath || ''
+    );
+    modelUsed = 'deterministic:rethemeAndSharpenCustomHtml (0-kota)';
+  } else {
+    const { systemInstruction, prompt } = buildQaHtmlFixPrompt({
+      scene,
+      orderNumber,
+      currentHtml,
+      issue,
     });
-  } finally {
-    clearTimeout(timer);
-    if (signal) signal.removeEventListener('abort', onParentAbort);
-  }
 
-  const validation = validatePatchedCustomHtml(llmRes.text, previousHtml);
-  if (!validation.ok) {
-    throw new Error(`YZ HTML doğrulaması başarısız: ${validation.error}`);
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => timeoutController.abort(), QA_HTML_FIX_TIMEOUT_MS);
+    const onParentAbort = () => timeoutController.abort();
+    if (signal) {
+      if (signal.aborted) timeoutController.abort();
+      else signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    let llmRes: { text: string; modelUsed?: string };
+    try {
+      llmRes = await llmInvoker({
+        prompt,
+        systemInstruction,
+        label: `qa_fix_html:${projectSlug}:s${orderNumber}`,
+        allowFlashFallback: QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
+        maxTokens: QA_HTML_FIX_MAX_TOKENS,
+        hydrogenTimeoutMs: QA_HTML_FIX_TIMEOUT_MS,
+        colabTimeoutMs: QA_HTML_FIX_TIMEOUT_MS,
+        signal: timeoutController.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onParentAbort);
+    }
+
+    const validation = validatePatchedCustomHtml(llmRes.text, previousHtml);
+    if (!validation.ok) {
+      throw new Error(`YZ HTML doğrulaması başarısız: ${validation.error}`);
+    }
+    patchedHtml = validation.html;
+    modelUsed = llmRes.modelUsed;
   }
-  const patchedHtml = validation.html;
 
   return withProjectTimelineLock(projectSlug, async () => {
     const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
@@ -7074,7 +7753,7 @@ export async function fixSceneCustomHtmlWithAi(
       previousInlineHtml,
       previousRenderedPath,
       patchedHtml,
-      modelUsed: llmRes.modelUsed,
+      modelUsed,
       needsRerender: true,
       invalidatedCachePath,
       updatedScene: targetScene,

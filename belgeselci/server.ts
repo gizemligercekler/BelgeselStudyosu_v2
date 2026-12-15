@@ -52,6 +52,10 @@ import {
   writeJsonFileAtomic,
 } from './server/timelineIo.ts';
 import {
+  readProjectSelectiveSubtitles,
+  writeProjectSelectiveSubtitles,
+} from './server/selectiveSubtitlesSrt.ts';
+import {
   DEFAULT_VISUAL_MOOD_PRESET,
   isValidVisualMoodPreset,
   resolveVisualMoodPreset,
@@ -7417,7 +7421,9 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
    - \`t\` (saniye, 0..duration) ve \`duration\` değerine göre TÜM görsel/CSS/SVG/Canvas durumunu saf fonksiyon olarak hesapla.
    - \`requestAnimationFrame\`, \`setInterval\`, \`setTimeout\`, \`Math.random()\` veya CSS \`@keyframes\` ASLA kullanma (ekstra parçacık gerekirse sabit seed'li deterministik LCG veya \`window.CinemaActors.createRng(seed)\` kullan).
    - Sayfa yüklendiğinde \`window.setTime(0, ${dur.toFixed(1)})\` çağır.
-   - **KESKİN BROADCAST AÇILIŞ (0px BLUR):** Sahne girişinde sahneyi kaplayan ağır CSS \`filter: blur()\` kullanma; tüm metin ve grafikler ilk kareden (\`t = 0\`) itibaren keskin ve okunaklı açılmalı (yumuşak 3D parallax, scale ve opacity koreografisi kullan).
+   - **DÜZ 2D KESKİN BROADCAST AÇILIŞ & BİTİŞ (0deg EĞİM · 0px BLUR · 0 ERKEN KARARMA):**
+     * 3D yamulma (\`perspective(...)\`, \`rotateX\`, \`rotateY\`, \`rotateZ\`, \`skew\`), giriş/çıkış metin/kart \`filter: blur()\` ve sahne bitmeden ana kartları \`opacity: 0\` yaparak boş koyu/kahverengi ekrana düşürmek KESİNLİKLE YASAKTIR!
+     * Tüm metin, kart ve grafikler ilk kareden (\`t = 0\`) son kareye (\`t = duration\`) kadar **dümdüz 2D, dikdörtgen, jilet gibi keskin (0px blur)** ve eksiksiz görünür kalmalıdır (yalnızca düz 2D mikro-kayma, hafif scale \`1.000..1.018\` ve temiz açılış kullan).
    - **SAYAÇ & TARİH TAM SAYI KURALI (0 HAM FLOAT):** Tarih ve sayaç animasyonlarında ASLA ham float (\`1399.788843551976\` gibi) yazdırma; mutlaka \`Math.round()\` veya \`toFixed(0)\` / \`toFixed(1)\` kullan!
 4. GÖRSEL YER TUTUCUSU (\`{{SCENE_IMAGE}}\`):
    - Arka plan fotoğrafı olarak \`<img id="sceneBgImg" src="{{SCENE_IMAGE}}" alt="" />\` ekle ve JS/CSS ile \`naturalWidth > 0\` değilse veya boşsa gizleyip şık prosedürel koyu belgesel manzara/arka plan göster; ASLA kırık resim ikonu çıkmasın!
@@ -7469,15 +7475,15 @@ ZORUNLU TEKNİK SÖZLEŞME (KESİN):
       * **5 Evrensel Sinema v5 Arketipi (içeriğe en uygun olanı seç):** (1) *Kronoloji* (yatay ilerleyen vurgu zaman çizelgesi), (2) *Sisli Ufuk Silueti* (katmanlı atmosfer & rim-light ufuk), (3) *Fotoğraf-Üstü Büyüteç* (fotoğraf üzerine optik çağrı çizgisi & analiz), (4) *2.5D Topografik Harita* (eşyükselti konturları, vurgu rota yayı & optik pinler), (5) *İkili Karşılaştırma* (iki tez/dönem/kaynak/figür için kontrastlı bölünmüş sahne & merkez denge ekseni).
 10. HAZIR SİNEMA v6.1 MOTORU (\`window.CinemaV6\` — RENDER SIRASINDA %100 OFFLINE OTOMATİK ENJEKTE EDİLİR!):
     - \`window.setTime(t, duration)\` içinde \`const v6 = window.CinemaV6;\` kontrolüyle hazır sinema primitiflerini kullan (sıfır \`Math.random()\`, sıfır donuk kare!):
-      * \`v6.camera3D(el, t, preset, intensity, duration)\` — \`perspective(1400px)\` 3D kamera rigi (\`preset\`: \`'dolly_push'\` | \`'orbital_drift'\` | \`'aerial_tilt'\` | \`'doc_sweep'\` | \`'dramatic_reveal'\`).
+      * \`v6.camera3D(el, t, preset, intensity, duration)\` — Bükülmeyen düz 2D broadcast mikro-kayma ve hafif scale (\`1.000–1.018\`, \`0deg\` eğim, sıfır \`perspective/rotate/skew\`) kamera rigi (\`preset\`: \`'dolly_push'\` | \`'orbital_drift'\` | \`'aerial_tilt'\` | \`'doc_sweep'\` | \`'dramatic_reveal'\`).
       * \`v6.beat(p, start, end, easeFn)\` — \`p = t / duration\` üzerinde vuruş ilerlemesi (\`v6.easeOutExpo\`, \`v6.easeInOutCubic\`, \`v6.springOut\`).
       * \`v6.countUp(p, start, end, fromVal, toVal, formatter, decimals = 0)\` — Tarih, mesafe ve istatistiklerde kesin tam sayılı/yuvarlanmış sayaç (ASLA ham float üretmez!).
       * \`v6.drawSvgPath(pathEl, progress, { tipEl, haloEl })\` — Rota, mimari kesit veya diyagram çizgilerini parlayan uç noktasıyla çizer.
       * \`v6.renderAtmosphere(canvasEl, t, mood, { duration })\` — Deterministik hacimsel ışık & parçacık (\`mood\`: \`'golden'\` | \`'ember'\` | \`'storm'\` | \`'archival'\` | \`'cosmos'\`).
     - **ZORUNLU 3-PERDELİ KOREOGRAFİ (TÜM \`custom_html\` SAHNELERİNDE):**
-      * **Perde 1 (\`0–25%\`):** Çerçeve, başlık ve ana görselin 0px keskin odakla \`easeOutExpo\` / \`springOut\` açılışı (bulanık giriş YOK!).
-      * **Perde 2 (\`25–72%\`):** 3D kamera kayışı (\`camera3D\`), \`drawSvgPath\` çizimi veya ikinci kanıt / karşılaştırma katmanı + tam sayılı \`countUp\` vurgusu.
-      * **Perde 3 (\`72–100%\`):** Zirve odak, \`renderAtmosphere\` derinliği ve kesintisiz nefes (ekran hiçbir an statik slayt gibi donmaz!).
+      * **Perde 1 (\`0–25%\`):** Çerçeve, başlık ve ana görselin 0px keskin odakla, düz 2D \`easeOutExpo\` / \`springOut\` açılışı (bulanık giriş ve 3D yamulma YOK!).
+      * **Perde 2 (\`25–72%\`):** Pürüzsüz düz 2D kamera kayışı (\`camera3D\`), \`drawSvgPath\` çizimi veya ikinci kanıt / karşılaştırma katmanı + tam sayılı \`countUp\` vurgusu.
+      * **Perde 3 (\`72–100%\`):** Zirve odak, \`renderAtmosphere\` derinliği ve kesintisiz nefes — ana kartları ve yazıları ASLA \`opacity: 0\` yapıp erken kapatma; \`t = duration\` son karesine kadar tüm içerik tam görünür kalsın!
     - İlkel 2D \`<svg>\`/\`<canvas>\` insan veya hayvan çizimi KESİNLİKLE YASAK; yalnızca geometrik diyagram, harita/rota, mimari plan/kesit, zaman çizelgesi, veri grafiği, tipografi, atmosferik ışık/parçacık ve gerçek/YZ fotoğraf harmanlaması üret.
 11. ÇIKTI FORMATI: Yalnızca \`<!DOCTYPE html>\` ile başlayıp \`</html>\` ile biten saf HTML kodunu döndür; açıklama metni yazma.`;
 }
@@ -16303,7 +16309,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
 - Türkçe Anlatım Metni: ${truncateAtCleanBoundary(params.transcriptExcerpt || params.title, 360)}
 ${params.visualPrompt ? `- Görsel Atmosfer İpucu: ${truncateAtCleanBoundary(params.visualPrompt, 240)}` : ''}
 
-Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5/v6.1 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` >= 48px güvenli çerçeve, \`window.CinemaV6\` 3D \`camera3D\` + \`beat\`/\`springOut\`/\`countUp\`/\`drawSvgPath\`/\`renderAtmosphere\` ve zorunlu 3-Perdeli Koreografi: \`0–25%\` 0px keskin açılış → \`25–72%\` kamera kayışı & ikinci kanıt/karşılaştırma → \`72–100%\` zirve odak & nefes), \`{{SCENE_IMAGE}}\` 2.5D arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: Sahne girişinde ağır \`filter: blur()\` KULLANMA; tarih/sayaçlarda ASLA ham float yazdırma — mutlaka \`Math.round()\` veya \`toFixed(0/1)\` kullan; hiçbir kart sağ/alt kenardan taşmasın; ne \`<svg>\` ne de HTML5 \`<canvas>\` ile çocuksu/ilkel 2D insan/hayvan/ağaç çizimi ASLA üretme; 0 \`Math.random()\`, neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
+Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal sinema kalitesinde, Sinema v5/v6.1 katmanlı (\`cv5-stage\`, en az 3 \`data-depth\` 2.5D paralaks katmanı, \`cv5-safe-area\` >= 48px güvenli çerçeve, \`window.CinemaV6\` düz 2D \`camera3D\` + \`beat\`/\`springOut\`/\`countUp\`/\`drawSvgPath\`/\`renderAtmosphere\` ve zorunlu 3-Perdeli Koreografi: \`0–25%\` 0px keskin açılış → \`25–72%\` pürüzsüz düz 2D kamera kayışı & ikinci kanıt/karşılaştırma → \`72–100%\` zirve odak & kesintisiz görünürlük), \`{{SCENE_IMAGE}}\` arka plan destekli, \`window.setTime(t, duration)\` deterministik sözleşmeli ve %100 Türkçe interaktif belgesel animasyon HTML'i olarak sıfırdan üret. (HATIRLATMA: 3D \`perspective/rotateX/rotateY/rotateZ/skew\`, giriş/çıkış \`filter: blur()\` ve sahne bitmeden kartları \`opacity: 0\` yapıp boş koyu ekrana düşürmek KESİNLİKLE YASAK; tarih/sayaçlarda ASLA ham float yazdırma — mutlaka \`Math.round()\` veya \`toFixed(0/1)\` kullan; hiçbir kart sağ/alt kenardan taşmasın; ne \`<svg>\` ne de HTML5 \`<canvas>\` ile çocuksu/ilkel 2D insan/hayvan/ağaç çizimi ASLA üretme; 0 \`Math.random()\`, neon gökkuşağı kutular ve çıplak düz #000 zemin KESİN YASAK; ASLA "SAHNE ZAMANI" / süre sayacı / progress bar veya "BELGESEL ANLATIMI" uzun paragraf kutusu koyma; sahnenin somut konusuyla %100 örtüşmeyen aktör ekleme; alt %18 altyazı bandına kutu koyma; dinî/medeniyet sembollerinde İslam için ASLA boş <circle> yerine mutlaka zarif Hilal ve Yıldız SVG, Hristiyanlık için Haç, Yahudilik için Menora/Davut Yıldızı çiz!)`;
 
     const effectivePrioritizeFirst =
       typeof params.prioritizeFirstKey === 'boolean'
@@ -26623,6 +26629,97 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
     return null;
   }
+
+  // ---------------------------------------------------------------------------
+  // v4.9.8: Seçme Altyazılar (subtitles.srt) Dahili Okuma & Atomik Kayıt
+  // ---------------------------------------------------------------------------
+  app.get('/api/projects/:slug/selective-subtitles', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+      const result = await readProjectSelectiveSubtitles(PROJECTS_ROOT, rawSlug);
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      studioLogger.error('api', 'GET /api/projects/:slug/selective-subtitles hata', err);
+      res.status(500).json({ error: 'Seçme altyazılar (subtitles.srt) okunamadı.' });
+    }
+  });
+
+  app.put('/api/projects/:slug/selective-subtitles', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const writeResult = await withProjectTimelineLock(rawSlug, async () => {
+        const resWrite = await writeProjectSelectiveSubtitles(PROJECTS_ROOT, rawSlug, body.entries);
+        if (!resWrite.ok) return resWrite;
+
+        // Sync timeline.json selectiveSubtitles/dialogueSubtitles if present so reload & render match immediately
+        const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+        if (timelinePath) {
+          try {
+            const existing = (await readJsonWithRetry<Record<string, unknown>>(timelinePath)) || null;
+            if (existing && typeof existing === 'object') {
+              const syncedDialogue = resWrite.entries.map((row) => ({
+                id: row.id,
+                startSec: row.startSec,
+                endSec: row.endSec,
+                source: '',
+                text: row.text,
+                kind: 'alinti' as const,
+              }));
+              existing.selectiveSubtitles = syncedDialogue;
+              existing.dialogueSubtitles = syncedDialogue;
+              if (resWrite.entries.length > 0 && existing.subtitleSourceMode !== 'full') {
+                existing.subtitleSourceMode = 'selective';
+              }
+              await writeJsonFileAtomic(timelinePath, existing);
+            }
+          } catch {
+            // Do not fail SRT save if timeline.json does not exist yet
+          }
+        }
+        return resWrite;
+      });
+
+      if (!writeResult.ok) {
+        res.status(writeResult.status).json({ error: writeResult.error });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: writeResult.projectSlug,
+        fileName: writeResult.fileName,
+        count: writeResult.count,
+        entries: writeResult.entries,
+      });
+    } catch (err) {
+      studioLogger.error('api', 'PUT /api/projects/:slug/selective-subtitles hata', err);
+      res.status(500).json({ error: 'Seçme altyazılar (subtitles.srt) kaydedilemedi.' });
+    }
+  });
 
   app.get('/api/projects/:slug/load-timeline', async (req: Request, res: Response) => {
     try {

@@ -22,7 +22,6 @@
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    perspective: 1600px;
     background:
       radial-gradient(ellipse 84% 78% at 52% 52%, var(--theme-surface, #14253D) 0%, var(--theme-bg, #060C16) 100%);
   }
@@ -34,7 +33,6 @@
     width: 1920px;
     height: 1080px;
     transform-origin: 960px 540px;
-    transform-style: preserve-3d;
     will-change: transform;
   }
 
@@ -952,9 +950,8 @@
 
     const panX = Math.max(-520, Math.min(520, (960 - camFocusX) * camScale * 0.68)) + Math.sin(time * 0.45) * 4;
     const panY = Math.max(-300, Math.min(300, (540 - camFocusY) * camScale * 0.68)) + Math.cos(time * 0.36) * 3;
-    const camRotY = Math.sin(p * Math.PI) * 1.6 + Math.sin(time * 0.4) * 0.25;
     document.getElementById("mapCamera").style.transform =
-      `perspective(1400px) translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) rotateX(${camTiltX.toFixed(3)}deg) rotateY(${camRotY.toFixed(3)}deg) scale(${camScale.toFixed(5)})`;
+      `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0px) scale(${camScale.toFixed(5)})`;
 
     let reachedCount = 0;
     let latestStopIdx = 0;

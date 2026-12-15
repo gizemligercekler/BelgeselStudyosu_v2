@@ -675,13 +675,13 @@
     const p = clamp01(time / dur);
     const v6 = window.CinemaV6;
 
-    // Continuous subtle CinemaV6 3D orbital camera breathing + archival dust atmosphere
+    // Continuous subtle CinemaV6 flat 2D camera breathing + archival dust atmosphere
     const rigEl = document.getElementById("splitCameraRig");
     if (rigEl && v6 && typeof v6.camera3D === "function") {
       const cam = v6.camera3D(null, time, "orbital_drift", 0.34, dur);
       rigEl.style.transform =
-        `perspective(1400px) translate3d(${(cam.tx * 0.45).toFixed(2)}px, ${(cam.ty * 0.45).toFixed(2)}px, 0) ` +
-        `rotateX(${(cam.rx * 0.45).toFixed(3)}deg) rotateY(${(cam.ry * 0.55).toFixed(3)}deg) scale(${(1.0 + (cam.scale - 1) * 0.45).toFixed(5)})`;
+        `translate3d(${(cam.tx * 0.45).toFixed(2)}px, ${(cam.ty * 0.45).toFixed(2)}px, 0px) ` +
+        `scale(${(1.0 + (cam.scale - 1) * 0.55).toFixed(5)})`;
     }
     const atmoCanvas = document.getElementById("v6AtmosphereCanvas");
     if (atmoCanvas && v6 && typeof v6.renderAtmosphere === "function") {

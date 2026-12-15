@@ -437,13 +437,18 @@ _STATIC_FILTER_BLUR_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_INLINE_ANY_BLUR_RE = re.compile(
+    r"(\bblur\(\s*)(\d+(?:\.\d+)?)(\s*px\s*\))",
+    flags=re.IGNORECASE,
+)
+
 _JS_TEMPLATE_BLUR_RE = re.compile(
-    r"blur\(\s*\$\{[^}]*?\*\s*(\d+(?:\.\d+)?)[^}]*\}\s*px\s*\)",
+    r"blur\(\s*\$\{[^}]+\}\s*px\s*\)",
     flags=re.IGNORECASE,
 )
 
 _JS_CONCAT_BLUR_RE = re.compile(
-    r"blur\(\s*['\"]\s*\+[^+;\n]*?\*\s*(\d+(?:\.\d+)?)[^;\n]*?\+\s*['\"]\s*px\s*\)",
+    r"blur\(\s*['\"]\s*\+[^;\n]*?\+\s*['\"]\s*px\s*\)",
     flags=re.IGNORECASE,
 )
 
@@ -451,6 +456,83 @@ _EXISTING_THEME_STYLE_RE = re.compile(
     r"<style\b[^>]*(?:id=[\"']cinema-theme-override[\"']|data-motion-theme=[\"']1[\"'])[^>]*>[\s\S]*?</style>\s*",
     flags=re.IGNORECASE,
 )
+
+_EXISTING_V498_HOLD_SCRIPT_RE = re.compile(
+    r"<script\b[^>]*id=[\"']cinema-v498-flat-hold[\"'][^>]*>[\s\S]*?</script>\s*",
+    flags=re.IGNORECASE,
+)
+
+_V498_FLAT_HOLD_SCRIPT = """<script id="cinema-v498-flat-hold" data-v498-flat-2d="1">
+(function(){
+  if (window.__v498FlatHoldInstalled) return;
+  window.__v498FlatHoldInstalled = true;
+  function flattenTransformStr(tf) {
+    if (!tf || tf === 'none') return tf;
+    var out = String(tf)
+      .replace(/perspective\\([^)]*\\)/gi, '')
+      .replace(/rotate(?:X|Y|Z)\\([^)]*\\)/gi, '')
+      .replace(/rotate3d\\([^)]*\\)/gi, '')
+      .replace(/skew(?:X|Y)?\\([^)]*\\)/gi, '')
+      .replace(/\\s{2,}/g, ' ')
+      .trim();
+    return out || 'none';
+  }
+  function stripNonBackdropBlur(fl) {
+    if (!fl || fl === 'none' || !/blur\\s*\\(/i.test(fl)) return fl;
+    var out = String(fl).replace(/blur\\(\\s*[^)]*\\)/gi, 'blur(0px)').trim();
+    return out || 'none';
+  }
+  function enforceV498FlatAndAlive(t, dur) {
+    try {
+      var nodes = document.querySelectorAll('*');
+      var nearEnd = (typeof dur === 'number' && dur > 0 && typeof t === 'number' && t >= Math.max(0.5, dur * 0.72));
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!el || !el.style) continue;
+        var st = el.style;
+        if (st.perspective && st.perspective !== 'none') st.perspective = 'none';
+        if (st.transformStyle && st.transformStyle !== 'flat') st.transformStyle = 'flat';
+        if (st.transform && /(?:perspective|rotate[XYZ]|rotate3d|skew)/i.test(st.transform)) {
+          st.transform = flattenTransformStr(st.transform);
+        }
+        if (st.filter && /blur\\s*\\(/i.test(st.filter)) {
+          st.filter = stripNonBackdropBlur(st.filter);
+        }
+        if (nearEnd) {
+          var cls = String(el.className || '');
+          var tag = (el.tagName || '').toLowerCase();
+          var isPrimary = (
+            tag === 'main' || tag === 'section' || tag === 'article' ||
+            /(?:^|\\s)(?:cv5-stage|stage|scene|doc-card|card|cv5-editorial-card|cv6-depth-card|content|wrapper|panel|callout-card|info-card|layout-grid|main-layout)(?:\\s|$)/i.test(cls) ||
+            el.id === 'stage' || el.id === 'scene'
+          );
+          if (isPrimary) {
+            var op = parseFloat(st.opacity);
+            if (!isNaN(op) && op < 0.92) {
+              st.opacity = '1';
+            }
+          }
+        }
+      }
+    } catch (_e) {}
+  }
+  function wrapSetTime() {
+    if (typeof window.setTime !== 'function' || window.setTime.__v498Wrapped) return;
+    var orig = window.setTime;
+    var wrapped = function(t, duration) {
+      var res = orig.apply(this, arguments);
+      enforceV498FlatAndAlive(Number(t) || 0, Number(duration) || 0);
+      return res;
+    };
+    wrapped.__v498Wrapped = true;
+    window.setTime = wrapped;
+  }
+  wrapSetTime();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', wrapSetTime);
+  }
+})();
+</script>"""
 
 
 def _is_protected_brand_html(html_text: str, template_name: str = "") -> bool:
@@ -491,7 +573,7 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
         f'  --cv5-ink-primary: {pal["ink"]};\n'
         f'  --cv5-ink-muted: {pal["muted"]};\n'
         "}\n"
-        "/* Motion Engine v6.1 + v4.9.6 4-Edge Broadcast Safe-Box & Label Spacing Shield */\n"
+        "/* Motion Engine v6.1 + v4.9.8 Flat 2D Sharpness & 4-Edge Broadcast Safe-Box Shield */\n"
         "*, *::before, *::after { box-sizing: border-box; }\n"
         ":root {\n"
         "  --safe-pad-top: 52px;\n"
@@ -511,17 +593,19 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
         "  max-height: 100vh;\n"
         "  box-sizing: border-box;\n"
         "}\n"
-        '.stage, .cv5-stage, #stage, .scene, main, section, [class*="grid"], [class*="panel"], [class*="card"], [class*="col"] {\n'
+        '.stage, .cv5-stage, .cv6-3d-stage, #stage, .scene, main, section, [class*="grid"], [class*="panel"], [class*="card"], [class*="col"] {\n'
         "  min-width: 0;\n"
         "  max-width: 100%;\n"
         "  box-sizing: border-box;\n"
         "  overflow-wrap: break-word;\n"
         "  word-wrap: break-word;\n"
         "}\n"
-        ".stage, .cv5-stage, #stage, .scene {\n"
+        ".stage, .cv5-stage, .cv6-3d-stage, #stage, .scene {\n"
         "  overflow: hidden !important;\n"
         "  max-width: 1920px;\n"
         "  max-height: 1080px;\n"
+        "  perspective: none !important;\n"
+        "  transform-style: flat !important;\n"
         "}\n"
         "/* 4-Edge Broadcast Safe-Box padding for primary foreground layout wrappers */\n"
         '.cv5-safe-box, .safe-frame, .layout-grid, .content-grid, .main-layout, .editorial-shell {\n'
@@ -557,13 +641,13 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
         "  column-gap: max(12px, 0.8vw);\n"
         "  row-gap: 6px;\n"
         "}\n"
-        ".cv5-rack-fg { filter: none !important; }\n"
+        ".cv5-rack-fg, .cv5-rack-bg { filter: none !important; }\n"
         "</style>"
     )
 
 
 def build_motion_theme_override_style(theme_id: Any = None) -> str:
-    """Returns `<style id="cinema-theme-override" ...>` with theme tokens + v4.9.6 4-edge safe-box shield."""
+    """Returns `<style id="cinema-theme-override" ...>` with theme tokens + v4.9.8 flat 2D & safe-box shield."""
     return build_motion_theme_css(theme_id, style_id="cinema-theme-override")
 
 
@@ -571,85 +655,110 @@ _EXCESSIVE_SCALE_RE = re.compile(
     r"(\bscale(?:3d|X|Y)?\s*\(\s*)(\d+(?:\.\d+)?)(\s*(?:,\s*\d+(?:\.\d+)?)*\s*\))",
     flags=re.IGNORECASE,
 )
-_EXCESSIVE_ROTATE_3D_RE = re.compile(
-    r"(\brotate(?:X|Y)\s*\(\s*)(-?\d+(?:\.\d+)?)(\s*deg\s*\))",
+_PERSPECTIVE_PROP_RE = re.compile(
+    r"(\bperspective\s*:\s*)(?!none\b)([^;}\n]+)",
+    flags=re.IGNORECASE,
+)
+_TRANSFORM_STYLE_3D_RE = re.compile(
+    r"(\btransform-style\s*:\s*)preserve-3d\b",
+    flags=re.IGNORECASE,
+)
+_PERSPECTIVE_FN_RE = re.compile(
+    r"\bperspective\(\s*(?:\$\{[^}]*\}|['\"]\s*\+[^;\n]*?\+\s*['\"]|[^()]+)\s*\)\s*",
+    flags=re.IGNORECASE,
+)
+_ROTATE_3D_AXIS_FN_RE = re.compile(
+    r"\b(rotate(?:X|Y|Z))\(\s*(?:\$\{[^}]*\}[^()]*|['\"]\s*\+[^;\n]*?\+\s*['\"][^()]*|[^()]+)\s*\)",
+    flags=re.IGNORECASE,
+)
+_ROTATE_3D_TUPLE_FN_RE = re.compile(
+    r"\brotate3d\(\s*(?:\$\{[^}]*\}[^()]*|[^()]+)\s*\)",
+    flags=re.IGNORECASE,
+)
+_SKEW_FN_RE = re.compile(
+    r"\b(skew(?:X|Y)?)\(\s*(?:\$\{[^}]*\}[^()]*|['\"]\s*\+[^;\n]*?\+\s*['\"][^()]*|[^()]+)\s*\)",
     flags=re.IGNORECASE,
 )
 
 
 def _clamp_excessive_3d_tilt_and_scale(html_text: str) -> str:
     """
-    v4.9.6: Caps extreme foreground CSS scale(>1.05) and 3D tilt(|rotateX/Y|>6deg) on
-    non-background rules so headers/cards never fly past y=0 or viewport edges.
-    Preserves background/backdrop/ambient photo layers untouched.
+    v4.9.8 Flat 2D Broadcast Shield:
+    - Eliminates ALL 3D perspective(...), perspective:, transform-style: preserve-3d,
+      rotateX/Y/Z(...), rotate3d(...) and skew/skewX/skewY(...) warps -> flat 2D (0deg / none).
+    - Caps extreme foreground CSS scale(>1.045) to 1.04 while keeping background Ken Burns untouched.
     """
     lines = html_text.splitlines(keepends=True)
     out_lines: list[str] = []
     for idx, line in enumerate(lines):
-        if not re.search(r"scale|rotate[XY]", line, flags=re.IGNORECASE):
-            out_lines.append(line)
-            continue
-        raw_ctx = (
-            (lines[idx - 2] if idx >= 2 else "")
-            + " "
-            + (lines[idx - 1] if idx >= 1 else "")
-            + " "
-            + line
+        has_3d = bool(
+            re.search(
+                r"perspective|preserve-3d|rotate(?:[XYZ]|3d)\s*\(|skew(?:[XY])?\s*\(",
+                line,
+                flags=re.IGNORECASE,
+            )
         )
-        # Keep only the current CSS rule block (never let a preceding closed rule bleed in)
-        last_close = raw_ctx.rfind("}", 0, max(0, len(raw_ctx) - len(line)))
-        ctx = raw_ctx[last_close + 1 :] if last_close >= 0 else raw_ctx
-        if _AMBIENT_BLUR_EXEMPT_RE.search(ctx) or re.search(
-            r"backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|ken-burns|parallax-bg",
-            ctx,
-            flags=re.IGNORECASE,
-        ):
+        has_scale = bool(re.search(r"\bscale(?:3d|X|Y)?\s*\(", line, flags=re.IGNORECASE))
+        if not has_3d and not has_scale:
             out_lines.append(line)
             continue
 
-        def _cap_scale(m: re.Match[str]) -> str:
-            try:
-                val = float(m.group(2))
-            except ValueError:
-                return m.group(0)
-            if val > 1.045:
-                return f"{m.group(1)}1.04{m.group(3)}"
-            return m.group(0)
+        updated = line
+        if has_3d:
+            updated = _PERSPECTIVE_PROP_RE.sub(r"\g<1>none", updated)
+            updated = _TRANSFORM_STYLE_3D_RE.sub(r"\g<1>flat", updated)
+            updated = _PERSPECTIVE_FN_RE.sub("", updated)
+            updated = _ROTATE_3D_AXIS_FN_RE.sub(r"\g<1>(0deg)", updated)
+            updated = _ROTATE_3D_TUPLE_FN_RE.sub("rotate3d(0, 0, 1, 0deg)", updated)
+            updated = _SKEW_FN_RE.sub(r"\g<1>(0deg)", updated)
 
-        def _cap_rot(m: re.Match[str]) -> str:
-            try:
-                deg = float(m.group(2))
-            except ValueError:
-                return m.group(0)
-            if abs(deg) > 6.0:
-                clamped = 6.0 if deg > 0 else -6.0
-                return f"{m.group(1)}{clamped:g}{m.group(3)}"
-            return m.group(0)
+        if has_scale:
+            raw_ctx = (
+                (lines[idx - 2] if idx >= 2 else "")
+                + " "
+                + (lines[idx - 1] if idx >= 1 else "")
+                + " "
+                + line
+            )
+            last_close = raw_ctx.rfind("}", 0, max(0, len(raw_ctx) - len(line)))
+            ctx = raw_ctx[last_close + 1 :] if last_close >= 0 else raw_ctx
+            if not (
+                _AMBIENT_BLUR_EXEMPT_RE.search(ctx)
+                or re.search(
+                    r"backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|ken-burns|parallax-bg",
+                    ctx,
+                    flags=re.IGNORECASE,
+                )
+            ):
+                def _cap_scale(m: re.Match[str]) -> str:
+                    try:
+                        val = float(m.group(2))
+                    except ValueError:
+                        return m.group(0)
+                    if val > 1.045:
+                        return f"{m.group(1)}1.04{m.group(3)}"
+                    return m.group(0)
 
-        updated = _EXCESSIVE_SCALE_RE.sub(_cap_scale, line)
-        updated = _EXCESSIVE_ROTATE_3D_RE.sub(_cap_rot, updated)
+                updated = _EXCESSIVE_SCALE_RE.sub(_cap_scale, updated)
+
         out_lines.append(updated)
     return "".join(out_lines)
 
 
 def _sharpen_heavy_entrance_blur(html_text: str) -> str:
-    """Reduces heavy foreground entrance blur(>4px) to 0px while preserving backdrop-filter & ambient layers."""
+    """v4.9.8: Zeroes ALL non-backdrop filter: blur(>0px) & dynamic JS blur() to 0px while preserving backdrop-filter."""
     lines = html_text.splitlines(keepends=True)
     out_lines: list[str] = []
 
-    for idx, line in enumerate(lines):
+    for line in lines:
         if not re.search(r"blur\s*\(|data-rack-max-blur", line, flags=re.IGNORECASE):
             out_lines.append(line)
             continue
 
-        prev_ctx = (
-            (lines[idx - 2] if idx >= 2 else "")
-            + " "
-            + (lines[idx - 1] if idx >= 1 else "")
-            + " "
-            + line
-        )
-        if _AMBIENT_BLUR_EXEMPT_RE.search(prev_ctx):
+        # Strictly preserve glassmorphism backdrop-filter / -webkit-backdrop-filter / style.backdropFilter
+        if re.search(r"(?:backdrop-filter|backdropFilter)\b", line, flags=re.IGNORECASE) and not re.search(
+            r"(?<!backdrop-)\bfilter\s*[:=]", line, flags=re.IGNORECASE
+        ):
             out_lines.append(line)
             continue
 
@@ -660,27 +769,23 @@ def _sharpen_heavy_entrance_blur(html_text: str) -> str:
                 px = float(m.group(2))
             except ValueError:
                 return m.group(0)
-            return f"{m.group(1)}0{m.group(3)}" if px > 4.0 else m.group(0)
+            return f"{m.group(1)}0{m.group(3)}" if px > 0.0 else m.group(0)
 
         updated = _STATIC_FILTER_BLUR_RE.sub(_repl_static, updated)
 
-        def _repl_js_dynamic(m: re.Match[str]) -> str:
-            try:
-                px = float(m.group(1))
-            except ValueError:
-                return m.group(0)
-            return "blur(0px)" if px > 4.0 else m.group(0)
+        # Also catch bare JS blur(Npx) assignments (e.g. `el.style.filter = 'blur(8px)'` or multi-line filter values)
+        if not re.search(r"(?:backdrop-filter|backdropFilter)\b", updated, flags=re.IGNORECASE):
+            updated = _INLINE_ANY_BLUR_RE.sub(_repl_static, updated)
+            updated = _JS_TEMPLATE_BLUR_RE.sub("blur(0px)", updated)
+            updated = _JS_CONCAT_BLUR_RE.sub("blur(0px)", updated)
 
-        updated = _JS_TEMPLATE_BLUR_RE.sub(_repl_js_dynamic, updated)
-        updated = _JS_CONCAT_BLUR_RE.sub(_repl_js_dynamic, updated)
-
-        if re.search(r'data-rack-focus\s*=\s*["\']fg["\']', updated, flags=re.IGNORECASE):
+        if re.search(r"data-rack-max-blur\s*=", updated, flags=re.IGNORECASE):
             def _repl_rack(m: re.Match[str]) -> str:
                 try:
                     px = float(m.group(2))
                 except ValueError:
                     return m.group(0)
-                return f'{m.group(1)}0{m.group(3)}' if px > 4.0 else m.group(0)
+                return f"{m.group(1)}0{m.group(3)}" if px > 0.0 else m.group(0)
 
             updated = re.sub(
                 r'(data-rack-max-blur\s*=\s*["\'])(\d+(?:\.\d+)?)(["\'])',
@@ -694,6 +799,19 @@ def _sharpen_heavy_entrance_blur(html_text: str) -> str:
     return "".join(out_lines)
 
 
+def _prevent_early_fadeout_exit(html_text: str) -> str:
+    """
+    v4.9.8 Anti-Dead-Frame Shield:
+    Injects deterministic flat-2D & end-of-scene visibility hold script so custom_html scenes
+    never fade out their main cards to a blank dark/brown screen before t = duration.
+    """
+    out = _EXISTING_V498_HOLD_SCRIPT_RE.sub("", html_text)
+    body_close = re.search(r"</body\s*>", out, flags=re.IGNORECASE)
+    if body_close:
+        return out[: body_close.start()] + "\n" + _V498_FLAT_HOLD_SCRIPT + "\n" + out[body_close.start() :]
+    return out + "\n" + _V498_FLAT_HOLD_SCRIPT
+
+
 def retheme_and_sharpen_custom_html(
     html_text: str,
     theme_id: Any = None,
@@ -701,13 +819,15 @@ def retheme_and_sharpen_custom_html(
     template_name: str = "",
 ) -> str:
     """
-    Belgesel Stüdyosu v4.9.3 — 0-LLM deterministic theme + 0px sharp-opening converter for custom_html scenes.
+    Belgesel Stüdyosu v4.9.8 — 0-LLM deterministic Broadcast Theme + Flat 2D (0deg) + 0px Sharpness
+    + Anti-Dead-Frame converter for custom_html scenes.
     - Strictly leaves brand_intro.html / brand_outro.html / youtube_cta_overlay.html completely untouched.
     - Remaps hardcoded legacy gold/amber & dark navy/obsidian hex + rgba() colors to the selected broadcast theme
       (preserving readable light ink colors like #F4EEE1 / #F8FAFC and DOM structure).
     - Supports clean round-trip switching across all 5 broadcast themes in a single pass.
-    - Sharpen heavy foreground entrance filter: blur(>4px) declarations and dynamic JS blur interpolations to 0px.
-    - Injects/replaces `<style id="cinema-theme-override" data-motion-theme="1" data-theme-id="...">`.
+    - Flattens ALL perspective/rotateX/rotateY/rotateZ/skew warps to flat 2D (0deg) and zeroes ALL
+      non-backdrop filter: blur(>0px) declarations and dynamic JS blur interpolations to 0px.
+    - Injects/replaces `<style id="cinema-theme-override">` and `<script id="cinema-v498-flat-hold">`.
     """
     if not html_text or not isinstance(html_text, str):
         return html_text
@@ -723,6 +843,7 @@ def retheme_and_sharpen_custom_html(
 
     # Remove any previous injected override block before remapping so theme switches stay clean & idempotent
     out = _EXISTING_THEME_STYLE_RE.sub("", html_text)
+    out = _EXISTING_V498_HOLD_SCRIPT_RE.sub("", out)
 
     # Build single-pass hex & rgb lookup tables
     hex_map: dict[str, str] = {}
@@ -808,11 +929,12 @@ def retheme_and_sharpen_custom_html(
 
         out = _RGB_CALL_RE.sub(_repl_rgb, out)
 
-    # Sharpen heavy entrance blur(>4px) -> 0px & cap excessive 3D tilt/scale
+    # v4.9.8: Zero all non-backdrop blur(>0px), flatten all 3D perspective/rotate/skew to 0deg, hold end visibility
     out = _sharpen_heavy_entrance_blur(out)
     out = _clamp_excessive_3d_tilt_and_scale(out)
+    out = _prevent_early_fadeout_exit(out)
 
-    # Inject `<style id="cinema-theme-override">` with full theme variables + v4.9.4 overflow shield
+    # Inject `<style id="cinema-theme-override">` with full theme variables + v4.9.8 flat 2D & safe-box shield
     override_style = build_motion_theme_override_style(target_id)
     head_close = re.search(r"</head\s*>", out, flags=re.IGNORECASE)
     if head_close:
@@ -825,4 +947,5 @@ def retheme_and_sharpen_custom_html(
             out = override_style + "\n" + out
 
     return out
+
 

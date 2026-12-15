@@ -51,7 +51,7 @@
   }
   .stage.hl-var-1 .source-diamond { background: #B8721E; }
   .stage.hl-var-1.theme-archive_light .source-label { color: #7C4B10; }
-  .stage.hl-var-1 .doc-paper-fibers { transform: skewY(-0.6deg); }
+  .stage.hl-var-1 .doc-paper-fibers { opacity: 0.28; }
 
   .stage.hl-var-2.theme-archive_light {
     background:
@@ -231,11 +231,10 @@
     z-index: 20;
   }
 
-  /* Camera depth wrapper */
+  /* Flat 2D crisp broadcast wrapper (v4.9.8: zero perspective/rotate/skew) */
   .doc-camera {
     position: relative;
     z-index: 10;
-    perspective: 1600px;
     will-change: transform, opacity;
   }
 
@@ -249,6 +248,7 @@
     display: flex;
     flex-direction: column;
     justify-content: center;
+    text-align: left;
     overflow: hidden;
   }
 
@@ -344,12 +344,13 @@
     background: linear-gradient(90deg, rgba(148, 95, 18, 0.85) 0%, rgba(148, 95, 18, 0.28) 48%, transparent 100%);
   }
 
-  /* Excerpt Body */
+  /* Excerpt Body — strictly left-aligned natural inline book flow (never justify / space-between) */
   .doc-body {
     position: relative;
     z-index: 2;
-    display: flex;
-    align-items: center;
+    display: block;
+    width: 100%;
+    text-align: left;
   }
 
   .quote-mark {
@@ -368,30 +369,38 @@
 
   .excerpt-text {
     position: relative;
+    display: block;
+    width: 100%;
+    text-align: left !important;
     font-size: 46px;
     line-height: 1.58;
     letter-spacing: 0.005em;
     font-weight: 400;
-    word-spacing: 0.03em;
+    word-spacing: normal;
+    white-space: normal;
+    overflow-wrap: normal;
+    word-break: normal;
   }
 
-  /* Kinetic word-by-word unit */
+  /* Kinetic word-by-word unit — natural inline-block capsule, zero horizontal scattering */
   .kw {
     display: inline-block;
+    white-space: nowrap;
+    vertical-align: baseline;
     opacity: 0;
-    transform: translate3d(0, 14px, 0);
-    will-change: transform, opacity, filter;
+    transform: translate3d(0, 12px, 0);
+    will-change: transform, opacity;
   }
 
-  /* Continuous single-stroke hand-brushed felt-tip highlighter ribbon (scaleX + glowing leading tip) */
+  /* Continuous single-stroke hand-brushed felt-tip highlighter ribbon (zero negative margin gap) */
   .hl-phrase {
     --hl-p: 0;
     --hl-tip-op: 0;
     position: relative;
     display: inline;
-    padding: 2px 10px 4px 10px;
-    margin: 0 -6px;
-    border-radius: 9px 4px 10px 5px;
+    padding: 2px 5px 3px 5px;
+    margin: 0;
+    border-radius: 6px 4px 6px 4px;
     -webkit-box-decoration-break: clone;
     box-decoration-break: clone;
     background-repeat: no-repeat;
@@ -442,7 +451,7 @@
     text-shadow: 0 1px 10px rgba(255, 232, 148, 0.46);
   }
 
-  /* Moving amber felt-tip glowing pen nib spark inside active highlight phrase */
+  /* Moving amber felt-tip glowing pen nib spark inside active highlight phrase (0px blur, pure radial gradient) */
   .hl-tip-glow {
     position: absolute;
     top: 52%;
@@ -453,8 +462,7 @@
     border-radius: 50%;
     pointer-events: none;
     opacity: var(--hl-tip-op);
-    background: radial-gradient(circle, rgba(255, 246, 192, 0.95) 0%, rgba(248, 198, 66, 0.55) 45%, transparent 74%);
-    filter: blur(3px);
+    background: radial-gradient(circle, rgba(255, 246, 192, 0.90) 0%, rgba(248, 198, 66, 0.42) 45%, transparent 74%);
     mix-blend-mode: screen;
   }
 
@@ -489,8 +497,16 @@
 
   .kw-punct {
     display: inline;
+    white-space: nowrap;
+    margin-left: 0;
+    padding-left: 0;
     opacity: 0;
     will-change: opacity;
+  }
+
+  .kw-hl-tail {
+    display: inline;
+    white-space: nowrap;
   }
 </style>
 </head>
@@ -952,32 +968,46 @@
     return ranges;
   }
 
-  function buildKineticWordDom(excerptEl, text, rawHighlights) {
+  function normalizeExcerptPunctuation(rawText) {
+    return String(rawText || "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/\s+([.,!?;:»)\]])/g, "$1")
+      .replace(/([«(\[])\s+/g, "$1")
+      .trim();
+  }
+
+  function buildKineticWordDom(excerptEl, rawText, rawHighlights) {
     excerptEl.innerHTML = "";
     wordItems = [];
     hlGroups = [];
 
+    const text = normalizeExcerptPunctuation(rawText);
     if (!text) return;
 
     const ranges = findHighlightRanges(text, rawHighlights);
     let wordCounter = 0;
 
     function appendSegmentTokens(segmentText, containerEl, inHighlight, groupObj) {
+      // Collapse multi-space runs and split into natural single spaces + non-space tokens
+      const normalized = segmentText.replace(/\s+/g, " ");
       const tokenRe = /(\S+|\s+)/g;
       let match;
-      while ((match = tokenRe.exec(segmentText)) !== null) {
+      while ((match = tokenRe.exec(normalized)) !== null) {
         const token = match[0];
         if (/^\s+$/.test(token)) {
-          if (inHighlight) {
-            // Plain space text node inside .hl-phrase guarantees a seamless unbroken marker ribbon
-            containerEl.appendChild(document.createTextNode(" "));
-          } else {
-            const sp = document.createElement("span");
-            sp.className = "kw-space";
-            sp.textContent = " ";
-            containerEl.appendChild(sp);
-          }
+          // Plain single space text node guarantees crisp left-aligned editorial line wrapping
+          containerEl.appendChild(document.createTextNode(" "));
           continue;
+        }
+        // Attach standalone stray punctuation directly to the previous word capsule so it NEVER orphans
+        if (/^[.,!?;:"”'’»)\]]+$/.test(token) && wordItems.length > 0 && !inHighlight) {
+          const prevItem = wordItems[wordItems.length - 1];
+          if (prevItem && prevItem.el && !prevItem.isPunct) {
+            prevItem.el.textContent += token;
+            prevItem.charLen += token.length;
+            continue;
+          }
         }
         const span = document.createElement("span");
         span.className = inHighlight ? "kw kw-in-hl" : "kw";
@@ -1014,19 +1044,20 @@
       tipGlow.className = "hl-tip-glow";
       tipGlow.setAttribute("aria-hidden", "true");
       hlSpan.appendChild(tipGlow);
-      excerptEl.appendChild(hlSpan);
-      if (grp.words.length > 0) {
-        hlGroups.push(grp);
-      }
+
       cursor = r.end;
 
-      // Glue immediately-following punctuation (e.g. "." or "," with no space) via Word Joiner so it NEVER orphans onto a new line
+      // Glue immediately-following punctuation (.,!?;:) directly to the final word without gap or line-wrap
       const punctMatch = text.slice(cursor).match(/^[.,!?;:"”'’»)\]]+/);
       if (punctMatch) {
+        const tailWrap = document.createElement("span");
+        tailWrap.className = "kw-hl-tail";
+        tailWrap.appendChild(hlSpan);
         const pSpan = document.createElement("span");
         pSpan.className = "kw-punct";
         pSpan.textContent = "\u2060" + punctMatch[0];
-        excerptEl.appendChild(pSpan);
+        tailWrap.appendChild(pSpan);
+        excerptEl.appendChild(tailWrap);
         const anchorIdx = Math.max(0, wordCounter - 1);
         wordItems.push({
           el: pSpan,
@@ -1035,6 +1066,11 @@
           charLen: punctMatch[0].length
         });
         cursor += punctMatch[0].length;
+      } else {
+        excerptEl.appendChild(hlSpan);
+      }
+      if (grp.words.length > 0) {
+        hlGroups.push(grp);
       }
     }
 
@@ -1193,20 +1229,20 @@
       glow.style.transform = `translate3d(${gx.toFixed(2)}px, ${gy.toFixed(2)}px, 0) scale(${(1 + 0.09 * p).toFixed(4)})`;
     }
 
-    // 2. CinemaV6 3D Document Camera Sweep (perspective(1400px) + tilted archival parchment sweep)
+    // 2. CinemaV6 Flat 2D Broadcast Document Camera Sweep (v4.9.8: 0deg flat 2D, razor sharp)
     const entryP = v6 ? v6.beat(time, 0, Math.min(0.65, dur * 0.16), "expo") : easeOutCubic(clamp01(time / Math.min(0.60, dur * 0.15)));
     const camEl = document.getElementById("docCamera");
     camEl.style.opacity = entryP.toFixed(4);
     if (v6 && typeof v6.camera3D === "function") {
-      const cam = v6.camera3D(null, time, "doc_sweep", 0.88, dur);
-      const liftY = (1 - entryP) * 24;
+      const cam = v6.camera3D(null, time, "doc_sweep", 0.72, dur);
+      const liftY = (1 - entryP) * 18;
+      const flatScale = Math.max(1.0, Math.min(1.018, cam.scale));
       camEl.style.transform =
-        `perspective(1400px) translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + liftY).toFixed(2)}px, ${cam.tz.toFixed(2)}px) ` +
-        `rotateX(${cam.rx.toFixed(3)}deg) rotateY(${cam.ry.toFixed(3)}deg) rotateZ(${cam.rz.toFixed(3)}deg) ` +
-        `scale(${(cam.scale * 0.96).toFixed(5)})`;
+        `translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + liftY).toFixed(2)}px, 0px) ` +
+        `scale(${flatScale.toFixed(5)})`;
     } else {
-      const camScale = 1.0 + 0.04 * easeInOutCubic(p);
-      camEl.style.transform = `perspective(1400px) translate3d(0, ${((1 - entryP) * 18 - 6 * p).toFixed(2)}px, 0) rotateX(4deg) rotateY(-2deg) scale(${camScale.toFixed(5)})`;
+      const camScale = 1.0 + 0.016 * easeInOutCubic(p);
+      camEl.style.transform = `translate3d(0px, ${((1 - entryP) * 18 - 4 * p).toFixed(2)}px, 0px) scale(${camScale.toFixed(5)})`;
     }
 
     // 3. Source label & golden rule reveal (Act 1)

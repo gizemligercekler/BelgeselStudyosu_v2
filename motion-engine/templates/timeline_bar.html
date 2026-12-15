@@ -612,12 +612,10 @@
 
     const panX = Math.max(-290, Math.min(290, (960 - targetX) * 0.42 * ((camScale - 1.0) / 0.22))) + Math.sin(time * 0.4) * 3.5;
     const panY = targetYOffset * ((camScale - 1.0) / 0.22) + Math.cos(time * 0.35) * 2.5;
-    const rotY = Math.sin(p * Math.PI * 1.4) * 1.35;
-    const rotX = Math.cos(p * Math.PI) * 0.85;
     const tlCanvas = document.getElementById("timelineCanvas");
     if (tlCanvas) {
       tlCanvas.style.transform =
-        `perspective(1400px) translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) rotateX(${rotX.toFixed(3)}deg) rotateY(${rotY.toFixed(3)}deg) scale(${camScale.toFixed(5)})`;
+        `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0px) scale(${camScale.toFixed(5)})`;
     }
 
     const badge = document.getElementById("spanBadge");

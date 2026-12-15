@@ -23,16 +23,14 @@
     height: 1080px;
     overflow: hidden;
     background: var(--theme-bg, #05080F);
-    perspective: 1450px;
   }
 
-  /* 2.5D CSS 3D Depth Stage */
+  /* Flat 2D Parallax Camera Rig */
   .depth-rig {
     position: absolute;
     inset: -70px;
     width: 2060px;
     height: 1220px;
-    transform-style: preserve-3d;
     transform-origin: 50% 50%;
     will-change: transform;
     z-index: 1;
@@ -844,21 +842,20 @@
     const act2 = v6 ? v6.beat(time, dur * 0.25, dur * 0.72, "cubic") : easeInOutCubic(clamp01((p - 0.25) / 0.47));
     const act3 = v6 ? v6.beat(time, dur * 0.72, dur, "sine") : easeInOutCubic(clamp01((p - 0.72) / 0.28));
 
-    // 1. CinemaV6 3D Camera Rig (perspective(1400px) + smooth C1 cosine perspective & push-in)
+    // 1. CinemaV6 Flat 2D Camera Rig (v4.9.8: 0deg flat 2D pan & push-in, zero warp)
     const depthRig = document.getElementById("depthRig");
     if (depthRig) {
       if (v6 && typeof v6.camera3D === "function") {
         const cam = v6.camera3D(null, time, activeCameraPreset, 0.96, dur);
-        const stageScale = cam.scale * (1 + 0.015 * act1 + 0.022 * act3);
-        const actShiftY = (1 - act1) * 10 - act2 * 6;
+        const stageScale = cam.scale * (1.03 + 0.012 * act1 + 0.018 * act3);
+        const actShiftY = (1 - act1) * 8 - act2 * 5;
         depthRig.style.transform =
-          `perspective(1400px) translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + actShiftY).toFixed(2)}px, ${cam.tz.toFixed(2)}px) ` +
-          `rotateX(${cam.rx.toFixed(3)}deg) rotateY(${cam.ry.toFixed(3)}deg) rotateZ(${cam.rz.toFixed(3)}deg) ` +
+          `translate3d(${cam.tx.toFixed(2)}px, ${(cam.ty + actShiftY).toFixed(2)}px, 0px) ` +
           `scale(${stageScale.toFixed(5)})`;
       } else {
-        const scale = 1.07 + 0.085 * ep;
+        const scale = 1.04 + 0.05 * ep;
         depthRig.style.transform =
-          `perspective(1400px) translate3d(${(-24 + 48 * ep).toFixed(2)}px, ${(12 - 22 * ep).toFixed(2)}px, 0) scale(${scale.toFixed(5)})`;
+          `translate3d(${(-20 + 40 * ep).toFixed(2)}px, ${(10 - 18 * ep).toFixed(2)}px, 0px) scale(${scale.toFixed(5)})`;
       }
     }
 

@@ -271,11 +271,10 @@
 
     var quoteBox = document.getElementById("quoteBox");
     if (quoteBox) {
-      var breatheY = Math.sin(p * Math.PI * 2) * 3.0;
+      var breatheY = Math.sin(p * Math.PI * 2) * 2.5;
       quoteBox.style.opacity = clamp01(quoteP).toFixed(3);
       quoteBox.style.transform =
-        "perspective(1200px) translate3d(0, " + (((1 - quoteP) * 26) + breatheY).toFixed(2) + "px, 0) " +
-        "rotateX(" + (0.6 * Math.sin(p * Math.PI * 2)).toFixed(3) + "deg)";
+        "translate3d(0px, " + (((1 - quoteP) * 26) + breatheY).toFixed(2) + "px, 0px)";
     }
 
     var atmoCanvas = document.getElementById("hzAtmoCanvas");

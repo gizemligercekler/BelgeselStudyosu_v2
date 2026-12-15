@@ -521,17 +521,15 @@
       headerEl.style.transform = "translate3d(0, " + ((1 - headerP) * -14).toFixed(2) + "px, 0)";
     }
 
-    // Dinamik 3D rota takip kamerası (pan + zoom + yumuşak 3D nefes)
+    // Dinamik düz 2D rota takip kamerası (pan + zoom, 0° eğim)
     var mapRig = document.getElementById("mapCameraRig");
     if (mapRig) {
       var trackX = (0.5 - routeP) * 44;
       var trackY = (routeP - 0.35) * 26;
-      var trackScale = 1.03 + 0.055 * routeP + 0.008 * Math.sin(p * Math.PI * 2);
-      var rotX = 1.8 - 1.1 * routeP + 0.35 * Math.sin(p * Math.PI * 2);
-      var rotY = -2.2 + 3.4 * routeP;
+      var trackScale = 1.02 + 0.045 * routeP + 0.006 * Math.sin(p * Math.PI * 2);
       mapRig.style.transform =
-        "perspective(1400px) translate3d(" + trackX.toFixed(2) + "px, " + trackY.toFixed(2) + "px, 0) " +
-        "rotateX(" + rotX.toFixed(3) + "deg) rotateY(" + rotY.toFixed(3) + "deg) scale(" + trackScale.toFixed(4) + ")";
+        "translate3d(" + trackX.toFixed(2) + "px, " + trackY.toFixed(2) + "px, 0px) " +
+        "scale(" + trackScale.toFixed(4) + ")";
     }
 
     // Rota çizimi (CinemaV6.drawSvgPath + parlayan uç işaretçisi + maskeli kesikli altın şerit)
@@ -603,15 +601,14 @@
       }
     }
 
-    // Ön katman Türkçe analiz kartı (Perde 2–3 geçişi + yay fiziği + nazik 3D nefes)
+    // Ön katman Türkçe analiz kartı (Perde 2–3 geçişi + düz 2D nefes)
     var cardP = v6 ? v6.beat(p, 0.18, 0.44, v6.springOut) : easeOutCubic(clamp01((p - 0.18) / 0.26));
     var card = document.getElementById("analysisCard");
     if (card) {
-      var breatheY = Math.sin(p * Math.PI * 2) * 3.5;
+      var breatheY = Math.sin(p * Math.PI * 2) * 3.0;
       card.style.opacity = clamp01(cardP).toFixed(3);
       card.style.transform =
-        "perspective(1200px) translate3d(" + ((1 - cardP) * 28).toFixed(2) + "px, " + breatheY.toFixed(2) + "px, 0) " +
-        "rotateY(" + (-1.2 + 0.6 * Math.sin(p * Math.PI * 2)).toFixed(3) + "deg)";
+        "translate3d(" + ((1 - cardP) * 28).toFixed(2) + "px, " + breatheY.toFixed(2) + "px, 0px)";
     }
 
     // Sayısal metriklerde CinemaV6.countUp animasyonu

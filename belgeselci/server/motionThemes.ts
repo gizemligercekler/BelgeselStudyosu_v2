@@ -614,6 +614,81 @@ const AMBIENT_BLUR_EXEMPT_RE =
 const EXISTING_THEME_STYLE_RE =
   /<style\b[^>]*(?:id=["']cinema-theme-override["']|data-motion-theme=["']1["'])[^>]*>[\s\S]*?<\/style>\s*/gi;
 
+const EXISTING_V498_HOLD_SCRIPT_RE =
+  /<script\b[^>]*id=["']cinema-v498-flat-hold["'][^>]*>[\s\S]*?<\/script>\s*/gi;
+
+const V498_FLAT_HOLD_SCRIPT = `<script id="cinema-v498-flat-hold" data-v498-flat-2d="1">
+(function(){
+  if (window.__v498FlatHoldInstalled) return;
+  window.__v498FlatHoldInstalled = true;
+  function flattenTransformStr(tf) {
+    if (!tf || tf === 'none') return tf;
+    var out = String(tf)
+      .replace(/perspective\\([^)]*\\)/gi, '')
+      .replace(/rotate(?:X|Y|Z)\\([^)]*\\)/gi, '')
+      .replace(/rotate3d\\([^)]*\\)/gi, '')
+      .replace(/skew(?:X|Y)?\\([^)]*\\)/gi, '')
+      .replace(/\\s{2,}/g, ' ')
+      .trim();
+    return out || 'none';
+  }
+  function stripNonBackdropBlur(fl) {
+    if (!fl || fl === 'none' || !/blur\\s*\\(/i.test(fl)) return fl;
+    var out = String(fl).replace(/blur\\(\\s*[^)]*\\)/gi, 'blur(0px)').trim();
+    return out || 'none';
+  }
+  function enforceV498FlatAndAlive(t, dur) {
+    try {
+      var nodes = document.querySelectorAll('*');
+      var nearEnd = (typeof dur === 'number' && dur > 0 && typeof t === 'number' && t >= Math.max(0.5, dur * 0.72));
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!el || !el.style) continue;
+        var st = el.style;
+        if (st.perspective && st.perspective !== 'none') st.perspective = 'none';
+        if (st.transformStyle && st.transformStyle !== 'flat') st.transformStyle = 'flat';
+        if (st.transform && /(?:perspective|rotate[XYZ]|rotate3d|skew)/i.test(st.transform)) {
+          st.transform = flattenTransformStr(st.transform);
+        }
+        if (st.filter && /blur\\s*\\(/i.test(st.filter)) {
+          st.filter = stripNonBackdropBlur(st.filter);
+        }
+        if (nearEnd) {
+          var cls = String(el.className || '');
+          var tag = (el.tagName || '').toLowerCase();
+          var isPrimary = (
+            tag === 'main' || tag === 'section' || tag === 'article' ||
+            /(?:^|\\s)(?:cv5-stage|stage|scene|doc-card|card|cv5-editorial-card|cv6-depth-card|content|wrapper|panel|callout-card|info-card|layout-grid|main-layout)(?:\\s|$)/i.test(cls) ||
+            el.id === 'stage' || el.id === 'scene'
+          );
+          if (isPrimary) {
+            var op = parseFloat(st.opacity);
+            if (!isNaN(op) && op < 0.92) {
+              st.opacity = '1';
+            }
+          }
+        }
+      }
+    } catch (_e) {}
+  }
+  function wrapSetTime() {
+    if (typeof window.setTime !== 'function' || window.setTime.__v498Wrapped) return;
+    var orig = window.setTime;
+    var wrapped = function(t, duration) {
+      var res = orig.apply(this, arguments);
+      enforceV498FlatAndAlive(Number(t) || 0, Number(duration) || 0);
+      return res;
+    };
+    wrapped.__v498Wrapped = true;
+    window.setTime = wrapped;
+  }
+  wrapSetTime();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', wrapSetTime);
+  }
+})();
+</script>`;
+
 function isProtectedBrandHtml(htmlText: string, templateName = ''): boolean {
   const base = String(templateName || '')
     .replace(/\\/g, '/')
@@ -658,7 +733,7 @@ export function buildMotionThemeOverrideStyle(
     `  --cv5-ink-primary: ${pal.ink};`,
     `  --cv5-ink-muted: ${pal.muted};`,
     '}',
-    '/* Motion Engine v6.1 + v4.9.6 4-Edge Broadcast Safe-Box & Label Spacing Shield */',
+    '/* Motion Engine v6.1 + v4.9.8 Flat 2D Sharpness & 4-Edge Broadcast Safe-Box Shield */',
     '*, *::before, *::after { box-sizing: border-box; }',
     ':root {',
     '  --safe-pad-top: 52px;',
@@ -678,17 +753,19 @@ export function buildMotionThemeOverrideStyle(
     '  max-height: 100vh;',
     '  box-sizing: border-box;',
     '}',
-    '.stage, .cv5-stage, #stage, .scene, main, section, [class*="grid"], [class*="panel"], [class*="card"], [class*="col"] {',
+    '.stage, .cv5-stage, .cv6-3d-stage, #stage, .scene, main, section, [class*="grid"], [class*="panel"], [class*="card"], [class*="col"] {',
     '  min-width: 0;',
     '  max-width: 100%;',
     '  box-sizing: border-box;',
     '  overflow-wrap: break-word;',
     '  word-wrap: break-word;',
     '}',
-    '.stage, .cv5-stage, #stage, .scene {',
+    '.stage, .cv5-stage, .cv6-3d-stage, #stage, .scene {',
     '  overflow: hidden !important;',
     '  max-width: 1920px;',
     '  max-height: 1080px;',
+    '  perspective: none !important;',
+    '  transform-style: flat !important;',
     '}',
     '/* 4-Edge Broadcast Safe-Box padding for primary foreground layout wrappers */',
     '.cv5-safe-box, .safe-frame, .layout-grid, .content-grid, .main-layout, .editorial-shell {',
@@ -724,7 +801,7 @@ export function buildMotionThemeOverrideStyle(
     '  column-gap: max(12px, 0.8vw);',
     '  row-gap: 6px;',
     '}',
-    '.cv5-rack-fg { filter: none !important; }',
+    '.cv5-rack-fg, .cv5-rack-bg { filter: none !important; }',
     '</style>',
   ].join('\n');
 }
@@ -738,34 +815,51 @@ function clampExcessive3dTiltAndScale(htmlText: string): string {
 
   for (let idx = 0; idx < pureLines.length; idx++) {
     const line = pureLines[idx];
-    if (!/scale|rotate[XY]/i.test(line)) continue;
-    const rawCtx = `${pureLines[idx - 2] || ''} ${pureLines[idx - 1] || ''} ${line}`;
-    const lastClose = rawCtx.lastIndexOf('}', Math.max(0, rawCtx.length - line.length));
-    const ctx = lastClose >= 0 ? rawCtx.slice(lastClose + 1) : rawCtx;
-    if (
-      AMBIENT_BLUR_EXEMPT_RE.test(ctx) ||
-      /backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|ken-burns|parallax-bg/i.test(ctx)
-    ) {
-      continue;
+    const has3d = /perspective|preserve-3d|rotate(?:[XYZ]|3d)\s*\(|skew(?:[XY])?\s*\(/i.test(line);
+    const hasScale = /\bscale(?:3d|X|Y)?\s*\(/i.test(line);
+    if (!has3d && !hasScale) continue;
+
+    let updated = line;
+    if (has3d) {
+      updated = updated
+        .replace(/(\bperspective\s*:\s*)(?!none\b)([^;}\n]+)/gi, '$1none')
+        .replace(/(\btransform-style\s*:\s*)preserve-3d\b/gi, '$1flat')
+        .replace(
+          /\bperspective\(\s*(?:\$\{[^}]*\}|['"]\s*\+[^;\n]*?\+\s*['"]|[^()]+)\s*\)\s*/gi,
+          ''
+        )
+        .replace(
+          /\b(rotate(?:X|Y|Z))\(\s*(?:\$\{[^}]*\}[^()]*|['"]\s*\+[^;\n]*?\+\s*['"][^()]*|[^()]+)\s*\)/gi,
+          '$1(0deg)'
+        )
+        .replace(/\brotate3d\(\s*(?:\$\{[^}]*\}[^()]*|[^()]+)\s*\)/gi, 'rotate3d(0, 0, 1, 0deg)')
+        .replace(
+          /\b(skew(?:X|Y)?)\(\s*(?:\$\{[^}]*\}[^()]*|['"]\s*\+[^;\n]*?\+\s*['"][^()]*|[^()]+)\s*\)/gi,
+          '$1(0deg)'
+        );
     }
 
-    let updated = line.replace(
-      /(\bscale(?:3d|X|Y)?\s*\(\s*)(\d+(?:\.\d+)?)(\s*(?:,\s*\d+(?:\.\d+)?)*\s*\))/gi,
-      (full, pre: string, numStr: string, suf: string) => {
-        const val = Number.parseFloat(numStr);
-        return Number.isFinite(val) && val > 1.045 ? `${pre}1.04${suf}` : full;
+    if (hasScale) {
+      const rawCtx = `${pureLines[idx - 2] || ''} ${pureLines[idx - 1] || ''} ${line}`;
+      const lastClose = rawCtx.lastIndexOf('}', Math.max(0, rawCtx.length - line.length));
+      const ctx = lastClose >= 0 ? rawCtx.slice(lastClose + 1) : rawCtx;
+      if (
+        !(
+          AMBIENT_BLUR_EXEMPT_RE.test(ctx) ||
+          /backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|ken-burns|parallax-bg/i.test(
+            ctx
+          )
+        )
+      ) {
+        updated = updated.replace(
+          /(\bscale(?:3d|X|Y)?\s*\(\s*)(\d+(?:\.\d+)?)(\s*(?:,\s*\d+(?:\.\d+)?)*\s*\))/gi,
+          (full, pre: string, numStr: string, suf: string) => {
+            const val = Number.parseFloat(numStr);
+            return Number.isFinite(val) && val > 1.045 ? `${pre}1.04${suf}` : full;
+          }
+        );
       }
-    );
-
-    updated = updated.replace(
-      /(\brotate(?:X|Y)\s*\(\s*)(-?\d+(?:\.\d+)?)(\s*deg\s*\))/gi,
-      (full, pre: string, numStr: string, suf: string) => {
-        const deg = Number.parseFloat(numStr);
-        if (!Number.isFinite(deg) || Math.abs(deg) <= 6.0) return full;
-        const clamped = deg > 0 ? 6 : -6;
-        return `${pre}${clamped}${suf}`;
-      }
-    );
+    }
 
     lines[idx * 2] = updated;
   }
@@ -775,7 +869,6 @@ function clampExcessive3dTiltAndScale(htmlText: string): string {
 
 function sharpenHeavyEntranceBlur(htmlText: string): string {
   const lines = htmlText.split(/(\r?\n)/);
-  // lines contains alternating [lineText, lineBreak, lineText, ...]
   const pureLines: string[] = [];
   for (let i = 0; i < lines.length; i += 2) {
     pureLines.push(lines[i] ?? '');
@@ -784,39 +877,44 @@ function sharpenHeavyEntranceBlur(htmlText: string): string {
   for (let idx = 0; idx < pureLines.length; idx++) {
     const line = pureLines[idx];
     if (!/blur\s*\(|data-rack-max-blur/i.test(line)) continue;
-    const prevCtx = `${pureLines[idx - 2] || ''} ${pureLines[idx - 1] || ''} ${line}`;
-    if (AMBIENT_BLUR_EXEMPT_RE.test(prevCtx)) continue;
+
+    // Strictly preserve glassmorphism backdrop-filter / -webkit-backdrop-filter / style.backdropFilter
+    if (
+      /(?:backdrop-filter|backdropFilter)\b/i.test(line) &&
+      !/(?<!backdrop-)\bfilter\s*[:=]/i.test(line)
+    ) {
+      continue;
+    }
 
     let updated = line.replace(
       /((?<!backdrop-)filter\s*[:=][^;\n]*?\bblur\(\s*)(\d+(?:\.\d+)?)(\s*px\s*\))/gi,
       (full, prefix: string, numStr: string, suffix: string) => {
         const px = Number.parseFloat(numStr);
-        return Number.isFinite(px) && px > 4 ? `${prefix}0${suffix}` : full;
+        return Number.isFinite(px) && px > 0 ? `${prefix}0${suffix}` : full;
       }
     );
 
-    updated = updated.replace(
-      /blur\(\s*\$\{[^}]*?\*\s*(\d+(?:\.\d+)?)[^}]*\}\s*px\s*\)/gi,
-      (full, numStr: string) => {
-        const px = Number.parseFloat(numStr);
-        return Number.isFinite(px) && px > 4 ? 'blur(0px)' : full;
-      }
-    );
+    if (!/(?:backdrop-filter|backdropFilter)\b/i.test(updated)) {
+      updated = updated.replace(
+        /(\bblur\(\s*)(\d+(?:\.\d+)?)(\s*px\s*\))/gi,
+        (full, prefix: string, numStr: string, suffix: string) => {
+          const px = Number.parseFloat(numStr);
+          return Number.isFinite(px) && px > 0 ? `${prefix}0${suffix}` : full;
+        }
+      );
+      updated = updated.replace(/blur\(\s*\$\{[^}]+\}\s*px\s*\)/gi, 'blur(0px)');
+      updated = updated.replace(
+        /blur\(\s*['"]\s*\+[^;\n]*?\+\s*['"]\s*px\s*\)/gi,
+        'blur(0px)'
+      );
+    }
 
-    updated = updated.replace(
-      /blur\(\s*['"]\s*\+[^+;\n]*?\*\s*(\d+(?:\.\d+)?)[^;\n]*?\+\s*['"]\s*px\s*\)/gi,
-      (full, numStr: string) => {
-        const px = Number.parseFloat(numStr);
-        return Number.isFinite(px) && px > 4 ? 'blur(0px)' : full;
-      }
-    );
-
-    if (/data-rack-focus\s*=\s*["']fg["']/i.test(updated)) {
+    if (/data-rack-max-blur\s*=/i.test(updated)) {
       updated = updated.replace(
         /(data-rack-max-blur\s*=\s*["'])(\d+(?:\.\d+)?)(["'])/gi,
         (full, pre: string, numStr: string, suf: string) => {
           const px = Number.parseFloat(numStr);
-          return Number.isFinite(px) && px > 4 ? `${pre}0${suf}` : full;
+          return Number.isFinite(px) && px > 0 ? `${pre}0${suf}` : full;
         }
       );
     }
@@ -827,9 +925,19 @@ function sharpenHeavyEntranceBlur(htmlText: string): string {
   return lines.join('');
 }
 
+function preventEarlyFadeoutExit(htmlText: string): string {
+  const cleaned = htmlText.replace(EXISTING_V498_HOLD_SCRIPT_RE, '');
+  const bodyCloseMatch = /<\/body\s*>/i.exec(cleaned);
+  if (bodyCloseMatch) {
+    const idx = bodyCloseMatch.index;
+    return `${cleaned.slice(0, idx)}\n${V498_FLAT_HOLD_SCRIPT}\n${cleaned.slice(idx)}`;
+  }
+  return `${cleaned}\n${V498_FLAT_HOLD_SCRIPT}`;
+}
+
 /**
- * Belgesel Stüdyosu v4.9.3 — 0-LLM deterministic Broadcast Theme + 0px Sharp-Opening converter
- * for custom_html scenes (mirrors `motion-engine/motion_themes.py:retheme_and_sharpen_custom_html` 1:1).
+ * Belgesel Stüdyosu v4.9.8 — 0-LLM deterministic Broadcast Theme + Flat 2D (0deg) + 0px Sharpness
+ * + Anti-Dead-Frame converter for custom_html scenes (mirrors `motion-engine/motion_themes.py` 1:1).
  */
 export function rethemeAndSharpenCustomHtml(
   htmlText: string,
@@ -846,7 +954,9 @@ export function rethemeAndSharpenCustomHtml(
   const bgRgb = hexToRgbCsv(pal.bg);
   const surfaceRgb = hexToRgbCsv(pal.surface);
 
-  let out = htmlText.replace(EXISTING_THEME_STYLE_RE, '');
+  let out = htmlText
+    .replace(EXISTING_THEME_STYLE_RE, '')
+    .replace(EXISTING_V498_HOLD_SCRIPT_RE, '');
 
   const hexMap = new Map<string, string>();
   const rgbMap = new Map<string, string>();
@@ -933,6 +1043,7 @@ export function rethemeAndSharpenCustomHtml(
 
   out = sharpenHeavyEntranceBlur(out);
   out = clampExcessive3dTiltAndScale(out);
+  out = preventEarlyFadeoutExit(out);
 
   const overrideStyle = buildMotionThemeOverrideStyle(targetId);
   const headCloseMatch = /<\/head\s*>/i.exec(out);
@@ -951,4 +1062,5 @@ export function rethemeAndSharpenCustomHtml(
 
   return out;
 }
+
 
