@@ -279,7 +279,7 @@ export interface BrandPackagingConfig {
   musicOutroFadeOutSec?: number;
   youtubeCtaEnabled?: boolean;
   motionThemeId?: MotionThemeId;
-  /** v4.9.6: Proje bazlı görsel ruh hali (varsayılan: 'neutral', proje-izole brand_config.json) */
+  /** v4.9.9: Proje bazlı 6 sinematik color grading teması (varsayılan: 'neutral', proje-izole brand_config.json) */
   visualMoodPreset?: VisualMoodPreset;
 }
 
@@ -693,7 +693,7 @@ export interface TimelineScene {
   sfxVolumeDb?: number | null;
   /** v4.8.4: Motion arka plan görseli diskteki animasyon MP4'ten en az 1 sn daha yeniyse true */
   staleMotionBackdrop?: boolean;
-  /** v4.9.6: Sahne bazlı duygu ışığı ('auto' | 'none' | 'tragic_dim' | 'dark_ominous' | 'divine_glow') */
+  /** v4.9.9: Sahne bazlı duygu ışığı ('auto' | 'none' | 'tragic_dim' | 'dark_ominous' | 'divine_glow' | 'sepia_memory') */
   lightingMood?: SceneLightingMood;
 }
 
@@ -942,14 +942,15 @@ export interface RenderedOutputMp4BlackSegment {
   startSec: number;
   endSec: number;
   durationSec: number;
-  kind?: 'transition_black_dip' | 'severe_midclip_blackout';
+  kind?: 'transition_black_dip' | 'severe_midclip_blackout' | 'flat_dead_frame';
   timecodeMmSs?: string;
   boundaryLabel?: string;
   nearestBoundarySec?: number;
+  meanYavg?: number;
 }
 
 export interface RenderedOutputMp4CheckItem {
-  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'pause_budget';
+  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'dead_frames' | 'pause_budget';
   labelTr: string;
   status: 'ok' | 'warn' | 'fail' | 'skipped';
   detailTr: string;
@@ -969,6 +970,7 @@ export interface RenderedOutputMp4Audit {
   blackSegments?: RenderedOutputMp4BlackSegment[];
   transitionBlackDips?: RenderedOutputMp4BlackSegment[];
   severeMidClipBlackouts?: RenderedOutputMp4BlackSegment[];
+  flatDeadSegments?: RenderedOutputMp4BlackSegment[];
   transitionBoundariesSec?: RenderedOutputMp4TransitionBoundary[];
   sourceAudioFile?: string;
   sourceAudioDurationSec?: number;

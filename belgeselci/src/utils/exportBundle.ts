@@ -37,6 +37,7 @@ import {
   resolveSceneMediaType,
 } from './timelineMath';
 import { segmentsToSrt } from './mediaUtils';
+import { normalizeVisualMoodPresetOrUndefined } from './visualMood';
 
 export type ExportStudioFlowSummary = Omit<
   StudioFlowSettings,
@@ -466,7 +467,9 @@ export function buildTimelineJson(
   return {
     schemaVersion: '2.0',
     ...(motionThemeId ? { motionThemeId } : {}),
-    ...(visualMoodPreset ? { visualMoodPreset } : {}),
+    ...(normalizeVisualMoodPresetOrUndefined(visualMoodPreset)
+      ? { visualMoodPreset: normalizeVisualMoodPresetOrUndefined(visualMoodPreset) }
+      : {}),
     audioFile: audioFileName,
     totalAudioDuration,
     zoomSpeedPerSec,

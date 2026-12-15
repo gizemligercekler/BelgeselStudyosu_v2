@@ -41,7 +41,7 @@ import {
 } from './types/editor';
 import {
   DEFAULT_VISUAL_MOOD_PRESET,
-  isValidVisualMoodPreset,
+  normalizeVisualMoodPresetOrUndefined,
   resolveVisualMoodPreset,
 } from './utils/visualMood';
 import {
@@ -1374,8 +1374,9 @@ export default function App() {
         if (isValidMotionThemeId(res.motionThemeId)) {
           setMotionThemeId(res.motionThemeId);
         }
-        if (isValidVisualMoodPreset(res.visualMoodPreset)) {
-          setVisualMoodPreset(res.visualMoodPreset);
+        const nextMood = normalizeVisualMoodPresetOrUndefined(res.visualMoodPreset);
+        if (nextMood) {
+          setVisualMoodPreset(nextMood);
         }
         const diskSelective =
           Array.isArray(res.selectiveSubtitles) && res.selectiveSubtitles.length > 0
@@ -2575,13 +2576,11 @@ export default function App() {
           : isValidMotionThemeId(snap.session?.motionThemeId)
             ? snap.session.motionThemeId
             : suggestMotionThemeForProject(targetSlug, detectedAudio);
-      const nextVisualMoodPreset: VisualMoodPreset = isValidVisualMoodPreset(diskRes.visualMoodPreset)
-        ? diskRes.visualMoodPreset
-        : isValidVisualMoodPreset(tl?.visualMoodPreset)
-          ? (tl?.visualMoodPreset as VisualMoodPreset)
-          : isValidVisualMoodPreset(snap.session?.visualMoodPreset)
-            ? snap.session.visualMoodPreset
-            : DEFAULT_VISUAL_MOOD_PRESET;
+      const nextVisualMoodPreset: VisualMoodPreset =
+        normalizeVisualMoodPresetOrUndefined(diskRes.visualMoodPreset) ??
+        normalizeVisualMoodPresetOrUndefined(tl?.visualMoodPreset) ??
+        normalizeVisualMoodPresetOrUndefined(snap.session?.visualMoodPreset) ??
+        DEFAULT_VISUAL_MOOD_PRESET;
       setAudioFile(null);
       setAudioObjectUrl(nextAudioUrl);
       setAudioFileName(detectedAudio);

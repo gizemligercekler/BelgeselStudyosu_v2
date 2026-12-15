@@ -5132,7 +5132,17 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       />
                     ) : null}
 
-                    {/* v4.9.6: 1:1 Visual Mood Vignette & Divine Glow Preview Layers (never applied to motion_graphic / custom_html) */}
+                    {/* v4.9.9: 1:1 Cinematic Color Grading Tint, Vignette & Glow Preview Layers (never applied to motion_graphic / custom_html / brand_intro) */}
+                    {activeScene && !activeMood.exempt && activeMood.tintOverlayCss && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 z-[4]"
+                        style={{
+                          background: activeMood.tintOverlayCss,
+                          mixBlendMode: activeMood.tintBlendMode || 'soft-light',
+                        }}
+                      />
+                    )}
                     {activeScene && !activeMood.exempt && activeMood.vignetteOverlayCss && (
                       <div
                         aria-hidden="true"

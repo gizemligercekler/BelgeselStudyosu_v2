@@ -334,10 +334,10 @@ class TestV496VisualMoodAndLightingFFmpeg(unittest.TestCase):
         self.assertIn("eq=", f_dim)
         self.assertIn("vignette=", f_dim)
 
-        # Project bright_archive -> warm bright tone (no dark vignette)
+        # Project bright_archive (legacy alias -> warm_amber) -> warm bronze/amber tone
         f_bright = render_v2.build_mood_grade_ffmpeg_filter("bright_archive", photo_scene)
         self.assertIn("eq=", f_bright)
-        self.assertNotIn("vignette=", f_bright)
+        self.assertIn("colorbalance=", f_bright)
 
         # Scene lightingMood = tragic_dim
         tragic_scene = {**photo_scene, "lightingMood": "tragic_dim"}

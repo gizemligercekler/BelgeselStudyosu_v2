@@ -57,8 +57,7 @@ import {
 } from './server/selectiveSubtitlesSrt.ts';
 import {
   DEFAULT_VISUAL_MOOD_PRESET,
-  isValidVisualMoodPreset,
-  resolveVisualMoodPreset,
+  normalizeVisualMoodPresetOrUndefined,
   type VisualMoodPreset,
 } from './src/utils/visualMood.ts';
 import {
@@ -1605,9 +1604,9 @@ export function rankLocalLibraryRecords(params: {
       if (!exactPhraseMatch && matchedTokenCount < 2 && !(tokens.length === 1 && specificMatchedCount === 1 && score >= 16)) {
         continue;
       }
-      const strongSpecific = specificMatchedCount >= 2 && score >= 20;
-      const strongHybrid = specificMatchedCount >= 1 && matchedTokenCount >= 2 && score >= 24;
-      const strongPhrase = exactPhraseMatch && (specificMatchedCount >= 1 || querySpecificTokens.length === 0) && score >= 26;
+      const strongSpecific = specificMatchedCount >= 2 && score >= 22;
+      const strongHybrid = specificMatchedCount >= 1 && matchedTokenCount >= 2 && score >= 26;
+      const strongPhrase = exactPhraseMatch && (specificMatchedCount >= 1 || querySpecificTokens.length === 0) && score >= 28;
       if (!strongSpecific && !strongHybrid && !strongPhrase) continue;
     } else {
       // v4.1-A interactive search: rich multi-word/root/category ranking — boost exact/specific matches naturally
@@ -26758,8 +26757,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
             projectBrandThemeId = brandRes.config.motionThemeId;
           }
-          if (isValidVisualMoodPreset(brandRes.config?.visualMoodPreset)) {
-            projectBrandMoodPreset = brandRes.config.visualMoodPreset;
+          const normalizedBrandMood = normalizeVisualMoodPresetOrUndefined(
+            brandRes.config?.visualMoodPreset
+          );
+          if (normalizedBrandMood) {
+            projectBrandMoodPreset = normalizedBrandMood;
           }
         } catch {
           // ignore unreadable project brand config
@@ -27013,8 +27015,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
           projectBrandThemeId = brandRes.config.motionThemeId;
         }
-        if (isValidVisualMoodPreset(brandRes.config?.visualMoodPreset)) {
-          projectBrandMoodPreset = brandRes.config.visualMoodPreset;
+        const normalizedBrandMood = normalizeVisualMoodPresetOrUndefined(
+          brandRes.config?.visualMoodPreset
+        );
+        if (normalizedBrandMood) {
+          projectBrandMoodPreset = normalizedBrandMood;
         }
       } catch {
         // ignore unreadable project brand config
@@ -27023,9 +27028,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const resolvedThemeId: MotionThemeId = isValidMotionThemeId(tlRecord.motionThemeId)
         ? tlRecord.motionThemeId
         : projectBrandThemeId ?? resolveProjectMotionThemeId(tlRecord, rawSlug);
-      const resolvedMoodPreset: VisualMoodPreset = isValidVisualMoodPreset(tlRecord.visualMoodPreset)
-        ? tlRecord.visualMoodPreset
-        : projectBrandMoodPreset ?? DEFAULT_VISUAL_MOOD_PRESET;
+      const resolvedMoodPreset: VisualMoodPreset =
+        normalizeVisualMoodPresetOrUndefined(tlRecord.visualMoodPreset) ??
+        projectBrandMoodPreset ??
+        DEFAULT_VISUAL_MOOD_PRESET;
 
       // v4.9.3: Auto-hydrate selective subtitles from projects/<slug>/subtitles.srt on disk when timeline has none
       const tlSelective = Array.isArray(tlRecord.selectiveSubtitles)
@@ -27186,13 +27192,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
       const body = (req.body || {}) as { visualMoodPreset?: unknown };
       const rawMood = typeof body.visualMoodPreset === 'string' ? body.visualMoodPreset.trim() : '';
-      if (!isValidVisualMoodPreset(rawMood)) {
+      const normalizedMood = normalizeVisualMoodPresetOrUndefined(rawMood);
+      if (!normalizedMood) {
         res.status(400).json({
           error: `Geçersiz görsel ruh hali modu: '${rawMood || '(boş)'}'.`,
         });
         return;
       }
-      const visualMoodPreset: VisualMoodPreset = resolveVisualMoodPreset(rawMood);
+      const visualMoodPreset: VisualMoodPreset = normalizedMood;
 
       const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
       if (!projectDir) {

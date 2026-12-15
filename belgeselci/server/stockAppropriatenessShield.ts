@@ -1,9 +1,10 @@
 /**
- * v4.9.7 — 0-LLM Deterministic Stock / Archive Appropriateness Shield
+ * v4.9.9 — 0-LLM Deterministic Stock / Archive Appropriateness Shield
  *
- * Prevents era, civilization, epigraphy/alphabet, unique-setting, and irrelevant-craft
- * mismatches in local archive & remote stock curation, routing mismatched scenes
- * cleanly to `ai_image` generation instead of assigning absurd stock clips/photos.
+ * Prevents era, civilization, epigraphy/alphabet, unique-setting, generic-office,
+ * and irrelevant-craft mismatches in local archive & remote stock curation, routing
+ * doubtful or mismatched scenes cleanly to `ai_image` generation instead of forcing
+ * absurd or low-confidence stock clips/photos.
  */
 
 export interface StockAppropriatenessSceneContext {
@@ -102,7 +103,7 @@ function buildCandidateText(cand: StockAppropriatenessCandidate): string {
   );
 }
 
-// Irrelevant craft/profession stock patterns that frequently pollute ancient/documentary searches
+// Irrelevant craft/profession/corporate stock patterns that frequently pollute ancient/documentary searches
 const IRRELEVANT_CRAFT_RULES: ReadonlyArray<{
   candRe: RegExp;
   sceneAllowRe: RegExp;
@@ -123,6 +124,11 @@ const IRRELEVANT_CRAFT_RULES: ReadonlyArray<{
     sceneAllowRe: /\b(?:watchmaker|clockmaker|saat\s*tamir\w*|saat\s*ustasi|mekanik\s*saat)\b/,
     labelTr: 'saat tamircisi stoğu',
   },
+  {
+    candRe: /\b(?:corporate\s*office|business\s*meeting|coworking|office\s*desk|laptop\s*typing|modern\s*office|ofis\s*toplant\w*|plaza\s*ofis)\b/,
+    sceneAllowRe: /\b(?:office|corporate|startup|sirket|ofis|bilgisayar|laptop|modern\s*is\s*dunyasi|banka\s*yonet\w*)\b/,
+    labelTr: 'genel modern ofis / iş toplantısı stoğu',
+  },
 ];
 
 /**
@@ -140,7 +146,7 @@ export function checkStockArchiveAppropriateness(
     return { allowed: true };
   }
 
-  // 1) Irrelevant profession / craft stock shield (boatmaker, carpenter, watchmaker)
+  // 1) Irrelevant profession / craft / generic office stock shield
   for (const rule of IRRELEVANT_CRAFT_RULES) {
     if (rule.candRe.test(candText) && !rule.sceneAllowRe.test(sceneText)) {
       return {
@@ -152,14 +158,14 @@ export function checkStockArchiveAppropriateness(
     }
   }
 
-  // 2) Epigraphy & Alphabet Shield
+  // 2) Epigraphy & Alphabet Shield (Ugaritic, Hebrew, Islamic/Quran)
   const sceneWantsUgaritic =
     /\b(?:ugarit\w*|ras\s*shamra|civi\s*yazi\w*|cuneiform|kil\s*tablet\w*|clay\s*tablet\w*)\b/.test(
       sceneText
     );
   if (sceneWantsUgaritic) {
     const candHasWrongScript =
-      /\b(?:arabic|arapca|arap\s*harf\w*|islamic\s*calligraphy|hat\s*sanati|quran|kuran|latin\s*inscription|latin\s*text|roman\s*inscription|greek\s*inscription|greek\s*alphabet|yunanca|yunan\s*harf\w*|cyrillic|kiril)\b/.test(
+      /\b(?:arabic|arapca|arap\s*harf\w*|islamic\s*calligraphy|hat\s*sanati|quran|kuran|latin\s*inscription|latin\s*text|roman\s*inscription|greek\s*inscription|greek\s*alphabet|yunanca|yunan\s*harf\w*|cyrillic|kiril|bitlim|gibberish)\b/.test(
         candText
       );
     const sceneExplicitlyMentionsArabicOrGreek =
@@ -181,7 +187,7 @@ export function checkStockArchiveAppropriateness(
     );
   if (sceneWantsHebrew) {
     const candHasWrongHebrewScript =
-      /\b(?:greek\s*(?:text|script|scroll|inscription|alphabet|manuscript)|yunanca|yunan\s*harf\w*|cyrillic|kiril|arabic\s*(?:script|calligraphy|text)|arapca|chinese|japanese)\b/.test(
+      /\b(?:greek\s*(?:text|script|scroll|inscription|alphabet|manuscript)|yunanca|yunan\s*harf\w*|cyrillic|kiril|arabic\s*(?:script|calligraphy|text)|arapca|chinese|japanese|bitlim|latin\s*text|garbled\s*text)\b/.test(
         candText
       );
     const sceneExplicitlyMentionsGreekOrCyrillic =
@@ -191,7 +197,25 @@ export function checkStockArchiveAppropriateness(
         allowed: false,
         reasonCode: 'epigraphy_alphabet_mismatch',
         reasonTr:
-          'Epigrafi/alfabe çelişkisi: İbranice / Ölü Deniz parşömeni sahnesine Yunanca/Kiril/Arapça yazıt stoğu atanamaz -> ai_image üretilmeli.',
+          'Epigrafi/alfabe çelişkisi: İbranice / Ölü Deniz parşömeni sahnesine Yunanca/Kiril/bozuk Latin yazıt stoğu atanamaz -> ai_image üretilmeli.',
+        fallbackAction: 'ai_image',
+      };
+    }
+  }
+
+  const sceneWantsIslamicScript =
+    /\b(?:kuran|quran|islami\s*hat|vahiy\s*metni|ayet\s*yaz\w*|mushaf)\b/.test(sceneText);
+  if (sceneWantsIslamicScript) {
+    const candHasWrongIslamicScript =
+      /\b(?:latin\s*text|greek\s*(?:text|inscription|alphabet)|yunanca|cyrillic|kiril|bitlim|garbled\s*text|gibberish|fake\s*arabic)\b/.test(
+        candText
+      );
+    if (candHasWrongIslamicScript) {
+      return {
+        allowed: false,
+        reasonCode: 'epigraphy_alphabet_mismatch',
+        reasonTr:
+          'Epigrafi/alfabe çelişkisi: İslami/Kur\'an sahnesine uydurma veya uyumsuz alfabe stoğu atanamaz -> ai_image üretilmeli.',
         fallbackAction: 'ai_image',
       };
     }
@@ -228,6 +252,11 @@ export function checkStockArchiveAppropriateness(
         sceneAllowRe: /\b(?:ashera|asherah|asera|astarte|ishtar|tanrica)\b/,
         labelTr: 'alakasız başka tanrıça (Ashera) heykeli',
       },
+      {
+        candRe: /\b(?:medieval\s*castle|european\s*castle|gothic\s*cathedral|orta\s*cag\s*sato\w*|avrupa\s*satosu|knight\s*armor|sovalye|viking)\b/,
+        sceneAllowRe: /\b(?:medieval|orta\s*cag|avrupa\s*satosu|gotik|hacli|viking)\b/,
+        labelTr: 'Orta Çağ Avrupa şatosu / gotik mimari',
+      },
     ];
 
     for (const fc of foreignCivs) {
@@ -242,14 +271,14 @@ export function checkStockArchiveAppropriateness(
     }
   }
 
-  // 4) Unique Setting Shield (e.g. Bohemian Grove giant owl / redwood forest)
+  // 4) Unique Setting / Named Monument Shield (Bohemian Grove, specific ancient temples)
   const sceneIsBohemianGrove =
-    /\b(?:bohemian\s*grove|bohemian\s*club|dev\s*baykus|stone\s*owl\s*statue|giant\s*owl|cremation\s*of\s*care)\b/.test(
+    /\b(?:bohemian\s*grove|bohemian\s*club|dev\s*baykus|beton\s*baykus|stone\s*owl\s*statue|giant\s*owl|cremation\s*of\s*care)\b/.test(
       sceneText
     );
   if (sceneIsBohemianGrove) {
     const hasUniqueMatch =
-      /\b(?:bohemian\s*grove|owl\s*statue|stone\s*owl|redwood|sequoia|sekoya|baykus\s*heykel\w*)\b/.test(
+      /\b(?:bohemian\s*grove|owl\s*statue|stone\s*owl|concrete\s*owl|redwood|sequoia|sekoya|baykus\s*heykel\w*)\b/.test(
         candText
       );
     if (!hasUniqueMatch) {
@@ -263,6 +292,26 @@ export function checkStockArchiveAppropriateness(
     }
   }
 
+  const sceneIsUniqueTemple =
+    /\b(?:baal\s*tapinag\w*|temple\s*of\s*baal|suleyman\s*mabed\w*|solomon\s*temple|ahit\s*sandig\w*|ark\s*of\s*the\s*covenant)\b/.test(
+      sceneText
+    );
+  if (sceneIsUniqueTemple) {
+    const hasGenericModernOrUnrelated =
+      /\b(?:office|modern\s*city|skyscraper|highway|tourist\s*crowd|shopping\s*mall|factory|workshop|boat|watch|carpenter|medieval\s*castle)\b/.test(
+        candText
+      );
+    if (hasGenericModernOrUnrelated) {
+      return {
+        allowed: false,
+        reasonCode: 'unique_setting_irrelevant_stock',
+        reasonTr:
+          'Özgün antik tapınak kalkanı: Uyumsuz genel stok reddedildi -> doğrudan ai_image üretilmeli.',
+        fallbackAction: 'ai_image',
+      };
+    }
+  }
+
   // 5) Dignified Sacrifice & Prophet Story Symbolism Shield
   const sceneIsSacrificeStory =
     /\b(?:ibrahim|abraham|ishak|isaac|ismail|ishmael|kurban\s*kissa\w*|kurban\s*et\w*|child\s*sacrifice|cocuk\s*kurban\w*|moloch|molek|tophet)\b/.test(
@@ -270,7 +319,7 @@ export function checkStockArchiveAppropriateness(
     );
   if (sceneIsSacrificeStory) {
     const forbiddenStock =
-      /\b(?:cute\s*lamb|farm\s*lamb|baby\s*sheep|fluffy\s*lamb|lamb\s*grazing|kuzu\s*fotograf\w*|sevimli\s*kuzu|bloody\s*knife|slaughterhouse|child\s*crying)\b/.test(
+      /\b(?:cute\s*lamb|farm\s*lamb|baby\s*sheep|fluffy\s*lamb|lamb\s*grazing|kuzu\s*fotograf\w*|sevimli\s*kuzu|bloody\s*knife|knife\s*blade|slaughterhouse|child\s*crying|blood\s*ritual)\b/.test(
         candText
       );
     if (forbiddenStock) {
@@ -278,7 +327,7 @@ export function checkStockArchiveAppropriateness(
         allowed: false,
         reasonCode: 'sacrifice_symbolism_mismatch',
         reasonTr:
-          'Kıssa/kurban sembolizm kalkanı: Sıradan çiftlik kuzusu veya şiddet/kan stoğu yerine saygın sinematik sembolizm ile ai_image üretilmeli.',
+          'Kıssa/kurban sembolizm kalkanı: Sıradan çiftlik kuzusu veya şiddet/kan/bıçak stoğu yerine saygın sinematik sembolizm ile ai_image üretilmeli.',
         fallbackAction: 'ai_image',
       };
     }

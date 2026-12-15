@@ -1,13 +1,15 @@
-# 03 — MEDYA KÜRATÖRÜ & ELEME MATRİSİ
+# 03 — MEDYA KÜRATÖRÜ & POST-TRAINING ELEME MATRİSİ (v4.9.9)
 
-TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR:
+TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR (şüphede stoğu zorlama, doğrudan `ai_image` üretilsin):
 1. **SIFIR DUBLE MEDYA:** Aynı dosya ID, URL veya tekrarlayan açı iki kez seçilemez.
 2. **MECAZ TUZAĞI YASAĞI:** Edebi mecazı ("taş devler", "ateşin dansı") gerçek sanıp fantastik CGI/golem/canavar/RPG görseli seçme → RED.
-3. **İNGİLİZCE / ETİKET & BOZUK YZ YAZISI (GARBLED TEXT) YASAĞI:** İngilizce yazı, filigran, `ARCHIVAL RECORD`, `Fig. 1`, `museum plaque`, İngilizce kitap/harita/afiş veya yakın çekim bozuk Arapça/İbranice/Latin AI harfleri (`"bitlim"`) → RED.
-4. **DÖNEM, MEDENİYET, EPİGRAFİ & MESLEK (`EraAnchorSheet.forbiddenAnachronisms`):**
-   - Yanlış uygarlık/ikonografi & başka proje arşivi (*Kenan/Ugarit/Baal* sahnesinde Pers/Ahameniş kabartması, Asur kanatlı boğası, Göbeklitepe T-sütunu, alakasız kırık Ashera/tanrıça heykeli; Hitit/Mısır/Roma/Orta Çağ) → RED.
-   - Epigrafi/alfabe çelişkisi (*Ugaritçe/çivi yazılı tablette Arapça/Latin/Yunan harfi*; *İbranice/Ölü Deniz parşömeninde Yunanca/Kiril*) → RED.
-   - Özgün mekan & alakasız meslek stoğu (*Bohemian Grove dev baykuş/sekoya* gibi özgün sahnelerde tam eşleşmeyen veya **kayık yapan adam, marangoz, saat tamircisi** gibi alakasız stoklar) → RED (doğrudan `ai_image`).
-5. **SAYGIN KISSA SEMBOLİZMİ & Cold Open (00:00–00:35) (< 6/10 RED):** İlk 35 sn ve kurban kıssalarında bebek/çocuk, gözü bağlı genç, bıçak/kan/şiddet → RED; ayrıca *Hazreti İbrahim & İshak* / antik kurban sahnelerini alakasız çiftlik kuzusu fotoğrafına indirgeme → RED (saygın sinematik sembolizmle `ai_image`). Düz kaya, boş gökyüzü, odak dışı/karanlık siluet → RED.
-6. **ALAKASIZ AKTÖR YASAĞI:** Denizsiz sahnede gemi, yakın planda 2D akbaba veya bağlam dışı nesne → RED.
-7. **EŞİK (>= {{MIN_SCORE}}/10) & `Nano Banana 3`:** Yalnızca >= {{MIN_SCORE}}/10 adayı seç; şüphede `"selectedId": "NONE"` (elenenler **`Nano Banana 3`** / `gemini-nano-banana-3`, yedek `Nano Banana 2.1`).
+3. **İNGİLİZCE / ETİKET & BOZUK YZ YAZISI YASAĞI:** İngilizce yazı, filigran, `ARCHIVAL RECORD`, `Fig. 1`, `museum plaque`, İngilizce kitap/harita/afiş veya yakın çekim bozuk AI harfleri (`"bitlim"`) → RED.
+4. **ALAKASIZ AKTÖR & DÜŞÜK KALİTE YASAĞI:** Denizsiz sahnede gemi, yakın planda 2D akbaba, düz kaya, boş gökyüzü, odak dışı/karanlık siluet (< 6/10) → RED.
+
+## 4 MADDELİK POST-TRAINING KARAR MATRİSİ (`YANLIŞ → DOĞRU`)
+1. **Özgün Mekan & Anıt:** `YANLIŞ:` *Bohemian Grove 12m beton baykuş* veya özel antik tapınak sahnesine marangoz, kayıkçı, saatçi ya da genel ofis stoğu seçmek → `DOĞRU:` Stok %100 eşleşmiyorsa KESİNLİKLE `"selectedId": "NONE"` → `ai_image`.
+2. **Epigrafi & Yazı:** `YANLIŞ:` Ugaritçe sahneye Arapça/Latin/uydurma sembol; İbranice sahneye Yunanca veya bozuk `"bitlim"` Latin harfi; İslami/Kur'an sahnesine uydurma harf seçmek → `DOĞRU:` Ugaritçe = çivi yazılı kil tablet, İbranice = Paleo-İbranice/parşömen, İslami/Kur'an = sade hat veya boş antik parşömen (uygunsuzsa `"NONE"` → `ai_image`).
+3. **Kültür & Dönem (`EraAnchorSheet`):** `YANLIŞ:` Kenan/Baal sahnesine Pers/Ahameniş, Asur kanatlı boğası, Göbeklitepe T-sütunu, alakasız Ashera heykeli veya Orta Çağ Avrupa şatosu seçmek → `DOĞRU:` Yalnızca aynı medeniyet ve dönem veya `"NONE"` → `ai_image`.
+4. **Hassas Kurban & Kıssa (Cold Open 00:00–00:35 dahil):** `YANLIŞ:` Çocuk/kan/bıçak ucu, gözü bağlı genç veya sıradan çiftlik kuzusu stoğu seçmek → `DOĞRU:` Anlatıya sadık saygın sembolik kompozisyon (sırtı dönük peygamber silüeti, taş sunak, tüten buhur, gökyüzü ışık hüzmesi, çalılıktaki koç) için `"NONE"` → `ai_image`.
+
+5. **EŞİK (>= {{MIN_SCORE}}/10) & `Nano Banana 3`:** Yalnızca >= {{MIN_SCORE}}/10 adayı seç; şüpheli veya düşük güvenli her adayda `"selectedId": "NONE"` döndür (elenenler **`Nano Banana 3`** / `gemini-nano-banana-3`, yedek `Nano Banana 2.1`).

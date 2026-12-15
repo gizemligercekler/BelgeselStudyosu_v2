@@ -130,14 +130,15 @@ export interface RenderedOutputMp4BlackSegment {
   startSec: number;
   endSec: number;
   durationSec: number;
-  kind?: 'transition_black_dip' | 'severe_midclip_blackout';
+  kind?: 'transition_black_dip' | 'severe_midclip_blackout' | 'flat_dead_frame';
   timecodeMmSs?: string;
   boundaryLabel?: string;
   nearestBoundarySec?: number;
+  meanYavg?: number;
 }
 
 export interface RenderedOutputMp4CheckItem {
-  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'pause_budget';
+  id: 'av_sync' | 'loudness_lufs' | 'true_peak' | 'black_frames' | 'dead_frames' | 'pause_budget';
   labelTr: string;
   status: 'ok' | 'warn' | 'fail' | 'skipped';
   detailTr: string;
@@ -157,6 +158,7 @@ export interface RenderedOutputMp4Audit {
   blackSegments?: RenderedOutputMp4BlackSegment[];
   transitionBlackDips?: RenderedOutputMp4BlackSegment[];
   severeMidClipBlackouts?: RenderedOutputMp4BlackSegment[];
+  flatDeadSegments?: RenderedOutputMp4BlackSegment[];
   transitionBoundariesSec?: RenderedOutputMp4TransitionBoundary[];
   sourceAudioFile?: string;
   sourceAudioDurationSec?: number;
@@ -1437,13 +1439,103 @@ export function auditHtmlVisibleTextDeterministic(params: {
   return found;
 }
 
-const HTML_BG_EXEMPT_CTX_RE =
-  /(?:backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|fog|smoke|mist|glow|aura|beam|ray|ken-burns|parallax-bg)/i;
+const HTML_DECORATIVE_EXEMPT_SELECTOR_RE =
+  /(?:::?(?:before|after)\b|(?:^|[\s>+~,.#_-])(?:backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|bg-glow|background(?:-(?:layer|img|wrap|photo|glow))?|canvas|grain|noise|vignette|fog|smoke|mist|glow|ambient|aura|beam|orb|ray|rays|particle|particles|dust|spark|sparks|ember|embers|star|stars|dot|dots|badge-dot|status-dot|line|lines|divider|rule|accent-bar|bar-fill|progress|stripe|corner|corners|tick|ticks|marker|pin|pulse|ring|shimmer|sheen|reflection|shadow|ken-burns|parallax-bg|bullet|icon|caret|arrow|chevron|connector|stem|track|fill)(?:$|[\s>+~,.#:_\-\[]))/i;
+
+const HTML_LAYOUT_TARGET_SELECTOR_RE =
+  /(?:^|[\s>+~])(?:header|h1|h2|h3|main|section)\b|[.#](?:[a-z0-9_-]*(?:header|title|hero|headline|stage|cv5-stage|cv5-safe-area|card|panel|hud-top|top-bar|topbar|banner|quote|timeline|chart|map|content|wrapper|container|main|layout|grid|split|box)(?:[a-z0-9_-]*))\b/i;
+
+const HTML_INNER_BADGE_SELECTOR_RE =
+  /[.#](?:[a-z0-9_-]*(?:badge|chip|pill|tag|eyebrow|sub-label|card-label|meta|ribbon|stamp|node)(?:[a-z0-9_-]*))\b/i;
+
+const HTML_TOP_LEVEL_HEADER_SELECTOR_RE =
+  /(?:^|[\s>+~])(?:header|h1|h2)\b|[.#](?:[a-z0-9_-]*(?:hero|title|headline|hud-top|top-bar|topbar|banner|stage|cv5-stage)(?:[a-z0-9_-]*))\b/i;
+
+function inspectCssDeclarationsForOverflow(
+  selector: string,
+  declBody: string,
+  risks: string[]
+): void {
+  const cleanSel = selector.replace(/\s+/g, ' ').trim();
+  if (!cleanSel || cleanSel.startsWith('@')) return;
+
+  // Split comma-separated selector lists; skip if EVERY selector in the list is decorative/ambient/pseudo
+  const selectorParts = cleanSel
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (selectorParts.length === 0) return;
+
+  const targetParts = selectorParts.filter(
+    (part) =>
+      !HTML_DECORATIVE_EXEMPT_SELECTOR_RE.test(part) &&
+      HTML_LAYOUT_TARGET_SELECTOR_RE.test(part)
+  );
+  if (targetParts.length === 0) return;
+
+  const isTopLevelHeader = targetParts.some((p) => HTML_TOP_LEVEL_HEADER_SELECTOR_RE.test(p));
+  const isInnerBadgeOnly =
+    !isTopLevelHeader && targetParts.every((p) => HTML_INNER_BADGE_SELECTOR_RE.test(p));
+
+  const body = declBody.replace(/\/\*[\s\S]*?\*\//g, ' ');
+  const isFullBleedOverlay =
+    /(?:bottom\s*:\s*0(?:\s|px|;|$)|height\s*:\s*100(?:%|vh)|inset\s*:\s*0(?:\s|px|;|$))/i.test(
+      body
+    );
+
+  // 1) top: ...px check
+  const topRe = /(?:^|[;\s{])top\s*:\s*(-?\d+(?:\.\d+)?)\s*px\b/gi;
+  let topMatch: RegExpExecArray | null;
+  while ((topMatch = topRe.exec(body)) !== null) {
+    const topVal = Number.parseFloat(topMatch[1]);
+    if (!Number.isFinite(topVal)) continue;
+    if (topVal === 0 && isFullBleedOverlay) continue;
+    // Inner card badge/chip positive top: 1..16px is normal card-relative positioning (0 false positives)
+    if (topVal >= 1 && topVal <= 16 && (isInnerBadgeOnly || !isTopLevelHeader)) continue;
+    if (topVal < 0) {
+      risks.push(`top:${topVal}px (<0px)`);
+    } else if (topVal < 24 && isTopLevelHeader) {
+      risks.push(`top:${topVal}px (<24px)`);
+    }
+  }
+
+  // 2) Negative margin-top or negative translateY pushing titles/cards above safe edge
+  const negMarginRe = /(?:^|[;\s{])margin-top\s*:\s*(-\d+(?:\.\d+)?)\s*px\b/gi;
+  let negMargin: RegExpExecArray | null;
+  while ((negMargin = negMarginRe.exec(body)) !== null) {
+    const v = Number.parseFloat(negMargin[1]);
+    if (Number.isFinite(v) && v <= -12) {
+      risks.push(`margin-top:${v}px`);
+    }
+  }
+
+  const negTranslateRe = /\btranslateY\s*\(\s*(-\d+(?:\.\d+)?)\s*px\s*\)/gi;
+  let negTranslateY: RegExpExecArray | null;
+  while ((negTranslateY = negTranslateRe.exec(body)) !== null) {
+    const v = Number.parseFloat(negTranslateY[1]);
+    if (Number.isFinite(v) && v <= -24) {
+      risks.push(`translateY(${v}px)`);
+    }
+  }
+
+  // 3) Foreground scale > 1.05 on layout containers
+  const scaleRe = /\bscale(?:3d|X|Y)?\s*\(\s*(\d+(?:\.\d+)?)/gi;
+  let scaleMatch: RegExpExecArray | null;
+  while ((scaleMatch = scaleRe.exec(body)) !== null) {
+    const sVal = Number.parseFloat(scaleMatch[1]);
+    if (Number.isFinite(sVal) && sVal > 1.05) {
+      risks.push(`scale(${sVal})`);
+    }
+  }
+}
 
 /**
- * Belgesel Stüdyosu v4.9.6 — 0-LLM Lokal HTML Üst/Kenar Taşma Riski Tarayıcısı.
- * custom_html içinde üst kenara çok yakın (`top < 24px`), negatif `margin-top` / `top` /
- * `translateY(-...)` veya aşırı ön-plan `scale(>1.05)` değerlerini tespit eder.
+ * Belgesel Stüdyosu v4.9.9 — Akıllı CSS Seçici-Farkındalıklı 0-LLM Lokal HTML Üst/Kenar Taşma Denetçisi.
+ * Yalnızca gerçek üst-düzey başlık/kart/sahne konteynerlerinde (`header`, `h1`, `h2`, `.title`,
+ * `.hero`, `.stage`, `.card`, `.hud-top`, `.banner`) tehlikeli taşma/negatif konum veya aşırı
+ * `scale(>1.05)` varsa uyarır; dekoratif arka plan glow/blur/orb/ray/dot/line/pseudo-element
+ * (`::before`, `::after`, `.ambient-glow`, `.badge-dot`) ve kart-içi küçük rozet `top: 1..16px`
+ * kurallarına sahte alarm VERMEZ.
  */
 export function auditHtmlOverflowRiskDeterministic(params: {
   htmlContent: string;
@@ -1460,52 +1552,51 @@ export function auditHtmlOverflowRiskDeterministic(params: {
     /<style\b[^>]*\bid\s*=\s*["']cinema-theme-override["'][^>]*>[\s\S]*?<\/style>/gi,
     ''
   );
-  const lines = withoutOverride.split(/\r?\n/);
   const risks: string[] = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] || '';
-    const rawCtx = `${lines[i - 2] || ''} ${lines[i - 1] || ''} ${line}`;
-    const lastClose = rawCtx.lastIndexOf('}', Math.max(0, rawCtx.length - line.length));
-    const ctx = lastClose >= 0 ? rawCtx.slice(lastClose + 1) : rawCtx;
-    if (HTML_BG_EXEMPT_CTX_RE.test(ctx)) continue;
+  // 1) Parse <style> blocks with real CSS selector awareness (stripping @keyframes blocks first)
+  const styleBlocks = withoutOverride.match(/<style\b[^>]*>[\s\S]*?<\/style>/gi) || [];
+  for (const block of styleBlocks) {
+    let css = block
+      .replace(/^<style\b[^>]*>/i, '')
+      .replace(/<\/style>$/i, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    // Strip @keyframes { ... { ... } ... } blocks so keyframe offsets aren't misread as selectors
+    css = css.replace(/@(?:-webkit-)?keyframes\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/gi, '');
+    // Unwrap @media wrappers while keeping their inner rules
+    css = css.replace(/@media\b[^{]*\{/gi, '').replace(/@supports\b[^{]*\{/gi, '');
 
-    // 1) Foreground top < 24px (skip inset:0 / top:0 full-bleed overlays with bottom:0 or height:100%)
-    const topMatch = /\btop\s*:\s*(-?\d+(?:\.\d+)?)\s*px\b/i.exec(line);
-    if (topMatch) {
-      const topVal = Number.parseFloat(topMatch[1]);
-      const isFullBleedOverlay =
-        topVal === 0 &&
-        /(?:bottom\s*:\s*0|height\s*:\s*100(?:%|vh)|inset\s*:\s*0|position\s*:\s*fixed)/i.test(ctx);
-      if (Number.isFinite(topVal) && topVal < 24 && !isFullBleedOverlay) {
-        risks.push(`top:${topVal}px (<24px)`);
-      }
+    const ruleRe = /([^{}]+)\{([^{}]+)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = ruleRe.exec(css)) !== null) {
+      inspectCssDeclarationsForOverflow(m[1] || '', m[2] || '', risks);
     }
+  }
 
-    // 2) Negative margin-top or negative translateY pushing titles above y=0
-    const negMargin = /\bmargin-top\s*:\s*(-\d+(?:\.\d+)?)\s*px\b/i.exec(line);
-    if (negMargin) {
-      const v = Number.parseFloat(negMargin[1]);
-      if (Number.isFinite(v) && v <= -12) {
-        risks.push(`margin-top:${v}px`);
-      }
-    }
-    const negTranslateY = /\btranslateY\s*\(\s*(-\d+(?:\.\d+)?)\s*px\s*\)/i.exec(line);
-    if (negTranslateY) {
-      const v = Number.parseFloat(negTranslateY[1]);
-      if (Number.isFinite(v) && v <= -24) {
-        risks.push(`translateY(${v}px)`);
-      }
-    }
-
-    // 3) Foreground scale > 1.05
-    const scaleMatch = /\bscale(?:3d|X|Y)?\s*\(\s*(\d+(?:\.\d+)?)/i.exec(line);
-    if (scaleMatch) {
-      const sVal = Number.parseFloat(scaleMatch[1]);
-      if (Number.isFinite(sVal) && sVal > 1.05) {
-        risks.push(`scale(${sVal})`);
-      }
-    }
+  // 2) Inspect inline style="..." on HTML elements using their tag + class + id as synthetic selector
+  const htmlNoStyleScript = withoutOverride
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  const inlineTagRe = /<([a-z][a-z0-9-]*)\b([^>]*\bstyle\s*=\s*["'][^"']+["'][^>]*)>/gi;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = inlineTagRe.exec(htmlNoStyleScript)) !== null) {
+    const tag = (tagMatch[1] || '').toLowerCase();
+    const attrs = tagMatch[2] || '';
+    const styleAttrMatch = /\bstyle\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    if (!styleAttrMatch) continue;
+    const classMatch = /\bclass\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    const idMatch = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    const classes = classMatch
+      ? classMatch[1]
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((c) => `.${c}`)
+          .join('')
+      : '';
+    const idSel = idMatch ? `#${idMatch[1].trim()}` : '';
+    const syntheticSelector = `${tag}${idSel}${classes}`;
+    inspectCssDeclarationsForOverflow(syntheticSelector, styleAttrMatch[1], risks);
   }
 
   if (risks.length === 0) return [];
@@ -4994,12 +5085,78 @@ export function computeRenderedTransitionBoundaries(params: {
 }
 
 /**
- * v4.4-C + v4.7.3 + v4.7.5 + v4.7.6: 0-Quota Broadcast, Sync, Pause-Budget & Transition-Boundary
- * Black Dip Inspector for the project's rendered final `.mp4`.
- * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true`, fast `scale=160:90:flags=fast_bilinear,blackdetect=d=0.12:pix_th=0.15`
- * with duration-scaled timeout 180s..600s, scoped strictly to scene/intro transition boundaries
- * within ±2.2s standard / ±3.5s chapter boundaries while ignoring <1.0s mid-clip dark moments,
- * and Intro + Chapter 2+ Swell + Outro pause budget verification against raw narration).
+ * v4.9.9: Identifies dark-brown / ultra-low-variance flat dead frames in a final rendered MP4
+ * (e.g. solid #261c14 / #33251a brown dead sections that `blackdetect` misses because YAVG > 16,
+ * while safely ignoring bright synthetic color bars and detailed night/torch documentary frames).
+ */
+export function isRenderedMp4DarkFlatDeadFrame(sample: {
+  yavg: number;
+  ylow: number;
+  yhigh: number;
+  ymin: number;
+  ymax: number;
+}): boolean {
+  const spread1090 = Math.max(0, sample.yhigh - sample.ylow);
+  const spreadFull = Math.max(0, sample.ymax - sample.ymin);
+  return sample.yavg <= 62.0 && spread1090 <= 10.0 && spreadFull <= 24.0;
+}
+
+function collectFlatDeadSegmentsFromSignalStats(
+  samples: SignalStatsFrameSample[],
+  sampleStepSec: number,
+  totalDurSec: number,
+  existingBlackSegments: RenderedOutputMp4BlackSegment[],
+  minDeadRunSec = 1.0
+): RenderedOutputMp4BlackSegment[] {
+  const found: RenderedOutputMp4BlackSegment[] = [];
+  let runStartIdx = -1;
+
+  for (let i = 0; i <= samples.length; i++) {
+    const isDarkFlat =
+      i < samples.length && isRenderedMp4DarkFlatDeadFrame(samples[i]);
+    if (isDarkFlat && runStartIdx === -1) {
+      runStartIdx = i;
+    } else if (!isDarkFlat && runStartIdx !== -1) {
+      const runEndIdx = i - 1;
+      const count = runEndIdx - runStartIdx + 1;
+      const startSec = Number(samples[runStartIdx].t.toFixed(2));
+      const endSec = Number((samples[runEndIdx].t + sampleStepSec).toFixed(2));
+      const durationSec = Number(Math.max(0, endSec - startSec).toFixed(2));
+
+      const isIntroEdge = startSec < 1.5;
+      const isOutroEdge = totalDurSec > 3.0 && endSec > totalDurSec - 1.5;
+
+      if (!isIntroEdge && !isOutroEdge && durationSec >= minDeadRunSec) {
+        let sumY = 0;
+        for (let k = runStartIdx; k <= runEndIdx; k++) sumY += samples[k].yavg;
+        const meanYavg = Number((sumY / Math.max(1, count)).toFixed(1));
+        const overlapsExistingPureBlack =
+          meanYavg < 22 &&
+          existingBlackSegments.some(
+            (b) => startSec <= b.endSec + 0.5 && endSec >= b.startSec - 0.5
+          );
+        if (!overlapsExistingPureBlack) {
+          found.push({
+            startSec,
+            endSec,
+            durationSec,
+            kind: 'flat_dead_frame',
+            timecodeMmSs: formatMmSs(startSec),
+            meanYavg,
+          });
+        }
+      }
+      runStartIdx = -1;
+    }
+  }
+  return found;
+}
+
+/**
+ * v4.4-C + v4.7.3 + v4.7.5 + v4.7.6 + v4.9.9: 0-Quota Broadcast, Sync, Pause-Budget,
+ * Transition-Boundary Black Dip & Flat Dark-Brown Dead-Frame Inspector for the rendered `.mp4`.
+ * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true`, fast `blackdetect=d=0.12:pix_th=0.15`,
+ * plus `signalstats` low-variance flat dark-brown dead-frame scanner >= 1.0s).
  * Never throws if MP4 or ffmpeg/ffprobe is missing — returns `status: 'skipped'`.
  */
 export async function auditRenderedOutputMp4(params: {
@@ -5007,6 +5164,11 @@ export async function auditRenderedOutputMp4(params: {
   mp4Path?: string;
   timeline?: AuditTimelineDocument;
   blackdetectRunner?: (
+    cmd: string,
+    args: string[],
+    timeoutMs: number
+  ) => Promise<{ code: number | null; stdout: Buffer; stderr: string }>;
+  deadFrameRunner?: (
     cmd: string,
     args: string[],
     timeoutMs: number
@@ -5362,6 +5524,71 @@ export async function auditRenderedOutputMp4(params: {
     });
   }
 
+  // 3b) v4.9.9: 0-LLM signalstats low-variance flat dark-brown dead-frame scanner (>= 1.0s)
+  //     Catches solid dark-brown / frozen empty frames (e.g. 06:47) that pure-black `blackdetect` misses
+  const flatDeadSegments: RenderedOutputMp4BlackSegment[] = [];
+  const deadSampleFps = totalDurSec > 0 && totalDurSec <= 90 ? 2 : 1;
+  const deadSampleStepSec = 1 / deadSampleFps;
+  const runDeadFrameScan = params.deadFrameRunner ?? spawnCollectBuffer;
+  const deadFrameRes = await runDeadFrameScan(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-hide_banner',
+      '-nostats',
+      '-skip_loop_filter',
+      'all',
+      '-threads',
+      '0',
+      '-i',
+      targetPath,
+      '-vf',
+      `fps=${deadSampleFps},scale=160:90:flags=fast_bilinear,signalstats,metadata=mode=print`,
+      '-an',
+      '-f',
+      'null',
+      '-',
+    ],
+    blackTimeoutMs
+  );
+  const deadFrameScanSucceeded = deadFrameRes.code === 0;
+  if (deadFrameScanSucceeded) {
+    const deadSamples = parseSignalStatsStderr(deadFrameRes.stderr);
+    const detectedFlat = collectFlatDeadSegmentsFromSignalStats(
+      deadSamples,
+      deadSampleStepSec,
+      totalDurSec,
+      blackSegments,
+      1.0
+    );
+    for (const seg of detectedFlat) {
+      flatDeadSegments.push(seg);
+    }
+    const maxFlatDur = flatDeadSegments.reduce((m, s) => Math.max(m, s.durationSec), 0);
+    const deadCheckStatus: 'ok' | 'warn' | 'fail' =
+      flatDeadSegments.length === 0 ? 'ok' : maxFlatDur >= 1.5 ? 'fail' : 'warn';
+    const shownDead = flatDeadSegments
+      .slice(0, 4)
+      .map((s) => `${s.timecodeMmSs} (${s.durationSec.toFixed(1)}s, Y=${s.meanYavg ?? '?'})`)
+      .join(', ');
+    checks.push({
+      id: 'dead_frames',
+      labelTr: 'Düz Koyu / Ölü Kare Taraması (0-LLM signalstats)',
+      status: deadCheckStatus,
+      detailTr:
+        flatDeadSegments.length === 0
+          ? '0 uzun süreli düz koyu kahverengi / düşük-varyanslı ölü kare.'
+          : `${flatDeadSegments.length} adet düz koyu/ölü kare bölümü tespit edildi: ${shownDead}.`,
+    });
+  } else {
+    checks.push({
+      id: 'dead_frames',
+      labelTr: 'Düz Koyu / Ölü Kare Taraması (0-LLM signalstats)',
+      status: 'skipped',
+      detailTr: 'Düz koyu / ölü kare signalstats taraması atlandı.',
+    });
+  }
+
   // 4) v4.7.3: 0-Quota Pause Budget Verification (Intro + Chapter 2+ Swell + Outro vs raw narration audio)
   let sourceAudioFile: string | undefined;
   let sourceAudioDurationSec: number | undefined;
@@ -5460,6 +5687,13 @@ export async function auditRenderedOutputMp4(params: {
   if (severeMidClipBlackouts.length > 0) {
     summaryParts.push(`${severeMidClipBlackouts.length} uzun kopukluk`);
   }
+  if (flatDeadSegments.length > 0) {
+    const deadTimes = flatDeadSegments
+      .slice(0, 3)
+      .map((b) => b.timecodeMmSs || formatMmSs(b.startSec))
+      .join(', ');
+    summaryParts.push(`${flatDeadSegments.length} düz ölü kare (${deadTimes})`);
+  }
   if (pauseSummaryChip) summaryParts.push(pauseSummaryChip);
 
   return {
@@ -5475,6 +5709,7 @@ export async function auditRenderedOutputMp4(params: {
     blackSegments,
     transitionBlackDips,
     severeMidClipBlackouts,
+    flatDeadSegments,
     transitionBoundariesSec,
     ...(sourceAudioFile ? { sourceAudioFile } : {}),
     ...(typeof sourceAudioDurationSec === 'number' ? { sourceAudioDurationSec } : {}),
@@ -6549,6 +6784,34 @@ function isCrossEraFalseAnachronism(
   return citesAnchorYear || citesAnchorEnforcement || objectsToSceneOwnSubject;
 }
 
+const YT_SAFETY_MISSING_VIOLENCE_COMPLAINT_RE =
+  /(?:b[ıi][çc]ak(?:lar)?|kan(?:l[ıi])?|[çc]ocuk\s+kurban[ıi]?|[şs]iddet|infaz|bo[ğg]azlama|kesim|han[çc]er)[\s\S]{0,60}(?:g[öo]r[üu]nm[üu]yor|g[öo]sterilmemi[şs]|yok(?:tur)?|eksik|bulunmuyor|yer\s+alm[ıi]yor|tasvir\s+edilmemi[şs])|(?:g[öo]rselde\s+(?:hi[çc]\s+)?(?:b[ıi][çc]ak|kan|[çc]ocuk|[şs]iddet)\s+(?:yok|g[öo]r[üu]nm[üu]yor|eksik|bulunmuyor))/i;
+
+const YT_SAFETY_ACTUAL_VIOLENCE_SHOWN_RE =
+  /(?:kanl[ıi]\s+b[ıi][çc]ak|b[ıi][çc]ak\s+(?:g[öo]steriliyor|g[öo]r[üu]n[üu]yor|tutuyor|u[çc]u)|g[öo]rselde[^.!?\n]{0,36}(?:b[ıi][çc]ak|kan)\s+(?:g[öo]steriliyor|g[öo]r[üu]n[üu]yor|var\b)|kan\s+(?:g[öo]steriliyor|g[öo]r[üu]n[üu]yor|ak[ıi]yor)|[çc]ocuk\s+(?:kurban\s+edilirken|ba[ğg]lanm[ıi][şs]|a[ğg]l[ıi]yor)|[şs]iddet\s+(?:i[çc]eriyor|g[öo]steriliyor))/i;
+
+function isYoutubeSafetySymbolicFalsePositive(issue: QualityAuditIssue): boolean {
+  if (issue.source !== 'vision') return false;
+  const combined = `${issue.visualObservation} || ${issue.evidence} || ${issue.fixHint}`.normalize('NFC');
+  if (YT_SAFETY_ACTUAL_VIOLENCE_SHOWN_RE.test(combined)) return false;
+  return YT_SAFETY_MISSING_VIOLENCE_COMPLAINT_RE.test(combined);
+}
+
+const SYSTEM_HUD_ELEMENT_MENTION_RE =
+  /(?:(?:sa[ğg]|sol)\s+[üu]st\s+k[öo][şs]e(?:de|deki)?\s+(?:(?:tarih|konum|d[öo]nem|k[üu][çc][üu]k|belgesel|k[ıi]sa)\s+){0,4}(?:rozet|etiket|kutu|yaz[ıi])|["'«„“`']?SONU[ÇC]["'»“”`']?\s*(?:band[ıi]|kutusu|etiketi|[şs]eridi)|k[ıi]rm[ıi]z[ıi]\s+(?:[üu]st[üu]\s+[çc]izili|[çc]izgi|strikethrough)|[üu]st[üu]\s+[çc]izili\s+(?:eski|yanl[ıi][şs]|tez|metin)|strikethrough)/i;
+
+const SYSTEM_HUD_FALSE_ALARM_CLAIM_RE =
+  /(?:filigran|watermark|glitch|bozuk\s+ai|kopuk\s+kutu|hatal[ıi]\s+[çc]izgi|istenmeyen\s+etiket|yabanc[ıi]\s+kutu|ekran\s+hatas[ıi]|artefakt|artifact)/i;
+
+function isSystemHudDesignFalsePositive(issue: QualityAuditIssue): boolean {
+  if (issue.source !== 'vision') return false;
+  const combined = `${issue.visualObservation} || ${issue.evidence} || ${issue.fixHint}`.normalize('NFC');
+  return (
+    SYSTEM_HUD_ELEMENT_MENTION_RE.test(combined) &&
+    SYSTEM_HUD_FALSE_ALARM_CLAIM_RE.test(combined)
+  );
+}
+
 export function postFilterVisionIssues(params: {
   issues: QualityAuditIssue[];
   scene: AuditTimelineScene;
@@ -6558,13 +6821,25 @@ export function postFilterVisionIssues(params: {
   kept: QualityAuditIssue[];
   filtered: Array<{
     issue: QualityAuditIssue;
-    reason: 'no_op' | 'no_fix_needed' | 'vision_tr_diacritic' | 'cross_era_anchor';
+    reason:
+      | 'no_op'
+      | 'no_fix_needed'
+      | 'vision_tr_diacritic'
+      | 'cross_era_anchor'
+      | 'youtube_safety_symbolic_exemption'
+      | 'system_hud_design_exemption';
   }>;
 } {
   const kept: QualityAuditIssue[] = [];
   const filtered: Array<{
     issue: QualityAuditIssue;
-    reason: 'no_op' | 'no_fix_needed' | 'vision_tr_diacritic' | 'cross_era_anchor';
+    reason:
+      | 'no_op'
+      | 'no_fix_needed'
+      | 'vision_tr_diacritic'
+      | 'cross_era_anchor'
+      | 'youtube_safety_symbolic_exemption'
+      | 'system_hud_design_exemption';
   }> = [];
 
   for (const issue of params.issues) {
@@ -6582,6 +6857,14 @@ export function postFilterVisionIssues(params: {
     }
     if (isCrossEraFalseAnachronism(issue, params.scene, params.eraAnchor)) {
       filtered.push({ issue, reason: 'cross_era_anchor' });
+      continue;
+    }
+    if (isYoutubeSafetySymbolicFalsePositive(issue)) {
+      filtered.push({ issue, reason: 'youtube_safety_symbolic_exemption' });
+      continue;
+    }
+    if (isSystemHudDesignFalsePositive(issue)) {
+      filtered.push({ issue, reason: 'system_hud_design_exemption' });
       continue;
     }
     kept.push(issue);

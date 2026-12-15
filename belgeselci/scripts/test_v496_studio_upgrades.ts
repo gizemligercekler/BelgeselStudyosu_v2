@@ -335,7 +335,7 @@ async function test4_VisualMoodProjectIsolationAndGrading(tmpRoot: string): Prom
     brandCtx,
     normalizePersistedBrandConfig({
       outroTitle: 'Kanal Test',
-      visualMoodPreset: 'dark_ominous',
+      visualMoodPreset: 'cinematic_dim',
     })
   );
   const globalCfg = await readGlobalBrandConfig(brandCtx);
@@ -345,16 +345,18 @@ async function test4_VisualMoodProjectIsolationAndGrading(tmpRoot: string): Prom
     'visualMoodPreset must never be stored in global brand_config.json'
   );
 
-  // Patch Project A to dark_ominous; Project B must remain default neutral
+  // Patch Project A to warm_amber; Project B must remain default neutral
   await patchProjectBrandConfig(brandCtx, 'proje_baal', {
-    visualMoodPreset: 'dark_ominous',
+    visualMoodPreset: 'warm_amber',
   });
   const cfgA = await readProjectBrandConfig(brandCtx, 'proje_baal');
   const cfgB = await readProjectBrandConfig(brandCtx, 'proje_gobekli');
 
-  assert.equal(cfgA.config.visualMoodPreset, 'dark_ominous');
-  assert.notEqual(cfgB.config.visualMoodPreset, 'dark_ominous');
+  assert.equal(cfgA.config.visualMoodPreset, 'warm_amber');
+  assert.notEqual(cfgB.config.visualMoodPreset, 'warm_amber');
   assert.equal(resolveVisualMoodPreset(cfgB.config.visualMoodPreset), 'neutral');
+  // Legacy dark_ominous normalizes cleanly to cinematic_dim
+  assert.equal(resolveVisualMoodPreset('dark_ominous'), 'cinematic_dim');
 
   // Verify 0-LLM auto classifier & 1:1 preview grading
   assert.equal(
@@ -374,14 +376,15 @@ async function test4_VisualMoodProjectIsolationAndGrading(tmpRoot: string): Prom
     'tragic_dim'
   );
 
-  const darkGrade = resolveEffectiveSceneMoodGrade('dark_ominous', {
+  const dimGrade = resolveEffectiveSceneMoodGrade('dark_ominous', {
     mediaType: 'ai_image',
     lightingMood: 'none',
   });
-  assert.equal(darkGrade.exempt, false);
-  assert.equal(darkGrade.isActive, true);
-  assert.ok(darkGrade.mediaFilterCss.includes('brightness('), 'Expected CSS brightness filter');
-  assert.ok(Boolean(darkGrade.vignetteOverlayCss), 'Expected cinematic vignette overlay for dark_ominous');
+  assert.equal(dimGrade.visualMoodPreset, 'cinematic_dim');
+  assert.equal(dimGrade.exempt, false);
+  assert.equal(dimGrade.isActive, true);
+  assert.ok(dimGrade.mediaFilterCss.includes('brightness('), 'Expected CSS brightness filter');
+  assert.ok(Boolean(dimGrade.vignetteOverlayCss), 'Expected cinematic vignette overlay for cinematic_dim');
 
   const divineGrade = resolveEffectiveSceneMoodGrade('neutral', {
     mediaType: 'ai_image',
@@ -392,7 +395,7 @@ async function test4_VisualMoodProjectIsolationAndGrading(tmpRoot: string): Prom
   assert.ok(Boolean(divineGrade.glowOverlayCss), 'Expected warm top-center divine glow overlay');
 
   // custom_html and motion_graphic MUST be strictly exempt
-  const htmlGrade = resolveEffectiveSceneMoodGrade('dark_ominous', {
+  const htmlGrade = resolveEffectiveSceneMoodGrade('cinematic_dim', {
     mediaType: 'motion_graphic',
     lightingMood: 'dark_ominous',
     motionSpec: { template: 'custom_html' },

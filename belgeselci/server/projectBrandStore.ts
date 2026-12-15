@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { isValidMotionThemeId, type MotionThemeId } from './motionThemes.ts';
-import { isValidVisualMoodPreset, type VisualMoodPreset } from '../src/utils/visualMood.ts';
+import {
+  normalizeVisualMoodPresetOrUndefined,
+  type VisualMoodPreset,
+} from '../src/utils/visualMood.ts';
 
 export const ALLOWED_BRAND_LOGO_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 export const BRAND_LOGO_EXT_BY_MIME: Record<string, string> = {
@@ -242,9 +245,10 @@ export function normalizePersistedBrandConfig(
         )
       : [],
     ...(isValidMotionThemeId(src.motionThemeId) ? { motionThemeId: src.motionThemeId } : {}),
-    ...(isValidVisualMoodPreset(src.visualMoodPreset)
-      ? { visualMoodPreset: src.visualMoodPreset }
-      : {}),
+    ...(() => {
+      const normalizedMood = normalizeVisualMoodPresetOrUndefined(src.visualMoodPreset);
+      return normalizedMood ? { visualMoodPreset: normalizedMood } : {};
+    })(),
   };
 }
 
@@ -306,9 +310,10 @@ export function applyBrandConfigPatch(
       ? { musicOutroFadeOutSec: Math.max(0.5, Math.min(6, patch.musicOutroFadeOutSec)) }
       : {}),
     ...(isValidMotionThemeId(patch.motionThemeId) ? { motionThemeId: patch.motionThemeId } : {}),
-    ...(isValidVisualMoodPreset(patch.visualMoodPreset)
-      ? { visualMoodPreset: patch.visualMoodPreset }
-      : {}),
+    ...(() => {
+      const normalizedMood = normalizeVisualMoodPresetOrUndefined(patch.visualMoodPreset);
+      return normalizedMood ? { visualMoodPreset: normalizedMood } : {};
+    })(),
   };
   return normalizePersistedBrandConfig(next);
 }

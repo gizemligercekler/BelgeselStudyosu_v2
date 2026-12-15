@@ -6226,16 +6226,23 @@ def _compute_subpixel_crop_rect(
 
 VALID_VISUAL_MOOD_PRESETS: tuple[str, ...] = (
     "neutral",
+    "warm_amber",
+    "cinema_teal_amber",
+    "editorial_matte",
+    "nordic_slate",
     "cinematic_dim",
-    "dark_ominous",
-    "bright_archive",
 )
+LEGACY_VISUAL_MOOD_ALIASES: dict[str, str] = {
+    "dark_ominous": "cinematic_dim",
+    "bright_archive": "warm_amber",
+}
 VALID_SCENE_LIGHTING_MOODS: tuple[str, ...] = (
     "auto",
     "none",
     "tragic_dim",
     "dark_ominous",
     "divine_glow",
+    "sepia_memory",
 )
 
 _MOOD_DIVINE_GLOW_RE = re.compile(
@@ -6259,12 +6266,20 @@ _MOOD_DARK_OMINOUS_RE = re.compile(
     r"\bominous\b|\bdark\s+ritual\b|\bcursed\b|\bunderworld\b|\bblood\s+ritual\b|\babysmal\b|\bdread\b)",
     re.IGNORECASE,
 )
+_MOOD_SEPIA_MEMORY_RE = re.compile(
+    r"(?:\bgeçmişe\s+dönüş\b|\bgecmise\s+donus\b|\beski\s+(?:anı|ani|hatıra|hatira|arşiv\s+kaydı|arsiv\s+kaydi|fotoğraf\s+arşivi|fotograf\s+arsivi)\w*|"
+    r"\bçocukluk\s+anısı\b|\bcocukluk\s+anisi\b|\bnostaljik\s+(?:anı|ani|hatıra|hatira)\b|"
+    r"\bflashback\b|\bsepia\s+memory\b|\bnostalgic\s+memory\b|\barchival\s+memory\b)",
+    re.IGNORECASE,
+)
 
 
 def resolve_visual_mood_preset(raw: object) -> str:
     val = str(raw or "").strip().lower()
     if val in VALID_VISUAL_MOOD_PRESETS:
         return val
+    if val in LEGACY_VISUAL_MOOD_ALIASES:
+        return LEGACY_VISUAL_MOOD_ALIASES[val]
     return "neutral"
 
 
@@ -6289,6 +6304,10 @@ def is_scene_exempt_from_mood_grade(scene: dict | None) -> bool:
     mt = str(scene.get("media_type") or raw_sc.get("mediaType") or "").strip().lower()
     if mt in ("motion_graphic", "custom_html"):
         return True
+    ms = raw_sc.get("motionSpec") if isinstance(raw_sc.get("motionSpec"), dict) else {}
+    tpl = str(ms.get("template") or "").strip().lower()
+    if tpl in ("custom_html", "brand_intro", "brand_outro"):
+        return True
     return False
 
 
@@ -6310,6 +6329,8 @@ def classify_auto_scene_lighting_mood(scene: dict | None) -> str:
         return "tragic_dim"
     if _MOOD_DARK_OMINOUS_RE.search(haystack):
         return "dark_ominous"
+    if _MOOD_SEPIA_MEMORY_RE.search(haystack):
+        return "sepia_memory"
     return "none"
 
 
@@ -6318,7 +6339,10 @@ def resolve_scene_mood_grade(
     scene: dict | None,
 ) -> dict:
     """
-    v4.9.6: 1:1 Python mirror of `resolveEffectiveSceneMoodGrade` in `belgeselci/src/utils/visualMood.ts`.
+    v4.9.9: 1:1 Python mirror of `resolveEffectiveSceneMoodGrade` in `belgeselci/src/utils/visualMood.ts`.
+    6 broadcast-calibrated project presets (`neutral`, `warm_amber`, `cinema_teal_amber`,
+    `editorial_matte`, `nordic_slate`, `cinematic_dim`) + legacy `dark_ominous` -> `cinematic_dim`
+    normalization + per-scene `tragic_dim`, `dark_ominous`, `divine_glow`, `sepia_memory`.
     Strictly exempts `motion_graphic`, `custom_html`, and brand intro/outro clips.
     """
     preset = resolve_visual_mood_preset(visual_mood_preset)
@@ -6335,9 +6359,13 @@ def resolve_scene_mood_grade(
             "eq_brightness": 0.0,
             "eq_contrast": 1.0,
             "eq_saturation": 1.0,
+            "eq_gamma": 1.0,
             "vignette_angle": None,
             "vignette_center": None,
             "colorbalance": None,
+            "curves": None,
+            "unsharp": None,
+            "colorchannelmixer": None,
             "ffmpeg_filter": "",
         }
 
@@ -6346,83 +6374,138 @@ def resolve_scene_mood_grade(
     eq_brightness = 0.0
     eq_contrast = 1.0
     eq_saturation = 1.0
+    eq_gamma = 1.0
     vignette_strength = 0.0
-    warm_lift = 0.0
     divine_glow = 0.0
+    sepia_memory = 0.0
 
-    # 1) Project-level atmosphere preset
-    if preset == "cinematic_dim":
-        eq_brightness -= 0.055
-        eq_contrast += 0.06
-        eq_saturation -= 0.08
-        vignette_strength = max(vignette_strength, 0.34)
-    elif preset == "dark_ominous":
-        eq_brightness -= 0.11
-        eq_contrast += 0.12
-        eq_saturation -= 0.20
-        vignette_strength = max(vignette_strength, 0.56)
-    elif preset == "bright_archive":
-        eq_brightness += 0.045
-        eq_contrast += 0.03
-        eq_saturation += 0.06
-        warm_lift = max(warm_lift, 0.35)
+    colorbalance: str | None = None
+    curves: str | None = None
+    unsharp: str | None = None
+    colorchannelmixer: str | None = None
 
-    # 2) Scene-level emotional lighting refinement
+    # 1) Project-level 6 broadcast-calibrated Color Grading presets (midtones & faces NEVER crushed)
+    if preset == "warm_amber":
+        eq_brightness += 0.012
+        eq_contrast += 0.035
+        eq_saturation += 0.050
+        colorbalance = "colorbalance=rs=0.032:gs=0.010:bs=-0.028:rm=0.022:gm=0.008:bm=-0.022:rh=0.042:gh=0.020:bh=-0.032"
+        vignette_strength = max(vignette_strength, 0.18)
+    elif preset == "cinema_teal_amber":
+        eq_brightness += 0.018
+        eq_contrast += 0.045
+        eq_saturation += 0.040
+        eq_gamma = 1.020
+        colorbalance = "colorbalance=rs=-0.042:gs=0.012:bs=0.046:rm=0.012:gm=0.006:bm=-0.006:rh=0.045:gh=0.018:bh=-0.032"
+        vignette_strength = max(vignette_strength, 0.14)
+    elif preset == "editorial_matte":
+        eq_brightness += 0.010
+        eq_contrast -= 0.035
+        eq_saturation -= 0.115
+        curves = "curves=master='0/0.045 0.25/0.265 0.75/0.755 1/0.965'"
+        colorbalance = "colorbalance=rs=0.012:gs=0.008:bs=-0.006:rm=0.006:gm=0.004:bm=-0.004"
+        vignette_strength = max(vignette_strength, 0.14)
+    elif preset == "nordic_slate":
+        eq_brightness += 0.020
+        eq_contrast += 0.040
+        eq_saturation -= 0.090
+        eq_gamma = 1.020
+        colorbalance = "colorbalance=rs=-0.028:gs=0.004:bs=0.036:rm=-0.014:gm=0.004:bm=0.022:rh=-0.008:gh=0.006:bh=0.018"
+        unsharp = "unsharp=5:5:0.35:3:3:0.0"
+        vignette_strength = max(vignette_strength, 0.12)
+    elif preset == "cinematic_dim":
+        eq_brightness += 0.004
+        eq_contrast += 0.035
+        eq_saturation -= 0.055
+        eq_gamma = 1.040
+        vignette_strength = max(vignette_strength, 0.15)
+
+    # 2) Scene-level emotional lighting refinement (optional per-scene layer)
     if effective == "tragic_dim":
-        eq_brightness -= 0.07
-        eq_contrast += 0.05
-        eq_saturation -= 0.14
-        vignette_strength = max(vignette_strength, 0.54)
+        eq_brightness -= 0.055
+        eq_contrast += 0.045
+        eq_saturation -= 0.140
+        vignette_strength = max(vignette_strength, 0.50)
     elif effective == "dark_ominous":
-        eq_brightness -= 0.095
-        eq_contrast += 0.08
-        eq_saturation -= 0.18
-        vignette_strength = max(vignette_strength, 0.68)
+        eq_brightness -= 0.080
+        eq_contrast += 0.070
+        eq_saturation -= 0.180
+        vignette_strength = max(vignette_strength, 0.62)
     elif effective == "divine_glow":
-        eq_brightness += 0.04
-        eq_contrast += 0.04
-        eq_saturation += 0.05
-        eq_brightness = max(eq_brightness, -0.02)
-        vignette_strength = min(vignette_strength, 0.24)
+        eq_brightness += 0.038
+        eq_contrast += 0.035
+        eq_saturation += 0.050
+        eq_brightness = max(eq_brightness, -0.015)
+        vignette_strength = min(vignette_strength, 0.22)
         divine_glow = 1.0
+    elif effective == "sepia_memory":
+        eq_brightness += 0.008
+        eq_contrast -= 0.030
+        eq_saturation = min(eq_saturation, 0.620)
+        vignette_strength = max(vignette_strength, 0.34)
+        sepia_memory = 1.0
 
-    eq_brightness = round(max(-0.22, min(0.12, eq_brightness)), 3)
-    eq_contrast = round(max(0.85, min(1.24, eq_contrast)), 3)
-    eq_saturation = round(max(0.58, min(1.22, eq_saturation)), 3)
+    eq_brightness = round(max(-0.16, min(0.12, eq_brightness)), 3)
+    eq_contrast = round(max(0.86, min(1.22, eq_contrast)), 3)
+    eq_saturation = round(max(0.54, min(1.22, eq_saturation)), 3)
+    eq_gamma = round(max(0.92, min(1.12, eq_gamma)), 3)
 
     filters: list[str] = []
     if (
         abs(eq_brightness) > 0.004
         or abs(eq_contrast - 1.0) > 0.004
         or abs(eq_saturation - 1.0) > 0.004
+        or abs(eq_gamma - 1.0) > 0.004
     ):
-        filters.append(
-            f"eq=brightness={eq_brightness:.3f}:contrast={eq_contrast:.3f}:saturation={eq_saturation:.3f}"
-        )
+        eq_expr = f"eq=brightness={eq_brightness:.3f}:contrast={eq_contrast:.3f}:saturation={eq_saturation:.3f}"
+        if abs(eq_gamma - 1.0) > 0.004:
+            eq_expr += f":gamma={eq_gamma:.3f}"
+        filters.append(eq_expr)
 
-    colorbalance: str | None = None
+    if curves:
+        filters.append(curves)
+
     vignette_angle: str | None = None
     vignette_center: str | None = None
 
-    if divine_glow > 0.0:
+    if sepia_memory > 0.0:
+        colorchannelmixer = (
+            "colorchannelmixer=rr=0.630:rg=0.320:rb=0.090:"
+            "gr=0.180:gg=0.720:gb=0.085:"
+            "br=0.110:bg=0.220:bb=0.530"
+        )
+        filters.append(colorchannelmixer)
+    elif divine_glow > 0.0:
         colorbalance = "colorbalance=rs=0.025:gs=0.012:bs=-0.020:rh=0.075:gh=0.045:bh=-0.030"
         filters.append(colorbalance)
+    elif colorbalance:
+        filters.append(colorbalance)
+
+    if unsharp:
+        filters.append(unsharp)
+
+    if divine_glow > 0.0:
         vignette_angle = "PI/4.2"
         vignette_center = "x0=w/2:y0=h*0.14"
         filters.append(f"vignette=angle={vignette_angle}:{vignette_center}:eval=init")
-    else:
-        if warm_lift > 0.0:
-            colorbalance = "colorbalance=rs=0.020:gs=0.008:bs=-0.018:rm=0.025:gm=0.010:bm=-0.018"
-            filters.append(colorbalance)
-        if vignette_strength >= 0.62:
-            vignette_angle = "PI/3.3"
-            filters.append(f"vignette=angle={vignette_angle}:eval=init")
-        elif vignette_strength >= 0.48:
-            vignette_angle = "PI/3.8"
-            filters.append(f"vignette=angle={vignette_angle}:eval=init")
-        elif vignette_strength >= 0.28:
-            vignette_angle = "PI/5.0"
-            filters.append(f"vignette=angle={vignette_angle}:eval=init")
+    elif vignette_strength >= 0.60:
+        vignette_angle = "PI/3.4"
+        filters.append(f"vignette=angle={vignette_angle}:eval=init")
+    elif vignette_strength >= 0.46:
+        vignette_angle = "PI/3.9"
+        filters.append(f"vignette=angle={vignette_angle}:eval=init")
+    elif vignette_strength >= 0.30:
+        vignette_angle = "PI/4.6"
+        filters.append(f"vignette=angle={vignette_angle}:eval=init")
+    elif vignette_strength >= 0.25:
+        vignette_angle = "PI/5.2"
+        filters.append(f"vignette=angle={vignette_angle}:eval=init")
+    elif vignette_strength >= 0.16:
+        vignette_angle = "PI/5.6"
+        filters.append(f"vignette=angle={vignette_angle}:eval=init")
+    elif vignette_strength >= 0.10:
+        vignette_angle = "PI/6.0"
+        filters.append(f"vignette=angle={vignette_angle}:eval=init")
 
     return {
         "exempt": False,
@@ -6432,9 +6515,13 @@ def resolve_scene_mood_grade(
         "eq_brightness": eq_brightness,
         "eq_contrast": eq_contrast,
         "eq_saturation": eq_saturation,
+        "eq_gamma": eq_gamma,
         "vignette_angle": vignette_angle,
         "vignette_center": vignette_center,
         "colorbalance": colorbalance,
+        "curves": curves,
+        "unsharp": unsharp,
+        "colorchannelmixer": colorchannelmixer,
         "ffmpeg_filter": ",".join(filters),
     }
 
