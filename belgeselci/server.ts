@@ -196,6 +196,18 @@ import {
   scanSfxLibraryFiles,
 } from './server/sceneSfxLibrary.ts';
 import {
+  checkStockArchiveAppropriateness,
+  type StockAppropriatenessSceneContext,
+} from './server/stockAppropriatenessShield.ts';
+import {
+  deleteArchiveItems,
+  exportApprovedProjectMediaToArchive,
+  listArchiveItems,
+  resolveArchiveItemFileById,
+  updateArchiveItemMeta,
+  type ArchivePatchInput,
+} from './server/mediaArchiveManager.ts';
+import {
   analyzeScriptHealth,
   buildScriptArchitectPrompt,
   cleanScriptForTts,
@@ -1537,8 +1549,9 @@ export function rankLocalLibraryRecords(params: {
   query: string;
   strictAutoMatch?: boolean;
   itemsOverride?: LocalLibraryRecord[];
+  sceneContext?: StockAppropriatenessSceneContext;
 }): Array<{ item: LocalLibraryRecord; score: number }> {
-  const { mediaKind, query, strictAutoMatch = false, itemsOverride } = params;
+  const { mediaKind, query, strictAutoMatch = false, itemsOverride, sceneContext } = params;
   const items = itemsOverride ?? readActiveLocalLibrary().items;
   if (items.length === 0) return [];
 
@@ -1556,6 +1569,25 @@ export function rankLocalLibraryRecords(params: {
     const isLandscape =
       item.orientation === 'landscape' || (item.width > 0 && item.height > 0 && item.width >= item.height);
     if (!isLandscape) continue;
+
+    // v4.9.7 0-LLM Stock/Archive Appropriateness Shield (craft, epigraphy, civilization, unique setting)
+    if (strictAutoMatch || sceneContext) {
+      const shieldCtx: StockAppropriatenessSceneContext = sceneContext || {
+        title: query,
+        matchedExcerpt: query,
+      };
+      const shieldCheck = checkStockArchiveAppropriateness(shieldCtx, {
+        filename: item.filename,
+        cleanName: item.cleanName,
+        titleTr: item.titleTr,
+        descriptionTr: item.descriptionTr,
+        category: item.category,
+        tagsTr: item.tagsTr,
+        tagsEn: item.tagsEn,
+        source: 'local',
+      });
+      if (!shieldCheck.allowed) continue;
+    }
 
     const { score, matchedTokenCount, specificMatchedCount, exactPhraseMatch } =
       scoreLocalLibraryRecord(item, normalizedQuery, tokens);
@@ -7832,6 +7864,26 @@ ${candLines}`;
         const rec = archiveById.get(id);
         if (rec) {
           if (clusterTracker.isBlocked(rec)) return false;
+          // v4.9.7 0-LLM Stock/Archive Appropriateness Shield
+          const shield = checkStockArchiveAppropriateness(
+            {
+              title: scene.title,
+              era: scene.era,
+              matchedExcerpt: scene.matchedExcerpt,
+              projectContext: cleanProjectContext,
+            },
+            {
+              filename: rec.filename,
+              cleanName: rec.cleanName,
+              titleTr: rec.titleTr,
+              descriptionTr: rec.descriptionTr,
+              category: rec.category,
+              tagsTr: rec.tagsTr,
+              tagsEn: rec.tagsEn,
+              source: 'local',
+            }
+          );
+          if (!shield.allowed) return false;
           if (
             isMediaAlreadyUsed(usedMediaKeys, {
               id: rec.id,
@@ -8301,7 +8353,27 @@ export async function curateRemoteStockWithVision(params: {
     minScore = AI_MEDIA_CURATOR_MIN_SCORE,
   } = params;
 
-  const shortlist = candidates.slice(0, Math.max(1, Math.min(5, maxCandidates)));
+  // v4.9.7 0-LLM Stock Appropriateness Pre-Filter: reject craft/epigraphy/civilization/unique-setting
+  // contradictions BEFORE downloading thumbnails or spending Vision quota -> direct ai_image fallback
+  const shieldFilteredCandidates = candidates.filter((cand) => {
+    const check = checkStockArchiveAppropriateness(
+      {
+        title,
+        era,
+        matchedExcerpt,
+        projectContext,
+      },
+      {
+        title: cand.title,
+        filename: cand.filename,
+        cleanName: cand.cleanName,
+        source: cand.source,
+      }
+    );
+    return check.allowed;
+  });
+
+  const shortlist = shieldFilteredCandidates.slice(0, Math.max(1, Math.min(5, maxCandidates)));
   if (shortlist.length === 0) {
     return {
       approved: false,
@@ -8310,7 +8382,10 @@ export async function curateRemoteStockWithVision(params: {
       approvedCandidates: [],
       score: 0,
       runnerUpScore: 0,
-      reason: 'İncelenecek stok aday bulunamadı.',
+      reason:
+        candidates.length > 0
+          ? '0-LLM Stok Uygunluk Kalkanı tüm uyumsuz stok adaylarını reddetti -> doğrudan ai_image üretilmeli.'
+          : 'İncelenecek stok aday bulunamadı.',
       modelUsed: '',
       llmFailed: false,
       inspectedCount: 0,
@@ -21086,6 +21161,184 @@ KURALLAR:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Yerel arşiv dosyası sunulamadı.';
       console.error('[/api/local-library/file/:id] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // =========================================================================
+  // v4.9.7 — Single-Screen Media Archive Management Center (`media-library/`)
+  // Strict project isolation: archive deletes NEVER touch `projects/<slug>/`!
+  // =========================================================================
+  const ARCHIVE_ROOT_DIR = path.dirname(LOCAL_LIBRARY_JSON);
+
+  app.get('/api/archive/items', async (_req: Request, res: Response) => {
+    try {
+      const data = await listArchiveItems({
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+      res.json(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Medya arşivi listelenemedi.';
+      console.error('[GET /api/archive/items] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/archive/file/:id', async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.includes('..') || id.includes('/') || id.includes('\\')) {
+        res.status(400).json({ error: 'Geçersiz arşiv dosya ID.' });
+        return;
+      }
+      const found = await resolveArchiveItemFileById({
+        id,
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+      if (!found || !fs.existsSync(found.absPath)) {
+        res.status(404).json({ error: 'Arşiv dosyası bulunamadı.' });
+        return;
+      }
+
+      const stat = await fsp.stat(found.absPath);
+      const fileSize = stat.size;
+      const ext = path.extname(found.absPath).toLowerCase();
+      const mimeMap: Record<string, string> = {
+        '.mp4': 'video/mp4',
+        '.mov': 'video/quicktime',
+        '.webm': 'video/webm',
+        '.m4v': 'video/x-m4v',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+      };
+      const contentType = mimeMap[ext] || 'application/octet-stream';
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=120');
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+        const [startStr, endStr] = rangeHeader.replace(/^bytes=/, '').split('-');
+        let start = startStr ? parseInt(startStr, 10) : 0;
+        let end = endStr ? parseInt(endStr, 10) : fileSize - 1;
+        if (!startStr && endStr) {
+          const suffixLen = parseInt(endStr, 10);
+          start = Math.max(0, fileSize - suffixLen);
+          end = fileSize - 1;
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start >= fileSize || end < start) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        end = Math.min(end, fileSize - 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        const stream = fs.createReadStream(found.absPath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).json({ error: 'Arşiv dosyası okunamadı.' });
+          else res.end();
+        });
+        res.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(fileSize));
+      const stream = fs.createReadStream(found.absPath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).json({ error: 'Arşiv dosyası okunamadı.' });
+        else res.end();
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      res.status(200);
+      stream.pipe(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Arşiv dosyası sunulamadı.';
+      console.error('[GET /api/archive/file/:id] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/archive/items/:id', async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.includes('..') || id.includes('/') || id.includes('\\')) {
+        res.status(400).json({ error: 'Geçersiz arşiv öğesi ID.' });
+        return;
+      }
+      const body = (req.body || {}) as ArchivePatchInput;
+      const updated = await updateArchiveItemMeta({
+        id,
+        patch: body,
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+      res.json({ ok: true, item: updated });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Arşiv metadatası güncellenemedi.';
+      console.error('[PATCH /api/archive/items/:id] error:', msg);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/archive/items', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { ids?: string[]; relPaths?: string[] };
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      const relPaths = Array.isArray(body.relPaths) ? body.relPaths : [];
+      if (ids.length === 0 && relPaths.length === 0) {
+        res.status(400).json({ error: 'Silinecek en az bir arşiv öğesi (ids veya relPaths) belirtilmelidir.' });
+        return;
+      }
+      const result = await deleteArchiveItems({
+        ids,
+        relPaths,
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+      const statusCode = result.deletedCount > 0 ? 200 : 400;
+      res.status(statusCode).json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Arşiv öğeleri silinemedi.';
+      console.error('[DELETE /api/archive/items] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/archive/export-approved', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı (${rawSlug}).` });
+        return;
+      }
+      const body = (req.body || {}) as { rejectedSceneIndices?: number[] };
+      const rejectedSet = new Set<number>(
+        Array.isArray(body.rejectedSceneIndices)
+          ? body.rejectedSceneIndices.filter((n) => Number.isInteger(n) && n >= 0)
+          : []
+      );
+      const result = await exportApprovedProjectMediaToArchive({
+        projectSlug: rawSlug,
+        projectDir,
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        rejectedSceneIndices: rejectedSet,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Onaylı proje medyaları arşive aktarılamadı.';
+      console.error('[POST /api/projects/:slug/archive/export-approved] error:', msg);
       res.status(500).json({ error: msg });
     }
   });

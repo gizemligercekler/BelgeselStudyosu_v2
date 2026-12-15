@@ -1,5 +1,10 @@
 import {
   AmbienceStatusResponse,
+  ArchiveDeleteResult,
+  ArchiveExportApprovedResult,
+  ArchiveListResponse,
+  ArchiveManagedItem,
+  ArchivePatchInput,
   AtmosphereFxMode,
   BrandMusicTrackInfo,
   BrandPackagingConfig,
@@ -5313,4 +5318,100 @@ export async function generateMusicPromptApi(
   }
   return result.data;
 }
+
+// ---------------------------------------------------------------------------
+// v4.9.7: Single-Screen Media Archive Management Center API
+// ---------------------------------------------------------------------------
+export async function fetchArchiveItemsApi(
+  filters?: {
+    kind?: 'all' | 'image' | 'video';
+    quality?: 'all' | 'problematic' | 'duplicate' | 'ok' | 'untagged';
+    category?: string;
+    era?: string;
+    search?: string;
+  },
+  signal?: AbortSignal
+): Promise<ArchiveListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.kind && filters.kind !== 'all') params.set('kind', filters.kind);
+  if (filters?.quality && filters.quality !== 'all') params.set('quality', filters.quality);
+  if (filters?.category) params.set('category', filters.category);
+  if (filters?.era) params.set('era', filters.era);
+  if (filters?.search?.trim()) params.set('search', filters.search.trim());
+  const qs = params.toString();
+  const url = qs ? `/api/archive/items?${qs}` : '/api/archive/items';
+
+  const result = await runSingleFetch<ArchiveListResponse>(
+    url,
+    { method: 'GET' },
+    'Medya Arşivi Listesi',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function updateArchiveItemMetaApi(
+  itemId: string,
+  patch: ArchivePatchInput,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; item: ArchiveManagedItem }> {
+  const result = await runSingleFetch<{ ok: boolean; item: ArchiveManagedItem }>(
+    `/api/archive/items/${encodeURIComponent(itemId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Arşiv Öğesi Güncelleme',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function deleteArchiveItemsApi(
+  ids: string[],
+  signal?: AbortSignal
+): Promise<ArchiveDeleteResult> {
+  const result = await runSingleFetch<ArchiveDeleteResult>(
+    '/api/archive/items',
+    {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    },
+    'Arşivden Güvenli Silme',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function exportApprovedProjectMediaToArchiveApi(
+  projectSlug: string,
+  signal?: AbortSignal
+): Promise<ArchiveExportApprovedResult> {
+  const result = await runSingleFetch<ArchiveExportApprovedResult>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/archive/export-approved`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    },
+    'Proje Medyalarını Arşive Aktarma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 

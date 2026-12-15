@@ -19,10 +19,12 @@ export const DEFAULT_SFX_CATALOG: ReadonlyArray<{
   { file: 'chart_tick.wav', label: 'Veri / Kronoloji Tıkı (Tick)' },
   { file: 'map_chime.wav', label: 'Harita Durağı Tınısı (Chime)' },
   { file: 'scene_swell.wav', label: 'Yumuşak Sahne Nefesi (Swell)' },
+  { file: 'thunder_crack_rumble.mp3', label: 'Şimşek & Gök Gürültüsü (Thunder)' },
 ];
 
 const MIN_SFX_COLLISION_GAP_SEC = 1.5;
 const MIN_SWELL_GAP_SEC = 14.0;
+const MIN_THUNDER_GAP_SEC = 35.0;
 
 interface CandidateSfx {
   atSec: number;
@@ -36,6 +38,39 @@ function clampVolumeDb(db: number): number {
   return Math.max(-40, Math.min(0, Math.round(db)));
 }
 
+function sceneHasVisualOrAtmosphereLightning(sc: TimelineScene): boolean {
+  if (sc.muteAutoSfx === true) return false;
+  if (sc.customSfx?.path && sc.customSfx.path.trim().length > 0) return false;
+  const scRec = sc as unknown as Record<string, unknown>;
+  const atm = [
+    typeof scRec.atmosphereFx === 'string' ? scRec.atmosphereFx : '',
+    typeof scRec.atmosphereTag === 'string' ? scRec.atmosphereTag : '',
+    typeof sc.motionSpec?.data?.atmosphere === 'string' ? sc.motionSpec.data.atmosphere : '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  if (
+    atm.includes('lightning') ||
+    atm.includes('thunder') ||
+    atm.includes('storm') ||
+    atm.includes('simsek')
+  ) {
+    return true;
+  }
+  const visual = [
+    sc.imagePrompt || '',
+    typeof scRec.visualDescription === 'string' ? scRec.visualDescription : '',
+    typeof scRec.visualPrompt === 'string' ? scRec.visualPrompt : '',
+    sc.filename || '',
+    typeof scRec.sourceFile === 'string' ? scRec.sourceFile : '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  return /\b(?:lightning|thunderbolt|thunderstorm|storm\s*cloud|bolt\s*of\s*lightning|şimşek|simsek|yıldırım|yildirim)\b/.test(
+    visual
+  );
+}
+
 /**
  * Generates a balanced, non-overlapping automatic documentary SFX track:
  * - 0.25s before each chapter title -> chapter_whoosh.wav (volumeDb)
@@ -43,6 +78,8 @@ function clampVolumeDb(db: number): number {
  *     * highlighter_doc -> startSec + 0.9s: marker_highlight.wav (volumeDb + 2)
  *     * data_chart / timeline_bar -> startSec + 0.3s: chart_tick.wav (volumeDb)
  *     * route_map -> startSec + 0.4s: map_chime.wav (volumeDb)
+ * - v4.9.7: Visually/atmosphere-confirmed lightning/storm scenes (`atmo_v495_lightning_subtle`,
+ *   storm/lightning visual prompt) -> thunder_crack_rumble.mp3 (NEVER triggered from narration alone!)
  * - Major transitions (static image -> video) if >= 14s since last SFX -> scene_swell.wav (volumeDb - 3)
  * - Collision guard: skips any second SFX within 1.5s of an already-placed SFX, clamps negative times to 0.
  */
@@ -71,8 +108,23 @@ export function generateAutoSfxTrack(
     });
   }
 
-  // 2. Motion graphic scene triggers by template
+  // 2. Motion graphic scene triggers by template + v4.9.7 visual/atmosphere lightning auto-discovery
+  let lastThunderAt = -Infinity;
   for (const sc of scenes) {
+    if (sceneHasVisualOrAtmosphereLightning(sc)) {
+      const thunderAt = round2(Math.max(0, sc.startSec + 0.35));
+      if (thunderAt - lastThunderAt >= MIN_THUNDER_GAP_SEC) {
+        primaryCandidates.push({
+          atSec: thunderAt,
+          file: 'thunder_crack_rumble.mp3',
+          volumeDb: clampVolumeDb(baseDb + 1),
+          label: `Şimşek & Gök Gürültüsü (#${sc.orderNumber})`,
+          priority: 2,
+        });
+        lastThunderAt = thunderAt;
+      }
+    }
+
     const mediaType = resolveSceneMediaType(sc);
     if (mediaType !== 'motion_graphic') continue;
 
@@ -112,7 +164,7 @@ export function generateAutoSfxTrack(
     }
   }
 
-  // Sort primary candidates by time (ties broken by priority: chapters before motion)
+  // Sort primary candidates by time (ties broken by priority: chapters before motion/thunder)
   primaryCandidates.sort((a, b) => a.atSec - b.atSec || a.priority - b.priority);
 
   const placed: CandidateSfx[] = [];

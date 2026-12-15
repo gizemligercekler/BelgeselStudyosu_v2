@@ -1,0 +1,1042 @@
+/**
+ * v4.9.7 — Single-Screen Media Archive Management Center (`media-library/`)
+ *
+ * Security & Isolation Guarantees:
+ *  - Every project's `projects/<slug>/media/` directory is a permanent isolated copy.
+ *  - Exporting from a project to `media-library/` ALWAYS copies independently (never moves/deletes project files)
+ *    with SHA-256 deduplication (`mediaFingerprint.ts` / `mediaIntakeClassifier.ts`).
+ *  - Deleting from the archive ONLY ever unlinks files strictly confined inside `mediaLibraryRoot`
+ *    (strict lexical + realpath symlink root-jail; path traversal and `projects/` are unconditionally blocked).
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { promises as fsp } from 'node:fs';
+import path from 'node:path';
+import { writeJsonFileAtomic } from './timelineIo.ts';
+import {
+  computeFileSha256,
+  sanitizeAsciiSlug,
+  sanitizeCategoryFolderName,
+} from './services/mediaIntakeClassifier.ts';
+
+function probeImageDimensionsSync(filePath: string): { width: number; height: number } | null {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(65536);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (bytesRead < 24) return null;
+
+      // PNG: 8-byte signature + IHDR chunk (width at 16, height at 20)
+      if (
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      ) {
+        const width = buf.readUInt32BE(16);
+        const height = buf.readUInt32BE(20);
+        if (width > 0 && height > 0) return { width, height };
+      }
+
+      // JPEG: FF D8 ... SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15
+      if (buf[0] === 0xff && buf[1] === 0xd8) {
+        let offset = 2;
+        while (offset + 9 < bytesRead) {
+          if (buf[offset] !== 0xff) {
+            offset += 1;
+            continue;
+          }
+          const marker = buf[offset + 1];
+          if (marker === 0xd9 || marker === 0xda) break;
+          if (
+            (marker >= 0xc0 && marker <= 0xc3) ||
+            (marker >= 0xc5 && marker <= 0xc7) ||
+            (marker >= 0xc9 && marker <= 0xcb) ||
+            (marker >= 0xcd && marker <= 0xcf)
+          ) {
+            const height = buf.readUInt16BE(offset + 5);
+            const width = buf.readUInt16BE(offset + 7);
+            if (width > 0 && height > 0) return { width, height };
+            break;
+          }
+          const segLen = buf.readUInt16BE(offset + 2);
+          if (segLen < 2) break;
+          offset += 2 + segLen;
+        }
+      }
+
+      // WebP: RIFF....WEBP (VP8X / VP8L / VP8 )
+      if (
+        bytesRead >= 30 &&
+        buf.toString('ascii', 0, 4) === 'RIFF' &&
+        buf.toString('ascii', 8, 12) === 'WEBP'
+      ) {
+        const chunk = buf.toString('ascii', 12, 16);
+        if (chunk === 'VP8X') {
+          const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+          const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+          if (width > 0 && height > 0) return { width, height };
+        } else if (chunk === 'VP8L' && buf[20] === 0x2f) {
+          const bits = buf.readUInt32LE(21);
+          const width = (bits & 0x3fff) + 1;
+          const height = ((bits >> 14) & 0x3fff) + 1;
+          if (width > 0 && height > 0) return { width, height };
+        } else if (chunk === 'VP8 ') {
+          const width = buf.readUInt16LE(26) & 0x3fff;
+          const height = buf.readUInt16LE(28) & 0x3fff;
+          if (width > 0 && height > 0) return { width, height };
+        }
+      }
+      return null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+export type ArchiveQualityFlag = 'low_res' | 'non_16_9' | 'duplicate' | 'untagged' | 'ok';
+
+export interface ArchiveLibraryRecord {
+  id: string;
+  filePath: string;
+  filename: string;
+  cleanName?: string;
+  mediaKind: 'image' | 'video';
+  category: string;
+  era?: string;
+  titleTr?: string;
+  descriptionTr?: string;
+  tagsTr?: string[];
+  tagsEn?: string[];
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  orientation?: string;
+  qualityScore?: number;
+  qualityDecision?: string;
+  qualityNote?: string;
+  sha256?: string;
+  addedAt?: string;
+  sourceProject?: string;
+  [key: string]: unknown;
+}
+
+export interface ArchiveManagedItem {
+  id: string;
+  relPath: string;
+  filename: string;
+  mediaKind: 'image' | 'video';
+  sizeBytes: number;
+  mtimeMs: number;
+  width: number;
+  height: number;
+  aspectRatio: number | null;
+  durationSec: number | null;
+  category: string;
+  era: string;
+  titleTr: string;
+  tagsTr: string[];
+  tagsEn: string[];
+  qualityNote: string;
+  qualityFlags: ArchiveQualityFlag[];
+  hasProblem: boolean;
+  isDuplicate: boolean;
+  duplicateGroupHash?: string;
+  sha256: string;
+  indexed: boolean;
+  previewUrl: string;
+}
+
+export interface ArchiveListStats {
+  total: number;
+  images: number;
+  videos: number;
+  ok: number;
+  problematic: number;
+  lowRes: number;
+  non169: number;
+  duplicates: number;
+  untagged: number;
+  totalSizeBytes: number;
+}
+
+export interface ArchiveListResponse {
+  items: ArchiveManagedItem[];
+  stats: ArchiveListStats;
+  categories: string[];
+  eras: string[];
+}
+
+export interface ArchivePatchInput {
+  category?: string;
+  era?: string;
+  titleTr?: string;
+  tagsTr?: string[];
+  tagsEn?: string[];
+  qualityNote?: string;
+}
+
+export interface ArchiveDeleteResult {
+  ok: boolean;
+  deletedCount: number;
+  deletedIds: string[];
+  deletedRelPaths: string[];
+  rejected: Array<{ target: string; reason: string }>;
+}
+
+export interface ArchiveExportApprovedResult {
+  ok: boolean;
+  projectSlug: string;
+  exportedCount: number;
+  skippedDuplicateCount: number;
+  skippedLowQualityOrExcludedCount: number;
+  exportedItems: Array<{
+    id: string;
+    sourceRelPath: string;
+    archiveRelPath: string;
+    category: string;
+    mediaKind: 'image' | 'video';
+  }>;
+  summaryTr: string;
+}
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.m4v']);
+const SKIP_DIR_NAMES = new Set(['.git', 'node_modules', '_trash', '__pycache__', '.cache']);
+const UNTAGGED_CATEGORIES = new Set(['', 'genel', 'uncategorized', '_bekleyen', 'bekleyen', 'other', 'diger']);
+
+function toPosix(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+
+function getRealRoot(rootDir: string): string {
+  const abs = path.resolve(rootDir);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/**
+ * Strictly confines a relative or candidate path inside `mediaLibraryRoot`.
+ * Blocks null bytes, `..` traversal, symlink escapes, root directory itself,
+ * and any path containing `projects/` outside `mediaLibraryRoot`.
+ */
+export function resolveStrictlyInsideMediaLibrary(
+  mediaLibraryRoot: string,
+  candidatePath: string
+): { safe: true; absPath: string; relPath: string } | { safe: false; reason: string } {
+  const raw = String(candidatePath || '').trim();
+  if (!raw || raw.includes('\0')) {
+    return { safe: false, reason: 'Geçersiz veya boş dosya yolu.' };
+  }
+
+  const rootReal = getRealRoot(mediaLibraryRoot);
+
+  // Reject explicit traversal segments immediately when relative
+  if (!path.isAbsolute(raw)) {
+    const normalizedRel = raw.replace(/\\/g, '/');
+    const parts = normalizedRel.split('/');
+    if (parts.some((seg) => seg === '..')) {
+      return { safe: false, reason: 'Dizin dışına çıkış (path traversal) engellendi.' };
+    }
+  }
+
+  const resolvedLexical = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rootReal, raw);
+  if (resolvedLexical === rootReal) {
+    return { safe: false, reason: 'Arşiv kök klasörü silinemez.' };
+  }
+  if (!resolvedLexical.startsWith(rootReal + path.sep)) {
+    return { safe: false, reason: 'Hedef dosya media-library dışındadır (erişim reddedildi).' };
+  }
+
+  // Symlink confinement check: if path exists, verify lstat and realpath stay inside rootReal
+  if (fs.existsSync(resolvedLexical)) {
+    try {
+      const lst = fs.lstatSync(resolvedLexical);
+      if (lst.isSymbolicLink()) {
+        const targetReal = fs.realpathSync(resolvedLexical);
+        if (!targetReal.startsWith(rootReal + path.sep)) {
+          return { safe: false, reason: 'Symlink arşiv kök klasörü dışına taşıyor (engellendi).' };
+        }
+      }
+      const realTarget = fs.realpathSync(resolvedLexical);
+      if (realTarget === rootReal || !realTarget.startsWith(rootReal + path.sep)) {
+        return { safe: false, reason: 'Gerçek dosya yolu media-library dışındadır (engellendi).' };
+      }
+    } catch {
+      return { safe: false, reason: 'Dosya gerçek yolu doğrulanamadı (engellendi).' };
+    }
+  } else {
+    // Also verify nearest existing ancestor is inside rootReal
+    let probe = path.dirname(resolvedLexical);
+    while (probe && probe !== path.dirname(probe) && !fs.existsSync(probe)) {
+      probe = path.dirname(probe);
+    }
+    if (fs.existsSync(probe)) {
+      try {
+        const parentReal = fs.realpathSync(probe);
+        if (parentReal !== rootReal && !parentReal.startsWith(rootReal + path.sep)) {
+          return { safe: false, reason: 'Üst klasör media-library dışındadır (engellendi).' };
+        }
+      } catch {
+        return { safe: false, reason: 'Üst klasör yolu doğrulanamadı.' };
+      }
+    }
+  }
+
+  const relPath = toPosix(path.relative(rootReal, resolvedLexical));
+  if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) {
+    return { safe: false, reason: 'Güvensiz göreli arşiv yolu.' };
+  }
+
+  return { safe: true, absPath: resolvedLexical, relPath };
+}
+
+function readLocalLibraryDoc(localLibraryJsonPath: string): {
+  rawDoc: Record<string, unknown>;
+  items: ArchiveLibraryRecord[];
+} {
+  if (!fs.existsSync(localLibraryJsonPath)) {
+    return { rawDoc: { version: 1, items: [] }, items: [] };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(localLibraryJsonPath, 'utf-8')) as Record<string, unknown>;
+    const items = Array.isArray(raw.items) ? (raw.items as ArchiveLibraryRecord[]) : [];
+    return { rawDoc: raw, items };
+  } catch {
+    return { rawDoc: { version: 1, items: [] }, items: [] };
+  }
+}
+
+async function writeLocalLibraryDoc(
+  localLibraryJsonPath: string,
+  rawDoc: Record<string, unknown>,
+  items: ArchiveLibraryRecord[]
+): Promise<void> {
+  await fsp.mkdir(path.dirname(localLibraryJsonPath), { recursive: true });
+  const nextDoc = {
+    ...rawDoc,
+    updatedAt: new Date().toISOString(),
+    totalItems: items.length,
+    items,
+  };
+  await writeJsonFileAtomic(localLibraryJsonPath, nextDoc);
+}
+
+function buildDeterministicFsId(relPath: string): string {
+  const hash = crypto.createHash('sha1').update(toPosix(relPath).toLowerCase()).digest('hex').slice(0, 12);
+  return `arch_${hash}`;
+}
+
+function scanMediaFilesRecursive(rootDir: string): Array<{
+  absPath: string;
+  relPath: string;
+  mediaKind: 'image' | 'video';
+  sizeBytes: number;
+  mtimeMs: number;
+}> {
+  const results: Array<{
+    absPath: string;
+    relPath: string;
+    mediaKind: 'image' | 'video';
+    sizeBytes: number;
+    mtimeMs: number;
+  }> = [];
+  if (!fs.existsSync(rootDir)) return results;
+
+  const rootReal = getRealRoot(rootDir);
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 8) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      if (SKIP_DIR_NAMES.has(ent.name.toLowerCase())) continue;
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isSymbolicLink()) continue; // Never follow symlinks during scan
+      if (ent.isDirectory()) {
+        walk(fullPath, depth + 1);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const ext = path.extname(ent.name).toLowerCase();
+      const mediaKind: 'image' | 'video' | null = IMAGE_EXTS.has(ext)
+        ? 'image'
+        : VIDEO_EXTS.has(ext)
+          ? 'video'
+          : null;
+      if (!mediaKind) continue;
+      try {
+        const st = fs.statSync(fullPath);
+        const relPath = toPosix(path.relative(rootReal, fullPath));
+        results.push({
+          absPath: fullPath,
+          relPath,
+          mediaKind,
+          sizeBytes: st.size,
+          mtimeMs: st.mtimeMs,
+        });
+      } catch {
+        // Ignore unreadable file
+      }
+    }
+  };
+
+  walk(rootReal, 0);
+  return results;
+}
+
+function computeQualityFlags(params: {
+  width: number;
+  height: number;
+  isDuplicate: boolean;
+  category: string;
+  tagsTr: string[];
+  tagsEn: string[];
+}): ArchiveQualityFlag[] {
+  const flags: ArchiveQualityFlag[] = [];
+  const { width, height, isDuplicate, category, tagsTr, tagsEn } = params;
+
+  if (width > 0 && height > 0) {
+    if (width < 1280 || height < 720) {
+      flags.push('low_res');
+    }
+    const aspect = width / height;
+    const targetAspect = 16 / 9;
+    if (Math.abs(aspect - targetAspect) > 0.22) {
+      flags.push('non_16_9');
+    }
+  }
+
+  if (isDuplicate) {
+    flags.push('duplicate');
+  }
+
+  const catLower = String(category || '').trim().toLowerCase();
+  if (UNTAGGED_CATEGORIES.has(catLower) && tagsTr.length === 0 && tagsEn.length === 0) {
+    flags.push('untagged');
+  }
+
+  if (flags.length === 0) {
+    flags.push('ok');
+  }
+  return flags;
+}
+
+/**
+ * Lists and analyzes every image & video inside `media-library/` with 0-LLM quality flags
+ * (`low_res`, `non_16_9`, `duplicate`, `untagged`, `ok`) merged with `local_library.json`.
+ */
+export async function listArchiveItems(options: {
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+}): Promise<ArchiveListResponse> {
+  const rootReal = getRealRoot(options.mediaLibraryRoot);
+  const { items: indexedRecords } = readLocalLibraryDoc(options.localLibraryJsonPath);
+
+  const byRelPath = new Map<string, ArchiveLibraryRecord>();
+  for (const rec of indexedRecords) {
+    if (!rec || typeof rec.filePath !== 'string') continue;
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, rec.filePath);
+    if (check.safe) {
+      byRelPath.set(check.relPath.toLowerCase(), rec);
+    }
+  }
+
+  const diskFiles = scanMediaFilesRecursive(rootReal);
+
+  // Compute SHA-256 fingerprints to detect exact duplicates deterministically
+  const hashCounts = new Map<string, number>();
+  const fileHashes = new Map<string, string>();
+  for (const df of diskFiles) {
+    const rec = byRelPath.get(df.relPath.toLowerCase());
+    let sha = typeof rec?.sha256 === 'string' && rec.sha256.length >= 16 ? rec.sha256 : '';
+    if (!sha && df.sizeBytes > 0) {
+      try {
+        sha = await computeFileSha256(df.absPath);
+      } catch {
+        sha = '';
+      }
+    }
+    fileHashes.set(df.relPath.toLowerCase(), sha);
+    if (sha) {
+      hashCounts.set(sha, (hashCounts.get(sha) || 0) + 1);
+    }
+  }
+
+  const managedItems: ArchiveManagedItem[] = [];
+  const categoriesSet = new Set<string>();
+  const erasSet = new Set<string>();
+
+  for (const df of diskFiles) {
+    const rec = byRelPath.get(df.relPath.toLowerCase());
+    const sha = fileHashes.get(df.relPath.toLowerCase()) || '';
+    const isDuplicate = Boolean(sha && (hashCounts.get(sha) || 0) > 1);
+
+    let width = typeof rec?.width === 'number' && rec.width > 0 ? rec.width : 0;
+    let height = typeof rec?.height === 'number' && rec.height > 0 ? rec.height : 0;
+    if (df.mediaKind === 'image' && (width === 0 || height === 0)) {
+      const dims = probeImageDimensionsSync(df.absPath);
+      if (dims) {
+        width = dims.width;
+        height = dims.height;
+      }
+    }
+
+    const topFolder = df.relPath.includes('/') ? df.relPath.split('/')[0] : 'genel';
+    const category = String(rec?.category || topFolder || 'genel').trim();
+    const era = String(rec?.era || '').trim();
+    const titleTr = String(rec?.titleTr || rec?.cleanName || path.basename(df.relPath)).trim();
+    const tagsTr = Array.isArray(rec?.tagsTr)
+      ? rec.tagsTr.map((t) => String(t).trim()).filter(Boolean)
+      : [];
+    const tagsEn = Array.isArray(rec?.tagsEn)
+      ? rec.tagsEn.map((t) => String(t).trim()).filter(Boolean)
+      : [];
+    const qualityNote = String(rec?.qualityNote || '').trim();
+    const id = String(rec?.id || buildDeterministicFsId(df.relPath));
+
+    const qualityFlags = computeQualityFlags({
+      width,
+      height,
+      isDuplicate,
+      category,
+      tagsTr,
+      tagsEn,
+    });
+    const hasProblem = qualityFlags.some((f) => f === 'low_res' || f === 'non_16_9' || f === 'duplicate');
+
+    if (category) categoriesSet.add(category);
+    if (era) erasSet.add(era);
+
+    managedItems.push({
+      id,
+      relPath: df.relPath,
+      filename: path.basename(df.relPath),
+      mediaKind: df.mediaKind,
+      sizeBytes: df.sizeBytes,
+      mtimeMs: df.mtimeMs,
+      width,
+      height,
+      aspectRatio: width > 0 && height > 0 ? Number((width / height).toFixed(3)) : null,
+      durationSec: typeof rec?.durationSec === 'number' && rec.durationSec > 0 ? rec.durationSec : null,
+      category,
+      era,
+      titleTr,
+      tagsTr,
+      tagsEn,
+      qualityNote,
+      qualityFlags,
+      hasProblem,
+      isDuplicate,
+      ...(isDuplicate && sha ? { duplicateGroupHash: sha.slice(0, 12) } : {}),
+      sha256: sha,
+      indexed: Boolean(rec),
+      previewUrl: `/api/archive/file/${encodeURIComponent(id)}`,
+    });
+  }
+
+  managedItems.sort((a, b) => b.mtimeMs - a.mtimeMs || a.filename.localeCompare(b.filename));
+
+  const stats: ArchiveListStats = {
+    total: managedItems.length,
+    images: managedItems.filter((i) => i.mediaKind === 'image').length,
+    videos: managedItems.filter((i) => i.mediaKind === 'video').length,
+    ok: managedItems.filter((i) => i.qualityFlags.includes('ok')).length,
+    problematic: managedItems.filter((i) => i.hasProblem).length,
+    lowRes: managedItems.filter((i) => i.qualityFlags.includes('low_res')).length,
+    non169: managedItems.filter((i) => i.qualityFlags.includes('non_16_9')).length,
+    duplicates: managedItems.filter((i) => i.isDuplicate).length,
+    untagged: managedItems.filter((i) => i.qualityFlags.includes('untagged')).length,
+    totalSizeBytes: managedItems.reduce((sum, i) => sum + i.sizeBytes, 0),
+  };
+
+  return {
+    items: managedItems,
+    stats,
+    categories: Array.from(categoriesSet).sort((a, b) => a.localeCompare(b, 'tr')),
+    eras: Array.from(erasSet).sort((a, b) => a.localeCompare(b, 'tr')),
+  };
+}
+
+/**
+ * Resolves a safe file path inside `mediaLibraryRoot` by archive item ID for preview streaming.
+ */
+export async function resolveArchiveItemFileById(options: {
+  id: string;
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+}): Promise<{ absPath: string; relPath: string; mediaKind: 'image' | 'video' } | null> {
+  const cleanId = String(options.id || '').trim();
+  if (!cleanId) return null;
+  const rootReal = getRealRoot(options.mediaLibraryRoot);
+  const { items } = readLocalLibraryDoc(options.localLibraryJsonPath);
+
+  const rec = items.find((it) => it && it.id === cleanId);
+  if (rec && typeof rec.filePath === 'string') {
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, rec.filePath);
+    if (check.safe && fs.existsSync(check.absPath)) {
+      return {
+        absPath: check.absPath,
+        relPath: check.relPath,
+        mediaKind: rec.mediaKind === 'video' ? 'video' : 'image',
+      };
+    }
+  }
+
+  // Fallback for unindexed files scanned directly inside media-library/
+  const diskFiles = scanMediaFilesRecursive(rootReal);
+  for (const df of diskFiles) {
+    if (buildDeterministicFsId(df.relPath) === cleanId) {
+      return {
+        absPath: df.absPath,
+        relPath: df.relPath,
+        mediaKind: df.mediaKind,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Updates metadata (category, era, tags, qualityNote, titleTr) for an archive item
+ * and writes `local_library.json` atomically.
+ */
+export async function updateArchiveItemMeta(options: {
+  id: string;
+  patch: ArchivePatchInput;
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+}): Promise<ArchiveManagedItem> {
+  const cleanId = String(options.id || '').trim();
+  if (!cleanId) throw new Error('Güncellenecek arşiv öğesi ID boş olamaz.');
+
+  const rootReal = getRealRoot(options.mediaLibraryRoot);
+  const { rawDoc, items } = readLocalLibraryDoc(options.localLibraryJsonPath);
+
+  let idx = items.findIndex((it) => it && it.id === cleanId);
+  if (idx < 0) {
+    // Index on-disk file if it wasn't in local_library.json yet
+    const found = await resolveArchiveItemFileById({
+      id: cleanId,
+      mediaLibraryRoot: rootReal,
+      localLibraryJsonPath: options.localLibraryJsonPath,
+    });
+    if (!found) {
+      throw new Error(`Arşiv öğesi bulunamadı: ${cleanId}`);
+    }
+    const dims = found.mediaKind === 'image' ? probeImageDimensionsSync(found.absPath) : null;
+    const sha = await computeFileSha256(found.absPath).catch(() => '');
+    const topFolder = found.relPath.includes('/') ? found.relPath.split('/')[0] : 'genel';
+    const newRec: ArchiveLibraryRecord = {
+      id: cleanId,
+      filePath: found.absPath,
+      filename: path.basename(found.absPath),
+      cleanName: path.basename(found.absPath),
+      mediaKind: found.mediaKind,
+      category: topFolder,
+      era: '',
+      titleTr: path.basename(found.absPath),
+      tagsTr: [],
+      tagsEn: [],
+      width: dims?.width || 0,
+      height: dims?.height || 0,
+      orientation: dims && dims.width >= dims.height ? 'landscape' : 'unknown',
+      sha256: sha,
+      addedAt: new Date().toISOString(),
+    };
+    items.push(newRec);
+    idx = items.length - 1;
+  }
+
+  const target = { ...items[idx] };
+  if (typeof options.patch.category === 'string' && options.patch.category.trim()) {
+    target.category = sanitizeCategoryFolderName(options.patch.category.trim());
+  }
+  if (typeof options.patch.era === 'string') {
+    target.era = options.patch.era.trim().slice(0, 80);
+  }
+  if (typeof options.patch.titleTr === 'string' && options.patch.titleTr.trim()) {
+    target.titleTr = options.patch.titleTr.trim().slice(0, 140);
+  }
+  if (Array.isArray(options.patch.tagsTr)) {
+    target.tagsTr = Array.from(
+      new Set(options.patch.tagsTr.map((t) => String(t).trim()).filter(Boolean))
+    ).slice(0, 20);
+  }
+  if (Array.isArray(options.patch.tagsEn)) {
+    target.tagsEn = Array.from(
+      new Set(options.patch.tagsEn.map((t) => String(t).trim()).filter(Boolean))
+    ).slice(0, 20);
+  }
+  if (typeof options.patch.qualityNote === 'string') {
+    target.qualityNote = options.patch.qualityNote.trim().slice(0, 240);
+  }
+
+  items[idx] = target;
+  await writeLocalLibraryDoc(options.localLibraryJsonPath, rawDoc, items);
+
+  const refreshed = await listArchiveItems({
+    mediaLibraryRoot: rootReal,
+    localLibraryJsonPath: options.localLibraryJsonPath,
+  });
+  const updated = refreshed.items.find((it) => it.id === cleanId);
+  if (!updated) {
+    throw new Error('Güncellenen arşiv öğesi tekrar okunamadı.');
+  }
+  return updated;
+}
+
+/**
+ * Safely deletes one or more files STRICTLY inside `media-library/`.
+ * Unconditionally blocks path traversal, symlink escapes, and any `projects/` path.
+ */
+export async function deleteArchiveItems(options: {
+  ids?: string[];
+  relPaths?: string[];
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+}): Promise<ArchiveDeleteResult> {
+  const rootReal = getRealRoot(options.mediaLibraryRoot);
+  const { rawDoc, items } = readLocalLibraryDoc(options.localLibraryJsonPath);
+
+  const targetIds = Array.isArray(options.ids) ? options.ids.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  const targetRelPaths = Array.isArray(options.relPaths)
+    ? options.relPaths.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+
+  const deletedIds: string[] = [];
+  const deletedRelPaths: string[] = [];
+  const rejected: Array<{ target: string; reason: string }> = [];
+
+  const byId = new Map<string, ArchiveLibraryRecord>();
+  for (const it of items) {
+    if (it?.id) byId.set(it.id, it);
+  }
+  const diskFiles = scanMediaFilesRecursive(rootReal);
+  const fsIdToFile = new Map<string, { absPath: string; relPath: string }>();
+  for (const df of diskFiles) {
+    fsIdToFile.set(buildDeterministicFsId(df.relPath), { absPath: df.absPath, relPath: df.relPath });
+  }
+
+  const removedRelSet = new Set<string>();
+  const removedIdSet = new Set<string>();
+
+  const tryDeleteSingle = async (label: string, candidatePath: string, itemId?: string) => {
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, candidatePath);
+    if (!check.safe) {
+      rejected.push({ target: label, reason: check.reason });
+      return;
+    }
+    if (!fs.existsSync(check.absPath)) {
+      // Remove stale index record if it existed
+      if (itemId) removedIdSet.add(itemId);
+      rejected.push({ target: label, reason: 'Dosya diskte bulunamadı.' });
+      return;
+    }
+    const lst = fs.lstatSync(check.absPath);
+    if (!lst.isFile() || lst.isSymbolicLink()) {
+      rejected.push({ target: label, reason: 'Yalnızca normal arşiv dosyaları silinebilir.' });
+      return;
+    }
+    await fsp.unlink(check.absPath);
+    removedRelSet.add(check.relPath.toLowerCase());
+    if (itemId) {
+      removedIdSet.add(itemId);
+      deletedIds.push(itemId);
+    }
+    deletedRelPaths.push(check.relPath);
+  };
+
+  for (const id of targetIds) {
+    // Reject obvious path-traversal attempts passed in id field
+    if (id.includes('..') || id.includes('/') || id.includes('\\')) {
+      rejected.push({ target: id, reason: 'Geçersiz arşiv ID (dizin karakteri yasak).' });
+      continue;
+    }
+    const rec = byId.get(id);
+    if (rec && typeof rec.filePath === 'string') {
+      await tryDeleteSingle(id, rec.filePath, id);
+      continue;
+    }
+    const unindexed = fsIdToFile.get(id);
+    if (unindexed) {
+      await tryDeleteSingle(id, unindexed.absPath, id);
+      continue;
+    }
+    rejected.push({ target: id, reason: 'Arşiv öğesi bulunamadı.' });
+  }
+
+  for (const rel of targetRelPaths) {
+    await tryDeleteSingle(rel, rel, buildDeterministicFsId(rel));
+  }
+
+  if (removedIdSet.size > 0 || removedRelSet.size > 0) {
+    const remaining = items.filter((it) => {
+      if (!it) return false;
+      if (it.id && removedIdSet.has(it.id)) return false;
+      if (typeof it.filePath === 'string') {
+        const check = resolveStrictlyInsideMediaLibrary(rootReal, it.filePath);
+        if (check.safe && removedRelSet.has(check.relPath.toLowerCase())) return false;
+      }
+      return true;
+    });
+    await writeLocalLibraryDoc(options.localLibraryJsonPath, rawDoc, remaining);
+  }
+
+  return {
+    ok: deletedRelPaths.length > 0 && rejected.length === 0,
+    deletedCount: deletedRelPaths.length,
+    deletedIds,
+    deletedRelPaths,
+    rejected,
+  };
+}
+
+/**
+ * Copies ONLY high-quality, approved AI images & videos from `projects/<slug>/media/`
+ * into `media-library/` with SHA-256 deduplication and clean category classification.
+ * NEVER modifies, moves, or deletes any file inside `projects/<slug>/`!
+ */
+export async function exportApprovedProjectMediaToArchive(params: {
+  projectSlug: string;
+  projectDir: string;
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+  rejectedSceneIndices?: Set<number>;
+}): Promise<ArchiveExportApprovedResult> {
+  const projectReal = getRealRoot(params.projectDir);
+  const archiveReal = getRealRoot(params.mediaLibraryRoot);
+  await fsp.mkdir(archiveReal, { recursive: true });
+
+  const timelinePath = path.join(projectReal, 'timeline.json');
+  if (!fs.existsSync(timelinePath)) {
+    throw new Error(`Proje timeline.json bulunamadı (${params.projectSlug}).`);
+  }
+
+  const timeline = JSON.parse(await fsp.readFile(timelinePath, 'utf-8')) as {
+    title?: string;
+    projectTitle?: string;
+    eraAnchor?: { era?: string; genre?: string };
+    scenes?: Array<Record<string, unknown>>;
+  };
+  const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
+
+  // Read optional qa_audit_report.json to exclude scenes with unresolved critical visual issues
+  const criticalQaSceneIndices = new Set<number>(params.rejectedSceneIndices || []);
+  const qaPath = path.join(projectReal, 'qa_audit_report.json');
+  if (fs.existsSync(qaPath)) {
+    try {
+      const qaDoc = JSON.parse(await fsp.readFile(qaPath, 'utf-8')) as {
+        issues?: Array<{ sceneIndex?: number; severity?: string; dismissed?: boolean }>;
+      };
+      for (const iss of qaDoc.issues || []) {
+        if (
+          iss &&
+          !iss.dismissed &&
+          iss.severity === 'critical' &&
+          typeof iss.sceneIndex === 'number'
+        ) {
+          criticalQaSceneIndices.add(iss.sceneIndex);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // Build existing archive SHA-256 index for zero-duplicate export
+  const existingHashes = new Set<string>();
+  const existingDisk = scanMediaFilesRecursive(archiveReal);
+  for (const df of existingDisk) {
+    try {
+      const sha = await computeFileSha256(df.absPath);
+      if (sha) existingHashes.add(sha);
+    } catch {
+      // Ignore
+    }
+  }
+
+  const { rawDoc, items: libraryItems } = readLocalLibraryDoc(params.localLibraryJsonPath);
+  for (const rec of libraryItems) {
+    if (typeof rec?.sha256 === 'string' && rec.sha256) {
+      existingHashes.add(rec.sha256);
+    }
+  }
+
+  const exportedItems: ArchiveExportApprovedResult['exportedItems'] = [];
+  let skippedDuplicateCount = 0;
+  let skippedLowQualityOrExcludedCount = 0;
+  const seenProjectHashes = new Set<string>();
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i] || {};
+    if (criticalQaSceneIndices.has(i)) {
+      skippedLowQualityOrExcludedCount += 1;
+      continue;
+    }
+
+    const mediaType = String(sc.mediaType || '').toLowerCase();
+    const source = String(sc.source || sc.stockSource || '').toLowerCase();
+    // Skip motion graphics / custom_html and already-local/remote stock clips
+    if (
+      mediaType === 'motion_graphic' ||
+      mediaType === 'stock_photo' ||
+      mediaType === 'stock_video' ||
+      source === 'local' ||
+      source === 'pexels' ||
+      source === 'pixabay' ||
+      source === 'wikimedia'
+    ) {
+      skippedLowQualityOrExcludedCount += 1;
+      continue;
+    }
+
+    const relMedia = String(sc.filename || sc.imagePath || sc.videoPath || '').trim();
+    if (!relMedia || relMedia.includes('..') || path.isAbsolute(relMedia)) {
+      skippedLowQualityOrExcludedCount += 1;
+      continue;
+    }
+
+    const srcAbs = path.resolve(projectReal, relMedia);
+    if (!srcAbs.startsWith(projectReal + path.sep) || !fs.existsSync(srcAbs)) {
+      skippedLowQualityOrExcludedCount += 1;
+      continue;
+    }
+
+    const ext = path.extname(srcAbs).toLowerCase();
+    const mediaKind: 'image' | 'video' | null = IMAGE_EXTS.has(ext)
+      ? 'image'
+      : VIDEO_EXTS.has(ext)
+        ? 'video'
+        : null;
+    if (!mediaKind) {
+      skippedLowQualityOrExcludedCount += 1;
+      continue;
+    }
+
+    const st = await fsp.stat(srcAbs).catch(() => null);
+    if (!st || !st.isFile() || st.size < 1024) {
+      skippedLowQualityOrExcludedCount += 1;
+      continue;
+    }
+
+    let width = 0;
+    let height = 0;
+    if (mediaKind === 'image') {
+      const dims = probeImageDimensionsSync(srcAbs);
+      if (dims) {
+        width = dims.width;
+        height = dims.height;
+        if (width < 640 || height < 360) {
+          skippedLowQualityOrExcludedCount += 1;
+          continue;
+        }
+      }
+    }
+
+    const sha = await computeFileSha256(srcAbs);
+    if (!sha || existingHashes.has(sha) || seenProjectHashes.has(sha)) {
+      skippedDuplicateCount += 1;
+      continue;
+    }
+    seenProjectHashes.add(sha);
+    existingHashes.add(sha);
+
+    const rawCategory =
+      String(timeline.eraAnchor?.genre || '').trim() ||
+      sanitizeCategoryFolderName(params.projectSlug.replace(/_belgeseli$/i, ''));
+    const category = sanitizeCategoryFolderName(rawCategory || 'yz_arsiv');
+    const era = String(sc.era || timeline.eraAnchor?.era || '').trim();
+    const titleTr = String(sc.cleanTitle || sc.title || path.basename(srcAbs, ext)).trim();
+    const slugBase = sanitizeAsciiSlug(`${params.projectSlug}_s${i + 1}_${titleTr}`, 56);
+    const destDir = path.join(archiveReal, category);
+    await fsp.mkdir(destDir, { recursive: true });
+
+    let destFilename = `${slugBase}${ext}`;
+    let destAbs = path.join(destDir, destFilename);
+    if (fs.existsSync(destAbs)) {
+      destFilename = `${slugBase}_${sha.slice(0, 6)}${ext}`;
+      destAbs = path.join(destDir, destFilename);
+    }
+
+    const safeCheck = resolveStrictlyInsideMediaLibrary(archiveReal, destAbs);
+    if (!safeCheck.safe) {
+      skippedLowQualityOrExcludedCount += 1;
+      continue;
+    }
+
+    // COPY ONLY — never moves or modifies project media!
+    await fsp.copyFile(srcAbs, safeCheck.absPath);
+
+    const newId = `arch_${sha.slice(0, 12)}`;
+    const newRecord: ArchiveLibraryRecord = {
+      id: newId,
+      filePath: safeCheck.absPath,
+      filename: destFilename,
+      cleanName: titleTr,
+      mediaKind,
+      category,
+      era,
+      titleTr,
+      descriptionTr: String(sc.visualDescription || sc.matchedExcerpt || titleTr).slice(0, 220),
+      tagsTr: [category, ...(era ? [era] : []), 'yz_uretim'],
+      tagsEn: [mediaKind === 'video' ? 'ai_video' : 'ai_image'],
+      width,
+      height,
+      orientation: width >= height && width > 0 ? 'landscape' : 'landscape',
+      qualityScore: 9,
+      qualityDecision: 'keep',
+      qualityNote: `Projeden aktarıldı (${params.projectSlug})`,
+      sha256: sha,
+      sourceProject: params.projectSlug,
+      addedAt: new Date().toISOString(),
+    };
+
+    libraryItems.push(newRecord);
+    exportedItems.push({
+      id: newId,
+      sourceRelPath: toPosix(relMedia),
+      archiveRelPath: safeCheck.relPath,
+      category,
+      mediaKind,
+    });
+  }
+
+  if (exportedItems.length > 0) {
+    await writeLocalLibraryDoc(params.localLibraryJsonPath, rawDoc, libraryItems);
+  }
+
+  const summaryTr =
+    exportedItems.length > 0
+      ? `${exportedItems.length} onaylı medya arşive güvenle kopyalandı${
+          skippedDuplicateCount > 0 ? ` (${skippedDuplicateCount} tekrar atlandı)` : ''
+        }. Proje dosyalarınız olduğu gibi korundu.`
+      : skippedDuplicateCount > 0
+        ? `Tüm onaylı medyalar zaten arşivde mevcut (${skippedDuplicateCount} tekrar atlandı).`
+        : 'Aktarılabilecek yeni onaylı YZ görseli/videosu bulunamadı.';
+
+  return {
+    ok: true,
+    projectSlug: params.projectSlug,
+    exportedCount: exportedItems.length,
+    skippedDuplicateCount,
+    skippedLowQualityOrExcludedCount,
+    exportedItems,
+    summaryTr,
+  };
+}

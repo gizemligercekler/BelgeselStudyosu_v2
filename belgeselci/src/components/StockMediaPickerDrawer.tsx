@@ -1,40 +1,58 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpCircle,
   Check,
   Download,
   ExternalLink,
   Film,
+  FolderArchive,
   Image as ImageIcon,
   Loader2,
+  Pencil,
   Plus,
+  RefreshCw,
   Search,
+  ShieldCheck,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  ArchiveListStats,
+  ArchiveManagedItem,
+  ArchiveQualityFlag,
   StockMediaCandidate,
   StockMediaKind,
   StudioFlowSettings,
   TimelineScene,
 } from '../types/editor';
 import {
+  deleteArchiveItemsApi,
   downloadStockMedia,
+  exportApprovedProjectMediaToArchiveApi,
+  fetchArchiveItemsApi,
   searchStockMedia,
   StockDownloadResponse,
   StockDuplicateMediaError,
+  updateArchiveItemMetaApi,
   uploadSceneMediaFile,
 } from '../services/editorApi';
 
+export type MediaArchiveTab = 'pick' | 'manage';
+type ArchiveFilterChip = 'all' | 'image' | 'video' | 'problematic' | 'duplicate';
+
 interface StockMediaPickerDrawerProps {
-  scene: TimelineScene;
-  mediaKind: StockMediaKind;
+  scene?: TimelineScene;
+  mediaKind?: StockMediaKind;
   projectSlug: string;
-  studioFlow: StudioFlowSettings;
+  studioFlow?: StudioFlowSettings;
   initialQueryOverride?: string;
   projectUsedMediaKeys?: string[];
-  onEnsureProjectSlug: () => Promise<string>;
-  onSelectDownloaded: (
+  initialTab?: MediaArchiveTab;
+  standaloneModal?: boolean;
+  onEnsureProjectSlug?: () => Promise<string>;
+  onSelectDownloaded?: (
     downloaded: StockDownloadResponse,
     candidate: StockMediaCandidate,
     mode: 'replace' | 'append_clip'
@@ -48,6 +66,38 @@ const SOURCE_LABELS: Record<string, string> = {
   pixabay: 'Pixabay',
   wikimedia: 'Wikimedia',
 };
+
+const QUALITY_FLAG_META: Record<
+  ArchiveQualityFlag,
+  { label: string; className: string }
+> = {
+  ok: {
+    label: 'Temiz',
+    className: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200',
+  },
+  low_res: {
+    label: 'Düşük Çözünürlük',
+    className: 'border-rose-500/40 bg-rose-500/15 text-rose-200',
+  },
+  non_16_9: {
+    label: '16:9 Dışı',
+    className: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  duplicate: {
+    label: 'Tekrar',
+    className: 'border-violet-500/40 bg-violet-500/15 text-violet-200',
+  },
+  untagged: {
+    label: 'Etiketsiz',
+    className: 'border-sky-500/35 bg-sky-500/15 text-sky-200',
+  },
+};
+
+function formatFileSizeShort(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const CandidateCard: React.FC<{
   candidate: StockMediaCandidate;
@@ -140,7 +190,10 @@ const CandidateCard: React.FC<{
           <p className="line-clamp-1 text-xs font-medium text-[#E2E8F0]" title={candidate.title}>
             {candidate.title}
           </p>
-          <p className="mt-0.5 truncate text-[10px] text-[#64748B]" title={`${candidate.author} · ${candidate.license}`}>
+          <p
+            className="mt-0.5 truncate text-[10px] text-[#64748B]"
+            title={`${candidate.author} · ${candidate.license}`}
+          >
             {candidate.author} · {candidate.license}
           </p>
         </div>
@@ -178,21 +231,280 @@ const CandidateCard: React.FC<{
   );
 };
 
+const ArchiveManagerCard: React.FC<{
+  item: ArchiveManagedItem;
+  selected: boolean;
+  isDeleting: boolean;
+  isSavingEdit: boolean;
+  onToggleSelect: () => void;
+  onSaveEdit: (patch: {
+    category: string;
+    era: string;
+    tagsTr: string[];
+    qualityNote: string;
+  }) => Promise<void>;
+  onDeleteSingle: () => Promise<void>;
+}> = ({
+  item,
+  selected,
+  isDeleting,
+  isSavingEdit,
+  onToggleSelect,
+  onSaveEdit,
+  onDeleteSingle,
+}) => {
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [categoryInput, setCategoryInput] = useState(item.category || '');
+  const [eraInput, setEraInput] = useState(item.era || '');
+  const [tagsInput, setTagsInput] = useState((item.tagsTr || []).join(', '));
+  const [noteInput, setNoteInput] = useState(item.qualityNote || '');
+
+  useEffect(() => {
+    setCategoryInput(item.category || '');
+    setEraInput(item.era || '');
+    setTagsInput((item.tagsTr || []).join(', '));
+    setNoteInput(item.qualityNote || '');
+  }, [item.category, item.era, item.tagsTr, item.qualityNote]);
+
+  const handleSubmitEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const tags = tagsInput
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    await onSaveEdit({
+      category: categoryInput.trim() || 'genel',
+      era: eraInput.trim(),
+      tagsTr: tags,
+      qualityNote: noteInput.trim(),
+    });
+    setEditing(false);
+  };
+
+  return (
+    <div
+      className={`flex flex-col overflow-hidden rounded-md border transition-colors ${
+        selected
+          ? 'border-[#D99B26]/70 bg-[#171C28]'
+          : item.hasProblem
+            ? 'border-amber-500/30 bg-[#101520] hover:border-amber-400/50'
+            : 'border-white/[0.08] bg-[#0B0F17] hover:border-white/[0.2]'
+      }`}
+    >
+      {/* Media Preview */}
+      <div className="relative aspect-video w-full overflow-hidden bg-black">
+        {item.mediaKind === 'video' ? (
+          <video
+            src={item.previewUrl}
+            muted
+            loop
+            playsInline
+            preload="metadata"
+            onMouseEnter={(e) => {
+              void e.currentTarget.play().catch(() => undefined);
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.pause();
+            }}
+            className="h-full w-full object-cover"
+          />
+        ) : (
+          <img
+            src={item.previewUrl}
+            alt={item.titleTr || item.filename}
+            loading="lazy"
+            className="h-full w-full object-cover"
+          />
+        )}
+
+        {/* Selection Checkbox */}
+        <label className="absolute left-1.5 top-1.5 flex cursor-pointer items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-[#E2E8F0]">
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={onToggleSelect}
+            className="h-3 w-3 accent-[#D99B26]"
+          />
+          <span className="font-mono uppercase">{item.mediaKind === 'video' ? 'VID' : 'IMG'}</span>
+        </label>
+
+        {/* Dimensions & Size */}
+        <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-1">
+          {item.width > 0 && item.height > 0 && (
+            <span className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#E2E8F0]">
+              {item.width}×{item.height}
+            </span>
+          )}
+          <span className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#94A3B8]">
+            {formatFileSizeShort(item.sizeBytes)}
+          </span>
+        </div>
+
+        {/* Quality Flags */}
+        <div className="pointer-events-none absolute bottom-1.5 left-1.5 right-1.5 flex flex-wrap gap-1">
+          {item.qualityFlags.map((flag) => {
+            const meta = QUALITY_FLAG_META[flag];
+            return (
+              <span
+                key={flag}
+                className={`rounded border px-1.5 py-0.5 text-[10px] font-medium backdrop-blur-sm ${meta.className}`}
+              >
+                {meta.label}
+              </span>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Info & Actions */}
+      <div className="flex flex-1 flex-col justify-between gap-2 p-2.5">
+        <div className="min-w-0">
+          <p
+            className="truncate text-xs font-medium text-[#E2E8F0]"
+            title={item.titleTr || item.filename}
+          >
+            {item.titleTr || item.filename}
+          </p>
+          <p className="mt-0.5 truncate text-[10px] text-[#94A3B8]" title={item.relPath}>
+            {item.category || 'genel'}
+            {item.era ? ` · ${item.era}` : ''}
+          </p>
+          {item.tagsTr.length > 0 && (
+            <p className="mt-1 line-clamp-1 text-[10px] text-[#64748B]">
+              {item.tagsTr.slice(0, 5).join(', ')}
+            </p>
+          )}
+          {item.qualityNote && (
+            <p className="mt-1 line-clamp-1 text-[10px] italic text-amber-200/80">
+              {item.qualityNote}
+            </p>
+          )}
+        </div>
+
+        {editing ? (
+          <form onSubmit={(e) => void handleSubmitEdit(e)} className="space-y-1.5 border-t border-white/[0.08] pt-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="text"
+                value={categoryInput}
+                onChange={(e) => setCategoryInput(e.target.value)}
+                placeholder="Kategori (örn. kenan)"
+                className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+              />
+              <input
+                type="text"
+                value={eraInput}
+                onChange={(e) => setEraInput(e.target.value)}
+                placeholder="Dönem (örn. tunç çağı)"
+                className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+              />
+            </div>
+            <input
+              type="text"
+              value={tagsInput}
+              onChange={(e) => setTagsInput(e.target.value)}
+              placeholder="Etiketler (virgülle: tapınak, gece, fırtına)"
+              className="w-full rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+            />
+            <input
+              type="text"
+              value={noteInput}
+              onChange={(e) => setNoteInput(e.target.value)}
+              placeholder="Kalite notu (isteğe bağlı)"
+              className="w-full rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+            />
+            <div className="flex items-center justify-end gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => setEditing(false)}
+                className="rounded border border-white/[0.1] px-2 py-1 text-[10px] text-[#94A3B8] hover:text-[#F1F5F9]"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingEdit}
+                className="flex items-center gap-1 rounded bg-[#D99B26] px-2.5 py-1 text-[10px] font-semibold text-[#0B0F17] hover:bg-[#E5AA38] disabled:opacity-50"
+              >
+                {isSavingEdit && <Loader2 className="h-3 w-3 animate-spin" />}
+                <span>Kaydet</span>
+              </button>
+            </div>
+          </form>
+        ) : confirmDelete ? (
+          <div className="flex items-center justify-between gap-1.5 rounded border border-rose-500/40 bg-rose-950/30 px-2 py-1.5">
+            <span className="text-[10px] text-rose-200">Yalnızca arşivden silinsin mi?</span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                className="rounded border border-white/[0.12] px-1.5 py-0.5 text-[10px] text-[#CBD5E1] hover:bg-white/[0.06]"
+              >
+                İptal
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => {
+                  void onDeleteSingle().finally(() => setConfirmDelete(false));
+                }}
+                className="flex items-center gap-1 rounded bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              >
+                {isDeleting && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                <span>Sil</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-1.5 border-t border-white/[0.06] pt-2">
+            <button
+              type="button"
+              onClick={() => setEditing(true)}
+              className="flex flex-1 items-center justify-center gap-1 rounded border border-white/[0.1] bg-[#131924] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+            >
+              <Pencil className="h-3 w-3 text-[#D99B26]" />
+              <span>Tasnif Et</span>
+            </button>
+            <button
+              type="button"
+              disabled={isDeleting}
+              onClick={() => setConfirmDelete(true)}
+              title="Yalnızca media-library/ arşivinden sil (projeler etkilenmez)"
+              className="flex items-center justify-center rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 transition-colors hover:border-rose-400/60 hover:bg-rose-500/20 disabled:opacity-50"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   scene,
-  mediaKind,
+  mediaKind = 'image',
   projectSlug,
   studioFlow,
   initialQueryOverride,
   projectUsedMediaKeys,
+  initialTab,
+  standaloneModal = false,
   onEnsureProjectSlug,
   onSelectDownloaded,
   onClose,
 }) => {
+  const canPickForScene = Boolean(scene && onSelectDownloaded && !standaloneModal);
+  const [activeTab, setActiveTab] = useState<MediaArchiveTab>(
+    initialTab || (canPickForScene ? 'pick' : 'manage')
+  );
+
+  // --- Picker tab state ---
   const initialQuery =
     (initialQueryOverride && initialQueryOverride.trim()) ||
-    (scene.stockQueries && scene.stockQueries[0]) ||
-    scene.cleanTitle ||
+    (scene?.stockQueries && scene.stockQueries[0]) ||
+    scene?.cleanTitle ||
     'ancient history';
   const [query, setQuery] = useState(initialQuery);
   const [activeSearchQuery, setActiveSearchQuery] = useState(initialQuery);
@@ -211,6 +523,144 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const [lastSuccessMsg, setLastSuccessMsg] = useState<string | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
+  // --- Archive Manager tab state ---
+  const [archiveItems, setArchiveItems] = useState<ArchiveManagedItem[]>([]);
+  const [archiveStats, setArchiveStats] = useState<ArchiveListStats | null>(null);
+  const [archiveCategories, setArchiveCategories] = useState<string[]>([]);
+  const [archiveEras, setArchiveEras] = useState<string[]>([]);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
+  const [archiveFilterChip, setArchiveFilterChip] = useState<ArchiveFilterChip>('all');
+  const [archiveCategoryFilter, setArchiveCategoryFilter] = useState('');
+  const [archiveEraFilter, setArchiveEraFilter] = useState('');
+  const [archiveSearch, setArchiveSearch] = useState('');
+  const [selectedArchiveIds, setSelectedArchiveIds] = useState<Set<string>>(new Set());
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [isDeletingArchive, setIsDeletingArchive] = useState(false);
+  const [savingItemId, setSavingItemId] = useState<string | null>(null);
+  const [isExportingProject, setIsExportingProject] = useState(false);
+
+  const loadArchiveItems = useCallback(async () => {
+    setArchiveLoading(true);
+    setArchiveError(null);
+    try {
+      const kind =
+        archiveFilterChip === 'image' || archiveFilterChip === 'video'
+          ? archiveFilterChip
+          : 'all';
+      const quality =
+        archiveFilterChip === 'problematic' || archiveFilterChip === 'duplicate'
+          ? archiveFilterChip
+          : 'all';
+      const res = await fetchArchiveItemsApi({
+        kind,
+        quality,
+        category: archiveCategoryFilter || undefined,
+        era: archiveEraFilter || undefined,
+        search: archiveSearch.trim() || undefined,
+      });
+      setArchiveItems(res.items || []);
+      setArchiveStats(res.stats || null);
+      setArchiveCategories(res.categories || []);
+      setArchiveEras(res.eras || []);
+      setSelectedArchiveIds((prev) => {
+        const valid = new Set((res.items || []).map((it) => it.id));
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (valid.has(id)) next.add(id);
+        }
+        return next;
+      });
+    } catch (err) {
+      setArchiveError(
+        err instanceof Error ? err.message : 'Medya arşivi yüklenemedi.'
+      );
+    } finally {
+      setArchiveLoading(false);
+    }
+  }, [archiveFilterChip, archiveCategoryFilter, archiveEraFilter, archiveSearch]);
+
+  useEffect(() => {
+    if (activeTab === 'manage') {
+      void loadArchiveItems();
+    }
+  }, [activeTab, loadArchiveItems]);
+
+  const handleToggleArchiveSelect = (id: string) => {
+    setSelectedArchiveIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectAllProblematic = () => {
+    const ids = archiveItems.filter((it) => it.hasProblem).map((it) => it.id);
+    setSelectedArchiveIds(new Set(ids));
+  };
+
+  const handleSaveArchiveEdit = async (
+    itemId: string,
+    patch: { category: string; era: string; tagsTr: string[]; qualityNote: string }
+  ) => {
+    setSavingItemId(itemId);
+    setArchiveError(null);
+    try {
+      const res = await updateArchiveItemMetaApi(itemId, patch);
+      setArchiveItems((prev) => prev.map((it) => (it.id === itemId ? res.item : it)));
+      setArchiveNotice('✓ Arşiv tasnifi güncellendi.');
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Tasnif güncellenemedi.');
+    } finally {
+      setSavingItemId(null);
+    }
+  };
+
+  const handleDeleteArchiveIds = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    setIsDeletingArchive(true);
+    setArchiveError(null);
+    setArchiveNotice(null);
+    try {
+      const res = await deleteArchiveItemsApi(ids);
+      setSelectedArchiveIds((prev) => {
+        const next = new Set(prev);
+        for (const id of res.deletedIds || ids) next.delete(id);
+        return next;
+      });
+      setConfirmBulkDelete(false);
+      setArchiveNotice(
+        `✓ ${res.deletedCount} dosya yalnızca media-library/ arşivinden silindi (projeleriniz etkilenmedi).`
+      );
+      await loadArchiveItems();
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Arşiv dosyası silinemedi.');
+    } finally {
+      setIsDeletingArchive(false);
+    }
+  };
+
+  const handleExportProjectToArchive = async () => {
+    if (!projectSlug) return;
+    setIsExportingProject(true);
+    setArchiveError(null);
+    setArchiveNotice(null);
+    try {
+      const res = await exportApprovedProjectMediaToArchiveApi(projectSlug);
+      setArchiveNotice(`✓ ${res.summaryTr}`);
+      await loadArchiveItems();
+    } catch (err) {
+      setArchiveError(
+        err instanceof Error ? err.message : 'Proje medyaları arşive aktarılamadı.'
+      );
+    } finally {
+      setIsExportingProject(false);
+    }
+  };
+
+  // --- Picker handlers (unchanged behavior when scene is provided) ---
   const handleOpenPexelsBrowser = () => {
     const searchTerm = (query || initialQuery || 'nature landscape').trim();
     const pathPrefix = mediaKind === 'video' ? 'videos/' : '';
@@ -219,11 +669,13 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   };
 
   const handleUploadLocalFile = async (file: File) => {
+    if (!scene || !onSelectDownloaded) return;
     setIsUploadingLocal(true);
     setError(null);
     setLastSuccessMsg(null);
     try {
-      const activeSlug = projectSlug || (await onEnsureProjectSlug());
+      const activeSlug =
+        projectSlug || (onEnsureProjectSlug ? await onEnsureProjectSlug() : '');
       const suffix = mediaKind === 'video' ? 'a' : undefined;
       const uploaded = await uploadSceneMediaFile({
         projectSlug: activeSlug,
@@ -259,6 +711,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   };
 
   const runSearch = async (searchText: string, nextPage = 1, append = false) => {
+    if (!scene || !studioFlow) return;
     const trimmed = searchText.trim();
     if (!trimmed) return;
     if (append) {
@@ -324,20 +777,24 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   };
 
   useEffect(() => {
-    void runSearch(initialQuery, 1, false);
+    if (canPickForScene && activeTab === 'pick') {
+      void runSearch(initialQuery, 1, false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scene.id, mediaKind]);
+  }, [scene?.id, mediaKind, canPickForScene]);
 
   const handleDownloadCandidate = async (
     candidate: StockMediaCandidate,
     mode: 'replace' | 'append_clip'
   ) => {
+    if (!scene || !onSelectDownloaded) return;
     setDownloadingId(candidate.id);
     setError(null);
     setDuplicateWarning(null);
     setLastSuccessMsg(null);
     try {
-      const activeSlug = projectSlug || (await onEnsureProjectSlug());
+      const activeSlug =
+        projectSlug || (onEnsureProjectSlug ? await onEnsureProjectSlug() : '');
       const existingClipCount = scene.videoClips?.length || 0;
       const suffix =
         mediaKind === 'video'
@@ -374,221 +831,517 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   };
 
   const canAppendClip = Boolean(
-    mediaKind === 'video' && scene.videoClips && scene.videoClips.length > 0
+    mediaKind === 'video' && scene?.videoClips && scene.videoClips.length > 0
   );
 
-  return (
+  const selectedCount = selectedArchiveIds.size;
+  const problematicInViewCount = useMemo(
+    () => archiveItems.filter((it) => it.hasProblem).length,
+    [archiveItems]
+  );
+
+  const content = (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="mt-3 rounded-md border border-[#D99B26]/30 bg-[#0F1520] p-3.5"
+      className={
+        standaloneModal
+          ? 'flex max-h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#D99B26]/35 bg-[#0F1520] p-4 shadow-2xl shadow-black/70'
+          : 'mt-3 rounded-md border border-[#D99B26]/30 bg-[#0F1520] p-3.5'
+      }
     >
+      {/* Header + Unified 2-Tab Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
-        <div className="flex items-center gap-2">
-          {mediaKind === 'video' ? (
-            <Film className="h-4 w-4 text-emerald-400" />
+        <div className="flex flex-wrap items-center gap-2.5">
+          {canPickForScene ? (
+            <div className="flex items-center rounded-md border border-white/[0.08] bg-[#0B0F17] p-0.5">
+              <button
+                type="button"
+                onClick={() => setActiveTab('pick')}
+                className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                  activeTab === 'pick'
+                    ? 'bg-[#D99B26] text-[#0B0F17]'
+                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <Search className="h-3.5 w-3.5" />
+                <span>🔍 Sahneye Seç (Sahne #{scene?.orderNumber})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('manage')}
+                className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                  activeTab === 'manage'
+                    ? 'bg-[#D99B26] text-[#0B0F17]'
+                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <FolderArchive className="h-3.5 w-3.5" />
+                <span>🗂️ Arşivi Yönet &amp; Analiz Et</span>
+              </button>
+            </div>
           ) : (
-            <ImageIcon className="h-4 w-4 text-indigo-400" />
+            <div className="flex items-center gap-2">
+              <FolderArchive className="h-4 w-4 text-[#D99B26]" />
+              <span className="text-sm font-semibold text-[#F1F5F9]">
+                🗂️ Medya Arşivi Yönetim Merkezi
+              </span>
+              {archiveStats && (
+                <span className="rounded border border-white/[0.08] bg-[#0B0F17] px-2 py-0.5 font-mono text-[11px] text-[#94A3B8]">
+                  {archiveStats.total} öğe · {formatFileSizeShort(archiveStats.totalSizeBytes)}
+                </span>
+              )}
+            </div>
           )}
-          <span className="text-xs font-semibold text-[#F1F5F9]">
-            Sahne #{scene.orderNumber} —{' '}
-            {mediaKind === 'video'
-              ? 'Doğal Video Adayları (⭐ Kendi Arşivim → Pexels API-siz → Pixabay · Üzerine gelerek önizle)'
-              : 'Doğal Resim Adayları (⭐ Kendi Arşivim → Pexels API-siz → Pixabay → Wikimedia)'}
-          </span>
+
+          {canPickForScene && activeTab === 'pick' && (
+            <span className="text-[11px] text-[#94A3B8]">
+              {mediaKind === 'video'
+                ? '⭐ Kendi Arşivim → Pexels → Pixabay'
+                : '⭐ Kendi Arşivim → Pexels → Pixabay → Wikimedia'}
+            </span>
+          )}
         </div>
+
         <button
           type="button"
           onClick={onClose}
           className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9]"
-          aria-label="Aday çekmecesini kapat"
+          aria-label="Medya Arşivini kapat"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
-      {/* Search Bar & Query Suggestions */}
-      <div className="mt-3 space-y-2">
-        <input
-          ref={uploadInputRef}
-          type="file"
-          accept={
-            mediaKind === 'video'
-              ? '.mp4,.mov,.webm,video/mp4,video/quicktime,video/webm'
-              : '.jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp'
-          }
-          className="hidden"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void handleUploadLocalFile(file);
-            e.target.value = '';
-          }}
-        />
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void runSearch(query);
-          }}
-          className="flex flex-wrap items-center gap-2"
-        >
-          <div className="relative min-w-[200px] flex-1">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+      {/* TAB 1: PICK FOR SCENE */}
+      {activeTab === 'pick' && canPickForScene && scene && (
+        <>
+          <div className="mt-3 space-y-2">
             <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="İngilizce arama sorgusu (örn. ancient roman ruins aerial)..."
-              className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] py-1.5 pl-8 pr-3 text-xs text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
+              ref={uploadInputRef}
+              type="file"
+              accept={
+                mediaKind === 'video'
+                  ? '.mp4,.mov,.webm,video/mp4,video/quicktime,video/webm'
+                  : '.jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp'
+              }
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleUploadLocalFile(file);
+                e.target.value = '';
+              }}
             />
-          </div>
-          <button
-            type="submit"
-            disabled={isSearching || !query.trim()}
-            className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/50 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-medium text-[#F1F5F9] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-50"
-          >
-            {isSearching ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
-            ) : (
-              <Search className="h-3.5 w-3.5 text-[#D99B26]" />
-            )}
-            <span>Ara</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleOpenPexelsBrowser}
-            title="Bu sorguyu Pexels.com'da yatay (16:9) filtreli olarak tarayıcıda aç"
-            className="flex items-center gap-1.5 rounded-md border border-emerald-400/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
-          >
-            <ExternalLink className="h-3.5 w-3.5 text-emerald-300" />
-            <span>🌐 Pexels&apos;te Ara</span>
-          </button>
-          <button
-            type="button"
-            disabled={isUploadingLocal}
-            onClick={() => uploadInputRef.current?.click()}
-            title={
-              mediaKind === 'video'
-                ? 'Bilgisayarınızdan .mp4/.mov/.webm klip seçip tek tıkla bu sahneye ata'
-                : 'Bilgisayarınızdan .jpg/.png/.webp görsel seçip tek tıkla bu sahneye ata'
-            }
-            className="flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-100 transition-colors hover:border-sky-400/65 hover:bg-sky-500/25 disabled:opacity-50"
-          >
-            {isUploadingLocal ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
-            ) : (
-              <Upload className="h-3.5 w-3.5 text-sky-300" />
-            )}
-            <span>📁 Bilgisayardan Yükle</span>
-          </button>
-        </form>
-
-        {scene.stockQueries && scene.stockQueries.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10px] text-[#64748B]">Önerilen sorgular:</span>
-            {scene.stockQueries.map((sq) => (
-              <button
-                key={sq}
-                type="button"
-                onClick={() => {
-                  setQuery(sq);
-                  void runSearch(sq);
-                }}
-                className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
-                  query.trim().toLowerCase() === sq.trim().toLowerCase()
-                    ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#FDE68A]'
-                    : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
-                }`}
-              >
-                {sq}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Notices */}
-      {lastSuccessMsg && (
-        <div className="mt-2.5 flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
-          <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          <span>{lastSuccessMsg}</span>
-        </div>
-      )}
-
-      {duplicateWarning && (
-        <div className="mt-2.5 flex items-start gap-2 rounded border border-amber-400/50 bg-rose-950/35 px-3 py-2 text-xs font-medium text-amber-100">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-          <span>{duplicateWarning}</span>
-        </div>
-      )}
-
-      {error && (
-        <div className="mt-2.5 flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
-          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {warnings.length > 0 && (
-        <div className="mt-2.5 space-y-1 rounded border border-amber-500/25 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
-          {warnings.map((w, idx) => (
-            <p key={idx}>{w}</p>
-          ))}
-        </div>
-      )}
-
-      {/* Results Grid */}
-      <div className="mt-3">
-        {!isSearching && hasSearched && (
-          <div className="mb-2 text-[11px] text-[#94A3B8]">
-            <span className="font-medium text-[#E2E8F0]">{candidates.length} aday bulundu</span>
-            {filteredUsedCount > 0 && (
-              <span className="text-amber-300/90">
-                {' '}
-                · Bu projede zaten kullanılan {filteredUsedCount} medya gizlendi (duble koruması aktif)
-              </span>
-            )}
-          </div>
-        )}
-
-        {isSearching ? (
-          <div className="flex items-center justify-center gap-2 py-8 text-xs text-[#94A3B8]">
-            <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
-            <span>Yatay HD adaylar aranıyor...</span>
-          </div>
-        ) : candidates.length === 0 ? (
-          <div className="py-6 text-center text-xs text-[#64748B]">
-            Bu sorgu için yatay HD aday bulunamadı. Farklı İngilizce anahtar kelimelerle tekrar deneyin.
-          </div>
-        ) : (
-          <>
-            <div className="grid max-h-[420px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
-              {candidates.map((cand) => (
-                <CandidateCard
-                  key={cand.id}
-                  candidate={cand}
-                  mediaKind={mediaKind}
-                  isDownloading={downloadingId === cand.id}
-                  canAppendClip={canAppendClip}
-                  onPick={(mode) => void handleDownloadCandidate(cand, mode)}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runSearch(query);
+              }}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <div className="relative min-w-[200px] flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="İngilizce arama sorgusu (örn. ancient roman ruins aerial)..."
+                  className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] py-1.5 pl-8 pr-3 text-xs text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
                 />
+              </div>
+              <button
+                type="submit"
+                disabled={isSearching || !query.trim()}
+                className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/50 bg-[#D99B26]/15 px-3 py-1.5 text-xs font-medium text-[#F1F5F9] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-50"
+              >
+                {isSearching ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                ) : (
+                  <Search className="h-3.5 w-3.5 text-[#D99B26]" />
+                )}
+                <span>Ara</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenPexelsBrowser}
+                title="Bu sorguyu Pexels.com'da yatay (16:9) filtreli olarak tarayıcıda aç"
+                className="flex items-center gap-1.5 rounded-md border border-emerald-400/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-emerald-300" />
+                <span>🌐 Pexels&apos;te Ara</span>
+              </button>
+              <button
+                type="button"
+                disabled={isUploadingLocal}
+                onClick={() => uploadInputRef.current?.click()}
+                title={
+                  mediaKind === 'video'
+                    ? 'Bilgisayarınızdan .mp4/.mov/.webm klip seçip tek tıkla bu sahneye ata'
+                    : 'Bilgisayarınızdan .jpg/.png/.webp görsel seçip tek tıkla bu sahneye ata'
+                }
+                className="flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-100 transition-colors hover:border-sky-400/65 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                {isUploadingLocal ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5 text-sky-300" />
+                )}
+                <span>📁 Bilgisayardan Yükle</span>
+              </button>
+            </form>
+
+            {scene.stockQueries && scene.stockQueries.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] text-[#64748B]">Önerilen sorgular:</span>
+                {scene.stockQueries.map((sq) => (
+                  <button
+                    key={sq}
+                    type="button"
+                    onClick={() => {
+                      setQuery(sq);
+                      void runSearch(sq);
+                    }}
+                    className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                      query.trim().toLowerCase() === sq.trim().toLowerCase()
+                        ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#FDE68A]'
+                        : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    {sq}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {lastSuccessMsg && (
+            <div className="mt-2.5 flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
+              <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span>{lastSuccessMsg}</span>
+            </div>
+          )}
+
+          {duplicateWarning && (
+            <div className="mt-2.5 flex items-start gap-2 rounded border border-amber-400/50 bg-rose-950/35 px-3 py-2 text-xs font-medium text-amber-100">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <span>{duplicateWarning}</span>
+            </div>
+          )}
+
+          {error && (
+            <div className="mt-2.5 flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {warnings.length > 0 && (
+            <div className="mt-2.5 space-y-1 rounded border border-amber-500/25 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+              {warnings.map((w, idx) => (
+                <p key={idx}>{w}</p>
+              ))}
+            </div>
+          )}
+
+          <div className="mt-3">
+            {!isSearching && hasSearched && (
+              <div className="mb-2 text-[11px] text-[#94A3B8]">
+                <span className="font-medium text-[#E2E8F0]">{candidates.length} aday bulundu</span>
+                {filteredUsedCount > 0 && (
+                  <span className="text-amber-300/90">
+                    {' '}
+                    · Bu projede zaten kullanılan {filteredUsedCount} medya gizlendi (duble koruması aktif)
+                  </span>
+                )}
+              </div>
+            )}
+
+            {isSearching ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-[#94A3B8]">
+                <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
+                <span>Yatay HD adaylar aranıyor...</span>
+              </div>
+            ) : candidates.length === 0 ? (
+              <div className="py-6 text-center text-xs text-[#64748B]">
+                Bu sorgu için yatay HD aday bulunamadı. Farklı İngilizce anahtar kelimelerle tekrar deneyin.
+              </div>
+            ) : (
+              <>
+                <div className="grid max-h-[420px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+                  {candidates.map((cand) => (
+                    <CandidateCard
+                      key={cand.id}
+                      candidate={cand}
+                      mediaKind={mediaKind}
+                      isDownloading={downloadingId === cand.id}
+                      canAppendClip={canAppendClip}
+                      onPick={(mode) => void handleDownloadCandidate(cand, mode)}
+                    />
+                  ))}
+                </div>
+
+                {hasMore && (
+                  <div className="mt-3 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={isLoadingMore}
+                      onClick={() => void runSearch(activeSearchQuery || query, page + 1, true)}
+                      className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-4 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/20 disabled:opacity-50"
+                    >
+                      {isLoadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />}
+                      <span>{isLoadingMore ? 'Yükleniyor...' : '+ Daha Fazla Aday Yükle'}</span>
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </>
+      )}
+
+      {/* TAB 2: ARCHIVE MANAGEMENT & ANALYSIS CENTER */}
+      {activeTab === 'manage' && (
+        <div className="mt-3 flex min-h-0 flex-1 flex-col gap-2.5">
+          {/* 1-Line Reassurance Guarantee */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-emerald-950/20 px-3 py-1.5 text-[11px] text-emerald-200">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span>
+                Proje dosyalarınız kendi klasörlerinde güvenle kalır; arşivden silme mevcut projelerinizi etkilemez.
+              </span>
+            </div>
+
+            {projectSlug && (
+              <button
+                type="button"
+                disabled={isExportingProject}
+                onClick={() => void handleExportProjectToArchive()}
+                className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/55 bg-[#D99B26]/15 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-50"
+              >
+                {isExportingProject ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                ) : (
+                  <ArrowUpCircle className="h-3.5 w-3.5 text-[#D99B26]" />
+                )}
+                <span>⬆️ Bu Projenin Kaliteli Medyalarını Arşive Aktar</span>
+              </button>
+            )}
+          </div>
+
+          {/* Filter Strip: Type / Quality / Category / Era / Search */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  { id: 'all', label: `Tümü (${archiveStats?.total ?? archiveItems.length})` },
+                  { id: 'image', label: `Görsel (${archiveStats?.images ?? 0})` },
+                  { id: 'video', label: `Video (${archiveStats?.videos ?? 0})` },
+                  {
+                    id: 'problematic',
+                    label: `Sorunlu/Düşük Kalite (${archiveStats?.problematic ?? 0})`,
+                  },
+                  { id: 'duplicate', label: `Tekrar (${archiveStats?.duplicates ?? 0})` },
+                ] as Array<{ id: ArchiveFilterChip; label: string }>
+              ).map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => setArchiveFilterChip(chip.id)}
+                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                    archiveFilterChip === chip.id
+                      ? 'border-[#D99B26]/70 bg-[#D99B26]/20 text-[#FDE68A]'
+                      : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {chip.label}
+                </button>
               ))}
             </div>
 
-            {hasMore && (
-              <div className="mt-3 flex justify-center">
-                <button
-                  type="button"
-                  disabled={isLoadingMore}
-                  onClick={() => void runSearch(activeSearchQuery || query, page + 1, true)}
-                  className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-4 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/20 disabled:opacity-50"
-                >
-                  {isLoadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />}
-                  <span>{isLoadingMore ? 'Yükleniyor...' : '+ Daha Fazla Aday Yükle'}</span>
-                </button>
-              </div>
+            {archiveCategories.length > 0 && (
+              <select
+                value={archiveCategoryFilter}
+                onChange={(e) => setArchiveCategoryFilter(e.target.value)}
+                aria-label="Kategori filtresi"
+                className="rounded-md border border-white/[0.1] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#E2E8F0] focus:border-[#D99B26]/60 focus:outline-none"
+              >
+                <option value="">Tüm Kategoriler</option>
+                {archiveCategories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
             )}
-          </>
-        )}
-      </div>
+
+            {archiveEras.length > 0 && (
+              <select
+                value={archiveEraFilter}
+                onChange={(e) => setArchiveEraFilter(e.target.value)}
+                aria-label="Dönem filtresi"
+                className="rounded-md border border-white/[0.1] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#E2E8F0] focus:border-[#D99B26]/60 focus:outline-none"
+              >
+                <option value="">Tüm Dönemler</option>
+                {archiveEras.map((era) => (
+                  <option key={era} value={era}>
+                    {era}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <div className="relative min-w-[160px] flex-1">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+              <input
+                type="text"
+                value={archiveSearch}
+                onChange={(e) => setArchiveSearch(e.target.value)}
+                placeholder="Arşivde ara (etiket, dosya, kategori)..."
+                className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] py-1 pl-7 pr-2.5 text-[11px] text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={archiveLoading}
+              onClick={() => void loadArchiveItems()}
+              title="Arşivi yeniden tara"
+              className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#131924] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-white/[0.2] hover:text-[#F1F5F9] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${archiveLoading ? 'animate-spin' : ''}`} />
+              <span>Yenile</span>
+            </button>
+          </div>
+
+          {/* Bulk Selection Bar (appears cleanly only when items selected or problematic exist) */}
+          {(selectedCount > 0 || problematicInViewCount > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-1.5 text-[11px]">
+              <div className="flex items-center gap-2 text-[#94A3B8]">
+                {selectedCount > 0 ? (
+                  <span className="font-medium text-[#FDE68A]">{selectedCount} öğe seçili</span>
+                ) : (
+                  <span>{problematicInViewCount} sorunlu/tekrar öğe tespit edildi</span>
+                )}
+                {problematicInViewCount > 0 && selectedCount === 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSelectAllProblematic}
+                    className="rounded border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20"
+                  >
+                    Sorunluları Seç ({problematicInViewCount})
+                  </button>
+                )}
+                {selectedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedArchiveIds(new Set());
+                      setConfirmBulkDelete(false);
+                    }}
+                    className="text-[10px] text-[#94A3B8] underline hover:text-[#F1F5F9]"
+                  >
+                    Seçimi Temizle
+                  </button>
+                )}
+              </div>
+
+              {selectedCount > 0 &&
+                (confirmBulkDelete ? (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-rose-200">
+                      {selectedCount} dosya yalnızca arşivden silinsin mi?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBulkDelete(false)}
+                      className="rounded border border-white/[0.12] px-2 py-0.5 text-[10px] text-[#CBD5E1]"
+                    >
+                      İptal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDeletingArchive}
+                      onClick={() => void handleDeleteArchiveIds(Array.from(selectedArchiveIds))}
+                      className="flex items-center gap-1 rounded bg-rose-600 px-2.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                    >
+                      {isDeletingArchive && <Loader2 className="h-3 w-3 animate-spin" />}
+                      <span>Evet, Arşivden Sil</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBulkDelete(true)}
+                    className="flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>Seçilenleri Arşivden Sil ({selectedCount})</span>
+                  </button>
+                ))}
+            </div>
+          )}
+
+          {archiveNotice && (
+            <div className="flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
+              <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span>{archiveNotice}</span>
+            </div>
+          )}
+
+          {archiveError && (
+            <div className="flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span>{archiveError}</span>
+            </div>
+          )}
+
+          {/* Archive Cards Grid */}
+          {archiveLoading ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-xs text-[#94A3B8]">
+              <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
+              <span>Medya arşivi analiz ediliyor...</span>
+            </div>
+          ) : archiveItems.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[#64748B]">
+              Bu filtreye uyan arşiv medyası bulunamadı.
+            </div>
+          ) : (
+            <div
+              className={`grid grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3 ${
+                standaloneModal ? 'max-h-[58vh] xl:grid-cols-4' : 'max-h-[420px]'
+              }`}
+            >
+              {archiveItems.map((item) => (
+                <ArchiveManagerCard
+                  key={item.id}
+                  item={item}
+                  selected={selectedArchiveIds.has(item.id)}
+                  isDeleting={isDeletingArchive}
+                  isSavingEdit={savingItemId === item.id}
+                  onToggleSelect={() => handleToggleArchiveSelect(item.id)}
+                  onSaveEdit={(patch) => handleSaveArchiveEdit(item.id, patch)}
+                  onDeleteSingle={() => handleDeleteArchiveIds([item.id])}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
+
+  if (standaloneModal) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Medya Arşivi Yönetim Merkezi"
+        onClick={onClose}
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return content;
 };

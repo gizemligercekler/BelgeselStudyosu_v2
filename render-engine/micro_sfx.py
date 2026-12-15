@@ -616,7 +616,37 @@ EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
         "file_aliases": ("cannon", "top_atisi", "artillery"),
         "text_terms": ("top atisi", "top atislari", "top sesleri", "cannon", "cannons", "artillery"),
     },
+    # v4.9.7: Concrete physical/nature ambient concepts (strictly visual/atmosphere confirmed!)
+    {
+        "concept": "rain",
+        "file_aliases": ("rain", "rainfall", "rainstorm", "downpour", "yagmur", "saganak"),
+        "text_terms": ("yagmur", "yagmuru", "yagmurlar", "saganak", "rain", "raining", "rainfall", "rainstorm", "downpour", "drizzle"),
+    },
+    {
+        "concept": "fire",
+        "file_aliases": ("fire", "fire_crackle", "flame", "flames", "torch", "campfire", "embers", "ates", "alev", "mesale"),
+        "text_terms": ("ates", "atesi", "alev", "alevler", "mesale", "mesaleler", "koz", "yangin", "fire", "flame", "flames", "torch", "campfire", "bonfire", "embers", "wildfire", "inferno", "blaze"),
+    },
+    {
+        "concept": "sea",
+        "file_aliases": ("sea", "ocean", "waves", "water_river", "surf", "deniz", "okyanus", "dalga"),
+        "text_terms": ("deniz", "denizi", "okyanus", "dalga", "dalgalar", "sahil", "kiyi", "selale", "sea", "ocean", "waves", "shoreline", "coastline", "waterfall", "rough sea"),
+    },
+    {
+        "concept": "wind",
+        "file_aliases": ("wind", "wind_desert", "sandstorm", "gale", "ruzgar", "firtina_ruzgar"),
+        "text_terms": ("ruzgar", "ruzgari", "col firtinasi", "kum firtinasi", "tipi", "wind", "sandstorm", "dust storm", "desert wind", "howling wind", "gale", "blizzard"),
+    },
+    {
+        "concept": "battle",
+        "file_aliases": ("battle", "battle_clash", "crowd", "crowd_voices", "savas", "kalabalik"),
+        "text_terms": ("savas alani", "meydan savasi", "kalabalik", "isyan", "battlefield", "ancient battle", "clash of armies", "angry crowd", "riot"),
+    },
 )
+
+PHYSICAL_VISUAL_REQUIRED_CONCEPTS: frozenset[str] = frozenset({
+    "rain", "thunder", "fire", "sea", "wind", "battle",
+})
 
 _EVENT_GENERIC_TOKENS: frozenset[str] = frozenset({
     "sfx", "sound", "audio", "event", "events", "effect", "clip", "track",
@@ -828,10 +858,15 @@ _LEGACY_EVENT_SUBFOLDER_CONCEPTS: tuple[tuple[str, str], ...] = (
     ("thunder_lightning", "thunder"),
     ("vulture_hawk", "vulture"),
     ("horses_caravan", "horse"),
-    ("battle_clash", "sword"),
+    ("battle_clash", "battle"),
     ("thunder_storm", "thunder"),
     ("bells_chimes", "church_bell"),
     ("drums_percussion", "war_drum"),
+    ("fire_crackle", "fire"),
+    ("water_river", "sea"),
+    ("wind_desert", "wind"),
+    ("crowd_voices", "battle"),
+    ("rain_storm", "rain"),
 )
 
 
@@ -1157,6 +1192,113 @@ def _extract_scene_title_and_body_text(scene: dict[str, Any]) -> tuple[str, str]
     return (title_str, body_str)
 
 
+def _extract_scene_visual_and_atmosphere(scene: dict[str, Any]) -> tuple[str, str]:
+    vis_parts: list[str] = []
+    for key in (
+        "imagePrompt",
+        "visualPrompt",
+        "visualDescription",
+        "image_prompt",
+        "visual_prompt",
+        "filename",
+        "sourceFile",
+    ):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            vis_parts.append(val.strip())
+    mm = scene.get("mediaMeta")
+    if isinstance(mm, dict):
+        for key in ("title", "description", "category", "filename"):
+            val = mm.get(key)
+            if isinstance(val, str) and val.strip():
+                vis_parts.append(val.strip())
+        tags = mm.get("tags")
+        if isinstance(tags, list):
+            tag_str = " ".join(str(t).strip() for t in tags if isinstance(t, str) and t.strip())
+            if tag_str:
+                vis_parts.append(tag_str)
+
+    atmo_parts: list[str] = []
+    for key in ("atmosphereFx", "atmosphereTag", "atmosphere_fx", "atmosphere_tag"):
+        val = scene.get(key)
+        if isinstance(val, str) and val.strip():
+            atmo_parts.append(val.strip())
+    ms = scene.get("motionSpec")
+    if isinstance(ms, dict):
+        ms_data = ms.get("data")
+        if isinstance(ms_data, dict):
+            for key in ("atmosphere", "atmosphereFx"):
+                val = ms_data.get(key)
+                if isinstance(val, str) and val.strip():
+                    atmo_parts.append(val.strip())
+
+    atmo_str = " ".join(atmo_parts)
+    vis_str = ". ".join(vis_parts + atmo_parts)
+    return (vis_str, atmo_str)
+
+
+def _confirm_physical_concept_in_visual(
+    concept: str,
+    visual_context_text: str,
+    atmosphere_text: str,
+) -> tuple[bool, str | None]:
+    """
+    v4.9.7 Audio-Visual SFX Harmony (Rule 1 + Rule 2):
+    Confirms whether a physical/nature concept (thunder, rain, fire, sea, wind, battle)
+    is visibly supported by `visualPrompt`/`imagePrompt`/`atmosphereFx`/`mediaMeta`/`filename`.
+    """
+    atmo_f = _fold_ascii_lower(atmosphere_text)
+    vis_f = _fold_ascii_lower(visual_context_text)
+
+    if concept == "thunder":
+        if re.search(r"\b(?:lightning|thunder|storm|simsek|yildirim|firtina)\b", atmo_f):
+            return (True, "atmosphere_lightning")
+        m = re.search(
+            r"\b(?:lightning|thunder|thunderbolt|thunderstorm|storm\s+clouds?|stormy\s+sky|simsek\w*|yildirim\w*|gok\s*gurultu\w*|firtina\w*)\b",
+            vis_f,
+        )
+        return (True, m.group(0)) if m else (False, None)
+    if concept == "rain":
+        if re.search(r"\b(?:rain|rainfall|downpour|yagmur|saganak)\b", atmo_f):
+            return (True, "atmosphere_rain")
+        m = re.search(
+            r"\b(?:rain|raining|rainy|rainfall|rainstorm|downpour|drizzle|yagmur\w*|saganak\w*)\b",
+            vis_f,
+        )
+        return (True, m.group(0)) if m else (False, None)
+    if concept == "fire":
+        if re.search(r"\b(?:fire|flame|ember|embers|torch|ates|alev)\b", atmo_f):
+            return (True, "atmosphere_fire")
+        m = re.search(
+            r"\b(?:fire|flames?|flaming|torch\w*|campfire|bonfire|wildfire|inferno|blaze|blazing|embers?|brazier|ates\w*|alev\w*|mesale\w*|koz\w*|yangin\w*)\b",
+            vis_f,
+        )
+        return (True, m.group(0)) if m else (False, None)
+    if concept == "sea":
+        if re.search(r"\b(?:sea|ocean|waves?|water|deniz|dalga)\b", atmo_f):
+            return (True, "atmosphere_sea")
+        m = re.search(
+            r"\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|rough\s+sea|waterfall|river\s+rapids|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*)\b",
+            vis_f,
+        )
+        return (True, m.group(0)) if m else (False, None)
+    if concept == "wind":
+        if re.search(r"\b(?:wind|sandstorm|dust\s*storm|gale|ruzgar)\b", atmo_f):
+            return (True, "atmosphere_wind")
+        m = re.search(
+            r"\b(?:sandstorm|dust\s+storm|desert\s+wind|howling\s+wind|windstorm|strong\s+wind|gale|blizzard|col\s+firtina\w*|kum\s+firtina\w*|ruzgar\w*|tipi)\b",
+            vis_f,
+        )
+        return (True, m.group(0)) if m else (False, None)
+    if concept == "battle":
+        m = re.search(
+            r"\b(?:battlefield|ancient\s+battle|warriors?\s+clashing|army\s+marching|soldiers?\s+fighting|angry\s+crowd|riot|savas\s+alani|meydan\s+savas\w*|kalabalik\s+isyan\w*)\b",
+            vis_f,
+        )
+        return (True, m.group(0)) if m else (False, None)
+    return (False, None)
+
+
 def _extract_scene_prompt_text(scene: dict[str, Any]) -> str:
     parts: list[str] = []
     for key in ("imagePrompt", "visualPrompt", "visualDescription", "image_prompt", "visual_prompt"):
@@ -1197,15 +1339,14 @@ def plan_event_sfx_events(
     """
     Plans deterministic, 0.0000s-drift cultural & nature Event SFX from `sfx-library/events/`.
     Rules:
-      - Exact concrete concept match in scene title or narration text ONLY.
-      - Strict negative-context shield (never triggers on 'cami yok', 'ne bir cami var ne bir kilise', etc.).
-      - Strict depiction/relief/stone/monument/infographic shield (never triggers on 'akbaba kabartması',
-        'Akbaba Tasi', 'dikilitaş', 'carved eagle relief', or motion_graphic diagram/monument scenes).
+      - v4.9.7 Audio-Visual Harmony Rule 1: Physical/nature SFX (rain, thunder, fire, sea, wind, battle)
+        NEVER trigger from narration text alone; visualPrompt/atmosphereFx/mediaMeta confirmation is required.
+      - v4.9.7 Audio-Visual Harmony Rule 2: Active visual/atmosphere physical cues (e.g. `atmo_v495_lightning_subtle`,
+        storm/lightning, rain, fire, sea, wind) auto-trigger matching SFX even if narration omits the word.
+      - Strict negative-context shield & depiction/relief/stone/monument/infographic shield.
       - Per-scene `muteAutoSfx: true` or valid `customSfx` overrides skip automatic Event-SFX on that scene only.
-      - Max 1 event per scene.
-      - Minimum `45.0s` cooldown between consecutive event SFX (anti-spam).
-      - Subtle `-27.0 dB` level with smooth fades.
-      - Exact `0.0000s` drift via `TimelineOffsetMapper.map_narration`.
+      - Max 1 event per scene; minimum `45.0s` cooldown between consecutive event SFX.
+      - Subtle `-27.0 dB` level with smooth fades & exact `0.0000s` drift via `TimelineOffsetMapper.map_narration`.
     """
     if not event_library or not isinstance(scenes, list) or not scenes:
         return []
@@ -1237,8 +1378,8 @@ def plan_event_sfx_events(
             continue
 
         scene_text = _extract_scene_event_text(sc)
-        prompt_text = _extract_scene_prompt_text(sc)
-        if not scene_text and not prompt_text:
+        visual_context_text, atmosphere_text = _extract_scene_visual_and_atmosphere(sc)
+        if not scene_text and not visual_context_text:
             continue
 
         title_text, body_text = _extract_scene_title_and_body_text(sc)
@@ -1247,6 +1388,7 @@ def plan_event_sfx_events(
 
         # v4.6.3 Rule A: For motion_graphic / infographic scenes, any depiction/monument/infographic
         # term anywhere in the scene text blocks live nature/event SFX completely.
+        text_to_scan: str | None = scene_text
         if is_mg and scene_text:
             mg_dep_hit = find_depiction_or_motif_context(scene_text)
             if mg_dep_hit is not None:
@@ -1255,49 +1397,60 @@ def plan_event_sfx_events(
                     f"(motion_graphic tasvir/anıt/infografik bağlamı: '{mg_dep_hit}')",
                     flush=True,
                 )
-                continue
+                text_to_scan = None
 
         # v4.6.3 Rule B: When the scene title / opening sentence contains a stone/monument/depiction/
         # infographic term, block the scene UNLESS the body narration explicitly describes a live
         # nature/action event with zero monument/depiction terms of its own.
-        text_to_scan = scene_text
-        title_dep_hit = find_depiction_or_motif_context(title_text) if title_text else None
-        if title_dep_hit is not None:
-            body_folded = _fold_ascii_lower(body_text)
-            body_has_dep = bool(body_folded and _DEPICTION_CONTEXT_RE.search(body_folded))
-            body_has_live = bool(body_folded and _LIVE_ACTION_OVERRIDE_RE.search(body_folded))
-            if (not body_folded) or body_has_dep or (not body_has_live):
-                print(
-                    f"[micro_sfx] Sahne #{idx + 1} Event-SFX engellendi "
-                    f"(başlık/anıt tasvir bağlamı: '{title_dep_hit}')",
-                    flush=True,
-                )
-                continue
-            # Genuine live body narration exists without any monument/depiction words: scan body only
-            text_to_scan = body_text
+        if text_to_scan is not None and title_text:
+            title_dep_hit = find_depiction_or_motif_context(title_text)
+            if title_dep_hit is not None:
+                body_folded = _fold_ascii_lower(body_text)
+                body_has_dep = bool(body_folded and _DEPICTION_CONTEXT_RE.search(body_folded))
+                body_has_live = bool(body_folded and _LIVE_ACTION_OVERRIDE_RE.search(body_folded))
+                if (not body_folded) or body_has_dep or (not body_has_live):
+                    print(
+                        f"[micro_sfx] Sahne #{idx + 1} Event-SFX engellendi "
+                        f"(başlık/anıt tasvir bağlamı: '{title_dep_hit}')",
+                        flush=True,
+                    )
+                    text_to_scan = None
+                else:
+                    text_to_scan = body_text
+
+        if text_to_scan is None and not atmosphere_text and not visual_context_text:
+            continue
 
         # Find earliest concrete non-negated matching event concept in this scene (max 1 per scene)
         best_match: tuple[int, dict[str, Any], str] | None = None
         thunder_match: tuple[int, dict[str, Any], str] | None = None
         for entry in event_library:
             concept_id = str(entry.get("concept") or "")
-            candidate_text = (
-                ". ".join(p for p in (text_to_scan, prompt_text) if p)
-                if concept_id == "thunder" and prompt_text
-                else text_to_scan
-            )
+            if concept_id in PHYSICAL_VISUAL_REQUIRED_CONCEPTS:
+                # v4.9.7 Rule 1 & Rule 2: Physical/nature SFX require visual/atmosphere confirmation!
+                confirmed, vis_term = _confirm_physical_concept_in_visual(
+                    concept_id, visual_context_text, atmosphere_text
+                )
+                if confirmed and vis_term:
+                    pos = 0 if concept_id == "thunder" else 10
+                    if concept_id == "thunder":
+                        thunder_match = (pos, entry, vis_term)
+                    if best_match is None or pos < best_match[0]:
+                        best_match = (pos, entry, vis_term)
+                continue
+
+            if not text_to_scan:
+                continue
             matched, char_pos, matched_term = match_event_in_text(
-                candidate_text,
+                text_to_scan,
                 tuple(entry.get("terms") or ()),
                 event_id=concept_id,
             )
             if matched and char_pos is not None and matched_term is not None:
-                if concept_id == "thunder":
-                    thunder_match = (char_pos, entry, matched_term)
                 if best_match is None or char_pos < best_match[0]:
                     best_match = (char_pos, entry, matched_term)
 
-        # v4.9.5: Storm/lightning/thunder scenes automatically prioritize thunder_lightning
+        # v4.9.5 + v4.9.7: Visually/atmosphere-confirmed storm/lightning scenes prioritize thunder_lightning
         if thunder_match is not None:
             best_match = thunder_match
 

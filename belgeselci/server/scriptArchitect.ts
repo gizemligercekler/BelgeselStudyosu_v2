@@ -55,10 +55,16 @@ export interface ScriptClicheMatch {
 }
 
 export interface ScriptTtsIssue {
-  kind: 'stage_direction' | 'markdown' | 'footnote' | 'url';
+  kind: 'stage_direction' | 'markdown' | 'footnote' | 'url' | 'prophet_abbreviation';
   label: string;
   count: number;
   samples: string[];
+}
+
+export interface ScriptProphetHazretiIssue {
+  prophet: string;
+  kind: 'abbreviation_hz' | 'missing_hazreti';
+  sample: string;
 }
 
 export type ScriptHealthStatus = 'clean' | 'warn' | 'issue';
@@ -74,6 +80,7 @@ export interface ScriptHealthReport {
   totalClicheCount: number;
   ttsIssues: ScriptTtsIssue[];
   totalTtsIssueCount: number;
+  prophetHazretiIssues?: ScriptProphetHazretiIssue[];
   targetWords?: number;
   targetDeviationPct?: number;
   status: ScriptHealthStatus;
@@ -427,6 +434,93 @@ export function analyzeScriptHealth(
     });
   }
 
+  // v4.9.7: 0-LLM Prophet "Hazreti" Rule Check
+  // 1) Detect TTS-unfriendly "Hz." abbreviation
+  // 2) Detect first mention of recognized prophets without preceding "Hazreti"
+  const PROPHET_NAMES = [
+    'İbrahim',
+    'Nuh',
+    'İlyas',
+    'Musa',
+    'İshak',
+    'İsmail',
+    'Yakub',
+    'Yakup',
+    'Yusuf',
+    'Davud',
+    'Davut',
+    'Süleyman',
+    'İsa',
+    'Harun',
+    'Lut',
+    'Zekeriya',
+    'Yahya',
+    'Adem',
+    'Âdem',
+    'Eyyüb',
+    'Eyyüp',
+    'Eyüp',
+    'Yunus',
+    'Muhammed',
+    'Salih',
+    'Şuayb',
+    'Hud',
+    'Hûd',
+    'İdris',
+    'Elyesa',
+    'Zülkifl',
+  ];
+  const prophetHazretiIssues: ScriptProphetHazretiIssue[] = [];
+  const hzAbbrRe = /\bHz\.?\s+([A-ZÇĞİÖŞÜÂ][a-zçğıöşüâ]+)/g;
+  const hzAbbrSamples: string[] = [];
+  let hzMatch: RegExpExecArray | null;
+  while ((hzMatch = hzAbbrRe.exec(text)) !== null) {
+    hzAbbrSamples.push(hzMatch[0].trim());
+    prophetHazretiIssues.push({
+      prophet: hzMatch[1],
+      kind: 'abbreviation_hz',
+      sample: hzMatch[0].trim(),
+    });
+  }
+  if (hzAbbrSamples.length > 0) {
+    ttsIssues.push({
+      kind: 'prophet_abbreviation',
+      label: '"Hz." kısaltması (TTS için tam "Hazreti" yazılmalı)',
+      count: hzAbbrSamples.length,
+      samples: collectSamples(hzAbbrSamples),
+    });
+  }
+
+  // Check whether any recognized prophet is mentioned in the script without "Hazreti <Name>"
+  // (requiring biblical/religious/prophet context cues OR capitalized prophet name to avoid false positives on unrelated surnames)
+  const hasReligiousOrProphetContext =
+    /\b(?:peygamber\w*|kissa\w*|kıssa\w*|vahiy|tevrat|incil|kur['’]?an|kurban|tufan|kavim|kavmi|kerem|kerbel|mücize|mucize|allah|rab|tanrı|tanri|baal|karmel|sina|kenan|israiloğul\w*|israilogul\w*|hazreti|hz\.)/i.test(
+      text
+    );
+  if (hasReligiousOrProphetContext) {
+    const checkedProphets = new Set<string>();
+    for (const prophet of PROPHET_NAMES) {
+      const escaped = prophet.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const mentionRe = new RegExp(
+        `(?:^|[^\\p{L}])((?:Hazreti\\s+|Hz\\.?\\s+)?${escaped})(?=$|['’]|[^\\p{L}])`,
+        'gu'
+      );
+      const firstMatch = mentionRe.exec(text);
+      if (!firstMatch) continue;
+      const fullHit = firstMatch[1].trim();
+      const canonical = prophet.replace(/Â/g, 'A').replace(/û/g, 'u');
+      if (checkedProphets.has(canonical)) continue;
+      checkedProphets.add(canonical);
+      if (!/^Hazreti\s+/i.test(fullHit) && !/^Hz\.?\s+/i.test(fullHit)) {
+        prophetHazretiIssues.push({
+          prophet,
+          kind: 'missing_hazreti',
+          sample: fullHit,
+        });
+      }
+    }
+  }
+
   const totalTtsIssueCount = ttsIssues.reduce((sum, item) => sum + item.count, 0);
 
   const normalizedTarget =
@@ -443,6 +537,7 @@ export function analyzeScriptHealth(
     status = 'issue';
   } else if (
     totalClicheCount > 0 ||
+    prophetHazretiIssues.length > 0 ||
     (chapterCount > 0 && hookStatus !== 'ideal') ||
     (chapterCount === 0 && wordCount >= 300) ||
     (typeof targetDeviationPct === 'number' && Math.abs(targetDeviationPct) > 12)
@@ -459,6 +554,12 @@ export function analyzeScriptHealth(
     }
     if (totalClicheCount > 0) {
       summaryParts.push(`${totalClicheCount} YZ klişesi`);
+    }
+    if (prophetHazretiIssues.length > 0) {
+      const missingCount = prophetHazretiIssues.filter((p) => p.kind === 'missing_hazreti').length;
+      if (missingCount > 0) {
+        summaryParts.push(`${missingCount} peygamber anışında "Hazreti" eksik`);
+      }
     }
     if (chapterCount === 0 && wordCount >= 300) {
       summaryParts.push('BÖLÜM başlığı eksik');
@@ -493,6 +594,7 @@ export function analyzeScriptHealth(
     totalClicheCount,
     ttsIssues,
     totalTtsIssueCount,
+    ...(prophetHazretiIssues.length > 0 ? { prophetHazretiIssues } : {}),
     ...(normalizedTarget ? { targetWords: normalizedTarget } : {}),
     ...(typeof targetDeviationPct === 'number' ? { targetDeviationPct } : {}),
     status,
@@ -534,6 +636,9 @@ export function cleanScriptForTts(script: string): string {
   // 7. Remove square-bracket & parenthetical stage/audio directions
   out = out.replace(SQUARE_STAGE_DIRECTION_RE, '');
   out = out.replace(PAREN_STAGE_DIRECTION_RE, '');
+
+  // 7b. v4.9.7: Expand TTS-unfriendly "Hz. <İsim>" abbreviation into full spoken "Hazreti <İsim>"
+  out = out.replace(/\bHz\.?\s+(?=[A-ZÇĞİÖŞÜÂ])/g, 'Hazreti ');
 
   // 8. Clean up spacing and blank lines cleanly per line
   out = out

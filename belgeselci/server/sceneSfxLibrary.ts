@@ -372,16 +372,61 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
     fileAliases: ['cannon', 'top_atisi', 'artillery'],
     textTerms: ['top atisi', 'top atislari', 'top sesleri', 'cannon', 'cannons', 'artillery'],
   },
+  // v4.9.7: Concrete physical/nature ambient concepts (strictly visual/atmosphere confirmed!)
+  {
+    concept: 'rain',
+    labelTr: 'Yağmur / Sağanak',
+    fileAliases: ['rain', 'rainfall', 'rainstorm', 'downpour', 'yagmur', 'saganak'],
+    textTerms: ['yagmur', 'yagmuru', 'yagmurlar', 'saganak', 'rain', 'raining', 'rainfall', 'rainstorm', 'downpour', 'drizzle'],
+  },
+  {
+    concept: 'fire',
+    labelTr: 'Ateş / Meşale',
+    fileAliases: ['fire', 'fire_crackle', 'flame', 'flames', 'torch', 'campfire', 'embers', 'ates', 'alev', 'mesale'],
+    textTerms: ['ates', 'atesi', 'alev', 'alevler', 'mesale', 'mesaleler', 'koz', 'yangin', 'fire', 'flame', 'flames', 'torch', 'campfire', 'bonfire', 'embers', 'wildfire', 'inferno', 'blaze'],
+  },
+  {
+    concept: 'sea',
+    labelTr: 'Deniz / Dalga',
+    fileAliases: ['sea', 'ocean', 'waves', 'water_river', 'surf', 'deniz', 'okyanus', 'dalga'],
+    textTerms: ['deniz', 'denizi', 'okyanus', 'dalga', 'dalgalar', 'sahil', 'kiyi', 'selale', 'sea', 'ocean', 'waves', 'shoreline', 'coastline', 'waterfall', 'rough sea'],
+  },
+  {
+    concept: 'wind',
+    labelTr: 'Rüzgar / Çöl Fırtınası',
+    fileAliases: ['wind', 'wind_desert', 'sandstorm', 'gale', 'ruzgar', 'firtina_ruzgar'],
+    textTerms: ['ruzgar', 'ruzgari', 'col firtinasi', 'kum firtinasi', 'tipi', 'wind', 'sandstorm', 'dust storm', 'desert wind', 'howling wind', 'gale', 'blizzard'],
+  },
+  {
+    concept: 'battle',
+    labelTr: 'Savaş / Kalabalık',
+    fileAliases: ['battle', 'battle_clash', 'crowd', 'crowd_voices', 'savas', 'kalabalik'],
+    textTerms: ['savas alani', 'meydan savasi', 'kalabalik', 'isyan', 'battlefield', 'ancient battle', 'clash of armies', 'angry crowd', 'riot'],
+  },
 ];
+
+const PHYSICAL_VISUAL_REQUIRED_CONCEPTS = new Set<string>([
+  'rain',
+  'thunder',
+  'fire',
+  'sea',
+  'wind',
+  'battle',
+]);
 
 const LEGACY_EVENT_SUBFOLDER_CONCEPTS: readonly [string, string][] = [
   ['thunder_lightning', 'thunder'],
   ['vulture_hawk', 'vulture'],
   ['horses_caravan', 'horse'],
-  ['battle_clash', 'sword'],
+  ['battle_clash', 'battle'],
   ['thunder_storm', 'thunder'],
   ['bells_chimes', 'church_bell'],
   ['drums_percussion', 'war_drum'],
+  ['fire_crackle', 'fire'],
+  ['water_river', 'sea'],
+  ['wind_desert', 'wind'],
+  ['crowd_voices', 'battle'],
+  ['rain_storm', 'rain'],
 ];
 
 const EVENT_GENERIC_TOKENS = new Set([
@@ -712,6 +757,9 @@ function extractSceneTitleAndBody(sc: Record<string, unknown>): {
   bodyText: string;
   sceneText: string;
   promptText: string;
+  visualContextText: string;
+  atmosphereText: string;
+  hasExplicitVisualContext: boolean;
 } {
   const titleParts: string[] = [];
   for (const k of ['cleanTitle', 'title']) {
@@ -724,10 +772,40 @@ function extractSceneTitleAndBody(sc: Record<string, unknown>): {
     if (typeof v === 'string' && v.trim()) bodyParts.push(v.trim());
   }
   const promptParts: string[] = [];
-  for (const k of ['imagePrompt', 'visualPrompt', 'visualDescription']) {
+  for (const k of ['imagePrompt', 'visualPrompt', 'visualDescription', 'image_prompt', 'visual_prompt']) {
     const v = sc[k];
     if (typeof v === 'string' && v.trim()) promptParts.push(v.trim());
   }
+  const mediaMetaParts: string[] = [];
+  for (const k of ['filename', 'sourceFile']) {
+    const v = sc[k];
+    if (typeof v === 'string' && v.trim()) mediaMetaParts.push(v.trim());
+  }
+  const mm = sc.mediaMeta as Record<string, unknown> | undefined;
+  if (mm && typeof mm === 'object') {
+    for (const k of ['title', 'description', 'category', 'filename']) {
+      const v = mm[k];
+      if (typeof v === 'string' && v.trim()) mediaMetaParts.push(v.trim());
+    }
+    if (Array.isArray(mm.tags)) {
+      const tagsStr = mm.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).join(' ');
+      if (tagsStr) mediaMetaParts.push(tagsStr);
+    }
+  }
+  const atmosphereParts: string[] = [];
+  for (const k of ['atmosphereFx', 'atmosphereTag', 'atmosphere_fx', 'atmosphere_tag']) {
+    const v = sc[k];
+    if (typeof v === 'string' && v.trim()) atmosphereParts.push(v.trim());
+  }
+  const ms = sc.motionSpec as Record<string, unknown> | undefined;
+  const msData = ms?.data as Record<string, unknown> | undefined;
+  if (msData && typeof msData === 'object') {
+    for (const k of ['atmosphere', 'atmosphereFx']) {
+      const v = msData[k];
+      if (typeof v === 'string' && v.trim()) atmosphereParts.push(v.trim());
+    }
+  }
+
   const titleText =
     titleParts.length > 0
       ? titleParts.join('. ')
@@ -737,13 +815,95 @@ function extractSceneTitleAndBody(sc: Record<string, unknown>): {
   const bodyText = bodyParts.join('. ');
   const sceneText = [...titleParts, ...bodyParts].join('. ');
   const promptText = promptParts.join('. ');
-  return { titleText, bodyText, sceneText, promptText };
+  const atmosphereText = atmosphereParts.join(' ');
+  const visualContextText = [...promptParts, ...mediaMetaParts, ...atmosphereParts].join('. ');
+  const hasExplicitVisualContext = visualContextText.trim().length > 0;
+  return {
+    titleText,
+    bodyText,
+    sceneText,
+    promptText,
+    visualContextText,
+    atmosphereText,
+    hasExplicitVisualContext,
+  };
+}
+
+function matchPhysicalConceptInVisualOrAtmosphere(
+  concept: string,
+  visualContextText: string,
+  atmosphereText: string
+): { confirmed: boolean; matchedTerm: string | null } {
+  const atmoFolded = foldAsciiLower(atmosphereText);
+  const visFolded = foldAsciiLower(visualContextText);
+
+  // Explicit atmosphereFx / atmosphereTag triggers (e.g. atmo_v495_lightning_subtle)
+  if (concept === 'thunder') {
+    if (/\b(?:lightning|thunder|storm|simsek|yildirim|firtina)\b/.test(atmoFolded)) {
+      return { confirmed: true, matchedTerm: 'atmosphere_lightning' };
+    }
+    const m = visFolded.match(
+      /\b(?:lightning|thunder|thunderbolt|thunderstorm|storm\s+clouds?|stormy\s+sky|simsek\w*|yildirim\w*|gok\s*gurultu\w*|firtina\w*)\b/
+    );
+    if (m) return { confirmed: true, matchedTerm: m[0] };
+    return { confirmed: false, matchedTerm: null };
+  }
+  if (concept === 'rain') {
+    if (/\b(?:rain|rainfall|downpour|yagmur|saganak)\b/.test(atmoFolded)) {
+      return { confirmed: true, matchedTerm: 'atmosphere_rain' };
+    }
+    const m = visFolded.match(/\b(?:rain|raining|rainy|rainfall|rainstorm|downpour|drizzle|yagmur\w*|saganak\w*)\b/);
+    if (m) return { confirmed: true, matchedTerm: m[0] };
+    return { confirmed: false, matchedTerm: null };
+  }
+  if (concept === 'fire') {
+    if (/\b(?:fire|flame|ember|embers|torch|ates|alev)\b/.test(atmoFolded)) {
+      return { confirmed: true, matchedTerm: 'atmosphere_fire' };
+    }
+    const m = visFolded.match(
+      /\b(?:fire|flames?|flaming|torch\w*|campfire|bonfire|wildfire|inferno|blaze|blazing|embers?|brazier|ates\w*|alev\w*|mesale\w*|koz\w*|yangin\w*)\b/
+    );
+    if (m) return { confirmed: true, matchedTerm: m[0] };
+    return { confirmed: false, matchedTerm: null };
+  }
+  if (concept === 'sea') {
+    if (/\b(?:sea|ocean|waves?|water|deniz|dalga)\b/.test(atmoFolded)) {
+      return { confirmed: true, matchedTerm: 'atmosphere_sea' };
+    }
+    const m = visFolded.match(
+      /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|rough\s+sea|waterfall|river\s+rapids|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*)\b/
+    );
+    if (m) return { confirmed: true, matchedTerm: m[0] };
+    return { confirmed: false, matchedTerm: null };
+  }
+  if (concept === 'wind') {
+    if (/\b(?:wind|sandstorm|dust\s*storm|gale|ruzgar)\b/.test(atmoFolded)) {
+      return { confirmed: true, matchedTerm: 'atmosphere_wind' };
+    }
+    const m = visFolded.match(
+      /\b(?:sandstorm|dust\s+storm|desert\s+wind|howling\s+wind|windstorm|strong\s+wind|gale|blizzard|col\s+firtina\w*|kum\s+firtina\w*|ruzgar\w*|tipi)\b/
+    );
+    if (m) return { confirmed: true, matchedTerm: m[0] };
+    return { confirmed: false, matchedTerm: null };
+  }
+  if (concept === 'battle') {
+    const m = visFolded.match(
+      /\b(?:battlefield|ancient\s+battle|warriors?\s+clashing|army\s+marching|soldiers?\s+fighting|angry\s+crowd|riot|savas\s+alani|meydan\s+savas\w*|kalabalik\s+isyan\w*)\b/
+    );
+    if (m) return { confirmed: true, matchedTerm: m[0] };
+    return { confirmed: false, matchedTerm: null };
+  }
+  return { confirmed: false, matchedTerm: null };
 }
 
 /**
  * 0-Quota preview of which automatic Event-SFX (and infographic Micro-SFX) would trigger
  * per scene, fully honoring `render-engine/micro_sfx.py` depiction/stone/relief/monument
- * negative shields and cooldown rules.
+ * negative shields, cooldown rules, and v4.9.7 Audio-Visual SFX Harmony rules:
+ *  - Rule 1 (Anti-Hallucination): Physical/nature concepts (rain, thunder, fire, sea, wind, battle)
+ *    are NEVER triggered from narration alone; visual/atmosphere confirmation is mandatory.
+ *  - Rule 2 (Anti-Omission): Visual prompts / atmosphereFx (e.g. `atmo_v495_lightning_subtle`,
+ *    rain, fire, sea, wind) automatically trigger matching SFX even if narration omits the word.
  */
 export async function computeAutoSfxPlanPreview(params: {
   sfxRootDir: string;
@@ -776,7 +936,15 @@ export async function computeAutoSfxPlanPreview(params: {
       customObj && typeof customObj === 'object' && typeof customObj.path === 'string' && customObj.path.trim()
     );
 
-    const { titleText, bodyText, sceneText, promptText } = extractSceneTitleAndBody(sc);
+    const {
+      titleText,
+      bodyText,
+      sceneText,
+      promptText,
+      visualContextText,
+      atmosphereText,
+      hasExplicitVisualContext,
+    } = extractSceneTitleAndBody(sc);
     const isMg = isInfographicSceneObj(sc);
 
     let item: AutoSfxPlanPreviewItem = {
@@ -786,7 +954,7 @@ export async function computeAutoSfxPlanPreview(params: {
       kind: 'none',
     };
 
-    if (eventRules.length > 0 && (sceneText || promptText)) {
+    if (eventRules.length > 0 && (sceneText || visualContextText)) {
       let blockedReason: string | null = null;
       let textToScan: string | null = sceneText;
 
@@ -815,7 +983,7 @@ export async function computeAutoSfxPlanPreview(params: {
         }
       }
 
-      if (textToScan === null) {
+      if (textToScan === null && !atmosphereText && !visualContextText) {
         item = {
           ...item,
           blockedByDepictionShield: true,
@@ -825,17 +993,44 @@ export async function computeAutoSfxPlanPreview(params: {
         let bestMatch: { charPos: number; rule: DiscoveredEventRule; term: string } | null = null;
         let thunderMatch: { charPos: number; rule: DiscoveredEventRule; term: string } | null = null;
         let firstDepBlock: string | null = null;
+        let firstVisualMismatchBlock: string | null = null;
 
         for (const rule of eventRules) {
-          const candidateText =
-            rule.concept === 'thunder' && promptText
-              ? [textToScan, promptText].filter(Boolean).join('. ')
-              : textToScan;
-          const res = matchEventInText(candidateText, rule.terms);
-          if (res.matched && res.charPos !== null && res.matchedTerm) {
-            if (rule.concept === 'thunder') {
-              thunderMatch = { charPos: res.charPos, rule, term: res.matchedTerm };
+          const isPhysical = PHYSICAL_VISUAL_REQUIRED_CONCEPTS.has(rule.concept);
+
+          if (isPhysical) {
+            // v4.9.7 Rule 1 & Rule 2: Physical/nature SFX require visual/atmosphere confirmation!
+            const visCheck = matchPhysicalConceptInVisualOrAtmosphere(
+              rule.concept,
+              visualContextText,
+              atmosphereText
+            );
+            if (visCheck.confirmed && visCheck.matchedTerm) {
+              // Confirmed visually or via atmosphereFx — trigger even if narration omits the word!
+              const pos = rule.concept === 'thunder' ? 0 : 10;
+              if (rule.concept === 'thunder') {
+                thunderMatch = { charPos: pos, rule, term: visCheck.matchedTerm };
+              }
+              if (!bestMatch || pos < bestMatch.charPos) {
+                bestMatch = { charPos: pos, rule, term: visCheck.matchedTerm };
+              }
+            } else if (textToScan) {
+              // Check whether narration mentioned it without visual proof -> explicitly block!
+              const narRes = matchEventInText(textToScan, rule.terms);
+              if (narRes.matched && narRes.matchedTerm) {
+                if (!firstVisualMismatchBlock) {
+                  firstVisualMismatchBlock = hasExplicitVisualContext
+                    ? `Görsel-SFX uyumsuzluğu: anlatımda '${narRes.matchedTerm}' geçiyor ancak görsel/atmosfer doğrulamıyor`
+                    : `Görsel doğrulama yok: fiziksel SFX ('${narRes.matchedTerm}') yalnızca anlatımdan atanamaz`;
+                }
+              }
             }
+            continue;
+          }
+
+          if (!textToScan) continue;
+          const res = matchEventInText(textToScan, rule.terms);
+          if (res.matched && res.charPos !== null && res.matchedTerm) {
             if (!bestMatch || res.charPos < bestMatch.charPos) {
               bestMatch = { charPos: res.charPos, rule, term: res.matchedTerm };
             }
@@ -844,7 +1039,7 @@ export async function computeAutoSfxPlanPreview(params: {
           }
         }
 
-        // v4.9.5: Storm/lightning/thunder scenes automatically prioritize thunder_lightning
+        // v4.9.5 + v4.9.7: Visually/atmosphere-confirmed storm/lightning scenes prioritize thunder_lightning
         if (thunderMatch) {
           bestMatch = thunderMatch;
         }
@@ -869,6 +1064,12 @@ export async function computeAutoSfxPlanPreview(params: {
               lastEventSec = scStart;
             }
           }
+        } else if (firstVisualMismatchBlock) {
+          item = {
+            ...item,
+            blockedByDepictionShield: true,
+            blockedReason: firstVisualMismatchBlock,
+          };
         } else if (firstDepBlock) {
           item = {
             ...item,
@@ -879,6 +1080,8 @@ export async function computeAutoSfxPlanPreview(params: {
       }
     }
 
+    // Keep promptText referenced to preserve signature clarity
+    void promptText;
     results.push(item);
   }
 

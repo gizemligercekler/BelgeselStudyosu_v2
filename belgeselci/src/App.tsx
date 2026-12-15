@@ -115,6 +115,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { Step1Upload } from './components/Step1Upload';
 import { Step2Timeline } from './components/Step2Timeline';
 import { Step3Export } from './components/Step3Export';
+import { StockMediaPickerDrawer } from './components/StockMediaPickerDrawer';
 import {
   IncomingTranscribeAudioHandoff,
   PREPROD_STORAGE_KEY,
@@ -724,6 +725,7 @@ export default function App() {
   const [activeProjectBrandConfig, setActiveProjectBrandConfig] =
     useState<BrandPackagingConfig | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [archiveManagerOpen, setArchiveManagerOpen] = useState(false);
   const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>(() => ({
     ...DEFAULT_STUDIO_DEFAULTS,
     ...(typeof savedPrefs?.chapterPauseSec === 'number'
@@ -3638,6 +3640,7 @@ export default function App() {
           setActiveStep(3);
         }}
         onOpenManual={() => setManualModalOpen(true)}
+        onOpenArchive={() => setArchiveManagerOpen(true)}
         onOpenAssistant={() => setDirectorAssistantOpen(true)}
         onSelectStep={(step) => {
           setActiveView('editor');
@@ -4172,6 +4175,16 @@ export default function App() {
         open={manualModalOpen}
         onClose={() => setManualModalOpen(false)}
       />
+
+      {/* v4.9.7: Single-Screen Media Archive Management Center (accessible from TopBar) */}
+      {archiveManagerOpen && (
+        <StockMediaPickerDrawer
+          standaloneModal
+          initialTab="manage"
+          projectSlug={projectSlug}
+          onClose={() => setArchiveManagerOpen(false)}
+        />
+      )}
 
       {/* Safe "Plan & Medyayı Sıfırla" Confirmation Dialog */}
       {planMediaResetConfirmOpen && (

@@ -36,6 +36,8 @@ import {
   resolveLocalMediaPath,
   shortFingerprint,
 } from './mediaFingerprint.ts';
+import { detectSceneSfxVisualMismatch } from '../src/utils/sfxMatcher.ts';
+import { checkStockArchiveAppropriateness } from './stockAppropriatenessShield.ts';
 
 export type QualityAuditSeverity = 'critical' | 'high' | 'warning';
 
@@ -266,6 +268,24 @@ export interface AuditTimelineScene {
   matchedExcerpt?: string;
   transcriptSnippet?: string;
   imagePrompt?: string;
+  visualPrompt?: string;
+  visualDescription?: string;
+  atmosphereTag?: string;
+  atmosphereFx?: string;
+  sfx?: string;
+  muteAutoSfx?: boolean;
+  customSfx?: {
+    path?: string;
+    label?: string;
+    volumeDb?: number;
+  } | null;
+  mediaMeta?: {
+    title?: string;
+    description?: string;
+    category?: string;
+    tags?: string[];
+    filename?: string;
+  };
   videoClips?: Array<{ path?: string; durationSec?: number }>;
   is_chapter_start?: boolean;
   isChapterStart?: boolean;
@@ -2116,10 +2136,163 @@ async function detectDuplicateMediaIssues(params: {
   return duplicateIssues;
 }
 
+export function auditSfxVisualMismatchDeterministic(params: {
+  scenes: AuditTimelineScene[];
+  targetIndices?: number[];
+  autoSfxBySceneIndex?: Map<number, { concept?: string; fileName?: string; relPath?: string }>;
+}): QualityAuditIssue[] {
+  const issues: QualityAuditIssue[] = [];
+  const indices =
+    params.targetIndices && params.targetIndices.length > 0
+      ? params.targetIndices
+      : params.scenes.map((_, i) => i);
+
+  for (const sceneIndex of indices) {
+    const scene = params.scenes[sceneIndex];
+    if (!scene) continue;
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+    const autoPlan = params.autoSfxBySceneIndex?.get(sceneIndex) ?? null;
+
+    const check = detectSceneSfxVisualMismatch(
+      {
+        id: scene.id,
+        orderNumber,
+        startSec: typeof scene.startSec === 'number' ? scene.startSec : 0,
+        durationSec: typeof scene.durationSec === 'number' ? scene.durationSec : 8,
+        cleanTitle: scene.cleanTitle,
+        title: scene.title,
+        matchedExcerpt: scene.matchedExcerpt,
+        transcriptSnippet: scene.transcriptSnippet,
+        imagePrompt: scene.imagePrompt,
+        visualPrompt: scene.visualPrompt,
+        visualDescription: scene.visualDescription,
+        filename: scene.filename,
+        sourceFile: scene.sourceFile,
+        atmosphereTag: scene.atmosphereTag,
+        atmosphereFx: scene.atmosphereFx,
+        mediaMeta: scene.mediaMeta,
+        customSfx: scene.customSfx,
+        muteAutoSfx: scene.muteAutoSfx,
+        sfx: scene.sfx,
+        motionSpec: scene.motionSpec as never,
+      },
+      autoPlan
+    );
+
+    if (!check.hasMismatch) continue;
+
+    const evidence =
+      check.kind === 'contradictory_sfx'
+        ? `Ses-görüntü çelişkisi: '${check.assignedSfxName || check.assignedConcept || 'SFX'}' görselle uyuşmuyor.`
+        : `Eksik fiziksel SFX: aktif görsel/atmosfer unsuru (${check.recommendedConcept}) için önerilen '${check.recommendedSfxFile || ''}' atanmamış.`;
+
+    issues.push({
+      id: buildQualityIssueId({
+        sceneIndex,
+        category: 'weak_match',
+        source: 'local',
+        evidence: `local_sfx_visual_mismatch:${check.kind}:${evidence}`,
+      }),
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      severity: check.severity === 'critical' ? 'critical' : 'warning',
+      category: 'weak_match',
+      issueCode: 'local_sfx_visual_mismatch',
+      visualObservation: check.reasonTr || evidence,
+      evidence,
+      fixHint:
+        check.fixHintTr ||
+        'Tek-tık 0-kota onarım ile çelişen SFX kaldırılabilir veya eksik doğa/şimşek SFX atanabilir.',
+      source: 'local',
+    });
+  }
+
+  return issues;
+}
+
+export function auditStockArchiveAppropriatenessDeterministic(params: {
+  scenes: AuditTimelineScene[];
+  targetIndices?: number[];
+  projectContext?: string;
+}): QualityAuditIssue[] {
+  const issues: QualityAuditIssue[] = [];
+  const indices =
+    params.targetIndices && params.targetIndices.length > 0
+      ? params.targetIndices
+      : params.scenes.map((_, i) => i);
+
+  for (const sceneIndex of indices) {
+    const scene = params.scenes[sceneIndex];
+    if (!scene) continue;
+    const mt = String(scene.mediaType || '').toLowerCase();
+    const src = String(scene.source || scene.stockSource || '').toLowerCase();
+    // Only audit stock/local archive media (skip freshly generated AI images/videos and custom_html)
+    const isStockOrArchive =
+      mt === 'stock_photo' ||
+      mt === 'stock_video' ||
+      src === 'local' ||
+      src === 'pexels' ||
+      src === 'pixabay' ||
+      src === 'wikimedia';
+    if (!isStockOrArchive) continue;
+
+    const check = checkStockArchiveAppropriateness(
+      {
+        title: scene.title,
+        cleanTitle: scene.cleanTitle,
+        era: scene.era,
+        matchedExcerpt: scene.matchedExcerpt,
+        transcriptSnippet: scene.transcriptSnippet,
+        imagePrompt: scene.imagePrompt,
+        visualPrompt: scene.visualPrompt,
+        visualDescription: scene.visualDescription,
+        projectContext: params.projectContext,
+      },
+      {
+        filename: scene.filename,
+        cleanName: scene.sourceFile,
+        title: scene.mediaMeta?.title,
+        description: scene.mediaMeta?.description,
+        category: scene.mediaMeta?.category,
+        tags: scene.mediaMeta?.tags,
+        source: src,
+      }
+    );
+    if (check.allowed) continue;
+
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+    const evidence = `${check.reasonCode || 'stock_mismatch'}: ${scene.sourceFile || scene.filename || 'stok medya'}`;
+    issues.push({
+      id: buildQualityIssueId({
+        sceneIndex,
+        category: 'low_relevance',
+        source: 'local',
+        evidence,
+      }),
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      severity: 'critical',
+      category: 'low_relevance',
+      issueCode: 'local_stock_appropriateness_mismatch',
+      visualObservation: check.reasonTr || 'Stok/arşiv medyası sahne dönemi, alfabesi veya konusuyla çelişiyor.',
+      evidence,
+      fixHint: 'Bu stok/arşiv medyası reddedilmeli ve doğrudan ai_image (Nano Banana 3) üretilmelidir.',
+      source: 'local',
+    });
+  }
+
+  return issues;
+}
+
 export async function runLocalPreChecks(params: {
   projectDir: string;
   scenes: AuditTimelineScene[];
   targetIndices?: number[];
+  projectContext?: string;
 }): Promise<QualityAuditIssue[]> {
   const issues: QualityAuditIssue[] = [];
   const indices =
@@ -2136,6 +2309,25 @@ export async function runLocalPreChecks(params: {
   });
   if (duplicateMediaIssues.length > 0) {
     issues.push(...duplicateMediaIssues);
+  }
+
+  // 2.0b (v4.9.7) Zero-quota Audio-Visual SFX Contradiction & Omission detector
+  const sfxVisualIssues = auditSfxVisualMismatchDeterministic({
+    scenes: params.scenes,
+    targetIndices: indices,
+  });
+  if (sfxVisualIssues.length > 0) {
+    issues.push(...sfxVisualIssues);
+  }
+
+  // 2.0c (v4.9.7) Zero-quota Stock/Archive Appropriateness Shield (craft, epigraphy, civilization)
+  const stockAppropriatenessIssues = auditStockArchiveAppropriatenessDeterministic({
+    scenes: params.scenes,
+    targetIndices: indices,
+    projectContext: params.projectContext,
+  });
+  if (stockAppropriatenessIssues.length > 0) {
+    issues.push(...stockAppropriatenessIssues);
   }
 
   for (const sceneIndex of indices) {
@@ -6101,10 +6293,17 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
         visualType.startsWith('motion_graphic') ||
         target.isCustomHtml;
 
+      const assignedSfxLabel = scene.muteAutoSfx
+        ? 'SESSİZ (muteAutoSfx=true)'
+        : String(scene.customSfx?.label || scene.customSfx?.path || scene.sfx || '').trim() ||
+          'otomatik/yok';
+      const atmoFxLabel = String(scene.atmosphereFx || scene.atmosphereTag || '').trim() || 'yok';
+
       const promptLines = [
         `ERA_ANCHOR_SHEET: ${anchorJsonCompact}`,
-        `SAHNE_BILGISI: sceneIndex=${sceneIndex}, orderNumber=${orderNumber}, title="${sceneTitle}", era="${scene.era || ''}", mediaType="${scene.mediaType || 'ai_image'}", visualType="${visualType}"`,
+        `SAHNE_BILGISI: sceneIndex=${sceneIndex}, orderNumber=${orderNumber}, title="${sceneTitle}", era="${scene.era || ''}", mediaType="${scene.mediaType || 'ai_image'}", visualType="${visualType}", atananSfx="${assignedSfxLabel}", atmosferFx="${atmoFxLabel}"`,
         `SAHNE_ANLATIMI: "${narration}"`,
+        `SFX_GORSEL_UYUMU: Sahneye atanmış SFX (${assignedSfxLabel}) görselde gerçekten var olan fiziksel ortamla çelişiyorsa (örn. kuru/iç mekan/kayıkçı/heykel görselinde ateş veya yağmur sesi) bunu raporla ve kaldırılmasını öner.`,
         ...(additionalImages.length > 0
           ? [
               `COKLU_VIDEO_KARESI: Bu video sahnesinden 2 temsili kare (%20 ve %75) gönderildi. Her iki karede AI deformasyonu (eriyen el/yüz, ekstra uzuv, bozuk yazı), kareler arası stil kopuşu ve modern obje/turist kaçağını denetle.`,
@@ -7400,19 +7599,24 @@ export async function suggestCleanMediaCandidates(params: {
 export interface SafeAutoFixBatchSnapshot {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media';
+  fixKind: 'html' | 'media' | 'sfx';
   previousHtml?: string;
   previousCustomHtmlPath?: string | null;
   previousInlineHtml?: string | null;
   previousRenderedPath?: string | null;
   previousMedia?: QaSceneMediaSnapshot;
+  previousSfx?: {
+    customSfx?: AuditTimelineScene['customSfx'];
+    muteAutoSfx?: boolean;
+    sfx?: string;
+  };
   appliedDescriptionTr: string;
 }
 
 export interface SafeAutoFixAppliedScene {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media';
+  fixKind: 'html' | 'media' | 'sfx';
   category: string;
   confidence?: number;
   detailTr: string;
@@ -7587,6 +7791,105 @@ export async function autoFixSafeQualityAuditIssues(
     const primaryIssue = [...nonStaleIssues].sort((a, b) =>
       a.severity === b.severity ? 0 : a.severity === 'critical' ? -1 : 1
     )[0];
+
+    // 1b) v4.9.7 Safe Tier 0 (0 LLM quota): One-click deterministic Audio-Visual SFX repair
+    const sfxMismatchIssue = nonStaleIssues.find(
+      (i) => i.issueCode === 'local_sfx_visual_mismatch'
+    );
+    if (sfxMismatchIssue) {
+      const sfxCheck = detectSceneSfxVisualMismatch({
+        id: scene.id,
+        orderNumber,
+        startSec: typeof scene.startSec === 'number' ? scene.startSec : 0,
+        durationSec: typeof scene.durationSec === 'number' ? scene.durationSec : 8,
+        cleanTitle: scene.cleanTitle,
+        title: scene.title,
+        matchedExcerpt: scene.matchedExcerpt,
+        transcriptSnippet: scene.transcriptSnippet,
+        imagePrompt: scene.imagePrompt,
+        visualPrompt: scene.visualPrompt,
+        visualDescription: scene.visualDescription,
+        filename: scene.filename,
+        sourceFile: scene.sourceFile,
+        atmosphereTag: scene.atmosphereTag,
+        atmosphereFx: scene.atmosphereFx,
+        mediaMeta: scene.mediaMeta,
+        customSfx: scene.customSfx,
+        muteAutoSfx: scene.muteAutoSfx,
+        sfx: scene.sfx,
+        motionSpec: scene.motionSpec as never,
+      });
+
+      if (sfxCheck.hasMismatch) {
+        try {
+          const prevSfx = await withProjectTimelineLock(projectSlug, async () => {
+            const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+            const docScenes = Array.isArray(doc.scenes)
+              ? (doc.scenes as Array<Record<string, unknown>>)
+              : [];
+            const targetScene = docScenes[sceneIndex];
+            if (!targetScene) throw new Error(`Sahne #${orderNumber} bulunamadı.`);
+
+            const snap = {
+              customSfx: (targetScene.customSfx as AuditTimelineScene['customSfx']) ?? null,
+              muteAutoSfx: targetScene.muteAutoSfx === true,
+              sfx: typeof targetScene.sfx === 'string' ? targetScene.sfx : undefined,
+            };
+
+            if (sfxCheck.kind === 'contradictory_sfx') {
+              delete targetScene.customSfx;
+              delete targetScene.sfx;
+              targetScene.muteAutoSfx = true;
+            } else if (sfxCheck.kind === 'missing_sfx_for_visual' && sfxCheck.recommendedSfxFile) {
+              const recRelPath =
+                sfxCheck.recommendedConcept === 'thunder'
+                  ? 'thunder_lightning/thunder_crack_rumble.mp3'
+                  : `events/${sfxCheck.recommendedSfxFile}`;
+              targetScene.muteAutoSfx = false;
+              targetScene.customSfx = {
+                path: recRelPath,
+                label: sfxCheck.recommendedSfxFile,
+                volumeDb: -18,
+              };
+            }
+
+            await writeJsonFileAtomic(timelinePath, doc);
+            return snap;
+          });
+
+          const appliedDesc =
+            sfxCheck.kind === 'contradictory_sfx'
+              ? `Görselle çelişen fiziksel SFX temizlendi (${sfxCheck.assignedSfxName || ''})`
+              : `Eksik görsel-işitsel SFX atandı (${sfxCheck.recommendedSfxFile || 'thunder_crack_rumble.mp3'})`;
+
+          previousSnapshots.push({
+            sceneIndex,
+            orderNumber,
+            fixKind: 'sfx',
+            previousSfx: prevSfx,
+            appliedDescriptionTr: appliedDesc,
+          });
+          fixedScenes.push({
+            sceneIndex,
+            orderNumber,
+            fixKind: 'sfx',
+            category: sfxMismatchIssue.category,
+            confidence: 1.0,
+            detailTr: appliedDesc,
+          });
+          handledSceneIndices.add(sceneIndex);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'SFX onarım hatası';
+          needsHumanReview.push({
+            sceneIndex,
+            orderNumber,
+            category: sfxMismatchIssue.category,
+            reasonTr: `0-kota SFX onarımı uygulanamadı: ${msg}`,
+          });
+        }
+        if (nonStaleIssues.length === 1) continue;
+      }
+    }
 
     const isCustomHtmlScene = Boolean(
       scene.motionSpec?.customHtmlPath ||
@@ -7899,6 +8202,35 @@ export async function revertQualityAuditBatchFix(
 
   const revertedScenes: number[] = [];
   for (const snap of snapshots) {
+    if (snap.fixKind === 'sfx') {
+      const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        await withProjectTimelineLock(projectSlug, async () => {
+          const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+          const docScenes = Array.isArray(doc.scenes)
+            ? (doc.scenes as Array<Record<string, unknown>>)
+            : [];
+          const targetScene = docScenes[snap.sceneIndex];
+          if (targetScene) {
+            if (snap.previousSfx?.customSfx) {
+              targetScene.customSfx = snap.previousSfx.customSfx;
+            } else {
+              delete targetScene.customSfx;
+            }
+            if (snap.previousSfx?.sfx !== undefined) {
+              targetScene.sfx = snap.previousSfx.sfx;
+            } else {
+              delete targetScene.sfx;
+            }
+            targetScene.muteAutoSfx = Boolean(snap.previousSfx?.muteAutoSfx);
+            await writeJsonFileAtomic(timelinePath, doc);
+          }
+        });
+      }
+      revertedScenes.push(snap.sceneIndex);
+      continue;
+    }
+
     await revertQualityAuditSceneFix({
       projectDir,
       projectSlug,

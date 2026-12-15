@@ -79,7 +79,11 @@ import {
   renumberChapterEyebrows,
   sortChaptersByStartSec,
 } from '../utils/timelineMath';
-import { matchRealSfxForScenes, summarizeRealSfxEvents } from '../utils/sfxMatcher';
+import {
+  detectSceneSfxVisualMismatch,
+  matchRealSfxForScenes,
+  summarizeRealSfxEvents,
+} from '../utils/sfxMatcher';
 import {
   analyzePacingRadarApi,
   cancelFinalProjectRender,
@@ -619,6 +623,103 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
 
   const realSfxReadyCats = sfxLibraryStatus?.readyCategories ?? 0;
   const realSfxTotalCats = sfxLibraryStatus?.totalCategories ?? 16;
+
+  // v4.9.7: 0-Quota Pre-Render "4'lü Yeşil Işık" Health Summary (zero new buttons)
+  const preRenderHealth = useMemo(() => {
+    const activeIssues = (qaAuditReport?.issues || []).filter((it) => !it.dismissed);
+
+    // 1. HTML Taşma
+    const htmlOverflowCount = activeIssues.filter((it) => {
+      const code = String((it as unknown as { issueCode?: string }).issueCode || '').toLowerCase();
+      const src = String((it as unknown as { source?: string }).source || '').toLowerCase();
+      const text = `${it.sceneTitle || ''} ${it.evidence || ''} ${it.visualObservation || ''} ${it.fixHint || ''}`.toLowerCase();
+      return (
+        src === 'local_html' ||
+        code.includes('html') ||
+        code.includes('overflow') ||
+        /\b(overflow|safe-box|taşma|kırpıl|çarpış)/i.test(text)
+      );
+    }).length;
+
+    // 2. Altyazı Senkron
+    const subList =
+      activeSubtitleSegments.length > 0 ? activeSubtitleSegments : transcriptSegments;
+    let subtitleSyncIssues = 0;
+    let prevStart = -1;
+    for (const seg of subList) {
+      const s = Number(seg.startSec);
+      const e = Number(seg.endSec);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) {
+        subtitleSyncIssues += 1;
+      } else if (prevStart >= 0 && s < prevStart - 0.15) {
+        subtitleSyncIssues += 1;
+      } else if (totalAudioDuration > 0 && e > totalAudioDuration + 2.5) {
+        subtitleSyncIssues += 1;
+      }
+      if (Number.isFinite(s)) prevStart = Math.max(prevStart, s);
+    }
+    const subtitleSyncOk =
+      !burnSubtitles
+        ? true
+        : subList.length > 0 && subtitleSyncIssues === 0;
+    const subtitleSyncLabel = !burnSubtitles
+      ? 'OK (Kapalı)'
+      : subList.length === 0
+        ? 'Uyarı (0 satır)'
+        : subtitleSyncIssues === 0
+          ? 'OK'
+          : `${subtitleSyncIssues} uyarı`;
+
+    // 3. SFX-Görsel
+    const sfxMismatchOrderSet = new Set<number>();
+    for (const sc of scenes) {
+      const check = detectSceneSfxVisualMismatch(sc);
+      if (check.hasMismatch) {
+        sfxMismatchOrderSet.add(sc.orderNumber);
+      }
+    }
+    for (const it of activeIssues) {
+      const code = String((it as unknown as { issueCode?: string }).issueCode || '').toLowerCase();
+      if (code === 'local_sfx_visual_mismatch') {
+        sfxMismatchOrderSet.add(Number(it.orderNumber) || 0);
+      }
+    }
+    const sfxVisualMismatchCount = sfxMismatchOrderSet.size;
+
+    // 4. Eksik Medya
+    const missingMediaOrderSet = new Set<number>();
+    for (const sc of scenes) {
+      const hasFile = Boolean(sc.filename && sc.filename.trim());
+      const hasClips = Array.isArray(sc.videoClips) && sc.videoClips.length > 0;
+      const ms = sc.motionSpec as
+        | { renderedPath?: string; customHtmlPath?: string; inlineHtml?: string; template?: string }
+        | undefined;
+      const hasMotion = Boolean(
+        ms && (ms.renderedPath || ms.customHtmlPath || ms.inlineHtml || ms.template)
+      );
+      if (sc.mediaType === 'motion_graphic') {
+        if (!hasMotion && !hasFile) missingMediaOrderSet.add(sc.orderNumber);
+      } else if (sc.mediaType === 'stock_video' || sc.mediaType === 'ai_video') {
+        if (!hasFile && !hasClips) missingMediaOrderSet.add(sc.orderNumber);
+      } else {
+        if (!hasFile && !hasClips) missingMediaOrderSet.add(sc.orderNumber);
+      }
+    }
+    for (const it of activeIssues) {
+      if (String(it.category || '').toLowerCase() === 'missing_media') {
+        missingMediaOrderSet.add(Number(it.orderNumber) || 0);
+      }
+    }
+    const missingMediaCount = missingMediaOrderSet.size;
+
+    return {
+      htmlOverflowCount,
+      subtitleSyncOk,
+      subtitleSyncLabel,
+      sfxVisualMismatchCount,
+      missingMediaCount,
+    };
+  }, [qaAuditReport, activeSubtitleSegments, transcriptSegments, totalAudioDuration, burnSubtitles, scenes]);
 
   const handleRefreshAndAutoPlaceRealSfx = async () => {
     setIsRefreshingRealSfx(true);
@@ -1860,6 +1961,100 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     )}
                   </>
                 )}
+              </div>
+            )}
+
+            {/* v4.9.7: 0-Quota Single-Line "4'lü Yeşil Işık" Pre-Render Health Strip (0 new buttons) */}
+            {scenes.length > 0 && (
+              <div
+                aria-label="Render Öncesi 4'lü Sağlık Özeti"
+                className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 rounded-md border border-white/[0.07] bg-[#0B0F17]/80 px-3 py-1.5 text-[11px]"
+              >
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      preRenderHealth.htmlOverflowCount === 0 ? 'bg-emerald-400' : 'bg-amber-400'
+                    }`}
+                  />
+                  <span className="text-[#94A3B8]">HTML Taşma:</span>
+                  <strong
+                    className={
+                      preRenderHealth.htmlOverflowCount === 0
+                        ? 'font-mono text-emerald-300'
+                        : 'font-mono text-amber-300'
+                    }
+                  >
+                    {preRenderHealth.htmlOverflowCount === 0
+                      ? '0'
+                      : `${preRenderHealth.htmlOverflowCount} uyarı`}
+                  </strong>
+                </span>
+
+                <span className="text-white/15">·</span>
+
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      preRenderHealth.subtitleSyncOk ? 'bg-emerald-400' : 'bg-amber-400'
+                    }`}
+                  />
+                  <span className="text-[#94A3B8]">Altyazı Senkron:</span>
+                  <strong
+                    className={
+                      preRenderHealth.subtitleSyncOk
+                        ? 'font-mono text-emerald-300'
+                        : 'font-mono text-amber-300'
+                    }
+                  >
+                    {preRenderHealth.subtitleSyncLabel}
+                  </strong>
+                </span>
+
+                <span className="text-white/15">·</span>
+
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      preRenderHealth.sfxVisualMismatchCount === 0
+                        ? 'bg-emerald-400'
+                        : 'bg-amber-400'
+                    }`}
+                  />
+                  <span className="text-[#94A3B8]">SFX-Görsel:</span>
+                  <strong
+                    className={
+                      preRenderHealth.sfxVisualMismatchCount === 0
+                        ? 'font-mono text-emerald-300'
+                        : 'font-mono text-amber-300'
+                    }
+                  >
+                    {preRenderHealth.sfxVisualMismatchCount === 0
+                      ? '0'
+                      : `${preRenderHealth.sfxVisualMismatchCount} çelişki`}
+                  </strong>
+                </span>
+
+                <span className="text-white/15">·</span>
+
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      preRenderHealth.missingMediaCount === 0 ? 'bg-emerald-400' : 'bg-rose-400'
+                    }`}
+                  />
+                  <span className="text-[#94A3B8]">Eksik Medya:</span>
+                  <strong
+                    className={
+                      preRenderHealth.missingMediaCount === 0
+                        ? 'font-mono text-emerald-300'
+                        : 'font-mono text-rose-300'
+                    }
+                  >
+                    {preRenderHealth.missingMediaCount === 0
+                      ? '0'
+                      : `${preRenderHealth.missingMediaCount} eksik`}
+                  </strong>
+                </span>
               </div>
             )}
 

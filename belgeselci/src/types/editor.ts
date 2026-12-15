@@ -1283,3 +1283,89 @@ export interface YoutubePackagerGenerateResponse {
   projectTitle: string;
   chaptersResult: Omit<YoutubeChaptersResponse, 'ok'>;
 }
+
+// ---------------------------------------------------------------------------
+// v4.9.7: Single-Screen Media Archive Management Center (`media-library/`)
+// ---------------------------------------------------------------------------
+export type ArchiveQualityFlag = 'low_res' | 'non_16_9' | 'duplicate' | 'untagged' | 'ok';
+
+export interface ArchiveManagedItem {
+  id: string;
+  relPath: string;
+  filename: string;
+  mediaKind: 'image' | 'video';
+  sizeBytes: number;
+  mtimeMs: number;
+  width: number;
+  height: number;
+  aspectRatio: number | null;
+  durationSec: number | null;
+  category: string;
+  era: string;
+  titleTr: string;
+  tagsTr: string[];
+  tagsEn: string[];
+  qualityNote: string;
+  qualityFlags: ArchiveQualityFlag[];
+  hasProblem: boolean;
+  isDuplicate: boolean;
+  duplicateGroupHash?: string;
+  sha256: string;
+  indexed: boolean;
+  previewUrl: string;
+}
+
+export interface ArchiveListStats {
+  total: number;
+  images: number;
+  videos: number;
+  ok: number;
+  problematic: number;
+  lowRes: number;
+  non169: number;
+  duplicates: number;
+  untagged: number;
+  totalSizeBytes: number;
+}
+
+export interface ArchiveListResponse {
+  ok?: boolean;
+  items: ArchiveManagedItem[];
+  stats: ArchiveListStats;
+  categories: string[];
+  eras: string[];
+}
+
+export interface ArchivePatchInput {
+  category?: string;
+  era?: string;
+  titleTr?: string;
+  tagsTr?: string[];
+  tagsEn?: string[];
+  qualityNote?: string;
+}
+
+export interface ArchiveDeleteResult {
+  ok: boolean;
+  deletedCount: number;
+  deletedIds: string[];
+  deletedRelPaths: string[];
+  rejected: Array<{ target: string; reason: string }>;
+}
+
+export interface ArchiveExportApprovedResult {
+  ok: boolean;
+  projectSlug: string;
+  exportedCount: number;
+  skippedDuplicateCount: number;
+  skippedLowQualityOrExcludedCount: number;
+  exportedItems: Array<{
+    id: string;
+    sourceRelPath: string;
+    archiveRelPath: string;
+    category: string;
+    mediaKind: 'image' | 'video';
+  }>;
+  summaryTr: string;
+}
+

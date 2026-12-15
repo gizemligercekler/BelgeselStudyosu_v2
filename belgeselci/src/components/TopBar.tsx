@@ -55,6 +55,7 @@ interface TopBarProps {
   onStartNewProject?: (projectTitle: string) => void;
   onJumpToRender?: () => void;
   onOpenManual?: () => void;
+  onOpenArchive?: () => void;
   onOpenAssistant?: () => void;
   onSelectStep: (step: WizardStep) => void;
   onSelectTranscribeView: () => void;
@@ -94,6 +95,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onStartNewProject,
   onJumpToRender,
   onOpenManual,
+  onOpenArchive,
   onOpenAssistant,
   onSelectStep,
   onSelectTranscribeView,
@@ -641,6 +643,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </span>
               )}
             </button>
+
+            {/* 2.5. Single Sleek Media Archive Center Entry (v4.9.7) */}
+            {onOpenArchive && (
+              <button
+                type="button"
+                onClick={onOpenArchive}
+                title="Medya Arşivi Yönetim Merkezi (media-library/ analiz, tasnif, temizlik & aktarım)"
+                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#131924] px-2.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/45 hover:bg-[#1A2230] hover:text-[#FDE68A]"
+              >
+                <span aria-hidden="true">🗂️</span>
+                <span className="hidden sm:inline">Arşiv</span>
+              </button>
+            )}
 
             {/* 3. Audio Notification Icon */}
             <button

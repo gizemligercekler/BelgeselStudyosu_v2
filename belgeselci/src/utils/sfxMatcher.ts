@@ -13,13 +13,33 @@ export interface SfxMatchableScene {
   endSec?: number;
   durationSec: number;
   cleanTitle?: string;
+  title?: string;
   matchedExcerpt?: string;
   transcriptSnippet?: string;
   narration?: string;
   visualDescription?: string;
+  visualPrompt?: string;
   imagePrompt?: string;
   era?: string;
   mediaType?: string;
+  filename?: string;
+  sourceFile?: string;
+  atmosphereTag?: string;
+  atmosphereFx?: string;
+  mediaMeta?: {
+    title?: string;
+    description?: string;
+    category?: string;
+    tags?: string[];
+    filename?: string;
+  };
+  customSfx?: {
+    path?: string;
+    label?: string;
+    volumeDb?: number;
+  } | null;
+  muteAutoSfx?: boolean;
+  sfx?: string;
   template?: string;
   guideEnabled?: boolean;
   customHtml?: string;
@@ -41,6 +61,21 @@ export interface RealSfxCategorySummary {
   count: number;
 }
 
+export type PhysicalSfxConcept = 'rain' | 'thunder' | 'fire' | 'sea' | 'wind' | 'battle';
+
+export interface SceneSfxVisualMismatchResult {
+  hasMismatch: boolean;
+  kind?: 'contradictory_sfx' | 'missing_sfx_for_visual';
+  severity?: 'critical' | 'warning';
+  detectedVisualConcepts: PhysicalSfxConcept[];
+  assignedConcept: PhysicalSfxConcept | null;
+  assignedSfxName?: string;
+  recommendedConcept?: PhysicalSfxConcept;
+  recommendedSfxFile?: string;
+  reasonTr?: string;
+  fixHintTr?: string;
+}
+
 const DEFAULT_MIN_SCENE_DURATION_SEC = 3.5;
 const DEFAULT_MIN_CATEGORY_GAP_SCENES = 2;
 const DEFAULT_MIN_CATEGORY_GAP_SEC = 25.0;
@@ -54,6 +89,27 @@ function round2(n: number): number {
 function normalizeTr(raw: string): string {
   return String(raw || '')
     .toLocaleLowerCase('tr-TR')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function foldAscii(raw: string): string {
+  return String(raw || '')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .replace(/Ş/g, 's')
+    .replace(/ş/g, 's')
+    .replace(/Ğ/g, 'g')
+    .replace(/ğ/g, 'g')
+    .replace(/Ü/g, 'u')
+    .replace(/ü/g, 'u')
+    .replace(/Ö/g, 'o')
+    .replace(/ö/g, 'o')
+    .replace(/Ç/g, 'c')
+    .replace(/ç/g, 'c')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -78,15 +134,176 @@ function matchesKeyword(normalizedText: string, rawKeyword: string): boolean {
   return re.test(normalizedText);
 }
 
+// v4.9.7: Physical / nature SFX categories that strictly require visual/atmosphere confirmation
+// (NEVER triggered from narration text alone!).
+const PHYSICAL_CATEGORY_TO_CONCEPT: Readonly<Record<string, PhysicalSfxConcept>> = {
+  rain: 'rain',
+  rain_storm: 'rain',
+  rain_ambient: 'rain',
+  thunder: 'thunder',
+  thunder_lightning: 'thunder',
+  thunder_storm: 'thunder',
+  lightning: 'thunder',
+  fire: 'fire',
+  fire_crackle: 'fire',
+  fire_torch: 'fire',
+  sea: 'sea',
+  ocean: 'sea',
+  sea_ocean: 'sea',
+  water_river: 'sea',
+  water_waves: 'sea',
+  wind: 'wind',
+  wind_desert: 'wind',
+  wind_storm: 'wind',
+  battle: 'battle',
+  battle_clash: 'battle',
+  battle_crowd: 'battle',
+  crowd: 'battle',
+  crowd_voices: 'battle',
+};
+
+const PHYSICAL_CONCEPT_VISUAL_PATTERNS: Readonly<Record<PhysicalSfxConcept, RegExp>> = {
+  thunder:
+    /\b(?:lightning|thunder|thunderbolt|thunderstorm|storm\s*cloud\w*|stormy\s*sky|bolt\s*of\s*lightning|atmo\s*v495\s*lightning|simsek\w*|yildirim\w*|gok\s*gurultu\w*|firtina\s*bulut\w*|firtinali\s*gok\w*)\b/,
+  rain:
+    /\b(?:rain|raining|rainy|rainfall|raindrop\w*|rainstorm|downpour|drizzle|monsoon|pouring\s*rain|wet\s*rain|yagmur\w*|saganak\w*)\b/,
+  fire:
+    /\b(?:fire|flame\w*|flaming|torch\w*|campfire|bonfire|wildfire|inferno|blaze|blazing|ember\w*|burning\s*(?:altar|wood|fire|city|temple|torch|pyre)|hearth|brazier|ates\w*|alev\w*|mesale\w*|koz\w*|yangin\w*|ocak\s*ates\w*)\b/,
+  sea:
+    /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|crashing\s*waves|rough\s*sea|stormy\s*sea|sailing\s*ship|waterfall|river\s*rapids|flowing\s*river|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*|nehir\w*|akarsu\w*)\b/,
+  wind:
+    /\b(?:sandstorm|dust\s*storm|desert\s*wind|howling\s*wind|windstorm|strong\s*wind|blowing\s*wind|gale|blizzard|swirling\s*sand|blowing\s*dust|col\s*firtina\w*|kum\s*firtina\w*|ruzgar\w*|tipi)\b/,
+  battle:
+    /\b(?:battlefield|ancient\s*battle|warriors?\s*clashing|army\s*marching|soldiers?\s*fighting|sword\s*fight|clash\s*of\s*armies|angry\s*crowd|riot|protesting\s*crowd|savas\s*alani|meydan\s*savas\w*|carpisan\s*ordu\w*|kalabalik\s*isyan\w*)\b/,
+};
+
+// Dry / static / unrelated visual scenes that contradict wet/fire/storm physical SFX
+// when the visual does NOT explicitly contain the matching physical cue.
+const CONTRADICTING_STATIC_OR_CRAFT_RE =
+  /\b(?:boatmaker|boat\s*maker|boat\s*builder|carpenter|woodworker|watchmaker|clockmaker|blacksmith\s*statue|museum\s*(?:statue|bust|display|artifact|exhibit|gallery|showcase|sculpture)|marble\s*statue|stone\s*statue|bronze\s*statue|clay\s*tablet|parchment|scroll|manuscript|library\s*books?|dry\s*desert|arid\s*desert|sunlit\s*desert|indoor\s*office|kayik\s*yapan|marangoz|saat\s*tamirci\w*|muze\s*heykel\w*|kuru\s*col)\b/;
+
+const RECOMMENDED_SFX_FILE_BY_CONCEPT: Readonly<Record<PhysicalSfxConcept, string>> = {
+  thunder: 'thunder_crack_rumble.mp3',
+  rain: 'rain_heavy_loop.mp3',
+  fire: 'fire_crackle_loop.mp3',
+  sea: 'sea_waves_loop.mp3',
+  wind: 'desert_wind_loop.mp3',
+  battle: 'battle_clash_loop.mp3',
+};
+
+const PHYSICAL_CONCEPT_LABEL_TR: Readonly<Record<PhysicalSfxConcept, string>> = {
+  thunder: 'Şimşek & Gök Gürültüsü',
+  rain: 'Yağmur',
+  fire: 'Ateş / Meşale',
+  sea: 'Deniz / Dalga / Su',
+  wind: 'Rüzgar / Fırtına',
+  battle: 'Savaş / Kalabalık',
+};
+
+export function inferPhysicalConceptFromSfxName(rawNameOrPath: string): PhysicalSfxConcept | null {
+  const folded = foldAscii(rawNameOrPath);
+  if (!folded) return null;
+  if (/\b(?:thunder|lightning|simsek|yildirim|gokgurultusu|gok\s*gurultusu)\b/.test(folded)) {
+    return 'thunder';
+  }
+  if (/\b(?:rain|downpour|drizzle|yagmur|saganak)\b/.test(folded)) {
+    return 'rain';
+  }
+  if (/\b(?:fire|flame|torch|ember|campfire|bonfire|ates|alev|mesale|koz)\b/.test(folded)) {
+    return 'fire';
+  }
+  if (/\b(?:ocean|sea|wave|waves|surf|water|river|waterfall|deniz|okyanus|dalga|nehir)\b/.test(folded)) {
+    return 'sea';
+  }
+  if (/\b(?:wind|gale|sandstorm|blizzard|breeze|ruzgar|firtina\s*ruzgar)\b/.test(folded)) {
+    return 'wind';
+  }
+  if (/\b(?:battle|clash|war|combat|crowd|riot|mob|savas|kalabalik)\b/.test(folded)) {
+    return 'battle';
+  }
+  return null;
+}
+
 interface ExtractedSceneSignals {
   narrationText: string;
   visualText: string;
+  visualFolded: string;
+  atmosphereFolded: string;
   combinedText: string;
   template: string;
   theme: string;
   guideEnabled: boolean;
   actorTokens: Set<string>;
   soaringBirdHint: boolean;
+  visualPhysicalConcepts: Set<PhysicalSfxConcept>;
+  hasContradictingStaticVisual: boolean;
+}
+
+function detectVisualPhysicalConcepts(
+  visualFolded: string,
+  atmosphereFolded: string,
+  actorTokens: Set<string>
+): Set<PhysicalSfxConcept> {
+  const detected = new Set<PhysicalSfxConcept>();
+
+  // 1. Explicit atmosphereFx / atmosphereTag triggers (highest reliability — Rule 2)
+  if (
+    atmosphereFolded.includes('lightning') ||
+    atmosphereFolded.includes('thunder') ||
+    atmosphereFolded.includes('storm') ||
+    atmosphereFolded.includes('simsek') ||
+    atmosphereFolded.includes('firtina')
+  ) {
+    detected.add('thunder');
+  }
+  if (atmosphereFolded.includes('rain') || atmosphereFolded.includes('yagmur')) {
+    detected.add('rain');
+  }
+  if (
+    atmosphereFolded.includes('fire') ||
+    atmosphereFolded.includes('ember') ||
+    atmosphereFolded.includes('torch') ||
+    atmosphereFolded.includes('ates') ||
+    atmosphereFolded.includes('alev') ||
+    actorTokens.has('fire') ||
+    actorTokens.has('torch') ||
+    actorTokens.has('torch_fire') ||
+    actorTokens.has('embers')
+  ) {
+    detected.add('fire');
+  }
+  if (
+    atmosphereFolded.includes('sea') ||
+    atmosphereFolded.includes('ocean') ||
+    atmosphereFolded.includes('water') ||
+    atmosphereFolded.includes('wave') ||
+    actorTokens.has('water') ||
+    actorTokens.has('water_shimmer') ||
+    actorTokens.has('sailing_ship')
+  ) {
+    detected.add('sea');
+  }
+  if (
+    atmosphereFolded.includes('wind') ||
+    atmosphereFolded.includes('sandstorm') ||
+    atmosphereFolded.includes('duststorm') ||
+    atmosphereFolded.includes('ruzgar')
+  ) {
+    detected.add('wind');
+  }
+
+  // 2. Concrete visualPrompt / imagePrompt / mediaMeta / filename patterns
+  if (visualFolded) {
+    for (const [concept, pattern] of Object.entries(PHYSICAL_CONCEPT_VISUAL_PATTERNS) as Array<
+      [PhysicalSfxConcept, RegExp]
+    >) {
+      if (pattern.test(visualFolded)) {
+        detected.add(concept);
+      }
+    }
+  }
+
+  return detected;
 }
 
 function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
@@ -105,19 +322,37 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
     scene.matchedExcerpt,
     scene.transcriptSnippet,
     scene.cleanTitle,
+    scene.title,
     typeof msData.title === 'string' ? msData.title : '',
     typeof msData.subtitle === 'string' ? msData.subtitle : '',
   ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
+  const metaTags = Array.isArray(scene.mediaMeta?.tags) ? scene.mediaMeta!.tags.join(' ') : '';
   const visualParts = [
     scene.visualDescription,
+    scene.visualPrompt,
     scene.imagePrompt,
-    scene.era,
+    scene.filename,
+    scene.sourceFile,
+    scene.mediaMeta?.title,
+    scene.mediaMeta?.description,
+    scene.mediaMeta?.category,
+    scene.mediaMeta?.filename,
+    metaTags,
     typeof msData.description === 'string' ? msData.description : '',
+  ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+
+  const atmosphereParts = [
+    scene.atmosphereFx,
+    scene.atmosphereTag,
+    typeof msData.atmosphere === 'string' ? msData.atmosphere : '',
+    typeof msData.atmosphereFx === 'string' ? msData.atmosphereFx : '',
   ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
   const narrationText = normalizeTr(narrationParts.join(' '));
   const visualText = normalizeTr(visualParts.join(' '));
+  const visualFolded = foldAscii(visualParts.join(' '));
+  const atmosphereFolded = foldAscii(atmosphereParts.join(' '));
   const combinedText = normalizeTr(`${narrationText} ${visualText}`);
 
   const actorTokens = new Set<string>();
@@ -178,6 +413,9 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
         actorTokens.add('dust');
       }
     }
+    if (/lightning|storm|thunder/i.test(customHtml)) {
+      actorTokens.add('lightning');
+    }
   }
 
   // 3. Parse structured actors arrays (scene.actors + motionSpec.data.actors)
@@ -236,7 +474,7 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
     }
   }
 
-  // 4. Parallax atmosphere field
+  // 4. Parallax / scene atmosphere field
   const parallaxAtm = normalizeTr(String(msData.atmosphere || ''));
   if (parallaxAtm === 'embers') {
     actorTokens.add('embers');
@@ -245,6 +483,8 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
     actorTokens.add(parallaxAtm);
     actorTokens.add('atmosphere');
     actorTokens.add('dust');
+  } else if (parallaxAtm === 'lightning') {
+    actorTokens.add('lightning');
   }
 
   if (guideEnabled) {
@@ -260,15 +500,125 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
     actorTokens.add(theme);
   }
 
+  const visualPhysicalConcepts = detectVisualPhysicalConcepts(
+    visualFolded,
+    atmosphereFolded,
+    actorTokens
+  );
+  const hasContradictingStaticVisual = CONTRADICTING_STATIC_OR_CRAFT_RE.test(visualFolded);
+
   return {
     narrationText,
     visualText,
+    visualFolded,
+    atmosphereFolded,
     combinedText,
     template,
     theme,
     guideEnabled,
     actorTokens,
     soaringBirdHint,
+    visualPhysicalConcepts,
+    hasContradictingStaticVisual,
+  };
+}
+
+/**
+ * v4.9.7 — 0-LLM Deterministic Audio-Visual SFX Contradiction & Omission Detector.
+ * Used by both server (`qualityAuditor.ts`) and client (`Step3Export.tsx` health strip):
+ *  (i) Detects physical/nature SFX assigned to a scene whose visual/atmosphere contradicts or lacks it.
+ * (ii) Detects scenes with active visual/atmosphere physical cues (lightning/storm/rain/fire/sea/wind)
+ *      that have NO matching SFX assigned.
+ */
+export function detectSceneSfxVisualMismatch(
+  scene: SfxMatchableScene,
+  autoPlannedSfx?: { concept?: string; fileName?: string; relPath?: string } | null
+): SceneSfxVisualMismatchResult {
+  const sig = extractSceneSignals(scene);
+  const detectedVisualConcepts = Array.from(sig.visualPhysicalConcepts);
+
+  const customPath = String(
+    scene.customSfx?.path ||
+      (scene.customSfx as { file?: string } | undefined)?.file ||
+      scene.sfx ||
+      ''
+  ).trim();
+  const autoPath = !scene.muteAutoSfx
+    ? String(autoPlannedSfx?.relPath || autoPlannedSfx?.fileName || autoPlannedSfx?.concept || '').trim()
+    : '';
+  const effectiveSfxName = customPath || autoPath;
+  const assignedConcept = effectiveSfxName ? inferPhysicalConceptFromSfxName(effectiveSfxName) : null;
+
+  // Case (i): Contradictory physical SFX assigned without visual confirmation
+  if (assignedConcept && !sig.visualPhysicalConcepts.has(assignedConcept)) {
+    const label = PHYSICAL_CONCEPT_LABEL_TR[assignedConcept];
+    return {
+      hasMismatch: true,
+      kind: 'contradictory_sfx',
+      severity: 'critical',
+      detectedVisualConcepts,
+      assignedConcept,
+      assignedSfxName: effectiveSfxName,
+      reasonTr: `Sahneye fiziksel "${label}" SFX'i (${effectiveSfxName}) atanmış ancak sahnenin görsel/atmosfer bağlamında bu unsur doğrulanmıyor.`,
+      fixHintTr: 'Görselle çelişen fiziksel SFX kaldırılmalı veya sahne otomatik SFX sessize (muteAutoSfx) alınmalı.',
+    };
+  }
+
+  // Case (ii): Active high-signal visual/atmosphere cue (lightning, rain, fire) with NO SFX assigned
+  // (skip if user explicitly muted auto SFX)
+  if (!scene.muteAutoSfx && !effectiveSfxName) {
+    const highPriorityOrder: PhysicalSfxConcept[] = ['thunder', 'rain', 'fire'];
+    const isStrongAtmosphereCue = (c: PhysicalSfxConcept): boolean => {
+      if (c === 'thunder') {
+        return (
+          sig.atmosphereFolded.includes('lightning') ||
+          sig.atmosphereFolded.includes('storm') ||
+          /\b(?:lightning|thunder|thunderstorm|simsek|yildirim)\b/.test(sig.visualFolded)
+        );
+      }
+      if (c === 'rain') {
+        return (
+          sig.atmosphereFolded.includes('rain') ||
+          /\b(?:heavy\s*rain|pouring\s*rain|rainstorm|downpour|yagmur|saganak)\b/.test(sig.visualFolded)
+        );
+      }
+      if (c === 'fire') {
+        return (
+          sig.atmosphereFolded.includes('fire') ||
+          sig.atmosphereFolded.includes('ember') ||
+          sig.actorTokens.has('torch_fire') ||
+          /\b(?:blazing\s*fire|burning\s*(?:temple|city|altar|pyre)|wildfire|inferno|bonfire|campfire|flaming\s*torch|yangin|alevler)\b/.test(
+            sig.visualFolded
+          )
+        );
+      }
+      return false;
+    };
+
+    for (const c of highPriorityOrder) {
+      if (sig.visualPhysicalConcepts.has(c) && isStrongAtmosphereCue(c)) {
+        const recFile = RECOMMENDED_SFX_FILE_BY_CONCEPT[c];
+        const label = PHYSICAL_CONCEPT_LABEL_TR[c];
+        return {
+          hasMismatch: true,
+          kind: 'missing_sfx_for_visual',
+          severity: 'warning',
+          detectedVisualConcepts,
+          assignedConcept: null,
+          recommendedConcept: c,
+          recommendedSfxFile: recFile,
+          reasonTr: `Sahnede aktif "${label}" görsel/atmosfer efekti var ancak eşleşen SFX atanmamış.`,
+          fixHintTr: `Görsel-işitsel uyum için "${recFile}" (${label}) SFX'i atanabilir.`,
+        };
+      }
+    }
+  }
+
+  return {
+    hasMismatch: false,
+    detectedVisualConcepts,
+    assignedConcept,
+    ...(effectiveSfxName ? { assignedSfxName: effectiveSfxName } : {}),
   };
 }
 
@@ -285,7 +635,65 @@ function scoreCategoryForScene(
   let score = 0;
   const reasons: string[] = [];
 
-  // A. Dedicated high-priority director signals
+  const catNorm = foldAscii(category.id).replace(/\s+/g, '_');
+  const physicalConcept = PHYSICAL_CATEGORY_TO_CONCEPT[catNorm] ?? null;
+
+  // v4.9.7 Rule 1 — Physical/Nature SFX Visual Confirmation Gate (Anti-Hallucination):
+  // Physical nature ambient categories (rain, thunder, fire, sea/water, wind, battle/crowd)
+  // MUST NEVER be assigned solely from narration text! Visual/atmosphere/actor proof is required.
+  if (physicalConcept) {
+    const visuallyConfirmed =
+      sig.visualPhysicalConcepts.has(physicalConcept) ||
+      (physicalConcept === 'wind' &&
+        (sig.theme === 'ancient_desert' ||
+          sig.actorTokens.has('dust_rays') ||
+          sig.actorTokens.has('atmosphere')));
+
+    if (!visuallyConfirmed) {
+      return {
+        category,
+        score: 0,
+        reasonTr: `Görsel doğrulama yok (${PHYSICAL_CONCEPT_LABEL_TR[physicalConcept]})`,
+      };
+    }
+
+    // Rule 2 — Visual & Atmosphere Auto-Discovery (Anti-Omission):
+    // When visualPrompt / atmosphereFx / actors confirm the physical element, boost score directly
+    // even if the narration does NOT mention the word at all!
+    if (physicalConcept === 'thunder') {
+      score += sig.atmosphereFolded.includes('lightning') ? 16.5 : 14.0;
+      reasons.push(
+        sig.atmosphereFolded.includes('lightning')
+          ? 'Atmosfer şimşek efekti (otomatik görsel-işitsel eşleşme)'
+          : 'Görsel fırtına/şimşek doğrulaması'
+      );
+    } else if (physicalConcept === 'rain') {
+      score += 13.5;
+      reasons.push('Görsel/atmosfer yağmur doğrulaması');
+    } else if (physicalConcept === 'fire') {
+      score += 15.0;
+      reasons.push(
+        sig.actorTokens.has('torch_fire') || sig.actorTokens.has('embers')
+          ? 'Ateş / meşale / köz aktörü'
+          : 'Görsel/atmosfer ateş doğrulaması'
+      );
+    } else if (physicalConcept === 'sea') {
+      score += 13.0;
+      reasons.push('Görsel/atmosfer deniz/su doğrulaması');
+    } else if (physicalConcept === 'wind') {
+      score += sig.visualPhysicalConcepts.has('wind') ? 11.5 : 8.5;
+      reasons.push(
+        sig.theme === 'ancient_desert'
+          ? 'Antik çöl / ova teması'
+          : 'Görsel/atmosfer rüzgar doğrulaması'
+      );
+    } else if (physicalConcept === 'battle') {
+      score += 12.5;
+      reasons.push('Görsel savaş/kalabalık doğrulaması');
+    }
+  }
+
+  // A. Dedicated high-priority director signals (non-physical & actor triggers)
   if (category.id === 'footsteps_stone' && sig.guideEnabled) {
     score += 14.0;
     reasons.push('Rehber/profesör yürüyüşü (guideEnabled)');
@@ -322,18 +730,6 @@ function scoreCategoryForScene(
     }
   }
 
-  if (category.id === 'fire_crackle') {
-    if (
-      sig.actorTokens.has('torch_fire') ||
-      sig.actorTokens.has('fire') ||
-      sig.actorTokens.has('torch') ||
-      sig.actorTokens.has('embers')
-    ) {
-      score += 15.0;
-      reasons.push('Ateş / meşale / köz aktörü');
-    }
-  }
-
   if (category.id === 'horses_caravan') {
     if (
       sig.actorTokens.has('walking_caravan') ||
@@ -345,30 +741,9 @@ function scoreCategoryForScene(
     }
   }
 
-  if (category.id === 'water_river') {
-    if (sig.actorTokens.has('sailing_ship') || sig.actorTokens.has('water_shimmer')) {
-      score += 13.0;
-      reasons.push('Su / gemi aktörü');
-    }
-  }
-
   if (category.id === 'stone_chisel' && sig.actorTokens.has('monument_rise')) {
     score += 13.0;
     reasons.push('Dikilitaş / anıt yükselişi aktörü');
-  }
-
-  if (category.id === 'wind_desert') {
-    if (sig.theme === 'ancient_desert') {
-      score += 9.5;
-      reasons.push('Antik çöl / ova teması');
-    } else if (
-      sig.actorTokens.has('atmosphere') ||
-      sig.actorTokens.has('dust_rays') ||
-      sig.actorTokens.has('dust')
-    ) {
-      score += 8.5;
-      reasons.push('Atmosfer / toz katmanı');
-    }
   }
 
   if (category.id === 'temple_ambience' && sig.theme === 'sacred_temple') {
@@ -426,10 +801,11 @@ function scoreCategoryForScene(
     if (!inNarration && !inVisual) continue;
 
     const multiWordBonus = cleanKw.includes(' ') ? 1.5 : 0;
-    if (inNarration) {
-      keywordPoints += 4.5 + multiWordBonus;
-    } else if (inVisual) {
-      keywordPoints += 3.2 + multiWordBonus;
+    if (inVisual) {
+      // Visual match carries highest weight in v4.9.7 Audio-Visual Harmony
+      keywordPoints += 5.0 + multiWordBonus;
+    } else if (inNarration) {
+      keywordPoints += 4.0 + multiWordBonus;
     }
     if (matchedKeywords.length < 3) {
       matchedKeywords.push(cleanKw);
@@ -439,7 +815,7 @@ function scoreCategoryForScene(
   score += Math.min(18.0, keywordPoints);
 
   if (matchedKeywords.length > 0) {
-    reasons.push(`Metin eşleşmesi: "${matchedKeywords.join('", "')}"`);
+    reasons.push(`Eşleşme: "${matchedKeywords.join('", "')}"`);
   }
 
   return {
