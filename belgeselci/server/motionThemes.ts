@@ -658,9 +658,16 @@ export function buildMotionThemeOverrideStyle(
     `  --cv5-ink-primary: ${pal.ink};`,
     `  --cv5-ink-muted: ${pal.muted};`,
     '}',
-    '/* Motion Engine v6.1 + v4.9.4 Broadcast Safe-Area & Right-Edge Overflow Shield */',
+    '/* Motion Engine v6.1 + v4.9.6 4-Edge Broadcast Safe-Box & Label Spacing Shield */',
     '*, *::before, *::after { box-sizing: border-box; }',
+    ':root {',
+    '  --safe-pad-top: 52px;',
+    '  --safe-pad-bottom: 52px;',
+    '  --safe-pad-x: 64px;',
+    '}',
     'html, body {',
+    '  width: 1920px;',
+    '  height: 1080px;',
     '  max-width: 1920px;',
     '  max-height: 1080px;',
     '  overflow: hidden !important;',
@@ -668,6 +675,7 @@ export function buildMotionThemeOverrideStyle(
     '}',
     'body > *:not(style):not(script):not(canvas):not(svg):not([class*="bg"]):not([class*="backdrop"]):not([class*="vignette"]):not([class*="grain"]):not([class*="light"]) {',
     '  max-width: 100vw;',
+    '  max-height: 100vh;',
     '  box-sizing: border-box;',
     '}',
     '.stage, .cv5-stage, #stage, .scene, main, section, [class*="grid"], [class*="panel"], [class*="card"], [class*="col"] {',
@@ -682,25 +690,87 @@ export function buildMotionThemeOverrideStyle(
     '  max-width: 1920px;',
     '  max-height: 1080px;',
     '}',
+    '/* 4-Edge Broadcast Safe-Box padding for primary foreground layout wrappers */',
+    '.cv5-safe-box, .safe-frame, .layout-grid, .content-grid, .main-layout, .editorial-shell {',
+    '  padding-top: max(52px, env(safe-area-inset-top, 52px));',
+    '  padding-bottom: max(52px, env(safe-area-inset-bottom, 52px));',
+    '  padding-left: max(64px, env(safe-area-inset-left, 64px));',
+    '  padding-right: max(64px, env(safe-area-inset-right, 64px));',
+    '}',
     '[class*="panel"] > *, [class*="card"] > *, [class*="col"] > * {',
     '  min-width: 0;',
     '  max-width: 100%;',
     '  overflow-wrap: break-word;',
     '}',
     '[class*="right-panel"], [class*="panel-right"], [class*="side-panel"], [class*="sidebar"] {',
-    '  max-width: calc(100vw - 64px);',
+    '  max-width: calc(100vw - 128px);',
     '  padding-right: 28px;',
     '}',
     '.cv5-editorial-card, .cv6-depth-card, .card, .callout-card, .info-card, aside {',
     '  box-sizing: border-box;',
     '  min-width: 0;',
-    '  max-width: calc(100vw - 64px);',
+    '  max-width: calc(100vw - 128px);',
+    '  max-height: calc(100vh - 104px);',
     '  overflow-wrap: break-word;',
     '  word-wrap: break-word;',
+    '}',
+    '/* Horizontal timeline / scale / badge row collision shield */',
+    '[class*="timeline"] [class*="label"], [class*="scale"] [class*="label"], [class*="axis"] > *, [class*="ticks"] > *, [class*="era-row"] > * {',
+    '  box-sizing: border-box;',
+    '  padding-left: 6px;',
+    '  padding-right: 6px;',
+    '}',
+    '[class*="timeline-labels"], [class*="scale-labels"], [class*="axis-labels"], [class*="tick-row"], [class*="meta-row"], [class*="badge-row"] {',
+    '  column-gap: max(12px, 0.8vw);',
+    '  row-gap: 6px;',
     '}',
     '.cv5-rack-fg { filter: none !important; }',
     '</style>',
   ].join('\n');
+}
+
+function clampExcessive3dTiltAndScale(htmlText: string): string {
+  const lines = htmlText.split(/(\r?\n)/);
+  const pureLines: string[] = [];
+  for (let i = 0; i < lines.length; i += 2) {
+    pureLines.push(lines[i] ?? '');
+  }
+
+  for (let idx = 0; idx < pureLines.length; idx++) {
+    const line = pureLines[idx];
+    if (!/scale|rotate[XY]/i.test(line)) continue;
+    const rawCtx = `${pureLines[idx - 2] || ''} ${pureLines[idx - 1] || ''} ${line}`;
+    const lastClose = rawCtx.lastIndexOf('}', Math.max(0, rawCtx.length - line.length));
+    const ctx = lastClose >= 0 ? rawCtx.slice(lastClose + 1) : rawCtx;
+    if (
+      AMBIENT_BLUR_EXEMPT_RE.test(ctx) ||
+      /backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|ken-burns|parallax-bg/i.test(ctx)
+    ) {
+      continue;
+    }
+
+    let updated = line.replace(
+      /(\bscale(?:3d|X|Y)?\s*\(\s*)(\d+(?:\.\d+)?)(\s*(?:,\s*\d+(?:\.\d+)?)*\s*\))/gi,
+      (full, pre: string, numStr: string, suf: string) => {
+        const val = Number.parseFloat(numStr);
+        return Number.isFinite(val) && val > 1.045 ? `${pre}1.04${suf}` : full;
+      }
+    );
+
+    updated = updated.replace(
+      /(\brotate(?:X|Y)\s*\(\s*)(-?\d+(?:\.\d+)?)(\s*deg\s*\))/gi,
+      (full, pre: string, numStr: string, suf: string) => {
+        const deg = Number.parseFloat(numStr);
+        if (!Number.isFinite(deg) || Math.abs(deg) <= 6.0) return full;
+        const clamped = deg > 0 ? 6 : -6;
+        return `${pre}${clamped}${suf}`;
+      }
+    );
+
+    lines[idx * 2] = updated;
+  }
+
+  return lines.join('');
 }
 
 function sharpenHeavyEntranceBlur(htmlText: string): string {
@@ -862,6 +932,7 @@ export function rethemeAndSharpenCustomHtml(
   }
 
   out = sharpenHeavyEntranceBlur(out);
+  out = clampExcessive3dTiltAndScale(out);
 
   const overrideStyle = buildMotionThemeOverrideStyle(targetId);
   const headCloseMatch = /<\/head\s*>/i.exec(out);

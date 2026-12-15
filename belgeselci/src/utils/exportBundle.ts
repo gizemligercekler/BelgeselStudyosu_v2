@@ -15,6 +15,7 @@ import {
   RealSfxConfig,
   SceneAssetStatus,
   SceneCustomSfxConfig,
+  SceneLightingMood,
   SceneMediaType,
   SceneMotionSpec,
   SceneUsedCandidateMeta,
@@ -25,6 +26,7 @@ import {
   TimelineScene,
   TranscriptSegment,
   VideoFitMode,
+  VisualMoodPreset,
 } from '../types/editor';
 
 export type { BuiltinMotionTemplate, CinemaActorConfig };
@@ -72,6 +74,7 @@ export interface ExportTimelinePayload {
   ambienceAudioEnabled?: boolean;
   enableMicroSfx?: boolean;
   motionThemeId?: string;
+  visualMoodPreset?: VisualMoodPreset;
   scenes: Array<{
     id?: string;
     orderNumber: number;
@@ -88,6 +91,7 @@ export interface ExportTimelinePayload {
     matchedExcerpt: string;
     mediaType?: SceneMediaType;
     cameraMotion?: CameraMotionType;
+    lightingMood?: SceneLightingMood;
     videoClips?: SceneVideoClip[];
     candidatesUsed?: SceneUsedCandidateMeta[];
     videoFitMode?: VideoFitMode;
@@ -317,7 +321,8 @@ export function buildTimelineJson(
   atmosphereFxMode: AtmosphereFxMode = 'subtle',
   ambienceAudioEnabled = true,
   enableMicroSfx = true,
-  motionThemeId?: string
+  motionThemeId?: string,
+  visualMoodPreset?: VisualMoodPreset
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -461,6 +466,7 @@ export function buildTimelineJson(
   return {
     schemaVersion: '2.0',
     ...(motionThemeId ? { motionThemeId } : {}),
+    ...(visualMoodPreset ? { visualMoodPreset } : {}),
     audioFile: audioFileName,
     totalAudioDuration,
     zoomSpeedPerSec,
@@ -530,6 +536,7 @@ export function buildTimelineJson(
         matchedExcerpt: sc.matchedExcerpt,
         mediaType: resolvedMediaType,
         cameraMotion: resolveSceneCameraMotion(sc),
+        ...(sc.lightingMood ? { lightingMood: sc.lightingMood } : {}),
         ...(motionTemplate ? { motionTemplate } : {}),
         ...(chMeta
           ? {

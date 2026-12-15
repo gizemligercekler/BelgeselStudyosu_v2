@@ -250,6 +250,15 @@ export interface BrandMusicTrackInfo {
 export type BrandIntroPlacement = 'after_hook' | 'start';
 export type ChapterPauseSec = 0 | 2 | 3 | 4 | 5;
 
+export type {
+  VisualMoodPreset,
+  SceneLightingMood,
+} from '../utils/visualMood';
+import type {
+  VisualMoodPreset,
+  SceneLightingMood,
+} from '../utils/visualMood';
+
 export interface BrandPackagingConfig {
   introEnabled: boolean;
   introSec: number;
@@ -270,6 +279,8 @@ export interface BrandPackagingConfig {
   musicOutroFadeOutSec?: number;
   youtubeCtaEnabled?: boolean;
   motionThemeId?: MotionThemeId;
+  /** v4.9.6: Proje bazlı görsel ruh hali (varsayılan: 'neutral', proje-izole brand_config.json) */
+  visualMoodPreset?: VisualMoodPreset;
 }
 
 export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
@@ -682,6 +693,8 @@ export interface TimelineScene {
   sfxVolumeDb?: number | null;
   /** v4.8.4: Motion arka plan görseli diskteki animasyon MP4'ten en az 1 sn daha yeniyse true */
   staleMotionBackdrop?: boolean;
+  /** v4.9.6: Sahne bazlı duygu ışığı ('auto' | 'none' | 'tragic_dim' | 'dark_ominous' | 'divine_glow') */
+  lightingMood?: SceneLightingMood;
 }
 
 export interface SceneCustomSfxConfig {
@@ -835,6 +848,7 @@ export interface PersistedSession {
   scenes: TimelineScene[];
   sfxTrack?: SfxEvent[];
   motionThemeId?: MotionThemeId;
+  visualMoodPreset?: VisualMoodPreset;
   settings: EditorSettings;
 }
 

@@ -47,6 +47,7 @@ import {
   EditorSettings,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
+  MotionThemeId,
   PacingRadarReport,
   QualityAuditReport,
   RealSfxConfig,
@@ -58,6 +59,7 @@ import {
   SubtitleStyleConfig,
   TimelineScene,
   TranscriptSegment,
+  VisualMoodPreset,
 } from '../types/editor';
 import {
   buildTimelineJson,
@@ -160,6 +162,8 @@ interface Step3ExportProps {
   onRenderJobStateChange?: (job: FinalRenderJobStatus | null) => void;
   qaAuditRefreshNonce?: number;
   onProjectBrandConfigChange?: (config: BrandPackagingConfig) => void;
+  motionThemeId?: MotionThemeId;
+  visualMoodPreset?: VisualMoodPreset;
 }
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
@@ -205,6 +209,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onRenderJobStateChange,
   qaAuditRefreshNonce = 0,
   onProjectBrandConfigChange,
+  motionThemeId,
+  visualMoodPreset,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
@@ -1192,8 +1198,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       scenes,
       chapterTitles,
       highlightSelection: kineticHighlightSelection,
+      selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
     });
-  }, [kineticSourceSegments, scenes, chapterTitles, kineticHighlightSelection]);
+  }, [
+    kineticSourceSegments,
+    scenes,
+    chapterTitles,
+    kineticHighlightSelection,
+    burnSubtitles,
+    activeSubtitleSegments,
+  ]);
 
   const kineticCueGroups = useMemo(() => {
     if (kineticSubtitleMode === 'off' || kineticSourceSegments.length === 0) return [];
@@ -1202,8 +1216,17 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       scenes,
       chapterTitles,
       highlightSelection: kineticHighlightSelection,
+      selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
     });
-  }, [kineticSubtitleMode, kineticSourceSegments, scenes, chapterTitles, kineticHighlightSelection]);
+  }, [
+    kineticSubtitleMode,
+    kineticSourceSegments,
+    scenes,
+    chapterTitles,
+    kineticHighlightSelection,
+    burnSubtitles,
+    activeSubtitleSegments,
+  ]);
 
   const kineticHighlightOverrideCount = useMemo(
     () => Object.keys(kineticHighlightSelection || {}).length,
@@ -1515,7 +1538,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         youtubeCtaEnabled,
         atmosphereFxMode,
         ambienceAudioEnabled,
-        enableMicroSfx
+        enableMicroSfx,
+        motionThemeId,
+        visualMoodPreset
       );
 
       const startedRes = await startFinalProjectRender(slug, {

@@ -35,6 +35,7 @@ import {
   generateCustomMotionHtmlWithAi,
   groundAnnotatedPhotoCalloutsApi,
   updateCustomMotionHtml,
+  uploadSceneMediaFile,
 } from '../services/editorApi';
 import {
   applyCustomHtmlTextEdits,
@@ -264,6 +265,8 @@ interface MotionEditorDrawerProps {
   isRendering: boolean;
   onEnsureProjectSlug: () => Promise<string>;
   onSaveSpec: (nextSpec: SceneMotionSpec) => void;
+  /** v4.9.6: Atomik arka plan (backdrop) otomatik kayıt + anında bayat işaretleme (0 ekstra buton) */
+  onBackdropAutoSave?: (nextSpec: SceneMotionSpec, changedPath: string) => void | Promise<void>;
   onRenderScene: (nextSpec: SceneMotionSpec) => Promise<void>;
   onClose: () => void;
 }
@@ -319,6 +322,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   isRendering,
   onEnsureProjectSlug,
   onSaveSpec,
+  onBackdropAutoSave,
   onRenderScene,
   onClose,
 }) => {
@@ -705,22 +709,122 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [template, projectSlug, scene.id]);
 
-  const attachSharedBackdropFields = (base: Record<string, unknown>): Record<string, unknown> => {
-    const out: Record<string, unknown> = { ...base };
-    if (template === 'split_compare') {
-      if (leftImagePath.trim()) out.leftImagePath = leftImagePath.trim();
-      if (rightImagePath.trim()) out.rightImagePath = rightImagePath.trim();
-      if (imagePath.trim()) out.imagePath = imagePath.trim();
-    } else if (imagePath.trim()) {
-      out.imagePath = imagePath.trim();
+  const [backdropDragTarget, setBackdropDragTarget] = useState<'main' | 'left' | 'right' | null>(null);
+  const [isUploadingBackdropDrop, setIsUploadingBackdropDrop] = useState(false);
+
+  const attachSharedBackdropFields = (
+    base: Record<string, unknown>,
+    backdropOverride?: {
+      imagePath?: string;
+      leftImagePath?: string;
+      rightImagePath?: string;
+      needsAiBackdrop?: boolean;
     }
-    if (needsAiBackdrop) {
+  ): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...base };
+    const effImage = (backdropOverride?.imagePath ?? imagePath).trim();
+    const effLeft = (backdropOverride?.leftImagePath ?? leftImagePath).trim();
+    const effRight = (backdropOverride?.rightImagePath ?? rightImagePath).trim();
+    const effNeedsAi = backdropOverride?.needsAiBackdrop ?? needsAiBackdrop;
+    if (template === 'split_compare') {
+      if (effLeft) out.leftImagePath = effLeft;
+      if (effRight) out.rightImagePath = effRight;
+      if (effImage) out.imagePath = effImage;
+    } else if (effImage) {
+      out.imagePath = effImage;
+    }
+    if (effNeedsAi) {
       out.needsAiBackdrop = true;
     }
     if (typeof rawData.visualPrompt === 'string' && rawData.visualPrompt.trim()) {
       out.visualPrompt = rawData.visualPrompt.trim();
     }
     return out;
+  };
+
+  const triggerBackdropAutoSave = (
+    backdropOverride: {
+      imagePath?: string;
+      leftImagePath?: string;
+      rightImagePath?: string;
+      needsAiBackdrop?: boolean;
+    },
+    changedPath: string
+  ) => {
+    const baseSpec = buildMotionSpec();
+    const nextData: Record<string, unknown> = {
+      ...(baseSpec.data || {}),
+    };
+    const effImage = (backdropOverride.imagePath ?? imagePath).trim();
+    const effLeft = (backdropOverride.leftImagePath ?? leftImagePath).trim();
+    const effRight = (backdropOverride.rightImagePath ?? rightImagePath).trim();
+    const effNeedsAi = backdropOverride.needsAiBackdrop ?? needsAiBackdrop;
+
+    if (template === 'split_compare') {
+      nextData.leftImagePath = effLeft;
+      nextData.rightImagePath = effRight;
+      if (effImage) nextData.imagePath = effImage;
+      else delete nextData.imagePath;
+    } else {
+      nextData.imagePath = effImage;
+      delete nextData.backgroundImage;
+    }
+    nextData.needsAiBackdrop = effNeedsAi;
+
+    const nextSpec: SceneMotionSpec = {
+      ...baseSpec,
+      data: nextData,
+    };
+    if (onBackdropAutoSave) {
+      void onBackdropAutoSave(nextSpec, changedPath);
+    } else {
+      onSaveSpec(nextSpec);
+    }
+  };
+
+  const handleBackdropDropFile = async (
+    e: React.DragEvent,
+    target: 'main' | 'left' | 'right'
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setBackdropDragTarget(null);
+    const file = e.dataTransfer?.files?.[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    setIsUploadingBackdropDrop(true);
+    try {
+      const slug = projectSlug?.trim() || (await onEnsureProjectSlug());
+      if (!slug) return;
+      const uploaded = await uploadSceneMediaFile({
+        projectSlug: slug,
+        file,
+        mediaKind: 'image',
+        sceneOrderNumber: scene.orderNumber,
+        suffix: target === 'main' ? 'backdrop' : `backdrop_${target}`,
+      });
+      const rel = uploaded.relativePath;
+      if (target === 'left') {
+        setLeftImagePath(rel);
+        setNeedsAiBackdrop(false);
+        triggerBackdropAutoSave({ leftImagePath: rel, needsAiBackdrop: false }, rel);
+      } else if (target === 'right') {
+        setRightImagePath(rel);
+        setNeedsAiBackdrop(false);
+        triggerBackdropAutoSave({ rightImagePath: rel, needsAiBackdrop: false }, rel);
+      } else {
+        setImagePath(rel);
+        setApVisionGrounded(false);
+        setNeedsAiBackdrop(false);
+        triggerBackdropAutoSave({ imagePath: rel, needsAiBackdrop: false }, rel);
+      }
+      setLocalSuccess(`Arka plan yüklendi ve otomatik kaydedildi: ${rel}`);
+    } catch (err) {
+      setLocalError(
+        err instanceof Error ? err.message : 'Sürükle-bırak arka plan yüklenemedi.'
+      );
+    } finally {
+      setIsUploadingBackdropDrop(false);
+    }
   };
 
   const buildMotionSpec = (customPathOverride?: string): SceneMotionSpec => {
@@ -1206,11 +1310,15 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
 
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || isUploadingBackdropDrop}
             role="switch"
             aria-checked={needsAiBackdrop}
-            onClick={() => setNeedsAiBackdrop((v) => !v)}
-            title="Açık olduğunda AIStudioBot (Nano Banana 2.1) bu animasyon sahnesi için 2K arka plan görseli üretip imagePath alanına bağlar"
+            onClick={() => {
+              const nextVal = !needsAiBackdrop;
+              setNeedsAiBackdrop(nextVal);
+              triggerBackdropAutoSave({ needsAiBackdrop: nextVal }, imagePath || '');
+            }}
+            title="Açık olduğunda AIStudioBot (Nano Banana 3) bu animasyon sahnesi için 2K arka plan görseli üretip imagePath alanına bağlar"
             className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
               needsAiBackdrop
                 ? 'border-amber-400/70 bg-amber-500/25 text-amber-100'
@@ -1229,7 +1337,19 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         {template === 'split_compare' ? (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {/* Left Image */}
-            <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/80 px-2.5 py-1.5">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setBackdropDragTarget('left');
+              }}
+              onDragLeave={() => setBackdropDragTarget((cur) => (cur === 'left' ? null : cur))}
+              onDrop={(e) => void handleBackdropDropFile(e, 'left')}
+              className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 transition-colors ${
+                backdropDragTarget === 'left'
+                  ? 'border-[#D99B26] bg-[#D99B26]/10'
+                  : 'border-white/[0.08] bg-[#0B0F17]/80'
+              }`}
+            >
               <div className="flex min-w-0 items-center gap-2">
                 {leftThumbUrl ? (
                   <img
@@ -1245,14 +1365,14 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 <div className="min-w-0">
                   <p className="text-[10px] font-medium text-amber-200">Sol Görsel (leftImagePath)</p>
                   <p className="truncate font-mono text-[10px] text-[#94A3B8]">
-                    {leftImagePath || 'Prosedürel sıcak fon'}
+                    {leftImagePath || 'Prosedürel sıcak fon · sürükle-bırak'}
                   </p>
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || isUploadingBackdropDrop}
                   onClick={() =>
                     setBackdropPickerTarget((prev) => (prev === 'left' ? null : 'left'))
                   }
@@ -1263,7 +1383,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 {leftImagePath && (
                   <button
                     type="button"
-                    onClick={() => setLeftImagePath('')}
+                    onClick={() => {
+                      setLeftImagePath('');
+                      triggerBackdropAutoSave({ leftImagePath: '' }, '');
+                    }}
                     className="rounded p-1 text-[#64748B] hover:text-rose-400"
                     title="Sol görseli temizle"
                   >
@@ -1274,7 +1397,19 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
             </div>
 
             {/* Right Image */}
-            <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/80 px-2.5 py-1.5">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setBackdropDragTarget('right');
+              }}
+              onDragLeave={() => setBackdropDragTarget((cur) => (cur === 'right' ? null : cur))}
+              onDrop={(e) => void handleBackdropDropFile(e, 'right')}
+              className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 transition-colors ${
+                backdropDragTarget === 'right'
+                  ? 'border-sky-400 bg-sky-500/10'
+                  : 'border-white/[0.08] bg-[#0B0F17]/80'
+              }`}
+            >
               <div className="flex min-w-0 items-center gap-2">
                 {rightThumbUrl ? (
                   <img
@@ -1290,14 +1425,14 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 <div className="min-w-0">
                   <p className="text-[10px] font-medium text-sky-200">Sağ Görsel (rightImagePath)</p>
                   <p className="truncate font-mono text-[10px] text-[#94A3B8]">
-                    {rightImagePath || 'Prosedürel soğuk fon'}
+                    {rightImagePath || 'Prosedürel soğuk fon · sürükle-bırak'}
                   </p>
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || isUploadingBackdropDrop}
                   onClick={() =>
                     setBackdropPickerTarget((prev) => (prev === 'right' ? null : 'right'))
                   }
@@ -1308,7 +1443,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 {rightImagePath && (
                   <button
                     type="button"
-                    onClick={() => setRightImagePath('')}
+                    onClick={() => {
+                      setRightImagePath('');
+                      triggerBackdropAutoSave({ rightImagePath: '' }, '');
+                    }}
                     className="rounded p-1 text-[#64748B] hover:text-rose-400"
                     title="Sağ görseli temizle"
                   >
@@ -1319,7 +1457,19 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
             </div>
           </div>
         ) : (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#0B0F17]/80 px-2.5 py-2">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setBackdropDragTarget('main');
+            }}
+            onDragLeave={() => setBackdropDragTarget((cur) => (cur === 'main' ? null : cur))}
+            onDrop={(e) => void handleBackdropDropFile(e, 'main')}
+            className={`flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-2 transition-colors ${
+              backdropDragTarget === 'main'
+                ? 'border-[#D99B26] bg-[#D99B26]/10'
+                : 'border-white/[0.08] bg-[#0B0F17]/80'
+            }`}
+          >
             <div className="flex min-w-0 items-center gap-2.5">
               {mainThumbUrl ? (
                 <img
@@ -1329,7 +1479,11 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 />
               ) : (
                 <div className="flex h-10 w-16 shrink-0 items-center justify-center rounded border border-white/[0.08] bg-[#131924] text-[#475569]">
-                  <ImageIcon className="h-4 w-4" />
+                  {isUploadingBackdropDrop ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
+                  ) : (
+                    <ImageIcon className="h-4 w-4" />
+                  )}
                 </div>
               )}
               <div className="min-w-0">
@@ -1337,14 +1491,14 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                   {imagePath || 'Görsel seçilmedi (Prosedürel sinematik fon kullanılır)'}
                 </p>
                 <p className="text-[10px] text-[#64748B]">
-                  ⭐ Kendi Arşivim / Pexels / Wikimedia / Bilgisayardan Yükle ile seçebilirsiniz
+                  ⭐ Arşiv / Pexels / Wikimedia / Yükle veya görseli buraya sürükle-bırak — anında otomatik kaydedilir
                 </p>
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || isUploadingBackdropDrop}
                 onClick={() =>
                   setBackdropPickerTarget((prev) => (prev === 'main' ? null : 'main'))
                 }
@@ -1357,9 +1511,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                  setImagePath('');
-                  setApVisionGrounded(false);
-                }}
+                    setImagePath('');
+                    setApVisionGrounded(false);
+                    triggerBackdropAutoSave({ imagePath: '' }, '');
+                  }}
                   className="rounded border border-white/[0.08] p-1 text-[#94A3B8] hover:border-rose-400/40 hover:text-rose-300"
                   title="Görseli kaldır"
                 >
@@ -1383,15 +1538,20 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 const rel = downloaded.relativePath;
                 if (backdropPickerTarget === 'left') {
                   setLeftImagePath(rel);
+                  setNeedsAiBackdrop(false);
+                  triggerBackdropAutoSave({ leftImagePath: rel, needsAiBackdrop: false }, rel);
                 } else if (backdropPickerTarget === 'right') {
                   setRightImagePath(rel);
+                  setNeedsAiBackdrop(false);
+                  triggerBackdropAutoSave({ rightImagePath: rel, needsAiBackdrop: false }, rel);
                 } else {
                   setImagePath(rel);
-              setApVisionGrounded(false);
+                  setApVisionGrounded(false);
+                  setNeedsAiBackdrop(false);
+                  triggerBackdropAutoSave({ imagePath: rel, needsAiBackdrop: false }, rel);
                 }
-                setNeedsAiBackdrop(false);
                 setBackdropPickerTarget(null);
-                setLocalSuccess(`Animasyon görseli bağlandı: ${rel}`);
+                setLocalSuccess(`Animasyon görseli bağlandı ve otomatik kaydedildi: ${rel}`);
               }}
               onClose={() => setBackdropPickerTarget(null)}
             />

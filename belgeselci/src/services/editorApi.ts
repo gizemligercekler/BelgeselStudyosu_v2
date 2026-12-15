@@ -35,6 +35,7 @@ import {
   TimingPlanEntry,
   TranscriptSegment,
   UploadedImage,
+  VisualMoodPreset,
 } from '../types/editor';
 import { sliceAudioIntoWavChunks } from '../utils/mediaUtils';
 import { buildValidatedTimeline, isStaticSceneMediaType, round2 } from '../utils/timelineMath';
@@ -3383,6 +3384,7 @@ export interface LoadProjectTimelineResponse {
   detectedAudioFile: string | null;
   hasServerAudio?: boolean;
   motionThemeId?: MotionThemeId;
+  visualMoodPreset?: VisualMoodPreset;
   selectiveSubtitles?: DialogueSubtitleEntry[];
   dialogueSubtitles?: DialogueSubtitleEntry[];
   hasDiskSubtitlesSrt?: boolean;
@@ -3457,6 +3459,68 @@ export async function saveProjectMotionThemeApi(
       body: JSON.stringify({ motionThemeId }),
     },
     'Proje broadcast temasını kaydetme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface SaveProjectVisualMoodResponse {
+  ok: boolean;
+  projectSlug: string;
+  visualMoodPreset: VisualMoodPreset;
+  updatedTimeline: boolean;
+}
+
+export async function saveProjectVisualMoodApi(
+  projectSlug: string,
+  visualMoodPreset: VisualMoodPreset
+): Promise<SaveProjectVisualMoodResponse> {
+  const result = await runSingleFetch<SaveProjectVisualMoodResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/visual-mood`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visualMoodPreset }),
+    },
+    'Proje görsel ruh halini kaydetme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface SaveMotionBackdropAtomicResponse {
+  ok: boolean;
+  projectSlug: string;
+  updated: boolean;
+  sceneId?: string;
+  orderNumber?: number;
+  staleMotionBackdrop: boolean;
+  previousBackdropPath: string | null;
+  nextBackdropPath: string | null;
+  backdropChanged: boolean;
+}
+
+export async function saveMotionBackdropAtomicApi(params: {
+  projectSlug: string;
+  sceneId: string;
+  orderNumber?: number;
+  motionSpec: SceneMotionSpec;
+}): Promise<SaveMotionBackdropAtomicResponse> {
+  const result = await runSingleFetch<SaveMotionBackdropAtomicResponse>(
+    `/api/projects/${encodeURIComponent(params.projectSlug)}/scenes/${encodeURIComponent(params.sceneId)}/motion-backdrop`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderNumber: params.orderNumber,
+        motionSpec: params.motionSpec,
+      }),
+    },
+    'Animasyon arka planını atomik kaydetme'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);

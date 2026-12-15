@@ -1413,6 +1413,102 @@ export function auditHtmlVisibleTextDeterministic(params: {
   return found;
 }
 
+const HTML_BG_EXEMPT_CTX_RE =
+  /(?:backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|fog|smoke|mist|glow|aura|beam|ray|ken-burns|parallax-bg)/i;
+
+/**
+ * Belgesel Stüdyosu v4.9.6 — 0-LLM Lokal HTML Üst/Kenar Taşma Riski Tarayıcısı.
+ * custom_html içinde üst kenara çok yakın (`top < 24px`), negatif `margin-top` / `top` /
+ * `translateY(-...)` veya aşırı ön-plan `scale(>1.05)` değerlerini tespit eder.
+ */
+export function auditHtmlOverflowRiskDeterministic(params: {
+  htmlContent: string;
+  sceneIndex: number;
+  orderNumber: number;
+  sceneTitle: string;
+}): QualityAuditIssue[] {
+  const html = String(params.htmlContent || '');
+  if (!html.trim()) return [];
+  // Protected brand templates are never flagged
+  if (/brandLogo|fallbackEmblem|data-brand-intro/i.test(html)) return [];
+
+  const withoutOverride = html.replace(
+    /<style\b[^>]*\bid\s*=\s*["']cinema-theme-override["'][^>]*>[\s\S]*?<\/style>/gi,
+    ''
+  );
+  const lines = withoutOverride.split(/\r?\n/);
+  const risks: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] || '';
+    const rawCtx = `${lines[i - 2] || ''} ${lines[i - 1] || ''} ${line}`;
+    const lastClose = rawCtx.lastIndexOf('}', Math.max(0, rawCtx.length - line.length));
+    const ctx = lastClose >= 0 ? rawCtx.slice(lastClose + 1) : rawCtx;
+    if (HTML_BG_EXEMPT_CTX_RE.test(ctx)) continue;
+
+    // 1) Foreground top < 24px (skip inset:0 / top:0 full-bleed overlays with bottom:0 or height:100%)
+    const topMatch = /\btop\s*:\s*(-?\d+(?:\.\d+)?)\s*px\b/i.exec(line);
+    if (topMatch) {
+      const topVal = Number.parseFloat(topMatch[1]);
+      const isFullBleedOverlay =
+        topVal === 0 &&
+        /(?:bottom\s*:\s*0|height\s*:\s*100(?:%|vh)|inset\s*:\s*0|position\s*:\s*fixed)/i.test(ctx);
+      if (Number.isFinite(topVal) && topVal < 24 && !isFullBleedOverlay) {
+        risks.push(`top:${topVal}px (<24px)`);
+      }
+    }
+
+    // 2) Negative margin-top or negative translateY pushing titles above y=0
+    const negMargin = /\bmargin-top\s*:\s*(-\d+(?:\.\d+)?)\s*px\b/i.exec(line);
+    if (negMargin) {
+      const v = Number.parseFloat(negMargin[1]);
+      if (Number.isFinite(v) && v <= -12) {
+        risks.push(`margin-top:${v}px`);
+      }
+    }
+    const negTranslateY = /\btranslateY\s*\(\s*(-\d+(?:\.\d+)?)\s*px\s*\)/i.exec(line);
+    if (negTranslateY) {
+      const v = Number.parseFloat(negTranslateY[1]);
+      if (Number.isFinite(v) && v <= -24) {
+        risks.push(`translateY(${v}px)`);
+      }
+    }
+
+    // 3) Foreground scale > 1.05
+    const scaleMatch = /\bscale(?:3d|X|Y)?\s*\(\s*(\d+(?:\.\d+)?)/i.exec(line);
+    if (scaleMatch) {
+      const sVal = Number.parseFloat(scaleMatch[1]);
+      if (Number.isFinite(sVal) && sVal > 1.05) {
+        risks.push(`scale(${sVal})`);
+      }
+    }
+  }
+
+  if (risks.length === 0) return [];
+  const uniq = Array.from(new Set(risks)).slice(0, 4);
+  const evidence = `custom_html içinde üst/kenar taşma riski tespit edildi: ${uniq.join(', ')}`;
+  return [
+    {
+      id: buildQualityIssueId({
+        sceneIndex: params.sceneIndex,
+        category: 'visual_defect',
+        source: 'local_html',
+        evidence,
+      }),
+      sceneIndex: params.sceneIndex,
+      orderNumber: params.orderNumber,
+      sceneTitle: params.sceneTitle,
+      severity: 'warning',
+      category: 'visual_defect',
+      visualObservation: `HTML animasyonunda başlık/kartların üst veya yan kenardan kesilme riski var (${uniq.join(', ')}).`,
+      evidence,
+      fixHint:
+        '4-kenar Broadcast Safe-Box (üst/alt >=52px, sol/sağ >=64px) kuralını uygulayın ve aşırı scale/negatif translateY değerlerini kaldırın.',
+      source: 'local_html',
+    },
+  ];
+}
+
 const CSS_CIRCLE_RADIUS_REGEX = /border-radius\s*:\s*(?:50%|100%|999\d*px)(?![0-9a-zA-Z%])/i;
 
 function extractCssCircleClassNames(html: string): Set<string> {
@@ -2123,6 +2219,17 @@ export async function runLocalPreChecks(params: {
       });
       if (deterministicHtmlTextIssues.length > 0) {
         issues.push(...deterministicHtmlTextIssues);
+      }
+
+      // Check 1a-2: v4.9.6 0-Quota HTML Top/Edge Overflow Risk Scanner
+      const htmlOverflowIssues = auditHtmlOverflowRiskDeterministic({
+        htmlContent,
+        sceneIndex,
+        orderNumber,
+        sceneTitle,
+      });
+      if (htmlOverflowIssues.length > 0) {
+        issues.push(...htmlOverflowIssues);
       }
 
       // Check 1b: English archival labels (ARCHIVAL RECORD, Fig. 1, Figure, Museum plaque)

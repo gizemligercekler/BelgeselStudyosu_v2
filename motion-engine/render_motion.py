@@ -1835,6 +1835,304 @@ def safe_atomic_replace(
                 pass
 
 
+ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
+(() => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const SAFE_LEFT = 36;
+  const SAFE_RIGHT = 1884;
+  const SAFE_TOP = 32;
+  const SAFE_BOTTOM = 1048;
+  const SAFE_W = SAFE_RIGHT - SAFE_LEFT;
+  const SAFE_H = SAFE_BOTTOM - SAFE_TOP;
+  const MIN_SIBLING_GAP = 6;
+  const BG_RE = /(?:backdrop|photo-bg|bg-layer|background|vignette|grain|noise|fog|smoke|mist|overlay-fx|particle|ambient|glow-bg|light-leak|ken-burns)/i;
+
+  function isIgnoredBgElement(el) {
+    if (!el || el.nodeType !== 1) return true;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'LINK' || tag === 'META' || tag === 'HEAD' || tag === 'BR') {
+      return true;
+    }
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const id = el.id || '';
+    if (BG_RE.test(cls) || BG_RE.test(id)) return true;
+    return false;
+  }
+
+  function isElementVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+    const op = parseFloat(st.opacity || '1');
+    if (!Number.isFinite(op) || op < 0.04) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  }
+
+  function hasDirectText(el) {
+    if (!el || !el.childNodes) return false;
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const n = el.childNodes[i];
+      if (n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function separateCollidingSiblingLabels() {
+    let separatedCount = 0;
+    const visitedParents = new Set();
+    const textEls = document.querySelectorAll('span, div, p, li, label, small, strong, b, em, a, h1, h2, h3, h4, h5, h6, time');
+
+    for (let i = 0; i < textEls.length; i++) {
+      const el = textEls[i];
+      if (isIgnoredBgElement(el) || !hasDirectText(el)) continue;
+      const parent = el.parentElement;
+      if (!parent || parent === document.body || parent === document.documentElement) continue;
+      if (visitedParents.has(parent) || isIgnoredBgElement(parent)) continue;
+      visitedParents.add(parent);
+
+      const children = Array.from(parent.children).filter((ch) => {
+        if (isIgnoredBgElement(ch) || !isElementVisible(ch)) return false;
+        const txt = (ch.innerText || ch.textContent || '').trim();
+        return txt.length > 0;
+      });
+      if (children.length < 2) continue;
+
+      function measureRowCollisions() {
+        const items = children.map((ch) => ({ el: ch, rect: ch.getBoundingClientRect() }));
+        items.sort((a, b) => a.rect.left - b.rect.left || a.rect.top - b.rect.top);
+        const pairs = [];
+        for (let a = 0; a < items.length; a++) {
+          for (let b = a + 1; b < items.length; b++) {
+            const rA = items[a].rect;
+            const rB = items[b].rect;
+            const vOverlap = Math.min(rA.bottom, rB.bottom) - Math.max(rA.top, rB.top);
+            const minH = Math.max(1, Math.min(rA.height, rB.height));
+            if (vOverlap / minH < 0.3) continue;
+            if (rA.right > rB.left - MIN_SIBLING_GAP) {
+              pairs.push([items[a], items[b]]);
+            }
+          }
+        }
+        return pairs;
+      }
+
+      let collisions = measureRowCollisions();
+      if (collisions.length === 0) continue;
+
+      const pStyle = window.getComputedStyle(parent);
+      // Pass 1: Ensure horizontal gap & gentle padding between sibling labels
+      if (pStyle.display === 'flex' || pStyle.display === 'inline-flex' || pStyle.display === 'grid') {
+        const curGap = parseFloat(pStyle.columnGap || pStyle.gap || '0') || 0;
+        if (curGap < 14) {
+          parent.style.columnGap = '14px';
+        }
+      }
+      for (const ch of children) {
+        const cs = window.getComputedStyle(ch);
+        const pl = parseFloat(cs.paddingLeft || '0') || 0;
+        const pr = parseFloat(cs.paddingRight || '0') || 0;
+        if (pl < 4) ch.style.paddingLeft = '4px';
+        if (pr < 4) ch.style.paddingRight = '4px';
+      }
+
+      collisions = measureRowCollisions();
+      // Pass 2: Slight font shrink + clean wrapping if still colliding
+      const shrinkFactors = [0.9, 0.82, 0.75];
+      for (const factor of shrinkFactors) {
+        if (collisions.length === 0) break;
+        for (const ch of children) {
+          const baseAttr = ch.getAttribute('data-cv6-base-fs');
+          const baseFs = baseAttr
+            ? parseFloat(baseAttr)
+            : (parseFloat(window.getComputedStyle(ch).fontSize || '16') || 16);
+          if (!baseAttr) ch.setAttribute('data-cv6-base-fs', String(baseFs));
+          const nextFs = Math.max(11, Math.round(baseFs * factor * 10) / 10);
+          ch.style.fontSize = nextFs + 'px';
+          ch.style.whiteSpace = 'normal';
+          ch.style.lineHeight = '1.15';
+        }
+        collisions = measureRowCollisions();
+      }
+
+      // Pass 3: If absolute/inline siblings still collide, push right-hand sibling or stack cleanly
+      if (collisions.length > 0) {
+        for (const [leftItem, rightItem] of collisions) {
+          const rA = leftItem.el.getBoundingClientRect();
+          const rB = rightItem.el.getBoundingClientRect();
+          const overlapPx = Math.ceil((rA.right + MIN_SIBLING_GAP) - rB.left);
+          if (overlapPx <= 0) continue;
+          const bStyle = window.getComputedStyle(rightItem.el);
+          if (bStyle.position === 'absolute') {
+            const curLeft = parseFloat(bStyle.left || 'NaN');
+            if (Number.isFinite(curLeft)) {
+              rightItem.el.style.left = (curLeft + overlapPx) + 'px';
+            } else {
+              rightItem.el.style.marginLeft = (overlapPx + 2) + 'px';
+            }
+          } else {
+            const curMl = parseFloat(bStyle.marginLeft || '0') || 0;
+            rightItem.el.style.marginLeft = (curMl + overlapPx) + 'px';
+          }
+        }
+        if (pStyle.display === 'flex' || pStyle.display === 'inline-flex') {
+          parent.style.flexWrap = 'wrap';
+          parent.style.rowGap = '6px';
+        }
+      }
+      separatedCount += 1;
+    }
+    return separatedCount;
+  }
+
+  function findPrimaryForegroundContainer() {
+    const candidates = [
+      document.querySelector('.cv5-stage'),
+      document.querySelector('.stage'),
+      document.querySelector('#stage'),
+      document.querySelector('.scene'),
+      document.querySelector('main'),
+      document.querySelector('.layout-grid'),
+      document.querySelector('.content-grid'),
+      document.querySelector('.editorial-shell'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (!isIgnoredBgElement(c) && (c.innerText || '').trim().length > 0) {
+        return c;
+      }
+    }
+    const bodyChildren = Array.from(document.body ? document.body.children : []).filter((ch) => {
+      if (isIgnoredBgElement(ch) || !isElementVisible(ch)) return false;
+      return (ch.innerText || '').trim().length > 0;
+    });
+    if (bodyChildren.length === 1) return bodyChildren[0];
+    return document.body;
+  }
+
+  function measureForegroundUnionRect() {
+    const selectors = [
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'blockquote', 'figcaption', 'time',
+      'header', 'footer', 'aside', 'article', 'table',
+      '[class*="card"]', '[class*="panel"]', '[class*="header"]', '[class*="title"]',
+      '[class*="badge"]', '[class*="timeline"]', '[class*="scale"]', '[class*="callout"]',
+      '[class*="label"]', '[class*="metric"]', '[class*="stat"]'
+    ].join(',');
+    const els = document.querySelectorAll(selectors);
+    let minL = Infinity;
+    let minT = Infinity;
+    let maxR = -Infinity;
+    let maxB = -Infinity;
+    let count = 0;
+
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      if (isIgnoredBgElement(el) || !isElementVisible(el)) continue;
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (!txt) continue;
+      const r = el.getBoundingClientRect();
+      // Skip full-screen wrapper containers that just span 1920x1080
+      if (r.width >= 1910 && r.height >= 1070 && !hasDirectText(el)) continue;
+      if (r.left < minL) minL = r.left;
+      if (r.top < minT) minT = r.top;
+      if (r.right > maxR) maxR = r.right;
+      if (r.bottom > maxB) maxB = r.bottom;
+      count += 1;
+    }
+
+    if (count === 0) return null;
+    return { left: minL, top: minT, right: maxR, bottom: maxB, width: maxR - minL, height: maxB - minT, count };
+  }
+
+  window.enforceSafeViewportAndLabelSpacing = function enforceSafeViewportAndLabelSpacing() {
+    const separatedGroups = separateCollidingSiblingLabels();
+    const container = findPrimaryForegroundContainer();
+    if (!container) {
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups };
+    }
+
+    // Reset only our own previous safe-fit adjustment before re-measuring (idempotent across setTime ticks)
+    const prevApplied = container.getAttribute('data-cv6-safe-fit') === '1';
+    if (prevApplied) {
+      const baseT = container.getAttribute('data-cv6-base-transform') || '';
+      container.style.transform = baseT;
+      container.removeAttribute('data-cv6-safe-fit');
+    }
+
+    const union = measureForegroundUnionRect();
+    if (!union) {
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups };
+    }
+
+    const overflows =
+      union.left < SAFE_LEFT ||
+      union.right > SAFE_RIGHT ||
+      union.top < SAFE_TOP ||
+      union.bottom > SAFE_BOTTOM;
+
+    if (!overflows) {
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, union };
+    }
+
+    // Compute proportional scale from center (960, 540) to fit union cleanly inside [SAFE_LEFT..SAFE_RIGHT, SAFE_TOP..SAFE_BOTTOM]
+    const scaleX = union.width > SAFE_W ? SAFE_W / union.width : 1.0;
+    const scaleY = union.height > SAFE_H ? SAFE_H / union.height : 1.0;
+    let scale = Math.min(1.0, scaleX, scaleY);
+    if (scale < 1.0) {
+      scale = Math.max(0.72, Math.floor(scale * 1000) / 1000);
+    }
+
+    // Predict scaled bounds around container center (960, 540) and compute minimal translation into safe box
+    const cx = 960;
+    const cy = 540;
+    const sLeft = cx + (union.left - cx) * scale;
+    const sRight = cx + (union.right - cx) * scale;
+    const sTop = cy + (union.top - cy) * scale;
+    const sBottom = cy + (union.bottom - cy) * scale;
+
+    let dx = 0;
+    let dy = 0;
+    if (sLeft < SAFE_LEFT) dx += (SAFE_LEFT - sLeft);
+    if (sRight + dx > SAFE_RIGHT) dx -= ((sRight + dx) - SAFE_RIGHT);
+    if (sTop < SAFE_TOP) dy += (SAFE_TOP - sTop);
+    if (sBottom + dy > SAFE_BOTTOM) dy -= ((sBottom + dy) - SAFE_BOTTOM);
+
+    // If still slightly exceeding after translation, shrink slightly more from center
+    if ((sLeft + dx < SAFE_LEFT) || (sRight + dx > SAFE_RIGHT) || (sTop + dy < SAFE_TOP) || (sBottom + dy > SAFE_BOTTOM)) {
+      scale = Math.max(0.70, Math.round((scale * 0.94) * 1000) / 1000);
+      const sL2 = cx + (union.left - cx) * scale;
+      const sR2 = cx + (union.right - cx) * scale;
+      const sT2 = cy + (union.top - cy) * scale;
+      const sB2 = cy + (union.bottom - cy) * scale;
+      dx = 0;
+      dy = 0;
+      if (sL2 < SAFE_LEFT) dx += (SAFE_LEFT - sL2);
+      if (sR2 + dx > SAFE_RIGHT) dx -= ((sR2 + dx) - SAFE_RIGHT);
+      if (sT2 < SAFE_TOP) dy += (SAFE_TOP - sT2);
+      if (sB2 + dy > SAFE_BOTTOM) dy -= ((sB2 + dy) - SAFE_BOTTOM);
+    }
+
+    const baseTransform = container.style.transform || '';
+    container.setAttribute('data-cv6-base-transform', baseTransform);
+    container.style.transformOrigin = 'center center';
+    const fitTransform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px) scale(${scale.toFixed(4)})`;
+    container.style.transform = baseTransform ? `${fitTransform} ${baseTransform}` : fitTransform;
+    container.setAttribute('data-cv6-safe-fit', '1');
+
+    return {
+      scaled: true,
+      scale,
+      dx: Number(dx.toFixed(1)),
+      dy: Number(dy.toFixed(1)),
+      separatedGroups,
+      afterUnion: measureForegroundUnionRect(),
+    };
+  };
+})();
+"""
+
+
 def _render_html_to_mp4_core(
     browser: Any,
     html_path: Path,
@@ -1979,6 +2277,15 @@ def _render_html_to_mp4_core(
                 f"{html_path.name}: {img_stats['failed']}/{img_stats['total']} <img> failed to decode; procedural fallback active.",
             )
 
+        # v4.9.6: Inject 0-LLM DOM Safe-Viewport & Label Collision Shield (brand_intro / brand_outro excluded!)
+        apply_dom_shield = (not is_protected) and (is_custom_html or html_path.name.lower() not in ("brand_intro.html", "brand_outro.html", "youtube_cta_overlay.html"))
+        if apply_dom_shield:
+            try:
+                page.evaluate(ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS)
+                page.evaluate("() => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing()")
+            except Exception as shield_err:
+                safe_log("WARN", f"{html_path.name}: DOM safe-box shield init warning: {shield_err}")
+
         # Strict brand logo readiness guard: never allow brand_intro / brand_outro to render fallback star when a logo was supplied
         if html_path.name.lower() in ("brand_intro.html", "brand_outro.html"):
             has_supplied_logo = bool(
@@ -2060,6 +2367,8 @@ def _render_html_to_mp4_core(
             for probe_t in probe_times:
                 if has_set_time:
                     page.evaluate("([t, d]) => window.setTime(t, d)", [probe_t, float(duration_sec)])
+                if apply_dom_shield:
+                    page.evaluate("() => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing()")
                 if is_custom_html and page_errors:
                     raise RuntimeError(f"Custom HTML JS error during setTime({probe_t}): {page_errors[0]}")
                 probe_jpg = page.screenshot(type="jpeg", quality=75, animations="disabled")
@@ -2110,6 +2419,8 @@ def _render_html_to_mp4_core(
             t_sec = frame_idx / float(FPS)
             if has_set_time:
                 page.evaluate("([t, d]) => window.setTime(t, d)", [t_sec, float(duration_sec)])
+            if apply_dom_shield:
+                page.evaluate("() => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing()")
             if is_custom_html and page_errors:
                 raise RuntimeError(f"Custom HTML JS error at frame {frame_idx}: {page_errors[0]}")
             jpg_bytes = page.screenshot(

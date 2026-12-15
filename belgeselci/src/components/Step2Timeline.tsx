@@ -145,6 +145,7 @@ import {
   RetryNotice,
   runProjectAiStudioBot,
   runVisionAuditNatural,
+  saveMotionBackdropAtomicApi,
   saveProjectMotionThemeApi,
   saveProjectTimeline,
   startMotionBatchRender,
@@ -154,6 +155,17 @@ import {
   VisionAuditItem,
   VisionAuditResponse,
 } from '../services/editorApi';
+import {
+  DEFAULT_VISUAL_MOOD_PRESET,
+  resolveEffectiveSceneMoodGrade,
+  resolveVisualMoodPreset,
+  SCENE_LIGHTING_MOOD_IDS,
+  SCENE_LIGHTING_MOODS,
+  VISUAL_MOOD_PRESET_IDS,
+  VISUAL_MOOD_PRESETS,
+  type SceneLightingMood,
+  type VisualMoodPreset,
+} from '../utils/visualMood';
 import type { ResyncTimelineResult } from '../utils/audioResync';
 import { getSubtitlePreviewPresentation } from './SubtitleStyleEditor';
 import {
@@ -189,6 +201,8 @@ interface Step2TimelineProps {
   projectSlug: string;
   motionThemeId?: MotionThemeId;
   onChangeMotionThemeId?: (next: MotionThemeId) => void;
+  visualMoodPreset?: VisualMoodPreset;
+  onChangeVisualMoodPreset?: (next: VisualMoodPreset) => void;
   onChangeChapterTitles?: (next: ChapterTitleEntry[]) => void;
   audioFileName: string;
   audioObjectUrl: string | null;
@@ -518,6 +532,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   projectSlug,
   motionThemeId,
   onChangeMotionThemeId,
+  visualMoodPreset = DEFAULT_VISUAL_MOOD_PRESET,
+  onChangeVisualMoodPreset,
   onChangeChapterTitles,
   audioFileName,
   audioObjectUrl,
@@ -889,8 +905,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [effectiveMotionThemeId]
   );
 
+  // v4.9.6: Project-isolated Visual Mood Preset ("🌓 Atmosfer") Pill
+  const [moodMenuOpen, setMoodMenuOpen] = useState(false);
+  const moodMenuRef = useRef<HTMLDivElement | null>(null);
+  const effectiveVisualMoodPreset = resolveVisualMoodPreset(visualMoodPreset);
+  const activeVisualMoodMeta = VISUAL_MOOD_PRESETS[effectiveVisualMoodPreset];
+
   useEffect(() => {
-    if (!toolsMenuOpen && !themeMenuOpen) return;
+    if (!toolsMenuOpen && !themeMenuOpen && !moodMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       if (toolsMenuOpen && toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
         setToolsMenuOpen(false);
@@ -898,11 +920,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       if (themeMenuOpen && themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
         setThemeMenuOpen(false);
       }
+      if (moodMenuOpen && moodMenuRef.current && !moodMenuRef.current.contains(e.target as Node)) {
+        setMoodMenuOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setToolsMenuOpen(false);
         setThemeMenuOpen(false);
+        setMoodMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
@@ -911,7 +937,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [toolsMenuOpen, themeMenuOpen]);
+  }, [toolsMenuOpen, themeMenuOpen, moodMenuOpen]);
 
   // Ripple Time Shift (±sn) & Replace Audio + 0-Quota Resync feedback state (v4.7.0)
   const [timeShiftFromInput, setTimeShiftFromInput] = useState('00:00');
@@ -1501,8 +1527,17 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       scenes,
       chapterTitles,
       highlightSelection: kineticHighlightSelection,
+      selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
     });
-  }, [kineticSubtitleMode, kineticSourceSegments, scenes, chapterTitles, kineticHighlightSelection]);
+  }, [
+    kineticSubtitleMode,
+    kineticSourceSegments,
+    scenes,
+    chapterTitles,
+    kineticHighlightSelection,
+    burnSubtitles,
+    activeSubtitleSegments,
+  ]);
 
   const isKineticActive = kineticSubtitleMode !== 'off' && kineticCueGroups.length > 0;
 
@@ -1920,8 +1955,50 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       'subtle',
       true,
       true,
-      effectiveMotionThemeId
+      effectiveMotionThemeId,
+      effectiveVisualMoodPreset
     );
+  };
+
+  // v4.9.6: Animasyon arka plan (backdrop) değişiminde 0-ekstra-buton atomik timeline.json kaydı + anında bayat işareti
+  const handleMotionBackdropAutoSave = async (
+    sceneIdx: number,
+    scene: TimelineScene,
+    nextSpec: SceneMotionSpec,
+    _changedPath: string
+  ) => {
+    onUpdateScene(sceneIdx, {
+      motionSpec: nextSpec,
+      staleMotionBackdrop: true,
+    });
+    setSceneSaveStatus((prev) => ({
+      ...prev,
+      [scene.id]: { state: 'saving', message: 'Arka plan kaydediliyor...', at: Date.now() },
+    }));
+    try {
+      const activeSlug = projectSlug?.trim() || (await onEnsureProjectSlug());
+      if (!activeSlug) return;
+      await mediaSaveQueueRef.current.enqueue(() =>
+        saveMotionBackdropAtomicApi({
+          projectSlug: activeSlug,
+          sceneId: scene.id,
+          orderNumber: scene.orderNumber,
+          motionSpec: nextSpec,
+        })
+      );
+      setMediaCacheBust(Date.now());
+      setSceneSaveStatus((prev) => ({
+        ...prev,
+        [scene.id]: { state: 'saved', message: 'Arka plan kaydedildi', at: Date.now() },
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Arka plan diske kaydedilemedi.';
+      setSceneSaveStatus((prev) => ({
+        ...prev,
+        [scene.id]: { state: 'error', message: msg, at: Date.now() },
+      }));
+      notifyError('Arka plan kaydedilemedi', msg);
+    }
   };
 
   const handleSelectMotionTheme = async (nextThemeId: MotionThemeId) => {
@@ -1991,6 +2068,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           scenes: scenesOverride,
           chapterTitles,
           highlightSelection: kineticHighlightSelection,
+          selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
         })
       : kineticCueGroups;
     if (groups.length === 0) return null;
@@ -3939,6 +4017,83 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               )}
             </div>
 
+            {/* v4.9.6: Proje Bazlı Kompakt "🌓 Atmosfer" Seçici Pill (Apple Sadeliği) */}
+            {onChangeVisualMoodPreset && (
+              <div ref={moodMenuRef} className="relative">
+                <button
+                  type="button"
+                  aria-expanded={moodMenuOpen}
+                  aria-haspopup="menu"
+                  aria-label="Görsel Atmosfer Seçici"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setThemeMenuOpen(false);
+                    setMoodMenuOpen((v) => !v);
+                  }}
+                  title={`Proje Görsel Atmosferi: ${activeVisualMoodMeta.labelTr} — ${activeVisualMoodMeta.hintTr}`}
+                  className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    moodMenuOpen || effectiveVisualMoodPreset !== 'neutral'
+                      ? 'border-[#D99B26]/65 bg-[#D99B26]/15 text-[#FDE68A]'
+                      : 'border-white/[0.12] bg-[#0B0F17] text-[#E2E8F0] hover:border-white/[0.24] hover:bg-[#1A2230]'
+                  }`}
+                >
+                  <span aria-hidden="true">🌓</span>
+                  <span className="max-w-[108px] truncate">{activeVisualMoodMeta.shortLabelTr}</span>
+                  <ChevronDown
+                    className={`h-3 w-3 text-[#94A3B8] transition-transform ${moodMenuOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+
+                {moodMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Görsel Ruh Hali Modları"
+                    className="absolute right-0 z-40 mt-2 w-72 overflow-hidden rounded-xl border border-white/[0.12] bg-[#0F1522]/98 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-md"
+                  >
+                    <div className="flex items-center justify-between px-2.5 pb-1.5 pt-1">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                        Görsel Atmosfer
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">Proje İzole</span>
+                    </div>
+                    {VISUAL_MOOD_PRESET_IDS.map((mid) => {
+                      const m = VISUAL_MOOD_PRESETS[mid];
+                      const isActive = mid === effectiveVisualMoodPreset;
+                      return (
+                        <button
+                          key={mid}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isActive}
+                          onClick={() => {
+                            setMoodMenuOpen(false);
+                            onChangeVisualMoodPreset(mid);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            isActive
+                              ? 'bg-white/[0.09] text-[#F8FAFC]'
+                              : 'text-[#CBD5E1] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className="h-3.5 w-3.5 shrink-0 rounded-full border border-white/25"
+                              style={{ backgroundColor: m.swatchHex }}
+                            />
+                            <div className="min-w-0">
+                              <span className="block truncate text-xs font-semibold">{m.labelTr}</span>
+                              <span className="block truncate text-[10px] text-[#94A3B8]">{m.hintTr}</span>
+                            </div>
+                          </div>
+                          {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Single Categorized 🧰 Araçlar ▾ Dropdown Menu */}
             <div ref={toolsMenuRef} className="relative">
               <button
@@ -3947,6 +4102,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 aria-haspopup="menu"
                 onClick={() => {
                   setThemeMenuOpen(false);
+                  setMoodMenuOpen(false);
                   setToolsMenuOpen((v) => !v);
                 }}
                 className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
@@ -4893,76 +5049,108 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               }
             >
               {/* Previous Static Clip underneath during dissolve overlap */}
-              {isInDissolve && prevScene && prevImgUrl && (
-                <img
-                  src={prevImgUrl}
-                  alt={prevScene.cleanTitle}
-                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover will-change-transform"
-                  style={{
-                    transform: prevMotionEval.transform,
-                    opacity: 1,
-                  }}
-                />
-              )}
+              {isInDissolve && prevScene && prevImgUrl && (() => {
+                const prevMood = resolveEffectiveSceneMoodGrade(effectiveVisualMoodPreset, prevScene);
+                return (
+                  <img
+                    src={prevImgUrl}
+                    alt={prevScene.cleanTitle}
+                    className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover will-change-transform"
+                    style={{
+                      transform: prevMotionEval.transform,
+                      opacity: 1,
+                      ...(prevMood.mediaFilterCss !== 'none' ? { filter: prevMood.mediaFilterCss } : {}),
+                    }}
+                  />
+                );
+              })()}
 
               {/* Active Clip: Real synchronized 0-loop <video> OR 7-motion static <img> OR Sleek Pending Media Card */}
-              {activeScene && activeVideoTarget ? (
-                <video
-                  ref={activeVideoRef}
-                  key={activeVideoTarget.url}
-                  src={activeVideoTarget.url}
-                  muted={isPlayerMuted || playerVolume <= 0.001}
-                  playsInline
-                  preload="auto"
-                  onLoadedMetadata={(e) => {
-                    const el = e.currentTarget;
-                    const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
-                    const isAiVideoWithNarration =
-                      Boolean(audioObjectUrl) && activeScene.mediaType === 'ai_video';
-                    if (effectiveMuted || (isAiVideoWithNarration && studioFlow.enableAiVideoAudio === false)) {
-                      el.muted = true;
-                      el.volume = 0;
-                    } else if (isAiVideoWithNarration) {
-                      const db =
-                        typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
-                        Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
-                          ? studioFlow.aiVideoAudioVolumeDb
-                          : -22;
-                      el.muted = false;
-                      el.volume = Math.max(0, Math.min(1, playerVolume * Math.max(0.08, Math.min(1, Math.pow(10, db / 20)))));
-                    } else {
-                      el.muted = false;
-                      el.volume = playerVolume;
-                    }
-                    const dur = el.duration;
-                    if (Number.isFinite(dur) && dur > 0.2) {
-                      const baseKey = activeVideoTarget.baseUrl;
-                      setMeasuredClipDurations((prev) =>
-                        prev[baseKey] && Math.abs(prev[baseKey] - dur) < 0.05
-                          ? prev
-                          : { ...prev, [baseKey]: Number(dur.toFixed(2)) }
-                      );
-                    }
-                  }}
-                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover will-change-transform"
-                  style={{
-                    opacity: isInDissolve ? dissolveProgress : 1,
-                    transform: activeVideoTarget.isHoldZoom
-                      ? `scale(${activeVideoTarget.holdScale.toFixed(4)})`
-                      : 'scale(1)',
-                  }}
-                />
-              ) : activeScene && activeImgUrl ? (
-                <img
-                  src={activeImgUrl}
-                  alt={activeScene.cleanTitle}
-                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover will-change-transform"
-                  style={{
-                    transform: activeMotionEval.transform,
-                    opacity: isInDissolve ? dissolveProgress : 1,
-                  }}
-                />
-              ) : activeScene ? (
+              {(() => {
+                const activeMood = resolveEffectiveSceneMoodGrade(effectiveVisualMoodPreset, activeScene);
+                const mediaFilterStyle =
+                  activeMood.mediaFilterCss !== 'none' ? { filter: activeMood.mediaFilterCss } : undefined;
+                return (
+                  <>
+                    {activeScene && activeVideoTarget ? (
+                      <video
+                        ref={activeVideoRef}
+                        key={activeVideoTarget.url}
+                        src={activeVideoTarget.url}
+                        muted={isPlayerMuted || playerVolume <= 0.001}
+                        playsInline
+                        preload="auto"
+                        onLoadedMetadata={(e) => {
+                          const el = e.currentTarget;
+                          const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
+                          const isAiVideoWithNarration =
+                            Boolean(audioObjectUrl) && activeScene.mediaType === 'ai_video';
+                          if (effectiveMuted || (isAiVideoWithNarration && studioFlow.enableAiVideoAudio === false)) {
+                            el.muted = true;
+                            el.volume = 0;
+                          } else if (isAiVideoWithNarration) {
+                            const db =
+                              typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
+                              Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
+                                ? studioFlow.aiVideoAudioVolumeDb
+                                : -22;
+                            el.muted = false;
+                            el.volume = Math.max(0, Math.min(1, playerVolume * Math.max(0.08, Math.min(1, Math.pow(10, db / 20)))));
+                          } else {
+                            el.muted = false;
+                            el.volume = playerVolume;
+                          }
+                          const dur = el.duration;
+                          if (Number.isFinite(dur) && dur > 0.2) {
+                            const baseKey = activeVideoTarget.baseUrl;
+                            setMeasuredClipDurations((prev) =>
+                              prev[baseKey] && Math.abs(prev[baseKey] - dur) < 0.05
+                                ? prev
+                                : { ...prev, [baseKey]: Number(dur.toFixed(2)) }
+                            );
+                          }
+                        }}
+                        className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover will-change-transform"
+                        style={{
+                          opacity: isInDissolve ? dissolveProgress : 1,
+                          transform: activeVideoTarget.isHoldZoom
+                            ? `scale(${activeVideoTarget.holdScale.toFixed(4)})`
+                            : 'scale(1)',
+                          ...mediaFilterStyle,
+                        }}
+                      />
+                    ) : activeScene && activeImgUrl ? (
+                      <img
+                        src={activeImgUrl}
+                        alt={activeScene.cleanTitle}
+                        className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover will-change-transform"
+                        style={{
+                          transform: activeMotionEval.transform,
+                          opacity: isInDissolve ? dissolveProgress : 1,
+                          ...mediaFilterStyle,
+                        }}
+                      />
+                    ) : null}
+
+                    {/* v4.9.6: 1:1 Visual Mood Vignette & Divine Glow Preview Layers (never applied to motion_graphic / custom_html) */}
+                    {activeScene && !activeMood.exempt && activeMood.vignetteOverlayCss && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 z-[5]"
+                        style={{ background: activeMood.vignetteOverlayCss }}
+                      />
+                    )}
+                    {activeScene && !activeMood.exempt && activeMood.glowOverlayCss && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 z-[6]"
+                        style={{ background: activeMood.glowOverlayCss, mixBlendMode: 'screen' }}
+                      />
+                    )}
+                  </>
+                );
+              })()}
+              {activeScene && !activeVideoTarget && !activeImgUrl && (
                 <div
                   className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#0B1120] via-[#111827] to-[#0B0F17] p-6 text-center"
                   style={{ opacity: isInDissolve ? dissolveProgress : 1 }}
@@ -5034,7 +5222,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     )}
                   </div>
                 </div>
-              ) : (
+              )}
+              {!activeScene && (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-[#64748B]">
                   <Clapperboard className="h-8 w-8 opacity-40" />
                   <p className="text-xs">Önizlenecek sahne yok</p>
@@ -5905,6 +6094,34 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       </select>
                     )}
 
+                    {/* v4.9.6: Per-Scene Duygu Işığı (lightingMood) — compact single-line selector for non-motion scenes */}
+                    {!isMotionScene && (
+                      <select
+                        aria-label={`Sahne #${scene.orderNumber} duygu ışığı`}
+                        title={
+                          SCENE_LIGHTING_MOODS[scene.lightingMood || 'auto']?.hintTr ||
+                          'Sahne duygu ışığı'
+                        }
+                        value={scene.lightingMood || 'auto'}
+                        onChange={(e) =>
+                          onUpdateScene(idx, {
+                            lightingMood: e.target.value as SceneLightingMood,
+                          })
+                        }
+                        className={`rounded-md border px-2 py-1.5 text-xs focus:border-[#D99B26]/60 focus:outline-none ${
+                          scene.lightingMood && scene.lightingMood !== 'auto' && scene.lightingMood !== 'none'
+                            ? 'border-[#D99B26]/45 bg-[#D99B26]/10 text-[#FDE68A]'
+                            : 'border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1]'
+                        }`}
+                      >
+                        {SCENE_LIGHTING_MOOD_IDS.map((lm) => (
+                          <option key={lm} value={lm}>
+                            {SCENE_LIGHTING_MOODS[lm].shortLabelTr}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
                     {/* Stock & AI Image Candidate Picker / Local Upload Drawer Toggle */}
                     {canOpenMediaPicker && (
                       <button
@@ -6119,6 +6336,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     isRendering={isRenderingAllMotion || renderingMotionSceneId === scene.id}
                     onEnsureProjectSlug={() => onEnsureProjectSlug()}
                     onSaveSpec={(nextSpec) => onUpdateScene(idx, { motionSpec: nextSpec })}
+                    onBackdropAutoSave={(nextSpec, changedPath) =>
+                      void handleMotionBackdropAutoSave(idx, scene, nextSpec, changedPath)
+                    }
                     onRenderScene={(nextSpec) =>
                       handleRenderSingleMotionScene(idx, scene, nextSpec)
                     }

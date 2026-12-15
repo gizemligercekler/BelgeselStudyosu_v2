@@ -491,9 +491,16 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
         f'  --cv5-ink-primary: {pal["ink"]};\n'
         f'  --cv5-ink-muted: {pal["muted"]};\n'
         "}\n"
-        "/* Motion Engine v6.1 + v4.9.4 Broadcast Safe-Area & Right-Edge Overflow Shield */\n"
+        "/* Motion Engine v6.1 + v4.9.6 4-Edge Broadcast Safe-Box & Label Spacing Shield */\n"
         "*, *::before, *::after { box-sizing: border-box; }\n"
+        ":root {\n"
+        "  --safe-pad-top: 52px;\n"
+        "  --safe-pad-bottom: 52px;\n"
+        "  --safe-pad-x: 64px;\n"
+        "}\n"
         "html, body {\n"
+        "  width: 1920px;\n"
+        "  height: 1080px;\n"
         "  max-width: 1920px;\n"
         "  max-height: 1080px;\n"
         "  overflow: hidden !important;\n"
@@ -501,6 +508,7 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
         "}\n"
         'body > *:not(style):not(script):not(canvas):not(svg):not([class*="bg"]):not([class*="backdrop"]):not([class*="vignette"]):not([class*="grain"]):not([class*="light"]) {\n'
         "  max-width: 100vw;\n"
+        "  max-height: 100vh;\n"
         "  box-sizing: border-box;\n"
         "}\n"
         '.stage, .cv5-stage, #stage, .scene, main, section, [class*="grid"], [class*="panel"], [class*="card"], [class*="col"] {\n'
@@ -515,21 +523,39 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
         "  max-width: 1920px;\n"
         "  max-height: 1080px;\n"
         "}\n"
+        "/* 4-Edge Broadcast Safe-Box padding for primary foreground layout wrappers */\n"
+        '.cv5-safe-box, .safe-frame, .layout-grid, .content-grid, .main-layout, .editorial-shell {\n'
+        "  padding-top: max(52px, env(safe-area-inset-top, 52px));\n"
+        "  padding-bottom: max(52px, env(safe-area-inset-bottom, 52px));\n"
+        "  padding-left: max(64px, env(safe-area-inset-left, 64px));\n"
+        "  padding-right: max(64px, env(safe-area-inset-right, 64px));\n"
+        "}\n"
         '[class*="panel"] > *, [class*="card"] > *, [class*="col"] > * {\n'
         "  min-width: 0;\n"
         "  max-width: 100%;\n"
         "  overflow-wrap: break-word;\n"
         "}\n"
         '[class*="right-panel"], [class*="panel-right"], [class*="side-panel"], [class*="sidebar"] {\n'
-        "  max-width: calc(100vw - 64px);\n"
+        "  max-width: calc(100vw - 128px);\n"
         "  padding-right: 28px;\n"
         "}\n"
         ".cv5-editorial-card, .cv6-depth-card, .card, .callout-card, .info-card, aside {\n"
         "  box-sizing: border-box;\n"
         "  min-width: 0;\n"
-        "  max-width: calc(100vw - 64px);\n"
+        "  max-width: calc(100vw - 128px);\n"
+        "  max-height: calc(100vh - 104px);\n"
         "  overflow-wrap: break-word;\n"
         "  word-wrap: break-word;\n"
+        "}\n"
+        '/* Horizontal timeline / scale / badge row collision shield */\n'
+        '[class*="timeline"] [class*="label"], [class*="scale"] [class*="label"], [class*="axis"] > *, [class*="ticks"] > *, [class*="era-row"] > * {\n'
+        "  box-sizing: border-box;\n"
+        "  padding-left: 6px;\n"
+        "  padding-right: 6px;\n"
+        "}\n"
+        '[class*="timeline-labels"], [class*="scale-labels"], [class*="axis-labels"], [class*="tick-row"], [class*="meta-row"], [class*="badge-row"] {\n'
+        "  column-gap: max(12px, 0.8vw);\n"
+        "  row-gap: 6px;\n"
         "}\n"
         ".cv5-rack-fg { filter: none !important; }\n"
         "</style>"
@@ -537,8 +563,73 @@ def build_motion_theme_css(theme_id: Any = None, *, style_id: str | None = None)
 
 
 def build_motion_theme_override_style(theme_id: Any = None) -> str:
-    """Returns `<style id="cinema-theme-override" ...>` with theme tokens + v4.9.4 right-edge overflow shield."""
+    """Returns `<style id="cinema-theme-override" ...>` with theme tokens + v4.9.6 4-edge safe-box shield."""
     return build_motion_theme_css(theme_id, style_id="cinema-theme-override")
+
+
+_EXCESSIVE_SCALE_RE = re.compile(
+    r"(\bscale(?:3d|X|Y)?\s*\(\s*)(\d+(?:\.\d+)?)(\s*(?:,\s*\d+(?:\.\d+)?)*\s*\))",
+    flags=re.IGNORECASE,
+)
+_EXCESSIVE_ROTATE_3D_RE = re.compile(
+    r"(\brotate(?:X|Y)\s*\(\s*)(-?\d+(?:\.\d+)?)(\s*deg\s*\))",
+    flags=re.IGNORECASE,
+)
+
+
+def _clamp_excessive_3d_tilt_and_scale(html_text: str) -> str:
+    """
+    v4.9.6: Caps extreme foreground CSS scale(>1.05) and 3D tilt(|rotateX/Y|>6deg) on
+    non-background rules so headers/cards never fly past y=0 or viewport edges.
+    Preserves background/backdrop/ambient photo layers untouched.
+    """
+    lines = html_text.splitlines(keepends=True)
+    out_lines: list[str] = []
+    for idx, line in enumerate(lines):
+        if not re.search(r"scale|rotate[XY]", line, flags=re.IGNORECASE):
+            out_lines.append(line)
+            continue
+        raw_ctx = (
+            (lines[idx - 2] if idx >= 2 else "")
+            + " "
+            + (lines[idx - 1] if idx >= 1 else "")
+            + " "
+            + line
+        )
+        # Keep only the current CSS rule block (never let a preceding closed rule bleed in)
+        last_close = raw_ctx.rfind("}", 0, max(0, len(raw_ctx) - len(line)))
+        ctx = raw_ctx[last_close + 1 :] if last_close >= 0 else raw_ctx
+        if _AMBIENT_BLUR_EXEMPT_RE.search(ctx) or re.search(
+            r"backdrop|photo-bg|bg-layer|bg-img|bg-media|bg-wrap|background-(?:layer|img|wrap|photo)|canvas|grain|vignette|ken-burns|parallax-bg",
+            ctx,
+            flags=re.IGNORECASE,
+        ):
+            out_lines.append(line)
+            continue
+
+        def _cap_scale(m: re.Match[str]) -> str:
+            try:
+                val = float(m.group(2))
+            except ValueError:
+                return m.group(0)
+            if val > 1.045:
+                return f"{m.group(1)}1.04{m.group(3)}"
+            return m.group(0)
+
+        def _cap_rot(m: re.Match[str]) -> str:
+            try:
+                deg = float(m.group(2))
+            except ValueError:
+                return m.group(0)
+            if abs(deg) > 6.0:
+                clamped = 6.0 if deg > 0 else -6.0
+                return f"{m.group(1)}{clamped:g}{m.group(3)}"
+            return m.group(0)
+
+        updated = _EXCESSIVE_SCALE_RE.sub(_cap_scale, line)
+        updated = _EXCESSIVE_ROTATE_3D_RE.sub(_cap_rot, updated)
+        out_lines.append(updated)
+    return "".join(out_lines)
 
 
 def _sharpen_heavy_entrance_blur(html_text: str) -> str:
@@ -717,8 +808,9 @@ def retheme_and_sharpen_custom_html(
 
         out = _RGB_CALL_RE.sub(_repl_rgb, out)
 
-    # Sharpen heavy entrance blur(>4px) -> 0px
+    # Sharpen heavy entrance blur(>4px) -> 0px & cap excessive 3D tilt/scale
     out = _sharpen_heavy_entrance_blur(out)
+    out = _clamp_excessive_3d_tilt_and_scale(out)
 
     # Inject `<style id="cinema-theme-override">` with full theme variables + v4.9.4 overflow shield
     override_style = build_motion_theme_override_style(target_id)

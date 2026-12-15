@@ -45,7 +45,18 @@ import {
   filterSrtContentAgainstMotionScenes,
   type SubtitleOverlapSceneLike,
 } from './src/utils/subtitleOverlapShield.ts';
-import { readJsonWithRetry, withProjectTimelineLock, writeJsonFileAtomic } from './server/timelineIo.ts';
+import {
+  persistMotionBackdropChangeAtomic,
+  readJsonWithRetry,
+  withProjectTimelineLock,
+  writeJsonFileAtomic,
+} from './server/timelineIo.ts';
+import {
+  DEFAULT_VISUAL_MOOD_PRESET,
+  isValidVisualMoodPreset,
+  resolveVisualMoodPreset,
+  type VisualMoodPreset,
+} from './src/utils/visualMood.ts';
 import {
   computeBufferFingerprint,
   computeMediaFileFingerprint,
@@ -14409,6 +14420,7 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
               sc.filename = renderedMatch.renderedPath;
               sc.videoClips = renderedMatch.videoClips;
               sc.status = renderedMatch.status;
+              delete sc.staleMotionBackdrop;
               changed = true;
             }
           }
@@ -25727,6 +25739,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
             sc.filename = renderedMatch.renderedPath;
             sc.videoClips = renderedMatch.videoClips;
             sc.status = renderedMatch.status;
+            delete sc.staleMotionBackdrop;
             changed = true;
           }
         }
@@ -26389,16 +26402,22 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
       if (rawText === null) {
         let projectBrandThemeId: MotionThemeId | undefined;
+        let projectBrandMoodPreset: VisualMoodPreset | undefined;
         try {
           const brandRes = await readProjectBrandConfig(BRAND_STORE_CTX, rawSlug);
           if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
             projectBrandThemeId = brandRes.config.motionThemeId;
+          }
+          if (isValidVisualMoodPreset(brandRes.config?.visualMoodPreset)) {
+            projectBrandMoodPreset = brandRes.config.visualMoodPreset;
           }
         } catch {
           // ignore unreadable project brand config
         }
         const resolvedThemeId: MotionThemeId =
           projectBrandThemeId ?? suggestMotionThemeForProject(rawSlug);
+        const resolvedMoodPreset: VisualMoodPreset =
+          projectBrandMoodPreset ?? DEFAULT_VISUAL_MOOD_PRESET;
         res.json({
           ok: true,
           projectSlug: rawSlug,
@@ -26410,6 +26429,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           detectedAudioFile,
           hasServerAudio: Boolean(detectedAudioFile),
           motionThemeId: resolvedThemeId,
+          visualMoodPreset: resolvedMoodPreset,
           selectiveSubtitles: diskSelectiveSubtitles,
           dialogueSubtitles: diskSelectiveSubtitles,
           hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
@@ -26577,7 +26597,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
               resolvedFilename,
               1000
             );
-            staleMotionBackdrop = staleRes.stale;
+            staleMotionBackdrop =
+              staleRes.stale || Boolean((sc as { staleMotionBackdrop?: boolean }).staleMotionBackdrop);
+          } else if (Boolean((sc as { staleMotionBackdrop?: boolean }).staleMotionBackdrop)) {
+            staleMotionBackdrop = true;
           }
         } else if (mediaType === 'stock_video') {
           const validClips: typeof resolvedClips = [];
@@ -26634,10 +26657,14 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
 
       let projectBrandThemeId: MotionThemeId | undefined;
+      let projectBrandMoodPreset: VisualMoodPreset | undefined;
       try {
         const brandRes = await readProjectBrandConfig(BRAND_STORE_CTX, rawSlug);
         if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
           projectBrandThemeId = brandRes.config.motionThemeId;
+        }
+        if (isValidVisualMoodPreset(brandRes.config?.visualMoodPreset)) {
+          projectBrandMoodPreset = brandRes.config.visualMoodPreset;
         }
       } catch {
         // ignore unreadable project brand config
@@ -26646,6 +26673,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const resolvedThemeId: MotionThemeId = isValidMotionThemeId(tlRecord.motionThemeId)
         ? tlRecord.motionThemeId
         : projectBrandThemeId ?? resolveProjectMotionThemeId(tlRecord, rawSlug);
+      const resolvedMoodPreset: VisualMoodPreset = isValidVisualMoodPreset(tlRecord.visualMoodPreset)
+        ? tlRecord.visualMoodPreset
+        : projectBrandMoodPreset ?? DEFAULT_VISUAL_MOOD_PRESET;
 
       // v4.9.3: Auto-hydrate selective subtitles from projects/<slug>/subtitles.srt on disk when timeline has none
       const tlSelective = Array.isArray(tlRecord.selectiveSubtitles)
@@ -26683,6 +26713,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         detectedAudioFile: resolvedAudioFile,
         hasServerAudio: Boolean(resolvedAudioFile),
         motionThemeId: resolvedThemeId,
+        visualMoodPreset: resolvedMoodPreset,
         selectiveSubtitles: resolvedSelectiveSubtitles,
         dialogueSubtitles: resolvedSelectiveSubtitles,
         hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
@@ -26790,6 +26821,116 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Proje broadcast teması kaydedilemedi.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.9.6: Proje bazlı Görsel Ruh Hali (Visual Mood Preset) — proje-izole brand_config.json + atomik timeline.json
+  app.post('/api/projects/:slug/visual-mood', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as { visualMoodPreset?: unknown };
+      const rawMood = typeof body.visualMoodPreset === 'string' ? body.visualMoodPreset.trim() : '';
+      if (!isValidVisualMoodPreset(rawMood)) {
+        res.status(400).json({
+          error: `Geçersiz görsel ruh hali modu: '${rawMood || '(boş)'}'.`,
+        });
+        return;
+      }
+      const visualMoodPreset: VisualMoodPreset = resolveVisualMoodPreset(rawMood);
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+      await fsp.mkdir(projectDir, { recursive: true });
+
+      // 1) Proje-izole brand_config.json içine yaz (global marka dosyasını ASLA etkilemez)
+      await patchProjectBrandConfig(BRAND_STORE_CTX, rawSlug, { visualMoodPreset });
+
+      // 2) Eğer timeline.json varsa atomik olarak visualMoodPreset kaydet
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      let updatedTimeline = false;
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        await withProjectTimelineLock(rawSlug, async () => {
+          const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+          freshTimeline.visualMoodPreset = visualMoodPreset;
+          await writeJsonFileAtomic(timelinePath, freshTimeline);
+        });
+        updatedTimeline = true;
+      }
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        visualMoodPreset,
+        updatedTimeline,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Proje görsel ruh hali kaydedilemedi.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v4.9.6: Animasyon arka plan (backdrop) değişiminde 0-ekstra-buton atomik timeline.json kaydı + anında bayat işareti
+  app.post('/api/projects/:slug/scenes/:sceneId/motion-backdrop', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      const rawSceneId = String(req.params.sceneId || '').trim();
+      if (!isValidProjectSlug(rawSlug) || !rawSceneId) {
+        res.status(400).json({ error: 'Geçersiz proje veya sahne kimliği.' });
+        return;
+      }
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      if (!timelinePath || !fs.existsSync(timelinePath)) {
+        res.json({
+          ok: true,
+          projectSlug: rawSlug,
+          updated: false,
+          staleMotionBackdrop: true,
+          previousBackdropPath: null,
+          nextBackdropPath: null,
+          backdropChanged: true,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        orderNumber?: unknown;
+        motionSpec?: Record<string, unknown>;
+      };
+      if (!body.motionSpec || typeof body.motionSpec !== 'object') {
+        res.status(400).json({ error: 'Geçerli motionSpec verisi gerekli.' });
+        return;
+      }
+
+      const result = await persistMotionBackdropChangeAtomic({
+        projectSlug: rawSlug,
+        timelinePath,
+        sceneId: rawSceneId,
+        orderNumber: typeof body.orderNumber === 'number' ? body.orderNumber : undefined,
+        motionSpec: body.motionSpec,
+      });
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        ...result,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Animasyon arka planı kaydedilemedi.';
       res.status(500).json({ error: msg });
     }
   });

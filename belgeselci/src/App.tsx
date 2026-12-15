@@ -36,8 +36,14 @@ import {
   TimingPlanEntry,
   TranscriptSegment,
   UploadedImage,
+  VisualMoodPreset,
   WizardStep,
 } from './types/editor';
+import {
+  DEFAULT_VISUAL_MOOD_PRESET,
+  isValidVisualMoodPreset,
+  resolveVisualMoodPreset,
+} from './utils/visualMood';
 import {
   dialogueEntriesToSegments,
   parseChapterTitlesFile,
@@ -93,6 +99,7 @@ import {
   RetryNotice,
   saveProjectAudio,
   saveProjectTimeline,
+  saveProjectVisualMoodApi,
   saveStudioDefaults,
   SyncedTimelineSceneInfo,
   TranscribeProgress,
@@ -788,6 +795,9 @@ export default function App() {
     }
     return suggestMotionThemeForProject(saved?.projectSlug || '', saved?.audioFileName || '');
   });
+  const [visualMoodPreset, setVisualMoodPreset] = useState<VisualMoodPreset>(() =>
+    resolveVisualMoodPreset(saved?.visualMoodPreset)
+  );
   const [audioFileName, setAudioFileName] = useState<string>(
     hasSavedTimeline ? saved?.audioFileName || '' : ''
   );
@@ -1279,6 +1289,7 @@ export default function App() {
         scenes,
         sfxTrack,
         motionThemeId,
+        visualMoodPreset,
         settings,
       };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -1309,6 +1320,7 @@ export default function App() {
     scenes,
     sfxTrack,
     motionThemeId,
+    visualMoodPreset,
     settings,
   ]);
 
@@ -1359,6 +1371,9 @@ export default function App() {
         setHasServerAudio(diskHasAudio);
         if (isValidMotionThemeId(res.motionThemeId)) {
           setMotionThemeId(res.motionThemeId);
+        }
+        if (isValidVisualMoodPreset(res.visualMoodPreset)) {
+          setVisualMoodPreset(res.visualMoodPreset);
         }
         const diskSelective =
           Array.isArray(res.selectiveSubtitles) && res.selectiveSubtitles.length > 0
@@ -2558,12 +2573,20 @@ export default function App() {
           : isValidMotionThemeId(snap.session?.motionThemeId)
             ? snap.session.motionThemeId
             : suggestMotionThemeForProject(targetSlug, detectedAudio);
+      const nextVisualMoodPreset: VisualMoodPreset = isValidVisualMoodPreset(diskRes.visualMoodPreset)
+        ? diskRes.visualMoodPreset
+        : isValidVisualMoodPreset(tl?.visualMoodPreset)
+          ? (tl?.visualMoodPreset as VisualMoodPreset)
+          : isValidVisualMoodPreset(snap.session?.visualMoodPreset)
+            ? snap.session.visualMoodPreset
+            : DEFAULT_VISUAL_MOOD_PRESET;
       setAudioFile(null);
       setAudioObjectUrl(nextAudioUrl);
       setAudioFileName(detectedAudio);
       setHasServerAudio(diskHasAudio);
       setProjectAudioStatus(diskHasAudio ? 'found' : 'missing');
       setMotionThemeId(nextThemeId);
+      setVisualMoodPreset(nextVisualMoodPreset);
       setTotalAudioDuration(nextTotalDuration);
       setImages([]);
       setSrtFileName('');
@@ -3014,7 +3037,6 @@ export default function App() {
       setSelectiveSubtitles(converted);
       setSelectiveSrtFileName(file.name);
       setSubtitleSourceMode('selective');
-      setKineticSubtitleMode('off');
       setBurnSubtitles(true);
     } catch {
       setErrorMessage('Seçme altyazı dosyası okunamadı.');
@@ -3023,16 +3045,10 @@ export default function App() {
 
   const handleToggleClassicSubtitles = (enabled: boolean) => {
     setBurnSubtitles(enabled);
-    if (enabled) {
-      setKineticSubtitleMode('off');
-    }
   };
 
   const handleChangeKineticSubtitleMode = (mode: KineticSubtitleMode) => {
     setKineticSubtitleMode(mode);
-    if (mode !== 'off') {
-      setBurnSubtitles(false);
-    }
   };
 
   const handleClearSelectiveSrt = () => {
@@ -3815,6 +3831,14 @@ export default function App() {
               setActiveView('transcribe');
             }}
             onOpenScriptArchitect={() => setScriptArchitectOpen(true)}
+            visualMoodPreset={visualMoodPreset}
+            onChangeVisualMoodPreset={(nextMood) => {
+              setVisualMoodPreset(nextMood);
+              const slug = projectSlug.trim();
+              if (slug) {
+                void saveProjectVisualMoodApi(slug, nextMood).catch(() => undefined);
+              }
+            }}
           />
         )}
 
@@ -3824,6 +3848,14 @@ export default function App() {
             projectSlug={projectSlug}
             motionThemeId={motionThemeId}
             onChangeMotionThemeId={setMotionThemeId}
+            visualMoodPreset={visualMoodPreset}
+            onChangeVisualMoodPreset={(nextMood) => {
+              setVisualMoodPreset(nextMood);
+              const slug = projectSlug.trim();
+              if (slug) {
+                void saveProjectVisualMoodApi(slug, nextMood).catch(() => undefined);
+              }
+            }}
             onChangeChapterTitles={setChapterTitles}
             audioFileName={audioFileName}
             audioObjectUrl={audioObjectUrl}
@@ -3918,6 +3950,8 @@ export default function App() {
             sfxTrack={sfxTrack}
             studioFlow={studioFlow}
             studioDefaults={studioDefaults}
+            motionThemeId={motionThemeId}
+            visualMoodPreset={visualMoodPreset}
             onPatchStudioDefaults={scheduleSaveStudioDefaults}
             onEnsureProjectSlug={handleEnsureProjectSlug}
             onReattachAudio={handleReattachAudio}

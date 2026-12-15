@@ -4728,6 +4728,9 @@ def _format_srt_ms(total_ms: int, sep: str = ",") -> str:
     return f"{sh:02d}:{sm:02d}:{ssec:02d}{sep}{sms:03d}"
 
 
+ASS_SHIFTED_MARKER = "; Belgesel-Timeline-Shifted: 1"
+
+
 def shift_ass_timestamps(
     ass_content: str,
     offset_sec: float = 0.0,
@@ -4737,15 +4740,23 @@ def shift_ass_timestamps(
 ) -> str:
     """
     Shifts Dialogue Start/End timestamps in an ASS document with integer centisecond
-    precision (0.00s drift). Preserves hour zero-padding.
-    When `timeline_mapper` is supplied (v4.2-C):
-      - `mode="narration"` (kinetic subtitles): shifts by intro + every chapter pause <= start,
-        clamping end before any subsequent insertion boundary.
+    precision (0.00s drift). Preserves hour zero-padding and enforces single-source-of-truth
+    idempotency (never double-shifts an already-shifted ASS file).
+    When `timeline_mapper` is supplied (v4.2-C / v4.9.6):
+      - `mode="narration"` (kinetic subtitles): shifts by intro + every chapter pause <= start.
+        If a narration cue (e.g. Layer-0 `KineticCapsule`) straddles a snapped insertion boundary
+        `ev_t`, cleanly splits it around the pause (or shifts tiny <0.12s leading slivers past `ev_t`)
+        so capsules and word pills stay locked within ±0.01s of the voiceover!
       - `mode="chapter_card"` (`chapters.ass`): starts each chapter card at the EXACT beginning
-        of its breathing window (all prior additions included, excluding its own `+P`) and keeps
-        the card gracefully visible across the full breathing window `P`.
+        of its breathing window (or end when spoken-aligned).
     When `timeline_mapper` is None, falls back to legacy `(offset_sec, shift_after_sec)`.
     """
+    if not ass_content:
+        return ass_content
+    # v4.9.6 Single-Source-of-Truth guard: prevent accidental double-offsetting
+    if ASS_SHIFTED_MARKER in ass_content:
+        return ass_content
+
     if timeline_mapper is None:
         offset_cs = int(round(float(offset_sec) * 100.0))
         if offset_cs == 0:
@@ -4757,16 +4768,35 @@ def shift_ass_timestamps(
         offset_cs = 0
         thresh_cs = None
 
-    dlg_re = re.compile(
-        r"^(Dialogue:\s*[^,]+,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(\s*,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(,)",
-        flags=re.MULTILINE,
+    dlg_line_re = re.compile(
+        r"^(Dialogue:\s*[^,]+,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(\s*,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(,.*)$"
     )
 
-    def _repl(m: re.Match[str]) -> str:
+    out_lines: list[str] = []
+    for raw_line in ass_content.splitlines(keepends=True):
+        eol = ""
+        if raw_line.endswith("\r\n"):
+            eol = "\r\n"
+            line = raw_line[:-2]
+        elif raw_line.endswith("\n"):
+            eol = "\n"
+            line = raw_line[:-1]
+        else:
+            line = raw_line
+
+        m = dlg_line_re.match(line)
+        if not m:
+            out_lines.append(raw_line)
+            continue
+
         s_h_raw = m.group(2)
         e_h_raw = m.group(7)
         raw_s_cs = (int(s_h_raw) * 3600 + int(m.group(3)) * 60 + int(m.group(4))) * 100 + int(m.group(5))
         raw_e_cs = (int(e_h_raw) * 3600 + int(m.group(8)) * 60 + int(m.group(9))) * 100 + int(m.group(10))
+        prefix = m.group(1)
+        sep = m.group(6)
+        tail = m.group(11)
+
         if timeline_mapper is not None:
             raw_s_sec = raw_s_cs / 100.0
             raw_e_sec = raw_e_cs / 100.0
@@ -4775,7 +4805,6 @@ def shift_ass_timestamps(
                 g_s, own_pause = timeline_mapper.map_chapter_card(raw_s_sec)
                 orig_dur = max(0.1, raw_e_sec - raw_s_sec)
                 if matched_ch_ev is not None and matched_ch_ev.get("spoken_aligned"):
-                    # v4.4-A: Spoken-aligned chapter title card opens right as pause finishes (heading read)
                     g_e = g_s + orig_dur
                     next_ch = timeline_mapper.next_chapter_global_start(g_s)
                     if next_ch is not None and g_e > next_ch - 0.1:
@@ -4789,10 +4818,58 @@ def shift_ass_timestamps(
                 else:
                     _, g_e_clamped = timeline_mapper.map_narration_interval(raw_s_sec, raw_e_sec)
                     g_e = max(g_s + 0.1, g_e_clamped)
+                s_cs = int(round(g_s * 100.0))
+                e_cs = int(round(g_e * 100.0))
+                out_lines.append(
+                    f"{prefix}{_format_ass_cs(s_cs, hour_digits=len(s_h_raw))}"
+                    f"{sep}{_format_ass_cs(e_cs, hour_digits=len(e_h_raw))}{tail}{eol}"
+                )
             else:
-                g_s, g_e = timeline_mapper.map_narration_interval(raw_s_sec, raw_e_sec)
-            s_cs = int(round(g_s * 100.0))
-            e_cs = int(round(g_e * 100.0))
+                # v4.9.6: Handle narration cues cleanly even if a cue (e.g. KineticCapsule)
+                # straddles a snapped insertion event `ev["orig_t"]`.
+                crossing_ev = None
+                for ev in timeline_mapper.events:
+                    ev_t = float(ev["orig_t"])
+                    if ev_t > 1e-6 and (raw_s_sec + 1e-4) < ev_t < (raw_e_sec - 1e-4):
+                        crossing_ev = ev
+                        break
+
+                if crossing_ev is not None:
+                    ev_t = float(crossing_ev["orig_t"])
+                    pre_dur = ev_t - raw_s_sec
+                    post_dur = raw_e_sec - ev_t
+                    if pre_dur < 0.12:
+                        # Tiny leading sliver before pause -> place full event cleanly right after pause
+                        g_s_post = timeline_mapper.map_narration(ev_t)
+                        g_e_post = g_s_post + max(0.05, raw_e_sec - raw_s_sec)
+                        out_lines.append(
+                            f"{prefix}{_format_ass_cs(int(round(g_s_post * 100.0)), hour_digits=len(s_h_raw))}"
+                            f"{sep}{_format_ass_cs(int(round(g_e_post * 100.0)), hour_digits=len(e_h_raw))}{tail}{eol}"
+                        )
+                    elif post_dur >= 0.12:
+                        # Split across insertion boundary so both halves stay locked to narrator audio
+                        g_s1, g_e1 = timeline_mapper.map_narration_interval(raw_s_sec, ev_t)
+                        g_s2, g_e2 = timeline_mapper.map_narration_interval(ev_t, raw_e_sec)
+                        out_lines.append(
+                            f"{prefix}{_format_ass_cs(int(round(g_s1 * 100.0)), hour_digits=len(s_h_raw))}"
+                            f"{sep}{_format_ass_cs(int(round(g_e1 * 100.0)), hour_digits=len(e_h_raw))}{tail}{eol}"
+                        )
+                        out_lines.append(
+                            f"{prefix}{_format_ass_cs(int(round(g_s2 * 100.0)), hour_digits=len(s_h_raw))}"
+                            f"{sep}{_format_ass_cs(int(round(g_e2 * 100.0)), hour_digits=len(e_h_raw))}{tail}{eol}"
+                        )
+                    else:
+                        g_s, g_e = timeline_mapper.map_narration_interval(raw_s_sec, raw_e_sec)
+                        out_lines.append(
+                            f"{prefix}{_format_ass_cs(int(round(g_s * 100.0)), hour_digits=len(s_h_raw))}"
+                            f"{sep}{_format_ass_cs(int(round(g_e * 100.0)), hour_digits=len(e_h_raw))}{tail}{eol}"
+                        )
+                else:
+                    g_s, g_e = timeline_mapper.map_narration_interval(raw_s_sec, raw_e_sec)
+                    out_lines.append(
+                        f"{prefix}{_format_ass_cs(int(round(g_s * 100.0)), hour_digits=len(s_h_raw))}"
+                        f"{sep}{_format_ass_cs(int(round(g_e * 100.0)), hour_digits=len(e_h_raw))}{tail}{eol}"
+                    )
         else:
             if thresh_cs is not None and raw_s_cs < thresh_cs:
                 s_cs = raw_s_cs
@@ -4800,11 +4877,18 @@ def shift_ass_timestamps(
             else:
                 s_cs = raw_s_cs + offset_cs
                 e_cs = raw_e_cs + offset_cs
-        s_str = _format_ass_cs(s_cs, hour_digits=len(s_h_raw))
-        e_str = _format_ass_cs(e_cs, hour_digits=len(e_h_raw))
-        return f"{m.group(1)}{s_str}{m.group(6)}{e_str}{m.group(11)}"
+            out_lines.append(
+                f"{prefix}{_format_ass_cs(s_cs, hour_digits=len(s_h_raw))}"
+                f"{sep}{_format_ass_cs(e_cs, hour_digits=len(e_h_raw))}{tail}{eol}"
+            )
 
-    return dlg_re.sub(_repl, ass_content)
+    shifted_text = "".join(out_lines)
+    # Stamp single-source-of-truth idempotency marker inside [Script Info] (or top)
+    if "[Script Info]" in shifted_text:
+        shifted_text = shifted_text.replace("[Script Info]\n", f"[Script Info]\n{ASS_SHIFTED_MARKER}\n", 1)
+    else:
+        shifted_text = f"{ASS_SHIFTED_MARKER}\n{shifted_text}"
+    return shifted_text
 
 
 def shift_srt_timestamps(
@@ -5538,7 +5622,33 @@ def resolve_asset_path(raw_path: str, base_dir: Path, extra_search_dirs: list[Pa
     return candidate
 
 
+def is_motion_or_custom_html_scene(sc: dict | None) -> bool:
+    """
+    Belgesel Stüdyosu v4.9.6: True when a scene is a rendered motion_graphic or custom_html
+    animation whose internal 1080p camera & safe-box framing MUST NEVER receive extra zoom,
+    zoom_breathe, orbit_drift, or Ken Burns.
+    """
+    if not isinstance(sc, dict):
+        return False
+    mt = str(sc.get("mediaType") or sc.get("media_type") or "").strip().lower()
+    if mt in ("motion_graphic", "custom_html"):
+        return True
+    ms = sc.get("motionSpec")
+    if isinstance(ms, dict):
+        tpl = str(ms.get("template") or "").strip().lower()
+        if tpl == "custom_html" or bool(str(ms.get("customHtmlPath") or "").strip()):
+            return True
+    raw = sc.get("raw")
+    if isinstance(raw, dict):
+        raw_mt = str(raw.get("mediaType") or "").strip().lower()
+        if raw_mt in ("motion_graphic", "custom_html"):
+            return True
+    return False
+
+
 def resolve_camera_motion(sc: dict) -> str:
+    if is_motion_or_custom_html_scene(sc):
+        return "static_hold"
     raw = str(sc.get("cameraMotion") or "").strip().lower()
     if raw in VALID_CAMERA_MOTIONS:
         return raw
@@ -5569,6 +5679,8 @@ def compute_camera_endpoints(
     Returns ((z_start, cx_start, cy_start), (z_end, cx_end, cy_end)) for a full scene clip
     of duration l_sec. All camera motions stay strictly inside [0, W] x [0, H] at every frame.
     """
+    if motion == "static_hold":
+        return ((1.0, 0.5, 0.5), (1.0, 0.5, 0.5))
     eff_speed = resolve_effective_zoom_speed(zoom_speed)
     max_scale = min(1.0 + l_sec * eff_speed, 2.0)
     pan_scale = max(min(1.35, max_scale), min(1.22, 1.10 + l_sec * eff_speed * 0.55))
@@ -5695,6 +5807,9 @@ def assign_photo_camera_motions(
     compound_count = 0
 
     for idx, ps in enumerate(parsed_scenes):
+        if is_motion_or_custom_html_scene(ps):
+            ps["camera_motion"] = "static_hold"
+            continue
         if ps.get("is_video"):
             continue
         photo_total += 1
@@ -6109,6 +6224,228 @@ def _compute_subpixel_crop_rect(
     return (x0, y0, crop_w, crop_h)
 
 
+VALID_VISUAL_MOOD_PRESETS: tuple[str, ...] = (
+    "neutral",
+    "cinematic_dim",
+    "dark_ominous",
+    "bright_archive",
+)
+VALID_SCENE_LIGHTING_MOODS: tuple[str, ...] = (
+    "auto",
+    "none",
+    "tragic_dim",
+    "dark_ominous",
+    "divine_glow",
+)
+
+_MOOD_DIVINE_GLOW_RE = re.compile(
+    r"(?:\bvahiy\b|\bmelek(?:ler|i|in)?\b|\bgökten\s+emir\b|\bgokten\s+emir\b|\bgök(?:ler)?\s+yarıldı\b|"
+    r"\bilahi\s+(?:ışık|isik|nur|emir|ses)\b|\bmucize(?:vi)?\b|\bkutsal\s+(?:ışık|isik)\b|"
+    r"\bpeygamber(?:e|in)?\s+(?:gelen|inen)\b|\bdivine\s+(?:light|command|voice|glow)\b|"
+    r"\bheavenly\s+light\b|\barchangel\b|\bangelic\b|\brevelation\b|\bcelestial\s+ray)",
+    re.IGNORECASE,
+)
+_MOOD_TRAGIC_DIM_RE = re.compile(
+    r"(?:\bkurban\s+(?:ed|edil|sunu|tören|toren|ayin|bıçağ|bicag|ateş|ates|çocuk|cocuk|insan)\w*|"
+    r"\b(?:çocuk|cocuk)\s+kurban|\byas\s+(?:tut|içinde|icinde|günü|gunu)\w*|\bkatliam\b|\bsoykırım\b|\bsoykirim\b|"
+    r"\bidam\b|\bağır\s+bedel\b|\bagir\s+bedel\b|\bacı\s+karar\b|\baci\s+karar\b|\bölüm\s+sessizliği\b|"
+    r"\bchild\s+sacrifice\b|\bhuman\s+sacrifice\b|\bsacrificial\s+altar\b|\btragedy\b|\bmourning\b|\bslaughter\b|\bexecution\b)",
+    re.IGNORECASE,
+)
+_MOOD_DARK_OMINOUS_RE = re.compile(
+    r"(?:\blanet(?:li|lenmiş|lenmis)?\b|\bkaranlık\s+(?:ayin|ritüel|rituel|güç|guc|tarikat|dönem|donem|gölge|golge)\w*|"
+    r"\buğursuz\b|\bugursuz\b|\bdehşet(?:e|in)?\b|\bdehset(?:e|in)?\b|\byeraltı\s+(?:dünyası|dunyasi|tanrısı|tanrisi|tapınağı|tapinagi)\b|"
+    r"\bşeytani\b|\bseytani\b|\bkanlı\s+ayin\b|\bkanli\s+ayin\b|\bgölge\s+komplo\b|"
+    r"\bominous\b|\bdark\s+ritual\b|\bcursed\b|\bunderworld\b|\bblood\s+ritual\b|\babysmal\b|\bdread\b)",
+    re.IGNORECASE,
+)
+
+
+def resolve_visual_mood_preset(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    if val in VALID_VISUAL_MOOD_PRESETS:
+        return val
+    return "neutral"
+
+
+def resolve_scene_lighting_mood_input(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    if val in VALID_SCENE_LIGHTING_MOODS:
+        return val
+    return "auto"
+
+
+def is_scene_exempt_from_mood_grade(scene: dict | None) -> bool:
+    if not isinstance(scene, dict):
+        return True
+    if scene.get("is_brand"):
+        return True
+    raw_sc = scene.get("raw") if isinstance(scene.get("raw"), dict) else scene
+    fit_strat = str(scene.get("fit_strategy") or raw_sc.get("fit_strategy") or "").strip().lower()
+    if fit_strat in ("brand_intro", "brand_outro"):
+        return True
+    if is_motion_or_custom_html_scene(raw_sc):
+        return True
+    mt = str(scene.get("media_type") or raw_sc.get("mediaType") or "").strip().lower()
+    if mt in ("motion_graphic", "custom_html"):
+        return True
+    return False
+
+
+def classify_auto_scene_lighting_mood(scene: dict | None) -> str:
+    if not isinstance(scene, dict) or is_scene_exempt_from_mood_grade(scene):
+        return "none"
+    raw_sc = scene.get("raw") if isinstance(scene.get("raw"), dict) else scene
+    parts = [
+        str(raw_sc.get("cleanTitle") or raw_sc.get("title") or ""),
+        str(raw_sc.get("matchedExcerpt") or raw_sc.get("narration") or ""),
+        str(raw_sc.get("imagePrompt") or ""),
+    ]
+    haystack = " ".join(p.strip() for p in parts if p and p.strip())[:1400]
+    if not haystack:
+        return "none"
+    if _MOOD_DIVINE_GLOW_RE.search(haystack):
+        return "divine_glow"
+    if _MOOD_TRAGIC_DIM_RE.search(haystack):
+        return "tragic_dim"
+    if _MOOD_DARK_OMINOUS_RE.search(haystack):
+        return "dark_ominous"
+    return "none"
+
+
+def resolve_scene_mood_grade(
+    visual_mood_preset: object,
+    scene: dict | None,
+) -> dict:
+    """
+    v4.9.6: 1:1 Python mirror of `resolveEffectiveSceneMoodGrade` in `belgeselci/src/utils/visualMood.ts`.
+    Strictly exempts `motion_graphic`, `custom_html`, and brand intro/outro clips.
+    """
+    preset = resolve_visual_mood_preset(visual_mood_preset)
+    raw_sc = scene.get("raw") if isinstance(scene, dict) and isinstance(scene.get("raw"), dict) else (scene or {})
+    requested = resolve_scene_lighting_mood_input(
+        raw_sc.get("lightingMood") if isinstance(raw_sc, dict) else None
+    )
+    if is_scene_exempt_from_mood_grade(scene):
+        return {
+            "exempt": True,
+            "visual_mood_preset": preset,
+            "requested_lighting_mood": requested,
+            "effective_lighting_mood": "none",
+            "eq_brightness": 0.0,
+            "eq_contrast": 1.0,
+            "eq_saturation": 1.0,
+            "vignette_angle": None,
+            "vignette_center": None,
+            "colorbalance": None,
+            "ffmpeg_filter": "",
+        }
+
+    effective = classify_auto_scene_lighting_mood(scene) if requested == "auto" else requested
+
+    eq_brightness = 0.0
+    eq_contrast = 1.0
+    eq_saturation = 1.0
+    vignette_strength = 0.0
+    warm_lift = 0.0
+    divine_glow = 0.0
+
+    # 1) Project-level atmosphere preset
+    if preset == "cinematic_dim":
+        eq_brightness -= 0.055
+        eq_contrast += 0.06
+        eq_saturation -= 0.08
+        vignette_strength = max(vignette_strength, 0.34)
+    elif preset == "dark_ominous":
+        eq_brightness -= 0.11
+        eq_contrast += 0.12
+        eq_saturation -= 0.20
+        vignette_strength = max(vignette_strength, 0.56)
+    elif preset == "bright_archive":
+        eq_brightness += 0.045
+        eq_contrast += 0.03
+        eq_saturation += 0.06
+        warm_lift = max(warm_lift, 0.35)
+
+    # 2) Scene-level emotional lighting refinement
+    if effective == "tragic_dim":
+        eq_brightness -= 0.07
+        eq_contrast += 0.05
+        eq_saturation -= 0.14
+        vignette_strength = max(vignette_strength, 0.54)
+    elif effective == "dark_ominous":
+        eq_brightness -= 0.095
+        eq_contrast += 0.08
+        eq_saturation -= 0.18
+        vignette_strength = max(vignette_strength, 0.68)
+    elif effective == "divine_glow":
+        eq_brightness += 0.04
+        eq_contrast += 0.04
+        eq_saturation += 0.05
+        eq_brightness = max(eq_brightness, -0.02)
+        vignette_strength = min(vignette_strength, 0.24)
+        divine_glow = 1.0
+
+    eq_brightness = round(max(-0.22, min(0.12, eq_brightness)), 3)
+    eq_contrast = round(max(0.85, min(1.24, eq_contrast)), 3)
+    eq_saturation = round(max(0.58, min(1.22, eq_saturation)), 3)
+
+    filters: list[str] = []
+    if (
+        abs(eq_brightness) > 0.004
+        or abs(eq_contrast - 1.0) > 0.004
+        or abs(eq_saturation - 1.0) > 0.004
+    ):
+        filters.append(
+            f"eq=brightness={eq_brightness:.3f}:contrast={eq_contrast:.3f}:saturation={eq_saturation:.3f}"
+        )
+
+    colorbalance: str | None = None
+    vignette_angle: str | None = None
+    vignette_center: str | None = None
+
+    if divine_glow > 0.0:
+        colorbalance = "colorbalance=rs=0.025:gs=0.012:bs=-0.020:rh=0.075:gh=0.045:bh=-0.030"
+        filters.append(colorbalance)
+        vignette_angle = "PI/4.2"
+        vignette_center = "x0=w/2:y0=h*0.14"
+        filters.append(f"vignette=angle={vignette_angle}:{vignette_center}:eval=init")
+    else:
+        if warm_lift > 0.0:
+            colorbalance = "colorbalance=rs=0.020:gs=0.008:bs=-0.018:rm=0.025:gm=0.010:bm=-0.018"
+            filters.append(colorbalance)
+        if vignette_strength >= 0.62:
+            vignette_angle = "PI/3.3"
+            filters.append(f"vignette=angle={vignette_angle}:eval=init")
+        elif vignette_strength >= 0.48:
+            vignette_angle = "PI/3.8"
+            filters.append(f"vignette=angle={vignette_angle}:eval=init")
+        elif vignette_strength >= 0.28:
+            vignette_angle = "PI/5.0"
+            filters.append(f"vignette=angle={vignette_angle}:eval=init")
+
+    return {
+        "exempt": False,
+        "visual_mood_preset": preset,
+        "requested_lighting_mood": requested,
+        "effective_lighting_mood": effective,
+        "eq_brightness": eq_brightness,
+        "eq_contrast": eq_contrast,
+        "eq_saturation": eq_saturation,
+        "vignette_angle": vignette_angle,
+        "vignette_center": vignette_center,
+        "colorbalance": colorbalance,
+        "ffmpeg_filter": ",".join(filters),
+    }
+
+
+def build_mood_grade_ffmpeg_filter(
+    visual_mood_preset: object,
+    scene: dict | None,
+) -> str:
+    return str(resolve_scene_mood_grade(visual_mood_preset, scene).get("ffmpeg_filter") or "")
+
+
 def render_subpixel_camera_clip(
     img_path: Path | str,
     out_path: Path | str,
@@ -6127,6 +6464,7 @@ def render_subpixel_camera_clip(
     overlay_suffix: str = "",
     atmo_fx_path: Path | None = None,
     atmo_fx_opacity: float = 0.0,
+    mood_filter: str = "",
     cwd: Path | None = None,
     backend: str | None = None,
     pose_fn=None,
@@ -6156,6 +6494,8 @@ def render_subpixel_camera_clip(
     ]
     chosen_backend = str(backend or detect_subpixel_camera_backend()).strip().lower()
 
+    mood_suffix = f",{mood_filter.strip()}" if str(mood_filter or "").strip() else ""
+
     def _build_rawpipe_ffmpeg_cmd(pix_fmt: str) -> list[str]:
         if atmo_fx_path is not None and atmo_fx_opacity > 0.001:
             phase_a = max(0, int(start_frame)) % atmosphere_fx.FX_TOTAL_FRAMES
@@ -6167,7 +6507,7 @@ def render_subpixel_camera_clip(
                 f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_opacity:.3f}:"
                 f"c1_mode=grainmerge:c1_opacity={atmo_fx_opacity:.3f}:"
                 f"c2_mode=grainmerge:c2_opacity={atmo_fx_opacity:.3f}:shortest=1"
-                f"{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
+                f"{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
             )
             return [
                 ffmpeg_bin,
@@ -6192,7 +6532,7 @@ def render_subpixel_camera_clip(
                 "-an",
                 str(out_p),
             ]
-        vf = f"setpts=N/({safe_fps}*TB){overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
+        vf = f"settb=1/30000,setpts=N/({safe_fps}*TB){mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
         return [
             ffmpeg_bin,
             "-y",
@@ -6430,7 +6770,7 @@ def render_subpixel_camera_clip(
             f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_opacity:.3f}:"
             f"c1_mode=grainmerge:c1_opacity={atmo_fx_opacity:.3f}:"
             f"c2_mode=grainmerge:c2_opacity={atmo_fx_opacity:.3f}:shortest=1"
-            f"{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
+            f"{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
         )
         cmd = [
             ffmpeg_bin,
@@ -6452,7 +6792,7 @@ def render_subpixel_camera_clip(
             str(out_p),
         ]
     else:
-        vf = f"{chain},tpad=stop_mode=clone:stop=1,setpts=N/({safe_fps}*TB){overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
+        vf = f"{chain},tpad=stop_mode=clone:stop=1,setpts=N/({safe_fps}*TB){mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -6810,15 +7150,25 @@ def prepare_video_scene(
     ]
 
     try:
-        # v4.2-G / v4.4-A: If this MP4/motion clip opens a chapter with a breathing pause,
-        # turn frame 0 into a seamless 1.04 -> 1.00 ease-out Ken Burns lead-in of exact
-        # `lead_in_frames`, landing at exact 1.000x at t = P so there is zero 1-frame jump!
+        # v4.2-G / v4.4-A / v4.9.6:
+        # - For motion_graphic / custom_html scenes: NEVER apply extra 1.04x lead-in zoom
+        #   (which slices headers/cards off the top/edges); use a pure 1.000x static frame-0 hold.
+        # - For natural stock/AI videos: seamless 1.04 -> 1.00 ease-out Ken Burns lead-in.
         content_in_lbl = "vcat"
         content_out_lbl = "vfinal"
         if lead_in_frames > 0:
             content_in_lbl = "vcontent_in"
             content_out_lbl = "vcontent_raw"
-            if use_raw_subpixel_mp4 and clip_infos:
+            if media_type == "motion_graphic" or is_motion_or_custom_html_scene(scene_meta):
+                filter_parts.append("[vcat]split=2[vlead_src][vcontent_in]")
+                pad_lead = max(0, lead_in_frames - 1)
+                filter_parts.append(
+                    f"[vlead_src]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS,"
+                    f"tpad=stop_mode=clone:stop={pad_lead},"
+                    f"trim=start_frame=0:end_frame={lead_in_frames},"
+                    f"setpts=N/({fps}*TB),setsar=1,format=yuv420p[vlead]"
+                )
+            elif use_raw_subpixel_mp4 and clip_infos:
                 lead_png = prep_out.with_suffix(".lead0.png")
                 lead_mp4 = prep_out.with_suffix(".lead_subpx.mp4")
                 temp_subpx_files.extend([lead_png, lead_mp4])
@@ -7089,6 +7439,11 @@ def render_segment_job(
     subpixel_backend = detect_subpixel_camera_backend()
     use_raw_subpixel = subpixel_backend in ("cv2", "pil")
 
+    a_mood_filter = str(job.get("a_mood_filter") or "").strip()
+    b_mood_filter = str(job.get("b_mood_filter") or "").strip()
+    a_mood_suffix = f",{a_mood_filter}" if a_mood_filter else ""
+    b_mood_suffix = f",{b_mood_filter}" if b_mood_filter else ""
+
     if kind == "body":
         if not job["a_is_video"] and use_raw_subpixel:
             render_subpixel_camera_clip(
@@ -7107,6 +7462,7 @@ def render_segment_job(
                 overlay_suffix=overlay_suffix,
                 atmo_fx_path=job.get("a_atmo_fx_path"),
                 atmo_fx_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
+                mood_filter=a_mood_filter,
                 cwd=base_dir,
                 backend=subpixel_backend,
             )
@@ -7139,7 +7495,7 @@ def render_segment_job(
                 f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
                 f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
                 f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1"
-                f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
+                f"{a_mood_suffix}{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
             )
             cmd = [
                 ffmpeg_bin,
@@ -7163,7 +7519,7 @@ def render_segment_job(
         else:
             vf = (
                 f"{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
-                f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
+                f"{a_mood_suffix}{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
             )
             cmd = [
                 ffmpeg_bin,
@@ -7208,6 +7564,7 @@ def render_segment_job(
                     threads=threads_per_worker,
                     atmo_fx_path=job.get("a_atmo_fx_path"),
                     atmo_fx_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
+                    mood_filter=a_mood_filter,
                     cwd=base_dir,
                     backend=subpixel_backend,
                 )
@@ -7248,6 +7605,7 @@ def render_segment_job(
                     threads=threads_per_worker,
                     atmo_fx_path=job.get("b_atmo_fx_path"),
                     atmo_fx_opacity=float(job.get("b_atmo_fx_opacity") or 0.0),
+                    mood_filter=b_mood_filter,
                     cwd=base_dir,
                     backend=subpixel_backend,
                 )
@@ -7275,6 +7633,9 @@ def render_segment_job(
             next_in = 2
             fc_parts: list[str] = []
 
+            a_dissolve_mood = "" if a_is_pre_rendered_subpixel else a_mood_suffix
+            b_dissolve_mood = "" if b_is_pre_rendered_subpixel else b_mood_suffix
+
             a_fx_path = None if (job["a_is_video"] or a_is_pre_rendered_subpixel) else job.get("a_atmo_fx_path")
             a_fx_op = float(job.get("a_atmo_fx_opacity") or 0.0)
             if a_fx_path is not None and a_fx_op > 0.001:
@@ -7291,13 +7652,14 @@ def render_segment_job(
                 fc_parts.append(
                     f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
                     f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
-                    f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1,"
-                    f"settb=1/30000,fps={fps},format=yuv420p[va]"
+                    f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1"
+                    f"{a_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[va]"
                 )
                 next_in += 1
             else:
                 fc_parts.append(
-                    f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[va]"
+                    f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
+                    f"{a_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[va]"
                 )
 
             b_fx_path = None if (job["b_is_video"] or b_is_pre_rendered_subpixel) else job.get("b_atmo_fx_path")
@@ -7316,13 +7678,14 @@ def render_segment_job(
                 fc_parts.append(
                     f"[vb_yuv][fxb_yuv]blend=c0_mode=screen:c0_opacity={b_fx_op:.3f}:"
                     f"c1_mode=grainmerge:c1_opacity={b_fx_op:.3f}:"
-                    f"c2_mode=grainmerge:c2_opacity={b_fx_op:.3f}:shortest=1,"
-                    f"settb=1/30000,fps={fps},format=yuv420p[vb]"
+                    f"c2_mode=grainmerge:c2_opacity={b_fx_op:.3f}:shortest=1"
+                    f"{b_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[vb]"
                 )
                 next_in += 1
             else:
                 fc_parts.append(
-                    f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB),settb=1/30000,fps={fps},format=yuv420p[vb]"
+                    f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
+                    f"{b_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[vb]"
                 )
 
             fc_parts.append(
@@ -9933,23 +10296,32 @@ def _run_render_main(args: argparse.Namespace) -> None:
         data.get("dissolveDurationSec", studio_flow.get("transitionDurationSec", 1.0))
     )
     zoom_speed = resolve_effective_zoom_speed(data.get("zoomSpeedPerSec", DEFAULT_ZOOM_SPEED_PER_SEC))
-    burn_subtitles = bool(data.get("burnSubtitles", False))
     subtitle_name = str(data.get("subtitleFile") or "subtitles.srt")
     subtitle_path = resolve_asset_path(subtitle_name, base_dir)
+    # v4.9.6: Dual Subtitles (Selective .SRT + Kinetic .ASS) never exclude each other.
+    # If burnSubtitles is explicitly set, honor it; if omitted and subtitles.srt exists on disk, enable it.
+    if "burnSubtitles" in data:
+        burn_subtitles = bool(data.get("burnSubtitles", False))
+    else:
+        burn_subtitles = bool(subtitle_path.exists() and subtitle_path.is_file() and subtitle_path.stat().st_size > 0)
     burn_chapters = bool(data.get("burnChapterTitles", False))
     chapters_name = str(data.get("chapterTitlesFile") or "chapters.ass")
     chapters_path = resolve_asset_path(chapters_name, base_dir)
     kinetic_mode = str(data.get("kineticSubtitleMode") or "").strip().lower()
     raw_kinetic_name = str(data.get("kineticSubtitlesFile") or "").strip()
-    if not raw_kinetic_name and kinetic_mode in ("highlights", "all"):
-        raw_kinetic_name = "kinetic_subtitles.ass"
-    kinetic_path = resolve_asset_path(raw_kinetic_name, base_dir) if raw_kinetic_name else None
-    burn_kinetic = bool(
-        kinetic_path is not None
-        and kinetic_path.exists()
-        and kinetic_path.is_file()
-        and kinetic_path.stat().st_size > 0
-    )
+    if kinetic_mode == "off":
+        kinetic_path = None
+        burn_kinetic = False
+    else:
+        if not raw_kinetic_name and kinetic_mode in ("highlights", "all"):
+            raw_kinetic_name = "kinetic_subtitles.ass"
+        kinetic_path = resolve_asset_path(raw_kinetic_name, base_dir) if raw_kinetic_name else None
+        burn_kinetic = bool(
+            kinetic_path is not None
+            and kinetic_path.exists()
+            and kinetic_path.is_file()
+            and kinetic_path.stat().st_size > 0
+        )
 
     if not scenes:
         print("HATA: timeline.json icinde hic sahne yok.", flush=True)
@@ -10419,11 +10791,26 @@ def _run_render_main(args: argparse.Namespace) -> None:
         else (repo_brand_dir / "fx-cache")
     )
 
+    # v4.9.6: Project-level visualMoodPreset + per-scene lightingMood FFmpeg grade
+    # (100% deterministic; strictly excludes motion_graphic, custom_html, and brand intro/outro)
+    visual_mood_preset = resolve_visual_mood_preset(
+        data.get("visualMoodPreset")
+        or (brand_cfg.get("visualMoodPreset") if isinstance(brand_cfg, dict) else None)
+        or "neutral"
+    )
+    mood_graded_scenes = 0
+
     # Classify every scene once (0 LLM, 100% deterministic; infographics/custom_html always -> 'none')
     scene_atmosphere_profiles: list[str] = []
     atmo_fx_clip_cache: dict[str, Path] = {}
     atmo_fx_applied_scenes = 0
     for ps in parsed_scenes:
+        mood_info = resolve_scene_mood_grade(visual_mood_preset, ps)
+        ps["mood_grade_filter"] = mood_info["ffmpeg_filter"]
+        ps["effective_lighting_mood"] = mood_info["effective_lighting_mood"]
+        if mood_info["ffmpeg_filter"]:
+            mood_graded_scenes += 1
+
         prof = atmosphere_fx.classify_scene_atmosphere(ps)
         ps["atmosphere_profile"] = prof
         scene_atmosphere_profiles.append(prof)
@@ -10447,6 +10834,13 @@ def _run_render_main(args: argparse.Namespace) -> None:
         else:
             ps["atmosphere_fx_path"] = None
             ps["atmosphere_fx_opacity"] = 0.0
+
+    if visual_mood_preset != "neutral" or mood_graded_scenes > 0:
+        print(
+            f"[MOOD] preset={visual_mood_preset} graded_scenes={mood_graded_scenes}/{len(parsed_scenes)} "
+            f"(custom_html/motion_graphic/brand_intro korumali)",
+            flush=True,
+        )
 
     # Discover ONLY real local ambience files (0 synthesis) and validate audio streams
     raw_ambience_lib = atmosphere_fx.discover_ambience_library(effective_sfx_library_dir)
@@ -10876,10 +11270,23 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 shutil.copy2(kinetic_path, tmp_kinetic_copy)
                 effective_kinetic_src = tmp_kinetic_copy
 
+            # v4.9.6: Use post-snap narration scene boundaries (`orig_boundary_frames`) so motion-text
+            # suppression windows stay 100% locked with `snap_chapter_cut_to_silence_valley`!
+            orig_bf = transition_plan.get("orig_boundary_frames") or []
+            snapped_scenes_for_shield: list[dict] = []
+            for s_idx, raw_sc in enumerate(scenes):
+                if isinstance(raw_sc, dict) and (s_idx + 1) < len(orig_bf):
+                    sc_copy = dict(raw_sc)
+                    sc_copy["startSec"] = orig_bf[s_idx] / float(fps)
+                    sc_copy["endSec"] = orig_bf[s_idx + 1] / float(fps)
+                    snapped_scenes_for_shield.append(sc_copy)
+                else:
+                    snapped_scenes_for_shield.append(raw_sc)
+
             motion_sub_stats = suppress_subtitles_on_text_motion_scenes(
                 tmp_srt_copy,
                 tmp_kinetic_copy,
-                scenes,
+                snapped_scenes_for_shield,
                 base_dir,
             )
             if (
@@ -11000,6 +11407,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "atmosphere_profile": ps.get("atmosphere_profile", "none"),
                 "atmosphere_fx_path": ps.get("atmosphere_fx_path"),
                 "atmosphere_fx_opacity": float(ps.get("atmosphere_fx_opacity") or 0.0),
+                "mood_grade_filter": str(ps.get("mood_grade_filter") or ""),
             }
             scene_meta.append(meta)
             if ps["is_video"]:
@@ -11272,6 +11680,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "b_pose1": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], intro_xf_frames - 1),
                 "b_atmo_fx_path": sm0.get("atmosphere_fx_path"),
                 "b_atmo_fx_opacity": sm0.get("atmosphere_fx_opacity", 0.0),
+                "b_mood_filter": sm0.get("mood_grade_filter", ""),
                 "frames": intro_xf_frames,
                 "work_weight": float(intro_xf_frames) * 1.85,
                 "t0_sec": xf0_t0,
@@ -11312,6 +11721,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"] - 1),
                     "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
                     "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
+                    "a_mood_filter": sm.get("mood_grade_filter", ""),
                     "frames": body_f,
                     "work_weight": float(body_f),
                     "t0_sec": t0_sec,
@@ -11343,6 +11753,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                             "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
                             "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
                             "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
+                            "a_mood_filter": sm.get("mood_grade_filter", ""),
                             "b_is_video": True,
                             "b_img_path": None,
                             "b_video_path": prep_intro_path,
@@ -11407,6 +11818,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                             "b_pose1": lerp_camera_pose(sm_post["pose_start"], sm_post["pose_end"], sm_post["l_frames"], intro_out_xf_frames - 1),
                             "b_atmo_fx_path": sm_post.get("atmosphere_fx_path"),
                             "b_atmo_fx_opacity": sm_post.get("atmosphere_fx_opacity", 0.0),
+                            "b_mood_filter": sm_post.get("mood_grade_filter", ""),
                             "frames": intro_out_xf_frames,
                             "work_weight": float(intro_out_xf_frames) * 1.85,
                             "t0_sec": xf_post_t0,
@@ -11443,6 +11855,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
                     "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
                     "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
+                    "a_mood_filter": sm.get("mood_grade_filter", ""),
                     "b_is_video": sm_next["is_video"],
                     "b_img_path": sm_next["img_path"],
                     "b_video_path": sm_next["prepared_video_path"],
@@ -11453,6 +11866,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                     "b_pose1": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], tf - 1),
                     "b_atmo_fx_path": sm_next.get("atmosphere_fx_path"),
                     "b_atmo_fx_opacity": sm_next.get("atmosphere_fx_opacity", 0.0),
+                    "b_mood_filter": sm_next.get("mood_grade_filter", ""),
                     "frames": tf,
                     "work_weight": float(tf) * 1.85,
                     "t0_sec": t0_sec,
@@ -11488,6 +11902,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "a_pose1": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["l_frames"] - 1),
                 "a_atmo_fx_path": last_sm.get("atmosphere_fx_path"),
                 "a_atmo_fx_opacity": last_sm.get("atmosphere_fx_opacity", 0.0),
+                "a_mood_filter": last_sm.get("mood_grade_filter", ""),
                 "b_is_video": True,
                 "b_img_path": None,
                 "b_video_path": prep_outro_path,

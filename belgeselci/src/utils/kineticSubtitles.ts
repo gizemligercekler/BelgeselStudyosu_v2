@@ -5,6 +5,10 @@ import {
   TimelineScene,
   TranscriptSegment,
 } from '../types/editor';
+import {
+  TEXT_FOCUSED_MOTION_TEMPLATES,
+  sceneSuppressesOverlaySubtitles,
+} from './subtitleOverlapShield';
 
 export interface KineticWordToken {
   text: string;
@@ -39,13 +43,15 @@ export interface KineticSubtitleBuildOptions {
   mode: KineticSubtitleMode;
   scenes?: TimelineScene[];
   chapterTitles?: ChapterTitleEntry[];
+  /** v4.9.6: Selective subtitle intervals to pre-exclude colliding kinetic candidates in UI & output. */
+  selectiveSubtitles?: Array<{ startSec: number; endSec: number; text?: string }>;
   /** Explicit user checkbox overrides (candidate.key -> true | false) for highlights mode. */
   highlightSelection?: KineticHighlightSelectionMap;
   /** Avoid colliding with the opening window of lower-left chapter titles in highlights mode (default 4.0s). */
   chapterAvoidWindowSec?: number;
-  /** Minimum spacing between consecutive highlight groups in seconds (default 16.0s). */
+  /** Minimum spacing between consecutive highlight groups in seconds (v4.9.6: default 18.0s, hard floor 14.0s). */
   minHighlightGapSec?: number;
-  /** Maximum number of auto-selected highlights across a documentary (default 22). */
+  /** Maximum number of auto-selected highlights across a documentary (default 18). */
   maxAutoHighlights?: number;
   /** Maximum words per single-line documentary cue group in `all` mode (default 6). */
   maxWordsPerGroup?: number;
@@ -191,15 +197,42 @@ const DANGLING_END_WORDS = new Set([
 ]);
 
 const FIRST_MILESTONE_RE =
-  /\b(ilk\s+(tarım|ev|tapınak|ibadet|yazı|şehir|kent|devlet|imparatorluk|medeniyet|uygarlık|keşif|insan|ateş|tekerlek|yasa|kanun|anıt|savaş|sefer|devrim|kez|defa|defasında|defadır)|tarihte\s+ilk|dünyanın\s+ilk|insanlığın\s+ilk|bilinen\s+en\s+eski)\b/i;
+  /(?:^|[\s"“‘'(\[.,!?;:])(ilk\s+(tarım\w*|ev\w*|tapına[kğ]\w*|ibadet\w*|yazı\w*|şehir\w*|kent\w*|devlet\w*|imparatorlu[kğ]\w*|medeniyet\w*|uygarlı[kğ]\w*|keşif\w*|insan\w*|ateş\w*|tekerle[kğ]\w*|yasa\w*|kanun\w*|anıt\w*|savaş\w*|sefer\w*|devrim\w*|kez|defa|defasında|defadır)|tarihte\s+ilk|dünyanın\s+ilk|insanlığın\s+ilk|bilinen\s+en\s+eski|dönüm\s+noktası)/i;
 const DIALOGUE_VERB_RE =
-  /\b(dedi|söyledi|haykırdı|fısıldadı|emretti|yazıyordu|anlattı|ilan etti|seslendi|buyurdu)\b/i;
+  /(?:^|[\s"“‘'(\[.,!?;:])(dedi|söyledi|haykırdı|fısıldadı|emretti|yazıyordu|ilan etti|seslendi|buyurdu)(?:$|[\s"”’')\].,!?;:…])/i;
 const QUESTION_WORD_RE =
-  /(\?|(\b(neden|niçin|niye|nasıl|acaba|kimdi|neydi|hangi|gerçekten mi|mıydı|miydi|muydu|müydü)\b))/i;
+  /(\?|(?:^|[\s"“‘'(\[.,!?;:])(neden|niçin|niye|nasıl|acaba|kimdi|neydi|hangi|gerçekten mi|mıydı|miydi|muydu|müydü)(?:$|[\s"”’')\].,!?;:…]))/i;
 const DATE_NUMBER_STAT_RE =
-  /(m\.?\s*ö\.?|m\.?\s*s\.?|%|yüzde|\b\d+(?:[.,]\d+)?\b|\b(bin|milyon|milyar|yüzyıl|asır|yıl önce|kilometre|metre|ton|kat daha)\b)/i;
+  /(m\.?\s*ö\.?|m\.?\s*s\.?|%|yüzde|\b\d{2,}(?:[.,]\d+)?\b|\b\d+\s*(?:bin|milyon|milyar|yıl|asır|yüzyıl|metre|kilometre|ton|kat|kişi|asker|şehir|tanrı))/i;
+const CONTRAST_TURNING_RE =
+  /(?:^|[\s"“‘'(\[.,!?;:])(oysa|aksine|tam\s+tersine|sanılanın\s+aksine|buna\s+karşın|gerçekte\s+ise|değil\s*,|asla\s+değil|bir\s+anda|yok\s+oldu|çöktü|yıktı|yırttı|fethedildi|değiştirdi|parçalandı|yeniden\s+yazıldı)/i;
 const THESIS_EMPHASIS_RE =
-  /([!…]|\b(en eski|en büyük|en gizemli|insanlık|gizem|sır|mucize|devrim|imkansız|inanılmaz|tamamen|asla|kayıp|keşif|kanıt|felaket|değiştirdi|yok oldu|yıktı|yırttı|başlattı|çöktü|doğdu|sıradışı|olağanüstü|tarihi|dönüm noktası|geride kalıyor|bambaşka|artık|her şey|kaderi|hakikat)\b)/i;
+  /([!…]|(?:^|[\s"“‘'(\[.,!?;:])(en eski|en büyük|en gizemli|gizem|sır|mucize|devrim|imkansız|kayıp|keşif|kanıt|felaket|değiştirdi|yok oldu|yıktı|yırttı|başlattı|çöktü|doğdu|olağanüstü|dönüm noktası|hakikat|kurban|kehanet|yasak|lanet|yeniden yazıldı))/i;
+
+/**
+ * v4.9.6: Broad Turkish ordinary filler, conjunction, pronoun & auxiliary-verb blacklist
+ * so mundane transitional sentences never trigger kinetic highlights.
+ */
+const TURKISH_ORDINARY_STOPWORDS = new Set([
+  've', 'veya', 'ya', 'yahut', 'ama', 'fakat', 'ancak', 'lakin', 'çünkü', 'oysa', 'halbuki',
+  'ile', 'için', 'gibi', 'kadar', 'göre', 'karşı', 'üzere', 'rağmen', 'ki', 'da', 'de', 'hem',
+  'ise', 'diye', 'bile', 'hatta', 'sadece', 'yalnızca', 'henüz', 'artık', 'şimdi', 'sonra',
+  'önce', 'daha', 'çok', 'en', 'pek', 'oldukça', 'biraz', 'fazla', 'böyle', 'şöyle', 'öyle',
+  'böylece', 'dolayısıyla', 'aslında', 'ayrıca', 'üstelik', 'kısaca', 'özetle', 'sonuçta',
+  'işte', 'zaten', 'elbette', 'tabii', 'belki', 'muhtemelen', 'genellikle', 'çoğunlukla',
+  'bir', 'bu', 'şu', 'o', 'bunlar', 'şunlar', 'onlar', 'bunu', 'buna', 'bunda', 'bundan',
+  'her', 'tüm', 'bütün', 'bazı', 'birçok', 'hiç', 'kendi', 'biz', 'siz', 'ben', 'sen', 'bizim',
+  'var', 'yok', 'değil', 'olan', 'olarak', 'oldu', 'olur', 'oluyor', 'olmuş', 'olmuştur',
+  'olabilir', 'olacaktı', 'olacaktır', 'olduğu', 'olduğunu', 'olması', 'etmek', 'etti',
+  'eder', 'ediyor', 'edildi', 'edilmiştir', 'yapmak', 'yaptı', 'yapar', 'yapıyor', 'yapıldı',
+  'gelmek', 'geldi', 'geliyor', 'gitmek', 'gitti', 'gidiyor', 'bulunuyor', 'bulunmaktadır',
+  'görülüyor', 'görülmektedir', 'söylenebilir', 'anlaşılıyor', 'bakalım', 'görelim', 'geçelim',
+  'durum', 'konu', 'şekil', 'şekilde', 'zaman', 'yer', 'şey', 'şeyler', 'insan', 'insanlar',
+  'burada', 'orada', 'şurada', 'nasıl', 'neden', 'bununla', 'birlikte', 'önemli', 'önemlidir',
+]);
+
+const ORDINARY_FILLER_SENTENCE_RE =
+  /^(?:şimdi\s+(?:de\s+)?(?:buna|buraya|gelelim|bakalım|geçelim)|işte\s+(?:tam\s+da\s+)?bu\s+(?:yüzden|nedenle|noktada)|bununla\s+birlikte|bir\s+diğer\s+(?:önemli\s+)?(?:nokta|konu|detay)|ancak\s+(?:hepsi|mesele|durum)\s+bu\s+kadar|bu\s+(?:durum|konu|süreç|olay)\s+(?:oldukça|son\s+derece|gerçekten)\s+önemli|devam\s+edelim|gelin\s+(?:şimdi\s+)?(?:yakından\s+)?bakalım)/i;
 
 /**
  * v4.0-B: Matches generic closing / farewell / YouTube engagement CTA sentences
@@ -541,8 +574,9 @@ function isTextHeavyDocumentScene(scene: TimelineScene | undefined): boolean {
   const tpl = String(scene.motionSpec?.template || '')
     .trim()
     .toLowerCase();
-  if (tpl === 'highlighter_doc') return true;
+  if (tpl && TEXT_FOCUSED_MOTION_TEMPLATES.has(tpl)) return true;
   if (scene.mediaType === 'motion_graphic') {
+    if (scene.motionSpec?.customHtmlPath || scene.motionSpec?.inlineHtml) return true;
     const data = scene.motionSpec?.data as Record<string, unknown> | undefined;
     if (data && typeof data.excerpt === 'string' && data.excerpt.trim().length >= 30) {
       return true;
@@ -554,13 +588,35 @@ function isTextHeavyDocumentScene(scene: TimelineScene | undefined): boolean {
 function overlapsTextHeavyDocumentScene(
   startSec: number,
   endSec: number,
-  scenes: TimelineScene[] | undefined
+  scenes: TimelineScene[] | undefined,
+  candidateText = ''
 ): boolean {
   if (!scenes || scenes.length === 0) return false;
   for (const sc of scenes) {
-    if (!isTextHeavyDocumentScene(sc)) continue;
     if (sc.kineticSubtitleOverride === 'force_on') continue;
     if (endSec > sc.startSec + 0.05 && startSec < sc.endSec - 0.05) {
+      if (isTextHeavyDocumentScene(sc)) return true;
+      if (candidateText && sceneSuppressesOverlaySubtitles(sc, candidateText)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function overlapsSelectiveSubtitles(
+  startSec: number,
+  endSec: number,
+  selectiveSubtitles: Array<{ startSec: number; endSec: number }> | undefined,
+  padSec = 0.15
+): boolean {
+  if (!selectiveSubtitles || selectiveSubtitles.length === 0) return false;
+  for (const sel of selectiveSubtitles) {
+    if (!sel) continue;
+    const s = Number(sel.startSec);
+    const e = Number(sel.endSec);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+    if (endSec > s - padSec && startSec < e + padSec) {
       return true;
     }
   }
@@ -602,47 +658,120 @@ function isBlockedByChapterIntroWindow(
   return false;
 }
 
+function countNonInitialProperNouns(sentenceText: string): number {
+  const tokens = sentenceText.trim().split(/\s+/).filter(Boolean);
+  let count = 0;
+  for (let i = 1; i < tokens.length; i++) {
+    const clean = tokens[i].replace(/^["“‘'(\[]+|["”’')\].,!?;:…]+$/g, '');
+    if (clean.length < 3) continue;
+    const first = clean[0];
+    const rest = clean.slice(1);
+    if (
+      first === first.toLocaleUpperCase('tr-TR') &&
+      first !== first.toLocaleLowerCase('tr-TR') &&
+      rest !== rest.toLocaleUpperCase('tr-TR')
+    ) {
+      const norm = normalizeWordForCheck(clean);
+      if (!TURKISH_ORDINARY_STOPWORDS.has(norm)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+function computeMeaningfulWordRatio(sentenceText: string): {
+  meaningfulCount: number;
+  totalCount: number;
+  ratio: number;
+} {
+  const tokens = sentenceText.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return { meaningfulCount: 0, totalCount: 0, ratio: 0 };
+  let meaningfulCount = 0;
+  for (const tok of tokens) {
+    const norm = normalizeWordForCheck(tok);
+    if (!norm) continue;
+    if (/\d/.test(norm)) {
+      meaningfulCount += 1;
+      continue;
+    }
+    if (norm.length >= 3 && !TURKISH_ORDINARY_STOPWORDS.has(norm)) {
+      meaningfulCount += 1;
+    }
+  }
+  return {
+    meaningfulCount,
+    totalCount: tokens.length,
+    ratio: meaningfulCount / tokens.length,
+  };
+}
+
 function scoreCompleteHighlightSentence(
   sentenceText: string,
   wordCount: number,
-  scene: TimelineScene | undefined
+  _scene: TimelineScene | undefined
 ): { score: number; reasons: string[] } {
   let score = 0;
   const reasons: string[] = [];
 
-  if (FIRST_MILESTONE_RE.test(sentenceText)) {
-    score += 4.5;
+  const lowerTr = sentenceText.toLocaleLowerCase('tr-TR');
+  const hasMilestone = FIRST_MILESTONE_RE.test(lowerTr);
+  const hasDateNum = DATE_NUMBER_STAT_RE.test(lowerTr);
+  const hasContrast = CONTRAST_TURNING_RE.test(lowerTr);
+  const hasQuote = QUOTE_CHAR_RE.test(sentenceText) || DIALOGUE_VERB_RE.test(lowerTr);
+  const hasQuestion = QUESTION_WORD_RE.test(lowerTr);
+  const hasThesis = THESIS_EMPHASIS_RE.test(lowerTr);
+  const properCount = countNonInitialProperNouns(sentenceText);
+  const { meaningfulCount, ratio } = computeMeaningfulWordRatio(sentenceText);
+
+  if (hasMilestone) {
+    score += 4.8;
     reasons.push('ilk_donum');
   }
 
-  if (QUOTE_CHAR_RE.test(sentenceText) || DIALOGUE_VERB_RE.test(sentenceText)) {
-    score += 3.8;
-    reasons.push('alinti');
-  }
-
-  if (QUESTION_WORD_RE.test(sentenceText)) {
-    score += 3.6;
-    reasons.push('soru');
-  }
-
-  if (DATE_NUMBER_STAT_RE.test(sentenceText)) {
-    score += 3.2;
+  if (hasDateNum) {
+    score += 4.0;
     reasons.push('tarih_sayi');
   }
 
-  if (THESIS_EMPHASIS_RE.test(sentenceText)) {
-    score += 2.6;
+  if (hasContrast) {
+    score += 3.8;
+    reasons.push('guclu_tezat');
+  }
+
+  if (hasQuote) {
+    score += 3.0;
+    reasons.push('alinti');
+  }
+
+  if (hasQuestion) {
+    score += 4.2;
+    reasons.push('soru');
+  }
+
+  if (properCount >= 1) {
+    score += Math.min(3.2, properCount * 1.8);
+    reasons.push('ozel_kavram');
+  }
+
+  if (hasThesis) {
+    score += 2.2;
     reasons.push('keskin_tez');
   }
 
-  if (wordCount >= 2 && wordCount <= 6 && isSentenceTerminatingToken(sentenceText)) {
-    score += 1.4;
+  if (wordCount >= 3 && wordCount <= 6 && isSentenceTerminatingToken(sentenceText) && (hasDateNum || hasMilestone || hasContrast || hasQuestion || properCount >= 1)) {
+    score += 0.9;
     reasons.push('kisa_tez');
   }
 
-  if (scene?.mediaType === 'motion_graphic') {
-    score += 0.8;
-    reasons.push('animasyon_ani');
+  // v4.9.6: Penalize ordinary/filler Turkish sentences heavily unless backed by hard factual signal
+  if (ORDINARY_FILLER_SENTENCE_RE.test(sentenceText.trim()) && !hasDateNum && !hasMilestone) {
+    score -= 4.5;
+    reasons.push('dolgu_elendi');
+  }
+  if (meaningfulCount < 2 || ratio < 0.35) {
+    score -= 3.5;
+    reasons.push('dusuk_bilgi_yogunlugu');
   }
 
   return { score: Number(score.toFixed(2)), reasons };
@@ -652,10 +781,13 @@ function scoreCompleteHighlightSentence(
  * Returns ALL eligible complete short sentences (2–8 words, or high-impact <= 9 words)
  * for the pre-render highlight editor and the `highlights` mode selector.
  *
- * Guarantees:
+ * v4.9.6 Guarantees:
  * - Zero chopped mid-sentence fragments (ONLY complete sentences ending in . ! ? …).
- * - Automatic double-text protection on `highlighter_doc` scenes (unless `force_on`).
- * - Elite density: ~12–22 strongest key sentences across a full documentary spaced >= 16s apart.
+ * - Automatic double-text protection on ALL text-focused motion scenes (`custom_html`,
+ *   `highlighter_doc`, `quote_card`, `split_compare`, etc.) AND selective subtitle windows.
+ * - Strict editorial selectivity: max ~1.5–1.8 highlights/min, >= 14s min spacing,
+ *   broad Turkish filler/stopword/auxiliary blacklist, prioritizing dates, numbers,
+ *   named concepts, turning points, and strong contrasts.
  * - Honors `options.highlightSelection` user checkbox overrides 1:1.
  */
 export function getKineticHighlightCandidates(
@@ -665,10 +797,12 @@ export function getKineticHighlightCandidates(
   if (!Array.isArray(segments) || segments.length === 0) return [];
 
   const chapterAvoidWindowSec = Math.max(0, options.chapterAvoidWindowSec ?? 4.0);
-  const minHighlightGapSec = Math.max(0, options.minHighlightGapSec ?? 16.0);
-  const maxAutoHighlights = Math.max(1, Math.min(30, options.maxAutoHighlights ?? 22));
+  // v4.9.6: Strict minimum 14s gap between consecutive auto-highlights (default 18s)
+  const minHighlightGapSec = Math.max(14.0, options.minHighlightGapSec ?? 18.0);
+  const maxAutoHighlights = Math.max(1, Math.min(24, options.maxAutoHighlights ?? 18));
   const closingFarewellGuardSec = Math.max(0, options.closingFarewellGuardSec ?? 15.0);
   const selectionMap = options.highlightSelection || {};
+  const selectiveSubtitles = options.selectiveSubtitles;
 
   const { words } = extractTimedWordsFromSegments(segments);
   if (words.length === 0) return [];
@@ -680,10 +814,7 @@ export function getKineticHighlightCandidates(
       : 0;
   const effectiveClosingEndSec = Math.max(lastWordEndSec, lastSceneEndSec);
   const closingGuardStartSec = Math.max(0, effectiveClosingEndSec - closingFarewellGuardSec);
-  const totalSpanSec = Math.max(
-    1,
-    lastWordEndSec - words[0].startSec
-  );
+  const totalSpanSec = Math.max(1, lastWordEndSec - words[0].startSec);
   const utterances = splitWordsIntoUtterances(words);
 
   const rawCandidates: Array<{
@@ -709,17 +840,21 @@ export function getKineticHighlightCandidates(
 
     const forceOn = scene?.kineticSubtitleOverride === 'force_on';
 
-    // Smart double-text protection over text-heavy document scenes (`highlighter_doc`)
+    // v4.9.6: Pre-filter colliding selective subtitle windows at UI/generation stage
+    if (!forceOn && overlapsSelectiveSubtitles(startSec, endSec, selectiveSubtitles, 0.15)) {
+      continue;
+    }
+
+    // Smart double-text protection over ALL high-text motion/custom_html scenes
     if (
       !forceOn &&
       (isTextHeavyDocumentScene(scene) ||
-        overlapsTextHeavyDocumentScene(startSec, endSec, options.scenes))
+        overlapsTextHeavyDocumentScene(startSec, endSec, options.scenes, text))
     ) {
       continue;
     }
 
     // v4.0-B: Never select generic closing/farewell/subscribe CTA sentences in the final 15s
-    // so lower-center kinetic subtitles never collide with `closing_farewell` glass bar.
     if (
       !forceOn &&
       closingFarewellGuardSec > 0 &&
@@ -730,7 +865,7 @@ export function getKineticHighlightCandidates(
     }
 
     const { score, reasons } = scoreCompleteHighlightSentence(text, utterance.length, scene);
-    const isHighImpact = score >= 3.0;
+    const isHighImpact = score >= 3.5;
     const isComplete = isCompleteHighlightSentence(utterance, isHighImpact);
 
     // Strictly reject mid-sentence chopped fragments!
@@ -772,14 +907,10 @@ export function getKineticHighlightCandidates(
 
   if (rawCandidates.length === 0) return [];
 
-  // Elite documentary density target: ~12–22 key sentences for full documentaries, scaled cleanly for shorter clips
-  let desiredAutoCount: number;
-  if (totalSpanSec >= 300) {
-    desiredAutoCount = Math.max(12, Math.min(maxAutoHighlights, Math.round(totalSpanSec / 45)));
-  } else {
-    desiredAutoCount = Math.max(1, Math.min(12, Math.round(totalSpanSec / 22)));
-  }
-  desiredAutoCount = Math.min(desiredAutoCount, maxAutoHighlights, rawCandidates.length);
+  // v4.9.6 Strict Editorial Density Cap: max ~1.5–1.8 highlights/min (50%+ leaner than legacy)
+  const durationMin = Math.max(0.5, totalSpanSec / 60.0);
+  const densityCap = Math.max(1, Math.floor(durationMin * 1.65));
+  const desiredAutoCount = Math.min(densityCap, maxAutoHighlights, rawCandidates.length);
 
   const autoPicked: KineticHighlightCandidate[] = [];
 
@@ -802,7 +933,7 @@ export function getKineticHighlightCandidates(
     }
   }
 
-  // 2) Pick highest-scoring complete sentences respecting chapter guard & >= 16s spacing
+  // 2) Pick ONLY high-editorial-value sentences (score >= 3.2) respecting chapter guard & >= 14s spacing
   const eligible = rawCandidates
     .filter((item) => !item.forceOn && !item.cand.blockedByChapter)
     .sort(
@@ -813,26 +944,10 @@ export function getKineticHighlightCandidates(
 
   for (const item of eligible) {
     if (autoPicked.length >= desiredAutoCount) break;
-    if (item.cand.highlightScore < 1.4) continue;
+    if (item.cand.highlightScore < 3.2) continue;
     if (fitsSpacing(item.cand, minHighlightGapSec)) {
       item.cand.isAutoSelected = true;
       autoPicked.push(item.cand);
-    }
-  }
-
-  // Graceful fallback if narration was very plain and fewer than minimum complete sentences were picked
-  const minFallback = Math.min(
-    eligible.length,
-    totalSpanSec >= 300 ? Math.min(12, desiredAutoCount) : Math.max(1, Math.min(3, desiredAutoCount))
-  );
-  if (autoPicked.length < minFallback) {
-    for (const item of eligible) {
-      if (autoPicked.length >= minFallback) break;
-      if (item.cand.isAutoSelected) continue;
-      if (fitsSpacing(item.cand, minHighlightGapSec)) {
-        item.cand.isAutoSelected = true;
-        autoPicked.push(item.cand);
-      }
     }
   }
 
@@ -909,15 +1024,20 @@ export function buildKineticCueGroups(
 
       const forceOn = scene?.kineticSubtitleOverride === 'force_on';
 
+      const text = joinWordsText(chunk);
       if (
         !forceOn &&
-        (isTextHeavyDocumentScene(scene) ||
-          overlapsTextHeavyDocumentScene(startSec, endSec, options.scenes))
+        overlapsSelectiveSubtitles(startSec, endSec, options.selectiveSubtitles, 0.15)
       ) {
         continue;
       }
-
-      const text = joinWordsText(chunk);
+      if (
+        !forceOn &&
+        (isTextHeavyDocumentScene(scene) ||
+          overlapsTextHeavyDocumentScene(startSec, endSec, options.scenes, text))
+      ) {
+        continue;
+      }
       const { score, reasons } = scoreCompleteHighlightSentence(text, chunk.length, scene);
 
       groupCounter += 1;
@@ -1370,16 +1490,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     });
     const groupSlices: PendingSlice[] = [];
 
+    let groupCursorEndCs = cursorEndCs;
     for (let i = 0; i < group.words.length; i++) {
       const w = group.words[i];
       const rawStartCs = Math.round(Math.max(0, w.startSec) * 100);
       const rawEndCs = Math.round(Math.max(0, w.endSec) * 100);
 
-      const startCs = Math.max(cursorEndCs, rawStartCs);
+      const startCs = i === 0 ? Math.max(cursorEndCs, rawStartCs) : Math.max(groupCursorEndCs, rawStartCs);
 
-      if (i > 0 && groupSlices.length > 0 && startCs > cursorEndCs) {
+      if (i > 0 && groupSlices.length > 0 && startCs > groupCursorEndCs) {
         groupSlices.push({
-          startCs: cursorEndCs,
+          startCs: groupCursorEndCs,
           endCs: startCs,
           activeWordIdx: -1,
           rawWords,
@@ -1409,8 +1530,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         isGroupLast: false,
       });
 
-      cursorEndCs = endCs;
+      groupCursorEndCs = endCs;
     }
+    cursorEndCs = groupCursorEndCs;
 
     if (groupSlices.length === 0) continue;
 

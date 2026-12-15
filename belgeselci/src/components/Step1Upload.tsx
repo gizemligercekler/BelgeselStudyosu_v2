@@ -14,7 +14,18 @@ import {
   ChevronDown,
   CheckCircle2,
 } from 'lucide-react';
-import { EditorSettings, TimingPlanEntry, TranscriptSegment, UploadedImage } from '../types/editor';
+import {
+  EditorSettings,
+  TimingPlanEntry,
+  TranscriptSegment,
+  UploadedImage,
+  VisualMoodPreset,
+} from '../types/editor';
+import {
+  DEFAULT_VISUAL_MOOD_PRESET,
+  VISUAL_MOOD_PRESETS,
+  VISUAL_MOOD_PRESET_IDS,
+} from '../utils/visualMood';
 import { formatMMSS } from '../utils/timelineMath';
 import { RetryNotice, TranscribeProgress } from '../services/editorApi';
 import { ScriptArchitectModal } from './ScriptArchitectModal';
@@ -57,6 +68,8 @@ interface Step1UploadProps {
   onGoToExistingTimeline: () => void;
   onOpenTranscribeView?: () => void;
   onOpenScriptArchitect?: () => void;
+  visualMoodPreset?: VisualMoodPreset;
+  onChangeVisualMoodPreset?: (next: VisualMoodPreset) => void;
 }
 
 export const Step1Upload: React.FC<Step1UploadProps> = ({
@@ -94,6 +107,8 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   onGoToExistingTimeline,
   onOpenTranscribeView,
   onOpenScriptArchitect,
+  visualMoodPreset = DEFAULT_VISUAL_MOOD_PRESET,
+  onChangeVisualMoodPreset,
 }) => {
   const audioInputRef = useRef<HTMLInputElement>(null);
   const srtInputRef = useRef<HTMLInputElement>(null);
@@ -177,6 +192,26 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {!isProcessing && onChangeVisualMoodPreset && (
+            <label
+              title={`Proje Görsel Atmosferi: ${VISUAL_MOOD_PRESETS[visualMoodPreset].hintTr}`}
+              className="flex shrink-0 items-center gap-1.5 rounded-full border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#CBD5E1] transition-colors hover:border-white/[0.24]"
+            >
+              <span aria-hidden="true">🌓</span>
+              <select
+                aria-label="Proje Görsel Atmosferi"
+                value={visualMoodPreset}
+                onChange={(e) => onChangeVisualMoodPreset(e.target.value as VisualMoodPreset)}
+                className="cursor-pointer bg-transparent text-xs font-medium text-[#E2E8F0] focus:outline-none"
+              >
+                {VISUAL_MOOD_PRESET_IDS.map((id) => (
+                  <option key={id} value={id} className="bg-[#0F1522] text-[#F1F5F9]">
+                    {VISUAL_MOOD_PRESETS[id].labelTr}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {!isProcessing && (
             <button
               type="button"
