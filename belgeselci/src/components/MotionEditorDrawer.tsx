@@ -1250,7 +1250,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9]"
+            className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98]"
             aria-label="Animasyon düzenleyiciyi kapat"
           >
             <X className="h-4 w-4" />
@@ -1387,7 +1387,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                       setLeftImagePath('');
                       triggerBackdropAutoSave({ leftImagePath: '' }, '');
                     }}
-                    className="rounded p-1 text-[#64748B] hover:text-rose-400"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98]"
                     title="Sol görseli temizle"
                   >
                     <X className="h-3 w-3" />
@@ -1447,7 +1447,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                       setRightImagePath('');
                       triggerBackdropAutoSave({ rightImagePath: '' }, '');
                     }}
-                    className="rounded p-1 text-[#64748B] hover:text-rose-400"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98]"
                     title="Sağ görseli temizle"
                   >
                     <X className="h-3 w-3" />
@@ -2123,7 +2123,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                       type="button"
                       disabled={apCallouts.length <= 1}
                       onClick={() => setApCallouts((prev) => prev.filter((_, idx) => idx !== i))}
-                      className="rounded p-1 text-[#64748B] hover:text-rose-400 disabled:opacity-30"
+                      className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98] disabled:opacity-30"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -2549,7 +2549,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                     type="button"
                     disabled={chartItems.length <= 1}
                     onClick={() => setChartItems((prev) => prev.filter((_, idx) => idx !== i))}
-                    className="rounded p-1 text-[#64748B] hover:text-rose-400 disabled:opacity-30"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98] disabled:opacity-30"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -2635,7 +2635,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                     type="button"
                     disabled={timelineEvents.length <= 1}
                     onClick={() => setTimelineEvents((prev) => prev.filter((_, idx) => idx !== i))}
-                    className="rounded p-1 text-[#64748B] hover:text-rose-400 disabled:opacity-30"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98] disabled:opacity-30"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -2758,7 +2758,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                     type="button"
                     disabled={mapStops.length <= 2}
                     onClick={() => setMapStops((prev) => prev.filter((_, idx) => idx !== i))}
-                    className="rounded p-1 text-[#64748B] hover:text-rose-400 disabled:opacity-30"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98] disabled:opacity-30"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -2926,7 +2926,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => setShowRawCustomHtml((v) => !v)}
-                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] font-medium text-[#CBD5E1] transition-colors hover:bg-white/[0.03] hover:text-white"
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border border-white/[0.14] bg-white/[0.06] px-3 py-2 text-left text-xs font-medium text-[#E2E8F0] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-[0.99]"
               >
                 <span className="flex items-center gap-1.5">
                   {showRawCustomHtml || customHtmlCode.trim().length === 0 ? (

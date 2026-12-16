@@ -540,6 +540,102 @@ EVENT_SFX_FADE_IN_SEC: float = 0.25
 EVENT_SFX_FADE_OUT_SEC: float = 0.65
 EVENT_SFX_MAX_DURATION_SEC: float = 5.5
 
+# v5.0.0 — Cinematic J/L-Cut Smooth Fade Envelope (0.4s–0.8s) for ambient/nature SFX clips
+# Prevents knife-edge abrupt cuts at scene boundaries for rain, wind, fire, ocean/sea, and thunder.
+AMBIENT_JL_CUT_CONCEPTS: frozenset[str] = frozenset({
+    "rain", "wind", "fire", "sea", "ocean", "thunder",
+})
+AMBIENT_JL_CUT_FADE_MIN_SEC: float = 0.40
+AMBIENT_JL_CUT_FADE_MAX_SEC: float = 0.80
+AMBIENT_JL_CUT_FADE_IN_SEC: float = 0.50
+AMBIENT_JL_CUT_FADE_OUT_SEC: float = 0.70
+
+_AMBIENT_JL_CUT_NAME_RE = re.compile(
+    r"(?:rain|yagmur|saganak|downpour|drizzle|"
+    r"wind|ruzgar|sandstorm|gale|blizzard|"
+    r"fire|flame|torch|ember|campfire|bonfire|ates|alev|mesale|"
+    r"ocean|sea|waves?|surf|waterfall|river|deniz|okyanus|dalga|"
+    r"thunder|lightning|storm|simsek|yildirim|gok\s*gurultu)"
+)
+
+
+def is_ambient_jl_cut_sfx(
+    *,
+    concept: str | None = None,
+    file_name: str | None = None,
+    file_path: Path | str | None = None,
+) -> bool:
+    """Returns True if an SFX clip belongs to ambient/nature categories requiring 0.4s–0.8s J/L-Cut fades."""
+    c_norm = _fold_ascii_lower(str(concept or ""))
+    if c_norm in AMBIENT_JL_CUT_CONCEPTS:
+        return True
+    name_hay = _fold_ascii_lower(
+        " ".join(
+            part
+            for part in (
+                str(concept or ""),
+                str(file_name or ""),
+                Path(file_path).as_posix() if file_path else "",
+            )
+            if part
+        )
+    )
+    return bool(name_hay and _AMBIENT_JL_CUT_NAME_RE.search(name_hay))
+
+
+def compute_jl_cut_sfx_envelope(
+    clip_dur: float,
+    *,
+    concept: str | None = None,
+    file_name: str | None = None,
+    file_path: Path | str | None = None,
+    requested_fade_in: float | None = None,
+    requested_fade_out: float | None = None,
+) -> tuple[float, float]:
+    """
+    v5.0.0: Guarantees cinematic J/L-Cut fade-in / fade-out envelopes (0.4s–0.8s)
+    for ambient/nature SFX clips (`rain`, `wind`, `fire`, `ocean`/`sea`, `thunder`)
+    so they never cut abruptly at scene boundaries.
+    """
+    dur = max(0.25, float(clip_dur))
+    if is_ambient_jl_cut_sfx(concept=concept, file_name=file_name, file_path=file_path):
+        raw_in = (
+            float(requested_fade_in)
+            if requested_fade_in is not None and math.isfinite(float(requested_fade_in))
+            else AMBIENT_JL_CUT_FADE_IN_SEC
+        )
+        raw_out = (
+            float(requested_fade_out)
+            if requested_fade_out is not None and math.isfinite(float(requested_fade_out))
+            else AMBIENT_JL_CUT_FADE_OUT_SEC
+        )
+        target_in = max(AMBIENT_JL_CUT_FADE_MIN_SEC, min(AMBIENT_JL_CUT_FADE_MAX_SEC, raw_in))
+        target_out = max(AMBIENT_JL_CUT_FADE_MIN_SEC, min(AMBIENT_JL_CUT_FADE_MAX_SEC, raw_out))
+        # Ensure fade_in + fade_out never exceeds 85% of very short clips
+        if dur < (target_in + target_out) / 0.85:
+            scale = (dur * 0.85) / (target_in + target_out)
+            fade_in = max(0.05, round(target_in * scale, 4))
+            fade_out = max(0.08, round(target_out * scale, 4))
+        else:
+            fade_in = round(target_in, 4)
+            fade_out = round(target_out, 4)
+        return (fade_in, fade_out)
+
+    # Standard non-ambient event/custom SFX envelope
+    base_in = (
+        float(requested_fade_in)
+        if requested_fade_in is not None and math.isfinite(float(requested_fade_in))
+        else EVENT_SFX_FADE_IN_SEC
+    )
+    base_out = (
+        float(requested_fade_out)
+        if requested_fade_out is not None and math.isfinite(float(requested_fade_out))
+        else EVENT_SFX_FADE_OUT_SEC
+    )
+    fade_in = round(max(0.02, min(base_in, dur * 0.25)), 4)
+    fade_out = round(max(0.05, min(base_out, dur * 0.40)), 4)
+    return (fade_in, fade_out)
+
 # Curated universal cultural & nature event catalog (file-stem aliases -> concrete TR/EN text cues)
 EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
     {
@@ -1492,8 +1588,12 @@ def plan_event_sfx_events(
             max_clip = min(max_clip, remaining)
 
         clip_dur = max(0.3, max_clip)
-        fade_in = min(EVENT_SFX_FADE_IN_SEC, clip_dur * 0.25)
-        fade_out = min(EVENT_SFX_FADE_OUT_SEC, clip_dur * 0.40)
+        fade_in, fade_out = compute_jl_cut_sfx_envelope(
+            clip_dur,
+            concept=str(chosen_entry["concept"]),
+            file_name=fpath.name,
+            file_path=fpath,
+        )
         scene_override_db = extract_scene_sfx_volume_db(sc)
         scene_eff_db = scene_override_db if scene_override_db is not None else eff_db
 
@@ -1735,8 +1835,11 @@ def plan_scene_custom_sfx_events(
             max_clip = min(max_clip, remaining)
 
         clip_dur = max(0.25, max_clip)
-        fade_in = min(EVENT_SFX_FADE_IN_SEC, clip_dur * 0.25)
-        fade_out = min(EVENT_SFX_FADE_OUT_SEC, clip_dur * 0.40)
+        fade_in, fade_out = compute_jl_cut_sfx_envelope(
+            clip_dur,
+            file_name=resolved_path.name,
+            file_path=resolved_path,
+        )
 
         raw_db = custom_cfg.get("volumeDb")
         if raw_db is None:

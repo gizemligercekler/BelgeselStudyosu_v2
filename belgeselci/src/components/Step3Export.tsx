@@ -2766,7 +2766,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                                 disabled={activeIdx === 0 || isLocalRenderRunning}
                                 onClick={() => handleMoveBrandMusicTrack(track.filename, -1)}
                                 title="Yukarı taşı"
-                                className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-white disabled:opacity-30"
+                                className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-[0.98] disabled:opacity-30"
                               >
                                 <ArrowUp className="h-3 w-3" />
                               </button>
@@ -2778,7 +2778,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                                 }
                                 onClick={() => handleMoveBrandMusicTrack(track.filename, 1)}
                                 title="Aşağı taşı"
-                                className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-white disabled:opacity-30"
+                                className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-[0.98] disabled:opacity-30"
                               >
                                 <ArrowDown className="h-3 w-3" />
                               </button>
@@ -2789,7 +2789,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                             disabled={isLocalRenderRunning}
                             onClick={() => void handleDeleteBrandMusicTrack(track.filename)}
                             title="Parçayı sil"
-                            className="rounded p-1 text-[#94A3B8] hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-30"
+                            className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98] disabled:opacity-30"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -2928,7 +2928,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             <button
               type="button"
               onClick={() => setShowSubtitlePanel((v) => !v)}
-              className="flex min-w-0 items-center gap-2.5 text-left"
+              className="inline-flex min-w-0 cursor-pointer items-center gap-2 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-left text-xs font-medium transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
             >
               <Subtitles
                 className={`h-4 w-4 shrink-0 ${
@@ -3085,7 +3085,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowKineticHighlightEditor((v) => !v)}
-                      className="flex items-center gap-2 text-left text-xs font-semibold text-[#FEF3C7] hover:text-[#F5C451]"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-left text-xs font-medium text-[#FEF3C7] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F5C451] active:scale-[0.98]"
                     >
                       <span>
                         🎯 Vurgulanacak Kilit Cümleler ({kineticCueGroups.length} seçili)
@@ -3263,7 +3263,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                         }
                       }
                     }}
-                    className="flex items-center gap-2 text-left text-xs font-semibold text-[#E2E8F0] hover:text-[#F5C451]"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-left text-xs font-medium text-[#E2E8F0] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F5C451] active:scale-[0.98]"
                   >
                     <span>📝 Seçme Altyazılar (subtitles.srt)</span>
                     <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-normal text-[#94A3B8]">
@@ -3619,7 +3619,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             <button
               type="button"
               onClick={() => setShowChapterPanel((v) => !v)}
-              className="flex min-w-0 items-center gap-2.5 text-left"
+              className="inline-flex min-w-0 cursor-pointer items-center gap-2 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-left text-xs font-medium transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
             >
               <Bookmark
                 className={`h-4 w-4 shrink-0 ${
@@ -3900,7 +3900,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                               disabled={idx === 0}
                               onClick={() => handleMoveChapter(idx, idx - 1)}
                               aria-label="Bölümü yukarı taşı"
-                              className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9] disabled:opacity-30"
+                              className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98] disabled:opacity-30"
                             >
                               <ArrowUp className="h-3.5 w-3.5" />
                             </button>
@@ -3909,7 +3909,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                               disabled={idx === chapterTitles.length - 1}
                               onClick={() => handleMoveChapter(idx, idx + 1)}
                               aria-label="Bölümü aşağı taşı"
-                              className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9] disabled:opacity-30"
+                              className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98] disabled:opacity-30"
                             >
                               <ArrowDown className="h-3.5 w-3.5" />
                             </button>
@@ -3917,7 +3917,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                               type="button"
                               onClick={() => handleDeleteChapterRow(entry.id)}
                               title="Bu bölüm başlığını sil"
-                              className="rounded p-1 text-[#64748B] hover:bg-rose-500/10 hover:text-rose-400"
+                              className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-400 active:scale-[0.98]"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -4349,7 +4349,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 type="button"
                 onClick={closeMusicPromptModal}
                 aria-label="Kapat"
-                className="rounded-md p-1.5 text-[#94A3B8] transition-colors hover:bg-white/[0.08] hover:text-white"
+                className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1.5 text-[#94A3B8] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-[0.98]"
               >
                 <X className="h-4 w-4" />
               </button>

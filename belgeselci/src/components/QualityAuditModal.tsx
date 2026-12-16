@@ -8,7 +8,6 @@ import {
   ChevronUp,
   Copy,
   Eye,
-  Image as ImageIcon,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -17,7 +16,6 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Wrench,
   X,
   Zap,
 } from 'lucide-react';
@@ -25,9 +23,6 @@ import {
   ChapterTitleEntry,
   EditorSettings,
   EraAnchorSheet,
-  QaAutoFixSafeResponse,
-  QaCleanMediaCandidate,
-  QaSceneMediaSnapshot,
   QualityAuditCategory,
   QualityAuditIssue,
   QualityAuditProgress,
@@ -37,18 +32,12 @@ import {
   TimelineScene,
 } from '../types/editor';
 import {
-  alignQaChapterCutApi,
-  applyQaCleanMediaApi,
   auditRenderedOutputMp4Api,
-  autoFixSafeQaApi,
   cancelQualityAudit,
   clearQualityAuditReport,
   fetchQualityAuditState,
-  fixQaSceneHtmlApi,
   revertQaBatchFixApi,
-  revertQaSceneFixApi,
   startQualityAudit,
-  suggestQaCleanMediaApi,
   toggleQualityAuditIssueDismissed,
 } from '../services/editorApi';
 import {
@@ -72,55 +61,6 @@ interface QualityAuditModalProps {
     chapterTitles?: ChapterTitleEntry[];
     updatedScenes?: Array<Record<string, unknown>>;
   }) => void;
-}
-
-interface IssueFixRecord {
-  revertType: 'html' | 'media';
-  summaryTr: string;
-  needsRerender?: boolean;
-  previousHtml?: string;
-  previousCustomHtmlPath?: string | null;
-  previousInlineHtml?: string | null;
-  previousRenderedPath?: string | null;
-  previousMedia?: QaSceneMediaSnapshot;
-}
-
-interface IssueMediaSuggestState {
-  loading: boolean;
-  candidates: QaCleanMediaCandidate[];
-  excludedUsedCount: number;
-  searchSuggestionTr: string;
-  emptyReasonTr?: string;
-  error?: string;
-}
-
-function isCustomHtmlScene(scene?: TimelineScene): boolean {
-  if (!scene) return false;
-  if (scene.motionSpec?.template === 'custom_html') return true;
-  if (scene.motionSpec?.customHtmlPath || scene.motionSpec?.inlineHtml) return true;
-  if (scene.mediaType === 'motion_graphic' && Boolean(scene.motionSpec?.customHtmlPath)) return true;
-  return false;
-}
-
-function isChapterCutMidWordIssue(issue: QualityAuditIssue): boolean {
-  if (issue.issueCode === 'chapter_cut_mid_word') return true;
-  const hay = `${issue.visualObservation || ''} ${issue.evidence || ''}`;
-  return /bölüm\s+(başı\s+)?kesimi|konuşma\s+ortasında/i.test(hay);
-}
-
-function getChapterCutSuggestedSec(issue: QualityAuditIssue): number | null {
-  if (typeof issue.suggestedSec === 'number' && Number.isFinite(issue.suggestedSec) && issue.suggestedSec >= 0) {
-    return issue.suggestedSec;
-  }
-  const sources = [issue.evidence || '', issue.fixHint || ''];
-  for (const text of sources) {
-    const m = text.match(/sessizlik\s+saniyesi:\s*([0-9]+(?:\.[0-9]+)?)s/i);
-    if (m) {
-      const parsed = Number(m[1]);
-      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
-    }
-  }
-  return null;
 }
 
 const CATEGORY_META: Record<
@@ -165,16 +105,6 @@ const CATEGORY_META: Record<
   },
 };
 
-const SAFE_AUTOFIX_CATEGORIES = new Set<QualityAuditCategory>([
-  'turkish_text',
-  'iconography',
-  'visual_defect',
-  'low_relevance',
-  'anachronism',
-  'weak_match',
-  'stale_animation',
-]);
-
 function formatEtaLabel(etaSec: number | null | undefined): string {
   if (typeof etaSec !== 'number' || !Number.isFinite(etaSec) || etaSec <= 0) return '';
   if (etaSec < 60) return `~${Math.round(etaSec)} sn`;
@@ -191,8 +121,6 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   onClose,
   onJumpToScene,
   onReportChange,
-  onSceneUpdated,
-  onChapterCutAligned,
 }) => {
   const [report, setReport] = useState<QualityAuditReport | null>(null);
   const [eraAnchor, setEraAnchor] = useState<EraAnchorSheet | null>(null);
@@ -208,20 +136,8 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   const [togglingIssueIds, setTogglingIssueIds] = useState<Record<string, boolean>>({});
   const [copiedReport, setCopiedReport] = useState(false);
   const [isClearingReport, setIsClearingReport] = useState(false);
-  const [fixingIssueIds, setFixingIssueIds] = useState<Record<string, boolean>>({});
-  const [revertingIssueIds, setRevertingIssueIds] = useState<Record<string, boolean>>({});
-  const [aligningChapterIssueIds, setAligningChapterIssueIds] = useState<Record<string, boolean>>({});
-  const [alignedChapterNotices, setAlignedChapterNotices] = useState<Record<string, string>>({});
-  const [applyingMediaKey, setApplyingMediaKey] = useState<string | null>(null);
-  const [issueFixRecords, setIssueFixRecords] = useState<Record<string, IssueFixRecord>>({});
-  const [issueMediaSuggestions, setIssueMediaSuggestions] = useState<
-    Record<string, IssueMediaSuggestState>
-  >({});
-  const [issueInlineErrors, setIssueInlineErrors] = useState<Record<string, string>>({});
-  const [isAutoFixingSafe, setIsAutoFixingSafe] = useState(false);
-  const [isRevertingBatch, setIsRevertingBatch] = useState(false);
-  const [autoFixResult, setAutoFixResult] = useState<QaAutoFixSafeResponse | null>(null);
-  const [batchRevertedMsg, setBatchRevertedMsg] = useState<string | null>(null);
+  const [isRevertingAutoHeal, setIsRevertingAutoHeal] = useState(false);
+  const [autoHealRevertedMsg, setAutoHealRevertedMsg] = useState<string | null>(null);
   const [isCheckingMp4, setIsCheckingMp4] = useState(false);
   const [manualMp4Audit, setManualMp4Audit] = useState<RenderedOutputMp4Audit | null>(null);
 
@@ -381,196 +297,6 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
     }
   };
 
-  const handleFixCustomHtml = async (issue: QualityAuditIssue) => {
-    const slug = projectSlug.trim();
-    if (!slug) return;
-    setIssueInlineErrors((prev) => {
-      const next = { ...prev };
-      delete next[issue.id];
-      return next;
-    });
-    setFixingIssueIds((prev) => ({ ...prev, [issue.id]: true }));
-    try {
-      const res = await fixQaSceneHtmlApi(
-        {
-          projectSlug: slug,
-          sceneIndex: issue.sceneIndex,
-          issue: {
-            id: issue.id,
-            category: issue.category,
-            severity: issue.severity,
-            visualObservation: issue.visualObservation,
-            evidence: issue.evidence,
-            fixHint: issue.fixHint,
-          },
-        },
-        editorSettings
-      );
-      setIssueFixRecords((prev) => ({
-        ...prev,
-        [issue.id]: {
-          revertType: 'html',
-          summaryTr: `HTML yamalandı${res.modelUsed ? ` (${res.modelUsed})` : ''}${res.needsRerender ? ' · Animasyon yeniden render edilecek' : ''}.`,
-          needsRerender: res.needsRerender,
-          previousHtml: res.previousHtml,
-          previousCustomHtmlPath: res.previousCustomHtmlPath,
-          previousInlineHtml: res.previousInlineHtml,
-          previousRenderedPath: res.previousRenderedPath,
-        },
-      }));
-      onSceneUpdated?.(issue.sceneIndex, res.updatedScene);
-    } catch (err) {
-      setIssueInlineErrors((prev) => ({
-        ...prev,
-        [issue.id]: err instanceof Error ? err.message : 'HTML düzeltilemedi.',
-      }));
-    } finally {
-      setFixingIssueIds((prev) => {
-        const copy = { ...prev };
-        delete copy[issue.id];
-        return copy;
-      });
-    }
-  };
-
-  const handleSuggestCleanMedia = async (issue: QualityAuditIssue) => {
-    const slug = projectSlug.trim();
-    if (!slug) return;
-    setIssueInlineErrors((prev) => {
-      const next = { ...prev };
-      delete next[issue.id];
-      return next;
-    });
-    setIssueMediaSuggestions((prev) => ({
-      ...prev,
-      [issue.id]: {
-        loading: true,
-        candidates: prev[issue.id]?.candidates || [],
-        excludedUsedCount: prev[issue.id]?.excludedUsedCount || 0,
-        searchSuggestionTr: prev[issue.id]?.searchSuggestionTr || '',
-      },
-    }));
-    try {
-      const res = await suggestQaCleanMediaApi({
-        projectSlug: slug,
-        sceneIndex: issue.sceneIndex,
-        issue: {
-          id: issue.id,
-          category: issue.category,
-          severity: issue.severity,
-          visualObservation: issue.visualObservation,
-          evidence: issue.evidence,
-          fixHint: issue.fixHint,
-        },
-      });
-      setIssueMediaSuggestions((prev) => ({
-        ...prev,
-        [issue.id]: {
-          loading: false,
-          candidates: res.candidates,
-          excludedUsedCount: res.excludedUsedCount,
-          searchSuggestionTr: res.searchSuggestionTr,
-          emptyReasonTr: res.emptyReasonTr,
-        },
-      }));
-    } catch (err) {
-      setIssueMediaSuggestions((prev) => ({
-        ...prev,
-        [issue.id]: {
-          loading: false,
-          candidates: [],
-          excludedUsedCount: 0,
-          searchSuggestionTr: '',
-          error: err instanceof Error ? err.message : 'Temiz adaylar yüklenemedi.',
-        },
-      }));
-    }
-  };
-
-  const handleApplyCleanMedia = async (
-    issue: QualityAuditIssue,
-    candidate: QaCleanMediaCandidate
-  ) => {
-    const slug = projectSlug.trim();
-    if (!slug) return;
-    const key = `${issue.id}:${candidate.id}`;
-    setApplyingMediaKey(key);
-    setIssueInlineErrors((prev) => {
-      const next = { ...prev };
-      delete next[issue.id];
-      return next;
-    });
-    try {
-      const res = await applyQaCleanMediaApi({
-        projectSlug: slug,
-        sceneIndex: issue.sceneIndex,
-        candidateId: candidate.id,
-      });
-      setIssueFixRecords((prev) => ({
-        ...prev,
-        [issue.id]: {
-          revertType: 'media',
-          summaryTr: `Temiz görsel atandı: ${res.appliedMedia.titleTr}`,
-          previousMedia: res.previousMedia,
-        },
-      }));
-      setIssueMediaSuggestions((prev) => {
-        const next = { ...prev };
-        delete next[issue.id];
-        return next;
-      });
-      onSceneUpdated?.(issue.sceneIndex, res.updatedScene);
-    } catch (err) {
-      setIssueInlineErrors((prev) => ({
-        ...prev,
-        [issue.id]: err instanceof Error ? err.message : 'Görsel sahneye atanamadı.',
-      }));
-    } finally {
-      setApplyingMediaKey(null);
-    }
-  };
-
-  const handleRevertIssueFix = async (issue: QualityAuditIssue) => {
-    const slug = projectSlug.trim();
-    const record = issueFixRecords[issue.id];
-    if (!slug || !record) return;
-    setRevertingIssueIds((prev) => ({ ...prev, [issue.id]: true }));
-    setIssueInlineErrors((prev) => {
-      const next = { ...prev };
-      delete next[issue.id];
-      return next;
-    });
-    try {
-      const res = await revertQaSceneFixApi({
-        projectSlug: slug,
-        sceneIndex: issue.sceneIndex,
-        revertType: record.revertType,
-        previousHtml: record.previousHtml,
-        previousCustomHtmlPath: record.previousCustomHtmlPath,
-        previousInlineHtml: record.previousInlineHtml,
-        previousRenderedPath: record.previousRenderedPath,
-        previousMedia: record.previousMedia,
-      });
-      setIssueFixRecords((prev) => {
-        const next = { ...prev };
-        delete next[issue.id];
-        return next;
-      });
-      onSceneUpdated?.(issue.sceneIndex, res.updatedScene);
-    } catch (err) {
-      setIssueInlineErrors((prev) => ({
-        ...prev,
-        [issue.id]: err instanceof Error ? err.message : 'Geri alma başarısız oldu.',
-      }));
-    } finally {
-      setRevertingIssueIds((prev) => {
-        const next = { ...prev };
-        delete next[issue.id];
-        return next;
-      });
-    }
-  };
-
   const sortedIssues = useMemo(() => {
     const all = report?.issues || [];
     const filtered = showDismissed ? all : all.filter((item) => !item.dismissed);
@@ -601,12 +327,8 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
       setProgress(res.progress || null);
       if (res.eraAnchor) setEraAnchor(res.eraAnchor);
       setCopiedReport(false);
-      setAutoFixResult(null);
-      setBatchRevertedMsg(null);
+      setAutoHealRevertedMsg(null);
       setManualMp4Audit(null);
-      setIssueFixRecords({});
-      setIssueMediaSuggestions({});
-      setIssueInlineErrors({});
       onReportChange?.(null);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Rapor temizlenemedi.');
@@ -640,60 +362,34 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
 
   const statusSummary = useMemo(() => getQualityAuditStatusSummary(report), [report]);
 
-  const safeFixableCount = useMemo(() => {
-    if (!report || !Array.isArray(report.issues)) return 0;
-    const seenScenes = new Set<number>();
-    for (const iss of report.issues) {
-      if (!iss || iss.dismissed) continue;
-      if (SAFE_AUTOFIX_CATEGORIES.has(iss.category)) {
-        seenScenes.add(iss.sceneIndex);
-      }
-    }
-    return seenScenes.size;
-  }, [report]);
-
-  const handleRunSafeAutoFix = async () => {
-    if (!projectSlug.trim() || isAutoFixingSafe) return;
-    setIsAutoFixingSafe(true);
-    setActionError(null);
-    setBatchRevertedMsg(null);
-    try {
-      const res = await autoFixSafeQaApi({ projectSlug }, editorSettings);
-      setAutoFixResult(res);
-      if (res.fixedCount > 0) {
-        const refreshed = await fetchQualityAuditState(projectSlug).catch(() => null);
-        if (refreshed?.report) {
-          setReport(refreshed.report);
-          onReportChange?.(refreshed.report);
-        }
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Güvenli otomatik düzeltme çalıştırılamadı.';
-      setActionError(msg);
-    } finally {
-      setIsAutoFixingSafe(false);
-    }
-  };
-
-  const handleRevertBatchFix = async () => {
-    if (!projectSlug.trim() || !autoFixResult?.batchId || isRevertingBatch) return;
-    setIsRevertingBatch(true);
+  const handleRevertAutoHeal = async () => {
+    const heal = report?.autoHeal;
+    if (!projectSlug.trim() || !heal?.batchId || isRevertingAutoHeal) return;
+    setIsRevertingAutoHeal(true);
     setActionError(null);
     try {
       const res = await revertQaBatchFixApi({
-        projectSlug,
-        batchId: autoFixResult.batchId,
-        previousSnapshots: autoFixResult.previousSnapshots,
+        projectSlug: projectSlug.trim(),
+        batchId: heal.batchId,
+        previousSnapshots: heal.previousSnapshots,
       });
-      setBatchRevertedMsg(
-        `↩️ ${res.revertedCount} sahne toplu düzeltme öncesi hâline birebir geri alındı.`
+      setAutoHealRevertedMsg(
+        `↩️ ${res.revertedCount} otomatik teknik iyileştirme önceki hâline birebir geri alındı.`
       );
-      setAutoFixResult(null);
+      setReport((prev) => {
+        if (!prev?.autoHeal) return prev;
+        const next: QualityAuditReport = {
+          ...prev,
+          autoHeal: { ...prev.autoHeal, reverted: true },
+        };
+        onReportChange?.(next);
+        return next;
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Toplu düzeltmeler geri alınamadı.';
+      const msg = err instanceof Error ? err.message : 'Otomatik iyileştirmeler geri alınamadı.';
       setActionError(msg);
     } finally {
-      setIsRevertingBatch(false);
+      setIsRevertingAutoHeal(false);
     }
   };
 
@@ -709,75 +405,6 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
       setActionError(msg);
     } finally {
       setIsCheckingMp4(false);
-    }
-  };
-
-  const handleAlignChapterCutToSilence = async (
-    issue: QualityAuditIssue,
-    suggestedSec: number
-  ) => {
-    if (!projectSlug.trim() || aligningChapterIssueIds[issue.id]) return;
-    setAligningChapterIssueIds((prev) => ({ ...prev, [issue.id]: true }));
-    setIssueInlineErrors((prev) => {
-      const next = { ...prev };
-      delete next[issue.id];
-      return next;
-    });
-    try {
-      const res = await alignQaChapterCutApi({
-        projectSlug,
-        sceneIndex: issue.sceneIndex,
-        suggestedSec,
-        currentCutSec: issue.currentCutSec,
-        chapterTitle: issue.chapterTitle,
-        issueId: issue.id,
-      });
-
-      setAlignedChapterNotices((prev) => ({
-        ...prev,
-        [issue.id]: `🧲 Bölüm kesimi ${res.previousSec.toFixed(2)}s → ${res.appliedSec.toFixed(2)}s sessizlik vadisine hizalandı ve timeline.json kaydedildi.`,
-      }));
-
-      setReport((prev) => {
-        if (!prev) return prev;
-        const nextIssues = prev.issues.map((it) =>
-          it.id === issue.id ? { ...it, dismissed: true } : it
-        );
-        const active = nextIssues.filter((it) => !it.dismissed);
-        const nextReport: QualityAuditReport = {
-          ...prev,
-          issues: nextIssues,
-          stats: {
-            ...prev.stats,
-            criticalCount: active.filter(
-              (it) => it.severity === 'critical' || it.severity === 'high'
-            ).length,
-            warningCount: active.filter(
-              (it) => it.severity !== 'critical' && it.severity !== 'high'
-            ).length,
-            dismissedCount: nextIssues.filter((it) => Boolean(it.dismissed)).length,
-          },
-        };
-        onReportChange?.(nextReport);
-        return nextReport;
-      });
-
-      onChapterCutAligned?.({
-        sceneIndex: res.sceneIndex,
-        appliedSec: res.appliedSec,
-        chapterTitles: res.chapterTitles,
-        updatedScenes: res.updatedScenes,
-      });
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Bölüm kesimi sessizliğe hizalanamadı.';
-      setIssueInlineErrors((prev) => ({ ...prev, [issue.id]: msg }));
-    } finally {
-      setAligningChapterIssueIds((prev) => {
-        const next = { ...prev };
-        delete next[issue.id];
-        return next;
-      });
     }
   };
 
@@ -832,7 +459,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
           <button
             type="button"
             onClick={() => setAnchorExpanded((v) => !v)}
-            className="flex w-full items-center justify-between gap-2 text-left text-xs"
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1.5 text-left text-xs font-medium transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.99]"
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="font-semibold text-[#FDE68A]">🧭 Dönem &amp; Alan Çıpa Kartı:</span>
@@ -1237,73 +864,44 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                 </div>
               )}
 
-              {/* v4.4-C: Safe Auto-Fix Autopilot Bar (Shown only when safe-fixable issues exist or a batch summary is active) */}
-              {(safeFixableCount > 0 || autoFixResult || batchRevertedMsg) && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-950/15 px-4 py-2.5 text-xs">
-                  <div className="min-w-0 space-y-0.5">
-                    {autoFixResult ? (
-                      <>
-                        <div className="font-semibold text-emerald-200">
-                          🤖 {autoFixResult.summaryTr}
-                        </div>
-                        {autoFixResult.needsHumanReview.length > 0 && (
-                          <div className="text-[11px] text-amber-200/85">
-                            İnsan onayı bekleyen sahneler:{' '}
-                            {autoFixResult.needsHumanReview
-                              .slice(0, 4)
-                              .map((it) => `#${it.orderNumber}`)
-                              .join(', ')}
-                            {autoFixResult.needsHumanReview.length > 4 ? '…' : ''}
-                          </div>
-                        )}
-                      </>
-                    ) : batchRevertedMsg ? (
-                      <div className="font-medium text-sky-200">{batchRevertedMsg}</div>
+              {/* v5.0.0: Quiet Single-Line Zero-Click Safe Auto-Heal Summary Strip + 1-Click Revert */}
+              {((report.autoHeal && report.autoHeal.healedCount > 0) || autoHealRevertedMsg) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-2 text-xs">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {autoHealRevertedMsg || report.autoHeal?.reverted ? (
+                      <span className="font-medium text-sky-200">
+                        {autoHealRevertedMsg ||
+                          '↩️ Otomatik teknik iyileştirmeler önceki hâline geri alındı.'}
+                      </span>
                     ) : (
-                      <div className="text-[#CBD5E1]">
-                        Yalnızca <strong className="text-emerald-200">%100 güvenli &amp; geri alınabilir</strong>{' '}
-                        bulgular (HTML yama + %75+ güvenli temiz arşiv adayı) otomatik düzeltilir.
-                      </div>
+                      <span
+                        className="truncate font-medium text-emerald-200"
+                        title={report.autoHeal?.items.map((it) => it.detailTr).join('\n')}
+                      >
+                        {report.autoHeal?.summaryTr ||
+                          `✅ ${report.autoHeal?.healedCount || 0} teknik detay otomatik iyileştirildi`}
+                      </span>
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {safeFixableCount > 0 && (
+                  {report.autoHeal &&
+                    !report.autoHeal.reverted &&
+                    !autoHealRevertedMsg &&
+                    report.autoHeal.previousSnapshots.length > 0 && (
                       <button
                         type="button"
-                        disabled={isAutoFixingSafe || isRunning}
-                        onClick={() => void handleRunSafeAutoFix()}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        disabled={isRevertingAutoHeal || isRunning}
+                        onClick={() => void handleRevertAutoHeal()}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-xs font-medium text-[#E2E8F0] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {isAutoFixingSafe ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Wrench className="h-3.5 w-3.5" />
-                        )}
-                        <span>
-                          {isAutoFixingSafe
-                            ? 'Güvenli Otopilot Çalışıyor...'
-                            : `🤖 Güvenli Olanları Otomatik Düzelt (${safeFixableCount})`}
-                        </span>
-                      </button>
-                    )}
-
-                    {autoFixResult && autoFixResult.previousSnapshots.length > 0 && (
-                      <button
-                        type="button"
-                        disabled={isRevertingBatch}
-                        onClick={() => void handleRevertBatchFix()}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:opacity-50"
-                      >
-                        {isRevertingBatch ? (
+                        {isRevertingAutoHeal ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <RotateCcw className="h-3.5 w-3.5" />
                         )}
-                        <span>↩️ Tüm Toplu Düzeltmeleri Geri Al</span>
+                        <span>{isRevertingAutoHeal ? 'Geri Alınıyor...' : '↩️ Geri Al'}</span>
                       </button>
                     )}
-                  </div>
                 </div>
               )}
 
@@ -1352,22 +950,6 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                       issue.sceneTitle || scene?.cleanTitle || `Sahne #${orderNum}`;
                     const isCritical = issue.severity === 'critical' || issue.severity === 'high';
                     const isBusy = Boolean(togglingIssueIds[issue.id]);
-                    const isHtmlScene = isCustomHtmlScene(scene);
-                    const isChapterCutIssue = isChapterCutMidWordIssue(issue);
-                    const chapterSuggestedSec = isChapterCutIssue
-                      ? getChapterCutSuggestedSec(issue)
-                      : null;
-                    const isAligningChapter = Boolean(aligningChapterIssueIds[issue.id]);
-                    const alignedNotice = alignedChapterNotices[issue.id];
-                    const isMediaLeakPriority =
-                      issue.category === 'anachronism' ||
-                      issue.category === 'duplicate_media' ||
-                      issue.category === 'missing_media';
-                    const isFixingHtml = Boolean(fixingIssueIds[issue.id]);
-                    const isReverting = Boolean(revertingIssueIds[issue.id]);
-                    const fixRecord = issueFixRecords[issue.id];
-                    const mediaSuggest = issueMediaSuggestions[issue.id];
-                    const inlineError = issueInlineErrors[issue.id];
 
                     return (
                       <article
@@ -1419,77 +1001,14 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                             </span>
                           </div>
 
-                          <div className="flex flex-wrap shrink-0 items-center gap-1.5">
-                            {isChapterCutIssue && chapterSuggestedSec !== null ? (
-                              <button
-                                type="button"
-                                disabled={isAligningChapter || !projectSlug.trim()}
-                                onClick={() =>
-                                  void handleAlignChapterCutToSilence(issue, chapterSuggestedSec)
-                                }
-                                title={`Bölüm başını ${chapterSuggestedSec.toFixed(2)}s sessizlik vadisine kaydır`}
-                                className="inline-flex items-center gap-1 rounded-md border border-emerald-400/60 bg-emerald-500/25 px-3 py-1 text-[11px] font-bold text-emerald-100 shadow-sm transition-colors hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                {isAligningChapter ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : null}
-                                <span>
-                                  {isAligningChapter
-                                    ? 'Hizalanıyor...'
-                                    : '🧲 Sessizliğe Hizala (0 Kota)'}
-                                </span>
-                              </button>
-                            ) : isHtmlScene ? (
-                              <button
-                                type="button"
-                                disabled={isFixingHtml || isReverting || !projectSlug.trim()}
-                                onClick={() => void handleFixCustomHtml(issue)}
-                                className="inline-flex items-center gap-1 rounded-md border border-sky-400/45 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-100 transition-colors hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                {isFixingHtml ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : (
-                                  <Wrench className="h-3 w-3" />
-                                )}
-                                <span>
-                                  {isFixingHtml ? 'Düzeltiliyor...' : '🔧 YZ ile HTML Düzelt'}
-                                </span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={
-                                  Boolean(mediaSuggest?.loading) ||
-                                  isReverting ||
-                                  !projectSlug.trim()
-                                }
-                                onClick={() => void handleSuggestCleanMedia(issue)}
-                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                                  isMediaLeakPriority
-                                    ? 'border-emerald-400/65 bg-emerald-500/25 font-bold text-emerald-50 shadow-sm hover:bg-emerald-500/35'
-                                    : 'border-emerald-400/40 bg-emerald-500/15 font-semibold text-emerald-100 hover:bg-emerald-500/25'
-                                }`}
-                              >
-                                {mediaSuggest?.loading ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : (
-                                  <ImageIcon className="h-3 w-3" />
-                                )}
-                                <span>
-                                  {mediaSuggest?.loading
-                                    ? 'Adaylar Aranıyor...'
-                                    : '🖼️ Temiz Aday Öner'}
-                                </span>
-                              </button>
-                            )}
-
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => {
                                 onClose();
                                 onJumpToScene(issue.sceneIndex, orderNum);
                               }}
-                              className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#FDE68A]"
+                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-xs font-medium text-[#E2E8F0] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
                             >
                               <span>Sahneye Git</span>
                               <ArrowRight className="h-3 w-3" />
@@ -1499,15 +1018,15 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleToggleDismissed(issue)}
-                              title={issue.dismissed ? 'Çözüldü işaretini kaldır' : 'Çözüldü olarak işaretle'}
-                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                              title={issue.dismissed ? 'Çözüldü / Yoksay işaretini kaldır' : 'Çözüldü veya Yoksay olarak işaretle'}
+                              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-all active:scale-[0.98] disabled:opacity-50 ${
                                 issue.dismissed
                                   ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
-                                  : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:border-emerald-400/45 hover:text-emerald-200'
+                                  : 'border-white/[0.14] bg-white/[0.06] text-[#CBD5E1] hover:border-emerald-400/45 hover:bg-white/[0.12] hover:text-emerald-200'
                               }`}
                             >
                               <Check className="h-3 w-3" />
-                              <span>Çözüldü</span>
+                              <span>{issue.dismissed ? 'Çözüldü' : 'Çözüldü / Yoksay'}</span>
                             </button>
                           </div>
                         </div>
@@ -1522,150 +1041,10 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                             <span>{issue.evidence}</span>
                           </div>
                           <div className="text-emerald-200/90">
-                            <span className="font-semibold text-emerald-300">Düzeltme Önerisi: </span>
+                            <span className="font-semibold text-emerald-300">Yönetmen Notu: </span>
                             <span>{issue.fixHint}</span>
                           </div>
                         </div>
-
-                        {/* Inline Error */}
-                        {inlineError && (
-                          <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-[11px] text-rose-200">
-                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-                            <span>{inlineError}</span>
-                          </div>
-                        )}
-
-                        {/* One-Click Chapter Cut Alignment Success */}
-                        {alignedNotice && (
-                          <div className="mt-3 flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-100">
-                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                            <span>{alignedNotice}</span>
-                          </div>
-                        )}
-
-                        {/* One-Click Fix Success + Undo Bar */}
-                        {fixRecord && (
-                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-100">
-                            <div className="flex items-center gap-1.5">
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                              <span>{fixRecord.summaryTr}</span>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={isReverting}
-                              onClick={() => void handleRevertIssueFix(issue)}
-                              className="inline-flex items-center gap-1 rounded-md border border-white/[0.15] bg-[#0B0F17] px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:border-[#D99B26]/60 disabled:opacity-50"
-                            >
-                              {isReverting ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <RotateCcw className="h-3 w-3" />
-                              )}
-                              <span>{isReverting ? 'Geri Alınıyor...' : '↩️ Geri Al'}</span>
-                            </button>
-                          </div>
-                        )}
-
-                        {/* Inline Clean Media Candidates Grid (max 4, 100% Zero-Duplicate) */}
-                        {mediaSuggest && !mediaSuggest.loading && (
-                          <div className="mt-3 rounded-lg border border-white/[0.08] bg-[#0B0F17]/90 p-3">
-                            {mediaSuggest.error ? (
-                              <p className="text-[11px] text-rose-300">{mediaSuggest.error}</p>
-                            ) : mediaSuggest.candidates.length === 0 ? (
-                              <div className="space-y-1 text-[11px]">
-                                <p className="text-amber-200">
-                                  {mediaSuggest.emptyReasonTr ||
-                                    'Kütüphanede uygun kullanılmamış aday bulunamadı.'}
-                                </p>
-                                {mediaSuggest.searchSuggestionTr && (
-                                  <p className="text-[#94A3B8]">
-                                    Dönem uyumlu temiz arama önerisi:{' '}
-                                    <span className="font-mono text-[#E2E8F0]">
-                                      {mediaSuggest.searchSuggestionTr}
-                                    </span>
-                                  </p>
-                                )}
-                              </div>
-                            ) : (
-                              <div className="space-y-2">
-                                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#94A3B8]">
-                                  <span>
-                                    Projede kullanılmamış {mediaSuggest.candidates.length} temiz aday
-                                    (0 kota · Sıfır Duble Kalkanı)
-                                  </span>
-                                  {mediaSuggest.excludedUsedCount > 0 && (
-                                    <span className="text-[10px] text-[#64748B]">
-                                      {mediaSuggest.excludedUsedCount} kullanılan dosya elendi
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                                  {mediaSuggest.candidates.map((cand) => {
-                                    const applyKey = `${issue.id}:${cand.id}`;
-                                    const isApplyingThis = applyingMediaKey === applyKey;
-                                    return (
-                                      <div
-                                        key={cand.id}
-                                        className="flex flex-col overflow-hidden rounded-lg border border-white/[0.08] bg-[#131924]"
-                                      >
-                                        <div className="relative aspect-video w-full overflow-hidden bg-black">
-                                          {cand.mediaKind === 'video' ? (
-                                            <video
-                                              src={cand.previewUrl}
-                                              muted
-                                              playsInline
-                                              preload="metadata"
-                                              className="h-full w-full object-cover"
-                                            />
-                                          ) : (
-                                            <img
-                                              src={cand.previewUrl}
-                                              alt={cand.titleTr}
-                                              loading="lazy"
-                                              className="h-full w-full object-cover"
-                                            />
-                                          )}
-                                        </div>
-                                        <div className="flex flex-1 flex-col justify-between p-2">
-                                          <div>
-                                            <p
-                                              className="truncate text-[11px] font-semibold text-[#F1F5F9]"
-                                              title={cand.filename}
-                                            >
-                                              {cand.titleTr}
-                                            </p>
-                                            <p className="mt-0.5 line-clamp-2 text-[10px] text-[#94A3B8]">
-                                              {cand.reasonTr}
-                                            </p>
-                                          </div>
-                                          <button
-                                            type="button"
-                                            disabled={Boolean(applyingMediaKey)}
-                                            onClick={() =>
-                                              void handleApplyCleanMedia(issue, cand)
-                                            }
-                                            className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-100 ring-1 ring-emerald-400/35 transition-colors hover:bg-emerald-500/30 disabled:opacity-50"
-                                          >
-                                            {isApplyingThis ? (
-                                              <Loader2 className="h-3 w-3 animate-spin" />
-                                            ) : (
-                                              <Check className="h-3 w-3" />
-                                            )}
-                                            <span>
-                                              {isApplyingThis
-                                                ? 'Atanıyor...'
-                                                : '✓ Bu Görseli Ata'}
-                                            </span>
-                                          </button>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        )}
                       </article>
                     );
                   })}

@@ -9425,8 +9425,22 @@ def _build_broadcast_audio_filtergraph(
         max_dur = max(0.3, float(ev.get("durationSec") or 5.0))
         probed_dur = float(ev.get("probedDurationSec") or 0.0)
         eff_dur = min(max_dur, probed_dur) if probed_dur > 0.2 else max_dur
-        fade_in = max(0.02, min(float(ev.get("fadeInSec") or 0.4), eff_dur * 0.4))
-        fade_out = max(0.05, min(float(ev.get("fadeOutSec") or 0.8), eff_dur * 0.45))
+        ev_concept = str(ev.get("concept") or ev.get("categoryId") or ev.get("category") or "")
+        ev_fname = Path(str(ev["path"])).name
+        if micro_sfx.is_ambient_jl_cut_sfx(
+            concept=ev_concept, file_name=ev_fname, file_path=str(ev["path"])
+        ):
+            fade_in, fade_out = micro_sfx.compute_jl_cut_sfx_envelope(
+                eff_dur,
+                concept=ev_concept,
+                file_name=ev_fname,
+                file_path=str(ev["path"]),
+                requested_fade_in=ev.get("fadeInSec"),
+                requested_fade_out=ev.get("fadeOutSec"),
+            )
+        else:
+            fade_in = max(0.02, min(float(ev.get("fadeInSec") or 0.4), eff_dur * 0.4))
+            fade_out = max(0.05, min(float(ev.get("fadeOutSec") or 0.8), eff_dur * 0.45))
         fade_out_st = max(0.0, eff_dur - fade_out)
         eff_db = max(-30.0, min(-4.0, float(ev.get("effectiveDb", -14.0))))
         lbl = f"rsfx{idx}"

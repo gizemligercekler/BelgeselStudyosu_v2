@@ -55,6 +55,7 @@ import {
   readProjectSelectiveSubtitles,
   writeProjectSelectiveSubtitles,
 } from './server/selectiveSubtitlesSrt.ts';
+import { scoreAndNormalizeScenePlan } from './server/preFlightPlanScorer.ts';
 import {
   DEFAULT_VISUAL_MOOD_PRESET,
   normalizeVisualMoodPresetOrUndefined,
@@ -180,6 +181,7 @@ import {
   runDeterministicPreAudit,
   runLocalPreChecks,
   runQualityAudit,
+  runZeroClickSafeAutoHeal,
   SAFE_AUTOFIX_CONFIDENCE_THRESHOLD,
   sanitizeCrossProjectMusicFromTimeline,
   startQualityAuditBackgroundJob,
@@ -18649,7 +18651,7 @@ ${enrichPayloadText}`;
         }
       }
 
-      const scenes = finalScenes.map((sc, idx) => ({
+      const rawPlannedScenes = finalScenes.map((sc, idx) => ({
         orderNumber: firstNum + idx,
         title: sc.title,
         era: sc.era,
@@ -18670,12 +18672,22 @@ ${enrichPayloadText}`;
         ...(sc.warningNote ? { warningNote: sc.warningNote } : {}),
       }));
 
+      // v5.0.0: 0-LLM Probabilistic Pre-Flight Plan Risk Engine (normalizes <2.5s flash cuts,
+      // AI text-gibberish prompts, <0.78 stock -> ai_image, 4+ static monotony, and atomic SFX)
+      const preFlight = scoreAndNormalizeScenePlan(rawPlannedScenes, {
+        projectContext: payload.documentaryContext || '',
+      });
+      if (preFlight.actions.length > 0) {
+        console.log(`[/${logLabel}] Pre-Flight v5.0.0: ${preFlight.summary.summaryTr}`);
+      }
+
       return {
-        scenes,
+        scenes: preFlight.scenes,
         modelUsed: mainModelUsed,
         isHybridMode,
         editorialAdjustments,
         megaScenesReplannedCount,
+        preFlightSummary: preFlight.summary,
       };
   };
 
@@ -28006,6 +28018,25 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         if (shouldPersistExisting || Array.isArray(existingTimeline.scenes)) {
           await writeJsonFileAtomic(timelinePath, existingTimeline);
         }
+      }
+
+      // v5.0.0: Zero-Click Safe Auto-Heal runs silently before final export
+      // (custom_html sharpness/flat2D/safe-box excl. brand_intro, SFX sync excl. sfxLocked, chapter silence snap)
+      try {
+        const preExportHeal = await runZeroClickSafeAutoHeal({
+          projectDir,
+          projectSlug: rawSlug,
+          sfxLibraryDir: SFX_LIBRARY_DIR,
+        });
+        if (preExportHeal.healedCount > 0) {
+          console.log(`[render-final] v5.0.0 Zero-Click Auto-Heal (${rawSlug}): ${preExportHeal.summaryTr}`);
+          const refreshedTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath).catch(() => null);
+          if (refreshedTimeline && Array.isArray(refreshedTimeline.scenes)) {
+            renderScenesForShield = refreshedTimeline.scenes as SubtitleOverlapSceneLike[];
+          }
+        }
+      } catch (healErr) {
+        console.warn('[render-final] Pre-export auto-heal non-fatal warning:', healErr);
       }
 
       if (typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0) {

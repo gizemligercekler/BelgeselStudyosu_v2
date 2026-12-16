@@ -73,6 +73,7 @@ import {
   sanitizeSlugClient,
 } from './utils/sceneMediaMeta';
 import { generateAutoSfxTrack } from './utils/sfxPlanner';
+import { autoSyncSingleSceneSfx } from './utils/sfxMatcher';
 import { notifyError, notifySuccess } from './utils/soundNotifier';
 import {
   isServerReachable,
@@ -416,6 +417,7 @@ function hydrateTimelineScenesFromDisk(
           ? { atmosphereTag: raw.atmosphereTag.trim() }
           : {}),
         ...(raw.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
+        ...(raw.sfxLocked === true ? { sfxLocked: true } : {}),
         ...(typeof raw.sfxVolumeDb === 'number' && Number.isFinite(raw.sfxVolumeDb)
           ? {
               sfxVolumeDb: Math.max(
@@ -1932,8 +1934,26 @@ export default function App() {
   };
 
   const handleUpdateScene = (sceneIndex: number, patch: Partial<TimelineScene>) => {
+    const isExplicitSfxPatch =
+      'customSfx' in patch || 'muteAutoSfx' in patch || 'sfxLocked' in patch || 'sfxVolumeDb' in patch;
+    const isVisualOrAtmoPatch =
+      'filename' in patch ||
+      'imagePath' in patch ||
+      'atmosphereTag' in patch ||
+      'imagePrompt' in patch ||
+      'mediaType' in patch ||
+      'videoClips' in patch ||
+      'motionSpec' in patch;
+
     setScenes((prev) =>
-      prev.map((sc, idx) => (idx === sceneIndex ? { ...sc, ...patch } : sc))
+      prev.map((sc, idx) => {
+        if (idx !== sceneIndex) return sc;
+        const merged: TimelineScene = { ...sc, ...patch };
+        if (isVisualOrAtmoPatch && !isExplicitSfxPatch && merged.sfxLocked !== true) {
+          return autoSyncSingleSceneSfx(merged).scene;
+        }
+        return merged;
+      })
     );
   };
 

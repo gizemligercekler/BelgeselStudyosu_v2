@@ -341,12 +341,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                       disabled={!enabled}
                       title={stepTitle}
                       onClick={() => enabled && onSelectStep(item.step)}
-                      className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-sm transition-colors lg:px-2.5 ${
+                      className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-sm transition-all lg:px-2.5 ${
                         active
-                          ? 'bg-[#1A2230] font-medium text-[#F1F5F9] ring-1 ring-white/[0.08]'
+                          ? 'border-white/20 bg-[#1A2230] font-medium text-[#F1F5F9] shadow-sm'
                           : enabled
-                            ? 'text-[#94A3B8] hover:bg-white/[0.04] hover:text-[#F1F5F9]'
-                            : 'cursor-not-allowed text-[#475569]'
+                            ? 'cursor-pointer border-white/[0.12] bg-white/[0.04] text-[#CBD5E1] hover:border-white/25 hover:bg-white/[0.10] hover:text-[#F1F5F9] active:scale-[0.98]'
+                            : 'cursor-not-allowed border-transparent bg-transparent text-[#475569]'
                       }`}
                     >
                       <span
@@ -446,7 +446,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                             onClick={() => void refreshProjectsList()}
                             disabled={isLoadingProjects}
                             title="Proje listesini yenile"
-                            className="rounded p-1 text-[#64748B] transition-colors hover:bg-white/[0.06] hover:text-[#CBD5E1] disabled:opacity-40"
+                            className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98] disabled:opacity-40"
                           >
                             <RefreshCw
                               className={`h-3 w-3 ${isLoadingProjects ? 'animate-spin text-[#D99B26]' : ''}`}
@@ -916,7 +916,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               onClick={handleCloseNewProjectModal}
               aria-label="Kapat"
-              className="rounded-md p-1 text-[#64748B] transition-colors hover:bg-white/[0.06] hover:text-[#E2E8F0]"
+              className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#E2E8F0] active:scale-[0.98]"
             >
               <X className="h-4 w-4" />
             </button>

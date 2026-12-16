@@ -687,6 +687,8 @@ export interface TimelineScene {
   existsOnDisk?: boolean;
   /** v4.7.7: true ise bu sahnede otomatik Event-SFX / Micro-SFX çalınmaz */
   muteAutoSfx?: boolean;
+  /** v5.0.0: true ise kullanıcı SFX'i elle belirledi/susturdu; oto-SFX ve oto-iyileştirme bu sahneyi asla ezmez */
+  sfxLocked?: boolean;
   /** v4.7.7: sfx-library/ içi göreli yol ile sahneye özel gerçek SFX ataması */
   customSfx?: SceneCustomSfxConfig | null;
   /** v4.8.1: Sahne SFX ses seviyesi (-30..-4 dB; hem customSfx hem otomatik Event-SFX için) */
@@ -1032,13 +1034,54 @@ export interface ProductionAuditSummary {
 export interface SafeAutoFixBatchSnapshot {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media';
+  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
   previousHtml?: string;
   previousCustomHtmlPath?: string | null;
   previousInlineHtml?: string | null;
   previousRenderedPath?: string | null;
   previousMedia?: QaSceneMediaSnapshot;
+  previousSfx?: {
+    customSfx?: {
+      path?: string;
+      label?: string;
+      volumeDb?: number;
+    } | null;
+    muteAutoSfx?: boolean;
+    sfx?: string;
+    sfxLocked?: boolean;
+  };
+  previousChapterCut?: {
+    prevSceneIndex?: number;
+    prevEndSec?: number;
+    prevDurationSec?: number;
+    prevRenderDurationSec?: number;
+    targetStartSec: number;
+    targetDurationSec: number;
+    targetRenderDurationSec?: number;
+    chapterIndex?: number;
+    prevChapterStartSec?: number;
+  };
   appliedDescriptionTr: string;
+}
+
+export interface ZeroClickAutoHealItem {
+  sceneIndex: number;
+  orderNumber: number;
+  kind: 'html' | 'sfx' | 'chapter_cut';
+  detailTr: string;
+}
+
+export interface ZeroClickAutoHealSummary {
+  batchId: string;
+  healedCount: number;
+  htmlCount: number;
+  sfxCount: number;
+  chapterCutCount: number;
+  skippedLockedSfxCount: number;
+  items: ZeroClickAutoHealItem[];
+  previousSnapshots: SafeAutoFixBatchSnapshot[];
+  summaryTr: string;
+  reverted?: boolean;
 }
 
 export interface QaAutoFixSafeResponse {
@@ -1049,7 +1092,7 @@ export interface QaAutoFixSafeResponse {
   fixedScenes: Array<{
     sceneIndex: number;
     orderNumber: number;
-    fixKind: 'html' | 'media';
+    fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
     category: string;
     confidence?: number;
     detailTr: string;
@@ -1086,6 +1129,10 @@ export interface QualityAuditReport {
   skippedScenes: QualityAuditSkippedScene[];
   issues: QualityAuditIssue[];
   productionAudit?: ProductionAuditSummary;
+  /** v5.0.0: Sıfır-tık güvenli otomatik iyileştirme özeti + tek-tık geri alma anlık görüntüleri */
+  autoHeal?: ZeroClickAutoHealSummary;
+  /** v5.0.0: Sıfır-gürültü filtresiyle bastırılan kozmetik/otomatik çözülmüş madde sayısı */
+  noiseSuppressedCount?: number;
   partial?: boolean;
   stoppedReason?: string;
   errorCode?: string;

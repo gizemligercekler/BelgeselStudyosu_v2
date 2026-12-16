@@ -318,8 +318,8 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                   </p>
                 )}
               </div>
-              <div className="flex items-center justify-center gap-3 pt-1">
-                <span className="text-xs text-[#94A3B8] underline decoration-white/20 underline-offset-4 group-hover:text-[#F1F5F9]">
+              <div className="flex items-center justify-center gap-2 pt-1">
+                <span className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-xs font-medium text-[#E2E8F0] transition-all group-hover:border-white/25 group-hover:bg-white/[0.12]">
                   Dosyayı Değiştir
                 </span>
                 <button
@@ -328,7 +328,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                     e.stopPropagation();
                     onClearAudio();
                   }}
-                  className="text-xs text-[#64748B] hover:text-rose-400"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-200 active:scale-[0.98]"
                 >
                   Kaldır
                 </button>
@@ -447,7 +447,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                     type="button"
                     onClick={onClearSrt}
                     title="SRT dosyasını kaldır"
-                    className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98]"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -484,7 +484,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                     type="button"
                     onClick={onClearTimingPlan}
                     title="Süre planı (.txt) dosyasını kaldır"
-                    className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98]"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -526,7 +526,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                       disabled={isProcessing}
                       onClick={() => selectiveSrtInputRef.current?.click()}
                       title="Başka bir seçme .SRT dosyası yükle"
-                      className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-xs font-medium text-[#E2E8F0] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
                     >
                       Değiştir
                     </button>
@@ -534,7 +534,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                       type="button"
                       onClick={onClearSelectiveSrt}
                       title="Seçme altyazıyı kaldır"
-                      className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                      className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -574,7 +574,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                       disabled={isProcessing}
                       onClick={() => chaptersInputRef.current?.click()}
                       title="Başka bir bölüm başlığı dosyası yükle"
-                      className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-xs font-medium text-[#E2E8F0] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
                     >
                       Değiştir
                     </button>
@@ -582,7 +582,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                       type="button"
                       onClick={onClearChapterTitles}
                       title="Bölüm başlıklarını kaldır"
-                      className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                      className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>

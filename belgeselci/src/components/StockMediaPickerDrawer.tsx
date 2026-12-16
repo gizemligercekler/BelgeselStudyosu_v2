@@ -905,7 +905,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="rounded p-1 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9]"
+          className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98]"
           aria-label="Medya Arşivini kapat"
         >
           <X className="h-4 w-4" />
@@ -1237,7 +1237,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                       setSelectedArchiveIds(new Set());
                       setConfirmBulkDelete(false);
                     }}
-                    className="text-[10px] text-[#94A3B8] underline hover:text-[#F1F5F9]"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98]"
                   >
                     Seçimi Temizle
                   </button>

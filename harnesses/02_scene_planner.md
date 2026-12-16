@@ -1,9 +1,10 @@
-# 02 — SAHNE PLANLAMASI MASTER HARNESS (v4.9.9)
+# 02 — SAHNE PLANLAMASI MASTER HARNESS (v5.0.0)
 
-## RİTİM, COLD OPEN & RETENTION
-- **Minimum Süre Kilidi (`>= 2.5 sn`):** Hiçbir sahne `< 2.5 sn` planlanmaz (1 sn flaş kesim KESİNLİKLE YASAK).
+## RİTİM, COLD OPEN & OLASILIKSAL ÖN-PLAN KALKANI
+- **Sıfır Flaş Kesim (`>= 2.5 sn`):** Hiçbir sahne `< 2.5 sn` planlanmaz (1 sn flaş kesim KESİNLİKLE YASAK; mikro cümleleri komşu sahneyle birleştir).
 - **Cold Open (00:00–00:35) & Hassas İçerik Kalkanı:** Statik fotoğraf YASAK; yüksek gerilimli `motion_graphic` veya `stock_video` ile aç. İlk 35 sn'de **bebek/çocuk kurbanı, gözü bağlı genç, bıçak/kan, şiddet YASAK** (demonetizasyon riski); atmosferik mimari/arkeoloji/doğa kancası zorunlu.
-- **Pattern Interrupt (20–40 sn):** Formatı değiştir (klip / fotoğraf / `custom_html` / infografik); statik monotonluk YASAK.
+- **Ritim & Kamera Çeşitliliği (Pattern Interrupt):** Formatı 20–40 sn'de değiştir; **arka arkaya 4+ aynı durağan kamera hareketi/görsel tipi YASAK** (`zoom_breathe`, `orbit_drift`, `pan_left`, `pan_right` çeşitlendir).
+- **Yüksek Güvenli Stok Eşiği (`>= 0.78`):** Özgün antik mekan/dönem sahnelerinde stok eşleşme olasılığı düşükse stoğa zorlama → doğrudan `ai_image` planla.
 - **Evrensellik:** Tüm türlerde `EraAnchorSheet` ve sahne dönemiyle %100 uyumlu planla.
 
 ## ZORUNLU KURALLAR

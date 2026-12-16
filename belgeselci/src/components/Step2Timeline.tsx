@@ -3418,6 +3418,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       scene: TimelineScene,
       patch: {
         muteAutoSfx?: boolean;
+        sfxLocked?: boolean;
         customSfx?: SceneCustomSfxConfig | null;
         sfxVolumeDb?: number | null;
       }
@@ -4545,7 +4546,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 type="button"
                 onClick={() => setThemeRefreshBanner(null)}
                 aria-label="Bildirimi kapat"
-                className="rounded p-1 text-violet-200/70 hover:bg-white/[0.06] hover:text-white"
+                className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-violet-200/80 transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-[0.98]"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -4606,7 +4607,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               <button
                 type="button"
                 onClick={() => setReplaceAudioBanner(null)}
-                className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+                className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
                 aria-label="Bildirimi kapat"
               >
                 ✕
@@ -4695,7 +4696,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         replaceAudioBanner.resyncResult!.staleMotionSceneIds
                       )
                     }
-                    className="inline-flex items-center gap-1 rounded border border-violet-400/50 bg-violet-500/20 px-2.5 py-0.5 font-semibold text-violet-100 underline-offset-2 transition-colors hover:bg-violet-500/30 hover:underline disabled:opacity-50"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/20 px-2.5 py-1 text-xs font-medium text-violet-100 transition-all hover:border-violet-300/65 hover:bg-violet-500/30 active:scale-[0.98] disabled:opacity-50"
                   >
                     <Wand2 className="h-3 w-3 text-violet-300" />
                     <span>
@@ -4739,7 +4740,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               <button
                 type="button"
                 onClick={() => setTimeShiftBanner(null)}
-                className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+                className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
               >
                 ✕
               </button>
@@ -4769,7 +4770,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <button
               type="button"
               onClick={() => setAiSyncBanner(null)}
-              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+              className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
             >
               ✕
             </button>
@@ -4813,7 +4814,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <button
               type="button"
               onClick={() => setAutoFillBanner(null)}
-              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+              className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
             >
               ✕
             </button>
@@ -4893,7 +4894,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <button
               type="button"
               onClick={() => setMotionBanner(null)}
-              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+              className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
             >
               ✕
             </button>
@@ -4919,7 +4920,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <button
               type="button"
               onClick={() => setSfxBanner(null)}
-              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+              className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
             >
               ✕
             </button>
@@ -4945,7 +4946,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             <button
               type="button"
               onClick={() => setSaveTimelineBanner(null)}
-              className="shrink-0 text-[11px] opacity-70 hover:opacity-100"
+              className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] active:scale-[0.98]"
             >
               ✕
             </button>
@@ -5549,7 +5550,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     onClick={handleTogglePlayerMute}
                     aria-label={isPlayerMuted || playerVolume <= 0.001 ? 'Sesi aç' : 'Sessize al'}
                     title={isPlayerMuted || playerVolume <= 0.001 ? 'Sesi aç' : 'Sessize al'}
-                    className="text-[#CBD5E1] transition-colors hover:text-[#D99B26]"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#D99B26] active:scale-[0.98]"
                   >
                     {isPlayerMuted || playerVolume <= 0.001 ? (
                       <VolumeX className="h-3.5 w-3.5 text-rose-400" />
@@ -6041,7 +6042,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                                   type="button"
                                   onClick={() => handleRemoveSubClip(idx, scene, clIdx)}
                                   title="Alt-klibi kaldır"
-                                  className="text-emerald-300/70 hover:text-rose-300"
+                                  className="inline-flex cursor-pointer items-center justify-center rounded border border-emerald-400/25 bg-emerald-500/10 p-0.5 text-emerald-300/80 transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-300 active:scale-[0.98]"
                                 >
                                   <Trash2 className="h-2.5 w-2.5" />
                                 </button>
@@ -6842,7 +6843,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         disabled={scenes.length === 0}
                         onClick={() => setOmniVideoModalOpen(true)}
                         title="Gemini Omni 1.2 Flash (5–10 Altın Sahne)"
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-300/90 underline-offset-4 transition-colors hover:text-violet-200 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-violet-400/35 bg-violet-500/12 px-2.5 py-1 text-xs font-medium text-violet-200 transition-all hover:border-violet-300/55 hover:bg-violet-500/22 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <Film className="h-3.5 w-3.5" />
                         <span>Omni Video (Omni 1.2 Flash)</span>
@@ -6888,7 +6889,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           disabled={scenes.length === 0}
                           onClick={() => setOmniVideoModalOpen(true)}
                           title="Gemini Omni 1.2 Flash (5–10 Altın Sahne)"
-                          className="inline-flex items-center gap-1.5 px-1.5 py-1 text-xs font-medium text-violet-300/90 underline-offset-4 transition-colors hover:text-violet-200 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-violet-400/35 bg-violet-500/12 px-2.5 py-1 text-xs font-medium text-violet-200 transition-all hover:border-violet-300/55 hover:bg-violet-500/22 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Film className="h-3.5 w-3.5" />
                           <span>Omni Video (Omni 1.2 Flash)</span>
@@ -7317,7 +7318,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   type="button"
                   onClick={() => setVisionAuditOpen(false)}
                   aria-label="YZ Görsel Editörünü kapat"
-                  className="rounded-md p-1.5 text-[#94A3B8] hover:bg-white/[0.06] hover:text-[#F1F5F9]"
+                  className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1.5 text-[#94A3B8] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98]"
                 >
                   <X className="h-4 w-4" />
                 </button>

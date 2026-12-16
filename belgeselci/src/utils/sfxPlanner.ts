@@ -40,6 +40,7 @@ function clampVolumeDb(db: number): number {
 
 function sceneHasVisualOrAtmosphereLightning(sc: TimelineScene): boolean {
   if (sc.muteAutoSfx === true) return false;
+  if (sc.sfxLocked === true) return false;
   if (sc.customSfx?.path && sc.customSfx.path.trim().length > 0) return false;
   const scRec = sc as unknown as Record<string, unknown>;
   const atm = [

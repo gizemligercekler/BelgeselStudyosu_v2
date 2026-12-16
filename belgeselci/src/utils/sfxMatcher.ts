@@ -39,6 +39,8 @@ export interface SfxMatchableScene {
     volumeDb?: number;
   } | null;
   muteAutoSfx?: boolean;
+  /** v5.0.0: Kullanıcı elle SFX seçtiğinde veya susturduğunda oto-SFX tarafından asla ezilmez */
+  sfxLocked?: boolean;
   sfx?: string;
   template?: string;
   guideEnabled?: boolean;
@@ -567,7 +569,7 @@ export function detectSceneSfxVisualMismatch(
   // Case (ii): Active high-signal visual/atmosphere cue (lightning, rain, fire) with NO SFX assigned
   // (skip if user explicitly muted auto SFX)
   if (!scene.muteAutoSfx && !effectiveSfxName) {
-    const highPriorityOrder: PhysicalSfxConcept[] = ['thunder', 'rain', 'fire'];
+    const highPriorityOrder: PhysicalSfxConcept[] = ['thunder', 'rain', 'fire', 'sea', 'wind'];
     const isStrongAtmosphereCue = (c: PhysicalSfxConcept): boolean => {
       if (c === 'thunder') {
         return (
@@ -588,6 +590,25 @@ export function detectSceneSfxVisualMismatch(
           sig.atmosphereFolded.includes('ember') ||
           sig.actorTokens.has('torch_fire') ||
           /\b(?:blazing\s*fire|burning\s*(?:temple|city|altar|pyre)|wildfire|inferno|bonfire|campfire|flaming\s*torch|yangin|alevler)\b/.test(
+            sig.visualFolded
+          )
+        );
+      }
+      if (c === 'sea') {
+        return (
+          sig.atmosphereFolded.includes('sea') ||
+          sig.atmosphereFolded.includes('ocean') ||
+          sig.atmosphereFolded.includes('wave') ||
+          /\b(?:crashing\s*waves|rough\s*sea|stormy\s*sea|ocean\s*waves|deniz\s*dalga\w*)\b/.test(
+            sig.visualFolded
+          )
+        );
+      }
+      if (c === 'wind') {
+        return (
+          sig.atmosphereFolded.includes('wind') ||
+          sig.atmosphereFolded.includes('sandstorm') ||
+          /\b(?:sandstorm|dust\s*storm|howling\s*wind|col\s*firtina\w*|kum\s*firtina\w*)\b/.test(
             sig.visualFolded
           )
         );
@@ -1100,5 +1121,162 @@ export function summarizeRealSfxEvents(
     totalCount: events.length,
     breakdown,
     summaryTextTr,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// v5.0.0 — 100% Automatic Audio-Visual SFX Lifecycle (`sfxLocked` protected)
+// ---------------------------------------------------------------------------
+
+export interface AutoSyncSingleSceneSfxResult<T extends SfxMatchableScene> {
+  scene: T;
+  changed: boolean;
+  action: 'none' | 'skipped_locked' | 'cleared_contradictory' | 'assigned_visual_sfx';
+  detailTr?: string;
+  concept?: PhysicalSfxConcept;
+}
+
+export interface AutoSyncSceneAudioVisualSfxResult<T extends SfxMatchableScene> {
+  scenes: T[];
+  changedCount: number;
+  repairedIndices: number[];
+  skippedLockedIndices: number[];
+  actions: Array<{
+    sceneIndex: number;
+    action: 'cleared_contradictory' | 'assigned_visual_sfx';
+    detailTr: string;
+    concept?: PhysicalSfxConcept;
+  }>;
+}
+
+export function resolveRecommendedSfxRelPath(
+  concept: PhysicalSfxConcept,
+  recommendedFile?: string,
+  availableRelPaths?: ReadonlyArray<string>
+): { relPath: string; label: string } {
+  const defaultFile = recommendedFile || RECOMMENDED_SFX_FILE_BY_CONCEPT[concept];
+  if (Array.isArray(availableRelPaths) && availableRelPaths.length > 0) {
+    const matched = availableRelPaths.find((rel) => inferPhysicalConceptFromSfxName(rel) === concept);
+    if (matched) {
+      const parts = matched.split('/');
+      return { relPath: matched, label: parts[parts.length - 1] || defaultFile };
+    }
+  }
+  const relPath =
+    concept === 'thunder'
+      ? `thunder_lightning/${defaultFile}`
+      : `events/${defaultFile}`;
+  return { relPath, label: defaultFile };
+}
+
+/**
+ * v5.0.0: Synchronizes a single scene's audio-visual SFX deterministically (0 LLM).
+ * - Strictly skips scenes where `scene.sfxLocked === true`.
+ * - Clears contradictory physical SFX (sets `muteAutoSfx = true`, removes conflicting `customSfx`/`sfx`).
+ * - Auto-assigns matching physical SFX when visual/atmosphere confirms thunder/rain/fire/sea/wind.
+ */
+export function autoSyncSingleSceneSfx<T extends SfxMatchableScene>(
+  scene: T,
+  options?: { availableSfxRelPaths?: ReadonlyArray<string> }
+): AutoSyncSingleSceneSfxResult<T> {
+  if (!scene || typeof scene !== 'object') {
+    return { scene, changed: false, action: 'none' };
+  }
+  if (scene.sfxLocked === true) {
+    return { scene, changed: false, action: 'skipped_locked' };
+  }
+
+  // First check current scene state
+  let check = detectSceneSfxVisualMismatch(scene);
+
+  // If scene was previously auto-muted (NOT locked by user) and visual/atmosphere now strongly
+  // depicts a physical cue (e.g. user changed scene visual to lightning/fire/rain), re-check unmuted
+  if (!check.hasMismatch && scene.muteAutoSfx === true && !scene.customSfx?.path && !scene.sfx) {
+    const unmutedProbe = detectSceneSfxVisualMismatch({ ...scene, muteAutoSfx: false });
+    if (unmutedProbe.hasMismatch && unmutedProbe.kind === 'missing_sfx_for_visual') {
+      check = unmutedProbe;
+    }
+  }
+
+  if (!check.hasMismatch) {
+    return { scene, changed: false, action: 'none' };
+  }
+
+  if (check.kind === 'contradictory_sfx') {
+    const next: T = { ...scene };
+    delete next.customSfx;
+    delete next.sfx;
+    next.muteAutoSfx = true;
+    return {
+      scene: next,
+      changed: true,
+      action: 'cleared_contradictory',
+      concept: check.assignedConcept ?? undefined,
+      detailTr: `Görselle çelişen fiziksel SFX temizlendi (${check.assignedSfxName || check.assignedConcept || 'SFX'})`,
+    };
+  }
+
+  if (check.kind === 'missing_sfx_for_visual' && check.recommendedConcept) {
+    const resolved = resolveRecommendedSfxRelPath(
+      check.recommendedConcept,
+      check.recommendedSfxFile,
+      options?.availableSfxRelPaths
+    );
+    const next: T = {
+      ...scene,
+      muteAutoSfx: false,
+      customSfx: {
+        path: resolved.relPath,
+        label: resolved.label,
+        volumeDb: -18,
+      },
+    };
+    return {
+      scene: next,
+      changed: true,
+      action: 'assigned_visual_sfx',
+      concept: check.recommendedConcept,
+      detailTr: `Görsel-işitsel SFX otomatik atandı (${resolved.label})`,
+    };
+  }
+
+  return { scene, changed: false, action: 'none' };
+}
+
+/**
+ * v5.0.0: Runs 0-LLM automatic audio-visual SFX sync across an array of scenes,
+ * strictly honoring user-locked (`sfxLocked: true`) scenes.
+ */
+export function autoSyncSceneAudioVisualSfx<T extends SfxMatchableScene>(
+  scenes: ReadonlyArray<T>,
+  options?: { availableSfxRelPaths?: ReadonlyArray<string> }
+): AutoSyncSceneAudioVisualSfxResult<T> {
+  const nextScenes: T[] = [];
+  const repairedIndices: number[] = [];
+  const skippedLockedIndices: number[] = [];
+  const actions: AutoSyncSceneAudioVisualSfxResult<T>['actions'] = [];
+
+  for (let i = 0; i < scenes.length; i++) {
+    const res = autoSyncSingleSceneSfx(scenes[i], options);
+    nextScenes.push(res.scene);
+    if (res.action === 'skipped_locked') {
+      skippedLockedIndices.push(i);
+    } else if (res.changed && (res.action === 'cleared_contradictory' || res.action === 'assigned_visual_sfx')) {
+      repairedIndices.push(i);
+      actions.push({
+        sceneIndex: i,
+        action: res.action,
+        detailTr: res.detailTr || 'SFX otomatik eşitlendi',
+        ...(res.concept ? { concept: res.concept } : {}),
+      });
+    }
+  }
+
+  return {
+    scenes: nextScenes,
+    changedCount: repairedIndices.length,
+    repairedIndices,
+    skippedLockedIndices,
+    actions,
   };
 }

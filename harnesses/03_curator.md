@@ -1,6 +1,6 @@
-# 03 — MEDYA KÜRATÖRÜ & POST-TRAINING ELEME MATRİSİ (v4.9.9)
+# 03 — MEDYA KÜRATÖRÜ & OLASILIKSAL ELEME MATRİSİ (v5.0.0)
 
-TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR (şüphede stoğu zorlama, doğrudan `ai_image` üretilsin):
+TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR (eşleşme olasılığı `< 0.78` veya en ufak şüphede stoğu zorlama, doğrudan `ai_image` üretilsin):
 1. **SIFIR DUBLE MEDYA:** Aynı dosya ID, URL veya tekrarlayan açı iki kez seçilemez.
 2. **MECAZ TUZAĞI YASAĞI:** Edebi mecazı ("taş devler", "ateşin dansı") gerçek sanıp fantastik CGI/golem/canavar/RPG görseli seçme → RED.
 3. **İNGİLİZCE / ETİKET & BOZUK YZ YAZISI YASAĞI:** İngilizce yazı, filigran, `ARCHIVAL RECORD`, `Fig. 1`, `museum plaque`, İngilizce kitap/harita/afiş veya yakın çekim bozuk AI harfleri (`"bitlim"`) → RED.

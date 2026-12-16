@@ -36,7 +36,10 @@ import {
   resolveLocalMediaPath,
   shortFingerprint,
 } from './mediaFingerprint.ts';
-import { detectSceneSfxVisualMismatch } from '../src/utils/sfxMatcher.ts';
+import {
+  autoSyncSingleSceneSfx,
+  detectSceneSfxVisualMismatch,
+} from '../src/utils/sfxMatcher.ts';
 import { checkStockArchiveAppropriateness } from './stockAppropriatenessShield.ts';
 import {
   DEFAULT_MOTION_THEME_ID,
@@ -221,6 +224,26 @@ export interface ProductionAuditSummary {
   renderedMp4?: RenderedOutputMp4Audit;
 }
 
+export interface ZeroClickAutoHealItem {
+  sceneIndex: number;
+  orderNumber: number;
+  kind: 'html' | 'sfx' | 'chapter_cut';
+  detailTr: string;
+}
+
+export interface ZeroClickAutoHealSummary {
+  batchId: string;
+  healedCount: number;
+  htmlCount: number;
+  sfxCount: number;
+  chapterCutCount: number;
+  skippedLockedSfxCount: number;
+  items: ZeroClickAutoHealItem[];
+  previousSnapshots: SafeAutoFixBatchSnapshot[];
+  summaryTr: string;
+  reverted?: boolean;
+}
+
 export interface QualityAuditReport {
   auditedAt: string;
   scope: QualityAuditScope;
@@ -230,6 +253,10 @@ export interface QualityAuditReport {
   skippedScenes: QualityAuditSkippedScene[];
   issues: QualityAuditIssue[];
   productionAudit?: ProductionAuditSummary;
+  /** v5.0.0: Sıfır-tık güvenli otomatik iyileştirme özeti + tek-tık geri alma anlık görüntüleri */
+  autoHeal?: ZeroClickAutoHealSummary;
+  /** v5.0.0: Sıfır-gürültü filtresiyle bastırılan kozmetik/otomatik çözülmüş madde sayısı */
+  noiseSuppressedCount?: number;
   partial?: boolean;
   stoppedReason?: string;
   errorCode?: string;
@@ -280,6 +307,7 @@ export interface AuditTimelineScene {
   atmosphereFx?: string;
   sfx?: string;
   muteAutoSfx?: boolean;
+  sfxLocked?: boolean;
   customSfx?: {
     path?: string;
     label?: string;
@@ -453,6 +481,8 @@ export interface RunQualityAuditOptions {
   sfxLibraryDir?: string;
   brandMusicDir?: string;
   checkRenderedOutputMp4?: boolean;
+  /** v5.0.0: true verilirse denetim başındaki sessiz otomatik iyileştirme atlanır (varsayılan: false) */
+  skipAutoHeal?: boolean;
   tempDir?: string;
   hydrogenCircuitCooldownMs?: number;
   visionConcurrency?: number;
@@ -2245,6 +2275,7 @@ export function auditSfxVisualMismatchDeterministic(params: {
   for (const sceneIndex of indices) {
     const scene = params.scenes[sceneIndex];
     if (!scene) continue;
+    if (scene.sfxLocked === true) continue;
     const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
     const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
     const autoPlan = params.autoSfxBySceneIndex?.get(sceneIndex) ?? null;
@@ -6919,6 +6950,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     sceneIndices,
     forceRefreshAnchor = false,
     localOnly = false,
+    skipAutoHeal = false,
     llmInvoker,
     visionInvoker,
     parserHooks,
@@ -6930,13 +6962,37 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     onProgress,
   } = options;
 
+  const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
   let timeline = options.timeline;
   if (!timeline) {
-    const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
     if (!timelinePath || !fs.existsSync(timelinePath)) {
       throw new Error(`Proje timeline.json dosyası bulunamadı (${projectSlug}).`);
     }
     timeline = await readJsonWithRetry<AuditTimelineDocument>(timelinePath);
+  }
+
+  // v5.0.0 Step 0: Zero-Click Safe Auto-Heal (100% deterministic, reversible, 0 LLM, NO blind media swap)
+  let autoHealSummary: ZeroClickAutoHealSummary | undefined;
+  const autoHealedKeys = new Set<string>();
+  if (!skipAutoHeal && timelinePath && fs.existsSync(timelinePath)) {
+    try {
+      const healRes = await runZeroClickSafeAutoHeal({
+        projectDir,
+        projectSlug,
+        timeline,
+        sfxLibraryDir: options.sfxLibraryDir,
+      });
+      if (healRes.healedCount > 0) {
+        autoHealSummary = healRes;
+        for (const item of healRes.items) {
+          autoHealedKeys.add(`${item.sceneIndex}:${item.kind}`);
+        }
+        // Reload healed timeline so pre-audit & vision audit inspect the freshly healed state
+        timeline = await readJsonWithRetry<AuditTimelineDocument>(timelinePath);
+      }
+    } catch {
+      // Auto-heal never blocks the audit
+    }
   }
 
   const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
@@ -6988,7 +7044,12 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
 
   if (localOnly) {
     const existingAnchor = await readExistingEraAnchor(projectDir);
-    const mergedIssues = dedupeAndSortIssues(localIssues, previousDismissedById);
+    const dedupedLocal = dedupeAndSortIssues(localIssues, previousDismissedById);
+    const { kept: mergedIssues, suppressedCount: noiseSuppressedCount } =
+      filterNoiseIssuesForDirectorReport({
+        issues: dedupedLocal,
+        autoHealedKeys,
+      });
     const report: QualityAuditReport = {
       auditedAt: new Date().toISOString(),
       scope,
@@ -7003,6 +7064,8 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
       skippedScenes: [],
       issues: mergedIssues,
       productionAudit,
+      ...(autoHealSummary ? { autoHeal: autoHealSummary } : {}),
+      ...(noiseSuppressedCount > 0 ? { noiseSuppressedCount } : {}),
     };
 
     const reportPath = resolveInsideDir(projectDir, 'qa_audit_report.json');
@@ -7400,7 +7463,12 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     stoppedReason = 'Aktif Vision LLM bağlantısı bulunamadığı için yalnızca lokal ön-tarama kaydedildi.';
   }
 
-  const mergedIssues = dedupeAndSortIssues([...localIssues, ...visionIssues], previousDismissedById);
+  const dedupedAll = dedupeAndSortIssues([...localIssues, ...visionIssues], previousDismissedById);
+  const { kept: mergedIssues, suppressedCount: noiseSuppressedCount } =
+    filterNoiseIssuesForDirectorReport({
+      issues: dedupedAll,
+      autoHealedKeys,
+    });
   const report: QualityAuditReport = {
     auditedAt: new Date().toISOString(),
     scope,
@@ -7414,6 +7482,8 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     skippedScenes,
     issues: mergedIssues,
     productionAudit,
+    ...(autoHealSummary ? { autoHeal: autoHealSummary } : {}),
+    ...(noiseSuppressedCount > 0 ? { noiseSuppressedCount } : {}),
     ...(partial ? { partial: true } : {}),
     ...(stoppedReason ? { stoppedReason } : {}),
     ...(errorCode ? { errorCode } : {}),
@@ -8561,7 +8631,7 @@ export async function suggestCleanMediaCandidates(params: {
 export interface SafeAutoFixBatchSnapshot {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media' | 'sfx';
+  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
   previousHtml?: string;
   previousCustomHtmlPath?: string | null;
   previousInlineHtml?: string | null;
@@ -8571,6 +8641,18 @@ export interface SafeAutoFixBatchSnapshot {
     customSfx?: AuditTimelineScene['customSfx'];
     muteAutoSfx?: boolean;
     sfx?: string;
+    sfxLocked?: boolean;
+  };
+  previousChapterCut?: {
+    prevSceneIndex?: number;
+    prevEndSec?: number;
+    prevDurationSec?: number;
+    prevRenderDurationSec?: number;
+    targetStartSec: number;
+    targetDurationSec: number;
+    targetRenderDurationSec?: number;
+    chapterIndex?: number;
+    prevChapterStartSec?: number;
   };
   appliedDescriptionTr: string;
 }
@@ -8578,7 +8660,7 @@ export interface SafeAutoFixBatchSnapshot {
 export interface SafeAutoFixAppliedScene {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media' | 'sfx';
+  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
   category: string;
   confidence?: number;
   detailTr: string;
@@ -8754,11 +8836,11 @@ export async function autoFixSafeQualityAuditIssues(
       a.severity === b.severity ? 0 : a.severity === 'critical' ? -1 : 1
     )[0];
 
-    // 1b) v4.9.7 Safe Tier 0 (0 LLM quota): One-click deterministic Audio-Visual SFX repair
+    // 1b) v4.9.7 + v5.0.0 Safe Tier 0 (0 LLM quota): One-click deterministic Audio-Visual SFX repair (respects sfxLocked!)
     const sfxMismatchIssue = nonStaleIssues.find(
       (i) => i.issueCode === 'local_sfx_visual_mismatch'
     );
-    if (sfxMismatchIssue) {
+    if (sfxMismatchIssue && scene.sfxLocked !== true) {
       const sfxCheck = detectSceneSfxVisualMismatch({
         id: scene.id,
         orderNumber,
@@ -8923,154 +9005,16 @@ export async function autoFixSafeQualityAuditIssues(
       continue;
     }
 
-    // 3) Safe Tier B: Visual replacement ONLY if high-confidence (>= 0.75) unused era-compatible candidate exists
+    // 3) v5.0.0: Blind archive media auto-swap PERMANENTLY REMOVED!
+    // Never randomly swap the director's visuals from the local archive without explicit decision.
     if (!isCustomHtmlScene && SAFE_VISUAL_FIXABLE_CATEGORIES.has(primaryIssue.category)) {
-      const freshTimeline = await readJsonWithRetry<AuditTimelineDocument>(timelinePath);
-      const suggestions = await suggestCleanMediaCandidates({
-        projectDir,
-        projectSlug,
+      needsHumanReview.push({
         sceneIndex,
-        issue: {
-          category: primaryIssue.category,
-          severity: primaryIssue.severity,
-          visualObservation: primaryIssue.visualObservation,
-          evidence: primaryIssue.evidence,
-          fixHint: primaryIssue.fixHint,
-        },
-        timeline: freshTimeline,
-        eraAnchor,
-        localLibraryItems,
-        isDuplicateFn: (item) => {
-          if (isDuplicateFn && isDuplicateFn(item)) return true;
-          if (batchAssignedIds.has(item.id.toLowerCase())) return true;
-          if (batchAssignedFilenames.has(item.filename.toLowerCase())) return true;
-          return false;
-        },
-        maxCandidates: 4,
+        orderNumber,
+        category: primaryIssue.category,
+        reasonTr:
+          'Görsel/medya değişikliği yönetmen kararı gerektirir; kör arşiv takası (v5.0.0) devre dışı bırakıldı.',
       });
-
-      const best = suggestions.candidates.find(
-        (cand) => cand.confidence >= threshold && cand.eraCompatible
-      );
-
-      if (!best) {
-        const topConf = suggestions.candidates[0]?.confidence;
-        needsHumanReview.push({
-          sceneIndex,
-          orderNumber,
-          category: primaryIssue.category,
-          reasonTr:
-            typeof topConf === 'number'
-              ? `En iyi aday güven skoru %${Math.round(topConf * 100)} (eşik %${Math.round(
-                  threshold * 100
-                )}); rastgele görsel atanmadı, insan onayı bekleniyor.`
-              : 'Yüksek güvenli (%75+) kullanılmamış temiz aday bulunamadı; insan onayı bekleniyor.',
-        });
-        continue;
-      }
-
-      try {
-        let appliedMedia: SafeAutoFixApplyCandidateResult;
-        if (applyCandidateFn) {
-          appliedMedia = await applyCandidateFn(best, sceneIndex);
-        } else {
-          // Direct local copy into projectDir/media/images or media/stock
-          const srcAbs = path.resolve(best.filePath);
-          if (!fs.existsSync(srcAbs)) {
-            throw new Error(`Aday dosya diskte bulunamadı: ${best.filename}`);
-          }
-          const subDir = best.mediaKind === 'video' ? 'media/stock' : 'media/images';
-          const destDir = resolveInsideDir(projectDir, subDir);
-          if (!destDir) throw new Error('Hedef medya klasörü güvenli değil.');
-          await fsp.mkdir(destDir, { recursive: true });
-          const safeBase = path.basename(best.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
-          const destName = `qa_autofix_s${orderNumber}_${safeBase}`;
-          const destAbs = resolveInsideDir(destDir, destName);
-          if (!destAbs) throw new Error('Hedef dosya adı güvenli değil.');
-          await fsp.copyFile(srcAbs, destAbs);
-          const relPath = `${subDir}/${destName}`;
-          appliedMedia = {
-            relativePath: relPath,
-            previewUrl: `/api/projects/${encodeURIComponent(projectSlug)}/media/${relPath}`,
-          };
-        }
-
-        const prevMedia = await withProjectTimelineLock(projectSlug, async () => {
-          const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
-          const docScenes = Array.isArray(doc.scenes)
-            ? (doc.scenes as Array<Record<string, unknown>>)
-            : [];
-          const targetScene = docScenes[sceneIndex];
-          if (!targetScene) {
-            throw new Error(`Sahne #${orderNumber} bulunamadı.`);
-          }
-
-          const snapshot: QaSceneMediaSnapshot = {
-            filename: typeof targetScene.filename === 'string' ? targetScene.filename : undefined,
-            mediaType: typeof targetScene.mediaType === 'string' ? targetScene.mediaType : undefined,
-            source: typeof targetScene.source === 'string' ? targetScene.source : undefined,
-            stockSource: typeof targetScene.stockSource === 'string' ? targetScene.stockSource : undefined,
-            stockId: typeof targetScene.stockId === 'string' ? targetScene.stockId : undefined,
-            sourceFile: typeof targetScene.sourceFile === 'string' ? targetScene.sourceFile : undefined,
-            previewUrl: typeof targetScene.previewUrl === 'string' ? targetScene.previewUrl : undefined,
-            videoClips: Array.isArray(targetScene.videoClips)
-              ? (targetScene.videoClips as Array<{ path?: string; durationSec?: number }>)
-              : undefined,
-          };
-
-          targetScene.filename = appliedMedia.relativePath;
-          targetScene.previewUrl = appliedMedia.previewUrl;
-          targetScene.source = 'local';
-          targetScene.stockSource = 'local';
-          targetScene.stockId = best.id;
-          targetScene.sourceFile = best.filename;
-          if (best.mediaKind === 'video') {
-            targetScene.mediaType = 'stock_video';
-            targetScene.videoClips = [
-              {
-                path: appliedMedia.relativePath,
-                durationSec: appliedMedia.durationSec || 6,
-              },
-            ];
-          } else {
-            targetScene.mediaType =
-              targetScene.mediaType === 'stock_video' || targetScene.mediaType === 'ai_video'
-                ? 'stock_photo'
-                : targetScene.mediaType || 'stock_photo';
-            delete targetScene.videoClips;
-          }
-
-          await writeJsonFileAtomic(timelinePath, doc);
-          return snapshot;
-        });
-
-        batchAssignedIds.add(best.id.toLowerCase());
-        batchAssignedFilenames.add(best.filename.toLowerCase());
-        previousSnapshots.push({
-          sceneIndex,
-          orderNumber,
-          fixKind: 'media',
-          previousMedia: prevMedia,
-          appliedDescriptionTr: `${best.filename} (%${Math.round(best.confidence * 100)} güven)`,
-        });
-        fixedScenes.push({
-          sceneIndex,
-          orderNumber,
-          fixKind: 'media',
-          category: primaryIssue.category,
-          confidence: best.confidence,
-          detailTr: `Temiz arşiv görseli atandı: ${best.filename} (%${Math.round(best.confidence * 100)} güven).`,
-        });
-        handledSceneIndices.add(sceneIndex);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Medya atama hatası';
-        needsHumanReview.push({
-          sceneIndex,
-          orderNumber,
-          category: primaryIssue.category,
-          reasonTr: `Otomatik medya ataması yapılamadı: ${msg}`,
-        });
-      }
       continue;
     }
 
@@ -9184,9 +9128,67 @@ export async function revertQualityAuditBatchFix(
             } else {
               delete targetScene.sfx;
             }
-            targetScene.muteAutoSfx = Boolean(snap.previousSfx?.muteAutoSfx);
+            if (snap.previousSfx?.muteAutoSfx === true) {
+              targetScene.muteAutoSfx = true;
+            } else {
+              delete targetScene.muteAutoSfx;
+            }
+            if (snap.previousSfx?.sfxLocked === true) {
+              targetScene.sfxLocked = true;
+            } else {
+              delete targetScene.sfxLocked;
+            }
             await writeJsonFileAtomic(timelinePath, doc);
           }
+        });
+      }
+      revertedScenes.push(snap.sceneIndex);
+      continue;
+    }
+
+    if (snap.fixKind === 'chapter_cut' && snap.previousChapterCut) {
+      const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+      const prevCut = snap.previousChapterCut;
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        await withProjectTimelineLock(projectSlug, async () => {
+          const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+          const docScenes = Array.isArray(doc.scenes)
+            ? (doc.scenes as Array<Record<string, unknown>>)
+            : [];
+          const targetScene = docScenes[snap.sceneIndex];
+          if (targetScene) {
+            targetScene.startSec = prevCut.targetStartSec;
+            targetScene.durationSec = prevCut.targetDurationSec;
+            if (typeof prevCut.targetRenderDurationSec === 'number') {
+              targetScene.renderDurationSec = prevCut.targetRenderDurationSec;
+            }
+          }
+          if (
+            typeof prevCut.prevSceneIndex === 'number' &&
+            docScenes[prevCut.prevSceneIndex]
+          ) {
+            const prevScene = docScenes[prevCut.prevSceneIndex];
+            if (typeof prevCut.prevEndSec === 'number') {
+              prevScene.endSec = prevCut.prevEndSec;
+            }
+            if (typeof prevCut.prevDurationSec === 'number') {
+              prevScene.durationSec = prevCut.prevDurationSec;
+            }
+            if (typeof prevCut.prevRenderDurationSec === 'number') {
+              prevScene.renderDurationSec = prevCut.prevRenderDurationSec;
+            }
+          }
+          if (
+            typeof prevCut.chapterIndex === 'number' &&
+            typeof prevCut.prevChapterStartSec === 'number' &&
+            Array.isArray(doc.chapterTitles) &&
+            doc.chapterTitles[prevCut.chapterIndex] &&
+            typeof doc.chapterTitles[prevCut.chapterIndex] === 'object'
+          ) {
+            (doc.chapterTitles[prevCut.chapterIndex] as Record<string, unknown>).startSec =
+              prevCut.prevChapterStartSec;
+          }
+          await writeJsonFileAtomic(timelinePath, doc);
         });
       }
       revertedScenes.push(snap.sceneIndex);
@@ -9197,7 +9199,7 @@ export async function revertQualityAuditBatchFix(
       projectDir,
       projectSlug,
       sceneIndex: snap.sceneIndex,
-      revertType: snap.fixKind,
+      revertType: snap.fixKind === 'media' ? 'media' : 'html',
       previousHtml: snap.previousHtml,
       previousCustomHtmlPath: snap.previousCustomHtmlPath,
       previousInlineHtml: snap.previousInlineHtml,
@@ -9207,11 +9209,582 @@ export async function revertQualityAuditBatchFix(
     revertedScenes.push(snap.sceneIndex);
   }
 
+  // Mark qa_audit_report.json autoHeal as reverted if matching batchId
+  const reportPath = resolveInsideDir(projectDir, 'qa_audit_report.json');
+  if (reportPath && fs.existsSync(reportPath)) {
+    try {
+      await withProjectTimelineLock(projectSlug, async () => {
+        const rep = await readJsonWithRetry<QualityAuditReport>(reportPath);
+        if (rep?.autoHeal?.batchId === batchId) {
+          rep.autoHeal.reverted = true;
+          await writeJsonFileAtomic(reportPath, rep);
+        }
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
   return {
     ok: true,
     batchId,
     revertedCount: revertedScenes.length,
     revertedScenes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 10. v5.0.0 — Zero-Click Safe Auto-Heal & Noise-Free Director Report Filter
+// ---------------------------------------------------------------------------
+
+const PROTECTED_BRAND_HTML_NAME_RE = /(?:^|[/\\])brand_(?:intro|outro)(?:\.html)?$/i;
+
+const AUTO_HEALABLE_HTML_DEFECT_RE =
+  /(?:3d\s+(?:yamul|e[ğg]im|tilt|perspective)|perspective\s*\(|rotate[xyz]\s*\(|skew[xy]?\s*\(|blur\s*\(|bulan[ıi]k|erken\s+opacity|opacity\s*:\s*0|safe[-\s]?box|kenar\s+ta[şs]ma|overflow)/i;
+
+const DIRECTOR_CRITICAL_ACTIONABLE_SIGNAL_RE =
+  /(?:[öo]l[üu]\s*(?:kare|ekran)|bo[şs]\s*(?:kare|ekran)|siyah\s*(?:ekran|kare|[çc]er[çc]eve|kenar)|k[üu][çc][üu]lm[üu][şs]|letterbox|pillarbox|bozuk\s*(?:ai|yz)?\s*yaz[ıi]|uydurma\s*harf|garbled|filigran|watermark|archival\s+record|fig\.\s*\d|museum\s+plaque|anakronizm|anachronism|eksik\s*medya|bulunamad[ıi]|duble\s*medya|youtube\s*(?:politika|hassas|ihlal)|kanl[ıi]\s*b[ıi][çc]ak|b[ıi][çc]ak\s*(?:g[öo]steriliyor|u[çc]u)|[çc]ocuk\s*kurban|bo[şs]\s*[çc]ember|hilal|test\s*deseni|g[öo]rsel\s*alakas[ıi]z|yabanc[ıi]\s*proje|cross[_-]?era)/i;
+
+const COSMETIC_LOW_IMPACT_NITPICK_RE =
+  /(?:renk\s+tonu\s*(?:biraz|hafif)|kontrast\s*(?:biraz|hafif|art[ıi]r[ıi]labilir)|daha\s+(?:parlak|canl[ıi]|dramatik|koyu|s[ıi]cak|so[ğg]uk)\s+olabilir|estetik\s+[öo]neri|kozmetik|k[üu][çc][üu]k\s+(?:g[öo]rsel|stil|tipografi|bo[şs]luk|kenar)\s*(?:tercih|ayar|iyile[şs]tirme)|kompozisyon\s+(?:biraz|hafif)?\s*iyile[şs]tirilebilir|font\s*boyutu\s*(?:biraz|hafif)|padding|margin|sat[ıi]r\s+aral[ıi][ğg][ıi]|g[öo]lge\s*(?:biraz|hafif)|parlakl[ıi]k\s*(?:biraz|hafif)|hafif\s+(?:renk|ton|ayd[ıi]nlatma)\s+fark[ıi])/i;
+
+/**
+ * v5.0.0: Zero-Noise Director Report Filter.
+ * Suppresses already auto-healed technical items, stale_animation reminders, and cosmetic
+ * low-impact nitpicks so ONLY genuine director-decision findings remain in the active list
+ * (dead/blank frames, black-bordered shrink, garbled AI text, real era anachronism,
+ * missing/duplicate media, YouTube policy risk, wrong iconography, severe visual mismatch).
+ */
+export function filterNoiseIssuesForDirectorReport(params: {
+  issues: QualityAuditIssue[];
+  autoHealedKeys?: ReadonlySet<string>;
+}): {
+  kept: QualityAuditIssue[];
+  suppressedCount: number;
+  suppressedIssues: QualityAuditIssue[];
+} {
+  const autoHealedKeys = params.autoHealedKeys ?? new Set<string>();
+  const kept: QualityAuditIssue[] = [];
+  const suppressedIssues: QualityAuditIssue[] = [];
+
+  for (const issue of params.issues) {
+    if (!issue) continue;
+    const combined = `${issue.visualObservation || ''} ${issue.evidence || ''} ${issue.fixHint || ''}`;
+
+    // 1. Suppress issues that were already silently healed by Zero-Click Safe Auto-Heal
+    if (
+      issue.issueCode === 'chapter_cut_mid_word' &&
+      autoHealedKeys.has(`${issue.sceneIndex}:chapter_cut`)
+    ) {
+      suppressedIssues.push(issue);
+      continue;
+    }
+    if (
+      issue.issueCode === 'local_sfx_visual_mismatch' &&
+      autoHealedKeys.has(`${issue.sceneIndex}:sfx`)
+    ) {
+      suppressedIssues.push(issue);
+      continue;
+    }
+    if (
+      autoHealedKeys.has(`${issue.sceneIndex}:html`) &&
+      (issue.issueCode === 'local_html_overflow_risk' ||
+        (issue.severity !== 'critical' && AUTO_HEALABLE_HTML_DEFECT_RE.test(combined)))
+    ) {
+      suppressedIssues.push(issue);
+      continue;
+    }
+
+    // 2. Suppress stale_animation yellow cards (already tracked silently in productionAudit & auto-rendered)
+    if (issue.category === 'stale_animation' && issue.severity !== 'critical') {
+      suppressedIssues.push(issue);
+      continue;
+    }
+
+    // 3. Always keep critical/high issues and genuine director-decision categories/signals
+    if (
+      issue.severity === 'critical' ||
+      issue.severity === 'high' ||
+      issue.category === 'missing_media' ||
+      issue.category === 'duplicate_media' ||
+      issue.category === 'anachronism' ||
+      issue.category === 'iconography' ||
+      DIRECTOR_CRITICAL_ACTIONABLE_SIGNAL_RE.test(combined)
+    ) {
+      kept.push(issue);
+      continue;
+    }
+
+    // 4. Suppress low-impact cosmetic / subjective warnings that do not affect viewers
+    if (issue.severity === 'warning' && COSMETIC_LOW_IMPACT_NITPICK_RE.test(combined)) {
+      suppressedIssues.push(issue);
+      continue;
+    }
+
+    kept.push(issue);
+  }
+
+  return {
+    kept,
+    suppressedCount: suppressedIssues.length,
+    suppressedIssues,
+  };
+}
+
+export interface RunZeroClickSafeAutoHealParams {
+  projectDir: string;
+  projectSlug: string;
+  timeline?: AuditTimelineDocument;
+  sfxLibraryDir?: string;
+  themeId?: string;
+}
+
+/**
+ * v5.0.0 — Zero-Click Safe Auto-Heal (0 LLM, 100% deterministic, 100% reversible).
+ * Runs silently at audit start & before final export WITHOUT asking the user:
+ *  1) `custom_html` 3D tilt/warp, foreground blur, early opacity:0 exit & 4-edge safe-box cleanup
+ *     via `rethemeAndSharpenCustomHtml` (strictly skips `brand_intro.html` / `brand_outro.html`).
+ *  2) Contradictory physical SFX cleanup & missing physical SFX auto-assignment
+ *     (strictly skips user-locked `scene.sfxLocked === true` scenes!).
+ *  3) Mid-speech chapter cut snapping to real silence valleys (`snapChapterCuts`).
+ * NEVER touches/swaps user images or archive media!
+ */
+export async function runZeroClickSafeAutoHeal(
+  params: RunZeroClickSafeAutoHealParams
+): Promise<ZeroClickAutoHealSummary> {
+  const { projectDir, projectSlug } = params;
+  const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+  const batchId = `qa_autoheal_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+  const emptySummary: ZeroClickAutoHealSummary = {
+    batchId,
+    healedCount: 0,
+    htmlCount: 0,
+    sfxCount: 0,
+    chapterCutCount: 0,
+    skippedLockedSfxCount: 0,
+    items: [],
+    previousSnapshots: [],
+    summaryTr: '',
+  };
+
+  if (!timelinePath || !fs.existsSync(timelinePath)) {
+    return emptySummary;
+  }
+
+  const timeline =
+    params.timeline || (await readJsonWithRetry<AuditTimelineDocument>(timelinePath));
+  const scenes = Array.isArray(timeline.scenes) ? timeline.scenes : [];
+  if (scenes.length === 0) {
+    return emptySummary;
+  }
+
+  const items: ZeroClickAutoHealItem[] = [];
+  const previousSnapshots: SafeAutoFixBatchSnapshot[] = [];
+  let htmlCount = 0;
+  let sfxCount = 0;
+  let chapterCutCount = 0;
+  let skippedLockedSfxCount = 0;
+
+  const resolvedThemeId =
+    params.themeId ||
+    String(
+      (timeline as unknown as Record<string, unknown>).motionThemeId ||
+        (timeline.brandPackaging as Record<string, unknown> | undefined)?.motionThemeId ||
+        DEFAULT_MOTION_THEME_ID
+    );
+
+  // -------------------------------------------------------------------------
+  // 1) custom_html deterministic 2D sharpness / warp / blur / early-opacity / safe-box heal
+  //    (brand_intro.html & brand_outro.html strictly excluded)
+  // -------------------------------------------------------------------------
+  const htmlMutations: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    absPath: string | null;
+    relPath: string | null;
+    isInline: boolean;
+    previousHtml: string;
+    nextHtml: string;
+    previousRenderedPath: string | null;
+  }> = [];
+
+  for (let sceneIndex = 0; sceneIndex < scenes.length; sceneIndex++) {
+    const scene = scenes[sceneIndex];
+    if (!scene) continue;
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    const tplName = String(scene.motionSpec?.template || '').trim();
+    const rawCustomPath = String(scene.motionSpec?.customHtmlPath || scene.customHtmlPath || '').trim();
+    const isBrandFile =
+      tplName === 'brand_intro' ||
+      tplName === 'brand_outro' ||
+      PROTECTED_BRAND_HTML_NAME_RE.test(rawCustomPath) ||
+      PROTECTED_BRAND_HTML_NAME_RE.test(String(scene.filename || ''));
+    if (isBrandFile) continue;
+
+    const isCustomHtml = Boolean(
+      rawCustomPath || scene.motionSpec?.inlineHtml || tplName === 'custom_html'
+    );
+    if (!isCustomHtml) continue;
+
+    let origHtml = '';
+    let absHtmlPath: string | null = null;
+    let isInline = false;
+
+    if (rawCustomPath) {
+      const candidate = resolveInsideDir(projectDir, rawCustomPath);
+      if (candidate && fs.existsSync(candidate) && !PROTECTED_BRAND_HTML_NAME_RE.test(candidate)) {
+        origHtml = await fsp.readFile(candidate, 'utf-8').catch(() => '');
+        absHtmlPath = candidate;
+      }
+    }
+    if (!origHtml && typeof scene.motionSpec?.inlineHtml === 'string' && scene.motionSpec.inlineHtml.trim()) {
+      origHtml = scene.motionSpec.inlineHtml;
+      isInline = true;
+    }
+    if (!origHtml) continue;
+
+    const sharpened = rethemeAndSharpenCustomHtml(origHtml, resolvedThemeId, tplName);
+    if (sharpened && sharpened !== origHtml) {
+      htmlMutations.push({
+        sceneIndex,
+        orderNumber,
+        absPath: absHtmlPath,
+        relPath: rawCustomPath || null,
+        isInline,
+        previousHtml: origHtml,
+        nextHtml: sharpened,
+        previousRenderedPath: scene.motionSpec?.renderedPath ?? null,
+      });
+    }
+  }
+
+  for (const mut of htmlMutations) {
+    if (mut.absPath) {
+      await fsp.writeFile(mut.absPath, mut.nextHtml, 'utf-8');
+    }
+    previousSnapshots.push({
+      sceneIndex: mut.sceneIndex,
+      orderNumber: mut.orderNumber,
+      fixKind: 'html',
+      previousHtml: mut.previousHtml,
+      previousCustomHtmlPath: mut.relPath,
+      previousInlineHtml: mut.isInline ? mut.previousHtml : null,
+      previousRenderedPath: mut.previousRenderedPath,
+      appliedDescriptionTr: `Sahne #${mut.orderNumber} custom_html keskinlik, 0deg düz 2D ve 4-kenar güvenli alan iyileştirmesi`,
+    });
+    items.push({
+      sceneIndex: mut.sceneIndex,
+      orderNumber: mut.orderNumber,
+      kind: 'html',
+      detailTr: `Sahne #${mut.orderNumber} HTML 3D yamulma/bulanıklık/erken kapanış temizlendi`,
+    });
+    htmlCount += 1;
+  }
+
+  // -------------------------------------------------------------------------
+  // 2) Audio-Visual SFX mismatch cleanup & missing physical SFX assignment
+  //    (strictly skips user-locked `sfxLocked: true` scenes!)
+  // -------------------------------------------------------------------------
+  const sfxUpdates: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    prevSfx: NonNullable<SafeAutoFixBatchSnapshot['previousSfx']>;
+    nextCustomSfx?: AuditTimelineScene['customSfx'];
+    nextMuteAutoSfx?: boolean;
+    clearSfxField?: boolean;
+    detailTr: string;
+  }> = [];
+
+  for (let sceneIndex = 0; sceneIndex < scenes.length; sceneIndex++) {
+    const scene = scenes[sceneIndex];
+    if (!scene) continue;
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    if (scene.sfxLocked === true) {
+      skippedLockedSfxCount += 1;
+      continue;
+    }
+
+    const syncRes = autoSyncSingleSceneSfx({
+      id: scene.id,
+      orderNumber,
+      startSec: typeof scene.startSec === 'number' ? scene.startSec : 0,
+      durationSec: typeof scene.durationSec === 'number' ? scene.durationSec : 8,
+      cleanTitle: scene.cleanTitle,
+      title: scene.title,
+      matchedExcerpt: scene.matchedExcerpt,
+      transcriptSnippet: scene.transcriptSnippet,
+      imagePrompt: scene.imagePrompt,
+      visualPrompt: scene.visualPrompt,
+      visualDescription: scene.visualDescription,
+      filename: scene.filename,
+      sourceFile: scene.sourceFile,
+      atmosphereTag: scene.atmosphereTag,
+      atmosphereFx: scene.atmosphereFx,
+      mediaMeta: scene.mediaMeta,
+      customSfx: scene.customSfx,
+      muteAutoSfx: scene.muteAutoSfx,
+      sfxLocked: scene.sfxLocked,
+      sfx: scene.sfx,
+      motionSpec: scene.motionSpec as never,
+    });
+
+    if (syncRes.changed) {
+      sfxUpdates.push({
+        sceneIndex,
+        orderNumber,
+        prevSfx: {
+          customSfx: scene.customSfx ?? null,
+          muteAutoSfx: scene.muteAutoSfx === true,
+          sfx: typeof scene.sfx === 'string' ? scene.sfx : undefined,
+          sfxLocked: false,
+        },
+        nextCustomSfx: syncRes.scene.customSfx,
+        nextMuteAutoSfx: syncRes.scene.muteAutoSfx,
+        clearSfxField: syncRes.action === 'cleared_contradictory',
+        detailTr: syncRes.detailTr || `Sahne #${orderNumber} SFX otomatik hizalandı`,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 3) Mid-speech chapter cut snapping to real silence valleys (`snapChapterCuts`)
+  // -------------------------------------------------------------------------
+  const detectedNarration = findProjectSourceNarrationAudio(projectDir, timeline);
+  const narrationAbs = detectedNarration
+    ? resolveInsideDir(projectDir, detectedNarration.relPath)
+    : null;
+  const chapterCutIssues = await auditChapterCutMidSpeechDeterministic({
+    projectDir,
+    timeline,
+    scenes,
+    targetIndices: scenes.map((_, i) => i),
+    narrationFileAbs: narrationAbs,
+  });
+
+  const chapterSnaps = chapterCutIssues.filter(
+    (iss) =>
+      iss.issueCode === 'chapter_cut_mid_word' &&
+      typeof iss.suggestedSec === 'number' &&
+      Number.isFinite(iss.suggestedSec) &&
+      iss.suggestedSec >= 0 &&
+      Number.isInteger(iss.sceneIndex) &&
+      iss.sceneIndex >= 0 &&
+      iss.sceneIndex < scenes.length
+  );
+
+  // Apply all timeline.json mutations (inlineHtml, needsRerender, SFX, chapter cuts) in ONE atomic lock!
+  if (htmlMutations.length > 0 || sfxUpdates.length > 0 || chapterSnaps.length > 0) {
+    await withProjectTimelineLock(projectSlug, async () => {
+      const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+      const docScenes = Array.isArray(doc.scenes)
+        ? (doc.scenes as Array<Record<string, unknown>>)
+        : [];
+
+      // Apply HTML inline updates & stale marker
+      for (const mut of htmlMutations) {
+        const targetScene = docScenes[mut.sceneIndex];
+        if (!targetScene) continue;
+        const ms =
+          targetScene.motionSpec && typeof targetScene.motionSpec === 'object'
+            ? (targetScene.motionSpec as Record<string, unknown>)
+            : {};
+        if (mut.isInline) {
+          ms.inlineHtml = mut.nextHtml;
+        }
+        if (ms.renderedPath) {
+          ms.needsRerender = true;
+        }
+        targetScene.motionSpec = ms;
+      }
+
+      // Apply SFX updates (double-check sfxLocked on fresh doc!)
+      for (const upd of sfxUpdates) {
+        const targetScene = docScenes[upd.sceneIndex];
+        if (!targetScene || targetScene.sfxLocked === true) continue;
+        if (upd.clearSfxField) {
+          delete targetScene.customSfx;
+          delete targetScene.sfx;
+          targetScene.muteAutoSfx = true;
+        } else if (upd.nextCustomSfx) {
+          targetScene.muteAutoSfx = false;
+          targetScene.customSfx = upd.nextCustomSfx;
+        }
+        previousSnapshots.push({
+          sceneIndex: upd.sceneIndex,
+          orderNumber: upd.orderNumber,
+          fixKind: 'sfx',
+          previousSfx: upd.prevSfx,
+          appliedDescriptionTr: upd.detailTr,
+        });
+        items.push({
+          sceneIndex: upd.sceneIndex,
+          orderNumber: upd.orderNumber,
+          kind: 'sfx',
+          detailTr: upd.detailTr,
+        });
+        sfxCount += 1;
+      }
+
+      // Apply chapter cut silence snaps
+      const chaptersArr = Array.isArray(doc.chapterTitles)
+        ? (doc.chapterTitles as Array<Record<string, unknown>>)
+        : [];
+
+      for (const chIssue of chapterSnaps) {
+        const scIdx = chIssue.sceneIndex;
+        const targetScene = docScenes[scIdx];
+        if (!targetScene) continue;
+        const orderNumber =
+          typeof targetScene.orderNumber === 'number' ? targetScene.orderNumber : scIdx + 1;
+
+        const oldStartSec = Number(targetScene.startSec) || 0;
+        const oldDurSec = Number(targetScene.durationSec) || 4;
+        const oldRenderDurSec =
+          typeof targetScene.renderDurationSec === 'number'
+            ? targetScene.renderDurationSec
+            : undefined;
+        const targetEndSec = Number(targetScene.endSec) || oldStartSec + oldDurSec;
+        const prevScene = scIdx > 0 ? docScenes[scIdx - 1] : null;
+        const prevStartSec = prevScene ? Number(prevScene.startSec) || 0 : 0;
+        const prevEndSec = prevScene ? Number(prevScene.endSec) : undefined;
+        const prevDurSec = prevScene ? Number(prevScene.durationSec) : undefined;
+        const prevRenderDurSec =
+          prevScene && typeof prevScene.renderDurationSec === 'number'
+            ? prevScene.renderDurationSec
+            : undefined;
+
+        const minAllowed = prevScene ? prevStartSec + 0.5 : 0;
+        const maxAllowed = Math.max(minAllowed, targetEndSec - 0.5);
+        const appliedSec =
+          Math.round(Math.max(minAllowed, Math.min(maxAllowed, chIssue.suggestedSec!)) * 100) /
+          100;
+
+        if (Math.abs(appliedSec - oldStartSec) < 0.05) continue;
+
+        if (prevScene) {
+          prevScene.endSec = appliedSec;
+          const nextPrevDur = Math.max(0.5, Math.round((appliedSec - prevStartSec) * 100) / 100);
+          prevScene.durationSec = nextPrevDur;
+          if (typeof prevScene.renderDurationSec === 'number') {
+            prevScene.renderDurationSec = nextPrevDur;
+          }
+        }
+
+        targetScene.startSec = appliedSec;
+        const nextDur = Math.max(0.5, Math.round((targetEndSec - appliedSec) * 100) / 100);
+        targetScene.durationSec = nextDur;
+        if (typeof targetScene.renderDurationSec === 'number') {
+          targetScene.renderDurationSec = nextDur;
+        }
+
+        let matchedChapterIdx = -1;
+        let prevChapterStartSec: number | undefined;
+        if (chaptersArr.length > 0) {
+          const refSec = chIssue.currentCutSec ?? oldStartSec;
+          if (chIssue.chapterTitle) {
+            const normHint = chIssue.chapterTitle.trim().toLocaleLowerCase('tr-TR');
+            matchedChapterIdx = chaptersArr.findIndex(
+              (ch) => String(ch?.title || '').trim().toLocaleLowerCase('tr-TR') === normHint
+            );
+          }
+          if (matchedChapterIdx < 0) {
+            let bestDelta = Infinity;
+            for (let ci = 0; ci < chaptersArr.length; ci++) {
+              const chSec = Number(chaptersArr[ci]?.startSec);
+              if (!Number.isFinite(chSec)) continue;
+              const delta = Math.abs(chSec - refSec);
+              if (delta < bestDelta && delta <= 8.0) {
+                bestDelta = delta;
+                matchedChapterIdx = ci;
+              }
+            }
+          }
+          if (matchedChapterIdx >= 0 && chaptersArr[matchedChapterIdx]) {
+            const rawPrevCh = Number(chaptersArr[matchedChapterIdx].startSec);
+            prevChapterStartSec = Number.isFinite(rawPrevCh) ? rawPrevCh : undefined;
+            chaptersArr[matchedChapterIdx].startSec = appliedSec;
+          }
+        }
+
+        const desc = `Sahne #${orderNumber} bölüm kesimi ${oldStartSec.toFixed(2)}s → ${appliedSec.toFixed(2)}s sessizlik vadisine hizalandı`;
+        previousSnapshots.push({
+          sceneIndex: scIdx,
+          orderNumber,
+          fixKind: 'chapter_cut',
+          previousChapterCut: {
+            ...(prevScene
+              ? {
+                  prevSceneIndex: scIdx - 1,
+                  prevEndSec,
+                  prevDurationSec: prevDurSec,
+                  prevRenderDurationSec: prevRenderDurSec,
+                }
+              : {}),
+            targetStartSec: oldStartSec,
+            targetDurationSec: oldDurSec,
+            ...(oldRenderDurSec !== undefined ? { targetRenderDurationSec: oldRenderDurSec } : {}),
+            ...(matchedChapterIdx >= 0
+              ? { chapterIndex: matchedChapterIdx, prevChapterStartSec }
+              : {}),
+          },
+          appliedDescriptionTr: desc,
+        });
+        items.push({
+          sceneIndex: scIdx,
+          orderNumber,
+          kind: 'chapter_cut',
+          detailTr: desc,
+        });
+        chapterCutCount += 1;
+      }
+
+      await writeJsonFileAtomic(timelinePath, doc);
+    });
+  }
+
+  // Persist batch snapshot history for guaranteed 1-click revert
+  if (previousSnapshots.length > 0) {
+    const historyPath = resolveInsideDir(projectDir, 'qa_batch_history.json');
+    if (historyPath) {
+      await withProjectTimelineLock(projectSlug, async () => {
+        let records: StoredQaBatchRecord[] = [];
+        if (fs.existsSync(historyPath)) {
+          const parsed = await readJsonWithRetry<StoredQaBatchRecord[]>(historyPath).catch(() => []);
+          if (Array.isArray(parsed)) records = parsed;
+        }
+        records.push({
+          batchId,
+          createdAt: new Date().toISOString(),
+          previousSnapshots,
+        });
+        if (records.length > 10) records = records.slice(-10);
+        await writeJsonFileAtomic(historyPath, records);
+      });
+    }
+  }
+
+  const healedCount = htmlCount + sfxCount + chapterCutCount;
+  const parts: string[] = [];
+  if (htmlCount > 0) parts.push(`${htmlCount} HTML keskinlik`);
+  if (sfxCount > 0) parts.push(`${sfxCount} SFX uyum`);
+  if (chapterCutCount > 0) parts.push(`${chapterCutCount} bölüm sessizlik hiza`);
+
+  const summaryTr =
+    healedCount > 0
+      ? `✅ ${healedCount} teknik detay otomatik iyileştirildi${parts.length > 0 ? ` (${parts.join(' · ')})` : ''}`
+      : '';
+
+  return {
+    batchId,
+    healedCount,
+    htmlCount,
+    sfxCount,
+    chapterCutCount,
+    skippedLockedSfxCount,
+    items,
+    previousSnapshots,
+    summaryTr,
   };
 }
 
