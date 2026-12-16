@@ -32878,6 +32878,25 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     let readyCategories = 0;
     let totalFiles = 0;
 
+    // v5.0.4: Pre-scan real audio files in `sfx-library/ambience/` for fallback when dedicated
+    // category folders (fire_crackle, wind_desert, water_river, temple_ambience, crowd_ritual) only have `.gitkeep`.
+    const CATEGORY_AMBIENCE_FALLBACK_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+      fire_crackle: ['fire', 'ates', 'flame', 'torch'],
+      wind_desert: ['wind', 'ruzgar', 'desert', 'steppe'],
+      water_river: ['river', 'sea', 'ocean', 'waves', 'water', 'stream', 'nehir', 'deniz'],
+      temple_ambience: ['temple', 'sanctuary', 'shrine', 'tapinak', 'mabed'],
+      crowd_ritual: ['crowd', 'kalabalik', 'ritual', 'market', 'bazaar'],
+      rain_storm: ['rain', 'yagmur', 'downpour', 'storm'],
+    };
+    let ambienceFileNames: string[] = [];
+    try {
+      ambienceFileNames = (await fsp.readdir(SFX_AMBIENCE_DIR))
+        .filter((n) => !n.startsWith('.') && ALLOWED_REAL_SFX_EXTS.has(path.extname(n).toLowerCase()))
+        .sort((a, b) => a.localeCompare(b));
+    } catch {
+      ambienceFileNames = [];
+    }
+
     const categories = await Promise.all(
       catalog.map(async (cat) => {
         const catDir = resolveSafePathWithin(SFX_LIBRARY_DIR, cat.id);
@@ -32917,6 +32936,36 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
                 durationSec: Math.round(durationSec * 100) / 100,
                 sizeBytes: st.size,
                 url: `/api/sfx-library/file/${encodeURIComponent(cat.id)}/${encodeURIComponent(name)}`,
+              });
+            } catch {
+              continue;
+            }
+          }
+        }
+
+        // v5.0.4: Fallback to matching real audio inside `sfx-library/ambience/` when subfolder is empty
+        const fallbackPrefixes = CATEGORY_AMBIENCE_FALLBACK_PREFIXES[cat.id];
+        if (files.length === 0 && fallbackPrefixes && ambienceFileNames.length > 0) {
+          for (const name of ambienceFileNames) {
+            const stem = normalizeAmbienceToken(path.parse(name).name);
+            if (!fallbackPrefixes.some((pref) => stem === pref || stem.startsWith(pref))) continue;
+            const absPath = resolveSafePathWithin(SFX_AMBIENCE_DIR, name);
+            if (!absPath) continue;
+            try {
+              const st = await fsp.stat(absPath);
+              if (!st.isFile() || st.size <= 0) continue;
+              const cacheKey = `ambience/${name}:${st.size}:${Math.round(st.mtimeMs)}`;
+              let durationSec = realSfxDurationCache.get(cacheKey);
+              if (durationSec === undefined) {
+                durationSec = (await probeVideoDurationSec(absPath)) ?? 0;
+                realSfxDurationCache.set(cacheKey, durationSec);
+              }
+              files.push({
+                name,
+                path: absPath,
+                durationSec: Math.round(durationSec * 100) / 100,
+                sizeBytes: st.size,
+                url: `/api/sfx-library/file/ambience/${encodeURIComponent(name)}`,
               });
             } catch {
               continue;

@@ -63,7 +63,7 @@ export interface RealSfxCategorySummary {
   count: number;
 }
 
-export type PhysicalSfxConcept = 'rain' | 'thunder' | 'fire' | 'sea' | 'wind' | 'battle';
+export type PhysicalSfxConcept = 'rain' | 'thunder' | 'fire' | 'sea' | 'wind' | 'battle' | 'vulture';
 
 export interface SceneSfxVisualMismatchResult {
   hasMismatch: boolean;
@@ -162,7 +162,50 @@ const PHYSICAL_CATEGORY_TO_CONCEPT: Readonly<Record<string, PhysicalSfxConcept>>
   battle_crowd: 'battle',
   crowd: 'battle',
   crowd_voices: 'battle',
+  crowd_ritual: 'battle',
+  vulture: 'vulture',
+  vulture_hawk: 'vulture',
+  hawk: 'vulture',
+  eagle: 'vulture',
 };
+
+// v5.0.4 Strict Visual Raptor Regex: ONLY explicit bird-of-prey tokens in visualPrompt/visualDescription/filename
+const STRICT_RAPTOR_VISUAL_PATTERN =
+  /\b(?:akbaba\w*|kartal\w*|sahin\w*|atmaca\w*|yirtici\s+kus\w*|vultures?|hawks?|eagles?|falcons?|birds?\s+of\s+prey|circling\s+birds?)\b/;
+
+const RAPTOR_NEGATION_BEFORE_RE =
+  /\b(?:no|not|without|never|zero|0|sifir|hic|hicbir|olmadan|olmayan)\s*$/;
+const RAPTOR_NEGATION_AFTER_RE =
+  /^\s*(?:yok|yoktu|yoktur|degil|olmadan|absent|not\s+present)\b/;
+const RAPTOR_DEPICTION_CONTEXT_RE =
+  /\b(?:reliefs?|carvings?|carved|statues?|statuettes?|sculptures?|kabartma\w*|rolyef\w*|heykel\w*|tasvir\w*|motif\w*|stele?s?|pillars?|diagram\w*|infografi[kg]\w*)\b/;
+
+export function hasExplicitVisualRaptor(visualFolded: string): boolean {
+  if (!visualFolded) return false;
+  const sentences = visualFolded.split(/[.!?;:\n]+/);
+  for (const sent of sentences) {
+    const clean = sent.trim();
+    if (!clean) continue;
+    const re = new RegExp(STRICT_RAPTOR_VISUAL_PATTERN.source, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(clean)) !== null) {
+      const before = clean.slice(Math.max(0, m.index - 24), m.index);
+      const after = clean.slice(m.index + m[0].length, Math.min(clean.length, m.index + m[0].length + 28));
+      if (RAPTOR_NEGATION_BEFORE_RE.test(before) || RAPTOR_NEGATION_AFTER_RE.test(after)) {
+        continue;
+      }
+      const localWindow = clean.slice(
+        Math.max(0, m.index - 40),
+        Math.min(clean.length, m.index + m[0].length + 40)
+      );
+      if (RAPTOR_DEPICTION_CONTEXT_RE.test(localWindow)) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
 
 const PHYSICAL_CONCEPT_VISUAL_PATTERNS: Readonly<Record<PhysicalSfxConcept, RegExp>> = {
   thunder:
@@ -172,11 +215,12 @@ const PHYSICAL_CONCEPT_VISUAL_PATTERNS: Readonly<Record<PhysicalSfxConcept, RegE
   fire:
     /\b(?:fire|flame\w*|flaming|torch\w*|campfire|bonfire|wildfire|inferno|blaze|blazing|ember\w*|burning\s*(?:altar|wood|fire|city|temple|torch|pyre)|hearth|brazier|ates\w*|alev\w*|mesale\w*|koz\w*|yangin\w*|ocak\s*ates\w*)\b/,
   sea:
-    /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|crashing\s*waves|rough\s*sea|stormy\s*sea|sailing\s*ship|waterfall|river\s*rapids|flowing\s*river|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*|nehir\w*|akarsu\w*)\b/,
+    /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|crashing\s*waves|rough\s*sea|stormy\s*sea|sailing\s*ship|waterfall|river(?:\s*rapids)?|flowing\s*river|stream|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*|nehir\w*|akarsu\w*)\b/,
   wind:
     /\b(?:sandstorm|dust\s*storm|desert\s*wind|howling\s*wind|windstorm|strong\s*wind|blowing\s*wind|gale|blizzard|swirling\s*sand|blowing\s*dust|col\s*firtina\w*|kum\s*firtina\w*|ruzgar\w*|tipi)\b/,
   battle:
-    /\b(?:battlefield|ancient\s*battle|warriors?\s*clashing|army\s*marching|soldiers?\s*fighting|sword\s*fight|clash\s*of\s*armies|angry\s*crowd|riot|protesting\s*crowd|savas\s*alani|meydan\s*savas\w*|carpisan\s*ordu\w*|kalabalik\s*isyan\w*)\b/,
+    /\b(?:battlefield|ancient\s*battle|warriors?\s*clashing|army\s+marching|soldiers?\s*fighting|sword\s*fight|clash\s*of\s*armies|angry\s*crowd|riot|protesting\s*crowd|savas\s*alani|meydan\s*savas\w*|carpisan\s*ordu\w*|kalabalik\s*isyan\w*)\b/,
+  vulture: STRICT_RAPTOR_VISUAL_PATTERN,
 };
 
 // Dry / static / unrelated visual scenes that contradict wet/fire/storm physical SFX
@@ -191,6 +235,7 @@ const RECOMMENDED_SFX_FILE_BY_CONCEPT: Readonly<Record<PhysicalSfxConcept, strin
   sea: 'sea_waves_loop.mp3',
   wind: 'desert_wind_loop.mp3',
   battle: 'battle_clash_loop.mp3',
+  vulture: 'vulture.mp3',
 };
 
 const PHYSICAL_CONCEPT_LABEL_TR: Readonly<Record<PhysicalSfxConcept, string>> = {
@@ -200,11 +245,15 @@ const PHYSICAL_CONCEPT_LABEL_TR: Readonly<Record<PhysicalSfxConcept, string>> = 
   sea: 'Deniz / Dalga / Su',
   wind: 'Rüzgar / Fırtına',
   battle: 'Savaş / Kalabalık',
+  vulture: 'Akbaba / Yırtıcı Kuş',
 };
 
 export function inferPhysicalConceptFromSfxName(rawNameOrPath: string): PhysicalSfxConcept | null {
   const folded = foldAscii(rawNameOrPath);
   if (!folded) return null;
+  if (/\b(?:vulture|hawk|eagle|falcon|akbaba|kartal|sahin|atmaca)\b/.test(folded)) {
+    return 'vulture';
+  }
   if (/\b(?:thunder|lightning|simsek|yildirim|gokgurultusu|gok\s*gurultusu)\b/.test(folded)) {
     return 'thunder';
   }
@@ -299,10 +348,19 @@ function detectVisualPhysicalConcepts(
     for (const [concept, pattern] of Object.entries(PHYSICAL_CONCEPT_VISUAL_PATTERNS) as Array<
       [PhysicalSfxConcept, RegExp]
     >) {
+      if (concept === 'vulture') {
+        if (hasExplicitVisualRaptor(visualFolded)) {
+          detected.add('vulture');
+        }
+        continue;
+      }
       if (pattern.test(visualFolded)) {
         detected.add(concept);
       }
     }
+  }
+  if (actorTokens.has('vulture')) {
+    detected.add('vulture');
   }
 
   return detected;
@@ -659,6 +717,34 @@ function scoreCategoryForScene(
   const catNorm = foldAscii(category.id).replace(/\s+/g, '_');
   const physicalConcept = PHYSICAL_CATEGORY_TO_CONCEPT[catNorm] ?? null;
 
+  // v5.0.4 Strict Visual Raptor Guard for `vulture_hawk` (`vulture.mp3`):
+  // NEVER triggers on generic words (dağ, tepe, kaya, çöl, kurban, sunak, ölüm, vadi, gökyüzü)
+  // or narration alone; strictly requires explicit raptor visual proof or soaring vulture actor.
+  if (physicalConcept === 'vulture' || category.id === 'vulture_hawk') {
+    const raptorVisuallyConfirmed =
+      sig.visualPhysicalConcepts.has('vulture') ||
+      sig.actorTokens.has('vulture') ||
+      sig.soaringBirdHint;
+    if (!raptorVisuallyConfirmed) {
+      return {
+        category,
+        score: 0,
+        reasonTr: 'Görselde yırtıcı kuş doğrulaması yok (vulture_hawk kalkanı)',
+      };
+    }
+    score += 15.0;
+    reasons.push(
+      sig.actorTokens.has('vulture') || sig.soaringBirdHint
+        ? 'Akbaba/yırtıcı kuş aktörü'
+        : 'Görselde açık yırtıcı kuş doğrulaması'
+    );
+    return {
+      category,
+      score: round2(score),
+      reasonTr: reasons.join(' · '),
+    };
+  }
+
   // v4.9.7 Rule 1 — Physical/Nature SFX Visual Confirmation Gate (Anti-Hallucination):
   // Physical nature ambient categories (rain, thunder, fire, sea/water, wind, battle/crowd)
   // MUST NEVER be assigned solely from narration text! Visual/atmosphere/actor proof is required.
@@ -718,24 +804,6 @@ function scoreCategoryForScene(
   if (category.id === 'footsteps_stone' && sig.guideEnabled) {
     score += 14.0;
     reasons.push('Rehber/profesör yürüyüşü (guideEnabled)');
-  }
-
-  if (category.id === 'vulture_hawk') {
-    if (sig.actorTokens.has('vulture') || sig.soaringBirdHint) {
-      score += 15.0;
-      reasons.push('Akbaba/yırtıcı kuş aktörü');
-    } else if (sig.actorTokens.has('bird_flock') || sig.actorTokens.has('birds')) {
-      const raptorText =
-        matchesKeyword(sig.combinedText, 'akbaba') ||
-        matchesKeyword(sig.combinedText, 'şahin') ||
-        matchesKeyword(sig.combinedText, 'kartal') ||
-        matchesKeyword(sig.combinedText, 'vulture') ||
-        matchesKeyword(sig.combinedText, 'hawk') ||
-        matchesKeyword(sig.combinedText, 'eagle') ||
-        matchesKeyword(sig.combinedText, 'kuzgun');
-      score += raptorText ? 15.0 : 11.0;
-      reasons.push(raptorText ? 'Akbaba/yırtıcı kuş aktörü + anlatım' : 'Uçan kuş sürüsü aktörü');
-    }
   }
 
   if (category.id === 'birds_ambient') {
@@ -1156,16 +1224,33 @@ export function resolveRecommendedSfxRelPath(
 ): { relPath: string; label: string } {
   const defaultFile = recommendedFile || RECOMMENDED_SFX_FILE_BY_CONCEPT[concept];
   if (Array.isArray(availableRelPaths) && availableRelPaths.length > 0) {
-    const matched = availableRelPaths.find((rel) => inferPhysicalConceptFromSfxName(rel) === concept);
-    if (matched) {
-      const parts = matched.split('/');
-      return { relPath: matched, label: parts[parts.length - 1] || defaultFile };
+    // 1) Prefer dedicated events/ or category subfolder match first
+    const dedicated = availableRelPaths.find(
+      (rel) =>
+        !rel.toLowerCase().startsWith('ambience/') &&
+        inferPhysicalConceptFromSfxName(rel) === concept
+    );
+    if (dedicated) {
+      const parts = dedicated.split('/');
+      return { relPath: dedicated, label: parts[parts.length - 1] || defaultFile };
+    }
+    // 2) v5.0.4: Fall back to real `sfx-library/ambience/` MP3 (`fire.mp3`, `rain.mp3`, `wind.mp3`, `sea.mp3`, `river.mp3`, `crowd.mp3`)
+    const ambienceMatch = availableRelPaths.find(
+      (rel) =>
+        rel.toLowerCase().startsWith('ambience/') &&
+        inferPhysicalConceptFromSfxName(rel) === concept
+    );
+    if (ambienceMatch) {
+      const parts = ambienceMatch.split('/');
+      return { relPath: ambienceMatch, label: parts[parts.length - 1] || defaultFile };
     }
   }
   const relPath =
     concept === 'thunder'
       ? `thunder_lightning/${defaultFile}`
-      : `events/${defaultFile}`;
+      : concept === 'vulture'
+        ? `vulture_hawk/${defaultFile}`
+        : `events/${defaultFile}`;
   return { relPath, label: defaultFile };
 }
 

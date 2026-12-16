@@ -735,8 +735,8 @@ EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "concept": "sea",
-        "file_aliases": ("sea", "ocean", "waves", "water_river", "surf", "deniz", "okyanus", "dalga"),
-        "text_terms": ("deniz", "denizi", "okyanus", "dalga", "dalgalar", "sahil", "kiyi", "selale", "sea", "ocean", "waves", "shoreline", "coastline", "waterfall", "rough sea"),
+        "file_aliases": ("sea", "ocean", "waves", "water_river", "river", "stream", "surf", "deniz", "okyanus", "dalga", "nehir"),
+        "text_terms": ("deniz", "denizi", "okyanus", "dalga", "dalgalar", "sahil", "kiyi", "selale", "nehir", "nehri", "irmak", "akarsu", "sea", "ocean", "waves", "shoreline", "coastline", "waterfall", "rough sea", "river", "stream"),
     },
     {
         "concept": "wind",
@@ -744,15 +744,44 @@ EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
         "text_terms": ("ruzgar", "ruzgari", "col firtinasi", "kum firtinasi", "tipi", "wind", "sandstorm", "dust storm", "desert wind", "howling wind", "gale", "blizzard"),
     },
     {
+        "concept": "temple",
+        "file_aliases": ("temple", "temple_ambience", "sanctuary", "shrine", "tapinak", "mabed", "mabet"),
+        "text_terms": ("tapinak", "tapinagi", "mabed", "mabet", "ibadethane", "kutsal mekan", "temple", "sanctuary", "shrine", "sacred chamber"),
+    },
+    {
         "concept": "battle",
-        "file_aliases": ("battle", "battle_clash", "crowd", "crowd_voices", "savas", "kalabalik"),
-        "text_terms": ("savas alani", "meydan savasi", "kalabalik", "isyan", "battlefield", "ancient battle", "clash of armies", "angry crowd", "riot"),
+        "file_aliases": ("battle", "battle_clash", "crowd", "crowd_voices", "crowd_ritual", "savas", "kalabalik"),
+        "text_terms": ("savas alani", "meydan savasi", "kalabalik", "isyan", "battlefield", "ancient battle", "clash of armies", "angry crowd", "riot", "ritual crowd"),
     },
 )
 
 PHYSICAL_VISUAL_REQUIRED_CONCEPTS: frozenset[str] = frozenset({
-    "rain", "thunder", "fire", "sea", "wind", "battle",
+    "rain", "thunder", "fire", "sea", "wind", "temple", "battle",
 })
+
+# v5.0.4: Strict visual raptor guard — `vulture_hawk` (`vulture.mp3`) / `eagle` MUST NEVER
+# trigger from generic words (dağ, tepe, kaya, çöl, kurban, sunak, ölüm, vadi, gökyüzü).
+# Only matches when the scene's visual prompt / visual description / filename explicitly
+# contains a bird of prey in non-negated, non-depiction context.
+RAPTOR_VISUAL_REQUIRED_CONCEPTS: frozenset[str] = frozenset({
+    "vulture", "eagle",
+})
+
+STRICT_RAPTOR_VISUAL_RE = re.compile(
+    r"\b(?:"
+    r"akbaba\w*|"
+    r"kartal\w*|"
+    r"sahin\w*|"
+    r"atmaca\w*|"
+    r"yirtici\s+kus\w*|"
+    r"vultures?|"
+    r"hawks?|"
+    r"eagles?|"
+    r"falcons?|"
+    r"birds?\s+of\s+prey|"
+    r"circling\s+birds?"
+    r")\b"
+)
 
 _EVENT_GENERIC_TOKENS: frozenset[str] = frozenset({
     "sfx", "sound", "audio", "event", "events", "effect", "clip", "track",
@@ -971,8 +1000,23 @@ _LEGACY_EVENT_SUBFOLDER_CONCEPTS: tuple[tuple[str, str], ...] = (
     ("fire_crackle", "fire"),
     ("water_river", "sea"),
     ("wind_desert", "wind"),
+    ("temple_ambience", "temple"),
+    ("crowd_ritual", "battle"),
     ("crowd_voices", "battle"),
     ("rain_storm", "rain"),
+)
+
+# v5.0.4: When dedicated category subfolders (`fire_crackle/`, `wind_desert/`, `water_river/`,
+# `temple_ambience/`, `crowd_ritual/`, `rain_storm/`) contain no audio files (e.g. only `.gitkeep`),
+# safely fall back to real local MP3/WAV files in `sfx-library/ambience/` (`fire.mp3`, `rain.mp3`,
+# `wind.mp3`, `sea.mp3`, `river.mp3`, `temple.mp3`, `crowd.mp3`). Never includes `vulture`.
+_AMBIENCE_FALLBACK_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("fire", ("fire", "ates", "flame", "torch")),
+    ("rain", ("rain", "yagmur", "downpour", "saganak")),
+    ("wind", ("wind", "ruzgar", "desert", "steppe")),
+    ("sea", ("sea", "ocean", "waves", "river", "water", "stream", "deniz", "nehir")),
+    ("temple", ("temple", "sanctuary", "shrine", "tapinak", "mabed")),
+    ("battle", ("crowd", "kalabalik", "ritual", "market", "bazaar")),
 )
 
 
@@ -989,13 +1033,29 @@ def _build_catalog_entry_for_concept(concept: str, fpath: Path) -> dict[str, Any
     return None
 
 
+def _match_ambience_file_for_prefixes(ambience_files: list[Path], prefixes: tuple[str, ...]) -> Path | None:
+    for pref in prefixes:
+        pref_folded = _fold_ascii_lower(pref)
+        if not pref_folded:
+            continue
+        for fpath in ambience_files:
+            stem_folded = _fold_ascii_lower(fpath.stem)
+            tokens = set(_extract_event_stem_tokens(fpath.stem))
+            if stem_folded == pref_folded or pref_folded in tokens or stem_folded.startswith(pref_folded):
+                return fpath
+    return None
+
+
 def discover_event_sfx_library(sfx_root: Path | str) -> list[dict[str, Any]]:
     """
     Discovers ONLY real existing non-empty local audio files for cultural & nature
     Event SFX with strict priority:
       1) `sfx-library/events/` (primary canonical folder)
       2) Backward-compatible legacy event subfolders (e.g. `sfx-library/vulture_hawk/`,
-         `horses_caravan/`, `battle_clash/`) ONLY for concepts not already covered by `events/`.
+         `horses_caravan/`, `battle_clash/`, `fire_crackle/`, `wind_desert/`, `water_river/`,
+         `temple_ambience/`, `crowd_ritual/`) ONLY for concepts not already covered by `events/`.
+      3) v5.0.4 `sfx-library/ambience/` fallback (`fire.mp3`, `rain.mp3`, `wind.mp3`, `sea.mp3`,
+         `river.mp3`, `temple.mp3`, `crowd.mp3`) when the dedicated category folder has no audio.
     Zero synthesis, zero randomness, deterministic alphabetical ordering.
     Returns empty list cleanly if no matching real audio files exist.
     """
@@ -1029,7 +1089,7 @@ def discover_event_sfx_library(sfx_root: Path | str) -> list[dict[str, Any]]:
             seen_concepts.add(concept)
             discovered.append(resolved)
 
-    # Pass 2 (Backward-compatible fallback): legacy event subfolders such as vulture_hawk/
+    # Pass 2 (Backward-compatible fallback): legacy event subfolders such as vulture_hawk/, fire_crackle/
     for folder_name, fallback_concept in _LEGACY_EVENT_SUBFOLDER_CONCEPTS:
         if fallback_concept in seen_concepts:
             continue
@@ -1060,6 +1120,36 @@ def discover_event_sfx_library(sfx_root: Path | str) -> list[dict[str, Any]]:
             seen_concepts.add(concept)
             discovered.append(resolved)
             break
+
+    # Pass 3 (v5.0.4): Real MP3/WAV fallback from `sfx-library/ambience/` when dedicated folders are empty
+    ambience_dir = root / "ambience"
+    if ambience_dir.exists() and ambience_dir.is_dir():
+        ambience_files: list[Path] = []
+        for entry in sorted(ambience_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
+            if not entry.is_file():
+                continue
+            if entry.suffix.lower() not in MICRO_SFX_EXTENSIONS:
+                continue
+            try:
+                if entry.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            ambience_files.append(entry)
+
+        if ambience_files:
+            for concept, prefixes in _AMBIENCE_FALLBACK_SPECS:
+                if concept in seen_concepts:
+                    continue
+                matched_file = _match_ambience_file_for_prefixes(ambience_files, prefixes)
+                if matched_file is None:
+                    continue
+                built = _build_catalog_entry_for_concept(concept, matched_file)
+                if built is None:
+                    continue
+                built["sourceFallback"] = "ambience"
+                seen_concepts.add(concept)
+                discovered.append(built)
 
     return discovered
 
@@ -1381,10 +1471,10 @@ def _confirm_physical_concept_in_visual(
         )
         return (True, m.group(0)) if m else (False, None)
     if concept == "sea":
-        if re.search(r"\b(?:sea|ocean|waves?|water|deniz|dalga)\b", atmo_f):
+        if re.search(r"\b(?:sea|ocean|waves?|water|river|stream|deniz|dalga|nehir)\b", atmo_f):
             return (True, "atmosphere_sea")
         m = re.search(
-            r"\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|rough\s+sea|waterfall|river\s+rapids|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*)\b",
+            r"\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|rough\s+sea|waterfall|river(?:\s+rapids)?|flowing\s+river|stream|brook|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*|nehir\w*|irmak\w*|akarsu\w*)\b",
             vis_f,
         )
         return (True, m.group(0)) if m else (False, None)
@@ -1396,12 +1486,50 @@ def _confirm_physical_concept_in_visual(
             vis_f,
         )
         return (True, m.group(0)) if m else (False, None)
-    if concept == "battle":
+    if concept == "temple":
+        if re.search(r"\b(?:temple|sanctuary|shrine|tapinak)\b", atmo_f):
+            return (True, "atmosphere_temple")
         m = re.search(
-            r"\b(?:battlefield|ancient\s+battle|warriors?\s+clashing|army\s+marching|soldiers?\s+fighting|angry\s+crowd|riot|savas\s+alani|meydan\s+savas\w*|kalabalik\s+isyan\w*)\b",
+            r"\b(?:temple\s+interior|inside\s+(?:the\s+)?temple|sanctuary\s+hall|sacred\s+chamber|cathedral\s+interior|tapinak\s+ici|kutsal\s+mabed|mabed\s+ici)\b",
             vis_f,
         )
         return (True, m.group(0)) if m else (False, None)
+    if concept == "battle":
+        m = re.search(
+            r"\b(?:battlefield|ancient\s+battle|warriors?\s+clashing|army\s+marching|soldiers?\s+fighting|angry\s+crowd|riot|bustling\s+crowd|ritual\s+crowd|savas\s+alani|meydan\s+savas\w*|kalabalik\s+isyan\w*)\b",
+            vis_f,
+        )
+        return (True, m.group(0)) if m else (False, None)
+    return (False, None)
+
+
+def confirm_raptor_concept_in_visual(visual_context_text: str) -> tuple[bool, str | None]:
+    """
+    v5.0.4 Strict Visual Raptor Guard for `vulture_hawk` (`vulture.mp3`) & `eagle`:
+    NEVER triggers on generic landscape/ritual terms (dağ, tepe, kaya, çöl, kurban,
+    sunak, ölüm, vadi, gökyüzü, Mount Carmel, stone altar).
+    Returns `(True, matched_term)` ONLY when the scene's visual prompt, visual description,
+    media metadata, or filename explicitly mentions a bird of prey (`akbaba`, `kartal`,
+    `şahin`, `atmaca`, `yırtıcı kuş`, `vulture`, `hawk`, `eagle`, `falcon`, `bird of prey`,
+    `circling birds`) in a non-negated, non-depiction context.
+    """
+    raw = str(visual_context_text or "").strip()
+    if not raw:
+        return (False, None)
+
+    for sent in re.split(r"[.!?;:\n]+", raw):
+        sent_folded = _fold_ascii_lower(sent)
+        if not sent_folded:
+            continue
+        for m in STRICT_RAPTOR_VISUAL_RE.finditer(sent_folded):
+            if _is_match_negated_in_sentence(sent_folded, m.start(), m.end()):
+                continue
+            prefix_slice = sent_folded[max(0, m.start() - 12):m.start()]
+            if re.search(r"\b(?:0|zero|sifir)\s*$", prefix_slice):
+                continue
+            if find_depiction_or_motif_context(sent_folded, m.start(), m.end()) is not None:
+                continue
+            return (True, m.group(0))
     return (False, None)
 
 
@@ -1539,13 +1667,23 @@ def plan_event_sfx_events(
         thunder_match: tuple[int, dict[str, Any], str] | None = None
         for entry in event_library:
             concept_id = str(entry.get("concept") or "")
+            if concept_id in RAPTOR_VISUAL_REQUIRED_CONCEPTS:
+                # v5.0.4 Strict Visual Raptor Guard: vulture/eagle ONLY allowed when visual
+                # prompt / description / filename explicitly mentions a bird of prey.
+                confirmed, raptor_term = confirm_raptor_concept_in_visual(visual_context_text)
+                if confirmed and raptor_term:
+                    pos = 15
+                    if best_match is None or pos < best_match[0]:
+                        best_match = (pos, entry, raptor_term)
+                continue
+
             if concept_id in PHYSICAL_VISUAL_REQUIRED_CONCEPTS:
                 # v4.9.7 Rule 1 & Rule 2: Physical/nature SFX require visual/atmosphere confirmation!
                 confirmed, vis_term = _confirm_physical_concept_in_visual(
                     concept_id, visual_context_text, atmosphere_text
                 )
                 if confirmed and vis_term:
-                    pos = 0 if concept_id == "thunder" else 10
+                    pos = 0 if concept_id == "thunder" else (12 if concept_id == "temple" else 10)
                     if concept_id == "thunder":
                         thunder_match = (pos, entry, vis_term)
                     if best_match is None or pos < best_match[0]:

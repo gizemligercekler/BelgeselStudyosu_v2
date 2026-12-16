@@ -1476,6 +1476,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   ]);
 
   // Apply persistent volume & mute to both narration <audio> and active clip <video>
+  // v5.0.4: `ai_video` clips stay muted in preview by default (matching final render 1:1)
+  // unless `studioFlow.enableAiVideoAudio === true`.
   useEffect(() => {
     const audioEl = audioRef.current;
     const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
@@ -1485,14 +1487,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
     const vid = activeVideoRef.current;
     if (vid) {
-      const isAiVideoWithNarration =
-        Boolean(audioObjectUrl) && activeScene?.mediaType === 'ai_video';
-      const aiClipDisabled =
-        isAiVideoWithNarration && studioFlow.enableAiVideoAudio === false;
-      if (effectiveMuted || aiClipDisabled) {
+      const isAiVideoScene = Boolean(
+        activeScene && resolveSceneMediaType(activeScene) === 'ai_video'
+      );
+      const aiClipMuted = isAiVideoScene && studioFlow.enableAiVideoAudio !== true;
+      if (effectiveMuted || aiClipMuted) {
         vid.muted = true;
         vid.volume = 0;
-      } else if (isAiVideoWithNarration) {
+      } else if (isAiVideoScene) {
         const db =
           typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
           Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
@@ -1511,6 +1513,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     isPlayerMuted,
     audioObjectUrl,
     activeVideoTarget?.url,
+    activeScene,
     activeScene?.mediaType,
     studioFlow.enableAiVideoAudio,
     studioFlow.aiVideoAudioVolumeDb,
@@ -5299,25 +5302,37 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         ref={activeVideoRef}
                         key={activeVideoTarget.url}
                         src={activeVideoTarget.url}
-                        muted={isPlayerMuted || playerVolume <= 0.001}
+                        muted={
+                          isPlayerMuted ||
+                          playerVolume <= 0.001 ||
+                          (resolveSceneMediaType(activeScene) === 'ai_video' &&
+                            studioFlow.enableAiVideoAudio !== true)
+                        }
                         playsInline
                         preload="auto"
                         onLoadedMetadata={(e) => {
                           const el = e.currentTarget;
                           const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
-                          const isAiVideoWithNarration =
-                            Boolean(audioObjectUrl) && activeScene.mediaType === 'ai_video';
-                          if (effectiveMuted || (isAiVideoWithNarration && studioFlow.enableAiVideoAudio === false)) {
+                          const isAiVideoScene = resolveSceneMediaType(activeScene) === 'ai_video';
+                          const aiClipMuted =
+                            isAiVideoScene && studioFlow.enableAiVideoAudio !== true;
+                          if (effectiveMuted || aiClipMuted) {
                             el.muted = true;
                             el.volume = 0;
-                          } else if (isAiVideoWithNarration) {
+                          } else if (isAiVideoScene) {
                             const db =
                               typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
                               Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
                                 ? studioFlow.aiVideoAudioVolumeDb
                                 : -22;
                             el.muted = false;
-                            el.volume = Math.max(0, Math.min(1, playerVolume * Math.max(0.08, Math.min(1, Math.pow(10, db / 20)))));
+                            el.volume = Math.max(
+                              0,
+                              Math.min(
+                                1,
+                                playerVolume * Math.max(0.08, Math.min(1, Math.pow(10, db / 20)))
+                              )
+                            );
                           } else {
                             el.muted = false;
                             el.volume = playerVolume;
@@ -5987,7 +6002,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             const isStatic = isStaticSceneMediaType(mediaType);
             const cameraMotion = resolveSceneCameraMotion(scene);
             const isStockScene = mediaType === 'stock_video' || mediaType === 'stock_image';
-            const canOpenMediaPicker = isStockScene || mediaType === 'ai_image';
+            const canOpenMediaPicker =
+              isStockScene || mediaType === 'ai_image' || mediaType === 'ai_video';
             const isMotionScene = mediaType === 'motion_graphic';
             const isPickerOpen = openStockPickerSceneId === scene.id;
             const isMotionEditorOpen = openMotionEditorSceneId === scene.id;
@@ -6211,7 +6227,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           openStockPickerSceneId === scene.id &&
                           nextMt !== 'stock_video' &&
                           nextMt !== 'stock_image' &&
-                          nextMt !== 'ai_image'
+                          nextMt !== 'ai_image' &&
+                          nextMt !== 'ai_video'
                         ) {
                           setOpenStockPickerSceneId(null);
                         }
@@ -6274,7 +6291,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       </select>
                     )}
 
-                    {/* Stock & AI Image Candidate Picker / Local Upload Drawer Toggle */}
+                    {/* Stock, AI Image & AI Video Candidate Picker / Local Upload Drawer Toggle */}
                     {canOpenMediaPicker && (
                       <button
                         type="button"
@@ -6284,11 +6301,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           )
                         }
                         title={
-                          mediaType === 'ai_image'
-                            ? 'YZ görselini arşivden veya bilgisayardan değiştir'
-                            : 'Stok / arşiv adaylarını gör veya bilgisayardan değiştir'
+                          mediaType === 'ai_video'
+                            ? 'YZ videosunu arşivden, stoktan veya bilgisayardan değiştir'
+                            : mediaType === 'ai_image'
+                              ? 'YZ görselini arşivden veya bilgisayardan değiştir'
+                              : 'Stok / arşiv adaylarını gör veya bilgisayardan değiştir'
                         }
-                        className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                        className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                           isPickerOpen
                             ? 'border-[#D99B26]/70 bg-[#D99B26]/20 text-[#FDE68A]'
                             : 'border-white/[0.12] bg-[#0B0F17] text-[#CBD5E1] hover:border-[#D99B26]/50 hover:text-[#F1F5F9]'
@@ -6382,9 +6401,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     {isLast ? (
                       <div
                         title="Son sahnenin bitişi orijinal ses dosyasının sonuna kilitlidir."
-                        className="flex items-center gap-1.5 rounded-md border border-white/[0.06] bg-[#0B0F17]/70 px-3 py-1.5 font-mono text-xs tabular-nums text-[#64748B]"
+                        className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.06] bg-[#0B0F17]/70 px-3 py-1.5 font-mono text-xs tabular-nums text-[#64748B]"
                       >
-                        <Lock className="h-3 w-3" />
+                        <Lock className="h-3 w-3 shrink-0" />
                         <span>{scene.durationSec.toFixed(1)} sn</span>
                       </div>
                     ) : (
@@ -6420,9 +6439,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                                 (e.currentTarget as HTMLInputElement).blur();
                               }
                             }}
-                            className="w-16 rounded border border-white/[0.12] bg-[#0B0F17] py-1.5 pl-2 pr-5 text-right font-mono text-xs tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                            className="w-20 min-w-[4.75rem] rounded border border-white/[0.12] bg-[#0B0F17] py-1.5 pl-2 pr-6 text-right font-mono text-xs tabular-nums text-[#F1F5F9] [appearance:textfield] focus:border-[#D99B26]/60 focus:outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                           />
-                          <span className="pointer-events-none absolute right-1.5 font-mono text-[10px] text-[#64748B]">
+                          <span className="pointer-events-none absolute right-2 font-mono text-[10px] text-[#64748B]">
                             sn
                           </span>
                         </div>
@@ -6446,11 +6465,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   </div>
                 </div>
 
-                {/* Expandable Stock / AI Image Media Picker & Local Upload Drawer */}
+                {/* Expandable Stock / AI Image / AI Video Media Picker & Local Upload Drawer */}
                 {canOpenMediaPicker && isPickerOpen && (
                   <StockMediaPickerDrawer
                     scene={scene}
-                    mediaKind={mediaType === 'stock_video' ? 'video' : 'image'}
+                    mediaKind={
+                      mediaType === 'stock_video' || mediaType === 'ai_video' ? 'video' : 'image'
+                    }
                     projectSlug={projectSlug}
                     studioFlow={studioFlow}
                     initialQueryOverride={stockPickerQueryOverride[scene.id]}

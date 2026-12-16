@@ -362,7 +362,7 @@ export function buildTimelineJson(
         Number.isFinite(studioFlow.realSfxMasterDb)
           ? { realSfxMasterDb: studioFlow.realSfxMasterDb }
           : {}),
-        enableAiVideoAudio: studioFlow.enableAiVideoAudio !== false,
+        enableAiVideoAudio: studioFlow.enableAiVideoAudio === true,
         aiVideoAudioVolumeDb:
           typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
           Number.isFinite(studioFlow.aiVideoAudioVolumeDb)

@@ -463,7 +463,7 @@ export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
   sfxVolumeDb: -20,
   enableRealSfx: true,
   realSfxMasterDb: -14,
-  enableAiVideoAudio: true,
+  enableAiVideoAudio: false,
   aiVideoAudioVolumeDb: -22,
   preferLocalLibrary: true,
   aiMediaCuratorEnabled: true,

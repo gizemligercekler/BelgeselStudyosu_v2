@@ -281,7 +281,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [enableSfx, setEnableSfx] = useState<boolean>(mergedFlow.enableSfx);
   const [sfxVolumeDb, setSfxVolumeDb] = useState<number>(mergedFlow.sfxVolumeDb);
   const [enableAiVideoAudio, setEnableAiVideoAudio] = useState<boolean>(
-    mergedFlow.enableAiVideoAudio !== false
+    mergedFlow.enableAiVideoAudio === true
   );
   const [aiVideoAudioVolumeDb, setAiVideoAudioVolumeDb] = useState<number>(
     typeof mergedFlow.aiVideoAudioVolumeDb === 'number' ? mergedFlow.aiVideoAudioVolumeDb : -22
@@ -337,7 +337,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       );
       setEnableSfx(Boolean(nextFlow.enableSfx));
       setSfxVolumeDb(nextFlow.sfxVolumeDb);
-      setEnableAiVideoAudio(nextFlow.enableAiVideoAudio !== false);
+      setEnableAiVideoAudio(nextFlow.enableAiVideoAudio === true);
       setAiVideoAudioVolumeDb(
         typeof nextFlow.aiVideoAudioVolumeDb === 'number' ? nextFlow.aiVideoAudioVolumeDb : -22
       );

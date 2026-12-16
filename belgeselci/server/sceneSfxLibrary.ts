@@ -538,9 +538,9 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
   },
   {
     concept: 'sea',
-    labelTr: 'Deniz / Dalga',
-    fileAliases: ['sea', 'ocean', 'waves', 'water_river', 'surf', 'deniz', 'okyanus', 'dalga'],
-    textTerms: ['deniz', 'denizi', 'okyanus', 'dalga', 'dalgalar', 'sahil', 'kiyi', 'selale', 'sea', 'ocean', 'waves', 'shoreline', 'coastline', 'waterfall', 'rough sea'],
+    labelTr: 'Deniz / Nehir / Dalga',
+    fileAliases: ['sea', 'ocean', 'waves', 'water_river', 'river', 'stream', 'surf', 'deniz', 'okyanus', 'dalga', 'nehir'],
+    textTerms: ['deniz', 'denizi', 'okyanus', 'dalga', 'dalgalar', 'sahil', 'kiyi', 'selale', 'nehir', 'nehri', 'irmak', 'akarsu', 'sea', 'ocean', 'waves', 'shoreline', 'coastline', 'waterfall', 'rough sea', 'river', 'stream'],
   },
   {
     concept: 'wind',
@@ -549,10 +549,16 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
     textTerms: ['ruzgar', 'ruzgari', 'col firtinasi', 'kum firtinasi', 'tipi', 'wind', 'sandstorm', 'dust storm', 'desert wind', 'howling wind', 'gale', 'blizzard'],
   },
   {
+    concept: 'temple',
+    labelTr: 'Tapınak / Kutsal Mekan',
+    fileAliases: ['temple', 'temple_ambience', 'sanctuary', 'shrine', 'tapinak', 'mabed', 'mabet'],
+    textTerms: ['tapinak', 'tapinagi', 'mabed', 'mabet', 'ibadethane', 'kutsal mekan', 'temple', 'sanctuary', 'shrine', 'sacred chamber'],
+  },
+  {
     concept: 'battle',
     labelTr: 'Savaş / Kalabalık',
-    fileAliases: ['battle', 'battle_clash', 'crowd', 'crowd_voices', 'savas', 'kalabalik'],
-    textTerms: ['savas alani', 'meydan savasi', 'kalabalik', 'isyan', 'battlefield', 'ancient battle', 'clash of armies', 'angry crowd', 'riot'],
+    fileAliases: ['battle', 'battle_clash', 'crowd', 'crowd_voices', 'crowd_ritual', 'savas', 'kalabalik'],
+    textTerms: ['savas alani', 'meydan savasi', 'kalabalik', 'isyan', 'battlefield', 'ancient battle', 'clash of armies', 'angry crowd', 'riot', 'ritual crowd'],
   },
 ];
 
@@ -562,8 +568,16 @@ const PHYSICAL_VISUAL_REQUIRED_CONCEPTS = new Set<string>([
   'fire',
   'sea',
   'wind',
+  'temple',
   'battle',
 ]);
+
+// v5.0.4: Strict visual raptor guard — `vulture_hawk` (`vulture.mp3`) / `eagle` NEVER trigger
+// from generic landscape/ritual terms (dağ, tepe, kaya, çöl, kurban, sunak, ölüm, vadi, gökyüzü).
+const RAPTOR_VISUAL_REQUIRED_CONCEPTS = new Set<string>(['vulture', 'eagle']);
+
+const STRICT_RAPTOR_VISUAL_RE =
+  /\b(?:akbaba\w*|kartal\w*|sahin\w*|atmaca\w*|yirtici\s+kus\w*|vultures?|hawks?|eagles?|falcons?|birds?\s+of\s+prey|circling\s+birds?)\b/g;
 
 const LEGACY_EVENT_SUBFOLDER_CONCEPTS: readonly [string, string][] = [
   ['thunder_lightning', 'thunder'],
@@ -576,8 +590,20 @@ const LEGACY_EVENT_SUBFOLDER_CONCEPTS: readonly [string, string][] = [
   ['fire_crackle', 'fire'],
   ['water_river', 'sea'],
   ['wind_desert', 'wind'],
+  ['temple_ambience', 'temple'],
+  ['crowd_ritual', 'battle'],
   ['crowd_voices', 'battle'],
   ['rain_storm', 'rain'],
+];
+
+// v5.0.4: Real MP3/WAV fallback in `sfx-library/ambience/` when category subfolders only have `.gitkeep`
+const AMBIENCE_FALLBACK_SPECS: readonly [string, readonly string[]][] = [
+  ['fire', ['fire', 'ates', 'flame', 'torch']],
+  ['rain', ['rain', 'yagmur', 'downpour', 'saganak']],
+  ['wind', ['wind', 'ruzgar', 'desert', 'steppe']],
+  ['sea', ['sea', 'ocean', 'waves', 'river', 'water', 'stream', 'deniz', 'nehir']],
+  ['temple', ['temple', 'sanctuary', 'shrine', 'tapinak', 'mabed']],
+  ['battle', ['crowd', 'kalabalik', 'ritual', 'market', 'bazaar']],
 ];
 
 const EVENT_GENERIC_TOKENS = new Set([
@@ -693,7 +719,7 @@ function discoverEventRulesFromFiles(files: SfxLibraryEntryItem[]): DiscoveredEv
     discovered.push(resolved);
   }
 
-  // Pass 2: backward-compatible legacy event subfolders (vulture_hawk, horses_caravan, etc.)
+  // Pass 2: backward-compatible legacy event subfolders (vulture_hawk, horses_caravan, fire_crackle, etc.)
   for (const [folderName, fallbackConcept] of LEGACY_EVENT_SUBFOLDER_CONCEPTS) {
     if (seenConcepts.has(fallbackConcept)) continue;
     const legacyFiles = files.filter((f) => f.category.toLowerCase() === folderName);
@@ -715,6 +741,43 @@ function discoverEventRulesFromFiles(files: SfxLibraryEntryItem[]): DiscoveredEv
       seenConcepts.add(resolved.concept);
       discovered.push(resolved);
       break;
+    }
+  }
+
+  // Pass 3 (v5.0.4): Real MP3/WAV fallback from `sfx-library/ambience/` when category subfolders are empty
+  const ambienceFiles = files.filter((f) => f.category.toLowerCase() === 'ambience');
+  if (ambienceFiles.length > 0) {
+    for (const [concept, prefixes] of AMBIENCE_FALLBACK_SPECS) {
+      if (seenConcepts.has(concept)) continue;
+      const catRule = EVENT_SFX_CATALOG.find((c) => c.concept === concept);
+      if (!catRule) continue;
+
+      let matchedItem: SfxLibraryEntryItem | undefined;
+      for (const pref of prefixes) {
+        const prefFolded = foldAsciiLower(pref);
+        if (!prefFolded) continue;
+        matchedItem = ambienceFiles.find((item) => {
+          const stem = path.basename(item.name, path.extname(item.name));
+          const stemFolded = foldAsciiLower(stem);
+          const tokens = new Set(extractStemTokens(stem));
+          return (
+            stemFolded === prefFolded ||
+            tokens.has(prefFolded) ||
+            stemFolded.startsWith(prefFolded)
+          );
+        });
+        if (matchedItem) break;
+      }
+
+      if (!matchedItem) continue;
+      seenConcepts.add(concept);
+      discovered.push({
+        concept: catRule.concept,
+        labelTr: catRule.labelTr,
+        relPath: matchedItem.relPath,
+        fileName: matchedItem.name,
+        terms: catRule.textTerms.map(foldAsciiLower).filter(Boolean),
+      });
     }
   }
 
@@ -1018,11 +1081,11 @@ function matchPhysicalConceptInVisualOrAtmosphere(
     return { confirmed: false, matchedTerm: null };
   }
   if (concept === 'sea') {
-    if (/\b(?:sea|ocean|waves?|water|deniz|dalga)\b/.test(atmoFolded)) {
+    if (/\b(?:sea|ocean|waves?|water|river|stream|deniz|dalga|nehir)\b/.test(atmoFolded)) {
       return { confirmed: true, matchedTerm: 'atmosphere_sea' };
     }
     const m = visFolded.match(
-      /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|rough\s+sea|waterfall|river\s+rapids|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*)\b/
+      /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|rough\s+sea|waterfall|river(?:\s+rapids)?|flowing\s+river|stream|brook|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*|nehir\w*|irmak\w*|akarsu\w*)\b/
     );
     if (m) return { confirmed: true, matchedTerm: m[0] };
     return { confirmed: false, matchedTerm: null };
@@ -1037,12 +1100,56 @@ function matchPhysicalConceptInVisualOrAtmosphere(
     if (m) return { confirmed: true, matchedTerm: m[0] };
     return { confirmed: false, matchedTerm: null };
   }
-  if (concept === 'battle') {
+  if (concept === 'temple') {
+    if (/\b(?:temple|sanctuary|shrine|tapinak)\b/.test(atmoFolded)) {
+      return { confirmed: true, matchedTerm: 'atmosphere_temple' };
+    }
     const m = visFolded.match(
-      /\b(?:battlefield|ancient\s+battle|warriors?\s+clashing|army\s+marching|soldiers?\s+fighting|angry\s+crowd|riot|savas\s+alani|meydan\s+savas\w*|kalabalik\s+isyan\w*)\b/
+      /\b(?:temple\s+interior|inside\s+(?:the\s+)?temple|sanctuary\s+hall|sacred\s+chamber|cathedral\s+interior|tapinak\s+ici|kutsal\s+mabed|mabed\s+ici)\b/
     );
     if (m) return { confirmed: true, matchedTerm: m[0] };
     return { confirmed: false, matchedTerm: null };
+  }
+  if (concept === 'battle') {
+    const m = visFolded.match(
+      /\b(?:battlefield|ancient\s+battle|warriors?\s+clashing|army\s+marching|soldiers?\s+fighting|angry\s+crowd|riot|bustling\s+crowd|ritual\s+crowd|savas\s+alani|meydan\s+savas\w*|kalabalik\s+isyan\w*)\b/
+    );
+    if (m) return { confirmed: true, matchedTerm: m[0] };
+    return { confirmed: false, matchedTerm: null };
+  }
+  return { confirmed: false, matchedTerm: null };
+}
+
+/**
+ * v5.0.4 Strict Visual Raptor Guard for `vulture_hawk` (`vulture.mp3`) & `eagle`:
+ * Matches ONLY when visual prompt / visual description / filename / mediaMeta explicitly
+ * contains a bird of prey in non-negated, non-depiction context.
+ */
+export function confirmRaptorConceptInVisualTs(
+  visualContextText: string
+): { confirmed: boolean; matchedTerm: string | null } {
+  const raw = String(visualContextText || '').trim();
+  if (!raw) return { confirmed: false, matchedTerm: null };
+
+  const sentences = raw.split(/[.!?;:\n]+/);
+  for (const sent of sentences) {
+    const sentFolded = foldAsciiLower(sent);
+    if (!sentFolded) continue;
+    const re = new RegExp(STRICT_RAPTOR_VISUAL_RE.source, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(sentFolded)) !== null) {
+      if (isMatchNegatedInSentence(sentFolded, m.index, m.index + m[0].length)) {
+        continue;
+      }
+      const prefixSlice = sentFolded.slice(Math.max(0, m.index - 12), m.index);
+      if (/\b(?:0|zero|sifir)\s*$/.test(prefixSlice)) {
+        continue;
+      }
+      if (findDepictionOrMotifContextTs(sentFolded, m.index, m.index + m[0].length) !== null) {
+        continue;
+      }
+      return { confirmed: true, matchedTerm: m[0] };
+    }
   }
   return { confirmed: false, matchedTerm: null };
 }
@@ -1150,6 +1257,23 @@ export async function computeAutoSfxPlanPreview(params: {
         let firstVisualMismatchBlock: string | null = null;
 
         for (const rule of eventRules) {
+          if (RAPTOR_VISUAL_REQUIRED_CONCEPTS.has(rule.concept)) {
+            // v5.0.4 Strict Visual Raptor Guard: vulture/eagle NEVER trigger without explicit raptor visual
+            const raptorCheck = confirmRaptorConceptInVisualTs(visualContextText);
+            if (raptorCheck.confirmed && raptorCheck.matchedTerm) {
+              const pos = 15;
+              if (!bestMatch || pos < bestMatch.charPos) {
+                bestMatch = { charPos: pos, rule, term: raptorCheck.matchedTerm };
+              }
+            } else if (textToScan) {
+              const narRes = matchEventInText(textToScan, rule.terms);
+              if (narRes.matched && narRes.matchedTerm && !firstVisualMismatchBlock) {
+                firstVisualMismatchBlock = `Görselde yırtıcı kuş doğrulaması yok: '${rule.concept}' yalnızca görsel prompt/açıklama açıkça yırtıcı kuş içeriyorsa atanır`;
+              }
+            }
+            continue;
+          }
+
           const isPhysical = PHYSICAL_VISUAL_REQUIRED_CONCEPTS.has(rule.concept);
 
           if (isPhysical) {
@@ -1161,7 +1285,7 @@ export async function computeAutoSfxPlanPreview(params: {
             );
             if (visCheck.confirmed && visCheck.matchedTerm) {
               // Confirmed visually or via atmosphereFx — trigger even if narration omits the word!
-              const pos = rule.concept === 'thunder' ? 0 : 10;
+              const pos = rule.concept === 'thunder' ? 0 : rule.concept === 'temple' ? 12 : 10;
               if (rule.concept === 'thunder') {
                 thunderMatch = { charPos: pos, rule, term: visCheck.matchedTerm };
               }

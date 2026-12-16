@@ -10,6 +10,7 @@ import {
   resolveSceneMediaType,
   round2,
 } from './timelineMath';
+import { hasExplicitVisualRaptor } from './sfxMatcher';
 
 export const DEFAULT_SFX_CATALOG: ReadonlyArray<{
   file: string;
@@ -74,7 +75,86 @@ export function resolveUserDefaultDbForSfxFile(
 }
 
 /**
+ * v5.0.4: Mapping from dedicated SFX category subfolders to real `sfx-library/ambience/`
+ * fallback filenames when the category subfolder is empty (e.g. contains only `.gitkeep`).
+ */
+export const AMBIENCE_SFX_FALLBACK_FILENAMES: Readonly<Record<string, readonly string[]>> = {
+  fire_crackle: ['fire.mp3'],
+  fire: ['fire.mp3'],
+  rain_storm: ['rain.mp3'],
+  rain: ['rain.mp3'],
+  wind_desert: ['wind.mp3'],
+  wind: ['wind.mp3'],
+  water_river: ['river.mp3', 'sea.mp3'],
+  sea: ['sea.mp3', 'river.mp3'],
+  temple_ambience: ['temple.mp3'],
+  temple: ['temple.mp3'],
+  crowd_ritual: ['crowd.mp3'],
+  crowd_voices: ['crowd.mp3'],
+  crowd: ['crowd.mp3'],
+};
+
+export function resolveAmbienceFallbackRelPath(
+  categoryOrConcept: string,
+  availableRelPaths: ReadonlyArray<string>
+): string | null {
+  const key = String(categoryOrConcept || '').trim().toLowerCase();
+  const candidates = AMBIENCE_SFX_FALLBACK_FILENAMES[key];
+  if (!candidates || !Array.isArray(availableRelPaths) || availableRelPaths.length === 0) {
+    return null;
+  }
+  const normalizedAvailable = availableRelPaths.map((p) => ({
+    raw: p,
+    norm: normalizeSfxCompareKey(p),
+  }));
+  for (const filename of candidates) {
+    const stem = filename.replace(/\.[^.]+$/, '').toLowerCase();
+    const exact = normalizedAvailable.find((entry) => entry.norm === `ambience/${filename}`);
+    if (exact) return exact.raw;
+    const prefixMatch = normalizedAvailable.find((entry) => {
+      if (!entry.norm.startsWith('ambience/')) return false;
+      const base = entry.norm.split('/').pop() || '';
+      return base.startsWith(stem);
+    });
+    if (prefixMatch) return prefixMatch.raw;
+  }
+  return null;
+}
+
+function foldSceneVisualAscii(scene: TimelineScene): string {
+  const scRec = scene as unknown as Record<string, unknown>;
+  const raw = [
+    scene.imagePrompt || '',
+    typeof scRec.visualPrompt === 'string' ? scRec.visualPrompt : '',
+    typeof scRec.visualDescription === 'string' ? scRec.visualDescription : '',
+    scene.filename || '',
+    typeof scRec.sourceFile === 'string' ? scRec.sourceFile : '',
+  ].join('. ');
+  return raw
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .replace(/[Şş]/g, 's')
+    .replace(/[Ğğ]/g, 'g')
+    .replace(/[Üü]/g, 'u')
+    .replace(/[Öö]/g, 'o')
+    .replace(/[Çç]/g, 'c')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isVultureOrRaptorSfxPath(rawPath?: string | null): boolean {
+  const norm = normalizeSfxCompareKey(rawPath);
+  if (!norm) return false;
+  return /(?:^|\/|_|-)(?:vulture|vulture_hawk|hawk|eagle|akbaba|kartal)(?:$|\/|_|-|\.)/.test(norm);
+}
+
+/**
  * Resolves the effective SFX path active on a scene (customSfx.path takes precedence over autoMatch.relPath).
+ * v5.0.4: Defense-in-depth guard — automatic `vulture_hawk` / `vulture.mp3` matches are rejected unless
+ * the scene's visual prompt/description/filename explicitly confirms a bird of prey.
  */
 export function resolveEffectiveSceneSfxPath(
   scene: TimelineScene,
@@ -84,7 +164,11 @@ export function resolveEffectiveSceneSfxPath(
     return scene.customSfx.path.trim();
   }
   if (!scene.muteAutoSfx && autoMatch && autoMatch.kind !== 'none' && autoMatch.relPath) {
-    return autoMatch.relPath.trim();
+    const rel = autoMatch.relPath.trim();
+    if (isVultureOrRaptorSfxPath(rel) && !hasExplicitVisualRaptor(foldSceneVisualAscii(scene))) {
+      return null;
+    }
+    return rel;
   }
   return null;
 }

@@ -1084,7 +1084,7 @@ export default function App() {
         }
         setStudioFlow((prev) => ({
           ...prev,
-          enableAiVideoAudio: mergedDefaults.ambientAudioEnabled,
+          enableAiVideoAudio: prev.enableAiVideoAudio === true,
           ...(typeof mergedDefaults.aiVideoAudioVolumeDb === 'number'
             ? { aiVideoAudioVolumeDb: mergedDefaults.aiVideoAudioVolumeDb }
             : {}),
