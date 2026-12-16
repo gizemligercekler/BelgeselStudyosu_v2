@@ -4729,6 +4729,38 @@ def _format_srt_ms(total_ms: int, sep: str = ",") -> str:
 
 
 ASS_SHIFTED_MARKER = "; Belgesel-Timeline-Shifted: 1"
+ASS_SYNC_OFFSET_MARKER = "; Belgesel-Subtitle-Sync-Offset:"
+DEFAULT_SUBTITLE_SYNC_OFFSET_SEC = 0.22
+MIN_SUBTITLE_SYNC_OFFSET_SEC = -0.60
+MAX_SUBTITLE_SYNC_OFFSET_SEC = 0.60
+
+
+def clamp_subtitle_sync_offset_sec(raw_val: object) -> float:
+    """
+    v5.0.3: Safely parses and clamps `subtitleSyncOffsetSec` to [-0.60, +0.60] seconds.
+    Defaults to +0.22s (balances Deepgram early trigger + ~23ms MP3 delay + ear perception).
+    """
+    if raw_val is None or isinstance(raw_val, bool):
+        return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
+    if isinstance(raw_val, str) and not raw_val.strip():
+        return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
+    try:
+        val = float(raw_val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
+    if not math.isfinite(val):
+        return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
+    clamped = round(max(MIN_SUBTITLE_SYNC_OFFSET_SEC, min(MAX_SUBTITLE_SYNC_OFFSET_SEC, val)), 2)
+    return 0.0 if clamped == 0.0 else clamped
+
+
+def resolve_subtitle_sync_offset_sec(data: dict | None) -> float:
+    """Reads `subtitleSyncOffsetSec` from timeline.json with +0.22s default and [-0.60, +0.60] clamp."""
+    if not isinstance(data, dict):
+        return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
+    return clamp_subtitle_sync_offset_sec(
+        data.get("subtitleSyncOffsetSec", DEFAULT_SUBTITLE_SYNC_OFFSET_SEC)
+    )
 
 
 def shift_ass_timestamps(
@@ -4953,6 +4985,185 @@ def shift_ass_file(
         mode=mode,
     )
     dst_path.write_text(shifted, encoding="utf-8")
+
+
+def apply_subtitle_sync_offset_to_ass(
+    ass_content: str,
+    sync_offset_sec: float = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
+    timeline_mapper: TimelineOffsetMapper | None = None,
+    speech_cut_boundaries: list[float] | None = None,
+    max_global_sec: float | None = None,
+    mode: str = "narration",
+) -> str:
+    """
+    v5.0.3: Applies ear-sync fine-tuning offset (`-0.60 .. +0.60` sec, default `+0.22s`)
+    to an already-TimelineOffsetMapper-shifted narration ASS document (`kinetic_burn.ass`
+    or `subtitles_burn.ass`), strictly clamped within each active speech window so subtitles
+    never bleed across intro, chapter breathing pause, chapter cut, or outro boundaries.
+
+    Guarantees:
+      - `chapters.ass` (`mode="chapter_card"` or ChapterBox/ChapterClean styles) is NEVER modified.
+      - Idempotent via `ASS_SYNC_OFFSET_MARKER` (zero double-offsetting).
+      - Exact centisecond precision.
+    """
+    if not ass_content:
+        return ass_content
+    if mode == "chapter_card" or "Style: ChapterBox," in ass_content or "Style: ChapterClean," in ass_content:
+        return ass_content
+    if ASS_SYNC_OFFSET_MARKER in ass_content:
+        return ass_content
+
+    safe_offset = clamp_subtitle_sync_offset_sec(sync_offset_sec)
+    offset_cs = int(round(safe_offset * 100.0))
+    if offset_cs == 0:
+        return ass_content
+
+    # Build sorted forbidden non-speech spans (intro + chapter pauses) & zero-width chapter cuts
+    barrier_spans: list[tuple[float, float]] = []
+    if timeline_mapper is not None:
+        for ev in timeline_mapper.events:
+            try:
+                gs = float(ev["global_start_sec"])
+                ge = float(ev["global_end_sec"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(gs) and math.isfinite(ge) and ge >= gs:
+                barrier_spans.append((gs, ge))
+    if speech_cut_boundaries:
+        for raw_cut in speech_cut_boundaries:
+            try:
+                cut = float(raw_cut)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(cut) and cut > 0.05:
+                barrier_spans.append((cut, cut))
+    barrier_spans.sort(key=lambda item: (round(item[0], 6), round(item[1], 6)))
+
+    safe_max_global: float | None = None
+    if max_global_sec is not None:
+        try:
+            mg = float(max_global_sec)
+            if math.isfinite(mg) and mg > 0.0:
+                safe_max_global = mg
+        except (TypeError, ValueError):
+            safe_max_global = None
+
+    dlg_line_re = re.compile(
+        r"^(Dialogue:\s*[^,]+,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(\s*,\s*)(\d+):(\d{2}):(\d{2})\.(\d{2})(,.*)$"
+    )
+
+    out_lines: list[str] = []
+    for raw_line in ass_content.splitlines(keepends=True):
+        eol = ""
+        if raw_line.endswith("\r\n"):
+            eol = "\r\n"
+            line = raw_line[:-2]
+        elif raw_line.endswith("\n"):
+            eol = "\n"
+            line = raw_line[:-1]
+        else:
+            line = raw_line
+
+        m = dlg_line_re.match(line)
+        if not m:
+            out_lines.append(raw_line)
+            continue
+
+        s_h_raw = m.group(2)
+        e_h_raw = m.group(7)
+        raw_s_cs = (int(s_h_raw) * 3600 + int(m.group(3)) * 60 + int(m.group(4))) * 100 + int(m.group(5))
+        raw_e_cs = (int(e_h_raw) * 3600 + int(m.group(8)) * 60 + int(m.group(9))) * 100 + int(m.group(10))
+        prefix = m.group(1)
+        sep = m.group(6)
+        tail = m.group(11)
+
+        raw_s_sec = raw_s_cs / 100.0
+        raw_e_sec = max(raw_s_sec + 0.01, raw_e_cs / 100.0)
+
+        # Determine enclosing active speech window [win_start, win_end]
+        win_start = 0.0
+        win_end = safe_max_global
+        for sp_s, sp_e in barrier_spans:
+            if sp_e <= raw_s_sec + 1e-3:
+                if sp_e > win_start:
+                    win_start = sp_e
+            elif sp_s > raw_s_sec + 1e-3:
+                win_end = sp_s if win_end is None else min(win_end, sp_s)
+                break
+            else:
+                # Cue begins directly on or inside a pause/cut edge: clamp start to pause end
+                if sp_e > win_start:
+                    win_start = sp_e
+
+        orig_dur = max(0.01, raw_e_sec - raw_s_sec)
+        min_dur = min(0.05, orig_dur)
+
+        new_s = max(win_start, raw_s_sec + safe_offset)
+        new_e = max(win_start, raw_e_sec + safe_offset)
+
+        if win_end is not None:
+            if win_end <= win_start + 1e-4:
+                new_s = win_start
+                new_e = max(win_start + 0.01, win_end)
+            else:
+                new_e = min(win_end, new_e)
+                if new_e < win_start + min_dur:
+                    new_e = min(win_end, win_start + min_dur)
+                new_s = min(new_s, max(win_start, new_e - min_dur))
+        else:
+            if new_e < new_s + min_dur:
+                new_e = new_s + min_dur
+
+        win_start_cs = int(round(win_start * 100.0))
+        s_cs = max(win_start_cs, int(round(new_s * 100.0)))
+        e_cs = max(s_cs + 1, int(round(new_e * 100.0)))
+        if win_end is not None:
+            win_end_cs = int(round(win_end * 100.0))
+            if win_end_cs > win_start_cs:
+                e_cs = min(win_end_cs, e_cs)
+                if s_cs >= e_cs:
+                    s_cs = max(win_start_cs, e_cs - 1)
+
+        out_lines.append(
+            f"{prefix}{_format_ass_cs(s_cs, hour_digits=len(s_h_raw))}"
+            f"{sep}{_format_ass_cs(e_cs, hour_digits=len(e_h_raw))}{tail}{eol}"
+        )
+
+    result_text = "".join(out_lines)
+    marker_line = f"{ASS_SYNC_OFFSET_MARKER} {safe_offset:+.2f}"
+    if "[Script Info]\n" in result_text:
+        result_text = result_text.replace("[Script Info]\n", f"[Script Info]\n{marker_line}\n", 1)
+    elif "[Script Info]\r\n" in result_text:
+        result_text = result_text.replace("[Script Info]\r\n", f"[Script Info]\r\n{marker_line}\r\n", 1)
+    else:
+        result_text = f"{marker_line}\n{result_text}"
+    return result_text
+
+
+def apply_subtitle_sync_offset_to_ass_file(
+    ass_path: Path,
+    sync_offset_sec: float = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
+    timeline_mapper: TimelineOffsetMapper | None = None,
+    speech_cut_boundaries: list[float] | None = None,
+    max_global_sec: float | None = None,
+    mode: str = "narration",
+) -> list[tuple[float, float]]:
+    """
+    Applies `subtitleSyncOffsetSec` in-place to an on-disk burn ASS file (`kinetic_burn.ass`
+    or `subtitles_burn.ass`) and returns refreshed active `(start_sec, end_sec)` intervals.
+    """
+    content = ass_path.read_text(encoding="utf-8-sig", errors="replace")
+    updated = apply_subtitle_sync_offset_to_ass(
+        content,
+        sync_offset_sec=sync_offset_sec,
+        timeline_mapper=timeline_mapper,
+        speech_cut_boundaries=speech_cut_boundaries,
+        max_global_sec=max_global_sec,
+        mode=mode,
+    )
+    if updated != content:
+        ass_path.write_text(updated, encoding="utf-8")
+    return extract_ass_intervals(ass_path)
 
 
 def _escape_srt_line_to_ass(raw_line: str) -> str:
@@ -10588,6 +10799,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
             and kinetic_path.is_file()
             and kinetic_path.stat().st_size > 0
         )
+    subtitle_sync_offset_sec = resolve_subtitle_sync_offset_sec(data)
 
     if not scenes:
         print("HATA: timeline.json icinde hic sahne yok.", flush=True)
@@ -11391,6 +11603,11 @@ def _run_render_main(args: argparse.Namespace) -> None:
     if burn_kinetic and raw_kinetic_name:
         kin_mode_lbl = kinetic_mode or "ass"
         print(f"Kinetik Sub  : ACIK ({raw_kinetic_name} | mod={kin_mode_lbl})", flush=True)
+    if burn_subtitles or burn_kinetic:
+        print(
+            f"Altyazi Senk : {subtitle_sync_offset_sec:+.2f} sn (Kinetik & Secme · Bolum basliklari haric)",
+            flush=True,
+        )
     print(f"Bolum Title  : {'ACIK (' + chapters_name + ')' if burn_chapters else 'KAPALI'}", flush=True)
     if intro_video_path is not None or outro_video_path is not None:
         brand_parts = []
@@ -11571,10 +11788,25 @@ def _run_render_main(args: argparse.Namespace) -> None:
                     flush=True,
                 )
 
+        # v5.0.3: Active speech window bounds for ear-sync fine-tuning (`subtitleSyncOffsetSec`)
+        narrator_end_global_sec: float | None = (
+            float(transition_plan["boundary_frames"][-1]) / float(fps)
+            if transition_plan.get("boundary_frames")
+            else None
+        )
+        chapter_cut_globals: list[float] = [
+            float(sp["start_sec"])
+            for idx_sp, sp in enumerate(transition_plan.get("scene_plans") or [])
+            if idx_sp > 0
+            and idx_sp < len(parsed_scenes)
+            and bool(parsed_scenes[idx_sp].get("is_chapter_start"))
+            and float(sp.get("start_sec", 0.0)) > 0.1
+        ]
+
         sub_intervals: list[tuple[float, float]] = []
         rel_sub_ass: str | None = None
         if burn_subtitles:
-            sub_ass_path = tmp_dir / "subtitles_1080p.ass"
+            sub_ass_path = tmp_dir / "subtitles_burn.ass"
             sub_intervals = convert_srt_to_1080p_ass(
                 effective_srt_src,
                 sub_ass_path,
@@ -11583,6 +11815,15 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 shift_after_sec=shift_threshold_sec,
                 timeline_mapper=timeline_mapper,
             )
+            if sub_intervals and abs(subtitle_sync_offset_sec) > 1e-6:
+                sub_intervals = apply_subtitle_sync_offset_to_ass_file(
+                    sub_ass_path,
+                    sync_offset_sec=subtitle_sync_offset_sec,
+                    timeline_mapper=timeline_mapper,
+                    speech_cut_boundaries=chapter_cut_globals,
+                    max_global_sec=narrator_end_global_sec,
+                    mode="narration",
+                )
             if sub_intervals:
                 rel_sub_ass = sub_ass_path.relative_to(base_dir).as_posix()
 
@@ -11590,6 +11831,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
         rel_chap_ass: str | None = None
         if burn_chapters:
             chap_copy_path = tmp_dir / "chapters_burn.ass"
+            # NOTE: chapters.ass is NEVER shifted by subtitleSyncOffsetSec (v5.0.3 contract)
             shift_ass_file(
                 chapters_path,
                 chap_copy_path,
@@ -11614,6 +11856,15 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 timeline_mapper=timeline_mapper,
                 mode="narration",
             )
+            if abs(subtitle_sync_offset_sec) > 1e-6:
+                apply_subtitle_sync_offset_to_ass_file(
+                    kinetic_copy_path,
+                    sync_offset_sec=subtitle_sync_offset_sec,
+                    timeline_mapper=timeline_mapper,
+                    speech_cut_boundaries=chapter_cut_globals,
+                    max_global_sec=narrator_end_global_sec,
+                    mode="narration",
+                )
             if sub_intervals:
                 kept_k, suppressed_k = filter_kinetic_ass_file_against_selective(
                     kinetic_copy_path,

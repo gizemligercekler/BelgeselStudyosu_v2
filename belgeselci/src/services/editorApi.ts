@@ -3397,6 +3397,7 @@ export interface LoadProjectTimelineResponse {
   dialogueSubtitles?: DialogueSubtitleEntry[];
   hasDiskSubtitlesSrt?: boolean;
   burnSubtitles?: boolean;
+  subtitleSyncOffsetSec?: number;
   audioStreamUrl?: string | null;
 }
 

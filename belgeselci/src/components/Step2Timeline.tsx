@@ -55,10 +55,12 @@ import {
   CameraMotionType,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  clampSubtitleSyncOffsetSec,
   CULTURAL_MOTIFS,
   CULTURAL_MOTIF_IDS,
   CulturalMotifId,
   DEFAULT_CULTURAL_MOTIF_ID,
+  DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   DialogueSubtitleEntry,
   DEFAULT_MOTION_THEME_ID,
   EditorSettings,
@@ -232,6 +234,7 @@ interface Step2TimelineProps {
   burnSubtitles: boolean;
   kineticSubtitleMode?: KineticSubtitleMode;
   kineticHighlightSelection?: KineticHighlightSelectionMap;
+  subtitleSyncOffsetSec?: number;
   subtitleStyle: SubtitleStyleConfig;
   subtitleSourceLabel?: string;
   atmosphereFxMode?: AtmosphereFxMode;
@@ -325,14 +328,26 @@ function findSceneIndexAtTime(scenes: TimelineScene[], t: number): number {
   return scenes.length - 1;
 }
 
-function findSubtitleAtTime(segments: TranscriptSegment[], t: number): string {
+function findSubtitleAtTime(
+  segments: TranscriptSegment[],
+  t: number,
+  syncOffsetSec = 0
+): string {
   if (segments.length === 0) return '';
+  const safeOff =
+    syncOffsetSec === 0
+      ? 0
+      : Number.isFinite(syncOffsetSec)
+        ? clampSubtitleSyncOffsetSec(syncOffsetSec)
+        : 0;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    if (t >= seg.startSec && t <= seg.endSec + 0.15) {
+    const effStart = Math.max(0, seg.startSec + safeOff);
+    const effEnd = Math.max(effStart + 0.05, seg.endSec + safeOff);
+    if (t >= effStart && t <= effEnd + 0.15) {
       return seg.text;
     }
-    if (seg.startSec > t) break;
+    if (effStart > t) break;
   }
   return '';
 }
@@ -517,6 +532,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   burnSubtitles,
   kineticSubtitleMode = 'highlights',
   kineticHighlightSelection,
+  subtitleSyncOffsetSec = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   subtitleStyle,
   subtitleSourceLabel,
   atmosphereFxMode = 'subtle',
@@ -1547,9 +1563,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
   const isKineticActive = kineticSubtitleMode !== 'off' && kineticCueGroups.length > 0;
 
+  const safeSubtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec);
+
   const activeKineticState = useMemo(() => {
     if (!isKineticActive) return null;
-    const candidate = findActiveKineticState(kineticCueGroups, playheadSec);
+    const candidate = findActiveKineticState(
+      kineticCueGroups,
+      playheadSec,
+      safeSubtitleSyncOffsetSec
+    );
     if (!candidate) return null;
     if (activeScene) {
       const kineticText = candidate.group.words.map((w) => w.text).join(' ');
@@ -1558,17 +1580,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       }
     }
     return candidate;
-  }, [isKineticActive, kineticCueGroups, playheadSec, activeScene]);
+  }, [isKineticActive, kineticCueGroups, playheadSec, activeScene, safeSubtitleSyncOffsetSec]);
 
   const activeSubtitleText = useMemo(() => {
     if (!burnSubtitles || activeSubtitleSegments.length === 0) return '';
-    const candidate = findSubtitleAtTime(activeSubtitleSegments, playheadSec);
+    const candidate = findSubtitleAtTime(
+      activeSubtitleSegments,
+      playheadSec,
+      safeSubtitleSyncOffsetSec
+    );
     if (!candidate) return '';
     if (activeScene && sceneSuppressesOverlaySubtitles(activeScene, candidate)) {
       return '';
     }
     return candidate;
-  }, [burnSubtitles, activeSubtitleSegments, playheadSec, activeScene]);
+  }, [burnSubtitles, activeSubtitleSegments, playheadSec, activeScene, safeSubtitleSyncOffsetSec]);
 
   const hasActiveSelectiveSubtitleNow = Boolean(burnSubtitles && activeSubtitleText);
 
@@ -1963,7 +1989,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       true,
       effectiveMotionThemeId,
       effectiveVisualMoodPreset,
-      activeCulturalMotifMeta.id
+      activeCulturalMotifMeta.id,
+      safeSubtitleSyncOffsetSec
     );
   };
 

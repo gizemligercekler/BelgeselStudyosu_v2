@@ -1,5 +1,6 @@
 import {
   ChapterTitleEntry,
+  clampSubtitleSyncOffsetSec,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
   TimelineScene,
@@ -1061,14 +1062,42 @@ export function buildKineticCueGroups(
 }
 
 /**
+ * v5.0.3: Applies ear-sync fine-tuning offset (`-0.60 .. +0.60` sec, default `+0.22`)
+ * to a subtitle display timestamp for live preview without mutating raw source cues.
+ */
+export function applySubtitleSyncOffsetSec(
+  rawSec: number,
+  syncOffsetSec: number,
+  maxSec?: number
+): number {
+  const base = Number.isFinite(rawSec) ? Math.max(0, rawSec) : 0;
+  const safeOff = Number.isFinite(syncOffsetSec) ? clampSubtitleSyncOffsetSec(syncOffsetSec) : 0;
+  let shifted = Math.max(0, base + safeOff);
+  if (typeof maxSec === 'number' && Number.isFinite(maxSec) && maxSec > 0) {
+    shifted = Math.min(maxSec, shifted);
+  }
+  return Math.round(shifted * 1000) / 1000;
+}
+
+/**
  * Finds the active kinetic cue group and exact spoken word index at `currentTimeSec`
  * for the live 16:9 preview canvas.
+ * When `syncOffsetSec` is provided (v5.0.3, default `0` for backward compatibility),
+ * cue & word display windows shift by `clampSubtitleSyncOffsetSec(syncOffsetSec)` so
+ * the preview matches the final burned `kinetic_burn.ass` timing 1:1.
  */
 export function findActiveKineticState(
   groups: KineticCueGroup[],
-  currentTimeSec: number
+  currentTimeSec: number,
+  syncOffsetSec = 0
 ): ActiveKineticPreviewState | null {
   if (!groups || groups.length === 0 || !Number.isFinite(currentTimeSec)) return null;
+  const safeOff =
+    syncOffsetSec === 0
+      ? 0
+      : Number.isFinite(syncOffsetSec)
+        ? clampSubtitleSyncOffsetSec(syncOffsetSec)
+        : 0;
 
   let lo = 0;
   let hi = groups.length - 1;
@@ -1077,9 +1106,11 @@ export function findActiveKineticState(
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     const g = groups[mid];
-    if (currentTimeSec < g.startSec) {
+    const gStart = Math.max(0, g.startSec + safeOff);
+    const gEnd = Math.max(gStart + 0.04, g.endSec + safeOff);
+    if (currentTimeSec < gStart) {
       hi = mid - 1;
-    } else if (currentTimeSec > g.endSec + 0.04) {
+    } else if (currentTimeSec > gEnd + 0.04) {
       lo = mid + 1;
     } else {
       matchedGroup = g;
@@ -1092,7 +1123,9 @@ export function findActiveKineticState(
   let activeWordIndex = -1;
   for (let i = 0; i < matchedGroup.words.length; i++) {
     const w = matchedGroup.words[i];
-    if (currentTimeSec >= w.startSec - 0.015 && currentTimeSec <= w.endSec + 0.015) {
+    const wStart = Math.max(0, w.startSec + safeOff);
+    const wEnd = Math.max(wStart + 0.04, w.endSec + safeOff);
+    if (currentTimeSec >= wStart - 0.015 && currentTimeSec <= wEnd + 0.015) {
       activeWordIndex = i;
       break;
     }

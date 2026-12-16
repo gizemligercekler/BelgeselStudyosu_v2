@@ -6,12 +6,14 @@ import {
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   clampChapterSilenceThresholdSec,
+  clampSubtitleSyncOffsetSec,
   DEFAULT_CHAPTER_TITLE_STYLE,
   DEFAULT_EDITOR_SETTINGS,
   DEFAULT_PLAN_PREFERENCES,
   DEFAULT_STUDIO_DEFAULTS,
   DEFAULT_STUDIO_FLOW_SETTINGS,
   DEFAULT_SUBTITLE_STYLE,
+  DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   DEFAULT_ZOOM_SPEED_PER_SEC,
   CulturalMotifId,
   DEFAULT_CULTURAL_MOTIF_ID,
@@ -856,6 +858,18 @@ export default function App() {
     }
     return DEFAULT_STUDIO_DEFAULTS.kineticSubtitleMode;
   });
+  const [subtitleSyncOffsetSec, setSubtitleSyncOffsetSec] = useState<number>(() => {
+    if (typeof saved?.subtitleSyncOffsetSec === 'number' && Number.isFinite(saved.subtitleSyncOffsetSec)) {
+      return clampSubtitleSyncOffsetSec(saved.subtitleSyncOffsetSec);
+    }
+    if (
+      typeof savedPrefs?.subtitleSyncOffsetSec === 'number' &&
+      Number.isFinite(savedPrefs.subtitleSyncOffsetSec)
+    ) {
+      return clampSubtitleSyncOffsetSec(savedPrefs.subtitleSyncOffsetSec);
+    }
+    return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
+  });
   const [kineticHighlightSelection, setKineticHighlightSelection] =
     useState<KineticHighlightSelectionMap>(() => {
       const raw = saved?.kineticHighlightSelection;
@@ -1052,6 +1066,9 @@ export default function App() {
           Number(((mergedDefaults.zoomRate || 0.65) / 100).toFixed(6))
         );
         setKineticSubtitleMode(mergedDefaults.kineticSubtitleMode);
+        if (typeof mergedDefaults.subtitleSyncOffsetSec === 'number') {
+          setSubtitleSyncOffsetSec(clampSubtitleSyncOffsetSec(mergedDefaults.subtitleSyncOffsetSec));
+        }
         setBurnChapterTitles(mergedDefaults.chaptersEnabled);
         setZoomSpeedPerSec(nextZoomSpeed);
         setPlayerVolume(mergedDefaults.playerVolume);
@@ -1196,6 +1213,7 @@ export default function App() {
         zoomSpeedPerSec,
         burnSubtitles,
         kineticSubtitleMode,
+        subtitleSyncOffsetSec,
         subtitleSourceMode,
         subtitleStyle,
         burnChapterTitles,
@@ -1226,6 +1244,7 @@ export default function App() {
     // Debounced (~400ms) sync of channel preferences to server disk (belgeselci/studio-defaults.json)
     const serverPatch: Partial<StudioDefaults> = {
       kineticSubtitleMode,
+      subtitleSyncOffsetSec: clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec),
       chaptersEnabled: burnChapterTitles,
       ambientAudioEnabled: studioFlow.enableAiVideoAudio !== false,
       aiVideoAudioVolumeDb: studioFlow.aiVideoAudioVolumeDb,
@@ -1260,6 +1279,7 @@ export default function App() {
     zoomSpeedPerSec,
     burnSubtitles,
     kineticSubtitleMode,
+    subtitleSyncOffsetSec,
     subtitleSourceMode,
     subtitleStyle,
     burnChapterTitles,
@@ -1288,6 +1308,7 @@ export default function App() {
         burnSubtitles,
         kineticSubtitleMode,
         kineticHighlightSelection,
+        subtitleSyncOffsetSec,
         subtitleSourceMode,
         subtitleStyle,
         selectiveSubtitles,
@@ -1320,6 +1341,7 @@ export default function App() {
     burnSubtitles,
     kineticSubtitleMode,
     kineticHighlightSelection,
+    subtitleSyncOffsetSec,
     subtitleSourceMode,
     subtitleStyle,
     selectiveSubtitles,
@@ -1761,7 +1783,17 @@ export default function App() {
             sfxTrack,
             studioFlow,
             kineticSubtitleMode,
-            kineticSubtitleMode !== 'off'
+            kineticSubtitleMode !== 'off',
+            undefined,
+            undefined,
+            true,
+            'subtle',
+            true,
+            true,
+            motionThemeId,
+            visualMoodPreset,
+            culturalMotif,
+            subtitleSyncOffsetSec
           );
           await saveProjectTimeline(slugToUse, {
             timeline: timelinePayload,
@@ -2165,7 +2197,17 @@ export default function App() {
           result.sfxTrack,
           studioFlow,
           kineticSubtitleMode,
-          kineticSubtitleMode !== 'off'
+          kineticSubtitleMode !== 'off',
+          undefined,
+          undefined,
+          true,
+          'subtle',
+          true,
+          true,
+          motionThemeId,
+          visualMoodPreset,
+          culturalMotif,
+          subtitleSyncOffsetSec
         );
         await saveProjectTimeline(activeSlug, {
           timeline: timelinePayload,
@@ -2263,7 +2305,17 @@ export default function App() {
         result.sfxTrack,
         studioFlow,
         kineticSubtitleMode,
-        kineticSubtitleMode !== 'off'
+        kineticSubtitleMode !== 'off',
+        undefined,
+        undefined,
+        true,
+        'subtle',
+        true,
+        true,
+        motionThemeId,
+        visualMoodPreset,
+        culturalMotif,
+        subtitleSyncOffsetSec
       );
       await saveProjectTimeline(activeSlug, {
         timeline: timelinePayload,
@@ -2317,7 +2369,17 @@ export default function App() {
           snap.sfxTrack,
           studioFlow,
           kineticSubtitleMode,
-          kineticSubtitleMode !== 'off'
+          kineticSubtitleMode !== 'off',
+          undefined,
+          undefined,
+          true,
+          'subtle',
+          true,
+          true,
+          motionThemeId,
+          visualMoodPreset,
+          culturalMotif,
+          subtitleSyncOffsetSec
         );
         await saveProjectTimeline(activeSlug, {
           timeline: timelinePayload,
@@ -2433,6 +2495,7 @@ export default function App() {
     burnSubtitles,
     kineticSubtitleMode,
     kineticHighlightSelection,
+    subtitleSyncOffsetSec,
     subtitleSourceMode,
     subtitleStyle,
     selectiveSubtitles,
@@ -2647,6 +2710,18 @@ export default function App() {
       } else if (typeof diskRes.burnSubtitles === 'boolean') {
         setBurnSubtitles(diskRes.burnSubtitles);
       }
+      const nextSubtitleSyncOffsetSec =
+        typeof diskRes.subtitleSyncOffsetSec === 'number' &&
+        Number.isFinite(diskRes.subtitleSyncOffsetSec)
+          ? clampSubtitleSyncOffsetSec(diskRes.subtitleSyncOffsetSec)
+          : typeof tl?.subtitleSyncOffsetSec === 'number' &&
+              Number.isFinite(tl.subtitleSyncOffsetSec)
+            ? clampSubtitleSyncOffsetSec(tl.subtitleSyncOffsetSec)
+            : typeof snap.session?.subtitleSyncOffsetSec === 'number' &&
+                Number.isFinite(snap.session.subtitleSyncOffsetSec)
+              ? clampSubtitleSyncOffsetSec(snap.session.subtitleSyncOffsetSec)
+              : clampSubtitleSyncOffsetSec(studioDefaults.subtitleSyncOffsetSec);
+      setSubtitleSyncOffsetSec(nextSubtitleSyncOffsetSec);
       setChapterTitles(hydratedChapters);
       setChapterTitlesFileName(snap.session?.chapterTitlesFileName || '');
       setAlignmentModelUsed(snap.session?.alignmentModelUsed || '');
@@ -3464,7 +3539,17 @@ export default function App() {
             sfxTrack,
             studioFlow,
             kineticSubtitleMode,
-            kineticSubtitleMode !== 'off'
+            kineticSubtitleMode !== 'off',
+            undefined,
+            undefined,
+            true,
+            'subtle',
+            true,
+            true,
+            motionThemeId,
+            visualMoodPreset,
+            culturalMotif,
+            subtitleSyncOffsetSec
           );
           return saveProjectTimeline(res.projectSlug, {
             timeline: timelinePayload,
@@ -3928,6 +4013,7 @@ export default function App() {
             burnSubtitles={burnSubtitles}
             kineticSubtitleMode={kineticSubtitleMode}
             kineticHighlightSelection={kineticHighlightSelection}
+            subtitleSyncOffsetSec={subtitleSyncOffsetSec}
             subtitleStyle={subtitleStyle}
             subtitleSourceLabel={activeSubtitleSourceLabel}
             burnChapterTitles={burnChapterTitles}
@@ -4000,6 +4086,7 @@ export default function App() {
             burnSubtitles={burnSubtitles}
             kineticSubtitleMode={kineticSubtitleMode}
             kineticHighlightSelection={kineticHighlightSelection}
+            subtitleSyncOffsetSec={subtitleSyncOffsetSec}
             transcriptSegments={transcriptSegments}
             selectiveSubtitles={selectiveSubtitles}
             subtitleSourceMode={subtitleSourceMode}
@@ -4022,6 +4109,9 @@ export default function App() {
             onToggleSubtitles={handleToggleClassicSubtitles}
             onChangeKineticSubtitleMode={handleChangeKineticSubtitleMode}
             onChangeKineticHighlightSelection={setKineticHighlightSelection}
+            onChangeSubtitleSyncOffsetSec={(next) =>
+              setSubtitleSyncOffsetSec(clampSubtitleSyncOffsetSec(next))
+            }
             onChangeSubtitleSourceMode={setSubtitleSourceMode}
             onChangeSubtitleStyle={setSubtitleStyle}
             onToggleChapterTitles={setBurnChapterTitles}
@@ -4091,6 +4181,7 @@ export default function App() {
         totalAudioDuration={totalAudioDuration}
         zoomSpeedPerSec={zoomSpeedPerSec}
         burnSubtitles={burnSubtitles}
+        subtitleSyncOffsetSec={subtitleSyncOffsetSec}
         subtitleStyle={subtitleStyle}
         burnChapterTitles={burnChapterTitles}
         chapterTitleStyle={chapterTitleStyle}

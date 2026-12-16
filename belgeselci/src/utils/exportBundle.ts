@@ -7,10 +7,12 @@ import {
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   CinemaActorConfig,
+  clampSubtitleSyncOffsetSec,
   CulturalMotifId,
   DEFAULT_CHAPTER_TITLE_STYLE,
   normalizeCulturalMotifOrUndefined,
   DEFAULT_SUBTITLE_STYLE,
+  DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   FIXED_DISSOLVE_SEC,
   KineticSubtitleMode,
   KineticSubtitleSceneOverride,
@@ -57,6 +59,7 @@ export interface ExportTimelinePayload {
   burnSubtitles: boolean;
   subtitleFile: string | null;
   subtitleStyle?: SubtitleStyleConfig;
+  subtitleSyncOffsetSec?: number;
   kineticSubtitleMode?: KineticSubtitleMode;
   kineticSubtitlesFile?: string | null;
   burnChapterTitles: boolean;
@@ -327,8 +330,10 @@ export function buildTimelineJson(
   enableMicroSfx = true,
   motionThemeId?: string,
   visualMoodPreset?: VisualMoodPreset,
-  culturalMotif?: CulturalMotifId
+  culturalMotif?: CulturalMotifId,
+  subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
 ): ExportTimelinePayload {
+  const safeSubtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec);
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
   const effectiveBurnClassicSubs = burnSubtitles;
@@ -486,6 +491,7 @@ export function buildTimelineJson(
     burnSubtitles: effectiveBurnClassicSubs,
     subtitleFile: effectiveBurnClassicSubs ? 'subtitles.srt' : null,
     ...(effectiveBurnClassicSubs ? { subtitleStyle } : {}),
+    subtitleSyncOffsetSec: safeSubtitleSyncOffsetSec,
     ...(includeKinetic
       ? {
           kineticSubtitleMode,
@@ -1584,7 +1590,8 @@ export async function downloadKurguPaketiZip(
   kineticSubtitleMode: KineticSubtitleMode = 'off',
   kineticSubtitlesAss = '',
   brandPackaging?: BrandPackagingConfig,
-  realSfxConfig?: RealSfxConfig
+  realSfxConfig?: RealSfxConfig,
+  subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
 ): Promise<void> {
   const zip = new JSZip();
   const includeKinetic = kineticSubtitleMode !== 'off' && kineticSubtitlesAss.trim().length > 0;
@@ -1606,7 +1613,15 @@ export async function downloadKurguPaketiZip(
     includeKinetic ? kineticSubtitleMode : 'off',
     includeKinetic,
     brandPackaging,
-    realSfxConfig
+    realSfxConfig,
+    true,
+    'subtle',
+    true,
+    true,
+    undefined,
+    undefined,
+    undefined,
+    subtitleSyncOffsetSec
   );
 
   let renderPyContent = typeof renderPyOverride === 'string' && renderPyOverride.trim()

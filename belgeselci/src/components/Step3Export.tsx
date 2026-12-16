@@ -41,12 +41,16 @@ import {
   BrandPackagingConfig,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  clampSubtitleSyncOffsetSec,
   DEFAULT_BRAND_PACKAGING,
   DEFAULT_EDITOR_SETTINGS,
+  DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   DialogueSubtitleEntry,
   EditorSettings,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
+  MAX_SUBTITLE_SYNC_OFFSET_SEC,
+  MIN_SUBTITLE_SYNC_OFFSET_SEC,
   MotionThemeId,
   PacingRadarReport,
   QualityAuditReport,
@@ -55,6 +59,7 @@ import {
   SfxLibraryStatusResponse,
   StudioDefaults,
   StudioFlowSettings,
+  SUBTITLE_SYNC_OFFSET_STEP_SEC,
   SubtitleSourceMode,
   SubtitleStyleConfig,
   TimelineScene,
@@ -68,6 +73,7 @@ import {
   generateChaptersAss,
 } from '../utils/exportBundle';
 import {
+  applySubtitleSyncOffsetSec,
   buildKineticCueGroups,
   extractTimedWordsFromSegments,
   generateKineticAss,
@@ -129,6 +135,7 @@ interface Step3ExportProps {
   burnSubtitles: boolean;
   kineticSubtitleMode?: KineticSubtitleMode;
   kineticHighlightSelection?: KineticHighlightSelectionMap;
+  subtitleSyncOffsetSec?: number;
   transcriptSegments: TranscriptSegment[];
   selectiveSubtitles: DialogueSubtitleEntry[];
   subtitleSourceMode: SubtitleSourceMode;
@@ -148,6 +155,7 @@ interface Step3ExportProps {
   onToggleSubtitles: (enabled: boolean) => void;
   onChangeKineticSubtitleMode?: (mode: KineticSubtitleMode) => void;
   onChangeKineticHighlightSelection?: (next: KineticHighlightSelectionMap) => void;
+  onChangeSubtitleSyncOffsetSec?: (offsetSec: number) => void;
   onChangeSubtitleSourceMode: (mode: SubtitleSourceMode) => void;
   onChangeSubtitleStyle: (style: SubtitleStyleConfig) => void;
   onToggleChapterTitles: (enabled: boolean) => void;
@@ -185,6 +193,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   burnSubtitles,
   kineticSubtitleMode = 'highlights',
   kineticHighlightSelection = {},
+  subtitleSyncOffsetSec = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   transcriptSegments,
   selectiveSubtitles,
   subtitleSourceMode,
@@ -203,6 +212,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onToggleSubtitles,
   onChangeKineticSubtitleMode,
   onChangeKineticHighlightSelection,
+  onChangeSubtitleSyncOffsetSec,
   onChangeSubtitleSourceMode,
   onChangeSubtitleStyle,
   onToggleChapterTitles,
@@ -1385,6 +1395,28 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const isUsingSelective =
     subtitleSourceMode === 'selective' && selectiveSubtitles.length > 0;
 
+  const safeSubtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec);
+
+  const formatSyncPreviewTs = (sec: number): string => {
+    const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+    const totalCs = Math.round(safe * 100);
+    const cs = totalCs % 100;
+    const totalSec = Math.floor(totalCs / 100);
+    const s = totalSec % 60;
+    const m = Math.floor(totalSec / 60);
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+  };
+
+  const syncPreviewSampleRawSec =
+    kineticCueGroups[0]?.startSec ??
+    activeSubtitleSegments[0]?.startSec ??
+    10.0;
+  const syncPreviewSampleShiftedSec = applySubtitleSyncOffsetSec(
+    syncPreviewSampleRawSec,
+    safeSubtitleSyncOffsetSec,
+    totalAudioDuration > 0 ? totalAudioDuration : undefined
+  );
+
   const subtitlesSrtStr = useMemo(
     () => (hasSubtitlesAvailable ? segmentsToSrt(activeSubtitleSegments) : ''),
     [hasSubtitlesAvailable, activeSubtitleSegments]
@@ -1658,7 +1690,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         enableMicroSfx,
         motionThemeId,
         visualMoodPreset,
-        culturalMotif
+        culturalMotif,
+        safeSubtitleSyncOffsetSec
       );
 
       const startedRes = await startFinalProjectRender(slug, {
@@ -3082,6 +3115,56 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 </div>
               </div>
 
+              {/* v5.0.3: Compact Single-Row Ear-Sync Fine-Tuning (Kinetik & Seçme · Bölüm başlıkları etkilenmez) */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-white/[0.08] bg-[#101622]/90 px-3 py-2">
+                <div className="flex items-center gap-2 text-[11px] font-medium text-[#E2E8F0]">
+                  <span>⏱️ Altyazı Senkron Ayarı</span>
+                  <span
+                    className="rounded border border-[#F5C451]/30 bg-[#F5C451]/10 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-[#FDE68A]"
+                    title="Deepgram ön-tetik + MP3 23ms gecikmesi ve kulak algısını dengeler. Bölüm başlıkları (chapters.ass) etkilenmez."
+                  >
+                    {safeSubtitleSyncOffsetSec >= 0 ? '+' : ''}
+                    {safeSubtitleSyncOffsetSec.toFixed(2)} sn
+                  </span>
+                </div>
+                <div className="flex flex-1 flex-wrap items-center justify-end gap-2 sm:flex-nowrap">
+                  <input
+                    type="range"
+                    aria-label="Altyazı Senkron Ayarı"
+                    min={MIN_SUBTITLE_SYNC_OFFSET_SEC}
+                    max={MAX_SUBTITLE_SYNC_OFFSET_SEC}
+                    step={SUBTITLE_SYNC_OFFSET_STEP_SEC}
+                    value={safeSubtitleSyncOffsetSec}
+                    onChange={(e) => {
+                      const next = clampSubtitleSyncOffsetSec(Number(e.target.value));
+                      onChangeSubtitleSyncOffsetSec?.(next);
+                    }}
+                    className="h-1.5 w-32 cursor-pointer accent-[#F5B82E] sm:w-40"
+                  />
+                  <span
+                    className="hidden font-mono text-[10px] tabular-nums text-[#94A3B8] md:inline"
+                    title="Canlı zamanlama önizlemesi (Kinetik & Seçme · Bölüm başlıkları etkilenmez)"
+                  >
+                    {formatSyncPreviewTs(syncPreviewSampleRawSec)} →{' '}
+                    {formatSyncPreviewTs(syncPreviewSampleShiftedSec)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeSubtitleSyncOffsetSec?.(DEFAULT_SUBTITLE_SYNC_OFFSET_SEC)
+                    }
+                    disabled={
+                      Math.abs(safeSubtitleSyncOffsetSec - DEFAULT_SUBTITLE_SYNC_OFFSET_SEC) <
+                      0.001
+                    }
+                    title="Varsayılan kulak-senkron ayarına (+0.22 sn) sıfırla"
+                    className="rounded-md border border-white/[0.12] bg-[#161F2E] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[#E2E8F0] transition-colors hover:border-[#F5C451]/45 hover:text-[#FEF3C7] disabled:cursor-default disabled:opacity-45"
+                  >
+                    ↺ +0.22 sn
+                  </button>
+                </div>
+              </div>
+
               {/* Expandable Kinetic Highlight Sentence Editor */}
               {kineticSubtitleMode === 'highlights' && hasKineticAvailable && (
                 <div className="rounded-md border border-white/[0.08] bg-[#101622]/90">
@@ -3179,8 +3262,20 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                                   }
                                   className="h-3.5 w-3.5 shrink-0 accent-[#F5B82E]"
                                 />
-                                <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#F5C451]">
-                                  {formatMMSS(cand.startSec)}
+                                <span
+                                  className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#F5C451]"
+                                  title={
+                                    safeSubtitleSyncOffsetSec !== 0
+                                      ? `Ham: ${formatSyncPreviewTs(cand.startSec)} → Senkronlu (${safeSubtitleSyncOffsetSec >= 0 ? '+' : ''}${safeSubtitleSyncOffsetSec.toFixed(2)} sn): ${formatSyncPreviewTs(applySubtitleSyncOffsetSec(cand.startSec, safeSubtitleSyncOffsetSec))}`
+                                      : undefined
+                                  }
+                                >
+                                  {formatMMSS(
+                                    applySubtitleSyncOffsetSec(
+                                      cand.startSec,
+                                      safeSubtitleSyncOffsetSec
+                                    )
+                                  )}
                                 </span>
                                 <span className="min-w-0 flex-1 truncate font-medium">
                                   &ldquo;{cand.text}&rdquo;

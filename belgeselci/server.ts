@@ -27129,6 +27129,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
       const resolvedBurnSubtitles =
         resolvedSelectiveSubtitles.length > 0 ? true : Boolean(tlRecord.burnSubtitles);
+      const rawSubSync = tlRecord.subtitleSyncOffsetSec;
+      const resolvedSubtitleSyncOffsetSec =
+        typeof rawSubSync === 'number' && Number.isFinite(rawSubSync)
+          ? Number(Math.max(-0.6, Math.min(0.6, rawSubSync)).toFixed(2))
+          : undefined;
 
       res.json({
         ok: true,
@@ -27147,6 +27152,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         dialogueSubtitles: resolvedSelectiveSubtitles,
         hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
         burnSubtitles: resolvedBurnSubtitles,
+        ...(resolvedSubtitleSyncOffsetSec !== undefined
+          ? { subtitleSyncOffsetSec: Object.is(resolvedSubtitleSyncOffsetSec, -0) ? 0 : resolvedSubtitleSyncOffsetSec }
+          : {}),
         audioStreamUrl: resolvedAudioFile
           ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
           : null,

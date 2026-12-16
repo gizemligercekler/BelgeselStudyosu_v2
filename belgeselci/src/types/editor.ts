@@ -330,8 +330,30 @@ export function clampChapterSilenceThresholdSec(val: unknown): number {
   return Number(Math.max(1.0, Math.min(4.0, n)).toFixed(2));
 }
 
+/** v5.0.3: Kinetik & Seçme altyazı kulak-senkron ince ayarı (Deepgram ön-tetik + MP3 23ms dengesi) */
+export const DEFAULT_SUBTITLE_SYNC_OFFSET_SEC = 0.22;
+export const MIN_SUBTITLE_SYNC_OFFSET_SEC = -0.6;
+export const MAX_SUBTITLE_SYNC_OFFSET_SEC = 0.6;
+export const SUBTITLE_SYNC_OFFSET_STEP_SEC = 0.05;
+
+export function clampSubtitleSyncOffsetSec(val: unknown): number {
+  if (val === null || val === undefined || typeof val === 'boolean') {
+    return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
+  }
+  if (typeof val === 'string' && val.trim() === '') {
+    return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
+  }
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
+  const clamped = Number(
+    Math.max(MIN_SUBTITLE_SYNC_OFFSET_SEC, Math.min(MAX_SUBTITLE_SYNC_OFFSET_SEC, n)).toFixed(2)
+  );
+  return Object.is(clamped, -0) ? 0 : clamped;
+}
+
 export interface StudioDefaults {
   kineticSubtitleMode: KineticSubtitleMode;
+  subtitleSyncOffsetSec?: number;
   chaptersEnabled: boolean;
   ambientAudioEnabled: boolean;
   syntheticSfxEnabled: boolean;
@@ -370,6 +392,7 @@ export interface StudioDefaults {
 
 export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   kineticSubtitleMode: 'highlights',
+  subtitleSyncOffsetSec: DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   chaptersEnabled: true,
   ambientAudioEnabled: true,
   syntheticSfxEnabled: false,
@@ -827,6 +850,7 @@ export interface PersistedUserPreferences {
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
   kineticSubtitleMode?: KineticSubtitleMode;
+  subtitleSyncOffsetSec?: number;
   subtitleSourceMode: SubtitleSourceMode;
   subtitleStyle: SubtitleStyleConfig;
   burnChapterTitles: boolean;
@@ -851,6 +875,7 @@ export interface PersistedSession {
   burnSubtitles: boolean;
   kineticSubtitleMode?: KineticSubtitleMode;
   kineticHighlightSelection?: KineticHighlightSelectionMap;
+  subtitleSyncOffsetSec?: number;
   subtitleSourceMode?: SubtitleSourceMode;
   subtitleStyle?: SubtitleStyleConfig;
   selectiveSubtitles?: DialogueSubtitleEntry[];

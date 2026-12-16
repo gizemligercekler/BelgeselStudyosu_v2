@@ -25,8 +25,24 @@ export function clampChapterSilenceThresholdSec(val: unknown): number {
   return Number(Math.max(1.0, Math.min(4.0, n)).toFixed(2));
 }
 
+export const DEFAULT_SUBTITLE_SYNC_OFFSET_SEC = 0.22;
+
+export function clampSubtitleSyncOffsetSec(val: unknown): number {
+  if (val === null || val === undefined || typeof val === 'boolean') {
+    return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
+  }
+  if (typeof val === 'string' && val.trim() === '') {
+    return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
+  }
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
+  const clamped = Number(Math.max(-0.6, Math.min(0.6, n)).toFixed(2));
+  return Object.is(clamped, -0) ? 0 : clamped;
+}
+
 export interface StudioDefaults {
   kineticSubtitleMode: StudioKineticSubtitleMode;
+  subtitleSyncOffsetSec?: number;
   chaptersEnabled: boolean;
   ambientAudioEnabled: boolean;
   syntheticSfxEnabled: boolean;
@@ -66,6 +82,7 @@ export interface StudioDefaults {
 
 export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   kineticSubtitleMode: 'highlights',
+  subtitleSyncOffsetSec: DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   chaptersEnabled: true,
   ambientAudioEnabled: true,
   syntheticSfxEnabled: false,
@@ -123,6 +140,12 @@ export function sanitizeStudioDefaultsPatch(
     obj.kineticSubtitleMode === 'all'
   ) {
     out.kineticSubtitleMode = obj.kineticSubtitleMode;
+  }
+  if (obj.subtitleSyncOffsetSec !== undefined) {
+    const n = Number(obj.subtitleSyncOffsetSec);
+    if (Number.isFinite(n)) {
+      out.subtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(n);
+    }
   }
   if (typeof obj.chaptersEnabled === 'boolean') {
     out.chaptersEnabled = obj.chaptersEnabled;
@@ -288,6 +311,7 @@ export function mergeWithStudioDefaults(
   merged.chapterSilenceThresholdSec = clampChapterSilenceThresholdSec(
     merged.chapterSilenceThresholdSec
   );
+  merged.subtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(merged.subtitleSyncOffsetSec);
   merged.brandOutroSec =
     Math.round(
       clampNumber(merged.brandOutroSec, 5, 15, DEFAULT_STUDIO_DEFAULTS.brandOutroSec) * 10

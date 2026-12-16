@@ -106,6 +106,7 @@ export interface AutopilotModalProps {
   totalAudioDuration: number;
   zoomSpeedPerSec: number;
   burnSubtitles: boolean;
+  subtitleSyncOffsetSec?: number;
   subtitleStyle: SubtitleStyleConfig;
   burnChapterTitles: boolean;
   chapterTitleStyle: ChapterTitleStyleConfig;
@@ -315,6 +316,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   totalAudioDuration,
   zoomSpeedPerSec,
   burnSubtitles,
+  subtitleSyncOffsetSec,
   subtitleStyle,
   burnChapterTitles,
   chapterTitleStyle,
@@ -441,7 +443,15 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         'off',
         false,
         undefined,
-        realSfxConfig
+        realSfxConfig,
+        true,
+        'subtle',
+        true,
+        true,
+        undefined,
+        undefined,
+        undefined,
+        subtitleSyncOffsetSec
       );
     },
     [
@@ -449,6 +459,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       totalAudioDuration,
       zoomSpeedPerSec,
       burnSubtitles,
+      subtitleSyncOffsetSec,
       activeSubtitleSegments.length,
       subtitleStyle,
       burnChapterTitles,
