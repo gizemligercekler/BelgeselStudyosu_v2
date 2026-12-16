@@ -224,15 +224,29 @@ export interface ProjectAnimationsFingerprintResponse {
 
 export type AtmosphereFxMode = 'off' | 'subtle' | 'vivid';
 
-export type AtmosphereFxOverride =
-  | 'auto'
-  | 'none'
+export type AtmosphereFxProfile =
   | 'lightning'
   | 'rain'
   | 'smoke'
   | 'embers'
   | 'mist_wind'
   | 'god_rays';
+
+export const ATMOSPHERE_FX_PROFILES: readonly AtmosphereFxProfile[] = [
+  'lightning',
+  'rain',
+  'smoke',
+  'embers',
+  'mist_wind',
+  'god_rays',
+] as const;
+
+export const MAX_SCENE_VISUAL_FX = 3;
+
+export type AtmosphereFxOverride =
+  | 'auto'
+  | 'none'
+  | AtmosphereFxProfile;
 
 export type AmbienceProfileId =
   | 'fire'
@@ -764,6 +778,8 @@ export interface TimelineScene {
   atmosphereTag?: string;
   /** v5.0.9: Per-scene WYSIWYG Atmosfer VFX manual override ('auto' | 'none' | 6 cinema profiles) */
   atmosphereFxOverride?: AtmosphereFxOverride;
+  /** v5.1.4: Aynı sahnede eşzamanlı üst üste bindirilebilen çoklu görsel efekt katmanları (maks. 3) */
+  atmosphereFxLayers?: AtmosphereFxProfile[];
   /** Canonical image path synced with `filename` for ai_image / stock_image scenes */
   imagePath?: string;
   /** Legacy/secondary path aliases explicitly cleared on media replacement to prevent ghost images */

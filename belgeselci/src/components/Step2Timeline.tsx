@@ -227,8 +227,9 @@ import {
 import {
   CinemaVfxPreviewOverlay,
   CinemaVfxPreviewProfile,
-  resolvePreviewAtmosphereProfile,
+  resolvePreviewAtmosphereProfiles,
 } from './CinemaVfxPreviewOverlay';
+import type { SceneVfxPatch } from '../utils/vfxFlatList';
 import {
   notifyError,
   notifySuccess,
@@ -1536,10 +1537,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       )
     : { transform: 'scale(1)', scale: 1.0 };
 
-  // v5.0.1: 1:1 Cinema Volumetric VFX Live Preview (lightning, rain, smoke, embers, mist_wind, god_rays)
-  const activeVfxPreviewProfile = liveLayers.vfx
-    ? resolvePreviewAtmosphereProfile(activeScene, atmosphereFxMode)
-    : null;
+  // v5.1.4: 1:1 Cinema Volumetric Multi-VFX Live Preview (up to 3 simultaneous profiles)
+  const activeVfxPreviewProfiles = liveLayers.vfx
+    ? resolvePreviewAtmosphereProfiles(activeScene, atmosphereFxMode)
+    : [];
 
   const prevCameraMotion = prevScene ? resolveSceneCameraMotion(prevScene) : 'zoom_out';
   const prevProgress01 =
@@ -2541,6 +2542,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           sc.era || '',
           sc.atmosphereTag || '',
           sc.atmosphereFxOverride || '',
+          Array.isArray(sc.atmosphereFxLayers) ? sc.atmosphereFxLayers.join(',') : '',
           sc.lightingMood || '',
           JSON.stringify(sc.motionSpec?.data ?? null),
         ].join('|');
@@ -3914,12 +3916,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
   );
 
-  // v5.0.9: Live 16:9 Visual FX & Animation Preview Pop-up State
+  // v5.0.9 + v5.1.4: Live 16:9 Visual FX (Multi-VFX) & Animation Preview Pop-up State
   const [visualPreviewState, setVisualPreviewState] = useState<{
     isOpen: boolean;
     mode: VisualAndAnimationPreviewMode;
     sceneId: string | null;
     initialVfxProfile?: CinemaVfxPreviewProfile | 'none';
+    initialVfxProfiles?: CinemaVfxPreviewProfile[];
     focusActorLabel?: string | null;
   }>({
     isOpen: false,
@@ -3927,10 +3930,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     sceneId: null,
   });
 
-  const handleChangeSceneAtmosphereFxOverride = useCallback(
-    (sceneIdx: number, scene: TimelineScene, nextOverride: AtmosphereFxOverride) => {
+  const handleChangeSceneAtmosphereFx = useCallback(
+    (sceneIdx: number, scene: TimelineScene, patch: SceneVfxPatch) => {
       const normalizedPatch: Partial<TimelineScene> = {
-        atmosphereFxOverride: nextOverride === 'auto' ? undefined : nextOverride,
+        atmosphereFxOverride:
+          patch.atmosphereFxOverride === 'auto' ? undefined : patch.atmosphereFxOverride,
+        atmosphereFxLayers:
+          Array.isArray(patch.atmosphereFxLayers) && patch.atmosphereFxLayers.length > 0
+            ? patch.atmosphereFxLayers
+            : undefined,
       };
       const updatedScenes = latestScenesForMotionRef.current.map((sc, i) =>
         i === sceneIdx || sc.id === scene.id ? { ...sc, ...normalizedPatch } : sc
@@ -3951,6 +3959,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         });
     },
     [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
+  );
+
+  const handleChangeSceneAtmosphereFxOverride = useCallback(
+    (sceneIdx: number, scene: TimelineScene, nextOverride: AtmosphereFxOverride) => {
+      const patch: SceneVfxPatch =
+        nextOverride === 'auto'
+          ? { atmosphereFxLayers: undefined, atmosphereFxOverride: 'auto' }
+          : nextOverride === 'none'
+            ? { atmosphereFxLayers: [], atmosphereFxOverride: 'none' }
+            : { atmosphereFxLayers: [nextOverride], atmosphereFxOverride: nextOverride };
+      handleChangeSceneAtmosphereFx(sceneIdx, scene, patch);
+    },
+    [handleChangeSceneAtmosphereFx]
   );
 
   const handleChangeSceneMotionAtmosphere = useCallback(
@@ -5987,10 +6008,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* v5.0.1: 1:1 Cinema Volumetric VFX Preview Overlay (lightning [preview-lightning-overlay], rain, smoke, embers, mist_wind, god_rays) */}
-              {activeVfxPreviewProfile && (
+              {/* v5.1.4: 1:1 Cinema Volumetric Multi-VFX Preview Overlay (up to 3 simultaneous profiles) */}
+              {activeVfxPreviewProfiles.length > 0 && (
                 <CinemaVfxPreviewOverlay
-                  profile={activeVfxPreviewProfile}
+                  profiles={activeVfxPreviewProfiles}
                   elapsedSec={activeElapsedSec}
                   sceneOrder={activeScene?.orderNumber ?? 1}
                   mode={atmosphereFxMode}
@@ -6829,22 +6850,26 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             );
                           })()}
 
-                          {/* v5.0.9 + v5.1.1: Per-scene WYSIWYG Visual FX (Atmosfer VFX) Control + 16:9 Live Preview */}
+                          {/* v5.0.9 + v5.1.4: Per-scene WYSIWYG Multi-VFX (Atmosfer VFX) Control + 16:9 Live Preview */}
                           <SceneVisualFxPopover
                             scene={scene}
                             atmosphereFxMode={atmosphereFxMode}
+                            onChangeAtmosphereFx={(patch) =>
+                              handleChangeSceneAtmosphereFx(idx, scene, patch)
+                            }
                             onChangeAtmosphereFxOverride={(nextOverride) =>
                               handleChangeSceneAtmosphereFxOverride(idx, scene, nextOverride)
                             }
                             onChangeMotionAtmosphere={(nextAtmo) =>
                               handleChangeSceneMotionAtmosphere(idx, scene, nextAtmo)
                             }
-                            onPreviewVfx={(profile) =>
+                            onPreviewVfx={(profile, previewProfiles) =>
                               setVisualPreviewState({
                                 isOpen: true,
                                 mode: 'vfx',
                                 sceneId: scene.id,
                                 initialVfxProfile: profile,
+                                initialVfxProfiles: previewProfiles,
                                 focusActorLabel: null,
                               })
                             }
@@ -8491,6 +8516,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             mediaUrl={targetImg || targetVideo?.url || null}
             mediaIsVideo={!targetImg && Boolean(targetVideo?.url)}
             initialVfxProfile={visualPreviewState.initialVfxProfile}
+            initialVfxProfiles={visualPreviewState.initialVfxProfiles}
             atmosphereFxMode={atmosphereFxMode}
             sceneSfxSummary={targetSfxSummary}
             focusActorLabel={visualPreviewState.focusActorLabel}
@@ -8498,6 +8524,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               Boolean(targetScene) &&
               (isRenderingAllMotion || renderingMotionSceneId === targetScene?.id)
             }
+            onApplyVfxPatch={(sceneId, patch) => {
+              const sIdx = scenes.findIndex((s) => s.id === sceneId);
+              if (sIdx >= 0) {
+                handleChangeSceneAtmosphereFx(sIdx, scenes[sIdx], patch);
+              }
+            }}
             onApplyVfxOverride={(sceneId, override) => {
               const sIdx = scenes.findIndex((s) => s.id === sceneId);
               if (sIdx >= 0) {

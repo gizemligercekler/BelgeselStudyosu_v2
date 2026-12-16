@@ -349,6 +349,11 @@ export async function computeSceneAnimationFingerprint(
   const durationHash = sha256Text(roundedDur.toFixed(2));
 
   // 3) Scene animation spec part (canonical key-sorted motionSpec.data + scene visual metadata)
+  const normalizedFxLayers = Array.isArray(scene.atmosphereFxLayers)
+    ? scene.atmosphereFxLayers
+        .map((item) => String(item || '').trim().toLowerCase())
+        .filter(Boolean)
+    : [];
   const specPayload = canonicalizeForHash({
     template,
     data: msData,
@@ -357,6 +362,7 @@ export async function computeSceneAnimationFingerprint(
     era: String(scene.era || '').trim(),
     atmosphereFx: String(scene.atmosphereFx || scene.atmosphereTag || '').trim(),
     atmosphereFxOverride: String(scene.atmosphereFxOverride || '').trim().toLowerCase(),
+    ...(normalizedFxLayers.length > 0 ? { atmosphereFxLayers: normalizedFxLayers } : {}),
     lightingMood: String(scene.lightingMood || '').trim(),
   });
   const specHash = sha256Text(JSON.stringify(specPayload));

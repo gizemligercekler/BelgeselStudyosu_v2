@@ -28,6 +28,8 @@ export interface SfxMatchableScene {
   atmosphereFx?: string;
   /** v5.0.9: Per-scene WYSIWYG Atmosfer VFX manual override ('auto' | 'none' | 6 cinema profiles) */
   atmosphereFxOverride?: string;
+  /** v5.1.4: Çoklu görsel efekt katmanları (maks. 3 profil) */
+  atmosphereFxLayers?: string[];
   mediaMeta?: {
     title?: string;
     description?: string;
@@ -683,7 +685,13 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
   ).filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
   const rawAtmoOverride = foldAscii(String(scene.atmosphereFxOverride || ''));
-  const atmosphereFxSuppressed = rawAtmoOverride === 'none' || rawAtmoOverride === 'off';
+  const validAtmoLayers = Array.isArray(scene.atmosphereFxLayers)
+    ? scene.atmosphereFxLayers
+        .map((item) => foldAscii(String(item || '')))
+        .filter((item) => item && item !== 'auto' && item !== 'none' && item !== 'off')
+    : [];
+  const atmosphereFxSuppressed =
+    (rawAtmoOverride === 'none' || rawAtmoOverride === 'off') && validAtmoLayers.length === 0;
   const explicitAtmoOverride =
     !atmosphereFxSuppressed &&
     rawAtmoOverride &&
@@ -698,6 +706,7 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
   const atmosphereParts = atmosphereFxSuppressed
     ? []
     : [
+        ...validAtmoLayers,
         explicitAtmoOverride,
         scene.atmosphereFx,
         scene.atmosphereTag,

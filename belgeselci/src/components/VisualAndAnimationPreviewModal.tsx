@@ -15,19 +15,26 @@ import {
 import {
   AtmosphereFxMode,
   AtmosphereFxOverride,
+  AtmosphereFxProfile,
   CinemaActorConfig,
+  MAX_SCENE_VISUAL_FX,
   TimelineScene,
 } from '../types/editor';
 import { fetchCustomMotionHtml } from '../services/editorApi';
 import { buildProjectMediaUrl } from '../utils/sceneMediaMeta';
 import { resolveSceneMediaType } from '../utils/timelineMath';
 import {
+  buildActiveFlatVfxList,
+  normalizeAtmosphereFxLayers,
+  serializeFlatVfxListToScenePatch,
+  type SceneVfxPatch,
+} from '../utils/vfxFlatList';
+import {
   CinemaVfxPreviewOverlay,
   CinemaVfxPreviewProfile,
-  normalizeAtmosphereFxOverrideProfile,
-  resolveAutoPreviewAtmosphereProfile,
 } from './CinemaVfxPreviewOverlay';
 import {
+  ATMOSPHERE_VFX_LABEL_MAP,
   ATMOSPHERE_VFX_PROFILE_OPTIONS,
   mapVfxProfileToMotionAtmosphere,
   MotionAtmosphereChoice,
@@ -44,10 +51,12 @@ export interface VisualAndAnimationPreviewModalProps {
   mediaUrl?: string | null;
   mediaIsVideo?: boolean;
   initialVfxProfile?: CinemaVfxPreviewProfile | 'none';
+  initialVfxProfiles?: CinemaVfxPreviewProfile[];
   atmosphereFxMode: AtmosphereFxMode;
   sceneSfxSummary?: string | null;
   focusActorLabel?: string | null;
   isRenderingMotion?: boolean;
+  onApplyVfxPatch?: (sceneId: string, patch: SceneVfxPatch) => void;
   onApplyVfxOverride?: (sceneId: string, override: AtmosphereFxOverride) => void;
   onApplyMotionAtmosphere?: (sceneId: string, atmosphere: MotionAtmosphereChoice) => void;
   onReRenderMotion?: (scene: TimelineScene) => void | Promise<void>;
@@ -253,10 +262,12 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
   mediaUrl = null,
   mediaIsVideo = false,
   initialVfxProfile,
+  initialVfxProfiles,
   atmosphereFxMode,
   sceneSfxSummary = null,
   focusActorLabel = null,
   isRenderingMotion = false,
+  onApplyVfxPatch,
   onApplyVfxOverride,
   onApplyMotionAtmosphere,
   onReRenderMotion,
@@ -294,8 +305,8 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
     return Array.isArray(raw) ? (raw as CinemaActorConfig[]) : [];
   }, [scene]);
 
-  // Determine initial VFX profile
-  const [selectedVfx, setSelectedVfx] = useState<CinemaVfxPreviewProfile | 'none'>('lightning');
+  // Determine initial VFX profiles (v5.1.4 multi-VFX up to 3 simultaneous layers)
+  const [selectedVfxList, setSelectedVfxList] = useState<AtmosphereFxProfile[]>(['lightning']);
   const [previewIntensity, setPreviewIntensity] = useState<'subtle' | 'vivid'>(
     atmosphereFxMode === 'vivid' ? 'vivid' : 'subtle'
   );
@@ -322,31 +333,39 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
     setPreviewIntensity(atmosphereFxMode === 'vivid' ? 'vivid' : 'subtle');
 
     if (mode === 'vfx') {
-      if (initialVfxProfile) {
-        setSelectedVfx(initialVfxProfile);
-      } else if (isMotionScene) {
-        const mAtmo = normalizeMotionAtmosphereChoice(
-          (scene.motionSpec?.data as Record<string, unknown> | undefined)?.atmosphere
-        );
-        if (mAtmo === 'none') setSelectedVfx('none');
-        else if (mAtmo === 'lightning') setSelectedVfx('lightning');
-        else if (mAtmo === 'storm') setSelectedVfx('rain');
-        else if (mAtmo === 'ember') setSelectedVfx('embers');
-        else if (mAtmo === 'archival') setSelectedVfx('smoke');
-        else if (mAtmo === 'cosmos') setSelectedVfx('mist_wind');
-        else setSelectedVfx('god_rays');
+      if (isMotionScene) {
+        if (initialVfxProfile === 'none') {
+          setSelectedVfxList([]);
+        } else if (initialVfxProfile) {
+          setSelectedVfxList([initialVfxProfile]);
+        } else {
+          const mAtmo = normalizeMotionAtmosphereChoice(
+            (scene.motionSpec?.data as Record<string, unknown> | undefined)?.atmosphere
+          );
+          if (mAtmo === 'none') setSelectedVfxList([]);
+          else if (mAtmo === 'lightning') setSelectedVfxList(['lightning']);
+          else if (mAtmo === 'storm') setSelectedVfxList(['rain']);
+          else if (mAtmo === 'ember') setSelectedVfxList(['embers']);
+          else if (mAtmo === 'archival') setSelectedVfxList(['smoke']);
+          else if (mAtmo === 'cosmos') setSelectedVfxList(['mist_wind']);
+          else setSelectedVfxList(['god_rays']);
+        }
+      } else if (Array.isArray(initialVfxProfiles)) {
+        setSelectedVfxList(normalizeAtmosphereFxLayers(initialVfxProfiles));
+      } else if (initialVfxProfile === 'none') {
+        setSelectedVfxList([]);
+      } else if (initialVfxProfile) {
+        setSelectedVfxList([initialVfxProfile]);
       } else {
-        const ov = normalizeAtmosphereFxOverrideProfile(scene.atmosphereFxOverride);
-        if (ov === 'none') setSelectedVfx('none');
-        else if (ov !== 'auto') setSelectedVfx(ov);
-        else setSelectedVfx(resolveAutoPreviewAtmosphereProfile(scene) || 'lightning');
+        const activeFromScene = buildActiveFlatVfxList(scene).map((x) => x.profile);
+        setSelectedVfxList(activeFromScene.length > 0 ? activeFromScene : ['lightning']);
       }
     } else {
       // Animation mode: if focusActorLabel was requested, jump straight to live actor canvas;
       // otherwise prefer rendered MP4 if available, else live preview.
       setAnimTab(renderedMotionUrl && !focusActorLabel ? 'rendered' : 'live');
     }
-  }, [isOpen, mode, scene, initialVfxProfile, atmosphereFxMode, isMotionScene, renderedMotionUrl, focusActorLabel]);
+  }, [isOpen, mode, scene, initialVfxProfile, initialVfxProfiles, atmosphereFxMode, isMotionScene, renderedMotionUrl, focusActorLabel]);
 
   // Fetch custom_html document safely when previewing live HTML tab
   useEffect(() => {
@@ -522,11 +541,33 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
     return null;
   })();
 
+  const handleToggleVfxPill = (profile: AtmosphereFxProfile) => {
+    if (isMotionScene) {
+      setSelectedVfxList((prev) => (prev.includes(profile) ? [] : [profile]));
+      return;
+    }
+    setSelectedVfxList((prev) => {
+      if (prev.includes(profile)) {
+        return prev.filter((p) => p !== profile);
+      }
+      if (prev.length >= MAX_SCENE_VISUAL_FX) {
+        return prev;
+      }
+      return [...prev, profile];
+    });
+  };
+
   const handleApplyVfx = () => {
     if (isMotionScene && onApplyMotionAtmosphere) {
-      onApplyMotionAtmosphere(scene.id, mapVfxProfileToMotionAtmosphere(selectedVfx));
-    } else if (onApplyVfxOverride) {
-      onApplyVfxOverride(scene.id, selectedVfx);
+      const single = selectedVfxList[0] ?? 'none';
+      onApplyMotionAtmosphere(scene.id, mapVfxProfileToMotionAtmosphere(single));
+    } else {
+      const patch = serializeFlatVfxListToScenePatch(selectedVfxList);
+      if (onApplyVfxPatch) {
+        onApplyVfxPatch(scene.id, patch);
+      } else if (onApplyVfxOverride) {
+        onApplyVfxOverride(scene.id, patch.atmosphereFxOverride);
+      }
     }
     onClose();
   };
@@ -642,10 +683,10 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
                 </div>
               )}
 
-              {/* 1:1 Real-time Cinema Volumetric VFX Overlay */}
-              {selectedVfx !== 'none' && (
+              {/* 1:1 Real-time Cinema Volumetric Multi-VFX Overlay */}
+              {selectedVfxList.length > 0 && (
                 <CinemaVfxPreviewOverlay
-                  profile={selectedVfx}
+                  profiles={selectedVfxList}
                   elapsedSec={elapsedSec}
                   sceneOrder={scene.orderNumber || 1}
                   mode={previewIntensity}
@@ -654,15 +695,24 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
 
               {/* Subtle Status Pill */}
               <div className="pointer-events-none absolute left-3 top-3 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-3 py-1 text-[11px] font-medium text-white backdrop-blur-md">
-                {selectedVfx === 'none' ? (
+                {selectedVfxList.length === 0 ? (
                   <span>🚫 Efekt Yok (Orijinal Sahne)</span>
+                ) : selectedVfxList.length === 1 ? (
+                  <>
+                    <span>{ATMOSPHERE_VFX_LABEL_MAP[selectedVfxList[0]].emoji}</span>
+                    <span>{ATMOSPHERE_VFX_LABEL_MAP[selectedVfxList[0]].labelTr}</span>
+                    <span className="text-white/50">·</span>
+                    <span className="text-amber-200">
+                      {previewIntensity === 'vivid' ? 'Belirgin' : 'İnce'}
+                    </span>
+                  </>
                 ) : (
                   <>
+                    <span>✨</span>
                     <span>
-                      {ATMOSPHERE_VFX_PROFILE_OPTIONS.find((o) => o.id === selectedVfx)?.emoji}
-                    </span>
-                    <span>
-                      {ATMOSPHERE_VFX_PROFILE_OPTIONS.find((o) => o.id === selectedVfx)?.labelTr}
+                      {selectedVfxList
+                        .map((p) => ATMOSPHERE_VFX_LABEL_MAP[p].shortLabelTr)
+                        .join(' + ')}
                     </span>
                     <span className="text-white/50">·</span>
                     <span className="text-amber-200">
@@ -762,13 +812,13 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
         {/* Tactile Apple Bottom Control Bar */}
         {mode === 'vfx' ? (
           <div className="space-y-3 border-t border-white/10 bg-[#121620] px-5 py-3.5">
-            {/* Effect Pills */}
+            {/* Multi-VFX Toggle Pills (en fazla 3 efekt aynı anda) */}
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setSelectedVfx('none')}
+                onClick={() => setSelectedVfxList([])}
                 className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.98] ${
-                  selectedVfx === 'none'
+                  selectedVfxList.length === 0
                     ? 'border-rose-400/70 bg-rose-500/20 text-rose-100'
                     : 'border-white/12 bg-white/[0.04] text-slate-300 hover:border-white/25 hover:bg-white/[0.08]'
                 }`}
@@ -776,23 +826,49 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
                 <span>🚫 Yok</span>
               </button>
               {ATMOSPHERE_VFX_PROFILE_OPTIONS.map((opt) => {
-                const active = selectedVfx === opt.id;
+                const active = selectedVfxList.includes(opt.id);
+                const disabledByLimit =
+                  !isMotionScene && !active && selectedVfxList.length >= MAX_SCENE_VISUAL_FX;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setSelectedVfx(opt.id)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.98] ${
+                    disabled={disabledByLimit}
+                    onClick={() => handleToggleVfxPill(opt.id)}
+                    title={
+                      disabledByLimit
+                        ? `En fazla ${MAX_SCENE_VISUAL_FX} görsel efekt aynı anda seçilebilir`
+                        : active
+                          ? `${opt.labelTr} efektini çıkar`
+                          : `${opt.labelTr} efektini ekle`
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all ${
                       active
-                        ? 'border-[#D99B26]/80 bg-[#D99B26]/22 text-[#FDE68A] shadow-sm'
-                        : 'border-white/12 bg-white/[0.04] text-slate-300 hover:border-white/25 hover:bg-white/[0.08] hover:text-white'
+                        ? 'cursor-pointer border-[#D99B26]/80 bg-[#D99B26]/22 text-[#FDE68A] shadow-sm active:scale-[0.98]'
+                        : disabledByLimit
+                          ? 'cursor-not-allowed border-white/[0.07] bg-white/[0.02] text-slate-500 opacity-60'
+                          : 'cursor-pointer border-white/12 bg-white/[0.04] text-slate-300 hover:border-white/25 hover:bg-white/[0.08] hover:text-white active:scale-[0.98]'
                     }`}
                   >
                     <span>{opt.emoji}</span>
                     <span>{opt.shortLabelTr}</span>
+                    {!isMotionScene && (
+                      <span
+                        className={`text-[10px] font-semibold ${
+                          active ? 'text-[#FDE68A]' : 'text-slate-400'
+                        }`}
+                      >
+                        {active ? '×' : '+'}
+                      </span>
+                    )}
                   </button>
                 );
               })}
+              {!isMotionScene && (
+                <span className="ml-auto font-mono text-[10.5px] text-slate-400">
+                  {selectedVfxList.length}/{MAX_SCENE_VISUAL_FX} katman
+                </span>
+              )}
             </div>
 
             {/* Bottom Row: Intensity + Play/Pause + Apply */}

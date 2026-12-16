@@ -1,7 +1,9 @@
 import JSZip from 'jszip';
 import {
+  ATMOSPHERE_FX_PROFILES,
   AtmosphereFxMode,
   AtmosphereFxOverride,
+  AtmosphereFxProfile,
   BrandPackagingConfig,
   BuiltinMotionTemplate,
   CameraMotionType,
@@ -18,6 +20,7 @@ import {
   KineticSubtitleMode,
   KineticSubtitleSceneOverride,
   MAX_SCENE_EXTRA_SFX,
+  MAX_SCENE_VISUAL_FX,
   RealSfxConfig,
   SceneAssetStatus,
   SceneCustomSfxConfig,
@@ -104,6 +107,7 @@ export interface ExportTimelinePayload {
     cameraMotion?: CameraMotionType;
     lightingMood?: SceneLightingMood;
     atmosphereFxOverride?: AtmosphereFxOverride;
+    atmosphereFxLayers?: AtmosphereFxProfile[];
     videoClips?: SceneVideoClip[];
     candidatesUsed?: SceneUsedCandidateMeta[];
     videoFitMode?: VideoFitMode;
@@ -565,6 +569,22 @@ export function buildTimelineJson(
         ...(sc.atmosphereFxOverride && sc.atmosphereFxOverride !== 'auto'
           ? { atmosphereFxOverride: sc.atmosphereFxOverride }
           : {}),
+        ...(() => {
+          if (!Array.isArray(sc.atmosphereFxLayers) || sc.atmosphereFxLayers.length === 0) return {};
+          const validSet = new Set<string>(ATMOSPHERE_FX_PROFILES);
+          const seen = new Set<AtmosphereFxProfile>();
+          const validLayers: AtmosphereFxProfile[] = [];
+          for (const rawProf of sc.atmosphereFxLayers) {
+            const norm = String(rawProf || '').trim().toLowerCase();
+            if (!validSet.has(norm)) continue;
+            const prof = norm as AtmosphereFxProfile;
+            if (seen.has(prof)) continue;
+            seen.add(prof);
+            validLayers.push(prof);
+            if (validLayers.length >= MAX_SCENE_VISUAL_FX) break;
+          }
+          return validLayers.length > 0 ? { atmosphereFxLayers: validLayers } : {};
+        })(),
         ...(motionTemplate ? { motionTemplate } : {}),
         ...(chMeta
           ? {

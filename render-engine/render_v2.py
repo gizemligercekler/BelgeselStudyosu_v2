@@ -6891,6 +6891,106 @@ def build_mood_grade_ffmpeg_filter(
     return str(resolve_scene_mood_grade(visual_mood_preset, scene).get("ffmpeg_filter") or "")
 
 
+MAX_ATMOSPHERE_FX_LAYERS: int = int(getattr(atmosphere_fx, "MAX_SCENE_VISUAL_FX_LAYERS", 3))
+
+
+def normalize_atmosphere_fx_layers(
+    layers: list[dict] | tuple[dict, ...] | None = None,
+    single_path: Path | str | None = None,
+    single_opacity: float = 0.0,
+) -> list[dict]:
+    """
+    v5.1.4: Normalizes multi-VFX layer specs (`[{"path": Path, "opacity": float}, ...]`) or legacy
+    single `(atmo_fx_path, atmo_fx_opacity)` into a clean deduplicated list of at most 3 valid layers.
+    """
+    out: list[dict] = []
+    seen_paths: set[str] = set()
+    if isinstance(layers, (list, tuple)):
+        for item in layers:
+            if not isinstance(item, dict):
+                continue
+            raw_p = item.get("path")
+            try:
+                op = float(item.get("opacity") or 0.0)
+            except (TypeError, ValueError):
+                op = 0.0
+            if raw_p is None or op <= 0.001:
+                continue
+            p_str = str(raw_p).strip()
+            if not p_str:
+                continue
+            key = p_str.replace("\\", "/").lower()
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            out.append({
+                "profile": str(item.get("profile") or "").strip(),
+                "path": Path(p_str),
+                "opacity": op,
+            })
+            if len(out) >= MAX_ATMOSPHERE_FX_LAYERS:
+                break
+    if not out and single_path is not None:
+        try:
+            op = float(single_opacity or 0.0)
+        except (TypeError, ValueError):
+            op = 0.0
+        p_str = str(single_path).strip()
+        if p_str and op > 0.001:
+            out.append({
+                "profile": "",
+                "path": Path(p_str),
+                "opacity": op,
+            })
+    return out
+
+
+def append_atmosphere_fx_filter_chain(
+    base_label: str,
+    fx_layers: list[dict],
+    start_input_idx: int,
+    phase_frame: int,
+    num_frames: int,
+    fps: int,
+    width: int = 1920,
+    height: int = 1080,
+    label_prefix: str = "fxa",
+) -> tuple[str, list[str], list[str], int]:
+    """
+    v5.1.4: Builds sequential FFmpeg `screen` / `grainmerge` blend filter stages for 1..3
+    simultaneous atmosphere VFX overlay clips synchronized to `phase_frame`.
+    Returns `(out_label, input_args, filter_parts, next_input_idx)`.
+    """
+    cur_label = str(base_label)
+    input_args: list[str] = []
+    filter_parts: list[str] = []
+    next_in = int(start_input_idx)
+    safe_phase = max(0, int(phase_frame))
+    fx_end = safe_phase + max(1, int(num_frames))
+
+    for idx, layer in enumerate(fx_layers[:MAX_ATMOSPHERE_FX_LAYERS]):
+        fx_path = layer.get("path")
+        fx_op = float(layer.get("opacity") or 0.0)
+        if fx_path is None or fx_op <= 0.001:
+            continue
+        input_args.extend(["-stream_loop", "-1", "-i", str(fx_path)])
+        fx_lbl = f"{label_prefix}_yuv_{idx}"
+        mix_lbl = f"{label_prefix}_mix_{idx}"
+        filter_parts.append(
+            f"[{next_in}:v]trim=start_frame={safe_phase}:end_frame={fx_end},"
+            f"settb=1/30000,setpts=N/({fps}*TB),scale={width}:{height}:flags=bilinear,format=yuv420p[{fx_lbl}]"
+        )
+        filter_parts.append(
+            f"[{cur_label}][{fx_lbl}]blend=c0_mode=screen:c0_opacity={fx_op:.3f}:"
+            f"c1_mode=grainmerge:c1_opacity={fx_op:.3f}:"
+            f"c2_mode=grainmerge:c2_opacity={fx_op:.3f}:shortest=1[{mix_lbl}]"
+        )
+        cur_label = mix_lbl
+        next_in += 1
+
+    return (cur_label, input_args, filter_parts, next_in)
+
+
 def render_subpixel_camera_clip(
     img_path: Path | str,
     out_path: Path | str,
@@ -6909,6 +7009,7 @@ def render_subpixel_camera_clip(
     overlay_suffix: str = "",
     atmo_fx_path: Path | None = None,
     atmo_fx_opacity: float = 0.0,
+    atmo_fx_layers: list[dict] | None = None,
     mood_filter: str = "",
     cwd: Path | None = None,
     backend: str | None = None,
@@ -6940,22 +7041,33 @@ def render_subpixel_camera_clip(
     chosen_backend = str(backend or detect_subpixel_camera_backend()).strip().lower()
 
     mood_suffix = f",{mood_filter.strip()}" if str(mood_filter or "").strip() else ""
+    eff_fx_layers = normalize_atmosphere_fx_layers(
+        layers=atmo_fx_layers,
+        single_path=atmo_fx_path,
+        single_opacity=atmo_fx_opacity,
+    )
 
     def _build_rawpipe_ffmpeg_cmd(pix_fmt: str, enc_override: list[str] | None = None) -> list[str]:
         active_enc = list(enc_override) if enc_override is not None else eff_enc
         out_pix = "nv12" if "h264_qsv" in active_enc else "yuv420p"
-        if atmo_fx_path is not None and atmo_fx_opacity > 0.001:
+        if eff_fx_layers:
             phase_a = max(0, int(start_frame)) % atmosphere_fx.FX_TOTAL_FRAMES
-            fx_end_a = phase_a + safe_frames + 1
-            fc = (
-                f"[0:v]settb=1/30000,setpts=N/({safe_fps}*TB),format=yuv420p[va_yuv];"
-                f"[1:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
-                f"settb=1/30000,setpts=N/({safe_fps}*TB),scale={safe_w}:{safe_h}:flags=bilinear,format=yuv420p[fxa_yuv];"
-                f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_opacity:.3f}:"
-                f"c1_mode=grainmerge:c1_opacity={atmo_fx_opacity:.3f}:"
-                f"c2_mode=grainmerge:c2_opacity={atmo_fx_opacity:.3f}:shortest=1"
-                f"{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format={out_pix}[vout]"
+            fx_out_lbl, fx_inputs, fx_filters, _ = append_atmosphere_fx_filter_chain(
+                base_label="va_yuv",
+                fx_layers=eff_fx_layers,
+                start_input_idx=1,
+                phase_frame=phase_a,
+                num_frames=safe_frames + 1,
+                fps=safe_fps,
+                width=safe_w,
+                height=safe_h,
+                label_prefix="fxa",
             )
+            fc = ";".join([
+                f"[0:v]settb=1/30000,setpts=N/({safe_fps}*TB),format=yuv420p[va_yuv]",
+                *fx_filters,
+                f"[{fx_out_lbl}]null{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format={out_pix}[vout]",
+            ])
             return [
                 ffmpeg_bin,
                 "-y",
@@ -6967,8 +7079,7 @@ def render_subpixel_camera_clip(
                 "-s", f"{safe_w}x{safe_h}",
                 "-r", str(safe_fps),
                 "-i", "pipe:0",
-                "-stream_loop", "-1",
-                "-i", str(atmo_fx_path),
+                *fx_inputs,
                 "-filter_complex", fc,
                 "-map", "[vout]",
                 "-frames:v", str(safe_frames),
@@ -7221,18 +7332,25 @@ def render_subpixel_camera_clip(
     if safe_w != 1920 or safe_h != 1080:
         chain = chain.replace("scale=1920:1080:flags=lanczos", f"scale={safe_w}:{safe_h}:flags=lanczos")
 
-    if atmo_fx_path is not None and atmo_fx_opacity > 0.001:
+    fallback_out_pix = "nv12" if "h264_qsv" in eff_enc else "yuv420p"
+    if eff_fx_layers:
         phase_a = max(0, int(start_frame)) % atmosphere_fx.FX_TOTAL_FRAMES
-        fx_end_a = phase_a + safe_frames + 1
-        fc = (
-            f"[0:v]{chain},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({safe_fps}*TB),format=yuv420p[va_yuv];"
-            f"[1:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
-            f"settb=1/30000,setpts=N/({safe_fps}*TB),scale={safe_w}:{safe_h}:flags=bilinear,format=yuv420p[fxa_yuv];"
-            f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_opacity:.3f}:"
-            f"c1_mode=grainmerge:c1_opacity={atmo_fx_opacity:.3f}:"
-            f"c2_mode=grainmerge:c2_opacity={atmo_fx_opacity:.3f}:shortest=1"
-            f"{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
+        fx_out_lbl, fx_inputs, fx_filters, _ = append_atmosphere_fx_filter_chain(
+            base_label="va_yuv",
+            fx_layers=eff_fx_layers,
+            start_input_idx=1,
+            phase_frame=phase_a,
+            num_frames=safe_frames + 1,
+            fps=safe_fps,
+            width=safe_w,
+            height=safe_h,
+            label_prefix="fxa",
         )
+        fc = ";".join([
+            f"[0:v]{chain},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({safe_fps}*TB),format=yuv420p[va_yuv]",
+            *fx_filters,
+            f"[{fx_out_lbl}]null{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format={fallback_out_pix}[vout]",
+        ])
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -7240,8 +7358,7 @@ def render_subpixel_camera_clip(
             "-loglevel", "error",
             "-threads", str(max(1, int(threads))),
             "-i", str(src_p),
-            "-stream_loop", "-1",
-            "-i", str(atmo_fx_path),
+            *fx_inputs,
             "-filter_complex", fc,
             "-map", "[vout]",
             "-frames:v", str(safe_frames),
@@ -7253,7 +7370,7 @@ def render_subpixel_camera_clip(
             str(out_p),
         ]
     else:
-        vf = f"{chain},tpad=stop_mode=clone:stop=1,setpts=N/({safe_fps}*TB){mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
+        vf = f"{chain},tpad=stop_mode=clone:stop=1,setpts=N/({safe_fps}*TB){mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format={fallback_out_pix}"
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -8106,22 +8223,28 @@ def prepare_video_scene(
             )
 
         vout_map_label = "[vfinal]"
-        atmo_fx_path = scene_meta.get("atmosphere_fx_path")
-        atmo_fx_op = float(scene_meta.get("atmosphere_fx_opacity") or 0.0)
-        if atmo_fx_path is not None and atmo_fx_op > 0.001:
-            fx_in_idx = in_idx
-            input_args.extend(["-stream_loop", "-1", "-i", str(atmo_fx_path)])
-            in_idx += 1
+        prep_fx_layers = normalize_atmosphere_fx_layers(
+            layers=scene_meta.get("atmosphere_fx_layers"),
+            single_path=scene_meta.get("atmosphere_fx_path"),
+            single_opacity=float(scene_meta.get("atmosphere_fx_opacity") or 0.0),
+        )
+        if prep_fx_layers:
             filter_parts.append(f"[vfinal]settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vbase_yuv]")
-            filter_parts.append(
-                f"[{fx_in_idx}:v]trim=start_frame=0:end_frame={target_frames},"
-                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[vatmo_yuv]"
+            fx_out_lbl, fx_inputs, fx_filters, in_idx = append_atmosphere_fx_filter_chain(
+                base_label="vbase_yuv",
+                fx_layers=prep_fx_layers,
+                start_input_idx=in_idx,
+                phase_frame=0,
+                num_frames=target_frames,
+                fps=fps,
+                width=1920,
+                height=1080,
+                label_prefix="vatmo",
             )
+            input_args.extend(fx_inputs)
+            filter_parts.extend(fx_filters)
             filter_parts.append(
-                f"[vbase_yuv][vatmo_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_op:.3f}:"
-                f"c1_mode=grainmerge:c1_opacity={atmo_fx_op:.3f}:"
-                f"c2_mode=grainmerge:c2_opacity={atmo_fx_op:.3f}:shortest=1,"
-                f"setsar=1,fps={fps},format=yuv420p[vatmo_out]"
+                f"[{fx_out_lbl}]setsar=1,fps={fps},format=yuv420p[vatmo_out]"
             )
             vout_map_label = "[vatmo_out]"
 
@@ -8211,6 +8334,7 @@ def render_segment_job(
                 overlay_suffix=overlay_suffix,
                 atmo_fx_path=job.get("a_atmo_fx_path"),
                 atmo_fx_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
+                atmo_fx_layers=job.get("a_atmo_fx_layers"),
                 mood_filter=a_mood_filter,
                 cwd=base_dir,
                 backend=subpixel_backend,
@@ -8232,20 +8356,34 @@ def render_segment_job(
             )
             src_a = job["a_img_path"]
 
-        a_fx_path = None if job["a_is_video"] else job.get("a_atmo_fx_path")
-        a_fx_op = float(job.get("a_atmo_fx_opacity") or 0.0)
-        if a_fx_path is not None and a_fx_op > 0.001:
-            phase_a = int(job.get("a_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
-            fx_end_a = phase_a + seg_frames + 1
-            fc = (
-                f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[va_yuv];"
-                f"[1:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
-                f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxa_yuv];"
-                f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
-                f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
-                f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1"
-                f"{a_mood_suffix}{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
+        a_fx_layers = (
+            []
+            if job["a_is_video"]
+            else normalize_atmosphere_fx_layers(
+                layers=job.get("a_atmo_fx_layers"),
+                single_path=job.get("a_atmo_fx_path"),
+                single_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
             )
+        )
+        body_out_pix = "nv12" if "h264_qsv" in enc_args else "yuv420p"
+        if a_fx_layers:
+            phase_a = int(job.get("a_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
+            fx_out_lbl, fx_inputs, fx_filters, _ = append_atmosphere_fx_filter_chain(
+                base_label="va_yuv",
+                fx_layers=a_fx_layers,
+                start_input_idx=1,
+                phase_frame=phase_a,
+                num_frames=seg_frames + 1,
+                fps=fps,
+                width=1920,
+                height=1080,
+                label_prefix="fxa",
+            )
+            fc = ";".join([
+                f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[va_yuv]",
+                *fx_filters,
+                f"[{fx_out_lbl}]null{a_mood_suffix}{overlay_suffix},setsar=1,fps={fps},format={body_out_pix}[vout]",
+            ])
             cmd = [
                 ffmpeg_bin,
                 "-y",
@@ -8253,8 +8391,7 @@ def render_segment_job(
                 "-loglevel", "error",
                 "-threads", str(threads_per_worker),
                 "-i", str(src_a),
-                "-stream_loop", "-1",
-                "-i", str(a_fx_path),
+                *fx_inputs,
                 "-filter_complex", fc,
                 "-map", "[vout]",
                 "-frames:v", str(seg_frames),
@@ -8268,7 +8405,7 @@ def render_segment_job(
         else:
             vf = (
                 f"{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
-                f"{a_mood_suffix}{overlay_suffix},setsar=1,fps={fps},format=yuv420p"
+                f"{a_mood_suffix}{overlay_suffix},setsar=1,fps={fps},format={body_out_pix}"
             )
             cmd = [
                 ffmpeg_bin,
@@ -8313,6 +8450,7 @@ def render_segment_job(
                     threads=threads_per_worker,
                     atmo_fx_path=job.get("a_atmo_fx_path"),
                     atmo_fx_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
+                    atmo_fx_layers=job.get("a_atmo_fx_layers"),
                     mood_filter=a_mood_filter,
                     cwd=base_dir,
                     backend=subpixel_backend,
@@ -8354,6 +8492,7 @@ def render_segment_job(
                     threads=threads_per_worker,
                     atmo_fx_path=job.get("b_atmo_fx_path"),
                     atmo_fx_opacity=float(job.get("b_atmo_fx_opacity") or 0.0),
+                    atmo_fx_layers=job.get("b_atmo_fx_layers"),
                     mood_filter=b_mood_filter,
                     cwd=base_dir,
                     backend=subpixel_backend,
@@ -8385,61 +8524,82 @@ def render_segment_job(
             a_dissolve_mood = "" if a_is_pre_rendered_subpixel else a_mood_suffix
             b_dissolve_mood = "" if b_is_pre_rendered_subpixel else b_mood_suffix
 
-            a_fx_path = None if (job["a_is_video"] or a_is_pre_rendered_subpixel) else job.get("a_atmo_fx_path")
-            a_fx_op = float(job.get("a_atmo_fx_opacity") or 0.0)
-            if a_fx_path is not None and a_fx_op > 0.001:
+            a_fx_layers = (
+                []
+                if (job["a_is_video"] or a_is_pre_rendered_subpixel)
+                else normalize_atmosphere_fx_layers(
+                    layers=job.get("a_atmo_fx_layers"),
+                    single_path=job.get("a_atmo_fx_path"),
+                    single_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
+                )
+            )
+            if a_fx_layers:
                 phase_a = int(job.get("a_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
-                fx_end_a = phase_a + seg_frames + 1
-                extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(a_fx_path)])
                 fc_parts.append(
                     f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[va_yuv]"
                 )
-                fc_parts.append(
-                    f"[{next_in}:v]trim=start_frame={phase_a}:end_frame={fx_end_a},"
-                    f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxa_yuv]"
+                fxa_out_lbl, fxa_inputs, fxa_filters, next_in = append_atmosphere_fx_filter_chain(
+                    base_label="va_yuv",
+                    fx_layers=a_fx_layers,
+                    start_input_idx=next_in,
+                    phase_frame=phase_a,
+                    num_frames=seg_frames + 1,
+                    fps=fps,
+                    width=1920,
+                    height=1080,
+                    label_prefix="fxa",
                 )
+                extra_fx_inputs.extend(fxa_inputs)
+                fc_parts.extend(fxa_filters)
                 fc_parts.append(
-                    f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={a_fx_op:.3f}:"
-                    f"c1_mode=grainmerge:c1_opacity={a_fx_op:.3f}:"
-                    f"c2_mode=grainmerge:c2_opacity={a_fx_op:.3f}:shortest=1"
-                    f"{a_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[va]"
+                    f"[{fxa_out_lbl}]null{a_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[va]"
                 )
-                next_in += 1
             else:
                 fc_parts.append(
                     f"[0:v]{chain_a},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
                     f"{a_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[va]"
                 )
 
-            b_fx_path = None if (job["b_is_video"] or b_is_pre_rendered_subpixel) else job.get("b_atmo_fx_path")
-            b_fx_op = float(job.get("b_atmo_fx_opacity") or 0.0)
-            if b_fx_path is not None and b_fx_op > 0.001:
+            b_fx_layers = (
+                []
+                if (job["b_is_video"] or b_is_pre_rendered_subpixel)
+                else normalize_atmosphere_fx_layers(
+                    layers=job.get("b_atmo_fx_layers"),
+                    single_path=job.get("b_atmo_fx_path"),
+                    single_opacity=float(job.get("b_atmo_fx_opacity") or 0.0),
+                )
+            )
+            if b_fx_layers:
                 phase_b = int(job.get("b_start_f", 0)) % atmosphere_fx.FX_TOTAL_FRAMES
-                fx_end_b = phase_b + seg_frames + 1
-                extra_fx_inputs.extend(["-stream_loop", "-1", "-i", str(b_fx_path)])
                 fc_parts.append(
                     f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vb_yuv]"
                 )
-                fc_parts.append(
-                    f"[{next_in}:v]trim=start_frame={phase_b}:end_frame={fx_end_b},"
-                    f"settb=1/30000,setpts=N/({fps}*TB),scale=1920:1080:flags=bilinear,format=yuv420p[fxb_yuv]"
+                fxb_out_lbl, fxb_inputs, fxb_filters, next_in = append_atmosphere_fx_filter_chain(
+                    base_label="vb_yuv",
+                    fx_layers=b_fx_layers,
+                    start_input_idx=next_in,
+                    phase_frame=phase_b,
+                    num_frames=seg_frames + 1,
+                    fps=fps,
+                    width=1920,
+                    height=1080,
+                    label_prefix="fxb",
                 )
+                extra_fx_inputs.extend(fxb_inputs)
+                fc_parts.extend(fxb_filters)
                 fc_parts.append(
-                    f"[vb_yuv][fxb_yuv]blend=c0_mode=screen:c0_opacity={b_fx_op:.3f}:"
-                    f"c1_mode=grainmerge:c1_opacity={b_fx_op:.3f}:"
-                    f"c2_mode=grainmerge:c2_opacity={b_fx_op:.3f}:shortest=1"
-                    f"{b_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[vb]"
+                    f"[{fxb_out_lbl}]null{b_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[vb]"
                 )
-                next_in += 1
             else:
                 fc_parts.append(
                     f"[1:v]{chain_b},tpad=stop_mode=clone:stop=1,setpts=N/({fps}*TB)"
                     f"{b_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[vb]"
                 )
 
+            xfade_out_pix = "nv12" if "h264_qsv" in enc_args else "yuv420p"
             fc_parts.append(
                 f"[va][vb]xfade=transition={trans_type}:duration={trans_dur:.6f}:offset=0"
-                f"{overlay_suffix},setsar=1,fps={fps},format=yuv420p[vout]"
+                f"{overlay_suffix},setsar=1,fps={fps},format={xfade_out_pix}[vout]"
             )
             fc = ";".join(fc_parts)
             cmd = [
@@ -11938,8 +12098,11 @@ def _run_render_main(args: argparse.Namespace) -> None:
         prof = atmosphere_fx.classify_scene_atmosphere(ps)
         ps["atmosphere_profile"] = prof
         scene_atmosphere_profiles.append(prof)
-        fx_prof = atmosphere_fx.resolve_scene_atmosphere_fx_profile(ps, atmosphere_fx_mode)
-        if fx_prof is not None and fx_prof in atmosphere_fx.VISUAL_FX_PROFILES:
+        fx_profiles = atmosphere_fx.resolve_scene_atmosphere_fx_profiles(ps, intensity=atmosphere_fx_mode)
+        scene_fx_layers: list[dict] = []
+        for fx_prof in fx_profiles:
+            if fx_prof not in atmosphere_fx.VISUAL_FX_PROFILES:
+                continue
             if fx_prof not in atmo_fx_clip_cache:
                 fx_p = atmosphere_fx.ensure_atmosphere_fx_clip(
                     profile=fx_prof,
@@ -11950,12 +12113,18 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 if fx_p is not None:
                     atmo_fx_clip_cache[fx_prof] = fx_p
             if fx_prof in atmo_fx_clip_cache:
-                ps["atmosphere_fx_path"] = atmo_fx_clip_cache[fx_prof]
-                ps["atmosphere_fx_opacity"] = atmosphere_fx.get_profile_opacity(fx_prof, atmosphere_fx_mode)
-                atmo_fx_applied_scenes += 1
-            else:
-                ps["atmosphere_fx_path"] = None
-                ps["atmosphere_fx_opacity"] = 0.0
+                fx_op = atmosphere_fx.get_profile_opacity(fx_prof, atmosphere_fx_mode)
+                if fx_op > 0.001:
+                    scene_fx_layers.append({
+                        "profile": fx_prof,
+                        "path": atmo_fx_clip_cache[fx_prof],
+                        "opacity": fx_op,
+                    })
+        ps["atmosphere_fx_layers"] = scene_fx_layers
+        if scene_fx_layers:
+            ps["atmosphere_fx_path"] = scene_fx_layers[0]["path"]
+            ps["atmosphere_fx_opacity"] = scene_fx_layers[0]["opacity"]
+            atmo_fx_applied_scenes += 1
         else:
             ps["atmosphere_fx_path"] = None
             ps["atmosphere_fx_opacity"] = 0.0
@@ -12651,6 +12820,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "atmosphere_profile": ps.get("atmosphere_profile", "none"),
                 "atmosphere_fx_path": ps.get("atmosphere_fx_path"),
                 "atmosphere_fx_opacity": float(ps.get("atmosphere_fx_opacity") or 0.0),
+                "atmosphere_fx_layers": list(ps.get("atmosphere_fx_layers") or []),
                 "mood_grade_filter": str(ps.get("mood_grade_filter") or ""),
             }
             scene_meta.append(meta)
@@ -12924,6 +13094,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "b_pose1": lerp_camera_pose(sm0["pose_start"], sm0["pose_end"], sm0["l_frames"], intro_xf_frames - 1),
                 "b_atmo_fx_path": sm0.get("atmosphere_fx_path"),
                 "b_atmo_fx_opacity": sm0.get("atmosphere_fx_opacity", 0.0),
+                "b_atmo_fx_layers": list(sm0.get("atmosphere_fx_layers") or []),
                 "b_mood_filter": sm0.get("mood_grade_filter", ""),
                 "frames": intro_xf_frames,
                 "work_weight": float(intro_xf_frames) * 1.85,
@@ -12965,6 +13136,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["timeline_f"] - 1),
                     "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
                     "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
+                    "a_atmo_fx_layers": list(sm.get("atmosphere_fx_layers") or []),
                     "a_mood_filter": sm.get("mood_grade_filter", ""),
                     "frames": body_f,
                     "work_weight": float(body_f),
@@ -12997,6 +13169,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                             "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
                             "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
                             "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
+                            "a_atmo_fx_layers": list(sm.get("atmosphere_fx_layers") or []),
                             "a_mood_filter": sm.get("mood_grade_filter", ""),
                             "b_is_video": True,
                             "b_img_path": None,
@@ -13062,6 +13235,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                             "b_pose1": lerp_camera_pose(sm_post["pose_start"], sm_post["pose_end"], sm_post["l_frames"], intro_out_xf_frames - 1),
                             "b_atmo_fx_path": sm_post.get("atmosphere_fx_path"),
                             "b_atmo_fx_opacity": sm_post.get("atmosphere_fx_opacity", 0.0),
+                            "b_atmo_fx_layers": list(sm_post.get("atmosphere_fx_layers") or []),
                             "b_mood_filter": sm_post.get("mood_grade_filter", ""),
                             "frames": intro_out_xf_frames,
                             "work_weight": float(intro_out_xf_frames) * 1.85,
@@ -13099,6 +13273,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                     "a_pose1": lerp_camera_pose(sm["pose_start"], sm["pose_end"], sm["l_frames"], sm["l_frames"] - 1),
                     "a_atmo_fx_path": sm.get("atmosphere_fx_path"),
                     "a_atmo_fx_opacity": sm.get("atmosphere_fx_opacity", 0.0),
+                    "a_atmo_fx_layers": list(sm.get("atmosphere_fx_layers") or []),
                     "a_mood_filter": sm.get("mood_grade_filter", ""),
                     "b_is_video": sm_next["is_video"],
                     "b_img_path": sm_next["img_path"],
@@ -13110,6 +13285,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                     "b_pose1": lerp_camera_pose(sm_next["pose_start"], sm_next["pose_end"], sm_next["l_frames"], tf - 1),
                     "b_atmo_fx_path": sm_next.get("atmosphere_fx_path"),
                     "b_atmo_fx_opacity": sm_next.get("atmosphere_fx_opacity", 0.0),
+                    "b_atmo_fx_layers": list(sm_next.get("atmosphere_fx_layers") or []),
                     "b_mood_filter": sm_next.get("mood_grade_filter", ""),
                     "frames": tf,
                     "work_weight": float(tf) * 1.85,
@@ -13146,6 +13322,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "a_pose1": lerp_camera_pose(last_sm["pose_start"], last_sm["pose_end"], last_sm["l_frames"], last_sm["l_frames"] - 1),
                 "a_atmo_fx_path": last_sm.get("atmosphere_fx_path"),
                 "a_atmo_fx_opacity": last_sm.get("atmosphere_fx_opacity", 0.0),
+                "a_atmo_fx_layers": list(last_sm.get("atmosphere_fx_layers") or []),
                 "a_mood_filter": last_sm.get("mood_grade_filter", ""),
                 "b_is_video": True,
                 "b_img_path": None,

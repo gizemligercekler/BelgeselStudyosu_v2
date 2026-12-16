@@ -1,23 +1,16 @@
-import React, { useEffect, useRef } from 'react';
-import { AtmosphereFxMode, TimelineScene } from '../types/editor';
+import React, { useEffect, useMemo, useRef } from 'react';
+import {
+  ATMOSPHERE_FX_PROFILES,
+  AtmosphereFxMode,
+  AtmosphereFxProfile,
+  MAX_SCENE_VISUAL_FX,
+  TimelineScene,
+} from '../types/editor';
 import { resolveSceneMediaType } from '../utils/timelineMath';
 
-export type CinemaVfxPreviewProfile =
-  | 'lightning'
-  | 'rain'
-  | 'smoke'
-  | 'embers'
-  | 'mist_wind'
-  | 'god_rays';
+export type CinemaVfxPreviewProfile = AtmosphereFxProfile;
 
-export const CINEMA_VFX_PREVIEW_PROFILES: readonly CinemaVfxPreviewProfile[] = [
-  'lightning',
-  'rain',
-  'smoke',
-  'embers',
-  'mist_wind',
-  'god_rays',
-] as const;
+export const CINEMA_VFX_PREVIEW_PROFILES: readonly CinemaVfxPreviewProfile[] = ATMOSPHERE_FX_PROFILES;
 
 const PREVIEW_OPACITY_MAP: Record<CinemaVfxPreviewProfile, { subtle: number; vivid: number }> = {
   lightning: { subtle: 0.56, vivid: 0.78 },
@@ -141,19 +134,52 @@ export function resolveAutoPreviewAtmosphereProfile(
   return null;
 }
 
+/**
+ * v5.1.4: Sahnede eşzamanlı gösterilecek tüm Atmosfer VFX profillerini (maks. 3) çözer.
+ * Öncelik:
+ *  1. Genel `atmosphereFxMode === 'off'` veya `motion_graphic` -> `[]`
+ *  2. Dolu `scene.atmosphereFxLayers` -> geçerli, tekilleştirilmiş, maks. 3 profil
+ *  3. `atmosphereFxOverride === 'none'` -> `[]`
+ *  4. `atmosphereFxOverride` 6 profilden biri -> `[override]`
+ *  5. `'auto'` / tanımsız -> otomatik algılama varsa `[autoProfile]`, yoksa `[]`.
+ */
+export function resolvePreviewAtmosphereProfiles(
+  scene: TimelineScene | null,
+  atmosphereFxMode: AtmosphereFxMode
+): CinemaVfxPreviewProfile[] {
+  if (!scene || atmosphereFxMode === 'off') return [];
+  if (resolveSceneMediaType(scene) === 'motion_graphic') return [];
+
+  if (Array.isArray(scene.atmosphereFxLayers) && scene.atmosphereFxLayers.length > 0) {
+    const validSet = new Set<string>(CINEMA_VFX_PREVIEW_PROFILES);
+    const seen = new Set<CinemaVfxPreviewProfile>();
+    const layers: CinemaVfxPreviewProfile[] = [];
+    for (const raw of scene.atmosphereFxLayers) {
+      const norm = String(raw || '').trim().toLowerCase();
+      if (!validSet.has(norm)) continue;
+      const prof = norm as CinemaVfxPreviewProfile;
+      if (seen.has(prof)) continue;
+      seen.add(prof);
+      layers.push(prof);
+      if (layers.length >= MAX_SCENE_VISUAL_FX) break;
+    }
+    if (layers.length > 0) return layers;
+  }
+
+  // v5.0.9: Strict per-scene manual `atmosphereFxOverride` precedence
+  const override = normalizeAtmosphereFxOverrideProfile(scene.atmosphereFxOverride);
+  if (override === 'none') return [];
+  if (override !== 'auto') return [override];
+
+  const autoProf = resolveAutoPreviewAtmosphereProfile(scene);
+  return autoProf ? [autoProf] : [];
+}
+
 export function resolvePreviewAtmosphereProfile(
   scene: TimelineScene | null,
   atmosphereFxMode: AtmosphereFxMode
 ): CinemaVfxPreviewProfile | null {
-  if (!scene || atmosphereFxMode === 'off') return null;
-  if (resolveSceneMediaType(scene) === 'motion_graphic') return null;
-
-  // v5.0.9: Strict per-scene manual `atmosphereFxOverride` precedence
-  const override = normalizeAtmosphereFxOverrideProfile(scene.atmosphereFxOverride);
-  if (override === 'none') return null;
-  if (override !== 'auto') return override;
-
-  return resolveAutoPreviewAtmosphereProfile(scene);
+  return resolvePreviewAtmosphereProfiles(scene, atmosphereFxMode)[0] ?? null;
 }
 
 function qrand(idx: number, salt: number): number {
@@ -292,21 +318,23 @@ function drawRainLayers(
   }
 }
 
-function drawPreviewVfxFrame(
+function drawSinglePreviewVfxLayer(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   profile: CinemaVfxPreviewProfile,
   elapsedSec: number,
   sceneOrder: number,
-  mode: AtmosphereFxMode
+  mode: AtmosphereFxMode,
+  skipEmbeddedRain = false
 ): void {
-  ctx.clearRect(0, 0, w, h);
   const vivid = mode === 'vivid';
   const t = Math.max(0, elapsedSec);
 
   if (profile === 'lightning') {
-    drawRainLayers(ctx, w, h, t, vivid, 0.55);
+    if (!skipEmbeddedRain) {
+      drawRainLayers(ctx, w, h, t, vivid, 0.55);
+    }
     const { envelope, boltIndex } = evalPreviewLightningEnvelope(t, sceneOrder);
     if (envelope <= 0.02) return;
 
@@ -560,8 +588,48 @@ function drawPreviewVfxFrame(
   }
 }
 
+function drawPreviewVfxLayersFrame(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  profiles: readonly CinemaVfxPreviewProfile[],
+  elapsedSec: number,
+  sceneOrder: number,
+  mode: AtmosphereFxMode
+): void {
+  ctx.clearRect(0, 0, w, h);
+  if (profiles.length === 0) return;
+
+  const hasExplicitRain = profiles.includes('rain');
+  const intensityKey = mode === 'vivid' ? 'vivid' : 'subtle';
+
+  for (let i = 0; i < profiles.length; i++) {
+    const prof = profiles[i];
+    const layerOpacity = PREVIEW_OPACITY_MAP[prof][intensityKey];
+    ctx.save();
+    ctx.globalAlpha = layerOpacity;
+    if (i > 0) {
+      ctx.globalCompositeOperation = 'screen';
+    }
+    drawSinglePreviewVfxLayer(
+      ctx,
+      w,
+      h,
+      prof,
+      elapsedSec,
+      sceneOrder + i * 7,
+      mode,
+      prof === 'lightning' && hasExplicitRain
+    );
+    ctx.restore();
+  }
+}
+
 interface CinemaVfxPreviewOverlayProps {
-  profile: CinemaVfxPreviewProfile;
+  /** Geriye uyumlu tekil profil girişi */
+  profile?: CinemaVfxPreviewProfile;
+  /** v5.1.4: Eşzamanlı çoklu görsel efekt katmanları (maks. 3) */
+  profiles?: readonly CinemaVfxPreviewProfile[];
   elapsedSec: number;
   sceneOrder: number;
   mode: AtmosphereFxMode;
@@ -569,31 +637,58 @@ interface CinemaVfxPreviewOverlayProps {
 
 export const CinemaVfxPreviewOverlay: React.FC<CinemaVfxPreviewOverlayProps> = ({
   profile,
+  profiles,
   elapsedSec,
   sceneOrder,
   mode,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const activeProfiles = useMemo<CinemaVfxPreviewProfile[]>(() => {
+    const rawList: Array<CinemaVfxPreviewProfile | undefined> =
+      Array.isArray(profiles) && profiles.length > 0 ? [...profiles] : profile ? [profile] : [];
+    const validSet = new Set<string>(CINEMA_VFX_PREVIEW_PROFILES);
+    const seen = new Set<CinemaVfxPreviewProfile>();
+    const out: CinemaVfxPreviewProfile[] = [];
+    for (const item of rawList) {
+      if (!item || !validSet.has(item) || seen.has(item)) continue;
+      seen.add(item);
+      out.push(item);
+      if (out.length >= MAX_SCENE_VISUAL_FX) break;
+    }
+    return out;
+  }, [profile, profiles]);
+
+  const activeProfilesKey = activeProfiles.join(',');
+
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || activeProfiles.length === 0) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    drawPreviewVfxFrame(ctx, canvas.width, canvas.height, profile, elapsedSec, sceneOrder, mode);
-  }, [profile, elapsedSec, sceneOrder, mode]);
+    drawPreviewVfxLayersFrame(
+      ctx,
+      canvas.width,
+      canvas.height,
+      activeProfiles,
+      elapsedSec,
+      sceneOrder,
+      mode
+    );
+  }, [activeProfiles, activeProfilesKey, elapsedSec, sceneOrder, mode]);
 
-  if (mode === 'off') return null;
-
-  const opacity = PREVIEW_OPACITY_MAP[profile][mode === 'vivid' ? 'vivid' : 'subtle'];
+  if (mode === 'off' || activeProfiles.length === 0) return null;
 
   return (
     <div
-      data-testid={profile === 'lightning' ? 'preview-lightning-overlay' : 'preview-vfx-overlay'}
-      data-vfx-profile={profile}
+      data-testid={
+        activeProfiles.includes('lightning') ? 'preview-lightning-overlay' : 'preview-vfx-overlay'
+      }
+      data-vfx-profile={activeProfiles[0]}
+      data-vfx-profiles={activeProfilesKey}
       aria-hidden="true"
       className="pointer-events-none absolute inset-0 z-[7] overflow-hidden"
-      style={{ mixBlendMode: 'screen', opacity }}
+      style={{ mixBlendMode: 'screen', opacity: 1 }}
     >
       <canvas
         ref={canvasRef}
