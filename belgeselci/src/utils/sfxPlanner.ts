@@ -1,4 +1,5 @@
 import {
+  AutoSfxPlanPreviewItem,
   ChapterTitleEntry,
   SfxEvent,
   StudioFlowSettings,
@@ -36,6 +37,157 @@ interface CandidateSfx {
 
 function clampVolumeDb(db: number): number {
   return Math.max(-40, Math.min(0, Math.round(db)));
+}
+
+function clampSceneSfxLevelDb(db: number): number {
+  return Math.max(-30, Math.min(-4, Math.round(db)));
+}
+
+function normalizeSfxCompareKey(rawPath?: string | null): string {
+  return String(rawPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .toLowerCase();
+}
+
+export function resolveUserDefaultDbForSfxFile(
+  userSfxDefaults: Record<string, number> | null | undefined,
+  fileOrRelPath?: string | null
+): number | undefined {
+  if (!userSfxDefaults || typeof userSfxDefaults !== 'object') return undefined;
+  const norm = normalizeSfxCompareKey(fileOrRelPath);
+  if (!norm) return undefined;
+  const targetBase = norm.split('/').pop() || norm;
+  for (const [k, v] of Object.entries(userSfxDefaults)) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    const nk = normalizeSfxCompareKey(k);
+    if (nk === norm) return clampSceneSfxLevelDb(v);
+  }
+  for (const [k, v] of Object.entries(userSfxDefaults)) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    const nk = normalizeSfxCompareKey(k);
+    const kBase = nk.split('/').pop() || nk;
+    if (kBase === targetBase) return clampSceneSfxLevelDb(v);
+  }
+  return undefined;
+}
+
+/**
+ * Resolves the effective SFX path active on a scene (customSfx.path takes precedence over autoMatch.relPath).
+ */
+export function resolveEffectiveSceneSfxPath(
+  scene: TimelineScene,
+  autoMatch?: AutoSfxPlanPreviewItem | null
+): string | null {
+  if (scene.customSfx?.path && scene.customSfx.path.trim()) {
+    return scene.customSfx.path.trim();
+  }
+  if (!scene.muteAutoSfx && autoMatch && autoMatch.kind !== 'none' && autoMatch.relPath) {
+    return autoMatch.relPath.trim();
+  }
+  return null;
+}
+
+/**
+ * Counts how many scenes in the active project currently share the same SFX file path.
+ */
+export function countScenesSharingSfx(
+  scenes: readonly TimelineScene[],
+  autoMatchByKey: Record<string, AutoSfxPlanPreviewItem | null | undefined>,
+  targetSfxPath: string | null | undefined
+): number {
+  const normTarget = normalizeSfxCompareKey(targetSfxPath);
+  if (!normTarget) return 0;
+  let count = 0;
+  for (const sc of scenes) {
+    const autoMatch = autoMatchByKey[sc.id] || autoMatchByKey[`order:${sc.orderNumber}`] || null;
+    const eff = resolveEffectiveSceneSfxPath(sc, autoMatch);
+    if (eff && normalizeSfxCompareKey(eff) === normTarget) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * v5.0.1 Atomic Batch SFX Update:
+ * Applies a dB level or mute state to ALL scenes in the active project that share `targetSfxPath`,
+ * protecting every affected scene with `sfxLocked: true` so auto-SFX never overwrites it.
+ */
+export function applySfxPatchToMatchingScenes(params: {
+  scenes: readonly TimelineScene[];
+  autoMatchByKey: Record<string, AutoSfxPlanPreviewItem | null | undefined>;
+  targetSfxPath: string;
+  volumeDb?: number | null;
+  muteAutoSfx?: boolean;
+}): { scenes: TimelineScene[]; matchedIndices: number[]; matchedCount: number } {
+  const normTarget = normalizeSfxCompareKey(params.targetSfxPath);
+  if (!normTarget) {
+    return { scenes: [...params.scenes], matchedIndices: [], matchedCount: 0 };
+  }
+
+  const matchedIndices: number[] = [];
+  const nextScenes = params.scenes.map((sc, idx) => {
+    const autoMatch =
+      params.autoMatchByKey[sc.id] || params.autoMatchByKey[`order:${sc.orderNumber}`] || null;
+    const eff = resolveEffectiveSceneSfxPath(sc, autoMatch);
+    if (!eff || normalizeSfxCompareKey(eff) !== normTarget) {
+      return sc;
+    }
+    matchedIndices.push(idx);
+
+    if (params.muteAutoSfx === true) {
+      return {
+        ...sc,
+        muteAutoSfx: true,
+        customSfx: null,
+        sfxLocked: true,
+      };
+    }
+
+    if (typeof params.volumeDb === 'number' && Number.isFinite(params.volumeDb)) {
+      const clampedDb = clampSceneSfxLevelDb(params.volumeDb);
+      if (sc.customSfx && sc.customSfx.path) {
+        return {
+          ...sc,
+          muteAutoSfx: undefined,
+          sfxVolumeDb: clampedDb,
+          sfxLocked: true,
+          customSfx: {
+            ...sc.customSfx,
+            volumeDb: clampedDb,
+          },
+        };
+      }
+      return {
+        ...sc,
+        muteAutoSfx: undefined,
+        sfxVolumeDb: clampedDb,
+        sfxLocked: true,
+      };
+    }
+
+    // Reset volume on matching scenes while preserving lock when explicitly requested
+    return {
+      ...sc,
+      sfxVolumeDb: null,
+      ...(sc.customSfx
+        ? {
+            customSfx: (() => {
+              const { volumeDb: _omit, ...rest } = sc.customSfx;
+              return rest;
+            })(),
+          }
+        : {}),
+    };
+  });
+
+  return {
+    scenes: nextScenes,
+    matchedIndices,
+    matchedCount: matchedIndices.length,
+  };
 }
 
 function sceneHasVisualOrAtmosphereLightning(sc: TimelineScene): boolean {
@@ -87,12 +239,18 @@ function sceneHasVisualOrAtmosphereLightning(sc: TimelineScene): boolean {
 export function generateAutoSfxTrack(
   scenes: TimelineScene[],
   chapterTitles: ChapterTitleEntry[],
-  studioFlow: Pick<StudioFlowSettings, 'sfxVolumeDb'>
+  studioFlow: Pick<StudioFlowSettings, 'sfxVolumeDb'>,
+  userSfxDefaults?: Record<string, number>
 ): SfxEvent[] {
   const baseDb =
     typeof studioFlow?.sfxVolumeDb === 'number' && Number.isFinite(studioFlow.sfxVolumeDb)
       ? studioFlow.sfxVolumeDb
       : -20;
+
+  const resolveDb = (file: string, fallbackDb: number): number => {
+    const userPref = resolveUserDefaultDbForSfxFile(userSfxDefaults, file);
+    return userPref !== undefined ? userPref : clampVolumeDb(fallbackDb);
+  };
 
   const primaryCandidates: CandidateSfx[] = [];
 
@@ -103,7 +261,7 @@ export function generateAutoSfxTrack(
     primaryCandidates.push({
       atSec,
       file: 'chapter_whoosh.wav',
-      volumeDb: clampVolumeDb(baseDb),
+      volumeDb: resolveDb('chapter_whoosh.wav', baseDb),
       label: `Bölüm Geçişi: ${ch.title}`,
       priority: 1,
     });
@@ -118,7 +276,7 @@ export function generateAutoSfxTrack(
         primaryCandidates.push({
           atSec: thunderAt,
           file: 'thunder_crack_rumble.mp3',
-          volumeDb: clampVolumeDb(baseDb + 1),
+          volumeDb: resolveDb('thunder_crack_rumble.mp3', baseDb + 1),
           label: `Şimşek & Gök Gürültüsü (#${sc.orderNumber})`,
           priority: 2,
         });
@@ -134,7 +292,7 @@ export function generateAutoSfxTrack(
       primaryCandidates.push({
         atSec: round2(Math.max(0, sc.startSec + 0.9)),
         file: 'marker_highlight.wav',
-        volumeDb: clampVolumeDb(baseDb + 2),
+        volumeDb: resolveDb('marker_highlight.wav', baseDb + 2),
         label: `Fosforlu Vurgu (#${sc.orderNumber})`,
         priority: 2,
       });
@@ -142,7 +300,7 @@ export function generateAutoSfxTrack(
       primaryCandidates.push({
         atSec: round2(Math.max(0, sc.startSec + 0.4)),
         file: 'map_chime.wav',
-        volumeDb: clampVolumeDb(baseDb),
+        volumeDb: resolveDb('map_chime.wav', baseDb),
         label: `Harita Rotası (#${sc.orderNumber})`,
         priority: 2,
       });
@@ -150,7 +308,7 @@ export function generateAutoSfxTrack(
       primaryCandidates.push({
         atSec: round2(Math.max(0, sc.startSec + 0.3)),
         file: 'chart_tick.wav',
-        volumeDb: clampVolumeDb(baseDb),
+        volumeDb: resolveDb('chart_tick.wav', baseDb),
         label: `${tpl === 'data_chart' ? 'Veri Grafiği' : 'Zaman Çizelgesi'} (#${sc.orderNumber})`,
         priority: 2,
       });
@@ -158,7 +316,7 @@ export function generateAutoSfxTrack(
       primaryCandidates.push({
         atSec: round2(Math.max(0, sc.startSec + 0.3)),
         file: 'chart_tick.wav',
-        volumeDb: clampVolumeDb(baseDb),
+        volumeDb: resolveDb('chart_tick.wav', baseDb),
         label: `Özel Animasyon (#${sc.orderNumber})`,
         priority: 2,
       });
@@ -203,7 +361,7 @@ export function generateAutoSfxTrack(
     placed.push({
       atSec,
       file: 'scene_swell.wav',
-      volumeDb: clampVolumeDb(baseDb - 3),
+      volumeDb: resolveDb('scene_swell.wav', baseDb - 3),
       label: `Sahne Geçişi (#${scenes[i].orderNumber})`,
       priority: 3,
     });

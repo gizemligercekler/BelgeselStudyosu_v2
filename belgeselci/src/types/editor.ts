@@ -1,10 +1,21 @@
-import type { MotionThemeId, MotionThemePalette } from '../../server/motionThemes';
-export type { MotionThemeId, MotionThemePalette };
+import type {
+  CulturalMotifId,
+  CulturalMotifMeta,
+  MotionThemeId,
+  MotionThemePalette,
+} from '../../server/motionThemes';
+export type { CulturalMotifId, CulturalMotifMeta, MotionThemeId, MotionThemePalette };
 export {
+  CULTURAL_MOTIFS,
+  CULTURAL_MOTIF_IDS,
+  DEFAULT_CULTURAL_MOTIF_ID,
   DEFAULT_MOTION_THEME_ID,
   MOTION_THEMES,
   MOTION_THEME_IDS,
+  isValidCulturalMotifId,
   isValidMotionThemeId,
+  normalizeCulturalMotifOrUndefined,
+  resolveCulturalMotif,
   resolveMotionTheme,
   suggestMotionThemeForProject,
 } from '../../server/motionThemes';
@@ -281,6 +292,8 @@ export interface BrandPackagingConfig {
   motionThemeId?: MotionThemeId;
   /** v4.9.9: Proje bazlı 6 sinematik color grading teması (varsayılan: 'neutral', proje-izole brand_config.json) */
   visualMoodPreset?: VisualMoodPreset;
+  /** v5.0.1: Proje bazlı kültürel mimari motif ('classic' | 'mesopotamian' | 'islamic_arabesque' | 'levant_hebraic') */
+  culturalMotif?: CulturalMotifId;
 }
 
 export const DEFAULT_BRAND_PACKAGING: BrandPackagingConfig = {
@@ -722,6 +735,7 @@ export interface AutoSfxPlanPreviewItem {
   relPath?: string;
   fileName?: string;
   matchedTerm?: string;
+  defaultVolumeDb?: number;
   blockedByDepictionShield?: boolean;
   blockedReason?: string;
 }
@@ -851,6 +865,7 @@ export interface PersistedSession {
   sfxTrack?: SfxEvent[];
   motionThemeId?: MotionThemeId;
   visualMoodPreset?: VisualMoodPreset;
+  culturalMotif?: CulturalMotifId;
   settings: EditorSettings;
 }
 

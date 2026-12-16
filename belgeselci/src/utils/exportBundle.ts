@@ -7,7 +7,9 @@ import {
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
   CinemaActorConfig,
+  CulturalMotifId,
   DEFAULT_CHAPTER_TITLE_STYLE,
+  normalizeCulturalMotifOrUndefined,
   DEFAULT_SUBTITLE_STYLE,
   FIXED_DISSOLVE_SEC,
   KineticSubtitleMode,
@@ -76,6 +78,7 @@ export interface ExportTimelinePayload {
   enableMicroSfx?: boolean;
   motionThemeId?: string;
   visualMoodPreset?: VisualMoodPreset;
+  culturalMotif?: CulturalMotifId;
   scenes: Array<{
     id?: string;
     orderNumber: number;
@@ -323,7 +326,8 @@ export function buildTimelineJson(
   ambienceAudioEnabled = true,
   enableMicroSfx = true,
   motionThemeId?: string,
-  visualMoodPreset?: VisualMoodPreset
+  visualMoodPreset?: VisualMoodPreset,
+  culturalMotif?: CulturalMotifId
 ): ExportTimelinePayload {
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -469,6 +473,9 @@ export function buildTimelineJson(
     ...(motionThemeId ? { motionThemeId } : {}),
     ...(normalizeVisualMoodPresetOrUndefined(visualMoodPreset)
       ? { visualMoodPreset: normalizeVisualMoodPresetOrUndefined(visualMoodPreset) }
+      : {}),
+    ...(normalizeCulturalMotifOrUndefined(culturalMotif)
+      ? { culturalMotif: normalizeCulturalMotifOrUndefined(culturalMotif) }
       : {}),
     audioFile: audioFileName,
     totalAudioDuration,

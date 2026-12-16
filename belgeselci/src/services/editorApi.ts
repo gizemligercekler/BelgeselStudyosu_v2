@@ -11,6 +11,8 @@ import {
   CameraMotionType,
   ChapterTitleEntry,
   clampChapterSilenceThresholdSec,
+  CulturalMotifId,
+  CulturalMotifMeta,
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
@@ -3390,6 +3392,7 @@ export interface LoadProjectTimelineResponse {
   hasServerAudio?: boolean;
   motionThemeId?: MotionThemeId;
   visualMoodPreset?: VisualMoodPreset;
+  culturalMotif?: CulturalMotifId;
   selectiveSubtitles?: DialogueSubtitleEntry[];
   dialogueSubtitles?: DialogueSubtitleEntry[];
   hasDiskSubtitlesSrt?: boolean;
@@ -3490,6 +3493,36 @@ export async function saveProjectVisualMoodApi(
       body: JSON.stringify({ visualMoodPreset }),
     },
     'Proje görsel ruh halini kaydetme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export interface SaveProjectCulturalMotifResponse {
+  ok: boolean;
+  projectSlug: string;
+  culturalMotif: CulturalMotifId;
+  motif: CulturalMotifMeta;
+  updatedTimeline: boolean;
+  templateMotionSceneIds: string[];
+  allMotionSceneIds?: string[];
+  customHtmlRethemedCount?: number;
+}
+
+export async function saveProjectCulturalMotifApi(
+  projectSlug: string,
+  culturalMotif: CulturalMotifId
+): Promise<SaveProjectCulturalMotifResponse> {
+  const result = await runSingleFetch<SaveProjectCulturalMotifResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/cultural-motif`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ culturalMotif }),
+    },
+    'Proje kültürel motifini kaydetme'
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);
@@ -4319,6 +4352,46 @@ export async function fetchSfxLibraryItems(): Promise<SfxLibraryListResponse> {
 
 export function getSfxPreviewUrl(relPath: string): string {
   return `/api/sfx-preview?path=${encodeURIComponent(relPath)}`;
+}
+
+export async function fetchUserSfxDefaults(): Promise<Record<string, number>> {
+  const result = await runSingleFetch<{ ok: boolean; defaults?: Record<string, number> }>(
+    '/api/sfx/user-defaults',
+    { method: 'GET' },
+    'Kullanıcı SFX varsayılanları',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    return {};
+  }
+  return result.data?.defaults && typeof result.data.defaults === 'object'
+    ? result.data.defaults
+    : {};
+}
+
+export async function saveUserSfxDefault(
+  relPath: string,
+  volumeDb: number | null
+): Promise<{ ok: boolean; key: string; volumeDb: number | null; defaults: Record<string, number> }> {
+  const result = await runSingleFetch<{
+    ok: boolean;
+    key: string;
+    volumeDb: number | null;
+    defaults: Record<string, number>;
+  }>(
+    '/api/sfx/user-defaults',
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: relPath, volumeDb }),
+    },
+    'Kullanıcı SFX varsayılanı kaydetme'
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
 }
 
 export async function fetchAutoSfxPlanPreview(

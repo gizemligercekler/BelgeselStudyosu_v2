@@ -11,6 +11,41 @@ import re
 from typing import Any
 
 DEFAULT_MOTION_THEME_ID = "gold_obsidian"
+DEFAULT_CULTURAL_MOTIF_ID = "classic"
+
+CULTURAL_MOTIF_IDS: tuple[str, ...] = (
+    "classic",
+    "mesopotamian",
+    "islamic_arabesque",
+    "levant_hebraic",
+)
+
+CULTURAL_MOTIFS: dict[str, dict[str, str]] = {
+    "classic": {
+        "id": "classic",
+        "nameTr": "Klasik Editoryal",
+        "shortLabelTr": "Klasik",
+        "hintTr": "Sade düz çizgi, 0 motif katmanı",
+    },
+    "mesopotamian": {
+        "id": "mesopotamian",
+        "nameTr": "Mezopotamya / Sümer",
+        "shortLabelTr": "Mezopotamya",
+        "hintTr": "1px ziggurat köşeler + 8-yapraklı İştar rozeti + çivi yazısı ritmi",
+    },
+    "islamic_arabesque": {
+        "id": "islamic_arabesque",
+        "nameTr": "İslami / Arap Geometrisi",
+        "shortLabelTr": "İslami Geometri",
+        "hintTr": "8-köşeli Selçuklu yıldız düğümü + ince geometrik köşe süsleri",
+    },
+    "levant_hebraic": {
+        "id": "levant_hebraic",
+        "nameTr": "Antik Levant / İbrani",
+        "shortLabelTr": "Antik Levant",
+        "hintTr": "Antik taş/parşömen köşe kilitleri + zeytin dalı / nar çizgisel ayırıcıları",
+    },
+}
 
 MOTION_THEMES: dict[str, dict[str, str]] = {
     "gold_obsidian": {
@@ -178,6 +213,17 @@ def resolve_motion_theme(theme_id: Any = None, fallback_id: str = DEFAULT_MOTION
     if clean in MOTION_THEMES:
         return dict(MOTION_THEMES[clean])
     return dict(MOTION_THEMES.get(fallback_id, MOTION_THEMES[DEFAULT_MOTION_THEME_ID]))
+
+
+def is_valid_cultural_motif_id(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in CULTURAL_MOTIFS
+
+
+def resolve_cultural_motif(motif_id: Any = None) -> dict[str, str]:
+    clean = str(motif_id or "").strip().lower()
+    if clean in CULTURAL_MOTIFS:
+        return dict(CULTURAL_MOTIFS[clean])
+    return dict(CULTURAL_MOTIFS[DEFAULT_CULTURAL_MOTIF_ID])
 
 
 def suggest_motion_theme_for_project(title: str = "", topic: str = "", era: str = "") -> str:
@@ -453,14 +499,141 @@ _JS_CONCAT_BLUR_RE = re.compile(
 )
 
 _EXISTING_THEME_STYLE_RE = re.compile(
-    r"<style\b[^>]*(?:id=[\"']cinema-theme-override[\"']|data-motion-theme=[\"']1[\"'])[^>]*>[\s\S]*?</style>\s*",
+    r"\n?<style\b[^>]*(?:id=[\"']cinema-theme-override[\"']|data-motion-theme=[\"']1[\"'])[^>]*>[\s\S]*?</style>\s*",
     flags=re.IGNORECASE,
 )
 
 _EXISTING_V498_HOLD_SCRIPT_RE = re.compile(
-    r"<script\b[^>]*id=[\"']cinema-v498-flat-hold[\"'][^>]*>[\s\S]*?</script>\s*",
+    r"\n?<script\b[^>]*id=[\"']cinema-v498-flat-hold[\"'][^>]*>[\s\S]*?</script>\s*",
     flags=re.IGNORECASE,
 )
+
+_EXISTING_CULTURAL_MOTIF_RE = re.compile(
+    r"\n?<div\b[^>]*id=[\"']cinema-cultural-motif[\"'][^>]*>[\s\S]*?</div>[ \t]*\n?",
+    flags=re.IGNORECASE,
+)
+
+
+def build_cultural_motif_overlay_html(motif_id: Any = None, theme_id: Any = None) -> str:
+    """
+    Belgesel Stüdyosu v5.0.1 — Aristocratic low-opacity (0.18-0.20) architectural hairline SVG
+    overlay for `custom_html` scenes. Returns empty string for `'classic'`.
+    Strictly positioned along the outer 18-46px perimeter & top/bottom hairline dividers so
+    foreground editorial typography is NEVER obscured.
+    """
+    motif = resolve_cultural_motif(motif_id)
+    mid = motif["id"]
+    if mid == "classic":
+        return ""
+    pal = resolve_motion_theme(theme_id)
+    stroke_col = f"var(--theme-accent, {pal['accent']})"
+    stroke_col2 = f"var(--theme-accent-2, {pal['accent2']})"
+
+    if mid == "mesopotamian":
+        # 1px stepped ziggurat corner brackets + 8-petal Ishtar rosette dividers + subtle cuneiform ticks
+        cuneiform_ticks = "".join(
+            f'<path d="M{x} 24 l4 -2.5 l-4 -2.5 z M{x} 1056 l4 -2.5 l-4 -2.5 z" fill="{stroke_col}" opacity="0.48"/>'
+            for x in range(180, 880, 96)
+        ) + "".join(
+            f'<path d="M{x} 24 l-4 -2.5 l4 -2.5 z M{x} 1056 l-4 -2.5 l4 -2.5 z" fill="{stroke_col}" opacity="0.48"/>'
+            for x in range(1040, 1741, 96)
+        )
+        rosette = (
+            '<g transform="translate(960,24)">'
+            f'<circle r="11" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<circle r="3.2" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M0 -11 L2.4 -3.2 L11 0 L2.4 3.2 L0 11 L-2.4 3.2 L-11 0 L-2.4 -3.2 Z" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M-7.8 -7.8 L-2.1 -2.1 M7.8 -7.8 L2.1 -2.1 M7.8 7.8 L2.1 2.1 M-7.8 7.8 L-2.1 2.1" stroke="{stroke_col}" stroke-width="1"/>'
+            "</g>"
+            '<g transform="translate(960,1056)">'
+            f'<circle r="11" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<circle r="3.2" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M0 -11 L2.4 -3.2 L11 0 L2.4 3.2 L0 11 L-2.4 3.2 L-11 0 L-2.4 -3.2 Z" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M-7.8 -7.8 L-2.1 -2.1 M7.8 -7.8 L2.1 -2.1 M7.8 7.8 L2.1 2.1 M-7.8 7.8 L-2.1 2.1" stroke="{stroke_col}" stroke-width="1"/>'
+            "</g>"
+        )
+        inner_svg = (
+            # 4 stepped ziggurat corners (1px hairline)
+            f'<path d="M24 92 V46 H46 V24 H92 M34 80 V54 H54 V34 H80" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M1896 92 V46 H1874 V24 H1828 M1886 80 V54 H1866 V34 H1840" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M24 988 V1034 H46 V1056 H92 M34 1000 V1026 H54 V1046 H80" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M1896 988 V1034 H1874 V1056 H1828 M1886 1000 V1026 H1866 V1046 H1840" stroke="{stroke_col}" stroke-width="1"/>'
+            # Top & bottom hairline rules broken cleanly for Ishtar rosettes
+            f'<path d="M108 24 H938 M982 24 H1812 M108 1056 H938 M982 1056 H1812" stroke="{stroke_col}" stroke-width="1" opacity="0.65"/>'
+            + rosette
+            + cuneiform_ticks
+        )
+        opacity_val = "0.20"
+    elif mid == "islamic_arabesque":
+        # Refined 8-pointed Seljuk star-knot dividers + interlaced geometric corner brackets
+        star_knot = (
+            '<g transform="translate(960,24)">'
+            f'<rect x="-8.5" y="-8.5" width="17" height="17" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<rect x="-8.5" y="-8.5" width="17" height="17" transform="rotate(45)" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<circle r="3.5" stroke="{stroke_col2}" stroke-width="1"/>'
+            "</g>"
+            '<g transform="translate(960,1056)">'
+            f'<rect x="-8.5" y="-8.5" width="17" height="17" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<rect x="-8.5" y="-8.5" width="17" height="17" transform="rotate(45)" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<circle r="3.5" stroke="{stroke_col2}" stroke-width="1"/>'
+            "</g>"
+        )
+        corner_star = (
+            f'<path d="M24 88 V34 L34 24 H88 M32 72 V42 L42 32 H72" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<polygon points="44,44 50,38 56,44 50,50" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M1896 88 V34 L1886 24 H1832 M1888 72 V42 L1878 32 H1848" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<polygon points="1876,44 1870,38 1864,44 1870,50" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M24 992 V1046 L34 1056 H88 M32 1008 V1038 L42 1048 H72" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<polygon points="44,1036 50,1030 56,1036 50,1042" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M1896 992 V1046 L1886 1056 H1832 M1888 1008 V1038 L1878 1048 H1848" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<polygon points="1876,1036 1870,1030 1864,1036 1870,1042" stroke="{stroke_col2}" stroke-width="1"/>'
+        )
+        inner_svg = (
+            corner_star
+            + f'<path d="M104 24 H934 M986 24 H1816 M104 1056 H934 M986 1056 H1816" stroke="{stroke_col}" stroke-width="1" opacity="0.65"/>'
+            + f'<path d="M24 104 V976 M1896 104 V976" stroke="{stroke_col}" stroke-width="1" opacity="0.34"/>'
+            + star_knot
+        )
+        opacity_val = "0.20"
+    else:  # levant_hebraic
+        # Ancient stone/parchment notched corner keystones + olive-branch / pomegranate linear dividers
+        olive_divider = (
+            '<g transform="translate(960,24)">'
+            # Stylized central pomegranate emblem + twin olive sprigs
+            f'<circle r="6.5" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M-3.5 -6.5 L-1.5 -10.5 L0 -7.5 L1.5 -10.5 L3.5 -6.5" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M-14 0 Q-34 -1 -58 0 M-22 0 Q-28 -7 -36 -5 Q-29 0 -22 0 M-34 0 Q-40 7 -48 5 Q-41 0 -34 0 M-46 0 Q-52 -6 -58 -4" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M14 0 Q34 -1 58 0 M22 0 Q28 -7 36 -5 Q29 0 22 0 M34 0 Q40 7 48 5 Q41 0 34 0 M46 0 Q52 -6 58 -4" stroke="{stroke_col}" stroke-width="1"/>'
+            "</g>"
+            '<g transform="translate(960,1056)">'
+            f'<circle r="6.5" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M-3.5 6.5 L-1.5 10.5 L0 7.5 L1.5 10.5 L3.5 6.5" stroke="{stroke_col2}" stroke-width="1"/>'
+            f'<path d="M-14 0 Q-34 1 -58 0 M-22 0 Q-28 -7 -36 -5 Q-29 0 -22 0 M-34 0 Q-40 7 -48 5 Q-41 0 -34 0 M-46 0 Q-52 -6 -58 -4" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M14 0 Q34 1 58 0 M22 0 Q28 -7 36 -5 Q29 0 22 0 M34 0 Q40 7 48 5 Q41 0 34 0 M46 0 Q52 -6 58 -4" stroke="{stroke_col}" stroke-width="1"/>'
+            "</g>"
+        )
+        keystones = (
+            f'<path d="M24 86 V24 H86 M24 44 H44 V24 M34 74 V34 H74" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M1896 86 V24 H1834 M1896 44 H1876 V24 M1886 74 V34 H1846" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M24 994 V1056 H86 M24 1036 H44 V1056 M34 1006 V1046 H74" stroke="{stroke_col}" stroke-width="1"/>'
+            f'<path d="M1896 994 V1056 H1834 M1896 1036 H1876 V1056 M1886 1006 V1046 H1846" stroke="{stroke_col}" stroke-width="1"/>'
+        )
+        inner_svg = (
+            keystones
+            + f'<path d="M102 24 H890 M1030 24 H1818 M102 1056 H890 M1030 1056 H1818" stroke="{stroke_col}" stroke-width="1" opacity="0.62"/>'
+            + olive_divider
+        )
+        opacity_val = "0.20"
+
+    return (
+        f'<div id="cinema-cultural-motif" data-cultural-motif="{mid}" aria-hidden="true" '
+        f'style="position:fixed;inset:0;pointer-events:none;z-index:2;overflow:hidden;opacity:{opacity_val};">'
+        '<svg viewBox="0 0 1920 1080" width="1920" height="1080" fill="none" '
+        'preserveAspectRatio="none" style="display:block;width:100%;height:100%;">'
+        f"{inner_svg}"
+        "</svg>"
+        "</div>"
+    )
 
 _V498_FLAT_HOLD_SCRIPT = """<script id="cinema-v498-flat-hold" data-v498-flat-2d="1">
 (function(){
@@ -817,17 +990,13 @@ def retheme_and_sharpen_custom_html(
     theme_id: Any = None,
     *,
     template_name: str = "",
+    cultural_motif: Any = None,
 ) -> str:
     """
-    Belgesel Stüdyosu v4.9.8 — 0-LLM deterministic Broadcast Theme + Flat 2D (0deg) + 0px Sharpness
-    + Anti-Dead-Frame converter for custom_html scenes.
+    Belgesel Stüdyosu v5.0.1 — 0-LLM deterministic Broadcast Theme + Flat 2D (0deg) + 0px Sharpness
+    + Anti-Dead-Frame + Cultural Architectural Motif converter for custom_html scenes.
     - Strictly leaves brand_intro.html / brand_outro.html / youtube_cta_overlay.html completely untouched.
-    - Remaps hardcoded legacy gold/amber & dark navy/obsidian hex + rgba() colors to the selected broadcast theme
-      (preserving readable light ink colors like #F4EEE1 / #F8FAFC and DOM structure).
-    - Supports clean round-trip switching across all 5 broadcast themes in a single pass.
-    - Flattens ALL perspective/rotateX/rotateY/rotateZ/skew warps to flat 2D (0deg) and zeroes ALL
-      non-backdrop filter: blur(>0px) declarations and dynamic JS blur interpolations to 0px.
-    - Injects/replaces `<style id="cinema-theme-override">` and `<script id="cinema-v498-flat-hold">`.
+    - Idempotently injects/replaces `<div id="cinema-cultural-motif">` (removed when `cultural_motif='classic'`).
     """
     if not html_text or not isinstance(html_text, str):
         return html_text
@@ -836,14 +1005,16 @@ def retheme_and_sharpen_custom_html(
 
     pal = resolve_motion_theme(theme_id)
     target_id = pal["id"]
+    resolved_motif_id = resolve_cultural_motif(cultural_motif)["id"]
     accent_rgb = _hex_to_rgb_csv(pal["accent"])
     glow_rgb = _hex_to_rgb_csv(pal["glow"])
     bg_rgb = _hex_to_rgb_csv(pal["bg"])
     surface_rgb = _hex_to_rgb_csv(pal["surface"])
 
-    # Remove any previous injected override block before remapping so theme switches stay clean & idempotent
+    # Remove any previous injected override / motif blocks before remapping so switches stay 100% idempotent
     out = _EXISTING_THEME_STYLE_RE.sub("", html_text)
     out = _EXISTING_V498_HOLD_SCRIPT_RE.sub("", out)
+    out = _EXISTING_CULTURAL_MOTIF_RE.sub("", out)
 
     # Build single-pass hex & rgb lookup tables
     hex_map: dict[str, str] = {}
@@ -945,6 +1116,15 @@ def retheme_and_sharpen_custom_html(
             out = out[: body_open.start()] + "\n" + override_style + "\n" + out[body_open.start() :]
         else:
             out = override_style + "\n" + out
+
+    # v5.0.1: Inject idempotent architectural cultural motif overlay (classic => none; brand templates already returned early)
+    motif_html = build_cultural_motif_overlay_html(resolved_motif_id, target_id)
+    if motif_html:
+        body_open = re.search(r"<body\b[^>]*>", out, flags=re.IGNORECASE)
+        if body_open:
+            out = out[: body_open.end()] + "\n" + motif_html + "\n" + out[body_open.end() :]
+        else:
+            out = motif_html + "\n" + out
 
     return out
 

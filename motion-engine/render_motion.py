@@ -516,9 +516,11 @@ REPO_ROOT = ENGINE_DIR.parent
 if str(ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ENGINE_DIR))
 from motion_themes import (  # noqa: E402
+    DEFAULT_CULTURAL_MOTIF_ID,
     DEFAULT_MOTION_THEME_ID,
     MOTION_THEMES,
     build_motion_theme_css,
+    resolve_cultural_motif,
     resolve_motion_theme,
     retheme_and_sharpen_custom_html,
     suggest_motion_theme_for_project,
@@ -2306,6 +2308,9 @@ def _render_html_to_mp4_core(
         is_v5_template_file = html_path.parent.resolve() == CINEMA_V5_TEMPLATES_DIR.resolve()
         needs_inline_actors = is_custom_html or is_v5_template_file or html_path.name.lower() in inline_actor_templates
         effective_theme_id = theme_id or str(payload.get("motionThemeId") or payload.get("themeId") or "").strip() or DEFAULT_MOTION_THEME_ID
+        effective_cultural_motif = resolve_cultural_motif(
+            payload.get("culturalMotif") or payload.get("cultural_motif") or DEFAULT_CULTURAL_MOTIF_ID
+        )["id"]
         if needs_inline_actors:
             raw_html = html_path.read_text(encoding="utf-8-sig")
             if "{{SCENE_IMAGE}}" in raw_html:
@@ -2322,6 +2327,7 @@ def _render_html_to_mp4_core(
                     raw_html,
                     theme_id=effective_theme_id,
                     template_name=html_path.name,
+                    cultural_motif=effective_cultural_motif,
                 )
             injected_html = inject_cinema_actors_inline(raw_html)
             injected_html = inject_cinema_v5_inline(
@@ -2871,9 +2877,16 @@ def run_batch_mode(args: argparse.Namespace) -> int:
             str(era_anchor.get("eraName") or era_anchor.get("period") or timeline.get("era") or ""),
         )
 
+    project_cultural_motif = resolve_cultural_motif(
+        timeline.get("culturalMotif")
+        or brand_pkg.get("culturalMotif")
+        or studio_flow.get("culturalMotif")
+        or DEFAULT_CULTURAL_MOTIF_ID
+    )["id"]
+
     safe_log(
         "INFO",
-        f"Found {len(targets)} motion_graphic scene(s) to process in {project_dir.name} (theme={project_theme_id}).",
+        f"Found {len(targets)} motion_graphic scene(s) to process in {project_dir.name} (theme={project_theme_id}, motif={project_cultural_motif}).",
     )
 
     rendered_count = 0
@@ -2901,6 +2914,8 @@ def run_batch_mode(args: argparse.Namespace) -> int:
                     or data.get("themeId")
                     or project_theme_id
                 )["id"]
+                if not data.get("culturalMotif"):
+                    data["culturalMotif"] = project_cultural_motif
                 # v4.0-A: Auto-recover scene's own real image if template expects an image and data.imagePath is empty
                 if not data.get("imagePath") and not data.get("backgroundImage"):
                     for img_cand_key in ("motionBackdropImagePath", "backdropImagePath", "imagePath", "filename"):

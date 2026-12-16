@@ -11301,6 +11301,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
             total_timeline_sec=est_total_timeline_sec_sfx,
             occupied_global_times=occupied_for_micro,
             probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
+            sfx_root=effective_sfx_library_dir,
         )
         if micro_sfx_events:
             all_real_sfx_events.extend(micro_sfx_events)
@@ -11329,6 +11330,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
             total_timeline_sec=est_total_timeline_sec_sfx,
             overridden_scene_indices=custom_sfx_scene_indices,
             probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
+            sfx_root=effective_sfx_library_dir,
         )
         if event_sfx_events:
             all_real_sfx_events.extend(event_sfx_events)

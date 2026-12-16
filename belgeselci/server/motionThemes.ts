@@ -13,6 +13,77 @@ export type MotionThemeId =
   | 'emerald_papyrus'
   | 'royal_copper';
 
+export type CulturalMotifId =
+  | 'classic'
+  | 'mesopotamian'
+  | 'islamic_arabesque'
+  | 'levant_hebraic';
+
+export interface CulturalMotifMeta {
+  id: CulturalMotifId;
+  nameTr: string;
+  shortLabelTr: string;
+  hintTr: string;
+}
+
+export const DEFAULT_CULTURAL_MOTIF_ID: CulturalMotifId = 'classic';
+
+export const CULTURAL_MOTIF_IDS: readonly CulturalMotifId[] = [
+  'classic',
+  'mesopotamian',
+  'islamic_arabesque',
+  'levant_hebraic',
+] as const;
+
+export const CULTURAL_MOTIFS: Readonly<Record<CulturalMotifId, CulturalMotifMeta>> = {
+  classic: {
+    id: 'classic',
+    nameTr: 'Klasik Editoryal',
+    shortLabelTr: 'Klasik',
+    hintTr: 'Sade düz çizgi, 0 motif katmanı',
+  },
+  mesopotamian: {
+    id: 'mesopotamian',
+    nameTr: 'Mezopotamya / Sümer',
+    shortLabelTr: 'Mezopotamya',
+    hintTr: '1px ziggurat köşeler + 8-yapraklı İştar rozeti + çivi yazısı ritmi',
+  },
+  islamic_arabesque: {
+    id: 'islamic_arabesque',
+    nameTr: 'İslami / Arap Geometrisi',
+    shortLabelTr: 'İslami Geometri',
+    hintTr: '8-köşeli Selçuklu yıldız düğümü + ince geometrik köşe süsleri',
+  },
+  levant_hebraic: {
+    id: 'levant_hebraic',
+    nameTr: 'Antik Levant / İbrani',
+    shortLabelTr: 'Antik Levant',
+    hintTr: 'Antik taş/parşömen köşe kilitleri + zeytin dalı / nar çizgisel ayırıcıları',
+  },
+};
+
+export function isValidCulturalMotifId(value: unknown): value is CulturalMotifId {
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(CULTURAL_MOTIFS, value.trim().toLowerCase())
+  );
+}
+
+export function normalizeCulturalMotifOrUndefined(value: unknown): CulturalMotifId | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = value.trim().toLowerCase();
+  if (isValidCulturalMotifId(clean)) return clean;
+  return undefined;
+}
+
+export function resolveCulturalMotif(motifId?: string | null): CulturalMotifMeta {
+  const clean = String(motifId || '').trim().toLowerCase();
+  if (isValidCulturalMotifId(clean)) {
+    return CULTURAL_MOTIFS[clean];
+  }
+  return CULTURAL_MOTIFS[DEFAULT_CULTURAL_MOTIF_ID];
+}
+
 export interface MotionThemePalette {
   id: MotionThemeId;
   nameTr: string;
@@ -612,10 +683,125 @@ const AMBIENT_BLUR_EXEMPT_RE =
   /bg-photo|bg-layer|bg-blur|ambient|light-shaft|cv5-light-shaft|nebula|mist|fog|halo|orb/i;
 
 const EXISTING_THEME_STYLE_RE =
-  /<style\b[^>]*(?:id=["']cinema-theme-override["']|data-motion-theme=["']1["'])[^>]*>[\s\S]*?<\/style>\s*/gi;
+  /\n?<style\b[^>]*(?:id=["']cinema-theme-override["']|data-motion-theme=["']1["'])[^>]*>[\s\S]*?<\/style>\s*/gi;
 
 const EXISTING_V498_HOLD_SCRIPT_RE =
-  /<script\b[^>]*id=["']cinema-v498-flat-hold["'][^>]*>[\s\S]*?<\/script>\s*/gi;
+  /\n?<script\b[^>]*id=["']cinema-v498-flat-hold["'][^>]*>[\s\S]*?<\/script>\s*/gi;
+
+const EXISTING_CULTURAL_MOTIF_RE =
+  /\n?<div\b[^>]*id=["']cinema-cultural-motif["'][^>]*>[\s\S]*?<\/div>[ \t]*\n?/gi;
+
+/**
+ * Belgesel Stüdyosu v5.0.1 — Aristocratic low-opacity (0.18–0.20) inline SVG architectural
+ * frame/divider layer for `custom_html` scenes (1:1 mirror of `motion_themes.py`).
+ * Returns `""` for `'classic'`.
+ */
+export function buildCulturalMotifOverlayHtml(
+  motifId?: CulturalMotifId | string | null,
+  themeId?: MotionThemeId | string | null
+): string {
+  const motif = resolveCulturalMotif(motifId);
+  if (motif.id === 'classic') return '';
+  const pal = resolveMotionTheme(themeId);
+  const strokeCol = `var(--theme-accent, ${pal.accent})`;
+  const strokeCol2 = `var(--theme-accent-2, ${pal.accent2})`;
+
+  let innerSvg = '';
+  const opacityVal = '0.20';
+
+  if (motif.id === 'mesopotamian') {
+    const ticks: string[] = [];
+    for (let x = 180; x < 880; x += 96) {
+      ticks.push(
+        `<path d="M${x} 24 l4 -2.5 l-4 -2.5 z M${x} 1056 l4 -2.5 l-4 -2.5 z" fill="${strokeCol}" opacity="0.48"/>`
+      );
+    }
+    for (let x = 1040; x <= 1740; x += 96) {
+      ticks.push(
+        `<path d="M${x} 24 l-4 -2.5 l4 -2.5 z M${x} 1056 l-4 -2.5 l4 -2.5 z" fill="${strokeCol}" opacity="0.48"/>`
+      );
+    }
+    const rosette =
+      '<g transform="translate(960,24)">' +
+      `<circle r="11" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<circle r="3.2" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M0 -11 L2.4 -3.2 L11 0 L2.4 3.2 L0 11 L-2.4 3.2 L-11 0 L-2.4 -3.2 Z" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M-7.8 -7.8 L-2.1 -2.1 M7.8 -7.8 L2.1 -2.1 M7.8 7.8 L2.1 2.1 M-7.8 7.8 L-2.1 2.1" stroke="${strokeCol}" stroke-width="1"/>` +
+      '</g>' +
+      '<g transform="translate(960,1056)">' +
+      `<circle r="11" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<circle r="3.2" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M0 -11 L2.4 -3.2 L11 0 L2.4 3.2 L0 11 L-2.4 3.2 L-11 0 L-2.4 -3.2 Z" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M-7.8 -7.8 L-2.1 -2.1 M7.8 -7.8 L2.1 -2.1 M7.8 7.8 L2.1 2.1 M-7.8 7.8 L-2.1 2.1" stroke="${strokeCol}" stroke-width="1"/>` +
+      '</g>';
+    innerSvg =
+      `<path d="M24 92 V46 H46 V24 H92 M34 80 V54 H54 V34 H80" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M1896 92 V46 H1874 V24 H1828 M1886 80 V54 H1866 V34 H1840" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M24 988 V1034 H46 V1056 H92 M34 1000 V1026 H54 V1046 H80" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M1896 988 V1034 H1874 V1056 H1828 M1886 1000 V1026 H1866 V1046 H1840" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M108 24 H938 M982 24 H1812 M108 1056 H938 M982 1056 H1812" stroke="${strokeCol}" stroke-width="1" opacity="0.65"/>` +
+      rosette +
+      ticks.join('');
+  } else if (motif.id === 'islamic_arabesque') {
+    const starKnot =
+      '<g transform="translate(960,24)">' +
+      `<rect x="-8.5" y="-8.5" width="17" height="17" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<rect x="-8.5" y="-8.5" width="17" height="17" transform="rotate(45)" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<circle r="3.5" stroke="${strokeCol2}" stroke-width="1"/>` +
+      '</g>' +
+      '<g transform="translate(960,1056)">' +
+      `<rect x="-8.5" y="-8.5" width="17" height="17" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<rect x="-8.5" y="-8.5" width="17" height="17" transform="rotate(45)" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<circle r="3.5" stroke="${strokeCol2}" stroke-width="1"/>` +
+      '</g>';
+    const cornerStar =
+      `<path d="M24 88 V34 L34 24 H88 M32 72 V42 L42 32 H72" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<polygon points="44,44 50,38 56,44 50,50" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M1896 88 V34 L1886 24 H1832 M1888 72 V42 L1878 32 H1848" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<polygon points="1876,44 1870,38 1864,44 1870,50" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M24 992 V1046 L34 1056 H88 M32 1008 V1038 L42 1048 H72" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<polygon points="44,1036 50,1030 56,1036 50,1042" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M1896 992 V1046 L1886 1056 H1832 M1888 1008 V1038 L1878 1048 H1848" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<polygon points="1876,1036 1870,1030 1864,1036 1870,1042" stroke="${strokeCol2}" stroke-width="1"/>`;
+    innerSvg =
+      cornerStar +
+      `<path d="M104 24 H934 M986 24 H1816 M104 1056 H934 M986 1056 H1816" stroke="${strokeCol}" stroke-width="1" opacity="0.65"/>` +
+      `<path d="M24 104 V976 M1896 104 V976" stroke="${strokeCol}" stroke-width="1" opacity="0.34"/>` +
+      starKnot;
+  } else {
+    // levant_hebraic
+    const oliveDivider =
+      '<g transform="translate(960,24)">' +
+      `<circle r="6.5" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M-3.5 -6.5 L-1.5 -10.5 L0 -7.5 L1.5 -10.5 L3.5 -6.5" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M-14 0 Q-34 -1 -58 0 M-22 0 Q-28 -7 -36 -5 Q-29 0 -22 0 M-34 0 Q-40 7 -48 5 Q-41 0 -34 0 M-46 0 Q-52 -6 -58 -4" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M14 0 Q34 -1 58 0 M22 0 Q28 -7 36 -5 Q29 0 22 0 M34 0 Q40 7 48 5 Q41 0 34 0 M46 0 Q52 -6 58 -4" stroke="${strokeCol}" stroke-width="1"/>` +
+      '</g>' +
+      '<g transform="translate(960,1056)">' +
+      `<circle r="6.5" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M-3.5 6.5 L-1.5 10.5 L0 7.5 L1.5 10.5 L3.5 6.5" stroke="${strokeCol2}" stroke-width="1"/>` +
+      `<path d="M-14 0 Q-34 1 -58 0 M-22 0 Q-28 -7 -36 -5 Q-29 0 -22 0 M-34 0 Q-40 7 -48 5 Q-41 0 -34 0 M-46 0 Q-52 -6 -58 -4" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M14 0 Q34 1 58 0 M22 0 Q28 -7 36 -5 Q29 0 22 0 M34 0 Q40 7 48 5 Q41 0 34 0 M46 0 Q52 -6 58 -4" stroke="${strokeCol}" stroke-width="1"/>` +
+      '</g>';
+    const keystones =
+      `<path d="M24 86 V24 H86 M24 44 H44 V24 M34 74 V34 H74" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M1896 86 V24 H1834 M1896 44 H1876 V24 M1886 74 V34 H1846" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M24 994 V1056 H86 M24 1036 H44 V1056 M34 1006 V1046 H74" stroke="${strokeCol}" stroke-width="1"/>` +
+      `<path d="M1896 994 V1056 H1834 M1896 1036 H1876 V1056 M1886 1006 V1046 H1846" stroke="${strokeCol}" stroke-width="1"/>`;
+    innerSvg =
+      keystones +
+      `<path d="M102 24 H890 M1030 24 H1818 M102 1056 H890 M1030 1056 H1818" stroke="${strokeCol}" stroke-width="1" opacity="0.62"/>` +
+      oliveDivider;
+  }
+
+  return (
+    `<div id="cinema-cultural-motif" data-cultural-motif="${motif.id}" aria-hidden="true" ` +
+    `style="position:fixed;inset:0;pointer-events:none;z-index:2;overflow:hidden;opacity:${opacityVal};">` +
+    `<svg viewBox="0 0 1920 1080" width="1920" height="1080" fill="none" ` +
+    `preserveAspectRatio="none" style="display:block;width:100%;height:100%;">${innerSvg}</svg>` +
+    `</div>`
+  );
+}
 
 const V498_FLAT_HOLD_SCRIPT = `<script id="cinema-v498-flat-hold" data-v498-flat-2d="1">
 (function(){
@@ -942,13 +1128,15 @@ function preventEarlyFadeoutExit(htmlText: string): string {
 export function rethemeAndSharpenCustomHtml(
   htmlText: string,
   themeId?: MotionThemeId | string | null,
-  templateName = ''
+  templateName = '',
+  culturalMotif?: CulturalMotifId | string | null
 ): string {
   if (!htmlText || typeof htmlText !== 'string') return htmlText;
   if (isProtectedBrandHtml(htmlText, templateName)) return htmlText;
 
   const pal = resolveMotionTheme(themeId);
   const targetId = pal.id;
+  const resolvedMotifId = resolveCulturalMotif(culturalMotif).id;
   const accentRgb = hexToRgbCsv(pal.accent);
   const glowRgb = hexToRgbCsv(pal.glow);
   const bgRgb = hexToRgbCsv(pal.bg);
@@ -956,7 +1144,8 @@ export function rethemeAndSharpenCustomHtml(
 
   let out = htmlText
     .replace(EXISTING_THEME_STYLE_RE, '')
-    .replace(EXISTING_V498_HOLD_SCRIPT_RE, '');
+    .replace(EXISTING_V498_HOLD_SCRIPT_RE, '')
+    .replace(EXISTING_CULTURAL_MOTIF_RE, '');
 
   const hexMap = new Map<string, string>();
   const rgbMap = new Map<string, string>();
@@ -1057,6 +1246,18 @@ export function rethemeAndSharpenCustomHtml(
       out = `${out.slice(0, idx)}\n${overrideStyle}\n${out.slice(idx)}`;
     } else {
       out = `${overrideStyle}\n${out}`;
+    }
+  }
+
+  // v5.0.1: Inject idempotent architectural cultural motif overlay (classic => none; brand_intro/brand_outro exempt)
+  const motifHtml = buildCulturalMotifOverlayHtml(resolvedMotifId, targetId);
+  if (motifHtml) {
+    const bodyOpenMatch = /<body\b[^>]*>/i.exec(out);
+    if (bodyOpenMatch) {
+      const insertAt = bodyOpenMatch.index + bodyOpenMatch[0].length;
+      out = `${out.slice(0, insertAt)}\n${motifHtml}\n${out.slice(insertAt)}`;
+    } else {
+      out = `${motifHtml}\n${out}`;
     }
   }
 

@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { isValidMotionThemeId, type MotionThemeId } from './motionThemes.ts';
+import {
+  isValidMotionThemeId,
+  normalizeCulturalMotifOrUndefined,
+  type CulturalMotifId,
+  type MotionThemeId,
+} from './motionThemes.ts';
 import {
   normalizeVisualMoodPresetOrUndefined,
   type VisualMoodPreset,
@@ -75,6 +80,7 @@ export interface PersistedBrandConfig {
   musicOutroFadeOutSec: number;
   motionThemeId?: MotionThemeId;
   visualMoodPreset?: VisualMoodPreset;
+  culturalMotif?: CulturalMotifId;
 }
 
 export const DEFAULT_PERSISTED_BRAND_CONFIG: PersistedBrandConfig = {
@@ -249,6 +255,10 @@ export function normalizePersistedBrandConfig(
       const normalizedMood = normalizeVisualMoodPresetOrUndefined(src.visualMoodPreset);
       return normalizedMood ? { visualMoodPreset: normalizedMood } : {};
     })(),
+    ...(() => {
+      const normalizedMotif = normalizeCulturalMotifOrUndefined(src.culturalMotif);
+      return normalizedMotif ? { culturalMotif: normalizedMotif } : {};
+    })(),
   };
 }
 
@@ -314,6 +324,10 @@ export function applyBrandConfigPatch(
       const normalizedMood = normalizeVisualMoodPresetOrUndefined(patch.visualMoodPreset);
       return normalizedMood ? { visualMoodPreset: normalizedMood } : {};
     })(),
+    ...(() => {
+      const normalizedMotif = normalizeCulturalMotifOrUndefined(patch.culturalMotif);
+      return normalizedMotif ? { culturalMotif: normalizedMotif } : {};
+    })(),
   };
   return normalizePersistedBrandConfig(next);
 }
@@ -354,6 +368,7 @@ export async function writeGlobalBrandConfig(
   };
   delete sanitized.motionThemeId;
   delete sanitized.visualMoodPreset;
+  delete sanitized.culturalMotif;
   const tmpFile = `${ctx.globalBrandConfigFile}.tmp`;
   await fsp.writeFile(tmpFile, JSON.stringify(sanitized, null, 2), 'utf-8');
   await fsp.rename(tmpFile, ctx.globalBrandConfigFile);

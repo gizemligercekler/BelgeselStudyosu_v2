@@ -29,13 +29,17 @@ import {
 } from './server/motionTextSanitizer.ts';
 import { isShipActorType, isShipAllowedForText } from './server/shipActorGuard.ts';
 import {
+  DEFAULT_CULTURAL_MOTIF_ID,
   DEFAULT_MOTION_THEME_ID,
   MOTION_THEMES,
   formatMotionThemePromptBlock,
   isValidMotionThemeId,
+  normalizeCulturalMotifOrUndefined,
+  resolveCulturalMotif,
   resolveMotionTheme,
   rethemeAndSharpenCustomHtml,
   suggestMotionThemeForProject,
+  type CulturalMotifId,
   type MotionThemeId,
   type MotionThemePalette,
 } from './server/motionThemes.ts';
@@ -197,8 +201,10 @@ import {
 import { parseRenderProgressLine } from './server/renderProgress.ts';
 import {
   computeAutoSfxPlanPreview,
+  readUserSfxDefaults,
   resolveSafeSfxPreviewPath,
   scanSfxLibraryFiles,
+  writeUserSfxDefault,
 } from './server/sceneSfxLibrary.ts';
 import {
   checkStockArchiveAppropriateness,
@@ -7257,7 +7263,8 @@ export async function rethemeProjectCustomHtmlFilesOnDisk(
   projectDir: string,
   scenesArr: Array<Record<string, unknown>>,
   motionThemeId: MotionThemeId,
-  targetSceneId?: string
+  targetSceneId?: string,
+  culturalMotif?: CulturalMotifId
 ): Promise<number> {
   if (!projectDir || !Array.isArray(scenesArr) || scenesArr.length === 0) return 0;
   let updatedCount = 0;
@@ -7320,7 +7327,8 @@ export async function rethemeProjectCustomHtmlFilesOnDisk(
       const transformed = rethemeAndSharpenCustomHtml(
         rawHtml,
         motionThemeId,
-        path.basename(resolvedAbs)
+        path.basename(resolvedAbs),
+        culturalMotif
       );
       if (transformed && transformed !== rawHtml) {
         const tmpFile = `${resolvedAbs}.${process.pid}.${Date.now()}.tmp`;
@@ -14119,6 +14127,20 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
         projectSlug
       );
       (snapshotTimelineObj as Record<string, unknown>).motionThemeId = activeBatchThemeId;
+      let activeBatchMotif: CulturalMotifId =
+        normalizeCulturalMotifOrUndefined(
+          (snapshotTimelineObj as Record<string, unknown>).culturalMotif
+        ) ?? DEFAULT_CULTURAL_MOTIF_ID;
+      try {
+        const bCfg = await readProjectBrandConfig(BRAND_STORE_CTX, projectSlug);
+        if (!normalizeCulturalMotifOrUndefined((snapshotTimelineObj as Record<string, unknown>).culturalMotif)) {
+          activeBatchMotif =
+            normalizeCulturalMotifOrUndefined(bCfg.config?.culturalMotif) ?? DEFAULT_CULTURAL_MOTIF_ID;
+        }
+      } catch {
+        // fallback to default classic motif
+      }
+      (snapshotTimelineObj as Record<string, unknown>).culturalMotif = activeBatchMotif;
 
       const batchScenes = Array.isArray((snapshotTimelineObj as Record<string, unknown>).scenes)
         ? ((snapshotTimelineObj as Record<string, unknown>).scenes as Array<Record<string, unknown>>)
@@ -14127,7 +14149,8 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
         projectDir,
         batchScenes,
         activeBatchThemeId,
-        task.sceneKey
+        task.sceneKey,
+        activeBatchMotif
       );
 
       await fsp.writeFile(
@@ -15175,6 +15198,7 @@ async function startServer() {
     if (reqPath.startsWith('/api/local-library/file/')) return true;
     if (reqPath === '/api/sfx/list' || reqPath.startsWith('/api/sfx/file/')) return true;
     if (reqPath === '/api/sfx/ambience-status') return true;
+    if (reqPath === '/api/sfx/user-defaults' && method === 'GET') return true;
     if (
       reqPath === '/api/sfx-library' ||
       reqPath === '/api/sfx-preview' ||
@@ -25892,6 +25916,20 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         rawSlug
       );
       (snapshotTimelineObj as Record<string, unknown>).motionThemeId = activeRenderThemeId;
+      let activeRenderMotif: CulturalMotifId =
+        normalizeCulturalMotifOrUndefined(
+          (snapshotTimelineObj as Record<string, unknown>).culturalMotif
+        ) ?? DEFAULT_CULTURAL_MOTIF_ID;
+      try {
+        const bCfg = await readProjectBrandConfig(BRAND_STORE_CTX, rawSlug);
+        if (!normalizeCulturalMotifOrUndefined((snapshotTimelineObj as Record<string, unknown>).culturalMotif)) {
+          activeRenderMotif =
+            normalizeCulturalMotifOrUndefined(bCfg.config?.culturalMotif) ?? DEFAULT_CULTURAL_MOTIF_ID;
+        }
+      } catch {
+        // ignore
+      }
+      (snapshotTimelineObj as Record<string, unknown>).culturalMotif = activeRenderMotif;
 
       const renderScenesArr = Array.isArray((snapshotTimelineObj as Record<string, unknown>).scenes)
         ? ((snapshotTimelineObj as Record<string, unknown>).scenes as Array<Record<string, unknown>>)
@@ -25900,7 +25938,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         projectDir,
         renderScenesArr,
         activeRenderThemeId,
-        sceneIdStr || undefined
+        sceneIdStr || undefined,
+        activeRenderMotif
       );
 
       await fsp.writeFile(
@@ -26764,6 +26803,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       if (rawText === null) {
         let projectBrandThemeId: MotionThemeId | undefined;
         let projectBrandMoodPreset: VisualMoodPreset | undefined;
+        let projectBrandCulturalMotif: CulturalMotifId | undefined;
         try {
           const brandRes = await readProjectBrandConfig(BRAND_STORE_CTX, rawSlug);
           if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
@@ -26775,6 +26815,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           if (normalizedBrandMood) {
             projectBrandMoodPreset = normalizedBrandMood;
           }
+          const normalizedBrandMotif = normalizeCulturalMotifOrUndefined(
+            brandRes.config?.culturalMotif
+          );
+          if (normalizedBrandMotif) {
+            projectBrandCulturalMotif = normalizedBrandMotif;
+          }
         } catch {
           // ignore unreadable project brand config
         }
@@ -26782,6 +26828,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           projectBrandThemeId ?? suggestMotionThemeForProject(rawSlug);
         const resolvedMoodPreset: VisualMoodPreset =
           projectBrandMoodPreset ?? DEFAULT_VISUAL_MOOD_PRESET;
+        const resolvedCulturalMotif: CulturalMotifId =
+          projectBrandCulturalMotif ?? DEFAULT_CULTURAL_MOTIF_ID;
         res.json({
           ok: true,
           projectSlug: rawSlug,
@@ -26794,6 +26842,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           hasServerAudio: Boolean(detectedAudioFile),
           motionThemeId: resolvedThemeId,
           visualMoodPreset: resolvedMoodPreset,
+          culturalMotif: resolvedCulturalMotif,
           selectiveSubtitles: diskSelectiveSubtitles,
           dialogueSubtitles: diskSelectiveSubtitles,
           hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
@@ -27022,6 +27071,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
       let projectBrandThemeId: MotionThemeId | undefined;
       let projectBrandMoodPreset: VisualMoodPreset | undefined;
+      let projectBrandCulturalMotif: CulturalMotifId | undefined;
       try {
         const brandRes = await readProjectBrandConfig(BRAND_STORE_CTX, rawSlug);
         if (isValidMotionThemeId(brandRes.config?.motionThemeId)) {
@@ -27032,6 +27082,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         );
         if (normalizedBrandMood) {
           projectBrandMoodPreset = normalizedBrandMood;
+        }
+        const normalizedBrandMotif = normalizeCulturalMotifOrUndefined(
+          brandRes.config?.culturalMotif
+        );
+        if (normalizedBrandMotif) {
+          projectBrandCulturalMotif = normalizedBrandMotif;
         }
       } catch {
         // ignore unreadable project brand config
@@ -27044,6 +27100,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         normalizeVisualMoodPresetOrUndefined(tlRecord.visualMoodPreset) ??
         projectBrandMoodPreset ??
         DEFAULT_VISUAL_MOOD_PRESET;
+      const resolvedCulturalMotif: CulturalMotifId =
+        normalizeCulturalMotifOrUndefined(tlRecord.culturalMotif) ??
+        projectBrandCulturalMotif ??
+        DEFAULT_CULTURAL_MOTIF_ID;
 
       // v4.9.3: Auto-hydrate selective subtitles from projects/<slug>/subtitles.srt on disk when timeline has none
       const tlSelective = Array.isArray(tlRecord.selectiveSubtitles)
@@ -27082,6 +27142,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         hasServerAudio: Boolean(resolvedAudioFile),
         motionThemeId: resolvedThemeId,
         visualMoodPreset: resolvedMoodPreset,
+        culturalMotif: resolvedCulturalMotif,
         selectiveSubtitles: resolvedSelectiveSubtitles,
         dialogueSubtitles: resolvedSelectiveSubtitles,
         hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
@@ -27127,10 +27188,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       await fsp.mkdir(projectDir, { recursive: true });
 
       // 1) Proje-izole brand_config.json içine yaz (global marka dosyasını ASLA etkilemez)
-      await patchProjectBrandConfig(BRAND_STORE_CTX, rawSlug, { motionThemeId });
+      const updatedBrandCfg = await patchProjectBrandConfig(BRAND_STORE_CTX, rawSlug, { motionThemeId });
+      const activeMotifForTheme: CulturalMotifId =
+        normalizeCulturalMotifOrUndefined(updatedBrandCfg.culturalMotif) ?? DEFAULT_CULTURAL_MOTIF_ID;
 
       // 2) Eğer timeline.json varsa atomik olarak motionThemeId kaydet, custom_html dahil TÜM motion_graphic
-      //    sahne ID'lerini topla ve diskteki custom_html dosyalarına 0-LLM tema + 0px keskin açılış uygula.
+      //    sahne ID'lerini topla ve diskteki custom_html dosyalarına 0-LLM tema + 0px keskin açılış + aktif motif uygula.
       const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
       let allMotionSceneIds: string[] = [];
       let customHtmlRethemedCount = 0;
@@ -27140,6 +27203,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const result = await withProjectTimelineLock(rawSlug, async () => {
           const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
           freshTimeline.motionThemeId = motionThemeId;
+          const motifToUse =
+            normalizeCulturalMotifOrUndefined(freshTimeline.culturalMotif) ?? activeMotifForTheme;
           const scenesArr = Array.isArray(freshTimeline.scenes)
             ? (freshTimeline.scenes as Array<Record<string, unknown>>)
             : [];
@@ -27154,7 +27219,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           const rethemedDiskCount = await rethemeProjectCustomHtmlFilesOnDisk(
             projectDir,
             scenesArr,
-            motionThemeId
+            motionThemeId,
+            undefined,
+            motifToUse
           );
           await writeJsonFileAtomic(timelinePath, freshTimeline);
           return { ids, rethemedDiskCount };
@@ -27243,6 +27310,105 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Proje görsel ruh hali kaydedilemedi.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.0.1: Proje bazlı Kültürel Mimari Motif Seçici (proje-izole brand_config.json + idempotent custom_html SVG)
+  app.post('/api/projects/:slug/cultural-motif', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri (path traversal engellendi).' });
+        return;
+      }
+
+      const body = (req.body || {}) as { culturalMotif?: unknown };
+      const rawMotif = typeof body.culturalMotif === 'string' ? body.culturalMotif.trim() : '';
+      const normalizedMotif = normalizeCulturalMotifOrUndefined(rawMotif);
+      if (!normalizedMotif) {
+        res.status(400).json({
+          error: `Geçersiz kültürel motif kimliği: '${rawMotif || '(boş)'}'.`,
+        });
+        return;
+      }
+      const culturalMotif: CulturalMotifId = normalizedMotif;
+
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+      await fsp.mkdir(projectDir, { recursive: true });
+
+      // 1) Proje-izole brand_config.json içine yaz (global marka dosyasını ASLA etkilemez)
+      const updatedBrand = await patchProjectBrandConfig(BRAND_STORE_CTX, rawSlug, { culturalMotif });
+      const activeThemeId: MotionThemeId = isValidMotionThemeId(updatedBrand.motionThemeId)
+        ? updatedBrand.motionThemeId
+        : suggestMotionThemeForProject(rawSlug);
+
+      // 2) Eğer timeline.json varsa atomik olarak culturalMotif kaydet ve custom_html sahnelerine uygula
+      const timelinePath = resolveSafePathWithin(projectDir, 'timeline.json');
+      let allMotionSceneIds: string[] = [];
+      let customHtmlRethemedCount = 0;
+      let updatedTimeline = false;
+
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        const result = await withProjectTimelineLock(rawSlug, async () => {
+          const freshTimeline = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+          freshTimeline.culturalMotif = culturalMotif;
+          const themeToUse = resolveProjectMotionThemeId(freshTimeline, rawSlug) || activeThemeId;
+          const scenesArr = Array.isArray(freshTimeline.scenes)
+            ? (freshTimeline.scenes as Array<Record<string, unknown>>)
+            : [];
+          const ids: string[] = [];
+          for (const sc of scenesArr) {
+            if (!sc || typeof sc !== 'object') continue;
+            if (String(sc.mediaType || '').toLowerCase() !== 'motion_graphic') continue;
+            if (typeof sc.id === 'string' && sc.id.trim()) {
+              ids.push(sc.id.trim());
+            }
+          }
+          const rethemedDiskCount = await rethemeProjectCustomHtmlFilesOnDisk(
+            projectDir,
+            scenesArr,
+            themeToUse,
+            undefined,
+            culturalMotif
+          );
+          await writeJsonFileAtomic(timelinePath, freshTimeline);
+          return { ids, rethemedDiskCount };
+        });
+        allMotionSceneIds = result.ids;
+        customHtmlRethemedCount = result.rethemedDiskCount;
+        updatedTimeline = true;
+      }
+
+      const motifMeta = resolveCulturalMotif(culturalMotif);
+      res.locals.__studioLogged = true;
+      studioLogger.uiAction(
+        'Motif Seçici',
+        `Proje kültürel mimari motifi güncellendi: ${motifMeta.nameTr} (${culturalMotif})`,
+        {
+          projectSlug: rawSlug,
+          culturalMotif,
+          templateMotionCount: allMotionSceneIds.length,
+          customHtmlRethemedCount,
+        }
+      );
+
+      res.json({
+        ok: true,
+        projectSlug: rawSlug,
+        culturalMotif,
+        motif: motifMeta,
+        updatedTimeline,
+        templateMotionSceneIds: allMotionSceneIds,
+        allMotionSceneIds,
+        customHtmlRethemedCount,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Proje kültürel motifi kaydedilemedi.';
       res.status(500).json({ error: msg });
     }
   });
@@ -33135,6 +33301,37 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       res.json({ ok: true, scenes });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Otomatik SFX eşleşme önizlemesi hesaplanamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.0.1: Persistent Per-SFX User Default Volume Preferences (`sfx-library/user_sfx_defaults.json`, path-jailed)
+  app.get('/api/sfx/user-defaults', async (_req: Request, res: Response) => {
+    try {
+      const defaults = await readUserSfxDefaults(SFX_LIBRARY_DIR);
+      res.json({ ok: true, defaults });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Kullanıcı SFX varsayılanları okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.put('/api/sfx/user-defaults', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { path?: unknown; volumeDb?: unknown };
+      const result = await writeUserSfxDefault(SFX_LIBRARY_DIR, body.path, body.volumeDb);
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        key: result.key,
+        volumeDb: result.volumeDb,
+        defaults: result.defaults,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Kullanıcı SFX varsayılanı kaydedilemedi.';
       res.status(500).json({ error: msg });
     }
   });

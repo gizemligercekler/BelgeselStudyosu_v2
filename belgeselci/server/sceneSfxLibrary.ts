@@ -52,8 +52,159 @@ export interface AutoSfxPlanPreviewItem {
   relPath?: string;
   fileName?: string;
   matchedTerm?: string;
+  defaultVolumeDb?: number;
   blockedByDepictionShield?: boolean;
   blockedReason?: string;
+}
+
+export const USER_SFX_DEFAULTS_FILENAME = 'user_sfx_defaults.json';
+export const USER_SFX_MIN_DB = -30;
+export const USER_SFX_MAX_DB = -4;
+
+export type UserSfxDefaultsMap = Record<string, number>;
+
+export function clampUserSfxDb(db: number): number {
+  if (!Number.isFinite(db)) return -18;
+  return Math.max(USER_SFX_MIN_DB, Math.min(USER_SFX_MAX_DB, Math.round(db)));
+}
+
+/**
+ * Strictly validates a relative SFX path key for `sfx-library/user_sfx_defaults.json`.
+ * Blocks `..`, absolute paths, Windows drive letters, URLs, null bytes, dotfiles, and non-audio extensions.
+ */
+export function normalizeUserSfxDefaultKey(rawRelPath: unknown): string | null {
+  if (typeof rawRelPath !== 'string') return null;
+  const trimmed = rawRelPath.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.length > 512) return null;
+  if (/^[a-zA-Z]:/.test(trimmed) || /^https?:/i.test(trimmed) || path.isAbsolute(trimmed)) {
+    return null;
+  }
+  const normalizedSlashes = trimmed.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = normalizedSlashes.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => p === '..' || p === '.' || p.startsWith('.'))) {
+    return null;
+  }
+  const ext = path.extname(parts[parts.length - 1]).toLowerCase();
+  if (!SFX_AUDIO_EXTENSIONS.has(ext)) return null;
+  return parts.join('/');
+}
+
+export function lookupUserSfxDefaultDb(
+  defaults: UserSfxDefaultsMap | null | undefined,
+  relPath?: string | null,
+  fileName?: string | null
+): number | undefined {
+  if (!defaults || typeof defaults !== 'object') return undefined;
+  const normRel = relPath ? normalizeUserSfxDefaultKey(relPath) : null;
+  if (normRel) {
+    if (typeof defaults[normRel] === 'number' && Number.isFinite(defaults[normRel])) {
+      return clampUserSfxDb(defaults[normRel]);
+    }
+    const lowerRel = normRel.toLowerCase();
+    for (const [k, v] of Object.entries(defaults)) {
+      if (k.toLowerCase() === lowerRel && typeof v === 'number' && Number.isFinite(v)) {
+        return clampUserSfxDb(v);
+      }
+    }
+  }
+  const baseTarget = String(fileName || (normRel ? path.posix.basename(normRel) : '')).trim().toLowerCase();
+  if (baseTarget) {
+    for (const [k, v] of Object.entries(defaults)) {
+      if (
+        path.posix.basename(k.replace(/\\/g, '/')).toLowerCase() === baseTarget &&
+        typeof v === 'number' &&
+        Number.isFinite(v)
+      ) {
+        return clampUserSfxDb(v);
+      }
+    }
+  }
+  return undefined;
+}
+
+export async function readUserSfxDefaults(sfxRootDir: string): Promise<UserSfxDefaultsMap> {
+  if (!sfxRootDir) return {};
+  const cfgPath = path.join(path.resolve(sfxRootDir), USER_SFX_DEFAULTS_FILENAME);
+  try {
+    const raw = await fsp.readFile(cfgPath, 'utf-8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: UserSfxDefaultsMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const normKey = normalizeUserSfxDefaultKey(k);
+      if (!normKey || typeof v !== 'number' || !Number.isFinite(v)) continue;
+      out[normKey] = clampUserSfxDb(v);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function writeUserSfxDefault(
+  sfxRootDir: string,
+  rawRelPath: unknown,
+  rawVolumeDb: unknown
+): Promise<
+  | { ok: true; key: string; volumeDb: number | null; defaults: UserSfxDefaultsMap }
+  | { ok: false; status: number; error: string }
+> {
+  const normKey = normalizeUserSfxDefaultKey(rawRelPath);
+  if (!normKey) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Geçersiz veya güvensiz SFX dosya yolu (path traversal engellendi).',
+    };
+  }
+  if (!sfxRootDir) {
+    return { ok: false, status: 500, error: 'sfx-library klasörü tanımlı değil.' };
+  }
+  await fsp.mkdir(path.resolve(sfxRootDir), { recursive: true });
+  let rootReal: string;
+  try {
+    rootReal = await fsp.realpath(path.resolve(sfxRootDir));
+  } catch {
+    return { ok: false, status: 500, error: 'sfx-library klasörü erişilebilir değil.' };
+  }
+  const candidate = path.resolve(rootReal, ...normKey.split('/'));
+  if (!isWithinRootDir(rootReal, candidate)) {
+    return { ok: false, status: 403, error: 'Path traversal engellendi.' };
+  }
+
+  let nextDb: number | null = null;
+  if (rawVolumeDb !== null && rawVolumeDb !== undefined) {
+    const n = Number(rawVolumeDb);
+    if (!Number.isFinite(n)) {
+      return { ok: false, status: 400, error: 'Geçersiz ses seviyesi (dB).' };
+    }
+    nextDb = clampUserSfxDb(n);
+  }
+
+  const current = await readUserSfxDefaults(rootReal);
+  // Remove any case-variant duplicate before writing canonical key
+  for (const existingKey of Object.keys(current)) {
+    if (existingKey.toLowerCase() === normKey.toLowerCase() && existingKey !== normKey) {
+      delete current[existingKey];
+    }
+  }
+  if (nextDb === null) {
+    delete current[normKey];
+  } else {
+    current[normKey] = nextDb;
+  }
+
+  const cfgPath = path.join(rootReal, USER_SFX_DEFAULTS_FILENAME);
+  const tmpPath = `${cfgPath}.${process.pid}.${Date.now()}.tmp`;
+  await fsp.writeFile(tmpPath, JSON.stringify(current, null, 2), 'utf-8');
+  await fsp.rename(tmpPath, cfgPath);
+
+  return {
+    ok: true,
+    key: normKey,
+    volumeDb: nextDb,
+    defaults: current,
+  };
 }
 
 const TR_FOLD_MAP: Record<string, string> = {
@@ -909,7 +1060,10 @@ export async function computeAutoSfxPlanPreview(params: {
   sfxRootDir: string;
   scenes: Array<Record<string, unknown>>;
 }): Promise<AutoSfxPlanPreviewItem[]> {
-  const files = await scanSfxLibraryFiles(params.sfxRootDir);
+  const [files, userDefaults] = await Promise.all([
+    scanSfxLibraryFiles(params.sfxRootDir),
+    readUserSfxDefaults(params.sfxRootDir),
+  ]);
   const eventRules = discoverEventRulesFromFiles(files);
   const scenes = Array.isArray(params.scenes) ? params.scenes : [];
 
@@ -1048,6 +1202,11 @@ export async function computeAutoSfxPlanPreview(params: {
           const withinCooldown =
             lastEventSec !== null && scStart - lastEventSec < EVENT_SFX_COOLDOWN_SEC - 1e-6;
           if (!withinCooldown) {
+            const userDefDb = lookupUserSfxDefaultDb(
+              userDefaults,
+              bestMatch.rule.relPath,
+              bestMatch.rule.fileName
+            );
             item = {
               sceneIndex: idx,
               ...(sceneId ? { sceneId } : {}),
@@ -1058,6 +1217,7 @@ export async function computeAutoSfxPlanPreview(params: {
               relPath: bestMatch.rule.relPath,
               fileName: bestMatch.rule.fileName,
               matchedTerm: bestMatch.term,
+              ...(userDefDb !== undefined ? { defaultVolumeDb: userDefDb } : {}),
             };
             // Only consume cooldown when scene is actually allowed to play auto Event-SFX
             if (!isMuted && !hasCustomSfx) {

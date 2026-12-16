@@ -59,6 +59,7 @@ import {
   SubtitleStyleConfig,
   TimelineScene,
   TranscriptSegment,
+  CulturalMotifId,
   VisualMoodPreset,
 } from '../types/editor';
 import {
@@ -172,6 +173,7 @@ interface Step3ExportProps {
   onProjectBrandConfigChange?: (config: BrandPackagingConfig) => void;
   motionThemeId?: MotionThemeId;
   visualMoodPreset?: VisualMoodPreset;
+  culturalMotif?: CulturalMotifId;
 }
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
@@ -220,6 +222,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onProjectBrandConfigChange,
   motionThemeId,
   visualMoodPreset,
+  culturalMotif,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const localAudioReattachRef = useRef<HTMLInputElement>(null);
@@ -1654,7 +1657,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         ambienceAudioEnabled,
         enableMicroSfx,
         motionThemeId,
-        visualMoodPreset
+        visualMoodPreset,
+        culturalMotif
       );
 
       const startedRes = await startFinalProjectRender(slug, {

@@ -55,6 +55,10 @@ import {
   CameraMotionType,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
+  CULTURAL_MOTIFS,
+  CULTURAL_MOTIF_IDS,
+  CulturalMotifId,
+  DEFAULT_CULTURAL_MOTIF_ID,
   DialogueSubtitleEntry,
   DEFAULT_MOTION_THEME_ID,
   EditorSettings,
@@ -65,6 +69,7 @@ import {
   MOTION_THEMES,
   MotionThemeId,
   AutoSfxPlanPreviewItem,
+  resolveCulturalMotif,
   resolveMotionTheme,
   SceneCustomSfxConfig,
   SceneMediaType,
@@ -133,6 +138,7 @@ import {
   fetchAutoSfxPlanPreview,
   fetchQualityAuditState,
   fetchSfxLibraryItems,
+  fetchUserSfxDefaults,
   fillMissingAiScenesFromArchive,
   fillShortVideoMultiClips,
   getMotionBatchStatus,
@@ -146,8 +152,10 @@ import {
   runProjectAiStudioBot,
   runVisionAuditNatural,
   saveMotionBackdropAtomicApi,
+  saveProjectCulturalMotifApi,
   saveProjectMotionThemeApi,
   saveProjectTimeline,
+  saveUserSfxDefault,
   startMotionBatchRender,
   StockDownloadResponse,
   stopProjectAiStudioBot,
@@ -187,6 +195,16 @@ import { QualityAuditModal } from './QualityAuditModal';
 import { OmniVideoDirectorModal } from './OmniVideoDirectorModal';
 import { SceneSfxPopover } from './SceneSfxPopover';
 import {
+  applySfxPatchToMatchingScenes,
+  countScenesSharingSfx,
+  resolveEffectiveSceneSfxPath,
+  resolveUserDefaultDbForSfxFile,
+} from '../utils/sfxPlanner';
+import {
+  CinemaVfxPreviewOverlay,
+  resolvePreviewAtmosphereProfile,
+} from './CinemaVfxPreviewOverlay';
+import {
   notifyError,
   notifySuccess,
   notifyWarning,
@@ -203,6 +221,8 @@ interface Step2TimelineProps {
   onChangeMotionThemeId?: (next: MotionThemeId) => void;
   visualMoodPreset?: VisualMoodPreset;
   onChangeVisualMoodPreset?: (next: VisualMoodPreset) => void;
+  culturalMotif?: CulturalMotifId;
+  onChangeCulturalMotif?: (next: CulturalMotifId) => void;
   onChangeChapterTitles?: (next: ChapterTitleEntry[]) => void;
   audioFileName: string;
   audioObjectUrl: string | null;
@@ -327,54 +347,6 @@ interface ResolvedSceneVideoTarget {
   isHoldZoom: boolean;
   holdScale: number;
   clipDurationSec: number;
-}
-
-const LIGHTNING_PREVIEW_PATTERN =
-  /(şimşek|simsek|yıldırım|yildirim|gök\s*gürültü|gok\s*gurultu|gürle|thunder|lightning|thunderbolt)/i;
-
-function isSceneLightningPreviewActive(
-  scene: TimelineScene | null,
-  atmosphereFxMode: AtmosphereFxMode
-): boolean {
-  if (!scene || atmosphereFxMode === 'off') return false;
-  const mt = resolveSceneMediaType(scene);
-  if (mt === 'motion_graphic') return false;
-  const tag = String(scene.atmosphereTag || '').trim().toLowerCase();
-  if (tag === 'lightning') return true;
-  if (tag && tag !== 'auto' && tag !== 'storm') return false;
-  const combined = `${scene.cleanTitle || ''} ${scene.matchedExcerpt || ''} ${scene.imagePrompt || ''}`;
-  return LIGHTNING_PREVIEW_PATTERN.test(combined);
-}
-
-function evalPreviewLightningOverlay(
-  elapsedSec: number,
-  sceneOrder: number,
-  mode: AtmosphereFxMode
-): { glowAlpha: number; boltAlpha: number; boltIndex: number } {
-  const cycleSec = 3.2;
-  const phaseOffset = ((Math.max(1, sceneOrder) * 0.73) % 1.4);
-  const t = ((Math.max(0, elapsedSec) + phaseOffset) % cycleSec + cycleSec) % cycleSec;
-  const cycleNum = Math.floor((Math.max(0, elapsedSec) + phaseOffset) / cycleSec);
-  const boltIndex = Math.abs(cycleNum + sceneOrder) % 3;
-
-  // Deterministic realistic double-flicker strike within [0.35s, 0.72s] of each 3.2s cycle
-  // Strictly capped below strobe levels: upper sky glow <= 0.30, crisp sky bolt <= 0.80
-  let pulse = 0;
-  if (t >= 0.35 && t <= 0.50) {
-    const p = (t - 0.35) / 0.15;
-    pulse = Math.sin(p * Math.PI);
-  } else if (t >= 0.54 && t <= 0.68) {
-    const p = (t - 0.54) / 0.14;
-    pulse = 0.68 * Math.sin(p * Math.PI);
-  }
-
-  const maxGlow = mode === 'vivid' ? 0.30 : 0.21;
-  const maxBolt = mode === 'vivid' ? 0.82 : 0.64;
-  return {
-    glowAlpha: Number((pulse * maxGlow).toFixed(3)),
-    boltAlpha: Number((pulse * maxBolt).toFixed(3)),
-    boltIndex,
-  };
 }
 
 function resolveSceneVideoTarget(
@@ -534,6 +506,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   onChangeMotionThemeId,
   visualMoodPreset = DEFAULT_VISUAL_MOOD_PRESET,
   onChangeVisualMoodPreset,
+  culturalMotif = DEFAULT_CULTURAL_MOTIF_ID,
+  onChangeCulturalMotif,
   onChangeChapterTitles,
   audioFileName,
   audioObjectUrl,
@@ -700,8 +674,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [openMotionEditorSceneId, setOpenMotionEditorSceneId] = useState<string | null>(null);
   const [mediaCacheBust, setMediaCacheBust] = useState<number>(0);
 
-  // v4.7.7 + v4.8.1: Per-scene real SFX library, 0-quota auto-match preview & 1-click SFX filter
+  // v4.7.7 + v4.8.1 + v5.0.1: Per-scene real SFX library, 0-quota auto-match preview, user defaults & 1-click SFX filter
   const [sfxLibraryItems, setSfxLibraryItems] = useState<SfxLibraryEntryItem[]>([]);
+  const [userSfxDefaults, setUserSfxDefaults] = useState<Record<string, number>>({});
   const [isLoadingSfxLibrary, setIsLoadingSfxLibrary] = useState(false);
   const sfxLibraryLoadedRef = useRef(false);
   const [autoSfxPreviewMap, setAutoSfxPreviewMap] = useState<Record<string, AutoSfxPlanPreviewItem>>({});
@@ -736,9 +711,15 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     if (sfxLibraryLoadedRef.current) return;
     sfxLibraryLoadedRef.current = true;
     setIsLoadingSfxLibrary(true);
-    fetchSfxLibraryItems()
-      .then((res) => {
+    Promise.all([
+      fetchSfxLibraryItems(),
+      fetchUserSfxDefaults().catch(() => ({} as Record<string, number>)),
+    ])
+      .then(([res, defaults]) => {
         setSfxLibraryItems(Array.isArray(res.items) ? res.items : []);
+        if (defaults && typeof defaults === 'object') {
+          setUserSfxDefaults(defaults);
+        }
       })
       .catch(() => {
         sfxLibraryLoadedRef.current = false;
@@ -746,6 +727,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       .finally(() => {
         setIsLoadingSfxLibrary(false);
       });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchUserSfxDefaults()
+      .then((defaults) => {
+        if (!cancelled && defaults && typeof defaults === 'object') {
+          setUserSfxDefaults(defaults);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const sfxPreviewSignature = useMemo(
@@ -911,8 +906,17 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const effectiveVisualMoodPreset = resolveVisualMoodPreset(visualMoodPreset);
   const activeVisualMoodMeta = VISUAL_MOOD_PRESETS[effectiveVisualMoodPreset];
 
+  // v5.0.1: Project-isolated Cultural Architectural Motif ("🏛️ Motif") Pill
+  const [motifMenuOpen, setMotifMenuOpen] = useState(false);
+  const motifMenuRef = useRef<HTMLDivElement | null>(null);
+  const [isSavingCulturalMotif, setIsSavingCulturalMotif] = useState(false);
+  const activeCulturalMotifMeta = useMemo(
+    () => resolveCulturalMotif(culturalMotif),
+    [culturalMotif]
+  );
+
   useEffect(() => {
-    if (!toolsMenuOpen && !themeMenuOpen && !moodMenuOpen) return;
+    if (!toolsMenuOpen && !themeMenuOpen && !moodMenuOpen && !motifMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       if (toolsMenuOpen && toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
         setToolsMenuOpen(false);
@@ -923,12 +927,16 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       if (moodMenuOpen && moodMenuRef.current && !moodMenuRef.current.contains(e.target as Node)) {
         setMoodMenuOpen(false);
       }
+      if (motifMenuOpen && motifMenuRef.current && !motifMenuRef.current.contains(e.target as Node)) {
+        setMotifMenuOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setToolsMenuOpen(false);
         setThemeMenuOpen(false);
         setMoodMenuOpen(false);
+        setMotifMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
@@ -937,7 +945,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [toolsMenuOpen, themeMenuOpen, moodMenuOpen]);
+  }, [toolsMenuOpen, themeMenuOpen, moodMenuOpen, motifMenuOpen]);
 
   // Ripple Time Shift (±sn) & Replace Audio + 0-Quota Resync feedback state (v4.7.0)
   const [timeShiftFromInput, setTimeShiftFromInput] = useState('00:00');
@@ -1341,10 +1349,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       )
     : { transform: 'scale(1)', scale: 1.0 };
 
-  const activeLightningEnabled = isSceneLightningPreviewActive(activeScene, atmosphereFxMode);
-  const activeLightningFx = activeLightningEnabled
-    ? evalPreviewLightningOverlay(activeElapsedSec, activeScene?.orderNumber ?? 1, atmosphereFxMode)
-    : null;
+  // v5.0.1: 1:1 Cinema Volumetric VFX Live Preview (lightning, rain, smoke, embers, mist_wind, god_rays)
+  const activeVfxPreviewProfile = resolvePreviewAtmosphereProfile(activeScene, atmosphereFxMode);
 
   const prevCameraMotion = prevScene ? resolveSceneCameraMotion(prevScene) : 'zoom_out';
   const prevProgress01 =
@@ -1956,7 +1962,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       true,
       true,
       effectiveMotionThemeId,
-      effectiveVisualMoodPreset
+      effectiveVisualMoodPreset,
+      activeCulturalMotifMeta.id
     );
   };
 
@@ -2057,6 +2064,64 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       );
     } finally {
       setIsSavingMotionTheme(false);
+    }
+  };
+
+  const handleSelectCulturalMotif = async (nextMotifId: CulturalMotifId) => {
+    setMotifMenuOpen(false);
+    if (nextMotifId === activeCulturalMotifMeta.id && !themeRefreshBanner) {
+      return;
+    }
+
+    onChangeCulturalMotif?.(nextMotifId);
+    const nextMotif = resolveCulturalMotif(nextMotifId);
+
+    const allMotionIds = scenes
+      .filter((sc) => resolveSceneMediaType(sc) === 'motion_graphic')
+      .map((sc) => sc.id);
+
+    if (allMotionIds.length > 0) {
+      const idSet = new Set(allMotionIds);
+      onBatchUpdateScenes((prev) =>
+        prev.map((sc) =>
+          idSet.has(sc.id) ? { ...sc, staleMotionBackdrop: true } : sc
+        )
+      );
+      setThemeRefreshBanner({
+        themeName: `${activeMotionTheme.nameTr} · ${nextMotif.shortLabelTr}`,
+        sceneIds: allMotionIds,
+      });
+    } else {
+      setThemeRefreshBanner(null);
+    }
+
+    setIsSavingCulturalMotif(true);
+    try {
+      const activeSlug = projectSlug.trim() || (await onEnsureProjectSlug());
+      if (activeSlug) {
+        const res = await saveProjectCulturalMotifApi(activeSlug, nextMotifId);
+        const serverIds =
+          Array.isArray(res.allMotionSceneIds) && res.allMotionSceneIds.length > 0
+            ? res.allMotionSceneIds
+            : res.templateMotionSceneIds;
+        if (serverIds.length > 0 && allMotionIds.length === 0) {
+          setThemeRefreshBanner({
+            themeName: `${activeMotionTheme.nameTr} · ${nextMotif.shortLabelTr}`,
+            sceneIds: serverIds,
+          });
+        }
+        notifySuccess(
+          'Kültürel motif güncellendi',
+          `${nextMotif.nameTr} yalnızca bu projeye kaydedildi.`
+        );
+      }
+    } catch (err) {
+      notifyError(
+        'Motif kaydedilemedi',
+        err instanceof Error ? err.message : 'Motif değişikliği diske yazılamadı.'
+      );
+    } finally {
+      setIsSavingCulturalMotif(false);
     }
   };
 
@@ -3459,6 +3524,61 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
   );
 
+  // v5.0.1: Atomic batch SFX volume/mute apply across all scenes sharing the same SFX file
+  const handleBatchApplySameSfx = useCallback(
+    (params: { targetSfxPath: string; volumeDb?: number | null; muteAutoSfx?: boolean }) => {
+      const result = applySfxPatchToMatchingScenes({
+        scenes: latestScenesForMotionRef.current,
+        autoMatchByKey: autoSfxPreviewMap,
+        targetSfxPath: params.targetSfxPath,
+        volumeDb: params.volumeDb,
+        muteAutoSfx: params.muteAutoSfx,
+      });
+      if (result.matchedCount === 0) return;
+
+      latestScenesForMotionRef.current = result.scenes;
+      onBatchUpdateScenes(() => result.scenes);
+
+      const activeSlug = projectSlug.trim();
+      if (!activeSlug) return;
+      void mediaSaveQueueRef.current
+        .enqueue(async () => {
+          const nextScenes = latestScenesForMotionRef.current;
+          const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+          await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+        })
+        .catch(() => {
+          // Silent fallback
+        });
+    },
+    [autoSfxPreviewMap, onBatchUpdateScenes, projectSlug, buildCurrentTimelinePayload]
+  );
+
+  // v5.0.1: Persistent per-SFX default dB preference (`sfx-library/user_sfx_defaults.json`)
+  const handleSaveUserSfxDefault = useCallback(
+    (targetSfxPath: string, volumeDb: number | null) => {
+      const cleanPath = String(targetSfxPath || '').trim();
+      if (!cleanPath) return;
+      setUserSfxDefaults((prev) => {
+        const next = { ...prev };
+        if (volumeDb === null) {
+          delete next[cleanPath];
+        } else {
+          next[cleanPath] = Math.max(-30, Math.min(-4, Math.round(volumeDb)));
+        }
+        return next;
+      });
+      void saveUserSfxDefault(cleanPath, volumeDb)
+        .then((res) => {
+          if (res?.defaults && typeof res.defaults === 'object') {
+            setUserSfxDefaults(res.defaults);
+          }
+        })
+        .catch(() => undefined);
+    },
+    []
+  );
+
   const handleRemoveSubClip = (sceneIdx: number, scene: TimelineScene, clipIdx: number) => {
     const existing = scene.videoClips || [];
     const nextClips = existing.filter((_, idx) => idx !== clipIdx);
@@ -4085,6 +4205,80 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                               <span className="block truncate text-xs font-semibold">{m.labelTr}</span>
                               <span className="block truncate text-[10px] text-[#94A3B8]">{m.hintTr}</span>
                             </div>
+                          </div>
+                          {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* v5.0.1: Proje Bazlı Kompakt "🏛️ Motif" Seçici Pill (Tema / Atmosfer yanında, 0 ekstra araç çubuğu) */}
+            {onChangeCulturalMotif && (
+              <div ref={motifMenuRef} className="relative">
+                <button
+                  type="button"
+                  aria-expanded={motifMenuOpen}
+                  aria-haspopup="menu"
+                  aria-label="Kültürel Mimari Motif Seçici"
+                  disabled={isSavingCulturalMotif}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setThemeMenuOpen(false);
+                    setMoodMenuOpen(false);
+                    setMotifMenuOpen((v) => !v);
+                  }}
+                  title={`Proje Kültürel Mimari Motifi: ${activeCulturalMotifMeta.nameTr} — ${activeCulturalMotifMeta.hintTr}`}
+                  className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-55 ${
+                    motifMenuOpen || activeCulturalMotifMeta.id !== 'classic'
+                      ? 'border-[#D99B26]/65 bg-[#D99B26]/15 text-[#FDE68A]'
+                      : 'border-white/[0.12] bg-[#0B0F17] text-[#E2E8F0] hover:border-white/[0.24] hover:bg-[#1A2230]'
+                  }`}
+                >
+                  {isSavingCulturalMotif ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-[#D99B26]" />
+                  ) : (
+                    <span aria-hidden="true">🏛️</span>
+                  )}
+                  <span className="max-w-[104px] truncate">{activeCulturalMotifMeta.shortLabelTr}</span>
+                  <ChevronDown
+                    className={`h-3 w-3 text-[#94A3B8] transition-transform ${motifMenuOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+
+                {motifMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Kültürel Mimari Motifler"
+                    className="absolute right-0 z-40 mt-2 w-72 overflow-hidden rounded-xl border border-white/[0.12] bg-[#0F1522]/98 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-md"
+                  >
+                    <div className="flex items-center justify-between px-2.5 pb-1.5 pt-1">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                        Kültürel Mimari Motif
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">Proje İzole</span>
+                    </div>
+                    {CULTURAL_MOTIF_IDS.map((mid) => {
+                      const mf = CULTURAL_MOTIFS[mid];
+                      const isActive = mid === activeCulturalMotifMeta.id;
+                      return (
+                        <button
+                          key={mid}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isActive}
+                          onClick={() => void handleSelectCulturalMotif(mid)}
+                          className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            isActive
+                              ? 'bg-white/[0.09] text-[#F8FAFC]'
+                              : 'text-[#CBD5E1] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <span className="block truncate text-xs font-semibold">{mf.nameTr}</span>
+                            <span className="block truncate text-[10px] text-[#94A3B8]">{mf.hintTr}</span>
                           </div>
                           {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                         </button>
@@ -5241,109 +5435,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* v4.9.5: Subtle deterministic sky lightning & upper cloud glow preview overlay */}
-              {activeLightningFx && (activeLightningFx.glowAlpha > 0.01 || activeLightningFx.boltAlpha > 0.01) && (
-                <div
-                  data-testid="preview-lightning-overlay"
-                  className="pointer-events-none absolute inset-0 overflow-hidden"
-                  style={{ mixBlendMode: 'screen' }}
-                >
-                  <div
-                    className="absolute inset-0"
-                    style={{
-                      opacity: activeLightningFx.glowAlpha,
-                      background:
-                        activeLightningFx.boltIndex === 0
-                          ? 'radial-gradient(ellipse 68% 42% at 68% 12%, rgba(210, 232, 255, 0.95) 0%, rgba(140, 185, 240, 0.38) 45%, rgba(0, 0, 0, 0) 78%)'
-                          : activeLightningFx.boltIndex === 1
-                            ? 'radial-gradient(ellipse 65% 40% at 30% 10%, rgba(215, 236, 255, 0.95) 0%, rgba(145, 190, 245, 0.36) 45%, rgba(0, 0, 0, 0) 78%)'
-                            : 'radial-gradient(ellipse 70% 44% at 52% 14%, rgba(205, 228, 255, 0.92) 0%, rgba(135, 180, 238, 0.35) 45%, rgba(0, 0, 0, 0) 78%)',
-                    }}
-                  />
-                  <svg
-                    viewBox="0 0 1600 900"
-                    className="absolute inset-0 h-full w-full"
-                    style={{ opacity: activeLightningFx.boltAlpha }}
-                    preserveAspectRatio="none"
-                  >
-                    <defs>
-                      <filter id="preview-lightning-glow" x="-20%" y="-20%" width="140%" height="140%">
-                        <feGaussianBlur stdDeviation="5" result="blur" />
-                        <feMerge>
-                          <feMergeNode in="blur" />
-                          <feMergeNode in="SourceGraphic" />
-                        </feMerge>
-                      </filter>
-                    </defs>
-                    {activeLightningFx.boltIndex === 0 && (
-                      <g filter="url(#preview-lightning-glow)" fill="none" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline
-                          points="1110,0 1074,78 1098,136 1046,225 1072,276 1018,378 1040,425"
-                          stroke="rgba(180, 218, 255, 0.55)"
-                          strokeWidth="7"
-                        />
-                        <polyline
-                          points="1110,0 1074,78 1098,136 1046,225 1072,276 1018,378 1040,425"
-                          stroke="rgba(242, 249, 255, 0.95)"
-                          strokeWidth="2.4"
-                        />
-                        <polyline
-                          points="1074,78 1138,148 1166,192"
-                          stroke="rgba(218, 238, 255, 0.72)"
-                          strokeWidth="1.6"
-                        />
-                        <polyline
-                          points="1046,225 990,286 968,326"
-                          stroke="rgba(218, 238, 255, 0.65)"
-                          strokeWidth="1.4"
-                        />
-                      </g>
-                    )}
-                    {activeLightningFx.boltIndex === 1 && (
-                      <g filter="url(#preview-lightning-glow)" fill="none" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline
-                          points="465,0 492,84 468,142 518,236 494,288 538,386"
-                          stroke="rgba(180, 218, 255, 0.55)"
-                          strokeWidth="7"
-                        />
-                        <polyline
-                          points="465,0 492,84 468,142 518,236 494,288 538,386"
-                          stroke="rgba(242, 249, 255, 0.95)"
-                          strokeWidth="2.4"
-                        />
-                        <polyline
-                          points="492,84 432,148 408,196"
-                          stroke="rgba(218, 238, 255, 0.70)"
-                          strokeWidth="1.5"
-                        />
-                        <polyline
-                          points="518,236 574,296 598,334"
-                          stroke="rgba(218, 238, 255, 0.62)"
-                          strokeWidth="1.3"
-                        />
-                      </g>
-                    )}
-                    {activeLightningFx.boltIndex === 2 && (
-                      <g filter="url(#preview-lightning-glow)" fill="none" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline
-                          points="825,0 798,74 824,132 778,214 806,272 764,358"
-                          stroke="rgba(180, 218, 255, 0.52)"
-                          strokeWidth="6.5"
-                        />
-                        <polyline
-                          points="825,0 798,74 824,132 778,214 806,272 764,358"
-                          stroke="rgba(242, 249, 255, 0.94)"
-                          strokeWidth="2.2"
-                        />
-                        <polyline
-                          points="798,74 744,132 722,170"
-                          stroke="rgba(218, 238, 255, 0.68)"
-                          strokeWidth="1.4"
-                        />
-                      </g>
-                    )}
-                  </svg>
-                </div>
+              {/* v5.0.1: 1:1 Cinema Volumetric VFX Preview Overlay (lightning [preview-lightning-overlay], rain, smoke, embers, mist_wind, god_rays) */}
+              {activeVfxPreviewProfile && (
+                <CinemaVfxPreviewOverlay
+                  profile={activeVfxPreviewProfile}
+                  elapsedSec={activeElapsedSec}
+                  sceneOrder={activeScene?.orderNumber ?? 1}
+                  mode={atmosphereFxMode}
+                />
               )}
 
               {/* v4.7.7: Clickable Top-Left Scene HUD -> smoothly scrolls to scene card with ~1.8s gold highlight */}
@@ -6010,18 +6109,33 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           <span className="text-emerald-300/90">· {scene.filename}</span>
                         )}
 
-                        <SceneSfxPopover
-                          scene={scene}
-                          autoMatch={
+                        {(() => {
+                          const sceneAutoMatch =
                             autoSfxPreviewMap[scene.id] ||
                             autoSfxPreviewMap[`order:${scene.orderNumber}`] ||
-                            null
-                          }
-                          libraryItems={sfxLibraryItems}
-                          isLoadingLibrary={isLoadingSfxLibrary}
-                          onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
-                          onChangeSceneSfx={(patch) => handleChangeSceneSfx(idx, scene, patch)}
-                        />
+                            null;
+                          const effSfxPath = resolveEffectiveSceneSfxPath(scene, sceneAutoMatch);
+                          const matchingCount = effSfxPath
+                            ? countScenesSharingSfx(scenes, autoSfxPreviewMap, effSfxPath)
+                            : 0;
+                          const savedDefaultDb = effSfxPath
+                            ? (resolveUserDefaultDbForSfxFile(userSfxDefaults, effSfxPath) ?? null)
+                            : null;
+                          return (
+                            <SceneSfxPopover
+                              scene={scene}
+                              autoMatch={sceneAutoMatch}
+                              libraryItems={sfxLibraryItems}
+                              isLoadingLibrary={isLoadingSfxLibrary}
+                              onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
+                              matchingSceneCount={matchingCount}
+                              savedUserDefaultDb={savedDefaultDb}
+                              onBatchApplySameSfx={handleBatchApplySameSfx}
+                              onSaveUserSfxDefault={handleSaveUserSfxDefault}
+                              onChangeSceneSfx={(patch) => handleChangeSceneSfx(idx, scene, patch)}
+                            />
+                          );
+                        })()}
 
                         {scene.videoClips && scene.videoClips.length > 0 && (
                           <div

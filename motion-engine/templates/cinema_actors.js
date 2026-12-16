@@ -14,6 +14,7 @@
  *   - drawTorchFireAndEmbers(ctx, t, opts)
  *   - drawMonumentRise(ctx, t, opts)
  *   - drawAtmosphereLayer(ctx, t, opts)
+ *   - drawSwayingFoliage(ctx, t, opts)     (v5.0.1 — wind-physics olive branches, wheat stalks, reeds/meadow)
  *   - drawRunningDeer(ctx, t, opts)        (alias: deer — graceful leaping steppe gazelle/deer herd)
  *   - drawFallingWheat(ctx, t, opts)       (alias: wheat — swaying golden wheat stalks & drifting grains)
  *   - drawSoaringVultures(ctx, t, opts)    (alias: vultures — large circling raptors with slotted wingtips)
@@ -23,7 +24,7 @@
 (function (globalScope) {
   'use strict';
 
-  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '3.8') {
+  if (globalScope.CinemaActors && globalScope.CinemaActors.__version === '5.0.1') {
     return;
   }
 
@@ -69,6 +70,52 @@
       z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
       return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
     };
+  }
+
+  /** Deterministic 4-octave analytic FBM turbulence in [-1, 1] (zero Math.random). */
+  function fbm1D(x, seedOffset) {
+    const p = Number(seedOffset) || 0;
+    return (
+      0.52 * Math.sin(x * 1.0 + p * 1.13) +
+      0.26 * Math.sin(x * 2.13 + p * 2.41 + 1.3) +
+      0.14 * Math.cos(x * 4.37 - p * 3.17 + 0.7) +
+      0.08 * Math.sin(x * 8.61 + p * 5.09)
+    );
+  }
+
+  /** Deterministic midpoint-displacement fractal path for volumetric lightning bolts. */
+  function midpointDisplace2D(x0, y0, x1, y1, depth, disp, seed) {
+    let pts = [
+      [x0, y0],
+      [x1, y1],
+    ];
+    let curDisp = disp;
+    const rng = createRng(seed);
+    for (let lvl = 0; lvl < depth; lvl++) {
+      const next = [pts[0]];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const ax = pts[i][0];
+        const ay = pts[i][1];
+        const bx = pts[i + 1][0];
+        const by = pts[i + 1][1];
+        let mx = (ax + bx) * 0.5;
+        let my = (ay + by) * 0.5;
+        const dx = bx - ax;
+        const dy = by - ay;
+        const len = Math.hypot(dx, dy);
+        if (len > 0.001) {
+          const px = -dy / len;
+          const py = dx / len;
+          const j = (rng() - 0.5) * 2.0;
+          mx += px * j * curDisp;
+          my += py * j * curDisp * 0.35;
+        }
+        next.push([mx, my], [bx, by]);
+      }
+      pts = next;
+      curDisp *= 0.54;
+    }
+    return pts;
   }
 
   function resolveDims(ctx, opts) {
@@ -236,35 +283,44 @@
       const vx = (soaring ? 88 : 135) * speed * b.speedMul * dir;
       const x = posMod(b.x0 + vx * time + 260, spanX) - 260;
 
-      // Natural soaring glide vs rhythmic flapping cycle
+      // v5.0.1 Natural 3-phase wingbeat & soaring glide physics:
+      // Phase 1: Power downstroke (fast, extended airfoil)
+      // Phase 2: Folded recovery upstroke (wrist tuck)
+      // Phase 3: Thermal soaring glide plateau (dihedral V-hold)
       let flapAmp = 1.0;
       let thermalY = 0;
+      let glideBlend = 0;
       if (soaring) {
-        const cycle = Math.sin(time * 0.85 + b.soarOffset);
-        // Glide most of the time, flap gently during thermal boost windows
-        flapAmp = cycle > 0.35 ? smoothstep(0.35, 0.8, cycle) * 0.9 : 0.16;
-        thermalY = Math.sin(time * 0.55 + b.phase) * 26 * b.depth;
+        const cycle = Math.sin(time * 0.78 + b.soarOffset);
+        flapAmp = cycle > 0.42 ? smoothstep(0.42, 0.84, cycle) * 0.88 : 0.12;
+        glideBlend = clamp01(1.0 - flapAmp);
+        thermalY = Math.sin(time * 0.52 + b.phase) * 28 * b.depth + fbm1D(time * 0.4 + b.phase, i) * 7 * b.depth;
       } else {
-        const glidePulse = Math.sin(time * 1.15 + b.soarOffset);
-        flapAmp = glidePulse > 0.55 ? 0.35 : 1.0;
-        thermalY = Math.sin(time * 1.4 + b.phase) * 14 * b.depth;
+        const glidePulse = Math.sin(time * 1.12 + b.soarOffset);
+        flapAmp = glidePulse > 0.52 ? 0.24 : 1.0;
+        glideBlend = glidePulse > 0.52 ? 0.78 : 0.08;
+        thermalY = Math.sin(time * 1.35 + b.phase) * 14 * b.depth + fbm1D(time * 0.65 + b.phase, i) * 4.5 * b.depth;
       }
 
       const wingPhase = time * b.flapFreq + b.phase;
-      const flap1 = Math.sin(wingPhase) * flapAmp;
-      const flap2 = Math.sin(wingPhase - 0.62) * flapAmp;
-      const bodyBob = -flap1 * 5.2 * b.depth;
+      // Asymmetric 3-phase stroke: sharper downstroke (-0.28*sin(2p)), softer recovery, slight dihedral hold when gliding
+      const rawBeat = Math.sin(wingPhase) - 0.26 * Math.sin(2 * wingPhase);
+      const rawTip = Math.sin(wingPhase - 0.68) - 0.18 * Math.sin(2 * (wingPhase - 0.68));
+      const flap1 = lerp(rawBeat * flapAmp, 0.22, glideBlend * 0.65);
+      const flap2 = lerp(rawTip * flapAmp, 0.34, glideBlend * 0.72);
+      const wristFold = clamp01(-Math.cos(wingPhase)) * (1 - glideBlend) * 0.26;
+      const bodyBob = -flap1 * 5.6 * b.depth;
       const y = baseY + b.yOff + thermalY + bodyBob;
       const s = baseScale * b.depth * b.sizeMul;
 
-      // Atmospheric haze blending for far birds
-      const hazeFactor = clamp01(1 - (b.depth - 0.38) * 0.9);
-      const birdAlpha = opacity * lerp(0.96, 0.46, hazeFactor);
+      // Perspective atmospheric haze blending for distant flock layers
+      const hazeFactor = clamp01(1 - (b.depth - 0.36) * 0.92);
+      const birdAlpha = opacity * lerp(0.97, 0.42, hazeFactor);
       const bodyFill = rgbaStr(
         [
-          Math.round(lerp(baseRgb[0], sil.hazeRgb[0], hazeFactor * 0.45)),
-          Math.round(lerp(baseRgb[1], sil.hazeRgb[1], hazeFactor * 0.45)),
-          Math.round(lerp(baseRgb[2], sil.hazeRgb[2], hazeFactor * 0.45)),
+          Math.round(lerp(baseRgb[0], sil.hazeRgb[0], hazeFactor * 0.54)),
+          Math.round(lerp(baseRgb[1], sil.hazeRgb[1], hazeFactor * 0.54)),
+          Math.round(lerp(baseRgb[2], sil.hazeRgb[2], hazeFactor * 0.54)),
         ],
         birdAlpha
       );
@@ -272,17 +328,17 @@
       ctx.save();
       ctx.translate(x, y);
       ctx.scale(dir * s, s);
-      const bankPitch = (soaring ? Math.sin(time * 0.7 + b.phase) * 0.12 : 0) + flap1 * 0.05;
+      const bankPitch = (soaring ? Math.sin(time * 0.68 + b.phase) * 0.13 : 0) + flap1 * 0.055;
       ctx.rotate(bankPitch);
 
-      // Far (back) wing — slightly shorter & darker for 3D perspective
-      const farMidX = -4;
+      // Far (back) wing — slightly shorter, darker & perspective-foreshortened
+      const farMidX = -4 + wristFold * 5;
       const farMidY = -12 - flap1 * 18;
-      const farTipX = -24;
+      const farTipX = -24 + wristFold * 9;
       const farTipY = -10 - flap2 * 30;
       ctx.fillStyle = rgbaStr(
-        [Math.max(0, baseRgb[0] - 8), Math.max(0, baseRgb[1] - 8), Math.max(0, baseRgb[2] - 8)],
-        birdAlpha * 0.82
+        [Math.max(0, baseRgb[0] - 10), Math.max(0, baseRgb[1] - 10), Math.max(0, baseRgb[2] - 10)],
+        birdAlpha * 0.80
       );
       ctx.beginPath();
       ctx.moveTo(4, -2);
@@ -294,45 +350,41 @@
       // Sculpted bird body + head + fan tail
       ctx.fillStyle = bodyFill;
       ctx.beginPath();
-      // Beak & head
       ctx.moveTo(22, -1);
       ctx.quadraticCurveTo(17, -5.5, 11, -4.5);
-      // Back & rump
       ctx.quadraticCurveTo(0, -6.5, -14, -2);
-      // Spread raptor tail fan
       ctx.lineTo(-27, -5.5);
       ctx.lineTo(-29, 0.5);
       ctx.lineTo(-25, 5.5);
       ctx.lineTo(-12, 3.5);
-      // Breast & throat
       ctx.quadraticCurveTo(4, 6.2, 15, 2.2);
       ctx.lineTo(22, 0.5);
       ctx.closePath();
       ctx.fill();
 
-      // Near (front) primary wing with sweeping Bezier airfoil + feather tips for soaring raptors
-      const wMidX = -2;
-      const wMidY = -6 - flap1 * 22;
-      const wTipX = soaring ? -36 : -30;
-      const wTipY = -4 - flap2 * 36;
+      // Near (front) primary wing with sweeping Bezier airfoil + articulated wrist & slotted feathers
+      const wMidX = -2 + wristFold * 6;
+      const wMidY = -6 - flap1 * 23;
+      const wTipX = (soaring ? -37 : -31) + wristFold * 11;
+      const wTipY = -4 - flap2 * 37;
       ctx.fillStyle = bodyFill;
       ctx.beginPath();
       ctx.moveTo(9, -1);
       ctx.bezierCurveTo(6, wMidY - 7, wMidX - 6, wMidY - 8, wTipX, wTipY);
       if (soaring) {
-        // Subtle vulture/eagle primary finger feathers
         ctx.lineTo(wTipX + 4, wTipY + 4.5);
-        ctx.lineTo(wTipX - 1, wTipY + 6.5);
-        ctx.lineTo(wTipX + 6, wTipY + 9.5);
+        ctx.lineTo(wTipX - 1.5, wTipY + 6.8);
+        ctx.lineTo(wTipX + 5.5, wTipY + 9.6);
+        ctx.lineTo(wTipX + 2.5, wTipY + 12.2);
       }
-      ctx.bezierCurveTo(wMidX - 8, wMidY + 7, -6, 4, -10, 2);
+      ctx.bezierCurveTo(wMidX - 8, wMidY + 7.5, -6, 4.2, -10, 2);
       ctx.closePath();
       ctx.fill();
 
-      // Warm golden sunlit rim along leading edge of wing & back
+      // Warm golden sunlit rim along leading edge of head, wing & tail
       ctx.strokeStyle = rimColor;
-      ctx.globalAlpha = birdAlpha * 0.65;
-      ctx.lineWidth = 1.4;
+      ctx.globalAlpha = birdAlpha * lerp(0.74, 0.28, hazeFactor);
+      ctx.lineWidth = 1.45;
       ctx.beginPath();
       ctx.moveTo(19, -2.5);
       ctx.quadraticCurveTo(10, -5.5, 4, -3);
@@ -416,29 +468,39 @@
       ctx.translate(x, groundY);
       ctx.scale(dir * s, s);
 
-      // 1. Soft elliptical ground contact shadow
-      ctx.fillStyle = `rgba(0, 0, 0, ${(0.38 * alpha).toFixed(3)})`;
+      // 1. v5.0.1 Soft dual-layer ground contact shadow (penumbra + ambient occlusion core)
+      const penGrad = ctx.createRadialGradient(0, 2, 2, 0, 2, 36);
+      penGrad.addColorStop(0, `rgba(0, 0, 0, ${(0.36 * alpha).toFixed(3)})`);
+      penGrad.addColorStop(0.55, `rgba(0, 0, 0, ${(0.18 * alpha).toFixed(3)})`);
+      penGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.save();
+      ctx.scale(1, 0.22);
+      ctx.fillStyle = penGrad;
       ctx.beginPath();
-      ctx.ellipse(0, 2, 26, 5.5, 0, 0, Math.PI * 2);
+      ctx.arc(0, 9, 36, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
 
-      // 2. Subtle footstep dust puff when back foot pushes off
-      const dustLife = posMod(cycle / Math.PI, 1);
-      if (dustLife < 0.75) {
-        const dA = (1 - dustLife / 0.75) * 0.34 * alpha;
-        const dx = -16 - dustLife * 26;
-        const dy = -4 - dustLife * 14;
-        const dr = 6 + dustLife * 15;
-        const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
-        dg.addColorStop(0, dustColor);
-        dg.addColorStop(1, 'rgba(214, 178, 128, 0)');
-        ctx.save();
-        ctx.globalAlpha = dA * 2.2;
-        ctx.fillStyle = dg;
-        ctx.beginPath();
-        ctx.arc(dx, dy, dr, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+      // 2. Multi-puff swirling footstep dust rising behind feet
+      for (let dp = 0; dp < 2; dp++) {
+        const dustLife = posMod(cycle / Math.PI + dp * 0.5, 1);
+        if (dustLife < 0.85) {
+          const dA = Math.sin((dustLife / 0.85) * Math.PI) * 0.34 * alpha;
+          const dx = -12 - dustLife * (32 + dp * 12);
+          const dy = -3 - dustLife * (15 + dp * 7) - Math.sin(dustLife * 5 + i) * 3;
+          const dr = 6 + dustLife * (16 + dp * 5);
+          const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
+          dg.addColorStop(0, dustColor);
+          dg.addColorStop(0.58, dustColor);
+          dg.addColorStop(1, 'rgba(214, 178, 128, 0)');
+          ctx.save();
+          ctx.globalAlpha = dA * 1.95;
+          ctx.fillStyle = dg;
+          ctx.beginPath();
+          ctx.ellipse(dx, dy, dr * 1.25, dr * 0.72, -0.15, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
       }
 
       // Anatomical articulated walker dimensions (~108px tall at scale 1)
@@ -633,11 +695,11 @@
       ctx.closePath();
       ctx.fill();
 
-      // Subtle sunlit wave crest line
-      ctx.strokeStyle = `rgba(218, 236, 250, ${(alphaBand * 0.28 * opacity).toFixed(3)})`;
-      ctx.lineWidth = 1.6;
+      // v5.0.1 Multi-layer specular light-refracted wave crests + sunlit shimmer glints
+      ctx.strokeStyle = `rgba(228, 242, 255, ${(alphaBand * 0.34 * opacity).toFixed(3)})`;
+      ctx.lineWidth = 1.65;
       ctx.beginPath();
-      for (let x = 0; x <= w + 40; x += 40) {
+      for (let x = 0; x <= w + 40; x += 32) {
         const wy =
           yBase +
           Math.sin(x * freq + time * phaseSpeed * dir) * amp +
@@ -646,6 +708,27 @@
         else ctx.lineTo(x, wy);
       }
       ctx.stroke();
+
+      // Specular sun/moon refraction highlights dancing along wave faces
+      ctx.globalCompositeOperation = 'screen';
+      for (let sx = 24; sx < w; sx += 76) {
+        const phase = sx * freq + time * phaseSpeed * dir;
+        const slope = Math.cos(phase);
+        const glint = Math.pow(Math.max(0, slope), 3.2);
+        if (glint <= 0.08) continue;
+        const wy =
+          yBase +
+          Math.sin(phase) * amp +
+          Math.cos(sx * freq * 1.9 - time * phaseSpeed * 0.65) * (amp * 0.42) +
+          3;
+        const gLen = 22 + glint * 34;
+        const sg = ctx.createLinearGradient(sx - gLen * 0.5, wy, sx + gLen * 0.5, wy);
+        sg.addColorStop(0, 'rgba(255, 240, 200, 0)');
+        sg.addColorStop(0.5, `rgba(255, 242, 206, ${(glint * alphaBand * 0.42 * opacity).toFixed(3)})`);
+        sg.addColorStop(1, 'rgba(255, 240, 200, 0)');
+        ctx.fillStyle = sg;
+        ctx.fillRect(sx - gLen * 0.5, wy - 1.2, gLen, 2.4);
+      }
       ctx.restore();
     }
 
@@ -874,25 +957,48 @@
     drawWaveBand(waterY - 12 * scale, 7 * scale, 0.0065, 1.15, waterRgb, 0.52);
     drawWaveBand(waterY + 2 * scale, 9 * scale, 0.0085, 1.55, [waterRgb[0] + 6, waterRgb[1] + 10, waterRgb[2] + 16], 0.64);
 
-    // 2. Soft water reflection beneath waterline
+    // 2. Soft rippled water reflection beneath waterline
     ctx.save();
-    ctx.translate(shipX, waterY + 20 * scale - bobY * 0.45);
+    ctx.translate(shipX + Math.sin(time * 2.2) * 3 * scale, waterY + 20 * scale - bobY * 0.45);
     ctx.scale(dir * scale, -scale * 0.48);
     ctx.rotate(-pitch * 0.6);
+    ctx.globalAlpha = 0.72;
     drawShipBody(true);
     ctx.restore();
 
-    // 3. Trailing frothy white wake behind ship stern
+    // 3. v5.0.1 Multi-ribbon frothy wake + aerated bow spray foam
     ctx.save();
-    for (let k = 0; k < 14; k++) {
-      const frac = k / 14;
-      const wx = shipX - dir * (95 * scale + frac * 240 * scale);
-      const wy = waterY + 12 * scale + Math.sin(time * 3.2 + k * 0.8) * 4 * scale;
-      const rw = (16 + frac * 34) * scale;
-      const rh = (2.6 + frac * 3.4) * scale;
-      ctx.fillStyle = `rgba(232, 244, 255, ${((1 - frac) * 0.34 * opacity).toFixed(3)})`;
+    for (let k = 0; k < 20; k++) {
+      const frac = k / 20;
+      const wx = shipX - dir * (82 * scale + frac * 285 * scale);
+      const wy =
+        waterY +
+        11 * scale +
+        Math.sin(time * 3.4 + k * 0.72) * (3.5 + frac * 5) * scale;
+      const rw = (14 + frac * 42) * scale;
+      const rh = (2.2 + frac * 4.0) * scale;
+      const wakeGrad = ctx.createRadialGradient(wx, wy, 0, wx, wy, rw);
+      wakeGrad.addColorStop(0, `rgba(242, 249, 255, ${((1 - frac) * 0.42 * opacity).toFixed(3)})`);
+      wakeGrad.addColorStop(0.55, `rgba(216, 236, 252, ${((1 - frac) * 0.22 * opacity).toFixed(3)})`);
+      wakeGrad.addColorStop(1, 'rgba(210, 232, 250, 0)');
+      ctx.save();
+      ctx.translate(wx, wy);
+      ctx.scale(1, rh / rw);
+      ctx.fillStyle = wakeGrad;
       ctx.beginPath();
-      ctx.ellipse(wx, wy, rw, rh, 0, 0, Math.PI * 2);
+      ctx.arc(0, 0, rw, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    // Delicate bow wave spray foam
+    for (let sp = 0; sp < 5; sp++) {
+      const spAge = posMod(time * 1.45 + sp / 5, 1);
+      const bx = shipX + dir * (112 * scale - spAge * 26 * scale);
+      const by = waterY + 8 * scale - Math.sin(spAge * Math.PI) * 14 * scale;
+      const br = (3.5 + spAge * 7.5) * scale;
+      ctx.fillStyle = `rgba(242, 250, 255, ${(Math.sin(spAge * Math.PI) * 0.32 * opacity).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -1197,26 +1303,35 @@
       ctx.translate(x, groundY);
       ctx.scale(dir * s, s);
 
-      // 1. Ground shadow (shrinks slightly when leaping)
-      ctx.fillStyle = `rgba(0, 0, 0, ${(0.34 * alpha * (1 - lift / 40)).toFixed(3)})`;
+      // 1. v5.0.1 Soft dual-layer ground contact shadow (shrinks & softens realistically during leap)
+      const shR = 38 - lift * 0.42;
+      const shGrad = ctx.createRadialGradient(0, 2, 2, 0, 2, shR);
+      shGrad.addColorStop(0, `rgba(0, 0, 0, ${(0.38 * alpha * (1 - lift / 42)).toFixed(3)})`);
+      shGrad.addColorStop(0.6, `rgba(0, 0, 0, ${(0.16 * alpha * (1 - lift / 42)).toFixed(3)})`);
+      shGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.save();
+      ctx.scale(1, 0.2);
+      ctx.fillStyle = shGrad;
       ctx.beginPath();
-      ctx.ellipse(0, 2, 34 - lift * 0.35, 5.5, 0, 0, Math.PI * 2);
+      ctx.arc(0, 10, shR, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
 
-      // 2. Kicked-up dust clouds behind hooves
-      for (let d = 0; d < 2; d++) {
-        const dAge = posMod((cyc / (Math.PI * 2)) + d * 0.5, 1);
-        const dx = -24 - dAge * 58;
-        const dy = -4 - dAge * 22;
-        const dr = 8 + dAge * 20;
+      // 2. Multi-puff swirling dust plumes kicked up behind hooves
+      for (let d = 0; d < 3; d++) {
+        const dAge = posMod((cyc / (Math.PI * 2)) + d / 3, 1);
+        const dx = -20 - dAge * (64 + d * 14);
+        const dy = -3 - dAge * (24 + d * 6) - Math.sin(dAge * 5 + i + d) * 3.5;
+        const dr = 7 + dAge * (22 + d * 4);
         const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, dr);
         dg.addColorStop(0, dustColor);
+        dg.addColorStop(0.55, dustColor);
         dg.addColorStop(1, 'rgba(218, 186, 136, 0)');
         ctx.save();
-        ctx.globalAlpha = (1 - dAge) * 0.75 * alpha;
+        ctx.globalAlpha = Math.sin(dAge * Math.PI) * 0.72 * alpha;
         ctx.fillStyle = dg;
         ctx.beginPath();
-        ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+        ctx.ellipse(dx, dy, dr * 1.25, dr * 0.76, -0.18, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       }
@@ -1485,46 +1600,71 @@
         ctx.restore();
       }
 
-      // 3. Multi-layered Bezier flame tongues (skip if embers_only)
+      // 3. v5.0.1 Curling backlit smoke plumes rising above the flame + FBM/sine turbulent flame layers
       if (style !== 'embers_only') {
+        // 3a. Soft curling warm-backlit smoke rising smoothly above flame tip
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.scale(sc, sc);
+        for (let sm = 0; sm < 7; sm++) {
+          const sPeriod = 2.4 + (sm % 3) * 0.55;
+          const sAge = posMod(time + sm * 0.41 + sIdx * 0.7, sPeriod) / sPeriod;
+          const sx =
+            wind * (38 + sAge * 95) +
+            fbm1D(time * 1.4 + sm * 1.7 + sAge * 3.5, sIdx + sm) * (16 + sAge * 26);
+          const sy = -68 - sAge * 165;
+          const sr = 18 + sAge * 48;
+          const sAlpha = Math.sin(sAge * Math.PI) * 0.14 * intensity;
+          if (sAlpha <= 0.008) continue;
+          const sg = ctx.createRadialGradient(sx, sy + sr * 0.12, sr * 0.08, sx, sy, sr);
+          sg.addColorStop(0, `rgba(210, 174, 140, ${(sAlpha * 0.95).toFixed(3)})`);
+          sg.addColorStop(0.48, `rgba(148, 136, 128, ${(sAlpha * 0.52).toFixed(3)})`);
+          sg.addColorStop(1, 'rgba(95, 92, 92, 0)');
+          ctx.fillStyle = sg;
+          ctx.beginPath();
+          ctx.ellipse(sx, sy, sr * 1.18, sr * 0.78, wind * 0.25, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // 3b. Multi-layered FBM-turbulent flame tongues (crimson outer -> amber-orange body -> incandescent white-gold core)
         ctx.save();
         ctx.translate(fx, fy);
         ctx.scale(sc, sc);
         ctx.globalCompositeOperation = 'lighter';
 
-        const tongueCount = style === 'campfire' ? 5 : 3;
+        const tongueCount = style === 'campfire' ? 6 : 4;
         for (let k = 0; k < tongueCount; k++) {
-          const offsetX = (k - (tongueCount - 1) / 2) * (style === 'campfire' ? 18 : 7);
-          const hMul = 1.0 - Math.abs(k - (tongueCount - 1) / 2) * 0.16;
-          const sway1 =
-            wind * 26 +
-            Math.sin(time * (6.2 + k * 1.3) + sIdx * 3 + k) * 12;
-          const sway2 =
-            wind * 42 +
-            Math.sin(time * (9.5 + k * 1.7) + sIdx * 2 + k * 1.5) * 18;
-          const flameH = (style === 'campfire' ? 112 : 96) * hMul * flick;
+          const offsetX = (k - (tongueCount - 1) / 2) * (style === 'campfire' ? 16 : 6.2);
+          const hMul = 1.0 - Math.abs(k - (tongueCount - 1) / 2) * 0.14;
+          const turb1 = fbm1D(time * (4.4 + k * 0.85), sIdx * 11 + k * 3.1);
+          const turb2 = fbm1D(time * (7.2 + k * 1.15) + 1.4, sIdx * 17 + k * 5.3);
+          const sway1 = wind * 26 + turb1 * 16;
+          const sway2 = wind * 44 + turb2 * 24;
+          const flameH = (style === 'campfire' ? 118 : 102) * hMul * flick * (0.94 + 0.12 * turb1);
           const flameW = (style === 'campfire' ? 36 : 24) * hMul;
 
-          // Outer crimson-orange flame envelope
+          // Layer A: Deep crimson outer turbulent flame envelope
           const og = ctx.createLinearGradient(offsetX, 4, offsetX + sway2, -flameH);
-          og.addColorStop(0, 'rgba(255, 92, 16, 0.88)');
-          og.addColorStop(0.55, 'rgba(255, 146, 28, 0.65)');
-          og.addColorStop(1, 'rgba(255, 62, 10, 0)');
+          og.addColorStop(0, 'rgba(220, 48, 10, 0.82)');
+          og.addColorStop(0.45, 'rgba(255, 108, 18, 0.62)');
+          og.addColorStop(0.82, 'rgba(255, 62, 10, 0.24)');
+          og.addColorStop(1, 'rgba(220, 32, 6, 0)');
           ctx.fillStyle = og;
           ctx.beginPath();
           ctx.moveTo(offsetX - flameW, 2);
           ctx.bezierCurveTo(
-            offsetX - flameW * 1.08,
-            -flameH * 0.42,
-            offsetX + sway1 - flameW * 0.42,
-            -flameH * 0.72,
+            offsetX - flameW * 1.12,
+            -flameH * 0.40,
+            offsetX + sway1 - flameW * 0.44,
+            -flameH * 0.74,
             offsetX + sway2,
             -flameH
           );
           ctx.bezierCurveTo(
-            offsetX + sway1 + flameW * 0.52,
-            -flameH * 0.68,
-            offsetX + flameW * 1.08,
+            offsetX + sway1 + flameW * 0.50,
+            -flameH * 0.70,
+            offsetX + flameW * 1.10,
             -flameH * 0.36,
             offsetX + flameW,
             2
@@ -1532,28 +1672,55 @@
           ctx.closePath();
           ctx.fill();
 
-          // Inner molten gold-white core
-          const ig = ctx.createLinearGradient(offsetX, 0, offsetX + sway1 * 0.6, -flameH * 0.64);
-          ig.addColorStop(0, 'rgba(255, 252, 224, 0.94)');
-          ig.addColorStop(0.55, 'rgba(255, 212, 92, 0.78)');
-          ig.addColorStop(1, 'rgba(255, 150, 32, 0)');
-          ctx.fillStyle = ig;
+          // Layer B: Luminous amber-orange flame body
+          const mg = ctx.createLinearGradient(offsetX, 2, offsetX + sway1 * 0.85, -flameH * 0.80);
+          mg.addColorStop(0, 'rgba(255, 178, 52, 0.90)');
+          mg.addColorStop(0.55, 'rgba(255, 132, 26, 0.72)');
+          mg.addColorStop(1, 'rgba(255, 84, 14, 0)');
+          ctx.fillStyle = mg;
           ctx.beginPath();
-          ctx.moveTo(offsetX - flameW * 0.52, 0);
+          ctx.moveTo(offsetX - flameW * 0.74, 1);
           ctx.bezierCurveTo(
-            offsetX - flameW * 0.55,
-            -flameH * 0.28,
-            offsetX + sway1 * 0.55 - flameW * 0.2,
-            -flameH * 0.46,
-            offsetX + sway1 * 0.72,
-            -flameH * 0.65
+            offsetX - flameW * 0.78,
+            -flameH * 0.34,
+            offsetX + sway1 * 0.75 - flameW * 0.28,
+            -flameH * 0.58,
+            offsetX + sway1 * 0.92,
+            -flameH * 0.82
           );
           ctx.bezierCurveTo(
-            offsetX + sway1 * 0.55 + flameW * 0.24,
-            -flameH * 0.45,
-            offsetX + flameW * 0.55,
-            -flameH * 0.25,
-            offsetX + flameW * 0.52,
+            offsetX + sway1 * 0.75 + flameW * 0.32,
+            -flameH * 0.56,
+            offsetX + flameW * 0.76,
+            -flameH * 0.32,
+            offsetX + flameW * 0.74,
+            1
+          );
+          ctx.closePath();
+          ctx.fill();
+
+          // Layer C: Incandescent white-gold inner core
+          const ig = ctx.createLinearGradient(offsetX, 0, offsetX + sway1 * 0.52, -flameH * 0.58);
+          ig.addColorStop(0, 'rgba(255, 254, 236, 0.96)');
+          ig.addColorStop(0.52, 'rgba(255, 224, 118, 0.82)');
+          ig.addColorStop(1, 'rgba(255, 162, 36, 0)');
+          ctx.fillStyle = ig;
+          ctx.beginPath();
+          ctx.moveTo(offsetX - flameW * 0.44, 0);
+          ctx.bezierCurveTo(
+            offsetX - flameW * 0.46,
+            -flameH * 0.24,
+            offsetX + sway1 * 0.48 - flameW * 0.16,
+            -flameH * 0.42,
+            offsetX + sway1 * 0.62,
+            -flameH * 0.58
+          );
+          ctx.bezierCurveTo(
+            offsetX + sway1 * 0.48 + flameW * 0.18,
+            -flameH * 0.40,
+            offsetX + flameW * 0.46,
+            -flameH * 0.22,
+            offsetX + flameW * 0.44,
             0
           );
           ctx.closePath();
@@ -1562,40 +1729,52 @@
         ctx.restore();
       }
 
-      // 4. Wind-blown deterministic rising ember particles
+      // 4. v5.0.1 3-Tier Depth-of-Field Bokeh Rising Ember Sparks (far crisp + mid glowing + near bokeh discs)
       const rng = createRng(seed + sIdx * 97);
       const perSourceEmbers = Math.max(8, Math.round(emberCount / sources.length));
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       for (let e = 0; e < perSourceEmbers; e++) {
-        const lifePeriod = 1.6 + rng() * 2.4;
+        const depthTier = rng(); // <0.45 far crisp, <0.82 mid, >=0.82 near soft bokeh
+        const isBokeh = depthTier >= 0.82;
+        const lifePeriod = (isBokeh ? 1.4 : 1.6) + rng() * 2.4;
         const phase = rng() * lifePeriod;
-        const age = posMod(time + phase, lifePeriod) / lifePeriod; // 0..1
-        const spreadX = (rng() - 0.5) * (style === 'embers_only' ? w * 0.95 : 85 * sc);
-        const riseSpeed = (160 + rng() * 260) * sc;
-        const driftX = (wind * 135 + (rng() - 0.5) * 70) * sc;
-        const curlAmp = (12 + rng() * 28) * sc;
-        const curlFreq = 2.5 + rng() * 3.5;
+        const age = posMod(time + phase, lifePeriod) / lifePeriod;
+        const spreadX = (rng() - 0.5) * (style === 'embers_only' ? w * 0.95 : (isBokeh ? 130 : 88) * sc);
+        const riseSpeed = ((isBokeh ? 220 : 160) + rng() * 260) * sc;
+        const driftX = (wind * 140 + (rng() - 0.5) * 76) * sc;
+        const curlAmp = (12 + rng() * 32) * sc;
+        const curlFreq = 2.4 + rng() * 3.4;
 
         const ex =
           (style === 'embers_only' ? w * 0.5 : fx) +
           spreadX +
           driftX * age +
-          Math.sin(age * curlFreq * Math.PI + e) * curlAmp;
+          Math.sin(age * curlFreq * Math.PI + e) * curlAmp +
+          fbm1D(age * 4.0 + e, seed) * 14 * sc;
         const ey = fy - 12 * sc - riseSpeed * age;
-        const er = (1.3 + rng() * 2.8) * sc * (1 - age * 0.55);
-        const twinkle = 0.55 + 0.45 * Math.sin(time * (8 + rng() * 7) + e);
-        const ea = Math.sin(age * Math.PI) * twinkle * 0.92 * intensity;
+        const er = isBokeh
+          ? (6.5 + rng() * 6.0) * sc * (1 - age * 0.25)
+          : (1.2 + rng() * 2.6) * sc * (1 - age * 0.52);
+        const twinkle = 0.55 + 0.45 * Math.sin(time * (7 + rng() * 7) + e);
+        const ea = Math.sin(age * Math.PI) * twinkle * (isBokeh ? 0.56 : 0.94) * intensity;
         if (ea <= 0.02) continue;
 
-        const warmGold = rng() > 0.42;
-        const eg = ctx.createRadialGradient(ex, ey, 0, ex, ey, er * 3.4);
-        eg.addColorStop(0, `rgba(${warmGold ? '255, 232, 146' : '255, 142, 48'}, ${clamp01(ea).toFixed(3)})`);
-        eg.addColorStop(0.45, `rgba(255, 98, 22, ${clamp01(ea * 0.48).toFixed(3)})`);
-        eg.addColorStop(1, 'rgba(255, 64, 10, 0)');
+        const warmGold = rng() > 0.40;
+        const outerR = isBokeh ? er * 1.45 : er * 3.2;
+        const eg = ctx.createRadialGradient(ex, ey, 0, ex, ey, outerR);
+        if (isBokeh) {
+          eg.addColorStop(0, `rgba(255, 186, 76, ${clamp01(ea * 0.55).toFixed(3)})`);
+          eg.addColorStop(0.66, `rgba(255, 134, 42, ${clamp01(ea * 0.72).toFixed(3)})`);
+          eg.addColorStop(1, 'rgba(235, 68, 12, 0)');
+        } else {
+          eg.addColorStop(0, `rgba(${warmGold ? '255, 240, 166' : '255, 152, 54'}, ${clamp01(ea).toFixed(3)})`);
+          eg.addColorStop(0.45, `rgba(255, 102, 24, ${clamp01(ea * 0.50).toFixed(3)})`);
+          eg.addColorStop(1, 'rgba(255, 64, 10, 0)');
+        }
         ctx.fillStyle = eg;
         ctx.beginPath();
-        ctx.arc(ex, ey, er * 3.4, 0, Math.PI * 2);
+        ctx.arc(ex, ey, outerR, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -1862,6 +2041,224 @@
     const time = Number(t) || 0;
 
     ctx.save();
+    // v5.0.1 Volumetric Cinema Lightning (75% upper-cloud sheet flash + 25% fine midpoint-displaced fractal bolt)
+    if (mode === 'lightning') {
+      ctx.globalCompositeOperation = 'screen';
+      const cycle = 3.0;
+      const tMod = posMod(time * speed, cycle);
+      const cycleIdx = Math.floor((time * speed) / cycle);
+      const dt = tMod - 0.42;
+      let env = 0;
+      if (dt >= 0 && dt < 0.04) env = 0.66 * Math.sin(Math.PI * (dt / 0.04));
+      else if (dt >= 0.04 && dt < 0.07) env = 0.06;
+      else if (dt >= 0.07 && dt < 0.15) env = 0.25 + 0.75 * Math.sin(Math.PI * ((dt - 0.07) / 0.08));
+      else if (dt >= 0.15 && dt < 0.43) env = 0.58 * Math.pow(1 - (dt - 0.15) / 0.28, 2.3);
+
+      if (env > 0.02) {
+        const variant = Math.abs(cycleIdx) % 3;
+        const ax = w * (variant === 0 ? 0.68 : variant === 1 ? 0.3 : 0.52);
+        // 75% upper-cloud radial sheet flash
+        const glows = [
+          { cx: ax, cy: h * 0.11, rx: w * 0.42, ry: h * 0.34, a: 0.64 * env * intensity },
+          { cx: w * 0.5, cy: h * 0.15, rx: w * 0.58, ry: h * 0.38, a: 0.32 * env * intensity },
+        ];
+        for (let gi = 0; gi < glows.length; gi++) {
+          const gl = glows[gi];
+          ctx.save();
+          ctx.translate(gl.cx, gl.cy);
+          ctx.scale(1, gl.ry / gl.rx);
+          const g = ctx.createRadialGradient(0, 0, gl.rx * 0.05, 0, 0, gl.rx);
+          g.addColorStop(0, `rgba(232, 236, 255, ${clamp01(gl.a).toFixed(3)})`);
+          g.addColorStop(0.45, `rgba(176, 198, 252, ${clamp01(gl.a * 0.44).toFixed(3)})`);
+          g.addColorStop(1, 'rgba(120, 150, 225, 0)');
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(0, 0, gl.rx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        // 25% midpoint-displaced fractal bolt core + capillary twigs
+        const endX = ax + (variant % 2 === 0 ? 1 : -1) * w * 0.05;
+        const mainPts = midpointDisplace2D(ax, 0, endX, h * 0.44, 5, w * 0.036, seed + variant * 41);
+        const drawBolt = (pts, coreW, haloW, gain) => {
+          if (pts.length < 2) return;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = `rgba(164, 196, 255, ${clamp01(env * 0.30 * gain * intensity).toFixed(3)})`;
+          ctx.lineWidth = haloW;
+          ctx.beginPath();
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+          ctx.stroke();
+          ctx.strokeStyle = `rgba(252, 250, 255, ${clamp01(env * 0.94 * gain * intensity).toFixed(3)})`;
+          ctx.lineWidth = coreW;
+          ctx.beginPath();
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+          ctx.stroke();
+        };
+        drawBolt(mainPts, 1.8, 12.0, 1.0);
+        const n = mainPts.length - 1;
+        const branches = [
+          [Math.floor(n * 0.24), variant % 2 === 0 ? 1 : -1, 0.11, 0.14, 0.62],
+          [Math.floor(n * 0.48), variant % 2 === 0 ? -1 : 1, 0.09, 0.12, 0.5],
+          [Math.floor(n * 0.68), variant % 2 === 0 ? 1 : -1, 0.07, 0.09, 0.35],
+        ];
+        for (let b = 0; b < branches.length; b++) {
+          const br = branches[b];
+          const p0 = mainPts[clamp(br[0], 1, mainPts.length - 1)];
+          const bPts = midpointDisplace2D(
+            p0[0], p0[1],
+            p0[0] + br[1] * w * br[2], p0[1] + h * br[3],
+            3, w * 0.016, seed + 100 + variant * 31 + b * 17
+          );
+          drawBolt(bPts, 1.1, 6.0, br[4]);
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
+    // v5.0.1 3-Layer Wind-Angled Fine Cinematic Rain + Bottom Mist
+    if (mode === 'rain' || mode === 'storm') {
+      const rng = createRng(seed + 19);
+      ctx.globalCompositeOperation = 'screen';
+      const mistG = ctx.createLinearGradient(0, h * 0.74, 0, h);
+      mistG.addColorStop(0, 'rgba(136, 158, 190, 0)');
+      mistG.addColorStop(1, `rgba(154, 178, 210, ${(0.14 * intensity).toFixed(3)})`);
+      ctx.fillStyle = mistG;
+      ctx.fillRect(0, h * 0.74, w, h * 0.26);
+
+      const layerSpecs = [
+        { count: 105, spd: 520, len: 26, lw: 0.9, a: 0.18 },
+        { count: 68, spd: 860, len: 46, lw: 1.35, a: 0.32 },
+        { count: 18, spd: 1240, len: 76, lw: 3.0, a: 0.18 },
+      ];
+      ctx.lineCap = 'round';
+      for (let li = 0; li < layerSpecs.length; li++) {
+        const ls = layerSpecs[li];
+        const slant = 0.22 + li * 0.03;
+        for (let i = 0; i < ls.count; i++) {
+          const x0 = rng() * w;
+          const y0 = rng() * (h + 140);
+          const py = posMod(y0 + time * ls.spd * speed, h + 140) - 70;
+          const px = posMod(x0 - time * ls.spd * slant * 0.45 * speed, w);
+          const dropLen = ls.len * (0.75 + rng() * 0.5);
+          const dx = -dropLen * slant;
+          const dy = dropLen;
+          const a = ls.a * (0.6 + rng() * 0.5) * intensity;
+          const rg = ctx.createLinearGradient(px, py, px + dx, py + dy);
+          rg.addColorStop(0, 'rgba(182, 208, 240, 0)');
+          rg.addColorStop(0.76, `rgba(192, 218, 246, ${clamp01(a * 0.85).toFixed(3)})`);
+          rg.addColorStop(1, `rgba(222, 238, 255, ${clamp01(a).toFixed(3)})`);
+          ctx.strokeStyle = rg;
+          ctx.lineWidth = ls.lw;
+          ctx.beginPath();
+          ctx.moveTo(px, py);
+          ctx.lineTo(px + dx, py + dy);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
+    // v5.0.1 Rising Organic FBM Smoke / Incense Plumes
+    if (mode === 'smoke' || mode === 'incense') {
+      const rng = createRng(seed + 41);
+      const smokeRgb = parseColorRgb(opts.color, [212, 194, 168]);
+      const count = clamp(Math.round(Number(opts.count ?? 22)), 6, 48);
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < count; i++) {
+        const bx = rng() * w;
+        const yOff = rng();
+        const period = 5.5 + rng() * 3.5;
+        const prog = posMod(yOff + (time * speed) / period, 1);
+        const phase = rng() * Math.PI * 2;
+        const sway = 48 + rng() * 75;
+        const cx = posMod(bx + Math.sin(prog * Math.PI * 2 + phase) * sway + prog * 70, w + 240) - 120;
+        const cy = (1.06 - prog * 0.96) * h;
+        const rx = (95 + rng() * 140) * (0.76 + prog * 0.58);
+        const ry = rx * (0.54 + 0.14 * Math.sin(phase + prog * 3));
+        const a = Math.pow(Math.sin(Math.PI * prog), 1.3) * (0.065 + rng() * 0.065) * intensity;
+        if (a <= 0.005) continue;
+        for (let lobe = -1; lobe <= 1; lobe++) {
+          const lx = cx + lobe * rx * 0.34 + fbm1D(prog * 3 + i + lobe, seed) * 22;
+          const ly = cy + Math.abs(lobe) * ry * 0.16;
+          const lrx = rx * (lobe === 0 ? 1.0 : 0.72);
+          const lry = ry * (lobe === 0 ? 1.0 : 0.76);
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.scale(1, lry / lrx);
+          const g = ctx.createRadialGradient(0, -lrx * 0.1, lrx * 0.06, 0, 0, lrx);
+          g.addColorStop(0, rgbaStr(smokeRgb, a));
+          g.addColorStop(0.5, rgbaStr(smokeRgb, a * 0.42));
+          g.addColorStop(1, rgbaStr(smokeRgb, 0));
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(0, 0, lrx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
+    // v5.0.1 Depth-of-Field Bokeh Embers
+    if (mode === 'embers') {
+      drawTorchFireAndEmbers(ctx, time * speed, {
+        ...opts,
+        style: 'embers_only',
+        y: opts.y ?? 1.02,
+        emberCount: opts.count ?? 68,
+        intensity,
+      });
+      ctx.restore();
+      return;
+    }
+
+    // v5.0.1 Drifting Mist & Wind Dust Ribbons
+    if (mode === 'mist_wind') {
+      const rng = createRng(seed + 63);
+      const mistRgb = parseColorRgb(opts.color, [202, 194, 178]);
+      const bands = clamp(Math.round(Number(opts.count ?? 16)), 6, 32);
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < bands; i++) {
+        const x0 = rng() * (w + 760);
+        const y0 = h * (0.22 + rng() * 0.68);
+        const rx = 260 + rng() * 420;
+        const ry = 42 + rng() * 76;
+        const spd = (34 + rng() * 44) * speed;
+        const cx = posMod(x0 + spd * time, w + 760) - 380;
+        const cy = y0 + Math.sin(time * 0.65 + i) * 18;
+        const a = (0.05 + rng() * 0.075) * intensity;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(1, ry / rx);
+        const g = ctx.createRadialGradient(0, 0, 8, 0, 0, rx);
+        g.addColorStop(0, rgbaStr(mistRgb, a));
+        g.addColorStop(0.55, rgbaStr(mistRgb, a * 0.42));
+        g.addColorStop(1, rgbaStr(mistRgb, 0));
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      for (let i = 0; i < 48; i++) {
+        const px = posMod(rng() * w + time * (75 + rng() * 95) * speed, w);
+        const py = h * (0.1 + rng() * 0.82) + Math.sin(time * 1.4 + i) * 14;
+        const pr = 1.2 + rng() * 2.2;
+        ctx.fillStyle = rgbaStr([228, 212, 182], (0.20 + rng() * 0.30) * intensity);
+        ctx.beginPath();
+        ctx.arc(px, py, pr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+      return;
+    }
+
     if (mode === 'clouds') {
       const rng = createRng(seed);
       const count = clamp(Math.round(Number(opts.count ?? 9)), 3, 20);
@@ -3587,6 +3984,12 @@
           case 'atmosphere':
             drawAtmosphereLayer(ctx, t, opts);
             break;
+          case 'swaying_foliage':
+          case 'foliage':
+          case 'olive':
+          case 'reeds':
+            drawSwayingFoliage(ctx, t, opts);
+            break;
           case 'guide':
             drawGuide(ctx, t, dur, opts);
             break;
@@ -3597,13 +4000,215 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // 13. drawSwayingFoliage(ctx, t, opts) — v5.0.1 Wind-Physics Botanical Silhouettes
+  // ---------------------------------------------------------------------------
+  /**
+   * Renders wind-physics organic swaying olive branches, wheat stalks, reeds, or meadow
+   * silhouettes with multi-layer Bezier stems, articulated leaf sway, warm sunlit rim-light,
+   * and drifting micro-pollen motes. 100% deterministic in `t` (0 Math.random).
+   *
+   * Supported `opts.style`: `'olive'` (default) | `'wheat'` | `'reeds'` | `'meadow'`
+   */
+  function drawSwayingFoliage(ctx, t, rawOpts) {
+    if (!ctx) return;
+    const opts = rawOpts || {};
+    const { w, h } = resolveDims(ctx, opts);
+    const style = String(opts.style || 'olive').trim().toLowerCase();
+    const count = clamp(Math.round(Number(opts.count ?? (style === 'olive' ? 14 : 26))), 4, 64);
+    const baseY = resolveCoord(opts.y, h, 1.02);
+    const scale = clamp(Number(opts.scale ?? 1.0), 0.35, 2.5);
+    const wind = clamp(Number(opts.wind ?? 1.0), -2.5, 2.5);
+    const speed = clamp(Number(opts.speed ?? 1.0), 0.15, 3.5);
+    const seed = Number(opts.seed ?? 909);
+    const sil = resolveSilhouetteStyle(opts, [30, 38, 22], 'rgba(248, 220, 152, 0.72)');
+    const baseRgb = opts.color ? parseColorRgb(opts.color, sil.baseRgb) : sil.baseRgb;
+    const rimColor = sil.rimColor;
+    const opacity = clamp01(Number(opts.opacity ?? sil.defaultOpacity));
+    const time = Number(t) || 0;
+
+    const rng = createRng(seed);
+    const stems = [];
+    for (let i = 0; i < count; i++) {
+      const depth = 0.52 + rng() * 0.62;
+      const sideBias = opts.side === 'left' ? rng() * 0.38 : opts.side === 'right' ? 0.62 + rng() * 0.38 : rng();
+      stems.push({
+        depth,
+        x0: sideBias * w,
+        stemH: (style === 'olive' ? 185 + rng() * 145 : style === 'reeds' ? 210 + rng() * 160 : 150 + rng() * 125) * scale * depth,
+        lean: (rng() - 0.5) * 44,
+        phase: rng() * Math.PI * 2,
+        freq: (1.1 + rng() * 0.7) * speed,
+        leafPairs: style === 'olive' ? 6 + Math.floor(rng() * 5) : 5 + Math.floor(rng() * 4),
+        thick: (style === 'olive' ? 3.2 : 2.4) * scale * depth,
+      });
+    }
+    stems.sort((a, b) => a.depth - b.depth);
+
+    ctx.save();
+    for (let i = 0; i < stems.length; i++) {
+      const st = stems[i];
+      const haze = clamp01(1 - (st.depth - 0.48) * 1.4);
+      const a = opacity * lerp(0.95, 0.46, haze);
+      const col = rgbaStr(
+        [
+          Math.round(lerp(baseRgb[0], sil.hazeRgb[0], haze * 0.45)),
+          Math.round(lerp(baseRgb[1], sil.hazeRgb[1], haze * 0.45)),
+          Math.round(lerp(baseRgb[2], sil.hazeRgb[2], haze * 0.45)),
+        ],
+        a
+      );
+
+      // Travelling wind gust wave across x0 + local FBM turbulence
+      const gust = Math.sin(time * st.freq - st.x0 * 0.004 + st.phase) + 0.42 * fbm1D(time * 1.3 + st.phase, i);
+      const bendX = (wind * 26 + gust * 28 * Math.abs(wind || 0.7)) * st.depth * scale;
+      const xBase = st.x0;
+      const yBase = baseY + (st.depth - 0.75) * 18;
+      const cp1x = xBase + st.lean * 0.35 + bendX * 0.25;
+      const cp1y = yBase - st.stemH * 0.38;
+      const cp2x = xBase + st.lean * 0.75 + bendX * 0.68;
+      const cp2y = yBase - st.stemH * 0.74;
+      const tipX = xBase + st.lean + bendX;
+      const tipY = yBase - st.stemH;
+
+      // Primary curved Bezier stem
+      ctx.strokeStyle = col;
+      ctx.lineCap = 'round';
+      ctx.lineWidth = st.thick;
+      ctx.beginPath();
+      ctx.moveTo(xBase, yBase);
+      ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, tipX, tipY);
+      ctx.stroke();
+
+      // Sunlit golden rim highlight along upper stem edge
+      ctx.strokeStyle = rimColor;
+      ctx.globalAlpha = a * 0.45;
+      ctx.lineWidth = Math.max(0.9, st.thick * 0.38);
+      ctx.beginPath();
+      ctx.moveTo(xBase + 1, yBase - st.stemH * 0.2);
+      ctx.quadraticCurveTo(cp2x + 1.2, cp2y, tipX + 1, tipY);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      // Sample cubic Bezier points for leaves / wheat grains / reed plumes
+      const sampleBezier = (u) => {
+        const inv = 1 - u;
+        const bx =
+          inv * inv * inv * xBase +
+          3 * inv * inv * u * cp1x +
+          3 * inv * u * u * cp2x +
+          u * u * u * tipX;
+        const by =
+          inv * inv * inv * yBase +
+          3 * inv * inv * u * cp1y +
+          3 * inv * u * u * cp2y +
+          u * u * u * tipY;
+        const tx =
+          3 * inv * inv * (cp1x - xBase) +
+          6 * inv * u * (cp2x - cp1x) +
+          3 * u * u * (tipX - cp2x);
+        const ty =
+          3 * inv * inv * (cp1y - yBase) +
+          6 * inv * u * (cp2y - cp1y) +
+          3 * u * u * (tipY - cp2y);
+        return { x: bx, y: by, ang: Math.atan2(ty, tx) };
+      };
+
+      if (style === 'wheat') {
+        // Golden wheat ear kernels + delicate awns along top 38% of stalk
+        for (let k = 0; k < 8; k++) {
+          const u = 0.62 + (k / 8) * 0.36;
+          const pt = sampleBezier(u);
+          for (let side = -1; side <= 1; side += 2) {
+            const kAng = pt.ang + side * 0.48 + Math.sin(time * 2.8 + k + i) * 0.05;
+            const kLen = (11 + (1 - k / 10) * 5) * scale * st.depth;
+            ctx.save();
+            ctx.translate(pt.x, pt.y);
+            ctx.rotate(kAng);
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.ellipse(kLen * 0.5, 0, kLen * 0.55, kLen * 0.22, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = rimColor;
+            ctx.globalAlpha = a * 0.55;
+            ctx.lineWidth = 0.8;
+            ctx.beginPath();
+            ctx.moveTo(kLen * 0.8, 0);
+            ctx.lineTo(kLen * 1.9, side * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      } else if (style === 'reeds') {
+        // Feathered reed plume head + slender ribbon leaves
+        const head = sampleBezier(0.92);
+        ctx.save();
+        ctx.translate(head.x, head.y);
+        ctx.rotate(head.ang + Math.PI * 0.5);
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 5.5 * scale * st.depth, 24 * scale * st.depth, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        for (let k = 0; k < 3; k++) {
+          const pt = sampleBezier(0.26 + k * 0.22);
+          const side = k % 2 === 0 ? 1 : -1;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 2.0 * scale * st.depth;
+          ctx.beginPath();
+          ctx.moveTo(pt.x, pt.y);
+          ctx.quadraticCurveTo(
+            pt.x + side * 26 * st.depth + bendX * 0.3,
+            pt.y - 24 * st.depth,
+            pt.x + side * 44 * st.depth + bendX * 0.55,
+            pt.y + 8 * st.depth
+          );
+          ctx.stroke();
+        }
+      } else {
+        // 'olive' / 'meadow' — Paired slender lanceolate leaves with organic flutter & rim light
+        for (let k = 0; k < st.leafPairs; k++) {
+          const u = 0.24 + (k / Math.max(1, st.leafPairs)) * 0.72;
+          const pt = sampleBezier(u);
+          const leafLen = (style === 'olive' ? 22 : 18) * (1.12 - u * 0.42) * scale * st.depth;
+          const leafW = leafLen * (style === 'olive' ? 0.28 : 0.22);
+          for (let side = -1; side <= 1; side += 2) {
+            const flutter = Math.sin(time * (3.2 + (k % 3) * 0.6) * speed + i + k * 0.9) * 0.14;
+            const lAng = pt.ang + side * 0.72 + flutter;
+            ctx.save();
+            ctx.translate(pt.x, pt.y);
+            ctx.rotate(lAng);
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.quadraticCurveTo(leafLen * 0.48, -leafW, leafLen, 0);
+            ctx.quadraticCurveTo(leafLen * 0.48, leafW, 0, 0);
+            ctx.closePath();
+            ctx.fill();
+            // Warm sunlit rim on upper leaf edge
+            ctx.strokeStyle = rimColor;
+            ctx.globalAlpha = a * 0.55;
+            ctx.lineWidth = 0.95;
+            ctx.beginPath();
+            ctx.moveTo(2, 0);
+            ctx.quadraticCurveTo(leafLen * 0.48, -leafW, leafLen, 0);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+    }
+    ctx.restore();
+  }
+
   globalScope.CinemaActors = {
-    __version: '3.8',
+    __version: '5.0.1',
     ACTOR_TYPES: [
       'bird_flock',
       'vultures',
       'deer',
       'wheat',
+      'swaying_foliage',
       'walking_caravan',
       'sailing_ship',
       'aircraft_route',
@@ -3618,6 +4223,7 @@
     drawSoaringVultures,
     drawRunningDeer,
     drawFallingWheat,
+    drawSwayingFoliage,
     drawWalkingCaravan,
     drawSailingShip,
     drawAircraftRoute,
