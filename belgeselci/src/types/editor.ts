@@ -224,6 +224,16 @@ export interface ProjectAnimationsFingerprintResponse {
 
 export type AtmosphereFxMode = 'off' | 'subtle' | 'vivid';
 
+export type AtmosphereFxOverride =
+  | 'auto'
+  | 'none'
+  | 'lightning'
+  | 'rain'
+  | 'smoke'
+  | 'embers'
+  | 'mist_wind'
+  | 'god_rays';
+
 export type AmbienceProfileId =
   | 'fire'
   | 'sea'
@@ -752,6 +762,8 @@ export interface TimelineScene {
   candidatesUsed?: SceneUsedCandidateMeta[];
   /** Optional explicit atmosphere tag override (fire|sea|river|storm|wind|temple|crowd|none) */
   atmosphereTag?: string;
+  /** v5.0.9: Per-scene WYSIWYG Atmosfer VFX manual override ('auto' | 'none' | 6 cinema profiles) */
+  atmosphereFxOverride?: AtmosphereFxOverride;
   /** Canonical image path synced with `filename` for ai_image / stock_image scenes */
   imagePath?: string;
   /** Legacy/secondary path aliases explicitly cleared on media replacement to prevent ghost images */

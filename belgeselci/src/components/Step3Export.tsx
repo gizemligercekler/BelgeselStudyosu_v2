@@ -4795,6 +4795,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         dissolveDurationSec={FIXED_DISSOLVE_SEC}
         zoomSpeedPerSec={zoomSpeedPerSec}
         visualMoodPreset={visualMoodPreset}
+        atmosphereFxMode={atmosphereFxMode}
         realSfxEvents={realSfxEnabled ? matchedRealSfxEvents : []}
         userSfxDefaults={sfxLibraryStatus?.userDefaults ?? null}
         brandConfig={brandConfig}

@@ -11652,19 +11652,20 @@ def _run_render_main(args: argparse.Namespace) -> None:
         prof = atmosphere_fx.classify_scene_atmosphere(ps)
         ps["atmosphere_profile"] = prof
         scene_atmosphere_profiles.append(prof)
-        if atmosphere_fx_mode != "off" and prof in atmosphere_fx.VISUAL_FX_PROFILES:
-            if prof not in atmo_fx_clip_cache:
+        fx_prof = atmosphere_fx.resolve_scene_atmosphere_fx_profile(ps, atmosphere_fx_mode)
+        if fx_prof is not None and fx_prof in atmosphere_fx.VISUAL_FX_PROFILES:
+            if fx_prof not in atmo_fx_clip_cache:
                 fx_p = atmosphere_fx.ensure_atmosphere_fx_clip(
-                    profile=prof,
+                    profile=fx_prof,
                     intensity=atmosphere_fx_mode,
                     cache_dir=effective_fx_cache_dir,
                     ffmpeg_bin=ffmpeg_bin,
                 )
                 if fx_p is not None:
-                    atmo_fx_clip_cache[prof] = fx_p
-            if prof in atmo_fx_clip_cache:
-                ps["atmosphere_fx_path"] = atmo_fx_clip_cache[prof]
-                ps["atmosphere_fx_opacity"] = atmosphere_fx.get_profile_opacity(prof, atmosphere_fx_mode)
+                    atmo_fx_clip_cache[fx_prof] = fx_p
+            if fx_prof in atmo_fx_clip_cache:
+                ps["atmosphere_fx_path"] = atmo_fx_clip_cache[fx_prof]
+                ps["atmosphere_fx_opacity"] = atmosphere_fx.get_profile_opacity(fx_prof, atmosphere_fx_mode)
                 atmo_fx_applied_scenes += 1
             else:
                 ps["atmosphere_fx_path"] = None

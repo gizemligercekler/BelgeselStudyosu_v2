@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Eye,
   Image as ImageIcon,
   Loader2,
   Play,
@@ -43,6 +44,11 @@ import {
 } from '../utils/customHtmlTextEditor';
 import { buildProjectMediaUrl } from '../utils/sceneMediaMeta';
 import { StockMediaPickerDrawer } from './StockMediaPickerDrawer';
+import {
+  MOTION_ATMOSPHERE_OPTIONS,
+  MotionAtmosphereChoice,
+  normalizeMotionAtmosphereChoice,
+} from './SceneVisualFxPopover';
 
 type MotionTemplateChoice =
   | 'living_photo'
@@ -268,6 +274,8 @@ interface MotionEditorDrawerProps {
   /** v4.9.6: Atomik arka plan (backdrop) otomatik kayıt + anında bayat işaretleme (0 ekstra buton) */
   onBackdropAutoSave?: (nextSpec: SceneMotionSpec, changedPath: string) => void | Promise<void>;
   onRenderScene: (nextSpec: SceneMotionSpec) => Promise<void>;
+  /** v5.0.9: Canlı 16:9 animasyon & aktör önizleme pop-up açıcısı */
+  onOpenAnimationPreview?: (focusActorLabel?: string) => void;
   onClose: () => void;
 }
 
@@ -324,6 +332,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   onSaveSpec,
   onBackdropAutoSave,
   onRenderScene,
+  onOpenAnimationPreview,
   onClose,
 }) => {
   const rawData = (scene.motionSpec?.data || {}) as Record<string, unknown>;
@@ -351,6 +360,10 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
   const [backdropPickerTarget, setBackdropPickerTarget] = useState<
     'main' | 'left' | 'right' | null
   >(null);
+  // v5.0.9: Universal motionSpec.data.atmosphere control across custom_html / split_compare / living_photo / all templates
+  const [motionAtmosphere, setMotionAtmosphere] = useState<MotionAtmosphereChoice>(() =>
+    normalizeMotionAtmosphereChoice(rawData.atmosphere)
+  );
 
   // New v3.5: 0) living_photo fields (Canlanan Fotoğraf + CinemaActors)
   const [lpEra, setLpEra] = useState<string>(
@@ -738,6 +751,13 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     }
     if (typeof rawData.visualPrompt === 'string' && rawData.visualPrompt.trim()) {
       out.visualPrompt = rawData.visualPrompt.trim();
+    }
+    if (template !== 'parallax_stage') {
+      if (motionAtmosphere !== 'auto') {
+        out.atmosphere = motionAtmosphere;
+      } else {
+        delete out.atmosphere;
+      }
     }
     return out;
   };
@@ -1228,6 +1248,17 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
           )}
         </div>
         <div className="flex items-center gap-2">
+          {onOpenAnimationPreview && (
+            <button
+              type="button"
+              onClick={() => onOpenAnimationPreview()}
+              title="Bu animasyonu 16:9 canlı pop-up içinde önizle"
+              className="flex cursor-pointer items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 transition-all hover:border-emerald-400/75 hover:bg-emerald-500/25 active:scale-[0.98]"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              <span>Önizle</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}
@@ -1559,6 +1590,48 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         )}
       </div>
 
+      {/* v5.0.9: Universal Sahne Atmosfer Efekti (motionSpec.data.atmosphere) */}
+      {template !== 'parallax_stage' && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17]/80 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[11px] font-semibold text-[#CBD5E1]">
+              ✨ Sahne Atmosferi:
+            </span>
+            {MOTION_ATMOSPHERE_OPTIONS.map((opt) => {
+              const active = motionAtmosphere === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setMotionAtmosphere(opt.id)}
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-all active:scale-[0.98] ${
+                    active
+                      ? opt.id === 'none'
+                        ? 'border-rose-400/65 bg-rose-500/20 text-rose-100'
+                        : 'border-violet-400/70 bg-violet-500/22 text-violet-100'
+                      : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.24] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  <span>{opt.emoji}</span>
+                  <span>{opt.labelTr}</span>
+                </button>
+              );
+            })}
+          </div>
+          {onOpenAnimationPreview && (
+            <button
+              type="button"
+              onClick={() => onOpenAnimationPreview()}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-white/[0.14] bg-white/[0.06] px-2 py-1 text-[10.5px] font-semibold text-[#E2E8F0] transition-all hover:border-violet-400/60 hover:bg-violet-500/20 hover:text-violet-100 active:scale-[0.98]"
+            >
+              <Eye className="h-3 w-3" />
+              <span>Önizle</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Dynamic Form Fields */}
       <div className="mt-3.5 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/75 p-3.5">
         {template === 'living_photo' && (
@@ -1569,9 +1642,21 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                 <span className="text-[11px] font-semibold text-emerald-200">
                   🎬 Sinematik Aktör Katmanları ({lpActors.length}/6 · CinemaActors v3.5)
                 </span>
-                <span className="text-[10px] text-[#94A3B8]">
-                  Aktör ekleyin, düzenlemek için chip&apos;e tıklayın
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] text-[#94A3B8]">
+                    Aktör ekleyin, düzenlemek için chip&apos;e tıklayın
+                  </span>
+                  {onOpenAnimationPreview && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimationPreview('Sinematik Aktörler')}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-100 transition-all hover:border-emerald-400/75 hover:bg-emerald-500/25 active:scale-[0.98]"
+                    >
+                      <Eye className="h-3 w-3" />
+                      <span>Önizle</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Active Actor Chips */}
@@ -1614,6 +1699,19 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
                             </span>
                           )}
                         </button>
+                        {onOpenAnimationPreview && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenAnimationPreview(CINEMA_ACTOR_LABEL_MAP[actor.type] || actor.type);
+                            }}
+                            className="ml-0.5 cursor-pointer rounded-full p-0.5 text-emerald-300/80 hover:bg-emerald-500/25 hover:text-emerald-100"
+                            title={`${CINEMA_ACTOR_LABEL_MAP[actor.type] || actor.type} katmanını 16:9 canlı önizle`}
+                          >
+                            <Eye className="h-3 w-3" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -2979,6 +3077,17 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
           {scene.renderDurationSec.toFixed(1)} sn · dissolve dahil)
         </span>
         <div className="flex items-center gap-2">
+          {onOpenAnimationPreview && (
+            <button
+              type="button"
+              onClick={() => onOpenAnimationPreview()}
+              title="Bu animasyonu 16:9 canlı pop-up içinde önizle"
+              className="flex cursor-pointer items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 transition-all hover:border-emerald-400/75 hover:bg-emerald-500/25 active:scale-[0.98]"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              <span>Önizle</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}

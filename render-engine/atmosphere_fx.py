@@ -82,6 +82,14 @@ VISUAL_FX_PROFILES: tuple[str, ...] = (
     "sea",
     "river",
 )
+VALID_FX_OVERRIDE_PROFILES: tuple[str, ...] = (
+    "lightning",
+    "rain",
+    "smoke",
+    "embers",
+    "mist_wind",
+    "god_rays",
+)
 VALID_ATMOSPHERE_TAGS: frozenset[str] = frozenset(ALL_AMBIENCE_PROFILES) | frozenset({"none"})
 VALID_FX_INTENSITIES: tuple[str, ...] = ("off", "subtle", "vivid")
 
@@ -452,9 +460,61 @@ def _collect_scene_text_buckets(scene: dict | None) -> tuple[str, str]:
     )
 
 
+def get_scene_atmosphere_fx_override(scene: dict | None) -> str:
+    """
+    v5.0.9: Extracts the explicit per-scene `atmosphereFxOverride` directive with strict precedence.
+    Returns:
+      - `'none'` when explicitly disabled (`'none'` or `'off'`)
+      - One of `VALID_FX_OVERRIDE_PROFILES` (`lightning|rain|smoke|embers|mist_wind|god_rays`) when manually forced
+      - `'auto'` otherwise (defer to automatic classification).
+    """
+    for d in _iter_scene_dicts(scene):
+        for key in ("atmosphereFxOverride", "atmosphere_fx_override"):
+            raw = d.get(key)
+            if isinstance(raw, str) and raw.strip():
+                norm = normalize_tr_ascii(raw.strip())
+                if norm in ("none", "off"):
+                    return "none"
+                if norm in VALID_FX_OVERRIDE_PROFILES:
+                    return norm
+                if norm == "auto":
+                    return "auto"
+    return "auto"
+
+
+def resolve_scene_atmosphere_fx_profile(
+    scene: dict | None,
+    global_mode: str = "subtle",
+) -> str | None:
+    """
+    v5.0.9: Resolves the effective visual Atmosphere VFX profile for a scene, or `None` when disabled.
+    Strict priority:
+      1. Global `atmosphereFxMode == 'off'` -> `None`
+      2. Excluded infographic/custom HTML/brand template -> `None`
+      3. `atmosphereFxOverride == 'none' | 'off'` -> `None` (blocks all auto-detection)
+      4. `atmosphereFxOverride` in 6 cinema profiles -> directly returns that profile (even without keywords)
+      5. `'auto'` / omitted -> falls back to `classify_scene_atmosphere(scene)` if in `VISUAL_FX_PROFILES`.
+    """
+    if normalize_fx_intensity(global_mode) == "off":
+        return None
+    if not isinstance(scene, dict):
+        return None
+    if is_excluded_atmosphere_scene(scene):
+        return None
+
+    override = get_scene_atmosphere_fx_override(scene)
+    if override == "none":
+        return None
+    if override in VALID_FX_OVERRIDE_PROFILES:
+        return override
+
+    prof = classify_scene_atmosphere(scene)
+    return prof if prof in VISUAL_FX_PROFILES else None
+
+
 def classify_scene_atmosphere(scene: dict | None) -> str:
     """
-    Universal 0-LLM deterministic atmosphere classifier (v5.0.1 strict visual-first + negative shield).
+    Universal 0-LLM deterministic atmosphere classifier (v5.0.9 override + v5.0.1 strict visual-first + negative shield).
     Returns one of:
       `'lightning' | 'rain' | 'smoke' | 'embers' | 'mist_wind' | 'god_rays' |
        'fire' | 'sea' | 'river' | 'storm' | 'wind' | 'temple' | 'crowd' | 'none'`.
@@ -464,6 +524,13 @@ def classify_scene_atmosphere(scene: dict | None) -> str:
 
     if is_excluded_atmosphere_scene(scene):
         return "none"
+
+    # 0) v5.0.9: Strict per-scene manual `atmosphereFxOverride` precedence
+    override = get_scene_atmosphere_fx_override(scene)
+    if override == "none":
+        return "none"
+    if override in VALID_FX_OVERRIDE_PROFILES:
+        return override
 
     visual_text, narration_text = _collect_scene_text_buckets(scene)
     combined_text = f"{visual_text} {narration_text}".strip()

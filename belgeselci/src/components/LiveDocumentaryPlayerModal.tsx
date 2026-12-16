@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AtmosphereFxMode,
   BrandMusicTrackInfo,
   BrandPackagingConfig,
   ChapterTitleEntry,
@@ -19,6 +20,10 @@ import type {
   TimelineScene,
   TranscriptSegment,
 } from '../types/editor';
+import {
+  CinemaVfxPreviewOverlay,
+  resolvePreviewAtmosphereProfile,
+} from './CinemaVfxPreviewOverlay';
 import {
   buildProjectAudioUrl,
   fetchBrandStatus,
@@ -53,6 +58,7 @@ interface LiveDocumentaryPlayerModalProps {
   dissolveDurationSec?: number;
   zoomSpeedPerSec?: number;
   visualMoodPreset?: VisualMoodPreset | string;
+  atmosphereFxMode?: AtmosphereFxMode;
   realSfxEvents?: RealSfxEvent[];
   userSfxDefaults?: Record<string, number> | null;
   brandConfig?: BrandPackagingConfig | null;
@@ -148,6 +154,7 @@ export const LiveDocumentaryPlayerModal: React.FC<LiveDocumentaryPlayerModalProp
   dissolveDurationSec = 0.8,
   zoomSpeedPerSec = 0.0085,
   visualMoodPreset = 'neutral',
+  atmosphereFxMode = 'subtle',
   realSfxEvents = [],
   userSfxDefaults,
   brandConfig: brandConfigProp,
@@ -308,6 +315,11 @@ export const LiveDocumentaryPlayerModal: React.FC<LiveDocumentaryPlayerModalProp
   const activeMoodGrade = useMemo(
     () => resolveEffectiveSceneMoodGrade(visualMoodPreset, activeScene),
     [visualMoodPreset, activeScene]
+  );
+
+  const activeVfxProfile = useMemo(
+    () => resolvePreviewAtmosphereProfile(activeScene, atmosphereFxMode),
+    [activeScene, atmosphereFxMode]
   );
 
   const stopActiveSfx = useCallback((immediate = false) => {
@@ -840,6 +852,16 @@ export const LiveDocumentaryPlayerModal: React.FC<LiveDocumentaryPlayerModalProp
             <div
               className="absolute inset-0 pointer-events-none"
               style={{ background: activeMoodGrade.glowOverlayCss }}
+            />
+          )}
+
+          {/* v5.0.9: 1:1 Cinema Volumetric VFX Live Overlay (honors per-scene atmosphereFxOverride) */}
+          {activeVfxProfile && (
+            <CinemaVfxPreviewOverlay
+              profile={activeVfxProfile}
+              elapsedSec={activeSnapshot?.localTimeSec ?? 0}
+              sceneOrder={activeScene?.orderNumber ?? 1}
+              mode={atmosphereFxMode}
             />
           )}
 

@@ -257,11 +257,21 @@
 
   /* --------------------------------------------------------------------------
    * 3. Deterministic Atmosphere & Volumetric Light Engine (purely seeded)
-   *    Moods: golden | ember | storm | lightning | archival | cosmos
+   *    Moods: golden | ember | storm | lightning | archival | cosmos | none
    * -------------------------------------------------------------------------- */
   function resolveMood(hint) {
     var raw = String(hint || "").trim().toLowerCase();
-    if (!raw) return "golden";
+    if (!raw || raw === "auto") return "golden";
+    if (
+      raw === "none" ||
+      raw === "off" ||
+      raw === "yok" ||
+      raw === "kapali" ||
+      raw === "kapalı" ||
+      raw === "disabled"
+    ) {
+      return "none";
+    }
     if (
       raw === "golden" ||
       raw === "ember" ||
@@ -290,6 +300,39 @@
     return "golden";
   }
 
+  /* v5.0.9: Deterministic Midpoint-Displacement Fractal Bolt Generator (zero Math.random, >= 16 fracture points) */
+  function midpointDisplaceBolt(x0, y0, x1, y1, depth, dispScale, seed) {
+    var pts = [
+      { x: x0, y: y0 },
+      { x: x1, y: y1 },
+    ];
+    var curDisp = dispScale;
+    var levels = Math.max(1, Math.min(6, Math.floor(depth)));
+    for (var lvl = 0; lvl < levels; lvl++) {
+      var next = [pts[0]];
+      for (var i = 0; i < pts.length - 1; i++) {
+        var a = pts[i];
+        var b = pts[i + 1];
+        var mx = (a.x + b.x) * 0.5;
+        var my = (a.y + b.y) * 0.5;
+        var dx = b.x - a.x;
+        var dy = b.y - a.y;
+        var len = Math.sqrt(dx * dx + dy * dy);
+        if (len > 0.0001) {
+          var px = -dy / len;
+          var py = dx / len;
+          var jitter = (detNoise(seed * 31.7 + lvl * 19.3 + i * 7.13 + 3.1) - 0.5) * 2.0;
+          mx += px * jitter * curDisp;
+          my += py * jitter * curDisp * 0.32;
+        }
+        next.push({ x: mx, y: my }, b);
+      }
+      pts = next;
+      curDisp *= 0.54;
+    }
+    return pts;
+  }
+
   function safeRadialGlow(ctx, x, y, r0, r1, stops) {
     if (typeof ctx.createRadialGradient === "function") {
       var g = ctx.createRadialGradient(x, y, r0, x, y, r1);
@@ -306,7 +349,15 @@
   }
 
   function renderAtmosphere(canvas, t, mood, options) {
-    var resolvedMood = resolveMood(mood);
+    var opts = options && typeof options === "object" ? options : {};
+    var globalOverride =
+      !opts.ignoreOverride &&
+      typeof window !== "undefined" &&
+      typeof window.__CINEMA_V6_ATMOSPHERE_OVERRIDE__ === "string"
+        ? window.__CINEMA_V6_ATMOSPHERE_OVERRIDE__.trim().toLowerCase()
+        : "";
+    var effectiveMoodInput = globalOverride && globalOverride !== "auto" ? globalOverride : mood;
+    var resolvedMood = resolveMood(effectiveMoodInput);
     var time = Math.max(0, parseNum(t, 0));
     if (!canvas || typeof canvas.getContext !== "function") {
       return { mood: resolvedMood, particleCount: 0, t: time };
@@ -314,7 +365,6 @@
     var ctx = canvas.getContext("2d");
     if (!ctx) return { mood: resolvedMood, particleCount: 0, t: time };
 
-    var opts = options && typeof options === "object" ? options : {};
     var w = parseNum(canvas.width, 1920);
     var h = parseNum(canvas.height, 1080);
     var intensity = Math.max(0.15, Math.min(2.0, parseNum(opts.intensity, 1.0)));
@@ -322,6 +372,9 @@
 
     if (typeof ctx.clearRect === "function") {
       ctx.clearRect(0, 0, w, h);
+    }
+    if (resolvedMood === "none") {
+      return { mood: "none", particleCount: 0, t: Number(time.toFixed(4)) };
     }
     if (typeof ctx.save === "function") ctx.save();
 
@@ -430,27 +483,30 @@
       }
       particleCount += mistBands;
     } else if (resolvedMood === "lightning") {
-      // v4.9.5: Dark storm atmosphere + deterministic ~3.2s beat()-timed branched natural sky lightning
-      // Strictly localized upper-sky glow (NEVER harsh strobe full-screen white flash!)
+      // v5.0.9: Cinema-Quality Volumetric Fractal Lightning (0 blur(), 0deg/0px flat 2D broadcast safe)
+      // 75% Upper-Cloud Sheet Flash (cold blue-silver organic radial cloud glow) +
+      // 25% Midpoint-Displacement Fractal Bolt Channel (depth >= 4, 16+ fine fracture points, core <= 1.5px)
       var lCycleSec = 3.2;
       var lTimeShift = time + seedOffset * 0.65;
       var lCycleIdx = Math.floor(lTimeShift / lCycleSec);
       var lCycleT = posMod(lTimeShift, lCycleSec);
+
+      // Realistic double-flash envelope: leader pulse -> dark inter-stroke dip -> return-stroke peak -> smooth optical decay
       var primaryPulse =
-        beat(lCycleT, 0.30, 0.38, "expo") * (1 - beat(lCycleT, 0.40, 0.60, "sine"));
+        beat(lCycleT, 0.28, 0.33, "expo") * (1 - beat(lCycleT, 0.34, 0.42, "sine")) * 0.68;
       var restrikePulse =
-        beat(lCycleT, 0.52, 0.58, "expo") * (1 - beat(lCycleT, 0.60, 0.78, "sine")) * 0.64;
+        beat(lCycleT, 0.44, 0.51, "expo") * (1 - beat(lCycleT, 0.52, 0.84, "sine"));
       var lStrike = clamp01(Math.max(primaryPulse, restrikePulse));
 
-      // Subtle dark storm mist layers
+      // Subtle dark storm mist layers across upper-mid atmosphere
       var lMistBands = 8;
       for (var lm = 0; lm < lMistBands; lm++) {
         var lmn1 = detNoise(lm * 9.37 + 1.9 + seedOffset);
         var lmn2 = detNoise(lm * 13.7 + 4.8 + seedOffset);
         var lmx = posMod(lmn1 * (w + 600) + (34 + lmn2 * 40) * time, w + 600) - 300;
-        var lmy = h * (0.18 + lmn2 * 0.56) + Math.sin(time * 0.48 + lm) * 14;
+        var lmy = h * (0.16 + lmn2 * 0.54) + Math.sin(time * 0.48 + lm) * 14;
         var lmr = 220 + lmn1 * 230;
-        var lmAlpha = (0.042 + lmn2 * 0.04) * intensity;
+        var lmAlpha = (0.040 + lmn2 * 0.036) * intensity;
         safeRadialGlow(ctx, lmx, lmy, 12, lmr, [
           [0, "rgba(138, 168, 212, " + lmAlpha.toFixed(4) + ")"],
           [0.55, "rgba(96, 124, 168, " + (lmAlpha * 0.42).toFixed(4) + ")"],
@@ -458,70 +514,118 @@
         ]);
       }
 
-      // Deterministic upper-sky localized glow + natural branched lightning bolt
       if (lStrike > 0.015) {
         var boltSeed = lCycleIdx * 17.31 + seedOffset * 3.1;
-        var anchorX = w * (0.24 + detNoise(boltSeed + 1.1) * 0.52);
-        var glowAlpha = Math.min(0.28, 0.22 * lStrike * intensity);
-        safeRadialGlow(ctx, anchorX, h * 0.12, 16, w * 0.46, [
-          [0, "rgba(218, 236, 255, " + glowAlpha.toFixed(4) + ")"],
-          [0.42, "rgba(150, 192, 245, " + (glowAlpha * 0.45).toFixed(4) + ")"],
-          [1, "rgba(96, 134, 196, 0)"],
+        var anchorFrac = 0.24 + detNoise(boltSeed + 1.1) * 0.52;
+        var anchorX = w * anchorFrac;
+
+        // 75% Upper-Cloud Sheet Flash: multi-layered organic cold blue-silver radial glow
+        // Strictly localized to upper cloud canopy (NEVER harsh full-screen white strobe!)
+        var cloudPrimaryAlpha = Math.min(0.32, 0.26 * lStrike * intensity);
+        safeRadialGlow(ctx, anchorX, h * 0.09, 14, w * 0.36, [
+          [0, "rgba(226, 236, 255, " + cloudPrimaryAlpha.toFixed(4) + ")"],
+          [0.38, "rgba(168, 198, 252, " + (cloudPrimaryAlpha * 0.52).toFixed(4) + ")"],
+          [0.72, "rgba(118, 152, 224, " + (cloudPrimaryAlpha * 0.18).toFixed(4) + ")"],
+          [1, "rgba(88, 122, 192, 0)"],
+        ]);
+        var scatterX = w * (0.5 + (anchorFrac - 0.5) * 0.42);
+        var cloudScatterAlpha = Math.min(0.20, 0.16 * lStrike * intensity);
+        safeRadialGlow(ctx, scatterX, h * 0.15, 24, w * 0.48, [
+          [0, "rgba(198, 220, 255, " + cloudScatterAlpha.toFixed(4) + ")"],
+          [0.48, "rgba(138, 174, 238, " + (cloudScatterAlpha * 0.42).toFixed(4) + ")"],
+          [1, "rgba(86, 118, 186, 0)"],
+        ]);
+        var sideLobeX = anchorX + (detNoise(boltSeed + 4.9) > 0.5 ? 1 : -1) * w * 0.14;
+        var cloudLobeAlpha = Math.min(0.16, 0.13 * lStrike * intensity);
+        safeRadialGlow(ctx, sideLobeX, h * 0.12, 10, w * 0.26, [
+          [0, "rgba(210, 226, 255, " + cloudLobeAlpha.toFixed(4) + ")"],
+          [0.52, "rgba(146, 180, 242, " + (cloudLobeAlpha * 0.38).toFixed(4) + ")"],
+          [1, "rgba(92, 126, 194, 0)"],
         ]);
 
-        var pts = [{ x: anchorX, y: 0 }];
-        var curX = anchorX;
-        var curY = 0;
-        var segCount = 7;
-        var totalDrop = h * (0.36 + detNoise(boltSeed + 2.7) * 0.14);
-        for (var seg = 1; seg <= segCount; seg++) {
-          var jitter = (detNoise(boltSeed + seg * 5.13) - 0.5) * (w * 0.055);
-          curX += jitter;
-          curY = (totalDrop * seg) / segCount;
-          pts.push({ x: curX, y: curY });
-        }
+        // 25% Midpoint-Displacement Fractal Bolt Channel (depth=5 -> 33 points, razor-fine core <= 1.5px)
+        var driftSign = detNoise(boltSeed + 2.1) > 0.5 ? 1 : -1;
+        var endX = anchorX + driftSign * w * (0.03 + detNoise(boltSeed + 2.4) * 0.045);
+        var totalDrop = h * (0.34 + detNoise(boltSeed + 2.7) * 0.13);
+        var fractalPts = midpointDisplaceBolt(
+          anchorX,
+          0,
+          endX,
+          totalDrop,
+          5,
+          w * 0.032,
+          boltSeed + 7.3
+        );
 
-        // Soft outer lightning halo
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        ctx.strokeStyle = "rgba(168, 212, 255, " + Math.min(0.42, 0.36 * lStrike * intensity).toFixed(4) + ")";
-        ctx.lineWidth = 7.0;
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (var pi = 1; pi < pts.length; pi++) ctx.lineTo(pts[pi].x, pts[pi].y);
-        ctx.stroke();
+        var strokeFractalChannel = function (pathPts, coreW, haloW, gain) {
+          if (!pathPts || pathPts.length < 2) return;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
 
-        // Crisp pale silver-white bolt core
-        ctx.strokeStyle = "rgba(242, 249, 255, " + Math.min(0.90, 0.85 * lStrike * intensity).toFixed(4) + ")";
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (var pj = 1; pj < pts.length; pj++) ctx.lineTo(pts[pj].x, pts[pj].y);
-        ctx.stroke();
-
-        // Two natural secondary forks branching from upper/mid trunk
-        for (var fk = 0; fk < 2; fk++) {
-          var fkIdx = fk === 0 ? 2 : 4;
-          var origin = pts[fkIdx];
-          var dirSign = fk === 0 ? (detNoise(boltSeed + 31.4) > 0.5 ? 1 : -1) : (detNoise(boltSeed + 41.7) > 0.5 ? -1 : 1);
-          var fx1 = origin.x + dirSign * (28 + detNoise(boltSeed + fk * 9.3 + 5.1) * 38);
-          var fy1 = origin.y + 34 + detNoise(boltSeed + fk * 9.3 + 7.2) * 32;
-          var fx2 = fx1 + dirSign * (22 + detNoise(boltSeed + fk * 9.3 + 11.4) * 34);
-          var fy2 = fy1 + 30 + detNoise(boltSeed + fk * 9.3 + 13.8) * 30;
-          ctx.strokeStyle = "rgba(218, 238, 255, " + Math.min(0.68, 0.58 * lStrike * intensity).toFixed(4) + ")";
-          ctx.lineWidth = 1.4;
+          // Soft translucent blue-silver outer atmospheric halo
+          ctx.strokeStyle =
+            "rgba(156, 194, 255, " +
+            Math.min(0.24, 0.21 * lStrike * intensity * gain).toFixed(4) +
+            ")";
+          ctx.lineWidth = haloW;
           ctx.beginPath();
-          ctx.moveTo(origin.x, origin.y);
-          ctx.lineTo(fx1, fy1);
-          ctx.lineTo(fx2, fy2);
+          ctx.moveTo(pathPts[0].x, pathPts[0].y);
+          for (var hi = 1; hi < pathPts.length; hi++) ctx.lineTo(pathPts[hi].x, pathPts[hi].y);
           ctx.stroke();
+
+          // Inner silver-blue corona
+          ctx.strokeStyle =
+            "rgba(206, 228, 255, " +
+            Math.min(0.42, 0.36 * lStrike * intensity * gain).toFixed(4) +
+            ")";
+          ctx.lineWidth = Math.max(coreW * 1.9, haloW * 0.38);
+          ctx.beginPath();
+          ctx.moveTo(pathPts[0].x, pathPts[0].y);
+          for (var mi = 1; mi < pathPts.length; mi++) ctx.lineTo(pathPts[mi].x, pathPts[mi].y);
+          ctx.stroke();
+
+          // Razor-fine electric-white core (strictly <= 1.5px)
+          ctx.strokeStyle =
+            "rgba(250, 252, 255, " +
+            Math.min(0.92, 0.88 * lStrike * intensity * gain).toFixed(4) +
+            ")";
+          ctx.lineWidth = Math.min(1.5, coreW);
+          ctx.beginPath();
+          ctx.moveTo(pathPts[0].x, pathPts[0].y);
+          for (var ci = 1; ci < pathPts.length; ci++) ctx.lineTo(pathPts[ci].x, pathPts[ci].y);
+          ctx.stroke();
+        };
+
+        strokeFractalChannel(fractalPts, 1.35, 8.5, 1.0);
+
+        // 3 natural tapering capillary side branches (midpoint-displaced depth=3)
+        var lastIdx = fractalPts.length - 1;
+        var branchDefs = [
+          { frac: 0.24, sign: driftSign, wf: 0.095, hf: 0.125, core: 0.85, halo: 4.4, gain: 0.64 },
+          { frac: 0.48, sign: -driftSign, wf: 0.082, hf: 0.110, core: 0.72, halo: 3.6, gain: 0.50 },
+          { frac: 0.68, sign: driftSign, wf: 0.062, hf: 0.085, core: 0.60, halo: 2.8, gain: 0.36 },
+        ];
+        for (var bi = 0; bi < branchDefs.length; bi++) {
+          var bd = branchDefs[bi];
+          var bIdx = Math.max(1, Math.min(lastIdx - 1, Math.floor(lastIdx * bd.frac)));
+          var originPt = fractalPts[bIdx];
+          var bPts = midpointDisplaceBolt(
+            originPt.x,
+            originPt.y,
+            originPt.x + bd.sign * w * (bd.wf * (0.85 + detNoise(boltSeed + bi * 11.7) * 0.3)),
+            originPt.y + h * (bd.hf * (0.85 + detNoise(boltSeed + bi * 15.3) * 0.3)),
+            3,
+            w * 0.014,
+            boltSeed + 41.0 + bi * 19.7
+          );
+          strokeFractalChannel(bPts, bd.core, bd.halo, bd.gain);
         }
       }
 
       // Fine slanting storm rain streaks
       particleCount = Math.max(28, Math.min(80, parseNum(opts.count, 44)));
-      ctx.strokeStyle = "rgba(182, 208, 238, " + (0.14 * intensity).toFixed(4) + ")";
-      ctx.lineWidth = 1.15;
+      ctx.strokeStyle = "rgba(182, 208, 238, " + (0.12 * intensity).toFixed(4) + ")";
+      ctx.lineWidth = 0.95;
       for (var lst = 0; lst < particleCount; lst++) {
         var lsn1 = detNoise(lst * 5.91 + 2.7 + seedOffset);
         var lsn2 = detNoise(lst * 7.33 + 6.1 + seedOffset);
@@ -529,7 +633,7 @@
         var lsy = posMod(lsn2 * h + time * (165 + lsn1 * 105), h);
         ctx.beginPath();
         ctx.moveTo(lsx, lsy);
-        ctx.lineTo(lsx + 7, lsy + 18 + lsn2 * 11);
+        ctx.lineTo(lsx + 6, lsy + 16 + lsn2 * 10);
         ctx.stroke();
       }
       particleCount += lMistBands;

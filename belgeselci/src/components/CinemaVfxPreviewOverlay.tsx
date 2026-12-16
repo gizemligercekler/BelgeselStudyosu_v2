@@ -61,11 +61,28 @@ const PROFILE_PREVIEW_RULES: ReadonlyArray<{
   },
 ];
 
-export function resolvePreviewAtmosphereProfile(
-  scene: TimelineScene | null,
-  atmosphereFxMode: AtmosphereFxMode
+export function normalizeAtmosphereFxOverrideProfile(
+  raw: unknown
+): CinemaVfxPreviewProfile | 'none' | 'auto' {
+  const norm = String(raw || '').trim().toLowerCase();
+  if (norm === 'none' || norm === 'off') return 'none';
+  if (
+    norm === 'lightning' ||
+    norm === 'rain' ||
+    norm === 'smoke' ||
+    norm === 'embers' ||
+    norm === 'mist_wind' ||
+    norm === 'god_rays'
+  ) {
+    return norm;
+  }
+  return 'auto';
+}
+
+export function resolveAutoPreviewAtmosphereProfile(
+  scene: TimelineScene | null
 ): CinemaVfxPreviewProfile | null {
-  if (!scene || atmosphereFxMode === 'off') return null;
+  if (!scene) return null;
   if (resolveSceneMediaType(scene) === 'motion_graphic') return null;
 
   const rawTag = String(scene.atmosphereTag || '').trim().toLowerCase();
@@ -90,6 +107,21 @@ export function resolvePreviewAtmosphereProfile(
     return 'lightning';
   }
   return null;
+}
+
+export function resolvePreviewAtmosphereProfile(
+  scene: TimelineScene | null,
+  atmosphereFxMode: AtmosphereFxMode
+): CinemaVfxPreviewProfile | null {
+  if (!scene || atmosphereFxMode === 'off') return null;
+  if (resolveSceneMediaType(scene) === 'motion_graphic') return null;
+
+  // v5.0.9: Strict per-scene manual `atmosphereFxOverride` precedence
+  const override = normalizeAtmosphereFxOverrideProfile(scene.atmosphereFxOverride);
+  if (override === 'none') return null;
+  if (override !== 'auto') return override;
+
+  return resolveAutoPreviewAtmosphereProfile(scene);
 }
 
 function qrand(idx: number, salt: number): number {

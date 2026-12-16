@@ -26,6 +26,8 @@ export interface SfxMatchableScene {
   sourceFile?: string;
   atmosphereTag?: string;
   atmosphereFx?: string;
+  /** v5.0.9: Per-scene WYSIWYG Atmosfer VFX manual override ('auto' | 'none' | 6 cinema profiles) */
+  atmosphereFxOverride?: string;
   mediaMeta?: {
     title?: string;
     description?: string;
@@ -506,6 +508,8 @@ interface ExtractedSceneSignals {
   soaringBirdHint: boolean;
   visualPhysicalConcepts: Set<PhysicalSfxConcept>;
   hasContradictingStaticVisual: boolean;
+  /** v5.0.9: true when user explicitly set atmosphereFxOverride === 'none' */
+  atmosphereFxSuppressed: boolean;
 }
 
 function detectVisualPhysicalConcepts(
@@ -678,12 +682,28 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
         ]
   ).filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
-  const atmosphereParts = [
-    scene.atmosphereFx,
-    scene.atmosphereTag,
-    typeof msData.atmosphere === 'string' ? msData.atmosphere : '',
-    typeof msData.atmosphereFx === 'string' ? msData.atmosphereFx : '',
-  ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  const rawAtmoOverride = foldAscii(String(scene.atmosphereFxOverride || ''));
+  const atmosphereFxSuppressed = rawAtmoOverride === 'none' || rawAtmoOverride === 'off';
+  const explicitAtmoOverride =
+    !atmosphereFxSuppressed &&
+    rawAtmoOverride &&
+    rawAtmoOverride !== 'auto'
+      ? rawAtmoOverride
+      : '';
+
+  const rawMotionAtmo =
+    typeof msData.atmosphere === 'string' ? foldAscii(msData.atmosphere) : '';
+  const motionAtmoSuppressed = rawMotionAtmo === 'none' || rawMotionAtmo === 'off';
+
+  const atmosphereParts = atmosphereFxSuppressed
+    ? []
+    : [
+        explicitAtmoOverride,
+        scene.atmosphereFx,
+        scene.atmosphereTag,
+        !motionAtmoSuppressed && typeof msData.atmosphere === 'string' ? msData.atmosphere : '',
+        typeof msData.atmosphereFx === 'string' ? msData.atmosphereFx : '',
+      ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
   const narrationText = normalizeTr(narrationParts.join(' '));
   const visualText = normalizeTr(visualParts.join(' '));
@@ -841,6 +861,11 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
     atmosphereFolded,
     actorTokens
   );
+  if (atmosphereFxSuppressed) {
+    visualPhysicalConcepts.delete('thunder');
+    visualPhysicalConcepts.delete('rain');
+    visualPhysicalConcepts.delete('fire');
+  }
   const hasContradictingStaticVisual = CONTRADICTING_STATIC_OR_CRAFT_RE.test(visualFolded);
 
   return {
@@ -856,6 +881,7 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
     soaringBirdHint,
     visualPhysicalConcepts,
     hasContradictingStaticVisual,
+    atmosphereFxSuppressed,
   };
 }
 
@@ -1021,6 +1047,16 @@ function scoreCategoryForScene(
   // Physical nature ambient categories (rain, thunder, fire, sea/water, wind, battle/crowd)
   // MUST NEVER be assigned solely from narration text! Visual/atmosphere/actor proof is required.
   if (physicalConcept) {
+    if (
+      sig.atmosphereFxSuppressed &&
+      (physicalConcept === 'thunder' || physicalConcept === 'rain' || physicalConcept === 'fire')
+    ) {
+      return {
+        category,
+        score: 0,
+        reasonTr: `Sahnede görsel atmosfer efekti kapalı (atmosphereFxOverride=none)`,
+      };
+    }
     const visuallyConfirmed =
       sig.visualPhysicalConcepts.has(physicalConcept) ||
       (physicalConcept === 'wind' &&

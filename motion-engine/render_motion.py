@@ -2557,6 +2557,8 @@ def _render_html_to_mp4_core(
         is_protected = is_protected_brand_template(raw_html=raw_html_for_guard, template_name=html_path.name)
         page.evaluate(
             """([d, skipTheme]) => {
+                const rawAtmo = d && typeof d.atmosphere === 'string' ? d.atmosphere.trim().toLowerCase() : '';
+                window.__CINEMA_V6_ATMOSPHERE_OVERRIDE__ = rawAtmo && rawAtmo !== 'auto' ? rawAtmo : null;
                 if (!skipTheme && window.CinemaV6 && typeof window.CinemaV6.applyTheme === 'function') {
                     try { window.CinemaV6.applyTheme(d && (d.motionThemeId || d.themeId)); } catch (_) {}
                 }

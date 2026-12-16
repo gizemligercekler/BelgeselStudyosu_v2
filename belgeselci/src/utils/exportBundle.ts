@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import {
   AtmosphereFxMode,
+  AtmosphereFxOverride,
   BrandPackagingConfig,
   BuiltinMotionTemplate,
   CameraMotionType,
@@ -101,6 +102,7 @@ export interface ExportTimelinePayload {
     mediaType?: SceneMediaType;
     cameraMotion?: CameraMotionType;
     lightingMood?: SceneLightingMood;
+    atmosphereFxOverride?: AtmosphereFxOverride;
     videoClips?: SceneVideoClip[];
     candidatesUsed?: SceneUsedCandidateMeta[];
     videoFitMode?: VideoFitMode;
@@ -558,6 +560,9 @@ export function buildTimelineJson(
         mediaType: resolvedMediaType,
         cameraMotion: resolveSceneCameraMotion(sc),
         ...(sc.lightingMood ? { lightingMood: sc.lightingMood } : {}),
+        ...(sc.atmosphereFxOverride && sc.atmosphereFxOverride !== 'auto'
+          ? { atmosphereFxOverride: sc.atmosphereFxOverride }
+          : {}),
         ...(motionTemplate ? { motionTemplate } : {}),
         ...(chMeta
           ? {

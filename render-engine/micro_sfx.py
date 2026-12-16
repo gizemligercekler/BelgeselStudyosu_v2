@@ -1412,19 +1412,26 @@ def _extract_scene_visual_and_atmosphere(scene: dict[str, Any]) -> tuple[str, st
             if tag_str:
                 vis_parts.append(tag_str)
 
+    raw_atmo_override = str(
+        scene.get("atmosphereFxOverride") or scene.get("atmosphere_fx_override") or ""
+    ).strip().lower()
     atmo_parts: list[str] = []
-    for key in ("atmosphereFx", "atmosphereTag", "atmosphere_fx", "atmosphere_tag"):
-        val = scene.get(key)
-        if isinstance(val, str) and val.strip():
-            atmo_parts.append(val.strip())
-    ms = scene.get("motionSpec")
-    if isinstance(ms, dict):
-        ms_data = ms.get("data")
-        if isinstance(ms_data, dict):
-            for key in ("atmosphere", "atmosphereFx"):
-                val = ms_data.get(key)
-                if isinstance(val, str) and val.strip():
-                    atmo_parts.append(val.strip())
+    if raw_atmo_override not in ("none", "off"):
+        if raw_atmo_override and raw_atmo_override != "auto":
+            atmo_parts.append(raw_atmo_override)
+        for key in ("atmosphereFx", "atmosphereTag", "atmosphere_fx", "atmosphere_tag"):
+            val = scene.get(key)
+            if isinstance(val, str) and val.strip():
+                atmo_parts.append(val.strip())
+        ms = scene.get("motionSpec")
+        if isinstance(ms, dict):
+            ms_data = ms.get("data")
+            if isinstance(ms_data, dict):
+                for key in ("atmosphere", "atmosphereFx"):
+                    val = ms_data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        if val.strip().lower() not in ("none", "off"):
+                            atmo_parts.append(val.strip())
 
     atmo_str = " ".join(atmo_parts)
     vis_str = ". ".join(vis_parts + atmo_parts)

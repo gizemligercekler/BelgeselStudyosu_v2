@@ -52,6 +52,7 @@ import {
 import {
   ALL_SCENE_MEDIA_TYPES,
   AtmosphereFxMode,
+  AtmosphereFxOverride,
   CameraMotionType,
   ChapterTitleEntry,
   ChapterTitleStyleConfig,
@@ -205,6 +206,14 @@ import { OmniVideoDirectorModal } from './OmniVideoDirectorModal';
 import { LiveDocumentaryPlayerModal } from './LiveDocumentaryPlayerModal';
 import { SceneSfxPopover } from './SceneSfxPopover';
 import {
+  MotionAtmosphereChoice,
+  SceneVisualFxPopover,
+} from './SceneVisualFxPopover';
+import {
+  VisualAndAnimationPreviewModal,
+  VisualAndAnimationPreviewMode,
+} from './VisualAndAnimationPreviewModal';
+import {
   applySfxPatchToMatchingScenes,
   countScenesSharingSfx,
   resolveEffectiveSceneSfxPath,
@@ -212,6 +221,7 @@ import {
 } from '../utils/sfxPlanner';
 import {
   CinemaVfxPreviewOverlay,
+  CinemaVfxPreviewProfile,
   resolvePreviewAtmosphereProfile,
 } from './CinemaVfxPreviewOverlay';
 import {
@@ -2428,6 +2438,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           sc.cleanTitle || '',
           sc.era || '',
           sc.atmosphereTag || '',
+          sc.atmosphereFxOverride || '',
           sc.lightingMood || '',
           JSON.stringify(sc.motionSpec?.data ?? null),
         ].join('|');
@@ -3767,6 +3778,82 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         })
         .catch(() => {
           // Silent fallback; timeline state remains updated in memory
+        });
+    },
+    [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
+  );
+
+  // v5.0.9: Live 16:9 Visual FX & Animation Preview Pop-up State
+  const [visualPreviewState, setVisualPreviewState] = useState<{
+    isOpen: boolean;
+    mode: VisualAndAnimationPreviewMode;
+    sceneId: string | null;
+    initialVfxProfile?: CinemaVfxPreviewProfile | 'none';
+    focusActorLabel?: string | null;
+  }>({
+    isOpen: false,
+    mode: 'vfx',
+    sceneId: null,
+  });
+
+  const handleChangeSceneAtmosphereFxOverride = useCallback(
+    (sceneIdx: number, scene: TimelineScene, nextOverride: AtmosphereFxOverride) => {
+      const normalizedPatch: Partial<TimelineScene> = {
+        atmosphereFxOverride: nextOverride === 'auto' ? undefined : nextOverride,
+      };
+      const updatedScenes = latestScenesForMotionRef.current.map((sc, i) =>
+        i === sceneIdx || sc.id === scene.id ? { ...sc, ...normalizedPatch } : sc
+      );
+      latestScenesForMotionRef.current = updatedScenes;
+      onUpdateScene(sceneIdx, normalizedPatch);
+
+      const activeSlug = projectSlug.trim();
+      if (!activeSlug) return;
+      void mediaSaveQueueRef.current
+        .enqueue(async () => {
+          const nextScenes = latestScenesForMotionRef.current;
+          const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+          await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+        })
+        .catch(() => {
+          // Silent fallback; state remains updated in memory
+        });
+    },
+    [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
+  );
+
+  const handleChangeSceneMotionAtmosphere = useCallback(
+    (sceneIdx: number, scene: TimelineScene, nextAtmo: MotionAtmosphereChoice) => {
+      const prevSpec = scene.motionSpec || { template: 'parallax_stage', data: {} };
+      const prevData: Record<string, unknown> = {
+        ...((prevSpec.data || {}) as Record<string, unknown>),
+      };
+      if (nextAtmo === 'auto') {
+        delete prevData.atmosphere;
+      } else {
+        prevData.atmosphere = nextAtmo;
+      }
+      const nextSpec: SceneMotionSpec = {
+        ...prevSpec,
+        data: prevData,
+      };
+      const normalizedPatch: Partial<TimelineScene> = { motionSpec: nextSpec };
+      const updatedScenes = latestScenesForMotionRef.current.map((sc, i) =>
+        i === sceneIdx || sc.id === scene.id ? { ...sc, ...normalizedPatch } : sc
+      );
+      latestScenesForMotionRef.current = updatedScenes;
+      onUpdateScene(sceneIdx, normalizedPatch);
+
+      const activeSlug = projectSlug.trim();
+      if (!activeSlug) return;
+      void mediaSaveQueueRef.current
+        .enqueue(async () => {
+          const nextScenes = latestScenesForMotionRef.current;
+          const timelinePayload = buildCurrentTimelinePayload(nextScenes);
+          await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+        })
+        .catch(() => {
+          // Silent fallback
         });
     },
     [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
@@ -6491,6 +6578,89 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           );
                         })()}
 
+                        {/* v5.0.9: Per-scene WYSIWYG Visual FX (Atmosfer VFX) Control + 16:9 Live Preview */}
+                        <SceneVisualFxPopover
+                          scene={scene}
+                          atmosphereFxMode={atmosphereFxMode}
+                          onChangeAtmosphereFxOverride={(nextOverride) =>
+                            handleChangeSceneAtmosphereFxOverride(idx, scene, nextOverride)
+                          }
+                          onChangeMotionAtmosphere={(nextAtmo) =>
+                            handleChangeSceneMotionAtmosphere(idx, scene, nextAtmo)
+                          }
+                          onPreviewVfx={(profile) =>
+                            setVisualPreviewState({
+                              isOpen: true,
+                              mode: 'vfx',
+                              sceneId: scene.id,
+                              initialVfxProfile: profile,
+                              focusActorLabel: null,
+                            })
+                          }
+                          onPreviewAnimation={
+                            isMotionScene
+                              ? () =>
+                                  setVisualPreviewState({
+                                    isOpen: true,
+                                    mode: 'animation',
+                                    sceneId: scene.id,
+                                    focusActorLabel: null,
+                                  })
+                              : undefined
+                          }
+                        />
+
+                        {/* v5.0.9: Inline Living Photo Active Actors Summary */}
+                        {isMotionScene &&
+                          scene.motionSpec?.template === 'living_photo' &&
+                          Array.isArray((scene.motionSpec?.data as Record<string, unknown> | undefined)?.actors) &&
+                          ((scene.motionSpec?.data as Record<string, unknown>).actors as Array<{ type?: string; mode?: string }>).length > 0 && (
+                            <span
+                              title="Aktif Sinematik Aktör Katmanları — düzenlemek veya önizlemek için tıklayın"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setVisualPreviewState({
+                                  isOpen: true,
+                                  mode: 'animation',
+                                  sceneId: scene.id,
+                                  focusActorLabel: 'Sinematik Aktörler',
+                                });
+                              }}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 font-sans text-[10px] font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
+                            >
+                              <span>🎬</span>
+                              <span>
+                                {(
+                                  (scene.motionSpec.data as Record<string, unknown>).actors as Array<{
+                                    type?: string;
+                                    mode?: string;
+                                  }>
+                                )
+                                  .map((a) =>
+                                    a.type === 'bird_flock'
+                                      ? 'Kuş'
+                                      : a.type === 'walking_caravan'
+                                        ? 'Kervan'
+                                        : a.type === 'sailing_ship'
+                                          ? 'Gemi'
+                                          : a.type === 'torch_fire'
+                                            ? 'Ateş'
+                                            : a.type === 'running_animals'
+                                              ? 'Hayvan'
+                                              : a.type === 'monument_rise'
+                                                ? 'Yapı'
+                                                : a.type === 'aircraft_route'
+                                                  ? 'Uçak'
+                                                  : a.type === 'atmosphere'
+                                                    ? `Atmosfer(${a.mode || 'god_rays'})`
+                                                    : a.type || 'Aktör'
+                                  )
+                                  .slice(0, 3)
+                                  .join(' · ')}
+                              </span>
+                            </span>
+                          )}
+
                         {scene.videoClips && scene.videoClips.length > 0 && (
                           <div
                             className="flex flex-wrap items-center gap-1"
@@ -6685,6 +6855,24 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
                           <button
                             type="button"
+                            data-testid={`scene-motion-preview-btn-${scene.id}`}
+                            onClick={() =>
+                              setVisualPreviewState({
+                                isOpen: true,
+                                mode: 'animation',
+                                sceneId: scene.id,
+                                focusActorLabel: null,
+                              })
+                            }
+                            title="Bu animasyonu 16:9 canlı önizleme penceresinde izle"
+                            className="flex cursor-pointer items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition-all hover:border-emerald-400/70 hover:bg-emerald-500/22 hover:text-white active:scale-[0.98]"
+                          >
+                            <Play className="h-3.5 w-3.5 fill-current" />
+                            <span>Önizle</span>
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => {
                               setOpenStockPickerSceneId(null);
                               setOpenMotionEditorSceneId((prev) =>
@@ -6825,6 +7013,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     }
                     onRenderScene={(nextSpec) =>
                       handleRenderSingleMotionScene(idx, scene, nextSpec)
+                    }
+                    onOpenAnimationPreview={(focusActorLabel) =>
+                      setVisualPreviewState({
+                        isOpen: true,
+                        mode: 'animation',
+                        sceneId: scene.id,
+                        focusActorLabel: focusActorLabel || null,
+                      })
                     }
                     onClose={() => setOpenMotionEditorSceneId(null)}
                   />
@@ -8025,6 +8221,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         dissolveDurationSec={dissolveSec}
         zoomSpeedPerSec={zoomSpeedPerSec}
         visualMoodPreset={effectiveVisualMoodPreset}
+        atmosphereFxMode={atmosphereFxMode}
         realSfxEvents={Array.from(matchedRealSfxBySceneIndex.values())}
         userSfxDefaults={userSfxDefaults}
         initialSceneIndex={livePlayerInitialSceneIdx}
@@ -8043,6 +8240,77 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           scrollToTimelineSceneCard(sceneId, 2000);
         }}
       />
+
+      {/* v5.0.9: Canlı 16:9 Görsel Efekt & Animasyon Önizleme Pop-up'ı */}
+      {(() => {
+        const targetIdx = visualPreviewState.sceneId
+          ? scenes.findIndex((s) => s.id === visualPreviewState.sceneId)
+          : -1;
+        const targetScene = targetIdx >= 0 ? scenes[targetIdx] : null;
+        const targetVideo = targetScene
+          ? resolveSceneVideoTarget(targetScene, 0, projectSlug, mediaCacheBust)
+          : null;
+        const targetImg = targetScene
+          ? resolveSceneImageUrl(
+              targetScene,
+              projectSlug,
+              imageUrlByFilename,
+              imageUrlByOrderNumber,
+              mediaCacheBust
+            )
+          : null;
+        const targetMatchedRealSfx =
+          targetIdx >= 0 ? matchedRealSfxBySceneIndex.get(targetIdx) ?? null : null;
+        const targetSfxSummary = targetScene?.customSfx?.path
+          ? `Özel SFX: ${targetScene.customSfx.label || targetScene.customSfx.path.split('/').pop()}`
+          : targetScene?.muteAutoSfx
+            ? 'SFX Susturuldu'
+            : targetMatchedRealSfx
+              ? `Oto SFX: ${targetMatchedRealSfx.fileName || targetMatchedRealSfx.categoryLabelTr}`
+              : null;
+
+        return (
+          <VisualAndAnimationPreviewModal
+            isOpen={visualPreviewState.isOpen && Boolean(targetScene)}
+            mode={visualPreviewState.mode}
+            scene={targetScene}
+            projectSlug={projectSlug || null}
+            mediaUrl={targetImg || targetVideo?.url || null}
+            mediaIsVideo={!targetImg && Boolean(targetVideo?.url)}
+            initialVfxProfile={visualPreviewState.initialVfxProfile}
+            atmosphereFxMode={atmosphereFxMode}
+            sceneSfxSummary={targetSfxSummary}
+            focusActorLabel={visualPreviewState.focusActorLabel}
+            isRenderingMotion={
+              Boolean(targetScene) &&
+              (isRenderingAllMotion || renderingMotionSceneId === targetScene?.id)
+            }
+            onApplyVfxOverride={(sceneId, override) => {
+              const sIdx = scenes.findIndex((s) => s.id === sceneId);
+              if (sIdx >= 0) {
+                handleChangeSceneAtmosphereFxOverride(sIdx, scenes[sIdx], override);
+              }
+            }}
+            onApplyMotionAtmosphere={(sceneId, nextAtmo) => {
+              const sIdx = scenes.findIndex((s) => s.id === sceneId);
+              if (sIdx >= 0) {
+                handleChangeSceneMotionAtmosphere(sIdx, scenes[sIdx], nextAtmo);
+              }
+            }}
+            onReRenderMotion={
+              targetScene && targetIdx >= 0
+                ? async (sc) => {
+                    const spec = sc.motionSpec || { template: 'parallax_stage', data: {} };
+                    await handleRenderSingleMotionScene(targetIdx, sc, spec);
+                  }
+                : undefined
+            }
+            onClose={() =>
+              setVisualPreviewState((prev) => ({ ...prev, isOpen: false }))
+            }
+          />
+        );
+      })()}
     </div>
   );
 };
