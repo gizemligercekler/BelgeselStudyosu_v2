@@ -299,32 +299,32 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   const volumeSuffix = !isMuted && hasExplicitVolume ? ` (${currentVolDb} dB)` : '';
 
   const badgeText = hasCustom
-    ? `${isSfxLocked ? '🔒' : '🔊'} ${customDisplayName}${volumeSuffix}`
+    ? `${isSfxLocked ? '🔒 ' : ''}🔊 Ses: ${customDisplayName}${volumeSuffix}`
     : isMuted
-      ? `${isSfxLocked ? '🔒 ' : ''}🔇 SFX Kapalı`
+      ? `${isSfxLocked ? '🔒 ' : ''}🔇 Ses: Susturuldu`
       : hasRealAuto
-        ? `🔊 Oto: ${realAutoFileName}${volumeSuffix}`
+        ? `🔊 Ses (Oto): ${realAutoFileName}${volumeSuffix}`
         : hasAuto
-          ? `🔊 Oto: ${autoDisplayLabel}${volumeSuffix}`
-          : '+ 🔊 SFX';
+          ? `🔊 Ses (Oto): ${autoDisplayLabel}${volumeSuffix}`
+          : '🔊 Ses: Yok';
 
   const badgeTitle = hasCustom
-    ? `Özel SFX: ${scene.customSfx?.path} (${currentVolDb} dB) — Değiştirmek veya ses seviyesini ayarlamak için tıklayın`
+    ? `Özel Ses Efekti (SFX): ${scene.customSfx?.path} (${currentVolDb} dB) — Değiştirmek veya ses seviyesini ayarlamak için tıklayın`
     : isMuted
-      ? 'Bu sahnede otomatik SFX susturuldu — Düzenlemek için tıklayın'
+      ? 'Bu sahnede otomatik ses efekti (SFX) susturuldu — Düzenlemek için tıklayın'
       : hasRealAuto
-        ? `Otomatik Gerçek SFX: ${realAutoFileName} (${realAutoCategoryLabel}${matchedRealSfx?.reasonTr ? ` · ${matchedRealSfx.reasonTr}` : ''}) — Dinlemek, susturmak veya değiştirmek için tıklayın`
+        ? `Otomatik Gerçek Ses Efekti (SFX): ${realAutoFileName} (${realAutoCategoryLabel}${matchedRealSfx?.reasonTr ? ` · ${matchedRealSfx.reasonTr}` : ''}) — Dinlemek, susturmak veya değiştirmek için tıklayın`
         : hasAuto
-          ? `Otomatik SFX: ${autoDisplayLabel} (${autoMatch?.relPath || ''}${hasExplicitVolume ? ` · ${currentVolDb} dB` : ''}) — Ses seviyesini ayarlamak, susturmak veya değiştirmek için tıklayın`
-          : 'Sahne için SFX görüntüle, ses seviyesini ayarla, sustur veya seç';
+          ? `Otomatik Ses Efekti (SFX): ${autoDisplayLabel} (${autoMatch?.relPath || ''}${hasExplicitVolume ? ` · ${currentVolDb} dB` : ''}) — Ses seviyesini ayarlamak, susturmak veya değiştirmek için tıklayın`
+          : 'Sahne için ses efekti (SFX) görüntüle, ses seviyesini ayarla, sustur veya seç';
 
   const badgeClass = hasCustom
-    ? 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A] hover:border-[#D99B26]/70 hover:bg-[#D99B26]/20'
+    ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/75 hover:bg-cyan-500/25'
     : isMuted
       ? 'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#E2E8F0]'
       : hasRealAuto || hasAuto
-        ? 'border-sky-400/35 bg-sky-500/10 text-sky-200 hover:border-sky-400/60 hover:bg-sky-500/20'
-        : 'border-white/[0.07] bg-transparent text-[#64748B] hover:border-white/[0.18] hover:text-[#CBD5E1]';
+        ? 'border-sky-400/40 bg-sky-500/12 text-sky-200 hover:border-sky-400/65 hover:bg-sky-500/22'
+        : 'border-white/[0.08] bg-transparent text-[#64748B] hover:border-sky-400/35 hover:text-sky-200';
 
   const activePreviewPath = hasCustom
     ? scene.customSfx?.path || null
@@ -350,7 +350,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`inline-flex max-w-[215px] items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-colors ${badgeClass}`}
+        className={`inline-flex max-w-[240px] cursor-pointer items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-all active:scale-[0.98] ${badgeClass}`}
       >
         <span className="truncate">{badgeText}</span>
       </button>

@@ -175,52 +175,52 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
     };
   }, [open]);
 
-  // Compute badge text & styling
-  let badgeText = '+ ✨ VFX';
+  // Compute badge text & styling (v5.1.1: explicit "Görsel" prefix + violet/amber palette distinct from sky/cyan audio SFX)
+  let badgeText = '🚫 Görsel: Yok';
   let badgeTitle = 'Sahne görsel efektini (Atmosfer VFX) görüntüle, önizle, ekle veya kaldır';
   let badgeClass =
-    'border-white/[0.09] bg-white/[0.03] text-[#94A3B8] hover:border-white/[0.22] hover:bg-white/[0.07] hover:text-[#E2E8F0]';
+    'border-white/[0.08] bg-transparent text-[#64748B] hover:border-violet-400/35 hover:text-violet-200';
 
   if (isMotion) {
     const opt =
       MOTION_ATMOSPHERE_OPTIONS.find((o) => o.id === currentMotionAtmo) ||
       MOTION_ATMOSPHERE_OPTIONS[0];
     if (currentMotionAtmo === 'none') {
-      badgeText = '🚫 VFX Yok';
-      badgeTitle = 'Animasyon sahnesinde atmosfer katmanı kapalı — düzenlemek için tıklayın';
+      badgeText = '🚫 Görsel: Yok';
+      badgeTitle = 'Animasyon sahnesinde görsel atmosfer katmanı kapalı — düzenlemek için tıklayın';
       badgeClass =
-        'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-white/[0.24] hover:text-[#E2E8F0]';
+        'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-violet-400/35 hover:text-violet-200';
     } else if (currentMotionAtmo !== 'auto') {
-      badgeText = `${opt.emoji} ${opt.labelTr}`;
-      badgeTitle = `Animasyon atmosfer efekti: ${opt.labelTr} — değiştirmek veya önizlemek için tıklayın`;
+      badgeText = `${opt.emoji} Görsel: ${opt.labelTr}`;
+      badgeTitle = `Manuel Animasyon Görsel Efekti: ${opt.labelTr} — değiştirmek veya önizlemek için tıklayın`;
       badgeClass =
-        'border-violet-400/45 bg-violet-500/15 text-violet-200 hover:border-violet-400/70 hover:bg-violet-500/25';
+        'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:border-amber-400/75 hover:bg-amber-500/25';
     } else {
-      badgeText = '✨ Oto: Atmosfer';
-      badgeTitle = 'Animasyon şablonu otomatik atmosfer kullanır — değiştirmek veya kapatmak için tıklayın';
+      badgeText = '✨ Görsel (Oto): Atmosfer';
+      badgeTitle = 'Animasyon şablonu otomatik görsel atmosfer kullanır — değiştirmek veya kapatmak için tıklayın';
       badgeClass =
-        'border-sky-400/30 bg-sky-500/10 text-sky-200 hover:border-sky-400/55 hover:bg-sky-500/20';
+        'border-violet-400/45 bg-violet-500/14 text-violet-200 hover:border-violet-400/70 hover:bg-violet-500/24';
     }
   } else {
     if (currentOverride === 'none') {
-      badgeText = '🚫 VFX Yok';
+      badgeText = '🚫 Görsel: Yok';
       badgeTitle = 'Bu sahnede görsel Atmosfer VFX manuel olarak kapatıldı — değiştirmek için tıklayın';
       badgeClass =
-        'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-white/[0.24] hover:text-[#E2E8F0]';
+        'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-violet-400/35 hover:text-violet-200';
     } else if (currentOverride !== 'auto') {
       const meta = ATMOSPHERE_VFX_LABEL_MAP[currentOverride];
-      badgeText = `${meta.emoji} ${meta.shortLabelTr}`;
-      badgeTitle = `Manuel Atmosfer VFX: ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Not: Genel Atmosfer VFX kapalı)' : ''} — önizlemek, değiştirmek veya kaldırmak için tıklayın`;
+      badgeText = `${meta.emoji} Görsel: ${meta.shortLabelTr}`;
+      badgeTitle = `Manuel Görsel Efekt (VFX): ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Not: Genel Atmosfer VFX kapalı)' : ''} — önizlemek, değiştirmek veya kaldırmak için tıklayın`;
       badgeClass =
-        'border-[#D99B26]/50 bg-[#D99B26]/15 text-[#FDE68A] hover:border-[#D99B26]/75 hover:bg-[#D99B26]/25';
+        'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:border-amber-400/75 hover:bg-amber-500/25';
     } else if (autoProfile) {
       const meta = ATMOSPHERE_VFX_LABEL_MAP[autoProfile];
-      badgeText = `${meta.emoji} Oto: ${meta.shortLabelTr}`;
-      badgeTitle = `Otomatik Atmosfer VFX: ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Genel ayar kapalı olduğu için pasif)' : ''} — önizlemek, değiştirmek veya kaldırmak için tıklayın`;
+      badgeText = `${meta.emoji} Görsel (Oto): ${meta.shortLabelTr}`;
+      badgeTitle = `Otomatik Görsel Efekt (VFX): ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Genel ayar kapalı olduğu için pasif)' : ''} — önizlemek, değiştirmek veya kaldırmak için tıklayın`;
       badgeClass =
         atmosphereFxMode === 'off'
-          ? 'border-white/[0.1] bg-white/[0.03] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#E2E8F0]'
-          : 'border-sky-400/35 bg-sky-500/12 text-sky-200 hover:border-sky-400/60 hover:bg-sky-500/22';
+          ? 'border-white/[0.1] bg-white/[0.03] text-[#94A3B8] hover:border-violet-400/35 hover:text-violet-200'
+          : 'border-violet-400/45 bg-violet-500/14 text-violet-200 hover:border-violet-400/70 hover:bg-violet-500/24';
     }
   }
 
@@ -240,7 +240,7 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`inline-flex max-w-[185px] cursor-pointer items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-all active:scale-[0.98] ${badgeClass}`}
+        className={`inline-flex max-w-[215px] cursor-pointer items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-all active:scale-[0.98] ${badgeClass}`}
       >
         <span className="truncate">{badgeText}</span>
       </button>
@@ -293,9 +293,9 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
                 </div>
               ) : autoProfile ? (
                 <div>
-                  <span className="font-semibold text-sky-200">
+                  <span className="font-semibold text-violet-200">
                     {ATMOSPHERE_VFX_LABEL_MAP[autoProfile].emoji}{' '}
-                    Otomatik: {ATMOSPHERE_VFX_LABEL_MAP[autoProfile].labelTr}
+                    Otomatik Görsel: {ATMOSPHERE_VFX_LABEL_MAP[autoProfile].labelTr}
                   </span>
                   <p className="mt-0.5 text-[10px] text-[#94A3B8]">
                     Sahne bağlamına göre final renderda otomatik uygulanır.
@@ -353,7 +353,7 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
               }}
               className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-all active:scale-[0.98] ${
                 (isMotion ? currentMotionAtmo === 'auto' : currentOverride === 'auto')
-                  ? 'border-sky-400/55 bg-sky-500/20 text-sky-100'
+                  ? 'border-violet-400/55 bg-violet-500/20 text-violet-100'
                   : 'border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1] hover:border-white/[0.24] hover:bg-white/[0.06]'
               }`}
             >
@@ -390,9 +390,9 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
                     key={opt.id}
                     className={`flex items-center justify-between gap-1.5 rounded-lg border px-1.5 py-1 transition-colors ${
                       isSelected
-                        ? 'border-[#D99B26]/50 bg-[#D99B26]/14'
+                        ? 'border-amber-400/50 bg-amber-500/14'
                         : isAutoHit
-                          ? 'border-sky-400/35 bg-sky-500/10'
+                          ? 'border-violet-400/40 bg-violet-500/12'
                           : 'border-white/[0.07] bg-[#0B0F17]/75 hover:border-white/[0.18]'
                     }`}
                   >
@@ -409,7 +409,7 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
                         <span className="block truncate text-[11.5px] font-medium text-[#F1F5F9]">
                           {opt.labelTr}
                           {isAutoHit && (
-                            <span className="ml-1 text-[9.5px] font-normal text-sky-300">(Oto)</span>
+                            <span className="ml-1 text-[9.5px] font-normal text-violet-300">(Oto)</span>
                           )}
                         </span>
                       </span>

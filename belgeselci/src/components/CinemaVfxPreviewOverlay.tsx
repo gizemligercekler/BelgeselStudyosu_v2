@@ -79,6 +79,28 @@ export function normalizeAtmosphereFxOverrideProfile(
   return 'auto';
 }
 
+const STOCK_PROVIDER_RE = /(?:^|[^a-z0-9])(?:pexels|pixabay|wikimedia)(?:$|[^a-z0-9])/i;
+
+function isStockPreviewScene(scene: TimelineScene): boolean {
+  const mt = String(scene.mediaType || '').trim().toLowerCase();
+  if (mt === 'stock_video' || mt === 'stock_image') return true;
+  if (Array.isArray(scene.candidatesUsed)) {
+    for (const c of scene.candidatesUsed) {
+      if (!c || typeof c !== 'object') continue;
+      const probe = `${c.source || ''} ${c.id || ''} ${c.filename || ''}`;
+      if (STOCK_PROVIDER_RE.test(probe)) return true;
+    }
+  }
+  if (Array.isArray(scene.videoClips)) {
+    for (const clip of scene.videoClips) {
+      if (!clip || typeof clip !== 'object') continue;
+      const probe = `${clip.source || ''} ${clip.path || ''}`;
+      if (STOCK_PROVIDER_RE.test(probe)) return true;
+    }
+  }
+  return STOCK_PROVIDER_RE.test(String(scene.filename || ''));
+}
+
 export function resolveAutoPreviewAtmosphereProfile(
   scene: TimelineScene | null
 ): CinemaVfxPreviewProfile | null {
@@ -94,7 +116,17 @@ export function resolveAutoPreviewAtmosphereProfile(
   if (rawTag === 'mist_wind' || rawTag === 'wind') return 'mist_wind';
   if (rawTag === 'god_rays' || rawTag === 'temple') return 'god_rays';
 
-  const visualText = `${scene.cleanTitle || ''} ${scene.imagePrompt || ''}`.trim();
+  const isStock = isStockPreviewScene(scene);
+  const stockMetaTitles = Array.isArray(scene.candidatesUsed)
+    ? scene.candidatesUsed
+        .map((c) => (c && typeof c.title === 'string' ? c.title.trim() : ''))
+        .filter(Boolean)
+        .join(' ')
+    : '';
+  // v5.1.1 Stock Media Shield: never use leftover planner imagePrompt on stock_video / stock_image scenes
+  const visualText = isStock
+    ? `${scene.cleanTitle || ''} ${stockMetaTitles} ${scene.filename || ''}`.trim()
+    : `${scene.cleanTitle || ''} ${scene.imagePrompt || ''}`.trim();
   const fullText = `${visualText} ${scene.matchedExcerpt || ''}`.trim();
   if (!fullText) return null;
   if (NEGATIVE_GUARD_RE.test(fullText)) return null;

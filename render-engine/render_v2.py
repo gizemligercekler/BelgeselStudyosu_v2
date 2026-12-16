@@ -10965,6 +10965,60 @@ def should_skip_real_sfx_event_for_scene(ev: dict, scenes: list) -> tuple[bool, 
     return False, ""
 
 
+def should_skip_ambience_audio_for_scene(
+    scene: dict | None,
+    scene_index: int,
+    active_real_sfx_scene_indices: set[int] | list[int] | tuple[int, ...] | frozenset[int] | None = None,
+    active_real_sfx_order_numbers: set[int] | list[int] | tuple[int, ...] | frozenset[int] | None = None,
+) -> tuple[bool, str]:
+    """v5.1.1 Son Gizli Ses Kapağı (`ambience_audio_blocks` kalkanı):
+    Bir sahne için arka plan `-30 dB` ortam sesi (`ambience_audio_blocks`) üretilmeden önce
+    aşağıdaki 4 koşuldan herhangi biri sağlanıyorsa `True` döndürerek ses sızıntısını kesin engeller:
+      1. `muteAutoSfx: true` veya `sfxMuted: true`,
+      2. `customSfx.path` dolu (kullanıcı kendi özel SFX'ini seçmiş),
+      3. `sfxLocked: true` (sessizliğe kilitli),
+      4. `scene_index` (0-bazlı) veya `orderNumber` için `valid_real_sfx_events` içinde zaten
+         aktif bir `realSfxConfig` olayı varsa (çift katman ses bindirmemek için).
+    Hem ham `scene` sözlüğünü hem `parsed_scenes[i]` (`{"raw": sc, ...}`) yapısını destekler.
+    """
+    scene_dicts: list[dict] = []
+    if isinstance(scene, dict):
+        scene_dicts.append(scene)
+        raw_inner = scene.get("raw")
+        if isinstance(raw_inner, dict):
+            scene_dicts.append(raw_inner)
+
+    for d in scene_dicts:
+        if d.get("muteAutoSfx") is True or d.get("sfxMuted") is True:
+            return True, "muteAutoSfx=true"
+
+    for d in scene_dicts:
+        custom_sfx = d.get("customSfx")
+        if isinstance(custom_sfx, dict) and str(custom_sfx.get("path") or "").strip():
+            return True, "customSfx.path tanimli"
+
+    for d in scene_dicts:
+        if d.get("sfxLocked") is True:
+            return True, "sfxLocked=true"
+
+    if active_real_sfx_scene_indices and scene_index in active_real_sfx_scene_indices:
+        return True, "active_real_sfx_event"
+
+    if active_real_sfx_order_numbers:
+        resolved_order = None
+        for d in scene_dicts:
+            raw_ord = d.get("orderNumber")
+            if isinstance(raw_ord, int) and not isinstance(raw_ord, bool):
+                resolved_order = raw_ord
+                break
+        if resolved_order is None and isinstance(scene_index, int) and not isinstance(scene_index, bool):
+            resolved_order = scene_index + 1
+        if resolved_order is not None and resolved_order in active_real_sfx_order_numbers:
+            return True, "active_real_sfx_event"
+
+    return False, ""
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -11282,6 +11336,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
 
             valid_real_sfx_events.append({
                 "sceneIndex": ev_scene_idx,
+                "orderNumber": ev.get("orderNumber"),
                 "categoryId": cat_id,
                 "path": rsfx_path,
                 "startSec": ev_start,
@@ -11691,10 +11746,39 @@ def _run_render_main(args: argparse.Namespace) -> None:
 
     ambience_audio_blocks: list[dict] = []
     if ambience_audio_enabled and not args.no_audio and ambience_library:
+        active_real_sfx_scene_indices: set[int] = set()
+        active_real_sfx_order_numbers: set[int] = set()
+        for ev_rs in valid_real_sfx_events:
+            if not isinstance(ev_rs, dict):
+                continue
+            rs_idx = ev_rs.get("sceneIndex")
+            if isinstance(rs_idx, int) and not isinstance(rs_idx, bool) and rs_idx >= 0:
+                active_real_sfx_scene_indices.add(rs_idx)
+            rs_ord = ev_rs.get("orderNumber")
+            if isinstance(rs_ord, int) and not isinstance(rs_ord, bool) and rs_ord >= 1:
+                active_real_sfx_order_numbers.add(rs_ord)
+                for ps_idx, ps_item in enumerate(parsed_scenes):
+                    raw_item = ps_item.get("raw") if isinstance(ps_item, dict) else None
+                    sc_ord = raw_item.get("orderNumber") if isinstance(raw_item, dict) else None
+                    if sc_ord == rs_ord or (sc_ord is None and (ps_idx + 1) == rs_ord):
+                        active_real_sfx_scene_indices.add(ps_idx)
+                        break
+
         scene_global_profiles: list[dict] = []
+        ambience_skipped_reasons: list[str] = []
         plan_bframes: list[int] = transition_plan["boundary_frames"]
         for i_sc, prof in enumerate(scene_atmosphere_profiles):
             if prof == "none":
+                continue
+            ps_sc = parsed_scenes[i_sc] if 0 <= i_sc < len(parsed_scenes) else None
+            skip_amb, skip_amb_reason = should_skip_ambience_audio_for_scene(
+                ps_sc,
+                i_sc,
+                active_real_sfx_scene_indices,
+                active_real_sfx_order_numbers,
+            )
+            if skip_amb:
+                ambience_skipped_reasons.append(f"#{i_sc + 1}({skip_amb_reason})")
                 continue
             is_pre_hook_sc = is_after_hook_intro and (i_sc <= hook_scene_index)
             sc_intro_off = 0.0 if is_pre_hook_sc else actual_intro_sec
@@ -11706,6 +11790,15 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "global_start_sec": g_start,
                 "global_end_sec": g_end,
             })
+        if ambience_skipped_reasons:
+            preview_skipped = ", ".join(ambience_skipped_reasons[:12])
+            extra_cnt = max(0, len(ambience_skipped_reasons) - 12)
+            extra_suffix = f" (+{extra_cnt})" if extra_cnt else ""
+            print(
+                f"[AMBIENCE] {len(ambience_skipped_reasons)} sahne susturma/kilit/aktif-SFX kalkani ile atlandi: "
+                f"{preview_skipped}{extra_suffix}",
+                flush=True,
+            )
         ambience_total_timeline_sec = (
             actual_intro_sec
             + (plan_bframes[-1] / float(fps))

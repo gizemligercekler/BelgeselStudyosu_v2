@@ -15,10 +15,8 @@ import {
   Image as ImageIcon,
   Maximize2,
   Minimize2,
-  Subtitles,
   RefreshCw,
   AlertCircle,
-  Bookmark,
   FolderOpen,
   Sparkles,
   Save,
@@ -1434,10 +1432,40 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const activeIdx = findSceneIndexAtTime(scenes, playheadSec);
   const activeScene = activeIdx >= 0 ? scenes[activeIdx] : null;
 
-  // v5.1.0: Unified Live Studio Player — layer state (preview only), real BGM + SFX playback
+  // v5.1.0 + v5.1.1: Unified Live Studio Player — single layer bar, real BGM + SFX playback
   const [liveLayers, setLiveLayers] = useState<LiveLayerState>(() => loadLiveLayers());
   const [liveRate, setLiveRate] = useState<(typeof LIVE_PLAYBACK_RATES)[number]>(1);
+  const setLiveLayerExplicit = (key: LiveLayerKey, value: boolean) => {
+    setLiveLayers((prev) => {
+      if (prev[key] === value) return prev;
+      const next = { ...prev, [key]: value };
+      saveLiveLayers(next);
+      return next;
+    });
+  };
   const handleToggleLiveLayer = (key: LiveLayerKey) => {
+    if (key === 'chapters' && chapterTitles.length > 0) {
+      const nextOn = !(liveLayers.chapters && burnChapterTitles);
+      setLiveLayerExplicit('chapters', nextOn);
+      onToggleChapterTitles(nextOn);
+      return;
+    }
+    if (key === 'subtitles') {
+      const hasAnySubSource =
+        kineticSourceSegments.length > 0 || activeSubtitleSegments.length > 0;
+      const effectiveOn =
+        liveLayers.subtitles && (kineticSubtitleMode !== 'off' || burnSubtitles);
+      const nextOn = !effectiveOn;
+      setLiveLayerExplicit('subtitles', nextOn);
+      if (nextOn && hasAnySubSource && kineticSubtitleMode === 'off' && !burnSubtitles) {
+        if (kineticSourceSegments.length > 0) {
+          onChangeKineticSubtitleMode?.('highlights');
+        } else if (activeSubtitleSegments.length > 0) {
+          onToggleSubtitles(true);
+        }
+      }
+      return;
+    }
     setLiveLayers((prev) => {
       const next = toggleLiveLayer(prev, key);
       saveLiveLayers(next);
@@ -4919,8 +4947,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           </div>
         </div>
 
-        {/* 4 Clean Hero Studio Actions */}
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        {/* 4 Clean Hero Studio Actions — v5.1.1 zero-overlap flex-wrap bar */}
+        <div
+          data-testid="studio-hero-actions"
+          className="flex flex-wrap items-start gap-2.5"
+        >
           {/* 1. ✨ Otopilot (or Stop when AIStudioBot is running) */}
           {isAiBotActive ? (
             <button
@@ -4928,7 +4959,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               disabled={isStoppingAiBot}
               onClick={() => void handleStopAiBotAutopilot()}
               title={aiBotJob?.currentStage || 'YZ Bot çalışıyor — durdurmak için tıklayın'}
-              className="flex items-center justify-between gap-2 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3.5 py-2.5 text-left text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+              className="flex min-w-[165px] flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border border-rose-400/50 bg-rose-500/15 px-3.5 py-2.5 text-left text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
             >
               <span className="flex min-w-0 items-center gap-2">
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-rose-300" />
@@ -4958,7 +4989,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   ? resolvedAutopilotPlan.summaryHeadline
                   : 'Otonom Stüdyo Otopilotunu aç'
               }
-              className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
+              className={`flex min-w-[165px] flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
                 isEverythingReadyForExport
                   ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-100 hover:bg-emerald-500/20'
                   : 'border-[#D99B26]/50 bg-[#D99B26]/14 text-[#FDE68A] hover:bg-[#D99B26]/22'
@@ -5031,7 +5062,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleStopAllMotionRender()}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-violet-400/55 bg-violet-500/20 px-3.5 py-2.5 text-left text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30"
+                  className="flex min-w-[230px] flex-[1.5_1_auto] items-center justify-between gap-2 whitespace-nowrap rounded-lg border border-violet-400/55 bg-violet-500/20 px-3.5 py-2.5 text-left text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30"
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-300" />
@@ -5047,8 +5078,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             }
 
             return (
-              <div className="flex flex-col gap-1">
-                <div className="flex items-stretch gap-1.5">
+              <div className="flex min-w-0 max-w-full flex-[1.8_1_auto] flex-col gap-1">
+                <div className="flex flex-wrap items-stretch gap-1.5">
                   <button
                     type="button"
                     disabled={
@@ -5070,7 +5101,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         });
                       }
                     }}
-                    className={`flex min-w-fit flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    className={`flex min-w-0 flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3 py-2.5 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                       hasChanges
                         ? 'border-violet-400/50 bg-violet-500/15 text-violet-100 hover:border-violet-300/70 hover:bg-violet-500/25'
                         : allMotionReady
@@ -5106,10 +5137,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       disabled={Boolean(renderingMotionSceneId)}
                       onClick={() => void handleForceRefreshAllMotionGraphics()}
                       title={`Tüm ${totalMotion} animasyonu sıfırdan 3× paralel yeniden render et`}
-                      className="flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.12] bg-[#0B0F17] px-2.5 py-2 text-[11px] font-semibold text-[#CBD5E1] transition-colors hover:border-violet-400/50 hover:bg-violet-500/15 hover:text-violet-100 disabled:cursor-not-allowed disabled:opacity-45"
+                      className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/[0.12] bg-[#0B0F17] px-3 py-2.5 text-xs font-semibold text-[#CBD5E1] transition-colors hover:border-violet-400/50 hover:bg-violet-500/15 hover:text-violet-100 disabled:cursor-not-allowed disabled:opacity-45"
                     >
-                      <Wand2 className="h-3.5 w-3.5 text-violet-300" />
-                      <span className="hidden xl:inline">Tümünü Tazele</span>
+                      <Wand2 className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                      <span>Tümünü Tazele</span>
                       <span className="font-mono text-[10px] text-[#94A3B8]">
                         ({totalMotion}/{totalMotion})
                       </span>
@@ -5134,7 +5165,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           <button
             type="button"
             onClick={() => setForensicAuditOpen(true)}
-            className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
+            className={`flex min-w-[175px] flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
               forensicCriticalCount > 0
                 ? 'border-rose-400/45 bg-rose-950/35 text-rose-100 hover:bg-rose-900/40'
                 : forensicAuditReport && forensicCriticalCount === 0
@@ -5169,10 +5200,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           <button
             type="button"
             onClick={onProceedToExport}
-            className="flex items-center justify-center gap-2 rounded-lg bg-[#D99B26] px-4 py-2.5 text-xs font-bold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E5AA38]"
+            className="flex min-w-[130px] flex-[0.8_1_auto] items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#D99B26] px-4 py-2.5 text-xs font-bold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E5AA38]"
           >
             <span>Dışa Aktar</span>
-            <ArrowRight className="h-4 w-4" />
+            <ArrowRight className="h-4 w-4 shrink-0" />
           </button>
         </div>
 
@@ -6088,8 +6119,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5">
+            {/* v5.1.1: Tek Sade Oynatma Satırı — ⏮ ▶ ⏭ · Ses · 1×/1.25×/1.5× (çift buton yok) */}
+            <div
+              data-testid="live-transport-bar"
+              className="flex flex-wrap items-center justify-between gap-2.5"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => handleStepScene(-1)}
@@ -6157,225 +6192,260 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {chapterTitles.length > 0 && (
+              {/* Hız Seçicisi — oynatma satırının sağında düzenli hizalı */}
+              <div
+                data-testid="live-playback-rate"
+                className="ml-auto inline-flex shrink-0 items-center overflow-hidden rounded-full border border-white/[0.1] bg-[#0B0F17]"
+                role="group"
+                aria-label="Oynatma hızı"
+              >
+                {LIVE_PLAYBACK_RATES.map((r) => (
                   <button
+                    key={r}
                     type="button"
-                    onClick={() => onToggleChapterTitles(!burnChapterTitles)}
-                    title="Sol alt köşedeki bölüm başlıklarını canlı önizleme ve dışa aktarımda aç/kapat"
-                    className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
-                      burnChapterTitles
-                        ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#F1F5F9]'
-                        : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
+                    onClick={() => setLiveRate(r)}
+                    className={`cursor-pointer px-2.5 py-1.5 font-mono text-[11px] tabular-nums transition-colors ${
+                      liveRate === r
+                        ? 'bg-[#D99B26]/20 font-semibold text-[#FDE68A]'
+                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                     }`}
                   >
-                    <Bookmark
-                      className={`h-3.5 w-3.5 ${burnChapterTitles ? 'text-[#D99B26]' : ''}`}
-                    />
-                    <span>
-                      Bölüm Başlığı: {burnChapterTitles ? `Açık (${chapterTitles.length})` : 'Kapalı'}
-                    </span>
+                    {r}×
                   </button>
-                )}
+                ))}
+              </div>
+            </div>
 
-                <div ref={subtitleMenuRef} className="relative">
-                  <button
-                    type="button"
-                    disabled={kineticSourceSegments.length === 0 && activeSubtitleSegments.length === 0}
-                    onClick={() => setSubtitleMenuOpen((v) => !v)}
-                    title="Canlı önizleme ve 1080p render için kinetik veya özel .SRT altyazı modunu seçin"
-                    className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-                      isKineticActive
-                        ? 'border-[#F5C451]/65 bg-[#F5C451]/15 text-[#FEF3C7]'
-                        : burnSubtitles
-                          ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#F1F5F9]'
-                          : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
-                    }`}
-                  >
-                    <Subtitles
-                      className={`h-3.5 w-3.5 ${
-                        isKineticActive
-                          ? 'text-[#F5C451]'
-                          : burnSubtitles
-                            ? 'text-[#D99B26]'
-                            : ''
-                      }`}
-                    />
-                    <span>
-                      {kineticSubtitleMode === 'highlights'
-                        ? burnSubtitles && activeSubtitleSegments.length > 0
-                          ? `✨ Kinetik + Seçme .SRT (${activeSubtitleSegments.length})`
-                          : '✨ Kinetik: Vurgu Anları'
+            {/* v5.1.1: Tek Seçmeli Katman Çubuğu (Çift Kontrol YOK — Bölüm Başlığı & Altyazı Modu Birleşik) */}
+            <div
+              data-testid="live-layer-bar"
+              className="flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2.5"
+            >
+              {LIVE_LAYER_CHIPS.map((chip) => {
+                if (chip.key === 'subtitles') {
+                  const hasAnySubSource =
+                    kineticSourceSegments.length > 0 || activeSubtitleSegments.length > 0;
+                  const subOn =
+                    liveLayers.subtitles && (isKineticActive || burnSubtitles);
+                  const compactSubModeLabel =
+                    kineticSubtitleMode !== 'off' &&
+                    burnSubtitles &&
+                    activeSubtitleSegments.length > 0
+                      ? `Kinetik + Seçme .SRT (${activeSubtitleSegments.length})`
+                      : kineticSubtitleMode === 'highlights'
+                        ? 'Sadece Kinetik (Vurgu)'
                         : kineticSubtitleMode === 'all'
-                          ? burnSubtitles && activeSubtitleSegments.length > 0
-                            ? `🎬 Kinetik + Seçme .SRT (${activeSubtitleSegments.length})`
-                            : '🎬 Kinetik: Tüm Video'
+                          ? 'Sadece Kinetik (Tümü)'
                           : burnSubtitles
-                            ? `Altyazı: ${subtitleSourceLabel || 'Seçme .SRT'}`
-                            : 'Altyazı: Kapalı'}
-                    </span>
-                    <ChevronUp
-                      className={`h-3 w-3 opacity-70 transition-transform ${
-                        subtitleMenuOpen ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-
-                  {subtitleMenuOpen && (
-                    <div className="absolute bottom-full right-0 z-40 mb-2 w-72 rounded-lg border border-white/[0.12] bg-[#0F1521]/95 p-1.5 shadow-2xl backdrop-blur-md">
-                      <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
-                        Altyazı Modu (Canlı + 1080p)
-                      </p>
-
+                            ? `Sadece Seçme${activeSubtitleSegments.length > 0 ? ` (${activeSubtitleSegments.length})` : ''}`
+                            : 'Kapalı';
+                  return (
+                    <div
+                      key={chip.key}
+                      ref={subtitleMenuRef}
+                      className={`relative inline-flex items-center rounded-full border transition-colors ${
+                        subOn
+                          ? 'border-[#D99B26]/55 bg-[#D99B26]/12'
+                          : 'border-white/[0.1] bg-[#0B0F17]'
+                      } ${!hasAnySubSource ? 'opacity-55' : ''}`}
+                    >
                       <button
                         type="button"
-                        onClick={() => {
-                          onChangeKineticSubtitleMode?.('off');
-                          onToggleSubtitles(false);
-                          setSubtitleMenuOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
-                          kineticSubtitleMode === 'off' && !burnSubtitles
-                            ? 'bg-white/[0.08] font-semibold text-[#F1F5F9]'
-                            : 'text-[#CBD5E1] hover:bg-white/[0.05]'
-                        }`}
+                        role="checkbox"
+                        aria-checked={subOn}
+                        data-testid="live-layer-subtitles"
+                        title={chip.hint}
+                        onClick={() => handleToggleLiveLayer('subtitles')}
+                        className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap py-1.5 pl-3 text-xs font-medium transition-all active:scale-[0.98] ${
+                          hasAnySubSource ? 'pr-2' : 'pr-3'
+                        } ${subOn ? 'text-[#F1F5F9]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'}`}
                       >
-                        <span>Altyazı: Kapalı</span>
-                        {kineticSubtitleMode === 'off' && !burnSubtitles && (
-                          <Check className="h-3.5 w-3.5 text-[#D99B26]" />
-                        )}
+                        <span
+                          aria-hidden="true"
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                            subOn
+                              ? 'border-[#D99B26] bg-[#D99B26] text-[#0B0F17]'
+                              : 'border-white/25 bg-transparent'
+                          }`}
+                        >
+                          {subOn && <Check className="h-3 w-3" strokeWidth={3} />}
+                        </span>
+                        <span>
+                          {chip.emoji} {chip.label}
+                        </span>
                       </button>
 
-                      <button
-                        type="button"
-                        disabled={kineticSourceSegments.length === 0}
-                        onClick={() => {
-                          onChangeKineticSubtitleMode?.(
-                            kineticSubtitleMode === 'highlights' ? 'off' : 'highlights'
-                          );
-                          setSubtitleMenuOpen(false);
-                        }}
-                        className={`mt-0.5 flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-40 ${
-                          kineticSubtitleMode === 'highlights'
-                            ? 'bg-[#F5C451]/15 font-semibold text-[#FEF3C7]'
-                            : 'text-[#CBD5E1] hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        <div>
-                          <div className="flex items-center gap-1.5">
-                            <span>✨ Kinetik: Vurgu Anları</span>
-                            <span className="rounded bg-[#F5C451]/20 px-1.5 py-0.2 text-[9px] font-bold uppercase text-[#F5C451]">
-                              Önerilen
-                            </span>
-                          </div>
-                          <p className="mt-0.5 text-[10px] font-normal text-[#94A3B8]">
-                            Alıntı, soru, tarih ve vurucu anlarda altın kelime vurgusu
+                      {hasAnySubSource && (
+                        <button
+                          type="button"
+                          data-testid="live-subtitle-mode-trigger"
+                          onClick={() => setSubtitleMenuOpen((v) => !v)}
+                          title="Altyazı modunu seçin (Kinetik + Seçme .SRT / Sadece Seçme / Sadece Kinetik)"
+                          className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-r-full border-l py-1.5 pl-2 pr-2.5 text-[11px] font-medium transition-colors ${
+                            subOn
+                              ? 'border-[#D99B26]/35 text-[#FDE68A] hover:bg-[#D99B26]/15'
+                              : 'border-white/[0.1] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#E2E8F0]'
+                          }`}
+                        >
+                          <span>{compactSubModeLabel}</span>
+                          <ChevronUp
+                            className={`h-3 w-3 opacity-75 transition-transform ${
+                              subtitleMenuOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+                      )}
+
+                      {subtitleMenuOpen && (
+                        <div className="absolute bottom-full left-0 z-40 mb-2 w-72 rounded-lg border border-white/[0.12] bg-[#0F1521]/95 p-1.5 shadow-2xl backdrop-blur-md sm:left-auto sm:right-0">
+                          <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+                            Altyazı Modu (Canlı + 1080p)
                           </p>
-                        </div>
-                        {kineticSubtitleMode === 'highlights' && (
-                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F5C451]" />
-                        )}
-                      </button>
 
-                      <button
-                        type="button"
-                        disabled={kineticSourceSegments.length === 0}
-                        onClick={() => {
-                          onChangeKineticSubtitleMode?.(
-                            kineticSubtitleMode === 'all' ? 'off' : 'all'
-                          );
-                          setSubtitleMenuOpen(false);
-                        }}
-                        className={`mt-0.5 flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-40 ${
-                          kineticSubtitleMode === 'all'
-                            ? 'bg-[#F5C451]/15 font-semibold text-[#FEF3C7]'
-                            : 'text-[#CBD5E1] hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        <div>
-                          <div>🎬 Kinetik: Tüm Video</div>
-                          <p className="mt-0.5 text-[10px] font-normal text-[#94A3B8]">
-                            Belgesel boyunca 3–6 kelimelik akıcı kelime vurgusu
-                          </p>
-                        </div>
-                        {kineticSubtitleMode === 'all' && (
-                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F5C451]" />
-                        )}
-                      </button>
-
-                      {activeSubtitleSegments.length > 0 && (
-                        <>
-                          <div className="my-1 border-t border-white/[0.07]" />
                           <button
                             type="button"
-                            role="switch"
-                            aria-checked={burnSubtitles}
                             onClick={() => {
-                              onToggleSubtitles(!burnSubtitles);
+                              onChangeKineticSubtitleMode?.('off');
+                              onToggleSubtitles(false);
+                              setLiveLayerExplicit('subtitles', false);
+                              setSubtitleMenuOpen(false);
                             }}
-                            className={`flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
-                              burnSubtitles
-                                ? 'bg-[#D99B26]/15 font-semibold text-[#F1F5F9]'
+                            className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
+                              kineticSubtitleMode === 'off' && !burnSubtitles
+                                ? 'bg-white/[0.08] font-semibold text-[#F1F5F9]'
+                                : 'text-[#CBD5E1] hover:bg-white/[0.05]'
+                            }`}
+                          >
+                            <span>Altyazı: Kapalı</span>
+                            {kineticSubtitleMode === 'off' && !burnSubtitles && (
+                              <Check className="h-3.5 w-3.5 text-[#D99B26]" />
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={kineticSourceSegments.length === 0}
+                            onClick={() => {
+                              const nextMode =
+                                kineticSubtitleMode === 'highlights' ? 'off' : 'highlights';
+                              onChangeKineticSubtitleMode?.(nextMode);
+                              if (nextMode !== 'off') setLiveLayerExplicit('subtitles', true);
+                              setSubtitleMenuOpen(false);
+                            }}
+                            className={`mt-0.5 flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-40 ${
+                              kineticSubtitleMode === 'highlights'
+                                ? 'bg-[#F5C451]/15 font-semibold text-[#FEF3C7]'
                                 : 'text-[#CBD5E1] hover:bg-white/[0.05]'
                             }`}
                           >
                             <div>
                               <div className="flex items-center gap-1.5">
-                                <span>
-                                  📄 Seçme Altyazılar (.SRT){' '}
-                                  {subtitleSourceLabel
-                                    ? `(${subtitleSourceLabel})`
-                                    : `(${activeSubtitleSegments.length})`}
+                                <span>✨ Kinetik: Vurgu Anları</span>
+                                <span className="rounded bg-[#F5C451]/20 px-1.5 py-0.2 text-[9px] font-bold uppercase text-[#F5C451]">
+                                  Önerilen
                                 </span>
                               </div>
                               <p className="mt-0.5 text-[10px] font-normal text-[#94A3B8]">
-                                Kinetik ile çakışmasız birlikte çalışır (ayet/yazıt anında öncelikli)
+                                Alıntı, soru, tarih ve vurucu anlarda altın kelime vurgusu
                               </p>
                             </div>
-                            {burnSubtitles && (
-                              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D99B26]" />
+                            {kineticSubtitleMode === 'highlights' && (
+                              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F5C451]" />
                             )}
                           </button>
-                        </>
+
+                          <button
+                            type="button"
+                            disabled={kineticSourceSegments.length === 0}
+                            onClick={() => {
+                              const nextMode = kineticSubtitleMode === 'all' ? 'off' : 'all';
+                              onChangeKineticSubtitleMode?.(nextMode);
+                              if (nextMode !== 'off') setLiveLayerExplicit('subtitles', true);
+                              setSubtitleMenuOpen(false);
+                            }}
+                            className={`mt-0.5 flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-40 ${
+                              kineticSubtitleMode === 'all'
+                                ? 'bg-[#F5C451]/15 font-semibold text-[#FEF3C7]'
+                                : 'text-[#CBD5E1] hover:bg-white/[0.05]'
+                            }`}
+                          >
+                            <div>
+                              <div>🎬 Kinetik: Tüm Video</div>
+                              <p className="mt-0.5 text-[10px] font-normal text-[#94A3B8]">
+                                Belgesel boyunca 3–6 kelimelik akıcı kelime vurgusu
+                              </p>
+                            </div>
+                            {kineticSubtitleMode === 'all' && (
+                              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F5C451]" />
+                            )}
+                          </button>
+
+                          {activeSubtitleSegments.length > 0 && (
+                            <>
+                              <div className="my-1 border-t border-white/[0.07]" />
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={burnSubtitles}
+                                onClick={() => {
+                                  const nextBurn = !burnSubtitles;
+                                  onToggleSubtitles(nextBurn);
+                                  if (nextBurn) setLiveLayerExplicit('subtitles', true);
+                                }}
+                                className={`flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
+                                  burnSubtitles
+                                    ? 'bg-[#D99B26]/15 font-semibold text-[#F1F5F9]'
+                                    : 'text-[#CBD5E1] hover:bg-white/[0.05]'
+                                }`}
+                              >
+                                <div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span>
+                                      📄 Seçme Altyazılar (.SRT){' '}
+                                      {subtitleSourceLabel
+                                        ? `(${subtitleSourceLabel})`
+                                        : `(${activeSubtitleSegments.length})`}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 text-[10px] font-normal text-[#94A3B8]">
+                                    Kinetik ile çakışmasız birlikte çalışır (ayet/yazıt anında öncelikli)
+                                  </p>
+                                </div>
+                                {burnSubtitles && (
+                                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D99B26]" />
+                                )}
+                              </button>
+                            </>
+                          )}
+                        </div>
                       )}
                     </div>
-                  )}
-                </div>
+                  );
+                }
 
-                <button
-                  type="button"
-                  onClick={toggleFullscreen}
-                  className="flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
-                >
-                  {isFullscreen ? (
-                    <>
-                      <Minimize2 className="h-3.5 w-3.5 text-[#D99B26]" />
-                      <span>Tam Ekrandan Çık</span>
-                    </>
-                  ) : (
-                    <>
-                      <Maximize2 className="h-3.5 w-3.5 text-[#D99B26]" />
-                      <span>Tam Ekran</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {/* v5.1.0: Seçmeli Katman Kontrol Çubuğu — yalnızca stüdyo önizlemesini etkiler (timeline.json / render ayarlarına dokunmaz) */}
-            <div
-              data-testid="live-layer-bar"
-              className="flex flex-wrap items-center gap-x-2 gap-y-2 border-t border-white/[0.06] pt-2.5"
-            >
-              {LIVE_LAYER_CHIPS.map((chip) => {
-                const on = liveLayers[chip.key];
+                const isChapters = chip.key === 'chapters';
+                const chaptersMissing = isChapters && chapterTitles.length === 0;
                 const musicMissing = chip.key === 'music' && !liveAudio.bgmTrack;
-                const musicTitle =
+                const on = isChapters
+                  ? chapterTitles.length > 0
+                    ? liveLayers.chapters && burnChapterTitles
+                    : liveLayers.chapters
+                  : liveLayers[chip.key];
+                const chipTitle =
                   chip.key === 'music'
                     ? liveAudio.bgmTrack
                       ? `${chip.hint} — ${liveAudio.bgmTrack.filename}${liveAudio.bgmStatus === 'error' ? ' (dosya yüklenemedi)' : ''}`
                       : 'Bu projede aktif fon müziği yok (Dışa Aktar → Marka Paketi)'
-                    : chip.hint;
+                    : isChapters
+                      ? chapterTitles.length > 0
+                        ? `Sol alt köşedeki ${chapterTitles.length} bölüm başlığını önizleme ve dışa aktarımda aç/kapat`
+                        : 'Bu projede tanımlı bölüm başlığı yok'
+                      : chip.hint;
+                const chipLabel =
+                  isChapters && chapterTitles.length > 0
+                    ? `${chip.label} (${chapterTitles.length})`
+                    : chip.label;
+
                 return (
                   <button
                     key={chip.key}
@@ -6383,13 +6453,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     role="checkbox"
                     aria-checked={on}
                     data-testid={`live-layer-${chip.key}`}
-                    title={musicTitle}
+                    title={chipTitle}
                     onClick={() => handleToggleLiveLayer(chip.key)}
                     className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.97] ${
                       on
                         ? 'border-[#D99B26]/55 bg-[#D99B26]/12 text-[#F1F5F9]'
                         : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#E2E8F0]'
-                    } ${musicMissing ? 'opacity-55' : ''}`}
+                    } ${musicMissing || chaptersMissing ? 'opacity-55' : ''}`}
                   >
                     <span
                       aria-hidden="true"
@@ -6400,30 +6470,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       {on && <Check className="h-3 w-3" strokeWidth={3} />}
                     </span>
                     <span>
-                      {chip.emoji} {chip.label}
+                      {chip.emoji} {chipLabel}
                     </span>
                   </button>
                 );
               })}
-
-              <div
-                className="ml-auto inline-flex items-center overflow-hidden rounded-full border border-white/[0.1] bg-[#0B0F17]"
-                role="group"
-                aria-label="Oynatma hızı"
-              >
-                {LIVE_PLAYBACK_RATES.map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => setLiveRate(r)}
-                    className={`px-2.5 py-1.5 font-mono text-[11px] tabular-nums transition-colors ${
-                      liveRate === r ? 'bg-[#D99B26]/20 text-[#FDE68A]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
-                    }`}
-                  >
-                    {r}×
-                  </button>
-                ))}
-              </div>
             </div>
 
             {activeScene && liveLayers.sfx && liveAudio.sfxPlan.active && (
@@ -6432,14 +6483,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 className="flex flex-wrap items-center gap-2 text-[11px] text-[#94A3B8]"
               >
                 <span className="font-mono tabular-nums text-sky-200/90">
-                  🔊 #{activeScene.orderNumber} {liveAudio.sfxPlan.source === 'custom' ? '' : 'Oto: '}
+                  🔊 #{activeScene.orderNumber} Ses{liveAudio.sfxPlan.source === 'custom' ? ': ' : ' (Oto): '}
                   {liveAudio.sfxPlan.label || liveAudio.sfxPlan.filePath} · {Math.round(liveAudio.sfxPlan.volumeDb)} dB
                 </span>
                 <button
                   type="button"
                   onClick={handleMuteActiveSceneSfx}
                   title="Bu sahnenin SFX'ini sustur (sahneye kaydedilir)"
-                  className="inline-flex items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/50 hover:text-rose-200 active:scale-[0.97]"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/50 hover:text-rose-200 active:scale-[0.97]"
                 >
                   🔇 Bu Sahneyi Sustur
                 </button>
@@ -6678,70 +6729,75 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           <span className="text-emerald-300/90">· {scene.filename}</span>
                         )}
 
-                        {(() => {
-                          const sceneAutoMatch =
-                            autoSfxPreviewMap[scene.id] ||
-                            autoSfxPreviewMap[`order:${scene.orderNumber}`] ||
-                            null;
-                          const sceneMatchedRealSfx = matchedRealSfxBySceneIndex.get(idx) ?? null;
-                          const effSfxPath =
-                            resolveEffectiveSceneSfxPath(scene, sceneAutoMatch) ||
-                            sceneMatchedRealSfx?.relPath ||
-                            null;
-                          const matchingCount = effSfxPath
-                            ? countScenesSharingSfx(scenes, autoSfxPreviewMap, effSfxPath)
-                            : 0;
-                          const savedDefaultDb = effSfxPath
-                            ? (resolveUserDefaultDbForSfxFile(userSfxDefaults, effSfxPath) ?? null)
-                            : null;
-                          return (
-                            <SceneSfxPopover
-                              scene={scene}
-                              autoMatch={sceneAutoMatch}
-                              matchedRealSfx={sceneMatchedRealSfx}
-                              libraryItems={sfxLibraryItems}
-                              isLoadingLibrary={isLoadingSfxLibrary}
-                              onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
-                              matchingSceneCount={matchingCount}
-                              savedUserDefaultDb={savedDefaultDb}
-                              onBatchApplySameSfx={handleBatchApplySameSfx}
-                              onSaveUserSfxDefault={handleSaveUserSfxDefault}
-                              onChangeSceneSfx={(patch) => handleChangeSceneSfx(idx, scene, patch)}
-                            />
-                          );
-                        })()}
+                        <div
+                          className="inline-flex flex-wrap items-center gap-1.5"
+                          data-testid={`scene-fx-badges-${scene.id}`}
+                        >
+                          {(() => {
+                            const sceneAutoMatch =
+                              autoSfxPreviewMap[scene.id] ||
+                              autoSfxPreviewMap[`order:${scene.orderNumber}`] ||
+                              null;
+                            const sceneMatchedRealSfx = matchedRealSfxBySceneIndex.get(idx) ?? null;
+                            const effSfxPath =
+                              resolveEffectiveSceneSfxPath(scene, sceneAutoMatch) ||
+                              sceneMatchedRealSfx?.relPath ||
+                              null;
+                            const matchingCount = effSfxPath
+                              ? countScenesSharingSfx(scenes, autoSfxPreviewMap, effSfxPath)
+                              : 0;
+                            const savedDefaultDb = effSfxPath
+                              ? (resolveUserDefaultDbForSfxFile(userSfxDefaults, effSfxPath) ?? null)
+                              : null;
+                            return (
+                              <SceneSfxPopover
+                                scene={scene}
+                                autoMatch={sceneAutoMatch}
+                                matchedRealSfx={sceneMatchedRealSfx}
+                                libraryItems={sfxLibraryItems}
+                                isLoadingLibrary={isLoadingSfxLibrary}
+                                onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
+                                matchingSceneCount={matchingCount}
+                                savedUserDefaultDb={savedDefaultDb}
+                                onBatchApplySameSfx={handleBatchApplySameSfx}
+                                onSaveUserSfxDefault={handleSaveUserSfxDefault}
+                                onChangeSceneSfx={(patch) => handleChangeSceneSfx(idx, scene, patch)}
+                              />
+                            );
+                          })()}
 
-                        {/* v5.0.9: Per-scene WYSIWYG Visual FX (Atmosfer VFX) Control + 16:9 Live Preview */}
-                        <SceneVisualFxPopover
-                          scene={scene}
-                          atmosphereFxMode={atmosphereFxMode}
-                          onChangeAtmosphereFxOverride={(nextOverride) =>
-                            handleChangeSceneAtmosphereFxOverride(idx, scene, nextOverride)
-                          }
-                          onChangeMotionAtmosphere={(nextAtmo) =>
-                            handleChangeSceneMotionAtmosphere(idx, scene, nextAtmo)
-                          }
-                          onPreviewVfx={(profile) =>
-                            setVisualPreviewState({
-                              isOpen: true,
-                              mode: 'vfx',
-                              sceneId: scene.id,
-                              initialVfxProfile: profile,
-                              focusActorLabel: null,
-                            })
-                          }
-                          onPreviewAnimation={
-                            isMotionScene
-                              ? () =>
-                                  setVisualPreviewState({
-                                    isOpen: true,
-                                    mode: 'animation',
-                                    sceneId: scene.id,
-                                    focusActorLabel: null,
-                                  })
-                              : undefined
-                          }
-                        />
+                          {/* v5.0.9 + v5.1.1: Per-scene WYSIWYG Visual FX (Atmosfer VFX) Control + 16:9 Live Preview */}
+                          <SceneVisualFxPopover
+                            scene={scene}
+                            atmosphereFxMode={atmosphereFxMode}
+                            onChangeAtmosphereFxOverride={(nextOverride) =>
+                              handleChangeSceneAtmosphereFxOverride(idx, scene, nextOverride)
+                            }
+                            onChangeMotionAtmosphere={(nextAtmo) =>
+                              handleChangeSceneMotionAtmosphere(idx, scene, nextAtmo)
+                            }
+                            onPreviewVfx={(profile) =>
+                              setVisualPreviewState({
+                                isOpen: true,
+                                mode: 'vfx',
+                                sceneId: scene.id,
+                                initialVfxProfile: profile,
+                                focusActorLabel: null,
+                              })
+                            }
+                            onPreviewAnimation={
+                              isMotionScene
+                                ? () =>
+                                    setVisualPreviewState({
+                                      isOpen: true,
+                                      mode: 'animation',
+                                      sceneId: scene.id,
+                                      focusActorLabel: null,
+                                    })
+                                : undefined
+                            }
+                          />
+                        </div>
 
                         {/* v5.0.9: Inline Living Photo Active Actors Summary */}
                         {isMotionScene &&
