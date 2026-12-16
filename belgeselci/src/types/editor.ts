@@ -781,6 +781,8 @@ export interface TimelineScene {
   sfxLocked?: boolean;
   /** v4.7.7: sfx-library/ içi göreli yol ile sahneye özel gerçek SFX ataması */
   customSfx?: SceneCustomSfxConfig | null;
+  /** v5.1.2: Aynı sahnede Katman 1'in (customSfx veya Oto SFX) üstüne eklenen eşzamanlı SFX katmanları (maks. 3) */
+  extraSfx?: SceneCustomSfxConfig[];
   /** v4.8.1: Sahne SFX ses seviyesi (-30..-4 dB; hem customSfx hem otomatik Event-SFX için) */
   sfxVolumeDb?: number | null;
   /** v4.8.4: Motion arka plan görseli diskteki animasyon MP4'ten en az 1 sn daha yeniyse true */
@@ -789,10 +791,14 @@ export interface TimelineScene {
   lightingMood?: SceneLightingMood;
 }
 
+export const MAX_SCENE_EXTRA_SFX = 3;
+
 export interface SceneCustomSfxConfig {
   path: string;
   label?: string;
   volumeDb?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
 }
 
 export interface SfxLibraryEntryItem {

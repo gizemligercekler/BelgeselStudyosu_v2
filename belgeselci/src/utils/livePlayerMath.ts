@@ -3,13 +3,14 @@
  * Kept DOM-free so both the React cinema player and automated Node/TS tests share one source of truth.
  */
 
-import type {
-  AutoSfxPlanPreviewItem,
-  BrandMusicTrackInfo,
-  ChapterTitleEntry,
-  RealSfxEvent,
-  TimelineScene,
-  TranscriptSegment,
+import {
+  MAX_SCENE_EXTRA_SFX,
+  type AutoSfxPlanPreviewItem,
+  type BrandMusicTrackInfo,
+  type ChapterTitleEntry,
+  type RealSfxEvent,
+  type TimelineScene,
+  type TranscriptSegment,
 } from '../types/editor';
 import { lookupUserSfxDefaultDbForRealSfx } from './sfxMatcher';
 import { resolveEffectiveSceneSfxPath } from './sfxPlanner';
@@ -43,6 +44,29 @@ export interface EffectiveLiveSfxPlan {
   linearGain: number;
   fadeInSec: number;
   fadeOutSec: number;
+}
+
+export interface EffectiveLiveSfxTrack {
+  key: string;
+  layer: 'primary' | 'extra';
+  extraIndex?: number;
+  source: 'custom' | 'auto' | 'extra';
+  filePath: string;
+  previewUrl: string;
+  label: string;
+  categoryId?: string;
+  volumeDb: number;
+  linearGain: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+}
+
+export interface ResolveSceneLiveSfxListParams {
+  scene: TimelineScene | undefined | null;
+  sceneIndex: number;
+  matchedRealSfxByIndex: Map<number, RealSfxEvent>;
+  userDefaults?: Record<string, number> | null;
+  autoSfxMatch?: AutoSfxPlanPreviewItem | null;
 }
 
 /**
@@ -369,6 +393,109 @@ export function resolveSceneEffectiveLiveSfx(
   }
 
   return none;
+}
+
+function buildLiveSfxPreviewUrl(relPath: string): string {
+  const clean = String(relPath || '').trim();
+  return `/api/sfx-preview?path=${encodeURIComponent(clean)}`;
+}
+
+function normalizeLiveSfxPathKey(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .toLowerCase();
+}
+
+/**
+ * v5.1.2: Multi-SFX resolver for the Live Studio Player.
+ * Returns ALL simultaneous SFX tracks for a scene:
+ *  - Layer 1 (primary): 100% identical priority to `resolveSceneEffectiveLiveSfx` (`muteAutoSfx: true` skips Layer 1)
+ *  - Extra layers (`scene.extraSfx`, up to 3): ALWAYS layered simultaneously on top (even when Layer 1 is auto/custom or muted)
+ */
+export function resolveSceneEffectiveLiveSfxList(
+  params: ResolveSceneLiveSfxListParams
+): EffectiveLiveSfxTrack[] {
+  const { scene, sceneIndex, matchedRealSfxByIndex, userDefaults, autoSfxMatch } = params;
+  if (!scene) return [];
+
+  const tracks: EffectiveLiveSfxTrack[] = [];
+  const seenKeys = new Set<string>();
+
+  const primary = resolveSceneEffectiveLiveSfx(
+    scene,
+    sceneIndex,
+    matchedRealSfxByIndex,
+    userDefaults,
+    autoSfxMatch
+  );
+  if (primary.active && primary.filePath) {
+    const cleanPrimaryPath = primary.filePath.trim();
+    const baseName = cleanPrimaryPath.split(/[\\/]/).pop() || cleanPrimaryPath;
+    seenKeys.add(normalizeLiveSfxPathKey(cleanPrimaryPath));
+    tracks.push({
+      key: `primary:${cleanPrimaryPath}`,
+      layer: 'primary',
+      source: primary.source === 'custom' ? 'custom' : 'auto',
+      filePath: cleanPrimaryPath,
+      previewUrl: buildLiveSfxPreviewUrl(cleanPrimaryPath),
+      label: primary.label || baseName,
+      categoryId: primary.categoryId,
+      volumeDb: primary.volumeDb,
+      linearGain: primary.linearGain,
+      fadeInSec: primary.fadeInSec,
+      fadeOutSec: primary.fadeOutSec,
+    });
+  }
+
+  if (Array.isArray(scene.extraSfx) && scene.extraSfx.length > 0) {
+    let addedExtra = 0;
+    for (let extraIdx = 0; extraIdx < scene.extraSfx.length; extraIdx += 1) {
+      if (addedExtra >= MAX_SCENE_EXTRA_SFX) break;
+      const item = scene.extraSfx[extraIdx];
+      if (!item || typeof item.path !== 'string') continue;
+      const cleanPath = item.path.trim();
+      if (!cleanPath) continue;
+      const dedupKey = normalizeLiveSfxPathKey(cleanPath);
+      if (!dedupKey || seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+
+      const baseName = cleanPath.split(/[\\/]/).pop() || cleanPath;
+      const explicitDb =
+        typeof item.volumeDb === 'number' && Number.isFinite(item.volumeDb)
+          ? item.volumeDb
+          : undefined;
+      const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, cleanPath, baseName);
+      const rawVolDb = explicitDb ?? userDefDb ?? -18;
+      const volDb = Math.max(-40, Math.min(0, rawVolDb));
+      const fadeInSec =
+        typeof item.fadeInSec === 'number' && Number.isFinite(item.fadeInSec) && item.fadeInSec >= 0.02
+          ? item.fadeInSec
+          : 0.25;
+      const fadeOutSec =
+        typeof item.fadeOutSec === 'number' && Number.isFinite(item.fadeOutSec) && item.fadeOutSec >= 0.05
+          ? item.fadeOutSec
+          : 0.55;
+
+      tracks.push({
+        key: `extra:${extraIdx}:${cleanPath}`,
+        layer: 'extra',
+        extraIndex: extraIdx,
+        source: 'extra',
+        filePath: cleanPath,
+        previewUrl: buildLiveSfxPreviewUrl(cleanPath),
+        label: (typeof item.label === 'string' && item.label.trim()) || baseName,
+        volumeDb: volDb,
+        linearGain: dbToLinearGain(volDb),
+        fadeInSec,
+        fadeOutSec,
+      });
+      addedExtra += 1;
+    }
+  }
+
+  return tracks;
 }
 
 // ---------------------------------------------------------------------------

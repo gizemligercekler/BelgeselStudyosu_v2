@@ -16,7 +16,9 @@ import {
   resolveLiveBgmTrack,
   resolveLiveBgmVolume,
   resolveSceneEffectiveLiveSfx,
+  resolveSceneEffectiveLiveSfxList,
   type EffectiveLiveSfxPlan,
+  type EffectiveLiveSfxTrack,
   type LiveLayerState,
 } from '../utils/livePlayerMath';
 
@@ -41,10 +43,12 @@ export interface UseLiveStudioAudioResult {
   bgmTrack: BrandMusicTrackInfo | null;
   bgmStatus: LiveBgmStatus;
   sfxPlan: EffectiveLiveSfxPlan;
+  sfxTracks: EffectiveLiveSfxTrack[];
   stopAllSfx: (immediate?: boolean) => void;
 }
 
 interface ActiveSfxHandle {
+  handleKey: string;
   sceneId: string;
   filePath: string;
   source: AudioBufferSourceNode;
@@ -77,7 +81,7 @@ export function useLiveStudioAudio(params: UseLiveStudioAudioParams): UseLiveStu
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const bufferCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
-  const activeSfxRef = useRef<ActiveSfxHandle | null>(null);
+  const activeSfxMapRef = useRef<Map<string, ActiveSfxHandle>>(new Map());
   const sfxTokenRef = useRef(0);
 
   // ---- Project BGM resolution (project-isolated brand_config.json + projects/<slug>/media/music) ----
@@ -173,7 +177,7 @@ export function useLiveStudioAudio(params: UseLiveStudioAudioParams): UseLiveStu
     if (Math.abs(playheadSec - prev) > 1.2) syncBgmPosition(el);
   }, [playheadSec, syncBgmPosition]);
 
-  // ---- Scene SFX (Web Audio, WYSIWYG with SceneSfxPopover) ----
+  // ---- Scene SFX (Web Audio, multi-layer WYSIWYG with SceneSfxPopover) ----
   const activeScene = activeIdx >= 0 ? scenes[activeIdx] || null : null;
 
   const sfxPlan = useMemo(() => {
@@ -182,20 +186,28 @@ export function useLiveStudioAudio(params: UseLiveStudioAudioParams): UseLiveStu
     return resolveSceneEffectiveLiveSfx(activeScene, activeIdx, matchedRealSfxBySceneIndex, userSfxDefaults, autoMatch);
   }, [activeScene, activeIdx, matchedRealSfxBySceneIndex, userSfxDefaults, autoSfxPreviewMap]);
 
-  const stopAllSfx = useCallback((immediate = false) => {
-    sfxTokenRef.current += 1;
-    const cur = activeSfxRef.current;
-    if (!cur) return;
-    activeSfxRef.current = null;
+  const sfxTracks = useMemo(() => {
+    if (!activeScene) return [] as EffectiveLiveSfxTrack[];
+    const autoMatch = autoSfxPreviewMap[activeScene.id] || autoSfxPreviewMap[`order:${activeScene.orderNumber}`] || null;
+    return resolveSceneEffectiveLiveSfxList({
+      scene: activeScene,
+      sceneIndex: activeIdx,
+      matchedRealSfxByIndex: matchedRealSfxBySceneIndex,
+      userDefaults: userSfxDefaults,
+      autoSfxMatch: autoMatch,
+    });
+  }, [activeScene, activeIdx, matchedRealSfxBySceneIndex, userSfxDefaults, autoSfxPreviewMap]);
+
+  const stopHandle = useCallback((handle: ActiveSfxHandle, immediate = false) => {
     const teardown = () => {
       try {
-        cur.source.stop();
+        handle.source.stop();
       } catch {
         // already stopped
       }
       try {
-        cur.source.disconnect();
-        cur.gainNode.disconnect();
+        handle.source.disconnect();
+        handle.gainNode.disconnect();
       } catch {
         // ignore
       }
@@ -204,9 +216,9 @@ export function useLiveStudioAudio(params: UseLiveStudioAudioParams): UseLiveStu
     if (!immediate && ctx && ctx.state === 'running') {
       const now = ctx.currentTime;
       try {
-        cur.gainNode.gain.cancelScheduledValues(now);
-        cur.gainNode.gain.setValueAtTime(cur.gainNode.gain.value, now);
-        cur.gainNode.gain.linearRampToValueAtTime(0.0001, now + 0.18);
+        handle.gainNode.gain.cancelScheduledValues(now);
+        handle.gainNode.gain.setValueAtTime(handle.gainNode.gain.value, now);
+        handle.gainNode.gain.linearRampToValueAtTime(0.0001, now + 0.18);
       } catch {
         // ignore
       }
@@ -215,6 +227,18 @@ export function useLiveStudioAudio(params: UseLiveStudioAudioParams): UseLiveStu
       teardown();
     }
   }, []);
+
+  const stopAllSfx = useCallback(
+    (immediate = false) => {
+      sfxTokenRef.current += 1;
+      const entries = Array.from(activeSfxMapRef.current.values());
+      activeSfxMapRef.current.clear();
+      for (const cur of entries) {
+        stopHandle(cur, immediate);
+      }
+    },
+    [stopHandle]
+  );
 
   const ensureCtx = useCallback((): AudioContext | null => {
     if (typeof window === 'undefined') return null;
@@ -226,97 +250,132 @@ export function useLiveStudioAudio(params: UseLiveStudioAudioParams): UseLiveStu
     return audioCtxRef.current;
   }, []);
 
-  const sfxActive = Boolean(
-    isPlaying && layers.sfx && activeScene && sfxPlan.active && sfxPlan.filePath && masterVolume > 0.001
+  const sfxTracksSignature = useMemo(
+    () =>
+      sfxTracks
+        .map(
+          (t) =>
+            `${t.key}|${t.filePath}|${t.linearGain.toFixed(5)}|${t.fadeInSec.toFixed(2)}|${t.fadeOutSec.toFixed(2)}`
+        )
+        .join(';;'),
+    [sfxTracks]
   );
 
+  const sfxActive = Boolean(isPlaying && layers.sfx && activeScene && sfxTracks.length > 0 && masterVolume > 0.001);
+
   useEffect(() => {
-    if (!sfxActive || !activeScene || !sfxPlan.filePath) {
-      // Paused / layer off / muted scene / no SFX -> silence immediately (0 leak)
+    if (!sfxActive || !activeScene || sfxTracks.length === 0) {
+      // Paused / layer off / muted scene / no SFX -> silence all layers immediately (0 leak)
       stopAllSfx(!isPlaying || !layers.sfx);
       return;
     }
-    const filePath = sfxPlan.filePath;
+
     const sceneId = activeScene.id;
-    const targetGain = Math.max(0.0001, sfxPlan.linearGain * masterVolume);
-
-    const existing = activeSfxRef.current;
-    if (existing && existing.sceneId === sceneId && existing.filePath === filePath) {
-      const ctx = audioCtxRef.current;
-      if (ctx) existing.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.05);
-      return;
-    }
-
-    stopAllSfx(false);
-    const token = ++sfxTokenRef.current;
-    const fadeIn = Math.min(1.5, Math.max(0.05, sfxPlan.fadeInSec));
-    const remaining = Math.max(0.4, activeScene.endSec - playheadRef.current);
-    const fadeOut = Math.min(remaining * 0.4, Math.max(0.1, sfxPlan.fadeOutSec));
-
     const ctx = ensureCtx();
     if (!ctx) return;
 
-    const start = (buf: AudioBuffer) => {
-      if (token !== sfxTokenRef.current) return;
-      try {
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        const gain = ctx.createGain();
-        const now = ctx.currentTime;
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(targetGain, now + fadeIn);
-        const playDur = Math.min(buf.duration, remaining);
-        if (playDur > fadeIn + fadeOut) {
-          gain.gain.setValueAtTime(targetGain, now + playDur - fadeOut);
-          gain.gain.linearRampToValueAtTime(0.0001, now + playDur);
-        }
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        src.start(now, 0, Math.max(0.1, playDur + 0.05));
-        activeSfxRef.current = { sceneId, filePath, source: src, gainNode: gain };
-        src.onended = () => {
-          if (activeSfxRef.current?.source === src) activeSfxRef.current = null;
-        };
-      } catch {
-        // decode/start race — never interrupt playback
-      }
-    };
+    const desiredKeys = new Set(sfxTracks.map((track) => `${sceneId}::${track.key}`));
 
-    const cached = bufferCacheRef.current.get(filePath);
-    if (cached) {
-      start(cached);
-      return;
+    // Stop any handles that belong to another scene or were removed from extraSfx
+    for (const [hKey, handle] of Array.from(activeSfxMapRef.current.entries())) {
+      if (!desiredKeys.has(hKey)) {
+        activeSfxMapRef.current.delete(hKey);
+        stopHandle(handle, false);
+      }
     }
-    fetch(getSfxPreviewUrl(filePath))
-      .then((r) => (r.ok ? r.arrayBuffer() : null))
-      .then((arr) => (arr ? ctx.decodeAudioData(arr.slice(0)) : null))
-      .then((decoded) => {
-        if (!decoded) return;
-        bufferCacheRef.current.set(filePath, decoded);
-        start(decoded);
-      })
-      .catch(() => undefined);
+
+    const remaining = Math.max(0.4, activeScene.endSec - playheadRef.current);
+    const generationToken = ++sfxTokenRef.current;
+
+    for (const track of sfxTracks) {
+      const handleKey = `${sceneId}::${track.key}`;
+      const targetGain = Math.max(0.0001, track.linearGain * masterVolume);
+      const existing = activeSfxMapRef.current.get(handleKey);
+      if (existing && existing.sceneId === sceneId && existing.filePath === track.filePath) {
+        try {
+          existing.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.05);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      const fadeIn = Math.min(1.5, Math.max(0.05, track.fadeInSec));
+      const fadeOut = Math.min(remaining * 0.4, Math.max(0.1, track.fadeOutSec));
+      const filePath = track.filePath;
+
+      const startTrack = (buf: AudioBuffer) => {
+        if (generationToken !== sfxTokenRef.current) return;
+        // Avoid double-starting if already active
+        if (activeSfxMapRef.current.has(handleKey)) return;
+        try {
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          const gain = ctx.createGain();
+          const now = ctx.currentTime;
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.linearRampToValueAtTime(targetGain, now + fadeIn);
+          const playDur = Math.min(buf.duration, remaining);
+          if (playDur > fadeIn + fadeOut) {
+            gain.gain.setValueAtTime(targetGain, now + playDur - fadeOut);
+            gain.gain.linearRampToValueAtTime(0.0001, now + playDur);
+          }
+          src.connect(gain);
+          gain.connect(ctx.destination);
+          src.start(now, 0, Math.max(0.1, playDur + 0.05));
+          const handle: ActiveSfxHandle = {
+            handleKey,
+            sceneId,
+            filePath,
+            source: src,
+            gainNode: gain,
+          };
+          activeSfxMapRef.current.set(handleKey, handle);
+          src.onended = () => {
+            if (activeSfxMapRef.current.get(handleKey)?.source === src) {
+              activeSfxMapRef.current.delete(handleKey);
+            }
+          };
+        } catch {
+          // decode/start race — never interrupt playback
+        }
+      };
+
+      const cached = bufferCacheRef.current.get(filePath);
+      if (cached) {
+        startTrack(cached);
+        continue;
+      }
+      fetch(getSfxPreviewUrl(filePath))
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((arr) => (arr ? ctx.decodeAudioData(arr.slice(0)) : null))
+        .then((decoded) => {
+          if (!decoded) return;
+          bufferCacheRef.current.set(filePath, decoded);
+          startTrack(decoded);
+        })
+        .catch(() => undefined);
+    }
   }, [
     sfxActive,
     activeScene?.id,
-    sfxPlan.filePath,
-    sfxPlan.linearGain,
-    sfxPlan.fadeInSec,
-    sfxPlan.fadeOutSec,
+    sfxTracksSignature,
     masterVolume,
     isPlaying,
     layers.sfx,
     ensureCtx,
+    stopHandle,
     stopAllSfx,
+    sfxTracks,
   ]);
 
   // Unmount: kill every sound
   useEffect(() => {
     return () => {
       sfxTokenRef.current += 1;
-      const cur = activeSfxRef.current;
-      activeSfxRef.current = null;
-      if (cur) {
+      const entries = Array.from(activeSfxMapRef.current.values());
+      activeSfxMapRef.current.clear();
+      for (const cur of entries) {
         try {
           cur.source.stop();
           cur.source.disconnect();
@@ -333,5 +392,5 @@ export function useLiveStudioAudio(params: UseLiveStudioAudioParams): UseLiveStu
     };
   }, []);
 
-  return { bgmTrack, bgmStatus, sfxPlan, stopAllSfx };
+  return { bgmTrack, bgmStatus, sfxPlan, sfxTracks, stopAllSfx };
 }

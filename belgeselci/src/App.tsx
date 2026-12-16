@@ -460,6 +460,46 @@ function hydrateTimelineScenesFromDisk(
               },
             }
           : {}),
+        ...(Array.isArray(raw.extraSfx) && raw.extraSfx.length > 0
+          ? (() => {
+              const seen = new Set<string>();
+              const cleaned: NonNullable<TimelineScene['extraSfx']> = [];
+              for (const entry of raw.extraSfx as Array<Record<string, unknown>>) {
+                if (!entry || typeof entry !== 'object') continue;
+                const p = typeof entry.path === 'string' ? entry.path.trim() : '';
+                if (!p) continue;
+                const k = p.replace(/\\/g, '/').toLowerCase();
+                if (seen.has(k)) continue;
+                seen.add(k);
+                cleaned.push({
+                  path: p,
+                  ...(typeof entry.label === 'string' && entry.label.trim()
+                    ? { label: entry.label.trim() }
+                    : {}),
+                  ...(typeof entry.volumeDb === 'number' && Number.isFinite(entry.volumeDb)
+                    ? {
+                        volumeDb: Math.max(
+                          -40,
+                          Math.min(0, Math.round(Number(entry.volumeDb) * 10) / 10)
+                        ),
+                      }
+                    : {}),
+                  ...(typeof entry.fadeInSec === 'number' &&
+                  Number.isFinite(entry.fadeInSec) &&
+                  entry.fadeInSec >= 0
+                    ? { fadeInSec: Number(entry.fadeInSec) }
+                    : {}),
+                  ...(typeof entry.fadeOutSec === 'number' &&
+                  Number.isFinite(entry.fadeOutSec) &&
+                  entry.fadeOutSec >= 0
+                    ? { fadeOutSec: Number(entry.fadeOutSec) }
+                    : {}),
+                });
+                if (cleaned.length >= 3) break;
+              }
+              return cleaned.length > 0 ? { extraSfx: cleaned } : {};
+            })()
+          : {}),
         previewUrl: match?.previewUrl ?? null,
         clipPreviewUrls: Array.isArray(match?.clipPreviewUrls) ? match.clipPreviewUrls : [],
         existsOnDisk: Boolean(match?.existsOnDisk),
@@ -1985,7 +2025,11 @@ export default function App() {
 
   const handleUpdateScene = (sceneIndex: number, patch: Partial<TimelineScene>) => {
     const isExplicitSfxPatch =
-      'customSfx' in patch || 'muteAutoSfx' in patch || 'sfxLocked' in patch || 'sfxVolumeDb' in patch;
+      'customSfx' in patch ||
+      'extraSfx' in patch ||
+      'muteAutoSfx' in patch ||
+      'sfxLocked' in patch ||
+      'sfxVolumeDb' in patch;
     const isVisualOrAtmoPatch =
       'filename' in patch ||
       'imagePath' in patch ||
@@ -3623,6 +3667,11 @@ export default function App() {
                 ? (updatedScene.customSfx as TimelineScene['customSfx'])
                 : null;
           }
+          if ('extraSfx' in updatedScene) {
+            next.extraSfx = Array.isArray(updatedScene.extraSfx)
+              ? (updatedScene.extraSfx as TimelineScene['extraSfx'])
+              : undefined;
+          }
           if ('sfxVolumeDb' in updatedScene) {
             next.sfxVolumeDb =
               typeof updatedScene.sfxVolumeDb === 'number' && Number.isFinite(updatedScene.sfxVolumeDb)
@@ -3660,6 +3709,7 @@ export default function App() {
       const prevScenesSnapshot = scenes.map((sc) => ({
         ...sc,
         customSfx: sc.customSfx ? { ...sc.customSfx } : sc.customSfx,
+        extraSfx: Array.isArray(sc.extraSfx) ? sc.extraSfx.map((item) => ({ ...item })) : sc.extraSfx,
       }));
 
       const defaultsPatch: Partial<StudioDefaults> = {};

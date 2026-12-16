@@ -2,21 +2,44 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Lock, LockOpen, Play, RotateCcw, Search, Square, Volume2, VolumeX, X } from 'lucide-react';
 import {
   AutoSfxPlanPreviewItem,
+  MAX_SCENE_EXTRA_SFX,
   RealSfxEvent,
   SceneCustomSfxConfig,
   SfxLibraryEntryItem,
   TimelineScene,
 } from '../types/editor';
 import { getSfxPreviewUrl } from '../services/editorApi';
+import { lookupUserSfxDefaultDbForRealSfx } from '../utils/sfxMatcher';
 
 export const SCENE_SFX_MIN_DB = -30;
 export const SCENE_SFX_MAX_DB = -4;
 export const SCENE_SFX_DEFAULT_CUSTOM_DB = -18;
 export const SCENE_SFX_DEFAULT_AUTO_DB = -14;
+export const SCENE_EXTRA_SFX_MIN_DB = -40;
+export const SCENE_EXTRA_SFX_MAX_DB = 0;
 
 export function clampSceneSfxDb(db: number): number {
   if (!Number.isFinite(db)) return SCENE_SFX_DEFAULT_CUSTOM_DB;
   return Math.max(SCENE_SFX_MIN_DB, Math.min(SCENE_SFX_MAX_DB, Math.round(db)));
+}
+
+export function clampExtraSfxDb(db: number): number {
+  if (!Number.isFinite(db)) return SCENE_SFX_DEFAULT_CUSTOM_DB;
+  return Math.max(SCENE_EXTRA_SFX_MIN_DB, Math.min(SCENE_EXTRA_SFX_MAX_DB, Math.round(db)));
+}
+
+function dbToExtraPreviewGain(db: number): number {
+  const clamped = clampExtraSfxDb(db);
+  const gain = Math.pow(10, clamped / 20);
+  return Math.max(0.04, Math.min(1.0, Number(gain.toFixed(4))));
+}
+
+function normalizeSfxPathKey(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .toLowerCase();
 }
 
 /**
@@ -46,6 +69,8 @@ interface SceneSfxPopoverProps {
   matchingSceneCount?: number;
   /** v5.0.1: sfx-library/user_sfx_defaults.json içinde bu SFX için kayıtlı varsayılan dB */
   savedUserDefaultDb?: number | null;
+  /** v5.1.2: Tüm kütüphane için user_sfx_defaults.json haritası (➕ Üstüne Ekle varsayılan dB için) */
+  userSfxDefaults?: Record<string, number> | null;
   /** v5.0.1: Aktif projedeki aynı SFX'e sahip tüm sahnelere atomik dB / susturma uygula */
   onBatchApplySameSfx?: (params: {
     targetSfxPath: string;
@@ -58,6 +83,7 @@ interface SceneSfxPopoverProps {
     muteAutoSfx?: boolean;
     sfxLocked?: boolean;
     customSfx?: SceneCustomSfxConfig | null;
+    extraSfx?: SceneCustomSfxConfig[];
     sfxVolumeDb?: number | null;
   }) => void;
 }
@@ -86,6 +112,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   onEnsureLibraryLoaded,
   matchingSceneCount = 0,
   savedUserDefaultDb = null,
+  userSfxDefaults = null,
   onBatchApplySameSfx,
   onSaveUserSfxDefault,
   onChangeSceneSfx,
@@ -93,12 +120,25 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [playingPath, setPlayingPath] = useState<string | null>(null);
+  const [extraNotice, setExtraNotice] = useState<string | null>(null);
   const [applyToAllMatching, setApplyToAllMatching] = useState(false);
   const [saveAsFutureDefault, setSaveAsFutureDefault] = useState(
     () => typeof savedUserDefaultDb === 'number' && Number.isFinite(savedUserDefaultDb)
   );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  const extraSfxList = useMemo<SceneCustomSfxConfig[]>(() => {
+    if (!Array.isArray(scene.extraSfx)) return [];
+    return scene.extraSfx
+      .filter((x) => x && typeof x.path === 'string' && x.path.trim().length > 0)
+      .slice(0, MAX_SCENE_EXTRA_SFX);
+  }, [scene.extraSfx]);
+
+  const extraPathKeySet = useMemo(
+    () => new Set(extraSfxList.map((item) => normalizeSfxPathKey(item.path))),
+    [extraSfxList]
+  );
 
   const hasCustom = Boolean(scene.customSfx && scene.customSfx.path);
   const isMuted = scene.muteAutoSfx === true;
@@ -202,7 +242,13 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     };
   }, []);
 
-  const handleTogglePlay = (relPath: string) => {
+  useEffect(() => {
+    if (!extraNotice) return;
+    const timer = window.setTimeout(() => setExtraNotice(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [extraNotice]);
+
+  const handleTogglePlay = (relPath: string, overrideDb?: number) => {
     if (playingPath === relPath) {
       stopPreview();
       return;
@@ -215,11 +261,70 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     const el = audioRef.current;
     el.pause();
     el.src = getSfxPreviewUrl(relPath);
-    el.volume = currentPreviewGain;
+    el.volume =
+      typeof overrideDb === 'number' && Number.isFinite(overrideDb)
+        ? dbToExtraPreviewGain(overrideDb)
+        : currentPreviewGain;
     setPlayingPath(relPath);
     el.play().catch(() => {
       setPlayingPath(null);
     });
+  };
+
+  const handleAddExtraSfx = (item: SfxLibraryEntryItem) => {
+    if (extraSfxList.length >= MAX_SCENE_EXTRA_SFX) {
+      setExtraNotice(`En fazla ${MAX_SCENE_EXTRA_SFX} ek ses katmanı eklenebilir.`);
+      return;
+    }
+    const normNew = normalizeSfxPathKey(item.relPath);
+    if (!normNew) return;
+    if (extraPathKeySet.has(normNew)) {
+      setExtraNotice('Bu ses zaten ek katmanlarda mevcut.');
+      return;
+    }
+    if (!isMuted && activeSfxPath && normalizeSfxPathKey(activeSfxPath) === normNew) {
+      setExtraNotice('Bu ses zaten Ana Ses (Katman 1) olarak çalıyor.');
+      return;
+    }
+    const userDefDb = lookupUserSfxDefaultDbForRealSfx(userSfxDefaults, item.relPath, item.name);
+    const initialDb = clampExtraSfxDb(
+      typeof userDefDb === 'number' && Number.isFinite(userDefDb)
+        ? userDefDb
+        : SCENE_SFX_DEFAULT_CUSTOM_DB
+    );
+    const nextExtra: SceneCustomSfxConfig[] = [
+      ...extraSfxList,
+      {
+        path: item.relPath,
+        label: item.name,
+        volumeDb: initialDb,
+      },
+    ];
+    setExtraNotice(null);
+    onChangeSceneSfx({ extraSfx: nextExtra });
+  };
+
+  const handleUpdateExtraSfxVolume = (extraIdx: number, nextRawDb: number) => {
+    const nextDb = clampExtraSfxDb(nextRawDb);
+    const targetItem = extraSfxList[extraIdx];
+    if (!targetItem) return;
+    if (audioRef.current && playingPath === targetItem.path) {
+      audioRef.current.volume = dbToExtraPreviewGain(nextDb);
+    }
+    const nextExtra = extraSfxList.map((entry, idx) =>
+      idx === extraIdx ? { ...entry, volumeDb: nextDb } : entry
+    );
+    onChangeSceneSfx({ extraSfx: nextExtra });
+  };
+
+  const handleRemoveExtraSfx = (extraIdx: number) => {
+    const targetItem = extraSfxList[extraIdx];
+    if (targetItem && playingPath === targetItem.path) {
+      stopPreview();
+    }
+    const nextExtra = extraSfxList.filter((_, idx) => idx !== extraIdx);
+    setExtraNotice(null);
+    onChangeSceneSfx({ extraSfx: nextExtra });
   };
 
   const handleVolumeChange = (nextRawDb: number) => {
@@ -298,7 +403,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
 
   const volumeSuffix = !isMuted && hasExplicitVolume ? ` (${currentVolDb} dB)` : '';
 
-  const badgeText = hasCustom
+  const singleLayerBadgeText = hasCustom
     ? `${isSfxLocked ? '🔒 ' : ''}🔊 Ses: ${customDisplayName}${volumeSuffix}`
     : isMuted
       ? `${isSfxLocked ? '🔒 ' : ''}🔇 Ses: Susturuldu`
@@ -308,23 +413,57 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
           ? `🔊 Ses (Oto): ${autoDisplayLabel}${volumeSuffix}`
           : '🔊 Ses: Yok';
 
-  const badgeTitle = hasCustom
-    ? `Özel Ses Efekti (SFX): ${scene.customSfx?.path} (${currentVolDb} dB) — Değiştirmek veya ses seviyesini ayarlamak için tıklayın`
-    : isMuted
-      ? 'Bu sahnede otomatik ses efekti (SFX) susturuldu — Düzenlemek için tıklayın'
-      : hasRealAuto
-        ? `Otomatik Gerçek Ses Efekti (SFX): ${realAutoFileName} (${realAutoCategoryLabel}${matchedRealSfx?.reasonTr ? ` · ${matchedRealSfx.reasonTr}` : ''}) — Dinlemek, susturmak veya değiştirmek için tıklayın`
-        : hasAuto
-          ? `Otomatik Ses Efekti (SFX): ${autoDisplayLabel} (${autoMatch?.relPath || ''}${hasExplicitVolume ? ` · ${currentVolDb} dB` : ''}) — Ses seviyesini ayarlamak, susturmak veya değiştirmek için tıklayın`
-          : 'Sahne için ses efekti (SFX) görüntüle, ses seviyesini ayarla, sustur veya seç';
+  const layer1ShortName = hasCustom
+    ? customDisplayName
+    : !isMuted && hasRealAuto
+      ? realAutoFileName
+      : !isMuted && hasAuto
+        ? autoDisplayLabel
+        : '';
 
-  const badgeClass = hasCustom
-    ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/75 hover:bg-cyan-500/25'
-    : isMuted
-      ? 'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#E2E8F0]'
-      : hasRealAuto || hasAuto
-        ? 'border-sky-400/40 bg-sky-500/12 text-sky-200 hover:border-sky-400/65 hover:bg-sky-500/22'
-        : 'border-white/[0.08] bg-transparent text-[#64748B] hover:border-sky-400/35 hover:text-sky-200';
+  const extraLayerNames = extraSfxList.map((item) => item.label || getBaseFilename(item.path));
+  const totalActiveSfxLayers = (layer1ShortName ? 1 : 0) + extraSfxList.length;
+
+  const badgeText =
+    extraSfxList.length === 0
+      ? singleLayerBadgeText
+      : totalActiveSfxLayers >= 2
+        ? `${isSfxLocked ? '🔒 ' : ''}🔊 Ses (${totalActiveSfxLayers}): ${[layer1ShortName, ...extraLayerNames]
+            .filter(Boolean)
+            .join(' + ')}`
+        : `${isSfxLocked ? '🔒 ' : ''}🔊 Ses: ${extraLayerNames[0]}`;
+
+  const extraSummaryTitle =
+    extraSfxList.length > 0
+      ? ` + Ek Katmanlar (${extraSfxList.length}): ${extraSfxList
+          .map((item) => {
+            const name = item.label || getBaseFilename(item.path);
+            const dbVal = clampExtraSfxDb(item.volumeDb ?? SCENE_SFX_DEFAULT_CUSTOM_DB);
+            return `${name} (${dbVal} dB)`;
+          })
+          .join(', ')}`
+      : '';
+
+  const badgeTitle = `${
+    hasCustom
+      ? `Özel Ses Efekti (SFX): ${scene.customSfx?.path} (${currentVolDb} dB)`
+      : isMuted
+        ? 'Bu sahnede Ana Ses (Katman 1) susturuldu'
+        : hasRealAuto
+          ? `Otomatik Gerçek Ses Efekti (SFX): ${realAutoFileName} (${realAutoCategoryLabel}${matchedRealSfx?.reasonTr ? ` · ${matchedRealSfx.reasonTr}` : ''})`
+          : hasAuto
+            ? `Otomatik Ses Efekti (SFX): ${autoDisplayLabel} (${autoMatch?.relPath || ''}${hasExplicitVolume ? ` · ${currentVolDb} dB` : ''})`
+            : 'Sahne için ses efekti (SFX) görüntüle, ses seviyesini ayarla, sustur veya seç'
+  }${extraSummaryTitle} — Düzenlemek veya üstüne ses katmanı eklemek için tıklayın`;
+
+  const badgeClass =
+    hasCustom || extraSfxList.length > 0
+      ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/75 hover:bg-cyan-500/25'
+      : isMuted
+        ? 'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#E2E8F0]'
+        : hasRealAuto || hasAuto
+          ? 'border-sky-400/40 bg-sky-500/12 text-sky-200 hover:border-sky-400/65 hover:bg-sky-500/22'
+          : 'border-white/[0.08] bg-transparent text-[#64748B] hover:border-sky-400/35 hover:text-sky-200';
 
   const activePreviewPath = hasCustom
     ? scene.customSfx?.path || null
@@ -350,7 +489,9 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`inline-flex max-w-[240px] cursor-pointer items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-all active:scale-[0.98] ${badgeClass}`}
+        className={`inline-flex ${
+          extraSfxList.length > 0 ? 'max-w-[310px]' : 'max-w-[240px]'
+        } cursor-pointer items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-all active:scale-[0.98] ${badgeClass}`}
       >
         <span className="truncate">{badgeText}</span>
       </button>
@@ -359,12 +500,12 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
         <div
           role="dialog"
           aria-label={`Sahne #${scene.orderNumber} SFX Kontrolü`}
-          className="absolute left-0 top-full z-40 mt-1.5 w-76 rounded-xl border border-white/[0.12] bg-[#111722] p-2.5 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40 sm:w-80"
+          className="absolute left-0 top-full z-40 mt-1.5 w-80 rounded-xl border border-white/[0.12] bg-[#111722] p-2.5 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40 sm:w-96"
         >
           {/* Compact Header */}
           <div className="flex items-center justify-between gap-2 pb-2">
             <span className="text-[11px] font-semibold text-[#F1F5F9]">
-              Sahne #{scene.orderNumber} · SFX
+              Sahne #{scene.orderNumber} · SFX Katmanları
             </span>
             <button
               type="button"
@@ -376,7 +517,13 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
             </button>
           </div>
 
-          {/* 1. Automatic Expected Effect Info (Single Source of Truth WYSIWYG: matchedRealSfx + autoMatch) */}
+          {/* 1. Ana Ses (Katman 1): Custom SFX veya Otomatik SFX */}
+          <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+            <span>Ana Ses (Katman 1)</span>
+            {hasCustom && (
+              <span className="font-mono normal-case text-cyan-200">{customDisplayName}</span>
+            )}
+          </div>
           <div className="mb-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/80 px-2.5 py-2 text-[11px]">
             {hasRealAuto && matchedRealSfx ? (
               <div className="space-y-1.5">
@@ -708,6 +855,122 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
             </div>
           )}
 
+          {/* v5.1.2: Ek Ses Katmanları (extraSfx · maks. 3) — Katman 1'i silmeden üstüne mikslenir */}
+          <div
+            data-testid={`scene-extra-sfx-section-${scene.id}`}
+            className="mb-2 rounded-lg border border-cyan-400/20 bg-[#0B0F17]/85 px-2.5 py-2 text-[11px]"
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-cyan-200">
+                Ek Ses Katmanları ({extraSfxList.length}/{MAX_SCENE_EXTRA_SFX})
+              </span>
+              {extraSfxList.length >= MAX_SCENE_EXTRA_SFX && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-200">
+                  Maks. {MAX_SCENE_EXTRA_SFX} katman
+                </span>
+              )}
+            </div>
+
+            {extraSfxList.length === 0 ? (
+              <p className="text-[10px] leading-snug text-[#64748B]">
+                Mevcut sesi silmeden alttaki kütüphaneden{' '}
+                <span className="font-medium text-cyan-200">➕ Üstüne Ekle</span> ile aynı anda
+                çalacak ek ses ekleyebilirsiniz.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {extraSfxList.map((extraItem, extraIdx) => {
+                  const extraLabel = extraItem.label || getBaseFilename(extraItem.path);
+                  const extraDb = clampExtraSfxDb(
+                    typeof extraItem.volumeDb === 'number' && Number.isFinite(extraItem.volumeDb)
+                      ? extraItem.volumeDb
+                      : SCENE_SFX_DEFAULT_CUSTOM_DB
+                  );
+                  const isExtraPlaying = playingPath === extraItem.path;
+                  return (
+                    <div
+                      key={`${extraItem.path}-${extraIdx}`}
+                      data-testid={`scene-extra-sfx-row-${scene.id}-${extraIdx}`}
+                      className="rounded-md border border-cyan-400/20 bg-[#111722] px-2 py-1.5"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-1.5">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="shrink-0 rounded bg-cyan-500/15 px-1 py-0.5 font-mono text-[9px] font-semibold text-cyan-200">
+                            +{extraIdx + 1}
+                          </span>
+                          <span
+                            className="truncate text-[10.5px] font-medium text-[#F1F5F9]"
+                            title={extraItem.path}
+                          >
+                            {extraLabel}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePlay(extraItem.path, extraDb)}
+                            title={
+                              isExtraPlaying
+                                ? 'Durdur'
+                                : `Ek katmanı ${extraDb} dB seviyesinde dinle`
+                            }
+                            className={`inline-flex h-5 cursor-pointer items-center gap-1 rounded border px-1.5 text-[9.5px] font-medium transition-all active:scale-[0.98] ${
+                              isExtraPlaying
+                                ? 'border-cyan-300/70 bg-cyan-500/25 text-cyan-100'
+                                : 'border-white/[0.12] bg-[#0B0F17] text-[#CBD5E1] hover:border-cyan-400/50 hover:text-cyan-100'
+                            }`}
+                          >
+                            {isExtraPlaying ? (
+                              <>
+                                <Square className="h-2.5 w-2.5 fill-current" />
+                                <span>Dur</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-2.5 w-2.5 fill-current" />
+                                <span>Dinle</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`scene-extra-sfx-remove-${scene.id}-${extraIdx}`}
+                            onClick={() => handleRemoveExtraSfx(extraIdx)}
+                            title={`${extraLabel} ek katmanını çıkar`}
+                            className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded border border-rose-400/35 bg-rose-500/10 px-1.5 text-[9.5px] font-medium text-rose-200 transition-all hover:border-rose-400/60 hover:bg-rose-500/20 hover:text-rose-100 active:scale-[0.98]"
+                          >
+                            <span>× Çıkar</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="range"
+                          aria-label={`Ek ses katmanı ${extraLabel} seviyesi (dB)`}
+                          min={SCENE_EXTRA_SFX_MIN_DB}
+                          max={SCENE_EXTRA_SFX_MAX_DB}
+                          step={1}
+                          value={extraDb}
+                          onChange={(e) => handleUpdateExtraSfxVolume(extraIdx, Number(e.target.value))}
+                          className="h-1 flex-1 cursor-pointer accent-cyan-400"
+                        />
+                        <span className="w-12 shrink-0 text-right font-mono text-[10px] font-semibold tabular-nums text-cyan-200">
+                          {extraDb} dB
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {extraNotice && (
+              <p className="mt-1.5 rounded border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                {extraNotice}
+              </p>
+            )}
+          </div>
+
           {/* 4. Real sfx-library/ Filter + Inline Play & Select */}
           <div className="relative mb-1.5">
             <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[#64748B]" />
@@ -735,11 +998,18 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
               filteredItems.map((item) => {
                 const isSelected = scene.customSfx?.path === item.relPath;
                 const isPlaying = playingPath === item.relPath;
+                const normItemKey = normalizeSfxPathKey(item.relPath);
+                const isAlreadyExtra = extraPathKeySet.has(normItemKey);
+                const isSameAsActiveLayer1 =
+                  !isMuted &&
+                  Boolean(activeSfxPath) &&
+                  normalizeSfxPathKey(activeSfxPath) === normItemKey;
+                const isExtraLimitReached = extraSfxList.length >= MAX_SCENE_EXTRA_SFX;
                 return (
                   <div
                     key={item.relPath}
                     className={`flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors ${
-                      isSelected ? 'bg-[#D99B26]/14' : 'hover:bg-white/[0.04]'
+                      isSelected || isAlreadyExtra ? 'bg-[#D99B26]/14' : 'hover:bg-white/[0.04]'
                     }`}
                   >
                     <button
@@ -777,6 +1047,28 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
 
                     <button
                       type="button"
+                      onClick={() => handleAddExtraSfx(item)}
+                      disabled={isAlreadyExtra || isSameAsActiveLayer1 || isExtraLimitReached}
+                      title={
+                        isAlreadyExtra
+                          ? 'Bu ses zaten ek katmanlarda ekli'
+                          : isSameAsActiveLayer1
+                            ? 'Bu ses zaten Ana Ses (Katman 1) olarak çalıyor'
+                            : isExtraLimitReached
+                              ? `En fazla ${MAX_SCENE_EXTRA_SFX} ek katman eklenebilir`
+                              : 'Mevcut ana sesi silmeden bu sesi üstüne ek katman olarak ekle'
+                      }
+                      className={`shrink-0 cursor-pointer rounded border px-1.5 py-0.5 text-[10px] font-medium transition-all active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 ${
+                        isAlreadyExtra
+                          ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-100'
+                          : 'border-cyan-400/35 bg-cyan-500/10 text-cyan-200 hover:border-cyan-300/65 hover:bg-cyan-500/20'
+                      }`}
+                    >
+                      {isAlreadyExtra ? '✓ Ekli' : '➕ Üstüne Ekle'}
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => {
                         const targetDb = hasExplicitVolume
                           ? currentVolDb
@@ -792,6 +1084,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                           },
                         });
                       }}
+                      title="Ana Ses (Katman 1) olarak seç"
                       className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                         isSelected
                           ? 'border-[#D99B26]/55 bg-[#D99B26]/25 text-[#FDE68A]'

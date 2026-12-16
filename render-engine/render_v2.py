@@ -43,7 +43,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 # v4.4-C: Windows CPU Freeze / OpenCV & BLAS Thread-Storm Protection
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -9941,7 +9941,11 @@ def _build_broadcast_audio_filtergraph(
             fade_in = max(0.02, min(float(ev.get("fadeInSec") or 0.4), eff_dur * 0.4))
             fade_out = max(0.05, min(float(ev.get("fadeOutSec") or 0.8), eff_dur * 0.45))
         fade_out_st = max(0.0, eff_dur - fade_out)
-        eff_db = max(-30.0, min(-4.0, float(ev.get("effectiveDb", -14.0))))
+        raw_eff_db = float(ev.get("effectiveDb", -14.0))
+        if ev.get("source") == "extra_scene_sfx":
+            eff_db = max(-40.0, min(0.0, raw_eff_db))
+        else:
+            eff_db = max(-30.0, min(-4.0, raw_eff_db))
         lbl = f"rsfx{idx}"
         filter_parts.append(
             f"[{next_in_idx}:a]"
@@ -10998,6 +11002,14 @@ def should_skip_ambience_audio_for_scene(
             return True, "customSfx.path tanimli"
 
     for d in scene_dicts:
+        extra_sfx = d.get("extraSfx")
+        if isinstance(extra_sfx, list) and any(
+            isinstance(item, dict) and str(item.get("path") or "").strip()
+            for item in extra_sfx
+        ):
+            return True, "extraSfx tanimli"
+
+    for d in scene_dicts:
         if d.get("sfxLocked") is True:
             return True, "sfxLocked=true"
 
@@ -11017,6 +11029,225 @@ def should_skip_ambience_audio_for_scene(
             return True, "active_real_sfx_event"
 
     return False, ""
+
+
+def collect_extra_sfx_events_for_scenes(
+    parsed_scenes: list,
+    sfx_library_dir: Path | str | None,
+    timeline_mapper: Any,
+    is_after_hook_intro: bool,
+    hook_scene_index: int,
+    actual_intro_sec: float,
+    scene_global_starts: list[float] | None,
+    scene_durations: list[float] | None,
+    *,
+    probe_duration_fn: Callable[[Path], float] | None = None,
+    probe_has_audio_fn: Callable[[Path], bool] | None = None,
+    user_sfx_defaults: dict[str, float] | None = None,
+    total_timeline_sec: float | None = None,
+    max_per_scene: int = 3,
+) -> list[dict]:
+    """v5.1.2 Çoklu Ses Efekti Katmanı (Multi-SFX):
+    Her sahnenin `extraSfx` dizisindeki (maks. 3) geçerli ses katmanlarını güvenli
+    `sfx_library_dir` root-jail içinde çözer ve final FFmpeg ses miksine dahil edilecek
+    olay listesini döndürür. Katman 1 (`valid_real_sfx_events` / `customSfx`) asla bastırılmaz.
+    """
+    if not isinstance(parsed_scenes, list) or not parsed_scenes or sfx_library_dir is None:
+        return []
+
+    try:
+        sfx_root_resolved = Path(sfx_library_dir).resolve(strict=True)
+    except OSError:
+        return []
+    if not sfx_root_resolved.is_dir():
+        return []
+
+    resolved_user_defaults = (
+        dict(user_sfx_defaults)
+        if user_sfx_defaults is not None
+        else micro_sfx.load_user_sfx_defaults(sfx_root_resolved)
+    )
+    duration_cache: dict[Path, float] = {}
+    planned_events: list[dict] = []
+    cap_per_scene = max(1, int(max_per_scene))
+    running_orig = 0.0
+
+    for sc_idx, ps_entry in enumerate(parsed_scenes):
+        if not isinstance(ps_entry, dict):
+            continue
+        raw_inner = ps_entry.get("raw")
+        sc_dict = raw_inner if isinstance(raw_inner, dict) else ps_entry
+
+        try:
+            fallback_start = float(sc_dict.get("startSec", sc_dict.get("startTime", running_orig)))
+        except (TypeError, ValueError):
+            fallback_start = running_orig
+        try:
+            fallback_dur = max(0.0, float(sc_dict.get("durationSec", ps_entry.get("duration", 0.0)) or 0.0))
+        except (TypeError, ValueError):
+            fallback_dur = 0.0
+        running_orig = fallback_start + fallback_dur
+
+        raw_extra = sc_dict.get("extraSfx")
+        if raw_extra is None and ps_entry is not sc_dict:
+            raw_extra = ps_entry.get("extraSfx")
+        if not isinstance(raw_extra, list) or not raw_extra:
+            continue
+
+        # Global start time for this scene (prefers exact precomputed boundary start)
+        g_start: float | None = None
+        if isinstance(scene_global_starts, (list, tuple)) and sc_idx < len(scene_global_starts):
+            try:
+                cand_start = float(scene_global_starts[sc_idx])
+                if math.isfinite(cand_start) and cand_start >= 0.0:
+                    g_start = cand_start
+            except (TypeError, ValueError):
+                g_start = None
+        if g_start is None:
+            if timeline_mapper is not None and hasattr(timeline_mapper, "map_narration"):
+                try:
+                    mapped = float(timeline_mapper.map_narration(fallback_start))
+                    g_start = mapped if math.isfinite(mapped) and mapped >= 0.0 else 0.0
+                except Exception:
+                    g_start = max(0.0, fallback_start)
+            else:
+                intro_off = 0.0 if (is_after_hook_intro and sc_idx <= hook_scene_index) else float(actual_intro_sec or 0.0)
+                g_start = max(0.0, fallback_start + intro_off)
+
+        # Scene duration
+        sc_dur = fallback_dur
+        if isinstance(scene_durations, (list, tuple)) and sc_idx < len(scene_durations):
+            try:
+                cand_dur = float(scene_durations[sc_idx])
+                if math.isfinite(cand_dur) and cand_dur > 0.0:
+                    sc_dur = cand_dur
+            except (TypeError, ValueError):
+                pass
+
+        if total_timeline_sec is not None and g_start >= max(0.0, float(total_timeline_sec) - 0.15):
+            continue
+
+        seen_paths: set[str] = set()
+        for extra_idx, item in enumerate(raw_extra):
+            if len(seen_paths) >= cap_per_scene:
+                break
+            if not isinstance(item, dict):
+                continue
+            rel_path = str(item.get("path") or "").strip()
+            if not rel_path:
+                continue
+
+            # Strict root-jail check inside sfx_library_dir (rejects .., absolute paths, escapes)
+            resolved_path = micro_sfx.resolve_safe_sfx_library_path(sfx_root_resolved, rel_path)
+            if resolved_path is None:
+                continue
+            try:
+                resolved_path.resolve().relative_to(sfx_root_resolved)
+            except (OSError, ValueError):
+                continue
+
+            dedup_key = str(resolved_path).lower()
+            if dedup_key in seen_paths:
+                continue
+            seen_paths.add(dedup_key)
+
+            if probe_has_audio_fn is not None:
+                try:
+                    if not probe_has_audio_fn(resolved_path):
+                        continue
+                except Exception:
+                    continue
+
+            if resolved_path not in duration_cache:
+                probed = 0.0
+                if probe_duration_fn is not None:
+                    try:
+                        probed = max(0.0, float(probe_duration_fn(resolved_path) or 0.0))
+                    except Exception:
+                        probed = 0.0
+                duration_cache[resolved_path] = probed
+
+            probed_dur = duration_cache[resolved_path]
+            if probed_dur > 0.1 and sc_dur > 0.25:
+                clip_dur = min(probed_dur, sc_dur)
+            elif sc_dur > 0.25:
+                clip_dur = sc_dur
+            elif probed_dur > 0.1:
+                clip_dur = probed_dur
+            else:
+                clip_dur = 5.0
+
+            if total_timeline_sec is not None:
+                remaining = max(0.0, float(total_timeline_sec) - g_start)
+                if remaining < 0.15:
+                    continue
+                clip_dur = min(clip_dur, remaining)
+            clip_dur = max(0.25, clip_dur)
+
+            raw_db = item.get("volumeDb")
+            if raw_db is None:
+                raw_db = micro_sfx.resolve_user_sfx_default_db(
+                    resolved_user_defaults, resolved_path, sfx_root_resolved
+                )
+            try:
+                eff_db = float(raw_db) if raw_db is not None else -18.0
+                if not math.isfinite(eff_db):
+                    eff_db = -18.0
+            except (TypeError, ValueError):
+                eff_db = -18.0
+            eff_db = max(-40.0, min(0.0, eff_db))
+
+            req_fi = item.get("fadeInSec")
+            req_fo = item.get("fadeOutSec")
+            ev_concept = str(item.get("categoryId") or item.get("category") or "")
+            if micro_sfx.is_ambient_jl_cut_sfx(
+                concept=ev_concept,
+                file_name=resolved_path.name,
+                file_path=resolved_path,
+            ):
+                fade_in, fade_out = micro_sfx.compute_jl_cut_sfx_envelope(
+                    clip_dur,
+                    concept=ev_concept,
+                    file_name=resolved_path.name,
+                    file_path=resolved_path,
+                    requested_fade_in=req_fi,
+                    requested_fade_out=req_fo,
+                )
+            else:
+                try:
+                    fi_val = float(req_fi) if req_fi is not None else 0.25
+                    if not math.isfinite(fi_val):
+                        fi_val = 0.25
+                except (TypeError, ValueError):
+                    fi_val = 0.25
+                try:
+                    fo_val = float(req_fo) if req_fo is not None else 0.55
+                    if not math.isfinite(fo_val):
+                        fo_val = 0.55
+                except (TypeError, ValueError):
+                    fo_val = 0.55
+                fade_in = max(0.02, min(fi_val, clip_dur * 0.4))
+                fade_out = max(0.05, min(fo_val, clip_dur * 0.45))
+
+            planned_events.append({
+                "path": resolved_path,
+                "relPath": rel_path.replace("\\", "/"),
+                "label": str(item.get("label") or resolved_path.name),
+                "sceneIndex": sc_idx,
+                "extraIndex": extra_idx,
+                "reason": f"extra_sfx_scene_{sc_idx + 1}_layer_{extra_idx + 1}",
+                "source": "extra_scene_sfx",
+                "startSec": round(g_start, 4),
+                "globalStartSec": round(g_start, 4),
+                "durationSec": round(clip_dur, 4),
+                "probedDurationSec": round(probed_dur, 4),
+                "fadeInSec": round(fade_in, 4),
+                "fadeOutSec": round(fade_out, 4),
+                "volumeDb": round(eff_db, 2),
+                "effectiveDb": round(eff_db, 2),
+            })
+
+    return planned_events
 
 
 def main() -> None:
@@ -11928,6 +12159,38 @@ def _run_render_main(args: argparse.Namespace) -> None:
         )
         if custom_scene_sfx_events:
             all_real_sfx_events.extend(custom_scene_sfx_events)
+
+        # v5.1.2: Per-scene multi-SFX extra layers (`extraSfx` · maks. 3/sahne) — Katman 1'i bastırmadan eşzamanlı mikslenir
+        plan_bframes_extra: list[int] = transition_plan["boundary_frames"]
+        scene_global_starts_extra: list[float] = []
+        scene_durations_extra: list[float] = []
+        for i_sc in range(len(parsed_scenes)):
+            is_pre_hook_sc = is_after_hook_intro and (i_sc <= hook_scene_index)
+            sc_intro_off = 0.0 if is_pre_hook_sc else actual_intro_sec
+            g_s = sc_intro_off + (plan_bframes_extra[i_sc] / float(fps))
+            g_e = sc_intro_off + (plan_bframes_extra[i_sc + 1] / float(fps))
+            scene_global_starts_extra.append(round(max(0.0, g_s), 4))
+            scene_durations_extra.append(round(max(0.0, g_e - g_s), 4))
+
+        extra_scene_sfx_events = collect_extra_sfx_events_for_scenes(
+            parsed_scenes,
+            effective_sfx_library_dir,
+            timeline_mapper,
+            is_after_hook_intro,
+            hook_scene_index,
+            actual_intro_sec,
+            scene_global_starts_extra,
+            scene_durations_extra,
+            probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
+            probe_has_audio_fn=lambda p: probe_has_audio_stream(ffprobe_bin, p),
+            total_timeline_sec=est_total_timeline_sec_sfx,
+        )
+        if extra_scene_sfx_events:
+            all_real_sfx_events.extend(extra_scene_sfx_events)
+            print(
+                f"[MULTI-SFX] {len(extra_scene_sfx_events)} ek ses katmani (extraSfx) final mikse eklendi.",
+                flush=True,
+            )
 
     raw_micro_sfx_lib = micro_sfx.discover_micro_sfx_library(effective_sfx_library_dir)
     micro_sfx_library: dict[str, Path] = {

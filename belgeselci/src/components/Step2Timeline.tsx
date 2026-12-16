@@ -794,6 +794,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       if (sc.customSfx && typeof sc.customSfx.path === 'string' && sc.customSfx.path.trim()) {
         return true;
       }
+      if (
+        Array.isArray(sc.extraSfx) &&
+        sc.extraSfx.some((item) => item && typeof item.path === 'string' && item.path.trim().length > 0)
+      ) {
+        return true;
+      }
       if (typeof sceneIdx === 'number' && matchedRealSfxBySceneIndex.has(sceneIdx)) {
         return true;
       }
@@ -1491,7 +1497,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const handleMuteActiveSceneSfx = () => {
     if (!activeScene || activeIdx < 0) return;
     liveAudio.stopAllSfx(true);
-    handleChangeSceneSfx(activeIdx, activeScene, { muteAutoSfx: true, sfxLocked: true, customSfx: null });
+    handleChangeSceneSfx(activeIdx, activeScene, {
+      muteAutoSfx: true, sfxLocked: true,
+      customSfx: null,
+      extraSfx: [],
+    });
   };
   const resolvePreviewMoodGrade = (sc: TimelineScene | null | undefined) =>
     liveLayers.vfx
@@ -3836,6 +3846,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         muteAutoSfx?: boolean;
         sfxLocked?: boolean;
         customSfx?: SceneCustomSfxConfig | null;
+        extraSfx?: SceneCustomSfxConfig[];
         sfxVolumeDb?: number | null;
       }
     ) => {
@@ -3852,6 +3863,34 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           ...normalizedPatch.customSfx,
           volumeDb: Math.max(-40, Math.min(0, Math.round(normalizedPatch.customSfx.volumeDb))),
         };
+      }
+      if ('extraSfx' in patch) {
+        const rawList = Array.isArray(patch.extraSfx) ? patch.extraSfx : [];
+        const seen = new Set<string>();
+        const cleaned: SceneCustomSfxConfig[] = [];
+        for (const item of rawList) {
+          if (!item || typeof item.path !== 'string') continue;
+          const cleanPath = item.path.trim();
+          if (!cleanPath) continue;
+          const key = cleanPath.replace(/\\/g, '/').toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          cleaned.push({
+            path: cleanPath,
+            ...(typeof item.label === 'string' && item.label.trim() ? { label: item.label.trim() } : {}),
+            ...(typeof item.volumeDb === 'number' && Number.isFinite(item.volumeDb)
+              ? { volumeDb: Math.max(-40, Math.min(0, Math.round(item.volumeDb))) }
+              : {}),
+            ...(typeof item.fadeInSec === 'number' && Number.isFinite(item.fadeInSec) && item.fadeInSec >= 0
+              ? { fadeInSec: item.fadeInSec }
+              : {}),
+            ...(typeof item.fadeOutSec === 'number' && Number.isFinite(item.fadeOutSec) && item.fadeOutSec >= 0
+              ? { fadeOutSec: item.fadeOutSec }
+              : {}),
+          });
+          if (cleaned.length >= 3) break;
+        }
+        normalizedPatch.extraSfx = cleaned.length > 0 ? cleaned : undefined;
       }
 
       const updatedScenes = latestScenesForMotionRef.current.map((sc, i) =>
@@ -6477,19 +6516,42 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               })}
             </div>
 
-            {activeScene && liveLayers.sfx && liveAudio.sfxPlan.active && (
+            {activeScene && liveLayers.sfx && (liveAudio.sfxTracks.length > 0 || liveAudio.sfxPlan.active) && (
               <div
                 data-testid="live-sfx-info"
                 className="flex flex-wrap items-center gap-2 text-[11px] text-[#94A3B8]"
               >
-                <span className="font-mono tabular-nums text-sky-200/90">
-                  🔊 #{activeScene.orderNumber} Ses{liveAudio.sfxPlan.source === 'custom' ? ': ' : ' (Oto): '}
-                  {liveAudio.sfxPlan.label || liveAudio.sfxPlan.filePath} · {Math.round(liveAudio.sfxPlan.volumeDb)} dB
-                </span>
+                {liveAudio.sfxTracks.length > 1 ? (
+                  <span className="font-mono tabular-nums text-cyan-200/95">
+                    🔊 #{activeScene.orderNumber} Ses ({liveAudio.sfxTracks.length}):{' '}
+                    {liveAudio.sfxTracks
+                      .map((tr) => `${tr.label || tr.filePath} · ${Math.round(tr.volumeDb)} dB`)
+                      .join(' + ')}
+                  </span>
+                ) : liveAudio.sfxPlan.active ? (
+                  <span className="font-mono tabular-nums text-sky-200/90">
+                    🔊 #{activeScene.orderNumber} Ses{liveAudio.sfxPlan.source === 'custom' ? ': ' : ' (Oto): '}
+                    {liveAudio.sfxPlan.label || liveAudio.sfxPlan.filePath} · {Math.round(liveAudio.sfxPlan.volumeDb)} dB
+                  </span>
+                ) : (
+                  <span className="font-mono tabular-nums text-cyan-200/95">
+                    🔊 #{activeScene.orderNumber} Ses (+Ek):{' '}
+                    {liveAudio.sfxTracks[0].label || liveAudio.sfxTracks[0].filePath} ·{' '}
+                    {Math.round(liveAudio.sfxTracks[0].volumeDb)} dB
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => scrollToTimelineSceneCard(activeScene.id)}
+                  title="Sahne kartındaki SFX katmanlarını düzenle"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-cyan-400/50 hover:text-cyan-100 active:scale-[0.97]"
+                >
+                  🎛️ Düzenle
+                </button>
                 <button
                   type="button"
                   onClick={handleMuteActiveSceneSfx}
-                  title="Bu sahnenin SFX'ini sustur (sahneye kaydedilir)"
+                  title="Bu sahnenin tüm SFX katmanlarını sustur (sahneye kaydedilir)"
                   className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/50 hover:text-rose-200 active:scale-[0.97]"
                 >
                   🔇 Bu Sahneyi Sustur
@@ -6759,6 +6821,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                                 onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
                                 matchingSceneCount={matchingCount}
                                 savedUserDefaultDb={savedDefaultDb}
+                                userSfxDefaults={userSfxDefaults}
                                 onBatchApplySameSfx={handleBatchApplySameSfx}
                                 onSaveUserSfxDefault={handleSaveUserSfxDefault}
                                 onChangeSceneSfx={(patch) => handleChangeSceneSfx(idx, scene, patch)}

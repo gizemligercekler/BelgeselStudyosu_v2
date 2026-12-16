@@ -680,6 +680,48 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     [scenes, sfxLibraryStatus]
   );
 
+  // v5.1.2: Collect per-scene multi-SFX extra layers (`extraSfx`) for the Active SFX drawer
+  const activeExtraSfxEntries = useMemo(() => {
+    const out: Array<{
+      key: string;
+      sceneIndex: number;
+      orderNumber: number;
+      sceneTitle: string;
+      startSec: number;
+      extraIndex: number;
+      relPath: string;
+      label: string;
+      volumeDb: number;
+    }> = [];
+    scenes.forEach((sc, sceneIndex) => {
+      if (!Array.isArray(sc.extraSfx) || sc.extraSfx.length === 0) return;
+      const orderNumber = sc.orderNumber ?? sceneIndex + 1;
+      const sceneTitle = sc.cleanTitle || `Sahne #${orderNumber}`;
+      const startSec = Number.isFinite(sc.startSec) ? sc.startSec : 0;
+      sc.extraSfx.forEach((item, extraIndex) => {
+        const cleanPath = String(item?.path || '').trim();
+        if (!cleanPath) return;
+        const baseName = cleanPath.split(/[\\/]/).pop() || cleanPath;
+        const volDb =
+          typeof item.volumeDb === 'number' && Number.isFinite(item.volumeDb)
+            ? Math.max(-40, Math.min(0, Math.round(item.volumeDb)))
+            : -18;
+        out.push({
+          key: `extra-${sceneIndex}-${extraIndex}-${cleanPath}`,
+          sceneIndex,
+          orderNumber,
+          sceneTitle,
+          startSec,
+          extraIndex,
+          relPath: cleanPath,
+          label: (item.label && item.label.trim()) || baseName,
+          volumeDb: volDb,
+        });
+      });
+    });
+    return out;
+  }, [scenes]);
+
   const realSfxSummary = useMemo(
     () => summarizeRealSfxEvents(matchedRealSfxEvents, sfxLibraryStatus?.categories),
     [matchedRealSfxEvents, sfxLibraryStatus]
@@ -889,6 +931,56 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       }
     },
     [onSceneUpdated, projectSlug]
+  );
+
+  // v5.1.2: Step3Export Aktif SFX çekmecesinden ek ses katmanını (extraSfx) tek-tıkla çıkar + kaydet
+  const handleRemoveExtraSfxFromScene = useCallback(
+    async (sceneIndex: number, extraIndex: number, orderNumber?: number) => {
+      if (realSfxAudioRef.current) {
+        realSfxAudioRef.current.pause();
+        realSfxAudioRef.current = null;
+        setPlayingRealSfxKey(null);
+      }
+      const targetSc = scenes[sceneIndex];
+      const nextExtra = Array.isArray(targetSc?.extraSfx)
+        ? targetSc.extraSfx.filter((_, idx) => idx !== extraIndex)
+        : [];
+      onSceneUpdated?.(sceneIndex, {
+        extraSfx: nextExtra,
+      });
+
+      const slug = projectSlug.trim();
+      if (!slug) return;
+      try {
+        const loaded = await loadProjectTimeline(slug);
+        const doc = (loaded?.timeline && typeof loaded.timeline === 'object'
+          ? { ...(loaded.timeline as Record<string, unknown>) }
+          : null) as Record<string, unknown> | null;
+        if (!doc || !Array.isArray(doc.scenes)) return;
+        const nextScenes = (doc.scenes as Array<Record<string, unknown>>).map((sc, idx) => {
+          const matchesTarget =
+            idx === sceneIndex ||
+            (typeof orderNumber === 'number' && sc?.orderNumber === orderNumber);
+          if (!matchesTarget) return sc;
+          const prevList = Array.isArray(sc.extraSfx) ? sc.extraSfx : [];
+          const filtered = prevList.filter((_, eIdx) => eIdx !== extraIndex);
+          const updated = { ...sc };
+          if (filtered.length > 0) {
+            updated.extraSfx = filtered;
+          } else {
+            delete updated.extraSfx;
+          }
+          return updated;
+        });
+        doc.scenes = nextScenes;
+        await saveProjectTimeline(slug, {
+          timeline: doc as unknown as Parameters<typeof saveProjectTimeline>[1]['timeline'],
+        });
+      } catch {
+        // State is already updated in memory; silent fallback
+      }
+    },
+    [scenes, onSceneUpdated, projectSlug]
   );
 
   useEffect(() => {
@@ -4309,7 +4401,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 <FolderOpen className="h-3 w-3 text-[#D99B26]" />
                 <span>Kütüphane</span>
               </button>
-              {realSfxReadyCats > 0 && realSfxEnabled && (
+              {((realSfxReadyCats > 0 && realSfxEnabled) || activeExtraSfxEntries.length > 0) && (
                 <button
                   type="button"
                   onClick={() => setShowRealSfxDetails((v) => !v)}
@@ -4317,7 +4409,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 >
                   {showRealSfxDetails
                     ? '🎛️ Listeyi Gizle'
-                    : `🎛️ Aktif SFX'leri Gör (${matchedRealSfxEvents.length} sahne)`}
+                    : `🎛️ Aktif SFX'leri Gör (${matchedRealSfxEvents.length} sahne${
+                        activeExtraSfxEntries.length > 0 ? ` · +${activeExtraSfxEntries.length} ek` : ''
+                      })`}
                 </button>
               )}
               <button
@@ -4337,7 +4431,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             </div>
           </div>
 
-          {realSfxEnabled && showRealSfxDetails && realSfxReadyCats > 0 && (
+          {showRealSfxDetails && ((realSfxEnabled && realSfxReadyCats > 0) || activeExtraSfxEntries.length > 0) && (
             <div className="space-y-2.5 border-t border-white/[0.06] px-4 py-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="flex flex-wrap items-center gap-2">
@@ -4453,6 +4547,89 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 <p className="rounded-md border border-white/[0.06] bg-[#0B0F17]/70 px-3 py-2 text-[11px] text-[#94A3B8]">
                   Aktif otomatik gerçek SFX bulunmuyor (susturulmuş veya özel SFX atanmış sahneler listeden çıkarılır).
                 </p>
+              )}
+
+              {activeExtraSfxEntries.length > 0 && (
+                <div
+                  data-testid="step3-active-extra-sfx-list"
+                  className="space-y-1.5 rounded-md border border-cyan-400/25 bg-[#131924]/75 p-2"
+                >
+                  <div className="flex items-center justify-between px-1 text-[10.5px] font-semibold text-cyan-200">
+                    <span>Ek Ses Katmanları · Multi-SFX ({activeExtraSfxEntries.length})</span>
+                    <span className="font-normal text-[#94A3B8]">Ana sesle aynı anda mikslenir</span>
+                  </div>
+                  {activeExtraSfxEntries.map((entry) => {
+                    const isPlaying = playingRealSfxKey === entry.key;
+                    return (
+                      <div
+                        key={entry.key}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-cyan-400/20 bg-[#0B0F17] px-2.5 py-1.5 text-xs"
+                      >
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-cyan-300">
+                            #{entry.orderNumber} · {formatMMSS(entry.startSec)}
+                          </span>
+                          <span
+                            className="max-w-[180px] truncate text-[11px] font-medium text-[#E2E8F0]"
+                            title={entry.sceneTitle}
+                          >
+                            {entry.sceneTitle}
+                          </span>
+                          <span className="shrink-0 rounded border border-cyan-400/35 bg-cyan-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                            +Ek: {entry.label}
+                          </span>
+                          <span className="font-mono text-[10px] text-[#94A3B8]">
+                            {entry.volumeDb} dB
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handlePreviewRealSfxEvent(entry.key, {
+                                categoryId: 'extra',
+                                relPath: entry.relPath,
+                                fileName: entry.label,
+                              })
+                            }
+                            title={isPlaying ? 'Durdur' : `${entry.label} önizle`}
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-all active:scale-[0.98] ${
+                              isPlaying
+                                ? 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100'
+                                : 'border-white/[0.12] bg-[#131924] text-[#CBD5E1] hover:border-cyan-400/50 hover:text-cyan-100'
+                            }`}
+                          >
+                            {isPlaying ? (
+                              <>
+                                <Square className="h-2.5 w-2.5 fill-current" />
+                                <span>Dur</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-2.5 w-2.5 fill-current" />
+                                <span>Dinle</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleRemoveExtraSfxFromScene(
+                                entry.sceneIndex,
+                                entry.extraIndex,
+                                entry.orderNumber
+                              )
+                            }
+                            title={`Sahne #${entry.orderNumber} üzerindeki ${entry.label} ek katmanını çıkar`}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-rose-400/35 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 transition-all hover:border-rose-400/60 hover:bg-rose-500/20 hover:text-rose-100 active:scale-[0.98]"
+                          >
+                            <span>× Çıkar</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           )}
