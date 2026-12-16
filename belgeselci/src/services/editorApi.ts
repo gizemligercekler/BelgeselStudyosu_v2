@@ -24,6 +24,7 @@ import {
   MotionThemeId,
   MotionThemePalette,
   PacingRadarReport,
+  ProjectAnimationsFingerprintResponse,
   QualityAuditIssue,
   QualityAuditProgress,
   QualityAuditReport,
@@ -45,6 +46,7 @@ import {
   TimingPlanEntry,
   TranscriptSegment,
   UploadedImage,
+  VideoEncoderMode,
   VisualMoodPreset,
 } from '../types/editor';
 import { sliceAudioIntoWavChunks } from '../utils/mediaUtils';
@@ -3131,6 +3133,22 @@ export async function getMotionBatchStatus(
   return result.data;
 }
 
+export async function fetchProjectAnimationsFingerprintStatus(
+  projectSlug: string
+): Promise<ProjectAnimationsFingerprintResponse> {
+  const result = await runSingleFetch<ProjectAnimationsFingerprintResponse>(
+    `/api/projects/${encodeURIComponent(projectSlug)}/animations/fingerprint-status`,
+    { method: 'GET' },
+    'Animasyon parmak izi kontrolü',
+    undefined,
+    { isBackgroundPoll: true }
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 export async function cancelMotionBatchRender(
   projectSlug: string
 ): Promise<MotionBatchResponse> {
@@ -3682,6 +3700,7 @@ export async function startFinalProjectRender(
     ambienceAudioEnabled?: boolean;
     enableMicroSfx?: boolean;
     cpu?: boolean;
+    videoEncoderMode?: VideoEncoderMode;
     noSfx?: boolean;
     noAiAudio?: boolean;
     workers?: number;

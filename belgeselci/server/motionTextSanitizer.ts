@@ -2,6 +2,7 @@
  * Deterministic Turkish typography, motion-template text sanitization,
  * and custom_html post-sanitization safety net.
  */
+import { sanitizeTurkishProperNouns } from './turkishProperNounSanitizer.ts';
 
 export const GENERIC_SCENE_TITLE_RE =
   /^(?:sahne|scene|clip|klip|b[öo]l[üu]m\s*yok|b[öo]l[üu]m|k[ıi]s[ıi]m|kare|g[öo]rsel|slide|shot|part|untitled|ba[şs]l[ıi]ks[ıi]z|tarihsel\s+sahne|belgesel\s+sahnesi|belgesel\s+kapan[ıi][sş][ıi]?(?:\s+ve\s+te[sş]ekk[üu]r)?|kapan[ıi][sş](?:\s+ve\s+te[sş]ekk[üu]r)?|te[sş]ekk[üu]r(?:ler)?|veda(?:\s+sahnesi)?|outro|intro)\s*(?:#|no\.?)?\s*\d*$/iu;
@@ -24,6 +25,23 @@ const SKY_BIRD_ACTOR_TYPES = new Set<string>([
   'bird_flock',
   'birds',
 ]);
+
+const TORCH_FIRE_ACTOR_TYPES = new Set<string>([
+  'torch_fire',
+  'torch',
+  'fire',
+  'campfire',
+  'embers',
+]);
+
+const DAYLIGHT_OUTDOOR_TORCH_GUARD_RE =
+  /(?:^|[^a-zçğıöşü])(?:daylight|daytime|afternoon\s+sun(?:light)?|morning\s+sun(?:light)?|midday\s+sun(?:light)?|harsh\s+sun(?:light)?|bright\s+sun(?:light)?|golden\s+sunlight|sunlit|sunny|under\s+(?:the\s+)?(?:bright\s+|harsh\s+|golden\s+)?sun|open\s+sky\s+sun|g[üu]nd[üu]z|g[üu]ne[şs]li|[öo][ğg]le\s+g[üu]ne[şs]i|ikindi\s+g[üu]ne[şs]i|g[üu]n\s+[ıi][şs][ıi][ğg][ıi])(?=$|[^a-zçğıöşü])/iu;
+
+const NIGHT_OR_DARK_INDOOR_RE =
+  /(?:^|[^a-zçğıöşü])(?:night(?:time)?|midnight|nocturnal|pitch\s+dark|dark\s+cave|dark\s+chamber|underground\s+(?:cave|chamber|tomb|tunnel|sanctuary)|torchlit|candlelit|dim\s+interior|gece|karanl[ıi]k\s+(?:ma[ğg]ara|oda|tap[ıi]nak|mezar)|ma[ğg]ara\s+i[cç]i)(?=$|[^a-zçğıöşü])/iu;
+
+const EXPLICIT_VISUAL_FIRE_OVERRIDE_RE =
+  /(?:^|[^a-zçğıöşü])(?:wildfire|forest\s+fire|burning\s+(?:city|village|temple|altar|pyre|forest|ships?)|ritual\s+fire|sacrificial\s+fire|funeral\s+pyre|bonfire|campfire|flaming\s+altar|blazing\s+fire|fire\s+pit|yang[ıi]n|rit[üu]el\s+ate[şs]\w*|kurban\s+ate[şs]\w*|kamp\s+ate[şs]\w*|yanan\s+(?:[şs]ehir|tap[ıi]nak|sunak|orman))(?=$|[^a-zçğıöşü])/iu;
 
 const SENTENCE_ABBREV_RE =
   /(?:M\.?\s*[ÖO]|M\.?\s*S|Dr|Prof|Hz|yy|vb|vd|vs|bkz|sf|st|No)\.$/i;
@@ -143,9 +161,11 @@ export function isGenericSceneTitle(raw: unknown): boolean {
  * "Günümüz", "Tarih Boyunca", "Zamansız", "İnsanlık Tarihi", "Belgesel Kapanışı".
  */
 export function sanitizeCleanEraBadge(raw: unknown, maxChars = 56): string {
-  const clean = String(raw ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const clean = sanitizeTurkishProperNouns(
+    String(raw ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  ).text;
   if (!clean || clean.length < 3) return '';
   const trLower = clean.toLocaleLowerCase('tr-TR');
   if (GENERIC_ERA_BADGE_RE.test(trLower) || isGenericSceneTitle(clean) || isGenericSceneTitle(trLower)) return '';
@@ -163,20 +183,55 @@ export function isSkyBirdsForbiddenForContext(contextText: string): boolean {
 }
 
 /**
- * Filters and scales CinemaActors array according to v4.0-A visual rules:
+ * v5.0.7 (#113 Dersi): Returns true when a living_photo scene's visual/mood context clearly depicts
+ * sunny daylight outdoors WITHOUT an explicit wildfire/ritual fire/campfire/burning altar, so
+ * auto-assigned `torch_fire`/`torch`/`fire`/`campfire`/`embers` actors must be stripped.
+ * (Narration mentioning abstract "ateş" alone must NEVER override this guard.)
+ */
+export function isDaylightOutdoorTorchForbidden(
+  visualContextText: string,
+  lightingMood?: string
+): boolean {
+  const mood = String(lightingMood || '').trim().toLowerCase();
+  if (mood === 'dark_ominous' || mood === 'night') return false;
+  const blob = `${String(visualContextText || '')} ${mood}`.trim();
+  if (!blob) return false;
+  if (!DAYLIGHT_OUTDOOR_TORCH_GUARD_RE.test(blob)) return false;
+  if (NIGHT_OR_DARK_INDOOR_RE.test(blob)) return false;
+  if (EXPLICIT_VISUAL_FIRE_OVERRIDE_RE.test(blob)) return false;
+  return true;
+}
+
+/**
+ * Filters and scales CinemaActors array according to v4.0-A + v5.0.7 visual rules:
  * - Removes vultures/bird_flock actors on close-up, relief, pillar, statue, architecture, interior, or outro scenes.
  * - Keeps vultures/birds small & refined on open-sky landscapes.
+ * - v5.0.7 (#113): Removes auto-assigned `torch_fire`/`torch`/`fire`/`campfire`/`embers` on sunny daylight
+ *   outdoor scenes (unless explicitly user-added via `userManual: true` or explicit wildfire/ritual fire).
  */
 export function filterSceneActorsForContext<T extends Record<string, unknown>>(
   actors: T[],
-  contextText: string
+  contextText: string,
+  options?: { visualContext?: string; lightingMood?: string }
 ): T[] {
   if (!Array.isArray(actors) || actors.length === 0) return [];
   const forbidBirds = isSkyBirdsForbiddenForContext(contextText);
+  const torchContext =
+    typeof options?.visualContext === 'string' && options.visualContext.trim().length > 0
+      ? options.visualContext
+      : contextText;
+  const forbidDaylightTorch = isDaylightOutdoorTorchForbidden(torchContext, options?.lightingMood);
   const out: T[] = [];
   for (const act of actors) {
     if (!act || typeof act !== 'object') continue;
     const rawType = String(act.type || '').trim().toLowerCase();
+    if (TORCH_FIRE_ACTOR_TYPES.has(rawType)) {
+      if (act.userManual !== true && forbidDaylightTorch) {
+        continue;
+      }
+      out.push(act);
+      continue;
+    }
     if (SKY_BIRD_ACTOR_TYPES.has(rawType)) {
       if (forbidBirds) continue;
       const copy: Record<string, unknown> = { ...act };
@@ -563,9 +618,11 @@ export function extractEnglishEraTag(era: string, fallbackText = ''): string {
  * ("Sahne 4", "Belgesel Kapanisi ve Tesekkur", etc.) and normalizes spelled-out Turkish numbers to digits.
  */
 export function sanitizeMotionTitle(raw: unknown, maxChars = 72): string {
-  let clean = String(raw ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  let clean = sanitizeTurkishProperNouns(
+    String(raw ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  ).text;
   if (!clean || isGenericSceneTitle(clean)) return '';
   clean = normalizeTurkishSpelledNumbersToDigits(clean);
   if (maxChars > 0 && clean.length > maxChars) {
@@ -631,9 +688,11 @@ export function isBrokenSentenceFragment(raw: unknown): boolean {
  * - Rejects any broken / partial / comma-terminated / 1-3 word fragment (`""`).
  */
 export function sanitizeMotionSubtitle(raw: unknown, maxChars = 160): string {
-  const clean = String(raw ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const clean = sanitizeTurkishProperNouns(
+    String(raw ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  ).text;
   if (!clean) return '';
 
   const limit = Math.max(24, Math.floor(Number(maxChars) || 160));

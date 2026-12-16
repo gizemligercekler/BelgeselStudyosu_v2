@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { logAction } from '../utils/clientLogger';
 import {
   Download,
@@ -47,6 +47,7 @@ import {
   DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   DialogueSubtitleEntry,
   EditorSettings,
+  FIXED_DISSOLVE_SEC,
   KineticHighlightSelectionMap,
   KineticSubtitleMode,
   MAX_SUBTITLE_SYNC_OFFSET_SEC,
@@ -65,6 +66,7 @@ import {
   TimelineScene,
   TranscriptSegment,
   CulturalMotifId,
+  VideoEncoderMode,
   VisualMoodPreset,
 } from '../types/editor';
 import {
@@ -93,6 +95,7 @@ import {
 } from '../utils/sfxMatcher';
 import {
   analyzePacingRadarApi,
+  buildProjectAudioUrl,
   cancelFinalProjectRender,
   deleteBrandMusic,
   fetchAmbienceStatus,
@@ -100,13 +103,16 @@ import {
   fetchFinalRenderStatus,
   fetchQualityAuditState,
   fetchSfxLibraryStatus,
+  fetchUserSfxDefaults,
   FinalRenderJobStatus,
+  getSfxPreviewUrl,
   loadProjectTimeline,
   openProjectOutputFolder,
   pauseFinalProjectRender,
   renderBrandClips,
   saveBrandConfig,
   saveProjectAudio,
+  saveProjectTimeline,
   startFinalProjectRender,
   uploadBrandLogo,
   uploadBrandMusic,
@@ -123,6 +129,7 @@ import {
 } from './ChapterTitleStyleEditor';
 import { SfxLibraryModal } from './SfxLibraryModal';
 import { QualityAuditModal } from './QualityAuditModal';
+import { LiveDocumentaryPlayerModal } from './LiveDocumentaryPlayerModal';
 import { getQualityAuditStatusSummary } from '../utils/qualityAuditFormat';
 import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
@@ -278,6 +285,36 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [finalRenderError, setFinalRenderError] = useState<string | null>(null);
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
   const [openingFolderMsg, setOpeningFolderMsg] = useState<string | null>(null);
+  const [livePlayerOpen, setLivePlayerOpen] = useState(false);
+  const [audioFileObjectUrl, setAudioFileObjectUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!audioFile) {
+      setAudioFileObjectUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(audioFile);
+    setAudioFileObjectUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [audioFile]);
+
+  // v5.0.8: Hardware Encoder Mode ('auto' QSV/NVENC/AMF -> libx264 fallback | 'cpu' force libx264)
+  const [localVideoEncoderMode, setLocalVideoEncoderMode] = useState<VideoEncoderMode>(
+    studioDefaults?.videoEncoderMode === 'cpu' ? 'cpu' : 'auto'
+  );
+  const videoEncoderMode: VideoEncoderMode =
+    studioDefaults?.videoEncoderMode === 'cpu'
+      ? 'cpu'
+      : studioDefaults?.videoEncoderMode === 'auto'
+        ? 'auto'
+        : localVideoEncoderMode;
+
+  const handleChangeVideoEncoderMode = (nextMode: VideoEncoderMode) => {
+    setLocalVideoEncoderMode(nextMode);
+    onPatchStudioDefaults?.({ videoEncoderMode: nextMode });
+  };
 
   useEffect(() => {
     if (finalRenderJob?.status !== 'running') return;
@@ -638,7 +675,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   };
 
   const matchedRealSfxEvents = useMemo(
-    () => matchRealSfxForScenes(scenes, sfxLibraryStatus?.categories || []),
+    () =>
+      matchRealSfxForScenes(scenes, sfxLibraryStatus?.categories || [], {
+        userDefaults: sfxLibraryStatus?.userDefaults,
+      }),
     [scenes, sfxLibraryStatus]
   );
 
@@ -773,24 +813,85 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
   };
 
-  const handlePreviewRealSfxEvent = (key: string, categoryId: string, fileName?: string) => {
+  const handlePreviewRealSfxEvent = (
+    key: string,
+    ev: { categoryId: string; fileName?: string; relPath?: string; previewUrl?: string }
+  ) => {
     if (realSfxAudioRef.current) {
       realSfxAudioRef.current.pause();
       realSfxAudioRef.current = null;
     }
-    if (playingRealSfxKey === key || !fileName) {
+    const fallbackRel = ev.relPath || (ev.fileName ? `${ev.categoryId}/${ev.fileName}` : '');
+    const resolvedUrl = ev.previewUrl || (fallbackRel ? getSfxPreviewUrl(fallbackRel) : '');
+    if (playingRealSfxKey === key || !resolvedUrl) {
       setPlayingRealSfxKey(null);
       return;
     }
-    const audio = new Audio(
-      `/api/sfx-library/file/${encodeURIComponent(categoryId)}/${encodeURIComponent(fileName)}`
-    );
+    const audio = new Audio(resolvedUrl);
     audio.onended = () => setPlayingRealSfxKey((p) => (p === key ? null : p));
     audio.onerror = () => setPlayingRealSfxKey((p) => (p === key ? null : p));
     realSfxAudioRef.current = audio;
     setPlayingRealSfxKey(key);
     void audio.play().catch(() => setPlayingRealSfxKey(null));
   };
+
+  // v5.0.7: Step3Export Aktif SFX çekmecesinden tek-tıkla sahneyi sustur + timeline.json'a atomik kaydet
+  const handleMuteRealSfxScene = useCallback(
+    async (sceneIndex: number, orderNumber?: number) => {
+      if (realSfxAudioRef.current) {
+        realSfxAudioRef.current.pause();
+        realSfxAudioRef.current = null;
+        setPlayingRealSfxKey(null);
+      }
+      onSceneUpdated?.(sceneIndex, {
+        muteAutoSfx: true,
+        sfxLocked: true,
+        customSfx: null,
+      });
+
+      const slug = projectSlug.trim();
+      if (!slug) return;
+      try {
+        const loaded = await loadProjectTimeline(slug);
+        const doc = (loaded?.timeline && typeof loaded.timeline === 'object'
+          ? { ...(loaded.timeline as Record<string, unknown>) }
+          : null) as Record<string, unknown> | null;
+        if (!doc || !Array.isArray(doc.scenes)) return;
+        const nextScenes = (doc.scenes as Array<Record<string, unknown>>).map((sc, idx) => {
+          const matchesTarget =
+            idx === sceneIndex ||
+            (typeof orderNumber === 'number' && sc?.orderNumber === orderNumber);
+          if (!matchesTarget) return sc;
+          return {
+            ...sc,
+            muteAutoSfx: true,
+            sfxLocked: true,
+            customSfx: null,
+          };
+        });
+        doc.scenes = nextScenes;
+        if (doc.realSfxConfig && typeof doc.realSfxConfig === 'object') {
+          const rsc = { ...(doc.realSfxConfig as Record<string, unknown>) };
+          if (Array.isArray(rsc.events)) {
+            rsc.events = rsc.events.filter((item) => {
+              if (!item || typeof item !== 'object') return false;
+              const obj = item as Record<string, unknown>;
+              if (obj.sceneIndex === sceneIndex) return false;
+              if (typeof orderNumber === 'number' && obj.orderNumber === orderNumber) return false;
+              return true;
+            });
+          }
+          doc.realSfxConfig = rsc;
+        }
+        await saveProjectTimeline(slug, {
+          timeline: doc as unknown as Parameters<typeof saveProjectTimeline>[1]['timeline'],
+        });
+      } catch {
+        // State is already updated in memory; silent fallback
+      }
+    },
+    [onSceneUpdated, projectSlug]
+  );
 
   useEffect(() => {
     if (projectSlug) {
@@ -1012,8 +1113,34 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     } else {
       setQaAuditReport(null);
     }
+    const handleSfxDefaultsChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ userDefaults?: Record<string, number> }>).detail;
+      if (detail?.userDefaults && typeof detail.userDefaults === 'object') {
+        const nextDefaults = detail.userDefaults;
+        setSfxLibraryStatus((prev) =>
+          prev ? { ...prev, userDefaults: nextDefaults } : prev
+        );
+      } else {
+        void fetchUserSfxDefaults()
+          .then((defaults) => {
+            if (!active || !defaults || typeof defaults !== 'object') return;
+            setSfxLibraryStatus((prev) =>
+              prev ? { ...prev, userDefaults: defaults } : prev
+            );
+          })
+          .catch(() => undefined);
+      }
+      void fetchSfxLibraryStatus()
+        .then((status) => {
+          if (active) setSfxLibraryStatus(status);
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener('belgesel:sfx-defaults-changed', handleSfxDefaultsChanged);
+
     return () => {
       active = false;
+      window.removeEventListener('belgesel:sfx-defaults-changed', handleSfxDefaultsChanged);
       stopRenderPolling();
       if (brandMusicAudioRef.current) {
         brandMusicAudioRef.current.pause();
@@ -1648,7 +1775,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           if (latestSfxStatus) setSfxLibraryStatus(latestSfxStatus);
         }
         if (latestSfxStatus && latestSfxStatus.readyCategories > 0) {
-          const freshEvents = matchRealSfxForScenes(scenes, latestSfxStatus.categories);
+          const freshEvents = matchRealSfxForScenes(scenes, latestSfxStatus.categories, {
+            userDefaults: latestSfxStatus.userDefaults,
+          });
           if (freshEvents.length > 0) {
             effectiveRealSfxConfig = {
               enabled: true,
@@ -1691,7 +1820,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         motionThemeId,
         visualMoodPreset,
         culturalMotif,
-        safeSubtitleSyncOffsetSec
+        safeSubtitleSyncOffsetSec,
+        videoEncoderMode
       );
 
       const startedRes = await startFinalProjectRender(slug, {
@@ -1704,7 +1834,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         atmosphereFxMode,
         ambienceAudioEnabled,
         enableMicroSfx,
-        cpu: false,
+        videoEncoderMode,
+        cpu: videoEncoderMode === 'cpu',
         noSfx: true,
         noAiAudio: true,
         resume: resumeMode,
@@ -1806,6 +1937,16 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            disabled={scenes.length === 0}
+            onClick={() => setLivePlayerOpen(true)}
+            title="Final render beklemeden ses, müzik, SFX, animasyon ve altyazıları canlı izle (0 sn)"
+            className="flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-100 transition-colors hover:border-emerald-300/70 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Play className="h-3.5 w-3.5 fill-current text-emerald-300" />
+            <span>Belgeseli Canlı İzle (0 sn)</span>
+          </button>
           {onOpenYoutubePackager && (
             <button
               type="button"
@@ -2224,17 +2365,50 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           onSceneUpdated={onSceneUpdated}
         />
 
-        {/* Single-line Active Engine Summary */}
+        {/* Single-line Active Engine Summary + Hardware Acceleration Mode Selector */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-3 text-[11px] text-[#94A3B8]">
           <span>
-            Otomatik GPU · -14 LUFS Broadcast Master · YouTube Etkileşim{' '}
+            {videoEncoderMode === 'cpu'
+              ? 'Zorunlu CPU (libx264)'
+              : 'Otomatik GPU (QSV / NVENC / AMF → libx264)'}{' '}
+            · -14 LUFS Broadcast Master · YouTube Etkileşim{' '}
             <strong className={youtubeCtaEnabled ? 'text-emerald-300' : 'text-[#94A3B8]'}>
               {youtubeCtaEnabled ? 'Açık' : 'Kapalı'}
             </strong>
           </span>
-          <span className="font-mono text-[11px] text-[#64748B]">
-            Intel h264_qsv → libx264 otomatik
-          </span>
+
+          <div
+            role="group"
+            aria-label="Video Kodlayıcı Modu"
+            className="inline-flex items-center rounded-lg border border-white/[0.1] bg-[#0B0F17] p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              disabled={isLocalRenderRunning}
+              onClick={() => handleChangeVideoEncoderMode('auto')}
+              title="Canlı 1-kare donanım probe'u ile h264_qsv / h264_nvenc / h264_amf kullanır; desteklenmezse otomatik libx264'e düşer"
+              className={`rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-50 ${
+                videoEncoderMode === 'auto'
+                  ? 'bg-emerald-500/20 text-emerald-200'
+                  : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+              }`}
+            >
+              ⚡ Otomatik GPU (QSV/NVENC → CPU)
+            </button>
+            <button
+              type="button"
+              disabled={isLocalRenderRunning}
+              onClick={() => handleChangeVideoEncoderMode('cpu')}
+              title="Donanım hızlandırma yerine yalnızca CPU libx264 kullanır"
+              className={`rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-50 ${
+                videoEncoderMode === 'cpu'
+                  ? 'bg-[#D99B26]/20 text-[#FDE68A]'
+                  : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+              }`}
+            >
+              🖥️ CPU (libx264)
+            </button>
+          </div>
         </div>
 
         {/* Prep / Error / Folder Opened Banners */}
@@ -4151,9 +4325,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowRealSfxDetails((v) => !v)}
-                  className="rounded-md border border-white/[0.1] bg-[#131924] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-amber-400/50"
+                  className="cursor-pointer rounded-md border border-white/[0.12] bg-[#131924] px-2.5 py-1 text-[11px] font-medium text-[#E2E8F0] transition-all hover:border-amber-400/50 hover:bg-[#192231] hover:text-[#FDE68A] active:scale-[0.98]"
                 >
-                  {showRealSfxDetails ? 'Gizle' : `Detay (${matchedRealSfxEvents.length})`}
+                  {showRealSfxDetails
+                    ? '🎛️ Listeyi Gizle'
+                    : `🎛️ Aktif SFX'leri Gör (${matchedRealSfxEvents.length} sahne)`}
                 </button>
               )}
               <button
@@ -4207,7 +4383,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                   type="button"
                   disabled={isRefreshingRealSfx}
                   onClick={() => void handleRefreshAndAutoPlaceRealSfx()}
-                  className="flex items-center gap-1 rounded border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-50"
+                  className="flex cursor-pointer items-center gap-1 rounded border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-100 transition-all hover:bg-emerald-500/25 active:scale-[0.98] disabled:opacity-50"
                 >
                   {isRefreshingRealSfx ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -4218,51 +4394,77 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 </button>
               </div>
 
-              {matchedRealSfxEvents.length > 0 && (
-                <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-md border border-white/[0.08] bg-[#131924]/70 p-2">
+              {matchedRealSfxEvents.length > 0 ? (
+                <div className="max-h-60 space-y-1.5 overflow-y-auto rounded-md border border-white/[0.08] bg-[#131924]/70 p-2">
                   {matchedRealSfxEvents.map((ev, idx) => {
                     const key = `${ev.sceneIndex}-${ev.categoryId}-${idx}`;
                     const isPlaying = playingRealSfxKey === key;
+                    const targetScene = scenes[ev.sceneIndex];
+                    const sceneOrder = ev.orderNumber ?? targetScene?.orderNumber ?? ev.sceneIndex + 1;
+                    const sceneTitle =
+                      targetScene?.cleanTitle || `Sahne #${sceneOrder}`;
                     return (
                       <div
                         key={key}
                         className="flex flex-wrap items-center justify-between gap-2 rounded border border-white/[0.07] bg-[#0B0F17] px-2.5 py-1.5 text-xs"
                       >
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handlePreviewRealSfxEvent(key, ev.categoryId, ev.fileName)
-                            }
-                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded border ${
-                              isPlaying
-                                ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
-                                : 'border-white/[0.1] bg-[#131924] text-[#CBD5E1]'
-                            }`}
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-[#D99B26]">
+                            #{sceneOrder} · {formatMMSS(ev.startSec)}
+                          </span>
+                          <span
+                            className="max-w-[180px] truncate text-[11px] font-medium text-[#E2E8F0]"
+                            title={sceneTitle}
                           >
-                            {isPlaying ? (
-                              <Square className="h-2.5 w-2.5 fill-current" />
-                            ) : (
-                              <Play className="h-2.5 w-2.5 fill-current" />
-                            )}
-                          </button>
-                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#D99B26]">
-                            S{ev.orderNumber ?? ev.sceneIndex + 1} · {formatMMSS(ev.startSec)}
+                            {sceneTitle}
                           </span>
-                          <span className="shrink-0 rounded border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                            {ev.categoryLabelTr || ev.categoryId}
+                          <span className="shrink-0 rounded border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+                            {ev.fileName || ev.categoryId}
                           </span>
-                          <span className="truncate text-[11px] text-[#94A3B8]" title={ev.reasonTr}>
+                          <span className="min-w-0 truncate text-[10.5px] text-[#94A3B8]" title={ev.reasonTr}>
                             {ev.reasonTr}
                           </span>
                         </div>
-                        <span className="shrink-0 font-mono text-[10.5px] text-[#94A3B8]">
-                          {ev.durationSec.toFixed(1)}s
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewRealSfxEvent(key, ev)}
+                            title={isPlaying ? 'Durdur' : `${ev.fileName || ev.categoryId} önizle`}
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-all active:scale-[0.98] ${
+                              isPlaying
+                                ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+                                : 'border-white/[0.12] bg-[#131924] text-[#CBD5E1] hover:border-amber-400/50 hover:text-[#FDE68A]'
+                            }`}
+                          >
+                            {isPlaying ? (
+                              <>
+                                <Square className="h-2.5 w-2.5 fill-current" />
+                                <span>Dur</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-2.5 w-2.5 fill-current" />
+                                <span>Dinle</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleMuteRealSfxScene(ev.sceneIndex, sceneOrder)}
+                            title={`Sahne #${sceneOrder} için otomatik SFX'i sustur ve kilitle`}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-rose-400/35 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 transition-all hover:border-rose-400/60 hover:bg-rose-500/20 hover:text-rose-100 active:scale-[0.98]"
+                          >
+                            <span>🔇 Sustur</span>
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
+              ) : (
+                <p className="rounded-md border border-white/[0.06] bg-[#0B0F17]/70 px-3 py-2 text-[11px] text-[#94A3B8]">
+                  Aktif otomatik gerçek SFX bulunmuyor (susturulmuş veya özel SFX atanmış sahneler listeden çıkarılır).
+                </p>
               )}
             </div>
           )}
@@ -4570,6 +4772,49 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           </div>
         </div>
       )}
+
+      <LiveDocumentaryPlayerModal
+        isOpen={livePlayerOpen}
+        onClose={() => setLivePlayerOpen(false)}
+        projectSlug={(activeRenderSlug || projectSlug || '').trim() || null}
+        projectTitle={
+          defaultMusicTopic || audioFileName.replace(/\.[^.]+$/, '') || 'Belgesel Projesi'
+        }
+        audioUrl={
+          audioFileObjectUrl ||
+          ((activeRenderSlug || projectSlug || '').trim()
+            ? buildProjectAudioUrl((activeRenderSlug || projectSlug).trim())
+            : null)
+        }
+        totalDurationSec={totalAudioDuration}
+        scenes={scenes}
+        chapters={chapterTitles}
+        subtitleSegments={activeSubtitleSegments}
+        subtitlesSrtText={effectiveBurnSubtitles ? subtitlesSrtStr : undefined}
+        subtitleSyncOffsetSec={safeSubtitleSyncOffsetSec}
+        dissolveDurationSec={FIXED_DISSOLVE_SEC}
+        zoomSpeedPerSec={zoomSpeedPerSec}
+        visualMoodPreset={visualMoodPreset}
+        realSfxEvents={realSfxEnabled ? matchedRealSfxEvents : []}
+        userSfxDefaults={sfxLibraryStatus?.userDefaults ?? null}
+        brandConfig={brandConfig}
+        brandMusicTracks={brandMusicPool}
+        onMuteSceneSfx={(sceneId) => {
+          const idx = scenes.findIndex((s) => s.id === sceneId);
+          if (idx >= 0) {
+            void handleMuteRealSfxScene(idx, scenes[idx].orderNumber);
+          }
+        }}
+        onJumpToScene={(sceneIdx) => {
+          setLivePlayerOpen(false);
+          const target = scenes[sceneIdx];
+          if (onJumpToScene) {
+            onJumpToScene(sceneIdx, target?.orderNumber);
+          } else {
+            onBackToTimeline();
+          }
+        }}
+      />
     </div>
   );
 };

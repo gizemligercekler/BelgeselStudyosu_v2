@@ -4482,11 +4482,79 @@ def ensure_ffmpeg_nostdin(cmd: list[str]) -> list[str]:
     return out
 
 
+HW_H264_CODECS = ("h264_qsv", "h264_nvenc", "h264_amf", "h264_videotoolbox")
+
+CPU_LIBX264_ARGS: list[str] = [
+    "-c:v", "libx264",
+    "-crf", "18",
+    "-preset", "veryfast",
+    "-profile:v", "high",
+    "-level", "4.1",
+    "-pix_fmt", "yuv420p",
+]
+
+_HW_ENCODER_VALUE_FLAGS = {
+    "-c:v",
+    "-vcodec",
+    "-preset",
+    "-global_quality",
+    "-look_ahead",
+    "-rc",
+    "-cq",
+    "-b:v",
+    "-maxrate",
+    "-bufsize",
+    "-quality",
+    "-qp_i",
+    "-qp_p",
+    "-q:v",
+    "-profile:v",
+    "-level",
+    "-pix_fmt",
+}
+
+
+def swap_ffmpeg_cmd_to_cpu_libx264(cmd: list[str]) -> tuple[list[str], str | None]:
+    """
+    Replaces any hardware H.264 encoder section (`-c:v h264_qsv|h264_nvenc|h264_amf|h264_videotoolbox`)
+    in an FFmpeg command with broadcast CPU `libx264` (`yuv420p`) while preserving input options
+    (such as `-f rawvideo -pix_fmt bgr24 -i pipe:0`). Returns `(new_cmd, failed_hw_codec)`.
+    """
+    hw_idx = -1
+    hw_codec: str | None = None
+    for idx in range(len(cmd) - 1):
+        if cmd[idx] in ("-c:v", "-vcodec") and str(cmd[idx + 1]).strip().lower() in HW_H264_CODECS:
+            hw_idx = idx
+            hw_codec = str(cmd[idx + 1]).strip().lower()
+            break
+    if hw_idx < 0 or hw_codec is None:
+        return (list(cmd), None)
+
+    out: list[str] = list(cmd[:hw_idx])
+    out.extend(CPU_LIBX264_ARGS)
+    i = hw_idx + 2
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok in _HW_ENCODER_VALUE_FLAGS and i + 1 < len(cmd):
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+
+    # Ensure filter graphs don't force nv12 when falling back to CPU libx264
+    for j in range(len(out) - 1):
+        if out[j] in ("-vf", "-filter_complex") and isinstance(out[j + 1], str):
+            out[j + 1] = out[j + 1].replace("format=nv12", "format=yuv420p")
+
+    return (out, hw_codec)
+
+
 def run_cmd(
     cmd: list[str],
     label: str,
     cwd: Path | None = None,
     timeout_sec: float | None = None,
+    allow_gpu_fallback: bool = True,
 ) -> None:
     safe_cmd = ensure_ffmpeg_nostdin(cmd)
     effective_timeout = DEFAULT_RUN_CMD_TIMEOUT_SEC if timeout_sec is None else timeout_sec
@@ -4509,6 +4577,22 @@ def run_cmd(
             err_file.seek(0)
             err_text = err_file.read().decode("utf-8", errors="replace")
             tail = "\n".join(err_text.strip().splitlines()[-25:])
+            if allow_gpu_fallback:
+                fallback_cmd, failed_hw = swap_ffmpeg_cmd_to_cpu_libx264(safe_cmd)
+                if failed_hw is not None:
+                    print(
+                        f"[UYARI] Donanim kodlayici ({failed_hw}) calisma aninda basarisiz ({label}); "
+                        f"guvenli CPU (libx264) ile otomatik yeniden deneniyor...",
+                        flush=True,
+                    )
+                    run_cmd(
+                        fallback_cmd,
+                        f"{label} [CPU libx264 fallback]",
+                        cwd=cwd,
+                        timeout_sec=timeout_sec,
+                        allow_gpu_fallback=False,
+                    )
+                    return
             raise RuntimeError(f"HATA ({label}): FFmpeg cikis kodu {proc.returncode}\n{tail}")
 
 
@@ -4579,68 +4663,107 @@ def probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
     raise RuntimeError(f"HATA: Video suresi okunamadi: {media_path}")
 
 
-def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str, list[str], bool]:
+def detect_best_h264_encoder(
+    preferred_mode: str = "auto",
+    ffmpeg_bin: str = "ffmpeg",
+) -> dict:
     """
-    Tests hardware H.264 encoders at real 1920x1080 resolution with a 0.1s probe.
-    Returns (display_name, ffmpeg_encoder_args, is_gpu).
-    All returned presets produce high-fidelity 1080p yuv420p H.264 compatible with Filmora.
+    v5.0.8 Hardware H.264 Encoder Auto-Detection with Real 0.1s Live Probe Shield.
+    `preferred_mode`: `"auto"` | `"cpu"` | `"qsv"` | `"nvenc"` | `"amf"`.
+    Tests each candidate hardware encoder (`h264_nvenc`, `h264_qsv` ICQ/VBR with `format=nv12`,
+    `h264_amf`) via an actual 0.1s FFmpeg lavfi encode (`color=c=black:s=1280x720:d=0.1` -> `-f null -`).
+    Only selects a hardware encoder if the live probe exits with `returncode == 0`; otherwise
+    falls back cleanly to CPU `libx264`.
     """
-    cpu_args = [
-        "-c:v", "libx264",
-        "-crf", "18",
-        "-preset", "veryfast",
-        "-profile:v", "high",
-        "-level", "4.1",
-        "-pix_fmt", "yuv420p",
-    ]
-    if force_cpu:
-        return ("CPU (libx264 CRF 18 veryfast)", cpu_args, False)
+    mode = str(preferred_mode or "auto").strip().lower()
+    if mode not in ("auto", "cpu", "qsv", "nvenc", "amf"):
+        mode = "auto"
 
-    gpu_candidates: list[tuple[str, list[str]]] = [
-        (
-            "NVIDIA GPU (h264_nvenc CQ 19)",
-            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-profile:v", "high", "-pix_fmt", "yuv420p"],
-        ),
-        (
-            "NVIDIA GPU (h264_nvenc CQ 19 uyumlu)",
-            ["-c:v", "h264_nvenc", "-preset", "fast", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"],
-        ),
-        (
-            "Apple GPU (h264_videotoolbox Q65)",
-            ["-c:v", "h264_videotoolbox", "-q:v", "65", "-profile:v", "high", "-pix_fmt", "yuv420p"],
-        ),
-        (
-            "Intel GPU (h264_qsv Q22 LA 14M)",
-            [
+    cpu_result = {
+        "codec": "libx264",
+        "mode": "cpu",
+        "label": "CPU (libx264)",
+        "profile_note": "CRF 18 veryfast",
+        "enc_args": list(CPU_LIBX264_ARGS),
+        "is_gpu": False,
+        "pix_fmt": "yuv420p",
+    }
+    if mode == "cpu":
+        return cpu_result
+
+    all_candidates: list[dict] = [
+        {
+            "codec": "h264_nvenc",
+            "mode": "nvenc",
+            "label": "NVIDIA NVENC (h264_nvenc)",
+            "profile_note": "p4 VBR CQ 19",
+            "enc_args": [
+                "-c:v", "h264_nvenc",
+                "-preset", "p4",
+                "-rc", "vbr",
+                "-cq", "19",
+                "-b:v", "0",
+                "-pix_fmt", "yuv420p",
+            ],
+            "probe_vf": "format=yuv420p",
+            "pix_fmt": "yuv420p",
+        },
+        {
+            "codec": "h264_qsv",
+            "mode": "qsv",
+            "label": "Intel Quick Sync (h264_qsv)",
+            "profile_note": "medium ICQ 20",
+            "enc_args": [
                 "-c:v", "h264_qsv",
-                "-global_quality", "22",
-                "-look_ahead", "1",
-                "-maxrate", "14M",
-                "-bufsize", "28M",
                 "-preset", "medium",
-                "-profile:v", "high",
-                "-pix_fmt", "yuv420p",
+                "-global_quality", "20",
+                "-look_ahead", "0",
+                "-pix_fmt", "nv12",
             ],
-        ),
-        (
-            "Intel GPU (h264_qsv Q22 14M)",
-            [
+            "probe_vf": "format=nv12",
+            "pix_fmt": "nv12",
+        },
+        {
+            "codec": "h264_qsv",
+            "mode": "qsv",
+            "label": "Intel Quick Sync (h264_qsv)",
+            "profile_note": "medium VBR 9M/14M",
+            "enc_args": [
                 "-c:v", "h264_qsv",
-                "-global_quality", "22",
+                "-preset", "medium",
+                "-b:v", "9M",
                 "-maxrate", "14M",
-                "-bufsize", "28M",
-                "-preset", "faster",
-                "-profile:v", "high",
+                "-bufsize", "18M",
+                "-look_ahead", "0",
+                "-pix_fmt", "nv12",
+            ],
+            "probe_vf": "format=nv12",
+            "pix_fmt": "nv12",
+        },
+        {
+            "codec": "h264_amf",
+            "mode": "amf",
+            "label": "AMD AMF (h264_amf)",
+            "profile_note": "balanced CQP 19/21",
+            "enc_args": [
+                "-c:v", "h264_amf",
+                "-quality", "balanced",
+                "-rc", "cqp",
+                "-qp_i", "19",
+                "-qp_p", "21",
                 "-pix_fmt", "yuv420p",
             ],
-        ),
-        (
-            "AMD GPU (h264_amf CQP 19)",
-            ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19", "-quality", "balanced", "-profile:v", "high", "-pix_fmt", "yuv420p"],
-        ),
+            "probe_vf": "format=yuv420p",
+            "pix_fmt": "yuv420p",
+        },
     ]
 
-    for label, enc_args in gpu_candidates:
+    if mode == "auto":
+        candidates = all_candidates
+    else:
+        candidates = [c for c in all_candidates if c["mode"] == mode]
+
+    for cand in candidates:
         probe_cmd = [
             ffmpeg_bin,
             "-nostdin",
@@ -4648,9 +4771,10 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
             "-hide_banner",
             "-loglevel", "error",
             "-f", "lavfi",
-            "-i", "color=c=black:s=1920x1080:d=0.1:r=30",
+            "-i", "color=c=black:s=1280x720:d=0.1",
+            "-vf", cand["probe_vf"],
             "-frames:v", "3",
-            *enc_args,
+            *cand["enc_args"],
             "-f", "null",
             "-",
         ]
@@ -4664,11 +4788,34 @@ def detect_video_encoder(ffmpeg_bin: str, force_cpu: bool = False) -> tuple[str,
                 **get_subprocess_priority_kwargs(),
             )
             if res.returncode == 0:
-                return (label, enc_args, True)
+                return {
+                    "codec": cand["codec"],
+                    "mode": cand["mode"],
+                    "label": cand["label"],
+                    "profile_note": cand["profile_note"],
+                    "enc_args": list(cand["enc_args"]),
+                    "is_gpu": True,
+                    "pix_fmt": cand["pix_fmt"],
+                }
         except Exception:
             continue
 
-    return ("CPU (libx264 CRF 18 veryfast)", cpu_args, False)
+    return cpu_result
+
+
+def detect_video_encoder(
+    ffmpeg_bin: str,
+    force_cpu: bool = False,
+    preferred_mode: str = "auto",
+) -> tuple[str, list[str], bool]:
+    """
+    Backward-compatible wrapper around `detect_best_h264_encoder`.
+    Returns `(display_name, ffmpeg_encoder_args, is_gpu)`.
+    """
+    eff_mode = "cpu" if force_cpu else str(preferred_mode or "auto")
+    info = detect_best_h264_encoder(preferred_mode=eff_mode, ffmpeg_bin=ffmpeg_bin)
+    display_name = f"{info['label']} [{info['profile_note']}]"
+    return (display_name, list(info["enc_args"]), bool(info["is_gpu"]))
 
 
 def hex_to_ass_color(hex_color: str, opacity_pct: float = 100.0) -> str:
@@ -6794,7 +6941,9 @@ def render_subpixel_camera_clip(
 
     mood_suffix = f",{mood_filter.strip()}" if str(mood_filter or "").strip() else ""
 
-    def _build_rawpipe_ffmpeg_cmd(pix_fmt: str) -> list[str]:
+    def _build_rawpipe_ffmpeg_cmd(pix_fmt: str, enc_override: list[str] | None = None) -> list[str]:
+        active_enc = list(enc_override) if enc_override is not None else eff_enc
+        out_pix = "nv12" if "h264_qsv" in active_enc else "yuv420p"
         if atmo_fx_path is not None and atmo_fx_opacity > 0.001:
             phase_a = max(0, int(start_frame)) % atmosphere_fx.FX_TOTAL_FRAMES
             fx_end_a = phase_a + safe_frames + 1
@@ -6805,7 +6954,7 @@ def render_subpixel_camera_clip(
                 f"[va_yuv][fxa_yuv]blend=c0_mode=screen:c0_opacity={atmo_fx_opacity:.3f}:"
                 f"c1_mode=grainmerge:c1_opacity={atmo_fx_opacity:.3f}:"
                 f"c2_mode=grainmerge:c2_opacity={atmo_fx_opacity:.3f}:shortest=1"
-                f"{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p[vout]"
+                f"{mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format={out_pix}[vout]"
             )
             return [
                 ffmpeg_bin,
@@ -6825,12 +6974,12 @@ def render_subpixel_camera_clip(
                 "-frames:v", str(safe_frames),
                 "-r", str(safe_fps),
                 "-vsync", "cfr",
-                *eff_enc,
+                *active_enc,
                 "-video_track_timescale", "30000",
                 "-an",
                 str(out_p),
             ]
-        vf = f"settb=1/30000,setpts=N/({safe_fps}*TB){mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format=yuv420p"
+        vf = f"settb=1/30000,setpts=N/({safe_fps}*TB){mood_suffix}{overlay_suffix},setsar=1,fps={safe_fps},format={out_pix}"
         return [
             ffmpeg_bin,
             "-y",
@@ -6846,7 +6995,7 @@ def render_subpixel_camera_clip(
             "-frames:v", str(safe_frames),
             "-r", str(safe_fps),
             "-vsync", "cfr",
-            *eff_enc,
+            *active_enc,
             "-video_track_timescale", "30000",
             "-an",
             str(out_p),
@@ -6880,74 +7029,88 @@ def render_subpixel_camera_clip(
                 img = cv2.resize(img, (safe_w, safe_h), interpolation=cv2.INTER_LANCZOS4)
                 sh, sw = img.shape[:2]
 
-            cmd = _build_rawpipe_ffmpeg_cmd("bgr24")
-            with tempfile.TemporaryFile(mode="w+b") as err_file:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=err_file,
-                    cwd=str(cwd) if cwd else None,
-                    **get_subprocess_priority_kwargs(),
-                )
-                try:
-                    assert proc.stdin is not None
-                    for f_idx in range(safe_frames):
-                        z, cx, cy = evaluate_camera_pose_at_frame(
-                            motion=motion,
-                            frame_idx=f_idx,
-                            seg_frames=safe_frames,
-                            pose0=pose0,
-                            pose1=pose1,
-                            start_frame=start_frame,
-                            total_frames=total_frames,
-                            pose_fn=pose_fn,
-                        )
-                        ang_deg = evaluate_camera_angle_deg_at_frame(
-                            motion=motion,
-                            frame_idx=f_idx,
-                            seg_frames=safe_frames,
-                            start_frame=start_frame,
-                            total_frames=total_frames,
-                        )
-                        a_m, b_m, c_m, d_m, e_m, f_m = _compute_subpixel_affine_coeffs(
-                            float(sw), float(sh), float(safe_w), float(safe_h), z, cx, cy, ang_deg
-                        )
-                        mat = np.array(
-                            [
-                                [a_m, b_m, c_m],
-                                [d_m, e_m, f_m],
-                            ],
-                            dtype=np.float32,
-                        )
-                        warped = cv2.warpAffine(
-                            img,
-                            mat,
-                            (safe_w, safe_h),
-                            flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                            borderMode=cv2.BORDER_REPLICATE,
-                        )
-                        proc.stdin.write(warped.tobytes())
-                    proc.stdin.close()
-                    proc.stdin = None
-                    proc.wait(timeout=DEFAULT_RUN_CMD_TIMEOUT_SEC)
-                except Exception:
+            def _run_cv2_rawpipe(enc_choice: list[str]) -> None:
+                cmd = _build_rawpipe_ffmpeg_cmd("bgr24", enc_override=enc_choice)
+                with tempfile.TemporaryFile(mode="w+b") as err_file:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=err_file,
+                        cwd=str(cwd) if cwd else None,
+                        **get_subprocess_priority_kwargs(),
+                    )
                     try:
-                        if proc.stdin is not None:
-                            proc.stdin.close()
-                            proc.stdin = None
+                        assert proc.stdin is not None
+                        for f_idx in range(safe_frames):
+                            z, cx, cy = evaluate_camera_pose_at_frame(
+                                motion=motion,
+                                frame_idx=f_idx,
+                                seg_frames=safe_frames,
+                                pose0=pose0,
+                                pose1=pose1,
+                                start_frame=start_frame,
+                                total_frames=total_frames,
+                                pose_fn=pose_fn,
+                            )
+                            ang_deg = evaluate_camera_angle_deg_at_frame(
+                                motion=motion,
+                                frame_idx=f_idx,
+                                seg_frames=safe_frames,
+                                start_frame=start_frame,
+                                total_frames=total_frames,
+                            )
+                            a_m, b_m, c_m, d_m, e_m, f_m = _compute_subpixel_affine_coeffs(
+                                float(sw), float(sh), float(safe_w), float(safe_h), z, cx, cy, ang_deg
+                            )
+                            mat = np.array(
+                                [
+                                    [a_m, b_m, c_m],
+                                    [d_m, e_m, f_m],
+                                ],
+                                dtype=np.float32,
+                            )
+                            warped = cv2.warpAffine(
+                                img,
+                                mat,
+                                (safe_w, safe_h),
+                                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                borderMode=cv2.BORDER_REPLICATE,
+                            )
+                            proc.stdin.write(warped.tobytes())
+                        proc.stdin.close()
+                        proc.stdin = None
+                        proc.wait(timeout=DEFAULT_RUN_CMD_TIMEOUT_SEC)
                     except Exception:
-                        pass
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=5)
-                    except Exception:
-                        pass
+                        try:
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+                                proc.stdin = None
+                        except Exception:
+                            pass
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                        raise
+                    if proc.returncode != 0:
+                        err_file.seek(0)
+                        err_txt = err_file.read().decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(f"cv2 rawvideo pipe encode failed: {err_txt}")
+
+            try:
+                _run_cv2_rawpipe(eff_enc)
+            except Exception:
+                _, failed_hw = swap_ffmpeg_cmd_to_cpu_libx264(eff_enc)
+                if failed_hw is not None:
+                    print(
+                        f"[UYARI] Subpixel donanim kodlayici ({failed_hw}) basarisiz; CPU (libx264) ile yeniden deneniyor...",
+                        flush=True,
+                    )
+                    _run_cv2_rawpipe(list(CPU_LIBX264_ARGS))
+                else:
                     raise
-                if proc.returncode != 0:
-                    err_file.seek(0)
-                    err_txt = err_file.read().decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"cv2 rawvideo pipe encode failed: {err_txt}")
             return {"backend": "cv2", "frames": safe_frames, "out_path": out_p}
         except Exception:
             chosen_backend = "pil"
@@ -10759,6 +10922,49 @@ def build_sfx_mux_command(
     return cmd
 
 
+def should_skip_real_sfx_event_for_scene(ev: dict, scenes: list) -> tuple[bool, str]:
+    """v5.0.7 Çift Emniyetli Susturma Kalkanı:
+    realSfxConfig.events içindeki bir olayın hedef sahnesi (`sceneIndex` veya `orderNumber`)
+    `muteAutoSfx: true`, `sfxMuted: true`, özel `customSfx.path` veya `sfxLocked: true`
+    taşıyorsa bu olay render sırasında ASLA mikslenmez (eski timeline.json'lar dahil).
+    """
+    if not isinstance(ev, dict) or not isinstance(scenes, list) or not scenes:
+        return False, ""
+
+    target_scene = None
+    raw_idx = ev.get("sceneIndex")
+    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(scenes):
+        cand = scenes[raw_idx]
+        if isinstance(cand, dict):
+            target_scene = cand
+
+    if target_scene is None:
+        raw_order = ev.get("orderNumber")
+        if isinstance(raw_order, int) and not isinstance(raw_order, bool):
+            for idx_s, sc in enumerate(scenes):
+                if not isinstance(sc, dict):
+                    continue
+                sc_order = sc.get("orderNumber")
+                if sc_order == raw_order or (sc_order is None and (idx_s + 1) == raw_order):
+                    target_scene = sc
+                    break
+
+    if target_scene is None:
+        return False, ""
+
+    if target_scene.get("muteAutoSfx") is True or target_scene.get("sfxMuted") is True:
+        return True, "muteAutoSfx=true"
+
+    custom_sfx = target_scene.get("customSfx")
+    if isinstance(custom_sfx, dict) and str(custom_sfx.get("path") or "").strip():
+        return True, "customSfx.path tanimli"
+
+    if target_scene.get("sfxLocked") is True:
+        return True, "sfxLocked=true"
+
+    return False, ""
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -10792,6 +10998,13 @@ def main() -> None:
         help="Broadcast ses masterini atla ve (miksaj yoksa) orijinal sesi -c:a copy ile koru.",
     )
     parser.add_argument("--cpu", action="store_true", help="GPU yerine her zaman CPU (libx264) kullan.")
+    parser.add_argument(
+        "--encoder-mode",
+        type=str,
+        choices=["auto", "cpu", "qsv", "nvenc", "amf"],
+        default="",
+        help="Video kodlayici modu: auto (NVENC/QSV/AMF -> CPU fallback), cpu, qsv, nvenc, amf.",
+    )
     parser.add_argument("--workers", type=int, default=0, help="Ayni anda calisacak paralel FFmpeg isci sayisi.")
     parser.add_argument(
         "--eta-interval",
@@ -10995,6 +11208,14 @@ def _run_render_main(args: argparse.Namespace) -> None:
         raw_real_events = real_sfx_cfg.get("events") if isinstance(real_sfx_cfg.get("events"), list) else []
         for idx_r, ev in enumerate(raw_real_events):
             if not isinstance(ev, dict):
+                continue
+            skip_rsfx, skip_reason = should_skip_real_sfx_event_for_scene(ev, scenes)
+            if skip_rsfx:
+                print(
+                    f"[INFO] Gercek SFX #{idx_r + 1} (sahne={ev.get('orderNumber', ev.get('sceneIndex'))}) "
+                    f"susturma/kilit kalkani ile atlandi ({skip_reason}).",
+                    flush=True,
+                )
                 continue
             raw_fp = str(ev.get("filePath") or "").strip()
             if not raw_fp:
@@ -11292,7 +11513,21 @@ def _run_render_main(args: argparse.Namespace) -> None:
             print(f"  ... ve {len(missing) - 15} dosya daha.", flush=True)
         sys.exit(1)
 
-    enc_label, enc_args, is_gpu = detect_video_encoder(ffmpeg_bin, force_cpu=args.cpu)
+    raw_enc_mode = (
+        "cpu"
+        if args.cpu
+        else (
+            str(args.encoder_mode or "").strip().lower()
+            or str(data.get("videoEncoderMode") or "").strip().lower()
+            or "auto"
+        )
+    )
+    if raw_enc_mode not in ("auto", "cpu", "qsv", "nvenc", "amf"):
+        raw_enc_mode = "auto"
+    enc_info = detect_best_h264_encoder(preferred_mode=raw_enc_mode, ffmpeg_bin=ffmpeg_bin)
+    enc_label = f"{enc_info['label']} [{enc_info['profile_note']}]"
+    enc_args = list(enc_info["enc_args"])
+    is_gpu = bool(enc_info["is_gpu"])
     cpu_cores = os.cpu_count() or 4
     active_subpixel_backend = detect_subpixel_camera_backend()
     workers, threads_per_worker = compute_safe_render_workers(
@@ -11701,7 +11936,11 @@ def _run_render_main(args: argparse.Namespace) -> None:
         f"Sahneler     : {total_scenes} adet ({image_scene_count} resim, {video_scene_count} video/motion) | 1920x1080 @ {fps}fps CFR",
         flush=True,
     )
-    print(f"Kodlayici    : {enc_label} | Paralel Isci: {workers} ({threads_per_worker} thread/isci)", flush=True)
+    print(
+        f"🚀 Video Kodlayıcı: {enc_info['label']} [{enc_info['profile_note']}] | "
+        f"Paralel Isci: {workers} ({threads_per_worker} thread/isci)",
+        flush=True,
+    )
     ch_fade_cnt = sum(
         1 for tr in transition_plan["transitions"] if tr.get("reason") == "chapter_start" and tr.get("frames", 0) > 0
     )

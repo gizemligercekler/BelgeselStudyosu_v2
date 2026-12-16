@@ -26,14 +26,21 @@ interface DirectorAssistantModalProps {
   open: boolean;
   editorSettings: EditorSettings;
   onClose: () => void;
-  onExecuteActions: (actions: DirectorAction[]) => {
-    appliedSummaryTr: string;
-    undoHandle: DirectorUndoHandle | null;
-    autoCloseModal?: boolean;
-  };
+  onExecuteActions: (actions: DirectorAction[]) =>
+    | {
+        appliedSummaryTr: string;
+        undoHandle: DirectorUndoHandle | null;
+        autoCloseModal?: boolean;
+      }
+    | Promise<{
+        appliedSummaryTr: string;
+        undoHandle: DirectorUndoHandle | null;
+        autoCloseModal?: boolean;
+      }>;
 }
 
 const QUICK_EXAMPLE_CHIPS = [
+  'Deniz ambiyans sesini -18 dB yap',
   'Bölüm duraklamasını 4 saniye yap, atmosferi belirgin yap',
   'Introyu kanca sonrasına al ve ortam sesini aç',
   'Kalite denetimini aç',
@@ -89,7 +96,7 @@ export const DirectorAssistantModal: React.FC<DirectorAssistantModalProps> = ({
       setLastResult(res);
 
       if (res.source !== 'blocked' && res.actions.length > 0) {
-        const exec = onExecuteActions(res.actions);
+        const exec = await onExecuteActions(res.actions);
         setAppliedSummary(exec.appliedSummaryTr || res.summaryTr);
         setUndoHandle(exec.undoHandle);
         if (exec.autoCloseModal) {

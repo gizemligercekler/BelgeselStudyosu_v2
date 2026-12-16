@@ -39,8 +39,29 @@ export interface SfxMatchableScene {
     volumeDb?: number;
   } | null;
   muteAutoSfx?: boolean;
+  sfxMuted?: boolean;
   /** v5.0.0: Kullanıcı elle SFX seçtiğinde veya susturduğunda oto-SFX tarafından asla ezilmez */
   sfxLocked?: boolean;
+  /** v5.0.7: Sahneye özel ses seviyesi (-30..-4 dB), realSfxConfig olayına yansır */
+  sfxVolumeDb?: number | null;
+  /** v5.0.7: Gerçek seçilen stok medya kanıtı (stock_video/stock_image kalkanı için) */
+  candidatesUsed?: Array<{
+    source?: string;
+    provider?: string;
+    id?: string;
+    title?: string;
+    filename?: string;
+    sourceFile?: string;
+    tags?: string[];
+  }>;
+  videoClips?: Array<{
+    path?: string;
+    sourceFile?: string;
+    source?: string;
+    title?: string;
+    durationSec?: number;
+  }>;
+  stockQueries?: string[];
   sfx?: string;
   template?: string;
   guideEnabled?: boolean;
@@ -55,6 +76,46 @@ export interface MatchRealSfxOptions {
   minCategoryGapSec?: number;
   maxDensityRatio?: number;
   minScore?: number;
+  /** v5.0.8: sfx-library/user_sfx_defaults.json haritası (ör. {"thunder_lightning/thunder_crack_rumble.mp3": -25}) */
+  userDefaults?: Record<string, number> | null;
+}
+
+export function lookupUserSfxDefaultDbForRealSfx(
+  userDefaults: Record<string, number> | null | undefined,
+  relPath?: string | null,
+  fileName?: string | null
+): number | undefined {
+  if (!userDefaults || typeof userDefaults !== 'object') return undefined;
+  const normalizeKey = (raw: string): string =>
+    String(raw || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .toLowerCase();
+
+  const normRel = relPath ? normalizeKey(relPath) : '';
+  if (normRel) {
+    for (const [k, v] of Object.entries(userDefaults)) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+      if (normalizeKey(k) === normRel) {
+        return Math.max(-40, Math.min(0, Math.round(v)));
+      }
+    }
+  }
+
+  const baseTarget = normalizeKey(fileName || (normRel ? normRel.split('/').pop() || '' : ''));
+  if (baseTarget) {
+    for (const [k, v] of Object.entries(userDefaults)) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+      const nk = normalizeKey(k);
+      const kBase = nk.split('/').pop() || nk;
+      if (kBase === baseTarget) {
+        return Math.max(-40, Math.min(0, Math.round(v)));
+      }
+    }
+  }
+
+  return undefined;
 }
 
 export interface RealSfxCategorySummary {
@@ -250,14 +311,129 @@ export function hasExplicitVisualLightning(visualFolded: string, atmosphereFolde
   return false;
 }
 
+// v5.0.7 Coastal / Farmland / Dry-Land Water Shield (Scene #3 Lesson):
+// Geographic/agricultural land descriptors ("coastal wheat field", "coastal hills", "kıyısında çiftçinin sabanı",
+// "farmland", "plow", "soil", "excavation", "ruins") MUST NEVER trigger water/river/sea SFX!
+const DRY_LAND_AGRICULTURE_OR_RUINS_RE =
+  /\b(?:wheat\s+field\w*|farmland\w*|farm\s+field\w*|agricultural\s+field\w*|crop\s+field\w*|plow(?:ing|ed|s)?|plough(?:ing|ed|s)?|ox\s+drawn|farmer\w*|saban\w*|tarla\w*|ciftci\w*|bugday\s+tarla\w*|ekili\s+arazi|toprak\s+sur\w*|rich\s+soil|dark\s+soil|dirt\s+field|\bsoil\b|toprak|excavation\w*|tomb\s+slabs?|burial\s+chamber|dry\s+ruins?|stone\s+ruins?|ancient\s+ruin\w*|coastal\s+(?:wheat|farm\w*|plain\w*|hills?|valley\w*|village\w*|town\w*|region\w*|road\w*|path\w*|fields?|land\w*|settlement\w*))\b/;
+
+// Strong water-body/flow/wave visual proof (NEVER bare "coastal", "kıyı", "kıyısında", "sahil")
+const STRICT_WATER_VISUAL_PATTERN =
+  /\b(?:ocean\s+waves?|sea\s+waves?|crashing\s+waves?|rolling\s+waves?|rough\s+sea|stormy\s+sea|open\s+sea|deep\s+sea|open\s+ocean|wide\s+ocean|turbulent\s+sea|seascape|seashore\s+waves?|ocean\s+surf|sea\s+surf|ship\s+sailing|sailing\s+ship\w*|boat\s+sailing|harbor\s+water|port\s+water|flowing\s+river|rushing\s+river|river\s+rapids?|river\s+water|river\s+current|waterfall\w*|cascading\s+water|mountain\s+stream|flowing\s+stream|rushing\s+stream|babbling\s+brook|waves?\s+crashing|deniz\s+dalga\w*|dalgalar\w*|okyanus\s+dalga\w*|hircin\s+deniz|firtinali\s+deniz|acik\s+deniz|denizde\s+yelken\w*|akan\s+nehir\w*|coskun\s+nehir\w*|nehir\s+suyu|selale\w*|caglayan\w*|akarsu\w*)\b/;
+
+// Secondary general water nouns allowed ONLY when scene is NOT predominantly dry-land farmland/plow/excavation/ruins
+const SECONDARY_WATER_BODY_PATTERN =
+  /\b(?:ocean|waves?|waterfall\w*|river(?:\s+rapids)?|stream|deniz\w*|okyanus\w*|dalga\w*|nehir\w*|irmak\w*|akarsu\w*|selale\w*)\b/;
+
+const MARINE_CUE_PATTERN =
+  /\b(?:ocean|sea\s+waves?|rough\s+sea|stormy\s+sea|open\s+sea|deep\s+sea|seascape|crashing\s+waves?|rolling\s+waves?|waves?|surf|sailing\s+ship\w*|ship\s+sailing|harbor\s+water|deniz\w*|okyanus\w*|dalga\w*)\b/;
+
+const FRESHWATER_CUE_PATTERN =
+  /\b(?:river\w*|stream\w*|brook\w*|waterfall\w*|rapids?|nehir\w*|irmak\w*|akarsu\w*|selale\w*|caglayan\w*)\b/;
+
+export function hasExplicitVisualWater(
+  visualFolded: string,
+  atmosphereFolded = '',
+  actorTokens?: ReadonlySet<string>
+): boolean {
+  const normalizedAtmo = atmosphereFolded ? atmosphereFolded.replace(/[_-]+/g, ' ') : '';
+  if (
+    normalizedAtmo &&
+    /\b(?:sea|ocean|water|wave|waves|river|stream|deniz|dalga|nehir)\b/.test(normalizedAtmo)
+  ) {
+    return true;
+  }
+  if (
+    actorTokens &&
+    (actorTokens.has('water') ||
+      actorTokens.has('water_shimmer') ||
+      actorTokens.has('sailing_ship'))
+  ) {
+    return true;
+  }
+  if (!visualFolded) return false;
+
+  // Strip negated water mentions and depiction/carving contexts sentence-by-sentence
+  const sentences = visualFolded.split(/[.!?;:\n]+/);
+  let hasStrictWater = false;
+  let hasSecondaryWater = false;
+
+  for (const sent of sentences) {
+    const clean = sent.trim();
+    if (!clean) continue;
+
+    const strictRe = new RegExp(STRICT_WATER_VISUAL_PATTERN.source, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = strictRe.exec(clean)) !== null) {
+      const before = clean.slice(Math.max(0, m.index - 24), m.index);
+      const after = clean.slice(m.index + m[0].length, Math.min(clean.length, m.index + m[0].length + 28));
+      if (RAPTOR_NEGATION_BEFORE_RE.test(before) || RAPTOR_NEGATION_AFTER_RE.test(after)) {
+        continue;
+      }
+      hasStrictWater = true;
+      break;
+    }
+    if (hasStrictWater) break;
+
+    const secRe = new RegExp(SECONDARY_WATER_BODY_PATTERN.source, 'g');
+    while ((m = secRe.exec(clean)) !== null) {
+      const before = clean.slice(Math.max(0, m.index - 24), m.index);
+      const after = clean.slice(m.index + m[0].length, Math.min(clean.length, m.index + m[0].length + 28));
+      if (RAPTOR_NEGATION_BEFORE_RE.test(before) || RAPTOR_NEGATION_AFTER_RE.test(after)) {
+        continue;
+      }
+      hasSecondaryWater = true;
+      break;
+    }
+  }
+
+  if (hasStrictWater) return true;
+  if (!hasSecondaryWater) return false;
+
+  // Block secondary water nouns when the visual is predominantly farmland/plow/excavation/dry ruins
+  if (DRY_LAND_AGRICULTURE_OR_RUINS_RE.test(visualFolded)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * v5.0.7 Stock Media Shield (Scene #2 Lesson):
+ * True when the scene displays a real stock video/image (Pexels/Pixabay/Wikimedia) rather than
+ * an AI-generated visual matching `imagePrompt`. For such scenes, leftover `imagePrompt` / `stockQueries`
+ * MUST NEVER be used as physical SFX visual proof!
+ */
+export function isStockMediaScene(scene: SfxMatchableScene): boolean {
+  const mt = String(scene.mediaType || '').trim().toLowerCase();
+  if (mt === 'stock_video' || mt === 'stock_image') return true;
+
+  const stockProviderRe = /(?:^|[^a-z0-9])(?:pexels|pixabay|wikimedia)(?:$|[^a-z0-9])/i;
+  if (Array.isArray(scene.candidatesUsed)) {
+    for (const c of scene.candidatesUsed) {
+      if (!c || typeof c !== 'object') continue;
+      const probe = `${c.source || ''} ${c.provider || ''} ${c.id || ''} ${c.filename || ''} ${c.sourceFile || ''}`;
+      if (stockProviderRe.test(probe)) return true;
+    }
+  }
+  if (Array.isArray(scene.videoClips)) {
+    for (const clip of scene.videoClips) {
+      if (!clip || typeof clip !== 'object') continue;
+      const probe = `${clip.source || ''} ${clip.path || ''} ${clip.sourceFile || ''}`;
+      if (stockProviderRe.test(probe)) return true;
+    }
+  }
+  const fileProbe = `${scene.filename || ''} ${scene.sourceFile || ''}`;
+  if (stockProviderRe.test(fileProbe)) return true;
+  return false;
+}
+
 const PHYSICAL_CONCEPT_VISUAL_PATTERNS: Readonly<Record<PhysicalSfxConcept, RegExp>> = {
   thunder: STRICT_THUNDER_VISUAL_PATTERN,
   rain:
     /\b(?:rain|raining|rainy|rainfall|raindrop\w*|rainstorm|downpour|drizzle|monsoon|pouring\s*rain|wet\s*rain|yagmur\w*|saganak\w*)\b/,
   fire:
     /\b(?:fire|flame\w*|flaming|torch\w*|campfire|bonfire|wildfire|inferno|blaze|blazing|ember\w*|burning\s*(?:altar|wood|fire|city|temple|torch|pyre)|hearth|brazier|ates\w*|alev\w*|mesale\w*|koz\w*|yangin\w*|ocak\s*ates\w*)\b/,
-  sea:
-    /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|crashing\s*waves|rough\s*sea|stormy\s*sea|sailing\s*ship|waterfall|river(?:\s*rapids)?|flowing\s*river|stream|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*|nehir\w*|akarsu\w*)\b/,
+  sea: STRICT_WATER_VISUAL_PATTERN,
   wind:
     /\b(?:sandstorm|dust\s*storm|desert\s*wind|howling\s*wind|windstorm|strong\s*wind|blowing\s*wind|gale|blizzard|swirling\s*sand|blowing\s*dust|col\s*firtina\w*|kum\s*firtina\w*|ruzgar\w*|tipi)\b/,
   battle:
@@ -372,6 +548,7 @@ function detectVisualPhysicalConcepts(
     atmosphereFolded.includes('ocean') ||
     atmosphereFolded.includes('water') ||
     atmosphereFolded.includes('wave') ||
+    atmosphereFolded.includes('river') ||
     actorTokens.has('water') ||
     actorTokens.has('water_shimmer') ||
     actorTokens.has('sailing_ship')
@@ -401,6 +578,12 @@ function detectVisualPhysicalConcepts(
       if (concept === 'thunder') {
         if (hasExplicitVisualLightning(visualFolded, atmosphereFolded)) {
           detected.add('thunder');
+        }
+        continue;
+      }
+      if (concept === 'sea') {
+        if (hasExplicitVisualWater(visualFolded, atmosphereFolded, actorTokens)) {
+          detected.add('sea');
         }
         continue;
       }
@@ -441,19 +624,59 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
   ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
   const metaTags = Array.isArray(scene.mediaMeta?.tags) ? scene.mediaMeta!.tags.join(' ') : '';
-  const visualParts = [
-    scene.visualDescription,
-    scene.visualPrompt,
-    scene.imagePrompt,
-    scene.filename,
-    scene.sourceFile,
-    scene.mediaMeta?.title,
-    scene.mediaMeta?.description,
-    scene.mediaMeta?.category,
-    scene.mediaMeta?.filename,
-    metaTags,
-    typeof msData.description === 'string' ? msData.description : '',
-  ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  const stockScene = isStockMediaScene(scene);
+
+  // Collect real chosen stock clip metadata (candidatesUsed & videoClips)
+  const stockMetaParts: string[] = [];
+  if (Array.isArray(scene.candidatesUsed)) {
+    for (const c of scene.candidatesUsed) {
+      if (!c || typeof c !== 'object') continue;
+      if (typeof c.title === 'string' && c.title.trim()) stockMetaParts.push(c.title.trim());
+      if (typeof c.filename === 'string' && c.filename.trim()) stockMetaParts.push(c.filename.trim());
+      if (typeof c.sourceFile === 'string' && c.sourceFile.trim()) stockMetaParts.push(c.sourceFile.trim());
+      if (Array.isArray(c.tags) && c.tags.length > 0) {
+        stockMetaParts.push(c.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).join(' '));
+      }
+    }
+  }
+  if (Array.isArray(scene.videoClips)) {
+    for (const clip of scene.videoClips) {
+      if (!clip || typeof clip !== 'object') continue;
+      if (typeof clip.title === 'string' && clip.title.trim()) stockMetaParts.push(clip.title.trim());
+      if (typeof clip.path === 'string' && clip.path.trim()) stockMetaParts.push(clip.path.trim());
+      if (typeof clip.sourceFile === 'string' && clip.sourceFile.trim()) stockMetaParts.push(clip.sourceFile.trim());
+    }
+  }
+
+  // v5.0.7 Stock Media Shield: For `stock_video` / `stock_image` (or Pexels/Pixabay/Wikimedia clips),
+  // NEVER read leftover planner `imagePrompt`, `visualPrompt`, `visualDescription`, or `stockQueries`!
+  const visualParts = (
+    stockScene
+      ? [
+          ...stockMetaParts,
+          scene.filename,
+          scene.sourceFile,
+          scene.mediaMeta?.title,
+          scene.mediaMeta?.description,
+          scene.mediaMeta?.category,
+          scene.mediaMeta?.filename,
+          metaTags,
+        ]
+      : [
+          scene.visualDescription,
+          scene.visualPrompt,
+          scene.imagePrompt,
+          ...stockMetaParts,
+          scene.filename,
+          scene.sourceFile,
+          scene.mediaMeta?.title,
+          scene.mediaMeta?.description,
+          scene.mediaMeta?.category,
+          scene.mediaMeta?.filename,
+          metaTags,
+          typeof msData.description === 'string' ? msData.description : '',
+        ]
+  ).filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
   const atmosphereParts = [
     scene.atmosphereFx,
@@ -1025,6 +1248,7 @@ export function matchRealSfxForScenes(
   interface SceneCandidate {
     sceneIndex: number;
     scene: SfxMatchableScene;
+    sig: ExtractedSceneSignals;
     ranked: CategoryScoreResult[];
     bestScore: number;
   }
@@ -1032,7 +1256,23 @@ export function matchRealSfxForScenes(
   const sceneCandidates: SceneCandidate[] = [];
 
   for (let i = 0; i < scenes.length; i++) {
-    const sc = scenes[i];
+    const sc = scenes[i] as SfxMatchableScene;
+
+    // v5.0.7 Single Source of Truth User Lock & Mute Shield:
+    // NEVER generate a realSfxConfig event if the user muted auto SFX, assigned a customSfx,
+    // or locked the scene to silence (sfxLocked === true without customSfx).
+    const hasCustomSfxPath = Boolean(
+      sc.customSfx && typeof sc.customSfx.path === 'string' && sc.customSfx.path.trim().length > 0
+    );
+    if (
+      sc.muteAutoSfx === true ||
+      sc.sfxMuted === true ||
+      hasCustomSfxPath ||
+      sc.sfxLocked === true
+    ) {
+      continue;
+    }
+
     const dur = Number.isFinite(sc.durationSec) ? sc.durationSec : 0;
     if (dur < minSceneDurationSec) continue;
 
@@ -1046,6 +1286,7 @@ export function matchRealSfxForScenes(
       sceneCandidates.push({
         sceneIndex: i,
         scene: sc,
+        sig,
         ranked: scored,
         bestScore: scored[0].score,
       });
@@ -1062,6 +1303,7 @@ export function matchRealSfxForScenes(
     sceneIndex: number;
     orderNumber?: number;
     scene: SfxMatchableScene;
+    sig: ExtractedSceneSignals;
     category: SfxLibraryCategoryStatus;
     startSec: number;
     score: number;
@@ -1109,6 +1351,7 @@ export function matchRealSfxForScenes(
         sceneIndex: cand.sceneIndex,
         orderNumber: cand.scene.orderNumber,
         scene: cand.scene,
+        sig: cand.sig,
         category: option.category,
         startSec,
         score: option.score,
@@ -1121,6 +1364,44 @@ export function matchRealSfxForScenes(
   // Sort chronologically for final timeline and deterministic round-robin file variety
   selected.sort((a, b) => a.startSec - b.startSec || a.sceneIndex - b.sceneIndex);
 
+  const deriveRelPath = (file: SfxLibraryFileItem, categoryId: string): string => {
+    if (typeof file.url === 'string' && file.url.trim()) {
+      const previewMatch = file.url.match(/[?&]path=([^&#]+)/i);
+      if (previewMatch && previewMatch[1]) {
+        try {
+          const decoded = decodeURIComponent(previewMatch[1]).replace(/^\/+/, '');
+          if (decoded && !decoded.includes('..')) return decoded;
+        } catch {
+          // fall through
+        }
+      }
+      const m = file.url.match(/\/api\/sfx-library\/file\/([^?#]+)/i);
+      if (m && m[1]) {
+        try {
+          return decodeURIComponent(m[1]).replace(/^\/+/, '');
+        } catch {
+          return m[1].replace(/^\/+/, '');
+        }
+      }
+    }
+    const normPath = String(file.path || '').replace(/\\/g, '/').trim();
+    const marker = '/sfx-library/';
+    const idx = normPath.toLowerCase().lastIndexOf(marker);
+    if (idx >= 0) {
+      return normPath.slice(idx + marker.length).replace(/^\/+/, '');
+    }
+    if (
+      normPath &&
+      normPath.includes('/') &&
+      !normPath.startsWith('/') &&
+      !/^[a-zA-Z]:\//.test(normPath) &&
+      !normPath.includes('..')
+    ) {
+      return normPath.replace(/^\/+/, '');
+    }
+    return `${categoryId}/${file.name}`;
+  };
+
   const fileCursorByCategory = new Map<string, number>();
   const events: RealSfxEvent[] = [];
 
@@ -1130,9 +1411,36 @@ export function matchRealSfxForScenes(
     );
     if (validFiles.length === 0) continue;
 
+    // v5.0.7: For water/sea categories (`water_river`, `sea`, `sea_ocean`, `ocean`, `water_waves`),
+    // prefer `sea*`/`ocean*`/`wave*` files when scene cues are marine, and `river*`/`stream*`/`water*`
+    // when scene cues are freshwater.
+    const catNorm = foldAscii(item.category.id).replace(/\s+/g, '_');
+    const isWaterCat = PHYSICAL_CATEGORY_TO_CONCEPT[catNorm] === 'sea';
+    let candidateFiles = validFiles;
+    if (isWaterCat && validFiles.length > 1) {
+      const cueProbe = `${item.sig.visualFolded} ${item.sig.atmosphereFolded}`;
+      const wantsMarine =
+        MARINE_CUE_PATTERN.test(cueProbe) || item.sig.actorTokens.has('sailing_ship');
+      const wantsFresh = FRESHWATER_CUE_PATTERN.test(cueProbe);
+      if (wantsMarine && !wantsFresh) {
+        const marineFiles = validFiles.filter((f) =>
+          /\b(?:sea|ocean|wave|waves|surf|deniz)\b/.test(foldAscii(f.name))
+        );
+        if (marineFiles.length > 0) candidateFiles = marineFiles;
+      } else if (wantsFresh && !wantsMarine) {
+        const freshFiles = validFiles.filter((f) =>
+          /\b(?:river|stream|brook|waterfall|nehir|akarsu)\b/.test(foldAscii(f.name))
+        );
+        if (freshFiles.length > 0) candidateFiles = freshFiles;
+      }
+    }
+
     const cursor = fileCursorByCategory.get(item.category.id) ?? 0;
-    const chosenFile = validFiles[cursor % validFiles.length];
+    const chosenFile = candidateFiles[cursor % candidateFiles.length];
     fileCursorByCategory.set(item.category.id, cursor + 1);
+
+    const relPath = deriveRelPath(chosenFile, item.category.id);
+    const previewUrl = `/api/sfx-preview?path=${encodeURIComponent(relPath)}`;
 
     const sceneEndSec = Math.max(item.startSec, item.scene.startSec + item.scene.durationSec);
     const availableInScene = Math.max(1.2, sceneEndSec - item.startSec - 0.25);
@@ -1160,10 +1468,25 @@ export function matchRealSfxForScenes(
         durationSec * 0.45
       )
     );
-    const volumeDb =
+    const baseDb =
       typeof item.category.defaultDb === 'number' && Number.isFinite(item.category.defaultDb)
         ? item.category.defaultDb
         : -14;
+    const userDefaultDb = lookupUserSfxDefaultDbForRealSfx(
+      options.userDefaults,
+      relPath,
+      chosenFile.name
+    );
+    const sceneOverrideDb =
+      typeof item.scene.sfxVolumeDb === 'number' && Number.isFinite(item.scene.sfxVolumeDb)
+        ? Math.max(-40, Math.min(0, Math.round(item.scene.sfxVolumeDb)))
+        : null;
+    const volumeDb =
+      sceneOverrideDb !== null
+        ? sceneOverrideDb
+        : userDefaultDb !== undefined
+          ? userDefaultDb
+          : baseDb;
 
     events.push({
       sceneIndex: item.sceneIndex,
@@ -1172,6 +1495,8 @@ export function matchRealSfxForScenes(
       categoryLabelTr: item.category.labelTr,
       filePath: chosenFile.path,
       fileName: chosenFile.name,
+      relPath,
+      previewUrl,
       startSec: item.startSec,
       durationSec,
       volumeDb,
@@ -1283,12 +1608,23 @@ export function resolveRecommendedSfxRelPath(
       const parts = dedicated.split('/');
       return { relPath: dedicated, label: parts[parts.length - 1] || defaultFile };
     }
-    // 2) v5.0.4: Fall back to real `sfx-library/ambience/` MP3 (`fire.mp3`, `rain.mp3`, `wind.mp3`, `sea.mp3`, `river.mp3`, `crowd.mp3`)
-    const ambienceMatch = availableRelPaths.find(
+    // 2) v5.0.4 + v5.0.7: Fall back to real `sfx-library/ambience/` MP3 (`fire.mp3`, `rain.mp3`, `wind.mp3`, `sea.mp3`, `river.mp3`, `crowd.mp3`)
+    // For `sea` concept, prefer `sea*`/`ocean*`/`wave*` over `river*` unless freshwater was explicitly requested.
+    const ambienceMatches = availableRelPaths.filter(
       (rel) =>
         rel.toLowerCase().startsWith('ambience/') &&
         inferPhysicalConceptFromSfxName(rel) === concept
     );
+    let ambienceMatch = ambienceMatches[0];
+    if (concept === 'sea' && ambienceMatches.length > 1) {
+      const wantsFresh = /\b(?:river|stream|waterfall)\b/i.test(defaultFile);
+      const preferred = ambienceMatches.find((rel) =>
+        wantsFresh
+          ? /\b(?:river|stream|waterfall)\b/i.test(rel)
+          : /\b(?:sea|ocean|wave|waves|surf)\b/i.test(rel)
+      );
+      if (preferred) ambienceMatch = preferred;
+    }
     if (ambienceMatch) {
       const parts = ambienceMatch.split('/');
       return { relPath: ambienceMatch, label: parts[parts.length - 1] || defaultFile };

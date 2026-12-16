@@ -45,6 +45,11 @@ import {
   DEFAULT_MOTION_THEME_ID,
   rethemeAndSharpenCustomHtml,
 } from './motionThemes.ts';
+import {
+  detectTurkishProperNounErrors,
+  sanitizeHtmlVisibleTurkishProperNouns,
+  sanitizeSceneTurkishTextFields,
+} from './turkishProperNounSanitizer.ts';
 
 export type QualityAuditSeverity = 'critical' | 'high' | 'warning';
 
@@ -219,6 +224,8 @@ export interface ProductionAuditSummary {
   };
   staleAnimations: {
     count: number;
+    orderNumbers?: number[];
+    summaryLabelTr?: string;
     scenes: ProductionAuditStaleAnimationEntry[];
   };
   renderedMp4?: RenderedOutputMp4Audit;
@@ -227,7 +234,7 @@ export interface ProductionAuditSummary {
 export interface ZeroClickAutoHealItem {
   sceneIndex: number;
   orderNumber: number;
-  kind: 'html' | 'sfx' | 'chapter_cut';
+  kind: 'html' | 'sfx' | 'chapter_cut' | 'text';
   detailTr: string;
 }
 
@@ -237,6 +244,7 @@ export interface ZeroClickAutoHealSummary {
   htmlCount: number;
   sfxCount: number;
   chapterCutCount: number;
+  textCount?: number;
   skippedLockedSfxCount: number;
   items: ZeroClickAutoHealItem[];
   previousSnapshots: SafeAutoFixBatchSnapshot[];
@@ -320,7 +328,16 @@ export interface AuditTimelineScene {
     tags?: string[];
     filename?: string;
   };
-  videoClips?: Array<{ path?: string; durationSec?: number }>;
+  candidatesUsed?: Array<{
+    source?: string;
+    provider?: string;
+    id?: string;
+    title?: string;
+    filename?: string;
+    sourceFile?: string;
+    tags?: string[];
+  }>;
+  videoClips?: Array<{ path?: string; sourceFile?: string; source?: string; title?: string; durationSec?: number }>;
   is_chapter_start?: boolean;
   isChapterStart?: boolean;
   chapter?: string;
@@ -2293,11 +2310,14 @@ export function auditSfxVisualMismatchDeterministic(params: {
         imagePrompt: scene.imagePrompt,
         visualPrompt: scene.visualPrompt,
         visualDescription: scene.visualDescription,
+        mediaType: scene.mediaType,
         filename: scene.filename,
         sourceFile: scene.sourceFile,
         atmosphereTag: scene.atmosphereTag,
         atmosphereFx: scene.atmosphereFx,
         mediaMeta: scene.mediaMeta,
+        candidatesUsed: scene.candidatesUsed,
+        videoClips: scene.videoClips,
         customSfx: scene.customSfx,
         muteAutoSfx: scene.muteAutoSfx,
         sfx: scene.sfx,
@@ -2464,6 +2484,35 @@ export async function runLocalPreChecks(params: {
     const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
     const target = resolveSceneMediaTarget(params.projectDir, scene, sceneIndex);
 
+    // 2.0 v5.0.7: 0-LLM Deterministic Turkish Proper Noun / Spelling Check on scene metadata & motionSpec.data
+    const sceneTextAudit = sanitizeSceneTurkishTextFields(scene, { mutate: false });
+    if (sceneTextAudit.changed) {
+      const pairs = Array.from(
+        new Set(
+          sceneTextAudit.changes.flatMap((c) => c.matches.map((m) => `${m.from} → ${m.to}`))
+        )
+      ).slice(0, 4);
+      const evidence = `Sahne metin/animasyon başlığında Türkçe özel isim/imla hatası: ${pairs.join(', ')}`;
+      issues.push({
+        id: buildQualityIssueId({
+          sceneIndex,
+          category: 'turkish_text',
+          source: 'local',
+          evidence,
+        }),
+        sceneIndex,
+        orderNumber,
+        sceneTitle,
+        severity: 'warning',
+        category: 'turkish_text',
+        issueCode: 'turkish_proper_noun_typo',
+        visualObservation: `Sahne başlığı veya animasyon verisinde Türkçe imla hatası bulundu (${pairs.join(', ')}).`,
+        evidence,
+        fixHint: `0-LLM Türkçe özel isim kalkanı ile otomatik düzeltilebilir (${pairs.join(', ')}).`,
+        source: 'local',
+      });
+    }
+
     // 2a. Missing or 0-byte media check
     const hasCustomHtmlSource = Boolean(target.customHtmlPath || target.inlineHtml);
     const hasExplicitRenderedPath = Boolean(scene.motionSpec?.renderedPath?.trim());
@@ -2548,6 +2597,33 @@ export async function runLocalPreChecks(params: {
       });
       if (htmlOverflowIssues.length > 0) {
         issues.push(...htmlOverflowIssues);
+      }
+
+      // Check 1a-3: v5.0.7 0-LLM Turkish Proper Noun & Spelling Check in HTML visible text
+      const htmlProperNounMatches = detectTurkishProperNounErrors(visibleText);
+      if (htmlProperNounMatches.length > 0) {
+        const pairs = Array.from(
+          new Set(htmlProperNounMatches.map((m) => `${m.from} → ${m.to}`))
+        ).slice(0, 4);
+        const evidence = `custom_html metninde Türkçe özel isim/imla hatası: ${pairs.join(', ')}`;
+        issues.push({
+          id: buildQualityIssueId({
+            sceneIndex,
+            category: 'turkish_text',
+            source: 'local_html',
+            evidence,
+          }),
+          sceneIndex,
+          orderNumber,
+          sceneTitle,
+          severity: 'warning',
+          category: 'turkish_text',
+          issueCode: 'turkish_proper_noun_typo',
+          visualObservation: `Animasyon ekranında Türkçe özel isim/imla hatası tespit edildi (${pairs.join(', ')}).`,
+          evidence,
+          fixHint: `0-LLM güvenli imla kalkanı ile düzeltilebilir (${pairs.join(', ')}).`,
+          source: 'local_html',
+        });
       }
 
       // Check 1b: English archival labels (ARCHIVAL RECORD, Fig. 1, Figure, Museum plaque)
@@ -6394,10 +6470,21 @@ export async function runDeterministicPreAudit(params: {
       longStaticSceneIndices,
       summaryTr: pacingSummaryTr,
     },
-    staleAnimations: {
-      count: staleEntries.length,
-      scenes: staleEntries,
-    },
+    staleAnimations: (() => {
+      const orderNumbers = staleEntries.map((s) => s.orderNumber);
+      const shown = orderNumbers.slice(0, 5).map((n) => `#${n}`).join(', ');
+      const extra = orderNumbers.length > 5 ? ` +${orderNumbers.length - 5}` : '';
+      const summaryLabelTr =
+        orderNumbers.length > 0
+          ? `${orderNumbers.length} bayat HTML (${shown}${extra})`
+          : '0 bayat HTML';
+      return {
+        count: staleEntries.length,
+        orderNumbers,
+        summaryLabelTr,
+        scenes: staleEntries,
+      };
+    })(),
     ...(renderedMp4 ? { renderedMp4 } : {}),
   };
 
@@ -8651,7 +8738,7 @@ export async function suggestCleanMediaCandidates(params: {
 export interface SafeAutoFixBatchSnapshot {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
+  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut' | 'text';
   previousHtml?: string;
   previousCustomHtmlPath?: string | null;
   previousInlineHtml?: string | null;
@@ -8674,13 +8761,19 @@ export interface SafeAutoFixBatchSnapshot {
     chapterIndex?: number;
     prevChapterStartSec?: number;
   };
+  previousTextFields?: {
+    cleanTitle?: string;
+    title?: string;
+    era?: string;
+    motionSpecData?: Record<string, string | undefined>;
+  };
   appliedDescriptionTr: string;
 }
 
 export interface SafeAutoFixAppliedScene {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
+  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut' | 'text';
   category: string;
   confidence?: number;
   detailTr: string;
@@ -8873,11 +8966,14 @@ export async function autoFixSafeQualityAuditIssues(
         imagePrompt: scene.imagePrompt,
         visualPrompt: scene.visualPrompt,
         visualDescription: scene.visualDescription,
+        mediaType: scene.mediaType,
         filename: scene.filename,
         sourceFile: scene.sourceFile,
         atmosphereTag: scene.atmosphereTag,
         atmosphereFx: scene.atmosphereFx,
         mediaMeta: scene.mediaMeta,
+        candidatesUsed: scene.candidatesUsed,
+        videoClips: scene.videoClips,
         customSfx: scene.customSfx,
         muteAutoSfx: scene.muteAutoSfx,
         sfx: scene.sfx,
@@ -9215,6 +9311,37 @@ export async function revertQualityAuditBatchFix(
       continue;
     }
 
+    if (snap.fixKind === 'text' && snap.previousTextFields) {
+      const timelinePath = resolveInsideDir(projectDir, 'timeline.json');
+      const prevText = snap.previousTextFields;
+      if (timelinePath && fs.existsSync(timelinePath)) {
+        await withProjectTimelineLock(projectSlug, async () => {
+          const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+          const docScenes = Array.isArray(doc.scenes)
+            ? (doc.scenes as Array<Record<string, unknown>>)
+            : [];
+          const targetScene = docScenes[snap.sceneIndex];
+          if (targetScene) {
+            if (prevText.cleanTitle !== undefined) targetScene.cleanTitle = prevText.cleanTitle;
+            if (prevText.title !== undefined) targetScene.title = prevText.title;
+            if (prevText.era !== undefined) targetScene.era = prevText.era;
+            if (prevText.motionSpecData && targetScene.motionSpec && typeof targetScene.motionSpec === 'object') {
+              const ms = targetScene.motionSpec as Record<string, unknown>;
+              const msData = (ms.data && typeof ms.data === 'object' ? ms.data : {}) as Record<string, unknown>;
+              for (const [k, v] of Object.entries(prevText.motionSpecData)) {
+                if (v !== undefined) msData[k] = v;
+              }
+              ms.data = msData;
+              targetScene.motionSpec = ms;
+            }
+            await writeJsonFileAtomic(timelinePath, doc);
+          }
+        });
+      }
+      revertedScenes.push(snap.sceneIndex);
+      continue;
+    }
+
     await revertQualityAuditSceneFix({
       projectDir,
       projectSlug,
@@ -9382,6 +9509,7 @@ export async function runZeroClickSafeAutoHeal(
     htmlCount: 0,
     sfxCount: 0,
     chapterCutCount: 0,
+    textCount: 0,
     skippedLockedSfxCount: 0,
     items: [],
     previousSnapshots: [],
@@ -9404,6 +9532,7 @@ export async function runZeroClickSafeAutoHeal(
   let htmlCount = 0;
   let sfxCount = 0;
   let chapterCutCount = 0;
+  let textCount = 0;
   let skippedLockedSfxCount = 0;
 
   const resolvedThemeId =
@@ -9464,7 +9593,9 @@ export async function runZeroClickSafeAutoHeal(
     }
     if (!origHtml) continue;
 
-    const sharpened = rethemeAndSharpenCustomHtml(origHtml, resolvedThemeId, tplName);
+    const sharpenedBase = rethemeAndSharpenCustomHtml(origHtml, resolvedThemeId, tplName);
+    const properNounHtmlRes = sanitizeHtmlVisibleTurkishProperNouns(sharpenedBase || origHtml);
+    const sharpened = properNounHtmlRes.text;
     if (sharpened && sharpened !== origHtml) {
       htmlMutations.push({
         sceneIndex,
@@ -9537,11 +9668,14 @@ export async function runZeroClickSafeAutoHeal(
       imagePrompt: scene.imagePrompt,
       visualPrompt: scene.visualPrompt,
       visualDescription: scene.visualDescription,
+      mediaType: scene.mediaType,
       filename: scene.filename,
       sourceFile: scene.sourceFile,
       atmosphereTag: scene.atmosphereTag,
       atmosphereFx: scene.atmosphereFx,
       mediaMeta: scene.mediaMeta,
+      candidatesUsed: scene.candidatesUsed,
+      videoClips: scene.videoClips,
       customSfx: scene.customSfx,
       muteAutoSfx: scene.muteAutoSfx,
       sfxLocked: scene.sfxLocked,
@@ -9593,7 +9727,32 @@ export async function runZeroClickSafeAutoHeal(
       iss.sceneIndex < scenes.length
   );
 
-  // Apply all timeline.json mutations (inlineHtml, needsRerender, SFX, chapter cuts) in ONE atomic lock!
+  // -------------------------------------------------------------------------
+  // 4) v5.0.7: 0-LLM Safe Turkish Proper Noun & Spelling Auto-Heal (`FÜRAT -> FIRAT`, `Mezepotamya -> Mezopotamya`)
+  // -------------------------------------------------------------------------
+  const textSanitizePlan: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    pairsLabel: string;
+  }> = [];
+  for (let sceneIndex = 0; sceneIndex < scenes.length; sceneIndex++) {
+    const scene = scenes[sceneIndex];
+    if (!scene) continue;
+    const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
+    const dryRun = sanitizeSceneTurkishTextFields(scene, { mutate: false });
+    if (dryRun.changed) {
+      const pairs = Array.from(
+        new Set(dryRun.changes.flatMap((c) => c.matches.map((m) => `${m.from} → ${m.to}`)))
+      ).slice(0, 4);
+      textSanitizePlan.push({
+        sceneIndex,
+        orderNumber,
+        pairsLabel: pairs.join(', '),
+      });
+    }
+  }
+
+  // Apply all timeline.json mutations (inlineHtml, needsRerender, SFX, chapter cuts, Turkish proper nouns) in ONE atomic lock!
   // v5.0.5: Also persist `sfxAutoSynced = true` so `render_v2.py` / `micro_sfx.py` never injects
   // unseen event SFX behind empty UI cards ("Görmediğin Ses Çalmaz!").
   const needsSfxSyncMarker =
@@ -9602,6 +9761,7 @@ export async function runZeroClickSafeAutoHeal(
     htmlMutations.length > 0 ||
     sfxUpdates.length > 0 ||
     chapterSnaps.length > 0 ||
+    textSanitizePlan.length > 0 ||
     needsSfxSyncMarker
   ) {
     await withProjectTimelineLock(projectSlug, async () => {
@@ -9768,6 +9928,40 @@ export async function runZeroClickSafeAutoHeal(
         chapterCutCount += 1;
       }
 
+      // v5.0.7: Apply 0-LLM Turkish proper noun fixes with full revert snapshot
+      for (const txtPlan of textSanitizePlan) {
+        const targetScene = docScenes[txtPlan.sceneIndex];
+        if (!targetScene) continue;
+        const applied = sanitizeSceneTurkishTextFields(targetScene, { mutate: true });
+        if (!applied.changed) continue;
+        // If motionSpec.data text changed and a rendered MP4 already exists, mark needsRerender
+        if (
+          applied.previousFields.motionSpecData &&
+          targetScene.motionSpec &&
+          typeof targetScene.motionSpec === 'object'
+        ) {
+          const ms = targetScene.motionSpec as Record<string, unknown>;
+          if (ms.renderedPath) {
+            ms.needsRerender = true;
+          }
+        }
+        const desc = `Sahne #${txtPlan.orderNumber} Türkçe özel isim/imla düzeltildi (${txtPlan.pairsLabel})`;
+        previousSnapshots.push({
+          sceneIndex: txtPlan.sceneIndex,
+          orderNumber: txtPlan.orderNumber,
+          fixKind: 'text',
+          previousTextFields: applied.previousFields,
+          appliedDescriptionTr: desc,
+        });
+        items.push({
+          sceneIndex: txtPlan.sceneIndex,
+          orderNumber: txtPlan.orderNumber,
+          kind: 'text',
+          detailTr: desc,
+        });
+        textCount += 1;
+      }
+
       if (docScenes.length > 0) {
         doc.sfxAutoSynced = true;
       }
@@ -9797,11 +9991,12 @@ export async function runZeroClickSafeAutoHeal(
     }
   }
 
-  const healedCount = htmlCount + sfxCount + chapterCutCount;
+  const healedCount = htmlCount + sfxCount + chapterCutCount + textCount;
   const parts: string[] = [];
   if (htmlCount > 0) parts.push(`${htmlCount} HTML keskinlik`);
   if (sfxCount > 0) parts.push(`${sfxCount} SFX uyum`);
   if (chapterCutCount > 0) parts.push(`${chapterCutCount} bölüm sessizlik hiza`);
+  if (textCount > 0) parts.push(`${textCount} Türkçe imla`);
 
   const summaryTr =
     healedCount > 0
@@ -9814,6 +10009,7 @@ export async function runZeroClickSafeAutoHeal(
     htmlCount,
     sfxCount,
     chapterCutCount,
+    textCount,
     skippedLockedSfxCount,
     items,
     previousSnapshots,

@@ -1,0 +1,338 @@
+/**
+ * v5.0.8: Pure mathematical & timeline resolution helpers for the Live Documentary Player (0 sn Render).
+ * Kept DOM-free so both the React cinema player and automated Node/TS tests share one source of truth.
+ */
+
+import type { ChapterTitleEntry, RealSfxEvent, TimelineScene, TranscriptSegment } from '../types/editor';
+import { lookupUserSfxDefaultDbForRealSfx } from './sfxMatcher';
+
+export interface LiveSubtitleCue {
+  id: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface ActiveSceneSnapshot {
+  index: number;
+  scene: TimelineScene;
+  localTimeSec: number;
+  durationSec: number;
+  progress: number;
+  nextIndex: number | null;
+  nextScene: TimelineScene | null;
+  /** 0 when fully showing current scene, ramps 0 -> 1 across the last `dissolveDurationSec` */
+  dissolveAlpha: number;
+}
+
+export interface EffectiveLiveSfxPlan {
+  active: boolean;
+  source: 'custom' | 'auto' | 'muted' | 'none';
+  filePath?: string;
+  label?: string;
+  categoryId?: string;
+  volumeDb: number;
+  linearGain: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+}
+
+/**
+ * Converts decibels (`-60..+6 dB`) into Web Audio linear amplitude gain (`10^(dB/20)`).
+ * Values <= -60 dB smoothly return 0 to guarantee total silence.
+ */
+export function dbToLinearGain(db: number): number {
+  if (!Number.isFinite(db)) return 0;
+  if (db <= -60) return 0;
+  const clamped = Math.max(-60, Math.min(6, db));
+  return Math.pow(10, clamped / 20);
+}
+
+/**
+ * Parses an SRT timestamp (`HH:MM:SS,mmm` or `HH:MM:SS.mmm`) into seconds.
+ */
+export function parseSrtTimestampToSec(raw: string): number {
+  const m = String(raw || '')
+    .trim()
+    .match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+  if (!m) return NaN;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  const sec = Number(m[3]);
+  const ms = Number(m[4].padEnd(3, '0'));
+  if (![h, min, sec, ms].every(Number.isFinite)) return NaN;
+  return h * 3600 + min * 60 + sec + ms / 1000;
+}
+
+/**
+ * Parses raw `.srt` text into sorted `LiveSubtitleCue[]`.
+ */
+export function parseSrtText(srtText: string): LiveSubtitleCue[] {
+  const normalized = String(srtText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!normalized) return [];
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: LiveSubtitleCue[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const lines = blocks[i]
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+    const tsIdx = lines.findIndex((l) => l.includes('-->'));
+    if (tsIdx < 0) continue;
+    const [rawStart, rawEnd] = lines[tsIdx].split('-->').map((s) => s.trim().split(/\s+/)[0]);
+    const startSec = parseSrtTimestampToSec(rawStart);
+    const endSec = parseSrtTimestampToSec(rawEnd);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) continue;
+    const text = lines
+      .slice(tsIdx + 1)
+      .join('\n')
+      .replace(/<[^>]+>/g, '')
+      .trim();
+    if (!text) continue;
+    cues.push({
+      id: cues.length + 1,
+      startSec,
+      endSec,
+      text,
+    });
+  }
+  return cues.sort((a, b) => a.startSec - b.startSec);
+}
+
+/**
+ * Converts project `TranscriptSegment[]` into `LiveSubtitleCue[]`.
+ */
+export function subtitleSegmentsToLiveCues(segments?: TranscriptSegment[] | null): LiveSubtitleCue[] {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  return segments
+    .filter((s) => s && Number.isFinite(s.startSec) && Number.isFinite(s.endSec) && s.endSec > s.startSec && String(s.text || '').trim().length > 0)
+    .map((s, idx) => ({
+      id: idx + 1,
+      startSec: s.startSec,
+      endSec: s.endSec,
+      text: String(s.text).trim(),
+    }))
+    .sort((a, b) => a.startSec - b.startSec);
+}
+
+/**
+ * Finds the active subtitle cue at `currentTimeSec` honoring `subtitleSyncOffsetSec`
+ * (identical shift semantics to `render_v2.py`: effective cue window is `[startSec + offset, endSec + offset]`).
+ */
+export function findActiveSubtitleCue(
+  cues: LiveSubtitleCue[],
+  currentTimeSec: number,
+  syncOffsetSec: number = 0
+): LiveSubtitleCue | null {
+  if (!Array.isArray(cues) || cues.length === 0 || !Number.isFinite(currentTimeSec)) return null;
+  const offset = Number.isFinite(syncOffsetSec) ? syncOffsetSec : 0;
+  for (let i = 0; i < cues.length; i += 1) {
+    const c = cues[i];
+    const effStart = Math.max(0, c.startSec + offset);
+    const effEnd = Math.max(effStart, c.endSec + offset);
+    if (currentTimeSec >= effStart && currentTimeSec <= effEnd) {
+      return c;
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the active scene at `currentTimeSec` plus smooth cross-fade dissolve alpha into the next scene.
+ */
+export function findActiveSceneAtTime(
+  scenes: TimelineScene[],
+  currentTimeSec: number,
+  dissolveDurationSec: number = 0.8
+): ActiveSceneSnapshot | null {
+  if (!Array.isArray(scenes) || scenes.length === 0) return null;
+  const t = Math.max(0, Number.isFinite(currentTimeSec) ? currentTimeSec : 0);
+
+  let idx = scenes.length - 1;
+  for (let i = 0; i < scenes.length; i += 1) {
+    const sc = scenes[i];
+    if (t >= sc.startSec && t < sc.endSec) {
+      idx = i;
+      break;
+    }
+    if (i === 0 && t < sc.startSec) {
+      idx = 0;
+      break;
+    }
+  }
+
+  const scene = scenes[idx];
+  const durationSec = Math.max(0.1, Number(scene.durationSec || scene.endSec - scene.startSec || 1));
+  const localTimeSec = Math.max(0, Math.min(durationSec, t - scene.startSec));
+  const progress = Math.max(0, Math.min(1, localTimeSec / durationSec));
+
+  const nextIndex = idx + 1 < scenes.length ? idx + 1 : null;
+  const nextScene = nextIndex !== null ? scenes[nextIndex] : null;
+  const safeDissolve = Math.max(0, Math.min(2.0, Number.isFinite(dissolveDurationSec) ? dissolveDurationSec : 0.8));
+  let dissolveAlpha = 0;
+  if (nextScene && safeDissolve > 0.05 && durationSec > safeDissolve * 1.4) {
+    const remaining = durationSec - localTimeSec;
+    if (remaining <= safeDissolve && remaining >= 0) {
+      dissolveAlpha = Math.max(0, Math.min(1, 1 - remaining / safeDissolve));
+    }
+  }
+
+  return {
+    index: idx,
+    scene,
+    localTimeSec,
+    durationSec,
+    progress,
+    nextIndex,
+    nextScene,
+    dissolveAlpha,
+  };
+}
+
+/**
+ * Computes a smooth GPU-composited CSS Ken Burns transform for still-image scenes.
+ */
+export function computeKenBurnsCssTransform(
+  scene: Pick<TimelineScene, 'cameraMotion' | 'startScale' | 'endScale' | 'durationSec'>,
+  progress: number,
+  zoomSpeedPerSec: number = 0.0085
+): string {
+  const p = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  // Smooth cubic ease-in-out slightly blended with linear for documentary glide
+  const eased = p * 0.75 + (p * p * (3 - 2 * p)) * 0.25;
+  const motion = String(scene.cameraMotion || 'zoom_in').trim().toLowerCase();
+  const dur = Math.max(1, Number(scene.durationSec || 6));
+  const defaultDelta = Math.min(0.16, Math.max(0.04, zoomSpeedPerSec * dur));
+
+  const rawStart = Number.isFinite(scene.startScale) ? Number(scene.startScale) : 1.0;
+  const rawEnd = Number.isFinite(scene.endScale) ? Number(scene.endScale) : 1.0 + defaultDelta;
+
+  let scale = rawStart + (rawEnd - rawStart) * eased;
+  let txPct = 0;
+  let tyPct = 0;
+
+  if (motion === 'static') {
+    scale = 1.0;
+  } else if (motion === 'zoom_out' || motion === 'zoom_out_pan_left' || motion === 'zoom_out_pan_right') {
+    const hi = Math.max(rawStart, rawEnd, 1.0 + defaultDelta);
+    scale = hi - (hi - 1.0) * eased;
+    if (motion === 'zoom_out_pan_left') txPct = 1.5 - 3.0 * eased;
+    if (motion === 'zoom_out_pan_right') txPct = -1.5 + 3.0 * eased;
+  } else if (motion === 'pan_left') {
+    scale = Math.max(1.08, rawStart);
+    txPct = 2.0 - 4.0 * eased;
+  } else if (motion === 'pan_right') {
+    scale = Math.max(1.08, rawStart);
+    txPct = -2.0 + 4.0 * eased;
+  } else if (motion === 'pan_up' || motion === 'tilt_up') {
+    scale = Math.max(1.08, rawStart);
+    tyPct = 1.8 - 3.6 * eased;
+  } else if (motion === 'pan_down' || motion === 'tilt_down') {
+    scale = Math.max(1.08, rawStart);
+    tyPct = -1.8 + 3.6 * eased;
+  } else if (motion === 'zoom_in_pan_left') {
+    scale = 1.02 + defaultDelta * eased;
+    txPct = 1.4 - 2.8 * eased;
+  } else if (motion === 'zoom_in_pan_right') {
+    scale = 1.02 + defaultDelta * eased;
+    txPct = -1.4 + 2.8 * eased;
+  } else {
+    scale = Math.max(1.0, rawStart) + Math.max(0.03, Math.abs(rawEnd - rawStart)) * eased;
+  }
+
+  return `translate3d(${txPct.toFixed(2)}%, ${tyPct.toFixed(2)}%, 0) scale(${scale.toFixed(4)})`;
+}
+
+/**
+ * Returns the active ChapterTitleEntry if `currentTimeSec` falls within its display window.
+ */
+export function findActiveChapterAtTime(
+  chapters: ChapterTitleEntry[] | undefined | null,
+  currentTimeSec: number
+): ChapterTitleEntry | null {
+  if (!Array.isArray(chapters) || chapters.length === 0 || !Number.isFinite(currentTimeSec)) return null;
+  for (let i = 0; i < chapters.length; i += 1) {
+    const ch = chapters[i];
+    const start = Number(ch.startSec);
+    const dur = Math.max(1.5, Number(ch.durationSec || 4.0));
+    if (Number.isFinite(start) && currentTimeSec >= start && currentTimeSec <= start + dur) {
+      return ch;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the exact live SFX playback plan for a scene honoring:
+ *  1) `scene.muteAutoSfx` -> silent (`muted`)
+ *  2) `scene.customSfx` -> user-pinned SFX file with `scene.sfxVolumeDb` > `userDefaults` > `scene.customSfx.volumeDb` > `-16 dB`
+ *  3) `matchedRealSfxByIndex.get(sceneIndex)` -> auto-matched real SFX with `scene.sfxVolumeDb` > `userDefaults` > `event.volumeDb`
+ */
+export function resolveSceneEffectiveLiveSfx(
+  scene: TimelineScene | undefined | null,
+  sceneIndex: number,
+  matchedRealSfxByIndex: Map<number, RealSfxEvent>,
+  userDefaults?: Record<string, number> | null
+): EffectiveLiveSfxPlan {
+  if (!scene) {
+    return { active: false, source: 'none', volumeDb: -60, linearGain: 0, fadeInSec: 0.25, fadeOutSec: 0.45 };
+  }
+  if (scene.muteAutoSfx) {
+    return { active: false, source: 'muted', volumeDb: -60, linearGain: 0, fadeInSec: 0.25, fadeOutSec: 0.45 };
+  }
+
+  const sceneOverrideDb =
+    typeof scene.sfxVolumeDb === 'number' && Number.isFinite(scene.sfxVolumeDb)
+      ? Math.max(-40, Math.min(0, scene.sfxVolumeDb))
+      : undefined;
+
+  const customSfxPath = String(scene.customSfx?.path || '').trim();
+  if (customSfxPath) {
+    const baseName = customSfxPath.split(/[\\/]/).pop() || customSfxPath;
+    const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, customSfxPath, baseName);
+    const customVolDb =
+      typeof scene.customSfx?.volumeDb === 'number' && Number.isFinite(scene.customSfx.volumeDb)
+        ? scene.customSfx.volumeDb
+        : undefined;
+    const volDb = sceneOverrideDb ?? userDefDb ?? customVolDb ?? -16;
+    return {
+      active: true,
+      source: 'custom',
+      filePath: customSfxPath,
+      label: scene.customSfx?.label || baseName,
+      volumeDb: volDb,
+      linearGain: dbToLinearGain(volDb),
+      fadeInSec: 0.25,
+      fadeOutSec: 0.55,
+    };
+  }
+
+  const autoEv = matchedRealSfxByIndex.get(sceneIndex);
+  if (autoEv && (autoEv.relPath || autoEv.filePath)) {
+    const relOrPath = autoEv.relPath || autoEv.filePath;
+    const baseName = autoEv.fileName || relOrPath.split(/[\\/]/).pop() || relOrPath;
+    const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, relOrPath, baseName);
+    const volDb = sceneOverrideDb ?? userDefDb ?? autoEv.volumeDb;
+    return {
+      active: true,
+      source: 'auto',
+      filePath: relOrPath,
+      label: baseName,
+      categoryId: autoEv.categoryId,
+      volumeDb: volDb,
+      linearGain: dbToLinearGain(volDb),
+      fadeInSec: Math.max(0.05, Number(autoEv.fadeInSec || 0.35)),
+      fadeOutSec: Math.max(0.1, Number(autoEv.fadeOutSec || 0.7)),
+    };
+  }
+
+  return { active: false, source: 'none', volumeDb: -60, linearGain: 0, fadeInSec: 0.25, fadeOutSec: 0.45 };
+}
+
+export function formatLiveTimecode(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(safe / 60);
+  const rem = Math.floor(safe % 60);
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}

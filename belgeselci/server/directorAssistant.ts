@@ -11,7 +11,10 @@ export type DirectorAction =
   | { type: 'set_ambience_audio'; value: boolean }
   | { type: 'set_micro_sfx'; value: boolean }
   | { type: 'navigate_step'; value: NavigateStepValue }
-  | { type: 'open_modal'; value: OpenModalValue };
+  | { type: 'open_modal'; value: OpenModalValue }
+  | { type: 'set_sfx_default_db'; path: string; volumeDb: number; labelTr?: string }
+  | { type: 'batch_scene_sfx_db'; target: string; volumeDb: number; labelTr?: string }
+  | { type: 'batch_scene_sfx_mute'; target: string; mute: boolean; labelTr?: string };
 
 export type DirectorInterpretSource = 'local' | 'llm' | 'blocked';
 
@@ -46,12 +49,20 @@ export interface InterpretDirectorCommandInput {
   command: string;
   llmInvoker?: DirectorAssistantLlmInvoker;
   signal?: AbortSignal;
+  /** Optional relative paths inside `sfx-library/` (e.g. `ambience/sea.mp3`, `thunder_lightning/thunder_crack_rumble.mp3`) */
+  availableSfxFiles?: string[];
+}
+
+export interface ParseDirectorLocalOptions {
+  availableSfxFiles?: string[];
 }
 
 export const DIRECTOR_ASSISTANT_ALLOW_FLASH_FALLBACK = false as const;
 export const DIRECTOR_ASSISTANT_TIMEOUT_MS = 30_000;
 export const DIRECTOR_ASSISTANT_MAX_TOKENS = 400;
 export const DIRECTOR_COMMAND_MAX_CHARS = 500;
+export const DIRECTOR_SFX_MIN_DB = -40;
+export const DIRECTOR_SFX_MAX_DB = 0;
 
 const VALID_CHAPTER_PAUSE: ReadonlySet<number> = new Set([0, 2, 3, 4, 5]);
 const VALID_ATMOSPHERE_FX: ReadonlySet<string> = new Set(['off', 'subtle', 'vivid']);
@@ -62,6 +73,276 @@ const VALID_OPEN_MODAL: ReadonlySet<string> = new Set([
   'quality_audit',
   'youtube_packager',
 ]);
+
+interface SfxAliasSpec {
+  id: string;
+  defaultPath: string;
+  labelTr: string;
+  matchTokens: readonly string[];
+  fileHintTokens: readonly string[];
+}
+
+const SFX_ALIAS_CATALOG: readonly SfxAliasSpec[] = [
+  {
+    id: 'sea',
+    defaultPath: 'ambience/sea.mp3',
+    labelTr: 'Deniz Ambiyans (ambience/sea.mp3)',
+    matchTokens: [
+      'ambiance sea',
+      'ambience sea',
+      'ambiyans sea',
+      'ambiyans deniz',
+      'deniz ambiyans',
+      'deniz ambiyansi',
+      'deniz',
+      'okyanus',
+      'dalga',
+      'dalgalar',
+      'sea',
+      'ocean',
+      'waves',
+    ],
+    fileHintTokens: ['sea', 'ocean', 'wave', 'deniz'],
+  },
+  {
+    id: 'river',
+    defaultPath: 'ambience/river.mp3',
+    labelTr: 'Nehir / Su (ambience/river.mp3)',
+    matchTokens: [
+      'nehir su',
+      'nehir',
+      'irmak',
+      'akarsu',
+      'selale',
+      'water river',
+      'river',
+      'stream',
+      'waterfall',
+      'su',
+      'water',
+    ],
+    fileHintTokens: ['river', 'water', 'stream', 'nehir'],
+  },
+  {
+    id: 'thunder',
+    defaultPath: 'thunder_lightning/thunder_crack_rumble.mp3',
+    labelTr: 'Gök Gürültüsü / Şimşek (thunder_lightning/thunder_crack_rumble.mp3)',
+    matchTokens: [
+      'thunder crack rumble',
+      'thunder lightning',
+      'gok gurultusu',
+      'gok gurultu',
+      'gokgurultusu',
+      'gok gurultuleri',
+      'simsek',
+      'yildirim',
+      'thunder',
+      'lightning',
+    ],
+    fileHintTokens: ['thunder', 'lightning', 'gokgurultu', 'simsek'],
+  },
+  {
+    id: 'fire',
+    defaultPath: 'ambience/fire.mp3',
+    labelTr: 'Ateş / Meşale (ambience/fire.mp3)',
+    matchTokens: [
+      'fire crackle',
+      'ambiance fire',
+      'ambience fire',
+      'ambiyans ates',
+      'ates ambiyans',
+      'ates',
+      'alev',
+      'mesale',
+      'koz',
+      'yangin',
+      'fire',
+      'flame',
+      'torch',
+      'campfire',
+    ],
+    fileHintTokens: ['fire', 'flame', 'torch', 'ates'],
+  },
+  {
+    id: 'rain',
+    defaultPath: 'ambience/rain.mp3',
+    labelTr: 'Yağmur (ambience/rain.mp3)',
+    matchTokens: [
+      'ambiance rain',
+      'ambience rain',
+      'ambiyans yagmur',
+      'yagmur',
+      'saganak',
+      'rain',
+      'rainfall',
+      'downpour',
+      'firtina',
+      'storm',
+    ],
+    fileHintTokens: ['rain', 'yagmur', 'storm'],
+  },
+  {
+    id: 'wind',
+    defaultPath: 'ambience/wind.mp3',
+    labelTr: 'Rüzgar (ambience/wind.mp3)',
+    matchTokens: [
+      'wind desert',
+      'ambiance wind',
+      'ambience wind',
+      'ambiyans ruzgar',
+      'col ruzgari',
+      'ruzgar',
+      'wind',
+      'sandstorm',
+      'gale',
+    ],
+    fileHintTokens: ['wind', 'ruzgar', 'sandstorm'],
+  },
+  {
+    id: 'temple',
+    defaultPath: 'ambience/temple.mp3',
+    labelTr: 'Tapınak Ambiyansı (ambience/temple.mp3)',
+    matchTokens: [
+      'temple ambience',
+      'tapinak',
+      'mabed',
+      'mabet',
+      'temple',
+      'sanctuary',
+      'shrine',
+    ],
+    fileHintTokens: ['temple', 'tapinak', 'sanctuary'],
+  },
+  {
+    id: 'crowd',
+    defaultPath: 'ambience/crowd.mp3',
+    labelTr: 'Kalabalık / Ayin (ambience/crowd.mp3)',
+    matchTokens: [
+      'crowd ritual',
+      'kalabalik',
+      'ayin',
+      'ritual',
+      'crowd',
+    ],
+    fileHintTokens: ['crowd', 'kalabalik', 'ritual'],
+  },
+  {
+    id: 'vulture',
+    defaultPath: 'vulture_hawk/vulture.mp3',
+    labelTr: 'Akbaba / Şahin (vulture_hawk/vulture.mp3)',
+    matchTokens: [
+      'vulture hawk',
+      'akbaba',
+      'sahin',
+      'kartal',
+      'vulture',
+      'hawk',
+      'eagle',
+    ],
+    fileHintTokens: ['vulture', 'hawk', 'eagle', 'akbaba'],
+  },
+  {
+    id: 'horses',
+    defaultPath: 'horses_caravan/horses.mp3',
+    labelTr: 'At / Kervan (horses_caravan/horses.mp3)',
+    matchTokens: [
+      'horses caravan',
+      'at nali',
+      'suvari',
+      'kervan',
+      'horses',
+      'horse',
+      'caravan',
+      'gallop',
+    ],
+    fileHintTokens: ['horse', 'caravan', 'gallop'],
+  },
+  {
+    id: 'battle',
+    defaultPath: 'battle_clash/battle.mp3',
+    labelTr: 'Savaş / Kılıç (battle_clash/battle.mp3)',
+    matchTokens: [
+      'battle clash',
+      'savas',
+      'kilic',
+      'battle',
+      'sword',
+    ],
+    fileHintTokens: ['battle', 'sword', 'clash'],
+  },
+  {
+    id: 'footsteps',
+    defaultPath: 'footsteps_stone/footsteps.mp3',
+    labelTr: 'Ayak Sesi (footsteps_stone/footsteps.mp3)',
+    matchTokens: [
+      'footsteps stone',
+      'ayak sesi',
+      'ayak',
+      'adim',
+      'footsteps',
+      'footstep',
+    ],
+    fileHintTokens: ['footstep', 'ayak'],
+  },
+  {
+    id: 'birds',
+    defaultPath: 'birds_ambient/birds.mp3',
+    labelTr: 'Kuş Sesleri (birds_ambient/birds.mp3)',
+    matchTokens: [
+      'birds ambient',
+      'kus',
+      'kuslar',
+      'birds',
+      'bird',
+    ],
+    fileHintTokens: ['bird', 'kus'],
+  },
+  {
+    id: 'stone_chisel',
+    defaultPath: 'stone_chisel/stone_chisel.mp3',
+    labelTr: 'Taş Keski (stone_chisel/stone_chisel.mp3)',
+    matchTokens: [
+      'stone chisel',
+      'tas keski',
+      'keski',
+      'chisel',
+    ],
+    fileHintTokens: ['chisel', 'stone'],
+  },
+  {
+    id: 'page_turn',
+    defaultPath: 'page_turn/page_turn.mp3',
+    labelTr: 'Sayfa Çevirme (page_turn/page_turn.mp3)',
+    matchTokens: [
+      'page turn',
+      'sayfa',
+      'page',
+    ],
+    fileHintTokens: ['page'],
+  },
+  {
+    id: 'whoosh',
+    defaultPath: 'whoosh_reveal/whoosh.mp3',
+    labelTr: 'Geçiş Whoosh (whoosh_reveal/whoosh.mp3)',
+    matchTokens: [
+      'whoosh reveal',
+      'whoosh',
+    ],
+    fileHintTokens: ['whoosh'],
+  },
+  {
+    id: 'heartbeat',
+    defaultPath: 'heartbeat_tension/heartbeat.mp3',
+    labelTr: 'Kalp Atışı (heartbeat_tension/heartbeat.mp3)',
+    matchTokens: [
+      'heartbeat tension',
+      'kalp atisi',
+      'nabiz',
+      'heartbeat',
+    ],
+    fileHintTokens: ['heartbeat'],
+  },
+];
 
 function normalizeTurkish(input: string): string {
   const lower = String(input || '').toLocaleLowerCase('tr-TR').trim();
@@ -76,6 +357,42 @@ function normalizeTurkish(input: string): string {
     .replace(/ç/g, 'c')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isSafeRelativeSfxPath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!trimmed || trimmed.includes('\0') || trimmed.length > 260) return null;
+  if (/^[a-zA-Z]:/.test(trimmed) || /^https?:/i.test(trimmed)) return null;
+  const parts = trimmed.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => p === '..' || p === '.' || p.startsWith('.'))) {
+    return null;
+  }
+  if (!/\.(?:mp3|wav|ogg|m4a|flac|aac)$/i.test(parts[parts.length - 1])) return null;
+  return parts.join('/');
+}
+
+function isSafeSfxTargetToken(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!trimmed || trimmed.includes('\0') || trimmed.length > 260) return null;
+  if (/^[a-zA-Z]:/.test(trimmed) || /^https?:/i.test(trimmed) || trimmed.includes('..')) {
+    return null;
+  }
+  return trimmed;
+}
+
+function isValidSfxDb(val: unknown): val is number {
+  return (
+    typeof val === 'number' &&
+    Number.isFinite(val) &&
+    val >= DIRECTOR_SFX_MIN_DB &&
+    val <= DIRECTOR_SFX_MAX_DB
+  );
 }
 
 export interface BlockedCommandCheck {
@@ -274,6 +591,282 @@ function extractNavigateStep(clause: string): NavigateStepValue | null {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// v5.0.8: Deterministic 0-Quota SFX Default & Batch Scene SFX dB / Mute Parser
+// ---------------------------------------------------------------------------
+
+interface ResolvedSfxTarget {
+  path: string;
+  targetKey: string;
+  labelTr: string;
+}
+
+function extractDbNumberFromClause(clause: string): { found: boolean; value: number | null; outOfRange?: number } {
+  // Match negative numbers like "-18", "-18'e", "-18 db", "-18dB", "-25.0", or explicit "+5 dB" / "5 db"
+  const signedMatch = clause.match(
+    /(?:^|[\s,(])([+-]\s*\d+(?:[.,]\d+)?)\s*(?:['’]?(?:e|a|ye|ya|de|da|te|ta)\b|db\b|desibel\b)?/i,
+  );
+  if (signedMatch) {
+    const num = Number(signedMatch[1].replace(/\s+/g, '').replace(',', '.'));
+    if (Number.isFinite(num)) {
+      const rounded = Math.round(num);
+      if (rounded < DIRECTOR_SFX_MIN_DB || rounded > DIRECTOR_SFX_MAX_DB) {
+        return { found: true, value: null, outOfRange: rounded };
+      }
+      return { found: true, value: rounded };
+    }
+  }
+
+  // Match unsigned number explicitly accompanied by "db" / "desibel" (e.g. "0 dB" or "5 dB")
+  const explicitDbMatch = clause.match(/\b(\d+(?:[.,]\d+)?)\s*(?:db|desibel)\b/i);
+  if (explicitDbMatch) {
+    const num = Number(explicitDbMatch[1].replace(',', '.'));
+    if (Number.isFinite(num)) {
+      const rounded = Math.round(num);
+      if (rounded < DIRECTOR_SFX_MIN_DB || rounded > DIRECTOR_SFX_MAX_DB) {
+        return { found: true, value: null, outOfRange: rounded };
+      }
+      return { found: true, value: rounded };
+    }
+  }
+
+  return { found: false, value: null };
+}
+
+function matchFileInAvailableList(
+  availableSfxFiles: readonly string[],
+  spec: SfxAliasSpec,
+  preferAmbience: boolean,
+): string | null {
+  if (!availableSfxFiles || availableSfxFiles.length === 0) return null;
+  const normalized = availableSfxFiles
+    .map((p) => ({ raw: p, norm: p.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() }))
+    .filter((x) => x.norm.length > 0);
+
+  const exactDefault = normalized.find((x) => x.norm === spec.defaultPath.toLowerCase());
+  if (exactDefault) return exactDefault.raw;
+
+  const candidates = normalized.filter((x) => {
+    const folded = x.norm.replace(/[^a-z0-9]+/g, ' ');
+    return spec.fileHintTokens.some((tok) => new RegExp(`\\b${escapeRegExp(tok)}`).test(folded));
+  });
+  if (candidates.length === 0) return null;
+
+  if (preferAmbience) {
+    const amb = candidates.find((c) => c.norm.startsWith('ambience/'));
+    if (amb) return amb.raw;
+  } else {
+    const nonAmb = candidates.find((c) => !c.norm.startsWith('ambience/'));
+    if (nonAmb) return nonAmb.raw;
+  }
+  return candidates[0].raw;
+}
+
+function resolveSfxTargetFromClause(
+  clause: string,
+  availableSfxFiles?: readonly string[],
+): ResolvedSfxTarget | null {
+  const cleanClause = clause
+    .replace(/['’]/g, ' ')
+    .replace(/[/\\]+/g, ' ')
+    .replace(/[^a-z0-9._\s-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // 1) Explicit relative audio path in command (e.g. "ambience/sea.mp3" or "thunder_crack_rumble.mp3")
+  const rawPathMatch = clause.match(/([a-z0-9_-]+(?:\/[a-z0-9_.-]+)?\.(?:mp3|wav|ogg|m4a|flac|aac))/i);
+  if (rawPathMatch) {
+    const rawRel = rawPathMatch[1].replace(/\\/g, '/').replace(/^\/+/, '');
+    if (availableSfxFiles && availableSfxFiles.length > 0) {
+      const exact = availableSfxFiles.find(
+        (f) => f.toLowerCase() === rawRel.toLowerCase() || f.toLowerCase().endsWith(`/${rawRel.toLowerCase()}`),
+      );
+      if (exact) {
+        return { path: exact, targetKey: exact, labelTr: exact };
+      }
+    }
+    const safePath = isSafeRelativeSfxPath(rawRel);
+    if (safePath) {
+      return { path: safePath, targetKey: safePath, labelTr: safePath };
+    }
+  }
+
+  // 2) Direct match against available files on disk by folder+stem or stem token
+  const preferAmbience = /\b(ambiance|ambience|ambiyans)\b/.test(cleanClause);
+  if (availableSfxFiles && availableSfxFiles.length > 0) {
+    let bestFile: { raw: string; score: number } | null = null;
+    for (const rawFile of availableSfxFiles) {
+      const normFile = rawFile.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+      const stem = normFile.replace(/^.*\//, '').replace(/\.[^.]+$/, '');
+      const folder = normFile.includes('/') ? normFile.split('/')[0] : '';
+      const stemWords = stem.split(/[_-]+/).filter((w) => w.length >= 3);
+      if (stemWords.length === 0) continue;
+
+      let score = 0;
+      const stemPhrase = stemWords.join(' ');
+      if (stemPhrase.length >= 3 && new RegExp(`\\b${escapeRegExp(stemPhrase)}\\b`).test(cleanClause)) {
+        score += 12 + stemPhrase.length;
+      } else {
+        for (const w of stemWords) {
+          if (new RegExp(`\\b${escapeRegExp(w)}\\b`).test(cleanClause)) {
+            score += 4 + w.length;
+          }
+        }
+      }
+      if (score > 0 && folder) {
+        if (folder === 'ambience' && preferAmbience) score += 6;
+        else if (new RegExp(`\\b${escapeRegExp(folder.replace(/_/g, ' '))}\\b`).test(cleanClause)) score += 5;
+      }
+      if (score > 0 && (!bestFile || score > bestFile.score)) {
+        bestFile = { raw: rawFile, score };
+      }
+    }
+    if (bestFile && bestFile.score >= 7) {
+      return {
+        path: bestFile.raw,
+        targetKey: bestFile.raw,
+        labelTr: bestFile.raw,
+      };
+    }
+  }
+
+  // 3) Rich Turkish + English SFX Alias Catalog
+  let bestSpec: { spec: SfxAliasSpec; score: number } | null = null;
+  for (const spec of SFX_ALIAS_CATALOG) {
+    for (const token of spec.matchTokens) {
+      const re =
+        token.length <= 2
+          ? new RegExp(`(?:^|\\s)${escapeRegExp(token)}(?=$|\\s)`)
+          : new RegExp(`(?:^|\\s)${escapeRegExp(token)}(?:\\w*)(?=$|\\s)`);
+      if (re.test(cleanClause)) {
+        const score = token.includes(' ') ? 20 + token.length : 5 + token.length;
+        if (!bestSpec || score > bestSpec.score) {
+          bestSpec = { spec, score };
+        }
+      }
+    }
+  }
+
+  if (bestSpec) {
+    const matchedDisk =
+      availableSfxFiles && availableSfxFiles.length > 0
+        ? matchFileInAvailableList(availableSfxFiles, bestSpec.spec, preferAmbience)
+        : null;
+    const resolvedPath = matchedDisk || bestSpec.spec.defaultPath;
+    return {
+      path: resolvedPath,
+      targetKey: resolvedPath,
+      labelTr: matchedDisk ? `${bestSpec.spec.labelTr.split('(')[0].trim()} (${matchedDisk})` : bestSpec.spec.labelTr,
+    };
+  }
+
+  return null;
+}
+
+interface ExtractedSfxCommandResult {
+  action?: DirectorAction;
+  warningTr?: string;
+  blocked?: boolean;
+  recognizedSfxIntent: boolean;
+}
+
+function extractSfxCommand(
+  clause: string,
+  availableSfxFiles?: readonly string[],
+): ExtractedSfxCommandResult {
+  const mentionsSfxOrSound =
+    /\b(sfx\w*|ses\w*|desibel\w*|db\b|varsayilan\w*|default\w*|ambiance|ambience|ambiyans\w*)\b/.test(
+      clause,
+    );
+  const wantsMute = /\b(sustur\w*|sessize\s+al\w*|mute|kapat\w*)\b/.test(clause);
+  const wantsUnmute = /\b(unmute|sesini\s+ac\w*|susturmayi\s+kaldir\w*)\b/.test(clause);
+  const dbInfo = extractDbNumberFromClause(clause);
+
+  const wantsDefault = /\b(varsayilan\w*|default\w*|kalici|gelecek\s+proje\w*)\b/.test(clause);
+  const wantsBatchScenes =
+    /\b(tum|butun|hepsi\w*|sahneler\w*|sahnedeki|projedeki|bu\s+projede\w*)\b/.test(clause);
+
+  const target = resolveSfxTargetFromClause(clause, availableSfxFiles);
+
+  // If user didn't mention a specific SFX target, check if they explicitly wrote an SFX default/dB command with an unknown SFX name
+  if (!target) {
+    const explicitUnknownSfxIntent =
+      (mentionsSfxOrSound && (wantsDefault || dbInfo.found)) &&
+      !/\b(bolum\s+durakla\w*|atmosfer\w*|intro\w*|mikro\s*sfx\w*|micro\s*sfx\w*|ortam\s+ses\w*)\b/.test(
+        clause,
+      );
+    if (explicitUnknownSfxIntent) {
+      if (dbInfo.outOfRange !== undefined) {
+        return {
+          recognizedSfxIntent: true,
+          blocked: true,
+          warningTr: `Güvenlik sınırı: SFX ses seviyesi ${DIRECTOR_SFX_MIN_DB} ile ${DIRECTOR_SFX_MAX_DB} dB arasında olmalıdır (${dbInfo.outOfRange} dB geçersiz).`,
+        };
+      }
+      const sampleList =
+        availableSfxFiles && availableSfxFiles.length > 0
+          ? availableSfxFiles.slice(0, 8).join(', ')
+          : 'ambience/sea.mp3, ambience/fire.mp3, ambience/rain.mp3, ambience/wind.mp3, thunder_lightning/thunder_crack_rumble.mp3';
+      return {
+        recognizedSfxIntent: true,
+        warningTr: `Belirtilen SFX dosyası kütüphanede bulunamadı. Mevcut SFX örnekleri: ${sampleList}`,
+      };
+    }
+    return { recognizedSfxIntent: false };
+  }
+
+  // Case A: Out-of-bounds dB guard (-40..0 dB)
+  if (dbInfo.found && dbInfo.outOfRange !== undefined) {
+    return {
+      recognizedSfxIntent: true,
+      blocked: true,
+      warningTr: `Güvenlik sınırı: SFX ses seviyesi ${DIRECTOR_SFX_MIN_DB} ile ${DIRECTOR_SFX_MAX_DB} dB arasında olmalıdır (${dbInfo.outOfRange} dB geçersiz).`,
+    };
+  }
+
+  // Case B: Batch scene SFX mute / unmute (e.g. "tüm nehir/su seslerini sustur", "ateş seslerini sustur")
+  if ((wantsMute || wantsUnmute) && !dbInfo.found) {
+    return {
+      recognizedSfxIntent: true,
+      action: {
+        type: 'batch_scene_sfx_mute',
+        target: target.targetKey,
+        mute: wantsMute && !wantsUnmute,
+        labelTr: target.labelTr,
+      },
+    };
+  }
+
+  // Case C: dB level specified
+  if (dbInfo.found && dbInfo.value !== null) {
+    // Batch all scenes in current project when explicitly targeting "tüm/bütün/sahnelerdeki" and NOT "varsayılan"
+    if (wantsBatchScenes && !wantsDefault) {
+      return {
+        recognizedSfxIntent: true,
+        action: {
+          type: 'batch_scene_sfx_db',
+          target: target.targetKey,
+          volumeDb: dbInfo.value,
+          labelTr: target.labelTr,
+        },
+      };
+    }
+
+    // Default SFX level in `sfx-library/user_sfx_defaults.json`
+    return {
+      recognizedSfxIntent: true,
+      action: {
+        type: 'set_sfx_default_db',
+        path: target.path,
+        volumeDb: dbInfo.value,
+        labelTr: target.labelTr,
+      },
+    };
+  }
+
+  return { recognizedSfxIntent: false };
+}
+
 export function describeDirectorActionTr(action: DirectorAction): string {
   switch (action.type) {
     case 'set_chapter_pause':
@@ -308,6 +901,14 @@ export function describeDirectorActionTr(action: DirectorAction): string {
         : action.value === 'youtube_packager'
           ? 'YouTube Yayın Paketi penceresi açıldı'
           : 'QA Adli Müfettişi penceresi açıldı';
+    case 'set_sfx_default_db':
+      return `SFX varsayılan ses seviyesi güncellendi: ${action.path} → ${action.volumeDb} dB`;
+    case 'batch_scene_sfx_db':
+      return `Projedeki eşleşen sahne SFX sesleri (${action.target}) ${action.volumeDb} dB yapıldı`;
+    case 'batch_scene_sfx_mute':
+      return action.mute
+        ? `Projedeki eşleşen sahne SFX sesleri (${action.target}) susturuldu`
+        : `Projedeki eşleşen sahne SFX sesleri (${action.target}) açıldı`;
   }
 }
 
@@ -318,7 +919,10 @@ export function buildActionsSummaryTr(actions: DirectorAction[]): string {
   return actions.map((a) => describeDirectorActionTr(a)).join(' • ');
 }
 
-export function parseDirectorCommandLocal(command: string): DirectorInterpretResult {
+export function parseDirectorCommandLocal(
+  command: string,
+  options?: ParseDirectorLocalOptions,
+): DirectorInterpretResult {
   const trimmed = String(command || '').trim().slice(0, DIRECTOR_COMMAND_MAX_CHARS);
   const blockedCheck = detectBlockedDirectorCommand(trimmed);
   if (blockedCheck.blocked) {
@@ -342,47 +946,87 @@ export function parseDirectorCommandLocal(command: string): DirectorInterpretRes
   }
 
   const clauses = splitClauses(norm);
-  const byType = new Map<DirectorAction['type'], DirectorAction>();
+  const byKey = new Map<string, DirectorAction>();
+  let sfxWarningTr: string | undefined;
+  let sfxBlocked = false;
 
   const scanClause = (clause: string) => {
+    const sfxRes = extractSfxCommand(clause, options?.availableSfxFiles);
+    if (sfxRes.blocked) {
+      sfxBlocked = true;
+      sfxWarningTr = sfxRes.warningTr;
+      return;
+    }
+    if (sfxRes.action) {
+      const actionKey =
+        sfxRes.action.type === 'set_sfx_default_db'
+          ? `set_sfx_default_db:${sfxRes.action.path}`
+          : sfxRes.action.type === 'batch_scene_sfx_db'
+            ? `batch_scene_sfx_db:${sfxRes.action.target}`
+            : sfxRes.action.type === 'batch_scene_sfx_mute'
+              ? `batch_scene_sfx_mute:${sfxRes.action.target}`
+              : sfxRes.action.type;
+      byKey.set(actionKey, sfxRes.action);
+      return;
+    }
+    if (sfxRes.recognizedSfxIntent && sfxRes.warningTr) {
+      sfxWarningTr = sfxRes.warningTr;
+    }
+
     const pause = extractChapterPause(clause);
-    if (pause !== null) byType.set('set_chapter_pause', { type: 'set_chapter_pause', value: pause });
+    if (pause !== null) byKey.set('set_chapter_pause', { type: 'set_chapter_pause', value: pause });
 
     const fx = extractAtmosphereFx(clause);
-    if (fx !== null) byType.set('set_atmosphere_fx', { type: 'set_atmosphere_fx', value: fx });
+    if (fx !== null) byKey.set('set_atmosphere_fx', { type: 'set_atmosphere_fx', value: fx });
 
     const intro = extractIntroPlacement(clause);
-    if (intro !== null) byType.set('set_intro_placement', { type: 'set_intro_placement', value: intro });
+    if (intro !== null) byKey.set('set_intro_placement', { type: 'set_intro_placement', value: intro });
 
     const ambience = extractAmbienceAudio(clause);
     if (ambience !== null) {
-      byType.set('set_ambience_audio', { type: 'set_ambience_audio', value: ambience });
+      byKey.set('set_ambience_audio', { type: 'set_ambience_audio', value: ambience });
     }
 
     const microSfx = extractMicroSfx(clause);
     if (microSfx !== null) {
-      byType.set('set_micro_sfx', { type: 'set_micro_sfx', value: microSfx });
+      byKey.set('set_micro_sfx', { type: 'set_micro_sfx', value: microSfx });
     }
 
     const modal = extractOpenModal(clause);
-    if (modal !== null) byType.set('open_modal', { type: 'open_modal', value: modal });
+    if (modal !== null) byKey.set('open_modal', { type: 'open_modal', value: modal });
 
     const step = extractNavigateStep(clause);
-    if (step !== null) byType.set('navigate_step', { type: 'navigate_step', value: step });
+    if (step !== null) byKey.set('navigate_step', { type: 'navigate_step', value: step });
   };
 
   for (const clause of clauses) {
     scanClause(clause);
   }
-  if (byType.size === 0 && clauses.length > 1) {
+  if (byKey.size === 0 && !sfxBlocked && clauses.length > 1) {
     scanClause(norm);
   }
 
-  const actions = Array.from(byType.values());
+  if (sfxBlocked && byKey.size === 0) {
+    return {
+      source: 'blocked',
+      actions: [],
+      summaryTr: 'Güvenli aralık dışındaki SFX ses seviyesi engellendi.',
+      warningTr: sfxWarningTr,
+      rejectedCount: 0,
+    };
+  }
+
+  const actions = Array.from(byKey.values());
   return {
     source: 'local',
     actions,
-    summaryTr: buildActionsSummaryTr(actions),
+    summaryTr:
+      actions.length > 0
+        ? buildActionsSummaryTr(actions)
+        : sfxWarningTr
+          ? 'SFX dosyası eşleştirilemedi.'
+          : buildActionsSummaryTr(actions),
+    ...(sfxWarningTr ? { warningTr: sfxWarningTr } : {}),
     rejectedCount: 0,
   };
 }
@@ -395,7 +1039,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
     return { valid: [], rejectedCount: rawActions ? 1 : 0 };
   }
 
-  const byType = new Map<DirectorAction['type'], DirectorAction>();
+  const byKey = new Map<string, DirectorAction>();
   let rejectedCount = 0;
 
   for (const item of rawActions) {
@@ -410,7 +1054,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
     if (type === 'set_chapter_pause') {
       const num = typeof rawVal === 'number' ? rawVal : Number(rawVal);
       if (Number.isInteger(num) && VALID_CHAPTER_PAUSE.has(num)) {
-        byType.set('set_chapter_pause', {
+        byKey.set('set_chapter_pause', {
           type: 'set_chapter_pause',
           value: num as ChapterPauseValue,
         });
@@ -422,7 +1066,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
 
     if (type === 'set_atmosphere_fx') {
       if (typeof rawVal === 'string' && VALID_ATMOSPHERE_FX.has(rawVal)) {
-        byType.set('set_atmosphere_fx', {
+        byKey.set('set_atmosphere_fx', {
           type: 'set_atmosphere_fx',
           value: rawVal as AtmosphereFxValue,
         });
@@ -434,7 +1078,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
 
     if (type === 'set_intro_placement') {
       if (typeof rawVal === 'string' && VALID_INTRO_PLACEMENT.has(rawVal)) {
-        byType.set('set_intro_placement', {
+        byKey.set('set_intro_placement', {
           type: 'set_intro_placement',
           value: rawVal as IntroPlacementValue,
         });
@@ -446,7 +1090,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
 
     if (type === 'set_ambience_audio') {
       if (typeof rawVal === 'boolean') {
-        byType.set('set_ambience_audio', {
+        byKey.set('set_ambience_audio', {
           type: 'set_ambience_audio',
           value: rawVal,
         });
@@ -458,7 +1102,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
 
     if (type === 'set_micro_sfx') {
       if (typeof rawVal === 'boolean') {
-        byType.set('set_micro_sfx', {
+        byKey.set('set_micro_sfx', {
           type: 'set_micro_sfx',
           value: rawVal,
         });
@@ -471,7 +1115,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
     if (type === 'navigate_step') {
       const num = typeof rawVal === 'number' ? rawVal : Number(rawVal);
       if (Number.isInteger(num) && VALID_NAVIGATE_STEP.has(num)) {
-        byType.set('navigate_step', {
+        byKey.set('navigate_step', {
           type: 'navigate_step',
           value: num as NavigateStepValue,
         });
@@ -483,9 +1127,63 @@ export function sanitizeDirectorActions(rawActions: unknown): {
 
     if (type === 'open_modal') {
       if (typeof rawVal === 'string' && VALID_OPEN_MODAL.has(rawVal)) {
-        byType.set('open_modal', {
+        byKey.set('open_modal', {
           type: 'open_modal',
           value: rawVal as OpenModalValue,
+        });
+      } else {
+        rejectedCount += 1;
+      }
+      continue;
+    }
+
+    if (type === 'set_sfx_default_db') {
+      const safePath = isSafeRelativeSfxPath(obj.path);
+      const db = typeof obj.volumeDb === 'number' ? obj.volumeDb : Number(obj.volumeDb);
+      if (safePath && isValidSfxDb(db)) {
+        byKey.set(`set_sfx_default_db:${safePath}`, {
+          type: 'set_sfx_default_db',
+          path: safePath,
+          volumeDb: Math.round(db),
+          ...(typeof obj.labelTr === 'string' && obj.labelTr.trim()
+            ? { labelTr: obj.labelTr.trim().slice(0, 120) }
+            : {}),
+        });
+      } else {
+        rejectedCount += 1;
+      }
+      continue;
+    }
+
+    if (type === 'batch_scene_sfx_db') {
+      const target = isSafeSfxTargetToken(obj.target);
+      const db = typeof obj.volumeDb === 'number' ? obj.volumeDb : Number(obj.volumeDb);
+      if (target && isValidSfxDb(db)) {
+        byKey.set(`batch_scene_sfx_db:${target}`, {
+          type: 'batch_scene_sfx_db',
+          target,
+          volumeDb: Math.round(db),
+          ...(typeof obj.labelTr === 'string' && obj.labelTr.trim()
+            ? { labelTr: obj.labelTr.trim().slice(0, 120) }
+            : {}),
+        });
+      } else {
+        rejectedCount += 1;
+      }
+      continue;
+    }
+
+    if (type === 'batch_scene_sfx_mute') {
+      const target = isSafeSfxTargetToken(obj.target);
+      const mute = typeof obj.mute === 'boolean' ? obj.mute : null;
+      if (target && mute !== null) {
+        byKey.set(`batch_scene_sfx_mute:${target}`, {
+          type: 'batch_scene_sfx_mute',
+          target,
+          mute,
+          ...(typeof obj.labelTr === 'string' && obj.labelTr.trim()
+            ? { labelTr: obj.labelTr.trim().slice(0, 120) }
+            : {}),
         });
       } else {
         rejectedCount += 1;
@@ -497,7 +1195,7 @@ export function sanitizeDirectorActions(rawActions: unknown): {
   }
 
   return {
-    valid: Array.from(byType.values()),
+    valid: Array.from(byKey.values()),
     rejectedCount,
   };
 }
@@ -534,14 +1232,24 @@ function extractJsonObject(rawText: string): Record<string, unknown> | null {
   return null;
 }
 
-export function buildDirectorAssistantLlmPrompt(command: string): {
+export function buildDirectorAssistantLlmPrompt(
+  command: string,
+  availableSfxFiles?: readonly string[],
+): {
   systemInstruction: string;
   userPrompt: string;
 } {
+  const sfxHint =
+    Array.isArray(availableSfxFiles) && availableSfxFiles.length > 0
+      ? `Mevcut sfx-library dosyaları: ${availableSfxFiles.slice(0, 40).join(', ')}`
+      : 'Standart sfx-library yolları: ambience/sea.mp3, ambience/fire.mp3, ambience/rain.mp3, ambience/wind.mp3, ambience/river.mp3, thunder_lightning/thunder_crack_rumble.mp3';
+
   const systemInstruction = [
     'Sen Belgesel Stüdyosu v2 için güvenli Yönetmen Komut Çözücüsüsün.',
-    'Görevin: Kullanıcının Türkçe komutunu YALNIZCA aşağıdaki 7 güvenli aksiyona (JSON) çevirmek.',
+    'Görevin: Kullanıcının Türkçe komutunu YALNIZCA aşağıdaki 10 güvenli aksiyona (JSON) çevirmek.',
     'KESİN YASAK: Dosya silme, proje/plan sıfırlama, medya temizleme veya render başlatma aksiyonu ASLA üretme.',
+    'SFX dB sınırı: Yalnızca -40 ile 0 arasındaki tam sayılar geçerlidir.',
+    sfxHint,
     'İzin verilen aksiyon şeması (whitelist):',
     '1. {"type":"set_chapter_pause","value":0|2|3|4|5}',
     '2. {"type":"set_atmosphere_fx","value":"off"|"subtle"|"vivid"}',
@@ -550,6 +1258,9 @@ export function buildDirectorAssistantLlmPrompt(command: string): {
     '5. {"type":"set_micro_sfx","value":true|false}',
     '6. {"type":"navigate_step","value":1|2|3} (1=Başlat, 2=Stüdyo, 3=Dışa Aktar)',
     '7. {"type":"open_modal","value":"script_architect"|"quality_audit"|"youtube_packager"}',
+    '8. {"type":"set_sfx_default_db","path":"ambience/sea.mp3","volumeDb":-18}',
+    '9. {"type":"batch_scene_sfx_db","target":"ambience/fire.mp3","volumeDb":-20}',
+    '10. {"type":"batch_scene_sfx_mute","target":"ambience/river.mp3","mute":true}',
     'SADECE geçerli JSON döndür: {"actions":[...],"warningTr":"opsiyonel kısa Türkçe uyarı"}',
     'Uygun aksiyon yoksa {"actions":[],"warningTr":"kısa açıklama"} döndür.',
   ].join('\n');
@@ -572,7 +1283,9 @@ export async function interpretDirectorCommand(
   }
 
   // Layer 0 + Layer 1: Safety block & 0-quota local Turkish parser
-  const localResult = parseDirectorCommandLocal(command);
+  const localResult = parseDirectorCommandLocal(command, {
+    availableSfxFiles: input.availableSfxFiles,
+  });
   if (localResult.source === 'blocked') {
     return localResult;
   }
@@ -585,14 +1298,20 @@ export async function interpretDirectorCommand(
     return {
       source: 'local',
       actions: [],
-      summaryTr: 'Bu komut yerel çözücüyle eşleşmedi.',
+      summaryTr: localResult.warningTr
+        ? 'Belirtilen SFX dosyası kütüphanede bulunamadı.'
+        : 'Bu komut yerel çözücüyle eşleşmedi.',
       warningTr:
-        'Örnek: "Bölüm duraklamasını 4 saniye yap, atmosferi belirgin yap ve introyu kanca sonrasına al" veya "Kalite denetimini aç".',
+        localResult.warningTr ||
+        'Örnek: "Deniz ambiyans sesini -18 dB yap", "Tüm ateş seslerini -20 dB yap" veya "Bölüm duraklamasını 4 sn yap".',
       rejectedCount: 0,
     };
   }
 
-  const { systemInstruction, userPrompt } = buildDirectorAssistantLlmPrompt(command);
+  const { systemInstruction, userPrompt } = buildDirectorAssistantLlmPrompt(
+    command,
+    input.availableSfxFiles,
+  );
   const timeoutController = new AbortController();
   const timer = setTimeout(() => timeoutController.abort(), DIRECTOR_ASSISTANT_TIMEOUT_MS);
   const onParentAbort = () => timeoutController.abort();
@@ -618,7 +1337,7 @@ export async function interpretDirectorCommand(
         ? parsed.warningTr.trim().slice(0, 260)
         : undefined;
 
-    let warningTr = modelWarning;
+    let warningTr = modelWarning || localResult.warningTr;
     if (rejectedCount > 0) {
       const rejectNote = `Güvenlik filtresi whitelist dışındaki ${rejectedCount} geçersiz/yasaklı aksiyonu reddetti.`;
       warningTr = warningTr ? `${warningTr} ${rejectNote}` : rejectNote;

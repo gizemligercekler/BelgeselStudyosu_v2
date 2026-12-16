@@ -29,6 +29,7 @@ import {
   SubtitleStyleConfig,
   TimelineScene,
   TranscriptSegment,
+  VideoEncoderMode,
   VideoFitMode,
   VisualMoodPreset,
 } from '../types/editor';
@@ -82,6 +83,7 @@ export interface ExportTimelinePayload {
   motionThemeId?: string;
   visualMoodPreset?: VisualMoodPreset;
   culturalMotif?: CulturalMotifId;
+  videoEncoderMode?: VideoEncoderMode;
   scenes: Array<{
     id?: string;
     orderNumber: number;
@@ -332,7 +334,8 @@ export function buildTimelineJson(
   motionThemeId?: string,
   visualMoodPreset?: VisualMoodPreset,
   culturalMotif?: CulturalMotifId,
-  subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
+  subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
+  videoEncoderMode: VideoEncoderMode = 'auto'
 ): ExportTimelinePayload {
   const safeSubtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec);
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
@@ -530,6 +533,7 @@ export function buildTimelineJson(
     atmosphereFxMode,
     ambienceAudioEnabled: ambienceAudioEnabled !== false,
     enableMicroSfx: enableMicroSfx !== false,
+    videoEncoderMode: videoEncoderMode === 'cpu' ? 'cpu' : 'auto',
     scenes: scenes.map((sc, idx) => {
       const chMeta = sceneChapterMetaList[idx];
       const motionTemplate = sc.motionSpec?.template?.trim() || undefined;

@@ -58,8 +58,8 @@ export interface AutoSfxPlanPreviewItem {
 }
 
 export const USER_SFX_DEFAULTS_FILENAME = 'user_sfx_defaults.json';
-export const USER_SFX_MIN_DB = -30;
-export const USER_SFX_MAX_DB = -4;
+export const USER_SFX_MIN_DB = -40;
+export const USER_SFX_MAX_DB = 0;
 
 export type UserSfxDefaultsMap = Record<string, number>;
 
@@ -538,7 +538,7 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
     concept: 'sea',
     labelTr: 'Deniz / Nehir / Dalga',
     fileAliases: ['sea', 'ocean', 'waves', 'water_river', 'river', 'stream', 'surf', 'deniz', 'okyanus', 'dalga', 'nehir'],
-    textTerms: ['deniz', 'denizi', 'okyanus', 'dalga', 'dalgalar', 'sahil', 'kiyi', 'selale', 'nehir', 'nehri', 'irmak', 'akarsu', 'sea', 'ocean', 'waves', 'shoreline', 'coastline', 'waterfall', 'rough sea', 'river', 'stream'],
+    textTerms: ['deniz', 'denizi', 'okyanus', 'dalga', 'dalgalar', 'selale', 'nehir', 'nehri', 'irmak', 'akarsu', 'sea', 'ocean', 'waves', 'waterfall', 'rough sea', 'river', 'stream'],
   },
   {
     concept: 'wind',
@@ -964,6 +964,30 @@ function isInfographicSceneObj(sc: Record<string, unknown>): boolean {
   return false;
 }
 
+function isStockMediaSceneObj(sc: Record<string, unknown>): boolean {
+  const mt = String(sc.mediaType || sc.media_type || '').trim().toLowerCase();
+  if (mt === 'stock_video' || mt === 'stock_image') return true;
+  const stockRe = /(?:^|[^a-z0-9])(?:pexels|pixabay|wikimedia)(?:$|[^a-z0-9])/i;
+  if (Array.isArray(sc.candidatesUsed)) {
+    for (const c of sc.candidatesUsed) {
+      if (!c || typeof c !== 'object') continue;
+      const obj = c as Record<string, unknown>;
+      const probe = `${obj.source || ''} ${obj.provider || ''} ${obj.id || ''} ${obj.filename || ''} ${obj.sourceFile || ''}`;
+      if (stockRe.test(probe)) return true;
+    }
+  }
+  if (Array.isArray(sc.videoClips)) {
+    for (const clip of sc.videoClips) {
+      if (!clip || typeof clip !== 'object') continue;
+      const obj = clip as Record<string, unknown>;
+      const probe = `${obj.source || ''} ${obj.path || ''} ${obj.sourceFile || ''}`;
+      if (stockRe.test(probe)) return true;
+    }
+  }
+  if (stockRe.test(`${sc.filename || ''} ${sc.sourceFile || ''}`)) return true;
+  return false;
+}
+
 function extractSceneTitleAndBody(sc: Record<string, unknown>): {
   titleText: string;
   bodyText: string;
@@ -983,12 +1007,39 @@ function extractSceneTitleAndBody(sc: Record<string, unknown>): {
     const v = sc[k];
     if (typeof v === 'string' && v.trim()) bodyParts.push(v.trim());
   }
+  const stockScene = isStockMediaSceneObj(sc);
   const promptParts: string[] = [];
-  for (const k of ['imagePrompt', 'visualPrompt', 'visualDescription', 'image_prompt', 'visual_prompt']) {
-    const v = sc[k];
-    if (typeof v === 'string' && v.trim()) promptParts.push(v.trim());
+  if (!stockScene) {
+    for (const k of ['imagePrompt', 'visualPrompt', 'visualDescription', 'image_prompt', 'visual_prompt']) {
+      const v = sc[k];
+      if (typeof v === 'string' && v.trim()) promptParts.push(v.trim());
+    }
   }
   const mediaMetaParts: string[] = [];
+  if (Array.isArray(sc.candidatesUsed)) {
+    for (const c of sc.candidatesUsed) {
+      if (!c || typeof c !== 'object') continue;
+      const obj = c as Record<string, unknown>;
+      for (const k of ['title', 'filename', 'sourceFile']) {
+        const v = obj[k];
+        if (typeof v === 'string' && v.trim()) mediaMetaParts.push(v.trim());
+      }
+      if (Array.isArray(obj.tags)) {
+        const t = obj.tags.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).join(' ');
+        if (t) mediaMetaParts.push(t);
+      }
+    }
+  }
+  if (Array.isArray(sc.videoClips)) {
+    for (const clip of sc.videoClips) {
+      if (!clip || typeof clip !== 'object') continue;
+      const obj = clip as Record<string, unknown>;
+      for (const k of ['title', 'path', 'sourceFile']) {
+        const v = obj[k];
+        if (typeof v === 'string' && v.trim()) mediaMetaParts.push(v.trim());
+      }
+    }
+  }
   for (const k of ['filename', 'sourceFile']) {
     const v = sc[k];
     if (typeof v === 'string' && v.trim()) mediaMetaParts.push(v.trim());
@@ -1083,10 +1134,21 @@ function matchPhysicalConceptInVisualOrAtmosphere(
     if (/\b(?:sea|ocean|waves?|water|river|stream|deniz|dalga|nehir)\b/.test(atmoFolded)) {
       return { confirmed: true, matchedTerm: 'atmosphere_sea' };
     }
-    const m = visFolded.match(
-      /\b(?:ocean|sea|seashore|seascape|coastline|shoreline|waves?|rough\s+sea|waterfall|river(?:\s+rapids)?|flowing\s+river|stream|brook|deniz\w*|okyanus\w*|dalga\w*|sahil\w*|kiyi\w*|selale\w*|nehir\w*|irmak\w*|akarsu\w*)\b/
+    // v5.0.7 Coastal / Farmland / Dry-Land Water Shield:
+    // NEVER trigger sea/river from "coastal", "kıyı", "kıyısında", "farmland", "wheat field", "plow", "soil".
+    const strictWater = visFolded.match(
+      /\b(?:ocean\s+waves?|sea\s+waves?|crashing\s+waves?|rolling\s+waves?|rough\s+sea|stormy\s+sea|open\s+sea|deep\s+sea|seascape|ship\s+sailing|sailing\s+ship\w*|harbor\s+water|flowing\s+river|rushing\s+river|river\s+rapids?|waterfall\w*|mountain\s+stream|flowing\s+stream|deniz\s+dalga\w*|dalgalar\w*|akan\s+nehir\w*|selale\w*|akarsu\w*)\b/
     );
-    if (m) return { confirmed: true, matchedTerm: m[0] };
+    if (strictWater) return { confirmed: true, matchedTerm: strictWater[0] };
+    const dryLandRe =
+      /\b(?:wheat\s+field\w*|farmland\w*|farm\s+field\w*|plow(?:ing|ed|s)?|plough(?:ing|ed|s)?|ox\s+drawn|farmer\w*|saban\w*|tarla\w*|ciftci\w*|soil|toprak|excavation\w*|tomb\s+slabs?|dry\s+ruins?|stone\s+ruins?|coastal\s+(?:wheat|farm\w*|plain\w*|hills?|valley\w*|village\w*|fields?|land\w*))\b/;
+    if (dryLandRe.test(visFolded)) {
+      return { confirmed: false, matchedTerm: null };
+    }
+    const secWater = visFolded.match(
+      /\b(?:ocean|waves?|waterfall\w*|river(?:\s+rapids)?|stream|brook|deniz\w*|okyanus\w*|dalga\w*|nehir\w*|irmak\w*|akarsu\w*|selale\w*)\b/
+    );
+    if (secWater) return { confirmed: true, matchedTerm: secWater[0] };
     return { confirmed: false, matchedTerm: null };
   }
   if (concept === 'wind') {

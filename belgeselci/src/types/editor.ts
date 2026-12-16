@@ -183,6 +183,43 @@ export interface SfxLibraryStatusResponse {
   totalFiles: number;
   categories: SfxLibraryCategoryStatus[];
   ambienceStatus?: AmbienceStatusResponse;
+  /** v5.0.8: sfx-library/user_sfx_defaults.json kalıcı varsayılan dB haritası */
+  userDefaults?: Record<string, number>;
+}
+
+export type VideoEncoderMode = 'auto' | 'cpu';
+
+export interface AnimationFingerprintParts {
+  theme: string;
+  spec: string;
+  backdrop: string;
+  html: string;
+  engine: string;
+  duration: string;
+}
+
+export interface SceneAnimationFingerprintStatus {
+  sceneIndex: number;
+  sceneId: string;
+  orderNumber: number;
+  cleanTitle: string;
+  template: string;
+  renderedPath: string | null;
+  fingerprint: string;
+  storedFingerprint: string | null;
+  parts: AnimationFingerprintParts;
+  needsRefresh: boolean;
+  reasonsTr: string[];
+  renderedAt?: string | null;
+}
+
+export interface ProjectAnimationsFingerprintResponse {
+  ok: boolean;
+  projectSlug: string;
+  total: number;
+  changedCount: number;
+  upToDateCount: number;
+  scenes: SceneAnimationFingerprintStatus[];
 }
 
 export type AtmosphereFxMode = 'off' | 'subtle' | 'vivid';
@@ -236,6 +273,10 @@ export interface RealSfxEvent {
   categoryLabelTr?: string;
   filePath: string;
   fileName?: string;
+  /** v5.0.7: sfx-library/ içi göreli yol (ör. ambience/fire.mp3 veya events/thunder.mp3) */
+  relPath?: string;
+  /** v5.0.7: Tarayıcıda doğrudan dinleme için güvenli /api/sfx-preview?path=... URL'i */
+  previewUrl?: string;
   startSec: number;
   durationSec: number;
   volumeDb: number;
@@ -387,6 +428,7 @@ export interface StudioDefaults {
   alignmentModel?: string;
   customLlmBaseUrl?: string;
   customLlmModel?: string;
+  videoEncoderMode?: VideoEncoderMode;
   updatedAt?: string;
 }
 
@@ -1066,6 +1108,10 @@ export interface ProductionAuditSummary {
   };
   staleAnimations: {
     count: number;
+    /** v5.0.7: Bayat HTML animasyonu olan sahnelerin doğrudan 1-bazlı sahne numaraları (#47, #109) */
+    orderNumbers?: number[];
+    /** v5.0.7: Kısa özet etiket (ör. "2 bayat HTML (#47, #109)") */
+    summaryLabelTr?: string;
     scenes: ProductionAuditStaleAnimationEntry[];
   };
   renderedMp4?: RenderedOutputMp4Audit;
@@ -1074,7 +1120,7 @@ export interface ProductionAuditSummary {
 export interface SafeAutoFixBatchSnapshot {
   sceneIndex: number;
   orderNumber: number;
-  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
+  fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut' | 'text';
   previousHtml?: string;
   previousCustomHtmlPath?: string | null;
   previousInlineHtml?: string | null;
@@ -1101,13 +1147,20 @@ export interface SafeAutoFixBatchSnapshot {
     chapterIndex?: number;
     prevChapterStartSec?: number;
   };
+  /** v5.0.7: 0-LLM Türkçe özel isim/imla düzeltmesi için geri alma anlık görüntüsü */
+  previousTextFields?: {
+    cleanTitle?: string;
+    title?: string;
+    era?: string;
+    motionSpecData?: Record<string, string | undefined>;
+  };
   appliedDescriptionTr: string;
 }
 
 export interface ZeroClickAutoHealItem {
   sceneIndex: number;
   orderNumber: number;
-  kind: 'html' | 'sfx' | 'chapter_cut';
+  kind: 'html' | 'sfx' | 'chapter_cut' | 'text';
   detailTr: string;
 }
 
@@ -1117,6 +1170,8 @@ export interface ZeroClickAutoHealSummary {
   htmlCount: number;
   sfxCount: number;
   chapterCutCount: number;
+  /** v5.0.7: 0-LLM Türkçe özel isim/imla otomatik düzeltme sayısı */
+  textCount?: number;
   skippedLockedSfxCount: number;
   items: ZeroClickAutoHealItem[];
   previousSnapshots: SafeAutoFixBatchSnapshot[];
@@ -1132,7 +1187,7 @@ export interface QaAutoFixSafeResponse {
   fixedScenes: Array<{
     sceneIndex: number;
     orderNumber: number;
-    fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut';
+    fixKind: 'html' | 'media' | 'sfx' | 'chapter_cut' | 'text';
     category: string;
     confidence?: number;
     detailTr: string;
@@ -1211,7 +1266,10 @@ export type DirectorAction =
   | { type: 'set_ambience_audio'; value: boolean }
   | { type: 'set_micro_sfx'; value: boolean }
   | { type: 'navigate_step'; value: WizardStep }
-  | { type: 'open_modal'; value: 'script_architect' | 'quality_audit' | 'youtube_packager' };
+  | { type: 'open_modal'; value: 'script_architect' | 'quality_audit' | 'youtube_packager' }
+  | { type: 'set_sfx_default_db'; path: string; volumeDb: number; labelTr?: string }
+  | { type: 'batch_scene_sfx_db'; target: string; volumeDb: number; labelTr?: string }
+  | { type: 'batch_scene_sfx_mute'; target: string; mute: boolean; labelTr?: string };
 
 export type PacingRadarAlertCode = 'hook_slow' | 'long_static_scene' | 'monotone_streak';
 

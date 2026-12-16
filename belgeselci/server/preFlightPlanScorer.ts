@@ -18,6 +18,7 @@ import {
   detectSceneSfxVisualMismatch,
   inferPhysicalConceptFromSfxName,
 } from '../src/utils/sfxMatcher.ts';
+import { sanitizeSceneTurkishTextFields } from './turkishProperNounSanitizer.ts';
 
 export const PREFLIGHT_MIN_SCENE_DURATION_SEC = 2.5;
 export const PREFLIGHT_STOCK_CONFIDENCE_THRESHOLD = 0.78;
@@ -677,6 +678,9 @@ export function scoreAndNormalizeScenePlan<T extends PreFlightSceneInput>(
     lastCameraMotion = String(sc.cameraMotion || currentCam).trim().toLowerCase();
 
     // 5) audioVisualSfxRisk (atomic atmosphereFx + sfx alignment, honoring sfxLocked)
+    // v5.0.7: Deterministic 0-LLM Turkish proper noun / spelling guard on plan titles & motionSpec data
+    sanitizeSceneTurkishTextFields(sc, { mutate: true });
+
     let audioVisualSfxRisk = 0;
     if (sc.sfxLocked !== true) {
       const promptOnlyText = foldAscii(
@@ -686,7 +690,7 @@ export function scoreAndNormalizeScenePlan<T extends PreFlightSceneInput>(
       );
       const isDryOrStaticPrompt =
         promptOnlyText.length > 0 &&
-        /\b(?:dry|sunlit|indoor|boatmaker|carpenter|woodworker|workshop|museum|statue|parchment|scroll|tablet|office|library|clear\s+sky|desert\s+ruins)\b/.test(
+        /\b(?:dry|sunlit|indoor|boatmaker|carpenter|woodworker|workshop|museum|statue|parchment|scroll|tablet|office|library|clear\s+sky|desert\s+ruins|wheat\s+field|farmland|plow|soil)\b/.test(
           promptOnlyText
         );
       const explicitFxActive = Boolean(
@@ -702,6 +706,11 @@ export function scoreAndNormalizeScenePlan<T extends PreFlightSceneInput>(
         detectSceneSfxVisualMismatch({
           startSec: 0,
           durationSec: dur,
+          mediaType: sc.mediaType,
+          filename: typeof sc.filename === 'string' ? sc.filename : undefined,
+          sourceFile: typeof sc.sourceFile === 'string' ? sc.sourceFile : undefined,
+          candidatesUsed: Array.isArray(sc.candidatesUsed) ? (sc.candidatesUsed as never) : undefined,
+          videoClips: Array.isArray(sc.videoClips) ? (sc.videoClips as never) : undefined,
           imagePrompt: sc.imagePrompt,
           visualPrompt: sc.visualPrompt,
           visualDescription: sc.visualDescription,
@@ -725,6 +734,11 @@ export function scoreAndNormalizeScenePlan<T extends PreFlightSceneInput>(
         imagePrompt: sc.imagePrompt,
         visualPrompt: sc.visualPrompt,
         visualDescription: sc.visualDescription,
+        mediaType: sc.mediaType,
+        filename: typeof sc.filename === 'string' ? sc.filename : undefined,
+        sourceFile: typeof sc.sourceFile === 'string' ? sc.sourceFile : undefined,
+        candidatesUsed: Array.isArray(sc.candidatesUsed) ? (sc.candidatesUsed as never) : undefined,
+        videoClips: Array.isArray(sc.videoClips) ? (sc.videoClips as never) : undefined,
         atmosphereTag: sc.atmosphereTag,
         atmosphereFx: sc.atmosphereFx,
         customSfx: sc.customSfx,
@@ -749,6 +763,11 @@ export function scoreAndNormalizeScenePlan<T extends PreFlightSceneInput>(
           imagePrompt: sc.imagePrompt,
           visualPrompt: sc.visualPrompt,
           visualDescription: sc.visualDescription,
+          mediaType: sc.mediaType,
+          filename: typeof sc.filename === 'string' ? sc.filename : undefined,
+          sourceFile: typeof sc.sourceFile === 'string' ? sc.sourceFile : undefined,
+          candidatesUsed: Array.isArray(sc.candidatesUsed) ? (sc.candidatesUsed as never) : undefined,
+          videoClips: Array.isArray(sc.videoClips) ? (sc.videoClips as never) : undefined,
           atmosphereTag: sc.atmosphereTag,
           atmosphereFx: sc.atmosphereFx,
           customSfx: sc.customSfx,

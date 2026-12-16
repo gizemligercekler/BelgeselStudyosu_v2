@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Lock, LockOpen, Play, RotateCcw, Search, Square, Volume2, VolumeX, X } from 'lucide-react';
 import {
   AutoSfxPlanPreviewItem,
+  RealSfxEvent,
   SceneCustomSfxConfig,
   SfxLibraryEntryItem,
   TimelineScene,
@@ -36,6 +37,8 @@ export function dbToLevelPercent(db: number): number {
 interface SceneSfxPopoverProps {
   scene: TimelineScene;
   autoMatch?: AutoSfxPlanPreviewItem | null;
+  /** v5.0.7: Final render'da çalacak gerçek matchRealSfxForScenes olayı (Tek Gerçek Kaynak WYSIWYG) */
+  matchedRealSfx?: RealSfxEvent | null;
   libraryItems: SfxLibraryEntryItem[];
   isLoadingLibrary?: boolean;
   onEnsureLibraryLoaded?: () => void;
@@ -64,9 +67,20 @@ function getBaseFilename(relPath: string): string {
   return parts[parts.length - 1] || relPath;
 }
 
+function resolveRealSfxRelPath(ev?: RealSfxEvent | null): string | null {
+  if (!ev) return null;
+  if (ev.relPath && ev.relPath.trim()) return ev.relPath.trim();
+  const norm = String(ev.filePath || '').replace(/\\/g, '/');
+  const idx = norm.toLowerCase().lastIndexOf('/sfx-library/');
+  if (idx >= 0) return norm.slice(idx + '/sfx-library/'.length).replace(/^\/+/, '');
+  const base = ev.fileName || getBaseFilename(norm);
+  return ev.categoryId && base ? `${ev.categoryId}/${base}` : base || null;
+}
+
 export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   scene,
   autoMatch = null,
+  matchedRealSfx = null,
   libraryItems,
   isLoadingLibrary = false,
   onEnsureLibraryLoaded,
@@ -89,13 +103,17 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   const hasCustom = Boolean(scene.customSfx && scene.customSfx.path);
   const isMuted = scene.muteAutoSfx === true;
   const isSfxLocked = scene.sfxLocked === true;
+  const hasRealAuto = Boolean(matchedRealSfx && !hasCustom && !isMuted && !isSfxLocked);
   const hasAuto = Boolean(autoMatch && autoMatch.kind !== 'none');
+  const realSfxRelPath = resolveRealSfxRelPath(matchedRealSfx);
 
   const activeSfxPath = hasCustom
     ? scene.customSfx?.path?.trim() || null
-    : hasAuto
-      ? autoMatch?.relPath?.trim() || null
-      : null;
+    : hasRealAuto && realSfxRelPath
+      ? realSfxRelPath
+      : hasAuto
+        ? autoMatch?.relPath?.trim() || null
+        : null;
 
   const effectiveSavedDefaultDb =
     typeof savedUserDefaultDb === 'number' && Number.isFinite(savedUserDefaultDb)
@@ -109,7 +127,9 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
       ? effectiveSavedDefaultDb
       : hasCustom
         ? SCENE_SFX_DEFAULT_CUSTOM_DB
-        : SCENE_SFX_DEFAULT_AUTO_DB;
+        : hasRealAuto && typeof matchedRealSfx?.volumeDb === 'number' && Number.isFinite(matchedRealSfx.volumeDb)
+          ? clampSceneSfxDb(matchedRealSfx.volumeDb)
+          : SCENE_SFX_DEFAULT_AUTO_DB;
 
   useEffect(() => {
     setSaveAsFutureDefault(effectiveSavedDefaultDb !== null);
@@ -267,6 +287,12 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   const customDisplayName = hasCustom
     ? scene.customSfx?.label || getBaseFilename(scene.customSfx?.path || '')
     : '';
+  const realAutoFileName = matchedRealSfx
+    ? matchedRealSfx.fileName || getBaseFilename(matchedRealSfx.filePath)
+    : '';
+  const realAutoCategoryLabel = matchedRealSfx
+    ? matchedRealSfx.categoryLabelTr || matchedRealSfx.categoryId
+    : '';
   const autoDisplayLabel =
     autoMatch?.labelTr || autoMatch?.concept || autoMatch?.fileName || '';
 
@@ -276,31 +302,37 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     ? `${isSfxLocked ? '🔒' : '🔊'} ${customDisplayName}${volumeSuffix}`
     : isMuted
       ? `${isSfxLocked ? '🔒 ' : ''}🔇 SFX Kapalı`
-      : hasAuto
-        ? `🔊 Oto: ${autoDisplayLabel}${volumeSuffix}`
-        : '+ 🔊 SFX';
+      : hasRealAuto
+        ? `🔊 Oto: ${realAutoFileName}${volumeSuffix}`
+        : hasAuto
+          ? `🔊 Oto: ${autoDisplayLabel}${volumeSuffix}`
+          : '+ 🔊 SFX';
 
   const badgeTitle = hasCustom
     ? `Özel SFX: ${scene.customSfx?.path} (${currentVolDb} dB) — Değiştirmek veya ses seviyesini ayarlamak için tıklayın`
     : isMuted
       ? 'Bu sahnede otomatik SFX susturuldu — Düzenlemek için tıklayın'
-      : hasAuto
-        ? `Otomatik SFX: ${autoDisplayLabel} (${autoMatch?.relPath || ''}${hasExplicitVolume ? ` · ${currentVolDb} dB` : ''}) — Ses seviyesini ayarlamak, susturmak veya değiştirmek için tıklayın`
-        : 'Sahne için SFX görüntüle, ses seviyesini ayarla, sustur veya seç';
+      : hasRealAuto
+        ? `Otomatik Gerçek SFX: ${realAutoFileName} (${realAutoCategoryLabel}${matchedRealSfx?.reasonTr ? ` · ${matchedRealSfx.reasonTr}` : ''}) — Dinlemek, susturmak veya değiştirmek için tıklayın`
+        : hasAuto
+          ? `Otomatik SFX: ${autoDisplayLabel} (${autoMatch?.relPath || ''}${hasExplicitVolume ? ` · ${currentVolDb} dB` : ''}) — Ses seviyesini ayarlamak, susturmak veya değiştirmek için tıklayın`
+          : 'Sahne için SFX görüntüle, ses seviyesini ayarla, sustur veya seç';
 
   const badgeClass = hasCustom
     ? 'border-[#D99B26]/45 bg-[#D99B26]/12 text-[#FDE68A] hover:border-[#D99B26]/70 hover:bg-[#D99B26]/20'
     : isMuted
       ? 'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#E2E8F0]'
-      : hasAuto
+      : hasRealAuto || hasAuto
         ? 'border-sky-400/35 bg-sky-500/10 text-sky-200 hover:border-sky-400/60 hover:bg-sky-500/20'
         : 'border-white/[0.07] bg-transparent text-[#64748B] hover:border-white/[0.18] hover:text-[#CBD5E1]';
 
   const activePreviewPath = hasCustom
     ? scene.customSfx?.path || null
-    : hasAuto && !isMuted
-      ? autoMatch?.relPath || null
-      : null;
+    : hasRealAuto && realSfxRelPath
+      ? realSfxRelPath
+      : hasAuto && !isMuted
+        ? autoMatch?.relPath || null
+        : null;
 
   return (
     <div
@@ -344,9 +376,52 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
             </button>
           </div>
 
-          {/* 1. Automatic Expected Effect Info */}
-          <div className="mb-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/80 px-2.5 py-1.5 text-[11px]">
-            {hasAuto ? (
+          {/* 1. Automatic Expected Effect Info (Single Source of Truth WYSIWYG: matchedRealSfx + autoMatch) */}
+          <div className="mb-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/80 px-2.5 py-2 text-[11px]">
+            {hasRealAuto && matchedRealSfx ? (
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-sky-200">
+                        Otomatik Gerçek SFX
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold text-[#F1F5F9]">
+                        {realAutoFileName}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[10.5px] text-[#CBD5E1]">
+                      {realAutoCategoryLabel}
+                    </p>
+                    {matchedRealSfx.reasonTr && (
+                      <p className="mt-0.5 text-[10px] leading-snug text-[#94A3B8]">
+                        {matchedRealSfx.reasonTr}
+                      </p>
+                    )}
+                  </div>
+                  {realSfxRelPath && (
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePlay(realSfxRelPath)}
+                      title="Otomatik gerçek SFX'i seçili seviyede dinle"
+                      className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/15 px-2 text-[10.5px] font-medium text-sky-100 transition-all hover:border-sky-300/60 hover:bg-sky-500/25 active:scale-[0.98]"
+                    >
+                      {playingPath === realSfxRelPath ? (
+                        <>
+                          <Square className="h-2.5 w-2.5 fill-current" />
+                          <span>Dur</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="h-2.5 w-2.5 fill-current" />
+                          <span>Dinle</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : hasAuto ? (
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <span className="text-[#94A3B8]">Otomatik: </span>
@@ -359,7 +434,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                     type="button"
                     onClick={() => handleTogglePlay(autoMatch.relPath!)}
                     title="Otomatik eşleşen sesi seçili seviyede dinle"
-                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-1.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20"
+                    className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-1.5 text-[10px] font-medium text-sky-200 transition-all hover:bg-sky-500/20 active:scale-[0.98]"
                   >
                     {playingPath === autoMatch.relPath ? (
                       <>
@@ -383,7 +458,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                 </span>
               </span>
             ) : (
-              <span className="text-[#64748B]">Bu sahnede otomatik Event-SFX tetiklenmiyor.</span>
+              <span className="text-[#64748B]">Bu sahnede otomatik gerçek SFX tetiklenmiyor.</span>
             )}
           </div>
 
@@ -394,7 +469,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                 ? 'border-white/[0.06] bg-[#0B0F17]/50 opacity-50'
                 : hasCustom
                   ? 'border-[#D99B26]/25 bg-[#D99B26]/8'
-                  : hasAuto
+                  : hasRealAuto || hasAuto
                     ? 'border-sky-400/25 bg-sky-500/8'
                     : 'border-white/[0.08] bg-[#0B0F17]/70'
             }`}
@@ -540,14 +615,14 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
             >
               <VolumeX className="h-3 w-3 shrink-0" />
               <span>
-                {isMuted ? 'Otomatik SFX Susturuldu' : "Bu Sahnede Otomatik SFX'i Sustur"}
+                {isMuted ? '🔇 Sahne Susturuldu (Aç)' : '🔇 Bu Sahneyi Sustur'}
               </span>
             </button>
 
             {hasOverride && (
               <button
                 type="button"
-                title="Varsayılana dön (özel SFX, kilit, ses seviyesi ve susturmayı temizle)"
+                title="Otomatiğe dön (özel SFX, kilit, ses seviyesi ve susturmayı temizle)"
                 onClick={() => {
                   onChangeSceneSfx({
                     muteAutoSfx: undefined,
@@ -556,10 +631,10 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                     sfxVolumeDb: null,
                   });
                 }}
-                className="flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/[0.14] bg-white/[0.06] px-2 py-1.5 text-[11px] text-[#94A3B8] transition-all hover:border-[#D99B26]/45 hover:bg-white/[0.12] hover:text-[#FDE68A] active:scale-[0.98]"
+                className="flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/[0.14] bg-white/[0.06] px-2 py-1.5 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-[#D99B26]/45 hover:bg-white/[0.12] hover:text-[#FDE68A] active:scale-[0.98]"
               >
                 <RotateCcw className="h-3 w-3" />
-                <span>↺</span>
+                <span>Otomatiğe Dön</span>
               </button>
             )}
           </div>
@@ -752,7 +827,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                 }}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#FDE68A] active:scale-[0.98]"
               >
-                <span>↺ Varsayılana Dön</span>
+                <span>🔄 Otomatiğe Dön</span>
               </button>
             </div>
           )}

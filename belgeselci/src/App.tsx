@@ -78,8 +78,8 @@ import {
   buildHybridTimelineFromScenePlan,
   sanitizeSlugClient,
 } from './utils/sceneMediaMeta';
-import { generateAutoSfxTrack } from './utils/sfxPlanner';
-import { autoSyncSingleSceneSfx } from './utils/sfxMatcher';
+import { applySfxPatchToMatchingScenes, generateAutoSfxTrack } from './utils/sfxPlanner';
+import { autoSyncSingleSceneSfx, matchRealSfxForScenes } from './utils/sfxMatcher';
 import { notifyError, notifySuccess } from './utils/soundNotifier';
 import {
   isServerReachable,
@@ -94,10 +94,13 @@ import {
   buildProjectAudioUrl,
   clearTranscriptionCache,
   fetchActiveFinalRender,
+  fetchAutoSfxPlanPreview,
   fetchBrandStatus,
   fetchPendingMediaIntake,
   fetchServerHealth,
+  fetchSfxLibraryStatus,
   fetchStudioDefaults,
+  fetchUserSfxDefaults,
   FinalRenderJobStatus,
   initProjectFolder,
   loadProjectTimeline,
@@ -109,6 +112,7 @@ import {
   saveProjectCulturalMotifApi,
   saveProjectVisualMoodApi,
   saveStudioDefaults,
+  saveUserSfxDefault,
   SyncedTimelineSceneInfo,
   TranscribeProgress,
   transcribeAudioInChunks,
@@ -3604,6 +3608,27 @@ export default function App() {
           if (updatedScene.motionSpec && typeof updatedScene.motionSpec === 'object') {
             next.motionSpec = updatedScene.motionSpec as TimelineScene['motionSpec'];
           }
+          if (typeof updatedScene.cleanTitle === 'string') {
+            next.cleanTitle = updatedScene.cleanTitle;
+          }
+          if ('muteAutoSfx' in updatedScene) {
+            next.muteAutoSfx = updatedScene.muteAutoSfx === true ? true : undefined;
+          }
+          if ('sfxLocked' in updatedScene) {
+            next.sfxLocked = updatedScene.sfxLocked === true;
+          }
+          if ('customSfx' in updatedScene) {
+            next.customSfx =
+              updatedScene.customSfx && typeof updatedScene.customSfx === 'object'
+                ? (updatedScene.customSfx as TimelineScene['customSfx'])
+                : null;
+          }
+          if ('sfxVolumeDb' in updatedScene) {
+            next.sfxVolumeDb =
+              typeof updatedScene.sfxVolumeDb === 'number' && Number.isFinite(updatedScene.sfxVolumeDb)
+                ? updatedScene.sfxVolumeDb
+                : null;
+          }
           return next;
         })
       );
@@ -3613,13 +3638,13 @@ export default function App() {
   );
 
   const handleExecuteDirectorActions = useCallback(
-    (
+    async (
       actions: DirectorAction[]
-    ): {
+    ): Promise<{
       appliedSummaryTr: string;
       undoHandle: DirectorUndoHandle | null;
       autoCloseModal?: boolean;
-    } => {
+    }> => {
       const prevDefaultsSnapshot: Partial<StudioDefaults> = {
         chapterPauseSec: studioDefaults.chapterPauseSec ?? 3,
         atmosphereFxMode: studioDefaults.atmosphereFxMode ?? 'subtle',
@@ -3632,10 +3657,101 @@ export default function App() {
       const prevScriptOpen = scriptArchitectOpen;
       const prevQaOpen = directorQaModalOpen;
       const prevYoutubePackagerOpen = youtubePackagerOpen;
+      const prevScenesSnapshot = scenes.map((sc) => ({
+        ...sc,
+        customSfx: sc.customSfx ? { ...sc.customSfx } : sc.customSfx,
+      }));
 
       const defaultsPatch: Partial<StudioDefaults> = {};
       const summaries: string[] = [];
       let shouldAutoClose = false;
+      const savedSfxDefaultRollbacks: Array<{ path: string; prevDb: number | null }> = [];
+      let workingScenes = scenes;
+      let scenesMutated = false;
+
+      const needsSceneBatch = actions.some(
+        (a) => a.type === 'batch_scene_sfx_db' || a.type === 'batch_scene_sfx_mute'
+      );
+      let cachedAutoMatchByKey: Record<string, import('./types/editor').AutoSfxPlanPreviewItem> | null =
+        null;
+      let cachedMatchedRealEvents: import('./types/editor').RealSfxEvent[] = [];
+      if (needsSceneBatch && workingScenes.length > 0) {
+        const [autoPlan, sfxLibStatus] = await Promise.all([
+          fetchAutoSfxPlanPreview(workingScenes).catch(() => []),
+          fetchSfxLibraryStatus().catch(() => null),
+        ]);
+        cachedAutoMatchByKey = {};
+        for (const item of autoPlan) {
+          if (item.sceneId) cachedAutoMatchByKey[item.sceneId] = item;
+          if (typeof item.orderNumber === 'number') {
+            cachedAutoMatchByKey[`order:${item.orderNumber}`] = item;
+          }
+        }
+        if (sfxLibStatus && Array.isArray(sfxLibStatus.categories)) {
+          cachedMatchedRealEvents = matchRealSfxForScenes(workingScenes, sfxLibStatus.categories, {
+            userDefaults: sfxLibStatus.userDefaults,
+          });
+          // Enrich autoMatchByKey with matched real SFX so batch commands hit realSfxConfig scenes too
+          for (const ev of cachedMatchedRealEvents) {
+            const sc = workingScenes[ev.sceneIndex];
+            if (!sc) continue;
+            const rel = ev.relPath || `${ev.categoryId}/${ev.fileName || ''}`;
+            const syntheticItem: import('./types/editor').AutoSfxPlanPreviewItem = {
+              sceneIndex: ev.sceneIndex,
+              sceneId: sc.id,
+              orderNumber: sc.orderNumber,
+              kind: 'event_sfx',
+              concept: ev.categoryId,
+              labelTr: ev.categoryLabelTr || ev.categoryId,
+              relPath: rel,
+              fileName: ev.fileName,
+              defaultVolumeDb: ev.volumeDb,
+            };
+            if (!cachedAutoMatchByKey[sc.id]) cachedAutoMatchByKey[sc.id] = syntheticItem;
+            if (!cachedAutoMatchByKey[`order:${sc.orderNumber}`]) {
+              cachedAutoMatchByKey[`order:${sc.orderNumber}`] = syntheticItem;
+            }
+          }
+        }
+      }
+
+      const normTarget = (raw: string) =>
+        String(raw || '')
+          .trim()
+          .replace(/\\/g, '/')
+          .replace(/^\/+/, '')
+          .toLowerCase();
+
+      const resolveSceneMatchesTarget = (
+        sc: TimelineScene,
+        idx: number,
+        targetToken: string
+      ): boolean => {
+        const nt = normTarget(targetToken);
+        const tBase = nt.split('/').pop() || nt;
+        const tStem = tBase.replace(/\.[^.]+$/, '');
+        const candidates: string[] = [];
+        if (sc.customSfx?.path) candidates.push(normTarget(sc.customSfx.path));
+        const am =
+          cachedAutoMatchByKey?.[sc.id] || cachedAutoMatchByKey?.[`order:${sc.orderNumber}`];
+        if (am?.relPath) candidates.push(normTarget(am.relPath));
+        if (am?.concept) candidates.push(normTarget(am.concept));
+        const rm = cachedMatchedRealEvents.find((ev) => ev.sceneIndex === idx);
+        if (rm?.relPath) candidates.push(normTarget(rm.relPath));
+        if (rm?.categoryId) candidates.push(normTarget(rm.categoryId));
+
+        return candidates.some((c) => {
+          if (!c) return false;
+          if (c === nt) return true;
+          const cBase = c.split('/').pop() || c;
+          const cStem = cBase.replace(/\.[^.]+$/, '');
+          if (cBase === tBase) return true;
+          if (tStem.length >= 3 && (cStem === tStem || cStem.includes(tStem) || c.includes(tStem))) {
+            return true;
+          }
+          return false;
+        });
+      };
 
       for (const action of actions) {
         switch (action.type) {
@@ -3672,6 +3788,123 @@ export default function App() {
               action.value ? 'Geçiş Micro-SFX sesleri açıldı' : 'Geçiş Micro-SFX sesleri kapatıldı'
             );
             break;
+          case 'set_sfx_default_db': {
+            const prevDefaults = await fetchUserSfxDefaults().catch(() => ({} as Record<string, number>));
+            const prevVal =
+              typeof prevDefaults[action.path] === 'number' ? prevDefaults[action.path] : null;
+            const saved = await saveUserSfxDefault(action.path, action.volumeDb);
+            savedSfxDefaultRollbacks.push({ path: action.path, prevDb: prevVal });
+            window.dispatchEvent(
+              new CustomEvent('belgesel:sfx-defaults-changed', {
+                detail: saved.defaults,
+              })
+            );
+            summaries.push(
+              `SFX varsayılanı kaydedildi: ${action.path} → ${action.volumeDb} dB`
+            );
+            break;
+          }
+          case 'batch_scene_sfx_db': {
+            if (workingScenes.length === 0) {
+              summaries.push('Aktif projede sahne bulunmadığı için toplu SFX dB uygulanamadı');
+              break;
+            }
+            // First try exact v5.0.1 atomic batch helper
+            const direct = applySfxPatchToMatchingScenes({
+              scenes: workingScenes,
+              autoMatchByKey: cachedAutoMatchByKey || {},
+              targetSfxPath: action.target,
+              volumeDb: action.volumeDb,
+            });
+            if (direct.matchedCount > 0) {
+              workingScenes = direct.scenes;
+              scenesMutated = true;
+              summaries.push(
+                `${direct.matchedCount} sahnede "${action.target}" SFX sesi ${action.volumeDb} dB yapıldı`
+              );
+            } else {
+              let count = 0;
+              const clampedDb = Math.max(-40, Math.min(0, Math.round(action.volumeDb)));
+              workingScenes = workingScenes.map((sc, idx) => {
+                if (!resolveSceneMatchesTarget(sc, idx, action.target)) return sc;
+                count += 1;
+                return {
+                  ...sc,
+                  muteAutoSfx: undefined,
+                  sfxVolumeDb: clampedDb,
+                  sfxLocked: true,
+                  ...(sc.customSfx?.path
+                    ? { customSfx: { ...sc.customSfx, volumeDb: clampedDb } }
+                    : {}),
+                };
+              });
+              if (count > 0) {
+                scenesMutated = true;
+                summaries.push(
+                  `${count} sahnede "${action.target}" SFX sesi ${clampedDb} dB yapıldı`
+                );
+              } else {
+                summaries.push(
+                  `Aktif projede "${action.target}" ile eşleşen sahne SFX'i bulunamadı`
+                );
+              }
+            }
+            break;
+          }
+          case 'batch_scene_sfx_mute': {
+            if (workingScenes.length === 0) {
+              summaries.push('Aktif projede sahne bulunmadığı için toplu SFX susturma uygulanamadı');
+              break;
+            }
+            const direct =
+              action.mute
+                ? applySfxPatchToMatchingScenes({
+                    scenes: workingScenes,
+                    autoMatchByKey: cachedAutoMatchByKey || {},
+                    targetSfxPath: action.target,
+                    muteAutoSfx: true,
+                  })
+                : { scenes: workingScenes, matchedCount: 0, matchedIndices: [] };
+            if (action.mute && direct.matchedCount > 0) {
+              workingScenes = direct.scenes;
+              scenesMutated = true;
+              summaries.push(
+                `${direct.matchedCount} sahnede "${action.target}" SFX sesi susturuldu`
+              );
+            } else {
+              let count = 0;
+              workingScenes = workingScenes.map((sc, idx) => {
+                if (!resolveSceneMatchesTarget(sc, idx, action.target)) return sc;
+                count += 1;
+                if (action.mute) {
+                  return {
+                    ...sc,
+                    muteAutoSfx: true,
+                    customSfx: null,
+                    sfxLocked: true,
+                  };
+                }
+                return {
+                  ...sc,
+                  muteAutoSfx: false,
+                  sfxLocked: false,
+                };
+              });
+              if (count > 0) {
+                scenesMutated = true;
+                summaries.push(
+                  action.mute
+                    ? `${count} sahnede "${action.target}" SFX sesi susturuldu`
+                    : `${count} sahnede "${action.target}" SFX sesi açıldı`
+                );
+              } else {
+                summaries.push(
+                  `Aktif projede "${action.target}" ile eşleşen sahne SFX'i bulunamadı`
+                );
+              }
+            }
+            break;
+          }
           case 'navigate_step': {
             const allowed =
               action.value === 1 ||
@@ -3712,6 +3945,10 @@ export default function App() {
         }
       }
 
+      if (scenesMutated) {
+        setScenes(workingScenes);
+      }
+
       if (Object.keys(defaultsPatch).length > 0) {
         scheduleSaveStudioDefaults(defaultsPatch);
       }
@@ -3722,6 +3959,20 @@ export default function App() {
         restore: () => {
           if (Object.keys(defaultsPatch).length > 0) {
             scheduleSaveStudioDefaults(prevDefaultsSnapshot);
+          }
+          if (scenesMutated) {
+            setScenes(prevScenesSnapshot);
+          }
+          for (const rb of savedSfxDefaultRollbacks) {
+            void saveUserSfxDefault(rb.path, rb.prevDb)
+              .then((saved) => {
+                window.dispatchEvent(
+                  new CustomEvent('belgesel:sfx-defaults-changed', {
+                    detail: saved.defaults,
+                  })
+                );
+              })
+              .catch(() => undefined);
           }
           setActiveView(prevView);
           setActiveStep(prevStep);
@@ -3743,6 +3994,7 @@ export default function App() {
       canAccessStep2,
       canAccessStep3,
       directorQaModalOpen,
+      scenes,
       scheduleSaveStudioDefaults,
       scriptArchitectOpen,
       studioDefaults.ambienceAudioEnabled,

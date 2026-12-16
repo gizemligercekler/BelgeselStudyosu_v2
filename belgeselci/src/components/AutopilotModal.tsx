@@ -415,7 +415,9 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       const sfxStatus = sfxStatusOverride ?? sfxLibraryCacheRef.current;
       let realSfxConfig: RealSfxConfig | undefined;
       if (studioFlow.enableRealSfx !== false && sfxStatus && sfxStatus.readyCategories > 0) {
-        const events = matchRealSfxForScenes(scenesOverride, sfxStatus.categories);
+        const events = matchRealSfxForScenes(scenesOverride, sfxStatus.categories, {
+          userDefaults: sfxStatus.userDefaults,
+        });
         if (events.length > 0) {
           realSfxConfig = {
             enabled: true,

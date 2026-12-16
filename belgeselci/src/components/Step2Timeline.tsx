@@ -71,12 +71,15 @@ import {
   MOTION_THEMES,
   MotionThemeId,
   AutoSfxPlanPreviewItem,
+  ProjectAnimationsFingerprintResponse,
+  RealSfxEvent,
   resolveCulturalMotif,
   resolveMotionTheme,
   SceneCustomSfxConfig,
   SceneMediaType,
   SceneMotionSpec,
   SfxEvent,
+  SfxLibraryCategoryStatus,
   SfxLibraryEntryItem,
   StockMediaCandidate,
   QualityAuditReport,
@@ -128,6 +131,7 @@ import {
   motionSceneNeedsAiBackdrop,
   SCENE_MEDIA_TYPE_META,
 } from '../utils/sceneMediaMeta';
+import { matchRealSfxForScenes } from '../utils/sfxMatcher';
 import {
   AiStudioBotImagePlatform,
   AiStudioBotJobState,
@@ -135,11 +139,14 @@ import {
   AiStudioBotVideoModel,
   AutoClassifyMediaIntakeResponse,
   autoFillProjectStock,
+  buildProjectAudioUrl,
   cancelMotionBatchRender,
   fetchAiStudioBotStatus,
   fetchAutoSfxPlanPreview,
+  fetchProjectAnimationsFingerprintStatus,
   fetchQualityAuditState,
   fetchSfxLibraryItems,
+  fetchSfxLibraryStatus,
   fetchUserSfxDefaults,
   fillMissingAiScenesFromArchive,
   fillShortVideoMultiClips,
@@ -195,6 +202,7 @@ import { MotionEditorDrawer } from './MotionEditorDrawer';
 import { RetouchModalTab, VisualTextRetouchModal } from './VisualTextRetouchModal';
 import { QualityAuditModal } from './QualityAuditModal';
 import { OmniVideoDirectorModal } from './OmniVideoDirectorModal';
+import { LiveDocumentaryPlayerModal } from './LiveDocumentaryPlayerModal';
 import { SceneSfxPopover } from './SceneSfxPopover';
 import {
   applySfxPatchToMatchingScenes,
@@ -696,31 +704,89 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [isLoadingSfxLibrary, setIsLoadingSfxLibrary] = useState(false);
   const sfxLibraryLoadedRef = useRef(false);
   const [autoSfxPreviewMap, setAutoSfxPreviewMap] = useState<Record<string, AutoSfxPlanPreviewItem>>({});
+  const [realSfxCategories, setRealSfxCategories] = useState<SfxLibraryCategoryStatus[]>([]);
   const [onlySfxScenes, setOnlySfxScenes] = useState(false);
   const highlightTimerRef = useRef<number | null>(null);
 
+  useEffect(() => {
+    let cancelled = false;
+    const reloadSfxStatus = () => {
+      void fetchSfxLibraryStatus()
+        .then((res) => {
+          if (cancelled) return;
+          if (Array.isArray(res?.categories)) {
+            setRealSfxCategories(res.categories);
+          }
+          if (res?.userDefaults && typeof res.userDefaults === 'object') {
+            setUserSfxDefaults(res.userDefaults);
+          }
+        })
+        .catch(() => undefined);
+    };
+    reloadSfxStatus();
+
+    const handleSfxDefaultsChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ userDefaults?: Record<string, number> }>).detail;
+      if (detail?.userDefaults && typeof detail.userDefaults === 'object') {
+        setUserSfxDefaults(detail.userDefaults);
+      } else {
+        void fetchUserSfxDefaults()
+          .then((defaults) => {
+            if (!cancelled && defaults && typeof defaults === 'object') {
+              setUserSfxDefaults(defaults);
+            }
+          })
+          .catch(() => undefined);
+      }
+      reloadSfxStatus();
+    };
+    window.addEventListener('belgesel:sfx-defaults-changed', handleSfxDefaultsChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('belgesel:sfx-defaults-changed', handleSfxDefaultsChanged);
+    };
+  }, []);
+
+  // v5.0.8 Single Source of Truth: live-compute the exact realSfxConfig events that Step3Export/render_v2 will mix (respecting user_sfx_defaults)
+  const matchedRealSfxBySceneIndex = useMemo(() => {
+    const map = new Map<number, RealSfxEvent>();
+    if (realSfxCategories.length === 0 || scenes.length === 0) return map;
+    const events = matchRealSfxForScenes(scenes, realSfxCategories, {
+      userDefaults: userSfxDefaults,
+    });
+    for (const ev of events) {
+      if (typeof ev.sceneIndex === 'number') {
+        map.set(ev.sceneIndex, ev);
+      }
+    }
+    return map;
+  }, [scenes, realSfxCategories, userSfxDefaults]);
+
   const isSfxRelatedScene = useCallback(
-    (sc: TimelineScene) => {
+    (sc: TimelineScene, sceneIdx?: number) => {
       if (sc.muteAutoSfx === true) return true;
       if (sc.customSfx && typeof sc.customSfx.path === 'string' && sc.customSfx.path.trim()) {
+        return true;
+      }
+      if (typeof sceneIdx === 'number' && matchedRealSfxBySceneIndex.has(sceneIdx)) {
         return true;
       }
       const autoMatch =
         autoSfxPreviewMap[sc.id] || autoSfxPreviewMap[`order:${sc.orderNumber}`] || null;
       return Boolean(autoMatch && autoMatch.kind !== 'none');
     },
-    [autoSfxPreviewMap]
+    [autoSfxPreviewMap, matchedRealSfxBySceneIndex]
   );
 
   const sfxRelatedScenesCount = useMemo(
-    () => scenes.filter((sc) => isSfxRelatedScene(sc)).length,
+    () => scenes.filter((sc, idx) => isSfxRelatedScene(sc, idx)).length,
     [scenes, isSfxRelatedScene]
   );
 
   const displayedSceneEntries = useMemo(() => {
     const allEntries = scenes.map((scene, idx) => ({ scene, idx }));
     if (!onlySfxScenes) return allEntries;
-    return allEntries.filter(({ scene }) => isSfxRelatedScene(scene));
+    return allEntries.filter(({ scene, idx }) => isSfxRelatedScene(scene, idx));
   }, [scenes, onlySfxScenes, isSfxRelatedScene]);
 
   const ensureSfxLibraryLoaded = useCallback(() => {
@@ -983,6 +1049,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   );
   const [resyncProgressMsg, setResyncProgressMsg] = useState<string | null>(null);
   const [staleMotionIdsAfterResync, setStaleMotionIdsAfterResync] = useState<string[]>([]);
+  const [animFingerprintStatus, setAnimFingerprintStatus] =
+    useState<ProjectAnimationsFingerprintResponse | null>(null);
+  const [isCheckingAnimFingerprint, setIsCheckingAnimFingerprint] = useState(false);
+  const [livePlayerOpen, setLivePlayerOpen] = useState(false);
+  const [livePlayerInitialSceneIdx, setLivePlayerInitialSceneIdx] = useState<number>(0);
 
   // Map filename & orderNumber -> objectUrl for instant preview lookup (supports both exact filename and numbered hybrid AI images)
   const { imageUrlByFilename, imageUrlByOrderNumber } = useMemo(() => {
@@ -2323,9 +2394,100 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           }
         }
       }
+      if (job.projectSlug) {
+        void fetchProjectAnimationsFingerprintStatus(job.projectSlug)
+          .then((fp) => {
+            setAnimFingerprintStatus(fp);
+          })
+          .catch(() => undefined);
+      }
     },
     [applyRenderedScenesFromBatchJob, clearMotionBatchPolling]
   );
+
+  // v5.0.8: Cryptographic animation fingerprint watch (strictly excludes SFX/subtitles/BGM changes)
+  const motionFingerprintWatchKey = useMemo(() => {
+    const slug = projectSlug.trim();
+    if (!slug) return '';
+    const motionDigest = scenes
+      .filter((sc) => resolveSceneMediaType(sc) === 'motion_graphic')
+      .map((sc) => {
+        const dur =
+          typeof sc.renderDurationSec === 'number' && Number.isFinite(sc.renderDurationSec)
+            ? sc.renderDurationSec
+            : sc.durationSec;
+        return [
+          sc.id,
+          sc.status || '',
+          sc.motionSpec?.template || '',
+          sc.motionSpec?.renderedPath || '',
+          sc.motionSpec?.customHtmlPath || '',
+          getMotionBackdropImagePath(sc.motionSpec) || '',
+          sc.filename || '',
+          Math.round((Number(dur) || 0) * 20),
+          sc.cleanTitle || '',
+          sc.era || '',
+          sc.atmosphereTag || '',
+          sc.lightingMood || '',
+          JSON.stringify(sc.motionSpec?.data ?? null),
+        ].join('|');
+      })
+      .join(';;');
+    return `${slug}::${effectiveMotionThemeId}::${effectiveVisualMoodPreset}::${activeCulturalMotifMeta.id}::${atmosphereFxMode}::${mediaCacheBust}::${motionDigest}`;
+  }, [
+    projectSlug,
+    scenes,
+    effectiveMotionThemeId,
+    effectiveVisualMoodPreset,
+    activeCulturalMotifMeta.id,
+    atmosphereFxMode,
+    mediaCacheBust,
+  ]);
+
+  const refreshAnimFingerprintStatus = useCallback(async () => {
+    const slug = projectSlug.trim();
+    if (!slug || motionScenesStats.totalMotion === 0) {
+      setAnimFingerprintStatus(null);
+      return;
+    }
+    setIsCheckingAnimFingerprint(true);
+    try {
+      const fp = await fetchProjectAnimationsFingerprintStatus(slug);
+      setAnimFingerprintStatus(fp);
+    } catch {
+      // Keep prior state on transient network hiccup
+    } finally {
+      setIsCheckingAnimFingerprint(false);
+    }
+  }, [projectSlug, motionScenesStats.totalMotion]);
+
+  useEffect(() => {
+    const slug = projectSlug.trim();
+    if (!slug || motionScenesStats.totalMotion === 0) {
+      setAnimFingerprintStatus(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setIsCheckingAnimFingerprint(true);
+      void fetchProjectAnimationsFingerprintStatus(slug)
+        .then((fp) => {
+          if (!cancelled) {
+            setAnimFingerprintStatus(fp);
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (!cancelled) {
+            setIsCheckingAnimFingerprint(false);
+          }
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [motionFingerprintWatchKey, projectSlug, motionScenesStats.totalMotion]);
 
   const startMotionBatchPolling = useCallback(
     (slug: string) => {
@@ -2694,8 +2856,64 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       });
       setMediaCacheBust(Date.now());
       seekTo(scene.startSec, false);
+      void refreshAnimFingerprintStatus();
     } finally {
       setRenderingMotionSceneId(null);
+    }
+  };
+
+  // v5.0.8: Explicit Force-All Animation Re-render (3x parallel) without window.confirm friction
+  const handleForceRefreshAllMotionGraphics = async () => {
+    if (isRenderingAllMotion || renderingMotionSceneId || motionScenesStats.totalMotion === 0) return;
+    setIsRenderingAllMotion(true);
+    setIsStoppingAllMotion(false);
+    setMotionRenderProgress(null);
+    setMotionBanner(null);
+    try {
+      const slug = projectSlug || (await onEnsureProjectSlug());
+      const freshPayload = buildCurrentTimelinePayload(latestScenesForMotionRef.current);
+      const totalMotion = motionScenesStats.totalMotion;
+      const initialConcurrency = Math.min(DEFAULT_MOTION_RENDER_CONCURRENCY, Math.max(1, totalMotion));
+      setMotionRenderProgress({
+        current: 0,
+        total: totalMotion,
+        sceneTitle: `${initialConcurrency} paralel sunucu işçisi başlatılıyor...`,
+        completed: 0,
+        failed: 0,
+        concurrency: initialConcurrency,
+        etaSeconds: null,
+        counterLabel: formatParallelRenderCounter(0, totalMotion, initialConcurrency),
+      });
+      const res = await startMotionBatchRender(
+        slug,
+        {
+          timeline: freshPayload,
+          force: true,
+        },
+        editorSettings
+      );
+      setStaleMotionIdsAfterResync([]);
+      if (!res.alreadyRunning) {
+        appliedMotionBatchKeysRef.current.clear();
+        motionBatchFinalizedRunRef.current = null;
+      }
+      applyRenderedScenesFromBatchJob(res.job);
+      if (res.job.status === 'running') {
+        syncMotionBatchProgressUi(res.job);
+        startMotionBatchPolling(slug);
+      } else {
+        finalizeMotionBatchJobUi(res.job, { notify: true });
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Tüm animasyonlar yeniden render edilemedi.';
+      setMotionBanner({ kind: 'error', message: msg });
+      notifyError('Animasyon render hatası', msg);
+      clearMotionBatchPolling();
+      motionBatchActiveSlugRef.current = null;
+      setIsRenderingAllMotion(false);
+      setIsStoppingAllMotion(false);
+      setMotionRenderProgress(null);
     }
   };
 
@@ -3521,7 +3739,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       const normalizedPatch: Partial<TimelineScene> = { ...patch };
       if ('sfxVolumeDb' in patch) {
         if (typeof patch.sfxVolumeDb === 'number' && Number.isFinite(patch.sfxVolumeDb)) {
-          normalizedPatch.sfxVolumeDb = Math.max(-30, Math.min(-4, Math.round(patch.sfxVolumeDb)));
+          normalizedPatch.sfxVolumeDb = Math.max(-40, Math.min(0, Math.round(patch.sfxVolumeDb)));
         } else {
           normalizedPatch.sfxVolumeDb = null;
         }
@@ -3529,7 +3747,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       if (normalizedPatch.customSfx && typeof normalizedPatch.customSfx.volumeDb === 'number') {
         normalizedPatch.customSfx = {
           ...normalizedPatch.customSfx,
-          volumeDb: Math.max(-30, Math.min(-4, Math.round(normalizedPatch.customSfx.volumeDb))),
+          volumeDb: Math.max(-40, Math.min(0, Math.round(normalizedPatch.customSfx.volumeDb))),
         };
       }
 
@@ -3594,7 +3812,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         if (volumeDb === null) {
           delete next[cleanPath];
         } else {
-          next[cleanPath] = Math.max(-30, Math.min(-4, Math.round(volumeDb)));
+          next[cleanPath] = Math.max(-40, Math.min(0, Math.round(volumeDb)));
         }
         return next;
       });
@@ -3602,6 +3820,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         .then((res) => {
           if (res?.defaults && typeof res.defaults === 'object') {
             setUserSfxDefaults(res.defaults);
+            window.dispatchEvent(
+              new CustomEvent('belgesel:sfx-defaults-changed', {
+                detail: { userDefaults: res.defaults },
+              })
+            );
           }
         })
         .catch(() => undefined);
@@ -4319,6 +4542,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               </div>
             )}
 
+            {/* v5.0.8: Canlı Tam-Belgesel Önizleme (0 sn Render) */}
+            <button
+              type="button"
+              disabled={scenes.length === 0}
+              onClick={() => {
+                setLivePlayerInitialSceneIdx(Math.max(0, activeIdx));
+                setLivePlayerOpen(true);
+              }}
+              title="Final render beklemeden ses, müzik, SFX, animasyon ve altyazıları canlı izle (0 sn)"
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition-colors hover:border-emerald-300/70 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Play className="h-3.5 w-3.5 fill-current text-emerald-300" />
+              <span>Belgeseli Canlı İzle (0 sn)</span>
+            </button>
+
             {/* Single Categorized 🧰 Araçlar ▾ Dropdown Menu */}
             <div ref={toolsMenuRef} className="relative">
               <button
@@ -4614,79 +4852,145 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             </button>
           )}
 
-          {/* 2. 🎬 Animasyonları Render Et (highlighted only when missing/stale, subtle when all ready) */}
+          {/* 2. ⚡ Akıllı Animasyon Tazeleme (Kriptografik Değişiklik Tespiti · 2 Net Seçenek) */}
           {(() => {
-            const staleCount = staleMotionIdsAfterResync.length;
-            const pendingCount = motionScenesStats.missingMotion;
-            const needsRender = pendingCount > 0 || staleCount > 0;
-            const allMotionReady = motionScenesStats.totalMotion > 0 && !needsRender;
+            const totalMotion = motionScenesStats.totalMotion;
+            const fpChangedScenes =
+              animFingerprintStatus && animFingerprintStatus.projectSlug === projectSlug.trim()
+                ? animFingerprintStatus.scenes.filter((s) => s.needsRefresh)
+                : [];
+            const changedIdSet = new Set<string>(staleMotionIdsAfterResync);
+            for (const s of fpChangedScenes) {
+              changedIdSet.add(s.sceneId);
+            }
+            const changedIds = Array.from(changedIdSet);
+            const fallbackMissingCount = motionScenesStats.missingMotion;
+            const changedCount =
+              changedIds.length > 0
+                ? changedIds.length
+                : !animFingerprintStatus
+                  ? fallbackMissingCount
+                  : 0;
+            const hasChanges = changedCount > 0;
+            const allMotionReady = totalMotion > 0 && !hasChanges;
 
-            return (
-              <button
-                type="button"
-                disabled={
-                  Boolean(renderingMotionSceneId) ||
-                  (motionScenesStats.totalMotion === 0 && !isRenderingAllMotion)
-                }
-                onClick={() => {
-                  if (isRenderingAllMotion) {
-                    void handleStopAllMotionRender();
-                  } else if (staleCount > 0 && pendingCount === 0) {
-                    void handleRenderStaleMotionScenes(staleMotionIdsAfterResync);
-                  } else {
-                    void handleRenderAllMotionGraphics();
-                  }
-                }}
-                className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                  isRenderingAllMotion
-                    ? 'border-violet-400/55 bg-violet-500/20 text-violet-100 hover:bg-violet-500/30'
-                    : needsRender
-                      ? 'border-violet-400/50 bg-violet-500/15 text-violet-100 hover:border-violet-300/70 hover:bg-violet-500/25'
-                      : 'border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1] hover:border-white/[0.22] hover:text-[#F1F5F9]'
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  {isRenderingAllMotion ? (
+            const reasonSummary = fpChangedScenes
+              .slice(0, 4)
+              .map(
+                (s) =>
+                  `#${s.orderNumber} ${s.reasonsTr[0] || 'Değişti'}`
+              )
+              .join(' · ');
+            const overflowNote =
+              fpChangedScenes.length > 4 ? ` (+${fpChangedScenes.length - 4})` : '';
+            const hoverTooltip =
+              fpChangedScenes.length > 0
+                ? `${reasonSummary}${overflowNote}`
+                : allMotionReady
+                  ? 'Tüm animasyonların SHA-256 parmak izi güncel (SFX/altyazı/BGM değişiklikleri animasyonu gereksiz yere tetiklemez).'
+                  : 'Değişen veya eksik animasyonları 3× paralel tazeler.';
+
+            if (isRenderingAllMotion) {
+              return (
+                <button
+                  type="button"
+                  onClick={() => void handleStopAllMotionRender()}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-violet-400/55 bg-violet-500/20 px-3.5 py-2.5 text-left text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-300" />
-                  ) : (
-                    <Wand2
-                      className={`h-4 w-4 shrink-0 ${
-                        needsRender
-                          ? 'text-violet-300'
-                          : allMotionReady
-                            ? 'text-emerald-400'
-                            : 'text-[#64748B]'
-                      }`}
-                    />
-                  )}
-                  <span className="truncate">
-                    {isRenderingAllMotion
-                      ? motionRenderProgress?.counterLabel || 'Render Ediliyor...'
-                      : allMotionReady
-                        ? 'Animasyonlar Hazır'
-                        : '🎬 Animasyonları Render Et'}
+                    <span className="truncate">
+                      {motionRenderProgress?.counterLabel || 'Render Ediliyor...'}
+                    </span>
                   </span>
-                </span>
-                {isRenderingAllMotion ? (
                   <span className="shrink-0 rounded-full bg-rose-500/25 px-2 py-0.5 text-[10px] font-bold text-rose-200">
                     Durdur
                   </span>
-                ) : staleCount > 0 ? (
-                  <span className="shrink-0 rounded-full bg-amber-500/25 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-200">
-                    {staleCount} bayat
-                  </span>
-                ) : pendingCount > 0 ? (
-                  <span className="shrink-0 rounded-full bg-violet-500/30 px-2 py-0.5 font-mono text-[10px] font-bold text-violet-100">
-                    {pendingCount} eksik
-                  </span>
-                ) : allMotionReady ? (
-                  <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-                    ✓ {motionScenesStats.totalMotion}
-                  </span>
-                ) : (
-                  <span className="shrink-0 font-mono text-[10px] text-[#64748B]">0</span>
+                </button>
+              );
+            }
+
+            return (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-stretch gap-1.5">
+                  <button
+                    type="button"
+                    disabled={
+                      Boolean(renderingMotionSceneId) ||
+                      totalMotion === 0
+                    }
+                    title={hoverTooltip}
+                    onClick={() => {
+                      if (changedIds.length > 0) {
+                        void handleRenderStaleMotionScenes(changedIds);
+                      } else if (fallbackMissingCount > 0 && !animFingerprintStatus) {
+                        void handleRenderAllMotionGraphics();
+                      } else {
+                        void refreshAnimFingerprintStatus().then(() => {
+                          setMotionBanner({
+                            kind: 'success',
+                            message: `✅ Animasyonlar güncel (0/${totalMotion}) — değişiklik tespit edilmedi.`,
+                          });
+                        });
+                      }
+                    }}
+                    className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      hasChanges
+                        ? 'border-violet-400/50 bg-violet-500/15 text-violet-100 hover:border-violet-300/70 hover:bg-violet-500/25'
+                        : allMotionReady
+                          ? 'border-emerald-500/35 bg-emerald-950/25 text-emerald-100 hover:border-emerald-400/55 hover:bg-emerald-950/40'
+                          : 'border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1]'
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {isCheckingAnimFingerprint ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-300" />
+                      ) : hasChanges ? (
+                        <Zap className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                      ) : (
+                        <Check
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            allMotionReady ? 'text-emerald-400' : 'text-[#64748B]'
+                          }`}
+                        />
+                      )}
+                      <span className="truncate">
+                        {totalMotion === 0
+                          ? 'Animasyon Yok (0)'
+                          : hasChanges
+                            ? `⚡ Değişenleri Tazele (${changedCount}/${totalMotion})`
+                            : `✅ Animasyonlar Güncel (0/${totalMotion})`}
+                      </span>
+                    </span>
+                  </button>
+
+                  {totalMotion > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(renderingMotionSceneId)}
+                      onClick={() => void handleForceRefreshAllMotionGraphics()}
+                      title={`Tüm ${totalMotion} animasyonu sıfırdan 3× paralel yeniden render et`}
+                      className="flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.12] bg-[#0B0F17] px-2.5 py-2 text-[11px] font-semibold text-[#CBD5E1] transition-colors hover:border-violet-400/50 hover:bg-violet-500/15 hover:text-violet-100 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Wand2 className="h-3.5 w-3.5 text-violet-300" />
+                      <span className="hidden xl:inline">Tümünü Tazele</span>
+                      <span className="font-mono text-[10px] text-[#94A3B8]">
+                        ({totalMotion}/{totalMotion})
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                {fpChangedScenes.length > 0 && (
+                  <p
+                    className="truncate px-0.5 text-[10px] text-amber-200/85"
+                    title={hoverTooltip}
+                  >
+                    {reasonSummary}
+                    {overflowNote}
+                  </p>
                 )}
-              </button>
+              </div>
             );
           })()}
 
@@ -6159,7 +6463,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             autoSfxPreviewMap[scene.id] ||
                             autoSfxPreviewMap[`order:${scene.orderNumber}`] ||
                             null;
-                          const effSfxPath = resolveEffectiveSceneSfxPath(scene, sceneAutoMatch);
+                          const sceneMatchedRealSfx = matchedRealSfxBySceneIndex.get(idx) ?? null;
+                          const effSfxPath =
+                            resolveEffectiveSceneSfxPath(scene, sceneAutoMatch) ||
+                            sceneMatchedRealSfx?.relPath ||
+                            null;
                           const matchingCount = effSfxPath
                             ? countScenesSharingSfx(scenes, autoSfxPreviewMap, effSfxPath)
                             : 0;
@@ -6170,6 +6478,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             <SceneSfxPopover
                               scene={scene}
                               autoMatch={sceneAutoMatch}
+                              matchedRealSfx={sceneMatchedRealSfx}
                               libraryItems={sfxLibraryItems}
                               isLoadingLibrary={isLoadingSfxLibrary}
                               onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
@@ -7695,6 +8004,44 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         isAiBotActive={isAiBotActive}
         onEnsureProjectSlug={onEnsureProjectSlug}
         onStartOmniVideoBot={handleStartOmniVideoBot}
+      />
+
+      <LiveDocumentaryPlayerModal
+        isOpen={livePlayerOpen}
+        onClose={() => setLivePlayerOpen(false)}
+        projectSlug={projectSlug || null}
+        projectTitle={
+          projectSlug
+            ? projectSlug.replace(/[_-]+/g, ' ')
+            : audioFileName.replace(/\.[^.]+$/, '') || 'Belgesel Projesi'
+        }
+        audioUrl={audioObjectUrl || (projectSlug ? buildProjectAudioUrl(projectSlug) : null)}
+        totalDurationSec={totalAudioDuration}
+        scenes={scenes}
+        chapters={chapterTitles}
+        subtitleSegments={activeSubtitleSegments}
+        subtitlesSrtText={transcriptSegments.length > 0 ? segmentsToSrt(transcriptSegments) : undefined}
+        subtitleSyncOffsetSec={safeSubtitleSyncOffsetSec}
+        dissolveDurationSec={dissolveSec}
+        zoomSpeedPerSec={zoomSpeedPerSec}
+        visualMoodPreset={effectiveVisualMoodPreset}
+        realSfxEvents={Array.from(matchedRealSfxBySceneIndex.values())}
+        userSfxDefaults={userSfxDefaults}
+        initialSceneIndex={livePlayerInitialSceneIdx}
+        onMuteSceneSfx={(sceneId) => {
+          const idx = scenes.findIndex((s) => s.id === sceneId);
+          if (idx >= 0) {
+            handleChangeSceneSfx(idx, scenes[idx], {
+              muteAutoSfx: true,
+              sfxLocked: true,
+              customSfx: null,
+            });
+          }
+        }}
+        onJumpToScene={(_sceneIdx, sceneId) => {
+          setLivePlayerOpen(false);
+          scrollToTimelineSceneCard(sceneId, 2000);
+        }}
       />
     </div>
   );

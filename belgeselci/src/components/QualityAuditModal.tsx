@@ -828,8 +828,29 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                     </span>
 
                     {report.productionAudit.staleAnimations.count > 0 && (
-                      <span className="rounded border border-violet-400/40 bg-violet-500/15 px-2 py-0.5 text-violet-200">
-                        🎞️ {report.productionAudit.staleAnimations.count} bayat HTML animasyonu
+                      <span className="inline-flex flex-wrap items-center gap-1 rounded border border-violet-400/40 bg-violet-500/15 px-2 py-0.5 text-violet-200">
+                        <span>
+                          🎞️ {report.productionAudit.staleAnimations.count} bayat HTML
+                        </span>
+                        {report.productionAudit.staleAnimations.scenes.slice(0, 5).map((st) => (
+                          <button
+                            key={`stale-jump-${st.sceneIndex}-${st.orderNumber}`}
+                            type="button"
+                            title={`${st.sceneTitle || `Sahne #${st.orderNumber}`} — ${st.detailTr} (02 Zaman Çizelgesi'nde bu sahneye git)`}
+                            onClick={() => {
+                              onJumpToScene?.(st.sceneIndex, st.orderNumber);
+                              onClose();
+                            }}
+                            className="inline-flex cursor-pointer items-center rounded border border-violet-300/45 bg-violet-400/20 px-1.5 py-0.2 font-mono text-[10.5px] font-semibold text-violet-100 transition-all hover:border-violet-200/75 hover:bg-violet-400/35 active:scale-[0.97]"
+                          >
+                            #{st.orderNumber}
+                          </button>
+                        ))}
+                        {report.productionAudit.staleAnimations.scenes.length > 5 && (
+                          <span className="font-mono text-[10.5px] text-violet-300">
+                            +{report.productionAudit.staleAnimations.scenes.length - 5}
+                          </span>
+                        )}
                       </span>
                     )}
 
