@@ -1645,6 +1645,32 @@ def inject_motion_theme_inline(
     return style_block + "\n" + raw_html
 
 
+def find_kit_css_insert_index(raw_html: str) -> int:
+    """
+    v5.0.2: Index where the Cinema v5 kit <style> must be inserted so it becomes the FIRST
+    stylesheet (before any scene <style> / <link rel=stylesheet>), letting scene CSS override kit defaults.
+    """
+    src = str(raw_html or "")
+    first_style_re = re.compile(r"<style\b|<link\b[^>]*\brel=[\"']?stylesheet", flags=re.IGNORECASE)
+    head_open = re.search(r"<head\b[^>]*>", src, flags=re.IGNORECASE)
+    if head_open:
+        head_start = head_open.end()
+        head_close = re.search(r"</head\s*>", src[head_start:], flags=re.IGNORECASE)
+        head_end = head_start + head_close.start() if head_close else len(src)
+        m = first_style_re.search(src, head_start, head_end)
+        return m.start() if m else head_start
+    first_style = first_style_re.search(src)
+    body_open = re.search(r"<body\b[^>]*>", src, flags=re.IGNORECASE)
+    if first_style and (not body_open or first_style.start() < body_open.start()):
+        return first_style.start()
+    if body_open:
+        return body_open.start()
+    html_open = re.search(r"<html\b[^>]*>", src, flags=re.IGNORECASE)
+    if html_open:
+        return html_open.end()
+    return 0
+
+
 def inject_cinema_v5_inline(
     raw_html: str,
     *,
@@ -1678,15 +1704,11 @@ def inject_cinema_v5_inline(
     out = raw_html
 
     if css and not re.search(r'data-cinema-v5-kit=["\']1["\']', out, flags=re.IGNORECASE):
-        ext_css_re = re.compile(r'<link\b[^>]*\bhref=["\'][^"\']*cinema_v5_kit\.css["\'][^>]*>', flags=re.IGNORECASE)
-        if ext_css_re.search(out):
-            out = ext_css_re.sub(lambda _m: style_tag, out, count=1)
-        else:
-            head_close = re.search(r"</head\s*>", out, flags=re.IGNORECASE)
-            if head_close:
-                out = out[: head_close.start()] + style_tag + "\n" + out[head_close.start() :]
-            else:
-                out = style_tag + "\n" + out
+        # v5.0.2: Kit CSS is ALWAYS the FIRST stylesheet in <head> so a scene's own <style> rules win
+        ext_css_re = re.compile(r'<link\b[^>]*\bhref=["\'][^"\']*cinema_v5_kit\.css["\'][^>]*>\s*', flags=re.IGNORECASE)
+        out = ext_css_re.sub("", out, count=1)
+        insert_at = find_kit_css_insert_index(out)
+        out = out[:insert_at] + style_tag + "\n" + out[insert_at:]
 
     if (
         (not is_v5)
@@ -1924,9 +1946,116 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
     return false;
   }
 
+  // v5.0.2: Flow-text guard — inline word capsules inside paragraphs must NEVER be measured as
+  // colliding labels (no font shrink, no padding, no marginLeft => no "çığlıktı ." stray gap).
+  const FLOW_TEXT_SEL = '.kw, .kw-in-hl, .kw-punct, .kw-space, .kw-hl-tail, .hl-phrase, .doc-excerpt, .excerpt-text, .quote-text, [data-cv6-flow-text]';
+  const FLOW_TEXT_TAGS = new Set(['P', 'BLOCKQUOTE', 'Q', 'FIGCAPTION']);
+
+  function isHighlighterDocDocument() {
+    const b = document.body;
+    if (b && b.getAttribute('data-template') === 'highlighter_doc') return true;
+    return /Highlighter\s+Document/i.test(String(document.title || ''));
+  }
+
+  function isFlowTextParent(parent, children) {
+    if (!parent || parent.nodeType !== 1) return false;
+    try {
+      if (parent.closest(FLOW_TEXT_SEL)) return true;
+    } catch (_) {}
+    if (FLOW_TEXT_TAGS.has((parent.tagName || '').toUpperCase())) return true;
+    const list = children || Array.from(parent.children);
+    for (const ch of list) {
+      try {
+        if (ch.matches(FLOW_TEXT_SEL)) return true;
+      } catch (_) {}
+    }
+    const pSt = window.getComputedStyle(parent);
+    const pDisp = String((pSt && pSt.display) || '');
+    if (/flex|grid/.test(pDisp)) return false;
+    // Plain block/inline parent whose children are all in-flow inline words => natural text flow
+    if (list.length === 0) return false;
+    for (const ch of list) {
+      const cs = window.getComputedStyle(ch);
+      const d = String((cs && cs.display) || '');
+      const pos = String((cs && cs.position) || 'static');
+      if (!(d === 'inline' || d === 'inline-block' || d === 'contents')) return false;
+      if (pos === 'absolute' || pos === 'fixed') return false;
+    }
+    return true;
+  }
+
+  function isRescueExcludedAncestor(anc) {
+    if (!anc || anc.nodeType !== 1) return true;
+    if (anc === document.body || anc === document.documentElement) return true;
+    const cls = typeof anc.className === 'string' ? anc.className : '';
+    if (/(?:^|\s)cv5-stage(?:\s|$)/.test(cls)) return true;
+    if (isIgnoredBgElement(anc)) return true;
+    const r = anc.getBoundingClientRect();
+    // Fullscreen stage roots keep their clipping (offscreen entrance animations must stay hidden)
+    if (r.width >= 1728 && r.height >= 972) return true;
+    return false;
+  }
+
+  function hasVerticalMaskTransform(el, stopAt) {
+    // Intentional slide-up text mask reveals (translateY inside overflow:hidden) are NOT layout clipping
+    let cur = el;
+    while (cur && cur !== stopAt && cur.nodeType === 1) {
+      const st = window.getComputedStyle(cur);
+      const tf = st ? String(st.transform || 'none') : 'none';
+      if (tf && tf !== 'none') {
+        const m = tf.match(/matrix(3d)?\(([^)]+)\)/);
+        if (m) {
+          const v = m[2].split(',').map((x) => parseFloat(x));
+          const ty = m[1] ? v[13] : v[5];
+          if (Number.isFinite(ty) && Math.abs(ty) > 2) return true;
+        }
+      }
+      if (st && st.clipPath && st.clipPath !== 'none') return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  // v5.0.2: Kesik-Metin Kurtarıcı — un-clips any ancestor box (except body / .cv5-stage / fullscreen roots)
+  // whose overflow:hidden|clip cuts the top/bottom of visible text (e.g. 44px-crushed .cv5-ruler cards).
+  function rescueClippedTextContainers() {
+    let rescued = 0;
+    const textEls = document.querySelectorAll('span, div, p, li, label, small, strong, b, em, a, h1, h2, h3, h4, h5, h6, time, figcaption, blockquote, td, th, dt, dd');
+    for (let i = 0; i < textEls.length; i++) {
+      const el = textEls[i];
+      if (isIgnoredBgElement(el) || !hasDirectText(el)) continue;
+      if (!isElementVisible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (isOffscreenEntranceRect(r)) continue;
+      let anc = el.parentElement;
+      while (anc && anc !== document.body && anc !== document.documentElement) {
+        const st = window.getComputedStyle(anc);
+        const ov = [st.overflow, st.overflowY, st.overflowX].map((x) => String(x || ''));
+        const clips = ov.some((x) => /hidden|clip/.test(x));
+        if (clips && !isRescueExcludedAncestor(anc) && anc.getAttribute('data-cv502-rescued') !== '1') {
+          const a = anc.getBoundingClientRect();
+          const cutTop = a.top - r.top;
+          const cutBottom = r.bottom - a.bottom;
+          if ((cutTop > 1 || cutBottom > 1) && !hasVerticalMaskTransform(el, anc)) {
+            anc.style.setProperty('height', 'auto', 'important');
+            anc.style.setProperty('max-height', 'none', 'important');
+            anc.style.setProperty('overflow', 'visible', 'important');
+            anc.setAttribute('data-cv502-rescued', '1');
+            rescued += 1;
+          }
+        }
+        anc = anc.parentElement;
+      }
+    }
+    return rescued;
+  }
+  window.rescueClippedTextContainers = rescueClippedTextContainers;
+
   function separateCollidingSiblingLabels() {
     let separatedCount = 0;
     const visitedParents = new Set();
+    // v5.0.2: Whole highlighter_doc template is natural inline book flow — never a label row!
+    if (isHighlighterDocDocument()) return 0;
     const textEls = document.querySelectorAll('span, div, p, li, label, small, strong, b, em, a, h1, h2, h3, h4, h5, h6, time');
 
     for (let i = 0; i < textEls.length; i++) {
@@ -1943,6 +2072,8 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
         return txt.length > 0;
       });
       if (children.length < 2) continue;
+      // v5.0.2: Paragraph / inline word-flow containers (.kw, .kw-in-hl, .hl-phrase, <p> words) are NEVER colliding labels
+      if (isFlowTextParent(parent, children)) continue;
 
       function measureRowCollisions() {
         const items = children.map((ch) => ({ el: ch, rect: ch.getBoundingClientRect() }));
@@ -2146,10 +2277,12 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
 
   window.enforceSafeViewportAndLabelSpacing = function enforceSafeViewportAndLabelSpacing(tSec, durationSec) {
     const heldFadeOut = enforceNoEarlyFadeOut(Number(tSec), Number(durationSec));
+    let rescuedClipped = 0;
+    try { rescuedClipped = rescueClippedTextContainers(); } catch (_) { rescuedClipped = 0; }
     const separatedGroups = separateCollidingSiblingLabels();
     const container = findPrimaryForegroundContainer();
     if (!container || isFullViewportBackgroundHost(container)) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped };
     }
 
     // Reset only our own previous safe-fit adjustment before re-measuring (idempotent across setTime ticks)
@@ -2162,7 +2295,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
 
     const union = measureForegroundUnionRect();
     if (!union) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped };
     }
 
     const overflows =
@@ -2172,7 +2305,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
       union.bottom > SAFE_BOTTOM;
 
     if (!overflows) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, union };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped, union };
     }
 
     // v4.9.8: Proportional scale clamped STRICTLY to >= 0.90 (never shrink frame into a small boxed inset!)
@@ -2214,6 +2347,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
       dy: Number(dy.toFixed(1)),
       separatedGroups,
       heldFadeOut,
+      rescuedClipped,
       afterUnion: measureForegroundUnionRect(),
     };
   };

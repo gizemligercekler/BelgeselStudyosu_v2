@@ -498,8 +498,8 @@
   .kw-punct {
     display: inline;
     white-space: nowrap;
-    margin-left: 0;
-    padding-left: 0;
+    margin-left: 0 !important;
+    padding-left: 0 !important;
     opacity: 0;
     will-change: opacity;
   }
@@ -508,9 +508,30 @@
     display: inline;
     white-space: nowrap;
   }
+
+  /* v5.0.2: Highlighted words keep EXACTLY the paragraph font-size (never shrunk by any shield) */
+  .excerpt-text .kw,
+  .excerpt-text .kw-in-hl,
+  .excerpt-text .hl-phrase,
+  .excerpt-text .kw-punct,
+  .excerpt-text .kw-hl-tail {
+    font-size: inherit !important;
+    line-height: inherit !important;
+    letter-spacing: inherit !important;
+  }
+  .excerpt-text .kw,
+  .excerpt-text .kw-in-hl {
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+    margin-left: 0 !important;
+  }
+  /* v5.0.2: Punctuation right after a highlight hugs the last word ("çığlıktı." — never "çığlıktı .") */
+  .kw-hl-tail > .hl-phrase {
+    padding-right: 0;
+  }
 </style>
 </head>
-<body>
+<body data-template="highlighter_doc">
   <div id="stage" class="stage theme-parchment_dark">
     <img id="bgPhoto" class="bg-photo-layer" alt="" />
     <div id="ambientGlow" class="ambient-glow"></div>
@@ -535,7 +556,7 @@
 
         <div id="docBody" class="doc-body">
           <div class="quote-mark">“</div>
-          <p id="excerptText" class="excerpt-text"></p>
+          <p id="excerptText" class="excerpt-text" data-cv6-flow-text="1"></p>
         </div>
       </article>
     </div>
@@ -1032,30 +1053,39 @@
     let cursor = 0;
     for (let g = 0; g < ranges.length; g++) {
       const r = ranges[g];
-      if (r.start > cursor) {
-        appendSegmentTokens(text.slice(cursor, r.start), excerptEl, false, null);
+      // v5.0.2: Trim edge whitespace from the highlight range so no stray space sits inside the
+      // ribbon right before a trailing punctuation mark ("çığlıktı ." root cause).
+      let rStart = Math.max(cursor, r.start);
+      let rEnd = r.end;
+      while (rStart < rEnd && /\s/.test(text.charAt(rStart))) rStart += 1;
+      while (rEnd > rStart && /\s/.test(text.charAt(rEnd - 1))) rEnd -= 1;
+      if (rEnd <= rStart) continue;
+      if (rStart > cursor) {
+        appendSegmentTokens(text.slice(cursor, rStart), excerptEl, false, null);
       }
       const hlSpan = document.createElement("span");
       hlSpan.className = "hl-phrase";
       hlSpan.setAttribute("data-hl-group", String(g));
       const grp = { el: hlSpan, words: [], maxWordIndex: 0 };
-      appendSegmentTokens(text.slice(r.start, r.end), hlSpan, true, grp);
+      appendSegmentTokens(text.slice(rStart, rEnd), hlSpan, true, grp);
       const tipGlow = document.createElement("span");
       tipGlow.className = "hl-tip-glow";
       tipGlow.setAttribute("aria-hidden", "true");
       hlSpan.appendChild(tipGlow);
 
-      cursor = r.end;
+      cursor = rEnd;
 
       // Glue immediately-following punctuation (.,!?;:) directly to the final word without gap or line-wrap
-      const punctMatch = text.slice(cursor).match(/^[.,!?;:"”'’»)\]]+/);
+      const tailText = text.slice(cursor);
+      const punctMatch = tailText.match(/^[.,!?;:"”'’»)\]]+/) || tailText.match(/^\s+([.,!?;:»)\]]+)/);
+      const punctText = punctMatch ? (punctMatch[1] || punctMatch[0]) : "";
       if (punctMatch) {
         const tailWrap = document.createElement("span");
         tailWrap.className = "kw-hl-tail";
         tailWrap.appendChild(hlSpan);
         const pSpan = document.createElement("span");
         pSpan.className = "kw-punct";
-        pSpan.textContent = "\u2060" + punctMatch[0];
+        pSpan.textContent = "\u2060" + punctText;
         tailWrap.appendChild(pSpan);
         excerptEl.appendChild(tailWrap);
         const anchorIdx = Math.max(0, wordCounter - 1);
@@ -1063,7 +1093,7 @@
           el: pSpan,
           wordIndex: anchorIdx,
           isPunct: true,
-          charLen: punctMatch[0].length
+          charLen: punctText.length
         });
         cursor += punctMatch[0].length;
       } else {

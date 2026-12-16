@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const CINEMA_V5_VERSION = '5.0.0';
+export const CINEMA_V5_KIT_ORDER_RELEASE = '5.0.2';
 export const CINEMA_V6_VERSION = '6.0.0';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -83,6 +84,33 @@ export function isCinemaV5Html(html = '') {
 }
 
 /**
+ * v5.0.2: Returns the string index where the Cinema v5 kit <style> must be inserted so it is the
+ * FIRST stylesheet of the document (before any scene <style> / <link rel=stylesheet>).
+ * @param {string} html
+ * @returns {number}
+ */
+export function findKitCssInsertIndex(html = '') {
+  const source = String(html || '');
+  const headOpen = /<head\b[^>]*>/i.exec(source);
+  const headClose = /<\/head\s*>/i.exec(source);
+  const firstStyleRe = /<style\b|<link\b[^>]*\brel=["']?stylesheet/i;
+  if (headOpen) {
+    const headStart = headOpen.index + headOpen[0].length;
+    const headEnd = headClose && headClose.index >= headStart ? headClose.index : source.length;
+    const headInner = source.slice(headStart, headEnd);
+    const m = firstStyleRe.exec(headInner);
+    return m ? headStart + m.index : headStart;
+  }
+  const firstStyle = firstStyleRe.exec(source);
+  const bodyOpen = /<body\b[^>]*>/i.exec(source);
+  if (firstStyle && (!bodyOpen || firstStyle.index < bodyOpen.index)) return firstStyle.index;
+  if (bodyOpen) return bodyOpen.index;
+  const htmlOpen = /<html\b[^>]*>/i.exec(source);
+  if (htmlOpen) return htmlOpen.index + htmlOpen[0].length;
+  return 0;
+}
+
+/**
  * Safely injects `cinema_v5_kit.css` and `cinema_v5_runtime.js` (with `window.CinemaV6`)
  * into an HTML document (idempotent: zero double injection).
  *
@@ -121,19 +149,14 @@ export function injectCinemaV5(rawHtml, options = {}) {
   let out = source;
   let injectedSomething = false;
 
-  // 1. Inject or replace CSS (never double-inject)
+  // 1. Inject CSS kit as the FIRST stylesheet in <head> (v5.0.2: kit defaults must NEVER override
+  //    a scene's own <style> rules — e.g. `.cv5-ruler { height: 44px }` crushing multi-line cards).
   const hasInlineKit = /data-cinema-v5-kit=["']1["']/i.test(out);
   if (!hasInlineKit) {
-    const extCssRe = /<link\b[^>]*\bhref=["'][^"']*cinema_v5_kit\.css["'][^>]*>/i;
-    if (extCssRe.test(out)) {
-      out = out.replace(extCssRe, () => styleTag);
-    } else if (/<\/head\s*>/i.test(out)) {
-      out = out.replace(/<\/head\s*>/i, (m) => `${styleTag}\n${m}`);
-    } else if (/<body\b[^>]*>/i.test(out)) {
-      out = out.replace(/<body\b[^>]*>/i, (m) => `${styleTag}\n${m}`);
-    } else {
-      out = `${styleTag}\n${out}`;
-    }
+    const extCssRe = /<link\b[^>]*\bhref=["'][^"']*cinema_v5_kit\.css["'][^>]*>\s*/i;
+    out = out.replace(extCssRe, '');
+    const idx = findKitCssInsertIndex(out);
+    out = `${out.slice(0, idx)}${styleTag}\n${out.slice(idx)}`;
     injectedSomething = true;
   }
 
